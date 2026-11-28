@@ -40,6 +40,7 @@ const (
 	m209Mute      = int64(rbac.PermMuteMembers)        // voice-only
 	m209VoiceView = int64(rbac.PermViewVoiceChannels)  // voice-only
 	m209Video     = int64(rbac.PermVideo)              // voice-only
+	m209ViewText  = int64(rbac.PermViewTextChannels)   // text-only
 	m209VoiceOnly = m209Speak | m209Mute | m209VoiceView | m209Video
 )
 
@@ -530,6 +531,36 @@ func TestMigrationDown_PerTypeRestore_NeverRestoresBit30(t *testing.T) {
 		})
 	}
 	assert.Equal(t, m209Kick, f.roleBits(t, role), "a role whose bit 30 was stripped stays without it after down")
+}
+
+// Bit 10 (View Text Channels) is in C_text and the category union but not in
+// C_voice: the up strips it from a voice channel and keeps it on text and
+// category rows. The down restores a stripped deny but never the allow.
+func TestMigrationStrip_ViewTextBitOnVoiceChannelOnly_DownRestoresDenyNotAllow(t *testing.T) {
+	f := newMigration209Fixture(t, "viewtext")
+	f.goDown(t)
+
+	voice := f.channel(t, "m209-vt-voice", "voice")
+	text := f.channel(t, "m209-vt-text", "text")
+	cat := f.category(t, "m209-vt-cat")
+	seed := m209ViewText | m209ReadHist
+	voiceRow := f.channelOverride(t, voice, seed, seed)
+	textRow := f.channelOverride(t, text, seed, seed)
+	catRow := f.categoryOverride(t, cat, seed, seed)
+
+	f.goUp(t)
+	a, d := f.channelBits(t, voiceRow)
+	requireBits(t, m209ReadHist, m209ReadHist, a, d, "a voice channel loses bit 10 in allow and deny, keeps the other bit")
+	a, d = f.channelBits(t, textRow)
+	requireBits(t, seed, seed, a, d, "CONTROL: a text channel keeps bit 10")
+	a, d = f.categoryBits(t, catRow)
+	requireBits(t, seed, seed, a, d, "CONTROL: a category keeps bit 10")
+
+	f.goDown(t)
+	a, d = f.channelBits(t, voiceRow)
+	// The restore uses the voice keep-mask for allow (which contains bit 10, so it
+	// is not re-added) and the text keep-mask for deny (which excludes it).
+	requireBits(t, m209ReadHist, seed, a, d, "down restores the stripped bit-10 deny, never the allow")
 }
 
 var m209Number = regexp.MustCompile(`\d+`)

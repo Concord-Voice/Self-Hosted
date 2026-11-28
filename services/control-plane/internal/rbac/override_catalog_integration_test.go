@@ -19,6 +19,7 @@ const (
 	bit62Allow     = "4611686018427387904"
 	bit30Allow     = "1073741824"
 	joinVoiceAllow = "65536" // PermJoinVoice, bit 16: voice-only
+	viewTextAllow  = "1024"  // PermViewTextChannels, bit 10: text-only
 )
 
 // catalog400 decodes the 400 body. It is compared field by field: gin.H is a
@@ -95,6 +96,28 @@ func TestChannelUpsert400Matrix(t *testing.T) {
 		w := putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, bitsJSON(int64(rbac.PermSendMessages)), "0")
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	})
+}
+
+// Bit 10 (View Text Channels) is in the text catalog and not the voice one: a
+// voice channel refuses it in allow and in deny and stores nothing, while the
+// same write on a text channel succeeds. Its own test: the matrix above already
+// spends most of the per-user write budget.
+func TestChannelUpsert400_ViewTextBitOnVoiceChannel(t *testing.T) {
+	ts, owner, member, serverID := setupOwnerAndMember(t)
+	textID := ts.CreateTestChannel(t, serverID, "viewtext-text")
+	voiceID := ts.CreateVoiceChannel(t, serverID, "viewtext-voice")
+
+	requireCatalog400(t, putOverride(ts, channelOverridesPath(voiceID), owner.AccessToken, member.ID, viewTextAllow, "0"), viewTextAllow)
+	requireCatalog400(t, putOverride(ts, channelOverridesPath(voiceID), owner.AccessToken, member.ID, "0", viewTextAllow), viewTextAllow)
+	assert.Zero(t, storedOverrideCount(t, ts, "channel_permission_overrides", "channel_id", voiceID), "the refusals stored nothing")
+
+	w := putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, viewTextAllow, viewTextAllow)
+	require.Equal(t, http.StatusOK, w.Code, "CONTROL: bit 10 is accepted on a text channel: "+w.Body.String())
+	var a, d int64
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT allow, deny FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, textID, member.ID).Scan(&a, &d))
+	assert.Equal(t, int64(rbac.PermViewTextChannels), a)
+	assert.Equal(t, int64(rbac.PermViewTextChannels), d)
 }
 
 func TestCategoryUpsert400Matrix(t *testing.T) {

@@ -175,12 +175,14 @@ func TestChannelOverridablePermissions_PinsCatalog(t *testing.T) {
 
 func TestChannelTypeCatalogs_PinLiterals(t *testing.T) {
 	assert.Equal(t, Permission(0x4D40FC08), TextChannelOverridablePermissions, "C_text")
-	assert.Equal(t, Permission(0x5D7FFE08), VoiceChannelOverridablePermissions, "C_voice")
+	assert.Equal(t, Permission(0x5D7FFA08), VoiceChannelOverridablePermissions, "C_voice")
 	assert.Equal(t, Permission(0x5D7FFE08), ChannelOverridablePermissions, "C")
 	assert.Equal(t, ChannelOverridablePermissions, TextChannelOverridablePermissions|VoiceChannelOverridablePermissions)
 	assert.Equal(t, Permission(0x103F0200),
 		VoiceChannelOverridablePermissions&^TextChannelOverridablePermissions, "voice-only bits 9, 16-21, 28")
-	assert.Zero(t, TextChannelOverridablePermissions&^VoiceChannelOverridablePermissions, "C_text is inside C_voice")
+	assert.Equal(t, PermViewTextChannels, TextChannelOverridablePermissions&^VoiceChannelOverridablePermissions,
+		"bit 10 is the one C_text bit outside C_voice")
+	assert.Equal(t, Permission(0x400), TextChannelOverridablePermissions&^VoiceChannelOverridablePermissions, "text-only is exactly bit 10")
 
 	// PR 1 refuses bit 30 everywhere, in the one place it is written.
 	assert.Equal(t, Permission(0x1D7FFE08), acceptedOverrideBitsPR1)

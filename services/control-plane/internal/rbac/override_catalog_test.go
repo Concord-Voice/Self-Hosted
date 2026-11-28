@@ -54,17 +54,24 @@ func TestValidateOverrideBits_TextChannelRefusesVoiceOnly(t *testing.T) {
 	}
 }
 
-func TestValidateOverrideBits_VoiceChannelAcceptsTextAndVoice(t *testing.T) {
+func TestValidateOverrideBits_VoiceChannelAcceptsVoiceCatalogRefusesViewText(t *testing.T) {
 	accepted := acceptedChannelOverrideBits("voice")
+	viewText := int64(PermViewTextChannels)
 	for i := 0; i < 31; i++ {
 		bit := int64(1) << i
-		if int64(acceptedOverrideBitsPR1)&bit == 0 {
-			assert.Equal(t, bit, invalidOverrideBits(bit, 0, accepted), "bit %d is outside the catalog", i)
+		if int64(VoiceChannelOverridablePermissions)&int64(acceptedOverrideBitsPR1)&bit == 0 {
+			assert.Equal(t, bit, invalidOverrideBits(bit, 0, accepted), "bit %d is outside the voice catalog", i)
+			assert.Equal(t, bit, invalidOverrideBits(0, bit, accepted), "bit %d is outside the voice catalog (deny)", i)
 			continue
 		}
 		assert.Zero(t, invalidOverrideBits(bit, 0, accepted), "voice allow bit %d", i)
 		assert.Zero(t, invalidOverrideBits(0, bit, accepted), "voice deny bit %d", i)
 	}
+	assert.Equal(t, int64(1024), viewText, "setup: bit 10 is View Text Channels")
+	assert.Equal(t, viewText, invalidOverrideBits(viewText, 0, accepted), "bit 10 allow is refused on a voice channel")
+	assert.Equal(t, viewText, invalidOverrideBits(0, viewText, accepted), "bit 10 deny is refused on a voice channel")
+	assert.Equal(t, viewText, invalidOverrideBits(viewText|int64(PermSpeak), viewText|int64(PermSpeak), accepted), "only bit 10 is reported when mixed with accepted bits")
+	assert.Zero(t, invalidOverrideBits(viewText, viewText, acceptedChannelOverrideBits("text")), "CONTROL: bit 10 stays accepted on a text channel")
 	assert.Equal(t, int64(1)<<30, invalidOverrideBits(1<<30, 0, accepted), "bit 30 stays refused on voice in PR 1")
 }
 
