@@ -262,6 +262,25 @@ func validAuthorizerOrigin(origin, rpID string) bool {
 	return err == nil && len(origin) <= 512 && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" && u.String() == origin && (u.Hostname() == rpID || strings.HasSuffix(u.Hostname(), "."+rpID))
 }
 
+// NormalizeAuthorizerLabel prepares a legacy display label for export. It does
+// not change the credential ID or any other field used for authorization.
+func NormalizeAuthorizerLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return '?'
+		}
+		return r
+	}, label)
+	if len(label) <= maxAuthorizerLabel {
+		return label
+	}
+	end := maxAuthorizerLabel
+	for !utf8.RuneStart(label[end]) {
+		end--
+	}
+	return label[:end]
+}
+
 func validAuthorizerLabel(label string) bool {
 	return len(label) <= maxAuthorizerLabel && utf8.ValidString(label) && strings.IndexFunc(label, unicode.IsControl) < 0
 }

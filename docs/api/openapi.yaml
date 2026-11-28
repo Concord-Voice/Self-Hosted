@@ -2858,6 +2858,27 @@ paths:
                 properties:
                   channel:
                     $ref: '#/components/schemas/Channel'
+        '400':
+          description: 'Invalid channel ID (not a UUID): `{"error": "Invalid channel ID"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'The channel does not exist, the caller is not a member of its server,
+            or the caller lacks the channel''s view permission. All of these cases return the
+            same body: `{"error": "Channel not found or access denied"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'The channel or its permissions could not be read: `{"error": "Failed
+            to fetch channel"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     patch:
       tags:
       - Channels
@@ -3084,6 +3105,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '507':
+          description: The durable expiration-event message exhausted its message-ID issuance quota; the policy change was rolled back
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageStorageCapacityError'
         '413':
           description: Request JSON document exceeds 1 KiB
           content:
@@ -3805,6 +3832,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '400':
+          description: 'Invalid channel ID (not a UUID): `{"error": "Invalid channel ID"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The channel does not exist, the caller is not a member of its server,
+            or the caller lacks the channel''s view permission. All of these cases return the
+            same body: `{"error": "Not a member of this server"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Membership, the view permission or the read-state write could not be
+            completed: `{"error": "Failed to mark channel read"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /channels/{id}/rotate-key:
     post:
       tags:
@@ -4526,8 +4574,24 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/VoiceParticipant'
+        '400':
+          description: 'Invalid channel ID (not a UUID): `{"error": "Invalid channel ID"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Not a member of this channel's server
+          description: 'The channel does not exist, the caller is not a member of its server,
+            it is not a voice channel, or the caller lacks the voice-channel view permission.
+            All of these cases return the same body: `{"error": "Not a member of this server"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'The channel, permissions or participants could not be read:
+            `{"error": "Failed to fetch participants"}`. A failure while reading any participant row returns this
+            error; the endpoint never returns a partial list.'
           content:
             application/json:
               schema:
@@ -5110,6 +5174,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '507':
+          description: The durable expiration-event message exhausted its message-ID issuance quota; the policy change was rolled back
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageStorageCapacityError'
         '413':
           description: Request JSON document exceeds 1 KiB
           content:
@@ -5847,7 +5917,7 @@ paths:
                 - $ref: '#/components/schemas/Error'
                 - $ref: '#/components/schemas/UnissuedKeyEpochError'
         '403':
-          description: Not a participant, or not the message author
+          description: Not a participant, not the message author, or a server-authored row (type other than `user`) that is never editable
           content:
             application/json:
               schema:
@@ -9114,7 +9184,13 @@ paths:
       operationId: mediaDownloadAttachment
       description: 'Proxies the encrypted blob through the control plane (object storage is not client-reachable).
 
-        Requires membership in the owning channel or DM conversation. The body is opaque ciphertext;
+        Access to a channel attachment requires server membership plus the channel type''s
+        view permission and `read_message_history` in that channel. Access to a DM attachment
+        requires participation in the conversation, and the file must be attached to a message
+        in that conversation that the caller can still see, or be the caller''s own upload not
+        yet attached to any message. A range the caller cleared hides a message, unless the
+        message is pinned, or is the caller''s own and the range excludes the caller''s own
+        messages. The body is opaque ciphertext;
 
         the original MIME type hint is returned in the X-File-Mime-Type header, and the CSK epoch
 
@@ -9197,20 +9273,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '403':
-          description: Not a member of the owning channel/conversation
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
         '404':
-          description: File not found (unknown, deleted, or not a Tier 2 attachment)
+          description: 'File not found: unknown, deleted, not a Tier 2 attachment, or not
+            accessible to the caller (see the access rules above). All of these cases return
+            the same body, `{"error": "File not found"}`, with no `X-File-*` or `Cache-Control`
+            headers. A file whose metadata exists but whose object is missing from storage,
+            after access is granted, returns `{"error": "File not found in storage"}`.'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          description: 'The file metadata, the access check or the storage read failed:
+            `{"error": "Failed to fetch file"}`, `{"error": "Failed to verify access"}` or
+            `{"error": "Failed to download file"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
           description: Media storage not configured
           content:
@@ -10731,6 +10813,15 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '507':
+          description: The permanent message-ID issuance quota is exhausted.
+            The account and global ceilings use the same response. The account
+            ceiling counts lifetime message and attributed system-event inserts;
+            deleting or expiring rows does not restore capacity.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageStorageCapacityError'
   /messages/{id}:
     patch:
       tags:
@@ -10787,7 +10878,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Not the message author or missing PermManageOwnMessages
+          description: Not the message author, missing PermManageOwnMessages, or a server-authored row (type other than `user`) that is never editable
           content:
             application/json:
               schema:
@@ -13961,7 +14052,8 @@ paths:
         permission AND `read_message_history` in it — an unread count is message-content
         disclosure. A channel the caller can see but not read is absent from `channels`
         and does not raise its server in `server_ids`; it still appears in the server''s
-        channel list.
+        channel list. A channel the caller cannot view is likewise absent from both
+        `channels` and `server_ids`.
 
         Rate limit: 30 requests per minute.
 
@@ -13998,6 +14090,14 @@ paths:
                         unread_count:
                           type: integer
                           example: 3
+        '500':
+          description: 'Unread status could not be read: `{"error": "Failed to fetch
+            server unread status"}`. A failure while reading any channel''s row returns
+            this error; the endpoint never returns a partial list.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /servers/{id}/messages:
     delete:
       tags:
@@ -16612,7 +16712,9 @@ paths:
       tags:
       - Channels
       summary: Mark all channels as read
-      description: 'Mark all channels in a server as read.
+      description: 'Mark all channels in a server as read. Only channels the caller
+        can view are marked; channels hidden from the caller are skipped and their read
+        state is not written.
 
         Rate limit: 30 requests per minute.
 
@@ -16628,6 +16730,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '400':
+          description: 'Invalid server ID (not a UUID): `{"error": "Invalid server ID"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'Not a member of this server, or the server does not exist. Both
+            cases return the same body: `{"error": "Not a member of this server"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Membership, channel visibility or the read-state write could not be
+            completed: `{"error": "Failed to mark server read"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /servers/{id}/roles:
     get:
       tags:
@@ -17276,7 +17398,7 @@ paths:
         caller may read: a count is returned only where the caller holds BOTH the
         type-appropriate view permission AND `read_message_history`. Channels the caller
         can see but not read are absent from `unreads` while remaining in the channel
-        list.
+        list. Channels the caller cannot view are left out of `unreads` entirely.
 
         Rate limit: 30 requests per minute.
 
@@ -17297,6 +17419,27 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/ChannelUnreadCount'
+        '400':
+          description: 'Invalid server ID (not a UUID): `{"error": "Invalid server ID"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'Not a member of this server, or the server does not exist. Both
+            cases return the same body: `{"error": "Not a member of this server"}`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Membership, readable channels or unread counts could not be read:
+            `{"error": "Failed to fetch unread counts"}`. A failure while reading any channel''s count returns this
+            error; the endpoint never returns a partial list.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /servers/{id}/voice/{userId}/deafen:
     post:
       tags:
@@ -20301,7 +20444,7 @@ paths:
 
         | `channel_purged` | `channel_id`, `purged_by`, `deleted_count`, `range` | Channel purge event, including scoped invalidations from a server purge. Never uses the expiry variant. |
 
-        | `error` | `message` | Error |
+        | `error` | `message`; optional `code` | Error. A channel or DM send refused by the permanent message-ID quota has `data.code: message_storage_capacity`. |
 
         Both legacy and expiry purge `data` objects are strict. Expiry data
         requires `reason: expiry`, `purged_by: null`, and an ISO date-time
@@ -22193,6 +22336,18 @@ components:
           type: string
       required:
       - error
+    MessageStorageCapacityError:
+      type: object
+      required:
+      - error
+      - code
+      properties:
+        error:
+          type: string
+          example: Message storage is at capacity
+        code:
+          type: string
+          enum: [message_storage_capacity]
     UnissuedKeyEpochError:
       type: object
       description: A key_version above the scope's newest issued epoch. The client

@@ -3,13 +3,17 @@ package admin_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/hostagent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
@@ -27,7 +31,10 @@ func TestAdminCtl_ExportAgentAuthorizerListsEveryCredential(t *testing.T) {
 	require.NoError(t, err)
 	registerAdminCleanup(t, db, created.ID)
 	require.NoError(t, repo.SetStatus(ctx, created.ID, admin.StatusActive))
-	for _, c := range []struct{ id, label string }{{"b-login-key", "YubiKey desk"}, {"a-action-key", "root\x1b[31m key"}} {
+	const shortLabel = "YubiKey desk"
+	longLabel := "root\x1b\u202E!" + strings.Repeat("é", 65)
+	wantLongLabel := "root??!" + strings.Repeat("é", 60)
+	for _, c := range []struct{ id, label string }{{"b-login-key", shortLabel}, {"a-action-key", longLabel}} {
 		_, err := repo.AddCredential(ctx, admin.AdminCredential{
 			AdminID: created.ID, CredentialID: []byte(c.id), PublicKey: []byte{1},
 			AAGUID: make([]byte, 16), CredentialName: c.label, SignCount: 1,
@@ -42,10 +49,19 @@ func TestAdminCtl_ExportAgentAuthorizerListsEveryCredential(t *testing.T) {
 
 	lines := strings.Split(strings.TrimRight(stderr.String(), "\n"), "\n")
 	require.Len(t, lines, 4, stderr.String())
-	require.True(t, strings.HasPrefix(lines[0], "Authorizer export SHA-256: "), lines[0])
+	payload := bytes.TrimSuffix(stdout.Bytes(), []byte{'\n'})
+	digest := sha256.Sum256(payload)
+	require.Equal(t, "Authorizer export SHA-256: "+hex.EncodeToString(digest[:]), lines[0])
+	var exported hostagent.AuthorizerImport
+	require.NoError(t, json.Unmarshal(payload, &exported))
+	require.Equal(t, created.ID, exported.AdminID)
+	require.Equal(t, []hostagent.AuthorizerCredentialImport{
+		{CredentialID: base64.RawURLEncoding.EncodeToString([]byte("a-action-key")), PublicKey: "AQ", SignCount: 1, Label: wantLongLabel},
+		{CredentialID: base64.RawURLEncoding.EncodeToString([]byte("b-login-key")), PublicKey: "AQ", SignCount: 1, Label: shortLabel},
+	}, exported.Credentials)
 	enc := base64.RawURLEncoding.EncodeToString
-	require.Equal(t, enc([]byte("a-action-key"))+"  root?[31m key", lines[1], "sorted like the export; control characters replaced")
-	require.Equal(t, enc([]byte("b-login-key"))+"  YubiKey desk", lines[2])
+	require.Equal(t, enc([]byte("a-action-key"))+"  "+wantLongLabel, lines[1], "sorted like the export; control characters replaced")
+	require.Equal(t, enc([]byte("b-login-key"))+"  "+shortLabel, lines[2])
 	require.Equal(t, "import trusts every key listed; each one both logs in and authorizes host writes", lines[3])
 	require.NotContains(t, stdout.String(), "authorizes host writes", "stdout stays the machine-readable bundle")
 }
