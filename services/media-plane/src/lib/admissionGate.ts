@@ -11,7 +11,7 @@
  */
 
 import { BlockList, isIPv4, isIPv6 } from 'node:net';
-import * as ipaddr from 'ipaddr.js';
+import ipaddr from 'ipaddr.js';
 
 /** 60 handshakes per 10 s = 6/s sustained per source IP. */
 export const HANDSHAKE_BURST = 60;
@@ -71,7 +71,7 @@ ipv4AddressSpace.addSubnet('0.0.0.0', 0, 'ipv4');
 // ipaddr.isValid keeps this guard and bucketClientIp's ipaddr.process in
 // agreement. The only dotted-quad IPv6 form accepted is IPv4-mapped
 // (`::ffff:1.2.3.4`); the deprecated IPv4-compatible `::1.2.3.4` and other
-// embeddings are rejected, as ipaddr.js 1.x did, whatever ipaddr.js accepts.
+// embeddings are rejected for request addresses, whatever ipaddr.js accepts.
 function ipFamily(address: string): IpFamily | null {
   if (!ipaddr.isValid(address)) return null;
   if (isIPv4(address)) return 'ipv4';
@@ -91,7 +91,17 @@ export function parseTrustedProxyEntry(
   const entry = raw.trim();
   const slash = entry.lastIndexOf('/');
   const address = slash < 0 ? entry : entry.slice(0, slash);
-  const family = ipFamily(address);
+  let family = ipFamily(address);
+  // Proxy configuration previously accepted the expanded native IPv6 spelling
+  // with a dotted tail. Keep this exception out of request address handling.
+  if (
+    !family &&
+    /^(?:[0-9a-f]{1,4}:){6}(?:\d{1,3}\.){3}\d{1,3}$/i.test(address) &&
+    !/^(?:0{1,4}:){6}/.test(address) &&
+    isIPv6(address)
+  ) {
+    family = 'ipv6';
+  }
   if (!family || isIPv4MappedIPv6(address, family)) return null;
   if (slash < 0) return { address, prefix: family === 'ipv4' ? 32 : 128, family };
 

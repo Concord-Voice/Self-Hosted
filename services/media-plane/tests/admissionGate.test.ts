@@ -142,6 +142,12 @@ describe('compileTrustedProxies', () => {
     expect(parseTrustedProxyEntry('not-an-ip')).toBeNull();
     expect(trust('10.0.0.9/32').has('::ffff:10.0.0.9')).toBe(true);
   });
+  it('matches the hex peer equivalent of an expanded dotted proxy host route', () => {
+    const proxies = trust('2001:db8:1:2:3:4:192.0.2.1/128');
+    expect(proxies.has('2001:db8:1:2:3:4:c000:201')).toBe(true);
+    expect(proxies.has('2001:db8:1:2:3:4:c000:202')).toBe(false);
+  });
+
   it('trusts a peer inside a configured CIDR block', () => {
     const r = req({ 'x-real-ip': '203.0.113.7' }, '172.18.0.5');
     expect(resolveClientIp(r, trust('172.16.0.0/12'))).toBe('203.0.113.7');
