@@ -486,6 +486,7 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
   - Per type (D-M11): the channel GET returns its type's set (`"1296104456"` for text and bulletin, `"1568669192"` for voice).
   - The category GET returns the union `"1568669192"` plus `overridable_permissions_by_type` `{text, bulletin, voice}`.
   - Task 2.14's `TestListOverrides_CatalogAndCapabilityDecimal` asserts each value, for one channel of each type.
+  - `GetMyChannelPermissions` (`GET /channels/{id}/permissions`) also adds `capabilities.channel_scoped_management`. Task 2.14 adds `TestGetMyChannelPermissions_AdvertisesCapabilityToBit3OnlyHolder`.
 - **Owner:** backend-developer
 - **Depends on:** 2.1
 - **Tests:** added by Task 2.14.

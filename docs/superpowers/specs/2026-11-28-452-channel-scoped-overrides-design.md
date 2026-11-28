@@ -420,6 +420,7 @@ Create, reorder, category moves, the sync toggle and every category route stay s
   **The catalog field is per type (D-M11).**
   - The channel GET returns that channel's set: `"1296104456"` for text and bulletin, `"1568669192"` for voice.
   - The category GET returns the union `"1568669192"`, plus a static map `"overridable_permissions_by_type": {"text":"1296104456","bulletin":"1296104456","voice":"1568669192"}`. The category editor can then show which bits reach which child types.
+  - `GET /channels/{id}/permissions` (`GetMyChannelPermissions`) also adds `"capabilities": {"channel_scoped_management": true}`. A member who holds channel-scope Manage Channel (bit 3) but not Manage Permissions (bit 30) gets 403 on the overrides GET, so without this field Desktop could not learn the capability and would keep hiding Edit Channel and Delete Channel from them. The field is additive (I6). This amends D-P7, at the Desktop#326 session's request (2026-11-28).
   - Desktop#326 needs nothing more.
 - New 409:
   ```json
