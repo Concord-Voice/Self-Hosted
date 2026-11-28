@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -445,6 +446,30 @@ func TestCreatePendingKeyRequests_VisibilityFailureCreatesNothing(t *testing.T) 
 }
 
 func TestCreatePendingKeyRequests_WaitsForConcurrentViewRemoval(t *testing.T) {
+	t.Run("default isolation", func(t *testing.T) { runJoinViewRemovalRace(t, false) })
+	// The join pins READ COMMITTED, so a REPEATABLE READ default cannot make
+	// the visibility read miss a removal that committed during the lock wait.
+	t.Run("repeatable read default", func(t *testing.T) { runJoinViewRemovalRace(t, true) })
+}
+
+// repeatableReadDB opens a pool whose sessions default to REPEATABLE READ.
+func repeatableReadDB(t *testing.T) *sql.DB {
+	t.Helper()
+	dsn := os.Getenv("DATABASE_URL")
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("postgres", dsn+sep+"default_transaction_isolation=repeatable%20read")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	var iso string
+	require.NoError(t, db.QueryRow(`SHOW default_transaction_isolation`).Scan(&iso))
+	require.Equal(t, "repeatable read", iso)
+	return db
+}
+
+func runJoinViewRemovalRace(t *testing.T, repeatableRead bool) {
 	ts := setupTS(t)
 	ctx := context.Background()
 	owner := ts.CreateTestUser(t, "jkrraceowner")
@@ -453,7 +478,11 @@ func TestCreatePendingKeyRequests_WaitsForConcurrentViewRemoval(t *testing.T) {
 	channelA := ts.CreateTestChannel(t, serverID, "jkr-race-a")
 	channelB := ts.CreateTestChannel(t, serverID, "jkr-race-b")
 	ts.AddMemberToServer(t, serverID, joiner.ID, "member")
-	handler := newKeyRequestHandler(ts, ts.DB)
+	handlerDB := ts.DB
+	if repeatableRead {
+		handlerDB = repeatableReadDB(t)
+	}
+	handler := newKeyRequestHandler(ts, handlerDB)
 	lockKey, err := rbac.ServerVisibilityCaptureAdvisoryKey(serverID)
 	require.NoError(t, err)
 

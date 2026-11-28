@@ -340,7 +340,10 @@ func (h *Handler) createPendingKeyRequests(parent context.Context, serverID, use
 // concurrent removal either commits before the visibility read (which then
 // sees it) or waits for this commit (and its capture then purges these rows).
 func (h *Handler) recordVisiblePendingKeyRequests(ctx context.Context, serverID, userID string) (inserted []string, err error) {
-	tx, err := h.db.BeginTx(ctx, nil)
+	// READ COMMITTED is pinned: under a REPEATABLE READ default the lock
+	// statement would take the snapshot before it waits, and the visibility
+	// read would miss a VIEW removal that committed during the wait.
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin pending key requests: %w", err)
 	}

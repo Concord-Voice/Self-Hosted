@@ -3726,6 +3726,10 @@ func (h *Handler) enrollPending(ctx context.Context, kind, contextID, userID str
 // resolver to re-check the caller's VIEW under the visibility lock.
 var errEnrollResolverUnavailable = errors.New("enroll pending channel: resolver unavailable")
 
+// enrollPendingTimeout matches the 3 s lock_timeout of the RBAC role-mutation
+// transactions, which wait on the same per-server lock.
+const enrollPendingTimeout = 3 * time.Second
+
 // enrollPendingChannel auto-enrolls userID into pending_key_requests for
 // channelID only while userID can still view it. The insert runs in a
 // transaction whose first statement is the server visibility lock, and the
@@ -3737,11 +3741,25 @@ func (h *Handler) enrollPendingChannel(ctx context.Context, channelID, userID st
 		return false, errEnrollResolverUnavailable
 	}
 	var serverID string
-	if err := h.db.QueryRowContext(ctx, `SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&serverID); err != nil {
+	var alreadyPending bool
+	if err := h.db.QueryRowContext(ctx, `SELECT c.server_id, EXISTS (
+			SELECT 1 FROM pending_key_requests p WHERE p.channel_id = c.id AND p.user_id = $2)
+		FROM channels c WHERE c.id = $1`, channelID, userID).Scan(&serverID, &alreadyPending); err != nil {
 		return false, fmt.Errorf("enroll pending channel: read server: %w", err)
 	}
+	if alreadyPending {
+		// A repeated fetch while the request waits for a key needs no lock.
+		return false, nil
+	}
 
-	tx, err := h.db.BeginTx(ctx, nil)
+	// The bound caps how long a member-triggered enroll holds a pool
+	// connection while it waits on the server-wide lock. A timed-out enroll is
+	// retried by the caller's next key fetch or rewrap request.
+	txCtx, cancel := context.WithTimeout(ctx, enrollPendingTimeout)
+	defer cancel()
+	// READ COMMITTED is pinned so the VIEW re-check below sees a removal that
+	// committed while this transaction waited on the lock.
+	tx, err := h.db.BeginTx(txCtx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return false, fmt.Errorf("enroll pending channel: begin: %w", err)
 	}
@@ -3750,17 +3768,17 @@ func (h *Handler) enrollPendingChannel(ctx context.Context, channelID, userID st
 			err = errors.Join(err, fmt.Errorf("enroll pending channel: rollback: %w", rbErr))
 		}
 	}()
-	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
+	if err := rbac.LockServerVisibilityCapture(txCtx, tx, serverID); err != nil {
 		return false, fmt.Errorf("enroll pending channel: %w", err)
 	}
-	viewers, err := h.resolver.FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, channelID, []string{userID})
+	viewers, err := h.resolver.FilterVisibleUserIDsForChannelTx(txCtx, tx, serverID, channelID, []string{userID})
 	if err != nil {
 		return false, fmt.Errorf("enroll pending channel: check viewer: %w", err)
 	}
 	if len(viewers) != 1 {
 		return false, nil
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO pending_key_requests (channel_id, user_id)
+	result, err := tx.ExecContext(txCtx, `INSERT INTO pending_key_requests (channel_id, user_id)
 		VALUES ($1, $2)
 		ON CONFLICT (channel_id, user_id) DO NOTHING`, channelID, userID)
 	if err != nil {
