@@ -453,7 +453,7 @@ func TestMigrationDown_RestoresBitsAndPgConstraintParity(t *testing.T) {
 	assert.Nil(t, receiptTable, "down drops the receipt table")
 
 	a, d = f.channelBits(t, textRow)
-	requireBits(t, m209Send|m209Speak|m209Kick|m209Bit3, m209Mention|m209Mute|m209Ban, a, d, "text channel: every stripped bit is back")
+	requireBits(t, m209Send|m209Kick|m209Bit3, m209Mention|m209Mute|m209Ban, a, d, "text channel: stripped bits are back, except a voice-only allow (the allow restore uses the voice keep-mask on every row)")
 	a, d = f.channelBits(t, voiceRow)
 	requireBits(t, m209Send|m209Speak|m209Kick|m209Bit3, m209Mention|m209Ban, a, d, "voice channel: the bits the strip removed are back, kept ones not doubled")
 	a, d = f.categoryBits(t, catRow)
@@ -465,7 +465,7 @@ func TestMigrationDown_RestoresBitsAndPgConstraintParity(t *testing.T) {
 	f.exec(t, `UPDATE channel_permission_overrides SET allow = $1 WHERE id = $2`, m209ReadHist, textRow)
 	f.goDown(t)
 	a, _ = f.channelBits(t, textRow)
-	assert.Equal(t, m209ReadHist|m209Speak|m209Kick|m209Bit3, a, "an edit made after the up survives; only stripped bits are OR-ed back")
+	assert.Equal(t, m209ReadHist|m209Kick|m209Bit3, a, "an edit made after the up survives; only stripped bits are OR-ed back")
 }
 
 func TestMigrationDown_PerTypeRestore_NeverRestoresBit30(t *testing.T) {
@@ -475,37 +475,44 @@ func TestMigrationDown_PerTypeRestore_NeverRestoresBit30(t *testing.T) {
 	voice := f.channel(t, "m209-dt-voice", "voice")
 	text := f.channel(t, "m209-dt-text", "text")
 	becomesText := f.channel(t, "m209-dt-v2t", "voice")
-	becomesVoice := f.channel(t, "m209-dt-t2v", "text")
 	cat := f.category(t, "m209-dt-cat")
+	cat62 := f.category(t, "m209-dt-cat62")
 	seed := m209Send | m209Speak | m209Kick | m209Bit30
 	voiceRow := f.channelOverride(t, voice, seed, seed)
 	textRow := f.channelOverride(t, text, seed, seed)
 	v2tRow := f.channelOverride(t, becomesText, seed, seed)
-	t2vRow := f.channelOverride(t, becomesVoice, seed, seed)
 	catRow := f.categoryOverride(t, cat, seed, seed)
+	cat62Row := f.categoryOverride(t, cat62, m209Bit62|m209Send|m209Kick, m209Bit62|m209Send|m209Kick)
 	role := f.ts.CreateTestRole(t, f.server, "m209 downtype role", 7, m209Bit30|m209Kick)
 
 	f.goUp(t)
-	// Between up and down: one voice channel turns into text, one text into voice.
-	// The up migration stripped both against their OLD type; the down restores
-	// against the CURRENT type. Clear Speak on the first so the difference shows
-	// (a voice channel keeps Speak at up, so it would otherwise still be there).
+	// Between up and down a voice channel turns into text. The restore does not
+	// read the channel type: allow comes back against the voice keep-mask and deny
+	// against the text keep-mask on every row, so an allow the up KEPT is never
+	// re-added and a deny the up stripped is. Clear Speak from both columns of the
+	// row first, so a restore that wrongly used the current (text) type for the
+	// allow would put Speak back and fail the allow assertion below.
 	f.exec(t, `UPDATE channel_permission_overrides SET allow = allow & ~$1::bigint, deny = deny & ~$1::bigint WHERE id = $2`, m209Speak, v2tRow)
 	f.exec(t, `UPDATE channels SET type = 'text' WHERE id = $1`, becomesText)
-	f.exec(t, `UPDATE channels SET type = 'voice' WHERE id = $1`, becomesVoice)
 	f.goDown(t)
 
 	for _, tc := range []struct {
 		name        string
 		row         string
-		want        int64
+		wantAllow   int64
+		wantDeny    int64
 		viaCategory bool
 	}{
-		{"voice channel: Speak was kept, kick restored", voiceRow, m209Send | m209Speak | m209Kick, false},
-		{"text channel: Speak and kick restored", textRow, m209Send | m209Speak | m209Kick, false},
-		{"voice that became text: restored against the text type, so Speak comes back", v2tRow, m209Send | m209Speak | m209Kick, false},
-		{"text that became voice: restored against the voice type, so Speak stays out", t2vRow, m209Send | m209Kick, false},
-		{"category: kick restored", catRow, m209Send | m209Speak | m209Kick, true},
+		{"voice channel: kept Speak stays, Kick restored in both", voiceRow,
+			m209Send | m209Speak | m209Kick, m209Send | m209Speak | m209Kick, false},
+		{"text channel: Kick restored; the voice-only allow the up stripped is not, the voice-only deny is", textRow,
+			m209Send | m209Kick, m209Send | m209Speak | m209Kick, false},
+		{"voice that became text: a kept voice-only allow is NOT re-added, a stripped deny IS", v2tRow,
+			m209Send | m209Kick, m209Send | m209Speak | m209Kick, false},
+		{"category: Kick restored, bit 30 not", catRow,
+			m209Send | m209Speak | m209Kick, m209Send | m209Speak | m209Kick, true},
+		{"category: bit 62 is stripped by the up and never restored", cat62Row,
+			m209Send | m209Kick, m209Send | m209Kick, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var a, d int64
@@ -516,13 +523,10 @@ func TestMigrationDown_PerTypeRestore_NeverRestoresBit30(t *testing.T) {
 			}
 			assert.Zero(t, a&m209Bit30, "bit 30 is never restored in allow")
 			assert.Zero(t, d&m209Bit30, "bit 30 is never restored in deny")
-			wantDeny := tc.want
-			if tc.row == t2vRow {
-				// The up migration stripped Speak from this text channel's deny too.
-				wantDeny = m209Send | m209Kick
-			}
-			assert.Equal(t, tc.want, a, "allow")
-			assert.Equal(t, wantDeny, d, "deny")
+			assert.Zero(t, a&m209Bit62, "bit 62 is not restored in allow")
+			assert.Zero(t, d&m209Bit62, "bit 62 is not restored in deny")
+			assert.Equal(t, tc.wantAllow, a, "allow")
+			assert.Equal(t, tc.wantDeny, d, "deny")
 		})
 	}
 	assert.Equal(t, m209Kick, f.roleBits(t, role), "a role whose bit 30 was stripped stays without it after down")
