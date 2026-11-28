@@ -45,6 +45,7 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
 | D-M7 | **M2 NO-SELF-GAIN.** This replaces "no target may be the actor or a role the actor holds". The actor's own channel permissions after the write must be a subset of their permissions before it. A user target must be below the actor in the hierarchy. A role target must sit below the actor's highest role. Delegated managers may edit @everyone (`@all`). |
 | D-M8 | Three PRs, all worked now. |
 | D-M9 | #452 and Desktop#326 are two linked issues. There is no epic. |
+| D-M10 | **Mute (18) and Deafen (19) stay in the catalog (2026-11-28, superseding the issue's "drop").** They stay overridable and are not stripped. Per-channel enforcement on the server-mute routes, and the bypass-hierarchy flag, belong to Security#71, which rebases on #452. The session-command path keeps its per-channel narrowing. |
 
 ### 3.2 Panel decisions (architect, after reconciliation)
 | ID | Decision | Rationale |
@@ -92,7 +93,7 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
 | I4 | **MFA mask.** `ConcretePermissions` and `DangerousPermissions` stay `const`. The mask applies once at each resolver exit. Bypass decisions read raw values. RS5 (`mfa_enrollment_required`) is returned at channel scope through `EnrollmentDenial(…, channelID, …)`. `EnrollmentDenial` returns nil for any bit outside `DangerousPermissions` (`internal/rbac/enrollment_denial.go:50`), so bits 3 and 30 must be dangerous. | PR 1, PR 2 |
 | I5 | **Wire form.** Every bitfield, including `invalid_bits` and `overridable_permissions`, crosses JSON as a decimal string (`backend.md` § #3406). | PR 1, PR 2 |
 | I6 | **Client compatibility.** Response fields are only added. The 400 is the one recorded exception (D-P6). An older Desktop keeps unknown bits when it re-saves (system-engineer §15: `PermissionGrid.tsx:49-51,60-70`, `OverridePanel.tsx:243-244,299-300`). | PR 1, PR 2 |
-| I7 | **No widening during the transition.** No migration step and no cleanup step may widen any member's effective permissions. The one accepted exception is the Mute/Deafen deny strip (section 9). | PR 1 |
+| I7 | **No widening during the transition.** No migration step and no cleanup step may widen any member's effective permissions. There is no exception. | PR 1 |
 | I8 | **One semantics after cleanup.** The Go and SQL engines disagree only on override bit 62 (Go: `internal/rbac/resolver.go:609-654`; SQL: `internal/rbac/channel_viewers.go:113-125`, `internal/rbac/resolver.go:1004-1024`). After the cleanup no override holds bit 62, and the CHECK keeps it that way. Neither engine changes. A property test pins that they agree on catalog-only rows. | PR 1 |
 
 ## 6. Catalog
@@ -101,10 +102,10 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
 
 | Set | Bits | Hex | Decimal |
 |---|---|---|---|
-| `C`, the channel catalog | 3, 9-17, 20-22, 24, 26-28, 30 | `0x5D73FE08` | `1567882760` |
-| `C₀ = C &^ bit30`, accepted by the PR 1 validator | as `C`, without 30 | `0x1D73FE08` | `494140936` |
-| `C₀ &^ bit3`, the allow keep-mask for the strip | as `C₀`, without 3 | `0x1D73FE00` | `494140928` |
-| `ServerOnlyPermissions = ConcretePermissions &^ C` | 0, 1, 2, 4-8, 18, 19, 23, 25, 29 | `0x228C01F7` | `579600887` |
+| `C`, the channel catalog | 3, 9-22, 24, 26-28, 30 | `0x5D7FFE08` | `1568669192` |
+| `C₀ = C &^ bit30`, accepted by the PR 1 validator | as `C`, without 30 | `0x1D7FFE08` | `494927368` |
+| `C₀ &^ bit3`, the allow keep-mask for the strip | as `C₀`, without 3 | `0x1D7FFE00` | `494927360` |
+| `ServerOnlyPermissions = ConcretePermissions &^ C` | 0, 1, 2, 4-8, 23, 25, 29 | `0x228001F7` | `578814455` |
 | `ConcretePermissions` (new) | 0-30 | `0x7FFFFFFF` | `2147483647` |
 | `DangerousPermissions` (new) | 0, 1, 3, 4, 7, 8, 14, 25, 30 | `0x4200419B` | `1107313051` |
 | `PermAdministrator` | 62 | `0x4000000000000000` | `4611686018427387904` |
@@ -145,20 +146,20 @@ Up:
 4. Strip. The masks are bigint literals pinned by a Go test.
    - Channel rows:
      ```sql
-     allow = allow & (494140928 | 4611686018427387904)
-     deny  = deny  & (494140936 | 4611686018427387904)
+     allow = allow & (494927360 | 4611686018427387904)
+     deny  = deny  & (494927368 | 4611686018427387904)
      ```
      Touch only rows that change: `WHERE allow <> … OR deny <> …`.
-   - Category rows: `allow = allow & 494140928`, `deny = deny & 494140936`.
+   - Category rows: `allow = allow & 494927360`, `deny = deny & 494927368`.
    - Roles: `permissions = permissions & ~1073741824` (clears bit 30, A1).
    - `RAISE NOTICE` the count of changed rows for each table.
 5. Constraints:
    ```sql
    ALTER TABLE channel_permission_overrides
      ADD CONSTRAINT channel_permission_overrides_allow_catalog
-       CHECK ((allow & ~(1567882760::bigint | 4611686018427387904::bigint)) = 0),
+       CHECK ((allow & ~(1568669192::bigint | 4611686018427387904::bigint)) = 0),
      ADD CONSTRAINT channel_permission_overrides_deny_catalog
-       CHECK ((deny  & ~(1567882760::bigint | 4611686018427387904::bigint)) = 0);
+       CHECK ((deny  & ~(1568669192::bigint | 4611686018427387904::bigint)) = 0);
    ALTER TABLE channel_permission_overrides
      ADD CONSTRAINT channel_permission_overrides_allow_no_admin
        CHECK ((allow & 4611686018427387904::bigint) = 0) NOT VALID,
@@ -166,9 +167,9 @@ Up:
        CHECK ((deny  & 4611686018427387904::bigint) = 0) NOT VALID;
    ALTER TABLE category_permission_overrides
      ADD CONSTRAINT category_permission_overrides_allow_catalog
-       CHECK ((allow & ~1567882760::bigint) = 0),
+       CHECK ((allow & ~1568669192::bigint) = 0),
      ADD CONSTRAINT category_permission_overrides_deny_catalog
-       CHECK ((deny  & ~1567882760::bigint) = 0);
+       CHECK ((deny  & ~1568669192::bigint) = 0);
    ```
    The 000144 `>= 0` constraints stay.
 
@@ -334,7 +335,7 @@ Create, reorder, category moves, the sync toggle and every category route stay s
 #### PR 2 API contract
 - `GET /channels/{id}/overrides` and `GET /categories/{id}/overrides` add:
   ```json
-  "overridable_permissions": "1567882760",
+  "overridable_permissions": "1568669192",
   "capabilities": {"channel_scoped_management": true}
   ```
 - New 409:
@@ -400,8 +401,8 @@ Release rule: PR 1 and PR 2 ship in the same release. Between them, bit 30 is a 
 - The no-self-gain check reads raw values (D-P16).
 - RS4 keeps counting dangerous override allows, which now include bits 3, 14 and 30 (A2).
 
-### Accepted consequence
-Stripping Mute/Deafen (bits 18 and 19) denies removes the per-channel narrowing on the session-command path (`internal/voice/handlers.go:1387,1394`, `internal/voice/mod_authority.go:256-294`). The server-mute routes already bypass that narrowing, as the issue found. The test `TestMuteChannelDenyNoLongerNarrowsSessionCommand` records this.
+### Mute and Deafen (D-M10)
+Mute and Deafen overrides are kept, so the session-command path (`internal/voice/handlers.go:1387,1394`, `internal/voice/mod_authority.go:256-294`) keeps its per-channel narrowing. The server-mute routes still check these bits at server scope only, as the issue found. Closing that gap is Security#71's scope, not #452's. The test `TestMuteChannelDenyStillNarrowsSessionCommand` pins that #452 does not change this.
 
 ### Protected paths
 Changes under `internal/rbac/`, `internal/keyrotation/` and `internal/mfaenforce/` trip the protected-path hooks (`.claude/repo-config.json:12-13`).
@@ -412,7 +413,7 @@ Changes under `internal/rbac/`, `internal/keyrotation/` and `internal/mfaenforce
 |---|---|---|
 | PR 1 | `.claude/rules/domains/backend.md` § MFA-enforcement permission mask | New literals `0x4200419B` and `0x7FFFFFFF`, and bit 30. |
 | PR 1 | `.claude/rules/domains/backend.md` § permission bitfields pinned non-negative | The catalog, the 400 contract, and the I8 Go/SQL note. |
-| PR 1 | `.claude/rules/domains/backend.md` | New bullet: the Administrator-override cleanup runner, the system actor, the channel-deletion rule, the `failure_class` vocabulary, the shutdown order, and the Mute/Deafen consequence. |
+| PR 1 | `.claude/rules/domains/backend.md` | New bullet: the Administrator-override cleanup runner, the system actor, the channel-deletion rule, the `failure_class` vocabulary, and the shutdown order. |
 | PR 1 | `.claude/rules/domains/migrations.md` | Register entry for `0002NN`: lock order, masks, receipts, VALID/NOT VALID, the metadata-UPDATE hazard, down limits, dirty-boot recovery. |
 | PR 1 | `docs/api/openapi.yaml` (around `:2565`, `:3477`) | `InvalidOverrideBitsError` on both PUTs, and the catalog text in `UpsertOverrideRequest`. |
 | PR 1 | Self-hosted upgrade runbook (path U9) | Lock-timeout recovery and what the cleanup logs. |

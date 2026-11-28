@@ -13,10 +13,10 @@
 ## Global constraints
 
 - **Catalog literals** (spec §6):
-  - `C = 0x5D73FE08 = 1567882760`.
-  - `C₀ = 0x1D73FE08 = 494140936`.
-  - Allow keep-mask = `0x1D73FE00 = 494140928`.
-  - `ServerOnlyPermissions = 0x228C01F7 = 579600887`.
+  - `C = 0x5D7FFE08 = 1568669192`.
+  - `C₀ = 0x1D7FFE08 = 494927368`.
+  - Allow keep-mask = `0x1D7FFE00 = 494927360`.
+  - `ServerOnlyPermissions = 0x228001F7 = 578814455`.
   - `ConcretePermissions = 0x7FFFFFFF`.
   - `DangerousPermissions = 0x4200419B`.
   - Bit 62 = `4611686018427387904`.
@@ -79,7 +79,7 @@ The inputs most likely to break a real user. Each line names the test that pins 
 - **Owner:** test-writer
 - **Depends on:** 1.1
 - **Tests:**
-  - `TestChannelOverridablePermissions_PinsCatalog`: literal `0x5D73FE08`; every `PermissionNames` key except bit 62 is in exactly one set; the union equals `ConcretePermissions`.
+  - `TestChannelOverridablePermissions_PinsCatalog`: literal `0x5D7FFE08`; every `PermissionNames` key except bit 62 is in exactly one set; the union equals `ConcretePermissions`.
   - `TestMaskLiterals_Concrete7FFFFFFF_Dangerous4200419B`.
   - Updated `concreteMinusDangerous` literals.
 - **Evidence:** `go test -race ./internal/rbac/ ./internal/servers/ -run 'Pin|Mask'` passes. Removing bit 30 from `C` makes the pin test fail.
@@ -118,8 +118,8 @@ The inputs most likely to break a real user. Each line names the test that pins 
   - `SET LOCAL lock_timeout = '3s'`.
   - `LOCK TABLE roles, channel_permission_overrides, category_permission_overrides IN ACCESS EXCLUSIVE MODE`.
   - The receipt table, filled before the strip.
-  - Channel strip `allow & (494140928|bit62)` and `deny & (494140936|bit62)`.
-  - Category strip `allow & 494140928` and `deny & 494140936`.
+  - Channel strip `allow & (494927360|bit62)` and `deny & (494927368|bit62)`.
+  - Category strip `allow & 494927360` and `deny & 494927368`.
   - `roles.permissions & ~1073741824`.
   - `RAISE NOTICE` counts.
   - Constraints: `*_allow_catalog` and `*_deny_catalog` (VALID), `channel_permission_overrides_{allow,deny}_no_admin` (NOT VALID).
@@ -211,7 +211,7 @@ The inputs most likely to break a real user. Each line names the test that pins 
 - **Tests:**
   - `TestEnginesAgreeOnCatalogOnlyRows`: property test of the Go resolver against `filterVisibleUserIDsForChannel` over random catalog-only override sets.
   - `TestOverrideWriteAndChannelDeleteStillRevokeKeys`. Resolve U5 first.
-  - `TestMuteChannelDenyNoLongerNarrowsSessionCommand`: documents the accepted consequence in spec §9.
+  - `TestMuteChannelDenyStillNarrowsSessionCommand`: pins that Mute and Deafen overrides keep working (spec D-M10).
 - **Evidence:** all pass with `-race`.
 
 ### Task 1.13: Cleanup tests
@@ -234,7 +234,7 @@ The inputs most likely to break a real user. Each line names the test that pins 
 
 ### Task 1.14: PR 1 docs
 - **Files:**
-  - `.claude/rules/domains/backend.md`: MFA literals, the bitfield section, a new cleanup bullet, the Mute/Deafen consequence.
+  - `.claude/rules/domains/backend.md`: MFA literals, the bitfield section, a new cleanup bullet.
   - `.claude/rules/domains/migrations.md`: register entry.
   - `docs/api/openapi.yaml`: `InvalidOverrideBitsError` on both PUTs and the catalog text.
   - The self-hosted upgrade runbook (U9).

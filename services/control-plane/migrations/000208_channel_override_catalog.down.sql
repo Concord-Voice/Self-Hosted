@@ -1,0 +1,55 @@
+-- Reverse migration 000208.
+--
+-- Drops the six constraints, puts back the bits the up migration stripped (from
+-- permission_override_strip_receipts, by row id), and drops the receipt table.
+--
+-- NOT RESTORABLE:
+--   * Bit-62 allow and deny values that the Go cleanup runner removed from channel
+--     rows after the up migration. The up migration kept them, so no receipt holds
+--     them; only the channel_override_administrator_revoked audit rows record them.
+--   * Anything after PR 3 drops the receipt table: a down past that point restores
+--     no stripped bits at all (the restore is skipped when the table is absent).
+--   * Rows deleted since the up migration (their receipts match nothing).
+-- Restore is an OR of the stripped bits only, so a value changed since the up is
+-- never overwritten.
+--
+-- Same lock_timeout and lock, in the same order, as the up.
+SET LOCAL lock_timeout = '3s';
+
+LOCK TABLE roles, channel_permission_overrides, category_permission_overrides
+    IN ACCESS EXCLUSIVE MODE;
+
+ALTER TABLE channel_permission_overrides
+    DROP CONSTRAINT IF EXISTS channel_permission_overrides_deny_no_admin,
+    DROP CONSTRAINT IF EXISTS channel_permission_overrides_allow_no_admin,
+    DROP CONSTRAINT IF EXISTS channel_permission_overrides_deny_catalog,
+    DROP CONSTRAINT IF EXISTS channel_permission_overrides_allow_catalog;
+
+ALTER TABLE category_permission_overrides
+    DROP CONSTRAINT IF EXISTS category_permission_overrides_deny_catalog,
+    DROP CONSTRAINT IF EXISTS category_permission_overrides_allow_catalog;
+
+DO $$
+BEGIN
+    IF to_regclass('permission_override_strip_receipts') IS NOT NULL THEN
+        -- x = x | (prior & ~keep_mask); the keep masks are the up migration's.
+        UPDATE channel_permission_overrides o
+           SET allow = o.allow | (r.prior_allow & ~(494927360::bigint | 4611686018427387904::bigint)),
+               deny  = o.deny  | (r.prior_deny  & ~(494927368::bigint | 4611686018427387904::bigint))
+          FROM permission_override_strip_receipts r
+         WHERE r.override_table = 'channel' AND r.row_id = o.id;
+
+        UPDATE category_permission_overrides o
+           SET allow = o.allow | (r.prior_allow & ~494927360::bigint),
+               deny  = o.deny  | (r.prior_deny  & ~494927368::bigint)
+          FROM permission_override_strip_receipts r
+         WHERE r.override_table = 'category' AND r.row_id = o.id;
+
+        UPDATE roles o
+           SET permissions = o.permissions | (r.prior_allow & 1073741824::bigint)
+          FROM permission_override_strip_receipts r
+         WHERE r.override_table = 'role' AND r.row_id = o.id;
+    END IF;
+END $$;
+
+DROP TABLE IF EXISTS permission_override_strip_receipts;
