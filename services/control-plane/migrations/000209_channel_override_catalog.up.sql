@@ -37,8 +37,10 @@
 -- inert today), the 000144 precedent.
 --
 -- RECEIPTS. permission_override_strip_receipts records the prior value of every
--- row the strip changes (same per-type predicate as the UPDATE), BEFORE the strip runs, so the down migration can put the
--- stripped bits back. It has no FK (evidence-table pattern): a row may be deleted
+-- row the strip changes, BEFORE the strip runs, so the down migration can put the
+-- stripped bits back. The channel receipts and the channel UPDATE are ONE
+-- statement over one snapshot of channels.type (a CTE feeds both), so the receipt
+-- always holds the value the UPDATE actually stripped. It has no FK (evidence-table pattern): a row may be deleted
 -- while its receipt is outstanding, and the down skips it.
 --
 -- CONSTRAINTS (six). The four *_catalog checks are VALID: the strip above proves
@@ -69,14 +71,8 @@ CREATE TABLE permission_override_strip_receipts (
     PRIMARY KEY (override_table, row_id)
 );
 
--- Receipts first, from the same predicate the strips use.
-INSERT INTO permission_override_strip_receipts (override_table, row_id, prior_allow, prior_deny)
-SELECT 'channel', o.id, o.allow, o.deny
-  FROM channel_permission_overrides o
-  JOIN channels c ON c.id = o.channel_id
- WHERE o.allow <> (o.allow & (CASE WHEN c.type = 'voice' THEN 494927360::bigint ELSE 222362624::bigint END | 4611686018427387904::bigint))
-    OR o.deny  <> (o.deny  & (CASE WHEN c.type = 'voice' THEN 494927368::bigint ELSE 222362632::bigint END | 4611686018427387904::bigint));
-
+-- Category and role receipts first, from the same predicate the strips use. The
+-- channel receipts are written by the channel strip itself (one statement, below).
 INSERT INTO permission_override_strip_receipts (override_table, row_id, prior_allow, prior_deny)
 SELECT 'category', id, allow, deny
   FROM category_permission_overrides
@@ -94,13 +90,31 @@ DECLARE
     category_rows BIGINT;
     role_rows     BIGINT;
 BEGIN
+    -- t: the rows the strip changes, with their per-type keep masks, read once.
+    -- rec: the receipts, from t. The UPDATE is driven from the same t.
+    WITH t AS MATERIALIZED (
+        SELECT o.id,
+               o.allow AS prior_allow,
+               o.deny  AS prior_deny,
+               (CASE WHEN c.type = 'voice' THEN 494927360::bigint ELSE 222362624::bigint END | 4611686018427387904::bigint) AS keep_allow,
+               (CASE WHEN c.type = 'voice' THEN 494927368::bigint ELSE 222362632::bigint END | 4611686018427387904::bigint) AS keep_deny
+          FROM channel_permission_overrides o
+          JOIN channels c ON c.id = o.channel_id
+    ),
+    ch AS MATERIALIZED (
+        SELECT * FROM t
+         WHERE prior_allow <> (prior_allow & keep_allow)
+            OR prior_deny  <> (prior_deny  & keep_deny)
+    ),
+    rec AS (
+        INSERT INTO permission_override_strip_receipts (override_table, row_id, prior_allow, prior_deny)
+        SELECT 'channel', id, prior_allow, prior_deny FROM ch
+    )
     UPDATE channel_permission_overrides o
-       SET allow = o.allow & (CASE WHEN c.type = 'voice' THEN 494927360::bigint ELSE 222362624::bigint END | 4611686018427387904::bigint),
-           deny  = o.deny  & (CASE WHEN c.type = 'voice' THEN 494927368::bigint ELSE 222362632::bigint END | 4611686018427387904::bigint)
-      FROM channels c
-     WHERE c.id = o.channel_id
-       AND (o.allow <> (o.allow & (CASE WHEN c.type = 'voice' THEN 494927360::bigint ELSE 222362624::bigint END | 4611686018427387904::bigint))
-         OR o.deny  <> (o.deny  & (CASE WHEN c.type = 'voice' THEN 494927368::bigint ELSE 222362632::bigint END | 4611686018427387904::bigint)));
+       SET allow = o.allow & ch.keep_allow,
+           deny  = o.deny  & ch.keep_deny
+      FROM ch
+     WHERE o.id = ch.id;
     GET DIAGNOSTICS channel_rows = ROW_COUNT;
 
     UPDATE category_permission_overrides
