@@ -2440,6 +2440,7 @@ type channelOverrideRequest struct {
 	credentialEpoch string
 	channelID       string
 	serverID        string
+	channelType     string // pool read; the write transaction re-reads it under lock
 	request         UpsertOverrideRequest
 	confirm         roleGateConfirm
 }
@@ -2454,14 +2455,25 @@ func (h *Handler) loadAuthorizedChannelOverride(c *gin.Context) (channelOverride
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return channelOverrideRequest{}, false
 	}
+	// Stage A (#452): the catalog union, before any database read.
+	if !rejectInvalidOverrideBits(c, req.request, acceptedOverrideBitsPR1) {
+		return channelOverrideRequest{}, false
+	}
 	if !h.loadChannelOverrideServer(c, &req) || !h.authorizeOverrideUpsert(c, req.serverID, req.userID, req.request) {
+		return channelOverrideRequest{}, false
+	}
+	// Stage B on the pool (D-M11): the channel type's set. It runs after the
+	// authorization verdict, so a caller without access cannot tell a 400
+	// from a 403 and learn the channel's type. upsertChannelOverrideTx repeats
+	// it authoritatively under the channel lock.
+	if !rejectInvalidOverrideBits(c, req.request, acceptedChannelOverrideBits(req.channelType)) {
 		return channelOverrideRequest{}, false
 	}
 	return req, true
 }
 
 func (h *Handler) loadChannelOverrideServer(c *gin.Context, req *channelOverrideRequest) bool {
-	err := h.db.QueryRow(`SELECT server_id FROM channels WHERE id = $1`, req.channelID).Scan(&req.serverID)
+	err := h.db.QueryRow(`SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, req.channelID).Scan(&req.serverID, &req.channelType)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return false
@@ -2483,6 +2495,7 @@ func (h *Handler) respondCredentialEpochError(c *gin.Context, err error) bool {
 }
 
 func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, channelID string, state channelOverrideWriteState, err error) {
+	var invalidForType errOverrideBitsInvalidForChannelType
 	switch {
 	case isRoleGateError(err):
 		// First: a gate or RS5 refusal carries its own status and body (#3454 §7).
@@ -2495,6 +2508,8 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 	case errors.Is(err, errForeignRoleTarget):
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgForeignRoleTarget})
+	case errors.As(err, &invalidForType):
+		respondInvalidOverrideBits(c, invalidForType.invalid)
 	case errors.Is(err, ErrChannelAuthorityChannelLimit):
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgChannelKeyCleanupLimit})
 	default:
@@ -2569,7 +2584,8 @@ func (h *Handler) upsertChannelOverrideTx(
 	if err != nil {
 		return err
 	}
-	if err := lockChannelOverrideAuthority(ctx, tx, req.channelID, req.serverID); err != nil {
+	channelType, err := lockChannelOverrideAuthority(ctx, tx, req.channelID, req.serverID)
+	if err != nil {
 		return err
 	}
 	superseded, err := isSupersededTemporaryChannelGrant(ctx, tx, req.channelID, req.request)
@@ -2585,6 +2601,13 @@ func (h *Handler) upsertChannelOverrideTx(
 		actorID: req.userID, confirm: req.confirm,
 	}); err != nil {
 		return err
+	}
+	// Stage B, authoritative (#452 D-M11, U15): after the authorization and
+	// gate verdicts, before any write, against the type read under the
+	// channel's FOR UPDATE lock. A type change takes the server visibility
+	// lock first, so it cannot land between this read and the write.
+	if invalid := invalidOverrideBits(req.request.Allow, req.request.Deny, acceptedChannelOverrideBits(channelType)); invalid != 0 {
+		return errOverrideBitsInvalidForChannelType{invalid: invalid}
 	}
 	writeOverride := func() error {
 		err := tx.QueryRowContext(ctx, query,
@@ -2609,14 +2632,16 @@ func (h *Handler) upsertChannelOverrideTx(
 	)
 }
 
-func lockChannelOverrideAuthority(ctx context.Context, tx *sql.Tx, channelID, serverID string) error {
-	var lockedChannelID string
+// lockChannelOverrideAuthority locks the channel row and returns its type, read
+// under that lock (#452 D-M11). A NULL type reads as "", which maps to C_text.
+func lockChannelOverrideAuthority(ctx context.Context, tx *sql.Tx, channelID, serverID string) (string, error) {
+	var lockedChannelID, channelType string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT id FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&lockedChannelID); err != nil {
-		return fmt.Errorf("lock channel override authority: %w", err)
+		`SELECT id, COALESCE(type, '') FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
+	).Scan(&lockedChannelID, &channelType); err != nil {
+		return "", fmt.Errorf("lock channel override authority: %w", err)
 	}
-	return nil
+	return channelType, nil
 }
 
 func isSupersededTemporaryChannelGrant(ctx context.Context, tx *sql.Tx, channelID string, req UpsertOverrideRequest) (bool, error) {
@@ -3111,6 +3136,11 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return
 	}
+	// Stage A (#452): a category accepts the union C, checked before any
+	// database read. There is no stage B for a category.
+	if !rejectInvalidOverrideBits(c, req, acceptedOverrideBitsPR1) {
+		return
+	}
 
 	serverID, err := h.getCategoryServerID(categoryID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -3290,7 +3320,7 @@ func (h *Handler) deleteChannelOverrideTx(ctx context.Context, tx *sql.Tx, serve
 	if _, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID); err != nil {
 		return nil, nil, err
 	}
-	if err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID); err != nil {
+	if _, err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID); err != nil {
 		return nil, nil, err
 	}
 	if err := rejectTemporaryChannelOverrideDelete(ctx, tx, channelID, overrideID); err != nil {
