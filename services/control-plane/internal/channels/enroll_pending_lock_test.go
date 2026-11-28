@@ -360,5 +360,20 @@ func TestEnrollPendingChannel_FailsClosed(t *testing.T) {
 		require.ErrorContains(t, err, "check viewer")
 		assert.False(t, inserted)
 	})
+	for _, tc := range []struct {
+		name, wantErr string
+		atCommit      bool
+	}{
+		{"insert fails", "insert", false},
+		{"commit fails", "commit", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := testhelpers.RefusePendingKeyRequestInserts(t, ts.DB, tc.atCommit)
+			inserted, err := newEnrollHandler(ts, ts.DB).EnrollPendingChannelForTest(ctx, channelID, member.ID)
+			restore()
+			require.ErrorContains(t, err, "enroll pending channel: "+tc.wantErr)
+			assert.False(t, inserted)
+		})
+	}
 	assert.Zero(t, autoEnrollPendingCount(t, ts, channelID, member.ID))
 }

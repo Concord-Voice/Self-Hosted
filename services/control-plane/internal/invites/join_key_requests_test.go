@@ -604,6 +604,25 @@ func TestCreatePendingKeyRequests_InsertFailureSendsNothing(t *testing.T) {
 	assert.Empty(t, ownerTap.keyNeeded(), "a failed insert sends no key_needed")
 }
 
+func TestCreatePendingKeyRequests_CommitFailureSendsNothing(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "jkrcommitowner")
+	joiner := ts.CreateTestUser(t, "jkrcommitjoiner")
+	serverID := ts.CreateTestServer(t, owner.ID, "Join Key Commit Failure")
+	ts.CreateTestChannel(t, serverID, "jkr-commitfail")
+	ts.AddMemberToServer(t, serverID, joiner.ID, "member")
+	ownerTap := dialKeyFrameTap(t, ts, owner, serverID)
+	handler := newKeyRequestHandler(ts, ts.DB)
+
+	restore := testhelpers.RefusePendingKeyRequestInserts(t, ts.DB, true)
+	handler.CreatePendingKeyRequestsForTest(context.Background(), serverID, joiner.ID)
+	restore()
+	ownerTap.settle(t)
+
+	assert.Empty(t, pendingChannelsFor(t, ts, joiner.ID), "a failed commit creates no request")
+	assert.Empty(t, ownerTap.keyNeeded(), "a failed commit sends no key_needed")
+}
+
 func TestCreatePendingKeyRequests_NoTransactionCreatesNothing(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "jkrnotxowner")

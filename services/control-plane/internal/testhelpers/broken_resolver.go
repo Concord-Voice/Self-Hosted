@@ -35,3 +35,37 @@ func BrokenResolver(t *testing.T, rdb *redis.Client) *rbac.Resolver {
 	require.NoError(t, closed.Close())
 	return rbac.NewResolver(closed, rbac.NewPermissionCache(rdb), logger.New("test"))
 }
+
+// RefusePendingKeyRequestInserts makes every INSERT into pending_key_requests
+// fail until the returned restore runs (it also runs at cleanup). With atCommit
+// the refusal is a deferred constraint trigger, so the INSERT succeeds and the
+// COMMIT fails, which reaches a handler's commit-error branch.
+func RefusePendingKeyRequestInserts(t *testing.T, db *sql.DB, atCommit bool) (restore func()) {
+	t.Helper()
+	_, err := db.Exec(`CREATE FUNCTION test_refuse_insert() RETURNS trigger LANGUAGE plpgsql AS
+		$$ BEGIN RAISE EXCEPTION 'insert refused by test'; END $$`)
+	require.NoError(t, err)
+	done := false
+	restore = func() {
+		if done {
+			return
+		}
+		done = true
+		if _, err := db.Exec(`DROP TRIGGER IF EXISTS test_refuse_insert ON pending_key_requests`); err != nil {
+			t.Errorf("drop refuse-insert trigger: %v", err)
+		}
+		if _, err := db.Exec(`DROP FUNCTION IF EXISTS test_refuse_insert()`); err != nil {
+			t.Errorf("drop refuse-insert function: %v", err)
+		}
+	}
+	t.Cleanup(restore)
+	create := `CREATE TRIGGER test_refuse_insert BEFORE INSERT ON pending_key_requests
+		FOR EACH ROW EXECUTE FUNCTION test_refuse_insert()`
+	if atCommit {
+		create = `CREATE CONSTRAINT TRIGGER test_refuse_insert AFTER INSERT ON pending_key_requests
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_refuse_insert()`
+	}
+	_, err = db.Exec(create)
+	require.NoError(t, err)
+	return restore
+}
