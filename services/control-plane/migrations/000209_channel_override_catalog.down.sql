@@ -27,8 +27,8 @@
 --     channels the cleanup already cleared.
 --   * Bit 30 on any table, deliberately (see the restore below). The 'role'
 --     receipts stay unread and go with the table.
--- Restore is an OR of the stripped bits only, so a value changed since the up is
--- never overwritten.
+-- Restore is an OR of the stripped bits only, so an allow changed since the up is
+-- never overwritten; a deny may be re-added, which only narrows access.
 --
 -- Same lock_timeout and lock, in the same order, as the up.
 SET LOCAL lock_timeout = '3s';
