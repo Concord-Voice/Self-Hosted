@@ -130,10 +130,14 @@ func TestUpsert400BeforeAnyDBRead(t *testing.T) {
 // pool Stage B runs after the authorization verdict, so the 400 cannot be used
 // to learn a channel's type. The two 403 bodies must be the same document.
 func TestTypeBits400_UnauthorizedGets403NotTypeLeak(t *testing.T) {
-	ts, _, member, serverID := setupOwnerAndMember(t)
+	ts, owner, member, serverID := setupOwnerAndMember(t)
 	textID := ts.CreateTestChannel(t, serverID, "leak-text")
 	voiceID := ts.CreateVoiceChannel(t, serverID, "leak-voice")
 
+	// CONTROL: an authorized caller sending the same body gets the type 400 on the
+	// text channel and a 200 on the voice channel, so an always-403 handler fails.
+	requireCatalog400(t, putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, joinVoiceAllow, "0"), joinVoiceAllow)
+	require.Equal(t, http.StatusOK, putOverride(ts, channelOverridesPath(voiceID), owner.AccessToken, member.ID, joinVoiceAllow, "0").Code)
 	var bodies []map[string]interface{}
 	for _, id := range []string{textID, voiceID} {
 		w := putOverride(ts, channelOverridesPath(id), member.AccessToken, member.ID, joinVoiceAllow, "0")
@@ -166,6 +170,8 @@ func TestTypeBits400_DecidedUnderChannelLock(t *testing.T) {
 	var lockedType string
 	require.NoError(t, tx.QueryRow(`SELECT type FROM channels WHERE id = $1 FOR UPDATE`, channelID).Scan(&lockedType))
 	require.Equal(t, "voice", lockedType)
+	var holderPID int
+	require.NoError(t, tx.QueryRow(`SELECT pg_backend_pid()`).Scan(&holderPID))
 
 	var w *httptest.ResponseRecorder
 	var wg sync.WaitGroup
@@ -175,10 +181,11 @@ func TestTypeBits400_DecidedUnderChannelLock(t *testing.T) {
 		w = putOverride(ts, channelOverridesPath(channelID), owner.AccessToken, member.ID, joinVoiceAllow, "0")
 	}()
 
-	// Wait until the request is blocked behind our row lock.
+	// Wait until a backend is blocked specifically by OUR transaction's lock, so
+	// the request has passed the pool check and reached the in-tx channel lock.
 	require.Eventually(t, func() bool {
 		var n int
-		err := ts.DB.QueryRow(`SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()`).Scan(&n)
+		err := ts.DB.QueryRow(`SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, holderPID).Scan(&n)
 		return err == nil && n > 0
 	}, 10*time.Second, 25*time.Millisecond, "the upsert never blocked on the channel lock")
 

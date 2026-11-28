@@ -4471,7 +4471,7 @@ func TestPermissionBitfieldWrites_RejectNegatives(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := ts.DoRequest(tc.method, tc.path, tc.body(int64(tc.control)), testhelpers.AuthHeaders(tc.token))
-			require.Less(t, w.Code, 300, "CONTROL: the same request with PermKick must succeed; body: %s", w.Body.String())
+			require.Less(t, w.Code, 300, "CONTROL: the same request with %#x must succeed; body: %s", int64(tc.control), w.Body.String())
 
 			w = ts.DoRequest(tc.method, tc.path, tc.body(-1), testhelpers.AuthHeaders(tc.token))
 			assert.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())

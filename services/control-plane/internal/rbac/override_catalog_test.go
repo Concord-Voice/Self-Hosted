@@ -9,6 +9,8 @@ import (
 // voiceOnlyBits are bits 9, 16-21 and 28: in C_voice, not in C_text.
 var voiceOnlyBits = []int{9, 16, 17, 18, 19, 20, 21, 28}
 
+// The expected sets below derive from acceptedOverrideBitsPR1; that value is
+// fixed to the literal 0x1D7FFE08 by TestChannelTypeCatalogs_PinLiterals.
 func TestValidateOverrideBits_Matrix(t *testing.T) {
 	// Every bit 0-63 against the union Stage A accepts in PR 1.
 	for i := 0; i < 64; i++ {
@@ -41,6 +43,9 @@ func TestValidateOverrideBits_Matrix(t *testing.T) {
 func TestValidateOverrideBits_TextChannelRefusesVoiceOnly(t *testing.T) {
 	for _, channelType := range []string{"text", "bulletin", ""} {
 		accepted := acceptedChannelOverrideBits(channelType)
+		// CONTROL: text-catalog bits are accepted by the same set, so an
+		// accept-nothing validator fails this test.
+		assert.Zero(t, invalidOverrideBits(int64(PermSendMessages), int64(PermManageChannels), accepted), "%q accepts text bits", channelType)
 		for _, i := range voiceOnlyBits {
 			bit := int64(1) << i
 			assert.Equal(t, bit, invalidOverrideBits(bit, 0, accepted), "%q allow bit %d", channelType, i)
