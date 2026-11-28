@@ -3558,12 +3558,12 @@ func (h *Handler) prepareDMMessageCiphertextAttempt(c *gin.Context, tx *sql.Tx, 
 }
 
 func (h *Handler) lockDMMessageForCiphertextUpdate(c *gin.Context, tx *sql.Tx, convID, messageID, userID string) bool {
-	var authorID string
+	var authorID, messageType string
 	//nolint:gosec // G202: the filter is a compile-time constant; all values are parameterized.
 	if err := tx.QueryRowContext(c.Request.Context(),
-		`SELECT m.user_id FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2`+hiddenRangeFilter(3)+` FOR UPDATE`,
+		`SELECT m.user_id, m.type FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2`+hiddenRangeFilter(3)+` FOR UPDATE`,
 		messageID, convID, userID,
-	).Scan(&authorID); errors.Is(err, sql.ErrNoRows) {
+	).Scan(&authorID, &messageType); errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
 		return false
 	} else if err != nil {
@@ -3571,7 +3571,9 @@ func (h *Handler) lockDMMessageForCiphertextUpdate(c *gin.Context, tx *sql.Tx, c
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
 		return false
 	}
-	if authorID != userID {
+	// System rows (type != 'user') are server-authored and never user-editable,
+	// even when they record the acting user as user_id.
+	if authorID != userID || messageType != "user" {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
 		return false
 	}
@@ -4880,8 +4882,7 @@ func (h *Handler) onRingTimeout(convUUID uuid.UUID, ring *PendingCall) {
 	// Insert missed-call event row (best-effort per spec §6.1 edge cases;
 	// failure logged but doesn't block the ring-timeout cleanup).
 	if err := h.insertCallEvent(context.Background(), convUUID, callEventMissed(ring)); err != nil {
-		h.log.Error("Failed to insert missed call_event row",
-			"error", err,
+		h.logCallEventFailure("Failed to insert missed call_event row", err,
 			"conversation_id", convUUID.String(),
 			"ring_id", ring.RingID.String(),
 		)
@@ -5011,8 +5012,7 @@ func (h *Handler) DeclineDMCall(c *gin.Context) {
 		defer ring.finalizeTerminal()
 		// Insert declined-call event row (best-effort).
 		if err := h.insertCallEvent(c.Request.Context(), convUUID, callEventDeclined(ring)); err != nil {
-			h.log.Error("Failed to insert declined call_event row",
-				"error", err,
+			h.logCallEventFailure("Failed to insert declined call_event row", err,
 				"conversation_id", convUUID.String(),
 				"ring_id", ring.RingID.String(),
 			)
@@ -5076,8 +5076,7 @@ func (h *Handler) CancelDMCall(c *gin.Context) {
 	defer ring.finalizeTerminal()
 
 	if err := h.insertCallEvent(c.Request.Context(), convUUID, callEventCanceled(ring)); err != nil {
-		h.log.Error("Failed to insert canceled call_event row",
-			"error", err,
+		h.logCallEventFailure("Failed to insert canceled call_event row", err,
 			"conversation_id", convUUID.String(),
 			"ring_id", ring.RingID.String(),
 		)
@@ -5546,8 +5545,7 @@ func (h *Handler) HandleUserDisconnect(userID uuid.UUID) {
 		}
 		defer ring.finalizeTerminal()
 		if err := h.insertCallEvent(context.Background(), convUUID, callEventCanceled(ring)); err != nil {
-			h.log.Error("Failed to insert canceled call_event row on WS disconnect",
-				"error", err,
+			h.logCallEventFailure("Failed to insert canceled call_event row on WS disconnect", err,
 				"conversation_id", convUUID.String(),
 				"ring_id", ring.RingID.String(),
 				"user_id", userID.String(),
