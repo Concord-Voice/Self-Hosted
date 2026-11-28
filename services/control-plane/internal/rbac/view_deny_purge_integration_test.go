@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Security#67 path 9: a plain channel VIEW deny written through the override
+// A plain channel VIEW deny written through the override
 // route purges the denied member's wrapped key and pending key request in the
 // same transaction and records a revocation. A member who keeps VIEW keeps both.
 func TestUpsertChannelOverride_ViewDenyPurgesKeysAndPending(t *testing.T) {

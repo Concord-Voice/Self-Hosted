@@ -125,6 +125,16 @@ func TestGetVisibleChannelIDsTx_NonMemberSeesNothing(t *testing.T) {
 	assert.Equal(t, []string{}, ids)
 }
 
+func TestGetVisibleChannelIDsTx_NilTransactionFails(t *testing.T) {
+	resolver, ts := setupResolver(t)
+	owner := ts.CreateTestUser(t, "vistxnilowner")
+	serverID := ts.CreateTestServer(t, owner.ID, "Visibility Tx Nil Server")
+
+	ids, err := resolver.GetVisibleChannelIDsTx(context.Background(), nil, serverID, owner.ID)
+	require.EqualError(t, err, "visible channels transaction unavailable")
+	assert.Nil(t, ids)
+}
+
 // TestVisibleChannelIDs_AgreesWithViewerFilter pins the batch visibility read
 // to the distribution-admission filter. The two decide the owner and
 // Administrator bypasses in different code (Go against SQL), so a divergence
