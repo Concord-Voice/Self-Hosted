@@ -16,7 +16,7 @@ Channel-key access must match effective channel VIEW. A member who cannot view a
 | 1 | `GetChannelKeys` (`internal/channels/handlers.go:2319`) | `channelKeyAccess`, 403 without VIEW | closed; tested (`TestGetChannelKeys_HiddenChannelDeniedToMember`) |
 | 2 | `GetUnifiedKeys` (`:3648`) | `channelKeyAccess`; no VIEW falls through to the DM branch, which returns 404 | closed; **no test** |
 | 3 | auto-enroll (`getChannelKeyResponse` `:3949`, insert `:3714`) | reached only past path 2's gate, but the insert runs later on the pool with no lock | gated; **race** (below); **no test** |
-| 4 | `RequestRewrap` (`:3785`) | `channelKeyAccess`, 404 like an unknown context | closed; tested (`TestRequestRewrap_HiddenChannelDeniedMemberNoOracle`) |
+| 4 | `RequestRewrap` (`:3785`) | `channelKeyAccess`, 404 like an unknown context; the enroll insert (`enrollChannelRewrap`) then runs on the pool with no lock | gated; tested (`TestRequestRewrap_HiddenChannelDeniedMemberNoOracle`); **race**, the same as path 3 (below) |
 | 5 | `ValidateEpochs` (`:5184`) | `channelKeyAccess`; a hidden channel lands only in `access_lost`, and no revocation metadata is read | closed; **no test** |
 | 6 | `GetPendingKeyRequests` → `pendingKeyRequestsPage` (`internal/channels/pending_keys_page.go:245`) | caller VIEW and requester VIEW, live, fails closed (`:335-358`, `:389-392`, `:414-416`) | closed when the resolver is wired (`:403-407` treat every channel as visible on a nil resolver) |
 | 7 | key distribution (`admitChannelKeyTargetsTx` `:2716`, unified POST `:4362`) | recipients filtered by `FilterVisibleUserIDsForChannelTx` before the insert (`:2723`) | closed when the resolver is wired (`:2720-2721` admit every member on a nil resolver) |
@@ -66,6 +66,8 @@ Channel-key access must match effective channel VIEW. A member who cannot view a
 ### Path 3: auto-enroll
 
 Move the auto-enroll insert (`internal/channels/handlers.go:3714`) into the same shape: a bounded transaction that takes `LockServerVisibilityCapture` first and re-checks the caller with `FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, channelID, []string{userID})`. It inserts only if the caller is still a viewer, uses `ExecContext`, and checks the `RowsAffected` error it discards today (`:3718`). The response is unchanged: still the 404-plus-pending shape. Only the insert moves under the lock.
+
+`RequestRewrap`'s channel enroll (`enrollChannelRewrap`, path 4) has the same race, so its insert moves under the lock too: it uses the same locked insert on the request context. Its response is unchanged (202). The DM branch is not changed.
 
 ### Decisions recorded
 

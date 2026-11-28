@@ -3694,16 +3694,16 @@ func (h *Handler) GetUnifiedKeys(c *gin.Context) {
 // call shape to enrollChannelRewrap / enrollDMRewrap and the
 // getChannelKeyResponse / getDMKeyResponse auto-enroll paths.
 //
-// Used by RequestRewrap (explicit POST /rewrap path) and by
-// getChannelKeyResponse / getDMKeyResponse (auto-enroll on 404 path).
+// Used by RequestRewrap (explicit POST /rewrap path). The channel kind runs
+// enrollPendingChannel, the same locked insert the auto-enroll path uses.
 // Logging is delegated to callers — they have different log contexts.
-func (h *Handler) enrollPending(kind, contextID, userID string) (inserted bool, err error) {
+func (h *Handler) enrollPending(ctx context.Context, kind, contextID, userID string) (inserted bool, err error) {
 	var query string
 	switch kind {
 	case "channel":
-		query = `INSERT INTO pending_key_requests (channel_id, user_id)
-		         VALUES ($1, $2)
-		         ON CONFLICT (channel_id, user_id) DO NOTHING`
+		// The row is inserted only under the server visibility lock, after a
+		// fresh VIEW re-check, so a concurrent VIEW removal cannot leave it behind.
+		return h.enrollPendingChannel(ctx, contextID, userID)
 	case "dm":
 		query = `INSERT INTO dm_pending_key_requests (conversation_id, user_id)
 		         VALUES ($1, $2)
@@ -3891,7 +3891,7 @@ func (h *Handler) RequestRewrap(c *gin.Context) {
 // Extracted from RequestRewrap to keep cognitive complexity under the SonarQube
 // S3776 threshold of 15 and eliminate code duplication with enrollDMRewrap.
 func (h *Handler) enrollChannelRewrap(c *gin.Context, contextID, userID string) {
-	inserted, enrollErr := h.enrollPending("channel", contextID, userID)
+	inserted, enrollErr := h.enrollPending(c.Request.Context(), "channel", contextID, userID)
 	if enrollErr != nil {
 		h.log.Error("re_wrap_request: channel enrollment insert failed",
 			"kind", "re_wrap_insert_db_error",

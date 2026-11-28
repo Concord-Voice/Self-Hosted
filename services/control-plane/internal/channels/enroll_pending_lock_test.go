@@ -128,3 +128,69 @@ func requireVisibilityLockWaiter(t *testing.T, db *sql.DB, key int64) {
 		return err == nil && waiting > 0
 	}, 5*time.Second, 10*time.Millisecond, "enrollPendingChannel never waited on the visibility lock")
 }
+
+func TestRequestRewrap_WaitsForConcurrentViewRemoval(t *testing.T) {
+	ts, _, serverID, channelID := setupEncryptedChannel(t)
+	ctx := context.Background()
+	member := ts.CreateTestUser(t, "rewraprace")
+	allowed := ts.CreateTestUser(t, "rewrapraceallowed")
+	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
+	ts.AddMemberToServer(t, serverID, allowed.ID, roleMember)
+	rewrapPath := "/api/v1/e2ee/keys/" + channelID + "/rewrap"
+	lockKey, err := rbac.ServerVisibilityCaptureAdvisoryKey(serverID)
+	require.NoError(t, err)
+
+	blocker, err := ts.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	status := make(chan int, 1)
+	started := false
+	defer func() {
+		// Release the blocker before joining the request, so a failed
+		// assertion cannot leave it waiting on the lock.
+		if rbErr := blocker.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			t.Errorf("rollback blocker: %v", rbErr)
+		}
+		if started {
+			select {
+			case <-status:
+			case <-time.After(10 * time.Second):
+				t.Errorf("the rewrap request did not return")
+			}
+		}
+	}()
+	require.NoError(t, rbac.LockServerVisibilityCapture(ctx, blocker, serverID))
+	_, err = blocker.ExecContext(ctx,
+		`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+		 VALUES ($1, $2, 'user', $3, 0, $4)`,
+		uuid.New().String(), channelID, member.ID, int64(rbac.PermViewTextChannels))
+	require.NoError(t, err)
+
+	started = true
+	go func() {
+		status <- ts.DoRequest("POST", rewrapPath, nil, testhelpers.AuthHeaders(member.AccessToken)).Code
+	}()
+	requireVisibilityLockWaiter(t, ts.DB, lockKey)
+	select {
+	case code := <-status:
+		started = false
+		t.Fatalf("the rewrap request returned %d while the visibility lock was held", code)
+	default:
+	}
+
+	require.NoError(t, blocker.Commit())
+	var code int
+	select {
+	case code = <-status:
+		started = false
+	case <-time.After(10 * time.Second):
+		t.Fatal("the rewrap request did not finish after the lock was released")
+	}
+	assert.Equal(t, http.StatusAccepted, code, "the rewrap response is unchanged")
+	assert.Zero(t, autoEnrollPendingCount(t, ts, channelID, member.ID),
+		"a view removal that commits while the rewrap enroll waits leaves no request")
+
+	// Control: a member who can still view the channel is enrolled.
+	enroll := ts.DoRequest("POST", rewrapPath, nil, testhelpers.AuthHeaders(allowed.AccessToken))
+	assert.Equal(t, http.StatusAccepted, enroll.Code, "body: %s", enroll.Body.String())
+	assert.Equal(t, 1, autoEnrollPendingCount(t, ts, channelID, allowed.ID))
+}

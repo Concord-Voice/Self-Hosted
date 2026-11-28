@@ -142,6 +142,7 @@ git commit -m "fix: create join key requests only for channels the joiner can vi
 **Interfaces:**
 - Consumes: `rbac.LockServerVisibilityCapture`; `(*rbac.Resolver).FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, channelID string, candidates []string) ([]string, error)`.
 - Produces: `func (h *Handler) enrollPendingChannel(ctx context.Context, channelID, userID string) (inserted bool, err error)`. It reads `server_id` on the pool, then `BeginTx`, the lock, the one-user viewer filter, and `ExecContext` insert only when the user is still a viewer, then commit. A nil resolver fails closed (no insert). `enrollPending` keeps the DM branch, and both branches now return the `RowsAffected` error instead of discarding it.
+- `RequestRewrap`'s channel enroll (`enrollChannelRewrap`) moves under the lock too: its channel insert runs through `enrollPendingChannel` on the request context, the response is unchanged and the DM branch is not changed. Test: `TestRequestRewrap_WaitsForConcurrentViewRemoval`.
 
 - [ ] **Step 1: Write the failing tests**
 
