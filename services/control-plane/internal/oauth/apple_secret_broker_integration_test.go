@@ -327,3 +327,26 @@ func TestSignClientSecret_SignerErrorDoesNotBurnState(t *testing.T) {
 	third := postBroker(rig, "apple", body)
 	assert.Equal(t, http.StatusUnauthorized, third.Code)
 }
+
+// A state record that is not valid JSON must fail closed as invalid_state,
+// without mutating the record (spec F2) or burning the one-shot key.
+func TestSignClientSecret_CorruptStateRecord(t *testing.T) {
+	rig := newBrokerRig(t, false)
+	ctx := context.Background()
+	state := fmt.Sprintf("corrupt-state-%d", time.Now().UnixNano())
+	require.NoError(t, rig.Redis.Set(ctx, "sso_state:"+state, "not-json{", 10*time.Minute).Err())
+
+	w := postBroker(rig, "apple", fmt.Sprintf(`{"state":%q}`, state))
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	var body map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, "invalid_state", body["error_code"])
+
+	exists, err := rig.Redis.Exists(ctx, "sso_state:"+state).Result()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, exists, "state record must not be mutated")
+	issued, err := rig.Redis.Exists(ctx, "sso_state_secret_issued:"+state).Result()
+	require.NoError(t, err)
+	assert.EqualValues(t, 0, issued, "one-shot key must not be set")
+	assert.NotContains(t, rig.LogBuf.String(), "apple_client_secret_minted")
+}
