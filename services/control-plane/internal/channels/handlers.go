@@ -1581,9 +1581,11 @@ func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request synce
 type syncedChannelMoveState struct {
 	syncMove    bool
 	typeChanged bool
-	// stripToType is a voice-to-non-voice change on a channel that is not
-	// synced: its overrides are masked to the new type set (#452 D-M11). A
-	// synced channel is left to the category copy, which masks to the type.
+	// stripToType is a voice-to-non-voice change that this request does not
+	// re-copy from a category: the channel's overrides are masked to the new
+	// type set (#452 D-M11). That covers an unsynced channel and a synced one
+	// that stays in its category. A synced move to a new category is re-copied
+	// by ReplaceCategoryOverridesForChannelsTx, which masks to the type itself.
 	stripToType bool
 	candidates  rbac.ChannelKeyCandidates
 }
@@ -1642,7 +1644,7 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 		syncMove:    locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
 		typeChanged: locked.IsVoice != (request.update.Type == "voice"),
 	}
-	state.stripToType = state.typeChanged && locked.IsVoice && !locked.SyncPermissions
+	state.stripToType = state.typeChanged && locked.IsVoice && !state.syncMove
 	if !state.syncMove && !state.typeChanged {
 		return state, nil
 	}
