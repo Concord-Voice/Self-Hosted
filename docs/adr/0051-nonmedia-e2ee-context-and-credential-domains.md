@@ -55,7 +55,7 @@ For credential legacy-status, ADR-0045's bounded trusted-control-plane authoriza
 ["concord-account-authority",2,"credential-signed","<type>","<canonical-inner-b64>","<p384-p1363-signature-b64>"]
 ```
 
-`canonical-inner-b64` is standard padded base64 of the exact canonical inner-array bytes. `p384-p1363-signature-b64` is standard padded base64 of the 96-byte IEEE P1363 encoding of an RSK P-384 ECDSA/SHA-384 signature over those exact inner bytes. A client rejects a noncanonical outer array, a type that differs from the inner tag, a noncanonical base64 field, a signature of any other length or encoding, a signer without the tag's distinct scope, or any re-encoding mismatch. This proposed envelope and its new scopes do not extend v1's closed registry until the pending decisions below are approved.
+`canonical-inner-b64` is standard padded base64 of the exact canonical inner-array bytes. `p384-p1363-signature-b64` is standard padded base64 of the 96-byte IEEE P1363 encoding of an RSK P-384 ECDSA/SHA-384 signature over those exact inner bytes. A client rejects a noncanonical outer array, a type that differs from the inner tag, a noncanonical base64 field, a signature of any other length or encoding, a signature that is not in low-S form (`0 < r < n` and `0 < s <= n/2`), a signer without the tag's distinct scope, or any re-encoding mismatch. This proposed envelope and its new scopes do not extend v1's closed registry until the pending decisions below are approved.
 
 The proposed authority-owned credential publication inner array is:
 
