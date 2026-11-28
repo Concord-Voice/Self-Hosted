@@ -2597,9 +2597,13 @@ func (h *Handler) upsertChannelOverrideTx(
 		return err
 	}
 	state.supersededTemporaryGrant = superseded
-	// After the temporary-grant lock: that one is FOR UPDATE on the same row,
-	// so the prior read's NO KEY UPDATE never upgrades a lock this transaction
-	// holds.
+	// After the temporary-grant lock, which is FOR UPDATE on the same row. The
+	// prior read here takes NO KEY UPDATE; on the ordinary path the bit-62
+	// strip below may then take FOR UPDATE on that same row, upgrading the lock
+	// inside this transaction. That is safe: no foreign key references
+	// channel_permission_overrides and nothing takes KEY SHARE on it, and every
+	// other writer of the row holds this channel's row lock first, so no other
+	// transaction can hold a lock the upgrade would wait on.
 	if state.gateOutcome, err = h.requireOverrideGate(ctx, tx, g, overrideGateInput{
 		priorQuery: channelOverridePriorAllowQuery, parentID: req.channelID, req: req.request,
 		actorID: req.userID, confirm: req.confirm,
