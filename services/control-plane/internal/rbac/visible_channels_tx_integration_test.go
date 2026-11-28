@@ -211,6 +211,19 @@ func TestVisibleChannelIDs_AgreesWithViewerFilter(t *testing.T) {
 			visible: true,
 		},
 		{
+			name: "default role carries administrator, user view deny",
+			setup: func(t *testing.T, f fixture) string {
+				_, err := ts.DB.Exec(`UPDATE roles SET permissions = permissions | $2::bigint WHERE id = $1`,
+					f.defaultRoleID, int64(rbac.PermAdministrator))
+				require.NoError(t, err)
+				for ch, bit := range f.channels {
+					ts.CreateChannelOverride(t, ch, "user", f.member.ID, 0, bit)
+				}
+				return f.member.ID
+			},
+			visible: true,
+		},
+		{
 			name: "role allow",
 			setup: func(t *testing.T, f fixture) string {
 				stripDefaultView(t, f)
