@@ -2603,9 +2603,11 @@ func (h *Handler) upsertChannelOverrideTx(
 		return err
 	}
 	// Stage B, authoritative (#452 D-M11, U15): after the authorization and
-	// gate verdicts, before any write, against the type read under the
-	// channel's FOR UPDATE lock. A type change takes the server visibility
-	// lock first, so it cannot land between this read and the write.
+	// gate verdicts, before any write, against the type that
+	// lockChannelOverrideAuthority read under its FOR UPDATE lock on the
+	// channel row. This transaction holds that row lock until commit, so the
+	// type cannot change between this check and the write. A type change also
+	// takes the server visibility lock first.
 	if invalid := invalidOverrideBits(req.request.Allow, req.request.Deny, acceptedChannelOverrideBits(channelType)); invalid != 0 {
 		return errOverrideBitsInvalidForChannelType{invalid: invalid}
 	}
@@ -3568,6 +3570,10 @@ func revalidateChannelPermissionSyncTx(ctx context.Context, tx *sql.Tx, serverID
 	return nil
 }
 
+// replaceChannelOverridesForSyncTx replaces one channel's overrides with its
+// category's rows. Each copied allow and deny is masked to the child's type set
+// (#452 D-M11, I9): C_voice for a voice child, C_text for every other type,
+// NULL included. A row that masks to zero is kept.
 func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID, categoryID string) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE channels SET sync_permissions = TRUE WHERE id = $1`, channelID); err != nil {
 		return fmt.Errorf("enable channel permission sync: %w", err)
@@ -3577,14 +3583,18 @@ func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
-		SELECT gen_random_uuid(), $1, target_type, target_id, allow, deny
+		SELECT gen_random_uuid(), $1, category.target_type, category.target_id,
+			category.allow & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
+			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
 		FROM category_permission_overrides AS category
+		JOIN channels AS ch ON ch.id = $1
 		WHERE category.category_id = $2
 		  AND (category.target_type <> 'role' OR EXISTS (
 			SELECT 1 FROM roles AS role
 			JOIN channel_groups AS category_group ON category_group.server_id = role.server_id
 			WHERE category_group.id = $2 AND role.id = category.target_id
-		  ))`, channelID, categoryID); err != nil {
+		  ))`, channelID, categoryID,
+		int64(VoiceChannelOverridablePermissions), int64(TextChannelOverridablePermissions)); err != nil {
 		return fmt.Errorf("copy category overrides for sync: %w", err)
 	}
 	return nil
@@ -3746,6 +3756,9 @@ func (h *Handler) syncedChannelsForCategory(
 	return all, voice, nil
 }
 
+// replaceCategoryOverridesForChannelsTx replaces each listed child's overrides
+// with the category's rows, masked per child to its type set like
+// replaceChannelOverridesForSyncTx (#452 D-M11, I9).
 func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string) error {
 	if len(channelIDs) == 0 {
 		return nil
@@ -3758,8 +3771,11 @@ func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
-		SELECT gen_random_uuid(), child.channel_id, category.target_type, category.target_id, category.allow, category.deny
+		SELECT gen_random_uuid(), child.channel_id, category.target_type, category.target_id,
+			category.allow & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
+			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
 		FROM unnest($1::uuid[]) AS child(channel_id)
+		JOIN channels AS ch ON ch.id = child.channel_id
 		CROSS JOIN category_permission_overrides AS category
 		WHERE category.category_id = $2
 		  AND (category.target_type <> 'role' OR EXISTS (
@@ -3767,7 +3783,8 @@ func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 			JOIN channel_groups AS category_group ON category_group.server_id = role.server_id
 			WHERE category_group.id = $2 AND role.id = category.target_id
 		  ))
-	`, pq.Array(channelIDs), categoryID); err != nil {
+	`, pq.Array(channelIDs), categoryID,
+		int64(VoiceChannelOverridablePermissions), int64(TextChannelOverridablePermissions)); err != nil {
 		return fmt.Errorf("write synced category overrides: %w", err)
 	}
 	return nil
