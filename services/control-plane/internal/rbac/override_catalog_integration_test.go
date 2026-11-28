@@ -138,7 +138,7 @@ func TestTypeBits400_UnauthorizedGets403NotTypeLeak(t *testing.T) {
 	// text channel and a 200 on the voice channel, so an always-403 handler fails.
 	requireCatalog400(t, putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, joinVoiceAllow, "0"), joinVoiceAllow)
 	require.Equal(t, http.StatusOK, putOverride(ts, channelOverridesPath(voiceID), owner.AccessToken, member.ID, joinVoiceAllow, "0").Code)
-	var bodies []map[string]interface{}
+	bodies := make([]map[string]interface{}, 0, 2)
 	for _, id := range []string{textID, voiceID} {
 		w := putOverride(ts, channelOverridesPath(id), member.AccessToken, member.ID, joinVoiceAllow, "0")
 		require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
