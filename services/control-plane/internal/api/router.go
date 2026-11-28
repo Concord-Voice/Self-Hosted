@@ -3239,8 +3239,20 @@ func NewRouter(
 	// wiring-order guard, which is exactly the kind of assertion that should
 	// not be defeated by an unrelated change.
 	presenceCloser := closePresenceWorkers
+	// The #452 administrator override cleanup starts here: after
+	// requirePresenceRecheckWired, once the RBAC handler is fully wired, and
+	// after hub.Run, because its post-commit effects deliver through the
+	// presence executor and the hub. The closer stops it and waits for it
+	// BEFORE presenceCloser, which closes the executor, and so before the
+	// caller's hub.Shutdown. Its own cancel, rather than the lifecycle context
+	// alone, keeps that wait from depending on the caller cancelling first.
+	cleanupCtx, stopAdministratorOverrideCleanup := context.WithCancel(lifecycleCtx)
+	waitAdministratorOverrideCleanup := rbac.StartAdministratorOverrideCleanup(
+		cleanupCtx, rbacHandler, rbac.AdministratorOverrideCleanupInterval)
 	closePresenceWorkers = func() {
 		readinessProber.Stop()
+		stopAdministratorOverrideCleanup()
+		waitAdministratorOverrideCleanup()
 		presenceCloser()
 		authHandler.CloseRecoveryJobs()
 	}

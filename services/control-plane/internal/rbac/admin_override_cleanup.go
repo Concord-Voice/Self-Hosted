@@ -2,9 +2,12 @@ package rbac
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/lib/pq"
@@ -319,4 +322,208 @@ func (h *Handler) cleanChannelAdministratorOverrides(ctx context.Context, server
 			"server_id", serverID, "channel_id", channelID, "error", err)
 	}
 	return nil
+}
+
+// Schedule and bound of the administrator override cleanup runner (#452 §7.1).
+const (
+	// AdministratorOverrideCleanupInterval is the period between passes.
+	AdministratorOverrideCleanupInterval = 10 * time.Minute
+	// administratorOverrideCleanupFirstDelay delays the first pass so that it
+	// does not compete with boot.
+	administratorOverrideCleanupFirstDelay = 30 * time.Second
+	// administratorOverrideCleanupBatch bounds one discovery query.
+	administratorOverrideCleanupBatch = 100
+)
+
+// administratorOverrideCleanupLockDomain is the domain of the runner's session
+// advisory key. It is disjoint from "rbac_visibility_capture\x00", so the
+// runner's key never equals a visibility transaction's key.
+const administratorOverrideCleanupLockDomain = "rbac_admin_override_cleanup\x00"
+
+// administratorOverrideCleanupAdvisoryKey derives the runner's single-flight
+// key as ServerVisibilityCaptureAdvisoryKey derives its own: the first eight
+// bytes of SHA-256 over the domain string, big-endian.
+func administratorOverrideCleanupAdvisoryKey() int64 {
+	digest := sha256.Sum256([]byte(administratorOverrideCleanupLockDomain))
+	// PostgreSQL advisory locks accept signed int64 keys; preserve all digest bits.
+	return int64(binary.BigEndian.Uint64(digest[:8])) //nolint:gosec // bit-preserving conversion into the signed advisory key space
+}
+
+// discoverAdministratorOverrideChannelsQuery finds the channels that still
+// hold a bit-62 allow or deny that the cleanup may change. It reads the pool
+// with no lock; each channel's transaction re-reads its rows under the
+// visibility lock. The move_granted user rows are excluded because the strip
+// skips them, so a channel whose only bit-62 row is a move grant cannot keep
+// the runner alive. The keyset cursor ($1, $2) pages past a full batch, so a
+// channel that keeps failing cannot starve the channels after it.
+const discoverAdministratorOverrideChannelsQuery = `
+	SELECT DISTINCT c.server_id::text, o.channel_id::text
+	FROM channel_permission_overrides o
+	JOIN channels c ON c.id = o.channel_id
+	WHERE ((o.allow | o.deny) & $3::bigint) <> 0
+	  AND NOT (o.target_type = 'user' AND o.is_temporary AND COALESCE(o.temporary_reason, '') = 'move_granted')
+	  AND (c.server_id::text, o.channel_id::text) > ($1::text, $2::text)
+	ORDER BY 1, 2
+	LIMIT $4`
+
+// administratorOverrideChannel is one channel that discovery found.
+type administratorOverrideChannel struct {
+	serverID  string
+	channelID string
+}
+
+// StartAdministratorOverrideCleanup starts the runner that removes the legacy
+// bit-62 (Administrator) channel overrides (#452 §7.1). The first pass runs
+// 30 s after the start, and each later pass runs one interval after the one
+// before. The runner stops for the life of the process after the first pass
+// that finds no channel, and logs admin_override_cleanup_complete once. The
+// NOT VALID CHECK keeps a new bit-62 row from appearing.
+//
+// A pass runs only while it holds a session advisory lock on a dedicated
+// connection, so one instance cleans at a time. Correctness does not depend on
+// that lock, because each channel's transaction re-reads its rows under the
+// visibility lock. A failed channel is logged with its failure_class and
+// retried on the next pass. Nothing is fatal.
+//
+// Start it only after h is fully wired. To stop it, cancel ctx, then call
+// wait before the presence executor's Close and before hub.Shutdown: the
+// post-commit effects of a cleaned channel deliver through both.
+func StartAdministratorOverrideCleanup(ctx context.Context, h *Handler, interval time.Duration) (wait func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(administratorOverrideCleanupFirstDelay)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			if h.runAdministratorOverrideCleanupPass(ctx) {
+				return
+			}
+			timer.Reset(interval)
+		}
+	}()
+	return func() { <-done }
+}
+
+// runAdministratorOverrideCleanupPass runs one pass under the single-flight
+// lock. It returns true only when the pass found no channel to clean.
+func (h *Handler) runAdministratorOverrideCleanupPass(ctx context.Context) bool {
+	conn, err := h.db.Conn(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			h.log.Error("Administrator override cleanup could not reserve its lock connection",
+				"failure_class", failureClassAdminOverrideCleanupDiscovery, "error", err)
+		}
+		return false
+	}
+	defer func() {
+		if err := conn.Close(); err != nil {
+			h.log.Warn("Administrator override cleanup lock connection close failed", "error", err)
+		}
+	}()
+	key := administratorOverrideCleanupAdvisoryKey()
+	var acquired bool
+	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&acquired); err != nil {
+		if ctx.Err() == nil {
+			h.log.Error("Administrator override cleanup lock failed",
+				"failure_class", failureClassAdminOverrideCleanupDiscovery, "error", err)
+		}
+		return false
+	}
+	if !acquired {
+		h.log.Info("Administrator override cleanup is running on another instance; retrying on the next pass")
+		return false
+	}
+	defer func() {
+		// The pass context can be cancelled by now. The unlock still runs, so
+		// the connection goes back to the pool without the session lock.
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, key); err != nil {
+			h.log.Warn("Administrator override cleanup unlock failed", "error", err)
+		}
+	}()
+
+	found, cleaned, failed, err := h.cleanAdministratorOverrideChannels(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			h.log.Error("Administrator override cleanup discovery failed",
+				"failure_class", failureClassAdminOverrideCleanupDiscovery, "error", err)
+		}
+		return false
+	}
+	if found == 0 {
+		h.log.Info("admin_override_cleanup_complete")
+		return true
+	}
+	h.log.Info("Administrator override cleanup pass finished",
+		"channels_found", found, "channels_cleaned", cleaned, "channels_failed", failed)
+	return false
+}
+
+// cleanAdministratorOverrideChannels pages through discovery in batches of
+// administratorOverrideCleanupBatch and cleans each channel in turn. It
+// returns how many channels discovery found, how many were cleaned and how
+// many failed. errNothingToClean is a success that cleaned nothing: the
+// channel had no row left by the time its transaction read it.
+//
+// Each channel runs on a context that shutdown does not cancel, so a channel
+// that has started finishes its commit and its post-commit delivery. The pass
+// stops between channels. The shutdown stage that waits for the runner bounds
+// that wait.
+func (h *Handler) cleanAdministratorOverrideChannels(ctx context.Context) (found, cleaned, failed int, err error) {
+	channelCtx := context.WithoutCancel(ctx)
+	var cursor administratorOverrideChannel
+	for {
+		batch, err := h.discoverAdministratorOverrideChannels(ctx, cursor)
+		if err != nil {
+			return found, cleaned, failed, err
+		}
+		found += len(batch)
+		for _, ch := range batch {
+			if err := ctx.Err(); err != nil {
+				// Shutdown: the caller logs nothing for a cancelled pass.
+				return found, cleaned, failed, err
+			}
+			switch err := h.cleanChannelAdministratorOverrides(channelCtx, ch.serverID, ch.channelID); {
+			case err == nil:
+				cleaned++
+			case errors.Is(err, errNothingToClean):
+			default:
+				// cleanChannelAdministratorOverrides logged it with its
+				// failure_class. The next pass retries the channel.
+				failed++
+			}
+		}
+		if len(batch) < administratorOverrideCleanupBatch {
+			return found, cleaned, failed, nil
+		}
+		cursor = batch[len(batch)-1]
+	}
+}
+
+// discoverAdministratorOverrideChannels reads one discovery batch after cursor.
+func (h *Handler) discoverAdministratorOverrideChannels(ctx context.Context, cursor administratorOverrideChannel) ([]administratorOverrideChannel, error) {
+	rows, err := h.db.QueryContext(ctx, discoverAdministratorOverrideChannelsQuery,
+		cursor.serverID, cursor.channelID, int64(PermAdministrator), administratorOverrideCleanupBatch)
+	if err != nil {
+		return nil, fmt.Errorf("discover administrator override channels: %w", err)
+	}
+	var batch []administratorOverrideChannel
+	for rows.Next() {
+		var ch administratorOverrideChannel
+		if err := rows.Scan(&ch.serverID, &ch.channelID); err != nil {
+			return nil, fmt.Errorf("scan administrator override channel: %w", errors.Join(err, rows.Close()))
+		}
+		batch = append(batch, ch)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate administrator override channels: %w", errors.Join(err, rows.Close()))
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close administrator override channels: %w", err)
+	}
+	return batch, nil
 }
