@@ -78,19 +78,17 @@ calls with zero behavior change. When unsure, fetch — it is cheap.
 
 ## How (Context7 MCP — repo-portable)
 
-The caller dispatches a fresh researcher session with only the public library name,
-version and API question. Never include secrets, credentials or repository contents in the question; strip them before dispatch. Verify that the host gives the researcher only the two
-Context7 operations, with no checkout, source attachments or inherited conversation.
-Keep repository inspection with the caller.
+The caller dispatches the `researcher` role per [Native dispatch](lifecycle-agent-dispatch.md#native-dispatch),
+with the public library name, version and API question. Never include secrets, credentials or
+repository contents in the question; strip them before dispatch. Keep repository inspection with
+the caller.
 
-1. In the documentation session, discover the configured Context7 operations
-   `resolve-library-id` and `query-docs`. Use the advertised schemas.
-2. Resolve the library, select its pinned version when available and query the API.
-3. Return the library ID, version and cited documentation URL. Identify gaps or a
-   version mismatch. The caller supplies the citations to the repository-reading
-   roles that need them. If isolation, a lookup or a citation is missing, record
-   the gap and leave the dependent design or implementation pending. Continue
-   independent work.
+1. The researcher resolves the library with the Context7 `resolve-library-id` operation.
+2. It queries the pinned version's documentation with `query-docs`.
+3. It returns the library ID, version and cited documentation URL, and names any gap
+   or version mismatch. The caller supplies the citations to the roles that need them.
+   If the researcher cannot reach Context7, record the failed lookup in the plan and
+   continue. Never build a shell command from a library name or question.
 
 Record what you fetched: add the resolved library-id + doc URL to the issue's
 `## References` (issue-creation) or note it in the plan / task notes (dev-lifecycle).
@@ -104,7 +102,7 @@ Record what you fetched: add the resolved library-id + doc URL to the issue's
 | "I'll fetch the docs later, before I commit." | "Later" is the deferral that never fires under pressure. Fetch BEFORE you design / write the dependency code. |
 | "I already know this API." | The org rule is explicit: use Context7 *even when you think you know* — your training data may predate the pinned version. |
 | "The library isn't named in the issue." | The trigger is the file surface / API you touch, not the issue's wording. |
-| "Context7 tools aren't loaded." | Verify the two documentation tools in the isolated researcher session and record any unavailable lookup. |
+| "Context7 tools aren't loaded." | Dispatch the researcher. If it cannot reach Context7 either, record the failed lookup and continue. |
 
 ## Red flags — STOP and fetch
 
