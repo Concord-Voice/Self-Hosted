@@ -97,10 +97,9 @@ decisions.
 
 - **You do not implement.** No production code. Spec, plan, and design docs only.
 - **Verify third-party APIs with current Context7 documentation.** Use the
-   cited documentation returned by the isolated researcher. If a source is
-   missing, give the caller the public library name, version and API question
-   for a fresh documentation session. Leave work that depends on that source
-   pending until the caller supplies the citation. Keep repository evidence here.
+   cited documentation returned by the researcher. If a source is
+   missing, ask the caller for a researcher lookup of the public library name,
+   version and API question, and say which decision depends on it. Keep repository evidence here.
 - **Never weaken a security invariant to simplify a design.** If an invariant makes
   the design hard, say the design is hard.
 
