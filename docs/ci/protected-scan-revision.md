@@ -16,13 +16,14 @@ The protected final verifier requires schema v2's parent to match the locally in
 
 The protected Sonar caller and child accept the existing v1 envelope and the exact v2 envelope with a required, well-formed `merge_base_sha`. That field remains inside the canonical payload and its OIDC audience digest. The child also requires the v2 merge base on protected main's first-parent history before preparing source; all existing caller identity, job, coverage, and current-PR checks still apply. The final verifier retains its narrowly bounded v1 policy compatibility and independently checks actual merge-parent equality.
 
-For v2 Go coverage, the importer fetches the signed selection's merge and
-verifies its ordered parents before comparing regular Go files with the PR head.
-It drops a differing record only when the authenticated OIDC event SHA names
-that merge, the merge entry matches its trusted first parent, and the head entry
-matches the historical branch point at that path. A present event SHA must match
-the selected merge. Without the claim, all covered files must match the PR head.
-The build still tests the synthetic merge with its existing database fixtures.
+For v2 Go coverage, the importer requires the authenticated OIDC event SHA to
+match the signed selection's merge. The coverage producer checks out the event
+revision, while the selection reads the live PR merge. The importer fetches the
+verified merge and checks its ordered parents before comparing regular Go files
+with the PR head. It drops a differing record only when the merge entry matches
+its trusted first parent and the head entry matches the historical branch point
+at that path. The build still tests the synthetic merge with its existing
+database fixtures. V1 retains its existing validation.
 
 Protected fork PRs follow the same checkout checks. The upstream SARIF upload action can retain event attribution for forks despite explicit ref and SHA overrides. A mismatched fork upload remains rejected by the verifier; this change makes no new fork attribution guarantee. Green offline fixtures establish the workflow contract, not successful live uploads.
 

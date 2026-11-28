@@ -354,23 +354,11 @@ class PrepareTest(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.Reject, "Go coverage source not in signed merge tree"):
             self.prepare()
 
-    def test_schema_v2_without_caller_event_keeps_matching_sources(self):
+    def test_schema_v2_requires_the_event_revision_even_if_sources_match(self):
         self.bind_v2_merge(base_changes=True)
         self.verified["claims"].pop("event_sha")
-        self.prepare()
-
-    def test_schema_v2_without_caller_event_cannot_omit_base_only_coverage(self):
-        self.bind_v2_merge(base_changes=True)
-        self.verified["claims"].pop("event_sha")
-        self.add_coverage("base_only.go")
-        with self.assertRaisesRegex(MODULE.Reject, "Go coverage source differs on PR head"):
-            self.prepare()
-
-    def test_schema_v2_without_caller_event_rejects_same_path_in_different_trees(self):
-        self.bind_v2_merge(base_changes=True)
-        self.verified["claims"].pop("event_sha")
-        self.add_coverage("shared.go")
-        with self.assertRaisesRegex(MODULE.Reject, "Go coverage source differs on PR head"):
+        with (patch.object(MODULE, "prepare_git", side_effect=AssertionError("Git accessed without event binding")),
+              self.assertRaisesRegex(MODULE.Reject, "Go coverage requires the caller event revision")):
             self.prepare()
 
     def test_schema_v2_rejects_caller_event_mismatch_and_moved_merge(self):

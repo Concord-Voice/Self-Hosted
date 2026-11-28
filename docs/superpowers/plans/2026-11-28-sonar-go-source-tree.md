@@ -1,8 +1,8 @@
 # Match protected Go coverage to the source it describes
 
 1. Keep the synthetic-merge coverage producer and its fixtures.
-2. Verify the signed merge and its ordered parents for v2 Go reports. A
-   present verified caller event SHA must name that merge.
+2. Verify the signed merge and its ordered parents for v2 Go reports. Require
+   the verified caller event SHA to name that merge before reading coverage.
 3. Keep coverage for regular Go files with identical source bytes. The
    executable bit alone does not change those bytes. Omit a differing record
    only when the verified event names the merge and exact Git entries prove

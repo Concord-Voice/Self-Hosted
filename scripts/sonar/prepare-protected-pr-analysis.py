@@ -344,10 +344,14 @@ def validate_evidence(candidate, verified, run, pr, jobs):
             or any(v not in ("success", "skipped") for v in verdicts.values())
             or set(coverage) != set(COMPONENTS) or not all(isinstance(v, bool) for v in coverage.values())):
         raise Reject("signed scan selection or verdict invalid")
-    event_sha = claims.get("event_sha")
-    if (version == 2 and coverage["control_plane"] and event_sha is not None
-            and event_sha != selection["merge_sha"]):
-        raise Reject("Go coverage merge revision differs from caller event")
+    if version == 2 and coverage["control_plane"]:
+        # The selection reads the live PR merge. The event SHA binds it to
+        # the checkout that actually produced coverage for this run.
+        event_sha = claims.get("event_sha")
+        if event_sha is None:
+            raise Reject("Go coverage requires the caller event revision")
+        if event_sha != selection["merge_sha"]:
+            raise Reject("Go coverage merge revision differs from caller event")
     if any(selection["coverage_required"][c] and not coverage[c] for c in COMPONENTS):
         raise Reject("selected coverage was not uploaded")
     selected = selection["selected"]
@@ -394,7 +398,7 @@ def validate_evidence(candidate, verified, run, pr, jobs):
     return payload, claims
 
 
-def go_coverage_sources(repo, merge, base, head, *, allow_base_omission):
+def go_coverage_sources(repo, merge, base, head):
     """Classify paths using verified Git objects, never coverage-provided metadata."""
     parents = git(repo, "rev-list", "--parents", "-n", "1", merge, limit=200).decode().split()
     if parents != [merge, base, head]:
@@ -423,7 +427,7 @@ def go_coverage_sources(repo, merge, base, head, *, allow_base_omission):
     # below when proving that the PR side did not change a differing path.
     different = {path for path in merged
                  if regular_blob(merge_entries[path]) != regular_blob(head_entries.get(path))}
-    if not different or not allow_base_omission:
+    if not different:
         return merged, different, set()
     common = git(repo, "merge-base", "--all", base, head, limit=4096).decode().split()
     if len(common) != 1 or not sha(common[0]):
@@ -476,10 +480,7 @@ def prepare_git(repo, claims, payload, candidate, token):
     merge = git(repo, "rev-parse", "refs/remotes/origin/merge").decode().strip()
     if merge != selection["merge_sha"]:
         raise Reject("Go coverage merge revision moved")
-    # The signed selection suffices to compare source. Omitting a differing
-    # source additionally requires the verified caller event to name the merge.
-    return go_coverage_sources(repo, merge, selection["merge_base_sha"], head,
-                               allow_base_omission=claims.get("event_sha") == merge)
+    return go_coverage_sources(repo, merge, selection["merge_base_sha"], head)
 
 
 def materialize(repo):
