@@ -5,11 +5,12 @@
 --
 -- RESTORE RULE. The restore does not read channels. Per column it uses one keep
 -- mask on every row, whatever the channel's type is now or was at the up:
---   allow  x | (prior & ~(494927360 | bit 30 | bit 62))   the voice mask, so an
+--   allow  x | (prior & ~(494927360 | bit 30 | bit 62))   the union of the type allow keeps, so an
 --          allow the up KEPT (voice-only bits on a voice channel) is never re-added
 --          to a channel that is now text.
---   deny   x | (prior & ~(222362632 | bit 30 | bit 62))   the text mask; putting a
---          deny back only narrows access, so over-restoring one is safe.
+--   deny   x | (prior & ~(222361608 | bit 30 | bit 62))   the intersection of the
+--          text and voice deny keeps (222362632 & 494926344); putting a deny back
+--          only narrows access, so over-restoring one is safe.
 -- Consequence: a voice-only allow the up stripped from a text channel is NOT
 -- restored; it was inert there. A stripped deny is restored on every type.
 --
@@ -50,12 +51,12 @@ DO $$
 BEGIN
     IF to_regclass('permission_override_strip_receipts') IS NOT NULL THEN
         -- x = x | (prior & ~(keep | bit 30 | bit 62)); see the restore rule in the
-        -- header (voice mask for allow, text mask for deny, no channels read). Bit 30 (1073741824) is never restored, here or on roles:
+        -- header (union of type keeps for allow, intersection for deny, no channels read). Bit 30 (1073741824) is never restored, here or on roles:
         -- it was inert before 000209, but a binary that reads it as Manage
         -- Permissions would turn a restored bit into a real grant.
         UPDATE channel_permission_overrides o
            SET allow = o.allow | (r.prior_allow & ~(494927360::bigint | 1073741824::bigint | 4611686018427387904::bigint)),
-               deny  = o.deny  | (r.prior_deny  & ~(222362632::bigint | 1073741824::bigint | 4611686018427387904::bigint))
+               deny  = o.deny  | (r.prior_deny  & ~(222361608::bigint | 1073741824::bigint | 4611686018427387904::bigint))
           FROM permission_override_strip_receipts r
          WHERE r.override_table = 'channel' AND r.row_id = o.id;
 

@@ -127,15 +127,18 @@ const TextChannelOverridablePermissions = PermManageChannels | PermViewTextChann
 	PermManageChannelPermissions
 
 // VoiceChannelOverridablePermissions (C_voice) is the set a permission override
-// on a voice channel may carry (#452, D-M11): C_text plus the voice-only bits
-// 9, 16-21 and 28. A voice channel accepts the text bits because it carries an
-// embedded text chat. The voice-only set is C_voice &^ C_text and is never
-// kept as its own literal.
-const VoiceChannelOverridablePermissions = TextChannelOverridablePermissions |
+// on a voice channel may carry (#452, D-M11, D-M12): C_text minus bit 10, plus
+// the voice-only bits 9, 16-21 and 28. A voice channel accepts the other text
+// bits because it carries an embedded text chat. Bit 10 (View Text Channels) is
+// excluded because a voice channel's visibility is bit 9, so bit 10 is inert
+// there. C_voice does not contain C_text: bit 10 is text-only. The voice-only
+// set is C_voice &^ C_text and is never kept as its own literal.
+const VoiceChannelOverridablePermissions = (TextChannelOverridablePermissions &^ PermViewTextChannels) |
 	PermViewVoiceChannels | PermJoinVoice | PermSpeak | PermMuteMembers | PermDeafenMembers |
 	PermMoveMembers | PermScreenShare | PermVideo
 
-// ChannelOverridablePermissions (C) is the union of the per-type sets: what a
+// ChannelOverridablePermissions (C) is C_text | C_voice, neither containing the
+// other: what a
 // category override may carry, and what the database CHECK on the override
 // tables admits (#452). Bit 62 is in no catalog set.
 const ChannelOverridablePermissions = TextChannelOverridablePermissions |

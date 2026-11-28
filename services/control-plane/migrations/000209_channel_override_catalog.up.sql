@@ -14,12 +14,14 @@
 --   C0                    494927368
 --   allow keep-mask       494927360   (C0 &^ bit3: an allow of bit 3 is inert)
 --   text allow/deny keep  222362624 / 222362632  (the C0 bits meaningful on a text channel)
+--   voice allow/deny keep 494926336 / 494926344  (the C0 bits meaningful on a voice channel;
+--                         D-M12: bit 10 is excluded, a voice channel's visibility is bit 9)
 --   bit 62 (admin)        4611686018427387904
 --   bit 30                1073741824
 --
 -- WHAT THE STRIP DOES.
 --   channel rows   per channel type, read from channels.type through a join:
---                    voice           allow &= (494927360 | bit62), deny &= (494927368 | bit62)
+--                    voice           allow &= (494926336 | bit62), deny &= (494926344 | bit62)
 --                    any other type  allow &= (222362624 | bit62), deny &= (222362632 | bit62)
 --                  "Any other type" is text, bulletin, an unknown type, or NULL:
 --                  `c.type = 'voice'` is NULL for a NULL type, so the CASE takes
@@ -96,8 +98,8 @@ BEGIN
         SELECT o.id,
                o.allow AS prior_allow,
                o.deny  AS prior_deny,
-               (CASE WHEN c.type = 'voice' THEN 494927360::bigint ELSE 222362624::bigint END | 4611686018427387904::bigint) AS keep_allow,
-               (CASE WHEN c.type = 'voice' THEN 494927368::bigint ELSE 222362632::bigint END | 4611686018427387904::bigint) AS keep_deny
+               (CASE WHEN c.type = 'voice' THEN 494926336::bigint ELSE 222362624::bigint END | 4611686018427387904::bigint) AS keep_allow,
+               (CASE WHEN c.type = 'voice' THEN 494926344::bigint ELSE 222362632::bigint END | 4611686018427387904::bigint) AS keep_deny
           FROM channel_permission_overrides o
           JOIN channels c ON c.id = o.channel_id
     ),
