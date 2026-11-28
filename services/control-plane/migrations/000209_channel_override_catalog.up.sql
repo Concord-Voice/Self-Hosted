@@ -1,4 +1,4 @@
--- 000208: close the channel/category override permission catalog (#452, PR 1).
+-- 000209: close the channel/category override permission catalog (#452, PR 1).
 -- Design: docs/superpowers/specs/2026-11-28-452-channel-scoped-overrides-design.md
 -- section 6 (catalog) and section 7.1 (migration).
 --
@@ -115,16 +115,19 @@ BEGIN
      WHERE (permissions & 1073741824::bigint) <> 0;
     GET DIAGNOSTICS role_rows = ROW_COUNT;
 
-    RAISE NOTICE '000208 strip: % channel override row(s), % category override row(s), % role(s) changed',
+    RAISE NOTICE '000209 strip: % channel override row(s), % category override row(s), % role(s) changed',
         channel_rows, category_rows, role_rows;
 END $$;
 
--- The strip above proves no row violates these two checks, and the ACCESS
--- EXCLUSIVE lock is already held, so a NOT VALID + VALIDATE split saves nothing.
--- squawk-ignore constraint-missing-not-valid
+-- The strip above left every row inside the catalog under the ACCESS EXCLUSIVE lock already held, so validation cannot fail, and the override tables are small.
 ALTER TABLE channel_permission_overrides
+-- squawk-ignore constraint-missing-not-valid
     ADD CONSTRAINT channel_permission_overrides_allow_catalog
-        CHECK ((allow & ~(1568669192::bigint | 4611686018427387904::bigint)) = 0),
+        CHECK ((allow & ~(1568669192::bigint | 4611686018427387904::bigint)) = 0);
+
+-- The strip above left every row inside the catalog under the ACCESS EXCLUSIVE lock already held, so validation cannot fail, and the override tables are small.
+ALTER TABLE channel_permission_overrides
+-- squawk-ignore constraint-missing-not-valid
     ADD CONSTRAINT channel_permission_overrides_deny_catalog
         CHECK ((deny  & ~(1568669192::bigint | 4611686018427387904::bigint)) = 0);
 
@@ -134,10 +137,14 @@ ALTER TABLE channel_permission_overrides
     ADD CONSTRAINT channel_permission_overrides_deny_no_admin
         CHECK ((deny  & 4611686018427387904::bigint) = 0) NOT VALID;
 
--- Same reasoning as the channel catalog checks above.
--- squawk-ignore constraint-missing-not-valid
+-- The strip above left every row inside the catalog under the ACCESS EXCLUSIVE lock already held, so validation cannot fail, and the override tables are small.
 ALTER TABLE category_permission_overrides
+-- squawk-ignore constraint-missing-not-valid
     ADD CONSTRAINT category_permission_overrides_allow_catalog
-        CHECK ((allow & ~1568669192::bigint) = 0),
+        CHECK ((allow & ~1568669192::bigint) = 0);
+
+-- The strip above left every row inside the catalog under the ACCESS EXCLUSIVE lock already held, so validation cannot fail, and the override tables are small.
+ALTER TABLE category_permission_overrides
+-- squawk-ignore constraint-missing-not-valid
     ADD CONSTRAINT category_permission_overrides_deny_catalog
         CHECK ((deny  & ~1568669192::bigint) = 0);

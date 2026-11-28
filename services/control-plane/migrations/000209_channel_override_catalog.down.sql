@@ -1,4 +1,4 @@
--- Reverse migration 000208.
+-- Reverse migration 000209.
 --
 -- Drops the six constraints, puts back the bits the up migration stripped (from
 -- permission_override_strip_receipts, by row id), and drops the receipt table.
@@ -45,7 +45,7 @@ BEGIN
     IF to_regclass('permission_override_strip_receipts') IS NOT NULL THEN
         -- x = x | (prior & ~(type_keep | bit 30 | bit 62)); the keep masks are the
         -- up migration's, chosen per channel type as read now. Bit 30 (1073741824) is never restored, here or on roles:
-        -- it was inert before 000208, but a binary that reads it as Manage
+        -- it was inert before 000209, but a binary that reads it as Manage
         -- Permissions would turn a restored bit into a real grant.
         UPDATE channel_permission_overrides o
            SET allow = o.allow | (r.prior_allow & ~(CASE WHEN c.type = 'voice' THEN 494927360::bigint ELSE 222362624::bigint END | 1073741824::bigint | 4611686018427387904::bigint)),
