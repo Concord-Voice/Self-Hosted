@@ -208,7 +208,8 @@ Down:
 1. Take the same `lock_timeout` and the same lock, in the same order.
 2. Drop the six constraints.
 3. Restore the stripped bits from the receipts by `id`: `x = x | (prior & ~(keep_mask | bit30 | bit62))`.
-   - For channel rows, `keep_mask` is the type mask, read from `channels.type` at down time.
+   - For channel rows the masks do not depend on the channel type (M1 review, 2026-11-28): allows restore with the voice keep-mask (`494927360`) and denies with the text keep-mask (`222362632`). An allow the up kept is therefore never re-added, even on a channel whose type changed since the up, and a deny is restored whenever any type's strip could have removed it. Restoring a deny only narrows.
+   - Category rows use the same rule as their strip, and bit 62 is never restored on a category row: a category bit-62 allow copied by the next sync onto a channel the cleanup already cleared would bring back the superuser case I7 prevents.
    - Rows deleted since the up migration are skipped.
    - **Bit 30 is never restored, on any table** (commit `d4c8d988`). The `role` receipts are not read and go with the table. Restoring bit 30 would recreate the garbage that A1 strips, and a binary that reads bit 30 as Manage Permissions would turn it into a real grant.
 4. Drop the receipt table.
@@ -282,6 +283,10 @@ A future writer that only touches metadata on a surviving bit-62 row would fail.
 - The system actor writes `revoked_by` NULL (D-P11).
 
 #### Cleanup runner
+
+- **Inline strip in admin writers (architect ruling, 2026-11-28).** Before the runner reaches a channel, a role override's bit-62 allow can survive next to a user override's bit-62 deny (I7). An admin write that rewrites or deletes the user row would drop the deny, because the request cannot carry bit 62. That unmasks a grant the actor could not make directly. Three writers can do this: the channel upsert, the channel override delete, and the category-delete cascade.
+  - Fix: add the helper `stripChannelAdministratorBitsTx(ctx, tx, channelIDs)` in `admin_override_cleanup.go`. It locks the channel's rows, clears bit 62 from allow and deny, skips `move_granted` rows, and returns the prior values for the audit row. Each of those three write closures calls it first, inside its own fenced transaction, so the revocation is recorded in the same transaction (I3). The runner reuses the same helper.
+  - Safe without it: the category upsert and sync-enable delete all of a child's rows together, the voice-to-text strip skips bit-62 rows, and the supersession branch replaces a move-grant row whose deny is 0.
 
 - **File:** `internal/rbac/admin_override_cleanup.go`, `StartAdministratorOverrideCleanup(ctx, h *Handler, interval time.Duration)`.
 - **Start:** after the RBAC handler is fully wired, that is, after `requirePresenceRecheckWired`.

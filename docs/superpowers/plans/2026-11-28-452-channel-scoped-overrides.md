@@ -186,7 +186,8 @@ The inputs most likely to break a real user. Each line names the test that pins 
     5. Audit rows `channel_override_administrator_revoked`, with `Permission`-typed bitfields and `channel_deleted`.
     6. After commit, `CompleteChannelAuthorityMutationWithRotations`. On an ambiguous commit, `completeAmbiguousCategoryOverrideCommit`.
   - Use the five `failure_class` literals from spec §7.1.
-- **Tests:** added by Task 1.13.
+  - Factor steps 3-5 into `stripChannelAdministratorBitsTx(ctx, tx, channelIDs)`, and call it first inside the fenced closures of the channel upsert, the channel override delete and the category-delete cascade in `handlers.go` (spec §7.1 "Inline strip in admin writers").
+- **Tests:** added by Task 1.13, plus `TestUpsert_RemovingBit62DenyNeverUnmasksRoleAllow62`, `TestDeleteChannelOverride_Bit62DenyStripsPairInline` and `TestCategoryDeleteCascade_Bit62DenyStripsPairInline`.
 - **Evidence:** build passes. Resolve U2 and U3 before marking this done, and write the findings in the PR body.
 
 ### Task 1.10: Cleanup runner (discovery loop and single flight)
