@@ -3,6 +3,9 @@ package admin_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -138,6 +141,61 @@ func TestAdminCtl_UnknownVerb(t *testing.T) {
 	require.Equal(t, 2, code)
 	assert.Contains(t, stdout.String(), "unknown verb")
 	assert.Contains(t, stdout.String(), "unlock", "the verb list shown to the operator must name unlock")
+}
+
+func TestAdminCtl_ExportAgentAuthorizerIncludesAllActiveCredentials(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rdbCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rdbCleanup)
+	ctx := context.Background()
+	repo := admin.NewAdminRepo(db)
+	username := uniqueAdminUsername("agent-export")
+	created, err := repo.CreatePending(ctx, username, "private-password-hash")
+	require.NoError(t, err)
+	registerAdminCleanup(t, db, created.ID)
+	require.NoError(t, repo.SetStatus(ctx, created.ID, admin.StatusActive))
+	for i, raw := range [][]byte{[]byte("first-agent-key"), []byte("second-agent-key")} {
+		_, err := repo.AddCredential(ctx, admin.AdminCredential{
+			AdminID: created.ID, CredentialID: raw, PublicKey: []byte{byte(i + 1)},
+			AAGUID: make([]byte, 16), CredentialName: "key", SignCount: int64(i + 2),
+		})
+		require.NoError(t, err)
+	}
+	var stdout bytes.Buffer
+	code := admin.RunAdminCtlForTest(ctx, db, rdb, strings.NewReader(""), &stdout, testEnrollBaseURL,
+		[]string{"export-agent-authorizer", "--username", username})
+	require.Equal(t, 0, code, "stdout: %s", stdout.String())
+	var doc struct {
+		Schema      int      `json:"schema"`
+		RPID        string   `json:"rp_id"`
+		Origins     []string `json:"origins"`
+		AdminID     string   `json:"admin_id"`
+		Credentials []struct {
+			CredentialID string `json:"credential_id"`
+			SignCount    uint32 `json:"sign_count"`
+		} `json:"credentials"`
+	}
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &doc))
+	require.Equal(t, 1, doc.Schema)
+	require.Equal(t, "admin.example.org", doc.RPID)
+	require.Equal(t, []string{testEnrollBaseURL}, doc.Origins)
+	require.Equal(t, created.ID, doc.AdminID)
+	require.Len(t, doc.Credentials, 2)
+	require.Equal(t, base64.RawURLEncoding.EncodeToString([]byte("first-agent-key")), doc.Credentials[0].CredentialID)
+	require.Equal(t, uint32(3), doc.Credentials[1].SignCount)
+	require.NotContains(t, stdout.String(), "private-password-hash")
+	require.NoError(t, repo.SetStatus(ctx, created.ID, admin.StatusDisabled))
+	stdout.Reset()
+	require.Equal(t, 1, admin.RunAdminCtlForTest(ctx, db, rdb, strings.NewReader(""), &stdout, testEnrollBaseURL,
+		[]string{"export-agent-authorizer", "--username", username}))
+	require.NotContains(t, stdout.String(), "credential_id")
+	require.NoError(t, repo.SetStatus(ctx, created.ID, admin.StatusActive))
+	require.NoError(t, repo.DeleteCredentials(ctx, created.ID))
+	stdout.Reset()
+	require.Equal(t, 1, admin.RunAdminCtlForTest(ctx, db, rdb, strings.NewReader(""), &stdout, testEnrollBaseURL,
+		[]string{"export-agent-authorizer", "--username", username}))
+	require.Empty(t, stdout.String(), "deleted credentials must not be exported")
 }
 
 func TestAdminCtl_ResetEnrollment_RevokesKeysAndMintsToken(t *testing.T) {
@@ -295,12 +353,70 @@ func TestAdminCtl_Unlock_BadUsage(t *testing.T) { // regression for #221
 		"flag form":      {"unlock", "--username", "someone"},
 		"lone flag":      {"unlock", "--username"}, // one argument, so only the dash-prefix guard refuses it
 		"two usernames":  {"unlock", "a", "b"},
+		"lone --":        {"unlock", "--"},
+		"-- then empty":  {"unlock", "--", ""},
+		"-- then two":    {"unlock", "--", "a", "b"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var stdout bytes.Buffer
 			code := admin.RunAdminCtlForTest(context.Background(), db, rdb, strings.NewReader(""), &stdout, testEnrollBaseURL, args)
 			assert.Equal(t, 1, code)
-			assert.Contains(t, stdout.String(), "usage: unlock <username>")
+			assert.Contains(t, stdout.String(), "usage: unlock [--] <username>")
+		})
+	}
+}
+
+// A legacy admin whose name begins with '-' is unlocked with "--" ending the
+// options. Without it the name is refused as a misplaced flag and nothing is
+// cleared. Before, unlock refused such a name even after "--".
+func TestAdminCtl_Unlock_DashLeadingLegacyNameAfterDoubleDash(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rdbCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rdbCleanup)
+	ctx := context.Background()
+	username := "-" + uniqueAdminUsername("legacy-unlock")
+	legacyAdminNamed(t, db, username)
+	lockOut(t, admin.NewLockout(rdb, nil), username, uniqueLockoutIP("4.4.4"))
+
+	var stdout bytes.Buffer
+	code := admin.RunAdminCtlForTest(ctx, db, rdb, strings.NewReader(""), &stdout, testEnrollBaseURL,
+		[]string{"unlock", username})
+	require.Equal(t, 1, code, "stdout: %s", stdout.String())
+	assert.Contains(t, stdout.String(), "usage: unlock [--] <username>")
+	require.True(t, keyExists(t, rdb, acctLockKey(username)), "a refused unlock clears nothing")
+
+	stdout.Reset()
+	code = admin.RunAdminCtlForTest(ctx, db, rdb, strings.NewReader(""), &stdout, testEnrollBaseURL,
+		[]string{"unlock", "--", username})
+	require.Equal(t, 0, code, "stdout: %s", stdout.String())
+	assert.Contains(t, stdout.String(), "Unlocked "+username)
+	for _, k := range []string{acctKey(username), acctLockKey(username), acctLevelKey(username)} {
+		assert.False(t, keyExists(t, rdb, k), "unlock must clear %s", k)
+	}
+}
+
+// A legacy admin whose name begins with '-' is reset through --username,
+// whether the name follows as the next argument or after '=', and a "--"
+// after the options ends them.
+func TestAdminCtl_ResetEnrollment_DashLeadingLegacyName(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rdbCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rdbCleanup)
+	ctx := context.Background()
+	username := "-" + uniqueAdminUsername("legacy-reset")
+	legacyAdminNamed(t, db, username)
+
+	for name, args := range map[string][]string{
+		"next argument then --": {"reset-enrollment", "--username", username, "--"},
+		"equals form":           {"reset-enrollment", "--username=" + username},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stdout bytes.Buffer
+			code := admin.RunAdminCtlForTest(ctx, db, rdb, strings.NewReader(""), &stdout, testEnrollBaseURL, args)
+			require.Equal(t, 0, code, "stdout: %s", stdout.String())
+			assert.NotEmpty(t, extractToken(t, stdout.String()))
 		})
 	}
 }
@@ -320,4 +436,12 @@ func TestAdminCtl_Unlock_UnknownAdmin(t *testing.T) { // regression for #221
 
 	assert.Equal(t, 1, code)
 	assert.True(t, keyExists(t, rdb, acctLockKey(ghost)), "an unknown admin must not be unlocked")
+}
+
+// removeAdminNamed removes the admin with this username, if any, so a test's
+// admin does not outlive it in the shared test database.
+func removeAdminNamed(t *testing.T, db *sql.DB, username string) {
+	t.Helper()
+	_, err := db.Exec(`DELETE FROM admin_users WHERE username = $1`, username)
+	assert.NoError(t, err)
 }

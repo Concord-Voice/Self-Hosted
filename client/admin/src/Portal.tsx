@@ -3,6 +3,7 @@ import {
   ChartLine,
   Gauge,
   HardDrive,
+  KeyRound,
   ListChecks,
   LogOut,
   RefreshCw,
@@ -13,6 +14,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { AdminsAddedNotice } from "./AdminsAddedNotice";
 import { api } from "./api";
 import type {
   AdminCountersResponse,
@@ -41,6 +43,7 @@ import {
   type Thresholds,
 } from "./preferences";
 import { LOG_SERVICES } from "./server";
+import { SecurityKeys } from "./SecurityKeys";
 import { ServerWorkspace } from "./ServerWorkspace";
 import { usePolling, type PollingState } from "./usePolling";
 import {
@@ -57,7 +60,14 @@ import {
 import type { TimeMode } from "./time";
 
 export type Workspace =
-  "host" | "services" | "users" | "counters" | "series" | "changes" | "server";
+  | "host"
+  | "services"
+  | "users"
+  | "counters"
+  | "series"
+  | "changes"
+  | "server"
+  | "keys";
 
 interface WorkspaceDefinition {
   count: string;
@@ -108,6 +118,7 @@ const WORKSPACES: readonly WorkspaceDefinition[] = [
     id: "server",
     label: "Server",
   },
+  { count: "You", icon: KeyRound, id: "keys", label: "Security keys" },
 ];
 
 const THRESHOLD_FIELDS: readonly {
@@ -141,9 +152,18 @@ function reloadDocument(): void {
   globalThis.location.reload();
 }
 
+// A stable default, so the notice's display effect does not rerun each render.
+function noticeDisplayedNoop(): void {
+  // Nothing to acknowledge outside the app shell.
+}
+
 interface PortalProps {
+  adminsAdded?: number;
+  adminsAddedCursor?: string | null;
   initialHealth: AdminHealthResponse | null;
   initialState?: PollingState;
+  onAdminsAddedDismiss?: () => void;
+  onAdminsAddedDisplayed?: (cursor: string) => void;
   onForbidden?: () => void;
   onSessionEnded: () => void;
 }
@@ -327,12 +347,24 @@ function WorkspaceContent({
           onUnauthorized={onUnauthorized}
         />
       );
+    case "keys":
+      return (
+        <SecurityKeys
+          onForbidden={onForbidden}
+          onUnauthorized={onUnauthorized}
+          timeMode={timeMode}
+        />
+      );
   }
 }
 
 export function Portal({
+  adminsAdded = 0,
+  adminsAddedCursor = null,
   initialHealth,
   initialState = initialHealth === null ? "stale" : "ready",
+  onAdminsAddedDismiss = () => undefined,
+  onAdminsAddedDisplayed = noticeDisplayedNoop,
   onForbidden = reloadDocument,
   onSessionEnded,
 }: Readonly<PortalProps>) {
@@ -806,6 +838,12 @@ export function Portal({
         </header>
 
         <main aria-labelledby="workspace-title" className="workspace-main">
+          <AdminsAddedNotice
+            count={adminsAdded}
+            cursor={adminsAddedCursor}
+            onDismiss={onAdminsAddedDismiss}
+            onDisplayed={onAdminsAddedDisplayed}
+          />
           {healthData === null ? (
             <output className="shell-notice">
               Live telemetry is temporarily unavailable

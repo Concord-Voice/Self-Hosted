@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -43,10 +45,21 @@ const (
 	msgInternalError      = "internal error"
 	msgTooManyAttempts    = "too many attempts, try again later"
 	logLockoutCheckFailed = "admin lockout check failed"
+	// msgConfusableUsername refuses a new admin username that reads like an
+	// existing one (UsernameSkeleton).
+	msgConfusableUsername = "username looks like an existing admin username"
+	// msgUsernameTaken refuses a new admin username an admin already has.
+	msgUsernameTaken = "username already exists"
 )
 
 // errInvalidAdminChallenge denotes an absent, expired or already consumed handle.
 var errInvalidAdminChallenge = errors.New("invalid admin challenge")
+
+var (
+	errImportedCredentialRejected = errors.New("imported credential rejected")
+	errHostAgentUnavailable       = errors.New("host agent unavailable")
+	errHostAgentProtocol          = errors.New("host agent protocol error")
+)
 
 // adminWebAuthnUserHandle is the stable WebAuthn user handle for the admin RP.
 // The admin RP authenticates a single logical "operator" identity per browser
@@ -228,7 +241,6 @@ func (h *Handler) PasswordLogin(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, genericAuthError)
 		return
 	}
-
 	assertion, session, err := h.webauthn.BeginLogin(user, webauthn.WithUserVerification(protocol.VerificationRequired))
 	if err != nil {
 		h.log.Error("admin begin login failed", "error", err)
@@ -257,6 +269,10 @@ func (h *Handler) PasswordLogin(c *gin.Context) {
 type webauthnRequest struct {
 	Handle    string          `json:"handle"`
 	Assertion json.RawMessage `json:"assertion"`
+	// SignInNotice opts in to the admins_added notice fields. A portal tab
+	// loaded before the notice existed accepts only {"status"} and treats any
+	// other field as a broken response, so the default stays status-only.
+	SignInNotice bool `json:"signin_notice"`
 }
 
 // WebAuthnLogin handles step 2 of admin login: redeem the opaque handle, finish
@@ -310,7 +326,21 @@ func (h *Handler) WebAuthnLogin(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, genericAuthError)
 		return
 	}
+	if cred.Authenticator.CloneWarning {
+		h.log.Warn("admin webauthn clone warning")
+		h.auditFailure(ctx, challenge.Username, EventLoginFailure)
+		c.JSON(http.StatusUnauthorized, genericAuthError)
+		return
+	}
 
+	if h.refuseImportedCredential(c, challenge.AdminID, challenge.Username, req.Assertion, challenge.Session) {
+		return
+	}
+
+	// Every credential, imported or not, persists its advanced counter and mints
+	// its generation-bound session in one transaction under the admin row lock.
+	// A counter that did not advance, or an admin that is no longer active,
+	// mints nothing.
 	sid, err := h.repo.FinalizeWebAuthnLogin(ctx, h.sessions, challenge.AdminID, cred.ID, int64(cred.Authenticator.SignCount))
 	if err != nil {
 		if errors.Is(err, ErrAdminAuthenticationStateChanged) {
@@ -333,8 +363,84 @@ func (h *Handler) WebAuthnLogin(c *gin.Context) {
 	}
 
 	adminID := challenge.AdminID
-	h.auditOK(ctx, &adminID, challenge.Username, EventLoginSuccess)
-	c.JSON(http.StatusOK, gin.H{"status": "authenticated"})
+	// Recording the sign-in also reads the notice: the admins added since this
+	// admin last acknowledged one, counted in the same transaction that writes
+	// this login_success row (RecordSignIn), so no creation can fall between
+	// two windows. The notice is informational, so a failed read does not
+	// block sign-in: the response then carries no count rather than a zero.
+	// The window moves only when the portal acknowledges the cursor
+	// (AcknowledgeSignInNotice), so a notice this response never delivers is
+	// shown again at the next sign-in.
+	// A request without signin_notice gets no notice, so none is counted for
+	// this session (RecordSignIn deliver=false) and the window stays put.
+	rec, err := h.audit.RecordSignIn(ctx, adminID, challenge.Username, sid, req.SignInNotice)
+	if req.SignInNotice && !rec.Shown {
+		stage := "notice_read"
+		if isAuditStoreError(rec.NoticeErr) {
+			stage = "audit_write"
+		}
+		h.log.Error("admin sign-in notice unavailable", "stage", stage, "error", rec.NoticeErr)
+	}
+	if err != nil {
+		h.log.Warn("admin audit write failed", "error", err)
+	}
+	resp := gin.H{"status": "authenticated"}
+	if rec.Shown && req.SignInNotice {
+		resp["admins_added"] = rec.Notice.AdminsAdded
+		if rec.Notice.AdminsAdded > 0 {
+			// Opaque to the portal, which sends it back once it has shown the
+			// notice (POST /admin/api/v1/signin-notice/ack).
+			resp["notice_cursor"] = strconv.FormatInt(rec.Notice.Cursor, 10)
+		}
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+// verifyImportedCredential asks the Host Agent to verify the assertion against
+// its independent root-owned counter. A 404 is the sole compatibility result:
+// the key has never been imported and therefore has no second counter, so
+// the caller continues with database-only finalization.
+func (h *Handler) verifyImportedCredential(ctx context.Context, adminID string, assertion json.RawMessage, session webauthn.SessionData) error {
+	payload, err := json.Marshal(struct {
+		AdminID     string               `json:"admin_id"`
+		Assertion   json.RawMessage      `json:"assertion"`
+		SessionData webauthn.SessionData `json:"session_data"`
+	}{AdminID: adminID, Assertion: assertion, SessionData: session})
+	if err != nil {
+		return fmt.Errorf("marshal imported credential assertion: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://agent/v1/authorizers/login-assertion", bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("create imported credential request: %w", err)
+	}
+	req.Header.Set("Content-Type", contentTypeJSON)
+	resp, err := h.server.agent.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errHostAgentUnavailable, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (1<<10)+1))
+	if err != nil || len(body) > 1<<10 {
+		return errHostAgentProtocol
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusNotFound:
+		var result struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &result) == nil && result.Error == "authorizer_not_imported" {
+			return nil
+		}
+		return errHostAgentProtocol
+	case http.StatusForbidden:
+		return errImportedCredentialRejected
+	case http.StatusServiceUnavailable:
+		return errHostAgentUnavailable
+	default:
+		return errHostAgentProtocol
+	}
 }
 
 // Logout revokes the current admin session and clears the cookie. It is mounted
@@ -427,6 +533,9 @@ func (h *Handler) challengeFailure(c *gin.Context, err error, event string) {
 	c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
 }
 
+// errNoAdminCredentials reports an admin with no registered WebAuthn key.
+var errNoAdminCredentials = errors.New("admin has no registered credentials")
+
 // webAuthnUserForAdmin reconstructs the WebAuthnUser (with all registered
 // credentials) for an admin so BeginLogin/FinishLogin can operate on the stored
 // keys. It returns an error when the admin has no credentials (cannot 2FA).
@@ -436,7 +545,7 @@ func (h *Handler) webAuthnUserForAdmin(ctx context.Context, adminID string) (*mf
 		return nil, fmt.Errorf("list admin credentials: %w", err)
 	}
 	if len(stored) == 0 {
-		return nil, errors.New("admin has no registered credentials")
+		return nil, errNoAdminCredentials
 	}
 	creds := make([]webauthn.Credential, 0, len(stored))
 	for _, s := range stored {
@@ -804,19 +913,40 @@ func httpRequestWithBody(c *gin.Context, body []byte) *http.Request {
 type createAdminRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+	// StepUp is the acting admin's fresh create_admin assertion, begun with
+	// POST /admin/api/v1/admins/stepup (VULN-139).
+	StepUp *adminStepUpProof `json:"stepup,omitempty"`
 }
+
+// maxCreateAdminBody bounds the create body: a username, a password of at
+// most 128 bytes and one WebAuthn assertion fit well inside it.
+const maxCreateAdminBody = 16 << 10
 
 // CreateAdmin provisions a pending admin and mints a one-time enrollment token,
 // returned ONCE in the response body. The acting admin id comes from the session
-// (set by AdminAuthRequired). The password set here is a temporary credential the
-// new operator changes is out-of-scope; it is hashed with Argon2id and never
-// echoed back.
+// (set by AdminAuthRequired). The password set here is a temporary credential;
+// changing it is out of scope. It is hashed with Argon2id and never echoed
+// back.
+//
+// The body is decoded strictly (no unknown fields, at most
+// maxCreateAdminBody), the username and password are validated, and a taken
+// or lookalike username is refused (409 or 400), before the step-up is
+// checked, so such input spends no proof and writes no audit row. The request must carry a fresh create_admin step-up from the acting
+// admin, redeemed before any row is written, so a session alone cannot mint a
+// new step-up-capable identity (VULN-139). Every attempt that reaches the
+// step-up check is audited. The admin_created audit row commits with the
+// pending row, before the token is minted, and neither exists when the audit
+// row cannot be written, so every live enrollment token has a durable record
+// other admins are told about at their next sign-in. When the commit outcome
+// is unknown, or the token cannot be minted, the still-unenrolled pending row
+// is removed and a failure row is written, so a retry succeeds.
 func (h *Handler) CreateAdmin(c *gin.Context) {
 	ctx := c.Request.Context()
 	actingAdminID := c.GetString(adminIDContextKey)
 
 	var req createAdminRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := decodeStrict(c, &req, maxCreateAdminBody); err != nil {
+		h.log.Warn("admin create body refused", "admin_id", actingAdminID, "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{"error": msgInvalidRequestBody})
 		return
 	}
@@ -824,11 +954,32 @@ func (h *Handler) CreateAdmin(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "username is required"})
 		return
 	}
+	if ValidateAdminUsername(req.Username) != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid username"})
+		return
+	}
+	// A taken name (409) or one that looks like an existing admin's (400) is
+	// refused here, before the step-up is spent; CreatePendingTx checks again
+	// under its lock.
+	switch err := h.repo.CheckUsernameAvailable(ctx, req.Username); {
+	case err == nil:
+	case errors.Is(err, ErrDuplicateUsername):
+		c.JSON(http.StatusConflict, gin.H{"error": msgUsernameTaken})
+		return
+	case errors.Is(err, ErrConfusableUsername):
+		c.JSON(http.StatusBadRequest, gin.H{"error": msgConfusableUsername})
+		return
+	default:
+		h.log.Error("admin create username check failed", "admin_id", actingAdminID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
+		return
+	}
 	if err := auth.ValidatePasswordStrength(req.Password); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "password too weak"})
 		return
 	}
-
+	// Hash before the step-up is redeemed, so a hashing failure does not
+	// spend the proof.
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
 		h.log.Error("admin hash password failed", "error", err)
@@ -836,26 +987,93 @@ func (h *Handler) CreateAdmin(c *gin.Context) {
 		return
 	}
 
-	created, err := h.repo.CreatePending(ctx, req.Username, hash)
-	if err != nil {
-		if errors.Is(err, ErrDuplicateUsername) {
-			c.JSON(http.StatusConflict, gin.H{"error": "username already exists"})
-			return
+	if !h.requireCreateAdminStepUp(c, req.Username, req.StepUp) {
+		return
+	}
+
+	// From here the step-up is spent, so every failure is audited. The
+	// pending row and its admin_created success row commit in one
+	// transaction: when the record cannot be written no row is left behind,
+	// and a retry with a fresh step-up can create the same username.
+	acting := actingAdminID
+	var created AdminUser
+	// The success row names the created admin by id, which the sign-in notice
+	// counts by: the actor is sanitized on write, so it need not equal the
+	// stored username.
+	err = h.audit.WriteWith(ctx, AuditEvent{
+		AdminID: &acting, Actor: req.Username, EventType: EventAdminCreated, Result: AuditSuccess,
+	}, func(tx *sql.Tx, ev *AuditEvent) error {
+		var cerr error
+		created, cerr = h.repo.CreatePendingTx(ctx, tx, req.Username, hash)
+		if cerr == nil {
+			ev.Detail = map[string]any{detailCreatedAdminID: created.ID}
 		}
-		h.log.Error("admin create pending failed", "error", err)
+		return cerr
+	})
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrDuplicateUsername):
+		// A name taken between the early check and the lock.
+		h.auditCreateAdmin(ctx, actingAdminID, req.Username, AuditFailure, "username_taken", "")
+		c.JSON(http.StatusConflict, gin.H{"error": msgUsernameTaken})
+		return
+	case errors.Is(err, ErrConfusableUsername):
+		// A lookalike created between the early check and the lock.
+		h.auditCreateAdmin(ctx, actingAdminID, req.Username, AuditFailure, "username_confusable", "")
+		c.JSON(http.StatusBadRequest, gin.H{"error": msgConfusableUsername})
+		return
+	case errors.Is(err, errAuditCommit):
+		// The server may have committed and lost only the reply, leaving a
+		// pending admin with no token and a success row. Remove the row if
+		// it is there, so a retry is not refused as a duplicate.
+		h.log.Error("admin create commit outcome unknown", "admin_id", actingAdminID, "created_admin_id", created.ID, "error", err)
+		reason := "audit_commit_failed"
+		switch h.removeUnfinishedPending(ctx, created) {
+		case pendingRemoved:
+			reason += "_row_removed"
+		case pendingNoMatch:
+			reason += "_no_row"
+		case pendingKept:
+			reason += "_row_kept"
+		}
+		h.auditCreateAdmin(context.WithoutCancel(ctx), actingAdminID, req.Username, AuditFailure, reason, created.ID)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "audit_unavailable"})
+		return
+	case errors.Is(err, errAuditWrite):
+		h.log.Error("admin create audit write failed", "admin_id", actingAdminID, "error", err)
+		h.auditCreateAdmin(ctx, actingAdminID, req.Username, AuditFailure, "audit_unavailable", "")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "audit_unavailable"})
+		return
+	default:
+		h.log.Error("admin create pending failed", "admin_id", actingAdminID, "error", err)
+		h.auditCreateAdmin(ctx, actingAdminID, req.Username, AuditFailure, "create_failed", "")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
 		return
 	}
 
 	token, err := h.enroll.MintEnrollmentToken(ctx, created.ID, created.CredentialGeneration)
 	if err != nil {
-		h.log.Error("admin mint enrollment token failed", "error", err)
+		// The pending row is committed but has no token, so nobody can
+		// enroll it. Remove it, while it is still unenrolled, so a retry
+		// with a fresh step-up can create the same username. The committed
+		// admin_created success row stays (the log is append-only); the
+		// failure row below records that the creation did not complete, and
+		// the sign-in notice skips the success row because the admin is gone.
+		h.log.Error("admin mint enrollment token failed", "admin_id", actingAdminID, "created_admin_id", created.ID, "error", err)
+		reason := "token_mint_failed"
+		switch h.removeUnfinishedPending(ctx, created) {
+		case pendingRemoved:
+		case pendingNoMatch:
+			// Already gone, or enrolled or reset since: not removed here.
+			reason = "token_mint_failed_row_changed"
+		case pendingKept:
+			// The delete failed; reset-enrollment can still recover it.
+			reason = "token_mint_failed_row_kept"
+		}
+		h.auditCreateAdmin(context.WithoutCancel(ctx), actingAdminID, req.Username, AuditFailure, reason, created.ID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
 		return
 	}
-
-	acting := actingAdminID
-	h.auditOK(ctx, &acting, req.Username, EventBootstrap)
 
 	c.JSON(http.StatusCreated, gin.H{
 		"username": created.Username,
@@ -864,4 +1082,68 @@ func (h *Handler) CreateAdmin(c *gin.Context) {
 		// never logged.
 		"enrollment_token": token,
 	})
+}
+
+// pendingCleanup is the outcome of removing a pending admin that CreateAdmin
+// committed but could not finish.
+type pendingCleanup int
+
+const (
+	// pendingRemoved: the unenrolled row was deleted.
+	pendingRemoved pendingCleanup = iota
+	// pendingNoMatch: no unenrolled row at that id and generation (never
+	// committed, already gone, or enrolled or reset since).
+	pendingNoMatch
+	// pendingKept: the delete failed, so the row may remain.
+	pendingKept
+)
+
+// removeUnfinishedPending deletes the pending admin CreateAdmin committed,
+// only while it is still unenrolled. It runs detached from the request, so a
+// client that hangs up cannot leave the row behind, and logs the outcome.
+func (h *Handler) removeUnfinishedPending(ctx context.Context, created AdminUser) pendingCleanup {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := h.repo.DeleteUnenrolledPending(cleanupCtx, created.ID, created.CredentialGeneration)
+	switch {
+	case err == nil:
+		h.log.Warn("admin unfinished pending admin removed", "created_admin_id", created.ID)
+		return pendingRemoved
+	case errors.Is(err, ErrAdminNotFound):
+		h.log.Warn("admin unfinished pending admin not removed: no unenrolled row", "created_admin_id", created.ID)
+		return pendingNoMatch
+	default:
+		h.log.Error("admin remove unfinished pending admin failed", "created_admin_id", created.ID, "error", err)
+		return pendingKept
+	}
+}
+
+// refuseImportedCredential has the host agent reverify a login assertion for a
+// key it imported, and answers the request when it refuses. An imported key's
+// authoritative counter is the root-owned one that host actions also advance:
+// one key, one counter. The agent must reverify this assertion against it and
+// advance it before any session is minted; a key it has never imported answers
+// 404 and continues to the database-only finalization. An unreadable root file
+// answers 503 (fail closed). It reports whether it answered.
+func (h *Handler) refuseImportedCredential(c *gin.Context, adminID, username string, assertion json.RawMessage, session webauthn.SessionData) bool {
+	if !hostAgentProjectionEnabled(filepath.Dir(agentAuthorizerProjectionPath)) {
+		return false
+	}
+	verifyErr := h.verifyImportedCredential(c.Request.Context(), adminID, assertion, session)
+	if verifyErr == nil {
+		return false
+	}
+	h.auditFailure(c.Request.Context(), username, EventLoginFailure)
+	switch {
+	case errors.Is(verifyErr, errImportedCredentialRejected):
+		h.log.Warn("admin imported credential assertion rejected")
+		c.JSON(http.StatusUnauthorized, genericAuthError)
+	case errors.Is(verifyErr, errHostAgentUnavailable):
+		h.log.Warn("admin imported credential verification unavailable")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": msgInternalError})
+	default:
+		h.log.Error("admin imported credential verification failed")
+		c.JSON(http.StatusBadGateway, gin.H{"error": msgInternalError})
+	}
+	return true
 }

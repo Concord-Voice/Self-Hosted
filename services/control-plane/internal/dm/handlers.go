@@ -256,16 +256,18 @@ type dmMessageResponse struct {
 	// (migration 000137). omitempty keeps every ordinary message's wire shape
 	// byte-identical to before, exactly as call_event_payload does — this field is
 	// nil on an ordinary message, so it genuinely is omitted.
-	ExpirationEventPayload json.RawMessage            `json:"expiration_event_payload,omitempty"`
-	KeyVersion             int                        `json:"key_version"`
-	EditedAt               *string                    `json:"edited_at,omitempty"`
-	ExpiresAt              *string                    `json:"expires_at"`
-	CreatedAt              string                     `json:"created_at"`
-	Username               string                     `json:"username"`
-	DisplayName            *string                    `json:"display_name,omitempty"`
-	AvatarURL              *string                    `json:"avatar_url,omitempty"`
-	Attachments            []models.AttachmentSummary `json:"attachments,omitempty"`
-	Reactions              []models.ReactionSummary   `json:"reactions,omitempty"`
+	ExpirationEventPayload json.RawMessage `json:"expiration_event_payload,omitempty"`
+	KeyVersion             int             `json:"key_version"`
+	// Passive S1 metadata. The handler never accepts or writes this field.
+	E2EEFormat  *string                    `json:"e2ee_format,omitempty"`
+	EditedAt    *string                    `json:"edited_at,omitempty"`
+	ExpiresAt   *string                    `json:"expires_at"`
+	CreatedAt   string                     `json:"created_at"`
+	Username    string                     `json:"username"`
+	DisplayName *string                    `json:"display_name,omitempty"`
+	AvatarURL   *string                    `json:"avatar_url,omitempty"`
+	Attachments []models.AttachmentSummary `json:"attachments,omitempty"`
+	Reactions   []models.ReactionSummary   `json:"reactions,omitempty"`
 }
 
 func (h *Handler) enrichDMReactions(messages []dmMessageResponse, userID string) {
@@ -351,6 +353,9 @@ type lastMessageResponse struct {
 	// client can only try the current key, which cannot open a pre-rotation
 	// preview once a group member has left.
 	KeyVersion int64 `json:"key_version,omitempty"`
+	// Passive stored-format metadata for the preview ciphertext; omitted for
+	// legacy rows.
+	E2EEFormat *string `json:"e2ee_format,omitempty"`
 	// Attachment metadata for the conversation-list preview (#2364). Both are
 	// display-only: mime_type is sender-asserted (spec §3.3) and must never gate
 	// rendering, download, or any authorization decision. Two scalars only — no
@@ -390,7 +395,7 @@ func (h *Handler) queryConversations(userID string) ([]conversationResponse, []s
 		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
 		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
 		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
-		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version,
+		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
 		       att.file_type, att.mime_type,
 		       (SELECT COUNT(*) FROM dm_messages m
 		        WHERE m.conversation_id = dc.id
@@ -402,7 +407,7 @@ func (h *Handler) queryConversations(userID string) ([]conversationResponse, []s
 		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
 		LEFT JOIN dm_read_states drs ON drs.conversation_id = dc.id AND drs.user_id = $1
 		LEFT JOIN LATERAL (
-		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version FROM dm_messages m
+		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format FROM dm_messages m
 		    WHERE m.conversation_id = dc.id ` + hiddenRangeFilter(1) + `
 		    ORDER BY m.created_at DESC LIMIT 1
 		) dm ON TRUE
@@ -446,7 +451,7 @@ func (h *Handler) scanConversationRow(rows *sql.Rows) (conversationResponse, err
 	if err := rows.Scan(
 		&conv.ID, &conv.IsGroup, &conv.IsPersonal, &conv.Name, &conv.IconURL, &conv.CreatedBy,
 		&conv.ExpirationWindowSeconds, &conv.ExpirationUpdatedAt, &conv.ExpirationRevision, &conv.ExpirationBackfillPending, &conv.ExpirationIncludePinned, &conv.CreatedAt,
-		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.msgType, &lm.callEventPayload, &lm.keyVersion,
+		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.msgType, &lm.callEventPayload, &lm.keyVersion, &lm.e2eeFormat,
 		&lm.attachmentType, &lm.attachmentMime,
 		&conv.UnreadCount,
 	); err != nil {
@@ -480,6 +485,7 @@ type lastMessageRow struct {
 	msgType          sql.NullString
 	callEventPayload []byte
 	keyVersion       sql.NullInt64
+	e2eeFormat       sql.NullString
 	attachmentType   sql.NullString
 	attachmentMime   sql.NullString
 }
@@ -501,6 +507,7 @@ func newLastMessageResponse(row lastMessageRow) *lastMessageResponse {
 		Type:             row.msgType.String,
 		CallEventPayload: json.RawMessage(row.callEventPayload),
 		KeyVersion:       row.keyVersion.Int64,
+		E2EEFormat:       nullStringPointer(row.e2eeFormat),
 		AttachmentType:   row.attachmentType.String,
 		AttachmentMime:   row.attachmentMime.String,
 	}
@@ -2381,7 +2388,7 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		//nolint:gosec // G202: concatenated fragment is a compile-time constant; all values parameterized
 		// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
 		rows, err = h.db.Query(`
-			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version,
+			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version, m.e2ee_format,
 			       m.edited_at, m.expires_at, m.created_at,
 			       u.username, u.display_name, u.avatar_url
 			FROM dm_messages m
@@ -2398,7 +2405,7 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		//nolint:gosec // G202: concatenated fragment is a compile-time constant; all values parameterized
 		// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
 		rows, err = h.db.Query(`
-			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version,
+			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version, m.e2ee_format,
 			       m.edited_at, m.expires_at, m.created_at,
 			       u.username, u.display_name, u.avatar_url
 			FROM dm_messages m
@@ -2425,7 +2432,7 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		var callEventRaw []byte
 		var expirationEventRaw []byte
 		if err := rows.Scan(
-			&m.ID, &m.ConversationID, &m.UserID, &m.Content, &m.Type, &callEventRaw, &expirationEventRaw, &m.KeyVersion,
+			&m.ID, &m.ConversationID, &m.UserID, &m.Content, &m.Type, &callEventRaw, &expirationEventRaw, &m.KeyVersion, &m.E2EEFormat,
 			&m.EditedAt, &m.ExpiresAt, &m.CreatedAt,
 			&m.Username, &m.DisplayName, &m.AvatarURL,
 		); err != nil {
@@ -3356,11 +3363,11 @@ func (h *Handler) fetchConversationResponse(convID, viewerID string) *conversati
 		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
 		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
 		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
-		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version,
+		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
 		       att.file_type, att.mime_type
 		FROM dm_conversations dc
 		LEFT JOIN LATERAL (
-		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version FROM dm_messages m
+		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format FROM dm_messages m
 		    WHERE m.conversation_id = dc.id `+hiddenRangeFilter(2)+`
 		    ORDER BY m.created_at DESC LIMIT 1
 		) dm ON TRUE
@@ -3376,7 +3383,7 @@ func (h *Handler) fetchConversationResponse(convID, viewerID string) *conversati
 	`, convID, viewerID).Scan(
 		&conv.ID, &conv.IsGroup, &conv.IsPersonal, &conv.Name, &conv.IconURL, &conv.CreatedBy,
 		&conv.ExpirationWindowSeconds, &conv.ExpirationUpdatedAt, &conv.ExpirationRevision, &conv.ExpirationBackfillPending, &conv.ExpirationIncludePinned, &conv.CreatedAt,
-		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.msgType, &lm.callEventPayload, &lm.keyVersion,
+		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.msgType, &lm.callEventPayload, &lm.keyVersion, &lm.e2eeFormat,
 		&lm.attachmentType, &lm.attachmentMime,
 	)
 	if err != nil {
@@ -3466,6 +3473,7 @@ type updateDMMessageRequest struct {
 type updateDMMessageResult struct {
 	Content    string  `json:"content"`
 	KeyVersion int     `json:"key_version"`
+	E2EEFormat *string `json:"e2ee_format,omitempty"`
 	EditedAt   *string `json:"edited_at"`
 	ExpiresAt  *string `json:"expires_at"`
 	CreatedAt  string  `json:"created_at"`
@@ -3581,8 +3589,8 @@ func (h *Handler) writeDMMessageCiphertext(c *gin.Context, tx *sql.Tx, convID, m
 		      SELECT 1 FROM dm_key_revocations
 		      WHERE conversation_id = $4 AND revoked_epoch = $2
 		  )`+hiddenRangeFilter(5)+`
-		RETURNING key_version, edited_at, expires_at, created_at
-	`, req.Content, req.KeyVersion, messageID, convID, userID).Scan(&result.KeyVersion, &result.EditedAt, &result.ExpiresAt, &result.CreatedAt)
+		RETURNING key_version, e2ee_format, edited_at, expires_at, created_at
+	`, req.Content, req.KeyVersion, messageID, convID, userID).Scan(&result.KeyVersion, &result.E2EEFormat, &result.EditedAt, &result.ExpiresAt, &result.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		if !h.enforceDMMessageEpoch(c, tx, convID, req.KeyVersion) {
 			return updateDMMessageResult{}, false
@@ -3710,17 +3718,18 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 		return
 	}
 
-	msg := websocket.OutgoingMessage{
-		Type: "dm_message_update",
-		Data: map[string]interface{}{
-			"id":              messageID,
-			"conversation_id": convID,
-			"content":         req.Content,
-			"key_version":     result.KeyVersion,
-			"edited_at":       result.EditedAt,
-			"expires_at":      result.ExpiresAt,
-		},
+	update := map[string]interface{}{
+		"id":              messageID,
+		"conversation_id": convID,
+		"content":         req.Content,
+		"key_version":     result.KeyVersion,
+		"edited_at":       result.EditedAt,
+		"expires_at":      result.ExpiresAt,
 	}
+	if result.E2EEFormat != nil {
+		update["e2ee_format"] = *result.E2EEFormat
+	}
+	msg := websocket.OutgoingMessage{Type: "dm_message_update", Data: update}
 	if h.hub != nil {
 		h.hub.BroadcastToDMMessageAllParticipants(
 			conversationUUID,
@@ -3858,7 +3867,8 @@ func (h *Handler) loadDMAttachments(messageIDs []string) (map[string][]models.At
 	}
 
 	rows, err := h.db.Query(`
-		SELECT ma.message_id, mf.id, mf.file_type, mf.mime_type, mf.file_size
+		SELECT ma.message_id, mf.id, mf.file_type, mf.mime_type, mf.file_size,
+		       mf.uploader_id, mf.key_version, mf.channel_id, mf.conversation_id, mf.e2ee_format
 		FROM dm_message_attachments ma
 		INNER JOIN media_files mf ON ma.file_id = mf.id
 		WHERE ma.message_id = ANY($1::uuid[])

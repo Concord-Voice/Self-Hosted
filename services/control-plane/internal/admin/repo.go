@@ -22,6 +22,9 @@ var (
 	ErrDuplicateCredential = errors.New("admin: credential already registered")
 	// ErrEnrollmentStateChanged is returned when an enrollment ceremony is stale.
 	ErrEnrollmentStateChanged = errors.New("admin: enrollment state changed")
+	// ErrCredentialLimit is returned when an admin already holds
+	// MaxAdminCredentials keys.
+	ErrCredentialLimit = errors.New("admin: credential limit reached")
 	// ErrAdminAuthenticationStateChanged is returned when login state is stale.
 	ErrAdminAuthenticationStateChanged = errors.New("admin: authentication state changed")
 )
@@ -43,9 +46,56 @@ func NewAdminRepo(db *sql.DB) *AdminRepo {
 	return &AdminRepo{db: db}
 }
 
-// CreatePending inserts a new admin in the pending_enrollment state. It returns
-// ErrDuplicateUsername if the username is already taken.
+// adminCreateLockKey is the PostgreSQL advisory key that serializes admin
+// inserts, so the confusable-username check and the insert of one creation
+// run before the next creation reads the usernames. It is taken
+// transaction-scoped, before signInNoticeLockKey, by every path that inserts
+// an admin row (createPendingTx). The domain string keeps it apart from every
+// other advisory key space.
+var adminCreateLockKey = advisoryKey("admin_create\x00v1")
+
+// CreatePending inserts a new admin in the pending_enrollment state in its own
+// transaction. It returns ErrInvalidUsername if ValidateAdminUsername refuses
+// the username, ErrDuplicateUsername if the username is already taken and
+// ErrConfusableUsername if it looks like an existing admin's.
 func (r *AdminRepo) CreatePending(ctx context.Context, username, passwordHash string) (AdminUser, error) {
+	if err := ValidateAdminUsername(username); err != nil {
+		return AdminUser{}, err
+	}
+	tx, err := r.db.BeginTx(ctx, readCommitted)
+	if err != nil {
+		return AdminUser{}, fmt.Errorf("begin create pending admin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	u, err := r.CreatePendingTx(ctx, tx, username, passwordHash)
+	if err != nil {
+		return AdminUser{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AdminUser{}, fmt.Errorf("commit create pending admin: %w", err)
+	}
+	return u, nil
+}
+
+// CreatePendingTx is CreatePending inside the caller's transaction, so the
+// row commits only with whatever else that transaction writes. The caller's
+// transaction must be READ COMMITTED (readCommitted): the username read after
+// the advisory lock must see the admin the previous lock holder committed.
+//
+// It takes adminCreateLockKey, which the transaction then holds until it ends,
+// reads every admin username and refuses a new name whose
+// UsernameSkeleton equals an existing one's. Two concurrent creations of
+// lookalike names therefore cannot both pass the check.
+func (r *AdminRepo) CreatePendingTx(ctx context.Context, tx *sql.Tx, username, passwordHash string) (AdminUser, error) {
+	if err := ValidateAdminUsername(username); err != nil {
+		return AdminUser{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, adminCreateLockKey); err != nil {
+		return AdminUser{}, fmt.Errorf("take admin create lock: %w", err)
+	}
+	if err := refuseConfusable(ctx, tx, username); err != nil {
+		return AdminUser{}, err
+	}
 	const q = `
 		INSERT INTO admin_users (username, password_hash, status)
 		VALUES ($1, $2, $3)
@@ -55,7 +105,7 @@ func (r *AdminRepo) CreatePending(ctx context.Context, username, passwordHash st
 	var u AdminUser
 	var status string
 	var disabledAt sql.NullTime
-	err := r.db.QueryRowContext(ctx, q, username, passwordHash, string(StatusPending)).Scan(
+	err := tx.QueryRowContext(ctx, q, username, passwordHash, string(StatusPending)).Scan(
 		&u.ID, &u.Username, &u.PasswordHash, &status, &u.CredentialGeneration, &u.SessionGeneration,
 		&u.CreatedAt, &u.UpdatedAt, &disabledAt,
 	)
@@ -71,6 +121,54 @@ func (r *AdminRepo) CreatePending(ctx context.Context, username, passwordHash st
 		u.DisabledAt = &disabledAt.Time
 	}
 	return u, nil
+}
+
+// CheckUsernameAvailable reports, without a lock, whether a new admin could
+// take this username: ErrInvalidUsername, ErrDuplicateUsername or
+// ErrConfusableUsername when not. CreateAdmin calls it before the step-up is
+// redeemed, so a refused name does not spend the proof; CreatePendingTx checks
+// again under the lock.
+func (r *AdminRepo) CheckUsernameAvailable(ctx context.Context, username string) error {
+	if err := ValidateAdminUsername(username); err != nil {
+		return err
+	}
+	return refuseConfusable(ctx, r.db, username)
+}
+
+type usernameQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// refuseConfusable returns ErrDuplicateUsername when an admin has exactly
+// this username and ErrConfusableUsername when one has the same
+// UsernameSkeleton. Admins are few, so it reads every username.
+func refuseConfusable(ctx context.Context, db usernameQuerier, username string) error {
+	rows, err := db.QueryContext(ctx, `SELECT username FROM admin_users`)
+	if err != nil {
+		return fmt.Errorf("read admin usernames: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	skeleton := UsernameSkeleton(username)
+	confusable := false
+	for rows.Next() {
+		var existing string
+		if err := rows.Scan(&existing); err != nil {
+			return fmt.Errorf("read admin usernames: %w", err)
+		}
+		if existing == username {
+			return ErrDuplicateUsername
+		}
+		if UsernameSkeleton(existing) == skeleton {
+			confusable = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read admin usernames: %w", err)
+	}
+	if confusable {
+		return ErrConfusableUsername
+	}
+	return nil
 }
 
 // GetByUsername returns the admin with the given username, or ErrAdminNotFound.
@@ -110,6 +208,22 @@ func (r *AdminRepo) ActiveSessionGeneration(ctx context.Context, adminID string)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("get active admin session generation: %w", err)
+	}
+	return generation, nil
+}
+
+// ActiveCredentialGeneration returns the credential generation of an active
+// admin. A reset-enrollment advances it, so a ceremony bound to the old value
+// can never add a key afterwards.
+func (r *AdminRepo) ActiveCredentialGeneration(ctx context.Context, adminID string) (int64, error) {
+	const q = `SELECT credential_generation FROM admin_users WHERE id = $1 AND status = $2`
+	var generation int64
+	err := r.db.QueryRowContext(ctx, q, adminID, string(StatusActive)).Scan(&generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrAdminNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("get active admin credential generation: %w", err)
 	}
 	return generation, nil
 }
@@ -210,6 +324,53 @@ func (r *AdminRepo) CompleteEnrollment(ctx context.Context, expectedGeneration i
 	}
 	if err := tx.Commit(); err != nil {
 		return AdminCredential{}, fmt.Errorf("commit complete admin enrollment: %w", err)
+	}
+	return stored, nil
+}
+
+// MaxAdminCredentials caps the keys one admin may hold: a primary, a backup
+// and room to rotate either without removing one first.
+const MaxAdminCredentials = 4
+
+// AddAdditionalCredential adds a key to an already active admin. Under the
+// admin row lock it requires the admin to be active at expectedGeneration (a
+// reset-enrollment since the ceremony began makes it stale) and to hold fewer
+// than MaxAdminCredentials keys, so concurrent ceremonies cannot exceed it.
+func (r *AdminRepo) AddAdditionalCredential(ctx context.Context, expectedGeneration int64, c AdminCredential) (stored AdminCredential, retErr error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return AdminCredential{}, fmt.Errorf("begin add admin credential: %w", err)
+	}
+	defer func() {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			retErr = errors.Join(retErr, fmt.Errorf("rollback add admin credential: %w", rollbackErr))
+		}
+	}()
+	var status string
+	var generation int64
+	err = tx.QueryRowContext(ctx, `SELECT status, credential_generation FROM admin_users WHERE id = $1 FOR UPDATE`, c.AdminID).Scan(&status, &generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AdminCredential{}, ErrAdminNotFound
+	}
+	if err != nil {
+		return AdminCredential{}, fmt.Errorf("lock admin credential state: %w", err)
+	}
+	if AdminStatus(status) != StatusActive || generation != expectedGeneration {
+		return AdminCredential{}, ErrEnrollmentStateChanged
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_webauthn_credentials WHERE admin_id = $1`, c.AdminID).Scan(&count); err != nil {
+		return AdminCredential{}, fmt.Errorf("count admin credentials: %w", err)
+	}
+	if count >= MaxAdminCredentials {
+		return AdminCredential{}, ErrCredentialLimit
+	}
+	stored, err = addCredential(ctx, tx, c)
+	if err != nil {
+		return AdminCredential{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AdminCredential{}, fmt.Errorf("commit add admin credential: %w", err)
 	}
 	return stored, nil
 }
@@ -322,11 +483,19 @@ func (r *AdminRepo) UpdateCredentialSignCount(ctx context.Context, credentialID 
 	if err != nil {
 		return fmt.Errorf("update credential sign count rows: %w", err)
 	}
+	if n == 0 {
+		return errSignCountNotAdvanced
+	}
 	if n != 1 {
 		return fmt.Errorf("update credential sign count: expected 1 row, got %d", n)
 	}
 	return nil
 }
+
+// errSignCountNotAdvanced reports that no stored counter was below the new
+// one: the assertion replayed a counter (or the credential is gone), which
+// is a verification failure, not a storage fault.
+var errSignCountNotAdvanced = errors.New("update credential sign count: counter did not advance")
 
 // ListCredentials returns all WebAuthn credentials bound to an admin, ordered by
 // creation time. The slice is empty (not nil error) when the admin has none.
@@ -379,6 +548,26 @@ func (r *AdminRepo) DeleteCredentials(ctx context.Context, adminID string) error
 		return fmt.Errorf("delete admin credentials: %w", err)
 	}
 	return nil
+}
+
+// DeleteUnenrolledPending removes the admin row CreateAdmin just committed
+// when its enrollment token could not be minted, so a retry of the same
+// username is not refused as a duplicate. It deletes only while the row is
+// still that unenrolled shape: pending_enrollment, at the credential
+// generation it was created with (no reset-enrollment has minted a token for
+// it since), and holding no WebAuthn credential. Returns ErrAdminNotFound when
+// no row matches, which leaves the row for an operator.
+func (r *AdminRepo) DeleteUnenrolledPending(ctx context.Context, adminID string, credentialGeneration int64) error {
+	const q = `
+		DELETE FROM admin_users u
+		WHERE u.id = $1 AND u.status = $2 AND u.credential_generation = $3
+		  AND NOT EXISTS (SELECT 1 FROM admin_webauthn_credentials c WHERE c.admin_id = u.id)
+	`
+	res, err := r.db.ExecContext(ctx, q, adminID, string(StatusPending), credentialGeneration)
+	if err != nil {
+		return fmt.Errorf("delete unenrolled pending admin: %w", err)
+	}
+	return requireOneRow(res)
 }
 
 // CountActiveCredentials returns how many WebAuthn credentials an admin holds.
