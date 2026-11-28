@@ -18,6 +18,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 const (
@@ -263,48 +264,151 @@ func (h *Handler) broadcastMemberJoined(serverID, userID string) {
 	})
 }
 
-func (h *Handler) createPendingKeyRequests(serverID, userID string) {
-	rows, qErr := h.db.Query(`
+// pendingKeyRequestTimeout bounds each phase of the post-join key-request
+// work: the visibility-locked transaction, then the key_needed enqueues.
+const pendingKeyRequestTimeout = 5 * time.Second
+
+// createPendingKeyRequests records a pending key request for every channel the
+// joiner can view and prompts that channel's viewers with one key_needed each.
+//
+// It runs after the membership commit. The request context is detached, so a
+// client that disconnects cannot drop the key requests of a join that already
+// committed, and each phase is bounded instead. Every failure is logged and
+// sends nothing: the joiner's own key fetch auto-enrolls a pending request for
+// each channel it can view, which is the recovery path.
+func (h *Handler) createPendingKeyRequests(parent context.Context, serverID, userID string) {
+	detached := context.WithoutCancel(parent)
+	if h.resolver == nil {
+		h.log.Error("Pending key requests skipped",
+			"failure_class", "resolver_unavailable", "user_id", userID, "server_id", serverID)
+		return
+	}
+
+	txCtx, cancelTx := context.WithTimeout(detached, pendingKeyRequestTimeout)
+	inserted, err := h.recordVisiblePendingKeyRequests(txCtx, serverID, userID)
+	cancelTx()
+	if err != nil {
+		h.log.Error("Failed to create pending key requests",
+			"user_id", userID, "server_id", serverID, "error", err)
+		return
+	}
+	if len(inserted) == 0 {
+		return
+	}
+
+	serverUUID, err := uuid.Parse(serverID)
+	if err != nil {
+		h.log.Error("Pending key requests not announced",
+			"failure_class", "invalid_server_id", "user_id", userID)
+		return
+	}
+	sendCtx, cancelSend := context.WithTimeout(detached, pendingKeyRequestTimeout)
+	defer cancelSend()
+	notQueued := 0
+	for _, channelID := range inserted {
+		channelUUID, parseErr := uuid.Parse(channelID)
+		if parseErr != nil {
+			notQueued++
+			continue
+		}
+		// One channel per event: the delivery worker checks each recipient's
+		// VIEW of exactly this channel, so a hidden channel is never named.
+		if !h.hub.BroadcastToServerChannelViewAuthorizedContext(sendCtx, serverUUID, channelUUID, websocket.OutgoingMessage{
+			Type: "key_needed",
+			Data: map[string]interface{}{
+				"server_id":   serverID,
+				"user_id":     userID,
+				"channel_ids": []string{channelID},
+			},
+		}) {
+			notQueued++
+		}
+	}
+	if notQueued > 0 {
+		h.log.Warn("Pending key request prompts not queued",
+			"failure_class", "key_needed_not_queued", "user_id", userID, "server_id", serverID,
+			"count", notQueued)
+	}
+	h.log.Info("Pending key requests created",
+		"user_id", userID, "server_id", serverID,
+		"channels", len(inserted))
+}
+
+// recordVisiblePendingKeyRequests inserts the joiner's pending key requests
+// under the server visibility lock. The lock is the transaction's first
+// statement, and every VIEW-removing writer takes it first too, so a
+// concurrent removal either commits before the visibility read (which then
+// sees it) or waits for this commit (and its capture then purges these rows).
+func (h *Handler) recordVisiblePendingKeyRequests(ctx context.Context, serverID, userID string) (inserted []string, err error) {
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin pending key requests: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, fmt.Errorf("rollback pending key requests: %w", rbErr))
+		}
+	}()
+
+	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
+		return nil, err
+	}
+	visible, err := h.resolver.GetVisibleChannelIDsTx(ctx, tx, serverID, userID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve visible channels: %w", err)
+	}
+	if len(visible) == 0 {
+		return nil, nil
+	}
+	inserted, err = insertVisiblePendingKeyRequests(ctx, tx, serverID, userID, visible)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit pending key requests: %w", err)
+	}
+	return inserted, nil
+}
+
+// insertVisiblePendingKeyRequests inserts one pending request per channel in
+// channelIDs that belongs to serverID, in one statement, and returns the
+// channels it inserted. The server_id predicate keeps a channel of any other
+// server out even if the caller passes one.
+func insertVisiblePendingKeyRequests(
+	ctx context.Context, tx *sql.Tx, serverID, userID string, channelIDs []string,
+) (inserted []string, err error) {
+	if len(channelIDs) == 0 {
+		return []string{}, nil
+	}
+	rows, err := tx.QueryContext(ctx, `
 		INSERT INTO pending_key_requests (channel_id, user_id)
 		SELECT c.id, $1
 		FROM channels c
-		WHERE c.server_id = $2
+		WHERE c.server_id = $2 AND c.id = ANY($3::uuid[])
 		ON CONFLICT (channel_id, user_id) DO NOTHING
 		RETURNING channel_id
-	`, userID, serverID)
-	if qErr != nil {
-		h.log.Error("Failed to create pending key requests", "error", qErr)
-		return
+	`, userID, serverID, pq.Array(channelIDs))
+	if err != nil {
+		return nil, fmt.Errorf("insert pending key requests: %w", err)
 	}
-
-	var pendingChannels []string
-	for rows.Next() {
-		var chID string
-		if rows.Scan(&chID) == nil {
-			pendingChannels = append(pendingChannels, chID)
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close pending key request rows: %w", closeErr))
 		}
-	}
-	_ = rows.Close()
+	}()
 
-	if len(pendingChannels) == 0 {
-		return
+	inserted = make([]string, 0, len(channelIDs))
+	for rows.Next() {
+		var channelID string
+		if err := rows.Scan(&channelID); err != nil {
+			return nil, fmt.Errorf("scan pending key request: %w", err)
+		}
+		inserted = append(inserted, channelID)
 	}
-
-	serverUUID, parseErr := uuid.Parse(serverID)
-	if parseErr != nil {
-		return
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pending key requests: %w", err)
 	}
-	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
-		Type: "key_needed",
-		Data: map[string]interface{}{
-			"server_id":   serverID,
-			"user_id":     userID,
-			"channel_ids": pendingChannels,
-		},
-	})
-	h.log.Info("Pending key requests created",
-		"user_id", userID, "server_id", serverID,
-		"channels", len(pendingChannels))
+	return inserted, nil
 }
 
 // CreateInvite generates a new invite code for a server.
@@ -473,10 +577,12 @@ func (h *Handler) JoinServer(c *gin.Context) {
 	}
 	// A DURABLE join whose presence delivery failed must NOT return here. The
 	// membership row is committed, and returning would skip broadcastMemberJoined
-	// and — far worse — createPendingKeyRequests, leaving the joiner with no path
-	// to any channel key. The retry that might repair it does not exist:
-	// checkBanAndMembership 409s a second join before the insert is reached. Same
-	// class as the kick/ban fall-through (code review, PR #2840).
+	// and createPendingKeyRequests, so no key holder would be prompted to wrap
+	// keys for the joiner. A second join cannot repair that:
+	// checkBanAndMembership 409s it before the insert is reached. The recovery
+	// path when createPendingKeyRequests itself fails is the joiner's own key
+	// fetch, which auto-enrolls a pending request for each channel the joiner
+	// can view. Same class as the kick/ban fall-through (code review, PR #2840).
 	var deliveryFailure *presencehook.Failure
 	if err != nil {
 		failure := presencehook.Classify(err)
@@ -496,7 +602,7 @@ func (h *Handler) JoinServer(c *gin.Context) {
 
 	h.log.Info("User joined server", "user_id", userID, "server_id", serverID)
 	h.broadcastMemberJoined(serverID, userID)
-	h.createPendingKeyRequests(serverID, userID)
+	h.createPendingKeyRequests(c.Request.Context(), serverID, userID)
 
 	// Post-commit and fail-OPEN, exactly as members.AddMember: a missed hydrate
 	// shows the joiner less than they are entitled to and self-corrects.
