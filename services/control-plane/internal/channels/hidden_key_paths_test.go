@@ -14,7 +14,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
-// Security#67: every channel-key path must treat a member denied channel VIEW
+// Every channel-key path must treat a member denied channel VIEW
 // like a caller who has never heard of the channel. These tests pin the unified
 // fetch and the epoch validator against that rule.
 
