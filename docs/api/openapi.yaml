@@ -20425,7 +20425,7 @@ paths:
 
         | `key_delivered` | `channel_id`, `user_id` | E2EE key now available |
 
-        | `key_needed` | `server_id` (absent for a DM), `user_id`, `channel_ids[]` | Key distribution needed — a server channel''s new member, or a DM peer whose first key fetch enrolled a pending request |
+        | `key_needed` | `server_id` (absent for a DM), `user_id`, `channel_ids[]` | Key distribution needed — a server channel''s new member, or a DM peer whose first key fetch enrolled a pending request. A server-channel event names one channel; after an invite join it goes only to members who can view that channel |
 
         | `friend_request_received` | `id`, `from_user_id`, `from_username`, `from_display_name`, `from_avatar_url`,
         `to_user_id`, `to_username`, `to_display_name`, `to_avatar_url`, `created_at` | Incoming friend
