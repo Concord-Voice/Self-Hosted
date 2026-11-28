@@ -1,0 +1,260 @@
+package rbac
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
+	"github.com/lib/pq"
+)
+
+// auditActionAdministratorOverrideRevoked records one channel override that
+// lost its legacy bit-62 (Administrator) allow or deny (#452 §7.1). The
+// cleanup runner writes it with a NULL actor (D-P11). The three admin writers
+// that strip inline write it with the acting user.
+const auditActionAdministratorOverrideRevoked = "channel_override_administrator_revoked"
+
+// failure_class literals of the administrator override cleanup (#452 §7.1).
+// Discovery belongs to the pass loop; the other four belong to the
+// per-channel transaction below.
+const (
+	failureClassAdminOverrideCleanupDiscovery       = "admin_override_cleanup_discovery"
+	failureClassAdminOverrideCleanupCapture         = "admin_override_cleanup_capture"
+	failureClassAdminOverrideCleanupWrite           = "admin_override_cleanup_write"
+	failureClassAdminOverrideCleanupCommitAmbiguous = "admin_override_cleanup_commit_ambiguous"
+	failureClassAdminOverrideCleanupAudit           = "admin_override_cleanup_audit"
+)
+
+// errNothingToClean reports that a channel holds no bit-62 override row the
+// cleanup may change. Its transaction rolls back with no rotation.
+var errNothingToClean = errors.New("no administrator override bits to clean")
+
+// administratorOverrideStrip is one override row that
+// stripChannelAdministratorBitsTx changed: its values before and after.
+type administratorOverrideStrip struct {
+	overrideID  string
+	channelID   string
+	targetType  string
+	targetID    string
+	allowBefore Permission
+	denyBefore  Permission
+	allow       Permission
+	deny        Permission
+}
+
+// stripAdministratorOverrideRowsQuery locks every channel override row that
+// carries bit 62 in allow or deny. The move_granted user rows are skipped:
+// their lifecycle owns them (backend.md, protected predicate). The channel type
+// comes from the same read so each row is masked to its own type set (D-M11).
+const stripAdministratorOverrideRowsQuery = `
+	SELECT o.id, o.channel_id, o.target_type, o.target_id, o.allow, o.deny, COALESCE(c.type, '')
+	FROM channel_permission_overrides o
+	JOIN channels c ON c.id = o.channel_id
+	WHERE o.channel_id = ANY($1::uuid[])
+	  AND ((o.allow | o.deny) & $2::bigint) <> 0
+	  AND NOT (o.target_type = 'user' AND o.is_temporary AND COALESCE(o.temporary_reason, '') = 'move_granted')
+	ORDER BY o.channel_id, o.id
+	FOR UPDATE OF o`
+
+// stripAdministratorOverrideRowsUpdate writes the new allow and deny of every
+// locked row in one statement. The NOT VALID bit-62 CHECKs refuse any new row
+// version that keeps bit 62 in either column, so both columns change together.
+const stripAdministratorOverrideRowsUpdate = `
+	UPDATE channel_permission_overrides o
+	SET allow = v.allow, deny = v.deny, updated_at = NOW()
+	FROM unnest($1::uuid[], $2::bigint[], $3::bigint[]) AS v(id, allow, deny)
+	WHERE o.id = v.id`
+
+// stripChannelAdministratorBitsTx clears bit 62 from the allow and the deny of
+// every non-move_granted override row on channelIDs, and masks both columns to
+// the channel's type set (#452 §7.1, D-P1, D-M11). Allow and deny lose bit 62
+// together, so a bit-62 deny never goes while a bit-62 allow on the same
+// channel survives (I7). It returns the rows it changed, with their prior
+// values, for the audit rows.
+//
+// The caller holds the server visibility lock and the channel rows, and calls
+// this first inside its FencePostStateLossTx (or FencePostStateLossAsSystemTx)
+// write, so the key revocation for any VIEW the strip removes is recorded in
+// the same transaction (I3).
+func stripChannelAdministratorBitsTx(ctx context.Context, tx *sql.Tx, channelIDs []string) ([]administratorOverrideStrip, error) {
+	if len(channelIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, stripAdministratorOverrideRowsQuery, pq.Array(channelIDs), int64(PermAdministrator))
+	if err != nil {
+		return nil, fmt.Errorf("lock administrator override rows: %w", err)
+	}
+	var strips []administratorOverrideStrip
+	for rows.Next() {
+		var (
+			s           administratorOverrideStrip
+			allow, deny int64
+			channelType string
+		)
+		if err := rows.Scan(&s.overrideID, &s.channelID, &s.targetType, &s.targetID, &allow, &deny, &channelType); err != nil {
+			return nil, fmt.Errorf("scan administrator override row: %w", errors.Join(err, rows.Close()))
+		}
+		keep := OverridablePermissionsForChannelType(channelType) &^ PermAdministrator
+		s.allowBefore, s.denyBefore = Permission(allow), Permission(deny)
+		s.allow, s.deny = s.allowBefore&keep, s.denyBefore&keep
+		strips = append(strips, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate administrator override rows: %w", errors.Join(err, rows.Close()))
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close administrator override rows: %w", err)
+	}
+	if len(strips) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, len(strips))
+	allows := make([]int64, len(strips))
+	denies := make([]int64, len(strips))
+	for i, s := range strips {
+		ids[i], allows[i], denies[i] = s.overrideID, int64(s.allow), int64(s.deny)
+	}
+	result, err := tx.ExecContext(ctx, stripAdministratorOverrideRowsUpdate, pq.Array(ids), pq.Array(allows), pq.Array(denies))
+	if err != nil {
+		return nil, fmt.Errorf("strip administrator override bits: %w", err)
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("count stripped administrator overrides: %w", err)
+	}
+	if updated != int64(len(strips)) {
+		return nil, fmt.Errorf("strip administrator override bits: updated %d of %d locked rows", updated, len(strips))
+	}
+	return strips, nil
+}
+
+// auditAdministratorStrips writes one channel_override_administrator_revoked
+// row per changed override, after the commit. actorID is nil for the cleanup
+// runner (D-P11). channel_deleted is true when the rotator's fail-closed rule
+// deleted the channel in the same transaction (D-P10).
+func (h *Handler) auditAdministratorStrips(
+	ctx context.Context,
+	serverID string,
+	actorID *string,
+	strips []administratorOverrideStrip,
+	rotations []keyrotation.Rotation,
+) error {
+	if h.audit == nil || len(strips) == 0 {
+		return nil
+	}
+	deleted := make(map[string]bool)
+	for _, rotation := range rotations {
+		for _, channelID := range rotation.DeletedChannelIDs {
+			deleted[channelID] = true
+		}
+	}
+	var errs []error
+	for _, s := range strips {
+		channelID := s.channelID
+		if err := h.audit.Log(ctx, serverID, actorID, auditActionAdministratorOverrideRevoked, "channel", &channelID,
+			map[string]interface{}{
+				"override_id":     s.overrideID,
+				"target_type":     s.targetType,
+				"target_id":       s.targetID,
+				"allow_before":    s.allowBefore,
+				"deny_before":     s.denyBefore,
+				"allow":           s.allow,
+				"deny":            s.deny,
+				"channel_deleted": deleted[channelID],
+			}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// logAdministratorStrips is auditAdministratorStrips for the admin writers:
+// their change has already committed, so a failure is logged, not returned.
+func (h *Handler) logAdministratorStrips(
+	ctx context.Context,
+	serverID, actorID string,
+	strips []administratorOverrideStrip,
+	rotations []keyrotation.Rotation,
+) {
+	if err := h.auditAdministratorStrips(ctx, serverID, &actorID, strips, rotations); err != nil {
+		h.log.Error("Failed to write audit log", "action", auditActionAdministratorOverrideRevoked, "error", err)
+	}
+}
+
+// cleanChannelAdministratorOverrides removes the legacy bit-62 allows and
+// denies of one channel through the delete-path shape (#452 §7.1, D-P9):
+// withAuthorityCapture with no principals, the channel lock, the strip inside
+// FencePostStateLossAsSystemTx, then the shared completion after commit. The
+// revocations it records have the system actor (D-P11).
+//
+// It returns errNothingToClean when the channel holds no bit-62 row it may
+// change, including when the channel or its server is gone. It logs every
+// other failure with its failure_class and returns it; the caller continues
+// with the next channel. An audit failure after a confirmed commit is logged
+// and not returned, because the authority change stands.
+func (h *Handler) cleanChannelAdministratorOverrides(ctx context.Context, serverID, channelID string) error {
+	channelIDs := []string{channelID}
+	var (
+		strips          []administratorOverrideStrip
+		rotations       []keyrotation.Rotation
+		deniedByChannel map[string][]string
+		writeStarted    bool
+	)
+	plan, err := h.withAuthorityCapture(ctx, serverID, channelIDs, nil,
+		func(ctx context.Context, tx *sql.Tx) error {
+			writeStarted = true
+			if _, err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return errNothingToClean
+				}
+				return err
+			}
+			var fenceErr error
+			rotations, deniedByChannel, fenceErr = h.FencePostStateLossAsSystemTx(ctx, tx, serverID, channelIDs, func() error {
+				var stripErr error
+				strips, stripErr = stripChannelAdministratorBitsTx(ctx, tx, channelIDs)
+				if stripErr != nil {
+					return stripErr
+				}
+				if len(strips) == 0 {
+					return errNothingToClean
+				}
+				return nil
+			})
+			return fenceErr
+		},
+	)
+	switch {
+	case err == nil:
+	case errors.Is(err, errNothingToClean), errors.Is(err, ErrNotMember):
+		// ErrNotMember here is only the vanished server: no principals are
+		// passed, so the server row lock is its one source.
+		return errNothingToClean
+	case errors.Is(err, errAmbiguousAuthorityCommit):
+		h.log.Error("Administrator override cleanup commit is ambiguous",
+			"failure_class", failureClassAdminOverrideCleanupCommitAmbiguous,
+			"server_id", serverID, "channel_id", channelID, "error", err)
+		h.completeAmbiguousCategoryOverrideCommit(ctx, serverID, channelIDs)
+		return err
+	case !writeStarted:
+		h.log.Error("Administrator override cleanup capture failed",
+			"failure_class", failureClassAdminOverrideCleanupCapture,
+			"server_id", serverID, "channel_id", channelID, "error", err)
+		return err
+	default:
+		h.log.Error("Administrator override cleanup write failed",
+			"failure_class", failureClassAdminOverrideCleanupWrite,
+			"server_id", serverID, "channel_id", channelID, "error", err)
+		return err
+	}
+
+	h.CompleteChannelAuthorityMutationWithRotations(ctx, serverID, channelIDs, plan, rotations, deniedByChannel)
+	if err := h.auditAdministratorStrips(ctx, serverID, nil, strips, rotations); err != nil {
+		h.log.Error("Administrator override cleanup audit failed",
+			"failure_class", failureClassAdminOverrideCleanupAudit,
+			"server_id", serverID, "channel_id", channelID, "error", err)
+	}
+	return nil
+}

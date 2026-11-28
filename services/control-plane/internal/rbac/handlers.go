@@ -2552,6 +2552,7 @@ func (h *Handler) auditChannelOverrideWrite(ctx context.Context, req channelOver
 	}
 	h.logAudit(ctx, req.serverID, &req.userID, action, "channel", &req.channelID,
 		map[string]interface{}{"target_type": req.request.TargetType, "target_id": req.request.TargetID, "allow": Permission(req.request.Allow), "deny": Permission(req.request.Deny)})
+	h.logAdministratorStrips(ctx, req.serverID, req.userID, state.administratorStrips, state.ordinaryRotations)
 }
 
 type channelOverrideWriteState struct {
@@ -2562,8 +2563,11 @@ type channelOverrideWriteState struct {
 	rotation                 *keyrotation.Rotation
 	ordinaryRotations        []keyrotation.Rotation
 	ordinaryDeniedByChannel  map[string][]string
-	revocationReady          bool
-	supersessionReady        bool
+	// administratorStrips are the legacy bit-62 rows the ordinary path
+	// stripped before its write (#452 §7.1), for the post-commit audit.
+	administratorStrips []administratorOverrideStrip
+	revocationReady     bool
+	supersessionReady   bool
 	// gateOutcome is what the dangerous-action gate decided, for
 	// settleRoleGate after the commit.
 	gateOutcome mfaenforce.Outcome
@@ -2621,8 +2625,17 @@ func (h *Handler) upsertChannelOverrideTx(
 		return err
 	}
 	if !superseded {
+		// The legacy bit-62 strip runs first (#452 §7.1 inline strip): the
+		// request cannot carry bit 62, so rewriting a user row that holds a
+		// bit-62 deny would otherwise unmask a surviving bit-62 role allow.
 		state.ordinaryRotations, state.ordinaryDeniedByChannel, err = h.FencePostStateLossTx(
-			ctx, tx, req.serverID, req.userID, []string{req.channelID}, writeOverride,
+			ctx, tx, req.serverID, req.userID, []string{req.channelID}, func() error {
+				var stripErr error
+				if state.administratorStrips, stripErr = stripChannelAdministratorBitsTx(ctx, tx, []string{req.channelID}); stripErr != nil {
+					return stripErr
+				}
+				return writeOverride()
+			},
 		)
 		return err
 	}
@@ -2729,10 +2742,11 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 	// Channel scope; nil onlyUserID = the full candidate set.
 	var rotations []keyrotation.Rotation
 	var deniedByChannel map[string][]string
+	var administratorStrips []administratorOverrideStrip
 	plan, err := h.withAuthorityCapture(c.Request.Context(), serverID, []string{channelID}, nil,
 		func(ctx context.Context, tx *sql.Tx) error {
 			var mutationErr error
-			rotations, deniedByChannel, mutationErr = h.deleteChannelOverrideTx(ctx, tx, serverID, userID, tokenEpoch, channelID, overrideID)
+			rotations, deniedByChannel, mutationErr = h.deleteChannelOverrideTx(ctx, tx, serverID, userID, tokenEpoch, channelID, overrideID, &administratorStrips)
 			return mutationErr
 		}, userID,
 	)
@@ -2767,6 +2781,7 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 		h.logAudit(c.Request.Context(), serverID, &userID, "channel_override_deleted", "channel", &channelID,
 			map[string]interface{}{"override_id": overrideID})
 	}
+	h.logAdministratorStrips(c.Request.Context(), serverID, userID, administratorStrips, rotations)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Override deleted"})
 }
@@ -2855,6 +2870,9 @@ type categoryAuthorityRequest struct {
 	categoryID      string
 	userID          string
 	credentialEpoch string
+	// administratorStrips, when set, receives the legacy bit-62 rows the
+	// category-delete cascade stripped (#452 §7.1) for the post-commit audit.
+	administratorStrips *[]administratorOverrideStrip
 }
 
 func newCategoryOverrideWriteState(categoryID string, req UpsertOverrideRequest) categoryOverrideWriteState {
@@ -3261,11 +3279,14 @@ func (h *Handler) DeleteCategoryOverride(c *gin.Context) {
 	// disclosure invariant, not a style choice.
 	var rotations []keyrotation.Rotation
 	var deniedByChannel map[string][]string
+	var administratorStrips []administratorOverrideStrip
 	authority := categoryAuthorityRequest{
 		serverID:        serverID,
 		categoryID:      categoryID,
 		userID:          userID,
 		credentialEpoch: tokenEpoch,
+		// Collects the cascade's inline bit-62 strips for the audit below.
+		administratorStrips: &administratorStrips,
 	}
 	plan, channelIDs, err := h.deleteCategoryOverrideWithCapture(
 		c.Request.Context(), authority, overrideID, targetType, targetID,
@@ -3311,11 +3332,21 @@ func (h *Handler) DeleteCategoryOverride(c *gin.Context) {
 		h.logAudit(c.Request.Context(), serverID, &userID, "category_override_deleted", "category", &catID,
 			map[string]interface{}{"override_id": overrideID})
 	}
+	h.logAdministratorStrips(c.Request.Context(), serverID, userID, administratorStrips, rotations)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Override deleted"})
 }
 
-func (h *Handler) deleteChannelOverrideTx(ctx context.Context, tx *sql.Tx, serverID, userID, tokenEpoch, channelID, overrideID string) ([]keyrotation.Rotation, map[string][]string, error) {
+// deleteChannelOverrideTx strips the channel's legacy bit-62 rows first,
+// inside the fenced write (#452 §7.1 inline strip): deleting a user row that
+// holds a bit-62 deny would otherwise unmask a surviving bit-62 role allow.
+// The stripped rows land in administratorStrips for the post-commit audit.
+func (h *Handler) deleteChannelOverrideTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID, userID, tokenEpoch, channelID, overrideID string,
+	administratorStrips *[]administratorOverrideStrip,
+) ([]keyrotation.Rotation, map[string][]string, error) {
 	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
 		return nil, nil, err
 	}
@@ -3329,6 +3360,11 @@ func (h *Handler) deleteChannelOverrideTx(ctx context.Context, tx *sql.Tx, serve
 		return nil, nil, err
 	}
 	return h.FencePostStateLossTx(ctx, tx, serverID, userID, []string{channelID}, func() error {
+		strips, err := stripChannelAdministratorBitsTx(ctx, tx, []string{channelID})
+		if err != nil {
+			return err
+		}
+		*administratorStrips = strips
 		result, err := tx.ExecContext(ctx,
 			`DELETE FROM channel_permission_overrides WHERE id = $1 AND channel_id = $2`, overrideID, channelID,
 		)
@@ -3645,6 +3681,12 @@ func (h *Handler) getChannelSyncInfo(channelID string) (string, *string, bool, e
 // Both deletes now share one transaction, so the parent row and its mirrored
 // children can no longer diverge: previously a failed cascade left the parent
 // deleted, the children stale, and the API answering 200.
+//
+// The synced children's legacy bit-62 rows are stripped first inside the
+// fenced write (#452 §7.1 inline strip): the cascade deletes the children's
+// copy of the category row, and a bit-62 deny removed that way would otherwise
+// unmask a surviving bit-62 role allow. When authority.administratorStrips is
+// set it receives the stripped rows for the post-commit audit.
 func (h *Handler) deleteCategoryOverrideWithCapture(
 	ctx context.Context,
 	authority categoryAuthorityRequest,
@@ -3681,6 +3723,13 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			}
 			var fenceErr error
 			*rotations, *deniedByChannel, fenceErr = h.FencePostStateLossTx(ctx, tx, authority.serverID, authority.userID, lockedChannelIDs, func() error {
+				strips, err := stripChannelAdministratorBitsTx(ctx, tx, lockedChannelIDs)
+				if err != nil {
+					return err
+				}
+				if authority.administratorStrips != nil {
+					*authority.administratorStrips = strips
+				}
 				result, err := tx.ExecContext(ctx,
 					`DELETE FROM category_permission_overrides WHERE id = $1 AND category_id = $2`,
 					overrideID, authority.categoryID,
