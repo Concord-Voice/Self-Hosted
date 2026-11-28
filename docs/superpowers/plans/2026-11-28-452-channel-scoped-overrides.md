@@ -544,29 +544,24 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
   - `TestReceiptTableDropped_DownRecreatesEmpty`
 - **Evidence:** all pass.
 
-### Task 3.3: Remove the request-side conferral arms
-- **Files:** `internal/rbac/override_gates.go`. Remove the request branch of `overrideAllowFires` and `categoryCopyFires` (`:193-218`). Keep `requireOverrideGate`'s call to `requireRoleGate`. Do not change `internal/rbac/role_gates.go:214-265` (RS4).
-- **Owner:** backend-developer
-- **Depends on:** none in PR 3
-- **Tests:** added by Task 3.4.
-- **Evidence:** build passes. `git diff` shows no change to `role_gates.go`.
+### Task 3.3: (dropped) Keep the request-side conferral arms
+- Spec §7.3 step 2 now keeps `overrideAllowFires`' request branch and `categoryCopyFires`: Security#71 makes them live again with in-catalog dangerous bits. No code change in PR 3.
 
-### Task 3.4: Gate regression tests
+### Task 3.4: Gate regression test
 - **Files:** the `internal/rbac/` gate test files.
 - **Owner:** test-writer
-- **Depends on:** 3.3
+- **Depends on:** none in PR 3
 - **Tests:**
-  - `TestRequestSideConferralArmRemoved_GateTraceUnchanged`
   - `TestRS4StillCountsBits3And30OnOverrides`
-- **Evidence:** both pass.
+- **Evidence:** passes.
 
 ### Task 3.5: PR 3 docs
 - **Files:**
   - `.claude/rules/domains/migrations.md`: register entry with the NOT VALID end state.
-  - `.claude/rules/domains/backend.md`: arms removed, RS4 kept.
+  - `.claude/rules/domains/backend.md`: the request-side arms kept for in-catalog dangerous bits, RS4 kept.
   - The self-hosted upgrade runbook: the manual VALIDATE step after `admin_override_cleanup_complete`.
 - **Owner:** docs-writer
-- **Depends on:** 3.1, 3.3
+- **Depends on:** 3.1
 - **Tests:** none
 - **Evidence:** docs-reviewer pass. The `[internal]` check prints nothing.
 

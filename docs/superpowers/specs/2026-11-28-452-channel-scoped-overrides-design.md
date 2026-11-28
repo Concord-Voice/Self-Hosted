@@ -252,7 +252,7 @@ A future writer that only touches metadata on a surviving bit-62 row would fail.
 - Shape: `JOIN channels ch ON ch.id = <child>`, then `category.allow & CASE WHEN ch.type = 'voice' THEN $C ELSE $C_text END` (the same for deny). The parameters come from the Go consts.
 - These two statements are the only category-to-channel writers. Their callers do not change: the category upsert (`:2918`), enabling sync, the synced move (`internal/channels/handlers.go:1599`) and the reorder (`internal/channels/groups.go:1211`).
 - A row that masks to zero is kept. It is inert and keeps the target visible in the editor.
-- `categoryCopyFiresQuery` needs no mask: its bits (62, 25, 4) are non-catalog, and PR 3 removes it.
+- `categoryCopyFiresQuery` needs no mask: its bits (62, 25, 4) are non-catalog today. PR 3 keeps it (§7.3 step 2).
 
 #### Type change (D-M11)
 - `channels.type` can change today:
@@ -441,7 +441,7 @@ Create, reorder, category moves, the sync toggle and every category route stay s
    ```
    - `VALIDATE` takes `SHARE UPDATE EXCLUSIVE` only.
    - Down: drop and re-add the two constraints as NOT VALID, which restores `convalidated` parity, and re-create the receipt table empty.
-2. Remove the request-side conferral arms: the request branch of `overrideAllowFires` and `categoryCopyFires` (`internal/rbac/override_gates.go:193-218`). The gate's statement trace stays the same. **RS4 (`internal/rbac/role_gates.go:214-265`) stays unchanged.**
+2. **Keep** the request-side conferral arms: the request branch of `overrideAllowFires` and `categoryCopyFires` (`internal/rbac/override_gates.go:193-218`). They are dead after PR 1 only while every `dangerousGrantPermissions` bit is non-catalog. Security#71 adds its any-rank bits (33-35, inside the catalog) to that set, and these arms step up an override write or category copy that grants them (agreed with the Security#71 session, 2026-11-28; supersedes A2's removal). **RS4 (`internal/rbac/role_gates.go:214-265`) stays unchanged.**
 
 ## 8. Rollout and operator experience
 
