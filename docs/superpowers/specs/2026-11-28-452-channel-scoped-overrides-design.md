@@ -47,6 +47,7 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
 | D-M9 | #452 and Desktop#326 are two linked issues. There is no epic. |
 | D-M10 | **Mute (18) and Deafen (19) stay in the catalog (2026-11-28, superseding the issue's "drop").** They stay overridable and are not stripped. Per-channel enforcement on the server-mute routes, and the bypass-hierarchy flag, belong to Security#71, which rebases on #452. The session-command path keeps its per-channel narrowing. |
 | D-M11 | **Per-channel-type catalogs, enforced by the application (2026-11-28).** Text and bulletin channels refuse voice-only bits. Voice channels accept text and voice bits, because a voice channel carries an embedded text chat. Categories accept the union `C`. Mute (18) and Deafen (19) stay in the catalog (D-M10) and are voice-only. The rule lives in the application: the API returns 400, and the type-change and category-sync paths mask voice-only bits. The database CHECK stays the union `C`. There is no trigger. In the maintainer's words: "text chats (and bulletins) are chat-specific controls and voice get all controls (since voice contains embedded text chats)". The sets are in §6. |
+| D-M12 | **View Text Channels (bit 10) is not accepted on voice channels (Mark, 2026-11-28).** Every channel-scoped view check maps a voice channel to View Voice (bit 9), including its own chat, so bit 10 on a voice override does nothing. It leaves `C_voice`, which becomes `0x5D7FFA08` (`1568668168`). The union `C` is unchanged (`0x5D7FFE08`), because bit 10 stays in `C_text`, so the CHECKs and the category set do not change. The migration strips bit 10 from voice rows; this never removes VIEW. Voice keep-masks become `494926336` (allow) and `494926344` (deny). | Desktop#326 review question 1, 2026-11-28. |
 
 ### 3.2 Panel decisions (architect, after reconciliation)
 | ID | Decision | Rationale |
@@ -105,8 +106,8 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
 | Set | Bits | Hex | Decimal |
 |---|---|---|---|
 | `C_text = TextChannelOverridablePermissions`, the text and bulletin set (explicit const) | 3, 10-15, 22, 24, 26, 27, 30 | `0x4D40FC08` | `1296104456` |
-| `C_voice = VoiceChannelOverridablePermissions`, the voice set (explicit const) | `C_text` plus 9, 16-21, 28 | `0x5D7FFE08` | `1568669192` |
-| `C = ChannelOverridablePermissions = C_text \| C_voice`, the union: the category set and the CHECK set. Today it equals `C_voice`. | 3, 9-22, 24, 26-28, 30 | `0x5D7FFE08` | `1568669192` |
+| `C_voice = VoiceChannelOverridablePermissions`, the voice set (explicit const) | `C_text` minus 10, plus 9, 16-21, 28 (D-M12) | `0x5D7FFA08` | `1568668168` |
+| `C = ChannelOverridablePermissions = C_text \| C_voice`, the union: the category set and the CHECK set. It is `C_voice` plus bit 10. | 3, 9-22, 24, 26-28, 30 | `0x5D7FFE08` | `1568669192` |
 | Voice-only bits `V = C_voice &^ C_text` (derived, not a separate const) | 9 View Voice, 16 Join, 17 Speak, 18 Mute, 19 Deafen, 20 Move, 21 Screen Share, 28 Video | `0x103F0200` | `272564736` |
 | `C_text₀ = C_text &^ bit30`, accepted on text and bulletin by the PR 1 validator | as `C_text`, without 30 | `0x0D40FC08` | `222362632` |
 | Text allow keep-mask for the strip (`C_text₀ &^ bit3`) | as `C_text₀`, without 3 | `0x0D40FC00` | `222362624` |
@@ -162,17 +163,17 @@ Up:
    ```
    It has no FK, which is the evidence-table pattern. Fill it with every row whose value the strip below will change, before the strip runs.
 4. Strip. The masks are bigint literals pinned by a Go test.
-   - Channel rows, per type (D-M11, option (a); no trigger). The keep-masks are voice `494927360`/`494927368` and text-or-bulletin `222362624`/`222362632`. Bit 62 is kept on both (D-P1).
+   - Channel rows, per type (D-M11, option (a); no trigger). The keep-masks are voice `494926336`/`494926344` (D-M12) and text-or-bulletin `222362624`/`222362632`. Bit 62 is kept on both (D-P1).
      ```sql
      -- receipts first, same predicate
      INSERT INTO permission_override_strip_receipts (override_table, row_id, prior_allow, prior_deny)
      SELECT 'channel', o.id, o.allow, o.deny
        FROM channel_permission_overrides o JOIN channels c ON c.id = o.channel_id
-      WHERE o.allow <> (o.allow & ((CASE WHEN c.type = 'voice' THEN 494927360 ELSE 222362624 END)::bigint | 4611686018427387904::bigint))
-         OR o.deny  <> (o.deny  & ((CASE WHEN c.type = 'voice' THEN 494927368 ELSE 222362632 END)::bigint | 4611686018427387904::bigint));
+      WHERE o.allow <> (o.allow & ((CASE WHEN c.type = 'voice' THEN 494926336 ELSE 222362624 END)::bigint | 4611686018427387904::bigint))
+         OR o.deny  <> (o.deny  & ((CASE WHEN c.type = 'voice' THEN 494926344 ELSE 222362632 END)::bigint | 4611686018427387904::bigint));
      UPDATE channel_permission_overrides o
-        SET allow = o.allow & ((CASE WHEN c.type = 'voice' THEN 494927360 ELSE 222362624 END)::bigint | 4611686018427387904::bigint),
-            deny  = o.deny  & ((CASE WHEN c.type = 'voice' THEN 494927368 ELSE 222362632 END)::bigint | 4611686018427387904::bigint)
+        SET allow = o.allow & ((CASE WHEN c.type = 'voice' THEN 494926336 ELSE 222362624 END)::bigint | 4611686018427387904::bigint),
+            deny  = o.deny  & ((CASE WHEN c.type = 'voice' THEN 494926344 ELSE 222362632 END)::bigint | 4611686018427387904::bigint)
        FROM channels c
       WHERE c.id = o.channel_id AND (<same predicate>);
      ```
@@ -208,7 +209,7 @@ Down:
 1. Take the same `lock_timeout` and the same lock, in the same order.
 2. Drop the six constraints.
 3. Restore the stripped bits from the receipts by `id`: `x = x | (prior & ~(keep_mask | bit30 | bit62))`.
-   - For channel rows the masks do not depend on the channel type (M1 review, 2026-11-28): allows restore with the voice keep-mask (`494927360`) and denies with the text keep-mask (`222362632`). An allow the up kept is therefore never re-added, even on a channel whose type changed since the up, and a deny is restored whenever any type's strip could have removed it. Restoring a deny only narrows.
+   - For channel rows the masks do not depend on the channel type (M1 review, 2026-11-28): allows restore with the union of the type allow keep-masks (`494927360`) and denies with the intersection of the type deny keep-masks (`222361608`, D-M12). An allow the up kept is therefore never re-added, even on a channel whose type changed since the up, and a deny is restored whenever any type's strip could have removed it. Restoring a deny only narrows.
    - Category rows use the same rule as their strip, and bit 62 is never restored on a category row: a category bit-62 allow copied by the next sync onto a channel the cleanup already cleared would bring back the superuser case I7 prevents.
    - Rows deleted since the up migration are skipped.
    - **Bit 30 is never restored, on any table** (commit `d4c8d988`). The `role` receipts are not read and go with the table. Restoring bit 30 would recreate the garbage that A1 strips, and a binary that reads bit 30 as Manage Permissions would turn it into a real grant.
@@ -419,8 +420,8 @@ Create, reorder, category moves, the sync toggle and every category route stay s
   "capabilities": {"channel_scoped_management": true}
   ```
   **The catalog field is per type (D-M11).**
-  - The channel GET returns that channel's set: `"1296104456"` for text and bulletin, `"1568669192"` for voice.
-  - The category GET returns the union `"1568669192"`, plus a static map `"overridable_permissions_by_type": {"text":"1296104456","bulletin":"1296104456","voice":"1568669192"}`. The category editor can then show which bits reach which child types.
+  - The channel GET returns that channel's set: `"1296104456"` for text and bulletin, `"1568668168"` for voice.
+  - The category GET returns the union `"1568669192"`, plus a static map `"overridable_permissions_by_type": {"text":"1296104456","bulletin":"1296104456","voice":"1568668168"}`. The category editor can then show which bits reach which child types.
   - `GET /channels/{id}/permissions` (`GetMyChannelPermissions`) also adds `"capabilities": {"channel_scoped_management": true}`. A member who holds channel-scope Manage Channel (bit 3) but not Manage Permissions (bit 30) gets 403 on the overrides GET, so without this field Desktop could not learn the capability and would keep hiding Edit Channel and Delete Channel from them. The field is additive (I6). This amends D-P7, at the Desktop#326 session's request (2026-11-28).
   - Desktop#326 needs nothing more.
 - New 409:

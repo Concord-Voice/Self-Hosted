@@ -18,7 +18,7 @@
   - Allow keep-mask = `0x1D7FFE00 = 494927360`.
   - Per type (D-M11, spec §6):
     - `C_text = 0x4D40FC08 = 1296104456`.
-    - `C_voice = C = 0x5D7FFE08 = 1568669192`.
+    - `C_voice = 0x5D7FFA08 = 1568668168` (D-M12: no bit 10). `C = C_text | C_voice = 0x5D7FFE08 = 1568669192`.
     - Voice-only `V = C_voice &^ C_text = 0x103F0200 = 272564736`, derived and never its own literal.
     - PR 1 text set `C_text₀ = 0x0D40FC08 = 222362632`.
     - Text allow keep-mask `0x0D40FC00 = 222362624`. Text deny keep-mask `222362632`.
@@ -250,7 +250,7 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
 - **Owner:** database-migration
 - **Depends on:** 1.5, 1.16 (literals)
 - **Work:**
-  - Up: the receipt predicate and the channel `UPDATE` join `channels` and use `CASE WHEN c.type = 'voice' THEN 494927360/494927368 ELSE 222362624/222362632 END`, each OR'd with bit 62. The category and role strips do not change.
+  - Up: the receipt predicate and the channel `UPDATE` join `channels` and use `CASE WHEN c.type = 'voice' THEN 494926336/494926344 ELSE 222362624/222362632 END`, each OR'd with bit 62. The category and role strips do not change.
   - Down: restore `x | (prior & ~(type_keep | bit30 | bit62))`, with the type read at down time. Keep `d4c8d988`: bit 30 is never restored, and the role receipts are unread.
   - Update the header comment.
 - **Tests:** added by Task 1.20.
@@ -484,7 +484,7 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
 
 ### Task 2.13: GET catalog and capability
 - **Files:** `internal/rbac/handlers.go`: `ListChannelOverrides` and `ListCategoryOverrides` (`:3030`) add `overridable_permissions` (decimal string) and `capabilities.channel_scoped_management`.
-  - Per type (D-M11): the channel GET returns its type's set (`"1296104456"` for text and bulletin, `"1568669192"` for voice).
+  - Per type (D-M11): the channel GET returns its type's set (`"1296104456"` for text and bulletin, `"1568668168"` for voice).
   - The category GET returns the union `"1568669192"` plus `overridable_permissions_by_type` `{text, bulletin, voice}`.
   - Task 2.14's `TestListOverrides_CatalogAndCapabilityDecimal` asserts each value, for one channel of each type.
   - `GetMyChannelPermissions` (`GET /channels/{id}/permissions`) also adds `capabilities.channel_scoped_management`. Task 2.14 adds `TestGetMyChannelPermissions_AdvertisesCapabilityToBit3OnlyHolder`.
