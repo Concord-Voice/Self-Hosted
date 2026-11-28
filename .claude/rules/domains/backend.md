@@ -1039,7 +1039,9 @@ population delete a 503. #3454 reuses it.
 delete transactions keep `main`'s authority rechecks and add the confirmation
 at a fixed place. Channel delete: `confirmSoftLockTx` first when over the
 threshold (users FOR SHARE → servers FOR SHARE on the server arm → the factor
-write), then `authorizeMessageDeleteTx` — `lockChannelMessageMutationTx`
+write), then `authorizeMessageDeleteTx` — `lockChannelMessageMutationWithOptionsTx`
+with `manageAllCoversOwn` true, the only caller that lets `PermManageAllMessages`
+satisfy `PermManageOwnMessages`
 (`credepoch.GuardTx`, which re-takes the users row already held and adds no
 edge; channels FOR SHARE; server_members FOR SHARE; in-transaction permissions;
 the message FOR UPDATE), the author, and `PermManageAllMessages` for someone

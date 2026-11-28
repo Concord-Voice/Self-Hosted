@@ -989,7 +989,8 @@ func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID strin
 // lockOwnMessageForEditTx locks the message FOR SHARE in channelID and checks
 // that userID wrote it. On failure it writes the HTTP response and returns
 // false: 404 when the message is gone from that channel, 403 when someone
-// else wrote it, 500 when the read fails.
+// else wrote it or the row is server-authored (type other than 'user'), 500
+// when the read fails.
 func (h *Handler) lockOwnMessageForEditTx(c *gin.Context, tx *sql.Tx, messageID, channelID, userID string) bool {
 	var authorID, messageType string
 	err := tx.QueryRowContext(c.Request.Context(),
