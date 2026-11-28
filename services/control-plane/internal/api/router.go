@@ -337,6 +337,12 @@ type RouterDependencies struct {
 	// placement. Keep false until media create fencing and deployment colour
 	// registration are validated together. Its zero value is safely disabled.
 	RoomPlacementEnabled bool
+	// DisableAdministratorOverrideCleanup keeps NewRouter from starting the
+	// #452 administrator override cleanup runner. Production leaves it false.
+	// The shared test server sets it, so a background pass never cleans bit-62
+	// rows another test seeded on purpose; a test that needs the runner starts
+	// it itself or drives a pass directly.
+	DisableAdministratorOverrideCleanup bool
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
 	Store            media.ObjectStore
@@ -3247,8 +3253,11 @@ func NewRouter(
 	// caller's hub.Shutdown. Its own cancel, rather than the lifecycle context
 	// alone, keeps that wait from depending on the caller cancelling first.
 	cleanupCtx, stopAdministratorOverrideCleanup := context.WithCancel(lifecycleCtx)
-	waitAdministratorOverrideCleanup := rbac.StartAdministratorOverrideCleanup(
-		cleanupCtx, rbacHandler, rbac.AdministratorOverrideCleanupInterval)
+	waitAdministratorOverrideCleanup := func() {}
+	if !dependencies.DisableAdministratorOverrideCleanup {
+		waitAdministratorOverrideCleanup = rbac.StartAdministratorOverrideCleanup(
+			cleanupCtx, rbacHandler, rbac.AdministratorOverrideCleanupInterval)
+	}
 	closePresenceWorkers = func() {
 		readinessProber.Stop()
 		stopAdministratorOverrideCleanup()

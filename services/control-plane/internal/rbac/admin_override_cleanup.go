@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -328,11 +329,20 @@ func (h *Handler) cleanChannelAdministratorOverrides(ctx context.Context, server
 const (
 	// AdministratorOverrideCleanupInterval is the period between passes.
 	AdministratorOverrideCleanupInterval = 10 * time.Minute
-	// administratorOverrideCleanupFirstDelay delays the first pass so that it
+	// AdministratorOverrideCleanupFirstDelay delays the first pass so that it
 	// does not compete with boot.
-	administratorOverrideCleanupFirstDelay = 30 * time.Second
+	AdministratorOverrideCleanupFirstDelay = 30 * time.Second
 	// administratorOverrideCleanupBatch bounds one discovery query.
 	administratorOverrideCleanupBatch = 100
+	// administratorOverrideCleanupChannelBudget bounds one channel's
+	// transaction and post-commit delivery. Shutdown cancels no channel that
+	// has started, so this is what stops a hung database from holding the
+	// presence_workers shutdown stage: the shared 30 s drain budget leaves at
+	// least 10 s after the 20 s HTTP drain, and a channel that runs out is
+	// retried on the next pass.
+	administratorOverrideCleanupChannelBudget = 5 * time.Second
+	// administratorOverrideCleanupUnlockBudget bounds the session unlock.
+	administratorOverrideCleanupUnlockBudget = 5 * time.Second
 )
 
 // administratorOverrideCleanupLockDomain is the domain of the runner's session
@@ -389,10 +399,17 @@ type administratorOverrideChannel struct {
 // wait before the presence executor's Close and before hub.Shutdown: the
 // post-commit effects of a cleaned channel deliver through both.
 func StartAdministratorOverrideCleanup(ctx context.Context, h *Handler, interval time.Duration) (wait func()) {
+	return StartAdministratorOverrideCleanupAfter(ctx, h, AdministratorOverrideCleanupFirstDelay, interval)
+}
+
+// StartAdministratorOverrideCleanupAfter is StartAdministratorOverrideCleanup
+// with the first-pass delay as a parameter, so a test need not wait 30 s.
+// Production calls StartAdministratorOverrideCleanup.
+func StartAdministratorOverrideCleanupAfter(ctx context.Context, h *Handler, firstDelay, interval time.Duration) (wait func()) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		timer := time.NewTimer(administratorOverrideCleanupFirstDelay)
+		timer := time.NewTimer(firstDelay)
 		defer timer.Stop()
 		for {
 			select {
@@ -438,13 +455,8 @@ func (h *Handler) runAdministratorOverrideCleanupPass(ctx context.Context) bool 
 		h.log.Info("Administrator override cleanup is running on another instance; retrying on the next pass")
 		return false
 	}
-	defer func() {
-		// The pass context can be cancelled by now. The unlock still runs, so
-		// the connection goes back to the pool without the session lock.
-		if _, err := conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, key); err != nil {
-			h.log.Warn("Administrator override cleanup unlock failed", "error", err)
-		}
-	}()
+	// Runs before the deferred conn.Close above (defers run last-in, first-out).
+	defer h.releaseAdministratorOverrideCleanupLock(ctx, conn, key)
 
 	found, cleaned, failed, err := h.cleanAdministratorOverrideChannels(ctx)
 	if err != nil {
@@ -463,6 +475,30 @@ func (h *Handler) runAdministratorOverrideCleanupPass(ctx context.Context) bool 
 	return false
 }
 
+// releaseAdministratorOverrideCleanupLock unlocks the runner's session
+// advisory lock on conn. The pass context can be cancelled by now, so the
+// unlock runs on its own bounded context. When the unlock fails or reports
+// that the lock was not held, the connection may still hold the session lock,
+// so it is discarded rather than returned to the pool: a pooled connection
+// holding it would make every later pass report another instance until the
+// pool recycled that connection.
+func (h *Handler) releaseAdministratorOverrideCleanupLock(ctx context.Context, conn *sql.Conn, key int64) {
+	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), administratorOverrideCleanupUnlockBudget)
+	defer cancel()
+	var released bool
+	err := conn.QueryRowContext(unlockCtx, `SELECT pg_advisory_unlock($1)`, key).Scan(&released)
+	if err == nil && released {
+		return
+	}
+	h.log.Warn("Administrator override cleanup unlock failed; discarding its connection",
+		"released", released, "error", err)
+	// Returning driver.ErrBadConn from Raw marks the connection bad, so the
+	// deferred conn.Close closes it instead of returning it to the pool.
+	if rawErr := conn.Raw(func(any) error { return driver.ErrBadConn }); !errors.Is(rawErr, driver.ErrBadConn) {
+		h.log.Warn("Administrator override cleanup could not discard its lock connection", "error", rawErr)
+	}
+}
+
 // cleanAdministratorOverrideChannels pages through discovery in batches of
 // administratorOverrideCleanupBatch and cleans each channel in turn. It
 // returns how many channels discovery found, how many were cleaned and how
@@ -470,11 +506,11 @@ func (h *Handler) runAdministratorOverrideCleanupPass(ctx context.Context) bool 
 // channel had no row left by the time its transaction read it.
 //
 // Each channel runs on a context that shutdown does not cancel, so a channel
-// that has started finishes its commit and its post-commit delivery. The pass
-// stops between channels. The shutdown stage that waits for the runner bounds
-// that wait.
+// that has started finishes its commit and its post-commit delivery. That
+// context carries its own deadline, administratorOverrideCleanupChannelBudget,
+// so a hung database cannot hold shutdown past it. The pass stops between
+// channels.
 func (h *Handler) cleanAdministratorOverrideChannels(ctx context.Context) (found, cleaned, failed int, err error) {
-	channelCtx := context.WithoutCancel(ctx)
 	var cursor administratorOverrideChannel
 	for {
 		batch, err := h.discoverAdministratorOverrideChannels(ctx, cursor)
@@ -487,7 +523,7 @@ func (h *Handler) cleanAdministratorOverrideChannels(ctx context.Context) (found
 				// Shutdown: the caller logs nothing for a cancelled pass.
 				return found, cleaned, failed, err
 			}
-			switch err := h.cleanChannelAdministratorOverrides(channelCtx, ch.serverID, ch.channelID); {
+			switch err := h.cleanAdministratorOverrideChannelWithinBudget(ctx, ch); {
 			case err == nil:
 				cleaned++
 			case errors.Is(err, errNothingToClean):
@@ -502,6 +538,15 @@ func (h *Handler) cleanAdministratorOverrideChannels(ctx context.Context) (found
 		}
 		cursor = batch[len(batch)-1]
 	}
+}
+
+// cleanAdministratorOverrideChannelWithinBudget cleans one channel on a
+// context detached from shutdown and bounded by
+// administratorOverrideCleanupChannelBudget.
+func (h *Handler) cleanAdministratorOverrideChannelWithinBudget(ctx context.Context, ch administratorOverrideChannel) error {
+	channelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), administratorOverrideCleanupChannelBudget)
+	defer cancel()
+	return h.cleanChannelAdministratorOverrides(channelCtx, ch.serverID, ch.channelID)
 }
 
 // discoverAdministratorOverrideChannels reads one discovery batch after cursor.

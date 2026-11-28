@@ -161,7 +161,12 @@ func SetupTestServerWithRouterDB(t *testing.T, routerDB *sql.DB) *TestServer {
 		cfg,
 		nil,
 		log,
-		api.RouterDependencies{PresenceHistory: presenceHistoryService},
+		api.RouterDependencies{
+			PresenceHistory: presenceHistoryService,
+			// A background #452 cleanup pass would clean bit-62 rows that a
+			// test seeded on purpose.
+			DisableAdministratorOverrideCleanup: true,
+		},
 	)
 	if err != nil {
 		t.Fatalf("testhelpers: initialize router: %v", err)
