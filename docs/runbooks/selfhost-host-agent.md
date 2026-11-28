@@ -576,22 +576,25 @@ Without an imported store, admin WebAuthn login and Host Agent writes fail close
      --profile services -f "$stage/docker-compose.yml" -f "$stage/docker-compose.production.yml"
      -f "$stage/docker-compose.selfhost.yml")
    # For a BYO S3 install, append: compose_args+=(-f "$stage/docker-compose.byo-s3.yml")
-   sudo docker compose "${compose_args[@]}" build control-plane || exit 1
-   umask 077
-   sudo docker compose "${compose_args[@]}" run --rm --no-deps --pull never -T \
-     control-plane ./main admin export-agent-authorizer --username "$handle" > admin-authorizer.json
+   export_file=$(mktemp './admin-authorizer.XXXXXXXX') || exit 1
+   export_image="concordvoice-control-plane:authorizer-export-${export_file##*.}"
+   sudo env "CONTROL_PLANE_IMAGE=$export_image" docker compose "${compose_args[@]}" build control-plane || exit 1
+   sudo env "CONTROL_PLANE_IMAGE=$export_image" docker compose "${compose_args[@]}" run \
+     --rm --no-deps --pull never -T control-plane ./main admin export-agent-authorizer \
+     --username "$handle" > "$export_file" || exit 1
+   printf 'Export saved to %s\n' "$export_file"
    ```
 
-   Run the last command for each administrator with their handle and a separate
-   output file. Check that the command succeeds, and record the SHA-256 and key
-   list printed to standard error for each export. The one-off command publishes
-   no ports. Keep the running stack in service while you prepare the imports.
+   Repeat with each administrator’s handle. Each run uses a private export file
+   and a separate image tag. Record the file name and its SHA-256 and key list
+   from standard error. The one-off command publishes no ports. Keep the
+   running stack in service while you prepare the imports.
 3. Install the matching package or rebuild the checkout agent. For a checkout
    install, create `/etc/concord-voice/agent-authorizers` as root with mode
    `0755` before copying the new unit. Reapply your `ExecStart` and
    `CONCORD_AGENT_CLI` edits and reload systemd.
 4. Import each export with its exact fingerprint:
-   `sudo /usr/libexec/concord-agent authorizer import --file admin-authorizer.json --confirm-sha256 <printed-sha256>`
+   `sudo /usr/libexec/concord-agent authorizer import --file <export-file> --confirm-sha256 <printed-sha256>`
    (`/usr/local/libexec/concord-agent` on a checkout install).
    Each administrator should have a primary and a backup key registered. See
    [One key per administrator](#one-key-per-administrator).
