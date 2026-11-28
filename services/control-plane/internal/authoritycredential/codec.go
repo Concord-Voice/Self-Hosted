@@ -19,6 +19,11 @@ const (
 	maxSafeInt       = uint64(9_007_199_254_740_991)
 	statusLifetimeMs = uint64(300_000)
 	reencodeRule     = "re-encode"
+	evidenceTag      = "credential-publication-evidence"
+	envelopeTag      = "credential-signed"
+	// maxWireBytes bounds every canonical array this package encodes or
+	// decodes, so Encode never emits bytes that a decoder would refuse.
+	maxWireBytes = 16 * 1024
 )
 
 // ErrMalformed means an input is not a canonical credential-proof v2 value.
@@ -26,6 +31,12 @@ const (
 var ErrMalformed = errors.New("authoritycredential: malformed")
 
 func malformed(rule string) error { return fmt.Errorf("%w: %s", ErrMalformed, rule) }
+
+// reencodeFailed reports a decoded value that cannot be encoded again. The
+// wrapped error carries a rule name only, never wire-derived data.
+func reencodeFailed(err error) error {
+	return fmt.Errorf("%w: %s: %w", ErrMalformed, reencodeRule, err)
+}
 
 // CredentialProtocol is the closed credential-state enum.
 type CredentialProtocol string
@@ -86,8 +97,9 @@ type LegacyCredentialStatus struct {
 	DelegationSerial          uint64
 }
 
-// CredentialPublicationEvidence binds a publication to opaque #10 evidence.
-// This package parses the carrier only; it does not trust a directory proof.
+// CredentialPublicationEvidence binds a publication to opaque evidence whose
+// format the publication-evidence decision has not yet frozen. This package
+// parses the carrier only; it does not trust a directory proof.
 type CredentialPublicationEvidence struct {
 	PublicationDigest, LookupProofDigest, HistoryOrConsistencyProofDigest [48]byte
 	CheckpointDigest, ObserverQuorumDigest                                [48]byte
@@ -114,11 +126,12 @@ func (v CredentialPublication) Encode() ([]byte, error) {
 // DecodePublication decodes a canonical publication and rejects every other
 // JSON representation, including whitespace or escape sequences.
 func DecodePublication(raw []byte) (CredentialPublication, error) {
-	values, err := decodeArray(raw, string(SignedTypePublication), 15)
-	if err != nil {
-		return CredentialPublication{}, err
-	}
+	return decodeCanonical(raw, string(SignedTypePublication), 15, parsePublication, validatePublication, CredentialPublication.Encode)
+}
+
+func parsePublication(values []any) (CredentialPublication, error) {
 	var v CredentialPublication
+	var err error
 	if v.RealmID, err = stringAt(values, 3); err != nil {
 		return v, err
 	}
@@ -154,17 +167,8 @@ func DecodePublication(raw []byte) (CredentialPublication, error) {
 	if v.AuthorityChainHeadDigest, err = digestAt(values, 13); err != nil {
 		return v, err
 	}
-	if v.IssuedAtMs, err = uintAt(values, 14); err != nil {
-		return v, err
-	}
-	if err = validatePublication(v); err != nil {
-		return CredentialPublication{}, err
-	}
-	encoded, _ := v.Encode()
-	if !bytes.Equal(encoded, raw) {
-		return CredentialPublication{}, malformed(reencodeRule)
-	}
-	return v, nil
+	v.IssuedAtMs, err = uintAt(values, 14)
+	return v, err
 }
 
 // Encode returns canonical legacy-credential-status bytes.
@@ -177,11 +181,12 @@ func (v LegacyCredentialStatus) Encode() ([]byte, error) {
 
 // DecodeLegacyStatus decodes a canonical, untrusted legacy-status carrier.
 func DecodeLegacyStatus(raw []byte) (LegacyCredentialStatus, error) {
-	values, err := decodeArray(raw, string(SignedTypeLegacyStatus), 15)
-	if err != nil {
-		return LegacyCredentialStatus{}, err
-	}
+	return decodeCanonical(raw, string(SignedTypeLegacyStatus), 15, parseLegacyStatus, validateStatus, LegacyCredentialStatus.Encode)
+}
+
+func parseLegacyStatus(values []any) (LegacyCredentialStatus, error) {
 	var v LegacyCredentialStatus
+	var err error
 	if v.RealmID, err = stringAt(values, 3); err != nil {
 		return v, err
 	}
@@ -219,17 +224,8 @@ func DecodeLegacyStatus(raw []byte) (LegacyCredentialStatus, error) {
 	if v.DelegationGeneration, err = uintAt(values, 13); err != nil {
 		return v, err
 	}
-	if v.DelegationSerial, err = uintAt(values, 14); err != nil {
-		return v, err
-	}
-	if err = validateStatus(v); err != nil {
-		return LegacyCredentialStatus{}, err
-	}
-	encoded, _ := v.Encode()
-	if !bytes.Equal(encoded, raw) {
-		return LegacyCredentialStatus{}, malformed(reencodeRule)
-	}
-	return v, nil
+	v.DelegationSerial, err = uintAt(values, 14)
+	return v, err
 }
 
 // Encode returns canonical publication-evidence carrier bytes.
@@ -237,16 +233,17 @@ func (v CredentialPublicationEvidence) Encode() ([]byte, error) {
 	if err := validateEvidence(v); err != nil {
 		return nil, err
 	}
-	return encodeArray([]any{prefix, version, "credential-publication-evidence", digestText(v.PublicationDigest), v.DirectoryAdapterID, v.RealmID, v.AccountID, digestText(v.LookupProofDigest), digestText(v.HistoryOrConsistencyProofDigest), digestText(v.CheckpointDigest), v.CheckpointSize, v.CheckpointIssuedAtMs, digestText(v.ObserverQuorumDigest), v.ObservedAtMs, v.ValidUntilMs})
+	return encodeArray([]any{prefix, version, evidenceTag, digestText(v.PublicationDigest), v.DirectoryAdapterID, v.RealmID, v.AccountID, digestText(v.LookupProofDigest), digestText(v.HistoryOrConsistencyProofDigest), digestText(v.CheckpointDigest), v.CheckpointSize, v.CheckpointIssuedAtMs, digestText(v.ObserverQuorumDigest), v.ObservedAtMs, v.ValidUntilMs})
 }
 
 // DecodeEvidenceCarrier decodes a canonical but still untrusted evidence carrier.
 func DecodeEvidenceCarrier(raw []byte) (CredentialPublicationEvidence, error) {
-	values, err := decodeArray(raw, "credential-publication-evidence", 15)
-	if err != nil {
-		return CredentialPublicationEvidence{}, err
-	}
+	return decodeCanonical(raw, evidenceTag, 15, parseEvidence, validateEvidence, CredentialPublicationEvidence.Encode)
+}
+
+func parseEvidence(values []any) (CredentialPublicationEvidence, error) {
 	var v CredentialPublicationEvidence
+	var err error
 	if v.PublicationDigest, err = digestAt(values, 3); err != nil {
 		return v, err
 	}
@@ -280,17 +277,8 @@ func DecodeEvidenceCarrier(raw []byte) (CredentialPublicationEvidence, error) {
 	if v.ObservedAtMs, err = uintAt(values, 13); err != nil {
 		return v, err
 	}
-	if v.ValidUntilMs, err = uintAt(values, 14); err != nil {
-		return v, err
-	}
-	if err = validateEvidence(v); err != nil {
-		return CredentialPublicationEvidence{}, err
-	}
-	encoded, _ := v.Encode()
-	if !bytes.Equal(encoded, raw) {
-		return CredentialPublicationEvidence{}, malformed(reencodeRule)
-	}
-	return v, nil
+	v.ValidUntilMs, err = uintAt(values, 14)
+	return v, err
 }
 
 // Encode returns canonical credential-signed bytes. This function does not sign.
@@ -298,22 +286,22 @@ func (v SignedCredential) Encode() ([]byte, error) {
 	if err := validateEnvelope(v); err != nil {
 		return nil, err
 	}
-	return encodeArray([]any{prefix, version, "credential-signed", string(v.Type), base64.StdEncoding.EncodeToString(v.Inner), base64.StdEncoding.EncodeToString(v.Signature[:])})
+	return encodeArray([]any{prefix, version, envelopeTag, string(v.Type), base64.StdEncoding.EncodeToString(v.Inner), base64.StdEncoding.EncodeToString(v.Signature[:])})
 }
 
 // DecodeSignedEnvelope decodes only publication and legacy-status envelopes.
 func DecodeSignedEnvelope(raw []byte) (SignedCredential, error) {
-	values, err := decodeArray(raw, "credential-signed", 6)
-	if err != nil {
-		return SignedCredential{}, err
-	}
+	return decodeCanonical(raw, envelopeTag, 6, parseEnvelope, validateEnvelope, SignedCredential.Encode)
+}
+
+func parseEnvelope(values []any) (SignedCredential, error) {
 	var v SignedCredential
 	typ, err := stringAt(values, 3)
 	if err != nil {
 		return v, err
 	}
 	v.Type = SignedType(typ)
-	if v.Inner, err = bytesUpToAt(values, 4, 16*1024); err != nil {
+	if v.Inner, err = bytesUpToAt(values, 4, maxWireBytes); err != nil {
 		return v, err
 	}
 	sig, err := bytesAt(values, 5, 96)
@@ -321,12 +309,30 @@ func DecodeSignedEnvelope(raw []byte) (SignedCredential, error) {
 		return v, err
 	}
 	copy(v.Signature[:], sig)
-	if err = validateEnvelope(v); err != nil {
-		return SignedCredential{}, err
+	return v, nil
+}
+
+// decodeCanonical runs the shared decode pipeline. Every error path returns
+// the zero value, so a caller never sees a partly parsed carrier.
+func decodeCanonical[T any](raw []byte, tag string, count int, parse func([]any) (T, error), validate func(T) error, encode func(T) ([]byte, error)) (T, error) {
+	var zero T
+	values, err := decodeArray(raw, tag, count)
+	if err != nil {
+		return zero, err
 	}
-	encoded, _ := v.Encode()
+	v, err := parse(values)
+	if err != nil {
+		return zero, err
+	}
+	if err = validate(v); err != nil {
+		return zero, err
+	}
+	encoded, err := encode(v)
+	if err != nil {
+		return zero, reencodeFailed(err)
+	}
 	if !bytes.Equal(encoded, raw) {
-		return SignedCredential{}, malformed(reencodeRule)
+		return zero, malformed(reencodeRule)
 	}
 	return v, nil
 }
@@ -361,6 +367,9 @@ func encodeArray(values []any) ([]byte, error) {
 	if err != nil {
 		return nil, malformed("encode")
 	}
+	if len(encoded) > maxWireBytes {
+		return nil, malformed("size")
+	}
 	if !allowedBytes(encoded) {
 		return nil, malformed("encoding")
 	}
@@ -368,7 +377,10 @@ func encodeArray(values []any) ([]byte, error) {
 }
 
 func decodeArray(raw []byte, wantTag string, wantLen int) ([]any, error) {
-	if len(raw) == 0 || len(raw) > 16*1024 || !allowedBytes(raw) {
+	if len(raw) == 0 || len(raw) > maxWireBytes {
+		return nil, malformed("size")
+	}
+	if !allowedBytes(raw) {
 		return nil, malformed("encoding")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -401,11 +413,15 @@ func decodeArray(raw []byte, wantTag string, wantLen int) ([]any, error) {
 
 func allowedBytes(raw []byte) bool {
 	for _, b := range raw {
-		if (b < 'a' || b > 'z') && (b < 'A' || b > 'Z') && (b < '0' || b > '9') && b != '[' && b != ']' && b != ',' && b != '"' && b != ':' && b != '-' && b != '_' && b != '.' && b != '/' && b != '+' && b != '=' {
+		if !allowedByte(b) {
 			return false
 		}
 	}
 	return true
+}
+
+func allowedByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '[' || b == ']' || b == ',' || b == '"' || b == ':' || b == '-' || b == '_' || b == '.' || b == '/' || b == '+' || b == '='
 }
 
 func stringAt(values []any, index int) (string, error) {

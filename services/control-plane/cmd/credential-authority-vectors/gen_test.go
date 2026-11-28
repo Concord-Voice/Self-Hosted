@@ -16,55 +16,152 @@ import (
 	credential "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycredential"
 )
 
-func TestGeneratorCheckModeMatchesCommittedCorpus(t *testing.T) {
-	root, err := repositoryRoot()
-	require.NoError(t, err)
-	generated, err := generate(root)
-	require.NoError(t, err)
-	committed, err := os.ReadFile(filepath.Join(root, corpusPath)) // #nosec G304 -- corpusPath is a repository constant.
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(generated, committed))
-	oldArgs := os.Args
-	t.Cleanup(func() { os.Args = oldArgs })
-	os.Args = []string{"credential-authority-vectors", "--check"}
-	require.NoError(t, run())
-	os.Args = []string{"credential-authority-vectors", "--unexpected"}
-	require.Error(t, run())
+// corpusRejectRules names the codec rule each reject vector must trip. The
+// rules live here, not in the cross-runtime corpus, which carries only the
+// public "malformed" category.
+var corpusRejectRules = map[string]string{
+	"publication/reject-noncanonical-whitespace": "encoding",
+	"publication/reject-unknown-protocol":        "protocol",
+	"publication/reject-short-epoch-digest":      "base64",
+	"status/reject-invalid-lifetime":             "status lifetime",
+	"status/reject-nonlegacy-protocol":           "status fields",
+	"status/reject-short-challenge":              "base64",
+	"envelope/inner-type-mismatch":               "status inner",
+	"envelope/reject-short-signature":            "base64",
+	"envelope/reject-high-s-signature":           "signature",
 }
 
-func TestGeneratorFailsClosedOutsideARepositoryAndWritesOnlyItsCorpus(t *testing.T) {
-	oldArgs := os.Args
-	oldDirectory, err := os.Getwd()
+// packageRoot is the real repository root, found from the test's working
+// directory, which go test sets to this package's directory.
+func packageRoot(t *testing.T) string {
+	t.Helper()
+	directory, err := os.Getwd()
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		os.Args = oldArgs
-		require.NoError(t, os.Chdir(oldDirectory))
-	})
+	root, err := repositoryRoot(directory)
+	require.NoError(t, err)
+	return root
+}
 
-	os.Args = []string{"credential-authority-vectors", "--check", "extra"}
-	require.ErrorContains(t, run(), "usage")
-
+// fakeRepository builds a minimal tree holding a generator at its committed
+// relative path. withCorpusDirectory also creates the corpus directory.
+func fakeRepository(t *testing.T, withCorpusDirectory bool) string {
+	t.Helper()
 	root := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(root, "CHANGELOG.md"), nil, 0o600))
-	require.NoError(t, os.MkdirAll(filepath.Join(root, filepath.Dir(generatorPath)), 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(root, generatorPath), []byte("generator"), 0o600))
-	require.NoError(t, os.Chdir(root))
-	os.Args = []string{"credential-authority-vectors", "--check"}
-	require.ErrorContains(t, run(), "read corpus")
-	require.NoError(t, os.MkdirAll(filepath.Join(root, filepath.Dir(corpusPath)), 0o700))
-	os.Args = []string{"credential-authority-vectors", "--write"}
-	require.NoError(t, run())
-	os.Args = []string{"credential-authority-vectors", "--check"}
-	require.NoError(t, run())
+	generator := filepath.Join(root, filepath.FromSlash(generatorPath))
+	require.NoError(t, os.MkdirAll(filepath.Dir(generator), 0o700))
+	require.NoError(t, os.WriteFile(generator, []byte("generator"), 0o600))
+	if withCorpusDirectory {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, filepath.Dir(filepath.FromSlash(corpusPath))), 0o700))
+	}
+	return root
+}
+
+func readCorpus(t *testing.T, root string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(corpusPath))) // #nosec G304 -- corpusPath is a repository constant.
+	require.NoError(t, err)
+	return raw
+}
+
+func TestGeneratorCheckModeMatchesCommittedCorpus(t *testing.T) {
+	root := packageRoot(t)
+	generated, err := generate(root)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(generated, readCorpus(t, root)))
+	directory, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, run([]string{"--check"}, directory))
+	require.ErrorContains(t, run([]string{"--unexpected"}, directory), "usage")
+}
+
+func TestGeneratorRequiresExactlyOneExplicitMode(t *testing.T) {
+	root := fakeRepository(t, true)
+	for _, args := range [][]string{nil, {}, {""}, {"--check", "extra"}, {"--write", "--check"}, {"check"}, {"-write"}} {
+		require.ErrorContains(t, run(args, root), "usage", "args %q", args)
+	}
+	_, err := os.Lstat(filepath.Join(root, filepath.FromSlash(corpusPath)))
+	require.ErrorIs(t, err, os.ErrNotExist, "a refused invocation must not write")
+}
+
+func TestRepositoryRootFailsClosedOutsideARepository(t *testing.T) {
+	outside := t.TempDir()
+	_, err := repositoryRoot(outside)
+	require.EqualError(t, err, "repository root not found")
+	require.EqualError(t, run([]string{"--check"}, outside), "repository root not found")
+
+	// The generator's own path is the marker; a stray changelog is not one.
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "CHANGELOG.md"), nil, 0o600))
+	_, err = repositoryRoot(outside)
+	require.EqualError(t, err, "repository root not found")
+
+	// A directory at the generator path is not the generator.
+	require.NoError(t, os.MkdirAll(filepath.Join(outside, filepath.FromSlash(generatorPath)), 0o700))
+	_, err = repositoryRoot(outside)
+	require.EqualError(t, err, "repository root not found")
+}
+
+func TestRepositoryRootFindsTheGeneratorFromANestedDirectory(t *testing.T) {
+	root := fakeRepository(t, false)
+	found, err := repositoryRoot(filepath.Join(root, filepath.Dir(filepath.FromSlash(generatorPath))))
+	require.NoError(t, err)
+	want, err := filepath.Abs(root)
+	require.NoError(t, err)
+	require.Equal(t, want, found)
+}
+
+func TestGeneratorWritesAndChecksOnlyItsCorpus(t *testing.T) {
+	root := fakeRepository(t, false)
+	require.ErrorContains(t, run([]string{"--check"}, root), "read corpus")
+
+	corpusDirectory := filepath.Join(root, filepath.Dir(filepath.FromSlash(corpusPath)))
+	require.NoError(t, os.MkdirAll(corpusDirectory, 0o700))
+	sibling := filepath.Join(corpusDirectory, "other.json")
+	require.NoError(t, os.WriteFile(sibling, []byte("unchanged"), 0o600))
+	require.NoError(t, run([]string{"--write"}, root))
+	require.NoError(t, run([]string{"--check"}, root))
+	generated, err := generate(root)
+	require.NoError(t, err)
+	require.Equal(t, generated, readCorpus(t, root))
+	other, err := os.ReadFile(sibling) // #nosec G304 -- test-owned temporary path.
+	require.NoError(t, err)
+	require.Equal(t, []byte("unchanged"), other)
+
+	require.NoError(t, os.WriteFile(filepath.Join(root, filepath.FromSlash(corpusPath)), []byte("stale"), 0o600))
+	require.ErrorContains(t, run([]string{"--check"}, root), "differs")
+}
+
+func TestGeneratorRunsFromTheWorkingDirectory(t *testing.T) {
+	root := fakeRepository(t, true)
+	t.Chdir(filepath.Join(root, filepath.Dir(filepath.FromSlash(generatorPath))))
+	require.NoError(t, runInWorkingDirectory([]string{"--write"}))
+	require.NoError(t, runInWorkingDirectory([]string{"--check"}))
+}
+
+func TestGeneratorRefusesToWriteThroughANonRegularCorpusPath(t *testing.T) {
+	root := fakeRepository(t, true)
+	corpus := filepath.Join(root, filepath.FromSlash(corpusPath))
+	target := filepath.Join(t.TempDir(), "target.json")
+	require.NoError(t, os.WriteFile(target, []byte("keep"), 0o600))
+	require.NoError(t, os.Symlink(target, corpus))
+
+	require.ErrorContains(t, run([]string{"--write"}, root), "not a regular file")
+	kept, err := os.ReadFile(target) // #nosec G304 -- test-owned temporary path.
+	require.NoError(t, err)
+	require.Equal(t, []byte("keep"), kept)
+	info, err := os.Lstat(corpus)
+	require.NoError(t, err)
+	require.NotZero(t, info.Mode()&os.ModeSymlink, "the symlink must be left in place")
+
+	require.NoError(t, os.Remove(corpus))
+	require.NoError(t, os.Mkdir(corpus, 0o700))
+	require.ErrorContains(t, run([]string{"--write"}, root), "not a regular file")
 }
 
 func TestCorpusVectorsMatchCodec(t *testing.T) {
-	root, err := repositoryRoot()
-	require.NoError(t, err)
-	raw, err := os.ReadFile(filepath.Join(root, corpusPath)) // #nosec G304 -- corpusPath is a repository constant.
-	require.NoError(t, err)
+	raw := readCorpus(t, packageRoot(t))
 	var parsed corpus
 	require.NoError(t, json.Unmarshal(raw, &parsed))
+	checkedRules := map[string]bool{}
 	for _, item := range parsed.Vectors {
 		t.Run(item.Name, func(t *testing.T) {
 			encoded, ok := item.Input["raw_b64"].(string)
@@ -122,15 +219,57 @@ func TestCorpusVectorsMatchCodec(t *testing.T) {
 			require.Error(t, decodeErr)
 			require.ErrorIs(t, decodeErr, credential.ErrMalformed)
 			require.Equal(t, "malformed", item.Expect["reason"])
+			rule, known := corpusRejectRules[item.Name]
+			require.True(t, known, "reject vector %q needs an expected rule", item.Name)
+			require.ErrorContains(t, decodeErr, "malformed: "+rule)
+			checkedRules[item.Name] = true
 		})
+	}
+	for name := range corpusRejectRules {
+		require.True(t, checkedRules[name], "expected reject vector %q is missing from the corpus", name)
 	}
 }
 
+// TestCorpusHighSVectorIsAValidSignatureTwin proves the high-S vector is
+// refused for its form alone: its signature verifies mathematically.
+func TestCorpusHighSVectorIsAValidSignatureTwin(t *testing.T) {
+	raw := readCorpus(t, packageRoot(t))
+	var parsed corpus
+	require.NoError(t, json.Unmarshal(raw, &parsed))
+	byName := map[string]vector{}
+	for _, item := range parsed.Vectors {
+		byName[item.Name] = item
+	}
+	accepted, ok := byName["envelope/publication-valid-p384"]
+	require.True(t, ok)
+	pointText, ok := accepted.Input["point_b64"].(string)
+	require.True(t, ok)
+	point, err := base64.StdEncoding.Strict().DecodeString(pointText)
+	require.NoError(t, err)
+
+	highS, ok := byName["envelope/reject-high-s-signature"]
+	require.True(t, ok)
+	encoded, ok := highS.Input["raw_b64"].(string)
+	require.True(t, ok)
+	wire, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	require.NoError(t, err)
+	var fields []any
+	require.NoError(t, json.Unmarshal(wire, &fields))
+	require.Len(t, fields, 6)
+	innerText, ok := fields[4].(string)
+	require.True(t, ok)
+	signatureText, ok := fields[5].(string)
+	require.True(t, ok)
+	inner, err := base64.StdEncoding.Strict().DecodeString(innerText)
+	require.NoError(t, err)
+	signature, err := base64.StdEncoding.Strict().DecodeString(signatureText)
+	require.NoError(t, err)
+	require.True(t, credential.VerifyP384Signature(point, inner, signature))
+}
+
 func TestCorpusPinsAndClosedVectorShapes(t *testing.T) {
-	root, err := repositoryRoot()
-	require.NoError(t, err)
-	raw, err := os.ReadFile(filepath.Join(root, corpusPath)) // #nosec G304 -- corpusPath is a repository constant.
-	require.NoError(t, err)
+	root := packageRoot(t)
+	raw := readCorpus(t, root)
 	require.LessOrEqual(t, len(raw), 1<<20)
 	require.True(t, bytes.HasSuffix(raw, []byte("\n")))
 	for _, value := range raw {
@@ -142,7 +281,7 @@ func TestCorpusPinsAndClosedVectorShapes(t *testing.T) {
 	require.Equal(t, 1, parsed.Version)
 	require.Regexp(t, regexp.MustCompile(`^[0-9a-f]{96}$`), parsed.GeneratorSHA384)
 	require.Regexp(t, regexp.MustCompile(`^[0-9a-f]{96}$`), parsed.VectorsSHA384)
-	source, err := os.ReadFile(filepath.Join(root, generatorPath)) // #nosec G304 -- generatorPath is a repository constant.
+	source, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(generatorPath))) // #nosec G304 -- generatorPath is a repository constant.
 	require.NoError(t, err)
 	digest := sha512.Sum384(source)
 	require.Equal(t, parsed.GeneratorSHA384, hex.EncodeToString(digest[:]))

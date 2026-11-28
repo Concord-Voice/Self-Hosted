@@ -1,2 +1,4 @@
 .github/agents/*.agent.md text eol=lf
 .codex/agents/*.toml text eol=lf
+services/control-plane/cmd/credential-authority-vectors/gen.go text eol=lf
+docs/design/credential-authority-v2-vectors.json text eol=lf
