@@ -77,6 +77,7 @@ approval and an out-of-band alert destination configured by host root.
 ### Fixed
 
 - **Self-host:** Host Agent exports now fit existing display labels to the importer’s UTF-8 limit, and the upgrade runbook stages the exporter and audit rotation before activation.
+- **CI:** Protected Sonar analysis keeps Go coverage for matching pull-request source when the tested merge also includes changes from the base branch.
 - **Host agent:** The 202 response to an action (`POST /v1/actions/<name>`) now always reports the job it just started as `running`; a job that finished quickly could be reported as `succeeded` in that response.
 
 ## [0.4.0] - 2026-11-23
