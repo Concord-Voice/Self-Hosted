@@ -23,7 +23,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
@@ -339,7 +338,7 @@ func runExportAgentAuthorizer(ctx context.Context, deps adminCtlDeps, args []str
 			CredentialID: base64.RawURLEncoding.EncodeToString(credential.CredentialID),
 			PublicKey:    base64.RawURLEncoding.EncodeToString(credential.PublicKey),
 			SignCount:    uint32(credential.SignCount), //nolint:gosec // range checked above
-			Label:        credential.CredentialName,
+			Label:        hostagent.NormalizeAuthorizerLabel(credential.CredentialName),
 		})
 	}
 	data, err := json.Marshal(doc)
@@ -353,21 +352,10 @@ func runExportAgentAuthorizer(ctx context.Context, deps adminCtlDeps, args []str
 	outf(deps.stderr, "Authorizer export SHA-256: %s\n", hex.EncodeToString(digest[:]))
 	// List each key so host root can see what the import will trust.
 	for _, credential := range doc.Credentials {
-		outf(deps.stderr, "%s  %s\n", credential.CredentialID, printableLabel(credential.Label))
+		outf(deps.stderr, "%s  %s\n", credential.CredentialID, credential.Label)
 	}
 	outf(deps.stderr, "import trusts every key listed; each one both logs in and authorizes host writes\n")
 	return nil
-}
-
-// printableLabel replaces control characters in an operator-chosen key label
-// so it cannot drive the terminal it is printed to.
-func printableLabel(label string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return '?'
-		}
-		return r
-	}, label)
 }
 
 // outf writes to an operator-facing stdout, discarding the non-actionable write

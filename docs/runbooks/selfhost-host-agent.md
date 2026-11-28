@@ -549,37 +549,71 @@ status `226/NAMESPACE`. Create the directory first, then copy the unit.
 
 ### Upgrading an existing install
 
-Do all of this before the first admin login after the upgrade. With
-`docker-compose.host-agent.yml` setting `HOST_AGENT_AUTHORIZER_PROJECTION=1`
-and no `authorizers.json`, the agent disables trust and admin WebAuthn login
-fails closed with 503. Write actions return `authorizer_unavailable` until the
-import is done.
+Complete the export, import, and audit setup before applying
+`docker-compose.host-agent.yml`. The overlay enables authorizer projection.
+Without an imported store, admin WebAuthn login and Host Agent writes fail closed.
 
-1. Upgrade the files. Package install: `sudo apt-get install
-   ./concord-selfhost_<version>_<arch>.deb` (the postinst creates
-   `/etc/concord-voice/agent-authorizers`). Checkout install: update the
-   checkout, rebuild the agent as in "From a checkout", and run
-   `sudo install -d -o root -g root -m 0755 /etc/concord-voice/agent-authorizers`.
-2. Checkout install only: re-copy `infrastructure/host-agent/concord-agent.service`
-   to `/etc/systemd/system/`, re-apply your `ExecStart` and
-   `CONCORD_AGENT_CLI` edits, and run `sudo systemctl daemon-reload`.
-3. For each administrator, export the credentials from the running control
-   plane and note the SHA-256 printed to standard error:
-   `sudo docker exec concordvoice-control-plane ./main admin export-agent-authorizer --username <handle> > admin-authorizer.json`.
-   Each administrator should have a primary and a backup key registered; see
-   "One key per administrator".
+1. Back up the live stack and stage the verified matching server release in a
+   separate root-owned directory. An updated `.deb` installs the agent and
+   its release archive, but preserves the existing `/opt/concord` stack and
+   `.env`. The package updater does not replace a stack without a Git checkout.
+   Keep the live Compose project, configuration, and persistent volumes.
+2. Build the matching control-plane image from the staged source. Run its
+   exporter as a one-off container against the existing stack, before starting
+   the new control-plane service. Use the project name of the running
+   control-plane container and the installed stack's `.env`. Include
+   `docker-compose.byo-s3.yml` after the self-host overlay if the installed
+   stack uses external S3. Keep the Host Agent overlay out of these commands.
+
+   Set `stage` and `installed` to the absolute paths of the staged release
+   and the installed stack. Set `handle` to the administrator’s handle. Use Bash
+   for the Compose argument array and run it from a private directory.
+
+   ```bash
+   project=$(sudo docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' concordvoice-control-plane)
+   test -n "$project" || exit 1
+   compose_args=(--project-name "$project" --project-directory "$stage" --env-file "$installed/.env"
+     --profile services -f "$stage/docker-compose.yml" -f "$stage/docker-compose.production.yml"
+     -f "$stage/docker-compose.selfhost.yml")
+   # For a BYO S3 install, append: compose_args+=(-f "$stage/docker-compose.byo-s3.yml")
+   sudo docker compose "${compose_args[@]}" build control-plane || exit 1
+   umask 077
+   sudo docker compose "${compose_args[@]}" run --rm --no-deps --pull never -T \
+     control-plane ./main admin export-agent-authorizer --username "$handle" > admin-authorizer.json
+   ```
+
+   Run the last command for each administrator with their handle and a separate
+   output file. Check that the command succeeds, and record the SHA-256 and key
+   list printed to standard error for each export. The one-off command publishes
+   no ports. Keep the running stack in service while you prepare the imports.
+3. Install the matching package or rebuild the checkout agent. For a checkout
+   install, create `/etc/concord-voice/agent-authorizers` as root with mode
+   `0755` before copying the new unit. Reapply your `ExecStart` and
+   `CONCORD_AGENT_CLI` edits and reload systemd.
 4. Import each export with its exact fingerprint:
    `sudo /usr/libexec/concord-agent authorizer import --file admin-authorizer.json --confirm-sha256 <printed-sha256>`
    (`/usr/local/libexec/concord-agent` on a checkout install).
-5. Create the alert file and test it; see "Out-of-band action alert". Without
-   it, every host write is refused.
-6. Restart the agent: `sudo systemctl restart concord-agent`.
-7. Run `concord-selfhost up` to apply the overlay, then check the store with
-   `sudo /usr/libexec/concord-agent authorizer list`.
+   Each administrator should have a primary and a backup key registered. See
+   [One key per administrator](#one-key-per-administrator).
+5. From the verified staged release, run
+   `sudo "$stage/infrastructure/deploy/selfhost-security-event-logging.sh" security-event-logging`.
+   Confirm that `/etc/logrotate.d/concord-security` has a stanza for
+   `host-agent/events.jsonl` and that `systemctl is-active concord-security-logrotate.timer`
+   reports `active`. If the provisioner refuses the installed logging
+   configuration, resolve it before enabling host writes. Create and test the
+   [out-of-band action alert](#out-of-band-action-alert).
+6. Apply the matching server release to the installed stack, preserving its
+   `.env`, certificates, project name, and persistent volumes. If you lack a
+   server upgrade procedure for a packaged install, pause here. Updating the
+   agent package alone does not stage the new server. Run `concord-selfhost up`
+   from the upgraded stack only after the trust import and logging checks pass.
+   Restart `concord-agent` and confirm the store with
+   `sudo /usr/libexec/concord-agent authorizer list` (use the checkout binary
+   path for a checkout install).
 
-Upgrade the control plane before or together with the agent. A control plane
-older than this agent cannot read an authorizers file that holds more than 64
-records in total, active and revoked, and admin login then fails closed.
+An older control plane cannot read an authorizer store with more than 64
+active and revoked records. Bring the matching control plane up with the
+updated agent before the first login using projection.
 
 ### From a checkout
 
