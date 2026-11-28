@@ -686,6 +686,31 @@ func (h *Handler) FencePostStateLossTx(
 	channelIDs []string,
 	write func() error,
 ) ([]keyrotation.Rotation, map[string][]string, error) {
+	return h.fencePostStateLossTx(ctx, tx, serverID, revocationActor{id: actorID}, channelIDs, write)
+}
+
+// FencePostStateLossAsSystemTx is FencePostStateLossTx for a background job
+// that has no human initiator. The caller contract is the same. The
+// revocations it records have revoked_by NULL and reason
+// permission_revocation.
+func (h *Handler) FencePostStateLossAsSystemTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID string,
+	channelIDs []string,
+	write func() error,
+) ([]keyrotation.Rotation, map[string][]string, error) {
+	return h.fencePostStateLossTx(ctx, tx, serverID, revocationActor{system: true}, channelIDs, write)
+}
+
+func (h *Handler) fencePostStateLossTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID string,
+	actor revocationActor,
+	channelIDs []string,
+	write func() error,
+) ([]keyrotation.Rotation, map[string][]string, error) {
 	candidates, err := CaptureChannelKeyCandidatesTx(ctx, tx, channelIDs, maxChannelAuthorityChannels)
 	if err != nil {
 		return nil, nil, err
@@ -693,7 +718,7 @@ func (h *Handler) FencePostStateLossTx(
 	if err := write(); err != nil {
 		return nil, nil, err
 	}
-	return h.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actorID, channelIDs, candidates)
+	return h.revokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actor, channelIDs, candidates)
 }
 
 // FenceKnownLossTx is the tx-local coordinator for a caller that already
@@ -857,8 +882,45 @@ func (h *Handler) RevokeDeniedChannelKeyCandidatesTx(
 	channelIDs []string,
 	candidates ChannelKeyCandidates,
 ) ([]keyrotation.Rotation, map[string][]string, error) {
-	var err error
-	serverID, actorID, _, err = canonicalPermissionIDs(serverID, actorID, "")
+	return h.revokeDeniedChannelKeyCandidatesTx(
+		ctx, tx, serverID, revocationActor{id: actorID}, channelIDs, candidates,
+	)
+}
+
+// revocationActor attributes a permission-loss key revocation. A user actor
+// must be a valid user ID, and it is written to key_revocations.revoked_by.
+// The system actor is a background job with no human initiator. It writes
+// revoked_by NULL, so its id is ignored.
+type revocationActor struct {
+	id     string
+	system bool
+}
+
+// canonicalRevocationScope canonicalizes the server and, for a user actor,
+// the actor. canonicalPermissionIDs stays strict and still rejects an empty
+// user, so the system actor canonicalizes only the server and returns an
+// empty actor ID, which keyrotation inserts as SQL NULL.
+func canonicalRevocationScope(serverID string, actor revocationActor) (string, string, error) {
+	if !actor.system {
+		serverID, actorID, _, err := canonicalPermissionIDs(serverID, actor.id, "")
+		return serverID, actorID, err
+	}
+	serverID, err := requestid.Canonical(serverID)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid server ID: %w", err)
+	}
+	return serverID, "", nil
+}
+
+func (h *Handler) revokeDeniedChannelKeyCandidatesTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID string,
+	actor revocationActor,
+	channelIDs []string,
+	candidates ChannelKeyCandidates,
+) ([]keyrotation.Rotation, map[string][]string, error) {
+	serverID, actorID, err := canonicalRevocationScope(serverID, actor)
 	if err != nil {
 		return nil, nil, err
 	}
