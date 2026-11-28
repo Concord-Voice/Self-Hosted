@@ -3715,7 +3715,64 @@ func (h *Handler) enrollPending(kind, contextID, userID string) (inserted bool, 
 	if execErr != nil {
 		return false, execErr
 	}
-	rows, _ := result.RowsAffected()
+	rows, rowsErr := result.RowsAffected()
+	if rowsErr != nil {
+		return false, fmt.Errorf("enrollPending: rows affected: %w", rowsErr)
+	}
+	return rows > 0, nil
+}
+
+// errEnrollResolverUnavailable fails auto-enroll closed when the handler has no
+// resolver to re-check the caller's VIEW under the visibility lock.
+var errEnrollResolverUnavailable = errors.New("enroll pending channel: resolver unavailable")
+
+// enrollPendingChannel auto-enrolls userID into pending_key_requests for
+// channelID only while userID can still view it. The insert runs in a
+// transaction whose first statement is the server visibility lock, and the
+// viewer check is repeated under it, so a concurrent VIEW removal either
+// commits first (and the check refuses) or waits for this commit (and its
+// capture purges the row).
+func (h *Handler) enrollPendingChannel(ctx context.Context, channelID, userID string) (inserted bool, err error) {
+	if h.resolver == nil {
+		return false, errEnrollResolverUnavailable
+	}
+	var serverID string
+	if err := h.db.QueryRowContext(ctx, `SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&serverID); err != nil {
+		return false, fmt.Errorf("enroll pending channel: read server: %w", err)
+	}
+
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: begin: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, fmt.Errorf("enroll pending channel: rollback: %w", rbErr))
+		}
+	}()
+	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
+		return false, fmt.Errorf("enroll pending channel: %w", err)
+	}
+	viewers, err := h.resolver.FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, channelID, []string{userID})
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: check viewer: %w", err)
+	}
+	if len(viewers) != 1 {
+		return false, nil
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO pending_key_requests (channel_id, user_id)
+		VALUES ($1, $2)
+		ON CONFLICT (channel_id, user_id) DO NOTHING`, channelID, userID)
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: insert: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: rows affected: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("enroll pending channel: commit: %w", err)
+	}
 	return rows > 0, nil
 }
 
@@ -3965,8 +4022,9 @@ func (h *Handler) getChannelKeyResponse(c *gin.Context, contextID, userID string
 		// Auto-enroll caller into pending_key_requests (#1023 — missing-wrap recovery).
 		// Idempotent via ON CONFLICT DO NOTHING. Complement to POST /rewrap
 		// (RequestRewrap): gives immediate enrollment without requiring a second
-		// round-trip from the client.
-		inserted, enrollErr := h.enrollPending("channel", contextID, userID)
+		// round-trip from the client. The insert re-checks VIEW under the server
+		// visibility lock, so a concurrent VIEW removal cannot leave a row behind.
+		inserted, enrollErr := h.enrollPendingChannel(c.Request.Context(), contextID, userID)
 		if enrollErr != nil {
 			// Log but don't fail the request — the 404+pending response is the
 			// contract; auto-enroll is a defense-in-depth side effect.
