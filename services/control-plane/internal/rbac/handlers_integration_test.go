@@ -2272,7 +2272,8 @@ func TestUpsertChannelOverride_UpsertUpdatesExisting(t *testing.T) {
 
 func TestUpsertChannelOverride_PermanentUpdateClearsTemporaryGrantMetadata(t *testing.T) {
 	ts, owner, member, serverID := setupOwnerAndMember(t)
-	channelID := ts.CreateTestChannel(t, serverID, "upsert-clears-temporary-grant")
+	// PermMoveMembers is voice-only (C_voice), so the override lives on a voice channel.
+	channelID := ts.CreateVoiceChannel(t, serverID, "upsert-clears-temporary-grant")
 
 	_, err := ts.DB.Exec(`
 		INSERT INTO channel_permission_overrides
@@ -2560,13 +2561,14 @@ func TestUpsertChannelOverride_PrivilegeEscalation_Blocked(t *testing.T) {
 	ts, _, member, serverID := setupOwnerAndMember(t)
 	channelID := ts.CreateTestChannel(t, serverID, "upsert-escalation")
 
-	// Give member ManageChannels (required for override) but NOT PermBan
+	// Give member ManageChannels (required for override) but NOT PermManageAllMessages,
+	// a catalog bit: Stage A passes, so the escalation check is what refuses.
 	grantPermToUser(t, ts, serverID, member.ID, 5, int64(rbac.PermManageChannels))
 
 	body := map[string]interface{}{
 		"target_type": "user",
 		"target_id":   member.ID,
-		"allow":       bitsJSON(int64(rbac.PermBan)), // member doesn't have PermBan
+		"allow":       bitsJSON(int64(rbac.PermManageAllMessages)), // member doesn't have it
 		"deny":        "0",
 	}
 	w := ts.DoRequest("PUT", channelOverridesPath(channelID), body, testhelpers.AuthHeaders(member.AccessToken))
@@ -2584,12 +2586,12 @@ func TestUpsertChannelOverride_DenyBitsNoEscalationCheck(t *testing.T) {
 	// Give member ManageChannels only
 	grantPermToUser(t, ts, serverID, member.ID, 5, int64(rbac.PermManageChannels))
 
-	// Deny bits should be allowed even for permissions the actor doesn't have
+	// Deny bits should be allowed even for catalog permissions the actor doesn't have
 	body := map[string]interface{}{
 		"target_type": "user",
 		"target_id":   member.ID,
 		"allow":       "0",
-		"deny":        bitsJSON(int64(rbac.PermBan | rbac.PermAdministrator)), // deny does not escalate
+		"deny":        bitsJSON(int64(rbac.PermManageAllMessages | rbac.PermMentionEveryone)), // deny does not escalate
 	}
 	w := ts.DoRequest("PUT", channelOverridesPath(channelID), body, testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -2952,13 +2954,13 @@ func TestUpsertCategoryOverride_PrivilegeEscalation_Blocked(t *testing.T) {
 	ts, _, member, serverID := setupOwnerAndMember(t)
 	catID := createTestCategory(t, ts, serverID, "cat-escalation")
 
-	// Give member ManageChannels but NOT PermBan
+	// Give member ManageChannels but NOT PermManageAllMessages (a catalog bit)
 	grantPermToUser(t, ts, serverID, member.ID, 5, int64(rbac.PermManageChannels))
 
 	body := map[string]interface{}{
 		"target_type": "user",
 		"target_id":   member.ID,
-		"allow":       bitsJSON(int64(rbac.PermBan)),
+		"allow":       bitsJSON(int64(rbac.PermManageAllMessages)),
 		"deny":        "0",
 	}
 	w := ts.DoRequest("PUT", categoryOverridesPath(catID), body, testhelpers.AuthHeaders(member.AccessToken))
@@ -4146,7 +4148,7 @@ func TestUpsertCategoryOverrideDenyBitsNoEscalation(t *testing.T) {
 		"target_type": "user",
 		"target_id":   member.ID,
 		"allow":       "0",
-		"deny":        bitsJSON(int64(rbac.PermBan | rbac.PermAdministrator)),
+		"deny":        bitsJSON(int64(rbac.PermManageAllMessages | rbac.PermMentionEveryone)),
 	}
 	w := ts.DoRequest("PUT", categoryOverridesPath(catID), body, testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -4355,7 +4357,7 @@ func TestUpsertChannelOverrideAdminBypassesEscalation(t *testing.T) {
 	body := map[string]interface{}{
 		"target_type": "user",
 		"target_id":   member.ID,
-		"allow":       bitsJSON(int64(rbac.PermBan | rbac.PermKick)),
+		"allow":       bitsJSON(int64(rbac.PermManageAllMessages | rbac.PermMentionEveryone)),
 		"deny":        "0",
 	}
 	w := ts.DoRequest("PUT", channelOverridesPath(channelID), body, testhelpers.AuthHeaders(member.AccessToken))
@@ -4371,7 +4373,7 @@ func TestUpsertCategoryOverrideAdminBypassesEscalation(t *testing.T) {
 	body := map[string]interface{}{
 		"target_type": "user",
 		"target_id":   member.ID,
-		"allow":       bitsJSON(int64(rbac.PermBan | rbac.PermKick)),
+		"allow":       bitsJSON(int64(rbac.PermManageAllMessages | rbac.PermMentionEveryone)),
 		"deny":        "0",
 	}
 	w := ts.DoRequest("PUT", categoryOverridesPath(catID), body, testhelpers.AuthHeaders(member.AccessToken))
@@ -4456,16 +4458,19 @@ func TestPermissionBitfieldWrites_RejectNegatives(t *testing.T) {
 	for _, tc := range []struct {
 		name, token, method, path string
 		body                      func(int64) interface{}
+		control                   rbac.Permission
 	}{
-		{"owner UpdateRole", owner.AccessToken, "PATCH", rolePath(serverID, target), roleBody},
-		{"owner CreateRole", owner.AccessToken, "POST", rolesPath(serverID), roleBody},
-		{"administrator channel allow", member.AccessToken, "PUT", channelOverridesPath(channelID), overrideBody("allow")},
-		{"channel deny", owner.AccessToken, "PUT", channelOverridesPath(channelID), overrideBody("deny")},
-		{"administrator category allow", member.AccessToken, "PUT", categoryOverridesPath(categoryID), overrideBody("allow")},
-		{"category deny", owner.AccessToken, "PUT", categoryOverridesPath(categoryID), overrideBody("deny")},
+		{"owner UpdateRole", owner.AccessToken, "PATCH", rolePath(serverID, target), roleBody, rbac.PermKick},
+		{"owner CreateRole", owner.AccessToken, "POST", rolesPath(serverID), roleBody, rbac.PermKick},
+		// Override controls carry a catalog bit: PermKick is server-only and
+		// would now 400 on the catalog, not on the sign (#452).
+		{"administrator channel allow", member.AccessToken, "PUT", channelOverridesPath(channelID), overrideBody("allow"), rbac.PermManageAllMessages},
+		{"channel deny", owner.AccessToken, "PUT", channelOverridesPath(channelID), overrideBody("deny"), rbac.PermManageAllMessages},
+		{"administrator category allow", member.AccessToken, "PUT", categoryOverridesPath(categoryID), overrideBody("allow"), rbac.PermManageAllMessages},
+		{"category deny", owner.AccessToken, "PUT", categoryOverridesPath(categoryID), overrideBody("deny"), rbac.PermManageAllMessages},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := ts.DoRequest(tc.method, tc.path, tc.body(int64(rbac.PermKick)), testhelpers.AuthHeaders(tc.token))
+			w := ts.DoRequest(tc.method, tc.path, tc.body(int64(tc.control)), testhelpers.AuthHeaders(tc.token))
 			require.Less(t, w.Code, 300, "CONTROL: the same request with PermKick must succeed; body: %s", w.Body.String())
 
 			w = ts.DoRequest(tc.method, tc.path, tc.body(-1), testhelpers.AuthHeaders(tc.token))
@@ -4566,6 +4571,17 @@ func TestCategoryCascadeDropsLegacyForeignRoleTarget(t *testing.T) {
 
 const wireFormBitsAllow = "4611686018427387905" // (1<<62)|1, exact above 2^53
 
+// overrideWireBitsAllow is the override-route twin of wireFormBitsAllow. An
+// override can no longer carry a bit above 2^53 (bit 62 and every bit 31-61 are
+// refused, #452), so the override and audit round-trip tests carry a catalog
+// value (bits 3 and 27, both in C_text) and keep pinning the decimal-string
+// wire form. The above-2^53 exactness stays pinned on the role route and on the
+// historical audit row; the refusal of the old override value is pinned in
+// override_catalog_integration_test.go.
+const overrideWireBitsAllow = "134217736"
+
+const overrideWireBitsAllowInt = int64(134217736)
+
 // setupAdministratorAndTarget returns a member holding Administrator through a
 // role, and a second member to aim overrides at. The owner cannot be the
 // actor here: OwnerPermissions deliberately excludes PermAdministrator, and
@@ -4629,13 +4645,13 @@ func TestOverrideUpsert_BitfieldWireForm(t *testing.T) {
 
 			// Control: the decimal-string form must be accepted, stored exactly,
 			// and read back on GET as the exact same string.
-			control := json.RawMessage(`{"target_type":"user","target_id":"` + target.ID + `","allow":"` + wireFormBitsAllow + `","deny":"0"}`)
+			control := json.RawMessage(`{"target_type":"user","target_id":"` + target.ID + `","allow":"` + overrideWireBitsAllow + `","deny":"0"}`)
 			w := ts.DoRequest("PUT", tgt.overridesPath(targetID), control, testhelpers.AuthHeaders(admin.AccessToken))
 			require.Equal(t, http.StatusOK, w.Code,
 				"%s override PUT must accept the decimal-string wire form (allow must round-trip as a decimal string, #3406), got %d: %s",
 				tgt.name, w.Code, w.Body.String())
 
-			assert.Equal(t, int64(1<<62|1), readStoredAllow(t), "%s override allow must be stored exactly, not truncated", tgt.name)
+			assert.Equal(t, overrideWireBitsAllowInt, readStoredAllow(t), "%s override allow must be stored exactly, not truncated", tgt.name)
 
 			getW := ts.DoRequest("GET", tgt.overridesPath(targetID), nil, testhelpers.AuthHeaders(admin.AccessToken))
 			require.Equal(t, http.StatusOK, getW.Code)
@@ -4646,7 +4662,7 @@ func TestOverrideUpsert_BitfieldWireForm(t *testing.T) {
 			override := overrides[0].(map[string]interface{})
 			allowWire, ok := override["allow"].(string)
 			require.True(t, ok, "%s override GET must return allow as a JSON string, got %T (%v)", tgt.name, override["allow"], override["allow"])
-			assert.Equal(t, wireFormBitsAllow, allowWire, "%s override GET allow must round-trip as the exact decimal string", tgt.name)
+			assert.Equal(t, overrideWireBitsAllow, allowWire, "%s override GET allow must round-trip as the exact decimal string", tgt.name)
 
 			// Refused forms: each must 400 and leave the stored row unchanged.
 			refused := []struct {
@@ -4663,7 +4679,7 @@ func TestOverrideUpsert_BitfieldWireForm(t *testing.T) {
 					w := ts.DoRequest("PUT", tgt.overridesPath(targetID), json.RawMessage(r.body), testhelpers.AuthHeaders(admin.AccessToken))
 					assert.Equal(t, http.StatusBadRequest, w.Code,
 						"%s override PUT must refuse the %s form for allow, got %d: %s", tgt.name, r.name, w.Code, w.Body.String())
-					assert.Equal(t, int64(1<<62|1), readStoredAllow(t), "a refused write (%s) must leave the stored row unchanged", r.name)
+					assert.Equal(t, overrideWireBitsAllowInt, readStoredAllow(t), "a refused write (%s) must leave the stored row unchanged", r.name)
 				})
 			}
 		})
@@ -4854,7 +4870,7 @@ func TestGetAuditLog_BitfieldWireForm(t *testing.T) {
 		ts, admin, target, serverID := setupAdministratorAndTarget(t)
 		channelID := ts.CreateTestChannel(t, serverID, "wireform-audit")
 
-		body := json.RawMessage(`{"target_type":"user","target_id":"` + target.ID + `","allow":"` + wireFormBitsAllow + `","deny":"0"}`)
+		body := json.RawMessage(`{"target_type":"user","target_id":"` + target.ID + `","allow":"` + overrideWireBitsAllow + `","deny":"0"}`)
 		w := ts.DoRequest("PUT", channelOverridesPath(channelID), body, testhelpers.AuthHeaders(admin.AccessToken))
 		require.Equal(t, http.StatusOK, w.Code,
 			"channel override PUT must accept the decimal-string wire form before its audit entry can be checked (#3406), got %d: %s",
@@ -4873,7 +4889,7 @@ func TestGetAuditLog_BitfieldWireForm(t *testing.T) {
 		meta := found["metadata"].(map[string]interface{})
 		got, ok := meta["allow"].(string)
 		require.True(t, ok, "audit-log allow must be a JSON string above 2^53, got %T (%v)", meta["allow"], meta["allow"])
-		assert.Equal(t, wireFormBitsAllow, got, "audit-log allow must be exact above 2^53")
+		assert.Equal(t, overrideWireBitsAllow, got, "audit-log allow must be the exact decimal string")
 
 		var storedType string
 		require.NoError(t, ts.DB.QueryRow(

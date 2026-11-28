@@ -147,3 +147,53 @@ func TestPermissionNoBitOverlap(t *testing.T) {
 		}
 	}
 }
+
+// The catalog literals below are hand-derived from the bit table in types.go,
+// never computed from the sets under test, so a wrong constant cannot agree with
+// its own expectation (#452).
+func TestChannelOverridablePermissions_PinsCatalog(t *testing.T) {
+	assert.Equal(t, Permission(0x5D7FFE08), ChannelOverridablePermissions, "C")
+	assert.Equal(t, Permission(0x228001F7), ServerOnlyPermissions, "S")
+	assert.Zero(t, ChannelOverridablePermissions&ServerOnlyPermissions, "C and S are disjoint")
+
+	// Every named permission except bit 62 is in exactly one of C and S, so a new
+	// Perm* with no catalog decision fails here.
+	var named Permission
+	for p := range PermissionNames {
+		if p == PermAdministrator {
+			continue
+		}
+		inC := ChannelOverridablePermissions&p != 0
+		inS := ServerOnlyPermissions&p != 0
+		assert.True(t, inC != inS, "%s (%#x) must be in exactly one of C and S", PermissionNames[p], int64(p))
+		named |= p
+	}
+	assert.Equal(t, ConcretePermissions, ChannelOverridablePermissions|ServerOnlyPermissions, "C|S == concrete")
+	assert.Equal(t, ConcretePermissions, named, "the named permissions are exactly the concrete set")
+	assert.Zero(t, (ChannelOverridablePermissions|ServerOnlyPermissions)&PermAdministrator, "bit 62 is in neither")
+}
+
+func TestChannelTypeCatalogs_PinLiterals(t *testing.T) {
+	assert.Equal(t, Permission(0x4D40FC08), TextChannelOverridablePermissions, "C_text")
+	assert.Equal(t, Permission(0x5D7FFE08), VoiceChannelOverridablePermissions, "C_voice")
+	assert.Equal(t, Permission(0x5D7FFE08), ChannelOverridablePermissions, "C")
+	assert.Equal(t, ChannelOverridablePermissions, TextChannelOverridablePermissions|VoiceChannelOverridablePermissions)
+	assert.Equal(t, Permission(0x103F0200),
+		VoiceChannelOverridablePermissions&^TextChannelOverridablePermissions, "voice-only bits 9, 16-21, 28")
+	assert.Zero(t, TextChannelOverridablePermissions&^VoiceChannelOverridablePermissions, "C_text is inside C_voice")
+
+	// PR 1 refuses bit 30 everywhere, in the one place it is written.
+	assert.Equal(t, Permission(0x1D7FFE08), acceptedOverrideBitsPR1)
+	assert.Zero(t, acceptedOverrideBitsPR1&PermManageChannelPermissions)
+
+	assert.Equal(t, Permission(1<<30), PermManageChannelPermissions)
+	assert.Equal(t, "manage_channel_permissions", PermissionNames[PermManageChannelPermissions])
+	assert.Equal(t, Permission(0x4200419B), DangerousPermissions)
+	assert.Equal(t, Permission(0x7FFFFFFF), ConcretePermissions)
+	assert.Equal(t, Permission(0x7FFFFFFF), OwnerPermissions)
+
+	assert.Equal(t, VoiceChannelOverridablePermissions, OverridablePermissionsForChannelType("voice"))
+	for _, ct := range []string{"text", "bulletin", "", "unknown"} {
+		assert.Equal(t, TextChannelOverridablePermissions, OverridablePermissionsForChannelType(ct), "type %q fails closed to C_text", ct)
+	}
+}
