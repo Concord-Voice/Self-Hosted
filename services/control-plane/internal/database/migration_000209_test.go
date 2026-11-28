@@ -606,3 +606,70 @@ func TestOldBinaryNonCatalogWriteFailsClosed(t *testing.T) {
 		`SELECT allow, deny FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, text, target).Scan(&allow, &deny))
 	requireBits(t, m209Send, 0, allow, deny, "the refused upserts left the stored row as the control wrote it")
 }
+
+// Bit 62 stays on channel rows through the up (the Go cleanup runner removes it
+// later). Once the runner has removed it, the down must not bring it back: the
+// receipt still holds it, so only the bit-62 term in the channel restore masks
+// stops that. Dropping that term from either mask fails this test.
+func TestMigrationDown_ChannelBit62RemovedByCleanupIsNeverRestored(t *testing.T) {
+	f := newMigration209Fixture(t, "down62")
+	f.goDown(t)
+
+	text := f.channel(t, "m209-d62-text", "text")
+	voice := f.channel(t, "m209-d62-voice", "voice")
+	// Kick is stripped by the up, so each row has a receipt and the down has
+	// something to restore besides bit 62.
+	seed := m209Bit62 | m209Send | m209Kick
+	textRow := f.channelOverride(t, text, seed, seed)
+	voiceRow := f.channelOverride(t, voice, seed, seed)
+
+	f.goUp(t)
+	for _, row := range []string{textRow, voiceRow} {
+		a, d := f.channelBits(t, row)
+		assert.NotZero(t, a&m209Bit62, "setup: the up keeps bit 62 in allow")
+		assert.NotZero(t, d&m209Bit62, "setup: the up keeps bit 62 in deny")
+		// What the cleanup runner does: zero bit 62 and nothing else.
+		f.exec(t, `UPDATE channel_permission_overrides SET allow = allow & ~$1::bigint, deny = deny & ~$1::bigint WHERE id = $2`, m209Bit62, row)
+	}
+	f.goDown(t)
+
+	for _, row := range []string{textRow, voiceRow} {
+		a, d := f.channelBits(t, row)
+		assert.Zero(t, a&m209Bit62, "bit 62 must not come back in allow")
+		assert.Zero(t, d&m209Bit62, "bit 62 must not come back in deny")
+		assert.NotZero(t, a&m209Kick, "CONTROL: the stripped Kick is restored in allow")
+		assert.NotZero(t, d&m209Kick, "CONTROL: the stripped Kick is restored in deny")
+	}
+}
+
+// The helper that seeds legacy bit-62 rows must put back exactly the 000209
+// definitions, NOT VALID state included.
+func TestCreateLegacyChannelOverrideRestoresConstraints(t *testing.T) {
+	f := newMigration209Fixture(t, "legacyhelper")
+	snapshot := func() string {
+		rows, err := f.ts.DB.QueryContext(f.ctx, `
+			SELECT conname || ' ' || convalidated::text || ' ' || pg_get_constraintdef(oid)
+			FROM pg_constraint WHERE conrelid = 'channel_permission_overrides'::regclass ORDER BY 1`)
+		require.NoError(t, err)
+		defer func() { _ = rows.Close() }()
+		var out []string
+		for rows.Next() {
+			var c string
+			require.NoError(t, rows.Scan(&c))
+			out = append(out, c)
+		}
+		require.NoError(t, rows.Err())
+		return strings.Join(out, "\n")
+	}
+	before := snapshot()
+	require.Contains(t, before, "channel_permission_overrides_allow_no_admin false")
+
+	ch := f.channel(t, "m209-legacyhelper", "text")
+	f.ts.CreateLegacyChannelOverride(t, ch, "role", uuid.New().String(), m209Bit62|m209Send, m209Bit62)
+	assert.Equal(t, before, snapshot(), "the helper restores the constraints exactly as the migration defines them")
+
+	_, err := f.ts.DB.ExecContext(f.ctx,
+		`INSERT INTO channel_permission_overrides (channel_id, target_type, target_id, allow, deny) VALUES ($1, 'role', $2, $3, 0)`,
+		ch, uuid.New().String(), m209Bit62)
+	migrationRequirePQError(t, err, "23514", "channel_permission_overrides_allow_no_admin")
+}
