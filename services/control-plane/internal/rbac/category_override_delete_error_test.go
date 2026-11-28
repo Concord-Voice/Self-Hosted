@@ -36,7 +36,7 @@ func TestRespondCategoryOverrideDeleteError(t *testing.T) {
 		{"category sync set changed wrapped", fmt.Errorf("wrap: %w", errCategorySyncSetChanged), http.StatusConflict, errMsgCategorySyncRetry},
 		{"channel limit wrapped", fmt.Errorf("wrap: %w", ErrChannelAuthorityChannelLimit), http.StatusConflict, errMsgChannelKeyCleanupLimit},
 		{"generic error", errors.New("boom"), http.StatusInternalServerError, errMsgFailedDeleteOverride},
-		// Precedence: the first matching case wins, as in the if-chain it replaced.
+		// Precedence: the first matching case wins.
 		{"epoch beats not member", errors.Join(ErrNotMember, credepoch.ErrEpochMismatch), http.StatusUnauthorized, errMsgAuthenticationRequired},
 		{"not member beats no rows", errors.Join(sql.ErrNoRows, ErrNotMember), http.StatusForbidden, errMsgInsufficientPermissions},
 	}
