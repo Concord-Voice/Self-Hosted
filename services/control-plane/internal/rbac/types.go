@@ -138,9 +138,8 @@ const VoiceChannelOverridablePermissions = (TextChannelOverridablePermissions &^
 	PermMoveMembers | PermScreenShare | PermVideo
 
 // ChannelOverridablePermissions (C) is C_text | C_voice, neither containing the
-// other: what a
-// category override may carry, and what the database CHECK on the override
-// tables admits (#452). Bit 62 is in no catalog set.
+// other: what a category override may carry, and what the database CHECK on the
+// override tables admits (#452). Bit 62 is in no catalog set.
 const ChannelOverridablePermissions = TextChannelOverridablePermissions |
 	VoiceChannelOverridablePermissions
 
@@ -161,8 +160,9 @@ const acceptedOverrideBitsPR1 = ChannelOverridablePermissions &^ PermManageChann
 
 // OverridablePermissionsForChannelType returns the catalog set for a channel of
 // the given type (#452, D-M11): C_voice for "voice" and C_text for every other
-// value. Mapping an unknown type to the smaller C_text set fails closed, and
-// matches how both engines treat any non-voice type as text for visibility.
+// value. Mapping an unknown type to C_text fails closed: it carries none of the
+// voice-only bits, and it matches how both engines treat any non-voice type as
+// text for visibility.
 func OverridablePermissionsForChannelType(channelType string) Permission {
 	if channelType == "voice" {
 		return VoiceChannelOverridablePermissions

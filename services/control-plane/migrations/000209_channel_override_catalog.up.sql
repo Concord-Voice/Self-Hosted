@@ -7,7 +7,8 @@
 -- C0 = C &^ bit30 = 0x1D7FFE08 = 494927368; bit 30 (manage_channel_permissions)
 -- opens in PR 2. Every other bit is server-scoped and has no meaning on a channel.
 -- C is the union over channel types; a given channel keeps only the bits that
--- mean something for ITS type (voice-only bits do not survive on a text channel).
+-- mean something for ITS type (voice-only bits do not survive on a text channel,
+-- and bit 10 does not survive on a voice channel, D-M12).
 --
 -- Literals (each pinned by a Go test against the rbac constants):
 --   C                     1568669192
