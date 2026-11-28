@@ -1581,6 +1581,10 @@ func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request synce
 type syncedChannelMoveState struct {
 	syncMove    bool
 	typeChanged bool
+	// stripToType is a voice-to-non-voice change on a channel that is not
+	// synced: its overrides are masked to the new type set (#452 D-M11). A
+	// synced channel is left to the category copy, which masks to the type.
+	stripToType bool
 	candidates  rbac.ChannelKeyCandidates
 }
 
@@ -1594,6 +1598,14 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	}
 	if !state.syncMove && !state.typeChanged {
 		return nil
+	}
+	if state.stripToType {
+		// After the type UPDATE and before the revocation below, so any key
+		// revocation is recorded in this transaction (I3). The strip removes no
+		// VIEW on the new non-voice type (I9).
+		if _, err := rbac.StripChannelOverridesToTypeTx(ctx, tx, request.channelID, request.update.Type); err != nil {
+			return err
+		}
 	}
 	if state.syncMove && channel.GroupID != nil {
 		if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *channel.GroupID, []string{request.channelID}); err != nil {
@@ -1630,6 +1642,7 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 		syncMove:    locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
 		typeChanged: locked.IsVoice != (request.update.Type == "voice"),
 	}
+	state.stripToType = state.typeChanged && locked.IsVoice && !locked.SyncPermissions
 	if !state.syncMove && !state.typeChanged {
 		return state, nil
 	}

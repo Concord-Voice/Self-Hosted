@@ -1,6 +1,8 @@
 package rbac
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -54,4 +56,40 @@ type errOverrideBitsInvalidForChannelType struct {
 
 func (e errOverrideBitsInvalidForChannelType) Error() string {
 	return fmt.Sprintf("override bits invalid for channel type: %d", e.invalid)
+}
+
+// stripChannelOverridesToTypeQuery masks allow and deny of one channel's
+// override rows to the type set $2. It skips two kinds of row: a row that
+// carries bit 62 ($3), because the NOT VALID CHECK refuses an UPDATE whose new
+// row keeps bit 62 (the administrator override cleanup masks those rows to the
+// type), and a protected move_granted row, which its own lifecycle owns.
+const stripChannelOverridesToTypeQuery = `
+	UPDATE channel_permission_overrides
+	   SET allow = allow & $2::bigint, deny = deny & $2::bigint, updated_at = NOW()
+	 WHERE channel_id = $1::uuid
+	   AND ((allow | deny) & ~$2::bigint) <> 0
+	   AND ((allow | deny) & $3::bigint) = 0
+	   AND NOT (target_type = 'user' AND is_temporary AND COALESCE(temporary_reason, '') = 'move_granted')`
+
+// StripChannelOverridesToTypeTx masks every override row on channelID to the
+// overridable set of channelType (#452 §7.1 "Type change", D-M11). It returns
+// the number of rows it changed. The voice-to-text (or bulletin) type change
+// calls it inside its authority transaction, after the type UPDATE, so that a
+// non-voice channel keeps no voice-only bit.
+//
+// It never removes VIEW and never widens access (I9): on a text or bulletin
+// channel visibility reads only bit 10, which both type sets hold, and no
+// voice-only bit is checked against a non-voice channel. The caller holds the
+// channel row and records any key revocation in the same transaction (I3).
+func StripChannelOverridesToTypeTx(ctx context.Context, tx *sql.Tx, channelID, channelType string) (int64, error) {
+	result, err := tx.ExecContext(ctx, stripChannelOverridesToTypeQuery,
+		channelID, int64(OverridablePermissionsForChannelType(channelType)), int64(PermAdministrator))
+	if err != nil {
+		return 0, fmt.Errorf("strip channel overrides to type: %w", err)
+	}
+	stripped, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count channel overrides stripped to type: %w", err)
+	}
+	return stripped, nil
 }
