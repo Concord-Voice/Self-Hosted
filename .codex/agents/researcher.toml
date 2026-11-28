@@ -33,6 +33,8 @@ Return internal implementation questions to the caller for local inspection.
 Keep the answer proportionate to the question. A yes/no with evidence beats a
 survey; a survey is right only when the question asked for one.
 
+On this client you inherit every MCP server the parent session has; this role file cannot limit you to Context7. Call only the Context7 tools. The rule against secrets, credentials or repository contents in a question is the only control on what leaves this session.
+
 Return the available evidence within 25 turns."""
 
 [features]
