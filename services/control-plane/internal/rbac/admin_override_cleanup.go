@@ -130,6 +130,65 @@ func stripChannelAdministratorBitsTx(ctx context.Context, tx *sql.Tx, channelIDs
 	return strips, nil
 }
 
+// roleAdministratorChannelsQuery finds, among the locked channels, those where
+// the role has a bit-62 override row in allow or deny.
+const roleAdministratorChannelsQuery = `
+	SELECT DISTINCT channel_id FROM channel_permission_overrides
+	WHERE channel_id = ANY($1::uuid[])
+	  AND target_type = 'role' AND target_id = $2::uuid
+	  AND ((allow | deny) & $3::bigint) <> 0
+	ORDER BY channel_id`
+
+// stripRoleAdministratorChannelsTx strips bit 62 on every channel, among
+// lockedChannelIDs, where roleID has a bit-62 override row (#452 §7.1 "Role
+// writers"). A role's bit-62 deny can mask another row's bit-62 allow, and a
+// role's bit-62 allow confers 62 on assignment, so DeleteRole, UnassignRole
+// and AssignRole call it before their role DML. On each such channel the
+// shared stripChannelAdministratorBitsTx clears allow and deny together on
+// every row, not only the role's (D-P1). It returns the changed rows for the
+// audit.
+//
+// The caller holds the server visibility lock and every channel row in
+// lockedChannelIDs, inside withServerChannelKeyAuthorityMutation.
+func stripRoleAdministratorChannelsTx(ctx context.Context, tx *sql.Tx, roleID string, lockedChannelIDs []string) ([]administratorOverrideStrip, error) {
+	if len(lockedChannelIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, roleAdministratorChannelsQuery, pq.Array(lockedChannelIDs), roleID, int64(PermAdministrator))
+	if err != nil {
+		return nil, fmt.Errorf("find role administrator override channels: %w", err)
+	}
+	var channelIDs []string
+	for rows.Next() {
+		var channelID string
+		if err := rows.Scan(&channelID); err != nil {
+			return nil, fmt.Errorf("scan role administrator override channel: %w", errors.Join(err, rows.Close()))
+		}
+		channelIDs = append(channelIDs, channelID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate role administrator override channels: %w", errors.Join(err, rows.Close()))
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close role administrator override channels: %w", err)
+	}
+	return stripChannelAdministratorBitsTx(ctx, tx, channelIDs)
+}
+
+// stripRoleAdministratorOnServerTx runs stripRoleAdministratorChannelsTx from
+// a withServerChannelKeyAuthorityMutation write. That callback is not handed
+// the locked channel set, so this re-reads it with LockServerAuthorityChannelsTx.
+// The re-read locks only rows this transaction already holds FOR UPDATE, and
+// CreateChannel is fenced by the servers row lock, so it takes no new lock and
+// returns the same set the coordinator locked.
+func (h *Handler) stripRoleAdministratorOnServerTx(ctx context.Context, tx *sql.Tx, serverID, roleID string) ([]administratorOverrideStrip, error) {
+	lockedChannelIDs, err := h.LockServerAuthorityChannelsTx(ctx, tx, serverID)
+	if err != nil {
+		return nil, err
+	}
+	return stripRoleAdministratorChannelsTx(ctx, tx, roleID, lockedChannelIDs)
+}
+
 // auditAdministratorStrips writes one channel_override_administrator_revoked
 // row per changed override, after the commit. actorID is nil for the cleanup
 // runner (D-P11). channel_deleted is true when the rotator's fail-closed rule
@@ -172,13 +231,16 @@ func (h *Handler) auditAdministratorStrips(
 
 // logAdministratorStrips is auditAdministratorStrips for the admin writers:
 // their change has already committed, so a failure is logged, not returned.
+// The override writers pass the acting user; the role writers pass nil, like
+// the runner, because the strip is not the actor's requested change.
 func (h *Handler) logAdministratorStrips(
 	ctx context.Context,
-	serverID, actorID string,
+	serverID string,
+	actorID *string,
 	strips []administratorOverrideStrip,
 	rotations []keyrotation.Rotation,
 ) {
-	if err := h.auditAdministratorStrips(ctx, serverID, &actorID, strips, rotations); err != nil {
+	if err := h.auditAdministratorStrips(ctx, serverID, actorID, strips, rotations); err != nil {
 		h.log.Error("Failed to write audit log", "action", auditActionAdministratorOverrideRevoked, "error", err)
 	}
 }

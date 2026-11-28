@@ -1434,10 +1434,11 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 	// Delete role (CASCADE will remove member_roles entries)
 	// nil channelIDs = server scope; nil onlyUserID = the full candidate set.
 	var outcome mfaenforce.Outcome
+	var administratorStrips []administratorOverrideStrip
 	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, userID, confirm.tokenEpoch, nil,
 		func(ctx context.Context, tx *sql.Tx) error {
 			var deleteErr error
-			outcome, deleteErr = h.deleteRoleTx(ctx, tx, serverID, userID, roleID, confirm)
+			outcome, deleteErr = h.deleteRoleTx(ctx, tx, serverID, userID, roleID, confirm, &administratorStrips)
 			return deleteErr
 		},
 	)
@@ -1463,6 +1464,9 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 	if h.audit != nil {
 		h.logAudit(c.Request.Context(), serverID, &userID, "role_deleted", "role", &roleID, nil)
 	}
+	// The completion above already invalidated and rechecked every locked
+	// server channel for every user, which covers the stripped channels.
+	h.logAdministratorStrips(c.Request.Context(), serverID, nil, administratorStrips, mutation.Rotations)
 
 	// Broadcast role_deleted event
 	serverUUID, _ := uuid.Parse(serverID)
@@ -1487,6 +1491,7 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 // deletion fires it.
 func (h *Handler) deleteRoleTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID, roleID string, confirm roleGateConfirm,
+	administratorStrips *[]administratorOverrideStrip,
 ) (mfaenforce.Outcome, error) {
 	if err := applyGuardLockTimeout(ctx, tx); err != nil {
 		return mfaenforce.Unconfirmed, err
@@ -1508,6 +1513,12 @@ func (h *Handler) deleteRoleTx(
 	}
 	outcome, err := h.requireRoleGate(ctx, tx, g, userID, confirm, true)
 	if err != nil {
+		return outcome, err
+	}
+	// After every verdict, before the role DML (#452 §7.1 "Role writers"): a
+	// deleted role's bit-62 deny would otherwise stop masking another row's
+	// bit-62 allow.
+	if *administratorStrips, err = h.stripRoleAdministratorOnServerTx(ctx, tx, serverID, roleID); err != nil {
 		return outcome, err
 	}
 	return outcome, execRequiringRow(ctx, tx,
@@ -2003,6 +2014,7 @@ func (h *Handler) AssignRole(c *gin.Context) {
 	// nil channelIDs = server scope; the phase-2 visibility-filter input is
 	// bounded to the one affected user, because only that user's permission
 	// inputs changed. Candidate SETS are never pruned by mutation shape.
+	var administratorStrips []administratorOverrideStrip
 	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, actorID, middleware.TokenCredentialEpoch(c), &targetUserID,
 		func(ctx context.Context, tx *sql.Tx) error {
 			if lockErr := applyGuardLockTimeout(ctx, tx); lockErr != nil {
@@ -2019,6 +2031,12 @@ func (h *Handler) AssignRole(c *gin.Context) {
 				ctx, tx, serverID, actorID, req.RoleID, confersTargetRole, 0,
 			); guardErr != nil {
 				return guardErr
+			}
+			// After every verdict, before the role DML (#452 §7.1 "Role
+			// writers"): the role's bit-62 allow would otherwise confer 62.
+			var stripErr error
+			if administratorStrips, stripErr = h.stripRoleAdministratorOnServerTx(ctx, tx, serverID, req.RoleID); stripErr != nil {
+				return stripErr
 			}
 			result, execErr := tx.ExecContext(ctx,
 				`INSERT INTO member_roles (server_id, user_id, role_id, assigned_by)
@@ -2062,6 +2080,9 @@ func (h *Handler) AssignRole(c *gin.Context) {
 		h.logAudit(c.Request.Context(), serverID, &actorID, "role_assigned", "member", &targetUserID,
 			map[string]interface{}{"role_id": req.RoleID})
 	}
+	// The completion above already invalidated and rechecked every locked
+	// server channel for every user, which covers the stripped channels.
+	h.logAdministratorStrips(c.Request.Context(), serverID, nil, administratorStrips, mutation.Rotations)
 
 	// Broadcast role_assigned event
 	serverUUID, _ := uuid.Parse(serverID)
@@ -2135,9 +2156,10 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 	// Remove role assignment
 	// nil channelIDs = server scope; the phase-2 visibility-filter input is
 	// bounded to the one affected user.
+	var administratorStrips []administratorOverrideStrip
 	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, actorID, middleware.TokenCredentialEpoch(c), &targetUserID,
 		func(ctx context.Context, tx *sql.Tx) error {
-			return h.unassignRoleTx(ctx, tx, serverID, actorID, targetUserID, roleID)
+			return h.unassignRoleTx(ctx, tx, serverID, actorID, targetUserID, roleID, &administratorStrips)
 		},
 	)
 	if errors.Is(err, ErrChannelAuthorityChannelLimit) {
@@ -2172,6 +2194,9 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 		h.logAudit(c.Request.Context(), serverID, &actorID, "role_unassigned", "member", &targetUserID,
 			map[string]interface{}{"role_id": roleID})
 	}
+	// The completion above already invalidated and rechecked every locked
+	// server channel for every user, which covers the stripped channels.
+	h.logAdministratorStrips(c.Request.Context(), serverID, nil, administratorStrips, mutation.Rotations)
 
 	// Broadcast role_unassigned event
 	serverUUID, _ := uuid.Parse(serverID)
@@ -2187,7 +2212,10 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "Role unassigned"})
 }
 
-func (h *Handler) unassignRoleTx(ctx context.Context, tx *sql.Tx, serverID, actorID, targetUserID, roleID string) error {
+func (h *Handler) unassignRoleTx(
+	ctx context.Context, tx *sql.Tx, serverID, actorID, targetUserID, roleID string,
+	administratorStrips *[]administratorOverrideStrip,
+) error {
 	if err := applyGuardLockTimeout(ctx, tx); err != nil {
 		return err
 	}
@@ -2201,6 +2229,12 @@ func (h *Handler) unassignRoleTx(ctx context.Context, tx *sql.Tx, serverID, acto
 		return err
 	}
 	if err := rejectRoleFlags(result, "", "Cannot unassign default roles"); err != nil {
+		return err
+	}
+	// After every verdict, before the role DML (#452 §7.1 "Role writers"): an
+	// unassigned role's bit-62 deny would otherwise stop masking another row's
+	// bit-62 allow.
+	if *administratorStrips, err = h.stripRoleAdministratorOnServerTx(ctx, tx, serverID, roleID); err != nil {
 		return err
 	}
 	return execRequiringRow(ctx, tx,
@@ -2552,7 +2586,7 @@ func (h *Handler) auditChannelOverrideWrite(ctx context.Context, req channelOver
 	}
 	h.logAudit(ctx, req.serverID, &req.userID, action, "channel", &req.channelID,
 		map[string]interface{}{"target_type": req.request.TargetType, "target_id": req.request.TargetID, "allow": Permission(req.request.Allow), "deny": Permission(req.request.Deny)})
-	h.logAdministratorStrips(ctx, req.serverID, req.userID, state.administratorStrips, state.ordinaryRotations)
+	h.logAdministratorStrips(ctx, req.serverID, &req.userID, state.administratorStrips, state.ordinaryRotations)
 }
 
 type channelOverrideWriteState struct {
@@ -2785,7 +2819,7 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 		h.logAudit(c.Request.Context(), serverID, &userID, "channel_override_deleted", "channel", &channelID,
 			map[string]interface{}{"override_id": overrideID})
 	}
-	h.logAdministratorStrips(c.Request.Context(), serverID, userID, administratorStrips, rotations)
+	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, administratorStrips, rotations)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Override deleted"})
 }
@@ -3336,7 +3370,7 @@ func (h *Handler) DeleteCategoryOverride(c *gin.Context) {
 		h.logAudit(c.Request.Context(), serverID, &userID, "category_override_deleted", "category", &catID,
 			map[string]interface{}{"override_id": overrideID})
 	}
-	h.logAdministratorStrips(c.Request.Context(), serverID, userID, administratorStrips, rotations)
+	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, administratorStrips, rotations)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Override deleted"})
 }
