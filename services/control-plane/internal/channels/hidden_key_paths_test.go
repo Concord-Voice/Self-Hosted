@@ -111,3 +111,57 @@ func TestValidateEpochs_HiddenChannelOnlyAccessLost(t *testing.T) {
 	assert.Equal(t, channelID, controlBody.Revocations[0]["channel_id"])
 	assert.EqualValues(t, 1, controlBody.Revocations[0]["revoked_epoch"])
 }
+
+// plantPendingRequest writes a pending row straight into the table, the state a
+// denied requester could have left behind before this fix.
+func plantPendingRequest(t *testing.T, ts *testhelpers.TestServer, channelID, userID string) string {
+	t.Helper()
+	var id string
+	require.NoError(t, ts.DB.QueryRow(
+		`INSERT INTO pending_key_requests (channel_id, user_id) VALUES ($1, $2) RETURNING id`,
+		channelID, userID).Scan(&id))
+	return id
+}
+
+func TestPendingKeys_PlantedDeniedRequesterHidden(t *testing.T) {
+	ts, owner, serverID, channelID := setupEncryptedChannel(t)
+	denied := ts.CreateTestUser(t, "plantedpendingdenied")
+	ts.AddMemberToServer(t, serverID, denied.ID, roleMember)
+	allowed := ts.CreateTestUser(t, "plantedpendingallowed")
+	ts.AddMemberToServer(t, serverID, allowed.ID, roleMember)
+	denyViewForUser(t, ts, serverID, channelID, denied.ID)
+
+	plantedDenied := plantPendingRequest(t, ts, channelID, denied.ID)
+	plantedAllowed := plantPendingRequest(t, ts, channelID, allowed.ID)
+
+	// The owner holds the channel key and has VIEW, so the queue is theirs to see.
+	ids := drainPending(t, ts, owner.AccessToken, 200)
+	assert.Contains(t, ids, plantedAllowed, "control: a requester with VIEW is listed")
+	assert.NotContains(t, ids, plantedDenied, "a planted row for a denied requester must not be listed")
+}
+
+func TestDistributeChannelKeys_PlantedDeniedRequesterSkipped(t *testing.T) {
+	ts, owner, serverID, channelID := setupEncryptedChannel(t)
+	denied := ts.CreateTestUser(t, "plantedcdenied")
+	ts.AddMemberToServer(t, serverID, denied.ID, roleMember)
+	allowed := ts.CreateTestUser(t, "plantedcallowed")
+	ts.AddMemberToServer(t, serverID, allowed.ID, roleMember)
+	denyViewForUser(t, ts, serverID, channelID, denied.ID)
+	plantPendingRequest(t, ts, channelID, denied.ID)
+	plantPendingRequest(t, ts, channelID, allowed.ID)
+
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+		keyWrappedKeys: map[string]string{
+			denied.ID:  testhelpers.ValidCiphertext(),
+			allowed.ID: testhelpers.ValidCiphertext(),
+		},
+	}, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	assert.Equal(t, 0, rowCount(t, ts,
+		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`, channelID, denied.ID),
+		"distribution must not wrap a key for a denied requester")
+	assert.Equal(t, 1, rowCount(t, ts,
+		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`, channelID, allowed.ID),
+		"control: a requester with VIEW receives the key")
+}
