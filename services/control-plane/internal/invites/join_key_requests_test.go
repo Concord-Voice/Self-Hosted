@@ -25,6 +25,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -420,23 +421,7 @@ func TestCreatePendingKeyRequests_VisibilityFailureCreatesNothing(t *testing.T) 
 	ownerTap := dialKeyFrameTap(t, ts, owner, serverID)
 	handler := newKeyRequestHandler(ts, ts.DB)
 
-	const hidden = "channel_permission_overrides_hidden_for_test"
-	renamed := false
-	restore := func() {
-		if !renamed {
-			return
-		}
-		if _, err := ts.DB.Exec(`ALTER TABLE ` + hidden + ` RENAME TO channel_permission_overrides`); err != nil {
-			t.Errorf("restore channel_permission_overrides: %v", err)
-			return
-		}
-		renamed = false
-	}
-	t.Cleanup(restore)
-	_, err := ts.DB.Exec(`ALTER TABLE channel_permission_overrides RENAME TO ` + hidden)
-	require.NoError(t, err)
-	renamed = true
-
+	restore := hideTable(t, ts, "channel_permission_overrides")
 	handler.CreatePendingKeyRequestsForTest(context.Background(), serverID, joiner.ID)
 	restore()
 	ownerTap.settle(t)
@@ -579,4 +564,84 @@ func TestCreatePendingKeyRequests_ForeignChannelIgnored(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	assert.Equal(t, sortedCopy(channelA), pendingChannelsFor(t, ts, joiner.ID))
+}
+
+// hideTable renames table so statements on it fail. The returned restore is
+// idempotent and also runs at cleanup.
+func hideTable(t *testing.T, ts *testhelpers.TestServer, table string) func() {
+	t.Helper()
+	hidden := table + "_hidden_for_test"
+	_, err := ts.DB.Exec(`ALTER TABLE ` + table + ` RENAME TO ` + hidden)
+	require.NoError(t, err)
+	var once sync.Once
+	restore := func() {
+		once.Do(func() {
+			if _, err := ts.DB.Exec(`ALTER TABLE ` + hidden + ` RENAME TO ` + table); err != nil {
+				t.Errorf("restore %s: %v", table, err)
+			}
+		})
+	}
+	t.Cleanup(restore)
+	return restore
+}
+
+func TestCreatePendingKeyRequests_InsertFailureSendsNothing(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "jkrinsfailowner")
+	joiner := ts.CreateTestUser(t, "jkrinsfailjoiner")
+	serverID := ts.CreateTestServer(t, owner.ID, "Join Key Insert Failure")
+	ts.CreateTestChannel(t, serverID, "jkr-insfail")
+	ts.AddMemberToServer(t, serverID, joiner.ID, "member")
+	ownerTap := dialKeyFrameTap(t, ts, owner, serverID)
+	handler := newKeyRequestHandler(ts, ts.DB)
+
+	restore := hideTable(t, ts, "pending_key_requests")
+	handler.CreatePendingKeyRequestsForTest(context.Background(), serverID, joiner.ID)
+	restore()
+	ownerTap.settle(t)
+
+	assert.Empty(t, pendingChannelsFor(t, ts, joiner.ID), "a failed insert creates no request")
+	assert.Empty(t, ownerTap.keyNeeded(), "a failed insert sends no key_needed")
+}
+
+func TestCreatePendingKeyRequests_NoTransactionCreatesNothing(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "jkrnotxowner")
+	joiner := ts.CreateTestUser(t, "jkrnotxjoiner")
+	serverID := ts.CreateTestServer(t, owner.ID, "Join Key No Transaction")
+	ts.CreateTestChannel(t, serverID, "jkr-notx")
+	ts.AddMemberToServer(t, serverID, joiner.ID, "member")
+
+	t.Run("nil resolver", func(t *testing.T) {
+		handler := invites.NewHandler(ts.DB, logger.New("test"), ts.Hub, nil)
+		handler.CreatePendingKeyRequestsForTest(context.Background(), serverID, joiner.ID)
+		assert.Empty(t, pendingChannelsFor(t, ts, joiner.ID))
+	})
+	t.Run("closed database", func(t *testing.T) {
+		closed, err := sql.Open("postgres", os.Getenv("DATABASE_URL"))
+		require.NoError(t, err)
+		require.NoError(t, closed.Close())
+		newKeyRequestHandler(ts, closed).CreatePendingKeyRequestsForTest(context.Background(), serverID, joiner.ID)
+		assert.Empty(t, pendingChannelsFor(t, ts, joiner.ID))
+	})
+}
+
+// The requests commit before any prompt is sent, so a hub that refuses every
+// key_needed leaves them for the key holders' next pending-request read.
+func TestCreatePendingKeyRequests_StoppedHubKeepsRequests(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "jkrstoppedowner")
+	joiner := ts.CreateTestUser(t, "jkrstoppedjoiner")
+	serverID := ts.CreateTestServer(t, owner.ID, "Join Key Stopped Hub")
+	channelID := ts.CreateTestChannel(t, serverID, "jkr-stopped")
+	ts.AddMemberToServer(t, serverID, joiner.ID, "member")
+	stopped := websocket.NewHub(ts.DB, ts.Redis)
+	go stopped.Run()
+	stopped.Shutdown()
+	log := logger.New("test")
+	handler := invites.NewHandler(ts.DB, log, stopped, rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), log))
+
+	handler.CreatePendingKeyRequestsForTest(context.Background(), serverID, joiner.ID)
+
+	assert.Contains(t, pendingChannelsFor(t, ts, joiner.ID), channelID)
 }

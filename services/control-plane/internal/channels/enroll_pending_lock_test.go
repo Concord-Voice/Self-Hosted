@@ -328,3 +328,37 @@ func TestAutoEnroll_ExistingRequestSkipsLock(t *testing.T) {
 	assert.Less(t, time.Since(start), time.Second, "an existing request must not wait on the lock")
 	assert.Equal(t, 1, autoEnrollPendingCount(t, ts, channelID, member.ID))
 }
+
+func TestEnrollPendingChannel_FailsClosed(t *testing.T) {
+	ts, _, serverID, channelID := setupEncryptedChannel(t)
+	ctx := context.Background()
+	member := ts.CreateTestUser(t, "enrollfailclosed")
+	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
+
+	t.Run("nil resolver", func(t *testing.T) {
+		handler := channels.NewHandler(ts.DB, logger.New("test"), ts.Hub, nil, ts.Redis)
+		inserted, err := handler.EnrollPendingChannelForTest(ctx, channelID, member.ID)
+		require.ErrorContains(t, err, "resolver unavailable")
+		assert.False(t, inserted)
+	})
+	t.Run("viewer check fails", func(t *testing.T) {
+		_, err := ts.DB.Exec(`ALTER TABLE channel_permission_overrides RENAME TO channel_permission_overrides_hidden_for_enroll_test`)
+		require.NoError(t, err)
+		restored := false
+		restore := func() {
+			if restored {
+				return
+			}
+			restored = true
+			if _, revertErr := ts.DB.Exec(`ALTER TABLE channel_permission_overrides_hidden_for_enroll_test RENAME TO channel_permission_overrides`); revertErr != nil {
+				t.Errorf("restore channel_permission_overrides: %v", revertErr)
+			}
+		}
+		t.Cleanup(restore)
+		inserted, err := newEnrollHandler(ts, ts.DB).EnrollPendingChannelForTest(ctx, channelID, member.ID)
+		restore()
+		require.ErrorContains(t, err, "check viewer")
+		assert.False(t, inserted)
+	})
+	assert.Zero(t, autoEnrollPendingCount(t, ts, channelID, member.ID))
+}

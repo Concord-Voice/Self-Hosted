@@ -380,9 +380,6 @@ func (h *Handler) recordVisiblePendingKeyRequests(ctx context.Context, serverID,
 func insertVisiblePendingKeyRequests(
 	ctx context.Context, tx *sql.Tx, serverID, userID string, channelIDs []string,
 ) (inserted []string, err error) {
-	if len(channelIDs) == 0 {
-		return []string{}, nil
-	}
 	rows, err := tx.QueryContext(ctx, `
 		INSERT INTO pending_key_requests (channel_id, user_id)
 		SELECT c.id, $1
