@@ -16,6 +16,13 @@
   - `C = 0x5D7FFE08 = 1568669192`.
   - `C₀ = 0x1D7FFE08 = 494927368`.
   - Allow keep-mask = `0x1D7FFE00 = 494927360`.
+  - Per type (D-M11, spec §6):
+    - `C_text = 0x4D40FC08 = 1296104456`.
+    - `C_voice = C = 0x5D7FFE08 = 1568669192`.
+    - Voice-only `V = C_voice &^ C_text = 0x103F0200 = 272564736`, derived and never its own literal.
+    - PR 1 text set `C_text₀ = 0x0D40FC08 = 222362632`.
+    - Text allow keep-mask `0x0D40FC00 = 222362624`. Text deny keep-mask `222362632`.
+  - Bits 31-35 are **not** #452's. #120 and Security#71 widen `C` in their own migrations.
   - `ServerOnlyPermissions = 0x228001F7 = 578814455`.
   - `ConcretePermissions = 0x7FFFFFFF`.
   - `DangerousPermissions = 0x4200419B`.
@@ -49,7 +56,7 @@ The inputs most likely to break a real user. Each line names the test that pins 
 
 - **Branch:** `feature/channel-scoped-overrides-catalog`. This is the current worktree branch.
 - **Landing condition:** all of the following.
-  - Tasks 1.1-1.15 are done.
+  - Tasks 1.1-1.15 and the D-M11 tasks 1.16-1.21 are done.
   - Every PR 1 acceptance criterion in spec §11 passes.
   - CI is green, including real-Postgres migration tests.
   - The quality gate is met.
@@ -211,7 +218,87 @@ The inputs most likely to break a real user. Each line names the test that pins 
 - **Tests:**
   - `TestEnginesAgreeOnCatalogOnlyRows`: property test of the Go resolver against `filterVisibleUserIDsForChannel` over random catalog-only override sets.
   - `TestOverrideWriteAndChannelDeleteStillRevokeKeys`. Resolve U5 first.
-  - `TestMuteChannelDenyStillNarrowsSessionCommand`: pins that Mute and Deafen overrides keep working (spec D-M10).
+  - `TestMuteChannelDenyStillNarrowsSessionCommand`: pins that Mute and Deafen overrides keep working (spec D-M10). Seed the deny on a voice channel, because 18 and 19 are voice-only (D-M11).
+  - `TestEnginesAgreeOnCatalogOnlyRows` draws rows from each type set, and also from `C` on text channels (the inert residual).
+- **Evidence:** all pass with `-race`.
+
+### PR 1 additions for D-M11 (per-channel-type catalogs)
+
+These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-1.5. They may land in the same commits as the tasks they extend, but each keeps its own review gate.
+
+### Task 1.16: Per-type sets and validator stage B
+- **Goal:** add `C_text` and `C_voice`, and refuse voice-only bits on text and bulletin channels.
+- **Files:**
+  - `internal/rbac/types.go`: explicit consts `TextChannelOverridablePermissions` and `VoiceChannelOverridablePermissions`; `ChannelOverridablePermissions = C_text | C_voice`; `OverridablePermissionsForChannelType`.
+  - `internal/rbac/override_catalog.go`: the typed error `errOverrideBitsInvalidForChannelType`.
+  - `internal/rbac/handlers.go`:
+    - `loadChannelOverrideServer` (`:841`) also reads `type`.
+    - Stage B on the pool, after `authorizeOverrideUpsert`.
+    - `lockChannelOverrideAuthority` (`:2612`) returns `type`.
+    - Stage B in `upsertChannelOverrideTx`, after the verdicts (U15).
+    - `respondChannelOverrideWriteError` maps the typed error to the same 400 body.
+- **Owner:** backend-developer
+- **Depends on:** 1.1, 1.3
+- **Tests:** added by Task 1.20.
+- **Evidence:** build passes. A `curl` with `allow:"65536"` (Join) on a text channel returns the 400 with `invalid_bits:"65536"`. The same request on a voice channel succeeds.
+
+### Task 1.17: Amend 000208 to strip per type
+- **Goal:** per-type channel strip, receipts and down restore (spec §7.1). Keep the union CHECKs. No trigger. Do not lock `channels`.
+- **Files:** `services/control-plane/migrations/000208_channel_override_catalog.up.sql` and `.down.sql`. They are unmerged, so they are edited in place.
+- **Owner:** database-migration
+- **Depends on:** 1.5, 1.16 (literals)
+- **Work:**
+  - Up: the receipt predicate and the channel `UPDATE` join `channels` and use `CASE WHEN c.type = 'voice' THEN 494927360/494927368 ELSE 222362624/222362632 END`, each OR'd with bit 62. The category and role strips do not change.
+  - Down: restore `x | (prior & ~(type_keep | bit30 | bit62))`, with the type read at down time. Keep `d4c8d988`: bit 30 is never restored, and the role receipts are unread.
+  - Update the header comment.
+- **Tests:** added by Task 1.20.
+- **Evidence:** `up`, `down` and `up` on a scratch Postgres. squawk is clean.
+
+### Task 1.18: Mask the category-sync copies
+- **Files:** `internal/rbac/handlers.go`:
+  - `replaceChannelOverridesForSyncTx` (`:3548-3557`) and `replaceCategoryOverridesForChannelsTx` (`:3729-3740`) join `channels` and mask allow and deny with `CASE WHEN ch.type = 'voice' THEN $C_voice ELSE $C_text END`, with Go-const parameters.
+  - Callers do not change.
+- **Owner:** backend-developer
+- **Depends on:** 1.16
+- **Tests:** added by Task 1.21.
+- **Evidence:** build passes. `grep -n "INSERT INTO channel_permission_overrides" internal/rbac/handlers.go` shows only the upsert and these two masked copies.
+
+### Task 1.19: Strip on a voice-to-text type change, and mask in the cleanup
+- **Files:**
+  - `internal/rbac/override_catalog.go`: exported `StripChannelOverridesToTypeTx(ctx, tx, channelID, channelType string) (int64, error)`. It skips bit-62 rows and `move_granted` rows.
+  - `internal/channels/handlers.go`: call it inside the `moveSyncedChannel` transaction, after the type `UPDATE`, only when the type goes from `voice` to a non-voice type and the channel is not synced. Resolve U13 first.
+  - `internal/rbac/admin_override_cleanup.go`: the cleanup `UPDATE` also masks to `OverridablePermissionsForChannelType(type)`.
+- **Owner:** backend-developer
+- **Depends on:** 1.9, 1.16
+- **Tests:** added by Task 1.21.
+- **Evidence:** build passes. Text↔bulletin and text-to-voice updates issue no override `UPDATE`.
+
+### Task 1.20: Per-type validator and migration tests
+- **Files:** `internal/rbac/override_catalog_test.go`, `override_catalog_integration_test.go`, `types_test.go`, and the 000208 migration test file.
+- **Owner:** test-writer
+- **Depends on:** 1.16, 1.17
+- **Tests:**
+  - `TestChannelTypeCatalogs_PinLiterals`: `C_text`, `C_voice` and `C` literals; `C == C_text | C_voice`; voice-only `== 0x103F0200`.
+  - `TestValidateOverrideBits_TextChannelRefusesVoiceOnly`: each of bits 9, 16-21 and 28, in allow and in deny.
+  - `TestValidateOverrideBits_VoiceChannelAcceptsTextAndVoice`.
+  - `TestValidateOverrideBits_CategoryAcceptsUnion`.
+  - `TestTypeBits400_UnauthorizedGets403NotTypeLeak`.
+  - `TestTypeBits400_DecidedUnderChannelLock`: a concurrent voice-to-text change serializes, and the loser gets the 400.
+  - `TestMigrationStrip_TextChannelVoiceBitsStripped_VoiceChannelKept`.
+  - `TestMigrationDown_PerTypeRestore_NeverRestoresBit30`.
+- **Evidence:** all pass with `-race`.
+
+### Task 1.21: Sync, type-change and cleanup tests
+- **Files:** the `internal/rbac/` sync and cleanup test files, and an `internal/channels/` type-change test file.
+- **Owner:** test-writer
+- **Depends on:** 1.18, 1.19
+- **Tests:**
+  - `TestCategorySync_MasksVoiceOnlyForTextChildren_NoViewChange`.
+  - `TestCategorySync_VoiceChildKeepsVoiceBits`.
+  - `TestTypeChange_VoiceToText_StripsVoiceOnlyNoKeyRevocation`.
+  - `TestTypeChange_SkipsBit62AndMoveGrantRows`.
+  - `TestTypeChange_TextToVoiceAndTextBulletin_NoRowChange`.
+  - `TestCleanup_MasksRowToChannelType`.
 - **Evidence:** all pass with `-race`.
 
 ### Task 1.13: Cleanup tests
@@ -395,6 +482,9 @@ The inputs most likely to break a real user. Each line names the test that pins 
 
 ### Task 2.13: GET catalog and capability
 - **Files:** `internal/rbac/handlers.go`: `ListChannelOverrides` and `ListCategoryOverrides` (`:3030`) add `overridable_permissions` (decimal string) and `capabilities.channel_scoped_management`.
+  - Per type (D-M11): the channel GET returns its type's set (`"1296104456"` for text and bulletin, `"1568669192"` for voice).
+  - The category GET returns the union `"1568669192"` plus `overridable_permissions_by_type` `{text, bulletin, voice}`.
+  - Task 2.14's `TestListOverrides_CatalogAndCapabilityDecimal` asserts each value, for one channel of each type.
 - **Owner:** backend-developer
 - **Depends on:** 2.1
 - **Tests:** added by Task 2.14.

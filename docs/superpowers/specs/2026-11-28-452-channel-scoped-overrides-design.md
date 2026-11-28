@@ -46,6 +46,7 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
 | D-M8 | Three PRs, all worked now. |
 | D-M9 | #452 and Desktop#326 are two linked issues. There is no epic. |
 | D-M10 | **Mute (18) and Deafen (19) stay in the catalog (2026-11-28, superseding the issue's "drop").** They stay overridable and are not stripped. Per-channel enforcement on the server-mute routes, and the bypass-hierarchy flag, belong to Security#71, which rebases on #452. The session-command path keeps its per-channel narrowing. |
+| D-M11 | **Per-channel-type catalogs, enforced by the application (2026-11-28).** Text and bulletin channels refuse voice-only bits. Voice channels accept text and voice bits, because a voice channel carries an embedded text chat. Categories accept the union `C`. Mute (18) and Deafen (19) stay in the catalog (D-M10) and are voice-only. The rule lives in the application: the API returns 400, and the type-change and category-sync paths mask voice-only bits. The database CHECK stays the union `C`. There is no trigger. In the maintainer's words: "text chats (and bulletins) are chat-specific controls and voice get all controls (since voice contains embedded text chats)". The sets are in §6. |
 
 ### 3.2 Panel decisions (architect, after reconciliation)
 | ID | Decision | Rationale |
@@ -95,6 +96,7 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
 | I6 | **Client compatibility.** Response fields are only added. The 400 is the one recorded exception (D-P6). An older Desktop keeps unknown bits when it re-saves (system-engineer §15: `PermissionGrid.tsx:49-51,60-70`, `OverridePanel.tsx:243-244,299-300`). | PR 1, PR 2 |
 | I7 | **No widening during the transition.** No migration step and no cleanup step may widen any member's effective permissions. There is no exception. | PR 1 |
 | I8 | **One semantics after cleanup.** The Go and SQL engines disagree only on override bit 62 (Go: `internal/rbac/resolver.go:609-654`; SQL: `internal/rbac/channel_viewers.go:113-125`, `internal/rbac/resolver.go:1004-1024`). After the cleanup no override holds bit 62, and the CHECK keeps it that way. Neither engine changes. A property test pins that they agree on catalog-only rows. | PR 1 |
+| I9 | **Per-type catalog (D-M11).** A channel override holds only bits from its channel's type set: `C_text` for text and bulletin, `C` for voice. A category override holds bits from `C`. The application enforces this at three points: the 400, the category-sync copy and the voice-to-text type change. The database CHECK enforces only the union `C`, because a CHECK cannot read `channels.type`. A voice-only bit on a text or bulletin row (from a direct database write or an old binary) confers nothing: visibility there reads only bit 10 (`internal/rbac/channel_viewers.go:123`), and no other voice-only bit is checked against a non-voice channel (U12). So stripping or masking voice-only bits from a non-voice row never removes VIEW and never widens access, and I3 and I7 hold. | PR 1, PR 2 |
 
 ## 6. Catalog
 
@@ -102,7 +104,13 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
 
 | Set | Bits | Hex | Decimal |
 |---|---|---|---|
-| `C`, the channel catalog | 3, 9-22, 24, 26-28, 30 | `0x5D7FFE08` | `1568669192` |
+| `C_text = TextChannelOverridablePermissions`, the text and bulletin set (explicit const) | 3, 10-15, 22, 24, 26, 27, 30 | `0x4D40FC08` | `1296104456` |
+| `C_voice = VoiceChannelOverridablePermissions`, the voice set (explicit const) | `C_text` plus 9, 16-21, 28 | `0x5D7FFE08` | `1568669192` |
+| `C = ChannelOverridablePermissions = C_text \| C_voice`, the union: the category set and the CHECK set. Today it equals `C_voice`. | 3, 9-22, 24, 26-28, 30 | `0x5D7FFE08` | `1568669192` |
+| Voice-only bits `V = C_voice &^ C_text` (derived, not a separate const) | 9 View Voice, 16 Join, 17 Speak, 18 Mute, 19 Deafen, 20 Move, 21 Screen Share, 28 Video | `0x103F0200` | `272564736` |
+| `C_text₀ = C_text &^ bit30`, accepted on text and bulletin by the PR 1 validator | as `C_text`, without 30 | `0x0D40FC08` | `222362632` |
+| Text allow keep-mask for the strip (`C_text₀ &^ bit3`) | as `C_text₀`, without 3 | `0x0D40FC00` | `222362624` |
+| Text deny keep-mask for the strip (`C_text₀`) | as `C_text₀` | `0x0D40FC08` | `222362632` |
 | `C₀ = C &^ bit30`, accepted by the PR 1 validator | as `C`, without 30 | `0x1D7FFE08` | `494927368` |
 | `C₀ &^ bit3`, the allow keep-mask for the strip | as `C₀`, without 3 | `0x1D7FFE00` | `494927360` |
 | `ServerOnlyPermissions = ConcretePermissions &^ C` | 0, 1, 2, 4-8, 23, 25, 29 | `0x228001F7` | `578814455` |
@@ -118,6 +126,16 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
   - Every key of `PermissionNames` except bit 62 falls in exactly one of the two sets.
   - Bit 62 is in neither set.
   - Each set equals the literal above.
+  - `V ⊆ C`, and `C_text | V == C`.
+- **Per-type sets (D-M11).**
+  - New explicit consts `TextChannelOverridablePermissions` (`C_text`) and `VoiceChannelOverridablePermissions` (`C_voice`). `ChannelOverridablePermissions = C_text | C_voice`.
+  - The voice-only set is derived (`C_voice &^ C_text`) and never kept as its own literal. A future voice-only bit therefore touches only `C_voice` and `C`, and a future text-and-voice bit touches `C_text`, `C_voice` and `C`. The pin test holds one literal for each of the three sets.
+  - New func `OverridablePermissionsForChannelType(channelType string) Permission`. It returns `C_voice` for `"voice"` and `C_text` for every other value.
+  - Mapping an unknown type to `C_text` is the fail-closed choice: it is the smaller set, and both engines already treat any non-`voice` type as text for visibility (`internal/rbac/channel_viewers.go:123`, `internal/rbac/resolver.go:1022`). See U14.
+  - In PR 1 the validator uses each set without bit 30.
+  - The voice-only set comes from `internal/rbac/types.go`: View Voice (9) gates visibility only for voice channels. Join (16), Speak (17), Mute (18), Deafen (19), Move (20), Screen Share (21) and Video (28) act only on voice sessions.
+  - View Text (10) is a text bit. It is **accepted** on voice channels, because they carry chat. It is never **required**: an override never has to carry any bit. The dual View check at `internal/channels/handlers.go:652` is about the creating actor's own permissions, not about override contents.
+  - The voice channel's linked chat is a separate `'text'` row (`internal/channels/handlers.go:1032`), so it takes `C_text`.
 
 ## 7. Design per PR slice
 
@@ -144,12 +162,24 @@ Up:
    ```
    It has no FK, which is the evidence-table pattern. Fill it with every row whose value the strip below will change, before the strip runs.
 4. Strip. The masks are bigint literals pinned by a Go test.
-   - Channel rows:
+   - Channel rows, per type (D-M11, option (a); no trigger). The keep-masks are voice `494927360`/`494927368` and text-or-bulletin `222362624`/`222362632`. Bit 62 is kept on both (D-P1).
      ```sql
-     allow = allow & (494927360 | 4611686018427387904)
-     deny  = deny  & (494927368 | 4611686018427387904)
+     -- receipts first, same predicate
+     INSERT INTO permission_override_strip_receipts (override_table, row_id, prior_allow, prior_deny)
+     SELECT 'channel', o.id, o.allow, o.deny
+       FROM channel_permission_overrides o JOIN channels c ON c.id = o.channel_id
+      WHERE o.allow <> (o.allow & ((CASE WHEN c.type = 'voice' THEN 494927360 ELSE 222362624 END)::bigint | 4611686018427387904::bigint))
+         OR o.deny  <> (o.deny  & ((CASE WHEN c.type = 'voice' THEN 494927368 ELSE 222362632 END)::bigint | 4611686018427387904::bigint));
+     UPDATE channel_permission_overrides o
+        SET allow = o.allow & ((CASE WHEN c.type = 'voice' THEN 494927360 ELSE 222362624 END)::bigint | 4611686018427387904::bigint),
+            deny  = o.deny  & ((CASE WHEN c.type = 'voice' THEN 494927368 ELSE 222362632 END)::bigint | 4611686018427387904::bigint)
+       FROM channels c
+      WHERE c.id = o.channel_id AND (<same predicate>);
      ```
-     Touch only rows that change: `WHERE allow <> … OR deny <> …`.
+     - Touch only rows that change. The `channel` receipt rows record the prior values exactly as before.
+     - `channels` is read without a table lock. 000208 must not add `channels` to its `LOCK TABLE`: an app transaction can hold a `channels` row lock while it waits on the override tables, which would deadlock until the 3 s timeout.
+     - A concurrent voice-to-text change committed by an old binary can leave voice-only bits on a now-text row. Those bits are inert (I9), and the cleanup or the next write masks them.
+     - 000208 is still unmerged on `feature/452-channel-scoped-overrides`, so it is amended in place. Once it merges it is immutable.
    - Category rows: `allow = allow & 494927360`, `deny = deny & 494927368`.
    - Roles: `permissions = permissions & ~1073741824` (clears bit 30, A1).
    - `RAISE NOTICE` the count of changed rows for each table.
@@ -177,10 +207,16 @@ Down:
 
 1. Take the same `lock_timeout` and the same lock, in the same order.
 2. Drop the six constraints.
-3. Restore the stripped bits from the receipts by `id`: `x = x | (prior & ~keep_mask)`. Rows deleted since the up migration are skipped.
+3. Restore the stripped bits from the receipts by `id`: `x = x | (prior & ~(keep_mask | bit30 | bit62))`.
+   - For channel rows, `keep_mask` is the type mask, read from `channels.type` at down time.
+   - Rows deleted since the up migration are skipped.
+   - **Bit 30 is never restored, on any table** (commit `d4c8d988`). The `role` receipts are not read and go with the table. Restoring bit 30 would recreate the garbage that A1 strips, and a binary that reads bit 30 as Manage Permissions would turn it into a real grant.
 4. Drop the receipt table.
 
-The file must state what it cannot restore. Bit-62 bits that the Go cleanup removed are kept only in audit rows. After PR 3 drops the receipts, a down past PR 1 restores no stripped bits.
+The file must state what it cannot restore:
+- bit 30 anywhere;
+- the bit-62 bits that the Go cleanup removed (only audit rows keep them);
+- after PR 3 drops the receipts, any stripped bit at all.
 
 NOT VALID hazard, for the migration register: PostgreSQL checks a NOT VALID CHECK on every new row version, including an UPDATE of another column. Today every writer overwrites allow and deny or deletes the row:
 - `internal/rbac/handlers.go:2429-2430`, `:2812`.
@@ -199,6 +235,44 @@ A future writer that only touches metadata on a surviving bit-62 row would fail.
   {"error":"Override contains permissions that cannot be set on a channel","invalid_override_bits":true,"invalid_bits":"<decimal>"}
   ```
 - Bits 31-61 and bit 62 are invalid. The existing `gte=0` binding and the sign probe stay (`backend.md` § #3406).
+- **Per-type check (D-M11), channel route only.** This is a second stage, with the same 400 body. `invalid_bits` = `(allow|deny) &^ OverridablePermissionsForChannelType(type)`, without bit 30 in PR 1. There is no new flag: the client's remedy is the same, and Desktop renders each type from the GET.
+  - Stage A, the union check above, still runs before any database read. Its AC (zero statements) is unchanged.
+  - Stage B, pool (non-authoritative):
+    - `loadChannelOverrideServer` (`internal/rbac/handlers.go:841`) also reads `type`.
+    - The check runs **after** the pool authorization (`authorizeOverrideUpsert`), so a member without access cannot probe a channel's type by comparing a 400 with a 403.
+  - Stage B, in the transaction (authoritative):
+    - `lockChannelOverrideAuthority` (`:2612-2615`, `SELECT … FOR UPDATE`, called from `upsertChannelOverrideTx` at `:2572`) also returns `type`.
+    - The check runs after the route's authorization verdicts and before any write.
+    - It raises the typed `errOverrideBitsInvalidForChannelType{invalid}`, which `respondChannelOverrideWriteError` maps to the 400.
+    - A type change takes the same per-server visibility lock first (`internal/channels/handlers.go:1442`), so the two are serialized.
+  - The category route accepts the union `C`: Stage A only.
+
+#### Category-sync copy mask (D-M11)
+- Both copy statements mask each category row to the child's type set: `replaceChannelOverridesForSyncTx` (`internal/rbac/handlers.go:3548-3557`) and `replaceCategoryOverridesForChannelsTx` (`:3729-3740`, exported at `:3748`).
+- Shape: `JOIN channels ch ON ch.id = <child>`, then `category.allow & CASE WHEN ch.type = 'voice' THEN $C ELSE $C_text END` (the same for deny). The parameters come from the Go consts.
+- These two statements are the only category-to-channel writers. Their callers do not change: the category upsert (`:2918`), enabling sync, the synced move (`internal/channels/handlers.go:1599`) and the reorder (`internal/channels/groups.go:1211`).
+- A row that masks to zero is kept. It is inert and keeps the target visible in the editor.
+- `categoryCopyFiresQuery` needs no mask: its bits (62, 25, 4) are non-catalog, and PR 3 removes it.
+
+#### Type change (D-M11)
+- `channels.type` can change today:
+  - text↔bulletin goes through `executeOrdinaryChannelUpdate`. It needs no strip, because both types use `C_text`.
+  - voice↔non-voice goes through `moveSyncedChannel`, the authority-capture path (`internal/channels/handlers.go:1408-1424`).
+- Voice to text or bulletin: inside that transaction, after the type `UPDATE`, call the new `rbac.StripChannelOverridesToTypeTx(ctx, tx, channelID, newType) (int64, error)`. It runs:
+  ```sql
+  UPDATE channel_permission_overrides
+     SET allow = allow & $C_text, deny = deny & $C_text
+   WHERE channel_id = $1
+     AND ((allow | deny) & ~$C_text) <> 0
+     AND ((allow | deny) & 4611686018427387904) = 0
+     AND NOT (target_type = 'user' AND is_temporary AND temporary_reason = 'move_granted');
+  ```
+- It skips two kinds of row:
+  - Rows carrying bit 62, because the NOT VALID CHECK refuses an UPDATE that keeps 62. The cleanup masks them to the type.
+  - Protected move-grant rows (`backend.md` § temporary move rows).
+- A synced channel is re-copied, masked, by the move path instead.
+- Text to voice: no strip, because `C_text ⊂ C`.
+- Does the strip remove VIEW? No. On the new text or bulletin row, VIEW is bit 10 (`internal/rbac/channel_viewers.go:123`). The VIEW change caused by the type flip itself is already captured by the move path. View Voice (9) is the case checked: on a text channel it confers nothing. I3 and I7 hold (I9).
 
 #### System-actor revocation
 
@@ -229,7 +303,7 @@ A future writer that only touches metadata on a surviving bit-62 row would fail.
      UPDATE … SET allow = allow & ~4611686018427387904, deny = deny & ~4611686018427387904
      WHERE id = ANY($locked)
      ```
-     It strips allow and deny together, per channel (D-P1).
+     It strips allow and deny together, per channel (D-P1). It also masks both columns to the channel's type set (D-M11): `allow & ~bit62 & OverridablePermissionsForChannelType(type)`, and the same for deny. Type-change strips skip bit-62 rows, so this is where those rows lose their voice-only bits. It never strips a bit-3 allow, because the migration already did that once.
   4. Write one audit row per changed override with `logAudit(ctx, serverID, nil, "channel_override_administrator_revoked", "channel", &ch, {override_id, target_type, target_id, allow_before, deny_before, allow, deny, channel_deleted})`. Every bitfield is typed `Permission`.
 - **After commit:** `CompleteChannelAuthorityMutationWithRotations` (`internal/rbac/authority_tx.go:906`), as `DeleteChannelOverride` does. On an ambiguous commit, run `completeAmbiguousCategoryOverrideCommit` (`internal/rbac/handlers.go:272`) for `[ch]`.
 - **Channel deletion (D-P10):** a channel deleted by the rotator is audited with `channel_deleted: true`. It is delivered through the normal `DeletedChannelIDs` completion.
@@ -243,7 +317,7 @@ A future writer that only touches metadata on a surviving bit-62 row would fail.
 ### 7.2 PR 2: channel-scoped delegation
 
 #### Validator
-`accepted` becomes `C`, so bit 30 is accepted.
+Bit 30 is now accepted. Stage A accepts `C`. Stage B accepts the channel's type set, `C_text` or `C_voice` (D-M11). The category route accepts `C`.
 
 #### Resolver simulation
 - Add `Resolver.ChannelPermissionsWithCandidate(ctx, q rowQuerier, serverID, actorID, channelID string, candidate *candidateOverride) (beforeRaw, afterRaw, afterMasked Permission, err error)`.
@@ -335,9 +409,13 @@ Create, reorder, category moves, the sync toggle and every category route stay s
 #### PR 2 API contract
 - `GET /channels/{id}/overrides` and `GET /categories/{id}/overrides` add:
   ```json
-  "overridable_permissions": "1568669192",
+  "overridable_permissions": "<decimal>",
   "capabilities": {"channel_scoped_management": true}
   ```
+  **The catalog field is per type (D-M11).**
+  - The channel GET returns that channel's set: `"1296104456"` for text and bulletin, `"1568669192"` for voice.
+  - The category GET returns the union `"1568669192"`, plus a static map `"overridable_permissions_by_type": {"text":"1296104456","bulletin":"1296104456","voice":"1568669192"}`. The category editor can then show which bits reach which child types.
+  - Desktop#326 needs nothing more.
 - New 409:
   ```json
   {"error":"Channel permissions are synced with its category","permissions_synced":true}
@@ -443,6 +521,16 @@ Every slice must meet the quality gate: **0 new blocker or critical issues, 0 ne
 - [ ] Both upserts return 400 for each non-catalog bit (bit 62, bits 31-61 and, in PR 1, bit 30), in allow or in deny. A catalog-only control row succeeds. The 400 happens with zero database statements.
 - [ ] On real Postgres, the migration clears the inert bits and bit-3 allows, keeps bit-3 denies, keeps channel bit-62 allows **and** denies, fully strips the category table, clears bit 30 from overrides and roles, leaves a control row untouched, and restores everything on down with `pg_constraint` parity.
 - [ ] The CHECK literals equal the Go constants.
+- [ ] Per type (D-M11):
+  - A channel upsert on a text or bulletin channel returns the same 400 for each voice-only bit (9, 16-21, 28) in allow or deny. `invalid_bits` names exactly those bits.
+  - A voice channel accepts every bit of `C₀` (PR 1) or `C` (PR 2), View Text included.
+  - A category accepts `C₀` or `C`.
+  - A member who cannot manage the channel gets the 403, never the type 400.
+- [ ] The migration strips voice-only bits from text and bulletin rows, leaves voice rows' voice bits in place, keeps bit 62 on both, and writes `channel` receipts. On down it restores them for the current type and never restores bit 30 on any table, roles included.
+- [ ] A category sync copies a category's voice-only bits to voice children only. A text child gets them masked off, and no VIEW changes.
+- [ ] A voice-to-text type change strips voice-only bits from the channel's own rows inside the authority transaction. It skips bit-62 rows and `move_granted` rows, and records no key revocation that the type change itself did not cause. Text to voice and text↔bulletin change no row.
+- [ ] The cleanup leaves each cleaned row inside its channel's type set.
+- [ ] `TestEnginesAgreeOnCatalogOnlyRows` still holds when rows are drawn from each type set, and also from `C` on a text channel (the inert residual). `TestMuteChannelDenyStillNarrowsSessionCommand` still holds, with its deny seeded on a voice channel.
 - [ ] A write shaped like the old binary's fails closed with 23514.
 - [ ] Cleanup: a member who loses VIEW loses it with a key revocation in the same transaction, NULL `revoked_by` and an audit row.
 - [ ] Role allow 62 with user deny 62 never yields a superuser at any point.
@@ -504,7 +592,17 @@ Every slice must meet the quality gate: **0 new blocker or critical issues, 0 ne
 | U9 | Where the self-hosted upgrade runbook lives. | `docs/` tree (for example `docs/runbooks/` or a self-hosting guide) |
 | U10 | The migration numbers `0002NN` and `0002MM` at implementation time. | `migrations/` on `origin/main`, open PRs including #86 |
 | U11 | Whether the ADR convention amends ADR-0023 in place or adds a superseding ADR. | `docs/adr/` index or README |
+| U12 | Confirm that no voice-only bit (9, 16-21, 28) is checked against a non-voice channel ID anywhere, including the linked text channel. I9 rests on this. | Grep `Has(rbac.PermJoinVoice\|PermSpeak\|PermMuteMembers\|PermDeafenMembers\|PermMoveMembers\|PermScreenShare\|PermVideo\|PermViewVoiceChannels)` with a channel ID; `internal/voice/mod_authority.go`, `internal/channels/handlers.go` |
+| U13 | What the voice-to-text transition does with `move_granted` rows and live participants, so that the type-change strip's skip is correct. Also whether channel creation inside a synced category copies through one of the two masked statements. | `moveSyncedChannel` / `prepareSyncedChannelMoveTx` (`internal/channels/handlers.go:1408-1626`), `CreateChannel` |
+| U14 | Whether production data holds any `channels.type` other than `text`, `voice` or `bulletin`. The column has no CHECK (`migrations/000003_create_servers_and_channels.up.sql:15`, `VARCHAR(20) DEFAULT 'voice'`). Every writer binds `oneof=text voice bulletin` (`internal/channels/handlers.go:192,208`), and the linked chat row is `'text'` (`:1032`). No stage, forum or other type exists in code. If the query finds another value, it becomes a maintainer question; until then such a row gets `C_text`, which fails closed. | `SELECT type, count(*) FROM channels GROUP BY 1` on staging and prod |
+| U15 | Where `lockChannelOverrideAuthority` sits relative to `authorizeOverrideUpsertTx` inside `upsertChannelOverrideTx`, so that the type 400 follows the authorization verdicts. | `internal/rbac/handlers.go:2561-2620` |
+
+**Cross-issue bits. These are not reserved by #452.** #452 claims only bit 30. The proposals are:
+- #120 takes bits 31 and 32 (lobby).
+- Security#71 takes bits 33 to 35 (Mute, Deafen and Move of any rank: voice-only, overridable, not dangerous).
+
+Each owner widens `C_voice` (or `C_text` as well), `C`, and the union CHECKs in its own migration, and adds its own pin-test decision. #452 does not add these bits. The §6 structure keeps a new voice-only bit to `C_voice` and `C`.
 
 ## 13. Maintainer questions
 
-None remain. The two questions the system-engineer raised are decided in A3 (channel deletion: accepted and audited) and A7 (role-position rule: kept).
+None remain. U14 becomes one only if a fourth channel type is found in data. The two questions the system-engineer raised are decided in A3 (channel deletion: accepted and audited) and A7 (role-position rule: kept).
