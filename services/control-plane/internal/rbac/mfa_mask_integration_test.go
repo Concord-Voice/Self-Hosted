@@ -98,7 +98,8 @@ func TestMFAMask_EnforcingServerEntryPoints(t *testing.T) {
 	ts.AddMemberToServer(t, f.serverID, adminDenyWide.ID, "member")
 	wideRole := ts.CreateTestRole(t, f.serverID, "AdminWide", 11, int64(rbac.PermAdministrator))
 	ts.AssignRoleToUser(t, f.serverID, adminDenyWide.ID, wideRole)
-	ts.CreateChannelOverride(t, f.channelID, "user", adminDenyWide.ID, 0,
+	// A legacy row: the no_admin CHECKs refuse a new bit-62 write.
+	ts.CreateLegacyChannelOverride(t, f.channelID, "user", adminDenyWide.ID, 0,
 		int64(rbac.PermSendMessages|rbac.PermAdministrator))
 
 	enrolledMod := ts.CreateTestUser(t, "mfaenrolledmod")

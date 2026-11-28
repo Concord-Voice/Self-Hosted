@@ -702,6 +702,47 @@ func (ts *TestServer) CreateChannelOverride(t *testing.T, channelID, targetType,
 	}
 }
 
+// CreateLegacyChannelOverride seeds an override row a pre-000209 binary could
+// have written, one carrying bit 62 (administrator). Migration 000209's NOT
+// VALID *_no_admin CHECKs refuse such a row on insert, and
+// session_replication_role = replica does not bypass CHECK constraints, so the
+// two constraints are dropped and re-added NOT VALID, exactly as the migration
+// defines them, inside one transaction. The legacy row survives because a NOT
+// VALID constraint is not checked against existing rows. Every other caller
+// keeps using CreateChannelOverride, which still goes through the constraints.
+func (ts *TestServer) CreateLegacyChannelOverride(t *testing.T, channelID, targetType, targetID string, allow, deny int64) {
+	t.Helper()
+
+	tx, err := ts.DB.Begin()
+	if err != nil {
+		t.Fatalf("testhelpers: failed to begin legacy override tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		`ALTER TABLE channel_permission_overrides DROP CONSTRAINT channel_permission_overrides_allow_no_admin`,
+		`ALTER TABLE channel_permission_overrides DROP CONSTRAINT channel_permission_overrides_deny_no_admin`,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatalf("testhelpers: failed to drop no_admin constraint: %v", err)
+		}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+		 VALUES ($1, $2, $3, $4, $5, $6)`,
+		uuid.New().String(), channelID, targetType, targetID, allow, deny,
+	); err != nil {
+		t.Fatalf("testhelpers: failed to create legacy channel override: %v", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE channel_permission_overrides
+		ADD CONSTRAINT channel_permission_overrides_allow_no_admin CHECK ((allow & 4611686018427387904::bigint) = 0) NOT VALID,
+		ADD CONSTRAINT channel_permission_overrides_deny_no_admin CHECK ((deny & 4611686018427387904::bigint) = 0) NOT VALID`); err != nil {
+		t.Fatalf("testhelpers: failed to restore no_admin constraints: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("testhelpers: failed to commit legacy override: %v", err)
+	}
+}
+
 // CreateTestMessage inserts a message row directly via SQL and returns the message ID.
 // Bypasses the SendMessage API (which enforces ciphertext shape under E2EE-everywhere
 // #201) so callers can supply arbitrary plaintext content for assertion purposes.
