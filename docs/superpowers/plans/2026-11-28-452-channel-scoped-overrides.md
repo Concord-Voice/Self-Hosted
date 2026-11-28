@@ -268,7 +268,7 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
 ### Task 1.19: Strip on a voice-to-text type change, and mask in the cleanup
 - **Files:**
   - `internal/rbac/override_catalog.go`: exported `StripChannelOverridesToTypeTx(ctx, tx, channelID, channelType string) (int64, error)`. It skips bit-62 rows and `move_granted` rows.
-  - `internal/channels/handlers.go`: call it inside the `moveSyncedChannel` transaction, after the type `UPDATE`, only when the type goes from `voice` to a non-voice type and the channel is not synced. Resolve U13 first.
+  - `internal/channels/handlers.go`: call it inside the `moveSyncedChannel` transaction, after the type `UPDATE`, whenever the type crosses the voice boundary (voice to non-voice, or non-voice to voice, D-M12) and the request does not re-copy the rows from a category (`!syncMove`), masking to the new type's set. Resolve U13 first.
   - `internal/rbac/admin_override_cleanup.go`: the cleanup `UPDATE` also masks to `OverridablePermissionsForChannelType(type)`.
 - **Owner:** backend-developer
 - **Depends on:** 1.9, 1.16

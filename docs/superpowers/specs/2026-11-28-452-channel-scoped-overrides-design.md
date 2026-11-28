@@ -272,8 +272,8 @@ A future writer that only touches metadata on a surviving bit-62 row would fail.
 - It skips two kinds of row:
   - Rows carrying bit 62, because the NOT VALID CHECK refuses an UPDATE that keeps 62. The cleanup masks them to the type.
   - Protected move-grant rows (`backend.md` § temporary move rows).
-- A synced channel is re-copied, masked, by the move path instead.
-- Text to voice: no strip, because `C_text ⊂ C`.
+- It runs whenever the request does not re-copy the channel's rows from a category (`!syncMove`), synced or not (controller ruling, B4b). A synced channel that changes type without changing category keeps its rows, so it needs the strip. When the move re-copies, the copy is already masked to the new type.
+- Text or bulletin to voice: the same strip, masked to `C_voice` (D-M12). Bit 10 is text-only, so a text row carried onto a voice channel loses it. Every bit the strip drops in either direction is inert on the new type, so it never widens access.
 - Does the strip remove VIEW? No. On the new text or bulletin row, VIEW is bit 10 (`internal/rbac/channel_viewers.go:123`). The VIEW change caused by the type flip itself is already captured by the move path. View Voice (9) is the case checked: on a text channel it confers nothing. I3 and I7 hold (I9).
 
 #### System-actor revocation
@@ -300,8 +300,11 @@ A future writer that only touches metadata on a surviving bit-62 row would fail.
   SELECT DISTINCT c.server_id, o.channel_id FROM channel_permission_overrides o
   JOIN channels c ON c.id = o.channel_id
   WHERE ((o.allow | o.deny) & 4611686018427387904) <> 0
+    AND NOT (o.target_type = 'user' AND o.is_temporary AND COALESCE(o.temporary_reason, '') = 'move_granted')
+    AND (c.server_id, o.channel_id) > ($last_server, $last_channel)
   ORDER BY 1, 2 LIMIT 100
   ```
+  The `move_granted` exclusion matches the strip helper's, so discovery never returns a row the strip cannot clean, and the runner can finish. The keyset cursor pages past a full batch within one pass.
 - **Per channel:** call `withAuthorityCapture(ctx, serverID, voiceSubset([ch]), nil, write)`. Pass no principals, no `GuardFamilyTx` and no MFA gate. `write` does the following:
   1. `lockChannelOverrideAuthority` (`internal/rbac/handlers.go:2612`).
   2. `SELECT … FOR UPDATE` every row on the channel that carries bit 62. Exclude `target_type='user' AND is_temporary AND temporary_reason='move_granted'`. If none remain, return `errNothingToClean`, which rolls back with no rotation.
