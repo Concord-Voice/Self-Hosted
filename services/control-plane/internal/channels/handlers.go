@@ -1581,11 +1581,14 @@ func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request synce
 type syncedChannelMoveState struct {
 	syncMove    bool
 	typeChanged bool
-	// stripToType is a voice-to-non-voice change that this request does not
-	// re-copy from a category: the channel's overrides are masked to the new
-	// type set (#452 D-M11). That covers an unsynced channel and a synced one
-	// that stays in its category. A synced move to a new category is re-copied
-	// by ReplaceCategoryOverridesForChannelsTx, which masks to the type itself.
+	// stripToType is a type change across the voice boundary, in either
+	// direction, that this request does not re-copy from a category: the
+	// channel's overrides are masked to the new type set (#452 D-M11, D-M12).
+	// Voice to non-voice drops the voice-only bits; non-voice to voice drops
+	// bit 10, which is text-only. That covers an unsynced channel and a synced
+	// one that stays in its category. A synced move to a new category is
+	// re-copied by ReplaceCategoryOverridesForChannelsTx, which masks to the
+	// type itself.
 	stripToType bool
 	candidates  rbac.ChannelKeyCandidates
 }
@@ -1603,8 +1606,8 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	}
 	if state.stripToType {
 		// After the type UPDATE and before the revocation below, so any key
-		// revocation is recorded in this transaction (I3). The strip removes no
-		// VIEW on the new non-voice type (I9).
+		// revocation is recorded in this transaction (I3). Every bit the strip
+		// drops is inert on the new type, so it removes no VIEW (I9).
 		if _, err := rbac.StripChannelOverridesToTypeTx(ctx, tx, request.channelID, request.update.Type); err != nil {
 			return err
 		}
@@ -1644,7 +1647,7 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 		syncMove:    locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
 		typeChanged: locked.IsVoice != (request.update.Type == "voice"),
 	}
-	state.stripToType = state.typeChanged && locked.IsVoice && !state.syncMove
+	state.stripToType = state.typeChanged && !state.syncMove
 	if !state.syncMove && !state.typeChanged {
 		return state, nil
 	}

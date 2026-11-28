@@ -55,6 +55,44 @@ func TestUpdateChannel_SyncedVoiceToTextInPlaceMasksOverridesToTextSet(t *testin
 		"the C_text bits survive and only the voice-only bits go")
 }
 
+// A text channel that becomes voice keeps no text-only bit: bit 10 (View Text
+// Channels) is outside C_voice since D-M12, so the type change masks both the
+// allow and the deny that hold it to C_voice, and keeps every other C_voice bit.
+func TestUpdateChannel_TextToVoiceMasksBit10AndKeepsVoiceBits(t *testing.T) {
+	ts, owner, serverID, channelID := setupWithChannel(t)
+	member := ts.CreateTestUser(t, "text-to-voice-bit10")
+	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
+	var everyoneRoleID string
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT id FROM roles WHERE server_id = $1 AND is_default = TRUE`, serverID,
+	).Scan(&everyoneRoleID))
+	viewText := int64(rbac.PermViewTextChannels)
+	require.Zero(t, viewText&int64(rbac.VoiceChannelOverridablePermissions),
+		"precondition: bit 10 is outside C_voice (D-M12)")
+	ts.CreateChannelOverride(t, channelID, "role", everyoneRoleID, viewText|voiceOnlyOverrideBits, 0)
+	ts.CreateChannelOverride(t, channelID, "user", member.ID, 0, viewText|int64(rbac.PermScreenShare))
+
+	w := ts.DoRequest(http.MethodPatch, pathChannelsPrefix+channelID, map[string]interface{}{
+		"name": "now-voice", "type": "voice",
+	}, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	assert.Equal(t, 0, rowCount(t, ts,
+		`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1 AND ((allow | deny) & $2::bigint) <> 0`,
+		channelID, viewText), "bit 10 must be cleared from every row of a voice channel")
+	var roleAllow, roleDeny, userAllow, userDeny int64
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT allow, deny FROM channel_permission_overrides WHERE channel_id = $1 AND target_type = 'role'`, channelID,
+	).Scan(&roleAllow, &roleDeny))
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT allow, deny FROM channel_permission_overrides WHERE channel_id = $1 AND target_type = 'user'`, channelID,
+	).Scan(&userAllow, &userDeny))
+	assert.Equal(t, voiceOnlyOverrideBits, roleAllow, "the role row keeps its C_voice allow bits")
+	assert.Zero(t, roleDeny)
+	assert.Zero(t, userAllow)
+	assert.Equal(t, int64(rbac.PermScreenShare), userDeny, "the user row keeps its C_voice deny bit")
+}
+
 // Control: a non-voice to non-voice change (text to bulletin) issues no
 // override UPDATE, even when a row holds bits outside C_text.
 func TestUpdateChannel_TextToBulletinLeavesOverridesUntouched(t *testing.T) {

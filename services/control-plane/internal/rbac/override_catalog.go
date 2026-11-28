@@ -73,14 +73,17 @@ const stripChannelOverridesToTypeQuery = `
 
 // StripChannelOverridesToTypeTx masks every override row on channelID to the
 // overridable set of channelType (#452 §7.1 "Type change", D-M11). It returns
-// the number of rows it changed. The voice-to-text (or bulletin) type change
-// calls it inside its authority transaction, after the type UPDATE, so that a
-// non-voice channel keeps no voice-only bit.
+// the number of rows it changed. A type change across the voice boundary, in
+// either direction, calls it inside its authority transaction, after the type
+// UPDATE, with the new type: a non-voice channel keeps no voice-only bit, and
+// a voice channel keeps no text-only bit such as bit 10 (D-M12).
 //
-// It never removes VIEW and never widens access (I9): on a text or bulletin
-// channel visibility reads only bit 10, which both type sets hold, and no
-// voice-only bit is checked against a non-voice channel. The caller holds the
-// channel row and records any key revocation in the same transaction (I3).
+// Every bit it drops is inert on the new type, so it never widens access (I9).
+// On a text or bulletin channel visibility reads only bit 10, which C_text
+// holds, and no voice-only bit is checked against a non-voice channel. On a
+// voice channel visibility reads bit 9, which C_voice holds, and bit 10 is not
+// checked there. The caller holds the channel row and records any key
+// revocation in the same transaction (I3).
 func StripChannelOverridesToTypeTx(ctx context.Context, tx *sql.Tx, channelID, channelType string) (int64, error) {
 	result, err := tx.ExecContext(ctx, stripChannelOverridesToTypeQuery,
 		channelID, int64(OverridablePermissionsForChannelType(channelType)), int64(PermAdministrator))
