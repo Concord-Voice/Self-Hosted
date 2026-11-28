@@ -1,0 +1,509 @@
+# Channel-scoped permission overrides — Final Spec (Issue #452)
+
+- **Status:** Phase 2 final spec. It is ready for the maintainer gate.
+- **Base:** `origin/main` @ `a29f0615`.
+- **Inputs:** the issue (#452), the architect scout and philosophy, the system-engineer approach (`docs/superpowers/specs/.draft-452-system-engineer.md`) and the maintainer decisions of 2026-11-28.
+- **Paths:** paths under `internal/` are relative to `services/control-plane/`. Paths under `migrations/` are relative to `services/control-plane/migrations/`.
+- **Client half:** Concord-Voice/Desktop#326.
+
+## 1. Problem
+
+Channel and category overrides accept every bit of the server-role catalog. The control plane checks most of those bits only at server scope (`channelID = ""`), so a per-channel allow or deny of them has no effect. Admins therefore configure access control that the server does not enforce.
+
+Bit 62 (Administrator) is worse. In the Go resolver, an override allow of bit 62 makes the target a superuser in that channel (`internal/rbac/resolver.go:609-654` with `Permission.Has` at `internal/rbac/types.go:167`). The role list does not show this.
+
+Manage Channels (bit 3) works per channel only on the expiration route (`internal/channels/expiration.go:198`). Move Members has a server-scope pre-check, so a channel allow of it does nothing (`internal/voice/handlers.go:1586`, `internal/voice/mod_authority.go:211-213`).
+
+## 2. Goals and non-goals
+
+### Goals
+1. An override can store only bits that the control plane enforces per channel. The database refuses any other bit.
+2. Manage Channel (bit 3) and a new Manage Permissions bit (bit 30) work per channel. The escalation boundary, the MFA mask and E2EE key revocation all stay intact.
+3. Existing bit-62 override allows are removed through the revocation-aware path. A member who loses VIEW gets a key revocation in the same transaction.
+4. A channel allow of Move Members works on Move, Disconnect and Revoke Temporary Access.
+5. Clients can read the overridable catalog and a capability flag from the API.
+
+### Non-goals
+- Features Concord does not have (soundboard, stickers, polls, events, app commands, activities, slowmode, voice status, priority speaker, TTS, voice messages, per-channel webhooks).
+- Separate permission bits for reactions and link embeds.
+- Changing either resolver engine's bit-62 semantics. Section 5, I8 explains why.
+- Changes to the category override routes' scope. They stay server-scoped.
+- The Desktop editor. That is Desktop#326.
+
+## 3. Decisions
+
+### 3.1 Maintainer decisions (binding)
+| ID | Decision |
+|---|---|
+| D-M0 | Option B from the issue dossier: one catalog constant, reject on write, migration plus CHECK, and a separate bit 30. |
+| D-M1 | Per-channel Manage Channel (bit 3) is in scope. A separate bit 30, "Manage Permissions", controls overrides. |
+| D-M2 | A request with a non-catalog bit gets a 400 with `invalid_bits`. |
+| D-M3 | Existing bit-62 allows are removed by revocation-aware cleanup. Never by a blind SQL clear. |
+| D-M4 | Bit-3 allows are stripped. Bit-3 denies are kept. |
+| D-M5 | Use Other Server Emojis (bit 23) is dropped from the catalog. |
+| D-M6 | **M1 INCLUDE.** ServerMove, ServerDisconnect and RevokeTempAccess all drop the server-scope Move check. The per-channel checks stay. |
+| D-M7 | **M2 NO-SELF-GAIN.** This replaces "no target may be the actor or a role the actor holds". The actor's own channel permissions after the write must be a subset of their permissions before it. A user target must be below the actor in the hierarchy. A role target must sit below the actor's highest role. Delegated managers may edit @everyone (`@all`). |
+| D-M8 | Three PRs, all worked now. |
+| D-M9 | #452 and Desktop#326 are two linked issues. There is no epic. |
+
+### 3.2 Panel decisions (architect, after reconciliation)
+| ID | Decision | Rationale |
+|---|---|---|
+| D-P1 | Channel rows keep bit-62 **allows and denies** until the Go cleanup handles that row. | Resolution is `((base|roleAllow)&~roleDeny | userAllow)&~userDeny` (`internal/rbac/channel_viewers.go:117-121`). Stripping a bit-62 deny while a bit-62 allow survives makes a member a channel superuser. The issue's migration text ("except bit-62 allows") is unsafe as written. |
+| D-P2 | Category rows are stripped fully in SQL, bit 62 included. | The resolver and `channel_viewers.go` never read the category table (`backend.md` § #2445). A category row changes nobody's VIEW until a sync copies it, and the sync path is revocation-aware. |
+| D-P3 | SQL may strip every non-catalog bit except bit 62. | Among non-catalog bits, only bit 62 can confer VIEW, through the `Has` short-circuit. Stripping the others removes no VIEW and needs no key revocation. This is the corollary of the atomic-VIEW rule in `backend.md` § #2445. |
+| D-P4 | Pre-existing bit 30 is stripped from both override tables **and** from `roles.permissions`, with receipts. | Adopted from the system-engineer (adjudication A1). |
+| D-P5 | The migration adds the CHECKs in the same file as the strip. The bit-62 CHECK is NOT VALID. PR 3 runs a conditional VALIDATE. NOT VALID is an accepted end state on installs that skip versions. | Adjudication A4. Without these CHECKs, an old binary in a blue-green overlap could write the stripped bits back. |
+| D-P6 | No strip fallback for old clients or binaries. | An old binary gets a check violation (500), which fails closed. Current Stable Desktop gets a 400 only when it toggles a row that this change removes. This is the maintainer-accepted break (D-M2). It is a named exception to `backend.md` § Client compatibility (lines 16-20). |
+| D-P7 | The capability and catalog appear in the two list-override GET responses only, from PR 2. No `/server/capabilities` flag. | `backend.md` § Client compatibility: "add a flag with its first feature, not a new framework". The editor already calls these GETs. A PR 1 server's GET has no capability field, and Desktop treats that as "not supported". |
+| D-P8 | Delegated writes and deletes on a channel with `sync_permissions = TRUE` return 409. | A category upsert deletes every row of each synced child and re-copies it (`internal/rbac/handlers.go:2918`, `:3723-3741`). Without the 409, delegated edits would be erased silently. |
+| D-P9 | The cleanup uses the delete-path shape: `withAuthorityCapture`, then `FencePostStateLossTx`, then `CompleteChannelAuthorityMutationWithRotations` (`internal/rbac/authority_tx.go:156,682,906`). | Adjudication A3. |
+| D-P10 | The cleanup may delete a channel through the rotator's fail-closed rule. That deletion is audited. | Adjudication A3. This is the existing E2EE rule for every revocation path (`internal/keyrotation/rotator.go:192-211`). Skipping such channels would leave a hidden superuser grant in place. |
+| D-P11 | The revocation actor is the system: `revoked_by` is NULL, `reason` is `permission_revocation`, and the audit `actor_id` is NULL. | `key_revocations.revoked_by` is nullable (`migrations/000035_rbac_system.up.sql:71`). `audit_log.actor_id` is nullable (same file, :99). `reason` is `VARCHAR(50)` with no CHECK (:70). |
+| D-P12 | `canonicalPermissionIDs` stays strict. A separate internal system-actor variant carries the system actor. | `RevokeDeniedChannelKeyCandidatesTx` canonicalizes the actor (`internal/rbac/authority_tx.go:861`), and the resolver depends on rejecting an empty user. |
+| D-P13 | Do not add bits 3 or 30 to `dangerousGrantPermissions` (`internal/rbac/role_gates.go:40`). PR 3 removes the request-side override conferral arms. RS4 stays. | Adjudication A2. |
+| D-P14 | No backfill of bit 30 into existing roles. Only the Admin and Owner presets get it. | A server-scope Manage Channels holder already manages overrides on the server-manager path. |
+| D-P15 | Visibility semantics do not change. A channel is visible by its type's View bit (`internal/rbac/channel_viewers.go:123`). | The dual check at `internal/channels/handlers.go:652` exists because creating a voice channel also creates a linked text channel (`:1021-1044`). The catalog is one combined set (issue § Channel catalog). |
+| D-P16 | The no-self-gain check compares **raw** (unmasked) permissions. The "actor holds every changed bit" check uses **masked** permissions. | With masked results, an unenrolled actor could gain a dangerous raw bit (for example bit 14, by removing a deny) that only shows after they enrol. Masked holdings are the fail-closed side of the subset rule. This follows I5 in `backend.md` § MFA-enforcement permission mask: decisions read raw values. |
+| D-P17 | #452 claims bit 30. #120 (lobby bits) takes bits from 31 up. | The pin test fails for whichever change lands second without a decision. The coordinator posts this on #120. |
+| D-P18 | The migration number is the next free number at or above `000208`, taken at implementation time against `origin/main` and open PRs. Never fill the gaps 192, 202 or 205. | The latest migration on main is `000207`. |
+| D-P19 | #86 does not conflict in meaning. Both changes use the 000144 canonical lock order. The second to land renumbers. | `migrations/000144_member_roles_server_composite_fk.up.sql:39`. |
+
+## 4. Disagreement adjudication
+
+| # | Topic | Architect (philosophy) | System-engineer | Winner and reason |
+|---|---|---|---|---|
+| A1 | Pre-existing bit 30 in stored values | Not addressed. | Today a stored row can hold bit 30: the upsert binds only `gte=0`, Administrators skip the allow subset check, deny is never subset-checked, and the owner's `UpdateRole` writes unmasked bits (`backend.md` § bitfields pinned non-negative). Once PR 2 gives bit 30 meaning, that garbage becomes a real Manage Permissions grant. | **System-engineer.** The strip clears bit 30 from both override tables (mask `C₀`) and from `roles.permissions`, and records receipts. The CHECK still admits bit 30, so PR 2 needs no migration. Bits 31-61 in `roles.permissions` are out of scope. #120 must make the same decision for its own bits. |
+| A2 | When the conferral arm becomes dead | "Unreachable after VALIDATE; remove it in PR 3." | It is dead as soon as the 400 ships: all three `dangerousGrantPermissions` bits (62, 25, 4) are non-catalog. RS4's `roleOverrideAllowsQuery` is different and must stay. | **System-engineer on the analysis. Removal stays in PR 3.** `overrideAllowFires` keys on the request allow (`internal/rbac/override_gates.go:195`), which the 400 already limits to the catalog. `categoryCopyFires` (`:214`) reads category rows, which the PR 1 VALID CHECK limits to the catalog. RS4 (`internal/rbac/role_gates.go:214-265`) compares against `Apply(OwnerPermissions)`, which excludes every dangerous bit, so it still refuses bits 3, 14 and 30 carried on overrides. PR 3 must not touch RS4. |
+| A3 | Cleanup path shape | "Per-channel transactions through the override write path." | The delete-path shape: no supersession branch, no actor gates, no MFA gate. It also inherits the rotator's fail-closed channel deletion. | **System-engineer on the shape.** The upsert completion branches on temporary-grant supersession and needs a request. The delete path's completion (`CompleteChannelAuthorityMutationWithRotations`, `internal/rbac/authority_tx.go:906`) is the exact match. **On channel deletion, the architect decides: accept it, and audit it (D-P10).** `recordInitialKeyRevocationTx` deletes a channel only when its initial key distribution is incomplete and no distributor remains (`internal/keyrotation/rotator.go:192-211`). Such a channel has no complete key set, and every human-initiated revocation in that state deletes it today. Skipping it would keep a hidden superuser grant and block validation forever. This is not a maintainer question. |
+| A4 | Conditional VALIDATE for operators who skip versions | "A later conditional VALIDATE; no dirty boot." | When PR 1 and PR 3 migrations run in one boot, the cleanup has not run yet, so VALIDATE is always skipped and never retried. Treat NOT VALID as an accepted end state, with a runbook step. | **System-engineer.** A NOT VALID CHECK still refuses every new or updated row version, so new writes are equally safe. The difference is only `pg_constraint.convalidated`. Installs with no bit-62 rows validate at once. Others follow the runbook (section 8). No later migration may assume `convalidated = true`. Application code runs no DDL. |
+| A5 | Disconnect pool pre-check | Not specified. M1 was pending. | The target's channel is unknown before the transaction, so the check cannot derive from the destination predicate. A new SQL over-approximation, "may hold Move somewhere", decides with no voice-state read. | **System-engineer.** It refuses only and reads no voice state, so authorize-before-reveal holds. It must follow the #2869 rule: every role join is server-qualified (`backend.md` § member_roles readers are server-qualified). |
+| A6 | A channel deny of bit 3 does not block a server manager's override writes | Not raised. | Record this asymmetry. Do not fix it. | **System-engineer.** It is also the recovery path for the issue's accepted lockout. A delegated manager can never deny bit 3 (rule R2), so only a server manager can place a bit-3 deny on a channel, and any server-scope manager can remove it through the unchanged server-manager override path. Document it in `backend.md`. |
+| A7 | Keep the role-position rule under M2 (system-engineer question) | — | Kept it, on the reading that M2 replaced only the "target or own role" proxy. | **Keep.** The maintainer's M2 text names it: "role targets must sit below the actor's highest role". `@all` has the lowest position, so it passes. |
+| A8 | Unknowns the system-engineer left open | — | Listed eleven. | **Five are resolved by reading the code:** the category upsert sets both allow and deny (`internal/rbac/handlers.go:2812`); `tempGrantAllow = ViewVoice|JoinVoice|Speak` (`internal/voice/temp_grants.go:24`); RS4 compares against `Apply(OwnerPermissions)` (`internal/rbac/role_gates.go:261`); `decideServerMoveTx` runs the destination check (`internal/voice/handlers.go:1717`) before `findVoiceChannelsTx` (`:1722`); `audit_log.actor_id` is nullable (`migrations/000035_rbac_system.up.sql:99`). The rest are in section 12. |
+
+## 5. Invariants
+
+| ID | Invariant | Where it binds |
+|---|---|---|
+| I1 | **Escalation boundary.** A delegated actor (bit 30 at channel scope, no server-scope bit 3) passes rules R1-R7 (section 7.2) on every upsert and delete. The server-manager path is unchanged. | PR 2 |
+| I2 | **Authorize before reveal.** Every delegated refusal (bit 3, bit 30, Move, Disconnect, Revoke Temporary Access) is decided on the pool before `chargeRoleGate`, `PrepareCapture`, `BeginTx`, any advisory or row lock, and any voice-state read. The 403 body is byte-identical to today's. Pool checks only refuse; a pool error falls through. The authoritative check runs inside the transaction after the visibility lock, cache-bypassing. | PR 2 |
+| I3 | **Atomic VIEW removal.** Every write that can remove VIEW runs through `withAuthorityCapture` (`internal/rbac/authority_tx.go:156`) unchanged. It records `key_revocations` and purges wrapped and pending keys in the same transaction. | PR 1, PR 2 |
+| I4 | **MFA mask.** `ConcretePermissions` and `DangerousPermissions` stay `const`. The mask applies once at each resolver exit. Bypass decisions read raw values. RS5 (`mfa_enrollment_required`) is returned at channel scope through `EnrollmentDenial(…, channelID, …)`. `EnrollmentDenial` returns nil for any bit outside `DangerousPermissions` (`internal/rbac/enrollment_denial.go:50`), so bits 3 and 30 must be dangerous. | PR 1, PR 2 |
+| I5 | **Wire form.** Every bitfield, including `invalid_bits` and `overridable_permissions`, crosses JSON as a decimal string (`backend.md` § #3406). | PR 1, PR 2 |
+| I6 | **Client compatibility.** Response fields are only added. The 400 is the one recorded exception (D-P6). An older Desktop keeps unknown bits when it re-saves (system-engineer §15: `PermissionGrid.tsx:49-51,60-70`, `OverridePanel.tsx:243-244,299-300`). | PR 1, PR 2 |
+| I7 | **No widening during the transition.** No migration step and no cleanup step may widen any member's effective permissions. The one accepted exception is the Mute/Deafen deny strip (section 9). | PR 1 |
+| I8 | **One semantics after cleanup.** The Go and SQL engines disagree only on override bit 62 (Go: `internal/rbac/resolver.go:609-654`; SQL: `internal/rbac/channel_viewers.go:113-125`, `internal/rbac/resolver.go:1004-1024`). After the cleanup no override holds bit 62, and the CHECK keeps it that way. Neither engine changes. A property test pins that they agree on catalog-only rows. | PR 1 |
+
+## 6. Catalog
+
+`C = ChannelOverridablePermissions` (new `const` in `internal/rbac/types.go`).
+
+| Set | Bits | Hex | Decimal |
+|---|---|---|---|
+| `C`, the channel catalog | 3, 9-17, 20-22, 24, 26-28, 30 | `0x5D73FE08` | `1567882760` |
+| `C₀ = C &^ bit30`, accepted by the PR 1 validator | as `C`, without 30 | `0x1D73FE08` | `494140936` |
+| `C₀ &^ bit3`, the allow keep-mask for the strip | as `C₀`, without 3 | `0x1D73FE00` | `494140928` |
+| `ServerOnlyPermissions = ConcretePermissions &^ C` | 0, 1, 2, 4-8, 18, 19, 23, 25, 29 | `0x228C01F7` | `579600887` |
+| `ConcretePermissions` (new) | 0-30 | `0x7FFFFFFF` | `2147483647` |
+| `DangerousPermissions` (new) | 0, 1, 3, 4, 7, 8, 14, 25, 30 | `0x4200419B` | `1107313051` |
+| `PermAdministrator` | 62 | `0x4000000000000000` | `4611686018427387904` |
+
+- New constant `PermManageChannelPermissions Permission = 1 << 30`, named `"manage_channel_permissions"`. It joins `PermissionNames`, `ConcretePermissions`, `DangerousPermissions`, `AdminPermissions` and `OwnerPermissions` (`internal/rbac/types.go:88-93`).
+- Update the `MFAMask.Apply` comment from "Undefined bits 30–61" to "Undefined bits 31–61".
+- Pin rules:
+  - `C | ServerOnlyPermissions == ConcretePermissions`.
+  - `C & ServerOnlyPermissions == 0`.
+  - Every key of `PermissionNames` except bit 62 falls in exactly one of the two sets.
+  - Bit 62 is in neither set.
+  - Each set equals the literal above.
+
+## 7. Design per PR slice
+
+### 7.1 PR 1: catalog closure and cleanup
+
+#### Data model and migration
+
+The migration is `migrations/0002NN_channel_override_catalog.{up,down}.sql`. `NN` follows D-P18. It is one file and therefore one transaction.
+
+Up:
+
+1. `SET LOCAL lock_timeout = '3s';` This follows the `000199` precedent (`migrations/000199_add_positive_admin_session_generation_check.up.sql:3`).
+2. `LOCK TABLE roles, channel_permission_overrides, category_permission_overrides IN ACCESS EXCLUSIVE MODE;` This keeps the 000144 relative order (`migrations/000144_member_roles_server_composite_fk.up.sql:39`). One statement takes all three locks.
+3. Create the receipt table:
+   ```sql
+   CREATE TABLE permission_override_strip_receipts (
+     override_table TEXT NOT NULL CHECK (override_table IN ('channel','category','role')),
+     row_id         UUID NOT NULL,
+     prior_allow    BIGINT NOT NULL,   -- roles.permissions for 'role'
+     prior_deny     BIGINT,            -- NULL for 'role'
+     stripped_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     PRIMARY KEY (override_table, row_id)
+   );
+   ```
+   It has no FK, which is the evidence-table pattern. Fill it with every row whose value the strip below will change, before the strip runs.
+4. Strip. The masks are bigint literals pinned by a Go test.
+   - Channel rows:
+     ```sql
+     allow = allow & (494140928 | 4611686018427387904)
+     deny  = deny  & (494140936 | 4611686018427387904)
+     ```
+     Touch only rows that change: `WHERE allow <> … OR deny <> …`.
+   - Category rows: `allow = allow & 494140928`, `deny = deny & 494140936`.
+   - Roles: `permissions = permissions & ~1073741824` (clears bit 30, A1).
+   - `RAISE NOTICE` the count of changed rows for each table.
+5. Constraints:
+   ```sql
+   ALTER TABLE channel_permission_overrides
+     ADD CONSTRAINT channel_permission_overrides_allow_catalog
+       CHECK ((allow & ~(1567882760::bigint | 4611686018427387904::bigint)) = 0),
+     ADD CONSTRAINT channel_permission_overrides_deny_catalog
+       CHECK ((deny  & ~(1567882760::bigint | 4611686018427387904::bigint)) = 0);
+   ALTER TABLE channel_permission_overrides
+     ADD CONSTRAINT channel_permission_overrides_allow_no_admin
+       CHECK ((allow & 4611686018427387904::bigint) = 0) NOT VALID,
+     ADD CONSTRAINT channel_permission_overrides_deny_no_admin
+       CHECK ((deny  & 4611686018427387904::bigint) = 0) NOT VALID;
+   ALTER TABLE category_permission_overrides
+     ADD CONSTRAINT category_permission_overrides_allow_catalog
+       CHECK ((allow & ~1567882760::bigint) = 0),
+     ADD CONSTRAINT category_permission_overrides_deny_catalog
+       CHECK ((deny  & ~1567882760::bigint) = 0);
+   ```
+   The 000144 `>= 0` constraints stay.
+
+Down:
+
+1. Take the same `lock_timeout` and the same lock, in the same order.
+2. Drop the six constraints.
+3. Restore the stripped bits from the receipts by `id`: `x = x | (prior & ~keep_mask)`. Rows deleted since the up migration are skipped.
+4. Drop the receipt table.
+
+The file must state what it cannot restore. Bit-62 bits that the Go cleanup removed are kept only in audit rows. After PR 3 drops the receipts, a down past PR 1 restores no stripped bits.
+
+NOT VALID hazard, for the migration register: PostgreSQL checks a NOT VALID CHECK on every new row version, including an UPDATE of another column. Today every writer overwrites allow and deny or deletes the row:
+- `internal/rbac/handlers.go:2429-2430`, `:2812`.
+- `internal/voice/temp_grants.go:181-188`.
+- The sync copies at `internal/rbac/handlers.go:3541-3561` and `:3719-3744`.
+
+A future writer that only touches metadata on a surviving bit-62 row would fail.
+
+#### Validator and 400
+
+- A new `internal/rbac/override_catalog.go` holds `invalidOverrideBits(allow, deny int64, accepted Permission) int64`. It returns `(allow|deny) &^ accepted`.
+- `accepted` is `C₀` in PR 1 and `C` in PR 2.
+- Call it right after `ShouldBindJSON` in `loadAuthorizedChannelOverride` (`internal/rbac/handlers.go`, before `loadChannelOverrideServer`) and in the category upsert loader. This is before any database read.
+- Body:
+  ```json
+  {"error":"Override contains permissions that cannot be set on a channel","invalid_override_bits":true,"invalid_bits":"<decimal>"}
+  ```
+- Bits 31-61 and bit 62 are invalid. The existing `gte=0` binding and the sign probe stay (`backend.md` § #3406).
+
+#### System-actor revocation
+
+- Add an internal `revokeDeniedChannelKeyCandidatesTx(…, actor revocationActor)`, where `revocationActor` is `{id string; system bool}`.
+- Add an exported `FencePostStateLossAsSystemTx` beside `FencePostStateLossTx` (`internal/rbac/authority_tx.go:682`).
+- Canonicalize the actor only when it is not the system. `canonicalPermissionIDs` does not change.
+- The system actor writes `revoked_by` NULL (D-P11).
+
+#### Cleanup runner
+
+- **File:** `internal/rbac/admin_override_cleanup.go`, `StartAdministratorOverrideCleanup(ctx, h *Handler, interval time.Duration)`.
+- **Start:** after the RBAC handler is fully wired, that is, after `requirePresenceRecheckWired`.
+- **Shutdown:** cancel and await it before the presence executor's `Close` and before `hub.Shutdown`. Its post-commit effects deliver through both (`backend.md` § #2446 shutdown ordering). The wiring site is an unknown (U1).
+- **Single flight:** a session-level `pg_try_advisory_lock` on a dedicated `db.Conn`. The key domain string is `"rbac_admin_override_cleanup\x00"`, disjoint from `ServerVisibilityCaptureAdvisoryKey`. Correctness does not depend on this lock, because each transaction re-reads its rows under the visibility lock.
+- **Schedule:** first pass 30 s after boot, then every 10 minutes. Stop for the process lifetime after the first pass that finds zero rows, and log `admin_override_cleanup_complete` once. The NOT VALID CHECK means no new bit-62 row can appear.
+- **Discovery** (pool, no lock):
+  ```sql
+  SELECT DISTINCT c.server_id, o.channel_id FROM channel_permission_overrides o
+  JOIN channels c ON c.id = o.channel_id
+  WHERE ((o.allow | o.deny) & 4611686018427387904) <> 0
+  ORDER BY 1, 2 LIMIT 100
+  ```
+- **Per channel:** call `withAuthorityCapture(ctx, serverID, voiceSubset([ch]), nil, write)`. Pass no principals, no `GuardFamilyTx` and no MFA gate. `write` does the following:
+  1. `lockChannelOverrideAuthority` (`internal/rbac/handlers.go:2612`).
+  2. `SELECT … FOR UPDATE` every row on the channel that carries bit 62. Exclude `target_type='user' AND is_temporary AND temporary_reason='move_granted'`. If none remain, return `errNothingToClean`, which rolls back with no rotation.
+  3. Call `FencePostStateLossAsSystemTx(ctx, tx, serverID, [ch], update)`. Here `update` runs:
+     ```sql
+     UPDATE … SET allow = allow & ~4611686018427387904, deny = deny & ~4611686018427387904
+     WHERE id = ANY($locked)
+     ```
+     It strips allow and deny together, per channel (D-P1).
+  4. Write one audit row per changed override with `logAudit(ctx, serverID, nil, "channel_override_administrator_revoked", "channel", &ch, {override_id, target_type, target_id, allow_before, deny_before, allow, deny, channel_deleted})`. Every bitfield is typed `Permission`.
+- **After commit:** `CompleteChannelAuthorityMutationWithRotations` (`internal/rbac/authority_tx.go:906`), as `DeleteChannelOverride` does. On an ambiguous commit, run `completeAmbiguousCategoryOverrideCommit` (`internal/rbac/handlers.go:272`) for `[ch]`.
+- **Channel deletion (D-P10):** a channel deleted by the rotator is audited with `channel_deleted: true`. It is delivered through the normal `DeletedChannelIDs` completion.
+- **`failure_class` literals:** `admin_override_cleanup_discovery`, `admin_override_cleanup_capture`, `admin_override_cleanup_write`, `admin_override_cleanup_commit_ambiguous`, `admin_override_cleanup_audit`. A failed channel is logged and the pass continues. Nothing is fatal.
+- **Bound:** the capture holds one channel, so it never reaches `presenceCaptureMaxChannels`.
+
+#### PR 1 API contract
+- New 400 on `PUT /channels/{id}/overrides` and `PUT /categories/{id}/overrides`.
+- No new routes. The GET responses do not change in PR 1.
+
+### 7.2 PR 2: channel-scoped delegation
+
+#### Validator
+`accepted` becomes `C`, so bit 30 is accepted.
+
+#### Resolver simulation
+- Add `Resolver.ChannelPermissionsWithCandidate(ctx, q rowQuerier, serverID, actorID, channelID string, candidate *candidateOverride) (beforeRaw, afterRaw, afterMasked Permission, err error)`.
+- It reads base permissions plus the override rows on this channel that apply to the actor (the `internal/rbac/resolver.go:616-630` query). It applies `applyChannelOverrides` with and without the candidate. A delete is a nil `next` for that row.
+- On the pool it runs on `h.db`. In the transaction it runs on `tx`, against the locked state, before the DML.
+- `afterMasked` applies the mask once at the exit.
+
+#### Delegated predicate
+`delegatedOverrideDecision(actorMasked, actorRawBefore, actorRawAfter, prior, next, target)` in the new file `internal/rbac/override_delegation.go`. Every refusal returns the byte-identical 403 `{"error": errMsgInsufficientPermissions}`.
+
+| Rule | Check |
+|---|---|
+| R1 | `changed := (prior.allow ^ next.allow) | (prior.deny ^ next.deny)` |
+| R2 | `changed & (bit3|bit30) == 0` |
+| R3 | `(prior.allow|prior.deny) & (bit3|bit30) == 0`. A row carrying either bit is server-manager territory. |
+| R4 | `changed &^ actorMasked == 0`. The actor holds every bit that changes, in allow or deny, deletes included. |
+| R5 | No self-gain: `actorRawAfter &^ actorRawBefore == 0` (D-M7, D-P16). This blocks the #2724 self-unmute and an `@all` deny removal that frees the actor. |
+| R6 | User target: refuse when the target is the actor. Require `CheckHierarchyTx(actor, target)`: the actor outranks the target. |
+| R7 | Role target: the role's position is strictly below the actor's highest role position. `@all` passes. |
+
+#### Who takes the delegated path
+An actor without server-scope bit 3 (`ResolveServerPermissionsTx`; the owner and Administrator bypasses read raw values inside it) who holds bit 30 in `ResolveChannelPermissionsTx` for that channel. An actor with server-scope bit 3 takes the unchanged server-manager path (A6).
+
+#### Upsert order
+
+Pool, before `chargeRoleGate` (`internal/rbac/handlers.go:2390`), `PrepareCapture` and `BeginTx`:
+1. Shape and the 400.
+2. The channel's server.
+3. Cached `HasPermission(server, actor, "", bit3)`. If true, take the existing path.
+4. Otherwise cached `GetEffectivePermissions(server, actor, ch)`. Without bit 30, return RS5 if it applies (see below), else 403.
+5. If the channel is synced, 409.
+6. Read the prior row without a lock.
+7. Run R1-R7.
+
+Transaction (inside `withAuthorityCapture`, with the principals as today):
+1. `GuardFamilyTx`, then `lockRoleGateTx` (unchanged, `internal/rbac/override_gates.go:136-142`).
+2. `ResolveServerPermissionsTx`. With bit 3, the existing escalation check runs unchanged.
+3. Otherwise, lock the channel `FOR UPDATE` and return `sync_permissions`. Resolve channel permissions. Without bit 30, refuse (RS5 if it applies).
+4. If synced, 409.
+5. `isSupersededTemporaryChannelGrant`, then the prior row `FOR UPDATE`.
+6. Run R1-R7 on the locked state.
+7. `requireOverrideGate`, then `FencePostStateLossTx`, unchanged.
+
+**RS5:** on a denial, return `mfa_enrollment_required` when `EnrollmentDenial(q, server, "", actor, bit3)` or `EnrollmentDenial(q, server, ch, actor, bit30)` is non-nil. On the pool `q` is the pool; in the transaction it is `tx`.
+
+#### Delete
+- Use the same predicate with `next = (0, 0)`.
+- Order: authorize (403), then `rejectTemporaryChannelOverrideDelete` (`internal/rbac/handlers.go:3317`, extended to read allow and deny under its existing `FOR UPDATE`) for 409, then 404 when the row is missing.
+- On the pool, a missing row falls through to the transaction.
+
+#### List
+`ListChannelOverrides` (`internal/rbac/handlers.go:2313`) authorizes on server-scope bit 3 **or** channel-scope bit 30. Category routes stay server-scope (`:3030`, `:3099`, `:3174`).
+
+#### UpdateChannel and DeleteChannel (bit 3 at channel scope)
+
+`serverScoped` is evaluated on the **locked** row:
+```
+serverScoped = locked.type != req.Type
+            || (req.GroupID != nil && !sameOptionalGroupID(locked.GroupID, req.GroupID))
+```
+This covers text↔bulletin and voice↔text. A request that resends the current `group_id` is not server-scoped.
+
+`authorizeChannelUpdateTx(locked, req)`:
+- Server-scoped change: requires server-scope bit 3 **and** channel-scope bit 3, so a channel deny blocks.
+- Any other change: requires channel-scope bit 3.
+- RS5: `manageChannelsDenial(ctx, tx, serverID, ch, userID)`.
+
+The lock statement must read `type, group_id` before the permission check. Today it reads only `type = 'voice'` (`internal/channels/handlers.go:1456`), and the check comes first (`:1448-1454`). Replace `requireManageChannelsTx` in `prepareSyncedChannelMoveTx` (`:1626`). The pool check `admitUpdateChannel` (`:1296`) applies the same predicate to an unlocked read.
+
+Delete: `DELETE FROM channels` cascades to linked text channels (`migrations/000023`, `ON DELETE CASCADE`). The actor needs channel-scope bit 3 on the channel **and** on every linked text channel:
+- Lock the voice row, then the children by id, `FOR UPDATE`.
+- The pool check (`internal/channels/handlers.go:1771`) and `authorizeDeleteChannelTx` (`:1928-1943`) become channel-scoped, with RS5 at channel scope.
+
+Create, reorder, category moves, the sync toggle and every category route stay server-scoped.
+
+#### Move, Disconnect, Revoke Temporary Access (D-M6)
+
+`voiceModPreamble` gets `skipServerScopePerm bool`. A zero `perm` is not used, because `filterAuthorizedSessionSpecsTx` refuses a zero permission (`internal/voice/mod_authority.go:256-294`).
+
+- **ServerMove** (`internal/voice/handlers.go:1584`):
+  - The pool checks membership only.
+  - Then `preflightMoveDestination` runs after `parseMoveRequest` (`:1592`) and before `BeginTx` (`:1597`) and `lockServerMoveTx` (`:1608`). It uses cached `GetEffectivePermissions` on the destination and requires View Voice and Join, plus Move unless the move is a self-move. It refuses only.
+  - In the transaction, `revalidateMoveActorTx` (`internal/voice/mod_authority.go:211-223`) and `revalidateVoiceMoveAuthorityTx` (`:233-254`) check membership only. The destination and source stages are unchanged. The destination check still runs before `findVoiceChannelsTx` (`internal/voice/handlers.go:1717` before `:1722`).
+- **ServerDisconnect** (`internal/voice/handlers.go:1410`):
+  - The pool checks membership and hierarchy, then runs the new over-approximation `mayHoldMoveSomewhere` (A5). It passes for the owner; for raw base bit 62; for base role bits that carry Move; or when an override on a channel of this server allows Move to the actor or to one of their server-qualified roles. Otherwise it returns 403 before `BeginTx`.
+  - In the transaction, membership and hierarchy only. `filterAuthorizedSessionSpecsTx` stays authoritative.
+- **RevokeTempAccess** (`internal/voice/handlers.go:1488`): membership and hierarchy only. `preflightRevokeChannelScope` and `requireActorVoiceChannelPermTx(Move)` stay.
+
+#### PR 2 API contract
+- `GET /channels/{id}/overrides` and `GET /categories/{id}/overrides` add:
+  ```json
+  "overridable_permissions": "1567882760",
+  "capabilities": {"channel_scoped_management": true}
+  ```
+- New 409:
+  ```json
+  {"error":"Channel permissions are synced with its category","permissions_synced":true}
+  ```
+  It applies to delegated upserts and deletes on a synced channel.
+- 403 bodies do not change. Their descriptions now name "Manage Channels at server scope, or Manage Permissions on this channel".
+- PATCH and DELETE `/channels/{id}` document channel-scope Manage Channel. Move, Disconnect and Revoke Temporary Access document channel-scope Move.
+
+### 7.3 PR 3: validation companion
+
+1. Migration `0002MM_validate_channel_override_no_admin.{up,down}.sql`:
+   ```sql
+   DO $$ BEGIN
+     IF NOT EXISTS (SELECT 1 FROM channel_permission_overrides
+                    WHERE ((allow | deny) & 4611686018427387904) <> 0) THEN
+       ALTER TABLE channel_permission_overrides VALIDATE CONSTRAINT channel_permission_overrides_allow_no_admin;
+       ALTER TABLE channel_permission_overrides VALIDATE CONSTRAINT channel_permission_overrides_deny_no_admin;
+     ELSE
+       RAISE NOTICE 'channel_permission_overrides has bit-62 rows; constraints stay NOT VALID until the cleanup finishes (see runbook)';
+     END IF;
+   END $$;
+   DROP TABLE permission_override_strip_receipts;
+   ```
+   - `VALIDATE` takes `SHARE UPDATE EXCLUSIVE` only.
+   - Down: drop and re-add the two constraints as NOT VALID, which restores `convalidated` parity, and re-create the receipt table empty.
+2. Remove the request-side conferral arms: the request branch of `overrideAllowFires` and `categoryCopyFires` (`internal/rbac/override_gates.go:193-218`). The gate's statement trace stays the same. **RS4 (`internal/rbac/role_gates.go:214-265`) stays unchanged.**
+
+## 8. Rollout and operator experience
+
+| Moment | What happens | What the operator sees |
+|---|---|---|
+| PR 1 boot | The migration takes ACCESS EXCLUSIVE on three tables for a short time. The old binary's reads queue behind it. If the lock times out (3 s), the boot fails and leaves a dirty version. | Run `migrate -command=force -force-version=<N-1>`, then boot again. This is the 000144 recovery shape (`domains/migrations.md` § 000144). |
+| PR 1 running | About 30 s after boot the cleanup starts. Each cleaned channel logs a rotation. | `admin_override_cleanup_complete`, once. |
+| Blue-green overlap (PR 1) | The old binary has no validator. Its non-catalog or bit-62 writes hit 23514 and return 500, which fails closed. | Admins who toggle a removed row through an old replica see an error. |
+| Current Stable Desktop | Toggling a removed row returns a 400. The editor shows its generic write error and stays open. | Accepted break (D-P6). Desktop#326 shows the catalog. |
+| PR 2 overlap | A PR 1 binary returns 400 for bit 30 and 403 to delegated actors. Both fail closed. | Desktop gates on `capabilities.channel_scoped_management`. |
+| PR 3 boot | VALIDATE runs when the table is clean. Otherwise a NOTICE appears and the constraints stay NOT VALID. | Runbook step: after `admin_override_cleanup_complete`, run the two `VALIDATE CONSTRAINT` statements by hand. This is optional, because new writes are already refused. |
+| Version-skipping install | The PR 1 and PR 3 migrations run in one boot, before any cleanup. An install with no bit-62 rows validates at once. Others get the NOTICE. | Same runbook step. NOT VALID is an accepted end state (A4). |
+| Rollback past PR 1 | golang-migrate refuses a database version that the image does not embed. | Run the PR 1 down first. After PR 3, the down restores no stripped bits. |
+
+Release rule: PR 1 and PR 2 ship in the same release. Between them, bit 30 is a named bit that nothing enforces.
+
+## 9. Security considerations
+
+### OWASP A01 (Broken Access Control)
+- Delegation below server scope is bounded by R1-R7. Each rule has a test written as the attack it blocks (section 11).
+- No delegated actor can touch bit 3 or bit 30 (R2, R3), and none can gain for themselves (R5).
+- Bit-3 denies on a channel can only come from server managers. Any server manager can lift one through the override path (A6). The issue's "accepted lockout" is therefore recoverable without the owner.
+- The transition cannot widen access: bit-62 denies survive until their allows are cleaned (D-P1), and pre-existing bit 30 is cleared before it gains meaning (A1).
+- Authorize before reveal: delegated refusals never reach `PrepareCapture`, so a refusal cannot disclose voice occupancy (`backend.md` § #2721 pre-check).
+
+### E2EE
+- Every new channel-scoped write path uses `withAuthorityCapture` unchanged.
+- The cleanup records revocations in the same transaction as the write (I3), with a system actor (D-P11, D-P12).
+- The rotator's fail-closed channel deletion is accepted and audited (D-P10).
+- The SQL audience does not change during cleanup (I8), so the main effect is on Go-resolved paths. The completion must invalidate caches, recheck voice and revalidate subscribers (U2).
+
+### MFA
+- Bits 3 and 30 are dangerous (`0x4200419B`).
+- RS5 is returned at channel scope for both.
+- The no-self-gain check reads raw values (D-P16).
+- RS4 keeps counting dangerous override allows, which now include bits 3, 14 and 30 (A2).
+
+### Accepted consequence
+Stripping Mute/Deafen (bits 18 and 19) denies removes the per-channel narrowing on the session-command path (`internal/voice/handlers.go:1387,1394`, `internal/voice/mod_authority.go:256-294`). The server-mute routes already bypass that narrowing, as the issue found. The test `TestMuteChannelDenyNoLongerNarrowsSessionCommand` records this.
+
+### Protected paths
+Changes under `internal/rbac/`, `internal/keyrotation/` and `internal/mfaenforce/` trip the protected-path hooks (`.claude/repo-config.json:12-13`).
+
+## 10. Docs to update (docs ship with the code that changes them)
+
+| Slice | File | Change |
+|---|---|---|
+| PR 1 | `.claude/rules/domains/backend.md` § MFA-enforcement permission mask | New literals `0x4200419B` and `0x7FFFFFFF`, and bit 30. |
+| PR 1 | `.claude/rules/domains/backend.md` § permission bitfields pinned non-negative | The catalog, the 400 contract, and the I8 Go/SQL note. |
+| PR 1 | `.claude/rules/domains/backend.md` | New bullet: the Administrator-override cleanup runner, the system actor, the channel-deletion rule, the `failure_class` vocabulary, the shutdown order, and the Mute/Deafen consequence. |
+| PR 1 | `.claude/rules/domains/migrations.md` | Register entry for `0002NN`: lock order, masks, receipts, VALID/NOT VALID, the metadata-UPDATE hazard, down limits, dirty-boot recovery. |
+| PR 1 | `docs/api/openapi.yaml` (around `:2565`, `:3477`) | `InvalidOverrideBitsError` on both PUTs, and the catalog text in `UpsertOverrideRequest`. |
+| PR 1 | Self-hosted upgrade runbook (path U9) | Lock-timeout recovery and what the cleanup logs. |
+| PR 2 | `.claude/rules/domains/backend.md` RBAC/SBAC section | Bit 3 at channel scope, bit 30 with R1-R7, the synced 409, asymmetry A6, and Move/Disconnect/Revoke Temporary Access at channel scope. |
+| PR 2 | `docs/api/openapi.yaml` (around `:2590`, `:3497-3507`, `:3574`) | GET fields, the 403 wording, the 409, PATCH/DELETE `/channels/{id}`, and the three voice-moderation routes. |
+| PR 2 | `docs/api/README.md:129-130` | Auth notes only. Route counts do not change. |
+| PR 2 | `docs/adr/0023-temporary-sbac-and-move-hierarchy-exception.md` | An amendment that supersedes the "narrow-only gate" decision (`:69`) and revises the ordering (`:71`): Move is decided per channel, and the pool step becomes a destination pre-check after the body parse. |
+| PR 3 | `.claude/rules/domains/migrations.md` | Register entry for `0002MM`: the conditional VALIDATE, the receipt drop and the NOT VALID end state. |
+| PR 3 | `.claude/rules/domains/backend.md` | Conferral arms removed, RS4 kept. |
+| PR 3 | Self-hosted upgrade runbook | The manual VALIDATE step. |
+
+Do not change any line that holds `[internal]`:
+- `docs/api/openapi.yaml` has 7 such lines.
+- `docs/api/server-capabilities.md` has 1.
+- `services/control-plane/migrations/README.md` has 5.
+- `internal/channels/handlers.go` has 3.
+- `internal/rbac/handlers.go` has 1.
+
+Run the check in `.claude/rules/internal-placeholders.md` before each push.
+
+## 11. Acceptance criteria
+
+Every slice must meet the quality gate: **0 new blocker or critical issues, 0 new high-confidence security hotspots, and at least 80 % coverage on new code.** All integration tests run on real Postgres and Redis with `-race` (`.claude/rules/domains/tests.md`).
+
+### PR 1
+- [ ] The pin test fails when a new `Perm*` is added without a catalog decision (`TestChannelOverridablePermissions_PinsCatalog`, `TestMaskLiterals_Concrete7FFFFFFF_Dangerous4200419B`).
+- [ ] Both upserts return 400 for each non-catalog bit (bit 62, bits 31-61 and, in PR 1, bit 30), in allow or in deny. A catalog-only control row succeeds. The 400 happens with zero database statements.
+- [ ] On real Postgres, the migration clears the inert bits and bit-3 allows, keeps bit-3 denies, keeps channel bit-62 allows **and** denies, fully strips the category table, clears bit 30 from overrides and roles, leaves a control row untouched, and restores everything on down with `pg_constraint` parity.
+- [ ] The CHECK literals equal the Go constants.
+- [ ] A write shaped like the old binary's fails closed with 23514.
+- [ ] Cleanup: a member who loses VIEW loses it with a key revocation in the same transaction, NULL `revoked_by` and an audit row.
+- [ ] Role allow 62 with user deny 62 never yields a superuser at any point.
+- [ ] A second pass does no rotation.
+- [ ] An ambiguous commit fails closed.
+- [ ] Move-grant rows are skipped.
+- [ ] A channel deleted by the rotator is audited.
+- [ ] The Go and SQL engines agree on every catalog-only row (property test).
+- [ ] Deleting a channel and writing an override still revoke E2EE keys (regression).
+- [ ] The PR 1 docs from section 10 are updated.
+
+### PR 2
+- [ ] A channel allow of bit 3 lets a member rename or delete only that channel. The server-scope routes still refuse them.
+- [ ] A channel deny of bit 3 blocks a server-scope manager.
+- [ ] The owner and Administrator bypasses do not change.
+- [ ] A type change or category move needs server scope.
+- [ ] Deleting a voice channel needs bit 3 on its linked text channel too.
+- [ ] Bit 30 has one test per rule, each written as the attack it blocks:
+  - granting beyond one's own channel permissions;
+  - granting or denying bit 3 or 30;
+  - editing a row that carries bit 3 or 30;
+  - targeting oneself;
+  - self-gain through one's own role (#2724);
+  - self-gain through `@all`;
+  - a higher user;
+  - a higher role;
+  - another channel;
+  - a synced channel (409);
+  - delete under the same rules;
+  - a refusal that never calls `PrepareCapture`, with a byte-identical body.
+- [ ] Editing `@all` without self-gain is allowed.
+- [ ] On MFA-enforcing servers, `mfa_enrollment_required` is returned at channel scope for bits 3 and 30.
+- [ ] Move: a channel allow works without server-scope Move, a channel deny still blocks, and an actor with no Move anywhere is refused before `BeginTx`. Disconnect and Revoke Temporary Access work with channel-scope Move.
+- [ ] The list GETs return `overridable_permissions` as a decimal string and the capability flag.
+- [ ] The server-manager override path does not change.
+- [ ] The PR 2 docs from section 10 are updated, including the ADR-0023 amendment.
+
+### PR 3
+- [ ] VALIDATE runs on a clean table.
+- [ ] A table with bit-62 rows gets a NOTICE and a clean boot.
+- [ ] Down restores NOT VALID parity.
+- [ ] The receipt table is dropped, and down re-creates it empty.
+- [ ] The conferral arms are removed with an unchanged gate statement trace.
+- [ ] RS4 still refuses bits 3 and 30 carried on overrides.
+- [ ] The PR 3 docs from section 10 are updated.
+
+## 12. Unknowns to resolve in Phase 3
+
+| ID | Question | Where to check |
+|---|---|---|
+| U1 | Where background workers start, and how shutdown awaits them. Grep found no non-test caller of `StartTempGrantSweepWorker`, `StartPendingCleanupWorker` or `StartTokenTheftRecoveryWorker`. | `internal/api/router.go` (`NewRouter` closer), the `cmd/` boot path, `TestShutdownControlPlaneWaitsForHTTPDrain` |
+| U2 | Whether `CompleteChannelAuthorityMutationWithRotations` and `invalidateSyncedChannelCaches` recheck voice and revalidate WebSocket subscribers for the cleanup's channel. | `internal/rbac/authority_tx.go:906`, `internal/rbac/handlers.go:3755` |
+| U3 | Whether `h.audit.Log` accepts a nil actor without dereferencing it. The column is nullable. | `internal/rbac/handlers.go:520`, the audit writer's `Log` |
+| U4 | The exact signature of `FencePostStateLossTx` and how the system variant threads the actor to `insertKeyRevocationTx`. | `internal/rbac/authority_tx.go:682`, `internal/keyrotation/rotator.go:215,288` |
+| U5 | Whether deleting a channel cascades `channel_keys` and records a revocation (regression AC). | `migrations/*channel_keys*`, `internal/channels/handlers.go:1739` |
+| U6 | Whether any stored `roles.permissions` or override row already holds bit 30. | Seed the migration test. Read the `RAISE NOTICE` counts on a staging copy. |
+| U7 | Whether Desktop branches on the revocation `reason` string, and whether it hides the editor from a delegated actor. | Desktop repo, for Desktop#326 |
+| U8 | Exact line placement of the validator in both loaders, and the `UpsertOverrideRequest` binding. | `internal/rbac/handlers.go` `loadAuthorizedChannelOverride`, the category loader, `UpsertOverrideRequest` |
+| U9 | Where the self-hosted upgrade runbook lives. | `docs/` tree (for example `docs/runbooks/` or a self-hosting guide) |
+| U10 | The migration numbers `0002NN` and `0002MM` at implementation time. | `migrations/` on `origin/main`, open PRs including #86 |
+| U11 | Whether the ADR convention amends ADR-0023 in place or adds a superseding ADR. | `docs/adr/` index or README |
+
+## 13. Maintainer questions
+
+None remain. The two questions the system-engineer raised are decided in A3 (channel deletion: accepted and audited) and A7 (role-position rule: kept).
