@@ -2936,6 +2936,18 @@ func (h *Handler) respondCategoryOverrideWriteError(
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 	case errors.Is(err, errForeignRoleTarget):
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgForeignRoleTarget})
+	default:
+		if respondCategoryOverrideConflict(c, err) {
+			return
+		}
+		h.failCategoryOverrideMutation(c, err, serverID, channelIDs, "Failed to upsert category override", errMsgFailedSaveOverride)
+	}
+}
+
+// respondCategoryOverrideConflict writes the 409 shared by category override
+// upsert and delete, and reports whether err was one of those conflicts.
+func respondCategoryOverrideConflict(c *gin.Context, err error) bool {
+	switch {
 	case errors.Is(err, errTemporaryChannelOverrideManaged):
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgTemporaryOverrideManaged})
 	case errors.Is(err, errCategorySyncSetChanged):
@@ -2943,12 +2955,19 @@ func (h *Handler) respondCategoryOverrideWriteError(
 	case errors.Is(err, ErrChannelAuthorityChannelLimit):
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgChannelKeyCleanupLimit})
 	default:
-		if errors.Is(err, errAmbiguousAuthorityCommit) {
-			h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, channelIDs)
-		}
-		h.log.Error("Failed to upsert category override", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSaveOverride})
+		return false
 	}
+	return true
+}
+
+// failCategoryOverrideMutation is the fallthrough for category override upsert
+// and delete: recover an ambiguous commit fail-closed, log, and answer 500.
+func (h *Handler) failCategoryOverrideMutation(c *gin.Context, err error, serverID string, channelIDs []string, logMsg, body string) {
+	if errors.Is(err, errAmbiguousAuthorityCommit) {
+		h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, channelIDs)
+	}
+	h.log.Error(logMsg, "error", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": body})
 }
 
 func (h *Handler) revalidateChannelSubscribers(serverID, channelID string) {
@@ -3268,18 +3287,11 @@ func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, 
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
 	case errors.Is(err, sql.ErrNoRows):
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgOverrideNotFound})
-	case errors.Is(err, errTemporaryChannelOverrideManaged):
-		c.JSON(http.StatusConflict, gin.H{"error": errMsgTemporaryOverrideManaged})
-	case errors.Is(err, errCategorySyncSetChanged):
-		c.JSON(http.StatusConflict, gin.H{"error": errMsgCategorySyncRetry})
-	case errors.Is(err, ErrChannelAuthorityChannelLimit):
-		c.JSON(http.StatusConflict, gin.H{"error": errMsgChannelKeyCleanupLimit})
 	default:
-		if errors.Is(err, errAmbiguousAuthorityCommit) {
-			h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, channelIDs)
+		if respondCategoryOverrideConflict(c, err) {
+			return
 		}
-		h.log.Error("Failed to delete category override", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteOverride})
+		h.failCategoryOverrideMutation(c, err, serverID, channelIDs, "Failed to delete category override", errMsgFailedDeleteOverride)
 	}
 }
 
