@@ -242,9 +242,9 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
 - **Tests:** added by Task 1.20.
 - **Evidence:** build passes. A `curl` with `allow:"65536"` (Join) on a text channel returns the 400 with `invalid_bits:"65536"`. The same request on a voice channel succeeds.
 
-### Task 1.17: Amend 000208 to strip per type
+### Task 1.17: Amend 000209 to strip per type
 - **Goal:** per-type channel strip, receipts and down restore (spec §7.1). Keep the union CHECKs. No trigger. Do not lock `channels`.
-- **Files:** `services/control-plane/migrations/000208_channel_override_catalog.up.sql` and `.down.sql`. They are unmerged, so they are edited in place.
+- **Files:** `services/control-plane/migrations/000209_channel_override_catalog.up.sql` and `.down.sql`. They are unmerged, so they are edited in place.
 - **Owner:** database-migration
 - **Depends on:** 1.5, 1.16 (literals)
 - **Work:**

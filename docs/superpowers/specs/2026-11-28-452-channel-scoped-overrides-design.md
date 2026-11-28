@@ -177,9 +177,9 @@ Up:
       WHERE c.id = o.channel_id AND (<same predicate>);
      ```
      - Touch only rows that change. The `channel` receipt rows record the prior values exactly as before.
-     - `channels` is read without a table lock. 000208 must not add `channels` to its `LOCK TABLE`: an app transaction can hold a `channels` row lock while it waits on the override tables, which would deadlock until the 3 s timeout.
+     - `channels` is read without a table lock. 000209 must not add `channels` to its `LOCK TABLE`: an app transaction can hold a `channels` row lock while it waits on the override tables, which would deadlock until the 3 s timeout.
      - A concurrent voice-to-text change committed by an old binary can leave voice-only bits on a now-text row. Those bits are inert (I9), and the cleanup or the next write masks them.
-     - 000208 is still unmerged on `feature/452-channel-scoped-overrides`, so it is amended in place. Once it merges it is immutable.
+     - 000209 (renumbered from 000208, which main took for `000208_bound_message_id_reservation_growth`) is still unmerged on `feature/channel-scoped-overrides-catalog`, so it is amended in place. Once it merges it is immutable.
    - Category rows: `allow = allow & 494927360`, `deny = deny & 494927368`.
    - Roles: `permissions = permissions & ~1073741824` (clears bit 30, A1).
    - `RAISE NOTICE` the count of changed rows for each table.
