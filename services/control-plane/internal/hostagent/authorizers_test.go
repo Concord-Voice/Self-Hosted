@@ -281,6 +281,26 @@ func TestAuthorizerStoreCreateImportRevoke(t *testing.T) {
 	require.Zero(t, removed)
 }
 
+func TestNormalizeAuthorizerLabel(t *testing.T) {
+	boundary := strings.Repeat("a", maxAuthorizerLabel)
+	cases := []struct {
+		name, input, want string
+	}{
+		{"ordinary label", "Desktop key é", "Desktop key é"},
+		{"control characters", "desk\x1b\u202ekey", "desk??key"},
+		{"exact byte limit", boundary, boundary},
+		{"ascii overflow", boundary + "x", boundary},
+		{"utf8 overflow", boundary[:len(boundary)-1] + "é", boundary[:len(boundary)-1]},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			normalized := NormalizeAuthorizerLabel(tc.input)
+			require.Equal(t, tc.want, normalized)
+			require.True(t, validAuthorizerLabel(normalized))
+		})
+	}
+}
+
 func TestAuthorizerStoreImportBatchRejectsAllOnMalformedEntry(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "authorizers.json")
