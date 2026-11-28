@@ -6,16 +6,25 @@
 -- C = 0x5D7FFE08 = 1568669192 (bits 3, 9-22, 24, 26-28, 30). PR 1 accepts
 -- C0 = C &^ bit30 = 0x1D7FFE08 = 494927368; bit 30 (manage_channel_permissions)
 -- opens in PR 2. Every other bit is server-scoped and has no meaning on a channel.
+-- C is the union over channel types; a given channel keeps only the bits that
+-- mean something for ITS type (voice-only bits do not survive on a text channel).
 --
 -- Literals (each pinned by a Go test against the rbac constants):
 --   C                     1568669192
 --   C0                    494927368
 --   allow keep-mask       494927360   (C0 &^ bit3: an allow of bit 3 is inert)
+--   text allow/deny keep  222362624 / 222362632  (the C0 bits meaningful on a text channel)
 --   bit 62 (admin)        4611686018427387904
 --   bit 30                1073741824
 --
 -- WHAT THE STRIP DOES.
---   channel rows   allow &= (494927360 | bit62), deny &= (494927368 | bit62).
+--   channel rows   per channel type, read from channels.type through a join:
+--                    voice           allow &= (494927360 | bit62), deny &= (494927368 | bit62)
+--                    any other type  allow &= (222362624 | bit62), deny &= (222362632 | bit62)
+--                  "Any other type" is text, bulletin, an unknown type, or NULL:
+--                  `c.type = 'voice'` is NULL for a NULL type, so the CASE takes
+--                  the text masks. That is the intended fail-closed path.
+--                  channels is read through the join only and is NOT locked.
 --                  Bit 62 is KEPT in both columns here: removing a bit-62 allow
 --                  and its paired deny must happen together, per channel, through
 --                  the authority-capture path (the Go cleanup runner), or a user
@@ -28,7 +37,7 @@
 -- inert today), the 000144 precedent.
 --
 -- RECEIPTS. permission_override_strip_receipts records the prior value of every
--- row the strip changes, BEFORE the strip runs, so the down migration can put the
+-- row the strip changes (same per-type predicate as the UPDATE), BEFORE the strip runs, so the down migration can put the
 -- stripped bits back. It has no FK (evidence-table pattern): a row may be deleted
 -- while its receipt is outstanding, and the down skips it.
 --
@@ -62,10 +71,11 @@ CREATE TABLE permission_override_strip_receipts (
 
 -- Receipts first, from the same predicate the strips use.
 INSERT INTO permission_override_strip_receipts (override_table, row_id, prior_allow, prior_deny)
-SELECT 'channel', id, allow, deny
-  FROM channel_permission_overrides
- WHERE allow <> (allow & (494927360::bigint | 4611686018427387904::bigint))
-    OR deny  <> (deny  & (494927368::bigint | 4611686018427387904::bigint));
+SELECT 'channel', o.id, o.allow, o.deny
+  FROM channel_permission_overrides o
+  JOIN channels c ON c.id = o.channel_id
+ WHERE o.allow <> (o.allow & (CASE WHEN c.type = 'voice' THEN 494927360::bigint ELSE 222362624::bigint END | 4611686018427387904::bigint))
+    OR o.deny  <> (o.deny  & (CASE WHEN c.type = 'voice' THEN 494927368::bigint ELSE 222362632::bigint END | 4611686018427387904::bigint));
 
 INSERT INTO permission_override_strip_receipts (override_table, row_id, prior_allow, prior_deny)
 SELECT 'category', id, allow, deny
@@ -84,11 +94,13 @@ DECLARE
     category_rows BIGINT;
     role_rows     BIGINT;
 BEGIN
-    UPDATE channel_permission_overrides
-       SET allow = allow & (494927360::bigint | 4611686018427387904::bigint),
-           deny  = deny  & (494927368::bigint | 4611686018427387904::bigint)
-     WHERE allow <> (allow & (494927360::bigint | 4611686018427387904::bigint))
-        OR deny  <> (deny  & (494927368::bigint | 4611686018427387904::bigint));
+    UPDATE channel_permission_overrides o
+       SET allow = o.allow & (CASE WHEN c.type = 'voice' THEN 494927360::bigint ELSE 222362624::bigint END | 4611686018427387904::bigint),
+           deny  = o.deny  & (CASE WHEN c.type = 'voice' THEN 494927368::bigint ELSE 222362632::bigint END | 4611686018427387904::bigint)
+      FROM channels c
+     WHERE c.id = o.channel_id
+       AND (o.allow <> (o.allow & (CASE WHEN c.type = 'voice' THEN 494927360::bigint ELSE 222362624::bigint END | 4611686018427387904::bigint))
+         OR o.deny  <> (o.deny  & (CASE WHEN c.type = 'voice' THEN 494927368::bigint ELSE 222362632::bigint END | 4611686018427387904::bigint)));
     GET DIAGNOSTICS channel_rows = ROW_COUNT;
 
     UPDATE category_permission_overrides
