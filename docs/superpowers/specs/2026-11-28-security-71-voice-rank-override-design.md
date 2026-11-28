@@ -156,8 +156,8 @@ Every Proposed row is kept. Three of them combine into consequences the lead sho
 | `S` | 33-35 | `0xE00000000` | `60129542144` |
 | Parent pairs (`18\|33`, `19\|34`, `20\|35`) | — | `0x200040000`, `0x400080000`, `0x800100000` | `8590196736`, `17180393472`, `34360786944` |
 | `C_text` (text, bulletin), **unchanged** | 3, 10-15, 22, 24, 26, 27, 30 | `0x4D40FC08` | `1296104456` |
-| `C_voice` after widening | #452's `C_voice` plus 33-35 | `0xE5D7FFE08` | `61698211336` |
-| `C = C_text \| C_voice` after widening (category set and CHECK set) | as `C_voice` | `0xE5D7FFE08` | `61698211336` |
+| `C_voice` after widening | #452's `C_voice` (`0x5D7FFA08`; #452 D-M12 dropped bit 10 from voice) plus 33-35 | `0xE5D7FFA08` | `61698210312` |
+| `C = C_text \| C_voice` after widening (category set and CHECK set) | `C_voice` plus bit 10 | `0xE5D7FFE08` | `61698211336` |
 | Channel catalog CHECK literal (`C \| bit 62`) | — | `0x4000000E5D7FFE08` | `4611686080125599240` |
 | Voice-only `V = C_voice &^ C_text` (derived) | 9, 16-21, 28, 33-35 | `0xE103F0200` | `60402106880` |
 | `ConcretePermissions` if #120 has **not** landed bits 31-32 | 0-30, 33-35 | `0xE7FFFFFFF` | `62277025791` |
@@ -342,9 +342,9 @@ The client derives a draft's effect exactly: for a member target, `with_draft = 
 {
   "target_type": "user",
   "target_id": "5f0e…",
-  "overridable_permissions": "61698211336",
-  "without_override": "34837888512",
-  "with_override": "43427823104",
+  "overridable_permissions": "61698210312",
+  "without_override": "34837887488",
+  "with_override": "43427822080",
   "overrides_ignored": false
 }
 ```
@@ -497,7 +497,7 @@ Every slice meets the quality gate: **0 new blocker or critical issues, 0 new hi
 - [ ] An unenrolled target on an enforcing server returns the same values as an enrolled one.
 - [ ] Owner and bit-62 targets return `overrides_ignored: true`.
 - [ ] No value carries a bit outside the type's set; a text channel never returns bits 33-35.
-- [ ] For a synced voice child, the channel and category endpoints return equal values for the same target.
+- [ ] For a synced voice child and the same target, the channel endpoint's values equal the category endpoint's values ANDed with `C_voice` (the category set `C` keeps bit 10, which `C_voice` drops).
 - [ ] The client formula `(without | allow) &^ deny` equals `with_override` for every stored row (property test).
 - [ ] The PR 3 docs are updated.
 
