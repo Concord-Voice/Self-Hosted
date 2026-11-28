@@ -10,6 +10,8 @@
 --   * Anything after PR 3 drops the receipt table: a down past that point restores
 --     no stripped bits at all (the restore is skipped when the table is absent).
 --   * Rows deleted since the up migration (their receipts match nothing).
+--   * Bit 30 on any table, deliberately (see the restore below). The 'role'
+--     receipts stay unread and go with the table.
 -- Restore is an OR of the stripped bits only, so a value changed since the up is
 -- never overwritten.
 --
@@ -32,23 +34,21 @@ ALTER TABLE category_permission_overrides
 DO $$
 BEGIN
     IF to_regclass('permission_override_strip_receipts') IS NOT NULL THEN
-        -- x = x | (prior & ~keep_mask); the keep masks are the up migration's.
+        -- x = x | (prior & ~(keep_mask | bit 30)); the keep masks are the up
+        -- migration's. Bit 30 (1073741824) is never restored, here or on roles:
+        -- it was inert before 000208, but a binary that reads it as Manage
+        -- Permissions would turn a restored bit into a real grant.
         UPDATE channel_permission_overrides o
-           SET allow = o.allow | (r.prior_allow & ~(494927360::bigint | 4611686018427387904::bigint)),
-               deny  = o.deny  | (r.prior_deny  & ~(494927368::bigint | 4611686018427387904::bigint))
+           SET allow = o.allow | (r.prior_allow & ~(494927360::bigint | 1073741824::bigint | 4611686018427387904::bigint)),
+               deny  = o.deny  | (r.prior_deny  & ~(494927368::bigint | 1073741824::bigint | 4611686018427387904::bigint))
           FROM permission_override_strip_receipts r
          WHERE r.override_table = 'channel' AND r.row_id = o.id;
 
         UPDATE category_permission_overrides o
-           SET allow = o.allow | (r.prior_allow & ~494927360::bigint),
-               deny  = o.deny  | (r.prior_deny  & ~494927368::bigint)
+           SET allow = o.allow | (r.prior_allow & ~(494927360::bigint | 1073741824::bigint)),
+               deny  = o.deny  | (r.prior_deny  & ~(494927368::bigint | 1073741824::bigint))
           FROM permission_override_strip_receipts r
          WHERE r.override_table = 'category' AND r.row_id = o.id;
-
-        UPDATE roles o
-           SET permissions = o.permissions | (r.prior_allow & 1073741824::bigint)
-          FROM permission_override_strip_receipts r
-         WHERE r.override_table = 'role' AND r.row_id = o.id;
     END IF;
 END $$;
 
