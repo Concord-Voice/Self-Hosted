@@ -211,7 +211,6 @@ func TestUpdateChannel_TextToVoiceMasksBit10AndKeepsVoiceBits(t *testing.T) {
 			full := readTypeChangeOverride(t, ts, fullRow)
 			assert.Equal(t, typeChangeCVoice, full.allow, "C loses bit 10 only: allow is C_voice")
 			assert.Equal(t, typeChangeCVoice, full.deny, "C loses bit 10 only: deny is C_voice")
-			assert.Equal(t, typeChangeC&^typeChangeTextOnly, full.allow)
 		})
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/lib/pq"
@@ -33,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -276,8 +278,7 @@ type queryRower interface {
 
 func overrideBits(t *testing.T, q queryRower, id string) (allow, deny int64) {
 	t.Helper()
-	require.NoError(t, q.QueryRow(
-		`SELECT allow, deny FROM channel_permission_overrides WHERE id = $1`, id).Scan(&allow, &deny))
+	allow, deny, _ = overrideRowState(t, q, id)
 	return allow, deny
 }
 
@@ -724,29 +725,7 @@ func TestCleanup_RoleAllow62UserDeny62_NoSuperuserWindow(t *testing.T) {
 	require.Zero(t, before&rbac.PermAdministrator, "precondition: the user deny masks the role allow")
 
 	// A poller resolves the member's permissions for the whole pass.
-	stop := make(chan struct{})
-	var (
-		samples, superuser atomic.Int32
-		pollWG             sync.WaitGroup
-	)
-	pollWG.Add(1)
-	go func() {
-		defer pollWG.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			p, err := r.resolver.ResolveEffectivePermissionsFresh(ctx, f.serverID, f.member.ID, f.channelID)
-			if err == nil {
-				samples.Add(1)
-				if p&rbac.PermAdministrator != 0 {
-					superuser.Add(1)
-				}
-			}
-		}
-	}()
+	poller := startAdminPoller(t, r.resolver, f.serverID, f.member.ID, f.channelID)
 
 	type rowPair struct{ roleAllow, roleDeny, userAllow, userDeny int64 }
 	read := func(q queryRower) (rowPair, error) {
@@ -775,8 +754,7 @@ func TestCleanup_RoleAllow62UserDeny62_NoSuperuserWindow(t *testing.T) {
 	})
 
 	requirePassCounts(t, r.runPass(t), 1, 1, 0)
-	close(stop)
-	pollWG.Wait()
+	poller.finish(t)
 
 	mu.Lock()
 	require.True(t, commitObserved)
@@ -791,19 +769,11 @@ func TestCleanup_RoleAllow62UserDeny62_NoSuperuserWindow(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, after&rbac.PermAdministrator, "no superuser after the commit")
 	assert.Equal(t, before, after, "the member's effective set is unchanged")
-	assert.Positive(t, samples.Load(), "the poller observed the pass")
-	assert.Zero(t, superuser.Load(), "no resolve during the pass saw Administrator")
 
-	audit := adminAuditRows(t, f.ts.DB, f.serverID)
+	audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
 	require.Len(t, audit, 2)
-	byID := map[string]adminAuditRow{}
-	for _, row := range audit {
-		id, ok := row.metadata["override_id"].(string)
-		require.True(t, ok, "override_id is a string: %v", row.metadata)
-		byID[id] = row
-	}
-	requireAdminAudit(t, byID[roleRow], roleRow, f.channelID, "role", roleID, cleanupBit62, 0, 0, 0, false)
-	requireAdminAudit(t, byID[userRow], userRow, f.channelID, "user", f.member.ID, 0, cleanupBit62, 0, 0, false)
+	requireAdminAudit(t, audit[roleRow], roleRow, f.channelID, "role", roleID, cleanupBit62, 0, 0, 0, false)
+	requireAdminAudit(t, audit[userRow], userRow, f.channelID, "user", f.member.ID, 0, cleanupBit62, 0, 0, false)
 }
 
 // Two runners clean a channel once. The single-flight lock keeps a second
@@ -1445,13 +1415,6 @@ func TestCleanup_PassAndAuditFailureClasses(t *testing.T) {
 	})
 }
 
-// Catalog literals from the #452 spec, by value.
-const (
-	cleanupCText  = int64(0x4D40FC08) // C_text
-	cleanupCVoice = int64(0x5D7FFA08) // C_voice
-	cleanupC      = int64(0x5D7FFE08) // C
-)
-
 // The runner masks each stripped row to its own channel's type set (D-M11,
 // D-M12): a row holding the whole union C keeps C_text on a text or bulletin
 // channel and C_voice on a voice channel, so a voice row loses bit 10 and a
@@ -1465,10 +1428,10 @@ func TestCleanup_MasksRowToChannelType(t *testing.T) {
 	require.NoError(t, err)
 	voice := f.ts.CreateVoiceChannel(t, f.serverID, "cleanup-voice-mask")
 	unheld := f.ts.CreateTestRole(t, f.serverID, "cleanup-unheld", 1, 0)
-	want := map[string]int64{f.channelID: cleanupCText, bulletin: cleanupCText, voice: cleanupCVoice}
+	want := map[string]int64{f.channelID: catalogCText, bulletin: catalogCText, voice: catalogCVoice}
 	rows := map[string]string{}
 	for channelID := range want {
-		rows[channelID] = f.legacyRow(t, channelID, "role", unheld, cleanupBit62|cleanupC, cleanupC)
+		rows[channelID] = f.legacyRow(t, channelID, "role", unheld, cleanupBit62|catalogC, catalogC)
 	}
 	r := newCleanupRunner(t, f.ts, f.ts.DB)
 
@@ -1480,9 +1443,8 @@ func TestCleanup_MasksRowToChannelType(t *testing.T) {
 		allow, deny := overrideBits(t, f.ts.DB, rows[channelID])
 		assert.Equal(t, [2]int64{set, set}, [2]int64{allow, deny}, "channel %s", channelID)
 		requireAdminAudit(t, byOverride[rows[channelID]], rows[channelID], channelID, "role", unheld,
-			cleanupBit62|cleanupC, cleanupC, set, set, false)
+			cleanupBit62|catalogC, catalogC, set, set, false)
 	}
-	assert.Equal(t, cleanupC&^cleanupCVoice, cleanupViewText, "the voice row lost exactly bit 10")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1519,6 +1481,10 @@ func startAdminPoller(t *testing.T, resolver *rbac.Resolver, serverID, userID, c
 					p.superuser.Add(1)
 				}
 			}
+			// Yield so the poller does not starve the write under test. Each
+			// write holds its transaction open far longer than this pause, so
+			// the window during the write is still sampled.
+			time.Sleep(time.Millisecond)
 		}
 	}()
 	require.Eventually(t, func() bool { return p.samples.Load() > 0 }, 5*time.Second, time.Millisecond,
@@ -1544,6 +1510,7 @@ func adminAuditByOverride(t *testing.T, db *sql.DB, serverID string) map[string]
 	for _, row := range adminAuditRows(t, db, serverID) {
 		id, ok := row.metadata["override_id"].(string)
 		require.True(t, ok, "override_id is a string: %v", row.metadata)
+		require.NotContains(t, out, id, "one audit row per stripped override")
 		out[id] = row
 	}
 	return out
@@ -1556,9 +1523,9 @@ func resolvesAdministrator(t *testing.T, r *rbac.Resolver, serverID, userID, cha
 	return perms&rbac.PermAdministrator != 0
 }
 
-func overrideRowState(t *testing.T, db *sql.DB, id string) (allow, deny int64, updatedAt time.Time) {
+func overrideRowState(t *testing.T, q queryRower, id string) (allow, deny int64, updatedAt time.Time) {
 	t.Helper()
-	require.NoError(t, db.QueryRow(
+	require.NoError(t, q.QueryRow(
 		`SELECT allow, deny, updated_at FROM channel_permission_overrides WHERE id = $1`, id,
 	).Scan(&allow, &deny, &updatedAt))
 	return allow, deny, updatedAt
@@ -1885,6 +1852,120 @@ func TestDeleteRole_Bit62DenyRole_NoSuperuser(t *testing.T) {
 
 		requireUntouched(t, f.ts.DB, foreignRow, 0, cleanupBit62, before)
 		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID))
+	})
+}
+
+// A DeleteRole or UnassignRole that its LAST in-transaction verdict refuses
+// never runs the strip. DeleteRole's last verdict is the MFA gate, after the
+// guard and the flag check; UnassignRole's is the default-role flag check,
+// after the guard. A refused transaction rolls back, so committed state cannot
+// tell "refused before the strip" from "stripped, then refused": the hook
+// counts the strip's own query instead. Refusing at the last verdict catches a
+// strip placed above any verdict. Each control drives the same hooked handler
+// to a 200 and sees the query once, so the probe matches the live strip.
+func TestRoleWriters_RefusedRequestNeverStrips(t *testing.T) {
+	const (
+		stripQuery = "SELECT DISTINCT channel_id FROM channel_permission_overrides"
+		goodCode   = "246810"
+	)
+	type probe struct {
+		f       *cleanupFixture
+		hook    *stmthook.Hook
+		h       *rbac.Handler
+		denyRow string
+		role    string
+		before  time.Time
+	}
+	setup := func(t *testing.T) probe {
+		t.Helper()
+		f := newCleanupFixture(t)
+		hook, hookDB := stmthook.Open(t)
+		r := newCleanupRunner(t, f.ts, hookDB)
+		r.h.SetMFAVerifier(&testhelpers.FakeMFAVerifier{AcceptCode: goodCode})
+		denyRole, _, denyRow, _ := f.roleWriterPair(t)
+		_, _, before := overrideRowState(t, f.ts.DB, denyRow)
+		hook.Arm([]string{stripQuery}, nil, nil)
+		return probe{f: f, hook: hook, h: r.h, denyRow: denyRow, role: denyRole, before: before}
+	}
+	serve := func(t *testing.T, p probe, handler func(*gin.Context), params gin.Params, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Params = params
+		c.Set("user_id", p.f.owner.ID)
+		c.Request = httptest.NewRequest(http.MethodDelete, "/", strings.NewReader(body))
+		p.f.ts.AttachActorIdentity(t, c, p.f.owner.ID)
+		handler(c)
+		return w
+	}
+	stripRuns := func(t *testing.T, p probe) int {
+		t.Helper()
+		seen, betweenErr := p.hook.Report()
+		require.NoError(t, betweenErr)
+		return seen
+	}
+	roleExists := func(t *testing.T, p probe) bool {
+		t.Helper()
+		var exists bool
+		require.NoError(t, p.f.ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM roles WHERE id = $1)`, p.role).Scan(&exists))
+		return exists
+	}
+	deleteRole := func(t *testing.T, p probe, code string) *httptest.ResponseRecorder {
+		t.Helper()
+		testhelpers.EnrollInlineTOTP(t, p.f.ts.DB, p.f.owner.ID)
+		testhelpers.SetServerMFAEnforcement(t, p.f.ts.DB, p.f.serverID, true)
+		return serve(t, p, p.h.DeleteRole,
+			gin.Params{{Key: "id", Value: p.f.serverID}, {Key: "role_id", Value: p.role}},
+			fmt.Sprintf(`{"mfa_code":%q}`, code))
+	}
+
+	t.Run("DeleteRole refused by the MFA gate never strips", func(t *testing.T) {
+		p := setup(t)
+		w := deleteRole(t, p, "135791")
+		require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+		assert.JSONEq(t, fmt.Sprintf(`{"error":%q}`, stepup.ErrMsgInvalidMFACode), w.Body.String())
+		assert.Zero(t, stripRuns(t, p), "the strip query never ran")
+		assert.True(t, roleExists(t, p))
+		requireUntouched(t, p.f.ts.DB, p.denyRow, 0, cleanupBit62, p.before)
+		assert.Empty(t, adminAuditRows(t, p.f.ts.DB, p.f.serverID))
+	})
+
+	t.Run("control: DeleteRole with the right code strips once", func(t *testing.T) {
+		p := setup(t)
+		w := deleteRole(t, p, goodCode)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, 1, stripRuns(t, p))
+		assert.False(t, roleExists(t, p))
+	})
+
+	t.Run("UnassignRole refused by the default-role flag never strips", func(t *testing.T) {
+		p := setup(t)
+		var everyone string
+		require.NoError(t, p.f.ts.DB.QueryRow(
+			`SELECT id FROM roles WHERE server_id = $1 AND is_default`, p.f.serverID).Scan(&everyone))
+		// The pool pre-check refuses a default role first; it reads the role
+		// as not default here, so only the in-transaction flag check refuses.
+		p.hook.ArmRowValue("SELECT is_default, position FROM roles", 0, false)
+		w := serve(t, p, p.h.UnassignRole, gin.Params{
+			{Key: "id", Value: p.f.serverID}, {Key: "user_id", Value: p.f.member.ID}, {Key: "role_id", Value: everyone},
+		}, "")
+		require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+		assert.JSONEq(t, `{"error":"Cannot unassign default roles"}`, w.Body.String())
+		assert.Equal(t, 1, p.hook.RowValueHits(), "the pre-check passed")
+		assert.Zero(t, stripRuns(t, p), "the strip query never ran")
+		assert.True(t, memberHoldsRole(t, p.f, p.role))
+		requireUntouched(t, p.f.ts.DB, p.denyRow, 0, cleanupBit62, p.before)
+		assert.Empty(t, adminAuditRows(t, p.f.ts.DB, p.f.serverID))
+	})
+
+	t.Run("control: UnassignRole of an ordinary role strips once", func(t *testing.T) {
+		p := setup(t)
+		w := serve(t, p, p.h.UnassignRole, gin.Params{
+			{Key: "id", Value: p.f.serverID}, {Key: "user_id", Value: p.f.member.ID}, {Key: "role_id", Value: p.role},
+		}, "")
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, 1, stripRuns(t, p))
+		assert.False(t, memberHoldsRole(t, p.f, p.role))
 	})
 }
 

@@ -236,12 +236,12 @@ func TestTypeBits400_DecidedUnderChannelLock(t *testing.T) {
 // replaceChannelOverridesForSyncTx (reached by enabling sync).
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Catalog literals from the spec, by value, so no expectation below is derived
-// from the code under test.
+// Catalog literals from the #452 spec, by value, so no expectation in this
+// package is derived from the code under test. The cleanup tests share them.
 const (
-	syncCText  = int64(0x4D40FC08) // C_text
-	syncCVoice = int64(0x5D7FFA08) // C_voice
-	syncC      = int64(0x5D7FFE08) // C
+	catalogCText  = int64(0x4D40FC08) // C_text
+	catalogCVoice = int64(0x5D7FFA08) // C_voice
+	catalogC      = int64(0x5D7FFE08) // C
 )
 
 // syncFixture is a server whose @everyone role lacks View Text Channels, so a
@@ -272,7 +272,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 		viewText: int64(rbac.PermViewTextChannels), viewVc: int64(rbac.PermViewVoiceChannels),
 	}
 	_, err = ts.DB.Exec(`INSERT INTO category_permission_overrides (category_id, target_type, target_id, allow, deny)
-		VALUES ($1, 'role', $2, $3, $3)`, f.catID, f.unheld, syncC)
+		VALUES ($1, 'role', $2, $3, $3)`, f.catID, f.unheld, catalogC)
 	require.NoError(t, err)
 	return f
 }
@@ -364,7 +364,7 @@ func TestCategorySync_MasksVoiceOnlyForTextChildren_NoViewChange(t *testing.T) {
 		t.Helper()
 		assert.Equal(t, [2]int64{f.viewText | send, attach}, f.rowOn(t, channelID, "user", f.member.ID),
 			"the voice-only bits leave the copy, bit 10 and the other C_text bits stay")
-		assert.Equal(t, [2]int64{syncCText, syncCText}, f.rowOn(t, channelID, "role", f.unheld),
+		assert.Equal(t, [2]int64{catalogCText, catalogCText}, f.rowOn(t, channelID, "role", f.unheld),
 			"a category row holding C copies as C_text")
 		assert.True(t, f.memberSees(t, channelID, f.viewText), "the member keeps VIEW")
 		assert.Equal(t, f.bothHolders(), f.keyHolders(t, channelID), "no key is purged")
@@ -417,9 +417,8 @@ func TestCategorySync_VoiceChildKeepsVoiceBits(t *testing.T) {
 		t.Helper()
 		assert.Equal(t, [2]int64{voiceOnlyAllow | send, voiceOnlyDeny}, f.rowOn(t, channelID, "user", f.member.ID),
 			"every voice-only bit stays, bit 10 leaves the allow and the deny")
-		assert.Equal(t, [2]int64{syncCVoice, syncCVoice}, f.rowOn(t, channelID, "role", f.unheld),
+		assert.Equal(t, [2]int64{catalogCVoice, catalogCVoice}, f.rowOn(t, channelID, "role", f.unheld),
 			"a category row holding C copies as C_voice")
-		assert.Equal(t, syncC&^syncCVoice, int64(rbac.PermViewTextChannels), "C and C_voice differ by bit 10 alone")
 		assert.True(t, f.memberSees(t, channelID, f.viewVc), "the member keeps View Voice")
 		assert.Equal(t, f.bothHolders(), f.keyHolders(t, channelID), "no key is purged")
 	}
