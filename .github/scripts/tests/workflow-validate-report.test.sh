@@ -376,38 +376,77 @@ if errors:
 for label in ('protected event and branch gates', 'base-SHA checkout and no PR execution', 'token-scoped publisher'):
     print('  ✓ ' + label)
 
-# Execute the trusted publisher block with a local gh stub for current/stale heads.
+# Exercise the publisher with a GitHub CLI stub and GitHub-shaped API replies.
+import json
+
 with tempfile.TemporaryDirectory(prefix='publish-test-') as d:
-    d = pathlib.Path(d); log = d / 'calls'; stub = d / 'gh'
-    stub.write_text('''#!/usr/bin/env bash\nset -euo pipefail\nif [[ "$1" == api ]]; then if [[ "${GH_API_MODE:-}" == fail ]]; then exit 42; elif [[ "${GH_API_MODE:-}" == invalid ]]; then printf 'not-json\\n'; else printf "{\\"head\\":{\\"sha\\":\\"%s\\"},\\"base\\":{\\"ref\\":\\"%s\\"}}\\n" "$LIVE_SHA" "$LIVE_BASE"; fi; elif [[ "$1 $2" == "pr comment" ]]; then echo called >> "$CALL_LOG"; else exit 91; fi\n''')
-    stub.chmod(0o755); (d / 'body.md').write_text('safe fixture body\n')
-    script = d / 'publisher.sh'; script.write_text(run)
+    d = pathlib.Path(d)
+    log, stub, body = (d / name for name in ('calls', 'gh', 'body.md'))
+    stub.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+env = os.environ
+if args[:2] == ['api', 'repos/owner/repo/pulls/2']:
+    if env.get('GH_API_MODE') == 'fail': sys.exit(42)
+    if env.get('GH_API_MODE') == 'invalid': print('not-json'); sys.exit(0)
+    print(json.dumps({'head': {'sha': env['LIVE_SHA']}, 'base': {'ref': env['LIVE_BASE']}}))
+    sys.exit(0)
+if args[:2] == ['api', '--paginate']:
+    if args[2] != 'repos/owner/repo/issues/2/comments?per_page=100': sys.exit(91)
+    if env.get('GH_API_MODE') == 'lookup-fail': sys.exit(42)
+    if env.get('GH_API_MODE') == 'lookup-invalid': print('not-json'); sys.exit(0)
+    for page in json.loads(env['COMMENTS']): print(json.dumps(page))
+    sys.exit(0)
+if args[:2] == ['pr', 'comment']:
+    call = {'create': args[2], 'body': pathlib.Path(args[args.index('--body-file') + 1]).read_text()}
+elif args[:3] == ['api', '--method', 'PATCH']:
+    call = {'update': args[3], 'body': pathlib.Path(next(a.removeprefix('body=@') for a in args if a.startswith('body=@'))).read_text()}
+else:
+    sys.exit(91)
+with open(env['CALL_LOG'], 'a') as fp:
+    print(json.dumps(call), file=fp)
+''')
+    stub.chmod(0o755)
+    script = d / 'publisher.sh'
+    script.write_text(run)
     event_sha = 'a' * 40
+    marker = '<!-- concord-workflow-validation-report -->'
+    report = 'safe fixture body\n'
+    marked_report = f'{marker}\n\nAnalyzed revision: {event_sha}.\n\n{report}'
+    action = {'login': 'github-actions[bot]', 'type': 'Bot'}
+    app = {'slug': 'github-actions'}
+    unrelated = {'id': 90, 'body': 'another Actions workflow', 'user': action, 'performed_via_github_app': app}
+    human = {'id': 91, 'body': marked_report, 'user': {'login': 'maintainer', 'type': 'User'}}
+    previous = {'id': 40, 'body': marker + '\n\nprevious analyzer result', 'user': action, 'performed_via_github_app': app}
+    old_duplicate = dict(previous, id=35)
+    similar = dict(previous, id=89, body='other report\n' + marked_report)
     env = dict(os.environ, PATH=f'{d}:{os.environ.get("PATH", "")}', LIVE_SHA=event_sha,
-               LIVE_BASE='main', EVENT_HEAD_SHA=event_sha, HEAD_SHA=event_sha, BASE_SHA='b' * 40,
-               PR_BASE_REF='main', PR_NUMBER='2', RUNNER_TEMP=str(d),
-               REPO='owner/repo', COMMENT_PATH=str(d / 'body.md'), CALL_LOG=str(log),
-               GITHUB_STEP_SUMMARY=str(d / 'summary'))
-    current = subprocess.run(['bash', str(script)], env=env, capture_output=True, text=True)
-    if current.returncode or not log.exists():
-        print('  ✗ current SHA is published: ' + current.stderr, file=sys.stderr); raise SystemExit(1)
-    log.unlink(); env['LIVE_SHA'] = 'c' * 40
-    stale = subprocess.run(['bash', str(script)], env=env, capture_output=True, text=True)
-    if stale.returncode or log.exists():
-        print('  ✗ stale SHA suppresses comment: ' + stale.stderr, file=sys.stderr); raise SystemExit(1)
-    env['LIVE_SHA'] = event_sha; env['LIVE_BASE'] = 'release'
-    changed_base = subprocess.run(['bash', str(script)], env=env, capture_output=True, text=True)
-    if changed_base.returncode or log.exists():
-        print('  ✗ changed base suppresses comment: ' + changed_base.stderr, file=sys.stderr); raise SystemExit(1)
-    env['LIVE_BASE'] = 'main'; env['GH_API_MODE'] = 'fail'
-    api_failure = subprocess.run(['bash', str(script)], env=env, capture_output=True, text=True)
-    if api_failure.returncode == 0 or log.exists():
-        print('  ✗ GitHub API failure stops publication: ' + api_failure.stderr, file=sys.stderr); raise SystemExit(1)
-    env['GH_API_MODE'] = 'invalid'
-    invalid_api = subprocess.run(['bash', str(script)], env=env, capture_output=True, text=True)
-    if invalid_api.returncode == 0 or log.exists():
-        print('  ✗ invalid API JSON stops publication: ' + invalid_api.stderr, file=sys.stderr); raise SystemExit(1)
-    print('  ✓ current SHA publishes; stale/base-changed/API-failed/invalid-JSON paths do not publish')
+               LIVE_BASE='main', EVENT_HEAD_SHA=event_sha, REPO='owner/repo', PR_NUMBER='2',
+               COMMENT_PATH=str(body), CALL_LOG=str(log), GITHUB_STEP_SUMMARY=str(d / 'summary'),
+               COMMENTS=json.dumps([[unrelated, human, similar]]))
+
+    def check_publish(label, expected, *, should_fail=False, report_body=report, **overrides):
+        log.unlink(missing_ok=True)
+        body.write_text(report_body)
+        result = subprocess.run(['bash', str(script)], env=env | overrides, capture_output=True, text=True)
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        if (result.returncode != 0) != should_fail or calls != expected:
+            print(f'  ✗ {label}: {result.stderr}{calls}', file=sys.stderr)
+            raise SystemExit(1)
+        print('  ✓ ' + label)
+
+    check_publish('first report is marked and unrelated comments are untouched',
+                  [{'create': '2', 'body': marked_report}])
+    existing = json.dumps([[unrelated, old_duplicate, human], [previous, similar]])
+    check_publish('newer revision updates only an Actions-authored marked report found across pages',
+                  [{'update': 'repos/owner/repo/issues/comments/40', 'body': marked_report}], COMMENTS=existing)
+    check_publish('empty report does not alter an existing comment', [], COMMENTS=existing, report_body='')
+    check_publish('stale head suppresses updates', [], COMMENTS=existing, LIVE_SHA='c' * 40)
+    check_publish('changed base suppresses publication', [], LIVE_BASE='release')
+    check_publish('PR API failure stops publication', [], should_fail=True, GH_API_MODE='fail')
+    check_publish('invalid PR API JSON stops publication', [], should_fail=True, GH_API_MODE='invalid')
+    check_publish('comment lookup failure stops publication', [], should_fail=True, GH_API_MODE='lookup-fail')
+    check_publish('invalid comment lookup JSON stops publication', [], should_fail=True, GH_API_MODE='lookup-invalid')
 PY
 
 printf '\nPASS: %s  FAIL: %s\n' "$pass" "$fail"

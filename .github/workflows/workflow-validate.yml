@@ -99,6 +99,14 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          [[ -s "$COMMENT_PATH" ]] || exit 0
+          marker='<!-- concord-workflow-validation-report -->'
+          comment_id=$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" |
+            jq -sr --arg marker "$marker" '
+              [.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot"
+                and .performed_via_github_app.slug == "github-actions")
+                | select((.body // "") | startswith($marker + "\n"))
+                | .id | select(type == "number")] | max // empty')
           live=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")
           live_head=$(jq -r '.head.sha' <<< "$live")
           live_base=$(jq -r '.base.ref' <<< "$live")
@@ -106,6 +114,14 @@ jobs:
             echo 'Report skipped: PR head or base changed while analysis was running.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if [[ -s "$COMMENT_PATH" ]]; then
-            gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file "$COMMENT_PATH"
+          marked_report="$COMMENT_PATH.marked"
+          {
+            printf '%s\n\nAnalyzed revision: %s.\n\n' "$marker" "$EVENT_HEAD_SHA"
+            cat "$COMMENT_PATH"
+          } > "$marked_report"
+          if [[ -n "$comment_id" ]]; then
+            gh api --method PATCH "repos/${REPO}/issues/comments/${comment_id}" --silent \
+              -F "body=@${marked_report}"
+          else
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file "$marked_report"
           fi
