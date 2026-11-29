@@ -565,10 +565,15 @@ var errChannelAuthorityMutationNoop = errors.New("channel authority mutation noo
 // actor's factor twice. Since every factor is spent on this transaction a
 // rollback restores it (A-1), so a breach costs a second verification, not a
 // refusal; the forced-retry test pins the single verification.
+//
+// strips, when not nil, is where write stores the bit-62 rows its role writer
+// stripped (stripRoleAdministratorOnServerTx). Each stripped channel is fenced
+// for every user, not only onlyCandidateUserID (fenceAdministratorStrips).
 func (h *Handler) withServerChannelKeyAuthorityMutation(
 	ctx context.Context,
 	serverID, actorID, tokenEpoch string,
 	onlyCandidateUserID *string,
+	strips *[]administratorOverrideStrip,
 	write func(context.Context, *sql.Tx) error,
 ) (ChannelAuthorityMutation, error) {
 	for attempt := 0; attempt < 2; attempt++ {
@@ -591,7 +596,7 @@ func (h *Handler) withServerChannelKeyAuthorityMutation(
 				}
 				var writeErr error
 				result, writeErr = h.runServerChannelKeyAuthorityWrite(
-					ctx, tx, serverID, actorID, onlyCandidateUserID, preflight, write,
+					ctx, tx, serverID, actorID, onlyCandidateUserID, strips, preflight, write,
 				)
 				return writeErr
 			}, principalIDs...,
@@ -609,6 +614,7 @@ func (h *Handler) runServerChannelKeyAuthorityWrite(
 	tx *sql.Tx,
 	serverID, actorID string,
 	onlyCandidateUserID *string,
+	strips *[]administratorOverrideStrip,
 	preflight channelAuthorityTarget,
 	write func(context.Context, *sql.Tx) error,
 ) (ChannelAuthorityMutation, error) {
@@ -625,17 +631,75 @@ func (h *Handler) runServerChannelKeyAuthorityWrite(
 	if err != nil {
 		return result, err
 	}
+	fenceChannelIDs := locked.all
 	if err := write(ctx, tx); err != nil {
-		if errors.Is(err, errChannelAuthorityMutationNoop) {
-			result.Noop = true
+		if !errors.Is(err, errChannelAuthorityMutationNoop) {
+			return result, err
+		}
+		// The role DML changed nothing, but a strip that ran before it did:
+		// only the stripped channels are fenced.
+		result.Noop = true
+		if fenceChannelIDs = administratorStripChannelIDs(strips); len(fenceChannelIDs) == 0 {
 			return result, nil
 		}
+	}
+	if candidates, err = fenceAdministratorStrips(ctx, tx, candidates, onlyCandidateUserID, strips); err != nil {
 		return result, err
 	}
 	result.Rotations, result.DeniedByChannel, err = h.RevokeDeniedChannelKeyCandidatesTx(
-		ctx, tx, serverID, actorID, locked.all, candidates,
+		ctx, tx, serverID, actorID, fenceChannelIDs, candidates,
 	)
 	return result, err
+}
+
+// administratorStripChannelIDs returns the sorted, distinct channel IDs of the
+// bit-62 rows a role writer stripped. It returns nil for a nil strips.
+func administratorStripChannelIDs(strips *[]administratorOverrideStrip) []string {
+	if strips == nil || len(*strips) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(*strips))
+	channelIDs := make([]string, 0, len(*strips))
+	for _, s := range *strips {
+		if _, duplicate := seen[s.channelID]; duplicate {
+			continue
+		}
+		seen[s.channelID] = struct{}{}
+		channelIDs = append(channelIDs, s.channelID)
+	}
+	sort.Strings(channelIDs)
+	return channelIDs
+}
+
+// fenceAdministratorStrips widens a targeted capture to every user on each
+// channel a role writer's bit-62 strip changed (#452 §7.1 "Role writers",
+// Phase 8 S1). The strip can remove VIEW from any member whose only VIEW was
+// the stripped bit-62 allow, not only from the role's target user, and the
+// stripped channel holds no bit-62 row afterwards, so the cleanup runner
+// never visits it to purge their key rows. It runs after the role DML in the
+// same transaction: neither the strip nor the role DML writes channel_keys or
+// pending_key_requests, and every channel row is still locked, so the capture
+// sees the rows a pre-DML capture would have seen. A full capture
+// (onlyCandidateUserID nil) already holds every user and is returned as is.
+func fenceAdministratorStrips(
+	ctx context.Context,
+	tx *sql.Tx,
+	candidates ChannelKeyCandidates,
+	onlyCandidateUserID *string,
+	strips *[]administratorOverrideStrip,
+) (ChannelKeyCandidates, error) {
+	channelIDs := administratorStripChannelIDs(strips)
+	if onlyCandidateUserID == nil || len(channelIDs) == 0 {
+		return candidates, nil
+	}
+	all, err := CaptureChannelKeyCandidatesTx(ctx, tx, channelIDs, maxChannelAuthorityChannels)
+	if err != nil {
+		return nil, err
+	}
+	for channelID, userIDs := range all {
+		candidates[channelID] = dedupeAuthorityCandidateIDs(append(candidates[channelID], userIDs...))
+	}
+	return candidates, nil
 }
 
 func captureAuthorityCandidates(ctx context.Context, tx *sql.Tx, channelIDs []string, onlyUserID *string) (ChannelKeyCandidates, error) {

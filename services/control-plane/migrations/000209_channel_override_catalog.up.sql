@@ -141,10 +141,7 @@ END $$;
 ALTER TABLE channel_permission_overrides
 -- squawk-ignore constraint-missing-not-valid
     ADD CONSTRAINT channel_permission_overrides_allow_catalog
-        CHECK ((allow & ~(1568669192::bigint | 4611686018427387904::bigint)) = 0);
-
--- The strip above left every row inside the catalog under the ACCESS EXCLUSIVE lock already held, so validation cannot fail, and the override tables are small.
-ALTER TABLE channel_permission_overrides
+        CHECK ((allow & ~(1568669192::bigint | 4611686018427387904::bigint)) = 0),
 -- squawk-ignore constraint-missing-not-valid
     ADD CONSTRAINT channel_permission_overrides_deny_catalog
         CHECK ((deny  & ~(1568669192::bigint | 4611686018427387904::bigint)) = 0);
@@ -159,10 +156,7 @@ ALTER TABLE channel_permission_overrides
 ALTER TABLE category_permission_overrides
 -- squawk-ignore constraint-missing-not-valid
     ADD CONSTRAINT category_permission_overrides_allow_catalog
-        CHECK ((allow & ~1568669192::bigint) = 0);
-
--- The strip above left every row inside the catalog under the ACCESS EXCLUSIVE lock already held, so validation cannot fail, and the override tables are small.
-ALTER TABLE category_permission_overrides
+        CHECK ((allow & ~1568669192::bigint) = 0),
 -- squawk-ignore constraint-missing-not-valid
     ADD CONSTRAINT category_permission_overrides_deny_catalog
         CHECK ((deny  & ~1568669192::bigint) = 0);

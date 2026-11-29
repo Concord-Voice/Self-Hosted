@@ -225,6 +225,30 @@ func collectAdministratorOverrideRowsTx(ctx context.Context, tx *sql.Tx, channel
 	})
 }
 
+// markAdministratorStripsDeleted records, for each strip match selects, that
+// the writer deleted the row after stripping it: allow and deny zero and
+// override_deleted true, as collectAdministratorOverrideRowsTx records a row
+// it collects for deletion. The audit then shows the row's final state, not
+// the intermediate stripped values (Phase 8 L3).
+func markAdministratorStripsDeleted(strips []administratorOverrideStrip, match func(administratorOverrideStrip) bool) {
+	for i := range strips {
+		if match(strips[i]) {
+			strips[i].allow, strips[i].deny, strips[i].deleted = 0, 0, true
+		}
+	}
+}
+
+// setAdministratorStripFinalValues records that the writer overwrote the
+// stripped row overrideID with allow and deny, so its audit row shows the
+// values the row holds after the commit (Phase 8 L3).
+func setAdministratorStripFinalValues(strips []administratorOverrideStrip, overrideID string, allow, deny Permission) {
+	for i := range strips {
+		if strips[i].overrideID == overrideID {
+			strips[i].allow, strips[i].deny = allow, deny
+		}
+	}
+}
+
 // CollectAdministratorOverrideRowsForDeleteTx is collectAdministratorOverrideRowsTx
 // for the delete-all writers in internal/channels: a synced channel move, a
 // reorder that moves a synced channel, and a channel group delete.
@@ -762,11 +786,13 @@ func (h *Handler) runAdministratorOverrideCleanupPass(ctx context.Context) bool 
 // deny 10 on a non-voice channel, deny 10 without deny 9 on a voice channel.
 // An old process that changed a channel's type during the blue-green overlap,
 // or while 000209 ran, leaves that shape, and the channel is then visible to
-// the members the deny hid. It reads the pool with no lock.
+// the members the deny hid. It reads the pool with no lock. $1 is
+// PermViewVoiceChannels (bit 9) and $2 is PermViewTextChannels (bit 10), passed
+// by viewBitDriftChannels so the query cannot drift from the constants.
 const viewBitDriftQuery = `
 	SELECT o.channel_id FROM channel_permission_overrides o JOIN channels c ON c.id = o.channel_id
-	WHERE (c.type <> 'voice' AND (o.deny & 512) <> 0 AND (o.deny & 1024) = 0)
-	   OR (c.type = 'voice' AND (o.deny & 1024) <> 0 AND (o.deny & 512) = 0)
+	WHERE (c.type <> 'voice' AND (o.deny & $1::bigint) <> 0 AND (o.deny & $2::bigint) = 0)
+	   OR (c.type = 'voice' AND (o.deny & $2::bigint) <> 0 AND (o.deny & $1::bigint) = 0)
 	GROUP BY o.channel_id ORDER BY o.channel_id LIMIT 100`
 
 // logAdministratorOverrideViewBitDrift runs viewBitDriftQuery at the start of
@@ -798,7 +824,8 @@ func (h *Handler) logAdministratorOverrideViewBitDrift(ctx context.Context) {
 
 // viewBitDriftChannels reads viewBitDriftQuery.
 func (h *Handler) viewBitDriftChannels(ctx context.Context) ([]string, error) {
-	rows, err := h.db.QueryContext(ctx, viewBitDriftQuery)
+	rows, err := h.db.QueryContext(ctx, viewBitDriftQuery,
+		int64(PermViewVoiceChannels), int64(PermViewTextChannels))
 	if err != nil {
 		return nil, fmt.Errorf("query view-bit drift: %w", err)
 	}

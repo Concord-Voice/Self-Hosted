@@ -1118,7 +1118,7 @@ func (h *Handler) runRoleUpdate(
 	ctx context.Context, req roleUpdateTxRequest, write func(context.Context, *sql.Tx) error,
 ) (PresenceRecheckPlan, ChannelAuthorityMutation, error) {
 	if req.guardMode == confersRequested {
-		mutation, err := h.withServerChannelKeyAuthorityMutation(ctx, req.serverID, req.userID, req.credentialEpoch, nil, write)
+		mutation, err := h.withServerChannelKeyAuthorityMutation(ctx, req.serverID, req.userID, req.credentialEpoch, nil, nil, write)
 		return mutation.Plan, mutation, err
 	}
 	plan, err := h.withAuthorityCapture(ctx, req.serverID, nil, nil, write, req.userID)
@@ -1435,7 +1435,7 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 	// nil channelIDs = server scope; nil onlyUserID = the full candidate set.
 	var outcome mfaenforce.Outcome
 	var administratorStrips []administratorOverrideStrip
-	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, userID, confirm.tokenEpoch, nil,
+	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, userID, confirm.tokenEpoch, nil, &administratorStrips,
 		func(ctx context.Context, tx *sql.Tx) error {
 			var deleteErr error
 			outcome, deleteErr = h.deleteRoleTx(ctx, tx, serverID, userID, roleID, confirm, &administratorStrips)
@@ -2014,9 +2014,11 @@ func (h *Handler) AssignRole(c *gin.Context) {
 	// Assign role
 	// nil channelIDs = server scope; the phase-2 visibility-filter input is
 	// bounded to the one affected user, because only that user's permission
-	// inputs changed. Candidate SETS are never pruned by mutation shape.
+	// inputs changed. Candidate SETS are never pruned by mutation shape. A
+	// channel the bit-62 strip changes is fenced for every user, on the no-op
+	// path too (fenceAdministratorStrips).
 	var administratorStrips []administratorOverrideStrip
-	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, actorID, middleware.TokenCredentialEpoch(c), &targetUserID,
+	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, actorID, middleware.TokenCredentialEpoch(c), &targetUserID, &administratorStrips,
 		func(ctx context.Context, tx *sql.Tx) error {
 			if lockErr := applyGuardLockTimeout(ctx, tx); lockErr != nil {
 				return lockErr
@@ -2157,9 +2159,10 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 
 	// Remove role assignment
 	// nil channelIDs = server scope; the phase-2 visibility-filter input is
-	// bounded to the one affected user.
+	// bounded to the one affected user, except on a channel the bit-62 strip
+	// changes, which is fenced for every user (fenceAdministratorStrips).
 	var administratorStrips []administratorOverrideStrip
-	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, actorID, middleware.TokenCredentialEpoch(c), &targetUserID,
+	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, actorID, middleware.TokenCredentialEpoch(c), &targetUserID, &administratorStrips,
 		func(ctx context.Context, tx *sql.Tx) error {
 			return h.unassignRoleTx(ctx, tx, serverID, actorID, targetUserID, roleID, &administratorStrips)
 		},
@@ -2510,7 +2513,7 @@ func (h *Handler) loadAuthorizedChannelOverride(c *gin.Context) (channelOverride
 }
 
 func (h *Handler) loadChannelOverrideServer(c *gin.Context, req *channelOverrideRequest) bool {
-	err := h.db.QueryRow(`SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, req.channelID).Scan(&req.serverID, &req.channelType)
+	err := h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, req.channelID).Scan(&req.serverID, &req.channelType)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return false
@@ -2676,7 +2679,14 @@ func (h *Handler) upsertChannelOverrideTx(
 				if state.administratorStrips, stripErr = stripChannelAdministratorBitsTx(ctx, tx, []string{req.channelID}); stripErr != nil {
 					return stripErr
 				}
-				return writeOverride()
+				if writeErr := writeOverride(); writeErr != nil {
+					return writeErr
+				}
+				// The upsert overwrote the target's row if the strip changed
+				// it; its audit row shows the values the upsert wrote.
+				setAdministratorStripFinalValues(state.administratorStrips, state.override.ID,
+					Permission(req.request.Allow), Permission(req.request.Deny))
+				return nil
 			},
 		)
 		return err
@@ -3436,6 +3446,14 @@ func (h *Handler) deleteChannelOverrideTx(
 		if rowsAffected == 0 {
 			return sql.ErrNoRows
 		}
+		// The route accepts any uuid spelling; the strip holds the canonical id.
+		deletedID, err := uuid.Parse(overrideID)
+		if err != nil {
+			return fmt.Errorf("parse deleted channel override id: %w", err)
+		}
+		markAdministratorStripsDeleted(administratorStrips, func(s administratorOverrideStrip) bool {
+			return s.overrideID == deletedID.String()
+		})
 		return nil
 	})
 	return rotations, deniedByChannel, administratorStrips, err
@@ -3809,6 +3827,11 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 				if err != nil {
 					return err
 				}
+				// The cascade below deletes every synced child row for the
+				// target, so a stripped one is audited as deleted.
+				markAdministratorStripsDeleted(strips, func(s administratorOverrideStrip) bool {
+					return s.targetType == lockedTargetType && s.targetID == lockedTargetID
+				})
 				if authority.administratorStrips != nil {
 					*authority.administratorStrips = strips
 				}
