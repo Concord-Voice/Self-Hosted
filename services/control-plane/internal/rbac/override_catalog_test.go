@@ -136,3 +136,8 @@ func TestMergeOverrideToType(t *testing.T) {
 		})
 	}
 }
+
+func TestErrOverrideBitsInvalidForChannelType_Error(t *testing.T) {
+	var err error = errOverrideBitsInvalidForChannelType{invalid: 1 << 16}
+	assert.Equal(t, "override bits invalid for channel type: 65536", err.Error())
+}
