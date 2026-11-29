@@ -273,9 +273,10 @@ const pendingKeyRequestTimeout = 5 * time.Second
 //
 // It runs after the membership commit. The request context is detached, so a
 // client that disconnects cannot drop the key requests of a join that already
-// committed, and each phase is bounded instead. Every failure is logged and
-// sends nothing: the joiner's own key fetch auto-enrolls a pending request for
-// each channel it can view, which is the recovery path.
+// committed, and each phase is bounded instead. A failure in the transaction
+// is logged and sends nothing; a prompt that cannot be queued skips only its
+// channel. The joiner's own key fetch auto-enrolls a pending request for each
+// channel it can view, which is the recovery path.
 func (h *Handler) createPendingKeyRequests(parent context.Context, serverID, userID string) {
 	detached := context.WithoutCancel(parent)
 	if h.resolver == nil {
@@ -355,6 +356,11 @@ func (h *Handler) recordVisiblePendingKeyRequests(ctx context.Context, serverID,
 
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
 		return nil, err
+	}
+	// The visibility lock is held to commit, so the insert's foreign-key row
+	// locks must give up fast instead of holding every RBAC writer behind it.
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
+		return nil, fmt.Errorf("set pending key request lock timeout: %w", err)
 	}
 	visible, err := h.resolver.GetVisibleChannelIDsTx(ctx, tx, serverID, userID)
 	if err != nil {

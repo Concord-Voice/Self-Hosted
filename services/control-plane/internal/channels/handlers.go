@@ -3691,8 +3691,7 @@ func (h *Handler) GetUnifiedKeys(c *gin.Context) {
 // kind argument — no fmt.Sprintf, no string concatenation. Per
 // [internal]rules/backend.md, SQL statements must be parameterized with
 // $1, $2; this helper preserves that rule while still presenting a single
-// call shape to enrollChannelRewrap / enrollDMRewrap and the
-// getChannelKeyResponse / getDMKeyResponse auto-enroll paths.
+// call shape to enrollChannelRewrap and enrollDMRewrap.
 //
 // Used by RequestRewrap (explicit POST /rewrap path). The channel kind runs
 // enrollPendingChannel, the same locked insert the auto-enroll path uses.
@@ -3770,6 +3769,11 @@ func (h *Handler) enrollPendingChannel(ctx context.Context, channelID, userID st
 	}()
 	if err := rbac.LockServerVisibilityCapture(txCtx, tx, serverID); err != nil {
 		return false, fmt.Errorf("enroll pending channel: %w", err)
+	}
+	// The visibility lock is held to commit, so the insert's foreign-key row
+	// locks must give up fast instead of holding every RBAC writer behind it.
+	if _, err := tx.ExecContext(txCtx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
+		return false, fmt.Errorf("enroll pending channel: lock timeout: %w", err)
 	}
 	viewers, err := h.resolver.FilterVisibleUserIDsForChannelTx(txCtx, tx, serverID, channelID, []string{userID})
 	if err != nil {
@@ -3903,8 +3907,9 @@ func (h *Handler) RequestRewrap(c *gin.Context) {
 }
 
 // enrollChannelRewrap handles the channel half of RequestRewrap: inserts a row
-// into pending_key_requests (idempotent via ON CONFLICT DO NOTHING) and emits
-// the structured log + 202 response.
+// into pending_key_requests only if the caller still has VIEW under the server
+// visibility lock (idempotent via ON CONFLICT DO NOTHING), and answers 202
+// either way. An enroll error, including the 3 s lock bound, answers 500.
 //
 // Extracted from RequestRewrap to keep cognitive complexity under the SonarQube
 // S3776 threshold of 15 and eliminate code duplication with enrollDMRewrap.
