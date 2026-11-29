@@ -460,7 +460,7 @@ fi
 readonly EGRESS_RECEIPT=/etc/concord/egress-commissioned.json
 readonly EGRESS_ENGINE=/usr/local/sbin/nightwatch-egress
 readonly EGRESS_COMPANION=/usr/local/sbin/concord-egress
-readonly EGRESS_BUILD_IMAGE='moby/buildkit:v0.34.1-rootless@sha256:f68752a5a94acfcdad2d07867b7075601a421638e17fc5f28efc1c814d0c4f89'
+readonly EGRESS_BUILD_IMAGE='moby/buildkit:v0.34.2-rootless@sha256:c8252268760e1baba80780d63d738ef9f260fb7c7c0973c78494cb9ddd99eda1'
 
 managed_egress_role() {
   case "$COMPOSE_OVERRIDE" in
