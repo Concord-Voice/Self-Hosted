@@ -531,8 +531,11 @@ func (p fakePlan) HasWork() bool { return p.work }
 type fakePresence struct {
 	executeDelay time.Duration
 	failChannels map[string]bool
-	executed     atomic.Int32
-	abandoned    atomic.Int32
+	// onExecute, when set, runs at the start of Execute, which the
+	// post-commit completion calls.
+	onExecute func()
+	executed  atomic.Int32
+	abandoned atomic.Int32
 }
 
 func (p *fakePresence) PrepareCapture(_ context.Context, _ string, channelIDs []string, _ *string) (rbac.PresenceRecheckPlan, error) {
@@ -549,6 +552,9 @@ func (*fakePresence) CaptureVisibility(context.Context, *sql.Tx, rbac.PresenceRe
 }
 
 func (p *fakePresence) Execute(rbac.PresenceRecheckPlan) {
+	if p.onExecute != nil {
+		p.onExecute()
+	}
 	time.Sleep(p.executeDelay)
 	p.executed.Add(1)
 }
@@ -962,8 +968,8 @@ func TestCleanup_SkipsMoveGrantRow(t *testing.T) {
 
 // Nothing a channel's transaction did survives its failure: an error after
 // the strip, or the transaction budget running out mid-transaction, leaves the
-// row, the keys and key_revocations as they were. A cancelled pass finishes
-// the channel it started, atomically, and starts no other.
+// row, the keys and key_revocations as they were. A cancelled pass rolls back
+// the channel it started (D-P23), atomically, and starts no other.
 func TestCleanup_CancelMidTxCommitsNothing(t *testing.T) {
 	requireUntouched := func(t *testing.T, f *cleanupFixture, channelID, overrideID string) {
 		t.Helper()
@@ -1031,7 +1037,7 @@ func TestCleanup_CancelMidTxCommitsNothing(t *testing.T) {
 		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID))
 	})
 
-	t.Run("a cancelled pass finishes the started channel and starts no other", func(t *testing.T) {
+	t.Run("a cancelled pass rolls back the started channel and starts no other", func(t *testing.T) {
 		f := newCleanupFixture(t)
 		second := f.textChannel(t, "cleanup-second")
 		channels := []string{f.channelID, second}
@@ -1054,28 +1060,180 @@ func TestCleanup_CancelMidTxCommitsNothing(t *testing.T) {
 		wait := rbac.StartAdministratorOverrideCleanupAfter(ctx, r.h, 0, time.Hour)
 		waitForLockWaiter(t, f.ts.DB, "DELETE FROM channel_keys")
 		cancel()
-		// Give a cancel that wrongly reached the channel's transaction time to
-		// land before the blocker lets the purge through: lib/pq sends its
-		// cancel request asynchronously, on a separate connection. Without the
-		// pause, a mutant that runs the channel on the pass context (M8d) can
-		// still commit and survive.
-		time.Sleep(200 * time.Millisecond)
-		require.NoError(t, blocker.Rollback())
+		// The blocker stays held until the runner has stopped: the started
+		// channel must give up its row-lock wait on the cancellation alone
+		// (D-P23), not on the blocker letting the purge through.
 		done := make(chan struct{})
 		go func() { wait(); close(done) }()
 		select {
 		case <-done:
-		case <-time.After(20 * time.Second):
-			require.FailNow(t, "the cancelled runner did not stop")
+		case <-time.After(rbac.AdministratorOverrideCleanupStopWait):
+			require.FailNow(t, "the cancelled runner did not stop while its channel waited on a row lock")
+		}
+		require.NoError(t, blocker.Rollback())
+
+		requireUntouched(t, f, channels[0], rows[channels[0]])
+		requireUntouched(t, f, channels[1], rows[channels[1]])
+		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID), "a rolled-back channel writes no audit row")
+		assert.Empty(t, r.outcomes(t), "a cancelled pass logs no outcome")
+		assert.Empty(t, r.failureClasses(t), "a shutdown stop is not a failure")
+
+		requirePassCounts(t, r.runPass(t), 2, 2, 0)
+		assert.Len(t, revocations(t, f.ts.DB, channels[0]), 1, "CONTROL: the next pass cleans the stopped channel")
+	})
+}
+
+// D-P23: shutdown stops a channel that has not committed. Another session
+// holds the server visibility advisory lock, so the runner's channel waits on
+// it inside its transaction. Cancelling the runner returns within 2 s, writes
+// nothing (rows, revocations, keys and audit are unchanged), logs no
+// failure_class and no completion line, and a later pass cleans the channel.
+func TestAdministratorOverrideCleanup_ShutdownRollsBackBlockedChannel(t *testing.T) {
+	f := newCleanupFixture(t)
+	overrideID := f.legacyRow(t, f.channelID, "user", f.member.ID, cleanupBit62, cleanupViewText)
+	r := newCleanupRunner(t, f.ts, f.ts.DB)
+	key, err := rbac.ServerVisibilityCaptureAdvisoryKey(f.serverID)
+	require.NoError(t, err)
+	blocker, err := f.ts.DB.Begin()
+	require.NoError(t, err)
+	defer func() { _ = blocker.Rollback() }()
+	_, err = blocker.Exec(`SELECT pg_advisory_xact_lock($1)`, key)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wait := rbac.StartAdministratorOverrideCleanupAfter(ctx, r.h, 0, time.Hour)
+	waitForLockWaiter(t, f.ts.DB, "pg_advisory_xact_lock")
+	cancel()
+	start := time.Now()
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "the runner did not stop within 2 s while waiting on the visibility lock")
+	}
+	assert.Less(t, time.Since(start), 2*time.Second)
+	require.NoError(t, blocker.Rollback())
+
+	allow, deny := overrideBits(t, f.ts.DB, overrideID)
+	assert.Equal(t, [2]int64{cleanupBit62, cleanupViewText}, [2]int64{allow, deny}, "the row is unchanged")
+	assert.Empty(t, revocations(t, f.ts.DB, f.channelID), "no revocation committed")
+	assert.Len(t, keyHolders(t, f.ts.DB, f.channelID), 2, "no key purged")
+	assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID), "no audit row")
+	assert.Empty(t, r.failureClasses(t), "a shutdown stop logs no failure_class")
+	assert.Empty(t, r.withMsg(t, msgCleanupComplete), "a cancelled pass is never a zero-row pass")
+	assert.Empty(t, r.outcomes(t), "and logs no outcome")
+
+	requirePassCounts(t, r.runPass(t), 1, 1, 0)
+	allow, _ = overrideBits(t, f.ts.DB, overrideID)
+	assert.Zero(t, allow, "CONTROL: a later pass cleans the channel")
+	assert.Len(t, revocations(t, f.ts.DB, f.channelID), 1)
+	require.Len(t, adminAuditRows(t, f.ts.DB, f.serverID), 1)
+}
+
+// D-P23: everything after a commit runs detached from shutdown. The runner's
+// context is cancelled from inside the post-commit completion (the presence
+// plan's Execute), after the channel has committed. The completion finishes,
+// the audit row is still written, and the pass logs nothing: it was cancelled.
+func TestAdministratorOverrideCleanup_CommitBeforeCancelStillAudits(t *testing.T) {
+	f := newCleanupFixture(t)
+	overrideID := f.legacyRow(t, f.channelID, "user", f.member.ID, cleanupBit62, cleanupViewText)
+	r := newCleanupRunner(t, f.ts, f.ts.DB)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	presence := &fakePresence{executeDelay: time.Millisecond, onExecute: cancel}
+	r.h.SetPresenceRecheck(presence)
+
+	wait := rbac.StartAdministratorOverrideCleanupAfter(ctx, r.h, 0, time.Hour)
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(cleanupPassTimeout):
+		require.FailNow(t, "the runner did not stop")
+	}
+
+	require.EqualValues(t, 1, presence.executed.Load(), "the completion ran, and cancelled the runner")
+	require.Error(t, ctx.Err())
+	allow, deny := overrideBits(t, f.ts.DB, overrideID)
+	assert.Equal(t, [2]int64{0, cleanupViewText}, [2]int64{allow, deny}, "the strip committed")
+	assert.Len(t, revocations(t, f.ts.DB, f.channelID), 1, "with its rotation")
+	audit := adminAuditRows(t, f.ts.DB, f.serverID)
+	require.Len(t, audit, 1, "the audit row is written after the cancellation")
+	requireAdminAudit(t, audit[0], overrideID, f.channelID, "user", f.member.ID, cleanupBit62, cleanupViewText, 0, cleanupViewText, false)
+	assert.Empty(t, r.failureClasses(t))
+	assert.Empty(t, r.outcomes(t), "a cancelled pass logs no outcome")
+}
+
+// The shutdown closer waits for the runner at most its stop wait (D-P23):
+// AwaitAdministratorOverrideCleanupStop returns as soon as the runner stops,
+// and otherwise after the stop wait, logging admin_override_cleanup_stop_overran,
+// so the closer goes on to close the presence workers. The last case drives a
+// real runner whose committed channel is stuck in its detached post-commit
+// completion, and composes the closer as NewRouter does: stop, bounded wait,
+// then the presence closer.
+func TestCloseWaitsForCleanupAtMostStopWait(t *testing.T) {
+	t.Run("a committed channel stuck after commit does not hold the presence closer", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		f.legacyRow(t, f.channelID, "user", f.member.ID, cleanupBit62, cleanupViewText)
+		r := newCleanupRunner(t, f.ts, f.ts.DB)
+		inCompletion := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		presence := &fakePresence{executeDelay: time.Millisecond, onExecute: func() {
+			once.Do(func() { close(inCompletion) })
+			<-release
+		}}
+		r.h.SetPresenceRecheck(presence)
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		wait := rbac.StartAdministratorOverrideCleanupAfter(ctx, r.h, 0, time.Hour)
+		t.Cleanup(func() { close(release); wait() })
+		select {
+		case <-inCompletion:
+		case <-time.After(cleanupPassTimeout):
+			require.FailNow(t, "the runner never reached its post-commit completion")
 		}
 
-		allow, _ := overrideBits(t, f.ts.DB, rows[channels[0]])
-		assert.Equal(t, int64(0), allow, "the started channel commits: shutdown does not cancel it")
-		assert.Len(t, revocations(t, f.ts.DB, channels[0]), 1)
-		assert.Equal(t, []string{f.owner.ID}, keyHolders(t, f.ts.DB, channels[0]))
-		require.Len(t, adminAuditRows(t, f.ts.DB, f.serverID), 1, "with its audit row")
-		requireUntouched(t, f, channels[1], rows[channels[1]])
-		assert.Empty(t, r.outcomes(t), "a cancelled pass logs no outcome")
+		presenceClosed := make(chan time.Duration, 1)
+		start := time.Now()
+		closer := func() {
+			stop()
+			stopped := rbac.AwaitAdministratorOverrideCleanupStop(wait, rbac.AdministratorOverrideCleanupStopWait, logger.NewJSON(r.logs))
+			assert.False(t, stopped, "the runner is still in its detached completion")
+			presenceClosed <- time.Since(start) // presenceCloser()
+		}
+		go closer()
+		var elapsed time.Duration
+		select {
+		case elapsed = <-presenceClosed:
+		case <-time.After(rbac.AdministratorOverrideCleanupStopWait + 5*time.Second):
+			require.FailNow(t, "the presence closer never ran while the runner was stuck")
+		}
+
+		assert.GreaterOrEqual(t, elapsed, rbac.AdministratorOverrideCleanupStopWait, "the closer waited the whole stop wait")
+		assert.Less(t, elapsed, rbac.AdministratorOverrideCleanupStopWait+2*time.Second, "and no longer")
+		assert.Equal(t, []string{"admin_override_cleanup_stop_overran"}, r.failureClasses(t))
+		assert.Len(t, revocations(t, f.ts.DB, f.channelID), 1, "the committed revocation stands")
+	})
+	t.Run("returns when the runner stops", func(t *testing.T) {
+		logs := &testhelpers.SyncBuffer{}
+		start := time.Now()
+		assert.True(t, rbac.AwaitAdministratorOverrideCleanupStop(func() {}, time.Minute, logger.NewJSON(logs)))
+		assert.Less(t, time.Since(start), time.Second)
+		assert.NotContains(t, logs.String(), "admin_override_cleanup_stop_overran")
+	})
+	t.Run("gives up after the stop wait on a runner that never returns", func(t *testing.T) {
+		logs := &testhelpers.SyncBuffer{}
+		never := make(chan struct{})
+		t.Cleanup(func() { close(never) })
+		start := time.Now()
+		assert.False(t, rbac.AwaitAdministratorOverrideCleanupStop(func() { <-never }, 100*time.Millisecond, logger.NewJSON(logs)))
+		elapsed := time.Since(start)
+		assert.GreaterOrEqual(t, elapsed, 100*time.Millisecond)
+		assert.Less(t, elapsed, 2*time.Second)
+		assert.Contains(t, logs.String(), `"failure_class":"admin_override_cleanup_stop_overran"`)
 	})
 }
 
@@ -1360,20 +1518,22 @@ func TestCleanup_KeysetCursorPagesPastFailingBatch(t *testing.T) {
 	assert.Equal(t, 2, seen, "discovery pages 100 channels in a full batch and an empty one")
 }
 
-// The pass-level failures carry failure_class admin_override_cleanup_discovery
-// (the discovery query or the single-flight lock query fails) and a failed
-// audit write carries admin_override_cleanup_audit, without costing the
+// The pass-level failures carry their own failure_class: a failed discovery
+// query carries admin_override_cleanup_discovery, and a failed single-flight
+// lock query carries admin_override_cleanup_lock (final review Minor 6). A
+// failed audit write carries admin_override_cleanup_audit, without costing the
 // committed strip. Faults come from stmthook, which fails the statement
-// before it is sent. The "could not reserve its lock connection" branch has no
-// seam: stmthook hooks queries, not the pool's Conn, so it is not covered.
+// before it is sent. The "could not reserve its lock connection" branch, which
+// also logs admin_override_cleanup_lock, has no seam: stmthook hooks queries,
+// not the pool's Conn, so it is not covered.
 func TestCleanup_PassAndAuditFailureClasses(t *testing.T) {
 	for _, tc := range []struct {
-		name, fragment, outcome string
+		name, fragment, outcome, class string
 	}{
 		{name: "discovery query fails", fragment: cleanupDiscoveryFragment,
-			outcome: "Administrator override cleanup discovery failed"},
+			outcome: "Administrator override cleanup discovery failed", class: "admin_override_cleanup_discovery"},
 		{name: "single-flight lock query fails", fragment: "pg_try_advisory_lock",
-			outcome: "Administrator override cleanup lock failed"},
+			outcome: "Administrator override cleanup lock failed", class: "admin_override_cleanup_lock"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCleanupFixture(t)
@@ -1385,7 +1545,7 @@ func TestCleanup_PassAndAuditFailureClasses(t *testing.T) {
 			assert.Equal(t, tc.outcome, r.runPass(t)["msg"])
 			seen, _ := hook.Report()
 			require.Equal(t, 1, seen, "the fault fired")
-			assert.Equal(t, []string{"admin_override_cleanup_discovery"}, r.failureClasses(t))
+			assert.Equal(t, []string{tc.class}, r.failureClasses(t))
 			allow, _ := overrideBits(t, f.ts.DB, overrideID)
 			assert.Equal(t, cleanupBit62, allow, "the failed pass changed nothing")
 			assert.Empty(t, revocations(t, f.ts.DB, f.channelID))

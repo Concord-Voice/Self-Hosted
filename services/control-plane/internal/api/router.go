@@ -3252,6 +3252,9 @@ func NewRouter(
 	// BEFORE presenceCloser, which closes the executor, and so before the
 	// caller's hub.Shutdown. Its own cancel, rather than the lifecycle context
 	// alone, keeps that wait from depending on the caller cancelling first.
+	// Stopping rolls back a channel that has not committed, and the wait is
+	// bounded by rbac.AdministratorOverrideCleanupStopWait, so the runner can
+	// never take the presence drain's share of the shutdown budget (D-P23).
 	cleanupCtx, stopAdministratorOverrideCleanup := context.WithCancel(lifecycleCtx)
 	waitAdministratorOverrideCleanup := func() {}
 	if !dependencies.DisableAdministratorOverrideCleanup {
@@ -3261,7 +3264,7 @@ func NewRouter(
 	closePresenceWorkers = func() {
 		readinessProber.Stop()
 		stopAdministratorOverrideCleanup()
-		waitAdministratorOverrideCleanup()
+		rbac.AwaitAdministratorOverrideCleanupStop(waitAdministratorOverrideCleanup, rbac.AdministratorOverrideCleanupStopWait, log)
 		presenceCloser()
 		authHandler.CloseRecoveryJobs()
 	}

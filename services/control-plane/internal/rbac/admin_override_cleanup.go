@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/lib/pq"
 )
 
@@ -22,19 +23,27 @@ import (
 const auditActionAdministratorOverrideRevoked = "channel_override_administrator_revoked"
 
 // failure_class literals of the administrator override cleanup (#452 §7.1).
-// Discovery belongs to the pass loop; the other four belong to the
-// per-channel transaction below.
+// Discovery and the single-flight lock belong to the pass loop; the next four
+// belong to the per-channel transaction below; stop_overran belongs to the
+// shutdown wait (AwaitAdministratorOverrideCleanupStop).
 const (
 	failureClassAdminOverrideCleanupDiscovery       = "admin_override_cleanup_discovery"
+	failureClassAdminOverrideCleanupLock            = "admin_override_cleanup_lock"
 	failureClassAdminOverrideCleanupCapture         = "admin_override_cleanup_capture"
 	failureClassAdminOverrideCleanupWrite           = "admin_override_cleanup_write"
 	failureClassAdminOverrideCleanupCommitAmbiguous = "admin_override_cleanup_commit_ambiguous"
 	failureClassAdminOverrideCleanupAudit           = "admin_override_cleanup_audit"
+	failureClassAdminOverrideCleanupStopOverran     = "admin_override_cleanup_stop_overran"
 )
 
 // errNothingToClean reports that a channel holds no bit-62 override row the
 // cleanup may change. Its transaction rolls back with no rotation.
 var errNothingToClean = errors.New("no administrator override bits to clean")
+
+// errAdministratorOverrideCleanupStopped reports that shutdown cancelled a
+// channel before its commit. The transaction rolled back, nothing was written,
+// and nothing is logged: a stop is not a failure (D-P23).
+var errAdministratorOverrideCleanupStopped = errors.New("administrator override cleanup stopped by shutdown")
 
 // administratorOverrideStrip is one override row that
 // stripChannelAdministratorBitsTx changed: its values before and after.
@@ -262,14 +271,21 @@ func (h *Handler) logAdministratorStrips(
 // with the next channel. An audit failure after a confirmed commit is logged
 // and not returned, because the authority change stands.
 //
-// Each stage has its own context, all detached from ctx's cancellation: the
-// capture and transaction run under administratorOverrideCleanupTransactionBudget,
-// the post-commit completion bounds itself (10 s), and the audit rows run
-// under administratorOverrideCleanupAuditBudget. So a slow stage never expires
-// a later one, and a committed strip is never left without its audit rows
-// because an earlier stage used up a shared deadline.
+// Shutdown stops the channel before its commit (D-P23). The capture and the
+// transaction run on ctx, the runner's context, capped at
+// administratorOverrideCleanupTransactionBudget, so a shutdown cancellation
+// rolls back a channel that has not committed. Such a channel writes nothing,
+// logs no failure_class and returns errAdministratorOverrideCleanupStopped;
+// the next boot retries it. A COMMIT in flight at the cancellation takes the
+// ambiguous-commit path, which is fail-closed.
+//
+// Everything after a commit runs detached from ctx's cancellation, each stage
+// under its own bound: the post-commit completion bounds itself (10 s), and
+// the audit rows run under administratorOverrideCleanupAuditBudget. So a slow
+// stage never expires a later one, and a committed strip is never left
+// without its audit rows because an earlier stage used up a shared deadline.
 func (h *Handler) cleanChannelAdministratorOverrides(ctx context.Context, serverID, channelID string) error {
-	ctx = context.WithoutCancel(ctx)
+	postCtx := context.WithoutCancel(ctx)
 	txCtx, cancelTx := context.WithTimeout(ctx, administratorOverrideCleanupTransactionBudget)
 	defer cancelTx()
 	channelIDs := []string{channelID}
@@ -305,16 +321,21 @@ func (h *Handler) cleanChannelAdministratorOverrides(ctx context.Context, server
 	)
 	switch {
 	case err == nil:
-	case errors.Is(err, errNothingToClean), errors.Is(err, ErrNotMember):
-		// ErrNotMember here is only the vanished server: no principals are
-		// passed, so the server row lock is its one source.
-		return errNothingToClean
 	case errors.Is(err, errAmbiguousAuthorityCommit):
 		h.log.Error("Administrator override cleanup commit is ambiguous",
 			"failure_class", failureClassAdminOverrideCleanupCommitAmbiguous,
 			"server_id", serverID, "channel_id", channelID, "error", err)
-		h.completeAmbiguousCategoryOverrideCommit(ctx, serverID, channelIDs)
+		h.completeAmbiguousCategoryOverrideCommit(postCtx, serverID, channelIDs)
 		return err
+	case ctx.Err() != nil:
+		// Shutdown, not a failure: the transaction rolled back and the next
+		// boot retries the channel. Checked before the nothing-to-clean case,
+		// so a cancelled read is never taken for an empty channel.
+		return errAdministratorOverrideCleanupStopped
+	case errors.Is(err, errNothingToClean), errors.Is(err, ErrNotMember):
+		// ErrNotMember here is only the vanished server: no principals are
+		// passed, so the server row lock is its one source.
+		return errNothingToClean
 	case !writeStarted:
 		h.log.Error("Administrator override cleanup capture failed",
 			"failure_class", failureClassAdminOverrideCleanupCapture,
@@ -327,10 +348,11 @@ func (h *Handler) cleanChannelAdministratorOverrides(ctx context.Context, server
 		return err
 	}
 
-	// The completion and the audit run on ctx, which no stage's deadline
-	// shortens: the completion bounds itself, and the audit takes its own.
-	h.CompleteChannelAuthorityMutationWithRotations(ctx, serverID, channelIDs, plan, rotations, deniedByChannel)
-	auditCtx, cancelAudit := context.WithTimeout(ctx, administratorOverrideCleanupAuditBudget)
+	// The completion and the audit run on postCtx, which neither shutdown nor
+	// any stage's deadline shortens: the completion bounds itself, and the
+	// audit takes its own.
+	h.CompleteChannelAuthorityMutationWithRotations(postCtx, serverID, channelIDs, plan, rotations, deniedByChannel)
+	auditCtx, cancelAudit := context.WithTimeout(postCtx, administratorOverrideCleanupAuditBudget)
 	defer cancelAudit()
 	if err := h.auditAdministratorStrips(auditCtx, serverID, nil, strips, rotations); err != nil {
 		h.log.Error("Administrator override cleanup audit failed",
@@ -354,11 +376,11 @@ const (
 	// server visibility advisory lock, the login-family writer barrier and the
 	// row locks, the strip, the fence and COMMIT. It does not cover the
 	// post-commit completion, which takes its own 10 s context, or the audit
-	// rows, which take administratorOverrideCleanupAuditBudget. It runs over a
-	// context shutdown does not cancel, so a started channel can commit; the
-	// presence_workers shutdown stage (awaitStage) is what bounds shutdown. A
-	// channel that runs out rolls back, or takes the ambiguous-commit path if
-	// COMMIT was in flight, and is retried on the next pass.
+	// rows, which take administratorOverrideCleanupAuditBudget. It caps the
+	// runner's context, which shutdown cancels, so a channel that has not
+	// committed rolls back at shutdown (D-P23). A channel that runs out rolls
+	// back, or takes the ambiguous-commit path if COMMIT was in flight, and is
+	// retried on the next pass.
 	administratorOverrideCleanupTransactionBudget = 30 * time.Second
 	// administratorOverrideCleanupAuditBudget bounds the audit rows of one
 	// channel. It is detached from the transaction budget and from the
@@ -366,7 +388,43 @@ const (
 	administratorOverrideCleanupAuditBudget = 10 * time.Second
 	// administratorOverrideCleanupUnlockBudget bounds the session unlock.
 	administratorOverrideCleanupUnlockBudget = 5 * time.Second
+	// AdministratorOverrideCleanupStopWait bounds how long shutdown waits for
+	// the runner after cancelling it (D-P23). A channel that has committed
+	// still runs its detached completion (10 s) and audit (10 s), which can
+	// outlast this wait. Then the closer logs admin_override_cleanup_stop_overran
+	// and closes the presence workers anyway: the closed executor abandons the
+	// late plan (fail-closed), the hub is still up during that stage, and the
+	// key revocation rows are already committed; only the audit row can be
+	// lost. It is pinned at no more than half of the drain budget left after
+	// the HTTP drain (TestCleanupStopWaitFitsDrainBudget).
+	AdministratorOverrideCleanupStopWait = 5 * time.Second
 )
+
+// AwaitAdministratorOverrideCleanupStop calls wait, the function
+// StartAdministratorOverrideCleanup returned, after the caller has cancelled
+// the runner's context, and returns when wait returns or after stopWait,
+// whichever is first. When stopWait runs out it logs
+// admin_override_cleanup_stop_overran and returns false; the runner's
+// goroutine keeps running its detached tail. Shutdown passes
+// AdministratorOverrideCleanupStopWait.
+func AwaitAdministratorOverrideCleanupStop(wait func(), stopWait time.Duration, log *logger.Logger) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wait()
+	}()
+	timer := time.NewTimer(stopWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		log.Error("Administrator override cleanup did not stop within its shutdown wait; closing the presence workers",
+			"failure_class", failureClassAdminOverrideCleanupStopOverran,
+			"stop_wait_ms", stopWait.Milliseconds())
+		return false
+	}
+}
 
 // administratorOverrideCleanupLockDomain is the domain of the runner's session
 // advisory key. It is disjoint from "rbac_visibility_capture\x00", so the
@@ -418,9 +476,11 @@ type administratorOverrideChannel struct {
 // visibility lock. A failed channel is logged with its failure_class and
 // retried on the next pass. Nothing is fatal.
 //
-// Start it only after h is fully wired. To stop it, cancel ctx, then call
-// wait before the presence executor's Close and before hub.Shutdown: the
-// post-commit effects of a cleaned channel deliver through both.
+// Start it only after h is fully wired. To stop it, cancel ctx, then wait for
+// it through AwaitAdministratorOverrideCleanupStop before the presence
+// executor's Close and before hub.Shutdown: the post-commit effects of a
+// cleaned channel deliver through both. Cancelling rolls back a channel that
+// has not committed (D-P23).
 func StartAdministratorOverrideCleanup(ctx context.Context, h *Handler, interval time.Duration) (wait func()) {
 	return StartAdministratorOverrideCleanupAfter(ctx, h, AdministratorOverrideCleanupFirstDelay, interval)
 }
@@ -456,7 +516,7 @@ func (h *Handler) runAdministratorOverrideCleanupPass(ctx context.Context) bool 
 	if err != nil {
 		if ctx.Err() == nil {
 			h.log.Error("Administrator override cleanup could not reserve its lock connection",
-				"failure_class", failureClassAdminOverrideCleanupDiscovery, "error", err)
+				"failure_class", failureClassAdminOverrideCleanupLock, "error", err)
 		}
 		return false
 	}
@@ -473,7 +533,7 @@ func (h *Handler) runAdministratorOverrideCleanupPass(ctx context.Context) bool 
 	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&acquired); err != nil {
 		if ctx.Err() == nil {
 			h.log.Error("Administrator override cleanup lock failed",
-				"failure_class", failureClassAdminOverrideCleanupDiscovery, "error", err)
+				"failure_class", failureClassAdminOverrideCleanupLock, "error", err)
 		}
 		return false
 	}
@@ -531,11 +591,12 @@ func (h *Handler) releaseAdministratorOverrideCleanupLock(ctx context.Context, c
 // many failed. errNothingToClean is a success that cleaned nothing: the
 // channel had no row left by the time its transaction read it.
 //
-// A channel that has started is not cancelled by shutdown, so it can finish
-// its commit, its post-commit completion and its audit rows. Each of those
-// stages has its own bound (see cleanChannelAdministratorOverrides). The pass
-// checks for shutdown between channels, and the presence_workers shutdown
-// stage bounds how long shutdown waits for a channel in progress.
+// Shutdown cancels ctx (D-P23). A channel that has not committed then rolls
+// back and returns errAdministratorOverrideCleanupStopped, and the pass
+// returns ctx's error, so a cancelled pass logs no outcome and never counts as
+// a pass that found nothing. A channel that has committed finishes its
+// detached completion and audit rows (see cleanChannelAdministratorOverrides),
+// and the closer waits for that at most AdministratorOverrideCleanupStopWait.
 func (h *Handler) cleanAdministratorOverrideChannels(ctx context.Context) (found, cleaned, failed int, err error) {
 	var cursor administratorOverrideChannel
 	for {
@@ -553,11 +614,18 @@ func (h *Handler) cleanAdministratorOverrideChannels(ctx context.Context) (found
 			case err == nil:
 				cleaned++
 			case errors.Is(err, errNothingToClean):
+			case errors.Is(err, errAdministratorOverrideCleanupStopped):
+				// Shutdown: neither cleaned nor failed, and nothing logged.
+				return found, cleaned, failed, ctx.Err()
 			default:
 				// cleanChannelAdministratorOverrides logged it with its
 				// failure_class. The next pass retries the channel.
 				failed++
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			// Shutdown after the batch's last channel: still a cancelled pass.
+			return found, cleaned, failed, err
 		}
 		if len(batch) < administratorOverrideCleanupBatch {
 			return found, cleaned, failed, nil

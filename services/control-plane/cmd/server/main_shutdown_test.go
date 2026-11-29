@@ -418,12 +418,24 @@ func TestShutdownControlPlaneWaitsForHTTPDrain(t *testing.T) {
 // closer, BEFORE that closer closes the presence executor. shutdownControlPlane
 // runs the closer before hub.Shutdown (pinned above), so the runner is also
 // awaited before the hub. The cleanup's post-commit effects deliver through
-// both, so a channel the runner has started must finish while they are open.
+// both, so a channel that has committed finishes while they are open.
+//
+// Since D-P23 (final review I1) the stop cancels a channel that has not
+// committed, and the wait is bounded by rbac.AdministratorOverrideCleanupStopWait,
+// so the runner can no longer hold the presence_workers stage past the drain
+// budget.
 //
 // Two halves. The source pin fixes the order inside the closer, which no
 // behaviour of an idle executor can show. The behavioural half drives the real
 // NewRouter closer while the runner's first pass is blocked mid-transaction:
-// the closer must not return until that channel has committed.
+// the closer must return within the stop wait, and the blocked channel must
+// roll back and log no failure_class.
+//
+// The behavioural half waits through the production first delay (30 s). A
+// router dependency for the first delay would make it fast, but would add a
+// test-only knob to production wiring; the slow test is accepted instead
+// (final review Minor 12). The rbac runner tests drive
+// StartAdministratorOverrideCleanupAfter directly with no delay.
 func TestShutdownOrdering_CleanupBeforePresenceClose(t *testing.T) {
 	t.Run("source: the closer stops and awaits the runner before presenceCloser", func(t *testing.T) {
 		raw, err := os.ReadFile(filepath.Join("..", "..", "internal", "api", "router.go")) // #nosec G304 -- fixed test-only source path
@@ -445,15 +457,17 @@ func TestShutdownOrdering_CleanupBeforePresenceClose(t *testing.T) {
 		require.Greater(t, end, 0)
 		body := source[bodyAt : bodyAt+end]
 		stop := strings.Index(body, "stopAdministratorOverrideCleanup()")
-		wait := strings.Index(body, "waitAdministratorOverrideCleanup()")
+		wait := strings.Index(body,
+			"rbac.AwaitAdministratorOverrideCleanupStop(waitAdministratorOverrideCleanup, rbac.AdministratorOverrideCleanupStopWait, log)")
 		presence := strings.Index(body, "presenceCloser()")
 		// require, not assert: a missing line is -1, which would pass Less.
 		require.GreaterOrEqual(t, stop, 0, "the closer cancels the runner")
-		require.Greater(t, wait, stop, "then awaits it")
+		require.Greater(t, wait, stop, "then awaits it, bounded by the stop wait")
 		require.Greater(t, presence, wait, "and only then closes the presence workers")
+		require.NotContains(t, body, "waitAdministratorOverrideCleanup()", "the closer never waits on the runner unbounded")
 	})
 
-	t.Run("behaviour: the closer waits for the runner's in-flight channel", func(t *testing.T) {
+	t.Run("behaviour: the closer stops the runner's blocked channel within the stop wait", func(t *testing.T) {
 		ts := testhelpers.SetupTestServer(t)
 		owner := ts.CreateTestUser(t, "shutdowncleanupowner")
 		member := ts.CreateTestUser(t, "shutdowncleanupmember")
@@ -511,36 +525,45 @@ func TestShutdownOrdering_CleanupBeforePresenceClose(t *testing.T) {
 		}, rbac.AdministratorOverrideCleanupFirstDelay+30*time.Second, 50*time.Millisecond,
 			"the runner's first pass never reached the purge")
 
+		// The blocker stays held: the closer must return on the stop alone.
 		done := make(chan struct{})
 		go func() { closer(); close(done) }()
 		select {
 		case <-done:
-			t.Fatal("the presence closer returned while the cleanup runner's channel was in flight")
-		case <-time.After(time.Second):
+		case <-time.After(rbac.AdministratorOverrideCleanupStopWait + 5*time.Second):
+			t.Fatal("the presence closer did not return within the stop wait while the runner's channel was blocked")
 		}
 		require.NoError(t, blocker.Rollback())
-		select {
-		case <-done:
-		case <-time.After(20 * time.Second):
-			t.Fatal("the presence closer never returned after the runner's channel finished")
-		}
 
-		require.Contains(t, logs.String(), `"msg":"Administrator override cleanup pass finished"`,
-			"the runner's pass ended before the closer returned")
+		require.NotContains(t, logs.String(), `"failure_class":"admin_override_cleanup_`,
+			"a stopped channel is not a failure, and it stopped within the wait")
+		require.NotContains(t, logs.String(), `"msg":"Administrator override cleanup pass finished"`,
+			"a cancelled pass logs no outcome")
 		var allow int64
 		require.NoError(t, ts.DB.QueryRow(
 			`SELECT allow FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`,
 			channelID, member.ID).Scan(&allow))
-		require.Zero(t, allow, "the in-flight channel committed during shutdown")
-		var revocations, audits int
+		require.Equal(t, int64(rbac.PermAdministrator), allow, "the blocked channel rolled back")
+		var revocations, audits, keys int
 		require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM key_revocations WHERE channel_id = $1`, channelID).Scan(&revocations))
-		require.Equal(t, 1, revocations)
+		require.Zero(t, revocations)
+		require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1`, channelID).Scan(&keys))
+		require.Equal(t, 2, keys, "no key purged")
 		require.NoError(t, ts.DB.QueryRow(`
 			SELECT COUNT(*) FROM audit_log
-			WHERE server_id = $1 AND action = 'channel_override_administrator_revoked' AND actor_id IS NULL`,
+			WHERE server_id = $1 AND action = 'channel_override_administrator_revoked'`,
 			serverID).Scan(&audits))
-		require.Equal(t, 1, audits, "with its audit row, written before the closer returned")
+		require.Zero(t, audits)
 	})
+}
+
+// TestCleanupStopWaitFitsDrainBudget pins D-P23's bound: the closer's wait for
+// the cleanup runner takes at most half of the drain budget left after the
+// HTTP drain, so the presence drain and the hub stage keep the rest.
+func TestCleanupStopWaitFitsDrainBudget(t *testing.T) {
+	require.Equal(t, 5*time.Second, rbac.AdministratorOverrideCleanupStopWait)
+	require.LessOrEqual(t, 2*rbac.AdministratorOverrideCleanupStopWait, shutdownDrainBudget-shutdownHTTPBudget,
+		"the stop wait must be at most half of shutdownDrainBudget - shutdownHTTPBudget")
 }
 
 func TestShutdownControlPlaneDrainsHTTPBeforeCancellingAttestation(t *testing.T) {
