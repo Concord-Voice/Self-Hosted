@@ -296,10 +296,10 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
 - **Depends on:** 1.18, 1.19
 - **Tests:**
   - `TestCategorySync_MasksVoiceOnlyForTextChildren_NoViewChange`.
-  - `TestCategorySync_VoiceChildKeepsVoiceBits`.
+  - `TestCategorySync_VoiceChildKeepsVoiceBits`: a voice child keeps the voice-only bits and loses bit 10 from the category copy (D-M12).
   - `TestTypeChange_VoiceToText_StripsVoiceOnlyNoKeyRevocation`.
   - `TestTypeChange_SkipsBit62AndMoveGrantRows`.
-  - `TestTypeChange_TextToVoiceAndTextBulletin_NoRowChange`.
+  - `TestTypeChange_TextToVoiceStripsBit10Only` (D-M12: bit 10 cleared, every other row bit kept) and `TestTypeChange_TextToBulletin_NoRowChange`. B4b already added `TestUpdateChannel_TextToVoiceMasksBit10AndKeepsVoiceBits`, `TestUpdateChannel_SyncedVoiceToTextInPlaceMasksOverridesToTextSet` and `TestUpdateChannel_TextToBulletinLeavesOverridesUntouched` in internal/channels/type_change_strip_452_test.go; extend those rather than duplicate them.
   - `TestCleanup_MasksRowToChannelType`.
 - **Evidence:** all pass with `-race`.
 
