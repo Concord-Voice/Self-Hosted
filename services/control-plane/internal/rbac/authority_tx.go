@@ -692,7 +692,9 @@ func (h *Handler) FencePostStateLossTx(
 // FencePostStateLossAsSystemTx is FencePostStateLossTx for a background job
 // that has no human initiator. The caller contract is the same. The
 // revocations it records have revoked_by NULL and reason
-// permission_revocation.
+// permission_revocation. Its one caller today is the administrator override
+// cleanup runner in this package; it stays exported, as the #452 spec asks,
+// for background VIEW-loss jobs in other packages (final review Minor 11).
 func (h *Handler) FencePostStateLossAsSystemTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -703,6 +705,11 @@ func (h *Handler) FencePostStateLossAsSystemTx(
 	return h.fencePostStateLossTx(ctx, tx, serverID, revocationActor{system: true}, channelIDs, write)
 }
 
+// fencePostStateLossTx is the body of FencePostStateLossTx and
+// FencePostStateLossAsSystemTx. It captures the channels' durable key
+// candidates before write runs, runs write (the caller's authority DML), then
+// revokes the keys of every candidate who lost VIEW through
+// revokeDeniedChannelKeyCandidatesTx, attributed to actor, all in tx (I3).
 func (h *Handler) fencePostStateLossTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -902,16 +909,23 @@ type revocationActor struct {
 // empty actor ID, which keyrotation inserts as SQL NULL.
 func canonicalRevocationScope(serverID string, actor revocationActor) (string, string, error) {
 	if !actor.system {
-		serverID, actorID, _, err := canonicalPermissionIDs(serverID, actor.id, "")
-		return serverID, actorID, err
+		canonicalServerID, canonicalActorID, _, err := canonicalPermissionIDs(serverID, actor.id, "")
+		return canonicalServerID, canonicalActorID, err
 	}
-	serverID, err := requestid.Canonical(serverID)
+	canonicalServerID, err := requestid.Canonical(serverID)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid server ID: %w", err)
 	}
-	return serverID, "", nil
+	return canonicalServerID, "", nil
 }
 
+// revokeDeniedChannelKeyCandidatesTx is the body of
+// RevokeDeniedChannelKeyCandidatesTx and of the fence, for a user or the
+// system actor. For each channel it filters the captured key candidates
+// against the channel's VIEW as this transaction now sees it, then records one
+// key revocation (the successor epoch) and purges the wrapped and pending key
+// material of every candidate who lost VIEW, attributed to actor (I3). It
+// returns the rotations and, per channel, the users it purged.
 func (h *Handler) revokeDeniedChannelKeyCandidatesTx(
 	ctx context.Context,
 	tx *sql.Tx,
