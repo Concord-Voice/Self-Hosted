@@ -6,8 +6,8 @@
 -- RESTORE RULE. The restore does not read channels. Per column it uses one keep
 -- mask on every row, whatever the channel's type is now or was at the up:
 --   allow  x | (prior & ~(494927360 | bit 30 | bit 62))   the union of the type
---          allow keeps, so an allow the up KEPT (voice-only bits on a voice channel) is never re-added
---          to a channel that is now text.
+--          allow keeps, so an allow the up KEPT (voice-only bits on a voice
+--          channel) is never re-added to a channel that is now text.
 --   deny   x | (prior & ~(222361608 | bit 30 | bit 62))   the intersection of the
 --          text and voice deny keeps (222362632 & 494926344); putting a deny back
 --          only narrows access, so over-restoring one is safe.
