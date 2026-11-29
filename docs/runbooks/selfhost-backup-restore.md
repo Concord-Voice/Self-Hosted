@@ -116,4 +116,21 @@ WHERE (c.type <> 'voice' AND (o.deny & 512) <> 0 AND (o.deny & 1024) = 0)
    OR (c.type = 'voice' AND (o.deny & 1024) <> 0 AND (o.deny & 512) = 0);
 ```
 
+Until the cleanup runner completes, each of its passes runs the same query and logs one ERROR line with `failure_class` `admin_override_cleanup_view_bit_drift`, a `count` and up to 100 `channel_ids`. That catches a type change committed during the migration or early in the overlap. The runner repairs nothing, and it stops after its first pass that finds nothing to clean, which can come while the overlap is still running. So run the query after cutover regardless.
+
+Right after cutover, also review two values an old process could write during the overlap. The Manage Permissions bit (bit 30) is accepted: an old process can write it only for an Administrator (on an override) or the owner (on a role), and both can grant it anyway once it is enforced. List the rows that hold it:
+
+```sql
+SELECT 'channel', id FROM channel_permission_overrides WHERE ((allow|deny) & 1073741824) <> 0
+UNION ALL SELECT 'category', id FROM category_permission_overrides WHERE ((allow|deny) & 1073741824) <> 0
+UNION ALL SELECT 'role', id FROM roles WHERE (permissions & 1073741824) <> 0;
+```
+
+A Manage Channel allow (bit 3) that an old process writes after the migration's strip escapes that strip and becomes a live channel-scoped Manage Channel grant once channel-scoped management is enforced. Its writer held server-wide Manage Channels or Administrator. Review the rows newest first:
+
+```sql
+SELECT id, channel_id, updated_at FROM channel_permission_overrides WHERE (allow & 8) <> 0 ORDER BY updated_at DESC;
+SELECT id, category_id, updated_at FROM category_permission_overrides WHERE (allow & 8) <> 0 ORDER BY updated_at DESC;
+```
+
 To roll back to a release before 000209, use the rollback above: check out the previous commit, then restore the backup that `update` took. The restore returns the database to its pre-000209 state, which also removes the receipts. The self-host image ships no `migrate` binary and publishes no Postgres port, so there is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree can run the 000209 down; its restore limits are in the migrations rules.
