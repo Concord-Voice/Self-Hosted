@@ -96,9 +96,10 @@ local-database results and their limits are recorded in `SOURCE-BUILD.md`.
 The proposed next recipe is
 `RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280`. It changes only the
 upstream `go.mod` and `go.sum`, updating AMQP to 1.14.0, go-jose/v4 to 4.1.6,
-x/net to 0.62.0 and their resolved transitive requirements. It retains Go
-1.26.10, BuildKit 0.34.1, the existing runtime base, Buildx and runtime
-interfaces. Its exact source identities and reproduction commands are in
+x/net to 0.62.0 and their resolved transitive requirements. The publisher
+uses BuildKit 0.34.2 for the Brotli fix in CVE-2026-111497. Go 1.26.10, the
+runtime base, Buildx and runtime interfaces stay the same. The exact source
+identities and reproduction commands are in
 `SOURCE-BUILD.md`. This is a candidate for design/security review, not an
 extension of the previous release's legal approval. No source application,
 authentication, consumer or host change is included.
