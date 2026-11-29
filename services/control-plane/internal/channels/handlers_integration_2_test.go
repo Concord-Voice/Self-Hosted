@@ -529,18 +529,15 @@ func TestUpdateChannelEdgeCases(t *testing.T) {
 		assert.Equal(t, "fire", channel["emoji"])
 	})
 
-	t.Run("ChangeType", func(t *testing.T) {
+	t.Run("ChangeTypeIsRefused", func(t *testing.T) {
 		newCh := ts.CreateTestChannel(t, serverID, "type-change-ch")
 		w := ts.DoRequest("PATCH", pathChannelsPrefix+newCh, map[string]interface{}{
 			"name": "now-voice",
 			"type": "voice",
 		}, testhelpers.AuthHeaders(user.AccessToken))
-		assert.Equal(t, http.StatusOK, w.Code)
-
-		var body map[string]interface{}
-		testhelpers.ParseJSON(t, w, &body)
-		channel := testhelpers.JSONField[map[string]interface{}](t, body, keyChannel)
-		assert.Equal(t, "voice", channel["type"])
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.JSONEq(t, `{"error":"Channel type cannot be changed"}`, w.Body.String())
+		assert.Equal(t, 1, rowCount(t, ts, `SELECT COUNT(*) FROM channels WHERE id = $1 AND type = 'text' AND name = 'type-change-ch'`, newCh))
 	})
 }
 

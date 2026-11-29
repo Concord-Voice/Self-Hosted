@@ -134,7 +134,8 @@ func roleDenyActor(t *testing.T, f rs5Fixture) string {
 // names the bit AND bit 62. Raw bit 62 bypasses overrides, so neither applies.
 func adminDenyActor(t *testing.T, f rs5Fixture) string {
 	id, _ := f.member(t, rbac.PermAdministrator)
-	f.ts.CreateChannelOverride(t, f.channelID, "user", id, 0,
+	// A legacy row: the no_admin CHECKs refuse a new bit-62 write.
+	f.ts.CreateLegacyChannelOverride(t, f.channelID, "user", id, 0,
 		int64(rbac.PermManageAllMessages|rbac.PermAdministrator))
 	return id
 }
