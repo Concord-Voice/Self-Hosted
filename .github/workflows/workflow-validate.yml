@@ -6,18 +6,16 @@ name: Workflow Validate
 # Trust contract: ../../[internal]specs/2026-10-02-3569-trusted-workflow-validation-design.md.
 # Failure patterns consulted: ../../[internal]workflow-failure-patterns.md (P2/P3/P5/P14).
 
+# Validate same-repo revisions directly: GITHUB_TOKEN-applied labels cannot
+# trigger another workflow. The trusted helper emits no comment for non-workflow changes.
 on:
   pull_request_target:
-    types: [labeled, synchronize]
+    types: [opened, synchronize, reopened, labeled]
     branches: [main]
 
 permissions:
   contents: read
   pull-requests: none
-
-concurrency:
-  group: workflow-validate-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 
 jobs:
   notify-fork-pr:
@@ -26,6 +24,9 @@ jobs:
       github.event.pull_request.base.ref == 'main'
       && contains(github.event.pull_request.labels.*.name, 'workflow-validation: dispatch')
       && github.event.pull_request.head.repo.full_name != github.repository
+    concurrency:
+      group: workflow-validate-fork-notice-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -51,8 +52,12 @@ jobs:
     name: Analyze changed workflows
     if: |
       github.event.pull_request.base.ref == 'main'
-      && contains(github.event.pull_request.labels.*.name, 'workflow-validation: dispatch')
+      && (github.event.action != 'labeled' || github.event.label.name == 'workflow-validation: dispatch')
       && github.event.pull_request.head.repo.full_name == github.repository
+    # Ordinary label events skip this job and cannot cancel an active analysis.
+    concurrency:
+      group: workflow-validate-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
