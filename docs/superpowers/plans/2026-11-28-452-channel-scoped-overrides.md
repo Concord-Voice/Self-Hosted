@@ -266,7 +266,8 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
 - **Evidence:** build passes. `grep -n "INSERT INTO channel_permission_overrides" internal/rbac/handlers.go` shows only the upsert and these two masked copies.
 
 ### Task 1.19: Strip on a voice-to-text type change, and mask in the cleanup
-- **Files:**
+- **Superseded in part by spec D-P25 (Mark, 2026-11-29).** The server refuses every type change, so the type-change strip and rewrite (`StripChannelOverridesToTypeTx`, later `RewriteChannelOverridesToTypeTx` and its helpers) are removed and the `moveSyncedChannel` call is dropped. Only the cleanup mask below stands. The Phase 8 fix wave replaces this task's type-change half with: `UpdateChannel` answers 400 `{"error":"Channel type cannot be changed"}` when `req.Type` differs from the stored type, re-checked against the locked row inside the write transaction.
+- **Files (original):**
   - `internal/rbac/override_catalog.go`: exported `StripChannelOverridesToTypeTx(ctx, tx, channelID, channelType string) (int64, error)`. It skips bit-62 rows and `move_granted` rows.
   - `internal/channels/handlers.go`: call it inside the `moveSyncedChannel` transaction, after the type `UPDATE`, whenever the type crosses the voice boundary (voice to non-voice, or non-voice to voice, D-M12) and the request does not re-copy the rows from a category (`!syncMove`), masking to the new type's set. Resolve U13 first.
   - `internal/rbac/admin_override_cleanup.go`: the cleanup `UPDATE` also masks to `OverridablePermissionsForChannelType(type)`.
@@ -285,12 +286,13 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
   - `TestValidateOverrideBits_VoiceChannelAcceptsTextAndVoice`.
   - `TestValidateOverrideBits_CategoryAcceptsUnion`.
   - `TestTypeBits400_UnauthorizedGets403NotTypeLeak`.
-  - `TestTypeBits400_DecidedUnderChannelLock`: a concurrent voice-to-text change serializes, and the loser gets the 400.
+  - `TestTypeBits400_DecidedUnderChannelLock`: a concurrent voice-to-text change serializes, and the loser gets the 400. Under spec D-P25 the new binary makes no type change, so this pins the in-transaction check against the locked row only.
   - `TestMigrationStrip_TextChannelVoiceBitsStripped_VoiceChannelKept`.
   - `TestMigrationDown_PerTypeRestore_NeverRestoresBit30`.
 - **Evidence:** all pass with `-race`.
 
 ### Task 1.21: Sync, type-change and cleanup tests
+- **Type-change tests superseded by spec D-P25.** The `TestTypeChange_*` items and the `internal/channels/type_change_strip_452_test.go` rewrite tests go away with the code they tested; the replacements are a type-change 400 test (every direction, text↔bulletin included, nothing written), a locked-row re-check test, and a group move that keeps the synced-move path. The sync and cleanup items stand.
 - **Files:** the `internal/rbac/` sync and cleanup test files, and an `internal/channels/` type-change test file.
 - **Owner:** test-writer
 - **Depends on:** 1.18, 1.19
@@ -547,8 +549,12 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
   - `TestReceiptTableDropped_DownRecreatesEmpty`
 - **Evidence:** all pass.
 
-### Task 3.3: (dropped) Keep the request-side conferral arms
-- Spec §7.3 step 2 now keeps `overrideAllowFires`' request branch and `categoryCopyFires`: Security#71 makes them live again with in-catalog dangerous bits. No code change in PR 3.
+### Task 3.3: Remove `categoryCopyFires`, keep the request branch of `overrideAllowFires`
+- **Files:** `internal/rbac/override_gates.go`: remove `categoryCopyFires` and the statement it runs, and keep only the request branch of `overrideAllowFires` (spec §7.3 step 2, D-P13). Security#71 makes that branch live again when it adds its in-catalog bits 33-35 to `dangerousGrantPermissions`. RS4 (`internal/rbac/role_gates.go`) is not touched.
+- **Owner:** backend-developer
+- **Depends on:** none in PR 3
+- **Tests:** added by Task 3.4.
+- **Evidence:** build passes. `grep -rn categoryCopyFires internal/` finds nothing.
 
 ### Task 3.4: Gate regression test
 - **Files:** the `internal/rbac/` gate test files.
@@ -556,12 +562,13 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
 - **Depends on:** none in PR 3
 - **Tests:**
   - `TestRS4StillCountsBits3And30OnOverrides`
+  - The category upsert's gate statement trace is unchanged apart from the removed copy-arm read (spec §11 PR 3: "the conferral arms are removed with an unchanged gate statement trace").
 - **Evidence:** passes.
 
 ### Task 3.5: PR 3 docs
 - **Files:**
   - `.claude/rules/domains/migrations.md`: register entry with the NOT VALID end state.
-  - `.claude/rules/domains/backend.md`: the request-side arms kept for in-catalog dangerous bits, RS4 kept.
+  - `.claude/rules/domains/backend.md`: `categoryCopyFires` removed, the request branch of `overrideAllowFires` kept for in-catalog dangerous bits, RS4 kept (spec §10).
   - The self-hosted upgrade runbook: the manual VALIDATE step after `admin_override_cleanup_complete`.
 - **Owner:** docs-writer
 - **Depends on:** 3.1
