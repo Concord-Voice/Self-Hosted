@@ -4898,3 +4898,92 @@ func TestGetAuditLog_BitfieldWireForm(t *testing.T) {
 		assert.Equal(t, "string", storedType, "a new audit row stores the bitfield as a string, so no unregistered reader can round it")
 	})
 }
+
+// TestOverrideWriteAndChannelDeleteStillRevokeKeys pins the key-revocation
+// regression criterion of #452 (plan Task 1.12, spec U5).
+//
+// U5, resolved from the code: an override write records its revocation through
+// FencePostStateLossTx -> revokeDeniedChannelKeyCandidatesTx ->
+// keyrotation.RecordKeyRevocationAndPurgeUsersTx, which inserts one
+// key_revocations row per channel (reason permission_revocation, revoked_by the
+// actor) and deletes the channel_keys and pending_key_requests rows of every
+// candidate who fails the fresh SQL VIEW check. A channel delete calls no
+// revocation helper: deleteChannelTx runs DELETE FROM channels, and
+// channel_keys, pending_key_requests and key_revocations all reference
+// channels(id) ON DELETE CASCADE (migrations 000014, 000035). So the delete
+// purges every key row of the channel, keeps no revocation row for it, and
+// writes none on any other channel.
+func TestOverrideWriteAndChannelDeleteStillRevokeKeys(t *testing.T) {
+	ts, owner, member, serverID := setupOwnerAndMember(t)
+	keyed := func(t *testing.T, name string) string {
+		t.Helper()
+		channelID := ts.CreateTestChannel(t, serverID, name)
+		for _, userID := range []string{owner.ID, member.ID} {
+			_, err := ts.DB.Exec(
+				`INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version) VALUES ($1, $2, 'a2V5', 1)`,
+				channelID, userID)
+			require.NoError(t, err)
+		}
+		_, err := ts.DB.Exec(`INSERT INTO pending_key_requests (channel_id, user_id) VALUES ($1, $2)`, channelID, member.ID)
+		require.NoError(t, err)
+		return channelID
+	}
+	pending := func(t *testing.T, channelID string) int {
+		t.Helper()
+		var n int
+		require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1`, channelID).Scan(&n))
+		return n
+	}
+	denyMember := func(t *testing.T, channelID string, deny rbac.Permission) {
+		t.Helper()
+		w := ts.DoRequest("PUT", channelOverridesPath(channelID), map[string]interface{}{
+			"target_type": "user", "target_id": member.ID, "allow": "0", "deny": bitsJSON(int64(deny)),
+		}, testhelpers.AuthHeaders(owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	ownerRevocation := []revocationRecord{{
+		revokedEpoch: 1, successorEpoch: 2, reason: "permission_revocation",
+		revokedBy: sql.NullString{String: owner.ID, Valid: true},
+	}}
+	both := []string{owner.ID, member.ID}
+	if both[1] < both[0] {
+		both[0], both[1] = both[1], both[0]
+	}
+
+	t.Run("an override write that removes VIEW revokes and purges", func(t *testing.T) {
+		channelID := keyed(t, "revoke-view")
+		denyMember(t, channelID, rbac.PermViewTextChannels)
+
+		assert.Equal(t, ownerRevocation, revocations(t, ts.DB, channelID),
+			"one revocation row, epoch 1 -> 2, attributed to the actor")
+		assert.Equal(t, []string{owner.ID}, keyHolders(t, ts.DB, channelID), "the member's wrapped key is purged")
+		assert.Zero(t, pending(t, channelID), "the member's pending key request is purged")
+	})
+
+	t.Run("CONTROL: an override write that keeps VIEW rotates and purges nothing", func(t *testing.T) {
+		channelID := keyed(t, "revoke-keep")
+		denyMember(t, channelID, rbac.PermSendMessages)
+
+		assert.Equal(t, ownerRevocation, revocations(t, ts.DB, channelID), "the epoch still advances once")
+		assert.Equal(t, both, keyHolders(t, ts.DB, channelID), "the member keeps VIEW and their key")
+		assert.Equal(t, 1, pending(t, channelID))
+	})
+
+	t.Run("a channel delete purges every key row and records no revocation", func(t *testing.T) {
+		channelID := keyed(t, "delete-me")
+		denyMember(t, channelID, rbac.PermSendMessages) // gives the channel a revocation row to cascade
+		require.Len(t, revocations(t, ts.DB, channelID), 1)
+		sibling := keyed(t, "delete-sibling")
+
+		w := ts.DoRequest("DELETE", pathChannelsPrefix+channelID, nil, testhelpers.AuthHeaders(owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		assert.Zero(t, storedOverrideCount(t, ts, "channels", "id", channelID), "the channel is gone")
+		assert.Empty(t, keyHolders(t, ts.DB, channelID), "every wrapped key of the channel is purged")
+		assert.Zero(t, pending(t, channelID), "every pending key request of the channel is purged")
+		assert.Empty(t, revocations(t, ts.DB, channelID), "the channel's revocation rows cascade with it")
+		assert.Empty(t, revocations(t, ts.DB, sibling), "the delete records no revocation on another channel")
+		assert.Equal(t, both, keyHolders(t, ts.DB, sibling), "and purges no other channel's keys")
+		assert.Equal(t, 1, pending(t, sibling))
+	})
+}

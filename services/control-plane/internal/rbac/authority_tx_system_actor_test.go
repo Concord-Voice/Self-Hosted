@@ -118,7 +118,7 @@ func TestFencePostStateLossAsSystem_NullRevokedByReasonPermissionRevocation(t *t
 	assert.Zero(t, f.keyCount(t, tx), "the denied member's durable key is purged")
 }
 
-func TestFencePostStateLoss_UserActorWritesRevokedByThatUser(t *testing.T) {
+func TestFencePostStateLossTx_UserActorWritesRevokedByThatUser(t *testing.T) {
 	f := newSystemActorFixture(t)
 	tx := f.begin(t)
 
@@ -143,6 +143,7 @@ func TestCanonicalPermissionIDsStillRejectsEmptyUser(t *testing.T) {
 		tx := f.begin(t)
 		_, _, err := f.h.FencePostStateLossTx(ctx, tx, f.serverID, "", []string{f.channelID}, f.denyView(tx))
 		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid user ID", "the refusal comes from canonicalPermissionIDs")
 		assert.Zero(t, f.revocation(t, tx).count, "an empty user actor records no revocation")
 		assert.Equal(t, 1, f.keyCount(t, tx), "and purges no key")
 	})
@@ -152,14 +153,22 @@ func TestCanonicalPermissionIDsStillRejectsEmptyUser(t *testing.T) {
 		_, _, err := f.h.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, f.serverID, "", []string{f.channelID},
 			ChannelKeyCandidates{f.channelID: {f.member}})
 		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid user ID", "the refusal comes from canonicalPermissionIDs")
 		assert.Zero(t, f.revocation(t, tx).count)
 	})
 
+	// No override is written here, so the member keeps VIEW: the call rotates
+	// the channel epoch once (the fence rotates every affected channel) and
+	// purges nothing.
 	t.Run("CONTROL: a valid user actor succeeds", func(t *testing.T) {
 		tx := f.begin(t)
-		_, _, err := f.h.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, f.serverID, f.actor, []string{f.channelID},
+		rotations, denied, err := f.h.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, f.serverID, f.actor, []string{f.channelID},
 			ChannelKeyCandidates{f.channelID: {f.member}})
 		require.NoError(t, err)
+		assert.Len(t, rotations, 1, "one rotation for the one channel")
+		assert.Empty(t, denied[f.channelID], "the member keeps VIEW, so nobody is denied")
+		assert.Equal(t, 1, f.revocation(t, tx).count, "exactly one revocation row: the unconditional epoch fence")
+		assert.Equal(t, 1, f.keyCount(t, tx), "the member keeps VIEW, so the key is retained")
 	})
 }
 
@@ -185,4 +194,19 @@ func TestFencePostStateLossAsSystem_RejectsMalformedServerIDLikeUserPath(t *test
 			assert.Zero(t, f.revocation(t, userTx).count)
 		})
 	}
+
+	// CONTROL: the same calls with the fixture's valid server ID succeed on
+	// both paths, so the refusals above come from the server ID alone.
+	t.Run("CONTROL: a valid server ID succeeds on both paths", func(t *testing.T) {
+		sysTx := f.begin(t)
+		_, _, sysErr := f.h.FencePostStateLossAsSystemTx(ctx, sysTx, f.serverID, []string{f.channelID}, f.denyView(sysTx))
+		require.NoError(t, sysErr)
+		assert.Equal(t, 1, f.revocation(t, sysTx).count)
+		require.NoError(t, sysTx.Rollback())
+
+		userTx := f.begin(t)
+		_, _, userErr := f.h.FencePostStateLossTx(ctx, userTx, f.serverID, f.actor, []string{f.channelID}, f.denyView(userTx))
+		require.NoError(t, userErr)
+		assert.Equal(t, 1, f.revocation(t, userTx).count)
+	})
 }
