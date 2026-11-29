@@ -104,9 +104,10 @@ Compose consumer still pins `823f9aa2bd62`; publication did not update it.
 
 The candidate below responds to the fresh post-publication scan. It updates
 AMQP to 1.14.0, go-jose/v4 to 4.1.6 and x/net to 0.62.0, with the resolved
-transitive changes listed below. The previous module floors remain satisfied;
-Go 1.26.10, the BuildKit 0.34.1 pin, runtime base, Buildx, compilation flags,
-ports, authentication, volumes and license files remain unchanged. This candidate
+transitive changes listed below. It refreshes the BuildKit pin to 0.34.2 for
+CVE-2026-111497. The previous module floors remain satisfied. Go 1.26.10, the
+runtime base, Buildx, compilation flags, ports, authentication, volumes and
+license files remain unchanged. This candidate
 is unpublished and has no release-specific legal approval. Security/design
 review and that explicit approval must precede any publisher dispatch; consumer
 updates and live cutover keep their separate gates.
@@ -119,7 +120,7 @@ updates and live cutover keep their separate gates.
 | Manifest directives | `go 1.26.0`, `toolchain go1.26.10` |
 | Deliberately unchanged | `github.com/prometheus/prometheus v0.303.0`; `go.opentelemetry.io/otel/sdk v1.44.0` |
 | Go builder | `golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af` |
-| BuildKit | `moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c` |
+| BuildKit | `moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe` |
 | Derivative tree | `02a0f6c098c96088d2e46d7fb19286d79269d674` |
 | Derivative commit | `c7d942fa52807929e119bcb4531e21d099ccd1a8` |
 | Derivative tag | `RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280` |
