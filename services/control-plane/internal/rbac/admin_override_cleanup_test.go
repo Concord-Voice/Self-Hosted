@@ -505,14 +505,20 @@ func cleanupAdvisoryKey() int64 {
 	return int64(binary.BigEndian.Uint64(digest[:8])) //nolint:gosec // bit-preserving conversion, as production does
 }
 
+// cleanupLockHeldWhere matches a granted cleanup advisory lock, given the
+// key's high and low 32 bits as $1 and $2. An advisory lock is scoped to its
+// database, so the predicate names this one: another database on the same
+// server can hold the same key.
+const cleanupLockHeldWhere = `
+	WHERE locktype = 'advisory' AND granted AND objsubid = 1
+	  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+	  AND classid::bigint = $1 AND objid::bigint = $2`
+
 func cleanupAdvisoryLockHolders(t *testing.T, db *sql.DB) int {
 	t.Helper()
 	key := uint64(cleanupAdvisoryKey()) //nolint:gosec // bit-preserving
 	var n int
-	require.NoError(t, db.QueryRow(`
-		SELECT COUNT(*) FROM pg_locks
-		WHERE locktype = 'advisory' AND granted AND objsubid = 1
-		  AND classid::bigint = $1 AND objid::bigint = $2`,
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM pg_locks`+cleanupLockHeldWhere,
 		int64(key>>32), int64(key&0xffffffff)).Scan(&n)) //nolint:gosec // 32-bit halves fit
 	return n
 }
@@ -1227,10 +1233,7 @@ func armLockHolderCapture(hook *stmthook.Hook, observer *sql.DB, fault error) fu
 	var pid int
 	key := uint64(cleanupAdvisoryKey()) //nolint:gosec // bit-preserving
 	hook.Arm([]string{"pg_advisory_unlock"}, func() error {
-		return observer.QueryRow(`
-			SELECT pid FROM pg_locks
-			WHERE locktype = 'advisory' AND granted AND objsubid = 1
-			  AND classid::bigint = $1 AND objid::bigint = $2`,
+		return observer.QueryRow(`SELECT pid FROM pg_locks`+cleanupLockHeldWhere,
 			int64(key>>32), int64(key&0xffffffff)).Scan(&pid) //nolint:gosec // 32-bit halves fit
 	}, fault)
 	return func(t *testing.T) int {
