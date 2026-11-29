@@ -350,7 +350,23 @@ func requireAdminAudit(t *testing.T, row adminAuditRow, overrideID, channelID, t
 	allowBefore, denyBefore, allow, deny int64, channelDeleted bool,
 ) {
 	t.Helper()
-	assert.False(t, row.actorID.Valid, "the cleanup runner audits with a NULL actor (D-P11)")
+	requireAdminAuditBy(t, row, nil, overrideID, channelID, targetType, targetID,
+		allowBefore, denyBefore, allow, deny, channelDeleted)
+}
+
+// requireAdminAuditBy is requireAdminAudit with the expected actor: nil for
+// the runner and the role writers (D-P11, §7.1 "Role writers"), the acting
+// user for the three override writers that strip inline.
+func requireAdminAuditBy(t *testing.T, row adminAuditRow, actorID *string,
+	overrideID, channelID, targetType, targetID string,
+	allowBefore, denyBefore, allow, deny int64, channelDeleted bool,
+) {
+	t.Helper()
+	if actorID == nil {
+		assert.False(t, row.actorID.Valid, "audited with a NULL actor (D-P11), got %q", row.actorID.String)
+	} else {
+		assert.Equal(t, sql.NullString{String: *actorID, Valid: true}, row.actorID, "audited with the acting user")
+	}
 	assert.Equal(t, "channel", row.target)
 	assert.Equal(t, channelID, row.targetID)
 	assert.Equal(t, map[string]any{
@@ -1383,4 +1399,554 @@ func TestCleanup_PassAndAuditFailureClasses(t *testing.T) {
 		assert.Equal(t, []revocationRecord{{revokedEpoch: 1, successorEpoch: 2, reason: "permission_revocation"}},
 			revocations(t, f.ts.DB, f.channelID), "and so does its rotation")
 	})
+}
+
+// Catalog literals from the #452 spec, by value.
+const (
+	cleanupCText  = int64(0x4D40FC08) // C_text
+	cleanupCVoice = int64(0x5D7FFA08) // C_voice
+	cleanupC      = int64(0x5D7FFE08) // C
+)
+
+// The runner masks each stripped row to its own channel's type set (D-M11,
+// D-M12): a row holding the whole union C keeps C_text on a text or bulletin
+// channel and C_voice on a voice channel, so a voice row loses bit 10 and a
+// non-voice row loses every voice-only bit. T4a's tests cover one voice-only
+// allow on a text row and a voice row that keeps Join Voice; none covers
+// bulletin, the deny column, or bit 10 on a voice row.
+func TestCleanup_MasksRowToChannelType(t *testing.T) {
+	f := newCleanupFixture(t)
+	bulletin := f.ts.CreateTestChannel(t, f.serverID, "cleanup-bulletin")
+	_, err := f.ts.DB.Exec(`UPDATE channels SET type = 'bulletin' WHERE id = $1`, bulletin)
+	require.NoError(t, err)
+	voice := f.ts.CreateVoiceChannel(t, f.serverID, "cleanup-voice-mask")
+	unheld := f.ts.CreateTestRole(t, f.serverID, "cleanup-unheld", 1, 0)
+	want := map[string]int64{f.channelID: cleanupCText, bulletin: cleanupCText, voice: cleanupCVoice}
+	rows := map[string]string{}
+	for channelID := range want {
+		rows[channelID] = f.legacyRow(t, channelID, "role", unheld, cleanupBit62|cleanupC, cleanupC)
+	}
+	r := newCleanupRunner(t, f.ts, f.ts.DB)
+
+	requirePassCounts(t, r.runPass(t), 3, 3, 0)
+
+	byOverride := adminAuditByOverride(t, f.ts.DB, f.serverID)
+	require.Len(t, byOverride, 3)
+	for channelID, set := range want {
+		allow, deny := overrideBits(t, f.ts.DB, rows[channelID])
+		assert.Equal(t, [2]int64{set, set}, [2]int64{allow, deny}, "channel %s", channelID)
+		requireAdminAudit(t, byOverride[rows[channelID]], rows[channelID], channelID, "role", unheld,
+			cleanupBit62|cleanupC, cleanupC, set, set, false)
+	}
+	assert.Equal(t, cleanupC&^cleanupCVoice, cleanupViewText, "the voice row lost exactly bit 10")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Inline strip in the admin writers (#452 §7.1 "Inline strip in admin
+// writers", "Role writers"). A request cannot carry bit 62, so a writer that
+// rewrites or removes a row holding a bit-62 deny, or that changes which
+// roles a member holds, would otherwise unmask or confer a legacy bit-62
+// allow. Each writer strips first, inside its fenced write.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// adminPoller resolves one member's channel permissions (Go engine, no cache)
+// in a loop and counts every sample that carries bit 62.
+type adminPoller struct {
+	stop               chan struct{}
+	done               chan struct{}
+	samples, superuser atomic.Int32
+}
+
+func startAdminPoller(t *testing.T, resolver *rbac.Resolver, serverID, userID, channelID string) *adminPoller {
+	t.Helper()
+	p := &adminPoller{stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(p.done)
+		for {
+			select {
+			case <-p.stop:
+				return
+			default:
+			}
+			perms, err := resolver.ResolveEffectivePermissionsFresh(context.Background(), serverID, userID, channelID)
+			if err == nil {
+				p.samples.Add(1)
+				if perms&rbac.PermAdministrator != 0 {
+					p.superuser.Add(1)
+				}
+			}
+		}
+	}()
+	require.Eventually(t, func() bool { return p.samples.Load() > 0 }, 5*time.Second, time.Millisecond,
+		"the poller resolves before the write")
+	return p
+}
+
+// finish takes one more sample after the write, stops the poller and asserts
+// that no sample, before, during or after the write, carried bit 62.
+func (p *adminPoller) finish(t *testing.T) {
+	t.Helper()
+	after := p.samples.Load()
+	require.Eventually(t, func() bool { return p.samples.Load() > after }, 5*time.Second, time.Millisecond,
+		"the poller resolves after the write")
+	close(p.stop)
+	<-p.done
+	assert.Zero(t, p.superuser.Load(), "no resolve at any point saw Administrator")
+}
+
+func adminAuditByOverride(t *testing.T, db *sql.DB, serverID string) map[string]adminAuditRow {
+	t.Helper()
+	out := map[string]adminAuditRow{}
+	for _, row := range adminAuditRows(t, db, serverID) {
+		id, ok := row.metadata["override_id"].(string)
+		require.True(t, ok, "override_id is a string: %v", row.metadata)
+		out[id] = row
+	}
+	return out
+}
+
+func resolvesAdministrator(t *testing.T, r *rbac.Resolver, serverID, userID, channelID string) bool {
+	t.Helper()
+	perms, err := r.ResolveEffectivePermissionsFresh(context.Background(), serverID, userID, channelID)
+	require.NoError(t, err)
+	return perms&rbac.PermAdministrator != 0
+}
+
+func overrideRowState(t *testing.T, db *sql.DB, id string) (allow, deny int64, updatedAt time.Time) {
+	t.Helper()
+	require.NoError(t, db.QueryRow(
+		`SELECT allow, deny, updated_at FROM channel_permission_overrides WHERE id = $1`, id,
+	).Scan(&allow, &deny, &updatedAt))
+	return allow, deny, updatedAt
+}
+
+func overrideExists(t *testing.T, db *sql.DB, id string) bool {
+	t.Helper()
+	var exists bool
+	require.NoError(t, db.QueryRow(`SELECT EXISTS(SELECT 1 FROM channel_permission_overrides WHERE id = $1)`, id).Scan(&exists))
+	return exists
+}
+
+// ordinaryRow inserts a row through the constraints and returns its id.
+func (f *cleanupFixture) ordinaryRow(t *testing.T, channelID, targetType, targetID string, allow, deny int64) string {
+	t.Helper()
+	f.ts.CreateChannelOverride(t, channelID, targetType, targetID, allow, deny)
+	var id string
+	require.NoError(t, f.ts.DB.QueryRow(
+		`SELECT id FROM channel_permission_overrides WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`,
+		channelID, targetType, targetID).Scan(&id))
+	return id
+}
+
+// requireUntouched asserts a row kept its values and was not rewritten.
+func requireUntouched(t *testing.T, db *sql.DB, id string, allow, deny int64, before time.Time) {
+	t.Helper()
+	gotAllow, gotDeny, after := overrideRowState(t, db, id)
+	assert.Equal(t, [2]int64{allow, deny}, [2]int64{gotAllow, gotDeny}, "the row keeps its bits")
+	assert.True(t, after.Equal(before), "the row is not rewritten")
+}
+
+// legacyPair seeds the I7 shape on the fixture's text channel: a role the
+// member holds carries a bit-62 allow, and the member's own row carries a
+// bit-62 deny (plus Send Messages) that masks it.
+func (f *cleanupFixture) legacyPair(t *testing.T) (roleID, roleRow, userRow string) {
+	t.Helper()
+	roleID = f.ts.CreateTestRole(t, f.serverID, "legacy-admin-pair", 1, 0)
+	f.ts.AssignRoleToUser(t, f.serverID, f.member.ID, roleID)
+	roleRow = f.legacyRow(t, f.channelID, "role", roleID, cleanupBit62, 0)
+	userRow = f.legacyRow(t, f.channelID, "user", f.member.ID, 0, cleanupBit62|int64(rbac.PermSendMessages))
+	return roleID, roleRow, userRow
+}
+
+// Rewriting a user row whose bit-62 deny masks a role's bit-62 allow: the
+// request cannot carry bit 62, so without the inline strip the rewrite would
+// drop the deny and unmask the allow. The strip clears both first.
+func TestUpsert_RemovingBit62DenyNeverUnmasksRoleAllow62(t *testing.T) {
+	send := int64(rbac.PermSendMessages)
+	attach := int64(rbac.PermAttachFiles)
+
+	t.Run("the pair is stripped inside the rewrite", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		r := newCleanupRunner(t, f.ts, f.ts.DB)
+		roleID, roleRow, userRow := f.legacyPair(t)
+		require.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID),
+			"precondition: the user deny masks the role allow")
+
+		poller := startAdminPoller(t, r.resolver, f.serverID, f.member.ID, f.channelID)
+		w := putOverride(f.ts, channelOverridesPath(f.channelID), f.owner.AccessToken, f.member.ID, "0", bitsJSON(attach))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		poller.finish(t)
+
+		allow, deny := overrideBits(t, f.ts.DB, roleRow)
+		assert.Equal(t, [2]int64{0, 0}, [2]int64{allow, deny}, "the role's bit-62 allow is gone")
+		allow, deny = overrideBits(t, f.ts.DB, userRow)
+		assert.Equal(t, [2]int64{0, attach}, [2]int64{allow, deny}, "the user row holds the request's values")
+		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
+
+		audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
+		require.Len(t, audit, 2)
+		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, roleRow, f.channelID, "role", roleID,
+			cleanupBit62, 0, 0, 0, false)
+		requireAdminAuditBy(t, audit[userRow], &f.owner.ID, userRow, f.channelID, "user", f.member.ID,
+			0, cleanupBit62|send, 0, send, false)
+	})
+
+	t.Run("control: with no bit-62 row the other rows are untouched", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		roleID := f.ts.CreateTestRole(t, f.serverID, "ordinary-role", 1, 0)
+		f.ts.AssignRoleToUser(t, f.serverID, f.member.ID, roleID)
+		roleRow := f.ordinaryRow(t, f.channelID, "role", roleID, send, 0)
+		f.ordinaryRow(t, f.channelID, "user", f.member.ID, 0, send)
+		_, _, before := overrideRowState(t, f.ts.DB, roleRow)
+
+		w := putOverride(f.ts, channelOverridesPath(f.channelID), f.owner.AccessToken, f.member.ID, "0", bitsJSON(attach))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		requireUntouched(t, f.ts.DB, roleRow, send, 0, before)
+		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID))
+	})
+}
+
+// Deleting a user row whose bit-62 deny masks a role's bit-62 allow strips
+// the pair inside the delete's fenced write.
+func TestDeleteChannelOverride_Bit62DenyStripsPairInline(t *testing.T) {
+	send := int64(rbac.PermSendMessages)
+
+	t.Run("the pair is stripped before the delete", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		r := newCleanupRunner(t, f.ts, f.ts.DB)
+		roleID, roleRow, userRow := f.legacyPair(t)
+
+		poller := startAdminPoller(t, r.resolver, f.serverID, f.member.ID, f.channelID)
+		w := f.ts.DoRequest("DELETE", channelOverridePath(f.channelID, userRow), nil, testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		poller.finish(t)
+
+		assert.False(t, overrideExists(t, f.ts.DB, userRow), "the user row is deleted")
+		allow, deny := overrideBits(t, f.ts.DB, roleRow)
+		assert.Equal(t, [2]int64{0, 0}, [2]int64{allow, deny}, "the role's bit-62 allow is gone")
+		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
+
+		audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
+		require.Len(t, audit, 2)
+		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, roleRow, f.channelID, "role", roleID,
+			cleanupBit62, 0, 0, 0, false)
+		requireAdminAuditBy(t, audit[userRow], &f.owner.ID, userRow, f.channelID, "user", f.member.ID,
+			0, cleanupBit62|send, 0, send, false)
+	})
+
+	t.Run("control: with no bit-62 row the other rows are untouched", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		roleID := f.ts.CreateTestRole(t, f.serverID, "ordinary-role", 1, 0)
+		roleRow := f.ordinaryRow(t, f.channelID, "role", roleID, send, 0)
+		userRow := f.ordinaryRow(t, f.channelID, "user", f.member.ID, 0, send)
+		_, _, before := overrideRowState(t, f.ts.DB, roleRow)
+
+		w := f.ts.DoRequest("DELETE", channelOverridePath(f.channelID, userRow), nil, testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		assert.False(t, overrideExists(t, f.ts.DB, userRow))
+		requireUntouched(t, f.ts.DB, roleRow, send, 0, before)
+		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID))
+	})
+}
+
+// Deleting a category override cascades to its synced children's copies. A
+// child copy carrying a bit-62 deny that masks a role's bit-62 allow is
+// stripped with it before the cascade deletes the copy.
+func TestCategoryDeleteCascade_Bit62DenyStripsPairInline(t *testing.T) {
+	send := int64(rbac.PermSendMessages)
+
+	// syncedCategory puts the fixture's channel in a synced category whose
+	// member row (deny Send Messages) is copied onto it, and returns the
+	// category, its override id and the child's copy.
+	syncedCategory := func(t *testing.T, f *cleanupFixture) (catID, catOverride, childRow string) {
+		t.Helper()
+		catID = createTestCategory(t, f.ts, f.serverID, "cascade-strip")
+		assignChannelToCategory(t, f.ts, f.channelID, catID, true)
+		w := putOverride(f.ts, categoryOverridesPath(catID), f.owner.AccessToken, f.member.ID, "0", bitsJSON(send))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.NoError(t, f.ts.DB.QueryRow(
+			`SELECT id FROM category_permission_overrides WHERE category_id = $1`, catID).Scan(&catOverride))
+		require.NoError(t, f.ts.DB.QueryRow(
+			`SELECT id FROM channel_permission_overrides WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2`,
+			f.channelID, f.member.ID).Scan(&childRow))
+		return catID, catOverride, childRow
+	}
+
+	t.Run("the child's pair is stripped before the cascade", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		r := newCleanupRunner(t, f.ts, f.ts.DB)
+		catID, catOverride, childRow := syncedCategory(t, f)
+		// Legacy state on the child: its copy also carries a bit-62 deny, and
+		// a role the member holds carries a bit-62 allow.
+		f.ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
+			_, err := tx.Exec(`UPDATE channel_permission_overrides SET deny = deny | $2 WHERE id = $1`, childRow, cleanupBit62)
+			return err
+		})
+		roleID := f.ts.CreateTestRole(t, f.serverID, "legacy-admin-cascade", 1, 0)
+		f.ts.AssignRoleToUser(t, f.serverID, f.member.ID, roleID)
+		roleRow := f.legacyRow(t, f.channelID, "role", roleID, cleanupBit62, 0)
+		require.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID),
+			"precondition: the child's deny masks the role allow")
+
+		poller := startAdminPoller(t, r.resolver, f.serverID, f.member.ID, f.channelID)
+		w := f.ts.DoRequest("DELETE", categoryOverridePath(catID, catOverride), nil, testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		poller.finish(t)
+
+		assert.False(t, overrideExists(t, f.ts.DB, childRow), "the cascade deletes the child's copy")
+		allow, deny := overrideBits(t, f.ts.DB, roleRow)
+		assert.Equal(t, [2]int64{0, 0}, [2]int64{allow, deny}, "the role's bit-62 allow is gone")
+		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
+
+		audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
+		require.Len(t, audit, 2)
+		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, roleRow, f.channelID, "role", roleID,
+			cleanupBit62, 0, 0, 0, false)
+		requireAdminAuditBy(t, audit[childRow], &f.owner.ID, childRow, f.channelID, "user", f.member.ID,
+			0, cleanupBit62|send, 0, send, false)
+	})
+
+	t.Run("control: with no bit-62 row the other rows are untouched", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		catID, catOverride, childRow := syncedCategory(t, f)
+		roleID := f.ts.CreateTestRole(t, f.serverID, "ordinary-role", 1, 0)
+		roleRow := f.ordinaryRow(t, f.channelID, "role", roleID, send, 0)
+		_, _, before := overrideRowState(t, f.ts.DB, roleRow)
+
+		w := f.ts.DoRequest("DELETE", categoryOverridePath(catID, catOverride), nil, testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		assert.False(t, overrideExists(t, f.ts.DB, childRow))
+		requireUntouched(t, f.ts.DB, roleRow, send, 0, before)
+		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID))
+	})
+}
+
+// roleWriterPair seeds a member holding role D, whose bit-62 deny on the
+// fixture's channel masks the bit-62 allow of role A, which the member also
+// holds. Removing D from the member, by unassignment or deletion, would unmask
+// A's allow without the role-writer strip.
+func (f *cleanupFixture) roleWriterPair(t *testing.T) (denyRole, allowRole, denyRow, allowRow string) {
+	t.Helper()
+	denyRole = f.ts.CreateTestRole(t, f.serverID, "legacy-deny-62", 1, 0)
+	allowRole = f.ts.CreateTestRole(t, f.serverID, "legacy-allow-62", 2, 0)
+	f.ts.AssignRoleToUser(t, f.serverID, f.member.ID, denyRole)
+	f.ts.AssignRoleToUser(t, f.serverID, f.member.ID, allowRole)
+	denyRow = f.legacyRow(t, f.channelID, "role", denyRole, 0, cleanupBit62)
+	allowRow = f.legacyRow(t, f.channelID, "role", allowRole, cleanupBit62, 0)
+	return denyRole, allowRole, denyRow, allowRow
+}
+
+// roleWriterControl seeds a role E the member holds with an ordinary row, and
+// beside it on the same channel a bit-62 deny of a role F nobody holds. A
+// writer acting on E strips only channels where E has a bit-62 row, so F's
+// row must stay as it is.
+func (f *cleanupFixture) roleWriterControl(t *testing.T, assignE bool) (roleE, foreignRow string, before time.Time) {
+	t.Helper()
+	roleE = f.ts.CreateTestRole(t, f.serverID, "ordinary-e", 1, 0)
+	if assignE {
+		f.ts.AssignRoleToUser(t, f.serverID, f.member.ID, roleE)
+	}
+	f.ordinaryRow(t, f.channelID, "role", roleE, int64(rbac.PermSendMessages), 0)
+	roleF := f.ts.CreateTestRole(t, f.serverID, "legacy-f", 2, 0)
+	foreignRow = f.legacyRow(t, f.channelID, "role", roleF, 0, cleanupBit62)
+	_, _, before = overrideRowState(t, f.ts.DB, foreignRow)
+	return roleE, foreignRow, before
+}
+
+func memberHoldsRole(t *testing.T, f *cleanupFixture, roleID string) bool {
+	t.Helper()
+	var held bool
+	require.NoError(t, f.ts.DB.QueryRow(
+		`SELECT EXISTS(SELECT 1 FROM member_roles WHERE server_id = $1 AND user_id = $2 AND role_id = $3)`,
+		f.serverID, f.member.ID, roleID).Scan(&held))
+	return held
+}
+
+// requireRolePairStripped asserts both role rows lost bit 62 and the two
+// audit rows carry a NULL actor (§7.1 "Role writers").
+func requireRolePairStripped(t *testing.T, f *cleanupFixture, denyRole, allowRole, denyRow, allowRow string) {
+	t.Helper()
+	allow, deny := overrideBits(t, f.ts.DB, allowRow)
+	assert.Equal(t, [2]int64{0, 0}, [2]int64{allow, deny}, "A's bit-62 allow is gone")
+	audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
+	require.Len(t, audit, 2)
+	requireAdminAudit(t, audit[allowRow], allowRow, f.channelID, "role", allowRole, cleanupBit62, 0, 0, 0, false)
+	requireAdminAudit(t, audit[denyRow], denyRow, f.channelID, "role", denyRole, 0, cleanupBit62, 0, 0, false)
+}
+
+func TestUnassignRole_Bit62DenyRole_NoSuperuser(t *testing.T) {
+	t.Run("unassigning the deny role strips the channel first", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		r := newCleanupRunner(t, f.ts, f.ts.DB)
+		denyRole, allowRole, denyRow, allowRow := f.roleWriterPair(t)
+		require.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID),
+			"precondition: D's deny masks A's allow")
+
+		poller := startAdminPoller(t, r.resolver, f.serverID, f.member.ID, f.channelID)
+		w := f.ts.DoRequest("DELETE", unassignRolePath(f.serverID, f.member.ID, denyRole), nil, testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		poller.finish(t)
+
+		assert.False(t, memberHoldsRole(t, f, denyRole), "D is unassigned")
+		allow, deny := overrideBits(t, f.ts.DB, denyRow)
+		assert.Equal(t, [2]int64{0, 0}, [2]int64{allow, deny}, "D's bit-62 deny is gone")
+		requireRolePairStripped(t, f, denyRole, allowRole, denyRow, allowRow)
+		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
+	})
+
+	t.Run("control: a role with no bit-62 row strips nothing", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		roleE, foreignRow, before := f.roleWriterControl(t, true)
+
+		w := f.ts.DoRequest("DELETE", unassignRolePath(f.serverID, f.member.ID, roleE), nil, testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		assert.False(t, memberHoldsRole(t, f, roleE))
+		requireUntouched(t, f.ts.DB, foreignRow, 0, cleanupBit62, before)
+		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID))
+	})
+}
+
+func TestDeleteRole_Bit62DenyRole_NoSuperuser(t *testing.T) {
+	t.Run("deleting the deny role strips the channel first", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		r := newCleanupRunner(t, f.ts, f.ts.DB)
+		denyRole, allowRole, denyRow, allowRow := f.roleWriterPair(t)
+
+		poller := startAdminPoller(t, r.resolver, f.serverID, f.member.ID, f.channelID)
+		w := f.ts.DoRequest("DELETE", rolePath(f.serverID, denyRole), nil, testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		poller.finish(t)
+
+		var roleLeft bool
+		require.NoError(t, f.ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM roles WHERE id = $1)`, denyRole).Scan(&roleLeft))
+		assert.False(t, roleLeft, "D is deleted")
+		allow, deny := overrideBits(t, f.ts.DB, denyRow)
+		assert.Equal(t, [2]int64{0, 0}, [2]int64{allow, deny}, "D's row stays, without its bit-62 deny")
+		requireRolePairStripped(t, f, denyRole, allowRole, denyRow, allowRow)
+		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
+	})
+
+	t.Run("control: a role with no bit-62 row strips nothing", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		roleE, foreignRow, before := f.roleWriterControl(t, true)
+
+		w := f.ts.DoRequest("DELETE", rolePath(f.serverID, roleE), nil, testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		requireUntouched(t, f.ts.DB, foreignRow, 0, cleanupBit62, before)
+		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID))
+	})
+}
+
+func TestAssignRole_Bit62AllowRole_NoConferral(t *testing.T) {
+	send := int64(rbac.PermSendMessages)
+
+	t.Run("assignment strips the role's bit-62 allow first", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		r := newCleanupRunner(t, f.ts, f.ts.DB)
+		allowRole := f.ts.CreateTestRole(t, f.serverID, "legacy-allow-assign", 1, 0)
+		allowRow := f.legacyRow(t, f.channelID, "role", allowRole, cleanupBit62|send, 0)
+
+		poller := startAdminPoller(t, r.resolver, f.serverID, f.member.ID, f.channelID)
+		w := f.ts.DoRequest("POST", assignRolePath(f.serverID, f.member.ID), map[string]interface{}{"role_id": allowRole},
+			testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		poller.finish(t)
+
+		assert.True(t, memberHoldsRole(t, f, allowRole), "the role is assigned")
+		allow, deny := overrideBits(t, f.ts.DB, allowRow)
+		assert.Equal(t, [2]int64{send, 0}, [2]int64{allow, deny}, "bit 62 leaves, Send Messages stays")
+		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
+		audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
+		require.Len(t, audit, 1)
+		requireAdminAudit(t, audit[allowRow], allowRow, f.channelID, "role", allowRole, cleanupBit62|send, 0, send, 0, false)
+	})
+
+	t.Run("a no-op assignment still strips", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		r := newCleanupRunner(t, f.ts, f.ts.DB)
+		allowRole := f.ts.CreateTestRole(t, f.serverID, "legacy-allow-held", 1, 0)
+		f.ts.AssignRoleToUser(t, f.serverID, f.member.ID, allowRole)
+		allowRow := f.legacyRow(t, f.channelID, "role", allowRole, cleanupBit62, 0)
+		require.True(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID),
+			"precondition: the legacy allow confers bit 62 on the holder")
+
+		w := f.ts.DoRequest("POST", assignRolePath(f.serverID, f.member.ID), map[string]interface{}{"role_id": allowRole},
+			testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		allow, deny := overrideBits(t, f.ts.DB, allowRow)
+		assert.Equal(t, [2]int64{0, 0}, [2]int64{allow, deny})
+		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
+		audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
+		require.Len(t, audit, 1)
+		requireAdminAudit(t, audit[allowRow], allowRow, f.channelID, "role", allowRole, cleanupBit62, 0, 0, 0, false)
+	})
+
+	t.Run("control: a role with no bit-62 row strips nothing", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		roleE, foreignRow, before := f.roleWriterControl(t, false)
+
+		w := f.ts.DoRequest("POST", assignRolePath(f.serverID, f.member.ID), map[string]interface{}{"role_id": roleE},
+			testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		assert.True(t, memberHoldsRole(t, f, roleE))
+		requireUntouched(t, f.ts.DB, foreignRow, 0, cleanupBit62, before)
+		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID))
+	})
+
+	// The actor holds Manage Roles and Manage Roles Assign above the role, so
+	// the route middleware and the pool pre-check pass; the request then parks
+	// on the guard's row lock while the role is raised above the actor, and
+	// the in-transaction verdict refuses it. The strip comes after that
+	// verdict, so nothing is written: no assignment, no strip, no audit row.
+	// A refused transaction rolls back, so committed state alone cannot tell
+	// "stripped, then refused" from "refused before the strip". The probe
+	// while the request is parked at the guard can: the override row must not
+	// be locked yet, because the strip takes it FOR UPDATE.
+	t.Run("a refused assignment writes nothing", func(t *testing.T) {
+		race := setupRoleRace(t)
+		channelID := race.ts.CreateTestChannel(t, race.serverID, "refused-assign")
+		race.ts.CreateLegacyChannelOverride(t, channelID, "role", race.roleID, cleanupBit62, 0)
+		var allowRow string
+		require.NoError(t, race.ts.DB.QueryRow(
+			`SELECT id FROM channel_permission_overrides WHERE channel_id = $1`, channelID).Scan(&allowRow))
+		_, _, before := overrideRowState(t, race.ts.DB, allowRow)
+
+		barrier := holdRoleRowBarrier(t, race.probe, race.roleID)
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			done <- race.ts.DoRequest("POST", assignRolePath(race.serverID, race.target.ID),
+				map[string]interface{}{"role_id": race.roleID}, testhelpers.AuthHeaders(race.actor.AccessToken))
+		}()
+		testdb.WaitForRowLockWaiter(t, race.probe, barrier.txID)
+		probeTx, err := race.probe.Begin()
+		require.NoError(t, err)
+		var lockedID string
+		lockErr := probeTx.QueryRow(
+			`SELECT id FROM channel_permission_overrides WHERE id = $1 FOR UPDATE NOWAIT`, allowRow).Scan(&lockedID)
+		require.NoError(t, probeTx.Rollback())
+		barrier.commitPositionRaise(t, race.roleID, raceRoleRaisedPos)
+		rec := <-done
+		require.NoError(t, lockErr, "parked at the guard, the request has not yet locked the override row to strip it")
+
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.False(t, race.assignmentExists(t), "no assignment")
+		requireUntouched(t, race.ts.DB, allowRow, cleanupBit62, 0, before)
+		assert.Empty(t, adminAuditRows(t, race.ts.DB, race.serverID), "no strip audit")
+		assert.Zero(t, rowCountOf(t, race.ts.DB, `SELECT COUNT(*) FROM key_revocations WHERE channel_id = $1`, channelID),
+			"no rotation")
+	})
+}
+
+func rowCountOf(t *testing.T, db *sql.DB, query string, args ...any) int {
+	t.Helper()
+	var n int
+	require.NoError(t, db.QueryRow(query, args...).Scan(&n))
+	return n
 }

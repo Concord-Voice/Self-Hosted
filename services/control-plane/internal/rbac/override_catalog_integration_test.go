@@ -1,8 +1,10 @@
 package rbac_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
 const (
@@ -224,4 +227,219 @@ func TestTypeBits400_DecidedUnderChannelLock(t *testing.T) {
 	// CONTROL: the same request on a channel that stays voice is accepted.
 	stays := ts.CreateVoiceChannel(t, serverID, "lock-stays-voice")
 	require.Equal(t, http.StatusOK, putOverride(ts, channelOverridesPath(stays), owner.AccessToken, member.ID, joinVoiceAllow, "0").Code)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Category-sync copy mask (#452 §7.1 "Category-sync copy mask", D-M11, D-M12).
+// Both copy statements mask each category row to the child's type set:
+// replaceCategoryOverridesForChannelsTx (reached by the category upsert) and
+// replaceChannelOverridesForSyncTx (reached by enabling sync).
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Catalog literals from the spec, by value, so no expectation below is derived
+// from the code under test.
+const (
+	syncCText  = int64(0x4D40FC08) // C_text
+	syncCVoice = int64(0x5D7FFA08) // C_voice
+	syncC      = int64(0x5D7FFE08) // C
+)
+
+// syncFixture is a server whose @everyone role lacks View Text Channels, so a
+// member's VIEW of a text or bulletin child comes only from bit 10 of an
+// override: a copy that dropped bit 10 there would remove VIEW and purge the
+// member's key. unheld is a role nobody holds; its category row carries the
+// whole union C in both columns.
+type syncFixture struct {
+	ts               *testhelpers.TestServer
+	owner, member    testhelpers.TestUser
+	serverID, catID  string
+	unheld           string
+	resolver         *rbac.Resolver
+	viewText, viewVc int64
+}
+
+func newSyncFixture(t *testing.T) *syncFixture {
+	t.Helper()
+	ts, owner, member, serverID := setupOwnerAndMember(t)
+	_, err := ts.DB.Exec(`UPDATE roles SET permissions = permissions & ~$2::bigint WHERE server_id = $1 AND is_default`,
+		serverID, int64(rbac.PermViewTextChannels))
+	require.NoError(t, err)
+	f := &syncFixture{
+		ts: ts, owner: owner, member: member, serverID: serverID,
+		catID:    createTestCategory(t, ts, serverID, "sync-mask"),
+		unheld:   ts.CreateTestRole(t, serverID, "sync-mask-unheld", 1, 0),
+		resolver: rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.New("test")),
+		viewText: int64(rbac.PermViewTextChannels), viewVc: int64(rbac.PermViewVoiceChannels),
+	}
+	_, err = ts.DB.Exec(`INSERT INTO category_permission_overrides (category_id, target_type, target_id, allow, deny)
+		VALUES ($1, 'role', $2, $3, $3)`, f.catID, f.unheld, syncC)
+	require.NoError(t, err)
+	return f
+}
+
+// child creates a channel of the given type in the category and gives the
+// owner and the member a durable key on it.
+func (f *syncFixture) child(t *testing.T, channelType string, synced bool) string {
+	t.Helper()
+	var id string
+	if channelType == "voice" {
+		id = f.ts.CreateVoiceChannel(t, f.serverID, "sync-"+channelType)
+	} else {
+		id = f.ts.CreateTestChannel(t, f.serverID, "sync-"+channelType)
+		_, err := f.ts.DB.Exec(`UPDATE channels SET type = $1 WHERE id = $2`, channelType, id)
+		require.NoError(t, err)
+	}
+	assignChannelToCategory(t, f.ts, id, f.catID, synced)
+	for _, userID := range []string{f.owner.ID, f.member.ID} {
+		_, err := f.ts.DB.Exec(
+			`INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version) VALUES ($1, $2, 'a2V5', 1)`, id, userID)
+		require.NoError(t, err)
+	}
+	return id
+}
+
+// seedCategoryUserRow writes the member's category row directly.
+func (f *syncFixture) seedCategoryUserRow(t *testing.T, allow, deny int64) {
+	t.Helper()
+	_, err := f.ts.DB.Exec(`INSERT INTO category_permission_overrides (category_id, target_type, target_id, allow, deny)
+		VALUES ($1, 'user', $2, $3, $4)`, f.catID, f.member.ID, allow, deny)
+	require.NoError(t, err)
+}
+
+func (f *syncFixture) putCategoryUserRow(t *testing.T, allow, deny int64) {
+	t.Helper()
+	w := putOverride(f.ts, categoryOverridesPath(f.catID), f.owner.AccessToken, f.member.ID, bitsJSON(allow), bitsJSON(deny))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+func (f *syncFixture) enableSync(t *testing.T, channelID string) {
+	t.Helper()
+	w := f.ts.DoRequest("PUT", channelPermSyncPath(channelID), map[string]interface{}{"sync_permissions": true},
+		testhelpers.AuthHeaders(f.owner.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+// rowOn reads one target's override row on a channel as {allow, deny}.
+func (f *syncFixture) rowOn(t *testing.T, channelID, targetType, targetID string) [2]int64 {
+	t.Helper()
+	var r [2]int64
+	require.NoError(t, f.ts.DB.QueryRow(`
+		SELECT allow, deny FROM channel_permission_overrides
+		WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`, channelID, targetType, targetID).Scan(&r[0], &r[1]))
+	return r
+}
+
+func (f *syncFixture) memberSees(t *testing.T, channelID string, viewBit int64) bool {
+	t.Helper()
+	p, err := f.resolver.ResolveEffectivePermissionsFresh(context.Background(), f.serverID, f.member.ID, channelID)
+	require.NoError(t, err)
+	return int64(p)&viewBit != 0
+}
+
+func (f *syncFixture) keyHolders(t *testing.T, channelID string) []string {
+	t.Helper()
+	holders := keyHolders(t, f.ts.DB, channelID)
+	sort.Strings(holders)
+	return holders
+}
+
+func (f *syncFixture) bothHolders() []string {
+	holders := []string{f.owner.ID, f.member.ID}
+	sort.Strings(holders)
+	return holders
+}
+
+// A text or bulletin child of a category receives the category rows masked to
+// C_text: the voice-only bits go, bit 10 stays. Because every dropped bit is
+// inert on a non-voice channel (I9), the mask never changes VIEW: the member,
+// whose only VIEW on these children is the bit-10 allow, keeps it and keeps
+// the durable key. Both copy helpers are covered.
+func TestCategorySync_MasksVoiceOnlyForTextChildren_NoViewChange(t *testing.T) {
+	send := int64(rbac.PermSendMessages)
+	attach := int64(rbac.PermAttachFiles)
+	voiceOnlyAllow := int64(rbac.PermViewVoiceChannels | rbac.PermJoinVoice | rbac.PermSpeak)
+	voiceOnlyDeny := int64(rbac.PermMuteMembers | rbac.PermDeafenMembers)
+
+	assertMasked := func(t *testing.T, f *syncFixture, channelID string) {
+		t.Helper()
+		assert.Equal(t, [2]int64{f.viewText | send, attach}, f.rowOn(t, channelID, "user", f.member.ID),
+			"the voice-only bits leave the copy, bit 10 and the other C_text bits stay")
+		assert.Equal(t, [2]int64{syncCText, syncCText}, f.rowOn(t, channelID, "role", f.unheld),
+			"a category row holding C copies as C_text")
+		assert.True(t, f.memberSees(t, channelID, f.viewText), "the member keeps VIEW")
+		assert.Equal(t, f.bothHolders(), f.keyHolders(t, channelID), "no key is purged")
+	}
+
+	t.Run("category upsert copy (replaceCategoryOverridesForChannelsTx)", func(t *testing.T) {
+		f := newSyncFixture(t)
+		text := f.child(t, "text", true)
+		bulletin := f.child(t, "bulletin", true)
+		// An earlier copy, written directly so the precondition does not
+		// depend on the code under test: bit 10 alone gives the member VIEW.
+		for _, id := range []string{text, bulletin} {
+			f.ts.CreateChannelOverride(t, id, "user", f.member.ID, f.viewText, 0)
+			require.True(t, f.memberSees(t, id, f.viewText), "precondition: VIEW comes from bit 10")
+		}
+
+		f.putCategoryUserRow(t, f.viewText|voiceOnlyAllow|send, voiceOnlyDeny|attach)
+
+		assertMasked(t, f, text)
+		assertMasked(t, f, bulletin)
+	})
+
+	t.Run("enabling sync (replaceChannelOverridesForSyncTx)", func(t *testing.T) {
+		f := newSyncFixture(t)
+		f.seedCategoryUserRow(t, f.viewText|voiceOnlyAllow|send, voiceOnlyDeny|attach)
+		text := f.child(t, "text", false)
+		bulletin := f.child(t, "bulletin", false)
+		for _, id := range []string{text, bulletin} {
+			f.ts.CreateChannelOverride(t, id, "user", f.member.ID, f.viewText, 0)
+			require.True(t, f.memberSees(t, id, f.viewText), "precondition: VIEW comes from the channel's bit 10")
+		}
+
+		f.enableSync(t, text)
+		f.enableSync(t, bulletin)
+
+		assertMasked(t, f, text)
+		assertMasked(t, f, bulletin)
+	})
+}
+
+// A voice child keeps every voice-only bit of the category rows and loses
+// bit 10, which is outside C_voice since D-M12: a category row holding C
+// copies as C_voice. Both copy helpers are covered.
+func TestCategorySync_VoiceChildKeepsVoiceBits(t *testing.T) {
+	send := int64(rbac.PermSendMessages)
+	voiceOnlyAllow := int64(rbac.PermViewVoiceChannels | rbac.PermJoinVoice | rbac.PermSpeak | rbac.PermVideo)
+	voiceOnlyDeny := int64(rbac.PermMuteMembers | rbac.PermDeafenMembers | rbac.PermMoveMembers | rbac.PermScreenShare)
+
+	assertVoiceCopy := func(t *testing.T, f *syncFixture, channelID string) {
+		t.Helper()
+		assert.Equal(t, [2]int64{voiceOnlyAllow | send, voiceOnlyDeny}, f.rowOn(t, channelID, "user", f.member.ID),
+			"every voice-only bit stays, bit 10 leaves the allow and the deny")
+		assert.Equal(t, [2]int64{syncCVoice, syncCVoice}, f.rowOn(t, channelID, "role", f.unheld),
+			"a category row holding C copies as C_voice")
+		assert.Equal(t, syncC&^syncCVoice, int64(rbac.PermViewTextChannels), "C and C_voice differ by bit 10 alone")
+		assert.True(t, f.memberSees(t, channelID, f.viewVc), "the member keeps View Voice")
+		assert.Equal(t, f.bothHolders(), f.keyHolders(t, channelID), "no key is purged")
+	}
+
+	t.Run("category upsert copy (replaceCategoryOverridesForChannelsTx)", func(t *testing.T) {
+		f := newSyncFixture(t)
+		voice := f.child(t, "voice", true)
+
+		f.putCategoryUserRow(t, f.viewText|voiceOnlyAllow|send, f.viewText|voiceOnlyDeny)
+
+		assertVoiceCopy(t, f, voice)
+	})
+
+	t.Run("enabling sync (replaceChannelOverridesForSyncTx)", func(t *testing.T) {
+		f := newSyncFixture(t)
+		f.seedCategoryUserRow(t, f.viewText|voiceOnlyAllow|send, f.viewText|voiceOnlyDeny)
+		voice := f.child(t, "voice", false)
+
+		f.enableSync(t, voice)
+
+		assertVoiceCopy(t, f, voice)
+	})
 }
