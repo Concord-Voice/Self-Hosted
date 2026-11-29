@@ -1033,7 +1033,6 @@ type rgBusyRoute struct {
 
 func rgBusyRoutes() []rgBusyRoute {
 	roles := roleGateRoutes()
-	overrides := overrideGateRoutes()
 	role := func(i int, call func(h *rbac.Handler, c *gin.Context)) rgBusyRoute {
 		r := roles[i]
 		return rgBusyRoute{
@@ -1047,23 +1046,10 @@ func rgBusyRoutes() []rgBusyRoute {
 			},
 		}
 	}
-	override := func(i int, parent func(f ogFixture) string, call func(h *rbac.Handler, c *gin.Context)) rgBusyRoute {
-		r := overrides[i]
-		return rgBusyRoute{
-			name: r.name, method: http.MethodPut, okStatus: http.StatusOK, call: call,
-			params: func(f ogFixture) gin.Params { return gin.Params{{Key: "id", Value: parent(f)}} },
-			body:   func(f ogFixture, code string) any { return ogBody(f.roleID, ogDangerous, 0, code) },
-			applied: func(t *testing.T, ts *testhelpers.TestServer, f ogFixture) bool {
-				return r.applied(t, ts, f)
-			},
-		}
-	}
 	return []rgBusyRoute{
 		role(0, (*rbac.Handler).CreateRole),
 		role(1, (*rbac.Handler).UpdateRole),
 		role(2, (*rbac.Handler).DeleteRole),
-		override(0, func(f ogFixture) string { return f.channelID }, (*rbac.Handler).UpsertChannelOverride),
-		override(1, func(f ogFixture) string { return f.categoryID }, (*rbac.Handler).UpsertCategoryOverride),
 	}
 }
 
@@ -1081,11 +1067,15 @@ func (r rgBusyRoute) do(t *testing.T, ts *testhelpers.TestServer, h *rbac.Handle
 	return w
 }
 
+// The override routes are not driven here: after #452 PR 1 no dangerous-grant
+// bit is in the override catalog, so the gate cannot fire through them and a
+// busy verifier is never reached. The role routes still guard bits 62|25|4.
+//
 // A busy backup-code check judged nothing, so on every gated rbac route it is
 // a 503 with Retry-After: 1 that writes nothing and leaves the shared budget
 // where it was. Busy answers past the budget's limit never become 429; a wrong
 // code afterwards costs exactly one attempt, and the right code still lands.
-// Kills: the busy refund dropped from any of the five routes (the budget
+// Kills: the busy refund dropped from any of the three routes (the budget
 // climbs and the sixth busy request answers 429).
 func TestRoleGate_BusyVerificationRefundsTheAttempt(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)

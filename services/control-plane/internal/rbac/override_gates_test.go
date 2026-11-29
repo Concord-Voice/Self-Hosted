@@ -156,14 +156,57 @@ func ogClassify(w *httptest.ResponseRecorder) string {
 	return classifyRoleGate(roleGateRoute{okStatus: http.StatusOK}, w)
 }
 
+// After #452 PR 1 no dangerous-grant bit (62, 25, 4) is in the override
+// catalog, so the dangerous-action gate cannot fire through the override
+// routes: the catalog refuses those bits first. These helpers assert that
+// refusal, and that the catalog's own dangerous bits (3, 14) pass ungated.
+var (
+	ogGrantBits = []int64{
+		int64(rbac.PermManageCryptoRotation), int64(rbac.PermAdministrator), int64(rbac.PermManageDevResources),
+	}
+	ogCatalogDangerousBits = []int64{int64(rbac.PermManageChannels), int64(rbac.PermManageAllMessages)}
+)
+
+// ogAssertGrantBitsRefused sends each dangerous-grant bit as an allow, with
+// code (possibly empty): 400 invalid_override_bits, no row written, no budget
+// charged and no token spent (no verification attempt).
+func ogAssertGrantBitsRefused(t *testing.T, ts *testhelpers.TestServer, r overrideGateRoute, f ogFixture, code string) {
+	t.Helper()
+	budget, tokens, total := rgBudget(t, ts.Redis, f.owner.ID), rgLiveTokens(t, ts.DB, f.owner.ID), r.total(t, ts, f)
+	for _, bit := range ogGrantBits {
+		w := r.put(ts, f.owner.AccessToken, f, bit, 0, code)
+		require.Equal(t, http.StatusBadRequest, w.Code, "bit %d: %s", bit, w.Body.String())
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body), w.Body.String())
+		assert.Equal(t, true, body["invalid_override_bits"], "bit %d: %s", bit, w.Body.String())
+		assert.Equal(t, budget, rgBudget(t, ts.Redis, f.owner.ID), "bit %d: the gate charges nothing", bit)
+		assert.Equal(t, tokens, rgLiveTokens(t, ts.DB, f.owner.ID), "bit %d: no verification attempt spends a token", bit)
+		assert.Equal(t, total, r.total(t, ts, f), "bit %d: nothing written", bit)
+	}
+}
+
+// ogAssertCatalogDangerousUngated sends each catalog dangerous bit with no
+// code: 200, the row lands, nothing charged, no token spent.
+func ogAssertCatalogDangerousUngated(t *testing.T, ts *testhelpers.TestServer, r overrideGateRoute, f ogFixture) {
+	t.Helper()
+	budget, tokens := rgBudget(t, ts.Redis, f.owner.ID), rgLiveTokens(t, ts.DB, f.owner.ID)
+	for _, bit := range ogCatalogDangerousBits {
+		w := r.put(ts, f.owner.AccessToken, f, bit, 0, "")
+		require.Equal(t, http.StatusOK, w.Code, "bit %d: %s", bit, w.Body.String())
+		assert.Equal(t, 1, r.rows(t, ts, f, bit), "bit %d lands", bit)
+		assert.Equal(t, budget, rgBudget(t, ts.Redis, f.owner.ID), "bit %d: nothing charged", bit)
+		assert.Equal(t, tokens, rgLiveTokens(t, ts.DB, f.owner.ID), "bit %d: no token spent", bit)
+	}
+}
+
 // The per-route table: setting x enrollment x submission, acting as the owner
-// (I-ID). A refusal writes nothing; a server that does not enforce verifies
-// nothing; a token minted for the sibling upsert's purpose is refused and
-// stays unspent. An unenrolled owner of an enforcing server is masked, so RS5
-// at the pooled pre-check answers before any transaction.
-// Kills: requireOverrideGate removed from upsertChannelOverrideTx or
-// upsertCategoryOverrideTx (enforcing + enrolled + no code answers ok); the
-// two purposes swapped (the own-purpose token is refused).
+// (I-ID). Every submission (no code, wrong code, a valid token of either
+// purpose) of a dangerous-grant bit is refused by the catalog with nothing
+// charged, written or spent. Without a code the catalog's dangerous bits land
+// ungated, except that an unenrolled owner of an enforcing server is masked, so
+// RS5 at the pooled pre-check answers first.
+// Kills: the catalog check removed from either upsert (a grant bit lands, and
+// the gate then asks for a code).
 func TestOverrideGate_PerRouteTable(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	for _, r := range overrideGateRoutes() {
@@ -190,17 +233,18 @@ func runOverrideGateCase(t *testing.T, ts *testhelpers.TestServer, r overrideGat
 	}
 	tokensBefore := rgLiveTokens(t, ts.DB, f.owner.ID)
 
-	w := r.do(ts, f.owner.AccessToken, f, code)
-	want := wantRoleGate(enforcing, enrolled, submission)
-	require.Equal(t, want, ogClassify(w), w.Body.String())
-	assert.Equal(t, want == rgOK, r.applied(t, ts, f), "the write lands exactly when the gate admits")
-
-	wantTokens := tokensBefore
-	if enforcing && enrolled && submission == rgValid {
-		wantTokens--
+	ogAssertGrantBitsRefused(t, ts, r, f, code)
+	if submission != rgNoCode {
+		return
 	}
-	assert.Equal(t, wantTokens, rgLiveTokens(t, ts.DB, f.owner.ID),
-		"a token is spent only under its own purpose, on an enforcing server, by a committed write")
+	if enforcing && !enrolled {
+		w := r.do(ts, f.owner.AccessToken, f, "")
+		assert.Equal(t, rgEnrollment, ogClassify(w), w.Body.String())
+		assert.Zero(t, r.total(t, ts, f))
+		return
+	}
+	ogAssertCatalogDangerousUngated(t, ts, r, f)
+	assert.Equal(t, tokensBefore, rgLiveTokens(t, ts.DB, f.owner.ID), "no token is spent")
 }
 
 // The keys the override answer carried before #3454, for each route.
@@ -239,40 +283,41 @@ func TestOverrideGate_SettingOffAndNoCodeIsUnchanged(t *testing.T) {
 	}
 }
 
-// The budget is charged before the transaction only when a code is sent,
-// stands on a refusal and on an unverified success, and is cleared only after
-// a verified commit.
-// Kills: Charge dropped or run on every request; settleRoleGate skipped, or
-// run before the commit or on a refusal.
-func TestOverrideGate_BudgetIsChargedOnlyWithACode(t *testing.T) {
+// The override gate's budget is never charged: a dangerous-grant bit is
+// refused by the catalog before the gate, with or without a code, and the
+// catalog's dangerous bits take no code.
+// Kills: Charge or the verifier run before the catalog check.
+func TestOverrideGate_BudgetIsNeverChargedAfterTheCatalogRefusal(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	for _, r := range overrideGateRoutes() {
 		t.Run(r.name, func(t *testing.T) {
-			off := newOGFixture(t, ts, false, true)
-			require.Equal(t, rgOK, ogClassify(r.do(ts, off.owner.AccessToken, off, rgWrongCode)))
-			assert.Equal(t, 1, rgBudget(t, ts.Redis, off.owner.ID),
-				"a code is charged whatever the setting, and an unverified success clears nothing")
-
-			on := newOGFixture(t, ts, true, true)
-			require.Equal(t, rgRequired, ogClassify(r.do(ts, on.owner.AccessToken, on, "")))
-			assert.Equal(t, 0, rgBudget(t, ts.Redis, on.owner.ID), "a refusal with no code is not charged")
-			require.Equal(t, rgInvalid, ogClassify(r.do(ts, on.owner.AccessToken, on, rgWrongCode)))
-			assert.Equal(t, 1, rgBudget(t, ts.Redis, on.owner.ID), "a refused code stays charged")
-			token := rgMintToken(t, ts.DB, on.owner.ID, r.purpose)
-			require.Equal(t, rgOK, ogClassify(r.do(ts, on.owner.AccessToken, on, token)))
-			assert.Equal(t, 0, rgBudget(t, ts.Redis, on.owner.ID), "a verified commit clears the budget")
+			for _, enforcing := range []bool{false, true} {
+				// A fresh owner per scenario keeps each under the route's rate limit.
+				for _, kind := range []string{"no code", "wrong code", "valid token"} {
+					f := newOGFixture(t, ts, enforcing, true)
+					code := map[string]string{"no code": "", "wrong code": rgWrongCode}[kind]
+					if kind == "valid token" {
+						code = rgMintToken(t, ts.DB, f.owner.ID, r.purpose)
+					}
+					ogAssertGrantBitsRefused(t, ts, r, f, code)
+					assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "%s: a refused grant bit is never charged", kind)
+				}
+				f := newOGFixture(t, ts, enforcing, true)
+				ogAssertCatalogDangerousUngated(t, ts, r, f)
+				assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "a catalog dangerous bit is never charged")
+			}
 		})
 	}
 }
 
-// The gate fires only when the allow NEWLY confers a dangerous bit, read
-// against the row's prior allow: re-sending an existing dangerous allow,
-// adding a deny (even a dangerous one), removing a deny, and adding a non-D
-// allow are all ungated on an enforcing server, with no code.
-// Kills: the prior read dropped, or fires computed on the requested allow
-// alone (grantsDangerous(0, allow)): re-sending the existing grant would be
-// prompted.
-func TestOverrideGate_FiresOnlyOnANewDangerousAllow(t *testing.T) {
+// Over a row already holding a catalog dangerous allow, re-sending it, adding
+// a deny (even a dangerous one), removing a deny and adding a non-dangerous
+// allow are all ungated on an enforcing server with no code. Adding a
+// dangerous-grant bit is refused by the catalog (the gate cannot fire through
+// these routes after #452 PR 1: no dangerous-grant bit is in the catalog), and
+// the existing row is untouched.
+// Kills: the catalog check removed (the grant bit lands over the row).
+func TestOverrideGate_AddingADangerousGrantBitIsRefusedByTheCatalog(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	send := int64(rbac.PermSendMessages)
 	for _, r := range overrideGateRoutes() {
@@ -294,9 +339,13 @@ func TestOverrideGate_FiresOnlyOnANewDangerousAllow(t *testing.T) {
 				w := r.put(ts, token, f, s.allow, s.deny, "")
 				assert.Equal(t, http.StatusOK, w.Code, "%s is ungated: %s", s.what, w.Body.String())
 			}
-			w := r.put(ts, token, f, ogDangerous|send|int64(rbac.PermManageChannels), 0, "")
-			assert.Equal(t, rgRequired, ogClassify(w), "a newly added dangerous allow fires")
-			assert.Equal(t, 1, r.rows(t, ts, f, ogDangerous|send), "the refusal wrote nothing")
+			for _, bit := range ogGrantBits {
+				w := r.put(ts, token, f, ogDangerous|send|bit, 0, "")
+				require.Equal(t, http.StatusBadRequest, w.Code, "bit %d: %s", bit, w.Body.String())
+				assert.Contains(t, w.Body.String(), `"invalid_override_bits":true`)
+				assert.Equal(t, 1, r.rows(t, ts, f, ogDangerous|send), "bit %d: the refusal wrote nothing", bit)
+			}
+			assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "nothing is charged")
 		})
 	}
 }
@@ -366,13 +415,14 @@ func TestOverrideGate_RS5InTheTransaction(t *testing.T) {
 // The category forced-retry pin (§14.9, A-1). A synced child added between
 // withStableSyncedCategoryAuthority's preflight and its locked re-read forces
 // errCategorySyncSetChanged on attempt 1, which returns before write, so only
-// attempt 2 reaches the gate. The gated upsert still succeeds; the real
-// verifier runs once, for the one attempt that reached the gate; and the
-// WebAuthn token is gone after the commit.
+// attempt 2 writes. The gate cannot fire through this route after #452 PR 1
+// (no dangerous-grant bit is in the override catalog), so the verifier never
+// runs: a catalog dangerous allow commits on the retry with no code, and a
+// dangerous-grant bit is refused by the catalog with the token unspent.
 // Kills: the set comparison moved after write in
-// withStableSyncedCategoryAuthority (the verifier runs twice); Charge or the
-// gate moved outside write.
-func TestOverrideGate_CategoryForcedRetryVerifiesOncePerGateAttempt(t *testing.T) {
+// withStableSyncedCategoryAuthority (no retry); the catalog check removed (the
+// grant bit lands or reaches the verifier).
+func TestOverrideGate_CategoryForcedRetryNeverReachesTheVerifier(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newOGFixture(t, ts, true, true)
 
@@ -393,23 +443,31 @@ func TestOverrideGate_CategoryForcedRetryVerifiesOncePerGateAttempt(t *testing.T
 
 	token := rgMintToken(t, ts.DB, f.owner.ID, stepup.PurposeCategoryOverrideUpsert)
 	route := overrideGateRoutes()[1]
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Params = gin.Params{{Key: "id", Value: f.categoryID}}
-	c.Set("user_id", f.owner.ID)
-	body, err := json.Marshal(ogBody(f.roleID, ogDangerous, 0, token))
-	require.NoError(t, err)
-	c.Request = httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(body))
-	ts.AttachActorIdentity(t, c, f.owner.ID)
-	h.UpsertCategoryOverride(c)
+	put := func(allow int64, code string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Params = gin.Params{{Key: "id", Value: f.categoryID}}
+		c.Set("user_id", f.owner.ID)
+		body, err := json.Marshal(ogBody(f.roleID, allow, 0, code))
+		require.NoError(t, err)
+		c.Request = httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(body))
+		ts.AttachActorIdentity(t, c, f.owner.ID)
+		h.UpsertCategoryOverride(c)
+		return w
+	}
 
+	w := put(ogDangerous, "")
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, 2, attempts, "the forced change must make the wrapper retry")
-	assert.Equal(t, []stepup.Purpose{stepup.PurposeCategoryOverrideUpsert}, verifier.purposes,
-		"the verifier runs once per attempt that reached the gate: attempt 1 returned before write")
-	assert.Zero(t, rgLiveTokens(t, ts.DB, f.owner.ID), "the token is spent by the committed attempt")
 	assert.True(t, route.applied(t, ts, f))
-	assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "the verified commit cleared the budget")
+
+	w = put(int64(rbac.PermAdministrator), token)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"invalid_override_bits":true`)
+	assert.Empty(t, verifier.purposes, "the verifier never runs")
+	assert.Equal(t, 1, rgLiveTokens(t, ts.DB, f.owner.ID), "the token is unspent")
+	assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "nothing charged")
+	assert.Equal(t, 1, route.rows(t, ts, f, ogDangerous), "the refusal wrote nothing")
 }
 
 // The flip test: each upsert is held at its write, after its gate read the
@@ -451,34 +509,14 @@ func TestOverrideGate_FlipWaitsForTheGate(t *testing.T) {
 	}
 }
 
-// ogWaitForPriorReadLockWait reports whether a backend is blocked on a row
-// lock while running the gate's prior-allow read against table.
-func ogWaitForPriorReadLockWait(t *testing.T, ts *testhelpers.TestServer, table string) bool {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		var n int
-		require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM pg_stat_activity
-			WHERE wait_event_type = 'Lock' AND query LIKE '%SELECT allow FROM ' || $1 || '%'`, table).Scan(&n))
-		if n > 0 {
-			return true
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	return false
-}
-
-// The prior-allow read under a concurrent delete. The prior row already
-// carries the dangerous allow, so re-sending it with no code is ungated by
-// design; a second transaction deletes that row and holds the delete open
-// while the upsert runs. The read must wait on the delete's row lock and,
-// once it commits, read prior 0, so the re-send is a new grant and is refused
-// with nothing written. The category route's seed also holds the allow on the
-// synced child, so its copy arm cannot fire in the read's place.
-// Kills: the prior read's FOR NO KEY UPDATE dropped (it reads the pre-delete
-// row without waiting, the gate does not fire, and a dangerous row lands with
-// no factor).
-func TestOverrideGate_PriorAllowReadWaitsOnAConcurrentDelete(t *testing.T) {
+// Converted from the gate's prior-allow read under a concurrent delete: that
+// lock ordering cannot be exercised because the gate cannot fire through the
+// override routes after #452 PR 1 (no dangerous-grant bit is in the override
+// catalog). While another transaction holds a delete of the seeded catalog row
+// open, a grant bit is refused by the catalog at once, without waiting on that
+// lock; after the delete commits, the catalog's dangerous bits land with no code.
+// Kills: the catalog check removed (the grant bit lands or waits on the row).
+func TestOverrideGate_GrantBitIsRefusedWithoutWaitingOnAConcurrentDelete(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	for _, r := range overrideGateRoutes() {
 		t.Run(r.name, func(t *testing.T) {
@@ -495,21 +533,12 @@ func TestOverrideGate_PriorAllowReadWaitsOnAConcurrentDelete(t *testing.T) {
 			require.NoError(t, err)
 			require.EqualValues(t, 1, n, "the prior row must exist before the race")
 
-			done := make(chan *httptest.ResponseRecorder, 1)
-			go func() { done <- r.do(ts, f.owner.AccessToken, f, "") }()
-
-			waited := ogWaitForPriorReadLockWait(t, ts, r.table)
+			// A grant bit is refused by the catalog at once: it neither reads the
+			// prior row nor waits on the delete's lock.
+			ogAssertGrantBitsRefused(t, ts, r, f, "")
 			require.NoError(t, del.Commit())
-
-			var w *httptest.ResponseRecorder
-			select {
-			case w = <-done:
-			case <-time.After(20 * time.Second):
-				t.Fatal("the upsert did not finish")
-			}
-			require.True(t, waited, "the prior read must wait on the concurrent delete")
-			require.Equal(t, rgRequired, ogClassify(w), w.Body.String())
-			require.Equal(t, 0, r.rows(t, ts, f, ogDangerous), "the refusal wrote nothing")
+			require.Equal(t, 0, r.rows(t, ts, f, ogDangerous), "the delete committed")
+			ogAssertCatalogDangerousUngated(t, ts, r, f)
 		})
 	}
 }
@@ -558,16 +587,16 @@ func ogOverrideSnapshot(t *testing.T, ts *testhelpers.TestServer, f ogFixture) [
 }
 
 // The category upsert's sync copy rewrites every synced child from every
-// category row, so on an enforcing server the upsert is gated when that copy
-// would newly confer a dangerous allow on a child for ANY target, not only for
-// the request's own row. Here the child diverged from the category by losing
-// a target's dangerous allow; a category edit whose own row confers nothing
-// would restore it. Without a code the edit is refused and writes nothing,
-// neither the category row nor the child; with a valid code it lands and the
-// copy restores the allow.
-// Kills: the copy arm removed from requireOverrideGate (both cases answer ok
-// with no code, and the copy re-confers the allow).
-func TestOverrideGate_CategoryCopyNewlyConferringADangerousAllowIsGated(t *testing.T) {
+// category row. The gate (and its copy arm) cannot fire through this route
+// after #452 PR 1: no dangerous-grant bit is in the override catalog, so the
+// copy can only restore a catalog dangerous allow, which is ungated. Here the
+// child diverged from the category by losing a target's dangerous allow. An
+// edit carrying a dangerous-grant bit is refused by the catalog and writes
+// neither the category row nor the child; an edit without one lands with no
+// code and the copy restores the allow.
+// Kills: the catalog check removed from the category upsert (the grant bit
+// lands); the copy skipped on a diverged child.
+func TestOverrideGate_CategoryCopyRestoringACatalogDangerousAllowIsUngated(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	route := overrideGateRoutes()[1]
 	cases := []struct {
@@ -588,15 +617,20 @@ func TestOverrideGate_CategoryCopyNewlyConferringADangerousAllowIsGated(t *testi
 			ogPlantCopied(t, ts, f, target, ogDangerous, 0)
 			before := ogOverrideSnapshot(t, ts, f)
 
-			w := route.put(ts, f.owner.AccessToken, f, tc.reqAllow, 0, "")
-			require.Equal(t, rgRequired, ogClassify(w), w.Body.String())
+			// A dangerous-grant bit in the request is refused by the catalog and
+			// writes neither the category nor the child.
+			w := route.put(ts, f.owner.AccessToken, f, tc.reqAllow|int64(rbac.PermAdministrator), 0, "")
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), `"invalid_override_bits":true`)
 			assert.Equal(t, before, ogOverrideSnapshot(t, ts, f), "the refusal wrote neither the category nor the child")
+			assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID))
 
-			token := rgMintToken(t, ts.DB, f.owner.ID, stepup.PurposeCategoryOverrideUpsert)
-			w = route.put(ts, f.owner.AccessToken, f, tc.reqAllow, 0, token)
+			// The copy restoring a catalog dangerous allow needs no code.
+			w = route.put(ts, f.owner.AccessToken, f, tc.reqAllow, 0, "")
 			require.Equal(t, rgOK, ogClassify(w), w.Body.String())
-			assert.Equal(t, ogDangerous, ogChildAllow(t, ts, f, target), "the confirmed copy restores the allow")
-			assert.Equal(t, 1, route.rows(t, ts, f, tc.reqAllow), "the confirmed edit lands")
+			assert.Equal(t, ogDangerous, ogChildAllow(t, ts, f, target), "the copy restores the allow")
+			assert.Equal(t, 1, route.rows(t, ts, f, tc.reqAllow), "the edit lands")
+			assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "nothing charged")
 		})
 	}
 }
