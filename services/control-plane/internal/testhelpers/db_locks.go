@@ -74,22 +74,38 @@ func OpenDBWithParams(t *testing.T, params string) *sql.DB {
 	return db
 }
 
+// hideTableSQL holds constant statements for each table a test may hide, so no
+// statement is built from a caller's string. Add a table here to hide it.
+var hideTableSQL = map[string]struct{ hidden, hide, restore string }{
+	"channel_permission_overrides": {
+		hidden:  "channel_permission_overrides_hidden_for_test",
+		hide:    `ALTER TABLE channel_permission_overrides RENAME TO channel_permission_overrides_hidden_for_test`,
+		restore: `ALTER TABLE channel_permission_overrides_hidden_for_test RENAME TO channel_permission_overrides`,
+	},
+	"pending_key_requests": {
+		hidden:  "pending_key_requests_hidden_for_test",
+		hide:    `ALTER TABLE pending_key_requests RENAME TO pending_key_requests_hidden_for_test`,
+		restore: `ALTER TABLE pending_key_requests_hidden_for_test RENAME TO pending_key_requests`,
+	},
+}
+
 // HideTable renames table so statements on it fail. The returned restore is
 // idempotent and also runs at cleanup. It fails the test when a renamed table
 // from an earlier, killed run is still there, rather than papering over it.
 func HideTable(t *testing.T, db *sql.DB, table string) (restore func()) {
 	t.Helper()
-	hidden := table + "_hidden_for_test"
+	stmts, ok := hideTableSQL[table]
+	require.True(t, ok, "HideTable has no statements for %s; add them to hideTableSQL", table)
 	var leftover bool
-	require.NoError(t, db.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, hidden).Scan(&leftover))
+	require.NoError(t, db.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, stmts.hidden).Scan(&leftover))
 	require.False(t, leftover,
-		"leftover table %s from an earlier killed run; rename it back to %s before rerunning", hidden, table)
-	_, err := db.Exec(`ALTER TABLE ` + table + ` RENAME TO ` + hidden)
+		"leftover table %s from an earlier killed run; rename it back to %s before rerunning", stmts.hidden, table)
+	_, err := db.Exec(stmts.hide)
 	require.NoError(t, err)
 	var once sync.Once
 	restore = func() {
 		once.Do(func() {
-			if _, err := db.Exec(`ALTER TABLE ` + hidden + ` RENAME TO ` + table); err != nil {
+			if _, err := db.Exec(stmts.restore); err != nil {
 				t.Errorf("restore %s: %v", table, err)
 			}
 		})
