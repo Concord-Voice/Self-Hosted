@@ -1072,6 +1072,18 @@ deleted after it ran and before 000189's down; a `BEFORE DELETE OR TRUNCATE` ref
 on the table is deferred to PR7b. After a refusal, restore the row and `force 191`.
 Pinned by `internal/database/migration_000191_test.go`.
 
+## Channel override catalog (migration 000209, #452)
+
+000209 closes the permission catalog on `channel_permission_overrides` and `category_permission_overrides`. Its header documents the literals; each is pinned by a Go test against the `rbac` constants.
+
+- **Locks.** `SET LOCAL lock_timeout = '3s'`, then one `LOCK TABLE roles, channel_permission_overrides, category_permission_overrides IN ACCESS EXCLUSIVE MODE` (the 000144 order). `channels` is read through a join and is deliberately NOT locked: an app transaction can hold a `channels` row lock while it waits on the override tables, which would deadlock until the timeout.
+- **Strip, per channel type.** Voice channels keep `allow & (494926336 | bit 62)` and `deny & (494926344 | bit 62)`; every other type (text, bulletin, unknown, NULL, because `c.type = 'voice'` is NULL for a NULL type) keeps the `222362624` / `222362632` masks. Category rows keep `494927360` / `494927368`. Roles lose bit 30. Bit 62 is kept on channel rows on purpose: the Go cleanup runner removes a bit-62 allow and its deny together. `updated_at` is untouched (the 000144 precedent).
+- **Receipts.** `permission_override_strip_receipts` (no FK, evidence-table pattern) records the prior value of every changed row, `channel`, `category` and `role`. The channel receipts and the channel UPDATE are one statement over one snapshot of `channels.type` (a CTE feeds both), so a receipt always holds the value the UPDATE stripped.
+- **Constraints, six.** Four `*_catalog` CHECKs are VALID (channel: C or bit 62; category: C only). The pair `channel_permission_overrides_{allow,deny}_no_admin` is `NOT VALID`, so legacy bit-62 rows can wait for the cleanup runner while every new row version is rejected. NOT VALID checks run on every new row version, including an UPDATE of an unrelated column: a writer that touches only metadata on a surviving bit-62 row fails. Do not add a VALIDATE migration until the cleanup has run everywhere.
+- **Squawk.** Each VALID `ADD CONSTRAINT` carries the whole-line `-- squawk-ignore constraint-missing-not-valid` directly above the clause, after the `ALTER TABLE` line, with a comment above the statement saying the strip ran under the lock already held. No file-wide or trailing ignore.
+- **Down is type-independent.** It drops the six constraints, ORs the stripped bits back by receipt row id, and drops the receipt table. It never reads `channels`. Channel allow restores use one union keep mask, so a voice-only allow the up stripped from a text channel is not restored (it was inert); channel deny uses the intersection mask, so a stripped deny comes back on every type. **It never restores bit 30 on any table, and never restores bit 62 on any row, and never gives a category bit 62.** Bit-62 values the Go runner removed after the up are not in any receipt; only the `channel_override_administrator_revoked` audit rows record them. A down run after a later migration drops the receipt table restores nothing.
+- **Recovery.** A failed up rolls back whole but leaves version 209 recorded dirty, and the control plane refuses to boot on it. Fix the cause (usually `55P03` from the 3 s lock timeout), run `migrate -command=force -force-version=208` (208, not 209: nothing of 000209 committed), then migrate again. A failed down also rolls back whole; inspect the recorded version before forcing anything.
+
 ## Migration linting (squawk, #4175)
 
 SonarCloud has no PostgreSQL analyzer, so every `.sql` file is excluded from

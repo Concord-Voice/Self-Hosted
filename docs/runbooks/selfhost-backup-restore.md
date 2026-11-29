@@ -101,3 +101,15 @@ The `.env` check exists because the database and its keys must come from the sam
 If health fails, the command prints the two commands to roll back: check out the previous commit, then restore the backup it just took. A backup can only be restored onto the release that wrote it, so check out the previous commit first.
 
 Once `concord-selfhost authority init` or `upgrade` has run, `up` also migrates the account-key authority's database. Backups do not include that database, so a rollback leaves the authority's schema where the newer release put it. If the older release's authority then refuses that schema, `up` warns and the rest of the stack still runs; nothing calls the authority until the client integration ships.
+
+### Migration 000209 (channel override catalog)
+
+The control plane applies 000209 when it boots, like every migration. It briefly takes an exclusive lock on the role and override tables (3 s lock timeout), strips permission bits that no channel can use from existing overrides, and records each stripped value in `permission_override_strip_receipts`. Expect a notice naming the rows it changed. If the lock times out, the migration rolls back whole and the control plane refuses to boot on a dirty version; see the recovery rule in the migrations rules (force version 208, then boot again).
+
+An older binary running against the migrated database is safe to read from. A write that would store a bit the new constraints refuse fails with a 500 instead of storing it. The legacy Administrator (bit 62) override rows stay until the new binary's cleanup runner removes them, 30 seconds after boot and every 10 minutes after that, until a pass finds none.
+
+To roll back to a release before 000209, run the 000209 down from the new tag **before** you start the old image: `migrate -command=down -steps=1` from the new release's `cmd/migrate`, against the database. The command is also the way to reach a dirty database. Restoring the backup that `update` took is the other way back, and it also removes the receipts. The down puts back what the up stripped, with limits:
+
+- Bit 30 and bit 62 are never restored, and a category never gets bit 62 back. Bit-62 rows the cleanup runner removed after the up are not in any receipt; only the `channel_override_administrator_revoked` audit rows record them.
+- A voice-only allow the up stripped from a text channel is not restored (it was inert there). A stripped deny is restored on every channel type.
+- A row deleted since the up has nothing to restore. If a later release has dropped the receipt table, the down restores nothing.

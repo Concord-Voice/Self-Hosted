@@ -60,9 +60,11 @@ func (e errOverrideBitsInvalidForChannelType) Error() string {
 
 // stripChannelOverridesToTypeQuery masks allow and deny of one channel's
 // override rows to the type set $2. It skips two kinds of row: a row that
-// carries bit 62 ($3), because the NOT VALID CHECK refuses an UPDATE whose new
-// row keeps bit 62 (the administrator override cleanup masks those rows to the
-// type), and a protected move_granted row, which its own lifecycle owns.
+// carries bit 62 ($3), and a protected move_granted row, which its own
+// lifecycle owns. The type mask never holds bit 62, so the NOT VALID CHECK
+// would not fire on this UPDATE; the bit-62 skip is what keeps a type change
+// from clearing bit 62 outside the audited administrator override cleanup
+// runner, which removes a bit-62 allow and its paired deny together.
 const stripChannelOverridesToTypeQuery = `
 	UPDATE channel_permission_overrides
 	   SET allow = allow & $2::bigint, deny = deny & $2::bigint, updated_at = NOW()
