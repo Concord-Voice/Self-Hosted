@@ -1,0 +1,78 @@
+-- 000210: a voice channel's chat uses its voice channel's permissions (#467).
+-- Design: docs/superpowers/specs/2026-11-29-467-linked-chat-voice-authority-design.md
+-- section 6.9.
+--
+-- A linked chat is a channel row with linked_voice_channel_id IS NOT NULL. After
+-- #467 its effective permissions come from its voice channel, so the chat's own
+-- channel_permission_overrides rows and its sync_permissions flag are dead state.
+-- This migration removes them, reversibly:
+--   1. sync_permissions is cleared on every linked chat where it is TRUE.
+--   2. every override row on a linked chat whose allow and deny both lack bit 62
+--      is deleted.
+-- Rows that carry bit 62 (PermAdministrator, 4611686018427387904) are NOT touched
+-- here. Removing a bit-62 allow and its paired deny has to happen together, per
+-- channel, through the authority-capture path (the Go linked-chat cleanup step),
+-- which also purges the chat keys the upgrade took away. The NOT VALID *_no_admin
+-- checks from 000209 already stop any new bit-62 row.
+--
+-- RECEIPTS. Both receipt tables are written in the same statement as the change
+-- they record, so the down migration can put the state back:
+--   linked_chat_sync_receipts      the channel ids whose sync_permissions was TRUE.
+--   linked_chat_override_receipts  full copies of the deleted override rows
+--                                  (LIKE ... INCLUDING DEFAULTS: same columns, no
+--                                  FK, no CHECK, no key; the evidence-table
+--                                  pattern, so a receipt outlives its channel).
+-- The Go cleanup step later writes the bit-62 rows it deletes into the same
+-- override receipt table with bit 62 cleared from allow and deny; the down
+-- restores those rows too. Receipts hold IDs and bitfields only, no content.
+--
+-- ORDER. Channels first, then overrides, matching the application's
+-- channel-then-override order. No LOCK TABLE: the statements take only row locks,
+-- so channels never sees ACCESS EXCLUSIVE.
+--
+-- updated_at is left alone on channels: no persisted outcome the application
+-- reads changes (the 000209 and 000144 precedent).
+SET LOCAL lock_timeout = '3s';
+
+CREATE TABLE linked_chat_override_receipts (LIKE channel_permission_overrides INCLUDING DEFAULTS);
+
+CREATE TABLE linked_chat_sync_receipts (
+    channel_id UUID PRIMARY KEY
+);
+
+DO $$
+DECLARE
+    sync_rows     BIGINT;
+    override_rows BIGINT;
+BEGIN
+    -- One statement: the receipt holds exactly the ids the UPDATE cleared.
+    WITH rec AS (
+        INSERT INTO linked_chat_sync_receipts (channel_id)
+        SELECT id
+          FROM channels
+         WHERE linked_voice_channel_id IS NOT NULL
+           AND sync_permissions
+        RETURNING channel_id
+    )
+    UPDATE channels c
+       SET sync_permissions = FALSE
+      FROM rec
+     WHERE c.id = rec.channel_id;
+    GET DIAGNOSTICS sync_rows = ROW_COUNT;
+
+    -- One statement: the receipt holds exactly the rows the DELETE removed.
+    WITH del AS (
+        DELETE FROM channel_permission_overrides o
+         USING channels c
+         WHERE c.id = o.channel_id
+           AND c.linked_voice_channel_id IS NOT NULL
+           AND ((o.allow | o.deny) & 4611686018427387904::bigint) = 0
+        RETURNING o.*
+    )
+    INSERT INTO linked_chat_override_receipts
+    SELECT * FROM del;
+    GET DIAGNOSTICS override_rows = ROW_COUNT;
+
+    RAISE NOTICE '000210: cleared sync_permissions on % linked chat(s), deleted % linked chat override row(s)',
+        sync_rows, override_rows;
+END $$;
