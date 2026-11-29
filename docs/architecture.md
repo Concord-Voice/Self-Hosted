@@ -1630,7 +1630,9 @@ sequenceDiagram
     Note over A,B: New member joins
     B->>S: Join (via invite)
     S->>S: Create pending_key_requests rows for channels B can view
-    S-->>A: WS key_needed {server_id, user_id, channel_ids}
+    loop Each channel B can view, sent only to that channel's viewers
+        S-->>A: WS key_needed {server_id, user_id, channel_ids: [that one channel]}
+    end
     A->>S: GET B's public key → re-wrap CSK with B's key
     A->>S: POST /api/v1/channels/{id}/keys {user_id: B, wrapped_key, wrapped_key_versions}
     S-->>B: WS key_delivered {channel_id}
@@ -2081,7 +2083,9 @@ sequenceDiagram
     Note over A,B: New member joins
     B->>S: Join server (via invite)
     S->>S: Create pending_key_requests rows for channels B can view
-    S-->>A: WS key_needed {server_id, user_id, channel_ids}
+    loop Each channel B can view, sent only to that channel's viewers
+        S-->>A: WS key_needed {server_id, user_id, channel_ids: [that one channel]}
+    end
     A->>S: GET /api/v1/users/{B}/public-key
     A->>A: Unwrap CSK with own private key, re-wrap with B's public key
     A->>S: POST /api/v1/channels/{id}/keys {user_id: B, wrapped_key}
