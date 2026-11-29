@@ -3922,9 +3922,9 @@ func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 	return strips, nil
 }
 
-// errUnauditedAdministratorOverrideDelete is ReplaceCategoryOverridesForChannelsTx's
+// ErrUnauditedAdministratorOverrideDelete is ReplaceCategoryOverridesForChannelsTx's
 // refusal to delete a bit-62 row its caller did not collect first.
-var errUnauditedAdministratorOverrideDelete = errors.New("category copy would delete a bit-62 override row its caller did not collect")
+var ErrUnauditedAdministratorOverrideDelete = errors.New("category copy would delete a bit-62 override row its caller did not collect")
 
 // ReplaceCategoryOverridesForChannelsTx materializes one category's override
 // rows on the exact synchronized child set already locked by the caller. Its
@@ -3932,16 +3932,20 @@ var errUnauditedAdministratorOverrideDelete = errors.New("category copy would de
 // a synced channel) delete the channel's rows first, after collecting their
 // bit-62 rows with CollectAdministratorOverrideRowsForDeleteTx, so the copy
 // deletes none. It fails closed rather than delete a bit-62 row that no one
-// collected, which would leave the grant's end unaudited (Phase 4 M4).
+// collected, which would leave the grant's end unaudited (Phase 4 M4). The
+// refusal comes before any DML, so it never relies on the caller's rollback.
 func ReplaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string) error {
-	strips, err := replaceCategoryOverridesForChannelsTx(ctx, tx, categoryID, channelIDs)
+	strips, err := collectAdministratorOverrideRowsTx(ctx, tx, channelIDs)
 	if err != nil {
 		return err
 	}
 	if len(strips) != 0 {
-		return errUnauditedAdministratorOverrideDelete
+		return ErrUnauditedAdministratorOverrideDelete
 	}
-	return nil
+	// ponytail: the inner call collects again and finds nothing; one extra
+	// locked read on a path whose callers have already deleted every row.
+	_, err = replaceCategoryOverridesForChannelsTx(ctx, tx, categoryID, channelIDs)
+	return err
 }
 
 // invalidateSyncedChannelCaches applies post-commit effects to the exact child

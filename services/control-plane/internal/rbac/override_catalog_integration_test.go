@@ -2,6 +2,8 @@ package rbac_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -452,13 +454,47 @@ func TestChannelOverrideUpsert_AcceptsBit3Allow(t *testing.T) {
 	bit3 := int64(rbac.PermManageChannels)
 	require.Equal(t, int64(8), bit3, "setup: Manage Channel is bit 3")
 	for _, channelID := range []string{ts.CreateTestChannel(t, serverID, "bit3-text"), ts.CreateVoiceChannel(t, serverID, "bit3-voice")} {
-		w := putOverride(ts, channelOverridesPath(channelID), owner.AccessToken, member.ID, bitsJSON(bit3), bitsJSON(0))
-		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		var allow int64
-		require.NoError(t, ts.DB.QueryRow(
-			`SELECT allow FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, channelID, member.ID).Scan(&allow))
-		assert.Equal(t, bit3, allow, "the bit-3 allow is stored as written")
+		for _, bits := range [][2]int64{{bit3, 0}, {0, bit3}} {
+			w := putOverride(ts, channelOverridesPath(channelID), owner.AccessToken, member.ID, bitsJSON(bits[0]), bitsJSON(bits[1]))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var allow, deny int64
+			require.NoError(t, ts.DB.QueryRow(
+				`SELECT allow, deny FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, channelID, member.ID).Scan(&allow, &deny))
+			assert.Equal(t, bits, [2]int64{allow, deny}, "the bit-3 row is stored as written")
+		}
 	}
+}
+
+// The exported category copy refuses to delete a bit-62 row its caller did not
+// collect, and refuses before any DML: the row is still there inside the
+// transaction and after its rollback (Phase 4 M4, re-review M-1).
+func TestReplaceCategoryOverridesForChannelsTx_RefusesUncollectedAdministratorRow(t *testing.T) {
+	ts, _, member, serverID := setupOwnerAndMember(t)
+	catID := createTestCategory(t, ts, serverID, "uncollected-category")
+	channelID := ts.CreateTestChannel(t, serverID, "uncollected-text")
+	admin := int64(rbac.PermAdministrator)
+	ts.CreateLegacyChannelOverride(t, channelID, "user", member.ID, admin, 0)
+	var rowID string
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT id FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, channelID, member.ID).Scan(&rowID))
+
+	tx, err := ts.DB.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	// A failed assertion must not leave the transaction holding row locks
+	// that the fixture's TRUNCATE cleanup would then wait on forever.
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			t.Errorf("rollback: %v", rbErr)
+		}
+	}()
+	err = rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, catID, []string{channelID})
+	require.ErrorIs(t, err, rbac.ErrUnauditedAdministratorOverrideDelete)
+	allow, deny := overrideBits(t, tx, rowID)
+	assert.Equal(t, [2]int64{admin, 0}, [2]int64{allow, deny}, "no DML ran before the refusal")
+	require.NoError(t, tx.Rollback())
+
+	allow, deny = overrideBits(t, ts.DB, rowID)
+	assert.Equal(t, [2]int64{admin, 0}, [2]int64{allow, deny}, "the bit-62 row survives the rollback")
 }
 
 // A category's bit-3 allow survives the copy onto a synced text child and a

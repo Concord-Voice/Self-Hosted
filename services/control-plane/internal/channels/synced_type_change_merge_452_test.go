@@ -191,8 +191,8 @@ func TestSyncedTextToVoice_UneditedCopyTakesCategoryVoiceDeny(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, channelID, "speak-now-voice", "voice"))
 
-	_, deny := syncedChannelRow(t, ts, channelID, "role", everyone)
-	assert.NotZero(t, deny&int64(rbac.PermSpeak), "the @all row denies Speak, as its category does")
+	allow, deny := syncedChannelRow(t, ts, channelID, "role", everyone)
+	assert.Equal(t, [2]int64{0, int64(rbac.PermSpeak)}, [2]int64{allow, deny}, "the @all row is its category row masked to voice")
 	perms, err := uncachedResolver(ts).ResolveEffectivePermissionsUncached(context.Background(), serverID, member.ID, channelID)
 	require.NoError(t, err)
 	assert.False(t, perms.Has(rbac.PermSpeak), "a plain member cannot Speak")
@@ -292,12 +292,24 @@ func TestSyncedTypeChange_AuditsAdministratorRows(t *testing.T) {
 	assert.Zero(t, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1 AND ((allow | deny) & $2::bigint) <> 0`,
 		channelID, typeChangeAdministrator), "no row keeps bit 62")
+	send := int64(rbac.PermSendMessages)
+	allow, deny := syncedChannelRow(t, ts, channelID, "role", roleID)
+	assert.Equal(t, [2]int64{send, 0}, [2]int64{allow, deny}, "the edited copy keeps its translation without bit 62")
 	audit := administratorAuditRows(t, ts, serverID)
 	require.Len(t, audit, 1)
 	assert.Equal(t, owner.ID, audit[0].actor)
-	assert.Equal(t, legacyRow, audit[0].metadata["override_id"])
-	assert.Equal(t, "type_change", audit[0].metadata["cause"])
-	assert.Equal(t, false, audit[0].metadata["override_deleted"])
+	assert.Equal(t, map[string]any{
+		"override_id":      legacyRow,
+		"target_type":      "role",
+		"target_id":        roleID,
+		"allow_before":     strconv.FormatInt(typeChangeAdministrator|send, 10),
+		"deny_before":      "0",
+		"allow":            strconv.FormatInt(send, 10),
+		"deny":             "0",
+		"channel_deleted":  false,
+		"override_deleted": false,
+		"cause":            "type_change",
+	}, audit[0].metadata)
 }
 
 // installTypeChangeCommitFailure makes the next COMMIT that updated channelID's
@@ -346,7 +358,7 @@ func TestTypeChange_AmbiguousCommitLogsUnconfirmedStrip(t *testing.T) {
 
 	code := patchChannelType(t, ts, owner, channelID, "ambiguous-voice", "voice")
 
-	assert.GreaterOrEqual(t, code, http.StatusInternalServerError, "the ambiguous commit is not a success")
+	assert.Equal(t, http.StatusInternalServerError, code, "the ambiguous commit is not a success")
 	assert.Empty(t, administratorAuditRows(t, ts, serverID), "no audit row after an unconfirmed commit")
 	var lines []string
 	for _, line := range strings.Split(logs.String(), "\n") {
@@ -359,6 +371,9 @@ func TestTypeChange_AmbiguousCommitLogsUnconfirmedStrip(t *testing.T) {
 	assert.Contains(t, lines[0], channelID)
 	assert.Contains(t, lines[0], legacyRow)
 	assert.Contains(t, lines[0], "type_change")
+	for _, key := range []string{"allow", "deny", "allow_before", "deny_before"} {
+		assert.NotContains(t, lines[0], key, "no bitfield in the line")
+	}
 }
 
 // --- Phase 4 M4: the delete-all writers in this package audit the bit-62
