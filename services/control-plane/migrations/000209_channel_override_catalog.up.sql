@@ -43,8 +43,9 @@
 -- row the strip changes, BEFORE the strip runs, so the down migration can put the
 -- stripped bits back. The channel receipts and the channel UPDATE are ONE
 -- statement over one snapshot of channels.type (a CTE feeds both), so the receipt
--- always holds the value the UPDATE actually stripped. It has no FK (evidence-table pattern): a row may be deleted
--- while its receipt is outstanding, and the down skips it.
+-- always holds the value the UPDATE actually stripped. It has no FK
+-- (evidence-table pattern): a row may be deleted while its receipt is
+-- outstanding, and the down skips it.
 --
 -- CONSTRAINTS (six). The four *_catalog checks are VALID: the strip above proves
 -- no row violates them. channel_permission_overrides_{allow,deny}_no_admin are

@@ -31,6 +31,13 @@
 -- Restore is an OR of the stripped bits only, so an allow changed since the up is
 -- never overwritten; a deny may be re-added, which only narrows access.
 --
+-- KEYS. Down restores a stripped view deny with no key_revocations row and no
+-- key purge. That deny is bit 9 on a row that is now text, or bit 10 on a row
+-- that is now voice, and it arises only when the channel's type changed after
+-- the up. A member it hides keeps the wrapped keys they already hold until the
+-- channel's next rotation. Down is a rollback tool: run it only through the
+-- runbook.
+--
 -- Same lock_timeout and lock, in the same order, as the up.
 SET LOCAL lock_timeout = '3s';
 
@@ -49,7 +56,7 @@ ALTER TABLE category_permission_overrides
 
 DO $$
 BEGIN
-    IF to_regclass('permission_override_strip_receipts') IS NOT NULL THEN
+    IF to_regclass(format('%I.permission_override_strip_receipts', current_schema())) IS NOT NULL THEN
         -- x = x | (prior & ~(keep | bit 30 | bit 62)); see the restore rule in the
         -- header (union of type keeps for allow, intersection for deny, no
         -- channels read). Bit 30 (1073741824) is never restored, here or on roles:
