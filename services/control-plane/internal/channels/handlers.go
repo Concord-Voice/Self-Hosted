@@ -3725,8 +3725,9 @@ func (h *Handler) enrollPending(ctx context.Context, kind, contextID, userID str
 // resolver to re-check the caller's VIEW under the visibility lock.
 var errEnrollResolverUnavailable = errors.New("enroll pending channel: resolver unavailable")
 
-// enrollPendingTimeout matches the 3 s lock_timeout of the RBAC role-mutation
-// transactions, which wait on the same per-server lock.
+// enrollPendingTimeout bounds the enroll, including its wait on the per-server
+// visibility lock. The RBAC role-mutation transactions use the same 3 s, as a
+// lock_timeout on their row-lock waits after they take that lock.
 const enrollPendingTimeout = 3 * time.Second
 
 // enrollPendingChannel auto-enrolls userID into pending_key_requests for

@@ -98,6 +98,62 @@ func TestEnrollPendingChannel_RowLockWaitDoesNotHoldServerVisibilityLock(t *test
 	}
 }
 
+// The 500 ms row-lock bound starts after the visibility lock is taken, so an
+// enroll that waits longer than that for the lock, but within its 3 s bound,
+// still enrolls.
+func TestEnrollPendingChannel_LockWaitBeyondRowLockBoundStillEnrolls(t *testing.T) {
+	ts, _, serverID, channelID := setupEncryptedChannel(t)
+	ctx := context.Background()
+	member := ts.CreateTestUser(t, "enrolllockorder")
+	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(ctx, serverID))
+	lockKey, err := rbac.ServerVisibilityCaptureAdvisoryKey(serverID)
+	require.NoError(t, err)
+	handler := newEnrollHandler(ts, ts.DB)
+
+	holder, err := ts.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	type outcome struct {
+		inserted bool
+		err      error
+	}
+	done := make(chan outcome, 1)
+	started := false
+	defer func() {
+		if rbErr := holder.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			t.Errorf("rollback holder: %v", rbErr)
+		}
+		if started {
+			select {
+			case got := <-done:
+				t.Logf("enroll returned during cleanup: %+v", got)
+			case <-time.After(10 * time.Second):
+				t.Errorf("the enroll did not return")
+			}
+		}
+	}()
+	require.NoError(t, rbac.LockServerVisibilityCapture(ctx, holder, serverID))
+
+	started = true
+	go func() {
+		inserted, enrollErr := handler.EnrollPendingChannelForTest(ctx, channelID, member.ID)
+		done <- outcome{inserted: inserted, err: enrollErr}
+	}()
+	testhelpers.RequireAdvisoryLockWaiters(t, ts.DB, lockKey, 1, "the enroll never waited on the visibility lock")
+	time.Sleep(time.Second) // past the 500 ms row-lock bound, inside the 3 s enroll bound
+	require.NoError(t, holder.Rollback())
+
+	select {
+	case got := <-done:
+		started = false
+		require.NoError(t, got.err, "a lock wait longer than 500 ms must not time the enroll out")
+		assert.True(t, got.inserted)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the enroll did not return after the lock was released")
+	}
+	assert.Equal(t, 1, autoEnrollPendingCount(t, ts, channelID, member.ID))
+}
+
 // While another transaction holds the visibility lock, a member with VIEW and
 // no pending row cannot be enrolled: the key fetch still answers 404 pending,
 // and the rewrap answers 500, and neither leaves a row.
