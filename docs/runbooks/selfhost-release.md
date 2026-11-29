@@ -6,6 +6,29 @@ until it passes the fresh-host acceptance in
 [selfhost-public-acceptance.md](selfhost-public-acceptance.md): v0.3.0 was
 published before that acceptance, so its docs say install is unsupported.
 
+## v0.4.0 publication decision
+
+**2026-11-29 — HOLD.** Keep v0.4.0 in draft until
+[#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) passes.
+
+- Tag `v0.4.0` points to `6a7dd8fa15611ca1ba6ae2e6a1ad0c6d3ea963f2`.
+- The SHA-256 of `concord-selfhost-0.4.0.tar.gz` is
+  `eac78c0cd14f9bc2628214c5fd8bb5af225954c6243a9b7996a141fa240e7163`.
+  The archive, manifest, checksums, and SBOM passed attestation verification
+  against the tagged source. The archive payload matches the tagged tree.
+  [Release build and artifacts](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46313946757)
+
+| Acceptance check | Result |
+|---|---|
+| Fresh Ubuntu installer, service lifecycle, and local TLS/TURN | Unverified. A protected-main acceptance run against the attested archive is still required. |
+| Public ingress and effective host/provider firewall and NAT | Unverified. The reviewed ingress contract and observations from a disposable public host are still required. |
+| Supported update | Blocked. The packaged updater refuses the unpacked archive because it requires a Git checkout. The candidate ships with an empty update trust store, the tag is unsigned, and the packaged quickstart supplies no release-specific install or update procedure. |
+
+The [public acceptance checklist](selfhost-public-acceptance.md) lists the
+required observations. Retain sanitized configuration checks separately from
+live host and provider observations in the private acceptance record. Bind
+each observation to the archive digest.
+
 ## What the tag builds
 
 `.github/workflows/release.yml` runs on a `v*` tag push. It:
