@@ -108,4 +108,12 @@ The control plane applies 000209 when it boots, like every migration. It briefly
 
 An older binary cannot start against a database at version 209: it has no 000209 migration file, so its boot migration fails and the boot is fatal. Only a process that was already running before the migration keeps working, and a write from it that would store a bit the new constraints refuse fails with a 500. The legacy Administrator (bit 62) override rows stay until the new binary's cleanup runner removes them, 30 seconds after boot and every 10 minutes after that, until a pass finds none.
 
+While an old process and the new one run side by side, keep the overlap short and make no channel type change between voice and text or bulletin. An old process changes the type without translating the channel's own overrides, so a private channel can become visible to members its category excluded. An old process can also still write a value the new constraints admit: a user override rewritten while a role keeps a legacy Administrator allow (as before this release, until the cleanup runner reaches that channel), or the Manage Permissions bit (bit 30), which this release does not enforce. After cutover, run this query. On the new binary it returns nothing; for each row it does return, re-add the view deny for the channel's current type (View Text Channels on a text or bulletin channel, View Voice Channels on a voice channel):
+
+```sql
+SELECT o.channel_id, o.id FROM channel_permission_overrides o JOIN channels c ON c.id = o.channel_id
+WHERE (c.type <> 'voice' AND (o.deny & 512) <> 0 AND (o.deny & 1024) = 0)
+   OR (c.type = 'voice' AND (o.deny & 1024) <> 0 AND (o.deny & 512) = 0);
+```
+
 To roll back to a release before 000209, use the rollback above: check out the previous commit, then restore the backup that `update` took. The restore returns the database to its pre-000209 state, which also removes the receipts. The self-host image ships no `migrate` binary and publishes no Postgres port, so there is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree can run the 000209 down; its restore limits are in the migrations rules.
