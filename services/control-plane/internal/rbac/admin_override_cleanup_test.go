@@ -349,23 +349,43 @@ func adminAuditRows(t *testing.T, db *sql.DB, serverID string) []adminAuditRow {
 	return out
 }
 
-// requireAdminAudit asserts one audit row's every field. Bitfields are
-// decimal strings (auditMetadataForStorage).
+// requireAdminAudit asserts one cleanup-runner audit row's every field: a NULL
+// actor and cause cleanup_runner (D-P11). Bitfields are decimal strings
+// (auditMetadataForStorage).
 func requireAdminAudit(t *testing.T, row adminAuditRow, overrideID, channelID, targetType, targetID string,
 	allowBefore, denyBefore, allow, deny int64, channelDeleted bool,
 ) {
 	t.Helper()
-	requireAdminAuditBy(t, row, nil, overrideID, channelID, targetType, targetID,
+	requireAdminAuditBy(t, row, nil, string(rbac.StripCauseCleanupRunner), overrideID, channelID, targetType, targetID,
 		allowBefore, denyBefore, allow, deny, channelDeleted)
 }
 
-// requireAdminAuditBy is requireAdminAudit with the expected actor: nil for
-// the runner and the role writers (D-P11, §7.1 "Role writers"), the acting
-// user for the three override writers that strip inline.
-func requireAdminAuditBy(t *testing.T, row adminAuditRow, actorID *string,
+// requireAdminAuditBy is requireAdminAudit with the expected actor and cause:
+// nil and cleanup_runner for the runner (D-P11), the acting user and the
+// writer's own cause for every interactive writer (Phase 4 M5), role writers
+// included. The row is a rewrite, not a delete: override_deleted is false.
+func requireAdminAuditBy(t *testing.T, row adminAuditRow, actorID *string, cause string,
 	overrideID, channelID, targetType, targetID string,
 	allowBefore, denyBefore, allow, deny int64, channelDeleted bool,
 ) {
+	t.Helper()
+	requireAdminAuditRow(t, row, actorID, channelID, map[string]any{
+		"override_id":      overrideID,
+		"target_type":      targetType,
+		"target_id":        targetID,
+		"allow_before":     itoa(allowBefore),
+		"deny_before":      itoa(denyBefore),
+		"allow":            itoa(allow),
+		"deny":             itoa(deny),
+		"channel_deleted":  channelDeleted,
+		"override_deleted": false,
+		"cause":            cause,
+	})
+}
+
+// requireAdminAuditRow asserts the actor, the channel target and the whole
+// metadata of one audit row.
+func requireAdminAuditRow(t *testing.T, row adminAuditRow, actorID *string, channelID string, metadata map[string]any) {
 	t.Helper()
 	if actorID == nil {
 		assert.False(t, row.actorID.Valid, "audited with a NULL actor (D-P11), got %q", row.actorID.String)
@@ -374,16 +394,7 @@ func requireAdminAuditBy(t *testing.T, row adminAuditRow, actorID *string,
 	}
 	assert.Equal(t, "channel", row.target)
 	assert.Equal(t, channelID, row.targetID)
-	assert.Equal(t, map[string]any{
-		"override_id":     overrideID,
-		"target_type":     targetType,
-		"target_id":       targetID,
-		"allow_before":    itoa(allowBefore),
-		"deny_before":     itoa(denyBefore),
-		"allow":           itoa(allow),
-		"deny":            itoa(deny),
-		"channel_deleted": channelDeleted,
-	}, row.metadata)
+	assert.Equal(t, metadata, row.metadata)
 }
 
 func itoa(v int64) string {
@@ -1759,9 +1770,9 @@ func TestUpsert_RemovingBit62DenyNeverUnmasksRoleAllow62(t *testing.T) {
 
 		audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
 		require.Len(t, audit, 2)
-		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, roleRow, f.channelID, "role", roleID,
+		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, "override_upsert", roleRow, f.channelID, "role", roleID,
 			cleanupBit62, 0, 0, 0, false)
-		requireAdminAuditBy(t, audit[userRow], &f.owner.ID, userRow, f.channelID, "user", f.member.ID,
+		requireAdminAuditBy(t, audit[userRow], &f.owner.ID, "override_upsert", userRow, f.channelID, "user", f.member.ID,
 			0, cleanupBit62|send, 0, send, false)
 	})
 
@@ -1803,9 +1814,9 @@ func TestDeleteChannelOverride_Bit62DenyStripsPairInline(t *testing.T) {
 
 		audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
 		require.Len(t, audit, 2)
-		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, roleRow, f.channelID, "role", roleID,
+		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, "override_delete", roleRow, f.channelID, "role", roleID,
 			cleanupBit62, 0, 0, 0, false)
-		requireAdminAuditBy(t, audit[userRow], &f.owner.ID, userRow, f.channelID, "user", f.member.ID,
+		requireAdminAuditBy(t, audit[userRow], &f.owner.ID, "override_delete", userRow, f.channelID, "user", f.member.ID,
 			0, cleanupBit62|send, 0, send, false)
 	})
 
@@ -1878,9 +1889,9 @@ func TestCategoryDeleteCascade_Bit62DenyStripsPairInline(t *testing.T) {
 
 		audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
 		require.Len(t, audit, 2)
-		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, roleRow, f.channelID, "role", roleID,
+		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, "category_override_delete", roleRow, f.channelID, "role", roleID,
 			cleanupBit62, 0, 0, 0, false)
-		requireAdminAuditBy(t, audit[childRow], &f.owner.ID, childRow, f.channelID, "user", f.member.ID,
+		requireAdminAuditBy(t, audit[childRow], &f.owner.ID, "category_override_delete", childRow, f.channelID, "user", f.member.ID,
 			0, cleanupBit62|send, 0, send, false)
 	})
 
@@ -1942,15 +1953,16 @@ func memberHoldsRole(t *testing.T, f *cleanupFixture, roleID string) bool {
 }
 
 // requireRolePairStripped asserts both role rows lost bit 62 and the two
-// audit rows carry a NULL actor (§7.1 "Role writers").
-func requireRolePairStripped(t *testing.T, f *cleanupFixture, denyRole, allowRole, denyRow, allowRow string) {
+// audit rows name the acting user (the owner) and the role writer's cause
+// (Phase 4 M5, which replaced the NULL actor of §7.1 "Role writers").
+func requireRolePairStripped(t *testing.T, f *cleanupFixture, cause string, denyRole, allowRole, denyRow, allowRow string) {
 	t.Helper()
 	allow, deny := overrideBits(t, f.ts.DB, allowRow)
 	assert.Equal(t, [2]int64{0, 0}, [2]int64{allow, deny}, "A's bit-62 allow is gone")
 	audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
 	require.Len(t, audit, 2)
-	requireAdminAudit(t, audit[allowRow], allowRow, f.channelID, "role", allowRole, cleanupBit62, 0, 0, 0, false)
-	requireAdminAudit(t, audit[denyRow], denyRow, f.channelID, "role", denyRole, 0, cleanupBit62, 0, 0, false)
+	requireAdminAuditBy(t, audit[allowRow], &f.owner.ID, cause, allowRow, f.channelID, "role", allowRole, cleanupBit62, 0, 0, 0, false)
+	requireAdminAuditBy(t, audit[denyRow], &f.owner.ID, cause, denyRow, f.channelID, "role", denyRole, 0, cleanupBit62, 0, 0, false)
 }
 
 func TestUnassignRole_Bit62DenyRole_NoSuperuser(t *testing.T) {
@@ -1969,7 +1981,7 @@ func TestUnassignRole_Bit62DenyRole_NoSuperuser(t *testing.T) {
 		assert.False(t, memberHoldsRole(t, f, denyRole), "D is unassigned")
 		allow, deny := overrideBits(t, f.ts.DB, denyRow)
 		assert.Equal(t, [2]int64{0, 0}, [2]int64{allow, deny}, "D's bit-62 deny is gone")
-		requireRolePairStripped(t, f, denyRole, allowRole, denyRow, allowRow)
+		requireRolePairStripped(t, f, "role_unassign", denyRole, allowRole, denyRow, allowRow)
 		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
 	})
 
@@ -2002,7 +2014,7 @@ func TestDeleteRole_Bit62DenyRole_NoSuperuser(t *testing.T) {
 		assert.False(t, roleLeft, "D is deleted")
 		allow, deny := overrideBits(t, f.ts.DB, denyRow)
 		assert.Equal(t, [2]int64{0, 0}, [2]int64{allow, deny}, "D's row stays, without its bit-62 deny")
-		requireRolePairStripped(t, f, denyRole, allowRole, denyRow, allowRow)
+		requireRolePairStripped(t, f, "role_delete", denyRole, allowRole, denyRow, allowRow)
 		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
 	})
 
@@ -2153,7 +2165,7 @@ func TestAssignRole_Bit62AllowRole_NoConferral(t *testing.T) {
 		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
 		audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
 		require.Len(t, audit, 1)
-		requireAdminAudit(t, audit[allowRow], allowRow, f.channelID, "role", allowRole, cleanupBit62|send, 0, send, 0, false)
+		requireAdminAuditBy(t, audit[allowRow], &f.owner.ID, "role_assign", allowRow, f.channelID, "role", allowRole, cleanupBit62|send, 0, send, 0, false)
 	})
 
 	t.Run("a no-op assignment still strips", func(t *testing.T) {
@@ -2174,7 +2186,7 @@ func TestAssignRole_Bit62AllowRole_NoConferral(t *testing.T) {
 		assert.False(t, resolvesAdministrator(t, r.resolver, f.serverID, f.member.ID, f.channelID))
 		audit := adminAuditByOverride(t, f.ts.DB, f.serverID)
 		require.Len(t, audit, 1)
-		requireAdminAudit(t, audit[allowRow], allowRow, f.channelID, "role", allowRole, cleanupBit62, 0, 0, 0, false)
+		requireAdminAuditBy(t, audit[allowRow], &f.owner.ID, "role_assign", allowRow, f.channelID, "role", allowRole, cleanupBit62, 0, 0, 0, false)
 	})
 
 	t.Run("control: a role with no bit-62 row strips nothing", func(t *testing.T) {

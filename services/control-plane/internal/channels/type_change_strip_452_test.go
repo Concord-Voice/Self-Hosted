@@ -383,7 +383,7 @@ func TestTypeChange_RewritesBit62AndSkipsMoveGrantRows(t *testing.T) {
 		assert.Equal(t, join|send, readTypeChangeOverride(t, ts, ordinaryRow).allow)
 	})
 
-	t.Run("StripChannelOverridesToTypeTx rewrites the bit-62 row and skips the move grant", func(t *testing.T) {
+	t.Run("RewriteChannelOverridesToTypeTx rewrites the bit-62 row and skips the move grant", func(t *testing.T) {
 		ts, _, serverID, _ := setupWithChannel(t)
 		voiceID := ts.CreateVoiceChannel(t, serverID, "v2t-direct")
 		member := ts.CreateTestUser(t, "v2t-direct-grantee")
@@ -397,7 +397,7 @@ func TestTypeChange_RewritesBit62AndSkipsMoveGrantRows(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback() }()
 		grantBefore := readTypeChangeOverride(t, ts, grantRow)
-		stripped, err := rbac.StripChannelOverridesToTypeTx(context.Background(), tx, voiceID, "text")
+		stripped, err := rbac.RewriteChannelOverridesToTypeTx(context.Background(), tx, voiceID, "text", nil)
 		require.NoError(t, err)
 		require.NoError(t, tx.Commit())
 
@@ -1002,7 +1002,7 @@ func randomTypeChangeBits(r *mathrand.Rand) int64 {
 // @everyone base), so the base-role difference between bits 9 and 10 (D-P15)
 // is out of the picture. Each case seeds random role and user rows over bits
 // {9, 10, 11, 16, 17}, records the audience on the old type, changes the type
-// through StripChannelOverridesToTypeTx, and requires the new audience to be a
+// through RewriteChannelOverridesToTypeTx, and requires the new audience to be a
 // subset of the old one, and equal to it when no row held the new type's view
 // bit. The seed is fixed, so the cases are the same on every run.
 func TestTypeChange452_TranslationNeverWidensAudience(t *testing.T) {
@@ -1053,7 +1053,7 @@ func TestTypeChange452_TranslationNeverWidensAudience(t *testing.T) {
 			require.NoError(t, err)
 			_, err = tx.Exec(`UPDATE channels SET type = $1 WHERE id = $2`, dir.to, channelID)
 			require.NoError(t, err)
-			_, err = rbac.StripChannelOverridesToTypeTx(context.Background(), tx, channelID, dir.to)
+			_, err = rbac.RewriteChannelOverridesToTypeTx(context.Background(), tx, channelID, dir.to, nil)
 			require.NoError(t, errors.Join(err, rollbackOnError(tx, err)))
 			require.NoError(t, tx.Commit())
 

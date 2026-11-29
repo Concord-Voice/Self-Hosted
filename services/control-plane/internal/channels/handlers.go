@@ -1569,9 +1569,12 @@ type syncedChannelMoveOutput struct {
 	channel         models.Channel
 	rotations       []keyrotation.Rotation
 	deniedByChannel map[string][]string
-	// strips is the D-P20 type-change rewrite. Its bit-62 rows are audited
-	// with the acting user after a confirmed commit only.
-	strips rbac.TypeChangeOverrideStrips
+	// strips is the type-change rewrite's bit-62 rows (cause type_change) or,
+	// on a sync move, the bit-62 rows the move deleted (cause
+	// synced_channel_move). They are audited with the acting user after a
+	// confirmed commit only.
+	strips     rbac.AdministratorOverrideStrips
+	stripCause rbac.AdministratorStripCause
 }
 
 func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request syncedChannelMoveRequest) (models.Channel, []keyrotation.Rotation, error) {
@@ -1585,37 +1588,41 @@ func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request synce
 		}, request.userID,
 	)
 	if err != nil {
+		if rbac.IsAmbiguousAuthorityCommit(err) {
+			// No audit row for an unconfirmed commit; this line is the trace.
+			h.authority.LogUnconfirmedAdministratorOverrideStrips(request.serverID, out.stripCause, out.strips)
+		}
 		return models.Channel{}, nil, err
 	}
 	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, request.serverID, request.target.affectedIDs, plan, out.rotations, out.deniedByChannel)
-	h.authority.LogTypeChangeAdministratorStrips(ctx, request.serverID, request.userID, out.strips, out.rotations)
+	h.authority.LogAdministratorOverrideStrips(ctx, request.serverID, request.userID, out.stripCause, out.strips, out.rotations)
 	return out.channel, out.rotations, nil
 }
 
 type syncedChannelMoveState struct {
 	syncMove    bool
 	typeChanged bool
-	// recopy replaces the channel's rows with a fresh, type-masked copy of its
-	// category: on a synced move (syncMove), and on a synced channel in a
-	// category whose type crosses the voice boundary in place (#452 I9). A
-	// synced channel's rows are its category's rows masked to its current type,
-	// so they never hold the category's bits for the other type. Stripping them
-	// on a type change would lose those bits, for example turning a private
-	// category's deny of 9|10 into deny 0 on a voice-to-text change and making
-	// the channel visible. Only the copy gives the rows the category's bits for
-	// the new type. A synced channel whose category was deleted (group_id NULL)
-	// has nothing to copy from, so it is not re-copied.
+	// recopy deletes the channel's rows and copies its new category, masked
+	// to its type: on a synced move (syncMove) only. An in-place type change
+	// on a synced channel is not re-copied (D-P24): the override PUT leaves
+	// sync on, so such a channel can hold local rows, and a delete-and-copy
+	// erased them, which main never did (Phase 4 red-team E1).
 	recopy bool
-	// stripToType rewrites the channel's own rows for the new type (#452
-	// D-M11, D-M12, D-P20) on a type change across the voice boundary, in
-	// either direction, that does not re-copy: an unsynced channel, including
-	// one whose sync was disabled and whose rows are the masked copy it kept,
-	// or a synced one whose category was deleted. The view bit is translated
-	// first (the new type's takes the old type's), then the row is masked to
-	// the new type: voice to non-voice drops the voice-only bits, non-voice to
-	// voice drops bit 10. Bit 62 is cleared on every row together.
-	stripToType bool
-	candidates  rbac.ChannelKeyCandidates
+	// rewrite rewrites the channel's rows for the new type (#452 D-M11,
+	// D-M12, D-P20, D-P24) on every in-place type change across the voice
+	// boundary, in either direction: rewrite = typeChanged && !syncMove. With
+	// syncedCategoryID set, each row is merged with its category row; with it
+	// nil, each row takes the D-P20 translation. Bit 62 is cleared on every
+	// row together.
+	rewrite bool
+	// syncedCategoryID is group_id when sync_permissions is true, and nil
+	// otherwise: an unsynced channel, one whose sync was disabled, and a
+	// synced one whose category was deleted (group_id NULL).
+	syncedCategoryID *string
+	// deleted is the bit-62 rows a sync move's DELETE removed, collected just
+	// before it (Phase 4 M4).
+	deleted    rbac.AdministratorOverrideStrips
+	candidates rbac.ChannelKeyCandidates
 }
 
 func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, out *syncedChannelMoveOutput) error {
@@ -1629,14 +1636,20 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	if !state.syncMove && !state.typeChanged {
 		return nil
 	}
-	if state.stripToType {
+	out.stripCause = rbac.StripCauseTypeChange
+	if state.recopy {
+		out.stripCause = rbac.StripCauseSyncedChannelMove
+		out.strips = state.deleted
+	}
+	if state.rewrite {
 		// After the type UPDATE and before the revocation below, so any key
 		// revocation is recorded in this transaction (I3). The rewrite keeps
-		// the channel's override-derived audience (D-P20); a member can still
-		// lose VIEW when their base role lacks the new view bit, or when their
-		// only showing row was an inert allow of it, and the capture records
-		// that loss.
-		if out.strips, err = rbac.StripChannelOverridesToTypeTx(ctx, tx, request.channelID, request.update.Type); err != nil {
+		// the channel's override-derived audience (D-P20, D-P24); a member can
+		// still lose VIEW when their base role lacks the new view bit, when
+		// their only showing row was an inert allow of it, or when an
+		// unedited copy follows its category, and the capture records that
+		// loss.
+		if out.strips, err = rbac.RewriteChannelOverridesToTypeTx(ctx, tx, request.channelID, request.update.Type, state.syncedCategoryID); err != nil {
 			return err
 		}
 	}
@@ -1678,8 +1691,11 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 		syncMove:    locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
 		typeChanged: locked.IsVoice != (request.update.Type == "voice"),
 	}
-	state.recopy = state.syncMove || (locked.SyncPermissions && state.typeChanged && locked.GroupID != nil)
-	state.stripToType = state.typeChanged && !state.recopy
+	state.recopy = state.syncMove
+	state.rewrite = state.typeChanged && !state.syncMove
+	if locked.SyncPermissions {
+		state.syncedCategoryID = locked.GroupID
+	}
 	if !state.syncMove && !state.typeChanged {
 		return state, nil
 	}
@@ -1695,9 +1711,14 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 		return syncedChannelMoveState{}, err
 	}
 	if state.recopy {
-		// Every row goes together, so no bit-62 pair is split (I7); the
-		// category copy in moveSyncedChannelTx rewrites them for the channel's
-		// type, and the capture above records any VIEW the change removes (I3).
+		// A sync move only. Every row goes together, so no bit-62 pair is
+		// split (I7); the category copy in moveSyncedChannelTx rewrites them
+		// for the channel's type, and the capture above records any VIEW the
+		// change removes (I3). The bit-62 rows are collected first, after the
+		// protected-row check above, for the post-commit audit (Phase 4 M4).
+		if state.deleted, err = rbac.CollectAdministratorOverrideRowsForDeleteTx(ctx, tx, []string{request.channelID}); err != nil {
+			return syncedChannelMoveState{}, err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM channel_permission_overrides WHERE channel_id = $1`, request.channelID); err != nil {
 			return syncedChannelMoveState{}, fmt.Errorf("clear old synchronized channel overrides: %w", err)
 		}

@@ -509,6 +509,7 @@ func (h *Handler) DeleteChannelGroup(c *gin.Context) {
 	var plan rbac.PresenceRecheckPlan
 	var rotations []keyrotation.Rotation
 	var deniedByChannel map[string][]string
+	var strips rbac.AdministratorOverrideStrips
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		rotations = nil
@@ -527,9 +528,12 @@ func (h *Handler) DeleteChannelGroup(c *gin.Context) {
 		preflightSet := channelGroupDeletePreflight{allIDs: preflightIDs, voiceIDs: preflightVoiceIDs}
 		plan, err = h.authority.RunChannelAuthorityMutation(c.Request.Context(), serverID, preflightSet.voiceIDs,
 			func(ctx context.Context, tx *sql.Tx) error {
+				// Each run starts from nothing, so a retry never carries the
+				// strips of a rolled-back one.
+				strips = rbac.AdministratorOverrideStrips{}
 				var mutationErr error
 				lockedChannelIDs, rotations, deniedByChannel, mutationErr = h.deleteChannelGroupAuthorityTx(
-					ctx, tx, serverID, groupID, userID, tokenEpoch, preflightSet,
+					ctx, tx, serverID, groupID, userID, tokenEpoch, preflightSet, &strips,
 				)
 				return mutationErr
 			}, userID,
@@ -540,10 +544,11 @@ func (h *Handler) DeleteChannelGroup(c *gin.Context) {
 		break
 	}
 	if err != nil {
-		h.respondChannelGroupDeleteMutationError(c, serverID, lockedChannelIDs, err)
+		h.respondChannelGroupDeleteMutationError(c, serverID, lockedChannelIDs, strips, err)
 		return
 	}
 	h.authority.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, lockedChannelIDs, plan, rotations, deniedByChannel)
+	h.authority.LogAdministratorOverrideStrips(c.Request.Context(), serverID, userID, rbac.StripCauseChannelGroupDelete, strips, rotations)
 
 	h.log.Info("Channel group deleted", "group_id", groupID, "user_id", userID)
 
@@ -599,7 +604,7 @@ func (h *Handler) prepareChannelGroupDelete(c *gin.Context) (channelGroupDeleteR
 	return request, true
 }
 
-func (h *Handler) respondChannelGroupDeleteMutationError(c *gin.Context, serverID string, lockedChannelIDs []string, err error) {
+func (h *Handler) respondChannelGroupDeleteMutationError(c *gin.Context, serverID string, lockedChannelIDs []string, strips rbac.AdministratorOverrideStrips, err error) {
 	if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
 		return
@@ -622,12 +627,13 @@ func (h *Handler) respondChannelGroupDeleteMutationError(c *gin.Context, serverI
 	}
 	if rbac.IsAmbiguousAuthorityCommit(err) {
 		h.authority.FailClosedChannelAuthorityMutation(c.Request.Context(), serverID, lockedChannelIDs)
+		h.authority.LogUnconfirmedAdministratorOverrideStrips(serverID, rbac.StripCauseChannelGroupDelete, strips)
 	}
 	h.log.Error(errFailedDeleteGroup, "error", err)
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errFailedDeleteGroup})
 }
 
-func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx, serverID, groupID, userID, tokenEpoch string, preflight channelGroupDeletePreflight) ([]string, []keyrotation.Rotation, map[string][]string, error) {
+func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx, serverID, groupID, userID, tokenEpoch string, preflight channelGroupDeletePreflight, strips *rbac.AdministratorOverrideStrips) ([]string, []keyrotation.Rotation, map[string][]string, error) {
 	actualIDs, err := h.lockAndAuthorizeChannelGroupDeleteTx(ctx, tx, serverID, groupID, userID, tokenEpoch, preflight)
 	if err != nil {
 		return nil, nil, nil, err
@@ -636,7 +642,7 @@ func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx,
 	if err != nil {
 		return actualIDs, nil, nil, err
 	}
-	if err := deleteChannelGroupChildrenTx(ctx, tx, serverID, groupID, actualIDs); err != nil {
+	if *strips, err = deleteChannelGroupChildrenTx(ctx, tx, serverID, groupID, actualIDs); err != nil {
 		return actualIDs, nil, nil, err
 	}
 	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, userID, actualIDs, candidates)
@@ -681,29 +687,39 @@ func (h *Handler) lockAndAuthorizeChannelGroupDeleteTx(ctx context.Context, tx *
 	return actualIDs, nil
 }
 
-func deleteChannelGroupChildrenTx(ctx context.Context, tx *sql.Tx, serverID, groupID string, channelIDs []string) error {
+// deleteChannelGroupChildrenTx clears the synced children's rows, detaches
+// every child and deletes the group. The children survive the delete, so it
+// returns the bit-62 rows it deleted, collected just before the DELETE, for
+// the post-commit audit (Phase 4 M4); the caller has already refused with 409
+// while a move_granted row exists.
+func deleteChannelGroupChildrenTx(ctx context.Context, tx *sql.Tx, serverID, groupID string, channelIDs []string) (rbac.AdministratorOverrideStrips, error) {
+	var strips rbac.AdministratorOverrideStrips
 	if len(channelIDs) > 0 {
+		var err error
+		if strips, err = rbac.CollectAdministratorOverrideRowsForDeleteTx(ctx, tx, channelIDs); err != nil {
+			return rbac.AdministratorOverrideStrips{}, err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM channel_permission_overrides WHERE channel_id = ANY($1::uuid[])`, pq.Array(channelIDs)); err != nil {
-			return fmt.Errorf("clear deleted category channel overrides: %w", err)
+			return rbac.AdministratorOverrideStrips{}, fmt.Errorf("clear deleted category channel overrides: %w", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE channels SET group_id = NULL, sync_permissions = FALSE, updated_at = NOW()
 		WHERE group_id = $1`, groupID); err != nil {
-		return fmt.Errorf("detach deleted channel group children: %w", err)
+		return rbac.AdministratorOverrideStrips{}, fmt.Errorf("detach deleted channel group children: %w", err)
 	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM channel_groups WHERE id = $1 AND server_id = $2`, groupID, serverID)
 	if err != nil {
-		return fmt.Errorf("delete channel group: %w", err)
+		return rbac.AdministratorOverrideStrips{}, fmt.Errorf("delete channel group: %w", err)
 	}
 	deleted, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("count deleted channel group: %w", err)
+		return rbac.AdministratorOverrideStrips{}, fmt.Errorf("count deleted channel group: %w", err)
 	}
 	if deleted != 1 {
-		return sql.ErrNoRows
+		return rbac.AdministratorOverrideStrips{}, sql.ErrNoRows
 	}
-	return nil
+	return strips, nil
 }
 
 // closeRows closes a result set, logging any close error. Callers defer it so
@@ -1033,6 +1049,7 @@ func (h *Handler) reorderSyncedChannels(c *gin.Context, serverID, userID string,
 		affected        []string
 		rotations       []keyrotation.Rotation
 		deniedByChannel map[string][]string
+		strips          rbac.AdministratorOverrideStrips
 		err             error
 	)
 	for attempt := 0; attempt < 2; attempt++ {
@@ -1054,8 +1071,11 @@ func (h *Handler) reorderSyncedChannels(c *gin.Context, serverID, userID string,
 		}
 		plan, err = h.authority.RunChannelAuthorityMutation(c.Request.Context(), serverID, voiceIDs,
 			func(ctx context.Context, tx *sql.Tx) error {
+				// Each run starts from nothing, so a retry never carries the
+				// strips of a rolled-back one.
+				strips = rbac.AdministratorOverrideStrips{}
 				var mutationErr error
-				affected, rotations, deniedByChannel, mutationErr = h.reorderChannelAuthorityTx(ctx, tx, authorityRequest)
+				affected, rotations, deniedByChannel, mutationErr = h.reorderChannelAuthorityTx(ctx, tx, authorityRequest, &strips)
 				return mutationErr
 			}, userID,
 		)
@@ -1065,10 +1085,11 @@ func (h *Handler) reorderSyncedChannels(c *gin.Context, serverID, userID string,
 		break
 	}
 	if err != nil {
-		h.respondReorderSyncedError(c, serverID, affected, err)
+		h.respondReorderSyncedError(c, serverID, affected, strips, err)
 		return
 	}
 	h.authority.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, affected, plan, rotations, deniedByChannel)
+	h.authority.LogAdministratorOverrideStrips(c.Request.Context(), serverID, userID, rbac.StripCauseChannelReorder, strips, rotations)
 	remaining := filterDeletedReorderedChannels(req.Channels, authorityRotationDeletedChannelIDs(rotations))
 	if len(remaining) > 0 {
 		h.broadcastChannelsReordered(serverID, remaining)
@@ -1079,7 +1100,7 @@ func (h *Handler) reorderSyncedChannels(c *gin.Context, serverID, userID string,
 
 // respondReorderSyncedError answers a failed synchronized reorder. An ambiguous
 // commit fails the affected channels closed before the 500, as it did inline.
-func (h *Handler) respondReorderSyncedError(c *gin.Context, serverID string, affected []string, err error) {
+func (h *Handler) respondReorderSyncedError(c *gin.Context, serverID string, affected []string, strips rbac.AdministratorOverrideStrips, err error) {
 	if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
 		return
@@ -1098,12 +1119,13 @@ func (h *Handler) respondReorderSyncedError(c *gin.Context, serverID string, aff
 	}
 	if rbac.IsAmbiguousAuthorityCommit(err) {
 		h.authority.FailClosedChannelAuthorityMutation(c.Request.Context(), serverID, affected)
+		h.authority.LogUnconfirmedAdministratorOverrideStrips(serverID, rbac.StripCauseChannelReorder, strips)
 	}
 	h.log.Error("Failed to reorder synchronized channels", "error", err)
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errFailedReorderChannels})
 }
 
-func (h *Handler) reorderChannelAuthorityTx(ctx context.Context, tx *sql.Tx, request reorderChannelAuthorityRequest) ([]string, []keyrotation.Rotation, map[string][]string, error) {
+func (h *Handler) reorderChannelAuthorityTx(ctx context.Context, tx *sql.Tx, request reorderChannelAuthorityRequest, strips *rbac.AdministratorOverrideStrips) ([]string, []keyrotation.Rotation, map[string][]string, error) {
 	locked, err := h.lockAndAuthorizeChannelReorderTx(ctx, tx, request)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1120,7 +1142,7 @@ func (h *Handler) reorderChannelAuthorityTx(ctx context.Context, tx *sql.Tx, req
 	if err != nil {
 		return affected, nil, nil, err
 	}
-	if err := applyReorderedChannelChangesTx(ctx, tx, request.serverID, request.reorder, locked); err != nil {
+	if err := applyReorderedChannelChangesTx(ctx, tx, request.serverID, request.reorder, locked, strips); err != nil {
 		return affected, nil, nil, err
 	}
 	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, request.serverID, request.userID, affected, candidates)
@@ -1170,18 +1192,18 @@ func sameChannelStates(expected, actual map[string]groupedChannelState) bool {
 	return len(expected) == len(actual)
 }
 
-func applyReorderedChannelChangesTx(ctx context.Context, tx *sql.Tx, serverID string, req ReorderChannelsRequest, states map[string]groupedChannelState) error {
+func applyReorderedChannelChangesTx(ctx context.Context, tx *sql.Tx, serverID string, req ReorderChannelsRequest, states map[string]groupedChannelState, strips *rbac.AdministratorOverrideStrips) error {
 	for _, change := range req.Channels {
-		if err := applyReorderedChannelChangeTx(ctx, tx, serverID, change, states[change.ChannelID]); err != nil {
+		if err := applyReorderedChannelChangeTx(ctx, tx, serverID, change, states[change.ChannelID], strips); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func applyReorderedChannelChangeTx(ctx context.Context, tx *sql.Tx, serverID string, change ChannelPosition, state groupedChannelState) error {
+func applyReorderedChannelChangeTx(ctx context.Context, tx *sql.Tx, serverID string, change ChannelPosition, state groupedChannelState, strips *rbac.AdministratorOverrideStrips) error {
 	if state.SyncPermissions && !sameOptionalGroupID(state.GroupID, change.GroupID) {
-		return applyReorderedSynchronizedChannelChangeTx(ctx, tx, serverID, change)
+		return applyReorderedSynchronizedChannelChangeTx(ctx, tx, serverID, change, strips)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE channels SET group_id = $1, position = $2, updated_at = NOW()
@@ -1191,7 +1213,17 @@ func applyReorderedChannelChangeTx(ctx context.Context, tx *sql.Tx, serverID str
 	return nil
 }
 
-func applyReorderedSynchronizedChannelChangeTx(ctx context.Context, tx *sql.Tx, serverID string, change ChannelPosition) error {
+// applyReorderedSynchronizedChannelChangeTx moves a synced channel to another
+// group, or out of every group. Its rows are deleted and, in a group,
+// re-copied; the bit-62 rows the DELETE removes are collected just before it
+// into strips for the post-commit audit (Phase 4 M4). The caller has already
+// refused with 409 while a move_granted row exists.
+func applyReorderedSynchronizedChannelChangeTx(ctx context.Context, tx *sql.Tx, serverID string, change ChannelPosition, strips *rbac.AdministratorOverrideStrips) error {
+	collected, err := rbac.CollectAdministratorOverrideRowsForDeleteTx(ctx, tx, []string{change.ChannelID})
+	if err != nil {
+		return err
+	}
+	strips.Append(collected)
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channel_permission_overrides WHERE channel_id = $1`, change.ChannelID); err != nil {
 		return fmt.Errorf("clear reordered synchronized channel overrides: %w", err)
 	}

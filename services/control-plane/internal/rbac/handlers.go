@@ -1450,6 +1450,7 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 	if IsAmbiguousAuthorityCommit(err) {
 		h.invalidateAmbiguousRolePermissionCache(c.Request.Context(), serverID, nil)
 		h.FailClosedChannelAuthorityMutation(c.Request.Context(), serverID, mutation.ChannelIDs)
+		h.logUnconfirmedAdministratorStrips(serverID, StripCauseRoleDelete, administratorStrips)
 	}
 	if h.respondCredentialEpochError(c, err) || respondRoleMutationPermissionError(c, err) || h.mapGuardError(c, err,
 		"Cannot delete a role at or above your own position", errMsgFailedDeleteRole) {
@@ -1466,7 +1467,7 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 	}
 	// The completion above already invalidated and rechecked every locked
 	// server channel for every user, which covers the stripped channels.
-	h.logAdministratorStrips(c.Request.Context(), serverID, nil, administratorStrips, mutation.Rotations)
+	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, StripCauseRoleDelete, administratorStrips, mutation.Rotations)
 
 	// Broadcast role_deleted event
 	serverUUID, _ := uuid.Parse(serverID)
@@ -2064,6 +2065,7 @@ func (h *Handler) AssignRole(c *gin.Context) {
 	if IsAmbiguousAuthorityCommit(err) {
 		h.invalidateAmbiguousRolePermissionCache(c.Request.Context(), serverID, &targetUserID)
 		h.FailClosedChannelAuthorityMutation(c.Request.Context(), serverID, mutation.ChannelIDs)
+		h.logUnconfirmedAdministratorStrips(serverID, StripCauseRoleAssign, administratorStrips)
 	}
 	if h.respondCredentialEpochError(c, err) || respondRoleMutationPermissionError(c, err) || h.mapGuardError(c, err,
 		"Cannot assign a role with equal or higher position than your own",
@@ -2082,7 +2084,7 @@ func (h *Handler) AssignRole(c *gin.Context) {
 	}
 	// The completion above already invalidated and rechecked every locked
 	// server channel for every user, which covers the stripped channels.
-	h.logAdministratorStrips(c.Request.Context(), serverID, nil, administratorStrips, mutation.Rotations)
+	h.logAdministratorStrips(c.Request.Context(), serverID, &actorID, StripCauseRoleAssign, administratorStrips, mutation.Rotations)
 
 	// Broadcast role_assigned event
 	serverUUID, _ := uuid.Parse(serverID)
@@ -2169,6 +2171,7 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 	if IsAmbiguousAuthorityCommit(err) {
 		h.invalidateAmbiguousRolePermissionCache(c.Request.Context(), serverID, &targetUserID)
 		h.FailClosedChannelAuthorityMutation(c.Request.Context(), serverID, mutation.ChannelIDs)
+		h.logUnconfirmedAdministratorStrips(serverID, StripCauseRoleUnassign, administratorStrips)
 	}
 	// ORDER MATTERS. execRequiringRow returns a bare sql.ErrNoRows for "no such
 	// ASSIGNMENT", while a missing ROLE surfaces as errRoleGone, which does NOT
@@ -2196,7 +2199,7 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 	}
 	// The completion above already invalidated and rechecked every locked
 	// server channel for every user, which covers the stripped channels.
-	h.logAdministratorStrips(c.Request.Context(), serverID, nil, administratorStrips, mutation.Rotations)
+	h.logAdministratorStrips(c.Request.Context(), serverID, &actorID, StripCauseRoleUnassign, administratorStrips, mutation.Rotations)
 
 	// Broadcast role_unassigned event
 	serverUUID, _ := uuid.Parse(serverID)
@@ -2553,6 +2556,7 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 			} else {
 				h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, []string{channelID})
 			}
+			h.logUnconfirmedAdministratorStrips(serverID, StripCauseOverrideUpsert, state.administratorStrips)
 		}
 		h.log.Error("Failed to upsert override", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSaveOverride})
@@ -2586,7 +2590,7 @@ func (h *Handler) auditChannelOverrideWrite(ctx context.Context, req channelOver
 	}
 	h.logAudit(ctx, req.serverID, &req.userID, action, "channel", &req.channelID,
 		map[string]interface{}{"target_type": req.request.TargetType, "target_id": req.request.TargetID, "allow": Permission(req.request.Allow), "deny": Permission(req.request.Deny)})
-	h.logAdministratorStrips(ctx, req.serverID, &req.userID, state.administratorStrips, state.ordinaryRotations)
+	h.logAdministratorStrips(ctx, req.serverID, &req.userID, StripCauseOverrideUpsert, state.administratorStrips, state.ordinaryRotations)
 }
 
 type channelOverrideWriteState struct {
@@ -2806,6 +2810,7 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, errAmbiguousAuthorityCommit) {
 			h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, []string{channelID})
+			h.logUnconfirmedAdministratorStrips(serverID, StripCauseOverrideDelete, administratorStrips)
 		}
 		h.log.Error("Failed to delete override", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteOverride})
@@ -2819,7 +2824,7 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 		h.logAudit(c.Request.Context(), serverID, &userID, "channel_override_deleted", "channel", &channelID,
 			map[string]interface{}{"override_id": overrideID})
 	}
-	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, administratorStrips, rotations)
+	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, StripCauseOverrideDelete, administratorStrips, rotations)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Override deleted"})
 }
@@ -2898,6 +2903,9 @@ type categoryOverrideWriteState struct {
 	isInsert        bool
 	rotations       []keyrotation.Rotation
 	deniedByChannel map[string][]string
+	// administratorStrips are the synced children's bit-62 rows the copy
+	// deleted (#452 §7.1, Phase 4 M4), for the post-commit audit.
+	administratorStrips []administratorOverrideStrip
 	// gateOutcome is what the dangerous-action gate decided on the attempt
 	// that reached write, for settleRoleGate after the commit.
 	gateOutcome mfaenforce.Outcome
@@ -2956,6 +2964,8 @@ func (h *Handler) upsertCategoryOverrideTx(
 	lockedChannelIDs []string,
 	state *categoryOverrideWriteState,
 ) error {
+	// A retried attempt never carries the strips of a rolled-back one.
+	state.administratorStrips = nil
 	g, err := h.authorizeOverrideUpsertTx(ctx, tx, authority.serverID, authority.userID, authority.credentialEpoch, req.Allow, confirm)
 	if err != nil {
 		return err
@@ -2998,7 +3008,9 @@ func upsertCategoryOverrideRow(
 		}
 		return fmt.Errorf("upsert category override: %w", err)
 	}
-	return replaceCategoryOverridesForChannelsTx(ctx, tx, categoryID, lockedChannelIDs)
+	var err error
+	state.administratorStrips, err = replaceCategoryOverridesForChannelsTx(ctx, tx, categoryID, lockedChannelIDs)
+	return err
 }
 
 func (h *Handler) respondCategoryOverrideWriteError(
@@ -3006,6 +3018,7 @@ func (h *Handler) respondCategoryOverrideWriteError(
 	err error,
 	serverID string,
 	channelIDs []string,
+	administratorStrips []administratorOverrideStrip,
 ) {
 	switch {
 	case isRoleGateError(err):
@@ -3028,6 +3041,7 @@ func (h *Handler) respondCategoryOverrideWriteError(
 	default:
 		if errors.Is(err, errAmbiguousAuthorityCommit) {
 			h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, channelIDs)
+			h.logUnconfirmedAdministratorStrips(serverID, StripCauseCategoryOverrideUpsert, administratorStrips)
 		}
 		h.log.Error("Failed to upsert category override", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSaveOverride})
@@ -3233,7 +3247,7 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 	)
 	if err != nil {
 		h.refundRoleGateIfBusy(c.Request.Context(), err, confirm) // the transaction has ended
-		h.respondCategoryOverrideWriteError(c, err, serverID, channelIDs)
+		h.respondCategoryOverrideWriteError(c, err, serverID, channelIDs, state.administratorStrips)
 		return
 	}
 	h.settleRoleGate(c.Request.Context(), state.gateOutcome, confirm, userID)
@@ -3254,6 +3268,7 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 				"deny":        Permission(req.Deny),
 			})
 	}
+	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, StripCauseCategoryOverrideUpsert, state.administratorStrips, state.rotations)
 
 	c.JSON(http.StatusOK, gin.H{"override": state.override})
 }
@@ -3356,6 +3371,7 @@ func (h *Handler) DeleteCategoryOverride(c *gin.Context) {
 		}
 		if errors.Is(err, errAmbiguousAuthorityCommit) {
 			h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, channelIDs)
+			h.logUnconfirmedAdministratorStrips(serverID, StripCauseCategoryOverrideDelete, administratorStrips)
 		}
 		h.log.Error("Failed to delete category override", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteOverride})
@@ -3370,7 +3386,7 @@ func (h *Handler) DeleteCategoryOverride(c *gin.Context) {
 		h.logAudit(c.Request.Context(), serverID, &userID, "category_override_deleted", "category", &catID,
 			map[string]interface{}{"override_id": overrideID})
 	}
-	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, administratorStrips, rotations)
+	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, StripCauseCategoryOverrideDelete, administratorStrips, rotations)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Override deleted"})
 }
@@ -3448,6 +3464,9 @@ type channelSyncRequest struct {
 	categoryID      *string
 	isVoice         bool
 	syncPermissions bool
+	// administratorStrips, when set, receives the bit-62 rows an enable's copy
+	// deleted (#452 §7.1, Phase 4 M4) for the post-commit audit.
+	administratorStrips *[]administratorOverrideStrip
 }
 
 func (h *Handler) loadAuthorizedChannelSyncRequest(c *gin.Context) (channelSyncRequest, bool) {
@@ -3503,7 +3522,7 @@ func (h *Handler) applyChannelPermissionSync(
 	return plan, nil, nil, err
 }
 
-func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelSyncRequest, err error) {
+func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelSyncRequest, err error, administratorStrips []administratorOverrideStrip) {
 	if h.respondCredentialEpochError(c, err) {
 		return
 	}
@@ -3521,6 +3540,7 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 	}
 	if errors.Is(err, errAmbiguousAuthorityCommit) {
 		h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), req.serverID, []string{req.channelID})
+		h.logUnconfirmedAdministratorStrips(req.serverID, StripCausePermissionSyncEnable, administratorStrips)
 	}
 	message := "Failed to disable sync flag"
 	if req.syncPermissions {
@@ -3538,9 +3558,11 @@ func (h *Handler) SetChannelPermissionSync(c *gin.Context) {
 	if !ok {
 		return
 	}
+	var administratorStrips []administratorOverrideStrip
+	req.administratorStrips = &administratorStrips
 	plan, rotations, deniedByChannel, err := h.applyChannelPermissionSync(c.Request.Context(), req)
 	if err != nil {
-		h.respondChannelPermissionSyncError(c, req, err)
+		h.respondChannelPermissionSyncError(c, req, err, administratorStrips)
 		return
 	}
 	if req.syncPermissions {
@@ -3554,6 +3576,7 @@ func (h *Handler) SetChannelPermissionSync(c *gin.Context) {
 		h.logAudit(c.Request.Context(), req.serverID, &req.userID, "channel_sync_updated", "channel", &chID,
 			map[string]interface{}{"sync_permissions": req.syncPermissions})
 	}
+	h.logAdministratorStrips(c.Request.Context(), req.serverID, &req.userID, StripCausePermissionSyncEnable, administratorStrips, rotations)
 
 	c.JSON(http.StatusOK, gin.H{"sync_permissions": req.syncPermissions})
 }
@@ -3565,6 +3588,10 @@ func (h *Handler) enableChannelPermissionSync(
 	ctx context.Context,
 	req channelSyncRequest,
 ) (PresenceRecheckPlan, []keyrotation.Rotation, map[string][]string, error) {
+	administratorStrips := req.administratorStrips
+	if administratorStrips == nil {
+		administratorStrips = new([]administratorOverrideStrip)
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		captureChannels := captureVoiceChannel(req.channelID, req.isVoice)
 		if h.syncedCategoryPreflight != nil {
@@ -3574,8 +3601,11 @@ func (h *Handler) enableChannelPermissionSync(
 		var deniedByChannel map[string][]string
 		plan, err := h.withAuthorityCapture(ctx, req.serverID, captureChannels, nil,
 			func(ctx context.Context, tx *sql.Tx) error {
+				// Each attempt starts from nothing, so a retry never carries
+				// the strips of a rolled-back one.
+				*administratorStrips = nil
 				var mutationErr error
-				rotations, deniedByChannel, mutationErr = h.enableChannelPermissionSyncTx(ctx, tx, req)
+				rotations, deniedByChannel, mutationErr = h.enableChannelPermissionSyncTx(ctx, tx, req, administratorStrips)
 				return mutationErr
 			}, req.userID,
 		)
@@ -3602,6 +3632,7 @@ func (h *Handler) enableChannelPermissionSyncTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	req channelSyncRequest,
+	administratorStrips *[]administratorOverrideStrip,
 ) ([]keyrotation.Rotation, map[string][]string, error) {
 	if err := credepoch.GuardFamilyTx(ctx, tx, req.userID, req.credentialEpoch); err != nil {
 		return nil, nil, err
@@ -3620,7 +3651,9 @@ func (h *Handler) enableChannelPermissionSyncTx(
 		return nil, nil, errTemporaryChannelOverrideManaged
 	}
 	return h.FencePostStateLossTx(ctx, tx, req.serverID, req.userID, []string{req.channelID}, func() error {
-		return replaceChannelOverridesForSyncTx(ctx, tx, req.channelID, *req.categoryID)
+		var err error
+		*administratorStrips, err = replaceChannelOverridesForSyncTx(ctx, tx, req.channelID, *req.categoryID)
+		return err
 	})
 }
 
@@ -3647,13 +3680,19 @@ func revalidateChannelPermissionSyncTx(ctx context.Context, tx *sql.Tx, serverID
 // replaceChannelOverridesForSyncTx replaces one channel's overrides with its
 // category's rows. Each copied allow and deny is masked to the child's type set
 // (#452 D-M11, I9): C_voice for a voice child, C_text for every other type,
-// NULL included. A row that masks to zero is kept.
-func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID, categoryID string) error {
+// NULL included. A row that masks to zero is kept. It returns the bit-62 rows
+// it deleted, for the post-commit audit (Phase 4 M4); the caller has already
+// refused with 409 while a move_granted row exists.
+func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID, categoryID string) ([]administratorOverrideStrip, error) {
 	if _, err := tx.ExecContext(ctx, `UPDATE channels SET sync_permissions = TRUE WHERE id = $1`, channelID); err != nil {
-		return fmt.Errorf("enable channel permission sync: %w", err)
+		return nil, fmt.Errorf("enable channel permission sync: %w", err)
+	}
+	strips, err := collectAdministratorOverrideRowsTx(ctx, tx, []string{channelID})
+	if err != nil {
+		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channel_permission_overrides WHERE channel_id = $1`, channelID); err != nil {
-		return fmt.Errorf("delete channel overrides for sync: %w", err)
+		return nil, fmt.Errorf("delete channel overrides for sync: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
@@ -3669,9 +3708,9 @@ func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID
 			WHERE category_group.id = $2 AND role.id = category.target_id
 		  ))`, channelID, categoryID,
 		int64(VoiceChannelOverridablePermissions), int64(TextChannelOverridablePermissions)); err != nil {
-		return fmt.Errorf("copy category overrides for sync: %w", err)
+		return nil, fmt.Errorf("copy category overrides for sync: %w", err)
 	}
-	return nil
+	return strips, nil
 }
 
 // disableChannelPermissionSync serializes removal from a category's sync set
@@ -3845,16 +3884,22 @@ func (h *Handler) syncedChannelsForCategory(
 
 // replaceCategoryOverridesForChannelsTx replaces each listed child's overrides
 // with the category's rows, masked per child to its type set like
-// replaceChannelOverridesForSyncTx (#452 D-M11, I9).
-func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string) error {
+// replaceChannelOverridesForSyncTx (#452 D-M11, I9). It returns the bit-62
+// rows it deleted, for the post-commit audit (Phase 4 M4); every caller has
+// already refused with 409 while a move_granted row exists on the children.
+func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string) ([]administratorOverrideStrip, error) {
 	if len(channelIDs) == 0 {
-		return nil
+		return nil, nil
+	}
+	strips, err := collectAdministratorOverrideRowsTx(ctx, tx, channelIDs)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM channel_permission_overrides
 		WHERE channel_id = ANY($1::uuid[])
 	`, pq.Array(channelIDs)); err != nil {
-		return fmt.Errorf("replace synced category overrides: %w", err)
+		return nil, fmt.Errorf("replace synced category overrides: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
@@ -3872,15 +3917,31 @@ func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 		  ))
 	`, pq.Array(channelIDs), categoryID,
 		int64(VoiceChannelOverridablePermissions), int64(TextChannelOverridablePermissions)); err != nil {
-		return fmt.Errorf("write synced category overrides: %w", err)
+		return nil, fmt.Errorf("write synced category overrides: %w", err)
 	}
-	return nil
+	return strips, nil
 }
 
+// errUnauditedAdministratorOverrideDelete is ReplaceCategoryOverridesForChannelsTx's
+// refusal to delete a bit-62 row its caller did not collect first.
+var errUnauditedAdministratorOverrideDelete = errors.New("category copy would delete a bit-62 override row its caller did not collect")
+
 // ReplaceCategoryOverridesForChannelsTx materializes one category's override
-// rows on the exact synchronized child set already locked by the caller.
+// rows on the exact synchronized child set already locked by the caller. Its
+// callers in internal/channels (a synced channel move and a reorder that moves
+// a synced channel) delete the channel's rows first, after collecting their
+// bit-62 rows with CollectAdministratorOverrideRowsForDeleteTx, so the copy
+// deletes none. It fails closed rather than delete a bit-62 row that no one
+// collected, which would leave the grant's end unaudited (Phase 4 M4).
 func ReplaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string) error {
-	return replaceCategoryOverridesForChannelsTx(ctx, tx, categoryID, channelIDs)
+	strips, err := replaceCategoryOverridesForChannelsTx(ctx, tx, categoryID, channelIDs)
+	if err != nil {
+		return err
+	}
+	if len(strips) != 0 {
+		return errUnauditedAdministratorOverrideDelete
+	}
+	return nil
 }
 
 // invalidateSyncedChannelCaches applies post-commit effects to the exact child

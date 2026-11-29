@@ -3,6 +3,8 @@ package rbac
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"testing"
 
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -209,4 +211,41 @@ func TestFencePostStateLossAsSystem_RejectsMalformedServerIDLikeUserPath(t *test
 		require.NoError(t, userErr)
 		assert.Equal(t, 1, f.revocation(t, userTx).count)
 	})
+}
+
+// TestClassifyAdministratorOverrideCleanupErr pins the cleanup runner's
+// outcome order (Phase 4 M3). It sits beside the system-actor fence tests
+// because the fence's resolver is where an ErrNotMember inside the write comes
+// from. That error, including a wrapped ErrChannelNotInServer, is a write
+// failure with a failure_class; only an ErrNotMember before the write, from
+// the vanished server's row lock, is nothing to clean.
+func TestClassifyAdministratorOverrideCleanupErr(t *testing.T) {
+	ambiguous := fmt.Errorf("%w: acknowledgement lost", errAmbiguousAuthorityCommit)
+	inWrite := fmt.Errorf("fence post-state loss: %w", ErrChannelNotInServer)
+	other := errors.New("database unavailable")
+	for _, tc := range []struct {
+		name                  string
+		err                   error
+		writeStarted, stopped bool
+		outcome               cleanupOutcome
+		failureClass          string
+	}{
+		{"committed", nil, true, false, cleanupOutcomeCleaned, ""},
+		{"ambiguous commit", ambiguous, true, false, cleanupOutcomeAmbiguous, failureClassAdminOverrideCleanupCommitAmbiguous},
+		{"ambiguous commit wins over a stop", ambiguous, true, true, cleanupOutcomeAmbiguous, failureClassAdminOverrideCleanupCommitAmbiguous},
+		{"stop before the write", other, false, true, cleanupOutcomeStopped, ""},
+		{"stop wins over nothing to clean", errNothingToClean, true, true, cleanupOutcomeStopped, ""},
+		{"nothing to clean", errNothingToClean, true, false, cleanupOutcomeNothingToClean, ""},
+		{"ErrNotMember before the write is the vanished server", ErrNotMember, false, false, cleanupOutcomeNothingToClean, ""},
+		{"ErrNotMember inside the write is a write failure", ErrNotMember, true, false, cleanupOutcomeFailed, failureClassAdminOverrideCleanupWrite},
+		{"wrapped ErrChannelNotInServer inside the write is a write failure", inWrite, true, false, cleanupOutcomeFailed, failureClassAdminOverrideCleanupWrite},
+		{"other failure before the write is a capture failure", other, false, false, cleanupOutcomeFailed, failureClassAdminOverrideCleanupCapture},
+		{"other failure inside the write", other, true, false, cleanupOutcomeFailed, failureClassAdminOverrideCleanupWrite},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome, failureClass := classifyAdministratorOverrideCleanupErr(tc.err, tc.writeStarted, tc.stopped)
+			assert.Equal(t, tc.outcome, outcome)
+			assert.Equal(t, tc.failureClass, failureClass)
+		})
+	}
 }

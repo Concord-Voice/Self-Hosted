@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // voiceOnlyBits are bits 9, 16-21 and 28: in C_voice, not in C_text.
@@ -82,4 +83,56 @@ func TestValidateOverrideBits_CategoryAcceptsUnion(t *testing.T) {
 		assert.Zero(t, invalidOverrideBits(1<<i, 0, acceptedOverrideBitsPR1), "category accepts voice-only bit %d", i)
 	}
 	assert.Equal(t, int64(PermBan), invalidOverrideBits(int64(PermBan), 0, acceptedOverrideBitsPR1))
+}
+
+// TestMergeOverrideToType pins the D-P24 per-row rule of an in-place type
+// change: {local, unedited copy, edited copy} in both directions, a bit-62
+// row, and the asymmetric-view category of the Phase 4 ruling. Expected rows
+// are written out by hand from the catalog literals, never computed by the
+// function under test.
+func TestMergeOverrideToType(t *testing.T) {
+	const (
+		viewVoice = Permission(1 << 9)  // 512
+		viewText  = Permission(1 << 10) // 1024
+		send      = Permission(1 << 11) // in C_text and C_voice
+		speak     = PermSpeak           // voice only
+		admin     = PermAdministrator   // bit 62
+	)
+	require.Equal(t, viewVoice, PermViewVoiceChannels)
+	require.Equal(t, viewText, PermViewTextChannels)
+	require.Equal(t, send, PermSendMessages)
+	require.Zero(t, speak&TextChannelOverridablePermissions, "setup: Speak is voice-only")
+	cat := func(allow, deny Permission) *[2]Permission { return &[2]Permission{allow, deny} }
+	for _, tc := range []struct {
+		name                string
+		newType             string
+		allow, deny         Permission
+		category            *[2]Permission
+		wantAllow, wantDeny Permission
+	}{
+		// Local rows: no category row, the D-P20 translation.
+		{"local voice to text", "text", viewVoice | send, speak, nil, viewText | send, 0},
+		{"local text to voice", "voice", viewText | send, viewText, nil, viewVoice | send, viewVoice},
+		{"local bit-62 row", "text", admin | viewVoice, admin, nil, viewText, 0},
+		// Unedited copies: equal to the category row masked to the old type,
+		// so they become the category row masked to the new type.
+		{"unedited voice to text", "text", send | speak, viewVoice, cat(send|speak, viewVoice|viewText), send, viewText},
+		{"unedited text to voice", "voice", send, viewText, cat(send|speak, viewVoice|viewText), send | speak, viewVoice},
+		{"unedited text to voice takes the category's voice deny", "voice", 0, 0, cat(0, speak), 0, speak},
+		{"asymmetric view: @all copy, voice to text", "text", 0, 0, cat(0, viewText), 0, viewText},
+		{"asymmetric view: staff copy, voice to text", "text", 0, 0, cat(viewText, 0), viewText, 0},
+		// Edited copies: the translation plus the category's denies of the
+		// bits the new type adds, never its allows of them.
+		{"edited text to voice keeps the edit and adds the voice deny", "voice", 0, send, cat(0, speak), 0, send | speak},
+		{"edited voice to text adds the text view deny", "text", 0, send, cat(0, viewText), 0, send | viewText},
+		{"edited text to voice gets no category allow", "voice", 0, 0, cat(viewVoice|viewText|speak, 0), 0, 0},
+		{"edited voice to text gets no category allow", "text", 0, 0, cat(viewVoice|viewText, 0), 0, 0},
+		{"legacy bit-62 copy is an edited copy", "text", send | admin, 0, cat(send, 0), send, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allow, deny := mergeOverrideToType(tc.allow, tc.deny, tc.category, tc.newType)
+			assert.Equal(t, [2]Permission{tc.wantAllow, tc.wantDeny}, [2]Permission{allow, deny})
+			assert.Zero(t, (allow|deny)&admin, "no merged row keeps bit 62")
+		})
+	}
 }
