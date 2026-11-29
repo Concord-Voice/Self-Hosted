@@ -3032,6 +3032,19 @@ func (h *Handler) respondCategoryOverrideWriteError(
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 	case errors.Is(err, errForeignRoleTarget):
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgForeignRoleTarget})
+	default:
+		if errors.Is(err, errAmbiguousAuthorityCommit) {
+			h.logUnconfirmedAdministratorStrips(serverID, StripCauseCategoryOverrideUpsert, administratorStrips)
+		}
+		h.respondCategoryOverrideMutationError(c, err, serverID, channelIDs, "Failed to upsert category override", errMsgFailedSaveOverride)
+	}
+}
+
+// respondCategoryOverrideMutationError is the shared tail of the category
+// override upsert and delete error mappings: the three 409 conflicts, then
+// fail-closed recovery of an ambiguous commit, a log line and a 500.
+func (h *Handler) respondCategoryOverrideMutationError(c *gin.Context, err error, serverID string, channelIDs []string, logMsg, body string) {
+	switch {
 	case errors.Is(err, errTemporaryChannelOverrideManaged):
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgTemporaryOverrideManaged})
 	case errors.Is(err, errCategorySyncSetChanged):
@@ -3041,10 +3054,9 @@ func (h *Handler) respondCategoryOverrideWriteError(
 	default:
 		if errors.Is(err, errAmbiguousAuthorityCommit) {
 			h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, channelIDs)
-			h.logUnconfirmedAdministratorStrips(serverID, StripCauseCategoryOverrideUpsert, administratorStrips)
 		}
-		h.log.Error("Failed to upsert category override", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSaveOverride})
+		h.log.Error(logMsg, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": body})
 	}
 }
 
@@ -3346,35 +3358,10 @@ func (h *Handler) DeleteCategoryOverride(c *gin.Context) {
 		&rotations, &deniedByChannel,
 	)
 	if err != nil {
-		if h.respondCredentialEpochError(c, err) {
-			return
-		}
-		if errors.Is(err, errManageChannelsDenied) || errors.Is(err, ErrNotMember) {
-			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
-			return
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			c.JSON(http.StatusNotFound, gin.H{"error": errMsgOverrideNotFound})
-			return
-		}
-		if errors.Is(err, errTemporaryChannelOverrideManaged) {
-			c.JSON(http.StatusConflict, gin.H{"error": errMsgTemporaryOverrideManaged})
-			return
-		}
-		if errors.Is(err, errCategorySyncSetChanged) {
-			c.JSON(http.StatusConflict, gin.H{"error": errMsgCategorySyncRetry})
-			return
-		}
-		if errors.Is(err, ErrChannelAuthorityChannelLimit) {
-			c.JSON(http.StatusConflict, gin.H{"error": errMsgChannelKeyCleanupLimit})
-			return
-		}
 		if errors.Is(err, errAmbiguousAuthorityCommit) {
-			h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, channelIDs)
 			h.logUnconfirmedAdministratorStrips(serverID, StripCauseCategoryOverrideDelete, administratorStrips)
 		}
-		h.log.Error("Failed to delete category override", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteOverride})
+		h.respondCategoryOverrideDeleteError(c, err, serverID, channelIDs)
 		return
 	}
 
@@ -3389,6 +3376,23 @@ func (h *Handler) DeleteCategoryOverride(c *gin.Context) {
 	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, StripCauseCategoryOverrideDelete, administratorStrips, rotations)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Override deleted"})
+}
+
+// respondCategoryOverrideDeleteError maps a deleteCategoryOverrideWithCapture
+// error to its response. The 500 body matches the pre-delete query failure in
+// DeleteCategoryOverride byte for byte (#1794).
+func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, serverID string, channelIDs []string) {
+	if h.respondCredentialEpochError(c, err) {
+		return
+	}
+	switch {
+	case errors.Is(err, errManageChannelsDenied), errors.Is(err, ErrNotMember):
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	case errors.Is(err, sql.ErrNoRows):
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgOverrideNotFound})
+	default:
+		h.respondCategoryOverrideMutationError(c, err, serverID, channelIDs, "Failed to delete category override", errMsgFailedDeleteOverride)
+	}
 }
 
 // deleteChannelOverrideTx strips the channel's legacy bit-62 rows first,
