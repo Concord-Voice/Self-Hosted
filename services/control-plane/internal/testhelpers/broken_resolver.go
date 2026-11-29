@@ -42,7 +42,9 @@ func BrokenResolver(t *testing.T, rdb *redis.Client) *rbac.Resolver {
 // COMMIT fails, which reaches a handler's commit-error branch.
 func RefusePendingKeyRequestInserts(t *testing.T, db *sql.DB, atCommit bool) (restore func()) {
 	t.Helper()
-	_, err := db.Exec(`CREATE FUNCTION test_refuse_insert() RETURNS trigger LANGUAGE plpgsql AS
+	// REPLACE and DROP IF EXISTS let a run that was killed before cleanup be
+	// followed by a fresh one instead of wedging on the leftovers.
+	_, err := db.Exec(`CREATE OR REPLACE FUNCTION test_refuse_insert() RETURNS trigger LANGUAGE plpgsql AS
 		$$ BEGIN RAISE EXCEPTION 'insert refused by test'; END $$`)
 	require.NoError(t, err)
 	done := false
@@ -65,6 +67,8 @@ func RefusePendingKeyRequestInserts(t *testing.T, db *sql.DB, atCommit bool) (re
 		create = `CREATE CONSTRAINT TRIGGER test_refuse_insert AFTER INSERT ON pending_key_requests
 			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_refuse_insert()`
 	}
+	_, err = db.Exec(`DROP TRIGGER IF EXISTS test_refuse_insert ON pending_key_requests`)
+	require.NoError(t, err)
 	_, err = db.Exec(create)
 	require.NoError(t, err)
 	return restore

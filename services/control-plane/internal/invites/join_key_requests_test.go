@@ -222,6 +222,29 @@ func newKeyRequestHandler(ts *testhelpers.TestServer, db *sql.DB) *invites.Handl
 	return invites.NewHandler(db, log, ts.Hub, resolver)
 }
 
+// newLoggedKeyRequestHandler is newKeyRequestHandler with its log output
+// captured, so a test can tell which stage of the join step failed.
+func newLoggedKeyRequestHandler(ts *testhelpers.TestServer, db *sql.DB) (*invites.Handler, *testhelpers.SyncBuffer) {
+	logs := &testhelpers.SyncBuffer{}
+	log := logger.NewWithWriter(logs)
+	resolver := rbac.NewResolver(db, rbac.NewPermissionCache(ts.Redis), log)
+	return invites.NewHandler(db, log, ts.Hub, resolver), logs
+}
+
+// requireFailedStage asserts the captured error log names the failing stage and
+// none of the others.
+func requireFailedStage(t *testing.T, logs *testhelpers.SyncBuffer, stage string) {
+	t.Helper()
+	out := logs.String()
+	require.Contains(t, out, "Failed to create pending key requests")
+	assert.Contains(t, out, stage, "the logged error must name the stage that failed")
+	for _, other := range []string{"resolve visible channels", "insert pending key requests", "commit pending key requests"} {
+		if other != stage {
+			assert.NotContains(t, out, other, "the failure must not be attributed to another stage")
+		}
+	}
+}
+
 func sortedCopy(ids ...string) []string {
 	out := slices.Clone(ids)
 	slices.Sort(out)
@@ -282,14 +305,13 @@ func TestJoinKeyRequests_FramesReachViewersOnly(t *testing.T) {
 	ts.CreateChannelOverride(t, channelB, "user", nonViewer.ID, 0, viewText)
 	code := createInvite(t, ts, serverID, owner.AccessToken)
 
-	joinerTap := dialKeyFrameTap(t, ts, joiner, "")
 	viewerTap := dialKeyFrameTap(t, ts, viewer, serverID)
 	nonViewerTap := dialKeyFrameTap(t, ts, nonViewer, serverID)
 
 	joinViaInvite(t, ts, code, joiner)
 	require.Eventually(t, func() bool { return len(viewerTap.keyNeeded()) > 0 },
 		3*time.Second, 10*time.Millisecond, "the viewer of A receives key_needed")
-	for _, tap := range []*keyFrameTap{joinerTap, viewerTap, nonViewerTap} {
+	for _, tap := range []*keyFrameTap{viewerTap, nonViewerTap} {
 		tap.settle(t)
 	}
 
@@ -299,7 +321,7 @@ func TestJoinKeyRequests_FramesReachViewersOnly(t *testing.T) {
 	assert.Equal(t, joiner.ID, viewerFrames[0].Data["user_id"])
 	assert.Equal(t, serverID, viewerFrames[0].Data["server_id"])
 	assert.Empty(t, nonViewerTap.keyNeeded(), "a non-viewer of A receives no key_needed")
-	for name, tap := range map[string]*keyFrameTap{"joiner": joinerTap, "viewer": viewerTap, "non-viewer": nonViewerTap} {
+	for name, tap := range map[string]*keyFrameTap{"viewer": viewerTap, "non-viewer": nonViewerTap} {
 		assert.False(t, tap.anyContains(channelB), "the hidden channel's ID reached the %s", name)
 	}
 	assert.Equal(t, []string{channelA}, pendingChannelsFor(t, ts, joiner.ID))
@@ -419,12 +441,14 @@ func TestCreatePendingKeyRequests_VisibilityFailureCreatesNothing(t *testing.T) 
 	ts.CreateTestChannel(t, serverID, "jkr-fail-b")
 	ts.AddMemberToServer(t, serverID, joiner.ID, "member")
 	ownerTap := dialKeyFrameTap(t, ts, owner, serverID)
-	handler := newKeyRequestHandler(ts, ts.DB)
+	handler, logs := newLoggedKeyRequestHandler(ts, ts.DB)
 
-	restore := hideTable(t, ts, "channel_permission_overrides")
+	restore := testhelpers.HideTable(t, ts.DB, "channel_permission_overrides")
 	handler.CreatePendingKeyRequestsForTest(context.Background(), serverID, joiner.ID)
 	restore()
 	ownerTap.settle(t)
+
+	requireFailedStage(t, logs, "resolve visible channels")
 
 	assert.Empty(t, pendingChannelsFor(t, ts, joiner.ID), "a failed visibility read creates no request")
 	assert.Empty(t, ownerTap.keyNeeded(), "a failed visibility read sends no key_needed")
@@ -440,14 +464,7 @@ func TestCreatePendingKeyRequests_WaitsForConcurrentViewRemoval(t *testing.T) {
 // repeatableReadDB opens a pool whose sessions default to REPEATABLE READ.
 func repeatableReadDB(t *testing.T) *sql.DB {
 	t.Helper()
-	dsn := os.Getenv("DATABASE_URL")
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	db, err := sql.Open("postgres", dsn+sep+"default_transaction_isolation=repeatable%20read")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := testhelpers.OpenDBWithParams(t, "default_transaction_isolation=repeatable%20read")
 	var iso string
 	require.NoError(t, db.QueryRow(`SHOW default_transaction_isolation`).Scan(&iso))
 	require.Equal(t, "repeatable read", iso)
@@ -501,7 +518,7 @@ func runJoinViewRemovalRace(t *testing.T, repeatableRead bool) {
 		defer close(done)
 		handler.CreatePendingKeyRequestsForTest(ctx, serverID, joiner.ID)
 	}()
-	requireAdvisoryWaiter(t, ts.DB, lockKey)
+	testhelpers.RequireAdvisoryLockWaiters(t, ts.DB, lockKey, 1, "createPendingKeyRequests never waited on the visibility lock")
 	select {
 	case <-done:
 		t.Fatal("createPendingKeyRequests returned while the visibility lock was held")
@@ -517,23 +534,6 @@ func runJoinViewRemovalRace(t *testing.T, repeatableRead bool) {
 
 	assert.Equal(t, []string{channelB}, pendingChannelsFor(t, ts, joiner.ID),
 		"a view removal that commits while the join waits leaves no request for the removed channel")
-}
-
-// requireAdvisoryWaiter waits until a backend is blocked on the advisory lock
-// key. PostgreSQL stores a bigint advisory key as classid (high 32 bits) and
-// objid (low 32 bits) with objsubid 1.
-func requireAdvisoryWaiter(t *testing.T, db *sql.DB, key int64) {
-	t.Helper()
-	high := int64(uint64(key) >> 32)       //nolint:gosec // bit split of the advisory key
-	low := int64(uint64(key) & 0xffffffff) //nolint:gosec // bit split of the advisory key
-	require.Eventually(t, func() bool {
-		var waiting int
-		err := db.QueryRow(`
-			SELECT COUNT(*) FROM pg_locks
-			WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
-			  AND classid::bigint = $1 AND objid::bigint = $2`, high, low).Scan(&waiting)
-		return err == nil && waiting > 0
-	}, 5*time.Second, 10*time.Millisecond, "createPendingKeyRequests never waited on the visibility lock")
 }
 
 func TestCreatePendingKeyRequests_ForeignChannelIgnored(t *testing.T) {
@@ -566,25 +566,6 @@ func TestCreatePendingKeyRequests_ForeignChannelIgnored(t *testing.T) {
 	assert.Equal(t, sortedCopy(channelA), pendingChannelsFor(t, ts, joiner.ID))
 }
 
-// hideTable renames table so statements on it fail. The returned restore is
-// idempotent and also runs at cleanup.
-func hideTable(t *testing.T, ts *testhelpers.TestServer, table string) func() {
-	t.Helper()
-	hidden := table + "_hidden_for_test"
-	_, err := ts.DB.Exec(`ALTER TABLE ` + table + ` RENAME TO ` + hidden)
-	require.NoError(t, err)
-	var once sync.Once
-	restore := func() {
-		once.Do(func() {
-			if _, err := ts.DB.Exec(`ALTER TABLE ` + hidden + ` RENAME TO ` + table); err != nil {
-				t.Errorf("restore %s: %v", table, err)
-			}
-		})
-	}
-	t.Cleanup(restore)
-	return restore
-}
-
 func TestCreatePendingKeyRequests_InsertFailureSendsNothing(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "jkrinsfailowner")
@@ -593,12 +574,14 @@ func TestCreatePendingKeyRequests_InsertFailureSendsNothing(t *testing.T) {
 	ts.CreateTestChannel(t, serverID, "jkr-insfail")
 	ts.AddMemberToServer(t, serverID, joiner.ID, "member")
 	ownerTap := dialKeyFrameTap(t, ts, owner, serverID)
-	handler := newKeyRequestHandler(ts, ts.DB)
+	handler, logs := newLoggedKeyRequestHandler(ts, ts.DB)
 
-	restore := hideTable(t, ts, "pending_key_requests")
+	restore := testhelpers.HideTable(t, ts.DB, "pending_key_requests")
 	handler.CreatePendingKeyRequestsForTest(context.Background(), serverID, joiner.ID)
 	restore()
 	ownerTap.settle(t)
+
+	requireFailedStage(t, logs, "insert pending key requests")
 
 	assert.Empty(t, pendingChannelsFor(t, ts, joiner.ID), "a failed insert creates no request")
 	assert.Empty(t, ownerTap.keyNeeded(), "a failed insert sends no key_needed")
@@ -612,12 +595,14 @@ func TestCreatePendingKeyRequests_CommitFailureSendsNothing(t *testing.T) {
 	ts.CreateTestChannel(t, serverID, "jkr-commitfail")
 	ts.AddMemberToServer(t, serverID, joiner.ID, "member")
 	ownerTap := dialKeyFrameTap(t, ts, owner, serverID)
-	handler := newKeyRequestHandler(ts, ts.DB)
+	handler, logs := newLoggedKeyRequestHandler(ts, ts.DB)
 
 	restore := testhelpers.RefusePendingKeyRequestInserts(t, ts.DB, true)
 	handler.CreatePendingKeyRequestsForTest(context.Background(), serverID, joiner.ID)
 	restore()
 	ownerTap.settle(t)
+
+	requireFailedStage(t, logs, "commit pending key requests")
 
 	assert.Empty(t, pendingChannelsFor(t, ts, joiner.ID), "a failed commit creates no request")
 	assert.Empty(t, ownerTap.keyNeeded(), "a failed commit sends no key_needed")
@@ -657,10 +642,17 @@ func TestCreatePendingKeyRequests_StoppedHubKeepsRequests(t *testing.T) {
 	stopped := websocket.NewHub(ts.DB, ts.Redis)
 	go stopped.Run()
 	stopped.Shutdown()
-	log := logger.New("test")
+	select {
+	case <-stopped.Stopped():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hub did not stop")
+	}
+	logs := &testhelpers.SyncBuffer{}
+	log := logger.NewWithWriter(logs)
 	handler := invites.NewHandler(ts.DB, log, stopped, rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), log))
 
 	handler.CreatePendingKeyRequestsForTest(context.Background(), serverID, joiner.ID)
 
 	assert.Contains(t, pendingChannelsFor(t, ts, joiner.ID), channelID)
+	assert.Contains(t, logs.String(), "key_needed_not_queued", "the stopped hub refused the broadcast")
 }

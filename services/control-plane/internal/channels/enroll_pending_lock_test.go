@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
-	"os"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -44,6 +42,13 @@ func TestAutoEnroll_DeniedMemberGetsNoPendingRow(t *testing.T) {
 	assert.Zero(t, autoEnrollPendingCount(t, ts, channelID, denied.ID),
 		"a member who cannot view the channel is not auto-enrolled")
 
+	// The fetch above can be refused by the earlier access gate, so ask the
+	// locked re-check directly.
+	inserted, err := newEnrollHandler(ts, ts.DB).EnrollPendingChannelForTest(context.Background(), channelID, denied.ID)
+	require.NoError(t, err)
+	assert.False(t, inserted, "the locked re-check refuses a member who cannot view the channel")
+	assert.Zero(t, autoEnrollPendingCount(t, ts, channelID, denied.ID))
+
 	allowedFetch := ts.DoRequest("GET", "/api/v1/e2ee/keys/"+channelID, nil, testhelpers.AuthHeaders(allowed.AccessToken))
 	assert.Equal(t, http.StatusNotFound, allowedFetch.Code, "body: %s", allowedFetch.Body.String())
 	assert.Equal(t, 1, autoEnrollPendingCount(t, ts, channelID, allowed.ID),
@@ -55,24 +60,6 @@ func TestAutoEnroll_WaitsForConcurrentViewRemoval(t *testing.T) {
 	// The enroll pins READ COMMITTED, so a REPEATABLE READ default cannot make
 	// the VIEW re-check miss a removal that committed during the lock wait.
 	t.Run("repeatable read default", func(t *testing.T) { runAutoEnrollViewRemovalRace(t, true) })
-}
-
-// openTestDB opens a separate pool on DATABASE_URL with extra connection
-// parameters appended.
-func openTestDB(t *testing.T, params string) *sql.DB {
-	t.Helper()
-	dsn := os.Getenv("DATABASE_URL")
-	if params != "" {
-		sep := "?"
-		if strings.Contains(dsn, "?") {
-			sep = "&"
-		}
-		dsn += sep + params
-	}
-	db, err := sql.Open("postgres", dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	return db
 }
 
 func newEnrollHandler(ts *testhelpers.TestServer, db *sql.DB) *channels.Handler {
@@ -87,7 +74,7 @@ func runAutoEnrollViewRemovalRace(t *testing.T, repeatableRead bool) {
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 	handlerDB := ts.DB
 	if repeatableRead {
-		handlerDB = openTestDB(t, "default_transaction_isolation=repeatable%20read")
+		handlerDB = testhelpers.OpenDBWithParams(t, "default_transaction_isolation=repeatable%20read")
 		var iso string
 		require.NoError(t, handlerDB.QueryRow(`SHOW default_transaction_isolation`).Scan(&iso))
 		require.Equal(t, "repeatable read", iso)
@@ -130,7 +117,7 @@ func runAutoEnrollViewRemovalRace(t *testing.T, repeatableRead bool) {
 		inserted, enrollErr := handler.EnrollPendingChannelForTest(ctx, channelID, member.ID)
 		outcome <- enrollOutcome{inserted: inserted, err: enrollErr}
 	}()
-	requireVisibilityLockWaiter(t, ts.DB, lockKey)
+	testhelpers.RequireAdvisoryLockWaiters(t, ts.DB, lockKey, 1, "the request never waited on the visibility lock")
 	select {
 	case got := <-outcome:
 		started = false
@@ -149,23 +136,6 @@ func runAutoEnrollViewRemovalRace(t *testing.T, repeatableRead bool) {
 	require.NoError(t, got.err)
 	assert.False(t, got.inserted, "a view removal that commits while the enroll waits wins")
 	assert.Zero(t, autoEnrollPendingCount(t, ts, channelID, member.ID))
-}
-
-// requireVisibilityLockWaiter waits until a backend is blocked on the advisory
-// lock key. PostgreSQL stores a bigint advisory key as classid (high 32 bits)
-// and objid (low 32 bits) with objsubid 1.
-func requireVisibilityLockWaiter(t *testing.T, db *sql.DB, key int64) {
-	t.Helper()
-	high := int64(uint64(key) >> 32)       //nolint:gosec // bit split of the advisory key
-	low := int64(uint64(key) & 0xffffffff) //nolint:gosec // bit split of the advisory key
-	require.Eventually(t, func() bool {
-		var waiting int
-		err := db.QueryRow(`
-			SELECT COUNT(*) FROM pg_locks
-			WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
-			  AND classid::bigint = $1 AND objid::bigint = $2`, high, low).Scan(&waiting)
-		return err == nil && waiting > 0
-	}, 5*time.Second, 10*time.Millisecond, "enrollPendingChannel never waited on the visibility lock")
 }
 
 func TestRequestRewrap_WaitsForConcurrentViewRemoval(t *testing.T) {
@@ -208,7 +178,7 @@ func TestRequestRewrap_WaitsForConcurrentViewRemoval(t *testing.T) {
 	go func() {
 		status <- ts.DoRequest("POST", rewrapPath, nil, testhelpers.AuthHeaders(member.AccessToken)).Code
 	}()
-	requireVisibilityLockWaiter(t, ts.DB, lockKey)
+	testhelpers.RequireAdvisoryLockWaiters(t, ts.DB, lockKey, 1, "the request never waited on the visibility lock")
 	select {
 	case code := <-status:
 		started = false
@@ -234,19 +204,6 @@ func TestRequestRewrap_WaitsForConcurrentViewRemoval(t *testing.T) {
 	assert.Equal(t, 1, autoEnrollPendingCount(t, ts, channelID, allowed.ID))
 }
 
-// visibilityLockWaiters counts backends blocked on the advisory lock key.
-func visibilityLockWaiters(t *testing.T, db *sql.DB, key int64) int {
-	t.Helper()
-	high := int64(uint64(key) >> 32)       //nolint:gosec // bit split of the advisory key
-	low := int64(uint64(key) & 0xffffffff) //nolint:gosec // bit split of the advisory key
-	var waiting int
-	require.NoError(t, db.QueryRow(`
-		SELECT COUNT(*) FROM pg_locks
-		WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
-		  AND classid::bigint = $1 AND objid::bigint = $2`, high, low).Scan(&waiting))
-	return waiting
-}
-
 // A member key fetch must not hold a pool connection for as long as another
 // transaction holds the server visibility lock.
 func TestAutoEnroll_ReleasesPoolWhileLockStaysHeld(t *testing.T) {
@@ -255,7 +212,7 @@ func TestAutoEnroll_ReleasesPoolWhileLockStaysHeld(t *testing.T) {
 	member := ts.CreateTestUser(t, "autoenrollpool")
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 	const poolSize = 4
-	small := openTestDB(t, "")
+	small := testhelpers.OpenDBWithParams(t, "")
 	small.SetMaxOpenConns(poolSize)
 	handler := newEnrollHandler(ts, small)
 	lockKey, err := rbac.ServerVisibilityCaptureAdvisoryKey(serverID)
@@ -281,8 +238,7 @@ func TestAutoEnroll_ReleasesPoolWhileLockStaysHeld(t *testing.T) {
 			errs <- enrollErr
 		}()
 	}
-	require.Eventually(t, func() bool { return visibilityLockWaiters(t, ts.DB, lockKey) == poolSize },
-		5*time.Second, 10*time.Millisecond, "every enroll should queue on the lock")
+	testhelpers.RequireAdvisoryLockWaiters(t, ts.DB, lockKey, poolSize, "every enroll should queue on the lock")
 
 	finished := make(chan struct{})
 	go func() { wg.Wait(); close(finished) }()
@@ -342,19 +298,7 @@ func TestEnrollPendingChannel_FailsClosed(t *testing.T) {
 		assert.False(t, inserted)
 	})
 	t.Run("viewer check fails", func(t *testing.T) {
-		_, err := ts.DB.Exec(`ALTER TABLE channel_permission_overrides RENAME TO channel_permission_overrides_hidden_for_enroll_test`)
-		require.NoError(t, err)
-		restored := false
-		restore := func() {
-			if restored {
-				return
-			}
-			restored = true
-			if _, revertErr := ts.DB.Exec(`ALTER TABLE channel_permission_overrides_hidden_for_enroll_test RENAME TO channel_permission_overrides`); revertErr != nil {
-				t.Errorf("restore channel_permission_overrides: %v", revertErr)
-			}
-		}
-		t.Cleanup(restore)
+		restore := testhelpers.HideTable(t, ts.DB, "channel_permission_overrides")
 		inserted, err := newEnrollHandler(ts, ts.DB).EnrollPendingChannelForTest(ctx, channelID, member.ID)
 		restore()
 		require.ErrorContains(t, err, "check viewer")

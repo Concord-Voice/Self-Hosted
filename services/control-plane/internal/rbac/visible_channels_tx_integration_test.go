@@ -3,6 +3,7 @@ package rbac_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"slices"
 	"strconv"
 	"testing"
@@ -18,7 +19,7 @@ import (
 // error other than an already-finished transaction.
 func visibilityTxRollback(t *testing.T, tx *sql.Tx) {
 	t.Helper()
-	if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
+	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
 		t.Errorf("rollback visibility transaction: %v", err)
 	}
 }
@@ -34,6 +35,27 @@ func createLinkedTextChannel(t *testing.T, ts *testhelpers.TestServer, serverID,
 	)
 	require.NoError(t, err)
 	return channelID
+}
+
+// plantCrossServerMemberRole gives userID a member_roles row in serverID that
+// names a role of another server. Migration 000144's composite foreign key
+// refuses the row, so it is written the way a pre-000144 replica, a restore or
+// direct SQL would: with replica mode confined to this transaction.
+func plantCrossServerMemberRole(t *testing.T, ts *testhelpers.TestServer, serverID, userID, roleID string) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := ts.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = 'replica'`)
+	if err == nil {
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO member_roles (server_id, user_id, role_id) VALUES ($1, $2, $3)`, serverID, userID, roleID)
+	}
+	if err != nil {
+		visibilityTxRollback(t, tx)
+		require.NoError(t, err, "planting past the FK needs a superuser test role")
+	}
+	require.NoError(t, tx.Commit())
 }
 
 func TestGetVisibleChannelIDsTx_MatchesPoolRead(t *testing.T) {
@@ -155,7 +177,8 @@ func TestVisibleChannelIDs_AgreesWithViewerFilter(t *testing.T) {
 		owner         testhelpers.TestUser
 		member        testhelpers.TestUser
 		// channel ID -> the view bit its type requires
-		channels map[string]int64
+		channels                map[string]int64
+		textID, voiceID, linked string
 	}
 	newFixture := func(t *testing.T, name string) fixture {
 		t.Helper()
@@ -172,6 +195,9 @@ func TestVisibleChannelIDs_AgreesWithViewerFilter(t *testing.T) {
 			owner:         owner,
 			member:        member,
 			channels:      map[string]int64{textID: viewText, voiceID: viewVoice, linkedID: viewText},
+			textID:        textID,
+			voiceID:       voiceID,
+			linked:        linkedID,
 		}
 	}
 	stripDefaultView := func(t *testing.T, f fixture) {
@@ -181,10 +207,20 @@ func TestVisibleChannelIDs_AgreesWithViewerFilter(t *testing.T) {
 		require.NoError(t, err)
 	}
 
+	// foreignServerRole creates a role in a different server than the fixture's.
+	foreignServerRole := func(t *testing.T, ts *testhelpers.TestServer, tag string, perms int64) string {
+		t.Helper()
+		otherOwner := ts.CreateTestUser(t, "difffor"+tag+uuid.New().String()[:6])
+		otherServer := ts.CreateTestServer(t, otherOwner.ID, "Differential Foreign "+tag)
+		return ts.CreateTestRole(t, otherServer, "Foreign "+tag, 999, perms)
+	}
+
 	cases := []struct {
 		name    string
 		setup   func(t *testing.T, f fixture) string // returns the actor
 		visible bool
+		// perChannel, when set, replaces the uniform visible verdict.
+		perChannel func(f fixture) map[string]bool
 	}{
 		{
 			name: "owner",
@@ -280,6 +316,70 @@ func TestVisibleChannelIDs_AgreesWithViewerFilter(t *testing.T) {
 			},
 			visible: true,
 		},
+		{
+			name: "cross-server role carrying view, with an override naming it",
+			setup: func(t *testing.T, f fixture) string {
+				stripDefaultView(t, f)
+				foreign := foreignServerRole(t, ts, "view", int64(rbac.PermViewTextChannels|rbac.PermViewVoiceChannels))
+				plantCrossServerMemberRole(t, ts, f.serverID, f.member.ID, foreign)
+				for ch, bit := range f.channels {
+					ts.CreateChannelOverride(t, ch, "role", foreign, bit, 0)
+				}
+				return f.member.ID
+			},
+			visible: false,
+		},
+		{
+			name: "cross-server administrator role",
+			setup: func(t *testing.T, f fixture) string {
+				stripDefaultView(t, f)
+				foreign := foreignServerRole(t, ts, "admin", int64(rbac.PermAdministrator))
+				plantCrossServerMemberRole(t, ts, f.serverID, f.member.ID, foreign)
+				return f.member.ID
+			},
+			visible: false,
+		},
+		{
+			name: "one role's override allow, another role's override deny",
+			setup: func(t *testing.T, f fixture) string {
+				stripDefaultView(t, f)
+				allowRole := ts.CreateTestRole(t, f.serverID, "Stack Allow", 5, 0)
+				denyRole := ts.CreateTestRole(t, f.serverID, "Stack Deny", 6, 0)
+				ts.AssignRoleToUser(t, f.serverID, f.member.ID, allowRole)
+				ts.AssignRoleToUser(t, f.serverID, f.member.ID, denyRole)
+				for ch, bit := range f.channels {
+					ts.CreateChannelOverride(t, ch, "role", allowRole, bit, 0)
+					ts.CreateChannelOverride(t, ch, "role", denyRole, 0, bit)
+				}
+				return f.member.ID
+			},
+			visible: false,
+		},
+		{
+			name: "base view on one role, another role's override denies it",
+			setup: func(t *testing.T, f fixture) string {
+				stripDefaultView(t, f)
+				grantRole := ts.CreateTestRole(t, f.serverID, "Stack Grant", 5, viewBits)
+				denyRole := ts.CreateTestRole(t, f.serverID, "Stack Deny Base", 6, 0)
+				ts.AssignRoleToUser(t, f.serverID, f.member.ID, grantRole)
+				ts.AssignRoleToUser(t, f.serverID, f.member.ID, denyRole)
+				for ch, bit := range f.channels {
+					ts.CreateChannelOverride(t, ch, "role", denyRole, 0, bit)
+				}
+				return f.member.ID
+			},
+			visible: false,
+		},
+		{
+			name: "voice view deny keeps the linked text channel visible",
+			setup: func(t *testing.T, f fixture) string {
+				ts.CreateChannelOverride(t, f.voiceID, "role", f.defaultRoleID, 0, viewVoice)
+				return f.member.ID
+			},
+			perChannel: func(f fixture) map[string]bool {
+				return map[string]bool{f.textID: true, f.voiceID: false, f.linked: true}
+			},
+		},
 	}
 
 	for i, tc := range cases {
@@ -292,14 +392,31 @@ func TestVisibleChannelIDs_AgreesWithViewerFilter(t *testing.T) {
 
 			visibleIDs, err := resolver.GetVisibleChannelIDs(ctx, f.serverID, actor)
 			require.NoError(t, err)
+			tx, err := ts.DB.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			txIDs, err := resolver.GetVisibleChannelIDsTx(ctx, tx, f.serverID, actor)
+			visibilityTxRollback(t, tx)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, visibleIDs, txIDs, "the transaction read must equal the pool read")
+
+			want := map[string]bool{}
+			for channelID := range f.channels {
+				want[channelID] = tc.visible
+			}
+			if tc.perChannel != nil {
+				want = tc.perChannel(f)
+			}
 			for channelID := range f.channels {
 				viewers, err := resolver.FilterVisibleUserIDsForChannelFresh(ctx, f.serverID, channelID, []string{actor})
 				require.NoError(t, err)
 				batchVerdict := slices.Contains(visibleIDs, channelID)
+				txVerdict := slices.Contains(txIDs, channelID)
 				filterVerdict := slices.Contains(viewers, actor)
 				assert.Equal(t, filterVerdict, batchVerdict,
 					"GetVisibleChannelIDs and FilterVisibleUserIDsForChannelFresh disagree on channel %s", channelID)
-				assert.Equal(t, tc.visible, batchVerdict, "unexpected verdict on channel %s", channelID)
+				assert.Equal(t, filterVerdict, txVerdict,
+					"GetVisibleChannelIDsTx and FilterVisibleUserIDsForChannelFresh disagree on channel %s", channelID)
+				assert.Equal(t, want[channelID], batchVerdict, "unexpected verdict on channel %s", channelID)
 			}
 		})
 	}
