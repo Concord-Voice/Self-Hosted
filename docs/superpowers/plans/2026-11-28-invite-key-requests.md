@@ -8,7 +8,7 @@
 
 **Tech Stack:** Go 1.27 (`services/control-plane`), `database/sql` on PostgreSQL, Redis, gin, the in-repo websocket hub. No new third-party API is used, so Context7 has nothing to fetch (`context.WithoutCancel` is stdlib).
 
-**Spec:** `docs/superpowers/specs/2026-11-28-security-67-invite-key-requests-design.md` (approved at `b2f8dd47`).
+**Spec:** `docs/superpowers/specs/2026-11-28-invite-key-requests-design.md` (approved at `b2f8dd47`).
 
 ## Global Constraints
 
