@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"testing"
 	"time"
@@ -632,4 +633,222 @@ func TestSyncedTypeChange_NullGroupKeepsStrip(t *testing.T) {
 	assert.Equal(t, 1, rowCount(t, ts, `SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1`, channelID),
 		"the row is kept")
 	assert.Equal(t, send, readTypeChangeOverride(t, ts, rowID).allow, "the row is stripped to C_text")
+}
+
+// --- Type change keeps the override-derived audience (#452 D-P20, final review C1) ---
+//
+// A channel's own rows hold only its current type's view bit: bit 9 on voice,
+// bit 10 on text (D-M11, D-M12). A synced channel whose sync was disabled keeps
+// the masked copy as its own rows, and 000209 leaves an unsynced row with only
+// its current type's view bit. A type change across the voice boundary must
+// translate the view bit on those rows (allow replaced, deny OR'd), or a
+// private channel becomes visible to everyone its overrides hid.
+
+const (
+	typeChangeViewVoice = int64(rbac.PermViewVoiceChannels) // bit 9, 512
+	typeChangeViewText  = int64(rbac.PermViewTextChannels)  // bit 10, 1024
+	typeChangeViewBoth  = typeChangeViewVoice | typeChangeViewText
+)
+
+// typeChangeViewBit is the bit that decides visibility on a channel of the type.
+func typeChangeViewBit(channelType string) int64 {
+	if channelType == "voice" {
+		return typeChangeViewVoice
+	}
+	return typeChangeViewText
+}
+
+// typeChangeAudience reports, for each user, whether the user can see the
+// channel. It asks both engines, the SQL viewer filter
+// (FilterVisibleUserIDsForChannelFresh) and the Go resolver
+// (ResolveEffectivePermissionsUncached, read at the type's view bit), and fails
+// the test when they disagree.
+func typeChangeAudience(t *testing.T, ts *testhelpers.TestServer, serverID, channelID, channelType string, userIDs ...string) map[string]bool {
+	t.Helper()
+	resolver := uncachedResolver(ts)
+	ctx := context.Background()
+	viewers, err := resolver.FilterVisibleUserIDsForChannelFresh(ctx, serverID, channelID, userIDs)
+	require.NoError(t, err)
+	sqlVisible := make(map[string]bool, len(viewers))
+	for _, id := range viewers {
+		sqlVisible[id] = true
+	}
+	out := make(map[string]bool, len(userIDs))
+	for _, id := range userIDs {
+		perms, err := resolver.ResolveEffectivePermissionsUncached(ctx, serverID, id, channelID)
+		require.NoError(t, err)
+		goVisible := int64(perms)&typeChangeViewBit(channelType) != 0
+		require.Equal(t, sqlVisible[id], goVisible, "the SQL and Go engines must agree on whether %s sees the channel", id)
+		out[id] = goVisible
+	}
+	return out
+}
+
+func setChannelPermissionSync(t *testing.T, ts *testhelpers.TestServer, owner testhelpers.TestUser, channelID string, sync bool) {
+	t.Helper()
+	w := ts.DoRequest(http.MethodPut, pathChannelsPrefix+channelID+"/permission-sync",
+		map[string]interface{}{"sync_permissions": sync}, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, "permission-sync: %s", w.Body.String())
+}
+
+// privateTypeChangeFixture is a private channel's audience. Every member holds
+// the base permissions, which include bits 9 and 10. The channel's rows deny
+// both view bits to @everyone, allow both to a Mods role and allow both to one
+// user, the insider. In this resolver a role deny beats a role allow
+// ((base | role_allow) &^ role_deny), and a user allow beats a role deny, so
+// the plain member and the Mods member are hidden and the insider sees the
+// channel. The Mods row is still asserted by value: its allow is a row whose
+// view bit the change must carry.
+type privateTypeChangeFixture struct {
+	ts                         *testhelpers.TestServer
+	plain, mod, insider        testhelpers.TestUser
+	serverID, everyone, modsID string
+}
+
+func newPrivateTypeChangeFixture(t *testing.T, ts *testhelpers.TestServer, serverID, label string) privateTypeChangeFixture {
+	t.Helper()
+	f := privateTypeChangeFixture{ts: ts, serverID: serverID, everyone: everyoneRoleID(t, ts, serverID)}
+	f.modsID = ts.CreateTestRole(t, serverID, label+"-mods", 1, int64(rbac.BasePermissions))
+	f.plain = ts.CreateTestUser(t, label+"-plain")
+	ts.AddMemberToServer(t, serverID, f.plain.ID, roleMember)
+	f.mod = ts.CreateTestUser(t, label+"-mod")
+	ts.AddMemberToServer(t, serverID, f.mod.ID, roleMember)
+	ts.AssignRoleToUser(t, serverID, f.mod.ID, f.modsID)
+	f.insider = ts.CreateTestUser(t, label+"-insider")
+	ts.AddMemberToServer(t, serverID, f.insider.ID, roleMember)
+	return f
+}
+
+// rows are the private rows, each holding both view bits.
+func (f privateTypeChangeFixture) rows() []syncedCategoryRow {
+	return []syncedCategoryRow{
+		{"role", f.everyone, 0, typeChangeViewBoth},
+		{"role", f.modsID, typeChangeViewBoth, 0},
+		{"user", f.insider.ID, typeChangeViewBoth, 0},
+	}
+}
+
+func (f privateTypeChangeFixture) audience(t *testing.T, channelID, channelType string) map[string]bool {
+	t.Helper()
+	return typeChangeAudience(t, f.ts, f.serverID, channelID, channelType, f.plain.ID, f.mod.ID, f.insider.ID)
+}
+
+func (f privateTypeChangeFixture) privateAudience() map[string]bool {
+	return map[string]bool{f.plain.ID: false, f.mod.ID: false, f.insider.ID: true}
+}
+
+// assertRowsHoldOnlyView requires every private row to hold exactly view, in
+// the column that held both view bits.
+func (f privateTypeChangeFixture) assertRowsHoldOnlyView(t *testing.T, channelID string, view int64, msg string) {
+	t.Helper()
+	for _, r := range f.rows() {
+		allow, deny := syncedChannelRow(t, f.ts, channelID, r.targetType, r.targetID)
+		want := [2]int64{0, view}
+		if r.allow != 0 {
+			want = [2]int64{view, 0}
+		}
+		assert.Equal(t, want, [2]int64{allow, deny}, "%s: %s row %s", msg, r.targetType, r.targetID)
+	}
+}
+
+// assertPrivateAfterTypeChange requires each row to hold exactly the new
+// type's view bit, and the audience to be unchanged in both engines.
+func (f privateTypeChangeFixture) assertPrivateAfterTypeChange(t *testing.T, channelID, newType string) {
+	t.Helper()
+	f.assertRowsHoldOnlyView(t, channelID, typeChangeViewBit(newType), "after the change to "+newType)
+	audience := f.audience(t, channelID, newType)
+	assert.False(t, audience[f.plain.ID], "a plain member must stay hidden from the private channel")
+	assert.False(t, audience[f.mod.ID], "the Mods member stays hidden: the @everyone deny beats its role allow, before and after")
+	assert.True(t, audience[f.insider.ID], "the insider must keep seeing the private channel")
+}
+
+// runSyncDisabledTypeChange builds a private category, a synced child of
+// fromType holding its masked copy, disables sync, and changes the child's
+// type in place. The owner and the insider hold keys, and both keep them: the
+// change removes VIEW from nobody who had it.
+func runSyncDisabledTypeChange(t *testing.T, fromType, toType string) {
+	t.Helper()
+	var f privateTypeChangeFixture
+	ts, owner, _, groupID, channelID := newSyncedChild(t, fromType, func(ts *testhelpers.TestServer, serverID string) []syncedCategoryRow {
+		f = newPrivateTypeChangeFixture(t, ts, serverID, "unsync-"+fromType)
+		return f.rows()
+	})
+	f.assertRowsHoldOnlyView(t, channelID, typeChangeViewBit(fromType), "precondition: the synced child holds only its own view bit")
+	setChannelPermissionSync(t, ts, owner, channelID, false)
+	require.Equal(t, 1, rowCount(t, ts, `SELECT COUNT(*) FROM channels WHERE id = $1 AND group_id = $2 AND NOT sync_permissions`, channelID, groupID))
+	holdTypeChangeKey(t, ts, channelID, owner.ID)
+	holdTypeChangeKey(t, ts, channelID, f.insider.ID)
+	require.Equal(t, f.privateAudience(), f.audience(t, channelID, fromType), "precondition: the channel is private")
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, channelID, "unsynced-now-"+toType, toType))
+
+	f.assertPrivateAfterTypeChange(t, channelID, toType)
+	assert.Equal(t, sortedPair(owner.ID, f.insider.ID), typeChangeKeyHolders(t, ts, channelID), "no key holder loses VIEW, so no key is purged")
+}
+
+func TestTypeChange452_SyncDisabledVoiceToTextStaysPrivate(t *testing.T) {
+	runSyncDisabledTypeChange(t, "voice", "text")
+}
+
+func TestTypeChange452_SyncDisabledTextToVoiceStaysPrivate(t *testing.T) {
+	runSyncDisabledTypeChange(t, "text", "voice")
+}
+
+// typeChangeMigrationFiles reads the 000209 up and down migrations.
+func typeChangeMigrationFiles(t *testing.T) (up, down string) {
+	t.Helper()
+	read := func(name string) string {
+		// #nosec G304 -- fixed, test-owned migration filenames relative to the package directory.
+		b, err := os.ReadFile("../../migrations/" + name)
+		require.NoError(t, err)
+		return string(b)
+	}
+	return read("000209_channel_override_catalog.up.sql"), read("000209_channel_override_catalog.down.sql")
+}
+
+func typeChangeCatalogApplied(t *testing.T, ts *testhelpers.TestServer) bool {
+	t.Helper()
+	var n int
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT COUNT(*) FROM pg_constraint WHERE conname = 'channel_permission_overrides_allow_catalog'`).Scan(&n))
+	return n == 1
+}
+
+// Rows written before 000209 could hold both view bits. The migration keeps
+// only the channel's current type's view bit, and a later type change must
+// translate it. The test runs the 000209 down, seeds those rows on an unsynced
+// voice channel and an unsynced text channel, runs the up, and changes both.
+func TestTypeChange452_Migrated000209RowsStayPrivate(t *testing.T) {
+	ts, owner, serverID, _ := setupWithChannel(t)
+	up, down := typeChangeMigrationFiles(t)
+	require.True(t, typeChangeCatalogApplied(t, ts), "the test database must be on the 000209 schema")
+	t.Cleanup(func() {
+		if !typeChangeCatalogApplied(t, ts) {
+			_, err := ts.DB.Exec(up)
+			require.NoError(t, err)
+		}
+	})
+	f := newPrivateTypeChangeFixture(t, ts, serverID, "m209")
+	voiceID := ts.CreateVoiceChannel(t, serverID, "m209-private-voice")
+	textID := ts.CreateTestChannel(t, serverID, "m209-private-text")
+
+	_, err := ts.DB.Exec(down)
+	require.NoError(t, err)
+	for _, channelID := range []string{voiceID, textID} {
+		for _, r := range f.rows() {
+			insertTypeChangeOverride(t, ts, channelID, r.targetType, r.targetID, r.allow, r.deny)
+		}
+	}
+	_, err = ts.DB.Exec(up)
+	require.NoError(t, err)
+	f.assertRowsHoldOnlyView(t, voiceID, typeChangeViewVoice, "precondition: 000209 keeps bit 9 on the voice rows")
+	f.assertRowsHoldOnlyView(t, textID, typeChangeViewText, "precondition: 000209 keeps bit 10 on the text rows")
+	require.Equal(t, f.privateAudience(), f.audience(t, voiceID, "voice"), "precondition: the voice channel is private")
+	require.Equal(t, f.privateAudience(), f.audience(t, textID, "text"), "precondition: the text channel is private")
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, voiceID, "m209-now-text", "text"))
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, textID, "m209-now-voice", "voice"))
+
+	f.assertPrivateAfterTypeChange(t, voiceID, "text")
+	f.assertPrivateAfterTypeChange(t, textID, "voice")
 }
