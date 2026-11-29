@@ -557,7 +557,7 @@ const rgCategoryOverrideSQL = `INSERT INTO category_permission_overrides (catego
 // override onto synced children with no gate (C11). An unmasked override, an
 // enrolled owner and an override on another server's channel stay assignable.
 // Kills: the override read removed from preCheckOwnerConferral AND from
-// unenrolledOwnerConferral (the Administrator row is assigned); the category
+// unenrolledOwnerConferral (the ManageChannels row is assigned); the category
 // arm dropped from roleOverrideAllowsQuery (the category row is assigned); the
 // same-server predicate dropped (the foreign row is refused).
 func TestRoleGate_RS4CountsOverrideAllows(t *testing.T) {
@@ -581,14 +581,14 @@ func TestRoleGate_RS4CountsOverrideAllows(t *testing.T) {
 		allow    int64
 		want     string
 	}{
-		{"channel override, Administrator", false, channelOverride, int64(rbac.PermAdministrator), rgEnrollment},
+		{"channel override, ManageChannels (masked, dangerous)", false, channelOverride, int64(rbac.PermManageChannels), rgEnrollment},
 		{"channel override, ManageAllMessages (masked, not D)", false, channelOverride,
 			int64(rbac.PermManageAllMessages), rgEnrollment},
-		{"category override, ManageDevResources", false, categoryOverride,
-			int64(rbac.PermManageDevResources), rgEnrollment},
+		{"category override, ManageChannels", false, categoryOverride,
+			int64(rbac.PermManageChannels), rgEnrollment},
 		{"channel override, unmasked bit", false, channelOverride, int64(rbac.PermSendMessages), rgOK},
-		{"enrolled owner keeps the bypass", true, channelOverride, int64(rbac.PermAdministrator), rgOK},
-		{"override on another server's channel", false, foreignChannelOverride, int64(rbac.PermAdministrator), rgOK},
+		{"enrolled owner keeps the bypass", true, channelOverride, int64(rbac.PermManageChannels), rgOK},
+		{"override on another server's channel", false, foreignChannelOverride, int64(rbac.PermManageChannels), rgOK},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -622,7 +622,7 @@ func TestRoleGate_RS4OverridePreCheckAndGuardEachRefuse(t *testing.T) {
 		ts.AddMemberToServer(t, f.serverID, target.ID, "member")
 		role := ts.CreateTestRole(t, f.serverID, "chanmod", 2, 0)
 		ts.CreateChannelOverride(t, ts.CreateTestChannel(t, f.serverID, "rs4"), "role", role,
-			int64(rbac.PermAdministrator), 0)
+			int64(rbac.PermManageChannels), 0)
 		hook.Arm([]string{guardStatementFragment}, nil, nil)
 		w := rgAssign(ts, f, f.owner.AccessToken, target.ID, role)
 		seen, _ := hook.Report()
@@ -637,7 +637,7 @@ func TestRoleGate_RS4OverridePreCheckAndGuardEachRefuse(t *testing.T) {
 		role := ts.CreateTestRole(t, f.serverID, "late-chanmod", 2, 0)
 		categoryID := rgCategory(t, ts.DB, f.serverID)
 		hook.Arm([]string{guardStatementFragment}, func() error {
-			_, err := ts.DB.Exec(rgCategoryOverrideSQL, categoryID, role, int64(rbac.PermAdministrator))
+			_, err := ts.DB.Exec(rgCategoryOverrideSQL, categoryID, role, int64(rbac.PermManageChannels))
 			return err
 		}, nil)
 		w := rgAssign(ts, f, f.owner.AccessToken, target.ID, role)
@@ -1052,7 +1052,7 @@ func rgBusyRoutes() []rgBusyRoute {
 		return rgBusyRoute{
 			name: r.name, method: http.MethodPut, okStatus: http.StatusOK, call: call,
 			params: func(f ogFixture) gin.Params { return gin.Params{{Key: "id", Value: parent(f)}} },
-			body:   func(f ogFixture, code string) any { return ogBody(f.roleID, rgDangerous, 0, code) },
+			body:   func(f ogFixture, code string) any { return ogBody(f.roleID, ogDangerous, 0, code) },
 			applied: func(t *testing.T, ts *testhelpers.TestServer, f ogFixture) bool {
 				return r.applied(t, ts, f)
 			},

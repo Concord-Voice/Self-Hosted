@@ -101,13 +101,18 @@ func ogBody(targetID string, allow, deny int64, code string) map[string]any {
 	return b
 }
 
+// ogDangerous is the dangerous allow every override gate test writes. Bit 14
+// is in DangerousPermissions and in both channel-type catalogs (#452), unlike
+// the role-level rgDangerous (bit 4), which an override can no longer carry.
+const ogDangerous = int64(rbac.PermManageAllMessages)
+
 func (r overrideGateRoute) put(ts *testhelpers.TestServer, token string, f ogFixture, allow, deny int64, code string) *httptest.ResponseRecorder {
 	return ts.DoRequest(http.MethodPut, r.path(f), ogBody(f.roleID, allow, deny, code), testhelpers.AuthHeaders(token))
 }
 
 // do sends the gated write: a new dangerous allow on the fixture's role.
 func (r overrideGateRoute) do(ts *testhelpers.TestServer, token string, f ogFixture, code string) *httptest.ResponseRecorder {
-	return r.put(ts, token, f, rgDangerous, 0, code)
+	return r.put(ts, token, f, ogDangerous, 0, code)
 }
 
 // rows counts the route's override rows for the fixture's role with allow.
@@ -125,7 +130,7 @@ func (r overrideGateRoute) total(t *testing.T, ts *testhelpers.TestServer, f ogF
 
 func (r overrideGateRoute) applied(t *testing.T, ts *testhelpers.TestServer, f ogFixture) bool {
 	t.Helper()
-	return r.rows(t, ts, f, rgDangerous) == 1
+	return r.rows(t, ts, f, ogDangerous) == 1
 }
 
 // seed writes the route's override row for the fixture's role directly. A
@@ -224,7 +229,7 @@ func TestOverrideGate_SettingOffAndNoCodeIsUnchanged(t *testing.T) {
 				keys = append(keys, k)
 			}
 			assert.ElementsMatch(t, ogOverrideKeys[r.name], keys)
-			assert.Equal(t, bitsJSON(rgDangerous), body["override"]["allow"], "the decimal-string wire form is unchanged")
+			assert.Equal(t, bitsJSON(ogDangerous), body["override"]["allow"], "the decimal-string wire form is unchanged")
 			assert.True(t, r.applied(t, ts, f))
 			assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "a request with no code is never charged")
 			graces, err := ts.Redis.Keys(context.Background(), "stepup:grace:"+f.owner.ID+":*").Result()
@@ -273,25 +278,25 @@ func TestOverrideGate_FiresOnlyOnANewDangerousAllow(t *testing.T) {
 	for _, r := range overrideGateRoutes() {
 		t.Run(r.name, func(t *testing.T) {
 			f := newOGFixture(t, ts, true, true)
-			r.seed(t, ts, f, rgDangerous, 0)
+			r.seed(t, ts, f, ogDangerous, 0)
 			token := f.owner.AccessToken
 			steps := []struct {
 				what        string
 				allow, deny int64
 			}{
-				{"re-sending the existing dangerous allow", rgDangerous, 0},
-				{"adding a deny", rgDangerous, send},
-				{"adding a dangerous deny", rgDangerous, send | int64(rbac.PermManageDevResources)},
-				{"removing the denies", rgDangerous, 0},
-				{"adding a non-dangerous allow", rgDangerous | send, 0},
+				{"re-sending the existing dangerous allow", ogDangerous, 0},
+				{"adding a deny", ogDangerous, send},
+				{"adding a dangerous deny", ogDangerous, send | int64(rbac.PermManageChannels)},
+				{"removing the denies", ogDangerous, 0},
+				{"adding a non-dangerous allow", ogDangerous | send, 0},
 			}
 			for _, s := range steps {
 				w := r.put(ts, token, f, s.allow, s.deny, "")
 				assert.Equal(t, http.StatusOK, w.Code, "%s is ungated: %s", s.what, w.Body.String())
 			}
-			w := r.put(ts, token, f, rgDangerous|send|int64(rbac.PermManageDevResources), 0, "")
+			w := r.put(ts, token, f, ogDangerous|send|int64(rbac.PermManageChannels), 0, "")
 			assert.Equal(t, rgRequired, ogClassify(w), "a newly added dangerous allow fires")
-			assert.Equal(t, 1, r.rows(t, ts, f, rgDangerous|send), "the refusal wrote nothing")
+			assert.Equal(t, 1, r.rows(t, ts, f, ogDangerous|send), "the refusal wrote nothing")
 		})
 	}
 }
@@ -392,7 +397,7 @@ func TestOverrideGate_CategoryForcedRetryVerifiesOncePerGateAttempt(t *testing.T
 	c, _ := gin.CreateTestContext(w)
 	c.Params = gin.Params{{Key: "id", Value: f.categoryID}}
 	c.Set("user_id", f.owner.ID)
-	body, err := json.Marshal(ogBody(f.roleID, rgDangerous, 0, token))
+	body, err := json.Marshal(ogBody(f.roleID, ogDangerous, 0, token))
 	require.NoError(t, err)
 	c.Request = httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(body))
 	ts.AttachActorIdentity(t, c, f.owner.ID)
@@ -478,7 +483,7 @@ func TestOverrideGate_PriorAllowReadWaitsOnAConcurrentDelete(t *testing.T) {
 	for _, r := range overrideGateRoutes() {
 		t.Run(r.name, func(t *testing.T) {
 			f := newOGFixture(t, ts, true, true)
-			r.seed(t, ts, f, rgDangerous, 0)
+			r.seed(t, ts, f, ogDangerous, 0)
 
 			del, err := ts.DB.Begin()
 			require.NoError(t, err)
@@ -504,7 +509,7 @@ func TestOverrideGate_PriorAllowReadWaitsOnAConcurrentDelete(t *testing.T) {
 			}
 			require.True(t, waited, "the prior read must wait on the concurrent delete")
 			require.Equal(t, rgRequired, ogClassify(w), w.Body.String())
-			require.Equal(t, 0, r.rows(t, ts, f, rgDangerous), "the refusal wrote nothing")
+			require.Equal(t, 0, r.rows(t, ts, f, ogDangerous), "the refusal wrote nothing")
 		})
 	}
 }
@@ -571,7 +576,7 @@ func TestOverrideGate_CategoryCopyNewlyConferringADangerousAllowIsGated(t *testi
 		reqAllow int64 // the request's allow, for the fixture's role
 	}{
 		{"another target's dangerous allow", false, 0},
-		{"the request's own unchanged dangerous allow", true, rgDangerous},
+		{"the request's own unchanged dangerous allow", true, ogDangerous},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -580,7 +585,7 @@ func TestOverrideGate_CategoryCopyNewlyConferringADangerousAllowIsGated(t *testi
 			if !tc.own {
 				target = ts.CreateTestRole(t, f.serverID, "copied-target", 1, 0)
 			}
-			ogPlantCopied(t, ts, f, target, rgDangerous, 0)
+			ogPlantCopied(t, ts, f, target, ogDangerous, 0)
 			before := ogOverrideSnapshot(t, ts, f)
 
 			w := route.put(ts, f.owner.AccessToken, f, tc.reqAllow, 0, "")
@@ -590,7 +595,7 @@ func TestOverrideGate_CategoryCopyNewlyConferringADangerousAllowIsGated(t *testi
 			token := rgMintToken(t, ts.DB, f.owner.ID, stepup.PurposeCategoryOverrideUpsert)
 			w = route.put(ts, f.owner.AccessToken, f, tc.reqAllow, 0, token)
 			require.Equal(t, rgOK, ogClassify(w), w.Body.String())
-			assert.Equal(t, rgDangerous, ogChildAllow(t, ts, f, target), "the confirmed copy restores the allow")
+			assert.Equal(t, ogDangerous, ogChildAllow(t, ts, f, target), "the confirmed copy restores the allow")
 			assert.Equal(t, 1, route.rows(t, ts, f, tc.reqAllow), "the confirmed edit lands")
 		})
 	}
@@ -612,11 +617,11 @@ func TestOverrideGate_CategoryCopyConferringNothingNewIsUngated(t *testing.T) {
 		enforcing, own                 bool
 		catAllow, childAllow, reqAllow int64
 	}{
-		{"the child already holds the copied dangerous allow", true, false, rgDangerous, rgDangerous, 0},
+		{"the child already holds the copied dangerous allow", true, false, ogDangerous, ogDangerous, 0},
 		{"no copied row carries a dangerous bit", true, false, send, 0, send},
-		{"the copy only removes a dangerous allow", true, false, 0, rgDangerous, 0},
-		{"the request removes its own diverged dangerous allow", true, true, rgDangerous, 0, 0},
-		{"the setting is off", false, false, rgDangerous, 0, 0},
+		{"the copy only removes a dangerous allow", true, false, 0, ogDangerous, 0},
+		{"the request removes its own diverged dangerous allow", true, true, ogDangerous, 0, 0},
+		{"the setting is off", false, false, ogDangerous, 0, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
