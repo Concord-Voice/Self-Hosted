@@ -193,7 +193,11 @@ Stage all intended bindings and check that `legacy_issued + staged_cap` does
 not exceed `installation_ceiling`. Include all intended channel authors and
 DM authors in the review; a missing or mismatched binding falls to public.
 Staging changes no live write until activation. Do not activate with only a
-public pool if the goal is cross-tenant isolation.
+public pool if the goal is cross-tenant isolation. Before the maintenance
+cutover, use an isolated disposable installation with small pool caps to prove
+that public-pool exhaustion rolls back the attempted reservation while a
+separately funded protected author can still send. Do not exhaust a live pool
+to run this check.
 Legacy writes can continue consuming the old ceiling while pools are staged.
 If the cutover rejects an overfunded plan, reduce an unspent staged pool with
 `SELECT message_id_quota_resize_staged_pool(:'pool_id'::uuid, :new_cap::bigint);`
@@ -211,9 +215,10 @@ snapshots old usage, rejects an overfunded plan, seals the old shards and
 switches both insert triggers to pool accounting in one transaction. A lock
 timeout leaves the old accounting live; inspect transaction and migration
 state before retrying. No control-plane restart is required for the database
-trigger to select the new path. A binary rollback must use a release that
-already bundles 000209: both the normal migration runner and read-only verify
-mode refuse a database version ahead of their source. That compatible binary
+trigger to select the new path. A binary rollback must use a release whose
+bundled latest migration exactly matches the clean database version, including
+000209 and any later migrations: both the normal migration runner and read-only
+verify mode reject a version mismatch. That compatible binary
 retains the same generic capacity responses. Do not run the 000209 down
 migration after
 activation; it refuses to discard funded accounting.
@@ -231,8 +236,9 @@ JOIN message_id_quota_pool_shards AS s USING (pool_id)
 GROUP BY p.pool_id, p.is_public;
 ```
 
-Verify a denied public-pool write rolls back its reservation while a separately
-funded protected author can still send. Keep only opaque pool IDs, budgets,
+After activation, check the aggregate totals above and confirm normal
+authorized public and protected sends debit their expected pools. Keep only
+opaque pool IDs, budgets,
 aggregate checks and monitoring thresholds in the durable deployment record.
 Keep live author/server bindings in the database so erasure can remove them;
 do not copy those UUID mappings into a permanent external log. The 000208
