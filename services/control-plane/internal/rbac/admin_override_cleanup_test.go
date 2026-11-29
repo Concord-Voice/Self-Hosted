@@ -2252,3 +2252,126 @@ func rowCountOf(t *testing.T, db *sql.DB, query string, args ...any) int {
 	require.NoError(t, db.QueryRow(query, args...).Scan(&n))
 	return n
 }
+
+// --- Phase 4 M4 and M5: delete-all writers audit the bit-62 rows they
+// delete, and an ambiguous commit leaves a log line instead of an audit row.
+
+// deleteWriterRows plants on channelID one bit-62 row (a role nobody holds,
+// allow 62|Send) and one ordinary row (the member, deny Send). A delete-all
+// writer must audit the first and not the second.
+func (f *cleanupFixture) deleteWriterRows(t *testing.T, channelID string) (roleID, legacyRow, ordinaryRow string) {
+	t.Helper()
+	send := int64(rbac.PermSendMessages)
+	roleID = f.ts.CreateTestRole(t, f.serverID, "legacy-delete-writer", 1, 0)
+	legacyRow = f.legacyRow(t, channelID, "role", roleID, cleanupBit62|send, 0)
+	ordinaryRow = f.ordinaryRow(t, channelID, "user", f.member.ID, 0, send)
+	return roleID, legacyRow, ordinaryRow
+}
+
+// requireOneDeletedAdminAudit asserts exactly one audit row, for the planted
+// bit-62 row: the acting user, the writer's cause, override_deleted true, the
+// planted values as decimal strings before, and zero after.
+func requireOneDeletedAdminAudit(t *testing.T, f *cleanupFixture, cause, channelID, roleID, legacyRow string) {
+	t.Helper()
+	audit := adminAuditRows(t, f.ts.DB, f.serverID)
+	require.Len(t, audit, 1, "one audit row, for the bit-62 override only")
+	requireAdminAuditRow(t, audit[0], &f.owner.ID, channelID, map[string]any{
+		"override_id":      legacyRow,
+		"target_type":      "role",
+		"target_id":        roleID,
+		"allow_before":     itoa(cleanupBit62 | int64(rbac.PermSendMessages)),
+		"deny_before":      "0",
+		"allow":            "0",
+		"deny":             "0",
+		"channel_deleted":  false,
+		"override_deleted": true,
+		"cause":            cause,
+	})
+}
+
+func TestEnablePermissionSync_AuditsDeletedAdministratorRows(t *testing.T) {
+	f := newCleanupFixture(t)
+	catID := createTestCategory(t, f.ts, f.serverID, "sync-enable-audit")
+	assignChannelToCategory(t, f.ts, f.channelID, catID, false)
+	roleID, legacyRow, ordinaryRow := f.deleteWriterRows(t, f.channelID)
+
+	w := f.ts.DoRequest(http.MethodPut, channelPermSyncPath(f.channelID), map[string]bool{"sync_permissions": true},
+		testhelpers.AuthHeaders(f.owner.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	assert.False(t, overrideExists(t, f.ts.DB, legacyRow), "the sync enable deleted the bit-62 row")
+	assert.False(t, overrideExists(t, f.ts.DB, ordinaryRow), "and the ordinary row")
+	requireOneDeletedAdminAudit(t, f, "permission_sync_enable", f.channelID, roleID, legacyRow)
+}
+
+// A refused delete-all writer writes no audit row: the sync enable's 409 for
+// a protected move_granted row comes before the collector.
+func TestEnablePermissionSync_RefusedWritesNoAdministratorAudit(t *testing.T) {
+	f := newCleanupFixture(t)
+	catID := createTestCategory(t, f.ts, f.serverID, "sync-enable-refused")
+	assignChannelToCategory(t, f.ts, f.channelID, catID, false)
+	_, legacyRow, _ := f.deleteWriterRows(t, f.channelID)
+	f.legacyMoveGrantRow(t, f.channelID, f.owner.ID, cleanupViewText)
+
+	w := f.ts.DoRequest(http.MethodPut, channelPermSyncPath(f.channelID), map[string]bool{"sync_permissions": true},
+		testhelpers.AuthHeaders(f.owner.AccessToken))
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+
+	assert.True(t, overrideExists(t, f.ts.DB, legacyRow), "nothing was deleted")
+	assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID), "a refused writer writes no audit row")
+}
+
+func TestCategoryOverrideUpsert_AuditsDeletedAdministratorRows(t *testing.T) {
+	f := newCleanupFixture(t)
+	catID := createTestCategory(t, f.ts, f.serverID, "category-upsert-audit")
+	assignChannelToCategory(t, f.ts, f.channelID, catID, true)
+	roleID, legacyRow, ordinaryRow := f.deleteWriterRows(t, f.channelID)
+
+	w := putOverride(f.ts, categoryOverridesPath(catID), f.owner.AccessToken, f.member.ID, "0", bitsJSON(int64(rbac.PermAttachFiles)))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	assert.False(t, overrideExists(t, f.ts.DB, legacyRow), "the copy deleted the bit-62 row")
+	assert.False(t, overrideExists(t, f.ts.DB, ordinaryRow), "and the ordinary row")
+	requireOneDeletedAdminAudit(t, f, "category_override_upsert", f.channelID, roleID, legacyRow)
+}
+
+// An ambiguous commit of an override writer that stripped bit 62 writes no
+// audit row; one administrator_override_strip_unconfirmed line names the
+// server, the cause and the channel and override ids, and no bitfield.
+func TestUpsertChannelOverride_AmbiguousCommitLogsUnconfirmedStrip(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	f := newCleanupFixture(t)
+	r := newCleanupRunner(t, f.ts, f.ts.DB)
+	_, roleRow, userRow := f.legacyPair(t)
+	rbac.SetAuthorityCommitForTest(r.h, func(tx *sql.Tx) error {
+		require.NoError(t, tx.Commit())
+		return errors.New("authority commit acknowledgement lost")
+	})
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Params = gin.Params{{Key: "id", Value: f.channelID}}
+	c.Set("user_id", f.owner.ID)
+	c.Request = httptest.NewRequest(http.MethodPut, "/", strings.NewReader(fmt.Sprintf(
+		`{"target_type":"user","target_id":%q,"allow":"0","deny":%q}`, f.member.ID, bitsJSON(int64(rbac.PermAttachFiles)))))
+	c.Request.Header.Set("Content-Type", "application/json")
+	f.ts.AttachActorIdentity(t, c, f.owner.ID)
+	r.h.UpsertChannelOverride(c)
+
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID), "no audit row for an unconfirmed commit")
+	var lines []map[string]any
+	for _, e := range r.entries(t) {
+		if e["failure_class"] == "administrator_override_strip_unconfirmed" {
+			lines = append(lines, e)
+		}
+	}
+	require.Len(t, lines, 1, "one unconfirmed-strip line")
+	assert.Equal(t, f.serverID, lines[0]["server_id"])
+	assert.Equal(t, "override_upsert", lines[0]["cause"])
+	assert.Equal(t, []any{f.channelID}, lines[0]["channel_ids"])
+	assert.ElementsMatch(t, []any{roleRow, userRow}, lines[0]["override_ids"])
+	for _, key := range []string{"allow", "deny", "allow_before", "deny_before"} {
+		assert.NotContains(t, lines[0], key, "no bitfield in the line")
+	}
+}
