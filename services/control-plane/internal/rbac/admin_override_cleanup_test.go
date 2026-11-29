@@ -383,6 +383,26 @@ func requireAdminAuditBy(t *testing.T, row adminAuditRow, actorID *string, cause
 	})
 }
 
+// requireAdminAuditDeletedBy is requireAdminAuditBy for a row the writer
+// stripped and then deleted: it reads override_deleted true and zero final bits.
+func requireAdminAuditDeletedBy(t *testing.T, row adminAuditRow, actorID *string, cause string,
+	overrideID, channelID, targetType, targetID string, allowBefore, denyBefore int64,
+) {
+	t.Helper()
+	requireAdminAuditRow(t, row, actorID, channelID, map[string]any{
+		"override_id":      overrideID,
+		"target_type":      targetType,
+		"target_id":        targetID,
+		"allow_before":     itoa(allowBefore),
+		"deny_before":      itoa(denyBefore),
+		"allow":            "0",
+		"deny":             "0",
+		"channel_deleted":  false,
+		"override_deleted": true,
+		"cause":            cause,
+	})
+}
+
 // requireAdminAuditRow asserts the actor, the channel target and the whole
 // metadata of one audit row.
 func requireAdminAuditRow(t *testing.T, row adminAuditRow, actorID *string, channelID string, metadata map[string]any) {
@@ -1772,8 +1792,9 @@ func TestUpsert_RemovingBit62DenyNeverUnmasksRoleAllow62(t *testing.T) {
 		require.Len(t, audit, 2)
 		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, "override_upsert", roleRow, f.channelID, "role", roleID,
 			cleanupBit62, 0, 0, 0, false)
+		// B3: the upserted row is audited with the values it now holds.
 		requireAdminAuditBy(t, audit[userRow], &f.owner.ID, "override_upsert", userRow, f.channelID, "user", f.member.ID,
-			0, cleanupBit62|send, 0, send, false)
+			0, cleanupBit62|send, 0, attach, false)
 	})
 
 	t.Run("control: with no bit-62 row the other rows are untouched", func(t *testing.T) {
@@ -1816,8 +1837,9 @@ func TestDeleteChannelOverride_Bit62DenyStripsPairInline(t *testing.T) {
 		require.Len(t, audit, 2)
 		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, "override_delete", roleRow, f.channelID, "role", roleID,
 			cleanupBit62, 0, 0, 0, false)
-		requireAdminAuditBy(t, audit[userRow], &f.owner.ID, "override_delete", userRow, f.channelID, "user", f.member.ID,
-			0, cleanupBit62|send, 0, send, false)
+		// B3: the deleted row is audited as deleted, not as a rewrite.
+		requireAdminAuditDeletedBy(t, audit[userRow], &f.owner.ID, "override_delete", userRow, f.channelID, "user", f.member.ID,
+			0, cleanupBit62|send)
 	})
 
 	t.Run("control: with no bit-62 row the other rows are untouched", func(t *testing.T) {
@@ -1891,8 +1913,9 @@ func TestCategoryDeleteCascade_Bit62DenyStripsPairInline(t *testing.T) {
 		require.Len(t, audit, 2)
 		requireAdminAuditBy(t, audit[roleRow], &f.owner.ID, "category_override_delete", roleRow, f.channelID, "role", roleID,
 			cleanupBit62, 0, 0, 0, false)
-		requireAdminAuditBy(t, audit[childRow], &f.owner.ID, "category_override_delete", childRow, f.channelID, "user", f.member.ID,
-			0, cleanupBit62|send, 0, send, false)
+		// B3: the cascade-deleted child copy is audited as deleted.
+		requireAdminAuditDeletedBy(t, audit[childRow], &f.owner.ID, "category_override_delete", childRow, f.channelID, "user", f.member.ID,
+			0, cleanupBit62|send)
 	})
 
 	t.Run("control: with no bit-62 row the other rows are untouched", func(t *testing.T) {
@@ -2409,4 +2432,102 @@ func TestAdministratorOverrideCleanup_LogsViewBitDrift(t *testing.T) {
 	assert.Equal(t, "ERROR", strings.ToUpper(fmt.Sprint(drift[0]["level"])))
 	assert.EqualValues(t, 1, drift[0]["count"])
 	assert.Equal(t, []any{drifted}, drift[0]["channel_ids"], "only the text row that denies bit 9 without bit 10")
+}
+
+// --- Phase 8 B2: a role writer that strips bit 62 fences key candidates for ALL
+// users on the stripped channels, not only the target's.
+
+// roleKeyFenceFixture seeds channel X where @everyone denies View Text and role
+// R carries a legacy bit-62 allow, so a member's only view of X is R's bit 62.
+// Member A (not the writer's target) holds R, a wrapped key and a pending key
+// request on X. Channel Y has no bit-62 row; A holds the same key state there.
+type roleKeyFenceFixture struct {
+	*cleanupFixture
+	a, d, c testhelpers.TestUser
+	role    string
+	chanY   string
+}
+
+func newRoleKeyFenceFixture(t *testing.T) roleKeyFenceFixture {
+	t.Helper()
+	f := newCleanupFixture(t)
+	a := f.ts.CreateTestUser(t, "fencea")
+	c := f.ts.CreateTestUser(t, "fencec")
+	d := f.ts.CreateTestUser(t, "fenced")
+	f.ts.AddMemberToServer(t, f.serverID, a.ID, "member")
+	f.ts.AddMemberToServer(t, f.serverID, d.ID, "member")
+	f.ts.AddMemberToServer(t, f.serverID, c.ID, "member")
+	var everyone string
+	require.NoError(t, f.ts.DB.QueryRow(
+		`SELECT id FROM roles WHERE server_id = $1 AND is_default`, f.serverID).Scan(&everyone))
+	f.ordinaryRow(t, f.channelID, "role", everyone, 0, cleanupViewText)
+	role := f.ts.CreateTestRole(t, f.serverID, "legacy-key-fence", 1, 0)
+	f.legacyRow(t, f.channelID, "role", role, cleanupBit62, 0)
+	f.ts.AssignRoleToUser(t, f.serverID, a.ID, role)
+	f.ts.AssignRoleToUser(t, f.serverID, d.ID, role)
+	chanY := f.textChannel(t, "fence-control")
+	for _, ch := range []string{f.channelID, chanY} {
+		for _, u := range []testhelpers.TestUser{a, d} {
+			f.holdKey(t, ch, u.ID)
+			_, err := f.ts.DB.Exec(`INSERT INTO pending_key_requests (channel_id, user_id) VALUES ($1, $2)`, ch, u.ID)
+			require.NoError(t, err)
+		}
+	}
+	return roleKeyFenceFixture{cleanupFixture: f, a: a, d: d, c: c, role: role, chanY: chanY}
+}
+
+func (r roleKeyFenceFixture) keyState(t *testing.T, channelID, userID string) (keys, pending int) {
+	t.Helper()
+	keys = rowCountOf(t, r.ts.DB, `SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`, channelID, userID)
+	pending = rowCountOf(t, r.ts.DB, `SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1 AND user_id = $2`, channelID, userID)
+	return keys, pending
+}
+
+func TestRoleWriters_StripFencesKeysOfEveryHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(r roleKeyFenceFixture) *httptest.ResponseRecorder
+	}{
+		{"AssignRole to another member", func(r roleKeyFenceFixture) *httptest.ResponseRecorder {
+			return r.ts.DoRequest("POST", assignRolePath(r.serverID, r.c.ID), map[string]interface{}{"role_id": r.role},
+				testhelpers.AuthHeaders(r.owner.AccessToken))
+		}},
+		{"AssignRole no-op to a member who already holds the role", func(r roleKeyFenceFixture) *httptest.ResponseRecorder {
+			return r.ts.DoRequest("POST", assignRolePath(r.serverID, r.a.ID), map[string]interface{}{"role_id": r.role},
+				testhelpers.AuthHeaders(r.owner.AccessToken))
+		}},
+		{"UnassignRole from another holder", func(r roleKeyFenceFixture) *httptest.ResponseRecorder {
+			r.ts.AssignRoleToUser(t, r.serverID, r.c.ID, r.role)
+			return r.ts.DoRequest("DELETE", unassignRolePath(r.serverID, r.c.ID, r.role), nil,
+				testhelpers.AuthHeaders(r.owner.AccessToken))
+		}},
+		{"DeleteRole", func(r roleKeyFenceFixture) *httptest.ResponseRecorder {
+			return r.ts.DoRequest("DELETE", rolePath(r.serverID, r.role), nil, testhelpers.AuthHeaders(r.owner.AccessToken))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRoleKeyFenceFixture(t)
+			// A and D hold R and key state on X. The writer's target is C, or
+			// A on the no-op path, so D is never the target and only the fence
+			// can purge it there.
+			for _, u := range []testhelpers.TestUser{r.a, r.d} {
+				keys, pending := r.keyState(t, r.channelID, u.ID)
+				require.Equal(t, [2]int{1, 1}, [2]int{keys, pending}, "precondition: a holder has key state on X")
+			}
+
+			w := tc.call(r)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			for _, u := range []testhelpers.TestUser{r.a, r.d} {
+				keys, pending := r.keyState(t, r.channelID, u.ID)
+				assert.Equal(t, [2]int{0, 0}, [2]int{keys, pending}, "a holder loses key and pending row on the stripped channel")
+			}
+			assert.Len(t, revocations(t, r.ts.DB, r.channelID), 1, "the stripped channel rotates exactly once")
+			for _, u := range []testhelpers.TestUser{r.a, r.d} {
+				keys, pending := r.keyState(t, r.chanY, u.ID)
+				assert.Equal(t, [2]int{1, 1}, [2]int{keys, pending}, "control: a channel the strip did not touch keeps its rows")
+			}
+			assert.Len(t, keyHolders(t, r.ts.DB, r.chanY), 4, "control: nobody loses a key on the untouched channel")
+		})
+	}
 }
