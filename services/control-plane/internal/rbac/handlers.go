@@ -2788,7 +2788,7 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 	plan, err := h.withAuthorityCapture(c.Request.Context(), serverID, []string{channelID}, nil,
 		func(ctx context.Context, tx *sql.Tx) error {
 			var mutationErr error
-			rotations, deniedByChannel, mutationErr = h.deleteChannelOverrideTx(ctx, tx, serverID, userID, tokenEpoch, channelID, overrideID, &administratorStrips)
+			rotations, deniedByChannel, administratorStrips, mutationErr = h.deleteChannelOverrideTx(ctx, tx, serverID, userID, tokenEpoch, channelID, overrideID)
 			return mutationErr
 		}, userID,
 	)
@@ -3398,31 +3398,31 @@ func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, 
 // deleteChannelOverrideTx strips the channel's legacy bit-62 rows first,
 // inside the fenced write (#452 §7.1 inline strip): deleting a user row that
 // holds a bit-62 deny would otherwise unmask a surviving bit-62 role allow.
-// The stripped rows land in administratorStrips for the post-commit audit.
+// The stripped rows are returned for the post-commit audit.
 func (h *Handler) deleteChannelOverrideTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	serverID, userID, tokenEpoch, channelID, overrideID string,
-	administratorStrips *[]administratorOverrideStrip,
-) ([]keyrotation.Rotation, map[string][]string, error) {
+) ([]keyrotation.Rotation, map[string][]string, []administratorOverrideStrip, error) {
 	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if _, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if _, err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := rejectTemporaryChannelOverrideDelete(ctx, tx, channelID, overrideID); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return h.FencePostStateLossTx(ctx, tx, serverID, userID, []string{channelID}, func() error {
+	var administratorStrips []administratorOverrideStrip
+	rotations, deniedByChannel, err := h.FencePostStateLossTx(ctx, tx, serverID, userID, []string{channelID}, func() error {
 		strips, err := stripChannelAdministratorBitsTx(ctx, tx, []string{channelID})
 		if err != nil {
 			return err
 		}
-		*administratorStrips = strips
+		administratorStrips = strips
 		result, err := tx.ExecContext(ctx,
 			`DELETE FROM channel_permission_overrides WHERE id = $1 AND channel_id = $2`, overrideID, channelID,
 		)
@@ -3438,6 +3438,7 @@ func (h *Handler) deleteChannelOverrideTx(
 		}
 		return nil
 	})
+	return rotations, deniedByChannel, administratorStrips, err
 }
 
 func rejectTemporaryChannelOverrideDelete(ctx context.Context, tx *sql.Tx, channelID, overrideID string) error {

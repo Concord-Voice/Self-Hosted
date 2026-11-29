@@ -3255,12 +3255,10 @@ func NewRouter(
 	// Stopping rolls back a channel that has not committed, and the wait is
 	// bounded by rbac.AdministratorOverrideCleanupStopWait, so the runner can
 	// never take the presence drain's share of the shutdown budget (D-P23).
-	cleanupCtx, stopAdministratorOverrideCleanup := context.WithCancel(lifecycleCtx)
-	waitAdministratorOverrideCleanup := func() {}
-	if !dependencies.DisableAdministratorOverrideCleanup {
-		waitAdministratorOverrideCleanup = rbac.StartAdministratorOverrideCleanup(
+	stopAdministratorOverrideCleanup, waitAdministratorOverrideCleanup := startAdministratorOverrideCleanup(lifecycleCtx, dependencies.DisableAdministratorOverrideCleanup, func(cleanupCtx context.Context) func() {
+		return rbac.StartAdministratorOverrideCleanup(
 			cleanupCtx, rbacHandler, rbac.AdministratorOverrideCleanupInterval)
-	}
+	})
 	closePresenceWorkers = func() {
 		readinessProber.Stop()
 		stopAdministratorOverrideCleanup()
@@ -3270,6 +3268,22 @@ func NewRouter(
 	}
 
 	return router, hub, natsClient, opsRuntime, voicePermEnforcer, presenceRecheckExecutor, closePresenceWorkers, activePlanRail, activePlanReconciler, ownershipHandler.CompleteExpiredTransfers, nil
+}
+
+// startAdministratorOverrideCleanup gives the #452 cleanup runner its own
+// cancel under parent and, unless disabled, starts it through start. It
+// returns that cancel and the runner's wait; the caller cancels and waits from
+// its closer (see the ordering comment at the NewRouter call site). The start
+// call stays at the call site, where
+// TestShutdownOrdering_CleanupBeforePresenceClose pins its text and position.
+func startAdministratorOverrideCleanup(parent context.Context, disabled bool, start func(context.Context) func()) (context.CancelFunc, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	if disabled {
+		return cancel, func() {
+			// No runner was started, so there is nothing to wait for.
+		}
+	}
+	return cancel, start(ctx)
 }
 
 // credentialEpochVoiceEjector is the one dmblock.Reconciler method the

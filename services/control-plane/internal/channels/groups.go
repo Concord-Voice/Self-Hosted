@@ -528,12 +528,11 @@ func (h *Handler) DeleteChannelGroup(c *gin.Context) {
 		preflightSet := channelGroupDeletePreflight{allIDs: preflightIDs, voiceIDs: preflightVoiceIDs}
 		plan, err = h.authority.RunChannelAuthorityMutation(c.Request.Context(), serverID, preflightSet.voiceIDs,
 			func(ctx context.Context, tx *sql.Tx) error {
-				// Each run starts from nothing, so a retry never carries the
-				// strips of a rolled-back one.
-				strips = rbac.AdministratorOverrideStrips{}
+				// Every run assigns strips from its own result, so a retry
+				// never carries the strips of a rolled-back one.
 				var mutationErr error
-				lockedChannelIDs, rotations, deniedByChannel, mutationErr = h.deleteChannelGroupAuthorityTx(
-					ctx, tx, serverID, groupID, userID, tokenEpoch, preflightSet, &strips,
+				lockedChannelIDs, rotations, deniedByChannel, strips, mutationErr = h.deleteChannelGroupAuthorityTx(
+					ctx, tx, serverID, groupID, userID, tokenEpoch, preflightSet,
 				)
 				return mutationErr
 			}, userID,
@@ -633,23 +632,26 @@ func (h *Handler) respondChannelGroupDeleteMutationError(c *gin.Context, serverI
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errFailedDeleteGroup})
 }
 
-func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx, serverID, groupID, userID, tokenEpoch string, preflight channelGroupDeletePreflight, strips *rbac.AdministratorOverrideStrips) ([]string, []keyrotation.Rotation, map[string][]string, error) {
+// deleteChannelGroupAuthorityTx also returns the bit-62 rows the delete
+// stripped, for the post-commit audit and the ambiguous-commit log.
+func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx, serverID, groupID, userID, tokenEpoch string, preflight channelGroupDeletePreflight) ([]string, []keyrotation.Rotation, map[string][]string, rbac.AdministratorOverrideStrips, error) {
+	var strips rbac.AdministratorOverrideStrips
 	actualIDs, err := h.lockAndAuthorizeChannelGroupDeleteTx(ctx, tx, serverID, groupID, userID, tokenEpoch, preflight)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, strips, err
 	}
 	candidates, err := rbac.CaptureChannelKeyCandidatesTx(ctx, tx, actualIDs, maxChannelWrappedKeys)
 	if err != nil {
-		return actualIDs, nil, nil, err
+		return actualIDs, nil, nil, strips, err
 	}
-	if *strips, err = deleteChannelGroupChildrenTx(ctx, tx, serverID, groupID, actualIDs); err != nil {
-		return actualIDs, nil, nil, err
+	if strips, err = deleteChannelGroupChildrenTx(ctx, tx, serverID, groupID, actualIDs); err != nil {
+		return actualIDs, nil, nil, strips, err
 	}
 	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, userID, actualIDs, candidates)
 	if err != nil {
-		return actualIDs, nil, nil, err
+		return actualIDs, nil, nil, strips, err
 	}
-	return actualIDs, rotations, deniedByChannel, nil
+	return actualIDs, rotations, deniedByChannel, strips, nil
 }
 
 func (h *Handler) lockAndAuthorizeChannelGroupDeleteTx(ctx context.Context, tx *sql.Tx, serverID, groupID, userID, tokenEpoch string, preflight channelGroupDeletePreflight) ([]string, error) {
