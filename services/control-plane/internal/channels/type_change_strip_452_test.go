@@ -146,7 +146,7 @@ func TestTypeChangeCatalogLiterals(t *testing.T) {
 // produce. The category is private: @everyone is denied View Voice (9) and
 // View Text (10), and the child must carry that deny for its new type. A role
 // is allowed the whole union C, so the child's allow must equal C_new.
-func TestUpdateChannel_SyncedVoiceToTextInPlaceMasksOverridesToTextSet(t *testing.T) {
+func TestUpdateChannel_SyncedInPlaceTypeChangeRecopiesCategoryForNewType(t *testing.T) {
 	private := int64(rbac.PermViewTextChannels | rbac.PermViewVoiceChannels)
 	for _, tc := range []struct{ from, to string }{
 		{"voice", "text"}, {"voice", "bulletin"}, {"text", "voice"}, {"bulletin", "voice"},

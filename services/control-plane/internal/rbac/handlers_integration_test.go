@@ -4969,7 +4969,9 @@ func TestOverrideWriteAndChannelDeleteStillRevokeKeys(t *testing.T) {
 		assert.Equal(t, 1, pending(t, channelID))
 	})
 
-	t.Run("a channel delete purges every key row and records no revocation", func(t *testing.T) {
+	// The deleted channel's own rows are gone by the FK cascade whatever any
+	// helper does; only the sibling assertions can see a stray write.
+	t.Run("a channel delete cascades its key rows and writes no revocation on a sibling", func(t *testing.T) {
 		channelID := keyed(t, "delete-me")
 		denyMember(t, channelID, rbac.PermSendMessages) // gives the channel a revocation row to cascade
 		require.Len(t, revocations(t, ts.DB, channelID), 1)
@@ -4982,7 +4984,7 @@ func TestOverrideWriteAndChannelDeleteStillRevokeKeys(t *testing.T) {
 		assert.Empty(t, keyHolders(t, ts.DB, channelID), "every wrapped key of the channel is purged")
 		assert.Zero(t, pending(t, channelID), "every pending key request of the channel is purged")
 		assert.Empty(t, revocations(t, ts.DB, channelID), "the channel's revocation rows cascade with it")
-		assert.Empty(t, revocations(t, ts.DB, sibling), "the delete records no revocation on another channel")
+		assert.Empty(t, revocations(t, ts.DB, sibling), "the delete writes no revocation on the sibling channel")
 		assert.Equal(t, both, keyHolders(t, ts.DB, sibling), "and purges no other channel's keys")
 		assert.Equal(t, 1, pending(t, sibling))
 	})

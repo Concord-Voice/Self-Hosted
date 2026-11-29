@@ -27,12 +27,15 @@ import (
 //
 // Override rows come from each channel's type set (C_text on text and bulletin,
 // C_voice on voice) and, on text and bulletin, also from the union C: the
-// voice-only bits there are the inert residual I9 describes. No drawn value
+// voice-only bits there are the inert residual I9 describes. Every state that
+// carries them is re-applied with them masked off and must give the same
+// verdict for every pair, so the residual is proven inert in all four
+// engines, not only equally handled by them. No drawn value
 // can carry bit 62: every draw is masked to one of the three catalog literals
 // (role bits to 0-30). The seed is fixed and every failure prints it.
 const (
 	enginesAgreeSeed          uint64 = 452_2026_11_28
-	enginesAgreeIterations           = 200 // about 30 s under -race locally
+	enginesAgreeIterations           = 160 // about 30 s under -race locally (two passes per state)
 	enginesAgreeMembers              = 4
 	enginesAgreeCustomRoles          = 3
 	enginesAgreeConcreteBits         = int64(0x7FFFFFFF) // bits 0-30
@@ -289,31 +292,85 @@ func TestEnginesAgreeOnCatalogOnlyRows(t *testing.T) {
 	for i := 0; i < enginesAgreeIterations; i++ {
 		s := f.draw(rng)
 		f.apply(t, s)
-		for _, r := range s.rows {
-			if f.label[r.channelID] != "voice" && (r.allow|r.deny)&enginesAgreeVoiceOnlyBits != 0 {
-				seen["residual voice-only bits on a non-voice row"]++
-			}
-		}
-		for key, v := range f.verdicts(t) {
-			if v[0] != v[1] || v[0] != v[2] || v[0] != v[3] {
-				t.Fatalf("seed %d iteration %d: engines disagree on %s: "+
-					"SQL audience=%v, Go resolver=%v, Go batched=%v, SQL channel list=%v\nstate:\n%s",
-					enginesAgreeSeed, i, key, v[0], v[1], v[2], v[3], f.dump(s))
-			}
+		got := f.agreedVerdicts(t, i, "drawn", s)
+		for _, key := range sortedVerdictKeys(got) {
 			kind, user, _ := strings.Cut(key, "/")
 			if user != "owner" && user != "outsider" {
-				seen[fmt.Sprintf("%s visible=%v", kind, v[0])]++
+				seen[fmt.Sprintf("%s visible=%v", kind, got[key])]++
+			}
+		}
+
+		// I9: voice-only bits on a text or bulletin row are inert. The same
+		// state with those bits masked off must give every verdict unchanged.
+		masked, residualRows := f.withoutResidual(s)
+		if residualRows == 0 {
+			continue
+		}
+		seen["states with a residual"]++
+		seen["residual voice-only bits on a non-voice row"] += residualRows
+		f.apply(t, masked)
+		want := f.agreedVerdicts(t, i, "residual masked off", masked)
+		for _, key := range sortedVerdictKeys(got) {
+			if got[key] != want[key] {
+				t.Fatalf("seed %d iteration %d: residual voice-only bits changed %s: "+
+					"with them visible=%v, masked off visible=%v\nstate:\n%s",
+					enginesAgreeSeed, i, key, got[key], want[key], f.dump(s))
 			}
 		}
 	}
 	t.Logf("seed %d coverage: %v", enginesAgreeSeed, seen)
 	// Non-vacuity: every channel type produced both verdicts for members, and
-	// the inert residual was drawn.
+	// the inertness comparison ran.
 	for _, kind := range []string{"text", "bulletin", "voice"} {
 		for _, visible := range []bool{true, false} {
 			require.Positive(t, seen[fmt.Sprintf("%s visible=%v", kind, visible)],
 				"seed %d: no member was %s visible=%v", enginesAgreeSeed, kind, visible)
 		}
 	}
-	require.Positive(t, seen["residual voice-only bits on a non-voice row"], "seed %d", enginesAgreeSeed)
+	require.Positive(t, seen["states with a residual"], "seed %d", enginesAgreeSeed)
+}
+
+// agreedVerdicts requires the four engines to agree on every (channel,
+// candidate) pair, checking the keys in sorted order so a failure always names
+// the same first key, and returns the agreed verdicts.
+func (f *enginesAgreeFixture) agreedVerdicts(t *testing.T, iteration int, phase string, s enginesAgreeState) map[string]bool {
+	t.Helper()
+	all := f.verdicts(t)
+	agreed := make(map[string]bool, len(all))
+	for _, key := range sortedVerdictKeys(all) {
+		v := all[key]
+		if v[0] != v[1] || v[0] != v[2] || v[0] != v[3] {
+			t.Fatalf("seed %d iteration %d (%s state): engines disagree on %s: "+
+				"SQL audience=%v, Go resolver=%v, Go batched=%v, SQL channel list=%v\nstate:\n%s",
+				enginesAgreeSeed, iteration, phase, key, v[0], v[1], v[2], v[3], f.dump(s))
+		}
+		agreed[key] = v[0]
+	}
+	return agreed
+}
+
+// withoutResidual returns s with the voice-only bits cleared from every text
+// and bulletin row, and how many rows carried any.
+func (f *enginesAgreeFixture) withoutResidual(s enginesAgreeState) (enginesAgreeState, int) {
+	masked := enginesAgreeState{rolePerms: s.rolePerms, memberRoles: s.memberRoles,
+		rows: make([]enginesAgreeRow, len(s.rows))}
+	n := 0
+	for i, r := range s.rows {
+		if f.label[r.channelID] != "voice" && (r.allow|r.deny)&enginesAgreeVoiceOnlyBits != 0 {
+			n++
+			r.allow &^= enginesAgreeVoiceOnlyBits
+			r.deny &^= enginesAgreeVoiceOnlyBits
+		}
+		masked.rows[i] = r
+	}
+	return masked, n
+}
+
+func sortedVerdictKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
