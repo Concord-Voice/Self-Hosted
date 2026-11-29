@@ -2652,8 +2652,8 @@ func (h *Handler) upsertChannelOverrideTx(
 	// gate verdicts, before any write, against the type that
 	// lockChannelOverrideAuthority read under its FOR UPDATE lock on the
 	// channel row. This transaction holds that row lock until commit, so the
-	// type cannot change between this check and the write. A type change also
-	// takes the server visibility lock first.
+	// type cannot change between this check and the write. The channel update
+	// also refuses every type change (#452, 2026-11-29).
 	if invalid := invalidOverrideBits(req.request.Allow, req.request.Deny, acceptedChannelOverrideBits(channelType)); invalid != 0 {
 		return errOverrideBitsInvalidForChannelType{invalid: invalid}
 	}

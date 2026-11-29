@@ -54,7 +54,6 @@ const (
 	StripCauseOverrideUpsert         AdministratorStripCause = "override_upsert"
 	StripCauseOverrideDelete         AdministratorStripCause = "override_delete"
 	StripCauseCategoryOverrideDelete AdministratorStripCause = "category_override_delete"
-	StripCauseTypeChange             AdministratorStripCause = "type_change"
 	StripCausePermissionSyncEnable   AdministratorStripCause = "permission_sync_enable"
 	StripCauseCategoryOverrideUpsert AdministratorStripCause = "category_override_upsert"
 	StripCauseSyncedChannelMove      AdministratorStripCause = "synced_channel_move"
@@ -91,19 +90,15 @@ type administratorOverrideStrip struct {
 }
 
 // AdministratorOverrideStrips is what a writer in another package changed: the
-// rows a type-change rewrite wrote, and the bit-62 rows it rewrote or a
-// delete-all writer is about to delete, for the
+// bit-62 rows a delete-all writer is about to delete, for the
 // channel_override_administrator_revoked audit rows written after a confirmed
 // commit (LogAdministratorOverrideStrips).
 type AdministratorOverrideStrips struct {
-	// Changed is the number of override rows a type-change rewrite wrote. A
-	// delete collection adds none.
-	Changed       int64
 	administrator []administratorOverrideStrip
 }
 
-// AdministratorRows is the number of bit-62 rows the writer rewrote or
-// collected for deletion.
+// AdministratorRows is the number of bit-62 rows the writer collected for
+// deletion.
 func (s AdministratorOverrideStrips) AdministratorRows() int {
 	return len(s.administrator)
 }
@@ -111,7 +106,6 @@ func (s AdministratorOverrideStrips) AdministratorRows() int {
 // Append adds other's rows to s, for a writer whose transaction strips or
 // deletes in more than one step.
 func (s *AdministratorOverrideStrips) Append(other AdministratorOverrideStrips) {
-	s.Changed += other.Changed
 	s.administrator = append(s.administrator, other.administrator...)
 }
 
@@ -365,9 +359,9 @@ func (h *Handler) logAdministratorStrips(
 
 // LogAdministratorOverrideStrips writes one
 // channel_override_administrator_revoked row, with the acting user and cause,
-// for each bit-62 row a committed writer in another package rewrote or
-// deleted: the type change (D-P20, D-P24), a synced channel move, a reorder
-// that moves a synced channel, and a channel group delete (#452 §7.1). The
+// for each bit-62 row a committed writer in another package deleted: a synced
+// channel move, a reorder that moves a synced channel, and a channel group
+// delete (#452 §7.1). The
 // change has already committed, so a failure is logged, not returned. The
 // caller does not call it after an ambiguous commit; it calls
 // LogUnconfirmedAdministratorOverrideStrips instead.

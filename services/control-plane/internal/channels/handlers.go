@@ -123,6 +123,10 @@ var (
 	errChannelAuthorityUnavailable           = errors.New("channel authority coordinator unavailable")
 	errChannelAuthoritySetChanged            = errors.New("channel authority set changed")
 	errChannelDeletedDuringAuthorityRotation = errors.New("channel deleted during authority rotation")
+	// errChannelTypeChangeRefused is the update's refusal of any type change
+	// (#452, decision of 2026-11-29): a channel keeps the type it was created
+	// with, and a different type is deleted and recreated instead.
+	errChannelTypeChangeRefused = errors.New("channel type cannot be changed")
 )
 
 // Handler handles channel-related requests
@@ -1233,6 +1237,10 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	}
 
 	channel, err := h.executeChannelUpdate(c.Request.Context(), serverID, userID, middleware.TokenCredentialEpoch(c), channelID, req)
+	if errors.Is(err, errChannelTypeChangeRefused) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Channel type cannot be changed"})
+		return
+	}
 	if errors.Is(err, errChannelDeletedDuringAuthorityRotation) {
 		c.JSON(http.StatusGone, gin.H{"error": "Channel was deleted during authority reconciliation"})
 		return
@@ -1381,7 +1389,12 @@ func resolveGroupIDParam(groupID *string) interface{} {
 type channelAuthorityState struct {
 	GroupID         *string
 	SyncPermissions bool
-	IsVoice         bool
+	Type            string
+}
+
+// isVoice reports whether the stored channel type is voice.
+func (s channelAuthorityState) isVoice() bool {
+	return s.Type == "voice"
 }
 
 func sameOptionalGroupID(left, right *string) bool {
@@ -1391,9 +1404,9 @@ func sameOptionalGroupID(left, right *string) bool {
 func (h *Handler) channelAuthorityState(ctx context.Context, channelID string) (channelAuthorityState, error) {
 	var state channelAuthorityState
 	err := h.db.QueryRowContext(ctx, `
-		SELECT group_id, sync_permissions, type = 'voice'
+		SELECT group_id, sync_permissions, type
 		FROM channels WHERE id = $1`, channelID,
-	).Scan(&state.GroupID, &state.SyncPermissions, &state.IsVoice)
+	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type)
 	if err != nil {
 		return state, fmt.Errorf("read channel authority state: %w", err)
 	}
@@ -1405,23 +1418,16 @@ func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, to
 	if err != nil {
 		return models.Channel{}, err
 	}
-	if req.GroupID != nil || state.IsVoice != (req.Type == "voice") {
+	// Any type change is refused, text<->bulletin included. Each write
+	// transaction re-checks the type against its locked row, so a request
+	// that raced past this read still gets the refusal and writes nothing.
+	if state.Type != req.Type {
+		return models.Channel{}, errChannelTypeChangeRefused
+	}
+	if req.GroupID != nil {
 		return h.moveSyncedChannel(ctx, serverID, userID, tokenEpoch, channelID, req, state)
 	}
-
-	channel, err := h.executeOrdinaryChannelUpdate(ctx, serverID, userID, tokenEpoch, channelID, req)
-	if !errors.Is(err, errChannelAuthoritySetChanged) {
-		return channel, err
-	}
-
-	// The type changed after the preflight, so the ordinary transaction rolled
-	// back before writing. Re-enter through the authority path, which captures
-	// and reconciles the live voice-to-text (or text-to-voice) transition.
-	state, err = h.channelAuthorityState(ctx, channelID)
-	if err != nil {
-		return models.Channel{}, err
-	}
-	return h.moveSyncedChannel(ctx, serverID, userID, tokenEpoch, channelID, req, state)
+	return h.executeOrdinaryChannelUpdate(ctx, serverID, userID, tokenEpoch, channelID, req)
 }
 
 func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, error) {
@@ -1452,14 +1458,14 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 	if !actorPerms.Has(rbac.PermManageChannels) {
 		return channel, errManageChannelsDenied
 	}
-	var lockedVoice bool
+	var lockedType string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT type = 'voice' FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&lockedVoice); err != nil {
+		`SELECT type FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
+	).Scan(&lockedType); err != nil {
 		return channel, fmt.Errorf("lock channel update authority state: %w", err)
 	}
-	if lockedVoice != (req.Type == "voice") {
-		return channel, errChannelAuthoritySetChanged
+	if lockedType != req.Type {
+		return channel, errChannelTypeChangeRefused
 	}
 
 	err = tx.QueryRowContext(ctx,
@@ -1551,12 +1557,11 @@ func newSyncedChannelMoveTarget(preflight channelAuthorityState, channelID strin
 	if req.GroupID != nil {
 		target.groupID = req.GroupID
 	}
-	changed := (preflight.SyncPermissions && !sameOptionalGroupID(preflight.GroupID, target.groupID)) || preflight.IsVoice != (req.Type == "voice")
-	if !changed {
+	if !preflight.SyncPermissions || sameOptionalGroupID(preflight.GroupID, target.groupID) {
 		return target
 	}
 	target.affectedIDs = []string{channelID}
-	if preflight.IsVoice {
+	if preflight.isVoice() {
 		target.voiceIDs = []string{channelID}
 	}
 	return target
@@ -1569,8 +1574,7 @@ type syncedChannelMoveOutput struct {
 	channel         models.Channel
 	rotations       []keyrotation.Rotation
 	deniedByChannel map[string][]string
-	// strips is the type-change rewrite's bit-62 rows (cause type_change) or,
-	// on a sync move, the bit-62 rows the move deleted (cause
+	// strips is the bit-62 rows a sync move deleted (cause
 	// synced_channel_move). They are audited with the acting user after a
 	// confirmed commit only.
 	strips     rbac.AdministratorOverrideStrips
@@ -1600,25 +1604,10 @@ func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request synce
 }
 
 type syncedChannelMoveState struct {
-	syncMove    bool
-	typeChanged bool
-	// recopy deletes the channel's rows and copies its new category, masked
-	// to its type: on a synced move (syncMove) only. An in-place type change
-	// on a synced channel is not re-copied (D-P24): the override PUT leaves
-	// sync on, so such a channel can hold local rows, and a delete-and-copy
-	// erased them, which main never did (Phase 4 red-team E1).
-	recopy bool
-	// rewrite rewrites the channel's rows for the new type (#452 D-M11,
-	// D-M12, D-P20, D-P24) on every in-place type change across the voice
-	// boundary, in either direction: rewrite = typeChanged && !syncMove. With
-	// syncedCategoryID set, each row is merged with its category row; with it
-	// nil, each row takes the D-P20 translation. Bit 62 is cleared on every
-	// row together.
-	rewrite bool
-	// syncedCategoryID is group_id when sync_permissions is true, and nil
-	// otherwise: an unsynced channel, one whose sync was disabled, and a
-	// synced one whose category was deleted (group_id NULL).
-	syncedCategoryID *string
+	// syncMove is a synced channel moving to another category, or out of
+	// every category: its rows are deleted and its new category is copied,
+	// masked to its type.
+	syncMove bool
 	// deleted is the bit-62 rows a sync move's DELETE removed, collected just
 	// before it (Phase 4 M4).
 	deleted    rbac.AdministratorOverrideStrips
@@ -1633,30 +1622,14 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, &out.channel); err != nil {
 		return err
 	}
-	if !state.syncMove && !state.typeChanged {
+	if !state.syncMove {
 		return nil
 	}
-	out.stripCause = rbac.StripCauseTypeChange
-	if state.recopy {
-		out.stripCause = rbac.StripCauseSyncedChannelMove
-		out.strips = state.deleted
-	}
-	if state.rewrite {
-		// After the type UPDATE and before the revocation below, so any key
-		// revocation is recorded in this transaction (I3). The rewrite keeps
-		// the channel's override-derived audience (D-P20, D-P24); a member can
-		// still lose VIEW when their base role lacks the new view bit, when
-		// their only showing row was an inert allow of it, or when an
-		// unedited copy follows its category, and the capture records that
-		// loss.
-		if out.strips, err = rbac.RewriteChannelOverridesToTypeTx(ctx, tx, request.channelID, request.update.Type, state.syncedCategoryID); err != nil {
-			return err
-		}
-	}
-	// After the type UPDATE, so the copy masks to the new type. A synced move
-	// out of every category (group_id now NULL) deleted the rows and copies
-	// nothing.
-	if state.recopy && out.channel.GroupID != nil {
+	out.stripCause = rbac.StripCauseSyncedChannelMove
+	out.strips = state.deleted
+	// A synced move out of every category (group_id now NULL) deleted the
+	// rows and copies nothing.
+	if out.channel.GroupID != nil {
 		if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *out.channel.GroupID, []string{request.channelID}); err != nil {
 			return err
 		}
@@ -1681,22 +1654,21 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 	if err != nil {
 		return syncedChannelMoveState{}, err
 	}
-	if locked.SyncPermissions != request.preflight.SyncPermissions || locked.IsVoice != request.preflight.IsVoice || !sameOptionalGroupID(locked.GroupID, request.preflight.GroupID) {
+	// The type is re-checked against the locked row, so a type change can
+	// never race past the preflight refusal in executeChannelUpdate.
+	if locked.Type != request.update.Type {
+		return syncedChannelMoveState{}, errChannelTypeChangeRefused
+	}
+	if locked.SyncPermissions != request.preflight.SyncPermissions || !sameOptionalGroupID(locked.GroupID, request.preflight.GroupID) {
 		return syncedChannelMoveState{}, errChannelAuthoritySetChanged
 	}
 	if err := h.requireManageChannelsTx(ctx, tx, request.serverID, request.userID, "resolve current channel move actor permissions"); err != nil {
 		return syncedChannelMoveState{}, err
 	}
 	state := syncedChannelMoveState{
-		syncMove:    locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
-		typeChanged: locked.IsVoice != (request.update.Type == "voice"),
+		syncMove: locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
 	}
-	state.recopy = state.syncMove
-	state.rewrite = state.typeChanged && !state.syncMove
-	if locked.SyncPermissions {
-		state.syncedCategoryID = locked.GroupID
-	}
-	if !state.syncMove && !state.typeChanged {
+	if !state.syncMove {
 		return state, nil
 	}
 	protected, err := rbac.HasTemporaryMoveGrantForChannelsTx(ctx, tx, []string{request.channelID})
@@ -1710,18 +1682,16 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 	if err != nil {
 		return syncedChannelMoveState{}, err
 	}
-	if state.recopy {
-		// A sync move only. Every row goes together, so no bit-62 pair is
-		// split (I7); the category copy in moveSyncedChannelTx rewrites them
-		// for the channel's type, and the capture above records any VIEW the
-		// change removes (I3). The bit-62 rows are collected first, after the
-		// protected-row check above, for the post-commit audit (Phase 4 M4).
-		if state.deleted, err = rbac.CollectAdministratorOverrideRowsForDeleteTx(ctx, tx, []string{request.channelID}); err != nil {
-			return syncedChannelMoveState{}, err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM channel_permission_overrides WHERE channel_id = $1`, request.channelID); err != nil {
-			return syncedChannelMoveState{}, fmt.Errorf("clear old synchronized channel overrides: %w", err)
-		}
+	// Every row goes together, so no bit-62 pair is split (I7); the category
+	// copy in moveSyncedChannelTx rewrites them for the channel's type, and
+	// the capture above records any VIEW the move removes (I3). The bit-62
+	// rows are collected first, after the protected-row check above, for the
+	// post-commit audit (Phase 4 M4).
+	if state.deleted, err = rbac.CollectAdministratorOverrideRowsForDeleteTx(ctx, tx, []string{request.channelID}); err != nil {
+		return syncedChannelMoveState{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM channel_permission_overrides WHERE channel_id = $1`, request.channelID); err != nil {
+		return syncedChannelMoveState{}, fmt.Errorf("clear old synchronized channel overrides: %w", err)
 	}
 	return state, nil
 }
@@ -1741,9 +1711,9 @@ func moveChannelGroupIDs(current, target *string) []string {
 func lockChannelAuthorityStateTx(ctx context.Context, tx *sql.Tx, serverID, channelID string) (channelAuthorityState, error) {
 	var state channelAuthorityState
 	err := tx.QueryRowContext(ctx, `
-		SELECT group_id, sync_permissions, type = 'voice'
+		SELECT group_id, sync_permissions, type
 		FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&state.GroupID, &state.SyncPermissions, &state.IsVoice)
+	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type)
 	if err != nil {
 		return state, fmt.Errorf("lock channel authority state: %w", err)
 	}
