@@ -3,12 +3,15 @@ package channels_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"sort"
 	"testing"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -402,4 +405,233 @@ func TestTypeChange_SkipsBit62AndMoveGrantRows(t *testing.T) {
 		ordinary := readTypeChangeOverride(t, ts, ordinaryRow)
 		assert.Equal(t, [2]int64{send, 0}, [2]int64{ordinary.allow, ordinary.deny})
 	})
+}
+
+// --- Synced in-place type change (fix round 4) ---
+//
+// A synced channel follows its category for its current type: its rows are
+// always category & C_type. On a type change that stays in the category, a
+// strip of the old masked copy can never produce the category's bits for the
+// new type, so the channel must be re-copied. These tests seed the category
+// and materialize the child through the production copy, so the fixture holds
+// only rows that copy can produce.
+
+type syncedCategoryRow struct {
+	targetType, targetID string
+	allow, deny          int64
+}
+
+// newSyncedChild creates a category holding rows, a synced child of childType
+// in it, and the child's rows through rbac.ReplaceCategoryOverridesForChannelsTx.
+func newSyncedChild(t *testing.T, childType string, rows func(ts *testhelpers.TestServer, serverID string) []syncedCategoryRow) (ts *testhelpers.TestServer, owner testhelpers.TestUser, serverID, groupID, channelID string) {
+	t.Helper()
+	ts, owner, serverID, channelID = setupWithChannel(t)
+	groupID = uuid.NewString()
+	_, err := ts.DB.Exec(`INSERT INTO channel_groups (id, server_id, name, position) VALUES ($1, $2, 'synced-category', 0)`, groupID, serverID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`UPDATE channels SET type = $1, group_id = $2, sync_permissions = TRUE WHERE id = $3`, childType, groupID, channelID)
+	require.NoError(t, err)
+	for _, r := range rows(ts, serverID) {
+		_, err = ts.DB.Exec(`
+			INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny)
+			VALUES (gen_random_uuid(), $1, $2, $3, $4, $5)`, groupID, r.targetType, r.targetID, r.allow, r.deny)
+		require.NoError(t, err)
+	}
+	tx, err := ts.DB.Begin()
+	require.NoError(t, err)
+	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, groupID, []string{channelID}))
+	require.NoError(t, tx.Commit())
+	return ts, owner, serverID, groupID, channelID
+}
+
+func syncedChannelRow(t *testing.T, ts *testhelpers.TestServer, channelID, targetType, targetID string) (allow, deny int64) {
+	t.Helper()
+	require.NoError(t, ts.DB.QueryRow(`
+		SELECT allow, deny FROM channel_permission_overrides
+		WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`, channelID, targetType, targetID,
+	).Scan(&allow, &deny))
+	return allow, deny
+}
+
+// overrideRowSet renders rows of (target_type, target_id, allow, deny) as
+// sorted lines, so two row sets compare with assert.Equal.
+func overrideRowSet(t *testing.T, ts *testhelpers.TestServer, query string, args ...any) []string {
+	t.Helper()
+	rows, err := ts.DB.Query(query, args...)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rows.Close()) }()
+	out := []string{}
+	for rows.Next() {
+		var targetType, targetID string
+		var allow, deny int64
+		require.NoError(t, rows.Scan(&targetType, &targetID, &allow, &deny))
+		out = append(out, fmt.Sprintf("%s:%s allow=%#x deny=%#x", targetType, targetID, allow, deny))
+	}
+	require.NoError(t, rows.Err())
+	sort.Strings(out)
+	return out
+}
+
+// assertFollowsCategory requires the channel's rows to equal the category's
+// rows masked to mask, the set of the channel's current type.
+func assertFollowsCategory(t *testing.T, ts *testhelpers.TestServer, channelID, groupID string, mask int64) {
+	t.Helper()
+	want := overrideRowSet(t, ts, `
+		SELECT target_type, target_id::text, allow & $2::bigint, deny & $2::bigint
+		FROM category_permission_overrides WHERE category_id = $1`, groupID, mask)
+	got := overrideRowSet(t, ts, `
+		SELECT target_type, target_id::text, allow, deny
+		FROM channel_permission_overrides WHERE channel_id = $1`, channelID)
+	assert.Equal(t, want, got, "a synced channel's rows must equal its category's rows masked to its type")
+}
+
+func requireStillSynced(t *testing.T, ts *testhelpers.TestServer, channelID, newType, groupID string) {
+	t.Helper()
+	require.Equal(t, 1, rowCount(t, ts,
+		`SELECT COUNT(*) FROM channels WHERE id = $1 AND type = $2 AND group_id = $3 AND sync_permissions`,
+		channelID, newType, groupID), "the channel stays synced in its category")
+}
+
+func uncachedResolver(ts *testhelpers.TestServer) *rbac.Resolver {
+	return rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.NewWithWriter(io.Discard))
+}
+
+// A private category denies View Voice (9) and View Text (10) to @everyone. Its
+// synced voice child holds only the bit-9 deny, because bit 10 is outside
+// C_voice. Changed to text in place, the child must carry the category's
+// bit-10 deny and stay hidden from a plain member. A strip alone left deny 0
+// and made the channel visible to every member.
+func TestSyncedTypeChange_VoiceToTextInPlaceFollowsPrivateCategory(t *testing.T) {
+	private := int64(rbac.PermViewTextChannels | rbac.PermViewVoiceChannels)
+	var everyone string
+	ts, owner, serverID, groupID, channelID := newSyncedChild(t, "voice", func(ts *testhelpers.TestServer, serverID string) []syncedCategoryRow {
+		everyone = everyoneRoleID(t, ts, serverID)
+		return []syncedCategoryRow{{"role", everyone, 0, private}}
+	})
+	member := ts.CreateTestUser(t, "synced-private-member")
+	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
+	resolver := uncachedResolver(ts)
+	ctx := context.Background()
+
+	serverPerms, err := resolver.ResolveEffectivePermissionsUncached(ctx, serverID, member.ID, "")
+	require.NoError(t, err)
+	require.True(t, serverPerms.Has(rbac.PermViewTextChannels), "precondition: the member holds bit 10 at server scope")
+	_, deny := syncedChannelRow(t, ts, channelID, "role", everyone)
+	require.Equal(t, int64(rbac.PermViewVoiceChannels), deny, "precondition: the voice child holds only bit 9 of the category deny")
+	visible, err := resolver.GetVisibleChannelIDs(ctx, serverID, member.ID)
+	require.NoError(t, err)
+	require.NotContains(t, visible, channelID, "precondition: the private voice child is hidden")
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, channelID, "synced-private-now-text", "text"))
+	requireStillSynced(t, ts, channelID, "text", groupID)
+
+	_, deny = syncedChannelRow(t, ts, channelID, "role", everyone)
+	assert.NotZero(t, deny&typeChangeTextOnly, "the text child's @everyone row must deny bit 10, as its category does")
+	assertFollowsCategory(t, ts, channelID, groupID, typeChangeCText)
+	perms, err := resolver.ResolveEffectivePermissionsUncached(ctx, serverID, member.ID, channelID)
+	require.NoError(t, err)
+	assert.False(t, perms.Has(rbac.PermViewTextChannels), "a plain member must not hold View Text Channels on the private text child")
+	visible, err = resolver.GetVisibleChannelIDs(ctx, serverID, member.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, visible, channelID, "the private category's text child must stay hidden from a plain member")
+}
+
+// The same private category, the other direction. Its synced text child holds
+// only the bit-10 deny, because bit 9 is outside C_text. Changed to voice in
+// place, it must carry the category's bit-9 deny and stay hidden.
+func TestSyncedTypeChange_TextToVoiceInPlaceFollowsPrivateCategory(t *testing.T) {
+	private := int64(rbac.PermViewTextChannels | rbac.PermViewVoiceChannels)
+	var everyone string
+	ts, owner, serverID, groupID, channelID := newSyncedChild(t, "text", func(ts *testhelpers.TestServer, serverID string) []syncedCategoryRow {
+		everyone = everyoneRoleID(t, ts, serverID)
+		return []syncedCategoryRow{{"role", everyone, 0, private}}
+	})
+	member := ts.CreateTestUser(t, "synced-private-voice-member")
+	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
+	_, deny := syncedChannelRow(t, ts, channelID, "role", everyone)
+	require.Equal(t, typeChangeTextOnly, deny, "precondition: the text child holds only bit 10 of the category deny")
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, channelID, "synced-private-now-voice", "voice"))
+	requireStillSynced(t, ts, channelID, "voice", groupID)
+
+	_, deny = syncedChannelRow(t, ts, channelID, "role", everyone)
+	assert.Equal(t, int64(rbac.PermViewVoiceChannels), deny, "the voice child's @everyone row must deny bit 9, as its category does")
+	assertFollowsCategory(t, ts, channelID, groupID, typeChangeCVoice)
+	visible, err := uncachedResolver(ts).GetVisibleChannelIDs(context.Background(), serverID, member.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, visible, channelID, "the private category's voice child must stay hidden from a plain member")
+}
+
+// A category allows Mute Members (18) and Move Members (20) to a role. Its
+// synced text child holds neither, because both are outside C_text. Changed to
+// voice in place, the child must allow both, as its category does.
+func TestSyncedTypeChange_TextToVoiceInPlaceRestoresCategoryVoiceAllows(t *testing.T) {
+	voiceAllow := int64(rbac.PermMuteMembers | rbac.PermMoveMembers)
+	send := int64(rbac.PermSendMessages)
+	var roleID string
+	ts, owner, serverID, groupID, channelID := newSyncedChild(t, "text", func(ts *testhelpers.TestServer, serverID string) []syncedCategoryRow {
+		roleID = ts.CreateTestRole(t, serverID, "synced-mods", 1, int64(rbac.BasePermissions))
+		return []syncedCategoryRow{{"role", roleID, voiceAllow | send, 0}}
+	})
+	member := ts.CreateTestUser(t, "synced-mod")
+	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
+	ts.AssignRoleToUser(t, serverID, member.ID, roleID)
+	allow, _ := syncedChannelRow(t, ts, channelID, "role", roleID)
+	require.Equal(t, send, allow, "precondition: the text child holds no voice-only allow")
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, channelID, "synced-mods-now-voice", "voice"))
+	requireStillSynced(t, ts, channelID, "voice", groupID)
+
+	allow, _ = syncedChannelRow(t, ts, channelID, "role", roleID)
+	assert.Equal(t, voiceAllow, allow&voiceAllow, "the voice child's role row must allow bits 18 and 20, as its category does")
+	assertFollowsCategory(t, ts, channelID, groupID, typeChangeCVoice)
+	perms, err := uncachedResolver(ts).ResolveEffectivePermissionsUncached(context.Background(), serverID, member.ID, channelID)
+	require.NoError(t, err)
+	assert.True(t, perms.Has(rbac.PermMuteMembers), "the role's members must hold Mute Members on the voice child")
+	assert.True(t, perms.Has(rbac.PermMoveMembers), "the role's members must hold Move Members on the voice child")
+}
+
+// A synced voice child of a category that allows bit 18 goes voice, text,
+// voice in place. Bit 18 leaves with the text type and must come back with the
+// voice type, because the category still allows it.
+func TestSyncedTypeChange_VoiceTextVoiceRoundTripRestoresCategoryAllow(t *testing.T) {
+	mute := int64(rbac.PermMuteMembers)
+	send := int64(rbac.PermSendMessages)
+	var roleID string
+	ts, owner, _, groupID, channelID := newSyncedChild(t, "voice", func(ts *testhelpers.TestServer, serverID string) []syncedCategoryRow {
+		roleID = ts.CreateTestRole(t, serverID, "synced-round-trip", 1, int64(rbac.BasePermissions))
+		return []syncedCategoryRow{{"role", roleID, mute | send, 0}}
+	})
+	allow, _ := syncedChannelRow(t, ts, channelID, "role", roleID)
+	require.Equal(t, mute|send, allow, "precondition: the voice child allows bit 18")
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, channelID, "synced-round-trip-text", "text"))
+	allow, _ = syncedChannelRow(t, ts, channelID, "role", roleID)
+	assert.Zero(t, allow&mute, "bit 18 is outside C_text and leaves the text channel")
+	assertFollowsCategory(t, ts, channelID, groupID, typeChangeCText)
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, channelID, "synced-round-trip-voice", "voice"))
+	requireStillSynced(t, ts, channelID, "voice", groupID)
+	allow, _ = syncedChannelRow(t, ts, channelID, "role", roleID)
+	assert.Equal(t, mute, allow&mute, "bit 18 must be allowed again once the channel is voice, as its category allows it")
+	assertFollowsCategory(t, ts, channelID, groupID, typeChangeCVoice)
+}
+
+// Guard: a synced channel with no category (its category was deleted, ON
+// DELETE SET NULL) has nothing to copy from. A type change must keep its rows
+// and strip them to the new type, never delete them without a re-copy.
+func TestSyncedTypeChange_NullGroupKeepsStrip(t *testing.T) {
+	ts, owner, serverID, channelID := setupWithChannel(t)
+	_, err := ts.DB.Exec(`UPDATE channels SET type = 'voice', group_id = NULL, sync_permissions = TRUE WHERE id = $1`, channelID)
+	require.NoError(t, err)
+	everyone := everyoneRoleID(t, ts, serverID)
+	join := int64(rbac.PermJoinVoice)
+	send := int64(rbac.PermSendMessages)
+	rowID := insertTypeChangeOverride(t, ts, channelID, "role", everyone, join|send, 0)
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, channelID, "synced-no-category-text", "text"))
+
+	assert.Equal(t, 1, rowCount(t, ts, `SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1`, channelID),
+		"the row is kept")
+	assert.Equal(t, send, readTypeChangeOverride(t, ts, rowID).allow, "the row is stripped to C_text")
 }
