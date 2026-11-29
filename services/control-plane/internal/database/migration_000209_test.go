@@ -561,6 +561,10 @@ func TestMigrationStrip_ViewTextBitOnVoiceChannelOnly_DownRestoresDenyNotAllow(t
 	// The restore uses the voice keep-mask for allow (which contains bit 10, so it
 	// is not re-added) and the text keep-mask for deny (which excludes it).
 	requireBits(t, m209ReadHist, seed, a, d, "down restores the stripped bit-10 deny, never the allow")
+	a, d = f.channelBits(t, textRow)
+	requireBits(t, seed, seed, a, d, "down leaves the text row, which lost nothing, exactly as it was")
+	a, d = f.categoryBits(t, catRow)
+	requireBits(t, seed, seed, a, d, "down leaves the category row, which lost nothing, exactly as it was")
 }
 
 var m209Number = regexp.MustCompile(`\d+`)
