@@ -1,8 +1,8 @@
-# Channel-key VIEW enforcement: invite-join key requests — Design (Concord-Voice/Security#67)
+# Channel-key VIEW enforcement: invite-join key requests — Design
 
 - **Status:** short design (a small change). Approach A was chosen on 2026-11-28. This revision folds in the architect review of 2026-11-28 (verdict REVISE, no blockers).
-- **Base:** `origin/main` @ `65799616`, branch `feature/security-67-invite-key-requests`.
-- **Stacking:** this work does not overlap SH#452 or Security#71 (both sibling sessions confirmed on 2026-11-28). It merges after their PRs and rebases as each one lands. It calls `rbac.LockServerVisibilityCapture` and does not edit it. If it ever needs a migration, it takes the next free number after Security#71's.
+- **Base:** `origin/main` @ `65799616`.
+- **Stacking:** this work does not overlap SH#452 or the follow-on SBAC delegation work (both confirmed on 2026-11-28). It merges after their PRs and rebases as each one lands. It calls `rbac.LockServerVisibilityCapture` and does not edit it. If it ever needs a migration, it takes the next free number after the delegation work's.
 - **Paths:** paths under `internal/` are relative to `services/control-plane/`.
 
 ## Intent
@@ -40,7 +40,7 @@ Channel-key access must match effective channel VIEW. A member who cannot view a
 
 - A new copy of the permission bit math. Visibility comes from the resolver.
 - A per-channel database statement in the handler (N+1), or a create-then-delete cleanup.
-- Any edit to code that SH#452 or Security#71 changes: `internal/rbac/authority_tx.go`, `override_*`, `role_gates.go`, `types.go`, the override handlers, or `internal/voice`.
+- Any edit to code that SH#452 or the follow-on SBAC delegation work changes: `internal/rbac/authority_tx.go`, `override_*`, `role_gates.go`, `types.go`, the override handlers, or `internal/voice`.
 
 ## Approaches
 
@@ -73,7 +73,7 @@ Move the auto-enroll insert (`internal/channels/handlers.go:3714`) into the same
 
 | # | Decision | Evidence |
 |---|---|---|
-| R1 | Work and timing still differ between a hidden channel and an unknown ID on the `channelKeyAccess` paths (1, 2, 4, 5). An unknown ID costs one lookup; a hidden channel adds one resolver call. This is the same residual that Security#68 recorded as R1 for the same shape (`docs/superpowers/specs/2026-11-27-hidden-channel-oracles-design.md:128`), and it is not changed here. | `channelKeyAccess` (`internal/channels/handlers.go`); backend.md #1240 |
+| R1 | Work and timing still differ between a hidden channel and an unknown ID on the `channelKeyAccess` paths (1, 2, 4, 5). An unknown ID costs one lookup; a hidden channel adds one resolver call. This is the same residual that the hidden-channel oracle design recorded as R1 for the same shape (`docs/superpowers/specs/2026-11-27-hidden-channel-oracles-design.md:128`), and it is not changed here. | `channelKeyAccess` (`internal/channels/handlers.go`); backend.md, the equal-work refusal rule |
 | R2 | A viewer of channel C who sees no `key_needed` for C at a join can infer that the joiner cannot view C. This is not new information: channel presence already filters to C's viewers (`internal/presence/policy.go:414`). | presence visibility filter |
 
 ## Tests

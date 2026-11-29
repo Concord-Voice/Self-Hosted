@@ -1,4 +1,4 @@
-# Channel-key VIEW enforcement: invite-join key requests — Implementation Plan (Concord-Voice/Security#67)
+# Channel-key VIEW enforcement: invite-join key requests — Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -14,12 +14,12 @@
 
 - Paths under `internal/` are relative to `services/control-plane/`. Run Go commands from `services/control-plane`.
 - Tests use real Postgres and Redis with `-race` (`.claude/rules/domains/tests.md`): `DATABASE_URL=… REDIS_URL=… go test -race ./internal/<pkg>/ -run '<Name>' -count=1`.
-- Do not edit `internal/rbac/authority_tx.go`, `override_*`, `role_gates.go`, `types.go`, the override handlers in `internal/rbac/handlers.go`, or `internal/voice`. SH#452 and Security#71 own those files. Calling `rbac.LockServerVisibilityCapture` and `FilterVisibleUserIDsForChannelTx` is fine.
+- Do not edit `internal/rbac/authority_tx.go`, `override_*`, `role_gates.go`, `types.go`, the override handlers in `internal/rbac/handlers.go`, or `internal/voice`. SH#452 and the follow-on SBAC delegation work own those files. Calling `rbac.LockServerVisibilityCapture` and `FilterVisibleUserIDsForChannelTx` is fine.
 - `LockServerVisibilityCapture` must be the transaction's first statement.
 - Post-commit invite work uses `context.WithoutCancel(parent)` plus `context.WithTimeout(…, 5*time.Second)`.
 - `key_needed` payload: `{"server_id", "user_id", "channel_ids": [<one id>]}`. The shape is unchanged.
 - No migration.
-- Commits: bare `type:` prefix (no scope). End with the `Co-Authored-By` trailer. Self-Hosted is public: no private-repo issue numbers, links or competitor names in code, comments, commits or docs. `Concord-Voice/Security#67` is fine.
+- Commits: bare `type:` prefix (no scope). End with the `Co-Authored-By` trailer. Self-Hosted is public: no private-repo issue numbers, links or competitor names in code, comments, commits or docs.
 - A test that fails against unchanged `main` behaviour on paths 1, 2, 4-7 or 9 is a NEW FINDING. Stop and report it; do not fix it in this branch.
 
 ## Review Focus
