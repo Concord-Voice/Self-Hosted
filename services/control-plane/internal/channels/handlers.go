@@ -1581,14 +1581,22 @@ func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request synce
 type syncedChannelMoveState struct {
 	syncMove    bool
 	typeChanged bool
-	// stripToType is a type change across the voice boundary, in either
-	// direction, that this request does not re-copy from a category: the
-	// channel's overrides are masked to the new type set (#452 D-M11, D-M12).
-	// Voice to non-voice drops the voice-only bits; non-voice to voice drops
-	// bit 10, which is text-only. That covers an unsynced channel and a synced
-	// one that stays in its category. A synced move to a new category is
-	// re-copied by ReplaceCategoryOverridesForChannelsTx, which masks to the
-	// type itself.
+	// recopy replaces the channel's rows with a fresh, type-masked copy of its
+	// category: on a synced move (syncMove), and on a synced channel in a
+	// category whose type crosses the voice boundary in place (#452 I9). A
+	// synced channel's rows are its category's rows masked to its current type,
+	// so they never hold the category's bits for the other type. Stripping them
+	// on a type change would lose those bits, for example turning a private
+	// category's deny of 9|10 into deny 0 on a voice-to-text change and making
+	// the channel visible. Only the copy gives the rows the category's bits for
+	// the new type. A synced channel whose category was deleted (group_id NULL)
+	// has nothing to copy from, so it is not re-copied.
+	recopy bool
+	// stripToType masks the channel's own rows to the new type set (#452
+	// D-M11, D-M12) on a type change across the voice boundary, in either
+	// direction, that does not re-copy: an unsynced channel, or a synced one
+	// whose category was deleted. Voice to non-voice drops the voice-only bits;
+	// non-voice to voice drops bit 10, which is text-only.
 	stripToType bool
 	candidates  rbac.ChannelKeyCandidates
 }
@@ -1606,13 +1614,17 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	}
 	if state.stripToType {
 		// After the type UPDATE and before the revocation below, so any key
-		// revocation is recorded in this transaction (I3). Every bit the strip
-		// drops is inert on the new type, so it removes no VIEW (I9).
+		// revocation is recorded in this transaction (I3). The rows are the
+		// channel's own, and every bit the strip drops is inert on the new
+		// type, so it removes no VIEW (I9).
 		if _, err := rbac.StripChannelOverridesToTypeTx(ctx, tx, request.channelID, request.update.Type); err != nil {
 			return err
 		}
 	}
-	if state.syncMove && channel.GroupID != nil {
+	// After the type UPDATE, so the copy masks to the new type. A synced move
+	// out of every category (group_id now NULL) deleted the rows and copies
+	// nothing.
+	if state.recopy && channel.GroupID != nil {
 		if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *channel.GroupID, []string{request.channelID}); err != nil {
 			return err
 		}
@@ -1647,7 +1659,8 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 		syncMove:    locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
 		typeChanged: locked.IsVoice != (request.update.Type == "voice"),
 	}
-	state.stripToType = state.typeChanged && !state.syncMove
+	state.recopy = state.syncMove || (locked.SyncPermissions && state.typeChanged && locked.GroupID != nil)
+	state.stripToType = state.typeChanged && !state.recopy
 	if !state.syncMove && !state.typeChanged {
 		return state, nil
 	}
@@ -1662,7 +1675,10 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 	if err != nil {
 		return syncedChannelMoveState{}, err
 	}
-	if state.syncMove {
+	if state.recopy {
+		// Every row goes together, so no bit-62 pair is split (I7); the
+		// category copy in moveSyncedChannelTx rewrites them for the channel's
+		// type, and the capture above records any VIEW the change removes (I3).
 		if _, err := tx.ExecContext(ctx, `DELETE FROM channel_permission_overrides WHERE channel_id = $1`, request.channelID); err != nil {
 			return syncedChannelMoveState{}, fmt.Errorf("clear old synchronized channel overrides: %w", err)
 		}

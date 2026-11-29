@@ -139,41 +139,39 @@ func TestTypeChangeCatalogLiterals(t *testing.T) {
 	assert.Equal(t, typeChangeAdministrator, int64(rbac.PermAdministrator))
 }
 
-// A synced voice channel that becomes text or bulletin without a category
-// change is not re-copied from its category, so the type change itself must
-// mask its rows to C_text (#452 D-M11, I9). Before fix round 1 the strip ran
-// only for unsynced channels, and this channel kept its voice-only bits.
-// Bulletin uses C_text too, so voice to bulletin strips the same bits.
+// A synced channel that changes type in place follows its category: its rows
+// are re-copied as category & C_new (#452 I9), in both directions and for
+// bulletin, which uses C_text. The category is seeded and the child is built
+// through the production copy, so the fixture holds only rows that copy can
+// produce. The category is private: @everyone is denied View Voice (9) and
+// View Text (10), and the child must carry that deny for its new type. A role
+// is allowed the whole union C, so the child's allow must equal C_new.
 func TestUpdateChannel_SyncedVoiceToTextInPlaceMasksOverridesToTextSet(t *testing.T) {
-	for _, newType := range []string{"text", "bulletin"} {
-		t.Run("voice to "+newType, func(t *testing.T) {
-			ts, owner, serverID, channelID := setupWithChannel(t)
-			groupID := uuid.NewString()
-			_, err := ts.DB.Exec(`INSERT INTO channel_groups (id, server_id, name, position) VALUES ($1, $2, 'synced-category', 0)`, groupID, serverID)
-			require.NoError(t, err)
-			_, err = ts.DB.Exec(`UPDATE channels SET type = 'voice', group_id = $1, sync_permissions = TRUE WHERE id = $2`, groupID, channelID)
-			require.NoError(t, err)
+	private := int64(rbac.PermViewTextChannels | rbac.PermViewVoiceChannels)
+	for _, tc := range []struct{ from, to string }{
+		{"voice", "text"}, {"voice", "bulletin"}, {"text", "voice"}, {"bulletin", "voice"},
+	} {
+		t.Run(tc.from+" to "+tc.to, func(t *testing.T) {
+			var everyone, roleID string
+			ts, owner, _, groupID, channelID := newSyncedChild(t, tc.from, func(ts *testhelpers.TestServer, serverID string) []syncedCategoryRow {
+				everyone = everyoneRoleID(t, ts, serverID)
+				roleID = ts.CreateTestRole(t, serverID, "synced-all-bits", 1, int64(rbac.BasePermissions))
+				return []syncedCategoryRow{{"role", everyone, 0, private}, {"role", roleID, typeChangeC, 0}}
+			})
+			mask := typeChangeCText
+			if tc.to == "voice" {
+				mask = typeChangeCVoice
+			}
 
-			everyone := everyoneRoleID(t, ts, serverID)
-			ts.CreateChannelOverride(t, channelID, "role", everyone,
-				int64(rbac.PermViewTextChannels)|voiceOnlyOverrideBits, int64(rbac.PermScreenShare))
+			require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, channelID, "synced-now-"+tc.to, tc.to))
+			requireStillSynced(t, ts, channelID, tc.to, groupID)
 
-			require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, channelID, "synced-now-"+newType, newType))
-
-			assert.Equal(t, 1, rowCount(t, ts,
-				`SELECT COUNT(*) FROM channels WHERE id = $1 AND type = $2 AND group_id = $3 AND sync_permissions`,
-				channelID, newType, groupID), "the channel stays synced in its category")
-			assert.Equal(t, 1, rowCount(t, ts,
-				`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1`, channelID),
-				"the strip keeps the row")
-			assert.Equal(t, 0, rowCount(t, ts,
-				`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1 AND ((allow | deny) & ~$2::bigint) <> 0`,
-				channelID, typeChangeCText),
-				"no override bit outside C_text may remain on a %s channel", newType)
-			assert.Equal(t, 1, rowCount(t, ts,
-				`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1 AND allow = $2 AND deny = 0`,
-				channelID, int64(rbac.PermViewTextChannels)),
-				"the C_text bits survive and only the voice-only bits go")
+			assertFollowsCategory(t, ts, channelID, groupID, mask)
+			_, deny := syncedChannelRow(t, ts, channelID, "role", everyone)
+			assert.Equal(t, private&mask, deny, "the private category's deny must hold for the new type")
+			assert.NotZero(t, deny, "the channel must stay private")
+			allow, _ := syncedChannelRow(t, ts, channelID, "role", roleID)
+			assert.Equal(t, mask, allow, "the role's allow must be the whole new type set")
 		})
 	}
 }

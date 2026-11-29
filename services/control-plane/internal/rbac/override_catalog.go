@@ -78,12 +78,19 @@ const stripChannelOverridesToTypeQuery = `
 // UPDATE, with the new type: a non-voice channel keeps no voice-only bit, and
 // a voice channel keeps no text-only bit such as bit 10 (D-M12).
 //
-// Every bit it drops is inert on the new type, so it never widens access (I9).
-// On a text or bulletin channel visibility reads only bit 10, which C_text
-// holds, and no voice-only bit is checked against a non-voice channel. On a
-// voice channel visibility reads bit 9, which C_voice holds, and bit 10 is not
-// checked there. The caller holds the channel row and records any key
-// revocation in the same transaction (I3).
+// Call it only for a channel whose rows are its own: an unsynced channel, or a
+// synced one whose category was deleted. A synced channel in a category is
+// re-copied from the category instead (ReplaceCategoryOverridesForChannelsTx).
+// Its rows are a copy masked to the old type and lack the category's bits for
+// the new type, so stripping them could widen access: a private category's
+// deny of 9|10 would become deny 0 on a voice-to-text change (#452 I9).
+//
+// On a channel's own rows every bit it drops is inert on the new type, so it
+// never widens access there. On a text or bulletin channel visibility reads
+// only bit 10, which C_text holds, and no voice-only bit is checked against a
+// non-voice channel. On a voice channel visibility reads bit 9, which C_voice
+// holds, and bit 10 is not checked there. The caller holds the channel row and
+// records any key revocation in the same transaction (I3).
 func StripChannelOverridesToTypeTx(ctx context.Context, tx *sql.Tx, channelID, channelType string) (int64, error) {
 	result, err := tx.ExecContext(ctx, stripChannelOverridesToTypeQuery,
 		channelID, int64(OverridablePermissionsForChannelType(channelType)), int64(PermAdministrator))
