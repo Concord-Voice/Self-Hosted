@@ -37,7 +37,7 @@
   ".codex/agents/frontend-developer.toml": "e99be372bba00a50669610214a881f7b6555925f52dc628330d24c874522c3d3",
   ".codex/agents/frontend-reviewer.toml": "7efcb1a58fb65cf79f2b3be9d7b94cff9312e6f0676ae46adc5b0f921c51bcd2",
   ".codex/agents/migration-reviewer.toml": "88d2692deb1f48544fbafec1f25e50a09256b2ac8ce1059581f97184559bc173",
-  ".codex/agents/researcher.toml": "927e03ac1441713d26fd325fc14e1bbb8f12edf2f420050a5a167b4be6d99a6f",
+  ".codex/agents/researcher.toml": "c288f67cfd7b46fccef5754e62dd904b97e3a46e7df783ec2761de9e1f1294cd",
   ".codex/agents/scope-reviewer.toml": "4f642248d291984d1dea9086026507399e98b737e66e02ecd77a55f922fabc02",
   ".codex/agents/security-reviewer.toml": "97b1d0805b13c3e37c2fb2c90a4f2c41bcb0d35c05ae23eabea5d6345e7c5654",
   ".codex/agents/system-engineer.toml": "5e93deea571ccf2c80065aead84e008017a9c9aff7f4f18e9bb9eaecc2616252",
@@ -45,6 +45,6 @@
   ".codex/agents/ui-designer.toml": "1fbaaedd414d08b3cba3aca1bea885e5c83d86a4187fa3d73ce35b70342e89c0",
   ".codex/agents/ux-designer.toml": "e1758df8ec9f1c23cca2bb3c11c66d1ebe8d852382ab13b83568585db05ede9a",
   ".concord-tooling/bootstrap.py": "9918a6d9da97e46a1e34208f5d8983b7265c5fbd43d82c177059da4b733e4356",
-  ".concord-tooling/sources.json": "3e8fdf0dcd20d45f58c8b37fec0aa6ac57c7a8fb8385f632d32c3a9fbf9cbc77",
+  ".concord-tooling/sources.json": "0d19e39c36d71a03f7f7ef6963371b5f2858aa3599de4c25fbcef7772015aa85",
   ".github/agents/code-reviewer.agent.md": "180b5810bc95e5f7d1360932bba72cd283df16141f56a8d1aaaa12fb9338eeb3"
 }
