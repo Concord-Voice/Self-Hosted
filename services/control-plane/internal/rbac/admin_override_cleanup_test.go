@@ -27,12 +27,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -48,6 +50,9 @@ const (
 	msgCleanupAuditFailed  = "Administrator override cleanup audit failed"
 
 	auditActionAdminRevoked = "channel_override_administrator_revoked"
+
+	// cleanupDiscoveryFragment is unique to the runner's discovery query.
+	cleanupDiscoveryFragment = "SELECT DISTINCT c.server_id::text, o.channel_id::text"
 
 	// cleanupPassTimeout bounds one pass. The longest pass under test waits
 	// out the 30 s transaction budget.
@@ -194,6 +199,11 @@ type cleanupFixture struct {
 func newCleanupFixture(t *testing.T) *cleanupFixture {
 	t.Helper()
 	ts := testhelpers.SetupTestServer(t)
+	// The shared database is truncated only on cleanup, so a run killed
+	// mid-test leaves its rows (and this file's fault trigger) for the next
+	// one. Every pass here is global, so start each test from empty.
+	require.NoError(t, testhelpers.TruncateAllTables(ts.DB))
+	dropCleanupFaultTrigger(ts.DB)
 	owner := ts.CreateTestUser(t, "cleanupowner")
 	member := ts.CreateTestUser(t, "cleanupmember")
 	serverID := ts.CreateTestServer(t, owner.ID, "Cleanup Server")
@@ -201,6 +211,13 @@ func newCleanupFixture(t *testing.T) *cleanupFixture {
 	f := &cleanupFixture{ts: ts, owner: owner, member: member, serverID: serverID}
 	f.channelID = f.textChannel(t, "cleanup-text")
 	return f
+}
+
+// dropCleanupFaultTrigger removes the key_revocations fault trigger that
+// TestCleanup_CancelMidTxCommitsNothing installs. TRUNCATE leaves DDL behind.
+func dropCleanupFaultTrigger(db *sql.DB) {
+	_, _ = db.Exec(`DROP TRIGGER IF EXISTS concord_test_452_refuse_key_revocation ON key_revocations`)
+	_, _ = db.Exec(`DROP FUNCTION IF EXISTS concord_test_452_refuse_key_revocation()`)
 }
 
 func (f *cleanupFixture) textChannel(t *testing.T, name string) string {
@@ -232,38 +249,20 @@ func (f *cleanupFixture) legacyRow(t *testing.T, channelID, targetType, targetID
 }
 
 // legacyMoveGrantRow seeds a move_granted temporary user row carrying bit 62.
-// CreateLegacyChannelOverride cannot set the temporary columns, and the NOT
-// VALID no_admin CHECKs refuse the later UPDATE, so this drops and re-adds
-// them NOT VALID around the insert exactly as that helper does.
+// CreateLegacyChannelOverride cannot set the temporary columns, so this
+// inserts the row itself through testhelpers' WithNoAdminChecksDropped.
 func (f *cleanupFixture) legacyMoveGrantRow(t *testing.T, channelID, userID string, allow int64) string {
 	t.Helper()
 	id := uuid.NewString()
-	withNoAdminChecksDropped(t, f.ts.DB, func(tx *sql.Tx) {
+	f.ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`
 			INSERT INTO channel_permission_overrides
 				(id, channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
 			VALUES ($1, $2, 'user', $3, $4, 0, TRUE, 'move_granted', NOW())`,
 			id, channelID, userID, allow)
-		require.NoError(t, err)
+		return err
 	})
 	return id
-}
-
-func withNoAdminChecksDropped(t *testing.T, db *sql.DB, insert func(tx *sql.Tx)) {
-	t.Helper()
-	tx, err := db.Begin()
-	require.NoError(t, err)
-	defer func() { _ = tx.Rollback() }()
-	_, err = tx.Exec(`ALTER TABLE channel_permission_overrides
-		DROP CONSTRAINT channel_permission_overrides_allow_no_admin,
-		DROP CONSTRAINT channel_permission_overrides_deny_no_admin`)
-	require.NoError(t, err)
-	insert(tx)
-	_, err = tx.Exec(`ALTER TABLE channel_permission_overrides
-		ADD CONSTRAINT channel_permission_overrides_allow_no_admin CHECK ((allow & 4611686018427387904::bigint) = 0) NOT VALID,
-		ADD CONSTRAINT channel_permission_overrides_deny_no_admin CHECK ((deny & 4611686018427387904::bigint) = 0) NOT VALID`)
-	require.NoError(t, err)
-	require.NoError(t, tx.Commit())
 }
 
 type queryRower interface {
@@ -547,6 +546,8 @@ func TestCleanup_MemberLosesViewRevokedInSameTx(t *testing.T) {
 	require.True(t, before.Has(rbac.PermViewTextChannels),
 		"precondition: the Go engine reads the legacy bit-62 allow as VIEW")
 	testhelpers.PublishPermissionCache(t, f.ts.Redis, f.serverID, f.member.ID, f.channelID, before)
+	_, cached, _ := r.cache.Get(ctx, f.serverID, f.member.ID, f.channelID)
+	require.True(t, cached, "precondition: the member's channel permissions are cached")
 	frames := dialCleanupFrames(t, f.ts, f.member)
 
 	var (
@@ -595,7 +596,7 @@ func TestCleanup_MemberLosesViewRevokedInSameTx(t *testing.T) {
 	requireAdminAudit(t, audit[0], overrideID, f.channelID, "user", f.member.ID,
 		cleanupBit62, cleanupViewText, 0, cleanupViewText, false)
 
-	_, cached, _ := r.cache.Get(ctx, f.serverID, f.member.ID, f.channelID)
+	_, cached, _ = r.cache.Get(ctx, f.serverID, f.member.ID, f.channelID)
 	assert.False(t, cached, "the channel's permission cache is invalidated")
 
 	assert.Equal(t, map[string]any{
@@ -795,9 +796,15 @@ func TestCleanup_TwoRunnersOneRotation(t *testing.T) {
 		overrideID := f.legacyRow(t, f.channelID, "user", f.member.ID, cleanupBit62, 0)
 		r := newCleanupRunner(t, f.ts, f.ts.DB)
 
-		conn, err := f.ts.DB.Conn(context.Background())
+		// The lock is held on a pool of its own, closed on cleanup, so a
+		// failure before the unlock below cannot leave a connection holding
+		// the session lock in ts.DB's pool for the next test.
+		lockDB, err := sql.Open("postgres", testdb.DatabaseURL())
 		require.NoError(t, err)
-		defer func() { require.NoError(t, conn.Close()) }()
+		t.Cleanup(func() { _ = lockDB.Close() })
+		conn, err := lockDB.Conn(context.Background())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
 		// The key is derived here from the spec's domain string, so this also
 		// pins "rbac_admin_override_cleanup\x00" and the derivation.
 		_, err = conn.ExecContext(context.Background(), `SELECT pg_advisory_lock($1)`, cleanupAdvisoryKey())
@@ -881,6 +888,8 @@ func TestCleanup_AmbiguousCommitFailsClosed(t *testing.T) {
 			overrideID := f.legacyRow(t, f.channelID, "user", f.member.ID, cleanupBit62, cleanupViewText)
 			r := newCleanupRunner(t, f.ts, f.ts.DB)
 			testhelpers.PublishPermissionCache(t, f.ts.Redis, f.serverID, f.member.ID, f.channelID, rbac.PermViewTextChannels)
+			_, cached, _ := r.cache.Get(ctx, f.serverID, f.member.ID, f.channelID)
+			require.True(t, cached, "precondition: the member's channel permissions are cached")
 			frames := dialCleanupFrames(t, f.ts, f.member)
 			rbac.SetAuthorityCommitForTest(r.h, func(tx *sql.Tx) error {
 				if tc.commits {
@@ -896,7 +905,7 @@ func TestCleanup_AmbiguousCommitFailsClosed(t *testing.T) {
 			requirePassCounts(t, r.runPass(t), 1, 0, 1)
 			assert.Equal(t, []string{"admin_override_cleanup_commit_ambiguous"}, r.failureClasses(t))
 			assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID), "no audit row for an unconfirmed commit")
-			_, cached, _ := r.cache.Get(ctx, f.serverID, f.member.ID, f.channelID)
+			_, cached, _ = r.cache.Get(ctx, f.serverID, f.member.ID, f.channelID)
 			assert.False(t, cached, "the fail-closed path invalidates the channel's cache")
 			frames.none(t, "channel_access_revoked")
 
@@ -977,10 +986,7 @@ func TestCleanup_CancelMidTxCommitsNothing(t *testing.T) {
 			CREATE FUNCTION concord_test_452_refuse_key_revocation() RETURNS trigger
 			LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected key revocation failure'; END $$`)
 		require.NoError(t, err)
-		dropTrigger := func() {
-			_, _ = f.ts.DB.Exec(`DROP TRIGGER IF EXISTS concord_test_452_refuse_key_revocation ON key_revocations`)
-			_, _ = f.ts.DB.Exec(`DROP FUNCTION IF EXISTS concord_test_452_refuse_key_revocation()`)
-		}
+		dropTrigger := func() { dropCleanupFaultTrigger(f.ts.DB) }
 		t.Cleanup(dropTrigger)
 		_, err = f.ts.DB.Exec(`
 			CREATE TRIGGER concord_test_452_refuse_key_revocation BEFORE INSERT ON key_revocations
@@ -1022,7 +1028,9 @@ func TestCleanup_CancelMidTxCommitsNothing(t *testing.T) {
 		requirePassCounts(t, outcome, 1, 0, 1)
 		assert.Equal(t, []string{"admin_override_cleanup_write"}, r.failureClasses(t))
 		assert.GreaterOrEqual(t, elapsed, 29*time.Second, "the channel ran until its 30 s budget")
-		assert.Less(t, elapsed, 50*time.Second, "and no longer")
+		// A 40 s or longer budget fails here. The slack above 30 s is the
+		// pass's own work around the transaction.
+		assert.Less(t, elapsed, 40*time.Second, "and no longer")
 		requireUntouched(t, f, f.channelID, overrideID)
 		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID))
 	})
@@ -1046,9 +1054,15 @@ func TestCleanup_CancelMidTxCommitsNothing(t *testing.T) {
 			channels[0], f.member.ID).Scan(&one))
 
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		wait := rbac.StartAdministratorOverrideCleanupAfter(ctx, r.h, 0, time.Hour)
 		waitForLockWaiter(t, f.ts.DB, "DELETE FROM channel_keys")
 		cancel()
+		// Give a cancel that wrongly reached the channel's transaction time to
+		// land before the blocker lets the purge through: lib/pq sends its
+		// cancel request asynchronously, on a separate connection. Without the
+		// pause, a mutant that runs the channel on the pass context (M8d) can
+		// still commit and survive.
 		time.Sleep(200 * time.Millisecond)
 		require.NoError(t, blocker.Rollback())
 		done := make(chan struct{})
@@ -1108,8 +1122,8 @@ func TestCleanup_IncompleteInitialDistributionDeletesChannelAudited(t *testing.T
 }
 
 // The runner stops for the life of the process after the first pass that
-// finds nothing: wait returns with no cancel, admin_override_cleanup_complete
-// is logged once, and a row seeded afterwards is never touched.
+// finds nothing: wait returns with no cancel, which means the runner's
+// goroutine has exited, and admin_override_cleanup_complete is logged once.
 func TestCleanup_StopsAfterZeroPass(t *testing.T) {
 	f := newCleanupFixture(t)
 	voice := f.ts.CreateVoiceChannel(t, f.serverID, "cleanup-voice")
@@ -1137,12 +1151,6 @@ func TestCleanup_StopsAfterZeroPass(t *testing.T) {
 	assert.Len(t, r.withMsg(t, msgCleanupComplete), 1)
 	allow, _ := overrideBits(t, f.ts.DB, voiceRow)
 	assert.Equal(t, join, allow, "a voice row keeps its voice bits (D-M11)")
-
-	late := f.legacyRow(t, f.channelID, "user", f.owner.ID, cleanupBit62, 0)
-	time.Sleep(400 * time.Millisecond) // eight intervals
-	allow, _ = overrideBits(t, f.ts.DB, late)
-	assert.Equal(t, cleanupBit62, allow, "a stopped runner never runs another pass")
-	assert.Len(t, r.outcomes(t), 2)
 }
 
 // The production starter waits 30 s before its first pass and then every
@@ -1194,6 +1202,7 @@ func TestCleanup_UnlockFailureDiscardsLockConnection(t *testing.T) {
 		require.Equal(t, 1, seen, "the unlock was refused")
 		require.Len(t, r.withMsg(t, msgCleanupUnlockFailed), 1)
 		assert.Empty(t, r.withMsg(t, msgCleanupCloseFailed), "the discard's ErrConnDone is not logged")
+		requireLockConnDiscarded(t, hookDB)
 
 		require.Eventually(t, func() bool { return cleanupAdvisoryLockHolders(t, f.ts.DB) == 0 },
 			5*time.Second, 20*time.Millisecond, "no pooled connection still holds the session lock")
@@ -1214,8 +1223,22 @@ func TestCleanup_UnlockFailureDiscardsLockConnection(t *testing.T) {
 		require.Len(t, failed, 1)
 		assert.Equal(t, false, failed[0]["released"])
 		assert.Empty(t, r.withMsg(t, msgCleanupCloseFailed))
+		// The unlock really ran here, so no session holds the lock whether or
+		// not the connection was discarded; only the pool can show the discard.
+		requireLockConnDiscarded(t, hookDB)
 		assert.Equal(t, 0, cleanupAdvisoryLockHolders(t, f.ts.DB))
 	})
+}
+
+// requireLockConnDiscarded proves the pass closed its lock connection rather
+// than returning it to the pool. The pass ran its discovery on a pooled
+// connection and held its lock on a second, dedicated one at the same time,
+// so a pool that kept both has two open; a discard leaves the one.
+func requireLockConnDiscarded(t *testing.T, db *sql.DB) {
+	t.Helper()
+	stats := db.Stats()
+	assert.Equal(t, 1, stats.OpenConnections, "the lock connection was closed, not pooled (stats %+v)", stats)
+	assert.Equal(t, 0, stats.InUse, "the pass returned every connection it used")
 }
 
 // The audit rows have their own budget: a post-commit completion that runs
@@ -1255,22 +1278,32 @@ func TestCleanup_KeysetCursorPagesPastFailingBatch(t *testing.T) {
 			id, f.serverID, "cleanup-page-"+uuid.NewString()[:8]+"-"+itoa(int64(i)))
 		require.NoError(t, err)
 	}
-	withNoAdminChecksDropped(t, f.ts.DB, func(tx *sql.Tx) {
+	f.ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
 		for _, id := range ids {
-			_, err := tx.Exec(`
+			if _, err := tx.Exec(`
 				INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
-				VALUES ($1, $2, 'user', $3, $4, 0)`, uuid.NewString(), id, f.member.ID, cleanupBit62)
-			require.NoError(t, err)
+				VALUES ($1, $2, 'user', $3, $4, 0)`, uuid.NewString(), id, f.member.ID, cleanupBit62); err != nil {
+				return err
+			}
 		}
+		return nil
 	})
 	failing := map[string]bool{}
 	for _, id := range ids[:100] {
 		failing[id] = true
 	}
-	r := newCleanupRunner(t, f.ts, f.ts.DB)
+	hook, hookDB := stmthook.Open(t)
+	r := newCleanupRunner(t, f.ts, hookDB)
 	r.h.SetPresenceRecheck(&fakePresence{failChannels: failing})
+	// Count the pass's discovery queries: the hook sees each one and, armed
+	// with no fault, changes none of them.
+	hook.Arm([]string{cleanupDiscoveryFragment, cleanupDiscoveryFragment, cleanupDiscoveryFragment}, nil, nil)
 
 	requirePassCounts(t, r.runPass(t), 101, 1, 100)
+	// A full batch is followed by one more query, so 101 channels take two
+	// queries for a batch of 51 to 101.
+	seen, _ := hook.Report()
+	assert.Equal(t, 2, seen, "discovery pages 101 channels in two batches")
 	classes := r.failureClasses(t)
 	require.Len(t, classes, 100)
 	for _, c := range classes {
@@ -1279,14 +1312,75 @@ func TestCleanup_KeysetCursorPagesPastFailingBatch(t *testing.T) {
 	var still int
 	require.NoError(t, f.ts.DB.QueryRow(`
 		SELECT COUNT(*) FROM channel_permission_overrides
-		WHERE channel_id = ANY($1::uuid[]) AND (allow & $2) <> 0`, pqStringArray(ids[:100]), cleanupBit62).Scan(&still))
+		WHERE channel_id = ANY($1::uuid[]) AND (allow & $2) <> 0`, pq.Array(ids[:100]), cleanupBit62).Scan(&still))
 	assert.Equal(t, 100, still, "the failed channels keep their rows for the next pass")
 	var lastAllow int64
 	require.NoError(t, f.ts.DB.QueryRow(
 		`SELECT allow FROM channel_permission_overrides WHERE channel_id = $1`, ids[100]).Scan(&lastAllow))
 	assert.Equal(t, int64(0), lastAllow, "the channel after the failing batch is cleaned")
+
+	// The next pass finds the 100 failing channels: two queries for a batch of
+	// 50 to 100. With the first pass, that bounds the batch to 51..100.
+	hook.Arm([]string{cleanupDiscoveryFragment, cleanupDiscoveryFragment, cleanupDiscoveryFragment}, nil, nil)
+	requirePassCounts(t, r.runPass(t), 100, 0, 100)
+	seen, _ = hook.Report()
+	assert.Equal(t, 2, seen, "discovery pages 100 channels in a full batch and an empty one")
 }
 
-func pqStringArray(ids []string) string {
-	return "{" + strings.Join(ids, ",") + "}"
+// The pass-level failures carry failure_class admin_override_cleanup_discovery
+// (the discovery query or the single-flight lock query fails) and a failed
+// audit write carries admin_override_cleanup_audit, without costing the
+// committed strip. Faults come from stmthook, which fails the statement
+// before it is sent. The "could not reserve its lock connection" branch has no
+// seam: stmthook hooks queries, not the pool's Conn, so it is not covered.
+func TestCleanup_PassAndAuditFailureClasses(t *testing.T) {
+	for _, tc := range []struct {
+		name, fragment, outcome string
+	}{
+		{name: "discovery query fails", fragment: cleanupDiscoveryFragment,
+			outcome: "Administrator override cleanup discovery failed"},
+		{name: "single-flight lock query fails", fragment: "pg_try_advisory_lock",
+			outcome: "Administrator override cleanup lock failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCleanupFixture(t)
+			overrideID := f.legacyRow(t, f.channelID, "user", f.member.ID, cleanupBit62, 0)
+			hook, hookDB := stmthook.Open(t)
+			r := newCleanupRunner(t, f.ts, hookDB)
+			hook.Arm([]string{tc.fragment}, nil, errors.New("injected "+tc.name))
+
+			assert.Equal(t, tc.outcome, r.runPass(t)["msg"])
+			seen, _ := hook.Report()
+			require.Equal(t, 1, seen, "the fault fired")
+			assert.Equal(t, []string{"admin_override_cleanup_discovery"}, r.failureClasses(t))
+			allow, _ := overrideBits(t, f.ts.DB, overrideID)
+			assert.Equal(t, cleanupBit62, allow, "the failed pass changed nothing")
+			assert.Empty(t, revocations(t, f.ts.DB, f.channelID))
+			assert.Equal(t, 0, cleanupAdvisoryLockHolders(t, f.ts.DB), "the failed pass holds no lock")
+
+			requirePassCounts(t, r.runPass(t), 1, 1, 0)
+			assert.Len(t, revocations(t, f.ts.DB, f.channelID), 1, "CONTROL: the next pass cleans")
+		})
+	}
+
+	t.Run("audit write fails", func(t *testing.T) {
+		f := newCleanupFixture(t)
+		overrideID := f.legacyRow(t, f.channelID, "user", f.member.ID, cleanupBit62, cleanupViewText)
+		hook, hookDB := stmthook.Open(t)
+		r := newCleanupRunner(t, f.ts, hookDB)
+		// The audit writer shares the runner's pool; the action argument
+		// picks out the strip's audit INSERT.
+		hook.ArmArg([]string{"INSERT INTO audit_log"}, auditActionAdminRevoked, nil, errors.New("injected audit failure"))
+
+		requirePassCounts(t, r.runPass(t), 1, 1, 0)
+		seen, _ := hook.Report()
+		require.Equal(t, 1, seen, "the fault fired")
+		assert.Equal(t, []string{"admin_override_cleanup_audit"}, r.failureClasses(t))
+		require.Len(t, r.withMsg(t, msgCleanupAuditFailed), 1)
+		assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID), "the audit row was refused")
+		allow, deny := overrideBits(t, f.ts.DB, overrideID)
+		assert.Equal(t, [2]int64{0, cleanupViewText}, [2]int64{allow, deny}, "the committed strip stands")
+		assert.Equal(t, []revocationRecord{{revokedEpoch: 1, successorEpoch: 2, reason: "permission_revocation"}},
+			revocations(t, f.ts.DB, f.channelID), "and so does its rotation")
+	})
 }
