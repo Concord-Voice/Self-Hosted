@@ -596,7 +596,9 @@ func (h *Handler) withServerChannelKeyAuthorityMutation(
 				}
 				var writeErr error
 				result, writeErr = h.runServerChannelKeyAuthorityWrite(
-					ctx, tx, serverID, actorID, onlyCandidateUserID, strips, preflight, write,
+					ctx, tx, serverID, actorID,
+					authorityCandidateScope{onlyUserID: onlyCandidateUserID, strips: strips},
+					preflight, write,
 				)
 				return writeErr
 			}, principalIDs...,
@@ -609,15 +611,23 @@ func (h *Handler) withServerChannelKeyAuthorityMutation(
 	return ChannelAuthorityMutation{}, errChannelAuthoritySetChanged
 }
 
+// authorityCandidateScope is whose key candidates a server-wide authority
+// write captures: onlyUserID (nil means every user), widened to every user on
+// each channel in strips (fenceAdministratorStrips).
+type authorityCandidateScope struct {
+	onlyUserID *string
+	strips     *[]administratorOverrideStrip
+}
+
 func (h *Handler) runServerChannelKeyAuthorityWrite(
 	ctx context.Context,
 	tx *sql.Tx,
 	serverID, actorID string,
-	onlyCandidateUserID *string,
-	strips *[]administratorOverrideStrip,
+	scope authorityCandidateScope,
 	preflight channelAuthorityTarget,
 	write func(context.Context, *sql.Tx) error,
 ) (ChannelAuthorityMutation, error) {
+	onlyCandidateUserID, strips := scope.onlyUserID, scope.strips
 	result := ChannelAuthorityMutation{ChannelIDs: preflight.all}
 	locked, err := serverChannelAuthorityTargetTx(ctx, tx, serverID)
 	if err != nil {
