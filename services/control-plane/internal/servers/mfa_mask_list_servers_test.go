@@ -17,7 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
-// concreteMinusDangerous is 0x3FFFFFFF &^ 0x0200419B — what an unenrolled
+// concreteMinusDangerous is 0x7FFFFFFF &^ 0x4200419B — what an unenrolled
 // Administrator or owner is masked to on an enforcing server (rbac
 // package's own mfa_mask_test.go pins the same literal). Local copy: this
 // package cannot import an unexported rbac-package test constant.

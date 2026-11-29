@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -161,7 +162,12 @@ func SetupTestServerWithRouterDB(t *testing.T, routerDB *sql.DB) *TestServer {
 		cfg,
 		nil,
 		log,
-		api.RouterDependencies{PresenceHistory: presenceHistoryService},
+		api.RouterDependencies{
+			PresenceHistory: presenceHistoryService,
+			// A background #452 cleanup pass would clean bit-62 rows that a
+			// test seeded on purpose.
+			DisableAdministratorOverrideCleanup: true,
+		},
 	)
 	if err != nil {
 		t.Fatalf("testhelpers: initialize router: %v", err)
@@ -699,6 +705,65 @@ func (ts *TestServer) CreateChannelOverride(t *testing.T, channelID, targetType,
 	)
 	if err != nil {
 		t.Fatalf("testhelpers: failed to create channel override: %v", err)
+	}
+}
+
+// CreateLegacyChannelOverride seeds an override row a pre-000209 binary could
+// have written, one carrying bit 62 (administrator), through
+// WithNoAdminChecksDropped. Every other caller keeps using
+// CreateChannelOverride, which still goes through the constraints.
+func (ts *TestServer) CreateLegacyChannelOverride(t *testing.T, channelID, targetType, targetID string, allow, deny int64) {
+	t.Helper()
+
+	ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(
+			`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+			 VALUES ($1, $2, $3, $4, $5, $6)`,
+			uuid.New().String(), channelID, targetType, targetID, allow, deny,
+		); err != nil {
+			return fmt.Errorf("failed to create legacy channel override: %w", err)
+		}
+		return nil
+	})
+}
+
+// WithNoAdminChecksDropped runs insert with migration 000209's two NOT VALID
+// *_no_admin CHECKs dropped, then re-adds them NOT VALID exactly as the
+// migration defines them, all in one transaction. It is the one copy of that
+// DDL for test fixtures: a row carrying bit 62 can only be seeded this way,
+// because the CHECKs refuse it on insert and session_replication_role =
+// replica does not bypass CHECK constraints. The row survives the re-add
+// because a NOT VALID constraint is not checked against existing rows. If a
+// later migration changes or VALIDATEs these CHECKs, change this function.
+// An error from insert fails the test with the error's own text, so insert
+// should say what it was writing.
+func (ts *TestServer) WithNoAdminChecksDropped(t *testing.T, insert func(tx *sql.Tx) error) {
+	t.Helper()
+
+	tx, err := ts.DB.Begin()
+	if err != nil {
+		t.Fatalf("testhelpers: failed to begin legacy override tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		`ALTER TABLE channel_permission_overrides DROP CONSTRAINT channel_permission_overrides_allow_no_admin`,
+		`ALTER TABLE channel_permission_overrides DROP CONSTRAINT channel_permission_overrides_deny_no_admin`,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatalf("testhelpers: failed to drop no_admin constraint: %v", err)
+		}
+	}
+	// The callback's error names what it wrote; this adds only the prefix.
+	if err := insert(tx); err != nil {
+		t.Fatalf("testhelpers: %v", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE channel_permission_overrides
+		ADD CONSTRAINT channel_permission_overrides_allow_no_admin CHECK ((allow & 4611686018427387904::bigint) = 0) NOT VALID,
+		ADD CONSTRAINT channel_permission_overrides_deny_no_admin CHECK ((deny & 4611686018427387904::bigint) = 0) NOT VALID`); err != nil {
+		t.Fatalf("testhelpers: failed to restore no_admin constraints: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("testhelpers: failed to commit legacy override: %v", err)
 	}
 }
 

@@ -99,6 +99,7 @@ func newMintRouterFixture(t *testing.T) *mintRouterFixture {
 		},
 		nil, logger.NewWithWriter(io.Discard),
 		api.RouterDependencies{
+			DisableAdministratorOverrideCleanup: true,
 			PresenceHistory: presencehistory.NewService(
 				db, presencehistory.BuildDisclosure(presencehistory.DisclosureOptions{InstanceType: "saas"}), true,
 			),
