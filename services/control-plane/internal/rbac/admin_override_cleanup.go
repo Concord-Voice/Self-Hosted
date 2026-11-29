@@ -16,8 +16,9 @@ import (
 
 // auditActionAdministratorOverrideRevoked records one channel override that
 // lost its legacy bit-62 (Administrator) allow or deny (#452 §7.1). The
-// cleanup runner writes it with a NULL actor (D-P11). The three admin writers
-// that strip inline write it with the acting user.
+// cleanup runner writes it with a NULL actor (D-P11). The four channel writers
+// that strip inline (upsert, delete, category-delete cascade and the type
+// change, D-P20) write it with the acting user.
 const auditActionAdministratorOverrideRevoked = "channel_override_administrator_revoked"
 
 // failure_class literals of the administrator override cleanup (#452 §7.1).

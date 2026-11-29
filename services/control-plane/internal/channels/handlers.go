@@ -1562,20 +1562,34 @@ func newSyncedChannelMoveTarget(preflight channelAuthorityState, channelID strin
 	return target
 }
 
+// syncedChannelMoveOutput is what one move attempt's transaction produced. Each
+// attempt starts from a fresh value, so a retried attempt never carries the
+// strips or rotations of a rolled-back one.
+type syncedChannelMoveOutput struct {
+	channel         models.Channel
+	rotations       []keyrotation.Rotation
+	deniedByChannel map[string][]string
+	// strips is the D-P20 type-change rewrite. Its bit-62 rows are audited
+	// with the acting user after a confirmed commit only.
+	strips rbac.TypeChangeOverrideStrips
+}
+
 func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request syncedChannelMoveRequest) (models.Channel, []keyrotation.Rotation, error) {
-	channel := models.Channel{ID: request.channelID, Name: request.update.Name, Type: request.update.Type}
-	var rotations []keyrotation.Rotation
-	var deniedByChannel map[string][]string
+	out := syncedChannelMoveOutput{channel: models.Channel{ID: request.channelID, Name: request.update.Name, Type: request.update.Type}}
 	plan, err := h.authority.RunChannelAuthorityMutation(ctx, request.serverID, request.target.voiceIDs,
 		func(ctx context.Context, tx *sql.Tx) error {
-			return h.moveSyncedChannelTx(ctx, tx, request, &channel, &rotations, &deniedByChannel)
+			// The callback can run again on a retry inside the coordinator;
+			// start each run from nothing.
+			out = syncedChannelMoveOutput{channel: models.Channel{ID: request.channelID, Name: request.update.Name, Type: request.update.Type}}
+			return h.moveSyncedChannelTx(ctx, tx, request, &out)
 		}, request.userID,
 	)
 	if err != nil {
 		return models.Channel{}, nil, err
 	}
-	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, request.serverID, request.target.affectedIDs, plan, rotations, deniedByChannel)
-	return channel, rotations, nil
+	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, request.serverID, request.target.affectedIDs, plan, out.rotations, out.deniedByChannel)
+	h.authority.LogTypeChangeAdministratorStrips(ctx, request.serverID, request.userID, out.strips, out.rotations)
+	return out.channel, out.rotations, nil
 }
 
 type syncedChannelMoveState struct {
@@ -1592,21 +1606,24 @@ type syncedChannelMoveState struct {
 	// the new type. A synced channel whose category was deleted (group_id NULL)
 	// has nothing to copy from, so it is not re-copied.
 	recopy bool
-	// stripToType masks the channel's own rows to the new type set (#452
-	// D-M11, D-M12) on a type change across the voice boundary, in either
-	// direction, that does not re-copy: an unsynced channel, or a synced one
-	// whose category was deleted. Voice to non-voice drops the voice-only bits;
-	// non-voice to voice drops bit 10, which is text-only.
+	// stripToType rewrites the channel's own rows for the new type (#452
+	// D-M11, D-M12, D-P20) on a type change across the voice boundary, in
+	// either direction, that does not re-copy: an unsynced channel, including
+	// one whose sync was disabled and whose rows are the masked copy it kept,
+	// or a synced one whose category was deleted. The view bit is translated
+	// first (the new type's takes the old type's), then the row is masked to
+	// the new type: voice to non-voice drops the voice-only bits, non-voice to
+	// voice drops bit 10. Bit 62 is cleared on every row together.
 	stripToType bool
 	candidates  rbac.ChannelKeyCandidates
 }
 
-func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, channel *models.Channel, rotations *[]keyrotation.Rotation, deniedByChannel *map[string][]string) error {
+func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, out *syncedChannelMoveOutput) error {
 	state, err := h.prepareSyncedChannelMoveTx(ctx, tx, request)
 	if err != nil {
 		return err
 	}
-	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, channel); err != nil {
+	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, &out.channel); err != nil {
 		return err
 	}
 	if !state.syncMove && !state.typeChanged {
@@ -1614,22 +1631,24 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	}
 	if state.stripToType {
 		// After the type UPDATE and before the revocation below, so any key
-		// revocation is recorded in this transaction (I3). The rows are the
-		// channel's own, and every bit the strip drops is inert on the new
-		// type, so it removes no VIEW (I9).
-		if _, err := rbac.StripChannelOverridesToTypeTx(ctx, tx, request.channelID, request.update.Type); err != nil {
+		// revocation is recorded in this transaction (I3). The rewrite keeps
+		// the channel's override-derived audience (D-P20); a member can still
+		// lose VIEW when their base role lacks the new view bit, or when their
+		// only showing row was an inert allow of it, and the capture records
+		// that loss.
+		if out.strips, err = rbac.StripChannelOverridesToTypeTx(ctx, tx, request.channelID, request.update.Type); err != nil {
 			return err
 		}
 	}
 	// After the type UPDATE, so the copy masks to the new type. A synced move
 	// out of every category (group_id now NULL) deleted the rows and copies
 	// nothing.
-	if state.recopy && channel.GroupID != nil {
-		if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *channel.GroupID, []string{request.channelID}); err != nil {
+	if state.recopy && out.channel.GroupID != nil {
+		if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *out.channel.GroupID, []string{request.channelID}); err != nil {
 			return err
 		}
 	}
-	*rotations, *deniedByChannel, err = h.authority.RevokeDeniedChannelKeyCandidatesTx(
+	out.rotations, out.deniedByChannel, err = h.authority.RevokeDeniedChannelKeyCandidatesTx(
 		ctx, tx, request.serverID, request.userID, []string{request.channelID}, state.candidates,
 	)
 	return err

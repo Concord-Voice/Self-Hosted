@@ -2,8 +2,10 @@ package channels_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net/http"
 	"os"
 	"sort"
@@ -180,8 +182,9 @@ func TestUpdateChannel_SyncedInPlaceTypeChangeRecopiesCategoryForNewType(t *test
 // A text or bulletin channel that becomes voice keeps no text-only bit: bit 10
 // (View Text Channels) is outside C_voice since D-M12, so the type change
 // masks both the allow and the deny that hold it to C_voice, and keeps every
-// other C_voice bit. A row holding the whole union C loses bit 10 and nothing
-// else.
+// other C_voice bit. Bit 10 is first translated to bit 9 (D-P20): a deny of
+// bit 10 becomes a deny of bit 9, and an allow of bit 10 an allow of bit 9. A
+// row holding the whole union C loses bit 10 and nothing else.
 func TestUpdateChannel_TextToVoiceMasksBit10AndKeepsVoiceBits(t *testing.T) {
 	for _, oldType := range []string{"text", "bulletin"} {
 		t.Run(oldType+" to voice", func(t *testing.T) {
@@ -205,11 +208,12 @@ func TestUpdateChannel_TextToVoiceMasksBit10AndKeepsVoiceBits(t *testing.T) {
 				`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1 AND ((allow | deny) & $2::bigint) <> 0`,
 				channelID, viewText), "bit 10 must be cleared from every row of a voice channel")
 			role := readTypeChangeOverride(t, ts, roleRow)
-			assert.Equal(t, voiceOnlyOverrideBits, role.allow, "the role row keeps its C_voice allow bits")
+			assert.Equal(t, voiceOnlyOverrideBits, role.allow, "the role row keeps its C_voice allow bits; bit 10 becomes bit 9, which it already held")
 			assert.Zero(t, role.deny)
 			user := readTypeChangeOverride(t, ts, userRow)
 			assert.Zero(t, user.allow)
-			assert.Equal(t, int64(rbac.PermScreenShare), user.deny, "the user row keeps its C_voice deny bit")
+			assert.Equal(t, int64(rbac.PermScreenShare|rbac.PermViewVoiceChannels), user.deny,
+				"the user row keeps its C_voice deny bit, and its bit-10 deny becomes a bit-9 deny (D-P20)")
 			full := readTypeChangeOverride(t, ts, fullRow)
 			assert.Equal(t, typeChangeCVoice, full.allow, "C loses bit 10 only: allow is C_voice")
 			assert.Equal(t, typeChangeCVoice, full.deny, "C loses bit 10 only: deny is C_voice")
@@ -267,11 +271,13 @@ func typeChangeRevocations(t *testing.T, ts *testhelpers.TestServer, channelID s
 // "Type change") and records no key revocation the type change itself did not
 // cause. A voice-to-text change always records its own single rotation through
 // RevokeDeniedChannelKeyCandidatesTx, even with no override row (the baseline
-// below), as every authority mutation does. The strip adds nothing to it:
-// every bit it drops is inert on a text channel (I9), so no key holder loses
-// VIEW and no key is purged. The control proves the purge path is live: a key
-// holder who loses VIEW because the channel became text (a user deny of bit
-// 10, inert while the channel was voice) is purged by that same rotation.
+// below), as every authority mutation does. The rewrite adds nothing to it: it
+// carries the view bit (an allow of bit 9 becomes an allow of bit 10, D-P20)
+// and drops only bits that are inert on a text channel (I9), so no key holder
+// loses VIEW and no key is purged. The control proves the purge path is live:
+// a key holder who loses VIEW because the channel became text (a user deny of
+// bit 10, inert while the channel was voice, which the rewrite keeps) is
+// purged by that same rotation.
 func TestTypeChange_VoiceToText_StripsVoiceOnlyNoKeyRevocation(t *testing.T) {
 	setup := func(t *testing.T, name string) (*testhelpers.TestServer, testhelpers.TestUser, testhelpers.TestUser, string, string) {
 		t.Helper()
@@ -312,7 +318,8 @@ func TestTypeChange_VoiceToText_StripsVoiceOnlyNoKeyRevocation(t *testing.T) {
 		require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, voiceID, "now-text", "text"))
 
 		role := readTypeChangeOverride(t, ts, roleRow)
-		assert.Equal(t, send, role.allow, "View Voice, Join Voice and Speak leave the allow")
+		assert.Equal(t, send|int64(rbac.PermViewTextChannels), role.allow,
+			"Join Voice and Speak leave the allow, and View Voice becomes View Text (D-P20)")
 		assert.Zero(t, role.deny, "Mute and Deafen leave the deny; the row is kept at zero")
 		user := readTypeChangeOverride(t, ts, userRow)
 		assert.Equal(t, attach, user.allow, "Video leaves the allow")
@@ -337,29 +344,26 @@ func TestTypeChange_VoiceToText_StripsVoiceOnlyNoKeyRevocation(t *testing.T) {
 	})
 }
 
-// The type-change strip skips two kinds of row (#452 §7.1 "Type change"): a
-// row carrying bit 62, because the NOT VALID CHECK refuses an UPDATE that keeps
-// it (the cleanup runner masks those rows), and a protected move_granted row.
+// The type-change rewrite (#452 §7.1 "Type change", D-P20) clears bit 62 from
+// every row in the same statement as every other row, so no bit-62 allow loses
+// its paired deny alone (D-P1, I7), and it skips a protected move_granted row.
 // Through the API a move grant refuses the whole type change, so the helper's
 // own skip is driven directly as well.
-func TestTypeChange_SkipsBit62AndMoveGrantRows(t *testing.T) {
+func TestTypeChange_RewritesBit62AndSkipsMoveGrantRows(t *testing.T) {
 	join := int64(rbac.PermJoinVoice)
 	send := int64(rbac.PermSendMessages)
 
-	t.Run("voice to text keeps the bit-62 row as it is", func(t *testing.T) {
+	t.Run("voice to text clears bit 62 with the rest of the row", func(t *testing.T) {
 		ts, owner, serverID, _ := setupWithChannel(t)
 		voiceID := ts.CreateVoiceChannel(t, serverID, "v2t-legacy")
 		unheld := ts.CreateTestRole(t, serverID, "legacy-admin", 1, 0)
 		legacyRow := insertTypeChangeLegacyOverride(t, ts, voiceID, "role", unheld, typeChangeAdministrator|join, 0)
 		ordinaryRow := insertTypeChangeOverride(t, ts, voiceID, "role", everyoneRoleID(t, ts, serverID), join|send, 0)
-		legacyBefore := readTypeChangeOverride(t, ts, legacyRow)
 
 		require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, voiceID, "now-text", "text"))
 
 		legacyAfter := readTypeChangeOverride(t, ts, legacyRow)
-		assert.Equal(t, typeChangeAdministrator|join, legacyAfter.allow, "the bit-62 row keeps every bit")
-		assert.Zero(t, legacyAfter.deny)
-		assert.True(t, legacyAfter.updatedAt.Equal(legacyBefore.updatedAt), "the bit-62 row is not rewritten")
+		assert.Equal(t, [2]int64{0, 0}, [2]int64{legacyAfter.allow, legacyAfter.deny}, "bit 62 and Join Voice leave the row")
 		ordinary := readTypeChangeOverride(t, ts, ordinaryRow)
 		assert.Equal(t, send, ordinary.allow, "CONTROL: the ordinary row loses Join Voice")
 	})
@@ -379,7 +383,7 @@ func TestTypeChange_SkipsBit62AndMoveGrantRows(t *testing.T) {
 		assert.Equal(t, join|send, readTypeChangeOverride(t, ts, ordinaryRow).allow)
 	})
 
-	t.Run("StripChannelOverridesToTypeTx skips both and strips the rest", func(t *testing.T) {
+	t.Run("StripChannelOverridesToTypeTx rewrites the bit-62 row and skips the move grant", func(t *testing.T) {
 		ts, _, serverID, _ := setupWithChannel(t)
 		voiceID := ts.CreateVoiceChannel(t, serverID, "v2t-direct")
 		member := ts.CreateTestUser(t, "v2t-direct-grantee")
@@ -392,15 +396,18 @@ func TestTypeChange_SkipsBit62AndMoveGrantRows(t *testing.T) {
 		tx, err := ts.DB.Begin()
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback() }()
+		grantBefore := readTypeChangeOverride(t, ts, grantRow)
 		stripped, err := rbac.StripChannelOverridesToTypeTx(context.Background(), tx, voiceID, "text")
 		require.NoError(t, err)
 		require.NoError(t, tx.Commit())
 
-		assert.Equal(t, int64(1), stripped, "only the ordinary row is stripped")
+		assert.Equal(t, int64(2), stripped.Changed, "the bit-62 row and the ordinary row are rewritten")
+		assert.Equal(t, 1, stripped.AdministratorRows(), "one rewritten row held bit 62 and is audited")
 		legacy := readTypeChangeOverride(t, ts, legacyRow)
-		assert.Equal(t, [2]int64{typeChangeAdministrator | join, join}, [2]int64{legacy.allow, legacy.deny})
+		assert.Equal(t, [2]int64{0, 0}, [2]int64{legacy.allow, legacy.deny}, "bit 62 and Join Voice leave both columns together")
 		grant := readTypeChangeOverride(t, ts, grantRow)
 		assert.Equal(t, [2]int64{voiceOnlyOverrideBits, 0}, [2]int64{grant.allow, grant.deny})
+		assert.True(t, grant.updatedAt.Equal(grantBefore.updatedAt), "the move_granted row is not rewritten")
 		ordinary := readTypeChangeOverride(t, ts, ordinaryRow)
 		assert.Equal(t, [2]int64{send, 0}, [2]int64{ordinary.allow, ordinary.deny})
 	})
@@ -851,4 +858,223 @@ func TestTypeChange452_Migrated000209RowsStayPrivate(t *testing.T) {
 
 	f.assertPrivateAfterTypeChange(t, voiceID, "text")
 	f.assertPrivateAfterTypeChange(t, textID, "voice")
+}
+
+// typeChangeAdministratorAudits lists the channel_override_administrator_revoked
+// rows for a channel as "override_id actor".
+func typeChangeAdministratorAudits(t *testing.T, ts *testhelpers.TestServer, serverID, channelID string) []string {
+	t.Helper()
+	rows, err := ts.DB.Query(`
+		SELECT metadata->>'override_id', COALESCE(actor_id::text, 'NULL')
+		FROM audit_log
+		WHERE server_id = $1 AND action = 'channel_override_administrator_revoked' AND target_id = $2
+		ORDER BY 1`, serverID, channelID)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rows.Close()) }()
+	out := []string{}
+	for rows.Next() {
+		var overrideID, actor string
+		require.NoError(t, rows.Scan(&overrideID, &actor))
+		out = append(out, overrideID+" "+actor)
+	}
+	require.NoError(t, rows.Err())
+	return out
+}
+
+// A voice channel holds a legacy pair: a role allows 62|9 and a user of that
+// role is denied 62|9. The type change to text clears bit 62 from both rows in
+// the same rewrite that translates their view bit (D-P20, D-P1): the allow
+// becomes 1024, the deny becomes 1024, one audit row per bit-62 row names the
+// acting user, and the user is never a superuser on the channel, before or
+// after.
+func TestTypeChange452_AdministratorRowsClearedWithTranslation(t *testing.T) {
+	ts, owner, serverID, _ := setupWithChannel(t)
+	voiceID := ts.CreateVoiceChannel(t, serverID, "v2t-admin-pair")
+	roleID := ts.CreateTestRole(t, serverID, "legacy-admin-pair", 1, int64(rbac.BasePermissions))
+	member := ts.CreateTestUser(t, "v2t-admin-pair-member")
+	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
+	ts.AssignRoleToUser(t, serverID, member.ID, roleID)
+	pair := typeChangeAdministrator | typeChangeViewVoice
+	roleRow := insertTypeChangeLegacyOverride(t, ts, voiceID, "role", roleID, pair, 0)
+	userRow := insertTypeChangeLegacyOverride(t, ts, voiceID, "user", member.ID, 0, pair)
+	resolver := uncachedResolver(ts)
+	ctx := context.Background()
+	before, err := resolver.ResolveEffectivePermissionsUncached(ctx, serverID, member.ID, voiceID)
+	require.NoError(t, err)
+	require.False(t, before.Has(rbac.PermAdministrator), "precondition: the user's bit-62 deny masks the role's bit-62 allow")
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, voiceID, "admin-pair-now-text", "text"))
+
+	assert.Equal(t, 0, rowCount(t, ts,
+		`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1 AND ((allow | deny) & $2::bigint) <> 0`,
+		voiceID, typeChangeAdministrator), "no row on the channel keeps bit 62")
+	role := readTypeChangeOverride(t, ts, roleRow)
+	assert.Equal(t, [2]int64{typeChangeViewText, 0}, [2]int64{role.allow, role.deny})
+	user := readTypeChangeOverride(t, ts, userRow)
+	assert.Equal(t, [2]int64{0, typeChangeViewText}, [2]int64{user.allow, user.deny})
+	assert.Equal(t, []string{
+		minString(roleRow, userRow) + " " + owner.ID,
+		maxString(roleRow, userRow) + " " + owner.ID,
+	}, typeChangeAdministratorAudits(t, ts, serverID, voiceID), "one audit row per bit-62 row, naming the acting user")
+	after, err := resolver.ResolveEffectivePermissionsUncached(ctx, serverID, member.ID, voiceID)
+	require.NoError(t, err)
+	assert.False(t, after.Has(rbac.PermAdministrator), "the user is never a superuser on the channel")
+	assert.False(t, typeChangeAudience(t, ts, serverID, voiceID, "text", member.ID)[member.ID],
+		"the user's translated deny still hides the channel from them")
+}
+
+func minString(a, b string) string {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxString(a, b string) string {
+	if a < b {
+		return b
+	}
+	return a
+}
+
+// An allow of the new type's view bit that was inert on the old type is not
+// activated (D-P20 replaces the allow's new view bit). A voice channel denies
+// bit 9 to @everyone; a user holds an allow of bit 10, which a voice channel
+// never reads, so the user is hidden. After the change to text the user must
+// stay hidden: the allow of bit 10 is dropped, and @everyone denies bit 10.
+func TestTypeChange452_InertNewViewAllowIsDropped(t *testing.T) {
+	ts, owner, serverID, _ := setupWithChannel(t)
+	voiceID := ts.CreateVoiceChannel(t, serverID, "v2t-inert-allow")
+	member := ts.CreateTestUser(t, "v2t-inert-allow-member")
+	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
+	everyone := everyoneRoleID(t, ts, serverID)
+	everyoneRow := insertTypeChangeOverride(t, ts, voiceID, "role", everyone, 0, typeChangeViewVoice)
+	userRow := insertTypeChangeOverride(t, ts, voiceID, "user", member.ID, typeChangeViewText, 0)
+	require.False(t, typeChangeAudience(t, ts, serverID, voiceID, "voice", member.ID)[member.ID], "precondition: the user is hidden on voice")
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, voiceID, "inert-allow-now-text", "text"))
+
+	e := readTypeChangeOverride(t, ts, everyoneRow)
+	assert.Equal(t, [2]int64{0, typeChangeViewText}, [2]int64{e.allow, e.deny})
+	u := readTypeChangeOverride(t, ts, userRow)
+	assert.Equal(t, [2]int64{0, 0}, [2]int64{u.allow, u.deny}, "the inert allow of bit 10 is dropped, not activated")
+	assert.False(t, typeChangeAudience(t, ts, serverID, voiceID, "text", member.ID)[member.ID], "the user stays hidden on text")
+}
+
+// D-P21: a voice-to-text-to-voice round trip on an unsynced channel resets its
+// voice-only overrides. The view bit survives the round trip; a voice-only
+// deny such as Speak (17) does not come back.
+func TestTypeChange452_RoundTripResetsVoiceOnlyOverrides(t *testing.T) {
+	ts, owner, serverID, _ := setupWithChannel(t)
+	voiceID := ts.CreateVoiceChannel(t, serverID, "round-trip")
+	speak := int64(rbac.PermSpeak)
+	row := insertTypeChangeOverride(t, ts, voiceID, "role", everyoneRoleID(t, ts, serverID), 0, speak|typeChangeViewVoice)
+
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, voiceID, "round-trip-text", "text"))
+	mid := readTypeChangeOverride(t, ts, row)
+	assert.Equal(t, [2]int64{0, typeChangeViewText}, [2]int64{mid.allow, mid.deny}, "on text the deny is bit 10 only")
+	require.Equal(t, http.StatusOK, patchChannelType(t, ts, owner, voiceID, "round-trip-voice", "voice"))
+
+	after := readTypeChangeOverride(t, ts, row)
+	assert.Equal(t, [2]int64{0, typeChangeViewVoice}, [2]int64{after.allow, after.deny},
+		"the view deny survives the round trip; the Speak deny does not (D-P21)")
+}
+
+// typeChangePropertyBits are the bits the property test draws rows from: both
+// view bits, a bit both types hold (11) and two voice-only bits (16, 17).
+var typeChangePropertyBits = []int64{
+	typeChangeViewVoice, typeChangeViewText,
+	int64(rbac.PermSendMessages), int64(rbac.PermJoinVoice), int64(rbac.PermSpeak),
+}
+
+func randomTypeChangeBits(r *mathrand.Rand) int64 {
+	var v int64
+	for _, bit := range typeChangePropertyBits {
+		if r.IntN(2) == 0 {
+			v |= bit
+		}
+	}
+	return v
+}
+
+// The D-P20 rewrite never widens a channel's audience, in either direction
+// and in both engines. Every member holds both view bits at server scope (the
+// @everyone base), so the base-role difference between bits 9 and 10 (D-P15)
+// is out of the picture. Each case seeds random role and user rows over bits
+// {9, 10, 11, 16, 17}, records the audience on the old type, changes the type
+// through StripChannelOverridesToTypeTx, and requires the new audience to be a
+// subset of the old one, and equal to it when no row held the new type's view
+// bit. The seed is fixed, so the cases are the same on every run.
+func TestTypeChange452_TranslationNeverWidensAudience(t *testing.T) {
+	ts, _, serverID, channelID := setupWithChannel(t)
+	r1 := ts.CreateTestRole(t, serverID, "property-r1", 1, 0)
+	r2 := ts.CreateTestRole(t, serverID, "property-r2", 2, 0)
+	members := make([]string, 4)
+	for i := range members {
+		u := ts.CreateTestUser(t, fmt.Sprintf("property-m%d", i))
+		ts.AddMemberToServer(t, serverID, u.ID, roleMember)
+		members[i] = u.ID
+	}
+	ts.AssignRoleToUser(t, serverID, members[1], r1)
+	ts.AssignRoleToUser(t, serverID, members[2], r2)
+	ts.AssignRoleToUser(t, serverID, members[3], r1)
+	ts.AssignRoleToUser(t, serverID, members[3], r2)
+	type target struct{ targetType, targetID string }
+	targets := make([]target, 0, 3+len(members))
+	targets = append(targets, target{"role", everyoneRoleID(t, ts, serverID)}, target{"role", r1}, target{"role", r2})
+	for _, m := range members {
+		targets = append(targets, target{"user", m})
+	}
+	// A fixed-seed generator, so the cases are reproducible; not a secret.
+	rng := mathrand.New(mathrand.NewPCG(452, 20)) //nolint:gosec // deterministic test case generator, not a security use
+	const casesPerDirection = 200
+	for _, dir := range []struct{ from, to string }{{"voice", "text"}, {"text", "voice"}} {
+		vNew := typeChangeViewBit(dir.to)
+		equalCases := 0
+		for i := 0; i < casesPerDirection; i++ {
+			_, err := ts.DB.Exec(`DELETE FROM channel_permission_overrides WHERE channel_id = $1`, channelID)
+			require.NoError(t, err)
+			_, err = ts.DB.Exec(`UPDATE channels SET type = $1 WHERE id = $2`, dir.from, channelID)
+			require.NoError(t, err)
+			heldNew := false
+			var seeded []string
+			for _, tg := range targets {
+				if rng.IntN(2) == 0 {
+					continue
+				}
+				allow, deny := randomTypeChangeBits(rng), randomTypeChangeBits(rng)
+				heldNew = heldNew || (allow|deny)&vNew != 0
+				insertTypeChangeOverride(t, ts, channelID, tg.targetType, tg.targetID, allow, deny)
+				seeded = append(seeded, fmt.Sprintf("%s:%s allow=%d deny=%d", tg.targetType, tg.targetID, allow, deny))
+			}
+			pre := typeChangeAudience(t, ts, serverID, channelID, dir.from, members...)
+
+			tx, err := ts.DB.Begin()
+			require.NoError(t, err)
+			_, err = tx.Exec(`UPDATE channels SET type = $1 WHERE id = $2`, dir.to, channelID)
+			require.NoError(t, err)
+			_, err = rbac.StripChannelOverridesToTypeTx(context.Background(), tx, channelID, dir.to)
+			require.NoError(t, errors.Join(err, rollbackOnError(tx, err)))
+			require.NoError(t, tx.Commit())
+
+			post := typeChangeAudience(t, ts, serverID, channelID, dir.to, members...)
+			for _, m := range members {
+				if post[m] && !pre[m] {
+					t.Fatalf("%s to %s case %d widened the audience: %s now sees the channel\nrows: %v", dir.from, dir.to, i, m, seeded)
+				}
+			}
+			if !heldNew {
+				equalCases++
+				require.Equal(t, pre, post, "%s to %s case %d: with no row holding the new view bit the audience must not change\nrows: %v", dir.from, dir.to, i, seeded)
+			}
+		}
+		require.Positive(t, equalCases, "the cases must include some with no row holding the new view bit")
+	}
+}
+
+func rollbackOnError(tx interface{ Rollback() error }, err error) error {
+	if err == nil {
+		return nil
+	}
+	return tx.Rollback()
 }
