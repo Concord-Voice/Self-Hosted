@@ -325,6 +325,15 @@ need("pull_request.labels" not in analysis.get('if', ''),
 need("github.event.pull_request.base.ref == 'main'" in fork.get('if', ''), 'fork notice explicitly gates base ref')
 need("contains(github.event.pull_request.labels.*.name, 'workflow-validation: dispatch')" in fork.get('if', ''),
      'fork notice retains the workflow-validation label gate')
+fork_if = fork.get('if', '')
+need("github.event.pull_request.head.repo.full_name != github.repository" in fork_if,
+     'fork notice remains fork-only')
+need(__import__('re').search(
+     r"github\.event\.action == 'synchronize'.*\|\|.*github\.event\.action == 'labeled'.*&&.*github\.event\.label\.name == 'workflow-validation: dispatch'",
+     ' '.join(fork_if.split())),
+     'fork notice runs only on synchronize or the dispatch-label event')
+need(fork.get('concurrency', {}).get('group') == 'workflow-validate-fork-notice-${{ github.event.pull_request.number }}',
+     'fork notice has separate per-PR concurrency')
 need(analysis.get('concurrency', {}).get('group') == 'workflow-validate-${{ github.event.pull_request.number }}',
      'eligible analysis retains per-PR cancellation')
 steps = analysis.get('steps', [])
