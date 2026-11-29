@@ -47,7 +47,7 @@ def valid_model():
     return {
         "services": {
             "coturn": {
-                "image": "coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e",
+                "image": "coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01",
                 # Production inherits the image's Config.User (nobody:nogroup);
                 # no Compose `user` override is part of the ordinary model.
                 "command": [
@@ -78,7 +78,7 @@ def valid_container():
     # contract. Config.Env and unrelated/raw inspect data are intentionally absent.
     return {
         "Config": {
-            "Image": "coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e",
+            "Image": "coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01",
             "User": "nobody:nogroup",
             "Labels": {"com.docker.compose.project": "concordfixture", "com.docker.compose.service": "coturn"},
             "Cmd": list(valid_model()["services"]["coturn"]["command"]),

@@ -17,7 +17,7 @@ import time
 from typing import NoReturn
 
 
-IMAGE = "coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e"
+IMAGE = "coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01"
 CERT_ROOT = "/opt/concord/certs/coturn"
 CERT_TARGET = "/etc/coturn/certs"
 CERT_PATH = CERT_TARGET + "/cert.pem"
