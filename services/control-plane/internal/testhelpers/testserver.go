@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -715,12 +716,14 @@ func (ts *TestServer) CreateLegacyChannelOverride(t *testing.T, channelID, targe
 	t.Helper()
 
 	ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
-		_, err := tx.Exec(
+		if _, err := tx.Exec(
 			`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
 			 VALUES ($1, $2, $3, $4, $5, $6)`,
 			uuid.New().String(), channelID, targetType, targetID, allow, deny,
-		)
-		return err
+		); err != nil {
+			return fmt.Errorf("failed to create legacy channel override: %w", err)
+		}
+		return nil
 	})
 }
 
@@ -732,6 +735,8 @@ func (ts *TestServer) CreateLegacyChannelOverride(t *testing.T, channelID, targe
 // replica does not bypass CHECK constraints. The row survives the re-add
 // because a NOT VALID constraint is not checked against existing rows. If a
 // later migration changes or VALIDATEs these CHECKs, change this function.
+// An error from insert fails the test with the error's own text, so insert
+// should say what it was writing.
 func (ts *TestServer) WithNoAdminChecksDropped(t *testing.T, insert func(tx *sql.Tx) error) {
 	t.Helper()
 
@@ -748,8 +753,9 @@ func (ts *TestServer) WithNoAdminChecksDropped(t *testing.T, insert func(tx *sql
 			t.Fatalf("testhelpers: failed to drop no_admin constraint: %v", err)
 		}
 	}
+	// The callback's error names what it wrote; this adds only the prefix.
 	if err := insert(tx); err != nil {
-		t.Fatalf("testhelpers: failed to create legacy channel override: %v", err)
+		t.Fatalf("testhelpers: %v", err)
 	}
 	if _, err := tx.Exec(`ALTER TABLE channel_permission_overrides
 		ADD CONSTRAINT channel_permission_overrides_allow_no_admin CHECK ((allow & 4611686018427387904::bigint) = 0) NOT VALID,

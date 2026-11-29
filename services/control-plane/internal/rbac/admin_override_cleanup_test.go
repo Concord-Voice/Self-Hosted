@@ -15,6 +15,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -260,7 +261,10 @@ func (f *cleanupFixture) legacyMoveGrantRow(t *testing.T, channelID, userID stri
 				(id, channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
 			VALUES ($1, $2, 'user', $3, $4, 0, TRUE, 'move_granted', NOW())`,
 			id, channelID, userID, allow)
-		return err
+		if err != nil {
+			return fmt.Errorf("failed to create legacy move-grant row: %w", err)
+		}
+		return nil
 	})
 	return id
 }
@@ -1211,17 +1215,15 @@ func TestCleanup_UnlockFailureDiscardsLockConnection(t *testing.T) {
 		hook, hookDB := stmthook.Open(t)
 		r := newCleanupRunner(t, f.ts, hookDB)
 		// Fail the unlock before it is sent: the session keeps the lock.
-		hook.Arm([]string{"pg_advisory_unlock"}, nil, errors.New("injected unlock failure"))
+		lockPID := armLockHolderCapture(hook, f.ts.DB, errors.New("injected unlock failure"))
 
 		assert.Equal(t, msgCleanupComplete, r.runPass(t)["msg"])
 		seen, _ := hook.Report()
 		require.Equal(t, 1, seen, "the unlock was refused")
 		require.Len(t, r.withMsg(t, msgCleanupUnlockFailed), 1)
 		assert.Empty(t, r.withMsg(t, msgCleanupCloseFailed), "the discard's ErrConnDone is not logged")
-		requireLockConnDiscarded(t, hookDB)
+		requireLockConnDiscarded(t, f.ts.DB, hookDB, lockPID)
 
-		require.Eventually(t, func() bool { return cleanupAdvisoryLockHolders(t, f.ts.DB) == 0 },
-			5*time.Second, 20*time.Millisecond, "no pooled connection still holds the session lock")
 		other := newCleanupRunner(t, f.ts, f.ts.DB)
 		assert.Equal(t, msgCleanupComplete, other.runPass(t)["msg"],
 			"a pass on another connection takes the lock")
@@ -1231,7 +1233,9 @@ func TestCleanup_UnlockFailureDiscardsLockConnection(t *testing.T) {
 		f := newCleanupFixture(t)
 		hook, hookDB := stmthook.Open(t)
 		r := newCleanupRunner(t, f.ts, hookDB)
+		// The unlock runs for real; only its result is rewritten to false.
 		hook.ArmRowValue("pg_advisory_unlock", 0, false)
+		lockPID := armLockHolderCapture(hook, f.ts.DB, nil)
 
 		assert.Equal(t, msgCleanupComplete, r.runPass(t)["msg"])
 		require.Equal(t, 1, hook.RowValueHits())
@@ -1239,22 +1243,61 @@ func TestCleanup_UnlockFailureDiscardsLockConnection(t *testing.T) {
 		require.Len(t, failed, 1)
 		assert.Equal(t, false, failed[0]["released"])
 		assert.Empty(t, r.withMsg(t, msgCleanupCloseFailed))
-		// The unlock really ran here, so no session holds the lock whether or
-		// not the connection was discarded; only the pool can show the discard.
-		requireLockConnDiscarded(t, hookDB)
-		assert.Equal(t, 0, cleanupAdvisoryLockHolders(t, f.ts.DB))
+		// No session holds the lock here whether or not the connection was
+		// discarded, so only the lock session's backend exiting shows it.
+		requireLockConnDiscarded(t, f.ts.DB, hookDB, lockPID)
 	})
 }
 
+// armLockHolderCapture arms hook at the runner's unlock statement, before it
+// is sent, to record the backend pid of the session then holding the cleanup
+// lock: the runner's lock connection. fault, when non-nil, then fails the
+// unlock. The returned func reads the pid after the pass.
+func armLockHolderCapture(hook *stmthook.Hook, observer *sql.DB, fault error) func(t *testing.T) int {
+	var pid int
+	key := uint64(cleanupAdvisoryKey()) //nolint:gosec // bit-preserving
+	hook.Arm([]string{"pg_advisory_unlock"}, func() error {
+		return observer.QueryRow(`
+			SELECT pid FROM pg_locks
+			WHERE locktype = 'advisory' AND granted AND objsubid = 1
+			  AND classid::bigint = $1 AND objid::bigint = $2`,
+			int64(key>>32), int64(key&0xffffffff)).Scan(&pid) //nolint:gosec // 32-bit halves fit
+	}, fault)
+	return func(t *testing.T) int {
+		t.Helper()
+		seen, err := hook.Report()
+		require.Equal(t, 1, seen, "the unlock statement was reached")
+		require.NoError(t, err, "the lock holder was read while the lock was held")
+		require.NotZero(t, pid)
+		return pid
+	}
+}
+
 // requireLockConnDiscarded proves the pass closed its lock connection rather
-// than returning it to the pool. The pass ran its discovery on a pooled
-// connection and held its lock on a second, dedicated one at the same time,
-// so a pool that kept both has two open; a discard leaves the one.
-func requireLockConnDiscarded(t *testing.T, db *sql.DB) {
+// than returning it to the pool: the backend that held the lock exits, the
+// pass holds no connection, and a session on another pool can take the lock.
+func requireLockConnDiscarded(t *testing.T, observer, db *sql.DB, lockPID func(t *testing.T) int) {
 	t.Helper()
-	stats := db.Stats()
-	assert.Equal(t, 1, stats.OpenConnections, "the lock connection was closed, not pooled (stats %+v)", stats)
-	assert.Equal(t, 0, stats.InUse, "the pass returned every connection it used")
+	pid := lockPID(t)
+	assert.Eventually(t, func() bool {
+		var alive bool
+		err := observer.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1)`, pid).Scan(&alive)
+		return err == nil && !alive
+	}, 5*time.Second, 20*time.Millisecond, "the lock connection (backend %d) was closed, not pooled", pid)
+	assert.Equal(t, 0, db.Stats().InUse, "the pass returned every connection it used")
+
+	conn, err := observer.Conn(context.Background())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, conn.Close()) }()
+	var acquired, released bool
+	require.NoError(t, conn.QueryRowContext(context.Background(),
+		`SELECT pg_try_advisory_lock($1)`, cleanupAdvisoryKey()).Scan(&acquired))
+	assert.True(t, acquired, "a session on another pool takes the lock")
+	if acquired {
+		require.NoError(t, conn.QueryRowContext(context.Background(),
+			`SELECT pg_advisory_unlock($1)`, cleanupAdvisoryKey()).Scan(&released))
+		require.True(t, released)
+	}
 }
 
 // The audit rows have their own budget: a post-commit completion that runs
@@ -1299,7 +1342,7 @@ func TestCleanup_KeysetCursorPagesPastFailingBatch(t *testing.T) {
 			if _, err := tx.Exec(`
 				INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
 				VALUES ($1, $2, 'user', $3, $4, 0)`, uuid.NewString(), id, f.member.ID, cleanupBit62); err != nil {
-				return err
+				return fmt.Errorf("failed to create keyset test override for channel %s: %w", id, err)
 			}
 		}
 		return nil
@@ -1336,7 +1379,8 @@ func TestCleanup_KeysetCursorPagesPastFailingBatch(t *testing.T) {
 	assert.Equal(t, int64(0), lastAllow, "the channel after the failing batch is cleaned")
 
 	// The next pass finds the 100 failing channels: two queries for a batch of
-	// 50 to 100. With the first pass, that bounds the batch to 51..100.
+	// 51 to 100 (a batch of 50 takes three: 50, 50, then an empty page; a
+	// batch above 100 takes one). This pass alone bounds the batch to 51..100.
 	hook.Arm([]string{cleanupDiscoveryFragment, cleanupDiscoveryFragment, cleanupDiscoveryFragment}, nil, nil)
 	requirePassCounts(t, r.runPass(t), 100, 0, 100)
 	seen, _ = hook.Report()
@@ -1681,8 +1725,10 @@ func TestCategoryDeleteCascade_Bit62DenyStripsPairInline(t *testing.T) {
 		// Legacy state on the child: its copy also carries a bit-62 deny, and
 		// a role the member holds carries a bit-62 allow.
 		f.ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
-			_, err := tx.Exec(`UPDATE channel_permission_overrides SET deny = deny | $2 WHERE id = $1`, childRow, cleanupBit62)
-			return err
+			if _, err := tx.Exec(`UPDATE channel_permission_overrides SET deny = deny | $2 WHERE id = $1`, childRow, cleanupBit62); err != nil {
+				return fmt.Errorf("failed to add a legacy bit-62 deny to the child override: %w", err)
+			}
+			return nil
 		})
 		roleID := f.ts.CreateTestRole(t, f.serverID, "legacy-admin-cascade", 1, 0)
 		f.ts.AssignRoleToUser(t, f.serverID, f.member.ID, roleID)
