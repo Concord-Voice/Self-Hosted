@@ -2375,3 +2375,38 @@ func TestUpsertChannelOverride_AmbiguousCommitLogsUnconfirmedStrip(t *testing.T)
 		assert.NotContains(t, lines[0], key, "no bitfield in the line")
 	}
 }
+
+// Each pass logs the channels whose rows deny only the other type's view bit
+// (Phase 4 M8): one ERROR line with the class, the count and the channel ids,
+// before discovery. A text row with deny 9|10 and a voice row with deny 9 are
+// the negative controls, and drift never stops the pass from completing.
+func TestAdministratorOverrideCleanup_LogsViewBitDrift(t *testing.T) {
+	f := newCleanupFixture(t)
+	r := newCleanupRunner(t, f.ts, f.ts.DB)
+	viewVoice := int64(rbac.PermViewVoiceChannels)
+	drifted := f.textChannel(t, "drift-text")
+	bothViews := f.textChannel(t, "drift-control-text")
+	voice := f.ts.CreateVoiceChannel(t, f.serverID, "drift-control-voice")
+	for _, row := range []struct {
+		channelID string
+		deny      int64
+	}{{drifted, viewVoice}, {bothViews, viewVoice | cleanupViewText}, {voice, viewVoice}} {
+		_, err := f.ts.DB.Exec(`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+			VALUES (gen_random_uuid(), $1, 'user', $2, 0, $3)`, row.channelID, f.member.ID, row.deny)
+		require.NoError(t, err, "the CHECK admits a deny of bit 9 on any channel")
+	}
+
+	outcome := r.runPass(t)
+
+	assert.Equal(t, msgCleanupComplete, outcome["msg"], "drift never blocks completion")
+	var drift []map[string]any
+	for _, e := range r.entries(t) {
+		if e["failure_class"] == "admin_override_cleanup_view_bit_drift" {
+			drift = append(drift, e)
+		}
+	}
+	require.Len(t, drift, 1, "one drift line per pass")
+	assert.Equal(t, "ERROR", strings.ToUpper(fmt.Sprint(drift[0]["level"])))
+	assert.EqualValues(t, 1, drift[0]["count"])
+	assert.Equal(t, []any{drifted}, drift[0]["channel_ids"], "only the text row that denies bit 9 without bit 10")
+}

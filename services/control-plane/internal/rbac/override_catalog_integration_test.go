@@ -442,3 +442,43 @@ func TestCategorySync_VoiceChildKeepsVoiceBits(t *testing.T) {
 		assertVoiceCopy(t, f, voice)
 	})
 }
+
+// A bit-3 (Manage Channel) allow is in the PR 1 validator sets on purpose: it
+// is inert until PR 2 and is then a live channel-scope grant (D-M1, Phase 4
+// M7). Stage B accepts it on a text and on a voice channel, as an allow and as
+// a deny, and stores it unchanged.
+func TestChannelOverrideUpsert_AcceptsBit3Allow(t *testing.T) {
+	ts, owner, member, serverID := setupOwnerAndMember(t)
+	bit3 := int64(rbac.PermManageChannels)
+	require.Equal(t, int64(8), bit3, "setup: Manage Channel is bit 3")
+	for _, channelID := range []string{ts.CreateTestChannel(t, serverID, "bit3-text"), ts.CreateVoiceChannel(t, serverID, "bit3-voice")} {
+		w := putOverride(ts, channelOverridesPath(channelID), owner.AccessToken, member.ID, bitsJSON(bit3), bitsJSON(0))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var allow int64
+		require.NoError(t, ts.DB.QueryRow(
+			`SELECT allow FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, channelID, member.ID).Scan(&allow))
+		assert.Equal(t, bit3, allow, "the bit-3 allow is stored as written")
+	}
+}
+
+// A category's bit-3 allow survives the copy onto a synced text child and a
+// synced voice child: bit 3 is in both type sets (Phase 4 M7).
+func TestCategoryCopy_KeepsBit3Allow(t *testing.T) {
+	ts, owner, member, serverID := setupOwnerAndMember(t)
+	bit3 := int64(rbac.PermManageChannels)
+	catID := createTestCategory(t, ts, serverID, "bit3-category")
+	textID := ts.CreateTestChannel(t, serverID, "bit3-synced-text")
+	voiceID := ts.CreateVoiceChannel(t, serverID, "bit3-synced-voice")
+	assignChannelToCategory(t, ts, textID, catID, true)
+	assignChannelToCategory(t, ts, voiceID, catID, true)
+
+	w := putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, bitsJSON(bit3), bitsJSON(0))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	for _, channelID := range []string{textID, voiceID} {
+		var allow int64
+		require.NoError(t, ts.DB.QueryRow(
+			`SELECT allow FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, channelID, member.ID).Scan(&allow))
+		assert.Equal(t, bit3, allow, "the copy keeps the bit-3 allow")
+	}
+}
