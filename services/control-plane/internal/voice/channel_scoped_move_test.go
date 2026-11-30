@@ -8,14 +8,18 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	gorillaWS "github.com/gorilla/websocket"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -118,6 +122,104 @@ func (f delegateFixture) requireMoveRefused(t *testing.T, code int, body, dest s
 	assert.Equal(t, 0, auditMoveCount(t, f.ts, f.serverID, f.target.ID))
 }
 
+// moveChecked posts a Move and checks its stored and observable effect. The
+// server never rewrites voice_participants for a Move: it signals the target,
+// whose client rejoins at the destination. So an accepted move is observed as
+// the voice_move frame the target receives, and a refused move as the absence
+// of that frame with the target's participant row still at its source.
+func (f delegateFixture) moveChecked(t *testing.T, actor, target testhelpers.TestUser, from, dest string) (int, string) {
+	t.Helper()
+	return observeMove(t, f.ts, target, from, dest, func() (int, string) {
+		return f.move(t, actor, target.ID, dest)
+	})
+}
+
+// moveWatchers holds one live socket per (server fixture, user): the wire
+// helper admits exactly one client per user, and a test may observe several
+// moves for the same target.
+var moveWatchers sync.Map
+
+func moveWatcherKey(ts *testhelpers.TestServer, user testhelpers.TestUser) string {
+	return fmt.Sprintf("%p/%s", ts, user.ID)
+}
+
+func moveWatcher(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser) *gorillaWS.Conn {
+	t.Helper()
+	key := moveWatcherKey(ts, user)
+	if v, ok := moveWatchers.Load(key); ok {
+		if conn, isConn := v.(*gorillaWS.Conn); isConn {
+			return conn
+		}
+	}
+	conn := connectVoiceWireClient(t, ts, user)
+	moveWatchers.Store(key, conn)
+	t.Cleanup(func() { moveWatchers.Delete(key) })
+	return conn
+}
+
+func observeMove(t *testing.T, ts *testhelpers.TestServer, target testhelpers.TestUser, from, dest string, do func() (int, string)) (int, string) {
+	t.Helper()
+	conn := moveWatcher(t, ts, target)
+	code, body := do()
+	if code == http.StatusOK {
+		env := waitForVoiceWireType(t, conn, "voice_move")
+		assert.Equal(t, from, env.Data["from_channel_id"])
+		assert.Equal(t, dest, env.Data["to_channel_id"])
+	} else {
+		requireNoVoiceWireType(t, conn, "voice_move")
+		// The timeout that ends the negative window leaves the socket
+		// unreadable, so drop it. A user observed after a refusal needs a new
+		// identity (the wire helper admits one client per user).
+		moveWatchers.Delete(moveWatcherKey(ts, target))
+		_ = conn.Close()
+		requireParticipantAt(t, ts, from, target.ID)
+	}
+	assert.False(t, moveTempOverrideExists(t, ts, dest, target.ID), "a move into a joinable channel writes no temporary grant")
+	return code, body
+}
+
+// requireParticipantAt asserts the user still has a participant row in channelID.
+func requireParticipantAt(t *testing.T, ts *testhelpers.TestServer, channelID, userID string) {
+	t.Helper()
+	var n int
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT COUNT(*) FROM voice_participants WHERE channel_id = $1 AND user_id = $2`, channelID, userID).Scan(&n))
+	assert.Equal(t, 1, n, "the session must still be at its source channel")
+}
+
+// clearVoiceState removes the user's participant rows and enforcement sessions.
+func clearVoiceState(t *testing.T, ts *testhelpers.TestServer, userID string) {
+	t.Helper()
+	_, err := ts.DB.Exec(`DELETE FROM voice_participants WHERE user_id = $1`, userID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`DELETE FROM voice_enforcement_sessions WHERE user_id = $1`, userID)
+	require.NoError(t, err)
+}
+
+// requireDisconnectQueued asserts an accepted Disconnect queued exactly the
+// disconnect command for the target's session in channelID.
+func requireDisconnectQueued(t *testing.T, w *httptest.ResponseRecorder, ts *testhelpers.TestServer, targetID, channelID string) {
+	t.Helper()
+	requireOutboxQueued(t, w, http.StatusAccepted)
+	command := readServerOutboxCommand(t, ts.DB, targetID)
+	assert.Equal(t, "disconnect", command.Kind)
+	assert.Equal(t, "disconnect", command.Action)
+	assert.Contains(t, fmt.Sprint(command.ChannelID), channelID)
+	assertServerOutboxTarget(t, command)
+}
+
+// requireDisconnectRefused asserts the permission 403, that nothing was
+// queued, and that each session is still at its source.
+func requireDisconnectRefused(t *testing.T, w *httptest.ResponseRecorder, ts *testhelpers.TestServer, targetID string, sources ...string) {
+	t.Helper()
+	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.JSONEq(t, insufficientBody, w.Body.String())
+	requireNoServerOutboxCommands(t, ts.DB)
+	for _, ch := range sources {
+		requireParticipantAt(t, ts, ch, targetID)
+	}
+}
+
 // ---- Move ------------------------------------------------------------------
 
 // A channel-override allow of Move, with no server-scope Move, lets the actor
@@ -143,11 +245,16 @@ func TestMove_ChannelAllowWithoutServerMove(t *testing.T) {
 			// Without the allow on the destination: refused, pool passes
 			// because the actor can hold Move on other channels.
 			joinVoice(t, f.ts, from, f.target.ID)
-			code, body := f.move(t, f.delegate, f.target.ID, bare)
+			code, body := f.moveChecked(t, f.delegate, f.target, from, bare)
 			f.requireMoveRefused(t, code, body, bare)
 
 			// Allow on the source and the destination: accepted.
-			code, body = f.move(t, f.delegate, f.target.ID, to)
+			// A refusal leaves the watcher unusable, so the accepted move is
+			// observed on a second target.
+			second := f.ts.CreateTestUser(t, "mvcs_second_"+strings.ReplaceAll(tc.name, " ", "_"))
+			f.ts.AddMemberToServer(t, f.serverID, second.ID, roleMember)
+			joinVoice(t, f.ts, from, second.ID)
+			code, body = f.moveChecked(t, f.delegate, second, from, to)
 			assert.Equal(t, http.StatusOK, code, body)
 		})
 	}
@@ -158,7 +265,7 @@ func TestMove_ChannelAllowWithoutServerMove(t *testing.T) {
 		bareFrom := f.voiceChannel(t, "mvcs-src-bare")
 		f.allowMove(t, allowed)
 		joinVoice(t, f.ts, bareFrom, f.target.ID)
-		code, body := f.move(t, f.delegate, f.target.ID, allowed)
+		code, body := f.moveChecked(t, f.delegate, f.target, bareFrom, allowed)
 		f.requireMoveRefused(t, code, body, allowed)
 	})
 
@@ -167,20 +274,27 @@ func TestMove_ChannelAllowWithoutServerMove(t *testing.T) {
 		from := f.voiceChannel(t, "mvcs-none-from")
 		to := f.voiceChannel(t, "mvcs-none-to")
 		joinVoice(t, f.ts, from, f.target.ID)
-		code, body := f.move(t, f.delegate, f.target.ID, to)
+		code, body := f.moveChecked(t, f.delegate, f.target, from, to)
 		f.requireMoveRefused(t, code, body, to)
 	})
 }
 
-// A channel deny of Move refuses an actor who holds Move at server scope and
-// one who holds it by a channel allow; the same actor moves once the deny is
-// absent.
 func TestMove_ChannelDenyBlocks(t *testing.T) {
 	t.Run("server-scope Move narrowed by a destination deny", func(t *testing.T) {
 		f := newMoveFixture(t, "mvdb_srv", true)
 		f.ts.CreateChannelOverride(t, f.to, "user", f.mover.ID, 0, int64(rbac.PermMoveMembers))
-		code, body := f.move(t, f.mover, f.target.ID, f.to)
+		code, body := observeMove(t, f.ts, f.target, f.from, f.to, func() (int, string) {
+			return f.move(t, f.mover, f.target.ID, f.to)
+		})
 		f.requireRefusedNoGrant(t, code, body)
+	})
+
+	t.Run("control: server-scope Move without a deny moves", func(t *testing.T) {
+		f := newMoveFixture(t, "mvdb_srvctl", true)
+		code, body := observeMove(t, f.ts, f.target, f.from, f.to, func() (int, string) {
+			return f.move(t, f.mover, f.target.ID, f.to)
+		})
+		assert.Equal(t, http.StatusOK, code, body)
 	})
 
 	t.Run("channel allow and deny on the destination: deny wins", func(t *testing.T) {
@@ -191,7 +305,7 @@ func TestMove_ChannelDenyBlocks(t *testing.T) {
 		f.allowMoveViaRole(t, to)
 		f.ts.CreateChannelOverride(t, to, "user", f.delegate.ID, 0, int64(rbac.PermMoveMembers))
 		joinVoice(t, f.ts, from, f.target.ID)
-		code, body := f.move(t, f.delegate, f.target.ID, to)
+		code, body := f.moveChecked(t, f.delegate, f.target, from, to)
 		f.requireMoveRefused(t, code, body, to)
 	})
 
@@ -203,7 +317,7 @@ func TestMove_ChannelDenyBlocks(t *testing.T) {
 		f.allowMoveViaRole(t, from)
 		f.ts.CreateChannelOverride(t, from, "user", f.delegate.ID, 0, int64(rbac.PermMoveMembers))
 		joinVoice(t, f.ts, from, f.target.ID)
-		code, body := f.move(t, f.delegate, f.target.ID, to)
+		code, body := f.moveChecked(t, f.delegate, f.target, from, to)
 		f.requireMoveRefused(t, code, body, to)
 	})
 
@@ -214,7 +328,7 @@ func TestMove_ChannelDenyBlocks(t *testing.T) {
 		f.allowMove(t, from)
 		f.allowMove(t, to)
 		joinVoice(t, f.ts, from, f.target.ID)
-		code, body := f.move(t, f.delegate, f.target.ID, to)
+		code, body := f.moveChecked(t, f.delegate, f.target, from, to)
 		assert.Equal(t, http.StatusOK, code, body)
 	})
 }
@@ -231,12 +345,12 @@ func TestMove_SelfMoveUnchanged(t *testing.T) {
 	joinVoice(t, f.ts, from, f.delegate.ID)
 	joinVoice(t, f.ts, from, f.target.ID)
 
-	code, body := f.move(t, f.delegate, f.delegate.ID, to)
+	code, body := f.moveChecked(t, f.delegate, f.delegate, from, to)
 	assert.Equal(t, http.StatusOK, code, body)
 	assert.False(t, moveTempOverrideExists(t, f.ts, to, f.delegate.ID), "self-move must not insert a temp grant")
 	assert.Equal(t, 0, auditMoveCount(t, f.ts, f.serverID, f.delegate.ID), "a self-move is never audited")
 
-	code, body = f.move(t, f.delegate, f.target.ID, to)
+	code, body = f.moveChecked(t, f.delegate, f.target, from, to)
 	f.requireMoveRefused(t, code, body, to)
 }
 
@@ -259,47 +373,54 @@ func TestMove_LegacyAdminBitNeverStandsInForMove(t *testing.T) {
 	t.Run("control: real Move allows move", func(t *testing.T) {
 		f, okFrom, okTo, _ := build(t, "mvlg_ctl")
 		joinVoice(t, f.ts, okFrom, f.target.ID)
-		code, body := f.move(t, f.delegate, f.target.ID, okTo)
+		code, body := f.moveChecked(t, f.delegate, f.target, okFrom, okTo)
 		assert.Equal(t, http.StatusOK, code, body)
 	})
 	t.Run("destination", func(t *testing.T) {
 		f, okFrom, _, legacy := build(t, "mvlg_dst")
 		joinVoice(t, f.ts, okFrom, f.target.ID)
-		code, body := f.move(t, f.delegate, f.target.ID, legacy)
+		code, body := f.moveChecked(t, f.delegate, f.target, okFrom, legacy)
 		f.requireMoveRefused(t, code, body, legacy)
 	})
 	t.Run("source", func(t *testing.T) {
 		f, _, okTo, legacy := build(t, "mvlg_src")
 		joinVoice(t, f.ts, legacy, f.target.ID)
-		code, body := f.move(t, f.delegate, f.target.ID, okTo)
+		code, body := f.moveChecked(t, f.delegate, f.target, legacy, okTo)
 		f.requireMoveRefused(t, code, body, okTo)
 	})
 }
 
-// A role that holds bit 62 (a real Administrator) keeps its bypass on all
-// three routes, with no channel allow anywhere.
 func TestChannelScopedMove_AdministratorRoleKeepsBypass(t *testing.T) {
 	f := newDelegateFixture(t, "cs_admin")
 	admin := f.ts.CreateTestUser(t, "cs_admin_admin")
 	f.ts.AddMemberToServer(t, f.serverID, admin.ID, roleMember)
 	f.ts.AssignRoleToUser(t, f.serverID, admin.ID,
 		f.ts.CreateTestRole(t, f.serverID, "Admin", 20, int64(rbac.PermAdministrator)))
-	from := f.voiceChannel(t, "cs-admin-from")
-	to := f.voiceChannel(t, "cs-admin-to")
-	joinVoice(t, f.ts, from, f.target.ID)
 
-	code, body := f.move(t, admin, f.target.ID, to)
-	assert.Equal(t, http.StatusOK, code, "move: "+body)
+	for _, actor := range []struct {
+		name string
+		user testhelpers.TestUser
+	}{{"administrator-role", admin}, {"owner", f.owner}} {
+		t.Run(actor.name, func(t *testing.T) {
+			clearVoiceState(t, f.ts, f.target.ID)
+			from := f.voiceChannel(t, "cs-"+actor.name+"-from")
+			to := f.voiceChannel(t, "cs-"+actor.name+"-to")
+			joinVoice(t, f.ts, from, f.target.ID)
 
-	seedOutboxVoiceSession(t, f.ts, from, f.target.ID)
-	w := f.disconnect(t, admin, f.target.ID)
-	requireOutboxQueued(t, w, http.StatusAccepted)
+			code, body := f.moveChecked(t, actor.user, f.target, from, to)
+			assert.Equal(t, http.StatusOK, code, "move: "+body)
 
-	grantCh := f.voiceChannel(t, "cs-admin-grant")
-	seedTempGrant(t, f.ts, f.serverID, grantCh, f.target.ID)
-	w = f.revoke(t, admin, f.target.ID, grantCh)
-	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.False(t, tempOverrideExists(t, f.ts.DB, grantCh, f.target.ID))
+			seedOutboxVoiceSession(t, f.ts, from, f.target.ID)
+			w := f.disconnect(t, actor.user, f.target.ID)
+			requireOutboxQueued(t, w, http.StatusAccepted)
+
+			grantCh := f.voiceChannel(t, "cs-"+actor.name+"-grant")
+			seedTempGrant(t, f.ts, f.serverID, grantCh, f.target.ID)
+			w = f.revoke(t, actor.user, f.target.ID, grantCh)
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.False(t, tempOverrideExists(t, f.ts.DB, grantCh, f.target.ID))
+		})
+	}
 }
 
 // Mute and Deafen keep the server-scope check: a channel Move allow does not
@@ -327,8 +448,6 @@ func TestMute_ChannelMoveAllowDoesNotGrantMute(t *testing.T) {
 
 // ---- Disconnect ------------------------------------------------------------
 
-// A channel allow of Move lets the actor disconnect a member whose session is
-// in that channel and not one in a channel without it.
 func TestDisconnect_ChannelScopedMove(t *testing.T) {
 	f := newDelegateFixture(t, "dccs")
 	allowed := f.voiceChannel(t, "dccs-allowed")
@@ -339,18 +458,13 @@ func TestDisconnect_ChannelScopedMove(t *testing.T) {
 	joinVoice(t, f.ts, bare, f.target.ID)
 	seedOutboxVoiceSession(t, f.ts, bare, f.target.ID)
 	w := f.disconnect(t, f.delegate, f.target.ID)
-	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
-	assert.JSONEq(t, insufficientBody, w.Body.String())
-	requireNoServerOutboxCommands(t, f.ts.DB)
+	requireDisconnectRefused(t, w, f.ts, f.target.ID, bare)
 
-	_, err := f.ts.DB.Exec(`DELETE FROM voice_participants WHERE channel_id = $1 AND user_id = $2`, bare, f.target.ID)
-	require.NoError(t, err)
+	clearVoiceState(t, f.ts, f.target.ID)
 	joinVoice(t, f.ts, allowed, f.target.ID)
 	seedOutboxVoiceSession(t, f.ts, allowed, f.target.ID)
 	w = f.disconnect(t, f.delegate, f.target.ID)
-	requireOutboxQueued(t, w, http.StatusAccepted)
-	command := readServerOutboxCommand(t, f.ts.DB, f.target.ID)
-	assert.Equal(t, "disconnect", command.Kind)
+	requireDisconnectQueued(t, w, f.ts, f.target.ID, allowed)
 }
 
 func TestDisconnect_ChannelScopedMove_RoleOverride(t *testing.T) {
@@ -360,7 +474,35 @@ func TestDisconnect_ChannelScopedMove_RoleOverride(t *testing.T) {
 	joinVoice(t, f.ts, allowed, f.target.ID)
 	seedOutboxVoiceSession(t, f.ts, allowed, f.target.ID)
 	w := f.disconnect(t, f.delegate, f.target.ID)
-	requireOutboxQueued(t, w, http.StatusAccepted)
+	requireDisconnectQueued(t, w, f.ts, f.target.ID, allowed)
+}
+
+// One session in a channel where the actor holds Move and another in a visible
+// channel where it does not: the whole call is refused and both sessions stay.
+func TestDisconnect_MixedSessionsRefusedWhole(t *testing.T) {
+	f := newDelegateFixture(t, "dcmix")
+	allowed := f.voiceChannel(t, "dcmix-allowed")
+	bare := f.voiceChannel(t, "dcmix-bare")
+	f.allowMove(t, allowed)
+	joinVoice(t, f.ts, allowed, f.target.ID)
+	joinVoice(t, f.ts, bare, f.target.ID)
+	seedOutboxVoiceSession(t, f.ts, allowed, f.target.ID)
+	_, err := f.ts.DB.Exec(`
+		INSERT INTO voice_enforcement_sessions
+			(session_generation, node_boot_id, room_id, room_kind, user_id, credential_epoch, socket_id)
+		VALUES ($1, $2, $3, 'channel', $4, '', $5)
+	`, uuid.NewString(), outboxNodeBootID, bare, f.target.ID, outboxSocketID+"-second")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = f.ts.DB.Exec(`DELETE FROM voice_enforcement_sessions WHERE user_id = $1`, f.target.ID)
+	})
+
+	w := f.disconnect(t, f.delegate, f.target.ID)
+	requireDisconnectRefused(t, w, f.ts, f.target.ID, allowed, bare)
+	var sessions int
+	require.NoError(t, f.ts.DB.QueryRow(
+		`SELECT COUNT(*) FROM voice_enforcement_sessions WHERE user_id = $1`, f.target.ID).Scan(&sessions))
+	assert.Equal(t, 2, sessions, "both sessions are unchanged")
 }
 
 // A session in a channel the actor cannot see is dropped by the session
@@ -398,9 +540,7 @@ func TestDisconnect_LegacyAdminBitRefused(t *testing.T) {
 	seedOutboxVoiceSession(t, f.ts, legacy, f.target.ID)
 
 	w := f.disconnect(t, f.delegate, f.target.ID)
-	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
-	assert.JSONEq(t, insufficientBody, w.Body.String())
-	requireNoServerOutboxCommands(t, f.ts.DB)
+	requireDisconnectRefused(t, w, f.ts, f.target.ID, legacy)
 }
 
 // ---- Revoke Temporary Access -----------------------------------------------
@@ -423,6 +563,24 @@ func TestRevokeTempAccess_ChannelScopedMove(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.False(t, tempOverrideExists(t, f.ts.DB, allowed, f.target.ID))
 	assert.Equal(t, 1, keyRevocationCount(t, f.ts.DB, allowed))
+}
+
+// An actor who holds Move on the channel but cannot see it is refused by the
+// pool preflight with the existing 403 body, before any transaction begins.
+func TestRevokeTempAccess_MoveWithoutViewRefused(t *testing.T) {
+	f := newDelegateFixture(t, "tarnv")
+	ch := f.voiceChannel(t, "tarnv-ch")
+	f.ts.CreateChannelOverride(t, ch, "user", f.delegate.ID, int64(rbac.PermMoveMembers), int64(rbac.PermViewVoiceChannels))
+	seedTempGrant(t, f.ts, f.serverID, ch, f.target.ID)
+	router, counter, _ := countingHandler(t, f.ts)
+
+	code, body := doModeration(t, router, f.delegate.ID, f.serverID, f.target.ID,
+		moderationCall{"revoke", http.MethodDelete, "/temp-access", map[string]string{"channel_id": ch}})
+	assert.Equal(t, http.StatusForbidden, code, body)
+	assert.Equal(t, insufficientBody, body)
+	assert.Zero(t, counter.n.Load(), "the preflight refuses before BeginTx")
+	assert.True(t, tempOverrideExists(t, f.ts.DB, ch, f.target.ID), "a refused revoke must leave the grant")
+	assert.Equal(t, 0, keyRevocationCount(t, f.ts.DB, ch))
 }
 
 func TestRevokeTempAccess_LegacyAdminBitRefused(t *testing.T) {
@@ -559,7 +717,7 @@ func (c *countingConn) IsValid() bool {
 
 // countingHandler builds a voice handler whose pool counts BeginTx calls and
 // returns a router with the three Move Members routes.
-func countingHandler(t *testing.T, ts *testhelpers.TestServer) (*gin.Engine, *beginCounter) {
+func countingHandler(t *testing.T, ts *testhelpers.TestServer) (*gin.Engine, *beginCounter, *sql.DB) {
 	t.Helper()
 	inner, err := pq.NewConnector(os.Getenv("DATABASE_URL"))
 	require.NoError(t, err)
@@ -572,7 +730,7 @@ func countingHandler(t *testing.T, ts *testhelpers.TestServer) (*gin.Engine, *be
 		DB:       db,
 		Log:      log,
 		Cfg:      &config.Config{},
-		Resolver: rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), log),
+		Resolver: rbac.NewResolver(db, rbac.NewPermissionCache(ts.Redis), log),
 		Redis:    ts.Redis,
 	})
 	gin.SetMode(gin.TestMode)
@@ -586,7 +744,7 @@ func countingHandler(t *testing.T, ts *testhelpers.TestServer) (*gin.Engine, *be
 	router.POST("/servers/:id/voice/:userId/move", h.ServerMove)
 	router.POST("/servers/:id/voice/:userId/disconnect", h.ServerDisconnect)
 	router.DELETE("/servers/:id/voice/:userId/temp-access", h.RevokeTempAccess)
-	return router, counter
+	return router, counter, db
 }
 
 type moderationCall struct {
@@ -596,13 +754,16 @@ type moderationCall struct {
 
 func doModeration(t *testing.T, router *gin.Engine, actorID, serverID, targetID string, call moderationCall) (int, string) {
 	t.Helper()
-	var reader *bytes.Reader
-	if call.body != nil {
-		raw, err := json.Marshal(call.body)
+	reader := bytes.NewReader(nil)
+	switch b := call.body.(type) {
+	case nil:
+	case string:
+		// A string body is sent as raw bytes, so a malformed document stays malformed.
+		reader = bytes.NewReader([]byte(b))
+	default:
+		raw, err := json.Marshal(b)
 		require.NoError(t, err)
 		reader = bytes.NewReader(raw)
-	} else {
-		reader = bytes.NewReader(nil)
 	}
 	req := httptest.NewRequest(call.method, "/servers/"+serverID+"/voice/"+targetID+call.suffix, reader)
 	req.Header.Set("Content-Type", "application/json")
@@ -614,13 +775,9 @@ func doModeration(t *testing.T, router *gin.Engine, actorID, serverID, targetID 
 
 func TestBeginCounter_CountsTransactions(t *testing.T) {
 	ts := setupTS(t)
-	_, counter := countingHandler(t, ts)
+	_, counter, db := countingHandler(t, ts)
 	require.Zero(t, counter.n.Load())
 
-	inner, err := pq.NewConnector(os.Getenv("DATABASE_URL"))
-	require.NoError(t, err)
-	db := sql.OpenDB(countingConnector{inner: inner, counter: counter})
-	t.Cleanup(func() { _ = db.Close() })
 	var one int
 	require.NoError(t, db.QueryRow(`SELECT 1`).Scan(&one))
 	assert.Zero(t, counter.n.Load(), "a plain read opens no transaction")
@@ -639,7 +796,11 @@ func requireRefusedBeforeBeginTx(t *testing.T, tag string, calls func(f delegate
 	to := f.voiceChannel(t, tag+"-to")
 	joinVoice(t, f.ts, from, f.target.ID)
 	seedOutboxVoiceSession(t, f.ts, from, f.target.ID)
-	router, counter := countingHandler(t, f.ts)
+	senior := f.ts.CreateTestUser(t, tag+"_senior")
+	f.ts.AddMemberToServer(t, f.serverID, senior.ID, roleMember)
+	f.ts.AssignRoleToUser(t, f.serverID, senior.ID, f.ts.CreateTestRole(t, f.serverID, "Senior", 10, 0))
+	outsider := f.ts.CreateTestUser(t, tag+"_outsider")
+	router, counter, _ := countingHandler(t, f.ts)
 
 	// The delegate has no Move on any channel of this server: the pool refuses.
 	for _, call := range calls(f, from, to) {
@@ -647,6 +808,22 @@ func requireRefusedBeforeBeginTx(t *testing.T, tag string, calls func(f delegate
 			code, body := doModeration(t, router, f.delegate.ID, f.serverID, f.target.ID, call)
 			assert.Equal(t, http.StatusForbidden, code, body)
 			assert.JSONEq(t, insufficientBody, body)
+		})
+	}
+
+	// Pool order: membership, then the permission step, then hierarchy. A
+	// member with no Move below a more senior target gets the permission 403,
+	// not a hierarchy answer; a non-member gets the membership 403.
+	for _, call := range calls(f, from, to) {
+		t.Run("no Move below senior target/"+call.name, func(t *testing.T) {
+			code, body := doModeration(t, router, other.ID, f.serverID, senior.ID, call)
+			assert.Equal(t, http.StatusForbidden, code, body)
+			assert.Equal(t, insufficientBody, body)
+		})
+		t.Run("non-member/"+call.name, func(t *testing.T) {
+			code, body := doModeration(t, router, outsider.ID, f.serverID, f.target.ID, call)
+			assert.Equal(t, http.StatusForbidden, code, body)
+			assert.Equal(t, notMemberBody, body)
 		})
 	}
 	assert.Zero(t, counter.n.Load(), "the refusal must come before BeginTx")
@@ -729,7 +906,7 @@ func TestMove_CrossServerMoveRoleFailsPoolCheck(t *testing.T) {
 	from := f.voiceChannel(t, "mvxs-from")
 	to := f.voiceChannel(t, "mvxs-to")
 	joinVoice(t, f.ts, from, f.target.ID)
-	router, counter := countingHandler(t, f.ts)
+	router, counter, _ := countingHandler(t, f.ts)
 	code, body := doModeration(t, router, f.delegate.ID, f.serverID, f.target.ID,
 		moderationCall{"move", http.MethodPost, "/move", map[string]string{"target_channel_id": to}})
 	assert.Equal(t, http.StatusForbidden, code, body)
