@@ -478,6 +478,23 @@ func TestChannelOverrideUpsert_AcceptsBit3Allow(t *testing.T) {
 	}
 }
 
+// Bit 30 (Manage Permissions) is in the text catalog: a bit-30-only write on a
+// text channel is accepted and stored as written, in allow and in deny.
+func TestChannelOverrideUpsert_AcceptsBit30OnlyOnTextChannel(t *testing.T) {
+	ts, owner, member, serverID := setupOwnerAndMember(t)
+	bit30 := int64(rbac.PermManageChannelPermissions)
+	require.Equal(t, int64(1)<<30, bit30, "setup: Manage Permissions is bit 30")
+	channelID := ts.CreateTestChannel(t, serverID, "bit30-text")
+	for _, bits := range [][2]int64{{bit30, 0}, {0, bit30}} {
+		w := putOverride(ts, channelOverridesPath(channelID), owner.AccessToken, member.ID, bitsJSON(bits[0]), bitsJSON(bits[1]))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var allow, deny int64
+		require.NoError(t, ts.DB.QueryRow(
+			`SELECT allow, deny FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, channelID, member.ID).Scan(&allow, &deny))
+		assert.Equal(t, bits, [2]int64{allow, deny}, "the bit-30 row is stored as written")
+	}
+}
+
 // The exported category copy refuses to delete a bit-62 row its caller did not
 // collect, and refuses before any DML: the row is still there inside the
 // transaction and after its rollback (Phase 4 M4, re-review M-1).

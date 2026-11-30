@@ -196,9 +196,12 @@ func TestChannelPermissionsWithCandidate_MatchesPostWriteResolve(t *testing.T) {
 		enforcing    bool
 		wantBypass   bool
 		wantMaskDiff bool
+		enrolled     bool // the actor has an inline MFA factor, so the mask is a no-op
 	}{
 		{name: "member", base: func(rng *rand.Rand) Permission { return randomCatalogBits(rng) | PermSendMessages }},
 		{name: "member on an enforcing server, unenrolled", enforcing: true, wantMaskDiff: true,
+			base: func(rng *rand.Rand) Permission { return randomCatalogBits(rng) | PermSendMessages }},
+		{name: "member on an enforcing server, MFA-enrolled", enforcing: true, enrolled: true,
 			base: func(rng *rand.Rand) Permission { return randomCatalogBits(rng) | PermSendMessages }},
 		{name: "administrator", wantBypass: true, base: func(*rand.Rand) Permission { return PermAdministrator | PermSendMessages }},
 		{name: "owner", owner: true, wantBypass: true, base: func(*rand.Rand) Permission { return PermSendMessages }},
@@ -209,6 +212,11 @@ func TestChannelPermissionsWithCandidate_MatchesPostWriteResolve(t *testing.T) {
 			rng := rand.New(rand.NewPCG(candidatePropertySeed, candidatePropertySeed))
 			f := newCandidateFixture(t, sc.base(rng), sc.owner, sc.enforcing)
 			ctx := context.Background()
+			if sc.enrolled {
+				_, err := f.db.Exec(`INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key) VALUES ($1, $2, $3)`,
+					f.actorID, []byte("cred-"+uuid.NewString()), []byte("test-public-key"))
+				require.NoError(t, err)
+			}
 			targets := []candidateTarget{
 				{"actor user", "user", f.actorID, true},
 				{"held role", "role", f.heldRole, true},
@@ -218,6 +226,14 @@ func TestChannelPermissionsWithCandidate_MatchesPostWriteResolve(t *testing.T) {
 			}
 
 			var changed, unchanged, noEffectChecked, gained30, maskDiffers int
+			// cells[upsert][applies]: every (write kind x applying) cell is drawn.
+			var cells [2][2]int
+			b2i := func(b bool) int {
+				if b {
+					return 1
+				}
+				return 0
+			}
 			for i := 0; i < 80; i++ {
 				channelID := f.channels[rng.IntN(len(f.channels))]
 				_, err := f.db.Exec(`DELETE FROM channel_permission_overrides WHERE channel_id = $1`, channelID)
@@ -234,6 +250,7 @@ func TestChannelPermissionsWithCandidate_MatchesPostWriteResolve(t *testing.T) {
 					cand.next = &overrideBits{allow: randomCatalogBits(rng), deny: randomCatalogBits(rng)}
 				}
 				label := fmt.Sprintf("iteration %d, %s, upsert=%t", i, tg.name, cand.next != nil)
+				cells[b2i(cand.next != nil)][b2i(tg.applies)]++
 
 				preSnapshot := f.snapshot(t, channelID)
 				preTx := f.resolveTx(t, channelID)
@@ -287,6 +304,10 @@ func TestChannelPermissionsWithCandidate_MatchesPostWriteResolve(t *testing.T) {
 				assert.Zero(t, changed, "bypass actors never change")
 				return
 			}
+			assert.Positive(t, cells[1][1], "upsert on an applying target was drawn")
+			assert.Positive(t, cells[1][0], "upsert on a non-applying target was drawn")
+			assert.Positive(t, cells[0][1], "delete on an applying target was drawn")
+			assert.Positive(t, cells[0][0], "delete on a non-applying target was drawn")
 			assert.Positive(t, changed, "some candidates changed the actor's permissions")
 			assert.Positive(t, unchanged, "some candidates did not")
 			assert.Positive(t, noEffectChecked, "non-applying targets were exercised")

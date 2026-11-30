@@ -1,0 +1,170 @@
+package rbac
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestDelegatedOverrideDecision_Table pins rules R1-R7 of spec §7.2 on the pure
+// decision. Every refusing row asserts the specific rule sentinel and the
+// parent with errors.Is, and that no other rule's sentinel matches, so a rule
+// that fires in place of another is caught. Messages are never compared.
+func TestDelegatedOverrideDecision_Table(t *testing.T) {
+	const (
+		send  = PermSendMessages
+		view  = PermViewTextChannels
+		bit3  = PermManageChannels
+		bit30 = PermManageChannelPermissions
+		bit62 = PermAdministrator
+	)
+	held := send | view | bit30 // what a delegated actor typically holds
+	role := overrideTarget{targetType: "role", position: 1, actorMaxPosition: 5}
+	allRole := overrideTarget{targetType: "role", isDefault: true, position: 0, actorMaxPosition: 5}
+	user := overrideTarget{targetType: "user", actorOutranks: true}
+	bits := func(allow, deny Permission) *overrideBits { return &overrideBits{allow: allow, deny: deny} }
+	none := overrideBits{}
+
+	allSentinels := []error{
+		errDelegationR2ChangesManagerBit, errDelegationR3RowCarriesManagerBit, errDelegationR4ChangedBitNotHeld,
+		errDelegationR5SelfGain, errDelegationR6TargetIsActor, errDelegationR6TargetNotOutranked,
+		errDelegationR7RoleNotBelowActor, errDelegationUnknownTargetType,
+	}
+
+	rows := []struct {
+		name                        string
+		masked, rawBefore, rawAfter Permission
+		prior                       overrideBits
+		next                        *overrideBits
+		target                      overrideTarget
+		want                        error // nil means the write passes
+	}{
+		// Passing controls.
+		{name: "pass: role upsert of a held bit", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0), target: role},
+		{name: "pass: role upsert that denies a held bit", masked: held, rawBefore: held, rawAfter: held - send, prior: none, next: bits(0, send), target: role},
+		{name: "pass: user outranked", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0), target: user},
+		{name: "pass: @all write of a held bit", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(0, view), target: allRole},
+		{name: "pass: @all passes whatever the positions", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0),
+			target: overrideTarget{targetType: "role", isDefault: true, position: 9, actorMaxPosition: 0}},
+		{name: "pass: role strictly lower", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0),
+			target: overrideTarget{targetType: "role", position: 4, actorMaxPosition: 5}},
+		{name: "pass: delete of a row whose bits the actor holds", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: send, deny: view}, next: nil, target: role},
+		{name: "pass: no-op write on a role the actor outranks", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: send}, next: bits(send, 0), target: role},
+
+		// R2: the write changes bit 3, 30 or 62.
+		{name: "R2: bit 62 allow added", masked: held | bit62, rawBefore: held, rawAfter: held, prior: none, next: bits(bit62, 0), target: role,
+			want: errDelegationR2ChangesManagerBit},
+		{name: "R2: bit 62 deny added", masked: held | bit62, rawBefore: held, rawAfter: held, prior: none, next: bits(0, bit62), target: role,
+			want: errDelegationR2ChangesManagerBit},
+		{name: "R2: bit 3 allow added", masked: held | bit3, rawBefore: held, rawAfter: held, prior: none, next: bits(bit3, 0), target: role,
+			want: errDelegationR2ChangesManagerBit},
+		{name: "R2: bit 30 deny added", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(0, bit30), target: role,
+			want: errDelegationR2ChangesManagerBit},
+		{name: "R2: bits 3 and 30 together", masked: held | bit3, rawBefore: held, rawAfter: held, prior: none, next: bits(bit3|bit30, 0), target: role,
+			want: errDelegationR2ChangesManagerBit},
+		{name: "R2: bit 3 and 30 added next to a harmless bit", masked: held | bit3, rawBefore: held, rawAfter: held, prior: none,
+			next: bits(send|bit3, bit30), target: role, want: errDelegationR2ChangesManagerBit},
+		{name: "R2: a legacy bit-62 deny removed by an edit", masked: held | bit62, rawBefore: held, rawAfter: held,
+			prior: overrideBits{deny: bit62}, next: bits(send, 0), target: role, want: errDelegationR2ChangesManagerBit},
+
+		// R3: the stored row carries bit 3, 30 or 62 (changed or not).
+		{name: "R3: stored bit 62 allow, only bit 11 edited", masked: held | bit62, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: bit62}, next: bits(bit62|send, 0), target: role, want: errDelegationR3RowCarriesManagerBit},
+		{name: "R3: stored bit 3, unchanged by the edit", masked: held | bit3, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: bit3}, next: bits(bit3|send, 0), target: role, want: errDelegationR3RowCarriesManagerBit},
+		{name: "R3: stored bit 30 deny, unchanged by the edit", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{deny: bit30}, next: bits(send, bit30), target: role, want: errDelegationR3RowCarriesManagerBit},
+		{name: "R3: stored bit 3 and 30, no-op write", masked: held | bit3, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: bit3 | bit30}, next: bits(bit3|bit30, 0), target: role, want: errDelegationR3RowCarriesManagerBit},
+
+		// R4: the actor holds every changed bit.
+		{name: "R4: changed allow bit not held", masked: send, rawBefore: send, rawAfter: send, prior: none, next: bits(view, 0), target: role,
+			want: errDelegationR4ChangedBitNotHeld},
+		{name: "R4: changed deny bit not held", masked: send, rawBefore: send, rawAfter: send, prior: none, next: bits(0, view), target: role,
+			want: errDelegationR4ChangedBitNotHeld},
+		{name: "R4: delete of a row carrying a bit not held", masked: send, rawBefore: send, rawAfter: send,
+			prior: overrideBits{allow: send, deny: view}, next: nil, target: role, want: errDelegationR4ChangedBitNotHeld},
+		{name: "R4: bit 62 in actorMasked confers no other bit", masked: bit62, rawBefore: bit62, rawAfter: bit62, prior: none, next: bits(send, 0), target: role,
+			want: errDelegationR4ChangedBitNotHeld},
+		{name: "R4: @all write of a bit the actor lacks", masked: send, rawBefore: send, rawAfter: send, prior: none, next: bits(view, 0), target: allRole,
+			want: errDelegationR4ChangedBitNotHeld},
+
+		// R5: no self-gain on the raw values.
+		{name: "R5: delete frees the actor", masked: held, rawBefore: held - send, rawAfter: held,
+			prior: overrideBits{deny: send}, next: nil, target: role, want: errDelegationR5SelfGain},
+		{name: "R5: @all deny removal frees the actor", masked: held, rawBefore: held - send, rawAfter: held,
+			prior: overrideBits{deny: send}, next: bits(0, 0), target: allRole, want: errDelegationR5SelfGain},
+		{name: "R5: write gains a bit the actor lacked before", masked: held, rawBefore: send, rawAfter: send | view,
+			prior: none, next: bits(view, 0), target: role, want: errDelegationR5SelfGain},
+
+		// R6: user target.
+		{name: "R6: no-op write to the actor's own user row", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: send}, next: bits(send, 0), target: overrideTarget{targetType: "user", isActor: true, actorOutranks: true},
+			want: errDelegationR6TargetIsActor},
+		{name: "R6: the actor targeting themself, not outranked", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0),
+			target: overrideTarget{targetType: "user", isActor: true}, want: errDelegationR6TargetIsActor},
+		{name: "R6: user target not outranked", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0),
+			target: overrideTarget{targetType: "user"}, want: errDelegationR6TargetNotOutranked},
+		{name: "R6: delete on a user target not outranked", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: send}, next: nil, target: overrideTarget{targetType: "user"}, want: errDelegationR6TargetNotOutranked},
+
+		// R7: role target strictly below the actor's highest role.
+		{name: "R7: equal position", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0),
+			target: overrideTarget{targetType: "role", position: 5, actorMaxPosition: 5}, want: errDelegationR7RoleNotBelowActor},
+		{name: "R7: higher position", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0),
+			target: overrideTarget{targetType: "role", position: 6, actorMaxPosition: 5}, want: errDelegationR7RoleNotBelowActor},
+		{name: "R7: actor with no role, position 0 is not below", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0),
+			target: overrideTarget{targetType: "role", position: 0, actorMaxPosition: 0}, want: errDelegationR7RoleNotBelowActor},
+		{name: "R7: no-op write on an equal-position role", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: send}, next: bits(send, 0),
+			target: overrideTarget{targetType: "role", position: 5, actorMaxPosition: 5}, want: errDelegationR7RoleNotBelowActor},
+
+		// Unknown target type: refused, never let through.
+		{name: "unknown target type", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0),
+			target: overrideTarget{targetType: "channel", actorOutranks: true, isDefault: true}, want: errDelegationUnknownTargetType},
+		{name: "empty target type", masked: held, rawBefore: held, rawAfter: held, prior: none, next: bits(send, 0),
+			target: overrideTarget{}, want: errDelegationUnknownTargetType},
+	}
+
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			err := delegatedOverrideDecision(tc.masked, tc.rawBefore, tc.rawAfter, tc.prior, tc.next, tc.target)
+			if tc.want == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tc.want, "the specific rule refused")
+			assert.ErrorIs(t, err, errDelegatedOverrideRefused, "every refusal wraps the parent")
+			for _, other := range allSentinels {
+				if !errors.Is(tc.want, other) {
+					assert.NotErrorIs(t, err, other, "no other rule's sentinel matches")
+				}
+			}
+		})
+	}
+}
+
+// A delete is decided as next = (0, 0): the same prior row refuses identically
+// whether next is nil or the explicit zero row, and both pass when held.
+func TestDelegatedOverrideDecision_DeleteIsZeroRow(t *testing.T) {
+	const held = PermSendMessages | PermViewTextChannels
+	role := overrideTarget{targetType: "role", position: 1, actorMaxPosition: 5}
+	prior := overrideBits{allow: PermSendMessages, deny: PermViewTextChannels}
+	zero := &overrideBits{}
+
+	assert.Equal(t,
+		delegatedOverrideDecision(held, held, held, prior, nil, role),
+		delegatedOverrideDecision(held, held, held, prior, zero, role))
+	require.NoError(t, delegatedOverrideDecision(held, held, held, prior, nil, role))
+
+	lacking := PermSendMessages
+	errNil := delegatedOverrideDecision(lacking, lacking, lacking, prior, nil, role)
+	errZero := delegatedOverrideDecision(lacking, lacking, lacking, prior, zero, role)
+	require.ErrorIs(t, errNil, errDelegationR4ChangedBitNotHeld)
+	require.ErrorIs(t, errZero, errDelegationR4ChangedBitNotHeld)
+}
