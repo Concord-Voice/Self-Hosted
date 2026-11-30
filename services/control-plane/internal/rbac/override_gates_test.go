@@ -159,12 +159,16 @@ func ogClassify(w *httptest.ResponseRecorder) string {
 // After #452 PR 1 no dangerous-grant bit (62, 25, 4) is in the override
 // catalog, so the dangerous-action gate cannot fire through the override
 // routes: the catalog refuses those bits first. These helpers assert that
-// refusal, and that the catalog's own dangerous bits (3, 14) pass ungated.
+// refusal, and that the catalog's own dangerous bits (3, 14, 30) pass ungated.
 var (
 	ogGrantBits = []int64{
 		int64(rbac.PermManageCryptoRotation), int64(rbac.PermAdministrator), int64(rbac.PermManageDevResources),
 	}
-	ogCatalogDangerousBits = []int64{int64(rbac.PermManageChannels), int64(rbac.PermManageAllMessages)}
+	// Bit 30 (Manage Channel Permissions) is in DangerousPermissions and, since
+	// #452 PR 2, in the catalog, so it reaches the gate as a catalog bit.
+	ogCatalogDangerousBits = []int64{
+		int64(rbac.PermManageChannels), int64(rbac.PermManageAllMessages), int64(rbac.PermManageChannelPermissions),
+	}
 )
 
 // ogAssertGrantBitsRefused sends each dangerous-grant bit as an allow, with

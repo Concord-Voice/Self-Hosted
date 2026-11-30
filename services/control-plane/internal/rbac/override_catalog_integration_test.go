@@ -75,12 +75,9 @@ func TestChannelUpsert400Matrix(t *testing.T) {
 	t.Run("server-only bit is refused", func(t *testing.T) {
 		requireCatalog400(t, putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, bitsJSON(int64(rbac.PermKick)), "0"), "128")
 	})
-	t.Run("bit 30 alone is refused in PR 1", func(t *testing.T) {
-		requireCatalog400(t, putOverride(ts, channelOverridesPath(voiceID), owner.AccessToken, member.ID, bit30Allow, "0"), bit30Allow)
-	})
-	t.Run("bit 30 plus a voice-only bit reports bit 30 only (Stage A first)", func(t *testing.T) {
+	t.Run("bit 30 plus a voice-only bit on a text channel reports the voice-only bit only", func(t *testing.T) {
 		combined := bitsJSON(1<<30 | int64(rbac.PermJoinVoice))
-		requireCatalog400(t, putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, combined, "0"), bit30Allow)
+		requireCatalog400(t, putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, combined, "0"), joinVoiceAllow)
 	})
 	t.Run("voice-only bit on a text channel", func(t *testing.T) {
 		requireCatalog400(t, putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, joinVoiceAllow, "0"), joinVoiceAllow)
@@ -88,6 +85,15 @@ func TestChannelUpsert400Matrix(t *testing.T) {
 	})
 	assert.Zero(t, storedOverrideCount(t, ts, "channel_permission_overrides", "channel_id", textID), "every refusal stored nothing")
 	assert.Zero(t, storedOverrideCount(t, ts, "channel_permission_overrides", "channel_id", voiceID), "every refusal stored nothing")
+
+	t.Run("bit 30 alone is accepted on a voice channel and stored", func(t *testing.T) {
+		w := putOverride(ts, channelOverridesPath(voiceID), owner.AccessToken, member.ID, bit30Allow, "0")
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var stored int64
+		require.NoError(t, ts.DB.QueryRow(
+			`SELECT allow FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, voiceID, member.ID).Scan(&stored))
+		assert.Equal(t, int64(rbac.PermManageChannelPermissions), stored)
+	})
 
 	t.Run("the same voice-only bit succeeds on a voice channel", func(t *testing.T) {
 		w := putOverride(ts, channelOverridesPath(voiceID), owner.AccessToken, member.ID, joinVoiceAllow, "0")
@@ -131,9 +137,16 @@ func TestCategoryUpsert400Matrix(t *testing.T) {
 
 	requireCatalog400(t, putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, bit62Allow, "0"), bit62Allow)
 	requireCatalog400(t, putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, "0", bit62Allow), bit62Allow)
-	requireCatalog400(t, putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, bit30Allow, "0"), bit30Allow)
 	requireCatalog400(t, putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, bitsJSON(int64(rbac.PermBan)), "0"), "256")
 	assert.Zero(t, storedOverrideCount(t, ts, "category_permission_overrides", "category_id", catID), "refusals stored nothing")
+
+	// Bit 30 is a catalog bit on a category: it is accepted and stored.
+	w30 := putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, bit30Allow, "0")
+	require.Equal(t, http.StatusOK, w30.Code, w30.Body.String())
+	var stored30 int64
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT allow FROM category_permission_overrides WHERE category_id = $1 AND target_id = $2`, catID, member.ID).Scan(&stored30))
+	assert.Equal(t, int64(rbac.PermManageChannelPermissions), stored30)
 
 	// The category accepts the union, voice-only bits included (no Stage B).
 	w := putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, joinVoiceAllow, bitsJSON(int64(rbac.PermSendMessages)))
