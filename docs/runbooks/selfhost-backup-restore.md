@@ -65,7 +65,7 @@ Expect refresh failures after startup as each client presents a token that resto
 
 ### What a restore rolls back
 
-The database returns to the moment of the backup. Rotating the signing secret and revoking sessions do not undo that. Any of these made after the backup are lost, and the old values work again:
+Restore returns the database objects in the dump to their backed-up contents. Objects created after the backup, such as a schema or table added by a newer release, can remain. For a release change, follow the pair's reviewed recovery procedure and verify the resulting schema before resuming service. Signing-secret rotation and session revocation still apply. Changes to these backed-up records made after the backup are lost, and the old values work again:
 
 - password changes and password resets;
 - removed passkeys, security keys, and admin WebAuthn credentials;
