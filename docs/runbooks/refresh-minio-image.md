@@ -1,8 +1,8 @@
 # Concord MinIO Source Publication and Cutover Gate
 
-> **Status:** Compiler/builder recipe `512ec76c0c95` published; fresh dependency candidate `c7d942fa5280` remains unpublished and unconsumed
+> **Status:** Compiler/builder recipe `512ec76c0c95` published. The `c7d942fa5280` candidate was superseded before publication. Its successor `38f4bf04ee9a` is unpublished and unconsumed.
 > **Owner:** Concord Voice operations
-> **Last updated:** 2026-11-02 (fresh post-publication findings and proposed dependency continuation; historical cutover receipts retained)
+> **Last updated:** 2026-11-30 for the compiler and OpenTelemetry successor
 > **Build record:**
 > [`infrastructure/docker/minio/SOURCE-BUILD.md`](../../infrastructure/docker/minio/SOURCE-BUILD.md)
 
@@ -93,32 +93,32 @@ static linking establishes a clean full-image result. A current canonical-databa
 incomplete because its database request returned HTTP Forbidden; supplementary
 local-database results and their limits are recorded in `SOURCE-BUILD.md`.
 
-The proposed next recipe is
-`RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280`. It changes only the
-upstream `go.mod` and `go.sum`, updating AMQP to 1.14.0, go-jose/v4 to 4.1.6,
-x/net to 0.62.0 and their resolved transitive requirements. It retains Go
-1.26.10, BuildKit 0.34.1, the existing runtime base, Buildx and runtime
-interfaces. Its exact source identities and reproduction commands are in
-`SOURCE-BUILD.md`. This is a candidate for design/security review, not an
-extension of the previous release's legal approval. No source application,
-authentication, consumer or host change is included.
+The unpublished `c7d942fa5280` recipe updated AMQP to 1.14.0, go-jose/v4
+to 4.1.6, x/net to 0.62.0 and their transitive requirements. It used Go
+1.26.10, BuildKit 0.34.1 and the existing runtime base and Buildx.
+Its second pristine source replay reproduced all locked identities.
+The native amd64 and cross-compiled arm64 builds passed the fifteen module
+gates measured for that recipe. The
+[pinned source record](https://github.com/Concord-Voice/Self-Hosted/blob/a69d038aa4c4ff9ddc75b11184093dc85b2ff970/infrastructure/docker/minio/SOURCE-BUILD.md#current-dependency-compiler-and-builder-recipe-3716--3482)
+holds those source identities and pre-publication checks.
 
-The candidate's second pristine source replay reproduced all locked identities.
-Native amd64 and cross-compiled arm64 builds passed all fifteen module gates.
-Fresh binary scans retain six findings per architecture; their absent-code and
-positive-control measurements, actual amd64 console/S3 checks and Parquet
-results are recorded in `SOURCE-BUILD.md`. These are pre-publication checks,
-not registry image or native arm64 execution receipts.
+The replacement recipe is
+`RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a`. It uses Go 1.26.11
+to address CVE-2026-97054 and aligns the OpenTelemetry modules at v1.47.0
+to address CVE-2026-128085. It changes only the upstream `go.mod` and
+`go.sum`, retaining the prior security dependency floors. See the
+[source build record](../../infrastructure/docker/minio/SOURCE-BUILD.md)
+for this recipe's exact source hashes and replay.
 
 Before dispatch, require independent source replay, candidate build/module and
 bounded console/S3/Parquet evidence, native architecture checks or explicit
 reviewer dispositions, fresh scans and symbols, actual publisher-step contract
-tests, final-head security/deployment review and **release-specific recorded
-legal approval** for `c7d942fa52807929e119bcb4531e21d099ccd1a8`. No prior
-approval, design exception, not-affected record or generic batch authorization
-supplies that legal approval. After publication, repeat anonymous digest pulls,
-measure the actual new platform binaries, update only supported digest-bound
-VEX statements and prove § 3a before opening the consumer PR.
+tests, final-head security and deployment review, and **release-specific
+recorded legal approval** for `38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809`.
+Each legal approval, design exception and not-affected record applies only
+to its recorded artifact or scope. After publication, repeat anonymous digest
+pulls, measure the actual new platform binaries, update only supported
+digest-bound VEX statements and prove § 3a before opening the consumer PR.
 
 Separate BuildKit artifact evidence
 covers both pinned variants and both architectures. Fresh full-image findings
@@ -483,6 +483,10 @@ proofs passed, by internal development reference omitted
 on 2026-07-14. It now carries the current derivative's exact Concord
 `tag@sha256:digest`, retains `pull_policy: missing`, and has no Docker Hub fallback.
 Verify with `grep -n 'image:.*minio' docker-compose.yml`.
+
+Import the canonical recipe into Hosted through the standard mirror.
+Coordinate the Hosted-only publisher contract fixtures with the imported
+compiler and source identities. The consumer change follows the checks in § 3a.
 
 The requirements still stand for any future re-pin. The MinIO service must use the exact
 Concord `tag@sha256:digest`, retain `pull_policy: missing`, and have no Docker Hub

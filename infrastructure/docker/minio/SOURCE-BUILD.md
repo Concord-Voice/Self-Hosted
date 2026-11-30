@@ -102,31 +102,33 @@ and corresponding source is
 Anonymous pulls verified that pair and its source/runtime binding. The shared
 Compose consumer still pins `823f9aa2bd62`; publication did not update it.
 
-The candidate below responds to the fresh post-publication scan. It updates
-AMQP to 1.14.0, go-jose/v4 to 4.1.6 and x/net to 0.62.0, with the resolved
-transitive changes listed below. The previous module floors remain satisfied;
-Go 1.26.10, the BuildKit 0.34.1 pin, runtime base, Buildx, compilation flags,
-ports, authentication, volumes and license files remain unchanged. This candidate
-is unpublished and has no release-specific legal approval. Security/design
-review and that explicit approval must precede any publisher dispatch; consumer
-updates and live cutover keep their separate gates.
+The successor retains the AMQP, go-jose/v4 and x/net updates from the
+unpublished `c7d942fa5280` recipe. It updates the compiler to Go 1.26.11
+for CVE-2026-97054 and aligns the OpenTelemetry modules at v1.47.0 for
+CVE-2026-128085. The runtime base, Buildx, BuildKit 0.34.1, compiler flags,
+ports, authentication, volumes and license files keep their existing settings.
+This recipe requires security and deployment review of the final publisher
+revision and recorded legal approval for its exact derivative before dispatch.
+[Go advisory](https://pkg.go.dev/vuln/GO-2026-6859) ·
+[OpenTelemetry advisory](https://github.com/open-telemetry/opentelemetry-go/security/advisories/GHSA-q7gw-24fr-5p69)
 
 | Input or output | Exact value |
 | --- | --- |
 | Upstream tag | `RELEASE.2025-10-15T17-29-55Z` |
 | Upstream commit | `9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a` |
 | Module targets | `github.com/rabbitmq/amqp091-go v1.14.0`; `github.com/go-jose/go-jose/v4 v4.1.6`; `golang.org/x/net v0.62.0`; `google.golang.org/grpc v1.83.2`; `github.com/apache/thrift v0.25.0`; `github.com/buger/jsonparser v1.1.2`; `github.com/eclipse/paho.mqtt.golang v1.5.1`; `github.com/Azure/go-ntlmssp v0.1.1`; `go.mongodb.org/mongo-driver v1.17.7`; `golang.org/x/crypto v0.58.0`; `filippo.io/edwards25519 v1.1.1`; `github.com/klauspost/compress v1.18.7`; `go.etcd.io/etcd/client/pkg/v3 v3.5.33` |
-| Manifest directives | `go 1.26.0`, `toolchain go1.26.10` |
-| Deliberately unchanged | `github.com/prometheus/prometheus v0.303.0`; `go.opentelemetry.io/otel/sdk v1.44.0` |
-| Go builder | `golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af` |
+| Manifest directives | `go 1.26.0`, `toolchain go1.26.11` |
+| OpenTelemetry | `go.opentelemetry.io/otel` and its `trace`, `metric`, `sdk`, `sdk/metric` and `log` modules at `v1.47.0` |
+| Deliberately unchanged | `github.com/prometheus/prometheus v0.303.0` |
+| Go builder | `golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52` |
 | BuildKit | `moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c` |
-| Derivative tree | `02a0f6c098c96088d2e46d7fb19286d79269d674` |
-| Derivative commit | `c7d942fa52807929e119bcb4531e21d099ccd1a8` |
-| Derivative tag | `RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280` |
-| Patch SHA-256 | `4b27aac2247f59fbe60ca02ad507cf2775dfa74f0bf78d559afa3024e1137642` |
-| `go.mod` SHA-256 | `8da7dd5cb011e71491c39350ef0014817acfa6ae983c6d212e5802d5508cae1d` |
-| `go.sum` SHA-256 | `b6ebc303ee7255db47ed2610b9271876da1146b734ce92ac99ea519a244b9fcc` |
-| Source archive SHA-256 | `7097139b7d2db54fda66c1e6fe18dd743a5baac67a0a3900372bdc37f8d17cca` |
+| Derivative tree | `cf17eb8231aa720a33414f3de662dceaab76a0b2` |
+| Derivative commit | `38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809` |
+| Derivative tag | `RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a` |
+| Patch SHA-256 | `97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c8b5c24e` |
+| `go.mod` SHA-256 | `17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05` |
+| `go.sum` SHA-256 | `52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e` |
+| Source archive SHA-256 | `eb7397059770dc97970ff914c0b16ab4a1b954cbc9903b0ac710a742e63fdc18` |
 
 The BuildKit artifact evidence
 records both regular and rootless images on linux/amd64 and linux/arm64.
@@ -137,47 +139,45 @@ including HIGH x/net findings and HIGH go-archive findings in the daemons.
 Residual security disposition remains required; these results are neither a
 clean full-image scan nor runtime evidence. The completed `512ec76c0c95`
 publication established ordinary Buildx 0.35.0 / regular BuildKit 0.34.1
-compatibility and source-first promotion. Execution of the unpublished
-`c7d942fa5280` publisher recipe remains **UNVERIFIED**. The managed rootless
-builder still needs its separate native admission/network proof before host
-activation; the ordinary publisher does not validate that profile. The
-#3716/#3482 boundary in `REVIEW.md` requires explicit security/deployment
-acceptance for the final integrated head.
+compatibility and source-first promotion. The new recipe requires a protected
+publisher run. Managed rootless activation requires its separate native
+admission and network checks.
 
-The pinned patch uses the repository whitespace hook's normalized blank context lines. It applies to the same manifests and reproduces the same derivative tree, commit, and Linux archive.
-
-The candidate archive was generated with Linux GNU gzip 1.12. A second pristine
-upstream clone executed the actual publisher source-verification block and
-reproduced the tree, commit, patch, manifest and archive checksums. Independent
-review of that replay remains required; the publisher must reproduce this exact
-checksum.
+The cumulative patch uses the repository's normalized blank context lines.
+An independent local replay from a pristine upstream checkout matched the
+patch, manifest, tree, commit, raw tar and Linux GNU gzip 1.12 archive
+identities. The checked-in publisher's source verification and archive
+blocks also matched those identities in a separate offline Linux replay.
 The uncompressed `git archive` tar SHA-256 is
-`bce609568c2c45885f3927f873b399343dffbdbf468911bb26c191a0e6ac7ac6`.
+`588cab7aa5b626f619dbfecf4bb2dfc31585cf2dd8405e82686e3a61d310ed3c`.
 The commit uses parent `9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a`, subject
-`Concord fresh dependency remediation for #3441 #3469 #3527 #3528 #3530-#3534 #3716`, and
+`Concord MinIO compiler and OpenTelemetry remediation for Hosted #3716 #4123`, and
 fixed author and committer `Concord Voice <build@concordvoice.com>` at
-`2026-11-02T00:00:00Z`. The upstream release time and
-`SOURCE_DATE_EPOCH=1760549395` remain compatibility timestamps; they do not
-identify the derivative source. Runtime base, Buildx, ports, credentials,
-volume, licenses, and compile flags remain at their existing pins; the
-derivative uses the BuildKit pin listed above.
+`2026-11-30T00:00:00Z`. `SOURCE_DATE_EPOCH=1760549395` preserves the upstream
+release timestamp in the image build.
 
-The cumulative upstream-relative patch was regenerated from the exact upstream
-checkout after applying the published `512ec76c0c95` manifest patch. Under the
-pinned Go 1.26.10 toolchain:
+To regenerate the cumulative patch, apply the
+[previous manifest patch](https://github.com/Concord-Voice/Self-Hosted/blob/a69d038aa4c4ff9ddc75b11184093dc85b2ff970/infrastructure/docker/minio/dependencies.patch)
+to the verified upstream checkout. Run the following with the pinned
+Linux Go 1.26.11 builder.
 
 ```bash
-GOTOOLCHAIN=local go get github.com/rabbitmq/amqp091-go@v1.14.0 \
-  github.com/go-jose/go-jose/v4@v4.1.6 golang.org/x/net@v0.62.0
-GOTOOLCHAIN=local go mod tidy
+export GOTOOLCHAIN=local GOWORK=off
+go get go.opentelemetry.io/otel@v1.47.0 \
+  go.opentelemetry.io/otel/trace@v1.47.0 \
+  go.opentelemetry.io/otel/metric@v1.47.0 \
+  go.opentelemetry.io/otel/sdk@v1.47.0 \
+  go.opentelemetry.io/otel/sdk/metric@v1.47.0
+go mod tidy
+go mod edit -toolchain=go1.26.11
 ```
 
-Compared with the published compiler recipe, the resolved graph also advances
-x/crypto to 0.58.0, x/sync to 0.24.0, x/sys to 0.49.0, x/term to 0.47.0,
-x/mod to 0.41.0, x/text to 0.43.0 and x/tools to 0.51.0. The manifest keeps
-`go 1.26.0` and `toolchain go1.26.10`. Only `go.mod` and `go.sum` change.
-Blank context lines are normalized by removing their single context space,
-as in the existing repository whitespace convention.
+The resolved graph also adds `go.opentelemetry.io/otel/log v1.47.0` and
+`go.yaml.in/yaml/v3 v3.0.5`, and updates `go.opentelemetry.io/otel/metric/x`
+to v0.69.0, `github.com/go-logr/logr` to v1.4.4 and
+`github.com/stretchr/testify` to v1.12.1. The manifest keeps `go 1.26.0`.
+Stage only `go.mod` and `go.sum` in the derivative. Preserve the existing
+blank-context normalization when generating the upstream-relative patch.
 
 From the repository root, prepare the source in a disposable directory. Keep
 the checked-in `infrastructure/docker/minio/dependencies.patch` and the
@@ -193,7 +193,7 @@ test "$(git -C minio-source rev-parse HEAD)" = \
 SOURCE_STATUS="$(git -C minio-source status --porcelain --untracked-files=all --ignored)"
 test -z "$SOURCE_STATUS"
 printf '%s  %s\n' \
-  4b27aac2247f59fbe60ca02ad507cf2775dfa74f0bf78d559afa3024e1137642 \
+  97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c8b5c24e \
   infrastructure/docker/minio/dependencies.patch | sha256sum -c -
 git -C minio-source apply --check --whitespace=error \
   "$PWD/infrastructure/docker/minio/dependencies.patch"
@@ -203,24 +203,24 @@ PATCHED_STATUS="$(git -C minio-source status --porcelain --untracked-files=all -
 test "$PATCHED_STATUS" = $' M go.mod\n M go.sum'
 test "$(git -C minio-source diff --name-only --no-renames)" = $'go.mod\ngo.sum'
 printf '%s  %s\n' \
-  8da7dd5cb011e71491c39350ef0014817acfa6ae983c6d212e5802d5508cae1d minio-source/go.mod \
-  b6ebc303ee7255db47ed2610b9271876da1146b734ce92ac99ea519a244b9fcc minio-source/go.sum \
+  17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05 minio-source/go.mod \
+  52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e minio-source/go.sum \
   | sha256sum -c -
 git -C minio-source add -- go.mod go.sum
 DERIVATIVE_TREE="$(git -C minio-source write-tree)"
-test "$DERIVATIVE_TREE" = 02a0f6c098c96088d2e46d7fb19286d79269d674
+test "$DERIVATIVE_TREE" = cf17eb8231aa720a33414f3de662dceaab76a0b2
 DERIVATIVE_COMMIT="$(GIT_AUTHOR_NAME='Concord Voice' GIT_AUTHOR_EMAIL='build@concordvoice.com' \
-  GIT_AUTHOR_DATE='2026-11-02T00:00:00Z' GIT_COMMITTER_NAME='Concord Voice' \
-  GIT_COMMITTER_EMAIL='build@concordvoice.com' GIT_COMMITTER_DATE='2026-11-02T00:00:00Z' \
+  GIT_AUTHOR_DATE='2026-11-30T00:00:00Z' GIT_COMMITTER_NAME='Concord Voice' \
+  GIT_COMMITTER_EMAIL='build@concordvoice.com' GIT_COMMITTER_DATE='2026-11-30T00:00:00Z' \
   git -C minio-source -c commit.gpgsign=false commit-tree "$DERIVATIVE_TREE" \
     -p 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a \
-    -m 'Concord fresh dependency remediation for #3441 #3469 #3527 #3528 #3530-#3534 #3716')"
-test "$DERIVATIVE_COMMIT" = c7d942fa52807929e119bcb4531e21d099ccd1a8
+    -m 'Concord MinIO compiler and OpenTelemetry remediation for Hosted #3716 #4123')"
+test "$DERIVATIVE_COMMIT" = 38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809
 test "$(git -C minio-source show -s --format=%P "$DERIVATIVE_COMMIT")" = \
   9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
 git -C minio-source archive --format=tar "$DERIVATIVE_COMMIT" | gzip -n > minio-source.tar.gz
 printf '%s  %s\n' \
-  7097139b7d2db54fda66c1e6fe18dd743a5baac67a0a3900372bdc37f8d17cca \
+  eb7397059770dc97970ff914c0b16ab4a1b954cbc9903b0ac710a742e63fdc18 \
   minio-source.tar.gz | sha256sum -c -
 mkdir minio-build-context
 tar -xzf minio-source.tar.gz -C minio-build-context
@@ -228,25 +228,25 @@ sha256sum minio-source.tar.gz > minio-source.tar.gz.sha256
 cp infrastructure/docker/minio/dependencies.patch dependencies.patch
 sha256sum dependencies.patch > dependencies.patch.sha256
 printf '%s  %s\n' \
-  4b27aac2247f59fbe60ca02ad507cf2775dfa74f0bf78d559afa3024e1137642 \
+  97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c8b5c24e \
   dependencies.patch | sha256sum -c -
 printf '%s  %s\n' \
-  8da7dd5cb011e71491c39350ef0014817acfa6ae983c6d212e5802d5508cae1d minio-build-context/go.mod \
+  17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05 minio-build-context/go.mod \
   > go.mod.sha256
 printf '%s  %s\n' \
-  b6ebc303ee7255db47ed2610b9271876da1146b734ce92ac99ea519a244b9fcc minio-build-context/go.sum \
+  52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e minio-build-context/go.sum \
   > go.sum.sha256
 cat > source-provenance.txt <<'EOF'
 upstream_tag=RELEASE.2025-10-15T17-29-55Z
 upstream_commit=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
-derivative_tag=RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280
-derivative_commit=c7d942fa52807929e119bcb4531e21d099ccd1a8
-derivative_tree=02a0f6c098c96088d2e46d7fb19286d79269d674
-patch_sha256=4b27aac2247f59fbe60ca02ad507cf2775dfa74f0bf78d559afa3024e1137642
-go_mod_sha256=8da7dd5cb011e71491c39350ef0014817acfa6ae983c6d212e5802d5508cae1d
-go_sum_sha256=b6ebc303ee7255db47ed2610b9271876da1146b734ce92ac99ea519a244b9fcc
-source_archive_sha256=7097139b7d2db54fda66c1e6fe18dd743a5baac67a0a3900372bdc37f8d17cca
-go_builder=golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af
+derivative_tag=RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a
+derivative_commit=38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809
+derivative_tree=cf17eb8231aa720a33414f3de662dceaab76a0b2
+patch_sha256=97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c8b5c24e
+go_mod_sha256=17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05
+go_sum_sha256=52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e
+source_archive_sha256=eb7397059770dc97970ff914c0b16ab4a1b954cbc9903b0ac710a742e63fdc18
+go_builder=golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52
 EOF
 cp infrastructure/docker/minio/Dockerfile Dockerfile
 cp infrastructure/docker/minio/SOURCE-BUILD.md SOURCE-BUILD.md
@@ -262,19 +262,30 @@ for PLATFORM in linux/amd64 linux/arm64; do
   docker buildx build \
     --platform "$PLATFORM" \
     --build-arg SOURCE_DATE_EPOCH=1760549395 \
-    --build-arg DERIVATIVE_COMMIT=c7d942fa52807929e119bcb4531e21d099ccd1a8 \
-    --build-arg DERIVATIVE_TAG=RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280 \
+    --build-arg DERIVATIVE_COMMIT=38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809 \
+    --build-arg DERIVATIVE_TAG=RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a \
     --build-arg UPSTREAM_COMMIT=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a \
     --load \
     --file "$PWD/infrastructure/docker/minio/Dockerfile" \
-    --tag "concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280-$ARCH" \
+    --tag "concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a-$ARCH" \
     minio-build-context
 done
 ```
 
-The current Dockerfile requires `go1.26.10`. The candidate compiled natively
-on linux/amd64 under that exact toolchain from the source archive, retaining the
-Dockerfile's target, trimpath, build tags, CGO setting and linker metadata. The
+The Dockerfile checks for `go1.26.11` with automatic toolchain selection
+disabled. The publisher checks the compiler and exact OpenTelemetry core, log,
+metric, SDK, SDK metric and trace module metadata on each staged platform.
+Record build evidence with the measured platform and digest.
+
+### Historical unpublished dependency candidate `c7d942fa5280`
+
+The [pinned source record](https://github.com/Concord-Voice/Self-Hosted/blob/a69d038aa4c4ff9ddc75b11184093dc85b2ff970/infrastructure/docker/minio/SOURCE-BUILD.md#current-dependency-compiler-and-builder-recipe-3716--3482)
+preserves the exact manifest patch, derivative identities and replay for
+`c7d942fa5280`. The following measurements apply to that recipe.
+
+That recipe compiled natively on linux/amd64 with Go 1.26.10 from its
+source archive, using the Dockerfile's target, trimpath, build tags, CGO
+setting and linker metadata. The
 resulting binary SHA-256 is
 `6849c95cf8dfb6276e30061900a262ee2f863ac77406e9181c2253c6033d6f25`;
 its CLI reports `c7d942fa52807929e119bcb4531e21d099ccd1a8`. The arm64
@@ -290,7 +301,7 @@ the four Prometheus advisories, the OpenTelemetry SDK advisory and
 GO-2026-5932 at the new x/crypto 0.58.0 version. The AMQP, go-jose and x/net
 findings present in the published predecessor were absent. Both complete Go
 function-name tables, including inlined names, retain zero matches for the
-affected Prometheus remote/web packages, OpenTelemetry trace and x/crypto
+affected Prometheus remote/web packages, OpenTelemetry SDK trace and x/crypto
 OpenPGP packages. Nonexistent canary checks remain zero; histogram ZeroBucket,
 SDK metric and chacha20poly1305 Open controls are present. These measurements
 support later digest-specific VEX review; the old product/version statements
@@ -321,8 +332,8 @@ new evidence-backed dispositions. The unchanged UBI 9.6 base retains 8 HIGH,
 65 MEDIUM and 19 LOW OS findings; 62 had reported fixes and 30 did not. This
 candidate does not claim to remediate those base findings. A successful build
 or the old VEX record is not a clean full-image scan or fleet attestation.
-The current canonical Go vulnerability database request remains unavailable
-(HTTP Forbidden). A supplementary govulncheck 1.9.0 assessment used the official
+The canonical Go vulnerability database returned HTTP Forbidden during that
+assessment. The supplementary govulncheck 1.9.0 check used the official
 v1 database generator and validator at golang/vulndb commit
 `8f7e390a0ff7345d74ecd7a056a1073214466db9`, modified
 `2026-10-27T21:16:18Z`: both published binaries reported fourteen advisory IDs,
@@ -416,29 +427,29 @@ APIs ignore a random `io.Reader` supplied by the caller (`cryptocustomrand`).
 The S3 lifecycle runs recorded below passed with these defaults.
 
 For each locally built image, check `--version` for derivative tag
-`RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280` and full commit
-`c7d942fa52807929e119bcb4531e21d099ccd1a8`. The source archive is the build
+`RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a` and full commit
+`38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809`. The source archive is the build
 context; do not build from the checkout directory.
 
 ## Verify the derivative output
 
 ```bash
-EXPECTED_VERSION_LINE='minio version RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280 (commit-id=c7d942fa52807929e119bcb4531e21d099ccd1a8)'
+EXPECTED_VERSION_LINE='minio version RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a (commit-id=38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809)'
 for ARCH in amd64 arm64; do
-  IMAGE="concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280-$ARCH"
+  IMAGE="concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a-$ARCH"
   VERSION_OUTPUT="$(docker run --rm "$IMAGE" --version)"
   test "$(printf '%s\n' "$VERSION_OUTPUT" | sed -n '1p')" = "$EXPECTED_VERSION_LINE"
 done
 
 docker image inspect \
-  concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280-amd64 \
+  concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a-amd64 \
   --format '{{json .Config.Labels}}'
 ```
 
 Both images' first output line must be:
 
 ```text
-minio version RELEASE.2025-10-15T17-29-55Z.CONCORD.c7d942fa5280 (commit-id=c7d942fa52807929e119bcb4531e21d099ccd1a8)
+minio version RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a (commit-id=38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809)
 ```
 
 The publisher runs the S3 lifecycle on native amd64 only. On native arm64 it
