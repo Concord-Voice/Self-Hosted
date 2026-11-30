@@ -106,10 +106,15 @@ The replacement recipe is
 `RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d`. It uses Go 1.26.11
 to address CVE-2026-97054 and aligns the OpenTelemetry modules at v1.47.0
 to address CVE-2026-128085. It changes only the upstream `go.mod` and
-`go.sum`, retaining the prior security dependency floors. The publisher uses
+`go.sum`, retaining the prior security dependency floors. The published build used
 BuildKit 0.34.2 for the Brotli fix in CVE-2026-111497. See the
 [source build record](../../infrastructure/docker/minio/SOURCE-BUILD.md)
 for this recipe's exact source hashes and replay.
+
+Future publisher builds use the digest-pinned Concord BuildKit 0.35.1 release.
+Both native workers rebuilt the published MinIO source to the expected binary
+hashes and passed the signed S3 lifecycle. The AMD64 worker also verified both
+platform binary hashes from a single multi-platform build. [BuildKit release proof](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46470959175)
 
 Before dispatch, require independent source replay, candidate build/module and
 bounded console/S3/Parquet evidence, native architecture checks or explicit
