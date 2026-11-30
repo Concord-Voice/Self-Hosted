@@ -3733,6 +3733,132 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
     attested = True
     DEPENDENCY_MARKER = "rebuild: starting the voice services' dependencies: postgres redis nats"
 
+    def test_attested_local_tls_gets_bounded_180_second_phase(self):
+        self.make_bundle()
+        child_run = self.executor.run
+        observed = []
+
+        def delayed_tls(argv, *, timeout, input_text=None):
+            if any(Path(part).name == "provision-cert.sh" for part in argv):
+                observed.append((argv, timeout))
+                if timeout < 31:
+                    return acceptance.CommandResult(124, "", "PRIVATE_TLS_OUTPUT")
+            return child_run(argv, timeout=timeout, input_text=input_text)
+
+        with mock.patch.object(acceptance.time, "monotonic", return_value=10.0), \
+             mock.patch.object(self.executor, "run", side_effect=delayed_tls):
+            result = self.invoke_bundle()
+        self.assertEqual([timeout for _argv, timeout in observed], [180],
+                         "attested local TLS provisioning must receive a 180-second phase budget")
+        self.assertEqual(observed[0][0][:6],
+                         ["sudo", "-n", "/usr/bin/python3", "-I", "-c",
+                          acceptance._PRIVILEGED_SUPERVISOR])
+        self.assertEqual(float(observed[0][0][6]), 190.0)
+        self.assertEqual(result, 0)
+
+    def test_attested_local_tls_timeout_and_command_failure_keep_fixed_private_evidence(self):
+        self.make_bundle()
+        for failure, assertion in ((acceptance.CommandResult(124, "PRIVATE_TLS_OUTPUT", "PRIVATE_TLS_OUTPUT"),
+                                    "tls_provision_timeout"),
+                                   (acceptance.AcceptanceError("COMMAND_FAILED", 124),
+                                    "tls_provision_timeout"),
+                                   (acceptance.CommandResult(37, "PRIVATE_TLS_OUTPUT", "PRIVATE_TLS_OUTPUT"),
+                                    "tls_provision_command")):
+            with self.subTest(failure=failure, assertion=assertion):
+                AcceptanceRunnerTests.reset_install_state(self)
+                (self.workspace / "infrastructure/deploy/nginx/concordvoice.rendered.conf").unlink(missing_ok=True)
+                self.executor = _OwnedExecutor(self.workspace)
+                self.executor.public_bundle = self.executor.attested = True
+                self.executor.nginx_test = ["nginx", "-t"]
+                child_run = self.executor.run
+                errors = []
+                original_runner = acceptance.AcceptanceRunner.run
+
+                def fail_tls(argv, *, timeout, input_text=None):
+                    if any(Path(part).name == "provision-cert.sh" for part in argv):
+                        if isinstance(failure, acceptance.AcceptanceError):
+                            raise failure
+                        return failure
+                    return child_run(argv, timeout=timeout, input_text=input_text)
+
+                def observe(runner):
+                    try:
+                        return original_runner(runner)
+                    except acceptance.AcceptanceError as error:
+                        errors.append((error.code, error.returncode))
+                        raise
+
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.object(self.executor, "run", side_effect=fail_tls), \
+                     mock.patch.object(acceptance.AcceptanceRunner, "run", observe), \
+                     mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+                    self.assertEqual(self.invoke_bundle(), 1)
+                self.assertEqual(errors, [("COMMAND_FAILED", failure.returncode)])
+                record = self.record()
+                self.assertEqual(record["checks"][-1],
+                                 {"stage": "render", "assertion": assertion,
+                                  "status": "FAIL", "code": "COMMAND_FAILED"})
+                self.assertNotIn("PRIVATE_TLS_OUTPUT", json.dumps(record) + stdout.getvalue() + stderr.getvalue())
+                self.assertNotIn(str(self.workspace), json.dumps(record))
+                self.assertFalse(any(event[0] in {"provision-tls", "route", "wrapper"}
+                                     for event in self.executor.events),
+                                 "failed TLS provisioning must stop before runtime checks")
+                for change in ({"stage": "observe"}, {"status": "PASS"}, {"code": "OK"}):
+                    with self.subTest(change=change), self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+                        acceptance._validate_evidence(record | {"checks": [record["checks"][-1] | change]})
+                legacy = {"schema": 1, "candidate_sha": "a" * 40, "run_id": "702",
+                          "runner_os": "ubuntu-24.04", "tool_versions": record["tool_versions"],
+                          "local_only": True, "checks": [record["checks"][-1]],
+                          "public_checks": "UNVERIFIED"}
+                with self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+                    acceptance._validate_evidence(legacy)
+
+    def test_attested_local_tls_budget_is_clipped_to_remaining_deadline(self):
+        self.make_bundle()
+        clock = 10.0
+        child_run = self.executor.run
+        observed = []
+
+        def consume_budget(argv, *, timeout, input_text=None):
+            nonlocal clock
+            result = child_run(argv, timeout=timeout, input_text=input_text)
+            if any(Path(part).name == "selfhost-security-event-logging.sh" for part in argv):
+                clock += 9000 - 45
+            if any(Path(part).name == "provision-cert.sh" for part in argv):
+                observed.append(timeout)
+            return result
+
+        with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(self.executor, "run", side_effect=consume_budget):
+            self.invoke_bundle()
+        self.assertEqual(observed, [45], "local TLS phase must respect the shared deadline")
+
+    def test_legacy_local_tls_keeps_existing_budget_and_failure_assertion(self):
+        for identity in (None, {"schema": "selfhost-bundle-identity/v1"}):
+            with self.subTest(profile=identity):
+                self.executor = _OwnedExecutor(self.workspace)
+                runner = acceptance.AcceptanceRunner(self.executor, self.workspace, self.evidence)
+                runner.bundle_identity = identity
+                child_run = self.executor.run
+                observed = []
+
+                def fail_tls(argv, *, timeout, input_text=None):
+                    if any(Path(part).name == "provision-cert.sh" for part in argv):
+                        observed.append(timeout)
+                        return acceptance.CommandResult(37, "PRIVATE_TLS_OUTPUT", "PRIVATE_TLS_OUTPUT")
+                    return child_run(argv, timeout=timeout, input_text=input_text)
+
+                def refuse(_argv, _diagnostic, _code, stage, assertion, **_kwargs):
+                    runner.stage, runner.assertion = stage, assertion
+
+                with mock.patch.object(runner, "_expect_refusal", side_effect=refuse), \
+                     mock.patch.object(self.executor, "run", side_effect=fail_tls), \
+                     self.assertRaises(acceptance.AcceptanceError) as caught:
+                    runner._guarded_preparation()
+                self.assertEqual(observed, [30])
+                self.assertEqual(caught.exception.returncode, 37)
+                self.assertEqual(runner.assertion, "coturn_mount")
+
     def assert_dependency_snapshot(self, snapshot, expected, *, returncode=37):
         AcceptanceRunnerTests.reset_install_state(self)
         (self.workspace / "infrastructure/deploy/nginx/concordvoice.rendered.conf").unlink(missing_ok=True)

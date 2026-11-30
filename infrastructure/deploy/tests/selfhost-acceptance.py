@@ -219,7 +219,7 @@ def _installer_failure_context(result: CommandResult) -> str:
 
 
 _INSTALLER_PREFLIGHT_CHECKS = ("os", "docker", "resources", "logrotate", "ports")
-_ATTESTED_INSTALLER_DIAGNOSTICS = {"installer_timeout"} | {
+_ATTESTED_RENDER_DIAGNOSTICS = {"installer_timeout", "tls_provision_command", "tls_provision_timeout"} | {
     f"installer_preflight_{name}" for name in _INSTALLER_PREFLIGHT_CHECKS
 }
 
@@ -645,7 +645,7 @@ _ASSERTIONS = set(_LIVE_STATE_ASSERTIONS.values()) | {"host_floors", "host_capac
                "startup_mp_diag_limit", "startup_mp_diag_invalid",
                "startup_mp_diag_identity", "startup_mp_diag_unavailable",
                "startup_enforcement", "startup_remainder",
-               "startup_postcheck", "startup_timeout"} | _ATTESTED_INSTALLER_DIAGNOSTICS | _ATTESTED_DEPENDENCY_DIAGNOSTICS
+               "startup_postcheck", "startup_timeout"} | _ATTESTED_RENDER_DIAGNOSTICS | _ATTESTED_DEPENDENCY_DIAGNOSTICS
 _STATUSES = {"PASS", "FAIL", "BLOCKED", "UNVERIFIED"}
 _CODES = {"OK", "HOST_FLOOR_INVALID", "HOST_CAPACITY_INVALID", "TOOL_VERSION_INVALID", "RENDER_INVALID",
           "RENDERED_MODEL_INVALID", "RENDERED_IDENTITY_INVALID",
@@ -930,7 +930,7 @@ def _validate_evidence(record: dict) -> dict:
                 or check["stage"] not in _STAGES or check["assertion"] not in _ASSERTIONS
                 or check["status"] not in _STATUSES or check["code"] not in _CODES):
             _fail("EVIDENCE_INVALID")
-        if (check["assertion"] in _ATTESTED_INSTALLER_DIAGNOSTICS
+        if (check["assertion"] in _ATTESTED_RENDER_DIAGNOSTICS
                 and (schema != _ATTESTED_EVIDENCE_SCHEMA or check["stage"] != "render"
                      or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
             _fail("EVIDENCE_INVALID")
@@ -1060,6 +1060,8 @@ _SERVICES = frozenset({"postgres", "redis", "nats", "coturn", "minio", "ops-agen
 _HOST_TIMEOUT = 30
 # Allow the valid installer to complete under software emulation.
 _ATTESTED_INSTALL_TIMEOUT = 180
+# The shipped local mode generates an RSA-4096 key before delivering the pair.
+_ATTESTED_TLS_PROVISION_TIMEOUT = 180
 _PRIVILEGED_TIMEOUT_RESERVE = 10
 # Fixed isolated root launcher; neither command text nor deadline is evaluated.
 # GNU timeout owns the privileged foreground group and escalates before the
@@ -1917,9 +1919,20 @@ class AcceptanceRunner:
         self._expect_refusal(
             ["bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"), "up"],
             "self-host TLS material refused", "GUARD_TLS_INVALID", "render", "coturn_mount")
-        self._run(["sudo", "-n", "bash",
-                   str(self.workspace / "infrastructure/deploy/provision-cert.sh"),
-                   "local", "--host", "ci-selfhost.example.test", "--ip", "127.0.0.1"])
+        provision = ["sudo", "-n", "bash",
+                     str(self.workspace / "infrastructure/deploy/provision-cert.sh"),
+                     "local", "--host", "ci-selfhost.example.test", "--ip", "127.0.0.1"]
+        if self.bundle_identity is None or self.bundle_identity["schema"] != _ATTESTED_IDENTITY_SCHEMA:
+            self._run(provision)
+            return
+
+        try:
+            self._run(provision, timeout=_ATTESTED_TLS_PROVISION_TIMEOUT)
+        except AcceptanceError as error:
+            if error.code == "COMMAND_FAILED":
+                self.assertion = ("tls_provision_timeout" if error.returncode == 124
+                                  else "tls_provision_command")
+            raise
 
     def _activate_nginx(self) -> None:
         """Install and activate the host vhost rendered by the shipped installer."""
