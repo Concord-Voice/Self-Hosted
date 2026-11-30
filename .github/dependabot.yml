@@ -419,7 +419,7 @@ updates:
   # publication and recorded legal approval. An automated base-image bump
   # cannot satisfy that process, so it must stay a human-initiated refresh.
   #
-  # FOUR TIERS, ONE BLOCK EACH. A base-image bump is reviewed for what it can
+  # A base-image bump is reviewed for what it can
   # break, and that differs by tier, so each tier arrives as its own pull
   # request with its own merge decision. Do not merge two tiers into one block:
   # the grouped pull request that results hides which decision is being made.
@@ -522,6 +522,29 @@ updates:
     labels:
       - "area: deps"
       - "area: ci-cd"
+    open-pull-requests-limit: 5
+    groups:
+      base-images:
+        patterns:
+          - "*"
+
+  # Maintained BuildKit has its own release and native qualification. Review
+  # each proposed base update together with its source and APK locks.
+  - package-ecosystem: "docker"
+    directory: "/infrastructure/docker/buildkit"
+    schedule:
+      interval: "weekly"
+      day: "tuesday"
+      time: "05:00"
+      timezone: "Etc/UTC"
+    commit-message:
+      prefix: "chore"
+    cooldown:
+      default-days: 7
+    labels:
+      - "area: deps"
+      - "area: ci-cd"
+      - "risk: security"
     open-pull-requests-limit: 5
     groups:
       base-images:
