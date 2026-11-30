@@ -51,7 +51,7 @@ func TestUpdateChannel_LiveAuthorityGroupRemovalRejectsStaleMove(t *testing.T) {
 
 	demolition := holdGroupRemoval(t, ts, serverID, groupID)
 	completed := invokeStaleChannelMutation(t, actorID, gin.Params{{Key: "id", Value: channelID}}, channels.UpdateChannelRequest{
-		Name: "must-not-commit", Type: "voice", GroupID: &groupID,
+		Name: "must-not-commit", Type: "text", GroupID: &groupID,
 	}, func(h *channels.Handler, c *gin.Context) { h.UpdateChannel(c) }, h)
 	require.NoError(t, demolition.Commit())
 	w := <-completed

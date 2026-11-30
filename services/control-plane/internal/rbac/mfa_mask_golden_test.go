@@ -47,6 +47,11 @@ const goldenOwnerAt3421022 = rbac.Permission(0x3effffff)
 // use @all/@here. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
 const rs9OwnerMentionEveryone = rbac.PermMentionEveryone
 
+// pr452OwnerManageChannelPermissions is the second intended delta (#452 PR 1):
+// OwnerPermissions gains bit 30 (manage_channel_permissions), so the owner
+// golden is 0x7FFFFFFF. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
+const pr452OwnerManageChannelPermissions = rbac.PermManageChannelPermissions
+
 // goldenPersonaOrder is the fixed persona iteration order asserted below.
 var goldenPersonaOrder = []string{"owner", "admin", "adminDeny", "moderator", "member", "memberAllow", "memberDeny"}
 
@@ -232,15 +237,15 @@ var goldenPerms = map[string]map[string]rbac.Permission{
 		// short-circuit in resolveServerPermissions returns it before SBAC is
 		// ever consulted, so server and channel scope agree. The value is the
 		// baseline recorded at 3421022 plus the one named RS9 delta.
-		"GetEffectivePermissions/server":              goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"GetEffectivePermissions/channel":             goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveEffectivePermissionsFresh/server":     goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveEffectivePermissionsFresh/channel":    goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveEffectivePermissionsUncached/server":  goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveEffectivePermissionsUncached/channel": goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveServerPermissionsTx":                  goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveChannelPermissionsTx":                 goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveEffectivePermissionsForChannelsFresh": goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
+		"GetEffectivePermissions/server":              goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions,
+		"GetEffectivePermissions/channel":             goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions,
+		"ResolveEffectivePermissionsFresh/server":     goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions,
+		"ResolveEffectivePermissionsFresh/channel":    goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions,
+		"ResolveEffectivePermissionsUncached/server":  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions,
+		"ResolveEffectivePermissionsUncached/channel": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions,
+		"ResolveServerPermissionsTx":                  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions,
+		"ResolveChannelPermissionsTx":                 goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions,
+		"ResolveEffectivePermissionsForChannelsFresh": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions,
 	},
 	"admin": { // BasePermissions|PermAdministrator (0x400000001ce3be00): the
 		// RAW role bitfield (default @all role OR'd with the Admin role,
@@ -518,6 +523,11 @@ func TestMFAMaskGolden_RS9DeltaIsOneNewBit(t *testing.T) {
 		"the RS9 delta must be a bit the 3421022 baseline did not have")
 	require.Equal(t, 1, bits.OnesCount64(uint64(rs9OwnerMentionEveryone)),
 		"the RS9 delta must be exactly one bit")
-	require.Equal(t, rbac.OwnerPermissions, goldenOwnerAt3421022|rs9OwnerMentionEveryone,
-		"OwnerPermissions must be the 3421022 baseline plus the RS9 delta, and nothing else")
+	require.Equal(t, rbac.Permission(0), (goldenOwnerAt3421022|rs9OwnerMentionEveryone)&pr452OwnerManageChannelPermissions,
+		"the #452 delta must be a bit neither earlier baseline had")
+	require.Equal(t, 1, bits.OnesCount64(uint64(pr452OwnerManageChannelPermissions)),
+		"the #452 delta must be exactly one bit")
+	require.Equal(t, rbac.OwnerPermissions,
+		goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions,
+		"OwnerPermissions must be the 3421022 baseline plus the RS9 and #452 deltas, and nothing else")
 }

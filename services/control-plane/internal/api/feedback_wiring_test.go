@@ -356,7 +356,7 @@ func newFeedbackScreenshotRouterFixtureWithGitHubToken(t *testing.T, instance, r
 	}
 	router, hub, natsClient, opsRuntime, enforcer, _, closePresence, _, _, _, err := NewRouter(
 		t.Context(), db, rdb, cfg, nil, logger.NewWithWriter(io.Discard),
-		RouterDependencies{Store: store,
+		RouterDependencies{DisableAdministratorOverrideCleanup: true, Store: store,
 			// The test host may be above SaaS's 75% disk threshold. Keep
 			// router behavior deterministic while real gate coverage lives in media.
 			MediaDiskWatermark: media.NewDiskWatermark(true, logger.NewWithWriter(io.Discard)),

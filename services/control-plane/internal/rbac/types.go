@@ -69,6 +69,9 @@ const (
 	// Integration permissions
 	PermManageDevResources Permission = 1 << 25 // Manage webhooks, API keys, and bot access
 
+	// Override-management permissions
+	PermManageChannelPermissions Permission = 1 << 30 // Edit permission overrides on channels and categories (#452)
+
 	// Administrator (superuser) - grants all permissions
 	// Use bit 62 instead of 63 to avoid int64 overflow (bit 63 is sign bit)
 	PermAdministrator Permission = 1 << 62
@@ -86,18 +89,20 @@ var ModeratorPermissions = BasePermissions | PermManageAllMessages | PermKick |
 
 // AdminPermissions extends moderator permissions with administrative capabilities
 var AdminPermissions = ModeratorPermissions | PermManageChannels | PermManageRoles |
-	PermManageRolesAssign | PermInvite | PermBan | PermViewAuditLog | PermManageDevResources
+	PermManageRolesAssign | PermInvite | PermBan | PermViewAuditLog | PermManageDevResources |
+	PermManageChannelPermissions
 
 // OwnerPermissions grants all non-administrator permissions plus server management
 // Owner does NOT get PermAdministrator by default (explicit security decision)
 var OwnerPermissions = AdminPermissions | PermManageServer | PermManageCryptoRotation | PermMentionEveryone
 
 // DangerousPermissions is the set an enforcing server withholds from a member
-// with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14 and 25.
+// with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14, 25 and 30.
 // ManageRolesAssign is deliberately absent (D6), as are the reversible voice
 // moderation bits, Invite, ViewAuditLog and MentionEveryone (spec §4, Q6).
 const DangerousPermissions = PermManageServer | PermManageRoles | PermManageChannels |
-	PermManageCryptoRotation | PermKick | PermBan | PermManageAllMessages | PermManageDevResources
+	PermManageCryptoRotation | PermKick | PermBan | PermManageAllMessages | PermManageDevResources |
+	PermManageChannelPermissions
 
 // ConcretePermissions is every NAMED permission except PermAdministrator: what
 // bit 62 means once it is expanded into real bits. It is a const rather than a
@@ -109,7 +114,61 @@ const ConcretePermissions = PermManageServer | PermManageRoles | PermManageRoles
 	PermReadMessageHistory | PermManageOwnMessages | PermManageAllMessages | PermPinMessages |
 	PermJoinVoice | PermSpeak | PermMuteMembers | PermDeafenMembers | PermMoveMembers |
 	PermScreenShare | PermAttachFiles | PermUseExternalEmoji | PermMentionEveryone |
-	PermManageDevResources | PermMentionRoles | PermMentionUsers | PermVideo | PermTimeoutMembers
+	PermManageDevResources | PermMentionRoles | PermMentionUsers | PermVideo | PermTimeoutMembers |
+	PermManageChannelPermissions
+
+// TextChannelOverridablePermissions (C_text) is the set a permission override
+// on a text or bulletin channel may carry (#452, D-M11): bits 3, 10-15, 22,
+// 24, 26, 27 and 30. It is an explicit literal set, not derived, so a new
+// Perm* must be placed in a catalog by hand and a pin test catches an omission.
+const TextChannelOverridablePermissions = PermManageChannels | PermViewTextChannels |
+	PermSendMessages | PermReadMessageHistory | PermManageOwnMessages | PermManageAllMessages |
+	PermPinMessages | PermAttachFiles | PermMentionEveryone | PermMentionRoles | PermMentionUsers |
+	PermManageChannelPermissions
+
+// VoiceChannelOverridablePermissions (C_voice) is the set a permission override
+// on a voice channel may carry (#452, D-M11, D-M12): C_text minus bit 10, plus
+// the voice-only bits 9, 16-21 and 28. A voice channel accepts the other text
+// bits because it carries an embedded text chat. Bit 10 (View Text Channels) is
+// excluded because a voice channel's visibility is bit 9, so bit 10 is inert
+// there. C_voice does not contain C_text: bit 10 is text-only. The voice-only
+// set is C_voice &^ C_text and is never kept as its own literal.
+const VoiceChannelOverridablePermissions = (TextChannelOverridablePermissions &^ PermViewTextChannels) |
+	PermViewVoiceChannels | PermJoinVoice | PermSpeak | PermMuteMembers | PermDeafenMembers |
+	PermMoveMembers | PermScreenShare | PermVideo
+
+// ChannelOverridablePermissions (C) is C_text | C_voice, neither containing the
+// other: what a category override may carry, and what the database CHECK on the
+// override tables admits (#452). Bit 62 is in no catalog set.
+const ChannelOverridablePermissions = TextChannelOverridablePermissions |
+	VoiceChannelOverridablePermissions
+
+// ServerOnlyPermissions is every concrete permission that only means something
+// at server scope, so no override may carry it (#452): bits 0, 1, 2, 4-8, 23,
+// 25 and 29. With ChannelOverridablePermissions it partitions
+// ConcretePermissions.
+const ServerOnlyPermissions = PermManageServer | PermManageRoles | PermManageRolesAssign |
+	PermManageCryptoRotation | PermViewAuditLog | PermInvite | PermKick | PermBan |
+	PermUseExternalEmoji | PermManageDevResources | PermTimeoutMembers
+
+// acceptedOverrideBitsPR1 is C without bit 30: the most an override write
+// accepts until channel-scoped delegation lands (#452 PR 1). It is the one
+// place the bit-30 refusal is expressed. A per-type set is narrowed with
+// "set & acceptedOverrideBitsPR1", which equals "set &^ bit 30" because every
+// per-type set is a subset of C.
+const acceptedOverrideBitsPR1 = ChannelOverridablePermissions &^ PermManageChannelPermissions
+
+// OverridablePermissionsForChannelType returns the catalog set for a channel of
+// the given type (#452, D-M11): C_voice for "voice" and C_text for every other
+// value. Mapping an unknown type to C_text fails closed: it carries none of the
+// voice-only bits, and it matches how both engines treat any non-voice type as
+// text for visibility.
+func OverridablePermissionsForChannelType(channelType string) Permission {
+	if channelType == "voice" {
+		return VoiceChannelOverridablePermissions
+	}
+	return TextChannelOverridablePermissions
+}
 
 // MFAMask is the MFA-enforcement state of one member on one server (#3453).
 // The zero value masks nothing.
@@ -132,7 +191,7 @@ type MFAMask struct {
 // unchanged. Otherwise bit 62 is EXPANDED into ConcretePermissions — an
 // Administrator keeps every non-dangerous concrete bit, because Permission.Has
 // stops short-circuiting once bit 62 is cleared — and the dangerous bits are
-// removed. Undefined bits 30–61 pass through untouched; bit 63 is never set.
+// removed. Undefined bits 31–61 pass through untouched; bit 63 is never set.
 // Apply is idempotent.
 func (m MFAMask) Apply(p Permission) Permission {
 	if !m.Enforcing || m.Enrolled {
@@ -184,35 +243,36 @@ func (p Permission) Remove(perm Permission) Permission {
 
 // PermissionNames maps permission constants to human-readable names (for audit log)
 var PermissionNames = map[Permission]string{
-	PermManageServer:         "manage_server",
-	PermManageRoles:          "manage_roles",
-	PermManageRolesAssign:    "manage_roles_assign",
-	PermManageChannels:       "manage_channels",
-	PermManageCryptoRotation: "manage_crypto_rotation",
-	PermViewAuditLog:         "view_audit_log",
-	PermInvite:               "create_invite",
-	PermKick:                 "kick_members",
-	PermBan:                  "ban_members",
-	PermViewTextChannels:     "view_text_channels",
-	PermViewVoiceChannels:    "view_voice_channels",
-	PermSendMessages:         "send_messages",
-	PermReadMessageHistory:   "read_message_history",
-	PermManageOwnMessages:    "manage_own_messages",
-	PermManageAllMessages:    "manage_all_messages",
-	PermPinMessages:          "pin_messages",
-	PermJoinVoice:            "join_voice",
-	PermSpeak:                "speak",
-	PermMuteMembers:          "mute_members",
-	PermDeafenMembers:        "deafen_members",
-	PermMoveMembers:          "move_members",
-	PermScreenShare:          "screen_share",
-	PermAttachFiles:          "attach_files",
-	PermUseExternalEmoji:     "use_external_emoji",
-	PermMentionEveryone:      "mention_everyone",
-	PermMentionRoles:         "mention_roles",
-	PermMentionUsers:         "mention_users",
-	PermManageDevResources:   "manage_dev_resources",
-	PermVideo:                "video",
-	PermTimeoutMembers:       "timeout_members",
-	PermAdministrator:        "administrator",
+	PermManageServer:             "manage_server",
+	PermManageRoles:              "manage_roles",
+	PermManageRolesAssign:        "manage_roles_assign",
+	PermManageChannels:           "manage_channels",
+	PermManageCryptoRotation:     "manage_crypto_rotation",
+	PermViewAuditLog:             "view_audit_log",
+	PermInvite:                   "create_invite",
+	PermKick:                     "kick_members",
+	PermBan:                      "ban_members",
+	PermViewTextChannels:         "view_text_channels",
+	PermViewVoiceChannels:        "view_voice_channels",
+	PermSendMessages:             "send_messages",
+	PermReadMessageHistory:       "read_message_history",
+	PermManageOwnMessages:        "manage_own_messages",
+	PermManageAllMessages:        "manage_all_messages",
+	PermPinMessages:              "pin_messages",
+	PermJoinVoice:                "join_voice",
+	PermSpeak:                    "speak",
+	PermMuteMembers:              "mute_members",
+	PermDeafenMembers:            "deafen_members",
+	PermMoveMembers:              "move_members",
+	PermScreenShare:              "screen_share",
+	PermAttachFiles:              "attach_files",
+	PermUseExternalEmoji:         "use_external_emoji",
+	PermMentionEveryone:          "mention_everyone",
+	PermMentionRoles:             "mention_roles",
+	PermMentionUsers:             "mention_users",
+	PermManageDevResources:       "manage_dev_resources",
+	PermVideo:                    "video",
+	PermTimeoutMembers:           "timeout_members",
+	PermManageChannelPermissions: "manage_channel_permissions",
+	PermAdministrator:            "administrator",
 }
