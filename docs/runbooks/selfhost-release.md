@@ -94,6 +94,14 @@ to release build `46478904623`, attempt 1, and the source SHA and official
 archive digest above. The first receipt came from artifact `15423019884`.
 [Retest `46511340810`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46511340810/attempts/1) · [Attempt 2](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46511340810/attempts/2) · [Validated attempt 2 artifact `15424992633`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46511340810/artifacts/15424992633) · [Guest profile #501](https://github.com/Concord-Voice/Self-Hosted/pull/501)
 
+Two runs of the same archive using workflow source
+`44c20abe30a03499c588d1389d3d4f6d6ad018fb` passed the installer, Compose
+checks and missing-TLS refusal. Both failed during the subsequent local
+certificate provisioning command, recorded as `render/coturn_mount` with
+`COMMAND_FAILED`. The receipts did not distinguish a deadline exit from
+another command failure. Both runs stopped before nginx activation and
+dependency startup. [First validated receipt `15430318249`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46527175513/artifacts/15430318249) · [Second validated receipt `15431917725`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46529334283/artifacts/15431917725)
+
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
 
