@@ -142,6 +142,7 @@ func TestMigration000144_CrossServerRoleAssignment(t *testing.T) {
 // the asymmetry #2869 exists to remove.
 func TestMigration000144_PermissionBitfieldsRejectNegatives(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
+	migration144Without209(t, ts)
 	ctx := context.Background()
 
 	owner := ts.CreateTestUser(t, "mig144negowner")
@@ -222,6 +223,7 @@ func TestMigration000144_UpGuardsAndDenyNormalisation(t *testing.T) {
 	down := migrationReadFile(t, "../../migrations/000144_member_roles_server_composite_fk.down.sql")
 
 	ts := testhelpers.SetupTestServer(t)
+	migration144Without209(t, ts)
 	ctx := context.Background()
 
 	owner := ts.CreateTestUser(t, "mig144guardowner")
@@ -392,5 +394,36 @@ func TestMigration000144_UpGuardsAndDenyNormalisation(t *testing.T) {
 
 	t.Run("up after down rebuilds exactly the original constraints", func(t *testing.T) {
 		assert.Equal(t, migrated, constraints(t))
+	})
+}
+
+// migration144Without209 takes migration 000209's catalog and no_admin CHECKs
+// out of the way for one test, by running its down migration, so the 000144
+// non-negative CHECKs and its up-migration normalisation are tested in
+// isolation: the catalog CHECKs would otherwise refuse every seed these tests
+// use (MaxInt64, a negative bitfield) before a 000144 constraint is reached.
+// The cleanup re-applies the 000209 up migration. It is registered before the
+// tests' own cleanups, which run first (LIFO) and put the 000144 schema back.
+func migration144Without209(t *testing.T, ts *testhelpers.TestServer) {
+	t.Helper()
+	ctx := context.Background()
+	up := migrationReadFile(t, "../../migrations/000209_channel_override_catalog.up.sql")
+	down := migrationReadFile(t, "../../migrations/000209_channel_override_catalog.down.sql")
+	applied := func() bool {
+		var n int
+		require.NoError(t, ts.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM pg_constraint WHERE conname = 'channel_permission_overrides_allow_catalog'`).Scan(&n))
+		return n == 1
+	}
+	require.True(t, applied(), "the test database must be on the 000209 schema")
+	_, err := ts.DB.ExecContext(ctx, down)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if applied() {
+			return
+		}
+		if _, err := ts.DB.ExecContext(ctx, up); err != nil {
+			t.Errorf("cleanup: could not re-apply 000209: %v", err)
+		}
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1076,6 +1077,7 @@ func TestHandleSubscribeDMMissingConversationID(t *testing.T) {
 
 func TestHandleMessageReservationQuotaReturnsCapacityError(t *testing.T) {
 	setup := setupMessageTest(t)
+	nonce := strings.Repeat("n", 128)
 	var reservationsBefore int
 	require.NoError(t, setup.db.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservationsBefore))
 	_, err := setup.db.Exec(`UPDATE message_id_reservation_quota
@@ -1085,7 +1087,7 @@ func TestHandleMessageReservationQuotaReturnsCapacityError(t *testing.T) {
 	setup.hub.handleMessage(setup.live(t, IncomingMessage{
 		Type: "message", UserID: setup.user1, ClientID: setup.client.ID,
 		Data: map[string]interface{}{
-			keyChannelID: setup.convID, keyContent: "ciphertext", keyKeyVersion: float64(1),
+			keyChannelID: setup.convID, keyContent: "ciphertext", keyKeyVersion: float64(1), keyNonce: nonce,
 		},
 	}))
 	response := readClientMsg(t, setup.client)
@@ -1093,6 +1095,9 @@ func TestHandleMessageReservationQuotaReturnsCapacityError(t *testing.T) {
 	data := presenceFrameData(t, response)
 	assert.Equal(t, "message_storage_capacity", data["code"])
 	assert.Equal(t, "Message storage is at capacity", data[keyMessage])
+	assert.Equal(t, nonce, data[keyNonce])
+	assert.Equal(t, setup.convID, data[keyChannelID])
+	assert.NotContains(t, data, keyConversationID)
 	var reservations int
 	require.NoError(t, setup.db.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservations))
 	assert.Equal(t, reservationsBefore, reservations)
@@ -1100,6 +1105,7 @@ func TestHandleMessageReservationQuotaReturnsCapacityError(t *testing.T) {
 
 func TestHandleDMMessageReservationQuotaReturnsCapacityError(t *testing.T) {
 	setup := setupEpochTest(t, false, false)
+	nonce := strings.Repeat("d", 128)
 	var reservationsBefore int
 	require.NoError(t, setup.db.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservationsBefore))
 	_, err := setup.db.Exec(`UPDATE message_id_reservation_quota
@@ -1109,7 +1115,7 @@ func TestHandleDMMessageReservationQuotaReturnsCapacityError(t *testing.T) {
 	setup.hub.handleDMMessage(setup.live(t, IncomingMessage{
 		Type: "dm_message", UserID: setup.user1, ClientID: setup.client.ID,
 		Data: map[string]interface{}{
-			keyConversationID: setup.convID, keyContent: "ciphertext", keyKeyVersion: float64(1),
+			keyConversationID: setup.convID, keyContent: "ciphertext", keyKeyVersion: float64(1), keyNonce: nonce,
 		},
 	}))
 	response := readClientMsg(t, setup.client)
@@ -1117,6 +1123,9 @@ func TestHandleDMMessageReservationQuotaReturnsCapacityError(t *testing.T) {
 	data := presenceFrameData(t, response)
 	assert.Equal(t, "message_storage_capacity", data["code"])
 	assert.Equal(t, "Message storage is at capacity", data[keyMessage])
+	assert.Equal(t, nonce, data[keyNonce])
+	assert.Equal(t, setup.convID, data[keyConversationID])
+	assert.NotContains(t, data, keyChannelID)
 	var reservations int
 	require.NoError(t, setup.db.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservations))
 	assert.Equal(t, reservationsBefore, reservations)

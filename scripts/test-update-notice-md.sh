@@ -102,7 +102,7 @@ CVSL application artifact families:
 - **${5:-1}** npm packages in the admin portal production bundle (\`client/admin\`),
   compiled by the admin-ui-builder stage.
 
-| License family | Share | Compatible with CVSL 1.0 + AGPL-3.0 |
+| License family | Share | Compatible with CVSL 1.1 + AGPL-3.0 |
 |---|---|---|
 | MIT | 71.4% (5) | ✓ |
 | Apache-2.0 | 14.3% (1) | ✓ |
@@ -546,7 +546,7 @@ expect "file is self-consistent after --apply" 0 --check
 
 # ---- Regression cases for the security review of PR #3208 -----------------
 
-# 19. The share table's third column asserts compatibility with CVSL 1.0 +
+# 19. The share table's third column asserts compatibility with CVSL 1.1 +
 #     AGPL-3.0. A licence outside the allowlist must ESCALATE, never receive a
 #     machine-written checkmark — certifying is a larger claim than naming, and
 #     the script already refuses to name.
@@ -613,7 +613,9 @@ PYX
     FAIL_DETAILS+=("licence allowlist drifted between script and workflow"$'\n'"  workflow: $WF_ALLOW"$'\n'"  script:   $PY_ALLOW")
   fi
 
-  if python3 - "$(dirname "$WF")/../tools/license-checker" "$WF" "$SRC" <<'PYX'; then
+  # Run first, test rc after: Semgrep's bash parser rejects a heredoc used as an `if` condition.
+  rc=0
+  python3 - "$(dirname "$WF")/../tools/license-checker" "$WF" "$SRC" <<'PYX' || rc=$?
 import json, re, sys
 from pathlib import Path
 root, workflow, source = map(Path, sys.argv[1:])
@@ -639,7 +641,7 @@ source_text = source.read_text()
 assert '.github/tools/license-checker/node_modules/.bin/license-checker-rseidelsohn"' in source_text, 'NOTICE generator must use replacement binary'
 assert 'LICENSE_CHECKER_VERSION' not in source.read_text(), 'generator must not duplicate manifest version'
 PYX
-  PASSES=$((PASSES + 1)); else
+  if [ "$rc" -eq 0 ]; then PASSES=$((PASSES + 1)); else
     FAILS=$((FAILS + 1))
     FAIL_DETAILS+=("locked license-tool manifest, integrity lockfile and npm-ci workflow contract")
   fi
@@ -650,7 +652,8 @@ fi
 # The license workflow runs this linter against the installed license-tool tree.
 # A change to the consumed script must select the workflow on both events and
 # appear in all three shared npm license relevance groups.
-if python3 - "$WF" "$(dirname "$WF")/../ci/scan-relevance.yml" <<'PYLINT'; then
+rc=0
+python3 - "$WF" "$(dirname "$WF")/../ci/scan-relevance.yml" <<'PYLINT' || rc=$?
 import re, sys
 from pathlib import Path
 
@@ -673,6 +676,7 @@ for group in ('license_desktop', 'license_media', 'license_admin'):
     paths = re.findall(r"(?m)^  - '([^']+)'$", section.group(1))
     assert linter in paths, f'{group} relevance filter misses consumed override-range linter'
 PYLINT
+if [ "$rc" -eq 0 ]; then
   PASSES=$((PASSES + 1))
 else
   FAILS=$((FAILS + 1)); FAIL_DETAILS+=("license workflow and all npm relevance filters must watch their consumed override-range linter")

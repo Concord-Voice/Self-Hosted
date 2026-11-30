@@ -54,7 +54,7 @@ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5
 
 LABEL org.opencontainers.image.source="https://github.com/Concord-Voice/Self-Hosted"
 LABEL org.opencontainers.image.description="Concord Voice control-plane service"
-LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.0"
+LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.1"
 LABEL org.concord.redis-credential-modes="legacy,managed"
 
 # zlib: CVE-2026-4738 is fixed in 1.4-r0, which the pinned base predates.
