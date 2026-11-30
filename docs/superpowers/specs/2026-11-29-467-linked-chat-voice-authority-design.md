@@ -231,8 +231,9 @@ The header states what the down cannot restore: bit 62 on rows the Go step delet
 - **Pre-check** (pool, non-authoritative): the chat has any override row, or any `channel_keys` / `pending_key_requests` user is missing from `FilterVisibleUserIDsForChannelFresh` for the chat.
 - **Per chat** in `withAuthorityCapture(ctx, serverID, nil, nil, write)`. `write`:
   1. Locks the parent and the chat in one statement, in the D16 order.
-  2. Calls `FencePostStateLossAsSystemTx(ctx, tx, serverID, [chat], fn)`, where `fn` locks the chat's override rows `FOR UPDATE`, copies them into `linked_chat_override_receipts` with bit 62 cleared from allow and deny, and deletes them.
-  3. Returns `errNothingToClean` when, under the lock, there are no rows and no denied candidates.
+  2. Locks the chat's override rows `FOR UPDATE`, copies them into `linked_chat_override_receipts` with bit 62 cleared from allow and deny, and deletes them.
+  3. Reads every distinct holder in the chat's `channel_keys` and `pending_key_requests`, with no limit, removes the users `FilterVisibleUserIDsForChannelTx` keeps, and revokes exactly that denied set with one rotation (`revokeDeniedChannelKeyCandidatesTx`, system actor). It does not use `FencePostStateLossAsSystemTx`: the fence's capture is bounded at 500 rows, which is safe for writers that always rotate, but this step rolls back when it finds no work, so a denied holder past the bound would keep a key to the current epoch. One chat's holders are bounded by its server's membership.
+  4. Returns `errNothingToClean` when, under the lock, there are no rows and the full denied set is empty.
 - **After commit:** `CompleteChannelAuthorityMutationWithRotations`. Audit each deleted bit-62 row as `channel_override_administrator_revoked` with `override_deleted: true`, actor NULL and the new cause `StripCauseLinkedChatCleanup = "linked_chat_cleanup"`. An ambiguous commit uses the existing ambiguous path.
 - Failures reuse the runner's `failure_class` literals and classifier, with a `step: linked_chat` field. Nothing is fatal.
 - Revocations record `revoked_by` NULL and reason `permission_revocation` (#452 D-P11).
