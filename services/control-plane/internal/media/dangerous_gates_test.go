@@ -241,7 +241,7 @@ func setupImgGateEnv(t *testing.T) *imgGateEnv {
 	})
 	router, hub, natsClient, opsRuntime, enforcer, _, closePresence, _, _, _, err := api.NewRouter(
 		t.Context(), db, rdb, cfg, nil, logger.NewWithWriter(io.Discard),
-		api.RouterDependencies{Store: store, PresenceHistory: history},
+		api.RouterDependencies{DisableAdministratorOverrideCleanup: true, Store: store, PresenceHistory: history},
 	)
 	require.NoError(t, err)
 	if natsClient != nil {

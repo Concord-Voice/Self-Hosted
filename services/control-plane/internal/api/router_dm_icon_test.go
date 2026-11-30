@@ -152,7 +152,7 @@ func newDMIconRouterFixture(t *testing.T, configured bool) *dmIconRouterFixture 
 	t.Cleanup(cancel)
 	router, hub, nc, ops, permissions, _, closePresence, _, _, _, err := api.NewRouter(
 		lifecycleCtx, db, rdb, cfg, nil, logger.NewWithWriter(io.Discard),
-		api.RouterDependencies{Store: store, PresenceHistory: presencehistory.NewService(
+		api.RouterDependencies{DisableAdministratorOverrideCleanup: true, Store: store, PresenceHistory: presencehistory.NewService(
 			db, presencehistory.BuildDisclosure(presencehistory.DisclosureOptions{InstanceType: "saas"}), true)},
 	)
 	// Register acquired-resource cleanup before any assertion can abort setup.

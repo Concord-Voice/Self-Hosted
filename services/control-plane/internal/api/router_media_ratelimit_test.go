@@ -35,7 +35,7 @@ func TestPublicMediaRateLimitExceededResponsesAreNotStored(t *testing.T) {
 		},
 		nil,
 		logger.NewWithWriter(io.Discard),
-		api.RouterDependencies{Store: &stubAvatarStore{}, PresenceHistory: presencehistory.NewService(
+		api.RouterDependencies{DisableAdministratorOverrideCleanup: true, Store: &stubAvatarStore{}, PresenceHistory: presencehistory.NewService(
 			ts.DB,
 			presencehistory.BuildDisclosure(presencehistory.DisclosureOptions{InstanceType: "saas"}),
 			true,
@@ -106,7 +106,7 @@ func TestNewRouterReturnsActivePlanRail(t *testing.T) {
 			MFAEncryptionKeyVersion: 1, WebAuthnRPID: "localhost", WebAuthnRPOrigins: []string{"http://localhost:3001"},
 		},
 		nil, logger.NewWithWriter(io.Discard),
-		api.RouterDependencies{Store: &stubAvatarStore{}, PresenceHistory: presencehistory.NewService(
+		api.RouterDependencies{DisableAdministratorOverrideCleanup: true, Store: &stubAvatarStore{}, PresenceHistory: presencehistory.NewService(
 			ts.DB, presencehistory.BuildDisclosure(presencehistory.DisclosureOptions{InstanceType: "saas"}), true,
 		)},
 	)

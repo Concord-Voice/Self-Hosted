@@ -337,6 +337,12 @@ type RouterDependencies struct {
 	// placement. Keep false until media create fencing and deployment colour
 	// registration are validated together. Its zero value is safely disabled.
 	RoomPlacementEnabled bool
+	// DisableAdministratorOverrideCleanup keeps NewRouter from starting the
+	// #452 administrator override cleanup runner. Production leaves it false.
+	// The shared test server sets it, so a background pass never cleans bit-62
+	// rows another test seeded on purpose; a test that needs the runner starts
+	// it itself or drives a pass directly.
+	DisableAdministratorOverrideCleanup bool
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
 	Store            media.ObjectStore
@@ -3239,13 +3245,45 @@ func NewRouter(
 	// wiring-order guard, which is exactly the kind of assertion that should
 	// not be defeated by an unrelated change.
 	presenceCloser := closePresenceWorkers
+	// The #452 administrator override cleanup starts here: after
+	// requirePresenceRecheckWired, once the RBAC handler is fully wired, and
+	// after hub.Run, because its post-commit effects deliver through the
+	// presence executor and the hub. The closer stops it and waits for it
+	// BEFORE presenceCloser, which closes the executor, and so before the
+	// caller's hub.Shutdown. Its own cancel, rather than the lifecycle context
+	// alone, keeps that wait from depending on the caller cancelling first.
+	// Stopping rolls back a channel that has not committed, and the wait is
+	// bounded by rbac.AdministratorOverrideCleanupStopWait, so the runner can
+	// never take the presence drain's share of the shutdown budget (D-P23).
+	stopAdministratorOverrideCleanup, waitAdministratorOverrideCleanup := startAdministratorOverrideCleanup(lifecycleCtx, dependencies.DisableAdministratorOverrideCleanup, func(cleanupCtx context.Context) func() {
+		return rbac.StartAdministratorOverrideCleanup(
+			cleanupCtx, rbacHandler, rbac.AdministratorOverrideCleanupInterval)
+	})
 	closePresenceWorkers = func() {
 		readinessProber.Stop()
+		stopAdministratorOverrideCleanup()
+		rbac.AwaitAdministratorOverrideCleanupStop(waitAdministratorOverrideCleanup, rbac.AdministratorOverrideCleanupStopWait, log)
 		presenceCloser()
 		authHandler.CloseRecoveryJobs()
 	}
 
 	return router, hub, natsClient, opsRuntime, voicePermEnforcer, presenceRecheckExecutor, closePresenceWorkers, activePlanRail, activePlanReconciler, ownershipHandler.CompleteExpiredTransfers, nil
+}
+
+// startAdministratorOverrideCleanup gives the #452 cleanup runner its own
+// cancel under parent and, unless disabled, starts it through start. It
+// returns that cancel and the runner's wait; the caller cancels and waits from
+// its closer (see the ordering comment at the NewRouter call site). The start
+// call stays at the call site, where
+// TestShutdownOrdering_CleanupBeforePresenceClose pins its text and position.
+func startAdministratorOverrideCleanup(parent context.Context, disabled bool, start func(context.Context) func()) (context.CancelFunc, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	if disabled {
+		return cancel, func() {
+			// No runner was started, so there is nothing to wait for.
+		}
+	}
+	return cancel, start(ctx)
 }
 
 // credentialEpochVoiceEjector is the one dmblock.Reconciler method the

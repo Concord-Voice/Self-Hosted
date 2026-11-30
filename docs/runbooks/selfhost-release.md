@@ -72,6 +72,9 @@ The workflow holds no credential and never creates a release.
 
 ## Cutting a release build
 
+Use [self-host archive update and recovery](selfhost-archive-update.md) to
+rehearse and record the exact prior and target pair for the update gate.
+
 1. Merge the `VERSION` change and its `CHANGELOG.md` section to `main`.
 2. Tag that `main` commit, for example
    `git tag -s "v$(tr -d '[:space:]' < VERSION)" <sha>`, and push the tag.

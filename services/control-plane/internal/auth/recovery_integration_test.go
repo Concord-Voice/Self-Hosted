@@ -136,7 +136,7 @@ func setupRecoverySMTPFailureTS(t *testing.T) (*testhelpers.TestServer, <-chan s
 		cfg,
 		nil,
 		logger.NewWithWriter(&logs),
-		api.RouterDependencies{PresenceHistory: presenceHistoryService},
+		api.RouterDependencies{DisableAdministratorOverrideCleanup: true, PresenceHistory: presenceHistoryService},
 	)
 	require.NoError(t, err)
 	if natsClient != nil {

@@ -70,7 +70,7 @@ info:
     name: Concord
     url: https://github.com/Concord-Voice/Self-Hosted
   license:
-    name: CVSL 1.0
+    name: CVSL 1.1
     url: https://github.com/Concord-Voice/Self-Hosted/blob/main/LICENSE
 servers:
 - url: http://localhost:8080/api/v1
@@ -2648,6 +2648,17 @@ paths:
         unreachable the request is refused with a 503 `step_up_budget_unavailable` and nothing is
         checked, verified or changed. A code on a request that is not gated is ignored. A request
         that carries no code on a server that does not enforce is answered exactly as before.
+
+
+        **The MFA prompt cannot fire today (#452).** None of the bits the override catalog accepts is in
+        the dangerous-grant set (Administrator, Manage Dev Resources, Manage Crypto Rotation), and a write
+        carrying one of those is refused with a 400 `invalid_override_bits` before the gate runs, with no
+        budget charged. So this route does not answer `mfa_required`, `Invalid MFA code`,
+        `mfa_enrollment_required` or the gate's 500 today. The gate and its step-up budget stay wired,
+        including the 429 and the fail-closed 503 above, and become reachable again once a later change
+        makes catalog bits dangerous grants (planned for voice bits 33-35).
+
+        **Permission catalog (#452).** Category overrides accept only bits from the channel override catalog (bits 3, 9-22, 24, 26-28; bit 30 is refused for now). A write carrying any other bit is refused with a 400 `invalid_override_bits`.
       operationId: upsertCategoryOverride
       security:
       - BearerAuth: []
@@ -2676,11 +2687,16 @@ paths:
                   override:
                     $ref: '#/components/schemas/CategoryOverride'
         '400':
-          description: Invalid category ID or request body, a negative allow or deny value, or a role target that belongs to a different server
+          description: >-
+            Invalid category ID or request body, a negative allow or deny value, a role target that belongs to a
+            different server, or an allow or deny bit outside the channel override catalog (`invalid_override_bits: true` with
+            `invalid_bits`, the refused bits as a decimal string). Nothing was changed.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                - $ref: '#/components/schemas/InvalidOverrideBitsError'
+                - $ref: '#/components/schemas/Error'
         '403':
           description: >-
             Insufficient permissions (Manage Channels required), or the allow bits include permissions
@@ -2689,7 +2705,8 @@ paths:
             `mfa_code` was sent, `Invalid MFA code` for a wrong, replayed or wrong-purpose code, and
             `mfa_enrollment_required: true` when the actor has no inline MFA factor. None of them
             carries `delete_rate_limited` or `Retry-After`, because waiting does not lift a refusal.
-            Nothing was changed. Route on the body flag, never the message text.
+            Nothing was changed. Route on the body flag, never the message text. The gate's refusals
+            cannot occur today, because no bit in the override catalog is a dangerous grant (#452).
           content:
             application/json:
               schema:
@@ -2883,7 +2900,11 @@ paths:
       tags:
       - Channels
       summary: Update a channel
-      description: 'Update channel name, type, and emoji. Encryption status cannot be changed.
+      description: 'Update channel name, emoji and audio quality tier. Encryption status cannot be changed.
+
+        The channel type cannot be changed either (#452): `type` is still required and must be the
+        channel''s current type. A request with any other type, text to bulletin included, is refused
+        with a 400 and nothing is changed. To change a type, delete the channel and create it again.
 
         Requires owner or admin role.
 
@@ -2910,6 +2931,16 @@ paths:
                 properties:
                   channel:
                     $ref: '#/components/schemas/Channel'
+        '400':
+          description: >-
+            Invalid channel ID or request body, an invalid audio quality tier or one above the server's
+            tier, or a `type` that differs from the channel's current type (`{"error": "Channel type
+            cannot be changed"}`, checked again against the locked row inside the write so a concurrent
+            request cannot slip past it). Nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -3556,6 +3587,17 @@ paths:
         unreachable the request is refused with a 503 `step_up_budget_unavailable` and nothing is
         checked, verified or changed. A code on a request that is not gated is ignored. A request
         that carries no code on a server that does not enforce is answered exactly as before.
+
+
+        **The MFA prompt cannot fire today (#452).** None of the bits the override catalog accepts is in
+        the dangerous-grant set (Administrator, Manage Dev Resources, Manage Crypto Rotation), and a write
+        carrying one of those is refused with a 400 `invalid_override_bits` before the gate runs, with no
+        budget charged. So this route does not answer `mfa_required`, `Invalid MFA code`,
+        `mfa_enrollment_required` or the gate's 500 today. The gate and its step-up budget stay wired,
+        including the 429 and the fail-closed 503 above, and become reachable again once a later change
+        makes catalog bits dangerous grants (planned for voice bits 33-35).
+
+        **Permission catalog (#452).** A channel override accepts only the bits that mean something for the channel's type: text and bulletin channels take bits 3, 10-15, 22, 24, 26 and 27; voice channels take bits 3, 9, 11-22, 24, 26-28 (bit 10 is text-only). Bit 30 is refused for now. A type outside text, bulletin and voice is treated as text. A write carrying any other bit is refused with a 400 `invalid_override_bits`.
       operationId: upsertChannelOverride
       security:
       - BearerAuth: []
@@ -3578,11 +3620,16 @@ paths:
                   override:
                     $ref: '#/components/schemas/ChannelOverride'
         '400':
-          description: Invalid channel ID or request body, a negative allow or deny value, or a role target that belongs to a different server
+          description: >-
+            Invalid channel ID or request body, a negative allow or deny value, a role target that belongs to a
+            different server, or an allow or deny bit outside the channel type's catalog (`invalid_override_bits: true` with
+            `invalid_bits`, the refused bits as a decimal string). Nothing was changed.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                - $ref: '#/components/schemas/InvalidOverrideBitsError'
+                - $ref: '#/components/schemas/Error'
         '403':
           description: >-
             Insufficient permissions (Manage Channels required), or the allow bits include permissions
@@ -3591,7 +3638,8 @@ paths:
             `mfa_code` was sent, `Invalid MFA code` for a wrong, replayed or wrong-purpose code, and
             `mfa_enrollment_required: true` when the actor has no inline MFA factor. None of them
             carries `delete_rate_limited` or `Retry-After`, because waiting does not lift a refusal.
-            Nothing was changed. Route on the body flag, never the message text.
+            Nothing was changed. Route on the body flag, never the message text. The gate's refusals
+            cannot occur today, because no bit in the override catalog is a dangerous grant (#452).
           content:
             application/json:
               schema:
@@ -22336,6 +22384,25 @@ components:
           type: string
       required:
       - error
+    InvalidOverrideBitsError:
+      type: object
+      additionalProperties: false
+      properties:
+        error:
+          type: string
+          example: Override contains permissions that cannot be set on a channel
+        invalid_override_bits:
+          type: boolean
+          enum:
+          - true
+        invalid_bits:
+          type: string
+          description: The refused allow and deny bits together, as a decimal string.
+          example: '4611686018427387904'
+      required:
+      - error
+      - invalid_override_bits
+      - invalid_bits
     MessageStorageCapacityError:
       type: object
       required:

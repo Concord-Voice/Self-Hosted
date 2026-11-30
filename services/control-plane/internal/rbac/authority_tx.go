@@ -565,10 +565,15 @@ var errChannelAuthorityMutationNoop = errors.New("channel authority mutation noo
 // actor's factor twice. Since every factor is spent on this transaction a
 // rollback restores it (A-1), so a breach costs a second verification, not a
 // refusal; the forced-retry test pins the single verification.
+//
+// strips, when not nil, is where write stores the bit-62 rows its role writer
+// stripped (stripRoleAdministratorOnServerTx). Each stripped channel is fenced
+// for every user, not only onlyCandidateUserID (fenceAdministratorStrips).
 func (h *Handler) withServerChannelKeyAuthorityMutation(
 	ctx context.Context,
 	serverID, actorID, tokenEpoch string,
 	onlyCandidateUserID *string,
+	strips *[]administratorOverrideStrip,
 	write func(context.Context, *sql.Tx) error,
 ) (ChannelAuthorityMutation, error) {
 	for attempt := 0; attempt < 2; attempt++ {
@@ -591,7 +596,9 @@ func (h *Handler) withServerChannelKeyAuthorityMutation(
 				}
 				var writeErr error
 				result, writeErr = h.runServerChannelKeyAuthorityWrite(
-					ctx, tx, serverID, actorID, onlyCandidateUserID, preflight, write,
+					ctx, tx, serverID, actorID,
+					authorityCandidateScope{onlyUserID: onlyCandidateUserID, strips: strips},
+					preflight, write,
 				)
 				return writeErr
 			}, principalIDs...,
@@ -604,14 +611,23 @@ func (h *Handler) withServerChannelKeyAuthorityMutation(
 	return ChannelAuthorityMutation{}, errChannelAuthoritySetChanged
 }
 
+// authorityCandidateScope is whose key candidates a server-wide authority
+// write captures: onlyUserID (nil means every user), widened to every user on
+// each channel in strips (fenceAdministratorStrips).
+type authorityCandidateScope struct {
+	onlyUserID *string
+	strips     *[]administratorOverrideStrip
+}
+
 func (h *Handler) runServerChannelKeyAuthorityWrite(
 	ctx context.Context,
 	tx *sql.Tx,
 	serverID, actorID string,
-	onlyCandidateUserID *string,
+	scope authorityCandidateScope,
 	preflight channelAuthorityTarget,
 	write func(context.Context, *sql.Tx) error,
 ) (ChannelAuthorityMutation, error) {
+	onlyCandidateUserID, strips := scope.onlyUserID, scope.strips
 	result := ChannelAuthorityMutation{ChannelIDs: preflight.all}
 	locked, err := serverChannelAuthorityTargetTx(ctx, tx, serverID)
 	if err != nil {
@@ -625,17 +641,75 @@ func (h *Handler) runServerChannelKeyAuthorityWrite(
 	if err != nil {
 		return result, err
 	}
+	fenceChannelIDs := locked.all
 	if err := write(ctx, tx); err != nil {
-		if errors.Is(err, errChannelAuthorityMutationNoop) {
-			result.Noop = true
+		if !errors.Is(err, errChannelAuthorityMutationNoop) {
+			return result, err
+		}
+		// The role DML changed nothing, but a strip that ran before it did:
+		// only the stripped channels are fenced.
+		result.Noop = true
+		if fenceChannelIDs = administratorStripChannelIDs(strips); len(fenceChannelIDs) == 0 {
 			return result, nil
 		}
+	}
+	if candidates, err = fenceAdministratorStrips(ctx, tx, candidates, onlyCandidateUserID, strips); err != nil {
 		return result, err
 	}
 	result.Rotations, result.DeniedByChannel, err = h.RevokeDeniedChannelKeyCandidatesTx(
-		ctx, tx, serverID, actorID, locked.all, candidates,
+		ctx, tx, serverID, actorID, fenceChannelIDs, candidates,
 	)
 	return result, err
+}
+
+// administratorStripChannelIDs returns the sorted, distinct channel IDs of the
+// bit-62 rows a role writer stripped. It returns nil for a nil strips.
+func administratorStripChannelIDs(strips *[]administratorOverrideStrip) []string {
+	if strips == nil || len(*strips) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(*strips))
+	channelIDs := make([]string, 0, len(*strips))
+	for _, s := range *strips {
+		if _, duplicate := seen[s.channelID]; duplicate {
+			continue
+		}
+		seen[s.channelID] = struct{}{}
+		channelIDs = append(channelIDs, s.channelID)
+	}
+	sort.Strings(channelIDs)
+	return channelIDs
+}
+
+// fenceAdministratorStrips widens a targeted capture to every user on each
+// channel a role writer's bit-62 strip changed (#452 §7.1 "Role writers",
+// Phase 8 S1). The strip can remove VIEW from any member whose only VIEW was
+// the stripped bit-62 allow, not only from the role's target user, and the
+// stripped channel holds no bit-62 row afterwards, so the cleanup runner
+// never visits it to purge their key rows. It runs after the role DML in the
+// same transaction: neither the strip nor the role DML writes channel_keys or
+// pending_key_requests, and every channel row is still locked, so the capture
+// sees the rows a pre-DML capture would have seen. A full capture
+// (onlyCandidateUserID nil) already holds every user and is returned as is.
+func fenceAdministratorStrips(
+	ctx context.Context,
+	tx *sql.Tx,
+	candidates ChannelKeyCandidates,
+	onlyCandidateUserID *string,
+	strips *[]administratorOverrideStrip,
+) (ChannelKeyCandidates, error) {
+	channelIDs := administratorStripChannelIDs(strips)
+	if onlyCandidateUserID == nil || len(channelIDs) == 0 {
+		return candidates, nil
+	}
+	all, err := CaptureChannelKeyCandidatesTx(ctx, tx, channelIDs, maxChannelAuthorityChannels)
+	if err != nil {
+		return nil, err
+	}
+	for channelID, userIDs := range all {
+		candidates[channelID] = dedupeAuthorityCandidateIDs(append(candidates[channelID], userIDs...))
+	}
+	return candidates, nil
 }
 
 func captureAuthorityCandidates(ctx context.Context, tx *sql.Tx, channelIDs []string, onlyUserID *string) (ChannelKeyCandidates, error) {
@@ -686,6 +760,38 @@ func (h *Handler) FencePostStateLossTx(
 	channelIDs []string,
 	write func() error,
 ) ([]keyrotation.Rotation, map[string][]string, error) {
+	return h.fencePostStateLossTx(ctx, tx, serverID, revocationActor{id: actorID}, channelIDs, write)
+}
+
+// FencePostStateLossAsSystemTx is FencePostStateLossTx for a background job
+// that has no human initiator. The caller contract is the same. The
+// revocations it records have revoked_by NULL and reason
+// permission_revocation. Its one caller today is the administrator override
+// cleanup runner in this package; it stays exported, as the #452 spec asks,
+// for background VIEW-loss jobs in other packages (final review Minor 11).
+func (h *Handler) FencePostStateLossAsSystemTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID string,
+	channelIDs []string,
+	write func() error,
+) ([]keyrotation.Rotation, map[string][]string, error) {
+	return h.fencePostStateLossTx(ctx, tx, serverID, revocationActor{system: true}, channelIDs, write)
+}
+
+// fencePostStateLossTx is the body of FencePostStateLossTx and
+// FencePostStateLossAsSystemTx. It captures the channels' durable key
+// candidates before write runs, runs write (the caller's authority DML), then
+// revokes the keys of every candidate who lost VIEW through
+// revokeDeniedChannelKeyCandidatesTx, attributed to actor, all in tx (I3).
+func (h *Handler) fencePostStateLossTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID string,
+	actor revocationActor,
+	channelIDs []string,
+	write func() error,
+) ([]keyrotation.Rotation, map[string][]string, error) {
 	candidates, err := CaptureChannelKeyCandidatesTx(ctx, tx, channelIDs, maxChannelAuthorityChannels)
 	if err != nil {
 		return nil, nil, err
@@ -693,7 +799,7 @@ func (h *Handler) FencePostStateLossTx(
 	if err := write(); err != nil {
 		return nil, nil, err
 	}
-	return h.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actorID, channelIDs, candidates)
+	return h.revokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actor, channelIDs, candidates)
 }
 
 // FenceKnownLossTx is the tx-local coordinator for a caller that already
@@ -857,8 +963,52 @@ func (h *Handler) RevokeDeniedChannelKeyCandidatesTx(
 	channelIDs []string,
 	candidates ChannelKeyCandidates,
 ) ([]keyrotation.Rotation, map[string][]string, error) {
-	var err error
-	serverID, actorID, _, err = canonicalPermissionIDs(serverID, actorID, "")
+	return h.revokeDeniedChannelKeyCandidatesTx(
+		ctx, tx, serverID, revocationActor{id: actorID}, channelIDs, candidates,
+	)
+}
+
+// revocationActor attributes a permission-loss key revocation. A user actor
+// must be a valid user ID, and it is written to key_revocations.revoked_by.
+// The system actor is a background job with no human initiator. It writes
+// revoked_by NULL, so its id is ignored.
+type revocationActor struct {
+	id     string
+	system bool
+}
+
+// canonicalRevocationScope canonicalizes the server and, for a user actor,
+// the actor. canonicalPermissionIDs stays strict and still rejects an empty
+// user, so the system actor canonicalizes only the server and returns an
+// empty actor ID, which keyrotation inserts as SQL NULL.
+func canonicalRevocationScope(serverID string, actor revocationActor) (string, string, error) {
+	if !actor.system {
+		canonicalServerID, canonicalActorID, _, err := canonicalPermissionIDs(serverID, actor.id, "")
+		return canonicalServerID, canonicalActorID, err
+	}
+	canonicalServerID, err := requestid.Canonical(serverID)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid server ID: %w", err)
+	}
+	return canonicalServerID, "", nil
+}
+
+// revokeDeniedChannelKeyCandidatesTx is the body of
+// RevokeDeniedChannelKeyCandidatesTx and of the fence, for a user or the
+// system actor. For each channel it filters the captured key candidates
+// against the channel's VIEW as this transaction now sees it, then records one
+// key revocation (the successor epoch) and purges the wrapped and pending key
+// material of every candidate who lost VIEW, attributed to actor (I3). It
+// returns the rotations and, per channel, the users it purged.
+func (h *Handler) revokeDeniedChannelKeyCandidatesTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID string,
+	actor revocationActor,
+	channelIDs []string,
+	candidates ChannelKeyCandidates,
+) ([]keyrotation.Rotation, map[string][]string, error) {
+	serverID, actorID, err := canonicalRevocationScope(serverID, actor)
 	if err != nil {
 		return nil, nil, err
 	}

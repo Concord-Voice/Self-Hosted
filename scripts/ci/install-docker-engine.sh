@@ -49,6 +49,19 @@ Signed-By: /etc/apt/keyrings/docker.asc 9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 EOF
 sudo apt-get update -q
 sudo apt-get install -y -q --no-install-recommends --no-remove "${packages[@]}"
-sudo systemctl restart docker
-sudo systemctl is-active --quiet docker
-bash "$root/scripts/ci/require-docker-engine.sh"
+if sudo systemctl restart docker &&
+  sudo systemctl is-active --quiet docker &&
+  bash "$root/scripts/ci/require-docker-engine.sh"; then
+  exit 0
+else
+  daemon_status=$?
+fi
+
+# Preserve the admission failure even if systemd or its journal is unresponsive.
+printf 'error: Docker daemon startup or admission failed (exit %s)\n' "$daemon_status" >&2
+sudo timeout --kill-after=2s 5s systemctl show \
+  --property=Id,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus \
+  docker.service docker.socket containerd.service >&2 || true
+sudo timeout --kill-after=2s 5s journalctl --boot --lines=80 --no-pager \
+  --unit=docker.service --unit=docker.socket --unit=containerd.service >&2 || true
+exit "$daemon_status"
