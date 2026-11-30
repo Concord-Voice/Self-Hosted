@@ -501,3 +501,27 @@ func TestOverrideWrite_RevalidatesChatSubscribers(t *testing.T) {
 	controlTap.alive(t)
 	assert.Equal(t, 1, memberTap.count(probe), "the losing member's chat subscription was pruned")
 }
+
+// TestPermanentOverrideSupersedingMoveGrant_RevokesChatKey: a permanent user
+// override that denies View Voice Channels replaces the move grant that was the
+// member's only view of the voice channel, so the chat key goes with it.
+func TestPermanentOverrideSupersedingMoveGrant_RevokesChatKey(t *testing.T) {
+	f := newFenceFixture(t)
+	_, err := f.ts.DB.Exec(`
+		INSERT INTO channel_permission_overrides
+			(id, channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
+		VALUES ($1, $2, 'user', $3, $4, 0, TRUE, 'move_granted', NOW())`,
+		uuid.NewString(), f.voiceID, f.member.ID, int64(rbac.PermViewVoiceChannels|rbac.PermJoinVoice))
+	require.NoError(t, err)
+	f.requireVisibility(t, true, true)
+
+	w := f.ts.DoRequest("PUT", channelOverridesPath(f.voiceID), map[string]interface{}{
+		"target_type": "user",
+		"target_id":   f.member.ID,
+		"allow":       "0",
+		"deny":        bitsJSON(int64(rbac.PermViewVoiceChannels)),
+	}, f.ownerAuth())
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	f.assertChatFenced(t)
+}
