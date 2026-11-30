@@ -32,7 +32,7 @@ FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6
 
 LABEL org.opencontainers.image.source="https://github.com/Concord-Voice/Self-Hosted"
 LABEL org.opencontainers.image.description="Concord Voice media-plane (mediasoup SFU)"
-LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.0"
+LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.1"
 LABEL org.concord.redis-credential-modes="legacy,managed"
 
 WORKDIR /app

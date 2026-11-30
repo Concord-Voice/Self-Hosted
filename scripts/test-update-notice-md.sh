@@ -102,7 +102,7 @@ CVSL application artifact families:
 - **${5:-1}** npm packages in the admin portal production bundle (\`client/admin\`),
   compiled by the admin-ui-builder stage.
 
-| License family | Share | Compatible with CVSL 1.0 + AGPL-3.0 |
+| License family | Share | Compatible with CVSL 1.1 + AGPL-3.0 |
 |---|---|---|
 | MIT | 71.4% (5) | ✓ |
 | Apache-2.0 | 14.3% (1) | ✓ |
@@ -546,7 +546,7 @@ expect "file is self-consistent after --apply" 0 --check
 
 # ---- Regression cases for the security review of PR #3208 -----------------
 
-# 19. The share table's third column asserts compatibility with CVSL 1.0 +
+# 19. The share table's third column asserts compatibility with CVSL 1.1 +
 #     AGPL-3.0. A licence outside the allowlist must ESCALATE, never receive a
 #     machine-written checkmark — certifying is a larger claim than naming, and
 #     the script already refuses to name.
