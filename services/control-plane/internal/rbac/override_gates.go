@@ -87,13 +87,22 @@ const categoryCopyFiresQuery = `
 // mfa_enrollment_required (#3454 §14.1), read on the pool as the denial was
 // decided; any other denial keeps the generic 403. It writes the response and
 // returns false on any refusal.
-func (h *Handler) authorizeOverrideUpsert(c *gin.Context, serverID, userID string, req UpsertOverrideRequest) bool {
+//
+// delegated is the channel route's delegated pre-check (#452 §7.2 pool step
+// 4), which decides for an actor without server-scope ManageChannels in place
+// of the refusal below. The category route passes nil: it stays server-scoped.
+func (h *Handler) authorizeOverrideUpsert(
+	c *gin.Context, serverID, userID string, req UpsertOverrideRequest, delegated func() bool,
+) bool {
 	ctx := c.Request.Context()
 	hasPerm, err := h.resolver.HasPermission(ctx, serverID, userID, "", PermManageChannels)
 	if err != nil {
 		h.log.Error(errMsgFailedCheckPermissions, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
 		return false
+	}
+	if !hasPerm && delegated != nil {
+		return delegated()
 	}
 	if !hasPerm {
 		if e := EnrollmentDenial(ctx, h.db, serverID, "", userID, PermManageChannels); e != nil {
@@ -127,10 +136,7 @@ func (h *Handler) authorizeOverrideUpsert(c *gin.Context, serverID, userID strin
 func (h *Handler) authorizeOverrideUpsertTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID, tokenEpoch string, allow int64, confirm roleGateConfirm,
 ) (mfaenforce.Gate, error) {
-	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
-		return mfaenforce.Gate{}, err
-	}
-	g, err := lockRoleGateTx(ctx, tx, serverID, userID, stepup.LockForNoKeyUpdate, mfaenforce.ServerForUpdate, confirm)
+	g, err := lockOverrideUpsertGateTx(ctx, tx, serverID, userID, tokenEpoch, confirm)
 	if err != nil {
 		return g, err
 	}
@@ -143,10 +149,50 @@ func (h *Handler) authorizeOverrideUpsertTx(
 	if err != nil {
 		return g, err
 	}
-	if !actorPerms.Has(PermAdministrator) && Permission(allow)&^actorPerms != 0 {
-		return g, errEscalationDenied
+	return g, overrideUpsertEscalationVerdict(actorPerms, allow)
+}
+
+// authorizeChannelOverrideUpsertTx is authorizeOverrideUpsertTx for the
+// channel route (#452 §7.2 transaction steps 1 and 2): the same GuardTx and
+// gate locks, then ResolveServerPermissionsTx. With server-scope
+// ManageChannels the escalation verdict runs unchanged. Without it, delegated
+// is true and the caller takes the delegated path, which decides the denial
+// and its RS5 itself; no verdict is returned here.
+func (h *Handler) authorizeChannelOverrideUpsertTx(
+	ctx context.Context, tx *sql.Tx, serverID, userID, tokenEpoch string, allow int64, confirm roleGateConfirm,
+) (g mfaenforce.Gate, delegated bool, err error) {
+	if g, err = lockOverrideUpsertGateTx(ctx, tx, serverID, userID, tokenEpoch, confirm); err != nil {
+		return g, false, err
 	}
-	return g, nil
+	actorPerms, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID)
+	if errors.Is(err, errManageChannelsDenied) {
+		return g, true, nil
+	}
+	if err != nil {
+		return g, false, err
+	}
+	return g, false, overrideUpsertEscalationVerdict(actorPerms, allow)
+}
+
+// lockOverrideUpsertGateTx is the head both upserts' writes share: GuardTx and
+// its classification, unchanged (A-8), then the gate's locks.
+func lockOverrideUpsertGateTx(
+	ctx context.Context, tx *sql.Tx, serverID, userID, tokenEpoch string, confirm roleGateConfirm,
+) (mfaenforce.Gate, error) {
+	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
+		return mfaenforce.Gate{}, err
+	}
+	return lockRoleGateTx(ctx, tx, serverID, userID, stepup.LockForNoKeyUpdate, mfaenforce.ServerForUpdate, confirm)
+}
+
+// overrideUpsertEscalationVerdict is the server-manager path's escalation
+// check on the requested allow: an Administrator is exempt, anyone else may
+// allow only bits they hold at server scope.
+func overrideUpsertEscalationVerdict(actorPerms Permission, allow int64) error {
+	if !actorPerms.Has(PermAdministrator) && Permission(allow)&^actorPerms != 0 {
+		return errEscalationDenied
+	}
+	return nil
 }
 
 // overrideGateInput is what requireOverrideGate decides over: the prior-allow

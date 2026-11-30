@@ -1,8 +1,17 @@
 package rbac
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 )
 
 // The delegated override decision (#452 PR 2, spec §7.2, invariant I1). An
@@ -89,11 +98,6 @@ type overrideTarget struct {
 	actorMaxPosition int
 }
 
-// The decision has no caller until the delegated upsert and delete paths
-// (#452 Task 2.6) call it. This reference keeps the unused linter quiet until
-// then; Task 2.6 removes it in the commit that adds the first caller.
-var _ = delegatedOverrideDecision
-
 // delegatedOverrideDecision applies rules R1-R7 (spec §7.2) to one delegated
 // override write and returns nil only when every rule passes. Otherwise it
 // returns the sentinel of the first rule that refuses, in table order: R2, R3,
@@ -168,4 +172,280 @@ func delegatedOverrideDecision(
 		return errDelegationUnknownTargetType
 	}
 	return nil
+}
+
+// The delegated path's other outcomes (#452 §7.2). The two refusals wrap
+// errDelegatedOverrideRefused, so every route maps them to the one 403 with
+// the R1-R7 sentinels.
+var (
+	// errDelegationNoManagePermissions: the actor holds neither server-scope
+	// bit 3 nor bit 30 on the channel, so neither path admits them (§7.2 "Who
+	// takes the delegated path").
+	errDelegationNoManagePermissions = fmt.Errorf("%w: the actor lacks Manage Permissions on the channel", errDelegatedOverrideRefused)
+	// errDelegationRoleNotOnServer: a role target is not one of this server's
+	// roles, so R7 has no position to compare. It is refused, never let
+	// through.
+	errDelegationRoleNotOnServer = fmt.Errorf("%w: the target role is not on this server", errDelegatedOverrideRefused)
+	// errChannelOverrideSynced: a delegated write on a channel whose
+	// permissions are synced with its category. It is the 409 of the PR 2 API
+	// contract, never a 403.
+	errChannelOverrideSynced = errors.New("rbac: channel permissions are synced with its category")
+	// errDelegationCheckFailed is the text of every delegationCheckFailure.
+	errDelegationCheckFailed = errors.New("rbac: delegated override check failed")
+)
+
+// errMsgChannelPermissionsSynced is the 409 body's error for
+// errChannelOverrideSynced, beside "permissions_synced": true.
+const errMsgChannelPermissionsSynced = "Channel permissions are synced with its category"
+
+// delegationCheckFailure is a simulation or fact read that could not decide.
+// Its text is always errDelegationCheckFailed's: the cause can echo a request
+// value (uuid.Parse prints its input), and the routes log the error they get.
+// Unwrap keeps the cause's class, so a lost membership still maps to the 403
+// and a lock conflict to the busy refund.
+type delegationCheckFailure struct{ cause error }
+
+func (e delegationCheckFailure) Error() string { return errDelegationCheckFailed.Error() }
+
+func (e delegationCheckFailure) Unwrap() []error { return []error{errDelegationCheckFailed, e.cause} }
+
+const (
+	// delegatedRoleTargetSelect reads R7's facts in one statement: the target
+	// role's is_default and position, and the actor's highest role position,
+	// computed as roleGuardSelect computes actor_max_position. A role of
+	// another server matches no row.
+	delegatedRoleTargetSelect = `
+	SELECT r.is_default, r.position,
+	       (SELECT COALESCE(MAX(r2.position), 0)
+	          FROM member_roles mr
+	          INNER JOIN roles r2 ON mr.role_id = r2.id AND r2.server_id = mr.server_id
+	         WHERE mr.server_id = $2 AND mr.user_id = $3) AS actor_max_position
+	  FROM roles r
+	 WHERE r.id = $1 AND r.server_id = $2`
+	// delegatedRoleTargetQueryTx is the authoritative form, in the write
+	// transaction: FOR SHARE OF r holds the target role's position and
+	// is_default until commit, as roleGuardQuery does. Every writer of
+	// roles.position takes the server visibility lock first, which this
+	// transaction already holds, so the lock adds no cycle.
+	delegatedRoleTargetQueryTx = delegatedRoleTargetSelect + `
+	   FOR SHARE OF r`
+	// delegatedRoleTargetPreCheckQuery is the pooled form. It carries no
+	// locking clause, for the reason roleGuardPreCheckQuery gives.
+	delegatedRoleTargetPreCheckQuery = delegatedRoleTargetSelect
+
+	// channelOverridePriorBitsSelect reads the row a delegated upsert replaces
+	// (§7.2 pool step 6), unlocked on the pool.
+	channelOverridePriorBitsSelect = `
+	SELECT allow, deny FROM channel_permission_overrides
+	WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`
+	// channelOverridePriorBitsLockQuery is the same read FOR UPDATE, in the
+	// write transaction (§7.2 transaction step 5).
+	channelOverridePriorBitsLockQuery = channelOverridePriorBitsSelect + `
+	FOR UPDATE`
+
+	// channelSyncedPreCheckQuery reads the sync flag on the pool (§7.2 pool
+	// step 5).
+	channelSyncedPreCheckQuery = `SELECT sync_permissions FROM channels WHERE id = $1`
+	// delegatedChannelLockQuery locks the channel and reads its type and sync
+	// flag under that lock (§7.2 transaction step 3). A NULL type reads as "",
+	// which maps to C_text, as in lockChannelOverrideAuthority.
+	delegatedChannelLockQuery = `
+	SELECT COALESCE(type, ''), sync_permissions FROM channels
+	WHERE id = $1 AND server_id = $2
+	FOR UPDATE`
+)
+
+// delegatedOverrideWrite is one delegated override write: the channel, the
+// row's target, the stored row (the zero value when there is none) and the
+// proposed row (nil for a delete).
+type delegatedOverrideWrite struct {
+	serverID, actorID, channelID string
+	targetType, targetID         string
+	prior                        overrideBits
+	next                         *overrideBits
+}
+
+// requestedOverrideBits is an upsert request's proposed row.
+func requestedOverrideBits(req UpsertOverrideRequest) *overrideBits {
+	return &overrideBits{allow: Permission(req.Allow), deny: Permission(req.Deny)}
+}
+
+// decideDelegatedOverride resolves on q the facts R5-R7 read and applies
+// R1-R7 (delegatedOverrideDecision). actorMasked is the actor's masked channel
+// permissions before the write, the value the caller's bit-30 check read: the
+// cached value on the pool, ResolveChannelPermissionsTx in the transaction.
+// The raw before and after values come from ChannelPermissionsWithCandidate on
+// the same q; its afterMasked is not used (D-P16). roleTargetQuery is the
+// pooled or the locked form of delegatedRoleTargetSelect.
+//
+// It returns nil, a refusal wrapping errDelegatedOverrideRefused, or a
+// delegationCheckFailure when a read could not decide.
+func (h *Handler) decideDelegatedOverride(
+	ctx context.Context, q rowsQuerier, roleTargetQuery string, actorMasked Permission, w delegatedOverrideWrite,
+) error {
+	beforeRaw, afterRaw, _, err := h.resolver.ChannelPermissionsWithCandidate(ctx, q, w.serverID, w.actorID, w.channelID,
+		&candidateOverride{targetType: w.targetType, targetID: w.targetID, next: w.next})
+	if err != nil {
+		return delegationCheckFailure{cause: err}
+	}
+	target, err := h.delegatedOverrideTarget(ctx, q, roleTargetQuery, w)
+	if err != nil {
+		return err
+	}
+	return delegatedOverrideDecision(actorMasked, beforeRaw, afterRaw, w.prior, w.next, target)
+}
+
+// delegatedOverrideTarget reads R6's or R7's facts about the row's target on
+// q, from the database and never from the request. A user target compares
+// canonical ids, and outranks only on a nil CheckHierarchyTx: a hierarchy
+// violation leaves actorOutranks false, and any other error is a
+// delegationCheckFailure. An unknown target type reads nothing, and the
+// decision refuses it.
+func (h *Handler) delegatedOverrideTarget(
+	ctx context.Context, q rowQuerier, roleTargetQuery string, w delegatedOverrideWrite,
+) (overrideTarget, error) {
+	target := overrideTarget{targetType: w.targetType}
+	switch w.targetType {
+	case "user":
+		actorID, err := requestid.Canonical(w.actorID)
+		if err != nil {
+			return target, delegationCheckFailure{cause: err}
+		}
+		subjectID, err := requestid.Canonical(w.targetID)
+		if err != nil {
+			return target, delegationCheckFailure{cause: err}
+		}
+		target.isActor = subjectID == actorID
+		if target.isActor {
+			return target, nil // R6 refuses; the hierarchy is not read.
+		}
+		hierarchyErr := h.resolver.CheckHierarchyTx(ctx, q, w.serverID, actorID, subjectID)
+		if hierarchyErr != nil && !errors.Is(hierarchyErr, ErrHierarchyViolation) {
+			return target, delegationCheckFailure{cause: hierarchyErr}
+		}
+		target.actorOutranks = hierarchyErr == nil
+	case "role":
+		err := q.QueryRowContext(ctx, roleTargetQuery, w.targetID, w.serverID, w.actorID).
+			Scan(&target.isDefault, &target.position, &target.actorMaxPosition)
+		if errors.Is(err, sql.ErrNoRows) {
+			return target, errDelegationRoleNotOnServer
+		}
+		if err != nil {
+			return target, delegationCheckFailure{cause: err}
+		}
+	}
+	return target, nil
+}
+
+// readChannelOverridePriorBits reads the stored row for one target with query,
+// channelOverridePriorBitsSelect on the pool or channelOverridePriorBitsLockQuery
+// in the transaction. A missing row is the zero value.
+func readChannelOverridePriorBits(
+	ctx context.Context, q rowQuerier, query, channelID, targetType, targetID string,
+) (overrideBits, error) {
+	var allow, deny int64
+	err := q.QueryRowContext(ctx, query, channelID, targetType, targetID).Scan(&allow, &deny)
+	if errors.Is(err, sql.ErrNoRows) {
+		return overrideBits{}, nil
+	}
+	if err != nil {
+		return overrideBits{}, delegationCheckFailure{cause: err}
+	}
+	return overrideBits{allow: Permission(allow), deny: Permission(deny)}, nil
+}
+
+// delegatedEntryDenial is RS5 for a delegated-path denial (§7.2 RS5): the
+// enrollment answer when the MFA mask withheld server-scope bit 3, or bit 30
+// on the channel, else nil for the generic 403. q is the querier the denial
+// came from: the pool on the pre-check, tx in the transaction.
+func delegatedEntryDenial(ctx context.Context, q rowQuerier, serverID, channelID, actorID string) *stepup.Error {
+	if e := EnrollmentDenial(ctx, q, serverID, "", actorID, PermManageChannels); e != nil {
+		return e
+	}
+	return EnrollmentDenial(ctx, q, serverID, channelID, actorID, PermManageChannelPermissions)
+}
+
+// preCheckDelegatedChannel is the delegated path's pooled entry (§7.2 upsert
+// order, pool steps 4 and 5), for an actor the cached check found without
+// server-scope bit 3. It reads the cached channel permissions: without bit 30
+// it refuses, with RS5 when it applies; on a synced channel it returns the
+// 409. Otherwise it returns the cached masked value, which R4 reads.
+func (h *Handler) preCheckDelegatedChannel(ctx context.Context, serverID, actorID, channelID string) (Permission, error) {
+	actorMasked, err := h.resolver.GetEffectivePermissions(ctx, serverID, actorID, channelID)
+	if err != nil {
+		return 0, delegationCheckFailure{cause: err}
+	}
+	if !actorMasked.Has(PermManageChannelPermissions) {
+		if e := delegatedEntryDenial(ctx, h.db, serverID, channelID, actorID); e != nil {
+			return 0, e
+		}
+		return 0, errDelegationNoManagePermissions
+	}
+	var synced bool
+	if err := h.db.QueryRowContext(ctx, channelSyncedPreCheckQuery, channelID).Scan(&synced); err != nil {
+		return 0, delegationCheckFailure{cause: err}
+	}
+	if synced {
+		return 0, errChannelOverrideSynced
+	}
+	return actorMasked, nil
+}
+
+// respondDelegatedPreCheck answers a pooled delegated verdict. It writes a
+// refusal and returns false: RS5, the 403 (a rule, the bit-30 entry, or a
+// lost membership), or the synced 409. It returns true to send the write on to
+// its transaction, both when the pool admitted it and when the pool could not
+// decide (I2: pool checks only refuse, and a pool error falls through to the
+// authoritative check on the locked state).
+func (h *Handler) respondDelegatedPreCheck(c *gin.Context, err error) bool {
+	var stepErr *stepup.Error
+	switch {
+	case err == nil:
+		return true
+	case errors.As(err, &stepErr):
+		mfaenforce.WriteError(c, h.log, err, nil)
+	case errors.Is(err, errDelegatedOverrideRefused), errors.Is(err, ErrNotMember):
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	case errors.Is(err, errChannelOverrideSynced):
+		respondChannelOverrideSynced(c)
+	default:
+		return true
+	}
+	return false
+}
+
+// respondChannelOverrideSynced writes the PR 2 409 for errChannelOverrideSynced.
+func respondChannelOverrideSynced(c *gin.Context) {
+	c.JSON(http.StatusConflict, gin.H{"error": errMsgChannelPermissionsSynced, "permissions_synced": true})
+}
+
+// authorizeDelegatedChannelTx is the delegated path's head in the write
+// transaction (§7.2 transaction steps 3 and 4), after the caller found no
+// server-scope bit 3 on tx. It locks the channel FOR UPDATE, reading its type
+// and sync flag under that lock, then resolves the actor's channel permissions
+// on tx, cache-bypassing. Without bit 30 it refuses, with RS5 on tx when it
+// applies; on a synced channel it returns the 409. It returns the locked type
+// and the masked value R4 reads.
+func (h *Handler) authorizeDelegatedChannelTx(
+	ctx context.Context, tx *sql.Tx, serverID, actorID, channelID string,
+) (string, Permission, error) {
+	var channelType string
+	var synced bool
+	if err := tx.QueryRowContext(ctx, delegatedChannelLockQuery, channelID, serverID).Scan(&channelType, &synced); err != nil {
+		return "", 0, fmt.Errorf("lock channel override authority: %w", err)
+	}
+	actorMasked, err := h.resolver.ResolveChannelPermissionsTx(ctx, tx, serverID, actorID, channelID)
+	if err != nil {
+		return "", 0, delegationCheckFailure{cause: err}
+	}
+	if !actorMasked.Has(PermManageChannelPermissions) {
+		if e := delegatedEntryDenial(ctx, tx, serverID, channelID, actorID); e != nil {
+			return "", 0, e
+		}
+		return "", 0, errDelegationNoManagePermissions
+	}
+	if synced {
+		return "", 0, errChannelOverrideSynced
+	}
+	return channelType, actorMasked, nil
 }
