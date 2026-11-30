@@ -9,6 +9,7 @@ package rbac_test
 // channel's override rows exactly as they were.
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/http"
@@ -21,7 +22,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
 const (
@@ -257,4 +261,441 @@ func TestDelegated_LegacyAdministratorAllowWithoutBit30_Refused(t *testing.T) {
 	gBefore := g.rows(t)
 	g.requireRefused(t, g.put(t, "role", g.lowRole, 0, 0), gBefore, "upsert, bit-62 allow that survives the strip")
 	g.requireRefused(t, g.del(t, "role", g.lowRole), gBefore, "delete, bit-62 allow that survives the strip")
+}
+
+// ---- Part B ---------------------------------------------------------------
+
+const (
+	dgBit14   = int64(rbac.PermManageAllMessages) // dangerous (DangerousPermissions carries bit 14)
+	dgMFACode = "123456"
+	// dgPriorReadFragment is the pooled prior-row read's text (and the locked
+	// read's prefix): the first statement matching it in a delegated upsert is
+	// the pool's.
+	dgPriorReadFragment = "SELECT allow, deny FROM channel_permission_overrides\n\tWHERE channel_id = $1 AND target_type = $2 AND target_id = $3"
+)
+
+// putWithCode is f.put carrying an mfa_code, which chargeRoleGate would charge.
+func (f dgFixture) putWithCode(t *testing.T, targetType, targetID string, allow, deny int64) *httptest.ResponseRecorder {
+	t.Helper()
+	body := map[string]any{"target_type": targetType, "target_id": targetID, "allow": bitsJSON(allow), "deny": bitsJSON(deny), "mfa_code": dgMFACode}
+	return f.ts.DoRequest(http.MethodPut, channelOverridesPath(f.channelID), body, testhelpers.AuthHeaders(f.actor.AccessToken))
+}
+
+// storedRow is (allow, deny) of one row, and whether it exists.
+func (f dgFixture) storedRow(t *testing.T, targetType, targetID string) (allow, deny int64, ok bool) {
+	t.Helper()
+	err := f.ts.DB.QueryRow(`SELECT allow, deny FROM channel_permission_overrides
+		WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`, f.channelID, targetType, targetID).Scan(&allow, &deny)
+	if err == sql.ErrNoRows {
+		return 0, 0, false
+	}
+	require.NoError(t, err)
+	return allow, deny, true
+}
+
+func (f dgFixture) budgetCharged(t *testing.T) bool {
+	t.Helper()
+	n, err := f.ts.Redis.Exists(context.Background(), stepup.DangerousActionBudget(f.ts.Redis).Key(f.actor.ID)).Result()
+	require.NoError(t, err)
+	return n == 1
+}
+
+// There is no seam on the router-built handler for PrepareCapture or
+// chargeRoleGate, so this asserts through their observable side effects: the
+// dangerous-action budget key (chargeRoleGate charges whenever mfa_code is
+// present) and the transaction's first statement, the visibility advisory
+// lock, which follows PrepareCapture and BeginTx. A pool refusal must touch
+// neither, and its body must be byte-identical to every other refusal's.
+// Kills: the pool pre-check removed or moved after chargeRoleGate (the key
+// exists), or after BeginTx (the advisory lock is seen).
+func TestDelegated_RefusalNeverCallsPrepareCapture_ByteIdentical(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+
+	// CONTROL: an admitted write reaches the transaction and the budget.
+	c := newDGFixture(t, ts, true)
+	hook.Arm([]string{"pg_advisory_xact_lock"}, nil, nil)
+	w := c.putWithCode(t, "role", c.everyoneRole, 0, dgHeld)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	seen, _ := hook.Report()
+	require.Equal(t, 1, seen, "control: an admitted write takes the advisory lock")
+	require.True(t, c.budgetCharged(t), "control: an admitted write with a code charges the budget")
+
+	causes := map[string]func(f dgFixture) *httptest.ResponseRecorder{
+		"R4, bit not held": func(f dgFixture) *httptest.ResponseRecorder {
+			return f.putWithCode(t, "role", f.lowRole, dgUnheld, 0)
+		},
+		"R2, bit 30": func(f dgFixture) *httptest.ResponseRecorder {
+			return f.putWithCode(t, "role", f.lowRole, dgBit30, 0)
+		},
+		"R7, higher role": func(f dgFixture) *httptest.ResponseRecorder {
+			return f.putWithCode(t, "role", ts.CreateTestRole(t, f.serverID, "up", 20, 0), 0, dgHeld)
+		},
+		"R6, self": func(f dgFixture) *httptest.ResponseRecorder {
+			return f.putWithCode(t, "user", f.actor.ID, 0, dgHeld)
+		},
+	}
+	for name, do := range causes {
+		f := newDGFixture(t, ts, true)
+		before := f.rows(t)
+		hook.Arm([]string{"pg_advisory_xact_lock"}, nil, nil)
+		w := do(f)
+		seen, _ := hook.Report()
+		f.requireRefused(t, w, before, name)
+		assert.Zero(t, seen, "%s: a pool refusal opens no transaction", name)
+		assert.False(t, f.budgetCharged(t), "%s: a pool refusal charges no gate", name)
+	}
+	// An actor with no bit 30 at all is refused the same way.
+	n := newDGFixture(t, ts, false)
+	before := n.rows(t)
+	hook.Arm([]string{"pg_advisory_xact_lock"}, nil, nil)
+	w = n.putWithCode(t, "role", n.lowRole, 0, dgHeld)
+	seen, _ = hook.Report()
+	n.requireRefused(t, w, before, "no bit 30")
+	assert.Zero(t, seen)
+	assert.False(t, n.budgetCharged(t))
+}
+
+// A pool-side read failure refuses nothing: the transaction decides. The fault
+// lands on the pooled prior-row read (hook.Report proves it fired). A valid
+// edit is then written, and an invalid one is still refused, by the transaction.
+// Kills: a pool read error mapped to a refusal or a 500.
+func TestDelegated_PoolErrorFallsThrough(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+
+	f := newDGFixture(t, ts, true)
+	hook.Arm([]string{dgPriorReadFragment}, nil, stmthook.ErrInjected)
+	w := f.put(t, "role", f.everyoneRole, 0, dgHeld)
+	seen, _ := hook.Report()
+	require.Equal(t, 1, seen, "the pooled prior read faulted")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	_, deny, ok := f.storedRow(t, "role", f.everyoneRole)
+	require.True(t, ok)
+	assert.Equal(t, dgHeld, deny, "the transaction wrote the edit")
+
+	g := newDGFixture(t, ts, true)
+	before := g.rows(t)
+	hook.Arm([]string{dgPriorReadFragment}, nil, stmthook.ErrInjected)
+	w = g.put(t, "role", g.lowRole, dgUnheld, 0)
+	seen, _ = hook.Report()
+	require.Equal(t, 1, seen)
+	g.requireRefused(t, w, before, "pool fault, then a write the transaction refuses (R4)")
+}
+
+// Bit 30 on channel A gives nothing on channel B of the same server.
+// Kills: the entry check reading the server's or another channel's permissions.
+func TestDelegated_OtherChannel_Refused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newDGFixture(t, ts, true)
+	other := f
+	other.channelID = ts.CreateTestChannel(t, f.serverID, "other-channel")
+	ts.CreateChannelOverride(t, other.channelID, "role", f.lowRole, 0, dgHeld)
+	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+	before := other.rows(t)
+	other.requireRefused(t, other.put(t, "role", f.everyoneRole, 0, dgHeld), before, "upsert on the other channel")
+	other.requireRefused(t, other.del(t, "role", f.lowRole), before, "delete on the other channel")
+
+	w := f.put(t, "role", f.everyoneRole, 0, dgHeld)
+	assert.Equal(t, http.StatusOK, w.Code, "CONTROL: channel A still admits: %s", w.Body.String())
+}
+
+const dgSyncedBody = `{"error":"Channel permissions are synced with its category","permissions_synced":true}`
+
+// A synced channel answers 409 on upsert and delete, and writes nothing.
+// Kills: the synced check removed from the pool or the transaction path (the
+// write lands); the 409 downgraded to the 403.
+func TestDelegated_SyncedChannel_409(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newDGFixture(t, ts, true)
+	ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, 0, dgHeld)
+	category := rgCategory(t, ts.DB, f.serverID)
+	_, err := ts.DB.Exec(`UPDATE channels SET group_id = $2, sync_permissions = TRUE WHERE id = $1`, f.channelID, category)
+	require.NoError(t, err)
+	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+	before := f.rows(t)
+
+	w := f.put(t, "role", f.everyoneRole, 0, dgHeld)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.JSONEq(t, dgSyncedBody, w.Body.String())
+	w = f.del(t, "role", f.lowRole)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.JSONEq(t, dgSyncedBody, w.Body.String())
+	assert.Equal(t, before, f.rows(t))
+}
+
+// Delete order: the delegated rules (403) first, then the temporary-grant 409,
+// then the 404 for a missing row. RS5 and a foreign-server role are covered too.
+// Kills: R1-R7 skipped on delete; the 409 before the 403; the temporary-grant
+// 409 removed from the delegated delete; RS5 removed from the delete denial.
+func TestDelegated_DeleteSameRules(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	tempRow := func(f dgFixture, userID string) {
+		t.Helper()
+		ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
+			_, err := tx.Exec(`INSERT INTO channel_permission_overrides
+				(id, channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
+				VALUES ($1, $2, 'user', $3, $4, 0, TRUE, 'move_granted', NOW())`,
+				uuid.NewString(), f.channelID, userID, int64(rbac.PermViewVoiceChannels|rbac.PermJoinVoice|rbac.PermSpeak))
+			return err
+		})
+	}
+	member := func(f dgFixture, position int) testhelpers.TestUser {
+		u := ts.CreateTestUser(t, "dgm"+uuid.NewString()[:8])
+		ts.AddMemberToServer(t, f.serverID, u.ID, "member")
+		grantPermToUser(t, ts, f.serverID, u.ID, position, int64(rbac.BasePermissions))
+		return u
+	}
+
+	t.Run("403 before 409: a temporary grant on a higher user", func(t *testing.T) {
+		f := newDGFixture(t, ts, true)
+		higher := member(f, 20)
+		tempRow(f, higher.ID)
+		before := f.rows(t)
+		f.requireRefused(t, f.del(t, "user", higher.ID), before, "delete a temporary grant of a higher user")
+	})
+	t.Run("409 for a temporary grant on a lower user", func(t *testing.T) {
+		f := newDGFixture(t, ts, true)
+		low := member(f, 1)
+		tempRow(f, low.ID)
+		before := f.rows(t)
+		w := f.del(t, "user", low.ID)
+		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, before, f.rows(t))
+	})
+	t.Run("404 for a missing row, after the entry check", func(t *testing.T) {
+		f := newDGFixture(t, ts, true)
+		w := f.ts.DoRequest(http.MethodDelete, channelOverridePath(f.channelID, uuid.NewString()), nil, testhelpers.AuthHeaders(f.actor.AccessToken))
+		assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+		n := newDGFixture(t, ts, false) // no bit 30: 403 even for a missing row
+		w = n.ts.DoRequest(http.MethodDelete, channelOverridePath(n.channelID, uuid.NewString()), nil, testhelpers.AuthHeaders(n.actor.AccessToken))
+		assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+		assert.Equal(t, dgRefusedBody, w.Body.String())
+	})
+	t.Run("RS5 on the delegated delete", func(t *testing.T) {
+		f := newDGFixture(t, ts, true)
+		ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, 0, dgHeld)
+		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
+		invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+		before := f.rows(t)
+		w := f.del(t, "role", f.lowRole)
+		require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+		assert.JSONEq(t, dgEnrollmentBody(), w.Body.String())
+		assert.Equal(t, before, f.rows(t))
+	})
+	t.Run("a foreign-server role answers 403", func(t *testing.T) {
+		f := newDGFixture(t, ts, true)
+		otherOwner := ts.CreateTestUser(t, "dgf"+uuid.NewString()[:8])
+		otherServer := ts.CreateTestServer(t, otherOwner.ID, "Foreign "+uuid.NewString()[:6])
+		foreign := ts.CreateTestRole(t, otherServer, "foreign", 1, 0)
+		ts.CreateChannelOverride(t, f.channelID, "role", foreign, 0, dgHeld)
+		before := f.rows(t)
+		f.requireRefused(t, f.del(t, "role", foreign), before, "delete a foreign role's row")
+	})
+}
+
+func dgEnrollmentBody() string {
+	return fmt.Sprintf(`{"error":%q,"mfa_enrollment_required":true}`, stepup.ErrMsgMFAEnrollmentRequired)
+}
+
+// RS5 at channel scope: an unenrolled actor on an enforcing server holds bit 30
+// raw, but the mask withholds it, so the denial is the enrollment answer and not
+// the generic 403. An enrolled actor is admitted.
+// Kills: EnrollmentDenial(…, channelID, …, bit30) removed from the delegated
+// entry denial (the body becomes the plain 403).
+func TestDelegated_MFAEnrollmentRequiredAtChannelScope_Bit30(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newDGFixture(t, ts, true)
+	testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
+	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+	before := f.rows(t)
+	w := f.put(t, "role", f.everyoneRole, 0, dgHeld)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.JSONEq(t, dgEnrollmentBody(), w.Body.String())
+	assert.Equal(t, before, f.rows(t))
+
+	e := newDGFixture(t, ts, true)
+	testhelpers.SetServerMFAEnforcement(t, ts.DB, e.serverID, true)
+	testhelpers.EnrollInlineTOTP(t, ts.DB, e.actor.ID)
+	invalidatePermCache(t, ts, e.serverID, e.actor.ID)
+	w = e.put(t, "role", e.everyoneRole, 0, dgHeld)
+	assert.Equal(t, http.StatusOK, w.Code, "CONTROL: an enrolled actor is admitted: %s", w.Body.String())
+}
+
+// D-P16. The actor's own role carries a deny of a dangerous bit (14), so
+// clearing it would be a raw self-gain that shows only after enrolment. An
+// unenrolled actor on an enforcing server must be refused, and with the
+// enrollment answer: the masked entry check withholds bit 30 first. R5 itself
+// is not separately reachable over HTTP (part A, concern 1): R4 shadows it, and
+// the masked entry shadows both for an unenrolled actor. The enrolled control
+// shows the same write is then refused by a rule (the plain 403).
+// Kills: the mask removed from the entry check (the plain 403 replaces the
+// enrollment body, or the write lands).
+func TestDelegated_UnenrolledRawSelfGainRefused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newDGFixture(t, ts, true)
+	ts.CreateChannelOverride(t, f.channelID, "role", f.ownRole, 0, dgBit14)
+	testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
+	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+	before := f.rows(t)
+	w := f.put(t, "role", f.ownRole, 0, 0)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.JSONEq(t, dgEnrollmentBody(), w.Body.String())
+	assert.Equal(t, before, f.rows(t), "the dangerous deny stays")
+
+	e := newDGFixture(t, ts, true)
+	ts.CreateChannelOverride(t, e.channelID, "role", e.ownRole, 0, dgBit14)
+	testhelpers.SetServerMFAEnforcement(t, ts.DB, e.serverID, true)
+	testhelpers.EnrollInlineTOTP(t, ts.DB, e.actor.ID)
+	invalidatePermCache(t, ts, e.serverID, e.actor.ID)
+	eBefore := e.rows(t)
+	e.requireRefused(t, e.put(t, "role", e.ownRole, 0, 0), eBefore, "enrolled actor clearing a deny on their own role")
+}
+
+// A holder of server-scope bit 3 takes the pre-PR-2 path, with its old results.
+// Kills: the server-manager path routed through R1-R7 (bit 3 allow refused by
+// R2) or a foreign role's 400 turned into the delegated 403.
+func TestServerManagerOverridePathUnchanged(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	owner := ts.CreateTestUser(t, "dgso"+uuid.NewString()[:8])
+	mgr := ts.CreateTestUser(t, "dgsm"+uuid.NewString()[:8])
+	serverID := ts.CreateTestServer(t, owner.ID, "Manager "+uuid.NewString()[:6])
+	channelID := ts.CreateTestChannel(t, serverID, "managed")
+	ts.AddMemberToServer(t, serverID, mgr.ID, "member")
+	grantPermToUser(t, ts, serverID, mgr.ID, 10, int64(rbac.BasePermissions|rbac.PermManageChannels))
+	low := ts.CreateTestRole(t, serverID, "low", 1, 0)
+	invalidatePermCache(t, ts, serverID, mgr.ID)
+	put := func(targetID string, allow, deny int64) *httptest.ResponseRecorder {
+		body := map[string]any{"target_type": "role", "target_id": targetID, "allow": bitsJSON(allow), "deny": bitsJSON(deny)}
+		return ts.DoRequest(http.MethodPut, channelOverridesPath(channelID), body, testhelpers.AuthHeaders(mgr.AccessToken))
+	}
+	w := put(low, dgHeld, dgBit3)
+	assert.Equal(t, http.StatusOK, w.Code, "a manager writes a bit-3 deny, which R2 would refuse a delegate: %s", w.Body.String())
+	w = put(low, dgBit3, 0)
+	assert.Equal(t, http.StatusOK, w.Code, "a manager grants bit 3: %s", w.Body.String())
+
+	foreignOwner := ts.CreateTestUser(t, "dgfo"+uuid.NewString()[:8])
+	foreignServer := ts.CreateTestServer(t, foreignOwner.ID, "Foreign "+uuid.NewString()[:6])
+	foreign := ts.CreateTestRole(t, foreignServer, "foreign", 1, 0)
+	w = put(foreign, 0, dgHeld)
+	assert.Equal(t, http.StatusBadRequest, w.Code, "the old 400 for a foreign role, not the delegated 403: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), "does not belong")
+
+	w = put(low, dgUnheld, 0)
+	assert.Equal(t, http.StatusForbidden, w.Code, "the old escalation check still refuses an unheld allow: %s", w.Body.String())
+}
+
+// A delegated write that removes a member's VIEW purges their channel key state
+// and records key_revocations, in the same transaction (I3).
+// Kills: the delegated upsert bypassing withAuthorityCapture / FencePostStateLossTx.
+func TestOverrideWriteStillRevokesKeys_DelegatedPath(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newDGFixture(t, ts, true)
+	victim := ts.CreateTestUser(t, "dgv"+uuid.NewString()[:8])
+	ts.AddMemberToServer(t, f.serverID, victim.ID, "member")
+	victimRole := grantPermToUser(t, ts, f.serverID, victim.ID, 1, int64(rbac.BasePermissions))
+	_, err := ts.DB.Exec(`INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version) VALUES ($1, $2, 'wrapped', 1)`, f.channelID, victim.ID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`INSERT INTO pending_key_requests (channel_id, user_id) VALUES ($1, $2)`, f.channelID, victim.ID)
+	require.NoError(t, err)
+	count := func(query string) (n int) {
+		require.NoError(t, ts.DB.QueryRow(query, f.channelID, victim.ID).Scan(&n))
+		return n
+	}
+	require.Equal(t, 1, count(`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`))
+
+	w := f.put(t, "role", victimRole, 0, int64(rbac.PermViewTextChannels))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Zero(t, count(`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`), "wrapped key purged")
+	assert.Zero(t, count(`SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1 AND user_id = $2`), "pending request purged")
+	var revocations int
+	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM key_revocations WHERE channel_id = $1`, f.channelID).Scan(&revocations))
+	assert.Equal(t, 1, revocations, "a revocation is recorded")
+}
+
+// Route parity (2.3 review). ChannelPermissionsWithCandidate cannot be given a
+// candidate from this package (candidateOverride is unexported and export_test.go
+// is outside the write grant), so the prediction is checked two ways: the
+// expected post-write value is computed independently of the resolver (pre-write
+// value with the denied held bit removed, restored by the delete), and the
+// simulator's no-candidate fold over the route-written rows must equal the
+// uncached resolve of the same state.
+// Kills: the route writing a row other than the request's; the delegated write
+// not changing the actor's resolved value.
+func TestChannelPermissionsWithCandidate_RouteParity(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newDGFixture(t, ts, true)
+	ctx := context.Background()
+	resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.New("test"))
+	resolve := func() rbac.Permission {
+		t.Helper()
+		got, err := resolver.ResolveEffectivePermissionsUncached(ctx, f.serverID, f.actor.ID, f.channelID)
+		require.NoError(t, err)
+		sim, _, _, err := resolver.ChannelPermissionsWithCandidate(ctx, ts.DB, f.serverID, f.actor.ID, f.channelID, nil)
+		require.NoError(t, err)
+		assert.Equal(t, got, sim, "the simulator's fold agrees with the resolver on the stored rows")
+		return got
+	}
+	// A second held role carries an ALLOW the actor holds only through it, so a
+	// delete of that row is a loss and passes R5.
+	heldB := grantPermToUser(t, ts, f.serverID, f.actor.ID, 4, 0)
+	ts.CreateChannelOverride(t, f.channelID, "role", heldB, dgUnheld, 0)
+	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+	pre := resolve()
+	require.True(t, pre&rbac.Permission(dgHeld) != 0 && pre&rbac.Permission(dgUnheld) != 0, "precondition: the actor holds both bits")
+
+	w := f.put(t, "role", f.ownRole, 0, dgHeld)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	allow, deny, ok := f.storedRow(t, "role", f.ownRole)
+	require.True(t, ok)
+	assert.Equal(t, [2]int64{0, dgHeld}, [2]int64{allow, deny}, "the stored row is the request")
+	afterUpsert := resolve()
+	assert.Equal(t, pre&^rbac.Permission(dgHeld), afterUpsert, "post-write value is the prediction")
+
+	w = f.del(t, "role", heldB)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	_, _, ok = f.storedRow(t, "role", heldB)
+	assert.False(t, ok, "the row is gone")
+	assert.Equal(t, afterUpsert&^rbac.Permission(dgUnheld), resolve(), "post-delete value is the prediction")
+}
+
+// A delegated upsert that supersedes a move_granted temporary grant on a lower
+// user: the code map (2.6) sends it through the superseded branch, which runs
+// the same entry and R1-R7 on the unstripped state and then converts the row to
+// a permanent one. Expected: 200, the row permanent, is_temporary cleared.
+// Kills: the superseded branch skipping the delegated rules (a higher user's
+// grant is then rewritten) or refusing every supersession.
+func TestDelegated_SupersededTemporaryGrantUpsert(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	grant := int64(rbac.PermViewVoiceChannels | rbac.PermJoinVoice | rbac.PermSpeak)
+	setup := func(position int) (dgFixture, testhelpers.TestUser) {
+		f := newDGFixture(t, ts, false)
+		f.channelID = ts.CreateVoiceChannel(t, f.serverID, "voice-"+uuid.NewString()[:6])
+		ts.CreateChannelOverride(t, f.channelID, "role", f.mgrRole, dgBit30, 0)
+		u := ts.CreateTestUser(t, "dgt"+uuid.NewString()[:8])
+		ts.AddMemberToServer(t, f.serverID, u.ID, "member")
+		grantPermToUser(t, ts, f.serverID, u.ID, position, int64(rbac.BasePermissions))
+		ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
+			_, err := tx.Exec(`INSERT INTO channel_permission_overrides
+				(id, channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
+				VALUES ($1, $2, 'user', $3, $4, 0, TRUE, 'move_granted', NOW())`, uuid.NewString(), f.channelID, u.ID, grant)
+			return err
+		})
+		invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+		return f, u
+	}
+
+	f, low := setup(1)
+	w := f.put(t, "user", low.ID, 0, dgHeld)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var temp bool
+	require.NoError(t, ts.DB.QueryRow(`SELECT is_temporary FROM channel_permission_overrides
+		WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2`, f.channelID, low.ID).Scan(&temp))
+	assert.False(t, temp, "the grant is now permanent")
+	allow, deny, _ := f.storedRow(t, "user", low.ID)
+	assert.Equal(t, [2]int64{0, dgHeld}, [2]int64{allow, deny})
+
+	h, higher := setup(20)
+	before := h.rows(t)
+	h.requireRefused(t, h.put(t, "user", higher.ID, 0, dgHeld), before, "supersede a higher user's grant")
 }
