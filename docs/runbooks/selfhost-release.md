@@ -41,6 +41,39 @@ media-frame v6 constant but predates the owned-server preview introduced by
 source preflight evidence; it neither changes this hold nor authorizes a tag,
 archive, draft, or publication update.
 
+After the guest bootstrap fix, the protected Ubuntu retest reached the
+installer and produced a validated failure receipt for the same archive.
+[Retest `46471959338`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46471959338/attempts/1).
+
+## v0.4.1-beta.1 publication decision
+
+**2026-11-30 — HOLD.** Keep the beta in draft until
+[#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) passes.
+Release-Ops verified the candidate and created the GitHub draft.
+
+- Tag `v0.4.1-beta.1` points to `5a13ba1ec540fdfbd39c7d8c6040ba7864f9d768`.
+- The SHA-256 of the official `concord-selfhost-0.4.1-beta.1.tar.gz` is
+  `b9552f4fce742b71f40dc01960df4618a69a705029ca82dd74e993e8217e16e2`.
+  The archive, manifest, checksums, and SBOM passed attestation verification
+  against the exact tag, source SHA, and build attempt.
+  [Release build `46478904623`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46478904623/attempts/1),
+  [artifact `15406238483`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46478904623/artifacts/15406238483).
+- An independent build from the tagged tree reproduced the uncompressed tar
+  byte for byte at SHA-256
+  `cd4e5d3e1924b17895b236be134c8e2a652396d4c14ffbdd4484e14813608048`
+  and the manifest at SHA-256
+  `d7edb729e978358854892cc1776a954152389b4e37dcd34a15493326847b1cb2`.
+  The independent build's gzip bytes differed from the official archive.
+
+| Acceptance check | Result |
+|---|---|
+| Protected-main Ubuntu 24.04 amd64 acceptance | Failed at `render/port_posture` with `COMMAND_FAILED` after the host prerequisites and invalid installer input checks passed. The cause is unverified. The run recorded no runtime checks. [Run `46479359118`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/attempts/1) · [Validated failure artifact `15406789905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/artifacts/15406789905) |
+| Public ingress and firewall | Awaiting reviewed ingress evidence and provider firewall, NAT, DNS, and external listener observations on a disposable public host. |
+| Public lifecycle | Awaiting the remaining [public acceptance checks](selfhost-public-acceptance.md), including Desktop client checks and an archive update, backup, and recovery rehearsal. |
+
+The beta evidence is retained in the private release-evidence directory under
+`selfhost74-beta-readiness/v0.4.1-beta.1`.
+
 ## What the tag builds
 
 `.github/workflows/release.yml` runs on a `v*` tag push. It:
