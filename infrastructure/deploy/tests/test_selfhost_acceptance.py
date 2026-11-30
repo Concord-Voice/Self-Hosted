@@ -83,6 +83,14 @@ else:
 class _OwnedExecutor:
     """A tiny stateful model of shipped commands; it never starts host work."""
 
+    LOCAL_CERT_SOURCE = "/etc/letsencrypt/live/ci-selfhost.example.test/fullchain.pem"
+    LOCAL_CERT_PEM = "-----BEGIN CERTIFICATE-----\nT1dORURfUFVCTElDX1RFU1RfTEVBRg==\n-----END CERTIFICATE-----\n"
+    ATTESTED_MEDIA_READY = {
+        "ready": True, "voiceEnforcementProtocol": 4,
+        "nodeBootId": "aabbccdd-1234-4567-8910-112233445566",
+        "voiceEnforcementTransportOK": True, "voiceEnforcementAdmissionGranted": True,
+    }
+
     def __init__(self, workspace: Path):
         self.workspace = workspace
         self.calls: list[list[str]] = []
@@ -127,6 +135,10 @@ class _OwnedExecutor:
         self.daemon_cpus = 2
         self.capacity_model_mutation = None
         self.route_variant: str | None = None
+        self.attested = False
+        self.attested_media_ready = dict(self.ATTESTED_MEDIA_READY)
+        self.local_cert_pem = self.LOCAL_CERT_PEM
+        self.trust_copy: Path | None = None
         self.engineio_sid_counter = 0
         self.served_leaf_mismatch = False
         self.identity_project = PROJECT
@@ -159,6 +171,19 @@ class _OwnedExecutor:
         # Construct the public helper contract's result type so the runner is
         # exercised through the same boundary as a real subprocess executor.
         return acceptance.CommandResult(returncode, stdout, stderr)
+
+    def _uses_owned_trust_cert(self, source: str) -> bool:
+        if not self.attested:
+            return source == self.LOCAL_CERT_SOURCE
+        path = Path(source)
+        if (path.name != "local-ca.pem" or not path.parent.name.startswith("selfhost-acceptance-")
+                or path.parent.parent != self.workspace or path.is_symlink() or not path.is_file()
+                or path.parent.stat().st_mode & 0o777 != 0o700 or path.stat().st_mode & 0o777 != 0o600
+                or path.read_text(encoding="ascii") != self.LOCAL_CERT_PEM):
+            return False
+        if self.trust_copy is None:
+            self.trust_copy = path
+        return path == self.trust_copy
 
     def docker_inspect_fixture(self) -> list[dict]:
         """Convert the owned live projection to a bounded Docker inspect shape.
@@ -609,8 +634,7 @@ class _OwnedExecutor:
                 if ("--resolve" not in argv or
                         argv[argv.index("--resolve") + 1] != f"{host}:443:127.0.0.1" or
                         "--cacert" not in argv or
-                        argv[argv.index("--cacert") + 1] !=
-                        "/etc/letsencrypt/live/ci-selfhost.example.test/fullchain.pem"):
+                        not self._uses_owned_trust_cert(argv[argv.index("--cacert") + 1])):
                     raise AssertionError(f"HTTPS route is not pinned to the local trust anchor: {argv!r}")
             routes = {
                 "http://127.0.0.1:8080/health":
@@ -620,7 +644,8 @@ class _OwnedExecutor:
                 "http://127.0.0.1:3000/health":
                     ("media-local", '{"status":"healthy","service":"media-plane","workers":1,"activeRooms":0,"totalParticipants":0,"totalProducers":0,"totalConsumers":0,"metrics":{}}'),
                 "http://127.0.0.1:3000/readyz":
-                    ("media-ready", '{"ready":true,"voiceEnforcementProtocol":3}'),
+                    ("media-ready", json.dumps(self.attested_media_ready if self.attested else
+                                               {"ready": True, "voiceEnforcementProtocol": 3})),
                 "https://api.ci-selfhost.example.test/health":
                     ("nginx-api", '{"status":"healthy","service":"control-plane"}'),
                 "https://api.ci-selfhost.example.test/nginx-health": ("nginx-owned", "ok"),
@@ -639,6 +664,12 @@ class _OwnedExecutor:
             self.events.append(("route", route, url))
             return finish(self._result(stdout="HTTP/1.1 200 OK\n" + body + "\n"))
         if argv and argv[0] == "sudo" and argv[1:] and argv[1] == "-n":
+            if argv[2:4] == ["openssl", "x509"]:
+                expected = ["openssl", "x509", "-in", self.LOCAL_CERT_SOURCE, "-outform", "PEM"]
+                if not self.attested or not self.tls_ready or argv[2:] != expected:
+                    raise AssertionError(f"public certificate read crossed its owned boundary: {argv!r}")
+                self.events.append(("public-cert-read", tuple(argv)))
+                return finish(self._result(stdout=self.local_cert_pem))
             if len(argv) == 11 and argv[2:7] == ["install", "-o", "root", "-g", "root"]:
                 source = Path(argv[9])
                 if (argv[7:9] != ["-m", "0644"]
@@ -692,7 +723,7 @@ class _OwnedExecutor:
                               "-verify_hostname" in argv and
                               argv[argv.index("-verify_hostname") + 1] == "turn.ci-selfhost.example.test" and
                               "-CAfile" in argv and
-                              argv[argv.index("-CAfile") + 1] == "/etc/letsencrypt/live/ci-selfhost.example.test/fullchain.pem")
+                              self._uses_owned_trust_cert(argv[argv.index("-CAfile") + 1]))
             if not required_probe:
                 raise AssertionError(f"TLS probe did not target the owned local TURN endpoint: {argv!r}")
             self.events.append(("served-leaf-probe", tuple(argv)))
@@ -701,8 +732,7 @@ class _OwnedExecutor:
             is_served = input_text == "SYNTHETIC_SERVED_CERTIFICATE_2505\n"
             if is_served:
                 target = "served"
-            elif ("-in" in argv and argv[argv.index("-in") + 1] ==
-                  "/etc/letsencrypt/live/ci-selfhost.example.test/fullchain.pem"):
+            elif "-in" in argv and self._uses_owned_trust_cert(argv[argv.index("-in") + 1]):
                 target = "source"
             else:
                 raise AssertionError(f"x509 fingerprint must identify the selected local source or probe input: {argv!r}")
@@ -3313,6 +3343,7 @@ class _PublicBundleAcceptanceFixture:
         self.save_identity()
         self.executor = _OwnedExecutor(self.workspace)
         self.executor.public_bundle = True
+        self.executor.attested = attested
         if attested:
             self.executor.nginx_test = ["nginx", "-t"]
 
@@ -3704,6 +3735,80 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
         self.assertFalse(any(call and call[0] == "git" for call in self.executor.calls))
         self.assertEqual([event[1] for event in self.executor.events if event[0] == "nginx-config-test"],
                          [("sudo", "-n", "nginx", "-t")])
+        self.assertEqual([event[1] for event in self.executor.events if event[0] == "public-cert-read"],
+                         [("sudo", "-n", "openssl", "x509", "-in", _OwnedExecutor.LOCAL_CERT_SOURCE,
+                           "-outform", "PEM")])
+        trust_copy = self.executor.trust_copy
+        self.assertIsNotNone(trust_copy)
+        trust_path = str(trust_copy)
+        https_probes = [call for call in self.executor.calls if "--cacert" in call]
+        self.assertEqual(len(https_probes), 3)
+        for call in https_probes:
+            self.assertEqual(call[0], "curl")
+            self.assertEqual(call[call.index("--cacert") + 1], trust_path)
+        self.assertIn(["openssl", "x509", "-in", trust_path, "-noout", "-fingerprint", "-sha256"],
+                      self.executor.calls)
+        turn_probe, = [call for call in self.executor.calls if "s_client" in call]
+        self.assertEqual(turn_probe[0], "openssl")
+        self.assertEqual(turn_probe[turn_probe.index("-CAfile") + 1], trust_path)
+        self.assertFalse(trust_copy.exists())
+        receipt = json.dumps(record)
+        self.assertNotIn(trust_path, receipt)
+        self.assertNotIn("BEGIN CERTIFICATE", receipt)
+        self.assertNotIn(_OwnedExecutor.ATTESTED_MEDIA_READY["nodeBootId"], receipt)
+
+    def test_attested_bundle_refuses_a_nonproductive_or_unexpected_media_ready_response(self):
+        valid = _OwnedExecutor.ATTESTED_MEDIA_READY
+        cases = (
+            {"ready": True, "voiceEnforcementProtocol": 3},
+            valid | {"voiceEnforcementProtocol": 3},
+            valid | {"voiceEnforcementProtocol": 4.0},
+            valid | {"ready": False},
+            valid | {"voiceEnforcementTransportOK": False},
+            valid | {"voiceEnforcementAdmissionGranted": False},
+            valid | {"nodeBootId": 7},
+            {key: value for key, value in valid.items() if key != "nodeBootId"},
+            valid | {"colour": "blue"},
+        )
+        for index, payload in enumerate(cases):
+            with self.subTest(case=index):
+                self.setUp()
+                self.make_bundle(version="0.4.1-beta.1")
+                self.executor.attested_media_ready = payload
+                output = io.StringIO()
+                with mock.patch("sys.stdout", output):
+                    self.assertEqual(self.invoke_bundle(), 1)
+                record = self.record()
+                self.assertEqual(record["checks"][-1], {"stage": "observe", "assertion": "local_only",
+                                                       "status": "FAIL", "code": "ROUTE_INVALID"})
+                self.assertEqual([event[1] for event in self.executor.events if event[0] == "route"],
+                                 ["control-local", "control-ready", "media-local", "media-ready"])
+                self.assertNotIn(valid["nodeBootId"], output.getvalue() + json.dumps(record))
+
+    def test_attested_bundle_requires_one_bounded_certificate_before_https(self):
+        oversized = "-----BEGIN CERTIFICATE-----\n" + ("A" * 64 + "\n") * 260 + "-----END CERTIFICATE-----\n"
+        for output in ("UNEXPECTED_PRIVATE_CERT_READ_OUTPUT", _OwnedExecutor.LOCAL_CERT_PEM * 2, oversized):
+            with self.subTest(size=len(output)):
+                self.setUp()
+                self.make_bundle()
+                self.executor.local_cert_pem = output
+                stdout = io.StringIO()
+                with mock.patch("sys.stdout", stdout):
+                    self.assertEqual(self.invoke_bundle(), 1)
+                record = self.record()
+                self.assertEqual(record["checks"][-1], {"stage": "observe", "assertion": "served_tls_leaf",
+                                                       "status": "FAIL", "code": "TLS_LEAF_INVALID"})
+                self.assertFalse(any("--cacert" in call or "s_client" in call for call in self.executor.calls))
+                self.assertNotIn(output, stdout.getvalue() + json.dumps(record))
+
+    def test_attested_bundle_requires_the_served_turn_leaf_to_match_the_trust_copy(self):
+        self.make_bundle()
+        self.executor.served_leaf_mismatch = True
+        self.assertEqual(self.invoke_bundle(), 1)
+        self.assertEqual(self.record()["checks"][-1], {"stage": "observe", "assertion": "served_tls_leaf",
+                                                      "status": "FAIL", "code": "TLS_LEAF_INVALID"})
+        fingerprints = [event[1] for event in self.executor.events if event[0] == "leaf-fingerprint"]
+        self.assertEqual(fingerprints, ["source", "served"])
 
     def test_attested_bundle_preserves_receipt_for_blocked_host_packages(self):
         self.make_bundle()

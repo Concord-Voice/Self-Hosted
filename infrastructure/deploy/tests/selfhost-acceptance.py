@@ -1911,14 +1911,14 @@ class AcceptanceRunner:
 
     def _route(self, url: str, expected: str | dict[str, Any] | None, label: str,
                *, required_fields: dict[str, type] | None = None,
-               exact_fields: bool = False) -> None:
+               exact_fields: bool = False, trust_cert: str = _LOCAL_CERT) -> None:
         self.stage, self.assertion = "observe", "local_only"
         curl = ["curl", "--silent", "--show-error", "--include", "--max-time",
                 str(_ROUTE_TIMEOUT), "--http1.1"]
         if url.startswith("https://"):
             host = url.split("/", 3)[2]
             curl.extend(["--resolve", f"{host}:443:127.0.0.1", "--cacert",
-                         _LOCAL_CERT])
+                         trust_cert])
         curl.append(url)
         result = self._run(curl, timeout=_ROUTE_TIMEOUT + 5)
         lines = result.stdout.splitlines()
@@ -1968,10 +1968,30 @@ class AcceptanceRunner:
         if not status_line.startswith("HTTP/1.1 200") or not body_valid:
             _fail("ROUTE_INVALID")
 
-    def _tls_leaf(self) -> None:
+    def _copy_attested_local_cert(self) -> str:
+        """Read only the public leaf across the provisioner's private directory boundary."""
+        self.stage, self.assertion = "observe", "served_tls_leaf"
+        if self.scratch is None:
+            _fail("TLS_LEAF_INVALID")
+        pem = self._run(["sudo", "-n", "openssl", "x509", "-in", _LOCAL_CERT,
+                         "-outform", "PEM"]).stdout
+        if len(pem) > 16384 or not re.fullmatch(
+                r"-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/]{1,64}={0,2}\n)+-----END CERTIFICATE-----\n",
+                pem):
+            _fail("TLS_LEAF_INVALID")
+        certificate = Path(self.scratch.name) / "local-ca.pem"
+        try:
+            fd = os.open(certificate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                stream.write(pem)
+        except OSError:
+            _fail("TLS_LEAF_INVALID")
+        return str(certificate)
+
+    def _tls_leaf(self, trust_cert: str) -> None:
         self.stage, self.assertion = "observe", "served_tls_leaf"
         source = self._run(["openssl", "x509", "-in",
-                            _LOCAL_CERT, "-noout",
+                            trust_cert, "-noout",
                             "-fingerprint", "-sha256"])
         source_match = re.search(r"(?i)Fingerprint=([A-F0-9:]+)", source.stdout)
         if not source_match:
@@ -1979,7 +1999,7 @@ class AcceptanceRunner:
         probe_argv = ["openssl", "s_client", "-connect", "127.0.0.1:5349",
                       "-servername", "turn.ci-selfhost.example.test",
                       "-verify_hostname", "turn.ci-selfhost.example.test",
-                      "-CAfile", _LOCAL_CERT,
+                      "-CAfile", trust_cert,
                       "-verify_return_error", "-showcerts"]
         served = self._run(probe_argv, timeout=_ROUTE_TIMEOUT)
         self.stage = "observe"
@@ -1996,21 +2016,30 @@ class AcceptanceRunner:
         # nginx-owned responses prove separate local boundaries.
         cp_health = {"status": "healthy", "service": "control-plane"}
         mp_health = {"status": "healthy", "service": "media-plane"}
+        attested = self.bundle_identity is not None and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA
         self._route("http://127.0.0.1:8080/health", cp_health, "control-local",
                     exact_fields=True)
         self._route("http://127.0.0.1:8080/readyz",
                     {"status": "ready", "service": "control-plane"}, "control-ready",
                     required_fields={"checks": list}, exact_fields=True)
         self._route("http://127.0.0.1:3000/health", mp_health, "media-local")
-        self._route("http://127.0.0.1:3000/readyz",
-                    {"ready": True, "voiceEnforcementProtocol": 3}, "media-ready",
-                    exact_fields=True)
+        if attested:
+            self._route("http://127.0.0.1:3000/readyz",
+                        {"ready": True, "voiceEnforcementProtocol": 4,
+                         "voiceEnforcementTransportOK": True, "voiceEnforcementAdmissionGranted": True},
+                        "media-ready", required_fields={"nodeBootId": str}, exact_fields=True)
+        else:
+            self._route("http://127.0.0.1:3000/readyz",
+                        {"ready": True, "voiceEnforcementProtocol": 3}, "media-ready",
+                        exact_fields=True)
+        trust_cert = self._copy_attested_local_cert() if attested else _LOCAL_CERT
         self._route("https://api.ci-selfhost.example.test/health", cp_health, "nginx-api",
-                    exact_fields=True)
-        self._route("https://api.ci-selfhost.example.test/nginx-health", "ok", "nginx-owned")
+                    exact_fields=True, trust_cert=trust_cert)
+        self._route("https://api.ci-selfhost.example.test/nginx-health", "ok", "nginx-owned",
+                    trust_cert=trust_cert)
         self._route("https://media.ci-selfhost.example.test/socket.io/?EIO=4&transport=polling",
-                    None, "nginx-media")
-        self._tls_leaf()
+                    None, "nginx-media", trust_cert=trust_cert)
+        self._tls_leaf(trust_cert)
         self._record("observe", "local_only", "PASS")
 
     def _database_row(self) -> None:
