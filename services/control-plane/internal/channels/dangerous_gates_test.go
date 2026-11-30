@@ -382,11 +382,9 @@ func TestChannelGate_RS5Pair(t *testing.T) {
 
 			w = ts.DoRequest(route.method, route.path(f), route.body(""), testhelpers.AuthHeaders(f.allowOnly.AccessToken))
 			require.Equal(t, http.StatusForbidden, w.Code)
-			if route.purpose == stepup.PurposeChannelDelete {
-				assert.Equal(t, chanGateBodyForbidden, w.Body.String(), "a channel ALLOW never satisfied the server-scope check")
-			} else {
-				assert.JSONEq(t, chanGateBodyEnrollment, w.Body.String(), "a channel ALLOW is a raw grant at channel scope")
-			}
+			// #452 Task 2.9: DeleteChannel now checks bit 3 at channel scope, so a
+			// channel ALLOW is a raw grant on both routes and enrolling lifts it.
+			assert.JSONEq(t, chanGateBodyEnrollment, w.Body.String(), "a channel ALLOW is a raw grant at channel scope")
 			assertChanGateNothingWritten(t, ts.DB, f)
 		})
 	}
@@ -400,12 +398,14 @@ func TestChannelGate_ChannelAllowScopeWithToggleOff(t *testing.T) {
 	f := newChanGateFixture(t, ts)
 	auth := testhelpers.AuthHeaders(f.allowOnly.AccessToken)
 
-	w := ts.DoRequest(http.MethodDelete, pathChannelsPrefix+f.channelID, nil, auth)
-	require.Equal(t, http.StatusForbidden, w.Code)
-	assert.Equal(t, chanGateBodyForbidden, w.Body.String())
-
-	w = ts.DoRequest(http.MethodPatch, pathChannelsPrefix+f.channelID+"/expiration", shortenBody(""), auth)
+	w := ts.DoRequest(http.MethodPatch, pathChannelsPrefix+f.channelID+"/expiration", shortenBody(""), auth)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	// #452 Task 2.9: DeleteChannel is channel-scoped now, so the same ALLOW
+	// deletes the channel. It was a 403 while delete resolved at server scope.
+	w = ts.DoRequest(http.MethodDelete, pathChannelsPrefix+f.channelID, nil, auth)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.False(t, chanGateChannelExists(t, ts.DB, f.channelID))
 }
 
 // RS5 at DeleteChannel's in-transaction denial. A permission-cache entry that
@@ -419,6 +419,9 @@ func TestDeleteChannelGate_InTransactionRS5(t *testing.T) {
 	t.Run("unenrolled raw holder", func(t *testing.T) {
 		f := newChanGateFixture(t, ts)
 		testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.mod.ID, "", rbac.PermManageChannels)
+		// #452 Task 2.9: the pool check refuses at channel scope, so the entry
+		// that lets it pass must be seeded at channel scope too.
+		testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.mod.ID, f.channelID, rbac.PermManageChannels)
 		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true) // no generation bump: the entry stays served
 
 		w := ts.DoRequest(http.MethodDelete, pathChannelsPrefix+f.channelID, nil, testhelpers.AuthHeaders(f.mod.AccessToken))
@@ -430,6 +433,7 @@ func TestDeleteChannelGate_InTransactionRS5(t *testing.T) {
 	t.Run("member who lost the bit", func(t *testing.T) {
 		f := newChanGateFixture(t, ts)
 		testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.plain.ID, "", rbac.PermManageChannels)
+		testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.plain.ID, f.channelID, rbac.PermManageChannels)
 		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
 
 		w := ts.DoRequest(http.MethodDelete, pathChannelsPrefix+f.channelID, nil, testhelpers.AuthHeaders(f.plain.AccessToken))
