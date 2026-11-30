@@ -18,13 +18,13 @@ func TestValidateOverrideBits_Matrix(t *testing.T) {
 		if i == 63 {
 			continue // the sign bit is refused at binding (gte=0), never reaches the validator
 		}
-		accepted := int64(acceptedOverrideBitsPR1)&bit != 0
+		accepted := int64(ChannelOverridablePermissions)&bit != 0
 		for _, side := range []string{"allow", "deny"} {
 			allow, deny := bit, int64(0)
 			if side == "deny" {
 				allow, deny = 0, bit
 			}
-			got := invalidOverrideBits(allow, deny, acceptedOverrideBitsPR1)
+			got := invalidOverrideBits(allow, deny, ChannelOverridablePermissions)
 			if accepted {
 				assert.Zero(t, got, "bit %d in %s is a catalog bit", i, side)
 			} else {
@@ -33,16 +33,16 @@ func TestValidateOverrideBits_Matrix(t *testing.T) {
 		}
 	}
 	// Named controls and refusals.
-	assert.Zero(t, invalidOverrideBits(int64(PermSendMessages), int64(PermViewTextChannels), acceptedOverrideBitsPR1), "catalog-only control")
-	assert.Equal(t, int64(1)<<62, invalidOverrideBits(1<<62, 0, acceptedOverrideBitsPR1), "bit 62")
-	assert.Equal(t, int64(1)<<30, invalidOverrideBits(1<<30, 0, acceptedOverrideBitsPR1), "bit 30 is refused in PR 1")
-	assert.Equal(t, int64(1)<<40, invalidOverrideBits(int64(PermSendMessages)|1<<40, 0, acceptedOverrideBitsPR1), "only the refused bit is reported")
-	assert.Equal(t, int64(PermKick), invalidOverrideBits(0, int64(PermKick), acceptedOverrideBitsPR1), "server-only bit in deny")
+	assert.Zero(t, invalidOverrideBits(int64(PermSendMessages), int64(PermViewTextChannels), ChannelOverridablePermissions), "catalog-only control")
+	assert.Equal(t, int64(1)<<62, invalidOverrideBits(1<<62, 0, ChannelOverridablePermissions), "bit 62")
+	assert.Equal(t, int64(1)<<30, invalidOverrideBits(1<<30, 0, ChannelOverridablePermissions), "bit 30 is refused in PR 1")
+	assert.Equal(t, int64(1)<<40, invalidOverrideBits(int64(PermSendMessages)|1<<40, 0, ChannelOverridablePermissions), "only the refused bit is reported")
+	assert.Equal(t, int64(PermKick), invalidOverrideBits(0, int64(PermKick), ChannelOverridablePermissions), "server-only bit in deny")
 }
 
 func TestValidateOverrideBits_TextChannelRefusesVoiceOnly(t *testing.T) {
 	for _, channelType := range []string{"text", "bulletin", ""} {
-		accepted := acceptedChannelOverrideBits(channelType)
+		accepted := OverridablePermissionsForChannelType(channelType)
 		// CONTROL: text-catalog bits are accepted by the same set, so an
 		// accept-nothing validator fails this test.
 		assert.Zero(t, invalidOverrideBits(int64(PermSendMessages), int64(PermManageChannels), accepted), "%q accepts text bits", channelType)
@@ -55,11 +55,11 @@ func TestValidateOverrideBits_TextChannelRefusesVoiceOnly(t *testing.T) {
 }
 
 func TestValidateOverrideBits_VoiceChannelAcceptsVoiceCatalogRefusesViewText(t *testing.T) {
-	accepted := acceptedChannelOverrideBits("voice")
+	accepted := OverridablePermissionsForChannelType("voice")
 	viewText := int64(PermViewTextChannels)
 	for i := 0; i < 31; i++ {
 		bit := int64(1) << i
-		if int64(VoiceChannelOverridablePermissions)&int64(acceptedOverrideBitsPR1)&bit == 0 {
+		if int64(VoiceChannelOverridablePermissions)&int64(ChannelOverridablePermissions)&bit == 0 {
 			assert.Equal(t, bit, invalidOverrideBits(bit, 0, accepted), "bit %d is outside the voice catalog", i)
 			assert.Equal(t, bit, invalidOverrideBits(0, bit, accepted), "bit %d is outside the voice catalog (deny)", i)
 			continue
@@ -71,17 +71,17 @@ func TestValidateOverrideBits_VoiceChannelAcceptsVoiceCatalogRefusesViewText(t *
 	assert.Equal(t, viewText, invalidOverrideBits(viewText, 0, accepted), "bit 10 allow is refused on a voice channel")
 	assert.Equal(t, viewText, invalidOverrideBits(0, viewText, accepted), "bit 10 deny is refused on a voice channel")
 	assert.Equal(t, viewText, invalidOverrideBits(viewText|int64(PermSpeak), viewText|int64(PermSpeak), accepted), "only bit 10 is reported when mixed with accepted bits")
-	assert.Zero(t, invalidOverrideBits(viewText, viewText, acceptedChannelOverrideBits("text")), "CONTROL: bit 10 stays accepted on a text channel")
+	assert.Zero(t, invalidOverrideBits(viewText, viewText, OverridablePermissionsForChannelType("text")), "CONTROL: bit 10 stays accepted on a text channel")
 	assert.Equal(t, int64(1)<<30, invalidOverrideBits(1<<30, 0, accepted), "bit 30 stays refused on voice in PR 1")
 }
 
 func TestValidateOverrideBits_CategoryAcceptsUnion(t *testing.T) {
 	union := int64(TextChannelOverridablePermissions | VoiceChannelOverridablePermissions)
-	assert.Zero(t, invalidOverrideBits(union&^(1<<30), union&^(1<<30), acceptedOverrideBitsPR1), "every catalog bit but 30")
+	assert.Zero(t, invalidOverrideBits(union&^(1<<30), union&^(1<<30), ChannelOverridablePermissions), "every catalog bit but 30")
 	for _, i := range voiceOnlyBits {
-		assert.Zero(t, invalidOverrideBits(1<<i, 0, acceptedOverrideBitsPR1), "category accepts voice-only bit %d", i)
+		assert.Zero(t, invalidOverrideBits(1<<i, 0, ChannelOverridablePermissions), "category accepts voice-only bit %d", i)
 	}
-	assert.Equal(t, int64(PermBan), invalidOverrideBits(int64(PermBan), 0, acceptedOverrideBitsPR1))
+	assert.Equal(t, int64(PermBan), invalidOverrideBits(int64(PermBan), 0, ChannelOverridablePermissions))
 }
 
 func TestErrOverrideBitsInvalidForChannelType_Error(t *testing.T) {

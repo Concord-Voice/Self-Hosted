@@ -151,13 +151,6 @@ const ServerOnlyPermissions = PermManageServer | PermManageRoles | PermManageRol
 	PermManageCryptoRotation | PermViewAuditLog | PermInvite | PermKick | PermBan |
 	PermUseExternalEmoji | PermManageDevResources | PermTimeoutMembers
 
-// acceptedOverrideBitsPR1 is C without bit 30: the most an override write
-// accepts until channel-scoped delegation lands (#452 PR 1). It is the one
-// place the bit-30 refusal is expressed. A per-type set is narrowed with
-// "set & acceptedOverrideBitsPR1", which equals "set &^ bit 30" because every
-// per-type set is a subset of C.
-const acceptedOverrideBitsPR1 = ChannelOverridablePermissions &^ PermManageChannelPermissions
-
 // OverridablePermissionsForChannelType returns the catalog set for a channel of
 // the given type (#452, D-M11): C_voice for "voice" and C_text for every other
 // value. Mapping an unknown type to C_text fails closed: it carries none of the

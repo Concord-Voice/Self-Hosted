@@ -2496,7 +2496,7 @@ func (h *Handler) loadAuthorizedChannelOverride(c *gin.Context) (channelOverride
 		return channelOverrideRequest{}, false
 	}
 	// Stage A (#452): the catalog union, before any database read.
-	if !rejectInvalidOverrideBits(c, req.request, acceptedOverrideBitsPR1) {
+	if !rejectInvalidOverrideBits(c, req.request, ChannelOverridablePermissions) {
 		return channelOverrideRequest{}, false
 	}
 	if !h.loadChannelOverrideServer(c, &req) || !h.authorizeOverrideUpsert(c, req.serverID, req.userID, req.request) {
@@ -2506,7 +2506,7 @@ func (h *Handler) loadAuthorizedChannelOverride(c *gin.Context) (channelOverride
 	// authorization verdict, so a caller without access cannot tell a 400
 	// from a 403 and learn the channel's type. upsertChannelOverrideTx repeats
 	// it authoritatively under the channel lock.
-	if !rejectInvalidOverrideBits(c, req.request, acceptedChannelOverrideBits(req.channelType)) {
+	if !rejectInvalidOverrideBits(c, req.request, OverridablePermissionsForChannelType(req.channelType)) {
 		return channelOverrideRequest{}, false
 	}
 	return req, true
@@ -2657,7 +2657,7 @@ func (h *Handler) upsertChannelOverrideTx(
 	// channel row. This transaction holds that row lock until commit, so the
 	// type cannot change between this check and the write. The channel update
 	// also refuses every type change (#452, 2026-11-29).
-	if invalid := invalidOverrideBits(req.request.Allow, req.request.Deny, acceptedChannelOverrideBits(channelType)); invalid != 0 {
+	if invalid := invalidOverrideBits(req.request.Allow, req.request.Deny, OverridablePermissionsForChannelType(channelType)); invalid != 0 {
 		return errOverrideBitsInvalidForChannelType{invalid: invalid}
 	}
 	writeOverride := func() error {
@@ -3232,7 +3232,7 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 	}
 	// Stage A (#452): a category accepts the union C, checked before any
 	// database read. There is no stage B for a category.
-	if !rejectInvalidOverrideBits(c, req, acceptedOverrideBitsPR1) {
+	if !rejectInvalidOverrideBits(c, req, ChannelOverridablePermissions) {
 		return
 	}
 

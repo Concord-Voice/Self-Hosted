@@ -18,12 +18,6 @@ func invalidOverrideBits(allow, deny int64, accepted Permission) int64 {
 	return (allow | deny) &^ int64(accepted)
 }
 
-// acceptedChannelOverrideBits is what a channel override write accepts in PR 1:
-// the channel type's catalog set without bit 30 (D-M11, I9).
-func acceptedChannelOverrideBits(channelType string) Permission {
-	return OverridablePermissionsForChannelType(channelType) & acceptedOverrideBitsPR1
-}
-
 // respondInvalidOverrideBits writes the catalog 400. invalid_bits is the
 // decimal string of the refused bits, like every bitfield on the wire (#3406).
 func respondInvalidOverrideBits(c *gin.Context, invalid int64) {
