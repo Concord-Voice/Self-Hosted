@@ -17,9 +17,18 @@ import (
 // refused ever reaches the response.
 
 // delegationManagerBits are the bits a delegated actor may neither change nor
-// edit a row that carries (R2, R3): bit 3 (Manage Channels) and bit 30 (Manage
-// Permissions). A row that carries either is server-manager territory.
-const delegationManagerBits = PermManageChannels | PermManageChannelPermissions
+// edit a row that carries (R2, R3): bit 3 (Manage Channels), bit 30 (Manage
+// Permissions) and bit 62 (Administrator). A row that carries any of them is
+// server-manager territory.
+//
+// Bit 62 is here for legacy state only (spec I7). The validator and the CHECK
+// on the override tables already refuse bit 62 on every new write, but a bit-62
+// row written before the cleanup runner reached its channel is still stored,
+// and the resolver's override fold ORs a bit-62 allow into the actor's channel
+// value as a plain bit. R4 alone would then let an actor who holds bit 62 that
+// way remove another row's bit-62 deny, and a member whose bit-62 allow
+// survives becomes a channel superuser (D-P1).
+const delegationManagerBits = PermManageChannels | PermManageChannelPermissions | PermAdministrator
 
 // errDelegatedOverrideRefused is the parent of every delegated refusal, so a
 // caller maps them all to the one 403 with errors.Is. Each rule's sentinel
@@ -27,12 +36,12 @@ const delegationManagerBits = PermManageChannels | PermManageChannelPermissions
 var errDelegatedOverrideRefused = errors.New("rbac: delegated override refused")
 
 var (
-	// errDelegationR2ChangesManagerBit: the write changes bit 3 or bit 30, in
+	// errDelegationR2ChangesManagerBit: the write changes bit 3, 30 or 62, in
 	// allow or deny.
-	errDelegationR2ChangesManagerBit = fmt.Errorf("%w: R2 the write changes bit 3 or bit 30", errDelegatedOverrideRefused)
-	// errDelegationR3RowCarriesManagerBit: the stored row carries bit 3 or bit
-	// 30, in allow or deny.
-	errDelegationR3RowCarriesManagerBit = fmt.Errorf("%w: R3 the stored row carries bit 3 or bit 30", errDelegatedOverrideRefused)
+	errDelegationR2ChangesManagerBit = fmt.Errorf("%w: R2 the write changes bit 3, 30 or 62", errDelegatedOverrideRefused)
+	// errDelegationR3RowCarriesManagerBit: the stored row carries bit 3, 30 or
+	// 62, in allow or deny.
+	errDelegationR3RowCarriesManagerBit = fmt.Errorf("%w: R3 the stored row carries bit 3, 30 or 62", errDelegatedOverrideRefused)
 	// errDelegationR4ChangedBitNotHeld: a changed bit is outside the actor's
 	// masked channel permissions.
 	errDelegationR4ChangedBitNotHeld = fmt.Errorf("%w: R4 the actor does not hold every changed bit", errDelegatedOverrideRefused)
@@ -91,11 +100,12 @@ var _ = delegatedOverrideDecision
 // R4, R5, then R6 or R7 by target type. R1 defines the changed bits and refuses
 // nothing itself. Every rule runs on every write, a no-op included.
 //
-//   - actorMasked is the actor's channel permissions with the MFA mask, after
-//     the write: afterMasked from ChannelPermissionsWithCandidate (D-P16).
+//   - actorMasked is the actor's channel permissions with the MFA mask, before
+//     the write: the value the caller resolved for the bit-30 check (§7.2
+//     upsert order, pool step 4 and transaction step 3) (D-P16).
 //   - actorRawBefore and actorRawAfter are the actor's raw channel permissions
-//     before and after the write: beforeRaw and afterRaw from the same call
-//     (D-P16).
+//     before and after the write: beforeRaw and afterRaw from
+//     ChannelPermissionsWithCandidate (D-P16).
 //   - prior is the stored row, or the zero value when no row exists.
 //   - next is the proposed row. nil means delete, as in candidateOverride, and
 //     a delete is decided as next = (0, 0) (§7.2 Delete).
@@ -111,21 +121,23 @@ func delegatedOverrideDecision(
 	// R1: changed := (prior.allow ^ next.allow) | (prior.deny ^ next.deny)
 	changed := (prior.allow ^ proposed.allow) | (prior.deny ^ proposed.deny)
 
-	// R2: changed & (bit3|bit30) == 0
+	// R2: changed & (bit3|bit30) == 0, with bit 62 added for legacy rows (I7;
+	// see delegationManagerBits).
 	if changed&delegationManagerBits != 0 {
 		return errDelegationR2ChangesManagerBit
 	}
-	// R3: (prior.allow|prior.deny) & (bit3|bit30) == 0. A row carrying either
-	// bit is server-manager territory.
+	// R3: (prior.allow|prior.deny) & (bit3|bit30) == 0, with bit 62 added for
+	// legacy rows (I7). A row carrying any of them is server-manager territory.
 	if (prior.allow|prior.deny)&delegationManagerBits != 0 {
 		return errDelegationR3RowCarriesManagerBit
 	}
 	// R4: changed &^ actorMasked == 0. The actor holds every bit that changes,
 	// in allow or deny, deletes included.
-	// ponytail: spec-ref §7.2 R4 names actorMasked without saying before or
-	// after the write. The after value is the fail-closed reading: with R5,
-	// after is a subset of before, so it is never the wider holding. The test
-	// is bitwise, so bit 62 in actorMasked confers no other bit here.
+	// spec-ref §7.2: actorMasked is the holding before the write. The rule is
+	// that the actor holds the bits, and §7.2 resolves the actor's channel
+	// permissions before R1-R7 run. R4 is about authority over the bits being
+	// changed; R5, on raw values, is what blocks self-gain. The test is
+	// bitwise, so bit 62 in actorMasked confers no other bit here.
 	if changed&^actorMasked != 0 {
 		return errDelegationR4ChangedBitNotHeld
 	}
