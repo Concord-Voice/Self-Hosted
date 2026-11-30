@@ -37,7 +37,9 @@ restarts. A second request receives 429 `backup_rate_limited`.
 
 ## Restore
 
-`concord-selfhost restore ARCHIVE --confirm [--json]` **replaces the database** and, in bundled mode, **all stored files**. Before it stops anything, it refuses an archive when any of these is true:
+Run restore in an exclusive maintenance window. Wait for it to finish before running another lifecycle or restore command against this project.
+
+`concord-selfhost restore ARCHIVE --confirm [--json]` replaces the database objects in the backup and, in bundled mode, restores the stored files from the backup. Database objects created after the backup can remain. Before it stops anything, it refuses an archive if any of the following conditions apply.
 
 - It contains anything other than the top-level directory and the four known parts (`manifest.json`, `postgres.dump`, `env`, `minio.tar`) as regular files. The archive is read once, and each part is written by its name, never by a path from the archive.
 - A part is missing, a part is not in the manifest, or a checksum does not match.
@@ -54,7 +56,8 @@ When every check passes, the command:
 5. Revokes every restored active refresh token with a timestamp one hour in the past, so the 30-second grace-recovery path cannot revive it.
 6. Deletes old opaque admin sessions, enrollment and login challenges, step-up grants, WebSocket tickets, recovery-code markers, email verification tokens, and SSO continuation tokens from Redis, plus the cached credential epochs, then verifies none remain. Other Redis state is preserved.
 7. In bundled mode, unpacks the archived MinIO copy into the volume, then replaces the old objects with it.
-8. Runs `concord-selfhost up`, then `concord-selfhost health`.
+8. Removes the selected Compose project's containers and networks while preserving its named volumes.
+9. Runs `concord-selfhost up`, then `concord-selfhost health`.
 
 The new signing secret invalidates every pre-restore signed access, challenge, and recovery token; restored refresh tokens are revoked and old opaque Redis authorization state is cleared too. Sign in again after a successful restore. This prevents a recovery token consumed after the backup was made from becoming valid when the restored system has no Redis replay marker, and prevents an old refresh token or admin session from regaining access. Both application planes start together with the same new secret.
 
@@ -62,7 +65,7 @@ Expect refresh failures after startup as each client presents a token that resto
 
 ### What a restore rolls back
 
-The database returns to the moment of the backup. Rotating the signing secret and revoking sessions do not undo that. Any of these made after the backup are lost, and the old values work again:
+Restore returns the database objects in the dump to their backed-up contents. Objects created after the backup, such as a schema or table added by a newer release, can remain. For a release change, follow the pair's reviewed recovery procedure and verify the resulting schema before resuming service. Signing-secret rotation and session revocation still apply. Changes to these backed-up records made after the backup are lost, and the old values work again:
 
 - password changes and password resets;
 - removed passkeys, security keys, and admin WebAuthn credentials;
@@ -87,6 +90,7 @@ The `.env` check exists because the database and its keys must come from the sam
 - **The stop or the signing-secret install fails:** nothing was restored and `.env` is unchanged. Fix the failure, then either re-run restore or run `concord-selfhost up` to resume the prior state.
 - **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The stack stays stopped. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore; do not run `concord-selfhost up` first.
 - **The MinIO step fails:** the archive is unpacked beside the live objects and swapped in only after it unpacks fully, so a bad stream leaves the old objects in place. The database has already been restored by then. Fix the failure and re-run the same restore before starting the stack.
+- **Compose teardown fails:** restore exits without starting the application. Backing services may still be running. Fix the teardown failure and re-run the same restore before starting the stack.
 
 ## Updating to a release tag
 
@@ -101,3 +105,36 @@ The `.env` check exists because the database and its keys must come from the sam
 If health fails, the command prints the two commands to roll back: check out the previous commit, then restore the backup it just took. A backup can only be restored onto the release that wrote it, so check out the previous commit first.
 
 Once `concord-selfhost authority init` or `upgrade` has run, `up` also migrates the account-key authority's database. Backups do not include that database, so a rollback leaves the authority's schema where the newer release put it. If the older release's authority then refuses that schema, `up` warns and the rest of the stack still runs; nothing calls the authority until the client integration ships.
+
+### Migration 000209 (channel override catalog)
+
+The control plane applies 000209 when it boots, like every migration. It briefly takes an exclusive lock on the role and override tables (3 s lock timeout), strips permission bits that no channel can use from existing overrides, and records each stripped value in `permission_override_strip_receipts`. It also removes every existing Manage Channels allow (bit 3) from channel and category overrides. Some of those are live today: a channel's Manage Channels allow lets that member change the channel's message expiration, and after the upgrade they lose it until an admin grants it again. Bit-3 denies are kept. Expect a notice with the number of rows it changed per table. If the lock times out, the migration rolls back whole and the control plane refuses to boot on a dirty version; the recovery rule is in the migrations rules.
+
+An older binary cannot start against a database at version 209: it has no 000209 migration file, so its boot migration fails and the boot is fatal. Only a process that was already running before the migration keeps working, and a write from it that would store a bit the new constraints refuse fails with a 500. The legacy Administrator (bit 62) override rows stay until the new binary's cleanup runner removes them, 30 seconds after boot and every 10 minutes after that, until a pass finds none.
+
+The new binary refuses every channel type change (`PATCH /channels/:id` with a different `type` answers 400); to change a type, delete the channel and create it again. An old process still accepts a type change, so while an old process and the new one run side by side, keep the overlap short and make no channel type change between voice and text or bulletin. An old process changes the type without translating the channel's own overrides, so a private channel can become visible to members its category excluded. An old process can also still write a value the new constraints admit: a user override rewritten while a role keeps a legacy Administrator allow (as before this release, until the cleanup runner reaches that channel), or the Manage Permissions bit (bit 30), which this release does not enforce. After cutover, run this query. On the new binary it returns nothing; for each row it does return, re-add the view deny for the channel's current type (View Text Channels on a text or bulletin channel, View Voice Channels on a voice channel):
+
+```sql
+SELECT o.channel_id, o.id FROM channel_permission_overrides o JOIN channels c ON c.id = o.channel_id
+WHERE (c.type <> 'voice' AND (o.deny & 512) <> 0 AND (o.deny & 1024) = 0)
+   OR (c.type = 'voice' AND (o.deny & 1024) <> 0 AND (o.deny & 512) = 0);
+```
+
+Until the cleanup runner completes, each of its passes runs the same query and logs one ERROR line with `failure_class` `admin_override_cleanup_view_bit_drift`, a `count` and up to 100 `channel_ids`. That catches a type change an old process committed during the migration or early in the overlap; the new binary makes none. The runner repairs nothing, and it stops after its first pass that finds nothing to clean, which can come while the overlap is still running. So run the query after cutover regardless.
+
+Right after cutover, also review two values an old process could write during the overlap. The Manage Permissions bit (bit 30) is accepted: an old process can write it only for an Administrator (on an override) or the owner (on a role), and both can grant it anyway once it is enforced. List the rows that hold it:
+
+```sql
+SELECT 'channel', id FROM channel_permission_overrides WHERE ((allow|deny) & 1073741824) <> 0
+UNION ALL SELECT 'category', id FROM category_permission_overrides WHERE ((allow|deny) & 1073741824) <> 0
+UNION ALL SELECT 'role', id FROM roles WHERE (permissions & 1073741824) <> 0;
+```
+
+A Manage Channel allow (bit 3) that an old process writes after the migration's strip escapes that strip and becomes a live channel-scoped Manage Channel grant once channel-scoped management is enforced. Its writer held server-wide Manage Channels or Administrator. Review the rows newest first:
+
+```sql
+SELECT id, channel_id, updated_at FROM channel_permission_overrides WHERE (allow & 8) <> 0 ORDER BY updated_at DESC;
+SELECT id, category_id, updated_at FROM category_permission_overrides WHERE (allow & 8) <> 0 ORDER BY updated_at DESC;
+```
+
+To roll back to a release before 000209, use the rollback above: check out the previous commit, then restore the backup that `update` took. The restore returns the database to its pre-000209 state, which also removes the receipts. The self-host image ships no `migrate` binary and publishes no Postgres port, so there is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree can run the 000209 down; its restore limits are in the migrations rules.

@@ -82,3 +82,9 @@
 - [ ] I have tested this code
 - [ ] I have not committed any secrets or credentials
 - [ ] This code is ready for review
+
+## Contributor agreement
+<!-- Outside contributors only. Maintainers and bots can skip this. -->
+- [ ] I have accepted the Concord Voice Contributor License Agreement
+- [ ] Third-party code in this change, if any, is marked with its license
+- [ ] An AI tool wrote a substantial part of this change (tick if true)

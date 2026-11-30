@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[3]
 MODULE_PATH = ROOT / "infrastructure/deploy/selfhost-tls.py"
 CONFIG_SOURCE = "/fixture/infrastructure/docker/coturn/turnserver.conf"
 CONFIG_TARGET = "/etc/coturn/turnserver.conf"
+WRAPPER_SOURCE = "/fixture/infrastructure/docker/coturn/coturn-entrypoint.sh"
+WRAPPER_TARGET = "/usr/local/bin/coturn-entrypoint.sh"
 
 
 def load_subject():
@@ -50,11 +52,12 @@ def valid_model():
                 "image": "coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e",
                 # Production inherits the image's Config.User (nobody:nogroup);
                 # no Compose `user` override is part of the ordinary model.
+                "entrypoint": ["/bin/sh", WRAPPER_TARGET],
                 "command": [
                     "turnserver", "-c", CONFIG_TARGET,
                     "--static-auth-secret=fixture-turn-secret",
                     "--realm=concordvoice.chat", "--listening-ip=0.0.0.0",
-                    "--external-ip=192.0.2.10", "--relay-ip=192.0.2.10",
+                    "--external-ip=192.0.2.10",
                     "--cert=/etc/coturn/certs/cert.pem",
                     "--pkey=/etc/coturn/certs/key.pem",
                 ],
@@ -64,6 +67,9 @@ def valid_model():
                 }, {
                     "type": "bind", "source": CONFIG_SOURCE,
                     "target": CONFIG_TARGET, "read_only": True,
+                }, {
+                    "type": "bind", "source": WRAPPER_SOURCE,
+                    "target": WRAPPER_TARGET, "read_only": True,
                 }],
                 # The shipped ordinary Compose model publishes 5349 on the
                 # wildcard host address; production observer probes loopback.
@@ -80,6 +86,7 @@ def valid_container():
         "Config": {
             "Image": "coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e",
             "User": "nobody:nogroup",
+            "Entrypoint": ["/bin/sh", WRAPPER_TARGET],
             "Labels": {"com.docker.compose.project": "concordfixture", "com.docker.compose.service": "coturn"},
             "Cmd": list(valid_model()["services"]["coturn"]["command"]),
         },
@@ -87,6 +94,7 @@ def valid_container():
         "Mounts": [
             {"Type": "bind", "Source": "/opt/concord/certs/coturn", "Destination": "/etc/coturn/certs", "RW": False},
             {"Type": "bind", "Source": CONFIG_SOURCE, "Destination": CONFIG_TARGET, "RW": False},
+            {"Type": "bind", "Source": WRAPPER_SOURCE, "Destination": WRAPPER_TARGET, "RW": False},
         ],
         "NetworkSettings": {"Ports": {"5349/tcp": [{"HostIp": "0.0.0.0", "HostPort": "5349"}]}},
     }
@@ -179,6 +187,10 @@ class TestStructuredAdmission(unittest.TestCase):
     def test_model_rejects_mutated_consumer_contract(self):
         mutations = (
             lambda m: m["services"]["coturn"].update(image="coturn/coturn:latest"),
+            lambda m: m["services"]["coturn"].pop("entrypoint"),
+            lambda m: m["services"]["coturn"].update(entrypoint=["/bin/sh", "/other.sh"]),
+            lambda m: m["services"]["coturn"]["volumes"].pop(2),
+            lambda m: m["services"]["coturn"]["volumes"][2].update(read_only=False),
             lambda m: m["services"]["coturn"]["volumes"][0].update(read_only=False),
             lambda m: m["services"]["coturn"]["volumes"][0].update(source="/tmp/alternate"),
             lambda m: m["services"]["coturn"]["volumes"][0].update(target="/wrong"),
@@ -214,6 +226,10 @@ class TestStructuredAdmission(unittest.TestCase):
     def test_container_rejects_wrong_project_state_identity_mount_or_publication(self):
         changes = (
             lambda c: c["Config"]["Labels"].update({"com.docker.compose.project": "other"}),
+            lambda c: c["Config"].pop("Entrypoint"),
+            lambda c: c["Config"].update(Entrypoint=["/bin/sh", "/other.sh"]),
+            lambda c: c["Mounts"].pop(2),
+            lambda c: c["Mounts"][2].update(RW=True),
             lambda c: c["Config"]["Labels"].update({"com.docker.compose.service": "other"}),
             lambda c: c["State"].update(Status="exited", Running=False),
             lambda c: c["State"].update(Paused=True),

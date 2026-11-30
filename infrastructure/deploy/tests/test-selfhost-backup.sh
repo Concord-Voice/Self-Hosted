@@ -28,6 +28,7 @@ fixture() {
 run_fn() {
   (
     PROJECT_ROOT="$ROOT"
+    dependency_containers=0
     # shellcheck source=../selfhost-backup.sh
     source "$DEPLOY/selfhost-backup.sh"
     selfhost_storage_resolve() {
@@ -41,7 +42,11 @@ run_fn() {
         *' psql '*pg_database_size*) printf '%s\n' "${STUB_PG_BYTES:-1}" ;;
         'exec -T postgres pg_restore '*) cat >"$WORK/restored.dump" ;;
         'exec -T postgres psql '*) return "${STUB_REFRESH_REVOKE_RC:-0}" ;;
-        'up -d redis') return "${STUB_REDIS_START_RC:-0}" ;;
+        'up -d redis') dependency_containers=1; return "${STUB_REDIS_START_RC:-0}" ;;
+        'down')
+          [[ "${STUB_DOWN_RC:-0}" == 0 ]] || return "$STUB_DOWN_RC"
+          dependency_containers=0
+          ;;
         *'redis-cli'*' PING'*)
           [[ "${STUB_REDIS_PING_RC:-0}" == 0 ]] && printf 'PONG\n'
           return "${STUB_REDIS_PING_RC:-0}"
@@ -69,7 +74,13 @@ run_fn() {
       esac
     }
     df() { printf 'Filesystem 1B-blocks Used Available Use%% Mounted on\nstub 1 0 %s 0%% /stub\n' "${STUB_AVAILABLE_BYTES:-1073741828}"; }
-    main() { printf 'main %s\n' "$*" >>"$WORK/calls"; }
+    main() {
+      printf 'main %s\n' "$*" >>"$WORK/calls"
+      if [[ "$1" == up && "${STUB_AFTER_DOWN:-0}" == 1 && "$dependency_containers" == 1 ]]; then
+        echo 'selfhost-proxy: project containers exist without the services network' >&2
+        return 1
+      fi
+    }
     "$@"
   )
 }
@@ -167,13 +178,13 @@ call_line() { grep -n -m1 -- "$1" "$WORK/calls" | cut -d: -f1; }
 order_ok=true
 prev=0
 for pattern in '^compose stop$' '^compose up -d redis$' '^compose up -d postgres$' \
-  '^compose exec -T postgres pg_restore ' '^docker run ' '^main up$' '^main health$'; do
+  '^compose exec -T postgres pg_restore ' '^docker run ' '^compose down$' '^main up$' '^main health$'; do
   line="$(call_line "$pattern")"
   [[ -n "$line" && "$line" -gt "$prev" ]] || order_ok=false
   prev="${line:-0}"
 done
 if [[ $rc -eq 0 && "$order_ok" == true ]]; then
-  pass "restore stops, restores postgres then MinIO, then runs up and health"
+  pass "restore stops, restores Postgres and MinIO, removes containers without volume flags, then runs up and health"
 else
   fail "restore rc=$rc calls=$(cat "$WORK/calls")"
 fi
@@ -187,6 +198,25 @@ if [[ $rc -eq 0 && "$restored_jwt" =~ ^[[:xdigit:]]{64}$ && "$restored_jwt" != a
 else
   fail "restore did not safely rotate JWT_SECRET rc=$rc env=$(sed 's/JWT_SECRET=.*/JWT_SECRET=<redacted>/' "$ROOT/.env")"
 fi
+
+: >"$WORK/calls"
+after_down_output="$(STUB_AFTER_DOWN=1 run_fn verb_restore "$archive" --confirm --json 2>"$WORK/after-down.err")"; rc=$?
+if [[ $rc -eq 0 && "$after_down_output" == *'"ok":true'* ]] && grep -qx 'main health' "$WORK/calls"; then
+  pass "restore after down reaches healthy guarded startup"
+else
+  fail "restore after down rc=$rc out=$after_down_output err=$(cat "$WORK/after-down.err")"
+fi
+
+: >"$WORK/calls"
+cleanup_output="$(STUB_DOWN_RC=1 run_fn verb_restore "$archive" --confirm --json 2>"$WORK/down-failure.err")"; rc=$?
+if [[ $rc -ne 0 && "$cleanup_output" == *'"ok":false'* ]] \
+  && grep -q 'cannot remove restore containers before guarded startup' "$WORK/down-failure.err" \
+  && ! grep -q '^main ' "$WORK/calls"; then
+  pass "teardown failure returns an incomplete restore and leaves applications down"
+else
+  fail "teardown failure rc=$rc out=$cleanup_output err=$(cat "$WORK/down-failure.err") calls=$(cat "$WORK/calls")"
+fi
+
 : >"$WORK/calls"
 retry_output="$(run_fn verb_restore "$archive" --confirm 2>&1)"; rc=$?
 retry_jwt="$(awk -F= '$1 == "JWT_SECRET" { print $2 }' "$ROOT/.env")"
@@ -366,7 +396,8 @@ refuse_case "a parent-path entry" "$WORK/escape.tar.gz"
 # ── a failure after the stop says the stack is stopped ────────────────
 : >"$WORK/calls"
 err="$(STUB_DOCKER_RC=1 run_fn verb_restore "$archive" --confirm 2>&1 >/dev/null)"; rc=$?
-[[ $rc -ne 0 && "$err" == *'MinIO restore failed'* && "$err" == *'stack is stopped'* ]] && ! grep -q '^main up' "$WORK/calls" \
+[[ $rc -ne 0 && "$err" == *'MinIO restore failed'* && "$err" == *'stack is stopped'* ]] \
+  && ! grep -Eq '^compose down$|^main up$' "$WORK/calls" \
   && pass "a MinIO restore failure says the stack is stopped and does not start it" \
   || fail "MinIO failure rc=$rc err=$err"
 

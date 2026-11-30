@@ -410,11 +410,34 @@ Documentation locations:
 - Architecture: `docs/architecture.md`
 - User guides: `docs/`
 
-## License
+## License and contributor agreement
 
-By contributing, you agree that your contributions will be licensed under the Concord Voice Source License 1.0 (CVSL 1.0), which converts to AGPL-3.0-or-later on 2030-02-15.
+Concord Voice is licensed under the
+[Concord Voice Source License](../LICENSE) (CVSL). Each version converts
+to AGPL-3.0-or-later on its Change Date, which is no later than
+2030-02-15 for every version released before that date.
 
-See [LICENSE](../LICENSE) for full details.
+Before we can merge your first pull request, you must accept the
+[Concord Voice Contributor License Agreement](https://concordvoice.com/contributor-agreement).
+A check on the pull request asks you to do this once. In short:
+
+- You keep ownership of your contribution.
+- You give Concord Voice LLC a license to ship it under the CVSL, under
+  commercial licenses, and under the AGPL after the Change Date.
+- If you prefer, you may offer your contribution under the MIT, BSD
+  2-Clause, BSD 3-Clause, ISC, or Apache-2.0 license instead. Name the
+  license in the pull request.
+- We commit that every public release that includes your contribution is
+  available under the CVSL, with its conversion to open source, or under
+  an open-source license.
+- You may ask us to take your contribution out of future versions.
+
+Do not include code under the GPL, LGPL, or AGPL, or code that you do not
+have the right to contribute. Mark any third-party code and its license in
+the pull request. AI tools are allowed. Follow our
+[AI policy](https://github.com/Concord-Voice/.github/blob/main/AI_POLICY.md),
+and say so in the pull request if an AI tool wrote a substantial part of
+the change.
 
 ## Questions?
 

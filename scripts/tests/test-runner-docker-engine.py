@@ -45,6 +45,9 @@ elif kind == 'gpg':
 elif kind == 'sudo':
     if args[:1] == ['tee']:
         with open(os.environ['ENGINE_TRACE'], 'a') as f: f.write(json.dumps(['source', sys.stdin.read()])+'\n')
+    if mode in ('restart-fail', 'inactive', 'query-fail') and args[:2] == ['timeout', '--kill-after=2s']:
+        if 'journalctl' in args: print('fixture daemon journal', file=sys.stderr)
+        sys.exit(44)
     if mode == 'trust-fail' and args[:3] == ['install', '-m', '0644']: sys.exit(42)
     if mode == 'apt-fail' and any(x.startswith('docker-ce=') for x in args): sys.exit(42)
     if mode == 'restart-fail' and args[:2] == ['systemctl', 'restart']: sys.exit(42)
@@ -124,6 +127,29 @@ class RunnerEngine(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 if mode in ("trust-fail", "apt-fail", "restart-fail", "inactive"):
                     self.assertFalse(any(k == "docker" and a[:1] == ["version"] for k, a in calls))
+
+    def test_daemon_startup_failures_emit_bounded_diagnostics_without_masking_failure(self):
+        diagnostics = [
+            "timeout", "--kill-after=2s", "5s", "systemctl", "show",
+            "--property=Id,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus",
+            "docker.service", "docker.socket", "containerd.service",
+        ]
+        journal = [
+            "timeout", "--kill-after=2s", "5s", "journalctl", "--boot", "--lines=80",
+            "--no-pager", "--unit=docker.service", "--unit=docker.socket", "--unit=containerd.service",
+        ]
+        expected_statuses = {"restart-fail": 42, "inactive": 42, "query-fail": 1}
+        for mode, expected_status in expected_statuses.items():
+            with self.subTest(mode=mode):
+                result, calls = self.execute(mode)
+                self.assertEqual(result.returncode, expected_status)
+                diagnostic_calls = [args for kind, args in calls if kind == "sudo" and args[:1] == ["timeout"]]
+                self.assertEqual(diagnostic_calls, [diagnostics, journal])
+                self.assertIn(b"fixture daemon journal", result.stderr)
+
+        result, calls = self.execute("apt-fail")
+        self.assertEqual(result.returncode, 42)
+        self.assertFalse(any(kind == "sudo" and args[:1] == ["timeout"] for kind, args in calls))
 
     def test_wrong_runner_or_remote_daemon_refuses_without_package_mutation(self):
         for mode, env in (("wrong-os", {}), ("wrong-arch", {}), ("remote-context", {}),
