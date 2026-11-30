@@ -111,11 +111,13 @@ func (h *Handler) refundChannelGateIfBusy(ctx context.Context, err error, confir
 // manageChannelsDenial answers a ManageChannels denial on q, the querier the
 // denial came from, at the denial's own scope (RS5, A-11): the enrollment
 // refusal when an inline factor would lift it, otherwise
-// errManageChannelsDenied. channelID is empty for DeleteChannel, whose checks
-// resolve ManageChannels at server scope, and the channel for the expiration
-// route, whose check resolves it at channel scope; a channel ALLOW that the
-// denied check never consulted cannot be lifted by a factor, so it must not
-// earn the enrollment refusal. Call it only after the denial (I7).
+// errManageChannelsDenied. channelID is the scope the denied check resolved
+// ManageChannels at: the channel for the expiration route, and for
+// UpdateChannel and DeleteChannel the channel the check failed on (through
+// manageChannelsRefusal). It is empty only for the server-scope half of an
+// UpdateChannel group move. A grant that the denied check never consulted
+// cannot be lifted by a factor, so it must not earn the enrollment refusal.
+// Call it only after the denial (I7).
 func manageChannelsDenial(ctx context.Context, q stepup.RowQuerier, serverID, channelID, userID string) error {
 	if e := rbac.EnrollmentDenial(ctx, q, serverID, channelID, userID, rbac.PermManageChannels); e != nil {
 		return e

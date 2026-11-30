@@ -1755,8 +1755,7 @@ func (h *Handler) authorizeChannelUpdateTx(
 
 // authorizeManageChannelsTx resolves Manage Channels on tx, bypassing the
 // cache, on every channel in channelIDs, and at server scope as well when
-// serverScoped. A denial is manageChannelsDenial on tx at the denied
-// channel's scope.
+// serverScoped. A denial is answered by manageChannelsRefusal on tx.
 func (h *Handler) authorizeManageChannelsTx(ctx context.Context, tx *sql.Tx, serverID, userID string, serverScoped bool, channelIDs []string) error {
 	serverPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
 	if err != nil {
@@ -1768,7 +1767,7 @@ func (h *Handler) authorizeManageChannelsTx(ctx context.Context, tx *sql.Tx, ser
 			return fmt.Errorf("resolve channel-scope manage channels: %w", err)
 		}
 		if !holdsManageChannels(serverPerms, channelPerms, serverScoped) {
-			return manageChannelsDenial(ctx, tx, serverID, channelID, userID)
+			return h.manageChannelsRefusal(ctx, tx, serverID, userID, channelID, serverPerms, serverScoped)
 		}
 	}
 	return nil
@@ -1777,7 +1776,8 @@ func (h *Handler) authorizeManageChannelsTx(ctx context.Context, tx *sql.Tx, ser
 // refuseManageChannelsOnPool is authorizeManageChannelsTx's predicate on the
 // cached permissions, before any transaction. It only refuses: a read it
 // cannot make returns nil and leaves the verdict to the transaction. A
-// refusal is manageChannelsDenial on the pool, where it was decided.
+// refusal is answered by manageChannelsRefusal on the pool, where it was
+// decided.
 func (h *Handler) refuseManageChannelsOnPool(ctx context.Context, serverID, userID string, serverScoped bool, channelIDs []string) error {
 	serverPerms, ok := h.cachedPermissions(ctx, serverID, userID, "")
 	if !ok {
@@ -1789,7 +1789,7 @@ func (h *Handler) refuseManageChannelsOnPool(ctx context.Context, serverID, user
 			return nil
 		}
 		if !holdsManageChannels(serverPerms, channelPerms, serverScoped) {
-			return manageChannelsDenial(ctx, h.db, serverID, channelID, userID)
+			return h.manageChannelsRefusal(ctx, h.db, serverID, userID, channelID, serverPerms, serverScoped)
 		}
 	}
 	return nil
@@ -1826,6 +1826,83 @@ func holdsManageChannels(serverPerms, channelPerms rbac.Permission, serverScoped
 		return false
 	}
 	return channelPerms&rbac.PermManageChannels != 0
+}
+
+// permissionQuerier is the pool or the caller's transaction, whichever a
+// Manage Channels denial was decided on. *sql.DB and *sql.Tx both satisfy it.
+type permissionQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// manageChannelsRefusal answers a denial holdsManageChannels made, on q, the
+// querier it was decided on. It names enrollment only when an inline factor
+// would lift every half that failed. A group move refused at server scope is
+// judged at server scope first: a member whose bit 3 exists only on the
+// channel cannot gain it there by enrolling, so they get the generic 403.
+// The channel half is then channelManageChannelsDenial's.
+func (h *Handler) manageChannelsRefusal(
+	ctx context.Context, q permissionQuerier, serverID, userID, channelID string,
+	serverPerms rbac.Permission, serverScoped bool,
+) error {
+	if serverScoped && serverPerms&rbac.PermManageChannels == 0 {
+		if err := manageChannelsDenial(ctx, q, serverID, "", userID); !isEnrollmentRefusal(err) {
+			return err
+		}
+	}
+	return h.channelManageChannelsDenial(ctx, q, serverID, channelID, userID)
+}
+
+// isEnrollmentRefusal reports whether err is manageChannelsDenial's
+// enrollment refusal, the 403 *stepup.Error. EnrollmentDenial's only other
+// *stepup.Error is the 500 for a failed read.
+func isEnrollmentRefusal(err error) bool {
+	var stepErr *stepup.Error
+	return errors.As(err, &stepErr) && stepErr.Status == http.StatusForbidden
+}
+
+// channelManageChannelsDenial is manageChannelsDenial at channelID's scope,
+// limited to a denial that an inline factor would lift under
+// holdsManageChannels' own rule. EnrollmentDenial reads raw bit 62 as every
+// permission, so a legacy channel-override allow of bit 62 would otherwise
+// earn the enrollment refusal, and the member would still get 403 after
+// enrolling. A read failure is the 500 *stepup.Error, as EnrollmentDenial's.
+func (h *Handler) channelManageChannelsDenial(ctx context.Context, q permissionQuerier, serverID, channelID, userID string) error {
+	lifts, err := h.enrollmentCouldGrantManageChannels(ctx, q, serverID, channelID, userID)
+	if err != nil {
+		return stepup.VerificationFailed(fmt.Errorf("resolve manage channels enrollment: %w", err))
+	}
+	if !lifts {
+		return errManageChannelsDenied
+	}
+	return manageChannelsDenial(ctx, q, serverID, channelID, userID)
+}
+
+// enrollmentCouldGrantManageChannels reports whether the actor would hold
+// bit 3 on channelID under holdsManageChannels once the MFA mask is lifted:
+// as the owner (whose raw value carries bit 3), through a role base that
+// holds bit 62 (the Administrator bypass), or through a raw channel value
+// that holds bit 3 without counting bit 62. A nil candidate proposes nothing,
+// so raw is the stored state before the mask. It runs only on a denial.
+func (h *Handler) enrollmentCouldGrantManageChannels(ctx context.Context, q permissionQuerier, serverID, channelID, userID string) (bool, error) {
+	raw, _, _, err := h.resolver.ChannelPermissionsWithCandidate(ctx, q, serverID, userID, channelID, nil)
+	if errors.Is(err, rbac.ErrNotMember) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if (raw&^rbac.PermAdministrator)&rbac.PermManageChannels != 0 {
+		return true, nil
+	}
+	if raw&rbac.PermAdministrator == 0 {
+		return false, nil
+	}
+	base, err := rbac.RawRolePermissions(ctx, q, serverID, userID)
+	if err != nil {
+		return false, err
+	}
+	return base&rbac.PermAdministrator != 0, nil
 }
 
 func updateSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, syncMove bool, channel *models.Channel) error {
@@ -2097,7 +2174,7 @@ func (h *Handler) deleteChannelScopeOnPool(ctx context.Context, channelID string
 	var linked []string
 	rows, err := h.db.QueryContext(ctx, linkedTextChannelsQuery, channelID)
 	if err == nil {
-		linked, err = scanKeyDistributionUserIDs(rows, "linked text channels")
+		linked, err = scanChannelIDs(rows, "linked text channels")
 	}
 	if err != nil {
 		h.log.Warn("Failed to read linked text channels", "error", err)
@@ -2113,7 +2190,13 @@ func lockLinkedTextChannelsTx(ctx context.Context, tx *sql.Tx, channelID string)
 	if err != nil {
 		return nil, fmt.Errorf("lock linked text channels: %w", err)
 	}
-	return scanKeyDistributionUserIDs(rows, "linked text channels")
+	return scanChannelIDs(rows, "linked text channels")
+}
+
+// scanChannelIDs reads a one-column channel id result and closes rows. It
+// reuses the key-distribution scan, which reads any one-column id result.
+func scanChannelIDs(rows *sql.Rows, what string) ([]string, error) {
+	return scanKeyDistributionUserIDs(rows, what)
 }
 
 // GetUnreadCounts returns per-channel unread message counts for the channels the
