@@ -14,19 +14,22 @@ import (
 // permissions from its voice channel through LinkedChatPermissions.
 
 // LinkedChatPermissions maps a voice channel's effective permissions onto its
-// linked chat. It drops the voice-only bits and the voice channel's own bit 10,
-// and grants bit 10 (View Text Channels) exactly when the voice channel grants
-// bit 9 (View Voice Channels). Has keeps the Administrator short-circuit, and
-// bit 62 is kept.
+// linked chat. The chat is visible exactly when the voice channel is (#467, L7).
+//
+// When the voice channel grants bit 9 (View Voice Channels), the chat keeps the
+// voice channel's bits less the voice-only bits, and gets bit 10 (View Text
+// Channels) in place of bit 9. Without bit 9, every channel-scoped bit is
+// dropped: a member who cannot see the voice channel can neither see the chat
+// nor read its history. Server-scope bits are kept either way. Has keeps the
+// Administrator short-circuit, so bit 62 maps to bits 62 and 10.
 //
 // The caller passes the voice channel's MASKED value, so this runs after
 // MFAMask.Apply, once, at each exit. It never adds a bit other than bit 10.
 func LinkedChatPermissions(parent Permission) Permission {
-	chat := parent &^ (VoiceOnlyChannelPermissions | PermViewTextChannels)
-	if parent.Has(PermViewVoiceChannels) {
-		chat |= PermViewTextChannels
+	if !parent.Has(PermViewVoiceChannels) {
+		return parent &^ ChannelOverridablePermissions
 	}
-	return chat
+	return (parent &^ (VoiceOnlyChannelPermissions | PermViewTextChannels)) | PermViewTextChannels
 }
 
 // channelAuthority names the channel whose overrides and cache entry decide a
