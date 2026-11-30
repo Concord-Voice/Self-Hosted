@@ -2845,8 +2845,14 @@ voice_enforcement_rollout_retire_slot() (
       ;;
     *) echo 'voice-enforcement-rollout: retired-boot observation failed' >&2; return 1 ;;
   esac
-  printf 'publish-stopped\n' >&"$capture_write" || return 1
-  IFS= read -r -t 10 record <&"$capture_read" || return 1
+  # Keep a closed observation pipe from terminating this subshell before it can report the phase.
+  trap '' PIPE
+  if ! { printf 'publish-stopped\n' >&"$capture_write" &&
+    IFS= read -r -t 10 record <&"$capture_read"; } 2>/dev/null; then
+    echo "voice-enforcement-rollout: $slot stopped-media observation owner did not confirm receipt publication" >&2
+    return 1
+  fi
+  trap - PIPE
   [[ ${#record} -le 4096 ]] || return 1
   printf 'release\n' >&"$capture_write" || return 1
   exec {capture_write}>&-

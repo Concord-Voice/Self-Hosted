@@ -584,7 +584,7 @@ TLS_FIXTURE
 # one ordering invariant callers depend on: a media slot may be mutated only
 # after its running boot was retired and its stopped association published.
 cat >"$BEHAVIOR_ROOT/infrastructure/deploy/voice-boot-containment.py" <<'VOICE_FIXTURE'
-import json, os, sys
+import json, os, sys, time
 state = os.environ["SELFHOST_VOICE_STATE"]
 op, args = sys.argv[1], sys.argv[2:]
 with open(os.environ["SELFHOST_DOCKER_LOG"], "a") as log:
@@ -619,6 +619,13 @@ elif op == "association-consume":
     os.unlink(record)
 elif op == "hold-container":
     print(BOOT, flush=True)
+    if os.environ.get("STUB_STOP_OWNER_LOST") == "1":
+        deadline = time.monotonic() + 10
+        while not os.path.exists(os.path.join(state, "media-stopped")):
+            if time.monotonic() >= deadline:
+                sys.exit(2)
+            time.sleep(0.01)
+        sys.exit(1)
     for line in sys.stdin:
         if line == "verify-stopped\n":
             print("\n".join(["--node-boot-id", BOOT] + ["fixture"] * 10), flush=True)
@@ -1645,6 +1652,23 @@ else
   fail "stop → up refused a previously activated deployment (rc=$selfhost_rc): $selfhost_output"
 fi
 unset STUB_TRACK_SELFHOST_STOP STUB_RENDER_EXTRA
+
+# Lose the owner after the targeted stop but before it can publish an association.
+write_selfhost_contract false
+reset_selfhost_behavior false 1 '' ''
+export STUB_TRACK_SELFHOST_STOP=1 STUB_STOP_OWNER_LOST=1
+: >"$SELFHOST_VOICE_STATE/media-created"
+run_selfhost stop
+if [[ $selfhost_rc -ne 0 && ! -e "$SELFHOST_VOICE_STATE/association.media-plane.json" ]] \
+  && grep -qxF 'voice-enforcement-rollout: media-plane stopped-media observation owner did not confirm receipt publication' <<<"$selfhost_output" \
+  && ! grep -qiE 'bad file descriptor|broken pipe' <<<"$selfhost_output" \
+  && grep -qE 'compose .* stop --timeout 45 media-plane$' "$SELFHOST_DOCKER_LOG" \
+  && ! grep -qE 'compose .* (stop$|down( |$))' "$SELFHOST_DOCKER_LOG"; then
+  pass "stop diagnoses the lost receipt acknowledgement and refuses the rest of the stack stop"
+else
+  fail "stop lost its receipt owner without the publication diagnostic (rc=$selfhost_rc): $selfhost_output"
+fi
+unset STUB_TRACK_SELFHOST_STOP STUB_STOP_OWNER_LOST
 
 # down → up restarts a previously activated stack via the receipt.
 write_selfhost_contract true
