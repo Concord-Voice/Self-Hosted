@@ -44,6 +44,7 @@ def _controller_phase_context(output: str) -> str:
         "voice-enforcement-rollout: starting the new media-plane": "startup_mp_ready",
         "voice-enforcement-rollout: waiting for media-plane liveness": "startup_mp_liveness",
         "voice-enforcement-rollout: waiting for media-plane protocol 3 readiness": "startup_mp_protocol",
+        "voice-enforcement-rollout: waiting for media-plane protocol 4 transport capability": "startup_mp_protocol",
         "voice-enforcement-rollout: activating durable enforcement": "startup_enforcement",
         "voice-enforcement-rollout: completed": "startup_postcheck",
     }

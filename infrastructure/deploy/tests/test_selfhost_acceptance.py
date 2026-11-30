@@ -1569,6 +1569,9 @@ verb_logs "$@"
         cases.append((markers[2][0] + "\n" + "\n".join(decoys), "startup_cp_ready", 37))
         media_liveness = markers[5][0]
         media_protocol = markers[6][0]
+        media_protocol_v4 = "voice-enforcement-rollout: waiting for media-plane protocol 4 transport capability"
+        cases += [(media_liveness + "\n" + media_protocol_v4, "startup_mp_protocol", 37),
+                  (media_protocol_v4 + " altered", "selected_stack", 37)]
         # Exact observations distinguish Compose liveness from the controller's
         # subsequent protocol gate, while legacy output keeps its old context.
         media_decoys = ["prefix " + media_liveness, media_liveness + " altered",
