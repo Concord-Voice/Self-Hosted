@@ -326,6 +326,11 @@ _SELECTED = frozenset({
     "control-plane", "media-plane",
 })
 _PUBLIC_SELECTED = _SELECTED - {"ops-agent"}
+_STARTUP_DEPENDENCIES = frozenset({"postgres", "redis", "nats"})
+_ATTESTED_DEPENDENCY_DIAGNOSTICS = {
+    "startup_dependencies_absent", "startup_dependencies_partial",
+    "startup_dependencies_multiple_not_ready", "startup_dependencies_diag_unavailable",
+} | {f"startup_dependencies_{service}_not_ready" for service in _STARTUP_DEPENDENCIES}
 _NO_PORTS = frozenset({"postgres", "redis", "nats", "minio", "ops-agent"})
 _HEALTHY = frozenset({"postgres", "redis", "nats", "coturn", "control-plane", "media-plane"})
 _LIVE_STATE_ASSERTIONS = {
@@ -640,7 +645,7 @@ _ASSERTIONS = set(_LIVE_STATE_ASSERTIONS.values()) | {"host_floors", "host_capac
                "startup_mp_diag_limit", "startup_mp_diag_invalid",
                "startup_mp_diag_identity", "startup_mp_diag_unavailable",
                "startup_enforcement", "startup_remainder",
-               "startup_postcheck", "startup_timeout"} | _ATTESTED_INSTALLER_DIAGNOSTICS
+               "startup_postcheck", "startup_timeout"} | _ATTESTED_INSTALLER_DIAGNOSTICS | _ATTESTED_DEPENDENCY_DIAGNOSTICS
 _STATUSES = {"PASS", "FAIL", "BLOCKED", "UNVERIFIED"}
 _CODES = {"OK", "HOST_FLOOR_INVALID", "HOST_CAPACITY_INVALID", "TOOL_VERSION_INVALID", "RENDER_INVALID",
           "RENDERED_MODEL_INVALID", "RENDERED_IDENTITY_INVALID",
@@ -929,6 +934,10 @@ def _validate_evidence(record: dict) -> dict:
                 and (schema != _ATTESTED_EVIDENCE_SCHEMA or check["stage"] != "render"
                      or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
             _fail("EVIDENCE_INVALID")
+        if (check["assertion"] in _ATTESTED_DEPENDENCY_DIAGNOSTICS
+                and (schema != _ATTESTED_EVIDENCE_SCHEMA or check["stage"] != "observe"
+                     or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
+            _fail("EVIDENCE_INVALID")
         normalized_checks.append({k: check[k] for k in ("stage", "assertion", "status", "code")})
     return {"schema": schema, **{key: record[key] for key in identity_keys},
             "runner_os": record["runner_os"], "tool_versions": dict(versions),
@@ -1087,6 +1096,12 @@ _INSPECT_TEMPLATE = (
     '"Health":{{with (index .State "Health")}}{"Status":{{json .Status}}}{{else}}null{{end}}},'
     '"Mounts":{{json .Mounts}},'
     '"NetworkSettings":{"Ports":{{json .NetworkSettings.Ports}}}}'
+)
+_DEPENDENCY_SNAPSHOT_TEMPLATE = (
+    '{"id":{{json .ID}},"name":{{json .Names}},'
+    '"project":{{json (.Label "com.docker.compose.project")}},'
+    '"service":{{json (.Label "com.docker.compose.service")}},'
+    '"state":{{json .State}},"health":{{json .HealthStatus}}}'
 )
 
 
@@ -1729,9 +1744,66 @@ class AcceptanceRunner:
                     self.assertion = context
                 if self.assertion == "startup_mp_liveness":
                     self.assertion = self._media_start_failure_context()
+                elif (context == "startup_dependencies" and result.returncode > 0
+                      and self.stage == "observe" and self.bundle_identity is not None
+                      and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA):
+                    observation = self._dependency_start_failure_observation()
+                    if observation is not None:
+                        self._record(self.stage, observation, "FAIL", "COMMAND_FAILED")
                 raise AcceptanceError("COMMAND_FAILED", result.returncode)
             return result
         return self._run(command, timeout=timeout)
+
+    def _dependency_start_failure_observation(self) -> str | None:
+        """Collect one private project snapshot after a failed dependency start."""
+        unavailable = "startup_dependencies_diag_unavailable"
+        try:
+            project = self._project_name()
+            result = self._execute(
+                ["docker", "ps", "-a", "--no-trunc", "--filter",
+                 f"label=com.docker.compose.project={project}", "--format", _DEPENDENCY_SNAPSHOT_TEMPLATE],
+                timeout=8)
+            if (result.returncode != 0 or result.stderr
+                    or len(result.stdout) > 8192 or len(result.stdout.encode("utf-8")) > 8192):
+                return unavailable
+            lines = result.stdout.removesuffix("\n").split("\n") if result.stdout else []
+            if len(lines) > len(_PUBLIC_SELECTED):
+                return unavailable
+            rows = [_unique_json(line.encode("utf-8")) for line in lines]
+        except (AcceptanceError, ValueError, RecursionError):
+            return unavailable
+
+        ids, services = set(), set()
+        dependencies = {}
+        keys = {"id", "name", "project", "service", "state", "health"}
+        for row in rows:
+            if (not isinstance(row, dict) or row.keys() != keys
+                    or not all(isinstance(value, str) for value in row.values())):
+                return unavailable
+            ident, service = row["id"], row["service"]
+            state, health = row["state"], row["health"]
+            if (not re.fullmatch(r"[0-9a-f]{64}", ident) or ident in ids
+                    or row["project"] != project or service not in _PUBLIC_SELECTED or service in services
+                    or row["name"] != f"concordvoice-{service}" or state not in _CONTAINER_STATES
+                    or health not in {"", "none", "starting", "healthy", "unhealthy"}):
+                return unavailable
+            ids.add(ident)
+            services.add(service)
+            if service in _STARTUP_DEPENDENCIES:
+                if state == "running" and health in {"", "none"}:
+                    return unavailable
+                dependencies[service] = state == "running" and health == "healthy"
+
+        not_ready = [service for service, ready in dependencies.items() if not ready]
+        if len(not_ready) > 1:
+            return "startup_dependencies_multiple_not_ready"
+        if not_ready:
+            return f"startup_dependencies_{not_ready[0]}_not_ready"
+        if not dependencies:
+            return "startup_dependencies_absent"
+        if dependencies.keys() != _STARTUP_DEPENDENCIES:
+            return "startup_dependencies_partial"
+        return None
 
     def _media_start_failure_context(self) -> str:
         """Best-effort owned metadata; diagnostics never replace startup failure."""

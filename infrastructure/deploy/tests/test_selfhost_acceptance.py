@@ -157,6 +157,7 @@ class _OwnedExecutor:
         self.startup_stdout = ""
         self.startup_returncode = 37
         self.startup_phase = None
+        self.dependency_snapshot_result = None
         self.startup_inspect_result = self._result(1, "", "owned diagnostic unavailable")
         self.startup_logs_result = self._result()
         # Installer output is an explicitly untracked fixture even when a new
@@ -424,6 +425,19 @@ class _OwnedExecutor:
             if self.rendered_variant == "service-invalid":
                 model["services"]["postgres"] = None
             return finish(self._result(stdout=json.dumps(model)))
+        if argv[:2] == ["docker", "ps"] and "{{json .HealthStatus}}" in argv[-1]:
+            template = ('{"id":{{json .ID}},"name":{{json .Names}},'
+                        '"project":{{json (.Label "com.docker.compose.project")}},'
+                        '"service":{{json (.Label "com.docker.compose.service")}},'
+                        '"state":{{json .State}},"health":{{json .HealthStatus}}}')
+            expected = ["docker", "ps", "-a", "--no-trunc", "--filter",
+                        f"label=com.docker.compose.project={self.identity_project}", "--format", template]
+            if argv != expected or not 0 < timeout <= 8 or self.dependency_snapshot_result is None:
+                raise AssertionError("unexpected dependency snapshot command")
+            self.events.append(("startup-diagnostic", "dependencies", timeout))
+            if isinstance(self.dependency_snapshot_result, Exception):
+                raise self.dependency_snapshot_result
+            return finish(self.dependency_snapshot_result)
         if argv[:2] == ["docker", "logs"]:
             if argv != ["docker", "logs", "--tail=20", "concordvoice-media-plane"] or timeout != 8:
                 raise AssertionError("startup logs must be a bounded read of the selected media container")
@@ -3717,6 +3731,128 @@ class PublicBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.TestC
 
 class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.TestCase):
     attested = True
+    DEPENDENCY_MARKER = "rebuild: starting the voice services' dependencies: postgres redis nats"
+
+    def assert_dependency_snapshot(self, snapshot, expected, *, returncode=37):
+        AcceptanceRunnerTests.reset_install_state(self)
+        (self.workspace / "infrastructure/deploy/nginx/concordvoice.rendered.conf").unlink(missing_ok=True)
+        self.executor = _OwnedExecutor(self.workspace)
+        self.executor.public_bundle = self.executor.attested = True
+        self.executor.nginx_test = ["nginx", "-t"]
+        self.executor.fail_startup = True
+        self.executor.startup_stdout = self.DEPENDENCY_MARKER + "\nPRIVATE_DEPENDENCY_OUTPUT"
+        self.executor.startup_returncode = returncode
+        self.executor.dependency_snapshot_result = snapshot
+
+        errors = []
+        run = acceptance.AcceptanceRunner.run
+
+        def observe_failure(runner):
+            try:
+                return run(runner)
+            except acceptance.AcceptanceError as error:
+                errors.append((error.code, error.returncode))
+                raise
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(acceptance.AcceptanceRunner, "run", observe_failure), \
+             mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            self.assertEqual(self.invoke_bundle(), 1)
+        self.assertEqual(errors, [("COMMAND_FAILED", returncode)])
+        primary = "startup_dependencies" if returncode != 124 else "startup_timeout"
+        failed = [expected, primary] if expected is not None else [primary]
+        record = self.record()
+        checks = [{"stage": "observe", "assertion": assertion,
+                   "status": "FAIL", "code": "COMMAND_FAILED"} for assertion in failed]
+        self.assertEqual([row for row in record["checks"] if row["status"] == "FAIL"], checks)
+        self.assertEqual(record["checks"][-len(checks):], checks)
+        self.assertEqual([event for event in self.executor.events if event[0] == "startup-diagnostic"],
+                         [("startup-diagnostic", "dependencies", 8)] if snapshot is not None else [])
+        serialized = json.dumps(record) + stdout.getvalue() + stderr.getvalue()
+        for value in (self.executor.failure_sentinel, "PRIVATE_DEPENDENCY_OUTPUT",
+                      self.executor.identity_project, "concordvoice-postgres", "1" * 64, "192.0.2.76"):
+            self.assertNotIn(value, serialized)
+        return record
+
+    @staticmethod
+    def dependency_row(service, index, *, state="running", health="healthy"):
+        return {"id": str(index) * 64, "name": f"concordvoice-{service}", "project": PROJECT,
+                "service": service, "state": state, "health": health}
+
+    def test_attested_dependency_failure_retains_one_fixed_owned_snapshot(self):
+        self.make_bundle()
+        postgres = self.dependency_row("postgres", 1)
+        redis = self.dependency_row("redis", 2)
+        nats = self.dependency_row("nats", 3)
+        minio = self.dependency_row("minio", 4, health="none")
+        cases = (
+            ([], "startup_dependencies_absent"),
+            ([minio], "startup_dependencies_absent"),
+            ([postgres, minio], "startup_dependencies_partial"),
+            ([redis, nats, postgres, minio], None),
+            ([postgres | {"health": "unhealthy"}, redis, nats], "startup_dependencies_postgres_not_ready"),
+            ([postgres, redis | {"state": "exited", "health": ""}], "startup_dependencies_redis_not_ready"),
+            ([postgres, redis, nats | {"health": "starting"}], "startup_dependencies_nats_not_ready"),
+            ([postgres | {"state": "created", "health": ""}, redis | {"health": "starting"}],
+             "startup_dependencies_multiple_not_ready"),
+        )
+        for rows, expected in cases:
+            with self.subTest(expected=expected, rows=len(rows)):
+                self.assert_dependency_snapshot(
+                    acceptance.CommandResult(0, "".join(json.dumps(row) + "\n" for row in rows), ""), expected)
+
+    def test_attested_dependency_snapshot_rejects_unavailable_or_unowned_evidence(self):
+        self.make_bundle()
+        postgres = self.dependency_row("postgres", 1)
+        row = json.dumps(postgres)
+        malformed = {
+            "malformed line": row + "\nPRIVATE_DEPENDENCY_OUTPUT",
+            "unexpected field": json.dumps(postgres | {"address": "192.0.2.76"}),
+            "duplicate field": '{"state":"running",' + row[1:],
+            "duplicate service": row + "\n" + json.dumps(postgres | {"id": "2" * 64}),
+            "duplicate ID": row + "\n" + json.dumps(self.dependency_row("redis", 1)),
+            "foreign project": json.dumps(postgres | {"project": "foreign"}),
+            "foreign name": json.dumps(postgres | {"name": "foreign-postgres"}),
+            "foreign service": json.dumps(self.dependency_row("foreign", 1)),
+            "short ID": json.dumps(postgres | {"id": "1" * 12}),
+            "unknown state": json.dumps(postgres | {"state": "unknown"}),
+            "missing running health": json.dumps(postgres | {"health": ""}),
+            "dependency with no healthcheck": json.dumps(postgres | {"health": "none"}),
+            "unknown health": json.dumps(postgres | {"health": "unknown"}),
+            "array": json.dumps([postgres]),
+            "too many rows": "\n".join([row] * 8),
+            "excess bytes": "é" * 4097 + "\n" + row,
+        }
+        cases = {name: acceptance.CommandResult(0, body, "") for name, body in malformed.items()}
+        cases.update({
+            "stderr on success": acceptance.CommandResult(0, row, "PRIVATE_DEPENDENCY_OUTPUT"),
+            "command failure": acceptance.CommandResult(1, row, "PRIVATE_DEPENDENCY_OUTPUT"),
+            "returned timeout": acceptance.CommandResult(124, row, ""),
+            "raised timeout": acceptance.AcceptanceError("COMMAND_FAILED", 124),
+        })
+        for label, snapshot in cases.items():
+            with self.subTest(label=label):
+                self.assert_dependency_snapshot(snapshot, "startup_dependencies_diag_unavailable")
+
+    def test_attested_dependency_startup_timeout_keeps_existing_evidence_without_probe(self):
+        self.make_bundle()
+        self.assert_dependency_snapshot(None, "startup_dependencies", returncode=124)
+
+    def test_dependency_snapshot_is_attested_observe_failure_evidence_only(self):
+        self.make_bundle()
+        record = self.assert_dependency_snapshot(acceptance.CommandResult(0, "", ""),
+                                                 "startup_dependencies_absent")
+        row = record["checks"][-2]
+        for change in ({"stage": "lifecycle"}, {"status": "PASS"}, {"code": "OK"}):
+            with self.subTest(change=change), self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+                acceptance._validate_evidence(record | {"checks": [row | change]})
+        legacy = {
+            "schema": 1, "candidate_sha": "a" * 40, "run_id": "702", "runner_os": "ubuntu-24.04",
+            "tool_versions": record["tool_versions"], "local_only": True, "checks": [row],
+            "public_checks": "UNVERIFIED",
+        }
+        with self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+            acceptance._validate_evidence(legacy)
 
     def assert_installer_diagnostic(self, install, assertion, *, preflight=None):
         AcceptanceRunnerTests.reset_install_state(self)
