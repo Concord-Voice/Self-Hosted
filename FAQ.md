@@ -84,10 +84,9 @@ See [docs/legal/commercial-license.md](./docs/legal/commercial-license.md) for p
 
 **Absolutely!** We welcome contributions. When you contribute code:
 
-- Your contributions are licensed under the same CVSL 1.1 terms
-- On the Change Date, they become AGPL-3.0-or-later (fully open source)
-- You retain copyright to your original work
-- For substantial contributions, we may request a Contributor License Agreement (CLA)
+- You keep ownership of your contribution
+- Before your first pull request is merged, you accept the [Contributor License Agreement](https://concordvoice.com/contributor-agreement) once
+- Contributions ship under the CVSL and become AGPL-3.0-or-later on the Change Date, unless you offer them under an allowed permissive license (MIT, BSD 2-Clause, BSD 3-Clause, ISC or Apache-2.0)
 - See [CONTRIBUTING.md](./.github/CONTRIBUTING.md) for guidelines
 
 **How to contribute:**
