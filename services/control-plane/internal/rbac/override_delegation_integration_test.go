@@ -217,6 +217,8 @@ func TestDelegated_HigherUser_Refused(t *testing.T) {
 	f.requireRefused(t, f.put(t, "user", higher.ID, 0, dgHeld), before, "user with a higher role")
 	f.requireRefused(t, f.put(t, "user", f.owner.ID, 0, dgHeld), before, "the server owner")
 	f.requireRefused(t, f.put(t, "user", peer.ID, 0, dgHeld), before, "user at an equal position")
+	outsider := ts.CreateTestUser(t, "dgn"+uuid.NewString()[:8])
+	f.requireRefused(t, f.put(t, "user", outsider.ID, 0, dgHeld), before, "a user who is not a member of the server")
 }
 
 func TestDelegated_HigherRole_Refused(t *testing.T) {

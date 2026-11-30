@@ -62,6 +62,10 @@ var (
 	// errDelegationR6TargetNotOutranked: the actor does not outrank a user
 	// target.
 	errDelegationR6TargetNotOutranked = fmt.Errorf("%w: R6 the actor does not outrank the target user", errDelegatedOverrideRefused)
+	// errDelegationR6TargetNotMember: a user target is not a member of the
+	// server, so there is no rank to outrank. CheckHierarchyTx would rank them
+	// at position 0, below every positioned actor.
+	errDelegationR6TargetNotMember = fmt.Errorf("%w: R6 the target user is not a member of this server", errDelegatedOverrideRefused)
 	// errDelegationR7RoleNotBelowActor: a role target other than @all is not
 	// strictly below the actor's highest role.
 	errDelegationR7RoleNotBelowActor = fmt.Errorf("%w: R7 the target role is not below the actor's highest role", errDelegatedOverrideRefused)
@@ -299,8 +303,10 @@ func (h *Handler) decideDelegatedOverride(
 // q, from the database and never from the request. A user target compares
 // canonical ids, and outranks only on a nil CheckHierarchyTx: a hierarchy
 // violation leaves actorOutranks false, and any other error is a
-// delegationCheckFailure. An unknown target type reads nothing, and the
-// decision refuses it.
+// delegationCheckFailure. A user target who is not a member of the server is
+// refused before the hierarchy is read, because CheckHierarchyTx ranks a
+// non-member at position 0 and a positioned actor would outrank them. An
+// unknown target type reads nothing, and the decision refuses it.
 func (h *Handler) delegatedOverrideTarget(
 	ctx context.Context, q rowQuerier, roleTargetQuery string, w delegatedOverrideWrite,
 ) (overrideTarget, error) {
@@ -318,6 +324,16 @@ func (h *Handler) delegatedOverrideTarget(
 		target.isActor = subjectID == actorID
 		if target.isActor {
 			return target, nil // R6 refuses; the hierarchy is not read.
+		}
+		var member bool
+		if err := q.QueryRowContext(ctx,
+			`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
+			w.serverID, subjectID,
+		).Scan(&member); err != nil {
+			return target, delegationCheckFailure{cause: err}
+		}
+		if !member {
+			return target, errDelegationR6TargetNotMember
 		}
 		hierarchyErr := h.resolver.CheckHierarchyTx(ctx, q, w.serverID, actorID, subjectID)
 		if hierarchyErr != nil && !errors.Is(hierarchyErr, ErrHierarchyViolation) {

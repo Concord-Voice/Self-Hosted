@@ -455,3 +455,50 @@ func TestChannelExpiration_ChannelScopeBit3IsBitwise(t *testing.T) {
 		assertChanGateNothingWritten(t, ts.DB, f.chanGateFixture)
 	})
 }
+
+// scopeServerChannelState is every channel and category of the server, with
+// the columns the server-scope routes write.
+func scopeServerChannelState(t *testing.T, ts *testhelpers.TestServer, serverID string) string {
+	t.Helper()
+	var state string
+	require.NoError(t, ts.DB.QueryRow(`
+		SELECT COALESCE((SELECT string_agg(id::text || ':' || name || ':' || position::text || ':' || COALESCE(group_id::text, ''), ',' ORDER BY id)
+			FROM channels WHERE server_id = $1), '')
+		|| '|' ||
+		COALESCE((SELECT string_agg(id::text || ':' || name || ':' || position::text, ',' ORDER BY id)
+			FROM channel_groups WHERE server_id = $1), '')`, serverID).Scan(&state))
+	return state
+}
+
+// The server-scope channel routes keep server-scope Manage Channels (#452
+// §11): an actor whose only grant is a channel bit-3 allow is refused on
+// create channel, reorder and every category route with that route's
+// existing 403 body, and no channel or category changes.
+func TestServerScopeChannelRoutes_ChannelBit3AllowRefused(t *testing.T) {
+	ts := setupTS(t)
+	f := newScopeFixture(t, ts)
+	groupPath := pathServersPrefix + f.serverID + "/channel-groups"
+	routes := []struct {
+		name, method, path string
+		body               any
+	}{
+		{"create channel", http.MethodPost, pathChannels, map[string]any{
+			"server_id": f.serverID, "name": "scope-new", "type": "text",
+			"wrapped_keys": map[string]string{f.allowOnly.ID: testhelpers.ValidCiphertext()},
+		}},
+		{"reorder channels", http.MethodPut, reorderPath(f.serverID), map[string]any{
+			"channels": []map[string]any{{"channel_id": f.channelID, "position": 99}},
+		}},
+		{"create category", http.MethodPost, groupPath, map[string]any{"name": "scope-new-category"}},
+		{"update category", http.MethodPatch, groupPath + "/" + f.groupA, map[string]any{"name": "scope-renamed"}},
+		{"delete category", http.MethodDelete, groupPath + "/" + f.groupA, nil},
+	}
+	before := scopeServerChannelState(t, ts, f.serverID)
+	for _, route := range routes {
+		t.Run(route.name, func(t *testing.T) {
+			code, body := scopeSend(ts, route.method, route.path, route.body, f.allowOnly)
+			scopeAssertForbidden(t, code, body, route.name)
+			assert.Equal(t, before, scopeServerChannelState(t, ts, f.serverID), "%s: nothing changes", route.name)
+		})
+	}
+}
