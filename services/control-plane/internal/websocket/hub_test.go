@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2294,6 +2295,36 @@ func TestRespondPersistMessageError(t *testing.T) {
 	t.Run("empty result continues", func(t *testing.T) {
 		assert.False(t, newMinimalHub().respondPersistMessageError(IncomingMessage{}, uuid.Nil, "", nil))
 	})
+}
+
+func TestCapacityErrorData(t *testing.T) {
+	scopeID := uuid.New()
+
+	for _, test := range []struct {
+		name     string
+		nonce    string
+		scopeKey string
+		valid    bool
+	}{
+		{name: "channel valid nonce", nonce: "channel-nonce", scopeKey: keyChannelID, valid: true},
+		{name: "conversation valid nonce", nonce: "conversation-nonce", scopeKey: keyConversationID, valid: true},
+		{name: "missing nonce", scopeKey: keyChannelID},
+		{name: "oversized nonce", nonce: strings.Repeat("n", 129), scopeKey: keyConversationID},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := capacityErrorData(test.nonce, test.scopeKey, scopeID)
+
+			assert.Equal(t, reservationquota.Message, data[keyMessage])
+			if test.valid {
+				assert.Equal(t, test.nonce, data[keyNonce])
+				assert.Equal(t, scopeID.String(), data[test.scopeKey])
+				return
+			}
+			assert.NotContains(t, data, keyNonce)
+			assert.NotContains(t, data, keyChannelID)
+			assert.NotContains(t, data, keyConversationID)
+		})
+	}
 }
 
 // --- sendErrorWithData tests ---
