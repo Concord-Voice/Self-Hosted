@@ -368,14 +368,15 @@ func delegatedEntryDenial(ctx context.Context, q rowQuerier, serverID, channelID
 // preCheckDelegatedChannel is the delegated path's pooled entry (§7.2 upsert
 // order, pool steps 4 and 5), for an actor the cached check found without
 // server-scope bit 3. It reads the cached channel permissions: without bit 30
-// it refuses, with RS5 when it applies; on a synced channel it returns the
-// 409. Otherwise it returns the cached masked value, which R4 reads.
+// (lacksBit30) it refuses, with RS5 when it applies; on a synced channel it
+// returns the 409. Otherwise it returns the cached masked value, which R4
+// reads. It runs no strip: the pool only refuses.
 func (h *Handler) preCheckDelegatedChannel(ctx context.Context, serverID, actorID, channelID string) (Permission, error) {
 	actorMasked, err := h.resolver.GetEffectivePermissions(ctx, serverID, actorID, channelID)
 	if err != nil {
 		return 0, delegationCheckFailure{cause: err}
 	}
-	if !actorMasked.Has(PermManageChannelPermissions) {
+	if lacksBit30(actorMasked) {
 		if e := delegatedEntryDenial(ctx, h.db, serverID, channelID, actorID); e != nil {
 			return 0, e
 		}
@@ -419,33 +420,64 @@ func respondChannelOverrideSynced(c *gin.Context) {
 	c.JSON(http.StatusConflict, gin.H{"error": errMsgChannelPermissionsSynced, "permissions_synced": true})
 }
 
-// authorizeDelegatedChannelTx is the delegated path's head in the write
-// transaction (§7.2 transaction steps 3 and 4), after the caller found no
-// server-scope bit 3 on tx. It locks the channel FOR UPDATE, reading its type
-// and sync flag under that lock, then resolves the actor's channel permissions
-// on tx, cache-bypassing. Without bit 30 it refuses, with RS5 on tx when it
-// applies; on a synced channel it returns the 409. It returns the locked type
-// and the masked value R4 reads.
-func (h *Handler) authorizeDelegatedChannelTx(
-	ctx context.Context, tx *sql.Tx, serverID, actorID, channelID string,
-) (string, Permission, error) {
+// holdsChannelManagePermissions reports whether the actor's cached masked
+// channel permissions carry bit 30, tested bitwise (see lacksBit30). A
+// non-member holds nothing, as in HasPermission.
+func (h *Handler) holdsChannelManagePermissions(ctx context.Context, serverID, actorID, channelID string) (bool, error) {
+	perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, actorID, channelID)
+	if errors.Is(err, ErrNotMember) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return !lacksBit30(perms), nil
+}
+
+// lacksBit30 is every delegated entry check for bit 30, on the pool and in
+// the transaction. It is bitwise on purpose: Permission.Has reads bit 62 as
+// every permission, so a legacy channel-override allow of bit 62, which folds
+// into the channel value as a plain bit, would admit an actor who holds no
+// bit 30.
+func lacksBit30(actorMasked Permission) bool {
+	return actorMasked&PermManageChannelPermissions == 0
+}
+
+// lockDelegatedChannelTx is the delegated path's channel lock in the write
+// transaction (§7.2 transaction step 3), after the caller found no
+// server-scope bit 3 on tx: the channel row FOR UPDATE, with its type and
+// sync flag read under that lock.
+func lockDelegatedChannelTx(ctx context.Context, tx *sql.Tx, channelID, serverID string) (string, bool, error) {
 	var channelType string
 	var synced bool
 	if err := tx.QueryRowContext(ctx, delegatedChannelLockQuery, channelID, serverID).Scan(&channelType, &synced); err != nil {
-		return "", 0, fmt.Errorf("lock channel override authority: %w", err)
+		return "", false, fmt.Errorf("lock channel override authority: %w", err)
 	}
+	return channelType, synced, nil
+}
+
+// authorizeDelegatedEntryTx is the delegated path's entry in the write
+// transaction (§7.2 transaction steps 3 and 4). It resolves the actor's
+// channel permissions on tx, cache-bypassing. Where the inline bit-62 strip
+// runs, the caller runs it first, so this resolve, the bit-30 entry and R4 all
+// read the state the write applies to. Without bit 30 (lacksBit30) it refuses,
+// with RS5 on tx when it applies; on a synced channel it returns the 409. It
+// returns the masked value R4 reads as actorMasked.
+func (h *Handler) authorizeDelegatedEntryTx(
+	ctx context.Context, tx *sql.Tx, serverID, actorID, channelID string, synced bool,
+) (Permission, error) {
 	actorMasked, err := h.resolver.ResolveChannelPermissionsTx(ctx, tx, serverID, actorID, channelID)
 	if err != nil {
-		return "", 0, delegationCheckFailure{cause: err}
+		return 0, delegationCheckFailure{cause: err}
 	}
-	if !actorMasked.Has(PermManageChannelPermissions) {
+	if lacksBit30(actorMasked) {
 		if e := delegatedEntryDenial(ctx, tx, serverID, channelID, actorID); e != nil {
-			return "", 0, e
+			return 0, e
 		}
-		return "", 0, errDelegationNoManagePermissions
+		return 0, errDelegationNoManagePermissions
 	}
 	if synced {
-		return "", 0, errChannelOverrideSynced
+		return 0, errChannelOverrideSynced
 	}
-	return channelType, actorMasked, nil
+	return actorMasked, nil
 }

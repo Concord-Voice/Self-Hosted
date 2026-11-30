@@ -2377,7 +2377,7 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 	if permErr == nil && !hasPerm {
 		// #452 §7.2 List: Manage Permissions on this channel also reads its
 		// overrides. Category lists stay server-scoped.
-		hasPerm, permErr = h.resolver.HasPermission(c.Request.Context(), serverID, userID, channelID, PermManageChannelPermissions)
+		hasPerm, permErr = h.holdsChannelManagePermissions(c.Request.Context(), serverID, userID, channelID)
 	}
 	if permErr != nil {
 		h.log.Error(errMsgFailedCheckPermissions, "error", permErr)
@@ -2748,19 +2748,21 @@ func (h *Handler) preCheckDelegatedUpsert(c *gin.Context, req channelOverrideReq
 
 // upsertDelegatedChannelOverrideTx is the delegated upsert's write (#452 §7.2
 // transaction steps 3-7), reached when authorizeChannelOverrideUpsertTx found
-// no server-scope bit 3 on tx. authorizeDelegatedChannelTx locks the channel
-// and decides the bit-30 entry and the synced 409; then the temporary-grant
-// lock. The ordinary path then runs inside FencePostStateLossTx: the legacy
-// bit-62 strip first, so the prior row and the simulation read the state the
-// write applies to and the key revocation for any VIEW the strip removes is
-// recorded (I3); then decideDelegatedUpsertTx; then the write. A superseded
-// temporary grant takes no strip, as on the server-manager path, whose
-// revocation there is the target's own (recordSupersededTemporaryGrantTx). It
-// decides the same way before its write.
+// no server-scope bit 3 on tx. It locks the channel (lockDelegatedChannelTx),
+// then the temporary grant, which picks the branch. The ordinary path runs
+// inside FencePostStateLossTx: the legacy bit-62 strip first, so the entry
+// resolve, the bit-30 check, R4 and the simulation all read the state the
+// write applies to, and the key revocation for any VIEW the strip removes is
+// recorded (I3); then authorizeDelegatedEntryTx; then decideDelegatedUpsertTx;
+// then the write. A superseded temporary grant takes no strip, as on the
+// server-manager path, whose revocation there is the target's own
+// (recordSupersededTemporaryGrantTx); with no strip, its entry resolve already
+// reads the state its write applies to. It decides the same way before its
+// write.
 func (h *Handler) upsertDelegatedChannelOverrideTx(
 	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, query string, state *channelOverrideWriteState, g mfaenforce.Gate,
 ) error {
-	channelType, actorMasked, err := h.authorizeDelegatedChannelTx(ctx, tx, req.serverID, req.userID, req.channelID)
+	channelType, synced, err := lockDelegatedChannelTx(ctx, tx, req.channelID, req.serverID)
 	if err != nil {
 		return err
 	}
@@ -2770,6 +2772,10 @@ func (h *Handler) upsertDelegatedChannelOverrideTx(
 	}
 	state.supersededTemporaryGrant = superseded
 	if superseded {
+		actorMasked, err := h.authorizeDelegatedEntryTx(ctx, tx, req.serverID, req.userID, req.channelID, synced)
+		if err != nil {
+			return err
+		}
 		if err := h.decideDelegatedUpsertTx(ctx, tx, req, channelType, actorMasked, g, state); err != nil {
 			return err
 		}
@@ -2782,24 +2788,29 @@ func (h *Handler) upsertDelegatedChannelOverrideTx(
 	}
 	state.ordinaryRotations, state.ordinaryDeniedByChannel, err = h.FencePostStateLossTx(
 		ctx, tx, req.serverID, req.userID, []string{req.channelID}, func() error {
-			return h.stripDecideWriteDelegatedUpsertTx(ctx, tx, req, query, channelType, actorMasked, g, state)
+			return h.stripDecideWriteDelegatedUpsertTx(ctx, tx, req, query, channelType, synced, g, state)
 		},
 	)
 	return err
 }
 
 // stripDecideWriteDelegatedUpsertTx is the delegated upsert's fenced write on
-// the ordinary path: the inline bit-62 strip (#452 §7.1), the decision, then
-// the upsert, which overwrites the target's row if the strip changed it.
+// the ordinary path: the inline bit-62 strip (#452 §7.1), then the entry on
+// the stripped state, the decision, then the upsert, which overwrites the
+// target's row if the strip changed it.
 func (h *Handler) stripDecideWriteDelegatedUpsertTx(
 	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, query, channelType string,
-	actorMasked Permission, g mfaenforce.Gate, state *channelOverrideWriteState,
+	synced bool, g mfaenforce.Gate, state *channelOverrideWriteState,
 ) error {
 	strips, err := stripChannelAdministratorBitsTx(ctx, tx, []string{req.channelID})
 	if err != nil {
 		return err
 	}
 	state.administratorStrips = strips
+	actorMasked, err := h.authorizeDelegatedEntryTx(ctx, tx, req.serverID, req.userID, req.channelID, synced)
+	if err != nil {
+		return err
+	}
 	if err := h.decideDelegatedUpsertTx(ctx, tx, req, channelType, actorMasked, g, state); err != nil {
 		return err
 	}
@@ -3623,17 +3634,18 @@ func (h *Handler) deleteChannelOverrideTx(
 
 // deleteDelegatedChannelOverrideTx is the delegated delete's write (#452 §7.2
 // Delete), reached when deleteChannelOverrideTx found no server-scope bit 3
-// on tx. authorizeDelegatedChannelTx locks the channel and decides the bit-30
-// entry (403, RS5 on tx) and the synced 409. Then, inside
-// FencePostStateLossTx, the legacy bit-62 strip runs first, so the row the
-// decision reads is the state the delete applies to and the key revocation for
-// any VIEW the strip removes is recorded (I3); then decideDelegatedDeleteTx;
-// then the delete. A refusal returns from the fenced write before the DELETE,
-// and the transaction rolls the strip back with it.
+// on tx. It locks the channel (lockDelegatedChannelTx). Then, inside
+// FencePostStateLossTx, the legacy bit-62 strip runs first, so the entry
+// resolve, the bit-30 check (403, RS5 on tx), R4 and the row the decision
+// reads are all the state the delete applies to, and the key revocation for
+// any VIEW the strip removes is recorded (I3); then authorizeDelegatedEntryTx
+// and the synced 409; then decideDelegatedDeleteTx; then the delete. A refusal
+// returns from the fenced write before the DELETE, and the transaction rolls
+// the strip back with it.
 func (h *Handler) deleteDelegatedChannelOverrideTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID, channelID, overrideID string,
 ) ([]keyrotation.Rotation, map[string][]string, []administratorOverrideStrip, error) {
-	_, actorMasked, err := h.authorizeDelegatedChannelTx(ctx, tx, serverID, userID, channelID)
+	_, synced, err := lockDelegatedChannelTx(ctx, tx, channelID, serverID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -3644,6 +3656,10 @@ func (h *Handler) deleteDelegatedChannelOverrideTx(
 			return err
 		}
 		administratorStrips = strips
+		actorMasked, err := h.authorizeDelegatedEntryTx(ctx, tx, serverID, userID, channelID, synced)
+		if err != nil {
+			return err
+		}
 		if err := h.decideDelegatedDeleteTx(ctx, tx, serverID, userID, channelID, overrideID, actorMasked); err != nil {
 			return err
 		}
