@@ -178,7 +178,7 @@ func sameChannelIDs(left, right []string) bool {
 func (h *Handler) syncedChannelsForCategoryTx(ctx context.Context, tx *sql.Tx, categoryID string) (all []string, voice []string, err error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, type = 'voice' FROM channels
-		WHERE group_id = $1 AND sync_permissions = TRUE
+		WHERE group_id = $1 AND sync_permissions = TRUE AND linked_voice_channel_id IS NULL
 		ORDER BY id
 		LIMIT $2
 		FOR UPDATE`, categoryID, maxChannelAuthorityChannels+1)
@@ -352,6 +352,10 @@ type Handler struct {
 	// channel set in between and force the wrapper's retry (#3454 §14.9).
 	// Production leaves it nil.
 	channelKeyAuthorityPreflight func()
+	// skipLinkedChatPoolStage is a test seam that skips the pool stage of the
+	// linked voice chat refusal (#467), so a test reaches the stage under the
+	// channel row lock. Production leaves it false.
+	skipLinkedChatPoolStage bool
 	// mfaVerifier confirms #3454's dangerous-action gates. Wired via
 	// SetMFAVerifier (mfa_wiring.go); nil fails every gate closed with a 500.
 	mfaVerifier stepup.MFATxCodeVerifier
@@ -2481,6 +2485,7 @@ type channelOverrideRequest struct {
 	channelID       string
 	serverID        string
 	channelType     string // pool read; the write transaction re-reads it under lock
+	linkedChat      bool   // pool read, like channelType
 	request         UpsertOverrideRequest
 	confirm         roleGateConfirm
 }
@@ -2502,6 +2507,12 @@ func (h *Handler) loadAuthorizedChannelOverride(c *gin.Context) (channelOverride
 	if !h.loadChannelOverrideServer(c, &req) || !h.authorizeOverrideUpsert(c, req.serverID, req.userID, req.request) {
 		return channelOverrideRequest{}, false
 	}
+	// A linked chat has no overrides of its own (#467, D8). Refused after the
+	// authorization verdict, before the gate charge and the capture;
+	// upsertChannelOverrideTx refuses it again under the channel lock.
+	if h.refuseLinkedChatOnPool(c, req.linkedChat) {
+		return channelOverrideRequest{}, false
+	}
 	// Stage B on the pool (D-M11): the channel type's set. It runs after the
 	// authorization verdict, so a caller without access cannot tell a 400
 	// from a 403 and learn the channel's type. upsertChannelOverrideTx repeats
@@ -2513,7 +2524,9 @@ func (h *Handler) loadAuthorizedChannelOverride(c *gin.Context) (channelOverride
 }
 
 func (h *Handler) loadChannelOverrideServer(c *gin.Context, req *channelOverrideRequest) bool {
-	err := h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, req.channelID).Scan(&req.serverID, &req.channelType)
+	err := h.db.QueryRowContext(c.Request.Context(),
+		`SELECT server_id, COALESCE(type, ''), linked_voice_channel_id IS NOT NULL FROM channels WHERE id = $1`, req.channelID,
+	).Scan(&req.serverID, &req.channelType, &req.linkedChat)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return false
@@ -2548,6 +2561,8 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 	case errors.Is(err, errForeignRoleTarget):
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgForeignRoleTarget})
+	case errors.Is(err, errLinkedVoiceChat):
+		respondLinkedVoiceChat(c)
 	case errors.As(err, &invalidForType):
 		respondInvalidOverrideBits(c, invalidForType.invalid)
 	case errors.Is(err, ErrChannelAuthorityChannelLimit):
@@ -2629,9 +2644,15 @@ func (h *Handler) upsertChannelOverrideTx(
 	if err != nil {
 		return err
 	}
-	channelType, err := lockChannelOverrideAuthority(ctx, tx, req.channelID, req.serverID)
+	channelType, linkedChat, err := lockChannelOverrideAuthority(ctx, tx, req.channelID, req.serverID)
 	if err != nil {
 		return err
+	}
+	// The linked-chat refusal, authoritative (#467, D8): after the
+	// authorization verdicts, before the gate and any write, against the row
+	// this transaction now holds.
+	if linkedChat {
+		return errLinkedVoiceChat
 	}
 	superseded, err := isSupersededTemporaryChannelGrant(ctx, tx, req.channelID, req.request)
 	if err != nil {
@@ -2699,16 +2720,49 @@ func (h *Handler) upsertChannelOverrideTx(
 	)
 }
 
-// lockChannelOverrideAuthority locks the channel row and returns its type, read
-// under that lock (#452 D-M11). A NULL type reads as "", which maps to C_text.
-func lockChannelOverrideAuthority(ctx context.Context, tx *sql.Tx, channelID, serverID string) (string, error) {
-	var lockedChannelID, channelType string
-	if err := tx.QueryRowContext(ctx,
-		`SELECT id, COALESCE(type, '') FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&lockedChannelID, &channelType); err != nil {
-		return "", fmt.Errorf("lock channel override authority: %w", err)
+// lockChannelOverrideAuthorityQuery locks the channel and, when it is a voice
+// channel, its linked chat, in the one channel lock order (#467, D7, D16):
+// every non-chat row first, then the chats, each group in id order. So the
+// voice row is locked before its chat. A chat target locks only itself: a
+// chat has no chat of its own.
+const lockChannelOverrideAuthorityQuery = `
+	SELECT id = $1, COALESCE(type, ''), linked_voice_channel_id IS NOT NULL
+	FROM channels
+	WHERE (id = $1 OR linked_voice_channel_id = $1) AND server_id = $2
+	ORDER BY (linked_voice_channel_id IS NOT NULL), id
+	FOR UPDATE`
+
+// lockChannelOverrideAuthority locks the channel row, and its linked chat's
+// row when it has one, and returns the channel's type and whether the channel
+// is itself a linked chat, both read under that lock (#452 D-M11, #467 D7). A
+// NULL type reads as "", which maps to C_text. A channel missing from serverID
+// is a wrapped sql.ErrNoRows.
+func lockChannelOverrideAuthority(ctx context.Context, tx *sql.Tx, channelID, serverID string) (channelType string, linkedChat bool, err error) {
+	rows, err := tx.QueryContext(ctx, lockChannelOverrideAuthorityQuery, channelID, serverID)
+	if err != nil {
+		return "", false, fmt.Errorf("lock channel override authority: %w", err)
 	}
-	return channelType, nil
+	defer rows.Close() //nolint:errcheck // Err() is checked below
+	found := false
+	for rows.Next() {
+		var (
+			isTarget, linked bool
+			rowType          string
+		)
+		if err := rows.Scan(&isTarget, &rowType, &linked); err != nil {
+			return "", false, fmt.Errorf("scan channel override authority: %w", err)
+		}
+		if isTarget {
+			found, channelType, linkedChat = true, rowType, linked
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, fmt.Errorf("iterate channel override authority: %w", err)
+	}
+	if !found {
+		return "", false, fmt.Errorf("lock channel override authority: %w", sql.ErrNoRows)
+	}
+	return channelType, linkedChat, nil
 }
 
 func isSupersededTemporaryChannelGrant(ctx context.Context, tx *sql.Tx, channelID string, req UpsertOverrideRequest) (bool, error) {
@@ -2767,7 +2821,8 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 
 	// Verify channel exists and get server ID for permission check
 	var serverID string
-	err := h.db.QueryRow(`SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&serverID)
+	var linkedChat bool
+	err := h.db.QueryRow(`SELECT server_id, linked_voice_channel_id IS NOT NULL FROM channels WHERE id = $1`, channelID).Scan(&serverID, &linkedChat)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return
@@ -2789,6 +2844,12 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
 		return
 	}
+	// A linked chat has no overrides to delete (#467, D8): refused after the
+	// authorization verdict, before the capture; deleteChannelOverrideTx
+	// refuses it again under the channel lock.
+	if h.refuseLinkedChatOnPool(c, linkedChat) {
+		return
+	}
 
 	// Delete override
 	// Channel scope; nil onlyUserID = the full candidate set.
@@ -2807,6 +2868,10 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 	}
 	if errors.Is(err, errManageChannelsDenied) || errors.Is(err, ErrNotMember) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+		return
+	}
+	if errors.Is(err, errLinkedVoiceChat) {
+		respondLinkedVoiceChat(c)
 		return
 	}
 	if errors.Is(err, sql.ErrNoRows) {
@@ -3420,8 +3485,14 @@ func (h *Handler) deleteChannelOverrideTx(
 	if _, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID); err != nil {
 		return nil, nil, nil, err
 	}
-	if _, err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID); err != nil {
+	_, linkedChat, err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID)
+	if err != nil {
 		return nil, nil, nil, err
+	}
+	// The linked-chat refusal, authoritative (#467, D8): after the
+	// authorization verdicts, before any write.
+	if linkedChat {
+		return nil, nil, nil, errLinkedVoiceChat
 	}
 	if err := rejectTemporaryChannelOverrideDelete(ctx, tx, channelID, overrideID); err != nil {
 		return nil, nil, nil, err
@@ -3506,7 +3577,7 @@ func (h *Handler) loadAuthorizedChannelSyncRequest(c *gin.Context) (channelSyncR
 		return channelSyncRequest{}, false
 	}
 	req.syncPermissions = body.SyncPermissions
-	serverID, categoryID, isVoice, err := h.getChannelSyncInfo(req.channelID)
+	serverID, categoryID, isVoice, linkedChat, err := h.getChannelSyncInfo(req.channelID)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return channelSyncRequest{}, false
@@ -3530,6 +3601,13 @@ func (h *Handler) loadAuthorizedChannelSyncRequest(c *gin.Context) (channelSyncR
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
 		return channelSyncRequest{}, false
 	}
+	// A linked chat is never synced to a category (#467, D8): enabling it is
+	// refused after the authorization verdict, before the capture;
+	// enableChannelPermissionSyncTx refuses it again under the channel lock.
+	// Disabling writes no authority and stays allowed.
+	if req.syncPermissions && h.refuseLinkedChatOnPool(c, linkedChat) {
+		return channelSyncRequest{}, false
+	}
 	req.serverID, req.categoryID, req.isVoice = serverID, categoryID, isVoice
 	return req, true
 }
@@ -3551,6 +3629,10 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 	}
 	if errors.Is(err, errManageChannelsDenied) || errors.Is(err, ErrNotMember) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+		return
+	}
+	if errors.Is(err, errLinkedVoiceChat) {
+		respondLinkedVoiceChat(c)
 		return
 	}
 	if req.syncPermissions && errors.Is(err, errTemporaryChannelOverrideManaged) {
@@ -3636,7 +3718,7 @@ func (h *Handler) enableChannelPermissionSync(
 			return plan, rotations, deniedByChannel, err
 		}
 
-		_, _, req.isVoice, err = h.getChannelSyncInfo(req.channelID)
+		_, _, req.isVoice, _, err = h.getChannelSyncInfo(req.channelID)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("re-read channel before sync retry: %w", err)
 		}
@@ -3660,11 +3742,18 @@ func (h *Handler) enableChannelPermissionSyncTx(
 	if err := credepoch.GuardFamilyTx(ctx, tx, req.userID, req.credentialEpoch); err != nil {
 		return nil, nil, err
 	}
-	if err := revalidateChannelPermissionSyncTx(ctx, tx, req.serverID, req.channelID, *req.categoryID, req.isVoice); err != nil {
+	linkedChat, err := revalidateChannelPermissionSyncTx(ctx, tx, req.serverID, req.channelID, *req.categoryID, req.isVoice)
+	if err != nil {
 		return nil, nil, err
 	}
 	if _, err := h.resolveManageChannelsTx(ctx, tx, req.serverID, req.userID); err != nil {
 		return nil, nil, err
+	}
+	// The linked-chat refusal, authoritative (#467, D8): after the
+	// authorization verdict, before any write, against the flag
+	// revalidateChannelPermissionSyncTx read under the channel lock.
+	if linkedChat {
+		return nil, nil, errLinkedVoiceChat
 	}
 	conflict, err := hasTemporaryMoveGrantForChannelsTx(ctx, tx, []string{req.channelID}, "", "")
 	if err != nil {
@@ -3680,24 +3769,28 @@ func (h *Handler) enableChannelPermissionSyncTx(
 	})
 }
 
-func revalidateChannelPermissionSyncTx(ctx context.Context, tx *sql.Tx, serverID, channelID, categoryID string, preflightVoice bool) error {
+// revalidateChannelPermissionSyncTx locks the category and the channel, checks
+// that neither the channel's category nor its type moved since the preflight,
+// and returns whether the channel is a linked chat, read under the channel
+// lock (#467). The caller refuses a linked chat after its authorization.
+func revalidateChannelPermissionSyncTx(ctx context.Context, tx *sql.Tx, serverID, channelID, categoryID string, preflightVoice bool) (linkedChat bool, err error) {
 	var lockedCategory string
 	if err := tx.QueryRowContext(ctx,
 		`SELECT id FROM channel_groups WHERE id = $1 AND server_id = $2 FOR KEY SHARE`, categoryID, serverID,
 	).Scan(&lockedCategory); err != nil {
-		return fmt.Errorf("lock sync category authority source: %w", err)
+		return false, fmt.Errorf("lock sync category authority source: %w", err)
 	}
 	var lockedCategoryID *string
 	var lockedVoice bool
 	if err := tx.QueryRowContext(ctx,
-		`SELECT group_id, type = 'voice' FROM channels WHERE id = $1 FOR UPDATE`, channelID,
-	).Scan(&lockedCategoryID, &lockedVoice); err != nil {
-		return fmt.Errorf("re-read channel for sync: %w", err)
+		`SELECT group_id, type = 'voice', linked_voice_channel_id IS NOT NULL FROM channels WHERE id = $1 FOR UPDATE`, channelID,
+	).Scan(&lockedCategoryID, &lockedVoice, &linkedChat); err != nil {
+		return false, fmt.Errorf("re-read channel for sync: %w", err)
 	}
 	if lockedCategoryID == nil || *lockedCategoryID != categoryID || lockedVoice != preflightVoice {
-		return errCategorySyncSetChanged
+		return false, errCategorySyncSetChanged
 	}
-	return nil
+	return linkedChat, nil
 }
 
 // replaceChannelOverridesForSyncTx replaces one channel's overrides with its
@@ -3755,12 +3848,13 @@ func (h *Handler) disableChannelPermissionSync(ctx context.Context, serverID, ch
 	)
 }
 
-func (h *Handler) getChannelSyncInfo(channelID string) (string, *string, bool, error) {
-	var serverID string
-	var groupID *string
-	var isVoice bool
-	err := h.db.QueryRow(`SELECT server_id, group_id, type = 'voice' FROM channels WHERE id = $1`, channelID).Scan(&serverID, &groupID, &isVoice)
-	return serverID, groupID, isVoice, err
+// getChannelSyncInfo is the sync route's pool read: the channel's server,
+// category, whether it is a voice channel, and whether it is a linked chat.
+func (h *Handler) getChannelSyncInfo(channelID string) (serverID string, groupID *string, isVoice, linkedChat bool, err error) {
+	err = h.db.QueryRow(
+		`SELECT server_id, group_id, type = 'voice', linked_voice_channel_id IS NOT NULL FROM channels WHERE id = $1`, channelID,
+	).Scan(&serverID, &groupID, &isVoice, &linkedChat)
+	return serverID, groupID, isVoice, linkedChat, err
 }
 
 // deleteCategoryOverrideWithCapture removes a category override and the rows it
@@ -3867,7 +3961,9 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 
 // syncedChannelsForCategory returns every sync_permissions child of a category
 // and, separately, the voice subset. Callers rewrite overrides on all of them
-// but capture Rich Presence on only the voice ones.
+// but capture Rich Presence on only the voice ones. A linked chat is never one
+// of them, even with its flag set: it has no overrides of its own (#467). Its
+// locked twin, syncedChannelsForCategoryTx, filters the same way.
 //
 // Errors propagate. The previous inline loop dropped per-row Scan errors and
 // never checked rows.Err(), so a mid-iteration failure yielded a silently
@@ -3880,7 +3976,7 @@ func (h *Handler) syncedChannelsForCategory(
 ) (all []string, voice []string, err error) {
 	rows, err := h.db.QueryContext(ctx, `
 		SELECT id, type = 'voice' FROM channels
-		WHERE group_id = $1 AND sync_permissions = TRUE
+		WHERE group_id = $1 AND sync_permissions = TRUE AND linked_voice_channel_id IS NULL
 		ORDER BY id
 		LIMIT $2`, categoryID, maxChannelAuthorityChannels+1)
 	if err != nil {
@@ -3915,6 +4011,11 @@ func (h *Handler) syncedChannelsForCategory(
 // replaceChannelOverridesForSyncTx (#452 D-M11, I9). It returns the bit-62
 // rows it deleted, for the post-commit audit (Phase 4 M4); every caller has
 // already refused with 409 while a move_granted row exists on the children.
+//
+// The copy skips a linked chat (#467): internal/channels passes its own
+// channel lists, so the filter is here and not only in the synced-set reads.
+// The delete still covers every listed channel, so the strips it returns
+// match the rows it removed.
 func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string) ([]administratorOverrideStrip, error) {
 	if len(channelIDs) == 0 {
 		return nil, nil
@@ -3935,7 +4036,7 @@ func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 			category.allow & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
 			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
 		FROM unnest($1::uuid[]) AS child(channel_id)
-		JOIN channels AS ch ON ch.id = child.channel_id
+		JOIN channels AS ch ON ch.id = child.channel_id AND ch.linked_voice_channel_id IS NULL
 		CROSS JOIN category_permission_overrides AS category
 		WHERE category.category_id = $2
 		  AND (category.target_type <> 'role' OR EXISTS (

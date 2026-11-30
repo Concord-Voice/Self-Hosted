@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 
+	"github.com/gin-gonic/gin"
 	"github.com/lib/pq"
 )
 
@@ -149,4 +151,31 @@ func (m *channelLinkMemo) put(channelID, serverID, parentID string) {
 		m.entries = make(map[string]channelLink)
 	}
 	m.entries[channelID] = channelLink{serverID: serverID, parentID: parentID}
+}
+
+// errMsgLinkedVoiceChat is the refusal's message (#467, D8).
+const errMsgLinkedVoiceChat = "A voice channel's chat uses its voice channel's permissions"
+
+// errLinkedVoiceChat refuses a write that would give a linked chat authority
+// of its own: an override upsert or delete, or enabling category sync (#467,
+// L2, D8). Each route decides it twice, after its authorization: on the pool,
+// and again under the channel row lock in its write transaction.
+var errLinkedVoiceChat = errors.New("linked voice chat has no own permissions")
+
+// respondLinkedVoiceChat writes the one 400 every refused linked-chat write
+// returns, whichever stage refused it.
+func respondLinkedVoiceChat(c *gin.Context) {
+	c.JSON(http.StatusBadRequest, gin.H{"error": errMsgLinkedVoiceChat, "linked_voice_chat": true})
+}
+
+// refuseLinkedChatOnPool is the pool stage of the refusal. The route calls it
+// right after its pool authorization verdict, so a caller without access gets
+// the route's own 403 and cannot learn which channel is a chat. It writes the
+// 400 and returns true when linked is set.
+func (h *Handler) refuseLinkedChatOnPool(c *gin.Context, linked bool) bool {
+	if !linked || h.skipLinkedChatPoolStage {
+		return false
+	}
+	respondLinkedVoiceChat(c)
+	return true
 }

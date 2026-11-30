@@ -471,7 +471,7 @@ func (h *Handler) cleanChannelAdministratorOverrides(ctx context.Context, server
 	plan, err := h.withAuthorityCapture(txCtx, serverID, channelIDs, nil,
 		func(ctx context.Context, tx *sql.Tx) error {
 			writeStarted = true
-			if _, err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID); err != nil {
+			if _, _, err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return errNothingToClean
 				}
