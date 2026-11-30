@@ -27,7 +27,7 @@ profile=$(jq -er '
     | [.version, .acceptance_sha, .acceptance_run_id, .acceptance_run_attempt] | @tsv
 ' "$receipt" 2>/dev/null) || fail 'invalid acceptance receipt'
 IFS=$'\t' read -r version acceptance_sha acceptance_run_id acceptance_run_attempt <<< "$profile"
-[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && ${#version} -le 32 &&
+[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ && ${#version} -le 32 &&
     $acceptance_sha =~ ^[0-9a-f]{40}$ && $acceptance_run_id =~ ^[1-9][0-9]*$ &&
     $acceptance_run_attempt =~ ^[1-9][0-9]*$ ]] || fail 'invalid acceptance identity'
 [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_EVENT_NAME:-} == workflow_dispatch &&

@@ -17,6 +17,9 @@ import sys
 import tarfile
 
 
+RELEASE_VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-beta\.[1-9][0-9]*)?')
+
+
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
@@ -33,7 +36,7 @@ def safe_path(name):
 
 
 def identities(version, source):
-    require(isinstance(version, str) and re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version),
+    require(isinstance(version, str) and RELEASE_VERSION.fullmatch(version),
             'invalid canonical version')
     require(isinstance(source, str) and re.fullmatch('[0-9a-f]{40}', source), 'invalid full SHA identity')
 

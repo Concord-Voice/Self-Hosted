@@ -664,7 +664,9 @@ _ATTESTED_SUCCESS_CHECKS = Counter({
     ("lifecycle", "plain_down_preserves_volumes"): 1,
     ("privacy", "evidence_safety"): 2,
 })
-_RELEASE_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+_LEGACY_RELEASE_VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+_ATTESTED_RELEASE_VERSION_RE = re.compile(_LEGACY_RELEASE_VERSION + r"(?:-beta\.[1-9][0-9]*)?")
+_LEGACY_RELEASE_VERSION_RE = re.compile(_LEGACY_RELEASE_VERSION)
 
 
 def _canonical_hex(value: Any, length: int) -> bool:
@@ -688,7 +690,7 @@ def _bundle_claims(value: dict, code: str) -> None:
 
 def _attested_bundle_claims(value: dict, code: str) -> None:
     version = value["version"]
-    if (not isinstance(version, str) or not _RELEASE_VERSION_RE.fullmatch(version)
+    if (not isinstance(version, str) or not _ATTESTED_RELEASE_VERSION_RE.fullmatch(version)
             or value["tag"] != f"v{version}"):
         _fail(code)
     if any(not _canonical_hex(value[key], 40) for key in ("source_sha", "acceptance_sha")):
@@ -763,6 +765,7 @@ def verify_bundle_identity(path: Path, workspace: Path) -> tuple[dict, set[str]]
             archive_bytes, manifest_bytes = _attested_artifacts(identity, code)
             manifest_schema = "selfhost-bundle/v2"
             tag_prefix = "v"
+            version_pattern = _ATTESTED_RELEASE_VERSION_RE
             identity_keys = {"source_sha", "version", "tag"}
         elif schema == "selfhost-bundle-identity/v1":
             _mapping(identity, code, _BUNDLE_KEYS, _BUNDLE_KEYS)
@@ -776,13 +779,14 @@ def verify_bundle_identity(path: Path, workspace: Path) -> tuple[dict, set[str]]
             manifest_bytes = _regular_bytes(Path(identity["manifest_path"]))
             manifest_schema = "selfhost-bundle/v1"
             tag_prefix = "selfhost-v"
+            version_pattern = _LEGACY_RELEASE_VERSION_RE
             identity_keys = {"alpha_sha", "public_sha"}
         else:
             _fail(code)
         keys = {"schema", "tag", "version", "root", "profile", "files"} | identity_keys
         manifest = _mapping(_unique_json(manifest_bytes), code, keys, keys)
         version = manifest["version"]
-        if (not isinstance(version, str) or not _RELEASE_VERSION_RE.fullmatch(version)
+        if (not isinstance(version, str) or not version_pattern.fullmatch(version)
                 or manifest["schema"] != manifest_schema
                 or manifest["tag"] != tag_prefix + version
                 or manifest["root"] != "concord-selfhost-" + version

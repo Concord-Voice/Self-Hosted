@@ -47,8 +47,8 @@ archive, draft, or publication update.
 
 1. Runs the IOC supply-chain scan.
 2. Runs `scripts/release/check-release-tag.sh`. The tag must be `v` plus the
-   root `VERSION` file (one `X.Y.Z` line, surrounding whitespace ignored), and
-   the tagged commit must be on `main`.
+   root `VERSION` file. Use `X.Y.Z` for a stable release or `X.Y.Z-beta.N` for
+   a beta, with `N` a positive integer. The tagged commit must be on `main`.
 3. Exports the tracked files at the tagged commit with `git archive`, then runs
    `scripts/release/selfhost-bundle.py build` and `verify`. The outputs are
    `concord-selfhost-<version>.tar.gz`, `selfhost-manifest.json` and
@@ -87,9 +87,10 @@ rehearse and record the exact prior and target pair for the update gate.
 3. The Release Trigger App reports the successful run to the release
    pipeline, which checks each file's attestation against this workflow at
    the tag and SHA, then opens an **unsigned draft** release.
-4. The pipeline's signing step fails closed until its signing steps exist.
-   A release published before fresh-host acceptance must say in its docs and
-   notes that installing it is not supported.
+4. Keep the draft on hold until the exact attested archive passes the fresh-host
+   and public acceptance checklist. Record the evidence and decision before
+   dispatching **Publish Self-Hosted** in Release-Ops. The publisher verifies
+   the uploaded asset digests and publishes a beta as a GitHub prerelease.
 
 ## Checking a bundle by hand
 
@@ -127,7 +128,7 @@ genuine.
 |---|---|---|
 | `tag vX does not match VERSION Y` | The tag and `VERSION` differ | Delete the tag and tag the commit whose `VERSION` matches. |
 | `<sha> is not on main` | Tagged a branch commit | Tag the merged commit on `main`. |
-| `VERSION must be one X.Y.Z line` | Prefix, suffix or extra text in `VERSION` | Fix `VERSION` through a PR. |
+| `VERSION must be one X.Y.Z or X.Y.Z-beta.N line` | `VERSION` uses an unsupported format | Fix `VERSION` through a PR. |
 | `<file>.cdx.json: missing npm …` or `missing golang …` | syft did not catalog a locked package (a syft upgrade or a config change) | Fix the syft version or options in `release.yml` through a PR, then re-tag. |
 | `cannot check: … replace is not modelled` or `lockfile version … is not 2 or 3` | A `go.mod` `replace` or an old lockfile in the tree | Extend `check-selfhost-sbom.py` to model it, through a PR. |
 | `sha256sum: WARNING: 1 computed checksum did NOT match` in the SBOM job | The syft download does not match the pinned checksum | Do not change the checksum to the new value. Check the syft release, then pin a version and checksum through a PR. |

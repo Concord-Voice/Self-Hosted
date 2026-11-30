@@ -41,9 +41,13 @@ class ReleaseAdmissionTests(unittest.TestCase):
         }
         workflow = {"id": 789, "path": admission.RELEASE_WORKFLOW}
         self.assertEqual(admission.build_identity(RUN_ID, identity, workflow), (TAG, SOURCE, ATTEMPT))
+        beta = "v0.4.1-beta.1"
+        self.assertEqual(admission.build_identity(RUN_ID, {**identity, "head_branch": beta}, workflow),
+                         (beta, SOURCE, ATTEMPT))
         for changes in (
             {"event": "workflow_dispatch"}, {"conclusion": "failure"},
             {"head_branch": "main"}, {"head_sha": "a" * 39}, {"run_attempt": True},
+            {"head_branch": "v0.4.1-beta.0"}, {"head_branch": "v0.4.1-rc.1"},
             {"workflow_id": 798}, {"head_repository": {"full_name": "other/Self-Hosted"}},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):

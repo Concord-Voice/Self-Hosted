@@ -157,12 +157,26 @@ A summary sentence so only the duplicate-version guard can reject this.
 check_msg 1 "already exists" "target version already present exits 1" \
   "$PROMOTE" 0.2.40 2026-08-26 "$f"
 check 2 "non-semver version exits 2" "$PROMOTE" v0.2.41 2026-08-26 "$f"
+for bad_beta in 0.2.41-beta.0 0.2.41-beta.01 0.2.41-beta 0.2.41-rc.1 0.02.41-beta.1; do
+  check 2 "noncanonical beta $bad_beta exits 2" "$PROMOTE" "$bad_beta" 2026-08-26 "$f"
+done
 check 2 "malformed date exits 2" "$PROMOTE" 0.2.41 26-08-2026 "$f"
 check 2 "missing changelog exits 2" "$PROMOTE" 0.2.41 2026-08-26 "$TMP/nope.md"
 check 2 "no arguments exits 2" "$PROMOTE"
 
 echo ""
 echo "Promotion:"
+
+beta=$(make_changelog '
+The beta corrects archive installation on a fresh host.
+
+### Fixed
+
+- Keep this note in the dated beta section.
+')
+check 0 "canonical beta promotes" "$PROMOTE" 0.2.41-beta.10 2026-08-26 "$beta"
+check 0 "promotion writes the full dated beta heading" grep -Fxq \
+  '## [0.2.41-beta.10] - 2026-08-26' "$beta"
 
 # The hard break and the trailing blank lines are LOAD-BEARING fixture content:
 # in Markdown two trailing spaces are a hard line break, so a body.rstrip() would
