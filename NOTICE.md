@@ -194,7 +194,7 @@ current tree rather than a guarantee.
 | github.com/vmihailenco/tagparser/v2 | v2.0.0 | BSD-2-Clause |
 | github.com/x448/float16 | v0.8.4 | MIT |
 | github.com/zeebo/xxh3 | v1.1.0 | BSD-2-Clause |
-| go.mongodb.org/mongo-driver/v2 | v2.10.0 | Apache-2.0 |
+| go.mongodb.org/mongo-driver/v2 | v2.10.1 | Apache-2.0 |
 | go.uber.org/atomic | v1.12.0 | MIT |
 | go.yaml.in/yaml/v3 | v3.0.6 | MIT |
 | golang.org/x/crypto | v0.59.0 | BSD-3-Clause |
