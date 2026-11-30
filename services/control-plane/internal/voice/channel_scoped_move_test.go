@@ -410,9 +410,13 @@ func TestChannelScopedMove_AdministratorRoleKeepsBypass(t *testing.T) {
 			code, body := f.moveChecked(t, actor.user, f.target, from, to)
 			assert.Equal(t, http.StatusOK, code, "move: "+body)
 
+			// Each actor's Disconnect must queue its own command, so no earlier
+			// subtest's command can satisfy this one.
+			_, err := dbtest.ExecReplica(f.ts.DB, `DELETE FROM voice_command_outbox`)
+			require.NoError(t, err)
 			seedOutboxVoiceSession(t, f.ts, from, f.target.ID)
 			w := f.disconnect(t, actor.user, f.target.ID)
-			requireOutboxQueued(t, w, http.StatusAccepted)
+			requireDisconnectQueued(t, w, f.ts, f.target.ID, from)
 
 			grantCh := f.voiceChannel(t, "cs-"+actor.name+"-grant")
 			seedTempGrant(t, f.ts, f.serverID, grantCh, f.target.ID)
