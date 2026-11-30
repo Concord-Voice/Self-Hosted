@@ -83,6 +83,7 @@ approval and an out-of-band alert destination configured by host root.
 
 ### Fixed
 
+- **Messages:** Channel and DM storage-capacity refusals now return the bounded original send nonce and the affected channel or conversation identifier, so current clients can mark exactly the rejected optimistic send as failed.
 - **Self-Hosted:** Startup and TLS health checks accept the bundled coturn entrypoint and verify its read-only bind mount.
 - **Self-Hosted:** The rendered nginx API host guard no longer requires larger hash buckets just to combine two hostnames.
 - **Self-Hosted:** The stop command records media retirement and retains the containers so the installation can restart safely.
