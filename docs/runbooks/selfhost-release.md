@@ -20,14 +20,18 @@ published before that acceptance, so its docs say install is unsupported.
 
 | Acceptance check | Result |
 |---|---|
-| Fresh Ubuntu installer, service lifecycle, and local TLS/TURN | Unverified. A protected-main acceptance run against the attested archive is still required. |
-| Public ingress and effective host/provider firewall and NAT | Unverified. The reviewed ingress contract and observations from a disposable public host are still required. |
+| Fresh Ubuntu installer, service lifecycle, and local TLS/TURN | Failed against the attested archive in a clean Ubuntu 24.04 arm64 VM. The installer wrote a mode-0600 `.env`. Stock nginx refused the rendered hash table. After a temporary lab-only nginx setting allowed validation, the TLS readiness guard rejected the archive's own coturn entrypoint before creating any containers. Protected-main acceptance is still required. |
+| Public ingress and effective host/provider firewall and NAT | Unverified. A temporary Cloudflare tunnel resolved in DNS and served the VM's nginx health endpoint over verified HTTPS. The deployment's DNS, direct ingress, provider firewall, NAT, and external TURN relay still require a disposable public host. |
 | Supported update | Blocked. The packaged updater refuses the unpacked archive because it requires a Git checkout. The candidate ships with an empty update trust store, the tag is unsigned, and the packaged quickstart supplies no release-specific install or update procedure. |
 
 The [public acceptance checklist](selfhost-public-acceptance.md) lists the
 required observations. Retain sanitized configuration checks separately from
 live host and provider observations in the private acceptance record. Bind
 each observation to the archive digest.
+
+The repaired development build's local service and Desktop connection checks
+apply to that build. The attested v0.4.0 draft still has the failures recorded
+above.
 
 ## What the tag builds
 
