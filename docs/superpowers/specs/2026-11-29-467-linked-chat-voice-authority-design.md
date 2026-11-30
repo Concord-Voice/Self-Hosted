@@ -104,7 +104,8 @@ const VoiceOnlyChannelPermissions = VoiceChannelOverridablePermissions &^ TextCh
 ```
 
 New in `internal/rbac/linked_chat.go`: `LinkedChatPermissions(parent Permission) Permission`.
-- The result is `parent &^ (VoiceOnlyChannelPermissions | PermViewTextChannels)`, plus `PermViewTextChannels` (bit 10) when `parent.Has(PermViewVoiceChannels)` (bit 9).
+- When `parent.Has(PermViewVoiceChannels)` (bit 9), the result is `parent &^ (VoiceOnlyChannelPermissions | PermViewTextChannels)`, plus `PermViewTextChannels` (bit 10).
+- Otherwise the result is `parent &^ ChannelOverridablePermissions`: without the view bit, every channel-scoped bit is dropped (#467 Scope).
 - `Has` keeps the Administrator short-circuit. Bit 62, if present, is kept.
 
 Worked rows, pinned by a table test:
@@ -112,7 +113,7 @@ Worked rows, pinned by a table test:
 | Parent bits | Chat bits |
 |---|---|
 | 9, 10, 11, 12 | 10, 11, 12 |
-| 10, 11, 12 (bit 9 denied) | 11, 12 |
+| 10, 11, 12 (bit 9 denied) | none |
 | 9, 11, 12 (no View Text) | 10, 11, 12 |
 | 9, 16, 17 | 10 |
 | 62 | 62, 10 |
