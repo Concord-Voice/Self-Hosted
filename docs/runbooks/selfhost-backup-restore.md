@@ -39,7 +39,7 @@ restarts. A second request receives 429 `backup_rate_limited`.
 
 Run restore in an exclusive maintenance window. Wait for it to finish before running another lifecycle or restore command against this project.
 
-`concord-selfhost restore ARCHIVE --confirm [--json]` **replaces the database** and, in bundled mode, **all stored files**. Before it stops anything, it refuses an archive when any of these is true:
+`concord-selfhost restore ARCHIVE --confirm [--json]` replaces the database objects in the backup and, in bundled mode, restores the stored files from the backup. Database objects created after the backup can remain. Before it stops anything, it refuses an archive if any of the following conditions apply.
 
 - It contains anything other than the top-level directory and the four known parts (`manifest.json`, `postgres.dump`, `env`, `minio.tar`) as regular files. The archive is read once, and each part is written by its name, never by a path from the archive.
 - A part is missing, a part is not in the manifest, or a checksum does not match.
