@@ -35,6 +35,12 @@ each observation to the archive digest.
 The installer, ingress, and firewall receipts are retained in the private
 release-evidence directory under `selfhost74-v0.4.0-2026-11-30`.
 
+`v0.4.0` cannot satisfy the client-pair gate: its tagged source contains the
+media-frame v6 constant but predates the owned-server preview introduced by
+[#297](https://github.com/Concord-Voice/Self-Hosted/pull/297). That is only
+source preflight evidence; it neither changes this hold nor authorizes a tag,
+archive, draft, or publication update.
+
 ## What the tag builds
 
 `.github/workflows/release.yml` runs on a `v*` tag push. It:
