@@ -8,7 +8,7 @@ published before that acceptance, so its docs say install is unsupported.
 
 ## v0.4.0 publication decision
 
-**2026-11-29 — HOLD.** Keep v0.4.0 in draft until
+**2026-11-30 — HOLD.** Keep v0.4.0 in draft until
 [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) passes.
 
 - Tag `v0.4.0` points to `6a7dd8fa15611ca1ba6ae2e6a1ad0c6d3ea963f2`.
@@ -16,12 +16,15 @@ published before that acceptance, so its docs say install is unsupported.
   `eac78c0cd14f9bc2628214c5fd8bb5af225954c6243a9b7996a141fa240e7163`.
   The archive, manifest, checksums, and SBOM passed attestation verification
   against the tagged source. The archive payload matches the tagged tree.
-  [Release build and artifacts](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46313946757)
+  [Release build `46313946757`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46313946757/attempts/1),
+  artifact `15330952877`.
 
 | Acceptance check | Result |
 |---|---|
-| Fresh Ubuntu installer, service lifecycle, and local TLS/TURN | Failed against the attested archive in a clean Ubuntu 24.04 arm64 VM. The installer wrote a mode-0600 `.env`. Stock nginx refused the rendered hash table. After a temporary lab-only nginx setting allowed validation, the TLS readiness guard rejected the archive's own coturn entrypoint before creating any containers. Protected-main acceptance is still required. |
-| Public ingress and effective host/provider firewall and NAT | Unverified. A temporary Cloudflare tunnel resolved in DNS and served the VM's nginx health endpoint over verified HTTPS. The deployment's DNS, direct ingress, provider firewall, NAT, and external TURN relay still require a disposable public host. |
+| Fresh local Ubuntu 24.04 arm64 VM | Installer preflight passed, the noninteractive installer wrote a mode-0600 `.env`, and the selected Compose model passed the port check. Local certificate provisioning succeeded. Stock `nginx -t` rejected the generated hash table. The archive's TLS guard also refused the coturn model before any Docker containers or volumes were created. All 3,718 manifest files retained their bytes and modes. |
+| Protected-main Ubuntu 24.04 amd64 acceptance | The workflow at `a69d038aa4c4ff9ddc75b11184093dc85b2ff970` verified the archive. Both VM attempts stopped during guest initialization, before the installer, and produced no validated acceptance artifact. [Attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46371826169/attempts/1) · [Attempt 2](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46371826169/attempts/2) |
+| Ingress | The current VM's local HTTPS health connection was refused. A 2026-11-29 temporary Cloudflare tunnel previously resolved and served nginx health over verified HTTPS after a lab-only nginx setting. Public deployment DNS, direct ingress, certificate trust, and external TURN remain unverified. |
+| Firewall and NAT | Guest UFW was active with the installer-listed rules and the VM's SSH rule. The Compose port check passed. Effective Docker firewall behavior, provider rules, NAT, and external listener verification remain open. |
 | Supported update | Blocked. The packaged updater refuses the unpacked archive because it requires a Git checkout. The candidate ships with an empty update trust store, the tag is unsigned, and the packaged quickstart supplies no release-specific install or update procedure. |
 
 The [public acceptance checklist](selfhost-public-acceptance.md) lists the
@@ -29,9 +32,8 @@ required observations. Retain sanitized configuration checks separately from
 live host and provider observations in the private acceptance record. Bind
 each observation to the archive digest.
 
-The repaired development build's local service and Desktop connection checks
-apply to that build. The attested v0.4.0 draft still has the failures recorded
-above.
+The installer, ingress, and firewall receipts are retained in the private
+release-evidence directory under `selfhost74-v0.4.0-2026-11-30`.
 
 ## What the tag builds
 
