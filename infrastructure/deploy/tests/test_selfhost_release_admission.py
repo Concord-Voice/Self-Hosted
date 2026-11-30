@@ -48,6 +48,7 @@ class ReleaseAdmissionTests(unittest.TestCase):
             {"event": "workflow_dispatch"}, {"conclusion": "failure"},
             {"head_branch": "main"}, {"head_sha": "a" * 39}, {"run_attempt": True},
             {"head_branch": "v0.4.1-beta.0"}, {"head_branch": "v0.4.1-rc.1"},
+            {"head_branch": "v0.4.1-beta." + "1" * 22},
             {"workflow_id": 798}, {"head_repository": {"full_name": "other/Self-Hosted"}},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):

@@ -690,7 +690,7 @@ def _bundle_claims(value: dict, code: str) -> None:
 
 def _attested_bundle_claims(value: dict, code: str) -> None:
     version = value["version"]
-    if (not isinstance(version, str) or not _ATTESTED_RELEASE_VERSION_RE.fullmatch(version)
+    if (not isinstance(version, str) or len(version) > 32 or not _ATTESTED_RELEASE_VERSION_RE.fullmatch(version)
             or value["tag"] != f"v{version}"):
         _fail(code)
     if any(not _canonical_hex(value[key], 40) for key in ("source_sha", "acceptance_sha")):

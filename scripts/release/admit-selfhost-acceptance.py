@@ -65,7 +65,7 @@ def build_identity(run_id, run, workflow):
         and run.get("head_repository", {}).get("full_name") == REPO
         and run.get("event") == "push" and run.get("status") == "completed"
         and run.get("conclusion") == "success" and sha(source, 40)
-        and isinstance(tag, str) and RELEASE_TAG.fullmatch(tag),
+        and isinstance(tag, str) and len(tag) <= 33 and RELEASE_TAG.fullmatch(tag),
         "official release run identity refused",
     )
     return tag, source, attempt

@@ -167,7 +167,8 @@ class SelfhostBundleTests(unittest.TestCase):
         self.assert_refused(self.verify(), r'manifest|inventory|payload')
 
     def test_noncanonical_versions_and_nonfull_identities_are_refused(self):
-        for version in ('0.2.47-rc1', '01.2.47', '0.2', 'v0.2.47', '0.4.1-beta.0', '0.4.1-beta.01'):
+        for version in ('0.2.47-rc1', '01.2.47', '0.2', 'v0.2.47', '0.4.1-beta.0', '0.4.1-beta.01',
+                        '0.4.1-beta.' + '1' * 22):
             with self.subTest(version=version):
                 self.assert_refused(self.build(version=version), r'version')
         for value in ('a' * 39, 'A' * 40, 'g' * 40):

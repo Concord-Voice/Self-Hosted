@@ -36,7 +36,7 @@ def safe_path(name):
 
 
 def identities(version, source):
-    require(isinstance(version, str) and RELEASE_VERSION.fullmatch(version),
+    require(isinstance(version, str) and len(version) <= 32 and RELEASE_VERSION.fullmatch(version),
             'invalid canonical version')
     require(isinstance(source, str) and re.fullmatch('[0-9a-f]{40}', source), 'invalid full SHA identity')
 

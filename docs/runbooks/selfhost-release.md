@@ -48,7 +48,8 @@ archive, draft, or publication update.
 1. Runs the IOC supply-chain scan.
 2. Runs `scripts/release/check-release-tag.sh`. The tag must be `v` plus the
    root `VERSION` file. Use `X.Y.Z` for a stable release or `X.Y.Z-beta.N` for
-   a beta, with `N` a positive integer. The tagged commit must be on `main`.
+   a beta, with `N` a positive integer. The version can contain up to 32
+   characters. The tagged commit must be on `main`.
 3. Exports the tracked files at the tagged commit with `git archive`, then runs
    `scripts/release/selfhost-bundle.py build` and `verify`. The outputs are
    `concord-selfhost-<version>.tar.gz`, `selfhost-manifest.json` and
@@ -128,7 +129,7 @@ genuine.
 |---|---|---|
 | `tag vX does not match VERSION Y` | The tag and `VERSION` differ | Delete the tag and tag the commit whose `VERSION` matches. |
 | `<sha> is not on main` | Tagged a branch commit | Tag the merged commit on `main`. |
-| `VERSION must be one X.Y.Z or X.Y.Z-beta.N line` | `VERSION` uses an unsupported format | Fix `VERSION` through a PR. |
+| `VERSION must be one X.Y.Z or X.Y.Z-beta.N line` | `VERSION` uses an unsupported format or exceeds 32 characters | Fix `VERSION` through a PR. |
 | `<file>.cdx.json: missing npm …` or `missing golang …` | syft did not catalog a locked package (a syft upgrade or a config change) | Fix the syft version or options in `release.yml` through a PR, then re-tag. |
 | `cannot check: … replace is not modelled` or `lockfile version … is not 2 or 3` | A `go.mod` `replace` or an old lockfile in the tree | Extend `check-selfhost-sbom.py` to model it, through a PR. |
 | `sha256sum: WARNING: 1 computed checksum did NOT match` in the SBOM job | The syft download does not match the pinned checksum | Do not change the checksum to the new value. Check the syft release, then pin a version and checksum through a PR. |

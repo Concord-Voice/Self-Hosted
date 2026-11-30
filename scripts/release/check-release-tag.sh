@@ -8,8 +8,8 @@ set -euo pipefail
 VERSION=$(<VERSION)
 VERSION="${VERSION#"${VERSION%%[![:space:]]*}"}"
 VERSION="${VERSION%"${VERSION##*[![:space:]]}"}"
-if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ ]]; then
-  echo "::error::VERSION must be one X.Y.Z or X.Y.Z-beta.N line, got '${VERSION}'"
+if [[ ${#VERSION} -gt 32 || ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ ]]; then
+  echo "::error::VERSION must be one X.Y.Z or X.Y.Z-beta.N line of at most 32 characters, got '${VERSION}'"
   exit 1
 fi
 if [[ "$GITHUB_REF_NAME" != "v${VERSION}" ]]; then
