@@ -3,7 +3,7 @@
 **Generated:** 2026-10-30
 **MinIO distribution addendum updated:** 2026-09-27
 **Admin portal family added:** 2026-08-28
-**Concord Voice License:** [Concord Voice Source License 1.0 (CVSL 1.0)](./LICENSE) → AGPL-3.0-or-later on 2030-02-15
+**Concord Voice License:** [Concord Voice Source License 1.1 (CVSL 1.1)](./LICENSE) → AGPL-3.0-or-later on 2030-02-15
 **Audit reference:** [docs/legal/dependency-license-audit.md](docs/legal/dependency-license-audit.md)
 
 This NOTICE file lists the third-party open-source software used by Concord
@@ -39,7 +39,7 @@ attributes it.
 
 Application-dependency license distribution:
 
-| License family | Share | Compatible with CVSL 1.0 + AGPL-3.0 |
+| License family | Share | Compatible with CVSL 1.1 + AGPL-3.0 |
 |---|---|---|
 | MIT | 76.9% (163) | ✓ |
 | Apache-2.0 | 7.5% (16) | ✓ |
@@ -102,7 +102,7 @@ shipped `node_modules`.
 Concord distributes a standalone MinIO server derived from the upstream release
 below. The derivative applies a bounded dependency patch to `go.mod` and
 `go.sum`; it is not linked into a Concord application binary and is not
-relicensed under CVSL 1.0.
+relicensed under CVSL 1.1.
 
 | Item | Recorded value |
 | --- | --- |

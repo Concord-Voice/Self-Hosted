@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -28,7 +29,11 @@ func Test2907AuthorityLimitFailsClosed(t *testing.T) {
 		require.NoError(t, err)
 	}
 	overrideID := uuid.NewString()
-	_, err := ts.DB.Exec(`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny) VALUES ($1, $2, 'role', $3, 0, 1)`, overrideID, categoryID, assignedRoleID)
+	// Both bits sit in the channel override catalog (#452): the deny_catalog
+	// CHECK refuses anything else, and the PUT's 400 would pre-empt the 409.
+	const seededDeny = int64(rbac.PermReadMessageHistory)
+	putAllow := fmt.Sprint(int64(rbac.PermSendMessages))
+	_, err := ts.DB.Exec(`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny) VALUES ($1, $2, 'role', $3, 0, $4)`, overrideID, categoryID, assignedRoleID, seededDeny)
 	require.NoError(t, err)
 
 	assertLimit := func(method, path string, body interface{}) {
@@ -59,10 +64,10 @@ func Test2907AuthorityLimitFailsClosed(t *testing.T) {
 	assert.Equal(t, 1, assignmentCount)
 
 	// #3406: allow/deny carry a `,string` JSON tag now, so send decimal strings.
-	assertLimit("PUT", fmt.Sprintf("/api/v1/categories/%s/overrides", categoryID), map[string]interface{}{"target_type": "role", "target_id": assignedRoleID, "allow": "1", "deny": "0"})
+	assertLimit("PUT", fmt.Sprintf("/api/v1/categories/%s/overrides", categoryID), map[string]interface{}{"target_type": "role", "target_id": assignedRoleID, "allow": putAllow, "deny": "0"})
 	var deny int64
 	require.NoError(t, ts.DB.QueryRow(`SELECT deny FROM category_permission_overrides WHERE id = $1`, overrideID).Scan(&deny))
-	assert.Equal(t, int64(1), deny)
+	assert.Equal(t, seededDeny, deny)
 
 	assertLimit("DELETE", fmt.Sprintf("/api/v1/categories/%s/overrides/%s", categoryID, overrideID), nil)
 	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM category_permission_overrides WHERE id = $1`, overrideID).Scan(&roleCount))

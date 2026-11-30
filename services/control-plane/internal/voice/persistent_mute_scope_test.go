@@ -3,6 +3,7 @@ package voice_test
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -214,4 +215,51 @@ func TestServerDisconnect_NoChannelDeny_Queued(t *testing.T) {
 	assert.Equal(t, http.StatusAccepted, code, body)
 	command := readServerOutboxCommand(t, f.ts.DB, f.target.ID)
 	assert.Equal(t, f.channelID, command.ChannelID.String)
+}
+
+// TestMuteChannelDenyStillNarrowsSessionCommand pins #452 D-M10: Mute (bit 18)
+// and Deafen (bit 19) stay in the override catalog. The deny is written through
+// the override API, so the catalog validator must accept it on a voice channel
+// (they are voice-only, D-M11), and the stored deny must still narrow the
+// session command. Each refusal has a control on a fresh fixture with no deny.
+func TestMuteChannelDenyStillNarrowsSessionCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name, tag, suffix string
+		perm              rbac.Permission
+		bit               int64
+	}{
+		{"mute (bit 18)", "dm10_mute", pathUserMute, rbac.PermMuteMembers, 1 << 18},
+		{"deafen (bit 19)", "dm10_deafen", pathUserDeafen, rbac.PermDeafenMembers, 1 << 19},
+	} {
+		require.Equal(t, tc.bit, int64(tc.perm), "the spec's bit number")
+
+		t.Run(tc.name+": a channel deny set through the API refuses the session command", func(t *testing.T) {
+			f := newSessionScopeFixture(t, tc.tag+"_deny", tc.perm)
+			w := f.ts.DoRequest("PUT", "/api/v1/channels/"+f.channelID+"/overrides", map[string]interface{}{
+				"target_type": "user", "target_id": f.actor.ID,
+				"allow": "0", "deny": strconv.FormatInt(tc.bit, 10),
+			}, testhelpers.AuthHeaders(f.owner.AccessToken))
+			require.Equal(t, http.StatusOK, w.Code, "the voice catalog accepts the bit: "+w.Body.String())
+			var allow, deny int64
+			require.NoError(t, f.ts.DB.QueryRow(`
+				SELECT allow, deny FROM channel_permission_overrides
+				WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2`,
+				f.channelID, f.actor.ID).Scan(&allow, &deny))
+			assert.Zero(t, allow)
+			assert.Equal(t, tc.bit, deny, "the deny is stored unstripped")
+
+			code, body := f.post(t, f.target.ID, tc.suffix)
+			assert.Equal(t, http.StatusForbidden, code, body)
+			assert.JSONEq(t, insufficientBody, body)
+			requireNoServerOutboxCommands(t, f.ts.DB)
+		})
+
+		t.Run(tc.name+": CONTROL: without the deny the session command is queued", func(t *testing.T) {
+			f := newSessionScopeFixture(t, tc.tag+"_ctl", tc.perm)
+			code, body := f.post(t, f.target.ID, tc.suffix)
+			assert.Equal(t, http.StatusAccepted, code, body)
+			command := readServerOutboxCommand(t, f.ts.DB, f.target.ID)
+			assert.Equal(t, f.channelID, command.ChannelID.String)
+		})
+	}
 }

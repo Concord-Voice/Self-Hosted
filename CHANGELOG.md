@@ -40,11 +40,18 @@ approval and an out-of-band alert destination configured by host root.
 
 ### Added
 
+- **CI:** Added a protected release acceptance workflow that verifies the attested Self-Hosted archive and records its fresh Ubuntu install and lifecycle checks.
 - **Authentication:** Added a dormant, pure credential-authority v2 reference codec and independently reproducible test vectors. It parses only canonical passive records and is not imported by request handling, persistence, or account migration ([#405](https://github.com/Concord-Voice/Self-Hosted/pull/405)).
 - **Encryption:** Added passive stored-format metadata (`e2ee_format`) to channel and DM history, pinned-message, reply-preview and edit responses, and to attachment reads. Attachment summaries in history and WebSocket message payloads also carry candidate uploader, key-epoch and scope fields, and attachment downloads return them as `X-File-E2EE-Format`, `X-File-Uploader-ID`, `X-File-Scope` and `X-File-Scope-ID` headers; none of these values is authenticated. The reserved create-request fingerprint remains internal and is never returned in message history.
 
+### Changed
+
+- **Legal:** The server is now licensed under the Concord Voice Source License 1.1, effective November 30, 2026. The add-on permission ships beside `LICENSE`, and outside contributors accept the Contributor License Agreement once.
+
 ### Security
 
+- **Channels:** Channel and category permission overrides now accept only permissions that apply to a channel. Text and voice channels each have their own set, and a write that names any other bit answers 400 with `invalid_override_bits: true` and the refused bits in `invalid_bits`. Migration 000209 strips refused bits from existing overrides, also removes existing Manage Channels (bit 3) allows, which ends per-channel message-expiration grants, keeps a receipt of each change, and adds CHECK constraints. Administrator (bit 62) overrides are removed by a cleanup at boot and on the next write to the channel, and each removal is audited. To roll back, run the 000209 down from this release before starting an older image.
+- **Channels:** **BREAKING** A channel's type can no longer be changed. `PATCH /channels/:id` with a `type` other than the channel's current one, text to bulletin included, answers 400 `Channel type cannot be changed` and changes nothing; delete the channel and create it again instead. No current Desktop, Mobile or admin client sends a type change.
 - **Messages:** Editing a channel message now requires `PermManageOwnMessages` itself inside the edit transaction; only delete still accepts `PermManageAllMessages` for your own message. Channel and DM edits refuse server-authored rows, such as expiration-policy events, even when they record the editing user as author ([#450](https://github.com/Concord-Voice/Self-Hosted/pull/450)).
 - **Channels:** A channel or attachment you cannot see now answers exactly as one that does not exist. `GET /channels/:id/voice/participants` answers 403 for any channel that is not a voice channel, hidden or not, as it does for an unknown ID, instead of an empty list; a member removed mid-request gets the same 403 instead of 500. `GET /media/attachments/:file_id` answers 404 `File not found` for every refusal, the same as a missing file, instead of 403; uploads still answer 403. The participants list, channel unread counts and server unread status answer 500 when a row cannot be read, instead of returning an incomplete list ([#446](https://github.com/Concord-Voice/Self-Hosted/pull/446)).
 - **Messages:** Bounded new permanent message-ID reservations with a global limit and a lifetime per-account limit that includes system events. Deleting or expiring messages does not restore capacity. A full quota refuses new channel and DM sends, and rolls back expiration-policy changes that need durable events, without reopening old IDs; operators can inspect and raise the limit after checking disk capacity.
@@ -77,8 +84,12 @@ approval and an out-of-band alert destination configured by host root.
 ### Fixed
 
 - **Messages:** Channel and DM storage-capacity refusals now return the bounded original send nonce and the affected channel or conversation identifier, so current clients can mark exactly the rejected optimistic send as failed.
+- **Self-Hosted:** Startup and TLS health checks accept the bundled coturn entrypoint and verify its read-only bind mount.
+- **Self-Hosted:** The rendered nginx API host guard no longer requires larger hash buckets just to combine two hostnames.
+- **Self-Hosted:** The stop command records media retirement and retains the containers so the installation can restart safely.
 - **Accounts:** If you verify your email while an erasure link is pending, the server rejects the old link with a stale-confirmation response. Desktop v0.4.0 can clear that link and prompt you to start again.
 - **Voice:** Fixed media startup with trusted proxies and restored support for expanded IPv6 proxy host routes with a dotted tail.
+- **Self-Hosted:** Restore now preserves named volumes while clearing temporary Compose containers before guarded startup.
 - **CI:** Protected Sonar analysis keeps Go coverage for matching pull-request source when the tested merge also includes changes from the base branch.
 - **Host agent:** The 202 response to an action (`POST /v1/actions/<name>`) now always reports the job it just started as `running`; a job that finished quickly could be reported as `succeeded` in that response.
 - **Self-host:** Host Agent exports now fit existing display labels to the importer’s UTF-8 limit, and the upgrade runbook stages the exporter and audit rotation before activation.
