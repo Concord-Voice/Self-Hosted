@@ -781,3 +781,74 @@ func TestDelegated_SupersedeTemporaryGrant_RequiresHoldingEveryBit(t *testing.T)
 	g.requireRefused(t, w, gBefore, "the transaction: re-PUT a move grant's bits without holding Speak")
 	assert.True(t, temporary(g, gMoved.ID), "the move grant stays temporary")
 }
+
+// A legacy channel-override allow of bit 62, with no bit 30, on an enforcing
+// server, for an unenrolled actor. EnrollmentDenial reads raw bit 62 as every
+// permission, but lacksBit30 does not, so enrolling would not admit the actor:
+// the answer is the generic 403, never mfa_enrollment_required. The control is
+// a real bit-30 allow, which still gets the enrollment answer on both routes.
+// The transaction legs use a move_granted bit-62 row, which the inline strip
+// leaves in place, and a stale cached bit 30 that lets the pool through, so
+// authorizeDelegatedEntryTx answers (the advisory lock is seen).
+// Kills: the enrollment answer offered on raw.Has(bit30) alone, on the pool
+// or in the transaction, for the upsert or the delete.
+func TestDelegated_LegacyBit62NoEnrollmentPrompt(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	enforcing := func(f dgFixture) dgFixture {
+		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
+		ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, 0, dgHeld)
+		invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+		return f
+	}
+
+	// CONTROL: a real bit-30 allow, unenrolled, enforcing.
+	c := enforcing(newDGFixture(t, ts, true))
+	cBefore := c.rows(t)
+	w := c.put(t, "role", c.lowRole, 0, 0)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.JSONEq(t, dgEnrollmentBody(), w.Body.String(), "CONTROL: a real bit 30 earns the enrollment answer (upsert)")
+	w = c.del(t, "role", c.lowRole)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.JSONEq(t, dgEnrollmentBody(), w.Body.String(), "CONTROL: a real bit 30 earns the enrollment answer (delete)")
+	assert.Equal(t, cBefore, c.rows(t))
+
+	// The pool: a stored legacy bit-62 allow on the actor's user row.
+	f := newDGFixture(t, ts, false)
+	ts.CreateLegacyChannelOverride(t, f.channelID, "user", f.actor.ID, dgBit62, 0)
+	f = enforcing(f)
+	before := f.rows(t)
+	f.requireRefused(t, f.put(t, "role", f.lowRole, 0, 0), before, "pool upsert, legacy bit 62")
+	f.requireRefused(t, f.del(t, "role", f.lowRole), before, "pool delete, legacy bit 62")
+	testhelpers.EnrollInlineTOTP(t, ts.DB, f.actor.ID)
+	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+	f.requireRefused(t, f.put(t, "role", f.lowRole, 0, 0), before, "enrolled: the prompt would have been false")
+
+	// The transaction: a move_granted bit-62 allow survives the strip.
+	g := newDGFixture(t, ts, false)
+	ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO channel_permission_overrides
+			(id, channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
+			VALUES ($1, $2, 'user', $3, $4, 0, TRUE, 'move_granted', NOW())`,
+			uuid.NewString(), g.channelID, g.actor.ID, dgBit62)
+		return err
+	})
+	g = enforcing(g)
+	gBefore := g.rows(t)
+	staleBit30 := func() {
+		invalidatePermCache(t, ts, g.serverID, g.actor.ID)
+		testhelpers.PublishPermissionCache(t, ts.Redis, g.serverID, g.actor.ID, g.channelID,
+			rbac.BasePermissions|rbac.PermManageChannelPermissions)
+	}
+	for name, do := range map[string]func() *httptest.ResponseRecorder{
+		"transaction upsert, bit-62 row that survives the strip": func() *httptest.ResponseRecorder { return g.put(t, "role", g.lowRole, 0, 0) },
+		"transaction delete, bit-62 row that survives the strip": func() *httptest.ResponseRecorder { return g.del(t, "role", g.lowRole) },
+	} {
+		staleBit30()
+		hook.Arm([]string{"pg_advisory_xact_lock"}, nil, nil)
+		w := do()
+		seen, _ := hook.Report()
+		require.Equal(t, 1, seen, "%s: the stale cache let the pool through", name)
+		g.requireRefused(t, w, gBefore, name)
+	}
+}

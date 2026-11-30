@@ -423,11 +423,64 @@ func readChannelOverridePriorRowPreCheck(
 // enrollment answer when the MFA mask withheld server-scope bit 3, or bit 30
 // on the channel, else nil for the generic 403. q is the querier the denial
 // came from: the pool on the pre-check, tx in the transaction.
-func delegatedEntryDenial(ctx context.Context, q rowQuerier, serverID, channelID, actorID string) *stepup.Error {
+//
+// The bit-30 answer is offered only when enrolling would lift the denial
+// under lacksBit30's own rule (enrollmentCouldGrantManagePermissions).
+// EnrollmentDenial reads raw bit 62 as every permission, so a legacy
+// channel-override allow of bit 62 would otherwise earn the enrollment answer,
+// and the member would still get the 403 after enrolling. A read failure in
+// that check is a delegationCheckFailure: the pool falls through, the
+// transaction answers 500.
+func (h *Handler) delegatedEntryDenial(ctx context.Context, q rowsQuerier, serverID, channelID, actorID string) error {
 	if e := EnrollmentDenial(ctx, q, serverID, "", actorID, PermManageChannels); e != nil {
 		return e
 	}
-	return EnrollmentDenial(ctx, q, serverID, channelID, actorID, PermManageChannelPermissions)
+	e := EnrollmentDenial(ctx, q, serverID, channelID, actorID, PermManageChannelPermissions)
+	if e == nil {
+		return nil
+	}
+	if e.Status != http.StatusForbidden {
+		return e // EnrollmentDenial's 500 for a failed read.
+	}
+	lifts, err := h.enrollmentCouldGrantManagePermissions(ctx, q, serverID, channelID, actorID)
+	if err != nil {
+		return delegationCheckFailure{cause: err}
+	}
+	if !lifts {
+		return nil
+	}
+	return e
+}
+
+// enrollmentCouldGrantManagePermissions reports whether the actor would hold
+// bit 30 on channelID under lacksBit30 once the MFA mask is lifted: as the
+// owner (whose raw value, OwnerPermissions, carries bit 30), through a role
+// base that holds bit 62 (the Administrator bypass), or through a raw channel
+// value that holds bit 30 without counting bit 62. A nil candidate proposes
+// nothing, so raw is the stored state before the mask. A non-member, or a
+// channel outside the server (ErrChannelNotInServer wraps ErrNotMember),
+// cannot lift. It runs only on a denial, on the querier the denial came from.
+func (h *Handler) enrollmentCouldGrantManagePermissions(
+	ctx context.Context, q rowsQuerier, serverID, channelID, actorID string,
+) (bool, error) {
+	raw, _, _, err := h.resolver.ChannelPermissionsWithCandidate(ctx, q, serverID, actorID, channelID, nil)
+	if errors.Is(err, ErrNotMember) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if (raw&^PermAdministrator)&PermManageChannelPermissions != 0 {
+		return true, nil
+	}
+	if raw&PermAdministrator == 0 {
+		return false, nil
+	}
+	base, err := RawRolePermissions(ctx, q, serverID, actorID)
+	if err != nil {
+		return false, err
+	}
+	return base&PermAdministrator != 0, nil
 }
 
 // preCheckDelegatedChannel is the delegated path's pooled entry (§7.2 upsert
@@ -442,8 +495,8 @@ func (h *Handler) preCheckDelegatedChannel(ctx context.Context, serverID, actorI
 		return 0, delegationCheckFailure{cause: err}
 	}
 	if lacksBit30(actorMasked) {
-		if e := delegatedEntryDenial(ctx, h.db, serverID, channelID, actorID); e != nil {
-			return 0, e
+		if err := h.delegatedEntryDenial(ctx, h.db, serverID, channelID, actorID); err != nil {
+			return 0, err
 		}
 		return 0, errDelegationNoManagePermissions
 	}
@@ -536,8 +589,8 @@ func (h *Handler) authorizeDelegatedEntryTx(
 		return 0, delegationCheckFailure{cause: err}
 	}
 	if lacksBit30(actorMasked) {
-		if e := delegatedEntryDenial(ctx, tx, serverID, channelID, actorID); e != nil {
-			return 0, e
+		if err := h.delegatedEntryDenial(ctx, tx, serverID, channelID, actorID); err != nil {
+			return 0, err
 		}
 		return 0, errDelegationNoManagePermissions
 	}
