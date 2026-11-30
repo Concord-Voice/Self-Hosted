@@ -69,6 +69,79 @@ func TestDeleteAccount_IncompleteVoiceChat_NoDeadlockWithChatFence(t *testing.T)
 	assert.Zero(t, users, "the erasure must delete the member")
 }
 
+// TestDeleteAccount_IncompleteChats_LockParentsBeforeChats pins the second half
+// of the erasure's lock order (#467, D16, §6.12, fix 1). The erased member has
+// two chats C1 and C2 (C1 sorts first), each with an incomplete distribution
+// of its own, while the voice channels V1 and V2 they link to are complete, so
+// the erasure deletes only the chats. A fenced writer holds V1 and C2, then
+// locks C1. The erasure must lock the parents V1 and V2 even though it does
+// not delete them: it then waits on V1 holding nothing, the writer takes C1,
+// and both finish. Without the parent clause the erasure locks C1, waits on
+// C2 and the writer waits on C1: PostgreSQL aborts one with 40P01.
+func TestDeleteAccount_IncompleteChats_LockParentsBeforeChats(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	owner := testdb.CreateUser(t, db)
+	member := testdb.CreateUser(t, db)
+	chat1, chat2 := chatSortsFirstIDs()
+	voice1, voice2 := uuid.New(), uuid.New()
+	seedIncompleteChatsOfCompleteVoice(t, db, owner, member, [2]uuid.UUID{voice1, voice2}, [2]uuid.UUID{chat1, chat2})
+
+	race := &erasureLockRace{}
+	t.Cleanup(func() { race.teardown(t) })
+	race.holdChannel(t, voice1)
+	require.NoError(t, race.lockChannel(t, chat2))
+	race.startErasure(t, NewAccountService(db, logger.New("test")), db, member)
+
+	// The erasure waits on the writer's voice row, at its channel lock.
+	testdb.WaitForRowLockWaiter(t, db, race.blockerTxID)
+	race.requireErasureWaitsOnChannels(t, db)
+
+	chatErr := race.lockChannel(t, chat1)
+	assert.False(t, isDeadlock(chatErr), "the writer's chat lock was aborted with 40P01: %v", chatErr)
+	require.NoError(t, chatErr, "the writer must lock the first chat while the erasure waits on the voice channel")
+	race.commitBlocker(t)
+
+	erasureErr := race.joinErasure(t)
+	assert.False(t, isDeadlock(erasureErr), "the erasure was aborted with 40P01: %v", erasureErr)
+	require.NoError(t, erasureErr)
+
+	remaining := func(ids ...uuid.UUID) int {
+		var n int
+		require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM channels WHERE id = ANY($1::uuid[])`,
+			pq.Array([]string{ids[0].String(), ids[1].String()})).Scan(&n))
+		return n
+	}
+	assert.Zero(t, remaining(chat1, chat2), "the erasure must delete both incomplete chats")
+	assert.Equal(t, 2, remaining(voice1, voice2), "the complete voice channels must remain")
+}
+
+// seedIncompleteChatsOfCompleteVoice creates a server of owner with member in
+// it, two complete voice channels, and a chat linked to each. member's initial
+// key distribution is unfinished for the chats only.
+func seedIncompleteChatsOfCompleteVoice(t *testing.T, db *sql.DB, owner, member uuid.UUID, voices, chats [2]uuid.UUID) {
+	t.Helper()
+	serverID := uuid.New()
+	_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'erasure-lock-parents', $2)`, serverID, owner)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO server_members (server_id, user_id) VALUES ($1, $2), ($1, $3)`, serverID, owner, member)
+	require.NoError(t, err)
+	for i := range voices {
+		_, err = db.Exec(`
+			INSERT INTO channels (id, server_id, name, type)
+			VALUES ($1, $2, 'complete-voice', 'voice')`, voices[i], serverID)
+		require.NoError(t, err)
+		_, err = db.Exec(`
+			INSERT INTO channels (id, server_id, name, type, linked_voice_channel_id)
+			VALUES ($1, $2, 'incomplete-chat', 'text', $3)`, chats[i], serverID, voices[i])
+		require.NoError(t, err)
+	}
+	_, err = db.Exec(`
+		INSERT INTO channel_initial_key_distributions (channel_id, creator_id)
+		VALUES ($1, $3), ($2, $3)`, chats[0], chats[1], member)
+	require.NoError(t, err)
+}
+
 // chatSortsFirstIDs returns two fresh ids, the first sorting before the
 // second in PostgreSQL's uuid order (byte order).
 func chatSortsFirstIDs() (chatID, voiceID uuid.UUID) {
