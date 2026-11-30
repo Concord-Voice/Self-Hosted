@@ -68,6 +68,17 @@ def docker_json(*args):
     return json.loads(docker(*args).stdout)
 
 
+def security_feature_names(options):
+    require(isinstance(options, list) and all(isinstance(option, str) for option in options),
+            "Docker Engine did not report a list of security options")
+    names = set()
+    for option in options:
+        field, _, _ = option.partition(",")
+        if re.fullmatch(r"name=[a-z0-9-]+", field):
+            names.add(field.removeprefix("name="))
+    return names
+
+
 def assert_image(reference, digest, expected_platform):
     image, = docker_json("image", "inspect", "--", reference)
     require(image["Id"] == digest, "loaded image config differs from admitted OCI config")
@@ -496,8 +507,9 @@ def main():
         os.environ.pop(variable, None)
     docker_version = output("docker", "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}")
     require(docker_version == args.platform, "Docker Engine is not running natively")
-    docker_security = docker_json("info", "--format", "{{json .SecurityOptions}}")
-    require("name=apparmor" in docker_security and "name=rootless" not in docker_security,
+    security = security_feature_names(docker_json("info", "--format", "{{json .SecurityOptions}}"))
+    print(f"Docker Engine security features: {', '.join(sorted(security)) or 'none'}", flush=True)
+    require("apparmor" in security and "rootless" not in security,
             "requires a rootful Docker Engine with AppArmor")
     root("true")
     engine_guard = Path(__file__).resolve().parents[4] / "scripts/ci/require-docker-engine.sh"

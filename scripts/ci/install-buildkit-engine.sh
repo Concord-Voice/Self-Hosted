@@ -62,3 +62,9 @@ if [[ ! -r /var/run/docker.sock || ! -w /var/run/docker.sock ]]; then
 fi
 test "$(docker info --format '{{.OSType}}')" = linux
 bash "$root/scripts/ci/require-docker-engine.sh"
+
+apparmor_enabled=$(sudo cat /sys/module/apparmor/parameters/enabled 2>/dev/null || true)
+security_options=$(docker info --format '{{json .SecurityOptions}}')
+printf 'AppArmor kernel flag: %s\n' "${apparmor_enabled:-unavailable}"
+printf 'Docker security options: %s\n' "$security_options"
+sudo aa-status --enabled
