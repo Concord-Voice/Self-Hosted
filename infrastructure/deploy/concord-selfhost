@@ -562,7 +562,7 @@ main() {
       guarded_ctl activity-history-rollback "$@"
       ;;
     down)       compose down && authority_lifecycle down ;;
-    stop)       compose stop && authority_lifecycle stop ;;
+    stop)       guarded_ctl stop && authority_lifecycle stop ;;
     status)     shift; verb_status "$@" ;;
     logs)       shift; verb_logs "$@" ;;
     health)     shift; verb_health "$@" ;;

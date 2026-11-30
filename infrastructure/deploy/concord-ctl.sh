@@ -2892,6 +2892,23 @@ voice_enforcement_rollout_preflight_media() {
   done <<<"${inventory#*$'\n'}"
 }
 
+# A completed self-host stop leaves PostgreSQL offline. Under the deploy lock,
+# an exact stopped association can confirm a no-op, never authorize a mutation.
+selfhost_stack_already_stopped() {
+  local project="$SELFHOST_STORAGE_PROJECT_NAME" ids id state media_id
+  ids="$(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$project" \
+    --format '{{.ID}}')" || return 1
+  [[ -n "$ids" ]] || return 1
+  while IFS= read -r id; do
+    [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+    state="$(docker inspect --type container --format '{{.State.Status}}' "$id")" || return 1
+    [[ "$state" == exited ]] || return 1
+  done <<<"$ids"
+  media_id="$(voice_enforcement_rollout_slot_id "$project" media-plane)" || return 1
+  voice_enforcement_rollout_association association-read "$project" media-plane \
+    --container-id "$media_id" >/dev/null
+}
+
 voice_enforcement_rollout_stop_media() {
   local inventory project slot ids
   voice_enforcement_rollout_preflight_media || return 1
@@ -8523,6 +8540,10 @@ else:
     # Stale-MinIO recovery refuses on its own faults; it runs before media retirement.
     if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]]; then
       selfhost_storage_stop_stale_minio || exit 1
+      if selfhost_stack_already_stopped; then
+        echo "Done."
+        exit 0
+      fi
     fi
     voice_enforcement_rollout_stop_media || exit 1
     # An interrupted cutover can leave the green one-off running, and stopping
@@ -8533,7 +8554,7 @@ else:
     if (( CONTROL_PLANE_BLUEGREEN )) && control_plane_bluegreen_marker_present; then
       control_plane_bluegreen_reap_green || exit 1
     fi
-    if [[ "$REDIS_CREDENTIAL_MODE" == managed ]]; then
+    if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost || "$REDIS_CREDENTIAL_MODE" == managed ]]; then
       cd "$DEPLOY_DIR" && managed_compose_mutate stop || exit 1
     else
       cd "$DEPLOY_DIR" && managed_compose_mutate down || exit 1
