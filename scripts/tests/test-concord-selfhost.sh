@@ -268,13 +268,16 @@ else
   fail "down argv wrong: $(cat "$STUB/docker.log")"
 fi
 
-# ── Test 3: 'stop' uses 'compose stop' (pause), NOT 'compose down' (teardown) ─
+# ── Test 3: 'stop' delegates to the controller in self-host production mode ─
+: >"$STUB/ctl.log"
 : >"$STUB/docker.log"
-( PATH="$STUB:$PATH" bash "$TARGET" stop )
-if grep -q -- '--profile.*services.*stop' "$STUB/docker.log" && ! grep -qw 'down' "$STUB/docker.log"; then
-  pass "stop uses compose stop (not down)"
+( PATH="$STUB:$PATH" SELFHOST_CTL_LOG="$STUB/ctl.log" \
+  CONCORD_CTL_OVERRIDE="$STUB/concord-ctl" bash "$TARGET" stop )
+if grep -qx 'mode=selfhost override=docker-compose.production.yml profiles=services argv=stop' "$STUB/ctl.log" \
+  && [[ ! -s "$STUB/docker.log" ]]; then
+  pass "stop delegates to guarded ctl before any wrapper Compose action"
 else
-  fail "stop should call compose stop, not down: $(cat "$STUB/docker.log")"
+  fail "stop bypassed guarded ctl: $(cat "$STUB/docker.log")"
 fi
 
 # ── Test 3b: up, stop and down hand the authority its turn after the stack's ─
@@ -290,11 +293,12 @@ lifecycle_log="$( bash -c '
   main down || echo "down failed"
   guarded_ctl() { echo "ctl $*"; return 1; }
   main up || echo "up failed"
+  main stop || echo "stop failed"
   guarded_ctl() { echo "ctl $*"; }
   _authority_lifecycle() { echo "authority $1"; return 1; }
   main up && echo "up ok"
 ' lifecycle "$TARGET" 2>&1 )"
-expected=$'ctl rebuild\nauthority up\ncompose stop\nauthority stop\ncompose down\nauthority down\ncompose down\ndown failed\nctl rebuild\nup failed'
+expected=$'ctl rebuild\nauthority up\nctl stop\nauthority stop\ncompose down\nauthority down\ncompose down\ndown failed\nctl rebuild\nup failed\nctl stop\nstop failed'
 expected+=$'\nctl rebuild\nauthority up\nWARNING: the stack\'s up finished, but the account-key authority\'s did not (see above)\nup ok'
 if [[ "$lifecycle_log" == "$expected" ]]; then
   pass "up, stop and down run the authority's step after the stack's, not after a failure, and only warn when it fails"
@@ -580,7 +584,7 @@ TLS_FIXTURE
 # one ordering invariant callers depend on: a media slot may be mutated only
 # after its running boot was retired and its stopped association published.
 cat >"$BEHAVIOR_ROOT/infrastructure/deploy/voice-boot-containment.py" <<'VOICE_FIXTURE'
-import json, os, sys
+import json, os, sys, time
 state = os.environ["SELFHOST_VOICE_STATE"]
 op, args = sys.argv[1], sys.argv[2:]
 with open(os.environ["SELFHOST_DOCKER_LOG"], "a") as log:
@@ -607,12 +611,21 @@ elif op == "association-invalidate":
     if os.path.exists(record): os.unlink(record)
 elif op == "association-read":
     if not os.path.exists(record): sys.exit(1)
-    print(open(record).read())
+    value = json.load(open(record))
+    if value["slot"] != opt("--slot") or value["containerId"] != opt("--container-id"): sys.exit(1)
+    print(json.dumps(value))
 elif op == "association-consume":
     if not os.path.exists(record) or json.loads(sys.stdin.read()) != json.load(open(record)): sys.exit(1)
     os.unlink(record)
 elif op == "hold-container":
     print(BOOT, flush=True)
+    if os.environ.get("STUB_STOP_OWNER_LOST") == "1":
+        deadline = time.monotonic() + 10
+        while not os.path.exists(os.path.join(state, "media-stopped")):
+            if time.monotonic() >= deadline:
+                sys.exit(2)
+            time.sleep(0.01)
+        sys.exit(1)
     for line in sys.stdin:
         if line == "verify-stopped\n":
             print("\n".join(["--node-boot-id", BOOT] + ["fixture"] * 10), flush=True)
@@ -803,8 +816,20 @@ if [[ "${1:-}" == inspect && "$*" == *'--format {{.Image}} '* ]]; then
   printf 'sha256:%s\n' "$(printf 'd%.0s' {1..64})"
   exit 0
 fi
+if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 && "$*" == \
+  'ps -a --no-trunc --filter label=com.docker.compose.project=concord-selfhost --format {{.ID}}' ]]; then
+  printf '%064d\n' 2
+  [[ ! -e "$SELFHOST_VOICE_STATE/media-created" ]] || printf '%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  exit 0
+fi
 if [[ "${1:-}" == inspect && "$*" == *'--type container --format {{.State.Status}} '* ]]; then
-  printf '%s\n' running
+  if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 && ( -e "$SELFHOST_VOICE_STATE/stack-stopped" \
+    || ( "${*: -1}" == aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      && -e "$SELFHOST_VOICE_STATE/media-stopped" ) ) ]]; then
+    printf '%s\n' exited
+  else
+    printf '%s\n' running
+  fi
   exit 0
 fi
 # Media admission is a separate daemon-wide read, not an Activity History
@@ -1018,6 +1043,11 @@ if [[ "$*" == *"voice-enforcement-rollout activate --confirm-drained"* ]]; then
   printf 'active\n' >"$SELFHOST_VOICE_STATE/activation"
   exit 0
 fi
+if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 && "$*" == *"voice-enforcement-rollout verify-retired-boot "* ]]; then
+  # A complete stop takes the database offline until the dependency stage of up.
+  [[ ! -e "$SELFHOST_VOICE_STATE/stack-stopped" ]]
+  exit $?
+fi
 if [[ "${1:-}" == compose ]]; then
   args=("${@:2}"); i=0
   while (( i < ${#args[@]} )); do
@@ -1044,6 +1074,17 @@ state["containers"][0]["running"]=True
 with open(p,"w") as out: json.dump(state,out)
 PYSTALE
         fi
+      fi
+      if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 ]]; then
+        case " ${args[*]:i} " in
+          ' stop --timeout 45 media-plane ') : >"$SELFHOST_VOICE_STATE/media-stopped" ;;
+          ' stop ')
+            : >"$SELFHOST_VOICE_STATE/stack-stopped"
+            : >"$SELFHOST_VOICE_STATE/media-stopped"
+            ;;
+          ' up '*' -- postgres ') rm -f "$SELFHOST_VOICE_STATE/stack-stopped" ;;
+          ' up '*' media-plane ') rm -f "$SELFHOST_VOICE_STATE/media-stopped" ;;
+        esac
       fi
       if [[ "${args[i]}" == up && ( " $* " == *' media-plane '* || " $* " != *' --no-deps '* ) ]]; then
         : >"$SELFHOST_VOICE_STATE/media-created"
@@ -1554,21 +1595,80 @@ else
   fail "failed activation persisted a receipt or exited 0 (rc=$selfhost_rc)"
 fi
 
-# stop → up restarts a previously activated stack via the receipt.
+# stop → stop → up models a complete Compose stop including an offline database.
 write_selfhost_contract true
 reset_selfhost_behavior true 1 '' 'cp-true\n'
-export STUB_PS_LATER=''
+export STUB_PS_LATER='' STUB_TRACK_SELFHOST_STOP=1
+export STUB_RENDER_EXTRA=',"postgres":{},"media-plane":{"depends_on":{"postgres":{"condition":"service_healthy"}}}'
 run_selfhost activity-history-activate --confirm-drained
+if [[ $selfhost_rc -ne 0 ]]; then
+  fail "stop/up fixture could not activate Activity History: $selfhost_output"
+fi
+: >"$SELFHOST_VOICE_STATE/media-created"
+: >"$SELFHOST_DOCKER_LOG"
 run_selfhost stop
+if [[ $selfhost_rc -eq 0 && -e "$SELFHOST_VOICE_STATE/association.media-plane.json" ]] \
+  && awk '/voice-boot-containment hold-container .*--slot media-plane .*--timeout-seconds 105 / { held = NR }
+    held && /compose .* stop --timeout 45 media-plane$/ { media = NR }
+    media && /voice-boot-containment association-read .*--slot media-plane/ { retired = NR }
+    retired && /compose .* stop$/ { stopped = NR }
+    /compose .* down( |$)/ { removed = 1 }
+    END { exit !stopped || removed }' "$SELFHOST_DOCKER_LOG"; then
+  pass "stop allows Docker cleanup while preserving the 45-second media signal grace and exact association"
+else
+  fail "stop did not preserve a retired media association before stopping the stack (rc=$selfhost_rc): $selfhost_output"
+fi
+
+: >"$SELFHOST_DOCKER_LOG"
+run_selfhost stop
+if [[ $selfhost_rc -eq 0 && -e "$SELFHOST_VOICE_STATE/association.media-plane.json" ]] \
+  && grep -qE 'voice-boot-containment association-read .*--slot media-plane' "$SELFHOST_DOCKER_LOG" \
+  && ! grep -qE 'compose .* (stop|down|run)( |$)' "$SELFHOST_DOCKER_LOG"; then
+  pass "repeated stop validates the already-retired media and leaves the offline stack alone"
+else
+  fail "repeated stop touched the offline stack or lost its retirement association (rc=$selfhost_rc): $selfhost_output"
+fi
+
+mv "$SELFHOST_VOICE_STATE/association.media-plane.json" "$SELFHOST_VOICE_STATE/saved-association"
+: >"$SELFHOST_DOCKER_LOG"
+run_selfhost stop
+if [[ $selfhost_rc -ne 0 ]] \
+  && grep -qF 'lacks its exact retired association' <<<"$selfhost_output" \
+  && ! grep -qE 'compose .* (stop|down|run)( |$)' "$SELFHOST_DOCKER_LOG"; then
+  pass "stop refuses a stopped media container without its exact retirement association"
+else
+  fail "stop accepted a stopped media container without its retirement association (rc=$selfhost_rc): $selfhost_output"
+fi
+mv "$SELFHOST_VOICE_STATE/saved-association" "$SELFHOST_VOICE_STATE/association.media-plane.json"
+
 : >"$SELFHOST_DOCKER_LOG"
 run_selfhost up
 if [[ $selfhost_rc -eq 0 ]] \
   && grep -qE 'compose .* build control-plane' "$SELFHOST_DOCKER_LOG" \
-  && grep -qE 'compose .* build media-plane' "$SELFHOST_DOCKER_LOG"; then
-  pass "stop → up restarts an activated gate-true stack via the durable receipt"
+  && grep -qE 'compose .* build media-plane' "$SELFHOST_DOCKER_LOG" \
+  && grep -qE 'voice-boot-containment association-consume .*--slot media-plane' "$SELFHOST_DOCKER_LOG"; then
+  pass "stop → up restarts an activated stack via its receipts after bringing PostgreSQL back"
 else
   fail "stop → up refused a previously activated deployment (rc=$selfhost_rc): $selfhost_output"
 fi
+unset STUB_TRACK_SELFHOST_STOP STUB_RENDER_EXTRA
+
+# Lose the owner after the targeted stop but before it can publish an association.
+write_selfhost_contract false
+reset_selfhost_behavior false 1 '' ''
+export STUB_TRACK_SELFHOST_STOP=1 STUB_STOP_OWNER_LOST=1
+: >"$SELFHOST_VOICE_STATE/media-created"
+run_selfhost stop
+if [[ $selfhost_rc -ne 0 && ! -e "$SELFHOST_VOICE_STATE/association.media-plane.json" ]] \
+  && grep -qxF 'voice-enforcement-rollout: media-plane stopped-media observation owner did not confirm receipt publication' <<<"$selfhost_output" \
+  && ! grep -qiE 'bad file descriptor|broken pipe' <<<"$selfhost_output" \
+  && grep -qE 'compose .* stop --timeout 45 media-plane$' "$SELFHOST_DOCKER_LOG" \
+  && ! grep -qE 'compose .* (stop$|down( |$))' "$SELFHOST_DOCKER_LOG"; then
+  pass "stop diagnoses the lost receipt acknowledgement and refuses the rest of the stack stop"
+else
+  fail "stop lost its receipt owner without the publication diagnostic (rc=$selfhost_rc): $selfhost_output"
+fi
+unset STUB_TRACK_SELFHOST_STOP STUB_STOP_OWNER_LOST
 
 # down → up restarts a previously activated stack via the receipt.
 write_selfhost_contract true
