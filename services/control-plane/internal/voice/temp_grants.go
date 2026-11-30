@@ -301,7 +301,7 @@ func (m *tempGrantManager) reconcileAmbiguousTemporaryGrant(
 		return err
 	}
 
-	rotation, removed, err := m.deleteTemporaryGrantFenceAlreadyLocked(
+	rotations, removed, err := m.deleteTemporaryGrantFenceAlreadyLocked(
 		safeCtx, tx, channelID, userID, grantXmin,
 	)
 	if err != nil {
@@ -320,7 +320,7 @@ func (m *tempGrantManager) reconcileAmbiguousTemporaryGrant(
 		m.revalidateAmbiguousTemporaryGrantSuccessor(safeCtx, serverID, channelID, plan)
 		return nil
 	}
-	m.completeTemporaryGrantRevocation(safeCtx, serverID, channelID, userID, plan, rotation)
+	m.completeTemporaryGrantRevocation(safeCtx, serverID, channelID, userID, plan, rotations)
 	return nil
 }
 
@@ -391,7 +391,7 @@ func (m *tempGrantManager) revokeTemporaryChannelAccess(ctx context.Context, ser
 }
 
 func (m *tempGrantManager) revokeTemporaryChannelAccessWithCredential(ctx context.Context, serverID, channelID, userID string, authorization temporaryGrantAuthorization) (bool, error) {
-	plan, rotation, removed, err := m.deleteTemporaryGrantWithCapture(ctx, serverID, channelID, userID, authorization)
+	plan, rotations, removed, err := m.deleteTemporaryGrantWithCapture(ctx, serverID, channelID, userID, authorization)
 	if err != nil {
 		return false, err
 	}
@@ -400,7 +400,7 @@ func (m *tempGrantManager) revokeTemporaryChannelAccessWithCredential(ctx contex
 		// Total no-op: no capture is dispatched, no viewer is disconnected.
 		return false, nil
 	}
-	m.completeTemporaryGrantRevocation(ctx, serverID, channelID, userID, plan, rotation)
+	m.completeTemporaryGrantRevocation(ctx, serverID, channelID, userID, plan, rotations)
 	return true, nil
 }
 
@@ -472,7 +472,7 @@ func (m *tempGrantManager) revokeOrphanedTemporaryChannelAccess(
 	if err := m.captureTemporaryGrantVisibility(ctx, tx, plan); err != nil {
 		return false, err
 	}
-	rotation, removed, err := m.deleteTemporaryGrantAlreadyLocked(ctx, tx, channelID, userID, "")
+	rotations, removed, err := m.deleteTemporaryGrantAlreadyLocked(ctx, tx, channelID, userID, "")
 	if err != nil {
 		return false, err
 	}
@@ -484,7 +484,7 @@ func (m *tempGrantManager) revokeOrphanedTemporaryChannelAccess(
 	}
 	closeAudienceFence()
 	if removed {
-		m.completeTemporaryGrantRevocation(ctx, serverID, channelID, userID, plan, rotation)
+		m.completeTemporaryGrantRevocation(ctx, serverID, channelID, userID, plan, rotations)
 	}
 	return removed, nil
 }
@@ -536,17 +536,46 @@ func (m *tempGrantManager) completeAmbiguousTemporaryGrantRevocation(
 			m.hub.RevalidateChannelSubscriptions(serverUUID, channelUUID)
 		}
 	}
+	m.revalidateLinkedChatSubscriptions(safeCtx, serverID, channelID)
 	m.publishForceDisconnect(channelID, userID)
+}
+
+// revalidateLinkedChatSubscriptions revalidates the WebSocket subscribers of
+// channelID's linked chat, found on the pool. After an ambiguous commit the
+// chat's key may have been revoked, and its subscriptions are keyed by the
+// chat's own ID (#467, §6.11). A failed lookup is logged and never blocks the
+// other fail-closed effects.
+func (m *tempGrantManager) revalidateLinkedChatSubscriptions(ctx context.Context, serverID, channelID string) {
+	if m.hub == nil || m.db == nil {
+		return
+	}
+	serverUUID, err := uuid.Parse(serverID)
+	if err != nil {
+		return
+	}
+	chatIDs, err := rbac.LinkedChatIDs(ctx, m.db, serverID, []string{channelID})
+	if err != nil {
+		m.log.Error("temp revoke ambiguous linked chat lookup", "error", err, "failure_class", "linked_chat_lookup", "channel_id", channelID, "server_id", serverID)
+		return
+	}
+	for _, chatID := range chatIDs {
+		if chatUUID, chatErr := uuid.Parse(chatID); chatErr == nil {
+			m.hub.RevalidateChannelSubscriptions(serverUUID, chatUUID)
+		}
+	}
 }
 
 // completeTemporaryGrantRevocation performs only post-commit effects for a
 // temporary-grant deletion. The durable override/key changes are already
-// committed by deleteTemporaryGrantAlreadyLocked before this runs.
+// committed by deleteTemporaryGrantAlreadyLocked before this runs. rotations
+// holds the voice channel's rotation, then its linked chat's when the user
+// lost the chat too (#467, L8); the chat gets the same subscriber, key and
+// directed effects as the voice channel.
 func (m *tempGrantManager) completeTemporaryGrantRevocation(
 	ctx context.Context,
 	serverID, channelID, userID string,
 	plan rbac.PresenceRecheckPlan,
-	rotation *keyrotation.Rotation,
+	rotations []keyrotation.Rotation,
 ) {
 	m.presenceExecute(plan)
 	safeCtx, cancel := detachedTempGrantContext(ctx)
@@ -555,18 +584,21 @@ func (m *tempGrantManager) completeTemporaryGrantRevocation(
 	if err := m.resolver.InvalidateChannel(safeCtx, serverID, channelID); err != nil {
 		m.log.Error("temp revoke: cache invalidate", "error", err, "channel_id", channelID, "server_id", serverID)
 	}
+	revokedChannelIDs := temporaryGrantRevokedChannelIDs(channelID, rotations)
 	if m.hub != nil {
 		if serverUUID, serverErr := uuid.Parse(serverID); serverErr == nil {
-			if channelUUID, channelErr := uuid.Parse(channelID); channelErr == nil {
-				m.hub.RevalidateChannelSubscriptions(serverUUID, channelUUID)
+			for _, revokedChannelID := range revokedChannelIDs {
+				if channelUUID, channelErr := uuid.Parse(revokedChannelID); channelErr == nil {
+					m.hub.RevalidateChannelSubscriptions(serverUUID, channelUUID)
+				}
 			}
 		}
 	}
 
 	// P2: the committed CSK rotation is best-effort to deliver; the durable
 	// revocation record and key-material purge already committed atomically.
-	if rotation != nil {
-		if err := m.rotator.BroadcastContext(safeCtx, *rotation); err != nil {
+	for _, rotation := range rotations {
+		if err := m.rotator.BroadcastContext(safeCtx, rotation); err != nil {
 			m.log.Error("temp revoke key revocation delivery failed", "failure_class", "key_revocation_delivery")
 		}
 	}
@@ -581,18 +613,33 @@ func (m *tempGrantManager) completeTemporaryGrantRevocation(
 	if parseErr != nil {
 		m.log.Error("temp revoke: invalid user UUID for directed broadcast", "error", parseErr, "user_id", userID)
 	} else if m.hub != nil {
-		if !m.hub.BroadcastToUserContext(safeCtx, userUUID, websocket.OutgoingMessage{
-			Type: "channel_access_revoked",
-			Data: map[string]interface{}{
-				"channel_id": channelID,
-				"server_id":  serverID,
-				"reason":     revokeReason,
-			},
-		}) {
-			m.log.Error("temp revoke directed delivery failed", "failure_class", "channel_access_revoked_delivery")
+		for _, revokedChannelID := range revokedChannelIDs {
+			if !m.hub.BroadcastToUserContext(safeCtx, userUUID, websocket.OutgoingMessage{
+				Type: "channel_access_revoked",
+				Data: map[string]interface{}{
+					"channel_id": revokedChannelID,
+					"server_id":  serverID,
+					"reason":     revokeReason,
+				},
+			}) {
+				m.log.Error("temp revoke directed delivery failed", "failure_class", "channel_access_revoked_delivery")
+			}
 		}
 	}
 
+}
+
+// temporaryGrantRevokedChannelIDs returns channelID, then the channel of every
+// other rotation: the linked chat whose key the revocation also took (#467, L8).
+func temporaryGrantRevokedChannelIDs(channelID string, rotations []keyrotation.Rotation) []string {
+	revoked := make([]string, 0, len(rotations)+1)
+	revoked = append(revoked, channelID)
+	for _, rotation := range rotations {
+		if rotation.ChannelID != channelID {
+			revoked = append(revoked, rotation.ChannelID)
+		}
+	}
+	return revoked
 }
 
 // deleteTemporaryGrantWithCapture runs the is_temporary DELETE atomically with
@@ -602,7 +649,7 @@ func (m *tempGrantManager) completeTemporaryGrantRevocation(
 func (m *tempGrantManager) deleteTemporaryGrantWithCapture(
 	ctx context.Context,
 	serverID, channelID, userID string, authorization temporaryGrantAuthorization,
-) (plan rbac.PresenceRecheckPlan, rotation *keyrotation.Rotation, removed bool, returnErr error) {
+) (plan rbac.PresenceRecheckPlan, rotations []keyrotation.Rotation, removed bool, returnErr error) {
 	parsedUserID, err := uuid.Parse(userID)
 	if err != nil || parsedUserID == uuid.Nil {
 		return nil, nil, false, errors.New("invalid temporary grant user")
@@ -649,7 +696,7 @@ func (m *tempGrantManager) deleteTemporaryGrantWithCapture(
 	if err := m.captureTemporaryGrantVisibility(ctx, tx, plan); err != nil {
 		return nil, nil, false, err
 	}
-	rotation, removed, err = m.deleteTemporaryGrantAlreadyLocked(
+	rotations, removed, err = m.deleteTemporaryGrantAlreadyLocked(
 		ctx, tx, channelID, userID, authorization.actorID,
 	)
 	if err != nil {
@@ -661,7 +708,7 @@ func (m *tempGrantManager) deleteTemporaryGrantWithCapture(
 		}
 		return nil, nil, false, fmt.Errorf("temp revoke commit: %w", err)
 	}
-	return plan, rotation, removed, nil
+	return plan, rotations, removed, nil
 }
 
 // prepareTemporaryGrantCapture builds the pre-mutation visibility plan outside
@@ -702,12 +749,13 @@ func (m *tempGrantManager) captureTemporaryGrantVisibility(
 // temporary-grant revocation. Callers must already hold the server visibility
 // lock and, for terminal voice cleanup, the exact user lifecycle lock. The
 // keyrotation record takes the channel lock last, preserving the global order:
-// visibility -> lifecycle -> channel.
+// visibility -> lifecycle -> channel -> linked chat. It returns the voice
+// channel's rotation first, then the linked chat's, if any (#467, L8).
 func (m *tempGrantManager) deleteTemporaryGrantAlreadyLocked(
 	ctx context.Context,
 	tx *sql.Tx,
 	channelID, userID, actorID string,
-) (*keyrotation.Rotation, bool, error) {
+) ([]keyrotation.Rotation, bool, error) {
 	res, err := tx.ExecContext(ctx,
 		`DELETE FROM channel_permission_overrides
 		 WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2
@@ -729,17 +777,46 @@ func (m *tempGrantManager) deleteTemporaryGrantAlreadyLocked(
 	if err != nil {
 		return nil, false, fmt.Errorf("temp revoke record key revocation and purge: %w", err)
 	}
-	return rotation, true, nil
+	rotations, err := m.appendLinkedChatRotationTx(ctx, tx, channelID, actorID, userID, rotation)
+	if err != nil {
+		return nil, false, fmt.Errorf("temp revoke linked chat key: %w", err)
+	}
+	return rotations, true, nil
+}
+
+// appendLinkedChatRotationTx follows a temporary grant's voice key revocation
+// with its linked chat's, when the user no longer sees the chat (#467, L8).
+// The voice revocation already holds the voice channel's row, so the chat is
+// locked after it (D16, §6.12 rule b). The voice rotation comes first.
+func (m *tempGrantManager) appendLinkedChatRotationTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	channelID, actorID, userID string,
+	voiceRotation *keyrotation.Rotation,
+) ([]keyrotation.Rotation, error) {
+	rotations := make([]keyrotation.Rotation, 0, 2)
+	if voiceRotation != nil {
+		rotations = append(rotations, *voiceRotation)
+	}
+	chatRotation, err := m.resolver.RevokeLinkedChatKeyIfDeniedTx(ctx, tx, channelID, revokeReason, actorID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if chatRotation != nil {
+		rotations = append(rotations, *chatRotation)
+	}
+	return rotations, nil
 }
 
 // deleteTemporaryGrantFenceAlreadyLocked is the ambiguous-grant recovery
 // variant. It preserves the normal cleanup's durable atomicity while making a
-// later refresh or permanent override a strict no-op.
+// later refresh or permanent override a strict no-op. Its rotations are in the
+// same order as deleteTemporaryGrantAlreadyLocked's.
 func (m *tempGrantManager) deleteTemporaryGrantFenceAlreadyLocked(
 	ctx context.Context,
 	tx *sql.Tx,
 	channelID, userID, grantXmin string,
-) (*keyrotation.Rotation, bool, error) {
+) ([]keyrotation.Rotation, bool, error) {
 	res, err := tx.ExecContext(ctx,
 		`DELETE FROM channel_permission_overrides
 		 WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2
@@ -762,7 +839,11 @@ func (m *tempGrantManager) deleteTemporaryGrantFenceAlreadyLocked(
 	if err != nil {
 		return nil, false, fmt.Errorf("temp grant fenced revoke record key revocation and purge: %w", err)
 	}
-	return rotation, true, nil
+	rotations, err := m.appendLinkedChatRotationTx(ctx, tx, channelID, "", userID, rotation)
+	if err != nil {
+		return nil, false, fmt.Errorf("temp grant fenced revoke linked chat key: %w", err)
+	}
+	return rotations, true, nil
 }
 
 func (m *tempGrantManager) presenceExecute(plan rbac.PresenceRecheckPlan) {

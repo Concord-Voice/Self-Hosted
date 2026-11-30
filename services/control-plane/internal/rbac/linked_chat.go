@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/gin-gonic/gin"
 	"github.com/lib/pq"
@@ -249,6 +250,50 @@ func linkedChatFenceOrder(channelIDs, chatIDs []string) []string {
 		}
 	}
 	return append(union, chatIDs...)
+}
+
+// lockLinkedChatQuery locks one voice channel's linked chat. A voice channel
+// has at most one (idx_channels_linked_voice), so it locks one row at most.
+const lockLinkedChatQuery = `
+	SELECT id, server_id FROM channels
+	WHERE linked_voice_channel_id = $1
+	FOR UPDATE`
+
+// RevokeLinkedChatKeyIfDeniedTx revokes userID's key for the linked chat of
+// voiceChannelID after a temporary voice grant ends (#467, L8, §6.8). It
+// returns nil when the voice channel has no chat, or when userID still sees
+// the chat, which is when they still see the voice channel. Otherwise it
+// records the chat's key revocation and purges userID's wrapped key and
+// pending request for the chat, in tx.
+//
+// The caller already holds the voice channel's row: the voice channel's own
+// key revocation locks it first. So the chat is locked after its voice
+// channel, the one later channel row lock D16 allows (§6.12, rule b). When
+// that revocation deleted an incomplete voice channel, the chat went with it
+// and this returns nil.
+func (r *Resolver) RevokeLinkedChatKeyIfDeniedTx(ctx context.Context, tx *sql.Tx, voiceChannelID, reason, actorID, userID string) (*keyrotation.Rotation, error) {
+	var chatID, serverID string
+	err := tx.QueryRowContext(ctx, lockLinkedChatQuery, voiceChannelID).Scan(&chatID, &serverID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock linked chat: %w", err)
+	}
+	viewers, err := r.FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, chatID, []string{userID})
+	if err != nil {
+		return nil, fmt.Errorf("check linked chat visibility: %w", err)
+	}
+	if len(viewers) > 0 {
+		return nil, nil
+	}
+	rotation, err := keyrotation.RecordKeyRevocationAndPurgeUserTx(
+		ctx, tx, r.CanDistributeChannelKeyTx, chatID, reason, actorID, userID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("revoke linked chat key: %w", err)
+	}
+	return rotation, nil
 }
 
 // LinkedChatIDs returns the linked chats of the given channels, sorted by id,

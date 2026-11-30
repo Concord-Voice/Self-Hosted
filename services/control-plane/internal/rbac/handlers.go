@@ -2584,7 +2584,7 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 
 func (h *Handler) completeChannelOverrideWrite(ctx context.Context, req channelOverrideRequest, plan PresenceRecheckPlan, state channelOverrideWriteState) {
 	if state.revocationReady && state.targetLostView {
-		h.completeSupersededTemporaryGrant(ctx, req.serverID, req.channelID, req.request.TargetID, plan, state.rotation)
+		h.completeSupersededTemporaryGrant(ctx, req.serverID, req.channelID, req.request.TargetID, plan, state.rotation, state.chatRotation)
 		return
 	}
 	if !state.supersededTemporaryGrant {
@@ -2618,6 +2618,7 @@ type channelOverrideWriteState struct {
 	supersededTemporaryGrant bool
 	targetLostView           bool
 	rotation                 *keyrotation.Rotation
+	chatRotation             *keyrotation.Rotation // the linked chat's, when the target lost it too (#467, L8)
 	ordinaryRotations        []keyrotation.Rotation
 	ordinaryDeniedByChannel  map[string][]string
 	// administratorStrips are the legacy bit-62 rows the ordinary path
@@ -2799,6 +2800,14 @@ func (h *Handler) recordSupersededTemporaryGrantTx(ctx context.Context, tx *sql.
 	)
 	if err != nil {
 		return fmt.Errorf("revoke superseded temporary grant access: %w", err)
+	}
+	// The voice revocation holds the voice row, and lockChannelOverrideAuthority
+	// already holds the chat after it (#467, D7, D16).
+	state.chatRotation, err = h.resolver.RevokeLinkedChatKeyIfDeniedTx(
+		ctx, tx, channelID, "temp_access_revoked", userID, targetID,
+	)
+	if err != nil {
+		return fmt.Errorf("revoke superseded temporary grant linked chat access: %w", err)
 	}
 	state.revocationReady = true
 	return nil
@@ -3146,12 +3155,14 @@ func (h *Handler) revalidateChannelSubscribers(serverID, channelID string) {
 }
 
 // completeSupersededTemporaryGrant delivers effects only after the permanent
-// override, key revocation, and user-key purge committed together.
+// override, key revocation, and user-key purge committed together. A non-nil
+// chatRotation is the linked chat's revocation from the same transaction
+// (#467, L8): the chat gets the same effects as the voice channel.
 func (h *Handler) completeSupersededTemporaryGrant(
 	ctx context.Context,
 	serverID, channelID, userID string,
 	plan PresenceRecheckPlan,
-	rotation *keyrotation.Rotation,
+	rotation, chatRotation *keyrotation.Rotation,
 ) {
 	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -3161,13 +3172,25 @@ func (h *Handler) completeSupersededTemporaryGrant(
 	h.recheckVoiceChannel(serverID, channelID)
 	h.presenceExecute(plan)
 	h.revalidateChannelSubscribers(serverID, channelID)
+	revokedChannelIDs := []string{channelID}
+	rotations := make([]keyrotation.Rotation, 0, 2)
 	if rotation != nil {
+		rotations = append(rotations, *rotation)
+	}
+	if chatRotation != nil {
+		h.revalidateChannelSubscribers(serverID, chatRotation.ChannelID)
+		revokedChannelIDs = append(revokedChannelIDs, chatRotation.ChannelID)
+		rotations = append(rotations, *chatRotation)
+	}
+	if len(rotations) > 0 {
 		rotator := keyrotation.NewContextRotator(
 			h.db, h.log, h.resolver.CanDistributeChannelKeyTx,
 			websocket.KeyRevocationContextBroadcaster(h.hub),
 		)
-		if err := rotator.BroadcastContext(safeCtx, *rotation); err != nil {
-			h.log.Error("superseded temporary grant key revocation delivery failed", "failure_class", "key_revocation_delivery")
+		for _, committed := range rotations {
+			if err := rotator.BroadcastContext(safeCtx, committed); err != nil {
+				h.log.Error("superseded temporary grant key revocation delivery failed", "failure_class", "key_revocation_delivery")
+			}
 		}
 	}
 	if h.hub == nil {
@@ -3178,21 +3201,24 @@ func (h *Handler) completeSupersededTemporaryGrant(
 		h.log.Error("invalid superseded temporary grant user", "error", err, "user_id", userID)
 		return
 	}
-	if !h.hub.BroadcastToUserContext(safeCtx, userUUID, websocket.OutgoingMessage{
-		Type: "channel_access_revoked",
-		Data: map[string]interface{}{
-			"channel_id": channelID,
-			"server_id":  serverID,
-			"reason":     "temp_access_revoked",
-		},
-	}) {
-		h.log.Error("superseded temporary grant directed delivery failed", "failure_class", "channel_access_revoked_delivery")
+	for _, revokedChannelID := range revokedChannelIDs {
+		if !h.hub.BroadcastToUserContext(safeCtx, userUUID, websocket.OutgoingMessage{
+			Type: "channel_access_revoked",
+			Data: map[string]interface{}{
+				"channel_id": revokedChannelID,
+				"server_id":  serverID,
+				"reason":     "temp_access_revoked",
+			},
+		}) {
+			h.log.Error("superseded temporary grant directed delivery failed", "failure_class", "channel_access_revoked_delivery")
+		}
 	}
 }
 
 // completeAmbiguousSupersededTemporaryGrant runs only idempotent fail-closed
 // effects: the transaction may have committed, but its local rotation must not
-// be announced until a durable delivery rail exists.
+// be announced until a durable delivery rail exists. The linked chat's key may
+// have been revoked too (#467, L8), so its subscribers are rechecked as well.
 func (h *Handler) completeAmbiguousSupersededTemporaryGrant(ctx context.Context, serverID, channelID string) {
 	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -3201,6 +3227,7 @@ func (h *Handler) completeAmbiguousSupersededTemporaryGrant(ctx context.Context,
 	}
 	h.recheckVoiceChannel(serverID, channelID)
 	h.revalidateChannelSubscribers(serverID, channelID)
+	h.revalidateLinkedChatSubscribers(safeCtx, serverID, []string{channelID})
 }
 
 func (h *Handler) revalidateServerSubscribers(serverID string) {
