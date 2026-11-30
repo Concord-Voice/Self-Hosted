@@ -428,19 +428,15 @@ func readChannelOverridePriorRowPreCheck(
 // under lacksBit30's own rule (enrollmentCouldGrantManagePermissions).
 // EnrollmentDenial reads raw bit 62 as every permission, so a legacy
 // channel-override allow of bit 62 would otherwise earn the enrollment answer,
-// and the member would still get the 403 after enrolling. A read failure in
-// that check is a delegationCheckFailure: the pool falls through, the
-// transaction answers 500.
+// and the member would still get the 403 after enrolling. That check runs
+// first, on every bit-30 denial, and the bit-30 EnrollmentDenial only when it
+// holds, as channelManageChannelsDenial orders them: the reads a denial makes
+// then depend on the actor's own permissions, never on whether the server
+// enforces MFA (A.7). A read failure in that check is a
+// delegationCheckFailure: the pool falls through, the transaction answers 500.
 func (h *Handler) delegatedEntryDenial(ctx context.Context, q rowsQuerier, serverID, channelID, actorID string) error {
 	if e := EnrollmentDenial(ctx, q, serverID, "", actorID, PermManageChannels); e != nil {
 		return e
-	}
-	e := EnrollmentDenial(ctx, q, serverID, channelID, actorID, PermManageChannelPermissions)
-	if e == nil {
-		return nil
-	}
-	if e.Status != http.StatusForbidden {
-		return e // EnrollmentDenial's 500 for a failed read.
 	}
 	lifts, err := h.enrollmentCouldGrantManagePermissions(ctx, q, serverID, channelID, actorID)
 	if err != nil {
@@ -449,7 +445,10 @@ func (h *Handler) delegatedEntryDenial(ctx context.Context, q rowsQuerier, serve
 	if !lifts {
 		return nil
 	}
-	return e
+	if e := EnrollmentDenial(ctx, q, serverID, channelID, actorID, PermManageChannelPermissions); e != nil {
+		return e
+	}
+	return nil
 }
 
 // enrollmentCouldGrantManagePermissions reports whether the actor would hold
