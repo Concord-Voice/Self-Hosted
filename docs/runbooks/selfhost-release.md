@@ -41,6 +41,43 @@ media-frame v6 constant but predates the owned-server preview introduced by
 source preflight evidence; it neither changes this hold nor authorizes a tag,
 archive, draft, or publication update.
 
+After the guest bootstrap fix, the protected Ubuntu retest reached the
+installer and produced a validated failure receipt for the same archive.
+[Retest `46471959338`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46471959338/attempts/1).
+
+## v0.4.1-beta.1 publication decision
+
+**2026-11-30 — HOLD.** Keep the beta in draft until
+[#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) passes.
+Release-Ops verified the candidate and created the GitHub draft.
+
+- Tag `v0.4.1-beta.1` points to `5a13ba1ec540fdfbd39c7d8c6040ba7864f9d768`.
+- The SHA-256 of the official `concord-selfhost-0.4.1-beta.1.tar.gz` is
+  `b9552f4fce742b71f40dc01960df4618a69a705029ca82dd74e993e8217e16e2`.
+  The archive, manifest, checksums, and SBOM passed attestation verification
+  against the exact tag, source SHA, and build attempt.
+  [Release build `46478904623`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46478904623/attempts/1),
+  [artifact `15406238483`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46478904623/artifacts/15406238483).
+- An independent build from the tagged tree reproduced the uncompressed tar
+  byte for byte at SHA-256
+  `cd4e5d3e1924b17895b236be134c8e2a652396d4c14ffbdd4484e14813608048`
+  and the manifest at SHA-256
+  `d7edb729e978358854892cc1776a954152389b4e37dcd34a15493326847b1cb2`.
+  Gzip output can vary across compressor builds. Bind acceptance evidence to
+  the official compressed archive digest above.
+
+| Acceptance check | Result |
+|---|---|
+| Protected-main Ubuntu 24.04 amd64 acceptance | Failed at `render/port_posture` with `COMMAND_FAILED` after the host prerequisites and invalid installer input checks passed. The cause is unverified. The run recorded no runtime checks. [Run `46479359118`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/attempts/1) · [Validated failure artifact `15406789905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/artifacts/15406789905) |
+| Local Ubuntu 24.04 arm64 installer | The exact archive passed preflight, rejected invalid input, wrote a mode-0600 `.env`, and refused immediate reinstall without changing it. The VM initially had a DNS client occupying a required UDP port. Reserving the media UDP ranges for application listeners and releasing the existing DNS socket cleared the conflict. |
+| Local runtime and Desktop | All seven services started on a 16 GiB VM. Verified nginx API and media signaling, media readiness protocol 4, and the served coturn TLS leaf. Two isolated dev clients selected Self-Hosted and reached sign-in. |
+| Local firewall and temporary ingress | UFW was active with the documented rules and scoped SSH. IPv4 Docker DNAT carried the expected media and TURN ports. The app HTTP ports were loopback-only, and datastore ports were unpublished. A temporary Cloudflare hostname resolved publicly and returned both nginx and control-plane HTTPS health. The tunnel was stopped. |
+| Public ingress and firewall | Awaiting reviewed ingress evidence and provider firewall, NAT, DNS, and external listener observations on a disposable public host. |
+| Public lifecycle | Awaiting the remaining [public acceptance checks](selfhost-public-acceptance.md), including Desktop client checks and an archive update, backup, and recovery rehearsal. |
+
+The beta evidence is retained in the private release-evidence directory under
+`selfhost74-beta-readiness/v0.4.1-beta.1`.
+
 ## What the tag builds
 
 `.github/workflows/release.yml` runs on a `v*` tag push. It:
@@ -53,8 +90,9 @@ archive, draft, or publication update.
 3. Exports the tracked files at the tagged commit with `git archive`, then runs
    `scripts/release/selfhost-bundle.py build` and `verify`. The outputs are
    `concord-selfhost-<version>.tar.gz`, `selfhost-manifest.json` and
-   `SHA256SUMS`. The archive is deterministic: sorted paths, owner 0:0, modes
-   0644/0755, and the commit time as every member's mtime. The manifest
+   `SHA256SUMS`. The tar payload is deterministic, with sorted paths, owner 0:0, modes
+   0644/0755, and the commit time as every member's mtime. The attestation
+   identifies the compressed archive produced by the release build. The manifest
    (`selfhost-bundle/v2`) records the version, tag, source SHA and the SHA-256
    of every file.
 4. In a separate job with no `id-token`, scans the same exported tree with
