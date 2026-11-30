@@ -7,6 +7,7 @@ Callers must discard environment and command output before invoking it.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -627,6 +628,43 @@ _BUNDLE_KEYS = {"schema", "alpha_sha", "public_sha", "bundle_sha256", "staging",
                 "run_id", "archive_path", "manifest_path"}
 _BUNDLE_EVIDENCE_KEYS = (_EVIDENCE_KEYS - {"candidate_sha"}) | {
     "alpha_sha", "public_sha", "bundle_sha256", "staging"}
+_ATTESTED_IDENTITY_SCHEMA = "selfhost-bundle-identity/v2"
+_ATTESTED_EVIDENCE_SCHEMA = "selfhost-bundle-acceptance/v3"
+_ATTESTED_ARTIFACTS = {
+    "archive_path": "bundle_sha256",
+    "manifest_path": "manifest_sha256",
+    "sums_path": "sums_sha256",
+    "sbom_path": "sbom_sha256",
+}
+_ATTESTED_RUN_KEYS = {"build_run_id", "build_run_attempt", "artifact_id",
+                      "acceptance_run_id", "acceptance_run_attempt"}
+_ATTESTED_CLAIM_KEYS = ({"tag", "version", "source_sha", "acceptance_sha"}
+                        | _ATTESTED_RUN_KEYS | set(_ATTESTED_ARTIFACTS.values()))
+_ATTESTED_IDENTITY_KEYS = {"schema"} | _ATTESTED_CLAIM_KEYS | set(_ATTESTED_ARTIFACTS)
+_ATTESTED_EVIDENCE_KEYS = (_EVIDENCE_KEYS - {"candidate_sha", "run_id"}) | _ATTESTED_CLAIM_KEYS
+_ATTESTED_SUCCESS_CHECKS = Counter({
+    ("host", "host_floors"): 2,
+    ("tools", "tool_versions"): 1,
+    ("render", "evidence_safety"): 1,
+    ("render", "port_posture"): 1,
+    ("render", "coturn_mount"): 2,
+    ("render", "host_capacity"): 1,
+    ("render", "local_only"): 2,
+    ("observe", "selected_stack"): 1,
+    ("observe", "port_posture"): 1,
+    ("observe", "coturn_mount"): 1,
+    ("observe", "disabled_agent"): 1,
+    ("observe", "delivered_tls_metadata"): 1,
+    ("observe", "served_tls_leaf"): 1,
+    ("observe", "local_only"): 1,
+    ("lifecycle", "selected_stack"): 2,
+    ("lifecycle", "evidence_safety"): 3,
+    ("lifecycle", "stopped_health"): 1,
+    ("lifecycle", "data_survives_restart"): 2,
+    ("lifecycle", "plain_down_preserves_volumes"): 1,
+    ("privacy", "evidence_safety"): 2,
+})
+_RELEASE_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
 def _canonical_hex(value: Any, length: int) -> bool:
@@ -645,6 +683,19 @@ def _bundle_claims(value: dict, code: str) -> None:
     if (type(stage["run_id"]) is not int or stage["run_id"] <= 0
             or not _canonical_hex(stage["parent_sha"], 40)
             or not _canonical_hex(stage["artifact_sha256"], 64)):
+        _fail(code)
+
+
+def _attested_bundle_claims(value: dict, code: str) -> None:
+    version = value["version"]
+    if (not isinstance(version, str) or not _RELEASE_VERSION_RE.fullmatch(version)
+            or value["tag"] != f"v{version}"):
+        _fail(code)
+    if any(not _canonical_hex(value[key], 40) for key in ("source_sha", "acceptance_sha")):
+        _fail(code)
+    if any(type(value[key]) is not int or value[key] <= 0 for key in _ATTESTED_RUN_KEYS):
+        _fail(code)
+    if any(not _canonical_hex(value[key], 64) for key in _ATTESTED_ARTIFACTS.values()):
         _fail(code)
 
 
@@ -674,31 +725,69 @@ def _regular_bytes(path: Path) -> bytes:
         return stream.read()
 
 
+def _attested_artifacts(identity: dict, code: str) -> tuple[bytes, bytes]:
+    names = {
+        "archive_path": f"concord-selfhost-{identity['version']}.tar.gz",
+        "manifest_path": "selfhost-manifest.json",
+        "sums_path": "SHA256SUMS",
+        "sbom_path": f"concord-selfhost-{identity['tag']}.cdx.json",
+    }
+    contents = {}
+    for key, name in names.items():
+        value = identity[key]
+        if not isinstance(value, str):
+            _fail(code)
+        path = Path(value)
+        if path.name != name:
+            _fail(code)
+        data = _regular_bytes(path)
+        if hashlib.sha256(data).hexdigest() != identity[_ATTESTED_ARTIFACTS[key]]:
+            _fail(code)
+        contents[key] = data
+    expected_sums = "".join(f"{identity[_ATTESTED_ARTIFACTS[key]]}  {names[key]}\n"
+                            for key in ("archive_path", "manifest_path")).encode("ascii")
+    if contents["sums_path"] != expected_sums:
+        _fail(code)
+    return contents["archive_path"], contents["manifest_path"]
+
+
 def verify_bundle_identity(path: Path, workspace: Path) -> tuple[dict, set[str]]:
     """Bind adapter identities to actual archive, manifest and unpacked payload bytes."""
     code = "BUNDLE_IDENTITY_INVALID"
     try:
-        identity = _mapping(_unique_json(_regular_bytes(path)), code, _BUNDLE_KEYS, _BUNDLE_KEYS)
-        if identity["schema"] != "selfhost-bundle-identity/v1":
-            _fail(code)
-        _bundle_claims(identity, code)
-        for key in ("archive_path", "manifest_path"):
-            if not isinstance(identity[key], str):
+        identity = _mapping(_unique_json(_regular_bytes(path)), code)
+        schema = identity.get("schema")
+        if schema == _ATTESTED_IDENTITY_SCHEMA:
+            _mapping(identity, code, _ATTESTED_IDENTITY_KEYS, _ATTESTED_IDENTITY_KEYS)
+            _attested_bundle_claims(identity, code)
+            archive_bytes, manifest_bytes = _attested_artifacts(identity, code)
+            manifest_schema = "selfhost-bundle/v2"
+            tag_prefix = "v"
+            identity_keys = {"source_sha", "version", "tag"}
+        elif schema == "selfhost-bundle-identity/v1":
+            _mapping(identity, code, _BUNDLE_KEYS, _BUNDLE_KEYS)
+            _bundle_claims(identity, code)
+            for key in ("archive_path", "manifest_path"):
+                if not isinstance(identity[key], str):
+                    _fail(code)
+            archive_bytes = _regular_bytes(Path(identity["archive_path"]))
+            if hashlib.sha256(archive_bytes).hexdigest() != identity["bundle_sha256"]:
                 _fail(code)
-        archive_path = Path(identity["archive_path"])
-        archive_bytes = _regular_bytes(archive_path)
-        if hashlib.sha256(archive_bytes).hexdigest() != identity["bundle_sha256"]:
+            manifest_bytes = _regular_bytes(Path(identity["manifest_path"]))
+            manifest_schema = "selfhost-bundle/v1"
+            tag_prefix = "selfhost-v"
+            identity_keys = {"alpha_sha", "public_sha"}
+        else:
             _fail(code)
-        manifest_bytes = _regular_bytes(Path(identity["manifest_path"]))
-        keys = {"schema", "tag", "version", "alpha_sha", "public_sha", "root", "profile", "files"}
+        keys = {"schema", "tag", "version", "root", "profile", "files"} | identity_keys
         manifest = _mapping(_unique_json(manifest_bytes), code, keys, keys)
         version = manifest["version"]
-        if (not isinstance(version, str) or re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version) is None
-                or manifest["schema"] != "selfhost-bundle/v1"
-                or manifest["tag"] != "selfhost-v" + version
+        if (not isinstance(version, str) or not _RELEASE_VERSION_RE.fullmatch(version)
+                or manifest["schema"] != manifest_schema
+                or manifest["tag"] != tag_prefix + version
                 or manifest["root"] != "concord-selfhost-" + version
                 or workspace.name != manifest["root"] or manifest["profile"] != "services"
-                or any(manifest[key] != identity[key] for key in ("alpha_sha", "public_sha"))):
+                or any(manifest[key] != identity[key] for key in identity_keys)):
             _fail(code)
         files = _mapping(manifest["files"], code)
         if not files or list(files) != sorted(files):
@@ -763,16 +852,23 @@ def verify_bundle_identity(path: Path, workspace: Path) -> tuple[dict, set[str]]
 
 
 def _validate_evidence(record: dict) -> dict:
-    bundle = record.get("schema") == "selfhost-bundle-acceptance/v2"
-    keys = _BUNDLE_EVIDENCE_KEYS if bundle else _EVIDENCE_KEYS
-    record = _mapping(record, "EVIDENCE_INVALID", keys, keys)
-    if bundle:
+    record = _mapping(record, "EVIDENCE_INVALID")
+    schema = record.get("schema")
+    if schema == _ATTESTED_EVIDENCE_SCHEMA:
+        _mapping(record, "EVIDENCE_INVALID", _ATTESTED_EVIDENCE_KEYS, _ATTESTED_EVIDENCE_KEYS)
+        _attested_bundle_claims(record, "EVIDENCE_INVALID")
+        identity_keys = _ATTESTED_CLAIM_KEYS
+    elif schema == "selfhost-bundle-acceptance/v2":
+        _mapping(record, "EVIDENCE_INVALID", _BUNDLE_EVIDENCE_KEYS, _BUNDLE_EVIDENCE_KEYS)
         _bundle_claims(record, "EVIDENCE_INVALID")
-    elif type(record["schema"]) is not int or record["schema"] != 1:
-        _fail("EVIDENCE_INVALID")
-    if not bundle and (not isinstance(record["candidate_sha"], str) or not _SHA_RE.fullmatch(record["candidate_sha"])):
-        _fail("EVIDENCE_INVALID")
-    if not bundle and (not isinstance(record["run_id"], str) or not _RUN_RE.fullmatch(record["run_id"])):
+        identity_keys = {"alpha_sha", "public_sha", "bundle_sha256", "staging", "run_id"}
+    elif type(schema) is int and schema == 1:
+        _mapping(record, "EVIDENCE_INVALID", _EVIDENCE_KEYS, _EVIDENCE_KEYS)
+        if (not isinstance(record["candidate_sha"], str) or not _SHA_RE.fullmatch(record["candidate_sha"])
+                or not isinstance(record["run_id"], str) or not _RUN_RE.fullmatch(record["run_id"])):
+            _fail("EVIDENCE_INVALID")
+        identity_keys = {"candidate_sha", "run_id"}
+    else:
         _fail("EVIDENCE_INVALID")
     if (not isinstance(record["runner_os"], str) or record["runner_os"] not in _RUNNER_OS
             or record["local_only"] is not True):
@@ -795,14 +891,23 @@ def _validate_evidence(record: dict) -> dict:
                 or check["status"] not in _STATUSES or check["code"] not in _CODES):
             _fail("EVIDENCE_INVALID")
         normalized_checks.append({k: check[k] for k in ("stage", "assertion", "status", "code")})
-    result = {"schema": record["schema"], "run_id": record["run_id"],
+    return {"schema": schema, **{key: record[key] for key in identity_keys},
             "runner_os": record["runner_os"], "tool_versions": dict(versions),
             "local_only": True, "checks": normalized_checks, "public_checks": "UNVERIFIED"}
-    if bundle:
-        result.update({key: record[key] for key in ("alpha_sha", "public_sha", "bundle_sha256", "staging")})
-    else:
-        result["candidate_sha"] = record["candidate_sha"]
-    return result
+
+
+def validate_attested_success(record: dict) -> dict:
+    """Require a complete v3 success report from the isolated guest."""
+    report = _validate_evidence(record)
+    checks = report["checks"]
+    coverage = Counter((row["stage"], row["assertion"]) for row in checks)
+    final = checks[-1]
+    if (report["schema"] != _ATTESTED_EVIDENCE_SCHEMA
+            or any(row["status"] != "PASS" or row["code"] != "OK" for row in checks)
+            or coverage != _ATTESTED_SUCCESS_CHECKS
+            or (final["stage"], final["assertion"]) != ("privacy", "evidence_safety")):
+        _fail("EVIDENCE_INVALID")
+    return report
 
 
 def _safe_directory(path: Path) -> Path:
@@ -922,10 +1027,12 @@ os.execv("/usr/bin/timeout", ["/usr/bin/timeout", "--signal=TERM", "--kill-after
 # The selected eight services include two 45-second shutdown grace periods;
 # allow those and six default ten-second periods, plus bounded command overhead.
 _STOP_TIMEOUT = 180
-# Leave a minute inside the workflow step for reap/evidence, and separate
-# prerequisite/upload reserves inside its 50-minute job budget.
+# Leave a minute inside the legacy workflow step for reap/evidence, and
+# separate prerequisite/upload reserves inside its 50-minute job budget.
 _RUN_TIMEOUT = 2580
-# Startups share the remaining run budget instead of an independent shorter cap.
+# The isolated attested guest may run under software emulation.
+_ATTESTED_RUN_TIMEOUT = 150 * 60
+# Startups use the remaining shared run budget and retain startup diagnostics.
 _START_TIMEOUT = _RUN_TIMEOUT
 _LIVE_READY_TIMEOUT = 180
 _ROUTE_TIMEOUT = 15
@@ -1083,6 +1190,11 @@ class AcceptanceRunner:
         self.checks.append({"stage": stage, "assertion": assertion,
                             "status": status, "code": code})
 
+    def _run_budget(self) -> int:
+        if self.bundle_identity is not None and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA:
+            return _ATTESTED_RUN_TIMEOUT
+        return _RUN_TIMEOUT
+
     def _bounded_timeout(self, timeout: int | float) -> int | float:
         if self.deadline is None:
             return timeout
@@ -1139,9 +1251,13 @@ class AcceptanceRunner:
 
     def _evidence_record(self) -> dict:
         if self.bundle_identity is not None:
-            return {"schema": "selfhost-bundle-acceptance/v2",
-                    **{key: self.bundle_identity[key] for key in
-                       ("alpha_sha", "public_sha", "bundle_sha256", "staging", "run_id")},
+            if self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA:
+                schema = _ATTESTED_EVIDENCE_SCHEMA
+                identity_keys = _ATTESTED_CLAIM_KEYS
+            else:
+                schema = "selfhost-bundle-acceptance/v2"
+                identity_keys = {"alpha_sha", "public_sha", "bundle_sha256", "staging", "run_id"}
+            return {"schema": schema, **{key: self.bundle_identity[key] for key in identity_keys},
                     "runner_os": "ubuntu-24.04", "tool_versions": dict(self.tool_versions),
                     "local_only": True, "checks": list(self.checks), "public_checks": "UNVERIFIED"}
         sha = self.candidate_sha if isinstance(self.candidate_sha, str) and _SHA_RE.fullmatch(self.candidate_sha) else "0" * 40
@@ -1179,9 +1295,24 @@ class AcceptanceRunner:
         except OSError:
             _fail("EVIDENCE_PATH_INVALID")
         if self.bundle_identity_path is not None:
-            self.bundle_identity, self.bundle_paths = verify_bundle_identity(self.bundle_identity_path, self.workspace)
-            if (env.get("GITHUB_REF") != "refs/heads/main" or env.get("GITHUB_REF_NAME") != "main"
-                    or env.get("GITHUB_RUN_ID") != str(self.bundle_identity["run_id"])):
+            identity, paths = verify_bundle_identity(self.bundle_identity_path, self.workspace)
+            attested = identity["schema"] == _ATTESTED_IDENTITY_SCHEMA
+            # The legacy recorder keeps archive identity on a context failure.
+            # A v3 receipt is emitted only after its protected context matches.
+            if not attested:
+                self.bundle_identity, self.bundle_paths = identity, paths
+            if env.get("GITHUB_REF") != "refs/heads/main" or env.get("GITHUB_REF_NAME") != "main":
+                _fail("HOST_FLOOR_INVALID")
+            if attested:
+                if (env.get("RUNNER_ENVIRONMENT") != "github-hosted"
+                        or env.get("GITHUB_REPOSITORY") != "Concord-Voice/Self-Hosted"
+                        or env.get("GITHUB_REF_PROTECTED") != "true"
+                        or env.get("GITHUB_SHA") != identity["acceptance_sha"]
+                        or env.get("GITHUB_RUN_ID") != str(identity["acceptance_run_id"])
+                        or env.get("GITHUB_RUN_ATTEMPT") != str(identity["acceptance_run_attempt"])):
+                    _fail("HOST_FLOOR_INVALID")
+                self.bundle_identity, self.bundle_paths = identity, paths
+            elif env.get("GITHUB_RUN_ID") != str(identity["run_id"]):
                 _fail("HOST_FLOOR_INVALID")
 
     def _host_facts(self) -> None:
@@ -1520,7 +1651,7 @@ class AcceptanceRunner:
         command = ["bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"), *args]
         if timeout == _START_TIMEOUT:
             try:
-                result = self._execute(command, timeout=timeout)
+                result = self._execute(command, timeout=self._run_budget())
             except AcceptanceError as exc:
                 if exc.returncode == 124:
                     self.assertion = "startup_timeout"
@@ -1669,7 +1800,10 @@ class AcceptanceRunner:
         self.assertion = "nginx_service_enable"
         self._run(["sudo", "-n", "systemctl", "enable", "nginx"])
         self.assertion = "nginx_config"
-        self._run(["sudo", "-n", "nginx", "-t", "-c", "/etc/nginx/concord-selfhost-ci.conf"])
+        nginx_test = ["sudo", "-n", "nginx", "-t"]
+        if self.bundle_identity is None or self.bundle_identity["schema"] != _ATTESTED_IDENTITY_SCHEMA:
+            nginx_test.extend(["-c", "/etc/nginx/concord-selfhost-ci.conf"])
+        self._run(nginx_test)
         self.assertion = "nginx_service_start"
         self._run(["sudo", "-n", "systemctl", "start", "nginx"])
         self.assertion = "nginx_service_active"
@@ -1936,9 +2070,10 @@ class AcceptanceRunner:
         self._database_row()
 
     def run(self) -> dict:
-        self.deadline = time.monotonic() + _RUN_TIMEOUT
+        started_at = time.monotonic()
         try:
             self._admit_identity()
+            self.deadline = started_at + self._run_budget()
             if isinstance(self.executor, _SUBPROCESS_EXECUTOR_TYPE):
                 self.scratch = tempfile.TemporaryDirectory(prefix="selfhost-acceptance-",
                                                             dir=self.workspace)

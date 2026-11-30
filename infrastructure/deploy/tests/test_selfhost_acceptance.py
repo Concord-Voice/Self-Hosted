@@ -139,6 +139,7 @@ class _OwnedExecutor:
         self.delivered_tls_metadata_variant: str | None = None
         self.nginx_active = False
         self.nginx_failure: str | None = None
+        self.nginx_test = ["nginx", "-t", "-c", "/etc/nginx/concord-selfhost-ci.conf"]
         self.startup_stdout = ""
         self.startup_returncode = 37
         self.startup_phase = None
@@ -655,8 +656,8 @@ class _OwnedExecutor:
                     return finish(self._result(1, "", "owned installation failure"))
                 return finish(self._result())
             if argv[2:3] == ["nginx"]:
-                if argv[2:] != ["nginx", "-t", "-c", "/etc/nginx/concord-selfhost-ci.conf"]:
-                    raise AssertionError("nginx syntax must use isolated /etc/nginx/concord-selfhost-ci.conf")
+                if argv[2:] != self.nginx_test:
+                    raise AssertionError("nginx syntax did not use the expected configuration")
                 self.events.append(("nginx-config-test", tuple(argv)))
                 if self.nginx_failure == "nginx_config":
                     return finish(self._result(1, "", "owned configuration failure"))
@@ -756,7 +757,7 @@ class AcceptanceRunnerTests(unittest.TestCase):
               "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "pull_request",
               "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "run-2505"}
 
-    def setUp(self):
+    def setUp(self, *, public_only=False):
         # Runner fixtures model hosted Ubuntu, independently of the test host.
         host_platform_patch = mock.patch.object(acceptance.platform, "system", return_value="Linux")
         host_platform_patch.start()
@@ -782,6 +783,8 @@ class AcceptanceRunnerTests(unittest.TestCase):
                          "infrastructure/deploy/selfhost-tls.sh",
                          "infrastructure/deploy/selfhost-tls.py",
                          "services/media-plane/Dockerfile"):
+            if public_only and relative == "infrastructure/deploy/provision-production.sh":
+                continue
             destination = self.workspace / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes((ROOT / relative).read_bytes())
@@ -3210,14 +3213,14 @@ class MediaLaunchFailureEvidenceTests(unittest.TestCase):
 
 
 
-class PublicBundleAcceptanceTests(unittest.TestCase):
+class _PublicBundleAcceptanceFixture:
     """Real owned archive/manifest bytes; host effects remain at the existing fake seam.
 
     Removing bundle admission, digest binding, or the shared lifecycle must break
     these tests. No fixture establishes staging provenance or public-host proof.
     """
 
-    setUp = AcceptanceRunnerTests.setUp
+    attested = False
     assert_no_mutations = AcceptanceRunnerTests.assert_no_mutations
     REQUIRED = Counter({
         ("host", "host_floors"): 2, ("tools", "tool_versions"): 1,
@@ -3233,20 +3236,28 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
         ("privacy", "evidence_safety"): 2,
     })
 
+    def setUp(self):
+        AcceptanceRunnerTests.setUp(self, public_only=self.attested)
+
     def make_bundle(self):
+        attested = self.attested
         destination = self.root / "concord-selfhost-1.2.3"
         self.workspace.rename(destination)
         self.workspace = destination
-        (self.workspace / "docker-compose.production.yml").write_bytes(
-            (ROOT / "scripts/public-mirror/public-overlay/docker-compose.production.yml").read_bytes())
-        (self.workspace / "infrastructure/deploy/provision-production.sh").unlink()
+        if not attested:
+            (self.workspace / "docker-compose.production.yml").write_bytes(
+                (ROOT / "scripts/public-mirror/public-overlay/docker-compose.production.yml").read_bytes())
+            (self.workspace / "infrastructure/deploy/provision-production.sh").unlink()
         helper = "infrastructure/deploy/selfhost-security-event-logging.sh"
         (self.workspace / helper).write_bytes((ROOT / helper).read_bytes())
         files = {str(path.relative_to(self.workspace)): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in sorted(self.workspace.rglob("*")) if path.is_file()}
-        manifest = {"schema": "selfhost-bundle/v1", "tag": "selfhost-v1.2.3",
-                    "version": "1.2.3", "alpha_sha": "a" * 40, "public_sha": "b" * 40,
-                    "root": self.workspace.name, "profile": "services", "files": files}
+        manifest = {"version": "1.2.3", "root": self.workspace.name, "profile": "services", "files": files}
+        if attested:
+            manifest.update(schema="selfhost-bundle/v2", tag="v1.2.3", source_sha="b" * 40)
+        else:
+            manifest.update(schema="selfhost-bundle/v1", tag="selfhost-v1.2.3",
+                            alpha_sha="a" * 40, public_sha="b" * 40)
         inside = self.workspace / "selfhost-manifest.json"
         inside.write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
         # Model the public producer's canonical archive modes independently of
@@ -3271,19 +3282,39 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
         self.manifest_path.write_bytes(inside.read_bytes())
         self.archive = self.root / "concord-selfhost-1.2.3.tar.gz"
         with tarfile.open(self.archive, "w:gz") as archive:
-            archive.add(self.workspace, arcname=self.workspace.name)
+            if attested:
+                for relative in sorted(set(files) | {"selfhost-manifest.json"}):
+                    archive.add(self.workspace / relative, arcname=f"{self.workspace.name}/{relative}")
+            else:
+                archive.add(self.workspace, arcname=self.workspace.name)
         self.identity = {
-            "schema": "selfhost-bundle-identity/v1", "alpha_sha": manifest["alpha_sha"],
-            "public_sha": manifest["public_sha"],
             "bundle_sha256": hashlib.sha256(self.archive.read_bytes()).hexdigest(),
-            "staging": {"run_id": 701, "parent_sha": "c" * 40, "artifact_sha256": "d" * 64},
-            "run_id": 702, "archive_path": str(self.archive),
-            "manifest_path": str(self.manifest_path),
+            "archive_path": str(self.archive), "manifest_path": str(self.manifest_path),
         }
+        if attested:
+            self.sums = self.root / "SHA256SUMS"
+            self.sbom = self.root / "concord-selfhost-v1.2.3.cdx.json"
+            manifest_sha = hashlib.sha256(self.manifest_path.read_bytes()).hexdigest()
+            self.sums.write_bytes((f"{self.identity['bundle_sha256']}  {self.archive.name}\n"
+                                   f"{manifest_sha}  {self.manifest_path.name}\n").encode("ascii"))
+            self.sbom.write_text('{"bomFormat":"CycloneDX"}\n', encoding="utf-8")
+            self.identity.update(
+                schema="selfhost-bundle-identity/v2", tag=manifest["tag"], version=manifest["version"],
+                source_sha=manifest["source_sha"], manifest_sha256=manifest_sha,
+                sums_path=str(self.sums), sums_sha256=hashlib.sha256(self.sums.read_bytes()).hexdigest(),
+                sbom_path=str(self.sbom), sbom_sha256=hashlib.sha256(self.sbom.read_bytes()).hexdigest(),
+                build_run_id=701, build_run_attempt=1, artifact_id=703, acceptance_sha="e" * 40,
+                acceptance_run_id=702, acceptance_run_attempt=2)
+        else:
+            self.identity.update(
+                schema="selfhost-bundle-identity/v1", alpha_sha=manifest["alpha_sha"], public_sha=manifest["public_sha"],
+                staging={"run_id": 701, "parent_sha": "c" * 40, "artifact_sha256": "d" * 64}, run_id=702)
         self.identity_path = self.root / "bundle-identity.json"
         self.save_identity()
         self.executor = _OwnedExecutor(self.workspace)
         self.executor.public_bundle = True
+        if attested:
+            self.executor.nginx_test = ["nginx", "-t"]
 
     def save_identity(self):
         self.identity_path.write_text(json.dumps(self.identity), encoding="utf-8")
@@ -3292,6 +3323,9 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
         env = dict(AcceptanceRunnerTests.HOSTED, GITHUB_EVENT_NAME="workflow_dispatch",
                    GITHUB_REF="refs/heads/main", GITHUB_REF_NAME="main",
                    GITHUB_SHA="e" * 40, GITHUB_RUN_ID="702", RUNNER_TEMP=str(self.root))
+        if self.identity["schema"] == "selfhost-bundle-identity/v2":
+            env.update(GITHUB_REPOSITORY="Concord-Voice/Self-Hosted", GITHUB_REF_PROTECTED="true",
+                       GITHUB_RUN_ATTEMPT="2")
         env.update(env_changes or {})
         argv = (["--blocked-prerequisite", "host-packages"] if blocked else ["--fresh-host"])
         argv += ["--evidence-dir", str(self.evidence)]
@@ -3306,6 +3340,14 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
     def record(self):
         return json.loads((self.evidence / "evidence.json").read_text(encoding="utf-8"))
 
+    def assert_before_preparation(self):
+        self.assert_no_mutations()
+        self.assertFalse(any("selfhost-security-event-logging.sh" in " ".join(call)
+                             for call in self.executor.calls))
+        self.assertFalse((self.workspace / ".env").exists())
+
+
+class PublicBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.TestCase):
     def assert_bundle_record(self, record):
         self.assertEqual(set(record), {"schema", "alpha_sha", "public_sha", "bundle_sha256",
                                       "staging", "run_id", "runner_os", "tool_versions",
@@ -3318,12 +3360,6 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
         self.assertEqual(record["public_checks"], "UNVERIFIED")
         self.assertEqual({entry.name for entry in self.evidence.iterdir()}, {"evidence.json"})
         self.assertFalse((self.evidence / "evidence.json").is_symlink())
-
-    def assert_before_preparation(self):
-        self.assert_no_mutations()
-        self.assertFalse(any("selfhost-security-event-logging.sh" in " ".join(call)
-                             for call in self.executor.calls))
-        self.assertFalse((self.workspace / ".env").exists())
 
     def test_public_bundle_emits_exact_schema2_and_all_original_28_checks(self):
         self.make_bundle()
@@ -3624,6 +3660,132 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
                                             "status": "BLOCKED", "code": "HOST_PREREQUISITES_FAILED"}])
         self.assert_before_preparation()
         self.assertFalse(any(call and call[0] == "git" for call in self.executor.calls))
+
+
+class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.TestCase):
+    attested = True
+
+    def test_attested_startups_share_the_longer_budget(self):
+        self.make_bundle()
+        clock = 10.0
+        startup_budgets = []
+        original_run = self.executor.run
+
+        def timed_run(argv, *, timeout, input_text=None):
+            nonlocal clock
+            result = original_run(argv, timeout=timeout, input_text=input_text)
+            if argv[0] == "bash" and argv[-1] == "up" and timeout > 180:
+                startup_budgets.append(timeout)
+                clock += 3600
+            return result
+
+        with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(self.executor, "run", side_effect=timed_run):
+            self.assertNotEqual(self.invoke_bundle(), 0)
+        self.assertEqual(startup_budgets, [9000, 5400, 1800])
+        self.assertTrue(any(row["assertion"] == "startup_timeout" and row["status"] == "FAIL"
+                            for row in self.record()["checks"]))
+        self.assertEqual([timeout for verb, timeout in self.executor.wrapper_timeouts
+                          if verb in {"stop", "down"}], [180, 180])
+
+    def test_attested_bundle_runs_lifecycle_and_emits_distinct_run_identities(self):
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(), 0)
+        record = self.record()
+        claims = {key: value for key, value in self.identity.items()
+                  if key != "schema" and not key.endswith("_path")}
+        self.assertEqual(record, {
+            **claims, "schema": "selfhost-bundle-acceptance/v3", "runner_os": "ubuntu-24.04",
+            "tool_versions": {"docker": "29.8.2", "compose": "2.33.1"}, "local_only": True,
+            "checks": record["checks"], "public_checks": "UNVERIFIED",
+        })
+        self.assertEqual(Counter((row["stage"], row["assertion"]) for row in record["checks"]), self.REQUIRED)
+        self.assertTrue(all(row["status"] == "PASS" and row["code"] == "OK" for row in record["checks"]))
+        self.assertFalse(any(call and call[0] == "git" for call in self.executor.calls))
+        self.assertEqual([event[1] for event in self.executor.events if event[0] == "nginx-config-test"],
+                         [("sudo", "-n", "nginx", "-t")])
+
+    def test_attested_bundle_preserves_receipt_for_blocked_host_packages(self):
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(blocked=True), 0)
+        record = self.record()
+        self.assertEqual(record["schema"], "selfhost-bundle-acceptance/v3")
+        self.assertEqual(record["acceptance_run_attempt"], 2)
+        self.assertEqual(record["checks"], [{"stage": "host", "assertion": "host_floors",
+                                            "status": "BLOCKED", "code": "HOST_PREREQUISITES_FAILED"}])
+        self.assertEqual(self.executor.calls, [])
+
+    def test_attested_success_requires_complete_lifecycle_evidence(self):
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(), 0)
+        record = self.record()
+        self.assertEqual(acceptance.validate_attested_success(record), record)
+
+        for stage, assertion in (("observe", "served_tls_leaf"),
+                                 ("lifecycle", "data_survives_restart"),
+                                 ("privacy", "evidence_safety")):
+            with self.subTest(stage=stage, assertion=assertion):
+                checks = list(record["checks"])
+                index = next(index for index, row in enumerate(checks)
+                             if (row["stage"], row["assertion"]) == (stage, assertion))
+                checks.pop(index)
+                incomplete = {**record, "checks": checks}
+                self.assertEqual(acceptance._validate_evidence(incomplete), incomplete)
+                with self.assertRaises(acceptance.AcceptanceError) as rejected:
+                    acceptance.validate_attested_success(incomplete)
+                self.assertEqual(rejected.exception.code, "EVIDENCE_INVALID")
+
+    def test_attested_bundle_refuses_each_detached_artifact_digest_drift(self):
+        for key in ("archive_path", "manifest_path", "sums_path", "sbom_path"):
+            with self.subTest(artifact=key):
+                self.setUp()
+                self.make_bundle()
+                artifact = Path(self.identity[key])
+                artifact.write_bytes(artifact.read_bytes() + b"\n")
+                self.assert_attested_admission_failure("BUNDLE_IDENTITY_INVALID")
+
+    def test_attested_bundle_refuses_inconsistent_identity_and_payload(self):
+        for case in ("wrong-source", "wrong-tag", "wrong-asset-name", "wrong-sums", "changed-payload", "bool-attempt"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.make_bundle()
+                if case == "wrong-source":
+                    self.identity["source_sha"] = "c" * 40
+                elif case == "wrong-tag":
+                    self.identity["tag"] = "v1.2.4"
+                elif case == "wrong-asset-name":
+                    renamed = self.root / "renamed.cdx.json"
+                    self.sbom.rename(renamed)
+                    self.identity["sbom_path"] = str(renamed)
+                elif case == "wrong-sums":
+                    replacement = self.sums.read_bytes().replace(self.archive.name.encode(), b"another-archive")
+                    self.sums.write_bytes(replacement)
+                    self.identity["sums_sha256"] = hashlib.sha256(replacement).hexdigest()
+                elif case == "changed-payload":
+                    (self.workspace / "services/media-plane/Dockerfile").write_text("changed fixture\n")
+                elif case == "bool-attempt":
+                    self.identity["build_run_attempt"] = True
+                self.save_identity()
+                self.assert_attested_admission_failure("BUNDLE_IDENTITY_INVALID")
+
+    def test_attested_bundle_refuses_mismatched_protected_hosted_context(self):
+        for changes in ({"GITHUB_REPOSITORY": "untrusted/fixture"}, {"GITHUB_REF_PROTECTED": "false"},
+                        {"GITHUB_REF": "refs/heads/feature"}, {"GITHUB_REF_NAME": "feature"},
+                        {"GITHUB_SHA": "b" * 40}, {"GITHUB_RUN_ID": "701"}, {"GITHUB_RUN_ATTEMPT": "1"},
+                        AcceptanceRunnerTests.BLACKSMITH_PROFILE):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.make_bundle()
+                self.assert_attested_admission_failure("HOST_FLOOR_INVALID", changes)
+
+    def assert_attested_admission_failure(self, code, changes=None):
+        self.assertEqual(self.invoke_bundle(env_changes=changes), 1)
+        record = self.record()
+        self.assertNotEqual(record["schema"], "selfhost-bundle-acceptance/v3")
+        self.assertEqual(record["checks"], [{"stage": "host", "assertion": "host_floors",
+                                            "status": "FAIL", "code": code}])
+        self.assertEqual(self.executor.calls, [])
+        self.assert_before_preparation()
 
 
 
