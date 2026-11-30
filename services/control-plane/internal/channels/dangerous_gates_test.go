@@ -390,9 +390,10 @@ func TestChannelGate_RS5Pair(t *testing.T) {
 	}
 }
 
-// The channel ALLOW alone, with the toggle off, is enough at channel scope
-// and never at server scope: the scope each RS5 call passes is the scope the
-// denial was decided at.
+// The channel ALLOW alone, with the toggle off, is enough on both routes: the
+// expiration route and (since #452 Task 2.9) DeleteChannel each resolve Manage
+// Channels at channel scope. A group move is the one change that still needs
+// server scope (channel_scope_manage_test.go).
 func TestChannelGate_ChannelAllowScopeWithToggleOff(t *testing.T) {
 	ts := setupTS(t)
 	f := newChanGateFixture(t, ts)
@@ -418,9 +419,8 @@ func TestDeleteChannelGate_InTransactionRS5(t *testing.T) {
 
 	t.Run("unenrolled raw holder", func(t *testing.T) {
 		f := newChanGateFixture(t, ts)
-		testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.mod.ID, "", rbac.PermManageChannels)
-		// #452 Task 2.9: the pool check refuses at channel scope, so the entry
-		// that lets it pass must be seeded at channel scope too.
+		// #452 Task 2.9: DeleteChannel's pool check reads the channel-scope
+		// entry, so that is the one a stale cache must plant.
 		testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.mod.ID, f.channelID, rbac.PermManageChannels)
 		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true) // no generation bump: the entry stays served
 
@@ -432,7 +432,6 @@ func TestDeleteChannelGate_InTransactionRS5(t *testing.T) {
 
 	t.Run("member who lost the bit", func(t *testing.T) {
 		f := newChanGateFixture(t, ts)
-		testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.plain.ID, "", rbac.PermManageChannels)
 		testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.plain.ID, f.channelID, rbac.PermManageChannels)
 		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
 

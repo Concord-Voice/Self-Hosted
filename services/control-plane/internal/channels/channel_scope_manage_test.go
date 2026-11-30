@@ -8,6 +8,7 @@ package channels_test
 // server manager; and a legacy channel-override bit 62 is never bit 3.
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -185,6 +186,24 @@ func TestUpdateChannel_ChannelDenyBit3BlocksServerManager(t *testing.T) {
 
 	code, body = scopeSend(ts, http.MethodPatch, f.otherPath, scopeRename("allowed-elsewhere"), f.mod)
 	require.Equal(t, http.StatusOK, code, "the deny is on one channel only: %s", body)
+
+	// A role-target deny binds the same way as a user-target one.
+	mod2 := ts.CreateTestUser(t, "scope-mod2"+uuid.NewString()[:6])
+	ts.AddMemberToServer(t, f.serverID, mod2.ID, roleMember)
+	roleID := ts.CreateTestRole(t, f.serverID, "scope role deny", 12, scopeBit3)
+	ts.AssignRoleToUser(t, f.serverID, mod2.ID, roleID)
+	ts.CreateChannelOverride(t, f.channelID, "role", roleID, 0, scopeBit3)
+
+	code, body = scopeSend(ts, http.MethodPatch, f.patchPath, scopeRename("role-denied-rename"), mod2)
+	scopeAssertForbidden(t, code, body, "a role-target channel deny blocks the rename")
+	code, body = scopeSend(ts, http.MethodPatch, f.patchPath, scopeMove("role-denied-move", f.groupA), mod2)
+	scopeAssertForbidden(t, code, body, "and the group move")
+	code, body = scopeSend(ts, http.MethodDelete, f.patchPath, nil, mod2)
+	scopeAssertForbidden(t, code, body, "and the delete")
+	assert.Equal(t, "gated", scopeChannelName(t, ts, f.channelID))
+	assert.True(t, chanGateChannelExists(t, ts.DB, f.channelID))
+	code, body = scopeSend(ts, http.MethodPatch, f.otherPath, scopeRename("role-allowed-elsewhere"), mod2)
+	require.Equal(t, http.StatusOK, code, "the role deny is on one channel only: %s", body)
 }
 
 func TestUpdateChannel_OwnerAdminBypassUnchanged(t *testing.T) {
@@ -196,15 +215,27 @@ func TestUpdateChannel_OwnerAdminBypassUnchanged(t *testing.T) {
 	for _, u := range []testhelpers.TestUser{f.owner, admin} {
 		ts.CreateChannelOverride(t, f.channelID, "user", u.ID, 0, scopeBit3)
 	}
+	ts.CreateChannelOverride(t, f.otherChannelID, "user", f.owner.ID, 0, scopeBit3)
 
-	for _, u := range []testhelpers.TestUser{f.owner, admin} {
-		code, body := scopeSend(ts, http.MethodPatch, f.patchPath, scopeRename("bypass-"+u.ID[:6]), u)
+	// Each actor moves to a different category, so neither move is an
+	// unchanged resend and each exercises the server-scope arm.
+	legs := []struct {
+		user  testhelpers.TestUser
+		group string
+	}{{f.owner, f.groupA}, {admin, f.groupB}}
+	for _, leg := range legs {
+		code, body := scopeSend(ts, http.MethodPatch, f.patchPath, scopeRename("bypass-"+leg.user.ID[:6]), leg.user)
 		require.Equal(t, http.StatusOK, code, "a channel bit-3 deny does not bind the bypass: %s", body)
-		code, body = scopeSend(ts, http.MethodPatch, f.patchPath, scopeMove("bypass-"+u.ID[:6], f.groupA), u)
+		code, body = scopeSend(ts, http.MethodPatch, f.patchPath, scopeMove("bypass-"+leg.user.ID[:6], leg.group), leg.user)
 		require.Equal(t, http.StatusOK, code, body)
-		assert.Equal(t, f.groupA, scopeChannelGroup(t, ts, f.channelID))
+		assert.Equal(t, leg.group, scopeChannelGroup(t, ts, f.channelID), "the move landed")
 	}
-	code, body := scopeSend(ts, http.MethodDelete, f.patchPath, nil, admin)
+
+	code, body := scopeSend(ts, http.MethodDelete, f.otherPath, nil, f.owner)
+	require.Equal(t, http.StatusOK, code, "the owner deletes a channel that carries a bit-3 deny on them: %s", body)
+	assert.False(t, chanGateChannelExists(t, ts.DB, f.otherChannelID))
+
+	code, body = scopeSend(ts, http.MethodDelete, f.patchPath, nil, admin)
 	require.Equal(t, http.StatusOK, code, body)
 	assert.False(t, chanGateChannelExists(t, ts.DB, f.channelID))
 }
@@ -234,16 +265,30 @@ func TestUpdateChannel_MFAEnrollmentRequiredBit3ChannelScope(t *testing.T) {
 		assert.Empty(t, scopeChannelGroup(t, ts, f.channelID))
 	})
 
-	t.Run("unenrolled server-role holder gets the enrollment body, enrolled gets through", func(t *testing.T) {
+	t.Run("unenrolled server-role holder gets the enrollment body, enrolling is the only change that lets the same move through", func(t *testing.T) {
 		f := newScopeFixture(t, ts)
 		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
 
 		code, body := scopeSend(ts, http.MethodPatch, f.patchPath, scopeMove("gated", f.groupA), f.mod)
 		require.Equal(t, http.StatusForbidden, code, body)
 		assert.JSONEq(t, chanGateBodyEnrollment, body, "both halves are liftable by enrolling")
+		assert.Empty(t, scopeChannelGroup(t, ts, f.channelID), "the refused move wrote nothing")
+		assert.Equal(t, "gated", scopeChannelName(t, ts, f.channelID))
 
+		enrollChanGateWebAuthn(t, ts.DB, f.mod.ID)
+		// Enrolling in production drops the member's cached permissions; this
+		// fixture inserts the credential directly, so drop them here.
+		require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpUser(context.Background(), f.mod.ID))
+		code, body = scopeSend(ts, http.MethodPatch, f.patchPath, scopeMove("gated", f.groupA), f.mod)
+		require.Equal(t, http.StatusOK, code, "the same actor and request, now enrolled: %s", body)
+		assert.Equal(t, f.groupA, scopeChannelGroup(t, ts, f.channelID), "the move landed")
+	})
+
+	t.Run("enrolled channel-allow holder renames", func(t *testing.T) {
+		f := newScopeFixture(t, ts)
+		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
 		enrollChanGateWebAuthn(t, ts.DB, f.allowOnly.ID)
-		code, body = scopeSend(ts, http.MethodPatch, f.patchPath, scopeRename("enrolled-rename"), f.allowOnly)
+		code, body := scopeSend(ts, http.MethodPatch, f.patchPath, scopeRename("enrolled-rename"), f.allowOnly)
 		require.Equal(t, http.StatusOK, code, body)
 	})
 
@@ -331,4 +376,35 @@ func TestDeleteChannel_ChannelBit3DeletesOnlyThatChannel(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, body)
 	assert.False(t, chanGateChannelExists(t, ts.DB, f.channelID))
 	assert.True(t, chanGateChannelExists(t, ts.DB, f.otherChannelID), "the other channel is untouched")
+}
+
+// A permission-cache entry that predates a revocation lets the pooled check
+// pass; the denial is then decided on the transaction, which reads the
+// database. These two tests plant such entries and expect the transaction's 403
+// with nothing written.
+
+func TestUpdateChannel_InTransactionDenialOnStaleCache(t *testing.T) {
+	ts := setupTS(t)
+	f := newScopeFixture(t, ts)
+	testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.plain.ID, f.channelID, rbac.PermManageChannels)
+
+	code, body := scopeSend(ts, http.MethodPatch, f.patchPath, scopeRename("stale-cache-rename"), f.plain)
+	scopeAssertForbidden(t, code, body, "the cache says bit 3, the database does not")
+	assert.Equal(t, "gated", scopeChannelName(t, ts, f.channelID))
+}
+
+func TestDeleteVoice_InTransactionDenialOnStaleCacheForLinkedText(t *testing.T) {
+	ts := setupTS(t)
+	f := newScopeFixture(t, ts)
+	voiceID := insertScopeLinkedVoice(t, ts, f.serverID, f.otherChannelID)
+	ts.CreateChannelOverride(t, voiceID, "user", f.allowOnly.ID, scopeBit3, 0)
+	// The cache grants bit 3 on both channels; the database grants it on the
+	// voice channel only.
+	testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.allowOnly.ID, voiceID, rbac.PermManageChannels)
+	testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.allowOnly.ID, f.otherChannelID, rbac.PermManageChannels)
+
+	code, body := scopeSend(ts, http.MethodDelete, pathChannelsPrefix+voiceID, nil, f.allowOnly)
+	scopeAssertForbidden(t, code, body, "the transaction re-reads the linked text channel")
+	assert.True(t, chanGateChannelExists(t, ts.DB, voiceID))
+	assert.True(t, chanGateChannelExists(t, ts.DB, f.otherChannelID))
 }
