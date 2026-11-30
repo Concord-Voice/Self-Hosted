@@ -1,0 +1,2 @@
+# Unified diffs prefix context with a space, including tab-indented Go lines.
+*.patch text eol=lf whitespace=-space-before-tab
