@@ -2,7 +2,7 @@
 
 A Self-Hosted instance serves one community or several servers from a host under the operator's control. A server in the app groups channels, roles and members. It shares the instance's database and media services with other servers on that host.
 
-This guide describes the source tree. For the status of fresh installations, read the [release guidance](runbooks/selfhost-quickstart.md). For the complete system design, read the [Concord Voice architecture](https://github.com/Concord-Voice/.github/blob/main/docs/architecture.md).
+This guide describes the source tree. For the status of fresh installations, read the [release guidance](runbooks/selfhost-quickstart.md). Read the [system guide for this revision](https://github.com/Concord-Voice/.github/blob/b34cc002e721b713df2d8bb729ff02699f733691/docs/architecture.md) for the complete design. The [architecture page](https://concordvoice.com/architecture/) links to the current overview.
 
 ## System overview
 
