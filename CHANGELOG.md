@@ -40,6 +40,7 @@ approval and an out-of-band alert destination configured by host root.
 
 ### Added
 
+- **CI:** Added a protected release acceptance workflow that verifies the attested Self-Hosted archive and records its fresh Ubuntu install and lifecycle checks.
 - **Authentication:** Added a dormant, pure credential-authority v2 reference codec and independently reproducible test vectors. It parses only canonical passive records and is not imported by request handling, persistence, or account migration ([#405](https://github.com/Concord-Voice/Self-Hosted/pull/405)).
 - **Encryption:** Added passive stored-format metadata (`e2ee_format`) to channel and DM history, pinned-message, reply-preview and edit responses, and to attachment reads. Attachment summaries in history and WebSocket message payloads also carry candidate uploader, key-epoch and scope fields, and attachment downloads return them as `X-File-E2EE-Format`, `X-File-Uploader-ID`, `X-File-Scope` and `X-File-Scope-ID` headers; none of these values is authenticated. The reserved create-request fingerprint remains internal and is never returned in message history.
 

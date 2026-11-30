@@ -1,0 +1,79 @@
+name: Self-Hosted Release Acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful Self-Hosted Release build run ID for the candidate tag
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  fresh-host:
+    if: >-
+      github.repository == 'Concord-Voice/Self-Hosted' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    steps:
+      - name: Checkout the protected acceptance workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the release build and artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+        run: |
+          python3 -I scripts/release/admit-selfhost-acceptance.py \
+            --build-run-id "$BUILD_RUN_ID" --output "$RUNNER_TEMP/selfhost-admitted"
+      - name: Prepare the disposable Ubuntu guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            acl cloud-image-utils nftables openssh-client qemu-system-x86 qemu-utils ubuntu-keyring
+          image_dir="$RUNNER_TEMP/selfhost-image"
+          install -d -m 0700 "$image_dir"
+          cd "$image_dir"
+          base=https://cloud-images.ubuntu.com/releases/noble/release
+          image=ubuntu-24.04-server-cloudimg-amd64.img
+          for file in SHA256SUMS SHA256SUMS.gpg "$image"; do
+            curl --fail --silent --show-error --max-time 180 "$base/$file" --output "$file"
+          done
+          gpgv --keyring /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg SHA256SUMS.gpg SHA256SUMS
+          awk -v name="$image" '
+            $2 == "*" name || $2 == name {print; count++}
+            END {if (count != 1) exit 1}
+          ' SHA256SUMS > image.sha256
+          sha256sum --strict --check image.sha256
+      - name: Install and validate the archive inside the guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/selfhost-evidence"
+          install -d -m 0700 "$output"
+          admitted="$RUNNER_TEMP/selfhost-admitted"
+          bash scripts/release/run-selfhost-acceptance-guest.sh \
+            "$admitted/assets" "$admitted/receipt.json" \
+            "$GITHUB_WORKSPACE/infrastructure/deploy/tests/selfhost-acceptance.py" \
+            "$RUNNER_TEMP/selfhost-image/ubuntu-24.04-server-cloudimg-amd64.img" "$output"
+      - name: Retain only the acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: selfhost-release-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/selfhost-evidence/evidence.json
+          if-no-files-found: ignore
+          retention-days: 30
