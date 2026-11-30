@@ -217,6 +217,36 @@ def _installer_failure_context(result: CommandResult) -> str:
     return next(iter(contexts)) if len(contexts) == 1 else fallback
 
 
+_INSTALLER_PREFLIGHT_CHECKS = ("os", "docker", "resources", "logrotate", "ports")
+_ATTESTED_INSTALLER_DIAGNOSTICS = {"installer_timeout"} | {
+    f"installer_preflight_{name}" for name in _INSTALLER_PREFLIGHT_CHECKS
+}
+
+
+def _installer_preflight_failure_context(result: CommandResult) -> str | None:
+    """Project a single failed check from a subsequent read-only observation."""
+    if result.returncode != 2 or len(result.stdout) > 512:
+        return None
+    try:
+        report = _unique_json(result.stdout.encode("utf-8"))
+    except (AcceptanceError, ValueError):
+        return None
+    if (not isinstance(report, dict) or report.keys() != {"schema", "checks", "ok"}
+            or type(report["schema"]) is not int or report["schema"] != 1 or report["ok"] is not False):
+        return None
+    checks = report["checks"]
+    if not isinstance(checks, list) or len(checks) != len(_INSTALLER_PREFLIGHT_CHECKS):
+        return None
+    failed = []
+    for name, check in zip(_INSTALLER_PREFLIGHT_CHECKS, checks):
+        if (not isinstance(check, dict) or check.keys() != {"name", "ok"}
+                or check["name"] != name or type(check["ok"]) is not bool):
+            return None
+        if check["ok"] is False:
+            failed.append(name)
+    return f"installer_preflight_{failed[0]}" if len(failed) == 1 else None
+
+
 class SubprocessExecutor:
     """Run bounded child commands with a small, clean environment."""
 
@@ -609,7 +639,7 @@ _ASSERTIONS = set(_LIVE_STATE_ASSERTIONS.values()) | {"host_floors", "host_capac
                "startup_mp_diag_limit", "startup_mp_diag_invalid",
                "startup_mp_diag_identity", "startup_mp_diag_unavailable",
                "startup_enforcement", "startup_remainder",
-               "startup_postcheck", "startup_timeout"}
+               "startup_postcheck", "startup_timeout"} | _ATTESTED_INSTALLER_DIAGNOSTICS
 _STATUSES = {"PASS", "FAIL", "BLOCKED", "UNVERIFIED"}
 _CODES = {"OK", "HOST_FLOOR_INVALID", "HOST_CAPACITY_INVALID", "TOOL_VERSION_INVALID", "RENDER_INVALID",
           "RENDERED_MODEL_INVALID", "RENDERED_IDENTITY_INVALID",
@@ -893,6 +923,10 @@ def _validate_evidence(record: dict) -> dict:
         if (any(not isinstance(check[k], str) for k in ("stage", "assertion", "status", "code"))
                 or check["stage"] not in _STAGES or check["assertion"] not in _ASSERTIONS
                 or check["status"] not in _STATUSES or check["code"] not in _CODES):
+            _fail("EVIDENCE_INVALID")
+        if (check["assertion"] in _ATTESTED_INSTALLER_DIAGNOSTICS
+                and (schema != _ATTESTED_EVIDENCE_SCHEMA or check["stage"] != "render"
+                     or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
             _fail("EVIDENCE_INVALID")
         normalized_checks.append({k: check[k] for k in ("stage", "assertion", "status", "code")})
     return {"schema": schema, **{key: record[key] for key in identity_keys},
@@ -1578,9 +1612,20 @@ class AcceptanceRunner:
             "CFG_STORAGE_MODE=bundled\n", encoding="utf-8")
         answers.chmod(0o600)
         installer = str(self.workspace / "infrastructure/deploy/install-selfhost.sh")
-        installed = self._execute(["bash", installer, "--env-file", str(answers)])
+        attested = self.bundle_identity is not None and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA
+        try:
+            installed = self._execute(["bash", installer, "--env-file", str(answers)])
+        except AcceptanceError as exc:
+            if attested and exc.code == "COMMAND_FAILED" and exc.returncode == 124:
+                self.assertion = "installer_timeout"
+            raise
         if installed.returncode != 0:
-            self.assertion = _installer_failure_context(installed)
+            if attested and installed.returncode == 124:
+                self.assertion = "installer_timeout"
+            else:
+                self.assertion = _installer_failure_context(installed)
+                if attested and installed.returncode > 0 and self.assertion == "port_posture":
+                    self.assertion = self._diagnose_installer_preflight(installer) or self.assertion
             raise AcceptanceError("COMMAND_FAILED", installed.returncode)
         mode = env_file.stat().st_mode & 0o777
         if mode != 0o600 or env_file.is_symlink():
@@ -1597,6 +1642,14 @@ class AcceptanceRunner:
         # Keep no answer-file copy after the shipped installer has consumed it.
         answers.unlink(missing_ok=True)
         invalid.unlink(missing_ok=True)
+
+    def _diagnose_installer_preflight(self, installer: str) -> str | None:
+        # A secondary observation cannot replace the original failure or its status.
+        try:
+            result = self._execute(["bash", installer, "--preflight-only", "--json"], timeout=_HOST_TIMEOUT)
+        except AcceptanceError:
+            return None
+        return _installer_preflight_failure_context(result)
 
     def _compose_model(self) -> dict:
         self.stage, self.assertion = "render", "selected_stack"

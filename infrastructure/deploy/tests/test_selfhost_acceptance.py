@@ -126,6 +126,7 @@ class _OwnedExecutor:
         self.sha_mismatch = False
         self.invalid_answer_zero = False
         self.valid_installer_result = None
+        self.installer_preflight_result = None
         self.live_variant: str | None = None
         self.ops_agent_exit_code = 0
         self.daemon_endpoint = "unix:///var/run/docker.sock"
@@ -298,6 +299,13 @@ class _OwnedExecutor:
             return finish(self._result(stdout="logrotate 3.21.0\n"))
 
         if "install-selfhost.sh" in command:
+            if argv[-2:] == ["--preflight-only", "--json"]:
+                self.events.append(("installer-preflight", timeout))
+                if self.installer_preflight_result is None:
+                    raise AssertionError("unexpected installer preflight diagnostic")
+                if isinstance(self.installer_preflight_result, acceptance.AcceptanceError):
+                    raise self.installer_preflight_result
+                return finish(self.installer_preflight_result)
             if self.env_exists or (self.workspace / ".env").exists():
                 env_file = self.workspace / ".env"
                 before_bytes = env_file.read_bytes() if env_file.exists() else None
@@ -340,6 +348,8 @@ class _OwnedExecutor:
                     self.events.append(("installer-invalid", str((self.workspace / ".env").exists())))
                     return finish(self._result(1, "", "invalid public IP: expected an IPv4 or IPv6 address"))
             if self.valid_installer_result is not None:
+                if isinstance(self.valid_installer_result, acceptance.AcceptanceError):
+                    raise self.valid_installer_result
                 self.events.append(("installer-failure", self.valid_installer_result.returncode))
                 return finish(self.valid_installer_result)
             self.env_exists = True
@@ -2879,11 +2889,14 @@ class InstallerFailureEvidenceTests(unittest.TestCase):
     """
 
     HOSTED = AcceptanceRunnerTests.HOSTED
-    setUp = AcceptanceRunnerTests.setUp
     runner = AcceptanceRunnerTests.runner
     run_admitted = AcceptanceRunnerTests.run_admitted
     reset_install_state = AcceptanceRunnerTests.reset_install_state
     assert_failure_evidence = AcceptanceRunnerTests.assert_failure_evidence
+
+    def setUp(self):
+        # Every case stops at the installer, before any managed provisioner.
+        AcceptanceRunnerTests.setUp(self, public_only=True)
 
     PRIVATE = "PRIVATE_INSTALLER_FAILURE_CANARY"
     GUARDS = (
@@ -2941,6 +2954,9 @@ class InstallerFailureEvidenceTests(unittest.TestCase):
                 with self.subTest(assertion=expected, returncode=returncode):
                     self.assert_failed_installer(self.PRIVATE, diagnostic, expected,
                                                  returncode=returncode)
+
+    def test_legacy_unclassified_timeout_keeps_generic_evidence(self):
+        self.assert_failed_installer(self.PRIVATE, self.PRIVATE, "port_posture", returncode=124)
 
     def test_whole_stderr_lines_allow_one_unique_category_without_exporting_surroundings(self):
         for diagnostic, expected in self.GUARDS:
@@ -3695,6 +3711,130 @@ class PublicBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.TestC
 
 class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.TestCase):
     attested = True
+
+    def assert_installer_diagnostic(self, install, assertion, *, preflight=None):
+        AcceptanceRunnerTests.reset_install_state(self)
+        self.executor = _OwnedExecutor(self.workspace)
+        self.executor.public_bundle = True
+        self.executor.valid_installer_result = install
+        self.executor.installer_preflight_result = preflight
+        errors = []
+        run = acceptance.AcceptanceRunner.run
+
+        def observe_failure(runner):
+            try:
+                return run(runner)
+            except acceptance.AcceptanceError as error:
+                errors.append((error.code, error.returncode))
+                raise
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(acceptance.AcceptanceRunner, "run", observe_failure), \
+             mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            self.assertEqual(self.invoke_bundle(), 1)
+        self.assertEqual(errors, [("COMMAND_FAILED", install.returncode)])
+        record = self.record()
+        self.assertEqual(record["schema"], "selfhost-bundle-acceptance/v3")
+        self.assertEqual([check for check in record["checks"] if check["status"] == "FAIL"],
+                         [{"stage": "render", "assertion": assertion,
+                           "status": "FAIL", "code": "COMMAND_FAILED"}])
+        self.assertIn({"stage": "render", "assertion": "evidence_safety",
+                       "status": "PASS", "code": "OK"}, record["checks"])
+        serialized = json.dumps(record) + stdout.getvalue() + stderr.getvalue()
+        self.assertNotIn("PRIVATE_INSTALLER_FAILURE_CANARY", serialized)
+        self.assertNotIn(str(self.workspace), serialized)
+        self.assertFalse((self.workspace / ".env").exists())
+        self.assertFalse(any(event[0] in {"installer-valid", "installer-rerun", "wrapper",
+                                         "provision-log", "provision-tls"}
+                             for event in self.executor.events))
+        installer_calls = [call[2:] for call in self.executor.calls
+                           if len(call) > 1 and call[0] == "bash" and Path(call[1]).name == "install-selfhost.sh"]
+        self.assertEqual(len(installer_calls), 2 + (preflight is not None))
+        self.assertEqual(installer_calls[1][0], "--env-file")
+        self.assertEqual(Path(installer_calls[1][1]).name, "literal-private.answers")
+        if preflight is not None:
+            self.assertEqual(installer_calls[-1], ["--preflight-only", "--json"])
+            observed = [event[1] for event in self.executor.events if event[0] == "installer-preflight"]
+            self.assertEqual(observed, [30])
+
+    @staticmethod
+    def installer_preflight_report(*failed):
+        names = ("os", "docker", "resources", "logrotate", "ports")
+        return {"schema": 1, "ok": not failed,
+                "checks": [{"name": name, "ok": name not in failed} for name in names]}
+
+    def test_attested_installer_reports_returned_and_raised_timeouts_without_probe(self):
+        self.make_bundle()
+        result = acceptance.CommandResult(124, "PRIVATE_INSTALLER_FAILURE_CANARY",
+                                          InstallerFailureEvidenceTests.GUARDS[0][0])
+        self.assert_installer_diagnostic(result, "installer_timeout")
+        self.assert_installer_diagnostic(acceptance.AcceptanceError("COMMAND_FAILED", 124),
+                                         "installer_timeout")
+
+    def test_attested_installer_preserves_each_exact_guard_without_probe(self):
+        self.make_bundle()
+        for diagnostic, assertion in InstallerFailureEvidenceTests.GUARDS:
+            with self.subTest(assertion=assertion):
+                result = acceptance.CommandResult(2, "PRIVATE_INSTALLER_FAILURE_CANARY", diagnostic)
+                self.assert_installer_diagnostic(result, assertion)
+
+    def test_attested_installer_classifies_only_a_single_preflight_failure(self):
+        self.make_bundle()
+        raw = "PRIVATE_INSTALLER_FAILURE_CANARY"
+        result = acceptance.CommandResult(37, raw, raw)
+        for name in ("os", "docker", "resources", "logrotate", "ports"):
+            with self.subTest(name=name):
+                doctor = acceptance.CommandResult(2, json.dumps(self.installer_preflight_report(name)), raw)
+                self.assert_installer_diagnostic(result, f"installer_preflight_{name}", preflight=doctor)
+
+    def test_attested_installer_preserves_generic_failure_when_preflight_has_no_valid_signal(self):
+        self.make_bundle()
+        raw = "PRIVATE_INSTALLER_FAILURE_CANARY"
+        result = acceptance.CommandResult(37, raw, raw)
+        report = self.installer_preflight_report("docker")
+        ports_report = self.installer_preflight_report("ports")
+        valid = json.dumps(report)
+        invalid = (
+            ("unknown name", json.dumps(ports_report | {
+                "checks": [*ports_report["checks"][:-1], {"name": raw, "ok": False}]})),
+            ("missing check", json.dumps(report | {"checks": report["checks"][:-1]})),
+            ("duplicate name", json.dumps(report | {"checks": [*report["checks"][:-1], report["checks"][0]]})),
+            ("reordered checks", json.dumps(report | {"checks": list(reversed(report["checks"]))})),
+            ("non-boolean check", json.dumps(report | {
+                "checks": [*report["checks"][:4], {"name": "ports", "ok": 0}]})),
+            ("extra detail", json.dumps(report | {"detail": raw})),
+            ("bad schema", json.dumps(report | {"schema": True})),
+            ("duplicate field", '{"schema":1,' + valid[1:]),
+            ("inconsistent status", json.dumps(report | {"ok": True})),
+            ("multiple failures", json.dumps(self.installer_preflight_report("docker", "ports"))),
+            ("all checks passed", json.dumps(self.installer_preflight_report() | {"ok": False})),
+            ("too long", " " * 513 + valid),
+            ("malformed", raw),
+        )
+        for label, body in invalid:
+            with self.subTest(label=label):
+                self.assert_installer_diagnostic(result, "port_posture",
+                                                 preflight=acceptance.CommandResult(2, body, raw))
+        for failure in (acceptance.CommandResult(124, valid, raw), acceptance.CommandResult(0, valid, raw),
+                        acceptance.AcceptanceError("COMMAND_FAILED", 124)):
+            with self.subTest(preflight_code=failure.returncode):
+                self.assert_installer_diagnostic(result, "port_posture", preflight=failure)
+
+    def test_installer_diagnostic_rows_are_attested_failures_only(self):
+        self.make_bundle()
+        self.assert_installer_diagnostic(acceptance.CommandResult(124, "", ""), "installer_timeout")
+        record = self.record()
+        row = record["checks"][-1]
+        for change in ({"stage": "observe"}, {"status": "PASS"}, {"code": "OK"}):
+            with self.subTest(change=change), self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+                acceptance._validate_evidence(record | {"checks": [row | change]})
+        legacy = {
+            "schema": 1, "candidate_sha": "a" * 40, "run_id": "702", "runner_os": "ubuntu-24.04",
+            "tool_versions": record["tool_versions"], "local_only": True, "checks": [row],
+            "public_checks": "UNVERIFIED",
+        }
+        with self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+            acceptance._validate_evidence(legacy)
 
     def test_attested_startups_share_the_longer_budget(self):
         self.make_bundle()
