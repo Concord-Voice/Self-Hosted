@@ -3689,11 +3689,11 @@ func (h *Handler) deleteDelegatedChannelOverrideTx(
 }
 
 // decideDelegatedDeleteTx is the delegated delete's verdicts on the locked row,
-// in the order §7.2 Delete gives after the entry check: R1-R7 with
-// next = (0, 0) (403), then the temporary move grant (409), then a missing row
-// (404). rejectTemporaryChannelOverrideDelete reads the row by id FOR UPDATE;
-// a missing row has no target to decide on and returns sql.ErrNoRows. The
-// target and the prior bits come from that locked row, never from the request.
+// after the entry check (403/RS5) and the synced 409: a missing row (404), then
+// R1-R7 with next = (0, 0) (403), then the temporary move grant (409).
+// rejectTemporaryChannelOverrideDelete reads the row by id FOR UPDATE; a
+// missing row has no target to decide on and returns sql.ErrNoRows. The target
+// and the prior bits come from that locked row, never from the request.
 func (h *Handler) decideDelegatedDeleteTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID, channelID, overrideID string, actorMasked Permission,
 ) error {

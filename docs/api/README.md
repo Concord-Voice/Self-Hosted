@@ -126,8 +126,8 @@ in `admin-metrics.openapi.yaml`: 309 supported operations across both surfaces.
 | Servers | 22 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
 | Members | 12 | `/servers/{id}/members`, `/servers/{id}/members/{userId}`, `/servers/{id}/bans`, `/servers/{id}/member-public-keys` | Bearer |
 | Invites | 7 | `/servers/{id}/invites`, `/invites/join`, `/invites/{code}`, `/invites/{code}/{icon,preview}` | Mixed — preview/icon public, the rest Bearer |
-| Channels | 14 | `/channels`, `/channels/{id}`, `/channels/{id}/{read,overrides}` | Bearer |
-| ChannelGroups | 8 | `/servers/{id}/channel-groups`, `/categories/{id}/overrides`, `/categories/{id}/overrides/{override_id}` | Bearer |
+| Channels | 14 | `/channels`, `/channels/{id}`, `/channels/{id}/{read,overrides}` | Bearer. Channel overrides: Manage Channels at server scope, or Manage Channel Permissions (bit 30) on the channel under the delegation rules (#452). PATCH and DELETE `/channels/{id}`: Manage Channels on the channel; a category move also needs it at server scope |
+| ChannelGroups | 8 | `/servers/{id}/channel-groups`, `/categories/{id}/overrides`, `/categories/{id}/overrides/{override_id}` | Bearer. Category overrides stay server-scope Manage Channels |
 | Messages | 13 | `/channels/{id}/messages`, `/channels/{id}/messages/bulk`, `/channels/{id}/pins`, `/messages/{id}` | Bearer |
 | DM | 31 | `/dm/conversations`, `/dm/conversations/{personal,group}`, `/dm/conversations/{id}/{hide,clear}`, `/dm/conversations/{id}/{messages,members,keys,read}` | Bearer |
 | Direct Messages | 2 | `/dm/conversations/{id}/members/{userId}` | Bearer — a stray tag spelling of `DM` in the spec, listed so the row count reconciles |

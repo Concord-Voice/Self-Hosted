@@ -387,7 +387,7 @@ Transaction (inside `withAuthorityCapture`, with the principals as today):
 
 #### Delete
 - Use the same predicate with `next = (0, 0)`.
-- Order: authorize (403), then `rejectTemporaryChannelOverrideDelete` (`internal/rbac/handlers.go:3317`, extended to read allow and deny under its existing `FOR UPDATE`) for 409, then 404 when the row is missing.
+- Order: the entry check (403, or RS5), then the synced channel (409 `permissions_synced`), then 404 when the row is missing (`rejectTemporaryChannelOverrideDelete`, extended to read target, allow and deny under its existing `FOR UPDATE`), then R1-R7 (403), then the temporary move grant (409). Amended 2026-11-29: matches the as-built order; a missing row has no target for R1-R7.
 - On the pool, a missing row falls through to the transaction.
 
 #### List
@@ -419,11 +419,11 @@ Create, reorder, category moves, the sync toggle and every category route stay s
 `voiceModPreamble` gets `skipServerScopePerm bool`. A zero `perm` is not used, because `filterAuthorizedSessionSpecsTx` refuses a zero permission (`internal/voice/mod_authority.go:256-294`).
 
 - **ServerMove** (`internal/voice/handlers.go:1584`):
-  - The pool checks membership only.
+  - The pool checks membership, then `mayHoldMoveSomewhere` (below). A self-move returns after membership and needs no Move. Amended 2026-11-29: the uniform 403 (I2) wins over the earlier order.
   - Then `preflightMoveDestination` runs after `parseMoveRequest` (`:1592`) and before `BeginTx` (`:1597`) and `lockServerMoveTx` (`:1608`). It uses cached `GetEffectivePermissions` on the destination and requires View Voice and Join, plus Move unless the move is a self-move. It refuses only.
   - In the transaction, `revalidateMoveActorTx` (`internal/voice/mod_authority.go:211-223`) and `revalidateVoiceMoveAuthorityTx` (`:233-254`) check membership only. The destination and source stages are unchanged. The destination check still runs before `findVoiceChannelsTx` (`internal/voice/handlers.go:1717` before `:1722`).
 - **ServerDisconnect** (`internal/voice/handlers.go:1410`):
-  - The pool checks membership and hierarchy, then runs the new over-approximation `mayHoldMoveSomewhere` (A5). It passes for the owner; for raw base bit 62; for base role bits that carry Move; or when an override on a channel of this server allows Move to the actor or to one of their server-qualified roles. Otherwise it returns 403 before `BeginTx`.
+  - The pool checks membership, then runs the new over-approximation `mayHoldMoveSomewhere` (A5) in the server-scope permission step's slot, then hierarchy, then the body. The same order holds on ServerMove and RevokeTempAccess. Amended 2026-11-29: the uniform 403 (I2) wins over the earlier order. It passes for the owner; for raw base bit 62; for base role bits that carry Move; or when an override on a channel of this server allows Move to the actor or to one of their server-qualified roles. Otherwise it returns 403 before `BeginTx`.
   - In the transaction, membership and hierarchy only. `filterAuthorizedSessionSpecsTx` stays authoritative.
 - **RevokeTempAccess** (`internal/voice/handlers.go:1488`): membership and hierarchy only. `preflightRevokeChannelScope` and `requireActorVoiceChannelPermTx(Move)` stay.
 

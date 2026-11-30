@@ -85,6 +85,15 @@ Voice moderation is a narrow-only gate: the server-scope bit stays necessary, an
 - **Accepted (R12):** a channel override carrying the Administrator bit satisfies the new channel checks, because they use the resolver's own semantics (the same ones `AuthorizeJoin` uses). No new authority arises, because the server-scope bit stays necessary. The class closes at the resolver under Concord-Voice/Security issue 142, which also carries the "channel ALLOW confers the bit" half of Concord-Voice/Security issue 144.
 - **Reviewer note:** `rbac-reviewer` — multi-bit checks use `hasAllPerms`, never `Permission.Has(A|B)` (any-of); channel resolves test `rbac.ErrChannelNotInServer` before `rbac.ErrNotMember`; move remains the only `requireHierarchy=false` call.
 
+### Amendment (2026-11-29, #452 PR 2) — Move Members is decided per channel
+
+This amendment supersedes the "narrow-only gate" sentence of Decision 3 (its first Decision paragraph) and revises its "Authorize before reveal" ordering for three routes. The original text above is left as written.
+
+- **Superseded: narrow-only gate.** For `ServerMove`, `ServerDisconnect` and `RevokeTempAccess` the server-scope Move Members step is gone (`voiceModPreamble.skipServerScopePerm`, set on all three). Move Members is decided at each channel the action touches, so a channel ALLOW grants it and a channel DENY still refuses. Mute and Deafen keep the narrow-only gate: the server-scope bit stays necessary for them.
+- **Revised: ordering.** Pool order on those three routes is path IDs (400) → membership (403 `Not a member of this server`) → `mayHoldMoveSomewhere` in the permission slot (403 `Insufficient permissions`) → hierarchy (Disconnect and Revoke only) → body parse. `mayHoldMoveSomewhere` is a refuse-only over-approximation: it passes for the owner, for a role carrying Move Members or raw Administrator, or for a channel override of this server allowing Move Members to the actor or one of their server-qualified roles. A member who can hold Move Members on no channel gets the same byte-identical 403 whatever else is wrong with the request; a lookup error falls through to the transaction. A self-move returns before that step and needs no Move Members. On `ServerMove` the refuse-only `preflightMoveDestination` then runs after the body parse and before `BeginTx`.
+- **In the transaction**, the move, disconnect and revoke authority closures check membership (and hierarchy for disconnect and revoke) without the server-scope bit. The destination, source, session-filter and temp-access channel checks stay authoritative.
+- **R12 narrowed.** Those channel checks read through `resolveActorVoiceModChannelTx`, which drops a channel-override Administrator bit unless the actor's raw role base holds it. A legacy channel allow of bit 62 therefore never stands in for Move Members; the owner and a role-granted Administrator keep their bypass.
+
 ---
 
 ## Implementation references
