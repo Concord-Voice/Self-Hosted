@@ -39,7 +39,7 @@ The terms were checked at the source on **2026-11-29** (retrieved 23:58 UTC). Th
 
 The listing's "License Info" field reads **Freeware**. This is the host's record of the designer's terms, not a signed grant from him.
 
-The SHA-256 of the response as retrieved is `5a99a62d8fd3ab25ebd5614f2daa572c3f5a067498734aa08c4e4e1535002d7a`. The page is dynamic, so a later fetch will not reproduce this hash; it only identifies the copy that was read. A public archive holds an earlier snapshot of the same listing, taken 2025-05-22, at <https://web.archive.org/web/20250522072513/https://www.fontspace.com/droidiga-font-f29933>. That snapshot was not compared for this entry.
+The SHA-256 of the response as retrieved is `5a99a62d8fd3ab25ebd5614f2daa572c3f5a067498734aa08c4e4e1535002d7a`. That digest covers the HTML response body. The page is dynamic, so a later fetch will not reproduce it, and no copy of the response is kept in this repository, so the digest cannot be checked against anything; it only records that a specific copy was read. A public archive holds an earlier snapshot of the same listing, taken 2025-05-22, at <https://web.archive.org/web/20250522072513/https://www.fontspace.com/droidiga-font-f29933>. That snapshot was not compared for this entry.
 
 Check the terms again, and add a new dated entry here, before each major release and whenever the font file changes. If you use Droidiga elsewhere, please consider the designer's invitation to donate.
 
