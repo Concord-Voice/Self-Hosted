@@ -613,7 +613,9 @@ PYX
     FAIL_DETAILS+=("licence allowlist drifted between script and workflow"$'\n'"  workflow: $WF_ALLOW"$'\n'"  script:   $PY_ALLOW")
   fi
 
-  if python3 - "$(dirname "$WF")/../tools/license-checker" "$WF" "$SRC" <<'PYX'; then
+  # Run first, test rc after: Semgrep's bash parser rejects a heredoc used as an `if` condition.
+  rc=0
+  python3 - "$(dirname "$WF")/../tools/license-checker" "$WF" "$SRC" <<'PYX' || rc=$?
 import json, re, sys
 from pathlib import Path
 root, workflow, source = map(Path, sys.argv[1:])
@@ -639,7 +641,7 @@ source_text = source.read_text()
 assert '.github/tools/license-checker/node_modules/.bin/license-checker-rseidelsohn"' in source_text, 'NOTICE generator must use replacement binary'
 assert 'LICENSE_CHECKER_VERSION' not in source.read_text(), 'generator must not duplicate manifest version'
 PYX
-  PASSES=$((PASSES + 1)); else
+  if [ "$rc" -eq 0 ]; then PASSES=$((PASSES + 1)); else
     FAILS=$((FAILS + 1))
     FAIL_DETAILS+=("locked license-tool manifest, integrity lockfile and npm-ci workflow contract")
   fi
