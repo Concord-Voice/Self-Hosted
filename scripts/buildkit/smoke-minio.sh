@@ -60,14 +60,14 @@ build=(docker buildx build --builder "$name" --provenance=false \
 # MinIO's publisher runs on amd64 and requests both platforms. Its only RUN
 # uses BUILDPLATFORM, so the exact recipe cross-compiles without foreign emulation.
 if [[ "$arch" == amd64 ]]; then
-  "${build[@]}" --platform linux/amd64,linux/arm64 --output "type=local,dest=$scratch/matrix" "$scratch/context"
-  (
-    cd -- "$scratch/matrix"
-    sha256sum -c - <<'CHECKSUMS'
-76a0969b29934c8727c7b8f2b4a8dd0a70581c47edcc993bf81c7109c6ffd8e3  linux_amd64/usr/bin/minio
-3b36ee4d4fd1392fba0d519f9c8f0bbdd978f77a2609894b8ce80b9e7cad1e82  linux_arm64/usr/bin/minio
-CHECKSUMS
-  )
+  # Keep image ownership and modes in the archive, and read only the binaries.
+  "${build[@]}" --platform linux/amd64,linux/arm64 --output "type=tar,dest=$scratch/matrix.tar" "$scratch/context"
+  for target in amd64 arm64; do
+    tar -xOf "$scratch/matrix.tar" "linux_$target/usr/bin/minio" > "$scratch/minio-$target"
+  done
+  printf '%s  %s\n' \
+    "$binary_sha" "$scratch/minio-amd64" \
+    3b36ee4d4fd1392fba0d519f9c8f0bbdd978f77a2609894b8ce80b9e7cad1e82 "$scratch/minio-arm64" | sha256sum -c -
 fi
 "${build[@]}" --platform "linux/$arch" --load --tag "$image" "$scratch/context"
 version=$(docker run --rm --pull never --network none --read-only --cap-drop ALL "$image" --version)
