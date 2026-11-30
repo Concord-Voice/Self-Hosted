@@ -75,6 +75,15 @@ Release-Ops verified the candidate and created the GitHub draft.
 | Public ingress and firewall | Awaiting reviewed ingress evidence and provider firewall, NAT, DNS, and external listener observations on a disposable public host. |
 | Public lifecycle | Awaiting the remaining [public acceptance checks](selfhost-public-acceptance.md), including Desktop client checks and an archive update, backup, and recovery rehearsal. |
 
+The protected retest of the same beta archive used workflow source
+`d4481d90612d7d2d42df2376cfb22b564fdd474b` after
+[#499](https://github.com/Concord-Voice/Self-Hosted/pull/499) and
+[#500](https://github.com/Concord-Voice/Self-Hosted/pull/500). Host and tool
+checks and the invalid-answer check passed. The valid install reached the
+then-current 30-second limit and recorded `render/installer_timeout` with
+`COMMAND_FAILED`. The run ended before runtime checks. Public checks remain
+unverified. [Retest `46501622254`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46501622254/attempts/1) · [Validated failure artifact `15419862394`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46501622254/artifacts/15419862394)
+
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
 

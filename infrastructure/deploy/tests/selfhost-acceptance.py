@@ -1049,6 +1049,8 @@ _SELECTED_FILES = (*_BASE_FILES, "docker-compose.selfhost.yml")
 _SERVICES = frozenset({"postgres", "redis", "nats", "coturn", "minio", "ops-agent",
                        "control-plane", "media-plane"})
 _HOST_TIMEOUT = 30
+# Allow the valid installer to complete under software emulation.
+_ATTESTED_INSTALL_TIMEOUT = 180
 _PRIVILEGED_TIMEOUT_RESERVE = 10
 # Fixed isolated root launcher; neither command text nor deadline is evaluated.
 # GNU timeout owns the privileged foreground group and escalates before the
@@ -1614,8 +1616,9 @@ class AcceptanceRunner:
         answers.chmod(0o600)
         installer = str(self.workspace / "infrastructure/deploy/install-selfhost.sh")
         attested = self.bundle_identity is not None and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA
+        install_timeout = _ATTESTED_INSTALL_TIMEOUT if attested else _HOST_TIMEOUT
         try:
-            installed = self._execute(["bash", installer, "--env-file", str(answers)])
+            installed = self._execute(["bash", installer, "--env-file", str(answers)], timeout=install_timeout)
         except AcceptanceError as exc:
             if attested and exc.code == "COMMAND_FAILED" and exc.returncode == 124:
                 self.assertion = "installer_timeout"
