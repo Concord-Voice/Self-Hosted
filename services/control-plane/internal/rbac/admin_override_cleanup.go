@@ -63,6 +63,9 @@ const (
 	StripCauseRoleUnassign           AdministratorStripCause = "role_unassign"
 	StripCauseRoleAssign             AdministratorStripCause = "role_assign"
 	StripCauseCleanupRunner          AdministratorStripCause = "cleanup_runner"
+	// StripCauseLinkedChatCleanup is the runner's linked-chat step, which
+	// deletes a linked chat's bit-62 rows (#467 §6.10, D11).
+	StripCauseLinkedChatCleanup AdministratorStripCause = "linked_chat_cleanup"
 )
 
 // errNothingToClean reports that a channel holds no bit-62 override row the
@@ -664,14 +667,17 @@ func administratorOverrideCleanupAdvisoryKey() int64 {
 // with no lock; each channel's transaction re-reads its rows under the
 // visibility lock. The move_granted user rows are excluded because the strip
 // skips them, so a channel whose only bit-62 row is a move grant cannot keep
-// the runner alive. The keyset cursor ($1, $2) pages past a full batch, so a
-// channel that keeps failing cannot starve the channels after it.
+// the runner alive. Linked chats are skipped: the linked-chat step deletes
+// their rows, so the two steps never touch the same rows (#467 A7). The keyset
+// cursor ($1, $2) pages past a full batch, so a channel that keeps failing
+// cannot starve the channels after it.
 const discoverAdministratorOverrideChannelsQuery = `
 	SELECT DISTINCT c.server_id::text, o.channel_id::text
 	FROM channel_permission_overrides o
 	JOIN channels c ON c.id = o.channel_id
 	WHERE ((o.allow | o.deny) & $3::bigint) <> 0
 	  AND NOT (o.target_type = 'user' AND o.is_temporary AND COALESCE(o.temporary_reason, '') = 'move_granted')
+	  AND c.linked_voice_channel_id IS NULL
 	  AND (c.server_id::text, o.channel_id::text) > ($1::text, $2::text)
 	ORDER BY 1, 2
 	LIMIT $4`
@@ -685,8 +691,9 @@ type administratorOverrideChannel struct {
 // StartAdministratorOverrideCleanup starts the runner that removes the legacy
 // bit-62 (Administrator) channel overrides (#452 §7.1). The first pass runs
 // 30 s after the start, and each later pass runs one interval after the one
-// before. The runner stops for the life of the process after the first pass
-// that finds no channel, and logs admin_override_cleanup_complete once. The
+// before. Each pass also runs the linked-chat step (#467 §6.10). The runner
+// stops for the life of the process after the first pass in which neither
+// step finds anything, and logs admin_override_cleanup_complete once. The
 // NOT VALID CHECK keeps a new bit-62 row from appearing.
 //
 // A pass runs only while it holds a session advisory lock on a dedicated
@@ -729,7 +736,8 @@ func StartAdministratorOverrideCleanupAfter(ctx context.Context, h *Handler, fir
 }
 
 // runAdministratorOverrideCleanupPass runs one pass under the single-flight
-// lock. It returns true only when the pass found no channel to clean.
+// lock: the bit-62 step, then the linked-chat step (cleanLinkedChats). It
+// returns true only when neither step found anything to clean.
 func (h *Handler) runAdministratorOverrideCleanupPass(ctx context.Context) bool {
 	conn, err := h.db.Conn(ctx)
 	if err != nil {
@@ -772,12 +780,22 @@ func (h *Handler) runAdministratorOverrideCleanupPass(ctx context.Context) bool 
 		}
 		return false
 	}
-	if found == 0 {
+	// The linked-chat step runs second, under the same lock (#467 §6.10).
+	chatsFound, chatsCleaned, chatsFailed, err := h.cleanLinkedChats(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			h.log.Error("Administrator override cleanup discovery failed",
+				"failure_class", failureClassAdminOverrideCleanupDiscovery, "step", linkedChatCleanupStep, "error", err)
+		}
+		return false
+	}
+	if found == 0 && chatsFound == 0 {
 		h.log.Info("admin_override_cleanup_complete")
 		return true
 	}
 	h.log.Info("Administrator override cleanup pass finished",
-		"channels_found", found, "channels_cleaned", cleaned, "channels_failed", failed)
+		"channels_found", found, "channels_cleaned", cleaned, "channels_failed", failed,
+		"linked_chats_found", chatsFound, "linked_chats_cleaned", chatsCleaned, "linked_chats_failed", chatsFailed)
 	return false
 }
 
