@@ -2,4 +2,6 @@
 
 Concord Voice provides encrypted voice and messaging.
 
-Self-host distribution is available only through a verified public release. This page does not authorize installation or announce an unreleased version. Releases are published on the [Self-Hosted releases page](https://github.com/Concord-Voice/Self-Hosted/releases). v0.3.0 is published, but it has no supported install procedure until fresh-host acceptance ([#74](https://github.com/Concord-Voice/Self-Hosted/issues/74)) passes, so an install link is unavailable.
+The [release guide](runbooks/selfhost-quickstart.md) identifies the published bundle and the result of the fresh-host check. It also tracks when a supported installation procedure becomes available.
+
+To plan a deployment, start with the [Self-Hosted architecture](architecture.md) and the [operator wiki](https://github.com/Concord-Voice/Self-Hosted/wiki).
