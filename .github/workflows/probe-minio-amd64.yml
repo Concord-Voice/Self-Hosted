@@ -113,7 +113,7 @@ jobs:
           test "$(git -C "$src" show -s --format=%P "$commit")" = "$MINIO_UPSTREAM"
           docker pull --platform linux/amd64 "$GO_BUILDER"
           docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-            --mount "type=bind,source=$src,target=/source,readonly" "$GO_BUILDER" \
+            --user "$(id -u):$(id -g)" --mount "type=bind,source=$src,target=/source,readonly" "$GO_BUILDER" \
             git -c safe.directory=/source -C /source archive --format=tar "$commit" > "$probe_dir/source.tar"
           verify_sha256 "$TAR_SHA256" "$probe_dir/source.tar"
           docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
@@ -145,7 +145,7 @@ jobs:
           docker cp "$inspector:/usr/bin/minio" "$probe_dir/minio"
           metadata="$probe_dir/metadata"
           docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-            --mount "type=bind,source=$probe_dir/minio,target=/inspect/minio,readonly" \
+            --user "$(id -u):$(id -g)" --mount "type=bind,source=$probe_dir/minio,target=/inspect/minio,readonly" \
             "$GO_BUILDER" /usr/local/go/bin/go version -m /inspect/minio > "$metadata"
           test "$(head -n1 "$metadata")" = '/inspect/minio: go1.26.11'
           grep -Fxq $'\tbuild\tGOOS=linux' "$metadata"
