@@ -2362,7 +2362,7 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 	// Verify channel exists and get server ID for membership check. The type
 	// selects the catalog set the response advertises (#452, D-M11).
 	var serverID, channelType string
-	err := h.db.QueryRow(`SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType)
+	err := h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return
