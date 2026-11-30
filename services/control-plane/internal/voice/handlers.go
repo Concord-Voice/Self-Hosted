@@ -930,6 +930,10 @@ type voiceModContext struct {
 	// the target (compared canonically); the permission and hierarchy steps
 	// were skipped for it.
 	self bool
+	// skipServerScopePerm carries voiceModPreamble.skipServerScopePerm into
+	// revalidateVoiceModAuthorityTx, so the transaction repeats exactly the
+	// steps the pool ran (#452 D-M6).
+	skipServerScopePerm bool
 }
 
 var (
@@ -940,7 +944,9 @@ var (
 
 // revalidateVoiceModAuthorityTx repeats the RBAC decision inside the effect
 // transaction. Credential epochs do not change for role or membership changes,
-// so the preflight check alone cannot authorize a later mutation.
+// so the preflight check alone cannot authorize a later mutation. When the
+// preamble skipped the server-scope permission step, so does this; the caller
+// then decides perm at the channel.
 func revalidateVoiceModAuthorityTx(
 	ctx context.Context, tx *sql.Tx, resolver *rbac.Resolver,
 	mod *voiceModContext, actorID string, perm rbac.Permission, requireHierarchy bool,
@@ -952,15 +958,17 @@ func revalidateVoiceModAuthorityTx(
 	if !member {
 		return errVoiceModActorNotMember
 	}
-	perms, err := resolver.ResolveServerPermissionsTx(ctx, tx, mod.serverID, actorID)
-	if err != nil {
-		if errors.Is(err, rbac.ErrNotMember) {
-			return errVoiceModActorNotMember
+	if !mod.skipServerScopePerm {
+		perms, err := resolver.ResolveServerPermissionsTx(ctx, tx, mod.serverID, actorID)
+		if err != nil {
+			if errors.Is(err, rbac.ErrNotMember) {
+				return errVoiceModActorNotMember
+			}
+			return fmt.Errorf("revalidate voice moderation permission: %w", err)
 		}
-		return fmt.Errorf("revalidate voice moderation permission: %w", err)
-	}
-	if !perms.Has(perm) {
-		return errVoiceModPermission
+		if !perms.Has(perm) {
+			return errVoiceModPermission
+		}
 	}
 	if requireHierarchy && resolver.CheckHierarchyTx(ctx, tx, mod.serverID, actorID, mod.targetID) != nil {
 		return errVoiceModHierarchy
@@ -1007,7 +1015,9 @@ func (h *Handler) guardVoiceModEffectTx(
 
 // authorizeVoiceMod validates params, membership, permission, and hierarchy.
 // ServerMove owns the sole ADR-0023 hierarchy exception and deliberately does
-// not call this wrapper.
+// not call this wrapper. ServerDisconnect and RevokeTempAccess call
+// authorizeVoiceModWith directly, because they skip the server-scope
+// permission step (#452 D-M6).
 // Returns nil and sends the HTTP error response if any check fails.
 func (h *Handler) authorizeVoiceMod(c *gin.Context, perm rbac.Permission) *voiceModContext {
 	return h.authorizeVoiceModWith(c, voiceModPreamble{perm: perm, requireHierarchy: true})
@@ -1399,17 +1409,26 @@ func (h *Handler) UserDeafen(c *gin.Context) {
 // ServerDisconnect force-disconnects a member from whatever voice channel they
 // are currently in within the server. Unlike /move (the single ADR-0023
 // hierarchy exception), disconnect RESPECTS hierarchy: a moderator cannot
-// disconnect a member with an equal-or-higher role position. It requires the
-// Move Members permission and an exact registered voice session in this server
-// (else 409). The committed command later closes those exact transports;
+// disconnect a member with an equal-or-higher role position. It requires Move
+// Members at channel scope, with no server-scope step (#452 D-M6): the pool
+// checks membership and hierarchy, then mayHoldMoveSomewhere refuses an actor
+// who can hold Move Members on no channel of this server before any
+// transaction or voice-state read. Inside the transaction, membership and
+// hierarchy are repeated and filterChannelScopedSessionSpecsTx decides Move
+// Members at each session's channel. It also requires an exact registered
+// voice session in this server (else 409). The committed command later closes
+// those exact transports;
 // the resulting voice.left NATS
 // event drives the composite temp-grant cleanup automatically, so
 // this handler does NOT duplicate that cleanup.
 //
 // POST /servers/:id/voice/:userId/disconnect
 func (h *Handler) ServerDisconnect(c *gin.Context) {
-	ctx := h.authorizeVoiceMod(c, rbac.PermMoveMembers)
+	ctx := h.authorizeVoiceModWith(c, voiceModPreamble{perm: rbac.PermMoveMembers, requireHierarchy: true, skipServerScopePerm: true})
 	if ctx == nil {
+		return
+	}
+	if !h.mayHoldMoveSomewhere(c, ctx.serverID, c.GetString("user_id")) {
 		return
 	}
 	tx, err := h.db.BeginTx(c.Request.Context(), nil)
@@ -1433,9 +1452,10 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
 		return
 	}
-	// Channel scope (Concord-Voice/Security issue 168): sessions in channels the
-	// actor cannot see are dropped; a visible channel without Move refuses.
-	specs, err = filterAuthorizedSessionSpecsTx(c.Request.Context(), tx, h.resolver, ctx.serverID, c.GetString("user_id"), rbac.PermMoveMembers, specs)
+	// Channel scope (Concord-Voice/Security issue 168, #452 D-M6): sessions in
+	// channels the actor cannot see are dropped; a visible channel without Move
+	// refuses. This is the Move Members decision.
+	specs, err = filterChannelScopedSessionSpecsTx(c.Request.Context(), tx, h.resolver, ctx.serverID, c.GetString("user_id"), rbac.PermMoveMembers, specs)
 	if err != nil {
 		h.respondVoiceModAuthorityTxError(c, err, errMsgFailedDisconnectMember)
 		return
@@ -1477,16 +1497,17 @@ type tempAccessRevokeRequest struct {
 // the single revokeTemporaryChannelAccess path (delete temp override, purge the
 // user's channel_keys + pending requests, rotate the channel CSK,
 // force-disconnect the live peer, broadcast channel_access_revoked). Authorize
-// with Move Members + hierarchy (this is a moderation action, NOT the move
-// exception), then, inside the revoke transaction, require the named channel to
-// be a voice channel of this server on which the actor holds VIEW and Move
-// Members (Concord-Voice/Security issue 168). A missing, foreign, non-voice or
+// with membership + hierarchy (this is a moderation action, NOT the move
+// exception) and no server-scope Move step (#452 D-M6), then, inside the
+// revoke transaction, require the named channel to be a voice channel of this
+// server on which the actor holds VIEW and Move Members (Concord-Voice/Security
+// issue 168). preflightRevokeChannelScope gives that 403 on the pool first. A missing, foreign, non-voice or
 // inaccessible channel answers the same 403. If no temporary grant exists for
 // (user, channel) the revoke is a no-op and returns 200 {revoked:false}.
 //
 // DELETE /servers/:id/voice/:userId/temp-access  body {channel_id}
 func (h *Handler) RevokeTempAccess(c *gin.Context) {
-	ctx := h.authorizeVoiceMod(c, rbac.PermMoveMembers)
+	ctx := h.authorizeVoiceModWith(c, voiceModPreamble{perm: rbac.PermMoveMembers, requireHierarchy: true, skipServerScopePerm: true})
 	if ctx == nil {
 		return
 	}
@@ -1573,17 +1594,20 @@ type moveRequest struct {
 //	audit-logged. The rbac-reviewer must treat any OTHER requireHierarchy=false
 //	voice action as a finding. See #487.
 //
-// The actor is authorized on the pool before the body is parsed or any voice
-// state is read, then decided again at both channels inside the transaction
-// that commits the move (Concord-Voice/Security issue 168): Move Members at
-// the destination and at every source channel the actor can see, and VIEW and
-// JOIN at the destination. A self-move needs only membership and the actor's
-// own VIEW and JOIN at the destination, and never writes a temporary grant.
+// There is no server-scope Move step (#452 D-M6). The pool checks membership
+// before the body is parsed, and preflightMoveDestination refuses on the
+// actor's cached destination permissions before any transaction, lock or
+// voice-state read. The move is then decided at both channels inside the
+// transaction that commits it (Concord-Voice/Security issue 168): Move Members
+// at the destination and at every source channel the actor can see, and VIEW
+// and JOIN at the destination. A self-move needs only membership and the
+// actor's own VIEW and JOIN at the destination, and never writes a temporary
+// grant.
 //
 // POST /servers/:id/voice/:userId/move  body {target_channel_id}
 func (h *Handler) ServerMove(c *gin.Context) {
 	actorID := c.GetString("user_id")
-	mod := h.authorizeVoiceModWith(c, voiceModPreamble{perm: rbac.PermMoveMembers, allowSelf: true})
+	mod := h.authorizeVoiceModWith(c, voiceModPreamble{perm: rbac.PermMoveMembers, allowSelf: true, skipServerScopePerm: true})
 	if mod == nil {
 		return
 	}
@@ -1591,6 +1615,9 @@ func (h *Handler) ServerMove(c *gin.Context) {
 
 	req, ok := h.parseMoveRequest(c)
 	if !ok {
+		return
+	}
+	if !h.preflightMoveDestination(c, mod, actorID, req.TargetChannelID) {
 		return
 	}
 
@@ -1700,15 +1727,16 @@ type serverMoveDecision struct {
 }
 
 // decideServerMoveTx runs the move decision inside tx, after the visibility
-// lock and credential guard: the actor's membership and server-scope Move,
-// the destination, the source channels, and (unless a self-move) whether a
-// temporary grant is needed and whether the actor may confer it. It writes
+// lock and credential guard: the actor's membership, the destination, the
+// source channels, and (unless a self-move) whether a temporary grant is
+// needed and whether the actor may confer it. The destination is decided
+// before findVoiceChannelsTx reads any voice state. It writes
 // the HTTP error response and returns false on any refusal.
 func (h *Handler) decideServerMoveTx(
 	c *gin.Context, tx *sql.Tx, mod *voiceModContext, actorID, destID string,
 ) (serverMoveDecision, bool) {
 	ctx := c.Request.Context()
-	if err := revalidateMoveActorTx(ctx, tx, h.resolver, mod, actorID); err != nil {
+	if err := revalidateMoveActorTx(ctx, tx, mod.serverID, actorID); err != nil {
 		h.respondVoiceModAuthorityTxError(c, err, errMsgMovePrep)
 		return serverMoveDecision{}, false
 	}
@@ -1955,6 +1983,31 @@ func (h *Handler) preflightRevokeChannelScope(c *gin.Context, serverID, actorID,
 		return true
 	}
 	if !hasAllPerms(perms, rbac.PermViewVoiceChannels|rbac.PermMoveMembers) {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return false
+	}
+	return true
+}
+
+// preflightMoveDestination is ServerMove's refuse-only, non-authoritative pool
+// check, run after the body is parsed and before BeginTx (#452 D-M6). With no
+// server-scope Move step, it keeps an actor who cannot move anyone into the
+// destination out of the visibility lock and every voice-state read. It reads
+// the actor's cached permissions on the destination and requires VIEW and
+// JOIN, plus Move Members unless this is a self-move. A channel of another
+// server gets the same 403. A lookup error falls through to
+// authorizeMoveDestinationTx, which stays the decision: this check can only
+// save work, never grant it.
+func (h *Handler) preflightMoveDestination(c *gin.Context, mod *voiceModContext, actorID, destID string) bool {
+	perms, err := h.resolver.GetEffectivePermissions(c.Request.Context(), mod.serverID, actorID, destID)
+	if err != nil {
+		if errors.Is(err, rbac.ErrChannelNotInServer) {
+			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+			return false
+		}
+		return true
+	}
+	if !hasAllPerms(perms, moveDestinationRequired(mod.self)) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return false
 	}
