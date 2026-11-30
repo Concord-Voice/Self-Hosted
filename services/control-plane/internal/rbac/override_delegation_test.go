@@ -54,6 +54,16 @@ func TestDelegatedOverrideDecision_Table(t *testing.T) {
 			prior: overrideBits{allow: send, deny: view}, next: nil, target: role},
 		{name: "pass: no-op write on a role the actor outranks", masked: held, rawBefore: held, rawAfter: held,
 			prior: overrideBits{allow: send}, next: bits(send, 0), target: role},
+		{name: "pass: masked holds the changed bit, raw agrees", masked: send | view, rawBefore: send | view, rawAfter: send | view,
+			prior: none, next: bits(view, 0), target: role},
+
+		// Rule order: the first refusing rule wins (R2, R3, R4, R5, then R6/R7).
+		{name: "order: R4 and R5 both fail, R4 is reported", masked: send, rawBefore: send, rawAfter: send | view,
+			prior: none, next: bits(view, 0), target: role, want: errDelegationR4ChangedBitNotHeld},
+		{name: "order: R5 and R6 both fail, R5 is reported", masked: held, rawBefore: send, rawAfter: send | view,
+			prior: none, next: bits(view, 0), target: overrideTarget{targetType: "user", isActor: true}, want: errDelegationR5SelfGain},
+		{name: "R4: masked narrower than raw (MFA mask) refuses a bit raw holds", masked: send, rawBefore: send | view, rawAfter: send | view,
+			prior: none, next: bits(view, 0), target: role, want: errDelegationR4ChangedBitNotHeld},
 
 		// R2: the write changes bit 3, 30 or 62.
 		{name: "R2: bit 62 allow added", masked: held | bit62, rawBefore: held, rawAfter: held, prior: none, next: bits(bit62, 0), target: role,

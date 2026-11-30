@@ -250,9 +250,11 @@ func TestChannelPermissionsWithCandidate_MatchesPostWriteResolve(t *testing.T) {
 					cand.next = &overrideBits{allow: randomCatalogBits(rng), deny: randomCatalogBits(rng)}
 				}
 				label := fmt.Sprintf("iteration %d, %s, upsert=%t", i, tg.name, cand.next != nil)
-				cells[b2i(cand.next != nil)][b2i(tg.applies)]++
-
 				preSnapshot := f.snapshot(t, channelID)
+				// A delete counts only when the target's row existed before the write.
+				if cand.next != nil || strings.Contains(preSnapshot, tg.targetType+"/"+tg.id+"/") {
+					cells[b2i(cand.next != nil)][b2i(tg.applies)]++
+				}
 				preTx := f.resolveTx(t, channelID)
 				preUncached, err := f.resolver.ResolveEffectivePermissionsUncached(ctx, f.serverID, f.actorID, channelID)
 				require.NoError(t, err)
