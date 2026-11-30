@@ -522,34 +522,42 @@ func TestDelegated_MFAEnrollmentRequiredAtChannelScope_Bit30(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code, "CONTROL: an enrolled actor is admitted: %s", w.Body.String())
 }
 
-// D-P16. The actor's own role carries a deny of a dangerous bit (14), so
-// clearing it would be a raw self-gain that shows only after enrolment. An
-// unenrolled actor on an enforcing server must be refused, and with the
-// enrollment answer: the masked entry check withholds bit 30 first. R5 itself
-// is not separately reachable over HTTP (part A, concern 1): R4 shadows it, and
-// the masked entry shadows both for an unenrolled actor. The enrolled control
-// shows the same write is then refused by a rule (the plain 403).
-// Kills: the mask removed from the entry check (the plain 403 replaces the
-// enrollment body, or the write lands).
-func TestDelegated_UnenrolledRawSelfGainRefused(t *testing.T) {
+// An unenrolled actor on an enforcing server never reaches R4 or R5 over HTTP.
+// The actor holds the dangerous bit 14 raw (through a role), and bit 30 is
+// itself in DangerousPermissions, so the masked entry check fails first and the
+// answer is mfa_enrollment_required (RS5). The raw-vs-masked D-P16 cases are
+// pinned by TestDelegatedOverrideDecision_Table. The enrolled control holds the
+// same raw bit and the same override: its write passes, so the mask alone is
+// what stopped the unenrolled actor.
+// Kills: the mask removed from the entry check (the write lands for the
+// unenrolled actor, or the plain 403 replaces the enrollment body).
+func TestDelegated_UnenrolledActorStoppedAtMaskedEntry_RS5(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
-	f := newDGFixture(t, ts, true)
-	ts.CreateChannelOverride(t, f.channelID, "role", f.ownRole, 0, dgBit14)
-	testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
-	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+	setup := func(enrolled bool) dgFixture {
+		f := newDGFixture(t, ts, true)
+		_, err := ts.DB.Exec(`UPDATE roles SET permissions = permissions | $2 WHERE id = $1`, f.mgrRole, dgBit14)
+		require.NoError(t, err)
+		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
+		if enrolled {
+			testhelpers.EnrollInlineTOTP(t, ts.DB, f.actor.ID)
+		}
+		invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+		return f
+	}
+
+	f := setup(false)
 	before := f.rows(t)
-	w := f.put(t, "role", f.ownRole, 0, 0)
+	w := f.put(t, "role", f.everyoneRole, 0, dgBit14)
 	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 	assert.JSONEq(t, dgEnrollmentBody(), w.Body.String())
-	assert.Equal(t, before, f.rows(t), "the dangerous deny stays")
+	assert.Equal(t, before, f.rows(t), "nothing written")
 
-	e := newDGFixture(t, ts, true)
-	ts.CreateChannelOverride(t, e.channelID, "role", e.ownRole, 0, dgBit14)
-	testhelpers.SetServerMFAEnforcement(t, ts.DB, e.serverID, true)
-	testhelpers.EnrollInlineTOTP(t, ts.DB, e.actor.ID)
-	invalidatePermCache(t, ts, e.serverID, e.actor.ID)
-	eBefore := e.rows(t)
-	e.requireRefused(t, e.put(t, "role", e.ownRole, 0, 0), eBefore, "enrolled actor clearing a deny on their own role")
+	e := setup(true)
+	w = e.put(t, "role", e.everyoneRole, 0, dgBit14)
+	require.Equal(t, http.StatusOK, w.Code, "CONTROL: enrolled, same raw bit, same write: %s", w.Body.String())
+	_, deny, ok := e.storedRow(t, "role", e.everyoneRole)
+	require.True(t, ok)
+	assert.Equal(t, dgBit14, deny)
 }
 
 // A holder of server-scope bit 3 takes the pre-PR-2 path, with its old results.
@@ -569,10 +577,18 @@ func TestServerManagerOverridePathUnchanged(t *testing.T) {
 		body := map[string]any{"target_type": "role", "target_id": targetID, "allow": bitsJSON(allow), "deny": bitsJSON(deny)}
 		return ts.DoRequest(http.MethodPut, channelOverridesPath(channelID), body, testhelpers.AuthHeaders(mgr.AccessToken))
 	}
+	stored := func() [2]int64 {
+		var a, d int64
+		require.NoError(t, ts.DB.QueryRow(`SELECT allow, deny FROM channel_permission_overrides
+			WHERE channel_id = $1 AND target_type = 'role' AND target_id = $2`, channelID, low).Scan(&a, &d))
+		return [2]int64{a, d}
+	}
 	w := put(low, dgHeld, dgBit3)
 	assert.Equal(t, http.StatusOK, w.Code, "a manager writes a bit-3 deny, which R2 would refuse a delegate: %s", w.Body.String())
+	assert.Equal(t, [2]int64{dgHeld, dgBit3}, stored())
 	w = put(low, dgBit3, 0)
 	assert.Equal(t, http.StatusOK, w.Code, "a manager grants bit 3: %s", w.Body.String())
+	assert.Equal(t, [2]int64{dgBit3, 0}, stored())
 
 	foreignOwner := ts.CreateTestUser(t, "dgfo"+uuid.NewString()[:8])
 	foreignServer := ts.CreateTestServer(t, foreignOwner.ID, "Foreign "+uuid.NewString()[:6])
@@ -583,6 +599,9 @@ func TestServerManagerOverridePathUnchanged(t *testing.T) {
 
 	w = put(low, dgUnheld, 0)
 	assert.Equal(t, http.StatusForbidden, w.Code, "the old escalation check still refuses an unheld allow: %s", w.Body.String())
+	assert.JSONEq(t, `{"error":"Cannot grant permissions you do not have"}`, w.Body.String(),
+		"the server-manager path's own escalation body, not the delegated one")
+	assert.Equal(t, [2]int64{dgBit3, 0}, stored(), "the refused write changed nothing")
 }
 
 // A delegated write that removes a member's VIEW purges their channel key state
@@ -622,7 +641,7 @@ func TestOverrideWriteStillRevokesKeys_DelegatedPath(t *testing.T) {
 // uncached resolve of the same state.
 // Kills: the route writing a row other than the request's; the delegated write
 // not changing the actor's resolved value.
-func TestChannelPermissionsWithCandidate_RouteParity(t *testing.T) {
+func TestChannelOverrideRouteParity_StoredRowAndNilCandidateFold(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newDGFixture(t, ts, true)
 	ctx := context.Background()
