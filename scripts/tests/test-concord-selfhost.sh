@@ -1601,13 +1601,13 @@ fi
 : >"$SELFHOST_DOCKER_LOG"
 run_selfhost stop
 if [[ $selfhost_rc -eq 0 && -e "$SELFHOST_VOICE_STATE/association.media-plane.json" ]] \
-  && awk '/voice-boot-containment hold-container .*--slot media-plane/ { held = NR }
+  && awk '/voice-boot-containment hold-container .*--slot media-plane .*--timeout-seconds 105 / { held = NR }
     held && /compose .* stop --timeout 45 media-plane$/ { media = NR }
     media && /voice-boot-containment association-read .*--slot media-plane/ { retired = NR }
     retired && /compose .* stop$/ { stopped = NR }
     /compose .* down( |$)/ { removed = 1 }
     END { exit !stopped || removed }' "$SELFHOST_DOCKER_LOG"; then
-  pass "stop retires media before the non-removing stack stop and preserves its exact association"
+  pass "stop allows Docker cleanup while preserving the 45-second media signal grace and exact association"
 else
   fail "stop did not preserve a retired media association before stopping the stack (rc=$selfhost_rc): $selfhost_output"
 fi

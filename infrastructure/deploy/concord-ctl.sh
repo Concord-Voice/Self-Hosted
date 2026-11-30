@@ -2798,6 +2798,7 @@ voice_enforcement_rollout_wait_media() {
 
 voice_enforcement_rollout_retire_slot() (
   local project="$1" slot="$2" id boot capture_read capture_write capture_pid rc=0 value state record
+  local capture_timeout=45
   local -a evidence=()
   id="$(voice_enforcement_rollout_slot_id "$project" "$slot")" || {
     echo 'voice-enforcement-rollout: absent or ambiguous predecessor association' >&2
@@ -2813,8 +2814,13 @@ voice_enforcement_rollout_retire_slot() (
   fi
   # One live owner retains its actual kernel descriptors across stop and the
   # CP commit. No pathname/inode/argv reconstruction can stand in for this.
+  # Docker removes Self-Hosted media's 2,000 published UDP ports before
+  # returning from stop. Allow for that cleanup without changing SIGKILL grace.
+  if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]]; then
+    capture_timeout=105
+  fi
   coproc VOICE_BOOT_CAPTURE { python3 "$SCRIPT_DIR/voice-boot-containment.py" hold-container \
-    --container-id "$id" --slot "$slot" --compose-project "$project" --timeout-seconds 45 \
+    --container-id "$id" --slot "$slot" --compose-project "$project" --timeout-seconds "$capture_timeout" \
     --lock-path "$DEPLOY_TRANSACTION_LOCK_PATH"; }
   capture_read="${VOICE_BOOT_CAPTURE[0]}"; capture_write="${VOICE_BOOT_CAPTURE[1]}"; capture_pid="$VOICE_BOOT_CAPTURE_PID"
   trap 'exec {capture_write}>&-; exec {capture_read}<&-; kill "$capture_pid" 2>/dev/null || true; wait "$capture_pid" 2>/dev/null || true' EXIT
