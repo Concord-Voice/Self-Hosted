@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+from dataclasses import dataclass
 import http.server
 import ipaddress
 import json
@@ -35,6 +36,17 @@ RUNTIME_COMMAND = (
 
 class FixtureError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class BuilderBinding:
+    container: str
+    sandbox: str
+    sandbox_key: str
+    veth: str
+    ifindex: int
+    mac: str
+    address: str
 
 
 def require(condition, reason):
@@ -269,7 +281,7 @@ class RootlessFixture:
         process.stdout.close()
         process.stderr.close()
 
-    def start_builder(self):
+    def start_builder(self, generation):
         docker("run", "--detach", "--pull", "never", "--name", self.name,
                "--restart", "unless-stopped", "--user", "1000:1000", "--ipc", "private",
                "--network", self.name,
@@ -307,10 +319,17 @@ class RootlessFixture:
         require(mount["Type"] == "volume" and mount["Name"] == self.cache
                 and mount["Destination"] == CACHE_MOUNT and mount["RW"],
                 "rootless worker cache is not its only mount")
-        network = node["NetworkSettings"]["Networks"]
+        network_settings = node["NetworkSettings"]
+        network = network_settings["Networks"]
         require(set(network) == {self.name}, "rootless worker has an unexpected network")
         pid = str(node["State"]["Pid"])
         namespace = self.namespace(pid, "net")
+        sandbox = network_settings["SandboxID"]
+        sandbox_key = network_settings["SandboxKey"]
+        require(sandbox and Path(sandbox_key).is_absolute(),
+                "Docker did not report a dedicated sandbox identity")
+        require(self.namespace_identity(sandbox_key) == self.namespace_identity(f"/proc/{pid}/ns/net"),
+                "Docker sandbox key and builder process refer to different network namespaces")
         profile = root("cat", f"/proc/{pid}/attr/current").stdout.decode().strip()
         require(profile.split(" ", maxsplit=1)[0] == "rootlesskit",
                 "running builder process does not carry the managed AppArmor profile")
@@ -330,11 +349,24 @@ class RootlessFixture:
         require(re.search(rb"worker\.oci\.process-mode:\s+sandbox", workers)
                 and re.search(rb"worker\.network:\s+host", workers),
                 "rootless process sandbox or managed worker network mode is missing")
-        return node["Id"], namespace, peer["ifname"], endpoint["address"], network[self.name]["IPAddress"]
+        binding = BuilderBinding(node["Id"], sandbox, sandbox_key, peer["ifname"],
+                                 peer["ifindex"], endpoint["address"], network[self.name]["IPAddress"])
+        print(f"rootless {generation} container={binding.container} sandbox={binding.sandbox} "
+              f"sandbox_key={Path(binding.sandbox_key).name} netns={namespace} "
+              f"veth={binding.veth} ifindex={binding.ifindex}", flush=True)
+        return binding
 
     @staticmethod
     def namespace(pid, kind):
         return root("readlink", f"/proc/{pid}/ns/{kind}").stdout.decode().strip()
+
+    @staticmethod
+    def namespace_identity(path):
+        return root("stat", "-Lc", "%d:%i", "--", path).stdout.decode().strip()
+
+    @staticmethod
+    def sandbox_removed(binding):
+        return root("test", "!", "-e", binding.sandbox_key, check=False).returncode == 0
 
     def remove_builder(self):
         if docker("container", "inspect", self.name, check=False).returncode == 0:
@@ -342,7 +374,7 @@ class RootlessFixture:
             docker("rm", self.name)
 
     def bind_policy(self, binding):
-        _, _, veth, mac, address = binding
+        veth, mac, address = binding.veth, binding.mac, binding.address
         denied = [kind for kind in self.targets if kind != "allowed"]
         counters = "\n".join(f"counter {kind}_denied {{ }}" for kind in denied)
         restrictions = "\n".join(
@@ -433,7 +465,7 @@ table inet {self.name} {{
             with listener(self.gateway) as port:
                 self.start_endpoints(port)
                 self.resources.callback(self.remove_builder)
-                first = self.start_builder()
+                first = self.start_builder("initial")
                 for case in self.targets:
                     self.probe(case)
                 self.bind_policy(first)
@@ -442,11 +474,19 @@ table inet {self.name} {{
                     if case != "allowed":
                         self.probe(case, denied=True)
                 self.remove_builder()
+                require(docker("container", "inspect", first.container, check=False).returncode != 0,
+                        "old builder container survived removal")
+                eventually(lambda: self.sandbox_removed(first), "old builder Docker sandbox key survived removal")
                 links = json.loads(root("ip", "-j", "link", "show", "master", self.bridge).stdout)
                 require(not links, "old builder bridge endpoint survived removal")
-                second = self.start_builder()
-                require(all(old != new for old, new in zip(first[:3], second[:3])),
-                        "builder recreation did not replace its container, namespace, and veth")
+                second = self.start_builder("replacement")
+                # Linux may reuse a freed network namespace inode. Use Docker
+                # sandbox identity and the observed kernel endpoint instead.
+                require(first.container != second.container, "builder container ID was reused")
+                require(first.sandbox != second.sandbox and first.sandbox_key != second.sandbox_key,
+                        "builder Docker sandbox identity was reused")
+                require((first.veth, first.ifindex) != (second.veth, second.ifindex),
+                        "builder host veth identity was reused")
                 self.probe("allowed", denied=True, stale=True)
                 self.bind_policy(second)
                 self.probe("allowed", executable=executable)
@@ -456,6 +496,7 @@ table inet {self.name} {{
                 print(f"rootless {self.digest} worker, allowed origin, four denied origins, "
                       "stale namespace denial and replacement binding passed")
         self.verify_cleanup()
+        eventually(lambda: self.sandbox_removed(second), "replacement builder Docker sandbox key survived cleanup")
 
     def verify_cleanup(self):
         for kind, name in (("container", self.name), ("network", self.name), ("volume", self.cache)):
