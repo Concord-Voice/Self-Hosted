@@ -31,6 +31,16 @@ Droidiga is **not** under the SIL Open Font License; the freeware grant is the d
 
 Source: <https://www.fontspace.com/droidiga-font-f29933>
 
+### License evidence on record
+
+The terms were checked at the source on **2026-11-29** (retrieved 23:58 UTC). The designer's page states, in his own words:
+
+> Droidiga is a free font to use commercial created by Frank Hemmekam. Feel free to donate
+
+The page's "License Info" field reads **Freeware**. The SHA-256 of the page as retrieved is `5a99a62d8fd3ab25ebd5614f2daa572c3f5a067498734aa08c4e4e1535002d7a`.
+
+Check the terms again, and add a new dated entry here, before each major release and whenever the font file changes. If you use Droidiga elsewhere, please consider the designer's invitation to donate.
+
 ---
 
 ## Source Sans Pro
