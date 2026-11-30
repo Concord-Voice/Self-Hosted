@@ -11,7 +11,7 @@
 
 [![AI Code Assurance](https://sonarcloud.io/api/project_badges/ai_code_assurance?project=Concord-Voice_Self-Hosted)](https://sonarcloud.io/summary/new_code?id=Concord-Voice_Self-Hosted)
 [![Dependabot](https://img.shields.io/badge/Dependabot-enabled-success?logo=dependabot)](./.github/dependabot.yml)
-[![license](https://img.shields.io/badge/license-CVSL%201.0-blue)](./LICENSE)
+[![license](https://img.shields.io/badge/license-CVSL%201.1-blue)](./LICENSE)
 [![security](https://img.shields.io/badge/security-policy-green)](./.github/SECURITY.md)
 [![E2EE](https://img.shields.io/badge/E2EE-AES--256--GCM%20%2F%20RSA--OAEP%204096-success)](./docs/architecture.md)
 [![self-hosted](https://img.shields.io/badge/self--hosted-supported-blue)](./infrastructure/deploy)

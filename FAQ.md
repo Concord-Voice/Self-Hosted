@@ -48,6 +48,7 @@ See the full text in [LICENSE](./LICENSE).
 - You're an **individual** using it for personal, non-commercial purposes (homelab, family, hobby)
 - You're a **non-profit organization** (501(c)(3) or foreign equivalent), educational institution, or public-research organization
 - You're using the **hosted SaaS** at [concordvoice.com](https://concordvoice.com) (subject to its [Terms of Service](https://concordvoice.com/terms))
+- You're running the **unmodified Concord Voice apps** to connect to Concord Voice or to a properly licensed server, even as a business or government body
 
 If you're a **for-profit business** or **governmental entity** that wants to self-host, you need a commercial license. See [Commercial Licensing](./docs/legal/commercial-license.md).
 
