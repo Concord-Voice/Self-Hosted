@@ -70,7 +70,7 @@ info:
     name: Concord
     url: https://github.com/Concord-Voice/Self-Hosted
   license:
-    name: CVSL 1.0
+    name: CVSL 1.1
     url: https://github.com/Concord-Voice/Self-Hosted/blob/main/LICENSE
 servers:
 - url: http://localhost:8080/api/v1

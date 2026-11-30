@@ -27,6 +27,9 @@ The selected verified release guide defines its supported storage choices and th
 ## Updating
 
 The exact target release guide supplies its verification, backup, compatibility and update procedure.
+See [self-host archive update and recovery](selfhost-archive-update.md) for the
+rehearsal procedure and the evidence a release guide needs before naming a
+supported update pair.
 
 ### Trusted proxy gateway provenance
 

@@ -40,8 +40,13 @@ approval and an out-of-band alert destination configured by host root.
 
 ### Added
 
+- **CI:** Added a protected release acceptance workflow that verifies the attested Self-Hosted archive and records its fresh Ubuntu install and lifecycle checks.
 - **Authentication:** Added a dormant, pure credential-authority v2 reference codec and independently reproducible test vectors. It parses only canonical passive records and is not imported by request handling, persistence, or account migration ([#405](https://github.com/Concord-Voice/Self-Hosted/pull/405)).
 - **Encryption:** Added passive stored-format metadata (`e2ee_format`) to channel and DM history, pinned-message, reply-preview and edit responses, and to attachment reads. Attachment summaries in history and WebSocket message payloads also carry candidate uploader, key-epoch and scope fields, and attachment downloads return them as `X-File-E2EE-Format`, `X-File-Uploader-ID`, `X-File-Scope` and `X-File-Scope-ID` headers; none of these values is authenticated. The reserved create-request fingerprint remains internal and is never returned in message history.
+
+### Changed
+
+- **Legal:** The server is now licensed under the Concord Voice Source License 1.1, effective November 30, 2026. The add-on permission ships beside `LICENSE`, and outside contributors accept the Contributor License Agreement once.
 
 ### Security
 
@@ -78,8 +83,12 @@ approval and an out-of-band alert destination configured by host root.
 
 ### Fixed
 
+- **Self-Hosted:** Startup and TLS health checks accept the bundled coturn entrypoint and verify its read-only bind mount.
+- **Self-Hosted:** The rendered nginx API host guard no longer requires larger hash buckets just to combine two hostnames.
+- **Self-Hosted:** The stop command records media retirement and retains the containers so the installation can restart safely.
 - **Accounts:** If you verify your email while an erasure link is pending, the server rejects the old link with a stale-confirmation response. Desktop v0.4.0 can clear that link and prompt you to start again.
 - **Voice:** Fixed media startup with trusted proxies and restored support for expanded IPv6 proxy host routes with a dotted tail.
+- **Self-Hosted:** Restore now preserves named volumes while clearing temporary Compose containers before guarded startup.
 - **CI:** Protected Sonar analysis keeps Go coverage for matching pull-request source when the tested merge also includes changes from the base branch.
 - **Host agent:** The 202 response to an action (`POST /v1/actions/<name>`) now always reports the job it just started as `running`; a job that finished quickly could be reported as `succeeded` in that response.
 - **Self-host:** Host Agent exports now fit existing display labels to the importer’s UTF-8 limit, and the upgrade runbook stages the exporter and audit rotation before activation.

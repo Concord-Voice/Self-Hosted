@@ -10,4 +10,4 @@ RUN apk add --no-cache python3 py3-pip make g++ linux-headers
 LABEL org.opencontainers.image.source="https://github.com/Concord-Voice/Concord-Voice"
 LABEL org.opencontainers.image.description="Pre-baked apk toolchain for services/media-plane/Dockerfile builder stage"
 LABEL org.opencontainers.image.documentation="https://github.com/Concord-Voice/Self-Hosted/blob/main/docs/runbooks/refresh-buildtools-base.md"
-LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.0"
+LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.1"

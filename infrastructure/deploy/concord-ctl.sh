@@ -2798,6 +2798,7 @@ voice_enforcement_rollout_wait_media() {
 
 voice_enforcement_rollout_retire_slot() (
   local project="$1" slot="$2" id boot capture_read capture_write capture_pid rc=0 value state record
+  local capture_timeout=45
   local -a evidence=()
   id="$(voice_enforcement_rollout_slot_id "$project" "$slot")" || {
     echo 'voice-enforcement-rollout: absent or ambiguous predecessor association' >&2
@@ -2813,8 +2814,13 @@ voice_enforcement_rollout_retire_slot() (
   fi
   # One live owner retains its actual kernel descriptors across stop and the
   # CP commit. No pathname/inode/argv reconstruction can stand in for this.
+  # Docker removes Self-Hosted media's 2,000 published UDP ports before
+  # returning from stop. Allow for that cleanup without changing SIGKILL grace.
+  if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]]; then
+    capture_timeout=105
+  fi
   coproc VOICE_BOOT_CAPTURE { python3 "$SCRIPT_DIR/voice-boot-containment.py" hold-container \
-    --container-id "$id" --slot "$slot" --compose-project "$project" --timeout-seconds 45 \
+    --container-id "$id" --slot "$slot" --compose-project "$project" --timeout-seconds "$capture_timeout" \
     --lock-path "$DEPLOY_TRANSACTION_LOCK_PATH"; }
   capture_read="${VOICE_BOOT_CAPTURE[0]}"; capture_write="${VOICE_BOOT_CAPTURE[1]}"; capture_pid="$VOICE_BOOT_CAPTURE_PID"
   trap 'exec {capture_write}>&-; exec {capture_read}<&-; kill "$capture_pid" 2>/dev/null || true; wait "$capture_pid" 2>/dev/null || true' EXIT
@@ -2839,8 +2845,14 @@ voice_enforcement_rollout_retire_slot() (
       ;;
     *) echo 'voice-enforcement-rollout: retired-boot observation failed' >&2; return 1 ;;
   esac
-  printf 'publish-stopped\n' >&"$capture_write" || return 1
-  IFS= read -r -t 10 record <&"$capture_read" || return 1
+  # Keep a closed observation pipe from terminating this subshell before it can report the phase.
+  trap '' PIPE
+  { printf 'publish-stopped\n' >&"$capture_write" &&
+    IFS= read -r -t 10 record <&"$capture_read"; } 2>/dev/null || {
+    echo "voice-enforcement-rollout: $slot stopped-media observation owner did not confirm receipt publication" >&2
+    return 1
+  }
+  trap - PIPE
   [[ ${#record} -le 4096 ]] || return 1
   printf 'release\n' >&"$capture_write" || return 1
   exec {capture_write}>&-
@@ -2890,6 +2902,23 @@ voice_enforcement_rollout_preflight_media() {
     [[ -z "$ids" || "$ids" =~ ^[0-9a-f]{64}$ ]] || return 1
     [[ -z "$ids" ]] || voice_enforcement_rollout_preflight_slot "$project" "$slot" "$ids" || return 1
   done <<<"${inventory#*$'\n'}"
+}
+
+# A completed self-host stop leaves PostgreSQL offline. Under the deploy lock,
+# an exact stopped association can confirm a no-op, never authorize a mutation.
+selfhost_stack_already_stopped() {
+  local project="$SELFHOST_STORAGE_PROJECT_NAME" ids id state media_id
+  ids="$(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$project" \
+    --format '{{.ID}}')" || return 1
+  [[ -n "$ids" ]] || return 1
+  while IFS= read -r id; do
+    [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+    state="$(docker inspect --type container --format '{{.State.Status}}' "$id")" || return 1
+    [[ "$state" == exited ]] || return 1
+  done <<<"$ids"
+  media_id="$(voice_enforcement_rollout_slot_id "$project" media-plane)" || return 1
+  voice_enforcement_rollout_association association-read "$project" media-plane \
+    --container-id "$media_id" >/dev/null
 }
 
 voice_enforcement_rollout_stop_media() {
@@ -8523,6 +8552,10 @@ else:
     # Stale-MinIO recovery refuses on its own faults; it runs before media retirement.
     if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]]; then
       selfhost_storage_stop_stale_minio || exit 1
+      if selfhost_stack_already_stopped; then
+        echo "Done."
+        exit 0
+      fi
     fi
     voice_enforcement_rollout_stop_media || exit 1
     # An interrupted cutover can leave the green one-off running, and stopping
@@ -8533,7 +8566,7 @@ else:
     if (( CONTROL_PLANE_BLUEGREEN )) && control_plane_bluegreen_marker_present; then
       control_plane_bluegreen_reap_green || exit 1
     fi
-    if [[ "$REDIS_CREDENTIAL_MODE" == managed ]]; then
+    if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost || "$REDIS_CREDENTIAL_MODE" == managed ]]; then
       cd "$DEPLOY_DIR" && managed_compose_mutate stop || exit 1
     else
       cd "$DEPLOY_DIR" && managed_compose_mutate down || exit 1
