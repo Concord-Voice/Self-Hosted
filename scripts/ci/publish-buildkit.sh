@@ -88,6 +88,56 @@ publish_source() {
   printf "Corresponding source: \`%s@%s\` (archive \`%s\`)\n" "$ref" "$digest" "$expected_blob" >> "$GITHUB_STEP_SUMMARY"
 }
 
+find_exact_sbom() {
+  local subject=$1 media_type=$2 expected_blob=$3 referrers referrer matching
+  referrers=$(oras discover --format json --depth 1 --artifact-type "$media_type" "$registry@$subject" |
+    jq -r --arg subject "$subject" --arg media "$media_type" '
+      if .digest == $subject and (.referrers | type == "array") then
+        .referrers[] | select(.artifactType == $media)
+        | if .digest | test("^sha256:[0-9a-f]{64}$") then .digest
+          else error("invalid SBOM referrer digest") end
+      else error("invalid SBOM discovery response") end
+    ') || return 1
+  while IFS= read -r referrer; do
+    [[ -n $referrer ]] || continue
+    matching=$(oras manifest fetch "$registry@$referrer" |
+      jq -r --arg subject "$subject" --arg media "$media_type" --arg blob "$expected_blob" '
+        if .schemaVersion == 2 and .subject.digest == $subject
+          and .artifactType == $media and (.layers | type == "array") then
+          ((.layers | length) == 1 and .layers[0].digest == $blob and .layers[0].mediaType == $media
+            and .layers[0].annotations["org.opencontainers.image.title"] == "candidate.cdx.json")
+        else error("invalid SBOM referrer manifest") end
+      ') || return 1
+    if [[ $matching == true ]]; then
+      printf '%s\n' "$referrer"
+      return
+    fi
+  done <<< "$referrers"
+}
+
+publish_sbom() {
+  local subject=$1 folder=$2 created=$3
+  local media_type=application/vnd.cyclonedx+json expected_blob referrer readback
+  expected_blob=sha256:$(sha256sum < "$folder/candidate.cdx.json" | cut -d' ' -f1)
+  referrer=$(find_exact_sbom "$subject" "$media_type" "$expected_blob")
+  if [[ -z $referrer ]]; then
+    # Retry with the same report yields the same referrer manifest digest.
+    (
+      cd -- "$folder"
+      oras attach --artifact-type "$media_type" --annotation "org.opencontainers.image.created=$created" \
+        "$registry@$subject" "candidate.cdx.json:$media_type"
+    )
+    referrer=$(find_exact_sbom "$subject" "$media_type" "$expected_blob")
+  fi
+  if [[ -z $referrer ]]; then
+    printf 'Expected CycloneDX SBOM %s is not discoverable for %s\n' "$expected_blob" "$subject" >&2
+    return 1
+  fi
+  readback=sha256:$(oras blob fetch --output - "$registry@$expected_blob" | sha256sum | cut -d' ' -f1)
+  test "$readback" = "$expected_blob"
+  printf 'Verified CycloneDX SBOM %s for %s (referrer %s)\n' "$expected_blob" "$subject" "$referrer"
+}
+
 case "$mode" in
   stage)
     artifacts=${3:?supply validated artifact directory}
@@ -107,6 +157,7 @@ case "$mode" in
     oras cp --from-oci-layout "$artifacts/buildkit-native-$GITHUB_RUN_ATTEMPT-amd64/buildkit.tar@$first_digest" "$first_ref"
     assert_registry "$first_ref" "$first_digest"
     check_pair
+    created=$(git show -s --format=%cI "$GITHUB_SHA")
     for variant in buildkit rootless; do
       for architecture in amd64 arm64; do
         folder="$artifacts/buildkit-native-$GITHUB_RUN_ATTEMPT-$architecture"
@@ -117,11 +168,7 @@ case "$mode" in
           oras cp --from-oci-layout "$folder/$variant.tar@$digest" "$staged"
         fi
         assert_registry "$staged" "$digest"
-        (
-          cd -- "$folder/$variant"
-          oras attach --artifact-type application/vnd.cyclonedx+json "$registry@$digest" \
-            candidate.cdx.json:application/vnd.cyclonedx+json
-        )
+        publish_sbom "$digest" "$folder/$variant" "$created"
       done
       index_digest=${digests[$variant]}
       oras manifest push "$registry@$index_digest" "$plan/$variant.json"
