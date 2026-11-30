@@ -78,6 +78,8 @@ approval and an out-of-band alert destination configured by host root.
 
 ### Fixed
 
+- **Self-Hosted:** Startup and TLS health checks accept the bundled coturn entrypoint and verify its read-only bind mount.
+- **Self-Hosted:** The rendered nginx API host guard no longer requires larger hash buckets just to combine two hostnames.
 - **Accounts:** If you verify your email while an erasure link is pending, the server rejects the old link with a stale-confirmation response. Desktop v0.4.0 can clear that link and prompt you to start again.
 - **Voice:** Fixed media startup with trusted proxies and restored support for expanded IPv6 proxy host routes with a dotted tail.
 - **CI:** Protected Sonar analysis keeps Go coverage for matching pull-request source when the tested merge also includes changes from the base branch.
