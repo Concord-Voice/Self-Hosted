@@ -1,9 +1,8 @@
 # syntax=docker.io/docker/dockerfile:1.7.1@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
-FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS alpine
-
 FROM docker.io/library/golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS buildkit-compile
-ARG BUILDPLATFORM TARGETPLATFORM
+ARG BUILDPLATFORM
+ARG TARGETPLATFORM
 ENV GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0
 WORKDIR /src
 RUN --network=none --mount=type=bind,source=source/buildkit,target=/src \
@@ -17,8 +16,10 @@ RUN --network=none --mount=type=bind,source=source/buildkit,target=/src \
     && go build -p 2 -mod=vendor -trimpath -buildvcs=true -tags grpcnotrace \
     -ldflags "$ldflags" -o /out/buildctl ./cmd/buildctl
 
-FROM docker.io/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS helper-toolchain
-ARG BUILDPLATFORM TARGETPLATFORM TARGETARCH
+FROM docker.io/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS helpers-compile
+ARG BUILDPLATFORM
+ARG TARGETPLATFORM
+ARG TARGETARCH
 ENV GOTOOLCHAIN=local GOPROXY=off
 RUN --network=none --mount=type=bind,source=apk,target=/lock \
     test "$BUILDPLATFORM" = "$TARGETPLATFORM" \
@@ -26,15 +27,12 @@ RUN --network=none --mount=type=bind,source=apk,target=/lock \
     && sh /lock/install-apks.sh build "$TARGETARCH" \
     && test "$(pkg-config --modversion libseccomp)" = 2.6.1
 
-FROM helper-toolchain AS runc-compile
 WORKDIR /src
 RUN --network=none --mount=type=bind,source=source/runc,target=/src \
     CGO_ENABLED=1 go build -p 2 -mod=vendor -trimpath -buildvcs=true \
     -tags 'apparmor seccomp netgo cgo static_build osusergo' -ldflags '-extldflags -static' \
     -o /out/buildkit-runc .
 
-FROM helper-toolchain AS cni-compile
-WORKDIR /src
 RUN --network=none --mount=type=bind,source=source/cni,target=/src \
     set -eu; \
     for plugin in main/bridge main/loopback ipam/host-local meta/firewall; do \
@@ -43,7 +41,16 @@ RUN --network=none --mount=type=bind,source=source/cni,target=/src \
             -o "/out/buildkit-cni-${plugin##*/}" "./plugins/$plugin"; \
     done
 
-FROM helper-toolchain AS rootlesskit-compile
+FROM docker.io/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS rootlesskit-compile
+ARG BUILDPLATFORM
+ARG TARGETPLATFORM
+ARG TARGETARCH
+ENV GOTOOLCHAIN=local GOPROXY=off
+RUN --network=none --mount=type=bind,source=apk,target=/lock \
+    test "$BUILDPLATFORM" = "$TARGETPLATFORM" \
+    && test "$(go env GOVERSION)" = go1.27.4 \
+    && sh /lock/install-apks.sh build "$TARGETARCH" \
+    && test "$(pkg-config --modversion libseccomp)" = 2.6.1
 WORKDIR /src
 COPY source/rootlesskit/ ./
 # Upstream RootlessKit does not vendor modules. Only the locked module
@@ -57,10 +64,9 @@ RUN --network=none CGO_ENABLED=0 go build -p 2 -mod=vendor -trimpath -buildvcs=t
 
 FROM scratch AS binaries
 COPY --from=buildkit-compile /out/ /out/
-COPY --from=runc-compile /out/ /out/
-COPY --from=cni-compile /out/ /out/
+COPY --from=helpers-compile /out/ /out/
 
-FROM alpine AS buildkit
+FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS buildkit
 ARG TARGETARCH
 RUN --network=none --mount=type=bind,source=apk,target=/lock \
     sh /lock/install-apks.sh buildkit "$TARGETARCH" \
@@ -72,9 +78,12 @@ COPY locks/ /usr/share/doc/concord-buildkit/locks/
 COPY notices/ /usr/share/doc/concord-buildkit/notices/
 ENV BUILDKIT_SETUP_CGROUPV2_ROOT=1
 VOLUME /var/lib/buildkit
+# This image is the rootful Buildx docker-container driver. The managed
+# deployment consumes the separate rootless target below.
+USER 0:0
 ENTRYPOINT ["/usr/bin/buildkitd-entrypoint"]
 
-FROM alpine AS rootless
+FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rootless
 ARG TARGETARCH
 RUN --network=none --mount=type=bind,source=apk,target=/lock \
     sh /lock/install-apks.sh rootless "$TARGETARCH" \
