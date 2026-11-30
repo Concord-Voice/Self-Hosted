@@ -117,9 +117,13 @@ type overrideTarget struct {
 //   - prior is the stored row, or the zero value when no row exists.
 //   - next is the proposed row. nil means delete, as in candidateOverride, and
 //     a delete is decided as next = (0, 0) (§7.2 Delete).
+//   - supersedesTemporaryGrant is true when the write replaces a live
+//     move_granted row with a permanent one (R4 below). A delete never
+//     supersedes.
 //   - target is the row's target (R6, R7).
 func delegatedOverrideDecision(
-	actorMasked, actorRawBefore, actorRawAfter Permission, prior overrideBits, next *overrideBits, target overrideTarget,
+	actorMasked, actorRawBefore, actorRawAfter Permission, prior overrideBits, next *overrideBits,
+	supersedesTemporaryGrant bool, target overrideTarget,
 ) error {
 	var proposed overrideBits
 	if next != nil {
@@ -128,6 +132,17 @@ func delegatedOverrideDecision(
 
 	// R1: changed := (prior.allow ^ next.allow) | (prior.deny ^ next.deny)
 	changed := (prior.allow ^ proposed.allow) | (prior.deny ^ proposed.deny)
+	// A supersession is a new permanent grant. The move grant's bits were the
+	// mover's authority for the length of a visit, not this actor's, and the
+	// upsert makes every bit of next permanent. So R4 counts each of them as
+	// changed: a re-PUT of the grant's own bits would otherwise change nothing
+	// and pass R4 while it made bits the actor lacks permanent. R2 and R3 stay
+	// on the real prior row: R3 already refuses a prior row carrying a manager
+	// bit, so any manager bit in next is in changed.
+	r4Bits := changed
+	if supersedesTemporaryGrant {
+		r4Bits |= proposed.allow | proposed.deny
+	}
 
 	// R2: changed & (bit3|bit30) == 0, with bit 62 added for legacy rows (I7;
 	// see delegationManagerBits).
@@ -140,13 +155,14 @@ func delegatedOverrideDecision(
 		return errDelegationR3RowCarriesManagerBit
 	}
 	// R4: changed &^ actorMasked == 0. The actor holds every bit that changes,
-	// in allow or deny, deletes included.
+	// in allow or deny, deletes included. On a supersession r4Bits is changed
+	// | next.allow | next.deny (see above).
 	// spec-ref §7.2: actorMasked is the holding before the write. The rule is
 	// that the actor holds the bits, and §7.2 resolves the actor's channel
 	// permissions before R1-R7 run. R4 is about authority over the bits being
 	// changed; R5, on raw values, is what blocks self-gain. The test is
 	// bitwise, so bit 62 in actorMasked confers no other bit here.
-	if changed&^actorMasked != 0 {
+	if r4Bits&^actorMasked != 0 {
 		return errDelegationR4ChangedBitNotHeld
 	}
 	// R5: no self-gain, actorRawAfter &^ actorRawBefore == 0 (D-M7, D-P16).
@@ -238,7 +254,8 @@ const (
 	delegatedRoleTargetPreCheckQuery = delegatedRoleTargetSelect
 
 	// channelOverridePriorBitsSelect reads the row a delegated upsert replaces
-	// (§7.2 pool step 6), unlocked on the pool.
+	// (§7.2 pool step 6). The pool reads it with its move-grant flag
+	// (channelOverridePriorRowPreCheckQuery); the transaction locks it.
 	channelOverridePriorBitsSelect = `
 	SELECT allow, deny FROM channel_permission_overrides
 	WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`
@@ -246,6 +263,16 @@ const (
 	// write transaction (§7.2 transaction step 5).
 	channelOverridePriorBitsLockQuery = channelOverridePriorBitsSelect + `
 	FOR UPDATE`
+	// channelOverridePriorRowPreCheckQuery is the pool's prior-row read: the
+	// bits, and whether the row is a live move grant the upsert would
+	// supersede, under isSupersededTemporaryChannelGrant's predicate. It is
+	// unlocked, and only refuses: the transaction decides on the flag it read
+	// under the row lock (channelOverrideWriteState.supersededTemporaryGrant).
+	channelOverridePriorRowPreCheckQuery = `
+	SELECT allow, deny,
+	       target_type = 'user' AND is_temporary AND COALESCE(temporary_reason, '') = 'move_granted'
+	FROM channel_permission_overrides
+	WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`
 
 	// channelSyncedPreCheckQuery reads the sync flag on the pool (§7.2 pool
 	// step 5).
@@ -260,13 +287,15 @@ const (
 )
 
 // delegatedOverrideWrite is one delegated override write: the channel, the
-// row's target, the stored row (the zero value when there is none) and the
-// proposed row (nil for a delete).
+// row's target, the stored row (the zero value when there is none), the
+// proposed row (nil for a delete), and whether the write supersedes a live
+// move grant (never on a delete).
 type delegatedOverrideWrite struct {
 	serverID, actorID, channelID string
 	targetType, targetID         string
 	prior                        overrideBits
 	next                         *overrideBits
+	supersedesTemporaryGrant     bool
 }
 
 // requestedOverrideBits is an upsert request's proposed row.
@@ -296,7 +325,7 @@ func (h *Handler) decideDelegatedOverride(
 	if err != nil {
 		return err
 	}
-	return delegatedOverrideDecision(actorMasked, beforeRaw, afterRaw, w.prior, w.next, target)
+	return delegatedOverrideDecision(actorMasked, beforeRaw, afterRaw, w.prior, w.next, w.supersedesTemporaryGrant, target)
 }
 
 // delegatedOverrideTarget reads R6's or R7's facts about the row's target on
@@ -368,6 +397,26 @@ func readChannelOverridePriorBits(
 		return overrideBits{}, delegationCheckFailure{cause: err}
 	}
 	return overrideBits{allow: Permission(allow), deny: Permission(deny)}, nil
+}
+
+// readChannelOverridePriorRowPreCheck is the pool's prior-row read
+// (channelOverridePriorRowPreCheckQuery): the stored bits, and whether the
+// upsert would supersede a live move grant. A missing row is the zero value
+// and supersedes nothing.
+func readChannelOverridePriorRowPreCheck(
+	ctx context.Context, q rowQuerier, channelID, targetType, targetID string,
+) (overrideBits, bool, error) {
+	var allow, deny int64
+	var supersedes bool
+	err := q.QueryRowContext(ctx, channelOverridePriorRowPreCheckQuery, channelID, targetType, targetID).
+		Scan(&allow, &deny, &supersedes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return overrideBits{}, false, nil
+	}
+	if err != nil {
+		return overrideBits{}, false, delegationCheckFailure{cause: err}
+	}
+	return overrideBits{allow: Permission(allow), deny: Permission(deny)}, supersedes, nil
 }
 
 // delegatedEntryDenial is RS5 for a delegated-path denial (§7.2 RS5): the

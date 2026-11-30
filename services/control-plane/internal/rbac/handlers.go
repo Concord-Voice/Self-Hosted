@@ -2731,16 +2731,17 @@ func writeChannelOverrideTx(ctx context.Context, tx *sql.Tx, req channelOverride
 // the pool (#452 §7.2 upsert order, pool steps 4-7), for an actor the cached
 // check found without server-scope bit 3. It runs before chargeRoleGate,
 // PrepareCapture and BeginTx and takes no lock (I2): the bit-30 entry with
-// RS5, the synced 409, the prior row read unlocked, then R1-R7 with the
-// cached masked value as actorMasked. It returns false after writing a
-// refusal. Any read it cannot complete falls through to the transaction.
+// RS5, the synced 409, the prior row read unlocked with its move-grant flag,
+// then R1-R7 with the cached masked value as actorMasked. It returns false
+// after writing a refusal. Any read it cannot complete falls through to the
+// transaction.
 func (h *Handler) preCheckDelegatedUpsert(c *gin.Context, req channelOverrideRequest) bool {
 	ctx := c.Request.Context()
 	actorMasked, err := h.preCheckDelegatedChannel(ctx, req.serverID, req.userID, req.channelID)
 	if err != nil {
 		return h.respondDelegatedPreCheck(c, err)
 	}
-	prior, err := readChannelOverridePriorBits(ctx, h.db, channelOverridePriorBitsSelect,
+	prior, supersedes, err := readChannelOverridePriorRowPreCheck(ctx, h.db,
 		req.channelID, req.request.TargetType, req.request.TargetID)
 	if err != nil {
 		return true // I2: the transaction reads the row under its lock.
@@ -2749,7 +2750,7 @@ func (h *Handler) preCheckDelegatedUpsert(c *gin.Context, req channelOverrideReq
 		delegatedOverrideWrite{
 			serverID: req.serverID, actorID: req.userID, channelID: req.channelID,
 			targetType: req.request.TargetType, targetID: req.request.TargetID,
-			prior: prior, next: requestedOverrideBits(req.request),
+			prior: prior, next: requestedOverrideBits(req.request), supersedesTemporaryGrant: supersedes,
 		}))
 }
 
@@ -2833,7 +2834,10 @@ func (h *Handler) stripDecideWriteDelegatedUpsertTx(
 // state (#452 §7.2 transaction steps 5-7): the prior row FOR UPDATE, R1-R7 with
 // actorMasked from authorizeDelegatedChannelTx and every target fact read on
 // tx, then requireOverrideGate, then Stage B against the type read under the
-// channel lock. A refusal returns before any write.
+// channel lock. A refusal returns before any write. Whether the write
+// supersedes a move grant is state.supersededTemporaryGrant, the flag that
+// picked the caller's branch, read under the same row lock: R4 then counts
+// every bit of the proposed row.
 func (h *Handler) decideDelegatedUpsertTx(
 	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, channelType string,
 	actorMasked Permission, g mfaenforce.Gate, state *channelOverrideWriteState,
@@ -2846,7 +2850,7 @@ func (h *Handler) decideDelegatedUpsertTx(
 	if err := h.decideDelegatedOverride(ctx, tx, delegatedRoleTargetQueryTx, actorMasked, delegatedOverrideWrite{
 		serverID: req.serverID, actorID: req.userID, channelID: req.channelID,
 		targetType: req.request.TargetType, targetID: req.request.TargetID,
-		prior: prior, next: requestedOverrideBits(req.request),
+		prior: prior, next: requestedOverrideBits(req.request), supersedesTemporaryGrant: state.supersededTemporaryGrant,
 	}); err != nil {
 		return err
 	}

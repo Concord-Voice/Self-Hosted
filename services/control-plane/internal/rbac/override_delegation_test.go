@@ -38,6 +38,7 @@ func TestDelegatedOverrideDecision_Table(t *testing.T) {
 		masked, rawBefore, rawAfter Permission
 		prior                       overrideBits
 		next                        *overrideBits
+		supersedes                  bool // the write supersedes a live move grant
 		target                      overrideTarget
 		want                        error // nil means the write passes
 	}{
@@ -103,6 +104,23 @@ func TestDelegatedOverrideDecision_Table(t *testing.T) {
 		{name: "R4: @all write of a bit the actor lacks", masked: send, rawBefore: send, rawAfter: send, prior: none, next: bits(view, 0), target: allRole,
 			want: errDelegationR4ChangedBitNotHeld},
 
+		// R4 on a supersession: every bit of next counts as changed, so a
+		// re-PUT of a move grant's own bits needs every one of them held. The
+		// same no-op write without the flag passes, so the flag is what refuses.
+		{name: "R4: superseding a move grant with its own bits, one not held", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: send | PermSpeak}, next: bits(send|PermSpeak, 0), supersedes: true, target: user,
+			want: errDelegationR4ChangedBitNotHeld},
+		{name: "R4: superseding a move grant adds a deny bit not held", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: send}, next: bits(send, PermSpeak), supersedes: true, target: user,
+			want: errDelegationR4ChangedBitNotHeld},
+		{name: "pass: the same no-op write that supersedes nothing", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: send | PermSpeak}, next: bits(send|PermSpeak, 0), target: user},
+		{name: "pass: superseding a move grant whose every bit the actor holds", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: send | view}, next: bits(send|view, 0), supersedes: true, target: user},
+		{name: "R3 before R4 on a supersession: the real prior row carries bit 30", masked: held, rawBefore: held, rawAfter: held,
+			prior: overrideBits{allow: bit30 | PermSpeak}, next: bits(bit30|PermSpeak, 0), supersedes: true, target: user,
+			want: errDelegationR3RowCarriesManagerBit},
+
 		// R5: no self-gain on the raw values.
 		{name: "R5: delete frees the actor", masked: held, rawBefore: held - send, rawAfter: held,
 			prior: overrideBits{deny: send}, next: nil, target: role, want: errDelegationR5SelfGain},
@@ -142,7 +160,7 @@ func TestDelegatedOverrideDecision_Table(t *testing.T) {
 
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
-			err := delegatedOverrideDecision(tc.masked, tc.rawBefore, tc.rawAfter, tc.prior, tc.next, tc.target)
+			err := delegatedOverrideDecision(tc.masked, tc.rawBefore, tc.rawAfter, tc.prior, tc.next, tc.supersedes, tc.target)
 			if tc.want == nil {
 				require.NoError(t, err)
 				return
@@ -168,13 +186,13 @@ func TestDelegatedOverrideDecision_DeleteIsZeroRow(t *testing.T) {
 	zero := &overrideBits{}
 
 	assert.Equal(t,
-		delegatedOverrideDecision(held, held, held, prior, nil, role),
-		delegatedOverrideDecision(held, held, held, prior, zero, role))
-	require.NoError(t, delegatedOverrideDecision(held, held, held, prior, nil, role))
+		delegatedOverrideDecision(held, held, held, prior, nil, false, role),
+		delegatedOverrideDecision(held, held, held, prior, zero, false, role))
+	require.NoError(t, delegatedOverrideDecision(held, held, held, prior, nil, false, role))
 
 	lacking := PermSendMessages
-	errNil := delegatedOverrideDecision(lacking, lacking, lacking, prior, nil, role)
-	errZero := delegatedOverrideDecision(lacking, lacking, lacking, prior, zero, role)
+	errNil := delegatedOverrideDecision(lacking, lacking, lacking, prior, nil, false, role)
+	errZero := delegatedOverrideDecision(lacking, lacking, lacking, prior, zero, false, role)
 	require.ErrorIs(t, errNil, errDelegationR4ChangedBitNotHeld)
 	require.ErrorIs(t, errZero, errDelegationR4ChangedBitNotHeld)
 }

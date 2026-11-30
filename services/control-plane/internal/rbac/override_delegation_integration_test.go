@@ -270,10 +270,10 @@ func TestDelegated_LegacyAdministratorAllowWithoutBit30_Refused(t *testing.T) {
 const (
 	dgBit14   = int64(rbac.PermManageAllMessages) // dangerous (DangerousPermissions carries bit 14)
 	dgMFACode = "123456"
-	// dgPriorReadFragment is the pooled prior-row read's text (and the locked
-	// read's prefix): the first statement matching it in a delegated upsert is
-	// the pool's.
-	dgPriorReadFragment = "SELECT allow, deny FROM channel_permission_overrides\n\tWHERE channel_id = $1 AND target_type = $2 AND target_id = $3"
+	// dgPriorReadFragment is the pooled prior-row read's text, which carries
+	// the move-grant flag the locked read does not: only the pool's read
+	// matches it.
+	dgPriorReadFragment = "= 'move_granted'\n\tFROM channel_permission_overrides\n\tWHERE channel_id = $1 AND target_type = $2 AND target_id = $3"
 )
 
 // putWithCode is f.put carrying an mfa_code, which chargeRoleGate would charge.
@@ -719,4 +719,65 @@ func TestDelegated_SupersededTemporaryGrantUpsert(t *testing.T) {
 	h, higher := setup(20)
 	before := h.rows(t)
 	h.requireRefused(t, h.put(t, "user", higher.ID, 0, dgHeld), before, "supersede a higher user's grant")
+}
+
+// A delegate who holds bit 30 on a voice channel but not Speak re-PUTs a live
+// move grant's own bits (View Voice, Join, Speak) for an outranked user. The
+// bits equal the stored row, so changed is empty, but the upsert would make
+// the grant permanent: a supersession is a new grant, and R4 counts every bit
+// of it. The control shows R4 refusing the same Speak to a user with no move
+// grant. The pool refuses before any transaction; with the pool's prior read
+// faulted, the transaction refuses on its own flag.
+// Kills: R4 on changed alone for a supersession, on the pool (the advisory
+// lock is seen) or in the transaction (the row turns permanent).
+func TestDelegated_SupersedeTemporaryGrant_RequiresHoldingEveryBit(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	grant := int64(rbac.PermViewVoiceChannels | rbac.PermJoinVoice | rbac.PermSpeak)
+	speak := int64(rbac.PermSpeak)
+	member := func(f dgFixture, prefix string) testhelpers.TestUser {
+		u := ts.CreateTestUser(t, prefix+uuid.NewString()[:8])
+		ts.AddMemberToServer(t, f.serverID, u.ID, "member")
+		grantPermToUser(t, ts, f.serverID, u.ID, 1, int64(rbac.BasePermissions))
+		return u
+	}
+	setup := func() (dgFixture, testhelpers.TestUser, testhelpers.TestUser) {
+		f := newDGFixture(t, ts, false)
+		f.channelID = ts.CreateVoiceChannel(t, f.serverID, "voice-"+uuid.NewString()[:6])
+		ts.CreateChannelOverride(t, f.channelID, "role", f.mgrRole, dgBit30, speak) // bit 30, Speak denied
+		moved, other := member(f, "dgs"), member(f, "dgu")
+		ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
+			_, err := tx.Exec(`INSERT INTO channel_permission_overrides
+				(id, channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
+				VALUES ($1, $2, 'user', $3, $4, 0, TRUE, 'move_granted', NOW())`, uuid.NewString(), f.channelID, moved.ID, grant)
+			return err
+		})
+		invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+		return f, moved, other
+	}
+	temporary := func(f dgFixture, userID string) bool {
+		var temp bool
+		require.NoError(t, ts.DB.QueryRow(`SELECT is_temporary FROM channel_permission_overrides
+			WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2`, f.channelID, userID).Scan(&temp))
+		return temp
+	}
+
+	f, moved, other := setup()
+	before := f.rows(t)
+	f.requireRefused(t, f.put(t, "user", other.ID, speak, 0), before, "CONTROL: Speak to a user with no move grant")
+	hook.Arm([]string{"pg_advisory_xact_lock"}, nil, nil)
+	w := f.put(t, "user", moved.ID, grant, 0)
+	seen, _ := hook.Report()
+	f.requireRefused(t, w, before, "re-PUT a move grant's bits without holding Speak")
+	assert.Zero(t, seen, "the pool refused: no transaction opened")
+	assert.True(t, temporary(f, moved.ID), "the move grant stays temporary")
+
+	g, gMoved, _ := setup()
+	gBefore := g.rows(t)
+	hook.Arm([]string{dgPriorReadFragment}, nil, stmthook.ErrInjected)
+	w = g.put(t, "user", gMoved.ID, grant, 0)
+	seen, _ = hook.Report()
+	require.Equal(t, 1, seen, "the pooled prior read faulted, so the transaction decided")
+	g.requireRefused(t, w, gBefore, "the transaction: re-PUT a move grant's bits without holding Speak")
+	assert.True(t, temporary(g, gMoved.ID), "the move grant stays temporary")
 }
