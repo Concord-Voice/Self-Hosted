@@ -84,6 +84,16 @@ then-current 30-second limit and recorded `render/installer_timeout` with
 `COMMAND_FAILED`. The run ended before runtime checks. Public checks remain
 unverified. [Retest `46501622254`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46501622254/attempts/1) · [Validated failure artifact `15419862394`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46501622254/artifacts/15419862394)
 
+With the 180-second installer limit and 12 GiB guest, the protected retry of
+the same attested beta archive passed the valid install, capacity, port posture,
+coturn mount, and local render and preparation checks. Both attempts used
+workflow source `68115acbd7c91833702bf2872e3ee2aedb683c74` and failed at
+`observe/startup_dependencies` with `COMMAND_FAILED`. The cause remains
+unverified. The validated receipts are retained privately and bind both results
+to release build `46478904623`, attempt 1, and the source SHA and official
+archive digest above. The first receipt came from artifact `15423019884`.
+[Retest `46511340810`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46511340810/attempts/1) · [Attempt 2](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46511340810/attempts/2) · [Validated attempt 2 artifact `15424992633`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46511340810/artifacts/15424992633) · [Guest profile #501](https://github.com/Concord-Voice/Self-Hosted/pull/501)
+
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
 
