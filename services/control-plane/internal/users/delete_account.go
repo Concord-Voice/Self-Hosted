@@ -1320,12 +1320,54 @@ func deleteIncompleteChannelsTx(
 	if len(channelIDs) == 0 {
 		return channelIDs, serverIDs, nil
 	}
+	if err := lockIncompleteChannelsTx(ctx, tx, channelIDs); err != nil {
+		return nil, nil, err
+	}
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM channels WHERE id = ANY($1::uuid[])`, pq.Array(channelIDs),
 	); err != nil {
 		return nil, nil, fmt.Errorf("delete account: delete incomplete channels: %w", err)
 	}
 	return channelIDs, serverIDs, nil
+}
+
+// lockIncompleteChannelsQuery locks the channels deleteIncompleteChannelsTx
+// deletes, and the voice channel of every chat among them, in the one channel
+// lock order: every channel that is not a chat first, then the chats, each by
+// id (#467, D16). A fenced writer locks a chat only after its voice channel,
+// so the erasure must hold the voice row before the chat, even when the chat's
+// id sorts first. The voice channel of a chat is locked even when it is not
+// deleted: a chat's own initial distribution can be incomplete while its voice
+// channel's is complete (§6.12, fix 1).
+const lockIncompleteChannelsQuery = `
+	SELECT id FROM channels
+	WHERE id = ANY($1::uuid[])
+	   OR id IN (SELECT linked_voice_channel_id FROM channels WHERE id = ANY($1::uuid[]))
+	ORDER BY (linked_voice_channel_id IS NOT NULL), id
+	FOR UPDATE`
+
+// lockIncompleteChannelsTx runs lockIncompleteChannelsQuery. It takes no
+// server visibility lock: the erasure already holds the users row and the
+// rows of the servers the user owns, which fenced writers wait on after
+// taking that lock, so taking it here would make a new cycle (§6.12).
+func lockIncompleteChannelsTx(ctx context.Context, tx *sql.Tx, channelIDs pq.StringArray) error {
+	rows, err := tx.QueryContext(ctx, lockIncompleteChannelsQuery, pq.Array(channelIDs))
+	if err != nil {
+		return fmt.Errorf("delete account: lock incomplete channels: %w", err)
+	}
+	for rows.Next() {
+		var channelID string
+		if err := rows.Scan(&channelID); err != nil {
+			return fmt.Errorf("delete account: lock incomplete channels: %w", errors.Join(err, rows.Close()))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("delete account: lock incomplete channels: %w", errors.Join(err, rows.Close()))
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("delete account: lock incomplete channels: %w", err)
+	}
+	return nil
 }
 
 // drainActivePlansAlreadyGated removes this user's outstanding #2448

@@ -464,12 +464,15 @@ func sameAuthorityChannelTarget(left, right channelAuthorityTarget) bool {
 
 // serverChannelAuthorityTarget lists a bounded, canonical server channel set
 // for role mutations. It is deliberately read before capture only; the locked
-// transaction re-reads and compares the same set before any DML.
+// transaction re-reads and compares the same set before any DML. Canonical is
+// the one channel lock order (#467, D16): the channels that are not chats
+// first, then the chats, each by id. It matches serverChannelAuthorityTargetTx
+// because the comparison is order-sensitive.
 func (h *Handler) serverChannelAuthorityTarget(ctx context.Context, serverID string) (channelAuthorityTarget, error) {
 	rows, err := h.db.QueryContext(ctx, `
 		SELECT id, type = 'voice' FROM channels
 		WHERE server_id = $1
-		ORDER BY id
+		ORDER BY (linked_voice_channel_id IS NOT NULL), id
 		LIMIT $2`, serverID, maxChannelAuthorityChannels+1)
 	if err != nil {
 		return channelAuthorityTarget{}, fmt.Errorf("list server authority channels: %w", err)
@@ -500,11 +503,14 @@ func (h *Handler) serverChannelAuthorityTarget(ctx context.Context, serverID str
 	return target, nil
 }
 
+// serverChannelAuthorityTargetTx locks the server channel set in the D16
+// order, so the account erasure, which locks a voice channel before its chat,
+// cannot close a cycle with it (#467, §6.12).
 func serverChannelAuthorityTargetTx(ctx context.Context, tx *sql.Tx, serverID string) (channelAuthorityTarget, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, type = 'voice' FROM channels
 		WHERE server_id = $1
-		ORDER BY id
+		ORDER BY (linked_voice_channel_id IS NOT NULL), id
 		LIMIT $2
 		FOR UPDATE`, serverID, maxChannelAuthorityChannels+1)
 	if err != nil {

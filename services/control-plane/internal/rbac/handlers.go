@@ -175,11 +175,15 @@ func sameChannelIDs(left, right []string) bool {
 	return true
 }
 
+// syncedChannelsForCategoryTx locks a category's synced children. It skips the
+// chats, so the D16 order is plain id order here; it is written out so one
+// rule covers every statement that locks more than one channel row (#467,
+// D16). Its pool twin syncedChannelsForCategory uses the same order.
 func (h *Handler) syncedChannelsForCategoryTx(ctx context.Context, tx *sql.Tx, categoryID string) (all []string, voice []string, err error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, type = 'voice' FROM channels
 		WHERE group_id = $1 AND sync_permissions = TRUE AND linked_voice_channel_id IS NULL
-		ORDER BY id
+		ORDER BY (linked_voice_channel_id IS NOT NULL), id
 		LIMIT $2
 		FOR UPDATE`, categoryID, maxChannelAuthorityChannels+1)
 	if err != nil {
@@ -4005,7 +4009,7 @@ func (h *Handler) syncedChannelsForCategory(
 	rows, err := h.db.QueryContext(ctx, `
 		SELECT id, type = 'voice' FROM channels
 		WHERE group_id = $1 AND sync_permissions = TRUE AND linked_voice_channel_id IS NULL
-		ORDER BY id
+		ORDER BY (linked_voice_channel_id IS NOT NULL), id
 		LIMIT $2`, categoryID, maxChannelAuthorityChannels+1)
 	if err != nil {
 		return nil, nil, fmt.Errorf("query synced channels: %w", err)
