@@ -548,3 +548,94 @@ func TestCategoryCopy_KeepsBit3Allow(t *testing.T) {
 		assert.Equal(t, bit3, allow, "the copy keeps the bit-3 allow")
 	}
 }
+
+// Task 2.14: the override GET contract. Every bitfield crosses JSON as a
+// decimal string and the capability flag as a boolean, so each value is
+// asserted by Go type after decoding into map[string]any.
+const (
+	wireTextSet     = "1296104456"
+	wireVoiceSet    = "1568668168"
+	wireCategorySet = "1568669192"
+)
+
+func getJSONMap(t *testing.T, ts *testhelpers.TestServer, path, token string) map[string]any {
+	t.Helper()
+	w := ts.DoRequest("GET", path, nil, testhelpers.AuthHeaders(token))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body map[string]any
+	testhelpers.ParseJSON(t, w, &body)
+	return body
+}
+
+func requireWireString(t *testing.T, v any, want, what string) {
+	t.Helper()
+	s, ok := v.(string)
+	require.True(t, ok, "%s must be a JSON string, got %T (%v)", what, v, v)
+	assert.Equal(t, want, s, what)
+}
+
+func requireCapabilityTrue(t *testing.T, body map[string]any) {
+	t.Helper()
+	caps, ok := body["capabilities"].(map[string]any)
+	require.True(t, ok, "capabilities must be an object, got %T", body["capabilities"])
+	flag, ok := caps["channel_scoped_management"].(bool)
+	require.True(t, ok, "channel_scoped_management must be a JSON boolean, got %T", caps["channel_scoped_management"])
+	assert.True(t, flag)
+}
+
+func TestListOverrides_CatalogAndCapabilityDecimal(t *testing.T) {
+	ts, owner, _, serverID := setupOwnerAndMember(t)
+
+	textID := ts.CreateTestChannel(t, serverID, "cat-text")
+	voiceID := ts.CreateVoiceChannel(t, serverID, "cat-voice")
+	bulletinID := ts.CreateTestChannel(t, serverID, "cat-bulletin")
+	_, err := ts.DB.Exec(`UPDATE channels SET type = 'bulletin' WHERE id = $1`, bulletinID)
+	require.NoError(t, err)
+
+	t.Run("channel GET per type", func(t *testing.T) {
+		for name, tc := range map[string]struct{ id, want string }{
+			"text":     {textID, wireTextSet},
+			"bulletin": {bulletinID, wireTextSet},
+			"voice":    {voiceID, wireVoiceSet},
+		} {
+			t.Run(name, func(t *testing.T) {
+				body := getJSONMap(t, ts, channelOverridesPath(tc.id), owner.AccessToken)
+				requireWireString(t, body["overridable_permissions"], tc.want, "overridable_permissions")
+				requireCapabilityTrue(t, body)
+				// Additive only: the pre-existing key keeps its type.
+				_, isList := body["overrides"].([]any)
+				assert.True(t, isList, "overrides must stay a JSON array, got %T", body["overrides"])
+			})
+		}
+	})
+
+	t.Run("category GET", func(t *testing.T) {
+		catID := createTestCategory(t, ts, serverID, "cat-contract")
+		body := getJSONMap(t, ts, categoryOverridesPath(catID), owner.AccessToken)
+		requireWireString(t, body["overridable_permissions"], wireCategorySet, "overridable_permissions")
+		requireCapabilityTrue(t, body)
+		_, isList := body["overrides"].([]any)
+		assert.True(t, isList, "overrides must stay a JSON array, got %T", body["overrides"])
+
+		byType, ok := body["overridable_permissions_by_type"].(map[string]any)
+		require.True(t, ok, "overridable_permissions_by_type must be an object, got %T", body["overridable_permissions_by_type"])
+		require.Len(t, byType, 3, "exactly text, bulletin and voice")
+		requireWireString(t, byType["text"], wireTextSet, "by_type.text")
+		requireWireString(t, byType["bulletin"], wireTextSet, "by_type.bulletin")
+		requireWireString(t, byType["voice"], wireVoiceSet, "by_type.voice")
+	})
+}
+
+func TestGetMyChannelPermissions_AdvertisesCapabilityToBit3OnlyHolder(t *testing.T) {
+	ts, _, member, serverID := setupOwnerAndMember(t)
+	channelID := ts.CreateTestChannel(t, serverID, "bit3-only")
+	// The member's only grant beyond @all is a channel-override bit-3 allow.
+	ts.CreateChannelOverride(t, channelID, "user", member.ID, int64(rbac.PermManageChannels), 0)
+	invalidatePermCache(t, ts, serverID, member.ID)
+
+	body := getJSONMap(t, ts, channelPermissionsPath(channelID), member.AccessToken)
+	requireCapabilityTrue(t, body)
+	// Additive only: permissions stays a decimal string.
+	assert.Equal(t, int64(rbac.PermManageChannels), effectivePermissions(t, body)&int64(rbac.PermManageChannels),
+		"the override's bit 3 reaches the holder's effective permissions")
+}
