@@ -47,7 +47,7 @@ readonly SOURCE_SHA256='2df57c630abb47d008aa43800023138edfacc65e672b33810897ee77
 readonly RUNTIME_REF='ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62@sha256:a1d35733ca68335cc4782e7a81eafa577d841c70ebf9e51fc07f54978fcfc494' # pragma: allowlist secret -- public OCI digest
 readonly BUILDER_DIGEST='ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52' # pragma: allowlist secret -- public OCI digest
 readonly RUNTIME_BASE_DIGEST='990002083442f6a93cd3249da32ecb7c3f6be778a1bec3a73a9c17fbc40edc15' # pragma: allowlist secret -- public OCI digest
-readonly BUILDKIT_DIGEST='c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe' # pragma: allowlist secret -- public OCI digest
+readonly BUILDKIT_DIGEST='cb7314c09eb36f3d0ad18e8a264e49f2c0b6a9d9d8b9fc2cbca8f452ee3df664' # pragma: allowlist secret -- public OCI digest
 readonly BUILDX_VERSION='v0.35.0'
 readonly BUILDX_LINUX_AMD64_SHA256='d41ece72044243b4f58b343441ae37446d9c29a7d6b5e11c61847bbcf8f7dfda' # pragma: allowlist secret -- public release-asset digest
 readonly CHECKOUT_ACTION='actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # pragma: allowlist secret -- public action commit
@@ -1665,7 +1665,7 @@ EOF
     "verified Buildx is installed before builder setup"
   assert_before "$TRIM_WORKFLOW" "uses: $BUILDX_ACTION" "uses: $LOGIN_ACTION" \
     "Buildx setup finishes before registry credentials are available"
-  assert_contains "$ACTIVE_WORKFLOW" "^          driver-opts:[[:space:]]+image=moby/buildkit:v0\\.34\\.2@sha256:${BUILDKIT_DIGEST}$" \
+  assert_contains "$ACTIVE_WORKFLOW" "^          driver-opts:[[:space:]]+image=ghcr\\.io/concord-voice/buildkit:v0\\.35\\.1-concord\\.1@sha256:${BUILDKIT_DIGEST}$" \
     "BuildKit driver image is digest-pinned"
   assert_contains "$ACTIVE_WORKFLOW" '^          buildkitd-flags:[[:space:]]+--debug$' \
     "custom BuildKit flags reset the action defaults"

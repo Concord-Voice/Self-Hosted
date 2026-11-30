@@ -33,7 +33,7 @@ printf '%s  %s\n' "$buildx_sha" "$buildx_path" | sha256sum -c -
 chmod 0755 "$buildx_path"
 docker buildx version | grep -F "github.com/docker/buildx $buildx_version "
 
-bootstrap=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+bootstrap=ghcr.io/concord-voice/buildkit:v0.35.1-concord.1@sha256:cb7314c09eb36f3d0ad18e8a264e49f2c0b6a9d9d8b9fc2cbca8f452ee3df664
 docker buildx create --name "$builder" --driver docker-container --driver-opt "image=$bootstrap"
 docker buildx inspect --bootstrap "$builder"
 observed=$(docker inspect --format '{{.Config.Image}} {{.Image}}' "buildx_buildkit_${builder}0")
