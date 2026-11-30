@@ -211,8 +211,9 @@ fi
 # The exact beta exhausted 6 GiB during creation of the Docker UDP publications.
 readonly guest_memory_mib=12288
 readonly runner_reserve_mib=2048
-if ! awk -v minimum="$(( (guest_memory_mib + runner_reserve_mib) * 1024 ))" '
-    /^MemAvailable:/ { sufficient = $2 ~ /^[0-9]+$/ && $3 == "kB" && $2 >= minimum }
+if ! awk -v guest_mib="$guest_memory_mib" -v reserve_mib="$runner_reserve_mib" '
+    BEGIN { minimum_kib = (guest_mib + reserve_mib) * 1024 }
+    /^MemAvailable:/ { sufficient = $2 ~ /^[0-9]+$/ && $3 == "kB" && $2 >= minimum_kib }
     END { exit !sufficient }
 ' /proc/meminfo; then
     fail 'insufficient runner memory for the acceptance guest'
