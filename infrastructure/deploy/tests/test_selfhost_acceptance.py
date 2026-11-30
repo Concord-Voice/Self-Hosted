@@ -127,6 +127,7 @@ class _OwnedExecutor:
         self.invalid_answer_zero = False
         self.valid_installer_result = None
         self.installer_preflight_result = None
+        self.installer_timeouts: list[tuple[str, int | float]] = []
         self.live_variant: str | None = None
         self.ops_agent_exit_code = 0
         self.daemon_endpoint = "unix:///var/run/docker.sock"
@@ -306,6 +307,8 @@ class _OwnedExecutor:
                 if isinstance(self.installer_preflight_result, acceptance.AcceptanceError):
                     raise self.installer_preflight_result
                 return finish(self.installer_preflight_result)
+            if "--env-file" in argv:
+                self.installer_timeouts.append((Path(argv[-1]).name, timeout))
             if self.env_exists or (self.workspace / ".env").exists():
                 env_file = self.workspace / ".env"
                 before_bytes = env_file.read_bytes() if env_file.exists() else None
@@ -3862,9 +3865,45 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
         self.assertEqual([timeout for verb, timeout in self.executor.wrapper_timeouts
                           if verb in {"stop", "down"}], [180, 180])
 
+    def test_attested_valid_install_clips_its_timeout_to_the_shared_remaining_budget(self):
+        self.make_bundle()
+        clock = 10.0
+        run = self.executor.run
+
+        def consume_budget(argv, *, timeout, input_text=None):
+            nonlocal clock
+            result = run(argv, timeout=timeout, input_text=input_text)
+            if Path(argv[-1]).name == "invalid.answers":
+                clock += 9000 - 45
+            return result
+
+        with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(self.executor, "run", side_effect=consume_budget):
+            self.assertEqual(self.invoke_bundle(), 0)
+        self.assertEqual(self.executor.installer_timeouts, [
+            ("invalid.answers", 30), ("literal-private.answers", 45), ("literal-private.answers", 30),
+        ])
+
+    def test_legacy_source_and_mirror_keep_the_default_installer_timeout(self):
+        for identity in (None, {"schema": "selfhost-bundle-identity/v1"}):
+            with self.subTest(profile=identity):
+                AcceptanceRunnerTests.reset_install_state(self)
+                self.executor = _OwnedExecutor(self.workspace)
+                runner = acceptance.AcceptanceRunner(self.executor, self.workspace, self.evidence)
+                runner.bundle_identity = identity
+                with tempfile.TemporaryDirectory(dir=self.workspace) as scratch:
+                    runner.scratch = SimpleNamespace(name=scratch)
+                    runner._installer()
+                self.assertEqual(self.executor.installer_timeouts, [
+                    ("invalid.answers", 30), ("literal-private.answers", 30), ("literal-private.answers", 30),
+                ])
+
     def test_attested_bundle_runs_lifecycle_and_emits_distinct_run_identities(self):
         self.make_bundle()
         self.assertEqual(self.invoke_bundle(), 0)
+        self.assertEqual(self.executor.installer_timeouts, [
+            ("invalid.answers", 30), ("literal-private.answers", 180), ("literal-private.answers", 30),
+        ])
         record = self.record()
         claims = {key: value for key, value in self.identity.items()
                   if key != "schema" and not key.endswith("_path")}
