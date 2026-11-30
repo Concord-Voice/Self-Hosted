@@ -1,6 +1,6 @@
 # Concord MinIO Source Publication and Cutover Gate
 
-> **Status:** Compiler/builder recipe `512ec76c0c95` published. The `c7d942fa5280` candidate was superseded before publication. Its successor `38f4bf04ee9a` is unpublished and unconsumed.
+> **Status:** Compiler/builder recipe `512ec76c0c95` published. The `c7d942fa5280` candidate was superseded before publication. Its successor `083ea5733a2d` is unpublished and unconsumed.
 > **Owner:** Concord Voice operations
 > **Last updated:** 2026-11-30 for the compiler and OpenTelemetry successor
 > **Build record:**
@@ -99,11 +99,11 @@ to 4.1.6, x/net to 0.62.0 and their transitive requirements. It used Go
 Its second pristine source replay reproduced all locked identities.
 The native amd64 and cross-compiled arm64 builds passed the fifteen module
 gates measured for that recipe. The
-[pinned source record](https://github.com/Concord-Voice/Self-Hosted/blob/a69d038aa4c4ff9ddc75b11184093dc85b2ff970/infrastructure/docker/minio/SOURCE-BUILD.md#current-dependency-compiler-and-builder-recipe-3716--3482)
+[pinned source record](https://github.com/Concord-Voice/Self-Hosted/blob/a69d038aa4c4ff9ddc75b11184093dc85b2ff970/infrastructure/docker/minio/SOURCE-BUILD.md#L89)
 holds those source identities and pre-publication checks.
 
 The replacement recipe is
-`RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a`. It uses Go 1.26.11
+`RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d`. It uses Go 1.26.11
 to address CVE-2026-97054 and aligns the OpenTelemetry modules at v1.47.0
 to address CVE-2026-128085. It changes only the upstream `go.mod` and
 `go.sum`, retaining the prior security dependency floors. See the
@@ -114,7 +114,7 @@ Before dispatch, require independent source replay, candidate build/module and
 bounded console/S3/Parquet evidence, native architecture checks or explicit
 reviewer dispositions, fresh scans and symbols, actual publisher-step contract
 tests, final-head security and deployment review, and **release-specific
-recorded legal approval** for `38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809`.
+recorded legal approval** for `083ea5733a2d4e5bf086b662d069c845f7240e09`.
 Each legal approval, design exception and not-affected record applies only
 to its recorded artifact or scope. After publication, repeat anonymous digest
 pulls, measure the actual new platform binaries, update only supported
@@ -484,8 +484,8 @@ on 2026-07-14. It now carries the current derivative's exact Concord
 `tag@sha256:digest`, retains `pull_policy: missing`, and has no Docker Hub fallback.
 Verify with `grep -n 'image:.*minio' docker-compose.yml`.
 
-Import the canonical recipe into Hosted through the standard mirror.
-Coordinate the Hosted-only publisher contract fixtures with the imported
+Import the canonical recipe through the standard downstream mirror.
+Coordinate downstream publisher contract fixtures with the imported
 compiler and source identities. The consumer change follows the checks in § 3a.
 
 The requirements still stand for any future re-pin. The MinIO service must use the exact

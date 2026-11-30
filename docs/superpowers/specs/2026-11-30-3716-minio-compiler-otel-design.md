@@ -1,6 +1,6 @@
 # MinIO compiler and OpenTelemetry refresh
 
-Hosted issues [#3716](https://github.com/Concord-Voice/Hosted/issues/3716) and [#4123](https://github.com/Concord-Voice/Hosted/issues/4123) require a published, verified replacement before East can change its MinIO consumer pin. The unpublished `c7d942fa5280` candidate fixes the original compiler findings. Its linked `net/http` and OpenTelemetry trace code still match two later advisories. [Go advisory](https://pkg.go.dev/vuln/GO-2026-6859) · [OpenTelemetry advisory](https://github.com/open-telemetry/opentelemetry-go/security/advisories/GHSA-q7gw-24fr-5p69)
+The downstream MinIO pin requires a published and verified replacement. The unpublished `c7d942fa5280` candidate fixes the original compiler findings. Its linked `net/http` and OpenTelemetry trace code still match two later advisories. [Go advisory](https://pkg.go.dev/vuln/GO-2026-6859) · [OpenTelemetry advisory](https://github.com/open-telemetry/opentelemetry-go/security/advisories/GHSA-q7gw-24fr-5p69)
 
 ## Source contract
 
@@ -15,4 +15,4 @@ Hosted issues [#3716](https://github.com/Concord-Voice/Hosted/issues/3716) and [
 2. The publisher contract accepts the exact fixed compiler and linked modules. It rejects the stale compiler or OpenTelemetry trace dependency, altered source identities and replacements. Run the base-image and workflow validators.
 3. Build Linux amd64 and arm64 artifacts without registry writes. Record the measured platform and build information. Run available native S3 and shutdown checks, and scan both binaries. Record the separation between native and emulated execution and between binary and full-image findings.
 4. Before publication, obtain Security and deployment review for the final integrated recipe and legal approval for its exact new release identity. Use the protected publisher’s native amd64 and arm64 checks and read back the runtime/source digest pair. Consumer promotion requires the fresh scans, digest-bound dispositions and cloned-storage rehearsal in the release runbook.
-5. Import the canonical recipe through the Hosted mirror. Coordinate the Hosted-only test fixtures with the imported patch and compiler identities. The consumer pin is a separate change after publication and acceptance.
+5. Import the canonical recipe through the standard downstream mirror. Coordinate the consumer's test fixtures with the imported patch and compiler identities. The consumer pin is a separate change after publication and acceptance.

@@ -38,12 +38,12 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 readonly SOURCE_COMMIT='9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a' # pragma: allowlist secret -- public upstream Git commit
-readonly DERIVATIVE_COMMIT='38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809' # pragma: allowlist secret -- public derivative Git commit
+readonly DERIVATIVE_COMMIT='083ea5733a2d4e5bf086b662d069c845f7240e09' # pragma: allowlist secret -- public derivative Git commit
 readonly DERIVATIVE_TREE='cf17eb8231aa720a33414f3de662dceaab76a0b2' # pragma: allowlist secret -- public derivative Git tree
 readonly PATCH_SHA256='97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c8b5c24e' # pragma: allowlist secret -- public source checksum
 readonly GO_MOD_SHA256='17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05' # pragma: allowlist secret -- public source checksum
 readonly GO_SUM_SHA256='52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e' # pragma: allowlist secret -- public source checksum
-readonly SOURCE_SHA256='eb7397059770dc97970ff914c0b16ab4a1b954cbc9903b0ac710a742e63fdc18' # pragma: allowlist secret -- public source archive checksum
+readonly SOURCE_SHA256='2df57c630abb47d008aa43800023138edfacc65e672b33810897ee772ecfad6c' # pragma: allowlist secret -- public source archive checksum
 readonly RUNTIME_REF='ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62@sha256:a1d35733ca68335cc4782e7a81eafa577d841c70ebf9e51fc07f54978fcfc494' # pragma: allowlist secret -- public OCI digest
 readonly BUILDER_DIGEST='ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52' # pragma: allowlist secret -- public OCI digest
 readonly RUNTIME_BASE_DIGEST='990002083442f6a93cd3249da32ecb7c3f6be778a1bec3a73a9c17fbc40edc15' # pragma: allowlist secret -- public OCI digest
@@ -1764,7 +1764,7 @@ EOF
   FIXTURE_SUM_SHA="$(sha256sum "$SOURCE_TEMPLATE/go.sum" | cut -d ' ' -f1)"
   git -C "$SOURCE_TEMPLATE" add -- go.mod go.sum
   FIXTURE_DERIVATIVE_TREE="$(git -C "$SOURCE_TEMPLATE" write-tree)"
-  FIXTURE_DERIVATIVE_COMMIT="$(GIT_AUTHOR_NAME='Concord Voice' GIT_AUTHOR_EMAIL='build@concordvoice.com' GIT_AUTHOR_DATE='2026-11-30T00:00:00Z' GIT_COMMITTER_NAME='Concord Voice' GIT_COMMITTER_EMAIL='build@concordvoice.com' GIT_COMMITTER_DATE='2026-11-30T00:00:00Z' git -C "$SOURCE_TEMPLATE" -c commit.gpgsign=false commit-tree "$FIXTURE_DERIVATIVE_TREE" -p "$FIXTURE_UPSTREAM_COMMIT" -m 'Concord MinIO compiler and OpenTelemetry remediation for Hosted #3716 #4123')"
+  FIXTURE_DERIVATIVE_COMMIT="$(GIT_AUTHOR_NAME='Concord Voice' GIT_AUTHOR_EMAIL='build@concordvoice.com' GIT_AUTHOR_DATE='2026-11-30T00:00:00Z' GIT_COMMITTER_NAME='Concord Voice' GIT_COMMITTER_EMAIL='build@concordvoice.com' GIT_COMMITTER_DATE='2026-11-30T00:00:00Z' git -C "$SOURCE_TEMPLATE" -c commit.gpgsign=false commit-tree "$FIXTURE_DERIVATIVE_TREE" -p "$FIXTURE_UPSTREAM_COMMIT" -m 'Concord MinIO compiler and OpenTelemetry remediation')"
   git -C "$SOURCE_TEMPLATE" reset -q --hard "$FIXTURE_UPSTREAM_COMMIT"
   git -C "$SOURCE_TEMPLATE" fetch -q . "$FIXTURE_DERIVATIVE_COMMIT"
   FIXTURE_ARCHIVE_SHA="$(git -C "$SOURCE_TEMPLATE" archive --format=tar "$FIXTURE_DERIVATIVE_COMMIT" | gzip -n | sha256sum | cut -d ' ' -f1)"

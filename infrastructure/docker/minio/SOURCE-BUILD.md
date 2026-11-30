@@ -123,12 +123,12 @@ revision and recorded legal approval for its exact derivative before dispatch.
 | Go builder | `golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52` |
 | BuildKit | `moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c` |
 | Derivative tree | `cf17eb8231aa720a33414f3de662dceaab76a0b2` |
-| Derivative commit | `38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809` |
-| Derivative tag | `RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a` |
+| Derivative commit | `083ea5733a2d4e5bf086b662d069c845f7240e09` |
+| Derivative tag | `RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` |
 | Patch SHA-256 | `97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c8b5c24e` |
 | `go.mod` SHA-256 | `17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05` |
 | `go.sum` SHA-256 | `52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e` |
-| Source archive SHA-256 | `eb7397059770dc97970ff914c0b16ab4a1b954cbc9903b0ac710a742e63fdc18` |
+| Source archive SHA-256 | `2df57c630abb47d008aa43800023138edfacc65e672b33810897ee772ecfad6c` |
 
 The BuildKit artifact evidence
 records both regular and rootless images on linux/amd64 and linux/arm64.
@@ -144,14 +144,16 @@ publisher run. Managed rootless activation requires its separate native
 admission and network checks.
 
 The cumulative patch uses the repository's normalized blank context lines.
-An independent local replay from a pristine upstream checkout matched the
-patch, manifest, tree, commit, raw tar and Linux GNU gzip 1.12 archive
-identities. The checked-in publisher's source verification and archive
-blocks also matched those identities in a separate offline Linux replay.
+An independent offline replay from a pristine upstream checkout matched the
+patch, both manifests, tree, single-parent commit, raw tar and gzip archive
+using Linux GNU gzip 1.12. A separate offline replay of the publisher's
+source verification and archive steps matched the same identities.
+Collect fresh binary evidence for this exact derivative on both target
+architectures.
 The uncompressed `git archive` tar SHA-256 is
-`588cab7aa5b626f619dbfecf4bb2dfc31585cf2dd8405e82686e3a61d310ed3c`.
+`5d8a2e76dbf418e626def0b18774e26c58ac4018d4873e22a7c756de3ceae201`.
 The commit uses parent `9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a`, subject
-`Concord MinIO compiler and OpenTelemetry remediation for Hosted #3716 #4123`, and
+`Concord MinIO compiler and OpenTelemetry remediation`, and
 fixed author and committer `Concord Voice <build@concordvoice.com>` at
 `2026-11-30T00:00:00Z`. `SOURCE_DATE_EPOCH=1760549395` preserves the upstream
 release timestamp in the image build.
@@ -214,13 +216,13 @@ DERIVATIVE_COMMIT="$(GIT_AUTHOR_NAME='Concord Voice' GIT_AUTHOR_EMAIL='build@con
   GIT_COMMITTER_EMAIL='build@concordvoice.com' GIT_COMMITTER_DATE='2026-11-30T00:00:00Z' \
   git -C minio-source -c commit.gpgsign=false commit-tree "$DERIVATIVE_TREE" \
     -p 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a \
-    -m 'Concord MinIO compiler and OpenTelemetry remediation for Hosted #3716 #4123')"
-test "$DERIVATIVE_COMMIT" = 38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809
+    -m 'Concord MinIO compiler and OpenTelemetry remediation')"
+test "$DERIVATIVE_COMMIT" = 083ea5733a2d4e5bf086b662d069c845f7240e09
 test "$(git -C minio-source show -s --format=%P "$DERIVATIVE_COMMIT")" = \
   9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
 git -C minio-source archive --format=tar "$DERIVATIVE_COMMIT" | gzip -n > minio-source.tar.gz
 printf '%s  %s\n' \
-  eb7397059770dc97970ff914c0b16ab4a1b954cbc9903b0ac710a742e63fdc18 \
+  2df57c630abb47d008aa43800023138edfacc65e672b33810897ee772ecfad6c \
   minio-source.tar.gz | sha256sum -c -
 mkdir minio-build-context
 tar -xzf minio-source.tar.gz -C minio-build-context
@@ -239,13 +241,13 @@ printf '%s  %s\n' \
 cat > source-provenance.txt <<'EOF'
 upstream_tag=RELEASE.2025-10-15T17-29-55Z
 upstream_commit=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
-derivative_tag=RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a
-derivative_commit=38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809
+derivative_tag=RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d
+derivative_commit=083ea5733a2d4e5bf086b662d069c845f7240e09
 derivative_tree=cf17eb8231aa720a33414f3de662dceaab76a0b2
 patch_sha256=97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c8b5c24e
 go_mod_sha256=17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05
 go_sum_sha256=52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e
-source_archive_sha256=eb7397059770dc97970ff914c0b16ab4a1b954cbc9903b0ac710a742e63fdc18
+source_archive_sha256=2df57c630abb47d008aa43800023138edfacc65e672b33810897ee772ecfad6c
 go_builder=golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52
 EOF
 cp infrastructure/docker/minio/Dockerfile Dockerfile
@@ -262,12 +264,12 @@ for PLATFORM in linux/amd64 linux/arm64; do
   docker buildx build \
     --platform "$PLATFORM" \
     --build-arg SOURCE_DATE_EPOCH=1760549395 \
-    --build-arg DERIVATIVE_COMMIT=38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809 \
-    --build-arg DERIVATIVE_TAG=RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a \
+    --build-arg DERIVATIVE_COMMIT=083ea5733a2d4e5bf086b662d069c845f7240e09 \
+    --build-arg DERIVATIVE_TAG=RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d \
     --build-arg UPSTREAM_COMMIT=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a \
     --load \
     --file "$PWD/infrastructure/docker/minio/Dockerfile" \
-    --tag "concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a-$ARCH" \
+    --tag "concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d-$ARCH" \
     minio-build-context
 done
 ```
@@ -279,7 +281,7 @@ Record build evidence with the measured platform and digest.
 
 ### Historical unpublished dependency candidate `c7d942fa5280`
 
-The [pinned source record](https://github.com/Concord-Voice/Self-Hosted/blob/a69d038aa4c4ff9ddc75b11184093dc85b2ff970/infrastructure/docker/minio/SOURCE-BUILD.md#current-dependency-compiler-and-builder-recipe-3716--3482)
+The [pinned source record](https://github.com/Concord-Voice/Self-Hosted/blob/a69d038aa4c4ff9ddc75b11184093dc85b2ff970/infrastructure/docker/minio/SOURCE-BUILD.md#L89)
 preserves the exact manifest patch, derivative identities and replay for
 `c7d942fa5280`. The following measurements apply to that recipe.
 
@@ -427,29 +429,29 @@ APIs ignore a random `io.Reader` supplied by the caller (`cryptocustomrand`).
 The S3 lifecycle runs recorded below passed with these defaults.
 
 For each locally built image, check `--version` for derivative tag
-`RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a` and full commit
-`38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809`. The source archive is the build
+`RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` and full commit
+`083ea5733a2d4e5bf086b662d069c845f7240e09`. The source archive is the build
 context; do not build from the checkout directory.
 
 ## Verify the derivative output
 
 ```bash
-EXPECTED_VERSION_LINE='minio version RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a (commit-id=38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809)'
+EXPECTED_VERSION_LINE='minio version RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d (commit-id=083ea5733a2d4e5bf086b662d069c845f7240e09)'
 for ARCH in amd64 arm64; do
-  IMAGE="concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a-$ARCH"
+  IMAGE="concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d-$ARCH"
   VERSION_OUTPUT="$(docker run --rm "$IMAGE" --version)"
   test "$(printf '%s\n' "$VERSION_OUTPUT" | sed -n '1p')" = "$EXPECTED_VERSION_LINE"
 done
 
 docker image inspect \
-  concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a-amd64 \
+  concord-minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d-amd64 \
   --format '{{json .Config.Labels}}'
 ```
 
 Both images' first output line must be:
 
 ```text
-minio version RELEASE.2025-10-15T17-29-55Z.CONCORD.38f4bf04ee9a (commit-id=38f4bf04ee9a9d5eb275d16ccfa9cf53cc82d809)
+minio version RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d (commit-id=083ea5733a2d4e5bf086b662d069c845f7240e09)
 ```
 
 The publisher runs the S3 lifecycle on native amd64 only. On native arm64 it

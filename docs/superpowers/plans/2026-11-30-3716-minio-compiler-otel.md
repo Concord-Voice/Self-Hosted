@@ -9,7 +9,7 @@
 - [ ] Verify the upstream release, old patch checksum and source file boundary in a disposable checkout. Confirm the new Go builder index and local toolchain version.
 - [ ] On the pinned Go builder, use `GOTOOLCHAIN=local` and `GOWORK=off` to align the five OpenTelemetry modules at `v1.47.0` in one `go get`. Run `go mod tidy`. Confirm Go language version `1.26.0`, toolchain `go1.26.11`, existing remediation floors and no replacements. Review the actual module graph.
 - [ ] Write the upstream-relative two-manifest patch with the existing blank-context normalization. On a second pristine checkout, require a clean apply with `--whitespace=error`, exactly the two modified manifests and the exact upstream parent.
-- [ ] Write the tree and reproducible commit using the existing author identity, `2026-11-30T00:00:00Z` author and committer timestamps and the message `Concord MinIO compiler and OpenTelemetry remediation for Hosted #3716 #4123`. Hash both manifests, patch, raw archive and Linux `gzip -n` archive.
+- [ ] Write the tree and reproducible commit using the existing author identity, `2026-11-30T00:00:00Z` author and committer timestamps and the message `Concord MinIO compiler and OpenTelemetry remediation`. Hash both manifests, patch, raw archive and Linux `gzip -n` archive.
 
 ## 2. Bind the candidate in the publisher
 
@@ -22,4 +22,4 @@
 - [ ] Re-run the candidate publisher's source preparation in a second disposable checkout. Run the publisher contract and Engine tests, base-image validation, actionlint and diff checks.
 - [ ] Build exact amd64 and arm64 outputs to local storage. Inspect each binary's compiler, linked modules and replacements. Exercise normal S3 behavior and clean shutdown where the target can run natively. Compare both scans with the previous candidate.
 - [ ] Check the protected branch immediately before opening or refreshing the PR. Independently review the source, security and scope. Rerun exact integrated checks after changes to either publisher PR.
-- [ ] Prepare the Hosted mirror integration test update using the new canonical artifacts. Record publication, verification and East consumer rollout as separate stages of the existing release procedure.
+- [ ] Prepare the downstream integration test update using the new canonical artifacts. Record publication, verification and consumer rollout as separate stages of the existing release procedure.
