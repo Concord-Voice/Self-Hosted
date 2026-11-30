@@ -105,8 +105,9 @@ Compose consumer still pins `823f9aa2bd62`; publication did not update it.
 The successor retains the AMQP, go-jose/v4 and x/net updates from the
 unpublished `c7d942fa5280` recipe. It updates the compiler to Go 1.26.11
 for CVE-2026-97054 and aligns the OpenTelemetry modules at v1.47.0 for
-CVE-2026-128085. The runtime base, Buildx, BuildKit 0.34.1, compiler flags,
-ports, authentication, volumes and license files keep their existing settings.
+CVE-2026-128085. The publisher uses BuildKit 0.34.2 for the Brotli fix in
+CVE-2026-111497. The runtime base, Buildx, compiler flags, ports, authentication,
+volumes and license files keep their existing settings.
 This recipe requires security and deployment review of the final publisher
 revision and recorded legal approval for its exact derivative before dispatch.
 [Go advisory](https://pkg.go.dev/vuln/GO-2026-6859) ·
@@ -121,7 +122,7 @@ revision and recorded legal approval for its exact derivative before dispatch.
 | OpenTelemetry | `go.opentelemetry.io/otel` and its `trace`, `metric`, `sdk`, `sdk/metric` and `log` modules at `v1.47.0` |
 | Deliberately unchanged | `github.com/prometheus/prometheus v0.303.0` |
 | Go builder | `golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52` |
-| BuildKit | `moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c` |
+| BuildKit | `moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe` |
 | Derivative tree | `cf17eb8231aa720a33414f3de662dceaab76a0b2` |
 | Derivative commit | `083ea5733a2d4e5bf086b662d069c845f7240e09` |
 | Derivative tag | `RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` |
@@ -130,7 +131,7 @@ revision and recorded legal approval for its exact derivative before dispatch.
 | `go.sum` SHA-256 | `52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e` |
 | Source archive SHA-256 | `2df57c630abb47d008aa43800023138edfacc65e672b33810897ee772ecfad6c` |
 
-The BuildKit artifact evidence
+The historical BuildKit 0.34.1 artifact evidence
 records both regular and rootless images on linux/amd64 and linux/arm64.
 All eight extracted `buildctl`/`buildkitd` binaries report Go 1.26.10 and
 containerd/v2 2.4.1. Positive binary scans omit CVE-2026-53493 and

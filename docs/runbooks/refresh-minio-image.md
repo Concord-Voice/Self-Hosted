@@ -106,7 +106,8 @@ The replacement recipe is
 `RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d`. It uses Go 1.26.11
 to address CVE-2026-97054 and aligns the OpenTelemetry modules at v1.47.0
 to address CVE-2026-128085. It changes only the upstream `go.mod` and
-`go.sum`, retaining the prior security dependency floors. See the
+`go.sum`, retaining the prior security dependency floors. The publisher uses
+BuildKit 0.34.2 for the Brotli fix in CVE-2026-111497. See the
 [source build record](../../infrastructure/docker/minio/SOURCE-BUILD.md)
 for this recipe's exact source hashes and replay.
 
