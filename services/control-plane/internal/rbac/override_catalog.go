@@ -38,6 +38,33 @@ func rejectInvalidOverrideBits(c *gin.Context, req UpsertOverrideRequest, accept
 	return true
 }
 
+// overridablePermissionsWire is a catalog set's wire form: a decimal string,
+// like every bitfield on the wire (#3406).
+func overridablePermissionsWire(set Permission) string {
+	return strconv.FormatInt(int64(set), 10)
+}
+
+// overridablePermissionsByType maps each channel type to the set a channel
+// override of that type may hold (#452, D-M11), so the category editor can
+// show which bits reach which child types.
+func overridablePermissionsByType() map[string]string {
+	return map[string]string{
+		"text":     overridablePermissionsWire(OverridablePermissionsForChannelType("text")),
+		"bulletin": overridablePermissionsWire(OverridablePermissionsForChannelType("bulletin")),
+		"voice":    overridablePermissionsWire(OverridablePermissionsForChannelType("voice")),
+	}
+}
+
+// channelScopedManagementCapability is the capabilities object on the override
+// list GETs and GET /channels/{id}/permissions (#452, D-P7 as amended). It says
+// this binary decides Manage Channels (bit 3) and Manage Permissions (bit 30)
+// per channel, so it is the same for every caller who gets the 200. A server
+// without channel-scoped management omits it, and Desktop reads that as "not
+// supported".
+func channelScopedManagementCapability() map[string]bool {
+	return map[string]bool{"channel_scoped_management": true}
+}
+
 // errOverrideBitsInvalidForChannelType is the authoritative stage-B refusal
 // inside the write transaction: the request carries a bit outside the locked
 // channel's type set. respondChannelOverrideWriteError maps it to the same 400

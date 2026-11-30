@@ -2359,9 +2359,10 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
-	// Verify channel exists and get server ID for membership check
-	var serverID string
-	err := h.db.QueryRow(`SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&serverID)
+	// Verify channel exists and get server ID for membership check. The type
+	// selects the catalog set the response advertises (#452, D-M11).
+	var serverID, channelType string
+	err := h.db.QueryRow(`SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return
@@ -2422,7 +2423,13 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"overrides": overrides})
+	// #452 PR 2: the set this channel's overrides may hold, the same set the
+	// upsert's type check accepts, and the capability flag.
+	c.JSON(http.StatusOK, gin.H{
+		"overrides":               overrides,
+		"overridable_permissions": overridablePermissionsWire(OverridablePermissionsForChannelType(channelType)),
+		"capabilities":            channelScopedManagementCapability(),
+	})
 }
 
 // UpsertChannelOverride creates or updates a channel permission override
@@ -3060,8 +3067,13 @@ func (h *Handler) GetMyChannelPermissions(c *gin.Context) {
 	}
 
 	// #3406: a decimal string, like every RBAC bitfield on the wire; a
-	// float64 reader loses the low bits once bit 62 is set.
-	c.JSON(http.StatusOK, gin.H{"permissions": strconv.FormatInt(int64(perms), 10)})
+	// float64 reader loses the low bits once bit 62 is set. The capability
+	// flag rides here too (#452 PR 2): a bit-3-only holder gets 403 on the
+	// overrides GET and learns it from this route.
+	c.JSON(http.StatusOK, gin.H{
+		"permissions":  strconv.FormatInt(int64(perms), 10),
+		"capabilities": channelScopedManagementCapability(),
+	})
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3400,7 +3412,15 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"overrides": overrides})
+	// #452 PR 2: a category override may hold the union C, the set the
+	// category upsert accepts, and the per-type map shows which bits reach
+	// which child types (D-M11).
+	c.JSON(http.StatusOK, gin.H{
+		"overrides":                       overrides,
+		"overridable_permissions":         overridablePermissionsWire(ChannelOverridablePermissions),
+		"overridable_permissions_by_type": overridablePermissionsByType(),
+		"capabilities":                    channelScopedManagementCapability(),
+	})
 }
 
 // UpsertCategoryOverride creates or updates a category permission override.
