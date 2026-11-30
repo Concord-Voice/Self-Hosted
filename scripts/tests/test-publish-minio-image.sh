@@ -38,14 +38,14 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 readonly SOURCE_COMMIT='9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a' # pragma: allowlist secret -- public upstream Git commit
-readonly DERIVATIVE_COMMIT='c7d942fa52807929e119bcb4531e21d099ccd1a8' # pragma: allowlist secret -- public derivative Git commit
-readonly DERIVATIVE_TREE='02a0f6c098c96088d2e46d7fb19286d79269d674' # pragma: allowlist secret -- public derivative Git tree
-readonly PATCH_SHA256='4b27aac2247f59fbe60ca02ad507cf2775dfa74f0bf78d559afa3024e1137642' # pragma: allowlist secret -- public source checksum
-readonly GO_MOD_SHA256='8da7dd5cb011e71491c39350ef0014817acfa6ae983c6d212e5802d5508cae1d' # pragma: allowlist secret -- public source checksum
-readonly GO_SUM_SHA256='b6ebc303ee7255db47ed2610b9271876da1146b734ce92ac99ea519a244b9fcc' # pragma: allowlist secret -- public source checksum
-readonly SOURCE_SHA256='7097139b7d2db54fda66c1e6fe18dd743a5baac67a0a3900372bdc37f8d17cca' # pragma: allowlist secret -- public source archive checksum
+readonly DERIVATIVE_COMMIT='083ea5733a2d4e5bf086b662d069c845f7240e09' # pragma: allowlist secret -- public derivative Git commit
+readonly DERIVATIVE_TREE='cf17eb8231aa720a33414f3de662dceaab76a0b2' # pragma: allowlist secret -- public derivative Git tree
+readonly PATCH_SHA256='97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c8b5c24e' # pragma: allowlist secret -- public source checksum
+readonly GO_MOD_SHA256='17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05' # pragma: allowlist secret -- public source checksum
+readonly GO_SUM_SHA256='52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e' # pragma: allowlist secret -- public source checksum
+readonly SOURCE_SHA256='2df57c630abb47d008aa43800023138edfacc65e672b33810897ee772ecfad6c' # pragma: allowlist secret -- public source archive checksum
 readonly RUNTIME_REF='ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62@sha256:a1d35733ca68335cc4782e7a81eafa577d841c70ebf9e51fc07f54978fcfc494' # pragma: allowlist secret -- public OCI digest
-readonly BUILDER_DIGEST='632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af' # pragma: allowlist secret -- public OCI digest
+readonly BUILDER_DIGEST='ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52' # pragma: allowlist secret -- public OCI digest
 readonly RUNTIME_BASE_DIGEST='990002083442f6a93cd3249da32ecb7c3f6be778a1bec3a73a9c17fbc40edc15' # pragma: allowlist secret -- public OCI digest
 readonly BUILDKIT_DIGEST='c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe' # pragma: allowlist secret -- public OCI digest
 readonly BUILDX_VERSION='v0.35.0'
@@ -1203,7 +1203,7 @@ if [[ -f "$DOCKERFILE" ]]; then
     stage == 2 { print }
   ' "$LOGICAL_DOCKERFILE" >"$RUNTIME_STAGE"
 
-  assert_contains "$BUILDER_STAGE" "^FROM[[:space:]]+--platform=\\\$BUILDPLATFORM[[:space:]]+golang:1\\.26\\.10-bookworm@sha256:${BUILDER_DIGEST}[[:space:]]+AS[[:space:]]+builder$" \
+  assert_contains "$BUILDER_STAGE" "^FROM[[:space:]]+--platform=\\\$BUILDPLATFORM[[:space:]]+golang:1\\.26\\.11-bookworm@sha256:${BUILDER_DIGEST}[[:space:]]+AS[[:space:]]+builder$" \
     "builder stage runs natively and is named and digest-pinned"
   assert_contains "$RUNTIME_STAGE" "^FROM[[:space:]]+registry\\.access\\.redhat\\.com/ubi9/ubi-micro:9\\.6@sha256:${RUNTIME_BASE_DIGEST}[[:space:]]+AS[[:space:]]+runtime$" \
     "effective runtime stage is named and digest-pinned"
@@ -1225,7 +1225,7 @@ if [[ -f "$DOCKERFILE" ]]; then
   build_run="$(grep -E '^RUN[[:space:]]' "$BUILDER_STAGE")"
   build_segments="$(awk -F ' && ' '{ print NF }' <<<"$build_run")"
   assert_equals "$build_segments" 5 "builder RUN contains required args, toolchain check, output mkdir, linker assignment, and build"
-  assert_contains "$BUILDER_STAGE" '^RUN : "\$\{DERIVATIVE_COMMIT:\?\}" "\$\{DERIVATIVE_TAG:\?\}" "\$\{UPSTREAM_COMMIT:\?\}" &&[[:space:]]+test "\$\(go env GOVERSION\)" = "go1\.26\.10" &&[[:space:]]+mkdir -p /out &&[[:space:]]+LDFLAGS="-s -w .+" &&[[:space:]]+GOTOOLCHAIN=local CGO_ENABLED=0 GOOS="\$TARGETOS" GOARCH="\$TARGETARCH" go build -mod=readonly -buildvcs=false -tags=kqueue -trimpath -ldflags "\$LDFLAGS" -o /out/minio \.$' \
+  assert_contains "$BUILDER_STAGE" '^RUN : "\$\{DERIVATIVE_COMMIT:\?\}" "\$\{DERIVATIVE_TAG:\?\}" "\$\{UPSTREAM_COMMIT:\?\}" &&[[:space:]]+test "\$\(GOTOOLCHAIN=local go env GOVERSION\)" = "go1\.26\.11" &&[[:space:]]+mkdir -p /out &&[[:space:]]+LDFLAGS="-s -w .+" &&[[:space:]]+GOTOOLCHAIN=local CGO_ENABLED=0 GOOS="\$TARGETOS" GOARCH="\$TARGETARCH" go build -mod=readonly -buildvcs=false -tags=kqueue -trimpath -ldflags "\$LDFLAGS" -o /out/minio \.$' \
     "builder RUN is the closed deterministic compile pipeline"
   assert_contains "$BUILDER_STAGE" 'ReleaseTag=\$DERIVATIVE_TAG' \
     "binary identity uses the derivative release tag"
@@ -1420,15 +1420,15 @@ if [[ -f "$WORKFLOW" ]]; then
     'Verify embedded Go module metadata on native amd64' "$AMD_METADATA_BLOCK"
   extract_workflow_run_step "$ACTIVE_WORKFLOW" \
     'Verify embedded Go module metadata on native arm64' "$ARM_METADATA_BLOCK"
-  assert_contains "$AMD_METADATA_BLOCK" 'docker run .*--platform linux/amd64.*golang:1\.26\.10-bookworm@sha256:' \
+  assert_contains "$AMD_METADATA_BLOCK" "docker run .*--platform linux/amd64.*golang:1\\.26\\.11-bookworm@sha256:$BUILDER_DIGEST" \
     "amd64 module inspector is pinned and explicitly selects linux/amd64"
-  assert_contains "$ARM_METADATA_BLOCK" 'docker run .*golang:1\.26\.10-bookworm@sha256:' \
+  assert_contains "$ARM_METADATA_BLOCK" "docker run .*golang:1\\.26\\.11-bookworm@sha256:$BUILDER_DIGEST" \
     "arm64 module inspector uses the native pinned Go image"
   assert_not_contains "$ARM_METADATA_BLOCK" '--platform' \
     "arm64 module inspector does not request emulation"
-  assert_contains "$AMD_METADATA_BLOCK" 'grep -Eq .*go1\\.26\\.10.*GO_BUILD_INFO' \
+  assert_contains "$AMD_METADATA_BLOCK" 'grep -Eq .*go1\\.26\\.11.*GO_BUILD_INFO' \
     "amd64 metadata gate requires the embedded Go compiler version"
-  assert_contains "$ARM_METADATA_BLOCK" 'grep -Eq .*go1\\.26\\.10.*GO_BUILD_INFO' \
+  assert_contains "$ARM_METADATA_BLOCK" 'grep -Eq .*go1\\.26\\.11.*GO_BUILD_INFO' \
     "arm64 metadata gate requires the embedded Go compiler version"
   assert_contains "$ARM_METADATA_BLOCK" 'github\\.com/rabbitmq/amqp091-go.*v1\\.14\\.0' \
     "arm64 metadata gate requires the repaired AMQP module"
@@ -1453,7 +1453,12 @@ filippo.io/edwards25519 v1.1.1
 github.com/klauspost/compress v1.18.7
 go.etcd.io/etcd/client/pkg/v3 v3.5.33
 github.com/prometheus/prometheus v0.303.0
-go.opentelemetry.io/otel/sdk v1.44.0
+go.opentelemetry.io/otel v1.47.0
+go.opentelemetry.io/otel/log v1.47.0
+go.opentelemetry.io/otel/metric v1.47.0
+go.opentelemetry.io/otel/sdk v1.47.0
+go.opentelemetry.io/otel/sdk/metric v1.47.0
+go.opentelemetry.io/otel/trace v1.47.0
 GATES
   assert_contains "$AMD_METADATA_BLOCK" '! grep -Eq .*GO_BUILD_INFO' \
     "module metadata gate rejects replacements"
@@ -1465,7 +1470,7 @@ GATES
   mkdir -p "$METADATA_FIXTURE_DIR" "$METADATA_BIN" "$TMP/runner-temp"
   # One list drives the valid fixture and a wrong-/missing- fixture per module, so
   # a gate that is weakened (for example `|| true`) cannot hide behind a module
-  # that has no failing fixture. The slug is the last path element.
+  # that has no failing fixture. Use the full module path to distinguish the metric modules.
   METADATA_GATE_MODULES='github.com/go-jose/go-jose/v4 v4.1.6
 golang.org/x/net v0.62.0
 github.com/apache/thrift v0.25.0
@@ -1478,19 +1483,27 @@ filippo.io/edwards25519 v1.1.1
 github.com/klauspost/compress v1.18.7
 go.etcd.io/etcd/client/pkg/v3 v3.5.33
 github.com/prometheus/prometheus v0.303.0
-go.opentelemetry.io/otel/sdk v1.44.0'
-  printf '/inspect/minio: go1.26.10\n path\tfixture.invalid/minio\n dep\tgithub.com/rabbitmq/amqp091-go\tv1.14.0\th1:fixture\n dep\tgoogle.golang.org/grpc\tv1.83.2\th1:fixture\n' \
+go.opentelemetry.io/otel v1.47.0
+go.opentelemetry.io/otel/log v1.47.0
+go.opentelemetry.io/otel/metric v1.47.0
+go.opentelemetry.io/otel/sdk v1.47.0
+go.opentelemetry.io/otel/sdk/metric v1.47.0
+go.opentelemetry.io/otel/trace v1.47.0'
+  printf '/inspect/minio: go1.26.11\n path\tfixture.invalid/minio\n dep\tgithub.com/rabbitmq/amqp091-go\tv1.14.0\th1:fixture\n dep\tgoogle.golang.org/grpc\tv1.83.2\th1:fixture\n' \
     >"$METADATA_FIXTURE_DIR/valid"
   while IFS=' ' read -r gate_module gate_version; do
     printf ' dep\t%s\t%s\th1:fixture\n' "$gate_module" "$gate_version" >>"$METADATA_FIXTURE_DIR/valid"
   done <<<"$METADATA_GATE_MODULES"
-  sed 's/go1\.26\.10/go1.26.8/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/wrong-go"
-  sed 's/go1\.26\.10/go1.26.9/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/vulnerable-go-1269"
+  sed 's/go1\.26\.11/go1.26.8/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/wrong-go"
+  sed 's/go1\.26\.11/go1.26.9/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/vulnerable-go-1269"
+  sed 's/go1\.26\.11/go1.26.10/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/stale-go-12610"
+  awk -F'\t' -v OFS='\t' '$2 == "go.opentelemetry.io/otel/trace" { $3 = "v1.44.0" } { print }' \
+    "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/stale-otel-trace"
   sed 's/v1\.14\.0/v1.13.0/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/wrong-amqp"
   sed '/google.golang.org\/grpc/d' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/missing-grpc"
   METADATA_MODULE_SLUGS=""
   while IFS=' ' read -r gate_module gate_version; do
-    gate_slug="${gate_module##*/}"
+    gate_slug="${gate_module//\//_}"
     METADATA_MODULE_SLUGS+="wrong-$gate_slug missing-$gate_slug suffix-$gate_slug "
     awk -F'\t' -v OFS='\t' -v m="$gate_module" '$2 == m { $3 = "v0.0.1" } { print }' \
       "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/wrong-$gate_slug"
@@ -1505,7 +1518,8 @@ go.opentelemetry.io/otel/sdk v1.44.0'
     # Each generated fixture must differ from valid by exactly its one module line.
     assert_not_equals "$(cmp -s "$METADATA_FIXTURE_DIR/valid" "$METADATA_FIXTURE_DIR/wrong-$gate_slug"; echo $?)" 0 \
       "wrong-$gate_slug fixture differs from the valid fixture"
-    assert_equals "$(grep -c "$gate_module" "$METADATA_FIXTURE_DIR/missing-$gate_slug" || true)" 0 \
+    assert_equals "$(awk -F'\t' -v m="$gate_module" '$2 == m { count++ } END { print count+0 }' \
+      "$METADATA_FIXTURE_DIR/missing-$gate_slug")" 0 \
       "missing-$gate_slug fixture has no $gate_module dependency line"
   done <<<"$METADATA_GATE_MODULES"
   cat "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/replaced"
@@ -1558,7 +1572,7 @@ EOF
     else
       assert_not_contains "$metadata_log" '--platform' "arm64 metadata inspector stays native"
     fi
-    for invalid in wrong-go vulnerable-go-1269 wrong-amqp missing-grpc $METADATA_MODULE_SLUGS replaced; do
+    for invalid in wrong-go vulnerable-go-1269 stale-go-12610 stale-otel-trace wrong-amqp missing-grpc $METADATA_MODULE_SLUGS replaced; do
       run_metadata_case "$arch" "$invalid"
       assert_not_equals "$?" 0 "actual $arch metadata gate rejects $invalid module metadata"
     done
@@ -1674,7 +1688,7 @@ EOF
     "source block rejects every other tracked source path"
   assert_contains "$SOURCE_VERIFY_BLOCK" 'commit-tree "\$DERIVATIVE_TREE" -p "\$MINIO_COMMIT" -m' \
     "derivative commit is parented to the verified upstream commit"
-  assert_contains "$SOURCE_VERIFY_BLOCK" "GIT_AUTHOR_DATE='2026-11-02T00:00:00Z'.*GIT_COMMITTER_DATE='2026-11-02T00:00:00Z'" \
+  assert_contains "$SOURCE_VERIFY_BLOCK" "GIT_AUTHOR_DATE='2026-11-30T00:00:00Z'.*GIT_COMMITTER_DATE='2026-11-30T00:00:00Z'" \
     "derivative commit identity and timestamp are deterministic"
   assert_before "$SOURCE_VERIFY_BLOCK" 'test "$ACTUAL_COMMIT" = "$MINIO_COMMIT"' \
     'SOURCE_STATUS="$(git -C minio-source status --porcelain --untracked-files=all --ignored)"' \
@@ -1750,7 +1764,7 @@ EOF
   FIXTURE_SUM_SHA="$(sha256sum "$SOURCE_TEMPLATE/go.sum" | cut -d ' ' -f1)"
   git -C "$SOURCE_TEMPLATE" add -- go.mod go.sum
   FIXTURE_DERIVATIVE_TREE="$(git -C "$SOURCE_TEMPLATE" write-tree)"
-  FIXTURE_DERIVATIVE_COMMIT="$(GIT_AUTHOR_NAME='Concord Voice' GIT_AUTHOR_EMAIL='build@concordvoice.com' GIT_AUTHOR_DATE='2026-11-02T00:00:00Z' GIT_COMMITTER_NAME='Concord Voice' GIT_COMMITTER_EMAIL='build@concordvoice.com' GIT_COMMITTER_DATE='2026-11-02T00:00:00Z' git -C "$SOURCE_TEMPLATE" -c commit.gpgsign=false commit-tree "$FIXTURE_DERIVATIVE_TREE" -p "$FIXTURE_UPSTREAM_COMMIT" -m 'Concord fresh dependency remediation for #3441 #3469 #3527 #3528 #3530-#3534 #3716')"
+  FIXTURE_DERIVATIVE_COMMIT="$(GIT_AUTHOR_NAME='Concord Voice' GIT_AUTHOR_EMAIL='build@concordvoice.com' GIT_AUTHOR_DATE='2026-11-30T00:00:00Z' GIT_COMMITTER_NAME='Concord Voice' GIT_COMMITTER_EMAIL='build@concordvoice.com' GIT_COMMITTER_DATE='2026-11-30T00:00:00Z' git -C "$SOURCE_TEMPLATE" -c commit.gpgsign=false commit-tree "$FIXTURE_DERIVATIVE_TREE" -p "$FIXTURE_UPSTREAM_COMMIT" -m 'Concord MinIO compiler and OpenTelemetry remediation')"
   git -C "$SOURCE_TEMPLATE" reset -q --hard "$FIXTURE_UPSTREAM_COMMIT"
   git -C "$SOURCE_TEMPLATE" fetch -q . "$FIXTURE_DERIVATIVE_COMMIT"
   FIXTURE_ARCHIVE_SHA="$(git -C "$SOURCE_TEMPLATE" archive --format=tar "$FIXTURE_DERIVATIVE_COMMIT" | gzip -n | sha256sum | cut -d ' ' -f1)"
