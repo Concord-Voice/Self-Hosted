@@ -1499,9 +1499,10 @@ type tempAccessRevokeRequest struct {
 // parsed (this is a moderation action, NOT the move exception; there is no
 // server-scope Move step, #452 D-M6), then, inside the revoke transaction,
 // require the named channel to be a voice channel of this server on which the
-// actor holds VIEW and Move Members (Concord-Voice/Security issue 168). preflightRevokeChannelScope gives that 403 on the pool first. A
-// missing, foreign, non-voice or inaccessible channel answers the same 403. If
-// no temporary grant exists for (user, channel) the revoke is a no-op and
+// actor holds VIEW and Move Members (Concord-Voice/Security issue 168).
+// preflightRevokeChannelScope gives that 403 on the pool first. A missing,
+// foreign, non-voice or inaccessible channel answers the same 403. If no
+// temporary grant exists for (user, channel) the revoke is a no-op and
 // returns 200 {revoked:false}.
 //
 // DELETE /servers/:id/voice/:userId/temp-access  body {channel_id}
