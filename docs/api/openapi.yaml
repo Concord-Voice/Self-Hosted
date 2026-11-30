@@ -3565,7 +3565,7 @@ paths:
 
         then creation time. Requires Manage Channels at server scope, or Manage Channel
 
-        Permissions (bit 30) on this channel (see below), which keeps access-control
+        Permissions (bit 30) on this channel, which keeps access-control
 
         information from regular members.
 
