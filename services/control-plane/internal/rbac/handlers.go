@@ -2796,10 +2796,21 @@ func (h *Handler) upsertDelegatedChannelOverrideTx(
 	}
 	state.ordinaryRotations, state.ordinaryDeniedByChannel, err = h.FencePostStateLossTx(
 		ctx, tx, req.serverID, req.userID, []string{req.channelID}, func() error {
-			return h.stripDecideWriteDelegatedUpsertTx(ctx, tx, req, query, channelType, synced, g, state)
+			return h.stripDecideWriteDelegatedUpsertTx(ctx, tx, req, delegatedUpsertInput{
+				query: query, channelType: channelType, synced: synced,
+			}, g, state)
 		},
 	)
 	return err
+}
+
+// delegatedUpsertInput is what upsertDelegatedChannelOverrideTx hands its
+// fenced write: the upsert statement, and the channel's type and sync flag as
+// read under lockDelegatedChannelTx.
+type delegatedUpsertInput struct {
+	query       string
+	channelType string
+	synced      bool
 }
 
 // stripDecideWriteDelegatedUpsertTx is the delegated upsert's fenced write on
@@ -2807,22 +2818,22 @@ func (h *Handler) upsertDelegatedChannelOverrideTx(
 // the stripped state, the decision, then the upsert, which overwrites the
 // target's row if the strip changed it.
 func (h *Handler) stripDecideWriteDelegatedUpsertTx(
-	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, query, channelType string,
-	synced bool, g mfaenforce.Gate, state *channelOverrideWriteState,
+	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, in delegatedUpsertInput,
+	g mfaenforce.Gate, state *channelOverrideWriteState,
 ) error {
 	strips, err := stripChannelAdministratorBitsTx(ctx, tx, []string{req.channelID})
 	if err != nil {
 		return err
 	}
 	state.administratorStrips = strips
-	actorMasked, err := h.authorizeDelegatedEntryTx(ctx, tx, req.serverID, req.userID, req.channelID, synced)
+	actorMasked, err := h.authorizeDelegatedEntryTx(ctx, tx, req.serverID, req.userID, req.channelID, in.synced)
 	if err != nil {
 		return err
 	}
-	if err := h.decideDelegatedUpsertTx(ctx, tx, req, channelType, actorMasked, g, state); err != nil {
+	if err := h.decideDelegatedUpsertTx(ctx, tx, req, in.channelType, actorMasked, g, state); err != nil {
 		return err
 	}
-	if err := writeChannelOverrideTx(ctx, tx, req, query, state); err != nil {
+	if err := writeChannelOverrideTx(ctx, tx, req, in.query, state); err != nil {
 		return err
 	}
 	setAdministratorStripFinalValues(state.administratorStrips, state.override.ID,
@@ -4118,19 +4129,11 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			if _, err := h.resolveManageChannelsTx(ctx, tx, authority.serverID, authority.userID); err != nil {
 				return err
 			}
-			var lockedTargetType, lockedTargetID string
-			if err := tx.QueryRowContext(ctx, `
-				SELECT target_type, target_id
-				FROM category_permission_overrides
-				WHERE id = $1 AND category_id = $2
-				FOR UPDATE`, overrideID, authority.categoryID,
-			).Scan(&lockedTargetType, &lockedTargetID); err != nil {
-				return fmt.Errorf("lock category override for delete: %w", err)
+			locked, err := lockCategoryOverrideForDeleteTx(ctx, tx, overrideID, authority.categoryID, targetType, targetID)
+			if err != nil {
+				return err
 			}
-			if lockedTargetType != targetType || lockedTargetID != targetID {
-				return sql.ErrNoRows
-			}
-			conflict, err := hasTemporaryMoveGrantForChannelsTx(ctx, tx, lockedChannelIDs, lockedTargetType, lockedTargetID)
+			conflict, err := hasTemporaryMoveGrantForChannelsTx(ctx, tx, lockedChannelIDs, locked.targetType, locked.targetID)
 			if err != nil {
 				return err
 			}
@@ -4139,46 +4142,98 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			}
 			var fenceErr error
 			*rotations, *deniedByChannel, fenceErr = h.FencePostStateLossTx(ctx, tx, authority.serverID, authority.userID, lockedChannelIDs, func() error {
-				strips, err := stripChannelAdministratorBitsTx(ctx, tx, lockedChannelIDs)
-				if err != nil {
+				if err := stripCategoryOverrideDeleteChannelsTx(ctx, tx, locked, lockedChannelIDs, authority.administratorStrips); err != nil {
 					return err
 				}
-				// The cascade below deletes every synced child row for the
-				// target, so a stripped one is audited as deleted.
-				markAdministratorStripsDeleted(strips, func(s administratorOverrideStrip) bool {
-					return s.targetType == lockedTargetType && s.targetID == lockedTargetID
-				})
-				if authority.administratorStrips != nil {
-					*authority.administratorStrips = strips
-				}
-				result, err := tx.ExecContext(ctx,
-					`DELETE FROM category_permission_overrides WHERE id = $1 AND category_id = $2`,
-					overrideID, authority.categoryID,
-				)
-				if err != nil {
-					return fmt.Errorf("delete category override: %w", err)
-				}
-				deleted, err := result.RowsAffected()
-				if err != nil {
-					return fmt.Errorf("count deleted category override: %w", err)
-				}
-				if deleted != 1 {
-					return sql.ErrNoRows
-				}
-				if len(lockedChannelIDs) == 0 {
-					return nil
-				}
-				if _, err := tx.ExecContext(ctx, `
-					DELETE FROM channel_permission_overrides
-					WHERE channel_id = ANY($1::uuid[]) AND target_type = $2 AND target_id = $3
-				`, pq.Array(lockedChannelIDs), lockedTargetType, lockedTargetID); err != nil {
-					return fmt.Errorf("cascade delete synced channel overrides: %w", err)
-				}
-				return nil
+				return deleteCategoryOverrideCascadeTx(ctx, tx, locked, lockedChannelIDs)
 			})
 			return fenceErr
 		}, authority.userID,
 	)
+}
+
+// lockedCategoryOverride is the category override row a delete removes, with
+// the target read under lockCategoryOverrideForDeleteTx's row lock.
+type lockedCategoryOverride struct {
+	id, categoryID       string
+	targetType, targetID string
+}
+
+// lockCategoryOverrideForDeleteTx locks the category override row FOR UPDATE
+// and requires the target read under that lock to be the caller's targetType
+// and targetID. A failed read returns the wrapped scan error; a different
+// target returns sql.ErrNoRows.
+func lockCategoryOverrideForDeleteTx(
+	ctx context.Context, tx *sql.Tx, overrideID, categoryID, targetType, targetID string,
+) (lockedCategoryOverride, error) {
+	locked := lockedCategoryOverride{id: overrideID, categoryID: categoryID}
+	if err := tx.QueryRowContext(ctx, `
+		SELECT target_type, target_id
+		FROM category_permission_overrides
+		WHERE id = $1 AND category_id = $2
+		FOR UPDATE`, overrideID, categoryID,
+	).Scan(&locked.targetType, &locked.targetID); err != nil {
+		return lockedCategoryOverride{}, fmt.Errorf("lock category override for delete: %w", err)
+	}
+	if locked.targetType != targetType || locked.targetID != targetID {
+		return lockedCategoryOverride{}, sql.ErrNoRows
+	}
+	return locked, nil
+}
+
+// stripCategoryOverrideDeleteChannelsTx is a category override delete's inline
+// bit-62 strip (#452 §7.1) on the synced children, run inside the fenced write
+// before deleteCategoryOverrideCascadeTx. When administratorStrips is set it
+// receives the stripped rows for the post-commit audit.
+func stripCategoryOverrideDeleteChannelsTx(
+	ctx context.Context, tx *sql.Tx, locked lockedCategoryOverride, channelIDs []string,
+	administratorStrips *[]administratorOverrideStrip,
+) error {
+	strips, err := stripChannelAdministratorBitsTx(ctx, tx, channelIDs)
+	if err != nil {
+		return err
+	}
+	// The cascade in deleteCategoryOverrideCascadeTx deletes every synced
+	// child row for the target, so a stripped one is audited as deleted.
+	markAdministratorStripsDeleted(strips, func(s administratorOverrideStrip) bool {
+		return s.targetType == locked.targetType && s.targetID == locked.targetID
+	})
+	if administratorStrips != nil {
+		*administratorStrips = strips
+	}
+	return nil
+}
+
+// deleteCategoryOverrideCascadeTx deletes the locked category override row,
+// then every synced child's channel override row for the same target. A
+// category row that is no longer there is sql.ErrNoRows.
+func deleteCategoryOverrideCascadeTx(
+	ctx context.Context, tx *sql.Tx, locked lockedCategoryOverride, channelIDs []string,
+) error {
+	result, err := tx.ExecContext(ctx,
+		`DELETE FROM category_permission_overrides WHERE id = $1 AND category_id = $2`,
+		locked.id, locked.categoryID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete category override: %w", err)
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count deleted category override: %w", err)
+	}
+	if deleted != 1 {
+		return sql.ErrNoRows
+	}
+	if len(channelIDs) == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM channel_permission_overrides
+		WHERE channel_id = ANY($1::uuid[]) AND target_type = $2 AND target_id = $3
+	`, pq.Array(channelIDs), locked.targetType, locked.targetID); err != nil {
+		return fmt.Errorf("cascade delete synced channel overrides: %w", err)
+	}
+	return nil
 }
 
 // syncedChannelsForCategory returns every sync_permissions child of a category

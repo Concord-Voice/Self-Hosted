@@ -412,7 +412,8 @@ func filterAuthorizedSessionSpecsTx(
 	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID string,
 	perm rbac.Permission, specs []voicecommand.CommandSpec,
 ) ([]voicecommand.CommandSpec, error) {
-	return filterSessionSpecsByChannelTx(ctx, tx, r, resolveActorVoiceChannelTx, serverID, actorID, perm, specs)
+	return filterSessionSpecsByChannelTx(ctx, tx, r, resolveActorVoiceChannelTx, serverID, actorID,
+		sessionSpecAction{perm: perm, specs: specs})
 }
 
 // filterChannelScopedSessionSpecsTx is filterAuthorizedSessionSpecsTx for
@@ -422,15 +423,24 @@ func filterChannelScopedSessionSpecsTx(
 	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID string,
 	perm rbac.Permission, specs []voicecommand.CommandSpec,
 ) ([]voicecommand.CommandSpec, error) {
-	return filterSessionSpecsByChannelTx(ctx, tx, r, resolveActorVoiceModChannelTx, serverID, actorID, perm, specs)
+	return filterSessionSpecsByChannelTx(ctx, tx, r, resolveActorVoiceModChannelTx, serverID, actorID,
+		sessionSpecAction{perm: perm, specs: specs})
+}
+
+// sessionSpecAction is what a session filter decides: the session command
+// specs, and the permission the actor must hold on each visible spec's channel.
+type sessionSpecAction struct {
+	perm  rbac.Permission
+	specs []voicecommand.CommandSpec
 }
 
 // filterSessionSpecsByChannelTx is the shared body of the two session filters;
 // resolve reads the actor's permissions on each distinct channel.
 func filterSessionSpecsByChannelTx(
 	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, resolve actorVoiceChannelResolver, serverID, actorID string,
-	perm rbac.Permission, specs []voicecommand.CommandSpec,
+	action sessionSpecAction,
 ) ([]voicecommand.CommandSpec, error) {
+	perm, specs := action.perm, action.specs
 	if perm == 0 {
 		return nil, errVoiceModZeroPermission
 	}
