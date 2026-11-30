@@ -952,6 +952,12 @@ func (r *Resolver) visibleChannelIDs(ctx context.Context, serverID, userID strin
 	// alsoRequired, combined in Go so the SQL carries one predicate shape):
 	//   text, bulletin → PermViewTextChannels | alsoRequired ($4)
 	//   voice          → PermViewVoiceChannels | alsoRequired ($5)
+	//
+	// Each channel is decided by its authority row p: its voice channel for a
+	// linked chat, else itself (#467). Overrides and the type come from p, so a
+	// linked chat checks bit 9 on its voice channel exactly as T does. The join
+	// is inner, so a chat linked to anything but a voice channel of the same
+	// server is hidden (D15).
 	query := `
 		WITH user_roles AS (
 			SELECT mr.role_id
@@ -972,7 +978,11 @@ func (r *Resolver) visibleChannelIDs(ctx context.Context, serverID, userID strin
 		)
 		SELECT c.id
 		FROM channels c
-		LEFT JOIN channel_overrides co ON co.channel_id = c.id
+		JOIN channels p
+		  ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
+		 AND p.server_id = c.server_id
+		 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
+		LEFT JOIN channel_overrides co ON co.channel_id = p.id
 		WHERE c.server_id = $1
 		  AND (
 		    -- Compute effective permissions via SBAC bitfield math
@@ -983,11 +993,11 @@ func (r *Resolver) visibleChannelIDs(ctx context.Context, serverID, userID strin
 		      ) & ~COALESCE(co.user_deny, 0)
 		    ) &
 		    -- Keep only the bits this channel type requires...
-		    CASE WHEN c.type = 'voice' THEN $5::bigint ELSE $4::bigint END
+		    CASE WHEN p.type = 'voice' THEN $5::bigint ELSE $4::bigint END
 		    -- ...and require ALL of them, not merely one: the mask carries the
 		    -- type-appropriate view bit plus any caller-supplied extra bits, so a
 		    -- channel granting the view bit but not the extra one is excluded.
-		    = CASE WHEN c.type = 'voice' THEN $5::bigint ELSE $4::bigint END
+		    = CASE WHEN p.type = 'voice' THEN $5::bigint ELSE $4::bigint END
 		  )
 	`
 
@@ -1082,10 +1092,17 @@ func (r *Resolver) allVisibleChannelIDs(ctx context.Context, userID string, also
 		)
 		SELECT c.id
 		FROM channels c
+		-- The authority row, as in visibleChannelIDs (#467). The join is inner and
+		-- applies to every arm below, so the owner and administrator fast paths
+		-- skip a chat linked to anything but a voice channel of its server (D15).
+		INNER JOIN channels p
+			ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
+			AND p.server_id = c.server_id
+			AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
 		INNER JOIN memberships m ON m.server_id = c.server_id
 		INNER JOIN servers s ON s.id = c.server_id
 		LEFT JOIN base_perms bp ON bp.server_id = c.server_id
-		LEFT JOIN channel_overrides co ON co.channel_id = c.id
+		LEFT JOIN channel_overrides co ON co.channel_id = p.id
 		WHERE
 			-- Owner fast path: owner sees every channel. As in visibleChannelIDs this
 			-- bypasses alsoRequired, because resolveServerPermissions grants an owner
@@ -1104,8 +1121,8 @@ func (r *Resolver) allVisibleChannelIDs(ctx context.Context, userID string, also
 						| COALESCE(co.user_allow, 0)
 					) & ~COALESCE(co.user_deny, 0)
 				) &
-				CASE WHEN c.type = 'voice' THEN $4::bigint ELSE $3::bigint END
-				= CASE WHEN c.type = 'voice' THEN $4::bigint ELSE $3::bigint END
+				CASE WHEN p.type = 'voice' THEN $4::bigint ELSE $3::bigint END
+				= CASE WHEN p.type = 'voice' THEN $4::bigint ELSE $3::bigint END
 			)
 	`
 
@@ -1114,10 +1131,18 @@ func (r *Resolver) allVisibleChannelIDs(ctx context.Context, userID string, also
 		int64(PermViewTextChannels|alsoRequired), int64(PermViewVoiceChannels|alsoRequired))
 }
 
-// getAllChannelIDs returns all channel IDs for a server (used for owner/admin fast path)
+// getAllChannelIDs returns all channel IDs for a server (used for owner/admin
+// fast path). It skips a chat linked to anything but a voice channel of the
+// server, which every Go entry point refuses even for the owner (#467, D15).
 func (r *Resolver) getAllChannelIDs(ctx context.Context, serverID string) ([]string, error) {
-	return r.queryChannelIDs(ctx, "failed to query channels",
-		`SELECT id FROM channels WHERE server_id = $1`, serverID)
+	return r.queryChannelIDs(ctx, "failed to query channels", `
+		SELECT c.id
+		FROM channels c
+		JOIN channels p
+		  ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
+		 AND p.server_id = c.server_id
+		 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
+		WHERE c.server_id = $1`, serverID)
 }
 
 // queryChannelIDs runs a query whose rows each carry a single channel-id column and
