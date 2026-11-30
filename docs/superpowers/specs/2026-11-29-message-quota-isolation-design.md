@@ -54,9 +54,9 @@ The activation operation takes bounded locks on `messages` then `dm_messages`
 to stop inserts, snapshots 000208's issued and maximum totals, and refuses if
 the staged pool caps exceed their difference. It seals each old shard by setting
 `max_issued = issued`, then publishes the active capacity row in the same
-transaction. An application release that bundles 000209 can roll back its
+transaction. An application release that bundles 000210 can roll back its
 binary while keeping active database accounting and the same quota errors.
-Releases without 000209 cannot start against the newer schema: both migration
+Releases without 000210 cannot start against the newer schema: both migration
 apply and verify modes refuse a database version ahead of their source.
 The successor down migration refuses after activation or
 when staged configuration would be lost; 000208's guarded down remains intact.

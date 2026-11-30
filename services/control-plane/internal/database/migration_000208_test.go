@@ -145,8 +145,8 @@ func TestMigration000208_DownGuardAndUnusedRoundTrip(t *testing.T) {
 
 	down := migrationReadFile(t, "../../migrations/000208_bound_message_id_reservation_growth.down.sql")
 	up := migrationReadFile(t, "../../migrations/000208_bound_message_id_reservation_growth.up.sql")
-	successorDown := migrationReadFile(t, "../../migrations/000209_message_id_quota_isolation.down.sql")
-	successorUp := migrationReadFile(t, "../../migrations/000209_message_id_quota_isolation.up.sql")
+	successorDown := migrationReadFile(t, "../../migrations/000210_message_id_quota_isolation.down.sql")
+	successorUp := migrationReadFile(t, "../../migrations/000210_message_id_quota_isolation.up.sql")
 
 	_, _, _, _, _ = migration000206Fixture(t, db)
 	locker, err := db.Begin()
