@@ -1,0 +1,204 @@
+name: MinIO native amd64 candidate probe
+
+on:
+  push:
+    branches: [test/minio-native-amd64-083ea573]
+    paths: [.github/workflows/probe-minio-amd64.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  native-amd64:
+    if: github.repository == 'Concord-Voice/Self-Hosted' && github.ref == 'refs/heads/test/minio-native-amd64-083ea573'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout trusted Docker Engine tooling
+        # pragma: allowlist nextline secret
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: a69d038aa4c4ff9ddc75b11184093dc85b2ff970 # pragma: allowlist secret -- public trusted base commit
+          persist-credentials: false
+
+      - name: Admit the disposable native Docker Engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          bash scripts/ci/install-docker-engine.sh
+          bash scripts/ci/require-docker-engine.sh
+          test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = linux/amd64
+          printf 'host=%s docker_server=%s\n' "$(uname -m)" "$(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}')"
+
+      - name: Replay, build and smoke-test the exact candidate
+        shell: bash
+        env:
+          CANDIDATE_REF: 84b16f640f1445e103a99415f4b2876d14d7c062 # pragma: allowlist secret -- public candidate recipe commit
+          MINIO_UPSTREAM: 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a # pragma: allowlist secret -- public upstream commit
+          MINIO_UPSTREAM_TAG: RELEASE.2025-10-15T17-29-55Z
+          MINIO_DERIVATIVE: 083ea5733a2d4e5bf086b662d069c845f7240e09 # pragma: allowlist secret -- public derivative commit
+          MINIO_TREE: cf17eb8231aa720a33414f3de662dceaab76a0b2 # pragma: allowlist secret -- public derivative tree
+          MINIO_TAG: RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d
+          DOCKERFILE_SHA256: c7ad849970b68cbca5ada3cbad593cd4cf2b62b3d40dbfdd07dfebe3bfbbde87 # pragma: allowlist secret -- public Dockerfile checksum
+          PATCH_SHA256: 97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c8b5c24e # pragma: allowlist secret -- public patch checksum
+          GO_MOD_SHA256: 17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05 # pragma: allowlist secret -- public manifest checksum
+          GO_SUM_SHA256: 52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e # pragma: allowlist secret -- public manifest checksum
+          TAR_SHA256: 5d8a2e76dbf418e626def0b18774e26c58ac4018d4873e22a7c756de3ceae201 # pragma: allowlist secret -- public source archive checksum
+          GZIP_SHA256: 2df57c630abb47d008aa43800023138edfacc65e672b33810897ee772ecfad6c # pragma: allowlist secret -- public source archive checksum
+          GO_BUILDER: docker.io/library/golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52
+          BUILDKIT: docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          BUILDX_VERSION: v0.35.0
+          BUILDX_SHA256: d41ece72044243b4f58b343441ae37446d9c29a7d6b5e11c61847bbcf8f7dfda # pragma: allowlist secret -- public Buildx asset checksum
+        run: |
+          set -euo pipefail
+          umask 077
+          probe_dir="$(mktemp -d)"
+          export DOCKER_CONFIG="$probe_dir/docker-config"
+          builder="minio-probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          builder_node="${builder}0"
+          image="${builder}:local"
+          server="${builder}-server"
+          inspector="${builder}-inspector"
+          volume="${builder}-data"
+          cleanup() {
+            docker rm -fv "$server" "$inspector" >/dev/null 2>&1 || true
+            docker volume rm "$volume" >/dev/null 2>&1 || true
+            docker image rm "$image" >/dev/null 2>&1 || true
+            docker buildx rm "$builder" >/dev/null 2>&1 || true
+            rm -rf -- "$probe_dir"
+          }
+          trap cleanup EXIT
+
+          fetch_https() {
+            curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --tlsv1.2 --retry 3 --max-time 120 --output "$2" "$1"
+          }
+          verify_sha256() {
+            printf '%s  %s\n' "$1" "$2" | sha256sum --strict --check
+          }
+
+          install -d "$DOCKER_CONFIG/cli-plugins"
+          buildx="$DOCKER_CONFIG/cli-plugins/docker-buildx"
+          fetch_https "https://github.com/docker/buildx/releases/download/$BUILDX_VERSION/buildx-$BUILDX_VERSION.linux-amd64" "$buildx"
+          verify_sha256 "$BUILDX_SHA256" "$buildx"
+          chmod 0755 "$buildx"
+          docker buildx version | grep -F "github.com/docker/buildx $BUILDX_VERSION "
+
+          recipe="https://raw.githubusercontent.com/Concord-Voice/Self-Hosted/$CANDIDATE_REF/infrastructure/docker/minio"
+          fetch_https "$recipe/Dockerfile" "$probe_dir/Dockerfile"
+          fetch_https "$recipe/dependencies.patch" "$probe_dir/dependencies.patch"
+          verify_sha256 "$DOCKERFILE_SHA256" "$probe_dir/Dockerfile"
+          verify_sha256 "$PATCH_SHA256" "$probe_dir/dependencies.patch"
+
+          src="$probe_dir/upstream"
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$MINIO_UPSTREAM_TAG" \
+            https://github.com/minio/minio.git "$src"
+          test "$(git -C "$src" rev-parse HEAD)" = "$MINIO_UPSTREAM"
+          test -z "$(git -C "$src" status --porcelain --untracked-files=all --ignored)"
+          git -C "$src" apply --check --whitespace=error "$probe_dir/dependencies.patch"
+          git -C "$src" apply --whitespace=error "$probe_dir/dependencies.patch"
+          test "$(git -C "$src" status --porcelain --untracked-files=all --ignored)" = $' M go.mod\n M go.sum'
+          verify_sha256 "$GO_MOD_SHA256" "$src/go.mod"
+          verify_sha256 "$GO_SUM_SHA256" "$src/go.sum"
+          git -C "$src" add -- go.mod go.sum
+          test "$(git -C "$src" write-tree)" = "$MINIO_TREE"
+          commit="$(
+            GIT_AUTHOR_NAME='Concord Voice' GIT_AUTHOR_EMAIL='build@concordvoice.com' GIT_AUTHOR_DATE='2026-11-30T00:00:00Z' \
+            GIT_COMMITTER_NAME='Concord Voice' GIT_COMMITTER_EMAIL='build@concordvoice.com' GIT_COMMITTER_DATE='2026-11-30T00:00:00Z' \
+              git -C "$src" -c commit.gpgsign=false commit-tree "$MINIO_TREE" -p "$MINIO_UPSTREAM" \
+                -m 'Concord MinIO compiler and OpenTelemetry remediation'
+          )"
+          test "$commit" = "$MINIO_DERIVATIVE"
+          test "$(git -C "$src" show -s --format=%P "$commit")" = "$MINIO_UPSTREAM"
+          docker pull --platform linux/amd64 "$GO_BUILDER"
+          docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --mount "type=bind,source=$src,target=/source,readonly" "$GO_BUILDER" \
+            git -c safe.directory=/source -C /source archive --format=tar "$commit" > "$probe_dir/source.tar"
+          verify_sha256 "$TAR_SHA256" "$probe_dir/source.tar"
+          docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            -i "$GO_BUILDER" gzip -n < "$probe_dir/source.tar" > "$probe_dir/source.tar.gz"
+          verify_sha256 "$GZIP_SHA256" "$probe_dir/source.tar.gz"
+          mkdir "$probe_dir/context"
+          tar -xzf "$probe_dir/source.tar.gz" -C "$probe_dir/context"
+
+          docker buildx create --name "$builder" --node "$builder_node" --driver docker-container \
+            --driver-opt "image=$BUILDKIT" --buildkitd-flags=--debug
+          docker buildx inspect "$builder" --bootstrap
+          test "$(docker inspect --format '{{.Image}}' "buildx_buildkit_$builder_node")" = \
+            "$(docker image inspect --format '{{.Id}}' "$BUILDKIT")"
+          docker buildx build --builder "$builder" --platform linux/amd64 --no-cache --load --provenance=false \
+            --file "$probe_dir/Dockerfile" --tag "$image" --build-arg SOURCE_DATE_EPOCH=1760549395 \
+            --build-arg "DERIVATIVE_COMMIT=$commit" --build-arg "DERIVATIVE_TAG=$MINIO_TAG" \
+            --build-arg "UPSTREAM_COMMIT=$MINIO_UPSTREAM" "$probe_dir/context"
+
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
+          labels="$(docker image inspect --format '{{json .Config.Labels}}' "$image")"
+          jq -e --arg commit "$commit" --arg tag "$MINIO_TAG" --arg upstream "$MINIO_UPSTREAM" \
+            --arg upstream_tag "$MINIO_UPSTREAM_TAG" \
+            '."org.opencontainers.image.revision" == $commit and ."org.opencontainers.image.version" == $tag and
+             ."io.concordvoice.minio.upstream-commit" == $upstream and ."io.concordvoice.minio.upstream-tag" == $upstream_tag' \
+            <<<"$labels" >/dev/null
+          version="$(docker run --rm --pull=never --network none "$image" --version)"
+          test "$(sed -n '1p' <<<"$version")" = "minio version $MINIO_TAG (commit-id=$commit)"
+          docker create --pull=never --name "$inspector" "$image" >/dev/null
+          docker cp "$inspector:/usr/bin/minio" "$probe_dir/minio"
+          metadata="$probe_dir/metadata"
+          docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --mount "type=bind,source=$probe_dir/minio,target=/inspect/minio,readonly" \
+            "$GO_BUILDER" /usr/local/go/bin/go version -m /inspect/minio > "$metadata"
+          test "$(head -n1 "$metadata")" = '/inspect/minio: go1.26.11'
+          grep -Fxq $'\tbuild\tGOOS=linux' "$metadata"
+          grep -Fxq $'\tbuild\tGOARCH=amd64' "$metadata"
+          for module in otel otel/log otel/metric otel/sdk otel/sdk/metric otel/trace; do
+            awk -v module="go.opentelemetry.io/$module" '
+              $1 == "dep" && $2 == module { count++; if ($3 == "v1.47.0") fixed++ }
+              END { exit !(count == 1 && fixed == 1) }
+            ' "$metadata"
+          done
+          awk '$1 == "=>" || ($1 == "dep" && $2 == "go.opentelemetry.io/otel/sdk/log") { exit 1 }' "$metadata"
+
+          export MINIO_ROOT_USER=concord-smoke
+          MINIO_ROOT_PASSWORD="$(openssl rand -hex 24)"
+          export MINIO_ROOT_PASSWORD
+          printf 'user = "%s:%s"\n' "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" > "$probe_dir/curl.conf"
+          docker volume create "$volume" >/dev/null
+          docker run -d --pull=never --name "$server" --publish 127.0.0.1::9000 --publish 127.0.0.1::9001 \
+            --env MINIO_ROOT_USER --env MINIO_ROOT_PASSWORD --mount "type=volume,source=$volume,target=/data" \
+            --security-opt no-new-privileges:true --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE \
+            --cap-add FOWNER --cap-add SETGID --cap-add SETUID "$image" server /data --console-address ':9001' >/dev/null
+          address="$(docker port "$server" 9000/tcp)"
+          [[ $address =~ ^127\.0\.0\.1:[0-9]{1,5}$ ]]
+          endpoint="http://$address"
+          curl --disable --noproxy '*' --fail --silent --show-error --max-time 2 --retry 29 --retry-all-errors \
+            --retry-delay 1 --retry-max-time 45 "$endpoint/minio/health/ready" >/dev/null
+          curl --disable --noproxy '*' --fail --silent --show-error --max-time 5 "$endpoint/minio/health/live" >/dev/null
+          console="$(docker port "$server" 9001/tcp)"
+          [[ $console =~ ^127\.0\.0\.1:[0-9]{1,5}$ ]]
+          console_status="$(curl --disable --noproxy '*' --fail --silent --show-error --max-time 5 \
+            --output /dev/null --write-out '%{http_code}' "http://$console/")"
+          test "$console_status" = 200
+
+          s3_request() {
+            local expected_status="$1" output="$2" status
+            shift 2
+            status="$(curl --disable --noproxy '*' --fail --silent --max-time 15 \
+              --aws-sigv4 'aws:amz:us-east-1:s3' --config "$probe_dir/curl.conf" \
+              --output "$output" --write-out '%{http_code}' "$@")"
+            test "$status" = "$expected_status"
+          }
+          bucket="$endpoint/concord-smoke"
+          object="$bucket/payload"
+          printf 'Concord MinIO native amd64 smoke\n' > "$probe_dir/payload"
+          s3_request 200 /dev/null --request PUT "$bucket"
+          s3_request 200 /dev/null --request PUT --data-binary "@$probe_dir/payload" "$object"
+          s3_request 200 /dev/null --head "$object"
+          s3_request 200 "$probe_dir/download" "$object"
+          cmp "$probe_dir/payload" "$probe_dir/download"
+          s3_request 204 /dev/null --request DELETE "$object"
+          s3_request 204 /dev/null --request DELETE "$bucket"
+          docker stop --time 30 "$server" >/dev/null
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$server")" = 0
+
+          printf 'native_amd64_smoke=passed console_http=%s derivative=%s tag=%s archive_sha256=%s\n' "$console_status" "$commit" "$MINIO_TAG" "$GZIP_SHA256"
+          printf 'image_config=%s binary_sha256=%s\n' "$(docker image inspect --format '{{.Id}}' "$image")" "$(sha256sum "$probe_dir/minio" | cut -d ' ' -f1)"
