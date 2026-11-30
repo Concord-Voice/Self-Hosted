@@ -148,3 +148,123 @@ explicit update to `message_id_reservation_policy.max_per_account`.
 No automatic increase or counter reset occurs. The down migration refuses on
 a populated installation; retain this migration and use a compatible binary
 instead of dropping history or undoing a security bound.
+
+## Isolated issuance pools (migration 000210)
+
+Migration 000210 installs dormant pool accounting. Until activation, the
+000208 limit and the monitoring query above remain authoritative. Installation
+does **not** itself isolate users: an operator must fund separate pools and
+admit their authors and servers. No account, server or membership endpoint can
+grant capacity. An unadmitted user uses the finite public pool after
+activation; users of that pool can still exhaust one another's capacity.
+
+### Prepare an allocation
+
+Before staging, record the old issued and ceiling totals, reservation size,
+free disk and backup state. Decide how much of the unspent ceiling to assign
+to the public pool, each protected pool and unallocated reserve. The public
+pool must have a positive cap. Never use a self-created server or ordinary
+account verification as proof of protected admission. Record which live
+authors may debit each protected pool and which server uses it. A channel
+write spends a server's protected pool only when its persisted author is bound
+to that same pool; other channel writes spend the public pool. DMs spend the
+author's protected pool, if bound, or the public pool. Recipients and
+conversation creators cannot choose a pool.
+
+Use operator-supplied budgets in an authorized PostgreSQL session. The pool
+procedure generates an opaque UUID; never use an account or server ID as a
+retained pool identifier. The following is a `psql` template; bind budget and
+principal variables from the approved inventory before running it:
+
+```sql
+SELECT sum(issued) AS legacy_issued, sum(max_issued) AS installation_ceiling,
+       sum(max_issued - issued) AS available
+FROM message_id_reservation_quota;
+
+SELECT message_id_quota_create_pool(TRUE, :public_cap::bigint) AS public_pool_id \gset
+SELECT message_id_quota_create_pool(FALSE, :protected_cap::bigint) AS protected_pool_id \gset
+SELECT message_id_quota_bind_author(:'author_id'::uuid, :'protected_pool_id'::uuid);
+SELECT message_id_quota_bind_server(:'server_id'::uuid, :'protected_pool_id'::uuid);
+
+SELECT sum(max_issued) AS staged_cap FROM message_id_quota_pool_shards;
+```
+
+Stage all intended bindings and check that `legacy_issued + staged_cap` does
+not exceed `installation_ceiling`. Include all intended channel authors and
+DM authors in the review; a missing or mismatched binding falls to public.
+Staging changes no live write until activation. Do not activate with only a
+public pool if the goal is cross-tenant isolation. Before the maintenance
+cutover, use an isolated disposable installation with small pool caps to prove
+that public-pool exhaustion rolls back the attempted reservation while a
+separately funded protected author can still send. Do not exhaust a live pool
+to run this check.
+Legacy writes can continue consuming the old ceiling while pools are staged.
+If the cutover rejects an overfunded plan, reduce an unspent staged pool with
+`SELECT message_id_quota_resize_staged_pool(:'pool_id'::uuid, :new_cap::bigint);`
+and verify the totals again. Staged configuration cannot be discarded by the
+000210 down migration; activation commits the allocation and cannot be undone.
+
+### Activate and verify
+
+In a maintenance window, stop legacy 000208 ceiling adjustments, then run
+`SELECT message_id_quota_activate();` as a standalone statement. Do not queue
+an old ceiling update after the cutover; it would no longer fund active pools.
+The
+procedure takes a bounded writer fence on `messages` then `dm_messages`,
+snapshots old usage, rejects an overfunded plan, seals the old shards and
+switches both insert triggers to pool accounting in one transaction. A lock
+timeout leaves the old accounting live; inspect transaction and migration
+state before retrying. No control-plane restart is required for the database
+trigger to select the new path. A binary rollback must use a release whose
+bundled latest migration exactly matches the clean database version, including
+000210 and any later migrations: both the normal migration runner and read-only
+verify mode reject a version mismatch. That compatible binary
+retains the same generic capacity responses. Do not run the 000210 down
+migration after
+activation; it refuses to discard funded accounting.
+
+```sql
+SELECT activated, legacy_issued, installation_ceiling, funded,
+       installation_ceiling - legacy_issued - funded AS unallocated
+FROM message_id_quota_capacity WHERE singleton;
+
+SELECT p.pool_id, p.is_public, sum(s.issued) AS issued,
+       sum(s.max_issued) AS maximum,
+       sum(s.max_issued - s.issued) AS remaining
+FROM message_id_quota_pools AS p
+JOIN message_id_quota_pool_shards AS s USING (pool_id)
+GROUP BY p.pool_id, p.is_public;
+```
+
+After activation, check the aggregate totals above and confirm normal
+authorized public and protected sends debit their expected pools. Keep only
+opaque pool IDs, budgets,
+aggregate checks and monitoring thresholds in the durable deployment record.
+Keep live author/server bindings in the database so erasure can remove them;
+do not copy those UUID mappings into a permanent external log. The 000208
+shard query above reports only legacy spend after activation; use the pool
+query for current capacity.
+Deleting or expiring a message never refunds a pool. Erasure removes live
+author/server bindings, but anonymous pool usage and funded caps remain, so
+account churn cannot replenish capacity. If legitimate usage approaches a
+pool's bound, first verify disk and backup headroom, then grant from
+unallocated capacity:
+
+```sql
+SELECT message_id_quota_grant(:'pool_id'::uuid, :additional_cap::bigint);
+```
+
+If the installation ceiling itself must rise, verify backing storage first
+and explicitly raise it before granting or creating another funded pool:
+
+```sql
+SELECT message_id_quota_raise_ceiling(:new_total_ceiling::bigint);
+```
+
+Creating a new protected pool after activation also consumes unallocated
+capacity atomically; bindings can then be added with the same procedures.
+No operation automatically borrows capacity from another pool. These
+procedures are for trusted database operators; the server exposes no route
+that calls them. The current installation may use the same PostgreSQL owner
+for migration and runtime, so this is an operational boundary rather than a
+separate database-role permission guarantee.
