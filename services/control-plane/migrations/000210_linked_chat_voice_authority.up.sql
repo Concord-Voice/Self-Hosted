@@ -44,6 +44,7 @@ DO $$
 DECLARE
     sync_rows     BIGINT;
     override_rows BIGINT;
+    orphan_chats  BIGINT;
 BEGIN
     -- One statement: the receipt holds exactly the ids the UPDATE cleared.
     WITH rec AS (
@@ -73,6 +74,15 @@ BEGIN
     SELECT * FROM del;
     GET DIAGNOSTICS override_rows = ROW_COUNT;
 
-    RAISE NOTICE '000210: cleared sync_permissions on % linked chat(s), deleted % linked chat override row(s)',
-        sync_rows, override_rows;
+    -- Chats the resolvers now refuse and hide for everyone (#467 D15): the
+    -- linked parent is missing, not a voice channel, or in another server.
+    SELECT count(*)
+      INTO orphan_chats
+      FROM channels c
+      LEFT JOIN channels p ON p.id = c.linked_voice_channel_id
+     WHERE c.linked_voice_channel_id IS NOT NULL
+       AND (p.id IS NULL OR p.type IS DISTINCT FROM 'voice' OR p.server_id <> c.server_id);
+
+    RAISE NOTICE '000210: cleared sync_permissions on % linked chat(s), deleted % linked chat override row(s), % linked chat(s) under a parent that is not a voice channel of the same server',
+        sync_rows, override_rows, orphan_chats;
 END $$;
