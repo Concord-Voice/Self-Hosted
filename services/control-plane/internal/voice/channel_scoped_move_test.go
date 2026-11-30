@@ -279,6 +279,27 @@ func TestMove_ChannelAllowWithoutServerMove(t *testing.T) {
 	})
 }
 
+// @all is a role row (roles.is_default) that every member holds through
+// member_roles, and the resolver applies its channel overrides through that
+// row. mayHoldMoveSomewhereQuery's role arm reads the same rows, so a member
+// whose only Move is an @all channel allow passes the pool check and moves on
+// that channel.
+// Kills: mayHoldMoveSomewhereQuery missing the @all role's channel overrides
+// (the pool answers 403 before the transaction).
+func TestMove_EveryoneChannelAllowPassesPoolCheck(t *testing.T) {
+	f := newDelegateFixture(t, "mvall")
+	from := f.voiceChannel(t, "mvall-from")
+	to := f.voiceChannel(t, "mvall-to")
+	var everyone string
+	require.NoError(t, f.ts.DB.QueryRow(`SELECT id FROM roles WHERE server_id = $1 AND is_default`, f.serverID).Scan(&everyone))
+	f.ts.CreateChannelOverride(t, from, "role", everyone, int64(rbac.PermMoveMembers), 0)
+	f.ts.CreateChannelOverride(t, to, "role", everyone, int64(rbac.PermMoveMembers), 0)
+
+	joinVoice(t, f.ts, from, f.target.ID)
+	code, body := f.moveChecked(t, f.delegate, f.target, from, to)
+	assert.Equal(t, http.StatusOK, code, body)
+}
+
 func TestMove_ChannelDenyBlocks(t *testing.T) {
 	t.Run("server-scope Move narrowed by a destination deny", func(t *testing.T) {
 		f := newMoveFixture(t, "mvdb_srv", true)
