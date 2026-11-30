@@ -408,3 +408,50 @@ func TestDeleteVoice_InTransactionDenialOnStaleCacheForLinkedText(t *testing.T) 
 	assert.True(t, chanGateChannelExists(t, ts.DB, voiceID))
 	assert.True(t, chanGateChannelExists(t, ts.DB, f.otherChannelID))
 }
+
+// The expiration route shares UpdateChannel's bitwise Manage Channels rule
+// (#452 fix wave): a legacy channel-override bit 62 without bit 3 is refused
+// with the generic 403 and never earns the enrollment prompt, while a real
+// channel bit-3 allow still shortens, and earns the prompt when the server
+// enforces and the actor is unenrolled.
+func TestChannelExpiration_ChannelScopeBit3IsBitwise(t *testing.T) {
+	ts := setupTS(t)
+	shorten := func(f scopeFixture, u testhelpers.TestUser) (int, string) {
+		return scopeSend(ts, http.MethodPatch, f.patchPath+"/expiration", shortenBody(""), u)
+	}
+	legacyMember := func(t *testing.T, f scopeFixture) testhelpers.TestUser {
+		t.Helper()
+		legacy := ts.CreateTestUser(t, "exp-legacy"+uuid.NewString()[:6])
+		ts.AddMemberToServer(t, f.serverID, legacy.ID, roleMember)
+		ts.CreateLegacyChannelOverride(t, f.channelID, "user", legacy.ID, int64(rbac.PermAdministrator), 0)
+		return legacy
+	}
+
+	t.Run("legacy channel bit 62 without bit 3 is refused, server not enforcing", func(t *testing.T) {
+		f := newScopeFixture(t, ts)
+		code, body := shorten(f, legacyMember(t, f))
+		scopeAssertForbidden(t, code, body, "a legacy bit 62 is not bit 3")
+		assertChanGateNothingWritten(t, ts.DB, f.chanGateFixture)
+	})
+	t.Run("legacy channel bit 62 gets the generic 403, server enforcing and actor unenrolled", func(t *testing.T) {
+		f := newScopeFixture(t, ts)
+		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
+		code, body := shorten(f, legacyMember(t, f))
+		scopeAssertForbidden(t, code, body, "no mfa_enrollment_required for a legacy bit 62")
+		assertChanGateNothingWritten(t, ts.DB, f.chanGateFixture)
+	})
+	t.Run("a channel bit-3 allow shortens", func(t *testing.T) {
+		f := newScopeFixture(t, ts)
+		code, body := shorten(f, f.allowOnly)
+		require.Equal(t, http.StatusOK, code, body)
+		assert.Equal(t, int64(3600), chanGateWindow(t, ts.DB, f.channelID))
+	})
+	t.Run("a channel bit-3 allow earns the enrollment prompt, server enforcing and actor unenrolled", func(t *testing.T) {
+		f := newScopeFixture(t, ts)
+		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
+		code, body := shorten(f, f.allowOnly)
+		require.Equal(t, http.StatusForbidden, code, body)
+		assert.JSONEq(t, chanGateBodyEnrollment, body, "enrolling lifts a real channel bit-3 allow")
+		assertChanGateNothingWritten(t, ts.DB, f.chanGateFixture)
+	})
+}
