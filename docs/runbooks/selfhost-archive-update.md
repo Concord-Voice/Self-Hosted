@@ -182,9 +182,11 @@ path for the selected pair before including it in a supported release guide.
 
 If the target starts against the database or changes persistent state,
 recover the prior release from the matching backup before serving traffic
-again. The database and covered object data return to the backup point.
-Preserve newer writes separately if any were admitted. The prior binary
-may fail against a schema migrated by the target.
+again. Restore replaces the dumped database objects and covered object data
+with the backup contents. Database objects created only after the backup can
+remain. A prior binary may fail against that schema even after restore.
+Require a reviewed, rehearsed recovery procedure for the pair's actual
+migrations. Preserve newer writes separately if any were admitted.
 
 1. Stop the target and run plain `down` using its wrapper while it is still
    at the original installation path. Confirm the selected containers are gone
@@ -217,7 +219,9 @@ may fail against a schema migrated by the target.
 ## Record the rehearsal
 
 On a disposable host, seed only disposable data and record the readback
-results before the backup, after the update and after recovery. Bind the
+results before the backup, after the update and after recovery. For a
+migration-bearing pair, also check the resulting schema and the handling of
+objects introduced by the target. Bind the
 private evidence to both attested tags, source SHAs and archive digests.
 Record separate backup verification, update, recovery, data readback and
 client results, plus the tested host and storage profile, date and attester.
