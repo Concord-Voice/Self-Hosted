@@ -62,8 +62,8 @@ RELEASE_DATE="${2:-$(date -u +%Y-%m-%d)}"
 CHANGELOG="${3:-CHANGELOG.md}"
 
 beta_version_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.[1-9][0-9]*$'
-if [[ ! "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && ! "$NEW_VERSION" =~ $beta_version_re ]]; then
-  echo "ERROR: version must be X.Y.Z or X.Y.Z-beta.N, got: $NEW_VERSION" >&2
+if (( ${#NEW_VERSION} > 32 )) || [[ ! "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && ! "$NEW_VERSION" =~ $beta_version_re ]]; then
+  echo "ERROR: version must be X.Y.Z or X.Y.Z-beta.N with at most 32 characters, got: $NEW_VERSION" >&2
   exit 2
 fi
 if [[ ! "$RELEASE_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then

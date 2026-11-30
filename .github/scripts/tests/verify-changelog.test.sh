@@ -682,7 +682,8 @@ promote_fixture "$r" 0.2.21-beta.1
 set_version "$r" 0.2.21-beta.2 && commit_all "$r"
 run_case "promotion refuses a heading for a different beta" 1 "$r"
 
-for bad_beta in 0.2.21-beta.0 0.2.21-beta.01 0.2.21-rc.1 '0.2.21-beta. 1' $'0.2.21-beta.1\nextra'; do
+for bad_beta in 0.2.21-beta.0 0.2.21-beta.01 0.2.21-rc.1 0.4.1-beta.1234567890123456789012 \
+  '0.2.21-beta. 1' $'0.2.21-beta.1\nextra'; do
   r=$(make_repo 0.2.21)
   set_version "$r" "$bad_beta" && commit_all "$r"
   run_case "noncanonical prerelease VERSION $bad_beta fails" 1 "$r"

@@ -174,6 +174,8 @@ The beta corrects archive installation on a fresh host.
 
 - Keep this note in the dated beta section.
 ')
+check 2 "overlong beta cannot consume pending notes" \
+  "$PROMOTE" 0.4.1-beta.1234567890123456789012 2026-08-26 "$beta"
 check 0 "canonical beta promotes" "$PROMOTE" 0.2.41-beta.10 2026-08-26 "$beta"
 check 0 "promotion writes the full dated beta heading" grep -Fxq \
   '## [0.2.41-beta.10] - 2026-08-26' "$beta"

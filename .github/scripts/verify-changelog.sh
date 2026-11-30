@@ -128,8 +128,8 @@ OLD_VERSION=$(read_version "$MERGE_BASE")
 OLD_VERSION="${OLD_VERSION:-0.0.0}"
 NEW_VERSION=$(read_version HEAD)
 NEW_VERSION="${NEW_VERSION:-0.0.0}"
-if [[ "$NEW_VERSION" == *-* && ! "$NEW_VERSION" =~ $beta_version_re ]]; then
-  echo "FAIL: prerelease VERSION must use canonical X.Y.Z-beta.N, got: $NEW_VERSION" >&2
+if (( ${#NEW_VERSION} > 32 )) || [[ "$NEW_VERSION" == *-* && ! "$NEW_VERSION" =~ $beta_version_re ]]; then
+  echo "FAIL: VERSION may contain at most 32 characters and a prerelease must use canonical X.Y.Z-beta.N, got: $NEW_VERSION" >&2
   exit 1
 fi
 
