@@ -1801,10 +1801,14 @@ func serverMemberExistsTx(ctx context.Context, tx *sql.Tx, serverID, userID stri
 	return exists, err
 }
 
+// voiceChannelInServerQuery reports whether channel $1 is a voice channel of
+// server $2.
+const voiceChannelInServerQuery = `SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1 AND server_id = $2 AND type = 'voice')`
+
 func isVoiceChannelInServerTx(ctx context.Context, tx *sql.Tx, channelID, serverID string) (bool, error) {
 	var exists bool
 	err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1 AND server_id = $2 AND type = 'voice')`,
+		voiceChannelInServerQuery,
 		channelID, serverID).Scan(&exists)
 	return exists, err
 }
@@ -1967,7 +1971,7 @@ func (h *Handler) preflightRevokeChannelScope(c *gin.Context, serverID, actorID,
 	reqCtx := c.Request.Context()
 	var isVoice bool
 	if err := h.db.QueryRowContext(reqCtx,
-		`SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1 AND server_id = $2 AND type = 'voice')`,
+		voiceChannelInServerQuery,
 		channelID, serverID).Scan(&isVoice); err != nil {
 		return true
 	}
@@ -1995,12 +1999,20 @@ func (h *Handler) preflightRevokeChannelScope(c *gin.Context, serverID, actorID,
 // server-scope Move step, it keeps an actor who cannot move anyone into the
 // destination out of the visibility lock and every voice-state read. It reads
 // the actor's cached permissions on the destination and requires VIEW and
-// JOIN, plus Move Members unless this is a self-move. A channel of another
-// server gets the same 403. A lookup error falls through to
-// authorizeMoveDestinationTx, which stays the decision: this check can only
-// save work, never grant it.
+// JOIN, plus Move Members unless this is a self-move. A destination that is
+// not a voice channel of this server (a text channel, a missing channel or a
+// channel of another server) gets the same 403 the transaction gives. A
+// failed type read moves on to the permission read, and a failed permission
+// read falls through to authorizeMoveDestinationTx, which stays the
+// decision: this check can only save work, never grant it.
 func (h *Handler) preflightMoveDestination(c *gin.Context, mod *voiceModContext, actorID, destID string) bool {
-	perms, err := h.resolver.GetEffectivePermissions(c.Request.Context(), mod.serverID, actorID, destID)
+	reqCtx := c.Request.Context()
+	var isVoice bool
+	if err := h.db.QueryRowContext(reqCtx, voiceChannelInServerQuery, destID, mod.serverID).Scan(&isVoice); err == nil && !isVoice {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return false
+	}
+	perms, err := h.resolver.GetEffectivePermissions(reqCtx, mod.serverID, actorID, destID)
 	if err != nil {
 		if errors.Is(err, rbac.ErrChannelNotInServer) {
 			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})

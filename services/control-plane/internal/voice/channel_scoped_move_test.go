@@ -917,3 +917,24 @@ func TestMove_CrossServerMoveRoleFailsPoolCheck(t *testing.T) {
 	assert.JSONEq(t, insufficientBody, body)
 	assert.Zero(t, counter.n.Load(), "the foreign role must not pass the pool check")
 }
+
+// A destination that is not a voice channel of this server is refused by the
+// pool preflight with the existing 403 body, before any transaction begins.
+// The actor holds Move on a voice channel, so the Move preamble passes, and
+// VIEW, JOIN and Move on the text channel itself, so only the type check can
+// refuse before BeginTx.
+func TestServerMove_TextChannelDestinationRefusedBeforeBeginTx(t *testing.T) {
+	f := newDelegateFixture(t, "mvtxt")
+	f.allowMove(t, f.voiceChannel(t, "mvtxt-voice"))
+	text := f.ts.CreateTestChannel(t, f.serverID, "mvtxt-text")
+	f.ts.CreateChannelOverride(t, text, "user", f.delegate.ID,
+		int64(rbac.PermViewVoiceChannels|rbac.PermJoinVoice|rbac.PermMoveMembers), 0)
+	router, counter, _ := countingHandler(t, f.ts)
+
+	code, body := doModeration(t, router, f.delegate.ID, f.serverID, f.target.ID,
+		moderationCall{"move", http.MethodPost, "/move", map[string]string{"target_channel_id": text}})
+	assert.Equal(t, http.StatusForbidden, code, body)
+	assert.Equal(t, insufficientBody, body)
+	assert.Zero(t, counter.n.Load(), "the preflight refuses before BeginTx")
+	assert.False(t, moveTempOverrideExists(t, f.ts, text, f.target.ID), "a refused move must not write a grant")
+}
