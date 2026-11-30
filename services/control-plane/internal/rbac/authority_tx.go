@@ -780,9 +780,11 @@ func (h *Handler) FencePostStateLossAsSystemTx(
 }
 
 // fencePostStateLossTx is the body of FencePostStateLossTx and
-// FencePostStateLossAsSystemTx. It captures the channels' durable key
-// candidates before write runs, runs write (the caller's authority DML), then
-// revokes the keys of every candidate who lost VIEW through
+// FencePostStateLossAsSystemTx. It first locks the linked chat of every voice
+// channel given and adds it to the fenced set, since a chat's audience is its
+// voice channel's (#467, D6). It captures the set's durable key candidates
+// before write runs, runs write (the caller's authority DML), then revokes the
+// keys of every candidate who lost VIEW through
 // revokeDeniedChannelKeyCandidatesTx, attributed to actor, all in tx (I3).
 func (h *Handler) fencePostStateLossTx(
 	ctx context.Context,
@@ -792,14 +794,18 @@ func (h *Handler) fencePostStateLossTx(
 	channelIDs []string,
 	write func() error,
 ) ([]keyrotation.Rotation, map[string][]string, error) {
-	candidates, err := CaptureChannelKeyCandidatesTx(ctx, tx, channelIDs, maxChannelAuthorityChannels)
+	fenceChannelIDs, err := LockLinkedChatsTx(ctx, tx, serverID, channelIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	candidates, err := CaptureChannelKeyCandidatesTx(ctx, tx, fenceChannelIDs, maxChannelAuthorityChannels)
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := write(); err != nil {
 		return nil, nil, err
 	}
-	return h.revokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actor, channelIDs, candidates)
+	return h.revokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actor, fenceChannelIDs, candidates)
 }
 
 // FenceKnownLossTx is the tx-local coordinator for a caller that already
@@ -1000,6 +1006,13 @@ func canonicalRevocationScope(serverID string, actor revocationActor) (string, s
 // key revocation (the successor epoch) and purges the wrapped and pending key
 // material of every candidate who lost VIEW, attributed to actor (I3). It
 // returns the rotations and, per channel, the users it purged.
+//
+// A rotation can delete a channel whose initial key distribution can no
+// longer finish, and its linked chat with it. A channel an earlier rotation
+// in this call deleted is skipped: it has no key left to revoke (#467, D13).
+// channelIDs is walked in the order given, never re-sorted, so a caller that
+// passes LockLinkedChatsTx's union has each voice channel rotated before its
+// chat.
 func (h *Handler) revokeDeniedChannelKeyCandidatesTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1018,7 +1031,11 @@ func (h *Handler) revokeDeniedChannelKeyCandidatesTx(
 	}
 	rotations := make([]keyrotation.Rotation, 0, len(canonicalChannelIDs))
 	deniedByChannel := make(map[string][]string)
+	deleted := make(map[string]struct{})
 	for _, channelID := range canonicalChannelIDs {
+		if _, gone := deleted[channelID]; gone {
+			continue
+		}
 		candidateUserIDs := canonicalCandidates[channelID]
 		visibleUserIDs, err := h.resolver.FilterVisibleUserIDsForChannelTx(
 			ctx, tx, serverID, channelID, candidateUserIDs,
@@ -1039,6 +1056,9 @@ func (h *Handler) revokeDeniedChannelKeyCandidatesTx(
 		}
 		if rotation != nil {
 			rotations = append(rotations, *rotation)
+			for _, deletedID := range rotation.DeletedChannelIDs {
+				deleted[deletedID] = struct{}{}
+			}
 		}
 		recordDeniedChannelKeyCandidates(deniedByChannel, channelID, deniedUserIDs)
 	}

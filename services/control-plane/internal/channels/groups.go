@@ -640,14 +640,21 @@ func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx,
 	if err != nil {
 		return nil, nil, nil, strips, err
 	}
-	candidates, err := rbac.CaptureChannelKeyCandidatesTx(ctx, tx, actualIDs, maxChannelWrappedKeys)
+	// A synced voice child's chat loses the members its voice channel loses,
+	// so the fence covers the chats too (#467, D6). Only the fence takes the
+	// union; the children stay the set the delete detaches.
+	fenceIDs, err := rbac.LockLinkedChatsTx(ctx, tx, serverID, actualIDs)
+	if err != nil {
+		return actualIDs, nil, nil, strips, err
+	}
+	candidates, err := rbac.CaptureChannelKeyCandidatesTx(ctx, tx, fenceIDs, maxChannelWrappedKeys)
 	if err != nil {
 		return actualIDs, nil, nil, strips, err
 	}
 	if strips, err = deleteChannelGroupChildrenTx(ctx, tx, serverID, groupID, actualIDs); err != nil {
 		return actualIDs, nil, nil, strips, err
 	}
-	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, userID, actualIDs, candidates)
+	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, userID, fenceIDs, candidates)
 	if err != nil {
 		return actualIDs, nil, nil, strips, err
 	}
@@ -1140,14 +1147,20 @@ func (h *Handler) reorderChannelAuthorityTx(ctx context.Context, tx *sql.Tx, req
 	if protected {
 		return affected, nil, nil, rbac.ErrTemporaryChannelOverrideManaged
 	}
-	candidates, err := rbac.CaptureChannelKeyCandidatesTx(ctx, tx, affected, maxChannelWrappedKeys)
+	// The fence covers the chats of the affected voice channels (#467, D6);
+	// the affected set itself is unchanged.
+	fenceIDs, err := rbac.LockLinkedChatsTx(ctx, tx, request.serverID, affected)
+	if err != nil {
+		return affected, nil, nil, err
+	}
+	candidates, err := rbac.CaptureChannelKeyCandidatesTx(ctx, tx, fenceIDs, maxChannelWrappedKeys)
 	if err != nil {
 		return affected, nil, nil, err
 	}
 	if err := applyReorderedChannelChangesTx(ctx, tx, request.serverID, request.reorder, locked, strips); err != nil {
 		return affected, nil, nil, err
 	}
-	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, request.serverID, request.userID, affected, candidates)
+	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, request.serverID, request.userID, fenceIDs, candidates)
 	if err != nil {
 		return affected, nil, nil, err
 	}

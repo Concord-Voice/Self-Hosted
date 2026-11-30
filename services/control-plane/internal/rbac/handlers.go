@@ -282,6 +282,7 @@ func (h *Handler) completeAmbiguousCategoryOverrideCommit(ctx context.Context, s
 		h.recheckVoiceChannel(serverID, id)
 		h.revalidateChannelSubscribers(serverID, id)
 	}
+	h.revalidateLinkedChatSubscribers(safeCtx, serverID, channelIDs)
 }
 
 // CompleteChannelAuthorityMutation runs the shared post-commit ordering for a
@@ -4087,5 +4088,41 @@ func (h *Handler) invalidateSyncedChannelCaches(ctx context.Context, serverID st
 		}
 		h.recheckVoiceChannel(serverID, channelID)
 		h.revalidateChannelSubscribers(serverID, channelID)
+	}
+	h.revalidateLinkedChatSubscribers(ctx, serverID, channelIDs)
+}
+
+// revalidateLinkedChatSubscribers revalidates the WebSocket subscribers of the
+// linked chats of channelIDs. A chat shares its voice channel's cache entry
+// (D3), but its subscriptions are keyed by the chat's own ID, so a completion
+// that names only the voice channel would leave them alone (#467, §6.11). A
+// chat already in channelIDs was revalidated by the caller and is skipped. A
+// failed lookup is logged and never fails the completion: the chat's keys
+// were already fenced in the transaction.
+func (h *Handler) revalidateLinkedChatSubscribers(ctx context.Context, serverID string, channelIDs []string) {
+	if h.hub == nil || h.db == nil {
+		return
+	}
+	listed := make(map[string]struct{}, len(channelIDs))
+	lookupIDs := make([]string, 0, len(channelIDs))
+	for _, channelID := range channelIDs {
+		canonicalID, err := requestid.Canonical(channelID)
+		if err != nil {
+			continue
+		}
+		if _, duplicate := listed[canonicalID]; !duplicate {
+			listed[canonicalID] = struct{}{}
+			lookupIDs = append(lookupIDs, canonicalID)
+		}
+	}
+	chatIDs, err := LinkedChatIDs(ctx, h.db, serverID, lookupIDs)
+	if err != nil {
+		h.log.Error("list linked chats for subscriber revalidation", "error", err, "failure_class", "linked_chat_lookup", "server_id", serverID)
+		return
+	}
+	for _, chatID := range chatIDs {
+		if _, revalidated := listed[chatID]; !revalidated {
+			h.revalidateChannelSubscribers(serverID, chatID)
+		}
 	}
 }

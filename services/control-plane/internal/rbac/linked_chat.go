@@ -2,11 +2,14 @@ package rbac
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"sync"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/gin-gonic/gin"
 	"github.com/lib/pq"
 )
@@ -178,4 +181,131 @@ func (h *Handler) refuseLinkedChatOnPool(c *gin.Context, linked bool) bool {
 	}
 	respondLinkedVoiceChat(c)
 	return true
+}
+
+// lockLinkedChatsQuery locks the linked chat of every given channel. Every row
+// it locks is a chat, so the order is plain id order here; it is written out
+// so one rule covers every statement that locks more than one channel row
+// (#467, D16).
+const lockLinkedChatsQuery = `
+	SELECT id FROM channels
+	WHERE server_id = $1 AND linked_voice_channel_id = ANY($2::uuid[])
+	ORDER BY (linked_voice_channel_id IS NOT NULL), id
+	FOR UPDATE`
+
+// linkedChatIDsQuery is lockLinkedChatsQuery without the lock, for the pool.
+const linkedChatIDsQuery = `
+	SELECT id FROM channels
+	WHERE server_id = $1 AND linked_voice_channel_id = ANY($2::uuid[])
+	ORDER BY id`
+
+// LockLinkedChatsTx locks the linked chat of every voice channel in
+// channelIDs and returns the deduplicated union of channelIDs and those chats,
+// in canonical form (#467, D6). A fenced writer passes the union to its key
+// capture and revocation, so a member who loses a voice channel loses its
+// chat's key too (L5, I3).
+//
+// The union is in the D16 order: the channels that are not those chats first,
+// then the chats, each group sorted by id. The revocation walks it in that
+// order, so a voice channel is always rotated before its chat. When that
+// rotation deletes the voice channel and its chat, the chat is then skipped
+// (D13), whichever id sorts first. A chat in channelIDs whose voice channel
+// is not there sorts with the first group; no rotation in the call can delete
+// it.
+//
+// The caller already holds every row in channelIDs. Each chat this locks
+// belongs to a voice channel the transaction holds, which is the one channel
+// row lock D16 allows after a multi-row lock (§6.12, rule b).
+//
+// A malformed server or channel ID is refused before any statement runs, so
+// it cannot abort the caller's transaction.
+func LockLinkedChatsTx(ctx context.Context, tx *sql.Tx, serverID string, channelIDs []string) ([]string, error) {
+	canonicalServerID, err := requestid.Canonical(serverID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid server ID: %w", err)
+	}
+	canonicalIDs, err := canonicalSortedChannelIDs(channelIDs)
+	if err != nil || len(canonicalIDs) == 0 {
+		return canonicalIDs, err
+	}
+	chatIDs, err := queryLinkedChatIDs(ctx, tx, lockLinkedChatsQuery, canonicalServerID, canonicalIDs)
+	if err != nil {
+		return nil, fmt.Errorf("lock linked chats: %w", err)
+	}
+	return linkedChatFenceOrder(canonicalIDs, chatIDs), nil
+}
+
+// linkedChatFenceOrder returns channelIDs less chatIDs, then chatIDs. Both
+// arrive canonical, distinct and sorted by id.
+func linkedChatFenceOrder(channelIDs, chatIDs []string) []string {
+	chats := make(map[string]struct{}, len(chatIDs))
+	for _, chatID := range chatIDs {
+		chats[chatID] = struct{}{}
+	}
+	union := make([]string, 0, len(channelIDs)+len(chatIDs))
+	for _, channelID := range channelIDs {
+		if _, chat := chats[channelID]; !chat {
+			union = append(union, channelID)
+		}
+	}
+	return append(union, chatIDs...)
+}
+
+// LinkedChatIDs returns the linked chats of the given channels, sorted by id,
+// without locking them. It is for post-commit effects on the pool.
+func LinkedChatIDs(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, serverID string, channelIDs []string) ([]string, error) {
+	if len(channelIDs) == 0 {
+		return []string{}, nil
+	}
+	chatIDs, err := queryLinkedChatIDs(ctx, q, linkedChatIDsQuery, serverID, channelIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list linked chats: %w", err)
+	}
+	return chatIDs, nil
+}
+
+// queryLinkedChatIDs runs one of the two linked-chat statements on a *sql.Tx
+// or a *sql.DB.
+func queryLinkedChatIDs(ctx context.Context, q channelViewerQueryer, query, serverID string, channelIDs []string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, query, serverID, pq.Array(channelIDs))
+	if err != nil {
+		return nil, err
+	}
+	chatIDs := make([]string, 0, len(channelIDs))
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		chatIDs = append(chatIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errors.Join(err, rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return chatIDs, nil
+}
+
+// canonicalSortedChannelIDs returns the distinct canonical spellings of
+// channelIDs, sorted.
+func canonicalSortedChannelIDs(channelIDs []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(channelIDs))
+	out := make([]string, 0, len(channelIDs))
+	for _, channelID := range channelIDs {
+		canonicalID, err := requestid.Canonical(channelID)
+		if err != nil {
+			return nil, fmt.Errorf("invalid channel ID: %w", err)
+		}
+		if _, duplicate := seen[canonicalID]; duplicate {
+			continue
+		}
+		seen[canonicalID] = struct{}{}
+		out = append(out, canonicalID)
+	}
+	sort.Strings(out)
+	return out, nil
 }
