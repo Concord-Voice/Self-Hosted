@@ -44,6 +44,10 @@ approval and an out-of-band alert destination configured by host root.
 - **Authentication:** Added a dormant, pure credential-authority v2 reference codec and independently reproducible test vectors. It parses only canonical passive records and is not imported by request handling, persistence, or account migration ([#405](https://github.com/Concord-Voice/Self-Hosted/pull/405)).
 - **Encryption:** Added passive stored-format metadata (`e2ee_format`) to channel and DM history, pinned-message, reply-preview and edit responses, and to attachment reads. Attachment summaries in history and WebSocket message payloads also carry candidate uploader, key-epoch and scope fields, and attachment downloads return them as `X-File-E2EE-Format`, `X-File-Uploader-ID`, `X-File-Scope` and `X-File-Scope-ID` headers; none of these values is authenticated. The reserved create-request fingerprint remains internal and is never returned in message history.
 
+### Changed
+
+- **Legal:** The server is now licensed under the Concord Voice Source License 1.1, effective November 30, 2026. The add-on permission ships beside `LICENSE`, and outside contributors accept the Contributor License Agreement once.
+
 ### Security
 
 - **Channels:** Channel and category permission overrides now accept only permissions that apply to a channel. Text and voice channels each have their own set, and a write that names any other bit answers 400 with `invalid_override_bits: true` and the refused bits in `invalid_bits`. Migration 000209 strips refused bits from existing overrides, also removes existing Manage Channels (bit 3) allows, which ends per-channel message-expiration grants, keeps a receipt of each change, and adds CHECK constraints. Administrator (bit 62) overrides are removed by a cleanup at boot and on the next write to the channel, and each removal is audited. To roll back, run the 000209 down from this release before starting an older image.

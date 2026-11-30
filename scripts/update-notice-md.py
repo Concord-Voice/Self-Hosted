@@ -71,7 +71,7 @@ tooling did not report:
     or which is a non-SPDX custom file (`Custom: <url>`). Writing either string
     verbatim into a legal artifact asserts exactly as much as inventing one.
   * A licence not in COMPATIBLE_LICENCES. The share table's third column asserts
-    compatibility with CVSL 1.0 + AGPL-3.0, so writing a row for an unlisted
+    compatibility with CVSL 1.1 + AGPL-3.0, so writing a row for an unlisted
     licence would make a COMPATIBILITY determination — strictly larger than the
     licence name above. Certifying is not the script's call.
   * Any package name, licence, or repository URL containing `|` or a newline,
@@ -173,14 +173,14 @@ TOTAL_PATTERNS = [
     r"not part of the (\d+)-component count",
 ]
 
-# The licences this project has determined are compatible with CVSL 1.0 +
+# The licences this project has determined are compatible with CVSL 1.1 +
 # AGPL-3.0. MUST stay byte-identical to LICENSE_ALLOWLIST in
 # .github/workflows/license-check.yml — scripts/test-update-notice-md.sh asserts
 # the parity, because two drifting copies of a compliance allowlist is the
 # failure mode, not a hypothetical.
 #
 # This exists because the share table's third column is headed "Compatible with
-# CVSL 1.0 + AGPL-3.0". Emitting a bare "✓" for whatever licence happens to be
+# CVSL 1.1 + AGPL-3.0". Emitting a bare "✓" for whatever licence happens to be
 # present would have this script assert a COMPATIBILITY DETERMINATION — strictly
 # more than the licence *name* it already refuses to invent. A licence outside
 # this set escalates rather than being certified.
@@ -199,7 +199,7 @@ ROW_FORBIDDEN = ("|", "\n", "\r")
 
 # The licence-distribution table's header, used to locate it. It sits inside the
 # Summary prose rather than under its own `##` heading.
-SHARE_HEADER = "| License family | Share | Compatible with CVSL 1.0 + AGPL-3.0 |"
+SHARE_HEADER = "| License family | Share | Compatible with CVSL 1.1 + AGPL-3.0 |"
 # Rows below the computed ones, describing dependencies that are NOT part of the
 # component count (build-time / build-data). Preserved verbatim.
 SHARE_TRAILING_PREFIXES = ("| MPL-2.0 (build-time only) |",
@@ -566,7 +566,7 @@ def replace_share_table(text: str, counts: dict[str, int], total: int) -> str:
     if uncertified:
         raise Escalate(
             "licences present in the component tables that this project has NOT "
-            "determined to be compatible with CVSL 1.0 + AGPL-3.0:\n  "
+            "determined to be compatible with CVSL 1.1 + AGPL-3.0:\n  "
             + "\n  ".join(uncertified) + "\n\n"
             "The share table's third column asserts compatibility. Writing a '✓' "
             "for these would have this script make a compatibility determination "
