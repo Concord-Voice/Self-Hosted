@@ -50,6 +50,8 @@ approval and an out-of-band alert destination configured by host root.
 
 ### Security
 
+- **Voice:** Pin coturn to 4.19.2 for upstream TURN security fixes ([coturn 4.19.1](https://github.com/coturn/coturn/releases/tag/4.19.1), [coturn 4.19.2](https://github.com/coturn/coturn/releases/tag/4.19.2)).
+
 - **Channels:** Channel and category permission overrides now accept only permissions that apply to a channel. Text and voice channels each have their own set, and a write that names any other bit answers 400 with `invalid_override_bits: true` and the refused bits in `invalid_bits`. Migration 000209 strips refused bits from existing overrides, also removes existing Manage Channels (bit 3) allows, which ends per-channel message-expiration grants, keeps a receipt of each change, and adds CHECK constraints. Administrator (bit 62) overrides are removed by a cleanup at boot and on the next write to the channel, and each removal is audited. To roll back, run the 000209 down from this release before starting an older image.
 - **Channels:** **BREAKING** A channel's type can no longer be changed. `PATCH /channels/:id` with a `type` other than the channel's current one, text to bulletin included, answers 400 `Channel type cannot be changed` and changes nothing; delete the channel and create it again instead. No current Desktop, Mobile or admin client sends a type change.
 - **Messages:** Editing a channel message now requires `PermManageOwnMessages` itself inside the edit transaction; only delete still accepts `PermManageAllMessages` for your own message. Channel and DM edits refuse server-authored rows, such as expiration-policy events, even when they record the editing user as author ([#450](https://github.com/Concord-Voice/Self-Hosted/pull/450)).
