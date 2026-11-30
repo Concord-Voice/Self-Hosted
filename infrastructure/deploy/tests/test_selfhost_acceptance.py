@@ -3239,9 +3239,9 @@ class _PublicBundleAcceptanceFixture:
     def setUp(self):
         AcceptanceRunnerTests.setUp(self, public_only=self.attested)
 
-    def make_bundle(self):
+    def make_bundle(self, version="1.2.3"):
         attested = self.attested
-        destination = self.root / "concord-selfhost-1.2.3"
+        destination = self.root / f"concord-selfhost-{version}"
         self.workspace.rename(destination)
         self.workspace = destination
         if not attested:
@@ -3252,11 +3252,11 @@ class _PublicBundleAcceptanceFixture:
         (self.workspace / helper).write_bytes((ROOT / helper).read_bytes())
         files = {str(path.relative_to(self.workspace)): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in sorted(self.workspace.rglob("*")) if path.is_file()}
-        manifest = {"version": "1.2.3", "root": self.workspace.name, "profile": "services", "files": files}
+        manifest = {"version": version, "root": self.workspace.name, "profile": "services", "files": files}
         if attested:
-            manifest.update(schema="selfhost-bundle/v2", tag="v1.2.3", source_sha="b" * 40)
+            manifest.update(schema="selfhost-bundle/v2", tag=f"v{version}", source_sha="b" * 40)
         else:
-            manifest.update(schema="selfhost-bundle/v1", tag="selfhost-v1.2.3",
+            manifest.update(schema="selfhost-bundle/v1", tag=f"selfhost-v{version}",
                             alpha_sha="a" * 40, public_sha="b" * 40)
         inside = self.workspace / "selfhost-manifest.json"
         inside.write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
@@ -3280,7 +3280,7 @@ class _PublicBundleAcceptanceFixture:
                 path.chmod(0o755 if str(path.relative_to(self.workspace)) in executable_paths else 0o644)
         self.manifest_path = self.root / "selfhost-manifest.json"
         self.manifest_path.write_bytes(inside.read_bytes())
-        self.archive = self.root / "concord-selfhost-1.2.3.tar.gz"
+        self.archive = self.root / f"{self.workspace.name}.tar.gz"
         with tarfile.open(self.archive, "w:gz") as archive:
             if attested:
                 for relative in sorted(set(files) | {"selfhost-manifest.json"}):
@@ -3293,7 +3293,7 @@ class _PublicBundleAcceptanceFixture:
         }
         if attested:
             self.sums = self.root / "SHA256SUMS"
-            self.sbom = self.root / "concord-selfhost-v1.2.3.cdx.json"
+            self.sbom = self.root / f"concord-selfhost-v{version}.cdx.json"
             manifest_sha = hashlib.sha256(self.manifest_path.read_bytes()).hexdigest()
             self.sums.write_bytes((f"{self.identity['bundle_sha256']}  {self.archive.name}\n"
                                    f"{manifest_sha}  {self.manifest_path.name}\n").encode("ascii"))
@@ -3714,6 +3714,12 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
         self.assertEqual(record["checks"], [{"stage": "host", "assertion": "host_floors",
                                             "status": "BLOCKED", "code": "HOST_PREREQUISITES_FAILED"}])
         self.assertEqual(self.executor.calls, [])
+
+    def test_beta_bundle_preserves_full_identity_in_success_receipt(self):
+        self.make_bundle(version="0.4.1-beta.1")
+        self.assertEqual(self.invoke_bundle(), 0)
+        record = acceptance.validate_attested_success(self.record())
+        self.assertEqual((record["version"], record["tag"]), ("0.4.1-beta.1", "v0.4.1-beta.1"))
 
     def test_attested_success_requires_complete_lifecycle_evidence(self):
         self.make_bundle()

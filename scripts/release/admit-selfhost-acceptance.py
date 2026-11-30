@@ -23,6 +23,7 @@ ACCEPTANCE_WORKFLOW = ".github/workflows/selfhost-release-acceptance.yml"
 GUEST_ASSETS = Path("/home/qa/release-assets")
 SIZE_LIMIT = 256 * 1024 * 1024
 ROOT = Path(__file__).resolve().parents[2]
+RELEASE_TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-beta\.[1-9][0-9]*)?")
 
 
 def require(condition, message):
@@ -64,7 +65,7 @@ def build_identity(run_id, run, workflow):
         and run.get("head_repository", {}).get("full_name") == REPO
         and run.get("event") == "push" and run.get("status") == "completed"
         and run.get("conclusion") == "success" and sha(source, 40)
-        and isinstance(tag, str) and re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag),
+        and isinstance(tag, str) and len(tag) <= 33 and RELEASE_TAG.fullmatch(tag),
         "official release run identity refused",
     )
     return tag, source, attempt
