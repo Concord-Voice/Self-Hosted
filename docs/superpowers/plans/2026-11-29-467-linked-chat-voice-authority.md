@@ -177,7 +177,7 @@ The inputs most likely to hurt a real user. Each line names the test that pins i
   - `func LockLinkedChatsTx(ctx context.Context, tx *sql.Tx, serverID string, channelIDs []string) ([]string, error)`
   - `func LinkedChatIDs(ctx context.Context, q interface{ QueryContext(context.Context, string, ...any) (*sql.Rows, error) }, serverID string, channelIDs []string) ([]string, error)` (pool, post-commit)
 - **Work:**
-  - [ ] `LockLinkedChatsTx` with the statement in spec §6.7, in the D16 order. It returns the sorted, deduplicated union.
+  - [ ] `LockLinkedChatsTx` with the statement in spec §6.7, in the D16 order. It returns the deduplicated union in D16 order: the given non-chat IDs first, then the chats, each by id. Callers walk it in that order, so a voice channel is always rotated before its chat and the D13 skip holds whichever id sorts first.
   - [ ] `fencePostStateLossTx`: call it first and use the union for `CaptureChannelKeyCandidatesTx` and `revokeDeniedChannelKeyCandidatesTx`.
   - [ ] `revokeDeniedChannelKeyCandidatesTx`: skip any channel already in an earlier rotation's `DeletedChannelIDs` in the same call (D13).
   - [ ] `invalidateSyncedChannelCaches`: after its loop, call `LinkedChatIDs` on `h.db` and `revalidateChannelSubscribers` for each chat. Log a lookup error with a fixed message; it must not fail the completion.
