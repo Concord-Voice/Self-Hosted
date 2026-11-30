@@ -1,0 +1,149 @@
+package rbac
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/lib/pq"
+)
+
+// A voice channel's linked chat is a 'text' row with linked_voice_channel_id
+// set. It has no authority of its own (#467): every resolver derives its
+// permissions from its voice channel through LinkedChatPermissions.
+
+// LinkedChatPermissions maps a voice channel's effective permissions onto its
+// linked chat. It drops the voice-only bits and the voice channel's own bit 10,
+// and grants bit 10 (View Text Channels) exactly when the voice channel grants
+// bit 9 (View Voice Channels). Has keeps the Administrator short-circuit, and
+// bit 62 is kept.
+//
+// The caller passes the voice channel's MASKED value, so this runs after
+// MFAMask.Apply, once, at each exit. It never adds a bit other than bit 10.
+func LinkedChatPermissions(parent Permission) Permission {
+	chat := parent &^ (VoiceOnlyChannelPermissions | PermViewTextChannels)
+	if parent.Has(PermViewVoiceChannels) {
+		chat |= PermViewTextChannels
+	}
+	return chat
+}
+
+// channelAuthority names the channel whose overrides and cache entry decide a
+// requested channel: the voice channel for a linked chat, else the channel
+// itself.
+type channelAuthority struct {
+	authorityID string
+	linked      bool
+}
+
+// channelAuthorityQuery is the remap statement. The inner select returns one
+// row per requested ID; the outer one folds them into a single row, so the
+// statement runs on a rowQuerier.
+const channelAuthorityQuery = `
+	SELECT COALESCE(array_agg(a.id), '{}'::text[]),
+	       COALESCE(array_agg(a.found), '{}'::bool[]),
+	       COALESCE(array_agg(a.parent_id), '{}'::text[]),
+	       COALESCE(array_agg(a.parent_ok), '{}'::bool[])
+	FROM (
+		SELECT want.id::text AS id, c.id IS NOT NULL AS found,
+		       COALESCE(c.linked_voice_channel_id::text, '') AS parent_id, p.id IS NOT NULL AS parent_ok
+		FROM unnest($2::uuid[]) AS want(id)
+		LEFT JOIN channels c ON c.id = want.id AND c.server_id = $1
+		LEFT JOIN channels p ON p.id = c.linked_voice_channel_id AND p.server_id = $1 AND p.type = 'voice'
+	) AS a`
+
+// resolveChannelAuthority is the channel half of every channel-scoped resolve.
+// It returns each requested channel's authority, keyed by canonical channel ID.
+//
+// Base permissions come from serverID and overrides from the channel, and
+// nothing else ties the two together: without this, an owner or administrator
+// of one server would be handed their full base set for any channel ID a
+// caller passed alongside it. Every production caller derives the server from
+// the channel row today; this keeps a future caller that takes them from
+// separate request fields from turning that into a cross-server grant (#2869).
+//
+// It returns ErrChannelNotInServer when any channel is missing from serverID,
+// or is linked to a channel that is not a voice channel of serverID (#467,
+// D15). Run it before any owner or administrator short-circuit.
+func resolveChannelAuthority(ctx context.Context, q rowQuerier, serverID string, channelIDs []string) (map[string]channelAuthority, error) {
+	var ids, parentIDs pq.StringArray
+	var found, parentOK pq.BoolArray
+	if err := q.QueryRowContext(ctx, channelAuthorityQuery, serverID, pq.Array(channelIDs)).
+		Scan(&ids, &found, &parentIDs, &parentOK); err != nil {
+		return nil, fmt.Errorf("failed to resolve channel authority: %w", err)
+	}
+	if len(found) != len(ids) || len(parentIDs) != len(ids) || len(parentOK) != len(ids) {
+		return nil, errors.New("failed to resolve channel authority: column lengths differ")
+	}
+	authorities := make(map[string]channelAuthority, len(ids))
+	for i, id := range ids {
+		switch {
+		case !found[i]:
+			return nil, ErrChannelNotInServer
+		case parentIDs[i] == "":
+			authorities[id] = channelAuthority{authorityID: id}
+		case !parentOK[i]:
+			return nil, ErrChannelNotInServer
+		default:
+			authorities[id] = channelAuthority{authorityID: parentIDs[i], linked: true}
+		}
+	}
+	return authorities, nil
+}
+
+// channelLinkMemoMax bounds the memo. A full memo is replaced by an empty one.
+const channelLinkMemoMax = 65536
+
+// channelLink is what the memo keeps for one channel. parentID is "" for a
+// channel that is not a linked chat.
+type channelLink struct {
+	serverID string
+	parentID string
+}
+
+// channelLinkMemo maps a channel ID to its server and voice channel, so a
+// cached permission check learns whether a channel is a linked chat without a
+// SQL read (#467, D4). It is safe because channels.server_id and
+// channels.linked_voice_channel_id are written only by INSERT, and channel IDs
+// are never reused. It holds only rows resolveChannelAuthority accepted.
+//
+// A nil memo stores nothing and finds nothing.
+type channelLinkMemo struct {
+	mu      sync.Mutex
+	entries map[string]channelLink
+	limit   int
+}
+
+func newChannelLinkMemo(limit int) *channelLinkMemo {
+	return &channelLinkMemo{entries: make(map[string]channelLink), limit: limit}
+}
+
+// get returns the channel's voice channel ("" when it is not a linked chat).
+// An entry stored for another server is a miss.
+func (m *channelLinkMemo) get(channelID, serverID string) (parentID string, ok bool) {
+	if m == nil {
+		return "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	link, found := m.entries[channelID]
+	if !found || link.serverID != serverID {
+		return "", false
+	}
+	return link.parentID, true
+}
+
+// put stores one accepted channel. At capacity it first replaces the map with
+// an empty one; there is no LRU.
+func (m *channelLinkMemo) put(channelID, serverID, parentID string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.entries[channelID]; !exists && len(m.entries) >= m.limit {
+		m.entries = make(map[string]channelLink)
+	}
+	m.entries[channelID] = channelLink{serverID: serverID, parentID: parentID}
+}
