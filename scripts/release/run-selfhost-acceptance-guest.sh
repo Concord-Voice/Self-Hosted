@@ -116,7 +116,7 @@ ssh-keygen -q -t ed25519 -N '' -f "$scratch/guest-host-key"
         {
           users: [{name:"qa", shell:"/bin/bash", lock_passwd:true,
                    sudo:"ALL=(ALL) NOPASSWD:ALL", ssh_authorized_keys:[($client|rtrimstr("\n"))]}],
-          disable_root:true, ssh_pwauth:false, ssh_deletekeys:true, ssh_genkeytypes:[],
+          disable_root:true, ssh_pwauth:false, ssh_deletekeys:true,
           ssh_keys:{ed25519_private:$host, ed25519_public:$public}, ssh_quiet_keygen:true
         }'
 } > "$scratch/user-data"
