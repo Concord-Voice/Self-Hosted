@@ -1411,11 +1411,12 @@ func (h *Handler) UserDeafen(c *gin.Context) {
 // hierarchy exception), disconnect RESPECTS hierarchy: a moderator cannot
 // disconnect a member with an equal-or-higher role position. It requires Move
 // Members at channel scope, with no server-scope step (#452 D-M6): the pool
-// checks membership and hierarchy, then mayHoldMoveSomewhere refuses an actor
-// who can hold Move Members on no channel of this server before any
-// transaction or voice-state read. Inside the transaction, membership and
-// hierarchy are repeated and filterChannelScopedSessionSpecsTx decides Move
-// Members at each session's channel. It also requires an exact registered
+// checks membership, then mayHoldMoveSomewhere in that step's slot refuses an
+// actor who can hold Move Members on no channel of this server, then checks
+// hierarchy, all before any transaction or voice-state read. Inside the
+// transaction, membership and hierarchy are repeated and
+// filterChannelScopedSessionSpecsTx decides Move Members at each session's
+// channel. It also requires an exact registered
 // voice session in this server (else 409). The committed command later closes
 // those exact transports;
 // the resulting voice.left NATS
@@ -1426,9 +1427,6 @@ func (h *Handler) UserDeafen(c *gin.Context) {
 func (h *Handler) ServerDisconnect(c *gin.Context) {
 	ctx := h.authorizeVoiceModWith(c, voiceModPreamble{perm: rbac.PermMoveMembers, requireHierarchy: true, skipServerScopePerm: true})
 	if ctx == nil {
-		return
-	}
-	if !h.mayHoldMoveSomewhere(c, ctx.serverID, c.GetString("user_id")) {
 		return
 	}
 	tx, err := h.db.BeginTx(c.Request.Context(), nil)
@@ -1497,11 +1495,11 @@ type tempAccessRevokeRequest struct {
 // the single revokeTemporaryChannelAccess path (delete temp override, purge the
 // user's channel_keys + pending requests, rotate the channel CSK,
 // force-disconnect the live peer, broadcast channel_access_revoked). Authorize
-// with membership + hierarchy (this is a moderation action, NOT the move
-// exception) and no server-scope Move step (#452 D-M6), then, inside the
-// revoke transaction, require the named channel to be a voice channel of this
-// server on which the actor holds VIEW and Move Members (Concord-Voice/Security
-// issue 168). preflightRevokeChannelScope gives that 403 on the pool first. A
+// with membership, mayHoldMoveSomewhere and hierarchy before the body is
+// parsed (this is a moderation action, NOT the move exception; there is no
+// server-scope Move step, #452 D-M6), then, inside the revoke transaction,
+// require the named channel to be a voice channel of this server on which the
+// actor holds VIEW and Move Members (Concord-Voice/Security issue 168). preflightRevokeChannelScope gives that 403 on the pool first. A
 // missing, foreign, non-voice or inaccessible channel answers the same 403. If
 // no temporary grant exists for (user, channel) the revoke is a no-op and
 // returns 200 {revoked:false}.
@@ -1595,8 +1593,9 @@ type moveRequest struct {
 //	audit-logged. The rbac-reviewer must treat any OTHER requireHierarchy=false
 //	voice action as a finding. See #487.
 //
-// There is no server-scope Move step (#452 D-M6). The pool checks membership
-// before the body is parsed, and preflightMoveDestination refuses on the
+// There is no server-scope Move step (#452 D-M6). Before the body is parsed
+// the pool checks membership and, unless this is a self-move,
+// mayHoldMoveSomewhere. preflightMoveDestination then refuses on the
 // actor's cached destination permissions before any transaction, lock or
 // voice-state read. The move is then decided at both channels inside the
 // transaction that commits it (Concord-Voice/Security issue 168): Move Members

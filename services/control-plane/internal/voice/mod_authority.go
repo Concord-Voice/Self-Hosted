@@ -21,9 +21,11 @@ import (
 // (D-M10). Move, Disconnect and Revoke Temporary Access have no server-scope
 // permission step (skipServerScopePerm): Move Members is decided at the
 // channels they touch, so a channel allow authorizes them and a channel deny
-// refuses. For those three a refuse-only pool check (preflightMoveDestination,
-// mayHoldMoveSomewhere, preflightRevokeChannelScope) stands where the
-// server-scope step stood. Session actions and moves are decided at the
+// refuses. For those three the refuse-only mayHoldMoveSomewhere takes the
+// server-scope step's slot, so a member who can hold Move Members nowhere gets
+// the same 403 before hierarchy or the body is read (I2). The refuse-only
+// preflightMoveDestination and preflightRevokeChannelScope then refuse per
+// channel before the transaction. Session actions and moves are decided at the
 // channel they touch, with the uncached transaction resolvers, inside the
 // transaction that commits the effect. "Holds" always means resolver
 // semantics: the server owner and server Administrators are not narrowed by
@@ -38,8 +40,9 @@ type voiceModPreamble struct {
 	allowSelf bool
 	// skipServerScopePerm drops the server-scope permission step, here and in
 	// revalidateVoiceModAuthorityTx, for an action that channel scope alone
-	// authorizes (#452 D-M6). perm still names the action's permission: the
-	// channel helpers refuse a zero permission.
+	// authorizes (#452 D-M6). Here mayHoldMoveSomewhere runs in its slot
+	// instead, so only the three Move Members routes set it. perm still names
+	// the action's permission: the channel helpers refuse a zero permission.
 	skipServerScopePerm bool
 }
 
@@ -48,10 +51,11 @@ type voiceModPreamble struct {
 var errVoiceModZeroPermission = errors.New("voice moderation permission check called with no permission")
 
 // authorizeVoiceModWith is the shared pool-side preamble. Order: path IDs (400)
-// → membership (403 member) → server-scope permission (403 permission, unless
-// skipServerScopePerm) → hierarchy (403). A self action on an allowSelf route
-// skips the permission and hierarchy steps, so they are never called with a
-// zero permission. Returns nil after writing the HTTP error response.
+// → membership (403 member) → permission (403 permission: server-scope perm,
+// or mayHoldMoveSomewhere under skipServerScopePerm) → hierarchy (403). The
+// caller parses any body after it. A self action on an allowSelf route skips
+// the permission and hierarchy steps, so they are never called with a zero
+// permission. Returns nil after writing the HTTP error response.
 func (h *Handler) authorizeVoiceModWith(c *gin.Context, p voiceModPreamble) *voiceModContext {
 	actorID := c.GetString("user_id")
 	serverID, targetID, ok := canonicalVoiceModParams(c)
@@ -68,17 +72,8 @@ func (h *Handler) authorizeVoiceModWith(c *gin.Context, p voiceModPreamble) *voi
 		return &voiceModContext{serverID: serverID, targetID: targetID, self: true}
 	}
 
-	if !p.skipServerScopePerm {
-		hasPerm, err := h.resolver.HasPermission(c.Request.Context(), serverID, actorID, "", p.perm)
-		if err != nil {
-			h.log.Error(errMsgFailedCheckPerms, "error", err, "permission", p.perm)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPerms})
-			return nil
-		}
-		if !hasPerm {
-			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
-			return nil
-		}
+	if !h.voiceModPoolPermission(c, p, serverID, actorID) {
+		return nil
 	}
 
 	if p.requireHierarchy && h.resolver.CheckHierarchy(c.Request.Context(), serverID, actorID, targetID) != nil {
@@ -87,6 +82,27 @@ func (h *Handler) authorizeVoiceModWith(c *gin.Context, p voiceModPreamble) *voi
 	}
 
 	return &voiceModContext{serverID: serverID, targetID: targetID, skipServerScopePerm: p.skipServerScopePerm}
+}
+
+// voiceModPoolPermission is the preamble's permission step. A route that
+// channel scope alone authorizes runs the refuse-only mayHoldMoveSomewhere;
+// every other route requires p.perm at server scope. It writes the error
+// response and returns false on a refusal.
+func (h *Handler) voiceModPoolPermission(c *gin.Context, p voiceModPreamble, serverID, actorID string) bool {
+	if p.skipServerScopePerm {
+		return h.mayHoldMoveSomewhere(c, serverID, actorID)
+	}
+	hasPerm, err := h.resolver.HasPermission(c.Request.Context(), serverID, actorID, "", p.perm)
+	if err != nil {
+		h.log.Error(errMsgFailedCheckPerms, "error", err, "permission", p.perm)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPerms})
+		return false
+	}
+	if !hasPerm {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return false
+	}
+	return true
 }
 
 // mayHoldMoveSomewhereQuery is true when member $2 may hold Move Members on
@@ -122,13 +138,17 @@ const mayHoldMoveSomewhereQuery = `
 	FROM servers s
 	WHERE s.id = $1`
 
-// mayHoldMoveSomewhere is ServerDisconnect's refuse-only, non-authoritative
-// pool check (#452 A5). The target's channel is unknown before the
-// transaction, so it asks whether the actor could hold Move Members on any
-// channel of this server, and reads no voice state. When the actor cannot, it
-// writes the 403 a missing server-scope Move gave and returns false. A lookup
-// error falls through to filterChannelScopedSessionSpecsTx, which stays the
-// decision: this check can only save work, never grant it.
+// mayHoldMoveSomewhere is the refuse-only, non-authoritative permission step
+// of ServerMove, ServerDisconnect and RevokeTempAccess (#452 A5). It runs in
+// the slot the server-scope Move step held: after membership, before
+// hierarchy, before the body is parsed. A member who can hold Move Members
+// nowhere therefore gets one byte-identical 403 whatever else is wrong with
+// the request, and cannot probe whether a target outranks them (I2). It asks
+// whether the actor could hold Move Members on any channel of this server and
+// reads no voice state. When the actor cannot, it writes the 403 a missing
+// server-scope Move gave and returns false. A lookup error falls through to
+// the route's channel decision in the transaction, which stays the decision:
+// this check can only save work, never grant it.
 func (h *Handler) mayHoldMoveSomewhere(c *gin.Context, serverID, actorID string) bool {
 	var may bool
 	if err := h.db.QueryRowContext(c.Request.Context(), mayHoldMoveSomewhereQuery,
