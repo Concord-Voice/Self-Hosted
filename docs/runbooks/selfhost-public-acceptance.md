@@ -27,7 +27,7 @@ gh workflow run selfhost-release-acceptance.yml --repo Concord-Voice/Self-Hosted
   --ref main -f build_run_id=BUILD_RUN_ID
 ```
 
-The job verifies the official build and prepares a fresh Ubuntu 24.04 guest from a signed cloud image. It uses software virtualization on the GitHub-hosted Linux runner and allows up to 150 minutes for the guest lifecycle. GitHub credentials and the runner checkout stay outside the guest. Its dedicated network policy allows public dependency downloads and denies guest access to runner-local services. A failed prerequisite leaves the release gate open. The workflow retains only the bounded evidence JSON from the acceptance runner.
+The job verifies the official build and prepares a fresh Ubuntu 24.04 guest from a signed cloud image. It uses software virtualization on the GitHub-hosted Linux runner and allows up to 150 minutes for the guest lifecycle. The guest gets 12 GiB of memory. Its launcher checks available memory before starting and reserves 2 GiB for the runner. GitHub credentials and the runner checkout stay outside the guest. Its dedicated network policy allows public dependency downloads and denies guest access to runner-local services. A failed prerequisite leaves the release gate open. The workflow retains only the bounded evidence JSON from the acceptance runner.
 
 | Required assertion | Template status | Next action |
 |---|---|---|

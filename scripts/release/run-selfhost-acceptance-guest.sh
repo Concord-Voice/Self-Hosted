@@ -208,10 +208,19 @@ if ! sudo -n setfacl -m "u:$guest_uid:--x" "$scratch" "$machine" \
     || ! sudo -n setfacl -m "u:$guest_uid:rw-" "$machine/root.qcow2"; then
     fail 'private machine ACL setup failed'
 fi
+# The exact beta exhausted 6 GiB during creation of the Docker UDP publications.
+readonly guest_memory_mib=12288
+readonly runner_reserve_mib=2048
+if ! awk -v minimum="$(( (guest_memory_mib + runner_reserve_mib) * 1024 ))" '
+    /^MemAvailable:/ { sufficient = $2 ~ /^[0-9]+$/ && $3 == "kB" && $2 >= minimum }
+    END { exit !sufficient }
+' /proc/meminfo; then
+    fail 'insufficient runner memory for the acceptance guest'
+fi
 # No host directories, environment, agent socket, or external listener are connected.
 # shellcheck disable=SC2024 # Open the log as the runner, then pass the file descriptor to QEMU.
 sudo -n -u "$guest_user" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 qemu-system-x86_64 \
-    -accel tcg,thread=multi -cpu max -smp 4 -m 6144 -display none -monitor none \
+    -accel tcg,thread=multi -cpu max -smp 4 -m "$guest_memory_mib" -display none -monitor none \
     -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
     -serial stdio -no-reboot \
     -drive "if=virtio,format=qcow2,file=$machine/root.qcow2" \
