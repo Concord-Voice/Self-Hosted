@@ -30,6 +30,8 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+## [0.4.1] - 2026-11-30
+
 Factor removal, SSO unlinking and trust, account erasure, ownership transfer
 and admin creation now require a fresh, route-bound proof, and new backup codes
 are stored as salted Argon2id hashes. The server also returns stored E2EE format
