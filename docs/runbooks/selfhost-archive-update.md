@@ -26,14 +26,22 @@ selected values. Set `build_invocation` to the recorded GitHub build attempt URL
 including its `/attempts/<number>` suffix. Set `trusted_checkout` to an
 independently trusted checkout of Self-Hosted that contains the official tagged
 commit. Use that checkout's current verifier and export the selected commit as
-source data.
+source data. The recorded original v0.3.0 build predates the SBOM asset.
+Verify all three attested assets for that historical tag, source and recorded
+build attempt. Verify every listed asset for later releases.
 
 ```bash
 set -euo pipefail
 umask 077
 repo=Concord-Voice/Self-Hosted
 archive="concord-selfhost-${tag#v}.tar.gz"
-for file in "$archive" selfhost-manifest.json SHA256SUMS "concord-selfhost-$tag.cdx.json"; do
+verify_assets=("$archive" selfhost-manifest.json SHA256SUMS)
+if [[ $tag != v0.3.0 ||
+      $source_sha != 74935eb4edca216a3dbcfb4e30d627c3134c9384 ||
+      $build_invocation != https://github.com/Concord-Voice/Self-Hosted/actions/runs/41972734558/attempts/2 ]]; then
+  verify_assets+=("concord-selfhost-$tag.cdx.json")
+fi
+for file in "${verify_assets[@]}"; do
   gh attestation verify "$assets/$file" --repo "$repo" \
     --signer-workflow "$repo/.github/workflows/release.yml" \
     --source-ref "refs/tags/$tag" --source-digest "$source_sha" --format json |
@@ -88,19 +96,21 @@ verified identities differ from the release record.
    Backups from the wrapper cover the main database and bundled object
    storage. BYO S3 requires a matching, independently verified bucket backup
    and recovery procedure.
-4. Suspend client and other application writes and coordinate automated
-   deploys or reloads for the maintenance window. Keep database and storage
-   services running for the backup. At the existing root, run the wrapper,
-   using an independent, private backup destination.
+4. Suspend application writes and automated deploys for the maintenance
+   window. Check prior health before stopping services. For new-host or
+   migration-bearing recovery, follow the [coordinated recovery capture](selfhost-backup-restore.md#capturing-a-coordinated-recovery-set)
+   before moving either tree. It requires a stopped JetStream copy, quiesced
+   bundled MinIO or BYO S3, and the required PostgreSQL cluster role metadata.
+   Leave PostgreSQL running so the wrapper can capture its dump. Use an
+   independent, private backup destination.
 
    ```bash
-   "$install_root/infrastructure/deploy/concord-selfhost" health --json &&
    "$install_root/infrastructure/deploy/concord-selfhost" backup --out "$backup_dir" --json
    ```
 
-   Check for a successful backup and its expected parts. Verify the backup
-   manifest checksums privately and keep an encrypted copy off the host with
-   the prior archive's exact identity. The backup includes the entire
+   Check for a successful backup and its expected parts. Verify the
+   backup manifest and any companion capture checksums privately. Keep the
+   matched set encrypted off-host with the prior archive's exact identity. The backup includes the entire
    `.env`. Keep the backup and all copies of the environment out of evidence
    and logs. See [backup and restore](selfhost-backup-restore.md).
 5. If this installation uses Certbot and the pair changes coturn's accepted
@@ -154,16 +164,24 @@ deployment user. Carry the existing activation receipt only when required
 and approved for the pair, with the same permissions. Apply any reviewed
 target-only changes in the staged `.env` and retain its mode.
 
-Use the prior wrapper to stop the stack, then run plain `down` to remove
-the stopped containers. Leaving the old media container in place can make
-guarded startup refuse the target. Budgets for the stop and subsequent start
-must account for Docker removing and recreating the media UDP rules. Confirm
-the selected containers are gone and the named volumes are unchanged before
-moving the trees. The next `up` recreates the network and checks proxy trust
-against its measured gateway. Keep the old directory and named volumes.
+If the coordinated recovery capture already completed the prior release's
+stop sequence, use the same selected model to stop PostgreSQL after the
+dump. Otherwise stop the stack with the prior wrapper. Continue only after
+the applicable stop completes successfully.
 
 ```bash
-"$install_root/infrastructure/deploy/concord-selfhost" stop &&
+"$install_root/infrastructure/deploy/concord-selfhost" stop
+```
+
+Then use plain `down` to remove the stopped containers. Leaving the old
+media container in place can make guarded startup refuse the target. Budgets
+for the stop and subsequent start must account for Docker removing and
+recreating the media UDP rules. Confirm the selected containers are gone
+and the named volumes are unchanged before moving the trees. The next `up`
+recreates the network and checks proxy trust against its measured gateway.
+Keep the old directory and named volumes.
+
+```bash
 "$install_root/infrastructure/deploy/concord-selfhost" down &&
 "$install_root/infrastructure/deploy/concord-selfhost" status --json
 ```
@@ -276,6 +294,35 @@ remain. A prior binary may fail against that schema even after restore.
 Require a reviewed, rehearsed recovery procedure for the pair's actual
 migrations. Preserve newer writes separately if any were admitted.
 
+### Migration-bearing recovery
+
+Stop the target and run plain `down` at the original install root. Preserve
+the target tree and its volumes in case you need to recover newer writes.
+Prepare the matching prior release on a clean recovery host or with separate
+recovery storage using the [new-host restore procedure](selfhost-backup-restore.md#restoring-onto-a-new-host).
+
+Before restore, verify the physical recovery install root, selected Compose
+project, and PostgreSQL, JetStream, and object-store identities. Verify the
+recovery database is fresh and has the prior release's required roles, and use
+the matched pre-update broker and object data. Keep ingress closed until the
+prior stack passes the recovery checks. The archive wrapper selects its
+project from the physical install root. A new directory name or a stopped stack
+alone cannot establish that the selected volumes are the intended recovery set.
+
+Before restore, confirm the recovery host uses the prior release's
+certificate configuration and coturn renewal hook. When reusing the target
+host after a Certbot image transition, keep renewal paused and use step 2
+below to restore the saved hook before starting coturn. Verify delivery
+after startup as described in step 4. Run the restore and health commands
+from the verified recovery install root. Record the recovery outcomes below
+before serving traffic.
+
+### Recovery on the existing volumes
+
+Use these steps only for a pair with a reviewed existing-volume recovery
+procedure. Confirm the retained schema and broker state support that procedure
+before running restore at the original install root.
+
 1. Stop the target and run plain `down` using its wrapper while it is still
    at the original installation path. Confirm the selected containers are gone
    and the named volumes remain. Move the failed target tree to a new private
@@ -301,8 +348,8 @@ migrations. Preserve newer writes separately if any were admitted.
    ' bash "$hook_dir" "$predecessor_hook_dir"
    ```
 
-3. Run the prior wrapper's restore directly, using the independently
-   verified prior backup. Restore checks the archive's release, storage
+3. Run the prior wrapper's restore using the independently verified backup.
+   Restore checks the archive's release, storage
    mode, checksums and environment. It matches the packaged `VERSION`,
    so also use the recorded prior archive digest to establish that this
    is the exact prior bundle. Restore rotates `JWT_SECRET`, requires all

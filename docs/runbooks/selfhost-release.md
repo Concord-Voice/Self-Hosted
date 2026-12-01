@@ -6,20 +6,30 @@ until it passes the fresh-host acceptance in
 [selfhost-public-acceptance.md](selfhost-public-acceptance.md): v0.3.0 was
 published before that acceptance, so its docs say install is unsupported.
 
-The existing Git tags for `v0.4.0`, `v0.4.1-beta.1`, and `v0.4.1` are unsigned.
-Their archive assets carry verified GitHub build attestations. The [version-tag
-ruleset](https://github.com/Concord-Voice/Self-Hosted/rules/26588514) prevents
-changing or deleting these tags. **Publish Self-Hosted** checks the digests of
-the previously verified assets and leaves the existing Git tag in place. The
-signing example below applies when creating a tag.
+The original unpublished tags for `v0.4.0`, `v0.4.1-beta.1`, and `v0.4.1`
+were unsigned. Their original archive assets carry verified GitHub build
+attestations. The [version-tag ruleset](https://github.com/Concord-Voice/Self-Hosted/rules/26588514)
+protects version refs from updates and deletion. **Publish Self-Hosted**
+checks the verified asset digests and leaves the Git tag in place.
 
 ## v0.4.0 publication decision
 
-**2026-11-30 — HOLD.** Keep v0.4.0 in draft until
-[#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) passes.
-The planned official publication order starts with v0.4.0.
+**2026-12-01 — HOLD.** The first official release is v0.4.0 from the
+approved cumulative source on protected `main`. Keep it unpublished until the
+new signed tag, its exact attested archive, and the
+[#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) acceptance
+receipts agree. v0.4.1 and v0.4.1-beta.1 remain unpublished and require
+separate release decisions.
 
-- Tag `v0.4.0` points to `6a7dd8fa15611ca1ba6ae2e6a1ad0c6d3ea963f2`.
+The original v0.4.0 tag and draft are held as historical evidence. Before
+replacing that unsigned tag, preserve and verify its exact identity and
+evidence. Use the reviewed rule change scoped to that one unpublished tag
+and restore the normal tag protection immediately after replacement.
+Keep the original draft in place during exact-archive acceptance. Treat any
+instance installed from a later draft as a separate rehearsal host. The
+predecessor for v0.4.0 upgrade acceptance is v0.3.0.
+
+- The original `v0.4.0` tag pointed to `6a7dd8fa15611ca1ba6ae2e6a1ad0c6d3ea963f2`.
 - The SHA-256 of `concord-selfhost-0.4.0.tar.gz` is
   `eac78c0cd14f9bc2628214c5fd8bb5af225954c6243a9b7996a141fa240e7163`.
   The archive, manifest, checksums, and SBOM passed attestation verification
@@ -43,11 +53,10 @@ each observation to the archive digest.
 The installer, ingress, and firewall receipts are retained in the private
 release-evidence directory under `selfhost74-v0.4.0-2026-11-30`.
 
-`v0.4.0` cannot satisfy the client-pair gate: its tagged source contains the
-media-frame v6 constant but predates the owned-server preview introduced by
-[#297](https://github.com/Concord-Voice/Self-Hosted/pull/297). That is only
-source preflight evidence; it neither changes this hold nor authorizes a tag,
-archive, draft, or publication update.
+The original v0.4.0 archive cannot satisfy the client-pair gate. Its source
+contains the media-frame v6 constant and predates the owned-server preview
+introduced by [#297](https://github.com/Concord-Voice/Self-Hosted/pull/297).
+Run client acceptance again on the corrected exact archive.
 
 After the guest bootstrap fix, the protected Ubuntu retest reached the
 installer and produced a validated failure receipt for the same archive.
@@ -259,15 +268,26 @@ Use [self-host archive update and recovery](selfhost-archive-update.md) to
 rehearse and record the exact prior and target pair for the update gate.
 
 1. Merge the `VERSION` change and its `CHANGELOG.md` section to `main`.
-2. Tag that `main` commit, for example
-   `git tag -s "v$(tr -d '[:space:]' < VERSION)" <sha>`, and push the tag.
-3. The Release Trigger App reports the successful run to the release
-   pipeline, which checks each file's attestation against this workflow at
-   the tag and SHA, then opens an **unsigned draft** release.
-4. Keep the draft on hold until the exact attested archive passes the fresh-host
-   and public acceptance checklist. Record the evidence and decision before
-   dispatching **Publish Self-Hosted** in Release-Ops. The publisher verifies
-   the uploaded asset digests and publishes a beta as a GitHub prerelease.
+   Register the dedicated SSH release public key as a GitHub signing key.
+   The expected fingerprint is `SHA256:ZMp7cYM+9CcXtmmlOs632ndbysy+nRhW9fn+Ebl3+mg`.
+2. Sign the tag on that `main` commit. For the first official v0.4.0, follow
+   the unpublished-tag replacement in the [v0.4.0 decision](#v040-publication-decision).
+   Verify the tag against the independently approved operator copy of the
+   release signing key before pushing.
+   Confirm the pushed tag's signature on GitHub. The operator's trust entry
+   stays outside the shipped updater while tags exist for unpublished drafts.
+3. The Release Trigger App reports the successful build to Release-Ops
+   **Verify**. For a new tag with no release record, Verify checks each file's
+   attestation at the tag and SHA and opens a draft release. For the first
+   official v0.4.0, Verify refuses while the original draft exists. Use the
+   corrected build's attested artifacts for fresh-host and public acceptance
+   while retaining that draft.
+4. Record the acceptance evidence and decision. For v0.4.0, preserve the
+   historical draft metadata and assets and complete the reviewed draft
+   reconciliation. Rerun **Verify** for the corrected build and confirm one
+   draft with the matching attested SBOM. Dispatch **Publish Self-Hosted**
+   in Release-Ops only after these checks pass. The publisher verifies the
+   uploaded asset digests and publishes a beta as a GitHub prerelease.
 
 ## Checking a bundle by hand
 
