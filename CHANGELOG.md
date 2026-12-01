@@ -32,6 +32,10 @@ belongs in it, and write it if the section has none. Do not edit the
 
 Updated dependencies used by Media Plane and the build toolchain.
 
+### Fixed
+
+- **Self-hosting:** An attested archive transition that changes coturn can now atomically reconcile an existing ACME Certbot deploy hook with the selected lineage and image, without issuing a certificate; a replacement or delivery failure restores the predecessor hook.
+
 ### Security
 
 - **Voice:** Updated Engine.IO and its WebSocket dependencies, and patched Cross-spawn across the build workspaces.

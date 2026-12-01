@@ -103,6 +103,36 @@ verified identities differ from the release record.
    the prior archive's exact identity. The backup includes the entire
    `.env`. Keep the backup and all copies of the environment out of evidence
    and logs. See [backup and restore](selfhost-backup-restore.md).
+5. If this installation uses Certbot and the pair changes coturn's accepted
+   image, treat the deploy hook as part of the release pair. Identify the host's renewal
+   scheduler and any currently running renewal, then pause that scheduler using
+   its documented local control and wait for the active renewal to finish.
+   Do not guess a unit or timer name. Keep renewal quiesced until either the
+   target's hook and TURN leaf pass below, or the prior pair is restored. Record
+   the mechanism and quiescence result in the private rehearsal record; a
+   renewal timer being enabled is not evidence that no renewal is running.
+
+   Before replacing it, retain the exact existing executable in a root-private
+   directory on the deploy-hook filesystem. This is the rollback artifact, not
+   a substitute for the archive verification above. Do not copy an unbound
+   `copy-certs.sh` into Certbot's global deploy-hook directory, do not invoke
+   `certbot renew`, and do not change TLS verification to make this transition
+   pass.
+
+   ```bash
+   hook_dir=/etc/letsencrypt/renewal-hooks/deploy
+   sudo test -f "$hook_dir/copy-certs.sh" &&
+   ! sudo test -L "$hook_dir/copy-certs.sh" &&
+   test "$(sudo stat -c '%u:%g:%a' -- "$hook_dir/copy-certs.sh")" = '0:0:755' &&
+   predecessor_hook_dir="$(sudo mktemp -d "$hook_dir/.copy-certs.predecessor.XXXXXX")" &&
+   sudo install -o root -g root -m 0755 -- "$hook_dir/copy-certs.sh" "$predecessor_hook_dir/copy-certs.sh" &&
+   sudo cmp -- "$hook_dir/copy-certs.sh" "$predecessor_hook_dir/copy-certs.sh"
+   ```
+
+   Retain `predecessor_hook_dir` through the whole update and recovery window.
+   The reconciliation command below accepts only an existing ACME lineage,
+   rejects a retained managed upload hook, and keeps a second private
+   predecessor until its own replacement and delivery succeed.
 
 ## Switch the install
 
@@ -163,16 +193,41 @@ and verify the instance.
 
 ```bash
 "$install_root/infrastructure/deploy/concord-selfhost" up &&
-"$install_root/infrastructure/deploy/concord-selfhost" status --json &&
+"$install_root/infrastructure/deploy/concord-selfhost" status --json
+```
+
+For the Certbot image transition described above, reconcile the already-provisioned
+lineage to the target archive's exact helper with target coturn running and
+renewal still quiesced. Set `domain` to the existing Certbot lineage's deployment domain.
+This performs no certificate issuance or renewal; it atomically installs the
+target's lineage-bound hook, invokes that installed hook once for the existing
+pair, and refuses if delivery cannot be proven.
+
+```bash
+sudo bash "$install_root/infrastructure/deploy/provision-cert.sh" renewal-hook --domain "$domain"
+```
+
+Require a healthy target after any applicable hook reconciliation succeeds.
+
+```bash
 "$install_root/infrastructure/deploy/concord-selfhost" health --json
 ```
+
+The successful health result includes `coturn_tls`: it verifies a
+hostname-checked loopback TLS handshake to the selected TURN listener and that
+the served leaf matches the delivered leaf. Record the domain, CA/trust basis,
+and public certificate fingerprint from that observer in the private rehearsal
+record. This local proof does not establish public DNS, external TURN reachability
+or an actual ACME renewal; capture those separately on the authorized disposable
+acceptance host.
 
 Verify that the project and intended data volumes match the recorded values.
 Check the target migration result, the nginx route and certificate through
 the expected ingress, the TURN TLS listener and the affected clients. Read
-back pre-update data, including a stored object when in scope. A local
-wrapper health result alone cannot establish ingress, client behavior or
-data retention. Resume writes after the target checks pass.
+back pre-update data, including a stored object when in scope. Verify external
+ingress, client behavior and data retention separately from local health. After
+the target checks and any paired TURN leaf verification pass, restore the
+original renewal scheduler state and resume writes.
 
 ## Recover the prior release
 
@@ -194,20 +249,47 @@ migrations. Preserve newer writes separately if any were admitted.
    path, return the exact prior tree to the original path, and restore its
    vhost and other changed host configuration. Validate and reload nginx.
    Preserve the prior root `.env` that matches the backup.
-2. Run the prior wrapper's restore directly, using the independently
+   Keep any paused Certbot renewal quiesced through the paired rollback.
+2. For a Certbot image transition, stage the previous executable on the hook
+   filesystem, verify it byte-for-byte, and atomically restore it before the
+   prior restore restarts coturn. Renewal stays quiesced.
+
+   ```bash
+   hook_dir=/etc/letsencrypt/renewal-hooks/deploy
+   rollback_stage="$(sudo mktemp -d "$hook_dir/.copy-certs.rollback.XXXXXX")" &&
+   sudo install -o root -g root -m 0755 -- "$predecessor_hook_dir/copy-certs.sh" "$rollback_stage/copy-certs.sh" &&
+   sudo cmp -- "$predecessor_hook_dir/copy-certs.sh" "$rollback_stage/copy-certs.sh" &&
+   sudo mv -T -- "$rollback_stage/copy-certs.sh" "$hook_dir/copy-certs.sh" &&
+   sudo rmdir -- "$rollback_stage" &&
+   sudo cmp -- "$predecessor_hook_dir/copy-certs.sh" "$hook_dir/copy-certs.sh"
+   ```
+
+3. Run the prior wrapper's restore directly, using the independently
    verified prior backup. Restore checks the archive's release, storage
    mode, checksums and environment. It matches the packaged `VERSION`,
    so also use the recorded prior archive digest to establish that this
    is the exact prior bundle. Restore rotates `JWT_SECRET`, requires all
-   other environment bytes to match, and performs its own restart.
+   other environment bytes to match, and performs its own restart and health check.
 
    ```bash
    "$install_root/infrastructure/deploy/concord-selfhost" restore "$prior_backup" --confirm &&
-   "$install_root/infrastructure/deploy/concord-selfhost" status --json &&
+   "$install_root/infrastructure/deploy/concord-selfhost" status --json
+   ```
+
+4. For a Certbot image transition, invoke the restored hook only after the
+   prior coturn is running. Verify delivery for the existing lineage and
+   require another healthy prior stack.
+
+   ```bash
+   sudo env RENEWED_LINEAGE="/etc/letsencrypt/live/$domain" bash "$hook_dir/copy-certs.sh" &&
    "$install_root/infrastructure/deploy/concord-selfhost" health --json
    ```
 
-3. Sign in again and repeat the ingress, data and client checks. Review
+   After paired delivery and local `coturn_tls` verification pass, record the
+   external served-leaf result and restore the prior renewal scheduler state
+   before reopening traffic.
+
+5. Sign in again and repeat the ingress, data and client checks. Review
    [what a restore rolls back](selfhost-backup-restore.md#what-a-restore-rolls-back)
    before reopening traffic. If restore fails, stop the rehearsal and
    retain the staged trees, backup and sanitized failure evidence. Follow

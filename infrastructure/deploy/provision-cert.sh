@@ -11,6 +11,7 @@
 #   provision-cert.sh local       --host <h> [--ip <a>] [--days <n>]
 #   provision-cert.sh letsencrypt --domain <d> --email <e> [--managed-cloudflare-upload]
 #   provision-cert.sh import      --cert <p> --key <p> --host <h>
+#   provision-cert.sh renewal-hook --domain <d>
 #
 # Exit codes: 0 ok | 1 runtime/validation | 2 usage
 set -euo pipefail
@@ -33,6 +34,7 @@ Usage:
   provision-cert.sh local       --host <h> [--ip <a>] [--days <n>]
   provision-cert.sh letsencrypt --domain <d> --email <e> [--managed-cloudflare-upload]
   provision-cert.sh import      --cert <p> --key <p> --host <h>
+  provision-cert.sh renewal-hook --domain <d>
 
 Let's Encrypt defaults to self-host copy-only delivery. The managed Cloudflare
 upload option is reserved for explicitly authorized managed deployments.
@@ -171,6 +173,46 @@ install_required_renewal_hook() {
   rm -rf -- "$staging"
 }
 
+# Existing Certbot lineages own their live symlinks and renewal metadata. This
+# narrow maintenance path accepts only that shape; local/import sources and a
+# new ACME issuance stay on their separate paths.
+require_existing_certbot_lineage() {
+  local domain="$1" lineage renewal_root renewal_config metadata
+  lineage="$(canonical_dir "$domain")"
+  renewal_root="${LE_LIVE_ROOT%/}"
+  renewal_root="${renewal_root%/*}/renewal"
+  renewal_config="${renewal_root}/${domain}.conf"
+  if [[ ! -d "$lineage" || -L "$lineage" ||
+        ! -L "${lineage}/fullchain.pem" || ! -L "${lineage}/privkey.pem" ||
+        ! -f "$renewal_config" || -L "$renewal_config" ]]; then
+    err 'tls-provision: existing Certbot lineage required; renewal hook not replaced'
+    return 1
+  fi
+  metadata="$(stat -Lc '%u:%g:%a' "$renewal_config" 2>/dev/null)" || {
+    err 'tls-provision: existing Certbot lineage required; renewal hook not replaced'
+    return 1
+  }
+  if ! [[ "$metadata" =~ ^0:0:([0-7]{3,4})$ ]] ||
+      ! (( (8#${BASH_REMATCH[1]} & 0022) == 0 )); then
+    err 'tls-provision: existing Certbot lineage required; renewal hook not replaced'
+    return 1
+  fi
+}
+
+# Do not replace an arbitrary directory hook. A predecessor must be the regular,
+# root-owned executable generated for this exact live lineage.
+require_installed_renewal_hook() {
+  local domain="$1" target="${HOOK_DIR}/copy-certs.sh" lineage expected
+  lineage="$(canonical_dir "$domain")"
+  printf -v expected '[[ "${RENEWED_LINEAGE:-}" == %q ]] || exit 0' "$lineage"
+  if [[ ! -f "$target" || -L "$target" ||
+        "$(stat -Lc '%u:%g:%a' "$target" 2>/dev/null)" != '0:0:755' ]] ||
+      ! grep -Fqx -- "$expected" "$target"; then
+    err 'tls-provision: installed renewal hook invalid; renewal hook not replaced'
+    return 1
+  fi
+}
+
 certificate_valid_now() {
   python3 -c '
 import ssl, sys, time
@@ -221,6 +263,11 @@ complete_delivery() {
   local dir="$1" root="${COTURN_CERT_ROOT:-/opt/concord/certs}" target="${COTURN_CERT_ROOT:-/opt/concord/certs}/coturn"
   validate_source_pair "$dir" || return 1
   run_copy_certs "$dir" || return 1
+  delivery_matches_source "$dir" "$root" "$target"
+}
+
+delivery_matches_source() {
+  local dir="$1" root="$2" target="$3"
   if [[ ! -d "$root" || -L "$root" || ! -d "$target" || -L "$target" ||
         "$(stat -Lc '%u:%g:%a' "$root" 2>/dev/null)" != '0:0:711' ||
         "$(stat -Lc '%u:%g:%a' "$target" 2>/dev/null)" != '0:0:711' ||
@@ -236,6 +283,22 @@ complete_delivery() {
     err 'tls-provision: certificate source incomplete; delivery not complete'
     return 1
   fi
+}
+
+# Exercise the installed, lineage-bound executable itself. Reconciliation is
+# performed against a running coturn, so a prepared pair is not sufficient.
+run_installed_renewal_hook() {
+  local dir="$1" target="$2" output
+  if ! output="$(RENEWED_LINEAGE="$dir" bash "$target")"; then
+    return 1
+  fi
+  case "$output" in
+    $'copy-certs: certificate pair delivery complete.\ncopy-certs: coturn-stage=restarted')
+      COPY_COTURN_STAGE=restarted ;;
+    *)
+      err 'tls-provision: coturn delivery result unavailable; delivery not complete'
+      return 1 ;;
+  esac
 }
 
 delivery_complete() {
@@ -605,6 +668,67 @@ mode_letsencrypt() (
     return 1
   fi
 )
+
+# mode_renewal_hook --domain <d> — replace only an already-installed Certbot
+# hook for an existing selected lineage. This neither invokes Certbot nor
+# creates/changes certificate source material.
+mode_renewal_hook() (
+  local domain="" renewal_target="${HOOK_DIR}/copy-certs.sh" renewal_backup dir
+  while (( $# )); do case "$1" in
+    --domain)
+      (( $# >= 2 )) || { err 'renewal-hook: --domain requires a value'; return 2; }
+      domain="$2"; shift 2 ;;
+    *) err "renewal-hook: unknown flag $1"; return 2 ;;
+  esac; done
+  [[ -n "$domain" ]] || { err 'renewal-hook: --domain required'; return 2; }
+  validate_host "$domain" || return 2
+  require_public_certificate_authority || return 1
+  require_copy_hook || return 1
+  require_existing_certbot_lineage "$domain" || return 1
+  dir="$(canonical_dir "$domain")"
+  validate_source_pair "$dir" || return 1
+  require_installed_renewal_hook "$domain" || return 1
+
+  # The hard-linked predecessor remains private on the hook filesystem until
+  # both the atomic replacement and an invocation of the new executable finish.
+  renewal_backup="$(mktemp -d "${HOOK_DIR}/.copy-certs.previous.XXXXXX")" || {
+    err 'tls-provision: renewal hook backup failed; delivery not started'
+    return 1
+  }
+  if ! python3 -c 'import os, sys; os.link(sys.argv[1], sys.argv[2], follow_symlinks=False)' \
+      "$renewal_target" "${renewal_backup}/previous"; then
+    rm -rf -- "$renewal_backup"
+    err 'tls-provision: renewal hook backup failed; delivery not started'
+    return 1
+  fi
+  finish_renewal_hook_reconciliation() {
+    local status="$?"
+    trap - EXIT
+    trap '' INT TERM
+    if (( status != 0 )); then
+      if ! python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' \
+          "${renewal_backup}/previous" "$renewal_target"; then
+        err 'tls-provision: renewal hook restoration failed; private backup retained'
+        exit 1
+      fi
+      err 'tls-provision: previous renewal hook restored'
+    fi
+    rm -rf -- "$renewal_backup"
+    exit "$status"
+  }
+  trap finish_renewal_hook_reconciliation EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  install_required_renewal_hook "$domain" || return 1
+  if ! run_installed_renewal_hook "$dir" "$renewal_target"; then
+    err 'tls-provision: renewal hook delivery failed'
+    return 1
+  fi
+  delivery_matches_source "$dir" "${COTURN_CERT_ROOT:-/opt/concord/certs}" \
+    "${COTURN_CERT_ROOT:-/opt/concord/certs}/coturn" || return 1
+  delivery_complete
+)
 # mode_import --cert <p> --key <p> --host <h> — validate a BYO PEM pair, then
 # install. Fail-closed: ALL checks pass before any file is written (no partial
 # install). OpenSSL key/expiry checks and Python native SSL SAN decoding; no
@@ -714,13 +838,14 @@ main() {
   case "${1:-}" in
     --help|-h) usage; return 0 ;;
     "")        usage >&2; return 2 ;;
-    local|letsencrypt|import)
+    local|letsencrypt|import|renewal-hook)
       local mode="$1"; shift
       require_root || return 1
       case "$mode" in
         local) mode_local "$@" ;;
         letsencrypt) mode_letsencrypt "$@" ;;
         import) mode_import "$@" ;;
+        renewal-hook) mode_renewal_hook "$@" ;;
       esac
       ;;
     *)            err "unknown mode: $1"; usage >&2; return 2 ;;
