@@ -37,3 +37,5 @@ bump produce readable summaries and pass. Use an inert prohibited-license fixtur
 to verify the license leg fails and the final required verdict blocks merge.
 Verify a PR without selected license inputs completes with both license legs
 explicitly skipped.
+
+The license verdict also covers PRs where the dependency graph is unchanged.
