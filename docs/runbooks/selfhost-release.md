@@ -25,11 +25,11 @@ The original v0.4.0 tag and draft are held as historical evidence. Before
 replacing that unsigned tag, preserve and verify its exact identity and
 evidence. Use the reviewed rule change scoped to that one unpublished tag
 and restore the normal tag protection immediately after replacement.
-Reconcile the draft and its assets against the newly verified build before
-publication. Treat any instance installed from a later draft as a separate
-rehearsal host. The predecessor for v0.4.0 upgrade acceptance is v0.3.0.
+Keep the original draft in place during exact-archive acceptance. Treat any
+instance installed from a later draft as a separate rehearsal host. The
+predecessor for v0.4.0 upgrade acceptance is v0.3.0.
 
-- The original `v0.4.0` tag points to `6a7dd8fa15611ca1ba6ae2e6a1ad0c6d3ea963f2`.
+- The original `v0.4.0` tag pointed to `6a7dd8fa15611ca1ba6ae2e6a1ad0c6d3ea963f2`.
 - The SHA-256 of `concord-selfhost-0.4.0.tar.gz` is
   `eac78c0cd14f9bc2628214c5fd8bb5af225954c6243a9b7996a141fa240e7163`.
   The archive, manifest, checksums, and SBOM passed attestation verification
@@ -276,13 +276,18 @@ rehearse and record the exact prior and target pair for the update gate.
    release signing key before pushing.
    Confirm the pushed tag's signature on GitHub. The operator's trust entry
    stays outside the shipped updater while tags exist for unpublished drafts.
-3. The Release Trigger App reports the successful run to the release
-   pipeline, which checks each file's attestation against this workflow at
-   the tag and SHA, then opens an **unsigned draft** release.
-4. Keep the draft on hold until the exact attested archive passes the fresh-host
-   and public acceptance checklist. Record the evidence and decision before
-   dispatching **Publish Self-Hosted** in Release-Ops. The publisher verifies
-   the uploaded asset digests and publishes a beta as a GitHub prerelease.
+3. The Release Trigger App reports the successful build to Release-Ops
+   **Verify**. For a new tag with no release record, Verify checks each file's
+   attestation at the tag and SHA and opens a draft release. For the first
+   official v0.4.0, Verify refuses while the original draft exists. Use the
+   corrected build's attested artifacts for fresh-host and public acceptance
+   while retaining that draft.
+4. Record the acceptance evidence and decision. For v0.4.0, preserve the
+   historical draft metadata and assets and complete the reviewed draft
+   reconciliation. Rerun **Verify** for the corrected build and confirm one
+   draft with the matching attested SBOM. Dispatch **Publish Self-Hosted**
+   in Release-Ops only after these checks pass. The publisher verifies the
+   uploaded asset digests and publishes a beta as a GitHub prerelease.
 
 ## Checking a bundle by hand
 
