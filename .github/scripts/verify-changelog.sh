@@ -12,7 +12,7 @@
 #      cross-references (PMIRROR_PRIVATE_REF_REGEX). The renderer bundles this
 #      file into the publicly served SPA (#1857), bypassing the public-mirror
 #      transform scrub — so the file itself must stay clean.
-#   3. A `## [X.Y.Z]` heading may only be ADDED in a promotion-shaped diff:
+#   3. A release heading may only be ADDED in a promotion-shaped diff:
 #      [Prerelease] non-empty at the base, emptied at HEAD, heading matching
 #      VERSION. Version sections are the promoter's output, not a PR's.
 #   4. A change under services/control-plane or
@@ -57,11 +57,30 @@ first_line() {
 
 # read_version <rev>: the server version at <rev>. Self-Hosted versions the
 # server and the self-host bundle with a plain-text VERSION file at the repo
-# root (one X.Y.Z line; only the first line is read). The desktop app has its
-# own version in the Desktop repo; the two are no longer kept in lockstep. A
-# missing file reads as empty.
+# root. Trim surrounding whitespace as the release tag check does. A missing
+# file reads as empty.
 read_version() {
-  git show "$1:VERSION" 2>/dev/null | sed -n 1p | tr -d '[:space:]' || true
+  local version
+  version=$(git show "$1:VERSION" 2>/dev/null || true)
+  version="${version#"${version%%[![:space:]]*}"}"
+  printf '%s\n' "${version%"${version##*[![:space:]]}"}"
+}
+
+beta_version_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.[1-9][0-9]*$'
+
+heading_matches_version() {
+  local heading="$1" version="$2"
+  [[ "$heading" == "$version" ]] && return 0
+  # Legacy heading labels such as 0.3.0-Beta may still describe a stable
+  # VERSION. Reserve -beta.N for a distinct archive and require exact matches.
+  [[ "$heading" != *-beta.* && "$heading" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-[A-Za-z0-9.]+$ &&
+      "${BASH_REMATCH[1]}" == "$version" ]]
+}
+
+version_sort_key() {
+  # Version sort orders a tilde before the end of the string and compares
+  # numeric parts numerically. This puts beta.2 before beta.10 before stable.
+  printf '%s\n' "${1/-beta./~beta.}"
 }
 
 if [[ "${1-}" == "--help" ]]; then
@@ -105,6 +124,15 @@ if ! git rev-parse --verify --quiet "${MERGE_BASE}^{commit}" >/dev/null; then
   exit 1
 fi
 
+OLD_VERSION=$(read_version "$MERGE_BASE")
+OLD_VERSION="${OLD_VERSION:-0.0.0}"
+NEW_VERSION=$(read_version HEAD)
+NEW_VERSION="${NEW_VERSION:-0.0.0}"
+if (( ${#NEW_VERSION} > 32 )) || [[ "$NEW_VERSION" == *-* && ! "$NEW_VERSION" =~ $beta_version_re ]]; then
+  echo "FAIL: VERSION may contain at most 32 characters and a prerelease must use canonical X.Y.Z-beta.N, got: $NEW_VERSION" >&2
+  exit 1
+fi
+
 # ── Rule 2: private-ref hygiene on added CHANGELOG lines ─────────────────────
 ADDED_LINES=$(git diff "${MERGE_BASE}" HEAD -- CHANGELOG.md | grep -E '^\+' | grep -vE '^\+\+\+' || true)
 # grep WITHOUT -q (redirected instead): under pipefail, `grep -q` exits at the
@@ -120,7 +148,7 @@ if [[ -n "$ADDED_LINES" ]] && printf '%s\n' "$ADDED_LINES" | grep -E "$PMIRROR_P
 fi
 
 # ── Rule 3: a version heading may only appear in a promotion-shaped diff ─────
-# (#2996) Every `## [X.Y.Z]` section is written by
+# (#2996) Every release section is written by
 # promote-unreleased-changelog.sh, which moves the `## [Prerelease]` body under
 # a dated heading verbatim. A feature PR that hand-writes one describes only
 # itself AND leaves [Prerelease] empty, so the promoter exits 3 with nothing to
@@ -199,13 +227,6 @@ if [[ -n "$NEW_HEADINGS" ]]; then
   # undiagnosable in a CI log, and outside this file's documented exit contract.
   BASE_UNREL=$(unreleased_body "$MERGE_BASE" | tr -d '[:space:]' || true)
   HEAD_UNREL=$(unreleased_body HEAD | tr -d '[:space:]' || true)
-  HEAD_PKG_VERSION=$(read_version HEAD)
-  # Compare the numeric triple only. Heading labels carry suffixes that
-  # package.json never does — `## [0.3.0-Beta]` against a manifest reading
-  # "0.3.0" is a real, passing shape (Rule 1 allows it explicitly), so a
-  # literal string compare here would reject a correct promotion.
-  ADDED_TRIPLE="${ADDED_HEADING%%-*}"
-
   RULE3_FAIL=""
   if [[ "$HEADING_COUNT" -gt 1 ]]; then
     RULE3_FAIL="it adds ${HEADING_COUNT} version headings ($(printf '%s' "$NEW_HEADINGS" | tr '\n' ' ')) and a promotion adds exactly one"
@@ -213,8 +234,8 @@ if [[ -n "$NEW_HEADINGS" ]]; then
     RULE3_FAIL="'## [Prerelease]' was empty at the merge base, so there was nothing to promote"
   elif [[ -n "$HEAD_UNREL" ]]; then
     RULE3_FAIL="'## [Prerelease]' is still populated at HEAD — a promotion empties it"
-  elif [[ "$HEAD_PKG_VERSION" != "$ADDED_TRIPLE" ]]; then
-    RULE3_FAIL="the added heading is [${ADDED_HEADING}] but VERSION is ${HEAD_PKG_VERSION}"
+  elif ! heading_matches_version "$ADDED_HEADING" "$NEW_VERSION"; then
+    RULE3_FAIL="the added heading is [${ADDED_HEADING}] but VERSION is ${NEW_VERSION}"
   fi
 
   if [[ -n "$RULE3_FAIL" ]]; then
@@ -413,43 +434,28 @@ if [[ -n "$BAD_HEADINGS" ]]; then
 fi
 
 # ── Rule 1: version bump requires a matching section at HEAD ─────────────────
-# sed parse (not jq) for portability with the hermetic test suite (macOS).
-OLD_VERSION=$(read_version "${MERGE_BASE}")
-OLD_VERSION="${OLD_VERSION:-0.0.0}"
-NEW_VERSION=$(read_version HEAD)
-NEW_VERSION="${NEW_VERSION:-0.0.0}"
-
 if [[ "$OLD_VERSION" == "$NEW_VERSION" ]]; then
   echo "PASS: no version change (${OLD_VERSION})."
   exit 0
 fi
 
 # Downgrade (revert PR): the target version's section already exists — pass.
-# ASSUMPTION (deliberate): VERSION values are plain x.y.z triples — the
-# repo has never shipped a suffixed manifest version (suffixes like "-Beta"
-# exist only in CHANGELOG heading labels). `sort -V` orders "0.2.0-Beta" BELOW
-# "0.2.0", so a hypothetical plain→suffixed bump would misread as a downgrade;
-# with plain triples the comparison is exact. `sort -V` also requires GNU-ish
-# sort (present on ubuntu-latest CI and modern macOS for the local test suite).
-# `head -1` KEPT here, deliberately, where every other site in this file moved to
-# first_line. sort cannot emit a line until it has read all of its input, so it
-# writes its two-line result once and the first write into head always lands —
-# there is no second write to take SIGPIPE. The race needs a producer that is
-# still writing when head exits; sort structurally is not one.
-LOWER=$(printf '%s\n%s\n' "$NEW_VERSION" "$OLD_VERSION" | sort -V | head -1)
-if [[ "$LOWER" == "$NEW_VERSION" ]]; then
+NEW_SORT_KEY=$(version_sort_key "$NEW_VERSION")
+OLD_SORT_KEY=$(version_sort_key "$OLD_VERSION")
+LOWER=$(printf '%s\n%s\n' "$NEW_SORT_KEY" "$OLD_SORT_KEY" | LC_ALL=C sort -V | first_line)
+if [[ "$LOWER" == "$NEW_SORT_KEY" ]]; then
   echo "PASS: version downgrade ${OLD_VERSION} -> ${NEW_VERSION} (revert); no new entry required."
   exit 0
 fi
 
-NEW_ESC=$(printf '%s' "$NEW_VERSION" | sed 's/\./\\./g')
-# grep WITHOUT -q (see Rule 2 note): with -q, a match near the top of a large
-# CHANGELOG SIGPIPEs `git show` under pipefail and the pipeline reads as FAIL
-# despite the section existing (found live on PR #2034's own bump commit).
-if git show HEAD:CHANGELOG.md 2>/dev/null | grep -E "^## \[${NEW_ESC}(-[A-Za-z0-9.]+)?\]" >/dev/null; then
-  echo "PASS: version bump ${OLD_VERSION} -> ${NEW_VERSION} has a matching CHANGELOG.md section."
-  exit 0
-fi
+HEADINGS=$(git show HEAD:CHANGELOG.md 2>/dev/null \
+  | sed -nE 's/^## \[([0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?)\].*/\1/p' || true)
+while IFS= read -r heading; do
+  if heading_matches_version "$heading" "$NEW_VERSION"; then
+    echo "PASS: version bump ${OLD_VERSION} -> ${NEW_VERSION} has a matching CHANGELOG.md section."
+    exit 0
+  fi
+done <<< "$HEADINGS"
 
 echo "FAIL: version bumped ${OLD_VERSION} -> ${NEW_VERSION} but CHANGELOG.md has no '## [${NEW_VERSION}]' section at HEAD." >&2
 echo "Add a Keep-a-Changelog entry for ${NEW_VERSION} (see the entry rules at the top of CHANGELOG.md)." >&2

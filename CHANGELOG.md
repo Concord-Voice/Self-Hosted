@@ -32,6 +32,14 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [0.4.1] - 2026-11-30
 
+The bundled MinIO image fixes nine security advisories in its Go dependencies.
+
+### Security
+
+- **Storage:** Updated bundled MinIO for new installs and upgrades. The image updates Apache Thrift, jsonparser, Go NTLMSSP, Paho MQTT, the MongoDB Go driver, Go SSH, and edwards25519 ([#505](https://github.com/Concord-Voice/Self-Hosted/pull/505)).
+
+## [0.4.1-beta.1] - 2026-11-30
+
 Factor removal, SSO unlinking and trust, account erasure, ownership transfer
 and admin creation now require a fresh, route-bound proof, and new backup codes
 are stored as salted Argon2id hashes. The server also returns stored E2EE format

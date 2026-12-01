@@ -99,8 +99,20 @@ Its runtime index is
 `sha256:19933ca8355fb1c2470f30ef75e799e166b95b968bdc5c39853d70e6bf63c5f3`
 and corresponding source is
 `sha256:2d225f7e8a8216c1c394c7209f3c558d4eba12d384ca3ae0f258800986e68787`.
-Anonymous pulls verified that pair and its source/runtime binding. The shared
-Compose consumer still pins `823f9aa2bd62`; publication did not update it.
+Anonymous pulls verified that pair and its source/runtime binding. That
+publication left the shared Compose consumer on `823f9aa2bd62`.
+
+Protected Self-Hosted main [run 46449528124](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46449528124)
+published `083ea5733a2d`. Anonymous digest reads verified both artifacts
+and the source artifact's runtime binding. Self-Hosted Compose pins the verified
+runtime index. The source artifact retains the recipe from the publisher run.
+
+| Published artifact | OCI digest |
+| --- | --- |
+| Runtime index | `sha256:c5be4e047d92b57dd6d67d6339c08a91c7dcc7358e632b74019c51294ee9cc0f` |
+| Corresponding source | `sha256:3f1cfe403dece9c9821fed307489f87fcf3d36b94e11c0e4b86ca56f0f8099ec` |
+| Runtime linux/amd64 | `sha256:3a9e8d1b1cbc74b299711c527187129de1afd306190dd0a1319c18b39a392db2` |
+| Runtime linux/arm64 | `sha256:01367ca7a9ae8a91dc6bde7714045e6e7e15e26dd8ab6643a002baf0879c480a` |
 
 The successor retains the AMQP, go-jose/v4 and x/net updates from the
 unpublished `c7d942fa5280` recipe. It updates the compiler to Go 1.26.11
@@ -478,32 +490,31 @@ included.
 
 ## Not-affected record
 
-`infrastructure/docker/minio/minio.openvex.json` is an OpenVEX v0.2.0 record
-for the six residual findings listed above. Each statement is `not_affected`
-with justification `vulnerable_code_not_present`, and its impact statement names
-the package or symbol that is absent from the binary and the date it was
-measured.
+`infrastructure/docker/minio/minio.openvex.json` records five Go findings
+for the published `083ea5733a2d` derivative. Both exact child images were
+scanned with Trivy 0.76.2. Their binaries contain Prometheus histogram and
+ChaCha20-Poly1305 code, while function-table checks found no affected
+Prometheus web or remote-storage code and no OpenPGP code. The five
+statements identify four Prometheus v0.303.0 findings and GO-2026-5932
+at x/crypto v0.58.0. With this VEX, the exact-child Go-library scan reports
+zero rows on each platform.
 
-Each statement names exactly two products: the amd64 and arm64 platform images
-of the derivative still pinned by the Compose consumer,
-`RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62`, by digest
-(`pkg:oci/minio@sha256:<digest>?repository_url=ghcr.io/concord-voice/minio`). The
-products are bound to those digests because a statement measured on one binary
-must not suppress its finding on a later image. A product naming the whole
-repository did exactly that: a rebuild that links the vulnerable code at the
-same module version stayed suppressed, which was reproduced with Trivy. The
-GO-2026-5932 statement lists only `x/crypto` v0.55.0, the version measured on
-the published image.
+The prepublication full-image scan reported 105 OS findings per
+platform.
 
-The record suppresses nothing on any other image. That includes the
-multi-platform index digest and this derivative once it is published. Against
-the registry with Trivy 0.74.0, all six findings were suppressed on each child
-digest, none on the index digest, and none with a wrong-digest control. When a
-new derivative is published, the consumer PR adds that derivative's platform
-digests and the measured subcomponent versions, after measuring the published
-binaries. For this candidate that requires measuring the `x/crypto` v0.58.0
-subcomponent before deciding whether the existing statement still applies. The steps are in
-[the runbook](../../../docs/runbooks/refresh-minio-image.md#3a-vex-verification).
+The six existing statements stay scoped to the `823f9aa2bd62` rollout
+and its two measured child digests, including its OpenTelemetry row and
+GO-2026-5932 at x/crypto v0.55.0. Trivy 0.74.0 suppressed those six findings
+on each corresponding child and left them visible when scanning the index
+or using a wrong-digest control.
+
+Each statement binds its advisory and exact module version to the two
+measured platform image digests for that release
+(`pkg:oci/minio@sha256:<digest>?repository_url=ghcr.io/concord-voice/minio`).
+A repository-wide product suppressed a build that linked vulnerable code
+at the same module version, as reproduced with Trivy. Follow the
+[VEX verification runbook](../../../docs/runbooks/refresh-minio-image.md#3a-vex-verification)
+for each new release.
 
 Every subcomponent is pinned to an exact module version
 (`pkg:golang/<module>@<version>`). Trivy matches only that version, so a

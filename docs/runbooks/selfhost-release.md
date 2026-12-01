@@ -41,19 +41,94 @@ media-frame v6 constant but predates the owned-server preview introduced by
 source preflight evidence; it neither changes this hold nor authorizes a tag,
 archive, draft, or publication update.
 
+After the guest bootstrap fix, the protected Ubuntu retest reached the
+installer and produced a validated failure receipt for the same archive.
+[Retest `46471959338`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46471959338/attempts/1).
+
+## v0.4.1-beta.1 publication decision
+
+**2026-11-30 — HOLD.** Keep the beta in draft until
+[#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) passes.
+Release-Ops verified the candidate and created the GitHub draft.
+
+- Tag `v0.4.1-beta.1` points to `5a13ba1ec540fdfbd39c7d8c6040ba7864f9d768`.
+- The SHA-256 of the official `concord-selfhost-0.4.1-beta.1.tar.gz` is
+  `b9552f4fce742b71f40dc01960df4618a69a705029ca82dd74e993e8217e16e2`.
+  The archive, manifest, checksums, and SBOM passed attestation verification
+  against the exact tag, source SHA, and build attempt.
+  [Release build `46478904623`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46478904623/attempts/1),
+  [artifact `15406238483`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46478904623/artifacts/15406238483).
+- An independent build from the tagged tree reproduced the uncompressed tar
+  byte for byte at SHA-256
+  `cd4e5d3e1924b17895b236be134c8e2a652396d4c14ffbdd4484e14813608048`
+  and the manifest at SHA-256
+  `d7edb729e978358854892cc1776a954152389b4e37dcd34a15493326847b1cb2`.
+  Gzip output can vary across compressor builds. Bind acceptance evidence to
+  the official compressed archive digest above.
+
+| Acceptance check | Result |
+|---|---|
+| Protected-main Ubuntu 24.04 amd64 acceptance | Failed at `render/port_posture` with `COMMAND_FAILED` after the host prerequisites and invalid installer input checks passed. The cause is unverified. The run recorded no runtime checks. [Run `46479359118`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/attempts/1) · [Validated failure artifact `15406789905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/artifacts/15406789905) |
+| Local Ubuntu 24.04 arm64 installer | The exact archive passed preflight, rejected invalid input, wrote a mode-0600 `.env`, and refused immediate reinstall without changing it. The VM initially had a DNS client occupying a required UDP port. Reserving the media UDP ranges for application listeners and releasing the existing DNS socket cleared the conflict. |
+| Local runtime and Desktop | All seven services started on a 16 GiB VM. Verified nginx API and media signaling, media readiness protocol 4, and the served coturn TLS leaf. Two isolated dev clients selected Self-Hosted and reached sign-in. |
+| Local firewall and temporary ingress | UFW was active with the documented rules and scoped SSH. IPv4 Docker DNAT carried the expected media and TURN ports. The app HTTP ports were loopback-only, and datastore ports were unpublished. A temporary Cloudflare hostname resolved publicly and returned both nginx and control-plane HTTPS health. The tunnel was stopped. |
+| Public ingress and firewall | Awaiting reviewed ingress evidence and provider firewall, NAT, DNS, and external listener observations on a disposable public host. |
+| Public lifecycle | Awaiting the remaining [public acceptance checks](selfhost-public-acceptance.md), including Desktop client checks and an archive update, backup, and recovery rehearsal. |
+
+The protected retest of the same beta archive used workflow source
+`d4481d90612d7d2d42df2376cfb22b564fdd474b` after
+[#499](https://github.com/Concord-Voice/Self-Hosted/pull/499) and
+[#500](https://github.com/Concord-Voice/Self-Hosted/pull/500). Host and tool
+checks and the invalid-answer check passed. The valid install reached the
+then-current 30-second limit and recorded `render/installer_timeout` with
+`COMMAND_FAILED`. The run ended before runtime checks. Public checks remain
+unverified. [Retest `46501622254`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46501622254/attempts/1) · [Validated failure artifact `15419862394`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46501622254/artifacts/15419862394)
+
+With the 180-second installer limit and 12 GiB guest, the protected retry of
+the same attested beta archive passed the valid install, capacity, port posture,
+coturn mount, and local render and preparation checks. Both attempts used
+workflow source `68115acbd7c91833702bf2872e3ee2aedb683c74` and failed at
+`observe/startup_dependencies` with `COMMAND_FAILED`. The cause remains
+unverified. The validated receipts are retained privately and bind both results
+to release build `46478904623`, attempt 1, and the source SHA and official
+archive digest above. The first receipt came from artifact `15423019884`.
+[Retest `46511340810`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46511340810/attempts/1) · [Attempt 2](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46511340810/attempts/2) · [Validated attempt 2 artifact `15424992633`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46511340810/artifacts/15424992633) · [Guest profile #501](https://github.com/Concord-Voice/Self-Hosted/pull/501)
+
+Two runs of the same archive using workflow source
+`44c20abe30a03499c588d1389d3d4f6d6ad018fb` passed the installer, Compose
+checks and missing-TLS refusal. Both failed during the subsequent local
+certificate provisioning command, recorded as `render/coturn_mount` with
+`COMMAND_FAILED`. The receipts did not distinguish a deadline exit from
+another command failure. Both runs stopped before nginx activation and
+dependency startup. [First validated receipt `15430318249`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46527175513/artifacts/15430318249) · [Second validated receipt `15431917725`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46529334283/artifacts/15431917725)
+
+With the expanded TLS provisioning allowance, protected run `46541297973`
+passed local TLS preparation and stock nginx activation for the same archive.
+It then stopped at `observe/startup_dependencies` with `COMMAND_FAILED`.
+In a local Ubuntu amd64 rehearsal of the same archive, the same last stage
+marker preceded the shipped lifecycle guard refusing a fallback deployment
+lock created with mode `0664` under login umask `0002`. The local rehearsal
+identified the lock mode directly. The protected receipt only names the
+startup stage. [TLS harness fix #504](https://github.com/Concord-Voice/Self-Hosted/pull/504) · [Validated protected receipt `15436678982`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46541297973/artifacts/15436678982)
+
+The beta evidence is retained in the private release-evidence directory under
+`selfhost74-beta-readiness/v0.4.1-beta.1`.
+
 ## What the tag builds
 
 `.github/workflows/release.yml` runs on a `v*` tag push. It:
 
 1. Runs the IOC supply-chain scan.
 2. Runs `scripts/release/check-release-tag.sh`. The tag must be `v` plus the
-   root `VERSION` file (one `X.Y.Z` line, surrounding whitespace ignored), and
-   the tagged commit must be on `main`.
+   root `VERSION` file. Use `X.Y.Z` for a stable release or `X.Y.Z-beta.N` for
+   a beta, with `N` a positive integer. The version can contain up to 32
+   characters. The tagged commit must be on `main`.
 3. Exports the tracked files at the tagged commit with `git archive`, then runs
    `scripts/release/selfhost-bundle.py build` and `verify`. The outputs are
    `concord-selfhost-<version>.tar.gz`, `selfhost-manifest.json` and
-   `SHA256SUMS`. The archive is deterministic: sorted paths, owner 0:0, modes
-   0644/0755, and the commit time as every member's mtime. The manifest
+   `SHA256SUMS`. The tar payload is deterministic, with sorted paths, owner 0:0, modes
+   0644/0755, and the commit time as every member's mtime. The attestation
+   identifies the compressed archive produced by the release build. The manifest
    (`selfhost-bundle/v2`) records the version, tag, source SHA and the SHA-256
    of every file.
 4. In a separate job with no `id-token`, scans the same exported tree with
@@ -87,9 +162,10 @@ rehearse and record the exact prior and target pair for the update gate.
 3. The Release Trigger App reports the successful run to the release
    pipeline, which checks each file's attestation against this workflow at
    the tag and SHA, then opens an **unsigned draft** release.
-4. The pipeline's signing step fails closed until its signing steps exist.
-   A release published before fresh-host acceptance must say in its docs and
-   notes that installing it is not supported.
+4. Keep the draft on hold until the exact attested archive passes the fresh-host
+   and public acceptance checklist. Record the evidence and decision before
+   dispatching **Publish Self-Hosted** in Release-Ops. The publisher verifies
+   the uploaded asset digests and publishes a beta as a GitHub prerelease.
 
 ## Checking a bundle by hand
 
@@ -127,7 +203,7 @@ genuine.
 |---|---|---|
 | `tag vX does not match VERSION Y` | The tag and `VERSION` differ | Delete the tag and tag the commit whose `VERSION` matches. |
 | `<sha> is not on main` | Tagged a branch commit | Tag the merged commit on `main`. |
-| `VERSION must be one X.Y.Z line` | Prefix, suffix or extra text in `VERSION` | Fix `VERSION` through a PR. |
+| `VERSION must be one X.Y.Z or X.Y.Z-beta.N line` | `VERSION` uses an unsupported format or exceeds 32 characters | Fix `VERSION` through a PR. |
 | `<file>.cdx.json: missing npm …` or `missing golang …` | syft did not catalog a locked package (a syft upgrade or a config change) | Fix the syft version or options in `release.yml` through a PR, then re-tag. |
 | `cannot check: … replace is not modelled` or `lockfile version … is not 2 or 3` | A `go.mod` `replace` or an old lockfile in the tree | Extend `check-selfhost-sbom.py` to model it, through a PR. |
 | `sha256sum: WARNING: 1 computed checksum did NOT match` in the SBOM job | The syft download does not match the pinned checksum | Do not change the checksum to the new value. Check the syft release, then pin a version and checksum through a PR. |

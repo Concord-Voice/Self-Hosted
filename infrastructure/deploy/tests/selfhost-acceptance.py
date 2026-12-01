@@ -44,6 +44,7 @@ def _controller_phase_context(output: str) -> str:
         "voice-enforcement-rollout: starting the new media-plane": "startup_mp_ready",
         "voice-enforcement-rollout: waiting for media-plane liveness": "startup_mp_liveness",
         "voice-enforcement-rollout: waiting for media-plane protocol 3 readiness": "startup_mp_protocol",
+        "voice-enforcement-rollout: waiting for media-plane protocol 4 transport capability": "startup_mp_protocol",
         "voice-enforcement-rollout: activating durable enforcement": "startup_enforcement",
         "voice-enforcement-rollout: completed": "startup_postcheck",
     }
@@ -217,6 +218,36 @@ def _installer_failure_context(result: CommandResult) -> str:
     return next(iter(contexts)) if len(contexts) == 1 else fallback
 
 
+_INSTALLER_PREFLIGHT_CHECKS = ("os", "docker", "resources", "logrotate", "ports")
+_ATTESTED_RENDER_DIAGNOSTICS = {"installer_timeout", "tls_provision_command", "tls_provision_timeout"} | {
+    f"installer_preflight_{name}" for name in _INSTALLER_PREFLIGHT_CHECKS
+}
+
+
+def _installer_preflight_failure_context(result: CommandResult) -> str | None:
+    """Project a single failed check from a subsequent read-only observation."""
+    if result.returncode != 2 or len(result.stdout) > 512:
+        return None
+    try:
+        report = _unique_json(result.stdout.encode("utf-8"))
+    except (AcceptanceError, ValueError):
+        return None
+    if (not isinstance(report, dict) or report.keys() != {"schema", "checks", "ok"}
+            or type(report["schema"]) is not int or report["schema"] != 1 or report["ok"] is not False):
+        return None
+    checks = report["checks"]
+    if not isinstance(checks, list) or len(checks) != len(_INSTALLER_PREFLIGHT_CHECKS):
+        return None
+    failed = []
+    for name, check in zip(_INSTALLER_PREFLIGHT_CHECKS, checks):
+        if (not isinstance(check, dict) or check.keys() != {"name", "ok"}
+                or check["name"] != name or type(check["ok"]) is not bool):
+            return None
+        if check["ok"] is False:
+            failed.append(name)
+    return f"installer_preflight_{failed[0]}" if len(failed) == 1 else None
+
+
 class SubprocessExecutor:
     """Run bounded child commands with a small, clean environment."""
 
@@ -295,6 +326,11 @@ _SELECTED = frozenset({
     "control-plane", "media-plane",
 })
 _PUBLIC_SELECTED = _SELECTED - {"ops-agent"}
+_STARTUP_DEPENDENCIES = frozenset({"postgres", "redis", "nats"})
+_ATTESTED_DEPENDENCY_DIAGNOSTICS = {
+    "startup_dependencies_absent", "startup_dependencies_partial",
+    "startup_dependencies_multiple_not_ready", "startup_dependencies_diag_unavailable",
+} | {f"startup_dependencies_{service}_not_ready" for service in _STARTUP_DEPENDENCIES}
 _NO_PORTS = frozenset({"postgres", "redis", "nats", "minio", "ops-agent"})
 _HEALTHY = frozenset({"postgres", "redis", "nats", "coturn", "control-plane", "media-plane"})
 _LIVE_STATE_ASSERTIONS = {
@@ -609,7 +645,7 @@ _ASSERTIONS = set(_LIVE_STATE_ASSERTIONS.values()) | {"host_floors", "host_capac
                "startup_mp_diag_limit", "startup_mp_diag_invalid",
                "startup_mp_diag_identity", "startup_mp_diag_unavailable",
                "startup_enforcement", "startup_remainder",
-               "startup_postcheck", "startup_timeout"}
+               "startup_postcheck", "startup_timeout"} | _ATTESTED_RENDER_DIAGNOSTICS | _ATTESTED_DEPENDENCY_DIAGNOSTICS
 _STATUSES = {"PASS", "FAIL", "BLOCKED", "UNVERIFIED"}
 _CODES = {"OK", "HOST_FLOOR_INVALID", "HOST_CAPACITY_INVALID", "TOOL_VERSION_INVALID", "RENDER_INVALID",
           "RENDERED_MODEL_INVALID", "RENDERED_IDENTITY_INVALID",
@@ -664,7 +700,9 @@ _ATTESTED_SUCCESS_CHECKS = Counter({
     ("lifecycle", "plain_down_preserves_volumes"): 1,
     ("privacy", "evidence_safety"): 2,
 })
-_RELEASE_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+_LEGACY_RELEASE_VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+_ATTESTED_RELEASE_VERSION_RE = re.compile(_LEGACY_RELEASE_VERSION + r"(?:-beta\.[1-9][0-9]*)?")
+_LEGACY_RELEASE_VERSION_RE = re.compile(_LEGACY_RELEASE_VERSION)
 
 
 def _canonical_hex(value: Any, length: int) -> bool:
@@ -688,7 +726,7 @@ def _bundle_claims(value: dict, code: str) -> None:
 
 def _attested_bundle_claims(value: dict, code: str) -> None:
     version = value["version"]
-    if (not isinstance(version, str) or not _RELEASE_VERSION_RE.fullmatch(version)
+    if (not isinstance(version, str) or len(version) > 32 or not _ATTESTED_RELEASE_VERSION_RE.fullmatch(version)
             or value["tag"] != f"v{version}"):
         _fail(code)
     if any(not _canonical_hex(value[key], 40) for key in ("source_sha", "acceptance_sha")):
@@ -763,6 +801,7 @@ def verify_bundle_identity(path: Path, workspace: Path) -> tuple[dict, set[str]]
             archive_bytes, manifest_bytes = _attested_artifacts(identity, code)
             manifest_schema = "selfhost-bundle/v2"
             tag_prefix = "v"
+            version_pattern = _ATTESTED_RELEASE_VERSION_RE
             identity_keys = {"source_sha", "version", "tag"}
         elif schema == "selfhost-bundle-identity/v1":
             _mapping(identity, code, _BUNDLE_KEYS, _BUNDLE_KEYS)
@@ -776,13 +815,14 @@ def verify_bundle_identity(path: Path, workspace: Path) -> tuple[dict, set[str]]
             manifest_bytes = _regular_bytes(Path(identity["manifest_path"]))
             manifest_schema = "selfhost-bundle/v1"
             tag_prefix = "selfhost-v"
+            version_pattern = _LEGACY_RELEASE_VERSION_RE
             identity_keys = {"alpha_sha", "public_sha"}
         else:
             _fail(code)
         keys = {"schema", "tag", "version", "root", "profile", "files"} | identity_keys
         manifest = _mapping(_unique_json(manifest_bytes), code, keys, keys)
         version = manifest["version"]
-        if (not isinstance(version, str) or not _RELEASE_VERSION_RE.fullmatch(version)
+        if (not isinstance(version, str) or not version_pattern.fullmatch(version)
                 or manifest["schema"] != manifest_schema
                 or manifest["tag"] != tag_prefix + version
                 or manifest["root"] != "concord-selfhost-" + version
@@ -889,6 +929,14 @@ def _validate_evidence(record: dict) -> dict:
         if (any(not isinstance(check[k], str) for k in ("stage", "assertion", "status", "code"))
                 or check["stage"] not in _STAGES or check["assertion"] not in _ASSERTIONS
                 or check["status"] not in _STATUSES or check["code"] not in _CODES):
+            _fail("EVIDENCE_INVALID")
+        if (check["assertion"] in _ATTESTED_RENDER_DIAGNOSTICS
+                and (schema != _ATTESTED_EVIDENCE_SCHEMA or check["stage"] != "render"
+                     or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
+            _fail("EVIDENCE_INVALID")
+        if (check["assertion"] in _ATTESTED_DEPENDENCY_DIAGNOSTICS
+                and (schema != _ATTESTED_EVIDENCE_SCHEMA or check["stage"] != "observe"
+                     or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
             _fail("EVIDENCE_INVALID")
         normalized_checks.append({k: check[k] for k in ("stage", "assertion", "status", "code")})
     return {"schema": schema, **{key: record[key] for key in identity_keys},
@@ -1010,6 +1058,10 @@ _SELECTED_FILES = (*_BASE_FILES, "docker-compose.selfhost.yml")
 _SERVICES = frozenset({"postgres", "redis", "nats", "coturn", "minio", "ops-agent",
                        "control-plane", "media-plane"})
 _HOST_TIMEOUT = 30
+# Allow the valid installer to complete under software emulation.
+_ATTESTED_INSTALL_TIMEOUT = 180
+# The shipped local mode generates an RSA-4096 key before delivering the pair.
+_ATTESTED_TLS_PROVISION_TIMEOUT = 180
 _PRIVILEGED_TIMEOUT_RESERVE = 10
 # Fixed isolated root launcher; neither command text nor deadline is evaluated.
 # GNU timeout owns the privileged foreground group and escalates before the
@@ -1046,6 +1098,12 @@ _INSPECT_TEMPLATE = (
     '"Health":{{with (index .State "Health")}}{"Status":{{json .Status}}}{{else}}null{{end}}},'
     '"Mounts":{{json .Mounts}},'
     '"NetworkSettings":{"Ports":{{json .NetworkSettings.Ports}}}}'
+)
+_DEPENDENCY_SNAPSHOT_TEMPLATE = (
+    '{"id":{{json .ID}},"name":{{json .Names}},'
+    '"project":{{json (.Label "com.docker.compose.project")}},'
+    '"service":{{json (.Label "com.docker.compose.service")}},'
+    '"state":{{json .State}},"health":{{json .HealthStatus}}}'
 )
 
 
@@ -1574,9 +1632,21 @@ class AcceptanceRunner:
             "CFG_STORAGE_MODE=bundled\n", encoding="utf-8")
         answers.chmod(0o600)
         installer = str(self.workspace / "infrastructure/deploy/install-selfhost.sh")
-        installed = self._execute(["bash", installer, "--env-file", str(answers)])
+        attested = self.bundle_identity is not None and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA
+        install_timeout = _ATTESTED_INSTALL_TIMEOUT if attested else _HOST_TIMEOUT
+        try:
+            installed = self._execute(["bash", installer, "--env-file", str(answers)], timeout=install_timeout)
+        except AcceptanceError as exc:
+            if attested and exc.code == "COMMAND_FAILED" and exc.returncode == 124:
+                self.assertion = "installer_timeout"
+            raise
         if installed.returncode != 0:
-            self.assertion = _installer_failure_context(installed)
+            if attested and installed.returncode == 124:
+                self.assertion = "installer_timeout"
+            else:
+                self.assertion = _installer_failure_context(installed)
+                if attested and installed.returncode > 0 and self.assertion == "port_posture":
+                    self.assertion = self._diagnose_installer_preflight(installer) or self.assertion
             raise AcceptanceError("COMMAND_FAILED", installed.returncode)
         mode = env_file.stat().st_mode & 0o777
         if mode != 0o600 or env_file.is_symlink():
@@ -1593,6 +1663,14 @@ class AcceptanceRunner:
         # Keep no answer-file copy after the shipped installer has consumed it.
         answers.unlink(missing_ok=True)
         invalid.unlink(missing_ok=True)
+
+    def _diagnose_installer_preflight(self, installer: str) -> str | None:
+        # A secondary observation cannot replace the original failure or its status.
+        try:
+            result = self._execute(["bash", installer, "--preflight-only", "--json"], timeout=_HOST_TIMEOUT)
+        except AcceptanceError:
+            return None
+        return _installer_preflight_failure_context(result)
 
     def _compose_model(self) -> dict:
         self.stage, self.assertion = "render", "selected_stack"
@@ -1668,9 +1746,66 @@ class AcceptanceRunner:
                     self.assertion = context
                 if self.assertion == "startup_mp_liveness":
                     self.assertion = self._media_start_failure_context()
+                elif (context == "startup_dependencies" and result.returncode > 0
+                      and self.stage == "observe" and self.bundle_identity is not None
+                      and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA):
+                    observation = self._dependency_start_failure_observation()
+                    if observation is not None:
+                        self._record(self.stage, observation, "FAIL", "COMMAND_FAILED")
                 raise AcceptanceError("COMMAND_FAILED", result.returncode)
             return result
         return self._run(command, timeout=timeout)
+
+    def _dependency_start_failure_observation(self) -> str | None:
+        """Collect one private project snapshot after a failed dependency start."""
+        unavailable = "startup_dependencies_diag_unavailable"
+        try:
+            project = self._project_name()
+            result = self._execute(
+                ["docker", "ps", "-a", "--no-trunc", "--filter",
+                 f"label=com.docker.compose.project={project}", "--format", _DEPENDENCY_SNAPSHOT_TEMPLATE],
+                timeout=8)
+            if (result.returncode != 0 or result.stderr
+                    or len(result.stdout) > 8192 or len(result.stdout.encode("utf-8")) > 8192):
+                return unavailable
+            lines = result.stdout.removesuffix("\n").split("\n") if result.stdout else []
+            if len(lines) > len(_PUBLIC_SELECTED):
+                return unavailable
+            rows = [_unique_json(line.encode("utf-8")) for line in lines]
+        except (AcceptanceError, ValueError, RecursionError):
+            return unavailable
+
+        ids, services = set(), set()
+        dependencies = {}
+        keys = {"id", "name", "project", "service", "state", "health"}
+        for row in rows:
+            if (not isinstance(row, dict) or row.keys() != keys
+                    or not all(isinstance(value, str) for value in row.values())):
+                return unavailable
+            ident, service = row["id"], row["service"]
+            state, health = row["state"], row["health"]
+            if (not re.fullmatch(r"[0-9a-f]{64}", ident) or ident in ids
+                    or row["project"] != project or service not in _PUBLIC_SELECTED or service in services
+                    or row["name"] != f"concordvoice-{service}" or state not in _CONTAINER_STATES
+                    or health not in {"", "none", "starting", "healthy", "unhealthy"}):
+                return unavailable
+            ids.add(ident)
+            services.add(service)
+            if service in _STARTUP_DEPENDENCIES:
+                if state == "running" and health in {"", "none"}:
+                    return unavailable
+                dependencies[service] = state == "running" and health == "healthy"
+
+        not_ready = [service for service, ready in dependencies.items() if not ready]
+        if len(not_ready) > 1:
+            return "startup_dependencies_multiple_not_ready"
+        if not_ready:
+            return f"startup_dependencies_{not_ready[0]}_not_ready"
+        if not dependencies:
+            return "startup_dependencies_absent"
+        if dependencies.keys() != _STARTUP_DEPENDENCIES:
+            return "startup_dependencies_partial"
+        return None
 
     def _media_start_failure_context(self) -> str:
         """Best-effort owned metadata; diagnostics never replace startup failure."""
@@ -1784,9 +1919,20 @@ class AcceptanceRunner:
         self._expect_refusal(
             ["bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"), "up"],
             "self-host TLS material refused", "GUARD_TLS_INVALID", "render", "coturn_mount")
-        self._run(["sudo", "-n", "bash",
-                   str(self.workspace / "infrastructure/deploy/provision-cert.sh"),
-                   "local", "--host", "ci-selfhost.example.test", "--ip", "127.0.0.1"])
+        provision = ["sudo", "-n", "bash",
+                     str(self.workspace / "infrastructure/deploy/provision-cert.sh"),
+                     "local", "--host", "ci-selfhost.example.test", "--ip", "127.0.0.1"]
+        if self.bundle_identity is None or self.bundle_identity["schema"] != _ATTESTED_IDENTITY_SCHEMA:
+            self._run(provision)
+            return
+
+        try:
+            self._run(provision, timeout=_ATTESTED_TLS_PROVISION_TIMEOUT)
+        except AcceptanceError as error:
+            if error.code == "COMMAND_FAILED":
+                self.assertion = ("tls_provision_timeout" if error.returncode == 124
+                                  else "tls_provision_command")
+            raise
 
     def _activate_nginx(self) -> None:
         """Install and activate the host vhost rendered by the shipped installer."""
@@ -1907,14 +2053,14 @@ class AcceptanceRunner:
 
     def _route(self, url: str, expected: str | dict[str, Any] | None, label: str,
                *, required_fields: dict[str, type] | None = None,
-               exact_fields: bool = False) -> None:
+               exact_fields: bool = False, trust_cert: str = _LOCAL_CERT) -> None:
         self.stage, self.assertion = "observe", "local_only"
         curl = ["curl", "--silent", "--show-error", "--include", "--max-time",
                 str(_ROUTE_TIMEOUT), "--http1.1"]
         if url.startswith("https://"):
             host = url.split("/", 3)[2]
             curl.extend(["--resolve", f"{host}:443:127.0.0.1", "--cacert",
-                         _LOCAL_CERT])
+                         trust_cert])
         curl.append(url)
         result = self._run(curl, timeout=_ROUTE_TIMEOUT + 5)
         lines = result.stdout.splitlines()
@@ -1964,10 +2110,30 @@ class AcceptanceRunner:
         if not status_line.startswith("HTTP/1.1 200") or not body_valid:
             _fail("ROUTE_INVALID")
 
-    def _tls_leaf(self) -> None:
+    def _copy_attested_local_cert(self) -> str:
+        """Read only the public leaf across the provisioner's private directory boundary."""
+        self.stage, self.assertion = "observe", "served_tls_leaf"
+        if self.scratch is None:
+            _fail("TLS_LEAF_INVALID")
+        pem = self._run(["sudo", "-n", "openssl", "x509", "-in", _LOCAL_CERT,
+                         "-outform", "PEM"]).stdout
+        if len(pem) > 16384 or not re.fullmatch(
+                r"-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/]{1,64}={0,2}\n)+-----END CERTIFICATE-----\n",
+                pem):
+            _fail("TLS_LEAF_INVALID")
+        certificate = Path(self.scratch.name) / "local-ca.pem"
+        try:
+            fd = os.open(certificate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                stream.write(pem)
+        except OSError:
+            _fail("TLS_LEAF_INVALID")
+        return str(certificate)
+
+    def _tls_leaf(self, trust_cert: str) -> None:
         self.stage, self.assertion = "observe", "served_tls_leaf"
         source = self._run(["openssl", "x509", "-in",
-                            _LOCAL_CERT, "-noout",
+                            trust_cert, "-noout",
                             "-fingerprint", "-sha256"])
         source_match = re.search(r"(?i)Fingerprint=([A-F0-9:]+)", source.stdout)
         if not source_match:
@@ -1975,7 +2141,7 @@ class AcceptanceRunner:
         probe_argv = ["openssl", "s_client", "-connect", "127.0.0.1:5349",
                       "-servername", "turn.ci-selfhost.example.test",
                       "-verify_hostname", "turn.ci-selfhost.example.test",
-                      "-CAfile", _LOCAL_CERT,
+                      "-CAfile", trust_cert,
                       "-verify_return_error", "-showcerts"]
         served = self._run(probe_argv, timeout=_ROUTE_TIMEOUT)
         self.stage = "observe"
@@ -1992,21 +2158,30 @@ class AcceptanceRunner:
         # nginx-owned responses prove separate local boundaries.
         cp_health = {"status": "healthy", "service": "control-plane"}
         mp_health = {"status": "healthy", "service": "media-plane"}
+        attested = self.bundle_identity is not None and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA
         self._route("http://127.0.0.1:8080/health", cp_health, "control-local",
                     exact_fields=True)
         self._route("http://127.0.0.1:8080/readyz",
                     {"status": "ready", "service": "control-plane"}, "control-ready",
                     required_fields={"checks": list}, exact_fields=True)
         self._route("http://127.0.0.1:3000/health", mp_health, "media-local")
-        self._route("http://127.0.0.1:3000/readyz",
-                    {"ready": True, "voiceEnforcementProtocol": 3}, "media-ready",
-                    exact_fields=True)
+        if attested:
+            self._route("http://127.0.0.1:3000/readyz",
+                        {"ready": True, "voiceEnforcementProtocol": 4,
+                         "voiceEnforcementTransportOK": True, "voiceEnforcementAdmissionGranted": True},
+                        "media-ready", required_fields={"nodeBootId": str}, exact_fields=True)
+        else:
+            self._route("http://127.0.0.1:3000/readyz",
+                        {"ready": True, "voiceEnforcementProtocol": 3}, "media-ready",
+                        exact_fields=True)
+        trust_cert = self._copy_attested_local_cert() if attested else _LOCAL_CERT
         self._route("https://api.ci-selfhost.example.test/health", cp_health, "nginx-api",
-                    exact_fields=True)
-        self._route("https://api.ci-selfhost.example.test/nginx-health", "ok", "nginx-owned")
+                    exact_fields=True, trust_cert=trust_cert)
+        self._route("https://api.ci-selfhost.example.test/nginx-health", "ok", "nginx-owned",
+                    trust_cert=trust_cert)
         self._route("https://media.ci-selfhost.example.test/socket.io/?EIO=4&transport=polling",
-                    None, "nginx-media")
-        self._tls_leaf()
+                    None, "nginx-media", trust_cert=trust_cert)
+        self._tls_leaf(trust_cert)
         self._record("observe", "local_only", "PASS")
 
     def _database_row(self) -> None:

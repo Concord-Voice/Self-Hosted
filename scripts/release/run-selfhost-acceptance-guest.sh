@@ -27,7 +27,7 @@ profile=$(jq -er '
     | [.version, .acceptance_sha, .acceptance_run_id, .acceptance_run_attempt] | @tsv
 ' "$receipt" 2>/dev/null) || fail 'invalid acceptance receipt'
 IFS=$'\t' read -r version acceptance_sha acceptance_run_id acceptance_run_attempt <<< "$profile"
-[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && ${#version} -le 32 &&
+[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ && ${#version} -le 32 &&
     $acceptance_sha =~ ^[0-9a-f]{40}$ && $acceptance_run_id =~ ^[1-9][0-9]*$ &&
     $acceptance_run_attempt =~ ^[1-9][0-9]*$ ]] || fail 'invalid acceptance identity'
 [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_EVENT_NAME:-} == workflow_dispatch &&
@@ -208,10 +208,20 @@ if ! sudo -n setfacl -m "u:$guest_uid:--x" "$scratch" "$machine" \
     || ! sudo -n setfacl -m "u:$guest_uid:rw-" "$machine/root.qcow2"; then
     fail 'private machine ACL setup failed'
 fi
+# The exact beta exhausted 6 GiB during creation of the Docker UDP publications.
+readonly guest_memory_mib=12288
+readonly runner_reserve_mib=2048
+if ! awk -v guest_mib="$guest_memory_mib" -v reserve_mib="$runner_reserve_mib" '
+    BEGIN { minimum_kib = (guest_mib + reserve_mib) * 1024 }
+    /^MemAvailable:/ { sufficient = $2 ~ /^[0-9]+$/ && $3 == "kB" && $2 >= minimum_kib }
+    END { exit !sufficient }
+' /proc/meminfo; then
+    fail 'insufficient runner memory for the acceptance guest'
+fi
 # No host directories, environment, agent socket, or external listener are connected.
 # shellcheck disable=SC2024 # Open the log as the runner, then pass the file descriptor to QEMU.
 sudo -n -u "$guest_user" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 qemu-system-x86_64 \
-    -accel tcg,thread=multi -cpu max -smp 4 -m 6144 -display none -monitor none \
+    -accel tcg,thread=multi -cpu max -smp 4 -m "$guest_memory_mib" -display none -monitor none \
     -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
     -serial stdio -no-reboot \
     -drive "if=virtio,format=qcow2,file=$machine/root.qcow2" \
@@ -332,6 +342,9 @@ if ! timeout 152m "${remote[@]}" \
     "bash -se -- $bundle $acceptance_sha $acceptance_run_id $acceptance_run_attempt $mode" \
     > "$scratch/acceptance.log" 2>&1 <<'GUEST'; then
 set -euo pipefail
+# An Ubuntu user-private group can give the login shell umask 0002. The
+# packaged fallback deploy lock must not be group- or other-writable.
+umask go-w
 cd "/home/qa/release-run/$1"
 sha=$2 run_id=$3 attempt=$4
 shift 4
