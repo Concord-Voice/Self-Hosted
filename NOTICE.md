@@ -108,10 +108,10 @@ relicensed under CVSL 1.1.
 | --- | --- |
 | Upstream release | `RELEASE.2025-10-15T17-29-55Z` |
 | Upstream commit | `9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a` |
-| Derivative commit | `823f9aa2bd624e7fa0bcc2217c4174d9ed6e1c8a` |
+| Derivative commit | `083ea5733a2d4e5bf086b662d069c845f7240e09` |
 | Upstream license | AGPL-3.0-or-later |
-| Runtime package | `ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62` |
-| Corresponding-source package | `ghcr.io/concord-voice/minio-source:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62` |
+| Runtime package | `ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` |
+| Corresponding-source package | `ghcr.io/concord-voice/minio-source:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` |
 
 The corresponding-source package contains the derivative source archive and
 checksum, the dependency patch and checksum, `go.mod` and `go.sum` checksums,

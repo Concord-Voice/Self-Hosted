@@ -342,6 +342,9 @@ if ! timeout 152m "${remote[@]}" \
     "bash -se -- $bundle $acceptance_sha $acceptance_run_id $acceptance_run_attempt $mode" \
     > "$scratch/acceptance.log" 2>&1 <<'GUEST'; then
 set -euo pipefail
+# An Ubuntu user-private group can give the login shell umask 0002. The
+# packaged fallback deploy lock must not be group- or other-writable.
+umask go-w
 cd "/home/qa/release-run/$1"
 sha=$2 run_id=$3 attempt=$4
 shift 4
