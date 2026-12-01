@@ -80,9 +80,12 @@ Release-Ops verified the candidate and created the GitHub draft.
 | Local Ubuntu 24.04 arm64 installer | The exact archive passed preflight, rejected invalid input, wrote a mode-0600 `.env`, and refused immediate reinstall without changing it. The VM initially had a DNS client occupying a required UDP port. Reserving the media UDP ranges for application listeners and releasing the existing DNS socket cleared the conflict. |
 | Local runtime and Desktop | All seven services started on a 16 GiB VM. Verified nginx API and media signaling, media readiness protocol 4, and the served coturn TLS leaf. Two isolated dev clients selected Self-Hosted and reached sign-in. |
 | Fresh local Ubuntu 24.04 arm64 lifecycle | A separate VM booted from a signed stock image with no existing containers, images, or volumes. With 12 GiB, Docker 29.9.3, Compose 5.5.0, and guest-only UDP reservations, the exact archive passed install, health, status, scoped logs, and STUN. The current protocol-4 observer verified local ingress and the served TURN TLS leaf. Both restart paths preserved the test database row. Plain `down` preserved all four named volumes. Final `down` removed all seven project containers and the observed media and TURN UDP mappings. The VM shut down. |
-| Local same-version backup and recovery | A disposable clone of the passing baseline used the shipped wrapper to back up the exact beta. The backup matched its manifest and the encrypted off-guest copy verified. The wrapper restored the test PostgreSQL row and bundled MinIO object, rotated the signing secret, and returned healthy control-plane and media services. Earlier attempts on a reused rehearsal clone stopped at media readiness. The archive update and public-host recovery checks remain open. |
+| Local same-version backup and recovery | A disposable clone of the passing baseline used the shipped wrapper to back up the exact beta. The backup matched its manifest and the encrypted off-guest copy verified. The wrapper restored the test PostgreSQL row and bundled MinIO object, rotated the signing secret, and returned healthy control-plane and media services. Earlier attempts on a reused rehearsal clone stopped at media readiness. The separate [local archive pair rehearsal](#local-archive-pair-rehearsal) covers the update to v0.4.1. |
 | Local WebSocket budget configuration | The exact beta's bundled control-plane process received one `false`/`100` pair from the durable configuration despite conflicting launcher values. Isolated runs of the same image rejected invalid nonempty values. BYO storage was checked at render time. Public activation and rollback remain open. |
 | Local firewall and temporary ingress | UFW was active with the documented rules and scoped SSH. IPv4 Docker DNAT carried the expected media and TURN ports. The app HTTP ports were loopback-only, and datastore ports were unpublished. A temporary Cloudflare hostname resolved publicly and returned both nginx and control-plane HTTPS health. The tunnel was stopped. |
+| Local routed ingress and firewall | With default-deny UFW active in a disposable VM, an isolated routed peer verified the expected HTTP redirect, HTTPS API and media polling, STUN, and the TURN TLS leaf. SSH, direct application ports, and datastore ports were inaccessible from that peer. Media polling passed after the readiness check. The shipped teardown removed the guest stack. |
+| Local authenticated TURN relay | The installed coturn accepted authenticated allocations over UDP and TCP. Each client transport carried three UDP test datagrams and replies with zero loss after the isolated peer gained a return route to coturn's original container address. The shipped coturn configuration stayed in use. |
+| Local SMTP and API sign-in | Two synthetic accounts registered over verified nginx HTTPS, received codes over authenticated STARTTLS, confirmed email, and signed in with separate sessions. The disposable control plane used its original image and binary with a test CA mount and a hostname entry for the local mail sink. |
 | Desktop and pending-email preflight | Source review found that Desktop v0.4.0 and v0.4.1 exclude the lab's custom API and media origins from the renderer connection policy. The earlier dev clients reached sign-in. The beta's local password registration verifies email before issuing a session, and no qualifying legacy pending-email account was available. The two-client call and the authenticated pending-email preview remain open. [Desktop review](https://github.com/Concord-Voice/Desktop/pull/206) |
 | Public ingress and firewall | Awaiting reviewed ingress evidence and provider firewall, NAT, DNS, and external listener observations on a disposable public host. |
 | Public lifecycle | Awaiting the remaining [public acceptance checks](selfhost-public-acceptance.md), including Desktop client checks and an archive update, backup, and recovery rehearsal. |
@@ -173,6 +176,27 @@ requires its own protected acceptance and reviewed public evidence under
   Engine.IO `6.6.11`. The patched dependency entered `main` after the tags
   were created.
   [Dependency fix #520](https://github.com/Concord-Voice/Self-Hosted/pull/520).
+
+### Local archive pair rehearsal
+
+In a disposable Ubuntu 24.04 arm64 VM, the attested `v0.4.1-beta.1` install
+backed up its data, then upgraded to the attested `v0.4.1` archive at the
+original path. All four build assets for each release passed attestation
+verification. Both archive payloads matched their tagged trees. The host copy
+of the encrypted backup matched the guest export's SHA-256.
+
+The stable install used its pinned MinIO image and retained clean schema 209,
+all four named volumes, a test PostgreSQL row, and a MinIO object. After the
+test changed the row and object on stable, the exact beta's restore recovered
+their original values, rotated the JWT secret, and preserved the other
+environment bytes. The restored beta passed local health and ingress checks.
+The shipped teardown and VM removal were verified.
+
+The private release-evidence directory retains
+`selfhost74-beta-readiness/local-beta-to-stable-archive-update-recovery.json`
+and the matching pair provenance. The rehearsal covers this same-schema pair.
+Public-host recovery, client sign-in after recovery, and the migration-bearing
+upgrade from v0.3.0 remain open.
 
 ## What the tag builds
 
