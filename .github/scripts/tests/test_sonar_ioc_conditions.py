@@ -957,7 +957,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         self.assertEqual(report["outputs"]["selection"], "${{ steps.report.outputs.selection }}")
         self.assertEqual(jobs["result"]["needs"],
                          ["pr-ci", "protected-sonar", "osv", "publish-install-script-warnings", "migration-lint",
-                          "base-image-lint"])
+                          "base-image-lint", "dependency-licenses"])
         # The protected migration lint (#4175) waits on pr-ci's IOC gate, runs only for
         # control-plane changes or an unknown selection, and may only pass or skip.
         lint_if = jobs["migration-lint"]["if"]
@@ -969,6 +969,10 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         self.assertNotIn("needs", jobs["base-image-lint"])
         self.assertNotIn("if", jobs["base-image-lint"])
         self.assertIn('"$BASE_IMAGE_LINT_RESULT" == success', str(jobs["result"]))
+        licenses = jobs["dependency-licenses"]
+        self.assertEqual(licenses["needs"], ["pr-ci"])
+        self.assertEqual(licenses["with"],
+                         {"protected": "true", "selection": "${{ needs.pr-ci.outputs.report-selection }}"})
         result_text = str(jobs["result"])
         for token in ("needs.pr-ci.outputs.report-selection", "needs.pr-ci.outputs.report-jobs",
                       "needs.pr-ci.outputs.coverage-uploads"):
@@ -981,7 +985,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
             self.assertIn(token, wrapper_result)
         self.assertIn("needs.osv.result", str(jobs["result"]))
 
-    def test_protected_base_image_lint_blocks_unless_it_succeeds(self):
+    def test_protected_base_image_lint_uses_the_protected_checker(self):
         jobs = self.wrapper["jobs"]
         lint = jobs["base-image-lint"]
         self.assertEqual(lint["permissions"], {"contents": "read"})
@@ -997,23 +1001,28 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         self.assertIn('"$(git -C protected rev-parse HEAD)" != "$WORKFLOW_SHA"', check)
         self.assertIn('python3 -I protected/.github/scripts/check-base-images.py --root "$GITHUB_WORKSPACE/pr"',
                       check)
-        require = next(s for s in jobs["result"]["steps"]
+
+    def test_base_image_and_license_verdicts_each_require_success(self):
+        require = next(s for s in self.wrapper["jobs"]["result"]["steps"]
                        if s.get("name") == "Require protected verdict and warning publication")
         self.assertEqual(require["env"]["BASE_IMAGE_LINT_RESULT"], "${{ needs.base-image-lint.result }}")
-        # Nothing legitimately skips this job, so unlike migration-lint, skipped blocks.
-        for base_image, passes in (("success", True), ("skipped", False), ("failure", False),
-                                   ("cancelled", False), ("", False)):
-            with self.subTest(base_image=base_image):
-                run = subprocess.run(
-                    ["bash", "-e", "-o", "pipefail", "-c", require["run"]],
-                    env={**os.environ, "PR_CI_RESULT": "success", "PUBLISH_RESULT": "success",
-                         "VERIFIER_OUTCOME": "success", "PINS_OUTCOME": "success",
-                         "OSV_RESULT": "skipped", "SONAR_RESULT": "skipped",
-                         "MIGRATION_LINT_RESULT": "skipped", "BASE_IMAGE_LINT_RESULT": base_image},
-                    capture_output=True, text=True)
-                self.assertEqual(run.returncode == 0, passes, run)
-                if not passes:
-                    self.assertIn(f"base-image-lint={base_image},", run.stdout)
+        self.assertEqual(require["env"]["LICENSE_RESULT"], "${{ needs.dependency-licenses.result }}")
+        env = {**os.environ, "PR_CI_RESULT": "success", "PUBLISH_RESULT": "success",
+               "VERIFIER_OUTCOME": "success", "PINS_OUTCOME": "success", "OSV_RESULT": "skipped",
+               "SONAR_RESULT": "skipped", "MIGRATION_LINT_RESULT": "skipped",
+               "BASE_IMAGE_LINT_RESULT": "success", "LICENSE_RESULT": "success"}
+        for variable, diagnostic in (("BASE_IMAGE_LINT_RESULT", "base-image-lint"), ("LICENSE_RESULT", "licenses")):
+            for outcome in ("success", "skipped", "failure", "cancelled", ""):
+                with self.subTest(variable=variable, outcome=outcome):
+                    run = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", require["run"]],
+                        env={**env, variable: outcome}, capture_output=True, text=True)
+                    if outcome == "success":
+                        self.assertEqual(run.returncode, 0, run)
+                        self.assertIn("Required PR scan verdict succeeded.", run.stdout)
+                    else:
+                        self.assertEqual(run.returncode, 1, run)
+                        self.assertIn(f"{diagnostic}={outcome}", run.stdout)
 
     def test_protected_pr_ci_keeps_ioc_first_and_limits_enforcement_mode(self):
         jobs = self.pr["jobs"]

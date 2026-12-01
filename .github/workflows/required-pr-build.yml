@@ -429,9 +429,21 @@ jobs:
           fi
           python3 -I protected/.github/scripts/check-base-images.py --root "$GITHUB_WORKSPACE/pr"
 
+  dependency-licenses:
+    name: Protected dependency license checks
+    needs: [pr-ci]
+    if: ${{ needs.pr-ci.result == 'success' }}
+    uses: Concord-Voice/Self-Hosted/.github/workflows/license-check.yml@3ec97651ba53ab5b8a4d0d9d77e680c28062cddf
+    with:
+      protected: true
+      selection: ${{ needs.pr-ci.outputs.report-selection }}
+    permissions:
+      contents: read
+      pull-requests: read
+
   result:
     name: Required PR build result
-    needs: [pr-ci, protected-sonar, osv, publish-install-script-warnings, migration-lint, base-image-lint]
+    needs: [pr-ci, protected-sonar, osv, publish-install-script-warnings, migration-lint, base-image-lint, dependency-licenses]
     # always() prevents a failed or skipped dependency from hiding this result.
     if: ${{ always() }}
     permissions:
@@ -590,13 +602,14 @@ jobs:
           OSV_RESULT: ${{ needs.osv.result }}
           SONAR_RESULT: ${{ needs.protected-sonar.result }}
           VERIFIER_OUTCOME: ${{ steps.verify.outcome }}
+          LICENSE_RESULT: ${{ needs.dependency-licenses.result }}
           PINS_OUTCOME: ${{ steps.pins.outcome }}
           MIGRATION_LINT_RESULT: ${{ needs.migration-lint.result }}
           BASE_IMAGE_LINT_RESULT: ${{ needs.base-image-lint.result }}
         run: |
-          if [[ "$PR_CI_RESULT" == success && ( "$MIGRATION_LINT_RESULT" == success || "$MIGRATION_LINT_RESULT" == skipped ) && "$BASE_IMAGE_LINT_RESULT" == success && "$PUBLISH_RESULT" == success && "$VERIFIER_OUTCOME" == success && "$PINS_OUTCOME" == success && "$OSV_RESULT" != failure && "$OSV_RESULT" != cancelled && "$SONAR_RESULT" != failure && "$SONAR_RESULT" != cancelled ]]; then
+          if [[ "$PR_CI_RESULT" == success && ( "$MIGRATION_LINT_RESULT" == success || "$MIGRATION_LINT_RESULT" == skipped ) && "$BASE_IMAGE_LINT_RESULT" == success && "$PUBLISH_RESULT" == success && "$VERIFIER_OUTCOME" == success && "$PINS_OUTCOME" == success && "$LICENSE_RESULT" == success && "$OSV_RESULT" != failure && "$OSV_RESULT" != cancelled && "$SONAR_RESULT" != failure && "$SONAR_RESULT" != cancelled ]]; then
             echo "::notice::Required PR scan verdict succeeded."
           else
-            echo "::error::Required PR scan verdict blocked: pr-ci=${PR_CI_RESULT}, migration-lint=${MIGRATION_LINT_RESULT}, base-image-lint=${BASE_IMAGE_LINT_RESULT}, publisher=${PUBLISH_RESULT}, sonar=${SONAR_RESULT}, verifier=${VERIFIER_OUTCOME}, pins=${PINS_OUTCOME}"
+            echo "::error::Required PR scan verdict blocked: pr-ci=${PR_CI_RESULT}, migration-lint=${MIGRATION_LINT_RESULT}, base-image-lint=${BASE_IMAGE_LINT_RESULT}, publisher=${PUBLISH_RESULT}, sonar=${SONAR_RESULT}, verifier=${VERIFIER_OUTCOME}, pins=${PINS_OUTCOME}, licenses=${LICENSE_RESULT}"
             exit 1
           fi
