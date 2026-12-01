@@ -13,11 +13,9 @@ name: License Check
 #   for something no longer shipped, a licence that changed (npm only — Go
 #   licences are carried forward, see the script docstring), or a stated count
 #   that disagrees with its own table. Version-only drift warns and does not
-#   fail. NOTICE.md's "Regenerating This File" section carries the same list. It does not block merge — the
-#   Default Branch Ruleset requires only `Gitar` and `SonarCloud Code Analysis`,
-#   so a red guard here is visible, not gating. Making it gating means adding
-#   both jobs below to that ruleset's required checks, which is a repo-admin
-#   change and deliberately not asserted here.
+#   fail. NOTICE.md's "Regenerating This File" section carries the same list.
+#   The protected caller can require the license verdict using its verified
+#   PR selection. Standalone push and PR runs retain their usual triggers.
 #
 # Triggers on changes to dependency manifests in any of the FOUR ecosystems
 # (Go control-plane, desktop npm, media-plane npm, admin npm) plus NOTICE.md,
@@ -30,6 +28,15 @@ name: License Check
 # gated. Added with the drift guard (#2886).
 
 on:
+  workflow_call:
+    inputs:
+      protected:
+        type: boolean
+        required: true
+      selection:
+        description: Protected PR CI selection and exact candidate commit
+        type: string
+        required: true
   pull_request:
     paths:
       - 'services/media-plane/package.json'
@@ -81,6 +88,8 @@ permissions:
 jobs:
   ioc:
     name: ioc
+    # The protected caller admits the callee only after protected PR CI succeeds.
+    if: ${{ !inputs.protected }}
     uses: ./.github/workflows/ioc-scanning.yml
     permissions:
       contents: read
@@ -97,17 +106,44 @@ jobs:
       desktop: ${{ steps.filter.outputs.license_desktop }}
       media: ${{ steps.filter.outputs.license_media }}
       admin: ${{ steps.filter.outputs.license_admin }}
-      go: ${{ steps.filter.outputs.license_go }}
-      npm-workspaces: ${{ steps.compose.outputs.workspaces }}
+      go: ${{ steps.protected.outputs.go || steps.filter.outputs.license_go }}
+      npm-workspaces: ${{ steps.protected.outputs.workspaces || steps.compose.outputs.workspaces }}
+      merge-sha: ${{ steps.protected.outputs.merge-sha }}
       full-scan: ${{ steps.metadata-pr.outputs.full-scan || steps.metadata-push.outputs.full-scan }}
     steps:
+      - name: Read verified protected PR selection
+        id: protected
+        if: ${{ inputs.protected }}
+        env:
+          SELECTION: ${{ inputs.selection }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          jq -e --arg head "$HEAD_SHA" --arg base "$BASE_SHA" '
+            .version == 2 and .known == true and
+            .head_sha == $head and .base_sha == $base and
+            (.merge_sha | type == "string" and test("^[0-9a-f]{40}$")) and
+            (.merge_base_sha | type == "string" and test("^[0-9a-f]{40}$")) and
+            (.hotfix | type == "boolean") and (.license_go | type == "boolean") and
+            (.npm_workspaces | type == "array" and
+              all(.[]; . == "." or . == "client/admin" or . == "services/media-plane"))
+          ' <<< "$SELECTION" >/dev/null
+          jq -r '
+            "merge-sha=" + .merge_sha,
+            "go=" + ((.hotfix or .license_go) | tostring),
+            "workspaces=" + (if .hotfix then ["services/media-plane","client/admin"]
+              else [.npm_workspaces[] | select(. != ".")] end | tojson)
+          ' <<< "$SELECTION" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !inputs.protected }}
         with:
           persist-credentials: false
           fetch-depth: 0
       - name: Validate PR metadata before using a partial file list
         id: metadata-pr
-        if: github.event_name == 'pull_request'
+        if: ${{ !inputs.protected && github.event_name == 'pull_request' }}
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -128,7 +164,7 @@ jobs:
           fi
       - name: Resolve merged-main Hotfix provenance
         id: hotfix
-        if: github.event_name == 'push'
+        if: ${{ !inputs.protected && github.event_name == 'push' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -137,7 +173,7 @@ jobs:
         run: bash .github/scripts/resolve-hotfix-label.sh
       - name: Select full inventory for Hotfix or unknown push provenance
         id: metadata-push
-        if: github.event_name == 'push' && !cancelled()
+        if: ${{ !inputs.protected && github.event_name == 'push' && !cancelled() }}
         env:
           HOTFIX: ${{ steps.hotfix.outputs.hotfix }}
           RESOLUTION: ${{ steps.hotfix.outputs.resolution }}
@@ -153,12 +189,14 @@ jobs:
             echo 'full-scan=true' >> "$GITHUB_OUTPUT"
           fi
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        if: ${{ !inputs.protected }}
         id: filter
         with:
           filters: .github/ci/scan-relevance.yml
           predicate-quantifier: some-with-excludes
       - name: Compose selected npm workspaces
         id: compose
+        if: ${{ !inputs.protected }}
         env:
           FILTERS: >-
             {"license_desktop":"${{ steps.filter.outputs.license_desktop }}","license_media":"${{ steps.filter.outputs.license_media }}","license_admin":"${{ steps.filter.outputs.license_admin }}"}
@@ -185,7 +223,12 @@ jobs:
   check-npm-licenses:
     name: npm — selected workspaces license allowlist and NOTICE attribution
     needs: [ioc, select-licenses]
-    if: ${{ !cancelled() && needs.ioc.result == 'success' && (needs.select-licenses.result != 'success' || needs.select-licenses.outputs.full-scan == 'true' || needs.select-licenses.outputs.npm-workspaces != '[]') }}
+    if: >-
+      ${{ !cancelled() && (
+        (inputs.protected && needs.select-licenses.result == 'success' && needs.select-licenses.outputs.npm-workspaces != '[]') ||
+        (!inputs.protected && needs.ioc.result == 'success' && (needs.select-licenses.result != 'success' ||
+          needs.select-licenses.outputs.full-scan == 'true' || needs.select-licenses.outputs.npm-workspaces != '[]'))
+      ) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
@@ -193,22 +236,47 @@ jobs:
     env:
       LICENSE_ALLOWLIST: 'MIT;ISC;Apache-2.0;BSD-2-Clause;BSD-3-Clause;0BSD;BlueOak-1.0.0;Python-2.0;Unlicense;CC0-1.0;CC-BY-3.0;CC-BY-4.0;MIT-0;MPL-2.0;(MIT OR CC0-1.0);(MIT OR Apache-2.0);(MIT OR GPL-2.0)'
       NPM_WORKSPACES: ${{ needs.select-licenses.outputs.npm-workspaces || '["services/media-plane","client/admin"]' }}
+      LICENSE_POLICY: ${{ inputs.protected && 'license-policy' || '.' }}
+      PROTECTED: ${{ inputs.protected == true }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.protected && needs.select-licenses.outputs.merge-sha || github.sha }}
+          persist-credentials: false
+      - name: Reserve separate trusted checkout
+        if: ${{ inputs.protected }}
+        env:
+          MERGE_SHA: ${{ needs.select-licenses.outputs.merge-sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$MERGE_SHA"
+          test ! -e license-policy && test ! -L license-policy
+          test -f NOTICE.md && test ! -L NOTICE.md
+      - name: Check out immutable npm license policy and tool lock
+        if: ${{ inputs.protected }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          path: license-policy
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
+          package-manager-cache: false
       - name: Install license-checker
-        working-directory: .github/tools/license-checker
+        working-directory: ${{ env.LICENSE_POLICY }}/.github/tools/license-checker
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Verify license tool dependency overrides
-        working-directory: .github/tools/license-checker
+        working-directory: ${{ env.LICENSE_POLICY }}/.github/tools/license-checker
         run: node ../../../scripts/security/override-range-lint.mjs --dir . --verify-installed-versions --fail-on-stale --minimum-version glob=14.0.6
       - name: Check selected npm workspaces and NOTICE tables
         run: |
           set -euo pipefail
+          policy_root="$GITHUB_WORKSPACE/$LICENSE_POLICY"
+          install_flags=()
+          if [[ "$PROTECTED" == true ]]; then
+            install_flags=(--ignore-scripts)
+          fi
           mapfile -t workspaces < <(node -e '
             const allowed = ["services/media-plane", "client/admin"];
             let selected;
@@ -221,27 +289,60 @@ jobs:
               services/media-plane|client/admin) ;;
               *) echo '::error::invalid npm workspace selection'; exit 1 ;;
             esac
-            (cd "$workspace" && npm ci --no-audit --no-fund && \
-              "$GITHUB_WORKSPACE/.github/tools/license-checker/node_modules/.bin/license-checker-rseidelsohn" --production --excludePrivatePackages \
+            test "$(realpath "$workspace")" = "$GITHUB_WORKSPACE/$workspace"
+            for input in package.json package-lock.json; do
+              test -f "$workspace/$input" && test ! -L "$workspace/$input" || exit 1
+            done
+            (cd "$workspace" && npm ci "${install_flags[@]}" --no-audit --no-fund && \
+              "$policy_root/.github/tools/license-checker/node_modules/.bin/license-checker-rseidelsohn" --production --excludePrivatePackages \
                 --onlyAllow "$LICENSE_ALLOWLIST" --summary)
-            scripts/update-notice-md.py --check --scope npm --workspace "$workspace"
+            python3 -I "$policy_root/scripts/update-notice-md.py" --check --scope npm --workspace "$workspace" --repo-root "$GITHUB_WORKSPACE"
           done
 
   check-go-licenses:
     name: Go — control-plane runtime license allowlist
     needs: [ioc, select-licenses]
-    if: ${{ !cancelled() && needs.ioc.result == 'success' && (needs.select-licenses.result != 'success' || needs.select-licenses.outputs.full-scan == 'true' || needs.select-licenses.outputs.go != 'false') }}
+    if: >-
+      ${{ !cancelled() && (
+        (inputs.protected && needs.select-licenses.result == 'success' && needs.select-licenses.outputs.go == 'true') ||
+        (!inputs.protected && needs.ioc.result == 'success' && (needs.select-licenses.result != 'success' ||
+          needs.select-licenses.outputs.full-scan == 'true' || needs.select-licenses.outputs.go != 'false'))
+      ) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
+    env:
+      LICENSE_POLICY: ${{ inputs.protected && 'license-policy' || '.' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.protected && needs.select-licenses.outputs.merge-sha || github.sha }}
+          persist-credentials: false
+      - name: Reserve separate trusted checkout
+        if: ${{ inputs.protected }}
+        env:
+          MERGE_SHA: ${{ needs.select-licenses.outputs.merge-sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$MERGE_SHA"
+          test ! -e license-policy && test ! -L license-policy
+          test -f NOTICE.md && test ! -L NOTICE.md
+          test "$(realpath services/control-plane)" = "$GITHUB_WORKSPACE/services/control-plane"
+          for input in go.mod go.sum; do
+            test -f "services/control-plane/$input" && test ! -L "services/control-plane/$input" || exit 1
+          done
+      - name: Check out immutable Go license policy
+        if: ${{ inputs.protected }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          path: license-policy
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: services/control-plane/go.mod
+          cache: ${{ !inputs.protected }}
           cache-dependency-path: services/control-plane/go.sum
       - name: Install go-licenses
         run: go install github.com/google/go-licenses@v1.6.0
@@ -259,4 +360,32 @@ jobs:
             --disallowed_types=restricted,forbidden \
             --ignore=github.com/Concord-Voice/Self-Hosted/services/control-plane
       - name: NOTICE.md drift guard (Go control-plane)
-        run: scripts/update-notice-md.py --check --scope go
+        run: python3 -I "$GITHUB_WORKSPACE/$LICENSE_POLICY/scripts/update-notice-md.py" --check --scope go --repo-root "$GITHUB_WORKSPACE"
+
+  protected-verdict:
+    name: Required dependency license result
+    needs: [select-licenses, check-npm-licenses, check-go-licenses]
+    # Always see failed or skipped legs and compare them to the verified selection.
+    if: ${{ always() && inputs.protected }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      SELECTION_RESULT: ${{ needs.select-licenses.result }}
+      NPM_WORKSPACES: ${{ needs.select-licenses.outputs.npm-workspaces }}
+      GO_SELECTED: ${{ needs.select-licenses.outputs.go }}
+      NPM_RESULT: ${{ needs.check-npm-licenses.result }}
+      GO_RESULT: ${{ needs.check-go-licenses.result }}
+    steps:
+      - name: Require each selected license check
+        run: |
+          if [[ "$SELECTION_RESULT" == success && -n "$NPM_WORKSPACES" &&
+                ( ( "$NPM_WORKSPACES" == '[]' && "$NPM_RESULT" == skipped ) ||
+                  ( "$NPM_WORKSPACES" != '[]' && "$NPM_RESULT" == success ) ) &&
+                ( ( "$GO_SELECTED" == false && "$GO_RESULT" == skipped ) ||
+                  ( "$GO_SELECTED" == true && "$GO_RESULT" == success ) ) ]]; then
+            echo "Required dependency license checks passed for the selected workspaces."
+          else
+            echo "::error::Dependency license checks blocked: selection=$SELECTION_RESULT, npm=$NPM_RESULT, go=$GO_RESULT"
+            exit 1
+          fi
