@@ -81,7 +81,9 @@ Release-Ops verified the candidate and created the GitHub draft.
 | Local runtime and Desktop | All seven services started on a 16 GiB VM. Verified nginx API and media signaling, media readiness protocol 4, and the served coturn TLS leaf. Two isolated dev clients selected Self-Hosted and reached sign-in. |
 | Fresh local Ubuntu 24.04 arm64 lifecycle | A separate VM booted from a signed stock image with no existing containers, images, or volumes. With 12 GiB, Docker 29.9.3, Compose 5.5.0, and guest-only UDP reservations, the exact archive passed install, health, status, scoped logs, and STUN. The current protocol-4 observer verified local ingress and the served TURN TLS leaf. Both restart paths preserved the test database row. Plain `down` preserved all four named volumes. Final `down` removed all seven project containers and the observed media and TURN UDP mappings. The VM shut down. |
 | Local same-version backup and recovery | A disposable clone of the passing baseline used the shipped wrapper to back up the exact beta. The backup matched its manifest and the encrypted off-guest copy verified. The wrapper restored the test PostgreSQL row and bundled MinIO object, rotated the signing secret, and returned healthy control-plane and media services. Earlier attempts on a reused rehearsal clone stopped at media readiness. The archive update and public-host recovery checks remain open. |
+| Local WebSocket budget configuration | The exact beta's bundled control-plane process received one `false`/`100` pair from the durable configuration despite conflicting launcher values. Isolated runs of the same image rejected invalid nonempty values. BYO storage was checked at render time. Public activation and rollback remain open. |
 | Local firewall and temporary ingress | UFW was active with the documented rules and scoped SSH. IPv4 Docker DNAT carried the expected media and TURN ports. The app HTTP ports were loopback-only, and datastore ports were unpublished. A temporary Cloudflare hostname resolved publicly and returned both nginx and control-plane HTTPS health. The tunnel was stopped. |
+| Desktop and pending-email preflight | Source review found that Desktop v0.4.0 and v0.4.1 exclude the lab's custom API and media origins from the renderer connection policy. The earlier dev clients reached sign-in. The beta's local password registration verifies email before issuing a session, and no qualifying legacy pending-email account was available. The two-client call and the authenticated pending-email preview remain open. [Desktop review](https://github.com/Concord-Voice/Desktop/pull/206) |
 | Public ingress and firewall | Awaiting reviewed ingress evidence and provider firewall, NAT, DNS, and external listener observations on a disposable public host. |
 | Public lifecycle | Awaiting the remaining [public acceptance checks](selfhost-public-acceptance.md), including Desktop client checks and an archive update, backup, and recovery rehearsal. |
 
@@ -130,6 +132,14 @@ and `observe/startup_timeout` when the shared guest budget expired. Media-plane
 state and the cause remain unverified. Fresh-host acceptance remains open, and
 publication stays on hold under [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74).
 [Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46553385894/attempts/1) · [Validated receipt `15450608535`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46553385894/artifacts/15450608535)
+
+Protected retest `46587547482`, attempt 1, tested the same attested beta archive
+using workflow source `8b8362e989a1420402abcea3a1323d51d028c3ac`. Ten host, tool,
+and preparation checks passed. The shared startup budget expired with the
+media image build as the last reported phase. The receipt records
+`observe/startup_mp_build` and `observe/startup_timeout`. The exact command at
+timeout remains unverified. Fresh-host and public acceptance remain open.
+[Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46587547482/attempts/1) · [Validated receipt `15466369064`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46587547482/artifacts/15466369064)
 
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
