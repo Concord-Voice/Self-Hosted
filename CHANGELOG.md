@@ -30,6 +30,10 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+### Security
+
+- **Media Plane:** Update the worker-install dependency to tar 8.0.0.
+
 ## [0.4.0] - 2026-12-01
 
 The first official Self-Hosted 0.4 release includes the server and installer changes from the unpublished 0.4 drafts. It includes the bundled MinIO fixes, the media-plane dependency updates, and installer and recovery fixes. Existing operators should follow the verified release guide for the supported update path.
