@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,6 +30,317 @@ DIGEST = "b" * 64
 RUN_ID = 45
 ATTEMPT = 2
 ARTIFACT_ID = 321
+
+
+class GuestAcceleratorTests(unittest.TestCase):
+    """Run launcher functions with inert device and command fixtures."""
+
+    @staticmethod
+    def launcher_function(name):
+        launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
+        match = re.search(rf"(?ms)^{re.escape(name)}\(\) \{{\n.*?^\}}", launcher)
+        if match is None:
+            raise AssertionError(f"launcher function missing: {name}")
+        return match.group()
+
+    def select_accelerator(self, mode=None, device="/dev/null", metadata="character special file:a:e8:123",
+                           group="kvm:x:123:", stat_status=0, group_status=0):
+        # /dev/null supplies a real character device. stat/getent are inert
+        # fixtures, allowing Linux device metadata to be tested on macOS too.
+        function = self.launcher_function("select_guest_accelerator").replace("/dev/kvm", device)
+        script = """
+set -euo pipefail
+fail() { printf 'refused:%s\n' "$1" >&2; exit 1; }
+stat() {
+    if [[ "$TEST_STAT_STATUS" != 0 || ! -e "$TEST_DEVICE" ]]; then return 1; fi
+    if [[ -L "$TEST_DEVICE" ]]; then
+        printf '%s\n' 'symbolic link:0:0:123'
+        return
+    fi
+    printf '%s\n' "$TEST_METADATA"
+}
+getent() {
+    if [[ "$TEST_GROUP_STATUS" != 0 ]]; then return "$TEST_GROUP_STATUS"; fi
+    printf '%s\n' "$TEST_GROUP"
+}
+""" + function + """
+select_guest_accelerator
+printf 'selected=%s\ngid=%s\n' "$guest_accelerator" "$kvm_gid"
+"""
+        env = os.environ.copy()
+        env.pop("SELFHOST_ACCEPTANCE_ACCELERATOR", None)
+        if mode is not None:
+            env["SELFHOST_ACCEPTANCE_ACCELERATOR"] = mode
+        env.update(TEST_METADATA=metadata, TEST_GROUP=group, TEST_STAT_STATUS=str(stat_status),
+                   TEST_GROUP_STATUS=str(group_status), TEST_DEVICE=device)
+        return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True,
+                              timeout=5, check=False)
+
+    def test_accelerator_defaults_to_tcg_and_kvm_requires_explicit_choice(self):
+        for choice in (None, "tcg"):
+            with self.subTest(choice=choice):
+                result = self.select_accelerator(choice, device="/path/that/does/not/exist",
+                                                 stat_status=1, group_status=1)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("selected=tcg\n", result.stdout)
+        result = self.select_accelerator("kvm")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("selected=kvm\ngid=123\n", result.stdout)
+
+    def test_accelerator_rejects_invalid_choices_and_kvm_device_metadata(self):
+        for mode in ("", "KVM", "auto", "tcg,kvm"):
+            with self.subTest(mode=mode):
+                result = self.select_accelerator(mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("refused:", result.stderr)
+        cases = (
+            {"device": "/path/that/does/not/exist"},
+            {"metadata": "character special file:a:e9:123"},
+            {"metadata": "character special file:a:e8:124"},
+            {"metadata": "regular file:a:e8:123"},
+            {"stat_status": 1},
+            {"group_status": 1},
+            {"group": "kvm:x:0:"},
+            {"group": "kvm:x:abc:"},
+            {"group": "other:x:123:"},
+        )
+        for changes in cases:
+            with self.subTest(changes=changes):
+                result = self.select_accelerator("kvm", **changes)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("refused:", result.stderr)
+        with tempfile.TemporaryDirectory() as temporary:
+            link = Path(temporary) / "device"
+            link.symlink_to("/dev/null")
+            result = self.select_accelerator("kvm", device=str(link))
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("refused:", result.stderr)
+
+
+    def test_guest_launch_uses_selected_accelerator_and_sandbox(self):
+        function = self.launcher_function("start_guest")
+        with tempfile.TemporaryDirectory() as temporary:
+            for mode in ("tcg", "kvm"):
+                with self.subTest(mode=mode):
+                    output = Path(temporary) / f"{mode}.json"
+                    script = """
+set -euo pipefail
+scratch="$TEST_SCRATCH"
+machine="$TEST_SCRATCH/machine"
+port=22022
+guest_user=concordqa_fixture
+guest_uid=999
+guest_gid=65534
+kvm_gid=123
+guest_memory_mib=12288
+guest_accelerator="$TEST_MODE"
+supervise_guest() { printf '%s\n' "$@" > "$TEST_OUTPUT"; }
+""" + function + """
+start_guest
+wait "$guest_pid"
+"""
+                    env = {**os.environ, "TEST_SCRATCH": temporary, "TEST_MODE": mode,
+                           "TEST_OUTPUT": str(output)}
+                    result = subprocess.run(["bash", "-c", script], env=env, text=True,
+                                            capture_output=True, timeout=5, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    args = output.read_text().splitlines()
+                    self.assertIn("Acceptance guest accelerator: " + mode, result.stdout)
+                    self.assertEqual(args.count("-accel"), 1)
+                    self.assertEqual(args[args.index("-accel") + 1],
+                                     "kvm" if mode == "kvm" else "tcg,thread=multi")
+                    self.assertIn("on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny", args)
+                    self.assertIn("user,model=virtio-net-pci,mac=52:54:00:00:74:01,ipv6=off,hostfwd=tcp:127.0.0.1:22022-:22", args)
+                    if mode == "kvm":
+                        self.assertEqual(args[:16], [
+                            "/usr/bin/setpriv", "--reuid", "999", "--regid", "65534",
+                            "--groups", "123", "--inh-caps=-all", "--ambient-caps=-all",
+                            "--bounding-set=-all", "--no-new-privs", "--", "env", "-i",
+                            "PATH=/usr/bin:/bin", "LANG=C.UTF-8",
+                        ])
+                        self.assertNotIn("tcg,thread=multi", args)
+                    else:
+                        self.assertEqual(args[:4], ["sudo", "-n", "-u", "concordqa_fixture"])
+                        self.assertNotIn("/usr/bin/setpriv", args)
+
+    def test_kvm_start_failure_never_retries_with_tcg(self):
+        function = self.launcher_function("start_guest")
+        with tempfile.TemporaryDirectory() as temporary:
+            calls = Path(temporary) / "calls"
+            script = """
+set -euo pipefail
+scratch="$TEST_SCRATCH"
+machine="$TEST_SCRATCH/machine"
+port=22022
+guest_user=concordqa_fixture
+guest_uid=999
+guest_gid=65534
+kvm_gid=123
+guest_memory_mib=12288
+guest_accelerator=kvm
+supervise_guest() { printf '%s\n' "$@" >> "$TEST_CALLS"; return 41; }
+""" + function + """
+start_guest
+wait "$guest_pid"
+"""
+            result = subprocess.run(["bash", "-c", script],
+                                    env={**os.environ, "TEST_SCRATCH": temporary, "TEST_CALLS": str(calls)},
+                                    text=True, capture_output=True, timeout=5, check=False)
+            self.assertEqual(result.returncode, 41, result.stderr)
+            args = calls.read_text().splitlines()
+            self.assertEqual(args.count("-accel"), 1)
+            self.assertEqual(args[args.index("-accel") + 1], "kvm")
+            self.assertNotIn("tcg,thread=multi", args)
+
+    def test_supervisor_writes_reaped_marker_only_after_owned_starter_wait(self):
+        launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
+        supervisor = launcher.split("<<'SUPERVISOR'\n", 1)[1].split("\nSUPERVISOR\n", 1)[0]
+        harness = """
+import json, os, pathlib, signal, subprocess, sys, time
+case = json.loads(sys.stdin.read())
+trace = []
+class Starter:
+    pid = 12345
+    def __init__(self, *args, **kwargs):
+        trace.append("spawn")
+        self.calls = 0
+    def poll(self):
+        self.calls += 1
+        trace.append("poll")
+        return None if case["stop"] or case.get("pidfd_error") else case["returncode"]
+    def terminate(self):
+        trace.append("terminate")
+    def wait(self, timeout):
+        trace.append("wait")
+        if case.get("wait_timeout"):
+            raise subprocess.TimeoutExpired("fixture", timeout)
+        return case.get("wait_result", 0)
+subprocess.Popen = Starter
+def open_pidfd(pid):
+    trace.append("pidfd_open")
+    if case.get("pidfd_error") == "os":
+        raise OSError("fixture failure")
+    if case.get("pidfd_error") == "attribute":
+        raise AttributeError("fixture missing")
+    return 55
+os.pidfd_open = open_pidfd
+os.close = lambda fd: trace.append("pidfd_close")
+signal.pidfd_send_signal = lambda fd, sig: trace.append("signal")
+def pause(_seconds):
+    pathlib.Path(case["directory"], "stop-guest").touch()
+time.sleep = pause
+sys.argv = ["supervisor", case["directory"], case["accelerator"], "fixture-command"]
+try:
+    exec(compile(case["source"], "<supervisor>", "exec"), {})
+except BaseException as error:
+    print(json.dumps({"error": type(error).__name__, "trace": trace}))
+else:
+    print(json.dumps({"error": None, "trace": trace}))
+"""
+        cases = (
+            {"accelerator": "kvm", "stop": False, "returncode": 0, "expected": True},
+            {"accelerator": "kvm", "stop": True, "returncode": 0, "expected": True},
+            {"accelerator": "kvm", "stop": True, "returncode": 0,
+             "wait_timeout": True, "expected": False},
+            {"accelerator": "tcg", "stop": False, "returncode": -9, "expected": False},
+            {"accelerator": "kvm", "stop": False, "returncode": 0,
+             "pidfd_error": "os", "expected": True},
+            {"accelerator": "kvm", "stop": False, "returncode": 0,
+             "pidfd_error": "attribute", "expected": True},
+            {"accelerator": "kvm", "stop": False, "returncode": 0,
+             "pidfd_error": "os", "wait_timeout": True, "expected": False},
+            {"accelerator": "tcg", "stop": False, "returncode": 0,
+             "pidfd_error": "os", "wait_result": -15, "expected": False},
+        )
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                payload = {**case, "directory": temporary, "source": supervisor}
+                result = subprocess.run([sys.executable, "-I", "-c", harness], input=json.dumps(payload),
+                                        text=True, capture_output=True, timeout=5, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                observed = json.loads(result.stdout)
+                self.assertEqual((Path(temporary) / "starter-reaped").exists(), case["expected"])
+                self.assertEqual(observed["trace"][:2], ["spawn", "pidfd_open"])
+                self.assertEqual((Path(temporary) / "starter-supervised").exists(),
+                                 not case.get("pidfd_error", False))
+                if case.get("pidfd_error"):
+                    self.assertLess(observed["trace"].index("terminate"), observed["trace"].index("wait"))
+                    self.assertNotIn("pidfd_close", observed["trace"])
+                    self.assertNotIn("signal", observed["trace"])
+                elif case["stop"]:
+                    self.assertLess(observed["trace"].index("signal"), observed["trace"].index("wait"))
+                if not case["expected"]:
+                    self.assertIsNotNone(observed["error"])
+
+        self.assertIn('[[ -f $scratch/starter-supervised && ! -L $scratch/starter-supervised ]]',
+                      launcher)
+
+    def test_signal_during_launch_records_child_before_cleanup(self):
+        launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
+        boundary = launcher.split("# Defer a signal until the background child's handle has been recorded.\n", 1)[1]
+        boundary = boundary.split("\noptions=(", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            trace = Path(temporary) / "trace"
+            script = """
+set -euo pipefail
+guest_launch_requested=0
+guest_pid=''
+cleanup() { printf '%s:%s\n' "$guest_launch_requested" "$guest_pid" > "$TEST_TRACE"; }
+trap cleanup EXIT
+start_guest() {
+    guest_launch_requested=1
+    kill -TERM "$$"
+    guest_pid=4321
+}
+""" + boundary
+            result = subprocess.run(["bash", "-c", script], env={**os.environ, "TEST_TRACE": str(trace)},
+                                    text=True, capture_output=True, timeout=5, check=False)
+            self.assertEqual(result.returncode, 143, result.stderr)
+            self.assertEqual(trace.read_text(), "1:4321\n")
+
+    def test_cleanup_reaps_starter_before_uid_sweep_and_retains_isolation_on_uncertainty(self):
+        function = self.launcher_function("cleanup")
+        with tempfile.TemporaryDirectory() as temporary:
+            for stop_ok, uid_busy in ((True, False), (False, False), (True, True)):
+                with self.subTest(stop_ok=stop_ok, uid_busy=uid_busy):
+                    trace = Path(temporary) / f"{stop_ok}-{uid_busy}"
+                    script = """
+set -euo pipefail
+guest_launch_requested=1
+guest_pid=12345
+guest_uid=999
+guest_user=concordqa_fixture
+firewall_table=concordqa_fixture
+scratch="$TEST_SCRATCH"
+record() { printf '%s\n' "$*" >> "$TEST_TRACE"; }
+fail() { record "fail:$1"; exit 1; }
+stop_guest_starter() { record "starter_reaped"; [[ "$TEST_STOP_OK" == yes ]]; }
+guest_account_busy() { record "uid_probe"; [[ "$TEST_UID_BUSY" == yes ]]; }
+sudo() { record "sudo:$*"; }
+sleep() { :; }
+rm() { record "rm:$*"; }
+""" + function + """
+cleanup
+"""
+                    env = {**os.environ, "TEST_SCRATCH": temporary, "TEST_TRACE": str(trace),
+                           "TEST_STOP_OK": "yes" if stop_ok else "no",
+                           "TEST_UID_BUSY": "yes" if uid_busy else "no"}
+                    result = subprocess.run(["bash", "-c", script], env=env, text=True,
+                                            capture_output=True, timeout=5, check=False)
+                    events = trace.read_text().splitlines()
+                    self.assertEqual(events[0], "starter_reaped")
+                    if stop_ok and not uid_busy:
+                        self.assertEqual(result.returncode, 0, events)
+                        first_probe = events.index("uid_probe")
+                        nft = next(i for i, event in enumerate(events) if "nft delete table" in event)
+                        userdel = next(i for i, event in enumerate(events) if "userdel" in event)
+                        self.assertLess(first_probe, nft)
+                        self.assertLess(nft, userdel)
+                    else:
+                        self.assertNotEqual(result.returncode, 0, events)
+                        self.assertFalse(any("nft delete table" in event or "userdel" in event or
+                                             event.startswith("rm:") for event in events), events)
+
 
 
 class ReleaseAdmissionTests(unittest.TestCase):

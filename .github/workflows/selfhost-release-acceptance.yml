@@ -7,6 +7,14 @@ on:
         description: Successful Self-Hosted Release build run ID for the candidate tag
         type: string
         required: true
+      guest_accelerator:
+        description: Virtualization accelerator for the protected Ubuntu guest
+        type: choice
+        required: true
+        default: tcg
+        options:
+          - tcg
+          - kvm
 
 permissions: {}
 
@@ -60,6 +68,8 @@ jobs:
           sha256sum --strict --check image.sha256
       - name: Install and validate the archive inside the guest
         shell: bash
+        env:
+          SELFHOST_ACCEPTANCE_ACCELERATOR: ${{ inputs.guest_accelerator }}
         run: |
           set -euo pipefail
           output="$RUNNER_TEMP/selfhost-evidence"
