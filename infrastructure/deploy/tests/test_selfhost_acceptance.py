@@ -3733,6 +3733,78 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
     attested = True
     DEPENDENCY_MARKER = "rebuild: starting the voice services' dependencies: postgres redis nats"
 
+    def test_media_build_progress_accepts_only_complete_owned_build_lines(self):
+        marker = "voice-enforcement-rollout: building the new media-plane image\n"
+        cases = (
+            ("#6 [builder 5/8] RUN npm ci\n", "startup_mp_progress_npm_ci"),
+            ("media-plane #7 [builder 6/8] RUN npm run build\n", "startup_mp_progress_typescript"),
+            ("#8 [builder 7/8] RUN npm prune --omit=dev\n", "startup_mp_progress_prune"),
+            ("#9 exporting to image\n", "startup_mp_progress_export"),
+            ("#9 exporting to image\n#9 DONE 4.2s\n", "startup_mp_progress_export_done"),
+            ("#9 exporting to image\n#10 DONE 4.2s\n", "startup_mp_progress_export"),
+        )
+        for lines, expected in cases:
+            with self.subTest(lines=lines):
+                self.assertEqual(acceptance._media_build_progress(marker + lines), expected)
+        rejected = (
+            "voice-enforcement-rollout: building the new control-plane image\n#6 [builder 5/8] RUN npm ci\n",
+            marker + "control-plane #6 [builder 5/8] RUN npm ci\n",
+            marker + "#6 1.24 package RUN npm ci\n",
+            marker + marker + "#6 [builder 5/8] RUN npm ci\n",
+            marker + "#6 [builder 5/8] RUN npm ci",
+            marker + "X" * 65537 + "\n#6 [builder 5/8] RUN npm ci\n",
+            marker + "#6 [builder 5/8] RUN npm ci\nvoice-enforcement-rollout: waiting for media-plane liveness\n",
+        )
+        for output in rejected:
+            with self.subTest(output=output[:140]):
+                self.assertIsNone(acceptance._media_build_progress(output))
+
+    def test_attested_media_build_timeout_keeps_progress_and_original_failure(self):
+        self.make_bundle()
+        self.executor.fail_startup = True
+        self.executor.startup_returncode = 124
+        self.executor.startup_phase = "startup_mp_build"
+        self.executor.startup_stdout = ("voice-enforcement-rollout: building the new media-plane image\n"
+                                        "#6 [builder 5/8] RUN npm ci\nPRIVATE_STARTUP_OUTPUT\n")
+        errors = []
+        run = acceptance.AcceptanceRunner.run
+
+        def observe_failure(runner):
+            try:
+                return run(runner)
+            except acceptance.AcceptanceError as error:
+                errors.append((error.code, error.returncode))
+                raise
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(acceptance.AcceptanceRunner, "run", observe_failure), \
+             mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            self.assertEqual(self.invoke_bundle(), 1)
+        self.assertEqual(errors, [("COMMAND_FAILED", 124)])
+        record = self.record()
+        self.assertEqual([row["assertion"] for row in record["checks"] if row["status"] == "FAIL"],
+                         ["startup_mp_build", "startup_mp_progress_npm_ci", "startup_timeout"])
+        self.assertNotIn("PRIVATE_STARTUP_OUTPUT", json.dumps(record) + stdout.getvalue() + stderr.getvalue())
+        self.assertNotIn(self.executor.failure_sentinel, json.dumps(record) + stdout.getvalue() + stderr.getvalue())
+
+    def test_media_build_progress_is_limited_to_attested_initial_observe(self):
+        output = ("voice-enforcement-rollout: building the new media-plane image\n"
+                  "#6 [builder 5/8] RUN npm ci\n")
+        for stage, identity in (("observe", None),
+                                ("observe", {"schema": "selfhost-bundle-identity/v1"}),
+                                ("lifecycle", {"schema": "selfhost-bundle-identity/v2"})):
+            with self.subTest(stage=stage, identity=identity):
+                executor = mock.Mock()
+                executor.run.return_value = acceptance.CommandResult(124, output, "PRIVATE_MEDIA_OUTPUT")
+                runner = acceptance.AcceptanceRunner(executor, self.workspace, self.evidence)
+                runner.bundle_identity = identity
+                runner.stage = stage
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    runner._wrapper("up", timeout=acceptance._START_TIMEOUT)
+                self.assertEqual(caught.exception.returncode, 124)
+                self.assertEqual([row["assertion"] for row in runner.checks], ["startup_mp_build"])
+                self.assertEqual(runner.assertion, "startup_timeout")
+
     def test_attested_local_tls_gets_bounded_180_second_phase(self):
         self.make_bundle()
         child_run = self.executor.run
