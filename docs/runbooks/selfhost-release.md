@@ -10,6 +10,7 @@ published before that acceptance, so its docs say install is unsupported.
 
 **2026-11-30 — HOLD.** Keep v0.4.0 in draft until
 [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) passes.
+The planned official publication order starts with v0.4.0.
 
 - Tag `v0.4.0` points to `6a7dd8fa15611ca1ba6ae2e6a1ad0c6d3ea963f2`.
 - The SHA-256 of `concord-selfhost-0.4.0.tar.gz` is
@@ -43,7 +44,7 @@ archive, draft, or publication update.
 
 After the guest bootstrap fix, the protected Ubuntu retest reached the
 installer and produced a validated failure receipt for the same archive.
-[Retest `46471959338`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46471959338/attempts/1).
+[Retest `46471959338`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46471959338/attempts/1) · [Validated receipt `15403753787`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46471959338/artifacts/15403753787).
 
 ## v0.4.1-beta.1 publication decision
 
@@ -123,6 +124,26 @@ publication stays on hold under [#74](https://github.com/Concord-Voice/Self-Host
 
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
+
+## v0.4.1 publication decision
+
+**2026-12-01 — HOLD.** Keep the stable v0.4.1 draft on hold. Each candidate
+requires its own protected acceptance and reviewed public evidence under
+[#74](https://github.com/Concord-Voice/Self-Hosted/issues/74).
+
+- Tag `v0.4.1` points to `3ec97651ba53ab5b8a4d0d9d77e680c28062cddf`.
+  The official archive SHA-256 is
+  `32c9bd1e0d4b8171584d201a585cb1ec69495fd8f9a8568e4a44545b6ebb2ffd`.
+  [Build `46567093659`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567093659/attempts/1) · [Artifact `15447778959`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567093659/artifacts/15447778959).
+- The exact archive passed host, installer, Compose, and local TLS preparation
+  checks. The guest exhausted its startup budget during the media-plane image
+  build. Its receipt records `observe/startup_mp_build` followed by
+  `observe/startup_timeout`. Public checks remain unverified.
+  [Run `46567377272`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567377272/attempts/1) · [Validated receipt `15457208564`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567377272/artifacts/15457208564).
+- The Media Plane production lockfile in all three held archives pins
+  Engine.IO `6.6.11`. The patched dependency entered `main` after the tags
+  were created.
+  [Dependency fix #520](https://github.com/Concord-Voice/Self-Hosted/pull/520).
 
 ## What the tag builds
 
