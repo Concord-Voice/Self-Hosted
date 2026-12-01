@@ -141,6 +141,15 @@ media image build as the last reported phase. The receipt records
 timeout remains unverified. Fresh-host and public acceptance remain open.
 [Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46587547482/attempts/1) · [Validated receipt `15466369064`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46587547482/artifacts/15466369064)
 
+Protected retest `46615176310`, attempt 1, used workflow source
+`0d78b335106829619c62230f19dd0e8f8ef8b43c` for the same attested beta archive.
+Ten host, tool, and preparation checks passed. Startup exhausted its budget
+with media image build as the last reported phase and `npm ci` as the last
+recognized BuildKit progress line. The receipt records `observe/startup_mp_build`,
+`observe/startup_mp_progress_npm_ci`, and `observe/startup_timeout`. The active
+command and cause at timeout remain unverified. Fresh-host and public acceptance
+remain open. [Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46615176310/attempts/1) · [Validated receipt `15484712905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46615176310/artifacts/15484712905)
+
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
 
