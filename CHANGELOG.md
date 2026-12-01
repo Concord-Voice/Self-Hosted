@@ -30,6 +30,8 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+## [0.4.1] - 2026-11-30
+
 The bundled MinIO image fixes nine security advisories in its Go dependencies.
 
 ### Security
