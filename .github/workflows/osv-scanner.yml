@@ -235,6 +235,40 @@ jobs:
       scan-args: |-
         -r
         ./
+
+  # The upstream reusable scanner publishes advisories but does not expose its
+  # parsed source paths. Run the same scanner image offline so its inventory is
+  # a fail-closed contract for every tracked npm lockfile.
+  verify-osv-inventory:
+    needs: [select-osv]
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'push' && (needs.select-osv.result != 'success' || needs.select-osv.outputs.known != 'true' || fromJSON(needs.select-osv.outputs.selection).selected.osv))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify offline lockfile inventory
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/osv-inventory"
+          set +e
+          docker run --rm --network none --entrypoint /root/osv-scanner \
+            --volume "$GITHUB_WORKSPACE:/github/workspace:ro" \
+            --volume "$RUNNER_TEMP/osv-inventory:/results" \
+            --workdir /github/workspace \
+            ghcr.io/google/osv-scanner-action@sha256:3fa25659351c9a5527b30d73b6f3c2ee0bcac106d6220948211d87379d08f243 \
+            scan --offline --experimental-disable-plugins vulnmatch/osvlocal --no-call-analysis=go --format=json --output=/results/inventory.json --all-packages -r ./
+          scan_status=$?
+          set -e
+          [[ "$scan_status" == 0 || "$scan_status" == 1 ]] || { echo "::error::OSV inventory engine failed ($scan_status)"; exit 1; }
+          python3 scripts/ci/verify-osv-inventory.py \
+            --results "$RUNNER_TEMP/osv-inventory/inventory.json" \
+            --workspace "$GITHUB_WORKSPACE" --source-root /github/workspace
+
   scan-pr:
     needs: [select-osv]
     if: ${{ !cancelled() && !inputs.protected-pr && github.event_name == 'pull_request' && (needs.select-osv.result != 'success' || needs.select-osv.outputs.known != 'true' || vars.CI_SCAN_RELEVANCE_MODE == 'required-full' || vars.CI_SCAN_RELEVANCE_MODE == 'required-relevant' || fromJSON(needs.select-osv.outputs.selection).selected.osv) }}
@@ -349,6 +383,25 @@ jobs:
           jq -e 'type == "object" and (.results | type == "array")' "$RUNNER_TEMP/osv-results/new-results.json" >/dev/null
           cp "$RUNNER_TEMP/osv-results/old-results.json" old-results.json
           cp "$RUNNER_TEMP/osv-results/new-results.json" new-results.json
+
+      # Intentionally inspect only the candidate inventory: the base revision
+      # is known to omit lockfiles, so checking it would prevent this repair.
+      - name: Verify offline lockfile inventory
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm --network none \
+            --volume "$GITHUB_WORKSPACE/scan:/github/workspace:ro" \
+            --volume "$RUNNER_TEMP/osv-results:/results" \
+            --workdir /github/workspace \
+            ghcr.io/google/osv-scanner@sha256:afd838850ac1a0fcc15ff4a041dc9ba11123c3f0d2666217a5f0fcf9222b55fa \
+            scan --offline --experimental-disable-plugins vulnmatch/osvlocal --no-call-analysis=go --format=json --output=/results/new-inventory.json --all-packages -r ./
+          scan_status=$?
+          set -e
+          [[ "$scan_status" == 0 || "$scan_status" == 1 ]] || { echo "::error::OSV candidate inventory engine failed ($scan_status)"; exit 1; }
+          python3 engine-bootstrap/scripts/ci/verify-osv-inventory.py \
+            --results "$RUNNER_TEMP/osv-results/new-inventory.json" \
+            --workspace "$GITHUB_WORKSPACE/scan" --source-root /github/workspace
 
       - name: Report new vulnerabilities
         uses: google/osv-scanner-action/osv-reporter-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
