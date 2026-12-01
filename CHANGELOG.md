@@ -30,6 +30,12 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+Updated dependencies used by Media Plane and the build toolchain.
+
+### Security
+
+- **Voice:** Updated Engine.IO and its WebSocket dependencies, and patched Cross-spawn across the build workspaces.
+
 ## [0.4.1] - 2026-11-30
 
 The bundled MinIO image fixes nine security advisories in its Go dependencies.
