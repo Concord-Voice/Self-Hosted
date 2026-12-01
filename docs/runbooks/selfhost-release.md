@@ -76,7 +76,8 @@ Release-Ops verified the candidate and created the GitHub draft.
 
 | Acceptance check | Result |
 |---|---|
-| Protected-main Ubuntu 24.04 amd64 acceptance | Failed at `render/port_posture` with `COMMAND_FAILED` after the host prerequisites and invalid installer input checks passed. The cause is unverified. The run recorded no runtime checks. [Run `46479359118`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/attempts/1) · [Validated failure artifact `15406789905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/artifacts/15406789905) |
+| Protected-main Ubuntu 24.04 amd64 acceptance with KVM | The exact attested beta passed all 28 local checks, including the installer, rendered and live port posture, nginx routes, and the served TURN TLS leaf. The shipped wrapper passed health, scoped logs, stop/up and down/up with database row retention. Plain `down` preserved the named volumes. [Run `46692867357`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46692867357/attempts/1) · [Validated receipt `15513869830`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46692867357/artifacts/15513869830) |
+| First protected-main Ubuntu 24.04 amd64 attempt | Failed at `render/port_posture` with `COMMAND_FAILED` after the host prerequisites and invalid installer input checks passed. The cause is unverified. The run recorded no runtime checks. [Run `46479359118`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/attempts/1) · [Validated failure artifact `15406789905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/artifacts/15406789905) |
 | Local Ubuntu 24.04 arm64 installer | The exact archive passed preflight, rejected invalid input, wrote a mode-0600 `.env`, and refused immediate reinstall without changing it. The VM initially had a DNS client occupying a required UDP port. Reserving the media UDP ranges for application listeners and releasing the existing DNS socket cleared the conflict. |
 | Local runtime and Desktop | All seven services started on a 16 GiB VM. Verified nginx API and media signaling, media readiness protocol 4, and the served coturn TLS leaf. Two isolated dev clients selected Self-Hosted and reached sign-in. |
 | Fresh local Ubuntu 24.04 arm64 lifecycle | A separate VM booted from a signed stock image with no existing containers, images, or volumes. With 12 GiB, Docker 29.9.3, Compose 5.5.0, and guest-only UDP reservations, the exact archive passed install, health, status, scoped logs, and STUN. The current protocol-4 observer verified local ingress and the served TURN TLS leaf. Both restart paths preserved the test database row. Plain `down` preserved all four named volumes. Final `down` removed all seven project containers and the observed media and TURN UDP mappings. The VM shut down. |
@@ -142,8 +143,7 @@ The installer, rendered port checks, local TLS provisioning, and stock nginx
 activation passed. Startup advanced past the previous dependency-stage halt.
 The receipt records `observe/startup_mp_liveness` as the last startup phase
 and `observe/startup_timeout` when the shared guest budget expired. Media-plane
-state and the cause remain unverified. Fresh-host acceptance remains open, and
-publication stays on hold under [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74).
+state and the cause remain unverified for that attempt.
 [Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46553385894/attempts/1) · [Validated receipt `15450608535`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46553385894/artifacts/15450608535)
 
 Protected retest `46587547482`, attempt 1, tested the same attested beta archive
@@ -151,7 +151,7 @@ using workflow source `8b8362e989a1420402abcea3a1323d51d028c3ac`. Ten host, tool
 and preparation checks passed. The shared startup budget expired with the
 media image build as the last reported phase. The receipt records
 `observe/startup_mp_build` and `observe/startup_timeout`. The exact command at
-timeout remains unverified. Fresh-host and public acceptance remain open.
+timeout remains unverified for that attempt.
 [Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46587547482/attempts/1) · [Validated receipt `15466369064`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46587547482/artifacts/15466369064)
 
 Protected retest `46615176310`, attempt 1, used workflow source
@@ -160,8 +160,16 @@ Ten host, tool, and preparation checks passed. Startup exhausted its budget
 with media image build as the last reported phase and `npm ci` as the last
 recognized BuildKit progress line. The receipt records `observe/startup_mp_build`,
 `observe/startup_mp_progress_npm_ci`, and `observe/startup_timeout`. The active
-command and cause at timeout remain unverified. Fresh-host and public acceptance
-remain open. [Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46615176310/attempts/1) · [Validated receipt `15484712905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46615176310/artifacts/15484712905)
+command and cause at timeout remain unverified for that attempt.
+[Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46615176310/attempts/1) · [Validated receipt `15484712905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46615176310/artifacts/15484712905)
+
+The successful KVM retest ran protected workflow source
+`34bc89c1b200992354f1b57ecb57817b27a58f0c` with Docker 29.9.2 and Compose
+5.5.0. The downloaded receipt matched all 13 expected identity fields for
+the beta build and protected workflow attempt. Its `evidence.json` SHA-256
+is `36ff5de50e2c4e30b0f67c3a06f6d38933886c5c5b61ad9a30b9c321892f98b4`.
+The receipt records `public_checks` as `UNVERIFIED`. The beta's publication
+decision remains HOLD under [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74).
 
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
