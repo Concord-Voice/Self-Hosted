@@ -86,9 +86,19 @@ Release-Ops verified the candidate and created the GitHub draft.
 | Local routed ingress and firewall | With default-deny UFW active in a disposable VM, an isolated routed peer verified the expected HTTP redirect, HTTPS API and media polling, STUN, and the TURN TLS leaf. SSH, direct application ports, and datastore ports were inaccessible from that peer. Media polling passed after the readiness check. The shipped teardown removed the guest stack. |
 | Local authenticated TURN relay | The installed coturn accepted authenticated allocations over UDP and TCP. Each client transport carried three UDP test datagrams and replies with zero loss after the isolated peer gained a return route to coturn's original container address. The shipped coturn configuration stayed in use. |
 | Local SMTP and API sign-in | Two synthetic accounts registered over verified nginx HTTPS, received codes over authenticated STARTTLS, confirmed email, and signed in with separate sessions. The disposable control plane used its original image and binary with a test CA mount and a hostname entry for the local mail sink. |
-| Desktop and pending-email preflight | Source review found that Desktop v0.4.0 and v0.4.1 exclude the lab's custom API and media origins from the renderer connection policy. The earlier dev clients reached sign-in. The beta's local password registration verifies email before issuing a session, and no qualifying legacy pending-email account was available. The two-client call and the authenticated pending-email preview remain open. [Desktop review](https://github.com/Concord-Voice/Desktop/pull/206) |
+| Local signed Desktop pair | Two signed Desktop v0.4.1 ARM64 clients chose Self-Hosted in separate Ubuntu user sessions on the exact beta. Each trusted the guest-only CA, registered through Desktop, confirmed email through the local SMTP sink, and signed out and back in. After one client redeemed a one-use invite, both joined the same two-participant voice room and showed the E2EE indicator. The receiver detected five of five synthetic audio bursts in each direction and zero of five while each sender was muted. The guest was shut down and removed. |
+| Desktop and pending-email preflight | Source review identified the earlier custom API and media origins that Desktop v0.4.0 and v0.4.1 exclude from the renderer connection policy. The beta's local password registration verifies email before issuing a session, and no qualifying legacy pending-email account was available. The public Desktop checks and the authenticated pending-email preview remain open. [Desktop review](https://github.com/Concord-Voice/Desktop/pull/206) |
 | Public ingress and firewall | Awaiting reviewed ingress evidence and provider firewall, NAT, DNS, and external listener observations on a disposable public host. |
 | Public lifecycle | Awaiting the remaining [public acceptance checks](selfhost-public-acceptance.md), including Desktop client checks and an archive update, backup, and recovery rehearsal. |
+
+The local Desktop pair used the ARM64 package
+`concord-voice_0.4.1_linux-arm64.deb`. Its detached Ed25519 signature verified
+against the release key, and the package SHA-256 was
+`440b691b617c512b0643dc3dcb4e23b3a4af00c0204de634ffb31daa6eddd8b2`.
+The retained private receipt is `ubuntu-arm64-packaged-desktop-pair.json`
+with SHA-256 `0d8be325125d5ee1ca082576bbcbb9576b7f022284e50e94b61f5371b4042c23`.
+The test CA was trusted in Ubuntu, Node, and each client's Chromium trust
+store. Public system-CA trust and the selected ICE paths were unobserved.
 
 The protected retest of the same beta archive used workflow source
 `d4481d90612d7d2d42df2376cfb22b564fdd474b` after
