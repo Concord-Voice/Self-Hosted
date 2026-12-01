@@ -32,7 +32,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ### Security
 
-- **Media Plane:** Update the worker-install dependency to tar 8.0.0.
+- **Media Plane:** Pin the worker-install dependency to tar 7.5.21 to avoid a tar regression.
 
 ## [0.4.0] - 2026-12-01
 
