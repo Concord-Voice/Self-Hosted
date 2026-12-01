@@ -643,12 +643,13 @@ assert manifest.get('overrides', {}).get('glob') == '^14.0.3', 'checker tree mus
 packages = lock.get('packages', {})
 entry = packages.get('node_modules/license-checker-rseidelsohn', {})
 assert entry.get('version') == '5.0.1' and entry.get('integrity'), 'lock must pin replacement version and integrity'
-assert packages.get('node_modules/minimatch', {}).get('version') == '11.0.3', 'lock must resolve patched minimatch'
-assert packages.get('node_modules/glob', {}).get('version') == '14.0.3', 'lock must resolve patched glob'
+assert packages.get('node_modules/minimatch', {}).get('version') == '11.0.5', 'lock must resolve patched minimatch'
+assert packages.get('node_modules/glob', {}).get('version') == '14.0.6', 'lock must resolve patched glob'
 assert 'node_modules/license-checker' not in packages, 'legacy checker must leave the tool tree'
 text = workflow.read_text()
 assert 'working-directory: ${{ env.LICENSE_POLICY }}/.github/tools/license-checker' in text, 'workflow installs from policy tool root'
 assert re.search(r'npm ci --ignore-scripts --no-audit --no-fund', text), 'workflow uses frozen script-disabled install'
+assert re.search(r'(?m)^\s+run: node [^\n]*override-range-lint\.mjs\b[^\n]* --minimum-version glob=14\.0\.6(?:\s|$)', text), 'workflow must enforce the patched glob floor'
 assert '.github/tools/license-checker/node_modules/.bin/license-checker-rseidelsohn" --production --excludePrivatePackages' in text, 'workflow must use replacement binary for production license policy'
 assert '--onlyAllow "$LICENSE_ALLOWLIST" --summary' in text, 'workflow must enforce existing allowlist'
 assert '/node_modules/.bin/license-checker"' not in text, 'workflow must not call legacy binary'
