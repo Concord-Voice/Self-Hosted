@@ -34,7 +34,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 The first official Self-Hosted 0.4 release includes the server and installer changes from the unpublished 0.4 drafts. It includes the bundled MinIO fixes, the media-plane dependency updates, and installer and recovery fixes. Existing operators should follow the verified release guide for the supported update path.
 
-**153 Total Changes** | 33 Added | 10 Changed | 1 Deprecated | 2 Removed | 28 Fixed | 79 Security
+**154 Total Changes** | 33 Added | 10 Changed | 1 Deprecated | 2 Removed | 29 Fixed | 79 Security
 
 ### Added
 
@@ -96,6 +96,7 @@ The first official Self-Hosted 0.4 release includes the server and installer cha
 
 ### Fixed
 
+- **Self-hosting** updates the existing Certbot deploy hook when an attested archive changes the coturn image. Hook writers serialize replacement and delivery, and a failed transaction restores the previous hook. ([#530](https://github.com/Concord-Voice/Self-Hosted/pull/530))
 - **Authentication:** Packaged Desktop clients can again sign in to an explicitly configured self-hosted server when Chromium marks the exact `app://concord` request as cross-site; other cross-site origins remain rejected.
 - **Authentication:** MFA backup-code claims now consume only the matched code, so concurrent sign-ins using different codes do not invalidate each other.
 - **Voice:** A Server Voice join delivered twice, for example to both control planes during a blue-green cutover, no longer disconnects the user who just joined. The participant row now records the admission and socket it consumed, so the second delivery is treated as a replay of the committed join even when the two control planes stamped it differently.
