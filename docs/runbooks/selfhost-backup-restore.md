@@ -21,7 +21,21 @@ During a live backup, MinIO is copied without pausing the stack. Use a maintenan
 
 The application archive excludes the NATS JetStream volume, PostgreSQL cluster roles and TLS certificates. A provisioned voice-command receipt in PostgreSQL binds the database to its original JetStream stream and owner store. An empty or newly initialized broker cannot satisfy the receipt.
 
-1. Use an exclusive maintenance window. Run Compose from the existing physical install root with its `.env`, base, production and Self-Hosted files, and the `services` profile. Stop `media-plane` first and verify its clean exit while the control plane and NATS are still available. Stop the control plane and other app writers. The wrapper's whole-project `stop` also stops PostgreSQL; if it was used after the clean media exit, restart PostgreSQL alone for `pg_dump`.
+1. Use an exclusive maintenance window. For a prior release with guarded
+   media retirement, run its `concord-selfhost stop` while media, control plane
+   and NATS are still available. Require success before capturing anything.
+   The wrapper retires media before stopping the whole project. Restart only
+   the existing PostgreSQL container for `pg_dump` with
+   `docker compose … start postgres` and wait for PostgreSQL readiness.
+   Run selected Compose commands from the existing physical install root
+   with its `.env`, base, production and Self-Hosted files, and the `services`
+   profile.
+
+   The reviewed v0.3.0 recovery pair uses the legacy wrapper. Its capture
+   stops `media-plane` in the selected Compose model and confirms a clean exit
+   while control plane and NATS are still available, then stops the remaining
+   application writers and leaves PostgreSQL running for the dump. Use a
+   pair-specific reviewed sequence for any other legacy wrapper.
 2. Resolve JetStream from the selected NATS container's named mount at `/data`. Check that the corresponding Compose volume has the selected project label and logical volume `nats-data`. Stop NATS before copying it. Copy the complete stopped volume and preserve its file ownership and modes, including the stream, durable consumer and owner store linked to the PostgreSQL receipt.
 3. Stop bundled MinIO before taking the application backup. In BYO S3 mode, capture and verify the provider backup while application writers are stopped. Capture the application archive before resuming any writers.
 4. Record the matching release, database schema, and PostgreSQL cluster roles and attributes required by the dump. Capture the certificate configuration separately. Store the application archive and broker copy together in encrypted off-host storage, and verify both checksums before using them for recovery.

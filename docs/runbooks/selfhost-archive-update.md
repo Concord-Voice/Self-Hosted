@@ -164,16 +164,24 @@ deployment user. Carry the existing activation receipt only when required
 and approved for the pair, with the same permissions. Apply any reviewed
 target-only changes in the staged `.env` and retain its mode.
 
-Use the prior wrapper to stop the stack, then run plain `down` to remove
-the stopped containers. Leaving the old media container in place can make
-guarded startup refuse the target. Budgets for the stop and subsequent start
-must account for Docker removing and recreating the media UDP rules. Confirm
-the selected containers are gone and the named volumes are unchanged before
-moving the trees. The next `up` recreates the network and checks proxy trust
-against its measured gateway. Keep the old directory and named volumes.
+If the coordinated recovery capture already completed the prior release's
+stop sequence, use the same selected model to stop PostgreSQL after the
+dump. Otherwise stop the stack with the prior wrapper. Continue only after
+the applicable stop completes successfully.
 
 ```bash
-"$install_root/infrastructure/deploy/concord-selfhost" stop &&
+"$install_root/infrastructure/deploy/concord-selfhost" stop
+```
+
+Then use plain `down` to remove the stopped containers. Leaving the old
+media container in place can make guarded startup refuse the target. Budgets
+for the stop and subsequent start must account for Docker removing and
+recreating the media UDP rules. Confirm the selected containers are gone
+and the named volumes are unchanged before moving the trees. The next `up`
+recreates the network and checks proxy trust against its measured gateway.
+Keep the old directory and named volumes.
+
+```bash
 "$install_root/infrastructure/deploy/concord-selfhost" down &&
 "$install_root/infrastructure/deploy/concord-selfhost" status --json
 ```
