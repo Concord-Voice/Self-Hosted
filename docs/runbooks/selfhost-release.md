@@ -240,12 +240,17 @@ genuine.
 
 ## Failures
 
+The version-tag ruleset also protects failed candidates. An eligible tag has
+an unused name that matches `VERSION` at the intended protected `main` commit.
+Keep the failed candidate on hold if its tag is already present. Use the
+version and changelog procedure above when preparing an unused version.
+
 | Symptom | Cause | Action |
 |---|---|---|
-| `tag vX does not match VERSION Y` | The tag and `VERSION` differ | Delete the tag and tag the commit whose `VERSION` matches. |
-| `<sha> is not on main` | Tagged a branch commit | Tag the merged commit on `main`. |
+| `tag vX does not match VERSION Y` | The tag and `VERSION` differ | Hold the candidate. Check the intended release version against `VERSION` at the exact `main` commit before cutting an eligible tag. |
+| `<sha> is not on main` | Tagged a branch commit | Hold the candidate. Check that the intended source commit is on protected `main` before cutting an eligible tag. |
 | `VERSION must be one X.Y.Z or X.Y.Z-beta.N line` | `VERSION` uses an unsupported format or exceeds 32 characters | Fix `VERSION` through a PR. |
-| `<file>.cdx.json: missing npm …` or `missing golang …` | syft did not catalog a locked package (a syft upgrade or a config change) | Fix the syft version or options in `release.yml` through a PR, then re-tag. |
+| `<file>.cdx.json: missing npm …` or `missing golang …` | syft did not catalog a locked package (a syft upgrade or a config change) | Hold the candidate. Fix the syft version or options in `release.yml` through a PR. The next eligible tag must include the merged fix. |
 | `cannot check: … replace is not modelled` or `lockfile version … is not 2 or 3` | A `go.mod` `replace` or an old lockfile in the tree | Extend `check-selfhost-sbom.py` to model it, through a PR. |
 | `sha256sum: WARNING: 1 computed checksum did NOT match` in the SBOM job | The syft download does not match the pinned checksum | Do not change the checksum to the new value. Check the syft release, then pin a version and checksum through a PR. |
 | `selfhost bundle refused: unsafe payload type/link` | A tracked symlink or special file | Remove it from the tree through a PR. |
