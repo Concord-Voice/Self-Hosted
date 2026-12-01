@@ -1084,6 +1084,8 @@ _STOP_TIMEOUT = 180
 _RUN_TIMEOUT = 2580
 # The isolated attested guest may run under software emulation.
 _ATTESTED_RUN_TIMEOUT = 150 * 60
+# Retain time inside that deadline for two bounded media observations.
+_ATTESTED_STARTUP_OBSERVATION_RESERVE = 20
 # Startups use the remaining shared run budget and retain startup diagnostics.
 _START_TIMEOUT = _RUN_TIMEOUT
 _LIVE_READY_TIMEOUT = 180
@@ -1728,33 +1730,43 @@ class AcceptanceRunner:
     def _wrapper(self, *args: str, timeout: int = _HOST_TIMEOUT) -> CommandResult:
         command = ["bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"), *args]
         if timeout == _START_TIMEOUT:
+            attested_observe = (self.stage == "observe" and self.bundle_identity is not None
+                                and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA)
             try:
-                result = self._execute(command, timeout=self._run_budget())
+                startup_budget = self._run_budget()
+                if attested_observe:
+                    startup_budget = self._bounded_timeout(startup_budget) - _ATTESTED_STARTUP_OBSERVATION_RESERVE
+                    if startup_budget <= 0:
+                        raise AcceptanceError("COMMAND_FAILED", 124)
+                result = self._execute(command, timeout=startup_budget)
             except AcceptanceError as exc:
                 if exc.returncode == 124:
-                    self.assertion = "startup_timeout"
-                    if exc.startup_phase is not None:
-                        self._record(self.stage, exc.startup_phase, "FAIL", "COMMAND_FAILED")
+                    self._record_startup_timeout(exc.startup_phase, observe_media=attested_observe)
                 raise
             if result.returncode != 0:
                 if result.returncode == 124:
                     phase = result.startup_phase or _controller_phase_context(result.stdout)
-                    if phase in _STARTUP_PHASES:
-                        self._record(self.stage, phase, "FAIL", "COMMAND_FAILED")
-                context = self._startup_failure_context(result)
+                    self._record_startup_timeout(phase, observe_media=attested_observe)
+                    raise AcceptanceError("COMMAND_FAILED", result.returncode)
+                context = _controller_phase_context(result.stdout)
                 if context != "selected_stack":
                     self.assertion = context
                 if self.assertion == "startup_mp_liveness":
                     self.assertion = self._media_start_failure_context()
-                elif (context == "startup_dependencies" and result.returncode > 0
-                      and self.stage == "observe" and self.bundle_identity is not None
-                      and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA):
+                elif context == "startup_dependencies" and result.returncode > 0 and attested_observe:
                     observation = self._dependency_start_failure_observation()
                     if observation is not None:
                         self._record(self.stage, observation, "FAIL", "COMMAND_FAILED")
                 raise AcceptanceError("COMMAND_FAILED", result.returncode)
             return result
         return self._run(command, timeout=timeout)
+
+    def _record_startup_timeout(self, phase: str | None, *, observe_media: bool) -> None:
+        if phase in _STARTUP_PHASES:
+            self._record(self.stage, phase, "FAIL", "COMMAND_FAILED")
+        if observe_media and phase == "startup_mp_liveness":
+            self._record(self.stage, self._media_start_failure_context(), "FAIL", "COMMAND_FAILED")
+        self.assertion = "startup_timeout"
 
     def _dependency_start_failure_observation(self) -> str | None:
         """Collect one private project snapshot after a failed dependency start."""
@@ -1898,13 +1910,6 @@ class AcceptanceRunner:
         except Exception:
             # The original COMMAND_FAILED and child exit remain authoritative.
             return fallback
-
-    @staticmethod
-    def _startup_failure_context(result: CommandResult) -> str:
-        """A timeout stays a timeout even when its finite phase is known."""
-        if result.returncode == 124:
-            return "startup_timeout"
-        return _controller_phase_context(result.stdout)
 
     def _guarded_preparation(self) -> None:
         self._expect_refusal(

@@ -4104,6 +4104,68 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
         with self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
             acceptance._validate_evidence(legacy)
 
+    def test_attested_initial_media_timeout_retains_owned_state_within_deadline(self):
+        self.make_bundle()
+        self.executor.fail_startup = True
+        self.executor.startup_returncode = 124
+        self.executor.startup_stdout = "voice-enforcement-rollout: waiting for media-plane liveness\nPRIVATE_STARTUP_OUTPUT"
+        self.executor.startup_phase = "startup_mp_liveness"
+        self.executor.startup_inspect_result = acceptance.CommandResult(
+            0, json.dumps(MediaLaunchFailureEvidenceTests.projection()), "")
+        self.executor.startup_logs_result = acceptance.CommandResult(0, "PRIVATE_MEDIA_LOG", "")
+        clock = 10.0
+        original_run = self.executor.run
+        observed = []
+        errors = []
+        original_runner = acceptance.AcceptanceRunner.run
+
+        def timed_run(argv, *, timeout, input_text=None):
+            nonlocal clock
+            self.assertLess(clock, 9010, "no command may start after the shared deadline")
+            self.assertLessEqual(timeout, 9010 - clock, "no command may extend the shared deadline")
+            result = original_run(argv, timeout=timeout, input_text=input_text)
+            if argv[0] == "bash" and argv[-1] == "up" and timeout > 180:
+                observed.append(("startup", timeout))
+                clock += timeout
+            elif argv[:3] == ["docker", "inspect", "--type"] and argv[-1] == "concordvoice-media-plane":
+                observed.append(("inspect", timeout))
+                clock += timeout
+            elif argv[:2] == ["docker", "logs"]:
+                observed.append(("logs", timeout))
+                clock += timeout
+            return result
+
+        def observe_failure(runner):
+            try:
+                return original_runner(runner)
+            except acceptance.AcceptanceError as error:
+                errors.append((error.code, error.returncode))
+                raise
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(self.executor, "run", side_effect=timed_run), \
+             mock.patch.object(acceptance.AcceptanceRunner, "run", observe_failure), \
+             mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            self.assertEqual(self.invoke_bundle(), 1)
+        self.assertEqual(observed, [("startup", 8980), ("inspect", 8), ("logs", 8)],
+                         "attested initial startup must reserve 20 seconds for owned media diagnostics")
+        self.assertEqual(errors, [("COMMAND_FAILED", 124)])
+        record = self.record()
+        self.assertEqual([check["assertion"] for check in record["checks"] if check["status"] == "FAIL"],
+                         ["startup_mp_liveness", "startup_mp_created", "startup_timeout"])
+        self.assertEqual(record["checks"][-1]["code"], "COMMAND_FAILED")
+        self.assertEqual([event for event in self.executor.events if event[0] == "startup-diagnostic"],
+                         [("startup-diagnostic", "inspect"), ("startup-diagnostic", "logs")])
+        inspect = [call for call in self.executor.calls
+                   if call[:3] == ["docker", "inspect", "--type"]
+                   and call[-1] == "concordvoice-media-plane"]
+        self.assertEqual(len(inspect), 1)
+        self.assertEqual(inspect[0][-1], "concordvoice-media-plane")
+        for private in ("PRIVATE_STARTUP_OUTPUT", "PRIVATE_MEDIA_LOG", self.executor.failure_sentinel):
+            self.assertNotIn(private, json.dumps(record) + stdout.getvalue() + stderr.getvalue())
+        self.assertLessEqual(clock, 9010)
+
     def test_attested_startups_share_the_longer_budget(self):
         self.make_bundle()
         clock = 10.0
@@ -4121,7 +4183,7 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
         with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
              mock.patch.object(self.executor, "run", side_effect=timed_run):
             self.assertNotEqual(self.invoke_bundle(), 0)
-        self.assertEqual(startup_budgets, [9000, 5400, 1800])
+        self.assertEqual(startup_budgets, [8980, 5400, 1800])
         self.assertTrue(any(row["assertion"] == "startup_timeout" and row["status"] == "FAIL"
                             for row in self.record()["checks"]))
         self.assertEqual([timeout for verb, timeout in self.executor.wrapper_timeouts
