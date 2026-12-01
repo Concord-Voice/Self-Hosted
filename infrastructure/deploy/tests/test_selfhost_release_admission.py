@@ -32,6 +32,88 @@ ARTIFACT_ID = 321
 
 
 class ReleaseAdmissionTests(unittest.TestCase):
+    def test_guest_preparation_reserves_service_udp_ports(self):
+        launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
+        guest = launcher.split('if ! timeout 9m ', 1)[1].split("<<'GUEST'; then\n", 1)[1].split("\nGUEST\n", 1)[0]
+        marker = "python3 -I - <<'PORT_RESERVATIONS'\n"
+        self.assertIn(marker, guest, "guest preparation must reserve service UDP ports before apt")
+        self.assertLess(guest.index('$(dpkg --print-architecture) == amd64'), guest.index(marker))
+        self.assertLess(guest.index(marker), guest.index("apt-get "))
+        script = guest.split(marker, 1)[1].split("\nPORT_RESERVATIONS", 1)[0]
+        # Execute only the extracted Python against an in-memory Path. Any
+        # path other than the expected proc setting is an error; no actual
+        # proc file or root operation is involved in these fixtures.
+        harness = '''
+import json, pathlib, sys
+case = json.loads(sys.stdin.read())
+class FakePath:
+    def __init__(self, value):
+        if value != "/proc/sys/net/ipv4/ip_local_reserved_ports":
+            raise AssertionError("unexpected path")
+        self.value = case["initial"]
+        self.writes = 0
+    def read_text(self, *args, **kwargs):
+        if case.get("read_error"):
+            raise OSError("owned read failure")
+        if self.writes and case.get("mismatch"):
+            return "1234"
+        return self.value
+    def write_text(self, value, *args, **kwargs):
+        if case.get("write_error"):
+            raise OSError("owned write failure")
+        self.value = value
+        self.writes += 1
+        return len(value)
+obj = None
+def fake_path(value):
+    global obj
+    if obj is not None:
+        raise AssertionError("unexpected second Path")
+    obj = FakePath(value)
+    return obj
+pathlib.Path = fake_path
+try:
+    exec(compile(case["script"], "<guest-reservations>", "exec"), {})
+except BaseException as exc:
+    print(json.dumps({"ok": False, "error": type(exc).__name__, "writes": obj.writes if obj else 0}))
+else:
+    print(json.dumps({"ok": True, "value": obj.value, "writes": obj.writes}))
+'''
+
+        def run(initial, **changes):
+            result = subprocess.run([sys.executable, "-I", "-c", harness],
+                                    input=json.dumps({"script": script, "initial": initial, **changes}),
+                                    text=True, capture_output=True, timeout=5, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout.splitlines()[-1])
+
+        def ports(value):
+            result = set()
+            for token in value.strip().split(","):
+                bounds = [int(part) for part in token.split("-")]
+                result.update(range(bounds[0], bounds[-1] + 1))
+            return result
+
+        required = set(range(40000, 42000)) | set(range(49152, 49253))
+        for initial, prior in (("", set()), ("100,40001-40005,60000-60002\n", {100, 60000, 60001, 60002})):
+            with self.subTest(initial=initial):
+                result = run(initial)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["writes"], 1)
+                self.assertEqual(ports(result["value"]), required | prior)
+        complete = "100,39999-42000,49152-49252,60000\n"
+        result = run(complete)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["writes"], 0, "complete reservation must not be rewritten")
+        for initial in ("0", "65536", "9-3", "4,,5", "-2", "4-", "3-x", "１２", "1 2"):
+            with self.subTest(malformed=initial):
+                result = run(initial)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["writes"], 0)
+        for changes in ({"read_error": True}, {"write_error": True}, {"mismatch": True}):
+            with self.subTest(failure=changes):
+                self.assertFalse(run("", **changes)["ok"])
+
     def test_guest_harness_prologue_normalizes_inherited_umask(self):
         launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
         harness_block = launcher.split('if ! timeout 152m ', 1)[1].split("<<'GUEST'; then\n", 1)[1]
