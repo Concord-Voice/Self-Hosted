@@ -218,6 +218,7 @@ bundle (services/media-plane):
 |---|---|---|---|
 | @colors/colors | 1.6.0 | MIT | https://github.com/DABH/colors.js |
 | @dabh/diagnostics | 2.0.8 | MIT | https://github.com/DABH/diagnostics |
+| @isaacs/fs-minipass | 4.0.1 | ISC | https://github.com/npm/fs-minipass |
 | @redis/bloom | 6.3.0 | MIT | https://github.com/redis/node-redis |
 | @redis/client | 6.3.0 | MIT | https://github.com/redis/node-redis |
 | @redis/json | 6.3.0 | MIT | https://github.com/redis/node-redis |
@@ -237,6 +238,7 @@ bundle (services/media-plane):
 | bytes | 3.1.2 | MIT | https://github.com/visionmedia/bytes.js |
 | call-bind-apply-helpers | 1.0.2 | MIT | https://github.com/ljharb/call-bind-apply-helpers |
 | call-bound | 1.0.4 | MIT | https://github.com/ljharb/call-bound |
+| chownr | 3.0.0 | BlueOak-1.0.0 | https://github.com/isaacs/chownr |
 | color-convert | 3.1.3 | MIT | https://github.com/Qix-/color-convert |
 | color-name | 2.1.0 | MIT | https://github.com/colorjs/color-name |
 | color-string | 2.1.4 | MIT | https://github.com/Qix-/color-string |
@@ -303,6 +305,8 @@ bundle (services/media-plane):
 | mime-db | 1.54.0 | MIT | https://github.com/jshttp/mime-db |
 | mime-types | 2.1.35 | MIT | https://github.com/jshttp/mime-types |
 | mime-types | 3.0.2 | MIT | https://github.com/jshttp/mime-types |
+| minipass | 7.1.3 | BlueOak-1.0.0 | https://github.com/isaacs/minipass |
+| minizlib | 3.1.0 | MIT | https://github.com/isaacs/minizlib |
 | ms | 2.1.3 | MIT | https://github.com/vercel/ms |
 | nats | 2.29.3 | Apache-2.0 | https://github.com/nats-io/nats.node |
 | negotiator | 0.6.3 | MIT | https://github.com/jshttp/negotiator |
@@ -341,7 +345,7 @@ bundle (services/media-plane):
 | statuses | 2.0.2 | MIT | https://github.com/jshttp/statuses |
 | string_decoder | 1.3.0 | MIT | https://github.com/nodejs/string_decoder |
 | supports-color | 11.0.0 | MIT | https://github.com/chalk/supports-color |
-| tar | 8.0.0 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
+| tar | 7.5.21 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
 | text-hex | 1.0.0 | MIT | https://github.com/3rd-Eden/text-hex |
 | toidentifier | 1.0.1 | MIT | https://github.com/component/toidentifier |
 | triple-beam | 1.4.1 | MIT | https://github.com/winstonjs/triple-beam |
@@ -356,6 +360,7 @@ bundle (services/media-plane):
 | winston | 3.19.0 | MIT | https://github.com/winstonjs/winston |
 | wrappy | 1.0.2 | ISC | https://github.com/npm/wrappy |
 | ws | 8.21.3 | MIT | https://github.com/websockets/ws |
+| yallist | 5.0.0 | BlueOak-1.0.0 | https://github.com/isaacs/yallist |
 
 ---
 
