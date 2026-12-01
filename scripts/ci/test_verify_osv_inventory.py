@@ -56,6 +56,13 @@ class OSVInventoryTests(unittest.TestCase):
         protected_inventory = workflow.split("working-directory: engine-bootstrap", 1)[1].split(
             "\n\n      - name: Report new vulnerabilities", 1)[0]
         self.assertIn("verify-osv-inventory:", workflow)
+        self.assertIn("repository: Concord-Voice/Self-Hosted", inventory_job)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha || github.sha }}", inventory_job)
+        self.assertIn("path: engine-bootstrap", inventory_job)
+        self.assertIn("bash engine-bootstrap/scripts/ci/install-docker-engine.sh", inventory_job)
+        self.assertLess(inventory_job.index("Install locked Engine from trusted bootstrap"),
+                        inventory_job.index("docker run --rm --network none"))
+        self.assertNotIn("bash scripts/ci/install-docker-engine.sh", inventory_job)
         self.assertIn("python3 -m unittest discover -s scripts/ci -p test_verify_osv_inventory.py", workflow)
         self.assertIn("Verify offline lockfile inventory", workflow)
         self.assertIn("--network none", workflow)

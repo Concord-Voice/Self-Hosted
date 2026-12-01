@@ -265,6 +265,28 @@ jobs:
         with:
           persist-credentials: false
 
+      # Use the Docker package lock from the immutable PR base, or from the
+      # exact event revision on a default-branch push or schedule.
+      - name: Checkout immutable engine bootstrap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Concord-Voice/Self-Hosted
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: engine-bootstrap
+          persist-credentials: false
+          sparse-checkout: |
+            .github/ci
+            scripts/ci
+
+      - name: Install locked Engine from trusted bootstrap
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C engine-bootstrap rev-parse HEAD)" = "$EXPECTED_SHA"
+          bash engine-bootstrap/scripts/ci/install-docker-engine.sh
+
       - name: Test OSV inventory guard
         run: python3 -m unittest discover -s scripts/ci -p test_verify_osv_inventory.py
 
