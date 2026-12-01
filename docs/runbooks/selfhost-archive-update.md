@@ -286,6 +286,35 @@ remain. A prior binary may fail against that schema even after restore.
 Require a reviewed, rehearsed recovery procedure for the pair's actual
 migrations. Preserve newer writes separately if any were admitted.
 
+### Migration-bearing recovery
+
+Stop the target and run plain `down` at the original install root. Preserve
+the target tree and its volumes in case you need to recover newer writes.
+Prepare the matching prior release on a clean recovery host or with separate
+recovery storage using the [new-host restore procedure](selfhost-backup-restore.md#restoring-onto-a-new-host).
+
+Before restore, verify the physical recovery install root, selected Compose
+project, and PostgreSQL, JetStream, and object-store identities. Verify the
+recovery database is fresh and has the prior release's required roles, and use
+the matched pre-update broker and object data. Keep ingress closed until the
+prior stack passes the recovery checks. The archive wrapper selects its
+project from the physical install root. A new directory name or a stopped stack
+alone cannot establish that the selected volumes are the intended recovery set.
+
+Before restore, confirm the recovery host uses the prior release's
+certificate configuration and coturn renewal hook. When reusing the target
+host after a Certbot image transition, keep renewal paused and use step 2
+below to restore the saved hook before starting coturn. Verify delivery
+after startup as described in step 4. Run the restore and health commands
+from the verified recovery install root. Record the recovery outcomes below
+before serving traffic.
+
+### Recovery on the existing volumes
+
+Use these steps only for a pair with a reviewed existing-volume recovery
+procedure. Confirm the retained schema and broker state support that procedure
+before running restore at the original install root.
+
 1. Stop the target and run plain `down` using its wrapper while it is still
    at the original installation path. Confirm the selected containers are gone
    and the named volumes remain. Move the failed target tree to a new private
@@ -311,12 +340,8 @@ migrations. Preserve newer writes separately if any were admitted.
    ' bash "$hook_dir" "$predecessor_hook_dir"
    ```
 
-3. For a migration-bearing downgrade, use fresh recovery storage with the
-   prior schema's PostgreSQL role setup and the matched pre-update JetStream
-   copy. Keep the target's existing volumes separate. Follow
-   [new-host restore](selfhost-backup-restore.md#restoring-onto-a-new-host)
-   to prepare those dependencies before starting the prior wrapper.
-   Run the prior wrapper's restore using the independently verified backup. Restore checks the archive's release, storage
+3. Run the prior wrapper's restore using the independently verified backup.
+   Restore checks the archive's release, storage
    mode, checksums and environment. It matches the packaged `VERSION`,
    so also use the recorded prior archive digest to establish that this
    is the exact prior bundle. Restore rotates `JWT_SECRET`, requires all
