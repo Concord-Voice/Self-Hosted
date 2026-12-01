@@ -138,14 +138,30 @@ render_renewal_hook() {
   cat "$2"
 }
 
+# Both Certbot hook writers hold this directory inode through their EXIT trap.
+# A descriptor keeps the lock outside Certbot's executable hook inventory.
+acquire_renewal_hook_lock() {
+  local directory="${HOOK_DIR%/}" parent
+  parent="${directory%/*}"
+  if [[ "$directory" == /* && "$directory" != / &&
+        "$(realpath -m -- "$directory" 2>/dev/null)" == "$directory" ]] &&
+      { [[ "$1" != create ]] || prepare_generation_namespace "$directory"; } &&
+      trusted_generation_directory "${parent:-/}" &&
+      trusted_generation_directory "$directory" &&
+      { exec {renewal_lock_fd}<"$directory"; } 2>/dev/null &&
+      flock -xn "$renewal_lock_fd" 2>/dev/null &&
+      trusted_generation_directory "$directory" &&
+      [[ "$directory" -ef "/proc/self/fd/$renewal_lock_fd" ]]; then
+    return 0
+  fi
+  err 'tls-provision: renewal hook transaction lock unavailable; delivery not started'
+  return 1
+}
+
 install_required_renewal_hook() {
   local source="${SCRIPT_DIR}/copy-certs.sh" target="${HOOK_DIR}/copy-certs.sh"
   local lineage staging candidate prepared
   lineage="$(canonical_dir "$1")"
-  mkdir -p "$HOOK_DIR" 2>/dev/null || {
-    err 'tls-provision: renewal hook installation failed; delivery not complete'
-    return 1
-  }
   staging="$(mktemp -d "${HOOK_DIR}/.copy-certs.XXXXXX")" || {
     err 'tls-provision: renewal hook installation failed; delivery not complete'
     return 1
@@ -589,6 +605,8 @@ mode_letsencrypt() (
   [[ -n "$domain" && -n "$email" ]] || { err "letsencrypt: --domain and --email required"; return 2; }
   validate_host "$domain" || return 2
 
+  local renewal_target="${HOOK_DIR}/copy-certs.sh" renewal_backup renewal_lock_fd
+  acquire_renewal_hook_lock create || return 1
   # Only this mode's parsed flag authorizes retained managed renewal authority.
   if [[ "$managed_upload" == false ]]; then
     require_public_certificate_authority || return 1
@@ -598,8 +616,6 @@ mode_letsencrypt() (
   # Keep the prior executable on the hook filesystem until this entire
   # issuance/delivery attempt succeeds. Atomic installation still fails before
   # Certbot, while every later refusal restores the prior lineage binding.
-  local renewal_target="${HOOK_DIR}/copy-certs.sh" renewal_backup
-  mkdir -p "$HOOK_DIR" || return 1
   renewal_backup="$(mktemp -d "${HOOK_DIR}/.copy-certs.previous.XXXXXX")" || return 1
   if [[ -e "$renewal_target" || -L "$renewal_target" ]]; then
     if [[ ! -f "$renewal_target" || -L "$renewal_target" ]] ||
@@ -676,7 +692,7 @@ mode_letsencrypt() (
 # hook for an existing selected lineage. This neither invokes Certbot nor
 # creates/changes certificate source material.
 mode_renewal_hook() (
-  local domain="" renewal_target="${HOOK_DIR}/copy-certs.sh" renewal_backup dir
+  local domain="" renewal_target="${HOOK_DIR}/copy-certs.sh" renewal_backup renewal_lock_fd dir
   while (( $# )); do case "$1" in
     --domain)
       (( $# >= 2 )) || { err 'renewal-hook: --domain requires a value'; return 2; }
@@ -685,6 +701,7 @@ mode_renewal_hook() (
   esac; done
   [[ -n "$domain" ]] || { err 'renewal-hook: --domain required'; return 2; }
   validate_host "$domain" || return 2
+  acquire_renewal_hook_lock existing || return 1
   require_public_certificate_authority || return 1
   require_copy_hook || return 1
   require_existing_certbot_lineage "$domain" || return 1

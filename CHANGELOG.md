@@ -34,7 +34,7 @@ Updated dependencies used by Media Plane and the build toolchain.
 
 ### Fixed
 
-- **Self-hosting** updates the existing Certbot deploy hook when an attested archive changes the coturn image. If replacement or delivery fails, it restores the previous hook. ([#530](https://github.com/Concord-Voice/Self-Hosted/pull/530))
+- **Self-hosting** updates the existing Certbot deploy hook when an attested archive changes the coturn image. Hook writers serialize replacement and delivery, and a failed transaction restores the previous hook. ([#530](https://github.com/Concord-Voice/Self-Hosted/pull/530))
 
 ### Security
 

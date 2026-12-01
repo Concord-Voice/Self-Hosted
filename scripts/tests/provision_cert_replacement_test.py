@@ -690,6 +690,29 @@ class CertificateReplacement(unittest.TestCase):
         self.assertNotIn("coturn-restart", (self.root/"effects").read_text())
         self.assertEqual(predecessor, self.hook_contract_snapshot(hook))
 
+    def test_held_hook_directory_refuses_both_writers_before_effects(self):
+        hook = self.provision_installed_renewal_hook()
+        self.next_renewal_helper()
+        predecessor = self.hook_contract_snapshot(hook)
+        (self.root/"effects").write_text("")
+        lock = os.open(hook.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for mode in ("letsencrypt", "renewal-hook"):
+                with self.subTest(mode=mode):
+                    rc, output = self.invoke(mode)
+                    self.assertEqual(1, rc, output)
+                    self.assertIn("renewal hook transaction lock unavailable", output)
+                    self.assertEqual(predecessor, self.hook_contract_snapshot(hook))
+                    self.assertEqual([], list(hook.parent.glob(".copy-certs.*")))
+                    self.assertEqual("", (self.root/"effects").read_text())
+        finally:
+            os.close(lock)
+
+        rc, output = self.invoke("renewal-hook")
+        self.assertEqual(0, rc, output)
+        self.assertNotEqual(predecessor, self.hook_contract_snapshot(hook))
+
     def next_renewal_helper(self):
         # Owned candidate differs from the working installed generation, but
         # keeps all real delivery behavior. No production source is changed.

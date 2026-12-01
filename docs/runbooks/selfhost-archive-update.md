@@ -108,25 +108,31 @@ verified identities differ from the release record.
    scheduler and any currently running renewal, then pause that scheduler using
    its documented local control and wait for the active renewal to finish.
    Do not guess a unit or timer name. Keep renewal quiesced until either the
-   target's hook and TURN leaf pass below, or the prior pair is restored. Record
-   the mechanism and quiescence result in the private rehearsal record; a
-   renewal timer being enabled is not evidence that no renewal is running.
+   target's hook and TURN leaf pass below, or the prior pair is restored.
+   Coordinate other certificate administration for that maintenance window.
+   Record the mechanism and quiescence result in the private rehearsal record.
 
    Before replacing it, retain the exact existing executable in a root-private
    directory on the deploy-hook filesystem. This is the rollback artifact, not
    a substitute for the archive verification above. Do not copy an unbound
    `copy-certs.sh` into Certbot's global deploy-hook directory, do not invoke
    `certbot renew`, and do not change TLS verification to make this transition
-   pass.
+   pass. Both manual hook operations below use the same deploy-directory lock
+   as certificate provisioning. Stop the maintenance step if the lock is busy.
 
    ```bash
    hook_dir=/etc/letsencrypt/renewal-hooks/deploy
-   sudo test -f "$hook_dir/copy-certs.sh" &&
-   ! sudo test -L "$hook_dir/copy-certs.sh" &&
-   test "$(sudo stat -c '%u:%g:%a' -- "$hook_dir/copy-certs.sh")" = '0:0:755' &&
-   predecessor_hook_dir="$(sudo mktemp -d "$hook_dir/.copy-certs.predecessor.XXXXXX")" &&
-   sudo install -o root -g root -m 0755 -- "$hook_dir/copy-certs.sh" "$predecessor_hook_dir/copy-certs.sh" &&
-   sudo cmp -- "$hook_dir/copy-certs.sh" "$predecessor_hook_dir/copy-certs.sh"
+   predecessor_hook_dir="$(
+     sudo flock -n "$hook_dir" bash -euc '
+       hook="$1/copy-certs.sh"
+       [[ -f "$hook" && ! -L "$hook" ]]
+       [[ "$(stat -c "%u:%g:%a" -- "$hook")" == "0:0:755" ]]
+       backup="$(mktemp -d "$1/.copy-certs.predecessor.XXXXXX")"
+       install -o root -g root -m 0755 -- "$hook" "$backup/copy-certs.sh"
+       cmp -- "$hook" "$backup/copy-certs.sh"
+       printf "%s\n" "$backup"
+     ' bash "$hook_dir"
+   )"
    ```
 
    Retain `predecessor_hook_dir` through the whole update and recovery window.
@@ -283,12 +289,16 @@ migrations. Preserve newer writes separately if any were admitted.
 
    ```bash
    hook_dir=/etc/letsencrypt/renewal-hooks/deploy
-   rollback_stage="$(sudo mktemp -d "$hook_dir/.copy-certs.rollback.XXXXXX")" &&
-   sudo install -o root -g root -m 0755 -- "$predecessor_hook_dir/copy-certs.sh" "$rollback_stage/copy-certs.sh" &&
-   sudo cmp -- "$predecessor_hook_dir/copy-certs.sh" "$rollback_stage/copy-certs.sh" &&
-   sudo mv -T -- "$rollback_stage/copy-certs.sh" "$hook_dir/copy-certs.sh" &&
-   sudo rmdir -- "$rollback_stage" &&
-   sudo cmp -- "$predecessor_hook_dir/copy-certs.sh" "$hook_dir/copy-certs.sh"
+   sudo flock -n "$hook_dir" bash -euc '
+     hook="$1/copy-certs.sh"
+     saved="$2/copy-certs.sh"
+     stage="$(mktemp -d "$1/.copy-certs.rollback.XXXXXX")"
+     install -o root -g root -m 0755 -- "$saved" "$stage/copy-certs.sh"
+     cmp -- "$saved" "$stage/copy-certs.sh"
+     mv -T -- "$stage/copy-certs.sh" "$hook"
+     rmdir -- "$stage"
+     cmp -- "$saved" "$hook"
+   ' bash "$hook_dir" "$predecessor_hook_dir"
    ```
 
 3. Run the prior wrapper's restore directly, using the independently
