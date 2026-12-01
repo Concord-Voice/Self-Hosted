@@ -30,6 +30,12 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+The bundled MinIO image fixes nine security advisories in its Go dependencies.
+
+### Security
+
+- **Storage:** Updated bundled MinIO for new installs and upgrades. The image updates Apache Thrift, jsonparser, Go NTLMSSP, Paho MQTT, the MongoDB Go driver, Go SSH, and edwards25519 ([#505](https://github.com/Concord-Voice/Self-Hosted/pull/505)).
+
 ## [0.4.1-beta.1] - 2026-11-30
 
 Factor removal, SSO unlinking and trust, account erasure, ownership transfer
