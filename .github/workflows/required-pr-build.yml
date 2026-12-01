@@ -125,7 +125,7 @@ jobs:
     needs: [pr-ci]
     # always() lets selected OSV run when another pr-ci scan fails; the result still verifies both.
     if: ${{ always() && contains(needs.pr-ci.outputs.report-selection, '"osv":true') }}
-    uses: Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@e4d4b32d1a3daa7bbcc07dce25a28da43f056e13
+    uses: Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@26f03303ce1705389ced525e1caf16c02e9d7e60
     with:
       protected-pr: true
       # v2 scans from the proven merge parent. Only the deployed v1 producer
