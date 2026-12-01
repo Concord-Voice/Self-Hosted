@@ -34,7 +34,7 @@ Updated dependencies used by Media Plane and the build toolchain.
 
 ### Fixed
 
-- **Self-hosting:** An attested archive transition that changes coturn can now atomically reconcile an existing ACME Certbot deploy hook with the selected lineage and image, without issuing a certificate; a replacement or delivery failure restores the predecessor hook.
+- **Self-hosting** updates the existing Certbot deploy hook when an attested archive changes the coturn image. If replacement or delivery fails, it restores the previous hook. ([#530](https://github.com/Concord-Voice/Self-Hosted/pull/530))
 
 ### Security
 
