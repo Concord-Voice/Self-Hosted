@@ -136,9 +136,10 @@ requires its own protected acceptance and reviewed public evidence under
   `32c9bd1e0d4b8171584d201a585cb1ec69495fd8f9a8568e4a44545b6ebb2ffd`.
   [Build `46567093659`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567093659/attempts/1) · [Artifact `15447778959`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567093659/artifacts/15447778959).
 - The exact archive passed host, installer, Compose, and local TLS preparation
-  checks. The guest exhausted its startup budget during the media-plane image
-  build. Its receipt records `observe/startup_mp_build` followed by
-  `observe/startup_timeout`. Public checks remain unverified.
+  checks. The guest exhausted its startup budget with the media-plane image
+  build as the last reported phase. Its receipt records
+  `observe/startup_mp_build` followed by `observe/startup_timeout`. Public
+  checks remain unverified.
   [Run `46567377272`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567377272/attempts/1) · [Validated receipt `15457208564`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567377272/artifacts/15457208564).
 - The Media Plane production lockfile in all three held archives pins
   Engine.IO `6.6.11`. The patched dependency entered `main` after the tags
