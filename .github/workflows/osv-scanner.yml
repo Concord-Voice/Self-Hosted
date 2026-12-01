@@ -241,7 +241,15 @@ jobs:
   # a fail-closed contract for every tracked npm lockfile.
   verify-osv-inventory:
     needs: [select-osv]
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'push' && (needs.select-osv.result != 'success' || needs.select-osv.outputs.known != 'true' || fromJSON(needs.select-osv.outputs.selection).selected.osv))) }}
+    # Match scan relevance on ordinary PRs and pushes. The protected call
+    # runs the same inventory against its independently selected merge tree.
+    if: >-
+      ${{ !cancelled() && !inputs.protected-pr &&
+          (github.event_name == 'schedule' ||
+           ((github.event_name == 'push' || github.event_name == 'pull_request') &&
+            (needs.select-osv.result != 'success' ||
+             needs.select-osv.outputs.known != 'true' ||
+             fromJSON(needs.select-osv.outputs.selection).selected.osv))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

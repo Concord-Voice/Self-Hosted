@@ -60,9 +60,10 @@ def main() -> int:
 
     missing = sorted(expected - actual)
     if missing:
-        print("OSV inventory omitted tracked npm lockfile(s): " + ", ".join(missing), file=sys.stderr)
+        print("OSV inventory omitted tracked npm lockfile(s): " + json.dumps(missing), file=sys.stderr)
         return 1
     print(f"OSV inventory covers {len(expected)} tracked npm lockfile(s).")
+    print(json.dumps(sorted(expected)))
     return 0
 
 
