@@ -507,6 +507,35 @@ jobs:
             --workflow "$RUNNER_TEMP/pr-required-pr-build.yml" \
             --base-workflow "$RUNNER_TEMP/base-required-pr-build.yml"
 
+      - name: Summarize exact Go and npm dependency changes
+        if: ${{ steps.pins.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          merge="$(git -C protected rev-parse refs/scan/pr-merge)"
+          base="$(git -C protected rev-parse 'refs/scan/pr-merge^1')"
+          if git -C protected diff --quiet "$base" "$merge" -- ':(glob)**/go.mod' \
+            ':(glob)**/go.sum' ':(glob)**/package.json' ':(glob)**/package-lock.json'; then
+            exit 0
+          else
+            diff_result=$?
+          fi
+          if [[ "$diff_result" != 1 ]]; then
+            echo "::error::Unable to select dependency manifests from the verified PR revisions."
+            exit 1
+          fi
+          report="$RUNNER_TEMP/dependency-review.md"
+          if gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/dependency-graph/compare/$base...$merge" \
+              | jq -e 'if type == "array" and all(.[]; type == "array") then add // [] else error("invalid graph pages") end' \
+              | python3 -I protected/.github/scripts/dependency-review.py > "$report"; then
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '%s\n' '## Go and npm dependency review' '' \
+              'GitHub dependency graph metadata unavailable. See the license and OSV check results.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       # always() keeps selected evidence retrieval live after a failed producer.
       - name: Download current-attempt scan evidence
         if: >-
