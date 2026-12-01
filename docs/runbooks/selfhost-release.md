@@ -6,6 +6,13 @@ until it passes the fresh-host acceptance in
 [selfhost-public-acceptance.md](selfhost-public-acceptance.md): v0.3.0 was
 published before that acceptance, so its docs say install is unsupported.
 
+The existing Git tags for `v0.4.0`, `v0.4.1-beta.1`, and `v0.4.1` are unsigned.
+Their archive assets carry verified GitHub build attestations. The [version-tag
+ruleset](https://github.com/Concord-Voice/Self-Hosted/rules/26588514) prevents
+changing or deleting these tags. **Publish Self-Hosted** checks the digests of
+the previously verified assets and leaves the existing Git tag in place. The
+signing example below applies when creating a tag.
+
 ## v0.4.0 publication decision
 
 **2026-11-30 — HOLD.** Keep v0.4.0 in draft until
@@ -48,7 +55,7 @@ installer and produced a validated failure receipt for the same archive.
 
 ## v0.4.1-beta.1 publication decision
 
-**2026-11-30 — HOLD.** Keep the beta in draft until
+**2026-12-01 — HOLD.** Keep the beta in draft until
 [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) passes.
 Release-Ops verified the candidate and created the GitHub draft.
 
@@ -72,6 +79,8 @@ Release-Ops verified the candidate and created the GitHub draft.
 | Protected-main Ubuntu 24.04 amd64 acceptance | Failed at `render/port_posture` with `COMMAND_FAILED` after the host prerequisites and invalid installer input checks passed. The cause is unverified. The run recorded no runtime checks. [Run `46479359118`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/attempts/1) · [Validated failure artifact `15406789905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/artifacts/15406789905) |
 | Local Ubuntu 24.04 arm64 installer | The exact archive passed preflight, rejected invalid input, wrote a mode-0600 `.env`, and refused immediate reinstall without changing it. The VM initially had a DNS client occupying a required UDP port. Reserving the media UDP ranges for application listeners and releasing the existing DNS socket cleared the conflict. |
 | Local runtime and Desktop | All seven services started on a 16 GiB VM. Verified nginx API and media signaling, media readiness protocol 4, and the served coturn TLS leaf. Two isolated dev clients selected Self-Hosted and reached sign-in. |
+| Fresh local Ubuntu 24.04 arm64 lifecycle | A separate VM booted from a signed stock image with no existing containers, images, or volumes. With 12 GiB, Docker 29.9.3, Compose 5.5.0, and guest-only UDP reservations, the exact archive passed install, health, status, scoped logs, and STUN. The current protocol-4 observer verified local ingress and the served TURN TLS leaf. Both restart paths preserved the test database row. Plain `down` preserved all four named volumes. Final `down` removed all seven project containers and the observed media and TURN UDP mappings. The VM shut down. |
+| Local same-version backup and recovery | A disposable clone of the passing baseline used the shipped wrapper to back up the exact beta. The backup matched its manifest and the encrypted off-guest copy verified. The wrapper restored the test PostgreSQL row and bundled MinIO object, rotated the signing secret, and returned healthy control-plane and media services. Earlier attempts on a reused rehearsal clone stopped at media readiness. The archive update and public-host recovery checks remain open. |
 | Local firewall and temporary ingress | UFW was active with the documented rules and scoped SSH. IPv4 Docker DNAT carried the expected media and TURN ports. The app HTTP ports were loopback-only, and datastore ports were unpublished. A temporary Cloudflare hostname resolved publicly and returned both nginx and control-plane HTTPS health. The tunnel was stopped. |
 | Public ingress and firewall | Awaiting reviewed ingress evidence and provider firewall, NAT, DNS, and external listener observations on a disposable public host. |
 | Public lifecycle | Awaiting the remaining [public acceptance checks](selfhost-public-acceptance.md), including Desktop client checks and an archive update, backup, and recovery rehearsal. |
