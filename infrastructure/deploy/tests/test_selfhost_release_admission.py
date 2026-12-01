@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -31,6 +32,24 @@ ARTIFACT_ID = 321
 
 
 class ReleaseAdmissionTests(unittest.TestCase):
+    def test_guest_harness_prologue_normalizes_inherited_umask(self):
+        launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
+        harness_block = launcher.split('if ! timeout 152m ', 1)[1].split("<<'GUEST'; then\n", 1)[1]
+        prologue = harness_block.split('cd "/home/qa/release-run/$1"', 1)[0]
+        self.assertIn("set -euo pipefail", prologue)
+        for inherited_mask, mode in (("0002", 0o644), ("0077", 0o600)):
+            with self.subTest(inherited_mask=inherited_mask), tempfile.TemporaryDirectory() as temporary:
+                lock = Path(temporary) / "fallback.lock"
+                result = subprocess.run(
+                    ["bash", "-c", 'umask "$1"; exec bash -s -- "$2"', "guest-test",
+                     inherited_mask, str(lock)],
+                    input=prologue + '\ntouch -- "$1"\n', text=True, capture_output=True,
+                    timeout=5, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(lock.stat().st_mode & 0o777, mode,
+                                 "guest harness must prevent group/other writes and preserve stricter masks")
+
     def test_only_successful_official_tag_run_is_admitted(self):
         identity = {
             "id": RUN_ID, "run_attempt": ATTEMPT, "head_branch": TAG,

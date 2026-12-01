@@ -55,6 +55,8 @@ For the independent release channel, review the `selfhost-bundle-acceptance/v3` 
 
 Guest preparation stops the default nginx started during package installation. The v3 run installs the generated vhost and uses the stock nginx configuration for syntax, activation, reload, TLS and route checks.
 
+The v3 guest runs `umask go-w` before invoking the acceptance harness. Ubuntu user-private-group login shells can inherit `0002`, which makes the packaged fallback deployment lock group-writable on first creation. The shipped lifecycle guard rejects that mode. The guest prevents group and other write permissions on newly created files and preserves stricter inherited settings. The archived ownership and lock checks still apply.
+
 ## Manual public-host lane
 
 For every private observation, record exact candidate identities, date, attester, safe host label, named procedure/result and sanitized proof reference. Review actual cited proof; a self-declared status cannot prove itself.

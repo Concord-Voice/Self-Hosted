@@ -102,6 +102,15 @@ certificate provisioning command, recorded as `render/coturn_mount` with
 another command failure. Both runs stopped before nginx activation and
 dependency startup. [First validated receipt `15430318249`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46527175513/artifacts/15430318249) · [Second validated receipt `15431917725`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46529334283/artifacts/15431917725)
 
+With the expanded TLS provisioning allowance, protected run `46541297973`
+passed local TLS preparation and stock nginx activation for the same archive.
+It then stopped at `observe/startup_dependencies` with `COMMAND_FAILED`.
+In a local Ubuntu amd64 rehearsal of the same archive, the same last stage
+marker preceded the shipped lifecycle guard refusing a fallback deployment
+lock created with mode `0664` under login umask `0002`. The local rehearsal
+identified the lock mode directly. The protected receipt only names the
+startup stage. [TLS harness fix #504](https://github.com/Concord-Voice/Self-Hosted/pull/504) · [Validated protected receipt `15436678982`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46541297973/artifacts/15436678982)
+
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
 
