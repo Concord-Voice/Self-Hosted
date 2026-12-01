@@ -1,8 +1,8 @@
 # Concord MinIO Source Publication and Cutover Gate
 
-> **Status:** Compiler/builder recipe `512ec76c0c95` published. The `c7d942fa5280` candidate was superseded before publication. Its successor `083ea5733a2d` is unpublished and unconsumed.
+> **Status:** The published `083ea5733a2d` derivative is pinned by the shared Compose configuration. The `c7d942fa5280` candidate was superseded before publication.
 > **Owner:** Concord Voice operations
-> **Last updated:** 2026-11-30 for the compiler and OpenTelemetry successor
+> **Last updated:** 2026-11-30 for the published runtime pin
 > **Build record:**
 > [`infrastructure/docker/minio/SOURCE-BUILD.md`](../../infrastructure/docker/minio/SOURCE-BUILD.md)
 
@@ -15,8 +15,8 @@
 >
 > The live production cutover ran on 2026-10-01 under a reviewed, rehearsed,
 > host-specific Phase 2 procedure (a private operational record). The
-> production container was verified, on the host, to run the runtime digest in
-> the "Current Fixed Release" table below.
+> production container was verified, on the host, to run the previous
+> derivative `823f9aa2bd62`.
 
 ## Purpose
 
@@ -116,11 +116,11 @@ Both native workers rebuilt the published MinIO source to the expected binary
 hashes and passed the signed S3 lifecycle. The AMD64 worker also verified both
 platform binary hashes from a single multi-platform build. [BuildKit release proof](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46470959175)
 
-Before dispatch, require independent source replay, candidate build/module and
+Before publishing another derivative, require independent source replay, candidate build/module and
 bounded console/S3/Parquet evidence, native architecture checks or explicit
 reviewer dispositions, fresh scans and symbols, actual publisher-step contract
 tests, final-head security and deployment review, and **release-specific
-recorded legal approval** for `083ea5733a2d4e5bf086b662d069c845f7240e09`.
+recorded legal approval** for that derivative.
 Each legal approval, design exception and not-affected record applies only
 to its recorded artifact or scope. After publication, repeat anonymous digest
 pulls, measure the actual new platform binaries, update only supported
@@ -131,8 +131,7 @@ covers both pinned variants and both architectures. Fresh full-image findings
 and the managed rootless builder's native/network proof need their own
 security/deployment disposition and
 commissioning procedure; the ordinary publisher does not
-validate that managed builder. The shared Compose consumer remains on
-`823f9aa2bd62`, and no production cutover is established for either refresh.
+validate that managed builder.
 
 ## Publisher Engine Prerequisite
 
@@ -330,10 +329,9 @@ The artifact checks do not establish production CVE coverage.
 
 The derivative source inputs are recorded in
 [`SOURCE-BUILD.md`](../../infrastructure/docker/minio/SOURCE-BUILD.md), including
-the patch, manifest, derivative commit/tree, and archive hashes. The published
-tag is `RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62`, with derivative
-commit `823f9aa2bd624e7fa0bcc2217c4174d9ed6e1c8a`. The table below records the
-publisher's runtime and source digests.
+the patch, manifest, derivative commit/tree, and archive hashes. The table
+below records the current release. The earlier published derivative
+`823f9aa2bd62` remains listed there for rollback.
 
 ## 2. Merge and Publish Private Artifacts
 
@@ -585,25 +583,30 @@ stop. Do not improvise destructive recovery.
 | --- | --- |
 | Upstream tag | `RELEASE.2025-10-15T17-29-55Z` |
 | Upstream commit | `9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a` |
+| Derivative commit | `083ea5733a2d4e5bf086b662d069c845f7240e09` |
+| Runtime tag | `ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` |
+| Source tag | `ghcr.io/concord-voice/minio-source:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` |
+| Runtime digest | `sha256:c5be4e047d92b57dd6d67d6339c08a91c7dcc7358e632b74019c51294ee9cc0f` |
+| Source digest | `sha256:3f1cfe403dece9c9821fed307489f87fcf3d36b94e11c0e4b86ca56f0f8099ec` |
+
+[Protected publication run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46449528124/attempts/2)
+promoted the runtime and corresponding source. The
+[build record](../../infrastructure/docker/minio/SOURCE-BUILD.md) records the
+anonymous digest checks, both verified platform digests, and the scan results.
+
+The shared Compose consumer selects the runtime digest above. Verify each
+running container directly before relying on its image identity:
+
+```bash
+docker inspect concordvoice-minio --format '{{.Image}} {{.Config.Image}}'
+```
+
+### Previous release for rollback
+
+| Item | Value |
+| --- | --- |
 | Derivative commit | `823f9aa2bd624e7fa0bcc2217c4174d9ed6e1c8a` |
 | Runtime tag | `ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62` |
 | Source tag | `ghcr.io/concord-voice/minio-source:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62` |
 | Runtime digest | `sha256:a1d35733ca68335cc4782e7a81eafa577d841c70ebf9e51fc07f54978fcfc494` |
 | Source digest | `sha256:66977d4270328fb09813b1509d492adc25bb6d7b8f2d369b80a6a8c22629bfe4` |
-
-These identities come from internal development reference omitted.
-The source archive checksum, derivative metadata, source-runtime binding, and
-exact-main recipe were verified. The independent anonymous digest pulls are
-recorded in internal development reference omitted.
-The upstream tag and commit are unchanged.
-
-The shared Compose consumer is pinned to the runtime digest above. The **live server**
-was cut over to it on 2026-10-01 under Phase 2, after operations, security, database
-and network review and a disposable rehearsal of every recovery path. Every §5 control
-was applied or recorded as a reviewed deviation. The pre-cutover volumes are retained
-through the incident retention window. The repository still cannot show which image a
-running container was started from, so re-check the host directly before relying on it:
-
-```bash
-docker inspect concordvoice-minio --format '{{.Image}} {{.Config.Image}}'
-```
