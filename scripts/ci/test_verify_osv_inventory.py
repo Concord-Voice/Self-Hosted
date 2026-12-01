@@ -52,6 +52,9 @@ class OSVInventoryTests(unittest.TestCase):
 
     def test_workflow_uses_offline_inventory_for_scheduled_and_protected_candidate_lanes(self):
         workflow = (ROOT / ".github/workflows/osv-scanner.yml").read_text()
+        inventory_job = workflow.split("  verify-osv-inventory:", 1)[1].split("\n  scan-pr:", 1)[0]
+        protected_inventory = workflow.split("working-directory: engine-bootstrap", 1)[1].split(
+            "\n\n      - name: Report new vulnerabilities", 1)[0]
         self.assertIn("verify-osv-inventory:", workflow)
         self.assertIn("python3 -m unittest discover -s scripts/ci -p test_verify_osv_inventory.py", workflow)
         self.assertIn("Verify offline lockfile inventory", workflow)
@@ -61,6 +64,10 @@ class OSVInventoryTests(unittest.TestCase):
         self.assertIn("working-directory: engine-bootstrap", workflow)
         self.assertIn("python3 -I scripts/ci/verify-osv-inventory.py", workflow)
         self.assertNotIn("scan/scripts/ci/verify-osv-inventory.py", workflow)
+        self.assertIn("scan --config=/results/config.toml --offline", protected_inventory)
+        self.assertNotIn("osv-scanner.toml", protected_inventory)
+        for mode in ("required-full", "required-relevant"):
+            self.assertIn(f"vars.CI_SCAN_RELEVANCE_MODE == '{mode}'", inventory_job)
         self.assertIn("new-inventory.json", workflow)
         self.assertNotIn("old-inventory.json", workflow,
                          "a known-incomplete base must not block the coverage-restoring candidate")

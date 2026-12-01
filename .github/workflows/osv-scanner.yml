@@ -246,9 +246,15 @@ jobs:
     if: >-
       ${{ !cancelled() && !inputs.protected-pr &&
           (github.event_name == 'schedule' ||
-           ((github.event_name == 'push' || github.event_name == 'pull_request') &&
+           (github.event_name == 'push' &&
             (needs.select-osv.result != 'success' ||
              needs.select-osv.outputs.known != 'true' ||
+             fromJSON(needs.select-osv.outputs.selection).selected.osv)) ||
+           (github.event_name == 'pull_request' &&
+            (needs.select-osv.result != 'success' ||
+             needs.select-osv.outputs.known != 'true' ||
+             vars.CI_SCAN_RELEVANCE_MODE == 'required-full' ||
+             vars.CI_SCAN_RELEVANCE_MODE == 'required-relevant' ||
              fromJSON(needs.select-osv.outputs.selection).selected.osv))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -407,7 +413,7 @@ jobs:
             --volume "$RUNNER_TEMP/osv-results:/results" \
             --workdir /candidate \
             ghcr.io/google/osv-scanner@sha256:afd838850ac1a0fcc15ff4a041dc9ba11123c3f0d2666217a5f0fcf9222b55fa \
-            scan --offline --experimental-disable-plugins vulnmatch/osvlocal --no-call-analysis=go --format=json --output=/results/new-inventory.json --all-packages -r ./
+            scan --config=/results/config.toml --offline --experimental-disable-plugins vulnmatch/osvlocal --no-call-analysis=go --format=json --output=/results/new-inventory.json --all-packages -r ./
           scan_status=$?
           set -e
           [[ "$scan_status" == 0 || "$scan_status" == 1 ]] || { echo "::error::OSV candidate inventory engine failed ($scan_status)"; exit 1; }
