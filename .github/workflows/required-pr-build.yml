@@ -433,7 +433,7 @@ jobs:
     name: Protected dependency license checks
     needs: [pr-ci]
     if: ${{ needs.pr-ci.result == 'success' }}
-    uses: Concord-Voice/Self-Hosted/.github/workflows/license-check.yml@c0d02ee2b96f89eb57a3ac170e30425f73bed4b2
+    uses: Concord-Voice/Self-Hosted/.github/workflows/license-check.yml@3ec97651ba53ab5b8a4d0d9d77e680c28062cddf
     with:
       protected: true
       selection: ${{ needs.pr-ci.outputs.report-selection }}
