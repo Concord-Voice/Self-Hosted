@@ -32,6 +32,11 @@ the selection and runs the license checks for the selected dependency inputs.
 The wrapper's pin verifier requires a reusable workflow revision to already be
 on protected `main` before a separate PR can activate or update its pin.
 
+For selected PRs, the protected OSV workflow compares the base and verified merge
+candidate and blocks new advisories. Before reporting the result, it checks the
+scanner's offline inventory for every tracked npm lockfile in the candidate,
+including the repository root and Admin Console. A missing lockfile fails the scan.
+
 On the active protected revision, verify a clean Go bump and an npm lockfile-only
 bump produce readable summaries and pass. Use an inert prohibited-license fixture
 to verify the license leg fails and the final required verdict blocks merge.
