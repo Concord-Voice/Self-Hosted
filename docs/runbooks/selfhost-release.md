@@ -259,8 +259,12 @@ Use [self-host archive update and recovery](selfhost-archive-update.md) to
 rehearse and record the exact prior and target pair for the update gate.
 
 1. Merge the `VERSION` change and its `CHANGELOG.md` section to `main`.
-2. Tag that `main` commit, for example
-   `git tag -s "v$(tr -d '[:space:]' < VERSION)" <sha>`, and push the tag.
+   Register the dedicated SSH release public key as a GitHub signing key.
+   The expected fingerprint is `SHA256:ZMp7cYM+9CcXtmmlOs632ndbysy+nRhW9fn+Ebl3+mg`.
+2. Sign the tag on that `main` commit. Verify it against the independently
+   approved operator copy of the release signing key before pushing.
+   Confirm the pushed tag's signature on GitHub. The operator's trust entry
+   stays outside the shipped updater while tags exist for unpublished drafts.
 3. The Release Trigger App reports the successful run to the release
    pipeline, which checks each file's attestation against this workflow at
    the tag and SHA, then opens an **unsigned draft** release.

@@ -26,14 +26,22 @@ selected values. Set `build_invocation` to the recorded GitHub build attempt URL
 including its `/attempts/<number>` suffix. Set `trusted_checkout` to an
 independently trusted checkout of Self-Hosted that contains the official tagged
 commit. Use that checkout's current verifier and export the selected commit as
-source data.
+source data. The recorded original v0.3.0 build predates the SBOM asset.
+Verify all three attested assets for that historical tag, source and recorded
+build attempt. Verify every listed asset for later releases.
 
 ```bash
 set -euo pipefail
 umask 077
 repo=Concord-Voice/Self-Hosted
 archive="concord-selfhost-${tag#v}.tar.gz"
-for file in "$archive" selfhost-manifest.json SHA256SUMS "concord-selfhost-$tag.cdx.json"; do
+verify_assets=("$archive" selfhost-manifest.json SHA256SUMS)
+if [[ $tag != v0.3.0 ||
+      $source_sha != 74935eb4edca216a3dbcfb4e30d627c3134c9384 ||
+      $build_invocation != https://github.com/Concord-Voice/Self-Hosted/actions/runs/41972734558/attempts/2 ]]; then
+  verify_assets+=("concord-selfhost-$tag.cdx.json")
+fi
+for file in "${verify_assets[@]}"; do
   gh attestation verify "$assets/$file" --repo "$repo" \
     --signer-workflow "$repo/.github/workflows/release.yml" \
     --source-ref "refs/tags/$tag" --source-digest "$source_sha" --format json |
@@ -88,19 +96,21 @@ verified identities differ from the release record.
    Backups from the wrapper cover the main database and bundled object
    storage. BYO S3 requires a matching, independently verified bucket backup
    and recovery procedure.
-4. Suspend client and other application writes and coordinate automated
-   deploys or reloads for the maintenance window. Keep database and storage
-   services running for the backup. At the existing root, run the wrapper,
-   using an independent, private backup destination.
+4. Suspend application writes and automated deploys for the maintenance
+   window. Check prior health before stopping services. For new-host or
+   migration-bearing recovery, follow the [coordinated recovery capture](selfhost-backup-restore.md#capturing-a-coordinated-recovery-set)
+   before moving either tree. It requires a stopped JetStream copy, quiesced
+   bundled MinIO or BYO S3, and the required PostgreSQL cluster role metadata.
+   Leave PostgreSQL running so the wrapper can capture its dump. Use an
+   independent, private backup destination.
 
    ```bash
-   "$install_root/infrastructure/deploy/concord-selfhost" health --json &&
    "$install_root/infrastructure/deploy/concord-selfhost" backup --out "$backup_dir" --json
    ```
 
-   Check for a successful backup and its expected parts. Verify the backup
-   manifest checksums privately and keep an encrypted copy off the host with
-   the prior archive's exact identity. The backup includes the entire
+   Check for a successful backup and its expected parts. Verify the
+   backup manifest and any companion capture checksums privately. Keep the
+   matched set encrypted off-host with the prior archive's exact identity. The backup includes the entire
    `.env`. Keep the backup and all copies of the environment out of evidence
    and logs. See [backup and restore](selfhost-backup-restore.md).
 
@@ -194,8 +204,12 @@ migrations. Preserve newer writes separately if any were admitted.
    path, return the exact prior tree to the original path, and restore its
    vhost and other changed host configuration. Validate and reload nginx.
    Preserve the prior root `.env` that matches the backup.
-2. Run the prior wrapper's restore directly, using the independently
-   verified prior backup. Restore checks the archive's release, storage
+2. For a migration-bearing downgrade, use fresh recovery storage with the
+   prior schema's PostgreSQL role setup and the matched pre-update JetStream
+   copy. Keep the target's existing volumes separate. Follow
+   [new-host restore](selfhost-backup-restore.md#restoring-onto-a-new-host)
+   to prepare those dependencies before starting the prior wrapper.
+   Run the prior wrapper's restore using the independently verified backup. Restore checks the archive's release, storage
    mode, checksums and environment. It matches the packaged `VERSION`,
    so also use the recorded prior archive digest to establish that this
    is the exact prior bundle. Restore rotates `JWT_SECRET`, requires all
