@@ -215,11 +215,38 @@ Require a healthy target after any applicable hook reconciliation succeeds.
 
 The successful health result includes `coturn_tls`: it verifies a
 hostname-checked loopback TLS handshake to the selected TURN listener and that
-the served leaf matches the delivered leaf. Record the domain, CA/trust basis,
-and public certificate fingerprint from that observer in the private rehearsal
-record. This local proof does not establish public DNS, external TURN reachability
-or an actual ACME renewal; capture those separately on the authorized disposable
-acceptance host.
+the served leaf matches the delivered leaf. Its trust anchor is the first PEM
+certificate in the delivered coturn `cert.pem`, used as a partial-chain anchor;
+it deliberately does not use the host's system or ambient trust store. Thus it
+proves selected-material delivery and the TURN hostname check, not public CA
+trust.
+
+Collect the public served-leaf receipt separately from an authorized external
+observer after public DNS is in scope. This command uses that observer's normal
+system trust store (with common CA overrides removed), requires verification of
+`turn.$domain`, and prints the leaf's SHA-256 fingerprint only if the pipeline
+succeeds:
+
+```bash
+turn_host="turn.${domain}"
+(
+  set -o pipefail
+  fingerprint=$(env -u SSL_CERT_FILE -u SSL_CERT_DIR openssl s_client \
+    -connect "${turn_host}:5349" \
+    -servername "$turn_host" \
+    -verify 5 \
+    -verify_hostname "$turn_host" \
+    -verify_return_error \
+    -showcerts </dev/null |
+    openssl x509 -noout -fingerprint -sha256) || exit 1
+  printf '%s\n' "$fingerprint"
+)
+```
+
+Record the domain, the observer's system-trust basis, the command's successful
+exit status, and its fingerprint in the private rehearsal record. This external
+leaf proof still does not establish TURN allocation/relay or an actual ACME
+renewal; capture those separately on the authorized disposable acceptance host.
 
 Verify that the project and intended data volumes match the recorded values.
 Check the target migration result, the nginx route and certificate through
