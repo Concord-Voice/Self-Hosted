@@ -3750,6 +3750,7 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
             "voice-enforcement-rollout: building the new control-plane image\n#6 [builder 5/8] RUN npm ci\n",
             marker + "control-plane #6 [builder 5/8] RUN npm ci\n",
             marker + "#6 1.24 package RUN npm ci\n",
+            marker + "#6 [builder 9/8] RUN npm ci\n",
             marker + marker + "#6 [builder 5/8] RUN npm ci\n",
             marker + "#6 [builder 5/8] RUN npm ci",
             marker + "X" * 65537 + "\n#6 [builder 5/8] RUN npm ci\n",
@@ -3763,7 +3764,6 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
         self.make_bundle()
         self.executor.fail_startup = True
         self.executor.startup_returncode = 124
-        self.executor.startup_phase = "startup_mp_build"
         self.executor.startup_stdout = ("voice-enforcement-rollout: building the new media-plane image\n"
                                         "#6 [builder 5/8] RUN npm ci\nPRIVATE_STARTUP_OUTPUT\n")
         errors = []
@@ -3786,6 +3786,75 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
                          ["startup_mp_build", "startup_mp_progress_npm_ci", "startup_timeout"])
         self.assertNotIn("PRIVATE_STARTUP_OUTPUT", json.dumps(record) + stdout.getvalue() + stderr.getvalue())
         self.assertNotIn(self.executor.failure_sentinel, json.dumps(record) + stdout.getvalue() + stderr.getvalue())
+
+    def test_real_subprocess_timeout_projects_build_progress_before_return(self):
+        program = ("import sys,time; print('voice-enforcement-rollout: building the new media-plane image'); "
+                   "print('#6 [builder 5/8] RUN npm ci'); print('PRIVATE_BUILD_OUTPUT'); "
+                   "sys.stdout.flush(); time.sleep(30)")
+        result = acceptance.SubprocessExecutor(self.workspace).run([sys.executable, "-c", program], timeout=0.5)
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(result.startup_phase, "startup_mp_build")
+        self.assertEqual(result.media_build_progress, "startup_mp_progress_npm_ci")
+        executor = mock.Mock()
+        executor.run.return_value = result
+        runner = acceptance.AcceptanceRunner(executor, self.workspace, self.evidence)
+        runner.bundle_identity = {"schema": "selfhost-bundle-identity/v2"}
+        runner.stage = "observe"
+        with self.assertRaises(acceptance.AcceptanceError) as caught:
+            runner._wrapper("up", timeout=acceptance._START_TIMEOUT)
+        self.assertEqual(caught.exception.returncode, 124)
+        self.assertEqual([row["assertion"] for row in runner.checks],
+                         ["startup_mp_build", "startup_mp_progress_npm_ci"],
+                         "validated real executor projection must survive the wrapper boundary")
+        self.assertEqual(runner.assertion, "startup_timeout")
+
+    def test_expired_deadline_preserves_validated_media_build_progress(self):
+        result = acceptance.CommandResult(124, "PRIVATE_BUILD_OUTPUT", "PRIVATE_ERROR_OUTPUT",
+                                          "startup_mp_build", "startup_mp_progress_npm_ci")
+        clock = 10.0
+        executor = mock.Mock()
+
+        def consume_deadline(*_args, **_kwargs):
+            nonlocal clock
+            clock = 100.0
+            return result
+
+        executor.run.side_effect = consume_deadline
+        runner = acceptance.AcceptanceRunner(executor, self.workspace, self.evidence)
+        runner.bundle_identity = {"schema": "selfhost-bundle-identity/v2"}
+        runner.stage = "observe"
+        runner.deadline = 100.0
+        with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
+             self.assertRaises(acceptance.AcceptanceError) as caught:
+            runner._wrapper("up", timeout=acceptance._START_TIMEOUT)
+        self.assertEqual(caught.exception.returncode, 124)
+        self.assertEqual(caught.exception.media_build_progress, "startup_mp_progress_npm_ci",
+                         "expired deadline must carry the validated progress projection")
+        self.assertEqual([row["assertion"] for row in runner.checks],
+                         ["startup_mp_build", "startup_mp_progress_npm_ci"])
+        self.assertEqual(runner.assertion, "startup_timeout")
+        self.assertEqual(executor.run.call_count, 1, "deadline expiry must not start another command")
+        self.assertNotIn("PRIVATE_BUILD_OUTPUT", json.dumps(runner.checks))
+
+    def test_oversized_timeout_output_cannot_be_reclassified_after_truncation(self):
+        program = ("import sys,time; print('voice-enforcement-rollout: building the new media-plane image'); "
+                   "print('#6 [builder 5/8] RUN npm ci'); print('X'*66000); "
+                   "sys.stdout.flush(); time.sleep(30)")
+        result = acceptance.SubprocessExecutor(self.workspace).run([sys.executable, "-c", program], timeout=0.5)
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(result.startup_phase, "startup_mp_build")
+        self.assertIsNone(result.media_build_progress,
+                          "oversized full output must not supply a progress projection")
+        executor = mock.Mock()
+        executor.run.return_value = result
+        runner = acceptance.AcceptanceRunner(executor, self.workspace, self.evidence)
+        runner.bundle_identity = {"schema": "selfhost-bundle-identity/v2"}
+        runner.stage = "observe"
+        with self.assertRaises(acceptance.AcceptanceError) as caught:
+            runner._wrapper("up", timeout=acceptance._START_TIMEOUT)
+        self.assertEqual(caught.exception.returncode, 124)
+        self.assertEqual([row["assertion"] for row in runner.checks], ["startup_mp_build"],
+                         "a missing full-output projection cannot be rebuilt from truncated text")
 
     def test_media_build_progress_is_limited_to_attested_initial_observe(self):
         output = ("voice-enforcement-rollout: building the new media-plane image\n"
