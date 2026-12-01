@@ -111,6 +111,16 @@ lock created with mode `0664` under login umask `0002`. The local rehearsal
 identified the lock mode directly. The protected receipt only names the
 startup stage. [TLS harness fix #504](https://github.com/Concord-Voice/Self-Hosted/pull/504) · [Validated protected receipt `15436678982`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46541297973/artifacts/15436678982)
 
+Protected retest `46553385894`, attempt 1, used workflow source
+`efe64fab40fca9c8bf805943a9cc64c54bd0c3ce` and the same attested beta archive.
+The installer, rendered port checks, local TLS provisioning, and stock nginx
+activation passed. Startup advanced past the previous dependency-stage halt.
+The receipt records `observe/startup_mp_liveness` as the last startup phase
+and `observe/startup_timeout` when the shared guest budget expired. Media-plane
+state and the cause remain unverified. Fresh-host acceptance remains open, and
+publication stays on hold under [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74).
+[Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46553385894/attempts/1) · [Validated receipt `15450608535`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46553385894/artifacts/15450608535)
+
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
 
