@@ -53,11 +53,13 @@ class OSVInventoryTests(unittest.TestCase):
     def test_workflow_uses_offline_inventory_for_scheduled_and_protected_candidate_lanes(self):
         workflow = (ROOT / ".github/workflows/osv-scanner.yml").read_text()
         self.assertIn("verify-osv-inventory:", workflow)
+        self.assertIn("python3 -m unittest discover -s scripts/ci -p test_verify_osv_inventory.py", workflow)
         self.assertIn("Verify offline lockfile inventory", workflow)
         self.assertIn("--network none", workflow)
         self.assertIn("--offline --experimental-disable-plugins vulnmatch/osvlocal", workflow)
         self.assertIn("--no-call-analysis=go", workflow)
-        self.assertIn("engine-bootstrap/scripts/ci/verify-osv-inventory.py", workflow)
+        self.assertIn("working-directory: engine-bootstrap", workflow)
+        self.assertIn("python3 -I scripts/ci/verify-osv-inventory.py", workflow)
         self.assertNotIn("scan/scripts/ci/verify-osv-inventory.py", workflow)
         self.assertIn("new-inventory.json", workflow)
         self.assertNotIn("old-inventory.json", workflow,

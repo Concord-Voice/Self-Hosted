@@ -259,6 +259,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test OSV inventory guard
+        run: python3 -m unittest discover -s scripts/ci -p test_verify_osv_inventory.py
+
       - name: Verify offline lockfile inventory
         run: |
           set -euo pipefail
