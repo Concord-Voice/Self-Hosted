@@ -269,8 +269,8 @@ rehearse and record the exact prior and target pair for the update gate.
 
 1. Merge the `VERSION` change and its `CHANGELOG.md` section to `main`.
 2. Dispatch **Sign Self-Hosted Tag** from protected Release-Ops `main` for the
-   exact Self-Hosted `main` commit. The Release-Ops OIDC machine identity reads
-   the organization key from its Self-Hosted Infisical folder. Verify the
+   exact Self-Hosted `main` commit. The protected workflow signs as the
+   organization release identity. Verify the
    signed annotated object using the protected Release-Ops public key pin.
    For the first official v0.4.0, follow the tag replacement in the
    [v0.4.0 decision](#v040-publication-decision). The Publisher App writes
