@@ -18,10 +18,19 @@ LABEL_OVERFLOWS = ("a" * 64 + ".example", "safe." + "b" * 64 + ".example", "safe
 # Source the byte-identical owned script and enter its real mode consumers.
 # Downstream issuance/import observers stop at named boundaries. Let’s Encrypt
 # runs its actual owned renewal-hook writer with virtual owner metadata, then
-# presents the actual requested hostnames to a closed Certbot observer.
+# presents the actual requested hostnames to a closed Certbot observer. The
+# hook lock is an owned observer because this fixture tests DNS admission and
+# runs without a root-owned Certbot directory on both Linux and macOS.
 DRIVER = r'''
 source "$1" || exit 97
 domain=$3
+acquire_renewal_hook_lock() {
+  [[ $# -eq 1 && $1 == create && $HOOK_DIR == "$DOMAIN_FIXTURE/hooks"
+     && -d "$DOMAIN_FIXTURE" && ! -L "$DOMAIN_FIXTURE"
+     && -d "$HOOK_DIR" && ! -L "$HOOK_DIR" && -O "$DOMAIN_FIXTURE"
+     && -O "$HOOK_DIR" ]] || return 97
+  printf 'renewal-hook-lock-observed\n' >>"$DOMAIN_FIXTURE/events"
+}
 certbot() {
   printf '%s\0' "$@" >"$DOMAIN_FIXTURE/issuer-argv"
   printf 'certificate-issuance-request\n' >>"$DOMAIN_FIXTURE/events"
@@ -134,7 +143,8 @@ class SelfhostDomainAdmission(unittest.TestCase):
                     self.assertFalse(hooks)
                 elif mode == "letsencrypt":
                     self.assertEqual(status, 1, "named closed issuer returns its intentional failure after admission")
-                    self.assertEqual(events, ["renewal-hook-prepare", "renewal-hook-install", "certificate-issuance-request"])
+                    self.assertEqual(events, ["renewal-hook-lock-observed", "renewal-hook-prepare",
+                                              "renewal-hook-install", "certificate-issuance-request"])
                     args = artifacts["issuer-argv"]
                     names = [args[index + 1] for index, value in enumerate(args) if value == "-d"]
                     self.assertEqual(names, [prefix + domain for prefix in PREFIXES[:-1]],
