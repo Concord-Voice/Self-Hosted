@@ -23,7 +23,7 @@
       "consumer": "node_modules/mediasoup",
       "dep": "tar",
       "range": "^7.5.22",
-      "resolved": "8.0.0"
+      "resolved": "7.5.21"
     }
   ]
 }
