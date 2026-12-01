@@ -26,12 +26,11 @@ Hosted mirror PR when tracking the same dependency finding in both products.
 
 ## Rollout and verification
 
-The source change adds the summary to the protected wrapper and introduces a
-reusable license workflow. The wrapper's pin verifier requires a reusable commit
-to already be on protected `main`. After the source change merges, promote its
-license workflow in a separate reviewed PR. Require the callee's success in the
-final protected result and pass the selection from the existing protected PR CI
-job. The callee verifies that selection and runs the selected license legs.
+The protected wrapper passes the verified PR selection to the reusable license
+workflow and requires its success in the final build result. The workflow checks
+the selection and runs the license checks for the selected dependency inputs.
+The wrapper's pin verifier requires a reusable workflow revision to already be
+on protected `main` before a separate PR can activate or update its pin.
 
 On the active protected revision, verify a clean Go bump and an npm lockfile-only
 bump produce readable summaries and pass. Use an inert prohibited-license fixture
