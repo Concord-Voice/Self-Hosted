@@ -303,6 +303,44 @@ umask 077
 export DEBIAN_FRONTEND=noninteractive
 . /etc/os-release
 [[ $ID == ubuntu && $VERSION_ID == 24.04 && $(dpkg --print-architecture) == amd64 ]]
+# Keep automatic local port assignments out of the media and TURN relay ranges.
+python3 -I - <<'PORT_RESERVATIONS'
+from pathlib import Path
+import re
+
+
+def parse_ports(value: str) -> set[int]:
+    value = value.rstrip("\n")
+    if not value:
+        return set()
+    ports = set()
+    for item in value.split(","):
+        match = re.fullmatch(r"([0-9]{1,5})(?:-([0-9]{1,5}))?", item)
+        if match is None:
+            raise SystemExit("invalid guest port reservations")
+        first, last = int(match[1]), int(match[2] or match[1])
+        if not 1 <= first <= last <= 65535:
+            raise SystemExit("invalid guest port reservation range")
+        ports.update(range(first, last + 1))
+    return ports
+
+
+setting = Path("/proc/sys/net/ipv4/ip_local_reserved_ports")
+current = parse_ports(setting.read_text(encoding="ascii"))
+expected = current | set(range(40000, 42000)) | set(range(49152, 49253))
+if expected != current:
+    ranges = []
+    for port in sorted(expected):
+        if ranges and port == ranges[-1][1] + 1:
+            ranges[-1][1] = port
+        else:
+            ranges.append([port, port])
+    value = ",".join(str(first) if first == last else f"{first}-{last}" for first, last in ranges)
+    setting.write_text(value + "\n", encoding="ascii")
+if parse_ports(setting.read_text(encoding="ascii")) != expected:
+    raise SystemExit("guest port reservation readback failed")
+PORT_RESERVATIONS
+
 apt-get -o DPkg::Lock::Timeout=90 update -q
 apt-get -o DPkg::Lock::Timeout=90 install -y -q --no-install-recommends --no-remove \
     ca-certificates curl gnupg jq logrotate nginx

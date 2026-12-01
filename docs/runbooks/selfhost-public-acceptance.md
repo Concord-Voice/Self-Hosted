@@ -29,6 +29,8 @@ gh workflow run selfhost-release-acceptance.yml --repo Concord-Voice/Self-Hosted
 
 The job verifies the official build and prepares a fresh Ubuntu 24.04 guest from a signed cloud image. It uses software virtualization on the GitHub-hosted Linux runner and allows up to 150 minutes for the guest lifecycle. The guest gets 12 GiB of memory. Its launcher checks available memory before starting and reserves 2 GiB for the runner. GitHub credentials and the runner checkout stay outside the guest. Its dedicated network policy allows public dependency downloads and denies guest access to runner-local services. A failed prerequisite leaves the release gate open. The workflow retains only the bounded evidence JSON from the acceptance runner.
 
+Before package installation, the isolated guest reserves media UDP ports 40000–41999 and TURN relay UDP ports 49152–49252 from automatic local port assignment. It preserves any existing reservations and verifies the result. The installer still checks for sockets that already occupy required ports. The workflow records this as guest preparation. Provider firewall and external listener checks require the public evidence below.
+
 | Required assertion | Template status | Next action |
 |---|---|---|
 | Fresh Ubuntu admission, prerequisite floors, capacity, exact selected Compose model and installer | UNVERIFIED | Review actual exact-bundle fresh-host run and safe artifact. |
