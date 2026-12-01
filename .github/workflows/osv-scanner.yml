@@ -395,21 +395,24 @@ jobs:
       # Intentionally inspect only the candidate inventory: the base revision
       # is known to omit lockfiles, so checking it would prevent this repair.
       - name: Verify offline lockfile inventory
+        working-directory: engine-bootstrap
         run: |
           set -euo pipefail
           set +e
           docker run --rm --network none \
-            --volume "$GITHUB_WORKSPACE/scan:/github/workspace:ro" \
+            --volume "$GITHUB_WORKSPACE/scan:/candidate:ro" \
             --volume "$RUNNER_TEMP/osv-results:/results" \
-            --workdir /github/workspace \
+            --workdir /candidate \
             ghcr.io/google/osv-scanner@sha256:afd838850ac1a0fcc15ff4a041dc9ba11123c3f0d2666217a5f0fcf9222b55fa \
             scan --offline --experimental-disable-plugins vulnmatch/osvlocal --no-call-analysis=go --format=json --output=/results/new-inventory.json --all-packages -r ./
           scan_status=$?
           set -e
           [[ "$scan_status" == 0 || "$scan_status" == 1 ]] || { echo "::error::OSV candidate inventory engine failed ($scan_status)"; exit 1; }
-          python3 engine-bootstrap/scripts/ci/verify-osv-inventory.py \
+          test -f "$RUNNER_TEMP/osv-results/new-inventory.json"
+          test ! -L "$RUNNER_TEMP/osv-results/new-inventory.json"
+          python3 -I scripts/ci/verify-osv-inventory.py \
             --results "$RUNNER_TEMP/osv-results/new-inventory.json" \
-            --workspace "$GITHUB_WORKSPACE/scan" --source-root /github/workspace
+            --workspace "$GITHUB_WORKSPACE/scan" --source-root /candidate
 
       - name: Report new vulnerabilities
         uses: google/osv-scanner-action/osv-reporter-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
