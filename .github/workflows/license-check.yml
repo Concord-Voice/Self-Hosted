@@ -205,7 +205,7 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Verify license tool dependency overrides
         working-directory: .github/tools/license-checker
-        run: node ../../../scripts/security/override-range-lint.mjs --dir . --verify-installed-versions --fail-on-stale
+        run: node ../../../scripts/security/override-range-lint.mjs --dir . --verify-installed-versions --fail-on-stale --minimum-version glob=14.0.6
       - name: Check selected npm workspaces and NOTICE tables
         run: |
           set -euo pipefail
