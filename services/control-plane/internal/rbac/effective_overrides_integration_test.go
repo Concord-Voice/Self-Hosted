@@ -3,6 +3,9 @@
 package rbac_test
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -527,6 +531,82 @@ func (f effFixture) category(t *testing.T, categoryID, targetType, targetID stri
 	assert.Equal(t, targetType, got.targetType)
 	assert.Equal(t, targetID, got.targetID)
 	return got
+}
+
+// A store fault inside the snapshot is the route's own 500, at a load and at
+// COMMIT. The statement callback holds Hook's mutex, so ArmCommit runs outside
+// it; an ACCESS EXCLUSIVE lock holds the role-row read until it has.
+func TestEffectiveOverrides_Channel_StoreFaultIs500(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	f := newEffFixture(t, ts)
+	roleID := ts.CreateTestRole(t, f.serverID, "eff-fault", 5, int64(rbac.PermSpeak))
+	path := effectiveURL(channelEffectivePath(ts.CreateVoiceChannel(t, f.serverID, "eff-fault")), "role", roleID)
+	const roleRow = `SELECT allow, deny FROM channel_permission_overrides`
+	const fetchFailed = `{"error":"Failed to fetch overrides"}`
+
+	t.Run("load", func(t *testing.T) {
+		hook.ArmArg([]string{roleRow}, roleID, nil, stmthook.ErrInjected)
+		w := f.get(path, f.owner.AccessToken)
+		seen, _ := hook.Report()
+		require.Equal(t, 1, seen, "the role-row read must fire the hook")
+		assert.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+		assert.JSONEq(t, fetchFailed, w.Body.String())
+	})
+
+	t.Run("commit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		blocker, err := ts.DB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() {
+			if err := blocker.Rollback(); !errors.Is(err, sql.ErrTxDone) {
+				assert.NoError(t, err)
+			}
+		}()
+		_, err = blocker.ExecContext(ctx, `LOCK TABLE channel_permission_overrides IN ACCESS EXCLUSIVE MODE`)
+		require.NoError(t, err)
+		reached := make(chan struct{})
+		hook.ArmArg([]string{roleRow}, roleID, func() error { close(reached); return nil }, nil)
+
+		var w *httptest.ResponseRecorder
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			w = f.get(path, f.owner.AccessToken)
+		}()
+		defer func() {
+			// Release the lock before the context is cancelled, then join the request.
+			if err := blocker.Rollback(); !errors.Is(err, sql.ErrTxDone) {
+				assert.NoError(t, err)
+			}
+			select {
+			case <-finished:
+			case <-time.After(5 * time.Second):
+				t.Error("the request did not finish during teardown")
+			}
+		}()
+		select {
+		case <-reached:
+		case <-finished:
+			t.Fatalf("the role-row read was not reached: %d %s", w.Code, w.Body.String())
+		case <-ctx.Done():
+			t.Fatal("the role-row read was not reached before the deadline")
+		}
+		hook.ArmCommit(false, stmthook.ErrInjected)
+		require.NoError(t, blocker.Rollback())
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("the request did not finish before the deadline")
+		}
+		assert.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+		assert.JSONEq(t, fetchFailed, w.Body.String())
+		// ArmCommit is one-shot: an unconsumed fault fails this control.
+		probe, err := hookedDB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		require.NoError(t, probe.Commit(), "the read must consume the commit fault")
+	})
 }
 
 // The category endpoint is server-scoped like the category list GET: channel
