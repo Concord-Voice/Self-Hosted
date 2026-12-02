@@ -71,20 +71,21 @@ const headerCacheControl = "Cache-Control"
 
 // Route path constants — extracted to satisfy go:S1192 (no duplicate string literals).
 const (
-	routeTransferOwnership = "/:id/transfer-ownership"
-	routeRecoveryKey       = "/recovery-key"
-	routeRecoveryCircle    = "/recovery-circle"
-	pathIDMembers          = "/:id/members"
-	pathIDMembersUserID    = "/:id/members/:user_id"
-	pathIDMembersTimeout   = "/:id/members/:user_id/timeout"
-	pathIDRead             = "/:id/read"
-	pathIDKeys             = "/:id/keys"
-	pathIDOverrides        = "/:id/overrides"
-	routeVoiceMute         = "/:id/voice/:userId/mute"
-	routeVoiceDeafen       = "/:id/voice/:userId/deafen"
-	routeVoiceMove         = "/:id/voice/:userId/move"
-	routeVoiceDisconnect   = "/:id/voice/:userId/disconnect"
-	routeVoiceTempAccess   = "/:id/voice/:userId/temp-access"
+	routeTransferOwnership   = "/:id/transfer-ownership"
+	routeRecoveryKey         = "/recovery-key"
+	routeRecoveryCircle      = "/recovery-circle"
+	pathIDMembers            = "/:id/members"
+	pathIDMembersUserID      = "/:id/members/:user_id"
+	pathIDMembersTimeout     = "/:id/members/:user_id/timeout"
+	pathIDRead               = "/:id/read"
+	pathIDKeys               = "/:id/keys"
+	pathIDOverrides          = "/:id/overrides"
+	pathIDOverridesEffective = "/:id/overrides/effective"
+	routeVoiceMute           = "/:id/voice/:userId/mute"
+	routeVoiceDeafen         = "/:id/voice/:userId/deafen"
+	routeVoiceMove           = "/:id/voice/:userId/move"
+	routeVoiceDisconnect     = "/:id/voice/:userId/disconnect"
+	routeVoiceTempAccess     = "/:id/voice/:userId/temp-access"
 )
 
 // permissionCheckerAdapter adapts an rbac.Resolver to websocket checker interfaces
@@ -2745,6 +2746,11 @@ func NewRouter(
 				channelRoutes.GET(pathIDOverrides,
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					rbacHandler.ListChannelOverrides,
+				)
+				// Security#71 §7.3: a target's values without and with its own row.
+				channelRoutes.GET(pathIDOverridesEffective,
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					rbacHandler.GetChannelOverrideEffective,
 				)
 				channelRoutes.PUT(pathIDOverrides,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),

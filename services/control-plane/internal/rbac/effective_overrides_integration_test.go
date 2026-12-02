@@ -1,0 +1,511 @@
+//go:build integration
+
+package rbac_test
+
+import (
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
+)
+
+// anyRankSeedMask is bits 33-35 (Security#71 SH PR 1's any-rank bits). Seeded
+// override rows clear it, so they meet SH PR 1's CHECKs on either side of it;
+// before SH PR 1 widens the voice set the clear is a no-op. Once SH PR 1 is in
+// the stack it may be replaced by rbac.AnyRankPermissions.
+const anyRankSeedMask = 0xE00000000
+
+const (
+	effInvalidTargetBody  = `{"error":"Invalid target"}`
+	effTargetNotFoundBody = `{"error":"Target not found","target_not_found":true}`
+)
+
+func channelEffectivePath(channelID string) string {
+	return channelOverridesPath(channelID) + "/effective"
+}
+
+func categoryEffectivePath(categoryID string) string {
+	return categoryOverridesPath(categoryID) + "/effective"
+}
+
+// effectiveURL is path plus a well-formed target query.
+func effectiveURL(path, targetType, targetID string) string {
+	q := url.Values{}
+	q.Set("target_type", targetType)
+	q.Set("target_id", targetID)
+	return path + "?" + q.Encode()
+}
+
+// effectiveWire is the 200 body as it crosses the wire: every bitfield is a
+// decimal string, so decoding a JSON number here fails the test.
+type effectiveWire struct {
+	TargetType             string `json:"target_type"`
+	TargetID               string `json:"target_id"`
+	OverridablePermissions string `json:"overridable_permissions"`
+	WithoutOverride        string `json:"without_override"`
+	WithOverride           string `json:"with_override"`
+	OverridesIgnored       bool   `json:"overrides_ignored"`
+}
+
+type effectiveResult struct {
+	targetType, targetID string
+	set, without, with   rbac.Permission
+	ignored              bool
+}
+
+func wireBits(t *testing.T, s, what string) rbac.Permission {
+	t.Helper()
+	require.Regexp(t, `^[0-9]+$`, s, "%s must be a decimal string", what)
+	v, err := strconv.ParseInt(s, 10, 64)
+	require.NoError(t, err, what)
+	return rbac.Permission(v)
+}
+
+func decodeEffective(t *testing.T, w *httptest.ResponseRecorder) effectiveResult {
+	t.Helper()
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body effectiveWire
+	testhelpers.ParseJSON(t, w, &body)
+	return effectiveResult{
+		targetType: body.TargetType,
+		targetID:   body.TargetID,
+		set:        wireBits(t, body.OverridablePermissions, "overridable_permissions"),
+		without:    wireBits(t, body.WithoutOverride, "without_override"),
+		with:       wireBits(t, body.WithOverride, "with_override"),
+		ignored:    body.OverridesIgnored,
+	}
+}
+
+// effFixture is a server with an owner and one plain member (@all only).
+type effFixture struct {
+	ts       *testhelpers.TestServer
+	owner    testhelpers.TestUser
+	member   testhelpers.TestUser
+	serverID string
+}
+
+func newEffFixture(t *testing.T, ts *testhelpers.TestServer) effFixture {
+	t.Helper()
+	owner := ts.CreateTestUser(t, "eowner"+uuid.New().String()[:6])
+	member := ts.CreateTestUser(t, "emember"+uuid.New().String()[:6])
+	serverID := ts.CreateTestServer(t, owner.ID, "Effective Test Server")
+	ts.AddMemberToServer(t, serverID, member.ID, "member")
+	return effFixture{ts: ts, owner: owner, member: member, serverID: serverID}
+}
+
+// addMember adds a new member holding @all plus roles.
+func (f effFixture) addMember(t *testing.T, roles ...string) testhelpers.TestUser {
+	t.Helper()
+	u := f.ts.CreateTestUser(t, "etarget"+uuid.New().String()[:6])
+	f.ts.AddMemberToServer(t, f.serverID, u.ID, "member")
+	for _, r := range roles {
+		f.ts.AssignRoleToUser(t, f.serverID, u.ID, r)
+	}
+	return u
+}
+
+// defaultRole returns the @all role's id and stored permissions.
+func (f effFixture) defaultRole(t *testing.T) (string, rbac.Permission) {
+	t.Helper()
+	var id string
+	var perms int64
+	require.NoError(t, f.ts.DB.QueryRow(
+		`SELECT id, permissions FROM roles WHERE server_id = $1 AND is_default`, f.serverID).Scan(&id, &perms))
+	return id, rbac.Permission(perms)
+}
+
+func (f effFixture) get(path, token string) *httptest.ResponseRecorder {
+	return f.ts.DoRequest("GET", path, nil, testhelpers.AuthHeaders(token))
+}
+
+// channel asks the channel endpoint as the owner and decodes the 200.
+func (f effFixture) channel(t *testing.T, channelID, targetType, targetID string) effectiveResult {
+	t.Helper()
+	got := decodeEffective(t, f.get(effectiveURL(channelEffectivePath(channelID), targetType, targetID), f.owner.AccessToken))
+	assert.Equal(t, targetType, got.targetType)
+	assert.Equal(t, targetID, got.targetID)
+	return got
+}
+
+const vsetBits = rbac.VoiceChannelOverridablePermissions
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /channels/{id}/overrides/effective
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Authorize before reveal (§7.3 step 3): a caller the list GET refuses gets
+// its exact 403, and no statement carrying the target id runs. The owner on the
+// same armed hook is the CONTROL that the hook sees the target read at all.
+func TestEffectiveOverrides_Channel_UnauthorizedCallerRefusedBeforeTargetRead(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	f := newEffFixture(t, ts)
+	target := f.addMember(t)
+	roleID := ts.CreateTestRole(t, f.serverID, "eff-target", 5, int64(rbac.PermSpeak))
+	channelID := ts.CreateVoiceChannel(t, f.serverID, "eff-auth")
+
+	list := f.get(channelOverridesPath(channelID), f.member.AccessToken)
+	require.Equal(t, http.StatusForbidden, list.Code, list.Body.String())
+
+	for targetType, targetID := range map[string]string{"user": target.ID, "role": roleID} {
+		t.Run(targetType, func(t *testing.T) {
+			path := effectiveURL(channelEffectivePath(channelID), targetType, targetID)
+
+			hook.ArmArg([]string{""}, targetID, nil, nil)
+			w := f.get(path, f.member.AccessToken)
+			seen, _ := hook.Report()
+			assert.Equal(t, http.StatusForbidden, w.Code)
+			assert.Equal(t, list.Body.String(), w.Body.String(), "the list GET's 403, byte for byte")
+			assert.Zero(t, seen, "no statement may read the target before authorization")
+
+			hook.ArmArg([]string{""}, targetID, nil, nil)
+			w = f.get(path, f.owner.AccessToken)
+			seen, _ = hook.Report()
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, 1, seen, "CONTROL: an authorized caller's request reads the target")
+		})
+	}
+}
+
+// Channel-scope bit 30 opens this endpoint exactly where it opens the list GET.
+func TestEffectiveOverrides_Channel_DelegatedManagerAuthorizedOnItsChannelOnly(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	x := ts.CreateTestChannel(t, f.serverID, "eff-delegated")
+	y := ts.CreateTestChannel(t, f.serverID, "eff-other")
+	delegate := ts.CreateTestRole(t, f.serverID, "delegate", 5, 0)
+	ts.AssignRoleToUser(t, f.serverID, f.member.ID, delegate)
+	ts.CreateChannelOverride(t, x, "role", delegate, int64(rbac.PermManageChannelPermissions), 0)
+	invalidatePermCache(t, ts, f.serverID, f.member.ID)
+	target := f.addMember(t)
+
+	require.Equal(t, http.StatusOK, f.get(channelOverridesPath(x), f.member.AccessToken).Code,
+		"CONTROL: the list GET admits bit 30 on X")
+	w := f.get(effectiveURL(channelEffectivePath(x), "user", target.ID), f.member.AccessToken)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	list := f.get(channelOverridesPath(y), f.member.AccessToken)
+	require.Equal(t, http.StatusForbidden, list.Code)
+	w = f.get(effectiveURL(channelEffectivePath(y), "user", target.ID), f.member.AccessToken)
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	assert.Equal(t, list.Body.String(), w.Body.String())
+}
+
+// A malformed target is refused before any read: nothing that carries the
+// channel id runs, so the refusal cannot depend on the channel or the caller.
+func TestEffectiveOverrides_Channel_InvalidQueryIs400WithNoRead(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	f := newEffFixture(t, ts)
+	channelID := ts.CreateVoiceChannel(t, f.serverID, "eff-invalid")
+	id := f.member.ID
+	base := channelEffectivePath(channelID)
+
+	cases := map[string]string{
+		"missing target_type":   "?target_id=" + id,
+		"missing target_id":     "?target_type=user",
+		"target_type everyone":  "?target_type=everyone&target_id=" + id,
+		"empty values":          "?target_type=&target_id=",
+		"not a uuid":            "?target_type=user&target_id=not-a-uuid",
+		"upper-case uuid":       "?target_type=user&target_id=" + strings.ToUpper(id),
+		"braced uuid":           "?target_type=user&target_id=" + url.QueryEscape("{"+id+"}"),
+		"urn uuid":              "?target_type=user&target_id=" + url.QueryEscape("urn:uuid:"+id),
+		"uuid without hyphens":  "?target_type=user&target_id=" + strings.ReplaceAll(id, "-", ""),
+		"two target_type":       "?target_type=user&target_type=role&target_id=" + id,
+		"two target_id":         "?target_type=user&target_id=" + id + "&target_id=" + id,
+		"target_type uppercase": "?target_type=USER&target_id=" + id,
+	}
+	for name, query := range cases {
+		t.Run(name, func(t *testing.T) {
+			hook.ArmArg([]string{""}, channelID, nil, nil)
+			w := f.get(base+query, f.owner.AccessToken)
+			seen, _ := hook.Report()
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.JSONEq(t, effInvalidTargetBody, w.Body.String())
+			assert.Zero(t, seen, "the query is refused before the channel is read")
+		})
+	}
+
+	t.Run("CONTROL: the canonical query reads the channel", func(t *testing.T) {
+		hook.ArmArg([]string{""}, channelID, nil, nil)
+		w := f.get(effectiveURL(base, "user", id), f.owner.AccessToken)
+		seen, _ := hook.Report()
+		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, 1, seen)
+	})
+
+	t.Run("malformed path id", func(t *testing.T) {
+		w := f.get(effectiveURL(channelEffectivePath(invalidUUID), "user", id), f.owner.AccessToken)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.JSONEq(t, `{"error":"Invalid channel ID"}`, w.Body.String())
+	})
+
+	t.Run("absent channel", func(t *testing.T) {
+		w := f.get(effectiveURL(channelEffectivePath(uuid.New().String()), "user", id), f.owner.AccessToken)
+		assert.Equal(t, http.StatusNotFound, w.Code)
+		assert.JSONEq(t, `{"error":"Channel not found"}`, w.Body.String())
+	})
+}
+
+// A target that is not a member, or a role of another server, is a typed 404
+// for an authorized caller and the list GET's 403 for anyone else.
+func TestEffectiveOverrides_Channel_UnknownTargetIs404AfterAuthorization(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	x := ts.CreateVoiceChannel(t, f.serverID, "eff-unknown")
+
+	nonMember := ts.CreateTestUser(t, "enonmem"+uuid.New().String()[:6])
+
+	former := f.addMember(t)
+	ts.CreateChannelOverride(t, x, "user", former.ID, int64(rbac.PermSpeak), 0)
+	_, err := ts.DB.Exec(`DELETE FROM member_roles WHERE server_id = $1 AND user_id = $2`, f.serverID, former.ID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, f.serverID, former.ID)
+	require.NoError(t, err)
+
+	otherOwner := ts.CreateTestUser(t, "eother"+uuid.New().String()[:6])
+	otherServer := ts.CreateTestServer(t, otherOwner.ID, "Other Server")
+	foreignRole := ts.CreateTestRole(t, otherServer, "foreign", 5, int64(rbac.PermSpeak))
+
+	targets := map[string][2]string{
+		"random user uuid": {"user", uuid.New().String()},
+		"non-member user":  {"user", nonMember.ID},
+		"former member":    {"user", former.ID},
+		"foreign role":     {"role", foreignRole},
+	}
+
+	list := f.get(channelOverridesPath(x), f.member.AccessToken)
+	require.Equal(t, http.StatusForbidden, list.Code)
+
+	for name, tgt := range targets {
+		t.Run(name, func(t *testing.T) {
+			path := effectiveURL(channelEffectivePath(x), tgt[0], tgt[1])
+
+			w := f.get(path, f.owner.AccessToken)
+			assert.Equal(t, http.StatusNotFound, w.Code)
+			assert.JSONEq(t, effTargetNotFoundBody, w.Body.String())
+
+			w = f.get(path, f.member.AccessToken)
+			assert.Equal(t, http.StatusForbidden, w.Code)
+			assert.Equal(t, list.Body.String(), w.Body.String(), "authorization answers before the target lookup")
+		})
+	}
+}
+
+// A member's values: the role layers alone without their row, all four with it.
+func TestEffectiveOverrides_Channel_UserTargetLayers(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	x := ts.CreateVoiceChannel(t, f.serverID, "eff-layers")
+	rPerms := rbac.PermViewVoiceChannels | rbac.PermJoinVoice | rbac.PermMuteMembers
+	r := ts.CreateTestRole(t, f.serverID, "layers", 5, int64(rPerms))
+	target := f.addMember(t, r)
+	ts.CreateChannelOverride(t, x, "role", r, int64(rbac.PermSpeak), int64(rbac.PermMuteMembers))
+	ts.CreateChannelOverride(t, x, "user", target.ID, int64(rbac.PermDeafenMembers), int64(rbac.PermJoinVoice))
+	_, b := f.defaultRole(t)
+
+	got := f.channel(t, x, "user", target.ID)
+	wantWithout := ((b | rPerms | rbac.PermSpeak) &^ rbac.PermMuteMembers) & vsetBits
+	assert.Equal(t, wantWithout, got.without)
+	assert.Equal(t, (wantWithout|rbac.PermDeafenMembers)&^rbac.PermJoinVoice, got.with)
+	assert.False(t, got.ignored)
+	assert.Equal(t, vsetBits, got.set)
+
+	t.Run("no row on the channel is 200 with equal values", func(t *testing.T) {
+		z := ts.CreateVoiceChannel(t, f.serverID, "eff-no-row")
+		got := f.channel(t, z, "user", target.ID)
+		assert.Equal(t, (b|rPerms)&vsetBits, got.without)
+		assert.Equal(t, got.without, got.with)
+		assert.False(t, got.ignored)
+	})
+}
+
+// A role's values start from its own baseline; no other role's row, @all's
+// included, enters them (L20).
+func TestEffectiveOverrides_Channel_RoleTargetUsesOwnBaseline(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	x := ts.CreateVoiceChannel(t, f.serverID, "eff-role")
+	rPerms := rbac.PermViewVoiceChannels | rbac.PermJoinVoice | rbac.PermMuteMembers | rbac.PermKick
+	r := ts.CreateTestRole(t, f.serverID, "baseline", 5, int64(rPerms))
+	ts.CreateChannelOverride(t, x, "role", r, int64(rbac.PermSpeak), int64(rbac.PermJoinVoice))
+	everyone, _ := f.defaultRole(t)
+	ts.CreateChannelOverride(t, x, "role", everyone, 0, int64(rbac.PermViewVoiceChannels))
+
+	got := f.channel(t, x, "role", r)
+	assert.Equal(t, rPerms&vsetBits, got.without)
+	assert.Equal(t, ((rPerms|rbac.PermSpeak)&^rbac.PermJoinVoice)&vsetBits, got.with)
+	assert.NotZero(t, got.without&rbac.PermViewVoiceChannels, "the @all deny is not in the role's baseline")
+	assert.NotZero(t, got.with&rbac.PermViewVoiceChannels, "the @all deny is not in the role's row")
+	assert.False(t, got.ignored)
+}
+
+// The owner and bit-62 holders skip overrides, as the resolver's bypasses do.
+func TestEffectiveOverrides_Channel_OwnerAndAdministratorIgnoreOverrides(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	x := ts.CreateVoiceChannel(t, f.serverID, "eff-bypass")
+	admin := ts.CreateTestRole(t, f.serverID, "administrator", 5, int64(rbac.PermAdministrator))
+	adminMember := f.addMember(t, admin)
+	speak := int64(rbac.PermSpeak)
+	ts.CreateChannelOverride(t, x, "user", f.owner.ID, 0, speak)
+	ts.CreateChannelOverride(t, x, "user", adminMember.ID, 0, speak)
+	ts.CreateChannelOverride(t, x, "role", admin, 0, speak)
+
+	t.Run("owner", func(t *testing.T) {
+		got := f.channel(t, x, "user", f.owner.ID)
+		assert.True(t, got.ignored)
+		assert.Equal(t, rbac.OwnerPermissions&vsetBits, got.without)
+		assert.Equal(t, rbac.OwnerPermissions&vsetBits, got.with)
+	})
+	t.Run("member with a bit-62 role", func(t *testing.T) {
+		got := f.channel(t, x, "user", adminMember.ID)
+		assert.True(t, got.ignored)
+		assert.Equal(t, vsetBits, got.without)
+		assert.Equal(t, vsetBits, got.with)
+	})
+	t.Run("bit-62 role", func(t *testing.T) {
+		got := f.channel(t, x, "role", admin)
+		assert.True(t, got.ignored)
+		assert.Equal(t, vsetBits, got.without)
+		assert.Equal(t, vsetBits, got.with)
+	})
+	t.Run("CONTROL: a plain member's user deny applies", func(t *testing.T) {
+		ts.CreateChannelOverride(t, x, "user", f.member.ID, 0, speak)
+		got := f.channel(t, x, "user", f.member.ID)
+		assert.False(t, got.ignored)
+		assert.Zero(t, got.with&rbac.PermSpeak)
+	})
+}
+
+// Values are raw (D-P13): an unenrolled target on an enforcing server reads
+// what an enrolled one reads, dangerous bits included.
+func TestEffectiveOverrides_Channel_RawValuesIgnoreMFAMask(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
+	testhelpers.EnrollInlineTOTP(t, ts.DB, f.owner.ID)
+	invalidatePermCache(t, ts, f.serverID, f.owner.ID)
+	x := ts.CreateTestChannel(t, f.serverID, "eff-mfa")
+	r := ts.CreateTestRole(t, f.serverID, "managers", 5, int64(rbac.PermManageChannels|rbac.PermViewTextChannels))
+	enrolled := f.addMember(t, r)
+	unenrolled := f.addMember(t, r)
+	testhelpers.EnrollInlineTOTP(t, ts.DB, enrolled.ID)
+
+	a := f.channel(t, x, "user", enrolled.ID)
+	b := f.channel(t, x, "user", unenrolled.ID)
+	a.targetID, b.targetID = "", ""
+	assert.Equal(t, a, b, "equal except target_id")
+	assert.NotZero(t, b.without&rbac.PermManageChannels, "Manage Channels is not masked away")
+}
+
+// No value carries a bit outside the type's set; a text channel never reports
+// bits 33-35, even for a role that stores them.
+func TestEffectiveOverrides_Channel_ValuesStayInsideTypeSet(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	x := ts.CreateTestChannel(t, f.serverID, "eff-text")
+	const stored = 60131378176 // ViewText | Mute | Deafen | Move | bits 33-35
+	require.Equal(t, int64(rbac.PermViewTextChannels|rbac.PermMuteMembers|rbac.PermDeafenMembers|rbac.PermMoveMembers)|anyRankSeedMask, int64(stored))
+	r := ts.CreateTestRole(t, f.serverID, "wide", 5, stored)
+	holder := f.addMember(t, r)
+
+	for name, tgt := range map[string][2]string{"role": {"role", r}, "user": {"user", holder.ID}} {
+		t.Run(name, func(t *testing.T) {
+			got := f.channel(t, x, tgt[0], tgt[1])
+			assert.Equal(t, "1296104456", strconv.FormatInt(int64(got.set), 10))
+			assert.Zero(t, (got.without|got.with)&^rbac.TextChannelOverridablePermissions)
+			assert.Zero(t, int64(got.without|got.with)&60129542144)
+			assert.NotZero(t, got.without&rbac.PermViewTextChannels, "CONTROL: an in-set bit is reported")
+		})
+	}
+}
+
+// A temporary move grant is the member's row like any other: it is the user
+// layer, and the client formula holds over it.
+func TestEffectiveOverrides_Channel_TemporaryMoveGrantIsTheUserLayer(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	const tempGrantAllow = 197120 // ViewVoice | Join | Speak
+	// @all without the grant's bits, so the grant is visible in with_override.
+	_, err := ts.DB.Exec(`UPDATE roles SET permissions = permissions & ~$2::bigint WHERE server_id = $1 AND is_default`,
+		f.serverID, int64(tempGrantAllow))
+	require.NoError(t, err)
+	x := ts.CreateVoiceChannel(t, f.serverID, "eff-grant")
+	rPerms := rbac.PermMuteMembers
+	r := ts.CreateTestRole(t, f.serverID, "grant-role", 5, int64(rPerms))
+	target := f.addMember(t, r)
+	_, err = ts.DB.Exec(`
+		INSERT INTO channel_permission_overrides
+			(id, channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
+		VALUES ($1, $2, 'user', $3, $4, 0, TRUE, 'move_granted', NOW())`,
+		uuid.New().String(), x, target.ID, int64(tempGrantAllow))
+	require.NoError(t, err)
+	_, b := f.defaultRole(t)
+
+	got := f.channel(t, x, "user", target.ID)
+	assert.Equal(t, (b|rPerms)&vsetBits, got.without)
+	assert.Equal(t, got.without|tempGrantAllow, got.with)
+	assert.NotEqual(t, got.without, got.with, "the grant's bits are not already held")
+}
+
+// For every stored row on a channel, with_override == (without | allow) &^ deny.
+func TestEffectiveOverrides_Channel_ClientFormulaHoldsForEveryStoredRow(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	x := ts.CreateVoiceChannel(t, f.serverID, "eff-formula")
+	rng := rand.New(rand.NewPCG(71, 452))
+	rowBits := func() int64 { return int64((rbac.Permission(rng.Int64()) & vsetBits) &^ anyRankSeedMask) }
+
+	everyone, _ := f.defaultRole(t)
+	ts.CreateChannelOverride(t, x, "role", everyone, rowBits(), rowBits())
+	roles := make([]string, 3)
+	for i := range roles {
+		perms := (rbac.Permission(rng.Int64()) &^ rbac.PermAdministrator) &^ anyRankSeedMask
+		roles[i] = ts.CreateTestRole(t, f.serverID, "formula-"+strconv.Itoa(i), 5+i, int64(perms))
+		ts.CreateChannelOverride(t, x, "role", roles[i], rowBits(), rowBits())
+	}
+	for range 6 {
+		var held []string
+		for _, r := range roles {
+			if rng.IntN(2) == 1 {
+				held = append(held, r)
+			}
+		}
+		m := f.addMember(t, held...)
+		ts.CreateChannelOverride(t, x, "user", m.ID, rowBits(), rowBits())
+	}
+
+	type storedRow struct {
+		targetType, targetID string
+		allow, deny          rbac.Permission
+	}
+	var stored []storedRow
+	rows, err := ts.DB.Query(`SELECT target_type, target_id, allow, deny FROM channel_permission_overrides WHERE channel_id = $1`, x)
+	require.NoError(t, err)
+	for rows.Next() {
+		var r storedRow
+		require.NoError(t, rows.Scan(&r.targetType, &r.targetID, &r.allow, &r.deny))
+		stored = append(stored, r)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Len(t, stored, 10, "@all, 3 role rows and 6 member rows")
+
+	for _, r := range stored {
+		got := f.channel(t, x, r.targetType, r.targetID)
+		assert.False(t, got.ignored, "%s %s", r.targetType, r.targetID)
+		assert.Equal(t, (got.without|r.allow)&^r.deny, got.with, "%s %s", r.targetType, r.targetID)
+	}
+}

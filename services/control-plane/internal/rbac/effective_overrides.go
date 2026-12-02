@@ -1,5 +1,16 @@
 package rbac
 
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+)
+
 // Effective-permissions values for the override editor (Security#71 §7.3).
 //
 // For one target on one channel or category the editor needs two values: what
@@ -47,4 +58,205 @@ func effectiveRoleValues(rolePerms, rowAllow, rowDeny, set Permission) (without,
 		return set, set, true
 	}
 	return rolePerms & set, ((rolePerms | rowAllow) &^ rowDeny) & set, false
+}
+
+// effectiveOverridesResponse is the 200 body of both effective endpoints.
+// Every bitfield is a decimal string on the wire (#3406).
+type effectiveOverridesResponse struct {
+	TargetType             string     `json:"target_type"`
+	TargetID               string     `json:"target_id"`
+	OverridablePermissions Permission `json:"overridable_permissions,string"`
+	WithoutOverride        Permission `json:"without_override,string"`
+	WithOverride           Permission `json:"with_override,string"`
+	OverridesIgnored       bool       `json:"overrides_ignored"`
+}
+
+// effectiveTargetQuery is a validated target: type "user" or "role" and a
+// canonical (lower-case, hyphenated) UUID.
+type effectiveTargetQuery struct{ targetType, targetID string }
+
+// effectiveScope is where the values are computed: a channel, or a category
+// when category is set, and the set its overrides may hold.
+type effectiveScope struct {
+	category bool
+	id       string
+	set      Permission
+}
+
+var errEffectiveTargetNotFound = errors.New("effective target not found")
+
+// parseEffectiveTargetQuery validates the target query without reading the
+// database. Each parameter must appear exactly once, and target_id must be
+// the canonical spelling, so the value echoed back and compared with stored
+// ids is the one the caller sent. On failure it writes the 400.
+func parseEffectiveTargetQuery(c *gin.Context) (effectiveTargetQuery, bool) {
+	types, ids := c.QueryArray("target_type"), c.QueryArray("target_id")
+	if len(types) == 1 && len(ids) == 1 && (types[0] == "user" || types[0] == "role") {
+		if parsed, err := uuid.Parse(ids[0]); err == nil && parsed.String() == ids[0] {
+			return effectiveTargetQuery{targetType: types[0], targetID: ids[0]}, true
+		}
+	}
+	c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidTarget})
+	return effectiveTargetQuery{}, false
+}
+
+const (
+	effectiveMemberExistsQuery = `SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`
+	effectiveServerOwnerQuery  = `SELECT owner_id FROM servers WHERE id = $1`
+	effectiveRolePermsQuery    = `SELECT permissions FROM roles WHERE id = $1 AND server_id = $2`
+	effectiveChannelRoleRow    = `SELECT allow, deny FROM channel_permission_overrides
+		WHERE channel_id = $1 AND target_type = 'role' AND target_id = $2`
+	effectiveCategoryRoleRow = `SELECT allow, deny FROM category_permission_overrides
+		WHERE category_id = $1 AND target_type = 'role' AND target_id = $2`
+)
+
+// loadEffectiveValues computes one target's values in scope s. It runs only
+// after the caller is authorized, and reports a target that is not a member
+// of, or a role of, serverID as errEffectiveTargetNotFound.
+func loadEffectiveValues(ctx context.Context, q rowQuerier, serverID string, t effectiveTargetQuery, s effectiveScope) (effectiveOverridesResponse, error) {
+	load := loadUserEffectiveValues
+	if t.targetType == "role" {
+		load = loadRoleEffectiveValues
+	}
+	without, with, ignored, err := load(ctx, q, serverID, t.targetID, s)
+	if err != nil {
+		return effectiveOverridesResponse{}, err
+	}
+	return effectiveOverridesResponse{
+		TargetType:             t.targetType,
+		TargetID:               t.targetID,
+		OverridablePermissions: s.set,
+		WithoutOverride:        without,
+		WithOverride:           with,
+		OverridesIgnored:       ignored,
+	}, nil
+}
+
+func loadUserEffectiveValues(ctx context.Context, q rowQuerier, serverID, userID string, s effectiveScope) (Permission, Permission, bool, error) {
+	var member bool
+	if err := q.QueryRowContext(ctx, effectiveMemberExistsQuery, serverID, userID).Scan(&member); err != nil {
+		return 0, 0, false, fmt.Errorf("read effective target membership: %w", err)
+	}
+	if !member {
+		return 0, 0, false, errEffectiveTargetNotFound
+	}
+	var ownerID sql.NullString
+	if err := q.QueryRowContext(ctx, effectiveServerOwnerQuery, serverID).Scan(&ownerID); err != nil {
+		return 0, 0, false, fmt.Errorf("read effective target server owner: %w", err)
+	}
+	if ownerID.Valid && ownerID.String == userID {
+		without, with, ignored := effectiveUserValues(true, 0, channelOverrides{}, s.set)
+		return without, with, ignored, nil
+	}
+	raw, err := RawRolePermissions(ctx, q, serverID, userID)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("read effective target role permissions: %w", err)
+	}
+	var o channelOverrides
+	if raw&PermAdministrator == 0 {
+		if s.category {
+			o, err = readCategoryOverrides(ctx, q, serverID, userID, s.id)
+		} else {
+			o, err = readChannelOverrides(ctx, q, serverID, userID, s.id)
+		}
+		if err != nil {
+			return 0, 0, false, err
+		}
+	}
+	without, with, ignored := effectiveUserValues(false, raw, o, s.set)
+	return without, with, ignored, nil
+}
+
+func loadRoleEffectiveValues(ctx context.Context, q rowQuerier, serverID, roleID string, s effectiveScope) (Permission, Permission, bool, error) {
+	var perms int64
+	err := q.QueryRowContext(ctx, effectiveRolePermsQuery, roleID, serverID).Scan(&perms)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, false, errEffectiveTargetNotFound
+	}
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("read effective target role: %w", err)
+	}
+	var allow, deny int64
+	if Permission(perms)&PermAdministrator == 0 {
+		rowQuery := effectiveChannelRoleRow
+		if s.category {
+			rowQuery = effectiveCategoryRoleRow
+		}
+		err = q.QueryRowContext(ctx, rowQuery, s.id, roleID).Scan(&allow, &deny)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, 0, false, fmt.Errorf("read effective target role override: %w", err)
+		}
+	}
+	without, with, ignored := effectiveRoleValues(Permission(perms), Permission(allow), Permission(deny), s.set)
+	return without, with, ignored, nil
+}
+
+// respondEffectiveValues loads the values in one read-only REPEATABLE READ
+// snapshot, so the membership, role and override reads agree, and writes the
+// 200, the typed 404 or a 500. It writes no cache entry and no audit row.
+func (h *Handler) respondEffectiveValues(c *gin.Context, serverID string, t effectiveTargetQuery, s effectiveScope) {
+	ctx := c.Request.Context()
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		h.log.Error("Failed to begin effective permissions read", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		return
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Warn("Failed to roll back effective permissions read", "error", rbErr)
+		}
+	}()
+
+	resp, err := loadEffectiveValues(ctx, tx, serverID, t, s)
+	if errors.Is(err, errEffectiveTargetNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgTargetNotFound, "target_not_found": true})
+		return
+	}
+	if err != nil {
+		h.log.Error("Failed to compute effective permissions", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		h.log.Error("Failed to commit effective permissions read", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		return
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+// GetChannelOverrideEffective returns a target's values on a channel without
+// and with its own override row (Security#71 §7.3). Order: path id, query
+// (both 400 before any read), channel (404), the list GET's authorization,
+// and only then the target (404).
+func (h *Handler) GetChannelOverrideEffective(c *gin.Context) {
+	userID := c.GetString("user_id")
+	parsed, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidChannelID})
+		return
+	}
+	channelID := parsed.String()
+	target, ok := parseEffectiveTargetQuery(c)
+	if !ok {
+		return
+	}
+
+	var serverID, channelType string
+	err = h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
+		return
+	}
+	if err != nil {
+		h.log.Error(errMsgFailedQueryChannel, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		return
+	}
+
+	if !h.authorizeChannelOverrideRead(c, serverID, channelID, userID) {
+		return
+	}
+	h.respondEffectiveValues(c, serverID, target, effectiveScope{id: channelID, set: OverridablePermissionsForChannelType(channelType)})
 }

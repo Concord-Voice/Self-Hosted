@@ -36,6 +36,8 @@ const (
 	errMsgRoleNotFound             = "Role not found"
 	errMsgChannelNotFound          = "Channel not found"
 	errMsgCategoryNotFound         = "Category not found"
+	errMsgInvalidTarget            = "Invalid target"
+	errMsgTargetNotFound           = "Target not found"
 	errMsgFailedCreateRole         = "Failed to create role"
 	errMsgFailedUpdateRole         = "Failed to update role"
 	errMsgFailedDeleteRole         = "Failed to delete role"
@@ -2552,6 +2554,30 @@ type UpsertOverrideRequest struct {
 	MFACode string `json:"mfa_code" binding:"max=256"`
 }
 
+// authorizeChannelOverrideRead is the authority to read a channel's overrides,
+// shared by ListChannelOverrides and GetChannelOverrideEffective so the two
+// cannot drift (Security#71 §7.3). On refusal it writes the 403 or 500 and
+// returns false.
+func (h *Handler) authorizeChannelOverrideRead(c *gin.Context, serverID, channelID, userID string) bool {
+	// Require PermManageChannels to view overrides (prevents leaking access control info)
+	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
+	if permErr == nil && !hasPerm {
+		// #452 §7.2 List: Manage Permissions on this channel also reads its
+		// overrides. Category lists stay server-scoped.
+		hasPerm, permErr = h.holdsChannelManagePermissions(c.Request.Context(), serverID, userID, channelID)
+	}
+	if permErr != nil {
+		h.log.Error(errMsgFailedCheckPermissions, "error", permErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
+		return false
+	}
+	if !hasPerm {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+		return false
+	}
+	return true
+}
+
 // ListChannelOverrides returns all permission overrides for a channel
 func (h *Handler) ListChannelOverrides(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -2576,20 +2602,7 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
-	// Require PermManageChannels to view overrides (prevents leaking access control info)
-	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
-	if permErr == nil && !hasPerm {
-		// #452 §7.2 List: Manage Permissions on this channel also reads its
-		// overrides. Category lists stay server-scoped.
-		hasPerm, permErr = h.holdsChannelManagePermissions(c.Request.Context(), serverID, userID, channelID)
-	}
-	if permErr != nil {
-		h.log.Error(errMsgFailedCheckPermissions, "error", permErr)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
-		return
-	}
-	if !hasPerm {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	if !h.authorizeChannelOverrideRead(c, serverID, channelID, userID) {
 		return
 	}
 
