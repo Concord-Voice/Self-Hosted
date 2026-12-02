@@ -561,7 +561,8 @@ func (f subsetFixture) written(t *testing.T, name string) (created, updated, ass
 // subset check passes it on create, update and assign of a bit its roles do
 // not carry. Unenrolled on an enforcing server it is refused all three: the
 // mask clears bit 62 and withholds the dangerous bit. Create and update stop
-// at their Manage Roles check, itself dangerous, with RS5's
+// at the route decorator's Manage Roles check (RequirePermission), itself
+// dangerous, with RS5's
 // mfa_enrollment_required body; assign (Manage Roles Assign is not, D6)
 // reaches the masked subset check and gets the escalation 403.
 // Kills: the Administrator exemption removed from subsetEscalationVerdict
