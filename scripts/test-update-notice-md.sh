@@ -638,12 +638,14 @@ manifest = json.loads((root / 'package.json').read_text())
 lock = json.loads((root / 'package-lock.json').read_text())
 assert manifest.get('private') is True, 'locked tool project must remain private'
 assert manifest.get('devDependencies') == {'license-checker-rseidelsohn': '5.0.1'}, 'manifest must pin the maintained checker'
-assert manifest.get('overrides', {}).get('minimatch') == '^11.0.3', 'checker tree must force patched minimatch major'
+assert manifest.get('overrides', {}).get('minimatch') == '^11.0.8', 'checker tree must force patched minimatch major'
+assert manifest.get('overrides', {}).get('tar') == '8.0.5', 'checker tree must pin tar outside the affected range'
 assert manifest.get('overrides', {}).get('glob') == '^14.0.3', 'checker tree must force patched glob major'
 packages = lock.get('packages', {})
 entry = packages.get('node_modules/license-checker-rseidelsohn', {})
 assert entry.get('version') == '5.0.1' and entry.get('integrity'), 'lock must pin replacement version and integrity'
-assert packages.get('node_modules/minimatch', {}).get('version') == '11.0.5', 'lock must resolve patched minimatch'
+assert packages.get('node_modules/minimatch', {}).get('version') == '11.0.8', 'lock must resolve patched minimatch'
+assert packages.get('node_modules/tar', {}).get('version') == '8.0.5', 'lock must resolve the unaffected tar version'
 assert packages.get('node_modules/glob', {}).get('version') == '14.0.6', 'lock must resolve patched glob'
 assert 'node_modules/license-checker' not in packages, 'legacy checker must leave the tool tree'
 text = workflow.read_text()

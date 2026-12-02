@@ -5,7 +5,7 @@
       "consumer": "node_modules/@npmcli/arborist",
       "dep": "minimatch",
       "range": "^10.0.3",
-      "resolved": "11.0.5"
+      "resolved": "11.0.8"
     },
     {
       "consumer": "node_modules/@npmcli/map-workspaces",
@@ -17,7 +17,7 @@
       "consumer": "node_modules/@npmcli/map-workspaces",
       "dep": "minimatch",
       "range": "^10.0.3",
-      "resolved": "11.0.5"
+      "resolved": "11.0.8"
     },
     {
       "consumer": "node_modules/@npmcli/package-json",
@@ -29,7 +29,7 @@
       "consumer": "node_modules/@tufjs/models",
       "dep": "minimatch",
       "range": "^10.1.1",
-      "resolved": "11.0.5"
+      "resolved": "11.0.8"
     },
     {
       "consumer": "node_modules/cacache",
@@ -41,7 +41,19 @@
       "consumer": "node_modules/ignore-walk",
       "dep": "minimatch",
       "range": "^10.0.3",
-      "resolved": "11.0.5"
+      "resolved": "11.0.8"
+    },
+    {
+      "consumer": "node_modules/node-gyp",
+      "dep": "tar",
+      "range": "^7.5.4",
+      "resolved": "8.0.5"
+    },
+    {
+      "consumer": "node_modules/pacote",
+      "dep": "tar",
+      "range": "^7.4.3",
+      "resolved": "8.0.5"
     }
   ]
 }
