@@ -1349,22 +1349,10 @@ const lockIncompleteChannelsQuery = `
 // lockIncompleteChannelsTx runs lockIncompleteChannelsQuery. It takes no
 // server visibility lock: the erasure already holds the users row and the
 // rows of the servers the user owns, which fenced writers wait on after
-// taking that lock, so taking it here would make a new cycle (§6.12).
+// taking that lock, so taking it here would make a new cycle (§6.12). Exec
+// runs the SELECT to completion, so every row is locked without being read.
 func lockIncompleteChannelsTx(ctx context.Context, tx *sql.Tx, channelIDs pq.StringArray) error {
-	rows, err := tx.QueryContext(ctx, lockIncompleteChannelsQuery, pq.Array(channelIDs))
-	if err != nil {
-		return fmt.Errorf("delete account: lock incomplete channels: %w", err)
-	}
-	for rows.Next() {
-		var channelID string
-		if err := rows.Scan(&channelID); err != nil {
-			return fmt.Errorf("delete account: lock incomplete channels: %w", errors.Join(err, rows.Close()))
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("delete account: lock incomplete channels: %w", errors.Join(err, rows.Close()))
-	}
-	if err := rows.Close(); err != nil {
+	if _, err := tx.ExecContext(ctx, lockIncompleteChannelsQuery, pq.Array(channelIDs)); err != nil {
 		return fmt.Errorf("delete account: lock incomplete channels: %w", err)
 	}
 	return nil
