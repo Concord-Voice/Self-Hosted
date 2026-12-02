@@ -55,6 +55,7 @@ func TestEffectiveRoleValues_AdministratorRoleIgnoresOverrides(t *testing.T) {
 // on (§7.3): the edited row is the last layer applied, so with_override is
 // always (without_override | allow) &^ deny, and neither value leaves the set.
 func TestEffectiveValues_ClientDraftFormula_Property(t *testing.T) {
+	//nolint:gosec // G404: a fixed seed makes the property test reproducible; this is not security randomness.
 	r := rand.New(rand.NewPCG(71, 3))
 	sets := []Permission{TextChannelOverridablePermissions, VoiceChannelOverridablePermissions, ChannelOverridablePermissions}
 	// Int64 is non-negative; clearing bit 62 keeps both bypasses off.

@@ -470,6 +470,7 @@ func TestEffectiveOverrides_Channel_ClientFormulaHoldsForEveryStoredRow(t *testi
 	ts := testhelpers.SetupTestServer(t)
 	f := newEffFixture(t, ts)
 	x := ts.CreateVoiceChannel(t, f.serverID, "eff-formula")
+	//nolint:gosec // G404: a fixed seed makes the seeded rows reproducible; this is not security randomness.
 	rng := rand.New(rand.NewPCG(71, 452))
 	rowBits := func() int64 { return int64((rbac.Permission(rng.Int64()) & vsetBits) &^ anyRankSeedMask) }
 
