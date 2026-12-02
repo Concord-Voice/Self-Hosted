@@ -554,8 +554,8 @@ func TestCategoryCopy_KeepsBit3Allow(t *testing.T) {
 // asserted by Go type after decoding into map[string]any.
 const (
 	wireTextSet     = "1296104456"
-	wireVoiceSet    = "1568668168"
-	wireCategorySet = "1568669192"
+	wireVoiceSet    = "61698210312" // C_voice with the any-rank bits 33-35 (Security#71)
+	wireCategorySet = "61698211336" // C with the any-rank bits 33-35 (Security#71)
 )
 
 func getJSONMap(t *testing.T, ts *testhelpers.TestServer, path, token string) map[string]any {

@@ -14,11 +14,11 @@ import (
 // Catalog literals from the #452 spec (D-M11, D-M12), pinned here by value so a
 // type-change assertion never derives its expectation from the code under test.
 const (
-	typeChangeCText         = int64(0x4D40FC08) // C_text
-	typeChangeCVoice        = int64(0x5D7FFA08) // C_voice
-	typeChangeC             = int64(0x5D7FFE08) // C = C_text | C_voice
-	typeChangeTextOnly      = int64(0x400)      // bit 10, View Text Channels
-	typeChangeVoiceOnly     = int64(0x103F0200) // C_voice &^ C_text
+	typeChangeCText         = int64(0x4D40FC08)  // C_text
+	typeChangeCVoice        = int64(0xE5D7FFA08) // C_voice, with the any-rank bits 33-35 (Security#71)
+	typeChangeC             = int64(0xE5D7FFE08) // C = C_text | C_voice
+	typeChangeTextOnly      = int64(0x400)       // bit 10, View Text Channels
+	typeChangeVoiceOnly     = int64(0xE103F0200) // C_voice &^ C_text
 	typeChangeAdministrator = int64(4611686018427387904)
 )
 

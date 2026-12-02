@@ -36,8 +36,11 @@ import (
 // grant gates confirm (#3454 X9): a role write or an override allow is gated
 // when it newly confers one of these bits. It is narrower than
 // DangerousPermissions, the set the mask withholds: conferring ManageRoles, for
-// example, hands out no authority the actor could not already exercise.
-const dangerousGrantPermissions = PermAdministrator | PermManageDevResources | PermManageCryptoRotation
+// example, hands out no authority the actor could not already exercise. The
+// voice any-rank sub-permissions are in it (Security#71, D-P2), so setting one
+// asks for a step-up on an enforcing server.
+const dangerousGrantPermissions = PermAdministrator | PermManageDevResources | PermManageCryptoRotation |
+	AnyRankPermissions
 
 // grantsDangerous reports whether writing next over prior newly confers a bit
 // in dangerousGrantPermissions: (next &^ prior) & D ≠ 0. A row that does not

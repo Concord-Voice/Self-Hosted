@@ -72,10 +72,23 @@ const (
 	// Override-management permissions
 	PermManageChannelPermissions Permission = 1 << 30 // Edit permission overrides on channels and categories (#452)
 
+	// Voice any-rank sub-permissions (Security#71). Each extends its base
+	// permission (bit 18, 19 or 20) to members of any rank, and takes effect
+	// only while that base permission is on in the same row.
+	PermMuteMembersAnyRank   Permission = 1 << 33 // Server-mute a member of any rank
+	PermDeafenMembersAnyRank Permission = 1 << 34 // Server-deafen a member of any rank
+	PermMoveMembersAnyRank   Permission = 1 << 35 // Move a member of any rank
+
 	// Administrator (superuser) - grants all permissions
 	// Use bit 62 instead of 63 to avoid int64 overflow (bit 63 is sign bit)
 	PermAdministrator Permission = 1 << 62
 )
+
+// AnyRankPermissions (S) is the three voice any-rank sub-permissions, bits
+// 33-35 (Security#71). S sits in ConcretePermissions, OwnerPermissions and
+// VoiceChannelOverridablePermissions, and never in C_text,
+// DangerousPermissions or a preset, so using a sub-bit is never masked.
+const AnyRankPermissions = PermMuteMembersAnyRank | PermDeafenMembersAnyRank | PermMoveMembersAnyRank
 
 // BasePermissions defines the minimal permissions for the @all default role
 // These are granted to all server members by default
@@ -93,8 +106,10 @@ var AdminPermissions = ModeratorPermissions | PermManageChannels | PermManageRol
 	PermManageChannelPermissions
 
 // OwnerPermissions grants all non-administrator permissions plus server management
-// Owner does NOT get PermAdministrator by default (explicit security decision)
-var OwnerPermissions = AdminPermissions | PermManageServer | PermManageCryptoRotation | PermMentionEveryone
+// Owner does NOT get PermAdministrator by default (explicit security decision).
+// It holds the voice any-rank sub-permissions (Security#71), which no preset does.
+var OwnerPermissions = AdminPermissions | PermManageServer | PermManageCryptoRotation | PermMentionEveryone |
+	AnyRankPermissions
 
 // DangerousPermissions is the set an enforcing server withholds from a member
 // with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14, 25 and 30.
@@ -115,7 +130,7 @@ const ConcretePermissions = PermManageServer | PermManageRoles | PermManageRoles
 	PermJoinVoice | PermSpeak | PermMuteMembers | PermDeafenMembers | PermMoveMembers |
 	PermScreenShare | PermAttachFiles | PermUseExternalEmoji | PermMentionEveryone |
 	PermManageDevResources | PermMentionRoles | PermMentionUsers | PermVideo | PermTimeoutMembers |
-	PermManageChannelPermissions
+	PermManageChannelPermissions | PermMuteMembersAnyRank | PermDeafenMembersAnyRank | PermMoveMembersAnyRank
 
 // TextChannelOverridablePermissions (C_text) is the set a permission override
 // on a text or bulletin channel may carry (#452, D-M11): bits 3, 10-15, 22,
@@ -128,14 +143,15 @@ const TextChannelOverridablePermissions = PermManageChannels | PermViewTextChann
 
 // VoiceChannelOverridablePermissions (C_voice) is the set a permission override
 // on a voice channel may carry (#452, D-M11, D-M12): C_text minus bit 10, plus
-// the voice-only bits 9, 16-21 and 28. A voice channel accepts the other text
+// the voice-only bits 9, 16-21 and 28, and the any-rank sub-permissions 33-35
+// (Security#71). A voice channel accepts the other text
 // bits because it carries an embedded text chat. Bit 10 (View Text Channels) is
 // excluded because a voice channel's visibility is bit 9, so bit 10 is inert
 // there. C_voice does not contain C_text: bit 10 is text-only. The voice-only
 // set is C_voice &^ C_text and is never kept as its own literal.
 const VoiceChannelOverridablePermissions = (TextChannelOverridablePermissions &^ PermViewTextChannels) |
 	PermViewVoiceChannels | PermJoinVoice | PermSpeak | PermMuteMembers | PermDeafenMembers |
-	PermMoveMembers | PermScreenShare | PermVideo
+	PermMoveMembers | PermScreenShare | PermVideo | AnyRankPermissions
 
 // ChannelOverridablePermissions (C) is C_text | C_voice, neither containing the
 // other: what a category override may carry, and what the database CHECK on the
@@ -190,8 +206,8 @@ type MFAMask struct {
 // unchanged. Otherwise bit 62 is EXPANDED into ConcretePermissions — an
 // Administrator keeps every non-dangerous concrete bit, because Permission.Has
 // stops short-circuiting once bit 62 is cleared — and the dangerous bits are
-// removed. Undefined bits 31–61 pass through untouched; bit 63 is never set.
-// Apply is idempotent.
+// removed. Undefined bits 31–32 and 36–61 pass through untouched; bit 63 is
+// never set. Apply is idempotent.
 func (m MFAMask) Apply(p Permission) Permission {
 	if !m.Enforcing || m.Enrolled {
 		return p
@@ -283,5 +299,8 @@ var PermissionNames = map[Permission]string{
 	PermVideo:                    "video",
 	PermTimeoutMembers:           "timeout_members",
 	PermManageChannelPermissions: "manage_channel_permissions",
+	PermMuteMembersAnyRank:       "mute_members_any_rank",
+	PermDeafenMembersAnyRank:     "deafen_members_any_rank",
+	PermMoveMembersAnyRank:       "move_members_any_rank",
 	PermAdministrator:            "administrator",
 }

@@ -469,13 +469,21 @@ break them.
 (`0x4200419B`: manage server/roles/channels/crypto-rotation, kick, ban, manage
 all messages, manage dev resources, and bit 30 manage channel permissions, #452)
 and `ConcretePermissions` (every named `Perm*` except Administrator,
-`0x7FFFFFFF`, which includes bit 30) are `const`, never derived from the
+`0xE7FFFFFFF`, which includes bit 30 and the voice any-rank bits 33-35) are
+`const`, never derived from the
 `PermissionNames` map at init — a `var` map can't fail a build when a bit is
 forgotten, a pin test can. `Apply` first **EXPANDS** bit 62 into
 `ConcretePermissions` and only then strips `DangerousPermissions`, because
 `Permission.Has` short-circuits on `PermAdministrator` alone: clearing bit 62
 without expanding it first would drop an unenrolled Administrator's *entire*
-permission set, not just the dangerous slice. I5: Administrator identity —
+permission set, not just the dangerous slice. **The voice any-rank bits 33-35
+(`AnyRankPermissions`, Security#71) are concrete and not dangerous:** using one
+is never masked, and an unenrolled Administrator keeps them through the
+expansion (Security#71 invariant I5). Setting one is a dangerous grant instead
+(`dangerousGrantPermissions`, D-P2), which asks for a step-up only on an
+enforcing server. `TestAnyRankPermissions_ApplyCommentNamesNoNamedBit` holds
+`Apply`'s comment to exactly the unnamed bits (`31–32 and 36–61`).
+I5: Administrator identity —
 whether to run that expansion at all, and the owner/admin bypass inside the
 resolver and the role guard — is always decided on the **raw** bitfield, never
 the masked one; masking is a read-side transform of a result, not an input to
