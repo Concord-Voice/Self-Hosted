@@ -512,13 +512,12 @@ type subsetFixture struct {
 }
 
 // newAdministratorSubsetFixture's actor is setupAdministratorAndTarget's
-// Administrator (bit 62 through a position-5 role, not the owner), plus a
-// literal Manage Roles role at the same position: CreateRole's own bitwise
-// Manage Roles check is unchanged and needs it.
+// Administrator: bit 62 through a position-5 role, not the owner, and no
+// literal Manage Roles bit, so CreateRole's Manage Roles check passes only
+// because bit 62 implies it.
 func newAdministratorSubsetFixture(t *testing.T, enforcing bool) subsetFixture {
 	t.Helper()
 	ts, admin, target, serverID := setupAdministratorAndTarget(t)
-	grantPermToUser(t, ts, serverID, admin.ID, 5, int64(rbac.PermManageRoles))
 	f := subsetFixture{ts: ts, actor: admin, target: target, serverID: serverID}
 	f.plainRole = ts.CreateTestRole(t, serverID, "sub-plain-"+uuid.New().String()[:8], 1, 0)
 	f.unheldRl = ts.CreateTestRole(t, serverID, "sub-unheld-"+uuid.New().String()[:8], 1, subsetUnheld)
@@ -565,7 +564,9 @@ func (f subsetFixture) written(t *testing.T, name string) (created, updated, ass
 // is not, D6) reaches the masked subset check and gets the escalation 403.
 // Kills: the Administrator exemption removed from subsetEscalationVerdict
 // (all three are the escalation 403 when not enforcing); the exemption read
-// on unmasked permissions (the enforcing assignment lands).
+// on unmasked permissions (the enforcing assignment lands); CreateRole's
+// Manage Roles check made bitwise again (create is a 403 when not enforcing,
+// since the actor carries no literal Manage Roles bit).
 func TestRoleSubsetCheck_AdministratorHoldsEveryBit(t *testing.T) {
 	for _, enforcing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("enforcing=%v", enforcing), func(t *testing.T) {

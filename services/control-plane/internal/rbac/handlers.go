@@ -932,7 +932,11 @@ func (h *Handler) authorizeCreateRoleTx(ctx context.Context, tx *sql.Tx, serverI
 	// broadcast attributed to someone who no longer holds ManageRoles. The
 	// other four handlers are covered by the ceiling dropping to 0. This is
 	// one comparison on a value already resolved above; it costs no query.
-	if actorPerms&PermManageRoles == 0 {
+	// Has, as in UpdateRole and AssignRole, passes an Administrator: bit 62
+	// implies every other bit (Mark, 2026-12-02). actorPerms is masked, so an
+	// unenrolled Administrator of an enforcing server has lost bit 62 and
+	// ManageRoles is checked bitwise.
+	if !actorPerms.Has(PermManageRoles) {
 		if e := EnrollmentDenial(ctx, tx, serverID, "", userID, PermManageRoles); e != nil {
 			return e
 		}
