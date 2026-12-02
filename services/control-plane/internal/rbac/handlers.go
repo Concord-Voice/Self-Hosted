@@ -2138,10 +2138,10 @@ func (h *Handler) AssignRole(c *gin.Context) {
 			"Cannot assign a role with equal or higher position than your own", errMsgFailedAssignRole)
 		return
 	}
-	// The channel half gets the same pooled refusal (#477).
-	if preErr := h.preCheckRoleChannelConferrals(c.Request.Context(), serverID, actorID, req.RoleID); preErr != nil {
-		h.mapGuardError(c, preErr,
-			"Cannot assign a role with equal or higher position than your own", errMsgFailedAssignRole)
+	// The channel half gets the same pooled refusal (#477). Its only refusal is
+	// errEscalationDenied, so the answer is the escalation 403 body.
+	if h.preCheckRoleChannelConferrals(c.Request.Context(), serverID, actorID, req.RoleID) != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 		return
 	}
 
