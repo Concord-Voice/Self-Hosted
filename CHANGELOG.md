@@ -33,6 +33,7 @@ belongs in it, and write it if the section has none. Do not edit the
 ### Security
 
 - **Media Plane:** Pin the worker-install dependency to tar 7.5.21 to avoid a tar regression.
+- **Images:** Upgrade busybox, ssl_client and OpenSSL in the control-plane, media-plane and Redis auth controller images to fix CVE-2026-140044, CVE-2026-107494 and CVE-2026-124709.
 
 ## [0.4.0] - 2026-12-01
 
