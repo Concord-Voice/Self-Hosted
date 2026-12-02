@@ -1053,6 +1053,36 @@ func TestAssignRole_ChannelConferralRefusal_StatusDoesNotDiscloseVoiceOccupancy(
 	assert.Equal(t, quietRec.Body.String(), busyRec.Body.String(), "byte-identical refusals")
 }
 
+// A role-granted Administrator holds every bit (Mark, 2026-12-02), so it may
+// assign a lower role with permissions = 0 whose channel override allows bit
+// 30, which it does not hold literally. Unenrolled on an MFA-enforcing server
+// the mask clears bit 62 and withholds bit 30, so the same assignment is the
+// escalation 403 and nothing is written.
+// Kills: the Administrator skip removed from roleChannelConferralsHeld (the
+// first assignment is refused); the skip reading an unmasked value (the
+// second is admitted).
+func TestAssignRole_AdministratorCoversChannelAllow(t *testing.T) {
+	for _, enforcing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enforcing=%v", enforcing), func(t *testing.T) {
+			ts, admin, target, serverID := setupAdministratorAndTarget(t)
+			channelID := ts.CreateTestChannel(t, serverID, "admin-conferral")
+			roleID := ts.CreateTestRole(t, serverID, "low-"+uuid.NewString()[:8], 1, 0)
+			ts.CreateChannelOverride(t, channelID, "role", roleID, dgBit30, 0)
+			if enforcing {
+				testhelpers.SetServerMFAEnforcement(t, ts.DB, serverID, true)
+			}
+			invalidatePermCache(t, ts, serverID, admin.ID)
+			f := dgFixture{ts: ts, serverID: serverID}
+			w := f.assign(t, admin.AccessToken, target.ID, roleID)
+			if enforcing {
+				f.requireAssignRefused(t, w, target.ID, roleID, "an unenrolled Administrator, enforcing server")
+				return
+			}
+			f.requireAssigned(t, w, target.ID, roleID, "a role-granted Administrator")
+		})
+	}
+}
+
 // dgMFAReadFragment is in every policy-P1 enrollment read (stepup's
 // inlineMFAMethodsSQL), the statement MaskFor issues only on an enforcing
 // server and EnrollmentDenial issues on every denial.

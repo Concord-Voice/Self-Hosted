@@ -2014,10 +2014,22 @@ func roleChannelConferralChannelIDs(conferrals []roleChannelConferral) []string 
 // roleChannelConferralsHeld is the comparison the authoritative check and its
 // pooled pre-check share: errEscalationDenied unless held covers every
 // conferral, bitwise, on its channel.
+//
+// A held value carrying Administrator (bit 62) covers every conferral on its
+// channel: Administrator implies every other bit (Mark, 2026-12-02). held
+// carries bit 62 only for a member whose ROLES grant it and whom the MFA mask
+// leaves whole. ConferrableChannelPermissionsTx and its pooled twin drop a bit
+// 62 a channel override supplies, OwnerPermissions excludes it, and
+// MFAMask.Apply clears it, so a legacy override bit 62 and an unenrolled
+// Administrator on an enforcing server are still compared bitwise.
 func roleChannelConferralsHeld(conferrals []roleChannelConferral, held map[string]Permission) error {
 	for _, conferral := range conferrals {
+		have := held[conferral.channelID]
+		if have&PermAdministrator != 0 {
+			continue
+		}
 		// A channel missing from held reads as 0 and refuses.
-		if conferral.bits&^held[conferral.channelID] != 0 {
+		if conferral.bits&^have != 0 {
 			return errEscalationDenied
 		}
 	}
