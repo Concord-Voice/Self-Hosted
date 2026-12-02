@@ -1,0 +1,8 @@
+{
+  "name": "@concordvoice/mediasoup-tar-compat",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./index.mjs",
+  "description": "Private mediasoup worker extraction adapter. Uses the media-plane root tar-v8 dependency."
+}
