@@ -158,6 +158,18 @@ WHERE c.linked_voice_channel_id IS NOT NULL
 
 An empty result means no chat is affected.
 
-During a blue-green overlap, an old process still treats a chat as a channel with its own permissions. It can write a chat override, turn on a chat's sync, or hand out a chat key after the migration ran. The new binary never reads a chat's own overrides when it decides access. The next boot's cleanup pass removes those rows and purges any such key. Keep the overlap short.
+During a blue-green overlap, an old process still treats a chat as a channel with its own permissions. It can write a chat override, turn on a chat's sync, or hand out a chat key after the migration ran. The new binary never reads a chat's own overrides when it decides access. The next boot's cleanup pass removes those rows and purges any such key. The cleanup runner can finish while the overlap is still running, so keep the overlap short, and restart the new control plane once after the last old process has stopped. That restart runs a fresh cleanup pass with no old process left to undo it.
 
-To roll back to a release before 000210, use the rollback above: check out the previous commit, then restore the backup that `update` took. There is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree can run the 000210 down. It turns sync back on and restores the deleted override rows from the receipts, then drops the receipt tables. It cannot restore the Administrator bit on rows the cleanup runner removed (they come back without it), rows whose channel or user was deleted since, or chat keys the cleanup runner purged.
+The migration also removes deliberate chat restrictions. A member denied View Text Channels on a voice channel's chat, but allowed to see the voice channel, can read that chat after the upgrade. To keep such a member out, deny View Voice Channels on the voice channel instead. List the denies the upgrade removed with:
+
+```sql
+SELECT r.channel_id AS chat_id, c.linked_voice_channel_id AS voice_channel_id,
+       r.target_type, r.target_id, r.deny
+FROM linked_chat_override_receipts r
+JOIN channels c ON c.id = r.channel_id
+WHERE r.deny <> 0;
+```
+
+The receipt tables hold IDs and permission bitfields only. They stay until the 000210 down drops them. Once you no longer need that rollback, you may drop both tables.
+
+To roll back to a release before 000210, use the rollback above: check out the previous commit, then restore the backup that `update` took. There is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree can run the 000210 down. It turns sync back on and restores the deleted override rows from the receipts, then drops the receipt tables. It cannot restore the Administrator bit on rows the cleanup runner removed (they come back without it), rows whose channel or user was deleted since, or chat keys the cleanup runner purged. It does not restore temporary move grants, because their voice sessions have ended.
