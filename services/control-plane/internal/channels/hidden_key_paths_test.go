@@ -52,7 +52,9 @@ func TestGetUnifiedKeys_HiddenChannelMatchesUnknownContext(t *testing.T) {
 	assert.Equal(t, unknown.Body.Bytes(), hidden.Body.Bytes(), "body bytes must match an unknown context")
 	hiddenHeaders, unknownHeaders := hidden.Header().Clone(), unknown.Header().Clone()
 	// Date, the request id and the rate-limit remainder differ on every request.
-	for _, name := range []string{"Date", "X-Request-Id", "X-Ratelimit-Remaining"} {
+	// The rate-limit reset is now plus Redis's whole-second TTL, so two requests
+	// either side of a second boundary get values one second apart.
+	for _, name := range []string{"Date", "X-Request-Id", "X-Ratelimit-Remaining", "X-Ratelimit-Reset"} {
 		hiddenHeaders.Del(name)
 		unknownHeaders.Del(name)
 	}
