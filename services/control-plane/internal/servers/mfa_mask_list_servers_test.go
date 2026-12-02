@@ -15,7 +15,39 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 )
+
+// listServersQueryFragment is in ListServers' row query, and
+// listServersMFAReadFragment in the policy-P1 enrollment read behind MaskFor
+// (stepup's inlineMFAMethodsSQL).
+const (
+	listServersQueryFragment   = "s.allow_embedded_content, s.created_at"
+	listServersMFAReadFragment = "FROM user_mfa_webauthn WHERE user_id = $1"
+)
+
+// ListServers reads the caller's enrollment after its row query whether or not
+// any of the caller's servers enforces MFA, so the request's statements cannot
+// disclose that one does (#1240; Mark, 2026-12-02). The hook counts the row
+// query and then an enrollment read carrying the caller's id, on the same list
+// with its one server not enforcing and then enforcing: 2 both times. Kills:
+// the read gated on an enforcing row (the non-enforcing count is 1).
+func TestListServersMFAMask_EnrollmentReadWithOrWithoutAnEnforcingRow(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	owner := ts.CreateTestUser(t, "mfalseqowner")
+	member := ts.CreateTestUser(t, "mfalseqmember")
+	serverID := ts.CreateTestServer(t, owner.ID, "MFA ListServers Equal Work")
+	ts.AddMemberToServer(t, serverID, member.ID, "member")
+
+	for _, enforcing := range []bool{false, true} {
+		testhelpers.SetServerMFAEnforcement(t, ts.DB, serverID, enforcing)
+		hook.ArmArg([]string{listServersQueryFragment, listServersMFAReadFragment}, member.ID, nil, nil)
+		mfaListServersRowFor(t, ts, member, serverID)
+		seen, _ := hook.Report()
+		assert.Equal(t, 2, seen, "enforcing=%v: the row query, then the caller's enrollment read", enforcing)
+	}
+}
 
 // concreteMinusDangerous is 0x7FFFFFFF &^ 0x4200419B — what an unenrolled
 // Administrator or owner is masked to on an enforcing server (rbac

@@ -170,11 +170,14 @@ func (h *Handler) ListServers(c *gin.Context) {
 	// a local per-row bool only — it must never reach models.ServerWithRole or
 	// any response struct (spec L1; a leaked key would let a member read a
 	// setting D4 restricts to the owner and Administrators). After the row loop,
-	// if and only if some row enforces, ONE rbac.MaskFor call resolves the
-	// caller's own enrollment, and mask.Apply runs over each enforcing row's raw
-	// permissions in Go — including an owner row, exactly as
+	// ONE rbac.MaskFor call resolves the caller's own enrollment on every
+	// request, whether or not any row enforces, so the request's statements do
+	// not disclose that one of the caller's servers enforces (the #1240
+	// equal-work rule, as MaskFor itself; Mark, 2026-12-02, superseding #3453
+	// I2/C-1). mask.Apply then runs over each enforcing row's raw permissions in
+	// Go, and only those — including an owner row, exactly as
 	// resolveServerPermissions's owner branch masks OwnerPermissions at its own
-	// exit. A non-enforcing account therefore pays zero extra statements. Never
+	// exit. Never
 	// mirror Apply's EXPAND arithmetic here in SQL: a second copy is a second
 	// place for it to drift, which is the same warning RawRolePermissions'
 	// mirror comment (resolver.go) makes about this query's BIT_OR term.
@@ -263,11 +266,12 @@ func (h *Handler) ListServers(c *gin.Context) {
 		return
 	}
 
-	// A non-enforcing account pays zero extra statements (#3453 I2/C-1): this
-	// block, and the single MaskFor call inside it, run only when some row
-	// enforced above.
+	// The enrollment read runs on every request, enforcing rows or not, so its
+	// work cannot disclose that one of the caller's servers enforces (#1240).
+	// With no enforcing row the mask is unused, so a read error changes no
+	// answer and is ignored, as MaskFor ignores it off an enforcing server.
+	mask, err := readListServersMFAMask(c.Request.Context(), h.db, userID)
 	if len(enforcingIdx) > 0 {
-		mask, err := readListServersMFAMask(c.Request.Context(), h.db, userID)
 		if err != nil {
 			// Fail closed: mask every enforcing row as if the caller were
 			// unenrolled, so a P1 read fault narrows the advertised permissions

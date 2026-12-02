@@ -273,4 +273,14 @@ func TestMFAMask_EnrollmentReadErrorFailsClosed(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, rbac.MFAMask{Enforcing: true, Enrolled: false}, mask,
 		"a caller that logs the error and carries on must still mask")
+
+	// Not enforcing: the failing read still runs (equal work), and its error is
+	// ignored because the zero mask is the answer whatever enrollment is. The
+	// NULL scan fails in the client, so tx is still usable here. Kills: the
+	// non-enforcing branch returning the read error, or skipping the read.
+	q := &countingQuerier{inner: tx, rewrite: breakP1}
+	mask, err = rbac.MaskFor(ctx, q, admin.ID, false)
+	require.NoError(t, err, "a non-enforcing server's mask ignores an unreadable enrollment")
+	assert.Equal(t, rbac.MFAMask{}, mask)
+	assert.Equal(t, 1, q.statements, "the enrollment read still runs")
 }

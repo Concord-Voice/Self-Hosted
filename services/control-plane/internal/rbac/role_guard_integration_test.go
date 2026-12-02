@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
@@ -560,11 +561,15 @@ func (f subsetFixture) written(t *testing.T, name string) (created, updated, ass
 // subset check passes it on create, update and assign of a bit its roles do
 // not carry. Unenrolled on an enforcing server it is refused all three: the
 // mask clears bit 62 and withholds the dangerous bit. Create and update stop
-// at their Manage Roles check, itself dangerous; assign (Manage Roles Assign
-// is not, D6) reaches the masked subset check and gets the escalation 403.
+// at their Manage Roles check, itself dangerous, with RS5's
+// mfa_enrollment_required body; assign (Manage Roles Assign is not, D6)
+// reaches the masked subset check and gets the escalation 403.
 // Kills: the Administrator exemption removed from subsetEscalationVerdict
-// (all three are the escalation 403 when not enforcing); the exemption read
-// on unmasked permissions (the enforcing assignment lands); CreateRole's
+// (all three are the escalation 403 when not enforcing); the in-transaction
+// guard's exemption read on unmasked permissions (the enforcing assignment
+// lands). The pooled pre-check's own masking is not pinned here, because the
+// guard re-decides after it: TestPreCheckRoleMutation_MaskedAdministratorIsNotExempt
+// calls the pre-check directly for that. Also kills CreateRole's
 // Manage Roles check made bitwise again (create is a 403 when not enforcing,
 // since the actor carries no literal Manage Roles bit).
 func TestRoleSubsetCheck_AdministratorHoldsEveryBit(t *testing.T) {
@@ -583,6 +588,9 @@ func TestRoleSubsetCheck_AdministratorHoldsEveryBit(t *testing.T) {
 			for what, rec := range map[string]*httptest.ResponseRecorder{"create": create, "update": update, "assign": assign} {
 				assert.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", what, rec.Body.String())
 			}
+			rs5 := fmt.Sprintf(`{"error":%q,"mfa_enrollment_required":true}`, stepup.ErrMsgMFAEnrollmentRequired)
+			assert.JSONEq(t, rs5, create.Body.String(), "create answers RS5")
+			assert.JSONEq(t, rs5, update.Body.String(), "update answers RS5")
 			assert.Contains(t, assign.Body.String(), "Cannot grant permissions you do not have")
 			created, updated, assigned := f.written(t, name)
 			assert.False(t, created || updated || assigned, "created=%v updated=%v assigned=%v", created, updated, assigned)

@@ -210,14 +210,13 @@ func (m MFAMask) Apply(p Permission) Permission {
 func MaskFor(ctx context.Context, q rowQuerier, userID string, enforcing bool) (MFAMask, error) {
 	methods, err := stepup.InlineMFAMethods(ctx, q, userID)
 	if !enforcing {
-		if err != nil {
-			// Ignored on purpose: the zero mask applies whatever enrollment is,
-			// so the error changes no answer, and returning it would make every
-			// permission resolve on a non-enforcing server fail whenever
-			// enrollment cannot be read, an availability dependency for a value
-			// that is not used. The read ran, so the work stayed equal.
-			return MFAMask{}, nil //nolint:nilerr // deliberate, see above
-		}
+		// A read error is ignored on purpose: the zero mask applies whatever
+		// enrollment is, so the error changes no answer. The read ran, so the
+		// work stayed equal. Ignoring it spares a pooled querier's resolve on a
+		// non-enforcing server a dependency on a value it does not use. On a
+		// transaction querier it spares nothing: the failed statement aborts the
+		// transaction (25P02), so the caller's next statement fails and the
+		// request still fails closed.
 		return MFAMask{}, nil
 	}
 	if err != nil {

@@ -1124,8 +1124,8 @@ func TestAssignRole_AdministratorCoversChannelAllow(t *testing.T) {
 }
 
 // dgMFAReadFragment is in every policy-P1 enrollment read (stepup's
-// inlineMFAMethodsSQL), the statement MaskFor issues only on an enforcing
-// server and EnrollmentDenial issues on every denial.
+// inlineMFAMethodsSQL), the statement MaskFor issues on every resolve and
+// EnrollmentDenial issues on every denial.
 const dgMFAReadFragment = "FROM user_mfa_webauthn WHERE user_id = $1"
 
 // countMFAReads arms hook to count, up to three, the P1 enrollment reads

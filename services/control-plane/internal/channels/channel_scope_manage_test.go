@@ -506,8 +506,7 @@ func TestServerScopeChannelRoutes_ChannelBit3AllowRefused(t *testing.T) {
 }
 
 // scopeMFAReadFragment is in every policy-P1 enrollment read (stepup's
-// inlineMFAMethodsSQL), the statement MaskFor issues only on an enforcing
-// server.
+// inlineMFAMethodsSQL), the statement MaskFor issues on every uncached resolve.
 const scopeMFAReadFragment = "FROM user_mfa_webauthn WHERE user_id = $1"
 
 // The bit-3 refusal probe (enrollmentCouldGrantManageChannels) resolves raw
@@ -515,7 +514,7 @@ const scopeMFAReadFragment = "FROM user_mfa_webauthn WHERE user_id = $1"
 // refused by the same statements whether or not the server enforces MFA: no
 // enrollment read at all once the permissions are cached, on PATCH and DELETE.
 // Kills: the probe resolving through ChannelPermissionsWithCandidate, whose
-// MaskFor reads enrollment only on an enforcing server.
+// MaskFor reads enrollment on every server.
 func TestManageChannelsRefusal_RawBit3Probe_NoEnrollmentReadWithOrWithoutMFAEnforcement(t *testing.T) {
 	hook, hookedDB := stmthook.Open(t)
 	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)

@@ -118,7 +118,7 @@ func (h *Handler) authorizeOverrideUpsert(
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
 		return false
 	}
-	if !actorPerms.Has(PermAdministrator) && Permission(req.Allow)&^actorPerms != 0 {
+	if overrideUpsertEscalationVerdict(actorPerms, req.Allow) != nil {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 		return false
 	}
