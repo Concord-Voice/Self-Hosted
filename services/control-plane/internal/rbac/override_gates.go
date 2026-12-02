@@ -186,10 +186,21 @@ func lockOverrideUpsertGateTx(
 }
 
 // overrideUpsertEscalationVerdict is the server-manager path's escalation
-// check on the requested allow: an Administrator is exempt, anyone else may
-// allow only bits they hold at server scope.
+// check on the requested allow: subsetEscalationVerdict, so an Administrator
+// is exempt and anyone else may allow only bits they hold at server scope.
 func overrideUpsertEscalationVerdict(actorPerms Permission, allow int64) error {
-	if !actorPerms.Has(PermAdministrator) && Permission(allow)&^actorPerms != 0 {
+	return subsetEscalationVerdict(actorPerms, allow)
+}
+
+// subsetEscalationVerdict is the one escalation subset check of the role and
+// override writers: errEscalationDenied when conferred carries a bit
+// actorPerms lacks, unless actorPerms carries Administrator (bit 62), which
+// implies every other bit and bypasses permission gates by design (Mark,
+// 2026-12-02). Every caller passes MASKED permissions: on an enforcing server
+// MFAMask.Apply clears bit 62 from an unenrolled Administrator, who is then
+// checked bitwise like anyone else.
+func subsetEscalationVerdict(actorPerms Permission, conferred int64) error {
+	if !actorPerms.Has(PermAdministrator) && Permission(conferred)&^actorPerms != 0 {
 		return errEscalationDenied
 	}
 	return nil

@@ -336,10 +336,8 @@ func (h *Handler) preCheckRoleMutation(
 	if mode == confersTargetRole {
 		conferred = res.Permissions
 	}
-	if Permission(conferred)&^actorPerms != 0 {
-		return errEscalationDenied
-	}
-	return nil
+	// actorPerms is masked, so the Administrator exemption matches the guard's.
+	return subsetEscalationVerdict(actorPerms, conferred)
 }
 
 // preCheckOwnerConferral is RS4's pooled pre-check (#3454 §6), the owner's
@@ -487,10 +485,9 @@ func (h *Handler) evaluateRoleGuard(
 	if mode == confersTargetRole {
 		conferredBits = res.Permissions
 	}
-	if Permission(conferredBits)&^actorPerms != 0 {
-		return res, errEscalationDenied
-	}
-	return res, nil
+	// ResolveServerPermissionsTx returns the MASKED set, so bit 62 here is an
+	// Administrator the mask left whole; it covers every bit (Mark, 2026-12-02).
+	return res, subsetEscalationVerdict(actorPerms, conferredBits)
 }
 
 // guardLockTimeout is the SET LOCAL statement every guarded write closure runs

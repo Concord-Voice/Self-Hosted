@@ -493,3 +493,133 @@ func TestCreateRole_OwnerStillCannotMintAnAdministratorRole(t *testing.T) {
 		serverID, roleName).Scan(&exists))
 	assert.False(t, exists)
 }
+
+// ---- Administrator and the server-level subset check (Mark, 2026-12-02) ----
+
+// subsetUnheld is Manage Channels (bit 3): a bit the actors below never hold
+// literally, and a dangerous one, so the MFA mask withholds it from an
+// unenrolled member of an enforcing server.
+const subsetUnheld = int64(rbac.PermManageChannels)
+
+// subsetFixture is a server with an actor at position 5, a member to assign
+// to, a position-1 role with no bits (to update) and a position-1 role
+// carrying subsetUnheld (to assign).
+type subsetFixture struct {
+	ts                  *testhelpers.TestServer
+	actor, target       testhelpers.TestUser
+	serverID            string
+	plainRole, unheldRl string
+}
+
+// newAdministratorSubsetFixture's actor is setupAdministratorAndTarget's
+// Administrator (bit 62 through a position-5 role, not the owner), plus a
+// literal Manage Roles role at the same position: CreateRole's own bitwise
+// Manage Roles check is unchanged and needs it.
+func newAdministratorSubsetFixture(t *testing.T, enforcing bool) subsetFixture {
+	t.Helper()
+	ts, admin, target, serverID := setupAdministratorAndTarget(t)
+	grantPermToUser(t, ts, serverID, admin.ID, 5, int64(rbac.PermManageRoles))
+	f := subsetFixture{ts: ts, actor: admin, target: target, serverID: serverID}
+	f.plainRole = ts.CreateTestRole(t, serverID, "sub-plain-"+uuid.New().String()[:8], 1, 0)
+	f.unheldRl = ts.CreateTestRole(t, serverID, "sub-unheld-"+uuid.New().String()[:8], 1, subsetUnheld)
+	if enforcing {
+		enforceMFA(t, ts, serverID)
+	}
+	invalidatePermCache(t, ts, serverID, admin.ID)
+	return f
+}
+
+func (f subsetFixture) do(method, path string, body map[string]interface{}) *httptest.ResponseRecorder {
+	return f.ts.DoRequest(method, path, body, testhelpers.AuthHeaders(f.actor.AccessToken))
+}
+
+// mutate sends the three conferring mutations: create a role carrying
+// subsetUnheld, update plainRole to it, assign unheldRl to the target.
+func (f subsetFixture) mutate(t *testing.T) (name string, create, update, assign *httptest.ResponseRecorder) {
+	t.Helper()
+	name = "sub-new-" + uuid.New().String()[:8]
+	bits := fmt.Sprintf("%d", subsetUnheld)
+	create = f.do("POST", rolesPath(f.serverID), map[string]interface{}{"name": name, "permissions": bits})
+	update = f.do("PATCH", rolePath(f.serverID, f.plainRole), map[string]interface{}{"permissions": bits})
+	assign = f.do("POST", assignRolePath(f.serverID, f.target.ID), map[string]interface{}{"role_id": f.unheldRl})
+	return name, create, update, assign
+}
+
+// written reports whether each mutation reached the database.
+func (f subsetFixture) written(t *testing.T, name string) (created, updated, assigned bool) {
+	t.Helper()
+	var plainPerms int64
+	require.NoError(t, f.ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM roles WHERE server_id = $1 AND name = $2)`,
+		f.serverID, name).Scan(&created))
+	require.NoError(t, f.ts.DB.QueryRow(`SELECT permissions FROM roles WHERE id = $1`, f.plainRole).Scan(&plainPerms))
+	require.NoError(t, f.ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM member_roles
+		WHERE server_id = $1 AND user_id = $2 AND role_id = $3)`, f.serverID, f.target.ID, f.unheldRl).Scan(&assigned))
+	return created, plainPerms == subsetUnheld, assigned
+}
+
+// An Administrator through a role holds every bit (Mark, 2026-12-02), so the
+// subset check passes it on create, update and assign of a bit its roles do
+// not carry. Unenrolled on an enforcing server it is refused all three: the
+// mask clears bit 62 and withholds the dangerous bit. Create and update stop
+// at their Manage Roles check, itself dangerous; assign (Manage Roles Assign
+// is not, D6) reaches the masked subset check and gets the escalation 403.
+// Kills: the Administrator exemption removed from subsetEscalationVerdict
+// (all three are the escalation 403 when not enforcing); the exemption read
+// on unmasked permissions (the enforcing assignment lands).
+func TestRoleSubsetCheck_AdministratorHoldsEveryBit(t *testing.T) {
+	for _, enforcing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enforcing=%v", enforcing), func(t *testing.T) {
+			f := newAdministratorSubsetFixture(t, enforcing)
+			name, create, update, assign := f.mutate(t)
+			if !enforcing {
+				assert.Equal(t, http.StatusCreated, create.Code, "create: %s", create.Body.String())
+				assert.Equal(t, http.StatusOK, update.Code, "update: %s", update.Body.String())
+				assert.Equal(t, http.StatusOK, assign.Code, "assign: %s", assign.Body.String())
+				created, updated, assigned := f.written(t, name)
+				assert.True(t, created && updated && assigned, "created=%v updated=%v assigned=%v", created, updated, assigned)
+				return
+			}
+			for what, rec := range map[string]*httptest.ResponseRecorder{"create": create, "update": update, "assign": assign} {
+				assert.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", what, rec.Body.String())
+			}
+			assert.Contains(t, assign.Body.String(), "Cannot grant permissions you do not have")
+			created, updated, assigned := f.written(t, name)
+			assert.False(t, created || updated || assigned, "created=%v updated=%v assigned=%v", created, updated, assigned)
+		})
+	}
+}
+
+// A member holding Manage Roles and Manage Roles Assign, without bit 62, is
+// still refused the bit they lack on all three mutations, with nothing written.
+// Kills: the exemption granted on something other than bit 62.
+func TestRoleSubsetCheck_NonAdministratorStillRefused(t *testing.T) {
+	ts, _, member, serverID := setupOwnerAndMember(t)
+	grantPermToUser(t, ts, serverID, member.ID, 5, int64(rbac.PermManageRoles|rbac.PermManageRolesAssign))
+	target := ts.CreateTestUser(t, "subtgt"+uuid.New().String()[:6])
+	ts.AddMemberToServer(t, serverID, target.ID, "member")
+	f := subsetFixture{ts: ts, actor: member, target: target, serverID: serverID}
+	f.plainRole = ts.CreateTestRole(t, serverID, "sub-plain-"+uuid.New().String()[:8], 1, 0)
+	f.unheldRl = ts.CreateTestRole(t, serverID, "sub-unheld-"+uuid.New().String()[:8], 1, subsetUnheld)
+
+	name, create, update, assign := f.mutate(t)
+	for what, rec := range map[string]*httptest.ResponseRecorder{"create": create, "update": update, "assign": assign} {
+		require.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", what, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "Cannot grant permissions you do not have", what)
+	}
+	created, updated, assigned := f.written(t, name)
+	assert.False(t, created || updated || assigned, "created=%v updated=%v assigned=%v", created, updated, assigned)
+}
+
+// The exemption is the bit subset only: the Administrator is still refused a
+// role at or above its own position, on update and on assign.
+// Kills: the exemption applied ahead of, or instead of, the hierarchy check.
+func TestRoleSubsetCheck_AdministratorStillBoundByHierarchy(t *testing.T) {
+	f := newAdministratorSubsetFixture(t, false)
+	above := f.ts.CreateTestRole(t, f.serverID, "sub-above-"+uuid.New().String()[:8], 9, 0)
+	update := f.do("PATCH", rolePath(f.serverID, above), map[string]interface{}{"name": "sub-renamed"})
+	assign := f.do("POST", assignRolePath(f.serverID, f.target.ID), map[string]interface{}{"role_id": above})
+	for what, rec := range map[string]*httptest.ResponseRecorder{"update": update, "assign": assign} {
+		require.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", what, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "position", what)
+	}
+}

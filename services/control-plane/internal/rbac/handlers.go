@@ -938,10 +938,9 @@ func (h *Handler) authorizeCreateRoleTx(ctx context.Context, tx *sql.Tx, serverI
 		}
 		return errEscalationDenied
 	}
-	if Permission(requested)&^actorPerms != 0 {
-		return errEscalationDenied
-	}
-	return nil
+	// actorPerms is masked (ResolveServerPermissionsTx), so only an enrolled or
+	// non-enforcing Administrator passes on bit 62.
+	return subsetEscalationVerdict(actorPerms, requested)
 }
 
 // roleServerFKConstraint is roles.server_id's foreign key to servers(id).
