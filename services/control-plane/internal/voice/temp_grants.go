@@ -558,9 +558,15 @@ func (m *tempGrantManager) revalidateLinkedChatSubscriptions(ctx context.Context
 		m.log.Error("temp revoke ambiguous linked chat lookup", "error", err, "failure_class", "linked_chat_lookup", "channel_id", channelID, "server_id", serverID)
 		return
 	}
-	for _, chatID := range chatIDs {
-		if chatUUID, chatErr := uuid.Parse(chatID); chatErr == nil {
-			m.hub.RevalidateChannelSubscriptions(serverUUID, chatUUID)
+	m.revalidateSubscriptions(serverUUID, chatIDs)
+}
+
+// revalidateSubscriptions revalidates the WebSocket subscribers of each
+// channel. A channel ID that does not parse is skipped.
+func (m *tempGrantManager) revalidateSubscriptions(serverUUID uuid.UUID, channelIDs []string) {
+	for _, channelID := range channelIDs {
+		if channelUUID, err := uuid.Parse(channelID); err == nil {
+			m.hub.RevalidateChannelSubscriptions(serverUUID, channelUUID)
 		}
 	}
 }
@@ -587,11 +593,7 @@ func (m *tempGrantManager) completeTemporaryGrantRevocation(
 	revokedChannelIDs := temporaryGrantRevokedChannelIDs(channelID, rotations)
 	if m.hub != nil {
 		if serverUUID, serverErr := uuid.Parse(serverID); serverErr == nil {
-			for _, revokedChannelID := range revokedChannelIDs {
-				if channelUUID, channelErr := uuid.Parse(revokedChannelID); channelErr == nil {
-					m.hub.RevalidateChannelSubscriptions(serverUUID, channelUUID)
-				}
-			}
+			m.revalidateSubscriptions(serverUUID, revokedChannelIDs)
 		}
 	}
 
@@ -609,24 +611,32 @@ func (m *tempGrantManager) completeTemporaryGrantRevocation(
 
 	// P4: directed WS to the affected user so the client purges the channel from its
 	// sidebar/state and invalidates its cached channel key.
+	m.notifyChannelAccessRevoked(safeCtx, serverID, userID, revokedChannelIDs)
+}
+
+// notifyChannelAccessRevoked sends userID one channel_access_revoked message
+// per channel. Each failed delivery is logged.
+func (m *tempGrantManager) notifyChannelAccessRevoked(ctx context.Context, serverID, userID string, channelIDs []string) {
 	userUUID, parseErr := uuid.Parse(userID)
 	if parseErr != nil {
 		m.log.Error("temp revoke: invalid user UUID for directed broadcast", "error", parseErr, "user_id", userID)
-	} else if m.hub != nil {
-		for _, revokedChannelID := range revokedChannelIDs {
-			if !m.hub.BroadcastToUserContext(safeCtx, userUUID, websocket.OutgoingMessage{
-				Type: "channel_access_revoked",
-				Data: map[string]interface{}{
-					"channel_id": revokedChannelID,
-					"server_id":  serverID,
-					"reason":     revokeReason,
-				},
-			}) {
-				m.log.Error("temp revoke directed delivery failed", "failure_class", "channel_access_revoked_delivery")
-			}
+		return
+	}
+	if m.hub == nil {
+		return
+	}
+	for _, channelID := range channelIDs {
+		if !m.hub.BroadcastToUserContext(ctx, userUUID, websocket.OutgoingMessage{
+			Type: "channel_access_revoked",
+			Data: map[string]interface{}{
+				"channel_id": channelID,
+				"server_id":  serverID,
+				"reason":     revokeReason,
+			},
+		}) {
+			m.log.Error("temp revoke directed delivery failed", "failure_class", "channel_access_revoked_delivery")
 		}
 	}
-
 }
 
 // temporaryGrantRevokedChannelIDs returns channelID, then the channel of every
