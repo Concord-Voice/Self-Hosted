@@ -30,11 +30,11 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-A voice channel's chat now uses its voice channel's permissions, so a member who cannot see the voice channel can no longer read the chat or get its key. The media plane pins tar 7.5.21.
+A voice channel's chat now uses its voice channel's permissions, so a member who cannot see the voice channel can no longer read the chat or get its key. The media plane uses the patched tar 8.
 
 ### Security
 
-- **Media Plane:** Pin the worker-install dependency to tar 7.5.21 to avoid a tar regression.
+- **Media Plane:** Update the mediasoup worker installer to use the patched tar 8 dependency.
 - **Channels:** **BREAKING** A voice channel's chat now uses its voice channel's permissions. A member who cannot see the voice channel can no longer read the chat or get its encryption key, and a member who can see it can read the chat. Setting or deleting a permission override on the chat, or turning on category sync for it, answers 400 `linked_voice_chat`. Migration 000210 removes the chat's own overrides and sync, keeping receipts, so a View Text deny on a chat stops applying: to keep a member out, deny View Voice Channels on the voice channel. The self-host runbook lists the removed denies.
 
 ## [0.4.0] - 2026-12-01
