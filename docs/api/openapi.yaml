@@ -20514,6 +20514,12 @@ paths:
 
         | `error` | `message`; optional `code` | Error. A channel or DM send refused by the permanent message-ID quota has `data.code: message_storage_capacity`. |
 
+        A `message_storage_capacity` response includes the original `nonce`
+        and exactly one canonical ID, `channel_id` for a channel send or
+        `conversation_id` for a DM send, when the supplied nonce is 1–128 UTF-8
+        bytes. A response without a usable nonce contains the capacity code and
+        message alone.
+
         Both legacy and expiry purge `data` objects are strict. Expiry data
         requires `reason: expiry`, `purged_by: null`, and an ISO date-time
         `expires_before`; legacy fields cannot be combined with expiry fields,

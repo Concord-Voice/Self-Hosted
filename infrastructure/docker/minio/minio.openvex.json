@@ -2,8 +2,8 @@
   "@context": "https://openvex.dev/ns/v0.2.0",
   "@id": "https://concordvoice.com/vex/minio-derivative-2026-10-01",
   "author": "Concord Voice",
-  "timestamp": "2026-10-01T00:00:00Z",
-  "version": 1,
+  "timestamp": "2026-11-30T15:29:25Z",
+  "version": 2,
   "statements": [
     {
       "vulnerability": {
@@ -160,6 +160,136 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_present",
       "impact_statement": "golang.org/x/crypto/openpgp and its sub-packages are absent from /usr/bin/minio in both listed platform images: no openpgp function name is in the binary (symbol check 2026-10-01). govulncheck -mode=binary reports only a package-level match for this symbol-less advisory."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-40179"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/minio@sha256:3a9e8d1b1cbc74b299711c527187129de1afd306190dd0a1319c18b39a392db2?repository_url=ghcr.io/concord-voice/minio",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/github.com/prometheus/prometheus@v0.303.0"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/minio@sha256:01367ca7a9ae8a91dc6bde7714045e6e7e15e26dd8ab6643a002baf0879c480a?repository_url=ghcr.io/concord-voice/minio",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/github.com/prometheus/prometheus@v0.303.0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "Prometheus web UI code is absent from the linked /usr/bin/minio binary in both listed platform images (function-table verification 2026-11-30)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-42151"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/minio@sha256:3a9e8d1b1cbc74b299711c527187129de1afd306190dd0a1319c18b39a392db2?repository_url=ghcr.io/concord-voice/minio",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/github.com/prometheus/prometheus@v0.303.0"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/minio@sha256:01367ca7a9ae8a91dc6bde7714045e6e7e15e26dd8ab6643a002baf0879c480a?repository_url=ghcr.io/concord-voice/minio",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/github.com/prometheus/prometheus@v0.303.0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "Prometheus Azure AD remote-write and web configuration route code is absent from the linked /usr/bin/minio binary in both listed platform images (function-table verification 2026-11-30)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-42154"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/minio@sha256:3a9e8d1b1cbc74b299711c527187129de1afd306190dd0a1319c18b39a392db2?repository_url=ghcr.io/concord-voice/minio",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/github.com/prometheus/prometheus@v0.303.0"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/minio@sha256:01367ca7a9ae8a91dc6bde7714045e6e7e15e26dd8ab6643a002baf0879c480a?repository_url=ghcr.io/concord-voice/minio",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/github.com/prometheus/prometheus@v0.303.0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "Prometheus remote-storage and web remote-read route code is absent from the linked /usr/bin/minio binary in both listed platform images (function-table verification 2026-11-30)."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-44903"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/minio@sha256:3a9e8d1b1cbc74b299711c527187129de1afd306190dd0a1319c18b39a392db2?repository_url=ghcr.io/concord-voice/minio",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/github.com/prometheus/prometheus@v0.303.0"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/minio@sha256:01367ca7a9ae8a91dc6bde7714045e6e7e15e26dd8ab6643a002baf0879c480a?repository_url=ghcr.io/concord-voice/minio",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/github.com/prometheus/prometheus@v0.303.0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "Prometheus legacy web UI code is absent from the linked /usr/bin/minio binary in both listed platform images (function-table verification 2026-11-30)."
+    },
+    {
+      "vulnerability": {
+        "name": "GO-2026-5932"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/minio@sha256:3a9e8d1b1cbc74b299711c527187129de1afd306190dd0a1319c18b39a392db2?repository_url=ghcr.io/concord-voice/minio",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/golang.org/x/crypto@v0.58.0"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/minio@sha256:01367ca7a9ae8a91dc6bde7714045e6e7e15e26dd8ab6643a002baf0879c480a?repository_url=ghcr.io/concord-voice/minio",
+          "subcomponents": [
+            {
+              "@id": "pkg:golang/golang.org/x/crypto@v0.58.0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "Go OpenPGP code is absent from the linked /usr/bin/minio binary in both listed platform images (function-table verification 2026-11-30)."
     }
   ]
 }

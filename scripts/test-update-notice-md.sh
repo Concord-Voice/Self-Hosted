@@ -23,6 +23,7 @@ set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)/update-notice-md.py"
 TMP=$(mktemp -d)
+TMP=$(cd "$TMP" && pwd -P)
 trap 'rm -rf "$TMP"' EXIT
 
 PASSES=0
@@ -199,6 +200,20 @@ else
   FAILS=$((FAILS + 1))
   FAIL_DETAILS+=("NOTICE inventory must execute the replacement locked CLI for both npm workspaces"$'\n'"$(cat "$CLI_PATH_LOG")")
 fi
+
+# A protected run reads candidate files through the base's generator and tool.
+candidate="$TMP/candidate"
+mkdir -p "$candidate/client/admin/node_modules"
+cp "$TMP/NOTICE.md" "$candidate/NOTICE.md"
+: > "$CLI_PATH_LOG"
+expect "separate candidate uses the base license tool" 0 --check --scope npm --workspace client/admin --repo-root "$candidate"
+if [[ "$(cat "$CLI_PATH_LOG")" == "$LICENSE_CHECKER_BIN" ]]; then
+  PASSES=$((PASSES + 1))
+else
+  FAILS=$((FAILS + 1))
+  FAIL_DETAILS+=("separate candidate bypassed the locked base tool")
+fi
+expect "separate candidate checks never write NOTICE.md" 2 --apply --repo-root "$candidate"
 
 # Missing local tooling must stop with actionable setup guidance and must not
 # fall back to a registry fetch.
@@ -623,17 +638,20 @@ manifest = json.loads((root / 'package.json').read_text())
 lock = json.loads((root / 'package-lock.json').read_text())
 assert manifest.get('private') is True, 'locked tool project must remain private'
 assert manifest.get('devDependencies') == {'license-checker-rseidelsohn': '5.0.1'}, 'manifest must pin the maintained checker'
-assert manifest.get('overrides', {}).get('minimatch') == '^11.0.3', 'checker tree must force patched minimatch major'
+assert manifest.get('overrides', {}).get('minimatch') == '^11.0.8', 'checker tree must force patched minimatch major'
+assert manifest.get('overrides', {}).get('tar') == '7.5.21', 'checker tree must pin tar outside the affected range'
 assert manifest.get('overrides', {}).get('glob') == '^14.0.3', 'checker tree must force patched glob major'
 packages = lock.get('packages', {})
 entry = packages.get('node_modules/license-checker-rseidelsohn', {})
 assert entry.get('version') == '5.0.1' and entry.get('integrity'), 'lock must pin replacement version and integrity'
-assert packages.get('node_modules/minimatch', {}).get('version') == '11.0.3', 'lock must resolve patched minimatch'
-assert packages.get('node_modules/glob', {}).get('version') == '14.0.3', 'lock must resolve patched glob'
+assert packages.get('node_modules/minimatch', {}).get('version') == '11.0.8', 'lock must resolve patched minimatch'
+assert packages.get('node_modules/tar', {}).get('version') == '7.5.21', 'lock must resolve the unaffected tar version'
+assert packages.get('node_modules/glob', {}).get('version') == '14.0.6', 'lock must resolve patched glob'
 assert 'node_modules/license-checker' not in packages, 'legacy checker must leave the tool tree'
 text = workflow.read_text()
-assert re.search(r'working-directory:\s*\.github/tools/license-checker', text), 'workflow installs from tool root'
+assert 'working-directory: ${{ env.LICENSE_POLICY }}/.github/tools/license-checker' in text, 'workflow installs from policy tool root'
 assert re.search(r'npm ci --ignore-scripts --no-audit --no-fund', text), 'workflow uses frozen script-disabled install'
+assert re.search(r'(?m)^\s+run: node [^\n]*override-range-lint\.mjs\b[^\n]* --minimum-version glob=14\.0\.6(?:\s|$)', text), 'workflow must enforce the patched glob floor'
 assert '.github/tools/license-checker/node_modules/.bin/license-checker-rseidelsohn" --production --excludePrivatePackages' in text, 'workflow must use replacement binary for production license policy'
 assert '--onlyAllow "$LICENSE_ALLOWLIST" --summary' in text, 'workflow must enforce existing allowlist'
 assert '/node_modules/.bin/license-checker"' not in text, 'workflow must not call legacy binary'

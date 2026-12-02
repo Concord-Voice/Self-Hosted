@@ -1,8 +1,23 @@
 # Self-host release guidance
 
-Self-host releases are published on the [Self-Hosted releases page](https://github.com/Concord-Voice/Self-Hosted/releases). [v0.3.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.3.0) is published with its bundle, manifest and `SHA256SUMS`, and each file carries a build attestation you can check with `gh attestation verify <file> --repo Concord-Voice/Self-Hosted --signer-workflow Concord-Voice/Self-Hosted/.github/workflows/release.yml --source-ref refs/tags/v0.3.0`. It has no supported install procedure yet: fresh-host acceptance ([#74](https://github.com/Concord-Voice/Self-Hosted/issues/74)) has not passed, so installation and an install link are unavailable. The `install-selfhost.sh` inside the v0.3.0 bundle is not a supported install path.
+[v0.3.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.3.0) is the latest public bundle. The release includes a manifest and `SHA256SUMS`. GitHub build attestations identify each file's source and build workflow. Set `asset` to the path of a downloaded release file.
 
-Once a release passes fresh-host acceptance, use the operator guide retained with that release's immutable tag and archive. No release, v0.3.0 included, qualifies yet, so the "selected verified release guide" sections below do not apply to any published release. This ordinary snapshot provides availability guidance; it does not announce a release or provide an installation procedure.
+```sh
+gh attestation verify "$asset" --repo Concord-Voice/Self-Hosted \
+  --signer-workflow Concord-Voice/Self-Hosted/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.3.0
+```
+
+**Fresh-host results, November 30, 2026.**
+
+| Archive | Result |
+| --- | --- |
+| v0.4.0 draft | The installer passed preflight and wrote its configuration on Ubuntu 24.04 arm64. The generated nginx configuration failed validation. The TLS check also stopped startup before Docker created containers. [Draft test record](https://github.com/Concord-Voice/Self-Hosted/pull/468/files) |
+| Corrected source archive from `dc1ec2cb22` | Installation, startup and the operator health check passed on a fresh Ubuntu 24.04 arm64 VM. coturn served the expected TLS certificate. The guest had the expected media UDP rules. [Fix and rehearsal results](https://github.com/Concord-Voice/Self-Hosted/pull/471) |
+
+The v0.4.0 draft remains on hold. The [acceptance issue](https://github.com/Concord-Voice/Self-Hosted/issues/74) tracks protected acceptance and public ingress checks for the release archive.
+
+A supported install procedure is still pending. For a future accepted release, use the operator guide at its immutable tag. The configuration sections below describe the source contract. For the current network layout and settings, see the [architecture](../architecture.md) and [configuration reference](https://github.com/Concord-Voice/Self-Hosted/wiki/Configuration-and-Secrets).
 
 ## Requirements
 

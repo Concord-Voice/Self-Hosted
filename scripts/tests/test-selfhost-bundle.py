@@ -50,8 +50,8 @@ class SelfhostBundleTests(unittest.TestCase):
         result = self.build()
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def verify(self):
-        return self.cli('verify', '--archive', self.out / ARCHIVE,
+    def verify(self, version=VERSION):
+        return self.cli('verify', '--archive', self.out / f'concord-selfhost-{version}.tar.gz',
                         '--manifest', self.out / 'selfhost-manifest.json',
                         '--sums', self.out / 'SHA256SUMS', '--public-tree', self.tree)
 
@@ -167,12 +167,23 @@ class SelfhostBundleTests(unittest.TestCase):
         self.assert_refused(self.verify(), r'manifest|inventory|payload')
 
     def test_noncanonical_versions_and_nonfull_identities_are_refused(self):
-        for version in ('0.2.47-rc1', '01.2.47', '0.2', 'v0.2.47'):
+        for version in ('0.2.47-rc1', '01.2.47', '0.2', 'v0.2.47', '0.4.1-beta.0', '0.4.1-beta.01',
+                        '0.4.1-beta.' + '1' * 22):
             with self.subTest(version=version):
                 self.assert_refused(self.build(version=version), r'version')
         for value in ('a' * 39, 'A' * 40, 'g' * 40):
             with self.subTest(value=value):
                 self.assert_refused(self.build(source=value), r'sha|identity')
+
+    def test_beta_archive_name_and_manifest_keep_the_full_version(self):
+        version = '0.4.1-beta.1'
+        built = self.build(version=version)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        manifest = json.loads((self.out / 'selfhost-manifest.json').read_bytes())
+        self.assertEqual(manifest['tag'], f'v{version}')
+        self.assertEqual(manifest['root'], f'concord-selfhost-{version}')
+        verified = self.verify(version)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
 
     def test_bad_manifest_version_is_refused_with_consistent_hashes(self):
         self.built()

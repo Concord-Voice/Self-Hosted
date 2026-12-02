@@ -108,10 +108,10 @@ relicensed under CVSL 1.1.
 | --- | --- |
 | Upstream release | `RELEASE.2025-10-15T17-29-55Z` |
 | Upstream commit | `9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a` |
-| Derivative commit | `823f9aa2bd624e7fa0bcc2217c4174d9ed6e1c8a` |
+| Derivative commit | `083ea5733a2d4e5bf086b662d069c845f7240e09` |
 | Upstream license | AGPL-3.0-or-later |
-| Runtime package | `ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62` |
-| Corresponding-source package | `ghcr.io/concord-voice/minio-source:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62` |
+| Runtime package | `ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` |
+| Corresponding-source package | `ghcr.io/concord-voice/minio-source:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` |
 
 The corresponding-source package contains the derivative source archive and
 checksum, the dependency patch and checksum, `go.mod` and `go.sum` checksums,
@@ -194,7 +194,7 @@ current tree rather than a guarantee.
 | github.com/vmihailenco/tagparser/v2 | v2.0.0 | BSD-2-Clause |
 | github.com/x448/float16 | v0.8.4 | MIT |
 | github.com/zeebo/xxh3 | v1.1.0 | BSD-2-Clause |
-| go.mongodb.org/mongo-driver/v2 | v2.10.0 | Apache-2.0 |
+| go.mongodb.org/mongo-driver/v2 | v2.10.1 | Apache-2.0 |
 | go.uber.org/atomic | v1.12.0 | MIT |
 | go.yaml.in/yaml/v3 | v3.0.6 | MIT |
 | golang.org/x/crypto | v0.59.0 | BSD-3-Clause |
@@ -345,7 +345,7 @@ bundle (services/media-plane):
 | statuses | 2.0.2 | MIT | https://github.com/jshttp/statuses |
 | string_decoder | 1.3.0 | MIT | https://github.com/nodejs/string_decoder |
 | supports-color | 11.0.0 | MIT | https://github.com/chalk/supports-color |
-| tar | 7.5.22 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
+| tar | 7.5.21 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
 | text-hex | 1.0.0 | MIT | https://github.com/3rd-Eden/text-hex |
 | toidentifier | 1.0.1 | MIT | https://github.com/component/toidentifier |
 | triple-beam | 1.4.1 | MIT | https://github.com/winstonjs/triple-beam |
