@@ -58,7 +58,8 @@ LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.1"
 LABEL org.concord.redis-credential-modes="legacy,managed"
 
 # zlib: CVE-2026-4738 is fixed in 1.4-r0, which the pinned base predates.
-RUN apk --no-cache upgrade zlib \
+# OpenSSL: Alpine 3.24 ships the fix for CVE-2026-107494 in 3.5.10-r0.
+RUN apk --no-cache upgrade zlib libcrypto3 libssl3 \
     && apk --no-cache add ca-certificates \
     && addgroup -S -g 10006 appuser && adduser -S -u 10006 -G appuser appuser
 
