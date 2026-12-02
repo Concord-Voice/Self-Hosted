@@ -2579,7 +2579,8 @@ paths:
         together), and `overridable_permissions_by_type` gives the set each child channel
         type keeps. `capabilities.channel_scoped_management` is always `true` on this
         server version; it marks a server that supports channel-scoped management, not a
-        right of the caller.
+        right of the caller. `capabilities.effective_permissions` is always `true` as well: this
+        server version serves `GET /categories/{id}/overrides/effective`.
 
         '
       operationId: listCategoryOverrides
@@ -2624,7 +2625,7 @@ paths:
                         type: string
                         example: '1568668168'
                   capabilities:
-                    $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
+                    $ref: '#/components/schemas/OverrideListCapabilities'
         '400':
           description: Invalid category ID
           content:
@@ -3649,7 +3650,9 @@ paths:
         The response also carries `overridable_permissions`, the bits an override on this
         channel accepts, as a decimal string: `"1296104456"` for a text or bulletin channel,
         `"1568668168"` for a voice channel (any other type gets the text set).
-        `capabilities.channel_scoped_management` is always `true` on this server version.
+        `capabilities.channel_scoped_management` is always `true` on this server version, and
+        so is `capabilities.effective_permissions`: this server version serves
+        `GET /channels/{id}/overrides/effective`.
 
         '
       operationId: listChannelOverrides
@@ -3675,7 +3678,7 @@ paths:
                     description: Bits an override on this channel accepts, as a decimal string.
                     example: '1296104456'
                   capabilities:
-                    $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
+                    $ref: '#/components/schemas/OverrideListCapabilities'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -22760,6 +22763,21 @@ components:
           type: boolean
           enum:
           - true
+    OverrideListCapabilities:
+      description: >-
+        Server features advertised on the two override list GETs only. `GET
+        /channels/{id}/permissions` carries `ChannelScopedManagementCapabilities` and never
+        `effective_permissions`. Each flag describes the server, not the caller.
+      allOf:
+      - $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
+      - type: object
+        properties:
+          effective_permissions:
+            type: boolean
+            description: >-
+              The server serves `GET /channels/{id}/overrides/effective` and
+              `GET /categories/{id}/overrides/effective`. A server without them omits the flag.
+            example: true
     ChannelScopedManagementCapabilities:
       type: object
       description: >-

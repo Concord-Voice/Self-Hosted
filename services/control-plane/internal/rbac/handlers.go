@@ -2644,7 +2644,7 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"overrides":               overrides,
 		"overridable_permissions": overridablePermissionsWire(OverridablePermissionsForChannelType(channelType)),
-		"capabilities":            channelScopedManagementCapability(),
+		"capabilities":            overrideListCapabilities(),
 	})
 }
 
@@ -3761,7 +3761,7 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 		"overrides":                       overrides,
 		"overridable_permissions":         overridablePermissionsWire(ChannelOverridablePermissions),
 		"overridable_permissions_by_type": overridablePermissionsByType(),
-		"capabilities":                    channelScopedManagementCapability(),
+		"capabilities":                    overrideListCapabilities(),
 	})
 }
 

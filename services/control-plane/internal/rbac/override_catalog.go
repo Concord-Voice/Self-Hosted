@@ -65,6 +65,19 @@ func channelScopedManagementCapability() map[string]bool {
 	return map[string]bool{"channel_scoped_management": true}
 }
 
+// overrideListCapabilities is the capabilities object on the two override
+// list GETs only (D-P20): channel_scoped_management plus the flags for
+// features those GETs lead to. effective_permissions says this binary serves
+// GET /channels/{id}/overrides/effective and GET
+// /categories/{id}/overrides/effective (Security#71). GET
+// /channels/{id}/permissions keeps channelScopedManagementCapability, so it
+// never advertises a feature it does not have.
+func overrideListCapabilities() map[string]bool {
+	caps := channelScopedManagementCapability()
+	caps["effective_permissions"] = true
+	return caps
+}
+
 // errOverrideBitsInvalidForChannelType is the authoritative stage-B refusal
 // inside the write transaction: the request carries a bit outside the locked
 // channel's type set. respondChannelOverrideWriteError maps it to the same 400

@@ -673,3 +673,54 @@ func TestEffectiveOverrides_Category_ValuesInsideUnion(t *testing.T) {
 		})
 	}
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// capabilities.effective_permissions
+// ─────────────────────────────────────────────────────────────────────────────
+
+type capabilitiesBody struct {
+	Capabilities struct {
+		EffectivePermissions    *bool `json:"effective_permissions"`
+		ChannelScopedManagement *bool `json:"channel_scoped_management"`
+	} `json:"capabilities"`
+}
+
+// Both override list GETs advertise the effective endpoints; GET
+// /channels/{id}/permissions, which has no such feature, does not (D-P20).
+func TestListOverrides_EffectivePermissionsCapability(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	text := ts.CreateTestChannel(t, f.serverID, "cap-text")
+	voice := ts.CreateVoiceChannel(t, f.serverID, "cap-voice")
+	catID := createTestCategory(t, ts, f.serverID, "cap-category")
+
+	decode := func(t *testing.T, path string) capabilitiesBody {
+		t.Helper()
+		w := f.get(path, f.owner.AccessToken)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body capabilitiesBody
+		testhelpers.ParseJSON(t, w, &body)
+		return body
+	}
+
+	for name, path := range map[string]string{
+		"text channel list":  channelOverridesPath(text),
+		"voice channel list": channelOverridesPath(voice),
+		"category list":      categoryOverridesPath(catID),
+	} {
+		t.Run(name, func(t *testing.T) {
+			caps := decode(t, path).Capabilities
+			require.NotNil(t, caps.EffectivePermissions, "effective_permissions must be present")
+			assert.True(t, *caps.EffectivePermissions)
+			require.NotNil(t, caps.ChannelScopedManagement, "channel_scoped_management must stay")
+			assert.True(t, *caps.ChannelScopedManagement)
+		})
+	}
+
+	t.Run("GET /channels/{id}/permissions keeps only channel_scoped_management", func(t *testing.T) {
+		caps := decode(t, channelPermissionsPath(text)).Capabilities
+		assert.Nil(t, caps.EffectivePermissions)
+		require.NotNil(t, caps.ChannelScopedManagement)
+		assert.True(t, *caps.ChannelScopedManagement)
+	})
+}
