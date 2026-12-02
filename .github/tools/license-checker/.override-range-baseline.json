@@ -5,43 +5,43 @@
       "consumer": "node_modules/@npmcli/arborist",
       "dep": "minimatch",
       "range": "^10.0.3",
-      "resolved": "11.0.3"
+      "resolved": "11.0.8"
     },
     {
       "consumer": "node_modules/@npmcli/map-workspaces",
       "dep": "glob",
       "range": "^13.0.0",
-      "resolved": "14.0.3"
+      "resolved": "14.0.6"
     },
     {
       "consumer": "node_modules/@npmcli/map-workspaces",
       "dep": "minimatch",
       "range": "^10.0.3",
-      "resolved": "11.0.3"
+      "resolved": "11.0.8"
     },
     {
       "consumer": "node_modules/@npmcli/package-json",
       "dep": "glob",
       "range": "^13.0.0",
-      "resolved": "14.0.3"
+      "resolved": "14.0.6"
     },
     {
       "consumer": "node_modules/@tufjs/models",
       "dep": "minimatch",
       "range": "^10.1.1",
-      "resolved": "11.0.3"
+      "resolved": "11.0.8"
     },
     {
       "consumer": "node_modules/cacache",
       "dep": "glob",
       "range": "^13.0.0",
-      "resolved": "14.0.3"
+      "resolved": "14.0.6"
     },
     {
       "consumer": "node_modules/ignore-walk",
       "dep": "minimatch",
       "range": "^10.0.3",
-      "resolved": "11.0.3"
+      "resolved": "11.0.8"
     }
   ]
 }

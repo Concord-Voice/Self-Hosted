@@ -1,0 +1,53 @@
+{
+  "trivy": {
+    "version": "0.76.2",
+    "linux": {
+      "amd64": {
+        "asset": "trivy_0.76.2_Linux-64bit.tar.gz",
+        "sha256": "sha256:bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+      },
+      "arm64": {
+        "asset": "trivy_0.76.2_Linux-ARM64.tar.gz",
+        "sha256": "sha256:ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3"
+      }
+    },
+    "database": "ghcr.io/aquasecurity/trivy-db@sha256:61b0e774393c514815a60635e9966c5d2b1325cdaaa6db3b211b66dc10905c20",
+    "database_file_sha256": "sha256:0b0ccf1e6b383f1714e95a0d707fe6629acc17ede1e5fd7900cfdf65f9823395",
+    "database_updated_at": "2026-11-30T13:07:49.908137254Z"
+  },
+  "baseline": {
+    "buildkit": {
+      "amd64": {
+        "manifest": "sha256:97719ccb2ac86fb44fd36f330a6d302f63dddd5326f3ada24f9c05ccac0d9098",
+        "config": "sha256:e0eaf1662033859b0b7c643e456061567d3c4eec7c7ced0e2952c5301b0d2814"
+      },
+      "arm64": {
+        "manifest": "sha256:92f93f25966c544549b88144406ce8cd9dcdf5df128250711031a4acd9149a8e",
+        "config": "sha256:a04cef08d52e5738b74811a4847972a948b6eb9e1dd91f4675e0d5995179f9fe"
+      }
+    },
+    "rootless": {
+      "amd64": {
+        "manifest": "sha256:b2eef63fa76615a59fdab47309743d3018219574b8fcece77d38296704154f44",
+        "config": "sha256:e164dcf5aa147a29659dea4e2e6b909db541c2dfe0b512dac38a2ffaf063fc18"
+      },
+      "arm64": {
+        "manifest": "sha256:27534e8edbbb3308b25e76baaf82f973b9384d12768d468471e8df9b8f9fda8f",
+        "config": "sha256:de0feb0ed833b758d8e9a3a42a8cc32f7eed089a121cbf358a2535259db77126"
+      }
+    }
+  },
+  "tracked_advisories": [
+    "CVE-2026-111497",
+    "CVE-2026-92392",
+    "CVE-2026-78669",
+    "CVE-2026-46600",
+    "CVE-2026-17106",
+    "CVE-2026-111943",
+    "CVE-2026-78667",
+    "CVE-2026-52791",
+    "CVE-2026-77478",
+    "CVE-2026-53493",
+    "CVE-2026-95838"
+  ]
+}

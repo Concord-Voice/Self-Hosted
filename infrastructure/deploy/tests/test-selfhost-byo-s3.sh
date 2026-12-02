@@ -81,15 +81,15 @@ except ImportError:
 # Redis healthcheck and managed runtime, TURN relay bind and public-address mapping,
 # NATS port closure, the dedicated feedback screenshot R2 destination,
 # control-plane GID 10002 secret-file group_add, Redis noeviction for
-# persistent deny state, and the coturn credential-source entrypoint with
-# softened TURN_SECRET guards, the BuildKit v0.34.1-rootless image pin, and
+# persistent deny state, the coturn 4.19.2 image and credential-source
+# entrypoint with softened TURN_SECRET guards, the BuildKit v0.34.1-rootless pin, and
 # the dormant iOS App Attest env mapping (ADR-0010 D17), and the production
 # media-plane restatement of CONTROL_PLANE_URL/JWT_SECRET/PORT for the colours,
 # and the control-plane 8080 loopback-only publication (#275).
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('e3b5c5f1', '50374c40', 'fd09a3bd', '4320258b', 'ae2a9733', '33587cf5', 'b05966c4', '871f5800')),
+    "docker-compose.yml": "".join(('72e8f461', '9322655d', 'bfb1bc37', '805cccab', '71ee702e', '601f4e78', '137ae3e7', 'c1a6baa3')),
     "docker-compose.production.yml": "".join(('d2752890', '91362580', '437ada7a', '65d6f9bc', '3d841829', '8ff5a7c4', 'be2ab616', 'ca06a7ef')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)

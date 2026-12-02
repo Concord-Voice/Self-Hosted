@@ -455,6 +455,11 @@ PY
       <"$stage/minio.tar" \
       || { _restore_incomplete 'MinIO restore failed after the database was restored'; return 1; }
   fi
+  # Guarded up seeds the services network only for an empty project. An old
+  # stopped media container can also outlive its retirement in the restored DB.
+  # Remove the project containers and networks while keeping the named volumes.
+  compose down \
+    || { _restore_incomplete 'cannot remove restore containers before guarded startup. Backing services may remain'; return 1; }
   echo 'Starting the stack...'
   main up || return 1
   main health || return 1

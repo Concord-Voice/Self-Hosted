@@ -29,7 +29,7 @@ TESTS = DEPLOY / "tests"
 DOMAIN = "example.com"
 # Documentation-only advertised address; TLS acceptance binds and connects via loopback.
 FIXTURE_PUBLIC_IP = "203.0.113.7"
-CANONICAL_IMAGE = "coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e"
+CANONICAL_IMAGE = "coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01"
 CONTAINER_NAME = "concordvoice-coturn"
 IMAGE = os.environ.get("SELFHOST_CERT_TEST_COTURN_IMAGE", CANONICAL_IMAGE)
 TOOL_IMAGE = os.environ.get("SELFHOST_CERT_TEST_IMAGE", "ubuntu:24.04")
@@ -231,7 +231,7 @@ if [[ $# -eq 4 && "$1" == inspect && "$2" == --format &&
       "$3" == "$EXPECTED_INSPECT_TEMPLATE" && "$4" == "$OWNED_CONSUMER_ID" ]]; then
   [[ "${OWNED_PROJECT_NAME:-}" =~ ^concord-2504-selected-[0-9]+$ &&
      "${OWNED_CONTAINER_NAME:-}" == "$CONTAINER_NAME" ]] || fail
-  printf '{"Name":"/%s","Image":"coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e","Project":"%s","Service":"coturn","Status":"running","Running":true,"Paused":false,"Restarting":false}\n' \
+  printf '{"Name":"/%s","Image":"coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01","Project":"%s","Service":"coturn","Status":"running","Running":true,"Paused":false,"Restarting":false}\n' \
     "$CONTAINER_NAME" "$OWNED_PROJECT_NAME"
   exit 0
 fi
@@ -275,7 +275,7 @@ PROVISION = r'''#!/usr/bin/env bash
 set -euo pipefail
 export PATH=/fixture/stubs:/usr/sbin:/usr/bin:/sbin:/bin
 export LE_LIVE_ROOT=/tmp/2504-test-source/live
-export HOOK_DIR=/tmp/2504-test-hooks
+export HOOK_DIR=/tmp/2504-test-source/hooks
 export COPY_CERTS_HOOK=/fixture/copy-certs.sh
 export COTURN_CERT_ROOT=/opt/concord/certs
 install -d -o root -g root -m 0700 /tmp/2504-test-source

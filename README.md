@@ -11,7 +11,7 @@
 
 [![AI Code Assurance](https://sonarcloud.io/api/project_badges/ai_code_assurance?project=Concord-Voice_Self-Hosted)](https://sonarcloud.io/summary/new_code?id=Concord-Voice_Self-Hosted)
 [![Dependabot](https://img.shields.io/badge/Dependabot-enabled-success?logo=dependabot)](./.github/dependabot.yml)
-[![license](https://img.shields.io/badge/license-CVSL%201.0-blue)](./LICENSE)
+[![license](https://img.shields.io/badge/license-CVSL%201.1-blue)](./LICENSE)
 [![security](https://img.shields.io/badge/security-policy-green)](./.github/SECURITY.md)
 [![E2EE](https://img.shields.io/badge/E2EE-AES--256--GCM%20%2F%20RSA--OAEP%204096-success)](./docs/architecture.md)
 [![self-hosted](https://img.shields.io/badge/self--hosted-supported-blue)](./infrastructure/deploy)
@@ -20,7 +20,7 @@
 
 Run the Concord Voice server on your own hardware.
 
-**Website:** [www.concordvoice.com](https://www.concordvoice.com) | **Wiki:** [Self-Hosted wiki](https://github.com/Concord-Voice/Self-Hosted/wiki) | **Security:** security@concordvoice.com 
+**Website:** [concordvoice.com](https://concordvoice.com) | **Wiki:** [Self-Hosted wiki](https://github.com/Concord-Voice/Self-Hosted/wiki) | **Security:** security@concordvoice.com 
 
 [![sponsor](https://img.shields.io/badge/sponsor-Concord--Voice-pink?logo=github-sponsors)](https://github.com/sponsors/Concord-Voice)
 
@@ -56,15 +56,11 @@ It also holds the shared client packages:
 
 Neither package is published yet.
 
-### Run it
+### Self-host release status
 
-[v0.3.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.3.0)
-is published with its bundle, manifest and `SHA256SUMS`, but there is no
-supported install procedure yet: fresh-host acceptance
-([#74](https://github.com/Concord-Voice/Self-Hosted/issues/74)) has not
-passed. See `docs/runbooks/selfhost-quickstart.md` for the current status. A
-guided installer and a server-management area in the Admin Console are being
-built under [#182](https://github.com/Concord-Voice/Self-Hosted/issues/182).
+[v0.3.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.3.0) is the latest public bundle. A corrected source archive passed installation and startup on a fresh Ubuntu host. The earlier v0.4.0 draft remains on hold. See the [release guidance](docs/runbooks/selfhost-quickstart.md) for the evidence and installation status.
+
+For the service layout, network ports and data flows, read the [Self-Hosted architecture](docs/architecture.md).
 
 ### Develop
 
@@ -95,7 +91,7 @@ We welcome help. Read the [contributing guide](./.github/CONTRIBUTING.md) and th
 
 ## License
 
-This repository uses the Concord Voice Source License 1.0 (CVSL 1.0). Anyone can read the source. Personal and non-profit use is free. Any other use, including any use by a for-profit company or a government body, needs a commercial license, apart from a 30-day internal evaluation that is not in production. Each version converts to AGPL-3.0-or-later on 2030-02-15 at the latest.
+This repository uses the Concord Voice Source License 1.1 (CVSL 1.1). Anyone can read the source. Personal and non-profit use is free. Any other use, including any use by a for-profit company or a government body, needs a commercial license, apart from a 30-day internal evaluation that is not in production. Anyone, including a business or government body, may run the unmodified Concord Voice apps to connect to Concord Voice or to a properly licensed server without one. Each version converts to AGPL-3.0-or-later on 2030-02-15 at the latest.
 
 See [LICENSE](./LICENSE) for the full terms.
 
@@ -103,7 +99,7 @@ See [LICENSE](./LICENSE) for the full terms.
 
 ## Contact
 
-- **Website:** [www.concordvoice.com](https://www.concordvoice.com)
+- **Website:** [concordvoice.com](https://concordvoice.com)
 - **Security:** security@concordvoice.com
 - **Privacy:** privacy@concordvoice.com
 - **General:** contact-us@concordvoice.com

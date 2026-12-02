@@ -14,22 +14,16 @@
       "resolved": "11.0.8"
     },
     {
-      "consumer": "node_modules/engine.io",
-      "dep": "ws",
-      "range": "~8.21.0",
-      "resolved": "8.22.2"
-    },
-    {
       "consumer": "node_modules/eslint",
       "dep": "minimatch",
       "range": "^10.2.6",
       "resolved": "11.0.8"
     },
     {
-      "consumer": "node_modules/socket.io-adapter",
-      "dep": "ws",
-      "range": "~8.21.0",
-      "resolved": "8.22.2"
+      "consumer": "node_modules/mediasoup",
+      "dep": "tar",
+      "range": "^7.5.22",
+      "resolved": "7.5.21"
     }
   ]
 }
