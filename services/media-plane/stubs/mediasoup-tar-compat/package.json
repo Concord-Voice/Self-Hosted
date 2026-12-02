@@ -1,0 +1,11 @@
+{
+  "name": "@concordvoice/mediasoup-tar-compat",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./index.mjs",
+  "description": "Private stream adapter for the mediasoup worker installer and tar 8.",
+  "dependencies": {
+    "tar-v8": "npm:tar@8.0.5"
+  }
+}
