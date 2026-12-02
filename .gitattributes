@@ -2,3 +2,5 @@
 .codex/agents/*.toml text eol=lf
 services/control-plane/cmd/credential-authority-vectors/gen.go text eol=lf
 docs/design/credential-authority-v2-vectors.json text eol=lf
+# Unified diffs prefix context with a space, including tab-indented Go lines.
+infrastructure/docker/buildkit/patches/*.patch text eol=lf whitespace=-space-before-tab

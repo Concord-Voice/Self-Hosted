@@ -44,10 +44,10 @@ readonly PATCH_SHA256='97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c
 readonly GO_MOD_SHA256='17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05' # pragma: allowlist secret -- public source checksum
 readonly GO_SUM_SHA256='52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e' # pragma: allowlist secret -- public source checksum
 readonly SOURCE_SHA256='2df57c630abb47d008aa43800023138edfacc65e672b33810897ee772ecfad6c' # pragma: allowlist secret -- public source archive checksum
-readonly RUNTIME_REF='ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62@sha256:a1d35733ca68335cc4782e7a81eafa577d841c70ebf9e51fc07f54978fcfc494' # pragma: allowlist secret -- public OCI digest
+readonly RUNTIME_REF='ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d@sha256:c5be4e047d92b57dd6d67d6339c08a91c7dcc7358e632b74019c51294ee9cc0f' # pragma: allowlist secret -- public OCI digest
 readonly BUILDER_DIGEST='ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52' # pragma: allowlist secret -- public OCI digest
 readonly RUNTIME_BASE_DIGEST='990002083442f6a93cd3249da32ecb7c3f6be778a1bec3a73a9c17fbc40edc15' # pragma: allowlist secret -- public OCI digest
-readonly BUILDKIT_DIGEST='c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe' # pragma: allowlist secret -- public OCI digest
+readonly BUILDKIT_DIGEST='cb7314c09eb36f3d0ad18e8a264e49f2c0b6a9d9d8b9fc2cbca8f452ee3df664' # pragma: allowlist secret -- public OCI digest
 readonly BUILDX_VERSION='v0.35.0'
 readonly BUILDX_LINUX_AMD64_SHA256='d41ece72044243b4f58b343441ae37446d9c29a7d6b5e11c61847bbcf8f7dfda' # pragma: allowlist secret -- public release-asset digest
 readonly CHECKOUT_ACTION='actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # pragma: allowlist secret -- public action commit
@@ -1665,7 +1665,7 @@ EOF
     "verified Buildx is installed before builder setup"
   assert_before "$TRIM_WORKFLOW" "uses: $BUILDX_ACTION" "uses: $LOGIN_ACTION" \
     "Buildx setup finishes before registry credentials are available"
-  assert_contains "$ACTIVE_WORKFLOW" "^          driver-opts:[[:space:]]+image=moby/buildkit:v0\\.34\\.2@sha256:${BUILDKIT_DIGEST}$" \
+  assert_contains "$ACTIVE_WORKFLOW" "^          driver-opts:[[:space:]]+image=ghcr\\.io/concord-voice/buildkit:v0\\.35\\.1-concord\\.1@sha256:${BUILDKIT_DIGEST}$" \
     "BuildKit driver image is digest-pinned"
   assert_contains "$ACTIVE_WORKFLOW" '^          buildkitd-flags:[[:space:]]+--debug$' \
     "custom BuildKit flags reset the action defaults"
@@ -2156,15 +2156,31 @@ CVE-2026-44903|pkg:golang/github.com/prometheus/prometheus@v0.303.0
 CVE-2026-81870|pkg:golang/go.opentelemetry.io/otel/sdk@v1.44.0
 GO-2026-5932|pkg:golang/golang.org/x/crypto@v0.55.0'
 
+MINIO_VEX_CANDIDATE_AMD64='pkg:oci/minio@sha256:3a9e8d1b1cbc74b299711c527187129de1afd306190dd0a1319c18b39a392db2?repository_url=ghcr.io/concord-voice/minio' # pragma: allowlist secret -- public OCI digest
+MINIO_VEX_CANDIDATE_ARM64='pkg:oci/minio@sha256:01367ca7a9ae8a91dc6bde7714045e6e7e15e26dd8ab6643a002baf0879c480a?repository_url=ghcr.io/concord-voice/minio' # pragma: allowlist secret -- public OCI digest
+MINIO_VEX_CANDIDATE_PRODUCTS="$MINIO_VEX_CANDIDATE_AMD64
+$MINIO_VEX_CANDIDATE_ARM64"
+MINIO_VEX_CANDIDATE_PAIRS='CVE-2026-40179|pkg:golang/github.com/prometheus/prometheus@v0.303.0
+CVE-2026-42151|pkg:golang/github.com/prometheus/prometheus@v0.303.0
+CVE-2026-42154|pkg:golang/github.com/prometheus/prometheus@v0.303.0
+CVE-2026-44903|pkg:golang/github.com/prometheus/prometheus@v0.303.0
+GO-2026-5932|pkg:golang/golang.org/x/crypto@v0.58.0'
+
 # The contract is an allowlist: every field Trivy's go-vex matcher counts is either
 # pinned or refused, because an unlisted field can widen suppression silently.
 check_minio_vex() {
-  jq -e --arg products "$MINIO_VEX_PRODUCTS" --arg pairs "$MINIO_VEX_PAIRS" '
+  jq -e \
+    --arg products "$MINIO_VEX_PRODUCTS" --arg pairs "$MINIO_VEX_PAIRS" \
+    --arg candidate_products "$MINIO_VEX_CANDIDATE_PRODUCTS" \
+    --arg candidate_pairs "$MINIO_VEX_CANDIDATE_PAIRS" '
+    def tuples($products; $pairs):
+      [$pairs | split("\n")[] | split("|") as [$vulnerability, $component]
+       | $products | split("\n")[] | "\($vulnerability)|\(.)|\($component)"];
     .["@context"] == "https://openvex.dev/ns/v0.2.0"
     and (.["@id"] | type == "string" and length > 0)
     and (.author | type == "string" and length > 0)
     and (.timestamp | type == "string" and length > 0)
-    and (.statements | length) == 6
+    and (.statements | length) == 11
     and all(.statements[];
       (keys - ["vulnerability", "products", "status", "justification", "impact_statement"] | length) == 0
       and (.vulnerability | type == "object" and (keys == ["name"]))
@@ -2183,15 +2199,19 @@ check_minio_vex() {
         and (keys - ["@id", "subcomponents"] | length) == 0
         and (.["@id"] | type == "string"
              and test("^pkg:oci/minio@sha256:[0-9a-f]{64}\\?repository_url=ghcr\\.io/concord-voice/minio$"))
-        and (.subcomponents | type == "array" and length > 0)
+        and (.subcomponents | type == "array" and length == 1)
         and all(.subcomponents[];
           type == "object"
           and keys == ["@id"]
           and (.["@id"] | type == "string" and test("^pkg:golang/[^@?#]+@v[0-9][^@?#]*$"))))
-      and ([.products[]["@id"]] | sort) == ($products | split("\n") | sort))
-    and ([.statements[] | .vulnerability.name as $v
-          | (.products // [])[] | (.subcomponents // [])[]
-          | "\($v)|\(.["@id"])"] | unique) == ($pairs | split("\n") | sort)
+      and (([.products[]["@id"]] | sort) as $statement_products
+           | $statement_products == ($products | split("\n") | sort)
+             or ($statement_products == ($candidate_products | split("\n") | sort)
+                 and .justification == "vulnerable_code_not_present")))
+    and ([.statements[] | .vulnerability.name as $vulnerability
+          | .products[] | .["@id"] as $product | .subcomponents[]
+          | "\($vulnerability)|\($product)|\(.["@id"])"] | sort)
+        == (tuples($products; $pairs) + tuples($candidate_products; $candidate_pairs) | sort)
   ' "$1" >/dev/null 2>&1
 }
 
@@ -2206,8 +2226,10 @@ else
 
   VEX_FIXTURE_DIR="$TMP/vex-fixtures"
   mkdir -p "$VEX_FIXTURE_DIR"
-  jq -n --arg products "$MINIO_VEX_PRODUCTS" '
-    def stmt($cve; $subs): {
+  jq -n --arg products "$MINIO_VEX_PRODUCTS" \
+    --arg candidate_products "$MINIO_VEX_CANDIDATE_PRODUCTS" \
+    --arg candidate_pairs "$MINIO_VEX_CANDIDATE_PAIRS" '
+    def stmt($cve; $subs; $products): {
       vulnerability: {name: $cve},
       products: ($products | split("\n") | map({"@id": ., subcomponents: ($subs | map({"@id": .}))})),
       status: "not_affected",
@@ -2220,14 +2242,15 @@ else
       author: "fixture",
       timestamp: "2026-10-01T00:00:00Z",
       version: 1,
-      statements: [
-        stmt("CVE-2026-40179"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]),
-        stmt("CVE-2026-42151"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]),
-        stmt("CVE-2026-42154"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]),
-        stmt("CVE-2026-44903"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]),
-        stmt("CVE-2026-81870"; ["pkg:golang/go.opentelemetry.io/otel/sdk@v1.44.0"]),
-        stmt("GO-2026-5932"; ["pkg:golang/golang.org/x/crypto@v0.55.0"])
-      ]
+      statements: ([
+        stmt("CVE-2026-40179"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]; $products),
+        stmt("CVE-2026-42151"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]; $products),
+        stmt("CVE-2026-42154"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]; $products),
+        stmt("CVE-2026-44903"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]; $products),
+        stmt("CVE-2026-81870"; ["pkg:golang/go.opentelemetry.io/otel/sdk@v1.44.0"]; $products),
+        stmt("GO-2026-5932"; ["pkg:golang/golang.org/x/crypto@v0.55.0"]; $products)
+      ] + ($candidate_pairs | split("\n") | map(
+        split("|") as [$cve, $component] | stmt($cve; [$component]; $candidate_products))))
     }' >"$VEX_FIXTURE_DIR/valid.json"
   check_minio_vex "$VEX_FIXTURE_DIR/valid.json"
   assert_equals "$?" 0 "VEX contract accepts a constructed valid document"
@@ -2259,14 +2282,18 @@ else
   vex_mutant vuln-string '.statements[0].vulnerability = "CVE-2026-42151"'
   vex_mutant empty-impact '.statements[0].impact_statement = ""'
   vex_mutant impact-number '.statements[0].impact_statement = 5'
-  vex_mutant seventh-statement '.statements += [.statements[0]]'
+  vex_mutant duplicate-statement '.statements += [.statements[0]]'
   # Subcomponent shape and identity.
   vex_mutant versionless-sub '.statements[0].products[0].subcomponents[0]["@id"] = "pkg:golang/github.com/prometheus/prometheus"'
   vex_mutant non-golang-sub '.statements[0].products[0].subcomponents[0]["@id"] = "pkg:npm/lodash@4.17.21"'
   vex_mutant qualified-sub '.statements[0].products[0].subcomponents[0]["@id"] += "?arch=amd64"'
-  # Length stays 6 and every shape rule still holds: ONLY the pairs rule can reject these.
+  # These edits keep the statement count fixed. The tuple check rejects reassociation.
   vex_mutant swapped-cve '.statements[5].vulnerability.name = "CVE-2099-0001"'
   vex_mutant extra-subcomponent '.statements[5].products |= map(.subcomponents += [{"@id": "pkg:golang/golang.org/x/crypto@v0.56.0"}])'
+  vex_mutant old-module-on-candidate '(.statements[-1].products[].subcomponents[0]["@id"]) = "pkg:golang/golang.org/x/crypto@v0.55.0"'
+  vex_mutant old-statement-on-candidate '.statements[5].products = [.statements[-1].products[] | .subcomponents[0]["@id"] = "pkg:golang/golang.org/x/crypto@v0.55.0"]'
+  vex_mutant old-otel-on-candidate '.statements[4].products = [.statements[-1].products[] | .subcomponents[0]["@id"] = "pkg:golang/go.opentelemetry.io/otel/sdk@v1.44.0"]'
+  vex_mutant candidate-component-not-present '.statements[-1].justification = "component_not_present"'
   # Mutants that widen what Trivy's go-vex matcher suppresses. The matcher counts
   # vulnerability @id/name/aliases, product and subcomponent identifiers/hashes,
   # and treats a product with no (or empty) subcomponents as matching on the

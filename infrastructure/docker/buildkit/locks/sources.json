@@ -1,0 +1,46 @@
+{
+  "release": "v0.35.1+concord.1",
+  "source_date_epoch": 1795108140,
+  "sources": {
+    "buildkit": {
+      "repository": "https://github.com/moby/buildkit",
+      "tag": "v0.35.1",
+      "tag_object": "git:a8968b7a0ed010b1db5a65e09f1b1990c205cbe3",
+      "commit": "git:412cc86ad3c4252b82e929f9b1b1ad167376ded8",
+      "build_tree": "git:9ef4346f9cd2b2b52821ff9589ba43fa51ab93e9",
+      "patch": "go-archive-v0.3.3.patch",
+      "patch_sha256": "sha256:50025864f33b0add5383de9b7e4833efb5025ef81d2430e6a096662652025ec3"
+    },
+    "runc": {
+      "repository": "https://github.com/opencontainers/runc",
+      "tag": "v1.5.2",
+      "tag_object": "git:b622a5992f0ba88fda05f2fd037d151b4fc5cc88",
+      "commit": "git:29dd3dc2b13b4123162e5fe132504bb4b15569f1",
+      "build_tree": "git:94eeb90118a5714e22d7a325298ae931063a4767",
+      "patch": "runc-v1.5.2-xnet-v0.62.0.patch",
+      "patch_sha256": "sha256:d00964dfe1f4c9f6727a0446ffc6d9f3894688335bdf0f47df16d6049da8d17b"
+    },
+    "rootlesskit": {
+      "repository": "https://github.com/rootless-containers/rootlesskit",
+      "tag": "v3.2.0",
+      "tag_object": "git:3391d2648838511a0248309199432af2e3aedb94",
+      "commit": "git:f0cc012b20fd6039fc0b73e83051a521a4690a2e",
+      "build_tree": "git:a08fd64f2053773cf108605c9138d248bdec1d6a",
+      "patch": "rootlesskit-v3.2.0-xnet-v0.62.0.patch",
+      "patch_sha256": "sha256:cfd9a1d646626e213420b29c99a8d926918f2abf5beacc019cf6d3cec4a43e0c"
+    },
+    "cni": {
+      "repository": "https://github.com/containernetworking/plugins",
+      "tag": "v1.9.1",
+      "tag_object": "git:adc3e6b5b581638afbd194cf2e9319ecbb0151a1",
+      "commit": "git:adc3e6b5b581638afbd194cf2e9319ecbb0151a1",
+      "build_tree": "git:91451a8931a305da27de4df81662ec08af58249e"
+    }
+  },
+  "images": {
+    "frontend": "docker.io/docker/dockerfile:1.7.1@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e",
+    "buildkit_toolchain": "docker.io/library/golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52",
+    "helper_toolchain": "docker.io/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280",
+    "runtime": "docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+  }
+}

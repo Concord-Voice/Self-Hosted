@@ -56,15 +56,11 @@ It also holds the shared client packages:
 
 Neither package is published yet.
 
-### Run it
+### Self-host release status
 
-[v0.3.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.3.0)
-is published with its bundle, manifest and `SHA256SUMS`, but there is no
-supported install procedure yet: fresh-host acceptance
-([#74](https://github.com/Concord-Voice/Self-Hosted/issues/74)) has not
-passed. See `docs/runbooks/selfhost-quickstart.md` for the current status. A
-guided installer and a server-management area in the Admin Console are being
-built under [#182](https://github.com/Concord-Voice/Self-Hosted/issues/182).
+[v0.3.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.3.0) is the latest public bundle. A corrected source archive passed installation and startup on a fresh Ubuntu host. The earlier v0.4.0 draft remains on hold. See the [release guidance](docs/runbooks/selfhost-quickstart.md) for the evidence and installation status.
+
+For the service layout, network ports and data flows, read the [Self-Hosted architecture](docs/architecture.md).
 
 ### Develop
 

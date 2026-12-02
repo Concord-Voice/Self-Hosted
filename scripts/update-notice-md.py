@@ -131,7 +131,6 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-NOTICE = REPO_ROOT / "NOTICE.md"
 
 # Heading -> workspace directory. Order matters only for reporting.
 # Self-Hosted: the desktop client and its Electron bundle are attributed in the
@@ -244,7 +243,7 @@ def run(cmd: list[str], cwd: Path) -> str:
 # ---------------------------------------------------------------- collectors
 
 
-def npm_rows(workspace: str) -> list[str]:
+def npm_rows(workspace: str, repo_root: Path) -> list[str]:
     """Rows for one npm bundle, in license-checker's own CSV order.
 
     That order is by the full `name@version` key, which is why
@@ -256,7 +255,7 @@ def npm_rows(workspace: str) -> list[str]:
     `name@version` key, so bare names never match and the exclusion silently
     does nothing.
     """
-    ws = REPO_ROOT / workspace
+    ws = repo_root / workspace
     if not (ws / "node_modules").exists():
         raise RuntimeError(
             f"{workspace}/node_modules is missing — run `npm ci` there first "
@@ -305,7 +304,7 @@ def npm_rows(workspace: str) -> list[str]:
     return rows
 
 
-def go_rows(recorded: dict[str, str]) -> list[str]:
+def go_rows(recorded: dict[str, str], repo_root: Path) -> list[str]:
     """Rows for the Go table, carrying each module's recorded licence forward.
 
     `go list` reports no licence, so a module already in NOTICE.md keeps its
@@ -316,7 +315,7 @@ def go_rows(recorded: dict[str, str]) -> list[str]:
     out = run(
         ["go", "list", "-deps", "-e", "-f",
          "{{if .Module}}{{.Module.Path}} {{.Module.Version}}{{end}}", *GO_PACKAGES],
-        cwd=REPO_ROOT / GO_DIR,
+        cwd=repo_root / GO_DIR,
     )
     seen, rows, unknown = set(), [], []
     for line in out.splitlines():
@@ -605,18 +604,18 @@ def sub_once(text: str, pattern: str, value: int, label: str) -> str:
 
 
 def regenerate(text: str, scope: str, today: str | None,
-               workspace: str | None = None) -> str:
+               workspace: str | None = None, *, repo_root: Path = REPO_ROOT) -> str:
     known_workspaces = {target for _, target in NPM_FAMILIES}
     if workspace is not None and (scope != "npm" or workspace not in known_workspaces):
         raise RuntimeError("--workspace requires --check --scope npm and a known npm workspace")
     original_total = sum(count_rows(text, h) for h in ALL_HEADINGS)
 
     if scope in ("go", "all"):
-        text = replace_table(text, GO_HEADING, go_rows(recorded_go_licences(text)))
+        text = replace_table(text, GO_HEADING, go_rows(recorded_go_licences(text), repo_root))
     if scope in ("npm", "all"):
         for heading, target in NPM_FAMILIES:
             if workspace is None or workspace == target:
-                text = replace_table(text, heading, npm_rows(target))
+                text = replace_table(text, heading, npm_rows(target, repo_root))
 
     # Every per-family bullet is rewritten regardless of scope. count_rows reads
     # the file and needs no toolchain, so a scoped run can still keep the other
@@ -684,20 +683,26 @@ def _main() -> int:
                     help="which ecosystems to regenerate (default: all)")
     ap.add_argument("--workspace", choices=tuple(target for _, target in NPM_FAMILIES),
                     help="limit --check --scope npm to one workspace")
+    ap.add_argument("--repo-root", type=Path,
+                    help="check inputs from a separate checkout using this script's license tool")
     args = ap.parse_args()
 
     if args.apply and args.scope != "all":
         ap.error("--apply regenerates the whole file; it does not take --scope")
     if args.workspace is not None and (not args.check or args.apply or args.scope != "npm"):
         ap.error("--workspace requires --check --scope npm")
+    if args.repo_root is not None and not args.check:
+        ap.error("--repo-root requires --check")
 
-    current = NOTICE.read_text(encoding="utf-8")
+    repo_root = args.repo_root.resolve() if args.repo_root is not None else REPO_ROOT
+    notice = repo_root / "NOTICE.md"
+    current = notice.read_text(encoding="utf-8")
     # The Generated: date is only stamped on a real write. A --check run must not
     # report "drift" merely because today is not the day the file was generated.
     today = datetime.date.today().isoformat() if args.apply else None
 
     try:
-        updated = regenerate(current, args.scope, today, args.workspace)
+        updated = regenerate(current, args.scope, today, args.workspace, repo_root=repo_root)
     except Escalate as exc:
         print(f"NOTICE.md needs a human decision:\n\n{exc}\n", file=sys.stderr)
         return 2
@@ -725,7 +730,7 @@ def _main() -> int:
         fromfile="NOTICE.md (committed)", tofile="NOTICE.md (regenerated)"))
 
     if args.apply:
-        NOTICE.write_text(updated, encoding="utf-8")
+        notice.write_text(updated, encoding="utf-8")
         print(f"NOTICE.md regenerated.\n\n{diff}")
         return 0
 

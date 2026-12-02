@@ -6,12 +6,36 @@ shopt -u nocasematch
 
 fail() { printf 'acceptance guest refused: %s\n' "$1" >&2; exit 1; }
 
+select_guest_accelerator() {
+    local device group device_gid
+    guest_accelerator=${SELFHOST_ACCEPTANCE_ACCELERATOR-tcg}
+    kvm_gid=''
+    case $guest_accelerator in
+        tcg) return 0 ;;
+        kvm) ;;
+        *) fail 'invalid guest accelerator' ;;
+    esac
+
+    # KVM is Linux misc character device 10:232. GNU stat reports a symlink as a link.
+    device=$(LC_ALL=C stat -c '%F:%t:%T:%g' -- /dev/kvm) || fail 'KVM device unavailable'
+    [[ $device =~ ^character\ special\ file:a:e8:([1-9][0-9]*)$ ]] || fail 'invalid KVM device'
+    device_gid=${BASH_REMATCH[1]}
+    group=$(getent group kvm) || fail 'KVM device group unavailable'
+    [[ $group != *$'\n'* && $group =~ ^kvm:[^:]*:([1-9][0-9]*):[^:]*$ &&
+        ${BASH_REMATCH[1]} == "$device_gid" ]] || fail 'invalid KVM device group'
+    kvm_gid=$device_gid
+}
+
 [[ $# == 5 ]] || fail 'expected assets, receipt, harness, cloud image, and evidence paths'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail 'Linux x86_64 runner required'
 for tool in qemu-system-x86_64 qemu-img cloud-localds ssh ssh-keygen scp jq python3 timeout \
     nft setfacl sudo useradd userdel pgrep pkill; do
     command -v "$tool" >/dev/null || fail 'runner tooling unavailable'
 done
+select_guest_accelerator
+if [[ $guest_accelerator == kvm && ! -x /usr/bin/setpriv ]]; then
+    fail 'KVM credential tooling unavailable'
+fi
 
 assets=$(realpath -e -- "$1") || fail 'invalid assets directory'
 receipt=$(realpath -e -- "$2") || fail 'invalid receipt'
@@ -27,7 +51,7 @@ profile=$(jq -er '
     | [.version, .acceptance_sha, .acceptance_run_id, .acceptance_run_attempt] | @tsv
 ' "$receipt" 2>/dev/null) || fail 'invalid acceptance receipt'
 IFS=$'\t' read -r version acceptance_sha acceptance_run_id acceptance_run_attempt <<< "$profile"
-[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && ${#version} -le 32 &&
+[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ && ${#version} -le 32 &&
     $acceptance_sha =~ ^[0-9a-f]{40}$ && $acceptance_run_id =~ ^[1-9][0-9]*$ &&
     $acceptance_run_attempt =~ ^[1-9][0-9]*$ ]] || fail 'invalid acceptance identity'
 [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_EVENT_NAME:-} == workflow_dispatch &&
@@ -62,8 +86,10 @@ scratch=$(mktemp -d /tmp/concord-acceptance-guest.XXXXXXXX)
 machine="$scratch/machine"
 mkdir -m 0700 -- "$machine"
 guest_pid=''
+guest_launch_requested=0
 guest_user=''
 guest_uid=''
+guest_gid=''
 firewall_table=''
 guest_account_busy() {
     local status=0
@@ -72,10 +98,27 @@ guest_account_busy() {
         >/dev/null 2>&1 || status=$?
     [[ $status != 42 ]]
 }
+stop_guest_starter() {
+    local attempt
+    [[ $guest_pid =~ ^[1-9][0-9]*$ ]] || return 1
+    : > "$scratch/stop-guest" || return 1
+    for ((attempt = 0; attempt < 20; attempt++)); do
+        if [[ -f $scratch/starter-reaped && ! -L $scratch/starter-reaped && ! -e /proc/$guest_pid ]]; then
+            # Bash has collected the supervisor by this point. Consume its job status.
+            wait "$guest_pid" 2>/dev/null || true
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 cleanup() {
-    local status=$?
+    local status=$? attempt
     trap - EXIT
-    if [[ -n $guest_pid ]]; then
+    trap '' HUP INT TERM
+    if (( guest_launch_requested )); then
+        stop_guest_starter || fail 'guest starter teardown unverified; isolation retained until runner disposal'
         sudo -n pkill -TERM -u "$guest_uid" 2>/dev/null || true
         for ((attempt = 0; attempt < 5; attempt++)); do
             guest_account_busy || break
@@ -91,7 +134,6 @@ cleanup() {
         if guest_account_busy; then
             fail 'guest teardown unverified; isolation retained until runner disposal'
         fi
-        wait "$guest_pid" 2>/dev/null || true
     fi
     if [[ -n $firewall_table ]]; then
         sudo -n nft delete table inet "$firewall_table" || fail 'temporary firewall cleanup failed'
@@ -103,6 +145,7 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -116,7 +159,7 @@ ssh-keygen -q -t ed25519 -N '' -f "$scratch/guest-host-key"
         {
           users: [{name:"qa", shell:"/bin/bash", lock_passwd:true,
                    sudo:"ALL=(ALL) NOPASSWD:ALL", ssh_authorized_keys:[($client|rtrimstr("\n"))]}],
-          disable_root:true, ssh_pwauth:false, ssh_deletekeys:true, ssh_genkeytypes:[],
+          disable_root:true, ssh_pwauth:false, ssh_deletekeys:true,
           ssh_keys:{ed25519_private:$host, ed25519_public:$public}, ssh_quiet_keygen:true
         }'
 } > "$scratch/user-data"
@@ -164,6 +207,11 @@ sudo -n useradd --system --no-create-home --no-user-group --gid nogroup \
 guest_user=$guest_user_name
 guest_uid=$(id -u "$guest_user") || fail 'temporary guest identity unavailable'
 [[ $guest_uid =~ ^[1-9][0-9]*$ && $guest_uid != "$EUID" ]] || fail 'invalid temporary guest identity'
+if [[ $guest_accelerator == kvm ]]; then
+    guest_gid=$(id -g "$guest_user") || fail 'temporary guest primary group unavailable'
+    [[ $guest_gid =~ ^[1-9][0-9]*$ && $guest_gid != "$kvm_gid" && $(id -gn "$guest_user") == nogroup ]] \
+        || fail 'invalid temporary guest primary group'
+fi
 
 # slirp opens its outward sockets as the QEMU UID. Use an atomic, UID-scoped
 # OUTPUT chain after conntrack and destination NAT. Deny runner-local routes,
@@ -208,17 +256,114 @@ if ! sudo -n setfacl -m "u:$guest_uid:--x" "$scratch" "$machine" \
     || ! sudo -n setfacl -m "u:$guest_uid:rw-" "$machine/root.qcow2"; then
     fail 'private machine ACL setup failed'
 fi
-# No host directories, environment, agent socket, or external listener are connected.
-# shellcheck disable=SC2024 # Open the log as the runner, then pass the file descriptor to QEMU.
-sudo -n -u "$guest_user" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 qemu-system-x86_64 \
-    -accel tcg,thread=multi -cpu max -smp 4 -m 6144 -display none -monitor none \
-    -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
-    -serial stdio -no-reboot \
-    -drive "if=virtio,format=qcow2,file=$machine/root.qcow2" \
-    -drive "if=virtio,format=raw,readonly=on,file=$machine/seed.img" \
-    -nic "user,model=virtio-net-pci,mac=52:54:00:00:74:01,ipv6=off,hostfwd=tcp:127.0.0.1:$port-:22" \
-    < /dev/null > "$scratch/qemu.log" 2>&1 &
-guest_pid=$!
+# The exact beta exhausted 6 GiB during creation of the Docker UDP publications.
+readonly guest_memory_mib=12288
+readonly runner_reserve_mib=2048
+if ! awk -v guest_mib="$guest_memory_mib" -v reserve_mib="$runner_reserve_mib" '
+    BEGIN { minimum_kib = (guest_mib + reserve_mib) * 1024 }
+    /^MemAvailable:/ { sufficient = $2 ~ /^[0-9]+$/ && $3 == "kB" && $2 >= minimum_kib }
+    END { exit !sufficient }
+' /proc/meminfo; then
+    fail 'insufficient runner memory for the acceptance guest'
+fi
+supervise_guest() {
+    sudo -n -- python3 -I - "$scratch" "$guest_accelerator" "$@" <<'SUPERVISOR'
+from pathlib import Path
+import os
+import signal
+import subprocess
+import sys
+import time
+
+scratch = Path(sys.argv[1])
+accelerator = sys.argv[2]
+stopping = False
+
+
+def request_stop(_signum, _frame):
+    global stopping
+    stopping = True
+
+
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, request_stop)
+# Keep an exited direct child waitable until this supervisor reaps it.
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+os.umask(0o077)
+stop = scratch / "stop-guest"
+if not stopping and not stop.exists():
+    # This privileged supervisor owns the starter and holds its pidfd until wait()
+    # has collected it. The launcher's scratch directory is not writable by the guest.
+    starter = subprocess.Popen(sys.argv[3:], stdin=subprocess.DEVNULL)
+    pidfd = None
+    try:
+        pidfd = os.pidfd_open(starter.pid)
+        with (scratch / "starter-supervised").open("xb"):
+            pass
+    except (AttributeError, OSError):
+        stopping = True
+    try:
+        while (status := starter.poll()) is None:
+            if stopping or stop.exists():
+                if pidfd is None:
+                    # Only this thread can reap its direct child. An exited child
+                    # stays waitable, preventing PID reuse until Popen records it.
+                    starter.terminate()
+                else:
+                    try:
+                        signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                status = starter.wait(timeout=10)
+                break
+            time.sleep(0.2)
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+    # An abnormally killed sudo may have left a privileged monitor behind.
+    # Retain the runner isolation unless sudo completed its normal child wait.
+    if accelerator == "tcg" and status < 0:
+        raise SystemExit(1)
+
+# Written only after the starter is definitively reaped or was never created.
+with (scratch / "starter-reaped").open("xb"):
+    pass
+SUPERVISOR
+}
+
+start_guest() {
+    local launcher=(sudo -n -u "$guest_user" --)
+    local accelerator=(-accel "tcg,thread=multi" -cpu max)
+    if [[ $guest_accelerator == kvm ]]; then
+        launcher=(/usr/bin/setpriv --reuid "$guest_uid" --regid "$guest_gid" --groups "$kvm_gid"
+            --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs --)
+        accelerator=(-accel kvm -cpu host)
+    fi
+    printf 'Acceptance guest accelerator: %s\n' "$guest_accelerator"
+    guest_launch_requested=1
+    # No host directories, environment, agent socket, or external listener are connected.
+    supervise_guest "${launcher[@]}" env -i PATH=/usr/bin:/bin LANG=C.UTF-8 qemu-system-x86_64 \
+        "${accelerator[@]}" -smp 4 -m "$guest_memory_mib" -display none -monitor none \
+        -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
+        -serial stdio -no-reboot \
+        -drive "if=virtio,format=qcow2,file=$machine/root.qcow2" \
+        -drive "if=virtio,format=raw,readonly=on,file=$machine/seed.img" \
+        -nic "user,model=virtio-net-pci,mac=52:54:00:00:74:01,ipv6=off,hostfwd=tcp:127.0.0.1:$port-:22" \
+        > "$scratch/qemu.log" 2>&1 &
+    guest_pid=$!
+}
+
+# Defer a signal until the background child's handle has been recorded.
+launch_status=0
+trap 'launch_status=129' HUP
+trap 'launch_status=130' INT
+trap 'launch_status=143' TERM
+start_guest
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+(( launch_status == 0 )) || exit "$launch_status"
 
 options=(-F /dev/null -i "$scratch/client-key" -o IdentitiesOnly=yes -o IdentityAgent=none
     -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$scratch/known_hosts"
@@ -231,8 +376,9 @@ transfer=(scp -q "${options[@]}" -P "$port")
 ready=0
 boot_started=$SECONDS
 while (( SECONDS - boot_started < 180 )); do
-    sudo -n kill -0 "$guest_pid" 2>/dev/null || fail 'QEMU guest failed to start'
-    if timeout 8s "${remote[@]}" true < /dev/null > "$scratch/ssh.log" 2>&1; then
+    [[ -e /proc/$guest_pid && ! -e $scratch/starter-reaped ]] || fail 'QEMU guest failed to start'
+    if [[ -f $scratch/starter-supervised && ! -L $scratch/starter-supervised ]] &&
+        timeout 8s "${remote[@]}" true < /dev/null > "$scratch/ssh.log" 2>&1; then
         ready=1
         break
     fi
@@ -293,6 +439,44 @@ umask 077
 export DEBIAN_FRONTEND=noninteractive
 . /etc/os-release
 [[ $ID == ubuntu && $VERSION_ID == 24.04 && $(dpkg --print-architecture) == amd64 ]]
+# Keep automatic local port assignments out of the media and TURN relay ranges.
+python3 -I - <<'PORT_RESERVATIONS'
+from pathlib import Path
+import re
+
+
+def parse_ports(value: str) -> set[int]:
+    value = value.rstrip("\n")
+    if not value:
+        return set()
+    ports = set()
+    for item in value.split(","):
+        match = re.fullmatch(r"([0-9]{1,5})(?:-([0-9]{1,5}))?", item)
+        if match is None:
+            raise SystemExit("invalid guest port reservations")
+        first, last = int(match[1]), int(match[2] or match[1])
+        if not 1 <= first <= last <= 65535:
+            raise SystemExit("invalid guest port reservation range")
+        ports.update(range(first, last + 1))
+    return ports
+
+
+setting = Path("/proc/sys/net/ipv4/ip_local_reserved_ports")
+current = parse_ports(setting.read_text(encoding="ascii"))
+expected = current | set(range(40000, 42000)) | set(range(49152, 49253))
+if expected != current:
+    ranges = []
+    for port in sorted(expected):
+        if ranges and port == ranges[-1][1] + 1:
+            ranges[-1][1] = port
+        else:
+            ranges.append([port, port])
+    value = ",".join(str(first) if first == last else f"{first}-{last}" for first, last in ranges)
+    setting.write_text(value + "\n", encoding="ascii")
+if parse_ports(setting.read_text(encoding="ascii")) != expected:
+    raise SystemExit("guest port reservation readback failed")
+PORT_RESERVATIONS
+
 apt-get -o DPkg::Lock::Timeout=90 update -q
 apt-get -o DPkg::Lock::Timeout=90 install -y -q --no-install-recommends --no-remove \
     ca-certificates curl gnupg jq logrotate nginx
@@ -332,6 +516,9 @@ if ! timeout 152m "${remote[@]}" \
     "bash -se -- $bundle $acceptance_sha $acceptance_run_id $acceptance_run_attempt $mode" \
     > "$scratch/acceptance.log" 2>&1 <<'GUEST'; then
 set -euo pipefail
+# An Ubuntu user-private group can give the login shell umask 0002. The
+# packaged fallback deploy lock must not be group- or other-writable.
+umask go-w
 cd "/home/qa/release-run/$1"
 sha=$2 run_id=$3 attempt=$4
 shift 4
