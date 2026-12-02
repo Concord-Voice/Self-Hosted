@@ -268,14 +268,15 @@ Use [self-host archive update and recovery](selfhost-archive-update.md) to
 rehearse and record the exact prior and target pair for the update gate.
 
 1. Merge the `VERSION` change and its `CHANGELOG.md` section to `main`.
-   Register the dedicated SSH release public key as a GitHub signing key.
-   The expected fingerprint is `SHA256:ZMp7cYM+9CcXtmmlOs632ndbysy+nRhW9fn+Ebl3+mg`.
-2. Sign the tag on that `main` commit. For the first official v0.4.0, follow
-   the unpublished-tag replacement in the [v0.4.0 decision](#v040-publication-decision).
-   Verify the tag against the independently approved operator copy of the
-   release signing key before pushing.
-   Confirm the pushed tag's signature on GitHub. The operator's trust entry
-   stays outside the shipped updater while tags exist for unpublished drafts.
+2. Dispatch **Sign Self-Hosted Tag** from protected Release-Ops `main` for the
+   exact Self-Hosted `main` commit. The protected workflow signs as the
+   organization release identity. Verify the
+   signed annotated object using the protected Release-Ops public key pin.
+   For the first official v0.4.0, follow the tag replacement in the
+   [v0.4.0 decision](#v040-publication-decision). The Publisher App writes
+   the authorized ref. Confirm the remote tag object and commit, and verify
+   the signature again after readback. Release-Ops verifies that object
+   before publishing the archive. The pinned verifier lives in Release-Ops.
 3. The Release Trigger App reports the successful build to Release-Ops
    **Verify**. For a new tag with no release record, Verify checks each file's
    attestation at the tag and SHA and opens a draft release. For the first
