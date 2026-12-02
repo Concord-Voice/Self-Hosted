@@ -316,6 +316,17 @@ func (r *Resolver) ResolveChannelPermissionsTx(
 func (r *Resolver) ConferrableChannelPermissionsTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID string, channelIDs []string,
 ) (map[string]Permission, error) {
+	return r.conferrableChannelPermissions(ctx, tx, serverID, userID, channelIDs)
+}
+
+// conferrableChannelPermissions is ConferrableChannelPermissionsTx on any q.
+// The transaction passes its tx; AssignRole's pooled, refuse-only pre-check
+// passes the pool, so both read one definition of held and cannot drift. On
+// the pool each statement takes its own snapshot, which is why that caller only
+// ever refuses on the result.
+func (r *Resolver) conferrableChannelPermissions(
+	ctx context.Context, q rowsQuerier, serverID, userID string, channelIDs []string,
+) (map[string]Permission, error) {
 	serverID, userID, _, err := canonicalPermissionIDs(serverID, userID, "")
 	if err != nil {
 		return nil, err
@@ -332,11 +343,11 @@ func (r *Resolver) ConferrableChannelPermissionsTx(
 	if len(canonicalChannelIDs) == 0 {
 		return permsByChannel, nil
 	}
-	basePerms, isOwner, mask, err := r.resolveServerPermissions(ctx, tx, serverID, userID)
+	basePerms, isOwner, mask, err := r.resolveServerPermissions(ctx, q, serverID, userID)
 	if err != nil {
 		return nil, err
 	}
-	if err := requireChannelsInServer(ctx, tx, serverID, canonicalChannelIDs); err != nil {
+	if err := requireChannelsInServer(ctx, q, serverID, canonicalChannelIDs); err != nil {
 		return nil, err
 	}
 	for _, channelID := range canonicalChannelIDs {
@@ -344,7 +355,7 @@ func (r *Resolver) ConferrableChannelPermissionsTx(
 	}
 	// The bypass reads the RAW base, as in ResolveChannelPermissionsTx.
 	if !isOwner && !basePerms.Has(PermAdministrator) {
-		if err := r.applyBatchedChannelOverrides(ctx, tx, canonicalChannelIDs, serverID, userID, basePerms, permsByChannel); err != nil {
+		if err := r.applyBatchedChannelOverrides(ctx, q, canonicalChannelIDs, serverID, userID, basePerms, permsByChannel); err != nil {
 			return nil, err
 		}
 		// The base carries no bit 62 here, so any bit 62 came from an override.
@@ -468,10 +479,10 @@ func (r *Resolver) ResolveEffectivePermissionsForChannelsFresh(ctx context.Conte
 }
 
 func (r *Resolver) applyBatchedChannelOverrides(
-	ctx context.Context, tx *sql.Tx, channelIDs []string, serverID, userID string,
+	ctx context.Context, q rowsQuerier, channelIDs []string, serverID, userID string,
 	basePerms Permission, permsByChannel map[string]Permission,
 ) error {
-	rows, err := tx.QueryContext(ctx, batchChannelOverrideQuery, pq.Array(channelIDs), serverID, userID)
+	rows, err := q.QueryContext(ctx, batchChannelOverrideQuery, pq.Array(channelIDs), serverID, userID)
 	if err != nil {
 		return fmt.Errorf("failed to resolve channel overrides: %w", err)
 	}

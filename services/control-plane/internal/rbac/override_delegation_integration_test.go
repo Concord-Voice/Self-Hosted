@@ -987,3 +987,68 @@ func TestAssignRole_LegacyChannelBit62DoesNotCoverAllow_Refused(t *testing.T) {
 	g.requireAssignRefused(t, g.assign(t, g.actor.AccessToken, gOther.ID, g.lowRole), gOther.ID, g.lowRole,
 		"enforcing server, unenrolled actor, legacy bit 62 held, the role allows a non-dangerous unheld bit")
 }
+
+// The channel half is refused on the pool, before the transaction opens
+// (#2721 F2): an assigner who passes the server-level pre-check but lacks one
+// of the role's channel allows never takes the server's advisory lock. The
+// control is an assignment whose channel allow the actor holds, which reaches
+// the transaction.
+// Kills: preCheckRoleChannelConferrals removed from AssignRole (the 403 still
+// comes, from the in-transaction check, but only after the advisory lock).
+func TestAssignRole_ChannelConferralRefusal_TakesNoAdvisoryLock(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+
+	c, cOther := newDGAssignFixture(t, ts)
+	ts.CreateChannelOverride(t, c.channelID, "role", c.lowRole, dgHeld, 0)
+	hook.Arm([]string{"pg_advisory_xact_lock"}, nil, nil)
+	w := c.assign(t, c.actor.AccessToken, cOther.ID, c.lowRole)
+	seen, _ := hook.Report()
+	c.requireAssigned(t, w, cOther.ID, c.lowRole, "control: the actor holds the role's channel allow")
+	require.Equal(t, 1, seen, "control: an admitted assignment takes the advisory lock")
+
+	f, other := newDGAssignFixture(t, ts)
+	ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, dgUnheld, 0)
+	hook.Arm([]string{"pg_advisory_xact_lock"}, nil, nil)
+	w = f.assign(t, f.actor.AccessToken, other.ID, f.lowRole)
+	seen, _ = hook.Report()
+	f.requireAssignRefused(t, w, other.ID, f.lowRole, "the actor lacks the role's channel allow")
+	assert.Zero(t, seen, "a refused channel conferral takes no advisory lock")
+}
+
+// The same refusal on a server past the presence capture bound
+// (presenceCaptureMaxChannels, 64 occupied voice channels) and on a quiet one:
+// both 403 with the identical body and nothing written. The owner's admitted
+// assignment shows the bound is really crossed on the busy server (500,
+// capture_channel_limit), so the equal refusals are not two requests that
+// simply never reached PrepareCapture.
+// Kills: preCheckRoleChannelConferrals removed (the busy server's refusal
+// becomes PrepareCapture's 500, disclosing voice occupancy, #2721 F3).
+func TestAssignRole_ChannelConferralRefusal_StatusDoesNotDiscloseVoiceOccupancy(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	quiet, quietOther := newDGAssignFixture(t, ts)
+	busy, busyOther := newDGAssignFixture(t, ts)
+	(&denialFixture{ts: ts, serverID: quiet.serverID}).seedOccupiedVoiceChannels(t, 1)
+	(&denialFixture{ts: ts, serverID: busy.serverID}).seedOccupiedVoiceChannels(t, presenceCaptureFanOutBound+1)
+	for _, f := range []dgFixture{quiet, busy} {
+		ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, dgUnheld, 0)
+	}
+
+	logs := ts.CaptureLogs(t)
+	ownerAssign := func(f dgFixture, target testhelpers.TestUser) *httptest.ResponseRecorder {
+		plain := ts.CreateTestRole(t, f.serverID, "plain-"+uuid.NewString()[:8], 1, 0)
+		return f.assign(t, f.owner.AccessToken, target.ID, plain)
+	}
+	quietOwner := ownerAssign(quiet, quietOther)
+	require.Equal(t, http.StatusOK, quietOwner.Code, "control: quiet server: %s", quietOwner.Body.String())
+	busyOwner := ownerAssign(busy, busyOther)
+	require.Equal(t, http.StatusInternalServerError, busyOwner.Code,
+		"control: the busy server must cross the capture bound: %s", busyOwner.Body.String())
+	require.Contains(t, logs.String(), "capture_channel_limit", "control: the capture bound refused it")
+
+	quietRec := quiet.assign(t, quiet.actor.AccessToken, quietOther.ID, quiet.lowRole)
+	busyRec := busy.assign(t, busy.actor.AccessToken, busyOther.ID, busy.lowRole)
+	quiet.requireAssignRefused(t, quietRec, quietOther.ID, quiet.lowRole, "below the capture bound")
+	busy.requireAssignRefused(t, busyRec, busyOther.ID, busy.lowRole, "above the capture bound")
+	assert.Equal(t, quietRec.Body.String(), busyRec.Body.String(), "byte-identical refusals")
+}

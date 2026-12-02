@@ -1976,10 +1976,11 @@ type roleChannelConferral struct {
 	bits      Permission
 }
 
-// readRoleChannelConferralsTx reads, on tx, the channels where roleID's
-// override rows confer a bit, in channel-id order.
-func readRoleChannelConferralsTx(ctx context.Context, tx *sql.Tx, serverID, roleID string) ([]roleChannelConferral, error) {
-	rows, err := tx.QueryContext(ctx, roleChannelOverrideAllowsQuery, roleID, serverID)
+// readRoleChannelConferrals reads, on q, the channels where roleID's override
+// rows confer a bit, in channel-id order. q is the transaction for the
+// authoritative check and the pool for its refuse-only pre-check.
+func readRoleChannelConferrals(ctx context.Context, q rowsQuerier, serverID, roleID string) ([]roleChannelConferral, error) {
+	rows, err := q.QueryContext(ctx, roleChannelOverrideAllowsQuery, roleID, serverID)
 	if err != nil {
 		return nil, fmt.Errorf("read role channel overrides: %w", err)
 	}
@@ -2001,6 +2002,28 @@ func readRoleChannelConferralsTx(ctx context.Context, tx *sql.Tx, serverID, role
 	return out, nil
 }
 
+// roleChannelConferralChannelIDs is the channels of conferrals, in order.
+func roleChannelConferralChannelIDs(conferrals []roleChannelConferral) []string {
+	channelIDs := make([]string, 0, len(conferrals))
+	for _, conferral := range conferrals {
+		channelIDs = append(channelIDs, conferral.channelID)
+	}
+	return channelIDs
+}
+
+// roleChannelConferralsHeld is the comparison the authoritative check and its
+// pooled pre-check share: errEscalationDenied unless held covers every
+// conferral, bitwise, on its channel.
+func roleChannelConferralsHeld(conferrals []roleChannelConferral, held map[string]Permission) error {
+	for _, conferral := range conferrals {
+		// A channel missing from held reads as 0 and refuses.
+		if conferral.bits&^held[conferral.channelID] != 0 {
+			return errEscalationDenied
+		}
+	}
+	return nil
+}
+
 // requireRoleChannelConferralsHeldTx is AssignRole's channel half of the
 // escalation subset check (#2723, #477). authorizeRoleMutationTx compares only
 // roles.permissions, so a role with permissions = 0 passes it while its channel
@@ -2013,25 +2036,43 @@ func readRoleChannelConferralsTx(ctx context.Context, tx *sql.Tx, serverID, role
 // lock, which every channel override writer also takes, so the rows checked
 // here are the rows the INSERT commits against.
 func (h *Handler) requireRoleChannelConferralsHeldTx(ctx context.Context, tx *sql.Tx, serverID, actorID, roleID string) error {
-	conferrals, err := readRoleChannelConferralsTx(ctx, tx, serverID, roleID)
+	conferrals, err := readRoleChannelConferrals(ctx, tx, serverID, roleID)
 	if err != nil || len(conferrals) == 0 {
 		return err
 	}
-	channelIDs := make([]string, 0, len(conferrals))
-	for _, conferral := range conferrals {
-		channelIDs = append(channelIDs, conferral.channelID)
-	}
-	held, err := h.resolver.ConferrableChannelPermissionsTx(ctx, tx, serverID, actorID, channelIDs)
+	held, err := h.resolver.ConferrableChannelPermissionsTx(ctx, tx, serverID, actorID, roleChannelConferralChannelIDs(conferrals))
 	if err != nil {
 		return err
 	}
-	for _, conferral := range conferrals {
-		// A channel missing from held reads as 0 and refuses.
-		if conferral.bits&^held[conferral.channelID] != 0 {
-			return errEscalationDenied
-		}
+	return roleChannelConferralsHeld(conferrals, held)
+}
+
+// preCheckRoleChannelConferrals is requireRoleChannelConferralsHeldTx on the
+// pool, before the transaction opens: the same rows, the same held (the
+// pooled twin of ConferrableChannelPermissionsTx, owner and MFA mask
+// included) and the same comparison. It exists for the reason
+// preCheckRoleMutation does (#2721 F3): without it an assigner who passes that
+// pre-check but lacks one of the role's channel allows reaches PrepareCapture,
+// which fails closed above presenceCaptureMaxChannels, so the same refusal was
+// a 403 below the bound and a 500 above it, disclosing voice occupancy, and
+// below the bound it still took the server-wide advisory lock first.
+//
+// It only refuses. It takes no lock, and any read error returns nil and falls
+// through to the transaction, whose check re-decides on the locked state: like
+// preCheckRoleMutation it can save work, never grant it.
+func (h *Handler) preCheckRoleChannelConferrals(ctx context.Context, serverID, actorID, roleID string) error {
+	conferrals, err := readRoleChannelConferrals(ctx, h.db, serverID, roleID)
+	if err != nil || len(conferrals) == 0 {
+		//nolint:nilerr // deliberate: a pool read fault falls through to the
+		// authoritative check, as in preCheckRoleMutation.
+		return nil
 	}
-	return nil
+	held, err := h.resolver.conferrableChannelPermissions(ctx, h.db, serverID, actorID, roleChannelConferralChannelIDs(conferrals))
+	if err != nil {
+		//nolint:nilerr // deliberate: same fail-open rule as the read above.
+		return nil
+	}
+	return roleChannelConferralsHeld(conferrals, held)
 }
 
 // AssignRole assigns a role to a member
@@ -2081,6 +2122,12 @@ func (h *Handler) AssignRole(c *gin.Context) {
 	// certain 403 never pays PrepareCapture and never takes the advisory lock
 	// (#2721 red-team F1/F2/F3).
 	if preErr := h.preCheckRoleMutation(c.Request.Context(), serverID, actorID, req.RoleID, confersTargetRole, 0); preErr != nil {
+		h.mapGuardError(c, preErr,
+			"Cannot assign a role with equal or higher position than your own", errMsgFailedAssignRole)
+		return
+	}
+	// The channel half gets the same pooled refusal (#477).
+	if preErr := h.preCheckRoleChannelConferrals(c.Request.Context(), serverID, actorID, req.RoleID); preErr != nil {
 		h.mapGuardError(c, preErr,
 			"Cannot assign a role with equal or higher position than your own", errMsgFailedAssignRole)
 		return
