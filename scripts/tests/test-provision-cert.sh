@@ -452,6 +452,9 @@ print(json.dumps(records, sort_keys=True))
       local path
       for path in "$@"; do [[ $path == "$LE_LIVE_ROOT" || $path == "$LE_LIVE_ROOT/"* ]] || return 97; done
     }
+    # This unit covers upload authority. The replacement fixture holds the
+    # actual directory lock when exercising both provisioner modes.
+    acquire_renewal_hook_lock() { [[ $# -eq 1 && $1 == create && -d "$HOOK_DIR" ]]; }
     require_copy_hook() { printf '%s\n' required-hook-check >>"$UNIT_BOUNDARY_EVENTS"; }
     install_required_renewal_hook() { printf '%s\n' required-hook-install >>"$UNIT_BOUNDARY_EVENTS"; }
     certbot() {

@@ -33,6 +33,22 @@ _STARTUP_PHASES = frozenset({
     "startup_mp_liveness", "startup_mp_protocol", "startup_enforcement",
     "startup_postcheck", "startup_dependencies", "startup_remainder",
 })
+_MEDIA_BUILD_MARKER = "voice-enforcement-rollout: building the new media-plane image"
+_MEDIA_BUILD_STEPS = {
+    "RUN npm ci": "startup_mp_progress_npm_ci",
+    "RUN npm run build": "startup_mp_progress_typescript",
+    "RUN npm prune --omit=dev": "startup_mp_progress_prune",
+}
+_MEDIA_BUILD_EXPORT = "startup_mp_progress_export"
+_MEDIA_BUILD_EXPORT_DONE = "startup_mp_progress_export_done"
+_MEDIA_BUILD_PROGRESS_ASSERTIONS = frozenset(_MEDIA_BUILD_STEPS.values()) | {
+    _MEDIA_BUILD_EXPORT, _MEDIA_BUILD_EXPORT_DONE,
+}
+_MEDIA_BUILD_LINE = re.compile(r"(?:media-plane )?#([1-9][0-9]{0,5}) ([^\r\n]+)")
+_MEDIA_BUILDER_HEADER = re.compile(
+    r"\[(?:media-plane )?builder ([1-9][0-9]?)/([1-9][0-9]?)\] "
+    r"(RUN npm ci|RUN npm run build|RUN npm prune --omit=dev(?: +&& +[^\r\n]{1,512})?)"
+)
 
 
 def _controller_phase_context(output: str) -> str:
@@ -40,7 +56,7 @@ def _controller_phase_context(output: str) -> str:
     markers = {
         "voice-enforcement-rollout: building the new control-plane image": "startup_cp_build",
         "voice-enforcement-rollout: starting the control-plane in compatibility mode": "startup_cp_ready",
-        "voice-enforcement-rollout: building the new media-plane image": "startup_mp_build",
+        _MEDIA_BUILD_MARKER: "startup_mp_build",
         "voice-enforcement-rollout: starting the new media-plane": "startup_mp_ready",
         "voice-enforcement-rollout: waiting for media-plane liveness": "startup_mp_liveness",
         "voice-enforcement-rollout: waiting for media-plane protocol 3 readiness": "startup_mp_protocol",
@@ -65,6 +81,48 @@ def _controller_phase_context(output: str) -> str:
                     if names and all(name in services for name in names):
                         context = assertion
     return context
+
+
+def _media_build_progress(output: str) -> str | None:
+    """Project the last complete, recognized BuildKit line from the media build."""
+    marker = re.search(rf"^{re.escape(_MEDIA_BUILD_MARKER)}\n", output, re.MULTILINE)
+    if marker is None or len(output) - marker.end() > 65536:
+        return None
+    tail = output[marker.end():]
+    if len(tail.encode("utf-8", errors="replace")) > 65536:
+        return None
+    complete = tail.rpartition("\n")[0]
+    lines = complete.split("\n")
+    if (_MEDIA_BUILD_MARKER in lines
+            or _controller_phase_context(f"{_MEDIA_BUILD_MARKER}\n{complete}") != "startup_mp_build"):
+        return None
+
+    progress = None
+    export_step = None
+    for line in lines:
+        match = _MEDIA_BUILD_LINE.fullmatch(line)
+        if match is None:
+            continue
+        step, message = match.groups()
+        if message == "exporting to image":
+            if export_step is not None and export_step != step:
+                return None
+            export_step = step
+            progress = _MEDIA_BUILD_EXPORT
+        elif step == export_step and re.fullmatch(r"DONE [0-9]+(?:\.[0-9]+)?s", message):
+            progress = _MEDIA_BUILD_EXPORT_DONE
+        else:
+            header = _MEDIA_BUILDER_HEADER.fullmatch(message)
+            if header and int(header[1]) <= int(header[2]):
+                instruction = header[3].partition("&&")[0].rstrip()
+                progress = _MEDIA_BUILD_STEPS[instruction]
+    return progress
+
+
+def _validated_media_build_progress(phase: str | None, progress: Any) -> str | None:
+    if phase == "startup_mp_build" and isinstance(progress, str) and progress in _MEDIA_BUILD_PROGRESS_ASSERTIONS:
+        return progress
+    return None
 
 
 def _created_media_daemon_context(error: Any) -> str:
@@ -174,12 +232,14 @@ class AcceptanceError(Exception):
     """A fixed, non-sensitive acceptance failure identifier."""
 
     def __init__(self, code: str, returncode: int | None = None,
-                 service: str | None = None, startup_phase: str | None = None):
+                 service: str | None = None, startup_phase: str | None = None,
+                 media_build_progress: str | None = None):
         self.code = code
         self.returncode = returncode
         self.service = service
         self.startup_phase = (startup_phase if isinstance(startup_phase, str)
                               and startup_phase in _STARTUP_PHASES else None)
+        self.media_build_progress = _validated_media_build_progress(self.startup_phase, media_build_progress)
         super().__init__(code)
 
 
@@ -189,6 +249,7 @@ class CommandResult:
     stdout: str
     stderr: str
     startup_phase: str | None = None
+    media_build_progress: str | None = None
 
 
 def _installer_failure_context(result: CommandResult) -> str:
@@ -299,7 +360,8 @@ class SubprocessExecutor:
                            if isinstance(exc.stdout, bytes) else exc.stdout or "")
             phase = _controller_phase_context(full_stdout)
             return CommandResult(124, private_text(exc.stdout), private_text(exc.stderr),
-                                 phase if phase in _STARTUP_PHASES else None)
+                                 phase if phase in _STARTUP_PHASES else None,
+                                 _media_build_progress(full_stdout) if phase == "startup_mp_build" else None)
         except (OSError, ValueError) as exc:
             raise AcceptanceError("COMMAND_FAILED", 127) from exc
         if docker_server_query:
@@ -331,6 +393,7 @@ _ATTESTED_DEPENDENCY_DIAGNOSTICS = {
     "startup_dependencies_absent", "startup_dependencies_partial",
     "startup_dependencies_multiple_not_ready", "startup_dependencies_diag_unavailable",
 } | {f"startup_dependencies_{service}_not_ready" for service in _STARTUP_DEPENDENCIES}
+_ATTESTED_OBSERVE_DIAGNOSTICS = _ATTESTED_DEPENDENCY_DIAGNOSTICS | _MEDIA_BUILD_PROGRESS_ASSERTIONS
 _NO_PORTS = frozenset({"postgres", "redis", "nats", "minio", "ops-agent"})
 _HEALTHY = frozenset({"postgres", "redis", "nats", "coturn", "control-plane", "media-plane"})
 _LIVE_STATE_ASSERTIONS = {
@@ -645,7 +708,7 @@ _ASSERTIONS = set(_LIVE_STATE_ASSERTIONS.values()) | {"host_floors", "host_capac
                "startup_mp_diag_limit", "startup_mp_diag_invalid",
                "startup_mp_diag_identity", "startup_mp_diag_unavailable",
                "startup_enforcement", "startup_remainder",
-               "startup_postcheck", "startup_timeout"} | _ATTESTED_RENDER_DIAGNOSTICS | _ATTESTED_DEPENDENCY_DIAGNOSTICS
+               "startup_postcheck", "startup_timeout"} | _ATTESTED_RENDER_DIAGNOSTICS | _ATTESTED_OBSERVE_DIAGNOSTICS
 _STATUSES = {"PASS", "FAIL", "BLOCKED", "UNVERIFIED"}
 _CODES = {"OK", "HOST_FLOOR_INVALID", "HOST_CAPACITY_INVALID", "TOOL_VERSION_INVALID", "RENDER_INVALID",
           "RENDERED_MODEL_INVALID", "RENDERED_IDENTITY_INVALID",
@@ -934,7 +997,7 @@ def _validate_evidence(record: dict) -> dict:
                 and (schema != _ATTESTED_EVIDENCE_SCHEMA or check["stage"] != "render"
                      or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
             _fail("EVIDENCE_INVALID")
-        if (check["assertion"] in _ATTESTED_DEPENDENCY_DIAGNOSTICS
+        if (check["assertion"] in _ATTESTED_OBSERVE_DIAGNOSTICS
                 and (schema != _ATTESTED_EVIDENCE_SCHEMA or check["stage"] != "observe"
                      or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
             _fail("EVIDENCE_INVALID")
@@ -1084,6 +1147,8 @@ _STOP_TIMEOUT = 180
 _RUN_TIMEOUT = 2580
 # The isolated attested guest may run under software emulation.
 _ATTESTED_RUN_TIMEOUT = 150 * 60
+# Retain time inside that deadline for two bounded media observations.
+_ATTESTED_STARTUP_OBSERVATION_RESERVE = 20
 # Startups use the remaining shared run budget and retain startup diagnostics.
 _START_TIMEOUT = _RUN_TIMEOUT
 _LIVE_READY_TIMEOUT = 180
@@ -1136,7 +1201,8 @@ def _safe_child_result(result: Any) -> CommandResult:
         _fail("COMMAND_FAILED")
     phase = getattr(result, "startup_phase", None)
     phase = phase if isinstance(phase, str) and phase in _STARTUP_PHASES else None
-    return CommandResult(result.returncode, result.stdout, result.stderr, phase)
+    progress = _validated_media_build_progress(phase, getattr(result, "media_build_progress", None))
+    return CommandResult(result.returncode, result.stdout, result.stderr, phase, progress)
 
 
 def _normalize_inspect(rows: Any) -> list[dict]:
@@ -1278,7 +1344,8 @@ class AcceptanceRunner:
             argv, timeout=bounded, input_text=input_text))
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise AcceptanceError("COMMAND_FAILED", result.returncode or 124,
-                                  startup_phase=result.startup_phase)
+                                  startup_phase=result.startup_phase,
+                                  media_build_progress=result.media_build_progress)
         return result
 
     def _run(self, argv: list[str], timeout: int | float = _HOST_TIMEOUT,
@@ -1728,33 +1795,50 @@ class AcceptanceRunner:
     def _wrapper(self, *args: str, timeout: int = _HOST_TIMEOUT) -> CommandResult:
         command = ["bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"), *args]
         if timeout == _START_TIMEOUT:
+            attested_observe = (self.stage == "observe" and self.bundle_identity is not None
+                                and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA)
             try:
-                result = self._execute(command, timeout=self._run_budget())
+                startup_budget = self._run_budget()
+                if attested_observe:
+                    startup_budget = self._bounded_timeout(startup_budget) - _ATTESTED_STARTUP_OBSERVATION_RESERVE
+                    if startup_budget <= 0:
+                        raise AcceptanceError("COMMAND_FAILED", 124)
+                result = self._execute(command, timeout=startup_budget)
             except AcceptanceError as exc:
                 if exc.returncode == 124:
-                    self.assertion = "startup_timeout"
-                    if exc.startup_phase is not None:
-                        self._record(self.stage, exc.startup_phase, "FAIL", "COMMAND_FAILED")
+                    self._record_startup_timeout(exc.startup_phase, observe_media=attested_observe,
+                                                 build_progress=exc.media_build_progress)
                 raise
             if result.returncode != 0:
                 if result.returncode == 124:
                     phase = result.startup_phase or _controller_phase_context(result.stdout)
-                    if phase in _STARTUP_PHASES:
-                        self._record(self.stage, phase, "FAIL", "COMMAND_FAILED")
-                context = self._startup_failure_context(result)
+                    progress = result.media_build_progress
+                    if attested_observe and phase == "startup_mp_build" and result.startup_phase is None:
+                        progress = _media_build_progress(result.stdout)
+                    self._record_startup_timeout(phase, observe_media=attested_observe, build_progress=progress)
+                    raise AcceptanceError("COMMAND_FAILED", result.returncode)
+                context = _controller_phase_context(result.stdout)
                 if context != "selected_stack":
                     self.assertion = context
                 if self.assertion == "startup_mp_liveness":
                     self.assertion = self._media_start_failure_context()
-                elif (context == "startup_dependencies" and result.returncode > 0
-                      and self.stage == "observe" and self.bundle_identity is not None
-                      and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA):
+                elif context == "startup_dependencies" and result.returncode > 0 and attested_observe:
                     observation = self._dependency_start_failure_observation()
                     if observation is not None:
                         self._record(self.stage, observation, "FAIL", "COMMAND_FAILED")
                 raise AcceptanceError("COMMAND_FAILED", result.returncode)
             return result
         return self._run(command, timeout=timeout)
+
+    def _record_startup_timeout(self, phase: str | None, *, observe_media: bool,
+                                build_progress: str | None = None) -> None:
+        if phase in _STARTUP_PHASES:
+            self._record(self.stage, phase, "FAIL", "COMMAND_FAILED")
+        if observe_media and phase == "startup_mp_liveness":
+            self._record(self.stage, self._media_start_failure_context(), "FAIL", "COMMAND_FAILED")
+        elif observe_media and phase == "startup_mp_build" and build_progress in _MEDIA_BUILD_PROGRESS_ASSERTIONS:
+            self._record(self.stage, build_progress, "FAIL", "COMMAND_FAILED")
+        self.assertion = "startup_timeout"
 
     def _dependency_start_failure_observation(self) -> str | None:
         """Collect one private project snapshot after a failed dependency start."""
@@ -1898,13 +1982,6 @@ class AcceptanceRunner:
         except Exception:
             # The original COMMAND_FAILED and child exit remain authoritative.
             return fallback
-
-    @staticmethod
-    def _startup_failure_context(result: CommandResult) -> str:
-        """A timeout stays a timeout even when its finite phase is known."""
-        if result.returncode == 124:
-            return "startup_timeout"
-        return _controller_phase_context(result.stdout)
 
     def _guarded_preparation(self) -> None:
         self._expect_refusal(

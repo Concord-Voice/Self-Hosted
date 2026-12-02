@@ -126,7 +126,7 @@ class IOCConditionPolicyTests(unittest.TestCase):
         osv = yaml.load((root / ".github/workflows/osv-scanner.yml").read_text(), Loader=yaml.BaseLoader)
         call = required["jobs"].get("osv")
         self.assertIsNotNone(call, "protected workflow must own the selected OSV execution")
-        self.assertEqual("Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@e4d4b32d1a3daa7bbcc07dce25a28da43f056e13",
+        self.assertEqual("Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@26f03303ce1705389ced525e1caf16c02e9d7e60",
                          call.get("uses"))
         needs = call.get("needs", [])
         self.assertIn("pr-ci", needs if isinstance(needs, list) else [needs])
