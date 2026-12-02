@@ -26,12 +26,16 @@ const linkedChatCleanupStep = "linked_chat"
 // reads the pool with no lock. The keyset cursor ($1, $2) pages past a full
 // batch, as discoverAdministratorOverrideChannelsQuery does.
 const discoverLinkedChatsQuery = `
-	SELECT server_id::text, id::text
-	FROM channels
-	WHERE linked_voice_channel_id IS NOT NULL
-	  AND (server_id::text, id::text) > ($1::text, $2::text)
-	ORDER BY 1, 2
-	LIMIT $3`
+	SELECT COALESCE(array_agg(s ORDER BY s, c), ARRAY[]::text[]),
+	       COALESCE(array_agg(c ORDER BY s, c), ARRAY[]::text[])
+	FROM (
+		SELECT server_id::text AS s, id::text AS c
+		FROM channels
+		WHERE linked_voice_channel_id IS NOT NULL
+		  AND (server_id::text, id::text) > ($1::text, $2::text)
+		ORDER BY 1, 2
+		LIMIT $3
+	) batch`
 
 // linkedChatHasOverridesQuery is the first half of the pre-check.
 const linkedChatHasOverridesQuery = `
@@ -42,9 +46,11 @@ const linkedChatHasOverridesQuery = `
 // by its server's membership. The pre-check reads it on the pool, and the
 // chat's transaction reads it again under the chat lock.
 const linkedChatKeyHoldersQuery = `
-	SELECT user_id::text FROM channel_keys WHERE channel_id = $1
-	UNION
-	SELECT user_id::text FROM pending_key_requests WHERE channel_id = $1`
+	SELECT COALESCE(array_agg(user_id), ARRAY[]::text[]) FROM (
+		SELECT user_id::text FROM channel_keys WHERE channel_id = $1
+		UNION
+		SELECT user_id::text FROM pending_key_requests WHERE channel_id = $1
+	) holders`
 
 // lockLinkedChatAndParentQuery locks the chat and its voice channel in one
 // statement, in the D16 order: the voice channel first, then the chat (#467
@@ -151,24 +157,15 @@ func (h *Handler) cleanLinkedChats(ctx context.Context) (found, cleaned, failed 
 
 // discoverLinkedChats reads one discovery batch after cursor.
 func (h *Handler) discoverLinkedChats(ctx context.Context, cursor administratorOverrideChannel) ([]administratorOverrideChannel, error) {
-	rows, err := h.db.QueryContext(ctx, discoverLinkedChatsQuery,
-		cursor.serverID, cursor.channelID, administratorOverrideCleanupBatch)
-	if err != nil {
+	var serverIDs, channelIDs pq.StringArray
+	if err := h.db.QueryRowContext(ctx, discoverLinkedChatsQuery,
+		cursor.serverID, cursor.channelID, administratorOverrideCleanupBatch,
+	).Scan(&serverIDs, &channelIDs); err != nil {
 		return nil, fmt.Errorf("discover linked chats: %w", err)
 	}
-	var batch []administratorOverrideChannel
-	for rows.Next() {
-		var chat administratorOverrideChannel
-		if err := rows.Scan(&chat.serverID, &chat.channelID); err != nil {
-			return nil, fmt.Errorf("scan linked chat: %w", errors.Join(err, rows.Close()))
-		}
-		batch = append(batch, chat)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate linked chats: %w", errors.Join(err, rows.Close()))
-	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("close linked chats: %w", err)
+	batch := make([]administratorOverrideChannel, len(channelIDs))
+	for i := range channelIDs {
+		batch[i] = administratorOverrideChannel{serverID: serverIDs[i], channelID: channelIDs[i]}
 	}
 	return batch, nil
 }
@@ -205,7 +202,7 @@ func (h *Handler) linkedChatNeedsCleaning(ctx context.Context, serverID, chatID 
 // back when it finds no denied holder, so a bounded read would leave a holder
 // past the bound with a key to the current epoch, and the runner would never
 // complete.
-func deniedLinkedChatKeyHolders(ctx context.Context, q channelViewerQueryer, serverID, chatID string) ([]string, error) {
+func deniedLinkedChatKeyHolders(ctx context.Context, q linkedChatQueryer, serverID, chatID string) ([]string, error) {
 	holders, err := queryLinkedChatKeyHolders(ctx, q, chatID)
 	if err != nil || len(holders) == 0 {
 		return nil, err
@@ -217,25 +214,17 @@ func deniedLinkedChatKeyHolders(ctx context.Context, q channelViewerQueryer, ser
 	return deniedChannelKeyCandidates(holders, viewers)
 }
 
+// linkedChatQueryer is the pool or the chat's transaction.
+type linkedChatQueryer interface {
+	channelViewerQueryer
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // queryLinkedChatKeyHolders reads linkedChatKeyHoldersQuery through q.
-func queryLinkedChatKeyHolders(ctx context.Context, q channelViewerQueryer, chatID string) ([]string, error) {
-	rows, err := q.QueryContext(ctx, linkedChatKeyHoldersQuery, chatID)
-	if err != nil {
+func queryLinkedChatKeyHolders(ctx context.Context, q linkedChatQueryer, chatID string) ([]string, error) {
+	var holders pq.StringArray
+	if err := q.QueryRowContext(ctx, linkedChatKeyHoldersQuery, chatID).Scan(&holders); err != nil {
 		return nil, fmt.Errorf("list linked chat key holders: %w", err)
-	}
-	var holders []string
-	for rows.Next() {
-		var userID string
-		if err := rows.Scan(&userID); err != nil {
-			return nil, fmt.Errorf("scan linked chat key holder: %w", errors.Join(err, rows.Close()))
-		}
-		holders = append(holders, userID)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate linked chat key holders: %w", errors.Join(err, rows.Close()))
-	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("close linked chat key holders: %w", err)
 	}
 	return holders, nil
 }
