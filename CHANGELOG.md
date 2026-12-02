@@ -32,7 +32,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ### Security
 
-- **Media Plane:** Pin the worker-install dependency to tar 7.5.21 to avoid a tar regression.
+- **Media Plane:** Update the mediasoup worker installer to use the patched tar 8 dependency.
 - **Encryption:** Joining a server by invite now records pending key requests only for channels the new member can view, and sends one `key_needed` event per channel, only to members who can view that channel. Before, a join recorded a request for every channel and broadcast every channel ID, hidden ones included, to the whole server. The join, the automatic enrollment on a first key fetch and `POST /e2ee/keys/:context_id/rewrap` now also wait for a concurrent VIEW removal instead of racing it. A key fetch or rewrap that waits more than 3 seconds on the server visibility lock gives up; the fetch still answers 404 with `pending: true`, and the rewrap answers 500 ([#459](https://github.com/Concord-Voice/Self-Hosted/pull/459)).
 
 ## [0.4.0] - 2026-12-01
