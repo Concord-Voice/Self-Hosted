@@ -297,6 +297,67 @@ func (r *Resolver) ResolveChannelPermissionsTx(
 	return mask.Apply(raw), nil
 }
 
+// ConferrableChannelPermissionsTx returns, for each of channelIDs (channels of
+// serverID), the permissions userID holds there for a conferral check: may the
+// member hand out a role whose channel override allows a bit (AssignRole)? It
+// resolves in the caller's transaction, cache-free, with one base resolve and
+// one batched override read for every channel. Result keys are canonical
+// channel ids. Callers compare the result BITWISE, never with Has.
+//
+// Each value is ResolveChannelPermissionsTx's for that channel, MFA mask
+// included, with one difference: a bit 62 that only a channel override supplies
+// is dropped before the mask. Such a row is legacy (#452), and the mask would
+// otherwise EXPAND it into every non-dangerous concrete bit for an unenrolled
+// member of an enforcing server, so that it covered bits the member does not
+// hold. A bit 62 from the member's roles (a base Administrator) keeps its
+// resolver meaning: the bypass returns the raw base and the mask treats it as
+// ResolveServerPermissionsTx does for the server-level subset check. The owner
+// gets OwnerPermissions under the mask.
+func (r *Resolver) ConferrableChannelPermissionsTx(
+	ctx context.Context, tx *sql.Tx, serverID, userID string, channelIDs []string,
+) (map[string]Permission, error) {
+	serverID, userID, _, err := canonicalPermissionIDs(serverID, userID, "")
+	if err != nil {
+		return nil, err
+	}
+	canonicalChannelIDs := make([]string, 0, len(channelIDs))
+	for _, channelID := range channelIDs {
+		canonical, err := requestid.Canonical(channelID)
+		if err != nil {
+			return nil, fmt.Errorf("invalid channel ID: %w", err)
+		}
+		canonicalChannelIDs = append(canonicalChannelIDs, canonical)
+	}
+	permsByChannel := make(map[string]Permission, len(canonicalChannelIDs))
+	if len(canonicalChannelIDs) == 0 {
+		return permsByChannel, nil
+	}
+	basePerms, isOwner, mask, err := r.resolveServerPermissions(ctx, tx, serverID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireChannelsInServer(ctx, tx, serverID, canonicalChannelIDs); err != nil {
+		return nil, err
+	}
+	for _, channelID := range canonicalChannelIDs {
+		permsByChannel[channelID] = basePerms
+	}
+	// The bypass reads the RAW base, as in ResolveChannelPermissionsTx.
+	if !isOwner && !basePerms.Has(PermAdministrator) {
+		if err := r.applyBatchedChannelOverrides(ctx, tx, canonicalChannelIDs, serverID, userID, basePerms, permsByChannel); err != nil {
+			return nil, err
+		}
+		// The base carries no bit 62 here, so any bit 62 came from an override.
+		for channelID, raw := range permsByChannel {
+			permsByChannel[channelID] = raw &^ PermAdministrator
+		}
+	}
+	for channelID, raw := range permsByChannel {
+		permsByChannel[channelID] = mask.Apply(raw)
+	}
+	return permsByChannel, nil
+}
+
 // ChannelPermissionsWithCandidate simulates one override write against the
 // actor's own permissions on channelID (#452 §7.2, D-M7 no-self-gain). It reads
 // the actor's base and the stored override rows that apply to them on q, then

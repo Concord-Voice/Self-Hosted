@@ -1949,6 +1949,91 @@ func roleGuardError(ctx context.Context, tx *sql.Tx, serverID string, guardErr e
 	}
 }
 
+// roleChannelOverrideAllowsQuery reads every channel override row that targets
+// role $1 on a channel of server $2, in channel-id order. The resolver reads a
+// role's channel-scope grants from this table alone: it never reads
+// category_permission_overrides, and a synced channel holds copied rows. So
+// these rows are everything the role confers inside channels.
+const roleChannelOverrideAllowsQuery = `
+	SELECT o.channel_id, o.allow
+	FROM channel_permission_overrides o
+	INNER JOIN channels c ON c.id = o.channel_id
+	WHERE o.target_type = 'role' AND o.target_id = $1 AND c.server_id = $2
+	ORDER BY o.channel_id`
+
+// roleChannelConferredBits is what one of a role's channel override rows
+// confers on a member who is given the role: its allow. A deny confers nothing.
+// Bit 62 is left out because AssignRole strips it from every row of the role
+// (stripRoleAdministratorOnServerTx) in the same transaction, before the
+// member_roles INSERT, so the assignment never confers it.
+func roleChannelConferredBits(allow Permission) Permission {
+	return allow &^ PermAdministrator
+}
+
+// roleChannelConferral is the bits a role confers on one channel.
+type roleChannelConferral struct {
+	channelID string
+	bits      Permission
+}
+
+// readRoleChannelConferralsTx reads, on tx, the channels where roleID's
+// override rows confer a bit, in channel-id order.
+func readRoleChannelConferralsTx(ctx context.Context, tx *sql.Tx, serverID, roleID string) ([]roleChannelConferral, error) {
+	rows, err := tx.QueryContext(ctx, roleChannelOverrideAllowsQuery, roleID, serverID)
+	if err != nil {
+		return nil, fmt.Errorf("read role channel overrides: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck
+	var out []roleChannelConferral
+	for rows.Next() {
+		var channelID string
+		var allow Permission
+		if err := rows.Scan(&channelID, &allow); err != nil {
+			return nil, fmt.Errorf("scan role channel override: %w", err)
+		}
+		if bits := roleChannelConferredBits(allow); bits != 0 {
+			out = append(out, roleChannelConferral{channelID: channelID, bits: bits})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate role channel overrides: %w", err)
+	}
+	return out, nil
+}
+
+// requireRoleChannelConferralsHeldTx is AssignRole's channel half of the
+// escalation subset check (#2723, #477). authorizeRoleMutationTx compares only
+// roles.permissions, so a role with permissions = 0 passes it while its channel
+// override allows still hand the assignee bits on those channels. For each
+// channel where the role confers bits, the actor must hold every one of them
+// there, bitwise, in the MFA-masked view R4 also reads
+// (ConferrableChannelPermissionsTx, which keeps an override's legacy bit 62 from
+// covering anything). A miss is errEscalationDenied, the server-level refusal's
+// own sentinel and body. Every read is on tx under the per-server visibility
+// lock, which every channel override writer also takes, so the rows checked
+// here are the rows the INSERT commits against.
+func (h *Handler) requireRoleChannelConferralsHeldTx(ctx context.Context, tx *sql.Tx, serverID, actorID, roleID string) error {
+	conferrals, err := readRoleChannelConferralsTx(ctx, tx, serverID, roleID)
+	if err != nil || len(conferrals) == 0 {
+		return err
+	}
+	channelIDs := make([]string, 0, len(conferrals))
+	for _, conferral := range conferrals {
+		channelIDs = append(channelIDs, conferral.channelID)
+	}
+	held, err := h.resolver.ConferrableChannelPermissionsTx(ctx, tx, serverID, actorID, channelIDs)
+	if err != nil {
+		return err
+	}
+	for _, conferral := range conferrals {
+		// A channel missing from held reads as 0 and refuses.
+		if conferral.bits&^held[conferral.channelID] != 0 {
+			return errEscalationDenied
+		}
+	}
+	return nil
+}
+
 // AssignRole assigns a role to a member
 func (h *Handler) AssignRole(c *gin.Context) {
 	actorID := c.GetString("user_id")
@@ -2034,6 +2119,11 @@ func (h *Handler) AssignRole(c *gin.Context) {
 				ctx, tx, serverID, actorID, req.RoleID, confersTargetRole, 0,
 			); guardErr != nil {
 				return guardErr
+			}
+			// The subset check above reads only roles.permissions; the role's
+			// channel override allows confer bits too (#2723, #477).
+			if heldErr := h.requireRoleChannelConferralsHeldTx(ctx, tx, serverID, actorID, req.RoleID); heldErr != nil {
+				return heldErr
 			}
 			// After every verdict, before the role DML (#452 §7.1 "Role
 			// writers"): the role's bit-62 allow would otherwise confer 62.

@@ -852,3 +852,138 @@ func TestDelegated_LegacyBit62NoEnrollmentPrompt(t *testing.T) {
 		g.requireRefused(t, w, gBefore, name)
 	}
 }
+
+// ---- AssignRole: a role's channel override allows (#477, #2723) -------------
+//
+// authorizeRoleMutationTx's subset check reads only roles.permissions, so a
+// role with permissions = 0 passes it while its channel override allows hand
+// the assignee bits inside channels. AssignRole now also requires the actor to
+// hold, on each channel, every bit the role's override allows there.
+
+// dgMentionEveryone is a text-channel bit outside BasePermissions that the MFA
+// mask never withholds: an unenrolled actor on an enforcing server still lacks
+// it only because no role grants it.
+const dgMentionEveryone = int64(rbac.PermMentionEveryone)
+
+// dgEscalationBody is the server-level escalation refusal, byte for byte.
+var dgEscalationBody = `{"error":"Cannot grant permissions you do not have"}`
+
+// newDGAssignFixture is newDGFixture whose actor also holds server-scope Manage
+// Roles Assign (a position-5 role), plus a member with no roles of their own
+// to receive assignments. lowRole (position 1) is below the actor.
+func newDGAssignFixture(t *testing.T, ts *testhelpers.TestServer) (dgFixture, testhelpers.TestUser) {
+	t.Helper()
+	f := newDGFixture(t, ts, true)
+	grantPermToUser(t, ts, f.serverID, f.actor.ID, 5, int64(rbac.PermManageRolesAssign))
+	other := ts.CreateTestUser(t, "dgm"+strings.ReplaceAll(uuid.NewString(), "-", "")[:10])
+	ts.AddMemberToServer(t, f.serverID, other.ID, "member")
+	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+	return f, other
+}
+
+func (f dgFixture) assign(t *testing.T, token, userID, roleID string) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.ts.DoRequest(http.MethodPost, assignRolePath(f.serverID, userID),
+		map[string]string{"role_id": roleID}, testhelpers.AuthHeaders(token))
+}
+
+func (f dgFixture) holdsRole(t *testing.T, userID, roleID string) bool {
+	t.Helper()
+	var held bool
+	require.NoError(t, f.ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM member_roles
+		WHERE server_id = $1 AND user_id = $2 AND role_id = $3)`, f.serverID, userID, roleID).Scan(&held))
+	return held
+}
+
+// requireAssignRefused asserts the escalation 403 and that no member_roles row
+// was written.
+func (f dgFixture) requireAssignRefused(t *testing.T, w *httptest.ResponseRecorder, userID, roleID, what string) {
+	t.Helper()
+	require.Equal(t, http.StatusForbidden, w.Code, "%s: %s", what, w.Body.String())
+	assert.Equal(t, dgEscalationBody, w.Body.String(), "%s: the refusal body", what)
+	assert.False(t, f.holdsRole(t, userID, roleID), "%s: a member_roles row was written", what)
+}
+
+func (f dgFixture) requireAssigned(t *testing.T, w *httptest.ResponseRecorder, userID, roleID, what string) {
+	t.Helper()
+	require.Equal(t, http.StatusOK, w.Code, "%s: %s", what, w.Body.String())
+	assert.True(t, f.holdsRole(t, userID, roleID), "%s: no member_roles row", what)
+}
+
+// The Codex finding, end to end: the delegate plants an allow of a bit they
+// hold on an unassigned lower role, loses the bit, then assigns the role to
+// themself to get it back through the override.
+func TestAssignRole_SelfAssignPlantedChannelAllowAfterLosingIt_Refused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f, _ := newDGAssignFixture(t, ts)
+	pRole := grantPermToUser(t, ts, f.serverID, f.actor.ID, 4, dgMentionEveryone)
+	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+
+	w := f.put(t, "role", f.lowRole, dgMentionEveryone, 0)
+	require.Equal(t, http.StatusOK, w.Code, "plant the allow: %s", w.Body.String())
+
+	_, err := ts.DB.Exec(`UPDATE roles SET permissions = 0 WHERE id = $1`, pRole)
+	require.NoError(t, err)
+	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+
+	f.requireAssignRefused(t, f.assign(t, f.actor.AccessToken, f.actor.ID, f.lowRole), f.actor.ID, f.lowRole,
+		"self-assign the role carrying the planted allow")
+}
+
+// The pre-existing gap (#2723): the actor assigns another member a role whose
+// channel override allows a bit the actor does not hold.
+func TestAssignRole_ChannelAllowActorLacks_Refused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f, other := newDGAssignFixture(t, ts)
+	ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, dgUnheld, 0)
+	f.requireAssignRefused(t, f.assign(t, f.actor.AccessToken, other.ID, f.lowRole), other.ID, f.lowRole,
+		"assign a role whose channel allow the actor lacks")
+}
+
+func TestAssignRole_ChannelAllowsActorHolds_Allowed(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f, other := newDGAssignFixture(t, ts)
+	second := ts.CreateTestChannel(t, f.serverID, "second-channel")
+	ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, dgHeld, 0)
+	ts.CreateChannelOverride(t, second, "role", f.lowRole, dgHeld|int64(rbac.PermSendMessages), 0)
+	f.requireAssigned(t, f.assign(t, f.actor.AccessToken, other.ID, f.lowRole), other.ID, f.lowRole,
+		"assign a role whose channel allows the actor holds")
+}
+
+func TestAssignRole_OwnerAssignsChannelAllow_Allowed(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f, other := newDGAssignFixture(t, ts)
+	ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, dgUnheld|dgMentionEveryone, 0)
+	f.requireAssigned(t, f.assign(t, f.owner.AccessToken, other.ID, f.lowRole), other.ID, f.lowRole,
+		"the owner assigns a role with channel allows")
+}
+
+func TestAssignRole_DenyOnlyChannelOverride_Allowed(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f, other := newDGAssignFixture(t, ts)
+	ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, 0, dgUnheld)
+	f.requireAssigned(t, f.assign(t, f.actor.AccessToken, other.ID, f.lowRole), other.ID, f.lowRole,
+		"assign a role whose channel override only denies")
+}
+
+// A legacy channel-override bit-62 allow on the actor covers no other bit: not
+// through Has, and not through the MFA mask, which would expand a bit 62 into
+// every non-dangerous concrete bit for an unenrolled actor on an enforcing
+// server.
+func TestAssignRole_LegacyChannelBit62DoesNotCoverAllow_Refused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f, other := newDGAssignFixture(t, ts)
+	ts.CreateLegacyChannelOverride(t, f.channelID, "user", f.actor.ID, dgBit62, 0)
+	ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, dgUnheld, 0)
+	invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+	f.requireAssignRefused(t, f.assign(t, f.actor.AccessToken, other.ID, f.lowRole), other.ID, f.lowRole,
+		"legacy bit 62 held, the role allows an unheld bit")
+
+	g, gOther := newDGAssignFixture(t, ts)
+	testhelpers.SetServerMFAEnforcement(t, ts.DB, g.serverID, true)
+	ts.CreateLegacyChannelOverride(t, g.channelID, "user", g.actor.ID, dgBit62, 0)
+	ts.CreateChannelOverride(t, g.channelID, "role", g.lowRole, dgMentionEveryone, 0)
+	invalidatePermCache(t, ts, g.serverID, g.actor.ID)
+	g.requireAssignRefused(t, g.assign(t, g.actor.AccessToken, gOther.ID, g.lowRole), gOther.ID, g.lowRole,
+		"enforcing server, unenrolled actor, legacy bit 62 held, the role allows a non-dangerous unheld bit")
+}
