@@ -49,9 +49,22 @@ Signed-By: /etc/apt/keyrings/docker.asc 9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 EOF
 sudo apt-get update -q
 sudo apt-get install -y -q --no-install-recommends --no-remove "${packages[@]}"
-if sudo systemctl restart docker &&
-  sudo systemctl is-active --quiet docker &&
-  bash "$root/scripts/ci/require-docker-engine.sh"; then
+
+# Extract the engine release from the Debian package version (epoch:release-revision).
+locked_engine_version=${packages[0]#docker-ce=}
+locked_engine_version=${locked_engine_version#*:}
+locked_engine_version=${locked_engine_version%-*}
+
+admit_locked_engine() {
+  local server_version
+  sudo systemctl is-active --quiet docker || return
+  server_version=$(docker version --format '{{.Server.Version}}' 2>/dev/null) || return 1
+  [[ $server_version == "$locked_engine_version" ]] || return 1
+  bash "$root/scripts/ci/require-docker-engine.sh"
+}
+
+# APT can already have started the locked daemon. Another start can hit systemd's limit.
+if admit_locked_engine || { sudo systemctl restart docker && admit_locked_engine; }; then
   exit 0
 else
   daemon_status=$?
