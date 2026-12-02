@@ -50,12 +50,20 @@ elif kind == 'sudo':
         sys.exit(44)
     if mode == 'trust-fail' and args[:3] == ['install', '-m', '0644']: sys.exit(42)
     if mode == 'apt-fail' and any(x.startswith('docker-ce=') for x in args): sys.exit(42)
-    if mode == 'restart-fail' and args[:2] == ['systemctl', 'restart']: sys.exit(42)
-    if mode == 'inactive' and args[:2] == ['systemctl', 'is-active']: sys.exit(42)
+    if mode in ('restart-fail', 'healthy-refuses-restart') and args[:2] == ['systemctl', 'restart']: sys.exit(42)
+    if args[:2] == ['systemctl', 'is-active']:
+        active_checks = sum(1 for line in pathlib.Path(os.environ['ENGINE_TRACE']).read_text().splitlines()
+                            if json.loads(line) == [kind, args])
+        if mode == 'inactive' or (mode in ('inactive-before-restart', 'restart-fail') and active_checks == 1): sys.exit(42)
 elif kind == 'docker':
     if args == ['context', 'show']: print('remote' if mode == 'remote-context' else 'default')
     elif args[:1] == ['version']:
-        print('28.0.4' if mode == 'old-server' else '29.9.2')
+        version_queries = sum(1 for line in pathlib.Path(os.environ['ENGINE_TRACE']).read_text().splitlines()
+                              if json.loads(line) == [kind, args])
+        if mode == 'old-server': print('28.0.4')
+        elif mode == 'newer-server': print('30.0.0')
+        elif mode == 'stale-before-restart' and version_queries == 1: print('28.0.4')
+        else: print('29.9.2')
         if mode == 'query-fail': sys.exit(42)
     elif args[:1] == ['run']:
         if mode == 'service-run-fail': sys.exit(42)
@@ -104,10 +112,31 @@ class RunnerEngine(unittest.TestCase):
         trusted = next(args for kind, args in calls if kind == "sudo" and args[:3] == ["install", "-m", "0644"])
         self.assertEqual(verified[-1], downloaded)
         self.assertEqual(trusted, ["install", "-m", "0644", downloaded, "/etc/apt/keyrings/docker.asc"])
-        restart = next(i for i, c in enumerate(calls) if c == ["sudo", ["systemctl", "restart", "docker"]])
-        version = next(i for i, c in enumerate(calls) if c[0] == "docker" and c[1][:1] == ["version"])
-        self.assertLess(restart, version)
+        install_index = next(i for i, call in enumerate(calls)
+                             if call[0] == "sudo" and any(arg.startswith("docker-ce=") for arg in call[1]))
+        version_index = next(i for i, call in enumerate(calls)
+                             if call[0] == "docker" and call[1][:1] == ["version"])
+        self.assertLess(install_index, version_index, "locked packages must install before daemon admission")
         self.assertIn(b"Docker Engine server 29.9.2 satisfies >=29.8.2", result.stdout)
+
+    def test_healthy_locked_daemon_is_admitted_without_restart(self):
+        result, calls = self.execute("healthy-refuses-restart")
+        self.assertEqual(
+            result.returncode,
+            0,
+            "an active daemon at the locked version must be admitted without a restart",
+        )
+        self.assertNotIn(["sudo", ["systemctl", "restart", "docker"]], calls)
+        self.assertIn(b"Docker Engine server 29.9.2 satisfies >=29.8.2", result.stdout)
+
+    def test_unavailable_or_stale_daemon_restarts_once_before_admission(self):
+        for mode in ("inactive-before-restart", "stale-before-restart"):
+            with self.subTest(mode=mode):
+                result, calls = self.execute(mode)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                restarts = [call for call in calls if call == ["sudo", ["systemctl", "restart", "docker"]]]
+                self.assertEqual(restarts, [["sudo", ["systemctl", "restart", "docker"]]])
+                self.assertIn(b"Docker Engine server 29.9.2 satisfies >=29.8.2", result.stdout)
 
     def test_bad_key_or_failed_download_never_reaches_root_trust(self):
         for mode in ("wrong-key", "extra-key", "duplicate-key", "empty-key", "gpg-fail", "download-fail"):
@@ -121,7 +150,7 @@ class RunnerEngine(unittest.TestCase):
                     self.assertFalse(Path(downloads[0][downloads[0].index("-o") + 1]).parent.exists())
 
     def test_install_startup_and_guard_failures_are_fatal(self):
-        for mode in ("trust-fail", "apt-fail", "restart-fail", "inactive", "old-server", "query-fail"):
+        for mode in ("trust-fail", "apt-fail", "restart-fail", "inactive", "old-server", "newer-server", "query-fail"):
             with self.subTest(mode=mode):
                 result, calls = self.execute(mode)
                 self.assertNotEqual(result.returncode, 0)
