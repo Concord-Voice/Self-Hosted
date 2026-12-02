@@ -4,8 +4,5 @@
   "private": true,
   "type": "module",
   "exports": "./index.mjs",
-  "description": "Private stream adapter for the mediasoup worker installer and tar 8.",
-  "dependencies": {
-    "tar-v8": "npm:tar@8.0.5"
-  }
+  "description": "Private mediasoup worker extraction adapter. Uses the media-plane root tar-v8 dependency."
 }
