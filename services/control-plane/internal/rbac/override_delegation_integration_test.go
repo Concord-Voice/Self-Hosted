@@ -1053,6 +1053,46 @@ func TestAssignRole_ChannelConferralRefusal_StatusDoesNotDiscloseVoiceOccupancy(
 	assert.Equal(t, quietRec.Body.String(), busyRec.Body.String(), "byte-identical refusals")
 }
 
+// dgRoleChannelAllowsFragment is in roleChannelOverrideAllowsQuery alone, the
+// role-override read of the channel-conferral pre-check and of the
+// transaction's check.
+const dgRoleChannelAllowsFragment = "SELECT o.channel_id, o.allow"
+
+// The pooled pre-check fails open: a fault on its role-override read sends the
+// assignment to the transaction, where requireRoleChannelConferralsHeldTx
+// decides. An armed stmthook fires once, at the first matching statement, and
+// the pre-check's read precedes the transaction's, so only the pooled read is
+// faulted. Lacking the role's channel allow is still the escalation 403 with
+// nothing written; holding it is a 200.
+// Kills: requireRoleChannelConferralsHeldTx removed from AssignRole's write
+// (the refused assignment lands); the pre-check's read error returned instead
+// of falling through (both assignments answer 500).
+func TestAssignRole_ChannelConferralPreCheckFaultFallsThroughToTransaction(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+
+	for _, tc := range []struct {
+		name  string
+		allow int64
+		held  bool
+	}{
+		{name: "the actor lacks the role's channel allow", allow: dgUnheld},
+		{name: "the actor holds the role's channel allow", allow: dgHeld, held: true},
+	} {
+		f, other := newDGAssignFixture(t, ts)
+		ts.CreateChannelOverride(t, f.channelID, "role", f.lowRole, tc.allow, 0)
+		hook.Arm([]string{dgRoleChannelAllowsFragment}, nil, stmthook.ErrInjected)
+		w := f.assign(t, f.actor.AccessToken, other.ID, f.lowRole)
+		seen, _ := hook.Report()
+		require.Equal(t, 1, seen, "%s: the pre-check's read faulted", tc.name)
+		if tc.held {
+			f.requireAssigned(t, w, other.ID, f.lowRole, tc.name)
+			continue
+		}
+		f.requireAssignRefused(t, w, other.ID, f.lowRole, tc.name)
+	}
+}
+
 // A role-granted Administrator holds every bit (Mark, 2026-12-02), so it may
 // assign a lower role with permissions = 0 whose channel override allows bit
 // 30, which it does not hold literally. Unenrolled on an MFA-enforcing server
