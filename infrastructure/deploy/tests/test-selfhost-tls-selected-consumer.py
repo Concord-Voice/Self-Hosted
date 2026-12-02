@@ -275,7 +275,7 @@ PROVISION = r'''#!/usr/bin/env bash
 set -euo pipefail
 export PATH=/fixture/stubs:/usr/sbin:/usr/bin:/sbin:/bin
 export LE_LIVE_ROOT=/tmp/2504-test-source/live
-export HOOK_DIR=/tmp/2504-test-hooks
+export HOOK_DIR=/tmp/2504-test-source/hooks
 export COPY_CERTS_HOOK=/fixture/copy-certs.sh
 export COTURN_CERT_ROOT=/opt/concord/certs
 install -d -o root -g root -m 0700 /tmp/2504-test-source
