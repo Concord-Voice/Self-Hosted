@@ -279,6 +279,29 @@ func TestMigration000210_DownRestoresRowsAndSync(t *testing.T) {
 	assert.True(t, f.sync(t, chat), "down puts sync_permissions back to TRUE")
 }
 
+// A move grant's voice session is over by the time anyone runs the down, so
+// restoring it would grant the chat until the old binary's sweeper found it.
+func TestMigration000210_DownSkipsMoveGrants(t *testing.T) {
+	f := newMigration210Fixture(t, "movegrant")
+	voice := f.channel(t, "m210-move-voice", "voice")
+	chat := f.chat(t, "m210-move-chat", voice, false)
+	user := f.ts.CreateTestUser(t, "m210moveuser")
+	other := f.ts.CreateTestUser(t, "m210moveother")
+
+	grant := f.override(t, chat, "user", user.ID, m210Send, 0)
+	kept := f.override(t, chat, "user", other.ID, m210Send, 0)
+	f.exec(t, `UPDATE channel_permission_overrides
+	              SET is_temporary = TRUE, temporary_reason = 'move_granted', granted_at = now()
+	            WHERE id = $1`, grant)
+
+	f.goUp(t)
+	require.False(t, f.exists(t, grant))
+	f.goDown(t)
+
+	assert.False(t, f.exists(t, grant), "down does not restore a temporary move grant")
+	assert.True(t, f.exists(t, kept), "down still restores an ordinary user row")
+}
+
 func TestMigration000210_DownRestoresCleanupRowsWithoutBit62(t *testing.T) {
 	f := newMigration210Fixture(t, "cleanup")
 	voice := f.channel(t, "m210-clean-voice", "voice")

@@ -6,7 +6,10 @@
 --   * every row in linked_chat_override_receipts whose channel still exists,
 --     skipping target_type = 'user' rows whose user no longer exists (target_id
 --     has no foreign key, so an erased user's row would otherwise come back as an
---     orphan). ON CONFLICT DO NOTHING keeps any row that was written since.
+--     orphan), and skipping temporary move grants (is_temporary with reason
+--     'move_granted'): their voice session ended long ago, and a restored one
+--     would grant the chat until the old binary's sweeper found it.
+--     ON CONFLICT DO NOTHING keeps any row that was written since.
 -- The receipt table holds both the rows the up deleted and the rows the Go
 -- cleanup step deleted (written there with bit 62 already cleared).
 --
@@ -27,8 +30,8 @@
 --     which is safe (#452 D-P1: dropping the administrator bit from a channel
 --     override only narrows access), and the channel_override_administrator_revoked
 --     audit rows keep the old values.
---   * Rows whose channel was deleted since the up, and user rows whose user was
---     erased (skipped, see above).
+--   * Rows whose channel was deleted since the up, user rows whose user was
+--     erased, and temporary move grants (all skipped, see above).
 --   * Chat keys the Go cleanup step purged and the rotations it triggered. Down
 --     restores permission rows only.
 -- Receipts hold IDs and bitfields only.
@@ -59,6 +62,7 @@ BEGIN
          WHERE EXISTS (SELECT 1 FROM channels c WHERE c.id = r.channel_id)
            AND (r.target_type <> 'user'
                 OR EXISTS (SELECT 1 FROM users u WHERE u.id = r.target_id))
+           AND (r.is_temporary AND r.temporary_reason = 'move_granted') IS NOT TRUE
         ON CONFLICT DO NOTHING;
     END IF;
 END $$;
