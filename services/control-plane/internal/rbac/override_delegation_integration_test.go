@@ -1052,3 +1052,91 @@ func TestAssignRole_ChannelConferralRefusal_StatusDoesNotDiscloseVoiceOccupancy(
 	busy.requireAssignRefused(t, busyRec, busyOther.ID, busy.lowRole, "above the capture bound")
 	assert.Equal(t, quietRec.Body.String(), busyRec.Body.String(), "byte-identical refusals")
 }
+
+// dgMFAReadFragment is in every policy-P1 enrollment read (stepup's
+// inlineMFAMethodsSQL), the statement MaskFor issues only on an enforcing
+// server and EnrollmentDenial issues on every denial.
+const dgMFAReadFragment = "FROM user_mfa_webauthn WHERE user_id = $1"
+
+// countMFAReads arms hook to count, up to three, the P1 enrollment reads
+// issued for userID by the next request.
+func countMFAReads(hook *stmthook.Hook, userID string) {
+	hook.ArmArg([]string{dgMFAReadFragment, dgMFAReadFragment, dgMFAReadFragment}, userID, nil, nil)
+}
+
+// dgMembershipFragment is the resolver's membership check, the first
+// statement of the bit-30 probe on a delegated refusal.
+const dgMembershipFragment = "FROM server_members WHERE server_id = $1 AND user_id = $2"
+
+// The bit-30 entry probe (enrollmentCouldGrantManagePermissions) resolves raw
+// permissions without the MFA mask, so a member who lacks bit 30 on the
+// channel is refused the same way, with the probe reading no enrollment,
+// whether or not the server enforces MFA. On this refusal the statements run:
+// the server-scope bit-3 check (whose masked resolve reads enrollment only
+// when the server enforces), EnrollmentDenial's server-scope check (one
+// enrollment read, every time, A.7), then the probe, which starts with the
+// membership check. The hook counts an enrollment read, that membership check,
+// and an enrollment read after it: 3 means the probe read enrollment.
+// Kills: the probe resolving through ChannelPermissionsWithCandidate, whose
+// MaskFor reads enrollment after the membership check on an enforcing server.
+func TestDelegated_RawBit30Probe_SameReadsWithAndWithoutMFAEnforcement(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+
+	bodies := map[bool]string{}
+	for _, enforcing := range []bool{false, true} {
+		f := newDGFixture(t, ts, false)
+		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, enforcing)
+		invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+		before := f.rows(t)
+		f.requireRefused(t, f.put(t, "role", f.lowRole, 0, dgHeld), before, "warm the permission cache")
+
+		hook.ArmArg([]string{dgMFAReadFragment, dgMembershipFragment, dgMFAReadFragment}, f.actor.ID, nil, nil)
+		w := f.put(t, "role", f.lowRole, 0, dgHeld)
+		seen, _ := hook.Report()
+		f.requireRefused(t, w, before, fmt.Sprintf("enforcing=%v", enforcing))
+		assert.Equal(t, 2, seen,
+			"enforcing=%v: an enrollment read, then the probe, and no enrollment read in the probe", enforcing)
+		bodies[enforcing] = w.Body.String()
+	}
+	assert.Equal(t, bodies[false], bodies[true], "the refusal is identical with and without enforcement")
+}
+
+// RawChannelPermissions is ChannelPermissionsWithCandidate's beforeRaw for a
+// nil candidate, for every persona the probes ask about: the owner, a
+// role-granted Administrator, a member with a channel allow, a member with a
+// legacy channel bit-62 allow, and a non-member. It reads no enrollment, even
+// on an enforcing server.
+// Kills: the raw resolver drifting from the masked one's raw half (the owner
+// or Administrator bypass, the override fold), or reading the mask.
+func TestRawChannelPermissions_MatchesCandidateBeforeRaw(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	f := newDGFixture(t, ts, true)
+	testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, true)
+	resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.New("test"))
+	ctx := context.Background()
+
+	admin := ts.CreateTestUser(t, "dgad"+uuid.NewString()[:8])
+	ts.AddMemberToServer(t, f.serverID, admin.ID, "member")
+	grantPermToUser(t, ts, f.serverID, admin.ID, 4, dgBit62)
+	legacy := ts.CreateTestUser(t, "dgle"+uuid.NewString()[:8])
+	ts.AddMemberToServer(t, f.serverID, legacy.ID, "member")
+	ts.CreateLegacyChannelOverride(t, f.channelID, "user", legacy.ID, dgBit62, 0)
+	outsider := ts.CreateTestUser(t, "dgou"+uuid.NewString()[:8])
+
+	for name, userID := range map[string]string{
+		"owner": f.owner.ID, "administrator": admin.ID, "channel allow": f.actor.ID, "legacy bit 62": legacy.ID,
+	} {
+		want, _, _, err := resolver.ChannelPermissionsWithCandidate(ctx, ts.DB, f.serverID, userID, f.channelID, nil)
+		require.NoError(t, err, name)
+		countMFAReads(hook, userID)
+		got, err := resolver.RawChannelPermissions(ctx, hookedDB, f.serverID, userID, f.channelID)
+		reads, _ := hook.Report()
+		require.NoError(t, err, name)
+		assert.Equal(t, want, got, "%s: the raw value", name)
+		assert.Zero(t, reads, "%s: no enrollment read", name)
+	}
+	_, err := resolver.RawChannelPermissions(ctx, ts.DB, f.serverID, outsider.ID, f.channelID)
+	assert.ErrorIs(t, err, rbac.ErrNotMember, "a non-member")
+}

@@ -1882,10 +1882,13 @@ func (h *Handler) channelManageChannelsDenial(ctx context.Context, q permissionQ
 // bit 3 on channelID under holdsManageChannels once the MFA mask is lifted:
 // as the owner (whose raw value carries bit 3), through a role base that
 // holds bit 62 (the Administrator bypass), or through a raw channel value
-// that holds bit 3 without counting bit 62. A nil candidate proposes nothing,
-// so raw is the stored state before the mask. It runs only on a denial.
+// that holds bit 3 without counting bit 62. raw is the stored state before
+// the mask, from RawChannelPermissions, which reads no enrollment, so this
+// probe issues the same statements whether or not the server enforces MFA.
+// Raw-only is sound here because the probe only chooses between two refusals
+// after the masked check has denied. It runs only on a denial.
 func (h *Handler) enrollmentCouldGrantManageChannels(ctx context.Context, q permissionQuerier, serverID, channelID, userID string) (bool, error) {
-	raw, _, _, err := h.resolver.ChannelPermissionsWithCandidate(ctx, q, serverID, userID, channelID, nil)
+	raw, err := h.resolver.RawChannelPermissions(ctx, q, serverID, userID, channelID)
 	if errors.Is(err, rbac.ErrNotMember) {
 		return false, nil
 	}

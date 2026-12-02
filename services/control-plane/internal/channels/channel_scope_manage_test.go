@@ -9,6 +9,7 @@ package channels_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -18,6 +19,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 )
 
 const (
@@ -500,5 +502,50 @@ func TestServerScopeChannelRoutes_ChannelBit3AllowRefused(t *testing.T) {
 			scopeAssertForbidden(t, code, body, route.name)
 			assert.Equal(t, before, scopeServerChannelState(t, ts, f.serverID), "%s: nothing changes", route.name)
 		})
+	}
+}
+
+// scopeMFAReadFragment is in every policy-P1 enrollment read (stepup's
+// inlineMFAMethodsSQL), the statement MaskFor issues only on an enforcing
+// server.
+const scopeMFAReadFragment = "FROM user_mfa_webauthn WHERE user_id = $1"
+
+// The bit-3 refusal probe (enrollmentCouldGrantManageChannels) resolves raw
+// permissions without the MFA mask, so a member with no bit 3 anywhere is
+// refused by the same statements whether or not the server enforces MFA: no
+// enrollment read at all once the permissions are cached, on PATCH and DELETE.
+// Kills: the probe resolving through ChannelPermissionsWithCandidate, whose
+// MaskFor reads enrollment only on an enforcing server.
+func TestManageChannelsRefusal_RawBit3Probe_NoEnrollmentReadWithOrWithoutMFAEnforcement(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+
+	bodies := map[string]string{}
+	for _, enforcing := range []bool{false, true} {
+		f := newScopeFixture(t, ts)
+		testhelpers.SetServerMFAEnforcement(t, ts.DB, f.serverID, enforcing)
+		// Seeded generations let the warm-up's resolve publish (#3453
+		// seed-and-skip), so the masked pool check then reads Redis.
+		testhelpers.SeedPermissionGenerations(t, ts.Redis, f.serverID, f.plain.ID)
+		for _, method := range []string{http.MethodPatch, http.MethodDelete} {
+			what := fmt.Sprintf("%s, enforcing=%v", method, enforcing)
+			var body any
+			if method == http.MethodPatch {
+				body = scopeRename("probe-rename")
+			}
+			code, warm := scopeSend(ts, method, f.patchPath, body, f.plain)
+			scopeAssertForbidden(t, code, warm, what+": warm the permission cache")
+
+			hook.ArmArg([]string{scopeMFAReadFragment}, f.plain.ID, nil, nil)
+			code, refused := scopeSend(ts, method, f.patchPath, body, f.plain)
+			reads, _ := hook.Report()
+			scopeAssertForbidden(t, code, refused, what)
+			assert.Zero(t, reads, "%s: the refusal reads no enrollment", what)
+			if prior, ok := bodies[method]; ok {
+				assert.Equal(t, prior, refused, "%s: identical with and without enforcement", method)
+			}
+			bodies[method] = refused
+		}
+		assert.Equal(t, "gated", scopeChannelName(t, ts, f.channelID), "nothing written")
 	}
 }

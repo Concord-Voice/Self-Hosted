@@ -455,14 +455,17 @@ func (h *Handler) delegatedEntryDenial(ctx context.Context, q rowsQuerier, serve
 // bit 30 on channelID under lacksBit30 once the MFA mask is lifted: as the
 // owner (whose raw value, OwnerPermissions, carries bit 30), through a role
 // base that holds bit 62 (the Administrator bypass), or through a raw channel
-// value that holds bit 30 without counting bit 62. A nil candidate proposes
-// nothing, so raw is the stored state before the mask. A non-member, or a
-// channel outside the server (ErrChannelNotInServer wraps ErrNotMember),
-// cannot lift. It runs only on a denial, on the querier the denial came from.
+// value that holds bit 30 without counting bit 62. raw is the stored state
+// before the mask, from RawChannelPermissions, which reads no enrollment, so
+// this probe issues the same statements whether or not the server enforces
+// MFA. Raw-only is sound here because the probe only chooses between two
+// refusals after the masked entry check has denied. A non-member, or a channel
+// outside the server (ErrChannelNotInServer wraps ErrNotMember), cannot lift.
+// It runs only on a denial, on the querier the denial came from.
 func (h *Handler) enrollmentCouldGrantManagePermissions(
 	ctx context.Context, q rowsQuerier, serverID, channelID, actorID string,
 ) (bool, error) {
-	raw, _, _, err := h.resolver.ChannelPermissionsWithCandidate(ctx, q, serverID, actorID, channelID, nil)
+	raw, err := h.resolver.RawChannelPermissions(ctx, q, serverID, actorID, channelID)
 	if errors.Is(err, ErrNotMember) {
 		return false, nil
 	}

@@ -386,31 +386,86 @@ func (r *Resolver) conferrableChannelPermissions(
 func (r *Resolver) ChannelPermissionsWithCandidate(
 	ctx context.Context, q rowsQuerier, serverID, actorID, channelID string, candidate *candidateOverride,
 ) (beforeRaw, afterRaw, afterMasked Permission, err error) {
-	serverID, actorID, channelID, err = canonicalPermissionIDs(serverID, actorID, channelID)
+	in, err := readChannelResolveInputs(ctx, q, serverID, actorID, channelID, MaskFor)
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	basePerms, isOwner, mask, err := r.resolveServerPermissions(ctx, q, serverID, actorID)
+	if in.bypass {
+		return in.base, in.base, in.mask.Apply(in.base), nil
+	}
+	proposed, err := withCandidateOverride(ctx, q, in.channelID, in.userID, in.stored, candidate)
 	if err != nil {
 		return 0, 0, 0, err
+	}
+	beforeRaw = foldChannelOverrideRows(in.stored).apply(in.base)
+	afterRaw = foldChannelOverrideRows(proposed).apply(in.base)
+	return beforeRaw, afterRaw, in.mask.Apply(afterRaw), nil
+}
+
+// RawChannelPermissions is the member's RAW permissions on channelID on q:
+// ChannelPermissionsWithCandidate's beforeRaw for a nil candidate, through the
+// same reads, minus the MFA mask and the enrollment read behind it. MaskFor
+// reads enrollment only on an enforcing server, so a resolve that reads the
+// mask issues different statements depending on the server's setting; this one
+// issues the same statements either way.
+//
+// It is for refuse-only probes that run after a masked check has already
+// denied, to choose which refusal to give: a mask only removes bits, so a bit
+// missing from the raw value is missing from the masked one too. It must never
+// authorize anything; the masked check stays the authority. A non-member, or a
+// channel of another server, is ErrNotMember (ErrChannelNotInServer wraps it).
+func (r *Resolver) RawChannelPermissions(ctx context.Context, q rowsQuerier, serverID, userID, channelID string) (Permission, error) {
+	in, err := readChannelResolveInputs(ctx, q, serverID, userID, channelID, skipMFAMask)
+	if err != nil {
+		return 0, err
+	}
+	if in.bypass {
+		return in.base, nil
+	}
+	return foldChannelOverrideRows(in.stored).apply(in.base), nil
+}
+
+// channelResolveInputs is what ChannelPermissionsWithCandidate and
+// RawChannelPermissions read before they fold: the canonical ids, the raw
+// base, whether the owner or Administrator bypass applies, the mask, and the
+// stored override rows that apply to the member (none under the bypass).
+type channelResolveInputs struct {
+	userID, channelID string
+	base              Permission
+	bypass            bool
+	mask              MFAMask
+	stored            []channelOverrideRow
+}
+
+// readChannelResolveInputs is the one read path of the two resolvers above,
+// on q. readMask is MaskFor for the masked resolver and skipMFAMask for the raw
+// one; nothing else differs between them.
+func readChannelResolveInputs(
+	ctx context.Context, q rowsQuerier, serverID, userID, channelID string, readMask maskReader,
+) (channelResolveInputs, error) {
+	var in channelResolveInputs
+	serverID, userID, channelID, err := canonicalPermissionIDs(serverID, userID, channelID)
+	if err != nil {
+		return in, err
+	}
+	in.userID, in.channelID = userID, channelID
+	var isOwner bool
+	in.base, isOwner, in.mask, err = resolveServerPermissionsWith(ctx, q, serverID, userID, readMask)
+	if err != nil {
+		return in, err
 	}
 	if err := requireChannelsInServer(ctx, q, serverID, []string{channelID}); err != nil {
-		return 0, 0, 0, err
+		return in, err
 	}
-	if isOwner || basePerms.Has(PermAdministrator) {
-		return basePerms, basePerms, mask.Apply(basePerms), nil
+	// The bypass reads the RAW base, as in ResolveChannelPermissionsTx.
+	in.bypass = isOwner || in.base.Has(PermAdministrator)
+	if in.bypass {
+		return in, nil
 	}
-	stored, err := readActorChannelOverrideRows(ctx, q, channelID, actorID)
-	if err != nil {
-		return 0, 0, 0, fmt.Errorf("failed to apply channel overrides: %w", err)
+	if in.stored, err = readActorChannelOverrideRows(ctx, q, channelID, userID); err != nil {
+		return in, fmt.Errorf("failed to apply channel overrides: %w", err)
 	}
-	proposed, err := withCandidateOverride(ctx, q, channelID, actorID, stored, candidate)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	beforeRaw = foldChannelOverrideRows(stored).apply(basePerms)
-	afterRaw = foldChannelOverrideRows(proposed).apply(basePerms)
-	return beforeRaw, afterRaw, mask.Apply(afterRaw), nil
+	return in, nil
 }
 
 // ResolveEffectivePermissionsForChannelsFresh resolves a member's effective
@@ -591,6 +646,25 @@ const serverOwnerQuery = `SELECT owner_id, enforce_mfa_dangerous_actions FROM se
 // enforce costs exactly the statements it did before #3453; MaskFor then runs
 // on the SAME querier, which is the caller's transaction or snapshot.
 func (r *Resolver) resolveServerPermissions(ctx context.Context, db rowQuerier, serverID, userID string) (Permission, bool, MFAMask, error) {
+	return resolveServerPermissionsWith(ctx, db, serverID, userID, MaskFor)
+}
+
+// maskReader reads the MFA mask a resolve applies at its exit. MaskFor is the
+// reader every masked entry point uses; skipMFAMask is RawChannelPermissions'.
+type maskReader func(ctx context.Context, q rowQuerier, userID string, enforcing bool) (MFAMask, error)
+
+// skipMFAMask reads nothing and returns the zero mask, which masks nothing. It
+// is for a raw-only resolve, whose statements must not depend on whether the
+// server enforces MFA.
+func skipMFAMask(context.Context, rowQuerier, string, bool) (MFAMask, error) {
+	return MFAMask{}, nil
+}
+
+// resolveServerPermissionsWith is resolveServerPermissions with the mask read
+// by readMask, at the same point in the same statement order.
+func resolveServerPermissionsWith(
+	ctx context.Context, db rowQuerier, serverID, userID string, readMask maskReader,
+) (Permission, bool, MFAMask, error) {
 	// Verify server membership.
 	var isMember bool
 	memberQuery := `SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`
@@ -607,7 +681,7 @@ func (r *Resolver) resolveServerPermissions(ctx context.Context, db rowQuerier, 
 	if err := db.QueryRowContext(ctx, serverOwnerQuery, serverID).Scan(&ownerID, &enforcing); err != nil {
 		return 0, false, MFAMask{}, ownerReadError(err)
 	}
-	mask, err := MaskFor(ctx, db, userID, enforcing)
+	mask, err := readMask(ctx, db, userID, enforcing)
 	if err != nil {
 		return 0, false, MFAMask{}, err
 	}
