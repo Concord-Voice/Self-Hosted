@@ -6,12 +6,30 @@ until it passes the fresh-host acceptance in
 [selfhost-public-acceptance.md](selfhost-public-acceptance.md): v0.3.0 was
 published before that acceptance, so its docs say install is unsupported.
 
+The original unpublished tags for `v0.4.0`, `v0.4.1-beta.1`, and `v0.4.1`
+were unsigned. Their original archive assets carry verified GitHub build
+attestations. The [version-tag ruleset](https://github.com/Concord-Voice/Self-Hosted/rules/26588514)
+protects version refs from updates and deletion. **Publish Self-Hosted**
+checks the verified asset digests and leaves the Git tag in place.
+
 ## v0.4.0 publication decision
 
-**2026-11-30 — HOLD.** Keep v0.4.0 in draft until
-[#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) passes.
+**2026-12-01 — HOLD.** The first official release is v0.4.0 from the
+approved cumulative source on protected `main`. Keep it unpublished until the
+new signed tag, its exact attested archive, and the
+[#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) acceptance
+receipts agree. v0.4.1 and v0.4.1-beta.1 remain unpublished and require
+separate release decisions.
 
-- Tag `v0.4.0` points to `6a7dd8fa15611ca1ba6ae2e6a1ad0c6d3ea963f2`.
+The original v0.4.0 tag and draft are held as historical evidence. Before
+replacing that unsigned tag, preserve and verify its exact identity and
+evidence. Use the reviewed rule change scoped to that one unpublished tag
+and restore the normal tag protection immediately after replacement.
+Keep the original draft in place during exact-archive acceptance. Treat any
+instance installed from a later draft as a separate rehearsal host. The
+predecessor for v0.4.0 upgrade acceptance is v0.3.0.
+
+- The original `v0.4.0` tag pointed to `6a7dd8fa15611ca1ba6ae2e6a1ad0c6d3ea963f2`.
 - The SHA-256 of `concord-selfhost-0.4.0.tar.gz` is
   `eac78c0cd14f9bc2628214c5fd8bb5af225954c6243a9b7996a141fa240e7163`.
   The archive, manifest, checksums, and SBOM passed attestation verification
@@ -35,19 +53,18 @@ each observation to the archive digest.
 The installer, ingress, and firewall receipts are retained in the private
 release-evidence directory under `selfhost74-v0.4.0-2026-11-30`.
 
-`v0.4.0` cannot satisfy the client-pair gate: its tagged source contains the
-media-frame v6 constant but predates the owned-server preview introduced by
-[#297](https://github.com/Concord-Voice/Self-Hosted/pull/297). That is only
-source preflight evidence; it neither changes this hold nor authorizes a tag,
-archive, draft, or publication update.
+The original v0.4.0 archive cannot satisfy the client-pair gate. Its source
+contains the media-frame v6 constant and predates the owned-server preview
+introduced by [#297](https://github.com/Concord-Voice/Self-Hosted/pull/297).
+Run client acceptance again on the corrected exact archive.
 
 After the guest bootstrap fix, the protected Ubuntu retest reached the
 installer and produced a validated failure receipt for the same archive.
-[Retest `46471959338`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46471959338/attempts/1).
+[Retest `46471959338`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46471959338/attempts/1) · [Validated receipt `15403753787`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46471959338/artifacts/15403753787).
 
 ## v0.4.1-beta.1 publication decision
 
-**2026-11-30 — HOLD.** Keep the beta in draft until
+**2026-12-01 — HOLD.** Keep the beta in draft until
 [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74) passes.
 Release-Ops verified the candidate and created the GitHub draft.
 
@@ -68,12 +85,30 @@ Release-Ops verified the candidate and created the GitHub draft.
 
 | Acceptance check | Result |
 |---|---|
-| Protected-main Ubuntu 24.04 amd64 acceptance | Failed at `render/port_posture` with `COMMAND_FAILED` after the host prerequisites and invalid installer input checks passed. The cause is unverified. The run recorded no runtime checks. [Run `46479359118`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/attempts/1) · [Validated failure artifact `15406789905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/artifacts/15406789905) |
+| Protected-main Ubuntu 24.04 amd64 acceptance with KVM | The exact attested beta passed all 28 local checks, including the installer, rendered and live port posture, nginx routes, and the served TURN TLS leaf. The shipped wrapper passed health, scoped logs, stop/up and down/up with database row retention. Plain `down` preserved the named volumes. [Run `46692867357`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46692867357/attempts/1) · [Validated receipt `15513869830`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46692867357/artifacts/15513869830) |
+| First protected-main Ubuntu 24.04 amd64 attempt | Failed at `render/port_posture` with `COMMAND_FAILED` after the host prerequisites and invalid installer input checks passed. The cause is unverified. The run recorded no runtime checks. [Run `46479359118`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/attempts/1) · [Validated failure artifact `15406789905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46479359118/artifacts/15406789905) |
 | Local Ubuntu 24.04 arm64 installer | The exact archive passed preflight, rejected invalid input, wrote a mode-0600 `.env`, and refused immediate reinstall without changing it. The VM initially had a DNS client occupying a required UDP port. Reserving the media UDP ranges for application listeners and releasing the existing DNS socket cleared the conflict. |
 | Local runtime and Desktop | All seven services started on a 16 GiB VM. Verified nginx API and media signaling, media readiness protocol 4, and the served coturn TLS leaf. Two isolated dev clients selected Self-Hosted and reached sign-in. |
+| Fresh local Ubuntu 24.04 arm64 lifecycle | A separate VM booted from a signed stock image with no existing containers, images, or volumes. With 12 GiB, Docker 29.9.3, Compose 5.5.0, and guest-only UDP reservations, the exact archive passed install, health, status, scoped logs, and STUN. The current protocol-4 observer verified local ingress and the served TURN TLS leaf. Both restart paths preserved the test database row. Plain `down` preserved all four named volumes. Final `down` removed all seven project containers and the observed media and TURN UDP mappings. The VM shut down. |
+| Local same-version backup and recovery | A disposable clone of the passing baseline used the shipped wrapper to back up the exact beta. The backup matched its manifest and the encrypted off-guest copy verified. The wrapper restored the test PostgreSQL row and bundled MinIO object, rotated the signing secret, and returned healthy control-plane and media services. Earlier attempts on a reused rehearsal clone stopped at media readiness. The separate [local archive pair rehearsal](#local-archive-pair-rehearsal) covers the update to v0.4.1. |
+| Local WebSocket budget configuration | The exact beta's bundled control-plane process received one `false`/`100` pair from the durable configuration despite conflicting launcher values. Isolated runs of the same image rejected invalid nonempty values. BYO storage was checked at render time. Public activation and rollback remain open. |
 | Local firewall and temporary ingress | UFW was active with the documented rules and scoped SSH. IPv4 Docker DNAT carried the expected media and TURN ports. The app HTTP ports were loopback-only, and datastore ports were unpublished. A temporary Cloudflare hostname resolved publicly and returned both nginx and control-plane HTTPS health. The tunnel was stopped. |
+| Local routed ingress and firewall | With default-deny UFW active in a disposable VM, an isolated routed peer verified the expected HTTP redirect, HTTPS API and media polling, STUN, and the TURN TLS leaf. SSH, direct application ports, and datastore ports were inaccessible from that peer. Media polling passed after the readiness check. The shipped teardown removed the guest stack. |
+| Local authenticated TURN relay | The installed coturn accepted authenticated allocations over UDP and TCP. Each client transport carried three UDP test datagrams and replies with zero loss after the isolated peer gained a return route to coturn's original container address. The shipped coturn configuration stayed in use. |
+| Local SMTP and API sign-in | Two synthetic accounts registered over verified nginx HTTPS, received codes over authenticated STARTTLS, confirmed email, and signed in with separate sessions. The disposable control plane used its original image and binary with a test CA mount and a hostname entry for the local mail sink. |
+| Local signed Desktop pair | Two signed Desktop v0.4.1 ARM64 clients chose Self-Hosted in separate Ubuntu user sessions on the exact beta. Each trusted the guest-only CA, registered through Desktop, confirmed email through the local SMTP sink, and signed out and back in. After one client redeemed a one-use invite, both joined the same two-participant voice room and showed the E2EE indicator. The receiver detected five of five synthetic audio bursts in each direction and zero of five while each sender was muted. The guest was shut down and removed. |
+| Desktop and pending-email preflight | Source review identified the earlier custom API and media origins that Desktop v0.4.0 and v0.4.1 exclude from the renderer connection policy. The beta's local password registration verifies email before issuing a session, and no qualifying legacy pending-email account was available. The public Desktop checks and the authenticated pending-email preview remain open. [Desktop review](https://github.com/Concord-Voice/Desktop/pull/206) |
 | Public ingress and firewall | Awaiting reviewed ingress evidence and provider firewall, NAT, DNS, and external listener observations on a disposable public host. |
 | Public lifecycle | Awaiting the remaining [public acceptance checks](selfhost-public-acceptance.md), including Desktop client checks and an archive update, backup, and recovery rehearsal. |
+
+The local Desktop pair used the ARM64 package
+`concord-voice_0.4.1_linux-arm64.deb`. Its detached Ed25519 signature verified
+against the release key, and the package SHA-256 was
+`440b691b617c512b0643dc3dcb4e23b3a4af00c0204de634ffb31daa6eddd8b2`.
+The retained private receipt is `ubuntu-arm64-packaged-desktop-pair.json`
+with SHA-256 `0d8be325125d5ee1ca082576bbcbb9576b7f022284e50e94b61f5371b4042c23`.
+The test CA was trusted in Ubuntu, Node, and each client's Chromium trust
+store. Public system-CA trust and the selected ICE paths were unobserved.
 
 The protected retest of the same beta archive used workflow source
 `d4481d90612d7d2d42df2376cfb22b564fdd474b` after
@@ -117,12 +152,78 @@ The installer, rendered port checks, local TLS provisioning, and stock nginx
 activation passed. Startup advanced past the previous dependency-stage halt.
 The receipt records `observe/startup_mp_liveness` as the last startup phase
 and `observe/startup_timeout` when the shared guest budget expired. Media-plane
-state and the cause remain unverified. Fresh-host acceptance remains open, and
-publication stays on hold under [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74).
+state and the cause remain unverified for that attempt.
 [Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46553385894/attempts/1) · [Validated receipt `15450608535`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46553385894/artifacts/15450608535)
+
+Protected retest `46587547482`, attempt 1, tested the same attested beta archive
+using workflow source `8b8362e989a1420402abcea3a1323d51d028c3ac`. Ten host, tool,
+and preparation checks passed. The shared startup budget expired with the
+media image build as the last reported phase. The receipt records
+`observe/startup_mp_build` and `observe/startup_timeout`. The exact command at
+timeout remains unverified for that attempt.
+[Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46587547482/attempts/1) · [Validated receipt `15466369064`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46587547482/artifacts/15466369064)
+
+Protected retest `46615176310`, attempt 1, used workflow source
+`0d78b335106829619c62230f19dd0e8f8ef8b43c` for the same attested beta archive.
+Ten host, tool, and preparation checks passed. Startup exhausted its budget
+with media image build as the last reported phase and `npm ci` as the last
+recognized BuildKit progress line. The receipt records `observe/startup_mp_build`,
+`observe/startup_mp_progress_npm_ci`, and `observe/startup_timeout`. The active
+command and cause at timeout remain unverified for that attempt.
+[Protected retest](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46615176310/attempts/1) · [Validated receipt `15484712905`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46615176310/artifacts/15484712905)
+
+The successful KVM retest ran protected workflow source
+`34bc89c1b200992354f1b57ecb57817b27a58f0c` with Docker 29.9.2 and Compose
+5.5.0. The downloaded receipt matched all 13 expected identity fields for
+the beta build and protected workflow attempt. Its `evidence.json` SHA-256
+is `36ff5de50e2c4e30b0f67c3a06f6d38933886c5c5b61ad9a30b9c321892f98b4`.
+The receipt records `public_checks` as `UNVERIFIED`. The beta's publication
+decision remains HOLD under [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74).
 
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
+
+## v0.4.1 publication decision
+
+**2026-12-01 — HOLD.** Keep the stable v0.4.1 draft on hold. Each candidate
+requires its own protected acceptance and reviewed public evidence under
+[#74](https://github.com/Concord-Voice/Self-Hosted/issues/74).
+
+- Tag `v0.4.1` points to `3ec97651ba53ab5b8a4d0d9d77e680c28062cddf`.
+  The official archive SHA-256 is
+  `32c9bd1e0d4b8171584d201a585cb1ec69495fd8f9a8568e4a44545b6ebb2ffd`.
+  [Build `46567093659`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567093659/attempts/1) · [Artifact `15447778959`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567093659/artifacts/15447778959).
+- The exact archive passed host, installer, Compose, and local TLS preparation
+  checks. The guest exhausted its startup budget with the media-plane image
+  build as the last reported phase. Its receipt records
+  `observe/startup_mp_build` followed by `observe/startup_timeout`. Public
+  checks remain unverified.
+  [Run `46567377272`, attempt 1](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567377272/attempts/1) · [Validated receipt `15457208564`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46567377272/artifacts/15457208564).
+- The Media Plane production lockfile in all three held archives pins
+  Engine.IO `6.6.11`. The patched dependency entered `main` after the tags
+  were created.
+  [Dependency fix #520](https://github.com/Concord-Voice/Self-Hosted/pull/520).
+
+### Local archive pair rehearsal
+
+In a disposable Ubuntu 24.04 arm64 VM, the attested `v0.4.1-beta.1` install
+backed up its data, then upgraded to the attested `v0.4.1` archive at the
+original path. All four build assets for each release passed attestation
+verification. Both archive payloads matched their tagged trees. The host copy
+of the encrypted backup matched the guest export's SHA-256.
+
+The stable install used its pinned MinIO image and retained clean schema 209,
+all four named volumes, a test PostgreSQL row, and a MinIO object. After the
+test changed the row and object on stable, the exact beta's restore recovered
+their original values, rotated the JWT secret, and preserved the other
+environment bytes. The restored beta passed local health and ingress checks.
+The shipped teardown and VM removal were verified.
+
+The private release-evidence directory retains
+`selfhost74-beta-readiness/local-beta-to-stable-archive-update-recovery.json`
+and the matching pair provenance. The rehearsal covers this same-schema pair.
+Public-host recovery, client sign-in after recovery, and the migration-bearing
+upgrade from v0.3.0 remain open.
 
 ## What the tag builds
 
@@ -167,15 +268,27 @@ Use [self-host archive update and recovery](selfhost-archive-update.md) to
 rehearse and record the exact prior and target pair for the update gate.
 
 1. Merge the `VERSION` change and its `CHANGELOG.md` section to `main`.
-2. Tag that `main` commit, for example
-   `git tag -s "v$(tr -d '[:space:]' < VERSION)" <sha>`, and push the tag.
-3. The Release Trigger App reports the successful run to the release
-   pipeline, which checks each file's attestation against this workflow at
-   the tag and SHA, then opens an **unsigned draft** release.
-4. Keep the draft on hold until the exact attested archive passes the fresh-host
-   and public acceptance checklist. Record the evidence and decision before
-   dispatching **Publish Self-Hosted** in Release-Ops. The publisher verifies
-   the uploaded asset digests and publishes a beta as a GitHub prerelease.
+2. Dispatch **Sign Self-Hosted Tag** from protected Release-Ops `main` for the
+   exact Self-Hosted `main` commit. The protected workflow signs as the
+   organization release identity. Verify the
+   signed annotated object using the protected Release-Ops public key pin.
+   For the first official v0.4.0, follow the tag replacement in the
+   [v0.4.0 decision](#v040-publication-decision). The Publisher App writes
+   the authorized ref. Confirm the remote tag object and commit, and verify
+   the signature again after readback. Release-Ops verifies that object
+   before publishing the archive. The pinned verifier lives in Release-Ops.
+3. The Release Trigger App reports the successful build to Release-Ops
+   **Verify**. For a new tag with no release record, Verify checks each file's
+   attestation at the tag and SHA and opens a draft release. For the first
+   official v0.4.0, Verify refuses while the original draft exists. Use the
+   corrected build's attested artifacts for fresh-host and public acceptance
+   while retaining that draft.
+4. Record the acceptance evidence and decision. For v0.4.0, preserve the
+   historical draft metadata and assets and complete the reviewed draft
+   reconciliation. Rerun **Verify** for the corrected build and confirm one
+   draft with the matching attested SBOM. Dispatch **Publish Self-Hosted**
+   in Release-Ops only after these checks pass. The publisher verifies the
+   uploaded asset digests and publishes a beta as a GitHub prerelease.
 
 ## Checking a bundle by hand
 
@@ -209,12 +322,17 @@ genuine.
 
 ## Failures
 
+The version-tag ruleset also protects failed candidates. An eligible tag has
+an unused name that matches `VERSION` at the intended protected `main` commit.
+Keep the failed candidate on hold if its tag is already present. Use the
+version and changelog procedure above when preparing an unused version.
+
 | Symptom | Cause | Action |
 |---|---|---|
-| `tag vX does not match VERSION Y` | The tag and `VERSION` differ | Delete the tag and tag the commit whose `VERSION` matches. |
-| `<sha> is not on main` | Tagged a branch commit | Tag the merged commit on `main`. |
+| `tag vX does not match VERSION Y` | The tag and `VERSION` differ | Hold the candidate. Check the intended release version against `VERSION` at the exact `main` commit before cutting an eligible tag. |
+| `<sha> is not on main` | Tagged a branch commit | Hold the candidate. Check that the intended source commit is on protected `main` before cutting an eligible tag. |
 | `VERSION must be one X.Y.Z or X.Y.Z-beta.N line` | `VERSION` uses an unsupported format or exceeds 32 characters | Fix `VERSION` through a PR. |
-| `<file>.cdx.json: missing npm …` or `missing golang …` | syft did not catalog a locked package (a syft upgrade or a config change) | Fix the syft version or options in `release.yml` through a PR, then re-tag. |
+| `<file>.cdx.json: missing npm …` or `missing golang …` | syft did not catalog a locked package (a syft upgrade or a config change) | Hold the candidate. Fix the syft version or options in `release.yml` through a PR. The next eligible tag must include the merged fix. |
 | `cannot check: … replace is not modelled` or `lockfile version … is not 2 or 3` | A `go.mod` `replace` or an old lockfile in the tree | Extend `check-selfhost-sbom.py` to model it, through a PR. |
 | `sha256sum: WARNING: 1 computed checksum did NOT match` in the SBOM job | The syft download does not match the pinned checksum | Do not change the checksum to the new value. Check the syft release, then pin a version and checksum through a PR. |
 | `selfhost bundle refused: unsafe payload type/link` | A tracked symlink or special file | Remove it from the tree through a PR. |
