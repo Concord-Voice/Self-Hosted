@@ -1142,8 +1142,8 @@ const dgMembershipFragment = "FROM server_members WHERE server_id = $1 AND user_
 // permissions without the MFA mask, so a member who lacks bit 30 on the
 // channel is refused the same way, with the probe reading no enrollment,
 // whether or not the server enforces MFA. On this refusal the statements run:
-// the server-scope bit-3 check (whose masked resolve reads enrollment only
-// when the server enforces), EnrollmentDenial's server-scope check (one
+// the server-scope bit-3 check (whose masked resolve reads enrollment on every
+// server, MaskFor's equal work), EnrollmentDenial's server-scope check (one
 // enrollment read, every time, A.7), then the probe, which starts with the
 // membership check. The hook counts an enrollment read, that membership check,
 // and an enrollment read after it: 3 means the probe read enrollment.
@@ -1151,8 +1151,8 @@ const dgMembershipFragment = "FROM server_members WHERE server_id = $1 AND user_
 // Why 2 is the expected count with enforcement off as well as on: the first
 // fragment always has a match before the probe, because EnrollmentDenial's
 // server-scope check (readEnrollmentDenialState) reads enrollment on every
-// denial whatever the server's setting (A.7); on an enforcing server the
-// masked bit-3 resolve may match it earlier. The second fragment is the probe's
+// denial whatever the server's setting (A.7), and the masked bit-3 resolve
+// may match it earlier. The second fragment is the probe's
 // own membership check, the first one after either read. Nothing on this
 // refusal reads enrollment after the probe starts, so the third never matches
 // unless the probe reads it. The probe is unexported and this package's tests

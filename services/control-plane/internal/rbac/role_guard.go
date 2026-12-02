@@ -274,9 +274,9 @@ func (h *Handler) authorizeRoleMutationTx(
 // waves the request into withAuthorityCapture, which fails the SAME
 // unauthorized request 403-below-bound / 500-above-bound depending on how many
 // channels the target holds, disclosing aggregate voice occupancy. Masking
-// ActorBasePermissions here before the subset comparison closes it with no
-// additional round trip on a non-enforcing server, because MaskFor issues no
-// query when its enforcing argument is false.
+// ActorBasePermissions here before the subset comparison closes it at the cost
+// of MaskFor's one enrollment read, which runs whether or not the server
+// enforces, so the pre-check's work does not depend on the setting.
 func (h *Handler) preCheckRoleMutation(
 	ctx context.Context, serverID, actorID, roleID string,
 	mode conferredMode, requested int64,
@@ -317,9 +317,9 @@ func (h *Handler) preCheckRoleMutation(
 		return h.preCheckOwnerConferral(ctx, serverID, actorID, roleID, mode, res)
 	}
 
-	// MFA mask (#3453). MaskFor issues no query when EnforceMFADangerousActions
-	// is false, so a non-enforcing server's pre-check pays no extra round trip.
-	// A read error here follows the SAME fail-open rule as the guard read above:
+	// MFA mask (#3453). MaskFor reads enrollment whether or not
+	// EnforceMFADangerousActions is set, so the pre-check's statements do not
+	// depend on it. A read error here follows the SAME fail-open rule as the guard read above:
 	// it can only ever save work, never grant it, because the authoritative
 	// in-tx guard re-decides through an already-masked ResolveServerPermissionsTx.
 	mask, err := MaskFor(ctx, h.db, actorID, res.EnforceMFADangerousActions)

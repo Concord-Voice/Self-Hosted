@@ -404,10 +404,9 @@ func (r *Resolver) ChannelPermissionsWithCandidate(
 
 // RawChannelPermissions is the member's RAW permissions on channelID on q:
 // ChannelPermissionsWithCandidate's beforeRaw for a nil candidate, through the
-// same reads, minus the MFA mask and the enrollment read behind it. MaskFor
-// reads enrollment only on an enforcing server, so a resolve that reads the
-// mask issues different statements depending on the server's setting; this one
-// issues the same statements either way.
+// same reads, minus the MFA mask and the enrollment read behind it. It issues
+// the same statements whether or not the server enforces MFA, as a masked
+// resolve does since MaskFor reads enrollment on every server.
 //
 // It is for refuse-only probes that run after a masked check has already
 // denied, to choose which refusal to give: a mask only removes bits, so a bit
@@ -642,9 +641,9 @@ const serverOwnerQuery = `SELECT owner_id, enforce_mfa_dangerous_actions FROM se
 // whether they own the server, and the MFA mask their entry point applies at
 // its exit. It never masks: the caller's bypass decisions read the raw value.
 //
-// The enforcement flag rides the owner query, so a server that does not
-// enforce costs exactly the statements it did before #3453; MaskFor then runs
-// on the SAME querier, which is the caller's transaction or snapshot.
+// The enforcement flag rides the owner query; MaskFor then runs on the SAME
+// querier, which is the caller's transaction or snapshot, and reads enrollment
+// whether or not the server enforces, so the statements are the same either way.
 func (r *Resolver) resolveServerPermissions(ctx context.Context, db rowQuerier, serverID, userID string) (Permission, bool, MFAMask, error) {
 	return resolveServerPermissionsWith(ctx, db, serverID, userID, MaskFor)
 }

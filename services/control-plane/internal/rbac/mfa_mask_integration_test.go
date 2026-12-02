@@ -164,9 +164,13 @@ func TestMFAMask_EnforcingServerEntryPoints(t *testing.T) {
 	}
 }
 
-// The statement-count half of I2 (plan C-1), observed through the one entry
-// point that accepts a querier. A server that does not enforce issues exactly
-// the statements it did before #3453; enforcing adds the one P1 read.
+// Equal work (the #1240 rule; Mark, 2026-12-02, superseding I2 / C-1): a
+// masked resolve issues the same statements, in the same order, whether or not
+// the server enforces MFA, so its database work does not disclose the setting.
+// Observed through the one entry point that accepts a querier, for a member, the
+// owner, and a non-member (who stops at the membership check, before MaskFor).
+// Kills: MaskFor skipping its P1 read when the server does not enforce (the
+// non-enforcing traces lose that statement).
 func TestMFAMask_StatementCounts(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	r := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.New("test"))
@@ -174,39 +178,57 @@ func TestMFAMask_StatementCounts(t *testing.T) {
 
 	owner := ts.CreateTestUser(t, "mfacountowner")
 	member := ts.CreateTestUser(t, "mfacountmember")
+	outsider := ts.CreateTestUser(t, "mfacountoutsider")
 	serverID := ts.CreateTestServer(t, owner.ID, "MFA Count")
 	ts.AddMemberToServer(t, serverID, member.ID, "member")
 
-	count := func(userID string) int {
+	trace := func(userID string) ([]string, error) {
 		t.Helper()
 		tx, err := ts.DB.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer func() { require.NoError(t, tx.Rollback()) }()
-		q := &countingQuerier{inner: tx}
+		q := &recordingQuerier{inner: tx, failAt: -1}
 		_, err = r.ResolveServerPermissionsTx(ctx, q, serverID, userID)
-		require.NoError(t, err)
-		return q.statements
+		return q.statements, err
+	}
+	traces := func() map[string][]string {
+		t.Helper()
+		out := map[string][]string{}
+		for name, userID := range map[string]string{"member": member.ID, "owner": owner.ID} {
+			stmts, err := trace(userID)
+			require.NoError(t, err, name)
+			out[name] = stmts
+		}
+		stmts, err := trace(outsider.ID)
+		require.ErrorIs(t, err, rbac.ErrNotMember)
+		out["non-member"] = stmts
+		return out
 	}
 
-	// Off: membership, owner+flag, BIT_OR for a member; no BIT_OR for the owner.
-	assert.Equal(t, 3, count(member.ID), "non-enforcing member")
-	assert.Equal(t, 2, count(owner.ID), "non-enforcing owner")
+	off := traces()
+	// Membership, owner+flag, the P1 read, then BIT_OR for a member; no BIT_OR
+	// for the owner; a non-member stops at the membership check.
+	assert.Len(t, off["member"], 4, "non-enforcing member")
+	assert.Len(t, off["owner"], 3, "non-enforcing owner")
+	assert.Len(t, off["non-member"], 1, "non-enforcing non-member")
 
 	enforceMFA(t, ts, serverID)
-	assert.Equal(t, 4, count(member.ID), "enforcing member adds the P1 read")
-	assert.Equal(t, 3, count(owner.ID), "enforcing owner adds the P1 read")
+	on := traces()
+	for name := range off {
+		assert.Equal(t, off[name], on[name], "%s: the same statements, in the same order", name)
+	}
 
-	// MaskFor alone: no statement unless enforcing.
+	// MaskFor alone: one statement either way; only the enforcing mask binds.
 	q := &countingQuerier{inner: ts.DB}
 	mask, err := rbac.MaskFor(ctx, q, member.ID, false)
 	require.NoError(t, err)
 	assert.Equal(t, rbac.MFAMask{}, mask)
-	assert.Zero(t, q.statements, "MaskFor must not query when the server does not enforce")
+	assert.Equal(t, 1, q.statements, "MaskFor reads enrollment when the server does not enforce")
 
 	mask, err = rbac.MaskFor(ctx, q, member.ID, true)
 	require.NoError(t, err)
 	assert.Equal(t, rbac.MFAMask{Enforcing: true, Enrolled: false}, mask)
-	assert.Equal(t, 1, q.statements)
+	assert.Equal(t, 2, q.statements)
 
 	enrollWebAuthn(t, ts, member.ID)
 	mask, err = rbac.MaskFor(ctx, q, member.ID, true)

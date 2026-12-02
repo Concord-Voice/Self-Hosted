@@ -196,19 +196,30 @@ func (m MFAMask) Apply(p Permission) Permission {
 	return p &^ DangerousPermissions
 }
 
-// MaskFor reads userID's MFA enrollment when, and only when, the server
-// enforces. A non-enforcing server issues no statement, which is what keeps the
-// resolver's statement count unchanged when enforcement is off (spec I2, C-1).
+// MaskFor reads userID's MFA enrollment on every call, whether or not the
+// server enforces, so a masked resolve issues the same statements either way
+// and its work cannot disclose the server's setting (the #1240 equal-work
+// rule). This supersedes spec I2 / C-1, which kept a non-enforcing server's
+// resolve one statement shorter (Mark, 2026-12-02). A non-enforcing server
+// gets the zero mask whatever the read returned.
 //
 // Enrollment is policy P1, read through stepup.InlineMFAMethods so P1 has one
-// definition. A read error is returned wrapped AND with the restrictive mask
-// (enforcing, not enrolled) beside it, so a caller that logs the error and
-// carries on still fails closed on the permission.
+// definition. On an enforcing server a read error is returned wrapped AND with
+// the restrictive mask (enforcing, not enrolled) beside it, so a caller that
+// logs the error and carries on still fails closed on the permission.
 func MaskFor(ctx context.Context, q rowQuerier, userID string, enforcing bool) (MFAMask, error) {
+	methods, err := stepup.InlineMFAMethods(ctx, q, userID)
 	if !enforcing {
+		if err != nil {
+			// Ignored on purpose: the zero mask applies whatever enrollment is,
+			// so the error changes no answer, and returning it would make every
+			// permission resolve on a non-enforcing server fail whenever
+			// enrollment cannot be read, an availability dependency for a value
+			// that is not used. The read ran, so the work stayed equal.
+			return MFAMask{}, nil //nolint:nilerr // deliberate, see above
+		}
 		return MFAMask{}, nil
 	}
-	methods, err := stepup.InlineMFAMethods(ctx, q, userID)
 	if err != nil {
 		return MFAMask{Enforcing: true}, fmt.Errorf("resolve MFA enrollment: %w", err)
 	}
