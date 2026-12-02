@@ -3678,6 +3678,24 @@ func (h *Handler) revalidateServerSubscribers(serverID string) {
 	h.hub.RevalidateServerSubscriptions(serverUUID)
 }
 
+// authorizeCategoryOverrideRead is the authority to read a category's
+// overrides, shared by ListCategoryOverrides and GetCategoryOverrideEffective
+// (Security#71 §7.3): server-scope Manage Channels only. On refusal it writes
+// the 403 or 500 and returns false.
+func (h *Handler) authorizeCategoryOverrideRead(c *gin.Context, serverID, userID string) bool {
+	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
+	if permErr != nil {
+		h.log.Error(errMsgFailedCheckPermissions, "error", permErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
+		return false
+	}
+	if !hasPerm {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+		return false
+	}
+	return true
+}
+
 // ListCategoryOverrides returns all permission overrides for a category
 func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -3699,14 +3717,7 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 		return
 	}
 
-	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
-	if permErr != nil {
-		h.log.Error(errMsgFailedCheckPermissions, "error", permErr)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
-		return
-	}
-	if !hasPerm {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	if !h.authorizeCategoryOverrideRead(c, serverID, userID) {
 		return
 	}
 

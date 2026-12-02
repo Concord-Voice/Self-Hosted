@@ -140,6 +140,25 @@ func (f effFixture) channel(t *testing.T, channelID, targetType, targetID string
 
 const vsetBits = rbac.VoiceChannelOverridablePermissions
 
+// invalidTargetQueries are target queries both endpoints refuse with 400
+// before any read; id is a valid member id, so only the spelling is wrong.
+func invalidTargetQueries(id string) map[string]string {
+	return map[string]string{
+		"missing target_type":   "?target_id=" + id,
+		"missing target_id":     "?target_type=user",
+		"target_type everyone":  "?target_type=everyone&target_id=" + id,
+		"empty values":          "?target_type=&target_id=",
+		"not a uuid":            "?target_type=user&target_id=not-a-uuid",
+		"upper-case uuid":       "?target_type=user&target_id=" + strings.ToUpper(id),
+		"braced uuid":           "?target_type=user&target_id=" + url.QueryEscape("{"+id+"}"),
+		"urn uuid":              "?target_type=user&target_id=" + url.QueryEscape("urn:uuid:"+id),
+		"uuid without hyphens":  "?target_type=user&target_id=" + strings.ReplaceAll(id, "-", ""),
+		"two target_type":       "?target_type=user&target_type=role&target_id=" + id,
+		"two target_id":         "?target_type=user&target_id=" + id + "&target_id=" + id,
+		"target_type uppercase": "?target_type=USER&target_id=" + id,
+	}
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /channels/{id}/overrides/effective
 // ─────────────────────────────────────────────────────────────────────────────
@@ -212,21 +231,7 @@ func TestEffectiveOverrides_Channel_InvalidQueryIs400WithNoRead(t *testing.T) {
 	id := f.member.ID
 	base := channelEffectivePath(channelID)
 
-	cases := map[string]string{
-		"missing target_type":   "?target_id=" + id,
-		"missing target_id":     "?target_type=user",
-		"target_type everyone":  "?target_type=everyone&target_id=" + id,
-		"empty values":          "?target_type=&target_id=",
-		"not a uuid":            "?target_type=user&target_id=not-a-uuid",
-		"upper-case uuid":       "?target_type=user&target_id=" + strings.ToUpper(id),
-		"braced uuid":           "?target_type=user&target_id=" + url.QueryEscape("{"+id+"}"),
-		"urn uuid":              "?target_type=user&target_id=" + url.QueryEscape("urn:uuid:"+id),
-		"uuid without hyphens":  "?target_type=user&target_id=" + strings.ReplaceAll(id, "-", ""),
-		"two target_type":       "?target_type=user&target_type=role&target_id=" + id,
-		"two target_id":         "?target_type=user&target_id=" + id + "&target_id=" + id,
-		"target_type uppercase": "?target_type=USER&target_id=" + id,
-	}
-	for name, query := range cases {
+	for name, query := range invalidTargetQueries(id) {
 		t.Run(name, func(t *testing.T) {
 			hook.ArmArg([]string{""}, channelID, nil, nil)
 			w := f.get(base+query, f.owner.AccessToken)
@@ -507,5 +512,164 @@ func TestEffectiveOverrides_Channel_ClientFormulaHoldsForEveryStoredRow(t *testi
 		got := f.channel(t, x, r.targetType, r.targetID)
 		assert.False(t, got.ignored, "%s %s", r.targetType, r.targetID)
 		assert.Equal(t, (got.without|r.allow)&^r.deny, got.with, "%s %s", r.targetType, r.targetID)
+	}
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /categories/{id}/overrides/effective
+// ─────────────────────────────────────────────────────────────────────────────
+
+// category asks the category endpoint as the owner and decodes the 200.
+func (f effFixture) category(t *testing.T, categoryID, targetType, targetID string) effectiveResult {
+	t.Helper()
+	got := decodeEffective(t, f.get(effectiveURL(categoryEffectivePath(categoryID), targetType, targetID), f.owner.AccessToken))
+	assert.Equal(t, targetType, got.targetType)
+	assert.Equal(t, targetID, got.targetID)
+	return got
+}
+
+// The category endpoint is server-scoped like the category list GET: channel
+// bit 30 on a child channel does not open it, and nothing about the target is
+// read before the refusal.
+func TestEffectiveOverrides_Category_UnauthorizedCallerRefusedBeforeTargetRead(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	f := newEffFixture(t, ts)
+	catID := createTestCategory(t, ts, f.serverID, "eff-cat-auth")
+	child := ts.CreateTestChannel(t, f.serverID, "eff-cat-child")
+	assignChannelToCategory(t, ts, child, catID, false)
+	delegate := ts.CreateTestRole(t, f.serverID, "delegate", 5, 0)
+	ts.CreateChannelOverride(t, child, "role", delegate, int64(rbac.PermManageChannelPermissions), 0)
+	delegated := f.addMember(t, delegate)
+	target := f.addMember(t)
+	roleID := ts.CreateTestRole(t, f.serverID, "eff-target", 4, int64(rbac.PermSpeak))
+
+	require.Equal(t, http.StatusOK, f.get(channelOverridesPath(child), delegated.AccessToken).Code,
+		"CONTROL: bit 30 opens the child channel's list GET")
+
+	callers := map[string]testhelpers.TestUser{"plain member": f.member, "bit 30 on a child channel": delegated}
+	for callerName, caller := range callers {
+		list := f.get(categoryOverridesPath(catID), caller.AccessToken)
+		require.Equal(t, http.StatusForbidden, list.Code, callerName)
+		for targetType, targetID := range map[string]string{"user": target.ID, "role": roleID} {
+			t.Run(callerName+"/"+targetType, func(t *testing.T) {
+				path := effectiveURL(categoryEffectivePath(catID), targetType, targetID)
+
+				hook.ArmArg([]string{""}, targetID, nil, nil)
+				w := f.get(path, caller.AccessToken)
+				seen, _ := hook.Report()
+				assert.Equal(t, http.StatusForbidden, w.Code)
+				assert.Equal(t, list.Body.String(), w.Body.String(), "the category list GET's 403, byte for byte")
+				assert.Zero(t, seen, "no statement may read the target before authorization")
+
+				hook.ArmArg([]string{""}, targetID, nil, nil)
+				w = f.get(path, f.owner.AccessToken)
+				seen, _ = hook.Report()
+				assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.Equal(t, 1, seen, "CONTROL: an authorized caller's request reads the target")
+			})
+		}
+	}
+}
+
+func TestEffectiveOverrides_Category_InvalidAndUnknown(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	catID := createTestCategory(t, ts, f.serverID, "eff-cat-invalid")
+	id := f.member.ID
+
+	t.Run("malformed path id", func(t *testing.T) {
+		w := f.get(effectiveURL(categoryEffectivePath(invalidUUID), "user", id), f.owner.AccessToken)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.JSONEq(t, `{"error":"Invalid category ID"}`, w.Body.String())
+	})
+	t.Run("absent category", func(t *testing.T) {
+		w := f.get(effectiveURL(categoryEffectivePath(uuid.New().String()), "user", id), f.owner.AccessToken)
+		assert.Equal(t, http.StatusNotFound, w.Code)
+		assert.JSONEq(t, `{"error":"Category not found"}`, w.Body.String())
+	})
+	for name, query := range invalidTargetQueries(id) {
+		t.Run(name, func(t *testing.T) {
+			w := f.get(categoryEffectivePath(catID)+query, f.owner.AccessToken)
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.JSONEq(t, effInvalidTargetBody, w.Body.String())
+		})
+	}
+
+	nonMember := ts.CreateTestUser(t, "enonmem"+uuid.New().String()[:6])
+	otherOwner := ts.CreateTestUser(t, "eother"+uuid.New().String()[:6])
+	otherServer := ts.CreateTestServer(t, otherOwner.ID, "Other Server")
+	foreignRole := ts.CreateTestRole(t, otherServer, "foreign", 5, int64(rbac.PermSpeak))
+	for name, tgt := range map[string][2]string{"non-member user": {"user", nonMember.ID}, "foreign role": {"role", foreignRole}} {
+		t.Run(name, func(t *testing.T) {
+			w := f.get(effectiveURL(categoryEffectivePath(catID), tgt[0], tgt[1]), f.owner.AccessToken)
+			assert.Equal(t, http.StatusNotFound, w.Code)
+			assert.JSONEq(t, effTargetNotFoundBody, w.Body.String())
+		})
+	}
+	t.Run("CONTROL: a member target is found", func(t *testing.T) {
+		f.category(t, catID, "user", id)
+	})
+}
+
+// A synced voice child resolves to its category's rows, so its values are the
+// category's values ANDed with the voice set (the category set keeps bit 10,
+// which the voice set drops).
+func TestEffectiveOverrides_Category_SyncedVoiceChildMatchesCategory(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	catID := createTestCategory(t, ts, f.serverID, "eff-cat-sync")
+	child := ts.CreateVoiceChannel(t, f.serverID, "eff-cat-voice")
+	assignChannelToCategory(t, ts, child, catID, true)
+	rPerms := rbac.PermViewVoiceChannels | rbac.PermJoinVoice | rbac.PermMuteMembers | rbac.PermViewTextChannels
+	r := ts.CreateTestRole(t, f.serverID, "synced", 5, int64(rPerms))
+	target := f.addMember(t, r)
+	everyone, _ := f.defaultRole(t)
+
+	put := func(targetType, targetID string, allow, deny rbac.Permission) {
+		t.Helper()
+		w := f.ts.DoRequest("PUT", categoryOverridesPath(catID), map[string]any{
+			"target_type": targetType,
+			"target_id":   targetID,
+			"allow":       bitsJSON(int64(allow)),
+			"deny":        bitsJSON(int64(deny)),
+		}, testhelpers.AuthHeaders(f.owner.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	put("role", everyone, rbac.PermVideo, rbac.PermSpeak)
+	put("role", r, rbac.PermDeafenMembers, rbac.PermJoinVoice)
+	put("user", target.ID, rbac.PermMoveMembers, rbac.PermMuteMembers)
+	var copied int
+	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1`, child).Scan(&copied))
+	require.Equal(t, 3, copied, "the sync copied every category row to the child")
+
+	for name, tgt := range map[string][2]string{"user": {"user", target.ID}, "role": {"role", r}} {
+		t.Run(name, func(t *testing.T) {
+			cat := f.category(t, catID, tgt[0], tgt[1])
+			ch := f.channel(t, child, tgt[0], tgt[1])
+			assert.Equal(t, rbac.ChannelOverridablePermissions, cat.set)
+			assert.Equal(t, strconv.FormatInt(int64(rbac.ChannelOverridablePermissions), 10), strconv.FormatInt(int64(cat.set), 10))
+			assert.Equal(t, cat.without&vsetBits, ch.without)
+			assert.Equal(t, cat.with&vsetBits, ch.with)
+			assert.Equal(t, cat.ignored, ch.ignored)
+			assert.NotZero(t, cat.without&rbac.PermViewTextChannels, "the category keeps bit 10")
+			assert.NotEqual(t, cat.without, cat.with, "CONTROL: the target's row changes its value")
+		})
+	}
+}
+
+func TestEffectiveOverrides_Category_ValuesInsideUnion(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	catID := createTestCategory(t, ts, f.serverID, "eff-cat-union")
+	r := ts.CreateTestRole(t, f.serverID, "server-only", 5, int64(rbac.PermKick|rbac.PermBan|rbac.PermViewTextChannels))
+	holder := f.addMember(t, r)
+
+	for name, tgt := range map[string][2]string{"role": {"role", r}, "user": {"user", holder.ID}} {
+		t.Run(name, func(t *testing.T) {
+			got := f.category(t, catID, tgt[0], tgt[1])
+			assert.Zero(t, (got.without|got.with)&^rbac.ChannelOverridablePermissions)
+			assert.NotZero(t, got.without&rbac.PermViewTextChannels, "CONTROL: an in-set bit is reported")
+		})
 	}
 }

@@ -260,3 +260,37 @@ func (h *Handler) GetChannelOverrideEffective(c *gin.Context) {
 	}
 	h.respondEffectiveValues(c, serverID, target, effectiveScope{id: channelID, set: OverridablePermissionsForChannelType(channelType)})
 }
+
+// GetCategoryOverrideEffective is GetChannelOverrideEffective for a category:
+// the values use the union set C and the category's own rows, which is what a
+// synced child resolves to before its type mask. Authorization is the
+// category list GET's, server-scope Manage Channels.
+func (h *Handler) GetCategoryOverrideEffective(c *gin.Context) {
+	userID := c.GetString("user_id")
+	parsed, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidCategoryID})
+		return
+	}
+	categoryID := parsed.String()
+	target, ok := parseEffectiveTargetQuery(c)
+	if !ok {
+		return
+	}
+
+	serverID, err := h.getCategoryServerID(categoryID)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgCategoryNotFound})
+		return
+	}
+	if err != nil {
+		h.log.Error(errMsgFailedQueryCategory, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		return
+	}
+
+	if !h.authorizeCategoryOverrideRead(c, serverID, userID) {
+		return
+	}
+	h.respondEffectiveValues(c, serverID, target, effectiveScope{category: true, id: categoryID, set: ChannelOverridablePermissions})
+}

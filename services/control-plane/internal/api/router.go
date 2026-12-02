@@ -2781,6 +2781,11 @@ func NewRouter(
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					rbacHandler.ListCategoryOverrides,
 				)
+				// Security#71 §7.3: a target's values without and with its own row.
+				categoryRoutes.GET(pathIDOverridesEffective,
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					rbacHandler.GetCategoryOverrideEffective,
+				)
 				categoryRoutes.PUT(pathIDOverrides,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					rbacHandler.UpsertCategoryOverride,

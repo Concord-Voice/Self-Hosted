@@ -2755,6 +2755,77 @@ paths:
           $ref: '#/components/responses/DangerousActionGateFailed'
         '503':
           $ref: '#/components/responses/DangerousActionUnavailable'
+  /categories/{id}/overrides/effective:
+    get:
+      tags:
+      - ChannelGroups
+      summary: Get a target's permissions without and with its category override
+      description: >-
+        Return what one member or role holds on this category without its own override row
+        (`without_override`) and with it (`with_override`), for the override editor.
+        Authorization equals `GET /categories/{id}/overrides`: Manage Channels at server
+        scope. Manage Channel Permissions (bit 30) on a child channel does not open it. A
+        caller without it gets that route's 403 before anything about the target is read.
+        Rate limit: 30 requests per minute (user-based).
+
+
+        The values use the category's own rows and the category set
+        (`overridable_permissions` is `"1568669192"`, the text and voice sets together), with
+        the same rules as `GET /channels/{id}/overrides/effective`: raw values with no MFA
+        mask, the member's role permissions with the role rows applied and then with the
+        member's own row, or a role's own permissions and then with its row, and
+        `overrides_ignored` for the server owner and Administrator roles and holders. They
+        equal what a permission-synced child channel resolves to before its type set: a
+        synced voice child's values are these values ANDed with the voice set. A client
+        derives a draft row's effect as `(without_override | allow) &^ deny`. The response
+        does not say which row grants a bit.
+      operationId: getCategoryOverrideEffective
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Category (channel group) UUID
+      - $ref: '#/components/parameters/EffectiveTargetType'
+      - $ref: '#/components/parameters/EffectiveTargetId'
+      responses:
+        '200':
+          description: The target's values on the category
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OverrideEffectiveValues'
+        '400':
+          description: >-
+            Invalid category ID, or `{"error":"Invalid target"}` when `target_type` is not `user` or
+            `role`, `target_id` is not a canonical lower-case UUID, or either parameter is missing
+            or repeated. Nothing is read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions, the same body as `GET /categories/{id}/overrides`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: >-
+            Category not found, or, after authorization, a target that is not a member of the
+            category's server or a role of it (`target_not_found: true`).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/EffectiveTargetNotFoundError'
+                - $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /categories/{id}/overrides/{override_id}:
     delete:
       tags:
