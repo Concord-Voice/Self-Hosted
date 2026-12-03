@@ -19,7 +19,7 @@ class CiPipSbomTests(unittest.TestCase):
         self.assertEqual(len(components), len(pins))
         self.assertEqual(pins["pyyaml"], "6.0.3")
         self.assertEqual(pins["squawk-cli"], "2.71.0")
-        self.assertEqual(pins["semgrep"], "1.186.0")
+        self.assertEqual(pins["semgrep"], "1.187.0")
         self.assertNotIn("pywin32", pins)
         for item in components:
             self.assertEqual(item["purl"], f"pkg:pypi/{item['name']}@{item['version']}")
