@@ -207,8 +207,9 @@ The control plane applies 000211 when it boots, like every migration. This upgra
 
 What it does to your data:
 
-- Every role that holds Move Members is given the new "Move any rank" permission, so Move keeps its reach. The migration prints a notice with the number of roles it changed.
-- Channel and category overrides do not change, and none is given "Move any rank". So Move that an override grants reaches only members of equal or lower rank. To widen it, an Owner or Administrator turns on "Move any rank" on that override.
+- On a first upgrade, every role that holds Move Members gets "Move any rank". So Move keeps its reach. The migration prints a notice with the number of roles it changed.
+- On a first upgrade, channel and category overrides do not change, and none is given "Move any rank". So Move that an override grants reaches only members of equal or lower rank. To widen it, an Owner or Administrator turns on "Move any rank" on that override. For a channel that follows its category, turn it on in the category override.
+- After an in-place rollback, the next upgrade puts the saved flags back instead, as the rollback notes below say.
 - "Mute any rank" and "Deafen any rank" start off everywhere. Nothing is granted that was not granted before.
 - Any value stored in those bits before the upgrade is cleared first. Nothing read those bits before this release.
 - It adds a column named `inactive_any_rank` to the role, channel override and category override tables.
@@ -223,7 +224,7 @@ Operators who run `cmd/migrate` from a source tree clear the dirty version in pl
 2. In `services/control-plane` of the checkout of this release, run `go run ./cmd/server migrations status` with `DATABASE_URL` set. It must print `dirty 211`. If it prints another version, a different migration failed. Use the recovery notes of that migration.
 3. Confirm that `roles` has no `inactive_any_rank` column. This shows that nothing of 000211 committed. If the column is there, the upgrade committed: force 211 in step 5, not `<p>`.
 4. Find `<p>`, the migration just before 000211. It is the highest number below 211 among the `.up.sql` files in `services/control-plane/migrations`. With no 000210, it is 209.
-5. In `services/control-plane`, move any `.env` file aside and set the full environment. Steps 5 and 6 of the source-tree rollback below say how. Then run `go run ./cmd/migrate -command=force -force-version=<p>`.
+5. In `services/control-plane`, move any `.env` file aside and set the full environment. Steps 5 and 6 of the source-tree rollback below say how. Then run `go run ./cmd/migrate -command=force -force-version=<p>`. If it prints nothing and does not end, another process holds the migration lock. Stop the command and go back to step 1.
 6. Put the `.env` file back if you moved it. Then boot the control plane again.
 
 The self-host image ships no `migrate` binary. The self-host Compose overlay removes the Postgres port that the base Compose file publishes. The control plane's `DATABASE_URL` names the host `postgres`, which resolves only on the Compose network. So there is no supported in-place down on a self-host install. To roll back past this release there, do these steps:
@@ -242,14 +243,14 @@ The 000206 and 000208 downs refuse if a message exists, or if one was stored or 
 
 1. Get the control-plane image of the older release. Steps 3, 7 and 8 run it.
 2. Stop the control plane.
-3. In the older image, run `./main migrations status` with `DATABASE_URL` set. It prints `ahead <current> <latest>`. `<latest>` is the latest migration of that image. If it prints `current <latest>`, the rollback is done: go to step 7.
+3. In the older image, run `./main migrations status` with `DATABASE_URL` set. It prints `ahead <current> <latest>`. `<latest>` is the latest migration of that image. If it prints `current <latest>`, the rollback is done: go to step 7. If it prints `dirty 211`, the upgrade failed. Do steps 1 to 5 of the list above that clears a dirty version. Then do this step again.
 4. In `services/control-plane` of the checkout of this release, look in `migrations` for the `.up.sql` numbered `<current>`. If it is missing, use a checkout of a release that holds it. Then count `k`. It is the number of `.up.sql` files in `migrations` numbered above `<latest>` and at most `<current>`. Never run step 6 with a `k` of 0: `cmd/migrate` runs one down for it.
 5. Look for a `.env` file in the same directory. If there is one, move it aside until step 7. `cmd/migrate` fills each variable that you did not set from it, `DATABASE_URL` included.
-6. In the same directory, run `go run ./cmd/migrate -command=down -steps=<k>`. Give it the full environment of the control plane. `cmd/migrate` loads and checks the full control-plane configuration. With `ENVIRONMENT` unset or `production`, `DATABASE_URL` alone is not enough. A `migrate` binary built from this checkout also works if you run it from the same directory.
+6. In the same directory, run `go run ./cmd/migrate -command=down -steps=<k>`. Give it the full environment of the control plane. `cmd/migrate` loads and checks the full control-plane configuration. With `ENVIRONMENT` unset or `production`, `DATABASE_URL` alone is not enough. A `migrate` binary built from this checkout also works if you run it from the same directory. If it prints nothing and does not end, another process holds the migration lock. Stop the command, find and stop that process, then start again at step 3.
 7. In the older image, run `./main migrations status` again. It must print `current <latest>`. Put the `.env` file back if you moved it.
 8. Start the older image.
 
-If a down fails, for example on its 3 s lock timeout, check the status in the older image. If it prints `ahead`, the down did not start, or it stopped between two migrations. Fix the cause. Then start again at step 3. If it prints `dirty <v>`, `<v>` is the version below the migration whose down failed. Usually nothing of that down is kept, and the schema still holds that migration. Then force its own number, not `<v>`. Use `-command=force -force-version=` with the environment of step 6. For 000211, look at `roles` first:
+If a down fails, for example on its 3 s lock timeout, check the status in the older image. If it prints `ahead`, the down did not start, or it stopped between two migrations. Fix the cause. Then start again at step 3. If it prints `dirty <v>`, `<v>` is the version below the migration whose down failed. That migration is the lowest `.up.sql` above `<v>` in `migrations`. Use the 000211 checks below only when it is 000211. Usually nothing of that down is kept, and the schema still holds that migration. Then force its own number, not `<v>`. Use `-command=force -force-version=` with the environment of step 6. For 000211, look at `roles` first:
 
 - If `roles` still has `inactive_any_rank`, force 211.
 - If the column is gone and `any_rank_rollback_state` exists, the down committed, but its version write failed. Force `<v>`.
