@@ -329,16 +329,21 @@ func insertScopeLinkedVoice(t *testing.T, ts *testhelpers.TestServer, serverID, 
 	return voiceID
 }
 
+// Since #467 a linked chat's permissions are T of its voice channel's, so bit
+// 3 on the voice channel carries to the chat when the actor can view the voice
+// channel. The linked-chat check therefore refuses only an actor who holds bit
+// 3 on the voice channel without View Voice Channels: T then strips bit 3 from
+// the chat. The chat's own overrides no longer count either way.
 func TestDeleteVoice_RequiresBit3OnLinkedText(t *testing.T) {
 	ts := setupTS(t)
 
-	t.Run("bit 3 on the voice channel alone is refused and the rows stay", func(t *testing.T) {
+	t.Run("bit 3 on the voice channel without View Voice is refused on the chat and the rows stay", func(t *testing.T) {
 		f := newScopeFixture(t, ts)
 		voiceID := insertScopeLinkedVoice(t, ts, f.serverID, f.otherChannelID)
-		ts.CreateChannelOverride(t, voiceID, "user", f.allowOnly.ID, scopeBit3, 0)
+		ts.CreateChannelOverride(t, voiceID, "user", f.allowOnly.ID, scopeBit3, int64(rbac.PermViewVoiceChannels))
 
 		code, body := scopeSend(ts, http.MethodDelete, pathChannelsPrefix+voiceID, nil, f.allowOnly)
-		scopeAssertForbidden(t, code, body, "the cascade also deletes the linked text channel")
+		scopeAssertForbidden(t, code, body, "the cascade also deletes the linked chat, where T strips bit 3")
 		assert.True(t, chanGateChannelExists(t, ts.DB, voiceID))
 		assert.True(t, chanGateChannelExists(t, ts.DB, f.otherChannelID))
 	})
@@ -353,16 +358,16 @@ func TestDeleteVoice_RequiresBit3OnLinkedText(t *testing.T) {
 		assert.True(t, chanGateChannelExists(t, ts.DB, f.channelID))
 	})
 
-	t.Run("bit 3 on both deletes both", func(t *testing.T) {
+	t.Run("bit 3 on the voice channel deletes it and its chat", func(t *testing.T) {
 		f := newScopeFixture(t, ts)
-		voiceID := insertScopeLinkedVoice(t, ts, f.serverID, f.channelID)
+		voiceID := insertScopeLinkedVoice(t, ts, f.serverID, f.otherChannelID)
 		ts.CreateChannelOverride(t, voiceID, "user", f.allowOnly.ID, scopeBit3, 0)
 
 		code, body := scopeSend(ts, http.MethodDelete, pathChannelsPrefix+voiceID, nil, f.allowOnly)
 		require.Equal(t, http.StatusOK, code, body)
 		assert.False(t, chanGateChannelExists(t, ts.DB, voiceID))
-		assert.False(t, chanGateChannelExists(t, ts.DB, f.channelID), "the linked text channel cascades")
-		assert.True(t, chanGateChannelExists(t, ts.DB, f.otherChannelID))
+		assert.False(t, chanGateChannelExists(t, ts.DB, f.otherChannelID), "the linked chat cascades")
+		assert.True(t, chanGateChannelExists(t, ts.DB, f.channelID))
 	})
 }
 
@@ -432,13 +437,14 @@ func TestDeleteVoice_InTransactionDenialOnStaleCacheForLinkedText(t *testing.T) 
 	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
 	f := newScopeFixture(t, ts)
 	voiceID := insertScopeLinkedVoice(t, ts, f.serverID, f.otherChannelID)
-	ts.CreateChannelOverride(t, voiceID, "user", f.allowOnly.ID, scopeBit3, 0)
-	// The cache grants bit 3 on both channels; the database grants it on the
-	// voice channel only.
-	testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.allowOnly.ID, voiceID, rbac.PermManageChannels)
-	testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.allowOnly.ID, f.otherChannelID, rbac.PermManageChannels)
+	ts.CreateChannelOverride(t, voiceID, "user", f.allowOnly.ID, scopeBit3, int64(rbac.PermViewVoiceChannels))
+	// The stale cache entry for the voice channel, which a cached check on its
+	// chat also reads (#467), still has View Voice, so the pool finds bit 3 on
+	// both. The database denies View Voice, so T strips bit 3 from the chat.
+	testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.allowOnly.ID, voiceID,
+		rbac.PermManageChannels|rbac.PermViewVoiceChannels)
 
-	hook.Arm([]string{"WHERE linked_voice_channel_id = $1 ORDER BY id FOR UPDATE"}, nil, nil)
+	hook.Arm([]string{"WHERE linked_voice_channel_id = $1 ORDER BY (linked_voice_channel_id IS NOT NULL), id FOR UPDATE"}, nil, nil)
 	code, body := scopeSend(ts, http.MethodDelete, pathChannelsPrefix+voiceID, nil, f.allowOnly)
 	scopeAssertForbidden(t, code, body, "the transaction re-reads the linked text channel")
 	seen, _ := hook.Report()

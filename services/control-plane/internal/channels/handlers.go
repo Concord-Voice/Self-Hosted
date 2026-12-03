@@ -2274,12 +2274,13 @@ func (h *Handler) authorizeDeleteChannelTx(ctx context.Context, tx *sql.Tx, serv
 }
 
 // linkedTextChannelsQuery lists the channels a DELETE of $1 cascades to
-// through linked_voice_channel_id (migration 000023), in id order. The
-// cascade follows the column whatever the parent's type, so it is not
-// filtered by type.
+// through linked_voice_channel_id (migration 000023). The cascade follows the
+// column whatever the parent's type, so it is not filtered by type. The lock
+// uses the one channel lock order (#467, D16); every row it locks is a chat,
+// so that is id order.
 const (
 	linkedTextChannelsQuery       = `SELECT id FROM channels WHERE linked_voice_channel_id = $1 ORDER BY id`
-	lockLinkedTextChannelsTxQuery = `SELECT id FROM channels WHERE linked_voice_channel_id = $1 ORDER BY id FOR UPDATE`
+	lockLinkedTextChannelsTxQuery = `SELECT id FROM channels WHERE linked_voice_channel_id = $1 ORDER BY (linked_voice_channel_id IS NOT NULL), id FOR UPDATE`
 )
 
 // deleteChannelScopeOnPool is channelID and, from an unlocked read, every
