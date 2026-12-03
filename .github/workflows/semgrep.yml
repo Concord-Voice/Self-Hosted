@@ -163,6 +163,25 @@ jobs:
           # full-scan, voiding the speedup.
           fetch-depth: 0
 
+      # Every file this job writes in the checkout has a fixed name. A PR that
+      # commits one of them (a symlink above all) redirects that write: semgrep's
+      # --sarif-output into the other category's report, or a report file onto
+      # the semgrep launcher on PATH. Refuse such a checkout before any scan.
+      - name: Refuse PR-planted scan output paths
+        id: output-guard
+        run: |
+          set -euo pipefail
+          planted=0
+          for p in semgrep-custom.json semgrep-custom.sarif semgrep-community.json \
+                   semgrep-community.sarif semgrep-errors.txt semgrep-warnings.txt \
+                   semgrep-info.txt semgrep-community-text.txt semgrep-canary.json; do
+            if [ -e "$p" ] || [ -L "$p" ]; then
+              echo "::error::The checkout already contains $p; scan output is never written through a PR-controlled path."
+              planted=1
+            fi
+          done
+          exit "$planted"
+
       - name: Confirm protected scan checkout
         if: inputs.external-verdict
         env:
@@ -467,8 +486,11 @@ jobs:
             fi
             # Match on PRESENCE of a suppression, not suppressions[].state: raw
             # scanner output sets no state. `. // []` tolerates a run without results.
+            # Allocate the output outside the PR checkout. A predictable `$f.filtered`
+            # there could be a PR-controlled symlink to the other scanner's report.
+            filtered=$(mktemp "$RUNNER_TEMP/semgrep-sarif.XXXXXX")
             if jq --argjson g "$gained" '(.runs[]?.results) |= ((. // []) | map(select(((.suppressions | length // 0) == 0) or ([(.locations[0].physicalLocation.artifactLocation.uri // ""), (.locations[0].physicalLocation.region.startLine // 0), (.locations[0].physicalLocation.region.endLine // .locations[0].physicalLocation.region.startLine // 0)] as $k | $g | any(. == $k)))))' \
-                 "$f" > "$f.filtered"; then
+                 "$f" > "$filtered"; then
               # @json escapes control characters: the file URI is a PR-controlled
               # filename, and a raw newline plus `::` would forge a workflow command.
               jq -r --argjson g "$gained" '.runs[]?.results[]? | select((.suppressions | length // 0) > 0)
@@ -476,12 +498,12 @@ jobs:
                 | ([.ruleId, (if $k[0] == "" then "?" else $k[0] end), $k[1]] | @json) as $w
                 | if ($g | any(. == $k)) then "::warning::nosemgrep added by this PR or not verifiable against the base, result kept: " + $w
                   else "  dropped suppressed: " + $w end' "$f" || true
-              after=$(jq '[.runs[]?.results[]?] | length' "$f.filtered")
-              mv "$f.filtered" "$f"
+              after=$(jq '[.runs[]?.results[]?] | length' "$filtered")
+              mv -- "$filtered" "$f"
               echo "SARIF results in $f: ${before} -> ${after} (dropped in-source-suppressed)"
             else
               echo "::warning::SARIF suppression filter failed for $f; uploading unfiltered SARIF"
-              rm -f "$f.filtered"
+              rm -f -- "$filtered"
             fi
           done
           # END strip-suppressed-sarif
@@ -718,13 +740,16 @@ jobs:
         # even when the scan step exited non-zero. Without it, a failing
         # scan would silently skip the PR-summary step and reviewers
         # would have to dig into the raw Actions log for findings.
-        if: always() && (!inputs.external-verdict || steps.revision.outcome == 'success')
+        # A refused checkout still publishes, so an earlier head's verdict does
+        # not stand, but reads no report file: those names are PR-planted paths.
+        if: always() && steps.output-guard.outcome != 'skipped' && (!inputs.external-verdict || steps.revision.outcome == 'success')
         # Fork and dependency-bot tokens can be read-only. The protected verdict
         # checks scanner results and SARIF evidence; a comment permission error
         # must not turn a clean protected scan into a failed required result.
         continue-on-error: ${{ inputs.external-verdict == true }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          OUTPUT_GUARD: ${{ steps.output-guard.outcome }}
           RUN_CUSTOM: ${{ inputs.run-custom }}
           RUN_COMMUNITY: ${{ inputs.run-community }}
           CUSTOM_ERRORS: ${{ steps.custom.outputs.error_count }}
@@ -735,6 +760,29 @@ jobs:
           script: |
             const fs = require('fs');
             const marker = '<!-- semgrep-results -->';
+            async function upsert(body) {
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                { owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, per_page: 100 }
+              );
+              const existing = comments.find(c => typeof c.body === 'string' && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  comment_id: existing.id, body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: context.issue.number, body,
+                });
+              }
+            }
+            if (process.env.OUTPUT_GUARD !== 'success') {
+              await upsert([marker,
+                '### 🚨 Semgrep SAST — CHECKOUT REFUSED — the PR commits a scan output path; see workflow logs'].join('\n'));
+              return;
+            }
             const errors = parseInt(process.env.CUSTOM_ERRORS || '0', 10);
             const warnings = parseInt(process.env.CUSTOM_WARNINGS || '0', 10);
             const info = parseInt(process.env.CUSTOM_INFO || '0', 10);
@@ -810,25 +858,7 @@ jobs:
               body.push('', '</details>');
             }
 
-            body = body.join('\n');
-
-            const comments = await github.paginate(
-              github.rest.issues.listComments,
-              { owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, per_page: 100 }
-            );
-            const existing = comments.find(c => typeof c.body === 'string' && c.body.includes(marker));
-
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner, repo: context.repo.repo,
-                comment_id: existing.id, body,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo,
-                issue_number: context.issue.number, body,
-              });
-            }
+            await upsert(body.join('\n'));
 
       - name: Fail if blocking findings
         if: inputs.run-custom && steps.custom.outputs.error_count != '0' && !inputs.external-verdict
