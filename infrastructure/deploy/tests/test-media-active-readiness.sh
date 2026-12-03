@@ -5,17 +5,22 @@ set -euo pipefail
 controller="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/concord-ctl.sh"
 # shellcheck disable=SC1090
 source <(awk '
-  /^media_bluegreen_(port|rebuild_locked|wait_ready)\(\) \{/ { capture = 1 }
+  /^media_bluegreen_(port|rebuild_locked|service_order|wait_ready)\(\) \{/ { capture = 1 }
   capture { print }
   /^}$/ { capture = 0 }
 ' "$controller")
 declare -F media_bluegreen_port media_bluegreen_rebuild_locked media_bluegreen_wait_ready >/dev/null
 
 media_bluegreen_preflight() {
-  if [[ "$active_colour" == none ]]; then printf 'none:blue\n'; else printf 'blue:green\n'; fi
+  case "$active_colour" in
+    none|green) printf '%s:blue\n' "$active_colour" ;;
+    blue) printf 'blue:green\n' ;;
+    *) return 1 ;;
+  esac
 }
-media_bluegreen_render() { printf '{"services": {}}\n'; }
-media_bluegreen_service_order() { printf '\n\n'; }
+media_bluegreen_render() {
+  printf '{"services": {"control-plane": {}, "media-plane-blue": {}, "media-plane-green": {}}}\n'
+}
 media_bluegreen_recover_stranded() { :; }
 turn_managed_scoped_rebuild_pair() { :; }
 turn_managed_init_schema_before_coturn() { :; }
@@ -37,7 +42,7 @@ record() { printf '%s\n' "$1" >>"$trace_file"; }
 
 media_bluegreen_probe_ready() {
   record probe
-  [[ "$1:$2:$3:${4:-}:${5:-false}" == blue:true:3000::false ]] || {
+  [[ "$1:$2:$3:${4:-}:${5:-false}" == "$active_colour:true:$expected_port::false" ]] || {
     printf '%s\n' 'FAIL: probe must check the serving slot with admission required and no room or worker constraint' >&2
     return 1
   }
@@ -53,9 +58,9 @@ sleep() {
 }
 media_bluegreen_cutover_locked() {
   record cutover
-  if [[ "$active_colour" == blue ]] && grep -qx replace-control-plane "$trace_file"; then
+  if [[ "$active_colour" != none ]] && grep -qx replace-control-plane "$trace_file"; then
     # Cutover still performs its own one-shot admission check.
-    media_bluegreen_probe_ready "$active_colour" true 3000
+    media_bluegreen_probe_ready "$active_colour" true "$expected_port"
   fi
 }
 
@@ -65,7 +70,8 @@ check() (
   # The extracted functions consume these configuration values.
   # shellcheck disable=SC2034
   local REDIS_CREDENTIAL_MODE=legacy DEPLOY_DIR="$PWD" MEDIA_BLUEGREEN_READY_ATTEMPTS=3
-  local rc=0 probes=0 trace_file actual
+  local rc=0 probes=0 trace_file actual expected_port=3000
+  if [[ "$active_colour" == green ]]; then expected_port=3001; fi
   trace_file="$(mktemp)"
   trap 'rm -f -- "$trace_file"' EXIT
   media_bluegreen_rebuild_locked "$@" >/dev/null || rc=$?
@@ -77,9 +83,11 @@ check() (
   printf 'PASS: %s\n' "$name"
 )
 
-check 'combined rebuild waits for the first serving slot to recover' 0 blue 2 \
+check 'combined rebuild waits for the serving slot to recover' 0 blue 2 \
   'replace-control-plane control-plane-ready probe wait probe cutover probe activate' \
   control-plane media-plane coturn
+check 'combined rebuild probes the active green slot on its own port' 0 green 1 \
+  'replace-control-plane control-plane-ready probe cutover probe activate' control-plane media-plane coturn
 check 'full rebuild refuses before promotion when the active slot stays unavailable' 1 blue 4 \
   'replace-control-plane control-plane-ready probe wait probe wait probe'
 check 'combined rebuild without an active slot proceeds to first promotion' 0 none 4 \

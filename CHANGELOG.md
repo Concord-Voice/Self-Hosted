@@ -30,6 +30,10 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+### Fixed
+
+- **Operations:** A combined control-plane and media rebuild waits for the serving media instance to regain Protocol 4 readiness before starting the cutover.
+
 ### Security
 
 - **Media Plane:** Update the mediasoup worker installer to use the patched tar 8 dependency.

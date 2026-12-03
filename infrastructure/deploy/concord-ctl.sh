@@ -5583,6 +5583,13 @@ print(" ".join(sorted(set(s) - closure - excluded)))
     else
       media_bluegreen_dependencies_ready || return 1
     fi
+    # The serving slot can need another Protocol 4 health poll after control-plane replacement.
+    if (( start_cp == 1 )) && [[ "$active" != none ]]; then
+      media_bluegreen_wait_ready "$active" "$(media_bluegreen_port "$active")" false true || {
+        echo "media-bluegreen: active ${active} did not regain readiness after control-plane replacement; refusing cutover" >&2
+        return 1
+      }
+    fi
     media_bluegreen_cutover_locked || return 1
     voice_enforcement_rollout_activate || return 1
   fi
