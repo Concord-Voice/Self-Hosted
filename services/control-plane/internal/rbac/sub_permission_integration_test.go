@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -339,6 +340,125 @@ func TestAnyRankVerdict_UnenrolledAdministratorRefused(t *testing.T) {
 	w := arPut(ts, channelOverridesPath(f.voiceID), f.admin.AccessToken, "role", target, arMutePair, 0)
 	arRequireBody(t, w, http.StatusForbidden, rgEnrollmentBody())
 	assert.False(t, arChannelRow(t, ts, f.voiceID, "role", target).ok)
+
+	// The other write paths, each with a control: an enrolled Administrator at
+	// the same position sends the same request (with the code the any-rank
+	// gate asks for where it asks for one) and the write lands.
+	//
+	// The category override delete and sync enable check the route permission
+	// with a plain HasPermission, as on main, so their refusal is the generic
+	// 403, not RS5's body: still the route permission, first, nothing written.
+	enrolled, _ := f.user(t, "are", 20, arAdminPerms)
+	rgEnrollWebAuthn(t, ts.DB, enrolled.ID)
+	invalidatePermCache(t, ts, f.serverID, enrolled.ID)
+	for _, tc := range []struct {
+		name    string
+		refusal string // the unenrolled Administrator's 403 body
+		ok      int
+		purpose stepup.Purpose // the control's step-up purpose; "" when none is asked for
+		build   func(t *testing.T) gapA5Write
+	}{
+		{"CreateRole with S", rgEnrollmentBody(), http.StatusCreated, stepup.PurposeRoleCreate, func(t *testing.T) gapA5Write {
+			var name string
+			return gapA5Write{
+				send: func(token, code string) *httptest.ResponseRecorder {
+					name = "ar-new-" + arTag()
+					return ts.DoRequest(http.MethodPost, rolesPath(f.serverID),
+						agWithCode(map[string]any{"name": name, "permissions": bitsJSON(arMovePair)}, code), testhelpers.AuthHeaders(token))
+				},
+				held: func(t *testing.T) {
+					_, created := f.createdRoleID(t, name)
+					assert.False(t, created, "the refused create wrote a role")
+				},
+				landed: func(t *testing.T) {
+					id, created := f.createdRoleID(t, name)
+					require.True(t, created)
+					assert.Equal(t, [2]int64{arMovePair, 0}, f.roleBits(t, id))
+				},
+			}
+		}},
+		{"category override upsert with S", rgEnrollmentBody(), http.StatusOK, stepup.PurposeCategoryOverrideUpsert, func(t *testing.T) gapA5Write {
+			categoryID, _ := f.category(t, false)
+			target := f.role(t, 0, 0)
+			return gapA5Write{
+				send: func(token, code string) *httptest.ResponseRecorder {
+					return agPut(ts, categoryOverridesPath(categoryID), token, target, arMutePair, 0, code)
+				},
+				held: func(t *testing.T) { assert.False(t, arCategoryRow(t, ts, categoryID, "role", target).ok) },
+				landed: func(t *testing.T) {
+					assert.Equal(t, arRow{allow: arMutePair, ok: true}, arCategoryRow(t, ts, categoryID, "role", target))
+				},
+			}
+		}},
+		{"channel override delete of an S-bearing row", rgEnrollmentBody(), http.StatusOK, "", func(t *testing.T) gapA5Write {
+			target := f.role(t, 0, 0)
+			rowID := orSeed(t, ts, ogChannelParent, f.voiceID, target, arMutePair, 0, 0)
+			return gapA5Write{
+				send: func(token, _ string) *httptest.ResponseRecorder {
+					return orDelete(ts, channelOverridePath(f.voiceID, rowID), token)
+				},
+				held: func(t *testing.T) {
+					assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, f.voiceID, "role", target))
+				},
+				landed: func(t *testing.T) { assert.False(t, arChannelRow(t, ts, f.voiceID, "role", target).ok) },
+			}
+		}},
+		{"category override delete of an S-bearing row", arForbiddenBody, http.StatusOK, "", func(t *testing.T) gapA5Write {
+			categoryID, _ := f.category(t, false)
+			target := f.role(t, 0, 0)
+			rowID := orSeed(t, ts, ogCategoryParent, categoryID, target, 0, 0, arBit33)
+			return gapA5Write{
+				send: func(token, _ string) *httptest.ResponseRecorder {
+					return orDelete(ts, categoryOverridePath(categoryID, rowID), token)
+				},
+				held: func(t *testing.T) {
+					assert.Equal(t, arRow{inactive: arBit33, ok: true}, arCategoryRow(t, ts, categoryID, "role", target))
+				},
+				landed: func(t *testing.T) { assert.False(t, arCategoryRow(t, ts, categoryID, "role", target).ok) },
+			}
+		}},
+		{"sync enable on a channel whose own row carries S", arForbiddenBody, http.StatusOK, "", func(t *testing.T) gapA5Write {
+			categoryID := createTestCategory(t, ts, f.serverID, "ar-cat-"+arTag())
+			channelID := ts.CreateVoiceChannel(t, f.serverID, "ar-sync")
+			assignChannelToCategory(t, ts, channelID, categoryID, false)
+			target := f.role(t, 0, 0)
+			orSeed(t, ts, ogChannelParent, channelID, target, arMutePair, 0, 0)
+			return gapA5Write{
+				send: func(token, _ string) *httptest.ResponseRecorder { return orSetSync(ts, channelID, token, true) },
+				held: func(t *testing.T) {
+					assert.False(t, orSynced(t, ts, channelID))
+					assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, channelID, "role", target))
+				},
+				landed: func(t *testing.T) {
+					assert.True(t, orSynced(t, ts, channelID))
+					assert.False(t, arChannelRow(t, ts, channelID, "role", target).ok, "the own row is replaced by the category's (none)")
+				},
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.build(t)
+			arRequireBody(t, c.send(f.admin.AccessToken, ""), http.StatusForbidden, tc.refusal)
+			c.held(t)
+
+			code := ""
+			if tc.purpose != "" {
+				code = rgMintToken(t, ts.DB, enrolled.ID, tc.purpose)
+			}
+			w := c.send(enrolled.AccessToken, code)
+			require.Equal(t, tc.ok, w.Code, "CONTROL: the enrolled Administrator: %s", w.Body.String())
+			c.landed(t)
+		})
+	}
+}
+
+// gapA5Write is one write for TestAnyRankVerdict_UnenrolledAdministratorRefused:
+// send makes the request as token (with code, when it is not ""), held asserts
+// the state a refusal leaves, and landed the state the control's write leaves.
+type gapA5Write struct {
+	send   func(token, code string) *httptest.ResponseRecorder
+	held   func(t *testing.T)
+	landed func(t *testing.T)
 }
 
 // The pooled pre-check answers the verdict, so a certain refusal never opens
@@ -447,6 +567,32 @@ func TestAnyRankVerdict_DelegatedManagerRefused(t *testing.T) {
 	w := arPut(ts, channelOverridesPath(f.voiceID), d.AccessToken, "role", low, arMutePair, 0)
 	arRequireBody(t, w, http.StatusForbidden, arAnyRankBody(arBit33))
 	assert.False(t, arChannelRow(t, ts, f.voiceID, "role", low).ok)
+}
+
+// The same delegated manager on the ordinary branch clearing a flag, whatever
+// its base state, gets the 403 with invalid_bits the cleared bit, and the row
+// keeps it: the verdict compares the request with the stored row's merged
+// allow. Kills: no verdict in decideDelegatedUpsertTx for a clear.
+func TestAnyRankVerdict_DelegatedManagerClearRefused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	d := f.delegatedManager(t, arMutePair)
+	for _, tc := range []struct {
+		name   string
+		stored arRow
+		next   int64
+	}{
+		{"clear a live flag", arRow{allow: arMutePair, ok: true}, arBit18},
+		{"clear an inactive flag", arRow{inactive: arBit33, ok: true}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := f.roleAt(t, 1, 0, 0)
+			arSeedChannelRow(t, ts, f.voiceID, "role", target, tc.stored.allow, tc.stored.inactive)
+			w := arPut(ts, channelOverridesPath(f.voiceID), d.AccessToken, "role", target, tc.next, 0)
+			arRequireBody(t, w, http.StatusForbidden, arAnyRankBody(arBit33))
+			assert.Equal(t, tc.stored, arChannelRow(t, ts, f.voiceID, "role", target), "the row is unchanged")
+		})
+	}
 }
 
 // The verdict in decideDelegatedUpsertTx covers the supersession branch: M
@@ -594,6 +740,8 @@ func TestAnyRankAssign_CountsOverrideRowFlags(t *testing.T) {
 	channelInactive := arChannelConferral("inactive 35 on a channel row", 0, arBit35).role(t, f)
 	categoryLive := arCategoryConferral("live 35 on a category row", false, arMovePair, 0).role(t, f)
 	parentOnly := arChannelConferral("20 on a channel row", arBit20, 0).role(t, f)
+	channelLive := arChannelConferral("live 35 on a channel row", arMovePair, 0).role(t, f)
+	categoryInactive := arCategoryConferral("inactive 35 on a category row", false, 0, arBit35).role(t, f)
 
 	t.Run("an assigner without 35", func(t *testing.T) {
 		a, _ := f.user(t, "ars", 10, arAssign|arBit20)
@@ -618,6 +766,33 @@ func TestAnyRankAssign_CountsOverrideRowFlags(t *testing.T) {
 		for _, roleID := range []string{channelInactive, categoryLive, parentOnly} {
 			w := f.assign(b.AccessToken, target.ID, roleID)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		}
+	})
+	// The role's only 35 is live on its voice channel row, or inactive on its
+	// category row (no synced child, so no channel row carries it).
+	t.Run("an assigner without 35, the only 35 live on a channel row or inactive on a category row", func(t *testing.T) {
+		q, _ := f.user(t, "arq", 10, arAssign|arBit20)
+		target, _ := f.user(t, "art", 0, 0)
+		for _, roleID := range []string{channelLive, categoryInactive} {
+			arRequireBody(t, f.assign(q.AccessToken, target.ID, roleID), http.StatusForbidden, arEscalationBody)
+			assert.False(t, f.assigned(t, target.ID, roleID))
+		}
+
+		// The live channel row: the assigner's own row on that channel allows
+		// 20|35, so the channel half holds and only the server clause
+		// (roleOverrideAllowsQuery's channel arm) can refuse.
+		r, _ := f.user(t, "arw", 10, arAssign|arBit20)
+		ts.CreateChannelOverride(t, f.voiceID, "user", r.ID, arMovePair, 0)
+		invalidatePermCache(t, ts, f.serverID, r.ID)
+		arRequireBody(t, f.assign(r.AccessToken, target.ID, channelLive), http.StatusForbidden, arEscalationBody)
+		assert.False(t, f.assigned(t, target.ID, channelLive))
+	})
+	t.Run("the owner", func(t *testing.T) {
+		target, _ := f.user(t, "art", 0, 0)
+		for _, roleID := range []string{channelInactive, categoryLive, channelLive, categoryInactive} {
+			w := f.assign(f.owner.AccessToken, target.ID, roleID)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.True(t, f.assigned(t, target.ID, roleID))
 		}
 	})
 

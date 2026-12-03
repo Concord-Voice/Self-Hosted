@@ -1119,6 +1119,42 @@ func TestAssignRole_ChannelConferralRefusal_StatusDoesNotDiscloseVoiceOccupancy(
 	assert.Equal(t, quietRec.Body.String(), busyRec.Body.String(), "byte-identical refusals")
 }
 
+// Security#71 F3: UpdateRole's any-rank 403 comes from the pooled pre-check,
+// before presence capture, so it is the same below and above the capture
+// bound. A non-admin Manage Roles holder clears 35 on a role storing 20|35, on
+// a quiet server and on one past presenceCaptureMaxChannels: both get the
+// identical any-rank body and the role keeps its bits. The owner's permissions
+// PATCH, the same write path, shows the bound is really crossed on the busy
+// server (500, capture_channel_limit).
+// Kills: the any-rank branch dropped from preCheckRoleMutation (the busy
+// server's refusal becomes PrepareCapture's 500, disclosing voice occupancy).
+func TestAnyRankVerdict_UpdateRoleRefusalDoesNotDiscloseVoiceOccupancy(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	quiet := newARFixture(t, ts, false)
+	busy := newARFixture(t, ts, false)
+	(&denialFixture{ts: ts, serverID: quiet.serverID}).seedOccupiedVoiceChannels(t, 1)
+	(&denialFixture{ts: ts, serverID: busy.serverID}).seedOccupiedVoiceChannels(t, presenceCaptureFanOutBound+1)
+
+	logs := ts.CaptureLogs(t)
+	quietOwner := quiet.patchRole(quiet.owner.AccessToken, quiet.role(t, 0, 0), arBit18)
+	require.Equal(t, http.StatusOK, quietOwner.Code, "control: quiet server: %s", quietOwner.Body.String())
+	busyOwner := busy.patchRole(busy.owner.AccessToken, busy.role(t, 0, 0), arBit18)
+	require.Equal(t, http.StatusInternalServerError, busyOwner.Code,
+		"control: the busy server must cross the capture bound: %s", busyOwner.Body.String())
+	require.Contains(t, logs.String(), "capture_channel_limit", "control: the capture bound refused it")
+
+	logs = ts.CaptureLogs(t)
+	quietRole, busyRole := quiet.role(t, arMovePair, 0), busy.role(t, arMovePair, 0)
+	quietRec := quiet.patchRole(quiet.mgr.AccessToken, quietRole, arBit20)
+	busyRec := busy.patchRole(busy.mgr.AccessToken, busyRole, arBit20)
+	arRequireBody(t, quietRec, http.StatusForbidden, arAnyRankBody(arBit35))
+	arRequireBody(t, busyRec, http.StatusForbidden, arAnyRankBody(arBit35))
+	assert.Equal(t, quietRec.Body.String(), busyRec.Body.String(), "byte-identical refusals")
+	assert.Equal(t, [2]int64{arMovePair, 0}, quiet.roleBits(t, quietRole), "nothing written")
+	assert.Equal(t, [2]int64{arMovePair, 0}, busy.roleBits(t, busyRole), "nothing written")
+	assert.NotContains(t, logs.String(), "capture_channel_limit", "no refused request reached PrepareCapture")
+}
+
 // dgRoleChannelAllowsFragment is in roleChannelOverrideAllowsQuery alone, the
 // role-override read of the channel-conferral pre-check and of the
 // transaction's check.

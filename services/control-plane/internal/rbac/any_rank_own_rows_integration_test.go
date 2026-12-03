@@ -12,6 +12,7 @@ package rbac_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -360,4 +361,142 @@ func TestAnyRankCopy_InactiveFollowsPerTypeMask(t *testing.T) {
 	text = arChannelRow(t, ts, textSync, "role", target)
 	require.True(t, text.ok)
 	assert.Zero(t, text.inactive, "sync enable masks the inactive column on a text child")
+}
+
+// LA, D-P26: an Administrator by role (no bit of S, not the owner) makes each
+// write above that removes a flag: both override deletes of a row carrying 33
+// and sync enable onto a channel whose own row carries it.
+// Kills: the verdict refusing an Administrator (anyRankChangeVerdict without
+// its bit-62 test).
+func TestAnyRankVerdict_AdministratorRemovesFlaggedRows(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+
+	t.Run("channel override delete", func(t *testing.T) {
+		target := f.role(t, 0, 0)
+		id := orSeed(t, ts, ogChannelParent, f.voiceID, target, arMutePair, 0, 0)
+		w := orDelete(ts, channelOverridePath(f.voiceID, id), f.admin.AccessToken)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.False(t, arChannelRow(t, ts, f.voiceID, "role", target).ok, "the row is gone")
+	})
+
+	t.Run("category override delete", func(t *testing.T) {
+		categoryID, childID := f.category(t, true)
+		target := f.role(t, 0, 0)
+		id := orSeed(t, ts, ogCategoryParent, categoryID, target, arMutePair, 0, 0)
+		orSeed(t, ts, ogChannelParent, childID, target, arMutePair, 0, 0)
+		w := orDelete(ts, categoryOverridePath(categoryID, id), f.admin.AccessToken)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.False(t, arCategoryRow(t, ts, categoryID, "role", target).ok, "the category row is gone")
+		assert.False(t, arChannelRow(t, ts, childID, "role", target).ok, "and the synced child's copy")
+	})
+
+	t.Run("sync enable over an own row carrying 33", func(t *testing.T) {
+		categoryID := createTestCategory(t, ts, f.serverID, "or-cat-"+arTag())
+		channelID := ts.CreateVoiceChannel(t, f.serverID, "or-admin-sync")
+		assignChannelToCategory(t, ts, channelID, categoryID, false)
+		target := f.role(t, 0, 0)
+		orSeed(t, ts, ogChannelParent, channelID, target, arMutePair, 0, 0)
+		orSeed(t, ts, ogCategoryParent, categoryID, target, arBit18, 0, 0)
+		w := orSetSync(ts, channelID, f.admin.AccessToken, true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.True(t, orSynced(t, ts, channelID))
+		assert.Equal(t, arRow{allow: arBit18, ok: true}, arChannelRow(t, ts, channelID, "role", target),
+			"the own row is replaced by the category's copy")
+	})
+}
+
+// D-P27: deleting a role is exempt from the verdict. A Manage Roles holder who
+// is neither the owner nor an Administrator, above the role, deletes a role
+// storing 20|35 live and a role storing 35 inactive.
+// Kills: an any-rank verdict on DeleteRole.
+func TestAnyRankExempt_DeleteRoleCarryingFlag(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	for _, c := range []struct {
+		what           string
+		live, inactive int64
+	}{
+		{"35 live", arMovePair, 0},
+		{"35 inactive", 0, arBit35},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			roleID := f.role(t, c.live, c.inactive)
+			w := orDelete(ts, rolePath(f.serverID, roleID), f.mgr.AccessToken)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var exists bool
+			require.NoError(t, ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM roles WHERE id = $1)`, roleID).Scan(&exists))
+			assert.False(t, exists, "the roles row is gone")
+		})
+	}
+}
+
+// gapB6Unsplit simulates a write path that skipped the split: a BEFORE INSERT
+// OR UPDATE trigger on table, for rows whose keyColumn is key, moves
+// inactive_any_rank back into liveColumn. It returns a func that drops the
+// trigger and its function; t.Cleanup drops them too.
+func gapB6Unsplit(t *testing.T, ts *testhelpers.TestServer, table, liveColumn, keyColumn, key string) func() {
+	t.Helper()
+	require.NoError(t, uuid.Validate(key))
+	name := "gapb6_unsplit_" + arTag()
+	_, err := ts.DB.Exec(fmt.Sprintf(`CREATE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			NEW.%[2]s := NEW.%[2]s | NEW.inactive_any_rank;
+			NEW.inactive_any_rank := 0;
+			RETURN NEW;
+		END $$`, name, liveColumn))
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(fmt.Sprintf(`CREATE TRIGGER %[1]s BEFORE INSERT OR UPDATE ON %[2]s
+		FOR EACH ROW WHEN (NEW.%[3]s = '%[4]s'::uuid) EXECUTE FUNCTION %[1]s()`, name, table, keyColumn, key))
+	require.NoError(t, err)
+	drop := func() {
+		_, err := ts.DB.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON %s`, name, table))
+		require.NoError(t, err)
+		_, err = ts.DB.Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, name))
+		require.NoError(t, err)
+	}
+	t.Cleanup(drop)
+	return drop
+}
+
+// A write path that skipped the split fails with 500, never a stored lone live
+// sub-bit: the live CHECKs (23514) refuse it and nothing is written. A trigger
+// stands in for the skipped split; the same request without it is 200 and
+// stores the flag inactive. The actor is mgr, a non-admin: turning the base
+// permission off leaves S unchanged, so no verdict answers first.
+func TestAnyRankSplit_SkippedSplitFailsWith500(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+
+	t.Run("role Move off", func(t *testing.T) {
+		roleID := f.role(t, arMovePair, 0)
+		drop := gapB6Unsplit(t, ts, "roles", "permissions", "id", roleID)
+		logs := ts.CaptureLogs(t)
+		w := f.patchRole(f.mgr.AccessToken, roleID, arBit35)
+		arRequireBody(t, w, http.StatusInternalServerError, `{"error":"Failed to update role"}`)
+		assert.Equal(t, [2]int64{arMovePair, 0}, f.roleBits(t, roleID), "nothing written")
+		assert.Contains(t, logs.String(), "roles_permissions_any_rank_parent", "the live CHECK refused a lone live 35")
+
+		drop()
+		w = f.patchRole(f.mgr.AccessToken, roleID, arBit35)
+		require.Equal(t, http.StatusOK, w.Code, "control, no trigger: %s", w.Body.String())
+		assert.Equal(t, [2]int64{0, arBit35}, f.roleBits(t, roleID))
+	})
+
+	t.Run("channel override Mute off", func(t *testing.T) {
+		target := f.role(t, 0, 0)
+		orSeed(t, ts, ogChannelParent, f.voiceID, target, arMutePair, 0, 0)
+		drop := gapB6Unsplit(t, ts, "channel_permission_overrides", "allow", "channel_id", f.voiceID)
+		path := channelOverridesPath(f.voiceID)
+		logs := ts.CaptureLogs(t)
+		w := arPut(ts, path, f.mgr.AccessToken, "role", target, arBit33, 0)
+		arRequireBody(t, w, http.StatusInternalServerError, `{"error":"Failed to save override"}`)
+		assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, f.voiceID, "role", target), "nothing written")
+		assert.Contains(t, logs.String(), "channel_permission_overrides_allow_any_rank_parent", "the live CHECK refused a lone live 33")
+
+		drop()
+		w = arPut(ts, path, f.mgr.AccessToken, "role", target, arBit33, 0)
+		require.Equal(t, http.StatusOK, w.Code, "control, no trigger: %s", w.Body.String())
+		assert.Equal(t, arRow{inactive: arBit33, ok: true}, arChannelRow(t, ts, f.voiceID, "role", target))
+	})
 }

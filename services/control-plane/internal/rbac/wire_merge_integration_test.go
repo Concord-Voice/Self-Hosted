@@ -10,6 +10,7 @@ package rbac_test
 // merged and covered here.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
@@ -298,4 +300,161 @@ func TestWireMerge_ComputedPermissionsStayLive(t *testing.T) {
 	perms, err := strconv.ParseInt(listed, 10, 64)
 	require.NoError(t, err, "the server list carries the server: %q", listed)
 	assert.Zero(t, perms&arS, "the server list")
+}
+
+// I13 at the channel-scope resolver entry points TestAnyRankInactive_NoCrossRowPairing
+// does not call: an inactive flag never pairs with its base permission from
+// another row. Each case then moves the flag into the live column of the same
+// row, beside its base permission as the live CHECK requires, and every entry
+// point reports it: the control that shows each one reads that row.
+// Kills: a resolver read of inactive_any_rank at any of these entry points.
+func TestWireMerge_ChannelEntryPointsNoCrossRowPairing(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	resolver := arResolver(ts)
+	ctx := context.Background()
+
+	entryPoints := func(t *testing.T, userID string) map[string]rbac.Permission {
+		t.Helper()
+		invalidatePermCache(t, ts, f.serverID, userID)
+		got := map[string]rbac.Permission{}
+		byChannel, err := resolver.ResolveEffectivePermissionsForChannelsFresh(ctx, f.serverID, userID, []string{f.voiceID})
+		require.NoError(t, err)
+		got["ResolveEffectivePermissionsForChannelsFresh"] = byChannel[f.voiceID]
+		got["ResolveEffectivePermissionsUncached (channel)"], err = resolver.ResolveEffectivePermissionsUncached(ctx, f.serverID, userID, f.voiceID)
+		require.NoError(t, err)
+		got["RawChannelPermissions"], err = resolver.RawChannelPermissions(ctx, ts.DB, f.serverID, userID, f.voiceID)
+		require.NoError(t, err)
+		before, after, masked, err := resolver.ChannelPermissionsWithCandidate(ctx, ts.DB, f.serverID, userID, f.voiceID, nil)
+		require.NoError(t, err)
+		got["ChannelPermissionsWithCandidate beforeRaw"] = before
+		got["ChannelPermissionsWithCandidate afterRaw"] = after
+		got["ChannelPermissionsWithCandidate afterMasked"] = masked
+		tx, err := ts.DB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		conferrable, err := resolver.ConferrableChannelPermissionsTx(ctx, tx, f.serverID, userID, []string{f.voiceID})
+		require.NoError(t, tx.Rollback())
+		require.NoError(t, err)
+		got["ConferrableChannelPermissionsTx"] = conferrable[f.voiceID]
+		require.Len(t, got, 7)
+		return got
+	}
+	check := func(t *testing.T, userID string, has, lacks int64) {
+		t.Helper()
+		for name, v := range entryPoints(t, userID) {
+			assert.Equal(t, rbac.Permission(has), v&rbac.Permission(has), "%s lacks %d", name, has)
+			assert.Zero(t, v&rbac.Permission(lacks), "%s reports %d", name, lacks)
+		}
+	}
+	control := func(t *testing.T, userID string, sub int64) {
+		t.Helper()
+		for name, v := range entryPoints(t, userID) {
+			assert.Equal(t, rbac.Permission(sub), v&rbac.Permission(sub), "CONTROL: %s does not read the row", name)
+		}
+	}
+	liveRole := func(t *testing.T, roleID string, live int64) {
+		t.Helper()
+		_, err := ts.DB.Exec(`UPDATE roles SET permissions = $2, inactive_any_rank = 0 WHERE id = $1`, roleID, live)
+		require.NoError(t, err)
+	}
+
+	t.Run("role A live 20, role B inactive 35", func(t *testing.T) {
+		m, _ := f.user(t, "wmx", 3, arBit20)
+		roleB := f.roleAt(t, 4, 0, arBit35)
+		ts.AssignRoleToUser(t, f.serverID, m.ID, roleB)
+		check(t, m.ID, arBit20, arBit35)
+
+		liveRole(t, roleB, arMovePair)
+		control(t, m.ID, arBit35)
+	})
+
+	t.Run("user row inactive 33, a role granting 18", func(t *testing.T) {
+		m, _ := f.user(t, "wmy", 2, arBit18)
+		arSeedChannelRow(t, ts, f.voiceID, "user", m.ID, 0, arBit33)
+		check(t, m.ID, arBit18, arBit33)
+
+		_, err := ts.DB.Exec(`UPDATE channel_permission_overrides SET allow = $3, inactive_any_rank = 0
+			WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2`, f.voiceID, m.ID, arMutePair)
+		require.NoError(t, err)
+		control(t, m.ID, arBit33)
+	})
+
+	t.Run("role inactive 33, a user row allowing 18", func(t *testing.T) {
+		n, _ := f.user(t, "wmz", 0, 0)
+		roleID := f.roleAt(t, 2, 0, arBit33)
+		ts.AssignRoleToUser(t, f.serverID, n.ID, roleID)
+		arSeedChannelRow(t, ts, f.voiceID, "user", n.ID, arBit18, 0)
+		check(t, n.ID, arBit18, arBit33)
+
+		liveRole(t, roleID, arMutePair)
+		control(t, n.ID, arBit33)
+	})
+}
+
+// LB: the non-admin Manage Roles holder's Move-off PATCH on a role storing
+// 20|35 broadcasts role_updated carrying the merged value: the flag stays set.
+// Kills: the live column broadcast.
+func TestWireMerge_NonAdminMoveOffBroadcastsMergedRole(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	roleID := f.role(t, arMovePair, 0)
+	frames := wmDialServer(t, ts, f.owner, f.serverID)
+
+	w := f.patchRole(f.mgr.AccessToken, roleID, arBit35)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, [2]int64{0, arBit35}, f.roleBits(t, roleID), "the live column holds 0")
+
+	data := frames.next(t, "role_updated")
+	assert.Equal(t, roleID, data["role_id"])
+	assert.Equal(t, wmInactiveMove, wmEventRolePermissions(t, data))
+}
+
+// wmAuditMetadata is one metadata value of every audit row query matches,
+// oldest first.
+func wmAuditMetadata(t *testing.T, ts *testhelpers.TestServer, query, arg string) []string {
+	t.Helper()
+	rows, err := ts.DB.Query(query, arg)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rows.Close()) }()
+	var got []string
+	for rows.Next() {
+		var v string
+		require.NoError(t, rows.Scan(&v))
+		got = append(got, v)
+	}
+	require.NoError(t, rows.Err())
+	return got
+}
+
+// D-P31: audit rows carry merged values. The owner's create of a lone 35
+// stores it inactive and audits "34359738368"; an override write that turns
+// Mute off on a row storing 18|33 stores 33 inactive and audits the after
+// allow "8589934592" (TestAnyRankInactive_OverrideRoundTrip pins old_allow).
+// Kills: the live value written at either audit site.
+func TestWireMerge_AuditRowsCarryMergedValues(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+
+	t.Run("role_created", func(t *testing.T) {
+		w, name := f.postRole(f.owner.AccessToken, arBit35)
+		require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+		id, created := f.createdRoleID(t, name)
+		require.True(t, created)
+		require.Equal(t, [2]int64{0, arBit35}, f.roleBits(t, id), "the flag is stored inactive")
+		assert.Equal(t, []string{wmInactiveMove}, wmAuditMetadata(t, ts, `SELECT COALESCE(metadata->>'permissions', '')
+			FROM audit_log WHERE action = 'role_created' AND target_id = $1 ORDER BY created_at`, id))
+	})
+
+	for _, r := range f.overrideRoutes(t, false) {
+		t.Run(r.name+" override", func(t *testing.T) {
+			target := f.role(t, 0, 0)
+			r.seed(t, target, arMutePair, 0)
+			w := arPut(ts, r.path, f.owner.AccessToken, "role", target, arBit33, 0)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Equal(t, arRow{inactive: arBit33, ok: true}, r.row(t, target), "the flag is stored inactive")
+			const where = ` FROM audit_log WHERE action LIKE '%override_updated' AND metadata->>'target_id' = $1 ORDER BY created_at`
+			assert.Equal(t, []string{wmInactiveMute}, wmAuditMetadata(t, ts, `SELECT COALESCE(metadata->>'allow', '')`+where, target))
+			assert.Equal(t, []string{"8590196736"}, wmAuditMetadata(t, ts, `SELECT COALESCE(metadata->>'old_allow', '')`+where, target))
+		})
+	}
 }

@@ -274,6 +274,33 @@ func TestAnyRankGate_ClearNeverPrompts(t *testing.T) {
 	w = f.patch(f.owner.AccessToken, inactive, 0, "")
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, [2]int64{0, 0}, f.roleBits(t, inactive))
+
+	// The same on both override routes (D-P32): the enrolled owner, with no
+	// code, clears 33 from a row storing it live and from a row storing it
+	// inactive. A synced voice child takes the category's copy.
+	// Kills: the override gate comparing a change of S rather than a new grant
+	// (clearing counts as conferring).
+	for _, r := range f.routes(t) {
+		t.Run(r.name, func(t *testing.T) {
+			for _, c := range []struct {
+				what                  string
+				allow, inactive, next int64
+				want                  arRow
+			}{
+				{"a live flag", arMutePair, 0, arBit18, arRow{allow: arBit18, ok: true}},
+				{"an inactive flag", 0, arBit33, 0, arRow{ok: true}},
+			} {
+				target := f.role(t, 0, 0)
+				agSeed(t, ts, r.parent, r.parentID, target, c.allow, 0, c.inactive)
+				w := agPut(ts, r.path, f.owner.AccessToken, target, c.next, 0, "")
+				require.Equal(t, rgOK, agClassify(http.StatusOK, w), "%s: clearing 33 never prompts", c.what)
+				assert.Equal(t, c.want, r.row(t, ts, target), c.what)
+				if r.childID != "" {
+					assert.Equal(t, c.want, arChannelRow(t, ts, r.childID, "role", target), "%s: the synced child's copy", c.what)
+				}
+			}
+		})
+	}
 }
 
 // LF, Review Focus 5: a category re-save whose sync copy gives a synced child
@@ -332,6 +359,46 @@ func TestAnyRankGate_CategoryCopyNeverPrompts(t *testing.T) {
 		w := agPut(ts, categoryOverridesPath(categoryID), f.owner.AccessToken, target, arMutePair, 0, "")
 		require.Equal(t, rgRequired, agClassify(http.StatusOK, w))
 		assert.Equal(t, arRow{allow: arBit18, ok: true}, arCategoryRow(t, ts, categoryID, "role", target))
+	})
+}
+
+// LF on an enforcing server: an enrolled Manage Channels holder who is not an
+// Administrator, with no code, deletes a category row whose cascade removes 33
+// from a synced child, and turns sync on where the copy-in brings 33 onto a
+// channel with no own S. Both answer 200 with no step-up and no charge; the
+// non-enforcing halves are TestAnyRankVerdict_CategoryOverrideDelete and
+// TestAnyRankVerdict_SyncEnable.
+// Kills: the verdict counting the S a copy removes or brings.
+func TestAnyRankGate_CopyCascadesNeverPromptOrRefuse(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newAGFixture(t, ts, true)
+
+	t.Run("a category delete whose cascade removes 33", func(t *testing.T) {
+		categoryID, childID := f.category(t, true)
+		target := f.role(t, 0, 0)
+		overrideID := orSeed(t, ts, ogCategoryParent, categoryID, target, arBit18, 0, 0)
+		orSeed(t, ts, ogChannelParent, childID, target, arMutePair, 0, 0)
+		budget := rgBudget(t, ts.Redis, f.mgr.ID)
+		w := orDelete(ts, categoryOverridePath(categoryID, overrideID), f.mgr.AccessToken)
+		require.Equal(t, rgOK, agClassify(http.StatusOK, w))
+		assert.False(t, arCategoryRow(t, ts, categoryID, "role", target).ok, "the category row is gone")
+		assert.False(t, arChannelRow(t, ts, childID, "role", target).ok, "the cascade removed the child's copy, 33 included")
+		assert.Equal(t, budget, rgBudget(t, ts.Redis, f.mgr.ID), "nothing was charged")
+	})
+
+	t.Run("a sync enable whose copy-in brings 33", func(t *testing.T) {
+		categoryID := createTestCategory(t, ts, f.serverID, "ag-cat-"+arTag())
+		channelID := ts.CreateVoiceChannel(t, f.serverID, "ag-sync")
+		assignChannelToCategory(t, ts, channelID, categoryID, false)
+		target := f.role(t, 0, 0)
+		orSeed(t, ts, ogChannelParent, channelID, target, arBit18, 0, 0)
+		orSeed(t, ts, ogCategoryParent, categoryID, target, arMutePair, 0, 0)
+		budget := rgBudget(t, ts.Redis, f.mgr.ID)
+		w := orSetSync(ts, channelID, f.mgr.AccessToken, true)
+		require.Equal(t, rgOK, agClassify(http.StatusOK, w))
+		assert.True(t, orSynced(t, ts, channelID))
+		assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, channelID, "role", target), "the channel holds the copy")
+		assert.Equal(t, budget, rgBudget(t, ts.Redis, f.mgr.ID), "nothing was charged")
 	})
 }
 
@@ -523,6 +590,13 @@ func TestAnyRankGate_NonEnforcingNeverPrompts(t *testing.T) {
 	owner, plain := f.owner.AccessToken, f.plain.AccessToken
 
 	t.Run("role writes", func(t *testing.T) {
+		// Mirrors TestAnyRankGate_ResaveBackfilledRoleDoesNotPrompt.
+		send := int64(rbac.PermSendMessages)
+		backfilled := f.role(t, arMovePair, 0)
+		require.Equal(t, rgOK, agClassify(http.StatusOK, f.patch(owner, backfilled, arMovePair|send, "")),
+			"re-saving a role that holds 35")
+		assert.Equal(t, [2]int64{arMovePair | send, 0}, f.roleBits(t, backfilled))
+
 		withMove := f.role(t, arBit20, 0)
 		require.Equal(t, rgOK, agClassify(http.StatusOK, f.patch(owner, withMove, arMovePair, "")), "adding 35")
 		assert.Equal(t, [2]int64{arMovePair, 0}, f.roleBits(t, withMove))
