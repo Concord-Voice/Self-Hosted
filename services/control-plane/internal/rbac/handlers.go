@@ -3178,8 +3178,11 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 	var deleted deletedChannelOverride
 	plan, err := h.withAuthorityCapture(c.Request.Context(), serverID, []string{channelID}, nil,
 		func(ctx context.Context, tx *sql.Tx) error {
+			if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
+				return err
+			}
 			var mutationErr error
-			rotations, deniedByChannel, administratorStrips, mutationErr = h.deleteChannelOverrideTx(ctx, tx, serverID, userID, tokenEpoch, channelID, overrideID, &deleted)
+			rotations, deniedByChannel, administratorStrips, mutationErr = h.deleteChannelOverrideTx(ctx, tx, serverID, userID, channelID, overrideID, &deleted)
 			return mutationErr
 		}, userID,
 	)
@@ -3842,12 +3845,9 @@ func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, 
 func (h *Handler) deleteChannelOverrideTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	serverID, userID, tokenEpoch, channelID, overrideID string,
+	serverID, userID, channelID, overrideID string,
 	deleted *deletedChannelOverride,
 ) ([]keyrotation.Rotation, map[string][]string, []administratorOverrideStrip, error) {
-	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
-		return nil, nil, nil, err
-	}
 	if _, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID); err != nil {
 		if errors.Is(err, errManageChannelsDenied) {
 			// #452 §7.2: no server-scope bit 3 on tx, so the delegated path decides.
@@ -3903,7 +3903,9 @@ func (h *Handler) deleteDelegatedChannelOverrideTx(
 		if err != nil {
 			return err
 		}
-		if err := h.decideDelegatedDeleteTx(ctx, tx, serverID, userID, channelID, overrideID, actorMasked, deleted); err != nil {
+		decided, err := h.decideDelegatedDeleteTx(ctx, tx, serverID, userID, channelID, overrideID, actorMasked)
+		*deleted = decided
+		if err != nil {
 			return err
 		}
 		return deleteChannelOverrideRowTx(ctx, tx, channelID, overrideID, administratorStrips)
@@ -3919,20 +3921,19 @@ func (h *Handler) deleteDelegatedChannelOverrideTx(
 // and the prior bits come from that locked row, never from the request.
 func (h *Handler) decideDelegatedDeleteTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID, channelID, overrideID string, actorMasked Permission,
-	deleted *deletedChannelOverride,
-) error {
+) (deletedChannelOverride, error) {
 	row, err := rejectTemporaryChannelOverrideDelete(ctx, tx, channelID, overrideID)
 	if err != nil && !errors.Is(err, errTemporaryChannelOverrideManaged) {
-		return err
+		return deletedChannelOverride{}, err
 	}
-	*deleted = deletedChannelOverride{row: row, authority: AuthorityChannelDelegate}
+	deleted := deletedChannelOverride{row: row, authority: AuthorityChannelDelegate}
 	if decideErr := h.decideDelegatedOverride(ctx, tx, delegatedRoleTargetQueryTx, actorMasked, delegatedOverrideWrite{
 		serverID: serverID, actorID: userID, channelID: channelID,
 		targetType: row.targetType, targetID: row.targetID, prior: row.bits,
 	}); decideErr != nil {
-		return decideErr
+		return deleted, decideErr
 	}
-	return err
+	return deleted, err
 }
 
 // deleteChannelOverrideRowTx is the delete's DML on both paths: the row by id,
