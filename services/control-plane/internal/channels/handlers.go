@@ -1271,7 +1271,7 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		h.log.Error("Failed to update channel", "failure_class", "channel_update_failed", "error", err)
+		h.log.Error(errMsgFailedUpdateChannel, "failure_class", "channel_update_failed", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
 		return
 	}
@@ -1565,7 +1565,7 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 	)
 	if err != nil {
 		if err != sql.ErrNoRows {
-			h.log.Error("Failed to update channel", "error", err)
+			h.log.Error(errMsgFailedUpdateChannel, "error", err)
 		}
 		return channel, none, err
 	}
