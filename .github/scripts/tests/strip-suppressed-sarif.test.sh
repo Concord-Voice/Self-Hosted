@@ -12,8 +12,8 @@
 # KEPT when the PR adds, upper-cases, re-spells or relocates the annotation, when
 # the path is a symlink or unreadable at HEAD, when no annotation sits on the
 # match, when the path is forged, and when there is no base. Unsuppressed results
-# and an unparseable file are untouched, and no log line can start a workflow
-# command.
+# and an unparseable file are untouched, a checkout-relative temporary symlink
+# cannot redirect filtered output, and no log line can start a workflow command.
 set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 # STRIP_TEST_WORKFLOW points the test at a mutated copy to prove it goes red.
@@ -28,6 +28,7 @@ check "step extracted" "$([ -s "$TMP/step.sh" ] && echo yes)" "yes"
 
 # --- a repo with a base commit and a head commit --------------------------------
 REPO="$TMP/repo"; mkdir "$REPO"; cd "$REPO" || exit 1
+export RUNNER_TEMP="$TMP/runner-temp"; mkdir "$RUNNER_TEMP"
 git init -q .
 g() { git -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false "$@"; }
 printf 'a // nosemgrep: r.old\n'            > old.go    # base annotation, PR edits the line
@@ -81,6 +82,7 @@ warned() { grep -cF "::warning::nosemgrep added by this PR or not verifiable aga
 
 # --- run 1: base available ------------------------------------------------------
 mk_sarif; cp semgrep-community.sarif bad.orig
+ln -s semgrep-community.sarif semgrep-custom.sarif.filtered
 out=$(BASELINE_COMMIT="$BASE" bash -eo pipefail "$TMP/step.sh" 2>/dev/null); rc=$?
 check "step exits 0" "$rc" "0"
 check "only base-carried annotations dropped" "$(ids)" \
@@ -96,7 +98,8 @@ check "control chars in a path cannot forge a command" "$(grep -c '^::warning::f
 check "escaped path still listed" "$(grep -cF 'x.go\n::warning::forged' <<<"$out")" "1"
 check "bad file warns" "$(grep -c '^::warning::SARIF suppression filter failed' <<<"$out")" "1"
 check "bad file untouched" "$(cmp -s semgrep-community.sarif bad.orig && echo same)" "same"
-check "no temp left" "$(ls | grep -c filtered)" "0"
+check "checkout temp symlink ignored" "$(readlink semgrep-custom.sarif.filtered)" "semgrep-community.sarif"
+check "trusted temp removed" "$(find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 -print -quit)" ""
 
 # --- run 2: no base to compare with -> nothing is dropped -----------------------
 mk_sarif

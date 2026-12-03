@@ -467,8 +467,11 @@ jobs:
             fi
             # Match on PRESENCE of a suppression, not suppressions[].state: raw
             # scanner output sets no state. `. // []` tolerates a run without results.
+            # Allocate the output outside the PR checkout. A predictable `$f.filtered`
+            # there could be a PR-controlled symlink to the other scanner's report.
+            filtered=$(mktemp "$RUNNER_TEMP/semgrep-sarif.XXXXXX")
             if jq --argjson g "$gained" '(.runs[]?.results) |= ((. // []) | map(select(((.suppressions | length // 0) == 0) or ([(.locations[0].physicalLocation.artifactLocation.uri // ""), (.locations[0].physicalLocation.region.startLine // 0), (.locations[0].physicalLocation.region.endLine // .locations[0].physicalLocation.region.startLine // 0)] as $k | $g | any(. == $k)))))' \
-                 "$f" > "$f.filtered"; then
+                 "$f" > "$filtered"; then
               # @json escapes control characters: the file URI is a PR-controlled
               # filename, and a raw newline plus `::` would forge a workflow command.
               jq -r --argjson g "$gained" '.runs[]?.results[]? | select((.suppressions | length // 0) > 0)
@@ -476,12 +479,12 @@ jobs:
                 | ([.ruleId, (if $k[0] == "" then "?" else $k[0] end), $k[1]] | @json) as $w
                 | if ($g | any(. == $k)) then "::warning::nosemgrep added by this PR or not verifiable against the base, result kept: " + $w
                   else "  dropped suppressed: " + $w end' "$f" || true
-              after=$(jq '[.runs[]?.results[]?] | length' "$f.filtered")
-              mv "$f.filtered" "$f"
+              after=$(jq '[.runs[]?.results[]?] | length' "$filtered")
+              mv -- "$filtered" "$f"
               echo "SARIF results in $f: ${before} -> ${after} (dropped in-source-suppressed)"
             else
               echo "::warning::SARIF suppression filter failed for $f; uploading unfiltered SARIF"
-              rm -f "$f.filtered"
+              rm -f -- "$filtered"
             fi
           done
           # END strip-suppressed-sarif
