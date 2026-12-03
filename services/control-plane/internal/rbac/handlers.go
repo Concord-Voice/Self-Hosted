@@ -3014,7 +3014,11 @@ func (h *Handler) channelOverrideAnyRankVerdictTx(
 		return err
 	}
 	state.priorMerged = mergeAnyRank(prior.allow, prior.inactive)
-	return overrideAnyRankVerdict(req.request.Allow, state.priorMerged, req.userID == g.OwnerID, actorPerms)
+	actorID, err := requestid.Canonical(req.userID)
+	if err != nil {
+		return err
+	}
+	return overrideAnyRankVerdict(req.request.Allow, state.priorMerged, actorID == g.OwnerID, actorPerms)
 }
 
 // writeChannelOverrideTx is the upsert's DML, query, on both paths. A role
