@@ -317,6 +317,8 @@ func TestMigration000211_StripsStoredAnyRankBitsThenBackfillsMove(t *testing.T) 
 
 	for i, c := range cases {
 		assert.Equal(t, c.want, e.rolePerm(ids[i]), c.name)
+		// A first upgrade leaves every stripped or backfilled role with no inactive flag.
+		assert.Equal(t, [2]int64{c.want, 0}, e.roleLiveInactive(ids[i]), c.name+" inactive_any_rank")
 	}
 	assert.Equal(t, m211Mute|1<<9, e.rolePerm(untouched), "a role without Move is unchanged")
 	assert.Equal(t, int64(0), e.rolePerm(target), "no other role changes")
@@ -346,8 +348,10 @@ func TestMigration000211_ParentAndDenyChecksOnFiveColumns(t *testing.T) {
 	})
 	for _, table := range m211OverrideTables {
 		parent := e.parentFor(table)
-		e.refuse("23514", table+"_allow_any_rank_parent", func() error { return e.ovErr(table, parent, m211AnyMute, 0, 0) })
-		e.refuse("23514", table+"_deny_no_any_rank", func() error { return e.ovErr(table, parent, 0, m211AnyMove, 0) })
+		for _, bit := range []int64{m211AnyMute, m211AnyDeaf, m211AnyMove} {
+			e.refuse("23514", table+"_allow_any_rank_parent", func() error { return e.ovErr(table, parent, bit, 0, 0) })
+			e.refuse("23514", table+"_deny_no_any_rank", func() error { return e.ovErr(table, parent, 0, bit, 0) })
+		}
 		e.accept(func() error { return e.ovErr(table, parent, m211Mute|m211AnyMute, 0, 0) })
 	}
 }
@@ -906,6 +910,83 @@ func TestMigration000211_LockOrderAndNoChannelsLock(t *testing.T) {
 	}
 	require.NoError(t, tx.Commit())
 	migrationDown = false
+}
+
+// m211DownLockArm runs the down in a transaction that is rolled back, parks it
+// behind a ROW EXCLUSIVE lock on blockTable, and samples pg_locks while it
+// waits: every table in held has a granted AccessExclusiveLock, blockTable has
+// an ungranted one, and channels and each table in untouched have no lock row.
+func m211DownLockArm(t *testing.T, db *sql.DB, down, blockTable string, held, untouched []string) {
+	t.Helper()
+	ctx := context.Background()
+	blocker, err := db.Begin()
+	require.NoError(t, err)
+	_, err = blocker.Exec(`LOCK TABLE ` + blockTable + ` IN ROW EXCLUSIVE MODE`)
+	require.NoError(t, err)
+
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	var pid int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+	downTx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		_, downErr := downTx.ExecContext(ctx, down)
+		done <- downErr
+	}()
+	joined := false
+	defer func() {
+		_ = blocker.Rollback()
+		if !joined {
+			<-done
+		}
+		_ = downTx.Rollback()
+		assert.NoError(t, conn.Close())
+	}()
+
+	granted := func(rel string) (bool, bool) {
+		var g sql.NullBool
+		qErr := db.QueryRow(`SELECT bool_and(l.granted) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+			WHERE l.pid = $1 AND c.relname = $2 AND l.mode = 'AccessExclusiveLock'`, pid, rel).Scan(&g)
+		return g.Bool, qErr == nil && g.Valid
+	}
+	require.Eventually(t, func() bool {
+		for _, rel := range held {
+			if ok, seen := granted(rel); !seen || !ok {
+				return false
+			}
+		}
+		ok, seen := granted(blockTable)
+		return seen && !ok
+	}, 2*time.Second, 25*time.Millisecond, "the down must hold %v and wait on %s", held, blockTable)
+	for _, rel := range append([]string{"channels"}, untouched...) {
+		var n int
+		require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+			WHERE l.pid = $1 AND c.relname = $2`, pid, rel).Scan(&n))
+		assert.Equal(t, 0, n, "the down has not asked for %s while it waits on %s", rel, blockTable)
+	}
+
+	require.NoError(t, blocker.Rollback())
+	select {
+	case downErr := <-done:
+		joined = true
+		require.NoError(t, downErr, "the down completes once the blocker releases")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the down did not complete after the blocker released")
+	}
+}
+
+// The down takes roles, channel overrides, category overrides in the up's and
+// 000144's order and never locks channels. A reordered LOCK TABLE list would
+// deadlock against a writer that follows the documented order.
+func TestMigration000211_DownLockOrderThroughPgLocks(t *testing.T) {
+	down := m211Read(t, "down")
+	db, _ := testhelpers.SetupTestDB(t)
+	m211DownLockArm(t, db, down, "channel_permission_overrides",
+		[]string{"roles"}, []string{"category_permission_overrides"})
+	m211DownLockArm(t, db, down, "category_permission_overrides",
+		[]string{"roles", "channel_permission_overrides"}, nil)
 }
 
 // TestMigration000211_CutoverGateSeesMigration pins the stop-start cutover
