@@ -30,12 +30,22 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+Channel management can now be delegated on a single channel, and Administrator now holds every permission when editing roles. This prerelease also carries image and media-plane dependency security updates.
+
+### Added
+
+- **Channels:** Manage Channel Permissions (bit 30), Manage Channels (bit 3) and Move Members can now be granted on one channel. A member who holds bit 30 on a channel, without Manage Channels on the server, can write and delete that channel's overrides: only for members and roles they outrank, never their own row, never a change that gives them a permission on the channel they did not already have, changing only permissions they already hold there and never bits 3, 30 or 62. Every refusal answers the same 403, and a synced channel answers 409. Bit 3 on a channel allows `PATCH` and `DELETE /channels/:id` and setting its message expiration; deleting a voice channel also needs it on the linked text channel, and moving a channel to another group still needs it on the server. Voice Move, Disconnect and Revoke Temporary Access check Move Members on the channel. The override list GETs now return `overridable_permissions`, `overridable_permissions_by_type` on categories, and `capabilities.channel_scoped_management`. Channel updates, deletions and expiration changes now write an audit row, and channel override audit rows name the authority that allowed the write ([#477](https://github.com/Concord-Voice/Self-Hosted/pull/477)).
+
+### Changed
+
+- **Roles:** A member who holds Administrator through a role can now create, update and assign roles carrying permissions their roles do not list, because Administrator holds every permission. On a server that enforces MFA, an Administrator who has not enrolled is still refused ([#477](https://github.com/Concord-Voice/Self-Hosted/pull/477)).
+
 ### Security
 
 - **Media Plane:** Update the mediasoup worker installer to use the patched tar 8 dependency.
 - **Images:** Upgrade busybox, ssl_client and OpenSSL in the control-plane, media-plane and Redis auth controller images to fix CVE-2026-140044, CVE-2026-107494 and CVE-2026-124709.
-- **Channels:** Manage Channel Permissions (bit 30), Manage Channels (bit 3) and Move Members can now be granted on one channel. A member who holds bit 30 on a channel, without Manage Channels on the server, can write and delete that channel's overrides: only for members and roles they outrank, never their own row, changing only permissions they already hold there and never bits 3, 30 or 62. Every refusal answers the same 403, and a synced channel answers 409. Bit 3 on a channel allows `PATCH` and `DELETE /channels/:id` and setting its message expiration; deleting a voice channel also needs it on the linked text channel, and moving a channel to another group still needs it on the server. Voice Move, Disconnect and Revoke Temporary Access check Move Members on the channel. A legacy channel-override allow of Administrator (bit 62) never stands in for any of these; the owner and role-granted Administrator keep their bypass. The override list GETs now return `overridable_permissions`, `overridable_permissions_by_type` on categories, and `capabilities.channel_scoped_management`. Assigning a role now also requires the assigner to hold, on each channel, every permission that role's channel overrides allow there; otherwise it gets the same 403 as the server-level escalation refusal ([#477](https://github.com/Concord-Voice/Self-Hosted/pull/477)).
-- **Roles:** A member who holds Administrator through a role can now create, update and assign roles carrying permissions their roles do not list, because Administrator holds every permission. On a server that enforces MFA, an Administrator who has not enrolled is still refused ([#477](https://github.com/Concord-Voice/Self-Hosted/pull/477)).
+- **Channels:** A legacy channel-override allow of Administrator (bit 62) never stands in for Manage Channels, Manage Channel Permissions or Move Members on a channel; the owner and role-granted Administrator keep their bypass ([#477](https://github.com/Concord-Voice/Self-Hosted/pull/477)).
+- **Roles:** Assigning a role now also requires the assigner to hold, on each channel, every permission that role's channel overrides allow there; otherwise it gets the same 403 as the server-level escalation refusal ([#477](https://github.com/Concord-Voice/Self-Hosted/pull/477)).
 
 ## [0.4.0] - 2026-12-01
 

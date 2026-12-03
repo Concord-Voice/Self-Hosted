@@ -2727,8 +2727,10 @@ paths:
                 - $ref: '#/components/schemas/Error'
         '403':
           description: >-
-            Insufficient permissions (Manage Channels required), or the allow bits include permissions
-            the caller does not hold. On a server that enforces MFA on dangerous actions the same status
+            Insufficient permissions (Manage Channels required), with the body `{"error": "Insufficient
+            permissions"}`, or the allow bits include permissions the caller does not hold, with the body
+            `{"error": "Cannot grant permissions you do not have"}` (an actor whose MFA-masked
+            permissions carry Administrator holds every bit). On a server that enforces MFA on dangerous actions the same status
             also carries the gate's refusals (#3454): `mfa_required: true` with `methods` when no
             `mfa_code` was sent, `Invalid MFA code` for a wrong, replayed or wrong-purpose code, and
             `mfa_enrollment_required: true` when the actor has no inline MFA factor. None of them
@@ -3091,8 +3093,9 @@ paths:
       summary: Update channel message expiration
       description: >-
         Set, clear, or resume the shared message-expiration policy for a text channel. `set` is
-        valid only for text channels; `clear` and `resume` are also valid when a channel has been
-        retyped as non-text. Requires `Manage Channels`. The complete JSON document is limited to 1
+        valid only for text channels; `clear` and `resume` are also valid on a non-text channel.
+        Requires `Manage Channels` on this channel (a channel-scope allow counts; the check is
+        bitwise, so a legacy channel-override Administrator bit does not). The complete JSON document is limited to 1
         KiB. Each request performs at most five 5,000-row backfill batches; remaining work stays
         resumable. The endpoint stamps and backfills expiry metadata; the separate startup preflight
         and five-minute worker remove eligible messages.
@@ -3707,9 +3710,12 @@ paths:
         '403':
           description: >-
             Insufficient permissions (Manage Channels at server scope, or Manage Permissions on this
-            channel), the allow bits include permissions the caller does not hold, or a delegated write
-            breaks one of the delegation rules above; every such refusal is the same `{"error":
-            "Insufficient permissions"}`. On an enforcing server a caller without either permission whose
+            channel), or a delegated write breaks one of the delegation rules above (including allow
+            or deny bits the caller does not hold on this channel); every such refusal is the same
+            `{"error": "Insufficient permissions"}`. A caller with Manage Channels at server scope whose
+            allow bits include permissions they do not hold gets `{"error": "Cannot grant permissions
+            you do not have"}` instead, unless their MFA-masked permissions carry Administrator, which
+            holds every bit. On an enforcing server a caller without either permission whose
             inline MFA enrollment would grant one gets `mfa_enrollment_required: true` instead. On a
             server that enforces MFA on dangerous actions the same status
             also carries the gate's refusals (#3454): `mfa_required: true` with `methods` when no
@@ -16365,6 +16371,14 @@ paths:
 
         their own highest position, and only roles whose permissions are a subset of their own.
 
+        The role''s channel overrides count too: on every channel where one of the role''s overrides
+
+        allows bits, the actor must hold those bits on that channel, or the request gets the same
+
+        403 `{"error": "Cannot grant permissions you do not have"}`. An Administrator is exempt from
+
+        both subset checks only while their MFA-masked permissions still carry Administrator.
+
         Rate limit: 5 requests per minute.
 
         '
@@ -16400,7 +16414,7 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Insufficient permissions, role position at/above the actor's own, or permission
-            escalation
+            escalation at server level or on any channel the role's overrides allow bits on
           content:
             application/json:
               schema:
