@@ -26070,6 +26070,9 @@ components:
             A string rather than an integer because the bitfield reaches bit 62 and JSON numbers lose precision above 2^53.
             The merged value (Security#71): an "any rank" bit (33-35) is a flag on its base
             permission (18, 19, 20), and a lone flag means "flag set, base permission off".
+            Every list, upsert and event payload carries the stored row's flag state,
+            `live | inactive`, so a flag stored inactive is returned set. Computed permissions
+            (`GET /channels/{id}/permissions`, the effective routes) carry live bits only.
           example: '1024'
         deny:
           type: string
@@ -26109,6 +26112,9 @@ components:
             A string rather than an integer because the bitfield reaches bit 62 and JSON numbers lose precision above 2^53.
             The merged value (Security#71): an "any rank" bit (33-35) is a flag on its base
             permission (18, 19, 20), and a lone flag means "flag set, base permission off".
+            Every list, upsert and event payload carries the stored row's flag state,
+            `live | inactive`, so a flag stored inactive is returned set. Computed permissions
+            (`GET /channels/{id}/permissions`, the effective routes) carry live bits only.
           example: '1024'
         deny:
           type: string
@@ -26600,6 +26606,10 @@ components:
             Permission bitfield (int64) encoded as a decimal string. The merged value
             (Security#71): an "any rank" bit (33-35) is a flag on its base permission
             (18, 19, 20), and a lone flag means "flag set, base permission off".
+            The role list, the create and update bodies and the `role_created` and
+            `role_updated` events carry the stored row's flag state, `live | inactive`, so a
+            flag stored inactive is returned set. Computed permissions
+            (`GET /servers/{id}/permissions`) carry live bits only.
           example: '2048'
         is_default:
           type: boolean

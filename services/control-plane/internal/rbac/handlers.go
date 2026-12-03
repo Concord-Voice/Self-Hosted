@@ -582,8 +582,10 @@ func (h *Handler) ListRoles(c *gin.Context) {
 		return
 	}
 
+	// permissions on the wire is the flag state, the two columns merged
+	// (Security#71 D-P31).
 	query := `
-		SELECT id, server_id, name, color, emoji, position, permissions,
+		SELECT id, server_id, name, color, emoji, position, permissions, inactive_any_rank,
 		       is_default, is_managed, mentionable, display_separately, created_at, updated_at
 		FROM roles
 		WHERE server_id = $1
@@ -601,15 +603,17 @@ func (h *Handler) ListRoles(c *gin.Context) {
 	roles := []Role{}
 	for rows.Next() {
 		var role Role
+		var inactive int64
 		if err := rows.Scan(
 			&role.ID, &role.ServerID, &role.Name, &role.Color, &role.Emoji,
-			&role.Position, &role.Permissions, &role.IsDefault, &role.IsManaged,
+			&role.Position, &role.Permissions, &inactive, &role.IsDefault, &role.IsManaged,
 			&role.Mentionable, &role.DisplaySeparately, &role.CreatedAt, &role.UpdatedAt,
 		); err != nil {
 			h.log.Error("Failed to scan role", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchRoles})
 			return
 		}
+		role.Permissions = mergeAnyRank(role.Permissions, inactive)
 		roles = append(roles, role)
 	}
 
@@ -2629,8 +2633,10 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
+	// allow on the wire is the flag state, the two columns merged
+	// (Security#71 D-P31).
 	query := `
-		SELECT id, channel_id, target_type, target_id, allow, deny, created_at, updated_at
+		SELECT id, channel_id, target_type, target_id, allow, inactive_any_rank, deny, created_at, updated_at
 		FROM channel_permission_overrides
 		WHERE channel_id = $1
 		ORDER BY target_type, created_at
@@ -2647,12 +2653,14 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 	overrides := []ChannelOverride{}
 	for rows.Next() {
 		var override ChannelOverride
+		var inactive int64
 		if err := rows.Scan(
 			&override.ID, &override.ChannelID, &override.TargetType, &override.TargetID,
-			&override.Allow, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
+			&override.Allow, &inactive, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
 		); err != nil {
 			continue
 		}
+		override.Allow = mergeAnyRank(override.Allow, inactive)
 		overrides = append(overrides, override)
 	}
 
@@ -3822,8 +3830,10 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 		return
 	}
 
+	// allow on the wire is the flag state, the two columns merged
+	// (Security#71 D-P31).
 	query := `
-		SELECT id, category_id, target_type, target_id, allow, deny, created_at, updated_at
+		SELECT id, category_id, target_type, target_id, allow, inactive_any_rank, deny, created_at, updated_at
 		FROM category_permission_overrides
 		WHERE category_id = $1
 		ORDER BY target_type, created_at
@@ -3840,12 +3850,14 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 	overrides := []CategoryOverride{}
 	for rows.Next() {
 		var override CategoryOverride
+		var inactive int64
 		if err := rows.Scan(
 			&override.ID, &override.CategoryID, &override.TargetType, &override.TargetID,
-			&override.Allow, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
+			&override.Allow, &inactive, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
 		); err != nil {
 			continue
 		}
+		override.Allow = mergeAnyRank(override.Allow, inactive)
 		overrides = append(overrides, override)
 	}
 

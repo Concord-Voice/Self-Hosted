@@ -1,0 +1,317 @@
+package rbac
+
+// Security#71 D-P31 (Review Focus 3): the census of the functions that put a
+// role's permissions or an override's allow on the wire. Every function under
+// internal/ that builds a Role, ChannelOverride or CategoryOverride, or scans
+// a row into one of their fields, is an emitter, and each must be listed in
+// wireMergeEmitters with the subtests of TestWireMerge_EveryRoleAndOverridePayload
+// (wire_merge_integration_test.go) that pin its merged value. A new emitter
+// fails here until it merges and a payload subtest covers it.
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const wireMergeRBACImport = "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+
+// wireMergeTypes are the payload types whose bitfield is a flag state.
+var wireMergeTypes = map[string]bool{"Role": true, "ChannelOverride": true, "CategoryOverride": true}
+
+// wireMergeEmitters maps each emitter, "<dir under internal>.<receiver>.<func>",
+// to the payload subtests that cover it.
+var wireMergeEmitters = map[string][]string{
+	"rbac.Handler.ListRoles":             {"GET /servers/{id}/roles"},
+	"rbac.Handler.CreateRole":            {"POST /servers/{id}/roles", "role_created"},
+	"rbac.Handler.createRoleTx":          {"POST /servers/{id}/roles", "role_created"},
+	"rbac.Handler.updateRoleTx":          {"PATCH /servers/{id}/roles/{role_id}", "role_updated"},
+	"rbac.Handler.ListChannelOverrides":  {"GET /channels/{id}/overrides"},
+	"rbac.Handler.UpsertChannelOverride": {"PUT /channels/{id}/overrides"},
+	"rbac.writeChannelOverrideTx":        {"PUT /channels/{id}/overrides"},
+	"rbac.Handler.ListCategoryOverrides": {"GET /categories/{id}/overrides"},
+	"rbac.newCategoryOverrideWriteState": {"PUT /categories/{id}/overrides"},
+	"rbac.upsertCategoryOverrideRow":     {"PUT /categories/{id}/overrides"},
+}
+
+// wireMergeFile is one parsed source file with its package directory.
+type wireMergeFile struct {
+	dir  string
+	file *ast.File
+}
+
+// wireMergeTypeNames resolves a type expression to a payload type: a bare
+// name in package rbac, or a selector on the rbac import elsewhere.
+type wireMergeTypeNames struct {
+	inRBAC    bool
+	rbacNames map[string]bool
+}
+
+func newWireMergeTypeNames(f wireMergeFile) wireMergeTypeNames {
+	names := wireMergeTypeNames{inRBAC: f.dir == "rbac", rbacNames: map[string]bool{}}
+	for _, imp := range f.file.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || path != wireMergeRBACImport {
+			continue
+		}
+		local := "rbac"
+		if imp.Name != nil {
+			local = imp.Name.Name
+		}
+		names.rbacNames[local] = true
+	}
+	return names
+}
+
+func (n wireMergeTypeNames) isPayload(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.StarExpr:
+		return n.isPayload(e.X)
+	case *ast.ParenExpr:
+		return n.isPayload(e.X)
+	case *ast.Ident:
+		return n.inRBAC && wireMergeTypes[e.Name]
+	case *ast.SelectorExpr:
+		x, ok := e.X.(*ast.Ident)
+		return ok && n.rbacNames[x.Name] && wireMergeTypes[e.Sel.Name]
+	}
+	return false
+}
+
+// wireMergeSources parses every non-test Go file under internal/.
+func wireMergeSources(t *testing.T) []wireMergeFile {
+	t.Helper()
+	root := ".."
+	fset := token.NewFileSet()
+	var files []wireMergeFile
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if path != root && (d.Name() == "testdata" || strings.HasPrefix(d.Name(), ".")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		parsed, parseErr := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if parseErr != nil {
+			return parseErr
+		}
+		rel, relErr := filepath.Rel(root, filepath.Dir(path))
+		if relErr != nil {
+			return relErr
+		}
+		files = append(files, wireMergeFile{dir: filepath.ToSlash(rel), file: parsed})
+		return nil
+	})
+	require.NoError(t, err)
+	return files
+}
+
+// wireMergeCarrierFields is, per package directory, the struct field names
+// whose type is a payload type (channelOverrideWriteState.override).
+func wireMergeCarrierFields(files []wireMergeFile) map[string]map[string]bool {
+	fields := map[string]map[string]bool{}
+	for _, f := range files {
+		names := newWireMergeTypeNames(f)
+		ast.Inspect(f.file, func(node ast.Node) bool {
+			st, ok := node.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			for _, field := range st.Fields.List {
+				if !names.isPayload(field.Type) {
+					continue
+				}
+				if fields[f.dir] == nil {
+					fields[f.dir] = map[string]bool{}
+				}
+				for _, name := range field.Names {
+					fields[f.dir][name.Name] = true
+				}
+			}
+			return true
+		})
+	}
+	return fields
+}
+
+// wireMergeFunc tracks one function's payload-typed variables and whether it
+// builds or scans a payload.
+type wireMergeFunc struct {
+	names    wireMergeTypeNames
+	fields   map[string]bool
+	carriers map[string]bool
+	emits    bool
+}
+
+func (w *wireMergeFunc) declare(list *ast.FieldList) {
+	if list == nil {
+		return
+	}
+	for _, field := range list.List {
+		if !w.names.isPayload(field.Type) {
+			continue
+		}
+		for _, name := range field.Names {
+			w.carriers[name.Name] = true
+		}
+	}
+}
+
+// isCarrier reports whether expr is a payload value: a payload-typed variable
+// or a payload-typed struct field.
+func (w *wireMergeFunc) isCarrier(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return w.carriers[e.Name]
+	case *ast.SelectorExpr:
+		return w.fields[e.Sel.Name]
+	case *ast.ParenExpr:
+		return w.isCarrier(e.X)
+	case *ast.StarExpr:
+		return w.isCarrier(e.X)
+	}
+	return false
+}
+
+// scansIntoPayload reports a Scan call with &<payload>.<field> among its
+// destinations.
+func (w *wireMergeFunc) scansIntoPayload(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Scan" {
+		return false
+	}
+	for _, arg := range call.Args {
+		addr, ok := arg.(*ast.UnaryExpr)
+		if !ok || addr.Op != token.AND {
+			continue
+		}
+		if field, ok := addr.X.(*ast.SelectorExpr); ok && w.isCarrier(field.X) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *wireMergeFunc) visit(node ast.Node) bool {
+	switch n := node.(type) {
+	case *ast.CompositeLit:
+		w.emits = w.emits || w.names.isPayload(n.Type)
+	case *ast.ValueSpec:
+		if n.Type != nil && w.names.isPayload(n.Type) {
+			for _, name := range n.Names {
+				w.carriers[name.Name] = true
+			}
+		}
+	case *ast.CallExpr:
+		if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "new" && len(n.Args) == 1 && w.names.isPayload(n.Args[0]) {
+			w.emits = true
+		}
+		w.emits = w.emits || w.scansIntoPayload(n)
+	}
+	return true
+}
+
+func wireMergeFuncKey(dir string, fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return dir + "." + fn.Name.Name
+	}
+	recv := fn.Recv.List[0].Type
+	if star, ok := recv.(*ast.StarExpr); ok {
+		recv = star.X
+	}
+	if idx, ok := recv.(*ast.IndexExpr); ok {
+		recv = idx.X
+	}
+	if id, ok := recv.(*ast.Ident); ok {
+		return dir + "." + id.Name + "." + fn.Name.Name
+	}
+	return dir + ".?." + fn.Name.Name
+}
+
+// wireMergeCensus is every function, and every package-level declaration,
+// that builds or scans a payload.
+func wireMergeCensus(files []wireMergeFile) []string {
+	fields := wireMergeCarrierFields(files)
+	found := map[string]bool{}
+	for _, f := range files {
+		names := newWireMergeTypeNames(f)
+		for _, decl := range f.file.Decls {
+			w := &wireMergeFunc{names: names, fields: fields[f.dir], carriers: map[string]bool{}}
+			key := f.dir + ".<package scope>"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				key = wireMergeFuncKey(f.dir, fn)
+				w.declare(fn.Recv)
+				w.declare(fn.Type.Params)
+				w.declare(fn.Type.Results)
+			}
+			ast.Inspect(decl, w.visit)
+			if w.emits {
+				found[key] = true
+			}
+		}
+	}
+	census := make([]string, 0, len(found))
+	for key := range found {
+		census = append(census, key)
+	}
+	sort.Strings(census)
+	return census
+}
+
+// The census equals the emitter list, and every subtest the list names exists
+// in the payload test. Kills: an emitter added without a payload subtest; a
+// list entry for a function that no longer emits.
+func TestWireMerge_CensusCoversEveryEmitter(t *testing.T) {
+	files := wireMergeSources(t)
+	require.NotEmpty(t, files)
+
+	want := make([]string, 0, len(wireMergeEmitters))
+	for key := range wireMergeEmitters {
+		want = append(want, key)
+	}
+	sort.Strings(want)
+	assert.Equal(t, want, wireMergeCensus(files),
+		"a function builds or scans a Role, ChannelOverride or CategoryOverride: merge its bitfield with "+
+			"mergeAnyRank, cover it in TestWireMerge_EveryRoleAndOverridePayload and list it in wireMergeEmitters")
+
+	src, err := os.ReadFile("wire_merge_integration_test.go")
+	require.NoError(t, err)
+	payload, err := parser.ParseFile(token.NewFileSet(), "wire_merge_integration_test.go", src, parser.SkipObjectResolution)
+	require.NoError(t, err)
+	subtests := map[string]bool{}
+	ast.Inspect(payload, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		lit, isLit := call.Args[0].(*ast.BasicLit)
+		if ok && isLit && sel.Sel.Name == "Run" && lit.Kind == token.STRING {
+			if name, unquoteErr := strconv.Unquote(lit.Value); unquoteErr == nil {
+				subtests[name] = true
+			}
+		}
+		return true
+	})
+	for key, cases := range wireMergeEmitters {
+		for _, name := range cases {
+			assert.True(t, subtests[name], "%s names payload subtest %q, which does not exist", key, name)
+		}
+	}
+}
