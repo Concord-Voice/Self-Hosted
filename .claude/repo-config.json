@@ -148,6 +148,36 @@
             "github.com/redis/go-redis/v9"
           ],
           "max_bump": "patch"
+        },
+        "Grouped npm minor and patch": {
+          "ecosystems": [
+            "npm"
+          ],
+          "groups": [
+            "npm-minor-patch"
+          ],
+          "max_bump": "minor"
+        },
+        "Grouped Go minor and patch": {
+          "ecosystems": [
+            "gomod"
+          ],
+          "directories": [
+            "services/control-plane"
+          ],
+          "groups": [
+            "go-minor-patch"
+          ],
+          "max_bump": "minor"
+        },
+        "Grouped actions minor and patch": {
+          "ecosystems": [
+            "github-actions"
+          ],
+          "groups": [
+            "actions-minor-patch"
+          ],
+          "max_bump": "minor"
         }
       },
       "B": {
@@ -211,6 +241,36 @@
             "github.com/nats-io/nats.go",
             "github.com/gorilla/websocket",
             "github.com/redis/go-redis/v9"
+          ],
+          "max_bump": "minor"
+        },
+        "Grouped npm minor and patch": {
+          "ecosystems": [
+            "npm"
+          ],
+          "groups": [
+            "npm-minor-patch"
+          ],
+          "max_bump": "minor"
+        },
+        "Grouped Go minor and patch": {
+          "ecosystems": [
+            "gomod"
+          ],
+          "directories": [
+            "services/control-plane"
+          ],
+          "groups": [
+            "go-minor-patch"
+          ],
+          "max_bump": "minor"
+        },
+        "Grouped actions minor and patch": {
+          "ecosystems": [
+            "github-actions"
+          ],
+          "groups": [
+            "actions-minor-patch"
           ],
           "max_bump": "minor"
         }

@@ -54,6 +54,14 @@ type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
+// channelIDQuerier is the read surface the channel-visibility queries need.
+// *sql.DB and *sql.Tx both satisfy it, so one implementation serves the pool
+// read and the transaction read.
+type channelIDQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 func canonicalPermissionIDs(serverID, userID, channelID string) (string, string, string, error) {
 	serverID, err := requestid.Canonical(serverID)
 	if err != nil {
@@ -858,7 +866,18 @@ const batchChannelOverrideQuery = `
 // replicating the RBAC+SBAC resolution logic (base | role_allow &^ role_deny
 // | user_allow &^ user_deny) in SQL rather than looping per-channel.
 func (r *Resolver) GetVisibleChannelIDs(ctx context.Context, serverID, userID string) ([]string, error) {
-	return r.visibleChannelIDs(ctx, serverID, userID, 0)
+	return r.visibleChannelIDs(ctx, r.db, serverID, userID, 0)
+}
+
+// GetVisibleChannelIDsTx is GetVisibleChannelIDs read on the caller's
+// transaction. Every statement, the owner and administrator fast paths
+// included, runs on tx, so a caller holding the server visibility lock reads
+// visibility under that lock and needs no second pool connection.
+func (r *Resolver) GetVisibleChannelIDsTx(ctx context.Context, tx *sql.Tx, serverID, userID string) ([]string, error) {
+	if tx == nil {
+		return nil, errors.New("visible channels transaction unavailable")
+	}
+	return r.visibleChannelIDs(ctx, tx, serverID, userID, 0)
 }
 
 // GetReadableChannelIDs returns the channel IDs in one server that the user can
@@ -878,7 +897,7 @@ func (r *Resolver) GetVisibleChannelIDs(ctx context.Context, serverID, userID st
 // view-only channel hands a member a side channel on a channel they are forbidden
 // to read (CWE-863).
 func (r *Resolver) GetReadableChannelIDs(ctx context.Context, serverID, userID string) ([]string, error) {
-	return r.visibleChannelIDs(ctx, serverID, userID, PermReadMessageHistory)
+	return r.visibleChannelIDs(ctx, r.db, serverID, userID, PermReadMessageHistory)
 }
 
 // visibleChannelIDs is the shared implementation of GetVisibleChannelIDs and
@@ -890,10 +909,12 @@ func (r *Resolver) GetReadableChannelIDs(ctx context.Context, serverID, userID s
 // channel qualifies when its effective permissions contain EVERY bit of the
 // required mask. With alsoRequired == 0 the mask is a single view bit and the test
 // is equivalent to the "view bit is set" test it generalizes.
-func (r *Resolver) visibleChannelIDs(ctx context.Context, serverID, userID string, alsoRequired Permission) ([]string, error) {
+func (r *Resolver) visibleChannelIDs(
+	ctx context.Context, q channelIDQuerier, serverID, userID string, alsoRequired Permission,
+) ([]string, error) {
 	// Membership gate: non-members see nothing, even if stale overrides exist
 	var isMember bool
-	if err := r.db.QueryRowContext(ctx,
+	if err := q.QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
 		serverID, userID).Scan(&isMember); err != nil {
 		return nil, fmt.Errorf("failed to check membership: %w", err)
@@ -910,7 +931,7 @@ func (r *Resolver) visibleChannelIDs(ctx context.Context, serverID, userID strin
 	// regardless of any override. Withholding it here would only make this
 	// resolver disagree with the endpoints it feeds.
 	var ownerID string
-	if err := r.db.QueryRowContext(ctx, `SELECT owner_id FROM servers WHERE id = $1`, serverID).Scan(&ownerID); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT owner_id FROM servers WHERE id = $1`, serverID).Scan(&ownerID); err != nil {
 		readErr := ownerReadError(err)
 		if errors.Is(readErr, ErrNotMember) {
 			return []string{}, nil // the non-member answer above: see ownerReadError
@@ -918,7 +939,7 @@ func (r *Resolver) visibleChannelIDs(ctx context.Context, serverID, userID strin
 		return nil, readErr
 	}
 	if ownerID == userID {
-		return r.getAllChannelIDs(ctx, serverID)
+		return getAllChannelIDs(ctx, q, serverID)
 	}
 
 	// Compute base role permissions (single query, same as computeRolePermissions,
@@ -930,7 +951,7 @@ func (r *Resolver) visibleChannelIDs(ctx context.Context, serverID, userID strin
 		INNER JOIN roles r ON mr.role_id = r.id AND r.server_id = mr.server_id
 		WHERE mr.server_id = $1 AND mr.user_id = $2
 	`
-	if err := r.db.QueryRowContext(ctx, roleQuery, serverID, userID).Scan(&basePerms); err != nil {
+	if err := q.QueryRowContext(ctx, roleQuery, serverID, userID).Scan(&basePerms); err != nil {
 		return nil, fmt.Errorf("failed to compute role permissions: %w", err)
 	}
 
@@ -939,7 +960,7 @@ func (r *Resolver) visibleChannelIDs(ctx context.Context, serverID, userID strin
 	// early for an administrator and Permission.Has reports true for every bit once
 	// PermAdministrator is set.
 	if Permission(basePerms).Has(PermAdministrator) {
-		return r.getAllChannelIDs(ctx, serverID)
+		return getAllChannelIDs(ctx, q, serverID)
 	}
 
 	// Single query: for each channel, compute effective permissions with SBAC
@@ -1001,7 +1022,7 @@ func (r *Resolver) visibleChannelIDs(ctx context.Context, serverID, userID strin
 		  )
 	`
 
-	return r.queryChannelIDs(ctx, "failed to query visible channels", query,
+	return queryChannelIDs(ctx, q, "failed to query visible channels", query,
 		serverID, userID, basePerms,
 		int64(PermViewTextChannels|alsoRequired), int64(PermViewVoiceChannels|alsoRequired))
 }
@@ -1126,7 +1147,7 @@ func (r *Resolver) allVisibleChannelIDs(ctx context.Context, userID string, also
 			)
 	`
 
-	return r.queryChannelIDs(ctx, "failed to query all visible channels", query,
+	return queryChannelIDs(ctx, r.db, "failed to query all visible channels", query,
 		userID, int64(PermAdministrator),
 		int64(PermViewTextChannels|alsoRequired), int64(PermViewVoiceChannels|alsoRequired))
 }
@@ -1134,8 +1155,8 @@ func (r *Resolver) allVisibleChannelIDs(ctx context.Context, userID string, also
 // getAllChannelIDs returns all channel IDs for a server (used for owner/admin
 // fast path). It skips a chat linked to anything but a voice channel of the
 // server, which every Go entry point refuses even for the owner (#467, D15).
-func (r *Resolver) getAllChannelIDs(ctx context.Context, serverID string) ([]string, error) {
-	return r.queryChannelIDs(ctx, "failed to query channels", `
+func getAllChannelIDs(ctx context.Context, q channelIDQuerier, serverID string) ([]string, error) {
+	return queryChannelIDs(ctx, q, "failed to query channels", `
 		SELECT c.id
 		FROM channels c
 		JOIN channels p
@@ -1155,8 +1176,8 @@ func (r *Resolver) getAllChannelIDs(ctx context.Context, serverID string) ([]str
 // query is always a caller-supplied constant SQL string with values bound as
 // positional parameters (never interpolated), so this introduces no dynamic-SQL
 // surface for gosec G201/G202.
-func (r *Resolver) queryChannelIDs(ctx context.Context, wrapMsg, query string, args ...interface{}) ([]string, error) {
-	rows, err := r.db.QueryContext(ctx, query, args...)
+func queryChannelIDs(ctx context.Context, q channelIDQuerier, wrapMsg, query string, args ...interface{}) ([]string, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", wrapMsg, err)
 	}
