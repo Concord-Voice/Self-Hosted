@@ -216,11 +216,11 @@ What it does to your data:
 - It widens the four override catalog CHECK constraints to admit the new bits. It adds CHECK constraints: a live "any rank" bit needs its base permission, and no deny holds one. Other new CHECK constraints cover the new column.
 - It takes a short exclusive lock on the role and override tables (3 s lock timeout). The tables are small, so the lock is brief.
 
-If the lock times out, the migration rolls back whole, so nothing is lost. Flags that an earlier rollback saved stay in `any_rank_rollback_state`. The control plane then refuses to boot on a dirty version. Find what held the lock before you try the update again. A self-host install has no supported way to clear the dirty version in place (see below). On a self-host install, recover the prior release from its pre-update captures, as for a rollback.
+If the lock times out, the migration rolls back whole, so nothing is lost. Flags that an earlier rollback saved stay in `any_rank_rollback_state`. The control plane then refuses to boot on a dirty version. Before you try the update again, find what held the lock, as the note after the source-tree list below says. A self-host install has no supported way to clear the dirty version in place (see below). On a self-host install, recover the prior release from its pre-update captures, as for a rollback.
 
 Operators who run `cmd/migrate` from a source tree clear the dirty version in place:
 
-1. Find and stop what held the lock.
+1. Find and end what held the lock, as the note after this list says.
 2. In `services/control-plane` of the checkout of this release, run `go run ./cmd/server migrations status` with `DATABASE_URL` set. It must print `dirty 211`. If it prints `pending <p> 211` or `current 211`, the force in step 5 already ran. Step 4 says how to find `<p>`. Skip steps 3 to 5. If it prints `dirty` with another version, a different migration failed. Use the recovery notes of that migration.
 3. Confirm that `roles` has no `inactive_any_rank` column. This shows that nothing of 000211 committed. If the column is there, the upgrade committed: force 211 in step 5, not `<p>`.
 4. Find `<p>`, the migration just before 000211. It is the highest number below 211 among the `.up.sql` files in `services/control-plane/migrations`. With no 000210, it is 209.
@@ -240,6 +240,16 @@ Run the query as a superuser of the database. Another user sees no query or clie
 
 The `application_name` and `query` columns show what each session runs. A backup shows `pg_dump`. An empty `client_addr` with a `client_port` of -1 is a client on the database host itself. Through a published Docker port, these two columns can show the Docker proxy, not the client.
 
+A lock timeout ends the migration, so the query above then lists nothing. To find what held the role and override tables, run this query instead:
+
+```sql
+SELECT DISTINCT a.pid, a.application_name, a.state, a.xact_start, left(a.query, 60) AS query
+  FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+ WHERE l.granted
+   AND l.relation IN ('roles'::regclass, 'channel_permission_overrides'::regclass,
+                      'category_permission_overrides'::regclass);
+```
+
 A `pid` is a process of the database server. Never stop it with `kill` from a shell. Wait for a migration run or a backup to end. For any other session, stop its client. If you cannot find or stop that client, run `SELECT pg_terminate_backend(<pid>);`.
 
 The self-host image ships no `migrate` binary. The self-host Compose overlay removes the Postgres port that the base Compose file publishes. The control plane's `DATABASE_URL` names the host `postgres`, which resolves only on the Compose network. So there is no supported in-place down on a self-host install. To roll back past this release there, do these steps:
@@ -248,7 +258,7 @@ The self-host image ships no `migrate` binary. The self-host Compose overlay rem
 2. Recover the prior release in a fresh database. Follow [Restoring onto a new host](#restoring-onto-a-new-host) with the matched pre-update captures from the [coordinated recovery set](#capturing-a-coordinated-recovery-set). The restore starts the stack itself. Keep ingress closed until step 5 says to open it.
 3. Confirm that `roles` has no `inactive_any_rank` column.
 4. If the latest migration of the prior release is below 000209, also confirm that `permission_override_strip_receipts` is absent. The 000209 notes ask for this check.
-5. After steps 3 and 4 pass, re-apply the changes that [What a restore rolls back](#what-a-restore-rolls-back) lists. Start with any change made in response to a compromise. Then open ingress, and tell users that the instance is back.
+5. After steps 3 and 4 pass, review [What a restore rolls back](#what-a-restore-rolls-back). Re-apply each change that you can make, starting with any change made in response to a compromise. Then open ingress, and tell users that the instance is back. Ask each user to repeat any password or credential change made after the captures.
 
 This loses every change made after those captures, including every "any rank" setting. The next upgrade finds no saved flags. So it again gives "Move any rank" to every role that has Move Members. Clear it again on any role that should not have it.
 
@@ -265,7 +275,7 @@ The 000206 and 000208 downs refuse if a message exists, or if one was stored or 
 7. In the older image, run `./main migrations status` again. It must print `current <latest>`. Put the `.env` file back if you moved it.
 8. Start the older image.
 
-If a down fails, for example on its 3 s lock timeout, check the status in the older image. If it prints `current <latest>`, the down completed. Go to step 7. If it prints `ahead`, the down did not start, or it stopped between two migrations. Fix the cause. Then start again at step 3. If it prints `dirty <v>`, `<v>` is the version below the migration whose down failed. That migration is the lowest `.up.sql` above `<v>` in `migrations`. Use the 000211 checks below only when it is 000211. Usually nothing of that down is kept, and the schema still holds that migration. Then force its own number, not `<v>`. Run `./migrate -command=force -force-version=<n>` with the environment of step 6. `<n>` is that number, or for 000211 the number that the checks below give. If it ends with an error, fix the cause and run it again. If it does not end and prints no result or error, handle the blocking session as in step 6. For 000211, look at `roles` first:
+If a down fails, for example on its 3 s lock timeout, check the status in the older image. For a lock timeout, find what held the tables. Use the table query in the note after the list that clears a dirty version. If it prints `current <latest>`, the down completed. Go to step 7. If it prints `ahead`, the down did not start, or it stopped between two migrations. Fix the cause. Then start again at step 3. If it prints `dirty <v>`, `<v>` is the version below the migration whose down failed. That migration is the lowest `.up.sql` above `<v>` in `migrations`. Use the 000211 checks below only when it is 000211. Usually nothing of that down is kept, and the schema still holds that migration. Then force its own number, not `<v>`. Run `./migrate -command=force -force-version=<n>` with the environment of step 6. `<n>` is that number, or for 000211 the number that the checks below give. If it ends with an error, fix the cause and run it again. If it does not end and prints no result or error, handle the blocking session as in step 6. For 000211, look at `roles` first:
 
 - If `roles` still has `inactive_any_rank`, force 211.
 - If the column is gone and `any_rank_rollback_state` exists, the down committed, but its version write failed. Force `<v>`.
