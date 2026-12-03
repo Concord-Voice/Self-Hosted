@@ -517,13 +517,13 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	userID := c.GetString("user_id")
 	fileID := c.Param("file_id")
 
-	if _, err := uuid.Parse(fileID); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid file ID"})
+	if !validateMediaFileID(c, fileID) {
 		return
 	}
 
 	// Fetch file metadata and verify access
 	var storageKey, mimeType, uploaderID string
+	var e2eeFormat *string
 	var fileSize int64
 	var channelID, conversationID *string
 	// NULLable: rows predating the client-attested epoch (#2832) carry none, and
@@ -534,13 +534,13 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	// closed — it is the value every pre-cutover object carries forever.
 	var storageBackend *string
 
-	query := `SELECT storage_key, mime_type, file_size, channel_id, conversation_id, key_version, storage_backend, uploader_id
+	query := `SELECT storage_key, mime_type, file_size, channel_id, conversation_id, key_version, storage_backend, uploader_id, e2ee_format
 	          FROM media_files
 	          WHERE id = $1 AND deleted_at IS NULL AND media_tier = 2`
 	err := h.db.QueryRow(query, fileID).
-		Scan(&storageKey, &mimeType, &fileSize, &channelID, &conversationID, &keyVersion, &storageBackend, &uploaderID)
+		Scan(&storageKey, &mimeType, &fileSize, &channelID, &conversationID, &keyVersion, &storageBackend, &uploaderID, &e2eeFormat)
 	if err == sql.ErrNoRows {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
+		writeAttachmentNotFound(c)
 		return
 	} else if err != nil {
 		h.log.Error("Failed to fetch file metadata", "error", err)
@@ -563,7 +563,7 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "File not found in storage"})
 			return
 		}
-		h.log.Error("Failed to fetch attachment from storage", "error", err, "file_id", fileID)
+		h.log.Error("Failed to fetch attachment from storage", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to download file"})
 		return
 	}
@@ -591,23 +591,56 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	if keyVersion != nil {
 		c.Header(middleware.FileKeyVersionHeader, strconv.Itoa(*keyVersion))
 	}
+	if e2eeFormat != nil {
+		c.Header(middleware.FileE2EEFormatHeader, *e2eeFormat)
+	}
+	// These are candidate fields for a later authenticated attachment-reference
+	// check. The DB's tier-2 XOR constraint supplies exactly one scope, but the
+	// reader must authenticate agreement with its enclosing message before using
+	// any of these values as AAD.
+	c.Header(middleware.FileUploaderIDHeader, uploaderID)
+	if channelID != nil {
+		c.Header(middleware.FileScopeHeader, "channel")
+		c.Header(middleware.FileScopeIDHeader, *channelID)
+	} else {
+		c.Header(middleware.FileScopeHeader, "dm")
+		c.Header(middleware.FileScopeIDHeader, *conversationID)
+	}
 	c.Header(headerCacheControl, "private, no-store")
 	c.Status(http.StatusOK)
 
 	if _, err := io.Copy(c.Writer, obj); err != nil {
-		h.log.Warn("Failed to stream attachment to client", "error", err, "file_id", fileID)
+		h.log.Warn("Failed to stream attachment to client", "error", err)
 	}
 }
 
+// writeAttachmentNotFound is the only answer DownloadAttachment gives for a
+// file the caller may not have: a missing file and every access denial both
+// return through it, so a caller cannot tell a hidden attachment from one that
+// does not exist. It sets no X-File-* or Cache-Control header; those are
+// written only after access is granted.
+func writeAttachmentNotFound(c *gin.Context) {
+	c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
+}
+
+// userCanDownloadAttachment writes the response for every refusal itself.
+// Each denial answers writeAttachmentNotFound and logs nothing, matching the
+// missing-file path. Each lookup or resolver error logs a fixed message and
+// answers 500, so an outage never looks like a missing file.
 func (h *Handler) userCanDownloadAttachment(c *gin.Context, userID, uploaderID, fileID string, channelID, conversationID *string) bool {
 	switch {
 	case channelID != nil:
-		// CV-CAN-003: downloading a channel attachment requires both the
-		// type-appropriate VIEW bit (userHasChannelAccess) and the ability to
-		// READ HISTORY in the channel, matching messages.checkChannelAccess. The
-		// short-circuit ensures only one error response is written on denial.
-		return h.userHasChannelAccess(c, userID, *channelID) &&
-			h.checkReadHistoryPermission(c, userID, *channelID)
+		allowed, err := h.channelAccessAllowed(c.Request.Context(), userID, *channelID, rbac.PermReadMessageHistory)
+		if err != nil {
+			h.log.Error("Failed to verify channel attachment access", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyAccess})
+			return false
+		}
+		if !allowed {
+			writeAttachmentNotFound(c)
+			return false
+		}
+		return true
 	case conversationID != nil:
 		var hasAccess bool
 		if err := h.db.QueryRow(dmAttachmentDownloadAccessQuery, fileID, userID, *conversationID, uploaderID).Scan(&hasAccess); err != nil {
@@ -616,14 +649,58 @@ func (h *Handler) userCanDownloadAttachment(c *gin.Context, userID, uploaderID, 
 			return false
 		}
 		if !hasAccess {
-			c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
+			writeAttachmentNotFound(c)
 			return false
 		}
 		return true
 	default:
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
+		// Unreachable for a tier-2 row, which carries a channel or a DM scope.
+		writeAttachmentNotFound(c)
 		return false
 	}
+}
+
+// channelAccessAllowed is the one channel-attachment access decision, shared by
+// download (required = PermReadMessageHistory) and upload (required = 0). It
+// allows userID iff they are a member of channelID's server and their effective
+// permissions in channelID, read in one resolver call, hold the channel type's
+// view bit and the bit in required; required 0 asks for no bit beyond the
+// view bit. A missing channel, a non-member, an unknown channel type and a
+// member removed before the resolver runs are denials, returned as (false,
+// nil); a lookup or resolver error is returned wrapped. With no resolver
+// configured (tests), membership alone allows. It writes no response and logs
+// nothing; callers own both. A later shared view predicate replaces it.
+func (h *Handler) channelAccessAllowed(ctx context.Context, userID, channelID string, required rbac.Permission) (bool, error) {
+	var serverID, channelType string
+	err := h.db.QueryRowContext(ctx, `
+		SELECT ch.server_id, ch.type FROM channels ch
+		JOIN server_members sm ON sm.server_id = ch.server_id AND sm.user_id = $2
+		WHERE ch.id = $1
+	`, channelID, userID).Scan(&serverID, &channelType)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look up attachment channel membership: %w", err)
+	}
+
+	if h.resolver == nil {
+		return true, nil
+	}
+	viewPerm, ok := channelViewPermission(channelType)
+	if !ok {
+		return false, nil
+	}
+	perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, userID, channelID)
+	if errors.Is(err, rbac.ErrNotMember) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("resolve attachment channel permissions: %w", err)
+	}
+	// ponytail: required is 0 or one bit. Has(0) is false for a non-administrator,
+	// so 0 is tested here; a multi-bit required would need its own check.
+	return perms.Has(viewPerm) && (required == 0 || perms.Has(required)), nil
 }
 
 // ProxyAvatar serves a user's avatar image through the control plane.
@@ -1046,6 +1123,84 @@ func lockMediaMembership(ctx context.Context, tx *sql.Tx, channelID, conversatio
 	return tx.QueryRowContext(ctx, `SELECT 1 FROM dm_participants WHERE conversation_id = $1 AND user_id = $2 FOR KEY SHARE`, conversationID.String, userID).Scan(&member)
 }
 
+func validateMediaFileID(c *gin.Context, fileID string) bool {
+	if _, err := uuid.Parse(fileID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid file ID"})
+		return false
+	}
+	return true
+}
+
+func (h *Handler) lockMediaDeletionUploader(c *gin.Context, tx *sql.Tx, userID string) bool {
+	var uploader int
+	err := tx.QueryRowContext(c.Request.Context(), `SELECT 1 FROM users WHERE id = $1 FOR SHARE`, userID).Scan(&uploader)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
+		return false
+	}
+	if err != nil {
+		h.log.Error("Failed to lock media uploader", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteFile})
+		return false
+	}
+	return true
+}
+
+func (h *Handler) locateMediaForDeletion(c *gin.Context, tx *sql.Tx, fileID, userID string) (sql.NullString, bool) {
+	var conversationID sql.NullString
+	err := tx.QueryRowContext(c.Request.Context(), `SELECT conversation_id FROM media_files
+		WHERE id = $1 AND uploader_id = $2 AND media_tier = 2 AND deleted_at IS NULL`, fileID, userID).Scan(&conversationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
+		return sql.NullString{}, false
+	}
+	if err != nil {
+		h.log.Error("Failed to locate file for deletion", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteFile})
+		return sql.NullString{}, false
+	}
+	return conversationID, true
+}
+
+type mediaDeletionTarget struct {
+	storageKey     string
+	storageBackend *string
+}
+
+func (h *Handler) loadAuthorizedMediaDeletion(c *gin.Context, tx *sql.Tx, fileID, userID string, expectedConversationID sql.NullString) (mediaDeletionTarget, bool) {
+	var target mediaDeletionTarget
+	var channelID, conversationID sql.NullString
+	err := tx.QueryRowContext(c.Request.Context(), `SELECT storage_key, storage_backend, channel_id, conversation_id FROM media_files WHERE id = $1 AND uploader_id = $2 AND media_tier = 2 AND deleted_at IS NULL FOR UPDATE`, fileID, userID).Scan(&target.storageKey, &target.storageBackend, &channelID, &conversationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
+		return mediaDeletionTarget{}, false
+	}
+	if err != nil {
+		h.log.Error("Failed to fetch file for deletion", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteFile})
+		return mediaDeletionTarget{}, false
+	}
+	if conversationID != expectedConversationID {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
+		return mediaDeletionTarget{}, false
+	}
+	if channelID.Valid == conversationID.Valid {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
+		return mediaDeletionTarget{}, false
+	}
+	err = lockMediaMembership(c.Request.Context(), tx, channelID, conversationID, userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
+		return mediaDeletionTarget{}, false
+	}
+	if err != nil {
+		h.log.Error("Failed to lock media membership", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyAccess})
+		return mediaDeletionTarget{}, false
+	}
+	return target, true
+}
+
 // DeleteMedia soft-deletes a media file and removes it from object storage.
 // DELETE /api/v1/media/:file_id
 // Only the uploader can delete their own Tier 2 (attachment) files while they
@@ -1056,8 +1211,7 @@ func (h *Handler) DeleteMedia(c *gin.Context) {
 	userID := c.GetString("user_id")
 	fileID := c.Param("file_id")
 
-	if _, err := uuid.Parse(fileID); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid file ID"})
+	if !validateMediaFileID(c, fileID) {
 		return
 	}
 
@@ -1074,29 +1228,13 @@ func (h *Handler) DeleteMedia(c *gin.Context) {
 		}
 	}()
 
-	var uploader int
-	err = tx.QueryRowContext(c.Request.Context(), `SELECT 1 FROM users WHERE id = $1 FOR SHARE`, userID).Scan(&uploader)
-	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
-		return
-	}
-	if err != nil {
-		h.log.Error("Failed to lock media uploader", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteFile})
+	if !h.lockMediaDeletionUploader(c, tx, userID) {
 		return
 	}
 	// DM retirement locks the conversation before cascading to participants and
 	// media. Read its ID without taking the media row lock, then share that order.
-	var expectedConversationID sql.NullString
-	err = tx.QueryRowContext(c.Request.Context(), `SELECT conversation_id FROM media_files
-		WHERE id = $1 AND uploader_id = $2 AND media_tier = 2 AND deleted_at IS NULL`, fileID, userID).Scan(&expectedConversationID)
-	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
-		return
-	}
-	if err != nil {
-		h.log.Error("Failed to locate file for deletion", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteFile})
+	expectedConversationID, ok := h.locateMediaForDeletion(c, tx, fileID, userID)
+	if !ok {
 		return
 	}
 	err = lockMediaConversation(c.Request.Context(), tx, expectedConversationID)
@@ -1114,43 +1252,15 @@ func (h *Handler) DeleteMedia(c *gin.Context) {
 	// The backend rides along on the row we are already reading (ADR-0038 /
 	// #2759 unit B2) — deleting from the wrong bucket would SUCCEED and erase
 	// nothing. NULLable permanently: NULL is the legacy backend.
-	var storageKey string
-	var storageBackend *string
-	var channelID, conversationID sql.NullString
-	query := `SELECT storage_key, storage_backend, channel_id, conversation_id FROM media_files WHERE id = $1 AND uploader_id = $2 AND media_tier = 2 AND deleted_at IS NULL FOR UPDATE`
-	err = tx.QueryRowContext(c.Request.Context(), query, fileID, userID).Scan(&storageKey, &storageBackend, &channelID, &conversationID)
-	if err == sql.ErrNoRows {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
-		return
-	} else if err != nil {
-		h.log.Error("Failed to fetch file for deletion", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteFile})
-		return
-	}
-	if conversationID != expectedConversationID {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFileNotFound})
-		return
-	}
-	if channelID.Valid == conversationID.Valid {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
-		return
-	}
-
-	err = lockMediaMembership(c.Request.Context(), tx, channelID, conversationID, userID)
-	if err == sql.ErrNoRows {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
-		return
-	}
-	if err != nil {
-		h.log.Error("Failed to lock media membership", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyAccess})
+	target, ok := h.loadAuthorizedMediaDeletion(c, tx, fileID, userID, expectedConversationID)
+	if !ok {
 		return
 	}
 
 	// Resolve BEFORE the soft-delete and 503 if the row's backend is unknown:
 	// nothing is recorded, so the client retries against a state that never
 	// claimed the file was gone. Identical body to the unconfigured-store 503.
-	store, ok := h.requireObjectStoreForRow(c, storageBackend)
+	store, ok := h.requireObjectStoreForRow(c, target.storageBackend)
 	if !ok {
 		return
 	}
@@ -1181,9 +1291,9 @@ func (h *Handler) DeleteMedia(c *gin.Context) {
 	// argument holds ONLY for tier 2: the sweep is bounded to media_tier = 2,
 	// which is why media.CleanupObject (tier 1, no retry behind it) refuses
 	// instead of warning.
-	if err := store.DeleteObject(c.Request.Context(), storageKey); err != nil {
+	if err := store.DeleteObject(c.Request.Context(), target.storageKey); err != nil {
 		h.log.Warn("Failed to delete object from storage (orphaned, left for the straggler sweep)",
-			"error", err, "key", storageKey, "storage_backend", describeBackend(storageBackend))
+			"error", err, "key", target.storageKey, "storage_backend", describeBackend(target.storageBackend))
 	}
 
 	h.log.Info("Media file deleted", "file_id", fileID, "user_id", userID)
@@ -2345,50 +2455,18 @@ func serveInviteIconFallback(c *gin.Context) {
 	c.Data(http.StatusOK, "image/svg+xml; charset=utf-8", []byte(invitecodes.PublicInviteIconSVG))
 }
 
-// userHasChannelAccess checks that a user can view the channel that owns an
-// attachment: server membership AND the channel's type-appropriate VIEW
-// permission (CV-CAN-003/004). Falls back to membership-only when no RBAC
-// resolver is configured (tests).
+// userHasChannelAccess is the upload path's HTTP wrapper around
+// channelAccessAllowed, asking for the channel's view bit alone. It writes the
+// response for every refusal: a denial answers 403 errMsgAccessDenied, and a
+// lookup or resolver error logs a fixed message and answers 500.
 func (h *Handler) userHasChannelAccess(c *gin.Context, userID, channelID string) bool {
-	// Membership check (resolves the channel's server + type; a non-member yields no row).
-	var serverID, channelType string
-	err := h.db.QueryRow(`
-		SELECT ch.server_id, ch.type FROM channels ch
-		JOIN server_members sm ON sm.server_id = ch.server_id AND sm.user_id = $2
-		WHERE ch.id = $1
-	`, channelID, userID).Scan(&serverID, &channelType)
-	if err == sql.ErrNoRows {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
-		return false
-	}
+	allowed, err := h.channelAccessAllowed(c.Request.Context(), userID, channelID, 0)
 	if err != nil {
 		h.log.Error("Failed to check channel access", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyAccess})
 		return false
 	}
-
-	if h.resolver == nil {
-		return true
-	}
-	// Require the channel's type-appropriate VIEW bit, matching the websocket
-	// channel/message auth path (channelContext.viewPermission): text/bulletin
-	// use PermViewTextChannels, voice uses PermViewVoiceChannels. A member denied
-	// visibility must not read (download) or write (upload) a hidden channel's
-	// attachments by UUID; a voice member without the text-view bit must not be
-	// wrongly blocked from that voice channel's attachments.
-	viewPerm, ok := channelViewPermission(channelType)
-	if !ok {
-		// Unknown / non-viewable channel type: deny, mirroring viewPermission().
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
-		return false
-	}
-	canView, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, channelID, viewPerm)
-	if permErr != nil {
-		h.log.Error("Failed to check channel view permission", "error", permErr)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyAccess})
-		return false
-	}
-	if !canView {
+	if !allowed {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
 		return false
 	}
@@ -2463,44 +2541,6 @@ func (h *Handler) checkSendPermission(c *gin.Context, userID, channelID string) 
 	}
 	if !hasPerm {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You don't have permission to send messages in this channel"})
-		return false
-	}
-	return true
-}
-
-// checkReadHistoryPermission requires the READ_MESSAGE_HISTORY RBAC permission
-// for a channel. Used to gate attachment DOWNLOAD (CV-CAN-003): a member who can
-// see a channel but cannot read its history must not fetch that channel's
-// attachments by file UUID, mirroring the message-read path
-// (messages.checkChannelAccess). Applied only on the download path (not upload),
-// after userHasChannelAccess has verified membership and the type-appropriate
-// VIEW bit. Falls back to allow when no RBAC resolver is configured (tests).
-func (h *Handler) checkReadHistoryPermission(c *gin.Context, userID, channelID string) bool {
-	if h.resolver == nil {
-		return true
-	}
-	var serverID string
-	if err := h.db.QueryRowContext(c.Request.Context(),
-		`SELECT server_id FROM channels WHERE id = $1`, channelID,
-	).Scan(&serverID); err != nil {
-		// A missing channel is a client-facing condition, not a server fault;
-		// report 403 (matching userHasChannelAccess) and avoid leaking existence.
-		if err == sql.ErrNoRows {
-			c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
-			return false
-		}
-		h.log.Error(logMsgChannelServerLookup, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyPerms})
-		return false
-	}
-	hasPerm, err := h.resolver.HasPermission(c.Request.Context(), serverID, userID, channelID, rbac.PermReadMessageHistory)
-	if err != nil {
-		h.log.Error("Failed to check read history permission", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyPerms})
-		return false
-	}
-	if !hasPerm {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgAccessDenied})
 		return false
 	}
 	return true

@@ -148,6 +148,9 @@ class PrepareTest(unittest.TestCase):
         run(self.upstream, "config", "user.email", "test@example.invalid")
         run(self.upstream, "config", "user.name", "Fixture")
         (self.upstream / "README.md").write_text("base\n")
+        shared = self.upstream / "services/control-plane/internal/shared.go"
+        shared.parent.mkdir(parents=True)
+        shared.write_text("package x\n\nconst FromBase = 1\n\n\n\n\nconst FromHead = 1\n")
         for name in MODULE.SUPPORT | {"sonar-project.properties"}:
             destination = self.upstream / name
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -164,6 +167,7 @@ class PrepareTest(unittest.TestCase):
             "services/control-plane/coverage.out": "mode: atomic\nservices/control-plane/evil.go:1.1,2.1 1 1\n",
             "services/media-plane/src/app.ts": "export const app = 1;\n",
             "scripts/evil.sh": "exit 1\n",
+            ".github/dependabot.yml": "version: 2\nupdates: []\n",
             "sonar-project.properties": "sonar.projectKey=attacker\n",
             "packages/protocol/tsconfig.json": '{"extends":"/etc/passwd"}\n',
         }
@@ -175,6 +179,7 @@ class PrepareTest(unittest.TestCase):
         run(self.upstream, "add", ".")
         run(self.upstream, "commit", "-qm", "head")
         self.head = run(self.upstream, "rev-parse", "HEAD")
+        run(self.upstream, "checkout", "--detach", self.head)
         run(self.upstream, "update-ref", "refs/pull/7/head", self.head)
         run(self.upstream, "update-ref", "refs/heads/main", self.base)
         self.candidate = {"caller_run_id": 42, "caller_run_attempt": 2, "pr_number": 7,
@@ -243,6 +248,44 @@ class PrepareTest(unittest.TestCase):
                 "changed_files": 1, "hotfix": False, "advisory": {}, "workers": [],
                 "npm_workspaces": [], "license_go": False, "codeql_matrix": '{"include":[]}'}
 
+    def bind_v2_merge(self, base_changes=False, head_changes=False, executable=False, head_executable=False):
+        shared = self.upstream / "services/control-plane/internal/shared.go"
+        if head_changes or head_executable:
+            run(self.upstream, "checkout", "--detach", self.head)
+            if head_changes:
+                shared.write_text(shared.read_text().replace("FromHead = 1", "FromHead = 2"))
+            if head_executable:
+                shared.chmod(0o755)
+            run(self.upstream, "add", str(shared))
+            run(self.upstream, "commit", "-qm", "head changes shared file")
+            self.head = run(self.upstream, "rev-parse", "HEAD")
+            run(self.upstream, "update-ref", "refs/pull/7/head", self.head)
+            self.candidate["expected_head_sha"] = self.head
+            self.payload["expected_head_sha"] = self.head
+            self.payload["selection"]["head_sha"] = self.head
+            self.run_data["head_sha"] = self.head
+            self.pr_data["head"]["sha"] = self.head
+            for job in self.jobs_data:
+                job["head_sha"] = self.head
+        run(self.upstream, "checkout", "--detach", self.base)
+        if base_changes:
+            shared.write_text(shared.read_text().replace("FromBase = 1", "FromBase = 2"))
+            (shared.parent / "base_only.go").write_text("package x\n")
+            run(self.upstream, "add", ".")
+            run(self.upstream, "commit", "-qm", "new default branch source")
+        if executable:
+            run(self.upstream, "update-index", "--chmod=+x", str(shared.relative_to(self.upstream)))
+            run(self.upstream, "commit", "-qm", "change mode only")
+        first = run(self.upstream, "rev-parse", "HEAD")
+        run(self.upstream, "update-ref", "refs/heads/main", first)
+        run(self.upstream, "merge", "--no-ff", "-qm", "fixture merge", self.head)
+        merge = run(self.upstream, "rev-parse", "HEAD")
+        run(self.upstream, "update-ref", "refs/pull/7/merge", merge)
+        self.pr_data["merge_commit_sha"] = merge
+        self.verified["claims"]["event_sha"] = merge
+        self.payload["selection"] = {**self.v2_selection(), "merge_sha": merge, "merge_base_sha": first}
+        return merge
+
     def test_valid_proof_prepares_inert_sources_full_history_and_all_reports(self):
         self.prepare()
         analysis = self.root / "analysis"
@@ -258,12 +301,83 @@ class PrepareTest(unittest.TestCase):
         self.assertIn("sonar.pullrequest.branch=feature/a\\:b", props)
         self.assertNotIn("attacker", props)
         self.assertNotIn("/etc/passwd", (analysis / "packages/protocol/tsconfig.json").read_text())
+        dependabot = Path(".github/dependabot.yml")
+        self.assertTrue((analysis / dependabot).is_file())
+        self.assertEqual((analysis / dependabot).read_bytes(), (self.trusted / dependabot).read_bytes())
+        sources = next(line.removeprefix("sonar.sources=") for line in props.splitlines()
+                       if line.startswith("sonar.sources="))
+        self.assertIn(dependabot.as_posix(), sources.split(","))
         self.assertIn("/pulls/7", self.requests)
 
     def test_schema_v2_full_selection_prepares_only_when_merge_base_matches(self):
-        self.payload["selection"] = self.v2_selection()
+        self.bind_v2_merge()
         self.prepare()
         self.assertEqual(run(self.root / "analysis", "rev-parse", "HEAD"), self.head)
+
+    def add_coverage(self, name):
+        index = 3
+        existing = MODULE.one_zip(self.zips[index], "coverage.out", MODULE.MAX_COVERAGE)
+        self.zips[index] = zipped("coverage.out", existing + (
+            f"services/control-plane/internal/{name}:1.1,2.1 1 1\n".encode()
+        ))
+        self.metadata[index - 1]["size_in_bytes"] = len(self.zips[index])
+
+    def test_schema_v2_omits_proven_base_only_go_entries(self):
+        self.bind_v2_merge(base_changes=True)
+        self.add_coverage("base_only.go")
+        self.add_coverage("shared.go")
+        self.prepare()
+        output = (self.root / "analysis" / "services/control-plane/coverage.out").read_text()
+        self.assertEqual(output, "mode: atomic\nservices/control-plane/internal/x.go:1.1,2.1 1 1\n")
+
+    def test_schema_v2_retains_go_coverage_with_mode_only_difference(self):
+        self.bind_v2_merge(executable=True)
+        self.add_coverage("shared.go")
+        self.prepare()
+        output = (self.root / "analysis" / "services/control-plane/coverage.out").read_text()
+        self.assertIn("services/control-plane/internal/shared.go:1.1,2.1 1 1", output)
+
+    def test_schema_v2_requires_pr_touched_go_sources_to_match(self):
+        self.bind_v2_merge(base_changes=True, head_changes=True)
+        self.add_coverage("shared.go")
+        with self.assertRaisesRegex(MODULE.Reject, "Go coverage source differs on PR head"):
+            self.prepare()
+
+    def test_schema_v2_refuses_to_drop_coverage_when_pr_changes_mode_and_base_changes_source(self):
+        self.bind_v2_merge(base_changes=True, head_executable=True)
+        self.add_coverage("shared.go")
+        with self.assertRaisesRegex(MODULE.Reject, "Go coverage source differs on PR head"):
+            self.prepare()
+
+    def test_schema_v2_rejects_signed_first_parent_mismatch(self):
+        self.bind_v2_merge(base_changes=True)
+        self.payload["selection"]["merge_base_sha"] = self.base
+        with self.assertRaisesRegex(MODULE.Reject, "merge parents differ from signed proof"):
+            self.prepare()
+
+    def test_schema_v2_rejects_coverage_path_absent_from_signed_merge(self):
+        self.bind_v2_merge(base_changes=True)
+        self.add_coverage("unknown.go")
+        with self.assertRaisesRegex(MODULE.Reject, "Go coverage source not in signed merge tree"):
+            self.prepare()
+
+    def test_schema_v2_requires_the_event_revision_even_if_sources_match(self):
+        self.bind_v2_merge(base_changes=True)
+        self.verified["claims"].pop("event_sha")
+        with (patch.object(MODULE, "prepare_git", side_effect=AssertionError("Git accessed without event binding")),
+              self.assertRaisesRegex(MODULE.Reject, "Go coverage requires the caller event revision")):
+            self.prepare()
+
+    def test_schema_v2_rejects_caller_event_mismatch_and_moved_merge(self):
+        signed = self.bind_v2_merge()
+        self.verified["claims"]["event_sha"] = self.head
+        with (patch.object(MODULE, "prepare_git", side_effect=AssertionError("Git accessed before event validation")),
+              self.assertRaisesRegex(MODULE.Reject, "merge revision differs from caller event")):
+            self.prepare()
+        self.verified["claims"]["event_sha"] = signed
+        run(self.upstream, "update-ref", "refs/pull/7/merge", self.head)
+        with self.assertRaisesRegex(MODULE.Reject, "Go coverage merge revision moved"):
+            self.prepare()
 
     def test_schema_v2_rejects_missing_malformed_or_extra_merge_base_fields(self):
         mutations = (
@@ -401,8 +515,45 @@ class PrepareTest(unittest.TestCase):
             self.prepare()
         self.jobs_data[3]["conclusion"] = "success"
         self.metadata.append(dict(self.metadata[0]))
-        with self.assertRaisesRegex(MODULE.Reject, "artifact missing or duplicate"):
-            self.prepare()
+        with patch.object(MODULE.time, "sleep") as sleep:
+            with self.assertRaisesRegex(MODULE.Reject, "artifact missing or duplicate"):
+                self.prepare()
+        sleep.assert_not_called()
+
+    def test_artifact_waits_for_exact_attempt_inventory_visibility(self):
+        name = "protected-sonar-caller-proof-42-2"
+        started = MODULE.timestamp(self.run_data["run_started_at"])
+        old = dict(self.metadata[0], id=7, name="protected-sonar-caller-proof-42-1")
+        with patch.object(self.api, "artifacts", side_effect=[[old], [old, self.metadata[0]]]) as inventory, \
+                patch.object(MODULE.time, "sleep") as sleep:
+            found = MODULE.settled_proof_inventory(self.api, 42, name)
+            proof = self.api.artifact(found, name, 42, started, MODULE.MAX_PROOF_ZIP)
+        self.assertEqual(proof, self.zips[1])
+        self.assertEqual(inventory.call_count, 2)
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_missing_artifact_rejects_after_bounded_inventory_wait(self):
+        name = "protected-sonar-caller-proof-42-2"
+        started = MODULE.timestamp(self.run_data["run_started_at"])
+        with patch.object(self.api, "artifacts", return_value=[]) as inventory, \
+                patch.object(MODULE.time, "sleep") as sleep:
+            found = MODULE.settled_proof_inventory(self.api, 42, name)
+            with self.assertRaisesRegex(MODULE.Reject, "artifact missing or duplicate"):
+                self.api.artifact(found, name, 42, started, MODULE.MAX_PROOF_ZIP)
+        self.assertEqual(inventory.call_count, MODULE.ARTIFACT_SETTLE_ATTEMPTS)
+        self.assertEqual(sleep.call_count, MODULE.ARTIFACT_SETTLE_ATTEMPTS - 1)
+
+    def test_stale_exact_name_rejects_without_waiting(self):
+        name = "protected-sonar-caller-proof-42-2"
+        started = MODULE.timestamp(self.run_data["run_started_at"])
+        stale = dict(self.metadata[0], name=name, created_at="2000-01-01T00:00:00Z")
+        with patch.object(self.api, "artifacts", return_value=[stale]) as inventory, \
+                patch.object(MODULE.time, "sleep") as sleep:
+            found = MODULE.settled_proof_inventory(self.api, 42, name)
+            with self.assertRaisesRegex(MODULE.Reject, "artifact missing or duplicate"):
+                self.api.artifact(found, name, 42, started, MODULE.MAX_PROOF_ZIP)
+        self.assertEqual(inventory.call_count, 1)
+        sleep.assert_not_called()
 
     def test_old_attempt_coverage_artifact_does_not_duplicate_current_attempt(self):
         old = dict(self.metadata[1], id=7, created_at="2026-10-16T23:59:00Z")

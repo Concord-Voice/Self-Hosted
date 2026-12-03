@@ -71,7 +71,7 @@ tooling did not report:
     or which is a non-SPDX custom file (`Custom: <url>`). Writing either string
     verbatim into a legal artifact asserts exactly as much as inventing one.
   * A licence not in COMPATIBLE_LICENCES. The share table's third column asserts
-    compatibility with CVSL 1.0 + AGPL-3.0, so writing a row for an unlisted
+    compatibility with CVSL 1.1 + AGPL-3.0, so writing a row for an unlisted
     licence would make a COMPATIBILITY determination — strictly larger than the
     licence name above. Certifying is not the script's call.
   * Any package name, licence, or repository URL containing `|` or a newline,
@@ -131,7 +131,6 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-NOTICE = REPO_ROOT / "NOTICE.md"
 
 # Heading -> workspace directory. Order matters only for reporting.
 # Self-Hosted: the desktop client and its Electron bundle are attributed in the
@@ -173,14 +172,14 @@ TOTAL_PATTERNS = [
     r"not part of the (\d+)-component count",
 ]
 
-# The licences this project has determined are compatible with CVSL 1.0 +
+# The licences this project has determined are compatible with CVSL 1.1 +
 # AGPL-3.0. MUST stay byte-identical to LICENSE_ALLOWLIST in
 # .github/workflows/license-check.yml — scripts/test-update-notice-md.sh asserts
 # the parity, because two drifting copies of a compliance allowlist is the
 # failure mode, not a hypothetical.
 #
 # This exists because the share table's third column is headed "Compatible with
-# CVSL 1.0 + AGPL-3.0". Emitting a bare "✓" for whatever licence happens to be
+# CVSL 1.1 + AGPL-3.0". Emitting a bare "✓" for whatever licence happens to be
 # present would have this script assert a COMPATIBILITY DETERMINATION — strictly
 # more than the licence *name* it already refuses to invent. A licence outside
 # this set escalates rather than being certified.
@@ -199,7 +198,7 @@ ROW_FORBIDDEN = ("|", "\n", "\r")
 
 # The licence-distribution table's header, used to locate it. It sits inside the
 # Summary prose rather than under its own `##` heading.
-SHARE_HEADER = "| License family | Share | Compatible with CVSL 1.0 + AGPL-3.0 |"
+SHARE_HEADER = "| License family | Share | Compatible with CVSL 1.1 + AGPL-3.0 |"
 # Rows below the computed ones, describing dependencies that are NOT part of the
 # component count (build-time / build-data). Preserved verbatim.
 SHARE_TRAILING_PREFIXES = ("| MPL-2.0 (build-time only) |",
@@ -244,7 +243,7 @@ def run(cmd: list[str], cwd: Path) -> str:
 # ---------------------------------------------------------------- collectors
 
 
-def npm_rows(workspace: str) -> list[str]:
+def npm_rows(workspace: str, repo_root: Path) -> list[str]:
     """Rows for one npm bundle, in license-checker's own CSV order.
 
     That order is by the full `name@version` key, which is why
@@ -256,7 +255,7 @@ def npm_rows(workspace: str) -> list[str]:
     `name@version` key, so bare names never match and the exclusion silently
     does nothing.
     """
-    ws = REPO_ROOT / workspace
+    ws = repo_root / workspace
     if not (ws / "node_modules").exists():
         raise RuntimeError(
             f"{workspace}/node_modules is missing — run `npm ci` there first "
@@ -305,7 +304,7 @@ def npm_rows(workspace: str) -> list[str]:
     return rows
 
 
-def go_rows(recorded: dict[str, str]) -> list[str]:
+def go_rows(recorded: dict[str, str], repo_root: Path) -> list[str]:
     """Rows for the Go table, carrying each module's recorded licence forward.
 
     `go list` reports no licence, so a module already in NOTICE.md keeps its
@@ -316,7 +315,7 @@ def go_rows(recorded: dict[str, str]) -> list[str]:
     out = run(
         ["go", "list", "-deps", "-e", "-f",
          "{{if .Module}}{{.Module.Path}} {{.Module.Version}}{{end}}", *GO_PACKAGES],
-        cwd=REPO_ROOT / GO_DIR,
+        cwd=repo_root / GO_DIR,
     )
     seen, rows, unknown = set(), [], []
     for line in out.splitlines():
@@ -566,7 +565,7 @@ def replace_share_table(text: str, counts: dict[str, int], total: int) -> str:
     if uncertified:
         raise Escalate(
             "licences present in the component tables that this project has NOT "
-            "determined to be compatible with CVSL 1.0 + AGPL-3.0:\n  "
+            "determined to be compatible with CVSL 1.1 + AGPL-3.0:\n  "
             + "\n  ".join(uncertified) + "\n\n"
             "The share table's third column asserts compatibility. Writing a '✓' "
             "for these would have this script make a compatibility determination "
@@ -605,18 +604,18 @@ def sub_once(text: str, pattern: str, value: int, label: str) -> str:
 
 
 def regenerate(text: str, scope: str, today: str | None,
-               workspace: str | None = None) -> str:
+               workspace: str | None = None, *, repo_root: Path = REPO_ROOT) -> str:
     known_workspaces = {target for _, target in NPM_FAMILIES}
     if workspace is not None and (scope != "npm" or workspace not in known_workspaces):
         raise RuntimeError("--workspace requires --check --scope npm and a known npm workspace")
     original_total = sum(count_rows(text, h) for h in ALL_HEADINGS)
 
     if scope in ("go", "all"):
-        text = replace_table(text, GO_HEADING, go_rows(recorded_go_licences(text)))
+        text = replace_table(text, GO_HEADING, go_rows(recorded_go_licences(text), repo_root))
     if scope in ("npm", "all"):
         for heading, target in NPM_FAMILIES:
             if workspace is None or workspace == target:
-                text = replace_table(text, heading, npm_rows(target))
+                text = replace_table(text, heading, npm_rows(target, repo_root))
 
     # Every per-family bullet is rewritten regardless of scope. count_rows reads
     # the file and needs no toolchain, so a scoped run can still keep the other
@@ -684,20 +683,26 @@ def _main() -> int:
                     help="which ecosystems to regenerate (default: all)")
     ap.add_argument("--workspace", choices=tuple(target for _, target in NPM_FAMILIES),
                     help="limit --check --scope npm to one workspace")
+    ap.add_argument("--repo-root", type=Path,
+                    help="check inputs from a separate checkout using this script's license tool")
     args = ap.parse_args()
 
     if args.apply and args.scope != "all":
         ap.error("--apply regenerates the whole file; it does not take --scope")
     if args.workspace is not None and (not args.check or args.apply or args.scope != "npm"):
         ap.error("--workspace requires --check --scope npm")
+    if args.repo_root is not None and not args.check:
+        ap.error("--repo-root requires --check")
 
-    current = NOTICE.read_text(encoding="utf-8")
+    repo_root = args.repo_root.resolve() if args.repo_root is not None else REPO_ROOT
+    notice = repo_root / "NOTICE.md"
+    current = notice.read_text(encoding="utf-8")
     # The Generated: date is only stamped on a real write. A --check run must not
     # report "drift" merely because today is not the day the file was generated.
     today = datetime.date.today().isoformat() if args.apply else None
 
     try:
-        updated = regenerate(current, args.scope, today, args.workspace)
+        updated = regenerate(current, args.scope, today, args.workspace, repo_root=repo_root)
     except Escalate as exc:
         print(f"NOTICE.md needs a human decision:\n\n{exc}\n", file=sys.stderr)
         return 2
@@ -725,7 +730,7 @@ def _main() -> int:
         fromfile="NOTICE.md (committed)", tofile="NOTICE.md (regenerated)"))
 
     if args.apply:
-        NOTICE.write_text(updated, encoding="utf-8")
+        notice.write_text(updated, encoding="utf-8")
         print(f"NOTICE.md regenerated.\n\n{diff}")
         return 0
 

@@ -38,23 +38,23 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 readonly SOURCE_COMMIT='9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a' # pragma: allowlist secret -- public upstream Git commit
-readonly DERIVATIVE_COMMIT='c7d942fa52807929e119bcb4531e21d099ccd1a8' # pragma: allowlist secret -- public derivative Git commit
-readonly DERIVATIVE_TREE='02a0f6c098c96088d2e46d7fb19286d79269d674' # pragma: allowlist secret -- public derivative Git tree
-readonly PATCH_SHA256='4b27aac2247f59fbe60ca02ad507cf2775dfa74f0bf78d559afa3024e1137642' # pragma: allowlist secret -- public source checksum
-readonly GO_MOD_SHA256='8da7dd5cb011e71491c39350ef0014817acfa6ae983c6d212e5802d5508cae1d' # pragma: allowlist secret -- public source checksum
-readonly GO_SUM_SHA256='b6ebc303ee7255db47ed2610b9271876da1146b734ce92ac99ea519a244b9fcc' # pragma: allowlist secret -- public source checksum
-readonly SOURCE_SHA256='7097139b7d2db54fda66c1e6fe18dd743a5baac67a0a3900372bdc37f8d17cca' # pragma: allowlist secret -- public source archive checksum
-readonly RUNTIME_REF='ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62@sha256:a1d35733ca68335cc4782e7a81eafa577d841c70ebf9e51fc07f54978fcfc494' # pragma: allowlist secret -- public OCI digest
-readonly BUILDER_DIGEST='632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af' # pragma: allowlist secret -- public OCI digest
+readonly DERIVATIVE_COMMIT='083ea5733a2d4e5bf086b662d069c845f7240e09' # pragma: allowlist secret -- public derivative Git commit
+readonly DERIVATIVE_TREE='cf17eb8231aa720a33414f3de662dceaab76a0b2' # pragma: allowlist secret -- public derivative Git tree
+readonly PATCH_SHA256='97ac32748a870a70ea38379514c07064d809be11b0ee7144e81921b9c8b5c24e' # pragma: allowlist secret -- public source checksum
+readonly GO_MOD_SHA256='17476dca23506909f65fdc531006ea2f18882cbd58edfd5ffb56ca32eda82f05' # pragma: allowlist secret -- public source checksum
+readonly GO_SUM_SHA256='52e2c7fcfe25a191e22dd67670817f81a2cd892be720e65c3733b9a28acf831e' # pragma: allowlist secret -- public source checksum
+readonly SOURCE_SHA256='2df57c630abb47d008aa43800023138edfacc65e672b33810897ee772ecfad6c' # pragma: allowlist secret -- public source archive checksum
+readonly RUNTIME_REF='ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d@sha256:c5be4e047d92b57dd6d67d6339c08a91c7dcc7358e632b74019c51294ee9cc0f' # pragma: allowlist secret -- public OCI digest
+readonly BUILDER_DIGEST='ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52' # pragma: allowlist secret -- public OCI digest
 readonly RUNTIME_BASE_DIGEST='990002083442f6a93cd3249da32ecb7c3f6be778a1bec3a73a9c17fbc40edc15' # pragma: allowlist secret -- public OCI digest
-readonly BUILDKIT_DIGEST='99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c' # pragma: allowlist secret -- public OCI digest
+readonly BUILDKIT_DIGEST='cb7314c09eb36f3d0ad18e8a264e49f2c0b6a9d9d8b9fc2cbca8f452ee3df664' # pragma: allowlist secret -- public OCI digest
 readonly BUILDX_VERSION='v0.35.0'
 readonly BUILDX_LINUX_AMD64_SHA256='d41ece72044243b4f58b343441ae37446d9c29a7d6b5e11c61847bbcf8f7dfda' # pragma: allowlist secret -- public release-asset digest
 readonly CHECKOUT_ACTION='actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # pragma: allowlist secret -- public action commit
 readonly LOGIN_ACTION='docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550' # pragma: allowlist secret -- public action commit (v4.8.0)
 readonly BUILDX_ACTION='docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003' # pragma: allowlist secret -- public action commit
 readonly BUILD_PUSH_ACTION='docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc' # pragma: allowlist secret -- public action commit
-readonly ORAS_ACTION='oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63' # pragma: allowlist secret -- public action commit
+readonly ORAS_ACTION='oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128' # pragma: allowlist secret -- public action commit
 readonly PROBE_RUNTIME_REF='example.invalid/minio-contract-probe:invalid'
 
 REQUIRE_COMPOSE=0
@@ -1203,7 +1203,7 @@ if [[ -f "$DOCKERFILE" ]]; then
     stage == 2 { print }
   ' "$LOGICAL_DOCKERFILE" >"$RUNTIME_STAGE"
 
-  assert_contains "$BUILDER_STAGE" "^FROM[[:space:]]+--platform=\\\$BUILDPLATFORM[[:space:]]+golang:1\\.26\\.10-bookworm@sha256:${BUILDER_DIGEST}[[:space:]]+AS[[:space:]]+builder$" \
+  assert_contains "$BUILDER_STAGE" "^FROM[[:space:]]+--platform=\\\$BUILDPLATFORM[[:space:]]+golang:1\\.26\\.11-bookworm@sha256:${BUILDER_DIGEST}[[:space:]]+AS[[:space:]]+builder$" \
     "builder stage runs natively and is named and digest-pinned"
   assert_contains "$RUNTIME_STAGE" "^FROM[[:space:]]+registry\\.access\\.redhat\\.com/ubi9/ubi-micro:9\\.6@sha256:${RUNTIME_BASE_DIGEST}[[:space:]]+AS[[:space:]]+runtime$" \
     "effective runtime stage is named and digest-pinned"
@@ -1225,7 +1225,7 @@ if [[ -f "$DOCKERFILE" ]]; then
   build_run="$(grep -E '^RUN[[:space:]]' "$BUILDER_STAGE")"
   build_segments="$(awk -F ' && ' '{ print NF }' <<<"$build_run")"
   assert_equals "$build_segments" 5 "builder RUN contains required args, toolchain check, output mkdir, linker assignment, and build"
-  assert_contains "$BUILDER_STAGE" '^RUN : "\$\{DERIVATIVE_COMMIT:\?\}" "\$\{DERIVATIVE_TAG:\?\}" "\$\{UPSTREAM_COMMIT:\?\}" &&[[:space:]]+test "\$\(go env GOVERSION\)" = "go1\.26\.10" &&[[:space:]]+mkdir -p /out &&[[:space:]]+LDFLAGS="-s -w .+" &&[[:space:]]+GOTOOLCHAIN=local CGO_ENABLED=0 GOOS="\$TARGETOS" GOARCH="\$TARGETARCH" go build -mod=readonly -buildvcs=false -tags=kqueue -trimpath -ldflags "\$LDFLAGS" -o /out/minio \.$' \
+  assert_contains "$BUILDER_STAGE" '^RUN : "\$\{DERIVATIVE_COMMIT:\?\}" "\$\{DERIVATIVE_TAG:\?\}" "\$\{UPSTREAM_COMMIT:\?\}" &&[[:space:]]+test "\$\(GOTOOLCHAIN=local go env GOVERSION\)" = "go1\.26\.11" &&[[:space:]]+mkdir -p /out &&[[:space:]]+LDFLAGS="-s -w .+" &&[[:space:]]+GOTOOLCHAIN=local CGO_ENABLED=0 GOOS="\$TARGETOS" GOARCH="\$TARGETARCH" go build -mod=readonly -buildvcs=false -tags=kqueue -trimpath -ldflags "\$LDFLAGS" -o /out/minio \.$' \
     "builder RUN is the closed deterministic compile pipeline"
   assert_contains "$BUILDER_STAGE" 'ReleaseTag=\$DERIVATIVE_TAG' \
     "binary identity uses the derivative release tag"
@@ -1420,15 +1420,15 @@ if [[ -f "$WORKFLOW" ]]; then
     'Verify embedded Go module metadata on native amd64' "$AMD_METADATA_BLOCK"
   extract_workflow_run_step "$ACTIVE_WORKFLOW" \
     'Verify embedded Go module metadata on native arm64' "$ARM_METADATA_BLOCK"
-  assert_contains "$AMD_METADATA_BLOCK" 'docker run .*--platform linux/amd64.*golang:1\.26\.10-bookworm@sha256:' \
+  assert_contains "$AMD_METADATA_BLOCK" "docker run .*--platform linux/amd64.*golang:1\\.26\\.11-bookworm@sha256:$BUILDER_DIGEST" \
     "amd64 module inspector is pinned and explicitly selects linux/amd64"
-  assert_contains "$ARM_METADATA_BLOCK" 'docker run .*golang:1\.26\.10-bookworm@sha256:' \
+  assert_contains "$ARM_METADATA_BLOCK" "docker run .*golang:1\\.26\\.11-bookworm@sha256:$BUILDER_DIGEST" \
     "arm64 module inspector uses the native pinned Go image"
   assert_not_contains "$ARM_METADATA_BLOCK" '--platform' \
     "arm64 module inspector does not request emulation"
-  assert_contains "$AMD_METADATA_BLOCK" 'grep -Eq .*go1\\.26\\.10.*GO_BUILD_INFO' \
+  assert_contains "$AMD_METADATA_BLOCK" 'grep -Eq .*go1\\.26\\.11.*GO_BUILD_INFO' \
     "amd64 metadata gate requires the embedded Go compiler version"
-  assert_contains "$ARM_METADATA_BLOCK" 'grep -Eq .*go1\\.26\\.10.*GO_BUILD_INFO' \
+  assert_contains "$ARM_METADATA_BLOCK" 'grep -Eq .*go1\\.26\\.11.*GO_BUILD_INFO' \
     "arm64 metadata gate requires the embedded Go compiler version"
   assert_contains "$ARM_METADATA_BLOCK" 'github\\.com/rabbitmq/amqp091-go.*v1\\.14\\.0' \
     "arm64 metadata gate requires the repaired AMQP module"
@@ -1453,7 +1453,12 @@ filippo.io/edwards25519 v1.1.1
 github.com/klauspost/compress v1.18.7
 go.etcd.io/etcd/client/pkg/v3 v3.5.33
 github.com/prometheus/prometheus v0.303.0
-go.opentelemetry.io/otel/sdk v1.44.0
+go.opentelemetry.io/otel v1.47.0
+go.opentelemetry.io/otel/log v1.47.0
+go.opentelemetry.io/otel/metric v1.47.0
+go.opentelemetry.io/otel/sdk v1.47.0
+go.opentelemetry.io/otel/sdk/metric v1.47.0
+go.opentelemetry.io/otel/trace v1.47.0
 GATES
   assert_contains "$AMD_METADATA_BLOCK" '! grep -Eq .*GO_BUILD_INFO' \
     "module metadata gate rejects replacements"
@@ -1465,7 +1470,7 @@ GATES
   mkdir -p "$METADATA_FIXTURE_DIR" "$METADATA_BIN" "$TMP/runner-temp"
   # One list drives the valid fixture and a wrong-/missing- fixture per module, so
   # a gate that is weakened (for example `|| true`) cannot hide behind a module
-  # that has no failing fixture. The slug is the last path element.
+  # that has no failing fixture. Use the full module path to distinguish the metric modules.
   METADATA_GATE_MODULES='github.com/go-jose/go-jose/v4 v4.1.6
 golang.org/x/net v0.62.0
 github.com/apache/thrift v0.25.0
@@ -1478,19 +1483,27 @@ filippo.io/edwards25519 v1.1.1
 github.com/klauspost/compress v1.18.7
 go.etcd.io/etcd/client/pkg/v3 v3.5.33
 github.com/prometheus/prometheus v0.303.0
-go.opentelemetry.io/otel/sdk v1.44.0'
-  printf '/inspect/minio: go1.26.10\n path\tfixture.invalid/minio\n dep\tgithub.com/rabbitmq/amqp091-go\tv1.14.0\th1:fixture\n dep\tgoogle.golang.org/grpc\tv1.83.2\th1:fixture\n' \
+go.opentelemetry.io/otel v1.47.0
+go.opentelemetry.io/otel/log v1.47.0
+go.opentelemetry.io/otel/metric v1.47.0
+go.opentelemetry.io/otel/sdk v1.47.0
+go.opentelemetry.io/otel/sdk/metric v1.47.0
+go.opentelemetry.io/otel/trace v1.47.0'
+  printf '/inspect/minio: go1.26.11\n path\tfixture.invalid/minio\n dep\tgithub.com/rabbitmq/amqp091-go\tv1.14.0\th1:fixture\n dep\tgoogle.golang.org/grpc\tv1.83.2\th1:fixture\n' \
     >"$METADATA_FIXTURE_DIR/valid"
   while IFS=' ' read -r gate_module gate_version; do
     printf ' dep\t%s\t%s\th1:fixture\n' "$gate_module" "$gate_version" >>"$METADATA_FIXTURE_DIR/valid"
   done <<<"$METADATA_GATE_MODULES"
-  sed 's/go1\.26\.10/go1.26.8/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/wrong-go"
-  sed 's/go1\.26\.10/go1.26.9/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/vulnerable-go-1269"
+  sed 's/go1\.26\.11/go1.26.8/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/wrong-go"
+  sed 's/go1\.26\.11/go1.26.9/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/vulnerable-go-1269"
+  sed 's/go1\.26\.11/go1.26.10/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/stale-go-12610"
+  awk -F'\t' -v OFS='\t' '$2 == "go.opentelemetry.io/otel/trace" { $3 = "v1.44.0" } { print }' \
+    "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/stale-otel-trace"
   sed 's/v1\.14\.0/v1.13.0/' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/wrong-amqp"
   sed '/google.golang.org\/grpc/d' "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/missing-grpc"
   METADATA_MODULE_SLUGS=""
   while IFS=' ' read -r gate_module gate_version; do
-    gate_slug="${gate_module##*/}"
+    gate_slug="${gate_module//\//_}"
     METADATA_MODULE_SLUGS+="wrong-$gate_slug missing-$gate_slug suffix-$gate_slug "
     awk -F'\t' -v OFS='\t' -v m="$gate_module" '$2 == m { $3 = "v0.0.1" } { print }' \
       "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/wrong-$gate_slug"
@@ -1505,7 +1518,8 @@ go.opentelemetry.io/otel/sdk v1.44.0'
     # Each generated fixture must differ from valid by exactly its one module line.
     assert_not_equals "$(cmp -s "$METADATA_FIXTURE_DIR/valid" "$METADATA_FIXTURE_DIR/wrong-$gate_slug"; echo $?)" 0 \
       "wrong-$gate_slug fixture differs from the valid fixture"
-    assert_equals "$(grep -c "$gate_module" "$METADATA_FIXTURE_DIR/missing-$gate_slug" || true)" 0 \
+    assert_equals "$(awk -F'\t' -v m="$gate_module" '$2 == m { count++ } END { print count+0 }' \
+      "$METADATA_FIXTURE_DIR/missing-$gate_slug")" 0 \
       "missing-$gate_slug fixture has no $gate_module dependency line"
   done <<<"$METADATA_GATE_MODULES"
   cat "$METADATA_FIXTURE_DIR/valid" >"$METADATA_FIXTURE_DIR/replaced"
@@ -1558,7 +1572,7 @@ EOF
     else
       assert_not_contains "$metadata_log" '--platform' "arm64 metadata inspector stays native"
     fi
-    for invalid in wrong-go vulnerable-go-1269 wrong-amqp missing-grpc $METADATA_MODULE_SLUGS replaced; do
+    for invalid in wrong-go vulnerable-go-1269 stale-go-12610 stale-otel-trace wrong-amqp missing-grpc $METADATA_MODULE_SLUGS replaced; do
       run_metadata_case "$arch" "$invalid"
       assert_not_equals "$?" 0 "actual $arch metadata gate rejects $invalid module metadata"
     done
@@ -1651,7 +1665,7 @@ EOF
     "verified Buildx is installed before builder setup"
   assert_before "$TRIM_WORKFLOW" "uses: $BUILDX_ACTION" "uses: $LOGIN_ACTION" \
     "Buildx setup finishes before registry credentials are available"
-  assert_contains "$ACTIVE_WORKFLOW" "^          driver-opts:[[:space:]]+image=moby/buildkit:v0\\.34\\.1@sha256:${BUILDKIT_DIGEST}$" \
+  assert_contains "$ACTIVE_WORKFLOW" "^          driver-opts:[[:space:]]+image=ghcr\\.io/concord-voice/buildkit:v0\\.35\\.1-concord\\.1@sha256:${BUILDKIT_DIGEST}$" \
     "BuildKit driver image is digest-pinned"
   assert_contains "$ACTIVE_WORKFLOW" '^          buildkitd-flags:[[:space:]]+--debug$' \
     "custom BuildKit flags reset the action defaults"
@@ -1674,7 +1688,7 @@ EOF
     "source block rejects every other tracked source path"
   assert_contains "$SOURCE_VERIFY_BLOCK" 'commit-tree "\$DERIVATIVE_TREE" -p "\$MINIO_COMMIT" -m' \
     "derivative commit is parented to the verified upstream commit"
-  assert_contains "$SOURCE_VERIFY_BLOCK" "GIT_AUTHOR_DATE='2026-11-02T00:00:00Z'.*GIT_COMMITTER_DATE='2026-11-02T00:00:00Z'" \
+  assert_contains "$SOURCE_VERIFY_BLOCK" "GIT_AUTHOR_DATE='2026-11-30T00:00:00Z'.*GIT_COMMITTER_DATE='2026-11-30T00:00:00Z'" \
     "derivative commit identity and timestamp are deterministic"
   assert_before "$SOURCE_VERIFY_BLOCK" 'test "$ACTUAL_COMMIT" = "$MINIO_COMMIT"' \
     'SOURCE_STATUS="$(git -C minio-source status --porcelain --untracked-files=all --ignored)"' \
@@ -1750,7 +1764,7 @@ EOF
   FIXTURE_SUM_SHA="$(sha256sum "$SOURCE_TEMPLATE/go.sum" | cut -d ' ' -f1)"
   git -C "$SOURCE_TEMPLATE" add -- go.mod go.sum
   FIXTURE_DERIVATIVE_TREE="$(git -C "$SOURCE_TEMPLATE" write-tree)"
-  FIXTURE_DERIVATIVE_COMMIT="$(GIT_AUTHOR_NAME='Concord Voice' GIT_AUTHOR_EMAIL='build@concordvoice.com' GIT_AUTHOR_DATE='2026-11-02T00:00:00Z' GIT_COMMITTER_NAME='Concord Voice' GIT_COMMITTER_EMAIL='build@concordvoice.com' GIT_COMMITTER_DATE='2026-11-02T00:00:00Z' git -C "$SOURCE_TEMPLATE" -c commit.gpgsign=false commit-tree "$FIXTURE_DERIVATIVE_TREE" -p "$FIXTURE_UPSTREAM_COMMIT" -m 'Concord fresh dependency remediation for #3441 #3469 #3527 #3528 #3530-#3534 #3716')"
+  FIXTURE_DERIVATIVE_COMMIT="$(GIT_AUTHOR_NAME='Concord Voice' GIT_AUTHOR_EMAIL='build@concordvoice.com' GIT_AUTHOR_DATE='2026-11-30T00:00:00Z' GIT_COMMITTER_NAME='Concord Voice' GIT_COMMITTER_EMAIL='build@concordvoice.com' GIT_COMMITTER_DATE='2026-11-30T00:00:00Z' git -C "$SOURCE_TEMPLATE" -c commit.gpgsign=false commit-tree "$FIXTURE_DERIVATIVE_TREE" -p "$FIXTURE_UPSTREAM_COMMIT" -m 'Concord MinIO compiler and OpenTelemetry remediation')"
   git -C "$SOURCE_TEMPLATE" reset -q --hard "$FIXTURE_UPSTREAM_COMMIT"
   git -C "$SOURCE_TEMPLATE" fetch -q . "$FIXTURE_DERIVATIVE_COMMIT"
   FIXTURE_ARCHIVE_SHA="$(git -C "$SOURCE_TEMPLATE" archive --format=tar "$FIXTURE_DERIVATIVE_COMMIT" | gzip -n | sha256sum | cut -d ' ' -f1)"
@@ -2142,15 +2156,31 @@ CVE-2026-44903|pkg:golang/github.com/prometheus/prometheus@v0.303.0
 CVE-2026-81870|pkg:golang/go.opentelemetry.io/otel/sdk@v1.44.0
 GO-2026-5932|pkg:golang/golang.org/x/crypto@v0.55.0'
 
+MINIO_VEX_CANDIDATE_AMD64='pkg:oci/minio@sha256:3a9e8d1b1cbc74b299711c527187129de1afd306190dd0a1319c18b39a392db2?repository_url=ghcr.io/concord-voice/minio' # pragma: allowlist secret -- public OCI digest
+MINIO_VEX_CANDIDATE_ARM64='pkg:oci/minio@sha256:01367ca7a9ae8a91dc6bde7714045e6e7e15e26dd8ab6643a002baf0879c480a?repository_url=ghcr.io/concord-voice/minio' # pragma: allowlist secret -- public OCI digest
+MINIO_VEX_CANDIDATE_PRODUCTS="$MINIO_VEX_CANDIDATE_AMD64
+$MINIO_VEX_CANDIDATE_ARM64"
+MINIO_VEX_CANDIDATE_PAIRS='CVE-2026-40179|pkg:golang/github.com/prometheus/prometheus@v0.303.0
+CVE-2026-42151|pkg:golang/github.com/prometheus/prometheus@v0.303.0
+CVE-2026-42154|pkg:golang/github.com/prometheus/prometheus@v0.303.0
+CVE-2026-44903|pkg:golang/github.com/prometheus/prometheus@v0.303.0
+GO-2026-5932|pkg:golang/golang.org/x/crypto@v0.58.0'
+
 # The contract is an allowlist: every field Trivy's go-vex matcher counts is either
 # pinned or refused, because an unlisted field can widen suppression silently.
 check_minio_vex() {
-  jq -e --arg products "$MINIO_VEX_PRODUCTS" --arg pairs "$MINIO_VEX_PAIRS" '
+  jq -e \
+    --arg products "$MINIO_VEX_PRODUCTS" --arg pairs "$MINIO_VEX_PAIRS" \
+    --arg candidate_products "$MINIO_VEX_CANDIDATE_PRODUCTS" \
+    --arg candidate_pairs "$MINIO_VEX_CANDIDATE_PAIRS" '
+    def tuples($products; $pairs):
+      [$pairs | split("\n")[] | split("|") as [$vulnerability, $component]
+       | $products | split("\n")[] | "\($vulnerability)|\(.)|\($component)"];
     .["@context"] == "https://openvex.dev/ns/v0.2.0"
     and (.["@id"] | type == "string" and length > 0)
     and (.author | type == "string" and length > 0)
     and (.timestamp | type == "string" and length > 0)
-    and (.statements | length) == 6
+    and (.statements | length) == 11
     and all(.statements[];
       (keys - ["vulnerability", "products", "status", "justification", "impact_statement"] | length) == 0
       and (.vulnerability | type == "object" and (keys == ["name"]))
@@ -2169,15 +2199,19 @@ check_minio_vex() {
         and (keys - ["@id", "subcomponents"] | length) == 0
         and (.["@id"] | type == "string"
              and test("^pkg:oci/minio@sha256:[0-9a-f]{64}\\?repository_url=ghcr\\.io/concord-voice/minio$"))
-        and (.subcomponents | type == "array" and length > 0)
+        and (.subcomponents | type == "array" and length == 1)
         and all(.subcomponents[];
           type == "object"
           and keys == ["@id"]
           and (.["@id"] | type == "string" and test("^pkg:golang/[^@?#]+@v[0-9][^@?#]*$"))))
-      and ([.products[]["@id"]] | sort) == ($products | split("\n") | sort))
-    and ([.statements[] | .vulnerability.name as $v
-          | (.products // [])[] | (.subcomponents // [])[]
-          | "\($v)|\(.["@id"])"] | unique) == ($pairs | split("\n") | sort)
+      and (([.products[]["@id"]] | sort) as $statement_products
+           | $statement_products == ($products | split("\n") | sort)
+             or ($statement_products == ($candidate_products | split("\n") | sort)
+                 and .justification == "vulnerable_code_not_present")))
+    and ([.statements[] | .vulnerability.name as $vulnerability
+          | .products[] | .["@id"] as $product | .subcomponents[]
+          | "\($vulnerability)|\($product)|\(.["@id"])"] | sort)
+        == (tuples($products; $pairs) + tuples($candidate_products; $candidate_pairs) | sort)
   ' "$1" >/dev/null 2>&1
 }
 
@@ -2192,8 +2226,10 @@ else
 
   VEX_FIXTURE_DIR="$TMP/vex-fixtures"
   mkdir -p "$VEX_FIXTURE_DIR"
-  jq -n --arg products "$MINIO_VEX_PRODUCTS" '
-    def stmt($cve; $subs): {
+  jq -n --arg products "$MINIO_VEX_PRODUCTS" \
+    --arg candidate_products "$MINIO_VEX_CANDIDATE_PRODUCTS" \
+    --arg candidate_pairs "$MINIO_VEX_CANDIDATE_PAIRS" '
+    def stmt($cve; $subs; $products): {
       vulnerability: {name: $cve},
       products: ($products | split("\n") | map({"@id": ., subcomponents: ($subs | map({"@id": .}))})),
       status: "not_affected",
@@ -2206,14 +2242,15 @@ else
       author: "fixture",
       timestamp: "2026-10-01T00:00:00Z",
       version: 1,
-      statements: [
-        stmt("CVE-2026-40179"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]),
-        stmt("CVE-2026-42151"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]),
-        stmt("CVE-2026-42154"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]),
-        stmt("CVE-2026-44903"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]),
-        stmt("CVE-2026-81870"; ["pkg:golang/go.opentelemetry.io/otel/sdk@v1.44.0"]),
-        stmt("GO-2026-5932"; ["pkg:golang/golang.org/x/crypto@v0.55.0"])
-      ]
+      statements: ([
+        stmt("CVE-2026-40179"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]; $products),
+        stmt("CVE-2026-42151"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]; $products),
+        stmt("CVE-2026-42154"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]; $products),
+        stmt("CVE-2026-44903"; ["pkg:golang/github.com/prometheus/prometheus@v0.303.0"]; $products),
+        stmt("CVE-2026-81870"; ["pkg:golang/go.opentelemetry.io/otel/sdk@v1.44.0"]; $products),
+        stmt("GO-2026-5932"; ["pkg:golang/golang.org/x/crypto@v0.55.0"]; $products)
+      ] + ($candidate_pairs | split("\n") | map(
+        split("|") as [$cve, $component] | stmt($cve; [$component]; $candidate_products))))
     }' >"$VEX_FIXTURE_DIR/valid.json"
   check_minio_vex "$VEX_FIXTURE_DIR/valid.json"
   assert_equals "$?" 0 "VEX contract accepts a constructed valid document"
@@ -2245,14 +2282,18 @@ else
   vex_mutant vuln-string '.statements[0].vulnerability = "CVE-2026-42151"'
   vex_mutant empty-impact '.statements[0].impact_statement = ""'
   vex_mutant impact-number '.statements[0].impact_statement = 5'
-  vex_mutant seventh-statement '.statements += [.statements[0]]'
+  vex_mutant duplicate-statement '.statements += [.statements[0]]'
   # Subcomponent shape and identity.
   vex_mutant versionless-sub '.statements[0].products[0].subcomponents[0]["@id"] = "pkg:golang/github.com/prometheus/prometheus"'
   vex_mutant non-golang-sub '.statements[0].products[0].subcomponents[0]["@id"] = "pkg:npm/lodash@4.17.21"'
   vex_mutant qualified-sub '.statements[0].products[0].subcomponents[0]["@id"] += "?arch=amd64"'
-  # Length stays 6 and every shape rule still holds: ONLY the pairs rule can reject these.
+  # These edits keep the statement count fixed. The tuple check rejects reassociation.
   vex_mutant swapped-cve '.statements[5].vulnerability.name = "CVE-2099-0001"'
   vex_mutant extra-subcomponent '.statements[5].products |= map(.subcomponents += [{"@id": "pkg:golang/golang.org/x/crypto@v0.56.0"}])'
+  vex_mutant old-module-on-candidate '(.statements[-1].products[].subcomponents[0]["@id"]) = "pkg:golang/golang.org/x/crypto@v0.55.0"'
+  vex_mutant old-statement-on-candidate '.statements[5].products = [.statements[-1].products[] | .subcomponents[0]["@id"] = "pkg:golang/golang.org/x/crypto@v0.55.0"]'
+  vex_mutant old-otel-on-candidate '.statements[4].products = [.statements[-1].products[] | .subcomponents[0]["@id"] = "pkg:golang/go.opentelemetry.io/otel/sdk@v1.44.0"]'
+  vex_mutant candidate-component-not-present '.statements[-1].justification = "component_not_present"'
   # Mutants that widen what Trivy's go-vex matcher suppresses. The matcher counts
   # vulnerability @id/name/aliases, product and subcomponent identifiers/hashes,
   # and treats a product with no (or empty) subcomponents as matching on the

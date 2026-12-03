@@ -228,13 +228,86 @@ jobs:
       contents: read
       # required by upload-sarif in private repos to read the Actions run status
       actions: read
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@b1d267aea5211fa648d9d442fa64b90dbdcbdd36" # v2.7.0
+    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932" # v2.7.1
     with:
       # No --skip-git: osv-scanner v2 no longer scans the .git root by default
       # (opt back in with --include-git-root), and v2.6.0 rejects the flag.
       scan-args: |-
         -r
         ./
+
+  # The upstream reusable scanner publishes advisories but does not expose its
+  # parsed source paths. Run the same scanner image offline so its inventory is
+  # a fail-closed contract for every tracked npm lockfile.
+  verify-osv-inventory:
+    needs: [select-osv]
+    # Match scan relevance on ordinary PRs and pushes. The protected call
+    # runs the same inventory against its independently selected merge tree.
+    if: >-
+      ${{ !cancelled() && !inputs.protected-pr &&
+          (github.event_name == 'schedule' ||
+           (github.event_name == 'push' &&
+            (needs.select-osv.result != 'success' ||
+             needs.select-osv.outputs.known != 'true' ||
+             fromJSON(needs.select-osv.outputs.selection).selected.osv)) ||
+           (github.event_name == 'pull_request' &&
+            (needs.select-osv.result != 'success' ||
+             needs.select-osv.outputs.known != 'true' ||
+             vars.CI_SCAN_RELEVANCE_MODE == 'required-full' ||
+             vars.CI_SCAN_RELEVANCE_MODE == 'required-relevant' ||
+             fromJSON(needs.select-osv.outputs.selection).selected.osv))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Use the Docker package lock from the immutable PR base, or from the
+      # exact event revision on a default-branch push or schedule.
+      - name: Checkout immutable engine bootstrap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Concord-Voice/Self-Hosted
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: engine-bootstrap
+          persist-credentials: false
+          sparse-checkout: |
+            .github/ci
+            scripts/ci
+
+      - name: Install locked Engine from trusted bootstrap
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C engine-bootstrap rev-parse HEAD)" = "$EXPECTED_SHA"
+          bash engine-bootstrap/scripts/ci/install-docker-engine.sh
+
+      - name: Test OSV inventory guard
+        run: python3 -m unittest discover -s scripts/ci -p test_verify_osv_inventory.py
+
+      - name: Verify offline lockfile inventory
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/osv-inventory"
+          set +e
+          docker run --rm --network none --entrypoint /root/osv-scanner \
+            --volume "$GITHUB_WORKSPACE:/github/workspace:ro" \
+            --volume "$RUNNER_TEMP/osv-inventory:/results" \
+            --workdir /github/workspace \
+            ghcr.io/google/osv-scanner-action@sha256:3fa25659351c9a5527b30d73b6f3c2ee0bcac106d6220948211d87379d08f243 \
+            scan --offline --experimental-disable-plugins vulnmatch/osvlocal --no-call-analysis=go --format=json --output=/results/inventory.json --all-packages -r ./
+          scan_status=$?
+          set -e
+          [[ "$scan_status" == 0 || "$scan_status" == 1 ]] || { echo "::error::OSV inventory engine failed ($scan_status)"; exit 1; }
+          python3 scripts/ci/verify-osv-inventory.py \
+            --results "$RUNNER_TEMP/osv-inventory/inventory.json" \
+            --workspace "$GITHUB_WORKSPACE" --source-root /github/workspace
+
   scan-pr:
     needs: [select-osv]
     if: ${{ !cancelled() && !inputs.protected-pr && github.event_name == 'pull_request' && (needs.select-osv.result != 'success' || needs.select-osv.outputs.known != 'true' || vars.CI_SCAN_RELEVANCE_MODE == 'required-full' || vars.CI_SCAN_RELEVANCE_MODE == 'required-relevant' || fromJSON(needs.select-osv.outputs.selection).selected.osv) }}
@@ -245,7 +318,7 @@ jobs:
       contents: read
       # required by upload-sarif in private repos to read the Actions run status
       actions: read
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@b1d267aea5211fa648d9d442fa64b90dbdcbdd36" # v2.7.0
+    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932" # v2.7.1
     with:
       fail-on-vuln: ${{ fromJSON(needs.select-osv.outputs.fail-on-vuln || 'true') }}
       # No --skip-git: osv-scanner v2 no longer scans the .git root by default
@@ -350,8 +423,30 @@ jobs:
           cp "$RUNNER_TEMP/osv-results/old-results.json" old-results.json
           cp "$RUNNER_TEMP/osv-results/new-results.json" new-results.json
 
+      # Intentionally inspect only the candidate inventory: the base revision
+      # is known to omit lockfiles, so checking it would prevent this repair.
+      - name: Verify offline lockfile inventory
+        working-directory: engine-bootstrap
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm --network none \
+            --volume "$GITHUB_WORKSPACE/scan:/candidate:ro" \
+            --volume "$RUNNER_TEMP/osv-results:/results" \
+            --workdir /candidate \
+            ghcr.io/google/osv-scanner@sha256:afd838850ac1a0fcc15ff4a041dc9ba11123c3f0d2666217a5f0fcf9222b55fa \
+            scan --config=/results/config.toml --offline --experimental-disable-plugins vulnmatch/osvlocal --no-call-analysis=go --format=json --output=/results/new-inventory.json --all-packages -r ./
+          scan_status=$?
+          set -e
+          [[ "$scan_status" == 0 || "$scan_status" == 1 ]] || { echo "::error::OSV candidate inventory engine failed ($scan_status)"; exit 1; }
+          test -f "$RUNNER_TEMP/osv-results/new-inventory.json"
+          test ! -L "$RUNNER_TEMP/osv-results/new-inventory.json"
+          python3 -I scripts/ci/verify-osv-inventory.py \
+            --results "$RUNNER_TEMP/osv-results/new-inventory.json" \
+            --workspace "$GITHUB_WORKSPACE/scan" --source-root /candidate
+
       - name: Report new vulnerabilities
-        uses: google/osv-scanner-action/osv-reporter-action@9a96bc4d2b09685b6142bcfe25a3dc17cb2d7347 # v2.7.0
+        uses: google/osv-scanner-action/osv-reporter-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
         with:
           scan-args: |-
             --output=results.sarif
@@ -410,7 +505,7 @@ jobs:
 
       - name: Upload protected OSV SARIF
         id: upload-sarif
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/osv-protected.sarif
           category: .github/workflows/osv-scanner.yml:osv-scan

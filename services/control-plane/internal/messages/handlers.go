@@ -21,6 +21,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/purge"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -116,6 +117,10 @@ type messageChannelAuthorization struct {
 	userID     string
 	required   rbac.Permission
 	genericMsg string
+	// manageAllCoversOwn lets PermManageAllMessages satisfy a
+	// PermManageOwnMessages requirement. Only delete sets it; edit must hold
+	// ManageOwn itself, matching its preflight.
+	manageAllCoversOwn bool
 }
 
 // NewHandler creates a new message handler. purgeEngine backs the bulk-purge
@@ -415,7 +420,7 @@ func (h *Handler) GetMessages(c *gin.Context) {
 // by hand.
 func (h *Handler) queryMessages(channelID, before string, since time.Time, limit int) ([]models.MessageWithUser, error) {
 	query := `
-		SELECT m.id, m.channel_id, m.user_id, m.content, m.key_version,
+		SELECT m.id, m.channel_id, m.user_id, m.content, m.key_version, m.e2ee_format,
 		       m.embeds_suppressed, m.reply_to_id, m.pinned_at, m.pinned_by, m.edited_at, m.expires_at, m.created_at, m.updated_at,
 		       m.type, m.expiration_event_payload,
 		       u.username, u.display_name, u.avatar_url
@@ -466,6 +471,7 @@ func (h *Handler) queryMessages(channelID, before string, since time.Time, limit
 			&msg.UserID,
 			&msg.Content,
 			&msg.KeyVersion,
+			&msg.E2EEFormat,
 			&msg.EmbedsSuppressed,
 			&msg.ReplyToID,
 			&msg.PinnedAt,
@@ -758,8 +764,9 @@ func (h *Handler) authorizeMessageChannelTx(
 	}
 	hasRequired := perms.Has(authorization.required)
 	// Moderators may delete their own messages through ManageAll even when a
-	// custom role removed ManageOwn; the preflight has always allowed that.
-	if authorization.required == rbac.PermManageOwnMessages {
+	// custom role removed ManageOwn; the delete preflight has always allowed
+	// that. Edit does not opt in, so it requires ManageOwn strictly.
+	if authorization.manageAllCoversOwn && authorization.required == rbac.PermManageOwnMessages {
 		hasRequired = hasRequired || perms.Has(rbac.PermManageAllMessages)
 	}
 	viewPerm, viewable := channelViewPermission(channelType)
@@ -922,6 +929,13 @@ func (h *Handler) persistMessage(c *gin.Context, serverID string, membershipInca
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Reply target message not found"})
 			return
 		}
+		if reservationquota.IsExhausted(err) {
+			h.log.Warn("Message ID issuance quota exhausted", "error", err)
+			c.JSON(http.StatusInsufficientStorage, gin.H{
+				"error": reservationquota.Message, "code": reservationquota.Code,
+			})
+			return
+		}
 		h.log.Error("Failed to create message", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendMessage})
 		return
@@ -983,12 +997,13 @@ func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID strin
 // lockOwnMessageForEditTx locks the message FOR SHARE in channelID and checks
 // that userID wrote it. On failure it writes the HTTP response and returns
 // false: 404 when the message is gone from that channel, 403 when someone
-// else wrote it, 500 when the read fails.
+// else wrote it or the row is server-authored (type other than 'user'), 500
+// when the read fails.
 func (h *Handler) lockOwnMessageForEditTx(c *gin.Context, tx *sql.Tx, messageID, channelID, userID string) bool {
-	var authorID string
+	var authorID, messageType string
 	err := tx.QueryRowContext(c.Request.Context(),
-		`SELECT user_id FROM messages WHERE id = $1 AND channel_id = $2 FOR SHARE`, messageID, channelID,
-	).Scan(&authorID)
+		`SELECT user_id, type FROM messages WHERE id = $1 AND channel_id = $2 FOR SHARE`, messageID, channelID,
+	).Scan(&authorID, &messageType)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
@@ -997,7 +1012,9 @@ func (h *Handler) lockOwnMessageForEditTx(c *gin.Context, tx *sql.Tx, messageID,
 		h.log.Error("Failed to lock message update", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
 		return false
-	case authorID != userID:
+	// System rows (type != 'user') are server-authored and never user-editable,
+	// even though an expiration_event row records the acting user as user_id.
+	case authorID != userID || messageType != "user":
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
 		return false
 	}
@@ -1049,7 +1066,7 @@ func (h *Handler) updateMessageCiphertext(
 		      SELECT 1 FROM key_revocations
 		      WHERE channel_id = $4 AND revoked_epoch = $2
 		  )
-		RETURNING channel_id, key_version, embeds_suppressed, edited_at, expires_at, created_at, updated_at
+		RETURNING channel_id, key_version, e2ee_format, embeds_suppressed, edited_at, expires_at, created_at, updated_at
 	`
 
 	var message models.Message
@@ -1060,6 +1077,7 @@ func (h *Handler) updateMessageCiphertext(
 	err = tx.QueryRowContext(c.Request.Context(), updateQuery, req.Content, req.KeyVersion, messageID, channelID).Scan(
 		&message.ChannelID,
 		&message.KeyVersion,
+		&message.E2EEFormat,
 		&message.EmbedsSuppressed,
 		&message.EditedAt,
 		&message.ExpiresAt,
@@ -1132,20 +1150,30 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 	if err == nil {
 		h.hub.BroadcastToChannelAuthorized(channelUUID, websocket.OutgoingMessage{
 			Type: "message_update",
-			Data: map[string]interface{}{
-				"id":                messageID,
-				"channel_id":        message.ChannelID,
-				"content":           message.Content,
-				"key_version":       message.KeyVersion,
-				"embeds_suppressed": message.EmbedsSuppressed,
-				"edited_at":         message.EditedAt,
-				"expires_at":        message.ExpiresAt,
-				"updated_at":        message.UpdatedAt,
-			},
+			Data: messageUpdatePayload(messageID, message),
 		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": message})
+}
+
+// messageUpdatePayload builds the message_update broadcast. e2ee_format is
+// passive read metadata and is omitted for legacy rows, matching the HTTP body.
+func messageUpdatePayload(messageID string, message models.Message) map[string]interface{} {
+	payload := map[string]interface{}{
+		"id":                messageID,
+		"channel_id":        message.ChannelID,
+		"content":           message.Content,
+		"key_version":       message.KeyVersion,
+		"embeds_suppressed": message.EmbedsSuppressed,
+		"edited_at":         message.EditedAt,
+		"expires_at":        message.ExpiresAt,
+		"updated_at":        message.UpdatedAt,
+	}
+	if message.E2EEFormat != nil {
+		payload["e2ee_format"] = *message.E2EEFormat
+	}
+	return payload
 }
 
 // DeleteMessage deletes a message.
@@ -1227,6 +1255,11 @@ func (h *Handler) DeleteMessage(c *gin.Context) {
 		return
 	}
 	if err != nil {
+		// DeleteOne has ended the delete transaction, so the refund's Redis
+		// call holds no connection. Only an over-threshold delete charged.
+		if verdict.Over {
+			h.refundBusyStepUp(ctx, err, &deleteAdmission{gate: gate, mode: confirmOverThreshold})
+		}
 		h.respondSoftLockError(c, err, verdict.RetryAfter, errMsgMessageNotFound, errMsgFailedDeleteMessage)
 		return
 	}
@@ -1258,7 +1291,7 @@ func (h *Handler) DeleteMessage(c *gin.Context) {
 // response and returns false.
 func (h *Handler) authorizeMessageDeleteTx(c *gin.Context, tx *sql.Tx, messageID, userID string, locked *messageDeletePreflight) bool {
 	ctx := c.Request.Context()
-	channelID, serverID, channelType, allowed := h.lockChannelMessageMutationTx(c, tx, messageID, userID, rbac.PermManageOwnMessages, errMsgFailedDeleteMessage)
+	channelID, serverID, channelType, allowed := h.lockChannelMessageMutationWithOptionsTx(c, tx, messageID, userID, rbac.PermManageOwnMessages, errMsgFailedDeleteMessage, true)
 	if !allowed {
 		return false
 	}

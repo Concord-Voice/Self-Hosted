@@ -26,6 +26,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/roomplacement"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
@@ -196,7 +197,7 @@ type serverVoiceTerminalResult struct {
 	participantRemoved bool
 	temporaryRemoved   bool
 	plan               rbac.PresenceRecheckPlan
-	rotation           *keyrotation.Rotation
+	rotations          []keyrotation.Rotation
 }
 
 // withServerVoiceTerminalTransaction commits a participant terminal mutation
@@ -281,7 +282,7 @@ func (s *NATSSubscriber) withServerVoiceTerminalTransaction(
 		return result, err
 	}
 	if result.participantRemoved && temporary {
-		result.rotation, result.temporaryRemoved, err = s.tempGrant.deleteTemporaryGrantAlreadyLocked(
+		result.rotations, result.temporaryRemoved, err = s.tempGrant.deleteTemporaryGrantAlreadyLocked(
 			ctx, tx, channelID.String(), userID.String(), "",
 		)
 		if err != nil {
@@ -4387,11 +4388,11 @@ func (s *NATSSubscriber) reconcileStaleServerVoiceParticipant(
 		return false, false, err
 	}
 	var (
-		temporaryGrantRemoved  bool
-		temporaryGrantRotation *keyrotation.Rotation
+		temporaryGrantRemoved   bool
+		temporaryGrantRotations []keyrotation.Rotation
 	)
 	if rowsAffected == 1 && temporary {
-		temporaryGrantRotation, temporaryGrantRemoved, err = s.tempGrant.deleteTemporaryGrantAlreadyLocked(
+		temporaryGrantRotations, temporaryGrantRemoved, err = s.tempGrant.deleteTemporaryGrantAlreadyLocked(
 			ctx, tx, candidate.channelID.String(), candidate.userID.String(), "",
 		)
 		if err != nil {
@@ -4421,7 +4422,7 @@ func (s *NATSSubscriber) reconcileStaleServerVoiceParticipant(
 		postCommitCtx, cancelPostCommit := detachedTempGrantCompensationContext(ctx)
 		s.tempGrant.completeTemporaryGrantRevocation(
 			postCommitCtx, candidate.serverID.String(), candidate.channelID.String(), candidate.userID.String(),
-			temporaryGrantPlan, temporaryGrantRotation,
+			temporaryGrantPlan, temporaryGrantRotations,
 		)
 		cancelPostCommit()
 	}
@@ -6885,7 +6886,7 @@ func (s *NATSSubscriber) handleServerVoiceLeft(
 	if mutation.terminal.committed && mutation.terminal.temporaryRemoved {
 		s.tempGrant.completeTemporaryGrantRevocation(
 			ctx, room.serverID, event.ChannelID, event.UserID,
-			mutation.terminal.plan, mutation.terminal.rotation,
+			mutation.terminal.plan, mutation.terminal.rotations,
 		)
 	}
 	if !s.broadcastServerVoiceParticipantContext(ctx, room, channelID, senderID, "left") {
@@ -6911,8 +6912,7 @@ func (s *NATSSubscriber) persistDMRoomEmptySummary(
 		// from the replacement lifecycle.
 		respawned, insertErr := dm.InsertCompletedCallEvent(ctx, s.db, conversationID, summary)
 		if insertErr != nil {
-			s.log.Error("Failed to insert completed call_event row",
-				"failure_class", "state_write")
+			s.logDMCallEventFailure(insertErr)
 		}
 		s.publishDMRespawn(ctx, conversationID, respawned)
 	default:
@@ -6924,6 +6924,14 @@ func (s *NATSSubscriber) persistDMRoomEmptySummary(
 			"failure_class", "legacy_event")
 	}
 	return hasSummary, err
+}
+
+func (s *NATSSubscriber) logDMCallEventFailure(err error) {
+	if reservationquota.IsExhausted(err) {
+		s.log.Warn("DM call history omitted at message storage capacity", "failure_class", "capacity")
+		return
+	}
+	s.log.Error("Failed to insert DM call_event row", "failure_class", "state_write")
 }
 
 func parseDMRoomEmptyCallID(rawCallID string) (uuid.UUID, error) {
@@ -7372,8 +7380,7 @@ func (s *NATSSubscriber) persistDMRoomEmptyFallback(
 	if event.CallID == "" {
 		respawned, err := dm.InsertCompletedCallEventForDMRoom(ctx, s.db, conversationID)
 		if err != nil {
-			s.log.Error("Failed to insert legacy completed call_event row",
-				"failure_class", "state_write")
+			s.logDMCallEventFailure(err)
 		}
 		s.publishDMRespawn(ctx, conversationID, respawned)
 		return
@@ -7401,8 +7408,7 @@ func (s *NATSSubscriber) persistDMRoomEmptyFallback(
 		ctx, s.db, conversationID, callID, ringID, callerUserID, endedAt,
 	)
 	if err != nil {
-		s.log.Error("Failed to insert exact heartbeat completed call_event row",
-			"failure_class", "state_write")
+		s.logDMCallEventFailure(err)
 	}
 	s.publishDMRespawn(ctx, conversationID, respawned)
 }
@@ -8721,7 +8727,7 @@ func (s *NATSSubscriber) clearStaleServerHeartbeatParticipant(
 	)
 	if terminal.committed && terminal.temporaryRemoved {
 		s.tempGrant.completeTemporaryGrantRevocation(
-			ctx, serverID.String(), channelID.String(), participantID.String(), terminal.plan, terminal.rotation,
+			ctx, serverID.String(), channelID.String(), participantID.String(), terminal.plan, terminal.rotations,
 		)
 	}
 	return terminal.committed && terminal.participantRemoved, activityErr

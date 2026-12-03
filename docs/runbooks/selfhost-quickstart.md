@@ -1,32 +1,84 @@
 # Self-host release guidance
 
-Self-host releases are published on the [Self-Hosted releases page](https://github.com/Concord-Voice/Self-Hosted/releases). [v0.3.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.3.0) is published with its bundle, manifest and `SHA256SUMS`, and each file carries a build attestation you can check with `gh attestation verify <file> --repo Concord-Voice/Self-Hosted --signer-workflow Concord-Voice/Self-Hosted/.github/workflows/release.yml --source-ref refs/tags/v0.3.0`. It has no supported install procedure yet: fresh-host acceptance ([#74](https://github.com/Concord-Voice/Self-Hosted/issues/74)) has not passed, so installation and an install link are unavailable. The `install-selfhost.sh` inside the v0.3.0 bundle is not a supported install path.
+[Self-Hosted v0.4.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.4.0) is the first official 0.4 release. Use the immutable published archive and this maintained guide. The tag points to `1cc26055545ff8d9d50b6e245a01c03069db10cc` and the archive SHA-256 is `7f62956e28639885bd5b4ad924756c9425a3590547121a651624a3a536e90f00`. The [original v0.4.0 draft](selfhost-release.md#historical-v040-draft-hold) has a different source and archive.
 
-Once a release passes fresh-host acceptance, use the operator guide retained with that release's immutable tag and archive. No release, v0.3.0 included, qualifies yet, so the "selected verified release guide" sections below do not apply to any published release. This ordinary snapshot provides availability guidance; it does not announce a release or provide an installation procedure.
+## Verify the release
+
+Sign in to GitHub CLI and run these commands from an empty directory. Continue after all attestations and checksums pass.
+
+```sh
+(
+  set -eu
+  gh release download v0.4.0 --repo Concord-Voice/Self-Hosted \
+    --pattern concord-selfhost-0.4.0.tar.gz --pattern selfhost-manifest.json \
+    --pattern SHA256SUMS
+  for asset in concord-selfhost-0.4.0.tar.gz selfhost-manifest.json SHA256SUMS; do
+    gh attestation verify "$asset" --repo Concord-Voice/Self-Hosted \
+      --signer-workflow Concord-Voice/Self-Hosted/.github/workflows/release.yml \
+      --source-ref refs/tags/v0.4.0 \
+      --source-digest 1cc26055545ff8d9d50b6e245a01c03069db10cc
+  done
+  sha256sum -c SHA256SUMS
+)
+```
+
+## Fresh installation
+
+The accepted procedure used a fresh Ubuntu 24.04 amd64 host, Docker Engine and its Compose plugin, Python 3, nginx, and logrotate. Run the installer as an unprivileged user with Docker access. Use sudo only for the host preparation commands printed by the installer.
+
+```sh
+umask go-w
+(
+  umask 022
+  tar --extract --gzip --same-permissions --no-same-owner --file concord-selfhost-0.4.0.tar.gz
+)
+cd concord-selfhost-0.4.0
+./infrastructure/deploy/install-selfhost.sh --preflight-only
+```
+
+After preflight passes, run `./infrastructure/deploy/install-selfhost.sh` for the interactive setup. The protected run used `./infrastructure/deploy/install-selfhost.sh --env-file /path/to/answers.env` with a mode-0600 answer file, local TLS and bundled storage. Use your own values for the hostname, network and configuration. The installer prints certificate, nginx and security-event logging setup. Complete those steps before startup and keep the self-signed TLS mode on a trusted local network.
+
+```sh
+./infrastructure/deploy/concord-selfhost up
+./infrastructure/deploy/concord-selfhost health
+```
+
+## Acceptance scope
+
+The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46990619839) passed on the exact published archive. Local Ubuntu checks covered service startup, health and port checks, retention of all four named volumes when switching to the published archive, and authenticated TURN relay over UDP and TCP. Temporary public HTTPS tunnels passed hostname and TLS verification, nginx and API health, media polling and the WebSocket upgrade.
+
+The [maintainer acceptance receipt](https://github.com/Concord-Voice/Self-Hosted/issues/74#issuecomment-7362976816) leaves these checks unverified on the published archive.
+
+- Direct internet TURN and media UDP, including provider firewall and NAT behavior.
+- ACME issuance and renewal on a deployment-owned hostname.
+- Public SMTP registration, packaged Desktop system-CA trust, and a two-client call.
+- The migration-bearing v0.3.0 upgrade and its paired backup and restore recovery.
+
+For network layout and settings, see the [architecture](../architecture.md) and the [configuration reference](https://github.com/Concord-Voice/Self-Hosted/wiki/Configuration-and-Secrets).
 
 ## Requirements
 
-The selected verified release guide supplies its supported host, software, capacity and network requirements.
+Start with the tested host and software in [Fresh installation](#fresh-installation). The packaged preflight checks operating system, Docker and Compose versions, CPU, memory, disk, log rotation and available ports.
 
 ## Firewall and Docker publish boundary
 
-The selected verified release guide supplies the host firewall, Docker publication, provider firewall and NAT requirements for each supported address family.
+Review the port list printed by the packaged installer against the host firewall, provider firewall and NAT for each address family you expose. Keep the database, Redis and NATS without published host ports. The API and media signaling listeners on ports 8080 and 3000 should listen on loopback.
 
 ### Firewall (UFW)
 
-Use the selected verified release guide for any UFW-specific guidance together with the Docker publication boundary.
+The installer prints UFW commands for the nginx host ports and the selected TURN and media ports. On IPv4, Docker's published-port rules run before UFW. Check the Docker publication and provider rules as well as UFW.
 
 ## Verify your exposure
 
-Follow the selected verified release guide for external exposure checks. Local health checks cannot establish public ingress safety.
+Before public use, check the intended DNS records and permitted and forbidden listeners from a separate network. Use the [manual public-host checklist](selfhost-public-acceptance.md#manual-public-host-lane) for the external checks.
 
 ## Object storage (bundled or BYO S3)
 
-The selected verified release guide defines its supported storage choices and their lifecycle limits.
+The acceptance run used bundled storage. If you choose your own S3-compatible storage, verify connectivity and your storage backup and recovery separately.
 
 ## Updating
 
-The exact target release guide supplies its verification, backup, compatibility and update procedure.
+The migration-bearing update from v0.3.0 and its paired backup and restore are unverified. Keep the existing deployment in place while you rehearse the exact version pair on a disposable host. See [self-host archive update and recovery](selfhost-archive-update.md) for the rehearsal procedure. The `concord-selfhost update --to` command applies to Git checkouts.
 
 ### Trusted proxy gateway provenance
 
@@ -80,6 +132,16 @@ from Cloudflare request context. Do not use Pseudo IPv4 header-overwrite mode.
 During certificate rotation, trust the old and new public CA bundles together,
 switch Cloudflare to the new client certificate, verify the probes, then remove
 the old CA.
+
+Pre-auth source controls use an IPv4 `/32` or native IPv6 `/64` identity across
+nginx, control-plane Redis budgets, Admin Console lockout, and media admission.
+`TRUSTED_PROXY_CIDRS` and `TRUSTED_PROXIES` must therefore be established before
+those controls can safely count a forwarded address. In production the media
+plane refuses startup if it has no valid exact trusted-proxy host route. A Redis
+failure on `/api/v1/auth/*` returns 503 with a jittered `Retry-After` of 2 to 4 seconds rather than
+admitting an uncounted credential attempt. Every address in one native IPv6
+`/64` shares those budgets and bans, so one abusive host can lock out its
+neighbours on the same `/64`, the same trade-off an IPv4 NAT already carries.
 
 ### WebSocket event-budget preparation
 
@@ -143,4 +205,4 @@ supplies no restart or deployment authorization.
 
 ## TLS
 
-The selected verified release guide supplies certificate provisioning and client trust requirements.
+Run the certificate provisioning command printed by the installer before testing and starting nginx. Keep self-signed certificates on a trusted local network. Before public use, verify certificate issuance, renewal and Desktop system-CA trust separately.

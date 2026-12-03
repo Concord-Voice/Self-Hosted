@@ -47,6 +47,23 @@ and the caller polls the job:
   takes only a tag shaped like `vX.Y.Z`; the CLI then refuses any tag that is
   not signed by a release key. Any other field, a body on an action that
   takes none, or a body over 1 KiB gets 400.
+- `update` never moves the host to an older release. The agent compares the
+  tag with the install's `VERSION` file and refuses an older tag with 409
+  `update_downgrade_refused`. If it cannot read `VERSION`, it refuses with
+  409 `running_version_unknown`. To roll back on purpose, run
+  `concord-selfhost` as root on the host (see [Break-glass](#break-glass)).
+- The agent admits at most one `backup` or `update` per hour (`update` takes
+  a backup first). A second one within the hour gets 429
+  `backup_rate_limited`. The time of the last admission is kept in the
+  agent's root-only audit directory, so a restart or reboot does not reset
+  it. A backup that fails still uses its hour.
+- With no alert destination, every write gets 503 `alerts_not_configured`
+  (see [Out-of-band action alert](#out-of-band-action-alert)). Reads keep
+  working.
+- A missing alert destination is refused before the key prompt. The agent
+  checks `write_in_progress`, `backup_rate_limited` and
+  `alerts_not_configured` again after the tap but before it spends the
+  approval, so these refusals do not use up the admin's key tap.
 - `GET /v1/jobs` lists the last 16 jobs, newest first. `GET /v1/jobs/<id>`
   returns one with `state` (`running`, `succeeded`, `failed`), its start and
   finish times, the archive a backup wrote, and the last 64 KiB of the CLI's
@@ -71,8 +88,11 @@ refuses every write route, `/v1/jobs` and `/v1/backups` with 409
 `{"error":"appliance_managed","appliance":"truenas"}` and keeps serving
 reads. Any other value stops the agent at startup.
 
-The agent does not check who is asking beyond the socket's permissions. The
-console routes below check the admin before they call it.
+The socket's group permissions only admit the control-plane container. They do
+not authorize a write. The agent requires the expected peer UID and an
+agent-local WebAuthn authorization for every write, including start and
+backup. The control plane cannot turn its database credentials into that
+authorization.
 
 ## Admin Console
 
@@ -97,19 +117,24 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
 
 ### Console write actions
 
-1. Start and backup need only the signed-in admin. Stop, restart, update and
-   restore also need a fresh WebAuthn check on a key that admin enrolled.
-2. For those four, the console first posts `{"action": "<action>"}` to
-   `/server/stepup` and gets a handle and assertion options. The handle is
-   for that admin and that action only, works once, and expires after 2
-   minutes. User verification is required. The handle is spent when the
-   action is posted, even if the agent then refuses it, so a retry needs a
-   new step-up.
-3. The console then posts the action with
-   `{"stepup": {"handle": "...", "assertion": {...}}}`, plus `"tag"` for update
-   or `"archive"` for restore. The control plane checks the tag and archive
-   name itself and sends the agent only those fields.
-4. Every step-up begin and every action attempt writes a `server_write` audit
+1. Every action starts a fresh, user-verified WebAuthn ceremony in the Host
+   Agent. Its root-owned authorizer store supplies the administrator's
+   credential; the control plane cannot substitute a credential from its
+   database.
+2. The console sends the normalized action and, for update or restore, its
+   tag or archive to begin the ceremony. The agent returns a one-use handle
+   and assertion options. The handle is bound to that administrator, action
+   and exact arguments as the agent recorded them at begin time, expires after
+   two minutes, and is spent before the assertion is checked. A retry always
+   needs a new ceremony. The assertion is bound to the agent's own record of
+   the action, not to what the user sees: the authenticator shows the relying
+   party, not the action. Login and host actions use the same keys and the
+   same root-owned sign counter for each key.
+3. The console then submits only the handle and assertion. The agent executes
+   the normalized arguments stored at begin time after it verifies the
+   assertion, persists the authenticator counter, and durably records the
+   admission.
+4. Every begin and action attempt writes a `server_write` audit
    row with the action, tag or archive, whether a step-up passed, the job id
    when one started, and the reason for a refusal. Step-up begins carry
    `"phase": "stepup_begin"`. Before calling the agent the control plane
@@ -125,7 +150,8 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    agent's own refusals (for example 409 `write_in_progress`) pass through
    with its code; anything else from the agent becomes 502 `agent_error`. Job
    polls answer 400 `invalid_request`, 404 `unknown_job`, 502 `agent_error`
-   or 503 `agent_unavailable`. On an appliance-managed host, jobs, job polls
+   or 503 `agent_unavailable`. The console shows a plain message for each
+   refusal code. On an appliance-managed host, jobs, job polls
    and backups answer 409 `appliance_managed` with the appliance's name, and
    writes answer 409 `appliance_managed`.
 
@@ -143,6 +169,215 @@ Job polls count as reads and write `server_read` rows. All these routes share
 the 30-per-minute limit with the other Server routes, so poll a job no faster
 than every 5 seconds.
 
+The agent also writes its own bounded, fsynced JSONL security record for every
+denied, admitted, started, succeeded, or failed write at
+`/var/log/concord-security/host-agent/events.jsonl`. It records only the
+action, outcome, fixed reason code, and opaque administrator or job IDs. A
+failed agent audit write refuses a new write before a job starts. This stream
+uses `host-agent-audit.v1`; Nightwatch ingestion is not yet verified.
+
+### Agent authorizer administration
+
+The Host Agent stores the credentials it trusts at
+`/etc/concord-voice/agent-authorizers/authorizers.json`. The directory and
+file must be root-owned; the directory is mode `0755` and the public-key file
+is mode `0644`. They are intentionally readable through the control plane's
+read-only mount, but only host root can change them. Host root manages the
+store with `concord-agent authorizer list`, `import`, and `revoke`. Import
+requires the exact SHA-256 printed for an admin's exported authorizer file.
+
+Revoke disables every listed credential for root actions, but retains its
+public key and highest authenticator counter as a tombstone. Admin login still
+checks that independent counter, so it cannot fall back to stale database-only
+trust. The store holds at most 64 active records; revoked records do not count
+toward that limit. A revoked record is never removed to make room, because its
+counter keeps login clone detection working and stops a later import from
+bringing back an old count. The file itself is limited to 1 MiB. A write that
+would pass that limit is refused with `authorizer file size limit reached`,
+and the file stays as it was. Reaching it takes thousands of records; to clear
+it, host root removes revoked records from the file by hand and restarts the
+agent. To re-enable a revoked key, import the same administrator's export
+again with `--reinstate`. Without that flag, an export that holds a revoked
+key is refused. A reinstated key keeps its saved counter. These are host-root
+recovery and administration operations; the control plane only receives a
+read-only projection.
+
+The agent loads its authorizer configuration at startup. If no usable file
+existed then, it checks again every 10 seconds; after the first successful
+import it shuts down cleanly and exits with status 75, and systemd
+(`Restart=on-failure`) starts it again with the new keys enabled. Its writes
+are off until then, so no host action is interrupted. To enable the keys at
+once instead of waiting, restart it yourself:
+
+```bash
+sudo systemctl restart concord-agent
+```
+
+Later imports, revocations and counter updates take effect without a restart,
+because the agent reads the file on every check.
+
+Then have the imported administrator begin a host write from the Admin Console.
+It must reach the WebAuthn authorization prompt rather than report
+`authorizer_unavailable`; only complete the action if it is an intended host
+operation. While the Host Agent overlay is active, admin WebAuthn login also
+checks the imported credential's root-owned counter. If the Host Agent is
+unavailable, login fails closed rather than accepting a database-only result.
+
+#### One key per administrator
+
+Each administrator uses the same hardware key to sign in and to approve host
+actions. Register two hardware keys per administrator, a primary and a
+backup, and keep them apart. Either one signs in and approves host actions. Each key has one root-owned sign counter that both login and host
+actions advance, so a cloned key shows up as a clone warning on whichever use
+comes second.
+
+With no active (unrevoked) key imported for an administrator, every host
+write is refused (`authorization_denied`, audit reason
+`no_action_credential`).
+
+The residual risk is the shared key. The control plane serves the console. If
+it is compromised, it can show an admin a sign-in prompt and use that tap to
+approve a host action instead. The authenticator shows the relying party, not
+the action, so the admin cannot tell the two apart. The out-of-band alert
+below is the detection control for this. The update downgrade guard and the
+hourly backup limit bound what one harvested tap can do.
+
+#### Out-of-band action alert
+
+The agent reports every admitted action, and refusals, to a webhook that only
+host root configures. The control plane never reads or sets it. **The alert is
+required:** without a valid alert file, every host write is refused with 503
+`alerts_not_configured`. Reads and login keep working.
+
+Create `/etc/concord-voice/agent-alert.json`, owned by root, mode `0600`
+(the URL may carry a receiver token):
+
+```json
+{"webhook_url": "https://hooks.example.com/<receiver-path>"}
+```
+
+The URL must be an absolute `https` URL of at most 2048 bytes with no
+fragment. The file is at most 4 KiB and must hold only that field. The agent
+reads it at startup, so restart the agent after you change it, then send a
+test alert:
+
+```bash
+sudo systemctl restart concord-agent
+sudo /usr/libexec/concord-agent alert test
+```
+
+`alert test` prints `delivered`, or `delivery failed: class=<class>` (one of
+`timeout`, `network`, `status`, `request`, `encode`). If the file is missing
+or invalid, the agent logs a warning at startup and refuses writes.
+
+Each alert is a JSON `POST` with a readable `text` line and the fields
+`source` (`concord-host-agent`), `event` (`admitted`, `denied` or `test`),
+`reason`, `action`, `tag`, `archive`, `admin_id`, `job_id`,
+`suppressed_count`, `host` and `time`. It never carries assertion data. Point
+it at a channel a human reads, such as a chat webhook, on a service that does
+not depend on this server. **If an alert says an action was approved and no
+admin asked for it, treat the control plane as compromised.**
+
+Delivery is best effort and never blocks an action: a 5-second timeout, one
+retry, no redirects and no proxy. The durable record is the agent audit log.
+Admitted alerts and refusal alerts use separate queues, so a flood of
+refusals cannot crowd out an admitted alert. Repeated refusals are reported
+together with a count.
+
+#### Break-glass
+
+If the console or the control plane is unavailable, or you must do something
+the agent refuses (for example a rollback to an older release), sign in to the
+host as root, through SSH or the provider's console, and run `concord-selfhost`
+directly. For example: `sudo ./infrastructure/deploy/concord-selfhost status`.
+Do not run it by hand while the agent is running a write. The agent does not
+gate root on the host.
+
+#### First import on a new overlay
+
+The Admin Console, including its pre-auth enrollment routes, is mounted only
+when `ADMIN_CONSOLE_ENABLED=true`. Enable the console and run
+`concord-selfhost up` to apply the Host Agent overlay before first enrollment.
+With `HOST_AGENT_AUTHORIZER_PROJECTION=1`, an absent `authorizers.json` leaves
+the Host Agent unable to verify a normal Admin login assertion, so that login
+fails closed with a service-unavailable response. This does not block the
+separate pre-auth enrollment route.
+
+Bootstrap the administrator through the out-of-band control-plane CLI, then
+complete the one-time enrollment link with the primary key. After the first
+sign-in, register the backup key from the console's Security keys page. Before
+the administrator's first normal login, host root must export the now-active
+administrator's public-key bundle from the running control-plane and record the
+SHA-256 printed to standard error. Import that exact file into the Host Agent:
+
+```bash
+sudo docker exec concordvoice-control-plane ./main admin export-agent-authorizer --username <handle> > admin-authorizer.json
+sudo /usr/libexec/concord-agent authorizer import --file admin-authorizer.json --confirm-sha256 <printed-sha256>
+```
+
+The agent enables the first import by itself within about 15 seconds.
+
+Export and import again after the administrator registers the backup key.
+Configure the [out-of-band alert](#out-of-band-action-alert) before the first
+host action.
+
+`concordvoice-control-plane` is the fixed control-plane container name. The
+import command above is for a package install; a checkout install uses
+`/usr/local/libexec/concord-agent` instead. Do not rely on `concord-agent`
+being on `PATH`.
+
+After the import and restart succeed, normal Admin login can proceed. This
+ordering is verified from the source and test contracts; it is not a
+live-install acceptance probe.
+
+### Resetting an administrator with Host Agent trust
+
+When resetting enrollment for an administrator that may have imported Host
+Agent trust, use the root-only wrapper rather than invoking the control-plane
+reset command directly:
+
+```bash
+sudo ./infrastructure/deploy/concord-selfhost admin reset-enrollment --username <handle>
+```
+
+The wrapper resolves the administrator ID, revokes that administrator's Host
+Agent authorizers, then runs the control-plane reset. Each step must succeed;
+on a lookup, revoke, or reset failure it stops and does not print a new
+enrollment token.
+
+On a terminal, the wrapper shows the resolved ID and asks you to type the
+username to confirm the account. Without a terminal (a script), nobody can
+confirm, so you must pass the expected ID:
+
+```bash
+sudo ./infrastructure/deploy/concord-selfhost admin reset-enrollment --username <handle> --admin-id <uuid>
+```
+
+Take the ID from `sudo /usr/libexec/concord-agent authorizer list`. If the
+username resolves to a different ID, the wrapper stops and changes nothing.
+
+The direct `control-plane admin reset-enrollment --username <handle>` path
+fails closed while the administrator remains in the imported, root-owned
+authorizer projection. This prevents an old hardware key from retaining Host
+Agent write authority after its control-plane enrollment is reset. If an
+operator must use the direct path, host root must first explicitly revoke the
+administrator's imported authorizers, then run the reset; prefer the wrapper
+so that ordering is enforced.
+
+A revoked key can neither approve a host action nor sign in to the console:
+the agent refuses its login assertion with 403, and the control plane then
+refuses the sign-in. A console session that is already open is not ended by
+the revoke; see the next section. `import --reinstate` restores both.
+
+### Rollout dependencies
+
+Session-generation reset and indexed handle revocation remain separate work.
+Do not treat an agent authorizer revoke as a substitute for that session
+boundary. Attestation provenance is also separate work; this release rejects a
+WebAuthn clone warning but does not establish provenance. This source
+repository is the implementation source. Any managed-deployment mirror follows
+a source merge and its own validation gates.
+
 `concord-selfhost` connects the console to the agent only when both of these
 hold, and otherwise leaves control-plane exactly as before:
 
@@ -150,8 +385,12 @@ hold, and otherwise leaves control-plane exactly as before:
 2. The `concord-agent` group exists on the host.
 
 It then adds `docker-compose.host-agent.yml`, which mounts
-`/run/concord-agent` read-only into control-plane and adds the container to
-that group. Run `concord-selfhost up` after installing the agent to apply it.
+`/run/concord-agent` and `/etc/concord-voice/agent-authorizers` read-only into
+control-plane, adds the container to that group, and sets
+`HOST_AGENT_AUTHORIZER_PROJECTION=1`. The projection check reads the file's
+owner as uid 0 inside the container, so rootless Docker and `userns-remap`
+installs are unsupported: the mapped uid 0 is not host root, so the check
+cannot be trusted there. Run `concord-selfhost up` after installing the agent to apply it.
 Until the agent is running the page says "The host agent is not reachable.
 Install and start it, then run concord-selfhost up."
 
@@ -224,7 +463,10 @@ Setup-mode rules:
   longer logged. A 256-bit token cannot be guessed, so the limit only keeps a
   flood out of the journal; it never locks out the operator.
 - One preflight runs at a time; a second gets 409. At most 16 connections
-  are open at once.
+  are open at once. At most four setup connections from one canonical source
+  IP are admitted; an excess connection closes before TLS. The install
+  response has an 11-minute write deadline (the 10-minute install budget plus
+  time to serialize the result).
 - One install runs at a time; a second gets 409. An install may take up to
   10 minutes, and closing the browser does not stop it. Its output is capped
   at 256 KiB, with terminal escapes and control characters removed; output
@@ -256,7 +498,8 @@ sudo apt-get install ./concord-selfhost_<version>_<arch>.deb
 
 On first install the package:
 
-1. Creates the `concord-agent` system group.
+1. Creates the `concord-agent` system group and the root-owned
+   `/etc/concord-voice/agent-authorizers` directory (mode `0755`).
 2. Unpacks the release into `/opt/concord`, owned by root, with no file
    writable by group or others and no setuid bits, unless `/opt/concord`
    already exists (then it is left exactly as it is).
@@ -297,6 +540,84 @@ Without it the agent finds no `.env` beside the fresh `/opt/concord` the
 package unpacks, and opens the setup wizard on a host that is already
 installed.
 
+**Upgrading a checkout install.** The new unit keeps `/etc` read-only except
+for the authorizer directory. If you keep your old unit copy in
+`/etc/systemd/system`, `/etc` stays read-only for the agent and the counter
+advance after each login fails. If you copy the new unit without first
+creating `/etc/concord-voice/agent-authorizers`, the unit fails to start with
+status `226/NAMESPACE`. Create the directory first, then copy the unit.
+
+### Upgrading an existing install
+
+Complete the export, import, and audit setup before applying
+`docker-compose.host-agent.yml`. The overlay enables authorizer projection.
+Without an imported store, admin WebAuthn login and Host Agent writes fail closed.
+
+1. Back up the live stack and stage the verified matching server release in a
+   separate root-owned directory. An updated `.deb` installs the agent and
+   its release archive, but preserves the existing `/opt/concord` stack and
+   `.env`. The package updater does not replace a stack without a Git checkout.
+   Keep the live Compose project, configuration, and persistent volumes.
+2. Build the matching control-plane image from the staged source. Run its
+   exporter as a one-off container against the existing stack, before starting
+   the new control-plane service. Use the project name of the running
+   control-plane container and the installed stack's `.env`. Include
+   `docker-compose.byo-s3.yml` after the self-host overlay if the installed
+   stack uses external S3. Keep the Host Agent overlay out of these commands.
+
+   Set `stage` and `installed` to the absolute paths of the staged release
+   and the installed stack. Set `handle` to the administrator’s handle. Use Bash
+   for the Compose argument array and run it from a private directory.
+
+   ```bash
+   project=$(sudo docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' concordvoice-control-plane)
+   test -n "$project" || exit 1
+   compose_args=(--project-name "$project" --project-directory "$stage" --env-file "$installed/.env"
+     --profile services -f "$stage/docker-compose.yml" -f "$stage/docker-compose.production.yml"
+     -f "$stage/docker-compose.selfhost.yml")
+   # For a BYO S3 install, append: compose_args+=(-f "$stage/docker-compose.byo-s3.yml")
+   export_file=$(mktemp './admin-authorizer.XXXXXXXX') || exit 1
+   export_image="concordvoice-control-plane:authorizer-export-${export_file##*.}"
+   sudo env "CONTROL_PLANE_IMAGE=$export_image" docker compose "${compose_args[@]}" build control-plane || exit 1
+   sudo env "CONTROL_PLANE_IMAGE=$export_image" docker compose "${compose_args[@]}" run \
+     --rm --no-deps --pull never -T control-plane ./main admin export-agent-authorizer \
+     --username "$handle" > "$export_file" || exit 1
+   printf 'Export saved to %s\n' "$export_file"
+   ```
+
+   Repeat with each administrator’s handle. Each run uses a private export file
+   and a separate image tag. Record the file name and its SHA-256 and key list
+   from standard error. The one-off command publishes no ports. Keep the
+   running stack in service while you prepare the imports.
+3. Install the matching package or rebuild the checkout agent. For a checkout
+   install, create `/etc/concord-voice/agent-authorizers` as root with mode
+   `0755` before copying the new unit. Reapply your `ExecStart` and
+   `CONCORD_AGENT_CLI` edits and reload systemd.
+4. Import each export with its exact fingerprint:
+   `sudo /usr/libexec/concord-agent authorizer import --file <export-file> --confirm-sha256 <printed-sha256>`
+   (`/usr/local/libexec/concord-agent` on a checkout install).
+   Each administrator should have a primary and a backup key registered. See
+   [One key per administrator](#one-key-per-administrator).
+5. From the verified staged release, run
+   `sudo "$stage/infrastructure/deploy/selfhost-security-event-logging.sh" security-event-logging`.
+   Confirm that `/etc/logrotate.d/concord-security` has a stanza for
+   `host-agent/events.jsonl` and that `systemctl is-active concord-security-logrotate.timer`
+   reports `active`. If the provisioner refuses the installed logging
+   configuration, resolve it before enabling host writes. Create and test the
+   [out-of-band action alert](#out-of-band-action-alert).
+6. Apply the matching server release to the installed stack, preserving its
+   `.env`, certificates, project name, and persistent volumes. If you lack a
+   server upgrade procedure for a packaged install, pause here. Updating the
+   agent package alone does not stage the new server. Run `concord-selfhost up`
+   from the upgraded stack only after the trust import and logging checks pass.
+   Restart `concord-agent` and confirm the store with
+   `sudo /usr/libexec/concord-agent authorizer list` (use the checkout binary
+   path for a checkout install).
+
+An older control plane cannot read an authorizer store with more than 64
+active and revoked records. Bring the matching control plane up with the
+updated agent before the first login using projection.
+
 ### From a checkout
 
 To install from a checkout instead:
@@ -311,11 +632,13 @@ To install from a checkout instead:
 2. Build the agent: `go -C services/control-plane build -o /usr/local/libexec/concord-agent ./cmd/concord-agent`.
    (`/usr/libexec/concord-agent` belongs to the package.)
 3. Create the group that may use the socket: `groupadd --system concord-agent`.
-4. Copy `infrastructure/host-agent/concord-agent.service` to
+4. Create the root-owned authorizer directory required by the service unit:
+   `sudo install -d -o root -g root -m 0755 /etc/concord-voice/agent-authorizers`.
+5. Copy `infrastructure/host-agent/concord-agent.service` to
    `/etc/systemd/system/`, and in that copy set
    `ExecStart=/usr/local/libexec/concord-agent` and `CONCORD_AGENT_CLI` to
    the wrapper's absolute path in your checkout.
-5. Run `systemctl daemon-reload && systemctl enable --now concord-agent`.
+6. Run `systemctl daemon-reload && systemctl enable --now concord-agent`.
 
 Check it from the host:
 

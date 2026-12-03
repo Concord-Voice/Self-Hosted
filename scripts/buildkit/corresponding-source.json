@@ -1,0 +1,1442 @@
+{
+  "alpine_index": "sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
+  "alpine_packages": {
+    "alpine-baselayout": {
+      "license": "GPL-2.0-only",
+      "origin": "alpine-baselayout",
+      "version": "3.7.2-r1"
+    },
+    "alpine-baselayout-data": {
+      "license": "GPL-2.0-only",
+      "origin": "alpine-baselayout",
+      "version": "3.7.2-r1"
+    },
+    "alpine-keys": {
+      "license": "MIT",
+      "origin": "alpine-keys",
+      "version": "2.6-r0"
+    },
+    "alpine-release": {
+      "license": "MIT",
+      "origin": "alpine-base",
+      "version": "3.24.4-r0"
+    },
+    "apk-tools": {
+      "license": "GPL-2.0-only",
+      "origin": "apk-tools",
+      "version": "3.0.9-r0"
+    },
+    "brotli-libs": {
+      "license": "MIT",
+      "origin": "brotli",
+      "version": "1.2.1-r0"
+    },
+    "busybox": {
+      "license": "GPL-2.0-only",
+      "origin": "busybox",
+      "version": "1.37.0-r31"
+    },
+    "busybox-binsh": {
+      "license": "GPL-2.0-only",
+      "origin": "busybox",
+      "version": "1.37.0-r31"
+    },
+    "c-ares": {
+      "license": "MIT",
+      "origin": "c-ares",
+      "version": "1.34.9-r0"
+    },
+    "ca-certificates-bundle": {
+      "license": "MPL-2.0 AND MIT",
+      "origin": "ca-certificates",
+      "version": "20261020-r0"
+    },
+    "fuse-common": {
+      "license": "GPL-2.0-only AND LGPL-2.1-only",
+      "origin": "fuse3",
+      "version": "3.18.3-r0"
+    },
+    "fuse-overlayfs": {
+      "license": "GPL-2.0-or-later",
+      "origin": "fuse-overlayfs",
+      "version": "1.18-r0"
+    },
+    "fuse3": {
+      "license": "GPL-2.0-only AND LGPL-2.1-only",
+      "origin": "fuse3",
+      "version": "3.18.3-r0"
+    },
+    "fuse3-libs": {
+      "license": "GPL-2.0-only AND LGPL-2.1-only",
+      "origin": "fuse3",
+      "version": "3.18.3-r0"
+    },
+    "git": {
+      "license": "GPL-2.0-only",
+      "origin": "git",
+      "version": "2.54.1-r0"
+    },
+    "git-init-template": {
+      "license": "GPL-2.0-only",
+      "origin": "git",
+      "version": "2.54.1-r0"
+    },
+    "iptables": {
+      "license": "GPL-2.0-or-later",
+      "origin": "iptables",
+      "version": "1.8.13-r0"
+    },
+    "libapk": {
+      "license": "GPL-2.0-only",
+      "origin": "apk-tools",
+      "version": "3.0.9-r0"
+    },
+    "libblkid": {
+      "license": "LGPL-2.1-or-later",
+      "origin": "util-linux",
+      "version": "2.42.3-r1"
+    },
+    "libbsd": {
+      "license": "BSD-3-Clause",
+      "origin": "libbsd",
+      "version": "0.12.2-r0"
+    },
+    "libcrypto3": {
+      "license": "Apache-2.0",
+      "origin": "openssl",
+      "version": "3.5.9-r1"
+    },
+    "libcurl": {
+      "license": "curl",
+      "origin": "curl",
+      "version": "8.23.0-r0"
+    },
+    "libeconf": {
+      "license": "MIT",
+      "origin": "libeconf",
+      "version": "0.8.3-r0"
+    },
+    "libedit": {
+      "license": "BSD-3-Clause",
+      "origin": "libedit",
+      "version": "20260508.3.1-r1"
+    },
+    "libexpat": {
+      "license": "MIT",
+      "origin": "expat",
+      "version": "2.11.0-r0"
+    },
+    "libfdisk": {
+      "license": "LGPL-2.1-or-later",
+      "origin": "util-linux",
+      "version": "2.42.3-r1"
+    },
+    "libidn2": {
+      "license": "GPL-2.0-or-later OR LGPL-3.0-or-later",
+      "origin": "libidn2",
+      "version": "2.3.8-r0"
+    },
+    "libmd": {
+      "license": "BSD-3-Clause AND BSD-2-Clause AND ISC AND Beerware AND Public Domain",
+      "origin": "libmd",
+      "version": "1.2.0-r0"
+    },
+    "libmnl": {
+      "license": "LGPL-2.1-or-later",
+      "origin": "libmnl",
+      "version": "1.0.5-r2"
+    },
+    "libmount": {
+      "license": "LGPL-2.1-or-later",
+      "origin": "util-linux",
+      "version": "2.42.3-r1"
+    },
+    "libncursesw": {
+      "license": "X11",
+      "origin": "ncurses",
+      "version": "6.6_p20260516-r0"
+    },
+    "libnftnl": {
+      "license": "GPL-2.0-or-later",
+      "origin": "libnftnl",
+      "version": "1.3.1-r0"
+    },
+    "libpsl": {
+      "license": "MIT",
+      "origin": "libpsl",
+      "version": "0.21.5-r3"
+    },
+    "libsmartcols": {
+      "license": "LGPL-2.1-or-later",
+      "origin": "util-linux",
+      "version": "2.42.3-r1"
+    },
+    "libssl3": {
+      "license": "Apache-2.0",
+      "origin": "openssl",
+      "version": "3.5.9-r1"
+    },
+    "libunistring": {
+      "license": "GPL-2.0-or-later OR LGPL-3.0-or-later",
+      "origin": "libunistring",
+      "version": "1.4.2-r0"
+    },
+    "libuuid": {
+      "license": "BSD-3-Clause",
+      "origin": "util-linux",
+      "version": "2.42.3-r1"
+    },
+    "libxtables": {
+      "license": "GPL-2.0-or-later",
+      "origin": "iptables",
+      "version": "1.8.13-r0"
+    },
+    "linux-pam": {
+      "license": "BSD-3-Clause",
+      "origin": "linux-pam",
+      "version": "1.7.1-r2"
+    },
+    "musl": {
+      "license": "MIT",
+      "origin": "musl",
+      "version": "1.2.6-r3"
+    },
+    "musl-utils": {
+      "license": "MIT AND BSD-2-Clause AND GPL-2.0-or-later",
+      "origin": "musl",
+      "version": "1.2.6-r3"
+    },
+    "ncurses-terminfo-base": {
+      "license": "X11",
+      "origin": "ncurses",
+      "version": "6.6_p20260516-r0"
+    },
+    "nghttp2-libs": {
+      "license": "MIT",
+      "origin": "nghttp2",
+      "version": "1.70.0-r0"
+    },
+    "openssh": {
+      "license": "SSH-OpenSSH",
+      "origin": "openssh",
+      "version": "10.3_p1-r2"
+    },
+    "openssh-client-common": {
+      "license": "SSH-OpenSSH",
+      "origin": "openssh",
+      "version": "10.3_p1-r2"
+    },
+    "openssh-client-default": {
+      "license": "SSH-OpenSSH",
+      "origin": "openssh",
+      "version": "10.3_p1-r2"
+    },
+    "openssh-keygen": {
+      "license": "SSH-OpenSSH",
+      "origin": "openssh",
+      "version": "10.3_p1-r2"
+    },
+    "openssh-server": {
+      "license": "SSH-OpenSSH",
+      "origin": "openssh",
+      "version": "10.3_p1-r2"
+    },
+    "openssh-server-common": {
+      "license": "SSH-OpenSSH",
+      "origin": "openssh",
+      "version": "10.3_p1-r2"
+    },
+    "openssh-sftp-server": {
+      "license": "SSH-OpenSSH",
+      "origin": "openssh",
+      "version": "10.3_p1-r2"
+    },
+    "openssl": {
+      "license": "Apache-2.0",
+      "origin": "openssl",
+      "version": "3.5.9-r1"
+    },
+    "pcre2": {
+      "license": "BSD-3-Clause",
+      "origin": "pcre2",
+      "version": "10.49-r0"
+    },
+    "pigz": {
+      "license": "Zlib",
+      "origin": "pigz",
+      "version": "2.8-r1"
+    },
+    "scanelf": {
+      "license": "GPL-2.0-only",
+      "origin": "pax-utils",
+      "version": "1.3.9-r1"
+    },
+    "setarch": {
+      "license": "GPL-3.0-or-later AND GPL-2.0-or-later AND GPL-2.0-only AND GPL-1.0-only AND LGPL-2.1-or-later AND BSD-1-Clause AND BSD-3-Clause AND BSD-4-Clause-UC AND MIT AND Public-Domain",
+      "origin": "util-linux",
+      "version": "2.42.3-r1"
+    },
+    "shadow-libs": {
+      "license": "BSD-3-Clause",
+      "origin": "shadow",
+      "version": "4.20.4-r0"
+    },
+    "shadow-subids": {
+      "license": "BSD-3-Clause",
+      "origin": "shadow",
+      "version": "4.20.4-r0"
+    },
+    "skalibs-libs": {
+      "license": "ISC",
+      "origin": "skalibs",
+      "version": "2.15.0.0-r0"
+    },
+    "ssl_client": {
+      "license": "GPL-2.0-only",
+      "origin": "busybox",
+      "version": "1.37.0-r31"
+    },
+    "util-linux-misc": {
+      "license": "GPL-3.0-or-later AND GPL-2.0-or-later AND GPL-2.0-only AND GPL-1.0-only AND LGPL-2.1-or-later AND BSD-1-Clause AND BSD-3-Clause AND BSD-4-Clause-UC AND MIT AND Public-Domain",
+      "origin": "util-linux",
+      "version": "2.42.3-r1"
+    },
+    "utmps-libs": {
+      "license": "ISC",
+      "origin": "utmps",
+      "version": "0.1.3.3-r0"
+    },
+    "xz": {
+      "license": "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later",
+      "origin": "xz",
+      "version": "5.8.4-r0"
+    },
+    "xz-libs": {
+      "license": "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later",
+      "origin": "xz",
+      "version": "5.8.4-r0"
+    },
+    "zlib": {
+      "license": "Zlib",
+      "origin": "zlib",
+      "version": "1.3.2-r1"
+    },
+    "zstd-libs": {
+      "license": "BSD-3-Clause OR GPL-2.0-or-later",
+      "origin": "zstd",
+      "version": "1.6.0-r1"
+    }
+  },
+  "alpine_platforms": {
+    "amd64": {
+      "layer_digest": "sha256:881fc932939efef04ca120ad44bbd2c0917851eb247aa4995428afb1e80ede17",
+      "manifest_digest": "sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b"
+    },
+    "arm64": {
+      "layer_digest": "sha256:b90627b8f4292fd3cb63f0f27f0b11c37f04ba88ef3b78d4948ea0ace18c85e9",
+      "manifest_digest": "sha256:1829893486be257df5049ab3b7fc95afbd0fc09d89803cbc580bda1ba5386b29"
+    }
+  },
+  "aports": {
+    "alpine-base": {
+      "archive": "alpine/aports/alpine-base-3.24.4-r0-105b835acd99.tar.gz",
+      "commit": "git:105b835acd9971b9770fb61f5a1ddcc133c180dc",
+      "distfiles": [],
+      "repository": "main",
+      "version": "3.24.4-r0"
+    },
+    "alpine-baselayout": {
+      "archive": "alpine/aports/alpine-baselayout-3.7.2-r1-60a7585bbab2.tar.gz",
+      "commit": "git:60a7585bbab2fa0f762504eb617dbca90216e31f",
+      "distfiles": [
+        "alpine/distfiles/protocols-6.4",
+        "alpine/distfiles/services-6.4"
+      ],
+      "repository": "main",
+      "version": "3.7.2-r1"
+    },
+    "alpine-keys": {
+      "archive": "alpine/aports/alpine-keys-2.6-r0-b9f23becced4.tar.gz",
+      "commit": "git:b9f23becced4d7b3ccc0fa0f28530243ccd314a0",
+      "distfiles": [],
+      "repository": "main",
+      "version": "2.6-r0"
+    },
+    "apk-tools": {
+      "archive": "alpine/aports/apk-tools-3.0.9-r0-13685e8f2cf1.tar.gz",
+      "commit": "git:13685e8f2cf1c103cbba2fb9efcfcf19f4918df0",
+      "distfiles": [
+        "alpine/distfiles/apk-tools-v3.0.9.tar.gz"
+      ],
+      "repository": "main",
+      "version": "3.0.9-r0"
+    },
+    "brotli": {
+      "archive": "alpine/aports/brotli-1.2.1-r0-831335212799.tar.gz",
+      "commit": "git:8313352127992a9d82e2c2024494f6c38a4dffb4",
+      "distfiles": [
+        "alpine/distfiles/brotli-1.2.1.tar.gz"
+      ],
+      "repository": "main",
+      "version": "1.2.1-r0"
+    },
+    "busybox": {
+      "archive": "alpine/aports/busybox-1.37.0-r31-c3ef5d10e6ef.tar.gz",
+      "commit": "git:c3ef5d10e6ef6528852c51f0564963e2f8c1be19",
+      "distfiles": [
+        "alpine/distfiles/busybox-1.37.0.tar.bz2"
+      ],
+      "repository": "main",
+      "version": "1.37.0-r31"
+    },
+    "c-ares": {
+      "archive": "alpine/aports/c-ares-1.34.9-r0-50f178d7a4c3.tar.gz",
+      "commit": "git:50f178d7a4c30ea44b54b7d4731ab58558c38b14",
+      "distfiles": [
+        "alpine/distfiles/c-ares-1.34.9.tar.gz"
+      ],
+      "repository": "main",
+      "version": "1.34.9-r0"
+    },
+    "ca-certificates": {
+      "archive": "alpine/aports/ca-certificates-20261020-r0-e78f5987166c.tar.gz",
+      "commit": "git:e78f5987166c6ffbe23f6472e2e8f040298fe2da",
+      "distfiles": [
+        "alpine/distfiles/ca-certificates-20261020.tar.bz2"
+      ],
+      "repository": "main",
+      "version": "20261020-r0"
+    },
+    "curl": {
+      "archive": "alpine/aports/curl-8.23.0-r0-c65a7b3f6d6b.tar.gz",
+      "commit": "git:c65a7b3f6d6bc4b3c0a8a6fff759d8fd05a167ce",
+      "distfiles": [
+        "alpine/distfiles/curl-8.23.0.tar.xz"
+      ],
+      "repository": "main",
+      "version": "8.23.0-r0"
+    },
+    "expat": {
+      "archive": "alpine/aports/expat-2.11.0-r0-e3335f476c69.tar.gz",
+      "commit": "git:e3335f476c69ffe92817447e265ce2f18323e4ae",
+      "distfiles": [
+        "alpine/distfiles/expat-2.11.0.tar.xz"
+      ],
+      "repository": "main",
+      "version": "2.11.0-r0"
+    },
+    "fuse-overlayfs": {
+      "archive": "alpine/aports/fuse-overlayfs-1.18-r0-db13700f6269.tar.gz",
+      "commit": "git:db13700f626913e765ad2b4f02a033e25b4c54c0",
+      "distfiles": [
+        "alpine/distfiles/fuse-overlayfs-1.18.tar.gz"
+      ],
+      "repository": "community",
+      "version": "1.18-r0"
+    },
+    "fuse3": {
+      "archive": "alpine/aports/fuse3-3.18.3-r0-0adb5f52202c.tar.gz",
+      "commit": "git:0adb5f52202c5e2d5029f50a27a972479b3d98b5",
+      "distfiles": [
+        "alpine/distfiles/fuse-3.18.3.tar.gz"
+      ],
+      "repository": "main",
+      "version": "3.18.3-r0"
+    },
+    "gcc": {
+      "archive": "alpine/aports/gcc-15.2.0-r5-423a8ad043d0.tar.gz",
+      "commit": "git:423a8ad043d07f2c7546c8ec3e2b0384cda360ae",
+      "distfiles": [
+        "alpine/distfiles/gcc-15.2.0.tar.xz"
+      ],
+      "repository": "main",
+      "version": "15.2.0-r5"
+    },
+    "git": {
+      "archive": "alpine/aports/git-2.54.1-r0-e1bb2d7fd69b.tar.gz",
+      "commit": "git:e1bb2d7fd69b2bbed321077da3085b8195abef69",
+      "distfiles": [
+        "alpine/distfiles/git-2.54.1.tar.xz"
+      ],
+      "repository": "main",
+      "version": "2.54.1-r0"
+    },
+    "iptables": {
+      "archive": "alpine/aports/iptables-1.8.13-r0-8848fb97f5ec.tar.gz",
+      "commit": "git:8848fb97f5ec1aa887b836cf412d88eaabe312b6",
+      "distfiles": [
+        "alpine/distfiles/iptables-1.8.13.tar.xz"
+      ],
+      "repository": "main",
+      "version": "1.8.13-r0"
+    },
+    "libbsd": {
+      "archive": "alpine/aports/libbsd-0.12.2-r0-02365e78d654.tar.gz",
+      "commit": "git:02365e78d654a7beb23fd35d7d69f4a649009ede",
+      "distfiles": [
+        "alpine/distfiles/libbsd-0.12.2.tar.xz"
+      ],
+      "repository": "main",
+      "version": "0.12.2-r0"
+    },
+    "libeconf": {
+      "archive": "alpine/aports/libeconf-0.8.3-r0-62db33049768.tar.gz",
+      "commit": "git:62db33049768522f381410614d59c7d732f72c3a",
+      "distfiles": [
+        "alpine/distfiles/libeconf-0.8.3.tar.gz"
+      ],
+      "repository": "main",
+      "version": "0.8.3-r0"
+    },
+    "libedit": {
+      "archive": "alpine/aports/libedit-20260508.3.1-r1-7c805161e588.tar.gz",
+      "commit": "git:7c805161e588c028cdee3f19f500849fb2c75d42",
+      "distfiles": [
+        "alpine/distfiles/libedit-20260508-3.1.tar.gz"
+      ],
+      "repository": "main",
+      "version": "20260508.3.1-r1"
+    },
+    "libidn2": {
+      "archive": "alpine/aports/libidn2-2.3.8-r0-8240e09aa2fd.tar.gz",
+      "commit": "git:8240e09aa2fdd8f9979b2016be082273965aff0c",
+      "distfiles": [
+        "alpine/distfiles/libidn2-2.3.8.tar.gz"
+      ],
+      "repository": "main",
+      "version": "2.3.8-r0"
+    },
+    "libmd": {
+      "archive": "alpine/aports/libmd-1.2.0-r0-87b78bc68906.tar.gz",
+      "commit": "git:87b78bc6890645c317d3167bdbb0187502d0cda9",
+      "distfiles": [
+        "alpine/distfiles/libmd-1.2.0.tar.xz"
+      ],
+      "repository": "main",
+      "version": "1.2.0-r0"
+    },
+    "libmnl": {
+      "archive": "alpine/aports/libmnl-1.0.5-r2-fc95c5999828.tar.gz",
+      "commit": "git:fc95c59998285564fbcb0bfb2443898c62e10171",
+      "distfiles": [
+        "alpine/distfiles/libmnl-1.0.5.tar.bz2"
+      ],
+      "repository": "main",
+      "version": "1.0.5-r2"
+    },
+    "libnftnl": {
+      "archive": "alpine/aports/libnftnl-1.3.1-r0-80fae26950fd.tar.gz",
+      "commit": "git:80fae26950fd406b1645cfa15aa6eba0b850ecef",
+      "distfiles": [
+        "alpine/distfiles/libnftnl-1.3.1.tar.xz"
+      ],
+      "repository": "main",
+      "version": "1.3.1-r0"
+    },
+    "libpsl": {
+      "archive": "alpine/aports/libpsl-0.21.5-r3-6bd45b53fb31.tar.gz",
+      "commit": "git:6bd45b53fb316dc01bda59f5feaf1e127eb64f22",
+      "distfiles": [
+        "alpine/distfiles/libpsl-0.21.5.tar.gz"
+      ],
+      "repository": "main",
+      "version": "0.21.5-r3"
+    },
+    "libseccomp": {
+      "archive": "alpine/aports/libseccomp-2.6.1-r0-3e05bdc04e1c.tar.gz",
+      "commit": "git:3e05bdc04e1cd023978e0671150ac6190076169b",
+      "distfiles": [
+        "alpine/distfiles/libseccomp-2.6.1.tar.gz"
+      ],
+      "repository": "main",
+      "version": "2.6.1-r0"
+    },
+    "libunistring": {
+      "archive": "alpine/aports/libunistring-1.4.2-r0-30d9f1934038.tar.gz",
+      "commit": "git:30d9f19340385b2cd16eaf1cc6a9a8b30c4afe1c",
+      "distfiles": [
+        "alpine/distfiles/libunistring-1.4.2.tar.xz"
+      ],
+      "repository": "main",
+      "version": "1.4.2-r0"
+    },
+    "linux-headers": {
+      "archive": "alpine/aports/linux-headers-7.0.0-r1-4568bf119fd5.tar.gz",
+      "commit": "git:4568bf119fd5a67f5d895a2a68a1dcf8b7bfa606",
+      "distfiles": [
+        "alpine/distfiles/linux-7.0.tar.xz"
+      ],
+      "repository": "main",
+      "version": "7.0.0-r1"
+    },
+    "linux-pam": {
+      "archive": "alpine/aports/linux-pam-1.7.1-r2-b30bac94ff81.tar.gz",
+      "commit": "git:b30bac94ff81d73cc5038f795cf60d82c2497a93",
+      "distfiles": [
+        "alpine/distfiles/Linux-PAM-1.7.1.tar.xz"
+      ],
+      "repository": "main",
+      "version": "1.7.1-r2"
+    },
+    "musl": {
+      "archive": "alpine/aports/musl-1.2.6-r3-8f79d39391b4.tar.gz",
+      "commit": "git:8f79d39391b46d6dbf1800fb68b8212a21d5ee2e",
+      "distfiles": [
+        "alpine/distfiles/musl-1.2.6.tar.gz"
+      ],
+      "repository": "main",
+      "version": "1.2.6-r3"
+    },
+    "ncurses": {
+      "archive": "alpine/aports/ncurses-6.6_p20260516-r0-2cee8a7328d0.tar.gz",
+      "commit": "git:2cee8a7328d061418336ad327b512d96bcd7bc5e",
+      "distfiles": [
+        "alpine/distfiles/ncurses-6.6-20260516.tgz"
+      ],
+      "repository": "main",
+      "version": "6.6_p20260516-r0"
+    },
+    "nghttp2": {
+      "archive": "alpine/aports/nghttp2-1.70.0-r0-d5a34efc88bb.tar.gz",
+      "commit": "git:d5a34efc88bbe8d18737fda28125071c4aef8517",
+      "distfiles": [
+        "alpine/distfiles/nghttp2-1.70.0.tar.xz"
+      ],
+      "repository": "main",
+      "version": "1.70.0-r0"
+    },
+    "openssh": {
+      "archive": "alpine/aports/openssh-10.3_p1-r2-384e25e6bd1f.tar.gz",
+      "commit": "git:384e25e6bd1f2e7b30095900e48b570d46953510",
+      "distfiles": [
+        "alpine/distfiles/openssh-10.3p1.tar.gz"
+      ],
+      "repository": "main",
+      "version": "10.3_p1-r2"
+    },
+    "openssl": {
+      "archive": "alpine/aports/openssl-3.5.9-r1-0f4c7e8d0f5f.tar.gz",
+      "commit": "git:0f4c7e8d0f5f7cebbdc2156eca4391080b732bf2",
+      "distfiles": [
+        "alpine/distfiles/openssl-3.5.9.tar.gz"
+      ],
+      "repository": "main",
+      "version": "3.5.9-r1"
+    },
+    "pax-utils": {
+      "archive": "alpine/aports/pax-utils-1.3.9-r1-c61801eeacb3.tar.gz",
+      "commit": "git:c61801eeacb3ffcd9c2025b09e402153bb93fb39",
+      "distfiles": [
+        "alpine/distfiles/pax-utils-1.3.9.tar.xz"
+      ],
+      "repository": "main",
+      "version": "1.3.9-r1"
+    },
+    "pcre2": {
+      "archive": "alpine/aports/pcre2-10.49-r0-3d497cbb3217.tar.gz",
+      "commit": "git:3d497cbb3217749c4fb85f90f3b6f7908b0c1f95",
+      "distfiles": [
+        "alpine/distfiles/pcre2-10.49.tar.bz2"
+      ],
+      "repository": "main",
+      "version": "10.49-r0"
+    },
+    "pigz": {
+      "archive": "alpine/aports/pigz-2.8-r1-ced62c72c19f.tar.gz",
+      "commit": "git:ced62c72c19f23837bc3f6dd02cb4f4aa3b13ee1",
+      "distfiles": [
+        "alpine/distfiles/pigz-2.8.tar.gz"
+      ],
+      "repository": "main",
+      "version": "2.8-r1"
+    },
+    "shadow": {
+      "archive": "alpine/aports/shadow-4.20.4-r0-887e53f0d331.tar.gz",
+      "commit": "git:887e53f0d33132dc30bac4d1e50c48f427855911",
+      "distfiles": [
+        "alpine/distfiles/shadow-4.20.4.tar.xz"
+      ],
+      "repository": "community",
+      "version": "4.20.4-r0"
+    },
+    "skalibs": {
+      "archive": "alpine/aports/skalibs-2.15.0.0-r0-f148233038fa.tar.gz",
+      "commit": "git:f148233038fa9b35932a7996df29f110b32c2160",
+      "distfiles": [
+        "alpine/distfiles/skalibs-2.15.0.0.tar.gz"
+      ],
+      "repository": "main",
+      "version": "2.15.0.0-r0"
+    },
+    "util-linux": {
+      "archive": "alpine/aports/util-linux-2.42.3-r1-d98c55af5905.tar.gz",
+      "commit": "git:d98c55af59055e6ca60fbe36e171546918709965",
+      "distfiles": [
+        "alpine/distfiles/util-linux-2.42.3.tar.xz"
+      ],
+      "repository": "main",
+      "version": "2.42.3-r1"
+    },
+    "utmps": {
+      "archive": "alpine/aports/utmps-0.1.3.3-r0-900a4ecef77a.tar.gz",
+      "commit": "git:900a4ecef77ae677eab8243b99f2c40cbf8ea35b",
+      "distfiles": [
+        "alpine/distfiles/utmps-0.1.3.3.tar.gz"
+      ],
+      "repository": "main",
+      "version": "0.1.3.3-r0"
+    },
+    "xz": {
+      "archive": "alpine/aports/xz-5.8.4-r0-0c088d609f9f.tar.gz",
+      "commit": "git:0c088d609f9fe69eedd6b4c7f4b99cdad847c20a",
+      "distfiles": [
+        "alpine/distfiles/xz-5.8.4.tar.gz"
+      ],
+      "repository": "main",
+      "version": "5.8.4-r0"
+    },
+    "zlib": {
+      "archive": "alpine/aports/zlib-1.3.2-r1-0afa2da0e8c8.tar.gz",
+      "commit": "git:0afa2da0e8c8051c6f8f64a7a388e5a259904245",
+      "distfiles": [
+        "alpine/distfiles/zlib-1.3.2.tar.gz"
+      ],
+      "repository": "main",
+      "version": "1.3.2-r1"
+    },
+    "zstd": {
+      "archive": "alpine/aports/zstd-1.6.0-r1-8875de0237da.tar.gz",
+      "commit": "git:8875de0237da8c118a74218f07ab60adf722e419",
+      "distfiles": [
+        "alpine/distfiles/zstd-1.6.0.tar.gz"
+      ],
+      "repository": "main",
+      "version": "1.6.0-r1"
+    }
+  },
+  "artifacts": {
+    "alpine/aports/alpine-base-3.24.4-r0-105b835acd99.tar.gz": {
+      "sha256": "sha256:8ce64378a95b2add24835dbd8a3a1cef65a505c6e61827c0be65a0e2e5c3877b",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=105b835acd9971b9770fb61f5a1ddcc133c180dc&path=main%2Falpine-base"
+    },
+    "alpine/aports/alpine-baselayout-3.7.2-r1-60a7585bbab2.tar.gz": {
+      "sha256": "sha256:921f062496522ead94bc1a007ba0caf1aa6b6ae9fa62bd605f667acf5868850c",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=60a7585bbab2fa0f762504eb617dbca90216e31f&path=main%2Falpine-baselayout"
+    },
+    "alpine/aports/alpine-keys-2.6-r0-b9f23becced4.tar.gz": {
+      "sha256": "sha256:e26cb8d1a189f06aebdfec13969dec73c730deb22057c9b3b9e6c8cdf862b7f0",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=b9f23becced4d7b3ccc0fa0f28530243ccd314a0&path=main%2Falpine-keys"
+    },
+    "alpine/aports/apk-tools-3.0.9-r0-13685e8f2cf1.tar.gz": {
+      "sha256": "sha256:40c6191813d6ad4e8cafa958850d4a740bf91d022f57146e1e9e6b27f2f7f539",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=13685e8f2cf1c103cbba2fb9efcfcf19f4918df0&path=main%2Fapk-tools"
+    },
+    "alpine/aports/brotli-1.2.1-r0-831335212799.tar.gz": {
+      "sha256": "sha256:88a60d600080d33cd3d3c669d39012660b9ff904084bc06bd83fdf8c0d77f36c",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=8313352127992a9d82e2c2024494f6c38a4dffb4&path=main%2Fbrotli"
+    },
+    "alpine/aports/busybox-1.37.0-r31-c3ef5d10e6ef.tar.gz": {
+      "sha256": "sha256:0598ff6f34d8067a4e6663548961df3f2088f83f9a45810030b9d210ae53ef97",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=c3ef5d10e6ef6528852c51f0564963e2f8c1be19&path=main%2Fbusybox"
+    },
+    "alpine/aports/c-ares-1.34.9-r0-50f178d7a4c3.tar.gz": {
+      "sha256": "sha256:a68b012cbb6f6425b78201e666c76fc1e932deabc5aacd40b24646b657405443",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=50f178d7a4c30ea44b54b7d4731ab58558c38b14&path=main%2Fc-ares"
+    },
+    "alpine/aports/ca-certificates-20261020-r0-e78f5987166c.tar.gz": {
+      "sha256": "sha256:7b2b25722e1bb64fe6de0dd7acec926bcf3269bca5a26e14005daa1569cf1407",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=e78f5987166c6ffbe23f6472e2e8f040298fe2da&path=main%2Fca-certificates"
+    },
+    "alpine/aports/curl-8.23.0-r0-c65a7b3f6d6b.tar.gz": {
+      "sha256": "sha256:e275bfb0fc22242ceb9cc435d579ea2c775bd6bc7cff9ca2f76c02aa133242d6",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=c65a7b3f6d6bc4b3c0a8a6fff759d8fd05a167ce&path=main%2Fcurl"
+    },
+    "alpine/aports/expat-2.11.0-r0-e3335f476c69.tar.gz": {
+      "sha256": "sha256:abc6d2651ab09c6e0cbfad278d840963e4cd6ce78ee0af003bcb473752bdc3d7",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=e3335f476c69ffe92817447e265ce2f18323e4ae&path=main%2Fexpat"
+    },
+    "alpine/aports/fuse-overlayfs-1.18-r0-db13700f6269.tar.gz": {
+      "sha256": "sha256:acf42421890b252624518d0d4ae5c71c919aabf8d99629755c5536bb687fb6d5",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=db13700f626913e765ad2b4f02a033e25b4c54c0&path=community%2Ffuse-overlayfs"
+    },
+    "alpine/aports/fuse3-3.18.3-r0-0adb5f52202c.tar.gz": {
+      "sha256": "sha256:26ff6a0a42cc9af5ccf58e684b68441acadc030d8729ca2f9ed1bd9b4e535211",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=0adb5f52202c5e2d5029f50a27a972479b3d98b5&path=main%2Ffuse3"
+    },
+    "alpine/aports/gcc-15.2.0-r5-423a8ad043d0.tar.gz": {
+      "sha256": "sha256:e28e3d4de4e38ff6cdfacc7c0910093a4bd47281c4302b85c8f4e368a3d5ef75",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=423a8ad043d07f2c7546c8ec3e2b0384cda360ae&path=main%2Fgcc"
+    },
+    "alpine/aports/git-2.54.1-r0-e1bb2d7fd69b.tar.gz": {
+      "sha256": "sha256:e17fcd7e7ac9f7d45d0a59ef6fd0d473f18fd6fc64722101dffb4142f0359ec5",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=e1bb2d7fd69b2bbed321077da3085b8195abef69&path=main%2Fgit"
+    },
+    "alpine/aports/iptables-1.8.13-r0-8848fb97f5ec.tar.gz": {
+      "sha256": "sha256:8d30fa5cf66ca4d5109197a38ec557b3bc759b1d36ed5c11140418ce85bd709c",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=8848fb97f5ec1aa887b836cf412d88eaabe312b6&path=main%2Fiptables"
+    },
+    "alpine/aports/libbsd-0.12.2-r0-02365e78d654.tar.gz": {
+      "sha256": "sha256:53701612c9c7040b43073fd8c82e7132ffa49da0969580631f55050d0179427a",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=02365e78d654a7beb23fd35d7d69f4a649009ede&path=main%2Flibbsd"
+    },
+    "alpine/aports/libeconf-0.8.3-r0-62db33049768.tar.gz": {
+      "sha256": "sha256:9f9343063ee7db9b6263a4052b707b8b4e37b6fe20833bf323b7e9194925f74f",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=62db33049768522f381410614d59c7d732f72c3a&path=main%2Flibeconf"
+    },
+    "alpine/aports/libedit-20260508.3.1-r1-7c805161e588.tar.gz": {
+      "sha256": "sha256:b762dc983a076c153617e2d0f52dcd9bca0bde5fcb0f9d72ac960601acf8e1b2",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=7c805161e588c028cdee3f19f500849fb2c75d42&path=main%2Flibedit"
+    },
+    "alpine/aports/libidn2-2.3.8-r0-8240e09aa2fd.tar.gz": {
+      "sha256": "sha256:f66cd5e781db67541cda0f3744713484a01ab86633ec101209c4efc989e7d3d2",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=8240e09aa2fdd8f9979b2016be082273965aff0c&path=main%2Flibidn2"
+    },
+    "alpine/aports/libmd-1.2.0-r0-87b78bc68906.tar.gz": {
+      "sha256": "sha256:d5a4752eac7f68fe1926268a5e1af1422ec190907f00886148452d49e0f3cfde",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=87b78bc6890645c317d3167bdbb0187502d0cda9&path=main%2Flibmd"
+    },
+    "alpine/aports/libmnl-1.0.5-r2-fc95c5999828.tar.gz": {
+      "sha256": "sha256:a42e84ed174fb7c7dd22cb79eb05fdc4ab73429ccd1af1439fd87933c0d6f60c",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=fc95c59998285564fbcb0bfb2443898c62e10171&path=main%2Flibmnl"
+    },
+    "alpine/aports/libnftnl-1.3.1-r0-80fae26950fd.tar.gz": {
+      "sha256": "sha256:0d1f051bbb839cb94f02b2f6a48528b9991473923067e9345106661db0dc571a",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=80fae26950fd406b1645cfa15aa6eba0b850ecef&path=main%2Flibnftnl"
+    },
+    "alpine/aports/libpsl-0.21.5-r3-6bd45b53fb31.tar.gz": {
+      "sha256": "sha256:e6b793559c7682b5ff28b2220004e6d172e1bfe924ac88e39284831d6fe97265",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=6bd45b53fb316dc01bda59f5feaf1e127eb64f22&path=main%2Flibpsl"
+    },
+    "alpine/aports/libseccomp-2.6.1-r0-3e05bdc04e1c.tar.gz": {
+      "sha256": "sha256:a184cfc3a553f9ff63825e3cb2b698bc62f894418291fba7880c294bb0a22aa2",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=3e05bdc04e1cd023978e0671150ac6190076169b&path=main%2Flibseccomp"
+    },
+    "alpine/aports/libunistring-1.4.2-r0-30d9f1934038.tar.gz": {
+      "sha256": "sha256:5ca318612177f34f7f6fe635c3a65cefafd0339bfb85682a00a232a2e736faf8",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=30d9f19340385b2cd16eaf1cc6a9a8b30c4afe1c&path=main%2Flibunistring"
+    },
+    "alpine/aports/linux-headers-7.0.0-r1-4568bf119fd5.tar.gz": {
+      "sha256": "sha256:0dff2e9995e7598e37a04fabe1405818ec4fe4d3f1b11f13bbe24921c52f4c9e",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=4568bf119fd5a67f5d895a2a68a1dcf8b7bfa606&path=main%2Flinux-headers"
+    },
+    "alpine/aports/linux-pam-1.7.1-r2-b30bac94ff81.tar.gz": {
+      "sha256": "sha256:2317254acf951d94dad90ea67d378a8bac618a48a0cd8262750084094e605b3f",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=b30bac94ff81d73cc5038f795cf60d82c2497a93&path=main%2Flinux-pam"
+    },
+    "alpine/aports/musl-1.2.6-r3-8f79d39391b4.tar.gz": {
+      "sha256": "sha256:fc468d8aaebb8af55bad0ddc4b95b1d4ce10ce2dba003c13eaf1ab4a30a13077",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=8f79d39391b46d6dbf1800fb68b8212a21d5ee2e&path=main%2Fmusl"
+    },
+    "alpine/aports/ncurses-6.6_p20260516-r0-2cee8a7328d0.tar.gz": {
+      "sha256": "sha256:d48cd1136d1ad932a2e2366418808c269bc3a4a9919ed5ae470b7cf6c50f2343",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=2cee8a7328d061418336ad327b512d96bcd7bc5e&path=main%2Fncurses"
+    },
+    "alpine/aports/nghttp2-1.70.0-r0-d5a34efc88bb.tar.gz": {
+      "sha256": "sha256:df476bbf6a71fa6489213b7ca04b8abefc8d0a17f472aa8deeb5c8fa80bf4973",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=d5a34efc88bbe8d18737fda28125071c4aef8517&path=main%2Fnghttp2"
+    },
+    "alpine/aports/openssh-10.3_p1-r2-384e25e6bd1f.tar.gz": {
+      "sha256": "sha256:ccda5a6a030f4fdd663aefb9d90d902c22421e7cf07a43537884ea0bddba91f2",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=384e25e6bd1f2e7b30095900e48b570d46953510&path=main%2Fopenssh"
+    },
+    "alpine/aports/openssl-3.5.9-r1-0f4c7e8d0f5f.tar.gz": {
+      "sha256": "sha256:78538cda026728843de348de24346eaf71de607368b582d6815f5fb2ed516f1f",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=0f4c7e8d0f5f7cebbdc2156eca4391080b732bf2&path=main%2Fopenssl"
+    },
+    "alpine/aports/pax-utils-1.3.9-r1-c61801eeacb3.tar.gz": {
+      "sha256": "sha256:b2a748e27924d73beffb93de74210e577196381d34aaee6ec3c5216bc0789ff2",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=c61801eeacb3ffcd9c2025b09e402153bb93fb39&path=main%2Fpax-utils"
+    },
+    "alpine/aports/pcre2-10.49-r0-3d497cbb3217.tar.gz": {
+      "sha256": "sha256:de8af72b28f215a5bdfc00431a2e96702b1b51708b6b501475c57f22db0fa9b8",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=3d497cbb3217749c4fb85f90f3b6f7908b0c1f95&path=main%2Fpcre2"
+    },
+    "alpine/aports/pigz-2.8-r1-ced62c72c19f.tar.gz": {
+      "sha256": "sha256:4d8204ffe45027040bd10bcf9093a357ab56ea742834ba0199ba383c5fe6ddc3",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=ced62c72c19f23837bc3f6dd02cb4f4aa3b13ee1&path=main%2Fpigz"
+    },
+    "alpine/aports/shadow-4.20.4-r0-887e53f0d331.tar.gz": {
+      "sha256": "sha256:921e173de9efac75a1379626446dd9807324ee0c06c650357609c465e55b69c6",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=887e53f0d33132dc30bac4d1e50c48f427855911&path=community%2Fshadow"
+    },
+    "alpine/aports/skalibs-2.15.0.0-r0-f148233038fa.tar.gz": {
+      "sha256": "sha256:690d195eec86a13b33ce3566d586346a88283964f100df3a55eeb077571d563b",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=f148233038fa9b35932a7996df29f110b32c2160&path=main%2Fskalibs"
+    },
+    "alpine/aports/util-linux-2.42.3-r1-d98c55af5905.tar.gz": {
+      "sha256": "sha256:2850ea8d308091a5e29e857f842303c4ecdb3c26aea8c69c5bb40676296ecc99",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=d98c55af59055e6ca60fbe36e171546918709965&path=main%2Futil-linux"
+    },
+    "alpine/aports/utmps-0.1.3.3-r0-900a4ecef77a.tar.gz": {
+      "sha256": "sha256:8145c37dee43b5f92df286645137ac9ad171517e32d372e1d8fd15c72b6d9a5c",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=900a4ecef77ae677eab8243b99f2c40cbf8ea35b&path=main%2Futmps"
+    },
+    "alpine/aports/xz-5.8.4-r0-0c088d609f9f.tar.gz": {
+      "sha256": "sha256:c1bc2a315fa3d1be28e222fde947244444ad8e2f09c89dcb2c9dd2b366b0bb4a",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=0c088d609f9fe69eedd6b4c7f4b99cdad847c20a&path=main%2Fxz"
+    },
+    "alpine/aports/zlib-1.3.2-r1-0afa2da0e8c8.tar.gz": {
+      "sha256": "sha256:eceb91cbe924db51401f9c5ccf6f3ae11d95bbc85d7a6ef7cf31987ac513d6e2",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=0afa2da0e8c8051c6f8f64a7a388e5a259904245&path=main%2Fzlib"
+    },
+    "alpine/aports/zstd-1.6.0-r1-8875de0237da.tar.gz": {
+      "sha256": "sha256:7fdedea103eb99d2cd7b44b3d5f42850ed69adf09f669478ed02ee59dc87c17f",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=8875de0237da8c118a74218f07ab60adf722e419&path=main%2Fzstd"
+    },
+    "alpine/distfiles/Linux-PAM-1.7.1.tar.xz": {
+      "sha256": "sha256:21dbcec6e01dd578f14789eac9024a18941e6f2702a05cf91b28c232eeb26ab0",
+      "sha512": "sha512:0724c3636c10e2c7d98c9325bb9c20eb3e59b7cbc2f8fa7636b77af497524afe595b895386d7e6723fdb89247b94f6db6f179d552015ac78469beaa33e0413f0",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/Linux-PAM-1.7.1.tar.xz"
+    },
+    "alpine/distfiles/apk-tools-v3.0.9.tar.gz": {
+      "sha256": "sha256:0063029a3eb228fd494b6804613ac53c30372a1a79ac83e23cefa78368767726",
+      "sha512": "sha512:933f9a3645e225a8e433951e57fce979d68a933b5cc066591f5da35c561c07ea476c0ada184fa81ab8eea1431f9b475735ad68c598072e26c0a74debf65a680f",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/apk-tools-v3.0.9.tar.gz"
+    },
+    "alpine/distfiles/brotli-1.2.1.tar.gz": {
+      "sha256": "sha256:98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f",
+      "sha512": "sha512:460591287d428c8b5a8a2766b5b424d14501fcda12c7118b8f3cc4bfae44b90ac75ca156557f07b6e22542612724d904533e5f70019be07dbbb604c46f03ab69",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/brotli-1.2.1.tar.gz"
+    },
+    "alpine/distfiles/busybox-1.37.0.tar.bz2": {
+      "sha256": "sha256:3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4",
+      "sha512": "sha512:ad8fd06f082699774f990a53d7a73b189ed404fe0a2166aff13eae4d9d8ee5c9239493befe949c98801fe7897520dbff3ed0224faa7205854ce4fa975e18467e",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/busybox-1.37.0.tar.bz2"
+    },
+    "alpine/distfiles/c-ares-1.34.9.tar.gz": {
+      "sha256": "sha256:9364b70a12eb59a06830fb488d9357f90100dff0d98b23ea3593a183d43e6f2f",
+      "sha512": "sha512:f4be5818d14cec48e96cc66d3f7dea3de60e3ae3d990972cf2e055140ad995a3bbf38f2a6ffd5c671f04b5f105f28ef022af721477a2d126be0803355c7c297a",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/c-ares-1.34.9.tar.gz"
+    },
+    "alpine/distfiles/ca-certificates-20261020.tar.bz2": {
+      "sha256": "sha256:1048bc7f50fa42a6621bc2f8816173f89a0c0098f26dff072bc8fe40af714400",
+      "sha512": "sha512:d28eb01751b1a914ffb5d8cb99e662f0a35a95148c21dcf98de1ab3108b54db9714a99472d07715023867f4f76a21f2a79a2bc1c7e9876ce5167fdd865ad2dd7",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/ca-certificates-20261020.tar.bz2"
+    },
+    "alpine/distfiles/curl-8.23.0.tar.xz": {
+      "sha256": "sha256:8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5",
+      "sha512": "sha512:69cf0feafdc79fbad007cf2fc977b777ce6ccb05d01afd17b5a42f8bedbfcc342fc3a48193faa7f3eafe6800cd7d07948916e8733db1b9de60287ed06219b840",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/curl-8.23.0.tar.xz"
+    },
+    "alpine/distfiles/expat-2.11.0.tar.xz": {
+      "sha256": "sha256:61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa",
+      "sha512": "sha512:9a820eba2d2fc966d891e60e38c832a1477e16aa2f35c2f0e9cec36b10a70cccbf6b94dd2750b74925b74210543c57acb22b344ce522b7d03bfdadeeacbcca03",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/expat-2.11.0.tar.xz"
+    },
+    "alpine/distfiles/fuse-3.18.3.tar.gz": {
+      "sha256": "sha256:bcd19582c5e30f7fe45dd86a5540e998590aa01903afc7ebcbeea6c8ac5421ee",
+      "sha512": "sha512:dba76ea2e12ab02c7cc58363e085929177ed17f525b41e194b06149ec16ed7d76f7686f695226e399289751af6e36572b60c1d8c512fd78f4070f005b162bb64",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/fuse-3.18.3.tar.gz"
+    },
+    "alpine/distfiles/fuse-overlayfs-1.18.tar.gz": {
+      "sha256": "sha256:fdd1896c8de35a15eb14444d7880be81d635fcbbc4ad162d8bc3ccf5627aa8c7",
+      "sha512": "sha512:350451669a7195d854ad01f734079301c6b833e9666442d1a8217d0ff33fc29365265dd7112f23b482823065fc48602b27ca300926afa27777d925672ff21c5d",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/fuse-overlayfs-1.18.tar.gz"
+    },
+    "alpine/distfiles/gcc-15.2.0.tar.xz": {
+      "sha256": "sha256:438fd996826b0c82485a29da03a72d71d6e3541a83ec702df4271f6fe025d24e",
+      "sha512": "sha512:89047a2e07bd9da265b507b516ed3635adb17491c7f4f67cf090f0bd5b3fc7f2ee6e4cc4008beef7ca884b6b71dffe2bb652b21f01a702e17b468cca2d10b2de",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/gcc-15.2.0.tar.xz"
+    },
+    "alpine/distfiles/git-2.54.1.tar.xz": {
+      "sha256": "sha256:ca988eb9af7d8770339df7cdc38106fec8244664ff886840767cb9be3ef0e16c",
+      "sha512": "sha512:c82de7c836ffa9b1084fb1cfbb992a81b4ff5199443e5d5a91c49d718e1b7ab768dde21697a532d4f05aa18bee58150fc463130ce1cf86d4fde726519e4ca4fd",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/git-2.54.1.tar.xz"
+    },
+    "alpine/distfiles/iptables-1.8.13.tar.xz": {
+      "sha256": "sha256:1afcd33da9e8f913ace6a2126788162e207e26f5d5e29c6573c0e581ffc58b99",
+      "sha512": "sha512:3aefd76ca60d00f46ba4d6f39cbcfdc60517d03b6714da25dcd67542f6f4eea8d82c4855bdd9124efe18b769f41951772b8340a6eda75b85f8dd52b2289b145b",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/iptables-1.8.13.tar.xz"
+    },
+    "alpine/distfiles/libbsd-0.12.2.tar.xz": {
+      "sha256": "sha256:b88cc9163d0c652aaf39a99991d974ddba1c3a9711db8f1b5838af2a14731014",
+      "sha512": "sha512:ce43e4f0486d5f00d4a8119ee863eaaa2f968cae4aa3d622976bb31ad601dfc565afacef7ebade5eba33fff1c329b5296c6387c008d1e1805d878431038f8b21",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libbsd-0.12.2.tar.xz"
+    },
+    "alpine/distfiles/libeconf-0.8.3.tar.gz": {
+      "sha256": "sha256:c8855f08d64c06b57a5028a14eec6ddde5e35124f9718031d592b44d8e091f83",
+      "sha512": "sha512:3ca9bfd85f0a6d7e1ff963257d0e427cf6aec2df2f8a8178b7ade7b2122f5321686d75b7eabe9c8ebe5b6414a32d2e22c06a760ac296285a950c2ed24b792deb",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libeconf-0.8.3.tar.gz"
+    },
+    "alpine/distfiles/libedit-20260508-3.1.tar.gz": {
+      "sha256": "sha256:91f42d6571dd8d92faedd1341134ce5abca0c5d0b4b352814186d33f2b11272e",
+      "sha512": "sha512:862d24687eb0dfd30735c34ce56bf8f64302e1c65835cac67656a97535317e1d29eec2c1ef271d7b971bdab872afc6d13d0b055982fd3d958c73e96afc87d10a",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libedit-20260508-3.1.tar.gz"
+    },
+    "alpine/distfiles/libidn2-2.3.8.tar.gz": {
+      "sha256": "sha256:f557911bf6171621e1f72ff35f5b1825bb35b52ed45325dcdee931e5d3c0787a",
+      "sha512": "sha512:4d8427c0f115268132f7544e80a808c883ab1406338f6c529b1a586b016d57aedb0857f66166eb8d9f37d70efc9dccf907b673b43b17bcf258c8797db1e829ce",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libidn2-2.3.8.tar.gz"
+    },
+    "alpine/distfiles/libmd-1.2.0.tar.xz": {
+      "sha256": "sha256:ac15ffb8430502fbaccdec66c5a82ee0eab0b0f36220df56710feadfeb13d0a0",
+      "sha512": "sha512:03684ab0c7724bb5cd22026ed39430abc47707e44f6756c372ad317e94b977b1b9d83c0ade614b39be1ca2208a0873e940968659476fe62a32c7195530d022a5",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libmd-1.2.0.tar.xz"
+    },
+    "alpine/distfiles/libmnl-1.0.5.tar.bz2": {
+      "sha256": "sha256:274b9b919ef3152bfb3da3a13c950dd60d6e2bcd54230ffeca298d03b40d0525",
+      "sha512": "sha512:16fa48e74c9da7724a85c655dfb0abd8369392627934639d65de951543e1447ac3e048d231248f1ce8861443c2ef62654a85a81feeedbbffaf2e5744f6cf4c9f",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libmnl-1.0.5.tar.bz2"
+    },
+    "alpine/distfiles/libnftnl-1.3.1.tar.xz": {
+      "sha256": "sha256:607da28dba66fbdeccf8ef1395dded9077e8d19f2995f9a4d45a9c2f0bcffba8",
+      "sha512": "sha512:a4e689b003cc2ae2ecf203335265f337d6de7a50af5410d649a567535c109d08ee9dbae9e8572b1af8c67f09ea27877ca059e04ed3b1c12183ef7b4185bdd10f",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libnftnl-1.3.1.tar.xz"
+    },
+    "alpine/distfiles/libpsl-0.21.5.tar.gz": {
+      "sha256": "sha256:1dcc9ceae8b128f3c0b3f654decd0e1e891afc6ff81098f227ef260449dae208",
+      "sha512": "sha512:c14d575cecc0f1693894dd79565b6b9220084ddfa43b908a1cefe16d147cdd5ec47796eb0c2135e2f829a951abaf39d8a371ab5c1352f57b36e610e25adf91f5",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libpsl-0.21.5.tar.gz"
+    },
+    "alpine/distfiles/libseccomp-2.6.1.tar.gz": {
+      "sha256": "sha256:501f66c667225d53791b97e1d7cf85ab764c297d04881f60f38f451c4b0ee1be",
+      "sha512": "sha512:468404874ee013177f048611a4fefef87f4ee01b83d991f8bf9026c8fdb8506badd613e0355ad8222c5a7f51162b6829de6d72fc53222a56e0e123d5e85f73c4",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libseccomp-2.6.1.tar.gz"
+    },
+    "alpine/distfiles/libunistring-1.4.2.tar.xz": {
+      "sha256": "sha256:5b46e74377ed7409c5b75e7a96f95377b095623b689d8522620927964a41499c",
+      "sha512": "sha512:0215f7f40f426227eca5174140654a3fa43ac1520eeb212c2ba08043470f905687b2703afdda12e9635359a6187643900136b6bb11b422bd7567d17ca71b555f",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libunistring-1.4.2.tar.xz"
+    },
+    "alpine/distfiles/linux-7.0.tar.xz": {
+      "sha256": "sha256:bb7f6d80b387c757b7d14bb93028fcb90f793c5c0d367736ee815a100b3891f0",
+      "sha512": "sha512:8c85b708342f8f09ca25b2234b22e93b62b144a9ef919fbb21827f52fa47498e778c79db1559524dd7fb360f95b2ce174171443c1859656c281be41d2b6c5a0b",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/linux-7.0.tar.xz"
+    },
+    "alpine/distfiles/musl-1.2.6.tar.gz": {
+      "sha256": "sha256:d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a",
+      "sha512": "sha512:1adad96eddb3a2eb0cacb3e363b0046568925fcdd75cf8b0503f2139df1f693d64730779ca0ce8131b7624ab2d37f4247bb1d3393c523de6e30d2b1d7732555c",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/musl-1.2.6.tar.gz"
+    },
+    "alpine/distfiles/ncurses-6.6-20260516.tgz": {
+      "sha256": "sha256:933438009f594f54656c53c7bc347a7e0ff21881700fc3db811086f7a3fd3b60",
+      "sha512": "sha512:20ffc27f3266b078b410f712422db00d77f5fd497e398b7be252fd207ab70ebd72a2bdf8fd6c94e2a9e41bd2b64d1c6502240c0b8423c99add073bd1226f5859",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/ncurses-6.6-20260516.tgz"
+    },
+    "alpine/distfiles/nghttp2-1.70.0.tar.xz": {
+      "sha256": "sha256:e05cb1388eaca3830aded4ccf20044b6e1ac1a61411dcca11b0437c4285c8bc2",
+      "sha512": "sha512:8d8a95dcd05dfe8a032b78d99b7d32a9f0ad2c952c4548de4c6b4af0d2f3c584b0a2854b31516eca20b0c9c30f20d0d040edfe9961a3084e96353012f711b9d1",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/nghttp2-1.70.0.tar.xz"
+    },
+    "alpine/distfiles/openssh-10.3p1.tar.gz": {
+      "sha256": "sha256:56682a36bb92dcf4b4f016fd8ec8e74059b79a8de25c15d670d731e7d18e45f4",
+      "sha512": "sha512:cb2bd67086491c25e305879b924c3dfa8236502a60c7f250b2fd17d2d9a79ebfc2e40b2f43e42dcf598cc510996e00cc03df9b8e38f34bc2dc71a3d4ff3788fa",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/openssh-10.3p1.tar.gz"
+    },
+    "alpine/distfiles/openssl-3.5.9.tar.gz": {
+      "sha256": "sha256:603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a",
+      "sha512": "sha512:c4c8136fd2c98d13bb85a57bfb0def25c906f47f1fe97675cd114594944eab957b5b81a3e0f48826e1a0f093afff5e83766b539d49768f6db68310fd678d7de6",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/openssl-3.5.9.tar.gz"
+    },
+    "alpine/distfiles/pax-utils-1.3.9.tar.xz": {
+      "sha256": "sha256:7409f246b3c59b3e2d459d2232a6f7374469637ae6cf616c115b8d5830cab840",
+      "sha512": "sha512:96caf7f2087bedc7949db828d966835f7d691e29ef8177dee00605c10d433d4c5b5770a3d7f2e25e3c0218f5b9a6c6967669a3dea18cf138d6f0111d2bb5288b",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/pax-utils-1.3.9.tar.xz"
+    },
+    "alpine/distfiles/pcre2-10.49.tar.bz2": {
+      "sha256": "sha256:53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384",
+      "sha512": "sha512:eb8351788a479cb24bcc263243d6a00d28cc7285f26901d7f6001826aba7f7171a5bb3e7c944725432df6f303c10a794fd3a398429483bf4c1104df3de159687",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/pcre2-10.49.tar.bz2"
+    },
+    "alpine/distfiles/pigz-2.8.tar.gz": {
+      "sha256": "sha256:eb872b4f0e1f0ebe59c9f7bd8c506c4204893ba6a8492de31df416f0d5170fd0",
+      "sha512": "sha512:ae3d9d593e1645d65f9ab77aa828600c9af4bb30d0a073da7ae3dd805e65b87efaf6a0efb980f2d0168e475ae506eba194547d6479956dabb9d88293a9078a7f",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/pigz-2.8.tar.gz"
+    },
+    "alpine/distfiles/protocols-6.4": {
+      "sha256": "sha256:4959498abbadaa1e50894a266f8d0d94500101cfe5b5f09dcad82e9d5bdfab46",
+      "sha512": "sha512:3a00083bcdf5a9e884c9d07877d52311e3d99e79cbee656e236ba06e08ba0dddb7ba76494fdc9dd1a826c48e197a790a69e6bb458e9df64832d6b5e904e9fd15",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/protocols-6.4"
+    },
+    "alpine/distfiles/services-6.4": {
+      "sha256": "sha256:f6183055fd949f9c53d49ee620f85d0150123ea691d25ed1bba0c641b4ee2f48",
+      "sha512": "sha512:47b0f3ee73af2d259bd206a026204be0ea25531a895a0b035a904b38fe5407bc3dd2beab7f8fcb3d760587e6159702ebdb9cbc4f508942befdf7f10c10c87888",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/services-6.4"
+    },
+    "alpine/distfiles/shadow-4.20.4.tar.xz": {
+      "sha256": "sha256:639d03cd7821b4086deba50485a1b8041acbb0d1d3c33c20ebd4708e0eeb9bc7",
+      "sha512": "sha512:1796f860b229b6e2dbfeecc4bb26dcbe2558be71bddb207fe54be3665aea68dff9620bdc1eb9b749072d6f55a2535f33c0efd4fcb3e8ba3bffbecea9a17bbaec",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/shadow-4.20.4.tar.xz"
+    },
+    "alpine/distfiles/skalibs-2.15.0.0.tar.gz": {
+      "sha256": "sha256:7fde96e8afb4191593a15328883e9c7726c96891cf071222146821e8c87f8007",
+      "sha512": "sha512:3fefca199a17a236a7d160bccd35b0a1ff55fa50433da613d19d919665468dbe3da09402423d61794b44cb083835bab74bee437e96d6b9ae386d41d9a8ebb8d9",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/skalibs-2.15.0.0.tar.gz"
+    },
+    "alpine/distfiles/util-linux-2.42.3.tar.xz": {
+      "sha256": "sha256:66ac7c0e725278eb2b039e3104f2c91119341d941b41bac7a285c695f940bd57",
+      "sha512": "sha512:2a307943d4fbb34ac02131e10ff7260f181dd706b21e68a891d25d6eb30476a612bcc19b674bb2256283c9c716146e0d79909f37324efc9aa9d45a44e0d58988",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/util-linux-2.42.3.tar.xz"
+    },
+    "alpine/distfiles/utmps-0.1.3.3.tar.gz": {
+      "sha256": "sha256:e2212bd02fe17730424f7f5e30a4dde71d0862a52b23d8b729eed74420a349a2",
+      "sha512": "sha512:950ccd0588ff066fbf9f862835ec03468da45a2e99a12b45ea6b5d222b19e1ead47d540ba7193f6b8a5bf69749e1351c4bbf09e22f19c3fb35fcb5bf9b8bec54",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/utmps-0.1.3.3.tar.gz"
+    },
+    "alpine/distfiles/xz-5.8.4.tar.gz": {
+      "sha256": "sha256:b6b34c52e672e810d339db14e0c10b5b6f5f67a30d8d05cdac5d8cb4d82f78d5",
+      "sha512": "sha512:6a0e9c3b05f9c20255c5e35c06fdcd44b9e201f4ed566d1dec052b6cfda6cdfb42f73ffd258eaad2d8b7737c66b78ae353aebd44502e24a3d89d8765d698dcae",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/xz-5.8.4.tar.gz"
+    },
+    "alpine/distfiles/zlib-1.3.2.tar.gz": {
+      "sha256": "sha256:bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16",
+      "sha512": "sha512:70963771ea5d763614278a69b474f09b7d237ef8f53b675a10fe31d9923aeef601504b35d7ebd1b1e7f347e9ebb048e6b3b47fffdf137e7bdc7e8d5eb4ec4692",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/zlib-1.3.2.tar.gz"
+    },
+    "alpine/distfiles/zstd-1.6.0.tar.gz": {
+      "sha256": "sha256:289bb207935e5b4f241239f9832e665fa6b9636c3f87f479e125371e13842b8e",
+      "sha512": "sha512:da2c039eae103c6c4d1be89601af5a097b46d1598d4b749fe10903b78c5eb797c820869eaa2ef4f4694e70d5f01a44621cd2a0a12050ef69b3e0e4b7e3fcc309",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/zstd-1.6.0.tar.gz"
+    },
+    "upstream/buildkit-412cc86ad3c4252b82e929f9b1b1ad167376ded8.tar.gz": {
+      "sha256": "sha256:dce31a3f405045af3406a626b6888dd347103222764c2bf11bbf4286aafed9b8",
+      "url": "https://codeload.github.com/moby/buildkit/tar.gz/412cc86ad3c4252b82e929f9b1b1ad167376ded8"
+    },
+    "upstream/cni-adc3e6b5b581638afbd194cf2e9319ecbb0151a1.tar.gz": {
+      "sha256": "sha256:3b723ab805f716f03820dfeee4289181d9ade76a34d628f9bb36120e44fe767e",
+      "url": "https://codeload.github.com/containernetworking/plugins/tar.gz/adc3e6b5b581638afbd194cf2e9319ecbb0151a1"
+    },
+    "upstream/go1.27.4.src.tar.gz": {
+      "sha256": "sha256:73cfb8571aec0c01177687db87163d46aa20e9779672772891aa17654d9a6099",
+      "url": "https://go.dev/dl/go1.27.4.src.tar.gz"
+    },
+    "upstream/rootlesskit-f0cc012b20fd6039fc0b73e83051a521a4690a2e.tar.gz": {
+      "sha256": "sha256:cfa77c1c97b066de00b4f08715b4ff17777d982f38f7855df594f78a21e47679",
+      "url": "https://codeload.github.com/rootless-containers/rootlesskit/tar.gz/f0cc012b20fd6039fc0b73e83051a521a4690a2e"
+    },
+    "upstream/rootlesskit-modules/github.com_!masterminds_semver_v3-v3.5.0.zip": {
+      "sha256": "sha256:2cda916821eedb0e1d7ac45d80b6cb78320b035f0f77272ff18d082b7cd90713",
+      "url": "https://proxy.golang.org/github.com/!masterminds/semver/v3/@v/v3.5.0.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_!microsoft_go-winio-v0.6.2.zip": {
+      "sha256": "sha256:cd007bdb877a578efde2780bf5dd2f57dd557b5b08c3614597b820d0369ebb0f",
+      "url": "https://proxy.golang.org/github.com/!microsoft/go-winio/@v/v0.6.2.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_apparentlymart_go-cidr-v1.1.1.zip": {
+      "sha256": "sha256:6bc2578905c487bdc42c3e8bea78c9247c8a0c11234b6aba332c005690ff278e",
+      "url": "https://proxy.golang.org/github.com/apparentlymart/go-cidr/@v/v1.1.1.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_containernetworking_plugins-v1.9.1.zip": {
+      "sha256": "sha256:41ea04896a9994772229bf3e4a3495756ed370edebfa162bd8d6d94c67698ff6",
+      "url": "https://proxy.golang.org/github.com/containernetworking/plugins/@v/v1.9.1.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_containers_gvisor-tap-vsock-v0.8.9.zip": {
+      "sha256": "sha256:bc9eb15c530e0ddfcc3ff7faf995e7b590735eebfea733fa9d51f26930487451",
+      "url": "https://proxy.golang.org/github.com/containers/gvisor-tap-vsock/@v/v0.8.9.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_cpuguy83_go-md2man_v2-v2.0.7.zip": {
+      "sha256": "sha256:9ad5f2cbc644c0bb648a9b182d6b70f92e7ac4dfab5cf0ef746bbeef944fda59",
+      "url": "https://proxy.golang.org/github.com/cpuguy83/go-md2man/v2/@v/v2.0.7.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_gofrs_flock-v0.13.1.zip": {
+      "sha256": "sha256:2d8bab9666100e0b92ff6dfa9054be287feb295fababc4eb2daeef94cb7c033c",
+      "url": "https://proxy.golang.org/github.com/gofrs/flock/@v/v0.13.1.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_google_btree-v1.1.3.zip": {
+      "sha256": "sha256:11b736bc8252b52fecdf346d3707ccf3a2b6d458ba21b4f843616fc12eeb30b2",
+      "url": "https://proxy.golang.org/github.com/google/btree/@v/v1.1.3.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_google_go-cmp-v0.7.0.zip": {
+      "sha256": "sha256:64a9ce046f2c320e3783fba0d1f4a15f8a18f0b009b67bf27f7630919db3f539",
+      "url": "https://proxy.golang.org/github.com/google/go-cmp/@v/v0.7.0.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_google_gopacket-v1.1.19.zip": {
+      "sha256": "sha256:fc8cbe2239683199e677cb39f9303ae8d4a365f3c8cd8a2dcfa1f14c41bcff88",
+      "url": "https://proxy.golang.org/github.com/google/gopacket/@v/v1.1.19.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_google_uuid-v1.6.0.zip": {
+      "sha256": "sha256:d0f02f377217f42702e259684e06441edbf5140dddcc34ba9bea56038b38a6ed",
+      "url": "https://proxy.golang.org/github.com/google/uuid/@v/v1.6.0.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_gorilla_mux-v1.8.1.zip": {
+      "sha256": "sha256:728243623caa67f64e4a0b6c59dde3f762918d9e729266167ba46d8df56c193a",
+      "url": "https://proxy.golang.org/github.com/gorilla/mux/@v/v1.8.1.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_inetaf_tcpproxy-v0.0.0-20260515195445-c159a6051109.zip": {
+      "sha256": "sha256:ceee025f077f7594ac45ed4e617779547e351e7bf487d56056cc57674fe94e21",
+      "url": "https://proxy.golang.org/github.com/inetaf/tcpproxy/@v/v0.0.0-20260515195445-c159a6051109.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_insomniacslk_dhcp-v0.0.0-20260901064844-234b97448fae.zip": {
+      "sha256": "sha256:cc63d107eb34d02164738b6cc9276f2b13baeca0fa879533aec67615ef0cc9e5",
+      "url": "https://proxy.golang.org/github.com/insomniacslk/dhcp/@v/v0.0.0-20260901064844-234b97448fae.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_miekg_dns-v1.1.72.zip": {
+      "sha256": "sha256:092608d919335ff22154862c59abe8b4d651be3ef0b75d22001a07c03106a3b6",
+      "url": "https://proxy.golang.org/github.com/miekg/dns/@v/v1.1.72.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_moby_sys_mountinfo-v0.7.2.zip": {
+      "sha256": "sha256:94f79687bc3b72ca4cc60fafda851454fefc0ef04bdb4499e8c7c2b2e231b5d3",
+      "url": "https://proxy.golang.org/github.com/moby/sys/mountinfo/@v/v0.7.2.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_moby_vpnkit-v0.6.0.zip": {
+      "sha256": "sha256:d8ff487450510fba88f19cb07cd0ae15c74e86f74ab7ab32046b7c8621289fb3",
+      "url": "https://proxy.golang.org/github.com/moby/vpnkit/@v/v0.6.0.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_pierrec_lz4_v4-v4.1.22.zip": {
+      "sha256": "sha256:83fe9998c04d49294e6dfe1ef1c122c03e2e9fe5d14425f4d4da84d5948204e2",
+      "url": "https://proxy.golang.org/github.com/pierrec/lz4/v4/@v/v4.1.22.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_russross_blackfriday_v2-v2.1.0.zip": {
+      "sha256": "sha256:7852750d58a053ce38b01f2c203208817564f552ebf371b2b630081d7004c6ae",
+      "url": "https://proxy.golang.org/github.com/russross/blackfriday/v2/@v/v2.1.0.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_sirupsen_logrus-v1.10.2.zip": {
+      "sha256": "sha256:73a40737da86682dd536ec2c87dff0f589eeeed81873362b08ed009818747b52",
+      "url": "https://proxy.golang.org/github.com/sirupsen/logrus/@v/v1.10.2.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_songgao_water-v0.0.0-20200317203138-2b4b6d7c09d8.zip": {
+      "sha256": "sha256:9411b54a45f3b35ed3a1b1b7c31e6c447533f7f634c1c0702619c27b56073438",
+      "url": "https://proxy.golang.org/github.com/songgao/water/@v/v0.0.0-20200317203138-2b4b6d7c09d8.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_u-root_uio-v0.0.0-20240224005618-d2acac8f3701.zip": {
+      "sha256": "sha256:f6e8f912e968744999d508c3df54f0308aaf337052a8d0bd3edd72583adfd9cd",
+      "url": "https://proxy.golang.org/github.com/u-root/uio/@v/v0.0.0-20240224005618-d2acac8f3701.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_urfave_cli_v2-v2.27.7.zip": {
+      "sha256": "sha256:a9a4175ab5d550f093f716e8971a5c8539aa738675a210f6321cfb5905f0488a",
+      "url": "https://proxy.golang.org/github.com/urfave/cli/v2/@v/v2.27.7.zip"
+    },
+    "upstream/rootlesskit-modules/github.com_xrash_smetrics-v0.0.0-20250705151800-55b8f293f342.zip": {
+      "sha256": "sha256:24bc24bca437229054b0bfe112fb6a11968ae9a89ff28cdc23233d5435b38c4d",
+      "url": "https://proxy.golang.org/github.com/xrash/smetrics/@v/v0.0.0-20250705151800-55b8f293f342.zip"
+    },
+    "upstream/rootlesskit-modules/golang.org_x_crypto-v0.58.0.zip": {
+      "sha256": "sha256:b0a45594cda20ddb4264d84aeff9b588b8570bf6a2833c51a0b821734a298d95",
+      "url": "https://proxy.golang.org/golang.org/x/crypto/@v/v0.58.0.zip"
+    },
+    "upstream/rootlesskit-modules/golang.org_x_mod-v0.35.0.zip": {
+      "sha256": "sha256:6a64c84837167aa92a5dd55aa318351b8c45623b2fb80804cce704e72a9621c8",
+      "url": "https://proxy.golang.org/golang.org/x/mod/@v/v0.35.0.zip"
+    },
+    "upstream/rootlesskit-modules/golang.org_x_net-v0.62.0.zip": {
+      "sha256": "sha256:50e869800f4921e910eb6550369f937c7187d130a7f7f78a26ef9b589a7071a6",
+      "url": "https://proxy.golang.org/golang.org/x/net/@v/v0.62.0.zip"
+    },
+    "upstream/rootlesskit-modules/golang.org_x_sync-v0.23.0.zip": {
+      "sha256": "sha256:c19a11baba5c1a093cb4fd2f6d0d8d79673c97a82cb0fe2d693c9b6ad84f0f82",
+      "url": "https://proxy.golang.org/golang.org/x/sync/@v/v0.23.0.zip"
+    },
+    "upstream/rootlesskit-modules/golang.org_x_sys-v0.49.0.zip": {
+      "sha256": "sha256:e73a06591ca0d7016ce3ccb45c36a8ed7128468aecc1a357f94d815c760c6b31",
+      "url": "https://proxy.golang.org/golang.org/x/sys/@v/v0.49.0.zip"
+    },
+    "upstream/rootlesskit-modules/golang.org_x_time-v0.13.0.zip": {
+      "sha256": "sha256:dae0f5cec2ae1f1939fdc061d0c730b928230915599164a176a2a2347ec54066",
+      "url": "https://proxy.golang.org/golang.org/x/time/@v/v0.13.0.zip"
+    },
+    "upstream/rootlesskit-modules/golang.org_x_tools-v0.43.0.zip": {
+      "sha256": "sha256:7c1f13a8ddbf2de1136e1170943754938c156ec7f921a24588d2ba70ca2c142b",
+      "url": "https://proxy.golang.org/golang.org/x/tools/@v/v0.43.0.zip"
+    },
+    "upstream/rootlesskit-modules/gotest.tools_v3-v3.5.2.zip": {
+      "sha256": "sha256:d7c40ae135e4a34dee9ca4847ad18208f138847721e693647b897259287a1d4b",
+      "url": "https://proxy.golang.org/gotest.tools/v3/@v/v3.5.2.zip"
+    },
+    "upstream/rootlesskit-modules/gvisor.dev_gvisor-v0.0.0-20240916094835-a174eb65023f.zip": {
+      "sha256": "sha256:18c0b1101aef7e6f94d6125330fa9b9c5b878084705fe9184f8092c9efcfd4fd",
+      "url": "https://proxy.golang.org/gvisor.dev/gvisor/@v/v0.0.0-20240916094835-a174eb65023f.zip"
+    },
+    "upstream/runc-29dd3dc2b13b4123162e5fe132504bb4b15569f1.tar.gz": {
+      "sha256": "sha256:5386e1968f70cc1482b4b2a93dc1a88ea7fa5517fba49b9e0fafe614d5a4c97a",
+      "url": "https://codeload.github.com/opencontainers/runc/tar.gz/29dd3dc2b13b4123162e5fe132504bb4b15569f1"
+    }
+  },
+  "build_packages": {
+    "libgcc-static": {
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "origin": "gcc",
+      "version": "15.2.0-r5"
+    },
+    "libseccomp-static": {
+      "license": "LGPL-2.1-or-later",
+      "origin": "libseccomp",
+      "version": "2.6.1-r0"
+    },
+    "linux-headers": {
+      "license": "GPL-2.0-only",
+      "origin": "linux-headers",
+      "version": "7.0.0-r1"
+    },
+    "musl-dev": {
+      "license": "MIT",
+      "origin": "musl",
+      "version": "1.2.6-r3"
+    }
+  },
+  "release": "v0.35.1+concord.1",
+  "rootlesskit_modules": {
+    "modules": {
+      "github.com/Masterminds/semver/v3": {
+        "archive": "upstream/rootlesskit-modules/github.com_!masterminds_semver_v3-v3.5.0.zip",
+        "go_sum": "h1:kQceYJfbupGfZOKZQg0kou0DgAKhzDg2NZPAwZ/2OOE=",
+        "version": "v3.5.0"
+      },
+      "github.com/Microsoft/go-winio": {
+        "archive": "upstream/rootlesskit-modules/github.com_!microsoft_go-winio-v0.6.2.zip",
+        "go_sum": "h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=",
+        "version": "v0.6.2"
+      },
+      "github.com/apparentlymart/go-cidr": {
+        "archive": "upstream/rootlesskit-modules/github.com_apparentlymart_go-cidr-v1.1.1.zip",
+        "go_sum": "h1:oEEk8CE0HP0YpHxsegk/TaOtR2FLHdWv4p3eM4ceUwg=",
+        "version": "v1.1.1"
+      },
+      "github.com/containernetworking/plugins": {
+        "archive": "upstream/rootlesskit-modules/github.com_containernetworking_plugins-v1.9.1.zip",
+        "go_sum": "h1:8oU6WsIsU3bpnNZuvHp74a6cE1MJwbj2P7s4/yTUNlA=",
+        "version": "v1.9.1"
+      },
+      "github.com/containers/gvisor-tap-vsock": {
+        "archive": "upstream/rootlesskit-modules/github.com_containers_gvisor-tap-vsock-v0.8.9.zip",
+        "go_sum": "h1:6b7pqxFcKJ0EycBt1V4zPo3FQtgLLgs50AYkbFIb9eU=",
+        "version": "v0.8.9"
+      },
+      "github.com/cpuguy83/go-md2man/v2": {
+        "archive": "upstream/rootlesskit-modules/github.com_cpuguy83_go-md2man_v2-v2.0.7.zip",
+        "go_sum": "h1:zbFlGlXEAKlwXpmvle3d8Oe3YnkKIK4xSRTd3sHPnBo=",
+        "version": "v2.0.7"
+      },
+      "github.com/gofrs/flock": {
+        "archive": "upstream/rootlesskit-modules/github.com_gofrs_flock-v0.13.1.zip",
+        "go_sum": "h1:jjREztyBeSKBZYAC+mgc1laB+xsgy4kYMf3FbKF2UBo=",
+        "version": "v0.13.1"
+      },
+      "github.com/google/btree": {
+        "archive": "upstream/rootlesskit-modules/github.com_google_btree-v1.1.3.zip",
+        "go_sum": "h1:CVpQJjYgC4VbzxeGVHfvZrv1ctoYCAI8vbl07Fcxlyg=",
+        "version": "v1.1.3"
+      },
+      "github.com/google/go-cmp": {
+        "archive": "upstream/rootlesskit-modules/github.com_google_go-cmp-v0.7.0.zip",
+        "go_sum": "h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=",
+        "version": "v0.7.0"
+      },
+      "github.com/google/gopacket": {
+        "archive": "upstream/rootlesskit-modules/github.com_google_gopacket-v1.1.19.zip",
+        "go_sum": "h1:ves8RnFZPGiFnTS0uPQStjwru6uO6h+nlr9j6fL7kF8=",
+        "version": "v1.1.19"
+      },
+      "github.com/google/uuid": {
+        "archive": "upstream/rootlesskit-modules/github.com_google_uuid-v1.6.0.zip",
+        "go_sum": "h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=",
+        "version": "v1.6.0"
+      },
+      "github.com/gorilla/mux": {
+        "archive": "upstream/rootlesskit-modules/github.com_gorilla_mux-v1.8.1.zip",
+        "go_sum": "h1:TuBL49tXwgrFYWhqrNgrUNEY92u81SPhu7sTdzQEiWY=",
+        "version": "v1.8.1"
+      },
+      "github.com/inetaf/tcpproxy": {
+        "archive": "upstream/rootlesskit-modules/github.com_inetaf_tcpproxy-v0.0.0-20260515195445-c159a6051109.zip",
+        "go_sum": "h1:H3ztMPCBcyG60Ks0plTncU3Vs6jIrxhn3nEThpMEpo4=",
+        "version": "v0.0.0-20260515195445-c159a6051109"
+      },
+      "github.com/insomniacslk/dhcp": {
+        "archive": "upstream/rootlesskit-modules/github.com_insomniacslk_dhcp-v0.0.0-20260901064844-234b97448fae.zip",
+        "go_sum": "h1:nXGg65fXsylSUTNNWwvHuQsXev7mhIzQTnZREPTbWzs=",
+        "version": "v0.0.0-20260901064844-234b97448fae"
+      },
+      "github.com/miekg/dns": {
+        "archive": "upstream/rootlesskit-modules/github.com_miekg_dns-v1.1.72.zip",
+        "go_sum": "h1:vhmr+TF2A3tuoGNkLDFK9zi36F2LS+hKTRW0Uf8kbzI=",
+        "version": "v1.1.72"
+      },
+      "github.com/moby/sys/mountinfo": {
+        "archive": "upstream/rootlesskit-modules/github.com_moby_sys_mountinfo-v0.7.2.zip",
+        "go_sum": "h1:1shs6aH5s4o5H2zQLn796ADW1wMrIwHsyJ2v9KouLrg=",
+        "version": "v0.7.2"
+      },
+      "github.com/moby/vpnkit": {
+        "archive": "upstream/rootlesskit-modules/github.com_moby_vpnkit-v0.6.0.zip",
+        "go_sum": "h1:HEh3iQ57oigvPNbR89R14pw3difgPyFOMMD3JAoqPoY=",
+        "version": "v0.6.0"
+      },
+      "github.com/pierrec/lz4/v4": {
+        "archive": "upstream/rootlesskit-modules/github.com_pierrec_lz4_v4-v4.1.22.zip",
+        "go_sum": "h1:cKFw6uJDK+/gfw5BcDL0JL5aBsAFdsIT18eRtLj7VIU=",
+        "version": "v4.1.22"
+      },
+      "github.com/russross/blackfriday/v2": {
+        "archive": "upstream/rootlesskit-modules/github.com_russross_blackfriday_v2-v2.1.0.zip",
+        "go_sum": "h1:JIOH55/0cWyOuilr9/qlrm0BSXldqnqwMsf35Ld67mk=",
+        "version": "v2.1.0"
+      },
+      "github.com/sirupsen/logrus": {
+        "archive": "upstream/rootlesskit-modules/github.com_sirupsen_logrus-v1.10.2.zip",
+        "go_sum": "h1:G2SED73/qrAu6YwbdxOD6peLkCBI3z7L+ykJFTXJBBo=",
+        "version": "v1.10.2"
+      },
+      "github.com/songgao/water": {
+        "archive": "upstream/rootlesskit-modules/github.com_songgao_water-v0.0.0-20200317203138-2b4b6d7c09d8.zip",
+        "go_sum": "h1:TG/diQgUe0pntT/2D9tmUCz4VNwm9MfrtPr0SU2qSX8=",
+        "version": "v0.0.0-20200317203138-2b4b6d7c09d8"
+      },
+      "github.com/u-root/uio": {
+        "archive": "upstream/rootlesskit-modules/github.com_u-root_uio-v0.0.0-20240224005618-d2acac8f3701.zip",
+        "go_sum": "h1:pyC9PaHYZFgEKFdlp3G8RaCKgVpHZnecvArXvPXcFkM=",
+        "version": "v0.0.0-20240224005618-d2acac8f3701"
+      },
+      "github.com/urfave/cli/v2": {
+        "archive": "upstream/rootlesskit-modules/github.com_urfave_cli_v2-v2.27.7.zip",
+        "go_sum": "h1:bH59vdhbjLv3LAvIu6gd0usJHgoTTPhCFib8qqOwXYU=",
+        "version": "v2.27.7"
+      },
+      "github.com/xrash/smetrics": {
+        "archive": "upstream/rootlesskit-modules/github.com_xrash_smetrics-v0.0.0-20250705151800-55b8f293f342.zip",
+        "go_sum": "h1:FnBeRrxr7OU4VvAzt5X7s6266i6cSVkkFPS0TuXWbIg=",
+        "version": "v0.0.0-20250705151800-55b8f293f342"
+      },
+      "golang.org/x/crypto": {
+        "archive": "upstream/rootlesskit-modules/golang.org_x_crypto-v0.58.0.zip",
+        "go_sum": "h1:COkYLr4k7nDI4r6QtMML2AfzeIswWHAJthLS6K/M/54=",
+        "version": "v0.58.0"
+      },
+      "golang.org/x/mod": {
+        "archive": "upstream/rootlesskit-modules/golang.org_x_mod-v0.35.0.zip",
+        "go_sum": "h1:Ww1D637e6Pg+Zb2KrWfHQUnH2dQRLBQyAtpr/haaJeM=",
+        "version": "v0.35.0"
+      },
+      "golang.org/x/net": {
+        "archive": "upstream/rootlesskit-modules/golang.org_x_net-v0.62.0.zip",
+        "go_sum": "h1:18ELalfM5+XNRwzM2nYqXsZQ9ByS1uhj2O/U7+5jqRY=",
+        "version": "v0.62.0"
+      },
+      "golang.org/x/sync": {
+        "archive": "upstream/rootlesskit-modules/golang.org_x_sync-v0.23.0.zip",
+        "go_sum": "h1:KameEIfc1IkluZyXWLn39Wd4tURc6GbCiISGiZm2bQk=",
+        "version": "v0.23.0"
+      },
+      "golang.org/x/sys": {
+        "archive": "upstream/rootlesskit-modules/golang.org_x_sys-v0.49.0.zip",
+        "go_sum": "h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA=",
+        "version": "v0.49.0"
+      },
+      "golang.org/x/time": {
+        "archive": "upstream/rootlesskit-modules/golang.org_x_time-v0.13.0.zip",
+        "go_sum": "h1:eUlYslOIt32DgYD6utsuUeHs4d7AsEYLuIAdg7FlYgI=",
+        "version": "v0.13.0"
+      },
+      "golang.org/x/tools": {
+        "archive": "upstream/rootlesskit-modules/golang.org_x_tools-v0.43.0.zip",
+        "go_sum": "h1:12BdW9CeB3Z+J/I/wj34VMl8X+fEXBxVR90JeMX5E7s=",
+        "version": "v0.43.0"
+      },
+      "gotest.tools/v3": {
+        "archive": "upstream/rootlesskit-modules/gotest.tools_v3-v3.5.2.zip",
+        "go_sum": "h1:7koQfIKdy+I8UTetycgUqXWSDwpgv193Ka+qRsmBY8Q=",
+        "version": "v3.5.2"
+      },
+      "gvisor.dev/gvisor": {
+        "archive": "upstream/rootlesskit-modules/gvisor.dev_gvisor-v0.0.0-20240916094835-a174eb65023f.zip",
+        "go_sum": "h1:O2w2DymsOlM/nv2pLNWCMCYOldgBBMkD7H0/prN5W2k=",
+        "version": "v0.0.0-20240916094835-a174eb65023f"
+      }
+    },
+    "patch_sha256": "sha256:cfd9a1d646626e213420b29c99a8d926918f2abf5beacc019cf6d3cec4a43e0c"
+  },
+  "schema": 1,
+  "toolchain_images": {
+    "buildkit_toolchain": "docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34",
+    "helper_toolchain": "docker.io/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280"
+  }
+}

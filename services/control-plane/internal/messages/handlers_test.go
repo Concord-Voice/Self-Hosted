@@ -14,6 +14,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/messages"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -166,6 +167,33 @@ func TestSendMessageSuccess(t *testing.T) {
 	assert.Equal(t, user.ID, msg["user_id"])
 }
 
+func TestSendMessageReservationQuotaReturnsStorageCapacity(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "sendmsgquota")
+	serverID := ts.CreateTestServer(t, user.ID, "Quota Server")
+	channelID := ts.CreateTestChannel(t, serverID, "general")
+	var messagesBefore, reservationsBefore int
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM messages`).Scan(&messagesBefore))
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservationsBefore))
+
+	_, err := ts.DB.Exec(`UPDATE message_id_reservation_quota
+		SET max_issued = issued`)
+	require.NoError(t, err)
+	w := ts.DoRequest("POST", "/api/v1/messages", map[string]interface{}{
+		"channel_id": channelID, "content": testhelpers.ValidCiphertext(), "key_version": 1,
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusInsufficientStorage, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, reservationquota.Code, body["code"])
+	assert.Equal(t, reservationquota.Message, body["error"])
+	var messages, reservations int
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM messages`).Scan(&messages))
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservations))
+	assert.Equal(t, messagesBefore, messages)
+	assert.Equal(t, reservationsBefore, reservations)
+}
+
 func TestSendMessageTimedOutMemberForbidden(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "sendtimeoutown")
@@ -265,6 +293,26 @@ func TestGetMessagesSuccess(t *testing.T) {
 	testhelpers.ParseJSON(t, w, &body)
 	messages := body["messages"].([]interface{})
 	assert.GreaterOrEqual(t, len(messages), 1)
+	message := messages[0].(map[string]interface{})
+	assert.NotContains(t, message, "e2ee_format")
+	assert.NotContains(t, message, "request_fingerprint")
+}
+
+func TestGetMessagesExposesStoredFormatWithoutRequestFingerprint(t *testing.T) {
+	ts, user, _, channelID, messageID := setupWithMessage(t)
+	fingerprint := bytes.Repeat([]byte{0x7a}, 32)
+	_, err := ts.DB.Exec(`UPDATE messages SET e2ee_format = 'message-v1', request_fingerprint = $2 WHERE id = $1`, messageID, fingerprint)
+	require.NoError(t, err)
+
+	w := ts.DoRequest("GET", "/api/v1/channels/"+channelID+"/messages", nil, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code)
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	messages := testhelpers.JSONField[[]interface{}](t, body, "messages")
+	require.Len(t, messages, 1)
+	message := testhelpers.JSONElem[map[string]interface{}](t, messages, 0)
+	assert.Equal(t, "message-v1", message["e2ee_format"])
+	assert.NotContains(t, message, "request_fingerprint")
 }
 
 func TestGetMessagesEmpty(t *testing.T) {

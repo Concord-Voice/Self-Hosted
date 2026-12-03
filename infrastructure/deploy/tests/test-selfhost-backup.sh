@@ -28,6 +28,7 @@ fixture() {
 run_fn() {
   (
     PROJECT_ROOT="$ROOT"
+    dependency_containers=0
     # shellcheck source=../selfhost-backup.sh
     source "$DEPLOY/selfhost-backup.sh"
     selfhost_storage_resolve() {
@@ -38,9 +39,14 @@ run_fn() {
       printf 'compose %s\n' "$*" >>"$WORK/calls"
       case "$*" in
         'exec -T postgres pg_dump '*) printf 'PGDUMP-DATA' ;;
+        *' psql '*pg_database_size*) printf '%s\n' "${STUB_PG_BYTES:-1}" ;;
         'exec -T postgres pg_restore '*) cat >"$WORK/restored.dump" ;;
         'exec -T postgres psql '*) return "${STUB_REFRESH_REVOKE_RC:-0}" ;;
-        'up -d redis') return "${STUB_REDIS_START_RC:-0}" ;;
+        'up -d redis') dependency_containers=1; return "${STUB_REDIS_START_RC:-0}" ;;
+        'down')
+          [[ "${STUB_DOWN_RC:-0}" == 0 ]] || return "$STUB_DOWN_RC"
+          dependency_containers=0
+          ;;
         *'redis-cli'*' PING'*)
           [[ "${STUB_REDIS_PING_RC:-0}" == 0 ]] && printf 'PONG\n'
           return "${STUB_REDIS_PING_RC:-0}"
@@ -62,11 +68,19 @@ run_fn() {
     docker() {
       printf 'docker %s\n' "$*" >>"$WORK/calls"
       case "$*" in
+        *'--entrypoint du '*) printf '%s /data\n' "${STUB_MINIO_BYTES:-1}" ;;
         *':/data:ro '*) printf 'MINIO-DATA' ;;
         *) cat >"$WORK/restored.minio"; return "${STUB_DOCKER_RC:-0}" ;;
       esac
     }
-    main() { printf 'main %s\n' "$*" >>"$WORK/calls"; }
+    df() { printf 'Filesystem 1B-blocks Used Available Use%% Mounted on\nstub 1 0 %s 0%% /stub\n' "${STUB_AVAILABLE_BYTES:-1073741828}"; }
+    main() {
+      printf 'main %s\n' "$*" >>"$WORK/calls"
+      if [[ "$1" == up && "${STUB_AFTER_DOWN:-0}" == 1 && "$dependency_containers" == 1 ]]; then
+        echo 'selfhost-proxy: project containers exist without the services network' >&2
+        return 1
+      fi
+    }
     "$@"
   )
 }
@@ -79,6 +93,56 @@ run_fn verb_backup --bogus 2>/dev/null; rc=$?
 run_fn verb_restore "$WORK/x.tar.gz" 2>/dev/null; rc=$?
 [[ $rc -eq 1 && ! -s "$WORK/calls" ]] && pass "restore without --confirm refuses before any call" \
   || fail "restore without --confirm rc=$rc calls=$(cat "$WORK/calls")"
+
+# ── backup admission refuses before staging or copies ─────────────────
+fixture bundled
+admit_out="$WORK/admit"
+mkdir -m 700 "$admit_out"
+for i in $(seq 1 24); do touch "$admit_out/concord-backup-20261114T01$(printf '%04d' "$i")Z.tar.gz"; done
+STUB_AVAILABLE_BYTES=999999999999 run_fn verb_backup --out "$admit_out" >/dev/null 2>&1; rc=$?
+[[ $rc -ne 0 && ! -s "$WORK/calls" && -z "$(find "$admit_out" -name '.staging*')" ]] \
+  && pass "24 regular archives refuse before probes or staging" || fail "24 archives rc=$rc calls=$(cat "$WORK/calls")"
+touch "$admit_out/concord-backup-20261114T011111Z.tar.gz"
+STUB_AVAILABLE_BYTES=999999999999 run_fn verb_backup --out "$admit_out" >/dev/null 2>&1; rc=$?
+[[ $rc -ne 0 && ! -s "$WORK/calls" ]] && pass "25 regular archives also refuse" || fail "25 archives rc=$rc"
+
+fixture bundled
+admit_out="$WORK/admit-links"
+mkdir -m 700 "$admit_out"
+for i in $(seq 1 23); do touch "$admit_out/concord-backup-20261114T02$(printf '%04d' "$i")Z.tar.gz"; done
+ln -s /etc/passwd "$admit_out/concord-backup-20261114T021111Z.tar.gz"
+mkdir "$admit_out/concord-backup-20261114T021112Z.tar.gz"
+count="$(run_fn _backup_archive_count "$admit_out")"
+[[ "$count" == 23 ]] && pass "only exact regular archives count toward the limit" || fail "archive count=$count"
+
+fixture bundled
+admit_out="$WORK/admit-space"
+mkdir -m 700 "$admit_out"
+STUB_PG_BYTES=5 STUB_MINIO_BYTES=7 STUB_AVAILABLE_BYTES=1073741848 run_fn verb_backup --out "$admit_out" >/dev/null 2>&1; rc=$?
+[[ $rc -eq 0 && "$(grep -c -- '--entrypoint du' "$WORK/calls")" == 1 ]] && pass "bundled backup includes MinIO bytes in exact space admission" || fail "bundled exact rc=$rc calls=$(cat "$WORK/calls")"
+
+fixture byo-s3
+admit_out="$WORK/admit-byo"
+mkdir -m 700 "$admit_out"
+STUB_PG_BYTES=5 STUB_MINIO_BYTES=bad STUB_AVAILABLE_BYTES=1073741834 run_fn verb_backup --out "$admit_out" >/dev/null 2>&1; rc=$?
+[[ $rc -eq 0 ]] && ! grep -q -- '--entrypoint du' "$WORK/calls" && pass "BYO S3 excludes bundled storage from admission" || fail "BYO admission rc=$rc calls=$(cat "$WORK/calls")"
+
+fixture bundled
+admit_out="$WORK/admit-refuse"
+mkdir -m 700 "$admit_out"
+for bad in bad 999999999999999999999999999999999999; do
+  : >"$WORK/calls"
+  STUB_PG_BYTES="$bad" STUB_AVAILABLE_BYTES=999999999999 run_fn verb_backup --out "$admit_out" >/dev/null 2>&1; rc=$?
+  err="$(STUB_PG_BYTES="$bad" STUB_AVAILABLE_BYTES=999999999999 run_fn verb_backup --out "$admit_out" 2>&1 >/dev/null)"
+  if [[ "$bad" == bad ]]; then want='not numeric'; label='non-numeric source size refuses with a parse error before copy'
+  else want='insufficient free space'; label='oversized source size refuses for lack of free space before copy'; fi
+  [[ $rc -ne 0 && -z "$(find "$admit_out" -name '.staging*')" && "$err" == *"$want"* ]] && ! grep -Eq 'pg_dump|entrypoint tar' "$WORK/calls" \
+    && pass "$label" || fail "bad source=$bad rc=$rc err=$err calls=$(cat "$WORK/calls")"
+done
+: >"$WORK/calls"
+STUB_PG_BYTES=5 STUB_MINIO_BYTES=7 STUB_AVAILABLE_BYTES=1073741847 run_fn verb_backup --out "$admit_out" >/dev/null 2>&1; rc=$?
+[[ $rc -ne 0 && -z "$(find "$admit_out" -name '.staging*')" ]] && ! grep -Eq 'pg_dump|entrypoint tar' "$WORK/calls" \
+  && pass "insufficient free space refuses before staging" || fail "low space rc=$rc calls=$(cat "$WORK/calls")"
 
 # ── bundled backup ────────────────────────────────────────────────────
 fixture bundled
@@ -114,13 +178,13 @@ call_line() { grep -n -m1 -- "$1" "$WORK/calls" | cut -d: -f1; }
 order_ok=true
 prev=0
 for pattern in '^compose stop$' '^compose up -d redis$' '^compose up -d postgres$' \
-  '^compose exec -T postgres pg_restore ' '^docker run ' '^main up$' '^main health$'; do
+  '^compose exec -T postgres pg_restore ' '^docker run ' '^compose down$' '^main up$' '^main health$'; do
   line="$(call_line "$pattern")"
   [[ -n "$line" && "$line" -gt "$prev" ]] || order_ok=false
   prev="${line:-0}"
 done
 if [[ $rc -eq 0 && "$order_ok" == true ]]; then
-  pass "restore stops, restores postgres then MinIO, then runs up and health"
+  pass "restore stops, restores Postgres and MinIO, removes containers without volume flags, then runs up and health"
 else
   fail "restore rc=$rc calls=$(cat "$WORK/calls")"
 fi
@@ -134,6 +198,25 @@ if [[ $rc -eq 0 && "$restored_jwt" =~ ^[[:xdigit:]]{64}$ && "$restored_jwt" != a
 else
   fail "restore did not safely rotate JWT_SECRET rc=$rc env=$(sed 's/JWT_SECRET=.*/JWT_SECRET=<redacted>/' "$ROOT/.env")"
 fi
+
+: >"$WORK/calls"
+after_down_output="$(STUB_AFTER_DOWN=1 run_fn verb_restore "$archive" --confirm --json 2>"$WORK/after-down.err")"; rc=$?
+if [[ $rc -eq 0 && "$after_down_output" == *'"ok":true'* ]] && grep -qx 'main health' "$WORK/calls"; then
+  pass "restore after down reaches healthy guarded startup"
+else
+  fail "restore after down rc=$rc out=$after_down_output err=$(cat "$WORK/after-down.err")"
+fi
+
+: >"$WORK/calls"
+cleanup_output="$(STUB_DOWN_RC=1 run_fn verb_restore "$archive" --confirm --json 2>"$WORK/down-failure.err")"; rc=$?
+if [[ $rc -ne 0 && "$cleanup_output" == *'"ok":false'* ]] \
+  && grep -q 'cannot remove restore containers before guarded startup' "$WORK/down-failure.err" \
+  && ! grep -q '^main ' "$WORK/calls"; then
+  pass "teardown failure returns an incomplete restore and leaves applications down"
+else
+  fail "teardown failure rc=$rc out=$cleanup_output err=$(cat "$WORK/down-failure.err") calls=$(cat "$WORK/calls")"
+fi
+
 : >"$WORK/calls"
 retry_output="$(run_fn verb_restore "$archive" --confirm 2>&1)"; rc=$?
 retry_jwt="$(awk -F= '$1 == "JWT_SECRET" { print $2 }' "$ROOT/.env")"
@@ -313,7 +396,8 @@ refuse_case "a parent-path entry" "$WORK/escape.tar.gz"
 # ── a failure after the stop says the stack is stopped ────────────────
 : >"$WORK/calls"
 err="$(STUB_DOCKER_RC=1 run_fn verb_restore "$archive" --confirm 2>&1 >/dev/null)"; rc=$?
-[[ $rc -ne 0 && "$err" == *'MinIO restore failed'* && "$err" == *'stack is stopped'* ]] && ! grep -q '^main up' "$WORK/calls" \
+[[ $rc -ne 0 && "$err" == *'MinIO restore failed'* && "$err" == *'stack is stopped'* ]] \
+  && ! grep -Eq '^compose down$|^main up$' "$WORK/calls" \
   && pass "a MinIO restore failure says the stack is stopped and does not start it" \
   || fail "MinIO failure rc=$rc err=$err"
 

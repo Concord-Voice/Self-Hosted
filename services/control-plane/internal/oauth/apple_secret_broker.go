@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -37,6 +38,33 @@ type clientSecretBroker interface {
 	BrokerClientSecret(now time.Time) (string, error)
 }
 
+// brokerStateValid reports whether state names a live Apple sso_state record.
+// It only reads the record: the nonce must survive for the callback (spec F2).
+// Every failure is the same false, so the caller's 401 never says which check
+// failed.
+func (h *Handler) brokerStateValid(ctx context.Context, state string) bool {
+	if state == "" || len(state) > maxStateLength {
+		return false
+	}
+	raw, err := h.deps.Redis.Get(ctx, stateKeyPrefix+state).Bytes()
+	if err != nil {
+		// Covers never-existed AND TTL-expired states: Redis eviction is the
+		// expiry mechanism, no separate CreatedAt check (spec, handler flow 3).
+		return false
+	}
+	var rec ssoStateRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return false
+	}
+	// Constant-time equality against the record-embedded copy (spec F3,
+	// CWE-385). Pre-#972 records decode State as "" and fail closed.
+	if subtle.ConstantTimeCompare([]byte(state), []byte(rec.State)) != 1 {
+		return false
+	}
+	// Provider names are not secret material — plain equality is correct.
+	return rec.Provider == "apple"
+}
+
 // SignAppleClientSecret implements POST /auth/sso/:provider/sign-client-secret
 // (#972): the control-plane's only role in the client-driven Apple OAuth path.
 // Authorization is a valid, unconsumed sso_state token; every validation
@@ -71,32 +99,8 @@ func (h *Handler) SignAppleClientSecret(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
 		return
 	}
-	if req.State == "" || len(req.State) > maxStateLength {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
-		return
-	}
-
 	ctx := c.Request.Context()
-	raw, err := h.deps.Redis.Get(ctx, stateKeyPrefix+req.State).Bytes()
-	if err != nil {
-		// Covers never-existed AND TTL-expired states: Redis eviction is the
-		// expiry mechanism, no separate CreatedAt check (spec, handler flow 3).
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
-		return
-	}
-	var rec ssoStateRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
-		return
-	}
-	// Constant-time equality against the record-embedded copy (spec F3,
-	// CWE-385). Pre-#972 records decode State as "" and fail closed.
-	if subtle.ConstantTimeCompare([]byte(req.State), []byte(rec.State)) != 1 {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
-		return
-	}
-	// Provider names are not secret material — plain equality is correct.
-	if rec.Provider != "apple" {
+	if !h.brokerStateValid(ctx, req.State) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
 		return
 	}

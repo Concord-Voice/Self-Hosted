@@ -933,7 +933,8 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 	// the request carries a code. servers.delete is always fresh (D-2): no
 	// grace is read for it, and none is granted after it.
 	budget := stepup.DangerousActionBudget(h.redis)
-	if e := stepup.Charge(ctx, budget, userID, stepUp.MFACode); e != nil {
+	charged, e := stepup.ChargeAttempt(ctx, budget, userID, stepUp.MFACode)
+	if e != nil {
 		mfaenforce.WriteError(c, h.log, e, nil)
 		return
 	}
@@ -968,6 +969,8 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Server deleted; presence cleanup is pending"})
 			return
 		}
+		// The gated transaction has rolled back and its fence has closed.
+		h.refundBusyCharge(ctx, err, charged)
 		h.respondServerDeleteError(c, err, serverDeleteTransactionFailureClass(err))
 		return
 	}
@@ -1266,13 +1269,16 @@ func lockServerDeleteUsers(
 	return surviving, nil
 }
 
+// lockServerVoiceChannelParents locks every channel of the server in the one
+// channel lock order: the channels that are not chats first, then the chats,
+// each by id (#467, D16, §6.12).
 func lockServerVoiceChannelParents(
 	ctx context.Context,
 	tx *sql.Tx,
 	serverID string,
 ) (parents map[uuid.UUID]struct{}, returnErr error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id FROM channels WHERE server_id = $1 ORDER BY id FOR UPDATE`, serverID)
+		`SELECT id FROM channels WHERE server_id = $1 ORDER BY (linked_voice_channel_id IS NOT NULL), id FOR UPDATE`, serverID)
 	if err != nil {
 		return nil, fmt.Errorf("lock server voice channel parents: %w", err)
 	}

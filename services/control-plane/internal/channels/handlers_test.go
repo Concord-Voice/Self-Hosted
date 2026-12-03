@@ -17,7 +17,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
-	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	gorillaWS "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -344,6 +343,11 @@ func TestGetChannel_HiddenChannelDeniedToMember(t *testing.T) {
 	w := ts.DoRequest("GET", pathChannelsPrefix+channelID, nil, testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusNotFound, w.Code, "view-denied member gets not-found (no existence oracle)")
 
+	// Same member, nonexistent channel: status and body must be identical.
+	missing := ts.DoRequest("GET", pathChannelsPrefix+uuid.NewString(), nil, testhelpers.AuthHeaders(member.AccessToken))
+	assert.Equal(t, missing.Code, w.Code, "hidden and nonexistent channels answer with the same status")
+	assert.Equal(t, missing.Body.String(), w.Body.String(), "hidden and nonexistent channels answer with byte-equal bodies")
+
 	w = ts.DoRequest("GET", pathChannelsPrefix+channelID, nil, testhelpers.AuthHeaders(owner.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code, "owner still sees the channel")
 }
@@ -429,89 +433,6 @@ func TestUpdateChannelSuccess(t *testing.T) {
 	assert.Equal(t, "renamed-channel", channel["name"])
 }
 
-// A text-to-voice transition changes the channel's VIEW permission. The
-// transition must use the same authority fence as an RBAC mutation so a
-// member who loses voice VIEW cannot retain either durable key material or a
-// pending request captured before the type change.
-func TestUpdateChannel_TextToVoicePurgesDeniedDurableKeyState(t *testing.T) {
-	ts, owner, serverID, channelID := setupEncryptedChannel(t)
-	member := ts.CreateTestUser(t, "text-to-voice-denied")
-	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
-
-	var everyoneRoleID string
-	require.NoError(t, ts.DB.QueryRow(
-		`SELECT id FROM roles WHERE server_id = $1 AND is_default = TRUE`, serverID,
-	).Scan(&everyoneRoleID))
-	ts.CreateChannelOverride(t, channelID, "role", everyoneRoleID, 0, int64(rbac.PermViewVoiceChannels))
-	_, err := ts.DB.Exec(`
-		INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version)
-		VALUES ($1, $2, $3, 1)`, channelID, member.ID, testhelpers.ValidCiphertext())
-	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
-		INSERT INTO pending_key_requests (channel_id, user_id) VALUES ($1, $2)`, channelID, member.ID)
-	require.NoError(t, err)
-	require.Equal(t, 1, rowCount(t, ts,
-		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`, channelID, member.ID))
-	require.Equal(t, 1, rowCount(t, ts,
-		`SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1 AND user_id = $2`, channelID, member.ID))
-
-	w := ts.DoRequest("PATCH", pathChannelsPrefix+channelID, map[string]interface{}{
-		"name": "secret-channel", "type": "voice",
-	}, testhelpers.AuthHeaders(owner.AccessToken))
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-
-	assert.Equal(t, 0, rowCount(t, ts,
-		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`, channelID, member.ID))
-	assert.Equal(t, 0, rowCount(t, ts,
-		`SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1 AND user_id = $2`, channelID, member.ID))
-	assert.Equal(t, 1, rowCount(t, ts,
-		`SELECT COUNT(*) FROM key_revocations WHERE channel_id = $1`, channelID),
-		"a text-to-voice authority change must fence the old epoch exactly once")
-}
-
-// A request can preflight a text channel, then wait behind a committed
-// text-to-voice change. Its final text write must re-enter the authority path
-// and revoke a voice-only recipient's key instead of silently writing text.
-func TestUpdateChannel_ReconcilesTypeChangeAfterPreflight(t *testing.T) {
-	ts, owner, serverID, channelID := setupEncryptedChannel(t)
-	voiceOnly := ts.CreateTestUser(t, "update-type-race-voice-only")
-	ts.AddMemberToServer(t, serverID, voiceOnly.ID, roleMember)
-	ts.CreateChannelOverride(t, channelID, "user", voiceOnly.ID,
-		int64(rbac.PermViewVoiceChannels), int64(rbac.PermViewTextChannels))
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
-
-	barrier, probe := holdGroupMutationVisibility(t, ts, serverID)
-	result := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		result <- ts.DoRequest(http.MethodPatch, pathChannelsPrefix+channelID, map[string]interface{}{
-			"name": "reconciled-type-race", "type": "text",
-		}, testhelpers.AuthHeaders(owner.AccessToken))
-	}()
-	dbtest.WaitForAdvisoryLockWaiter(t, probe, mustGroupVisibilityKey(t, serverID))
-
-	_, err := barrier.Exec(`UPDATE channels SET type = 'voice' WHERE id = $1`, channelID)
-	require.NoError(t, err)
-	_, err = barrier.Exec(`
-		INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version)
-		VALUES ($1, $2, $3, 1)`, channelID, voiceOnly.ID, testhelpers.ValidCiphertext())
-	require.NoError(t, err)
-	_, err = barrier.Exec(`INSERT INTO pending_key_requests (channel_id, user_id) VALUES ($1, $2)`, channelID, voiceOnly.ID)
-	require.NoError(t, err)
-	require.NoError(t, barrier.Commit())
-
-	var w *httptest.ResponseRecorder
-	select {
-	case w = <-result:
-	case <-time.After(5 * time.Second):
-		t.Fatal("channel update did not complete after visibility barrier released")
-	}
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.Equal(t, 1, rowCount(t, ts, `SELECT COUNT(*) FROM channels WHERE id = $1 AND type = 'text'`, channelID))
-	assert.Equal(t, 0, rowCount(t, ts, `SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`, channelID, voiceOnly.ID))
-	assert.Equal(t, 0, rowCount(t, ts, `SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1 AND user_id = $2`, channelID, voiceOnly.ID))
-	assert.Equal(t, 1, rowCount(t, ts, `SELECT COUNT(*) FROM key_revocations WHERE channel_id = $1`, channelID))
-}
-
 func TestUpdateChannelInvalidID(t *testing.T) {
 	ts, user, _, _ := setupWithChannel(t)
 	w := ts.DoRequest("PATCH", pathChannelsPrefix+"not-a-uuid", map[string]interface{}{
@@ -591,6 +512,11 @@ func TestMarkChannelRead_ViewDeniedMemberBlocked(t *testing.T) {
 	w := ts.DoRequest("POST", pathChannelsPrefix+hiddenChan+"/read", nil, testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code)
 
+	// Same member, nonexistent channel: status and body must be identical.
+	missing := ts.DoRequest("POST", pathChannelsPrefix+uuid.NewString()+"/read", nil, testhelpers.AuthHeaders(member.AccessToken))
+	assert.Equal(t, missing.Code, w.Code, "hidden and nonexistent channels answer with the same status")
+	assert.Equal(t, missing.Body.String(), w.Body.String(), "hidden and nonexistent channels answer with byte-equal bodies")
+
 	// No read state was written for the hidden channel.
 	var exists bool
 	require.NoError(t, ts.DB.QueryRow(
@@ -609,6 +535,36 @@ func TestMarkServerReadSuccess(t *testing.T) {
 
 	w := ts.DoRequest("POST", pathServersPrefix+serverID+"/read", nil, testhelpers.AuthHeaders(user.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+// TestMarkServerRead_SkipsHiddenChannel: the bulk endpoint answers 200 but writes
+// read state only for channels the caller can view.
+func TestMarkServerRead_SkipsHiddenChannel(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "msrskipowner")
+	member := ts.CreateTestUser(t, "msrskipmember")
+	serverID := ts.CreateTestServer(t, owner.ID, "MarkServerRead Hidden")
+	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
+	visibleChan := ts.CreateTestChannel(t, serverID, "msr-visible")
+	hiddenChan := ts.CreateTestChannel(t, serverID, "msr-hidden")
+
+	var allRoleID string
+	require.NoError(t, ts.DB.QueryRow(`SELECT id FROM roles WHERE server_id = $1 AND is_default = TRUE`, serverID).Scan(&allRoleID))
+	ts.CreateChannelOverride(t, hiddenChan, "role", allRoleID, 0, int64(rbac.PermViewTextChannels))
+
+	w := ts.DoRequest("POST", pathServersPrefix+serverID+"/read", nil, testhelpers.AuthHeaders(member.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+
+	hasRow := func(channelID string) bool {
+		var exists bool
+		require.NoError(t, ts.DB.QueryRow(
+			`SELECT EXISTS(SELECT 1 FROM channel_read_states WHERE user_id = $1 AND channel_id = $2)`,
+			member.ID, channelID,
+		).Scan(&exists))
+		return exists
+	}
+	assert.True(t, hasRow(visibleChan), "read state is written for the visible channel")
+	assert.False(t, hasRow(hiddenChan), "no read state is written for the hidden channel")
 }
 
 // --- Unread Counts ---

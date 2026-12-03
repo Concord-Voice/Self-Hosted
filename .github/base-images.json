@@ -12,6 +12,17 @@
         {"registry": "docker.io", "repository": "library/node", "tag": "^26-alpine$"}
       ]
     },
+    "infrastructure/docker/buildkit/Dockerfile": {
+      "syntax": "docker.io/docker/dockerfile:1.7.1@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e",
+      "stages": [
+        {"alias": "buildkit-compile", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.4-bookworm$"},
+        {"alias": "helpers-compile", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.4-alpine3\\.24$"},
+        {"alias": "rootlesskit-compile", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.4-alpine3\\.24$"},
+        {"alias": "binaries", "scratch": true},
+        {"alias": "buildkit", "registry": "docker.io", "repository": "library/alpine", "tag": "^3\\.24$"},
+        {"alias": "rootless", "registry": "docker.io", "repository": "library/alpine", "tag": "^3\\.24$"}
+      ]
+    },
     "infrastructure/docker/minio/Dockerfile": {
       "stages": [
         {"alias": "builder", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.26\\.[0-9]+-bookworm$"},

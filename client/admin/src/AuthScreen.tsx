@@ -1,10 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 
-import { ApiContractError, ApiError, api } from "./api";
-import { decodeRequestOptions, encodeAssertion } from "./webauthn";
+import { ApiContractError, ApiError, type SignInNotice, api } from "./api";
+import {
+  KEY_NOT_USED,
+  decodeRequestOptions,
+  encodeAssertion,
+  keyNotUsed,
+} from "./webauthn";
 
 interface AuthScreenProps {
-  onAuthenticated: () => void;
+  // notice is what the sign-in response says about admins added since this
+  // admin last acknowledged a sign-in notice.
+  onAuthenticated: (notice: SignInNotice) => void;
 }
 
 interface Ceremony {
@@ -49,25 +56,25 @@ export function AuthScreen({ onAuthenticated }: Readonly<AuthScreenProps>) {
         setError("Security key did not return a credential.");
         return;
       }
-      await api.webauthnLogin(
+      const notice = await api.webauthnLogin(
         next.handle,
         encodeAssertion(credential as PublicKeyCredential),
       );
       setPassword("");
       setStatus("");
       setCeremony(null);
-      onAuthenticated();
+      onAuthenticated(notice);
     } catch (cause) {
-      if (cause instanceof DOMException && cause.name === "NotAllowedError") {
-        setError("Security key verification was canceled.");
+      if (keyNotUsed(cause)) {
+        setError(KEY_NOT_USED);
         return;
       }
       setCeremony(null);
-      setError(
-        cause instanceof ApiContractError
-          ? UNREADABLE_RESPONSE
-          : "Sign-in failed. Check your credentials and try again.",
-      );
+      if (cause instanceof ApiContractError) {
+        setError(UNREADABLE_RESPONSE);
+      } else {
+        setError("Sign-in failed. Check your credentials and try again.");
+      }
     } finally {
       markBusy(false);
     }
