@@ -138,21 +138,35 @@ render_renewal_hook() {
   cat "$2"
 }
 
-# Both Certbot hook writers hold this directory inode through their EXIT trap.
-# A descriptor keeps the lock outside Certbot's executable hook inventory.
+# Both Certbot hook writers hold a root-only file through their EXIT trap. Keep
+# it outside Certbot's executable hook inventory so an unprivileged reader of
+# that inventory cannot open and lock the shared transaction inode.
 acquire_renewal_hook_lock() {
-  local directory="${HOOK_DIR%/}" parent
+  local directory="${HOOK_DIR%/}" parent renewal_lock
   parent="${directory%/*}"
   if [[ "$directory" == /* && "$directory" != / &&
         "$(realpath -m -- "$directory" 2>/dev/null)" == "$directory" ]] &&
       { [[ "$1" != create ]] || prepare_generation_namespace "$directory"; } &&
       trusted_generation_directory "${parent:-/}" &&
-      trusted_generation_directory "$directory" &&
-      { exec {renewal_lock_fd}<"$directory"; } 2>/dev/null &&
-      flock -xn "$renewal_lock_fd" 2>/dev/null &&
-      trusted_generation_directory "$directory" &&
-      [[ "$directory" -ef "/proc/self/fd/$renewal_lock_fd" ]]; then
-    return 0
+      trusted_generation_directory "$directory"; then
+    renewal_lock="${parent%/}/.concord-renewal-hook.lock"
+    # noclobber creates the shared inode once without following a symlink. The
+    # trusted parent prevents substitution before the descriptor is opened.
+    if [[ ! -e "$renewal_lock" && ! -L "$renewal_lock" ]]; then
+      (umask 077; set -o noclobber; : >"$renewal_lock") 2>/dev/null || {
+        err 'tls-provision: renewal hook transaction lock unavailable; delivery not started'
+        return 1
+      }
+    fi
+    if [[ -f "$renewal_lock" && ! -L "$renewal_lock" &&
+          "$(stat -Lc '%u:%g:%a' "$renewal_lock" 2>/dev/null)" == '0:0:600' ]] &&
+        { exec {renewal_lock_fd}>>"$renewal_lock"; } 2>/dev/null &&
+        flock -xn "$renewal_lock_fd" 2>/dev/null &&
+        [[ -f "$renewal_lock" && ! -L "$renewal_lock" &&
+          "$(stat -Lc '%u:%g:%a' "$renewal_lock" 2>/dev/null)" == '0:0:600' ]] &&
+        [[ "$renewal_lock" -ef "/proc/self/fd/$renewal_lock_fd" ]]; then
+      return 0
+    fi
   fi
   err 'tls-provision: renewal hook transaction lock unavailable; delivery not started'
   return 1

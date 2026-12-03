@@ -690,14 +690,31 @@ class CertificateReplacement(unittest.TestCase):
         self.assertNotIn("coturn-restart", (self.root/"effects").read_text())
         self.assertEqual(predecessor, self.hook_contract_snapshot(hook))
 
-    def test_held_hook_directory_refuses_both_writers_before_effects(self):
+    def test_unprivileged_hook_directory_lock_does_not_block_writers(self):
+        hook = self.provision_installed_renewal_hook()
+        self.next_renewal_helper()
+        lock = os.open(hook.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for mode in ("letsencrypt", "renewal-hook"):
+                with self.subTest(mode=mode):
+                    rc, output = self.invoke(mode)
+                    self.assertEqual(0, rc, output)
+                    self.assertIn("Certificate source and coturn delivery complete.", output)
+        finally:
+            os.close(lock)
+
+    def test_protected_hook_lock_refuses_both_writers_before_effects(self):
         hook = self.provision_installed_renewal_hook()
         self.next_renewal_helper()
         predecessor = self.hook_contract_snapshot(hook)
         (self.root/"effects").write_text("")
-        lock = os.open(hook.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock = self.root/".concord-renewal-hook.lock"
+        self.assertTrue(lock.is_file() and not lock.is_symlink())
+        self.assertEqual(0o600, stat.S_IMODE(lock.stat().st_mode))
+        self.assertNotEqual(hook.parent, lock.parent)
+        with lock.open("a+b") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             for mode in ("letsencrypt", "renewal-hook"):
                 with self.subTest(mode=mode):
                     rc, output = self.invoke(mode)
@@ -706,8 +723,6 @@ class CertificateReplacement(unittest.TestCase):
                     self.assertEqual(predecessor, self.hook_contract_snapshot(hook))
                     self.assertEqual([], list(hook.parent.glob(".copy-certs.*")))
                     self.assertEqual("", (self.root/"effects").read_text())
-        finally:
-            os.close(lock)
 
         rc, output = self.invoke("renewal-hook")
         self.assertEqual(0, rc, output)

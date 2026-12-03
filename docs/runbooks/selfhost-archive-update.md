@@ -127,21 +127,30 @@ verified identities differ from the release record.
    a substitute for the archive verification above. Do not copy an unbound
    `copy-certs.sh` into Certbot's global deploy-hook directory, do not invoke
    `certbot renew`, and do not change TLS verification to make this transition
-   pass. Both manual hook operations below use the same deploy-directory lock
-   as certificate provisioning. Stop the maintenance step if the lock is busy.
+   pass. Both manual hook operations below use the same root-only lock file as
+   certificate provisioning. Stop the maintenance step if the lock is busy.
 
    ```bash
    hook_dir=/etc/letsencrypt/renewal-hooks/deploy
+   hook_lock=/etc/letsencrypt/renewal-hooks/.concord-renewal-hook.lock
    predecessor_hook_dir="$(
-     sudo flock -n "$hook_dir" bash -euc '
-       hook="$1/copy-certs.sh"
+     sudo bash -euc '
+       lock="$1"
+       if [[ ! -e "$lock" && ! -L "$lock" ]]; then
+         (umask 077; set -o noclobber; : >"$lock")
+       fi
+       [[ -f "$lock" && ! -L "$lock" ]]
+       [[ "$(stat -Lc "%u:%g:%a" -- "$lock")" == "0:0:600" ]]
+       exec 9>>"$lock"
+       flock -n 9
+       hook="$2/copy-certs.sh"
        [[ -f "$hook" && ! -L "$hook" ]]
        [[ "$(stat -c "%u:%g:%a" -- "$hook")" == "0:0:755" ]]
-       backup="$(mktemp -d "$1/.copy-certs.predecessor.XXXXXX")"
+       backup="$(mktemp -d "$2/.copy-certs.predecessor.XXXXXX")"
        install -o root -g root -m 0755 -- "$hook" "$backup/copy-certs.sh"
        cmp -- "$hook" "$backup/copy-certs.sh"
        printf "%s\n" "$backup"
-     ' bash "$hook_dir"
+     ' bash "$hook_lock" "$hook_dir"
    )"
    ```
 
@@ -336,16 +345,22 @@ before running restore at the original install root.
 
    ```bash
    hook_dir=/etc/letsencrypt/renewal-hooks/deploy
-   sudo flock -n "$hook_dir" bash -euc '
-     hook="$1/copy-certs.sh"
-     saved="$2/copy-certs.sh"
-     stage="$(mktemp -d "$1/.copy-certs.rollback.XXXXXX")"
+   hook_lock=/etc/letsencrypt/renewal-hooks/.concord-renewal-hook.lock
+   sudo bash -euc '
+     lock="$1"
+     [[ -f "$lock" && ! -L "$lock" ]]
+     [[ "$(stat -Lc "%u:%g:%a" -- "$lock")" == "0:0:600" ]]
+     exec 9>>"$lock"
+     flock -n 9
+     hook="$2/copy-certs.sh"
+     saved="$3/copy-certs.sh"
+     stage="$(mktemp -d "$2/.copy-certs.rollback.XXXXXX")"
      install -o root -g root -m 0755 -- "$saved" "$stage/copy-certs.sh"
      cmp -- "$saved" "$stage/copy-certs.sh"
      mv -T -- "$stage/copy-certs.sh" "$hook"
      rmdir -- "$stage"
      cmp -- "$saved" "$hook"
-   ' bash "$hook_dir" "$predecessor_hook_dir"
+   ' bash "$hook_lock" "$hook_dir" "$predecessor_hook_dir"
    ```
 
 3. Run the prior wrapper's restore using the independently verified backup.
