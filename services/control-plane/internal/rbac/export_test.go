@@ -21,6 +21,13 @@ func SetChannelKeyAuthorityPreflightForTest(h *Handler, observe func()) {
 	h.channelKeyAuthorityPreflight = observe
 }
 
+// SkipLinkedChatPoolStageForTest skips the pool stage of the linked voice chat
+// refusal (#467) on the upsert, the delete and the sync enable, so a test
+// proves the stage under the channel row lock refuses on its own.
+func SkipLinkedChatPoolStageForTest(h *Handler) {
+	h.skipLinkedChatPoolStage = true
+}
+
 // SetAfterComputeForTest installs a hook that runs immediately after a
 // cache-publishing compute returns (HasPermission, GetEffectivePermissions,
 // ResolveEffectivePermissionsFresh), before its cache.Set (#3453 I-3).

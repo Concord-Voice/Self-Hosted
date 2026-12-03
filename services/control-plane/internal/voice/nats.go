@@ -197,7 +197,7 @@ type serverVoiceTerminalResult struct {
 	participantRemoved bool
 	temporaryRemoved   bool
 	plan               rbac.PresenceRecheckPlan
-	rotation           *keyrotation.Rotation
+	rotations          []keyrotation.Rotation
 }
 
 // withServerVoiceTerminalTransaction commits a participant terminal mutation
@@ -282,7 +282,7 @@ func (s *NATSSubscriber) withServerVoiceTerminalTransaction(
 		return result, err
 	}
 	if result.participantRemoved && temporary {
-		result.rotation, result.temporaryRemoved, err = s.tempGrant.deleteTemporaryGrantAlreadyLocked(
+		result.rotations, result.temporaryRemoved, err = s.tempGrant.deleteTemporaryGrantAlreadyLocked(
 			ctx, tx, channelID.String(), userID.String(), "",
 		)
 		if err != nil {
@@ -4388,11 +4388,11 @@ func (s *NATSSubscriber) reconcileStaleServerVoiceParticipant(
 		return false, false, err
 	}
 	var (
-		temporaryGrantRemoved  bool
-		temporaryGrantRotation *keyrotation.Rotation
+		temporaryGrantRemoved   bool
+		temporaryGrantRotations []keyrotation.Rotation
 	)
 	if rowsAffected == 1 && temporary {
-		temporaryGrantRotation, temporaryGrantRemoved, err = s.tempGrant.deleteTemporaryGrantAlreadyLocked(
+		temporaryGrantRotations, temporaryGrantRemoved, err = s.tempGrant.deleteTemporaryGrantAlreadyLocked(
 			ctx, tx, candidate.channelID.String(), candidate.userID.String(), "",
 		)
 		if err != nil {
@@ -4422,7 +4422,7 @@ func (s *NATSSubscriber) reconcileStaleServerVoiceParticipant(
 		postCommitCtx, cancelPostCommit := detachedTempGrantCompensationContext(ctx)
 		s.tempGrant.completeTemporaryGrantRevocation(
 			postCommitCtx, candidate.serverID.String(), candidate.channelID.String(), candidate.userID.String(),
-			temporaryGrantPlan, temporaryGrantRotation,
+			temporaryGrantPlan, temporaryGrantRotations,
 		)
 		cancelPostCommit()
 	}
@@ -6886,7 +6886,7 @@ func (s *NATSSubscriber) handleServerVoiceLeft(
 	if mutation.terminal.committed && mutation.terminal.temporaryRemoved {
 		s.tempGrant.completeTemporaryGrantRevocation(
 			ctx, room.serverID, event.ChannelID, event.UserID,
-			mutation.terminal.plan, mutation.terminal.rotation,
+			mutation.terminal.plan, mutation.terminal.rotations,
 		)
 	}
 	if !s.broadcastServerVoiceParticipantContext(ctx, room, channelID, senderID, "left") {
@@ -8727,7 +8727,7 @@ func (s *NATSSubscriber) clearStaleServerHeartbeatParticipant(
 	)
 	if terminal.committed && terminal.temporaryRemoved {
 		s.tempGrant.completeTemporaryGrantRevocation(
-			ctx, serverID.String(), channelID.String(), participantID.String(), terminal.plan, terminal.rotation,
+			ctx, serverID.String(), channelID.String(), participantID.String(), terminal.plan, terminal.rotations,
 		)
 	}
 	return terminal.committed && terminal.participantRemoved, activityErr

@@ -94,7 +94,7 @@ git commit -m "feat: read visible channel IDs inside a transaction"
 - [ ] **Step 1: Write the failing tests**
 
 - `TestJoinKeyRequests_OnlyVisibleChannels`: a server with text channels A and B, where B has an everyone-role deny of `PermViewTextChannels`. Join via invite → pending rows for A only.
-- `TestJoinKeyRequests_VoiceDenyKeepsLinkedText`: deny `PermViewVoiceChannels` on voice channel V. After the join, the pending rows hold V's linked text channel and not V.
+- `TestJoinKeyRequests_VoiceDenyHidesLinkedChat`: deny `PermViewVoiceChannels` on voice channel V. After the join, the pending rows hold neither V nor its linked chat (#467: the chat takes its voice channel's permissions).
 - `TestJoinKeyRequests_FramesReachViewersOnly`: tap the joiner (connected before the join), a viewer of A (who is denied B) and a non-viewer of A and B. After the join, the viewer receives exactly one `key_needed` and its `channel_ids` equals `[A]`. The non-viewer receives none. No captured frame anywhere contains B's ID. Settle the taps for 500 ms before asserting absence.
 - `TestJoinKeyRequests_NoVisibleChannels`: every channel denied → 200, zero rows, zero frames.
 - `TestJoinKeyRequests_ConstantStatementCount`: use the `internal/testhelpers/stmthook` seam. Joining a 30-channel server and a 3-channel server runs the same number of statements inside `createPendingKeyRequests`.
