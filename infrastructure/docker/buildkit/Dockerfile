@@ -7,7 +7,7 @@ ENV GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0
 WORKDIR /src
 RUN --network=none --mount=type=bind,source=source/buildkit,target=/src \
     test "$BUILDPLATFORM" = "$TARGETPLATFORM" \
-    && test "$(go env GOVERSION)" = go1.26.11 \
+    && test "$(go env GOVERSION)" = go1.27.4 \
     && revision=git:412cc86ad3c4252b82e929f9b1b1ad167376ded8 \
     && test "$(git rev-parse HEAD)" = "${revision#git:}" \
     && ldflags="-X github.com/moby/buildkit/version.Package=github.com/moby/buildkit -X github.com/moby/buildkit/version.Version=v0.35.1+concord.1 -X github.com/moby/buildkit/version.Revision=${revision#git:}" \
