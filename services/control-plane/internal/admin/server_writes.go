@@ -338,7 +338,8 @@ func decodeStrict(c *gin.Context, dst any, limit int64) error {
 	if err := dec.Decode(dst); err != nil {
 		return err
 	}
-	if dec.More() {
+	// More() is false before a stray ] or }, so only EOF proves nothing follows.
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
 		return errors.New("trailing data")
 	}
 	return nil

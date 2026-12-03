@@ -411,8 +411,9 @@ var specFields = []string{"realm_id", "serial", "min_valid_serial", "product_roo
 
 // readStrict decodes the JSON file at path into v: every field in fields
 // must be present once, spelled exactly, and not null, and any other key is
-// refused. encoding/json alone would match a key in any case and let a later
-// duplicate win, so a spec could sign a value its reader never saw.
+// refused. Nothing but whitespace may follow the object. encoding/json alone
+// would match a key in any case and let a later duplicate win, so a spec could
+// sign a value its reader never saw.
 func readStrict(path string, fields []string, v any) error {
 	b, err := os.ReadFile(path) //nolint:gosec // G304: operator-supplied path
 	if err != nil {
@@ -445,7 +446,7 @@ func readStrict(path string, fields []string, v any) error {
 }
 
 // topLevelKeys returns the object's keys and raw values, refusing a key
-// given twice.
+// given twice and anything but whitespace after the closing brace.
 func topLevelKeys(b []byte) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {

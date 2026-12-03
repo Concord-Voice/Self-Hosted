@@ -793,7 +793,9 @@ func TestMakeAnchors(t *testing.T) {
 	keys := newKeys(t, 4)
 	id := uuid.NewString()
 	out := filepath.Join(f.dir, "anchors")
-	code, stdout, stderr := runTool("", "make-anchors", "--spec", f.file("spec", anchorsJSON(t, id, keys)), "--out", out)
+	// Trailing whitespace, such as an editor's final newline, is accepted.
+	spec := append(anchorsJSON(t, id, keys), " \t\r\n"...)
+	code, stdout, stderr := runTool("", "make-anchors", "--spec", f.file("spec", spec), "--out", out)
 	require.Equal(t, 0, code, stderr)
 	b, err := os.ReadFile(out) //nolint:gosec // G304: a test temp file
 	require.NoError(t, err)
@@ -834,11 +836,16 @@ func TestMakeAnchorsRefuses(t *testing.T) {
 		"trailing data":            {append(anchorsJSON(t, id, keys), []byte(`{}`)...), "trailing data"},
 		"trailing closing bracket": {append(anchorsJSON(t, id, keys), []byte(`]["ignored"]`)...), "trailing data"},
 		"trailing closing brace":   {append(anchorsJSON(t, id, keys), []byte(`}{"ignored":true}`)...), "trailing data"},
+		"trailing comma":           {append(anchorsJSON(t, id, keys), []byte(`,`)...), "trailing data"},
+		"trailing colon":           {append(anchorsJSON(t, id, keys), []byte(`:`)...), "trailing data"},
+		"trailing open string":     {append(anchorsJSON(t, id, keys), []byte(` "abc`)...), "trailing data"},
+		"trailing partial literal": {append(anchorsJSON(t, id, keys), []byte(` tru`)...), "trailing data"},
+		"trailing NUL byte":        {append(anchorsJSON(t, id, keys), 0), "trailing data"},
 		"not an object":            {[]byte(`[]`), "not a JSON object"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			out := filepath.Join(f.dir, "out")
+			out := filepath.Join(t.TempDir(), "out") // its own path, so one wrongly accepted spec cannot fail the others
 			code, _, stderr := runTool("", "make-anchors", "--spec", f.file("spec", c.spec), "--out", out)
 			require.Equal(t, 1, code)
 			require.Contains(t, stderr, c.want)
