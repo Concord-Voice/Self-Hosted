@@ -167,7 +167,8 @@ func TestAnyRankVerdict_DelegatedOverrideDeleteRefused(t *testing.T) {
 
 // The category delete takes the verdict on the category row's own merged S;
 // the child cascade deletes copies and adds nothing (LF, review finding B5).
-// Kills: no verdict on the category delete; the verdict reading the children.
+// Kills: no verdict on the category delete; the verdict reading the children;
+// the live-only locked category read.
 func TestAnyRankVerdict_CategoryOverrideDelete(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newARFixture(t, ts, false)
@@ -180,11 +181,24 @@ func TestAnyRankVerdict_CategoryOverrideDelete(t *testing.T) {
 	assert.Equal(t, arRow{allow: arMutePair, ok: true}, arCategoryRow(t, ts, flagged, "role", flaggedTarget))
 	assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, flaggedChild, "role", flaggedTarget))
 
+	// A flag stored inactive: a live-only locked read sees no change.
+	inactive, inactiveChild := f.category(t, true)
+	inactiveTarget := f.role(t, 0, 0)
+	inactiveID := orSeed(t, ts, ogCategoryParent, inactive, inactiveTarget, 0, 0, arBit33)
+	orSeed(t, ts, ogChannelParent, inactiveChild, inactiveTarget, 0, 0, arBit33)
+	arRequireBody(t, orDelete(ts, categoryOverridePath(inactive, inactiveID), f.mgr.AccessToken), http.StatusForbidden, arAnyRankBody(arBit33))
+	assert.Equal(t, arRow{inactive: arBit33, ok: true}, arCategoryRow(t, ts, inactive, "role", inactiveTarget))
+	assert.Equal(t, arRow{inactive: arBit33, ok: true}, arChannelRow(t, ts, inactiveChild, "role", inactiveTarget))
+	w := orDelete(ts, categoryOverridePath(inactive, inactiveID), f.owner.AccessToken)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.False(t, arCategoryRow(t, ts, inactive, "role", inactiveTarget).ok)
+	assert.False(t, arChannelRow(t, ts, inactiveChild, "role", inactiveTarget).ok)
+
 	plain, plainChild := f.category(t, true)
 	plainTarget := f.role(t, 0, 0)
 	plainID := orSeed(t, ts, ogCategoryParent, plain, plainTarget, arBit18, 0, 0)
 	orSeed(t, ts, ogChannelParent, plainChild, plainTarget, arMutePair, 0, 0)
-	w := orDelete(ts, categoryOverridePath(plain, plainID), f.mgr.AccessToken)
+	w = orDelete(ts, categoryOverridePath(plain, plainID), f.mgr.AccessToken)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.False(t, arCategoryRow(t, ts, plain, "role", plainTarget).ok)
 	assert.False(t, arChannelRow(t, ts, plainChild, "role", plainTarget).ok, "the child row is a copy (LF)")
@@ -289,9 +303,33 @@ func TestAnyRankSyncDisable_KeepsCopiedFlags(t *testing.T) {
 	assert.False(t, arChannelRow(t, ts, childID, "role", target).ok)
 }
 
-// D-P30: the copy INSERTs carry inactive_any_rank under the per-type mask, the
-// same CASE as allow. Kills: the copy dropping the inactive column; the
-// inactive column copied unmasked onto a text child (a 23514 there).
+// D-P26: a direct server-manager delete of a synced child's copied row takes
+// the verdict like any other override delete. Only #452's delegated path
+// answers permissions_synced 409 on a synced channel, and removing the copy
+// clears a live flag until the category is saved again. Kills: a synced-channel
+// carve-out on the server-manager delete.
+func TestAnyRankVerdict_SyncedChildCopyDelete(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	categoryID, childID := f.category(t, true)
+	target := f.role(t, 0, 0)
+	orSeed(t, ts, ogCategoryParent, categoryID, target, arMutePair, 0, 0)
+	copied := orSeed(t, ts, ogChannelParent, childID, target, arMutePair, 0, 0)
+
+	arRequireBody(t, orDelete(ts, channelOverridePath(childID, copied), f.mgr.AccessToken), http.StatusForbidden, arAnyRankBody(arBit33))
+	assert.True(t, orSynced(t, ts, childID))
+	assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, childID, "role", target))
+
+	w := orDelete(ts, channelOverridePath(childID, copied), f.owner.AccessToken)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.False(t, arChannelRow(t, ts, childID, "role", target).ok)
+	assert.Equal(t, arRow{allow: arMutePair, ok: true}, arCategoryRow(t, ts, categoryID, "role", target), "the category row is untouched")
+}
+
+// D-P30: both copy INSERTs, the category upsert cascade and sync enable's
+// copy-in, carry inactive_any_rank under the per-type mask, the same CASE as
+// allow. Kills: either copy dropping the inactive column; the inactive column
+// copied unmasked onto a text child (a 23514 there).
 func TestAnyRankCopy_InactiveFollowsPerTypeMask(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newARFixture(t, ts, false)
@@ -307,4 +345,19 @@ func TestAnyRankCopy_InactiveFollowsPerTypeMask(t *testing.T) {
 	text := arChannelRow(t, ts, textChild, "role", target)
 	require.True(t, text.ok)
 	assert.Zero(t, text.inactive, "a text child holds no inactive flag")
+
+	// Sync enable's copy-in of the same category row (no own rows, so no
+	// verdict: mgr enables it).
+	voiceSync := ts.CreateVoiceChannel(t, f.serverID, "or-sync-voice")
+	assignChannelToCategory(t, ts, voiceSync, categoryID, false)
+	textSync := ts.CreateTestChannel(t, f.serverID, "or-sync-text")
+	assignChannelToCategory(t, ts, textSync, categoryID, false)
+	for _, id := range []string{voiceSync, textSync} {
+		w = orSetSync(ts, id, f.mgr.AccessToken, true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	assert.Equal(t, arRow{deny: arBit18, inactive: arBit33, ok: true}, arChannelRow(t, ts, voiceSync, "role", target), "sync enable copies the inactive column")
+	text = arChannelRow(t, ts, textSync, "role", target)
+	require.True(t, text.ok)
+	assert.Zero(t, text.inactive, "sync enable masks the inactive column on a text child")
 }
