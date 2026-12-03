@@ -740,15 +740,16 @@ jobs:
         # even when the scan step exited non-zero. Without it, a failing
         # scan would silently skip the PR-summary step and reviewers
         # would have to dig into the raw Actions log for findings.
-        # A refused checkout publishes nothing: its report names are PR-planted
-        # paths, and reading them would follow the planted links.
-        if: always() && steps.output-guard.outcome == 'success' && (!inputs.external-verdict || steps.revision.outcome == 'success')
+        # A refused checkout still publishes, so an earlier head's verdict does
+        # not stand, but reads no report file: those names are PR-planted paths.
+        if: always() && steps.output-guard.outcome != 'skipped' && (!inputs.external-verdict || steps.revision.outcome == 'success')
         # Fork and dependency-bot tokens can be read-only. The protected verdict
         # checks scanner results and SARIF evidence; a comment permission error
         # must not turn a clean protected scan into a failed required result.
         continue-on-error: ${{ inputs.external-verdict == true }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          OUTPUT_GUARD: ${{ steps.output-guard.outcome }}
           RUN_CUSTOM: ${{ inputs.run-custom }}
           RUN_COMMUNITY: ${{ inputs.run-community }}
           CUSTOM_ERRORS: ${{ steps.custom.outputs.error_count }}
@@ -759,6 +760,29 @@ jobs:
           script: |
             const fs = require('fs');
             const marker = '<!-- semgrep-results -->';
+            async function upsert(body) {
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                { owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, per_page: 100 }
+              );
+              const existing = comments.find(c => typeof c.body === 'string' && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  comment_id: existing.id, body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: context.issue.number, body,
+                });
+              }
+            }
+            if (process.env.OUTPUT_GUARD !== 'success') {
+              await upsert([marker,
+                '### 🚨 Semgrep SAST — CHECKOUT REFUSED — the PR commits a scan output path; see workflow logs'].join('\n'));
+              return;
+            }
             const errors = parseInt(process.env.CUSTOM_ERRORS || '0', 10);
             const warnings = parseInt(process.env.CUSTOM_WARNINGS || '0', 10);
             const info = parseInt(process.env.CUSTOM_INFO || '0', 10);
@@ -834,25 +858,7 @@ jobs:
               body.push('', '</details>');
             }
 
-            body = body.join('\n');
-
-            const comments = await github.paginate(
-              github.rest.issues.listComments,
-              { owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, per_page: 100 }
-            );
-            const existing = comments.find(c => typeof c.body === 'string' && c.body.includes(marker));
-
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner, repo: context.repo.repo,
-                comment_id: existing.id, body,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo,
-                issue_number: context.issue.number, body,
-              });
-            }
+            await upsert(body.join('\n'));
 
       - name: Fail if blocking findings
         if: inputs.run-custom && steps.custom.outputs.error_count != '0' && !inputs.external-verdict

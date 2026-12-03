@@ -134,11 +134,23 @@ gl=$(line_of 'name: Refuse PR-planted scan output paths')
 check "guard runs after checkout, before any scan" \
   "$([ -n "$gl" ] && [ "$(line_of 'uses: actions/checkout@')" -lt "$gl" ] \
      && [ "$gl" -lt "$(grep -nE '^[[:space:]]+semgrep scan ' "$WORKFLOW" | head -1 | cut -d: -f1)" ] && echo yes)" "yes"
-check "publish skipped when the guard refused" \
-  "$(grep -A8 'name: Publish Semgrep results to PR' "$WORKFLOW" | grep -c "steps.output-guard.outcome == 'success'")" "1"
+# A refused checkout still replaces the PR comment (an earlier head's PASSED must
+# not stand) but returns before reading any report file.
+pstep=$(awk '/- name: Publish Semgrep results to PR/{f=1;next} f&&/^      - /{f=0} f' "$WORKFLOW")
+check "publish runs whenever the guard ran" \
+  "$(grep -cE "^        if: always\(\) && steps\.output-guard\.outcome != 'skipped' && \(" <<<"$pstep"):$(grep -c '^        if:' <<<"$pstep")" "1:1"
+check "publish receives the guard outcome" \
+  "$(grep -cF 'OUTPUT_GUARD: ${{ steps.output-guard.outcome }}' <<<"$pstep")" "1"
+pl_of() { grep -nF -- "$1" <<<"$pstep" | head -1 | cut -d: -f1; }
+rl=$(pl_of "if (process.env.OUTPUT_GUARD !== 'success') {")
+check "refused publish returns before any report read" \
+  "$([ -n "$rl" ] && sed -n "$rl,\$p" <<<"$pstep" | sed -n '1,5p' | grep -q '^ *return;$' \
+     && [ "$rl" -lt "$(pl_of 'readFileSync')" ] && echo yes)" "yes"
 # Every fixed report name the job uses in the checkout (a name not under a
 # directory) must be on the guard's list, so a new output cannot skip it.
-names=$(grep -oE '(^|[^/A-Za-z0-9_.-])semgrep-[a-z0-9-]+\.(json|sarif|txt)' "$WORKFLOW" | sed -E 's/^[^s]//' | sort -u)
+# Checkout-relative spellings (./x, $GITHUB_WORKSPACE/x) count as checkout names.
+names=$(sed -E 's#(\./|\$GITHUB_WORKSPACE/|\$\{\{ *github\.workspace *\}\}/)semgrep-#semgrep-#g' "$WORKFLOW" \
+  | grep -oE '(^|[^/A-Za-z0-9_.-])semgrep-[a-z0-9-]+\.(json|sarif|txt)' | sed -E 's/^[^s]//' | sort -u)
 check "output names found" "$(grep -c . <<<"$names")" "9"
 check "guard lists every output name" "$(grep -oE 'semgrep-[a-z0-9-]+\.(json|sarif|txt)' "$TMP/guard.sh" | sort -u)" "$names"
 guard() { (cd "$1" && bash --noprofile --norc -eo pipefail "$TMP/guard.sh" 2>&1); }
