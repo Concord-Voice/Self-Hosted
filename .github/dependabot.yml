@@ -217,8 +217,11 @@ updates:
   # ─── Python (pre-commit / workflow tooling) ────────────────────────
   # .github/requirements-pyyaml.txt is consumed by ioc-scanning.yml, pr-ci.yml,
   # workflow-validate.yml, selfhost-release-guards.yml and the pin check in
-  # required-pr-build.yml, which installs it on the runner's system Python, so it
-  # carries the cp312-cp314 x86_64 wheel hashes. It was the repo's first pip manifest and
+  # required-pr-build.yml, which install it on the runner's system Python with
+  # --require-hashes --only-binary=:all:. Dependabot rewrites it with the hash of
+  # every file PyPI publishes for the pinned release (all wheels plus the sdist),
+  # which covers the cp312-cp314 x86_64 and arm64 runners; do not trim the set by
+  # hand, the next bump restores it. It was the repo's first pip manifest and
   # the sole pkg:pypi component in the CycloneDX SBOM, so it was the one
   # ecosystem in the SBOM with no dependabot coverage at all.
   # `exclude-paths` globs are relative to `directory`, so "semgrep/**" keeps
