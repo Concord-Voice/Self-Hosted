@@ -3155,7 +3155,8 @@ func (h *Handler) stripDecideWriteDelegatedUpsertTx(
 // channel lock. A refusal returns before any write. Whether the write
 // supersedes a move grant is state.supersededTemporaryGrant, the flag that
 // picked the caller's branch, read under the same row lock: R4 then counts
-// every bit of the proposed row.
+// every bit of the proposed row except S, which the any-rank verdict decides
+// (Security#71).
 func (h *Handler) decideDelegatedUpsertTx(
 	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, channelType string,
 	actorMasked Permission, g mfaenforce.Gate, state *channelOverrideWriteState,

@@ -597,9 +597,10 @@ func ogOverrideSnapshot(t *testing.T, ts *testhelpers.TestServer, f ogFixture) [
 }
 
 // The category upsert's sync copy rewrites every synced child from every
-// category row. The gate (and its copy arm) cannot fire through this route
-// after #452 PR 1: no dangerous-grant bit is in the override catalog, so the
-// copy can only restore a catalog dangerous allow, which is ungated. Here the
+// category row. The gate cannot fire through this route for bits 62, 25 and
+// 4, which the catalog refuses (#452 PR 1). Bits 33-35 reach the request arm
+// (D-P3), but the copy arm never prompts for them (LF), so a copy that
+// restores a catalog dangerous allow is ungated. Here the
 // child diverged from the category by losing a target's dangerous allow. An
 // edit carrying a dangerous-grant bit is refused by the catalog and writes
 // neither the category row nor the child; an edit without one lands with no
