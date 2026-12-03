@@ -143,6 +143,12 @@ const VoiceChannelOverridablePermissions = (TextChannelOverridablePermissions &^
 const ChannelOverridablePermissions = TextChannelOverridablePermissions |
 	VoiceChannelOverridablePermissions
 
+// VoiceOnlyChannelPermissions are the voice bits with no meaning in a text
+// channel (bits 9, 16-21 and 28, 0x103F0200). A voice channel's linked chat
+// never carries them (#467). It is derived from the two catalogs, so a voice
+// bit added to C_voice later is dropped from the chat without another edit.
+const VoiceOnlyChannelPermissions = VoiceChannelOverridablePermissions &^ TextChannelOverridablePermissions
+
 // ServerOnlyPermissions is every concrete permission that only means something
 // at server scope, so no override may carry it (#452): bits 0, 1, 2, 4-8, 23,
 // 25 and 29. With ChannelOverridablePermissions it partitions
