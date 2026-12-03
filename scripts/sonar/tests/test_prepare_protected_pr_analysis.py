@@ -167,6 +167,7 @@ class PrepareTest(unittest.TestCase):
             "services/control-plane/coverage.out": "mode: atomic\nservices/control-plane/evil.go:1.1,2.1 1 1\n",
             "services/media-plane/src/app.ts": "export const app = 1;\n",
             "scripts/evil.sh": "exit 1\n",
+            ".github/dependabot.yml": "version: 2\nupdates: []\n",
             "sonar-project.properties": "sonar.projectKey=attacker\n",
             "packages/protocol/tsconfig.json": '{"extends":"/etc/passwd"}\n',
         }
@@ -300,6 +301,12 @@ class PrepareTest(unittest.TestCase):
         self.assertIn("sonar.pullrequest.branch=feature/a\\:b", props)
         self.assertNotIn("attacker", props)
         self.assertNotIn("/etc/passwd", (analysis / "packages/protocol/tsconfig.json").read_text())
+        dependabot = Path(".github/dependabot.yml")
+        self.assertTrue((analysis / dependabot).is_file())
+        self.assertEqual((analysis / dependabot).read_bytes(), (self.trusted / dependabot).read_bytes())
+        sources = next(line.removeprefix("sonar.sources=") for line in props.splitlines()
+                       if line.startswith("sonar.sources="))
+        self.assertIn(dependabot.as_posix(), sources.split(","))
         self.assertIn("/pulls/7", self.requests)
 
     def test_schema_v2_full_selection_prepares_only_when_merge_base_matches(self):
