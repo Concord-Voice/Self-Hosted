@@ -19,9 +19,16 @@ fi
 [[ -x /usr/bin/flock ]] || { echo "SKIP: /usr/bin/flock unavailable"; exit 0; }
 id nobody >/dev/null 2>&1 || { echo "FAIL: no unprivileged 'nobody' user"; exit 1; }
 
-PASS=0 FAIL=0
-pass() { PASS=$((PASS + 1)); echo "  PASS: $1"; }
-fail() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
+PASS=0
+FAIL=0
+pass() {
+  PASS=$((PASS + 1))
+  echo "  PASS: $1"
+}
+fail() {
+  FAIL=$((FAIL + 1))
+  echo "  FAIL: $1"
+}
 as_nobody() { setpriv --reuid="$(id -u nobody)" --regid="$(id -g nobody)" --clear-groups "$@"; }
 
 TMP="$(mktemp -d)"

@@ -6470,9 +6470,12 @@ secure_fallback_deploy_lock() {
   fi
   meta="$(stat -c '%u:%a:%i' -- "$lock_path" 2>/dev/null \
     || stat -f '%u:%Lp:%i' -- "$lock_path" 2>/dev/null)" || meta=""
-  if [[ -L "$lock_path" || ! -f "$lock_path" || "${meta%%:*}" != "$EUID" ]] \
-     || ! { exec 7>>"$lock_path"; } 2>/dev/null; then
+  if [[ -L "$lock_path" || ! -f "$lock_path" || "${meta%%:*}" != "$EUID" ]]; then
     echo "  ✗ ${operation}: deploy transaction lock at $lock_path is not a regular file owned by uid $EUID; refusing" >&2
+    return 1
+  fi
+  if ! exec 7>>"$lock_path"; then
+    echo "  ✗ ${operation}: cannot open deploy transaction lock at $lock_path" >&2
     return 1
   fi
   meta="${meta%:*}"
