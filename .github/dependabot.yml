@@ -184,9 +184,12 @@ updates:
           - "vitest"
           - "@vitest/*"
       npm-security:
+        # mediasoup stays out so an SFU security fix gets its own PR too.
         applies-to: security-updates
         patterns:
           - "*"
+        exclude-patterns:
+          - "mediasoup"
     versioning-strategy: increase
 
   # ─── Control Plane (Go) ────────────────────────────────────────────
