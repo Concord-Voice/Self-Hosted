@@ -1612,6 +1612,10 @@ type syncedChannelMoveState struct {
 	// before it (Phase 4 M4).
 	deleted    rbac.AdministratorOverrideStrips
 	candidates rbac.ChannelKeyCandidates
+	// fenceIDs is the moved channel and, for a voice channel, its linked
+	// chat, locked together: the set the key fence captures and revokes
+	// (#467, D6).
+	fenceIDs []string
 }
 
 func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, out *syncedChannelMoveOutput) error {
@@ -1635,7 +1639,7 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 		}
 	}
 	out.rotations, out.deniedByChannel, err = h.authority.RevokeDeniedChannelKeyCandidatesTx(
-		ctx, tx, request.serverID, request.userID, []string{request.channelID}, state.candidates,
+		ctx, tx, request.serverID, request.userID, state.fenceIDs, state.candidates,
 	)
 	return err
 }
@@ -1678,7 +1682,11 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 	if protected {
 		return syncedChannelMoveState{}, rbac.ErrTemporaryChannelOverrideManaged
 	}
-	state.candidates, err = rbac.CaptureChannelKeyCandidatesTx(ctx, tx, []string{request.channelID}, maxChannelWrappedKeys)
+	state.fenceIDs, err = rbac.LockLinkedChatsTx(ctx, tx, request.serverID, []string{request.channelID})
+	if err != nil {
+		return syncedChannelMoveState{}, err
+	}
+	state.candidates, err = rbac.CaptureChannelKeyCandidatesTx(ctx, tx, state.fenceIDs, maxChannelWrappedKeys)
 	if err != nil {
 		return syncedChannelMoveState{}, err
 	}
@@ -3735,19 +3743,18 @@ func (h *Handler) GetUnifiedKeys(c *gin.Context) {
 // kind argument — no fmt.Sprintf, no string concatenation. Per
 // [internal]rules/backend.md, SQL statements must be parameterized with
 // $1, $2; this helper preserves that rule while still presenting a single
-// call shape to enrollChannelRewrap / enrollDMRewrap and the
-// getChannelKeyResponse / getDMKeyResponse auto-enroll paths.
+// call shape to enrollChannelRewrap and enrollDMRewrap.
 //
-// Used by RequestRewrap (explicit POST /rewrap path) and by
-// getChannelKeyResponse / getDMKeyResponse (auto-enroll on 404 path).
+// Used by RequestRewrap (explicit POST /rewrap path). The channel kind runs
+// enrollPendingChannel, the same locked insert the auto-enroll path uses.
 // Logging is delegated to callers — they have different log contexts.
-func (h *Handler) enrollPending(kind, contextID, userID string) (inserted bool, err error) {
+func (h *Handler) enrollPending(ctx context.Context, kind, contextID, userID string) (inserted bool, err error) {
 	var query string
 	switch kind {
 	case "channel":
-		query = `INSERT INTO pending_key_requests (channel_id, user_id)
-		         VALUES ($1, $2)
-		         ON CONFLICT (channel_id, user_id) DO NOTHING`
+		// The row is inserted only under the server visibility lock, after a
+		// fresh VIEW re-check, so a concurrent VIEW removal cannot leave it behind.
+		return h.enrollPendingChannel(ctx, contextID, userID)
 	case "dm":
 		query = `INSERT INTO dm_pending_key_requests (conversation_id, user_id)
 		         VALUES ($1, $2)
@@ -3759,7 +3766,88 @@ func (h *Handler) enrollPending(kind, contextID, userID string) (inserted bool, 
 	if execErr != nil {
 		return false, execErr
 	}
-	rows, _ := result.RowsAffected()
+	rows, rowsErr := result.RowsAffected()
+	if rowsErr != nil {
+		return false, fmt.Errorf("enrollPending: rows affected: %w", rowsErr)
+	}
+	return rows > 0, nil
+}
+
+// errEnrollResolverUnavailable fails auto-enroll closed when the handler has no
+// resolver to re-check the caller's VIEW under the visibility lock.
+var errEnrollResolverUnavailable = errors.New("enroll pending channel: resolver unavailable")
+
+// enrollPendingTimeout bounds the enroll, including its wait on the per-server
+// visibility lock. The RBAC role-mutation transactions use the same 3 s, as a
+// lock_timeout on their row-lock waits after they take that lock.
+const enrollPendingTimeout = 3 * time.Second
+
+// enrollPendingChannel auto-enrolls userID into pending_key_requests for
+// channelID only while userID can still view it. The insert runs in a
+// transaction whose first statement is the server visibility lock, and the
+// viewer check is repeated under it, so a concurrent VIEW removal either
+// commits first (and the check refuses) or waits for this commit (and its
+// capture purges the row).
+func (h *Handler) enrollPendingChannel(ctx context.Context, channelID, userID string) (inserted bool, err error) {
+	if h.resolver == nil {
+		return false, errEnrollResolverUnavailable
+	}
+	var serverID string
+	var alreadyPending bool
+	if err := h.db.QueryRowContext(ctx, `SELECT c.server_id, EXISTS (
+			SELECT 1 FROM pending_key_requests p WHERE p.channel_id = c.id AND p.user_id = $2)
+		FROM channels c WHERE c.id = $1`, channelID, userID).Scan(&serverID, &alreadyPending); err != nil {
+		return false, fmt.Errorf("enroll pending channel: read server: %w", err)
+	}
+	if alreadyPending {
+		// A repeated fetch while the request waits for a key needs no lock.
+		return false, nil
+	}
+
+	// The bound caps how long a member-triggered enroll holds a pool
+	// connection while it waits on the server-wide lock. A timed-out enroll is
+	// retried by the caller's next key fetch or rewrap request.
+	txCtx, cancel := context.WithTimeout(ctx, enrollPendingTimeout)
+	defer cancel()
+	// READ COMMITTED is pinned so the VIEW re-check below sees a removal that
+	// committed while this transaction waited on the lock.
+	tx, err := h.db.BeginTx(txCtx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: begin: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, fmt.Errorf("enroll pending channel: rollback: %w", rbErr))
+		}
+	}()
+	if err := rbac.LockServerVisibilityCapture(txCtx, tx, serverID); err != nil {
+		return false, fmt.Errorf("enroll pending channel: %w", err)
+	}
+	// The visibility lock is held to commit, so the insert's foreign-key row
+	// locks must give up fast instead of holding every RBAC writer behind it.
+	if _, err := tx.ExecContext(txCtx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
+		return false, fmt.Errorf("enroll pending channel: lock timeout: %w", err)
+	}
+	viewers, err := h.resolver.FilterVisibleUserIDsForChannelTx(txCtx, tx, serverID, channelID, []string{userID})
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: check viewer: %w", err)
+	}
+	if len(viewers) != 1 {
+		return false, nil
+	}
+	result, err := tx.ExecContext(txCtx, `INSERT INTO pending_key_requests (channel_id, user_id)
+		VALUES ($1, $2)
+		ON CONFLICT (channel_id, user_id) DO NOTHING`, channelID, userID)
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: insert: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: rows affected: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("enroll pending channel: commit: %w", err)
+	}
 	return rows > 0, nil
 }
 
@@ -3872,13 +3960,14 @@ func (h *Handler) RequestRewrap(c *gin.Context) {
 }
 
 // enrollChannelRewrap handles the channel half of RequestRewrap: inserts a row
-// into pending_key_requests (idempotent via ON CONFLICT DO NOTHING) and emits
-// the structured log + 202 response.
+// into pending_key_requests only if the caller still has VIEW under the server
+// visibility lock (idempotent via ON CONFLICT DO NOTHING), and answers 202
+// either way. An enroll error, including the 3 s lock bound, answers 500.
 //
 // Extracted from RequestRewrap to keep cognitive complexity under the SonarQube
 // S3776 threshold of 15 and eliminate code duplication with enrollDMRewrap.
 func (h *Handler) enrollChannelRewrap(c *gin.Context, contextID, userID string) {
-	inserted, enrollErr := h.enrollPending("channel", contextID, userID)
+	inserted, enrollErr := h.enrollPending(c.Request.Context(), "channel", contextID, userID)
 	if enrollErr != nil {
 		h.log.Error("re_wrap_request: channel enrollment insert failed",
 			"kind", "re_wrap_insert_db_error",
@@ -4009,8 +4098,9 @@ func (h *Handler) getChannelKeyResponse(c *gin.Context, contextID, userID string
 		// Auto-enroll caller into pending_key_requests (#1023 — missing-wrap recovery).
 		// Idempotent via ON CONFLICT DO NOTHING. Complement to POST /rewrap
 		// (RequestRewrap): gives immediate enrollment without requiring a second
-		// round-trip from the client.
-		inserted, enrollErr := h.enrollPending("channel", contextID, userID)
+		// round-trip from the client. The insert re-checks VIEW under the server
+		// visibility lock, so a concurrent VIEW removal cannot leave a row behind.
+		inserted, enrollErr := h.enrollPendingChannel(c.Request.Context(), contextID, userID)
 		if enrollErr != nil {
 			// Log but don't fail the request — the 404+pending response is the
 			// contract; auto-enroll is a defense-in-depth side effect.
