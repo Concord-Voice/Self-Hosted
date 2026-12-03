@@ -105,6 +105,15 @@ func (f arTCFixture) rows(t *testing.T, channelID string) string {
 	return s
 }
 
+// categoryRows reads every override row of a category as "allow/deny/inactive", sorted.
+func (f arTCFixture) categoryRows(t *testing.T, groupID string) string {
+	t.Helper()
+	var s string
+	require.NoError(t, f.ts.DB.QueryRow(`SELECT COALESCE(string_agg(allow || '/' || deny || '/' || inactive_any_rank, ',' ORDER BY allow, deny, inactive_any_rank), '')
+		FROM category_permission_overrides WHERE category_id = $1`, groupID).Scan(&s))
+	return s
+}
+
 func (f arTCFixture) state(t *testing.T, channelID string) (typ string, synced bool, group string) {
 	t.Helper()
 	require.NoError(t, f.ts.DB.QueryRow(`SELECT type, sync_permissions, COALESCE(group_id::text, '') FROM channels WHERE id = $1`, channelID).Scan(&typ, &synced, &group))
@@ -140,9 +149,12 @@ func TestTypeChange_RefusedKeepsAnyRankRows(t *testing.T) {
 				wantRows  string
 				wantSync  bool
 				wantGroup string
+				// wantCat is the category row the child's copy comes from;
+				// "" for the unsynced channel, which has none.
+				wantCat string
 			}{
-				{"unsynced", unsynced, rowsString(0, 0, arTCFlagMute), false, ""},
-				{"synced child", synced, rowsString(arTCFlagAndBase, 0, 0), true, cat},
+				{"unsynced", unsynced, rowsString(0, 0, arTCFlagMute), false, "", ""},
+				{"synced child", synced, rowsString(arTCFlagAndBase, 0, 0), true, cat, rowsString(arTCFlagAndBase, 0, 0)},
 			}
 			for _, tc := range cases {
 				for _, newType := range []string{"text", "bulletin"} {
@@ -156,6 +168,9 @@ func TestTypeChange_RefusedKeepsAnyRankRows(t *testing.T) {
 							assert.Equal(t, tc.wantSync, sync)
 							assert.Equal(t, tc.wantGroup, group)
 							assert.Equal(t, tc.wantRows, f.rows(t, tc.channelID))
+							if tc.wantCat != "" {
+								assert.Equal(t, tc.wantCat, f.categoryRows(t, cat), "the category row the copy comes from is unchanged")
+							}
 						})
 					}
 				}
@@ -174,6 +189,8 @@ func TestTypeChange_RefusedKeepsAnyRankRows(t *testing.T) {
 					assert.True(t, sync)
 					assert.Equal(t, cat, group, "the child stays in its category")
 					assert.Equal(t, rowsString(arTCFlagAndBase, 0, 0), f.rows(t, synced))
+					assert.Equal(t, rowsString(arTCFlagAndBase, 0, 0), f.categoryRows(t, cat), "the source category row is unchanged")
+					assert.Equal(t, rowsString(int64(rbac.PermViewVoiceChannels), 0, 0), f.categoryRows(t, other), "the destination category row is unchanged")
 				}
 			})
 		})
@@ -284,4 +301,68 @@ func TestAnyRankExempt_ChannelDeleteWithAnyRankRows(t *testing.T) {
 	assert.Zero(t, rowCount(t, f.ts, `SELECT COUNT(*) FROM channels WHERE id = $1`, ch), "the channel row is gone")
 	assert.Zero(t, rowCount(t, f.ts, `SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1`, ch),
 		"the override rows are gone with the channel")
+}
+
+// D-P30, LF: a synced move or reorder into a category copies the category's
+// rows through the same per-type mask as the category upsert. The category
+// holds four rows: live 18|33, and one inactive flag each for 33, 34 and 35.
+// A voice child receives every row as stored, the inactive column included; a
+// text child loses 18 and 33 from allow and every bit from inactive_any_rank.
+// The Manage Channels holder is not an Administrator, so a 200 also shows the
+// copy took no verdict. Kills: the copy dropping the inactive column (move or
+// reorder entry point); a text-child mask that spares 34 or 35 or leaves 18
+// or 33 in allow.
+func TestAnyRankCopy_SyncedMoveAndReorderCarryPerTypeMask(t *testing.T) {
+	const (
+		bit34 int64 = 1 << 34
+		bit35 int64 = 1 << 35
+	)
+	f := newARTCFixture(t, false)
+	srcCat := f.category(t, "atc-mask-src")
+	dstCat := f.category(t, "atc-mask-dst")
+	f.categoryRow(t, dstCat, arTCFlagAndBase, 0, 0)
+	for i, inactive := range []int64{arTCFlagMute, bit34, bit35} {
+		role := f.ts.CreateTestRole(t, f.serverID, fmt.Sprintf("atc mask %d", i), 4-i, 0)
+		_, err := f.ts.DB.Exec(`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny, inactive_any_rank)
+			VALUES (gen_random_uuid(), $1, 'role', $2, 0, 0, $3)`, dstCat, role, inactive)
+		require.NoError(t, err)
+	}
+	wantVoice := rowsString(0, 0, arTCFlagMute) + "," + rowsString(0, 0, bit34) + "," + rowsString(0, 0, bit35) + "," +
+		rowsString(arTCFlagAndBase, 0, 0)
+	wantText := rowsString(0, 0, 0) + "," + rowsString(0, 0, 0) + "," + rowsString(0, 0, 0) + "," + rowsString(0, 0, 0)
+	require.Equal(t, wantVoice, f.categoryRows(t, dstCat), "setup: the destination category holds the four rows")
+
+	for _, child := range []struct {
+		kind string
+		make func() string
+		want string
+	}{
+		{"voice", func() string { return f.voice(t, srcCat, true) }, wantVoice},
+		{"text", func() string {
+			id := f.ts.CreateTestChannel(t, f.serverID, "atc-mask-"+uuid.NewString()[:8])
+			assignChannelToCategory(t, f.ts, id, srcCat, true)
+			return id
+		}, wantText},
+	} {
+		t.Run(child.kind+" child moved by PATCH", func(t *testing.T) {
+			ch := child.make()
+			code, body := f.patch(ch, f.mgrToken, map[string]any{"name": "atc-mask-moved", "type": child.kind, "group_id": dstCat})
+			require.Equal(t, http.StatusOK, code, body)
+			_, sync, group := f.state(t, ch)
+			require.True(t, sync)
+			require.Equal(t, dstCat, group)
+			assert.Equal(t, child.want, f.rows(t, ch))
+		})
+		t.Run(child.kind+" child reordered", func(t *testing.T) {
+			ch := child.make()
+			w := f.ts.DoRequest(http.MethodPut, reorderPath(f.serverID), map[string]any{"channels": []map[string]any{
+				{"channel_id": ch, "group_id": dstCat, "position": 0}}}, testhelpers.AuthHeaders(f.mgrToken))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			_, sync, group := f.state(t, ch)
+			require.True(t, sync)
+			require.Equal(t, dstCat, group)
+			assert.Equal(t, child.want, f.rows(t, ch))
+		})
+	}
+	assert.Equal(t, wantVoice, f.categoryRows(t, dstCat), "the category rows are unchanged by the copies")
 }

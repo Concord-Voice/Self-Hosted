@@ -500,3 +500,121 @@ func TestAnyRankSplit_SkippedSplitFailsWith500(t *testing.T) {
 		assert.Equal(t, arRow{inactive: arBit33, ok: true}, arChannelRow(t, ts, f.voiceID, "role", target))
 	})
 }
+
+// Consequence 9: sync disable keeps a flag stored in inactive_any_rank, and a
+// non-admin's clear of that row still gets the 403 (the flag counts merged).
+// Kills: sync disable clearing or merging the inactive column; the clear's
+// verdict reading the live column alone.
+func TestAnyRankSyncDisable_KeepsInactiveCopiedFlag(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	categoryID, childID := f.category(t, true)
+	target := f.role(t, 0, 0)
+	orSeed(t, ts, ogCategoryParent, categoryID, target, 0, 0, arBit33)
+	copied := orSeed(t, ts, ogChannelParent, childID, target, 0, 0, arBit33)
+	want := arRow{inactive: arBit33, ok: true}
+	require.Equal(t, want, arChannelRow(t, ts, childID, "role", target), "setup: the copy holds 33 only inactive")
+
+	w := orSetSync(ts, childID, f.mgr.AccessToken, false)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.False(t, orSynced(t, ts, childID))
+	assert.Equal(t, want, arChannelRow(t, ts, childID, "role", target), "the copy keeps its inactive flag")
+
+	arRequireBody(t, orDelete(ts, channelOverridePath(childID, copied), f.mgr.AccessToken), http.StatusForbidden, arAnyRankBody(arBit33))
+	assert.Equal(t, want, arChannelRow(t, ts, childID, "role", target), "the refused clear wrote nothing")
+	w = orDelete(ts, channelOverridePath(childID, copied), f.owner.AccessToken)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.False(t, arChannelRow(t, ts, childID, "role", target).ok)
+}
+
+// The category copy follows the per-type mask on every bit (D-P30). The
+// category holds a live 18|33 row and one inactive flag each for 33, 34 and
+// 35. A voice child receives each row as stored; a text child loses 18 and 33
+// from allow and every bit from inactive_any_rank, but keeps a row. Both copy
+// INSERTs: the upsert cascade and sync enable's copy-in.
+// Kills: a text mask that spares 18, 33, 34 or 35; a voice copy that drops 34
+// or 35 from the inactive column.
+func TestAnyRankCopy_PerTypeMaskCoversEveryBit(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	categoryID, voiceChild := f.category(t, true)
+	textChild := ts.CreateTestChannel(t, f.serverID, "or-mask-text")
+	assignChannelToCategory(t, ts, textChild, categoryID, true)
+	voiceSync := ts.CreateVoiceChannel(t, f.serverID, "or-mask-voice-sync")
+	assignChannelToCategory(t, ts, voiceSync, categoryID, false)
+	textSync := ts.CreateTestChannel(t, f.serverID, "or-mask-text-sync")
+	assignChannelToCategory(t, ts, textSync, categoryID, false)
+
+	live := f.role(t, 0, 0)
+	want := map[string]arRow{live: {allow: arMutePair, ok: true}}
+	orSeed(t, ts, ogCategoryParent, categoryID, live, arMutePair, 0, 0)
+	for _, bit := range []int64{arBit33, arBit34, arBit35} {
+		id := f.role(t, 0, 0)
+		orSeed(t, ts, ogCategoryParent, categoryID, id, 0, 0, bit)
+		want[id] = arRow{inactive: bit, ok: true}
+	}
+	// The upsert of one more row recopies every category row onto the synced children.
+	trigger := f.role(t, 0, 0)
+	w := arPut(ts, categoryOverridesPath(categoryID), f.owner.AccessToken, "role", trigger, arBit18, 0)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	for _, id := range []string{voiceSync, textSync} {
+		w = orSetSync(ts, id, f.mgr.AccessToken, true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+
+	for _, voice := range []string{voiceChild, voiceSync} {
+		for target, row := range want {
+			assert.Equal(t, row, arChannelRow(t, ts, voice, "role", target), "a voice child holds the row as stored")
+		}
+	}
+	for _, text := range []string{textChild, textSync} {
+		for target := range want {
+			got := arChannelRow(t, ts, text, "role", target)
+			require.True(t, got.ok, "a text child still gets a row")
+			assert.Equal(t, arRow{ok: true}, got, "a text child keeps no bit of 18, 33, 34 or 35")
+		}
+	}
+}
+
+// A skipped split on the category override upsert fails with 500 and writes
+// nothing, on both write targets: the category row itself, and the copy onto a
+// synced voice child. The trigger stands in for the skipped split, merging
+// inactive_any_rank back into the live column; the CHECKs (23514) refuse the
+// lone live 33. The actor is mgr, a non-admin; turning the base permission off
+// leaves S unchanged, so no verdict answers first.
+// Kills: a category upsert or copy that stores past the CHECK, or a 500 path
+// that leaves a partial write.
+func TestAnyRankSplit_SkippedSplitOnCategoryUpsertFailsWith500(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+
+	run := func(t *testing.T, table, keyColumn string, onChild bool, wantCheck string) {
+		categoryID, childID := f.category(t, true)
+		target := f.role(t, 0, 0)
+		orSeed(t, ts, ogCategoryParent, categoryID, target, arMutePair, 0, 0)
+		orSeed(t, ts, ogChannelParent, childID, target, arMutePair, 0, 0)
+		key := categoryID
+		if onChild {
+			key = childID
+		}
+		drop := gapB6Unsplit(t, ts, table, "allow", keyColumn, key)
+		logs := ts.CaptureLogs(t)
+		w := arPut(ts, categoryOverridesPath(categoryID), f.mgr.AccessToken, "role", target, arBit33, 0)
+		arRequireBody(t, w, http.StatusInternalServerError, `{"error":"Failed to save override"}`)
+		assert.Equal(t, arRow{allow: arMutePair, ok: true}, arCategoryRow(t, ts, categoryID, "role", target), "the category row is unchanged")
+		assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, childID, "role", target), "the child's copy is unchanged")
+		assert.Contains(t, logs.String(), wantCheck, "the live CHECK refused a lone live 33")
+
+		drop()
+		w = arPut(ts, categoryOverridesPath(categoryID), f.mgr.AccessToken, "role", target, arBit33, 0)
+		require.Equal(t, http.StatusOK, w.Code, "control, no trigger: %s", w.Body.String())
+		assert.Equal(t, arRow{inactive: arBit33, ok: true}, arCategoryRow(t, ts, categoryID, "role", target))
+		assert.Equal(t, arRow{inactive: arBit33, ok: true}, arChannelRow(t, ts, childID, "role", target))
+	}
+	t.Run("category row", func(t *testing.T) {
+		run(t, "category_permission_overrides", "category_id", false, "category_permission_overrides_allow_any_rank_parent")
+	})
+	t.Run("copy onto a synced child", func(t *testing.T) {
+		run(t, "channel_permission_overrides", "channel_id", true, "channel_permission_overrides_allow_any_rank_parent")
+	})
+}
