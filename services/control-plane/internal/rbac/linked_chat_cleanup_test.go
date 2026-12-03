@@ -237,14 +237,15 @@ func TestLinkedChatCleanup_DeletesNonBit62RowsWithoutAudit(t *testing.T) {
 // receipt, stay. The scrub does not make the pass count as work.
 func TestLinkedChatCleanup_ScrubsErasedUserReceipts(t *testing.T) {
 	f := newCleanupFixture(t)
-	erased, kept, role := uuid.NewString(), uuid.NewString(), uuid.NewString()
-	for _, r := range []struct{ id, targetType, targetID string }{
-		{erased, "user", uuid.NewString()},
-		{kept, "user", f.member.ID},
-		{role, "role", uuid.NewString()},
+	erased, kept, role, goneChannel := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	for _, r := range []struct{ id, channelID, targetType, targetID string }{
+		{erased, f.channelID, "user", uuid.NewString()},
+		{kept, f.channelID, "user", f.member.ID},
+		{role, f.channelID, "role", uuid.NewString()},
+		{goneChannel, uuid.NewString(), "role", uuid.NewString()},
 	} {
 		_, err := f.ts.DB.Exec(`INSERT INTO linked_chat_override_receipts (id, channel_id, target_type, target_id, allow, deny)
-			VALUES ($1, $2, $3, $4, 0, 0)`, r.id, uuid.NewString(), r.targetType, r.targetID)
+			VALUES ($1, $2, $3, $4, 0, 0)`, r.id, r.channelID, r.targetType, r.targetID)
 		require.NoError(t, err)
 	}
 	r := newCleanupRunner(t, f.ts, f.ts.DB)
@@ -253,8 +254,9 @@ func TestLinkedChatCleanup_ScrubsErasedUserReceipts(t *testing.T) {
 	var left []string
 	require.NoError(t, f.ts.DB.QueryRow(`SELECT COALESCE(array_agg(id::text ORDER BY id), ARRAY[]::text[])
 		FROM linked_chat_override_receipts WHERE id = ANY($1::uuid[])`,
-		pq.Array([]string{erased, kept, role})).Scan((*pq.StringArray)(&left)))
-	assert.ElementsMatch(t, []string{kept, role}, left, "only the erased user's receipt is gone")
+		pq.Array([]string{erased, kept, role, goneChannel})).Scan((*pq.StringArray)(&left)))
+	assert.ElementsMatch(t, []string{kept, role}, left,
+		"the erased user's receipt and the deleted channel's receipt are gone")
 	assert.Empty(t, r.failureClasses(t))
 }
 

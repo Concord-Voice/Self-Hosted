@@ -391,6 +391,9 @@ func insertVisiblePendingKeyRequests(
 		SELECT c.id, $1
 		FROM channels c
 		WHERE c.server_id = $2 AND c.id = ANY($3::uuid[])
+		-- Each row's foreign key locks its channel row (KEY SHARE), so insert in
+		-- the D16 channel lock order (#467) that account erasure also uses.
+		ORDER BY (c.linked_voice_channel_id IS NOT NULL), c.id
 		ON CONFLICT (channel_id, user_id) DO NOTHING
 		RETURNING channel_id
 	`, userID, serverID, pq.Array(channelIDs))

@@ -170,10 +170,13 @@ func (h *Handler) cleanLinkedChats(ctx context.Context) (found, cleaned, failed 
 // this step can copy an erased user's override row (erasure leaves it) after
 // that, or while the erasure is still in flight. A receipt written during an
 // erasure belongs to a pass that found a chat, so the next pass scrubs it.
+// It also deletes every receipt whose channel no longer exists: the 000210
+// down cannot restore one, and channel IDs are never reused.
 const scrubErasedUserReceiptsQuery = `
 	DELETE FROM linked_chat_override_receipts r
-	WHERE r.target_type = 'user'
-	  AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = r.target_id)`
+	WHERE (r.target_type = 'user'
+	       AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = r.target_id))
+	   OR NOT EXISTS (SELECT 1 FROM channels c WHERE c.id = r.channel_id)`
 
 // scrubErasedUserReceipts runs scrubErasedUserReceiptsQuery on the pool.
 func (h *Handler) scrubErasedUserReceipts(ctx context.Context) error {

@@ -27,17 +27,32 @@
 -- restores those rows too. Receipts hold IDs and bitfields only, no content.
 -- A user target's receipt keeps a user ID with no foreign key, so account
 -- erasure deletes that user's receipts, and the Go cleanup step deletes every
--- user receipt whose user no longer exists.
+-- user receipt whose user no longer exists and every receipt whose channel no
+-- longer exists.
+--
+-- NO OLD BINARY ON 210. A pre-#467 binary decides a chat's access from the
+-- chat's own overrides, which this deletes, so on this schema it opens every
+-- chat a chat-level deny kept private. Roll the binary back only after the down.
 --
 -- ORDER. Channels first, then overrides, matching the application's
 -- channel-then-override order. No LOCK TABLE: the statements take only row locks,
--- so channels never sees ACCESS EXCLUSIVE.
+-- so channels never sees ACCESS EXCLUSIVE. The synced chat rows are locked first
+-- in id order, the #467 D16 channel lock order (every row in the set is a chat),
+-- so the flag UPDATE cannot deadlock with an application writer.
+--
+-- INDEX. Account erasure deletes a user's receipts and the Go cleanup step
+-- deletes receipts whose user is gone; the partial index on user targets keeps
+-- both off a full scan. The table is new and empty, so a plain CREATE INDEX.
 --
 -- updated_at is left alone on channels: no persisted outcome the application
 -- reads changes (the 000209 and 000144 precedent).
 SET LOCAL lock_timeout = '3s';
 
 CREATE TABLE linked_chat_override_receipts (LIKE channel_permission_overrides INCLUDING DEFAULTS);
+
+CREATE INDEX linked_chat_override_receipts_user_target_idx
+    ON linked_chat_override_receipts (target_id)
+ WHERE target_type = 'user';
 
 CREATE TABLE linked_chat_sync_receipts (
     channel_id UUID PRIMARY KEY
@@ -49,6 +64,14 @@ DECLARE
     override_rows BIGINT;
     orphan_chats  BIGINT;
 BEGIN
+    -- Lock the rows the UPDATE below changes, in the D16 order (#467).
+    PERFORM 1
+       FROM channels
+      WHERE linked_voice_channel_id IS NOT NULL
+        AND sync_permissions
+      ORDER BY id
+        FOR NO KEY UPDATE;
+
     -- One statement: the receipt holds exactly the ids the UPDATE cleared.
     WITH rec AS (
         INSERT INTO linked_chat_sync_receipts (channel_id)

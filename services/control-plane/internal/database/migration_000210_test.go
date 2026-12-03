@@ -351,3 +351,78 @@ func TestMigration000210_DownSkipsDeletedChannelAndErasedUser(t *testing.T) {
 	assert.True(t, f.exists(t, liveRow), "CONTROL: a user row for an existing user is restored")
 	assert.True(t, f.exists(t, roleRow), "CONTROL: a role row is restored")
 }
+
+// When one target has two receipts (an old process wrote the chat override
+// again during a blue-green overlap and the cleanup step deleted it), the down
+// restores the newest. The older receipt is inserted first, so a down that
+// kept the first row it met would restore it and fail here.
+func TestMigration000210_DownRestoresNewestReceiptPerTarget(t *testing.T) {
+	f := newMigration210Fixture(t, "newest")
+	voice := f.channel(t, "m210-newest-voice", "voice")
+	chat := f.chat(t, "m210-newest-chat", voice, false)
+	f.goUp(t)
+
+	target := uuid.New().String()
+	older, newer := uuid.New().String(), uuid.New().String()
+	f.exec(t, `INSERT INTO linked_chat_override_receipts
+	             (id, channel_id, target_type, target_id, allow, deny, created_at, updated_at)
+	           VALUES ($1, $3, 'role', $4, $5, 0, NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours'),
+	                  ($2, $3, 'role', $4, 0, $6, NOW() - INTERVAL '1 hour', NOW())`,
+		older, newer, chat, target, m210ViewText, m210ViewText)
+
+	f.goDown(t)
+
+	assert.True(t, f.exists(t, newer), "the newest receipt for the target is restored")
+	assert.False(t, f.exists(t, older), "the older receipt for the same target is not")
+}
+
+// A second down after the tables are gone succeeds: every step is guarded.
+func TestMigration000210_DownRunsTwice(t *testing.T) {
+	f := newMigration210Fixture(t, "twice")
+	f.goUp(t)
+	f.goDown(t)
+	f.goDown(t)
+}
+
+// up, down, up leaves the receipt tables with the same columns and indexes.
+func TestMigration000210_UpDownUpSchemaParity(t *testing.T) {
+	f := newMigration210Fixture(t, "parity")
+	shape := func() string {
+		var s string
+		require.NoError(t, f.ts.DB.QueryRowContext(f.ctx, `
+			SELECT COALESCE(string_agg(x, ';' ORDER BY x), '') FROM (
+			  SELECT c.relname || '.' || a.attname || ':' || format_type(a.atttypid, a.atttypmod)
+			         || ':' || a.attnotnull AS x
+			    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+			   WHERE c.relname IN ('linked_chat_override_receipts', 'linked_chat_sync_receipts')
+			     AND c.relnamespace = current_schema()::regnamespace
+			     AND a.attnum > 0 AND NOT a.attisdropped
+			  UNION ALL
+			  SELECT indexdef FROM pg_indexes
+			   WHERE schemaname = current_schema()
+			     AND tablename IN ('linked_chat_override_receipts', 'linked_chat_sync_receipts')
+			) s`).Scan(&s))
+		return s
+	}
+	f.goUp(t)
+	first := shape()
+	require.Contains(t, first, "linked_chat_override_receipts_user_target_idx", "the up creates the user-target index")
+	f.goDown(t)
+	f.goUp(t)
+	assert.Equal(t, first, shape())
+}
+
+// A chat whose parent is not a voice channel (D15) is still cleared by the up:
+// its overrides move to the receipts and its sync flag is turned off.
+func TestMigration000210_ClearsChatUnderNonVoiceParent(t *testing.T) {
+	f := newMigration210Fixture(t, "orphan")
+	parent := f.channel(t, "m210-orphan-parent", "text")
+	chat := f.chat(t, "m210-orphan-chat", parent, true)
+	row := f.override(t, chat, "role", uuid.New().String(), m210Send, 0)
+
+	f.goUp(t)
+
+	assert.False(t, f.exists(t, row), "the orphan chat's override is deleted")
+	assert.Equal(t, 1, f.receiptCount(t, row), "and recorded in the receipts")
+	assert.False(t, f.sync(t, chat), "the orphan chat's sync is cleared")
+}

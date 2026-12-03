@@ -9,7 +9,10 @@
 --     orphan), and skipping temporary move grants (is_temporary with reason
 --     'move_granted'): their voice session ended long ago, and a restored one
 --     would grant the chat until the old binary's sweeper found it.
---     ON CONFLICT DO NOTHING keeps any row that was written since.
+--     ON CONFLICT DO NOTHING keeps any row that was written since. When one
+--     target has more than one receipt (an old process wrote the chat override
+--     again during a blue-green overlap and the cleanup step deleted it), only
+--     the newest (updated_at, then created_at) is restored.
 -- The receipt table holds both the rows the up deleted and the rows the Go
 -- cleanup step deleted (written there with bit 62 already cleared).
 --
@@ -36,7 +39,9 @@
 --     restores permission rows only.
 -- Receipts hold IDs and bitfields only.
 --
--- Same lock_timeout as the up; no table locks. Channels first, then overrides,
+-- Same lock_timeout as the up. Each receipt table is locked ACCESS EXCLUSIVE
+-- before it is read, so no receipt can be written after the read and lost to
+-- the DROP (the DROP takes that lock anyway). Channels first, then overrides,
 -- as in the up. Each step is guarded by to_regclass, so a partial earlier run
 -- (a receipt table already dropped) does not fail the file.
 SET LOCAL lock_timeout = '3s';
@@ -44,6 +49,7 @@ SET LOCAL lock_timeout = '3s';
 DO $$
 BEGIN
     IF to_regclass(format('%I.linked_chat_sync_receipts', current_schema())) IS NOT NULL THEN
+        EXECUTE format('LOCK TABLE %I.linked_chat_sync_receipts IN ACCESS EXCLUSIVE MODE', current_schema());
         UPDATE channels c
            SET sync_permissions = TRUE
           FROM linked_chat_sync_receipts r
@@ -51,6 +57,7 @@ BEGIN
     END IF;
 
     IF to_regclass(format('%I.linked_chat_override_receipts', current_schema())) IS NOT NULL THEN
+        EXECUTE format('LOCK TABLE %I.linked_chat_override_receipts IN ACCESS EXCLUSIVE MODE', current_schema());
         INSERT INTO channel_permission_overrides
                (id, channel_id, target_type, target_id, allow, deny,
                 created_at, updated_at, is_temporary, temporary_reason, granted_at)
@@ -58,7 +65,10 @@ BEGIN
                r.allow & ~4611686018427387904::bigint,
                r.deny  & ~4611686018427387904::bigint,
                r.created_at, r.updated_at, r.is_temporary, r.temporary_reason, r.granted_at
-          FROM linked_chat_override_receipts r
+          FROM (SELECT DISTINCT ON (channel_id, target_type, target_id) *
+                  FROM linked_chat_override_receipts
+                 ORDER BY channel_id, target_type, target_id,
+                          updated_at DESC NULLS LAST, created_at DESC NULLS LAST) r
          WHERE EXISTS (SELECT 1 FROM channels c WHERE c.id = r.channel_id)
            AND (r.target_type <> 'user'
                 OR EXISTS (SELECT 1 FROM users u WHERE u.id = r.target_id))
