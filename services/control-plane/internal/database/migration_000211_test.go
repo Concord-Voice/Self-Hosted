@@ -9,10 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-migrate/migrate/v4/source"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
@@ -804,4 +806,55 @@ func TestMigration000211_LockOrderAndNoChannelsLock(t *testing.T) {
 	}
 	require.NoError(t, tx.Commit())
 	migrationDown = false
+}
+
+// TestMigration000211_CutoverGateSeesMigration pins the stop-start cutover
+// (Security#71 LG). 000211 must never run beside an older binary. The
+// blue-green rail's gate (`control-plane migrations status` in a fresh
+// container of the built image) and green's MIGRATIONS_MODE=verify both read
+// this binary's migration source, so a database still at the previous
+// migration reads "pending", the rail takes the drained path, and green refuses
+// to start. Nothing in the deploy scripts names 000211.
+func TestMigration000211_CutoverGateSeesMigration(t *testing.T) {
+	db, _ := testhelpers.SetupTestDB(t)
+	var latest int64
+	require.NoError(t, db.QueryRow(`SELECT version FROM schema_migrations`).Scan(&latest))
+	t.Cleanup(func() { setRecordedVersions(t, db, recordedVersion{version: latest}) })
+	t.Chdir("../..")
+
+	// Mutation: rename the up file so the source no longer carries 000211.
+	src, err := source.Open("file://migrations")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, src.Close()) })
+	up, _, err := src.ReadUp(211)
+	require.NoError(t, err)
+	require.NoError(t, up.Close())
+	down, _, err := src.ReadDown(211)
+	require.NoError(t, err)
+	require.NoError(t, down.Close())
+	require.GreaterOrEqual(t, latest, int64(211))
+
+	// An upgrading database records the migration before 000211. This release
+	// has no 000210, so the recovery text says force 209 (migrations.md).
+	prev, err := src.Prev(211)
+	require.NoError(t, err)
+	require.Equal(t, uint(209), prev)
+
+	ctx := context.Background()
+	setRecordedVersions(t, db, recordedVersion{version: int64(prev)})
+	st, err := database.MigrationStatus(ctx, db)
+	require.NoError(t, err)
+	require.True(t, st.Initialised)
+	require.Equal(t, prev, st.Version)
+	require.Equal(t, uint(latest), st.Latest)
+	require.False(t, st.Current())
+	require.EqualError(t, database.VerifyMigrations(ctx, db),
+		fmt.Sprintf("schema not current for this binary (verify mode): pending %d %d", prev, latest))
+	// Verify mode never applies a migration.
+	require.Equal(t, []recordedVersion{{version: int64(prev)}}, readRecordedVersions(t, db))
+
+	setRecordedVersions(t, db, recordedVersion{version: latest})
+	st, err = database.MigrationStatus(ctx, db)
+	require.NoError(t, err)
+	require.True(t, st.Current())
 }
