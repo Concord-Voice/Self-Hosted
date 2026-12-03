@@ -268,7 +268,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	handle, action := s.readRoute(r.URL.Path)
 	if handle == nil {
 		refuse(w, http.StatusNotFound, "unknown_action")
-		log.Printf("concord-agent: refused unknown action")
 		return
 	}
 	if r.Method != http.MethodGet {

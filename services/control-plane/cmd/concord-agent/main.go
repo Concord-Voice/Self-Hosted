@@ -54,6 +54,12 @@ const (
 	setupMaxConns          = 16
 	setupMaxConnsPerSource = 4
 	setupWriteTimeout      = 30 * time.Second
+	// agentMaxConns bounds the connections any socket-group process can hold
+	// open on the agent socket; the control plane needs only a few.
+	agentMaxConns = 32
+	// agentIOTimeout bounds each request's body read and response write. The
+	// long read routes extend their own write deadline.
+	agentIOTimeout = 30 * time.Second
 )
 
 func main() {
@@ -130,6 +136,7 @@ func run() int {
 		return 1
 	}
 	srv := newAgentServer(agent)
+	ln = capConns(srv, ln, agentMaxConns)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	configureAlerts(ctx, agent)
@@ -177,10 +184,47 @@ func newAgentServer(agent http.Handler) *http.Server {
 		ConnContext:       hostagent.PeerConnContext,
 		ReadHeaderTimeout: 5 * time.Second,
 		// Bound body reads, including net/http's post-handler drain for
-		// rejected methods and bodyless GETs.
-		ReadTimeout:       30 * time.Second,
-		MaxHeaderBytes:    8 << 10,
-		IdleTimeout:       60 * time.Second,
+		// rejected methods and bodyless GETs. net/http clears this deadline
+		// once the body hits EOF, so it never cancels a long handler.
+		ReadTimeout: agentIOTimeout,
+		// Bound responses to a client that stops reading; health and log
+		// follow extend their own deadline per request.
+		WriteTimeout:   agentIOTimeout,
+		MaxHeaderBytes: 8 << 10,
+		IdleTimeout:    60 * time.Second,
+	}
+}
+
+// connCap closes connections past its limit at accept. It does not wrap them,
+// as netutil.LimitListener does, because the peer check needs the raw
+// *net.UnixConn. srv's ConnState returns a slot when a connection ends.
+type connCap struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func capConns(srv *http.Server, ln net.Listener, limit int) net.Listener {
+	c := connCap{Listener: ln, slots: make(chan struct{}, limit)}
+	srv.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed || state == http.StateHijacked {
+			<-c.slots
+		}
+	}
+	return c
+}
+
+func (c connCap) Accept() (net.Conn, error) {
+	for {
+		conn, err := c.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case c.slots <- struct{}{}:
+			return conn, nil
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
