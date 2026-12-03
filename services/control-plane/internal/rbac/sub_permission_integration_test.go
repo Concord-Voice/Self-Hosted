@@ -1239,3 +1239,137 @@ func TestAnyRankVerdict_UpdateRoleSetRefusalDoesNotDiscloseVoiceOccupancy(t *tes
 	assert.Equal(t, [2]int64{arBit20, 0}, busy.roleBits(t, busyRole), "nothing written")
 	assert.NotContains(t, logs.String(), "capture_channel_limit", "no request crossed the capture bound")
 }
+
+// arUnheldBit is the lowest voice-overridable non-S bit userID does not hold at
+// server scope (and that is not bit 30, which the delegated fixtures hold).
+func arUnheldBit(t *testing.T, f arFixture, userID string) int64 {
+	t.Helper()
+	perms, err := arResolver(f.ts).ResolveServerPermissionsTx(context.Background(), f.ts.DB, f.serverID, userID)
+	require.NoError(t, err)
+	free := int64(rbac.VoiceChannelOverridablePermissions) &^ arS &^ arBit30 &^ int64(perms)
+	require.NotZero(t, free)
+	return free & -free
+}
+
+// §7.1 order, clear direction: a request that drops a stored S flag together
+// with a bit the manager lacks gets the escalation 403 on every route, and
+// nothing is written. Kills: the verdict answering before the escalation check
+// when S is cleared.
+func TestAnyRankVerdict_EscalationAnswersFirst_ClearDirection(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	x := arUnheldBit(t, f, f.mgr.ID)
+
+	roleID := f.role(t, arMovePair, 0)
+	arRequireBody(t, f.patchRole(f.mgr.AccessToken, roleID, x|arBit20), http.StatusForbidden, arEscalationBody)
+	assert.Equal(t, [2]int64{arMovePair, 0}, f.roleBits(t, roleID))
+
+	for _, r := range f.overrideRoutes(t, true) {
+		target := f.role(t, 0, 0)
+		r.seed(t, target, arMutePair, 0)
+		arRequireBody(t, arPut(ts, r.path, f.mgr.AccessToken, "role", target, x|arBit18, 0), http.StatusForbidden, arEscalationBody)
+		assert.Equal(t, arRow{allow: arMutePair, ok: true}, r.row(t, target), "%s: the row is unchanged", r.name)
+	}
+}
+
+// §7.1 order, inactive set: an S bit whose parent is off is a change of S too,
+// so it still gets the escalation 403 first.
+func TestAnyRankVerdict_EscalationAnswersFirst_InactiveFlag(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	x := arUnheldBit(t, f, f.mgr.ID)
+
+	roleID := f.role(t, 0, 0)
+	arRequireBody(t, f.patchRole(f.mgr.AccessToken, roleID, x|arBit35), http.StatusForbidden, arEscalationBody)
+	assert.Equal(t, [2]int64{0, 0}, f.roleBits(t, roleID))
+
+	for _, r := range f.overrideRoutes(t, true) {
+		target := f.role(t, 0, 0)
+		arRequireBody(t, arPut(ts, r.path, f.mgr.AccessToken, "role", target, x|arBit33, 0), http.StatusForbidden, arEscalationBody)
+		assert.False(t, r.row(t, target).ok, "%s: nothing written", r.name)
+	}
+}
+
+// §7.1 order on the delegated upsert: an unheld non-S bit plus a change of S
+// gets #452's delegated 403, not the any-rank 403, on both branches.
+func TestAnyRankVerdict_DelegatedEscalationAnswersFirst(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+
+	t.Run("ordinary branch", func(t *testing.T) {
+		d := f.delegatedManager(t, arMutePair)
+		x := arUnheldBit(t, f, d.ID)
+		low := f.roleAt(t, 1, 0, 0)
+		w := arPut(ts, channelOverridesPath(f.voiceID), d.AccessToken, "role", low, x|arMutePair, 0)
+		arRequireBody(t, w, http.StatusForbidden, arForbiddenBody)
+		assert.False(t, arChannelRow(t, ts, f.voiceID, "role", low).ok)
+	})
+	t.Run("supersession branch", func(t *testing.T) {
+		m := f.delegatedManager(t, arTempMove|arMutePair)
+		x := arUnheldBit(t, f, m.ID)
+		target, _ := f.user(t, "arx", 0, 0)
+		_, err := ts.DB.Exec(`INSERT INTO channel_permission_overrides
+			(id, channel_id, target_type, target_id, allow, deny, inactive_any_rank, is_temporary, temporary_reason, granted_at)
+			VALUES ($1, $2, 'user', $3, $4, 0, 0, TRUE, 'move_granted', NOW())`, uuid.NewString(), f.voiceID, target.ID, arTempMove)
+		require.NoError(t, err)
+		w := arPut(ts, channelOverridesPath(f.voiceID), m.AccessToken, "user", target.ID, arTempMove|x|arBit33, 0)
+		arRequireBody(t, w, http.StatusForbidden, arForbiddenBody)
+		assert.Equal(t, arRow{allow: arTempMove, ok: true}, arChannelRow(t, ts, f.voiceID, "user", target.ID))
+	})
+}
+
+// A non-admin re-saving a role with S exactly as stored gets 200 whatever else
+// changes, including nothing, and an inactive flag stays inactive.
+func TestAnyRankResave_NonAdminRole_SUnchanged(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+
+	t.Run("inactive flag, base off, another bit added", func(t *testing.T) {
+		roleID := f.role(t, 0, arBit35)
+		w := f.patchRole(f.mgr.AccessToken, roleID, arBit35|arBit19)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, [2]int64{arBit19, arBit35}, f.roleBits(t, roleID))
+	})
+	t.Run("identical value, live flag", func(t *testing.T) {
+		roleID := f.role(t, arMovePair, 0)
+		w := f.patchRole(f.mgr.AccessToken, roleID, arMovePair)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, [2]int64{arMovePair, 0}, f.roleBits(t, roleID))
+	})
+	t.Run("identical value, inactive flag", func(t *testing.T) {
+		roleID := f.role(t, 0, arBit35)
+		w := f.patchRole(f.mgr.AccessToken, roleID, arBit35)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, [2]int64{0, arBit35}, f.roleBits(t, roleID))
+	})
+}
+
+// A stale request on an override upsert: older than the stored S, the 403 and
+// the row keeps the stored value, for a server-scope manager on both routes and
+// for a delegated manager on the ordinary branch.
+func TestAnyRankVerdict_StaleOverrideUpserts(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	for _, r := range f.overrideRoutes(t, true) {
+		t.Run(r.name+"/clears an inactive-only flag", func(t *testing.T) {
+			target := f.role(t, 0, 0)
+			r.seed(t, target, 0, arBit33)
+			arRequireBody(t, arPut(ts, r.path, f.mgr.AccessToken, "role", target, 0, 0), http.StatusForbidden, arAnyRankBody(arBit33))
+			assert.Equal(t, arRow{inactive: arBit33, ok: true}, r.row(t, target))
+		})
+		t.Run(r.name+"/sets a flag the stored row lacks", func(t *testing.T) {
+			target := f.role(t, 0, 0)
+			r.seed(t, target, arBit18, 0)
+			arRequireBody(t, arPut(ts, r.path, f.mgr.AccessToken, "role", target, arMutePair, 0), http.StatusForbidden, arAnyRankBody(arBit33))
+			assert.Equal(t, arRow{allow: arBit18, ok: true}, r.row(t, target))
+		})
+	}
+	t.Run("delegated manager sets a flag the stored row lacks", func(t *testing.T) {
+		d := f.delegatedManager(t, arMutePair)
+		target := f.roleAt(t, 1, 0, 0)
+		arSeedChannelRow(t, ts, f.voiceID, "role", target, arBit18, 0)
+		arRequireBody(t, arPut(ts, channelOverridesPath(f.voiceID), d.AccessToken, "role", target, arMutePair, 0),
+			http.StatusForbidden, arAnyRankBody(arBit33))
+		assert.Equal(t, arRow{allow: arBit18, ok: true}, arChannelRow(t, ts, f.voiceID, "role", target))
+	})
+}
