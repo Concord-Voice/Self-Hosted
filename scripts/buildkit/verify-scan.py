@@ -120,8 +120,8 @@ def inventory(report):
 def require_components(actual, variant):
     expected = {
         "alpine": {"brotli-libs": "1.2.1-r0", "libcurl": "8.23.0-r0"},
-        "usr/bin/buildctl": {"stdlib": "v1.26.11", "golang.org/x/net": "v0.62.0"},
-        "usr/bin/buildkitd": {"stdlib": "v1.26.11", "golang.org/x/net": "v0.62.0",
+        "usr/bin/buildctl": {"stdlib": "v1.27.4", "golang.org/x/net": "v0.62.0"},
+        "usr/bin/buildkitd": {"stdlib": "v1.27.4", "golang.org/x/net": "v0.62.0",
                               "github.com/moby/go-archive": "v0.3.3"},
         "usr/bin/buildkit-runc": {"stdlib": "v1.27.4", "golang.org/x/net": "v0.62.0"},
         **{f"usr/bin/buildkit-cni-{name}": {"stdlib": "v1.27.4"} for name in CNI},

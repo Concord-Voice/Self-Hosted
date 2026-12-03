@@ -2531,3 +2531,38 @@ func TestRoleWriters_StripFencesKeysOfEveryHolder(t *testing.T) {
 		})
 	}
 }
+
+// TestRoleWriters_NoopStripFencesLinkedChat: an AssignRole of a role the
+// member already holds still strips the role's bit-62 allow on a voice
+// channel. A holder whose only View Voice was that allow loses the voice
+// channel and, with it, its linked chat (#467), so the no-op path fences the
+// chat for every holder too.
+func TestRoleWriters_NoopStripFencesLinkedChat(t *testing.T) {
+	f := newCleanupFixture(t)
+	a := f.ts.CreateTestUser(t, "chatfencea")
+	d := f.ts.CreateTestUser(t, "chatfenced")
+	f.ts.AddMemberToServer(t, f.serverID, a.ID, "member")
+	f.ts.AddMemberToServer(t, f.serverID, d.ID, "member")
+	var everyone string
+	require.NoError(t, f.ts.DB.QueryRow(
+		`SELECT id FROM roles WHERE server_id = $1 AND is_default`, f.serverID).Scan(&everyone))
+	voiceID := f.ts.CreateVoiceChannel(t, f.serverID, "chat-fence-voice")
+	chatID := createLinkedTextChannel(t, f.ts, f.serverID, voiceID, "chat-fence-chat")
+	f.ordinaryRow(t, voiceID, "role", everyone, 0, int64(rbac.PermViewVoiceChannels))
+	role := f.ts.CreateTestRole(t, f.serverID, "legacy-chat-fence", 1, 0)
+	f.legacyRow(t, voiceID, "role", role, cleanupBit62, 0)
+	f.ts.AssignRoleToUser(t, f.serverID, a.ID, role)
+	f.ts.AssignRoleToUser(t, f.serverID, d.ID, role)
+	for _, u := range []testhelpers.TestUser{a, d} {
+		f.holdKey(t, chatID, u.ID)
+	}
+	f.holdKey(t, chatID, f.owner.ID)
+
+	w := f.ts.DoRequest("POST", assignRolePath(f.serverID, a.ID), map[string]interface{}{"role_id": role},
+		testhelpers.AuthHeaders(f.owner.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	assert.Equal(t, []string{f.owner.ID}, keyHolders(t, f.ts.DB, chatID),
+		"both holders lose the chat key; the owner keeps it")
+	assert.Len(t, revocations(t, f.ts.DB, chatID), 1, "the chat rotates exactly once")
+}
