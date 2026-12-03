@@ -416,6 +416,7 @@ func migration144Without209(t *testing.T, ts *testhelpers.TestServer) {
 		return n == 1
 	}
 	require.True(t, applied(), "the test database must be on the 000209 schema")
+	migration211Lifted(t, ts)
 	_, err := ts.DB.ExecContext(ctx, down)
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -424,6 +425,41 @@ func migration144Without209(t *testing.T, ts *testhelpers.TestServer) {
 		}
 		if _, err := ts.DB.ExecContext(ctx, up); err != nil {
 			t.Errorf("cleanup: could not re-apply 000209: %v", err)
+		}
+	})
+}
+
+// migration211Lifted puts the shared test database back on the 000209 schema for
+// one test, by running 000211's down migration when it is applied: 000211 widens
+// 000209's catalog CHECKs and adds the any-rank parent and deny CHECKs, so a
+// historical test that seeds S bits (MaxInt64, -1) or re-runs 000209's up file
+// would otherwise meet 000211's constraints first, or replace its widened catalog
+// literal with the old one. The cleanup re-applies the 000211 up migration, which
+// reads the flags the down saved back from any_rank_rollback_state. It is
+// registered before the caller's own cleanups, which run first (LIFO), so the
+// 000209 schema is back by the time 000211 goes on top of it.
+func migration211Lifted(t *testing.T, ts *testhelpers.TestServer) {
+	t.Helper()
+	ctx := context.Background()
+	applied := func() bool {
+		var n int
+		require.NoError(t, ts.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM pg_constraint WHERE conname = 'roles_permissions_any_rank_parent'`).Scan(&n))
+		return n == 1
+	}
+	if !applied() {
+		return
+	}
+	up := migrationReadFile(t, "../../migrations/000211_voice_any_rank_permissions.up.sql")
+	down := migrationReadFile(t, "../../migrations/000211_voice_any_rank_permissions.down.sql")
+	_, err := ts.DB.ExecContext(ctx, down)
+	require.NoError(t, err, "000211 down must lift cleanly before a historical test")
+	t.Cleanup(func() {
+		if applied() {
+			return
+		}
+		if _, err := ts.DB.ExecContext(ctx, up); err != nil {
+			t.Errorf("cleanup: could not re-apply 000211: %v", err)
 		}
 	})
 }

@@ -200,3 +200,19 @@ WHERE r.deny <> 0;
 The receipt tables hold IDs and permission bitfields only. They stay until the 000210 down drops them. Do not drop them by hand: the cleanup runner and account erasure write to `linked_chat_override_receipts`, so without it the cleanup fails on every pass and every account erasure fails.
 
 To roll back to a release before 000210, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `linked_chat_override_receipts` is absent before resuming service. There is no supported in-place down on a self-host install. Never run a release before 000210 against a database that has 000210: it reads a chat's own overrides, which the migration deleted, so every chat that a chat-level deny kept private becomes readable, with its key, to members with View Text Channels. Operators who run `cmd/migrate` from the source tree can run the 000210 down. It turns sync back on and restores the deleted override rows from the receipts (the newest receipt when one target has several), then drops the receipt tables. It cannot restore the Administrator bit on rows the cleanup runner removed (they come back without it), rows whose channel or user was deleted since, or chat keys the cleanup runner purged. It does not restore temporary move grants, because their voice sessions have ended.
+
+### Migration 000211 (voice any-rank permissions)
+
+The control plane applies 000211 when it boots, like every migration. This upgrade stops the service briefly; the deploy script does not run old and new binaries together. Never apply this migration by hand while the old control plane is serving.
+
+What it does to your data:
+
+- Every role that holds Move Members is given the new "Move any rank" permission, so Move keeps its reach. The migration prints a notice with the number of roles it changed.
+- "Mute any rank" and "Deafen any rank" start off everywhere. Nothing is granted that was not granted before.
+- Any value stored in those bits before the upgrade is cleared first. Nothing read those bits before this release.
+- It adds a column named `inactive_any_rank` to the role, channel override and category override tables, and tightens their CHECK constraints.
+- It takes a short exclusive lock on the role and override tables (3 s lock timeout). The tables are small, so the lock is brief.
+
+If the lock times out, the migration rolls back whole and the control plane refuses to boot on a dirty version. Recover with `migrate -command=force -force-version=209` (the migration before 000211), then boot again. The recovery rule is in the migrations rules.
+
+To roll back past this release, stop the control plane, run the down from a checkout of this release with `cmd/migrate` (`-command=down -steps=<k>`, where `k` counts the migrations this release adds above the older image's latest: this one, plus 000209's when they ship together), confirm the older image's `migrations status` reads `current <n>`, then start the older image. The down saves every flag in a table named `any_rank_rollback_state`, leaves it in place, and the next upgrade puts each flag back, so a rollback loses no setting. Run that upgrade against the same database with the control plane's own settings: an upgrade that does not find the table gives "Move any rank" to every role that has Move Members. One exception: on a channel that follows its category, an override that still carries the legacy Administrator permission gets its category's "any rank" settings only after the Administrator override cleanup has removed that permission.

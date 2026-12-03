@@ -558,6 +558,29 @@ const (
 	wireCategorySet = "61698211336" // C with the any-rank bits 33-35 (Security#71)
 )
 
+// A category row holding a voice parent bit together with its any-rank bit
+// (Mute | Mute any rank) copies to a text child with neither: C_text holds
+// neither bit 18 nor any of S. A voice child keeps the row whole. Neither copy
+// may trip the database parent or catalog CHECKs. Regression lock for the
+// per-type mask (Security#71).
+func TestCategorySync_TextChildDropsParentAndAnyRankTogether(t *testing.T) {
+	const muteAndAnyRank = int64(8590196736) // bit 18 | bit 33
+	const parentAndS = int64(1<<18) | int64(rbac.AnyRankPermissions)
+
+	f := newSyncFixture(t)
+	f.seedCategoryUserRow(t, muteAndAnyRank, 0)
+	text := f.child(t, "text", false)
+	voice := f.child(t, "voice", false)
+
+	f.enableSync(t, text)
+	f.enableSync(t, voice)
+
+	assert.Zero(t, f.rowOn(t, text, "user", f.member.ID)[0]&parentAndS,
+		"a text child keeps no bit of Mute | any-rank")
+	assert.Equal(t, [2]int64{muteAndAnyRank, 0}, f.rowOn(t, voice, "user", f.member.ID),
+		"a voice child keeps the whole row")
+}
+
 func getJSONMap(t *testing.T, ts *testhelpers.TestServer, path, token string) map[string]any {
 	t.Helper()
 	w := ts.DoRequest("GET", path, nil, testhelpers.AuthHeaders(token))
