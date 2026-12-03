@@ -28,7 +28,10 @@ The accepted procedure used a fresh Ubuntu 24.04 amd64 host, Docker Engine and i
 
 ```sh
 umask go-w
-tar --extract --gzip --same-permissions --no-same-owner --file concord-selfhost-0.4.0.tar.gz
+(
+  umask 022
+  tar --extract --gzip --same-permissions --no-same-owner --file concord-selfhost-0.4.0.tar.gz
+)
 cd concord-selfhost-0.4.0
 ./infrastructure/deploy/install-selfhost.sh --preflight-only
 ```
