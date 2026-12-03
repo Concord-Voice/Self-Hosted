@@ -31,21 +31,29 @@ func scopeAuditMetadata(t *testing.T, ts *testhelpers.TestServer, channelID, act
 }
 
 // The channel audit rows carry what changed (round 3 C5, C6, C7): PATCH
-// records changed_fields with old and new values from the locked row, DELETE
-// the channel's name and the linked text channels its DELETE cascaded to, and
-// the expiration change its row; every row names its authority from the one
-// set server | channel_delegate | unknown. Kills: changed_fields taken from the
-// request (it would list type, and the unchanged emoji), the cascade ids or
-// name missing, the expiration row missing, or the old "channel" value.
+// records changed_fields, the sorted names of the fields that differ from the
+// locked row, DELETE the linked text channels its DELETE cascaded to, and the
+// expiration change its row; every row names its authority from the one set
+// server | channel_delegate | unknown. No row carries a channel value (name,
+// emoji), since View Audit Log alone reads them. Kills: changed_fields taken
+// from the request (it would list type), unsorted, or carrying values; the
+// cascade ids missing or the deleted name recorded; the expiration row
+// missing; or the old "channel" value.
 func TestChannelChange_AuditRowsCarryChangesAndCascade(t *testing.T) {
 	ts := setupTS(t)
 	f := newScopeFixture(t, ts)
 
-	code, body := scopeSend(ts, http.MethodPatch, f.patchPath, scopeRename("audited-rename"), f.allowOnly)
+	rename := map[string]any{"name": "audited-rename", "type": "text", "emoji": "auditmoji"}
+	code, body := scopeSend(ts, http.MethodPatch, f.patchPath, rename, f.allowOnly)
 	require.Equal(t, http.StatusOK, code, body)
 	assert.Equal(t, "channel_delegate", scopeAuditAuthority(t, ts, f.channelID, "channel_updated"))
-	assert.JSONEq(t, `{"name":{"old":"gated","new":"audited-rename"}}`,
-		scopeAuditMetadata(t, ts, f.channelID, "channel_updated", "changed_fields"))
+	assert.JSONEq(t, `["emoji","name"]`, scopeAuditMetadata(t, ts, f.channelID, "channel_updated", "changed_fields"))
+	var raw string
+	require.NoError(t, ts.DB.QueryRow(`SELECT metadata::text FROM audit_log WHERE target_id = $1 AND action = 'channel_updated'
+		ORDER BY created_at DESC LIMIT 1`, f.channelID).Scan(&raw))
+	for _, value := range []string{"audited-rename", "auditmoji", "gated"} {
+		assert.NotContains(t, raw, value, "the row carries no channel value")
+	}
 
 	code, body = scopeSend(ts, http.MethodPatch, f.patchPath+"/expiration", shortenBody(""), f.allowOnly)
 	require.Equal(t, http.StatusOK, code, body)
@@ -55,7 +63,7 @@ func TestChannelChange_AuditRowsCarryChangesAndCascade(t *testing.T) {
 	code, body = scopeSend(ts, http.MethodDelete, pathChannelsPrefix+voiceID, nil, f.owner)
 	require.Equal(t, http.StatusOK, code, body)
 	assert.Equal(t, "server", scopeAuditAuthority(t, ts, voiceID, "channel_deleted"))
-	assert.Equal(t, "scope-voice", scopeAuditMetadata(t, ts, voiceID, "channel_deleted", "name"))
+	assert.Equal(t, "<absent>", scopeAuditMetadata(t, ts, voiceID, "channel_deleted", "name"), "no channel name")
 	assert.JSONEq(t, `["`+f.otherChannelID+`"]`, scopeAuditMetadata(t, ts, voiceID, "channel_deleted", "cascaded_channel_ids"))
 	assert.False(t, chanGateChannelExists(t, ts.DB, f.otherChannelID), "the linked text channel went with it")
 

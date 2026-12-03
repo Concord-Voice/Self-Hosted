@@ -1283,21 +1283,25 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"channel": channel})
 }
 
-// channelChangedFields is the channel_updated audit's changed_fields: each
-// field whose value differs between prior, the row locked in the write
-// transaction, and channel, the row the UPDATE returned, as {"old", "new"};
-// an unset optional value is null. The type is not compared: it cannot change.
-func channelChangedFields(prior channelAuthorityState, channel models.Channel) map[string]interface{} {
-	changed := map[string]interface{}{}
-	add := func(field string, oldValue, newValue *string) {
-		if !sameOptionalString(oldValue, newValue) {
-			changed[field] = map[string]interface{}{"old": oldValue, "new": newValue}
+// channelChangedFields is the channel_updated audit's changed_fields: the
+// sorted names of the fields whose value differs between prior, the row locked
+// in the write transaction, and channel, the row the UPDATE returned. Names
+// only, never values: the audit log is readable with View Audit Log alone, so a
+// value would show a private channel's contents to a member who cannot see
+// that channel. The type is not compared: it cannot change.
+func channelChangedFields(prior channelAuthorityState, channel models.Channel) []string {
+	changed := []string{}
+	for field, same := range map[string]bool{
+		"name":               prior.Name == channel.Name,
+		"emoji":              sameOptionalString(prior.Emoji, channel.Emoji),
+		"audio_quality_tier": sameOptionalString(prior.AudioQualityTier, channel.AudioQualityTier),
+		"group_id":           sameOptionalString(prior.GroupID, channel.GroupID),
+	} {
+		if !same {
+			changed = append(changed, field)
 		}
 	}
-	add("name", &prior.Name, &channel.Name)
-	add("emoji", prior.Emoji, channel.Emoji)
-	add("audio_quality_tier", prior.AudioQualityTier, channel.AudioQualityTier)
-	add("group_id", prior.GroupID, channel.GroupID)
+	sort.Strings(changed)
 	return changed
 }
 
@@ -2133,7 +2137,7 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 
 	h.log.Info("Channel deleted", "channel_id", channelID, "user_id", userID)
 	h.auditChannelChange(ctx, serverID, userID, channelID, "channel_deleted",
-		map[string]interface{}{"name": deleted.name, "cascaded_channel_ids": deleted.cascadedChannelIDs})
+		map[string]interface{}{"cascaded_channel_ids": deleted.cascadedChannelIDs})
 
 	h.broadcastChannelDeleted(serverID, channelID)
 
@@ -2188,10 +2192,9 @@ type deleteChannelInput struct {
 }
 
 // deletedChannel is what deleteChannelTx read under lock for the
-// channel_deleted audit: the channel's name and the linked text channels its
-// DELETE cascaded to, in id order.
+// channel_deleted audit: the linked text channels its DELETE cascaded to, in
+// id order. IDs only, like every channel-targeted audit row.
 type deletedChannel struct {
-	name               string
 	cascadedChannelIDs []string
 }
 
@@ -2218,9 +2221,9 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	if err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
-	var lockedServerID, lockedName string
+	var lockedServerID string
 	var lockedVoice bool
-	if err := tx.QueryRowContext(ctx, `SELECT server_id, type = 'voice', name FROM channels WHERE id = $1 FOR UPDATE`, in.channelID).Scan(&lockedServerID, &lockedVoice, &lockedName); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT server_id, type = 'voice' FROM channels WHERE id = $1 FOR UPDATE`, in.channelID).Scan(&lockedServerID, &lockedVoice); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return mfaenforce.Unconfirmed, errChannelAuthoritySetChanged
 		}
@@ -2243,7 +2246,7 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE id = $1 AND server_id = $2`, in.channelID, in.serverID); err != nil {
 		return mfaenforce.Unconfirmed, fmt.Errorf("delete channel: %w", err)
 	}
-	*deleted = deletedChannel{name: lockedName, cascadedChannelIDs: append([]string{}, linked...)}
+	*deleted = deletedChannel{cascadedChannelIDs: append([]string{}, linked...)}
 	return outcome, nil
 }
 
