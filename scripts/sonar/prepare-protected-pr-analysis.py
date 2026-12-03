@@ -51,7 +51,7 @@ V2_PAYLOAD_SELECTION_KEYS = {"version", "known", "mode", "head_sha", "base_sha",
                              "merge_base_sha", "changed_files", "policy_sha", "hotfix", "selected",
                              "advisory", "workers", "npm_workspaces", "license_go",
                              "coverage_required", "codeql_matrix"}
-SUPPORT = {"package.json", "packages/e2ee-client/tsconfig.json", "packages/e2ee-client/package.json",
+SUPPORT = {".github/dependabot.yml", "package.json", "packages/e2ee-client/tsconfig.json", "packages/e2ee-client/package.json",
            "packages/protocol/tsconfig.json", "packages/protocol/package.json",
            "client/admin/tsconfig.json", "client/admin/tsconfig.app.json",
            "client/admin/tsconfig.node.json", "client/admin/tsconfig.e2e.json",
