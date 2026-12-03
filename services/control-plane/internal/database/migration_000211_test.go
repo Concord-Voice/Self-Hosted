@@ -1015,9 +1015,9 @@ func TestMigration000211_CutoverGateSeesMigration(t *testing.T) {
 	require.NoError(t, down.Close())
 	require.GreaterOrEqual(t, latest, int64(211))
 
-	// An upgrading database records the migration before 000211. This release
-	// has no 000210, so the recovery text says force 209 (migrations.md).
-	const prevVersion = 209
+	// An upgrading database records the migration before 000211, which is
+	// #467's 000210, so the recovery text's <p> is 210 (migrations.md).
+	const prevVersion = 210
 	prev, err := src.Prev(211)
 	require.NoError(t, err)
 	require.Equal(t, uint(prevVersion), prev)
