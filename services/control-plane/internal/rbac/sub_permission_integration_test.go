@@ -358,7 +358,7 @@ func TestAnyRankVerdict_UnenrolledAdministratorRefused(t *testing.T) {
 		purpose stepup.Purpose // the control's step-up purpose; "" when none is asked for
 		build   func(t *testing.T) gapA5Write
 	}{
-		{"CreateRole with S", rgEnrollmentBody(), http.StatusCreated, stepup.PurposeRoleCreate, func(t *testing.T) gapA5Write {
+		{"CreateRole with S", rgEnrollmentBody(), http.StatusCreated, stepup.PurposeRoleCreate, func(_ *testing.T) gapA5Write {
 			var name string
 			return gapA5Write{
 				send: func(token, code string) *httptest.ResponseRecorder {
