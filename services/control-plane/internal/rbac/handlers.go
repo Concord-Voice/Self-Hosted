@@ -2658,7 +2658,11 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 			&override.ID, &override.ChannelID, &override.TargetType, &override.TargetID,
 			&override.Allow, &inactive, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
 		); err != nil {
-			continue
+			// A skipped row would answer 200 without it, hiding its stored
+			// any-rank flag from a client that re-saves the list (D-P31).
+			h.log.Error("Failed to scan override", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+			return
 		}
 		override.Allow = mergeAnyRank(override.Allow, inactive)
 		overrides = append(overrides, override)
@@ -3855,7 +3859,11 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 			&override.ID, &override.CategoryID, &override.TargetType, &override.TargetID,
 			&override.Allow, &inactive, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
 		); err != nil {
-			continue
+			// A skipped row would answer 200 without it, hiding its stored
+			// any-rank flag from a client that re-saves the list (D-P31).
+			h.log.Error("Failed to scan category override", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+			return
 		}
 		override.Allow = mergeAnyRank(override.Allow, inactive)
 		overrides = append(overrides, override)

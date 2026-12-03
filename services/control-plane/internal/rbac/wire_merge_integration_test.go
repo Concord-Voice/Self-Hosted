@@ -218,6 +218,40 @@ func TestWireMerge_EveryRoleAndOverridePayload(t *testing.T) {
 	})
 }
 
+// An override list never answers 200 without one of its rows: since D-P31 a
+// missing row also hides its stored flag from a client that re-saves the list.
+// updated_at is nullable and scans into a string, so a NULL there is a row the
+// scan cannot read; the list answers 500. Kills: a per-row scan error that
+// skips the row.
+func TestWireMerge_OverrideListUnreadableRowFails(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	categoryID, _ := f.category(t, false)
+
+	for _, tc := range []struct {
+		name     string
+		parent   ogParent
+		parentID string
+		path     string
+		nullOut  string
+	}{
+		{"channel list", ogChannelParent, f.voiceID, channelOverridesPath(f.voiceID),
+			`UPDATE channel_permission_overrides SET updated_at = NULL WHERE id = $1`},
+		{"category list", ogCategoryParent, categoryID, categoryOverridesPath(categoryID),
+			`UPDATE category_permission_overrides SET updated_at = NULL WHERE id = $1`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rowID := orSeed(t, ts, tc.parent, tc.parentID, f.role(t, 0, 0), 0, 0, arBit33)
+			_, err := ts.DB.Exec(tc.nullOut, rowID)
+			require.NoError(t, err)
+
+			w := ts.DoRequest(http.MethodGet, tc.path, nil, testhelpers.AuthHeaders(f.owner.AccessToken))
+			require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+			assert.JSONEq(t, `{"error":"Failed to fetch overrides"}`, w.Body.String())
+		})
+	}
+}
+
 // The merge is a wire value only. A member whose only roles are @all and a
 // role holding Move any rank inactive computes no bit of S, on the server and
 // on a voice channel where an override holds Mute any rank inactive, while the
