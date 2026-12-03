@@ -16442,6 +16442,14 @@ paths:
 
         both subset checks only while their MFA-masked permissions still carry Administrator.
 
+        The voice "any rank" flags (Mute, Deafen and Move any rank) count whether their base
+
+        permission is on or off, on the role and on the role''s role-target channel and category
+
+        overrides. An assigner who is neither the owner nor an Administrator must hold each such
+
+        flag, or the request gets the 403 permission-escalation error.
+
         Rate limit: 5 requests per minute.
 
         '

@@ -215,4 +215,11 @@ What it does to your data:
 
 If the lock times out, the migration rolls back whole and the control plane refuses to boot on a dirty version. Recover with `migrate -command=force -force-version=209` (the migration before 000211), then boot again. The recovery rule is in the migrations rules.
 
-To roll back past this release, stop the control plane, run the down from a checkout of this release with `cmd/migrate` (`-command=down -steps=<k>`, where `k` counts the migrations this release adds above the older image's latest: this one, plus 000209's when they ship together), confirm the older image's `migrations status` reads `current <n>`, then start the older image. The down saves every flag in a table named `any_rank_rollback_state`, leaves it in place, and the next upgrade puts each flag back, so a rollback loses no setting. Run that upgrade against the same database with the control plane's own settings: an upgrade that does not find the table gives "Move any rank" to every role that has Move Members. One exception: on a channel that follows its category, an override that still carries the legacy Administrator permission gets its category's "any rank" settings only after the Administrator override cleanup has removed that permission.
+A rollback past this release is stop-start too. Do these four steps:
+
+1. Stop the control plane.
+2. From a checkout of this release, in `services/control-plane`, run `go run ./cmd/migrate -command=down -steps=<k>` (or a `migrate` binary built from that checkout) with the control plane's environment. `cmd/migrate` loads the full control-plane configuration. `k` is the number of migrations this release adds above the older image's latest: this one, plus 000209 when the two ship together. In that case the 000209 rollback notes above also apply.
+3. Confirm that the older image's `migrations status` reads `current <n>`.
+4. Start the older image.
+
+The down saves every flag in a table named `any_rank_rollback_state`, leaves it in place, and the next upgrade puts each flag back, so a rollback loses no setting. Run that upgrade against the same database with the control plane's own settings: an upgrade that does not find the table gives "Move any rank" to every role that has Move Members. One exception: on a channel that follows its category, an override that still carries the legacy Administrator permission gets its category's "any rank" settings only after the Administrator override cleanup has removed that permission.
