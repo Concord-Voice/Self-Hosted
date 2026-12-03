@@ -3,8 +3,9 @@
 This procedure defines the update rehearsal for a specific pair of Self-Hosted
 archives. Use it on a disposable host until the target's verified release guide
 names the prior version, target version, storage profile, ingress configuration
-and migration path that passed. Publication and supported installs remain on
-hold under [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74).
+and migration path that passed. The [v0.4.0 acceptance receipt](https://github.com/Concord-Voice/Self-Hosted/issues/74#issuecomment-7362976816)
+covers a fresh install under its documented local and temporary-tunnel scope.
+The migration-bearing v0.3.0 upgrade and its paired backup and restore remain unverified.
 
 `concord-selfhost update --to TAG` is the separate
 [Git-checkout update command](selfhost-backup-restore.md#updating-to-a-release-tag).
