@@ -176,7 +176,9 @@ func TestVisibleChannelIDs_AgreesWithViewerFilter(t *testing.T) {
 		defaultRoleID string
 		owner         testhelpers.TestUser
 		member        testhelpers.TestUser
-		// channel ID -> the view bit its type requires
+		// channel ID -> the view bit a uniform case writes on it. The linked
+		// chat's own rows are inert since #467: its verdict follows the voice
+		// channel, which every uniform case writes identically.
 		channels                map[string]int64
 		textID, voiceID, linked string
 	}
@@ -371,13 +373,28 @@ func TestVisibleChannelIDs_AgreesWithViewerFilter(t *testing.T) {
 			visible: false,
 		},
 		{
-			name: "voice view deny keeps the linked text channel visible",
+			// The chat takes its voice channel's permissions (#467).
+			name: "voice view deny hides the linked chat",
 			setup: func(t *testing.T, f fixture) string {
 				ts.CreateChannelOverride(t, f.voiceID, "role", f.defaultRoleID, 0, viewVoice)
 				return f.member.ID
 			},
 			perChannel: func(f fixture) map[string]bool {
-				return map[string]bool{f.textID: true, f.voiceID: false, f.linked: true}
+				return map[string]bool{f.textID: true, f.voiceID: false, f.linked: false}
+			},
+		},
+		{
+			// Positive control (#467 L7): without View Text but with View Voice,
+			// the member reads the chat, because it follows the voice channel.
+			name: "view text loss keeps the linked chat visible with its voice channel",
+			setup: func(t *testing.T, f fixture) string {
+				_, err := ts.DB.Exec(`UPDATE roles SET permissions = permissions & ~$2::bigint WHERE id = $1`,
+					f.defaultRoleID, viewText)
+				require.NoError(t, err)
+				return f.member.ID
+			},
+			perChannel: func(f fixture) map[string]bool {
+				return map[string]bool{f.textID: false, f.voiceID: true, f.linked: true}
 			},
 		},
 	}

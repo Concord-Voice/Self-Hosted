@@ -1269,13 +1269,16 @@ func lockServerDeleteUsers(
 	return surviving, nil
 }
 
+// lockServerVoiceChannelParents locks every channel of the server in the one
+// channel lock order: the channels that are not chats first, then the chats,
+// each by id (#467, D16, §6.12).
 func lockServerVoiceChannelParents(
 	ctx context.Context,
 	tx *sql.Tx,
 	serverID string,
 ) (parents map[uuid.UUID]struct{}, returnErr error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id FROM channels WHERE server_id = $1 ORDER BY id FOR UPDATE`, serverID)
+		`SELECT id FROM channels WHERE server_id = $1 ORDER BY (linked_voice_channel_id IS NOT NULL), id FOR UPDATE`, serverID)
 	if err != nil {
 		return nil, fmt.Errorf("lock server voice channel parents: %w", err)
 	}

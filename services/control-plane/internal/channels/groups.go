@@ -191,10 +191,15 @@ func groupIDsForReorder(req ReorderChannelsRequest, states map[string]groupedCha
 	return ids
 }
 
+// groupedChannelStates is the pool twin of groupedChannelStatesTx. Both read
+// in the one channel lock order (#467, D16): the channels that are not chats
+// first, then the chats, each by id. The preflight comparison is
+// order-sensitive, so the two change together.
 func (h *Handler) groupedChannelStates(ctx context.Context, groupID string) ([]groupedChannelState, error) {
 	rows, err := h.db.QueryContext(ctx, `
 		SELECT id, group_id, sync_permissions, type = 'voice'
-		FROM channels WHERE group_id = $1 ORDER BY id LIMIT $2`, groupID, maxChannelWrappedKeys+1)
+		FROM channels WHERE group_id = $1
+		ORDER BY (linked_voice_channel_id IS NOT NULL), id LIMIT $2`, groupID, maxChannelWrappedKeys+1)
 	if err != nil {
 		return nil, fmt.Errorf("query grouped channel authority states: %w", err)
 	}
@@ -219,7 +224,8 @@ func (h *Handler) groupedChannelStates(ctx context.Context, groupID string) ([]g
 func groupedChannelStatesTx(ctx context.Context, tx *sql.Tx, groupID string) ([]groupedChannelState, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, group_id, sync_permissions, type = 'voice'
-		FROM channels WHERE group_id = $1 ORDER BY id LIMIT $2 FOR UPDATE`, groupID, maxChannelWrappedKeys+1)
+		FROM channels WHERE group_id = $1
+		ORDER BY (linked_voice_channel_id IS NOT NULL), id LIMIT $2 FOR UPDATE`, groupID, maxChannelWrappedKeys+1)
 	if err != nil {
 		return nil, fmt.Errorf("lock grouped channel authority states: %w", err)
 	}
@@ -268,10 +274,13 @@ func (h *Handler) requestedChannelStates(ctx context.Context, serverID string, c
 	return states, nil
 }
 
+// requestedChannelStatesTx locks the requested channels in the D16 order
+// (#467, §6.12). It returns a map, so its pool twin's order does not matter.
 func requestedChannelStatesTx(ctx context.Context, tx *sql.Tx, serverID string, channelIDs []string) (map[string]groupedChannelState, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, group_id, sync_permissions, type = 'voice'
-		FROM channels WHERE server_id = $1 AND id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`, serverID, pq.Array(channelIDs))
+		FROM channels WHERE server_id = $1 AND id = ANY($2::uuid[])
+		ORDER BY (linked_voice_channel_id IS NOT NULL), id FOR UPDATE`, serverID, pq.Array(channelIDs))
 	if err != nil {
 		return nil, fmt.Errorf("lock requested channel authority states: %w", err)
 	}
@@ -640,14 +649,21 @@ func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx,
 	if err != nil {
 		return nil, nil, nil, strips, err
 	}
-	candidates, err := rbac.CaptureChannelKeyCandidatesTx(ctx, tx, actualIDs, maxChannelWrappedKeys)
+	// A synced voice child's chat loses the members its voice channel loses,
+	// so the fence covers the chats too (#467, D6). Only the fence takes the
+	// union; the children stay the set the delete detaches.
+	fenceIDs, err := rbac.LockLinkedChatsTx(ctx, tx, serverID, actualIDs)
+	if err != nil {
+		return actualIDs, nil, nil, strips, err
+	}
+	candidates, err := rbac.CaptureChannelKeyCandidatesTx(ctx, tx, fenceIDs, maxChannelWrappedKeys)
 	if err != nil {
 		return actualIDs, nil, nil, strips, err
 	}
 	if strips, err = deleteChannelGroupChildrenTx(ctx, tx, serverID, groupID, actualIDs); err != nil {
 		return actualIDs, nil, nil, strips, err
 	}
-	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, userID, actualIDs, candidates)
+	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, userID, fenceIDs, candidates)
 	if err != nil {
 		return actualIDs, nil, nil, strips, err
 	}
@@ -1140,14 +1156,20 @@ func (h *Handler) reorderChannelAuthorityTx(ctx context.Context, tx *sql.Tx, req
 	if protected {
 		return affected, nil, nil, rbac.ErrTemporaryChannelOverrideManaged
 	}
-	candidates, err := rbac.CaptureChannelKeyCandidatesTx(ctx, tx, affected, maxChannelWrappedKeys)
+	// The fence covers the chats of the affected voice channels (#467, D6);
+	// the affected set itself is unchanged.
+	fenceIDs, err := rbac.LockLinkedChatsTx(ctx, tx, request.serverID, affected)
+	if err != nil {
+		return affected, nil, nil, err
+	}
+	candidates, err := rbac.CaptureChannelKeyCandidatesTx(ctx, tx, fenceIDs, maxChannelWrappedKeys)
 	if err != nil {
 		return affected, nil, nil, err
 	}
 	if err := applyReorderedChannelChangesTx(ctx, tx, request.serverID, request.reorder, locked, strips); err != nil {
 		return affected, nil, nil, err
 	}
-	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, request.serverID, request.userID, affected, candidates)
+	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, request.serverID, request.userID, fenceIDs, candidates)
 	if err != nil {
 		return affected, nil, nil, err
 	}
