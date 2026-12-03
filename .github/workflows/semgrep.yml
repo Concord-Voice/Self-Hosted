@@ -163,6 +163,24 @@ jobs:
           # full-scan, voiding the speedup.
           fetch-depth: 0
 
+      # Every file this job writes in the checkout has a fixed name. A PR that
+      # commits one of them (a symlink above all) redirects that write: semgrep's
+      # --sarif-output into the other category's report, or a report file onto
+      # the semgrep launcher on PATH. Refuse such a checkout before any scan.
+      - name: Refuse PR-planted scan output paths
+        run: |
+          set -euo pipefail
+          planted=0
+          for p in semgrep-custom.json semgrep-custom.sarif semgrep-community.json \
+                   semgrep-community.sarif semgrep-errors.txt semgrep-warnings.txt \
+                   semgrep-info.txt semgrep-community-text.txt semgrep-canary.json; do
+            if [ -e "$p" ] || [ -L "$p" ]; then
+              echo "::error::The checkout already contains $p; scan output is never written through a PR-controlled path."
+              planted=1
+            fi
+          done
+          exit "$planted"
+
       - name: Confirm protected scan checkout
         if: inputs.external-verdict
         env:

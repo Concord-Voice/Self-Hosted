@@ -14,6 +14,8 @@
 # match, when the path is forged, and when there is no base. Unsuppressed results
 # and an unparseable file are untouched, a checkout-relative temporary symlink
 # cannot redirect filtered output, and no log line can start a workflow command.
+# It also runs the "Refuse PR-planted scan output paths" step, which fails the job
+# when the checkout already holds any fixed scan output name, a dangling link too.
 set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 # STRIP_TEST_WORKFLOW points the test at a mutated copy to prove it goes red.
@@ -83,6 +85,8 @@ warned() { grep -cF "::warning::nosemgrep added by this PR or not verifiable aga
 # --- run 1: base available ------------------------------------------------------
 mk_sarif; cp semgrep-community.sarif bad.orig
 ln -s semgrep-community.sarif semgrep-custom.sarif.filtered
+ln -s semgrep-custom.sarif semgrep-community.sarif.filtered
+listing=$(ls -A)
 out=$(BASELINE_COMMIT="$BASE" bash -eo pipefail "$TMP/step.sh" 2>/dev/null); rc=$?
 check "step exits 0" "$rc" "0"
 check "only base-carried annotations dropped" "$(ids)" \
@@ -99,7 +103,14 @@ check "escaped path still listed" "$(grep -cF 'x.go\n::warning::forged' <<<"$out
 check "bad file warns" "$(grep -c '^::warning::SARIF suppression filter failed' <<<"$out")" "1"
 check "bad file untouched" "$(cmp -s semgrep-community.sarif bad.orig && echo same)" "same"
 check "checkout temp symlink ignored" "$(readlink semgrep-custom.sarif.filtered)" "semgrep-community.sarif"
+check "mirror temp symlink ignored" "$(readlink semgrep-community.sarif.filtered)" "semgrep-custom.sarif"
+check "no checkout file added or removed" "$(ls -A)" "$listing"
 check "trusted temp removed" "$(find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 -print -quit)" ""
+# The planted links above pin only the `.filtered` names. A temp at any other
+# checkout path (`$f.tmp`) is moved or removed before a run can see it, so pin
+# the allocation itself: the step's only output path is the RUNNER_TEMP mktemp.
+check "filtered output allocated under RUNNER_TEMP" \
+  "$(grep -oE 'filtered=.*' "$TMP/step.sh")" 'filtered=$(mktemp "$RUNNER_TEMP/semgrep-sarif.XXXXXX")'
 
 # --- run 2: no base to compare with -> nothing is dropped -----------------------
 mk_sarif
@@ -110,4 +121,18 @@ check "no base: every suppressed result kept" "$(jq '[.runs[0].results[]] | leng
 # --- run 3: no SARIF files ------------------------------------------------------
 rm -f semgrep-custom.sarif semgrep-community.sarif
 check "missing files skipped" "$(BASELINE_COMMIT="$BASE" bash -eo pipefail "$TMP/step.sh" >/dev/null 2>&1; echo $?)" "0"
+
+# --- the output-path guard: a PR may not commit any fixed scan output name ------
+awk '/- name: Refuse PR-planted scan output paths/{f=1;next} f&&/^      - /{f=0} f&&/^          /' "$WORKFLOW" \
+  | sed 's/^          //' > "$TMP/guard.sh"
+check "guard extracted" "$(grep -c 'semgrep-canary.json' "$TMP/guard.sh")" "1"
+guard() { (cd "$1" && bash "$TMP/guard.sh" 2>&1); }
+mkdir "$TMP/g-clean" "$TMP/g-link" "$TMP/g-dangling"
+out=$(guard "$TMP/g-clean"); check "guard passes a clean checkout" "$?:$out" "0:"
+ln -s "$TMP/launcher" "$TMP/g-link/semgrep-errors.txt"; : > "$TMP/launcher"
+out=$(guard "$TMP/g-link"); check "guard refuses a planted link" "$?" "1"
+check "guard names the planted link" "$(grep -c '^::error::The checkout already contains semgrep-errors.txt;' <<<"$out")" "1"
+ln -s "$TMP/missing" "$TMP/g-dangling/semgrep-custom.sarif"
+out=$(guard "$TMP/g-dangling"); check "guard refuses a dangling link" "$?" "1"
+check "guard names the dangling link" "$(grep -c '^::error::The checkout already contains semgrep-custom.sarif;' <<<"$out")" "1"
 exit $fail
