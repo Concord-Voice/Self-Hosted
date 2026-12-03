@@ -300,13 +300,14 @@ func TestAnyRankGate_CategoryCopyNeverPrompts(t *testing.T) {
 	})
 
 	t.Run("an inactive flag", func(t *testing.T) {
-		categoryID, _ := f.category(t, true)
+		categoryID, childID := f.category(t, true)
 		target := f.role(t, 0, 0)
 		agSeed(t, ts, ogCategoryParent, categoryID, target, 0, arBit18, arBit33)
 		w := agPut(ts, categoryOverridesPath(categoryID), f.owner.AccessToken, target, arBit33, arBit18, "")
 		require.Equal(t, rgOK, agClassify(http.StatusOK, w))
 		assert.Equal(t, arRow{deny: arBit18, inactive: arBit33, ok: true}, arCategoryRow(t, ts, categoryID, "role", target))
-		// The child's inactive_any_rank is Task 1.6's: its copy INSERTs carry the column.
+		assert.Equal(t, arRow{deny: arBit18, inactive: arBit33, ok: true}, arChannelRow(t, ts, childID, "role", target),
+			"the copy carries the inactive column")
 	})
 
 	t.Run("a text child gets no bit of S", func(t *testing.T) {

@@ -28,6 +28,7 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"github.com/lib/pq"
 )
 
 const (
@@ -118,6 +119,30 @@ func RequireAnyRankChangeTx(ctx context.Context, tx *sql.Tx, serverID, actorID s
 		return AnyRankRefusal{Invalid: invalid}
 	}
 	return nil
+}
+
+// unsyncedChannelAnyRankQuery is the own-rows read: the merged S on the
+// override rows of the unsynced channels among $1. A synced channel's rows
+// are copies of its category's (LF) and count for nothing.
+const unsyncedChannelAnyRankQuery = `SELECT COALESCE(BIT_OR((cpo.allow | cpo.inactive_any_rank) & $2::bigint), 0)
+	FROM channel_permission_overrides cpo
+	JOIN channels ch ON ch.id = cpo.channel_id
+	WHERE cpo.channel_id = ANY($1::uuid[]) AND NOT ch.sync_permissions`
+
+// UnsyncedChannelAnyRankTx is the merged S on the own rows of the unsynced
+// channels among channelIDs: the flags a write that deletes those rows, by
+// turning sync on, removes (D-P26, LF). Callers read it before the write flips
+// sync, with the channels locked. An empty list is 0 and sends no statement.
+func UnsyncedChannelAnyRankTx(ctx context.Context, tx *sql.Tx, channelIDs []string) (Permission, error) {
+	if len(channelIDs) == 0 {
+		return 0, nil
+	}
+	var s int64
+	if err := tx.QueryRowContext(ctx, unsyncedChannelAnyRankQuery,
+		pq.Array(channelIDs), int64(AnyRankPermissions)).Scan(&s); err != nil {
+		return 0, fmt.Errorf("read unsynced channel any-rank flags: %w", err)
+	}
+	return Permission(s), nil
 }
 
 // respondSubPermissionDeny writes the deny refusal's 400.

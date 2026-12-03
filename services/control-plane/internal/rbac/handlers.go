@@ -3189,20 +3189,26 @@ func (h *Handler) decideDelegatedUpsertTx(
 	return nil
 }
 
-// delegatedAnyRankVerdictTx is the delegated path's any-rank verdict
-// (Security#71): a delegate holds no server-wide authority, so only a
-// change to the merged any-rank bits resolves the actor's server
-// permissions, on tx, and asks RequireAnyRankChangeTx.
+// delegatedAnyRankVerdictTx is the delegated upsert's any-rank verdict
+// (Security#71) on the requested allow against the merged prior.
 func (h *Handler) delegatedAnyRankVerdictTx(ctx context.Context, tx *sql.Tx, req channelOverrideRequest, priorMerged int64) error {
-	changed := anyRankChanged(req.request.Allow, priorMerged)
+	return h.delegatedAnyRankChangeTx(ctx, tx, req.serverID, req.userID, anyRankChanged(req.request.Allow, priorMerged))
+}
+
+// delegatedAnyRankChangeTx is the delegated paths' any-rank verdict: a
+// delegate holds no server-wide authority, so only a change to the merged
+// any-rank bits resolves the actor's masked server-scope permissions, on tx,
+// never the channel-scope value the delegated check read (RBACD 7), and asks
+// RequireAnyRankChangeTx.
+func (h *Handler) delegatedAnyRankChangeTx(ctx context.Context, tx *sql.Tx, serverID, userID string, changed Permission) error {
 	if changed == 0 {
 		return nil
 	}
-	actorPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, req.serverID, req.userID)
+	actorPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
 	if err != nil {
 		return err
 	}
-	return RequireAnyRankChangeTx(ctx, tx, req.serverID, req.userID, actorPerms, changed)
+	return RequireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, changed)
 }
 
 // lockChannelOverrideAuthorityQuery locks the channel and, when it is a voice
@@ -3412,12 +3418,15 @@ func (h *Handler) respondChannelOverrideDeleteError(
 	c *gin.Context, serverID, channelID string, administratorStrips []administratorOverrideStrip, err error,
 ) {
 	var stepErr *stepup.Error
+	var anyRank AnyRankRefusal
 	switch {
 	case h.respondCredentialEpochError(c, err):
 	case errors.As(err, &stepErr):
 		mfaenforce.WriteError(c, h.log, err, nil)
 	case errors.Is(err, errManageChannelsDenied), errors.Is(err, ErrNotMember), errors.Is(err, errDelegatedOverrideRefused):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	case errors.As(err, &anyRank):
+		RespondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, errChannelOverrideSynced):
 		respondChannelOverrideSynced(c)
 	case errors.Is(err, errLinkedVoiceChat):
@@ -4045,9 +4054,12 @@ func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, 
 	if h.respondCredentialEpochError(c, err) {
 		return
 	}
+	var anyRank AnyRankRefusal
 	switch {
 	case errors.Is(err, errManageChannelsDenied), errors.Is(err, ErrNotMember):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	case errors.As(err, &anyRank):
+		RespondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, sql.ErrNoRows):
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgOverrideNotFound})
 	default:
@@ -4058,18 +4070,20 @@ func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, 
 // deleteChannelOverrideTx strips the channel's legacy bit-62 rows first,
 // inside the fenced write (#452 §7.1 inline strip): deleting a user row that
 // holds a bit-62 deny would otherwise unmask a surviving bit-62 role allow.
-// The stripped rows are returned for the post-commit audit.
+// The stripped rows are returned for the post-commit audit. Before the fenced
+// write, a row carrying a flag takes the any-rank verdict (Security#71).
 func (h *Handler) deleteChannelOverrideTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	serverID, userID, channelID, overrideID string,
 	deleted *deletedChannelOverride,
 ) ([]keyrotation.Rotation, map[string][]string, []administratorOverrideStrip, error) {
-	if _, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID); err != nil {
-		if errors.Is(err, errManageChannelsDenied) {
-			// #452 §7.2: no server-scope bit 3 on tx, so the delegated path decides.
-			return h.deleteDelegatedChannelOverrideTx(ctx, tx, serverID, userID, channelID, overrideID, deleted)
-		}
+	actorPerms, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID)
+	if errors.Is(err, errManageChannelsDenied) {
+		// #452 §7.2: no server-scope bit 3 on tx, so the delegated path decides.
+		return h.deleteDelegatedChannelOverrideTx(ctx, tx, serverID, userID, channelID, overrideID, deleted)
+	}
+	if err != nil {
 		return nil, nil, nil, err
 	}
 	_, linkedChat, err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID)
@@ -4083,6 +4097,11 @@ func (h *Handler) deleteChannelOverrideTx(
 	}
 	row, err := rejectTemporaryChannelOverrideDelete(ctx, tx, channelID, overrideID)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+	// Security#71 (D-P26): deleting the row clears its flags, read merged
+	// under the row lock, after the move-grant 409.
+	if err := RequireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, row.bits.allow&AnyRankPermissions); err != nil {
 		return nil, nil, nil, err
 	}
 	*deleted = deletedChannelOverride{row: row, authority: AuthorityServer}
@@ -4138,10 +4157,12 @@ func (h *Handler) deleteDelegatedChannelOverrideTx(
 
 // decideDelegatedDeleteTx is the delegated delete's verdicts on the locked row,
 // after the entry check (403/RS5) and the synced 409: a missing row (404), then
-// R1-R7 with next = (0, 0) (403), then the temporary move grant (409).
-// rejectTemporaryChannelOverrideDelete reads the row by id FOR UPDATE; a
-// missing row has no target to decide on and returns sql.ErrNoRows. The target
-// and the prior bits come from that locked row, never from the request.
+// R1-R7 with next = (0, 0) (403), then the temporary move grant (409), then
+// the any-rank verdict on the row's merged flags (Security#71, D-P26; review
+// finding B4), which R4 leaves to it. rejectTemporaryChannelOverrideDelete
+// reads the row by id FOR UPDATE; a missing row has no target to decide on and
+// returns sql.ErrNoRows. The target and the prior bits come from that locked
+// row, never from the request.
 func (h *Handler) decideDelegatedDeleteTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID, channelID, overrideID string, actorMasked Permission,
 ) (deletedChannelOverride, error) {
@@ -4156,7 +4177,10 @@ func (h *Handler) decideDelegatedDeleteTx(
 	}); decideErr != nil {
 		return deleted, decideErr
 	}
-	return deleted, err
+	if err != nil {
+		return deleted, err
+	}
+	return deleted, h.delegatedAnyRankChangeTx(ctx, tx, serverID, userID, row.bits.allow&AnyRankPermissions)
 }
 
 // deleteChannelOverrideRowTx is the delete's DML on both paths: the row by id,
@@ -4205,9 +4229,11 @@ type deletedChannelOverride struct {
 
 const (
 	// channelOverrideByIDSelect reads one row by id, unlocked on the delegated
-	// delete's pre-check.
+	// delete's pre-check. Its allow is the merged value, inactive_any_rank
+	// included (Security#71), so every reader sees the row's flags: R1-R7 on
+	// both delegated paths and the any-rank verdict on both delete paths.
 	channelOverrideByIDSelect = `
-		SELECT target_type, target_id, allow, deny, is_temporary, COALESCE(temporary_reason, '')
+		SELECT target_type, target_id, allow | inactive_any_rank, deny, is_temporary, COALESCE(temporary_reason, '')
 		FROM channel_permission_overrides WHERE id = $1 AND channel_id = $2`
 	// channelOverrideByIDLockQuery is the same read FOR UPDATE, the lock
 	// rejectTemporaryChannelOverrideDelete has always taken.
@@ -4229,9 +4255,9 @@ func readChannelOverrideByID(ctx context.Context, q rowQuerier, query, channelID
 
 // rejectTemporaryChannelOverrideDelete locks the row a delete removes FOR
 // UPDATE and returns it, with errTemporaryChannelOverrideManaged when it is a
-// lifecycle-owned temporary move grant. It also reads the row's target, allow
-// and deny (#452 §7.2 Delete), so the delegated path decides R1-R7 on the
-// locked row; the server-manager path ignores the row.
+// lifecycle-owned temporary move grant. It also reads the row's target, merged
+// allow and deny (#452 §7.2 Delete), so the delegated path decides R1-R7 on
+// the locked row, and both paths take the any-rank verdict on its flags.
 func rejectTemporaryChannelOverrideDelete(ctx context.Context, tx *sql.Tx, channelID, overrideID string) (storedChannelOverride, error) {
 	row, err := readChannelOverrideByID(ctx, tx, channelOverrideByIDLockQuery, channelID, overrideID)
 	if err != nil {
@@ -4330,6 +4356,11 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 	}
 	if errors.Is(err, errLinkedVoiceChat) {
 		respondLinkedVoiceChat(c)
+		return
+	}
+	var anyRank AnyRankRefusal
+	if errors.As(err, &anyRank) {
+		RespondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 		return
 	}
 	if req.syncPermissions && errors.Is(err, errTemporaryChannelOverrideManaged) {
@@ -4443,7 +4474,8 @@ func (h *Handler) enableChannelPermissionSyncTx(
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := h.resolveManageChannelsTx(ctx, tx, req.serverID, req.userID); err != nil {
+	actorPerms, err := h.resolveManageChannelsTx(ctx, tx, req.serverID, req.userID)
+	if err != nil {
 		return nil, nil, err
 	}
 	// The linked-chat refusal, authoritative (#467, D8): after the
@@ -4458,6 +4490,16 @@ func (h *Handler) enableChannelPermissionSyncTx(
 	}
 	if conflict {
 		return nil, nil, errTemporaryChannelOverrideManaged
+	}
+	// Security#71 (D-P26, LF): turning sync on deletes the channel's own rows,
+	// so their merged flags take the verdict, read under the channel lock
+	// before the flag flips. The copy-in adds nothing.
+	ownAnyRank, err := UnsyncedChannelAnyRankTx(ctx, tx, []string{req.channelID})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := RequireAnyRankChangeTx(ctx, tx, req.serverID, req.userID, actorPerms, ownAnyRank); err != nil {
+		return nil, nil, err
 	}
 	return h.FencePostStateLossTx(ctx, tx, req.serverID, req.userID, []string{req.channelID}, func() error {
 		var err error
@@ -4491,9 +4533,11 @@ func revalidateChannelPermissionSyncTx(ctx context.Context, tx *sql.Tx, serverID
 }
 
 // replaceChannelOverridesForSyncTx replaces one channel's overrides with its
-// category's rows. Each copied allow and deny is masked to the child's type set
-// (#452 D-M11, I9): C_voice for a voice child, C_text for every other type,
-// NULL included. A row that masks to zero is kept. It returns the bit-62 rows
+// category's rows. Each copied allow, deny and inactive_any_rank is masked to
+// the child's type set (#452 D-M11, I9; Security#71 D-P30): C_voice for a voice
+// child, C_text for every other type, NULL included, so a text child holds no
+// flag. The copy takes no any-rank verdict (LF). A row that masks to zero is
+// kept. It returns the bit-62 rows
 // it deleted, for the post-commit audit (Phase 4 M4); the caller has already
 // refused with 409 while a move_granted row exists.
 func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID, categoryID string) ([]administratorOverrideStrip, error) {
@@ -4508,10 +4552,11 @@ func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID
 		return nil, fmt.Errorf("delete channel overrides for sync: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny, inactive_any_rank)
 		SELECT gen_random_uuid(), $1, category.target_type, category.target_id,
 			category.allow & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
-			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
+			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
+			category.inactive_any_rank & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
 		FROM category_permission_overrides AS category
 		JOIN channels AS ch ON ch.id = $1
 		WHERE category.category_id = $2
@@ -4590,7 +4635,8 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			if err := credepoch.GuardFamilyTx(ctx, tx, authority.userID, authority.credentialEpoch); err != nil {
 				return err
 			}
-			if _, err := h.resolveManageChannelsTx(ctx, tx, authority.serverID, authority.userID); err != nil {
+			actorPerms, err := h.resolveManageChannelsTx(ctx, tx, authority.serverID, authority.userID)
+			if err != nil {
 				return err
 			}
 			locked, err := lockCategoryOverrideForDeleteTx(ctx, tx, overrideID, authority.categoryID, targetType, targetID)
@@ -4603,6 +4649,11 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			}
 			if conflict {
 				return errTemporaryChannelOverrideManaged
+			}
+			// Security#71 (D-P26, LF): the category row's own merged flags
+			// take the verdict; the child cascade deletes copies.
+			if err := RequireAnyRankChangeTx(ctx, tx, authority.serverID, authority.userID, actorPerms, locked.anyRank); err != nil {
+				return err
 			}
 			var fenceErr error
 			*rotations, *deniedByChannel, fenceErr = h.FencePostStateLossTx(ctx, tx, authority.serverID, authority.userID, lockedChannelIDs, func() error {
@@ -4617,28 +4668,33 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 }
 
 // lockedCategoryOverride is the category override row a delete removes, with
-// the target read under lockCategoryOverrideForDeleteTx's row lock.
+// the target and the merged flags (Security#71) read under
+// lockCategoryOverrideForDeleteTx's row lock.
 type lockedCategoryOverride struct {
 	id, categoryID       string
 	targetType, targetID string
+	anyRank              Permission
 }
 
 // lockCategoryOverrideForDeleteTx locks the category override row FOR UPDATE
 // and requires the target read under that lock to be the caller's targetType
-// and targetID. A failed read returns the wrapped scan error; a different
-// target returns sql.ErrNoRows.
+// and targetID. It also reads the row's merged allow, masked to S. A failed
+// read returns the wrapped scan error; a different target returns
+// sql.ErrNoRows.
 func lockCategoryOverrideForDeleteTx(
 	ctx context.Context, tx *sql.Tx, overrideID, categoryID, targetType, targetID string,
 ) (lockedCategoryOverride, error) {
 	locked := lockedCategoryOverride{id: overrideID, categoryID: categoryID}
+	var merged int64
 	if err := tx.QueryRowContext(ctx, `
-		SELECT target_type, target_id
+		SELECT target_type, target_id, allow | inactive_any_rank
 		FROM category_permission_overrides
 		WHERE id = $1 AND category_id = $2
 		FOR UPDATE`, overrideID, categoryID,
-	).Scan(&locked.targetType, &locked.targetID); err != nil {
+	).Scan(&locked.targetType, &locked.targetID, &merged); err != nil {
 		return lockedCategoryOverride{}, fmt.Errorf("lock category override for delete: %w", err)
 	}
+	locked.anyRank = Permission(merged) & AnyRankPermissions
 	if locked.targetType != targetType || locked.targetID != targetID {
 		return lockedCategoryOverride{}, sql.ErrNoRows
 	}
@@ -4749,7 +4805,9 @@ func (h *Handler) syncedChannelsForCategory(
 
 // replaceCategoryOverridesForChannelsTx replaces each listed child's overrides
 // with the category's rows, masked per child to its type set like
-// replaceChannelOverridesForSyncTx (#452 D-M11, I9). It returns the bit-62
+// replaceChannelOverridesForSyncTx (#452 D-M11, I9), inactive_any_rank
+// included (Security#71 D-P30); the copy takes no any-rank verdict (LF). It
+// returns the bit-62
 // rows it deleted, for the post-commit audit (Phase 4 M4); every caller has
 // already refused with 409 while a move_granted row exists on the children.
 //
@@ -4772,10 +4830,11 @@ func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 		return nil, fmt.Errorf("replace synced category overrides: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny, inactive_any_rank)
 		SELECT gen_random_uuid(), child.channel_id, category.target_type, category.target_id,
 			category.allow & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
-			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
+			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
+			category.inactive_any_rank & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
 		FROM unnest($1::uuid[]) AS child(channel_id)
 		JOIN channels AS ch ON ch.id = child.channel_id AND ch.linked_voice_channel_id IS NULL
 		CROSS JOIN category_permission_overrides AS category
