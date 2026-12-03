@@ -1068,7 +1068,9 @@ func TestSubPermissionDeny_MixedWithNonSBitRefused(t *testing.T) {
 
 // Deny-S on a text channel, a bulletin channel and a synced voice child
 // answers the sub_permission_deny 400: not #452's catalog 400 and not the
-// permissions_synced 409.
+// permissions_synced 409. The "before stage B" subtests send an allow that
+// stage B refuses on these channel types (18|33), so only a deny check that
+// runs first can answer the deny 400.
 // Kills: the deny check moved after stage B or after the sync refusal.
 func TestSubPermissionDeny_TextBulletinAndSyncedChildRefused(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
@@ -1082,6 +1084,16 @@ func TestSubPermissionDeny_TextBulletinAndSyncedChildRefused(t *testing.T) {
 	for name, channelID := range map[string]string{"text": textID, "bulletin": bulletinID, "synced voice child": syncedChild} {
 		t.Run(name, func(t *testing.T) {
 			arRequireBody(t, arPut(ts, channelOverridesPath(channelID), f.owner.AccessToken, "role", target, 0, arBit33),
+				http.StatusBadRequest, arDenyBody(arBit33))
+			assert.False(t, arChannelRow(t, ts, channelID, "role", target).ok, "the refused deny wrote a row")
+		})
+	}
+	for name, channelID := range map[string]string{"text": textID, "bulletin": bulletinID} {
+		t.Run(name+": before stage B", func(t *testing.T) {
+			w := arPut(ts, channelOverridesPath(channelID), f.owner.AccessToken, "role", target, arMutePair, 0)
+			require.Equal(t, http.StatusBadRequest, w.Code, "CONTROL: stage B refuses 18|33 here: %s", w.Body.String())
+			require.NotContains(t, w.Body.String(), "sub_permission_deny", "CONTROL: the catalog 400, not the deny 400")
+			arRequireBody(t, arPut(ts, channelOverridesPath(channelID), f.owner.AccessToken, "role", target, arMutePair, arBit33),
 				http.StatusBadRequest, arDenyBody(arBit33))
 			assert.False(t, arChannelRow(t, ts, channelID, "role", target).ok, "the refused deny wrote a row")
 		})
