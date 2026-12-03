@@ -266,7 +266,9 @@ func TestJoinKeyRequests_OnlyVisibleChannels(t *testing.T) {
 		"a join requests keys only for channels the joiner can view")
 }
 
-func TestJoinKeyRequests_VoiceDenyKeepsLinkedText(t *testing.T) {
+// A voice channel's chat takes its voice channel's permissions (#467), so a
+// voice view deny hides both and the join requests no key for either.
+func TestJoinKeyRequests_VoiceDenyHidesLinkedChat(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "jkrvoiceowner")
 	joiner := ts.CreateTestUser(t, "jkrvoicejoiner")
@@ -281,8 +283,8 @@ func TestJoinKeyRequests_VoiceDenyKeepsLinkedText(t *testing.T) {
 
 	joinViaInvite(t, ts, createInvite(t, ts, serverID, owner.AccessToken), joiner)
 
-	assert.Equal(t, []string{linkedID}, pendingChannelsFor(t, ts, joiner.ID),
-		"a voice view deny hides the voice channel but not its linked text channel")
+	assert.Empty(t, pendingChannelsFor(t, ts, joiner.ID),
+		"a voice view deny hides the voice channel and its linked chat")
 }
 
 func TestJoinKeyRequests_FramesReachViewersOnly(t *testing.T) {

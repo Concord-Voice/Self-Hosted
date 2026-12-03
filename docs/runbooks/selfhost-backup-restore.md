@@ -165,3 +165,38 @@ SELECT id, category_id, updated_at FROM category_permission_overrides WHERE (all
 ```
 
 To roll back to a release before 000209, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `permission_override_strip_receipts` is absent before resuming service. The self-host image ships no `migrate` binary and publishes no Postgres port, so there is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree can run the 000209 down; its restore limits are in the migrations rules.
+
+### Migration 000210 (linked voice chat authority)
+
+A voice channel's chat now uses its voice channel's permissions. A member who can see the voice channel can see its chat, and a member who cannot see the voice channel cannot see the chat or read its history. The chat has no permissions of its own: the API refuses to set or delete an override on it, or to turn on category sync for it, with a 400 `linked_voice_chat`.
+
+The control plane applies 000210 when it boots. It takes row locks only (3 s lock timeout), so channels stay usable while it runs. It turns off category sync on every voice channel chat and deletes the chat's own permission overrides, recording both in two receipt tables, `linked_chat_sync_receipts` and `linked_chat_override_receipts`. Overrides that carry the legacy Administrator bit (bit 62) are not deleted by the migration. The new binary's cleanup runner removes them later, together with any chat keys a member should no longer hold. Expect a notice with the number of chats whose sync it turned off, the number of override rows it deleted, and the number of chats under a parent that is not a voice channel of the same server. If the lock times out, the migration rolls back whole and the control plane refuses to boot on a dirty version; the recovery rule is in the migrations rules.
+
+A chat whose linked parent is not a voice channel of the same server is left in place, but nobody can see or use it after the upgrade, the owner included. The notice counts these. List them with:
+
+```sql
+SELECT c.id AS chat_id, c.server_id, c.linked_voice_channel_id AS parent_id,
+       p.type AS parent_type, p.server_id AS parent_server_id
+FROM channels c
+LEFT JOIN channels p ON p.id = c.linked_voice_channel_id
+WHERE c.linked_voice_channel_id IS NOT NULL
+  AND (p.id IS NULL OR p.type IS DISTINCT FROM 'voice' OR p.server_id <> c.server_id);
+```
+
+An empty result means no chat is affected.
+
+During a blue-green overlap, an old process still treats a chat as a channel with its own permissions. It can write a chat override, turn on a chat's sync, or hand out a chat key after the migration ran. It also decides a chat's access from the chat's own overrides, which the migration deleted, so for the length of the overlap it lets any member with View Text Channels read a chat that a chat-level deny kept private, and gives them its key. The new binary never reads a chat's own overrides when it decides access. The next boot's cleanup pass removes those rows and purges any such key. The cleanup runner can finish while the overlap is still running, so keep the overlap short, and restart the new control plane once after the last old process has stopped. That restart runs a fresh cleanup pass with no old process left to undo it.
+
+The migration also removes deliberate chat restrictions. A member denied View Text Channels on a voice channel's chat, but allowed to see the voice channel, can read that chat after the upgrade. To keep such a member out, deny View Voice Channels on the voice channel instead. List the denies the upgrade removed with:
+
+```sql
+SELECT r.channel_id AS chat_id, c.linked_voice_channel_id AS voice_channel_id,
+       r.target_type, r.target_id, r.deny
+FROM linked_chat_override_receipts r
+JOIN channels c ON c.id = r.channel_id
+WHERE r.deny <> 0;
+```
+
+The receipt tables hold IDs and permission bitfields only. They stay until the 000210 down drops them. Do not drop them by hand: the cleanup runner and account erasure write to `linked_chat_override_receipts`, so without it the cleanup fails on every pass and every account erasure fails.
+
+To roll back to a release before 000210, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `linked_chat_override_receipts` is absent before resuming service. There is no supported in-place down on a self-host install. Never run a release before 000210 against a database that has 000210: it reads a chat's own overrides, which the migration deleted, so every chat that a chat-level deny kept private becomes readable, with its key, to members with View Text Channels. Operators who run `cmd/migrate` from the source tree can run the 000210 down. It turns sync back on and restores the deleted override rows from the receipts (the newest receipt when one target has several), then drops the receipt tables. It cannot restore the Administrator bit on rows the cleanup runner removed (they come back without it), rows whose channel or user was deleted since, or chat keys the cleanup runner purged. It does not restore temporary move grants, because their voice sessions have ended.

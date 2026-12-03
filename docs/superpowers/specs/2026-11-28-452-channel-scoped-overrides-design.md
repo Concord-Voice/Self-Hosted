@@ -146,7 +146,7 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
   - In PR 1 the validator uses each set without bit 30. Bit 3 stays in it, in allow and deny. A channel bit-3 allow is not inert today: the expiration route already checks Manage Channels per channel (§1, `internal/channels/expiration.go:198`), so a bit-3 allow written on PR 1 grants that route at once, and from PR 2 it is a full channel-scope Manage Channel grant, which is intended (D-M1). D-M4's strip covers only allows written before 000209 (Phase 4 M7), and it removes live grants: a member whose only per-channel expiration right was a bit-3 allow loses it at 000209. The receipts keep the prior value, the down restores it, and an admin can grant it again on the new binary.
   - The voice-only set comes from `internal/rbac/types.go`: View Voice (9) gates visibility only for voice channels. Join (16), Speak (17), Mute (18), Deafen (19), Move (20), Screen Share (21) and Video (28) act only on voice sessions.
   - View Text (10) is a text bit. It is **accepted** on voice channels, because they carry chat. It is never **required**: an override never has to carry any bit. The dual View check at `internal/channels/handlers.go:652` is about the creating actor's own permissions, not about override contents.
-  - The voice channel's linked chat is a separate `'text'` row (`internal/channels/handlers.go:1032`), so it takes `C_text`.
+  - The voice channel's linked chat is a separate `'text'` row (`internal/channels/handlers.go:1032`), so it takes `C_text`. (Superseded by #467: a linked chat takes no overrides of its own; see `2026-11-29-467-linked-chat-voice-authority-design.md`.)
 
 ## 7. Design per PR slice
 

@@ -464,12 +464,15 @@ func sameAuthorityChannelTarget(left, right channelAuthorityTarget) bool {
 
 // serverChannelAuthorityTarget lists a bounded, canonical server channel set
 // for role mutations. It is deliberately read before capture only; the locked
-// transaction re-reads and compares the same set before any DML.
+// transaction re-reads and compares the same set before any DML. Canonical is
+// the one channel lock order (#467, D16): the channels that are not chats
+// first, then the chats, each by id. It matches serverChannelAuthorityTargetTx
+// because the comparison is order-sensitive.
 func (h *Handler) serverChannelAuthorityTarget(ctx context.Context, serverID string) (channelAuthorityTarget, error) {
 	rows, err := h.db.QueryContext(ctx, `
 		SELECT id, type = 'voice' FROM channels
 		WHERE server_id = $1
-		ORDER BY id
+		ORDER BY (linked_voice_channel_id IS NOT NULL), id
 		LIMIT $2`, serverID, maxChannelAuthorityChannels+1)
 	if err != nil {
 		return channelAuthorityTarget{}, fmt.Errorf("list server authority channels: %w", err)
@@ -500,11 +503,14 @@ func (h *Handler) serverChannelAuthorityTarget(ctx context.Context, serverID str
 	return target, nil
 }
 
+// serverChannelAuthorityTargetTx locks the server channel set in the D16
+// order, so the account erasure, which locks a voice channel before its chat,
+// cannot close a cycle with it (#467, §6.12).
 func serverChannelAuthorityTargetTx(ctx context.Context, tx *sql.Tx, serverID string) (channelAuthorityTarget, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, type = 'voice' FROM channels
 		WHERE server_id = $1
-		ORDER BY id
+		ORDER BY (linked_voice_channel_id IS NOT NULL), id
 		LIMIT $2
 		FOR UPDATE`, serverID, maxChannelAuthorityChannels+1)
 	if err != nil {
@@ -567,8 +573,9 @@ var errChannelAuthorityMutationNoop = errors.New("channel authority mutation noo
 // refusal; the forced-retry test pins the single verification.
 //
 // strips, when not nil, is where write stores the bit-62 rows its role writer
-// stripped (stripRoleAdministratorOnServerTx). Each stripped channel is fenced
-// for every user, not only onlyCandidateUserID (fenceAdministratorStrips).
+// stripped (stripRoleAdministratorOnServerTx). Each stripped channel and its
+// linked chat are fenced for every user, not only onlyCandidateUserID
+// (fenceAdministratorStrips).
 func (h *Handler) withServerChannelKeyAuthorityMutation(
 	ctx context.Context,
 	serverID, actorID, tokenEpoch string,
@@ -613,7 +620,7 @@ func (h *Handler) withServerChannelKeyAuthorityMutation(
 
 // authorityCandidateScope is whose key candidates a server-wide authority
 // write captures: onlyUserID (nil means every user), widened to every user on
-// each channel in strips (fenceAdministratorStrips).
+// each channel in strips and its linked chat (fenceAdministratorStrips).
 type authorityCandidateScope struct {
 	onlyUserID *string
 	strips     *[]administratorOverrideStrip
@@ -642,18 +649,26 @@ func (h *Handler) runServerChannelKeyAuthorityWrite(
 		return result, err
 	}
 	fenceChannelIDs := locked.all
-	if err := write(ctx, tx); err != nil {
-		if !errors.Is(err, errChannelAuthorityMutationNoop) {
-			return result, err
-		}
+	writeErr := write(ctx, tx)
+	if writeErr != nil && !errors.Is(writeErr, errChannelAuthorityMutationNoop) {
+		return result, writeErr
+	}
+	// A stripped voice channel's chat loses view with it (#467), so the strip
+	// fence covers the chats too. Every channel row is already locked, so
+	// this adds no lock.
+	stripFence, err := LockLinkedChatsTx(ctx, tx, serverID, administratorStripChannelIDs(strips))
+	if err != nil {
+		return result, err
+	}
+	if writeErr != nil {
 		// The role DML changed nothing, but a strip that ran before it did:
-		// only the stripped channels are fenced.
+		// only the stripped channels and their chats are fenced.
 		result.Noop = true
-		if fenceChannelIDs = administratorStripChannelIDs(strips); len(fenceChannelIDs) == 0 {
+		if fenceChannelIDs = stripFence; len(fenceChannelIDs) == 0 {
 			return result, nil
 		}
 	}
-	if candidates, err = fenceAdministratorStrips(ctx, tx, candidates, onlyCandidateUserID, strips); err != nil {
+	if candidates, err = fenceAdministratorStrips(ctx, tx, candidates, onlyCandidateUserID, stripFence); err != nil {
 		return result, err
 	}
 	result.Rotations, result.DeniedByChannel, err = h.RevokeDeniedChannelKeyCandidatesTx(
@@ -691,14 +706,14 @@ func administratorStripChannelIDs(strips *[]administratorOverrideStrip) []string
 // pending_key_requests, and every channel row is still locked, so the capture
 // sees the rows a pre-DML capture would have seen. A full capture
 // (onlyCandidateUserID nil) already holds every user and is returned as is.
+// channelIDs is the stripped channels and their linked chats (#467).
 func fenceAdministratorStrips(
 	ctx context.Context,
 	tx *sql.Tx,
 	candidates ChannelKeyCandidates,
 	onlyCandidateUserID *string,
-	strips *[]administratorOverrideStrip,
+	channelIDs []string,
 ) (ChannelKeyCandidates, error) {
-	channelIDs := administratorStripChannelIDs(strips)
 	if onlyCandidateUserID == nil || len(channelIDs) == 0 {
 		return candidates, nil
 	}
@@ -780,9 +795,11 @@ func (h *Handler) FencePostStateLossAsSystemTx(
 }
 
 // fencePostStateLossTx is the body of FencePostStateLossTx and
-// FencePostStateLossAsSystemTx. It captures the channels' durable key
-// candidates before write runs, runs write (the caller's authority DML), then
-// revokes the keys of every candidate who lost VIEW through
+// FencePostStateLossAsSystemTx. It first locks the linked chat of every voice
+// channel given and adds it to the fenced set, since a chat's audience is its
+// voice channel's (#467, D6). It captures the set's durable key candidates
+// before write runs, runs write (the caller's authority DML), then revokes the
+// keys of every candidate who lost VIEW through
 // revokeDeniedChannelKeyCandidatesTx, attributed to actor, all in tx (I3).
 func (h *Handler) fencePostStateLossTx(
 	ctx context.Context,
@@ -792,14 +809,18 @@ func (h *Handler) fencePostStateLossTx(
 	channelIDs []string,
 	write func() error,
 ) ([]keyrotation.Rotation, map[string][]string, error) {
-	candidates, err := CaptureChannelKeyCandidatesTx(ctx, tx, channelIDs, maxChannelAuthorityChannels)
+	fenceChannelIDs, err := LockLinkedChatsTx(ctx, tx, serverID, channelIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	candidates, err := CaptureChannelKeyCandidatesTx(ctx, tx, fenceChannelIDs, maxChannelAuthorityChannels)
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := write(); err != nil {
 		return nil, nil, err
 	}
-	return h.revokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actor, channelIDs, candidates)
+	return h.revokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actor, fenceChannelIDs, candidates)
 }
 
 // FenceKnownLossTx is the tx-local coordinator for a caller that already
@@ -1000,6 +1021,13 @@ func canonicalRevocationScope(serverID string, actor revocationActor) (string, s
 // key revocation (the successor epoch) and purges the wrapped and pending key
 // material of every candidate who lost VIEW, attributed to actor (I3). It
 // returns the rotations and, per channel, the users it purged.
+//
+// A rotation can delete a channel whose initial key distribution can no
+// longer finish, and its linked chat with it. A channel an earlier rotation
+// in this call deleted is skipped: it has no key left to revoke (#467, D13).
+// channelIDs is walked in the order given, never re-sorted, so a caller that
+// passes LockLinkedChatsTx's union has each voice channel rotated before its
+// chat.
 func (h *Handler) revokeDeniedChannelKeyCandidatesTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1018,7 +1046,11 @@ func (h *Handler) revokeDeniedChannelKeyCandidatesTx(
 	}
 	rotations := make([]keyrotation.Rotation, 0, len(canonicalChannelIDs))
 	deniedByChannel := make(map[string][]string)
+	deleted := make(map[string]struct{})
 	for _, channelID := range canonicalChannelIDs {
+		if _, gone := deleted[channelID]; gone {
+			continue
+		}
 		candidateUserIDs := canonicalCandidates[channelID]
 		visibleUserIDs, err := h.resolver.FilterVisibleUserIDsForChannelTx(
 			ctx, tx, serverID, channelID, candidateUserIDs,
@@ -1039,6 +1071,9 @@ func (h *Handler) revokeDeniedChannelKeyCandidatesTx(
 		}
 		if rotation != nil {
 			rotations = append(rotations, *rotation)
+			for _, deletedID := range rotation.DeletedChannelIDs {
+				deleted[deletedID] = struct{}{}
+			}
 		}
 		recordDeniedChannelKeyCandidates(deniedByChannel, channelID, deniedUserIDs)
 	}

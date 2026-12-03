@@ -21,36 +21,12 @@ var (
 	ErrHierarchyViolation = errors.New("cannot modify member with equal or higher role position")
 
 	// ErrChannelNotInServer is returned when a channel-scoped resolve names a
-	// channel that does not belong to the server it was asked about. It wraps
-	// ErrNotMember, so every caller that already denies a non-member denies this
-	// too (#2869).
+	// channel that does not belong to the server it was asked about, or a linked
+	// chat whose voice channel is not a voice channel of that server (#467, D15).
+	// It wraps ErrNotMember, so every caller that already denies a non-member
+	// denies this too (#2869). resolveChannelAuthority decides it.
 	ErrChannelNotInServer = fmt.Errorf("%w: channel is not in this server", ErrNotMember)
 )
-
-// channelsInServerQuery is true iff every id in $2 names a channel of server $1.
-const channelsInServerQuery = `
-	SELECT NOT EXISTS (
-		SELECT 1 FROM unnest($2::uuid[]) AS want(id)
-		WHERE NOT EXISTS (SELECT 1 FROM channels c WHERE c.id = want.id AND c.server_id = $1)
-	)`
-
-// requireChannelsInServer is the channel half of every channel-scoped resolve.
-// Base permissions come from serverID and overrides from channelID, and nothing
-// else ties the two together: without this, an owner or administrator of one
-// server would be handed their full base set for any channel ID a caller passed
-// alongside it. Every production caller derives the server from the channel row
-// today; this keeps a future caller that takes them from separate request fields
-// from turning that into a cross-server grant (#2869).
-func requireChannelsInServer(ctx context.Context, q rowQuerier, serverID string, channelIDs []string) error {
-	var ok bool
-	if err := q.QueryRowContext(ctx, channelsInServerQuery, serverID, pq.Array(channelIDs)).Scan(&ok); err != nil {
-		return fmt.Errorf("failed to check channel server: %w", err)
-	}
-	if !ok {
-		return ErrChannelNotInServer
-	}
-	return nil
-}
 
 const (
 	// errMsgHierarchyCheckFailed is the format string for errors wrapping DB failures in CheckHierarchy.
@@ -62,6 +38,10 @@ type Resolver struct {
 	db    *sql.DB
 	cache *PermissionCache
 	log   *logger.Logger
+
+	// links tells the cached entry points which channels are linked chats
+	// without a SQL read (#467, D4). A nil memo finds nothing.
+	links *channelLinkMemo
 
 	// afterCompute, when set, runs immediately after a cache-publishing
 	// compute returns, before anything else reads Redis or calls cache.Set. It
@@ -106,7 +86,47 @@ func NewResolver(db *sql.DB, cache *PermissionCache, log *logger.Logger) *Resolv
 		db:    db,
 		cache: cache,
 		log:   log,
+		links: newChannelLinkMemo(channelLinkMemoMax),
 	}
+}
+
+// lookupChannelAuthority is the remap for the cached entry points: the memo,
+// or on a miss the remap statement on the pool, whose accepted rows it stores.
+// accepted is false when the statement refused channelID; the caller then
+// computes without the cache, and the compute refuses it. Any other error is
+// returned, so a failed lookup denies.
+func (r *Resolver) lookupChannelAuthority(ctx context.Context, serverID, channelID string) (authority channelAuthority, accepted bool, err error) {
+	if parentID, ok := r.links.get(channelID, serverID); ok {
+		if parentID == "" {
+			return channelAuthority{authorityID: channelID}, true, nil
+		}
+		return channelAuthority{authorityID: parentID, linked: true}, true, nil
+	}
+	authorities, err := resolveChannelAuthority(ctx, r.db, serverID, []string{channelID})
+	if errors.Is(err, ErrChannelNotInServer) {
+		return channelAuthority{}, false, nil
+	}
+	if err != nil {
+		return channelAuthority{}, false, err
+	}
+	for id, a := range authorities {
+		parentID := ""
+		if a.linked {
+			parentID = a.authorityID
+		}
+		r.links.put(id, serverID, parentID)
+	}
+	authority, accepted = authorities[channelID]
+	return authority, accepted, nil
+}
+
+// exitPermissions turns the authority's masked value into the requested
+// channel's: T for a linked chat (after the mask, once), unchanged otherwise.
+func (a channelAuthority) exitPermissions(authorityPerms Permission) Permission {
+	if a.linked {
+		return LinkedChatPermissions(authorityPerms)
+	}
+	return authorityPerms
 }
 
 // cacheSet publishes a computed value tagged with the generations read BEFORE
@@ -143,24 +163,48 @@ func (r *Resolver) HasPermission(ctx context.Context, serverID, userID, channelI
 //
 // It is cache-first. On a miss it computes and publishes with the generations
 // Get read, which were current before the compute began.
+//
+// A linked chat reads and writes its voice channel's entry, which holds the
+// voice channel's masked value, and returns T of it (#467, D3).
 func (r *Resolver) GetEffectivePermissions(ctx context.Context, serverID, userID, channelID string) (Permission, error) {
 	serverID, userID, channelID, err := canonicalPermissionIDs(serverID, userID, channelID)
 	if err != nil {
 		return 0, err
 	}
-	cached, ok, tags := r.cache.Get(ctx, serverID, userID, channelID)
+	authority := channelAuthority{authorityID: channelID}
+	if channelID != "" {
+		var accepted bool
+		if authority, accepted, err = r.lookupChannelAuthority(ctx, serverID, channelID); err != nil {
+			return 0, err
+		}
+		if !accepted {
+			return r.computeUncachedRefusal(ctx, serverID, userID, channelID)
+		}
+	}
+	cached, ok, tags := r.cache.Get(ctx, serverID, userID, authority.authorityID)
 	if ok {
-		return cached, nil
+		return authority.exitPermissions(cached), nil
 	}
 
-	effectivePerm, err := r.computeEffectivePermissions(ctx, serverID, userID, channelID)
+	effectivePerm, computed, err := r.computeEffectivePermissions(ctx, serverID, userID, channelID)
 	if err != nil {
 		return 0, err
 	}
 	r.runAfterCompute()
 
-	r.cacheSet(ctx, serverID, userID, channelID, effectivePerm, tags)
-	return effectivePerm, nil
+	r.cacheSet(ctx, serverID, userID, computed.authorityID, effectivePerm, tags)
+	return computed.exitPermissions(effectivePerm), nil
+}
+
+// computeUncachedRefusal handles a channel the remap statement refused: it is
+// not remapped, its cache entry is neither read nor written, and the compute,
+// which runs the same statement, refuses it.
+func (r *Resolver) computeUncachedRefusal(ctx context.Context, serverID, userID, channelID string) (Permission, error) {
+	perms, computed, err := r.computeEffectivePermissions(ctx, serverID, userID, channelID)
+	if err != nil {
+		return 0, err
+	}
+	return computed.exitPermissions(perms), nil
 }
 
 // ResolveEffectivePermissionsFresh recomputes effective permissions directly
@@ -183,15 +227,25 @@ func (r *Resolver) ResolveEffectivePermissionsFresh(ctx context.Context, serverI
 	if r.cache != nil {
 		tags = r.cache.Generations(ctx, serverID, userID)
 	}
-	perms, err := r.computeEffectivePermissions(ctx, serverID, userID, channelID)
+	if channelID != "" {
+		_, accepted, err := r.lookupChannelAuthority(ctx, serverID, channelID)
+		if err != nil {
+			return 0, err
+		}
+		if !accepted {
+			return r.computeUncachedRefusal(ctx, serverID, userID, channelID)
+		}
+	}
+	perms, computed, err := r.computeEffectivePermissions(ctx, serverID, userID, channelID)
 	if err != nil {
 		return 0, err
 	}
 	r.runAfterCompute()
+	// A linked chat publishes its voice channel's value under the voice key.
 	if r.cache != nil {
-		r.cacheSet(ctx, serverID, userID, channelID, perms, tags)
+		r.cacheSet(ctx, serverID, userID, computed.authorityID, perms, tags)
 	}
-	return perms, nil
+	return computed.exitPermissions(perms), nil
 }
 
 func (r *Resolver) runAfterCompute() {
@@ -281,20 +335,26 @@ func (r *Resolver) ResolveChannelPermissionsTx(
 	if err != nil {
 		return 0, err
 	}
-	if err := requireChannelsInServer(ctx, tx, serverID, []string{channelID}); err != nil {
+	authorities, err := resolveChannelAuthority(ctx, tx, serverID, []string{channelID})
+	if err != nil {
 		return 0, err
 	}
+	authority, ok := authorities[channelID]
+	if !ok {
+		return 0, ErrChannelNotInServer
+	}
 	// The bypass reads the RAW base: an unenrolled Administrator still ignores
-	// channel overrides, and is masked only at the exit below.
+	// channel overrides, and is masked only at the exit below. A linked chat
+	// reads its voice channel's overrides and takes T at the exit.
 	raw := basePerms
 	if !isOwner && !basePerms.Has(PermAdministrator) {
-		permsByChannel := map[string]Permission{channelID: basePerms}
-		if err := r.applyBatchedChannelOverrides(ctx, tx, []string{channelID}, serverID, userID, basePerms, permsByChannel); err != nil {
+		permsByChannel := map[string]Permission{authority.authorityID: basePerms}
+		if err := r.applyBatchedChannelOverrides(ctx, tx, []string{authority.authorityID}, serverID, userID, basePerms, permsByChannel); err != nil {
 			return 0, err
 		}
-		raw = permsByChannel[channelID]
+		raw = permsByChannel[authority.authorityID]
 	}
-	return mask.Apply(raw), nil
+	return authority.exitPermissions(mask.Apply(raw)), nil
 }
 
 // ConferrableChannelPermissionsTx returns, for each of channelIDs (channels of
@@ -347,24 +407,37 @@ func (r *Resolver) conferrableChannelPermissions(
 	if err != nil {
 		return nil, err
 	}
-	if err := requireChannelsInServer(ctx, q, serverID, canonicalChannelIDs); err != nil {
+	// A linked chat resolves through its voice channel and takes T at the exit
+	// (#467), as in ResolveChannelPermissionsTx.
+	authorities, err := resolveChannelAuthority(ctx, q, serverID, canonicalChannelIDs)
+	if err != nil {
 		return nil, err
 	}
+	rawByAuthority := make(map[string]Permission, len(authorities))
+	authorityIDs := make([]string, 0, len(authorities))
 	for _, channelID := range canonicalChannelIDs {
-		permsByChannel[channelID] = basePerms
+		authority, ok := authorities[channelID]
+		if !ok {
+			return nil, ErrChannelNotInServer
+		}
+		if _, seen := rawByAuthority[authority.authorityID]; !seen {
+			rawByAuthority[authority.authorityID] = basePerms
+			authorityIDs = append(authorityIDs, authority.authorityID)
+		}
 	}
 	// The bypass reads the RAW base, as in ResolveChannelPermissionsTx.
 	if !isOwner && !basePerms.Has(PermAdministrator) {
-		if err := r.applyBatchedChannelOverrides(ctx, q, canonicalChannelIDs, serverID, userID, basePerms, permsByChannel); err != nil {
+		if err := r.applyBatchedChannelOverrides(ctx, q, authorityIDs, serverID, userID, basePerms, rawByAuthority); err != nil {
 			return nil, err
 		}
 		// The base carries no bit 62 here, so any bit 62 came from an override.
-		for channelID, raw := range permsByChannel {
-			permsByChannel[channelID] = raw &^ PermAdministrator
+		for authorityID, raw := range rawByAuthority {
+			rawByAuthority[authorityID] = raw &^ PermAdministrator
 		}
 	}
-	for channelID, raw := range permsByChannel {
-		permsByChannel[channelID] = mask.Apply(raw)
+	for _, channelID := range canonicalChannelIDs {
+		authority := authorities[channelID]
+		permsByChannel[channelID] = authority.exitPermissions(mask.Apply(rawByAuthority[authority.authorityID]))
 	}
 	return permsByChannel, nil
 }
@@ -390,8 +463,15 @@ func (r *Resolver) ChannelPermissionsWithCandidate(
 	if err != nil {
 		return 0, 0, 0, err
 	}
+	// A linked chat has no overrides of its own (#467, D8), so there is no
+	// row to propose on it. The routes refuse a chat before they simulate, so
+	// this is a backstop with its own error, not the route's 400.
+	if candidate != nil && in.authority.linked {
+		return 0, 0, 0, errSimulateOnLinkedChat
+	}
+	exit := in.authority.exitPermissions
 	if in.bypass {
-		return in.base, in.base, in.mask.Apply(in.base), nil
+		return exit(in.base), exit(in.base), exit(in.mask.Apply(in.base)), nil
 	}
 	proposed, err := withCandidateOverride(ctx, q, in.channelID, in.userID, in.stored, candidate)
 	if err != nil {
@@ -399,8 +479,13 @@ func (r *Resolver) ChannelPermissionsWithCandidate(
 	}
 	beforeRaw = foldChannelOverrideRows(in.stored).apply(in.base)
 	afterRaw = foldChannelOverrideRows(proposed).apply(in.base)
-	return beforeRaw, afterRaw, in.mask.Apply(afterRaw), nil
+	// T follows the mask, as at every resolver exit.
+	return exit(beforeRaw), exit(afterRaw), exit(in.mask.Apply(afterRaw)), nil
 }
+
+// errSimulateOnLinkedChat is ChannelPermissionsWithCandidate's refusal to
+// propose an override on a linked chat (#467, D8).
+var errSimulateOnLinkedChat = errors.New("rbac: no override simulation on a linked chat")
 
 // RawChannelPermissions is the member's RAW permissions on channelID on q:
 // ChannelPermissionsWithCandidate's beforeRaw for a nil candidate, through the
@@ -419,17 +504,19 @@ func (r *Resolver) RawChannelPermissions(ctx context.Context, q rowsQuerier, ser
 		return 0, err
 	}
 	if in.bypass {
-		return in.base, nil
+		return in.authority.exitPermissions(in.base), nil
 	}
-	return foldChannelOverrideRows(in.stored).apply(in.base), nil
+	return in.authority.exitPermissions(foldChannelOverrideRows(in.stored).apply(in.base)), nil
 }
 
 // channelResolveInputs is what ChannelPermissionsWithCandidate and
 // RawChannelPermissions read before they fold: the canonical ids, the raw
 // base, whether the owner or Administrator bypass applies, the mask, and the
-// stored override rows that apply to the member (none under the bypass).
+// stored override rows that apply to the member (none under the bypass). A
+// linked chat's rows are its voice channel's, named by authority (#467).
 type channelResolveInputs struct {
 	userID, channelID string
+	authority         channelAuthority
 	base              Permission
 	bypass            bool
 	mask              MFAMask
@@ -453,15 +540,20 @@ func readChannelResolveInputs(
 	if err != nil {
 		return in, err
 	}
-	if err := requireChannelsInServer(ctx, q, serverID, []string{channelID}); err != nil {
+	authorities, err := resolveChannelAuthority(ctx, q, serverID, []string{channelID})
+	if err != nil {
 		return in, err
+	}
+	var ok bool
+	if in.authority, ok = authorities[channelID]; !ok {
+		return in, ErrChannelNotInServer
 	}
 	// The bypass reads the RAW base, as in ResolveChannelPermissionsTx.
 	in.bypass = isOwner || in.base.Has(PermAdministrator)
 	if in.bypass {
 		return in, nil
 	}
-	if in.stored, err = readActorChannelOverrideRows(ctx, q, channelID, userID); err != nil {
+	if in.stored, err = readActorChannelOverrideRows(ctx, q, in.authority.authorityID, userID); err != nil {
 		return in, fmt.Errorf("failed to apply channel overrides: %w", err)
 	}
 	return in, nil
@@ -511,23 +603,38 @@ func (r *Resolver) ResolveEffectivePermissionsForChannelsFresh(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	if err := requireChannelsInServer(ctx, tx, serverID, channelIDs); err != nil {
+	authorities, err := resolveChannelAuthority(ctx, tx, serverID, channelIDs)
+	if err != nil {
 		return nil, err
 	}
+	// Each authority is computed once: a linked chat and its voice channel share
+	// one row of overrides.
+	rawByAuthority := make(map[string]Permission, len(authorities))
+	authorityIDs := make([]string, 0, len(authorities))
 	for _, channelID := range channelIDs {
-		permsByChannel[channelID] = basePerms
+		authority, ok := authorities[channelID]
+		if !ok {
+			return nil, ErrChannelNotInServer
+		}
+		if _, seen := rawByAuthority[authority.authorityID]; !seen {
+			rawByAuthority[authority.authorityID] = basePerms
+			authorityIDs = append(authorityIDs, authority.authorityID)
+		}
 	}
 	// The bypass reads the RAW base; each channel is masked once, at the exit.
 	if !isOwner && !basePerms.Has(PermAdministrator) {
-		if err := r.applyBatchedChannelOverrides(ctx, tx, channelIDs, serverID, userID, basePerms, permsByChannel); err != nil {
+		if err := r.applyBatchedChannelOverrides(ctx, tx, authorityIDs, serverID, userID, basePerms, rawByAuthority); err != nil {
 			return nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("failed to commit permission snapshot: %w", err)
 	}
-	for channelID, raw := range permsByChannel {
-		permsByChannel[channelID] = mask.Apply(raw)
+	// Fan out under the requested IDs; a linked chat takes T of its voice
+	// channel's masked value.
+	for _, channelID := range channelIDs {
+		authority := authorities[channelID]
+		permsByChannel[channelID] = authority.exitPermissions(mask.Apply(rawByAuthority[authority.authorityID]))
 	}
 	return permsByChannel, nil
 }
@@ -602,28 +709,38 @@ func readChannelOverrides(ctx context.Context, q rowQuerier, serverID, userID, c
 // and then the MFA mask, once, at its single exit (#3453). Every branch above
 // the exit — the owner short-circuit and applyChannelOverrides' Administrator
 // bypass — reads the raw value.
-func (r *Resolver) computeEffectivePermissions(ctx context.Context, serverID, userID, channelID string) (Permission, error) {
+//
+// For a channel it computes the channel's authority (the voice channel of a
+// linked chat) and returns that authority's masked value with the authority,
+// applying no T: the entry point that received the channel ID applies it.
+func (r *Resolver) computeEffectivePermissions(ctx context.Context, serverID, userID, channelID string) (Permission, channelAuthority, error) {
 	basePerms, isOwner, mask, err := r.resolveServerPermissionsFresh(ctx, serverID, userID)
 	if err != nil {
-		return 0, err
+		return 0, channelAuthority{}, err
 	}
 
 	raw := basePerms
+	authority := channelAuthority{authorityID: channelID}
 	if channelID != "" {
 		// Before the owner short-circuit, which would otherwise return the
 		// owner's full set for a channel of any server.
-		if err := requireChannelsInServer(ctx, r.db, serverID, []string{channelID}); err != nil {
-			return 0, err
+		authorities, err := resolveChannelAuthority(ctx, r.db, serverID, []string{channelID})
+		if err != nil {
+			return 0, channelAuthority{}, err
+		}
+		var ok bool
+		if authority, ok = authorities[channelID]; !ok {
+			return 0, channelAuthority{}, ErrChannelNotInServer
 		}
 		// The owner bypasses the SBAC layer; everyone else gets overrides.
 		if !isOwner {
-			raw, err = r.applyChannelOverrides(ctx, channelID, userID, basePerms)
+			raw, err = r.applyChannelOverrides(ctx, authority.authorityID, userID, basePerms)
 			if err != nil {
-				return 0, fmt.Errorf("failed to apply channel overrides: %w", err)
+				return 0, channelAuthority{}, fmt.Errorf("failed to apply channel overrides: %w", err)
 			}
 		}
 	}
-	return mask.Apply(raw), nil
+	return mask.Apply(raw), authority, nil
 }
 
 // resolveServerPermissionsFresh checks current membership and resolves the
@@ -1178,6 +1295,12 @@ func (r *Resolver) visibleChannelIDs(
 	// alsoRequired, combined in Go so the SQL carries one predicate shape):
 	//   text, bulletin → PermViewTextChannels | alsoRequired ($4)
 	//   voice          → PermViewVoiceChannels | alsoRequired ($5)
+	//
+	// Each channel is decided by its authority row p: its voice channel for a
+	// linked chat, else itself (#467). Overrides and the type come from p, so a
+	// linked chat checks bit 9 on its voice channel exactly as T does. The join
+	// is inner, so a chat linked to anything but a voice channel of the same
+	// server is hidden (D15).
 	query := `
 		WITH user_roles AS (
 			SELECT mr.role_id
@@ -1198,7 +1321,11 @@ func (r *Resolver) visibleChannelIDs(
 		)
 		SELECT c.id
 		FROM channels c
-		LEFT JOIN channel_overrides co ON co.channel_id = c.id
+		JOIN channels p
+		  ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
+		 AND p.server_id = c.server_id
+		 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
+		LEFT JOIN channel_overrides co ON co.channel_id = p.id
 		WHERE c.server_id = $1
 		  AND (
 		    -- Compute effective permissions via SBAC bitfield math
@@ -1209,11 +1336,11 @@ func (r *Resolver) visibleChannelIDs(
 		      ) & ~COALESCE(co.user_deny, 0)
 		    ) &
 		    -- Keep only the bits this channel type requires...
-		    CASE WHEN c.type = 'voice' THEN $5::bigint ELSE $4::bigint END
+		    CASE WHEN p.type = 'voice' THEN $5::bigint ELSE $4::bigint END
 		    -- ...and require ALL of them, not merely one: the mask carries the
 		    -- type-appropriate view bit plus any caller-supplied extra bits, so a
 		    -- channel granting the view bit but not the extra one is excluded.
-		    = CASE WHEN c.type = 'voice' THEN $5::bigint ELSE $4::bigint END
+		    = CASE WHEN p.type = 'voice' THEN $5::bigint ELSE $4::bigint END
 		  )
 	`
 
@@ -1308,10 +1435,17 @@ func (r *Resolver) allVisibleChannelIDs(ctx context.Context, userID string, also
 		)
 		SELECT c.id
 		FROM channels c
+		-- The authority row, as in visibleChannelIDs (#467). The join is inner and
+		-- applies to every arm below, so the owner and administrator fast paths
+		-- skip a chat linked to anything but a voice channel of its server (D15).
+		INNER JOIN channels p
+			ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
+			AND p.server_id = c.server_id
+			AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
 		INNER JOIN memberships m ON m.server_id = c.server_id
 		INNER JOIN servers s ON s.id = c.server_id
 		LEFT JOIN base_perms bp ON bp.server_id = c.server_id
-		LEFT JOIN channel_overrides co ON co.channel_id = c.id
+		LEFT JOIN channel_overrides co ON co.channel_id = p.id
 		WHERE
 			-- Owner fast path: owner sees every channel. As in visibleChannelIDs this
 			-- bypasses alsoRequired, because resolveServerPermissions grants an owner
@@ -1330,8 +1464,8 @@ func (r *Resolver) allVisibleChannelIDs(ctx context.Context, userID string, also
 						| COALESCE(co.user_allow, 0)
 					) & ~COALESCE(co.user_deny, 0)
 				) &
-				CASE WHEN c.type = 'voice' THEN $4::bigint ELSE $3::bigint END
-				= CASE WHEN c.type = 'voice' THEN $4::bigint ELSE $3::bigint END
+				CASE WHEN p.type = 'voice' THEN $4::bigint ELSE $3::bigint END
+				= CASE WHEN p.type = 'voice' THEN $4::bigint ELSE $3::bigint END
 			)
 	`
 
@@ -1340,10 +1474,18 @@ func (r *Resolver) allVisibleChannelIDs(ctx context.Context, userID string, also
 		int64(PermViewTextChannels|alsoRequired), int64(PermViewVoiceChannels|alsoRequired))
 }
 
-// getAllChannelIDs returns all channel IDs for a server (used for owner/admin fast path)
+// getAllChannelIDs returns all channel IDs for a server (used for owner/admin
+// fast path). It skips a chat linked to anything but a voice channel of the
+// server, which every Go entry point refuses even for the owner (#467, D15).
 func getAllChannelIDs(ctx context.Context, q rowsQuerier, serverID string) ([]string, error) {
-	return queryChannelIDs(ctx, q, "failed to query channels",
-		`SELECT id FROM channels WHERE server_id = $1`, serverID)
+	return queryChannelIDs(ctx, q, "failed to query channels", `
+		SELECT c.id
+		FROM channels c
+		JOIN channels p
+		  ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
+		 AND p.server_id = c.server_id
+		 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
+		WHERE c.server_id = $1`, serverID)
 }
 
 // queryChannelIDs runs a query whose rows each carry a single channel-id column and

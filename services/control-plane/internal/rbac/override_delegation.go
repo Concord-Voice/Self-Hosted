@@ -308,11 +308,13 @@ const (
 	// channelSyncedPreCheckQuery reads the sync flag on the pool (§7.2 pool
 	// step 5).
 	channelSyncedPreCheckQuery = `SELECT sync_permissions FROM channels WHERE id = $1`
-	// delegatedChannelLockQuery locks the channel and reads its type and sync
-	// flag under that lock (§7.2 transaction step 3). A NULL type reads as "",
-	// which maps to C_text, as in lockChannelOverrideAuthority.
+	// delegatedChannelLockQuery locks the channel and reads its type, sync
+	// flag and whether it is a linked chat under that lock (§7.2 transaction
+	// step 3, #467 D8). A NULL type reads as "", which maps to C_text, as in
+	// lockChannelOverrideAuthority. A voice channel's linked chat is locked
+	// after it by FencePostStateLossTx, in the one channel lock order.
 	delegatedChannelLockQuery = `
-	SELECT COALESCE(type, ''), sync_permissions FROM channels
+	SELECT COALESCE(type, ''), sync_permissions, linked_voice_channel_id IS NOT NULL FROM channels
 	WHERE id = $1 AND server_id = $2
 	FOR UPDATE`
 )
@@ -595,14 +597,22 @@ func lacksBit30(actorMasked Permission) bool {
 // lockDelegatedChannelTx is the delegated path's channel lock in the write
 // transaction (§7.2 transaction step 3), after the caller found no
 // server-scope bit 3 on tx: the channel row FOR UPDATE, with its type and
-// sync flag read under that lock.
-func lockDelegatedChannelTx(ctx context.Context, tx *sql.Tx, channelID, serverID string) (string, bool, error) {
-	var channelType string
-	var synced bool
-	if err := tx.QueryRowContext(ctx, delegatedChannelLockQuery, channelID, serverID).Scan(&channelType, &synced); err != nil {
-		return "", false, fmt.Errorf("lock channel override authority: %w", err)
+// sync and linked-chat flags read under that lock.
+func lockDelegatedChannelTx(ctx context.Context, tx *sql.Tx, channelID, serverID string) (delegatedChannelLock, error) {
+	var lock delegatedChannelLock
+	if err := tx.QueryRowContext(ctx, delegatedChannelLockQuery, channelID, serverID).Scan(
+		&lock.channelType, &lock.synced, &lock.linkedChat,
+	); err != nil {
+		return delegatedChannelLock{}, fmt.Errorf("lock channel override authority: %w", err)
 	}
-	return channelType, synced, nil
+	return lock, nil
+}
+
+// delegatedChannelLock is what lockDelegatedChannelTx read under the channel
+// lock.
+type delegatedChannelLock struct {
+	channelType        string
+	synced, linkedChat bool
 }
 
 // authorizeDelegatedEntryTx is the delegated path's entry in the write
@@ -610,10 +620,11 @@ func lockDelegatedChannelTx(ctx context.Context, tx *sql.Tx, channelID, serverID
 // channel permissions on tx, cache-bypassing. Where the inline bit-62 strip
 // runs, the caller runs it first, so this resolve, the bit-30 entry and R4 all
 // read the state the write applies to. Without bit 30 (lacksBit30) it refuses,
-// with RS5 on tx when it applies; on a synced channel it returns the 409. It
-// returns the masked value R4 reads as actorMasked.
+// with RS5 on tx when it applies. A linked chat then returns the linked-chat
+// refusal (#467 D8), and a synced channel the 409. It returns the masked
+// value R4 reads as actorMasked.
 func (h *Handler) authorizeDelegatedEntryTx(
-	ctx context.Context, tx *sql.Tx, serverID, actorID, channelID string, synced bool,
+	ctx context.Context, tx *sql.Tx, serverID, actorID, channelID string, lock delegatedChannelLock,
 ) (Permission, error) {
 	actorMasked, err := h.resolver.ResolveChannelPermissionsTx(ctx, tx, serverID, actorID, channelID)
 	if err != nil {
@@ -625,7 +636,10 @@ func (h *Handler) authorizeDelegatedEntryTx(
 		}
 		return 0, errDelegationNoManagePermissions
 	}
-	if synced {
+	if lock.linkedChat {
+		return 0, errLinkedVoiceChat
+	}
+	if lock.synced {
 		return 0, errChannelOverrideSynced
 	}
 	return actorMasked, nil

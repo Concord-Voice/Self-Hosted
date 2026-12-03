@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000209)
+## Existing Migrations (000001–000210)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -322,6 +322,7 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000207 | prefix_legacy_backup_code_hashes | Rewrites each bare lowercase 64-hex SHA-256 element of `user_mfa_totp.backup_codes_hash` to `v1$` plus the same digest, keeping array order and `backup_codes_used`; other elements are untouched. Run only after every serving replica reads bare, v1 and v2 hashes. The down strips `v1$` under a `SHARE ROW EXCLUSIVE` lock and refuses while any element is neither bare nor v1, such as a generated v2 code. |
 | 000208 | bound_message_id_reservation_growth | Adds 64 bounded issuance shards and a lifetime active-account limit for new channel, DM, and attributed system messages. Deletion or expiry does not restore quota; historical backfill remains outside the counters. The down refuses after any message or reservation exists. See `docs/design/message-id-reservation-baseline.md` for capacity checks and operator procedure. |
 | 000209 | channel_override_catalog | Strips channel and category permission overrides to the per-type catalog (voice keeps the voice subset, which drops bit 10; text and bulletin keep the text subset; categories keep the union) and records the prior values in `permission_override_strip_receipts`. Adds four VALID catalog CHECKs (channel and category) and two NOT VALID bit-62 CHECKs on channel overrides; the Go cleanup removes the remaining bit-62 rows. The down restores stripped bits from the receipts but never bit 30, or bit 62 on categories. |
+| 000210 | linked_chat_voice_authority | A voice channel's linked chat now uses its voice channel's permissions (#467), so its own state is removed: clears `sync_permissions` on every linked chat and deletes every linked chat override row without bit 62, recording both in `linked_chat_sync_receipts` and `linked_chat_override_receipts`. Bit-62 rows are left for the Go cleanup step, which writes them to the same receipt table with bit 62 cleared. Row locks only, 3 s lock timeout. The down restores the flags and the receipt rows whose channel (and user target) still exists, except temporary move grants, with bit 62 masked out, then drops both tables; it cannot restore bit 62 or purged chat keys. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

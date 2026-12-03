@@ -30,7 +30,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-Channel management can now be delegated on a single channel, and Administrator now holds every permission when editing roles. This prerelease also carries image and media-plane dependency security updates.
+Channel management can now be delegated on a single channel, and Administrator now holds every permission when editing roles. A voice channel's chat now uses its voice channel's permissions, so a member who cannot see the voice channel can no longer read the chat or get its key. The media plane uses the patched tar 8, and the service images get patched busybox and OpenSSL.
 
 ### Added
 
@@ -47,6 +47,7 @@ Channel management can now be delegated on a single channel, and Administrator n
 - **Images:** Upgrade busybox, ssl_client and OpenSSL in the control-plane, media-plane and Redis auth controller images to fix CVE-2026-140044, CVE-2026-107494 and CVE-2026-124709.
 - **Channels:** A legacy channel-override allow of Administrator (bit 62) never stands in for Manage Channels, Manage Channel Permissions or Move Members on a channel; the owner and role-granted Administrator keep their bypass ([#477](https://github.com/Concord-Voice/Self-Hosted/pull/477)).
 - **Roles:** Assigning a role now also requires the assigner to hold, on each channel, every permission that role's channel overrides allow there; otherwise it gets the same 403 as the server-level escalation refusal ([#477](https://github.com/Concord-Voice/Self-Hosted/pull/477)).
+- **Channels:** **BREAKING** A voice channel's chat now uses its voice channel's permissions. A member who cannot see the voice channel can no longer read the chat or get its encryption key, and a member who can see it can read the chat. Setting or deleting a permission override on the chat, or turning on category sync for it, answers 400 `linked_voice_chat`. Migration 000210 removes the chat's own overrides and sync, keeping receipts, so a View Text deny on a chat stops applying: to keep a member out, deny View Voice Channels on the voice channel. The self-host runbook lists the removed denies. Do not run an earlier release against this schema: it would open every chat that a chat-level deny kept private.
 
 ## [0.4.0] - 2026-12-01
 

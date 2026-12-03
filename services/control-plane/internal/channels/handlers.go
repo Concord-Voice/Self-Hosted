@@ -1699,6 +1699,10 @@ type syncedChannelMoveState struct {
 	candidates rbac.ChannelKeyCandidates
 	// locked is the channel row as this transaction locked it.
 	locked channelAuthorityState
+	// fenceIDs is the moved channel and, for a voice channel, its linked
+	// chat, locked together: the set the key fence captures and revokes
+	// (#467, D6).
+	fenceIDs []string
 }
 
 func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, out *syncedChannelMoveOutput) error {
@@ -1723,7 +1727,7 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 		}
 	}
 	out.rotations, out.deniedByChannel, err = h.authority.RevokeDeniedChannelKeyCandidatesTx(
-		ctx, tx, request.serverID, request.userID, []string{request.channelID}, state.candidates,
+		ctx, tx, request.serverID, request.userID, state.fenceIDs, state.candidates,
 	)
 	return err
 }
@@ -1767,7 +1771,11 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 	if protected {
 		return syncedChannelMoveState{}, rbac.ErrTemporaryChannelOverrideManaged
 	}
-	state.candidates, err = rbac.CaptureChannelKeyCandidatesTx(ctx, tx, []string{request.channelID}, maxChannelWrappedKeys)
+	state.fenceIDs, err = rbac.LockLinkedChatsTx(ctx, tx, request.serverID, []string{request.channelID})
+	if err != nil {
+		return syncedChannelMoveState{}, err
+	}
+	state.candidates, err = rbac.CaptureChannelKeyCandidatesTx(ctx, tx, state.fenceIDs, maxChannelWrappedKeys)
 	if err != nil {
 		return syncedChannelMoveState{}, err
 	}
