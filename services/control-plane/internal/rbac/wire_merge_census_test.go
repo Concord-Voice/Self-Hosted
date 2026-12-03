@@ -208,10 +208,35 @@ func (w *wireMergeFunc) scansIntoPayload(call *ast.CallExpr) bool {
 	return false
 }
 
+// buildsElided reports a slice, array or map literal of a payload type with an
+// element written without its type: []Role{{...}}. Such an element is a
+// composite literal whose Type is nil, so isPayload never sees it.
+func (w *wireMergeFunc) buildsElided(lit *ast.CompositeLit) bool {
+	var elem ast.Expr
+	switch t := lit.Type.(type) {
+	case *ast.ArrayType:
+		elem = t.Elt
+	case *ast.MapType:
+		elem = t.Value
+	}
+	if elem == nil || !w.names.isPayload(elem) {
+		return false
+	}
+	for _, e := range lit.Elts {
+		if kv, ok := e.(*ast.KeyValueExpr); ok {
+			e = kv.Value
+		}
+		if inner, ok := e.(*ast.CompositeLit); ok && inner.Type == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *wireMergeFunc) visit(node ast.Node) bool {
 	switch n := node.(type) {
 	case *ast.CompositeLit:
-		w.emits = w.emits || w.names.isPayload(n.Type)
+		w.emits = w.emits || w.names.isPayload(n.Type) || w.buildsElided(n)
 	case *ast.ValueSpec:
 		if n.Type != nil && w.names.isPayload(n.Type) {
 			for _, name := range n.Names {
@@ -272,6 +297,26 @@ func wireMergeCensus(files []wireMergeFile) []string {
 	}
 	sort.Strings(census)
 	return census
+}
+
+// A slice, array or map literal whose payload elements omit their type,
+// []Role{{...}}, builds a payload. A literal that only collects existing
+// values, or is empty, does not. Kills: a census that reads only the literal's
+// own type.
+func TestWireMerge_CensusSeesElidedLiterals(t *testing.T) {
+	const src = `package rbac
+func sliceOf() []Role { return []Role{{ID: "x"}} }
+func pointersOf() []*ChannelOverride { return []*ChannelOverride{{}} }
+func arrayOf() [1]CategoryOverride { return [1]CategoryOverride{{}} }
+func mapOf() map[string]Role { return map[string]Role{"k": {}} }
+func empty() []Role { return []Role{} }
+func collects(r Role) []Role { return []Role{r} }
+func other() []int { return []int{1} }
+`
+	file, err := parser.ParseFile(token.NewFileSet(), "snippet.go", src, parser.SkipObjectResolution)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"rbac.arrayOf", "rbac.mapOf", "rbac.pointersOf", "rbac.sliceOf"},
+		wireMergeCensus([]wireMergeFile{{dir: "rbac", file: file}}))
 }
 
 // The census equals the emitter list, and every subtest the list names exists

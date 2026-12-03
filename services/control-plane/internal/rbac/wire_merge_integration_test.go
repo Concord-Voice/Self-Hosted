@@ -280,4 +280,22 @@ func TestWireMerge_ComputedPermissionsStayLive(t *testing.T) {
 	assert.NotZero(t, channelPerms&arBit16, "the member computes the voice channel at all")
 	assert.Zero(t, channelPerms&arS, "voice channel permissions")
 	assert.Equal(t, wmInactiveMove, wmListedRoles(t, ts, f.serverID, token)[roleID], "the role list")
+
+	// ListServers computes each server's permissions in its own query.
+	var list struct {
+		Servers []struct {
+			ID          string `json:"id"`
+			Permissions string `json:"permissions"`
+		} `json:"servers"`
+	}
+	wmDecode(t, ts.DoRequest(http.MethodGet, "/api/v1/servers", nil, testhelpers.AuthHeaders(token)), http.StatusOK, &list)
+	listed := ""
+	for _, s := range list.Servers {
+		if s.ID == f.serverID {
+			listed = s.Permissions
+		}
+	}
+	perms, err := strconv.ParseInt(listed, 10, 64)
+	require.NoError(t, err, "the server list carries the server: %q", listed)
+	assert.Zero(t, perms&arS, "the server list")
 }
