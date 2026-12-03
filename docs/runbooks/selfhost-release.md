@@ -14,6 +14,17 @@ checks the verified asset digests and leaves the Git tag in place.
 
 ## v0.4.0 publication decision
 
+**2026-12-02 — PUBLISHED.** The immutable [v0.4.0 release](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.4.0)
+points to `1cc26055545ff8d9d50b6e245a01c03069db10cc`. Its archive SHA-256 is
+`7f62956e28639885bd5b4ad924756c9425a3590547121a651624a3a536e90f00`.
+The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46990619839)
+passed on that archive. The [maintainer acceptance receipt](https://github.com/Concord-Voice/Self-Hosted/issues/74#issuecomment-7362976816)
+records the local and temporary-tunnel scope and the remaining public-host,
+client and migration/recovery checks. Use the [current operator guidance](selfhost-quickstart.md)
+with the published archive. v0.4.1 and v0.4.1-beta.1 remain separate release decisions.
+
+### Historical v0.4.0 draft hold
+
 **2026-12-01 — HOLD.** The first official release is v0.4.0 from the
 approved cumulative source on protected `main`. Keep it unpublished until the
 new signed tag, its exact attested archive, and the
@@ -272,23 +283,20 @@ rehearse and record the exact prior and target pair for the update gate.
    exact Self-Hosted `main` commit. The protected workflow signs as the
    organization release identity. Verify the
    signed annotated object using the protected Release-Ops public key pin.
-   For the first official v0.4.0, follow the tag replacement in the
-   [v0.4.0 decision](#v040-publication-decision). The Publisher App writes
-   the authorized ref. Confirm the remote tag object and commit, and verify
-   the signature again after readback. Release-Ops verifies that object
-   before publishing the archive. The pinned verifier lives in Release-Ops.
+   The Publisher App writes the authorized ref. Confirm the remote tag object
+   and commit, and verify the signature again after readback. Release-Ops
+   verifies that object before publishing the archive. The pinned verifier
+   lives in Release-Ops. The
+   [v0.4.0 draft hold](#historical-v040-draft-hold) records the historical tag replacement.
 3. The Release Trigger App reports the successful build to Release-Ops
    **Verify**. For a new tag with no release record, Verify checks each file's
    attestation at the tag and SHA and opens a draft release. For the first
-   official v0.4.0, Verify refuses while the original draft exists. Use the
-   corrected build's attested artifacts for fresh-host and public acceptance
-   while retaining that draft.
-4. Record the acceptance evidence and decision. For v0.4.0, preserve the
-   historical draft metadata and assets and complete the reviewed draft
-   reconciliation. Rerun **Verify** for the corrected build and confirm one
-   draft with the matching attested SBOM. Dispatch **Publish Self-Hosted**
-   in Release-Ops only after these checks pass. The publisher verifies the
-   uploaded asset digests and publishes a beta as a GitHub prerelease.
+   official v0.4.0, Verify initially refused because the earlier draft still
+   existed. Acceptance used the corrected build's attested artifacts.
+4. Record the acceptance evidence and decision. Confirm one draft with the
+   matching attested SBOM. Dispatch **Publish Self-Hosted** in Release-Ops
+   only after these checks pass. The publisher verifies the uploaded asset
+   digests and publishes a beta as a GitHub prerelease.
 
 ## Checking a bundle by hand
 

@@ -58,7 +58,7 @@ Neither package is published yet.
 
 ### Self-host release status
 
-[v0.3.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.3.0) is the latest public bundle. A corrected source archive passed installation and startup on a fresh Ubuntu host. The earlier v0.4.0 draft remains on hold. See the [release guidance](docs/runbooks/selfhost-quickstart.md) for the evidence and installation status.
+The immutable [v0.4.0 release](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.4.0) passed fresh-host installation and startup on Ubuntu 24.04. See the [release guidance](docs/runbooks/selfhost-quickstart.md) to verify and install the archive and review the limits of the acceptance.
 
 For the service layout, network ports and data flows, read the [Self-Hosted architecture](docs/architecture.md).
 

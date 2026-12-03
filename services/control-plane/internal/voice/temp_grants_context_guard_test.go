@@ -24,7 +24,14 @@ func TestCompleteTemporaryGrantRevocationDetachesConfirmedPostCommitContext(t *t
 	require.Contains(t, completion, "detachedTempGrantContext(ctx)")
 	require.Contains(t, completion, "m.resolver.InvalidateChannel(safeCtx")
 	require.Contains(t, completion, "m.rotator.BroadcastContext(safeCtx")
-	require.Contains(t, completion, "m.hub.BroadcastToUserContext(safeCtx")
+	require.Contains(t, completion, "m.notifyChannelAccessRevoked(safeCtx")
+
+	// The directed broadcast runs in the helper, on the context it is given.
+	notifyStart := strings.Index(string(source), "func (m *tempGrantManager) notifyChannelAccessRevoked(ctx context.Context")
+	require.GreaterOrEqual(t, notifyStart, 0)
+	notifyEnd := strings.Index(string(source[notifyStart:]), "\n}\n")
+	require.Greater(t, notifyEnd, 0)
+	require.Contains(t, string(source[notifyStart:notifyStart+notifyEnd]), "m.hub.BroadcastToUserContext(ctx,")
 }
 
 func TestDetachedTempGrantContextPreservesEarlierDeadline(t *testing.T) {
