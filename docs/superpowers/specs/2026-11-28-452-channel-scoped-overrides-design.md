@@ -80,7 +80,7 @@ Manage Channels (bit 3) works per channel only on the expiration route (`interna
 | D-P26 | **Administrator holds every other bit (Mark, 2026-12-02).** The role handlers' subset check (`subsetEscalationVerdict`, shared with the override upserts) exempts an actor whose MFA-masked permissions carry bit 62, and `CreateRole`'s Manage Roles check uses `Permission.Has`. A masked Administrator and an override-supplied bit 62 do not count. | Bit 62 bypasses permission gates by design; the mask keeps an unenrolled Administrator of an enforcing server bitwise. |
 | D-P27 | **`MaskFor` reads enrollment whether or not the server enforces (Mark, 2026-12-02).** It supersedes I2 / C-1, which kept a non-enforcing server's resolve one statement shorter. A non-enforcing server gets the zero mask whatever the read returned. | The #1240 equal-work rule: a resolve's statements must not disclose the server's setting. |
 | D-P28 | **`ListServers` reads the caller's enrollment on every request (Mark, 2026-12-02)** and applies the mask only to enforcing rows; with no enforcing row a read error is ignored. | Same rule as D-P27: the read must not depend on whether one of the caller's servers enforces. |
-| D-P29 | **D-M7 stays as designed (Mark, 2026-12-02, "Keep D-M7").** A bit-30 delegate's deny on `@all` or on a role below them also binds members who rank above the delegate on that channel. | Bounded by R2/R3 (bits 3, 30 and 62 are out of reach), R4 (only bits the delegate holds) and A6 (a server manager can undo it); it only removes access. See §9. |
+| D-P29 | **D-M7 stays as designed (Mark, 2026-12-02, "Keep D-M7").** A bit-30 delegate's deny on `@all` or on a role below them also binds members who rank above the delegate on that channel. | Bounded by R2/R3 (bits 3, 30 and 62 are out of reach), R4 (only bits the delegate holds) and A6 (a server manager can undo it); it only removes access. A deny on a view bit also revokes those members' channel keys, and undoing the deny restores access but not the revoked keys. See §9. |
 
 ## 4. Disagreement adjudication
 
@@ -450,6 +450,14 @@ Create, reorder, category moves, the sync toggle and every category route stay s
 - 403 bodies do not change. Their descriptions now name "Manage Channels at server scope, or Manage Permissions on this channel".
 - PATCH and DELETE `/channels/{id}` document channel-scope Manage Channel. Move, Disconnect and Revoke Temporary Access document channel-scope Move.
 
+#### Audit rows (#477)
+Every row is written after a confirmed commit, best-effort, and emits the audit-committed security event.
+- Channel override rows (`channel_override_created`, `channel_override_updated`, `channel_override_deleted`) record `authority`. The delete row also records the removed row's `override_id`, `target_type`, `target_id`, `allow` and `deny`, read under lock.
+- `channel_updated` records `changed_fields`: the sorted names of the fields among `name`, `emoji`, `audio_quality_tier` and `group_id` that differ from the row the transaction locked. Names only, no values.
+- `channel_deleted` records `cascaded_channel_ids`: the linked text channels the DELETE removed, read under lock. It does not record the channel's name.
+- `channel_expiration_updated` records `requested_fields`.
+- `authority` is one set on every row: `server` (Manage Channels or Administrator at server scope), `channel_delegate` (channel-scope authority without it), or `unknown` (a channel row whose post-commit permission read failed; the failure is logged as `channel_audit_authority_read`). An override row takes it from the path the transaction took; a channel row reads it after the commit.
+
 ### 7.3 PR 3: validation companion
 
 1. Migration `0002MM_validate_channel_override_no_admin.{up,down}.sql`:
@@ -490,7 +498,8 @@ Release rule: PR 1 and PR 2 ship in the same release. Between them, bit 30 is a 
 ### OWASP A01 (Broken Access Control)
 - Delegation below server scope is bounded by R1-R7. Each rule has a test written as the attack it blocks (section 11).
 - No delegated actor can touch bit 3 or bit 30 (R2, R3), and none can gain for themselves (R5).
-- D-M7's reach (D-P29): a delegate's deny on `@all` or on a role below them binds every member who holds that role on the channel, including members who rank above the delegate, because the resolver applies role denies after role allows. It is bounded by R2/R3 (no bit 3, 30 or 62), R4 (only bits the delegate holds) and A6 (a server manager can undo it), and it only removes access.
+- D-M7's reach (D-P29): a delegate's deny on `@all` or on a role below them binds every member who holds that role on the channel, including members who rank above the delegate, because the resolver applies role denies after role allows. It is bounded by R2/R3 (no bit 3, 30 or 62), R4 (only bits the delegate holds) and A6 (a server manager can undo it), and it only removes access. A deny on a view bit also revokes those members' channel keys, as any override write that removes VIEW does; undoing the deny restores their access but not the keys it revoked.
+- Audit rows (§7.2, Audit rows) carry ids and field names only, never a channel's name or other values, because the audit log needs only View Audit Log and is not filtered by channel visibility.
 - Bit-3 denies on a channel can only come from server managers. Any server manager can lift one through the override path (A6). The issue's "accepted lockout" is therefore recoverable without the owner.
 - The transition cannot widen access: bit-62 denies survive until their allows are cleaned (D-P1), and pre-existing bit 30 is cleared before it gains meaning (A1).
 - Authorize before reveal: delegated refusals never reach `PrepareCapture`, so a refusal cannot disclose voice occupancy (`backend.md` § #2721 pre-check).

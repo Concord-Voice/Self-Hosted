@@ -3801,7 +3801,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                - $ref: '#/components/schemas/DangerousActionMFAForbiddenError'
+                - $ref: '#/components/schemas/Error'
         '404':
           description: Channel or override not found
           content:
