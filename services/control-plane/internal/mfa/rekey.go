@@ -20,7 +20,8 @@ type RekeyFailure struct {
 type RekeyResult struct {
 	Scanned int            // dry-run: rows pending; live: rows examined
 	Rekeyed int            // rows re-sealed to the active version
-	Skipped int            // rows skipped by the CAS guard (concurrently rewritten)
+	Skipped int            // rows skipped by the CAS guard (concurrently changed)
+	Pending int            // completed live pass: rows still not sealed under the active version
 	Failed  []RekeyFailure // rows that could not be decrypted (left untouched)
 }
 
@@ -33,9 +34,10 @@ type RekeyResult struct {
 //     rewrap as no change of material (#3680 H1); no other code may set it.
 //     A rewrap the trigger nonetheless treats as material is rolled back and
 //     aborts the run, so the fallback is never silent;
-//   - CAS tail (key_version + prior ciphertext + material_version) makes a
-//     concurrent re-enrollment or confirmation a harmless skip — server writes
-//     are always active-version;
+//   - CAS tail (key_version + prior ciphertext + material_version) protects a
+//     concurrent re-enrollment or confirmation; a final pending count
+//     distinguishes an active-version rewrite from a row that still needs the
+//     retired key, so callers cannot mistake the latter for convergence;
 //   - an aborted run still returns the partial result, the failed rows
 //     included;
 //   - keyset pagination on user_id advances past failed rows, so an
@@ -49,10 +51,9 @@ func Rekey(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun
 	active := ring.ActiveVersion()
 
 	if dryRun {
-		if err := db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM user_mfa_totp WHERE key_version <> $1`, active,
-		).Scan(&res.Scanned); err != nil {
-			return res, fmt.Errorf("count pending rows: %w", err)
+		var err error
+		if res.Scanned, err = countPendingRows(ctx, db, active); err != nil {
+			return res, err
 		}
 		return res, nil
 	}
@@ -68,6 +69,10 @@ func Rekey(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun
 			return res, err
 		}
 		if len(batch) == 0 {
+			res.Pending, err = countPendingRows(ctx, db, active)
+			if err != nil {
+				return res, fmt.Errorf("verify rekey convergence: %w", err)
+			}
 			return res, nil
 		}
 		cursor, err = applyBatch(ctx, db, ring, batch, &res)
@@ -75,6 +80,20 @@ func Rekey(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun
 			return res, err
 		}
 	}
+}
+
+// countPendingRows returns the number of seeds that still require a non-active
+// key. A live Rekey pass repeats this count after pagination, because a CAS loss
+// can leave a concurrently confirmed row behind the cursor without changing
+// its key_version.
+func countPendingRows(ctx context.Context, db *sql.DB, active int) (int, error) {
+	var pending int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM user_mfa_totp WHERE key_version <> $1`, active,
+	).Scan(&pending); err != nil {
+		return 0, fmt.Errorf("count pending rows: %w", err)
+	}
+	return pending, nil
 }
 
 // rekeyOutcome classifies what happened to a single row. The zero value is

@@ -74,6 +74,15 @@ func TestReport_LiveCleanRun(t *testing.T) {
 	assert.Equal(t, 0, code)
 	assert.Contains(t, out.String(), "rekeyed 5")
 	assert.Contains(t, out.String(), "skipped 1")
+	assert.Empty(t, errOut.String())
+}
+
+func TestReport_PendingRowsExitNonZero(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := report(mfa.RekeyResult{Skipped: 1, Pending: 1}, false, 2, &out, &errOut)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, out.String(), "skipped 1")
+	assert.Contains(t, errOut.String(), "PENDING: 1 row(s) still require a non-active key")
 }
 
 func TestReport_FailuresExitNonZero(t *testing.T) {

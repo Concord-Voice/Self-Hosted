@@ -313,6 +313,9 @@ func TestRekey_ResealRowTx_CASPinsMaterialVersionAgainstADatabase(t *testing.T) 
 	keyVersion, materialVersion := readRow()
 	assert.Equal(t, 1, keyVersion, "the lost CAS must leave the row alone")
 	assert.Equal(t, current, materialVersion)
+	pending, err := countPendingRows(context.Background(), db, 2)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, pending, 1, "the convergence check must expose the confirmed row still under key version 1")
 
 	fresh := pendingRow{userID: id.String(), enc: enc, version: 1, materialVersion: current}
 	n, err = resealRowTx(context.Background(), db, fresh, []byte("sealed-under-v2"), []byte("nonce-v2"), 2)

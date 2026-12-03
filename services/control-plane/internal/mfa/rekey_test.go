@@ -53,6 +53,7 @@ func TestRekey_ConvergesAllRowsToActive(t *testing.T) {
 	res, err := mfa.Rekey(context.Background(), ts.DB, ring, 1 /* batchSize=1 exercises pagination */, false)
 	require.NoError(t, err)
 	assert.Equal(t, 2, res.Rekeyed)
+	assert.Zero(t, res.Pending)
 	assert.Empty(t, res.Failed)
 
 	for _, uid := range []string{u1, u2} {
