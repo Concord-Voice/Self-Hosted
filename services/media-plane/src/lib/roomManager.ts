@@ -727,7 +727,7 @@ export const MAX_DUPLICATE_CONSUMERS_PER_PARTICIPANT =
 export const MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT =
   MAX_RECV_TRANSPORTS_PER_PARTICIPANT - 1;
 
-function usesFramesPipDuplicateBudget(source: unknown): source is 'mic' | 'camera' {
+function usesFramesPipDuplicateBudget(source: unknown): boolean {
   return source === 'mic' || source === 'camera';
 }
 
@@ -4708,12 +4708,7 @@ export class RoomManager {
       this.ensureProducerOpenDuringConsume(producerEntry.producer, newConsumer);
       consumer.consumers.set(newConsumer.id, newConsumer);
       consumer.consumersByKey.set(key, newConsumer.id);
-      const committedCopies = consumer.producerCopies.get(producerId) ?? 0;
-      consumer.producerCopies.set(producerId, committedCopies + 1);
-      if (committedCopies > 0 && !usesFramesPipDuplicateBudget(producerEntry.source)) {
-        consumer.nonFramesDuplicateConsumers += 1;
-      }
-      this.markPendingConsumersDuplicate(consumer, producerId, producerEntry.source);
+      this.commitConsumerCopy(consumer, producerId, producerEntry.source);
       // Register cleanup before the awaits below so a close during priority or
       // layer setup also releases the per-producer copy reservation.
       newConsumer.on('transportclose', () => {
@@ -6408,16 +6403,28 @@ export class RoomManager {
     if (!consumer || !participant.consumers.delete(consumerId)) return;
     const copies = participant.producerCopies.get(producerId) ?? 0;
     if (copies > 1 && !usesFramesPipDuplicateBudget(consumer.appData.source)) {
-      participant.nonFramesDuplicateConsumers = Math.max(
-        0,
-        participant.nonFramesDuplicateConsumers - 1
-      );
+      if (participant.nonFramesDuplicateConsumers > 0) {
+        participant.nonFramesDuplicateConsumers -= 1;
+      } else {
+        // An unpaired release means some path skipped the increment; surface it.
+        logger.warn('Non-Frames duplicate counter underflow', { producerId });
+      }
     }
     if (copies <= 1) {
       participant.producerCopies.delete(producerId);
       this.promotePendingConsumerToPrimary(participant, producerId);
     }
     else participant.producerCopies.set(producerId, copies - 1);
+  }
+
+  /** Count one committed copy of `producerId`, including its non-Frames duplicate share. */
+  private commitConsumerCopy(participant: Participant, producerId: string, source: MediaSource): void {
+    const committedCopies = participant.producerCopies.get(producerId) ?? 0;
+    participant.producerCopies.set(producerId, committedCopies + 1);
+    if (committedCopies > 0 && !usesFramesPipDuplicateBudget(source)) {
+      participant.nonFramesDuplicateConsumers += 1;
+    }
+    this.markPendingConsumersDuplicate(participant, producerId, source);
   }
 
   /** A committed copy makes every still-pending copy of that producer a duplicate. */
