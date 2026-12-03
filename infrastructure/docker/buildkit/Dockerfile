@@ -1,6 +1,6 @@
 # syntax=docker.io/docker/dockerfile:1.7.1@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
-FROM docker.io/library/golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS buildkit-compile
+FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS buildkit-compile
 ARG BUILDPLATFORM
 ARG TARGETPLATFORM
 ENV GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0
