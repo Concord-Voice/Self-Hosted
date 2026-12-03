@@ -245,10 +245,10 @@ A `pid` is a process of the database server. Never stop it with `kill` from a sh
 The self-host image ships no `migrate` binary. The self-host Compose overlay removes the Postgres port that the base Compose file publishes. The control plane's `DATABASE_URL` names the host `postgres`, which resolves only on the Compose network. So there is no supported in-place down on a self-host install. To roll back past this release there, do these steps:
 
 1. On the host of this release, run `concord-selfhost stop`. Keep that host and its volumes as they are until the recovery passes its checks.
-2. Recover the prior release in a fresh database. Follow [Restoring onto a new host](#restoring-onto-a-new-host) with the matched pre-update captures from the [coordinated recovery set](#capturing-a-coordinated-recovery-set). The restore starts the stack itself.
+2. Recover the prior release in a fresh database. Follow [Restoring onto a new host](#restoring-onto-a-new-host) with the matched pre-update captures from the [coordinated recovery set](#capturing-a-coordinated-recovery-set). The restore starts the stack itself. Keep ingress closed until steps 3 and 4 pass.
 3. Confirm that `roles` has no `inactive_any_rank` column.
 4. If the latest migration of the prior release is below 000209, also confirm that `permission_override_strip_receipts` is absent. The 000209 notes ask for this check.
-5. Tell users that the instance is back only after steps 3 and 4 pass.
+5. After steps 3 and 4 pass, open ingress. Then tell users that the instance is back.
 
 This loses every change made after those captures, including every "any rank" setting. The next upgrade finds no saved flags. So it again gives "Move any rank" to every role that has Move Members. Clear it again on any role that should not have it.
 
