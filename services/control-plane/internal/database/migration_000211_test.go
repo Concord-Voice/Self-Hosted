@@ -836,22 +836,23 @@ func TestMigration000211_CutoverGateSeesMigration(t *testing.T) {
 
 	// An upgrading database records the migration before 000211. This release
 	// has no 000210, so the recovery text says force 209 (migrations.md).
+	const prevVersion = 209
 	prev, err := src.Prev(211)
 	require.NoError(t, err)
-	require.Equal(t, uint(209), prev)
+	require.Equal(t, uint(prevVersion), prev)
 
 	ctx := context.Background()
-	setRecordedVersions(t, db, recordedVersion{version: int64(prev)})
+	setRecordedVersions(t, db, recordedVersion{version: prevVersion})
 	st, err := database.MigrationStatus(ctx, db)
 	require.NoError(t, err)
 	require.True(t, st.Initialised)
 	require.Equal(t, prev, st.Version)
-	require.Equal(t, uint(latest), st.Latest)
+	require.EqualValues(t, latest, st.Latest)
 	require.False(t, st.Current())
 	require.EqualError(t, database.VerifyMigrations(ctx, db),
 		fmt.Sprintf("schema not current for this binary (verify mode): pending %d %d", prev, latest))
 	// Verify mode never applies a migration.
-	require.Equal(t, []recordedVersion{{version: int64(prev)}}, readRecordedVersions(t, db))
+	require.Equal(t, []recordedVersion{{version: prevVersion}}, readRecordedVersions(t, db))
 
 	setRecordedVersions(t, db, recordedVersion{version: latest})
 	st, err = database.MigrationStatus(ctx, db)
