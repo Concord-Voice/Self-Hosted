@@ -224,16 +224,18 @@ Operators who run `cmd/migrate` from a source tree clear the dirty version in pl
 2. In `services/control-plane` of the checkout of this release, run `go run ./cmd/server migrations status` with `DATABASE_URL` set. It must print `dirty 211`. If it prints another version, a different migration failed. Use the recovery notes of that migration.
 3. Confirm that `roles` has no `inactive_any_rank` column. This shows that nothing of 000211 committed. If the column is there, the upgrade committed: force 211 in step 5, not `<p>`.
 4. Find `<p>`, the migration just before 000211. It is the highest number below 211 among the `.up.sql` files in `services/control-plane/migrations`. With no 000210, it is 209.
-5. In `services/control-plane`, move any `.env` file aside and set the full environment. Steps 5 and 6 of the source-tree rollback below say how. Then run `go build ./cmd/migrate` and `./migrate -command=force -force-version=<p>`. If `./migrate` prints nothing and does not end, another process holds the migration lock. Stop the command. Find and stop that process as the note after this list says. Then go back to step 2.
+5. In `services/control-plane`, move any `.env` file aside and set the full environment. Steps 5 and 6 of the source-tree rollback below say how. Then run `go build ./cmd/migrate` and `./migrate -command=force -force-version=<p>`. If `./migrate` prints nothing and does not end, another session blocks it. Find that session as the note after this list says. Then stop the command and put back any `.env` file you moved. Stop the blocking session, then go back to step 2.
 6. Put the `.env` file back if you moved it. Then boot the control plane again.
 
-To find the process that holds the migration lock, run this query against the same database. It lists each process that holds an advisory lock. One of them holds the migration lock. A control plane that boots also holds it while it applies migrations.
+To find what blocks `./migrate`, leave it running. From another terminal, run this query against the same database. It lists each session that blocks another session. That can be another migration run, a control plane that boots, a backup or an open transaction.
 
 ```sql
-SELECT l.pid, a.application_name, a.client_addr
-  FROM pg_locks l JOIN pg_stat_activity a USING (pid)
- WHERE l.locktype = 'advisory' AND l.granted;
+SELECT a.pid, a.client_addr, a.client_port, a.state, a.xact_start
+  FROM pg_stat_activity a
+ WHERE a.pid IN (SELECT unnest(pg_blocking_pids(w.pid)) FROM pg_stat_activity w);
 ```
+
+A `pid` is a process of the database server. Never stop it with `kill` from a shell. Use `client_addr` and `client_port` to find the client. Let a migration run or a backup end. Stop any other client. If no client is left, run `SELECT pg_terminate_backend(<pid>);`.
 
 The self-host image ships no `migrate` binary. The self-host Compose overlay removes the Postgres port that the base Compose file publishes. The control plane's `DATABASE_URL` names the host `postgres`, which resolves only on the Compose network. So there is no supported in-place down on a self-host install. To roll back past this release there, do these steps:
 
@@ -254,11 +256,11 @@ The 000206 and 000208 downs refuse if a message exists, or if one was stored or 
 3. In the older image, run `./main migrations status` with `DATABASE_URL` set. It prints `ahead <current> <latest>`. `<latest>` is the latest migration of that image. If it prints `current <latest>`, the rollback is done: go to step 7. If it prints `dirty <v>` before a down of these steps ran, the upgrade failed at migration `<v>`. For `dirty 211`, do steps 1 to 5 of the list above that clears a dirty version. For another `<v>`, use the recovery notes of that migration. Then do this step again. If it prints `dirty <v>` after a down ran, follow the paragraph after step 8.
 4. In `services/control-plane` of the checkout of this release, look in `migrations` for the `.up.sql` numbered `<current>`. If it is missing, use a checkout of a release that holds it. Then count `k`. It is the number of `.up.sql` files in `migrations` numbered above `<latest>` and at most `<current>`. Never run step 6 with a `k` of 0: `cmd/migrate` runs one down for it.
 5. Look for a `.env` file in the same directory. If there is one, move it aside until step 7. `cmd/migrate` fills each variable that you did not set from it, `DATABASE_URL` included.
-6. In the same directory, run `go build ./cmd/migrate`. Then run `./migrate -command=down -steps=<k>`. Give it the full environment of the control plane. `cmd/migrate` loads and checks the full control-plane configuration. With `ENVIRONMENT` unset or `production`, `DATABASE_URL` alone is not enough. If `./migrate` prints nothing and does not end, another process holds the migration lock. Stop the command. Find and stop that process with the query above. Then start again at step 3.
+6. In the same directory, run `go build ./cmd/migrate`. Then run `./migrate -command=down -steps=<k>`. Give it the full environment of the control plane. `cmd/migrate` loads and checks the full control-plane configuration. With `ENVIRONMENT` unset or `production`, `DATABASE_URL` alone is not enough. If `./migrate` prints nothing and does not end, another session blocks it. Find that session with the query after the list that clears a dirty version. Then stop the command and the blocking session, and start again at step 3.
 7. In the older image, run `./main migrations status` again. It must print `current <latest>`. Put the `.env` file back if you moved it.
 8. Start the older image.
 
-If a down fails, for example on its 3 s lock timeout, check the status in the older image. If it prints `ahead`, the down did not start, or it stopped between two migrations. Fix the cause. Then start again at step 3. If it prints `dirty <v>`, `<v>` is the version below the migration whose down failed. That migration is the lowest `.up.sql` above `<v>` in `migrations`. Use the 000211 checks below only when it is 000211. Usually nothing of that down is kept, and the schema still holds that migration. Then force its own number, not `<v>`. Run `./migrate -command=force -force-version=` with the environment of step 6. If it prints nothing and does not end, handle the held lock as in step 6. For 000211, look at `roles` first:
+If a down fails, for example on its 3 s lock timeout, check the status in the older image. If it prints `ahead`, the down did not start, or it stopped between two migrations. Fix the cause. Then start again at step 3. If it prints `dirty <v>`, `<v>` is the version below the migration whose down failed. That migration is the lowest `.up.sql` above `<v>` in `migrations`. Use the 000211 checks below only when it is 000211. Usually nothing of that down is kept, and the schema still holds that migration. Then force its own number, not `<v>`. Run `./migrate -command=force -force-version=` with the environment of step 6. If it prints nothing and does not end, handle the blocking session as in step 6. For 000211, look at `roles` first:
 
 - If `roles` still has `inactive_any_rank`, force 211.
 - If the column is gone and `any_rank_rollback_state` exists, the down committed, but its version write failed. Force `<v>`.
