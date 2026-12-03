@@ -11,9 +11,11 @@ package rbac_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -129,6 +131,13 @@ func TestDelegated_GrantOrDenyBit3Or30_Refused(t *testing.T) {
 		for _, side := range []string{"allow", "deny"} {
 			// One fixture (so one actor, one rate-limit bucket) per case.
 			f := newDGFixture(t, ts, true)
+			if bit == dgBit3 {
+				// The actor holds bit 3 on this channel (not at server scope, so
+				// the delegated path still decides), so R4 passes and R2 alone
+				// refuses, as the bit-30 legs are isolated by the bit-30 allow.
+				ts.CreateChannelOverride(t, f.channelID, "role", f.ownRole, dgBit3, 0)
+				invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+			}
 			before := f.rows(t)
 			allow, deny := bit, int64(0)
 			if side == "deny" {
@@ -149,6 +158,50 @@ func TestDelegated_GrantOrDenyBit3Or30_Refused(t *testing.T) {
 			}
 		}
 	}
+}
+
+// dgAuditMetadata is the newest audit row's metadata for action on the
+// fixture's server, as text per key.
+func (f dgFixture) dgAuditMetadata(t *testing.T, action string) map[string]string {
+	t.Helper()
+	var raw []byte
+	require.NoError(t, f.ts.DB.QueryRow(`SELECT metadata FROM audit_log WHERE server_id = $1 AND action = $2
+		ORDER BY created_at DESC LIMIT 1`, f.serverID, action).Scan(&raw))
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	out := map[string]string{}
+	for k, v := range decoded {
+		out[k] = fmt.Sprint(v)
+	}
+	return out
+}
+
+// Override audit rows say which path allowed the write, and a delete records
+// the row it removed, read under lock (#477 Phase 8 row 7). Kills: the
+// authority missing or fixed at "server"; the delete row's target or bits
+// missing.
+func TestDelegated_AuditRowsNameAuthorityAndDeletedRow(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newDGFixture(t, ts, true)
+	w := f.put(t, "role", f.lowRole, dgHeld, 0)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "channel_delegate", f.dgAuditMetadata(t, "channel_override_created")["authority"])
+
+	w = f.del(t, "role", f.lowRole)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	deleted := f.dgAuditMetadata(t, "channel_override_deleted")
+	assert.Equal(t, "channel_delegate", deleted["authority"])
+	assert.Equal(t, "role", deleted["target_type"])
+	assert.Equal(t, f.lowRole, deleted["target_id"])
+	assert.Equal(t, strconv.FormatInt(dgHeld, 10), deleted["allow"])
+	assert.Equal(t, "0", deleted["deny"])
+
+	// The owner takes the server-manager path.
+	ownerW := f.ts.DoRequest(http.MethodPut, channelOverridesPath(f.channelID),
+		map[string]any{"target_type": "role", "target_id": f.lowRole, "allow": bitsJSON(dgHeld), "deny": bitsJSON(0)},
+		testhelpers.AuthHeaders(f.owner.AccessToken))
+	require.Equal(t, http.StatusOK, ownerW.Code, ownerW.Body.String())
+	assert.Equal(t, "server", f.dgAuditMetadata(t, "channel_override_created")["authority"])
 }
 
 func TestDelegated_EditRowCarryingBit3Or30_Refused(t *testing.T) {

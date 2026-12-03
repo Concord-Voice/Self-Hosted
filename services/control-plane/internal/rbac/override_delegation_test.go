@@ -2,11 +2,49 @@ package rbac
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
 	"testing"
 
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 )
+
+// A delegated read that cannot decide logs its fixed class and, for a
+// database error, the SQLSTATE, never the cause's text (#477 Phase 8 row 1).
+func TestDelegationCheckFailure_LogArgs(t *testing.T) {
+	secret := "11111111-2222-3333-4444-555555555555"
+	dbErr := fmt.Errorf("wrap: %w", &pq.Error{Code: "40001", Message: "conflict on " + secret})
+	args := delegationCheckFailure{class: "delegated_prior_row", cause: dbErr}.logArgs()
+	assert.Equal(t, []any{"failure_class", "delegated_prior_row", "sqlstate", "40001"}, args)
+	assert.NotContains(t, fmt.Sprint(args...), secret)
+
+	args = delegationCheckFailure{class: "delegated_target_id", cause: errors.New("bad id " + secret)}.logArgs()
+	assert.Equal(t, []any{"failure_class", "delegated_target_id"}, args)
+}
+
+// An EnrollmentDenial read failure on the delegated path is a
+// delegationCheckFailure, so the pool falls through like the bit-30 probe;
+// RS5 and no denial pass through unchanged (#477 Phase 8 row 10).
+func TestDelegatedRS5(t *testing.T) {
+	require.NoError(t, delegatedRS5(nil, "c"))
+
+	rs5 := stepup.EnrollmentRequired()
+	assert.Same(t, rs5, delegatedRS5(rs5, "c"))
+
+	cause := errors.New("read failed")
+	got := delegatedRS5(stepup.VerificationFailed(cause), "delegated_rs5_server_read")
+	var failure delegationCheckFailure
+	require.ErrorAs(t, got, &failure)
+	assert.Equal(t, "delegated_rs5_server_read", failure.class)
+	assert.ErrorIs(t, got, cause)
+	var stepErr *stepup.Error
+	assert.False(t, errors.As(got, &stepErr), "the pool must not write a 500 for it")
+	assert.Equal(t, http.StatusInternalServerError, stepup.VerificationFailed(cause).Status)
+}
 
 // TestDelegatedOverrideDecision_Table pins rules R1-R7 of spec §7.2 on the pure
 // decision. Every refusing row asserts the specific rule sentinel and the

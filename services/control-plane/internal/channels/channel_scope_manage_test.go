@@ -380,23 +380,56 @@ func TestDeleteChannel_ChannelBit3DeletesOnlyThatChannel(t *testing.T) {
 	assert.True(t, chanGateChannelExists(t, ts.DB, f.otherChannelID), "the other channel is untouched")
 }
 
+// scopeAuditAuthority is the authority on the newest audit row for action
+// about channelID.
+func scopeAuditAuthority(t *testing.T, ts *testhelpers.TestServer, channelID, action string) string {
+	t.Helper()
+	var authority string
+	require.NoError(t, ts.DB.QueryRow(`SELECT metadata->>'authority' FROM audit_log
+		WHERE target_id = $1 AND action = $2 ORDER BY created_at DESC LIMIT 1`, channelID, action).Scan(&authority))
+	return authority
+}
+
+// Channel PATCH and DELETE write a post-commit audit row naming the
+// authority that allowed them (#477 Phase 8 row 6): a channel-scope bit-3
+// holder is "channel", the owner "server". Kills: the audit call removed (no
+// row), or the authority fixed at one value.
+func TestChannelChange_AuditRowNamesAuthority(t *testing.T) {
+	ts := setupTS(t)
+	f := newScopeFixture(t, ts)
+
+	code, body := scopeSend(ts, http.MethodPatch, f.patchPath, scopeRename("audited-rename"), f.allowOnly)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, "channel", scopeAuditAuthority(t, ts, f.channelID, "channel_updated"))
+
+	code, body = scopeSend(ts, http.MethodDelete, f.otherPath, nil, f.owner)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, "server", scopeAuditAuthority(t, ts, f.otherChannelID, "channel_deleted"))
+}
+
 // A permission-cache entry that predates a revocation lets the pooled check
 // pass; the denial is then decided on the transaction, which reads the
 // database. These two tests plant such entries and expect the transaction's 403
-// with nothing written.
+// with nothing written. A hooked statement only the transaction issues is the
+// positive control: it proves the pool passed and the transaction refused.
 
 func TestUpdateChannel_InTransactionDenialOnStaleCache(t *testing.T) {
-	ts := setupTS(t)
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
 	f := newScopeFixture(t, ts)
 	testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.plain.ID, f.channelID, rbac.PermManageChannels)
 
+	hook.Arm([]string{"FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE"}, nil, nil)
 	code, body := scopeSend(ts, http.MethodPatch, f.patchPath, scopeRename("stale-cache-rename"), f.plain)
 	scopeAssertForbidden(t, code, body, "the cache says bit 3, the database does not")
+	seen, _ := hook.Report()
+	assert.Equal(t, 1, seen, "positive control: the transaction locked the channel, so the pool passed")
 	assert.Equal(t, "gated", scopeChannelName(t, ts, f.channelID))
 }
 
 func TestDeleteVoice_InTransactionDenialOnStaleCacheForLinkedText(t *testing.T) {
-	ts := setupTS(t)
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
 	f := newScopeFixture(t, ts)
 	voiceID := insertScopeLinkedVoice(t, ts, f.serverID, f.otherChannelID)
 	ts.CreateChannelOverride(t, voiceID, "user", f.allowOnly.ID, scopeBit3, 0)
@@ -405,8 +438,11 @@ func TestDeleteVoice_InTransactionDenialOnStaleCacheForLinkedText(t *testing.T) 
 	testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.allowOnly.ID, voiceID, rbac.PermManageChannels)
 	testhelpers.PublishPermissionCache(t, ts.Redis, f.serverID, f.allowOnly.ID, f.otherChannelID, rbac.PermManageChannels)
 
+	hook.Arm([]string{"WHERE linked_voice_channel_id = $1 ORDER BY id FOR UPDATE"}, nil, nil)
 	code, body := scopeSend(ts, http.MethodDelete, pathChannelsPrefix+voiceID, nil, f.allowOnly)
 	scopeAssertForbidden(t, code, body, "the transaction re-reads the linked text channel")
+	seen, _ := hook.Report()
+	assert.Equal(t, 1, seen, "positive control: the transaction locked the linked channels, so the pool passed")
 	assert.True(t, chanGateChannelExists(t, ts.DB, voiceID))
 	assert.True(t, chanGateChannelExists(t, ts.DB, f.otherChannelID))
 }
