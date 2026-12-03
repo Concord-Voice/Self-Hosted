@@ -942,6 +942,26 @@ var (
 	errVoiceModHierarchy      = errors.New("voice moderation hierarchy denied")
 )
 
+// voiceModReadError is a failed authority read in revalidateVoiceModAuthorityTx,
+// carrying the failure_class its 500 logs in place of the call site's class:
+// one class per read (membership, permission, hierarchy).
+type voiceModReadError struct {
+	class string
+	err   error
+}
+
+func (e voiceModReadError) Error() string { return e.err.Error() }
+func (e voiceModReadError) Unwrap() error { return e.err }
+
+// isVoiceModAuthorityError reports whether err came from
+// revalidateVoiceModAuthorityTx: a refusal, or a failed read that
+// respondVoiceModAuthorityTxError logs with its own failure_class.
+func isVoiceModAuthorityError(err error) bool {
+	var read voiceModReadError
+	return errors.Is(err, errVoiceModActorNotMember) || errors.Is(err, errVoiceModPermission) ||
+		errors.Is(err, errVoiceModHierarchy) || errors.As(err, &read)
+}
+
 // revalidateVoiceModAuthorityTx repeats the RBAC decision inside the effect
 // transaction. Credential epochs do not change for role or membership changes,
 // so the preflight check alone cannot authorize a later mutation. When the
@@ -953,7 +973,7 @@ func revalidateVoiceModAuthorityTx(
 ) error {
 	member, err := serverMemberExistsTx(ctx, tx, mod.serverID, actorID)
 	if err != nil {
-		return fmt.Errorf("revalidate voice moderation membership: %w", err)
+		return voiceModReadError{"voice_mod_membership_read", fmt.Errorf("revalidate voice moderation membership: %w", err)}
 	}
 	if !member {
 		return errVoiceModActorNotMember
@@ -964,7 +984,7 @@ func revalidateVoiceModAuthorityTx(
 			if errors.Is(err, rbac.ErrNotMember) {
 				return errVoiceModActorNotMember
 			}
-			return fmt.Errorf("revalidate voice moderation permission: %w", err)
+			return voiceModReadError{"voice_mod_permission_read", fmt.Errorf("revalidate voice moderation permission: %w", err)}
 		}
 		if !perms.Has(perm) {
 			return errVoiceModPermission
@@ -975,13 +995,13 @@ func revalidateVoiceModAuthorityTx(
 			if errors.Is(err, rbac.ErrHierarchyViolation) {
 				return errVoiceModHierarchy
 			}
-			return fmt.Errorf("revalidate voice moderation hierarchy: %w", err)
+			return voiceModReadError{"voice_mod_hierarchy_read", fmt.Errorf("revalidate voice moderation hierarchy: %w", err)}
 		}
 	}
 	return nil
 }
 
-func (h *Handler) respondVoiceModAuthorityTxError(c *gin.Context, err error, genericMsg string) {
+func (h *Handler) respondVoiceModAuthorityTxError(c *gin.Context, err error, genericMsg, failureClass string) {
 	switch {
 	case errors.Is(err, errVoiceModActorNotMember):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMember})
@@ -990,7 +1010,11 @@ func (h *Handler) respondVoiceModAuthorityTxError(c *gin.Context, err error, gen
 	case errors.Is(err, errVoiceModHierarchy):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgHierarchyViolation})
 	default:
-		h.log.Error(genericMsg, "failure_class", "voice_mod_authority_revalidate", "error", err)
+		var read voiceModReadError
+		if errors.As(err, &read) {
+			failureClass = read.class
+		}
+		h.log.Error(genericMsg, "failure_class", failureClass, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": genericMsg})
 	}
 }
@@ -1012,7 +1036,7 @@ func (h *Handler) guardVoiceModEffectTx(
 		return false
 	}
 	if err := revalidateVoiceModAuthorityTx(c.Request.Context(), tx, h.resolver, mod, actorID, perm, requireHierarchy); err != nil {
-		h.respondVoiceModAuthorityTxError(c, err, failMsg)
+		h.respondVoiceModAuthorityTxError(c, err, failMsg, "voice_mod_authority_revalidate")
 		return false
 	}
 	return true
@@ -1257,7 +1281,7 @@ func (h *Handler) userLevelAction(c *gin.Context, perm rbac.Permission, action, 
 	// actor cannot see are dropped; a visible channel without perm refuses.
 	specs, err = filterAuthorizedSessionSpecsTx(c.Request.Context(), tx, h.resolver, ctx.serverID, c.GetString("user_id"), perm, specs)
 	if err != nil {
-		h.respondVoiceModAuthorityTxError(c, err, failMsg)
+		h.respondVoiceModAuthorityTxError(c, err, failMsg, "voice_session_authority_read")
 		return
 	}
 	if len(specs) == 0 {
@@ -1460,7 +1484,7 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 	// refuses. This is the Move Members decision.
 	specs, err = filterChannelScopedSessionSpecsTx(c.Request.Context(), tx, h.resolver, ctx.serverID, c.GetString("user_id"), rbac.PermMoveMembers, specs)
 	if err != nil {
-		h.respondVoiceModAuthorityTxError(c, err, errMsgFailedDisconnectMember)
+		h.respondVoiceModAuthorityTxError(c, err, errMsgFailedDisconnectMember, "voice_disconnect_authority_read")
 		return
 	}
 	if len(specs) == 0 {
@@ -1561,8 +1585,8 @@ func (h *Handler) RevokeTempAccess(c *gin.Context) {
 			h.respondVoiceGuardTxError(c, err, errMsgFailedRevokeTempAccess)
 			return
 		}
-		if errors.Is(err, errVoiceModActorNotMember) || errors.Is(err, errVoiceModPermission) || errors.Is(err, errVoiceModHierarchy) {
-			h.respondVoiceModAuthorityTxError(c, err, errMsgFailedRevokeTempAccess)
+		if isVoiceModAuthorityError(err) {
+			h.respondVoiceModAuthorityTxError(c, err, errMsgFailedRevokeTempAccess, "voice_revoke_authority_read")
 			return
 		}
 		h.log.Error("temp-access revoke", "error", err, "channel_id", req.ChannelID, "target_id", ctx.targetID, "server_id", ctx.serverID)
@@ -1743,14 +1767,14 @@ func (h *Handler) decideServerMoveTx(
 ) (serverMoveDecision, bool) {
 	ctx := c.Request.Context()
 	if err := revalidateMoveActorTx(ctx, tx, mod.serverID, actorID); err != nil {
-		h.respondVoiceModAuthorityTxError(c, err, errMsgMovePrep)
+		h.respondVoiceModAuthorityTxError(c, err, errMsgMovePrep, "voice_move_actor_read")
 		return serverMoveDecision{}, false
 	}
 	// The destination is resolved once for the actor; the grant check below
 	// reads the same result.
 	destPerms, err := authorizeMoveDestinationTx(ctx, tx, h.resolver, mod.serverID, actorID, destID, mod.self)
 	if err != nil {
-		h.respondVoiceModAuthorityTxError(c, err, errMsgMovePrep)
+		h.respondVoiceModAuthorityTxError(c, err, errMsgMovePrep, "voice_move_destination_read")
 		return serverMoveDecision{}, false
 	}
 	sources, err := findVoiceChannelsTx(ctx, tx, mod.serverID, mod.targetID)
@@ -1763,7 +1787,7 @@ func (h *Handler) decideServerMoveTx(
 		// A source the actor cannot see is dropped, so a target only in hidden
 		// channels reads exactly like a target not in voice.
 		if sources, err = authorizeMoveSourcesTx(ctx, tx, h.resolver, mod.serverID, actorID, sources); err != nil {
-			h.respondVoiceModAuthorityTxError(c, err, errMsgMovePrep)
+			h.respondVoiceModAuthorityTxError(c, err, errMsgMovePrep, "voice_move_source_read")
 			return serverMoveDecision{}, false
 		}
 	}
@@ -1894,8 +1918,8 @@ func (h *Handler) prepareModeratedMove(c *gin.Context, serverID, actorID, target
 			c.JSON(http.StatusConflict, gin.H{"error": errMsgTargetNotInVoice})
 			return false, false
 		}
-		if errors.Is(grantErr, errVoiceModActorNotMember) || errors.Is(grantErr, errVoiceModPermission) || errors.Is(grantErr, errVoiceModHierarchy) {
-			h.respondVoiceModAuthorityTxError(c, grantErr, errMsgMovePrep)
+		if isVoiceModAuthorityError(grantErr) {
+			h.respondVoiceModAuthorityTxError(c, grantErr, errMsgMovePrep, "voice_move_grant_read")
 			return false, false
 		}
 		h.log.Error("move: temp grant", "error", grantErr, "target_id", sanitizeLogValue(targetID), "target_channel_id", sanitizeLogValue(targetChannelID))

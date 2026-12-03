@@ -188,9 +188,18 @@ func hasAllPerms(p, required rbac.Permission) bool {
 // from a channel override, not from the actor's roles, is dropped, so the pool
 // refuses what the transaction refuses (#477 Phase 8). A read error admits:
 // the pool only refuses, and the transaction stays the decision.
+//
+// The raw reads run only when perms could carry an override bit 62: perms hold
+// bit 62 (no mask applied), or perms hold every non-dangerous concrete bit,
+// which is what the MFA mask expands a raw bit 62 into on an enforcing server.
+// Any other value has no bit 62 behind it and is admitted with no read.
 func (h *Handler) poolHasVoiceModPerms(ctx context.Context, perms rbac.Permission, serverID, actorID, channelID string, required rbac.Permission) bool {
 	if !hasAllPerms(perms, required) {
 		return false
+	}
+	const maskExpanded = rbac.ConcretePermissions &^ rbac.DangerousPermissions
+	if perms&rbac.PermAdministrator == 0 && perms&maskExpanded != maskExpanded {
+		return true
 	}
 	raw, err := h.resolver.RawChannelPermissions(ctx, h.db, serverID, actorID, channelID)
 	if err != nil || raw&rbac.PermAdministrator == 0 {

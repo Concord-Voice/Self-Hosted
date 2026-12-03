@@ -1236,7 +1236,7 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	channel, err := h.executeChannelUpdate(c.Request.Context(), serverID, userID, middleware.TokenCredentialEpoch(c), channelID, req, state)
+	channel, prior, err := h.executeChannelUpdate(c.Request.Context(), serverID, userID, middleware.TokenCredentialEpoch(c), channelID, req, state)
 	if errors.Is(err, errChannelTypeChangeRefused) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Channel type cannot be changed"})
 		return
@@ -1278,47 +1278,60 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 
 	h.log.Info("Channel updated", "channel_id", channelID, "user_id", userID)
 	h.auditChannelChange(c.Request.Context(), serverID, userID, channelID, "channel_updated",
-		map[string]interface{}{"requested_fields": updateChannelRequestedFields(req)})
+		map[string]interface{}{"changed_fields": channelChangedFields(prior, channel)})
 	h.broadcastChannelUpdated(channel)
 	c.JSON(http.StatusOK, gin.H{"channel": channel})
 }
 
-// updateChannelRequestedFields names the fields an UpdateChannel request set,
-// for its audit row: name and type always, the optional ones when present.
-func updateChannelRequestedFields(req UpdateChannelRequest) []string {
-	fields := []string{"name", "type"}
-	if req.Emoji != nil {
-		fields = append(fields, "emoji")
+// channelChangedFields is the channel_updated audit's changed_fields: each
+// field whose value differs between prior, the row locked in the write
+// transaction, and channel, the row the UPDATE returned, as {"old", "new"};
+// an unset optional value is null. The type is not compared: it cannot change.
+func channelChangedFields(prior channelAuthorityState, channel models.Channel) map[string]interface{} {
+	changed := map[string]interface{}{}
+	add := func(field string, oldValue, newValue *string) {
+		if !sameOptionalString(oldValue, newValue) {
+			changed[field] = map[string]interface{}{"old": oldValue, "new": newValue}
+		}
 	}
-	if req.AudioQualityTier != nil {
-		fields = append(fields, "audio_quality_tier")
+	add("name", &prior.Name, &channel.Name)
+	add("emoji", prior.Emoji, channel.Emoji)
+	add("audio_quality_tier", prior.AudioQualityTier, channel.AudioQualityTier)
+	add("group_id", prior.GroupID, channel.GroupID)
+	return changed
+}
+
+func sameOptionalString(left, right *string) bool {
+	if left == nil || right == nil {
+		return left == right
 	}
-	if req.GroupID != nil {
-		fields = append(fields, "group_id")
-	}
-	return fields
+	return *left == *right
 }
 
 // auditChannelChange writes a channel PATCH, DELETE or expiration audit row
 // after a confirmed commit (#477), through the rbac audit writer, best-effort.
-// authority is "server" when the actor's server-scope permissions hold Manage
-// Channels or Administrator, "channel" when they do not, and "unknown" when
-// they cannot be read.
+// authority is one of the rbac audit authorities: server when the actor's
+// server-scope permissions hold Manage Channels or Administrator,
+// channel_delegate when they do not, and unknown when they cannot be read,
+// which is logged with its failure_class.
 // ponytail: authority is read after the commit, so a demotion in between can
-// label a server-authorized change "channel"; return the transaction's own
-// decision from authorizeManageChannelsTx if the audit needs to be exact.
+// label a server-authorized change channel_delegate; return the transaction's
+// own decision from authorizeManageChannelsTx if the audit needs to be exact.
 func (h *Handler) auditChannelChange(ctx context.Context, serverID, userID, channelID, action string, metadata map[string]interface{}) {
 	if h.authority == nil {
 		return
 	}
-	authority := "unknown"
-	if perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, userID, ""); err == nil {
-		authority = "channel"
-		if perms&(rbac.PermAdministrator|rbac.PermManageChannels) != 0 {
-			authority = "server"
-		}
+	perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, userID, "")
+	switch {
+	case err != nil:
+		h.log.Warn("Failed to read channel audit authority", "failure_class", "channel_audit_authority_read",
+			"action", action, "server_id", serverID, "channel_id", channelID, "error", err)
+		metadata["authority"] = rbac.AuthorityUnknown
+	case perms&(rbac.PermAdministrator|rbac.PermManageChannels) != 0:
+		metadata["authority"] = rbac.AuthorityServer
+	default:
+		metadata["authority"] = rbac.AuthorityChannelDelegate
 	}
-	metadata["authority"] = authority
 	h.authority.AuditChannelChange(ctx, serverID, userID, channelID, action, metadata)
 }
 
@@ -1452,6 +1465,11 @@ type channelAuthorityState struct {
 	GroupID         *string
 	SyncPermissions bool
 	Type            string
+	// Name, Emoji and AudioQualityTier are read only by
+	// lockChannelAuthorityStateTx, for the channel_updated audit.
+	Name             string
+	Emoji            *string
+	AudioQualityTier *string
 }
 
 // isVoice reports whether the stored channel type is voice.
@@ -1476,13 +1494,14 @@ func (h *Handler) channelAuthorityState(ctx context.Context, channelID string) (
 }
 
 // executeChannelUpdate runs the update from state, admitUpdateChannel's
-// unlocked preflight read of the channel.
-func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest, state channelAuthorityState) (models.Channel, error) {
+// unlocked preflight read of the channel. It returns the updated channel and
+// the row as the write transaction locked it, before the UPDATE.
+func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest, state channelAuthorityState) (models.Channel, channelAuthorityState, error) {
 	// Any type change is refused, text<->bulletin included. Each write
 	// transaction re-checks the type against its locked row, so a request
 	// that raced past this read still gets the refusal and writes nothing.
 	if state.Type != req.Type {
-		return models.Channel{}, errChannelTypeChangeRefused
+		return models.Channel{}, channelAuthorityState{}, errChannelTypeChangeRefused
 	}
 	if req.GroupID != nil {
 		return h.moveSyncedChannel(ctx, serverID, userID, tokenEpoch, channelID, req, state)
@@ -1490,15 +1509,16 @@ func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, to
 	return h.executeOrdinaryChannelUpdate(ctx, serverID, userID, tokenEpoch, channelID, req)
 }
 
-func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, error) {
+func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, channelAuthorityState, error) {
 	var channel models.Channel
 	channel.ID = channelID
 	channel.Name = req.Name
 	channel.Type = req.Type
+	var none channelAuthorityState
 
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
-		return channel, fmt.Errorf("begin channel update transaction: %w", err)
+		return channel, none, fmt.Errorf("begin channel update transaction: %w", err)
 	}
 	defer func() {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
@@ -1506,23 +1526,23 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 		}
 	}()
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
-		return channel, err
+		return channel, none, err
 	}
 	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
-		return channel, err
+		return channel, none, err
 	}
 	// The row is locked, with its type and group_id, before the permission
 	// check that reads them (spec §7.2). The check still precedes the type
 	// re-check here, as it did before the lock moved.
 	locked, err := lockChannelAuthorityStateTx(ctx, tx, serverID, channelID)
 	if err != nil {
-		return channel, err
+		return channel, none, err
 	}
 	if err := h.authorizeChannelUpdateTx(ctx, tx, serverID, userID, channelID, locked, req); err != nil {
-		return channel, err
+		return channel, none, err
 	}
 	if locked.Type != req.Type {
-		return channel, errChannelTypeChangeRefused
+		return channel, none, errChannelTypeChangeRefused
 	}
 
 	err = tx.QueryRowContext(ctx,
@@ -1543,12 +1563,12 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 		if err != sql.ErrNoRows {
 			h.log.Error("Failed to update channel", "error", err)
 		}
-		return channel, err
+		return channel, none, err
 	}
 	if err := tx.Commit(); err != nil {
-		return channel, fmt.Errorf("commit channel update transaction: %w", err)
+		return channel, none, fmt.Errorf("commit channel update transaction: %w", err)
 	}
-	return channel, nil
+	return channel, locked, nil
 }
 
 // moveSyncedChannel changes a materialized category authority source. A synced
@@ -1559,9 +1579,10 @@ func (h *Handler) moveSyncedChannel(
 	serverID, userID, tokenEpoch, channelID string,
 	req UpdateChannelRequest,
 	preflight channelAuthorityState,
-) (models.Channel, error) {
+) (models.Channel, channelAuthorityState, error) {
+	var none channelAuthorityState
 	if h.authority == nil {
-		return models.Channel{}, errChannelAuthorityUnavailable
+		return models.Channel{}, none, errChannelAuthorityUnavailable
 	}
 	move := syncedChannelMoveRequest{
 		serverID: serverID, userID: userID, tokenEpoch: tokenEpoch, channelID: channelID,
@@ -1569,11 +1590,11 @@ func (h *Handler) moveSyncedChannel(
 	}
 	move.target = newSyncedChannelMoveTarget(move.preflight, move.channelID, move.update)
 	for attempt := 0; attempt < 2; attempt++ {
-		channel, rotations, err := h.runSyncedChannelMoveAttempt(ctx, move)
+		out, err := h.runSyncedChannelMoveAttempt(ctx, move)
 		if errors.Is(err, errChannelAuthoritySetChanged) {
 			state, stateErr := h.channelAuthorityState(ctx, channelID)
 			if stateErr != nil {
-				return models.Channel{}, stateErr
+				return models.Channel{}, none, stateErr
 			}
 			move.preflight = state
 			move.target = newSyncedChannelMoveTarget(move.preflight, move.channelID, move.update)
@@ -1583,14 +1604,14 @@ func (h *Handler) moveSyncedChannel(
 			if rbac.IsAmbiguousAuthorityCommit(err) {
 				h.authority.FailClosedChannelAuthorityMutation(ctx, serverID, move.target.affectedIDs)
 			}
-			return models.Channel{}, err
+			return models.Channel{}, none, err
 		}
-		if _, wasDeleted := authorityRotationDeletedChannelIDs(rotations)[channelID]; wasDeleted {
-			return models.Channel{}, errChannelDeletedDuringAuthorityRotation
+		if _, wasDeleted := authorityRotationDeletedChannelIDs(out.rotations)[channelID]; wasDeleted {
+			return models.Channel{}, none, errChannelDeletedDuringAuthorityRotation
 		}
-		return channel, nil
+		return out.channel, out.prior, nil
 	}
-	return models.Channel{}, errChannelAuthoritySetChanged
+	return models.Channel{}, none, errChannelAuthoritySetChanged
 }
 
 // syncedChannelMoveTarget is derived from the authoritative preflight and is
@@ -1636,9 +1657,12 @@ type syncedChannelMoveOutput struct {
 	// confirmed commit only.
 	strips     rbac.AdministratorOverrideStrips
 	stripCause rbac.AdministratorStripCause
+	// prior is the channel row as the transaction locked it, for the
+	// channel_updated audit.
+	prior channelAuthorityState
 }
 
-func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request syncedChannelMoveRequest) (models.Channel, []keyrotation.Rotation, error) {
+func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request syncedChannelMoveRequest) (syncedChannelMoveOutput, error) {
 	out := syncedChannelMoveOutput{channel: models.Channel{ID: request.channelID, Name: request.update.Name, Type: request.update.Type}}
 	plan, err := h.authority.RunChannelAuthorityMutation(ctx, request.serverID, request.target.voiceIDs,
 		func(ctx context.Context, tx *sql.Tx) error {
@@ -1653,11 +1677,11 @@ func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request synce
 			// No audit row for an unconfirmed commit; this line is the trace.
 			h.authority.LogUnconfirmedAdministratorOverrideStrips(request.serverID, out.stripCause, out.strips)
 		}
-		return models.Channel{}, nil, err
+		return syncedChannelMoveOutput{}, err
 	}
 	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, request.serverID, request.target.affectedIDs, plan, out.rotations, out.deniedByChannel)
 	h.authority.LogAdministratorOverrideStrips(ctx, request.serverID, request.userID, out.stripCause, out.strips, out.rotations)
-	return out.channel, out.rotations, nil
+	return out, nil
 }
 
 type syncedChannelMoveState struct {
@@ -1669,6 +1693,8 @@ type syncedChannelMoveState struct {
 	// before it (Phase 4 M4).
 	deleted    rbac.AdministratorOverrideStrips
 	candidates rbac.ChannelKeyCandidates
+	// locked is the channel row as this transaction locked it.
+	locked channelAuthorityState
 }
 
 func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, out *syncedChannelMoveOutput) error {
@@ -1676,6 +1702,7 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	if err != nil {
 		return err
 	}
+	out.prior = state.locked
 	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, &out.channel); err != nil {
 		return err
 	}
@@ -1724,6 +1751,7 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 	}
 	state := syncedChannelMoveState{
 		syncMove: locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
+		locked:   locked,
 	}
 	if !state.syncMove {
 		return state, nil
@@ -1768,9 +1796,9 @@ func moveChannelGroupIDs(current, target *string) []string {
 func lockChannelAuthorityStateTx(ctx context.Context, tx *sql.Tx, serverID, channelID string) (channelAuthorityState, error) {
 	var state channelAuthorityState
 	err := tx.QueryRowContext(ctx, `
-		SELECT group_id, sync_permissions, type
+		SELECT group_id, sync_permissions, type, name, emoji, audio_quality_tier
 		FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type)
+	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type, &state.Name, &state.Emoji, &state.AudioQualityTier)
 	if err != nil {
 		return state, fmt.Errorf("lock channel authority state: %w", err)
 	}
@@ -2083,6 +2111,7 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	}
 	tokenEpoch := middleware.TokenCredentialEpoch(c)
 	var outcome mfaenforce.Outcome
+	var deleted deletedChannel
 	in := deleteChannelInput{
 		serverID: serverID, userID: userID, tokenEpoch: tokenEpoch, channelID: channelID,
 		preflightVoice: preflightVoice, confirm: confirm,
@@ -2090,7 +2119,7 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	plan, err := h.authority.RunChannelAuthorityMutation(ctx, serverID, voiceIDs,
 		func(ctx context.Context, tx *sql.Tx) error {
 			var writeErr error
-			outcome, writeErr = h.deleteChannelTx(ctx, tx, in)
+			outcome, writeErr = h.deleteChannelTx(ctx, tx, in, &deleted)
 			return writeErr
 		}, userID,
 	)
@@ -2103,7 +2132,8 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	h.authority.CompleteChannelAuthorityMutation(ctx, serverID, []string{channelID}, plan)
 
 	h.log.Info("Channel deleted", "channel_id", channelID, "user_id", userID)
-	h.auditChannelChange(ctx, serverID, userID, channelID, "channel_deleted", map[string]interface{}{})
+	h.auditChannelChange(ctx, serverID, userID, channelID, "channel_deleted",
+		map[string]interface{}{"name": deleted.name, "cascaded_channel_ids": deleted.cascadedChannelIDs})
 
 	h.broadcastChannelDeleted(serverID, channelID)
 
@@ -2157,6 +2187,14 @@ type deleteChannelInput struct {
 	confirm                                 channelGateConfirm
 }
 
+// deletedChannel is what deleteChannelTx read under lock for the
+// channel_deleted audit: the channel's name and the linked text channels its
+// DELETE cascaded to, in id order.
+type deletedChannel struct {
+	name               string
+	cascadedChannelIDs []string
+}
+
 // deleteChannelTx is DeleteChannel's write inside withAuthorityCapture, which
 // has already taken the advisory lock, the actor's users row FOR NO KEY UPDATE
 // and the servers row FOR UPDATE. The dangerous-action gate (#3454 A-7) goes
@@ -2171,7 +2209,7 @@ type deleteChannelInput struct {
 // verifying may return it. A rollback restores any factor Require spent
 // (A-1), so a client's own retry after a 409 re-verifies rather than finding
 // its code consumed.
-func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChannelInput) (mfaenforce.Outcome, error) {
+func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChannelInput, deleted *deletedChannel) (mfaenforce.Outcome, error) {
 	if err := credepoch.GuardFamilyTx(ctx, tx, in.userID, in.tokenEpoch); err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
@@ -2180,9 +2218,9 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	if err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
-	var lockedServerID string
+	var lockedServerID, lockedName string
 	var lockedVoice bool
-	if err := tx.QueryRowContext(ctx, `SELECT server_id, type = 'voice' FROM channels WHERE id = $1 FOR UPDATE`, in.channelID).Scan(&lockedServerID, &lockedVoice); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT server_id, type = 'voice', name FROM channels WHERE id = $1 FOR UPDATE`, in.channelID).Scan(&lockedServerID, &lockedVoice, &lockedName); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return mfaenforce.Unconfirmed, errChannelAuthoritySetChanged
 		}
@@ -2205,6 +2243,7 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE id = $1 AND server_id = $2`, in.channelID, in.serverID); err != nil {
 		return mfaenforce.Unconfirmed, fmt.Errorf("delete channel: %w", err)
 	}
+	*deleted = deletedChannel{name: lockedName, cascadedChannelIDs: append([]string{}, linked...)}
 	return outcome, nil
 }
 

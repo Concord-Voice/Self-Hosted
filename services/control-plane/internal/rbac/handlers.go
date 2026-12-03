@@ -533,19 +533,25 @@ func (h *Handler) AuditChannelChange(ctx context.Context, serverID, actorID, cha
 	h.logAudit(ctx, serverID, &actorID, action, "channel", &channelID, metadata)
 }
 
-// Override audit authorities: which path allowed a channel override write.
+// Audit authorities (#477): the "authority" value on channel override rows and
+// on channel_updated, channel_deleted and channel_expiration_updated rows.
+// AuthorityServer is server-scope Manage Channels (or Administrator),
+// AuthorityChannelDelegate is channel-scope authority without it, and
+// AuthorityUnknown is a channel row whose post-commit read failed.
 const (
-	overrideAuthorityServer          = "server"
-	overrideAuthorityChannelDelegate = "channel_delegate"
+	AuthorityServer          = "server"
+	AuthorityChannelDelegate = "channel_delegate"
+	AuthorityUnknown         = "unknown"
 )
 
 // logOverrideWriteFailure logs a channel override write's 500. A delegated
-// read that could not decide logs its fixed failure_class and SQLSTATE only
+// read that could not decide logs its fixed failure_class and SQLSTATE, with
+// the server and channel, and never the cause text
 // (delegationCheckFailure.logArgs); any other error keeps the route's log.
-func (h *Handler) logOverrideWriteFailure(msg string, err error) {
+func (h *Handler) logOverrideWriteFailure(msg string, err error, serverID, channelID string) {
 	var failure delegationCheckFailure
 	if errors.As(err, &failure) {
-		h.log.Error(msg, failure.logArgs()...)
+		h.log.Error(msg, append(failure.logArgs(), "server_id", serverID, "channel_id", channelID)...)
 		return
 	}
 	h.log.Error(msg, "error", err)
@@ -2762,7 +2768,7 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 			}
 			h.logUnconfirmedAdministratorStrips(serverID, StripCauseOverrideUpsert, state.administratorStrips)
 		}
-		h.logOverrideWriteFailure("Failed to upsert override", err)
+		h.logOverrideWriteFailure("Failed to upsert override", err, serverID, channelID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSaveOverride})
 	}
 }
@@ -2792,9 +2798,9 @@ func (h *Handler) auditChannelOverrideWrite(ctx context.Context, req channelOver
 	if state.isInsert {
 		action = "channel_override_created"
 	}
-	authority := overrideAuthorityServer
+	authority := AuthorityServer
 	if state.delegated {
-		authority = overrideAuthorityChannelDelegate
+		authority = AuthorityChannelDelegate
 	}
 	h.logAudit(ctx, req.serverID, &req.userID, action, "channel", &req.channelID,
 		map[string]interface{}{"target_type": req.request.TargetType, "target_id": req.request.TargetID, "allow": Permission(req.request.Allow), "deny": Permission(req.request.Deny), "authority": authority})
@@ -3238,7 +3244,7 @@ func (h *Handler) respondChannelOverrideDeleteError(
 			h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, []string{channelID})
 			h.logUnconfirmedAdministratorStrips(serverID, StripCauseOverrideDelete, administratorStrips)
 		}
-		h.logOverrideWriteFailure("Failed to delete override", err)
+		h.logOverrideWriteFailure("Failed to delete override", err, serverID, channelID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteOverride})
 	}
 }
@@ -3849,7 +3855,7 @@ func (h *Handler) deleteChannelOverrideTx(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	*deleted = deletedChannelOverride{row: row, authority: overrideAuthorityServer}
+	*deleted = deletedChannelOverride{row: row, authority: AuthorityServer}
 	var administratorStrips []administratorOverrideStrip
 	rotations, deniedByChannel, err := h.FencePostStateLossTx(ctx, tx, serverID, userID, []string{channelID}, func() error {
 		strips, err := stripChannelAdministratorBitsTx(ctx, tx, []string{channelID})
@@ -3912,7 +3918,7 @@ func (h *Handler) decideDelegatedDeleteTx(
 	if err != nil && !errors.Is(err, errTemporaryChannelOverrideManaged) {
 		return err
 	}
-	*deleted = deletedChannelOverride{row: row, authority: overrideAuthorityChannelDelegate}
+	*deleted = deletedChannelOverride{row: row, authority: AuthorityChannelDelegate}
 	if decideErr := h.decideDelegatedOverride(ctx, tx, delegatedRoleTargetQueryTx, actorMasked, delegatedOverrideWrite{
 		serverID: serverID, actorID: userID, channelID: channelID,
 		targetType: row.targetType, targetID: row.targetID, prior: row.bits,

@@ -19,7 +19,7 @@ func TestDeleteChannel_LocksBeforeAuthoritativeRereadAndDelete(t *testing.T) {
 	require.Greater(t, end, 0)
 	body = body[start : start+end]
 	guard := strings.Index(body, "credepoch.GuardFamilyTx(")
-	reread := strings.Index(body, "SELECT server_id, type = 'voice' FROM channels WHERE id = $1 FOR UPDATE")
+	reread := strings.Index(body, "SELECT server_id, type = 'voice', name FROM channels WHERE id = $1 FOR UPDATE")
 	deleteStatement := strings.Index(body, "DELETE FROM channels")
 	require.GreaterOrEqual(t, guard, 0)
 	require.Greater(t, reread, guard)
