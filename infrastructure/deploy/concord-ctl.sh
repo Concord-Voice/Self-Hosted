@@ -5526,7 +5526,12 @@ print(" ".join(sorted(set(s) - closure - excluded)))
       echo 'media-bluegreen: cannot resolve full service order; refusing' >&2
       return 1
     }
-    { IFS= read -r deps || true; IFS= read -r rest || true; } <<<"$plan"
+    deps="${plan%%$'\n'*}"
+    rest=''
+    if [[ "$plan" == *$'\n'* ]]; then
+      rest="${plan#*$'\n'}"
+      rest="${rest%%$'\n'*}"
+    fi
     read -r -a deps_arr <<<"$deps"
     read -r -a rest_arr <<<"$rest"
   fi
@@ -5583,6 +5588,13 @@ print(" ".join(sorted(set(s) - closure - excluded)))
     else
       media_bluegreen_dependencies_ready || return 1
     fi
+    # The serving slot can need another Protocol 4 health poll after control-plane replacement.
+    if (( start_cp == 1 )) && [[ "$active" != none ]]; then
+      media_bluegreen_wait_ready "$active" "$(media_bluegreen_port "$active")" false true || {
+        echo "media-bluegreen: active ${active} did not regain readiness after control-plane replacement; refusing cutover" >&2
+        return 1
+      }
+    fi
     media_bluegreen_cutover_locked || return 1
     voice_enforcement_rollout_activate || return 1
   fi
@@ -5614,6 +5626,7 @@ print(" ".join(sorted(set(s) - closure - excluded)))
 # returns 1. Only the rail calls this.
 control_plane_bluegreen_live_port() {
   local path="$CONTROL_PLANE_LIVE_VHOST" dir line port="" blocks=0 servers=0 in_block=0 bad=0
+  local server_line_pattern='^ {4}server 127\.0\.0\.1:(8080|8081);$'
   dir="${path%/*}"
   if [[ ! -e "$path" && ! -L "$path" ]]; then
     [[ -d "$dir" && -x "$dir" ]] || return 1
@@ -5627,7 +5640,7 @@ control_plane_bluegreen_live_port() {
       in_block=1
     elif (( in_block )) && [[ "$line" == '}' ]]; then
       in_block=0
-    elif (( in_block )) && [[ "$line" =~ ^\ {4}server\ 127\.0\.0\.1:(8080|8081)\;$ ]]; then
+    elif (( in_block )) && [[ "$line" =~ $server_line_pattern ]]; then
       port="${BASH_REMATCH[1]}"
       servers=$((servers + 1))
     elif (( in_block )) && [[ "$line" =~ ^[[:space:]]*server([[:space:]]|\;|$) ]]; then
@@ -6323,10 +6336,13 @@ print(" ".join(sorted(set(svcs) - closure - set(voice))))
     echo "rebuild: cannot resolve the service order from the Compose configuration." >&2
     return 1
   fi
-  # `|| true`: command substitution strips the trailing newline, so an EMPTY
-  # second line leaves `read` at EOF, which returns 1 and would abort under
-  # `set -e` — an empty remainder is a legitimate plan, not an error.
-  { IFS= read -r closure || true; IFS= read -r rest || true; } <<<"$plan"
+  # Command substitution strips a trailing empty stage.
+  closure="${plan%%$'\n'*}"
+  rest=''
+  if [[ "$plan" == *$'\n'* ]]; then
+    rest="${plan#*$'\n'}"
+    rest="${rest%%$'\n'*}"
+  fi
   read -r -a closure_arr <<<"$closure"
   read -r -a rest_arr <<<"$rest"
 
@@ -7764,6 +7780,7 @@ else:
       # control_plane_bluegreen_live_port, gets its one server line rewritten
       # to cp_port. With the rail off the port is ignored and nothing changes.
       local cp_rail=0 in_cp=0 cp_blocks=0 cp_servers=0 cp_bad=0
+      local server_line_pattern='^ {4}server 127\.0\.0\.1:(8080|8081);$'
       if [[ "${CONTROL_PLANE_BLUEGREEN:-0}" == 1 ]]; then
         cp_rail=1
         [[ "$cp_port" == 8080 || "$cp_port" == 8081 ]] || return 1
@@ -7787,7 +7804,7 @@ else:
         elif (( cp_rail && in_cp )) && [[ "$line" == '}' ]]; then
           in_cp=0
           printf '%s\n' "$line"
-        elif (( cp_rail && in_cp )) && [[ "$line" =~ ^\ {4}server\ 127\.0\.0\.1:(8080|8081)\;$ ]]; then
+        elif (( cp_rail && in_cp )) && [[ "$line" =~ $server_line_pattern ]]; then
           printf '    server 127.0.0.1:%s;\n' "$cp_port"
           cp_servers=$((cp_servers + 1))
         elif (( cp_rail && in_cp )) && [[ "$line" =~ ^[[:space:]]*server([[:space:]]|\;|$) ]]; then
