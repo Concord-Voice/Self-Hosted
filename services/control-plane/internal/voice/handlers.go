@@ -1001,7 +1001,10 @@ func revalidateVoiceModAuthorityTx(
 	return nil
 }
 
-func (h *Handler) respondVoiceModAuthorityTxError(c *gin.Context, err error, genericMsg, failureClass string) {
+// respondVoiceModAuthorityTxError answers revalidateVoiceModAuthorityTx's error: a
+// refusal's 403, or a failed read's 500 logged with its failure_class (the
+// read's own class, else failureClass) and the call site's logArgs.
+func (h *Handler) respondVoiceModAuthorityTxError(c *gin.Context, err error, genericMsg, failureClass string, logArgs ...any) {
 	switch {
 	case errors.Is(err, errVoiceModActorNotMember):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMember})
@@ -1014,7 +1017,7 @@ func (h *Handler) respondVoiceModAuthorityTxError(c *gin.Context, err error, gen
 		if errors.As(err, &read) {
 			failureClass = read.class
 		}
-		h.log.Error(genericMsg, "failure_class", failureClass, "error", err)
+		h.log.Error(genericMsg, append([]any{"failure_class", failureClass, "error", err}, logArgs...)...)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": genericMsg})
 	}
 }
@@ -1036,7 +1039,7 @@ func (h *Handler) guardVoiceModEffectTx(
 		return false
 	}
 	if err := revalidateVoiceModAuthorityTx(c.Request.Context(), tx, h.resolver, mod, actorID, perm, requireHierarchy); err != nil {
-		h.respondVoiceModAuthorityTxError(c, err, failMsg, "voice_mod_authority_revalidate")
+		h.respondVoiceModAuthorityTxError(c, err, failMsg, "")
 		return false
 	}
 	return true
@@ -1586,7 +1589,8 @@ func (h *Handler) RevokeTempAccess(c *gin.Context) {
 			return
 		}
 		if isVoiceModAuthorityError(err) {
-			h.respondVoiceModAuthorityTxError(c, err, errMsgFailedRevokeTempAccess, "voice_revoke_authority_read")
+			h.respondVoiceModAuthorityTxError(c, err, errMsgFailedRevokeTempAccess, "voice_revoke_authority_read",
+				"channel_id", req.ChannelID, "target_id", ctx.targetID, "server_id", ctx.serverID)
 			return
 		}
 		h.log.Error("temp-access revoke", "error", err, "channel_id", req.ChannelID, "target_id", ctx.targetID, "server_id", ctx.serverID)
@@ -1919,7 +1923,8 @@ func (h *Handler) prepareModeratedMove(c *gin.Context, serverID, actorID, target
 			return false, false
 		}
 		if isVoiceModAuthorityError(grantErr) {
-			h.respondVoiceModAuthorityTxError(c, grantErr, errMsgMovePrep, "voice_move_grant_read")
+			h.respondVoiceModAuthorityTxError(c, grantErr, errMsgMovePrep, "voice_move_grant_read",
+				"target_id", sanitizeLogValue(targetID), "target_channel_id", sanitizeLogValue(targetChannelID), "server_id", serverID)
 			return false, false
 		}
 		h.log.Error("move: temp grant", "error", grantErr, "target_id", sanitizeLogValue(targetID), "target_channel_id", sanitizeLogValue(targetChannelID))
