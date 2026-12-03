@@ -2645,6 +2645,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          description: The overrides or the caller's permissions could not be read, or a stored row could not be decoded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     put:
       tags:
       - ChannelGroups
@@ -2678,13 +2684,13 @@ paths:
         that carries no code on a server that does not enforce is answered exactly as before.
 
 
-        **The MFA prompt cannot fire today (#452).** None of the bits the override catalog accepts is in
-        the dangerous-grant set (Administrator, Manage Dev Resources, Manage Crypto Rotation), and a write
-        carrying one of those is refused with a 400 `invalid_override_bits` before the gate runs, with no
-        budget charged. So this route does not answer `mfa_required`, `Invalid MFA code`,
-        `mfa_enrollment_required` or the gate's 500 today. The gate and its step-up budget stay wired,
-        including the 429 and the fail-closed 503 above, and become reachable again once a later change
-        makes catalog bits dangerous grants (planned for voice bits 33-35).
+        **When the MFA prompt fires (Security#71).** The "any rank" bits 33-35 are the only dangerous
+        grants the override catalog accepts. A write carrying Administrator, Manage Dev Resources or
+        Manage Crypto Rotation is refused with a 400 `invalid_override_bits` before the gate runs, with
+        no budget charged. So the gate fires only when `allow` sets an "any rank" flag that the stored
+        row does not hold, both read as merged values (a missing row holds none). Turning a base
+        permission on or off, clearing a flag, or sending a flag the row already holds never prompts.
+        The copies that this write makes onto synced channels never prompt.
 
         **Permission catalog (#452).** Category overrides accept only bits from the channel override catalog (C = 61698211336: bits 3, 9-22, 24, 26-28 and 30, and the voice "any rank" bits 33-35). A write carrying any other bit is refused with a 400 `invalid_override_bits`. This route stays server-scoped: it needs Manage Channels at server scope, and Manage Channel Permissions (bit 30) on a channel does not open it.
       operationId: upsertCategoryOverride
@@ -2738,7 +2744,7 @@ paths:
             `mfa_enrollment_required: true` when the actor has no inline MFA factor. None of them
             carries `delete_rate_limited` or `Retry-After`, because waiting does not lift a refusal.
             Nothing was changed. Route on the body flag, never the message text. The gate's refusals
-            cannot occur today, because no bit in the override catalog is a dangerous grant (#452).
+            occur only when `allow` sets an "any rank" flag (bits 33-35) that the row does not hold.
             A change to an "any rank" flag (bits 33-35) in allow by a caller who is neither the owner
             nor an Administrator is refused with `any_rank_requires_administrator: true` (Security#71),
             after the permission and escalation checks.
@@ -3634,6 +3640,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          description: The overrides or the caller's permissions could not be read, or a stored row could not be decoded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     put:
       tags:
       - Channels
@@ -3667,13 +3679,12 @@ paths:
         that carries no code on a server that does not enforce is answered exactly as before.
 
 
-        **The MFA prompt cannot fire today (#452).** None of the bits the override catalog accepts is in
-        the dangerous-grant set (Administrator, Manage Dev Resources, Manage Crypto Rotation), and a write
-        carrying one of those is refused with a 400 `invalid_override_bits` before the gate runs, with no
-        budget charged. So this route does not answer `mfa_required`, `Invalid MFA code`,
-        `mfa_enrollment_required` or the gate's 500 today. The gate and its step-up budget stay wired,
-        including the 429 and the fail-closed 503 above, and become reachable again once a later change
-        makes catalog bits dangerous grants (planned for voice bits 33-35).
+        **When the MFA prompt fires (Security#71).** The "any rank" bits 33-35 are the only dangerous
+        grants the override catalog accepts. A write carrying Administrator, Manage Dev Resources or
+        Manage Crypto Rotation is refused with a 400 `invalid_override_bits` before the gate runs, with
+        no budget charged. So the gate fires only when `allow` sets an "any rank" flag that the stored
+        row does not hold, both read as merged values (a missing row holds none). Turning a base
+        permission on or off, clearing a flag, or sending a flag the row already holds never prompts.
 
         **Permission catalog (#452).** A channel override accepts only the bits that mean something for the channel's type: text and bulletin channels take bits 3, 10-15, 22, 24, 26, 27 and 30; voice channels take bits 3, 9, 11-22, 24, 26-28 and 30, and the "any rank" bits 33-35 (bit 10 is text-only; the union C = 61698211336). A type outside text, bulletin and voice is treated as text. A write carrying any other bit is refused with a 400 `invalid_override_bits`.
 
@@ -3743,7 +3754,7 @@ paths:
             `mfa_enrollment_required: true` when the actor has no inline MFA factor. None of them
             carries `delete_rate_limited` or `Retry-After`, because waiting does not lift a refusal.
             Nothing was changed. Route on the body flag, never the message text. The gate's refusals
-            cannot occur today, because no bit in the override catalog is a dangerous grant (#452).
+            occur only when `allow` sets an "any rank" flag (bits 33-35) that the row does not hold.
             A change to an "any rank" flag (bits 33-35) in allow by a caller who is neither the owner
             nor an Administrator, on either path, is refused with `any_rank_requires_administrator:
             true` (Security#71), after the permission and escalation checks.
