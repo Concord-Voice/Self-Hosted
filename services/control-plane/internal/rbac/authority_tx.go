@@ -573,8 +573,9 @@ var errChannelAuthorityMutationNoop = errors.New("channel authority mutation noo
 // refusal; the forced-retry test pins the single verification.
 //
 // strips, when not nil, is where write stores the bit-62 rows its role writer
-// stripped (stripRoleAdministratorOnServerTx). Each stripped channel is fenced
-// for every user, not only onlyCandidateUserID (fenceAdministratorStrips).
+// stripped (stripRoleAdministratorOnServerTx). Each stripped channel and its
+// linked chat are fenced for every user, not only onlyCandidateUserID
+// (fenceAdministratorStrips).
 func (h *Handler) withServerChannelKeyAuthorityMutation(
 	ctx context.Context,
 	serverID, actorID, tokenEpoch string,
@@ -619,7 +620,7 @@ func (h *Handler) withServerChannelKeyAuthorityMutation(
 
 // authorityCandidateScope is whose key candidates a server-wide authority
 // write captures: onlyUserID (nil means every user), widened to every user on
-// each channel in strips (fenceAdministratorStrips).
+// each channel in strips and its linked chat (fenceAdministratorStrips).
 type authorityCandidateScope struct {
 	onlyUserID *string
 	strips     *[]administratorOverrideStrip
@@ -648,18 +649,26 @@ func (h *Handler) runServerChannelKeyAuthorityWrite(
 		return result, err
 	}
 	fenceChannelIDs := locked.all
-	if err := write(ctx, tx); err != nil {
-		if !errors.Is(err, errChannelAuthorityMutationNoop) {
-			return result, err
-		}
+	writeErr := write(ctx, tx)
+	if writeErr != nil && !errors.Is(writeErr, errChannelAuthorityMutationNoop) {
+		return result, writeErr
+	}
+	// A stripped voice channel's chat loses view with it (#467), so the strip
+	// fence covers the chats too. Every channel row is already locked, so
+	// this adds no lock.
+	stripFence, err := LockLinkedChatsTx(ctx, tx, serverID, administratorStripChannelIDs(strips))
+	if err != nil {
+		return result, err
+	}
+	if writeErr != nil {
 		// The role DML changed nothing, but a strip that ran before it did:
-		// only the stripped channels are fenced.
+		// only the stripped channels and their chats are fenced.
 		result.Noop = true
-		if fenceChannelIDs = administratorStripChannelIDs(strips); len(fenceChannelIDs) == 0 {
+		if fenceChannelIDs = stripFence; len(fenceChannelIDs) == 0 {
 			return result, nil
 		}
 	}
-	if candidates, err = fenceAdministratorStrips(ctx, tx, candidates, onlyCandidateUserID, strips); err != nil {
+	if candidates, err = fenceAdministratorStrips(ctx, tx, candidates, onlyCandidateUserID, stripFence); err != nil {
 		return result, err
 	}
 	result.Rotations, result.DeniedByChannel, err = h.RevokeDeniedChannelKeyCandidatesTx(
@@ -697,14 +706,14 @@ func administratorStripChannelIDs(strips *[]administratorOverrideStrip) []string
 // pending_key_requests, and every channel row is still locked, so the capture
 // sees the rows a pre-DML capture would have seen. A full capture
 // (onlyCandidateUserID nil) already holds every user and is returned as is.
+// channelIDs is the stripped channels and their linked chats (#467).
 func fenceAdministratorStrips(
 	ctx context.Context,
 	tx *sql.Tx,
 	candidates ChannelKeyCandidates,
 	onlyCandidateUserID *string,
-	strips *[]administratorOverrideStrip,
+	channelIDs []string,
 ) (ChannelKeyCandidates, error) {
-	channelIDs := administratorStripChannelIDs(strips)
 	if onlyCandidateUserID == nil || len(channelIDs) == 0 {
 		return candidates, nil
 	}

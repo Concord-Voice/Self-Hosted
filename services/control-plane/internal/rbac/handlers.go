@@ -2024,8 +2024,8 @@ func (h *Handler) AssignRole(c *gin.Context) {
 	// nil channelIDs = server scope; the phase-2 visibility-filter input is
 	// bounded to the one affected user, because only that user's permission
 	// inputs changed. Candidate SETS are never pruned by mutation shape. A
-	// channel the bit-62 strip changes is fenced for every user, on the no-op
-	// path too (fenceAdministratorStrips).
+	// channel the bit-62 strip changes, and its linked chat, is fenced for every
+	// user, on the no-op path too (fenceAdministratorStrips).
 	var administratorStrips []administratorOverrideStrip
 	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, actorID, middleware.TokenCredentialEpoch(c), &targetUserID, &administratorStrips,
 		func(ctx context.Context, tx *sql.Tx) error {
@@ -2169,7 +2169,8 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 	// Remove role assignment
 	// nil channelIDs = server scope; the phase-2 visibility-filter input is
 	// bounded to the one affected user, except on a channel the bit-62 strip
-	// changes, which is fenced for every user (fenceAdministratorStrips).
+	// changes and its linked chat, which are fenced for every user
+	// (fenceAdministratorStrips).
 	var administratorStrips []administratorOverrideStrip
 	mutation, err := h.withServerChannelKeyAuthorityMutation(c.Request.Context(), serverID, actorID, middleware.TokenCredentialEpoch(c), &targetUserID, &administratorStrips,
 		func(ctx context.Context, tx *sql.Tx) error {
