@@ -366,6 +366,37 @@ func TestMigration000211_CheckLiteralsMatchGoConsts(t *testing.T) {
 	for _, n := range m211CatalogNames {
 		assert.Contains(t, e.constraintDef(n), want, n)
 	}
+	// The channel catalog CHECKs keep #452's bit-62 term (a legacy row survives;
+	// 000209's *_no_admin refuses a new one). The category CHECKs never admitted
+	// bit 62. All four are re-added VALID.
+	const bit62 = "4611686018427387904"
+	for _, n := range m211CatalogNames {
+		def := e.constraintDef(n)
+		if strings.HasPrefix(n, "channel_") {
+			assert.Contains(t, def, bit62, n+" admits bit 62")
+		} else {
+			assert.NotContains(t, def, bit62, n+" does not admit bit 62")
+		}
+		assert.True(t, e.validated(n), n+" is VALID")
+	}
+	// The same, by behaviour. CHECKs run in name order, so on a channel row the
+	// catalog (…_catalog) answers before …_no_admin: a refusal by _no_admin
+	// proves the catalog let bit 62 through. A category row is refused by its
+	// catalog.
+	bit62v := int64(1) << 62
+	chParent, catParent := e.parentFor("channel_permission_overrides"), e.parentFor("category_permission_overrides")
+	e.refuse("23514", "channel_permission_overrides_allow_no_admin", func() error {
+		return e.ovErr("channel_permission_overrides", chParent, bit62v, 0, 0)
+	})
+	e.refuse("23514", "channel_permission_overrides_deny_no_admin", func() error {
+		return e.ovErr("channel_permission_overrides", chParent, 0, bit62v, 0)
+	})
+	e.refuse("23514", "category_permission_overrides_allow_catalog", func() error {
+		return e.ovErr("category_permission_overrides", catParent, bit62v, 0, 0)
+	})
+	e.refuse("23514", "category_permission_overrides_deny_catalog", func() error {
+		return e.ovErr("category_permission_overrides", catParent, 0, bit62v, 0)
+	})
 	s := strconv.FormatInt(int64(rbac.AnyRankPermissions), 10)
 	assert.Equal(t, "60129542144", s)
 	assert.Equal(t, m211AnyRank, int64(rbac.AnyRankPermissions))
@@ -695,6 +726,68 @@ func TestMigration000211_ReupgradeStripsGarbageOnListedRoleSavedFlagWins(t *test
 	assert.Equal(t, [2]int64{m211MoveFull, 0}, e.roleLiveInactive(id), "garbage bit 34 stripped, the saved flag wins, no extra bit 35 from the backfill")
 }
 
+// gapX4LockArmChannelBlocked parks the up behind a ROW EXCLUSIVE lock on
+// channel_permission_overrides and samples pg_locks while it waits: roles is
+// granted AccessExclusiveLock, channel_permission_overrides is requested and
+// not granted, and category_permission_overrides has no lock row at all. The
+// up runs in its own transaction, which is rolled back once it completes.
+func gapX4LockArmChannelBlocked(t *testing.T, db *sql.DB, up string) {
+	t.Helper()
+	ctx := context.Background()
+	blocker, err := db.Begin()
+	require.NoError(t, err)
+	_, err = blocker.Exec(`LOCK TABLE channel_permission_overrides IN ROW EXCLUSIVE MODE`)
+	require.NoError(t, err)
+
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	var pid int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+	upTx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		_, upErr := upTx.ExecContext(ctx, up)
+		done <- upErr
+	}()
+	upJoined := false
+	// Teardown order: release the blocker, join the up, then roll it back.
+	defer func() {
+		_ = blocker.Rollback()
+		if !upJoined {
+			<-done // the up acquires or hits its 3 s lock_timeout once the blocker is gone
+		}
+		_ = upTx.Rollback()
+		assert.NoError(t, conn.Close())
+	}()
+
+	// granted reports (every AccessExclusiveLock row on rel is granted, a row exists).
+	granted := func(rel string) (bool, bool) {
+		var g sql.NullBool
+		qErr := db.QueryRow(`SELECT bool_and(l.granted) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+			WHERE l.pid = $1 AND c.relname = $2 AND l.mode = 'AccessExclusiveLock'`, pid, rel).Scan(&g)
+		return g.Bool, qErr == nil && g.Valid
+	}
+	require.Eventually(t, func() bool {
+		rolesOK, rolesSeen := granted("roles")
+		chOK, chSeen := granted("channel_permission_overrides")
+		return rolesSeen && rolesOK && chSeen && !chOK
+	}, 2*time.Second, 25*time.Millisecond, "the up must hold roles and wait on channel overrides")
+	var catLocks int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+		WHERE l.pid = $1 AND c.relname = 'category_permission_overrides'`, pid).Scan(&catLocks))
+	assert.Equal(t, 0, catLocks, "the up has not asked for category overrides while it waits on channel overrides")
+
+	require.NoError(t, blocker.Rollback())
+	select {
+	case upErr := <-done:
+		upJoined = true
+		require.NoError(t, upErr, "the up completes once the blocker releases")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the up did not complete after the blocker released")
+	}
+}
+
 func TestMigration000211_LockOrderAndNoChannelsLock(t *testing.T) {
 	up, down := m211Read(t, "up"), m211Read(t, "down")
 	db, _ := testhelpers.SetupTestDB(t)
@@ -709,6 +802,13 @@ func TestMigration000211_LockOrderAndNoChannelsLock(t *testing.T) {
 			require.NoError(t, restoreErr, "restore migration 000211 after test")
 		}
 	})
+
+	// Arm 0: the blocker holds channel overrides. The up's LOCK TABLE takes
+	// roles, channel overrides, category overrides in that order (000144's), so
+	// it must hold roles, wait on channel overrides, and not yet have asked for
+	// category overrides. The up runs in a transaction that is rolled back, so
+	// the schema is still down for phase 1.
+	gapX4LockArmChannelBlocked(t, db, up)
 
 	blocker, err := db.Begin()
 	require.NoError(t, err)

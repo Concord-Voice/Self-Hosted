@@ -261,3 +261,27 @@ func TestAnyRankExempt_UnsyncedMoveKeepsRowsAndSyncOff(t *testing.T) {
 	assert.Equal(t, cat, group)
 	assert.Equal(t, rowsString(arTCFlagAndBase, 0, 0), f.rows(t, ch), "the own row is kept")
 }
+
+// Exemption (D-P27): deleting a voice channel whose override rows carry S is
+// not an any-rank write. The Manage Channels holder (neither Owner nor
+// Administrator) deletes it: 200, the channel row and both S-bearing rows are
+// gone, and no any_rank_requires_administrator 403 is answered. The server
+// does not enforce MFA, so the #3454 gate asks for no code.
+func TestAnyRankExempt_ChannelDeleteWithAnyRankRows(t *testing.T) {
+	f := newARTCFixture(t, false)
+	ch := f.voice(t, "", false)
+	f.channelRow(t, ch, arTCFlagAndBase, 0, 0) // live 18|33
+	other := f.ts.CreateTestRole(t, f.serverID, "atc delete other", 4, 0)
+	_, err := f.ts.DB.Exec(`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny, inactive_any_rank)
+		VALUES (gen_random_uuid(), $1, 'role', $2, 0, 0, $3)`, ch, other, arTCFlagMute) // live 0, inactive 33
+	require.NoError(t, err)
+	require.Equal(t, rowsString(0, 0, arTCFlagMute)+","+rowsString(arTCFlagAndBase, 0, 0), f.rows(t, ch),
+		"setup: both S-bearing rows are stored")
+
+	w := f.ts.DoRequest(http.MethodDelete, pathChannelsPrefix+ch, nil, testhelpers.AuthHeaders(f.mgrToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, `{"message":"Channel deleted successfully"}`, w.Body.String())
+	assert.Zero(t, rowCount(t, f.ts, `SELECT COUNT(*) FROM channels WHERE id = $1`, ch), "the channel row is gone")
+	assert.Zero(t, rowCount(t, f.ts, `SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1`, ch),
+		"the override rows are gone with the channel")
+}
