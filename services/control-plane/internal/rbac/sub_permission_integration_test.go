@@ -1075,3 +1075,167 @@ func TestSubPermission_TextAndBulletinChannelRefuseAfterAuthorization(t *testing
 			bitsJSON(arMutePair))
 	}
 }
+
+// Security#71 G1 gaps: invalid_bits is exactly the changed flags (two at once,
+// or one changed beside an unchanged stored flag), a flag set while its base
+// permission is off is a set, and the verdict does not read which of Manage
+// Roles and Manage Channels the actor holds.
+
+// invalid_bits holds every changed flag and no unchanged one, on role writes
+// and on both override upserts, and nothing is written.
+// Kills: the verdict reporting only the lowest changed bit; reporting the whole
+// requested S instead of the changed set.
+func TestAnyRankVerdict_InvalidBitsIsTheChangedSet(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	both := arBit33 | arBit34
+	setBoth := arBit18 | arBit19 | both
+
+	w, name := f.postRole(f.mgr.AccessToken, setBoth)
+	arRequireBody(t, w, http.StatusForbidden, arAnyRankBody(both))
+	_, created := f.createdRoleID(t, name)
+	assert.False(t, created, "the refused create wrote a role")
+
+	for _, tc := range []struct {
+		name                 string
+		live, inactive, next int64
+		want                 int64
+	}{
+		{"two flags set at once", 0, 0, setBoth, both},
+		{"one cleared and one set", arMutePair, 0, arBit18 | arBit19 | arBit34, both},
+		{"one set beside an unchanged live flag", arMutePair, 0, arMutePair | arBit19 | arBit34, arBit34},
+		{"one set beside an unchanged inactive flag", 0, arBit35, arBit19 | arBit34 | arBit35, arBit34},
+		{"one inactive flag cleared and one set", 0, arBit35, arBit19 | arBit34, arBit34 | arBit35},
+	} {
+		t.Run("role/"+tc.name, func(t *testing.T) {
+			roleID := f.role(t, tc.live, tc.inactive)
+			arRequireBody(t, f.patchRole(f.mgr.AccessToken, roleID, tc.next), http.StatusForbidden, arAnyRankBody(tc.want))
+			assert.Equal(t, [2]int64{tc.live, tc.inactive}, f.roleBits(t, roleID), "the row changed")
+		})
+	}
+
+	for _, r := range f.overrideRoutes(t, true) {
+		t.Run(r.name+"/two flags set at once", func(t *testing.T) {
+			target := f.role(t, 0, 0)
+			arRequireBody(t, arPut(ts, r.path, f.mgr.AccessToken, "role", target, setBoth, 0), http.StatusForbidden, arAnyRankBody(both))
+			assert.False(t, r.row(t, target).ok, "nothing written")
+		})
+		t.Run(r.name+"/one set beside an unchanged stored flag", func(t *testing.T) {
+			target := f.role(t, 0, 0)
+			r.seed(t, target, arMutePair, 0)
+			arRequireBody(t, arPut(ts, r.path, f.mgr.AccessToken, "role", target, arMutePair|arBit19|arBit34, 0),
+				http.StatusForbidden, arAnyRankBody(arBit34))
+			assert.Equal(t, arRow{allow: arMutePair, ok: true}, r.row(t, target), "the row changed")
+		})
+	}
+}
+
+// A non-admin who sets a flag whose base permission is off (it would land only
+// in inactive_any_rank) is refused on CreateRole, UpdateRole and both override
+// upserts, and who clears an inactive flag is refused on both upserts.
+// Kills: the verdict reading the live column only (merged value not compared).
+func TestAnyRankVerdict_BaseOffSetAndInactiveClearRefused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+
+	w, name := f.postRole(f.mgr.AccessToken, arBit35)
+	arRequireBody(t, w, http.StatusForbidden, arAnyRankBody(arBit35))
+	_, created := f.createdRoleID(t, name)
+	assert.False(t, created, "the refused create wrote a role")
+
+	roleID := f.role(t, 0, 0)
+	arRequireBody(t, f.patchRole(f.mgr.AccessToken, roleID, arBit35), http.StatusForbidden, arAnyRankBody(arBit35))
+	assert.Equal(t, [2]int64{0, 0}, f.roleBits(t, roleID), "the row changed")
+
+	for _, r := range f.overrideRoutes(t, true) {
+		t.Run(r.name+"/set with the base off", func(t *testing.T) {
+			target := f.role(t, 0, 0)
+			arRequireBody(t, arPut(ts, r.path, f.mgr.AccessToken, "role", target, arBit33, 0), http.StatusForbidden, arAnyRankBody(arBit33))
+			assert.False(t, r.row(t, target).ok, "nothing written")
+		})
+		t.Run(r.name+"/clear an inactive flag", func(t *testing.T) {
+			target := f.role(t, 0, 0)
+			r.seed(t, target, 0, arBit33)
+			arRequireBody(t, arPut(ts, r.path, f.mgr.AccessToken, "role", target, arBit18, 0), http.StatusForbidden, arAnyRankBody(arBit33))
+			assert.Equal(t, arRow{inactive: arBit33, ok: true}, r.row(t, target), "the row changed")
+		})
+	}
+}
+
+// An actor with Manage Channels and no Manage Roles is refused on the override
+// upserts, the override delete and sync enable; an actor with Manage Roles and
+// no Manage Channels is refused on the role writes. Each holds the parents.
+// Kills: the verdict skipped for an actor holding only one of the two.
+func TestAnyRankVerdict_SinglePermissionActorsRefused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+
+	channelsOnly, _ := f.user(t, "arc", 10, int64(rbac.PermManageChannels)|arBit18)
+	rolesOnly, _ := f.user(t, "arr", 10, int64(rbac.PermManageRoles)|arBit20)
+
+	for _, r := range f.overrideRoutes(t, true) {
+		t.Run("channels only/"+r.name+" upsert", func(t *testing.T) {
+			target := f.role(t, 0, 0)
+			arRequireBody(t, arPut(ts, r.path, channelsOnly.AccessToken, "role", target, arMutePair, 0), http.StatusForbidden, arAnyRankBody(arBit33))
+			assert.False(t, r.row(t, target).ok, "nothing written")
+		})
+	}
+
+	t.Run("channels only/override delete", func(t *testing.T) {
+		target := f.role(t, 0, 0)
+		id := orSeed(t, ts, ogChannelParent, f.voiceID, target, arMutePair, 0, 0)
+		arRequireBody(t, orDelete(ts, channelOverridePath(f.voiceID, id), channelsOnly.AccessToken), http.StatusForbidden, arAnyRankBody(arBit33))
+		assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, f.voiceID, "role", target))
+	})
+
+	t.Run("channels only/sync enable", func(t *testing.T) {
+		categoryID := createTestCategory(t, ts, f.serverID, "ar-cat-"+arTag())
+		channelID := ts.CreateVoiceChannel(t, f.serverID, "ar-sync")
+		assignChannelToCategory(t, ts, channelID, categoryID, false)
+		target := f.role(t, 0, 0)
+		orSeed(t, ts, ogChannelParent, channelID, target, arMutePair, 0, 0)
+		arRequireBody(t, orSetSync(ts, channelID, channelsOnly.AccessToken, true), http.StatusForbidden, arAnyRankBody(arBit33))
+		assert.False(t, orSynced(t, ts, channelID))
+		assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, channelID, "role", target))
+	})
+
+	t.Run("roles only/role writes", func(t *testing.T) {
+		w, name := f.postRole(rolesOnly.AccessToken, arMovePair)
+		arRequireBody(t, w, http.StatusForbidden, arAnyRankBody(arBit35))
+		_, created := f.createdRoleID(t, name)
+		assert.False(t, created, "the refused create wrote a role")
+
+		roleID := f.role(t, arBit20, 0)
+		arRequireBody(t, f.patchRole(rolesOnly.AccessToken, roleID, arMovePair), http.StatusForbidden, arAnyRankBody(arBit35))
+		assert.Equal(t, [2]int64{arBit20, 0}, f.roleBits(t, roleID), "the row changed")
+	})
+}
+
+// An UpdateRole that SETS a flag is refused with the same body below and above
+// the capture bound, and never reports capture_channel_limit.
+// Kills: the any-rank branch dropped from preCheckRoleMutation for a set (the
+// busy server's refusal becomes PrepareCapture's 500).
+func TestAnyRankVerdict_UpdateRoleSetRefusalDoesNotDiscloseVoiceOccupancy(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	quiet := newARFixture(t, ts, false)
+	busy := newARFixture(t, ts, false)
+	(&denialFixture{ts: ts, serverID: quiet.serverID}).seedOccupiedVoiceChannels(t, 1)
+	(&denialFixture{ts: ts, serverID: busy.serverID}).seedOccupiedVoiceChannels(t, presenceCaptureFanOutBound+1)
+
+	logs := ts.CaptureLogs(t)
+	busyOwner := busy.patchRole(busy.owner.AccessToken, busy.role(t, 0, 0), arBit18)
+	require.Equal(t, http.StatusInternalServerError, busyOwner.Code,
+		"control: the busy server must cross the capture bound: %s", busyOwner.Body.String())
+	require.Contains(t, logs.String(), "capture_channel_limit", "control: the capture bound refused it")
+
+	logs = ts.CaptureLogs(t)
+	quietRole, busyRole := quiet.role(t, arBit20, 0), busy.role(t, arBit20, 0)
+	quietRec := quiet.patchRole(quiet.mgr.AccessToken, quietRole, arMovePair)
+	busyRec := busy.patchRole(busy.mgr.AccessToken, busyRole, arMovePair)
+	arRequireBody(t, quietRec, http.StatusForbidden, arAnyRankBody(arBit35))
+	arRequireBody(t, busyRec, http.StatusForbidden, arAnyRankBody(arBit35))
+	assert.Equal(t, quietRec.Body.String(), busyRec.Body.String(), "byte-identical refusals")
+	assert.Equal(t, [2]int64{arBit20, 0}, quiet.roleBits(t, quietRole), "nothing written")
+	assert.Equal(t, [2]int64{arBit20, 0}, busy.roleBits(t, busyRole), "nothing written")
+	assert.NotContains(t, logs.String(), "capture_channel_limit", "no request crossed the capture bound")
+}
