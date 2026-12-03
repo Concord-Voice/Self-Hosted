@@ -91,7 +91,7 @@ fingerprint() { openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | 
 run_copy_certs() {
   local dir="$1" hook="${COPY_CERTS_HOOK:-${SCRIPT_DIR}/copy-certs.sh}"
   local output
-  if ! output="$(RENEWED_LINEAGE="$dir" bash "$hook")"; then
+  if ! output="$(close_renewal_lock_for_child; RENEWED_LINEAGE="$dir" bash "$hook")"; then
     return 1
   fi
   case "$output" in
@@ -151,18 +151,27 @@ acquire_renewal_hook_lock() {
       trusted_generation_directory "$directory"; then
     renewal_lock="${parent%/}/.concord-renewal-hook.lock"
     # noclobber creates the shared inode once without following a symlink. The
-    # trusted parent prevents substitution before the descriptor is opened.
-    if [[ ! -e "$renewal_lock" && ! -L "$renewal_lock" ]]; then
-      (umask 077; set -o noclobber; : >"$renewal_lock") 2>/dev/null || {
-        err 'tls-provision: renewal hook transaction lock unavailable; delivery not started'
-        return 1
-      }
+    # trusted parent prevents substitution before the descriptor is opened. A
+    # concurrent writer may win the create; validation below then decides.
+    # The new file's group follows the creator's egid, so pin it to root: a
+    # root run with another egid must not leave a lock every later run refuses.
+    if [[ ! -e "$renewal_lock" && ! -L "$renewal_lock" ]] &&
+        (umask 077; set -o noclobber; : >"$renewal_lock") 2>/dev/null &&
+        ! chown 0:0 "$renewal_lock" 2>/dev/null; then
+      err 'tls-provision: renewal hook transaction lock unavailable (cannot set root ownership); delivery not started'
+      return 1
+    fi
+    if ! [[ -f "$renewal_lock" && ! -L "$renewal_lock" &&
+            "$(stat -Lc '%u:%g:%a' "$renewal_lock" 2>/dev/null)" == '0:0:600' ]]; then
+      err 'tls-provision: renewal hook transaction lock unavailable (not a root-owned 0600 regular file); delivery not started'
+      return 1
+    fi
+    if ! { exec {renewal_lock_fd}>>"$renewal_lock"; } 2>/dev/null ||
+        ! flock -xn "$renewal_lock_fd" 2>/dev/null; then
+      err 'tls-provision: renewal hook transaction lock unavailable (held by another writer); delivery not started'
+      return 1
     fi
     if [[ -f "$renewal_lock" && ! -L "$renewal_lock" &&
-          "$(stat -Lc '%u:%g:%a' "$renewal_lock" 2>/dev/null)" == '0:0:600' ]] &&
-        { exec {renewal_lock_fd}>>"$renewal_lock"; } 2>/dev/null &&
-        flock -xn "$renewal_lock_fd" 2>/dev/null &&
-        [[ -f "$renewal_lock" && ! -L "$renewal_lock" &&
           "$(stat -Lc '%u:%g:%a' "$renewal_lock" 2>/dev/null)" == '0:0:600' ]] &&
         [[ "$renewal_lock" -ef "/proc/self/fd/$renewal_lock_fd" ]]; then
       return 0
@@ -170,6 +179,13 @@ acquire_renewal_hook_lock() {
   fi
   err 'tls-provision: renewal hook transaction lock unavailable; delivery not started'
   return 1
+}
+
+# Call only inside a subshell or command substitution: it closes the renewal
+# lock descriptor there, so a long-lived child cannot keep the lock held after
+# this transaction ends. Closing it in the main shell would release the lock.
+close_renewal_lock_for_child() {
+  [[ -z "${renewal_lock_fd:-}" ]] || exec {renewal_lock_fd}>&-
 }
 
 install_required_renewal_hook() {
@@ -321,7 +337,7 @@ delivery_matches_source() {
 # performed against a running coturn, so a prepared pair is not sufficient.
 run_installed_renewal_hook() {
   local dir="$1" target="$2" output
-  if ! output="$(RENEWED_LINEAGE="$dir" bash "$target")"; then
+  if ! output="$(close_renewal_lock_for_child; RENEWED_LINEAGE="$dir" bash "$target")"; then
     return 1
   fi
   case "$output" in
@@ -664,11 +680,11 @@ mode_letsencrypt() (
   trap 'exit 143' TERM
   install_required_renewal_hook "$domain" || return 1
 
-  if certbot certonly \
+  if (close_renewal_lock_for_child; exec certbot certonly \
       --no-directory-hooks \
       --webroot -w /var/www/html \
       -d "$domain" -d "api.${domain}" -d "media.${domain}" -d "turn.${domain}" \
-      --email "$email" --agree-tos --non-interactive --reuse-key >/dev/null 2>&1; then
+      --email "$email" --agree-tos --non-interactive --reuse-key) >/dev/null 2>&1; then
     log 'TLS certificate obtained.'
   else
     err 'tls-provision: certificate issuance failed; delivery not complete'
@@ -688,7 +704,7 @@ mode_letsencrypt() (
     # Explicitly managed CF upload (SaaS SPKI-pin, #658). Preserve the managed
     # flow's non-fatal upload observability without granting public authority.
     if [[ "$managed_upload" == true && -f "${HOOK_DIR}/upload-cert-to-cloudflare.sh" ]]; then
-      if RENEWED_LINEAGE="$dir" bash "${HOOK_DIR}/upload-cert-to-cloudflare.sh"; then
+      if (close_renewal_lock_for_child; RENEWED_LINEAGE="$dir" exec bash "${HOOK_DIR}/upload-cert-to-cloudflare.sh"); then
         log "✓ CloudFlare custom cert uploaded (or managed upload skipped)"
       else
         warn "CloudFlare upload failed. After creating /etc/concord/cloudflare.env run:"
