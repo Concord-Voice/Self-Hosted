@@ -32,7 +32,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ### Security
 
-- **Host Agent:** Time out request bodies and responses after 30 seconds, and cap open connections on the agent socket at 32, so a local client that stalls or floods the socket cannot hold the agent's connections open indefinitely.
+- **Host Agent:** Time out request bodies and responses after 30 seconds, and cap open connections on the agent socket, with a separate small pool for peers other than the control plane, so a local client that stalls or floods the socket cannot hold the agent's connections open or lock the control plane out.
 - **Media Plane:** Update the mediasoup worker installer to use the patched tar 8 dependency.
 - **Images:** Upgrade busybox, ssl_client and OpenSSL in the control-plane, media-plane and Redis auth controller images to fix CVE-2026-140044, CVE-2026-107494 and CVE-2026-124709.
 

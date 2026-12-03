@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -338,14 +339,19 @@ func TestNewAgentServerSetsIOTimeouts(t *testing.T) {
 // timeouts shortened to d, and returns the address.
 func serveShortAgent(t *testing.T, h http.Handler, d time.Duration, limit int) string {
 	t.Helper()
+	return serveCappedAgent(t, h, d, func(net.Conn) bool { return true }, limit, 0)
+}
+
+func serveCappedAgent(t *testing.T, h http.Handler, d time.Duration, trusted func(net.Conn) bool, own, rest int) string {
+	t.Helper()
 	srv := newAgentServer(h)
 	srv.ReadTimeout, srv.WriteTimeout = d, d
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if limit > 0 {
-		ln = capConns(srv, ln, limit)
+	if own > 0 {
+		ln = capConns(srv, ln, trusted, own, rest)
 	}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
@@ -384,6 +390,11 @@ func TestAgentServerClosesStalledBodies(t *testing.T) {
 		t.Fatalf("complete body: %v", err)
 	}
 	_ = resp.Body.Close()
+	// Loopback TCP has no peer credentials, so this is a peer_forbidden
+	// refusal, which must not keep the connection alive.
+	if resp.StatusCode != http.StatusForbidden || !resp.Close {
+		t.Fatalf("refused peer: status %d, close %v", resp.StatusCode, resp.Close)
+	}
 }
 
 // The read deadline must not cancel a handler that outlives it, as health and
@@ -556,4 +567,29 @@ func TestStartSetupRefusesAWritableWizardDir(t *testing.T) {
 	if _, err := os.Lstat(tokenFile); !os.IsNotExist(err) {
 		t.Fatalf("token written for a refused setup: %v", err)
 	}
+}
+
+// Other socket-group peers must not use up the control plane's slots.
+func TestCapConnsKeepsOtherPeersOffTheControlPlanesSlots(t *testing.T) {
+	var accepted atomic.Int32
+	trusted := func(net.Conn) bool { return accepted.Add(1) > 2 } // the first two dials are other peers
+	addr := serveCappedAgent(t, http.NotFoundHandler(), time.Second, trusted, 1, 1)
+	other, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	excess, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !closedWithin(excess, 3*time.Second) {
+		t.Fatal("other peer past its pool was not closed")
+	}
+	_ = excess.Close()
+	resp, err := http.Get("http://" + addr + "/")
+	if err != nil {
+		t.Fatalf("control plane locked out while other peers hold their pool: %v", err)
+	}
+	_ = resp.Body.Close()
 }

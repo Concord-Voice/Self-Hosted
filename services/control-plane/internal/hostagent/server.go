@@ -255,6 +255,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := s.recordDenial(event, uid); err != nil {
 			log.Printf("concord-agent: host-agent audit write failed: reason=%s: %v", event.Reason, err)
 		}
+		// A refused peer gets no keep-alive, so it cannot hold a connection slot.
+		w.Header().Set("Connection", "close")
 		refuse(w, http.StatusForbidden, "peer_forbidden")
 		return
 	}
