@@ -551,10 +551,17 @@ const (
 func (h *Handler) logOverrideWriteFailure(msg string, err error, serverID, channelID string) {
 	var failure delegationCheckFailure
 	if errors.As(err, &failure) {
-		h.log.Error(msg, append(failure.logArgs(), "server_id", serverID, "channel_id", channelID)...)
+		h.log.Error(msg, append(failure.logArgs(), "server_id", logSafeID(serverID), "channel_id", logSafeID(channelID))...)
 		return
 	}
 	h.log.Error(msg, "error", err)
+}
+
+// logSafeID strips line breaks from a request-derived id before it reaches a
+// log sink (CWE-117). Keep the ReplaceAll form: CodeQL's go/log-injection
+// model recognises it as a sanitizer.
+func logSafeID(id string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(id, "\n", ""), "\r", "")
 }
 
 // ListRoles returns all roles for a server

@@ -1590,7 +1590,7 @@ func (h *Handler) RevokeTempAccess(c *gin.Context) {
 		}
 		if isVoiceModAuthorityError(err) {
 			h.respondVoiceModAuthorityTxError(c, err, errMsgFailedRevokeTempAccess, "voice_revoke_authority_read",
-				"channel_id", req.ChannelID, "target_id", ctx.targetID, "server_id", ctx.serverID)
+				"channel_id", sanitizeLogValue(req.ChannelID), "target_id", sanitizeLogValue(ctx.targetID), "server_id", sanitizeLogValue(ctx.serverID))
 			return
 		}
 		h.log.Error("temp-access revoke", "error", err, "channel_id", req.ChannelID, "target_id", ctx.targetID, "server_id", ctx.serverID)
@@ -1924,7 +1924,7 @@ func (h *Handler) prepareModeratedMove(c *gin.Context, serverID, actorID, target
 		}
 		if isVoiceModAuthorityError(grantErr) {
 			h.respondVoiceModAuthorityTxError(c, grantErr, errMsgMovePrep, "voice_move_grant_read",
-				"target_id", sanitizeLogValue(targetID), "target_channel_id", sanitizeLogValue(targetChannelID), "server_id", serverID)
+				"target_id", sanitizeLogValue(targetID), "target_channel_id", sanitizeLogValue(targetChannelID), "server_id", sanitizeLogValue(serverID))
 			return false, false
 		}
 		h.log.Error("move: temp grant", "error", grantErr, "target_id", sanitizeLogValue(targetID), "target_channel_id", sanitizeLogValue(targetChannelID))
