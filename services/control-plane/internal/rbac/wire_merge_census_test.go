@@ -319,6 +319,71 @@ func other() []int { return []int{1} }
 		wireMergeCensus([]wireMergeFile{{dir: "rbac", file: file}}))
 }
 
+// The census sees the other ways to build or scan a payload: new(Role), a Scan
+// into a payload's field (through a variable, a parameter or a carrier struct
+// field), and, in a package outside rbac, every one of those through the rbac
+// import, aliased or not. A bare Role in another package is that package's own
+// type, a type from another import is not rbac's, and a Scan into a non-payload
+// is not an emitter. Kills: a census that drops the new branch, the Scan branch
+// or the cross-package selector branch; one that counts a look-alike.
+func TestWireMerge_CensusSeesNewScanAndCrossPackagePayloads(t *testing.T) {
+	census := func(t *testing.T, dir, src string) []string {
+		t.Helper()
+		file, err := parser.ParseFile(token.NewFileSet(), "snippet.go", src, parser.SkipObjectResolution)
+		require.NoError(t, err)
+		return wireMergeCensus([]wireMergeFile{{dir: dir, file: file}})
+	}
+
+	t.Run("package rbac", func(t *testing.T) {
+		const src = `package rbac
+type holder struct{ role Role }
+func newRole() *Role { return new(Role) }
+func newChannel() any { return new(ChannelOverride) }
+func newCategory() any { return new((*CategoryOverride)) }
+func scanVar(row scanner) { var r Role; _ = row.Scan(&r.Permissions) }
+func scanParam(row scanner, o *ChannelOverride) { _ = row.Scan(&o.Allow) }
+func scanField(row scanner, h holder) { _ = row.Scan(&h.role.Permissions) }
+func scanOther(row scanner) { var n int; _ = row.Scan(&n) }
+func newOther() *int { return new(int) }
+func declaresOnly() { var r Role; _ = r }
+`
+		assert.Equal(t, []string{"rbac.newCategory", "rbac.newChannel", "rbac.newRole", "rbac.scanField", "rbac.scanParam", "rbac.scanVar"},
+			census(t, "rbac", src))
+	})
+
+	t.Run("another package through the rbac import", func(t *testing.T) {
+		const src = `package voice
+import "` + wireMergeRBACImport + `"
+func newRole() *rbac.Role { return new(rbac.Role) }
+func literal() any { return rbac.ChannelOverride{} }
+func scanVar(row scanner) { var o rbac.CategoryOverride; _ = row.Scan(&o.Allow) }
+func scanParam(row scanner, r *rbac.Role) { _ = row.Scan(&r.Permissions) }
+func scanOther(row scanner) { var n int; _ = row.Scan(&n) }
+func bare() any { return Role{} }
+func bareNew() *Role { return new(Role) }
+func other() any { return rbac.Handler{} }
+`
+		assert.Equal(t, []string{"voice.literal", "voice.newRole", "voice.scanParam", "voice.scanVar"}, census(t, "voice", src))
+	})
+
+	t.Run("another package through an aliased rbac import", func(t *testing.T) {
+		const src = `package voice
+import r "` + wireMergeRBACImport + `"
+func newRole() any { return new(r.Role) }
+`
+		assert.Equal(t, []string{"voice.newRole"}, census(t, "voice", src))
+	})
+
+	t.Run("another package's own Role is not a payload", func(t *testing.T) {
+		const src = `package voice
+import rbac "example.com/other/rbac"
+func newRole() any { return new(rbac.Role) }
+func literal() any { return rbac.Role{} }
+`
+		assert.Empty(t, census(t, "voice", src))
+	})
+}
+
 // The census equals the emitter list, and every subtest the list names exists
 // in the payload test. Kills: an emitter added without a payload subtest; a
 // list entry for a function that no longer emits.
