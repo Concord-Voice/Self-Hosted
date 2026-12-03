@@ -1,16 +1,20 @@
 package rbac
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
 // A delegated read that cannot decide logs its fixed class and, for a
@@ -233,4 +237,40 @@ func TestDelegatedOverrideDecision_DeleteIsZeroRow(t *testing.T) {
 	errZero := delegatedOverrideDecision(lacking, lacking, lacking, prior, zero, false, role)
 	require.ErrorIs(t, errNil, errDelegationR4ChangedBitNotHeld)
 	require.ErrorIs(t, errZero, errDelegationR4ChangedBitNotHeld)
+}
+
+// Both channel override 500 sites, the upsert's and the delete's, log a
+// delegated read failure through logOverrideWriteFailure: the class, the
+// SQLSTATE, the server and the channel, and never the cause text (#477 Phase 8
+// row 1, round 3 C3). Kills: either site reverted to "error", err (the cause
+// text appears and the class does not), or the ids dropped.
+func TestOverrideWriteFailureSites_LogClassAndSQLStateWithoutCause(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const cause = "cause-text-that-must-not-log"
+	err := fmt.Errorf("wrapped: %w", delegationCheckFailure{
+		class: "delegated_prior_row", cause: &pq.Error{Code: "57014", Message: cause},
+	})
+	sites := map[string]func(h *Handler, c *gin.Context){
+		"upsert": func(h *Handler, c *gin.Context) {
+			h.respondChannelOverrideWriteError(c, "server-1", "channel-1", channelOverrideWriteState{}, err)
+		},
+		"delete": func(h *Handler, c *gin.Context) {
+			h.respondChannelOverrideDeleteError(c, "server-1", "channel-1", nil, err)
+		},
+	}
+	for name, respond := range sites {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPut, "/", nil)
+			respond(&Handler{log: logger.NewWithWriter(&out)}, c)
+			require.Equal(t, http.StatusInternalServerError, w.Code)
+			logged := out.String()
+			for _, want := range []string{"failure_class=delegated_prior_row", "sqlstate=57014", "server_id=server-1", "channel_id=channel-1"} {
+				assert.Contains(t, logged, want)
+			}
+			assert.NotContains(t, logged, cause)
+		})
+	}
 }

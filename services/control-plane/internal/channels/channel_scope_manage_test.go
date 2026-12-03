@@ -392,7 +392,7 @@ func scopeAuditAuthority(t *testing.T, ts *testhelpers.TestServer, channelID, ac
 
 // Channel PATCH and DELETE write a post-commit audit row naming the
 // authority that allowed them (#477 Phase 8 row 6): a channel-scope bit-3
-// holder is "channel", the owner "server". Kills: the audit call removed (no
+// holder is "channel_delegate", the owner "server". Kills: the audit call removed (no
 // row), or the authority fixed at one value.
 func TestChannelChange_AuditRowNamesAuthority(t *testing.T) {
 	ts := setupTS(t)
@@ -400,7 +400,7 @@ func TestChannelChange_AuditRowNamesAuthority(t *testing.T) {
 
 	code, body := scopeSend(ts, http.MethodPatch, f.patchPath, scopeRename("audited-rename"), f.allowOnly)
 	require.Equal(t, http.StatusOK, code, body)
-	assert.Equal(t, "channel", scopeAuditAuthority(t, ts, f.channelID, "channel_updated"))
+	assert.Equal(t, "channel_delegate", scopeAuditAuthority(t, ts, f.channelID, "channel_updated"))
 
 	code, body = scopeSend(ts, http.MethodDelete, f.otherPath, nil, f.owner)
 	require.Equal(t, http.StatusOK, code, body)

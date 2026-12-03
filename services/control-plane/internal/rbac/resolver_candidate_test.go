@@ -7,8 +7,11 @@ import (
 	"database/sql"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -332,4 +335,66 @@ func maskOf(t *testing.T, f *candidateFixture, raw Permission) Permission {
 	mask, err := MaskFor(context.Background(), f.db, f.actorID, enforcing)
 	require.NoError(t, err)
 	return mask.Apply(raw)
+}
+
+// nthFaultQuerier fails the nth statement containing fragment, by running it
+// on a cancelled context, and passes every other statement to q.
+type nthFaultQuerier struct {
+	q        rowsQuerier
+	fragment string
+	n, seen  int
+}
+
+func (f *nthFaultQuerier) ctxFor(ctx context.Context, query string) context.Context {
+	if !strings.Contains(query, f.fragment) {
+		return ctx
+	}
+	f.seen++
+	if f.seen != f.n {
+		return ctx
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	return cancelled
+}
+
+func (f *nthFaultQuerier) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return f.q.QueryRowContext(f.ctxFor(ctx, query), query, args...)
+}
+
+func (f *nthFaultQuerier) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return f.q.QueryContext(f.ctxFor(ctx, query), query, args...)
+}
+
+// delegatedEntryDenial passes both of its EnrollmentDenial reads through
+// delegatedRS5 (#477 Phase 8 row 10, round 3 T3): a failed server-scope read
+// and a failed channel-scope read each become a fall-through failure with its
+// own class, never the *stepup.Error 500 that the pool would write. The actor
+// is unenrolled on an enforcing server and holds bit 30 on the channel through
+// a role override, so the server-scope check passes, the probe lifts, and the
+// channel-scope check is reached (the control's RS5 refusal proves it). The
+// enrollment read is the one statement both checks issue and the probe does
+// not. Kills: either delegatedRS5 call removed.
+func TestDelegatedEntryDenial_ReadFailureAtEitherRS5SiteIsAFallThroughClass(t *testing.T) {
+	f := newCandidateFixture(t, BasePermissions, false, true)
+	channelID := f.channels[0]
+	_, err := f.db.Exec(`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+		VALUES ($1, $2, 'role', $3, $4, 0)`, uuid.NewString(), channelID, f.heldRole, int64(PermManageChannelPermissions))
+	require.NoError(t, err)
+	h := &Handler{db: f.db, resolver: f.resolver, log: logger.New("test")}
+	ctx := context.Background()
+	const enrollmentRead = "FROM user_mfa_webauthn WHERE user_id = $1"
+
+	var stepErr *stepup.Error
+	require.ErrorAs(t, h.delegatedEntryDenial(ctx, f.db, f.serverID, channelID, f.actorID), &stepErr)
+	require.Equal(t, http.StatusForbidden, stepErr.Status, "control: the channel-scope RS5 refusal is reached")
+
+	for n, class := range map[int]string{1: "delegated_rs5_server_read", 2: "delegated_rs5_channel_read"} {
+		q := &nthFaultQuerier{q: f.db, fragment: enrollmentRead, n: n}
+		err := h.delegatedEntryDenial(ctx, q, f.serverID, channelID, f.actorID)
+		require.GreaterOrEqual(t, q.seen, n, "%s: the fault fired", class)
+		var failure delegationCheckFailure
+		require.ErrorAs(t, err, &failure, class)
+		assert.Equal(t, class, failure.class)
+	}
 }

@@ -137,6 +137,16 @@ func TestDelegated_GrantOrDenyBit3Or30_Refused(t *testing.T) {
 				// refuses, as the bit-30 legs are isolated by the bit-30 allow.
 				ts.CreateChannelOverride(t, f.channelID, "role", f.ownRole, dgBit3, 0)
 				invalidatePermCache(t, ts, f.serverID, f.actor.ID)
+				// Positive control: the seed took, so a refusal below is R2's and
+				// not R4's, and bit 3 is still absent at server scope, so the
+				// delegated path is the one deciding.
+				resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.New("test"))
+				onChannel, err := resolver.ResolveEffectivePermissionsUncached(context.Background(), f.serverID, f.actor.ID, f.channelID)
+				require.NoError(t, err)
+				require.NotZero(t, int64(onChannel)&dgBit3, "the actor holds bit 3 on the channel")
+				onServer, err := resolver.ResolveEffectivePermissionsUncached(context.Background(), f.serverID, f.actor.ID, "")
+				require.NoError(t, err)
+				require.Zero(t, int64(onServer)&dgBit3, "the actor lacks bit 3 at server scope")
 			}
 			before := f.rows(t)
 			allow, deny := bit, int64(0)
@@ -183,7 +193,10 @@ func (f dgFixture) dgAuditMetadata(t *testing.T, action string) map[string]strin
 func TestDelegated_AuditRowsNameAuthorityAndDeletedRow(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newDGFixture(t, ts, true)
-	w := f.put(t, "role", f.lowRole, dgHeld, 0)
+	// A non-zero deny distinct from the allow, so the delete row's deny is
+	// read from the row and a swapped allow and deny shows.
+	const dgHeldDeny = int64(rbac.PermSendMessages)
+	w := f.put(t, "role", f.lowRole, dgHeld, dgHeldDeny)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, "channel_delegate", f.dgAuditMetadata(t, "channel_override_created")["authority"])
 
@@ -194,7 +207,7 @@ func TestDelegated_AuditRowsNameAuthorityAndDeletedRow(t *testing.T) {
 	assert.Equal(t, "role", deleted["target_type"])
 	assert.Equal(t, f.lowRole, deleted["target_id"])
 	assert.Equal(t, strconv.FormatInt(dgHeld, 10), deleted["allow"])
-	assert.Equal(t, "0", deleted["deny"])
+	assert.Equal(t, strconv.FormatInt(dgHeldDeny, 10), deleted["deny"])
 
 	// The owner takes the server-manager path.
 	ownerW := f.ts.DoRequest(http.MethodPut, channelOverridesPath(f.channelID),
