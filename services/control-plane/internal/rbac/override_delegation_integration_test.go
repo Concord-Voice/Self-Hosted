@@ -1152,7 +1152,7 @@ func TestAnyRankVerdict_UpdateRoleRefusalDoesNotDiscloseVoiceOccupancy(t *testin
 	assert.Equal(t, quietRec.Body.String(), busyRec.Body.String(), "byte-identical refusals")
 	assert.Equal(t, [2]int64{arMovePair, 0}, quiet.roleBits(t, quietRole), "nothing written")
 	assert.Equal(t, [2]int64{arMovePair, 0}, busy.roleBits(t, busyRole), "nothing written")
-	assert.NotContains(t, logs.String(), "capture_channel_limit", "no refused request reached PrepareCapture")
+	assert.NotContains(t, logs.String(), "capture_channel_limit", "no request crossed the capture bound")
 }
 
 // dgRoleChannelAllowsFragment is in roleChannelOverrideAllowsQuery alone, the
