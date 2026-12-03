@@ -32,6 +32,10 @@ belongs in it, and write it if the section has none. Do not edit the
 
 A voice channel's chat now uses its voice channel's permissions, so a member who cannot see the voice channel can no longer read the chat or get its key. The media plane uses the patched tar 8, and the service images get patched busybox and OpenSSL.
 
+### Fixed
+
+- **Operations:** A combined control-plane and media rebuild waits for the serving media instance to regain Protocol 4 readiness before starting the cutover.
+
 ### Security
 
 - **Media Plane:** Update the mediasoup worker installer to use the patched tar 8 dependency.
