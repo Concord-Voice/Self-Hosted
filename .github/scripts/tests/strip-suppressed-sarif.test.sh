@@ -110,7 +110,8 @@ check "trusted temp removed" "$(find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 -pri
 # checkout path (`$f.tmp`) is moved or removed before a run can see it, so pin
 # the allocation itself: the step's only output path is the RUNNER_TEMP mktemp.
 check "filtered output allocated under RUNNER_TEMP" \
-  "$(grep -oE 'filtered=.*' "$TMP/step.sh")" 'filtered=$(mktemp "$RUNNER_TEMP/semgrep-sarif.XXXXXX")'
+  "$(grep -E '^[[:space:]]*filtered=' "$TMP/step.sh" | sed 's/^[[:space:]]*//')" \
+  'filtered=$(mktemp "$RUNNER_TEMP/semgrep-sarif.XXXXXX")'
 
 # --- run 2: no base to compare with -> nothing is dropped -----------------------
 mk_sarif
@@ -123,16 +124,39 @@ rm -f semgrep-custom.sarif semgrep-community.sarif
 check "missing files skipped" "$(BASELINE_COMMIT="$BASE" bash -eo pipefail "$TMP/step.sh" >/dev/null 2>&1; echo $?)" "0"
 
 # --- the output-path guard: a PR may not commit any fixed scan output name ------
-awk '/- name: Refuse PR-planted scan output paths/{f=1;next} f&&/^      - /{f=0} f&&/^          /' "$WORKFLOW" \
-  | sed 's/^          //' > "$TMP/guard.sh"
-check "guard extracted" "$(grep -c 'semgrep-canary.json' "$TMP/guard.sh")" "1"
-guard() { (cd "$1" && bash "$TMP/guard.sh" 2>&1); }
-mkdir "$TMP/g-clean" "$TMP/g-link" "$TMP/g-dangling"
+gstep=$(awk '/- name: Refuse PR-planted scan output paths/{f=1;next} f&&/^      - /{f=0} f' "$WORKFLOW")
+sed -n 's/^          //p' <<<"$gstep" > "$TMP/guard.sh"
+# An `if:`, `continue-on-error:` or `env:` on the step would disarm or alter it
+# without touching the script this test runs.
+check "guard step keys" "$(grep -oE '^        [a-z-]+:' <<<"$gstep" | tr -d ' ' | tr '\n' ' ')" "id: run: "
+line_of() { grep -nF -- "$1" "$WORKFLOW" | head -1 | cut -d: -f1; }
+gl=$(line_of 'name: Refuse PR-planted scan output paths')
+check "guard runs after checkout, before any scan" \
+  "$([ -n "$gl" ] && [ "$(line_of 'uses: actions/checkout@')" -lt "$gl" ] \
+     && [ "$gl" -lt "$(grep -nE '^[[:space:]]+semgrep scan ' "$WORKFLOW" | head -1 | cut -d: -f1)" ] && echo yes)" "yes"
+check "publish skipped when the guard refused" \
+  "$(grep -A8 'name: Publish Semgrep results to PR' "$WORKFLOW" | grep -c "steps.output-guard.outcome == 'success'")" "1"
+# Every fixed report name the job uses in the checkout (a name not under a
+# directory) must be on the guard's list, so a new output cannot skip it.
+names=$(grep -oE '(^|[^/A-Za-z0-9_.-])semgrep-[a-z0-9-]+\.(json|sarif|txt)' "$WORKFLOW" | sed -E 's/^[^s]//' | sort -u)
+check "output names found" "$(grep -c . <<<"$names")" "9"
+check "guard lists every output name" "$(grep -oE 'semgrep-[a-z0-9-]+\.(json|sarif|txt)' "$TMP/guard.sh" | sort -u)" "$names"
+guard() { (cd "$1" && bash --noprofile --norc -eo pipefail "$TMP/guard.sh" 2>&1); }
+refused() { grep -c "^::error::The checkout already contains $1;" <<<"$2"; }
+mkdir "$TMP/g-clean"
 out=$(guard "$TMP/g-clean"); check "guard passes a clean checkout" "$?:$out" "0:"
-ln -s "$TMP/launcher" "$TMP/g-link/semgrep-errors.txt"; : > "$TMP/launcher"
-out=$(guard "$TMP/g-link"); check "guard refuses a planted link" "$?" "1"
-check "guard names the planted link" "$(grep -c '^::error::The checkout already contains semgrep-errors.txt;' <<<"$out")" "1"
-ln -s "$TMP/missing" "$TMP/g-dangling/semgrep-custom.sarif"
-out=$(guard "$TMP/g-dangling"); check "guard refuses a dangling link" "$?" "1"
-check "guard names the dangling link" "$(grep -c '^::error::The checkout already contains semgrep-custom.sarif;' <<<"$out")" "1"
+: > "$TMP/launcher"
+for n in $names; do   # a dangling link per name pins the -L arm and every list entry
+  d="$TMP/g-dangling-$n"; mkdir "$d"; ln -s "$TMP/missing" "$d/$n"
+  out=$(guard "$d"); check "guard refuses a dangling $n" "$?:$(refused "$n" "$out")" "1:1"
+done
+mkdir "$TMP/g-link"; ln -s "$TMP/launcher" "$TMP/g-link/semgrep-errors.txt"
+out=$(guard "$TMP/g-link"); check "guard refuses a live link" "$?:$(refused semgrep-errors.txt "$out")" "1:1"
+mkdir "$TMP/g-file"; : > "$TMP/g-file/semgrep-community.json"   # pins the -e arm
+out=$(guard "$TMP/g-file"); check "guard refuses a regular file" "$?:$(refused semgrep-community.json "$out")" "1:1"
+mkdir -p "$TMP/g-dir/semgrep-custom.sarif"
+out=$(guard "$TMP/g-dir"); check "guard refuses a directory" "$?:$(refused semgrep-custom.sarif "$out")" "1:1"
+mkdir "$TMP/g-two"; : > "$TMP/g-two/semgrep-info.txt"; : > "$TMP/g-two/semgrep-canary.json"
+out=$(guard "$TMP/g-two"); check "guard reports every planted name" \
+  "$?:$(refused semgrep-info.txt "$out")$(refused semgrep-canary.json "$out")" "1:11"
 exit $fail

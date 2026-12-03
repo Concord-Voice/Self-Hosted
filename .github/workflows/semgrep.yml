@@ -168,6 +168,7 @@ jobs:
       # --sarif-output into the other category's report, or a report file onto
       # the semgrep launcher on PATH. Refuse such a checkout before any scan.
       - name: Refuse PR-planted scan output paths
+        id: output-guard
         run: |
           set -euo pipefail
           planted=0
@@ -739,7 +740,9 @@ jobs:
         # even when the scan step exited non-zero. Without it, a failing
         # scan would silently skip the PR-summary step and reviewers
         # would have to dig into the raw Actions log for findings.
-        if: always() && (!inputs.external-verdict || steps.revision.outcome == 'success')
+        # A refused checkout publishes nothing: its report names are PR-planted
+        # paths, and reading them would follow the planted links.
+        if: always() && steps.output-guard.outcome == 'success' && (!inputs.external-verdict || steps.revision.outcome == 'success')
         # Fork and dependency-bot tokens can be read-only. The protected verdict
         # checks scanner results and SARIF evidence; a comment permission error
         # must not turn a clean protected scan into a failed required result.
