@@ -218,6 +218,73 @@ func TestAnyRankGate_SetWhileBaseOffPrompts(t *testing.T) {
 	assert.Equal(t, arRow{inactive: arBit33, ok: true}, arChannelRow(t, ts, f.voiceID, "role", target))
 }
 
+// A create is a second way to set 35 while Move is off: a new role holding 35
+// alone asks for a factor on an enforcing server, and lands in the inactive
+// column with one.
+// Kills: the create path skipping the gate for a flag whose base is off.
+func TestAnyRankGate_CreateWithFlagWhileBaseOffPrompts(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newAGFixture(t, ts, true)
+	w, name := f.post(f.owner.AccessToken, arBit35, "")
+	require.Equal(t, rgRequired, agClassify(http.StatusCreated, w))
+	_, created := f.createdRoleID(t, name)
+	assert.False(t, created, "the refusal wrote nothing")
+	token := rgMintToken(t, ts.DB, f.owner.ID, stepup.PurposeRoleCreate)
+	w, name = f.post(f.owner.AccessToken, arBit35, token)
+	require.Equal(t, rgOK, agClassify(http.StatusCreated, w))
+	id, created := f.createdRoleID(t, name)
+	require.True(t, created)
+	assert.Equal(t, [2]int64{0, arBit35}, f.roleBits(t, id))
+}
+
+// Re-saving a role that holds 35 inactive (Move off) newly sets nothing: the
+// owner asks for no factor, with the same bits or with another bit added.
+// Kills: the prior read on the live column only (an inactive flag counted as
+// absent, so the re-save prompts).
+func TestAnyRankGate_ResaveInactiveFlagDoesNotPrompt(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newAGFixture(t, ts, true)
+	send := int64(rbac.PermSendMessages)
+	roleID := f.role(t, 0, arBit35)
+	for _, step := range []struct {
+		perms int64
+		want  [2]int64
+	}{
+		{arBit35, [2]int64{0, arBit35}},
+		{arBit35 | send, [2]int64{send, arBit35}},
+	} {
+		w := f.patch(f.owner.AccessToken, roleID, step.perms, "")
+		require.Equal(t, rgOK, agClassify(http.StatusOK, w), "PATCH %d: %s", step.perms, w.Body.String())
+		assert.Equal(t, step.want, f.roleBits(t, roleID))
+	}
+}
+
+// The delegated upsert path reads the same gate: an enrolled delegated manager
+// holding 18 turns Mute on and off over a row storing 33 on an enforcing
+// server and is never prompted.
+// Kills: decideDelegatedUpsertTx counting an inactive or live 33 as newly set.
+func TestAnyRankGate_DelegatedBaseToggleNeverPrompts(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newAGFixture(t, ts, true)
+	d := f.delegatedManager(t, arBit18)
+	rgEnrollWebAuthn(t, ts.DB, d.ID)
+	invalidatePermCache(t, ts, f.serverID, d.ID)
+	target := f.role(t, 0, 0)
+	agSeed(t, ts, ogChannelParent, f.voiceID, target, arMutePair, 0, 0)
+	path := channelOverridesPath(f.voiceID)
+	for _, step := range []struct {
+		allow int64
+		want  arRow
+	}{
+		{arBit33, arRow{inactive: arBit33, ok: true}},
+		{arMutePair, arRow{allow: arMutePair, ok: true}},
+	} {
+		w := agPut(ts, path, d.AccessToken, target, step.allow, 0, "")
+		require.Equal(t, rgOK, agClassify(http.StatusOK, w), "PUT %d: %s", step.allow, w.Body.String())
+		assert.Equal(t, step.want, arChannelRow(t, ts, f.voiceID, "role", target))
+	}
+}
+
 // LC, LD, Review Focus 1: an enrolled non-admin turns a base permission on and
 // off over a set flag with no code. An unenrolled one is refused by the
 // route's own permission (RS5) before any gate, as today (§7.1); on a server

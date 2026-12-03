@@ -763,9 +763,12 @@ func TestAnyRankAssign_CountsOverrideRowFlags(t *testing.T) {
 	t.Run("an assigner holding 35", func(t *testing.T) {
 		b, _ := f.user(t, "arh", 10, arAssign|arMovePair)
 		target, _ := f.user(t, "art", 0, 0)
-		for _, roleID := range []string{channelInactive, categoryLive, parentOnly} {
+		// All four override-row cases (channel and category, live and
+		// inactive) plus a role with no S, each stored on the member.
+		for _, roleID := range []string{channelInactive, categoryLive, parentOnly, channelLive, categoryInactive} {
 			w := f.assign(b.AccessToken, target.ID, roleID)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.True(t, f.assigned(t, target.ID, roleID), "role %s was not assigned", roleID)
 		}
 	})
 	// The role's only 35 is live on its voice channel row, or inactive on its
@@ -1045,6 +1048,91 @@ func TestSubPermissionDeny_Refused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Deny carrying an S bit beside a non-S bit still answers the 400, and
+// invalid_bits names only the S bit; nothing is written.
+// Kills: the deny check requiring the whole deny to sit inside S.
+func TestSubPermissionDeny_MixedWithNonSBitRefused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	for _, r := range f.overrideRoutes(t, false) {
+		t.Run(r.name, func(t *testing.T) {
+			target := f.role(t, 0, 0)
+			arRequireBody(t, arPut(ts, r.path, f.owner.AccessToken, "role", target, 0, arBit18|arBit33),
+				http.StatusBadRequest, arDenyBody(arBit33))
+			assert.False(t, r.row(t, target).ok, "the refused deny wrote a row")
+		})
+	}
+}
+
+// Deny-S on a text channel, a bulletin channel and a synced voice child
+// answers the sub_permission_deny 400: not #452's catalog 400 and not the
+// permissions_synced 409.
+// Kills: the deny check moved after stage B or after the sync refusal.
+func TestSubPermissionDeny_TextBulletinAndSyncedChildRefused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	target := f.role(t, 0, 0)
+	textID := ts.CreateTestChannel(t, f.serverID, "ard-text")
+	bulletinID := uuid.NewString()
+	_, err := ts.DB.Exec(`INSERT INTO channels (id, server_id, name, type) VALUES ($1, $2, 'ard-bulletin', 'bulletin')`, bulletinID, f.serverID)
+	require.NoError(t, err)
+	_, syncedChild := f.category(t, true)
+	for name, channelID := range map[string]string{"text": textID, "bulletin": bulletinID, "synced voice child": syncedChild} {
+		t.Run(name, func(t *testing.T) {
+			arRequireBody(t, arPut(ts, channelOverridesPath(channelID), f.owner.AccessToken, "role", target, 0, arBit33),
+				http.StatusBadRequest, arDenyBody(arBit33))
+			assert.False(t, arChannelRow(t, ts, channelID, "role", target).ok, "the refused deny wrote a row")
+		})
+	}
+	// A delegated manager on the synced child: the sync conflict is theirs to
+	// get (the control), and a deny carrying S still answers the 400 first.
+	t.Run("a delegated manager on a synced child", func(t *testing.T) {
+		d, roleID := f.user(t, "ardd", 10, arBit18)
+		ts.CreateChannelOverride(t, syncedChild, "role", roleID, arBit30, 0)
+		invalidatePermCache(t, ts, f.serverID, d.ID)
+		w := arPut(ts, channelOverridesPath(syncedChild), d.AccessToken, "role", target, 0, arBit18)
+		require.Equal(t, http.StatusConflict, w.Code, "CONTROL: a plain deny meets the sync conflict: %s", w.Body.String())
+		arRequireBody(t, arPut(ts, channelOverridesPath(syncedChild), d.AccessToken, "role", target, 0, arBit33),
+			http.StatusBadRequest, arDenyBody(arBit33))
+	})
+}
+
+// Stage B (the catalog 400) answers on the pool before the in-transaction
+// any-rank verdict, so an authorized non-admin manager sending 18|33 to a text
+// or bulletin channel gets the catalog 400, not the any-rank 403. A delegated
+// manager refused at R5 (no bit 18) gets the delegated 403, not the 400.
+// Kills: stage B moved after the verdict; stage B answering before the
+// delegated refusal.
+func TestSubPermission_TextBulletinCatalog400OrdersAfterAuthorization(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	textID := ts.CreateTestChannel(t, f.serverID, "arc-text")
+	bulletinID := uuid.NewString()
+	_, err := ts.DB.Exec(`INSERT INTO channels (id, server_id, name, type) VALUES ($1, $2, 'arc-bulletin', 'bulletin')`, bulletinID, f.serverID)
+	require.NoError(t, err)
+	target := f.role(t, 0, 0)
+
+	t.Run("a non-admin manager gets the catalog 400", func(t *testing.T) {
+		for _, channelID := range []string{textID, bulletinID} {
+			w := arPut(ts, channelOverridesPath(channelID), f.mgr.AccessToken, "role", target, arMutePair, 0)
+			requireCatalog400(t, w, bitsJSON(arMutePair))
+			assert.False(t, arChannelRow(t, ts, channelID, "role", target).ok)
+		}
+	})
+	t.Run("a delegated manager without 18 gets the delegated 403", func(t *testing.T) {
+		d, roleID := f.user(t, "ardt", 10, int64(rbac.PermSendMessages))
+		for _, channelID := range []string{textID, bulletinID} {
+			ts.CreateChannelOverride(t, channelID, "role", roleID, arBit30, 0)
+		}
+		invalidatePermCache(t, ts, f.serverID, d.ID)
+		for _, channelID := range []string{textID, bulletinID} {
+			w := arPut(ts, channelOverridesPath(channelID), d.AccessToken, "role", target, arMutePair, 0)
+			arRequireBody(t, w, http.StatusForbidden, arForbiddenBody)
+			assert.False(t, arChannelRow(t, ts, channelID, "role", target).ok)
+		}
+	})
 }
 
 // The deny refusal runs before any database read: a channel or category that
