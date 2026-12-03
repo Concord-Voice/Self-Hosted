@@ -29,10 +29,11 @@ import (
 //     requireRoleGate when the new allow newly confers a dangerous bit;
 //  3. after COMMIT, settleRoleGate.
 //
-// The gate fires on (new_allow &^ prior_allow) & D ≠ 0 (grantsDangerous).
-// Denies are never gated: adding or removing one confers nothing. On an
-// enforcing server the category upsert also fires when its own sync copy would
-// newly confer a D bit on a synced child, for ANY target (categoryCopyFires):
+// The gate fires on (new_allow &^ prior_allow) & D ≠ 0 (grantsDangerous), both
+// merged values (Security#71, D-P32). Denies are never gated: adding or
+// removing one confers nothing. On an enforcing server the category upsert also
+// fires when its own sync copy would newly confer a D bit other than the
+// any-rank bits on a synced child, for ANY target (categoryCopyFires):
 // the copy rewrites every child from every category row, so a request whose
 // own row confers nothing can still restore another target's dangerous allow a
 // child had diverged from. The copy that runs when a channel is created in, or
@@ -43,13 +44,18 @@ import (
 // lock strength. Under READ COMMITTED it reads the latest committed version; a
 // row that does not exist yet, or was deleted concurrently, is prior 0, which
 // can only over-gate (#3454 §4).
+//
+// It is the merged allow, inactive_any_rank included (Security#71, D-P32), as
+// the request is: setting an any-rank flag fires whether its base permission
+// is on or off in the row, and turning the base permission on or off never
+// does, because the merged flag state does not change.
 const (
 	channelOverridePriorAllowQuery = `
-		SELECT allow FROM channel_permission_overrides
+		SELECT allow | inactive_any_rank FROM channel_permission_overrides
 		WHERE channel_id = $1 AND target_type = $2 AND target_id = $3
 		FOR NO KEY UPDATE`
 	categoryOverridePriorAllowQuery = `
-		SELECT allow FROM category_permission_overrides
+		SELECT allow | inactive_any_rank FROM category_permission_overrides
 		WHERE category_id = $1 AND target_type = $2 AND target_id = $3
 		FOR NO KEY UPDATE`
 )
@@ -254,7 +260,8 @@ func (h *Handler) requireOverrideGate(
 }
 
 // overrideAllowFires is the request's own arm: grantsDangerous over the
-// target row's prior allow, a missing row being prior 0.
+// target row's merged prior allow, a missing row being prior 0. req.Allow is
+// the merged wire value.
 func overrideAllowFires(ctx context.Context, tx *sql.Tx, priorQuery, parentID string, req UpsertOverrideRequest) (bool, error) {
 	if Permission(req.Allow)&dangerousGrantPermissions == 0 {
 		return false, nil
@@ -270,12 +277,17 @@ func overrideAllowFires(ctx context.Context, tx *sql.Tx, priorQuery, parentID st
 // categoryCopyFires is the category upsert's copy arm: whether rewriting the
 // locked synced children from the post-write category rows newly confers a
 // dangerous grant on any target of any child (categoryCopyFiresQuery).
+//
+// The any-rank bits are masked out (Security#71, LF, D-P32): a copy onto
+// synced children never prompts for them, because the category's own row took
+// the request arm when it was written. With bits 62, 25 and 4 outside the
+// override catalog, the arm can no longer fire, as #452 found (D-P3).
 func categoryCopyFires(
 	ctx context.Context, tx *sql.Tx, categoryID string, req UpsertOverrideRequest, syncedChildIDs []string,
 ) (bool, error) {
 	var fires bool
 	if err := tx.QueryRowContext(ctx, categoryCopyFiresQuery, categoryID, req.TargetType, req.TargetID, req.Allow,
-		pq.Array(syncedChildIDs), int64(dangerousGrantPermissions)).Scan(&fires); err != nil {
+		pq.Array(syncedChildIDs), int64(dangerousGrantPermissions&^AnyRankPermissions)).Scan(&fires); err != nil {
 		return false, fmt.Errorf("read category copy conferral: %w", err)
 	}
 	return fires, nil

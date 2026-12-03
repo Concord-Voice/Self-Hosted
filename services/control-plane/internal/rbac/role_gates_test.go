@@ -1033,6 +1033,7 @@ type rgBusyRoute struct {
 
 func rgBusyRoutes() []rgBusyRoute {
 	roles := roleGateRoutes()
+	overrides := overrideGateRoutes()
 	role := func(i int, call func(h *rbac.Handler, c *gin.Context)) rgBusyRoute {
 		r := roles[i]
 		return rgBusyRoute{
@@ -1046,10 +1047,25 @@ func rgBusyRoutes() []rgBusyRoute {
 			},
 		}
 	}
+	// An override route sends allow 18|33 (Security#71): the any-rank bits are
+	// the dangerous-grant bits that reach the override request arm.
+	override := func(i int, parent func(f ogFixture) string, call func(h *rbac.Handler, c *gin.Context)) rgBusyRoute {
+		r := overrides[i]
+		return rgBusyRoute{
+			name: r.name, method: http.MethodPut, okStatus: http.StatusOK, call: call,
+			params: func(f ogFixture) gin.Params { return gin.Params{{Key: "id", Value: parent(f)}} },
+			body:   func(f ogFixture, code string) any { return ogBody(f.roleID, arMutePair, 0, code) },
+			applied: func(t *testing.T, ts *testhelpers.TestServer, f ogFixture) bool {
+				return r.rows(t, ts, f, arMutePair) == 1
+			},
+		}
+	}
 	return []rgBusyRoute{
 		role(0, (*rbac.Handler).CreateRole),
 		role(1, (*rbac.Handler).UpdateRole),
 		role(2, (*rbac.Handler).DeleteRole),
+		override(0, func(f ogFixture) string { return f.channelID }, (*rbac.Handler).UpsertChannelOverride),
+		override(1, func(f ogFixture) string { return f.categoryID }, (*rbac.Handler).UpsertCategoryOverride),
 	}
 }
 
@@ -1067,51 +1083,59 @@ func (r rgBusyRoute) do(t *testing.T, ts *testhelpers.TestServer, h *rbac.Handle
 	return w
 }
 
-// The override routes are not driven here: after #452 PR 1 no dangerous-grant
-// bit is in the override catalog, so the gate cannot fire through them and a
-// busy verifier is never reached. The role routes still guard bits 62|25|4.
+// The override routes are driven with allow 18|33: bits 62, 25 and 4 cannot
+// reach the gate through them (the #452 PR 1 catalog refuses those bits
+// first), but bits 33-35 are catalog bits and reach the request arm
+// (Security#71, D-P3). The fixture's channel and synced child are voice
+// channels, so that allow lands once verified. The role routes guard the
+// same set.
 //
 // A busy backup-code check judged nothing, so on every gated rbac route it is
 // a 503 with Retry-After: 1 that writes nothing and leaves the shared budget
 // where it was. Busy answers past the budget's limit never become 429; a wrong
 // code afterwards costs exactly one attempt, and the right code still lands.
-// Kills: the busy refund dropped from any of the three routes (the budget
+// Kills: the busy refund dropped from any of the five routes (the budget
 // climbs and the sixth busy request answers 429).
 func TestRoleGate_BusyVerificationRefundsTheAttempt(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
-	const accept = "246810"
 	for _, r := range rgBusyRoutes() {
-		t.Run(r.name, func(t *testing.T) {
-			f := newOGFixture(t, ts, true, true)
-			verifier := &testhelpers.FakeMFAVerifier{Err: fmt.Errorf("verify: %w", backuphash.ErrBusy)}
-			log := logger.New("test")
-			cache := rbac.NewPermissionCache(ts.Redis)
-			h := rbac.NewHandler(ts.DB, log, ts.Redis, websocket.NewHub(ts.DB, ts.Redis), rbac.NewResolver(ts.DB, cache, log), cache, nil)
-			h.SetMFAVerifier(verifier)
-
-			for i := 0; i <= stepup.BudgetLimit; i++ {
-				before := rgBudget(t, ts.Redis, f.owner.ID)
-				w := r.do(t, ts, h, f, accept)
-				require.Equal(t, http.StatusServiceUnavailable, w.Code, "busy attempt %d: %s", i+1, w.Body.String())
-				assert.True(t, rgSameJSON(w.Body.String(),
-					fmt.Sprintf(`{"error":%q,"verification_busy":true}`, stepup.ErrMsgVerificationBusy)), w.Body.String())
-				assert.Equal(t, "1", w.Header().Get("Retry-After"))
-				assert.Equal(t, before, rgBudget(t, ts.Redis, f.owner.ID), "a busy check costs no attempt")
-				assert.False(t, r.applied(t, ts, f), "a busy check writes nothing")
-			}
-			require.Equal(t, stepup.BudgetLimit+1, verifier.Calls(), "every busy request reached the verifier")
-
-			verifier.Err = nil
-			verifier.AcceptCode = accept
-			w := r.do(t, ts, h, f, rgWrongCode)
-			require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
-			assert.Equal(t, 1, rgBudget(t, ts.Redis, f.owner.ID), "a wrong code burns exactly one attempt")
-			assert.False(t, r.applied(t, ts, f))
-
-			w = r.do(t, ts, h, f, accept)
-			require.Equal(t, r.okStatus, w.Code, w.Body.String())
-			assert.True(t, r.applied(t, ts, f), "the right code lands")
-			assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "a verified commit clears the budget")
-		})
+		t.Run(r.name, func(t *testing.T) { runBusyVerificationCase(t, ts, r) })
 	}
+}
+
+// runBusyVerificationCase is TestRoleGate_BusyVerificationRefundsTheAttempt's
+// case for one route, on a fresh enforcing fixture with an enrolled owner.
+func runBusyVerificationCase(t *testing.T, ts *testhelpers.TestServer, r rgBusyRoute) {
+	t.Helper()
+	const accept = "246810"
+	f := newOGVoiceFixture(t, ts, true, true)
+	verifier := &testhelpers.FakeMFAVerifier{Err: fmt.Errorf("verify: %w", backuphash.ErrBusy)}
+	log := logger.New("test")
+	cache := rbac.NewPermissionCache(ts.Redis)
+	h := rbac.NewHandler(ts.DB, log, ts.Redis, websocket.NewHub(ts.DB, ts.Redis), rbac.NewResolver(ts.DB, cache, log), cache, nil)
+	h.SetMFAVerifier(verifier)
+
+	for i := 0; i <= stepup.BudgetLimit; i++ {
+		before := rgBudget(t, ts.Redis, f.owner.ID)
+		w := r.do(t, ts, h, f, accept)
+		require.Equal(t, http.StatusServiceUnavailable, w.Code, "busy attempt %d: %s", i+1, w.Body.String())
+		assert.True(t, rgSameJSON(w.Body.String(),
+			fmt.Sprintf(`{"error":%q,"verification_busy":true}`, stepup.ErrMsgVerificationBusy)), w.Body.String())
+		assert.Equal(t, "1", w.Header().Get("Retry-After"))
+		assert.Equal(t, before, rgBudget(t, ts.Redis, f.owner.ID), "a busy check costs no attempt")
+		assert.False(t, r.applied(t, ts, f), "a busy check writes nothing")
+	}
+	require.Equal(t, stepup.BudgetLimit+1, verifier.Calls(), "every busy request reached the verifier")
+
+	verifier.Err = nil
+	verifier.AcceptCode = accept
+	w := r.do(t, ts, h, f, rgWrongCode)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.Equal(t, 1, rgBudget(t, ts.Redis, f.owner.ID), "a wrong code burns exactly one attempt")
+	assert.False(t, r.applied(t, ts, f))
+
+	w = r.do(t, ts, h, f, accept)
+	require.Equal(t, r.okStatus, w.Code, w.Body.String())
+	assert.True(t, r.applied(t, ts, f), "the right code lands")
+	assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "a verified commit clears the budget")
 }

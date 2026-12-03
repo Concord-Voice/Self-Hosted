@@ -6,6 +6,7 @@ package rbac
 
 import (
 	"math/rand/v2"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -75,6 +76,60 @@ func TestAnyRankChangeVerdict_Matrix(t *testing.T) {
 func TestAnyRankChanged_MergedValues(t *testing.T) {
 	assert.Zero(t, anyRankChanged(1<<20|1<<35, 1<<35), "turning the base permission on keeps the flag")
 	assert.Equal(t, Permission(1<<35), anyRankChanged(1<<20, 1<<20|1<<35), "clearing the flag")
+}
+
+// Security#71 Task 1.3 (D-P32, LD): the gate compares merged values, so it
+// fires when a flag is set, whatever its base state, and never when a base
+// permission is turned on or off or a flag is cleared.
+func TestGrantsDangerous_MergedAnyRank(t *testing.T) {
+	assert.True(t, grantsDangerous(0, 1<<35), "setting 35 with Move off")
+	assert.True(t, grantsDangerous(1<<20, 1<<20|1<<35), "setting 35 with Move on")
+	assert.False(t, grantsDangerous(mergeAnyRank(0, 1<<35), 1<<20|1<<35), "turning Move on")
+	assert.False(t, grantsDangerous(1<<20|1<<35, 1<<35), "turning Move off")
+	assert.False(t, grantsDangerous(1<<20|1<<35, 1<<20), "clearing 35")
+	assert.False(t, grantsDangerous(mergeAnyRank(0, 1<<33), 1<<33), "re-sending a flag whose base is off")
+}
+
+// The override gate's prior reads are the merged allow, under the lock the
+// upsert takes anyway; the copy arm reads no inactive column (LF, D-P32).
+// Kills: a prior read on the live column only; the lock dropped.
+func TestOverrideGateQueries_MergedPriorUnderLock(t *testing.T) {
+	for name, q := range map[string]string{
+		"channel":  channelOverridePriorAllowQuery,
+		"category": categoryOverridePriorAllowQuery,
+	} {
+		assert.Contains(t, q, "SELECT allow | inactive_any_rank FROM", name)
+		assert.True(t, strings.HasSuffix(strings.TrimSpace(q), "FOR NO KEY UPDATE"), name)
+	}
+	assert.NotContains(t, categoryCopyFiresQuery, "inactive_any_rank")
+}
+
+// #452 R4's final bits and R5's gain leave S out (D-P28). R4 masks S after
+// the supersession OR (review findings F4, B2), so a supersession carrying S
+// leaves S to the verdict while every other bit stays in R4.
+// Kills: the mask on R1's changed only; R5 counting S.
+func TestDelegatedOverrideDecision_R4AndR5ExcludeAnyRank(t *testing.T) {
+	user := overrideTarget{targetType: "user", actorOutranks: true}
+	held := Permission(459264) // tempGrantAllow | 1<<18
+	grant := overrideBits{allow: 197120}
+	carrying := overrideBits{allow: 197120 | 1<<18 | 1<<33}
+	assert.NoError(t, delegatedOverrideDecision(held, 0, 0, grant, &carrying, true, user),
+		"a supersession carrying S leaves S to the verdict")
+	unheld := overrideBits{allow: 197120 | 1<<18 | 1<<19}
+	assert.ErrorIs(t, delegatedOverrideDecision(held, 0, 0, grant, &unheld, true, user), errDelegationR4ChangedBitNotHeld,
+		"a bit outside S stays in R4 after the supersession OR")
+	flagOnly := overrideBits{allow: 1 << 33}
+	assert.NoError(t, delegatedOverrideDecision(0, 0, 0, overrideBits{}, &flagOnly, false, user), "a change of S alone")
+
+	everyone := overrideTarget{targetType: "role", isDefault: true}
+	before := Permission(1<<18 | 1<<30)
+	inactive := overrideBits{allow: 1 << 33}
+	on := overrideBits{allow: 1<<18 | 1<<33}
+	assert.NoError(t, delegatedOverrideDecision(before, before, before|1<<33, inactive, &on, false, everyone),
+		"the set flag taking effect for the actor is no gain")
+	gain := overrideBits{allow: 1<<19 | 1<<33}
+	assert.ErrorIs(t, delegatedOverrideDecision(before|1<<19, before, before|1<<19|1<<33, inactive, &gain, false, everyone),
+		errDelegationR5SelfGain, "gaining a base permission")
 }
 
 func TestSubPermissionsInDeny_Matrix(t *testing.T) {

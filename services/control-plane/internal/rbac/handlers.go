@@ -1302,8 +1302,11 @@ func (h *Handler) updateRoleTx(
 // this transaction holds it and servers FOR UPDATE: no second holder can be
 // waiting to make the same upgrade.
 //
-// It returns the stored row's merged bitfield, mergeAnyRank(permissions,
-// inactive_any_rank), for the audit (Security#71).
+// The gate compares merged values (Security#71, D-P32): the stored row's
+// mergeAnyRank(permissions, inactive_any_rank) against the merged request, so
+// setting an any-rank flag fires whether its base permission is on or off, and
+// turning the base permission on or off never does. It returns that merged
+// prior for the audit.
 func (h *Handler) requireRoleUpdateGate(
 	ctx context.Context, tx *sql.Tx, g mfaenforce.Gate, req roleUpdateTxRequest,
 ) (mfaenforce.Outcome, int64, error) {
@@ -1314,8 +1317,9 @@ func (h *Handler) requireRoleUpdateGate(
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return mfaenforce.Unconfirmed, 0, fmt.Errorf("update role: read prior permissions: %w", err)
 	}
-	outcome, err := h.requireRoleGate(ctx, tx, g, req.userID, req.confirm, grantsDangerous(prior, req.guardRequested))
-	return outcome, mergeAnyRank(prior, priorInactive), err
+	priorMerged := mergeAnyRank(prior, priorInactive)
+	outcome, err := h.requireRoleGate(ctx, tx, g, req.userID, req.confirm, grantsDangerous(priorMerged, req.guardRequested))
+	return outcome, priorMerged, err
 }
 
 // validateRoleModifiable checks that the role exists, belongs to the server, and is not managed.
