@@ -1,0 +1,182 @@
+package rbac
+
+// The voice any-rank sub-permissions (Security#71, bits 33-35, S =
+// AnyRankPermissions). Each sub-bit has a base permission in the same row
+// (anyRankParent). A flag stays set; it takes effect only while its base
+// permission is on in the same row.
+//
+// Storage (D-P4, D-P25): a row keeps a sub-bit whose base permission is on in
+// its live column (roles.permissions, an override's allow), and one whose base
+// permission is off in inactive_any_rank. No permission computation reads
+// inactive_any_rank. Every write splits the request (splitAnyRank); every
+// response merges the two columns (mergeAnyRank), and the merged value is the
+// flag state.
+//
+// The verdict (D-P26): only the server owner or an actor whose MFA-masked
+// server-scope permissions carry Administrator may change S on a role or an
+// override row, in either direction and in every base-permission state. It
+// compares merged values, so turning a base permission on or off changes no
+// flag. It runs after the route permission and the escalation check, which
+// leaves S out (D-P28).
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+
+	"github.com/gin-gonic/gin"
+)
+
+const (
+	errMsgAnyRankRequiresAdministrator = `Only the server owner or an Administrator can change "any rank" permissions`
+	errMsgSubPermissionDeny            = `"Any rank" permissions cannot be denied`
+)
+
+// anyRankParent maps each any-rank sub-permission to its base permission.
+var anyRankParent = map[Permission]Permission{
+	PermMuteMembersAnyRank:   PermMuteMembers,
+	PermDeafenMembersAnyRank: PermDeafenMembers,
+	PermMoveMembersAnyRank:   PermMoveMembers,
+}
+
+// splitAnyRank splits a requested value into the two stored columns: a
+// sub-bit whose base permission is off in p goes to inactive, everything else
+// stays live. Bits 18-20 are the parents of bits 33-35, in the same order.
+func splitAnyRank(p int64) (live, inactive int64) {
+	inactive = p & (((^p >> 18) & 7) << 33)
+	return p &^ inactive, inactive
+}
+
+// mergeAnyRank is a stored row's flag state: the two columns together. Every
+// response and event carries it.
+func mergeAnyRank(live, inactive int64) int64 {
+	return live | inactive
+}
+
+// subPermissionsInDeny is the sub-bits a deny carries. A sub-permission
+// cannot be denied: a deny of its base permission removes it (D-P5).
+func subPermissionsInDeny(deny int64) Permission {
+	return Permission(deny) & AnyRankPermissions
+}
+
+// anyRankChanged is the sub-bits a write changes. Both arguments are merged
+// values, so a base permission toggled on or off changes nothing here.
+func anyRankChanged(requested, stored int64) Permission {
+	return Permission(requested^stored) & AnyRankPermissions
+}
+
+// anyRankChangeVerdict is the bits the verdict refuses: changed, unless it is
+// 0 or the actor is the owner or holds Administrator. actorPerms must be the
+// masked server-scope value, never a channel-scope one (RBACD 7).
+func anyRankChangeVerdict(changed Permission, isOwner bool, actorPerms Permission) Permission {
+	if changed == 0 || isOwner || actorPerms.Has(PermAdministrator) {
+		return 0
+	}
+	return changed
+}
+
+// AnyRankRefusal is the verdict's refusal. Invalid is the changed sub-bits,
+// which the 403 reports.
+type AnyRankRefusal struct{ Invalid Permission }
+
+func (e AnyRankRefusal) Error() string {
+	return "rbac: any-rank change needs the owner or an Administrator"
+}
+
+// RespondAnyRankRequiresAdministrator writes the verdict's 403.
+func RespondAnyRankRequiresAdministrator(c *gin.Context, invalid Permission) {
+	c.JSON(http.StatusForbidden, gin.H{
+		"error":                           errMsgAnyRankRequiresAdministrator,
+		"any_rank_requires_administrator": true,
+		"invalid_bits":                    strconv.FormatInt(int64(invalid), 10),
+	})
+}
+
+// anyRankOwnerQuery reads the owner for a route that holds no owner identity.
+// It takes no lock: like the role guard's owner_id, it is a fact the verdict
+// reads, not a row the write changes.
+const anyRankOwnerQuery = `SELECT owner_id FROM servers WHERE id = $1`
+
+// RequireAnyRankChangeTx is the verdict for a route that holds no owner
+// identity: nil when changed is 0 or actorPerms carries Administrator, else
+// nil for the owner and AnyRankRefusal for anyone else. A missing servers row
+// reads as no owner and refuses. actorPerms is the masked server-scope value
+// from ResolveServerPermissionsTx; a caller holding only a channel-scope value
+// resolves it on tx, and only when changed is not 0.
+func RequireAnyRankChangeTx(ctx context.Context, tx *sql.Tx, serverID, actorID string, actorPerms, changed Permission) error {
+	if anyRankChangeVerdict(changed, false, actorPerms) == 0 {
+		return nil
+	}
+	var ownerID sql.NullString
+	if err := tx.QueryRowContext(ctx, anyRankOwnerQuery, serverID).Scan(&ownerID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("rbac: read server owner for any-rank verdict: %w", err)
+	}
+	if invalid := anyRankChangeVerdict(changed, ownerID.Valid && ownerID.String == actorID, actorPerms); invalid != 0 {
+		return AnyRankRefusal{Invalid: invalid}
+	}
+	return nil
+}
+
+// respondSubPermissionDeny writes the deny refusal's 400.
+func respondSubPermissionDeny(c *gin.Context, invalid Permission) {
+	c.JSON(http.StatusBadRequest, gin.H{
+		"error":               errMsgSubPermissionDeny,
+		"sub_permission_deny": true,
+		"invalid_bits":        strconv.FormatInt(int64(invalid), 10),
+	})
+}
+
+// rejectOverrideSubPermissionDeny writes the deny 400 and returns false when
+// the request denies a sub-bit. Both override upserts run it before any
+// database read.
+func rejectOverrideSubPermissionDeny(c *gin.Context, req UpsertOverrideRequest) bool {
+	if invalid := subPermissionsInDeny(req.Deny); invalid != 0 {
+		respondSubPermissionDeny(c, invalid)
+		return false
+	}
+	return true
+}
+
+// The stored row an override upsert replaces, both columns, with the same
+// arguments and lock as the gate's prior-allow reads (override_gates.go), so
+// they add no lock strength. The channel one serves the server-manager path
+// only; the delegated path reads its own locked prior row, already merged.
+const (
+	channelOverridePriorRowQuery = `
+		SELECT allow, deny, inactive_any_rank FROM channel_permission_overrides
+		WHERE channel_id = $1 AND target_type = $2 AND target_id = $3
+		FOR NO KEY UPDATE`
+	categoryOverridePriorRowQuery = `
+		SELECT allow, deny, inactive_any_rank FROM category_permission_overrides
+		WHERE category_id = $1 AND target_type = $2 AND target_id = $3
+		FOR NO KEY UPDATE`
+)
+
+// overridePriorRow is one stored override row.
+type overridePriorRow struct{ allow, deny, inactive int64 }
+
+// readOverridePriorRowTx reads the stored row with query on tx. A missing row
+// is all zero.
+func readOverridePriorRowTx(ctx context.Context, tx *sql.Tx, query string, args ...any) (overridePriorRow, error) {
+	var row overridePriorRow
+	err := tx.QueryRowContext(ctx, query, args...).Scan(&row.allow, &row.deny, &row.inactive)
+	if errors.Is(err, sql.ErrNoRows) {
+		return overridePriorRow{}, nil
+	}
+	if err != nil {
+		return overridePriorRow{}, fmt.Errorf("read prior override row: %w", err)
+	}
+	return row, nil
+}
+
+// overrideAnyRankVerdict is the server-manager upsert's verdict on the
+// requested allow (merged, as sent) against the stored row's merged allow.
+func overrideAnyRankVerdict(requestedAllow, priorMerged int64, isOwner bool, actorPerms Permission) error {
+	if invalid := anyRankChangeVerdict(anyRankChanged(requestedAllow, priorMerged), isOwner, actorPerms); invalid != 0 {
+		return AnyRankRefusal{Invalid: invalid}
+	}
+	return nil
+}

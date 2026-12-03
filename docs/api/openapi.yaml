@@ -2575,7 +2575,7 @@ paths:
 
 
         The response also carries the override catalog (#452): `overridable_permissions`
-        is the set a category override accepts (`"1568669192"`, the text and voice sets
+        is the set a category override accepts (`"61698211336"`, the text and voice sets
         together), and `overridable_permissions_by_type` gives the set each child channel
         type keeps. `capabilities.channel_scoped_management` is always `true` on this
         server version; it marks a server that supports channel-scoped management, not a
@@ -2609,7 +2609,7 @@ paths:
                     type: string
                     pattern: '^[0-9]+$'
                     description: Bits a category override accepts, as a decimal string.
-                    example: '1568669192'
+                    example: '61698211336'
                   overridable_permissions_by_type:
                     type: object
                     description: Bits each child channel type accepts, as decimal strings.
@@ -2622,7 +2622,7 @@ paths:
                         example: '1296104456'
                       voice:
                         type: string
-                        example: '1568668168'
+                        example: '61698210312'
                   capabilities:
                     $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
         '400':
@@ -2686,7 +2686,7 @@ paths:
         including the 429 and the fail-closed 503 above, and become reachable again once a later change
         makes catalog bits dangerous grants (planned for voice bits 33-35).
 
-        **Permission catalog (#452).** Category overrides accept only bits from the channel override catalog (bits 3, 9-22, 24, 26-28 and 30). A write carrying any other bit is refused with a 400 `invalid_override_bits`. This route stays server-scoped: it needs Manage Channels at server scope, and Manage Channel Permissions (bit 30) on a channel does not open it.
+        **Permission catalog (#452).** Category overrides accept only bits from the channel override catalog (C = 61698211336: bits 3, 9-22, 24, 26-28 and 30, and the voice "any rank" bits 33-35). A write carrying any other bit is refused with a 400 `invalid_override_bits`. This route stays server-scoped: it needs Manage Channels at server scope, and Manage Channel Permissions (bit 30) on a channel does not open it.
       operationId: upsertCategoryOverride
       security:
       - BearerAuth: []
@@ -2718,12 +2718,14 @@ paths:
           description: >-
             Invalid category ID or request body, a negative allow or deny value, a role target that belongs to a
             different server, or an allow or deny bit outside the channel override catalog (`invalid_override_bits: true` with
-            `invalid_bits`, the refused bits as a decimal string). Nothing was changed.
+            `invalid_bits`, the refused bits as a decimal string), or an "any rank" bit (33-35) in deny
+            (`sub_permission_deny: true`, Security#71), checked before any database read. Nothing was changed.
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/InvalidOverrideBitsError'
+                - $ref: '#/components/schemas/SubPermissionDenyError'
                 - $ref: '#/components/schemas/Error'
         '403':
           description: >-
@@ -2737,11 +2739,15 @@ paths:
             carries `delete_rate_limited` or `Retry-After`, because waiting does not lift a refusal.
             Nothing was changed. Route on the body flag, never the message text. The gate's refusals
             cannot occur today, because no bit in the override catalog is a dangerous grant (#452).
+            A change to an "any rank" flag (bits 33-35) in allow by a caller who is neither the owner
+            nor an Administrator is refused with `any_rank_requires_administrator: true` (Security#71),
+            after the permission and escalation checks.
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/DangerousActionMFAForbiddenError'
+                - $ref: '#/components/schemas/AnyRankRequiresAdministratorError'
                 - $ref: '#/components/schemas/Error'
         '404':
           description: Category not found
@@ -3577,7 +3583,7 @@ paths:
 
         The response also carries `overridable_permissions`, the bits an override on this
         channel accepts, as a decimal string: `"1296104456"` for a text or bulletin channel,
-        `"1568668168"` for a voice channel (any other type gets the text set).
+        `"61698210312"` for a voice channel (any other type gets the text set).
         `capabilities.channel_scoped_management` is always `true` on this server version.
 
         '
@@ -3662,7 +3668,7 @@ paths:
         including the 429 and the fail-closed 503 above, and become reachable again once a later change
         makes catalog bits dangerous grants (planned for voice bits 33-35).
 
-        **Permission catalog (#452).** A channel override accepts only the bits that mean something for the channel's type: text and bulletin channels take bits 3, 10-15, 22, 24, 26, 27 and 30; voice channels take bits 3, 9, 11-22, 24, 26-28 and 30 (bit 10 is text-only). A type outside text, bulletin and voice is treated as text. A write carrying any other bit is refused with a 400 `invalid_override_bits`.
+        **Permission catalog (#452).** A channel override accepts only the bits that mean something for the channel's type: text and bulletin channels take bits 3, 10-15, 22, 24, 26, 27 and 30; voice channels take bits 3, 9, 11-22, 24, 26-28 and 30, and the "any rank" bits 33-35 (bit 10 is text-only; the union C = 61698211336). A type outside text, bulletin and voice is treated as text. A write carrying any other bit is refused with a 400 `invalid_override_bits`.
 
 
         **Delegated overrides (#452).** A member without Manage Channels at server scope who
@@ -3700,7 +3706,8 @@ paths:
           description: >-
             Invalid channel ID or request body, a negative allow or deny value, a role target that belongs to a
             different server, or an allow or deny bit outside the channel type's catalog (`invalid_override_bits: true` with
-            `invalid_bits`, the refused bits as a decimal string). Nothing was changed.
+            `invalid_bits`, the refused bits as a decimal string), or an "any rank" bit (33-35) in deny
+            (`sub_permission_deny: true`, Security#71), checked before any database read. Nothing was changed.
             A channel that is a voice channel's linked chat is refused with `{"error":"A voice channel's chat uses its
             voice channel's permissions","linked_voice_chat":true}` (#467): the chat uses its voice channel's
             permissions, so set the override on the voice channel. This refusal is decided after the Manage Channels
@@ -3711,6 +3718,7 @@ paths:
                 anyOf:
                 - $ref: '#/components/schemas/InvalidOverrideBitsError'
                 - $ref: '#/components/schemas/LinkedVoiceChatError'
+                - $ref: '#/components/schemas/SubPermissionDenyError'
                 - $ref: '#/components/schemas/Error'
         '403':
           description: >-
@@ -3729,11 +3737,15 @@ paths:
             carries `delete_rate_limited` or `Retry-After`, because waiting does not lift a refusal.
             Nothing was changed. Route on the body flag, never the message text. The gate's refusals
             cannot occur today, because no bit in the override catalog is a dangerous grant (#452).
+            A change to an "any rank" flag (bits 33-35) in allow by a caller who is neither the owner
+            nor an Administrator, on either path, is refused with `any_rank_requires_administrator:
+            true` (Security#71), after the permission and escalation checks.
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/DangerousActionMFAForbiddenError'
+                - $ref: '#/components/schemas/AnyRankRequiresAdministratorError'
                 - $ref: '#/components/schemas/Error'
         '404':
           description: Channel not found
@@ -17064,11 +17076,15 @@ paths:
             wrong-purpose code, and `mfa_enrollment_required: true` when the actor has no inline MFA
             factor. None of them carries `delete_rate_limited` or `Retry-After`, because waiting does
             not lift a refusal. Nothing was changed. Route on the body flag, never the message text.
+            A role carrying an "any rank" flag (bits 33-35) created by a caller who is neither the
+            owner nor an Administrator is refused with `any_rank_requires_administrator: true`
+            (Security#71), after the permission and escalation checks.
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/DangerousActionMFAForbiddenError'
+                - $ref: '#/components/schemas/AnyRankRequiresAdministratorError'
                 - $ref: '#/components/schemas/Error'
         '409':
           description: A role with that name already exists in this server
@@ -17206,12 +17222,16 @@ paths:
             MFA code` for a wrong, replayed or wrong-purpose code, and `mfa_enrollment_required: true`
             when the actor has no inline MFA factor. None of them carries `delete_rate_limited` or
             `Retry-After`, because waiting does not lift a refusal. Nothing was changed. Route on the
-            body flag, never the message text.
+            body flag, never the message text. A change to an "any rank" flag (bits 33-35, the
+            merged request against the stored merged value) by a caller who is neither the owner
+            nor an Administrator is refused with `any_rank_requires_administrator: true`
+            (Security#71), after the permission and escalation checks.
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/DangerousActionMFAForbiddenError'
+                - $ref: '#/components/schemas/AnyRankRequiresAdministratorError'
                 - $ref: '#/components/schemas/Error'
         '404':
           description: Role not found
@@ -22613,6 +22633,52 @@ components:
       required:
       - error
       - linked_voice_chat
+    SubPermissionDenyError:
+      type: object
+      additionalProperties: false
+      description: >-
+        An override deny carried an "any rank" bit (33-35, Security#71). Those bits are flags on their
+        base permission, so they can be allowed but never denied. Checked before any database read.
+      properties:
+        error:
+          type: string
+          example: '"Any rank" permissions cannot be denied'
+        sub_permission_deny:
+          type: boolean
+          enum:
+          - true
+        invalid_bits:
+          type: string
+          description: The refused deny bits, as a decimal string.
+          example: '8589934592'
+      required:
+      - error
+      - sub_permission_deny
+      - invalid_bits
+    AnyRankRequiresAdministratorError:
+      type: object
+      additionalProperties: false
+      description: >-
+        The write would change an "any rank" flag (bits 33-35, Security#71), and only the server owner
+        or a caller holding Administrator may change one. The change is the merged request value
+        against the stored merged value, so re-sending a stored flag is not a change. Checked after
+        the route's permission and escalation checks. Nothing was changed.
+      properties:
+        error:
+          type: string
+          example: Only the server owner or an Administrator can change "any rank" permissions
+        any_rank_requires_administrator:
+          type: boolean
+          enum:
+          - true
+        invalid_bits:
+          type: string
+          description: The changed any-rank bits, as a decimal string.
+          example: '8589934592'
+      required:
+      - error
+      - any_rank_requires_administrator
+      - invalid_bits
     MessageStorageCapacityError:
       type: object
       required:
@@ -25939,6 +26005,9 @@ components:
             a leading `+`, whitespace or a negative value is refused with 400 (#3406).
             `null`, `"null"`, `"-0"` or an omitted field is read as 0, and leading
             zeros are accepted, so this request field carries no digits-only pattern.
+            The merged value (Security#71): an "any rank" bit (33-35) is a flag on its base
+            permission (18, 19, 20), and a lone flag means "flag set, base permission off".
+            The server stores such a flag inactive and returns it as sent.
           example: '1024'
         deny:
           type: string
@@ -25950,6 +26019,7 @@ components:
             a leading `+`, whitespace or a negative value is refused with 400 (#3406).
             `null`, `"null"`, `"-0"` or an omitted field is read as 0, and leading
             zeros are accepted, so this request field carries no digits-only pattern.
+            An "any rank" bit (33-35) here is refused with 400 `sub_permission_deny`.
           example: '1024'
         mfa_code:
           $ref: '#/components/schemas/DangerousActionMFACode'
@@ -26500,7 +26570,10 @@ components:
         permissions:
           type: string
           pattern: '^[0-9]+$'
-          description: Permission bitfield (int64) encoded as a decimal string
+          description: >-
+            Permission bitfield (int64) encoded as a decimal string. The merged value
+            (Security#71): an "any rank" bit (33-35) is a flag on its base permission
+            (18, 19, 20), and a lone flag means "flag set, base permission off".
           example: '2048'
         is_default:
           type: boolean
@@ -26600,8 +26673,11 @@ components:
           type: string
           nullable: true
           description: >-
-            Permission bitfield (int64) encoded as a decimal string; must be a subset of the
-            actor's permissions. The canonical form is decimal digits only. A JSON number or a
+            Permission bitfield (int64) encoded as a decimal string; apart from the "any rank"
+            bits (33-35) it must be a subset of the actor's permissions. Those bits are flags on
+            their base permission (the merged value, Security#71), a lone flag means "flag set,
+            base permission off", and only the owner or an Administrator may set one. The
+            canonical form is decimal digits only. A JSON number or a
             negative value is refused with 400. `null`, `"null"`, `"-0"` or an omitted field is
             read as 0, and leading zeros are accepted, so this request field carries no
             digits-only pattern.
@@ -26631,7 +26707,9 @@ components:
             decimal digits only. A JSON number or a negative value is refused with 400.
             `null` or `"null"` is read as omitted, leaving the role's permissions unchanged;
             `"-0"` is read as 0 and leading zeros are accepted, so this request field carries
-            no digits-only pattern.
+            no digits-only pattern. The merged value (Security#71): an "any rank" bit (33-35)
+            is a flag on its base permission, a lone flag means "flag set, base permission
+            off", and only the owner or an Administrator may change one.
         mentionable:
           type: boolean
         display_separately:

@@ -214,13 +214,18 @@ func isRoleGateError(err error) bool {
 // The same-server predicates match what can confer: the resolver applies a
 // role override only on the role's own server. Both target lookups use
 // (target_type, target_id) indexes.
+//
+// Each allow is the merged value, inactive_any_rank included (Security#71):
+// an assignment confers a row's set flags whatever their base state, which
+// AssignRole counts for an assigner without Administrator. RS4 is unaffected,
+// since the masked owner set keeps S.
 const roleOverrideAllowsQuery = `
 	SELECT COALESCE(BIT_OR(allow), 0) FROM (
-		SELECT o.allow FROM channel_permission_overrides o
+		SELECT o.allow | o.inactive_any_rank AS allow FROM channel_permission_overrides o
 		JOIN channels c ON c.id = o.channel_id
 		WHERE o.target_type = 'role' AND o.target_id = $1 AND c.server_id = $2
 		UNION ALL
-		SELECT o.allow FROM category_permission_overrides o
+		SELECT o.allow | o.inactive_any_rank AS allow FROM category_permission_overrides o
 		JOIN channel_groups g ON g.id = o.category_id
 		WHERE o.target_type = 'role' AND o.target_id = $1 AND g.server_id = $2
 	) AS allows`

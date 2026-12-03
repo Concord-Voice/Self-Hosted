@@ -286,9 +286,12 @@ const (
 
 	// channelOverridePriorBitsSelect reads the row a delegated upsert replaces
 	// (§7.2 pool step 6). The pool reads it with its move-grant flag
-	// (channelOverridePriorRowPreCheckQuery); the transaction locks it.
+	// (channelOverridePriorRowPreCheckQuery); the transaction locks it. Both
+	// read the merged allow, inactive_any_rank included (Security#71), so R1
+	// and the any-rank verdict compare merged values and an unchanged re-save
+	// is never a change.
 	channelOverridePriorBitsSelect = `
-	SELECT allow, deny FROM channel_permission_overrides
+	SELECT allow | inactive_any_rank, deny FROM channel_permission_overrides
 	WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`
 	// channelOverridePriorBitsLockQuery is the same read FOR UPDATE, in the
 	// write transaction (§7.2 transaction step 5).
@@ -300,7 +303,7 @@ const (
 	// unlocked, and only refuses: the transaction decides on the flag it read
 	// under the row lock (channelOverrideWriteState.supersededTemporaryGrant).
 	channelOverridePriorRowPreCheckQuery = `
-	SELECT allow, deny,
+	SELECT allow | inactive_any_rank, deny,
 	       target_type = 'user' AND is_temporary AND COALESCE(temporary_reason, '') = 'move_granted'
 	FROM channel_permission_overrides
 	WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`
