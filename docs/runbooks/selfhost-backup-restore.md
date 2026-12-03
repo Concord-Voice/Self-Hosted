@@ -262,7 +262,7 @@ The self-host image ships no `migrate` binary. The self-host Compose overlay rem
 
 This loses every change made after those captures, including every "any rank" setting. The next upgrade finds no saved flags. So it again gives "Move any rank" to every role that has Move Members. Clear it again on any role that should not have it.
 
-Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. The published v0.4.0 is the first such release. Check a checkout of the older release: its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher. Run `git fetch --tags --force` first, because the `v0.4.0` tag was moved.
+Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. The published v0.4.0 is the first such release. Run `git fetch --tags --force`, because the `v0.4.0` tag was moved. Then check out the older release again. A fetch does not change a checkout that already exists. Its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher.
 
 The 000206 and 000208 downs refuse if a message exists, or if one was stored or deleted after 000206 ran. The 000206 down also refuses once the message ID reservation backfill has run. To reach a release older than 000209, recover it in a fresh database as above. This rollback is stop-start too:
 
