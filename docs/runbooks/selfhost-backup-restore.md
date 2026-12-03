@@ -197,6 +197,6 @@ JOIN channels c ON c.id = r.channel_id
 WHERE r.deny <> 0;
 ```
 
-The receipt tables hold IDs and permission bitfields only. They stay until the 000210 down drops them. Once you no longer need that rollback, you may drop both tables.
+The receipt tables hold IDs and permission bitfields only. They stay until the 000210 down drops them. Do not drop them by hand: the cleanup runner and account erasure write to `linked_chat_override_receipts`, so without it the cleanup fails on every pass and every account erasure fails.
 
 To roll back to a release before 000210, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `linked_chat_override_receipts` is absent before resuming service. There is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree can run the 000210 down. It turns sync back on and restores the deleted override rows from the receipts, then drops the receipt tables. It cannot restore the Administrator bit on rows the cleanup runner removed (they come back without it), rows whose channel or user was deleted since, or chat keys the cleanup runner purged. It does not restore temporary move grants, because their voice sessions have ended.

@@ -232,6 +232,32 @@ func TestLinkedChatCleanup_DeletesNonBit62RowsWithoutAudit(t *testing.T) {
 	assert.Equal(t, msgCleanupComplete, r.runPass(t)["msg"])
 }
 
+// A user receipt keeps a user ID with no FK. Each pass ends by deleting the
+// receipts of users that no longer exist; a receipt of a live user, and a role
+// receipt, stay. The scrub does not make the pass count as work.
+func TestLinkedChatCleanup_ScrubsErasedUserReceipts(t *testing.T) {
+	f := newCleanupFixture(t)
+	erased, kept, role := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	for _, r := range []struct{ id, targetType, targetID string }{
+		{erased, "user", uuid.NewString()},
+		{kept, "user", f.member.ID},
+		{role, "role", uuid.NewString()},
+	} {
+		_, err := f.ts.DB.Exec(`INSERT INTO linked_chat_override_receipts (id, channel_id, target_type, target_id, allow, deny)
+			VALUES ($1, $2, $3, $4, 0, 0)`, r.id, uuid.NewString(), r.targetType, r.targetID)
+		require.NoError(t, err)
+	}
+	r := newCleanupRunner(t, f.ts, f.ts.DB)
+
+	assert.Equal(t, msgCleanupComplete, r.runPass(t)["msg"], "a scrub alone is not work")
+	var left []string
+	require.NoError(t, f.ts.DB.QueryRow(`SELECT COALESCE(array_agg(id::text ORDER BY id), ARRAY[]::text[])
+		FROM linked_chat_override_receipts WHERE id = ANY($1::uuid[])`,
+		pq.Array([]string{erased, kept, role})).Scan((*pq.StringArray)(&left)))
+	assert.ElementsMatch(t, []string{kept, role}, left, "only the erased user's receipt is gone")
+	assert.Empty(t, r.failureClasses(t))
+}
+
 // A chat with no override row whose every key holder sees the voice channel
 // has no work: no rotation, no receipt, and the pass is empty.
 func TestLinkedChatCleanup_NoWorkNoRotation(t *testing.T) {

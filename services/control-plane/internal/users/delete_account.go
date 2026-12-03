@@ -976,6 +976,17 @@ func (s *AccountService) deleteAccountTx(
 			fmt.Errorf("delete account: enqueue billing erasure of subscription customers: %w", err)
 	}
 
+	// A linked chat override receipt (000210) copies the override row, so a
+	// user target keeps this user's ID with no foreign key. Delete them here;
+	// the 000210 down skips an erased user's row anyway. The cleanup runner
+	// scrubs any receipt it writes for this user while this erasure is in flight.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM linked_chat_override_receipts
+		WHERE target_type = 'user' AND target_id = $1`, lockedUserID); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{},
+			fmt.Errorf("delete account: scrub linked chat override receipts: %w", err)
+	}
+
 	if *seats, err = captureErasedSeats(ctx, tx, lockedUserID); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}

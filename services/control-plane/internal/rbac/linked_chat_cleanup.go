@@ -149,10 +149,38 @@ func (h *Handler) cleanLinkedChats(ctx context.Context) (found, cleaned, failed 
 			return found, cleaned, failed, err
 		}
 		if len(batch) < administratorOverrideCleanupBatch {
+			if err := h.scrubErasedUserReceipts(ctx); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return found, cleaned, failed, ctxErr
+				}
+				// Counted as found and failed, so the runner passes again.
+				h.log.Error("Linked chat cleanup receipt scrub failed",
+					"failure_class", failureClassAdminOverrideCleanupWrite, "step", linkedChatCleanupStep, "error", err)
+				found++
+				failed++
+			}
 			return found, cleaned, failed, nil
 		}
 		cursor = batch[len(batch)-1]
 	}
+}
+
+// scrubErasedUserReceiptsQuery deletes every receipt of a user target whose
+// user no longer exists. Account erasure deletes its own user's receipts, but
+// this step can copy an erased user's override row (erasure leaves it) after
+// that, or while the erasure is still in flight. A receipt written during an
+// erasure belongs to a pass that found a chat, so the next pass scrubs it.
+const scrubErasedUserReceiptsQuery = `
+	DELETE FROM linked_chat_override_receipts r
+	WHERE r.target_type = 'user'
+	  AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = r.target_id)`
+
+// scrubErasedUserReceipts runs scrubErasedUserReceiptsQuery on the pool.
+func (h *Handler) scrubErasedUserReceipts(ctx context.Context) error {
+	if _, err := h.db.ExecContext(ctx, scrubErasedUserReceiptsQuery); err != nil {
+		return fmt.Errorf("scrub erased user receipts: %w", err)
+	}
+	return nil
 }
 
 // discoverLinkedChats reads one discovery batch after cursor.

@@ -25,6 +25,9 @@
 -- The Go cleanup step later writes the bit-62 rows it deletes into the same
 -- override receipt table with bit 62 cleared from allow and deny; the down
 -- restores those rows too. Receipts hold IDs and bitfields only, no content.
+-- A user target's receipt keeps a user ID with no foreign key, so account
+-- erasure deletes that user's receipts, and the Go cleanup step deletes every
+-- user receipt whose user no longer exists.
 --
 -- ORDER. Channels first, then overrides, matching the application's
 -- channel-then-override order. No LOCK TABLE: the statements take only row locks,
