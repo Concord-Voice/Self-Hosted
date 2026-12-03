@@ -221,7 +221,7 @@ If the lock times out, the migration rolls back whole, so nothing is lost. Flags
 Operators who run `cmd/migrate` from a source tree clear the dirty version in place:
 
 1. Find and stop what held the lock.
-2. In `services/control-plane` of the checkout of this release, run `go run ./cmd/server migrations status` with `DATABASE_URL` set. It must print `dirty 211`. If it prints another version, a different migration failed. Use the recovery notes of that migration.
+2. In `services/control-plane` of the checkout of this release, run `go run ./cmd/server migrations status` with `DATABASE_URL` set. It must print `dirty 211`. If it prints `pending <p> 211` or `current 211`, the force in step 5 already ran. Skip steps 3 to 5. If it prints `dirty` with another version, a different migration failed. Use the recovery notes of that migration.
 3. Confirm that `roles` has no `inactive_any_rank` column. This shows that nothing of 000211 committed. If the column is there, the upgrade committed: force 211 in step 5, not `<p>`.
 4. Find `<p>`, the migration just before 000211. It is the highest number below 211 among the `.up.sql` files in `services/control-plane/migrations`. With no 000210, it is 209.
 5. In `services/control-plane`, move any `.env` file aside and set the full environment. Steps 5 and 6 of the source-tree rollback below say how. Then run `go build ./cmd/migrate` and `./migrate -command=force -force-version=<p>`. If `./migrate` prints an error and ends, put back any `.env` file you moved. Fix the cause, then go back to step 2. If `./migrate` does not end and prints no result or error, another session blocks it. Find that session as the note after this list says. Then stop the command and put back any `.env` file you moved. End the blocking session as the note says. When it has ended, go back to step 2.
@@ -236,9 +236,11 @@ SELECT a.pid, a.application_name, a.client_addr, a.client_port, a.state, a.xact_
  WHERE a.pid IN (SELECT unnest(pg_blocking_pids(w.pid)) FROM pg_stat_activity w);
 ```
 
-Run the query as the database user of the control plane. A `pid` is a process of the database server. Never stop it with `kill` from a shell. The `application_name` and `query` columns show what each session runs. A backup shows `pg_dump`. An empty `client_addr` with a `client_port` of -1 is a client on the database host itself. Through a published Docker port, these two columns can show the Docker proxy, not the client.
+Run the query as a superuser of the database. Another user sees no query or client for the session of another role, and cannot end it. If the query lists no session, `./migrate` can still be trying to connect. Check the `DATABASE_URL` that you gave it.
 
-Wait for a migration run or a backup to end. For any other session, stop its client. If you cannot find or stop that client, run `SELECT pg_terminate_backend(<pid>);`.
+The `application_name` and `query` columns show what each session runs. A backup shows `pg_dump`. An empty `client_addr` with a `client_port` of -1 is a client on the database host itself. Through a published Docker port, these two columns can show the Docker proxy, not the client.
+
+A `pid` is a process of the database server. Never stop it with `kill` from a shell. Wait for a migration run or a backup to end. For any other session, stop its client. If you cannot find or stop that client, run `SELECT pg_terminate_backend(<pid>);`.
 
 The self-host image ships no `migrate` binary. The self-host Compose overlay removes the Postgres port that the base Compose file publishes. The control plane's `DATABASE_URL` names the host `postgres`, which resolves only on the Compose network. So there is no supported in-place down on a self-host install. To roll back past this release there, do these steps:
 
