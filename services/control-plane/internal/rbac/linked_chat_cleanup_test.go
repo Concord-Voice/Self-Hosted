@@ -258,6 +258,54 @@ func TestLinkedChatCleanup_ScrubsErasedUserReceipts(t *testing.T) {
 	assert.Empty(t, r.failureClasses(t))
 }
 
+// A failed receipt scrub logs the write failure_class with step linked_chat
+// and counts as found and failed, so the pass is not empty and the runner
+// passes again; the next pass scrubs.
+func TestLinkedChatCleanup_ScrubFailureIsNotAnEmptyPass(t *testing.T) {
+	f := newCleanupFixture(t)
+	orphan := uuid.NewString()
+	_, err := f.ts.DB.Exec(`INSERT INTO linked_chat_override_receipts (id, channel_id, target_type, target_id, allow, deny)
+		VALUES ($1, $2, 'user', $3, 0, 0)`, orphan, uuid.NewString(), uuid.NewString())
+	require.NoError(t, err)
+	hook, hookDB := stmthook.Open(t)
+	r := newCleanupRunner(t, f.ts, hookDB)
+	hook.Arm([]string{"DELETE FROM linked_chat_override_receipts r"}, nil, errors.New("injected scrub failure"))
+
+	outcome := r.runPass(t)
+	seen, _ := hook.Report()
+	require.Equal(t, 1, seen, "the fault fired")
+	requirePassCounts(t, outcome, 0, 0, 0)
+	assert.EqualValues(t, 1, outcome["linked_chats_found"], "a failed scrub counts as found")
+	assert.EqualValues(t, 1, outcome["linked_chats_failed"])
+	assert.Equal(t, []string{"admin_override_cleanup_write"}, r.failureClasses(t))
+	assert.Equal(t, []any{"linked_chat"}, lccFailureSteps(t, r))
+	assert.Empty(t, r.withMsg(t, msgCleanupComplete), "a failed scrub is not an empty pass")
+
+	assert.Equal(t, msgCleanupComplete, r.runPass(t)["msg"], "the next pass scrubs and completes")
+	var n int
+	require.NoError(t, f.ts.DB.QueryRow(`SELECT COUNT(*) FROM linked_chat_override_receipts WHERE id = $1`, orphan).Scan(&n))
+	assert.Zero(t, n, "the orphan receipt is gone")
+}
+
+// A shutdown during the receipt scrub is a cancelled pass: no failure_class
+// and no pass outcome (D-P23).
+func TestLinkedChatCleanup_ScrubStopsOnShutdown(t *testing.T) {
+	f := newCleanupFixture(t)
+	hook, hookDB := stmthook.Open(t)
+	r := newCleanupRunner(t, f.ts, hookDB)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hook.Arm([]string{"DELETE FROM linked_chat_override_receipts r"},
+		func() error { cancel(); return nil }, context.Canceled)
+
+	wait := rbac.StartAdministratorOverrideCleanupAfter(ctx, r.h, 0, time.Hour)
+	require.Eventually(t, func() bool { seen, _ := hook.Report(); return seen == 1 },
+		cleanupPassTimeout, 20*time.Millisecond, "the scrub ran")
+	wait()
+	assert.Empty(t, r.failureClasses(t), "a cancelled scrub logs no failure")
+	assert.Zero(t, r.outcomeCount(), "and no pass outcome")
+}
+
 // A chat with no override row whose every key holder sees the voice channel
 // has no work: no rotation, no receipt, and the pass is empty.
 func TestLinkedChatCleanup_NoWorkNoRotation(t *testing.T) {

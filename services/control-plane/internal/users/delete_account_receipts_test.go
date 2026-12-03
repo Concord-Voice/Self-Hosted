@@ -41,3 +41,42 @@ func TestDeleteAccountDeletesLinkedChatOverrideReceipts(t *testing.T) {
 	assert.Equal(t, 1, count(otherReceipt), "another user's receipt stays")
 	assert.Equal(t, 1, count(roleReceipt), "a role receipt stays")
 }
+
+// A failed receipt delete fails the erasure, and the whole transaction rolls
+// back: the user and the receipt both stay.
+func TestDeleteAccountRollsBackWhenReceiptDeleteFails(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	erased := testdb.CreateUser(t, db)
+	receipt := uuid.New()
+	_, err := db.Exec(`INSERT INTO linked_chat_override_receipts (id, channel_id, target_type, target_id, allow, deny)
+		VALUES ($1, $2, 'user', $3, 0, 0)`, receipt, uuid.New(), erased)
+	require.NoError(t, err)
+	_, err = db.Exec(`
+		CREATE FUNCTION account_erasure_receipt_failure_test() RETURNS trigger AS $$
+		BEGIN
+			RAISE EXCEPTION 'receipt delete sentinel';
+		END;
+		$$ LANGUAGE plpgsql;
+		CREATE TRIGGER account_erasure_receipt_failure_test
+		BEFORE DELETE ON linked_chat_override_receipts
+		FOR EACH ROW EXECUTE FUNCTION account_erasure_receipt_failure_test();
+	`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, dropErr := db.Exec(`
+			DROP TRIGGER IF EXISTS account_erasure_receipt_failure_test ON linked_chat_override_receipts;
+			DROP FUNCTION IF EXISTS account_erasure_receipt_failure_test();
+		`)
+		assert.NoError(t, dropErr)
+	})
+
+	service := NewAccountService(db, logger.New("test"))
+	err = service.DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "scrub linked chat override receipts")
+	assert.Equal(t, 1, countUsers(t, db, erased), "the user stays")
+	var n int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM linked_chat_override_receipts WHERE id = $1`, receipt).Scan(&n))
+	assert.Equal(t, 1, n, "the receipt stays")
+}
