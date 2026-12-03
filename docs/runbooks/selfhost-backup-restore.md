@@ -164,7 +164,7 @@ SELECT id, channel_id, updated_at FROM channel_permission_overrides WHERE (allow
 SELECT id, category_id, updated_at FROM category_permission_overrides WHERE (allow & 8) <> 0 ORDER BY updated_at DESC;
 ```
 
-To roll back to a release before 000209, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `permission_override_strip_receipts` is absent before resuming service. The self-host image ships no `migrate` binary and publishes no Postgres port, so there is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree can run the 000209 down; its restore limits are in the migrations rules.
+To roll back to a release before 000209, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `permission_override_strip_receipts` is absent before resuming service. The self-host image ships no `migrate` binary, and the self-host Compose overlay removes the Postgres port. So there is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree cannot reach a release before 000209 in place either. No release ends at 000208. The 000208 and 000206 downs refuse if a message exists, or if one was stored or deleted after 000206 ran. The 000206 down also refuses once the message ID reservation backfill has run. Recover that release in a fresh database as above.
 
 ### Migration 000210 (linked voice chat authority)
 
@@ -208,18 +208,57 @@ The control plane applies 000211 when it boots, like every migration. This upgra
 What it does to your data:
 
 - Every role that holds Move Members is given the new "Move any rank" permission, so Move keeps its reach. The migration prints a notice with the number of roles it changed.
+- Channel and category overrides do not change, and none is given "Move any rank". So Move that an override grants reaches only members of equal or lower rank. To widen it, an Owner or Administrator turns on "Move any rank" on that override.
 - "Mute any rank" and "Deafen any rank" start off everywhere. Nothing is granted that was not granted before.
 - Any value stored in those bits before the upgrade is cleared first. Nothing read those bits before this release.
-- It adds a column named `inactive_any_rank` to the role, channel override and category override tables, and tightens their CHECK constraints.
+- It adds a column named `inactive_any_rank` to the role, channel override and category override tables.
+- It widens the four override catalog CHECK constraints to admit the new bits. It adds CHECK constraints: a live "any rank" bit needs its base permission, and no deny holds one. Other new CHECK constraints cover the new column.
 - It takes a short exclusive lock on the role and override tables (3 s lock timeout). The tables are small, so the lock is brief.
 
-If the lock times out, the migration rolls back whole and the control plane refuses to boot on a dirty version. Recover with `migrate -command=force -force-version=209` (the migration before 000211), then boot again. The recovery rule is in the migrations rules.
+If the lock times out, the migration rolls back whole, so nothing is lost. Flags that an earlier rollback saved stay in `any_rank_rollback_state`. The control plane then refuses to boot on a dirty version. Find what held the lock before you try the update again. A self-host install has no supported way to clear the dirty version in place (see below). On a self-host install, recover the prior release from its pre-update captures, as for a rollback.
 
-A rollback past this release is stop-start too. Do these four steps:
+Operators who run `cmd/migrate` from a source tree clear the dirty version in place:
 
-1. Stop the control plane.
-2. From a checkout of this release, in `services/control-plane`, run `go run ./cmd/migrate -command=down -steps=<k>` (or a `migrate` binary built from that checkout) with the control plane's environment. `cmd/migrate` loads the full control-plane configuration. `k` is the number of migrations this release adds above the older image's latest: this one, plus 000209 when the two ship together. In that case the 000209 rollback notes above also apply.
-3. Confirm that the older image's `migrations status` reads `current <n>`.
-4. Start the older image.
+1. Find and stop what held the lock.
+2. In `services/control-plane` of the checkout of this release, run `go run ./cmd/server migrations status` with `DATABASE_URL` set. It must print `dirty 211`. If it prints another version, a different migration failed. Use the recovery notes of that migration.
+3. Confirm that `roles` has no `inactive_any_rank` column. This shows that nothing of 000211 committed. If the column is there, the upgrade committed: force 211 in step 5, not `<p>`.
+4. Find `<p>`, the migration just before 000211. It is the highest number below 211 among the `.up.sql` files in `services/control-plane/migrations`. With no 000210, it is 209.
+5. In `services/control-plane`, move any `.env` file aside and set the full environment. Steps 5 and 6 of the source-tree rollback below say how. Then run `go run ./cmd/migrate -command=force -force-version=<p>`.
+6. Put the `.env` file back if you moved it. Then boot the control plane again.
 
-The down saves every flag in a table named `any_rank_rollback_state`, leaves it in place, and the next upgrade puts each flag back, so a rollback loses no setting. Run that upgrade against the same database with the control plane's own settings: an upgrade that does not find the table gives "Move any rank" to every role that has Move Members. One exception: on a channel that follows its category, an override that still carries the legacy Administrator permission gets its category's "any rank" settings only after the Administrator override cleanup has removed that permission.
+The self-host image ships no `migrate` binary. The self-host Compose overlay removes the Postgres port that the base Compose file publishes. The control plane's `DATABASE_URL` names the host `postgres`, which resolves only on the Compose network. So there is no supported in-place down on a self-host install. To roll back past this release there, do these steps:
+
+1. On the host of this release, run `concord-selfhost stop`. Keep that host and its volumes as they are until the recovery passes its checks.
+2. Recover the prior release in a fresh database. Follow [Restoring onto a new host](#restoring-onto-a-new-host) with the matched pre-update captures from the [coordinated recovery set](#capturing-a-coordinated-recovery-set). The restore starts the stack itself.
+3. Confirm that `roles` has no `inactive_any_rank` column.
+4. If the latest migration of the prior release is below 000209, also confirm that `permission_override_strip_receipts` is absent. The 000209 notes ask for this check.
+5. Tell users that the instance is back only after steps 3 and 4 pass.
+
+This loses every change made after those captures, including every "any rank" setting. The next upgrade finds no saved flags. So it again gives "Move any rank" to every role that has Move Members. Clear it again on any role that should not have it.
+
+Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. The published v0.4.0 is the first such release. Check a checkout of the older release: its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher. Run `git fetch --tags --force` first, because the `v0.4.0` tag was moved.
+
+The 000206 and 000208 downs refuse if a message exists, or if one was stored or deleted after 000206 ran. The 000206 down also refuses once the message ID reservation backfill has run. To reach a release older than 000209, recover it in a fresh database as above. This rollback is stop-start too:
+
+1. Get the control-plane image of the older release. Steps 3, 7 and 8 run it.
+2. Stop the control plane.
+3. In the older image, run `./main migrations status` with `DATABASE_URL` set. It prints `ahead <current> <latest>`. `<latest>` is the latest migration of that image. If it prints `current <latest>`, the rollback is done: go to step 7.
+4. In `services/control-plane` of the checkout of this release, look in `migrations` for the `.up.sql` numbered `<current>`. If it is missing, use a checkout of a release that holds it. Then count `k`. It is the number of `.up.sql` files in `migrations` numbered above `<latest>` and at most `<current>`. Never run step 6 with a `k` of 0: `cmd/migrate` runs one down for it.
+5. Look for a `.env` file in the same directory. If there is one, move it aside until step 7. `cmd/migrate` fills each variable that you did not set from it, `DATABASE_URL` included.
+6. In the same directory, run `go run ./cmd/migrate -command=down -steps=<k>`. Give it the full environment of the control plane. `cmd/migrate` loads and checks the full control-plane configuration. With `ENVIRONMENT` unset or `production`, `DATABASE_URL` alone is not enough. A `migrate` binary built from this checkout also works if you run it from the same directory.
+7. In the older image, run `./main migrations status` again. It must print `current <latest>`. Put the `.env` file back if you moved it.
+8. Start the older image.
+
+If a down fails, for example on its 3 s lock timeout, check the status in the older image. If it prints `ahead`, the down did not start, or it stopped between two migrations. Fix the cause. Then start again at step 3. If it prints `dirty <v>`, `<v>` is the version below the migration whose down failed. Usually nothing of that down is kept, and the schema still holds that migration. Then force its own number, not `<v>`. Use `-command=force -force-version=` with the environment of step 6. For 000211, look at `roles` first:
+
+- If `roles` still has `inactive_any_rank`, force 211.
+- If the column is gone and `any_rank_rollback_state` exists, the down committed, but its version write failed. Force `<v>`.
+
+Fix the cause. Then start again at step 3, because an earlier down of the same run can have completed. If step 3 prints `current <latest>`, go to step 7.
+
+The down saves every flag in a table named `any_rank_rollback_state` and leaves the table in place. The next upgrade puts each flag back on the role or override that it came from. Run that upgrade against the same database with the control plane's own settings. An upgrade that does not find the table gives "Move any rank" to every role that has Move Members. These steps lose no flag, with these exceptions:
+
+- A role or override created again while the database is rolled back has a new id. Its flags do not come back.
+- A role created while the database is rolled back gets "Move any rank" if it has Move Members. Clear it where it is not wanted.
+- A channel that follows its category takes its flags from the category override. If that category override was created again, neither gets flags back.
+- On a channel that follows its category, an override can still hold the legacy Administrator permission. That override keeps fewer flags than its category. It gets the "any rank" settings of the category after two events. First, the Administrator override cleanup removes that permission. Then a change to the overrides of the category copies them to the channel again.
