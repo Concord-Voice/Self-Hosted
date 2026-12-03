@@ -363,7 +363,7 @@ func closedWithin(conn net.Conn, d time.Duration) bool {
 	_ = conn.SetReadDeadline(time.Now().Add(d))
 	_, err := io.Copy(io.Discard, conn)
 	var ne net.Error
-	return err == nil || !(errors.As(err, &ne) && ne.Timeout())
+	return err == nil || !errors.As(err, &ne) || !ne.Timeout()
 }
 
 // A client that stalls mid-body on a route that refuses without reading must
