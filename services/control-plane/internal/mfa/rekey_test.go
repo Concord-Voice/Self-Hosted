@@ -208,6 +208,80 @@ func TestRekey_CASGuardSkipsConcurrentlyRewrittenRow(t *testing.T) {
 	assert.Equal(t, newCT, enc, "concurrent rewrite must win")
 }
 
+// A CAS loss that leaves the row under the retired key (a confirmation keeps
+// key_version) must not read as convergence: the run reports it as Skipped and
+// the final count reports it as Pending, with no Failed row. A test trigger that
+// cancels the UPDATE for this one user gives the CAS loss deterministically.
+func TestRekey_SkippedRowStillUnderRetiredKeyIsPending(t *testing.T) {
+	ts := setupTS(t)
+	ring := rotatedRing(t)
+	uid := seedSealedRow(t, ts, v1OnlyRing(t), "rekeyskippending", "JBSWY3DPEHPK3PXP")
+
+	dropAll := func() {
+		for _, stmt := range []string{
+			`DROP TRIGGER IF EXISTS zz_rekey_cancel_update ON user_mfa_totp`,
+			`DROP FUNCTION IF EXISTS rekey_cancel_update()`,
+			`DROP TABLE IF EXISTS rekey_cancel_target`,
+		} {
+			_, dropErr := ts.DB.Exec(stmt)
+			assert.NoError(t, dropErr)
+		}
+	}
+	dropAll()
+	t.Cleanup(dropAll)
+	_, err := ts.DB.Exec(`CREATE TABLE rekey_cancel_target (user_id uuid PRIMARY KEY)`)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`INSERT INTO rekey_cancel_target (user_id) VALUES ($1)`, uid)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`CREATE FUNCTION rekey_cancel_update() RETURNS trigger
+		LANGUAGE plpgsql AS $$ BEGIN
+			IF EXISTS (SELECT 1 FROM rekey_cancel_target WHERE user_id = OLD.user_id) THEN RETURN NULL; END IF;
+			RETURN NEW;
+		END $$`)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`CREATE TRIGGER zz_rekey_cancel_update BEFORE UPDATE ON user_mfa_totp
+		FOR EACH ROW EXECUTE FUNCTION rekey_cancel_update()`)
+	require.NoError(t, err)
+
+	res, err := mfa.Rekey(context.Background(), ts.DB, ring, 100, false)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, res.Skipped, 1, "the cancelled write must count as a CAS loss")
+	assert.GreaterOrEqual(t, res.Pending, 1, "the skipped row still needs the retired key")
+	for _, f := range res.Failed {
+		assert.NotEqual(t, uid, f.UserID, "a CAS loss is not a failed row")
+	}
+
+	var ver int
+	require.NoError(t, ts.DB.QueryRow(`SELECT key_version FROM user_mfa_totp WHERE user_id = $1`, uid).Scan(&ver))
+	assert.Equal(t, 1, ver)
+}
+
+// The first page has no cursor predicate, so a row keyed by the nil uuid is
+// rekeyed like any other.
+func TestRekey_NilUUIDRowConverges(t *testing.T) {
+	ts := setupTS(t)
+	ring := rotatedRing(t)
+	const nilID = "00000000-0000-0000-0000-000000000000"
+	_, err := ts.DB.Exec(`INSERT INTO users (id, email, username, password_hash) VALUES ($1, 'rekey-nil@example.test', 'rekeynil', 'x')`, nilID)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, delErr := ts.DB.Exec(`DELETE FROM users WHERE id = $1`, nilID)
+		assert.NoError(t, delErr)
+	})
+	ct, nonce, ver, err := v1OnlyRing(t).Seal([]byte("JBSWY3DPEHPK3PXP"))
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed)
+		VALUES ($1, $2, $3, $4, TRUE, TRUE)`, nilID, ct, nonce, ver)
+	require.NoError(t, err)
+
+	_, err = mfa.Rekey(context.Background(), ts.DB, ring, 100, false)
+	require.NoError(t, err)
+
+	var got int
+	require.NoError(t, ts.DB.QueryRow(`SELECT key_version FROM user_mfa_totp WHERE user_id = $1`, nilID).Scan(&got))
+	assert.Equal(t, 2, got, "the nil-uuid row must not be skipped by the first page")
+}
+
 // --- #3680 PR1: Rekey under migration 000189's material trigger ---
 
 // rekeyLegacyProvenance marks the seeded row as a legacy credential with known

@@ -12,10 +12,15 @@
 //	mfa-rekey --dry-run     # count rows pending re-encryption
 //	mfa-rekey               # re-seal them under the active version
 //
-// Exit status: 0 on convergence; 1 if any row remains under a non-active key,
-// could not be decrypted (those rows are reported on stderr and left
-// untouched), or the run aborted (its partial result, failed rows included, is
-// still printed); 2 on usage errors.
+// Exit status of a live run: 0 on convergence; 1 if any row remains under a
+// non-active key, could not be decrypted (those rows are reported on stderr and
+// left untouched), or the run aborted (its partial result, failed rows
+// included, is still printed); 2 on usage errors. Re-run until it exits 0, and
+// retire the old key only after that.
+//
+// --dry-run is a report, not a convergence check: it exits 0 whenever the count
+// succeeds, however many rows are pending. Gate key retirement on a live run's
+// exit status, never on a dry run's.
 package main
 
 import (
@@ -47,10 +52,9 @@ func main() {
 
 // runMain is the testable orchestration behind main: parse flags, build the
 // keyring, connect, run the backfill, report. It returns the process exit code
-// (0 converged, 1 rows remain, some rows failed, or the run aborted, 2
-// setup/usage error)
-// instead of calling os.Exit, so an integration test can drive it against a
-// real DB. Setup errors go to stderr — never key material.
+// (0 converged or dry run counted, 1 rows remain, some rows failed, or the run
+// aborted, 2 setup/usage error) instead of calling os.Exit, so an integration
+// test can drive it against a real DB. Setup errors go to stderr — never key material.
 func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("mfa-rekey", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -101,6 +105,9 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if !opts.DryRun {
 			_, _ = fmt.Fprintln(stdout, "rekey aborted; partial result:")
 			_ = report(res, false, ring.ActiveVersion(), stdout, stderr)
+			// The aborted run never reached its convergence check, so the
+			// partial result says nothing about how many rows remain.
+			_, _ = fmt.Fprintln(stderr, "PENDING: unknown (run aborted before the convergence check); re-run mfa-rekey")
 		}
 		_, _ = fmt.Fprintf(stderr, "rekey: %v\n", err)
 		return 1
@@ -133,12 +140,14 @@ func report(res mfa.RekeyResult, dryRun bool, activeVersion int, stdout, stderr 
 		_, _ = fmt.Fprintf(stdout, "dry-run: %d row(s) pending re-encryption to version %d\n", res.Scanned, activeVersion)
 		return 0
 	}
-	_, _ = fmt.Fprintf(stdout, "rekeyed %d, skipped %d (concurrent rewrite), failed %d\n", res.Rekeyed, res.Skipped, len(res.Failed))
+	_, _ = fmt.Fprintf(stdout, "rekeyed %d, skipped %d (changed concurrently), failed %d\n", res.Rekeyed, res.Skipped, len(res.Failed))
 	for _, f := range res.Failed {
 		_, _ = fmt.Fprintf(stderr, "FAILED user=%s sealed_version=%d: %v\n", f.UserID, f.SealedVersion, f.Err)
 	}
 	if res.Pending > 0 {
-		_, _ = fmt.Fprintf(stderr, "PENDING: %d row(s) still require a non-active key\n", res.Pending)
+		_, _ = fmt.Fprintf(stderr,
+			"PENDING: %d row(s) still require a non-active key (includes the %d FAILED above); re-run mfa-rekey and do not retire the old key until this is 0\n",
+			res.Pending, len(res.Failed))
 	}
 	if res.Pending > 0 || len(res.Failed) > 0 {
 		return 1

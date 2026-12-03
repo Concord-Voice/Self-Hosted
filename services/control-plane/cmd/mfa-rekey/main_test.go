@@ -82,7 +82,19 @@ func TestReport_PendingRowsExitNonZero(t *testing.T) {
 	code := report(mfa.RekeyResult{Skipped: 1, Pending: 1}, false, 2, &out, &errOut)
 	assert.Equal(t, 1, code)
 	assert.Contains(t, out.String(), "skipped 1")
-	assert.Contains(t, errOut.String(), "PENDING: 1 row(s) still require a non-active key")
+	assert.Contains(t, errOut.String(), "PENDING: 1 row(s) still require a non-active key (includes the 0 FAILED above)")
+	assert.Contains(t, errOut.String(), "do not retire the old key until this is 0")
+}
+
+func TestReport_FailedRowsCountedInPending(t *testing.T) {
+	var out, errOut bytes.Buffer
+	res := mfa.RekeyResult{
+		Pending: 2,
+		Failed:  []mfa.RekeyFailure{{UserID: "11111111-1111-1111-1111-111111111111", SealedVersion: 3, Err: errors.New("no key")}},
+	}
+	code := report(res, false, 2, &out, &errOut)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, errOut.String(), "PENDING: 2 row(s) still require a non-active key (includes the 1 FAILED above)")
 }
 
 func TestReport_FailuresExitNonZero(t *testing.T) {
@@ -144,6 +156,42 @@ func TestRunMain_DryRunAgainstDatabase(t *testing.T) {
 	code := runMain(context.Background(), []string{"--dry-run"}, &out, &errOut)
 	require.Equal(t, 0, code, "stderr: %s", errOut.String())
 	assert.Contains(t, out.String(), "pending re-encryption to version")
+}
+
+// TestRunMain_PendingRowsExitsOne drives a completed live run end to end: one row
+// sealed under a key in no ring stays pending, so the command exits 1 with the
+// PENDING line, and the run did not abort.
+func TestRunMain_PendingRowsExitsOne(t *testing.T) {
+	const (
+		activeKey = "0202020202020202020202020202020202020202020202020202020202020202"
+		pendingID = "33333333-3333-3333-3333-333333333333"
+	)
+	db, _ := testdb.SetupTestDB(t)
+
+	t.Setenv("MFA_ENCRYPTION_KEY", activeKey)
+	t.Setenv("MFA_ENCRYPTION_KEY_VERSION", "2")
+	t.Setenv("MFA_ENCRYPTION_KEYS_RETIRED", "")
+
+	_, err := db.Exec(`INSERT INTO users (id, email, username, password_hash) VALUES ($1, $2, $3, 'x')`,
+		pendingID, "rekey-"+pendingID+"@example.test", "rk"+pendingID[:8])
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, removeErr := db.Exec(`DELETE FROM users WHERE id = $1`, pendingID)
+		assert.NoError(t, removeErr)
+	})
+	_, err = db.Exec(`INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed)
+		VALUES ($1, $2, $3, 3, TRUE, TRUE)`, pendingID, []byte("sealed-under-nothing"), []byte("nonce"))
+	require.NoError(t, err)
+
+	var out, errOut bytes.Buffer
+	code := runMain(context.Background(), nil, &out, &errOut)
+
+	assert.Equal(t, 1, code, "pending rows must exit non-zero; stderr: %s", errOut.String())
+	assert.Contains(t, errOut.String(), "FAILED user="+pendingID+" sealed_version=3")
+	assert.Contains(t, errOut.String(), "PENDING: ")
+	assert.Contains(t, errOut.String(), "do not retire the old key until this is 0")
+	assert.NotContains(t, out.String(), "rekey aborted")
+	assert.NotContains(t, errOut.String(), "rekey: ")
 }
 
 // TestRunMain_AbortedRunPrintsPartialResultAndExitsOne drives an aborted live run
@@ -211,7 +259,8 @@ func TestRunMain_AbortedRunPrintsPartialResultAndExitsOne(t *testing.T) {
 
 	assert.Equal(t, 1, code, "an aborted run must exit non-zero; stderr: %s", errOut.String())
 	assert.Contains(t, out.String(), "rekey aborted; partial result:")
-	assert.Contains(t, out.String(), "rekeyed 0, skipped 0 (concurrent rewrite), failed 1")
+	assert.Contains(t, out.String(), "rekeyed 0, skipped 0 (changed concurrently), failed 1")
+	assert.Contains(t, errOut.String(), "PENDING: unknown (run aborted before the convergence check)")
 	assert.Contains(t, errOut.String(), "FAILED user="+failedID+" sealed_version=3")
 	assert.Contains(t, errOut.String(), "rekey: ")
 	assert.Contains(t, errOut.String(), "rewrap exemption not applied")
