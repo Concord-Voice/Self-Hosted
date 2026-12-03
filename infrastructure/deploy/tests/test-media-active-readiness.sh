@@ -32,7 +32,8 @@ privacy_defaults_refuse_foreign_control_plane() { :; }
 activity_history_stop_control_plane() { :; }
 privacy_defaults_require_local_control_plane_drained() { :; }
 managed_compose_mutate() {
-  [[ "${!#}" == control-plane ]] || return 1
+  while (( $# > 1 )); do shift; done
+  [[ "${1:-}" == control-plane ]] || return 1
   record replace-control-plane
 }
 voice_enforcement_rollout_wait_control_plane() { record control-plane-ready; }
