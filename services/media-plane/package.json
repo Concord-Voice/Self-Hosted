@@ -29,7 +29,7 @@
     "jsonwebtoken": "^9.0.3",
     "mediasoup": "^3.32.2",
     "nats": "^2.29.3",
-    "redis": "^6.3.1",
+    "redis": "^6.4.0",
     "socket.io": "^4.8.4",
     "tar": "file:./stubs/mediasoup-tar-compat",
     "tar-v8": "npm:tar@8.0.5",
