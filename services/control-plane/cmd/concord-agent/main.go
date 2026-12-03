@@ -129,13 +129,7 @@ func run() int {
 		log.Printf("concord-agent: startup failed: %v", err)
 		return 1
 	}
-	srv := &http.Server{
-		Handler:           agent,
-		ConnContext:       hostagent.PeerConnContext,
-		ReadHeaderTimeout: 5 * time.Second,
-		MaxHeaderBytes:    8 << 10,
-		IdleTimeout:       60 * time.Second,
-	}
+	srv := newAgentServer(agent)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	configureAlerts(ctx, agent)
@@ -175,6 +169,19 @@ func run() int {
 		return exitTrustReady
 	}
 	return 0
+}
+
+func newAgentServer(agent http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           agent,
+		ConnContext:       hostagent.PeerConnContext,
+		ReadHeaderTimeout: 5 * time.Second,
+		// Bound body reads, including net/http's post-handler drain for
+		// rejected methods and bodyless GETs.
+		ReadTimeout:       30 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+		IdleTimeout:       60 * time.Second,
+	}
 }
 
 // configureAlerts installs the out-of-band alert destination. The alert is the

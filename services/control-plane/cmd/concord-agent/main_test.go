@@ -326,6 +326,13 @@ func TestStartSetupSkipsAnInstalledHost(t *testing.T) {
 	}
 }
 
+func TestNewAgentServerSetsReadTimeout(t *testing.T) {
+	server := newAgentServer(http.NotFoundHandler())
+	if server.ReadTimeout != 30*time.Second {
+		t.Fatalf("read timeout %v, want 30s", server.ReadTimeout)
+	}
+}
+
 func TestNewSetupServerSetsWriteTimeout(t *testing.T) {
 	server := newSetupServer(http.NotFoundHandler())
 	if server.WriteTimeout != setupWriteTimeout {
