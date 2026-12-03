@@ -3872,11 +3872,15 @@ paths:
           description: >-
             Invalid channel ID, or `{"error":"Invalid target"}` when `target_type` is not `user` or
             `role`, `target_id` is not a canonical lower-case UUID, or either parameter is missing
-            or repeated. Nothing is read.
+            or repeated. Nothing is read. After authorization, a voice channel's chat gets
+            `linked_voice_chat: true`: the chat uses its voice channel's permissions, so read the
+            voice channel instead.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                - $ref: '#/components/schemas/LinkedVoiceChatError'
+                - $ref: '#/components/schemas/Error'
         '403':
           description: Insufficient permissions, the same body as `GET /channels/{id}/overrides`
           content:

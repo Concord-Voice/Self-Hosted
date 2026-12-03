@@ -609,6 +609,27 @@ func TestEffectiveOverrides_Channel_StoreFaultIs500(t *testing.T) {
 	})
 }
 
+// A linked chat has no permissions of its own (#467, D8): its values are its
+// voice channel's, so the endpoint refuses it with the override writes' 400.
+// The refusal comes after the list GET's authorization, so a caller without
+// access gets the 403 and cannot tell which channel is a chat.
+func TestEffectiveOverrides_Channel_LinkedChatRefusedAfterAuthorization(t *testing.T) {
+	lf := newLinkedChatFixture(t)
+	f := effFixture{ts: lf.ts, owner: lf.owner, member: lf.member, serverID: lf.serverID}
+	target := f.addMember(t)
+	path := effectiveURL(channelEffectivePath(lf.chatID), "user", target.ID)
+
+	w := f.get(path, lf.member.AccessToken)
+	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+
+	w = f.get(path, lf.owner.AccessToken)
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.JSONEq(t, `{"error":"A voice channel's chat uses its voice channel's permissions","linked_voice_chat":true}`, w.Body.String())
+
+	w = f.get(effectiveURL(channelEffectivePath(lf.voiceID), "user", target.ID), lf.owner.AccessToken)
+	assert.Equal(t, http.StatusOK, w.Code, "CONTROL: the chat's voice channel answers: %s", w.Body.String())
+}
+
 // The category endpoint is server-scoped like the category list GET: channel
 // bit 30 on a child channel does not open it, and nothing about the target is
 // read before the refusal.

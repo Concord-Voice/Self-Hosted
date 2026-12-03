@@ -244,7 +244,8 @@ func (h *Handler) GetChannelOverrideEffective(c *gin.Context) {
 	}
 
 	var serverID, channelType string
-	err = h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType)
+	var linkedChat bool
+	err = h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, COALESCE(type, ''), linked_voice_channel_id IS NOT NULL FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType, &linkedChat)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return
@@ -256,6 +257,14 @@ func (h *Handler) GetChannelOverrideEffective(c *gin.Context) {
 	}
 
 	if !h.authorizeChannelOverrideRead(c, serverID, channelID, userID) {
+		return
+	}
+	// A linked chat's values are its voice channel's (#467, D8), so the chat's
+	// own empty rows would preview wrong values. Refused after authorization,
+	// like the override writes. One stage is enough: the link column is
+	// written only by INSERT, so this read cannot go stale.
+	if linkedChat {
+		respondLinkedVoiceChat(c)
 		return
 	}
 	h.respondEffectiveValues(c, serverID, target, effectiveScope{id: channelID, set: OverridablePermissionsForChannelType(channelType)})
