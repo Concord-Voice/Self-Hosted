@@ -470,7 +470,7 @@ func topLevelKeys(b []byte) (map[string]json.RawMessage, error) {
 	if _, err := dec.Token(); err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
 		return nil, errors.New("trailing data after the object")
 	}
 	return out, nil

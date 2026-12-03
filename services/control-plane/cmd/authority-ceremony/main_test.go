@@ -831,8 +831,10 @@ func TestMakeAnchorsRefuses(t *testing.T) {
 			`unknown field "PRIMARY_A"`},
 		"a key given twice": {[]byte(strings.Replace(string(anchorsJSON(t, id, keys)), `{`, `{"primary_a":"00",`, 1)),
 			"primary_a is given twice"},
-		"trailing data": {append(anchorsJSON(t, id, keys), []byte(`{}`)...), "trailing data"},
-		"not an object": {[]byte(`[]`), "not a JSON object"},
+		"trailing data":            {append(anchorsJSON(t, id, keys), []byte(`{}`)...), "trailing data"},
+		"trailing closing bracket": {append(anchorsJSON(t, id, keys), []byte(`]["ignored"]`)...), "trailing data"},
+		"trailing closing brace":   {append(anchorsJSON(t, id, keys), []byte(`}{"ignored":true}`)...), "trailing data"},
+		"not an object":            {[]byte(`[]`), "not a JSON object"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
