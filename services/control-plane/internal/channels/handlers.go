@@ -1271,13 +1271,55 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 		return
 	}
 	if err != nil {
+		h.log.Error("Failed to update channel", "failure_class", "channel_update_failed", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
 		return
 	}
 
 	h.log.Info("Channel updated", "channel_id", channelID, "user_id", userID)
+	h.auditChannelChange(c.Request.Context(), serverID, userID, channelID, "channel_updated",
+		map[string]interface{}{"requested_fields": updateChannelRequestedFields(req)})
 	h.broadcastChannelUpdated(channel)
 	c.JSON(http.StatusOK, gin.H{"channel": channel})
+}
+
+// updateChannelRequestedFields names the fields an UpdateChannel request set,
+// for its audit row: name and type always, the optional ones when present.
+func updateChannelRequestedFields(req UpdateChannelRequest) []string {
+	fields := []string{"name", "type"}
+	if req.Emoji != nil {
+		fields = append(fields, "emoji")
+	}
+	if req.AudioQualityTier != nil {
+		fields = append(fields, "audio_quality_tier")
+	}
+	if req.GroupID != nil {
+		fields = append(fields, "group_id")
+	}
+	return fields
+}
+
+// auditChannelChange writes a channel PATCH, DELETE or expiration audit row
+// after a confirmed commit (#477), through the rbac audit writer, best-effort.
+// authority is "server" when the actor's server-scope permissions hold Manage
+// Channels or Administrator, "channel" when they do not, and "unknown" when
+// they cannot be read.
+// ponytail: authority is read after the commit, so a demotion in between can
+// label a server-authorized change "channel"; return the transaction's own
+// decision from authorizeManageChannelsTx if the audit needs to be exact.
+func (h *Handler) auditChannelChange(ctx context.Context, serverID, userID, channelID, action string, metadata map[string]interface{}) {
+	if h.authority == nil {
+		return
+	}
+	authority := "unknown"
+	if perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, userID, ""); err == nil {
+		authority = "channel"
+		if perms&(rbac.PermAdministrator|rbac.PermManageChannels) != 0 {
+			authority = "server"
+		}
+	}
+	metadata["authority"] = authority
+	h.authority.AuditChannelChange(ctx, serverID, userID, channelID, action, metadata)
 }
 
 // normalizeUpdateChannelGroupID makes all UUID spellings accepted by the
@@ -1308,6 +1350,7 @@ func (h *Handler) admitUpdateChannel(c *gin.Context, userID, channelID string, r
 		return "", channelAuthorityState{}, false
 	}
 	if err != nil {
+		h.log.Error("Failed to look up channel server", "failure_class", "channel_server_lookup", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
 		return "", channelAuthorityState{}, false
 	}
@@ -1318,7 +1361,7 @@ func (h *Handler) admitUpdateChannel(c *gin.Context, userID, channelID string, r
 		return "", channelAuthorityState{}, false
 	}
 	if err != nil {
-		h.log.Error("Failed to read channel authority state", "error", err)
+		h.log.Error("Failed to read channel authority state", "failure_class", "channel_authority_state_read", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
 		return "", channelAuthorityState{}, false
 	}
@@ -1789,10 +1832,23 @@ func (h *Handler) refuseManageChannelsOnPool(ctx context.Context, serverID, user
 			return nil
 		}
 		if !holdsManageChannels(serverPerms, channelPerms, serverScoped) {
-			return h.manageChannelsRefusal(ctx, h.db, serverID, userID, channelID, serverPerms, serverScoped)
+			err := h.manageChannelsRefusal(ctx, h.db, serverID, userID, channelID, serverPerms, serverScoped)
+			if isRefusalReadFailure(err) {
+				// Ruling 5: a refusal probe that cannot read only fails to
+				// choose a refusal; the transaction decides and answers.
+				return nil
+			}
+			return err
 		}
 	}
 	return nil
+}
+
+// isRefusalReadFailure reports whether err is the 500 *stepup.Error a
+// refusal probe returns when it cannot read.
+func isRefusalReadFailure(err error) bool {
+	var stepErr *stepup.Error
+	return errors.As(err, &stepErr) && stepErr.Status == http.StatusInternalServerError
 }
 
 // cachedPermissions is a pooled pre-check's read of the cached, masked
@@ -1804,7 +1860,7 @@ func (h *Handler) cachedPermissions(ctx context.Context, serverID, userID, chann
 		return 0, true
 	}
 	if err != nil {
-		h.log.Warn(logMsgFailedCheckPermissions, "error", err)
+		h.log.Warn(logMsgFailedCheckPermissions, "failure_class", "manage_channels_precheck_read", "error", err)
 		return 0, false
 	}
 	return perms, true
@@ -1840,15 +1896,21 @@ type permissionQuerier interface {
 // would lift every half that failed. A group move refused at server scope is
 // judged at server scope first: a member whose bit 3 exists only on the
 // channel cannot gain it there by enrolling, so they get the generic 403.
-// The channel half is then channelManageChannelsDenial's.
+// The channel half is then channelManageChannelsDenial's. When the server
+// half is judged, the channel half runs too whatever the server half answered,
+// and the answer is chosen afterwards: the statements a refusal makes must not
+// depend on whether the server enforces MFA (#1240 equal work).
 func (h *Handler) manageChannelsRefusal(
 	ctx context.Context, q permissionQuerier, serverID, userID, channelID string,
 	serverPerms rbac.Permission, serverScoped bool,
 ) error {
 	if serverScoped && serverPerms&rbac.PermManageChannels == 0 {
-		if err := manageChannelsDenial(ctx, q, serverID, "", userID); !isEnrollmentRefusal(err) {
-			return err
+		serverErr := manageChannelsDenial(ctx, q, serverID, "", userID)
+		channelErr := h.channelManageChannelsDenial(ctx, q, serverID, channelID, userID)
+		if !isEnrollmentRefusal(serverErr) {
+			return serverErr
 		}
+		return channelErr
 	}
 	return h.channelManageChannelsDenial(ctx, q, serverID, channelID, userID)
 }
@@ -2041,6 +2103,7 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	h.authority.CompleteChannelAuthorityMutation(ctx, serverID, []string{channelID}, plan)
 
 	h.log.Info("Channel deleted", "channel_id", channelID, "user_id", userID)
+	h.auditChannelChange(ctx, serverID, userID, channelID, "channel_deleted", map[string]interface{}{})
 
 	h.broadcastChannelDeleted(serverID, channelID)
 
@@ -2180,7 +2243,7 @@ func (h *Handler) deleteChannelScopeOnPool(ctx context.Context, channelID string
 		linked, err = scanChannelIDs(rows, "linked text channels")
 	}
 	if err != nil {
-		h.log.Warn("Failed to read linked text channels", "error", err)
+		h.log.Warn("Failed to read linked text channels", "failure_class", "delete_channel_linked_read", "error", err)
 	}
 	return append([]string{channelID}, linked...)
 }

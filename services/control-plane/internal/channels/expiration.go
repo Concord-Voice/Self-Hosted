@@ -108,6 +108,8 @@ func (h *Handler) UpdateExpiration(c *gin.Context) {
 	// either can arrive first. The issue order is pinned by
 	// TestChannelExpiration_PolicyIsAnnouncedWhileTheDueDeletionIsStillHeld.
 	h.settleChannelGate(c.Request.Context(), outcome, confirm, userID)
+	h.auditChannelChange(c.Request.Context(), serverID, userID, channelID, "channel_expiration_updated",
+		map[string]interface{}{"requested_fields": []string{"expiration"}})
 	h.broadcastChannelExpirationEvent(channelID, userID, staged, policy)
 	// The deletion and the backfill share one deadline measured from the
 	// handler's start, so the response still goes out inside the server's
@@ -232,7 +234,7 @@ func (h *Handler) respondChannelExpirationAuthority(c *gin.Context, err error) {
 	case errors.Is(err, rbac.ErrNotMember):
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 	default:
-		h.log.Error("Failed to resolve channel expiration permission", "error", err)
+		h.log.Error("Failed to resolve channel expiration permission", "failure_class", "channel_expiration_authority_resolve", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
 	}
 }

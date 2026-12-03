@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/lib/pq"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
@@ -222,12 +223,42 @@ const errMsgChannelPermissionsSynced = "Channel permissions are synced with its 
 // Its text is always errDelegationCheckFailed's: the cause can echo a request
 // value (uuid.Parse prints its input), and the routes log the error they get.
 // Unwrap keeps the cause's class, so a lost membership still maps to the 403
-// and a lock conflict to the busy refund.
-type delegationCheckFailure struct{ cause error }
+// and a lock conflict to the busy refund. class names the read that failed,
+// as a fixed failure_class for the route's log (logArgs).
+type delegationCheckFailure struct {
+	class string
+	cause error
+}
 
 func (e delegationCheckFailure) Error() string { return errDelegationCheckFailed.Error() }
 
 func (e delegationCheckFailure) Unwrap() []error { return []error{errDelegationCheckFailed, e.cause} }
+
+// logArgs is what a route logs for the failure: its fixed failure_class and,
+// for a database error, the SQLSTATE. Never the cause's text, which can echo
+// a request value.
+func (e delegationCheckFailure) logArgs() []any {
+	args := []any{"failure_class", e.class}
+	var pqErr *pq.Error
+	if errors.As(e.cause, &pqErr) {
+		args = append(args, "sqlstate", string(pqErr.Code))
+	}
+	return args
+}
+
+// delegatedRS5 is an EnrollmentDenial answer on the delegated path. A failed
+// read (its 500) becomes a delegationCheckFailure, as the bit-30 probe's
+// failure does, so one rule holds for every read that only chooses a refusal:
+// the pool falls through to the transaction, which answers 500 (ruling 5).
+func delegatedRS5(e *stepup.Error, class string) error {
+	if e == nil {
+		return nil
+	}
+	if e.Status == http.StatusInternalServerError {
+		return delegationCheckFailure{class: class, cause: e.Cause}
+	}
+	return e
+}
 
 const (
 	// delegatedRoleTargetSelect reads R7's facts in one statement: the target
@@ -319,7 +350,7 @@ func (h *Handler) decideDelegatedOverride(
 	beforeRaw, afterRaw, _, err := h.resolver.ChannelPermissionsWithCandidate(ctx, q, w.serverID, w.actorID, w.channelID,
 		&candidateOverride{targetType: w.targetType, targetID: w.targetID, next: w.next})
 	if err != nil {
-		return delegationCheckFailure{cause: err}
+		return delegationCheckFailure{class: "delegated_simulation", cause: err}
 	}
 	target, err := h.delegatedOverrideTarget(ctx, q, roleTargetQuery, w)
 	if err != nil {
@@ -344,11 +375,11 @@ func (h *Handler) delegatedOverrideTarget(
 	case "user":
 		actorID, err := requestid.Canonical(w.actorID)
 		if err != nil {
-			return target, delegationCheckFailure{cause: err}
+			return target, delegationCheckFailure{class: "delegated_target_id", cause: err}
 		}
 		subjectID, err := requestid.Canonical(w.targetID)
 		if err != nil {
-			return target, delegationCheckFailure{cause: err}
+			return target, delegationCheckFailure{class: "delegated_target_id", cause: err}
 		}
 		target.isActor = subjectID == actorID
 		if target.isActor {
@@ -359,14 +390,14 @@ func (h *Handler) delegatedOverrideTarget(
 			`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
 			w.serverID, subjectID,
 		).Scan(&member); err != nil {
-			return target, delegationCheckFailure{cause: err}
+			return target, delegationCheckFailure{class: "delegated_target_member", cause: err}
 		}
 		if !member {
 			return target, errDelegationR6TargetNotMember
 		}
 		hierarchyErr := h.resolver.CheckHierarchyTx(ctx, q, w.serverID, actorID, subjectID)
 		if hierarchyErr != nil && !errors.Is(hierarchyErr, ErrHierarchyViolation) {
-			return target, delegationCheckFailure{cause: hierarchyErr}
+			return target, delegationCheckFailure{class: "delegated_hierarchy", cause: hierarchyErr}
 		}
 		target.actorOutranks = hierarchyErr == nil
 	case "role":
@@ -376,7 +407,7 @@ func (h *Handler) delegatedOverrideTarget(
 			return target, errDelegationRoleNotOnServer
 		}
 		if err != nil {
-			return target, delegationCheckFailure{cause: err}
+			return target, delegationCheckFailure{class: "delegated_role_target", cause: err}
 		}
 	}
 	return target, nil
@@ -394,7 +425,7 @@ func readChannelOverridePriorBits(
 		return overrideBits{}, nil
 	}
 	if err != nil {
-		return overrideBits{}, delegationCheckFailure{cause: err}
+		return overrideBits{}, delegationCheckFailure{class: "delegated_prior_row", cause: err}
 	}
 	return overrideBits{allow: Permission(allow), deny: Permission(deny)}, nil
 }
@@ -414,7 +445,7 @@ func readChannelOverridePriorRowPreCheck(
 		return overrideBits{}, false, nil
 	}
 	if err != nil {
-		return overrideBits{}, false, delegationCheckFailure{cause: err}
+		return overrideBits{}, false, delegationCheckFailure{class: "delegated_prior_row", cause: err}
 	}
 	return overrideBits{allow: Permission(allow), deny: Permission(deny)}, supersedes, nil
 }
@@ -432,23 +463,21 @@ func readChannelOverridePriorRowPreCheck(
 // first, on every bit-30 denial, and the bit-30 EnrollmentDenial only when it
 // holds, as channelManageChannelsDenial orders them: the reads a denial makes
 // then depend on the actor's own permissions, never on whether the server
-// enforces MFA (A.7). A read failure in that check is a
-// delegationCheckFailure: the pool falls through, the transaction answers 500.
+// enforces MFA (A.7). A read failure in that check or in either
+// EnrollmentDenial is a delegationCheckFailure: the pool falls through, the
+// transaction answers 500.
 func (h *Handler) delegatedEntryDenial(ctx context.Context, q rowsQuerier, serverID, channelID, actorID string) error {
-	if e := EnrollmentDenial(ctx, q, serverID, "", actorID, PermManageChannels); e != nil {
-		return e
+	if err := delegatedRS5(EnrollmentDenial(ctx, q, serverID, "", actorID, PermManageChannels), "delegated_rs5_server_read"); err != nil {
+		return err
 	}
 	lifts, err := h.enrollmentCouldGrantManagePermissions(ctx, q, serverID, channelID, actorID)
 	if err != nil {
-		return delegationCheckFailure{cause: err}
+		return delegationCheckFailure{class: "delegated_rs5_probe", cause: err}
 	}
 	if !lifts {
 		return nil
 	}
-	if e := EnrollmentDenial(ctx, q, serverID, channelID, actorID, PermManageChannelPermissions); e != nil {
-		return e
-	}
-	return nil
+	return delegatedRS5(EnrollmentDenial(ctx, q, serverID, channelID, actorID, PermManageChannelPermissions), "delegated_rs5_channel_read")
 }
 
 // enrollmentCouldGrantManagePermissions reports whether the actor would hold
@@ -494,7 +523,7 @@ func (h *Handler) enrollmentCouldGrantManagePermissions(
 func (h *Handler) preCheckDelegatedChannel(ctx context.Context, serverID, actorID, channelID string) (Permission, error) {
 	actorMasked, err := h.resolver.GetEffectivePermissions(ctx, serverID, actorID, channelID)
 	if err != nil {
-		return 0, delegationCheckFailure{cause: err}
+		return 0, delegationCheckFailure{class: "delegated_entry_resolve", cause: err}
 	}
 	if lacksBit30(actorMasked) {
 		if err := h.delegatedEntryDenial(ctx, h.db, serverID, channelID, actorID); err != nil {
@@ -504,7 +533,7 @@ func (h *Handler) preCheckDelegatedChannel(ctx context.Context, serverID, actorI
 	}
 	var synced bool
 	if err := h.db.QueryRowContext(ctx, channelSyncedPreCheckQuery, channelID).Scan(&synced); err != nil {
-		return 0, delegationCheckFailure{cause: err}
+		return 0, delegationCheckFailure{class: "delegated_synced_read", cause: err}
 	}
 	if synced {
 		return 0, errChannelOverrideSynced
@@ -588,7 +617,7 @@ func (h *Handler) authorizeDelegatedEntryTx(
 ) (Permission, error) {
 	actorMasked, err := h.resolver.ResolveChannelPermissionsTx(ctx, tx, serverID, actorID, channelID)
 	if err != nil {
-		return 0, delegationCheckFailure{cause: err}
+		return 0, delegationCheckFailure{class: "delegated_entry_resolve", cause: err}
 	}
 	if lacksBit30(actorMasked) {
 		if err := h.delegatedEntryDenial(ctx, tx, serverID, channelID, actorID); err != nil {

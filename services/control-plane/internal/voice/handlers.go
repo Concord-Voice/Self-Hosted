@@ -970,8 +970,13 @@ func revalidateVoiceModAuthorityTx(
 			return errVoiceModPermission
 		}
 	}
-	if requireHierarchy && resolver.CheckHierarchyTx(ctx, tx, mod.serverID, actorID, mod.targetID) != nil {
-		return errVoiceModHierarchy
+	if requireHierarchy {
+		if err := resolver.CheckHierarchyTx(ctx, tx, mod.serverID, actorID, mod.targetID); err != nil {
+			if errors.Is(err, rbac.ErrHierarchyViolation) {
+				return errVoiceModHierarchy
+			}
+			return fmt.Errorf("revalidate voice moderation hierarchy: %w", err)
+		}
 	}
 	return nil
 }
@@ -985,7 +990,7 @@ func (h *Handler) respondVoiceModAuthorityTxError(c *gin.Context, err error, gen
 	case errors.Is(err, errVoiceModHierarchy):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgHierarchyViolation})
 	default:
-		h.log.Error(genericMsg, "error", err)
+		h.log.Error(genericMsg, "failure_class", "voice_mod_authority_revalidate", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": genericMsg})
 	}
 }
@@ -1987,7 +1992,7 @@ func (h *Handler) preflightRevokeChannelScope(c *gin.Context, serverID, actorID,
 		}
 		return true
 	}
-	if !hasAllPerms(perms, rbac.PermViewVoiceChannels|rbac.PermMoveMembers) {
+	if !h.poolHasVoiceModPerms(reqCtx, perms, serverID, actorID, channelID, rbac.PermViewVoiceChannels|rbac.PermMoveMembers) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return false
 	}
@@ -2020,7 +2025,7 @@ func (h *Handler) preflightMoveDestination(c *gin.Context, mod *voiceModContext,
 		}
 		return true
 	}
-	if !hasAllPerms(perms, moveDestinationRequired(mod.self)) {
+	if !h.poolHasVoiceModPerms(reqCtx, perms, mod.serverID, actorID, destID, moveDestinationRequired(mod.self)) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return false
 	}

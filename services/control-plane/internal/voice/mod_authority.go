@@ -76,9 +76,16 @@ func (h *Handler) authorizeVoiceModWith(c *gin.Context, p voiceModPreamble) *voi
 		return nil
 	}
 
-	if p.requireHierarchy && h.resolver.CheckHierarchy(c.Request.Context(), serverID, actorID, targetID) != nil {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgHierarchyViolation})
-		return nil
+	if p.requireHierarchy {
+		if err := h.resolver.CheckHierarchy(c.Request.Context(), serverID, actorID, targetID); err != nil {
+			if errors.Is(err, rbac.ErrHierarchyViolation) {
+				c.JSON(http.StatusForbidden, gin.H{"error": errMsgHierarchyViolation})
+				return nil
+			}
+			h.log.Error(errMsgFailedCheckPerms, "failure_class", "voice_mod_hierarchy_read", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPerms})
+			return nil
+		}
 	}
 
 	return &voiceModContext{serverID: serverID, targetID: targetID, skipServerScopePerm: p.skipServerScopePerm}
@@ -173,6 +180,27 @@ func sameVoiceModUser(actorID, canonicalTargetID string) bool {
 // an any-of test and must not be used for a multi-bit requirement.
 func hasAllPerms(p, required rbac.Permission) bool {
 	return p&rbac.PermAdministrator != 0 || p&required == required
+}
+
+// poolHasVoiceModPerms is the pooled preflights' test on perms, the actor's
+// cached, masked permissions on channelID. When hasAllPerms admits, it applies
+// resolveActorVoiceModChannelTx's rule on raw pool reads: a bit 62 that comes
+// from a channel override, not from the actor's roles, is dropped, so the pool
+// refuses what the transaction refuses (#477 Phase 8). A read error admits:
+// the pool only refuses, and the transaction stays the decision.
+func (h *Handler) poolHasVoiceModPerms(ctx context.Context, perms rbac.Permission, serverID, actorID, channelID string, required rbac.Permission) bool {
+	if !hasAllPerms(perms, required) {
+		return false
+	}
+	raw, err := h.resolver.RawChannelPermissions(ctx, h.db, serverID, actorID, channelID)
+	if err != nil || raw&rbac.PermAdministrator == 0 {
+		return true
+	}
+	base, err := rbac.RawRolePermissions(ctx, h.db, serverID, actorID)
+	if err != nil || base&rbac.PermAdministrator != 0 {
+		return true
+	}
+	return hasAllPerms(perms&(raw&^rbac.PermAdministrator), required)
 }
 
 // classifyVoiceChannelResolveErr maps a channel-scoped resolve error. It tests
