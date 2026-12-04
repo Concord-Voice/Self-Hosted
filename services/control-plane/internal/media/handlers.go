@@ -1876,9 +1876,12 @@ func (h *Handler) createProfileTier1UploadIntent(c *gin.Context, userID, profile
 	}
 	avatarPrefix := fmt.Sprintf("avatars/%s/", lockedUserID)
 	bannerPrefix := fmt.Sprintf("banners/%s/", lockedUserID)
-	// The range bounds use the byte immediately after '/' so the primary-key
-	// lookup is limited to immutable generations for this user, rather than
-	// scanning all permanent obligations. LIMIT keeps the count work bounded.
+	// starts_with compares bytes, so the match holds under any database
+	// collation. A key range (prefix <= key < prefix with '/' bumped to '0')
+	// misses keys under a linguistic collation such as en_US, which ignores
+	// punctuation on the first pass, and the cap then never fires.
+	// ponytail: no index serves the prefix match; the table holds only pending
+	// deletes and LIMIT bounds the count. Add a COLLATE "C" index if it grows.
 	var unresolvedEvidence int
 	if err := tx.QueryRowContext(ctx, `
 		WITH bounded_evidence AS (
@@ -1894,10 +1897,8 @@ func (h *Handler) createProfileTier1UploadIntent(c *gin.Context, userID, profile
 			FROM (
 				SELECT 1
 				FROM tier1_erasure_delete_obligations AS obligation
-				WHERE (
-					(obligation.storage_key >= $3 AND obligation.storage_key < $4)
-					OR (obligation.storage_key >= $5 AND obligation.storage_key < $6)
-				)
+				WHERE starts_with(obligation.storage_key, $3)
+					OR starts_with(obligation.storage_key, $4)
 				LIMIT $2
 			) AS unresolved_obligations
 		)
@@ -1905,9 +1906,7 @@ func (h *Handler) createProfileTier1UploadIntent(c *gin.Context, userID, profile
 		lockedUserID,
 		maxUnresolvedProfileUploadEvidence,
 		avatarPrefix,
-		fmt.Sprintf("avatars/%s0", lockedUserID),
 		bannerPrefix,
-		fmt.Sprintf("banners/%s0", lockedUserID),
 	).Scan(&unresolvedEvidence); err != nil {
 		h.log.Error("Failed to count unresolved profile upload evidence", "error", err, "profile_slot", profileSlot)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStoreImage})
