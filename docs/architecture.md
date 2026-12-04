@@ -122,7 +122,7 @@ Frame encryption protects content across the media plane. DTLS-SRTP protects tra
 
 ### Voice moderation authority
 
-The control plane checks the moderator's permissions in the target's scope before requesting a change. Channel actions depend on channel access. Server-wide moderation uses server permissions. The media plane enforces the result on the active room and its transports. [Voice moderation](../services/control-plane/internal/voice) · [Media enforcement](../services/media-plane/src/lib/enforcePermissions.ts)
+The control plane checks the moderator's permissions in the target's scope before requesting a change. Channel actions depend on channel access. Server-wide moderation uses server permissions. Move, Disconnect and Revoke Temporary Access check Move Members on the channel, so a channel override can grant them; Mute and Deafen still need the server permission, and a channel override can only refuse them. The media plane enforces the result on the active room and its transports. [Voice moderation](../services/control-plane/internal/voice) · [Media enforcement](../services/media-plane/src/lib/enforcePermissions.ts)
 
 ## Operator configuration and secrets
 

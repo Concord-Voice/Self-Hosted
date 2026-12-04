@@ -331,6 +331,52 @@ func TestDeleteChannelOverride_LinkedChat_LockedStage400(t *testing.T) {
 	assert.Equal(t, []string{sendMessagesDenyRow()}, f.overrideRows(t, f.chatID), "the locked stage refused before any write")
 }
 
+// A member who manages permissions on the voice channel (bit 30, without
+// Manage Channels on the server) takes #452's delegated path, and holds bit 30
+// on the chat through T. The delegated upsert and delete on the chat answer the
+// same 400 at both stages; the locked stage is authorizeDelegatedEntryTx's
+// refusal on the row lockDelegatedChannelTx read. The delegate's write on the
+// voice channel is the control: it is accepted, so the 400 is the chat's.
+func TestChannelOverride_LinkedChat_Delegate400(t *testing.T) {
+	for _, lockedStage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("locked_stage=%t", lockedStage), func(t *testing.T) {
+			f := newLinkedChatFixture(t)
+			delegateRole := grantPermToUser(t, f.ts, f.serverID, f.member.ID, 10, int64(rbac.BasePermissions))
+			f.ts.CreateChannelOverride(t, f.voiceID, "role", delegateRole, int64(rbac.PermManageChannelPermissions), 0)
+			lowRole := f.ts.CreateTestRole(t, f.serverID, "linked-delegate-low", 1, 0)
+			invalidatePermCache(t, f.ts, f.serverID, f.member.ID)
+			if lockedStage {
+				rbac.SkipLinkedChatPoolStageForTest(f.h)
+			}
+			body := fmt.Sprintf(`{"target_type":"role","target_id":%q,"allow":"0","deny":%q}`, lowRole, bitsJSON(int64(rbac.PermSendMessages)))
+			put := func(channelID string) *httptest.ResponseRecorder {
+				return f.call(t, f.h.UpsertChannelOverride, http.MethodPut, gin.Params{{Key: "id", Value: channelID}}, f.member, body)
+			}
+
+			requireLinkedVoiceChat400(t, put(f.chatID))
+			assert.Empty(t, f.overrideRows(t, f.chatID), "the refused upsert wrote no row on the chat")
+
+			planted := uuid.NewString()
+			_, err := f.ts.DB.Exec(`
+				INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+				VALUES ($1, $2, 'role', $3, 0, $4)`, planted, f.chatID, lowRole, int64(rbac.PermSendMessages))
+			require.NoError(t, err)
+			requireLinkedVoiceChat400(t, f.deleteOverride(t, f.member, f.chatID, planted))
+			assert.Equal(t, []string{"role:" + bitsJSON(int64(rbac.PermSendMessages))}, f.overrideRows(t, f.chatID),
+				"the refused delete removed nothing")
+			if lockedStage {
+				assert.Equal(t, 2, f.capture.calls(), "with the pool stage skipped both requests reached the write transaction")
+			} else {
+				assert.Zero(t, f.capture.calls(), "the pool stage refused before any presence capture was prepared")
+			}
+
+			// CONTROL: the same delegate's upsert on the voice channel.
+			w := put(f.voiceID)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		})
+	}
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Category sync enable
 // ─────────────────────────────────────────────────────────────────────────────

@@ -182,9 +182,11 @@ func TestChannelTypeCatalogs_PinLiterals(t *testing.T) {
 		VoiceChannelOverridablePermissions&^TextChannelOverridablePermissions, "voice-only bits 9, 16-21, 28")
 	assert.Equal(t, Permission(0x400), TextChannelOverridablePermissions&^VoiceChannelOverridablePermissions, "text-only is exactly bit 10")
 
-	// PR 1 refuses bit 30 everywhere, in the one place it is written.
-	assert.Equal(t, Permission(0x1D7FFE08), acceptedOverrideBitsPR1)
-	assert.Zero(t, acceptedOverrideBitsPR1&PermManageChannelPermissions)
+	// Bit 30 is a catalog bit on both types and on the union.
+	assert.Equal(t, Permission(0x5D7FFE08), ChannelOverridablePermissions)
+	assert.Equal(t, PermManageChannelPermissions, ChannelOverridablePermissions&PermManageChannelPermissions)
+	assert.Equal(t, PermManageChannelPermissions, TextChannelOverridablePermissions&PermManageChannelPermissions)
+	assert.Equal(t, PermManageChannelPermissions, VoiceChannelOverridablePermissions&PermManageChannelPermissions)
 
 	assert.Equal(t, Permission(1<<30), PermManageChannelPermissions)
 	assert.Equal(t, "manage_channel_permissions", PermissionNames[PermManageChannelPermissions])

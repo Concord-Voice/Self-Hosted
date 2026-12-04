@@ -75,12 +75,9 @@ func TestChannelUpsert400Matrix(t *testing.T) {
 	t.Run("server-only bit is refused", func(t *testing.T) {
 		requireCatalog400(t, putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, bitsJSON(int64(rbac.PermKick)), "0"), "128")
 	})
-	t.Run("bit 30 alone is refused in PR 1", func(t *testing.T) {
-		requireCatalog400(t, putOverride(ts, channelOverridesPath(voiceID), owner.AccessToken, member.ID, bit30Allow, "0"), bit30Allow)
-	})
-	t.Run("bit 30 plus a voice-only bit reports bit 30 only (Stage A first)", func(t *testing.T) {
+	t.Run("bit 30 plus a voice-only bit on a text channel reports the voice-only bit only", func(t *testing.T) {
 		combined := bitsJSON(1<<30 | int64(rbac.PermJoinVoice))
-		requireCatalog400(t, putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, combined, "0"), bit30Allow)
+		requireCatalog400(t, putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, combined, "0"), joinVoiceAllow)
 	})
 	t.Run("voice-only bit on a text channel", func(t *testing.T) {
 		requireCatalog400(t, putOverride(ts, channelOverridesPath(textID), owner.AccessToken, member.ID, joinVoiceAllow, "0"), joinVoiceAllow)
@@ -88,6 +85,15 @@ func TestChannelUpsert400Matrix(t *testing.T) {
 	})
 	assert.Zero(t, storedOverrideCount(t, ts, "channel_permission_overrides", "channel_id", textID), "every refusal stored nothing")
 	assert.Zero(t, storedOverrideCount(t, ts, "channel_permission_overrides", "channel_id", voiceID), "every refusal stored nothing")
+
+	t.Run("bit 30 alone is accepted on a voice channel and stored", func(t *testing.T) {
+		w := putOverride(ts, channelOverridesPath(voiceID), owner.AccessToken, member.ID, bit30Allow, "0")
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var stored int64
+		require.NoError(t, ts.DB.QueryRow(
+			`SELECT allow FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, voiceID, member.ID).Scan(&stored))
+		assert.Equal(t, int64(rbac.PermManageChannelPermissions), stored)
+	})
 
 	t.Run("the same voice-only bit succeeds on a voice channel", func(t *testing.T) {
 		w := putOverride(ts, channelOverridesPath(voiceID), owner.AccessToken, member.ID, joinVoiceAllow, "0")
@@ -131,9 +137,16 @@ func TestCategoryUpsert400Matrix(t *testing.T) {
 
 	requireCatalog400(t, putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, bit62Allow, "0"), bit62Allow)
 	requireCatalog400(t, putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, "0", bit62Allow), bit62Allow)
-	requireCatalog400(t, putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, bit30Allow, "0"), bit30Allow)
 	requireCatalog400(t, putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, bitsJSON(int64(rbac.PermBan)), "0"), "256")
 	assert.Zero(t, storedOverrideCount(t, ts, "category_permission_overrides", "category_id", catID), "refusals stored nothing")
+
+	// Bit 30 is a catalog bit on a category: it is accepted and stored.
+	w30 := putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, bit30Allow, "0")
+	require.Equal(t, http.StatusOK, w30.Code, w30.Body.String())
+	var stored30 int64
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT allow FROM category_permission_overrides WHERE category_id = $1 AND target_id = $2`, catID, member.ID).Scan(&stored30))
+	assert.Equal(t, int64(rbac.PermManageChannelPermissions), stored30)
 
 	// The category accepts the union, voice-only bits included (no Stage B).
 	w := putOverride(ts, categoryOverridesPath(catID), owner.AccessToken, member.ID, joinVoiceAllow, bitsJSON(int64(rbac.PermSendMessages)))
@@ -465,6 +478,23 @@ func TestChannelOverrideUpsert_AcceptsBit3Allow(t *testing.T) {
 	}
 }
 
+// Bit 30 (Manage Permissions) is in the text catalog: a bit-30-only write on a
+// text channel is accepted and stored as written, in allow and in deny.
+func TestChannelOverrideUpsert_AcceptsBit30OnlyOnTextChannel(t *testing.T) {
+	ts, owner, member, serverID := setupOwnerAndMember(t)
+	bit30 := int64(rbac.PermManageChannelPermissions)
+	require.Equal(t, int64(1)<<30, bit30, "setup: Manage Permissions is bit 30")
+	channelID := ts.CreateTestChannel(t, serverID, "bit30-text")
+	for _, bits := range [][2]int64{{bit30, 0}, {0, bit30}} {
+		w := putOverride(ts, channelOverridesPath(channelID), owner.AccessToken, member.ID, bitsJSON(bits[0]), bitsJSON(bits[1]))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var allow, deny int64
+		require.NoError(t, ts.DB.QueryRow(
+			`SELECT allow, deny FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, channelID, member.ID).Scan(&allow, &deny))
+		assert.Equal(t, bits, [2]int64{allow, deny}, "the bit-30 row is stored as written")
+	}
+}
+
 // The exported category copy refuses to delete a bit-62 row its caller did not
 // collect, and refuses before any DML: the row is still there inside the
 // transaction and after its rollback (Phase 4 M4, re-review M-1).
@@ -517,4 +547,95 @@ func TestCategoryCopy_KeepsBit3Allow(t *testing.T) {
 			`SELECT allow FROM channel_permission_overrides WHERE channel_id = $1 AND target_id = $2`, channelID, member.ID).Scan(&allow))
 		assert.Equal(t, bit3, allow, "the copy keeps the bit-3 allow")
 	}
+}
+
+// Task 2.14: the override GET contract. Every bitfield crosses JSON as a
+// decimal string and the capability flag as a boolean, so each value is
+// asserted by Go type after decoding into map[string]any.
+const (
+	wireTextSet     = "1296104456"
+	wireVoiceSet    = "1568668168"
+	wireCategorySet = "1568669192"
+)
+
+func getJSONMap(t *testing.T, ts *testhelpers.TestServer, path, token string) map[string]any {
+	t.Helper()
+	w := ts.DoRequest("GET", path, nil, testhelpers.AuthHeaders(token))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body map[string]any
+	testhelpers.ParseJSON(t, w, &body)
+	return body
+}
+
+func requireWireString(t *testing.T, v any, want, what string) {
+	t.Helper()
+	s, ok := v.(string)
+	require.True(t, ok, "%s must be a JSON string, got %T (%v)", what, v, v)
+	assert.Equal(t, want, s, what)
+}
+
+func requireCapabilityTrue(t *testing.T, body map[string]any) {
+	t.Helper()
+	caps, ok := body["capabilities"].(map[string]any)
+	require.True(t, ok, "capabilities must be an object, got %T", body["capabilities"])
+	flag, ok := caps["channel_scoped_management"].(bool)
+	require.True(t, ok, "channel_scoped_management must be a JSON boolean, got %T", caps["channel_scoped_management"])
+	assert.True(t, flag)
+}
+
+func TestListOverrides_CatalogAndCapabilityDecimal(t *testing.T) {
+	ts, owner, _, serverID := setupOwnerAndMember(t)
+
+	textID := ts.CreateTestChannel(t, serverID, "cat-text")
+	voiceID := ts.CreateVoiceChannel(t, serverID, "cat-voice")
+	bulletinID := ts.CreateTestChannel(t, serverID, "cat-bulletin")
+	_, err := ts.DB.Exec(`UPDATE channels SET type = 'bulletin' WHERE id = $1`, bulletinID)
+	require.NoError(t, err)
+
+	t.Run("channel GET per type", func(t *testing.T) {
+		for name, tc := range map[string]struct{ id, want string }{
+			"text":     {textID, wireTextSet},
+			"bulletin": {bulletinID, wireTextSet},
+			"voice":    {voiceID, wireVoiceSet},
+		} {
+			t.Run(name, func(t *testing.T) {
+				body := getJSONMap(t, ts, channelOverridesPath(tc.id), owner.AccessToken)
+				requireWireString(t, body["overridable_permissions"], tc.want, "overridable_permissions")
+				requireCapabilityTrue(t, body)
+				// Additive only: the pre-existing key keeps its type.
+				_, isList := body["overrides"].([]any)
+				assert.True(t, isList, "overrides must stay a JSON array, got %T", body["overrides"])
+			})
+		}
+	})
+
+	t.Run("category GET", func(t *testing.T) {
+		catID := createTestCategory(t, ts, serverID, "cat-contract")
+		body := getJSONMap(t, ts, categoryOverridesPath(catID), owner.AccessToken)
+		requireWireString(t, body["overridable_permissions"], wireCategorySet, "overridable_permissions")
+		requireCapabilityTrue(t, body)
+		_, isList := body["overrides"].([]any)
+		assert.True(t, isList, "overrides must stay a JSON array, got %T", body["overrides"])
+
+		byType, ok := body["overridable_permissions_by_type"].(map[string]any)
+		require.True(t, ok, "overridable_permissions_by_type must be an object, got %T", body["overridable_permissions_by_type"])
+		require.Len(t, byType, 3, "exactly text, bulletin and voice")
+		requireWireString(t, byType["text"], wireTextSet, "by_type.text")
+		requireWireString(t, byType["bulletin"], wireTextSet, "by_type.bulletin")
+		requireWireString(t, byType["voice"], wireVoiceSet, "by_type.voice")
+	})
+}
+
+func TestGetMyChannelPermissions_AdvertisesCapabilityToBit3OnlyHolder(t *testing.T) {
+	ts, _, member, serverID := setupOwnerAndMember(t)
+	channelID := ts.CreateTestChannel(t, serverID, "bit3-only")
+	// The member's only grant beyond @all is a channel-override bit-3 allow.
+	ts.CreateChannelOverride(t, channelID, "user", member.ID, int64(rbac.PermManageChannels), 0)
+	invalidatePermCache(t, ts, serverID, member.ID)
+
+	body := getJSONMap(t, ts, channelPermissionsPath(channelID), member.AccessToken)
+	requireCapabilityTrue(t, body)
+	// Additive only: permissions stays a decimal string.
+	assert.Equal(t, int64(rbac.PermManageChannels), effectivePermissions(t, body)&int64(rbac.PermManageChannels),
+		"the override's bit 3 reaches the holder's effective permissions")
 }

@@ -157,13 +157,6 @@ const ServerOnlyPermissions = PermManageServer | PermManageRoles | PermManageRol
 	PermManageCryptoRotation | PermViewAuditLog | PermInvite | PermKick | PermBan |
 	PermUseExternalEmoji | PermManageDevResources | PermTimeoutMembers
 
-// acceptedOverrideBitsPR1 is C without bit 30: the most an override write
-// accepts until channel-scoped delegation lands (#452 PR 1). It is the one
-// place the bit-30 refusal is expressed. A per-type set is narrowed with
-// "set & acceptedOverrideBitsPR1", which equals "set &^ bit 30" because every
-// per-type set is a subset of C.
-const acceptedOverrideBitsPR1 = ChannelOverridablePermissions &^ PermManageChannelPermissions
-
 // OverridablePermissionsForChannelType returns the catalog set for a channel of
 // the given type (#452, D-M11): C_voice for "voice" and C_text for every other
 // value. Mapping an unknown type to C_text fails closed: it carries none of the
@@ -209,19 +202,29 @@ func (m MFAMask) Apply(p Permission) Permission {
 	return p &^ DangerousPermissions
 }
 
-// MaskFor reads userID's MFA enrollment when, and only when, the server
-// enforces. A non-enforcing server issues no statement, which is what keeps the
-// resolver's statement count unchanged when enforcement is off (spec I2, C-1).
+// MaskFor reads userID's MFA enrollment on every call, whether or not the
+// server enforces, so a masked resolve issues the same statements either way
+// and its work cannot disclose the server's setting (the #1240 equal-work
+// rule). This supersedes spec I2 / C-1, which kept a non-enforcing server's
+// resolve one statement shorter (Mark, 2026-12-02). A non-enforcing server
+// gets the zero mask whatever the read returned.
 //
 // Enrollment is policy P1, read through stepup.InlineMFAMethods so P1 has one
-// definition. A read error is returned wrapped AND with the restrictive mask
-// (enforcing, not enrolled) beside it, so a caller that logs the error and
-// carries on still fails closed on the permission.
+// definition. On an enforcing server a read error is returned wrapped AND with
+// the restrictive mask (enforcing, not enrolled) beside it, so a caller that
+// logs the error and carries on still fails closed on the permission.
 func MaskFor(ctx context.Context, q rowQuerier, userID string, enforcing bool) (MFAMask, error) {
+	methods, err := stepup.InlineMFAMethods(ctx, q, userID)
 	if !enforcing {
+		// A read error is ignored on purpose: the zero mask applies whatever
+		// enrollment is, so the error changes no answer. The read ran, so the
+		// work stayed equal. Ignoring it spares a pooled querier's resolve on a
+		// non-enforcing server a dependency on a value it does not use. On a
+		// transaction querier it spares nothing: the failed statement aborts the
+		// transaction (25P02), so the caller's next statement fails and the
+		// request still fails closed.
 		return MFAMask{}, nil
 	}
-	methods, err := stepup.InlineMFAMethods(ctx, q, userID)
 	if err != nil {
 		return MFAMask{Enforcing: true}, fmt.Errorf("resolve MFA enrollment: %w", err)
 	}

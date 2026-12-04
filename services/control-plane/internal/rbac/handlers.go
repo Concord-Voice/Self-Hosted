@@ -532,6 +532,47 @@ func (h *Handler) logAudit(ctx context.Context, serverID string, actorID *string
 	}
 }
 
+// AuditChannelChange writes one audit row about channelID for the channels
+// package (#477): a channel PATCH, DELETE or expiration change, after a
+// confirmed commit, best-effort through logAudit like the override audit rows.
+func (h *Handler) AuditChannelChange(ctx context.Context, serverID, actorID, channelID, action string, metadata map[string]interface{}) {
+	if h.audit == nil {
+		return
+	}
+	h.logAudit(ctx, serverID, &actorID, action, "channel", &channelID, metadata)
+}
+
+// Audit authorities (#477): the "authority" value on channel override rows and
+// on channel_updated, channel_deleted and channel_expiration_updated rows.
+// AuthorityServer is server-scope Manage Channels (or Administrator),
+// AuthorityChannelDelegate is channel-scope authority without it, and
+// AuthorityUnknown is a channel row whose post-commit read failed.
+const (
+	AuthorityServer          = "server"
+	AuthorityChannelDelegate = "channel_delegate"
+	AuthorityUnknown         = "unknown"
+)
+
+// logOverrideWriteFailure logs a channel override write's 500. A delegated
+// read that could not decide logs its fixed failure_class and SQLSTATE, with
+// the server and channel, and never the cause text
+// (delegationCheckFailure.logArgs); any other error keeps the route's log.
+func (h *Handler) logOverrideWriteFailure(msg string, err error, serverID, channelID string) {
+	var failure delegationCheckFailure
+	if errors.As(err, &failure) {
+		h.log.Error(msg, append(failure.logArgs(), "server_id", logSafeID(serverID), "channel_id", logSafeID(channelID))...)
+		return
+	}
+	h.log.Error(msg, "error", err)
+}
+
+// logSafeID strips line breaks from a request-derived id before it reaches a
+// log sink (CWE-117). Keep the ReplaceAll form: CodeQL's go/log-injection
+// model recognises it as a sanitizer.
+func logSafeID(id string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(id, "\n", ""), "\r", "")
+}
+
 // ListRoles returns all roles for a server
 func (h *Handler) ListRoles(c *gin.Context) {
 	serverID := c.Param("id")
@@ -941,16 +982,19 @@ func (h *Handler) authorizeCreateRoleTx(ctx context.Context, tx *sql.Tx, serverI
 	// broadcast attributed to someone who no longer holds ManageRoles. The
 	// other four handlers are covered by the ceiling dropping to 0. This is
 	// one comparison on a value already resolved above; it costs no query.
-	if actorPerms&PermManageRoles == 0 {
+	// Has, as in UpdateRole and AssignRole, passes an Administrator: bit 62
+	// implies every other bit (Mark, 2026-12-02). actorPerms is masked, so an
+	// unenrolled Administrator of an enforcing server has lost bit 62 and
+	// ManageRoles is checked bitwise.
+	if !actorPerms.Has(PermManageRoles) {
 		if e := EnrollmentDenial(ctx, tx, serverID, "", userID, PermManageRoles); e != nil {
 			return e
 		}
 		return errEscalationDenied
 	}
-	if Permission(requested)&^actorPerms != 0 {
-		return errEscalationDenied
-	}
-	return nil
+	// actorPerms is masked (ResolveServerPermissionsTx), so only an enrolled or
+	// non-enforcing Administrator passes on bit 62.
+	return subsetEscalationVerdict(actorPerms, requested)
 }
 
 // roleServerFKConstraint is roles.server_id's foreign key to servers(id).
@@ -1958,6 +2002,144 @@ func roleGuardError(ctx context.Context, tx *sql.Tx, serverID string, guardErr e
 	}
 }
 
+// roleChannelOverrideAllowsQuery reads every channel override row that targets
+// role $1 on a channel of server $2, in channel-id order. The resolver reads a
+// role's channel-scope grants from this table alone: it never reads
+// category_permission_overrides, and a synced channel holds copied rows. So
+// these rows are everything the role confers inside channels.
+const roleChannelOverrideAllowsQuery = `
+	SELECT o.channel_id, o.allow
+	FROM channel_permission_overrides o
+	INNER JOIN channels c ON c.id = o.channel_id
+	WHERE o.target_type = 'role' AND o.target_id = $1 AND c.server_id = $2
+	ORDER BY o.channel_id`
+
+// roleChannelConferredBits is what one of a role's channel override rows
+// confers on a member who is given the role: its allow. A deny confers nothing.
+// Bit 62 is left out because AssignRole strips it from every row of the role
+// (stripRoleAdministratorOnServerTx) in the same transaction, before the
+// member_roles INSERT, so the assignment never confers it.
+func roleChannelConferredBits(allow Permission) Permission {
+	return allow &^ PermAdministrator
+}
+
+// roleChannelConferral is the bits a role confers on one channel.
+type roleChannelConferral struct {
+	channelID string
+	bits      Permission
+}
+
+// readRoleChannelConferrals reads, on q, the channels where roleID's override
+// rows confer a bit, in channel-id order. q is the transaction for the
+// authoritative check and the pool for its refuse-only pre-check.
+func readRoleChannelConferrals(ctx context.Context, q rowsQuerier, serverID, roleID string) ([]roleChannelConferral, error) {
+	rows, err := q.QueryContext(ctx, roleChannelOverrideAllowsQuery, roleID, serverID)
+	if err != nil {
+		return nil, fmt.Errorf("read role channel overrides: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck
+	var out []roleChannelConferral
+	for rows.Next() {
+		var channelID string
+		var allow Permission
+		if err := rows.Scan(&channelID, &allow); err != nil {
+			return nil, fmt.Errorf("scan role channel override: %w", err)
+		}
+		if bits := roleChannelConferredBits(allow); bits != 0 {
+			out = append(out, roleChannelConferral{channelID: channelID, bits: bits})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate role channel overrides: %w", err)
+	}
+	return out, nil
+}
+
+// roleChannelConferralChannelIDs is the channels of conferrals, in order.
+func roleChannelConferralChannelIDs(conferrals []roleChannelConferral) []string {
+	channelIDs := make([]string, 0, len(conferrals))
+	for _, conferral := range conferrals {
+		channelIDs = append(channelIDs, conferral.channelID)
+	}
+	return channelIDs
+}
+
+// roleChannelConferralsHeld is the comparison the authoritative check and its
+// pooled pre-check share: errEscalationDenied unless held covers every
+// conferral, bitwise, on its channel.
+//
+// A held value carrying Administrator (bit 62) covers every conferral on its
+// channel: Administrator implies every other bit (Mark, 2026-12-02). held
+// carries bit 62 only for a member whose ROLES grant it and whom the MFA mask
+// leaves whole. ConferrableChannelPermissionsTx and its pooled twin drop a bit
+// 62 a channel override supplies, OwnerPermissions excludes it, and
+// MFAMask.Apply clears it, so a legacy override bit 62 and an unenrolled
+// Administrator on an enforcing server are still compared bitwise.
+func roleChannelConferralsHeld(conferrals []roleChannelConferral, held map[string]Permission) error {
+	for _, conferral := range conferrals {
+		have := held[conferral.channelID]
+		if have&PermAdministrator != 0 {
+			continue
+		}
+		// A channel missing from held reads as 0 and refuses.
+		if conferral.bits&^have != 0 {
+			return errEscalationDenied
+		}
+	}
+	return nil
+}
+
+// requireRoleChannelConferralsHeldTx is AssignRole's channel half of the
+// escalation subset check (#2723, #477). authorizeRoleMutationTx compares only
+// roles.permissions, so a role with permissions = 0 passes it while its channel
+// override allows still hand the assignee bits on those channels. For each
+// channel where the role confers bits, the actor must hold every one of them
+// there, bitwise, in the MFA-masked view R4 also reads
+// (ConferrableChannelPermissionsTx, which keeps an override's legacy bit 62 from
+// covering anything). A miss is errEscalationDenied, the server-level refusal's
+// own sentinel and body. Every read is on tx under the per-server visibility
+// lock, which every channel override writer also takes, so the rows checked
+// here are the rows the INSERT commits against.
+func (h *Handler) requireRoleChannelConferralsHeldTx(ctx context.Context, tx *sql.Tx, serverID, actorID, roleID string) error {
+	conferrals, err := readRoleChannelConferrals(ctx, tx, serverID, roleID)
+	if err != nil || len(conferrals) == 0 {
+		return err
+	}
+	held, err := h.resolver.ConferrableChannelPermissionsTx(ctx, tx, serverID, actorID, roleChannelConferralChannelIDs(conferrals))
+	if err != nil {
+		return err
+	}
+	return roleChannelConferralsHeld(conferrals, held)
+}
+
+// preCheckRoleChannelConferrals is requireRoleChannelConferralsHeldTx on the
+// pool, before the transaction opens: the same rows, the same held (the
+// pooled twin of ConferrableChannelPermissionsTx, owner and MFA mask
+// included) and the same comparison. It exists for the reason
+// preCheckRoleMutation does (#2721 F3): without it an assigner who passes that
+// pre-check but lacks one of the role's channel allows reaches PrepareCapture,
+// which fails closed above presenceCaptureMaxChannels, so the same refusal was
+// a 403 below the bound and a 500 above it, disclosing voice occupancy, and
+// below the bound it still took the server-wide advisory lock first.
+//
+// It only refuses. It takes no lock, and any read error returns nil and falls
+// through to the transaction, whose check re-decides on the locked state: like
+// preCheckRoleMutation it can save work, never grant it.
+func (h *Handler) preCheckRoleChannelConferrals(ctx context.Context, serverID, actorID, roleID string) error {
+	conferrals, err := readRoleChannelConferrals(ctx, h.db, serverID, roleID)
+	if err != nil || len(conferrals) == 0 {
+		//nolint:nilerr // deliberate: a pool read fault falls through to the
+		// authoritative check, as in preCheckRoleMutation.
+		return nil
+	}
+	held, err := h.resolver.conferrableChannelPermissions(ctx, h.db, serverID, actorID, roleChannelConferralChannelIDs(conferrals))
+	if err != nil {
+		//nolint:nilerr // deliberate: same fail-open rule as the read above.
+		return nil
+	}
+	return roleChannelConferralsHeld(conferrals, held)
+}
+
 // AssignRole assigns a role to a member
 func (h *Handler) AssignRole(c *gin.Context) {
 	actorID := c.GetString("user_id")
@@ -2009,6 +2191,12 @@ func (h *Handler) AssignRole(c *gin.Context) {
 			"Cannot assign a role with equal or higher position than your own", errMsgFailedAssignRole)
 		return
 	}
+	// The channel half gets the same pooled refusal (#477). Its only refusal is
+	// errEscalationDenied, so the answer is the escalation 403 body.
+	if h.preCheckRoleChannelConferrals(c.Request.Context(), serverID, actorID, req.RoleID) != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
+		return
+	}
 
 	// The role's position, its permission bitfield, the actor's ceiling and the
 	// server owner are ALL read by the in-transaction guard below, in one
@@ -2043,6 +2231,11 @@ func (h *Handler) AssignRole(c *gin.Context) {
 				ctx, tx, serverID, actorID, req.RoleID, confersTargetRole, 0,
 			); guardErr != nil {
 				return guardErr
+			}
+			// The subset check above reads only roles.permissions; the role's
+			// channel override allows confer bits too (#2723, #477).
+			if heldErr := h.requireRoleChannelConferralsHeldTx(ctx, tx, serverID, actorID, req.RoleID); heldErr != nil {
+				return heldErr
 			}
 			// After every verdict, before the role DML (#452 §7.1 "Role
 			// writers"): the role's bit-62 allow would otherwise confer 62.
@@ -2369,9 +2562,10 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
-	// Verify channel exists and get server ID for membership check
-	var serverID string
-	err := h.db.QueryRow(`SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&serverID)
+	// Verify channel exists and get server ID for membership check. The type
+	// selects the catalog set the response advertises (#452, D-M11).
+	var serverID, channelType string
+	err := h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return
@@ -2384,6 +2578,11 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 
 	// Require PermManageChannels to view overrides (prevents leaking access control info)
 	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
+	if permErr == nil && !hasPerm {
+		// #452 §7.2 List: Manage Permissions on this channel also reads its
+		// overrides. Category lists stay server-scoped.
+		hasPerm, permErr = h.holdsChannelManagePermissions(c.Request.Context(), serverID, userID, channelID)
+	}
 	if permErr != nil {
 		h.log.Error(errMsgFailedCheckPermissions, "error", permErr)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
@@ -2427,7 +2626,13 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"overrides": overrides})
+	// #452 PR 2: the set this channel's overrides may hold, the same set the
+	// upsert's type check accepts, and the capability flag.
+	c.JSON(http.StatusOK, gin.H{
+		"overrides":               overrides,
+		"overridable_permissions": overridablePermissionsWire(OverridablePermissionsForChannelType(channelType)),
+		"capabilities":            channelScopedManagementCapability(),
+	})
 }
 
 // UpsertChannelOverride creates or updates a channel permission override
@@ -2507,10 +2712,16 @@ func (h *Handler) loadAuthorizedChannelOverride(c *gin.Context) (channelOverride
 		return channelOverrideRequest{}, false
 	}
 	// Stage A (#452): the catalog union, before any database read.
-	if !rejectInvalidOverrideBits(c, req.request, acceptedOverrideBitsPR1) {
+	if !rejectInvalidOverrideBits(c, req.request, ChannelOverridablePermissions) {
 		return channelOverrideRequest{}, false
 	}
-	if !h.loadChannelOverrideServer(c, &req) || !h.authorizeOverrideUpsert(c, req.serverID, req.userID, req.request) {
+	if !h.loadChannelOverrideServer(c, &req) {
+		return channelOverrideRequest{}, false
+	}
+	// #452 §7.2: an actor without server-scope ManageChannels takes the
+	// delegated pre-check, decided before chargeRoleGate and BeginTx (I2).
+	delegated := func() bool { return h.preCheckDelegatedUpsert(c, req) }
+	if !h.authorizeOverrideUpsert(c, req.serverID, req.userID, req.request, delegated) {
 		return channelOverrideRequest{}, false
 	}
 	// A linked chat has no overrides of its own (#467, D8). Refused after the
@@ -2523,7 +2734,7 @@ func (h *Handler) loadAuthorizedChannelOverride(c *gin.Context) (channelOverride
 	// authorization verdict, so a caller without access cannot tell a 400
 	// from a 403 and learn the channel's type. upsertChannelOverrideTx repeats
 	// it authoritatively under the channel lock.
-	if !rejectInvalidOverrideBits(c, req.request, acceptedChannelOverrideBits(req.channelType)) {
+	if !rejectInvalidOverrideBits(c, req.request, OverridablePermissionsForChannelType(req.channelType)) {
 		return channelOverrideRequest{}, false
 	}
 	return req, true
@@ -2561,8 +2772,11 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 		mfaenforce.WriteError(c, h.log, err, nil)
 	case errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, credepoch.ErrBlocked):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthenticationRequired})
-	case errors.Is(err, errManageChannelsDenied), errors.Is(err, ErrNotMember):
+	case errors.Is(err, errManageChannelsDenied), errors.Is(err, ErrNotMember), errors.Is(err, errDelegatedOverrideRefused):
+		// A delegated refusal (#452 §7.2) is today's 403, byte for byte (I2).
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	case errors.Is(err, errChannelOverrideSynced):
+		respondChannelOverrideSynced(c)
 	case errors.Is(err, errEscalationDenied):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 	case errors.Is(err, errForeignRoleTarget):
@@ -2582,7 +2796,7 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 			}
 			h.logUnconfirmedAdministratorStrips(serverID, StripCauseOverrideUpsert, state.administratorStrips)
 		}
-		h.log.Error("Failed to upsert override", "error", err)
+		h.logOverrideWriteFailure("Failed to upsert override", err, serverID, channelID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSaveOverride})
 	}
 }
@@ -2612,8 +2826,12 @@ func (h *Handler) auditChannelOverrideWrite(ctx context.Context, req channelOver
 	if state.isInsert {
 		action = "channel_override_created"
 	}
+	authority := AuthorityServer
+	if state.delegated {
+		authority = AuthorityChannelDelegate
+	}
 	h.logAudit(ctx, req.serverID, &req.userID, action, "channel", &req.channelID,
-		map[string]interface{}{"target_type": req.request.TargetType, "target_id": req.request.TargetID, "allow": Permission(req.request.Allow), "deny": Permission(req.request.Deny)})
+		map[string]interface{}{"target_type": req.request.TargetType, "target_id": req.request.TargetID, "allow": Permission(req.request.Allow), "deny": Permission(req.request.Deny), "authority": authority})
 	h.logAdministratorStrips(ctx, req.serverID, &req.userID, StripCauseOverrideUpsert, state.administratorStrips, state.ordinaryRotations)
 }
 
@@ -2634,6 +2852,9 @@ type channelOverrideWriteState struct {
 	// gateOutcome is what the dangerous-action gate decided, for
 	// settleRoleGate after the commit.
 	gateOutcome mfaenforce.Outcome
+	// delegated is true when the channel-scoped delegated path wrote the
+	// override (#452 §7.2), for the audit row's authority.
+	delegated bool
 }
 
 // upsertChannelOverrideTx is UpsertChannelOverride's write inside
@@ -2647,9 +2868,13 @@ func (h *Handler) upsertChannelOverrideTx(
 	query string,
 	state *channelOverrideWriteState,
 ) error {
-	g, err := h.authorizeOverrideUpsertTx(ctx, tx, req.serverID, req.userID, req.credentialEpoch, req.request.Allow, req.confirm)
+	g, delegated, err := h.authorizeChannelOverrideUpsertTx(ctx, tx, req.serverID, req.userID, req.credentialEpoch, req.request.Allow, req.confirm)
 	if err != nil {
 		return err
+	}
+	if delegated {
+		state.delegated = true
+		return h.upsertDelegatedChannelOverrideTx(ctx, tx, req, query, state, g)
 	}
 	channelType, linkedChat, err := lockChannelOverrideAuthority(ctx, tx, req.channelID, req.serverID)
 	if err != nil {
@@ -2685,18 +2910,10 @@ func (h *Handler) upsertChannelOverrideTx(
 	// channel row. This transaction holds that row lock until commit, so the
 	// type cannot change between this check and the write. The channel update
 	// also refuses every type change (#452, 2026-11-29).
-	if invalid := invalidOverrideBits(req.request.Allow, req.request.Deny, acceptedChannelOverrideBits(channelType)); invalid != 0 {
+	if invalid := invalidOverrideBits(req.request.Allow, req.request.Deny, OverridablePermissionsForChannelType(channelType)); invalid != 0 {
 		return errOverrideBitsInvalidForChannelType{invalid: invalid}
 	}
-	writeOverride := func() error {
-		err := tx.QueryRowContext(ctx, query,
-			state.override.ID, req.channelID, req.request.TargetType, req.request.TargetID, req.request.Allow, req.request.Deny, req.serverID,
-		).Scan(&state.override.ID, &state.override.CreatedAt, &state.override.UpdatedAt, &state.isInsert)
-		if errors.Is(err, sql.ErrNoRows) {
-			return errForeignRoleTarget
-		}
-		return err
-	}
+	writeOverride := func() error { return writeChannelOverrideTx(ctx, tx, req, query, state) }
 	if !superseded {
 		// The legacy bit-62 strip runs first (#452 §7.1 inline strip): the
 		// request cannot carry bit 62, so rewriting a user row that holds a
@@ -2725,6 +2942,167 @@ func (h *Handler) upsertChannelOverrideTx(
 	return h.recordSupersededTemporaryGrantTx(
 		ctx, tx, req.serverID, req.userID, req.channelID, req.request.TargetID, state,
 	)
+}
+
+// writeChannelOverrideTx is the upsert's DML, query, on both paths. A role
+// target outside the server inserts nothing and is errForeignRoleTarget.
+func writeChannelOverrideTx(ctx context.Context, tx *sql.Tx, req channelOverrideRequest, query string, state *channelOverrideWriteState) error {
+	err := tx.QueryRowContext(ctx, query,
+		state.override.ID, req.channelID, req.request.TargetType, req.request.TargetID, req.request.Allow, req.request.Deny, req.serverID,
+	).Scan(&state.override.ID, &state.override.CreatedAt, &state.override.UpdatedAt, &state.isInsert)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errForeignRoleTarget
+	}
+	return err
+}
+
+// preCheckDelegatedUpsert is UpsertChannelOverride's delegated pre-check on
+// the pool (#452 §7.2 upsert order, pool steps 4-7), for an actor the cached
+// check found without server-scope bit 3. It runs before chargeRoleGate,
+// PrepareCapture and BeginTx and takes no lock (I2): the bit-30 entry with
+// RS5, the synced 409, the prior row read unlocked with its move-grant flag,
+// then R1-R7 with the cached masked value as actorMasked. It returns false
+// after writing a refusal. Any read it cannot complete falls through to the
+// transaction.
+func (h *Handler) preCheckDelegatedUpsert(c *gin.Context, req channelOverrideRequest) bool {
+	ctx := c.Request.Context()
+	actorMasked, err := h.preCheckDelegatedChannel(ctx, req.serverID, req.userID, req.channelID)
+	if err != nil {
+		return h.respondDelegatedPreCheck(c, err)
+	}
+	prior, supersedes, err := readChannelOverridePriorRowPreCheck(ctx, h.db,
+		req.channelID, req.request.TargetType, req.request.TargetID)
+	if err != nil {
+		return true // I2: the transaction reads the row under its lock.
+	}
+	return h.respondDelegatedPreCheck(c, h.decideDelegatedOverride(ctx, h.db, delegatedRoleTargetPreCheckQuery, actorMasked,
+		delegatedOverrideWrite{
+			serverID: req.serverID, actorID: req.userID, channelID: req.channelID,
+			targetType: req.request.TargetType, targetID: req.request.TargetID,
+			prior: prior, next: requestedOverrideBits(req.request), supersedesTemporaryGrant: supersedes,
+		}))
+}
+
+// upsertDelegatedChannelOverrideTx is the delegated upsert's write (#452 §7.2
+// transaction steps 3-7), reached when authorizeChannelOverrideUpsertTx found
+// no server-scope bit 3 on tx. It locks the channel (lockDelegatedChannelTx),
+// then the temporary grant, which picks the branch. The ordinary path runs
+// inside FencePostStateLossTx: the legacy bit-62 strip first, so the entry
+// resolve, the bit-30 check, R4 and the simulation all read the state the
+// write applies to, and the key revocation for any VIEW the strip removes is
+// recorded (I3); then authorizeDelegatedEntryTx; then decideDelegatedUpsertTx;
+// then the write. A superseded temporary grant takes no strip, as on the
+// server-manager path, whose revocation there is the target's own
+// (recordSupersededTemporaryGrantTx); with no strip, its entry resolve already
+// reads the state its write applies to. It decides the same way before its
+// write.
+func (h *Handler) upsertDelegatedChannelOverrideTx(
+	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, query string, state *channelOverrideWriteState, g mfaenforce.Gate,
+) error {
+	lock, err := lockDelegatedChannelTx(ctx, tx, req.channelID, req.serverID)
+	if err != nil {
+		return err
+	}
+	superseded, err := isSupersededTemporaryChannelGrant(ctx, tx, req.channelID, req.request)
+	if err != nil {
+		return err
+	}
+	state.supersededTemporaryGrant = superseded
+	if superseded {
+		actorMasked, err := h.authorizeDelegatedEntryTx(ctx, tx, req.serverID, req.userID, req.channelID, lock)
+		if err != nil {
+			return err
+		}
+		if err := h.decideDelegatedUpsertTx(ctx, tx, req, lock.channelType, actorMasked, g, state); err != nil {
+			return err
+		}
+		if err := writeChannelOverrideTx(ctx, tx, req, query, state); err != nil {
+			return err
+		}
+		return h.recordSupersededTemporaryGrantTx(
+			ctx, tx, req.serverID, req.userID, req.channelID, req.request.TargetID, state,
+		)
+	}
+	state.ordinaryRotations, state.ordinaryDeniedByChannel, err = h.FencePostStateLossTx(
+		ctx, tx, req.serverID, req.userID, []string{req.channelID}, func() error {
+			return h.stripDecideWriteDelegatedUpsertTx(ctx, tx, req, delegatedUpsertInput{
+				query: query, lock: lock,
+			}, g, state)
+		},
+	)
+	return err
+}
+
+// delegatedUpsertInput is what upsertDelegatedChannelOverrideTx hands its
+// fenced write: the upsert statement, and what lockDelegatedChannelTx read
+// under the channel lock.
+type delegatedUpsertInput struct {
+	query string
+	lock  delegatedChannelLock
+}
+
+// stripDecideWriteDelegatedUpsertTx is the delegated upsert's fenced write on
+// the ordinary path: the inline bit-62 strip (#452 §7.1), then the entry on
+// the stripped state, the decision, then the upsert, which overwrites the
+// target's row if the strip changed it.
+func (h *Handler) stripDecideWriteDelegatedUpsertTx(
+	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, in delegatedUpsertInput,
+	g mfaenforce.Gate, state *channelOverrideWriteState,
+) error {
+	strips, err := stripChannelAdministratorBitsTx(ctx, tx, []string{req.channelID})
+	if err != nil {
+		return err
+	}
+	state.administratorStrips = strips
+	actorMasked, err := h.authorizeDelegatedEntryTx(ctx, tx, req.serverID, req.userID, req.channelID, in.lock)
+	if err != nil {
+		return err
+	}
+	if err := h.decideDelegatedUpsertTx(ctx, tx, req, in.lock.channelType, actorMasked, g, state); err != nil {
+		return err
+	}
+	if err := writeChannelOverrideTx(ctx, tx, req, in.query, state); err != nil {
+		return err
+	}
+	setAdministratorStripFinalValues(state.administratorStrips, state.override.ID,
+		Permission(req.request.Allow), Permission(req.request.Deny))
+	return nil
+}
+
+// decideDelegatedUpsertTx is the delegated upsert's verdicts on the locked
+// state (#452 §7.2 transaction steps 5-7): the prior row FOR UPDATE, R1-R7 with
+// actorMasked from authorizeDelegatedChannelTx and every target fact read on
+// tx, then requireOverrideGate, then Stage B against the type read under the
+// channel lock. A refusal returns before any write. Whether the write
+// supersedes a move grant is state.supersededTemporaryGrant, the flag that
+// picked the caller's branch, read under the same row lock: R4 then counts
+// every bit of the proposed row.
+func (h *Handler) decideDelegatedUpsertTx(
+	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, channelType string,
+	actorMasked Permission, g mfaenforce.Gate, state *channelOverrideWriteState,
+) error {
+	prior, err := readChannelOverridePriorBits(ctx, tx, channelOverridePriorBitsLockQuery,
+		req.channelID, req.request.TargetType, req.request.TargetID)
+	if err != nil {
+		return err
+	}
+	if err := h.decideDelegatedOverride(ctx, tx, delegatedRoleTargetQueryTx, actorMasked, delegatedOverrideWrite{
+		serverID: req.serverID, actorID: req.userID, channelID: req.channelID,
+		targetType: req.request.TargetType, targetID: req.request.TargetID,
+		prior: prior, next: requestedOverrideBits(req.request), supersedesTemporaryGrant: state.supersededTemporaryGrant,
+	}); err != nil {
+		return err
+	}
+	if state.gateOutcome, err = h.requireOverrideGate(ctx, tx, g, overrideGateInput{
+		priorQuery: channelOverridePriorAllowQuery, parentID: req.channelID, req: req.request,
+		actorID: req.userID, confirm: req.confirm,
+	}); err != nil {
+		return err
+	}
+	if invalid := invalidOverrideBits(req.request.Allow, req.request.Deny, OverridablePermissionsForChannelType(channelType)); invalid != 0 {
+		return errOverrideBitsInvalidForChannelType{invalid: invalid}
+	}
+	return nil
 }
 
 // lockChannelOverrideAuthorityQuery locks the channel and, when it is a voice
@@ -2855,8 +3233,9 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
 		return
 	}
-	if !hasPerm {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	// #452 §7.2 Delete: without server-scope ManageChannels the delegated
+	// pre-check decides, before PrepareCapture and BeginTx (I2).
+	if !hasPerm && !h.preCheckDelegatedDelete(c, serverID, userID, channelID, overrideID) {
 		return
 	}
 	// A linked chat has no overrides to delete (#467, D8): refused after the
@@ -2871,39 +3250,19 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 	var rotations []keyrotation.Rotation
 	var deniedByChannel map[string][]string
 	var administratorStrips []administratorOverrideStrip
+	var deleted deletedChannelOverride
 	plan, err := h.withAuthorityCapture(c.Request.Context(), serverID, []string{channelID}, nil,
 		func(ctx context.Context, tx *sql.Tx) error {
+			if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
+				return err
+			}
 			var mutationErr error
-			rotations, deniedByChannel, administratorStrips, mutationErr = h.deleteChannelOverrideTx(ctx, tx, serverID, userID, tokenEpoch, channelID, overrideID)
+			rotations, deniedByChannel, administratorStrips, mutationErr = h.deleteChannelOverrideTx(ctx, tx, serverID, userID, channelID, overrideID, &deleted)
 			return mutationErr
 		}, userID,
 	)
-	if h.respondCredentialEpochError(c, err) {
-		return
-	}
-	if errors.Is(err, errManageChannelsDenied) || errors.Is(err, ErrNotMember) {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
-		return
-	}
-	if errors.Is(err, errLinkedVoiceChat) {
-		respondLinkedVoiceChat(c)
-		return
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgOverrideNotFound})
-		return
-	}
-	if errors.Is(err, errTemporaryChannelOverrideManaged) {
-		c.JSON(http.StatusConflict, gin.H{"error": errMsgTemporaryOverrideManaged})
-		return
-	}
 	if err != nil {
-		if errors.Is(err, errAmbiguousAuthorityCommit) {
-			h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, []string{channelID})
-			h.logUnconfirmedAdministratorStrips(serverID, StripCauseOverrideDelete, administratorStrips)
-		}
-		h.log.Error("Failed to delete override", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteOverride})
+		h.respondChannelOverrideDeleteError(c, serverID, channelID, administratorStrips, err)
 		return
 	}
 
@@ -2912,11 +3271,69 @@ func (h *Handler) DeleteChannelOverride(c *gin.Context) {
 	// Audit log
 	if h.audit != nil {
 		h.logAudit(c.Request.Context(), serverID, &userID, "channel_override_deleted", "channel", &channelID,
-			map[string]interface{}{"override_id": overrideID})
+			map[string]interface{}{
+				"override_id": overrideID, "target_type": deleted.row.targetType, "target_id": deleted.row.targetID,
+				"allow": deleted.row.bits.allow, "deny": deleted.row.bits.deny, "authority": deleted.authority,
+			})
 	}
 	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, StripCauseOverrideDelete, administratorStrips, rotations)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Override deleted"})
+}
+
+// preCheckDelegatedDelete is DeleteChannelOverride's delegated pre-check on
+// the pool (#452 §7.2 Delete), for an actor the cached check found without
+// server-scope bit 3: the bit-30 entry with RS5, the synced 409, then R1-R7
+// with next = (0, 0) on the row read by id, unlocked. It returns false after
+// writing a refusal. A missing row, like any read it cannot complete, falls
+// through to the transaction, which answers 404 after its own entry check.
+func (h *Handler) preCheckDelegatedDelete(c *gin.Context, serverID, userID, channelID, overrideID string) bool {
+	ctx := c.Request.Context()
+	actorMasked, err := h.preCheckDelegatedChannel(ctx, serverID, userID, channelID)
+	if err != nil {
+		return h.respondDelegatedPreCheck(c, err)
+	}
+	row, err := readChannelOverrideByID(ctx, h.db, channelOverrideByIDSelect, channelID, overrideID)
+	if err != nil {
+		return true
+	}
+	return h.respondDelegatedPreCheck(c, h.decideDelegatedOverride(ctx, h.db, delegatedRoleTargetPreCheckQuery, actorMasked,
+		delegatedOverrideWrite{
+			serverID: serverID, actorID: userID, channelID: channelID,
+			targetType: row.targetType, targetID: row.targetID, prior: row.bits,
+		}))
+}
+
+// respondChannelOverrideDeleteError maps a DeleteChannelOverride write error
+// to its response. A delegated refusal is today's 403, byte for byte (I2); the
+// delegated path's RS5 and synced 409 carry their own bodies. The rest is the
+// server-manager path's mapping, unchanged.
+func (h *Handler) respondChannelOverrideDeleteError(
+	c *gin.Context, serverID, channelID string, administratorStrips []administratorOverrideStrip, err error,
+) {
+	var stepErr *stepup.Error
+	switch {
+	case h.respondCredentialEpochError(c, err):
+	case errors.As(err, &stepErr):
+		mfaenforce.WriteError(c, h.log, err, nil)
+	case errors.Is(err, errManageChannelsDenied), errors.Is(err, ErrNotMember), errors.Is(err, errDelegatedOverrideRefused):
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	case errors.Is(err, errChannelOverrideSynced):
+		respondChannelOverrideSynced(c)
+	case errors.Is(err, errLinkedVoiceChat):
+		respondLinkedVoiceChat(c)
+	case errors.Is(err, sql.ErrNoRows):
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgOverrideNotFound})
+	case errors.Is(err, errTemporaryChannelOverrideManaged):
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgTemporaryOverrideManaged})
+	default:
+		if errors.Is(err, errAmbiguousAuthorityCommit) {
+			h.completeAmbiguousCategoryOverrideCommit(c.Request.Context(), serverID, []string{channelID})
+			h.logUnconfirmedAdministratorStrips(serverID, StripCauseOverrideDelete, administratorStrips)
+		}
+		h.logOverrideWriteFailure("Failed to delete override", err, serverID, channelID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteOverride})
+	}
 }
 
 // GetMyChannelPermissions returns the effective permissions bitfield for the authenticated user in a channel
@@ -2950,8 +3367,13 @@ func (h *Handler) GetMyChannelPermissions(c *gin.Context) {
 	}
 
 	// #3406: a decimal string, like every RBAC bitfield on the wire; a
-	// float64 reader loses the low bits once bit 62 is set.
-	c.JSON(http.StatusOK, gin.H{"permissions": strconv.FormatInt(int64(perms), 10)})
+	// float64 reader loses the low bits once bit 62 is set. The capability
+	// flag rides here too (#452 PR 2): a bit-3-only holder gets 403 on the
+	// overrides GET and learns it from this route.
+	c.JSON(http.StatusOK, gin.H{
+		"permissions":  strconv.FormatInt(int64(perms), 10),
+		"capabilities": channelScopedManagementCapability(),
+	})
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3308,7 +3730,15 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"overrides": overrides})
+	// #452 PR 2: a category override may hold the union C, the set the
+	// category upsert accepts, and the per-type map shows which bits reach
+	// which child types (D-M11).
+	c.JSON(http.StatusOK, gin.H{
+		"overrides":                       overrides,
+		"overridable_permissions":         overridablePermissionsWire(ChannelOverridablePermissions),
+		"overridable_permissions_by_type": overridablePermissionsByType(),
+		"capabilities":                    channelScopedManagementCapability(),
+	})
 }
 
 // UpsertCategoryOverride creates or updates a category permission override.
@@ -3330,7 +3760,7 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 	}
 	// Stage A (#452): a category accepts the union C, checked before any
 	// database read. There is no stage B for a category.
-	if !rejectInvalidOverrideBits(c, req, acceptedOverrideBitsPR1) {
+	if !rejectInvalidOverrideBits(c, req, ChannelOverridablePermissions) {
 		return
 	}
 
@@ -3345,7 +3775,7 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 		return
 	}
 
-	if !h.authorizeOverrideUpsert(c, serverID, userID, req) {
+	if !h.authorizeOverrideUpsert(c, serverID, userID, req, nil) {
 		return
 	}
 	// overrides.category_upsert is always fresh (D-2): the charge reads no
@@ -3510,12 +3940,14 @@ func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, 
 func (h *Handler) deleteChannelOverrideTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	serverID, userID, tokenEpoch, channelID, overrideID string,
+	serverID, userID, channelID, overrideID string,
+	deleted *deletedChannelOverride,
 ) ([]keyrotation.Rotation, map[string][]string, []administratorOverrideStrip, error) {
-	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
-		return nil, nil, nil, err
-	}
 	if _, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID); err != nil {
+		if errors.Is(err, errManageChannelsDenied) {
+			// #452 §7.2: no server-scope bit 3 on tx, so the delegated path decides.
+			return h.deleteDelegatedChannelOverrideTx(ctx, tx, serverID, userID, channelID, overrideID, deleted)
+		}
 		return nil, nil, nil, err
 	}
 	_, linkedChat, err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID)
@@ -3527,7 +3959,38 @@ func (h *Handler) deleteChannelOverrideTx(
 	if linkedChat {
 		return nil, nil, nil, errLinkedVoiceChat
 	}
-	if err := rejectTemporaryChannelOverrideDelete(ctx, tx, channelID, overrideID); err != nil {
+	row, err := rejectTemporaryChannelOverrideDelete(ctx, tx, channelID, overrideID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	*deleted = deletedChannelOverride{row: row, authority: AuthorityServer}
+	var administratorStrips []administratorOverrideStrip
+	rotations, deniedByChannel, err := h.FencePostStateLossTx(ctx, tx, serverID, userID, []string{channelID}, func() error {
+		strips, err := stripChannelAdministratorBitsTx(ctx, tx, []string{channelID})
+		if err != nil {
+			return err
+		}
+		administratorStrips = strips
+		return deleteChannelOverrideRowTx(ctx, tx, channelID, overrideID, administratorStrips)
+	})
+	return rotations, deniedByChannel, administratorStrips, err
+}
+
+// deleteDelegatedChannelOverrideTx is the delegated delete's write (#452 §7.2
+// Delete), reached when deleteChannelOverrideTx found no server-scope bit 3
+// on tx. It locks the channel (lockDelegatedChannelTx). Then, inside
+// FencePostStateLossTx, the legacy bit-62 strip runs first, so the entry
+// resolve, the bit-30 check (403, RS5 on tx), R4 and the row the decision
+// reads are all the state the delete applies to, and the key revocation for
+// any VIEW the strip removes is recorded (I3); then authorizeDelegatedEntryTx
+// and the synced 409; then decideDelegatedDeleteTx; then the delete. A refusal
+// returns from the fenced write before the DELETE, and the transaction rolls
+// the strip back with it.
+func (h *Handler) deleteDelegatedChannelOverrideTx(
+	ctx context.Context, tx *sql.Tx, serverID, userID, channelID, overrideID string, deleted *deletedChannelOverride,
+) ([]keyrotation.Rotation, map[string][]string, []administratorOverrideStrip, error) {
+	lock, err := lockDelegatedChannelTx(ctx, tx, channelID, serverID)
+	if err != nil {
 		return nil, nil, nil, err
 	}
 	var administratorStrips []administratorOverrideStrip
@@ -3537,46 +4000,125 @@ func (h *Handler) deleteChannelOverrideTx(
 			return err
 		}
 		administratorStrips = strips
-		result, err := tx.ExecContext(ctx,
-			`DELETE FROM channel_permission_overrides WHERE id = $1 AND channel_id = $2`, overrideID, channelID,
-		)
+		actorMasked, err := h.authorizeDelegatedEntryTx(ctx, tx, serverID, userID, channelID, lock)
 		if err != nil {
 			return err
 		}
-		rowsAffected, err := result.RowsAffected()
+		decided, err := h.decideDelegatedDeleteTx(ctx, tx, serverID, userID, channelID, overrideID, actorMasked)
+		*deleted = decided
 		if err != nil {
 			return err
 		}
-		if rowsAffected == 0 {
-			return sql.ErrNoRows
-		}
-		// The route accepts any uuid spelling; the strip holds the canonical id.
-		deletedID, err := uuid.Parse(overrideID)
-		if err != nil {
-			return fmt.Errorf("parse deleted channel override id: %w", err)
-		}
-		markAdministratorStripsDeleted(administratorStrips, func(s administratorOverrideStrip) bool {
-			return s.overrideID == deletedID.String()
-		})
-		return nil
+		return deleteChannelOverrideRowTx(ctx, tx, channelID, overrideID, administratorStrips)
 	})
 	return rotations, deniedByChannel, administratorStrips, err
 }
 
-func rejectTemporaryChannelOverrideDelete(ctx context.Context, tx *sql.Tx, channelID, overrideID string) error {
-	var targetType, temporaryReason string
-	var isTemporary bool
-	err := tx.QueryRowContext(ctx,
-		`SELECT target_type, is_temporary, COALESCE(temporary_reason, '')
-		 FROM channel_permission_overrides WHERE id = $1 AND channel_id = $2 FOR UPDATE`, overrideID, channelID,
-	).Scan(&targetType, &isTemporary, &temporaryReason)
+// decideDelegatedDeleteTx is the delegated delete's verdicts on the locked row,
+// after the entry check (403/RS5) and the synced 409: a missing row (404), then
+// R1-R7 with next = (0, 0) (403), then the temporary move grant (409).
+// rejectTemporaryChannelOverrideDelete reads the row by id FOR UPDATE; a
+// missing row has no target to decide on and returns sql.ErrNoRows. The target
+// and the prior bits come from that locked row, never from the request.
+func (h *Handler) decideDelegatedDeleteTx(
+	ctx context.Context, tx *sql.Tx, serverID, userID, channelID, overrideID string, actorMasked Permission,
+) (deletedChannelOverride, error) {
+	row, err := rejectTemporaryChannelOverrideDelete(ctx, tx, channelID, overrideID)
+	if err != nil && !errors.Is(err, errTemporaryChannelOverrideManaged) {
+		return deletedChannelOverride{}, err
+	}
+	deleted := deletedChannelOverride{row: row, authority: AuthorityChannelDelegate}
+	if decideErr := h.decideDelegatedOverride(ctx, tx, delegatedRoleTargetQueryTx, actorMasked, delegatedOverrideWrite{
+		serverID: serverID, actorID: userID, channelID: channelID,
+		targetType: row.targetType, targetID: row.targetID, prior: row.bits,
+	}); decideErr != nil {
+		return deleted, decideErr
+	}
+	return deleted, err
+}
+
+// deleteChannelOverrideRowTx is the delete's DML on both paths: the row by id,
+// sql.ErrNoRows when it is gone, then the strip audit marks it deleted.
+func deleteChannelOverrideRowTx(
+	ctx context.Context, tx *sql.Tx, channelID, overrideID string, administratorStrips []administratorOverrideStrip,
+) error {
+	result, err := tx.ExecContext(ctx,
+		`DELETE FROM channel_permission_overrides WHERE id = $1 AND channel_id = $2`, overrideID, channelID,
+	)
 	if err != nil {
 		return err
 	}
-	if targetType == "user" && isTemporary && temporaryReason == "move_granted" {
-		return errTemporaryChannelOverrideManaged
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
 	}
+	if rowsAffected == 0 {
+		return sql.ErrNoRows
+	}
+	// The route accepts any uuid spelling; the strip holds the canonical id.
+	deletedID, err := uuid.Parse(overrideID)
+	if err != nil {
+		return fmt.Errorf("parse deleted channel override id: %w", err)
+	}
+	markAdministratorStripsDeleted(administratorStrips, func(s administratorOverrideStrip) bool {
+		return s.overrideID == deletedID.String()
+	})
 	return nil
+}
+
+// storedChannelOverride is a channel override row read by id: its target and
+// bits, and its temporary-grant marker.
+type storedChannelOverride struct {
+	channelOverrideRow
+	isTemporary     bool
+	temporaryReason string
+}
+
+// deletedChannelOverride is what DeleteChannelOverride's audit row records:
+// the row as read under lock before the delete, and the path that allowed it.
+type deletedChannelOverride struct {
+	row       storedChannelOverride
+	authority string
+}
+
+const (
+	// channelOverrideByIDSelect reads one row by id, unlocked on the delegated
+	// delete's pre-check.
+	channelOverrideByIDSelect = `
+		SELECT target_type, target_id, allow, deny, is_temporary, COALESCE(temporary_reason, '')
+		FROM channel_permission_overrides WHERE id = $1 AND channel_id = $2`
+	// channelOverrideByIDLockQuery is the same read FOR UPDATE, the lock
+	// rejectTemporaryChannelOverrideDelete has always taken.
+	channelOverrideByIDLockQuery = channelOverrideByIDSelect + `
+		FOR UPDATE`
+)
+
+func readChannelOverrideByID(ctx context.Context, q rowQuerier, query, channelID, overrideID string) (storedChannelOverride, error) {
+	var row storedChannelOverride
+	var allow, deny int64
+	if err := q.QueryRowContext(ctx, query, overrideID, channelID).Scan(
+		&row.targetType, &row.targetID, &allow, &deny, &row.isTemporary, &row.temporaryReason,
+	); err != nil {
+		return storedChannelOverride{}, err
+	}
+	row.bits = overrideBits{allow: Permission(allow), deny: Permission(deny)}
+	return row, nil
+}
+
+// rejectTemporaryChannelOverrideDelete locks the row a delete removes FOR
+// UPDATE and returns it, with errTemporaryChannelOverrideManaged when it is a
+// lifecycle-owned temporary move grant. It also reads the row's target, allow
+// and deny (#452 §7.2 Delete), so the delegated path decides R1-R7 on the
+// locked row; the server-manager path ignores the row.
+func rejectTemporaryChannelOverrideDelete(ctx context.Context, tx *sql.Tx, channelID, overrideID string) (storedChannelOverride, error) {
+	row, err := readChannelOverrideByID(ctx, tx, channelOverrideByIDLockQuery, channelID, overrideID)
+	if err != nil {
+		return row, err
+	}
+	if row.targetType == "user" && row.isTemporary && row.temporaryReason == "move_granted" {
+		return row, errTemporaryChannelOverrideManaged
+	}
+	return row, nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3929,19 +4471,11 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			if _, err := h.resolveManageChannelsTx(ctx, tx, authority.serverID, authority.userID); err != nil {
 				return err
 			}
-			var lockedTargetType, lockedTargetID string
-			if err := tx.QueryRowContext(ctx, `
-				SELECT target_type, target_id
-				FROM category_permission_overrides
-				WHERE id = $1 AND category_id = $2
-				FOR UPDATE`, overrideID, authority.categoryID,
-			).Scan(&lockedTargetType, &lockedTargetID); err != nil {
-				return fmt.Errorf("lock category override for delete: %w", err)
+			locked, err := lockCategoryOverrideForDeleteTx(ctx, tx, overrideID, authority.categoryID, targetType, targetID)
+			if err != nil {
+				return err
 			}
-			if lockedTargetType != targetType || lockedTargetID != targetID {
-				return sql.ErrNoRows
-			}
-			conflict, err := hasTemporaryMoveGrantForChannelsTx(ctx, tx, lockedChannelIDs, lockedTargetType, lockedTargetID)
+			conflict, err := hasTemporaryMoveGrantForChannelsTx(ctx, tx, lockedChannelIDs, locked.targetType, locked.targetID)
 			if err != nil {
 				return err
 			}
@@ -3950,46 +4484,98 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			}
 			var fenceErr error
 			*rotations, *deniedByChannel, fenceErr = h.FencePostStateLossTx(ctx, tx, authority.serverID, authority.userID, lockedChannelIDs, func() error {
-				strips, err := stripChannelAdministratorBitsTx(ctx, tx, lockedChannelIDs)
-				if err != nil {
+				if err := stripCategoryOverrideDeleteChannelsTx(ctx, tx, locked, lockedChannelIDs, authority.administratorStrips); err != nil {
 					return err
 				}
-				// The cascade below deletes every synced child row for the
-				// target, so a stripped one is audited as deleted.
-				markAdministratorStripsDeleted(strips, func(s administratorOverrideStrip) bool {
-					return s.targetType == lockedTargetType && s.targetID == lockedTargetID
-				})
-				if authority.administratorStrips != nil {
-					*authority.administratorStrips = strips
-				}
-				result, err := tx.ExecContext(ctx,
-					`DELETE FROM category_permission_overrides WHERE id = $1 AND category_id = $2`,
-					overrideID, authority.categoryID,
-				)
-				if err != nil {
-					return fmt.Errorf("delete category override: %w", err)
-				}
-				deleted, err := result.RowsAffected()
-				if err != nil {
-					return fmt.Errorf("count deleted category override: %w", err)
-				}
-				if deleted != 1 {
-					return sql.ErrNoRows
-				}
-				if len(lockedChannelIDs) == 0 {
-					return nil
-				}
-				if _, err := tx.ExecContext(ctx, `
-					DELETE FROM channel_permission_overrides
-					WHERE channel_id = ANY($1::uuid[]) AND target_type = $2 AND target_id = $3
-				`, pq.Array(lockedChannelIDs), lockedTargetType, lockedTargetID); err != nil {
-					return fmt.Errorf("cascade delete synced channel overrides: %w", err)
-				}
-				return nil
+				return deleteCategoryOverrideCascadeTx(ctx, tx, locked, lockedChannelIDs)
 			})
 			return fenceErr
 		}, authority.userID,
 	)
+}
+
+// lockedCategoryOverride is the category override row a delete removes, with
+// the target read under lockCategoryOverrideForDeleteTx's row lock.
+type lockedCategoryOverride struct {
+	id, categoryID       string
+	targetType, targetID string
+}
+
+// lockCategoryOverrideForDeleteTx locks the category override row FOR UPDATE
+// and requires the target read under that lock to be the caller's targetType
+// and targetID. A failed read returns the wrapped scan error; a different
+// target returns sql.ErrNoRows.
+func lockCategoryOverrideForDeleteTx(
+	ctx context.Context, tx *sql.Tx, overrideID, categoryID, targetType, targetID string,
+) (lockedCategoryOverride, error) {
+	locked := lockedCategoryOverride{id: overrideID, categoryID: categoryID}
+	if err := tx.QueryRowContext(ctx, `
+		SELECT target_type, target_id
+		FROM category_permission_overrides
+		WHERE id = $1 AND category_id = $2
+		FOR UPDATE`, overrideID, categoryID,
+	).Scan(&locked.targetType, &locked.targetID); err != nil {
+		return lockedCategoryOverride{}, fmt.Errorf("lock category override for delete: %w", err)
+	}
+	if locked.targetType != targetType || locked.targetID != targetID {
+		return lockedCategoryOverride{}, sql.ErrNoRows
+	}
+	return locked, nil
+}
+
+// stripCategoryOverrideDeleteChannelsTx is a category override delete's inline
+// bit-62 strip (#452 §7.1) on the synced children, run inside the fenced write
+// before deleteCategoryOverrideCascadeTx. When administratorStrips is set it
+// receives the stripped rows for the post-commit audit.
+func stripCategoryOverrideDeleteChannelsTx(
+	ctx context.Context, tx *sql.Tx, locked lockedCategoryOverride, channelIDs []string,
+	administratorStrips *[]administratorOverrideStrip,
+) error {
+	strips, err := stripChannelAdministratorBitsTx(ctx, tx, channelIDs)
+	if err != nil {
+		return err
+	}
+	// The cascade in deleteCategoryOverrideCascadeTx deletes every synced
+	// child row for the target, so a stripped one is audited as deleted.
+	markAdministratorStripsDeleted(strips, func(s administratorOverrideStrip) bool {
+		return s.targetType == locked.targetType && s.targetID == locked.targetID
+	})
+	if administratorStrips != nil {
+		*administratorStrips = strips
+	}
+	return nil
+}
+
+// deleteCategoryOverrideCascadeTx deletes the locked category override row,
+// then every synced child's channel override row for the same target. A
+// category row that is no longer there is sql.ErrNoRows.
+func deleteCategoryOverrideCascadeTx(
+	ctx context.Context, tx *sql.Tx, locked lockedCategoryOverride, channelIDs []string,
+) error {
+	result, err := tx.ExecContext(ctx,
+		`DELETE FROM category_permission_overrides WHERE id = $1 AND category_id = $2`,
+		locked.id, locked.categoryID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete category override: %w", err)
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count deleted category override: %w", err)
+	}
+	if deleted != 1 {
+		return sql.ErrNoRows
+	}
+	if len(channelIDs) == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM channel_permission_overrides
+		WHERE channel_id = ANY($1::uuid[]) AND target_type = $2 AND target_id = $3
+	`, pq.Array(channelIDs), locked.targetType, locked.targetID); err != nil {
+		return fmt.Errorf("cascade delete synced channel overrides: %w", err)
+	}
+	return nil
 }
 
 // syncedChannelsForCategory returns every sync_permissions child of a category

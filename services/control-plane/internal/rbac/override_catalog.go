@@ -18,12 +18,6 @@ func invalidOverrideBits(allow, deny int64, accepted Permission) int64 {
 	return (allow | deny) &^ int64(accepted)
 }
 
-// acceptedChannelOverrideBits is what a channel override write accepts in PR 1:
-// the channel type's catalog set without bit 30 (D-M11, I9).
-func acceptedChannelOverrideBits(channelType string) Permission {
-	return OverridablePermissionsForChannelType(channelType) & acceptedOverrideBitsPR1
-}
-
 // respondInvalidOverrideBits writes the catalog 400. invalid_bits is the
 // decimal string of the refused bits, like every bitfield on the wire (#3406).
 func respondInvalidOverrideBits(c *gin.Context, invalid int64) {
@@ -42,6 +36,33 @@ func rejectInvalidOverrideBits(c *gin.Context, req UpsertOverrideRequest, accept
 		return false
 	}
 	return true
+}
+
+// overridablePermissionsWire is a catalog set's wire form: a decimal string,
+// like every bitfield on the wire (#3406).
+func overridablePermissionsWire(set Permission) string {
+	return strconv.FormatInt(int64(set), 10)
+}
+
+// overridablePermissionsByType maps each channel type to the set a channel
+// override of that type may hold (#452, D-M11), so the category editor can
+// show which bits reach which child types.
+func overridablePermissionsByType() map[string]string {
+	return map[string]string{
+		"text":     overridablePermissionsWire(OverridablePermissionsForChannelType("text")),
+		"bulletin": overridablePermissionsWire(OverridablePermissionsForChannelType("bulletin")),
+		"voice":    overridablePermissionsWire(OverridablePermissionsForChannelType("voice")),
+	}
+}
+
+// channelScopedManagementCapability is the capabilities object on the override
+// list GETs and GET /channels/{id}/permissions (#452, D-P7 as amended). It says
+// this binary decides Manage Channels (bit 3) and Manage Permissions (bit 30)
+// per channel, so it is the same for every caller who gets the 200. A server
+// without channel-scoped management omits it, and Desktop reads that as "not
+// supported".
+func channelScopedManagementCapability() map[string]bool {
+	return map[string]bool{"channel_scoped_management": true}
 }
 
 // errOverrideBitsInvalidForChannelType is the authoritative stage-B refusal

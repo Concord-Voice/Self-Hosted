@@ -1227,7 +1227,7 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	}
 	normalizeUpdateChannelGroupID(&req)
 
-	serverID, ok := h.admitUpdateChannel(c, userID, channelID, req)
+	serverID, state, ok := h.admitUpdateChannel(c, userID, channelID, req)
 	if !ok {
 		return
 	}
@@ -1236,7 +1236,7 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	channel, err := h.executeChannelUpdate(c.Request.Context(), serverID, userID, middleware.TokenCredentialEpoch(c), channelID, req)
+	channel, prior, err := h.executeChannelUpdate(c.Request.Context(), serverID, userID, middleware.TokenCredentialEpoch(c), channelID, req, state)
 	if errors.Is(err, errChannelTypeChangeRefused) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Channel type cannot be changed"})
 		return
@@ -1257,6 +1257,11 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return
 	}
+	if mfaenforce.IsGateError(err) {
+		// RS5 at channel scope, decided on the transaction.
+		mfaenforce.WriteError(c, h.log, err, writeChannelNotFound)
+		return
+	}
 	if errors.Is(err, rbac.ErrTemporaryChannelOverrideManaged) {
 		c.JSON(http.StatusConflict, gin.H{"error": "Temporary move access is system-managed"})
 		return
@@ -1266,13 +1271,72 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 		return
 	}
 	if err != nil {
+		h.log.Error(errMsgFailedUpdateChannel, "failure_class", "channel_update_failed", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
 		return
 	}
 
 	h.log.Info("Channel updated", "channel_id", channelID, "user_id", userID)
+	h.auditChannelChange(c.Request.Context(), serverID, userID, channelID, "channel_updated",
+		map[string]interface{}{"changed_fields": channelChangedFields(prior, channel)})
 	h.broadcastChannelUpdated(channel)
 	c.JSON(http.StatusOK, gin.H{"channel": channel})
+}
+
+// channelChangedFields is the channel_updated audit's changed_fields: the
+// sorted names of the fields whose value differs between prior, the row locked
+// in the write transaction, and channel, the row the UPDATE returned. Names
+// only, never values: the audit log is readable with View Audit Log alone, so a
+// value would show a private channel's contents to a member who cannot see
+// that channel. The type is not compared: it cannot change.
+func channelChangedFields(prior channelAuthorityState, channel models.Channel) []string {
+	changed := []string{}
+	for field, same := range map[string]bool{
+		"name":               prior.Name == channel.Name,
+		"emoji":              sameOptionalString(prior.Emoji, channel.Emoji),
+		"audio_quality_tier": sameOptionalString(prior.AudioQualityTier, channel.AudioQualityTier),
+		"group_id":           sameOptionalString(prior.GroupID, channel.GroupID),
+	} {
+		if !same {
+			changed = append(changed, field)
+		}
+	}
+	sort.Strings(changed)
+	return changed
+}
+
+func sameOptionalString(left, right *string) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return *left == *right
+}
+
+// auditChannelChange writes a channel PATCH, DELETE or expiration audit row
+// after a confirmed commit (#477), through the rbac audit writer, best-effort.
+// authority is one of the rbac audit authorities: server when the actor's
+// server-scope permissions hold Manage Channels or Administrator,
+// channel_delegate when they do not, and unknown when they cannot be read,
+// which is logged with its failure_class.
+// ponytail: authority is read after the commit, so a demotion in between can
+// label a server-authorized change channel_delegate; return the transaction's
+// own decision from authorizeManageChannelsTx if the audit needs to be exact.
+func (h *Handler) auditChannelChange(ctx context.Context, serverID, userID, channelID, action string, metadata map[string]interface{}) {
+	if h.authority == nil {
+		return
+	}
+	perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, userID, "")
+	switch {
+	case err != nil:
+		h.log.Warn("Failed to read channel audit authority", "failure_class", "channel_audit_authority_read",
+			"action", action, "server_id", serverID, "channel_id", channelID, "error", err)
+		metadata["authority"] = rbac.AuthorityUnknown
+	case perms&(rbac.PermAdministrator|rbac.PermManageChannels) != 0:
+		metadata["authority"] = rbac.AuthorityServer
+	default:
+		metadata["authority"] = rbac.AuthorityChannelDelegate
+	}
+	h.authority.AuditChannelChange(ctx, serverID, userID, channelID, action, metadata)
 }
 
 // normalizeUpdateChannelGroupID makes all UUID spellings accepted by the
@@ -1291,30 +1355,45 @@ func normalizeUpdateChannelGroupID(req *UpdateChannelRequest) {
 	req.GroupID = &canonicalGroupID
 }
 
-func (h *Handler) admitUpdateChannel(c *gin.Context, userID, channelID string, req UpdateChannelRequest) (string, bool) {
+// admitUpdateChannel is UpdateChannel's pooled admission: the channel's server
+// and its unlocked authority state, then authorizeChannelUpdateTx's predicate
+// on that unlocked read, then the group binding. The returned state is the
+// preflight executeChannelUpdate starts from. The pool only refuses: RS5 at
+// channel scope, on the pool, where the denial came from.
+func (h *Handler) admitUpdateChannel(c *gin.Context, userID, channelID string, req UpdateChannelRequest) (string, channelAuthorityState, bool) {
 	serverID, err := h.lookupChannelServerID(channelID)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
-		return "", false
+		return "", channelAuthorityState{}, false
 	}
 	if err != nil {
+		h.log.Error("Failed to look up channel server", "failure_class", "channel_server_lookup", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
-		return "", false
+		return "", channelAuthorityState{}, false
 	}
-	hasPerm, err := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", rbac.PermManageChannels)
+	ctx := c.Request.Context()
+	state, err := h.channelAuthorityState(ctx, channelID)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
+		return "", channelAuthorityState{}, false
+	}
 	if err != nil {
-		h.log.Error(logMsgFailedCheckPermissions, "error", err)
+		h.log.Error("Failed to read channel authority state", "failure_class", "channel_authority_state_read", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
-		return "", false
+		return "", channelAuthorityState{}, false
 	}
-	if !hasPerm {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
-		return "", false
+	if err := h.refuseManageChannelsOnPool(ctx, serverID, userID, isServerScopedChannelUpdate(state, req), []string{channelID}); err != nil {
+		if mfaenforce.IsGateError(err) {
+			mfaenforce.WriteError(c, h.log, err, writeChannelNotFound)
+		} else {
+			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		}
+		return "", channelAuthorityState{}, false
 	}
 	if !h.validateUpdateChannelGroupOwnership(c, req, serverID) {
-		return "", false
+		return "", channelAuthorityState{}, false
 	}
-	return serverID, true
+	return serverID, state, true
 }
 
 func (h *Handler) validateUpdateChannelAudioTier(c *gin.Context, req UpdateChannelRequest, serverID string) bool {
@@ -1390,6 +1469,11 @@ type channelAuthorityState struct {
 	GroupID         *string
 	SyncPermissions bool
 	Type            string
+	// Name, Emoji and AudioQualityTier are read only by
+	// lockChannelAuthorityStateTx, for the channel_updated audit.
+	Name             string
+	Emoji            *string
+	AudioQualityTier *string
 }
 
 // isVoice reports whether the stored channel type is voice.
@@ -1413,16 +1497,15 @@ func (h *Handler) channelAuthorityState(ctx context.Context, channelID string) (
 	return state, nil
 }
 
-func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, error) {
-	state, err := h.channelAuthorityState(ctx, channelID)
-	if err != nil {
-		return models.Channel{}, err
-	}
+// executeChannelUpdate runs the update from state, admitUpdateChannel's
+// unlocked preflight read of the channel. It returns the updated channel and
+// the row as the write transaction locked it, before the UPDATE.
+func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest, state channelAuthorityState) (models.Channel, channelAuthorityState, error) {
 	// Any type change is refused, text<->bulletin included. Each write
 	// transaction re-checks the type against its locked row, so a request
 	// that raced past this read still gets the refusal and writes nothing.
 	if state.Type != req.Type {
-		return models.Channel{}, errChannelTypeChangeRefused
+		return models.Channel{}, channelAuthorityState{}, errChannelTypeChangeRefused
 	}
 	if req.GroupID != nil {
 		return h.moveSyncedChannel(ctx, serverID, userID, tokenEpoch, channelID, req, state)
@@ -1430,15 +1513,16 @@ func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, to
 	return h.executeOrdinaryChannelUpdate(ctx, serverID, userID, tokenEpoch, channelID, req)
 }
 
-func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, error) {
+func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, channelAuthorityState, error) {
 	var channel models.Channel
 	channel.ID = channelID
 	channel.Name = req.Name
 	channel.Type = req.Type
+	var none channelAuthorityState
 
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
-		return channel, fmt.Errorf("begin channel update transaction: %w", err)
+		return channel, none, fmt.Errorf("begin channel update transaction: %w", err)
 	}
 	defer func() {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
@@ -1446,26 +1530,23 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 		}
 	}()
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
-		return channel, err
+		return channel, none, err
 	}
 	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
-		return channel, err
+		return channel, none, err
 	}
-	actorPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
+	// The row is locked, with its type and group_id, before the permission
+	// check that reads them (spec §7.2). The check still precedes the type
+	// re-check here, as it did before the lock moved.
+	locked, err := lockChannelAuthorityStateTx(ctx, tx, serverID, channelID)
 	if err != nil {
-		return channel, fmt.Errorf("resolve current channel update actor permissions: %w", err)
+		return channel, none, err
 	}
-	if !actorPerms.Has(rbac.PermManageChannels) {
-		return channel, errManageChannelsDenied
+	if err := h.authorizeChannelUpdateTx(ctx, tx, serverID, userID, channelID, locked, req); err != nil {
+		return channel, none, err
 	}
-	var lockedType string
-	if err := tx.QueryRowContext(ctx,
-		`SELECT type FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&lockedType); err != nil {
-		return channel, fmt.Errorf("lock channel update authority state: %w", err)
-	}
-	if lockedType != req.Type {
-		return channel, errChannelTypeChangeRefused
+	if locked.Type != req.Type {
+		return channel, none, errChannelTypeChangeRefused
 	}
 
 	err = tx.QueryRowContext(ctx,
@@ -1484,14 +1565,14 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 	)
 	if err != nil {
 		if err != sql.ErrNoRows {
-			h.log.Error("Failed to update channel", "error", err)
+			h.log.Error(errMsgFailedUpdateChannel, "error", err)
 		}
-		return channel, err
+		return channel, none, err
 	}
 	if err := tx.Commit(); err != nil {
-		return channel, fmt.Errorf("commit channel update transaction: %w", err)
+		return channel, none, fmt.Errorf("commit channel update transaction: %w", err)
 	}
-	return channel, nil
+	return channel, locked, nil
 }
 
 // moveSyncedChannel changes a materialized category authority source. A synced
@@ -1502,9 +1583,10 @@ func (h *Handler) moveSyncedChannel(
 	serverID, userID, tokenEpoch, channelID string,
 	req UpdateChannelRequest,
 	preflight channelAuthorityState,
-) (models.Channel, error) {
+) (models.Channel, channelAuthorityState, error) {
+	var none channelAuthorityState
 	if h.authority == nil {
-		return models.Channel{}, errChannelAuthorityUnavailable
+		return models.Channel{}, none, errChannelAuthorityUnavailable
 	}
 	move := syncedChannelMoveRequest{
 		serverID: serverID, userID: userID, tokenEpoch: tokenEpoch, channelID: channelID,
@@ -1512,11 +1594,11 @@ func (h *Handler) moveSyncedChannel(
 	}
 	move.target = newSyncedChannelMoveTarget(move.preflight, move.channelID, move.update)
 	for attempt := 0; attempt < 2; attempt++ {
-		channel, rotations, err := h.runSyncedChannelMoveAttempt(ctx, move)
+		out, err := h.runSyncedChannelMoveAttempt(ctx, move)
 		if errors.Is(err, errChannelAuthoritySetChanged) {
 			state, stateErr := h.channelAuthorityState(ctx, channelID)
 			if stateErr != nil {
-				return models.Channel{}, stateErr
+				return models.Channel{}, none, stateErr
 			}
 			move.preflight = state
 			move.target = newSyncedChannelMoveTarget(move.preflight, move.channelID, move.update)
@@ -1526,14 +1608,14 @@ func (h *Handler) moveSyncedChannel(
 			if rbac.IsAmbiguousAuthorityCommit(err) {
 				h.authority.FailClosedChannelAuthorityMutation(ctx, serverID, move.target.affectedIDs)
 			}
-			return models.Channel{}, err
+			return models.Channel{}, none, err
 		}
-		if _, wasDeleted := authorityRotationDeletedChannelIDs(rotations)[channelID]; wasDeleted {
-			return models.Channel{}, errChannelDeletedDuringAuthorityRotation
+		if _, wasDeleted := authorityRotationDeletedChannelIDs(out.rotations)[channelID]; wasDeleted {
+			return models.Channel{}, none, errChannelDeletedDuringAuthorityRotation
 		}
-		return channel, nil
+		return out.channel, out.prior, nil
 	}
-	return models.Channel{}, errChannelAuthoritySetChanged
+	return models.Channel{}, none, errChannelAuthoritySetChanged
 }
 
 // syncedChannelMoveTarget is derived from the authoritative preflight and is
@@ -1579,9 +1661,12 @@ type syncedChannelMoveOutput struct {
 	// confirmed commit only.
 	strips     rbac.AdministratorOverrideStrips
 	stripCause rbac.AdministratorStripCause
+	// prior is the channel row as the transaction locked it, for the
+	// channel_updated audit.
+	prior channelAuthorityState
 }
 
-func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request syncedChannelMoveRequest) (models.Channel, []keyrotation.Rotation, error) {
+func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request syncedChannelMoveRequest) (syncedChannelMoveOutput, error) {
 	out := syncedChannelMoveOutput{channel: models.Channel{ID: request.channelID, Name: request.update.Name, Type: request.update.Type}}
 	plan, err := h.authority.RunChannelAuthorityMutation(ctx, request.serverID, request.target.voiceIDs,
 		func(ctx context.Context, tx *sql.Tx) error {
@@ -1596,11 +1681,11 @@ func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request synce
 			// No audit row for an unconfirmed commit; this line is the trace.
 			h.authority.LogUnconfirmedAdministratorOverrideStrips(request.serverID, out.stripCause, out.strips)
 		}
-		return models.Channel{}, nil, err
+		return syncedChannelMoveOutput{}, err
 	}
 	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, request.serverID, request.target.affectedIDs, plan, out.rotations, out.deniedByChannel)
 	h.authority.LogAdministratorOverrideStrips(ctx, request.serverID, request.userID, out.stripCause, out.strips, out.rotations)
-	return out.channel, out.rotations, nil
+	return out, nil
 }
 
 type syncedChannelMoveState struct {
@@ -1612,6 +1697,8 @@ type syncedChannelMoveState struct {
 	// before it (Phase 4 M4).
 	deleted    rbac.AdministratorOverrideStrips
 	candidates rbac.ChannelKeyCandidates
+	// locked is the channel row as this transaction locked it.
+	locked channelAuthorityState
 	// fenceIDs is the moved channel and, for a voice channel, its linked
 	// chat, locked together: the set the key fence captures and revokes
 	// (#467, D6).
@@ -1623,6 +1710,7 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	if err != nil {
 		return err
 	}
+	out.prior = state.locked
 	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, &out.channel); err != nil {
 		return err
 	}
@@ -1666,11 +1754,12 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 	if locked.SyncPermissions != request.preflight.SyncPermissions || !sameOptionalGroupID(locked.GroupID, request.preflight.GroupID) {
 		return syncedChannelMoveState{}, errChannelAuthoritySetChanged
 	}
-	if err := h.requireManageChannelsTx(ctx, tx, request.serverID, request.userID, "resolve current channel move actor permissions"); err != nil {
+	if err := h.authorizeChannelUpdateTx(ctx, tx, request.serverID, request.userID, request.channelID, locked, request.update); err != nil {
 		return syncedChannelMoveState{}, err
 	}
 	state := syncedChannelMoveState{
 		syncMove: locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
+		locked:   locked,
 	}
 	if !state.syncMove {
 		return state, nil
@@ -1719,24 +1808,206 @@ func moveChannelGroupIDs(current, target *string) []string {
 func lockChannelAuthorityStateTx(ctx context.Context, tx *sql.Tx, serverID, channelID string) (channelAuthorityState, error) {
 	var state channelAuthorityState
 	err := tx.QueryRowContext(ctx, `
-		SELECT group_id, sync_permissions, type
+		SELECT group_id, sync_permissions, type, name, emoji, audio_quality_tier
 		FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type)
+	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type, &state.Name, &state.Emoji, &state.AudioQualityTier)
 	if err != nil {
 		return state, fmt.Errorf("lock channel authority state: %w", err)
 	}
 	return state, nil
 }
 
-func (h *Handler) requireManageChannelsTx(ctx context.Context, tx *sql.Tx, serverID, userID, operation string) error {
-	perms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
+// isServerScopedChannelUpdate reports whether an update needs server-scope
+// Manage Channels on top of channel scope (spec §7.2): only a group move. A
+// request that resends the current group_id is not one. A type change is
+// refused with the PR 1 400 instead (D-P25), so it is not judged here.
+func isServerScopedChannelUpdate(current channelAuthorityState, req UpdateChannelRequest) bool {
+	return req.GroupID != nil && !sameOptionalGroupID(current.GroupID, req.GroupID)
+}
+
+// authorizeChannelUpdateTx is UpdateChannel's Manage Channels check on the
+// locked row (spec §7.2, D-M1): channel-scope bit 3 for every change, and
+// server-scope bit 3 as well for a group move, so a channel deny blocks a
+// server manager too. RS5 is at channel scope, on tx.
+func (h *Handler) authorizeChannelUpdateTx(
+	ctx context.Context, tx *sql.Tx, serverID, userID, channelID string,
+	locked channelAuthorityState, req UpdateChannelRequest,
+) error {
+	return h.authorizeManageChannelsTx(ctx, tx, serverID, userID, isServerScopedChannelUpdate(locked, req), []string{channelID})
+}
+
+// authorizeManageChannelsTx resolves Manage Channels on tx, bypassing the
+// cache, on every channel in channelIDs, and at server scope as well when
+// serverScoped. A denial is answered by manageChannelsRefusal on tx.
+func (h *Handler) authorizeManageChannelsTx(ctx context.Context, tx *sql.Tx, serverID, userID string, serverScoped bool, channelIDs []string) error {
+	serverPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
 	if err != nil {
-		return fmt.Errorf("%s: %w", operation, err)
+		return fmt.Errorf("resolve server-scope manage channels: %w", err)
 	}
-	if !perms.Has(rbac.PermManageChannels) {
-		return errManageChannelsDenied
+	for _, channelID := range channelIDs {
+		channelPerms, err := h.resolver.ResolveChannelPermissionsTx(ctx, tx, serverID, userID, channelID)
+		if err != nil {
+			return fmt.Errorf("resolve channel-scope manage channels: %w", err)
+		}
+		if !holdsManageChannels(serverPerms, channelPerms, serverScoped) {
+			return h.manageChannelsRefusal(ctx, tx, serverID, userID, channelID, serverPerms, serverScoped)
+		}
 	}
 	return nil
+}
+
+// refuseManageChannelsOnPool is authorizeManageChannelsTx's predicate on the
+// cached permissions, before any transaction. It only refuses: a read it
+// cannot make returns nil and leaves the verdict to the transaction. A
+// refusal is answered by manageChannelsRefusal on the pool, where it was
+// decided.
+func (h *Handler) refuseManageChannelsOnPool(ctx context.Context, serverID, userID string, serverScoped bool, channelIDs []string) error {
+	serverPerms, ok := h.cachedPermissions(ctx, serverID, userID, "")
+	if !ok {
+		return nil
+	}
+	for _, channelID := range channelIDs {
+		channelPerms, ok := h.cachedPermissions(ctx, serverID, userID, channelID)
+		if !ok {
+			return nil
+		}
+		if !holdsManageChannels(serverPerms, channelPerms, serverScoped) {
+			err := h.manageChannelsRefusal(ctx, h.db, serverID, userID, channelID, serverPerms, serverScoped)
+			if isRefusalReadFailure(err) {
+				// Ruling 5: a refusal probe that cannot read only fails to
+				// choose a refusal; the transaction decides and answers.
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// isRefusalReadFailure reports whether err is the 500 *stepup.Error a
+// refusal probe returns when it cannot read.
+func isRefusalReadFailure(err error) bool {
+	var stepErr *stepup.Error
+	return errors.As(err, &stepErr) && stepErr.Status == http.StatusInternalServerError
+}
+
+// cachedPermissions is a pooled pre-check's read of the cached, masked
+// permissions. A non-member holds nothing, as in HasPermission. Any other
+// failure is logged and reported as undecided (false).
+func (h *Handler) cachedPermissions(ctx context.Context, serverID, userID, channelID string) (rbac.Permission, bool) {
+	perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, userID, channelID)
+	if errors.Is(err, rbac.ErrNotMember) {
+		return 0, true
+	}
+	if err != nil {
+		h.log.Warn(logMsgFailedCheckPermissions, "failure_class", "manage_channels_precheck_read", "error", err)
+		return 0, false
+	}
+	return perms, true
+}
+
+// holdsManageChannels is the Manage Channels predicate of UpdateChannel and
+// DeleteChannel: channel-scope bit 3, plus server-scope bit 3 when
+// serverScoped. Every test is bitwise on purpose. Permission.Has reads bit 62
+// as every permission, so a legacy channel-override allow of bit 62, which
+// folds into the channel value as a plain bit, would count as bit 3. The
+// Administrator bypass is read at server scope instead, where bit 62 comes
+// only from a role and the resolver applies no channel override, so the
+// bypass does not change. The owner's value carries bit 3 itself.
+func holdsManageChannels(serverPerms, channelPerms rbac.Permission, serverScoped bool) bool {
+	if serverPerms&rbac.PermAdministrator != 0 {
+		return true
+	}
+	if serverScoped && serverPerms&rbac.PermManageChannels == 0 {
+		return false
+	}
+	return channelPerms&rbac.PermManageChannels != 0
+}
+
+// permissionQuerier is the pool or the caller's transaction, whichever a
+// Manage Channels denial was decided on. *sql.DB and *sql.Tx both satisfy it.
+type permissionQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// manageChannelsRefusal answers a denial holdsManageChannels made, on q, the
+// querier it was decided on. It names enrollment only when an inline factor
+// would lift every half that failed. A group move refused at server scope is
+// judged at server scope first: a member whose bit 3 exists only on the
+// channel cannot gain it there by enrolling, so they get the generic 403.
+// The channel half is then channelManageChannelsDenial's. When the server
+// half is judged, the channel half runs too whatever the server half answered,
+// and the answer is chosen afterwards: the statements a refusal makes must not
+// depend on whether the server enforces MFA (#1240 equal work).
+func (h *Handler) manageChannelsRefusal(
+	ctx context.Context, q permissionQuerier, serverID, userID, channelID string,
+	serverPerms rbac.Permission, serverScoped bool,
+) error {
+	if serverScoped && serverPerms&rbac.PermManageChannels == 0 {
+		serverErr := manageChannelsDenial(ctx, q, serverID, "", userID)
+		channelErr := h.channelManageChannelsDenial(ctx, q, serverID, channelID, userID)
+		if !isEnrollmentRefusal(serverErr) {
+			return serverErr
+		}
+		return channelErr
+	}
+	return h.channelManageChannelsDenial(ctx, q, serverID, channelID, userID)
+}
+
+// isEnrollmentRefusal reports whether err is manageChannelsDenial's
+// enrollment refusal, the 403 *stepup.Error. EnrollmentDenial's only other
+// *stepup.Error is the 500 for a failed read.
+func isEnrollmentRefusal(err error) bool {
+	var stepErr *stepup.Error
+	return errors.As(err, &stepErr) && stepErr.Status == http.StatusForbidden
+}
+
+// channelManageChannelsDenial is manageChannelsDenial at channelID's scope,
+// limited to a denial that an inline factor would lift under
+// holdsManageChannels' own rule. EnrollmentDenial reads raw bit 62 as every
+// permission, so a legacy channel-override allow of bit 62 would otherwise
+// earn the enrollment refusal, and the member would still get 403 after
+// enrolling. A read failure is the 500 *stepup.Error, as EnrollmentDenial's.
+func (h *Handler) channelManageChannelsDenial(ctx context.Context, q permissionQuerier, serverID, channelID, userID string) error {
+	lifts, err := h.enrollmentCouldGrantManageChannels(ctx, q, serverID, channelID, userID)
+	if err != nil {
+		return stepup.VerificationFailed(fmt.Errorf("resolve manage channels enrollment: %w", err))
+	}
+	if !lifts {
+		return errManageChannelsDenied
+	}
+	return manageChannelsDenial(ctx, q, serverID, channelID, userID)
+}
+
+// enrollmentCouldGrantManageChannels reports whether the actor would hold
+// bit 3 on channelID under holdsManageChannels once the MFA mask is lifted:
+// as the owner (whose raw value carries bit 3), through a role base that
+// holds bit 62 (the Administrator bypass), or through a raw channel value
+// that holds bit 3 without counting bit 62. raw is the stored state before
+// the mask, from RawChannelPermissions, which reads no enrollment, so this
+// probe issues the same statements whether or not the server enforces MFA.
+// Raw-only is sound here because the probe only chooses between two refusals
+// after the masked check has denied. It runs only on a denial.
+func (h *Handler) enrollmentCouldGrantManageChannels(ctx context.Context, q permissionQuerier, serverID, channelID, userID string) (bool, error) {
+	raw, err := h.resolver.RawChannelPermissions(ctx, q, serverID, userID, channelID)
+	if errors.Is(err, rbac.ErrNotMember) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if (raw&^rbac.PermAdministrator)&rbac.PermManageChannels != 0 {
+		return true, nil
+	}
+	if raw&rbac.PermAdministrator == 0 {
+		return false, nil
+	}
+	base, err := rbac.RawRolePermissions(ctx, q, serverID, userID)
+	if err != nil {
+		return false, err
+	}
+	return base&rbac.PermAdministrator != 0, nil
 }
 
 func updateSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, syncMove bool, channel *models.Channel) error {
@@ -1787,7 +2058,8 @@ func (h *Handler) broadcastChannelUpdated(channel models.Channel) {
 	})
 }
 
-// DeleteChannel deletes a channel (owner/admin only)
+// DeleteChannel deletes a channel. The actor needs Manage Channels on it and
+// on every linked text channel its row cascades to.
 func (h *Handler) DeleteChannel(c *gin.Context) {
 	userID := c.GetString("user_id")
 	channelID := c.Param("id")
@@ -1818,17 +2090,13 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 		return
 	}
 
-	// Check permission to manage channels
+	// Manage Channels at channel scope on the channel and on every linked
+	// text channel its DELETE cascades to, from unlocked reads. RS5 at the
+	// denied channel's scope, on the pool, where the denial came from: no
+	// transaction is open.
 	ctx := c.Request.Context()
-	hasPerm, err := h.resolver.HasPermission(ctx, serverID, userID, "", rbac.PermManageChannels)
-	if err != nil {
-		h.log.Error(logMsgFailedCheckPermissions, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteChannel})
-		return
-	}
-	if !hasPerm {
-		// RS5 on the pool, where the denial came from: no transaction is open.
-		h.respondDeleteChannelError(c, serverID, channelID, manageChannelsDenial(ctx, h.db, serverID, "", userID))
+	if err := h.refuseManageChannelsOnPool(ctx, serverID, userID, false, h.deleteChannelScopeOnPool(ctx, channelID)); err != nil {
+		h.respondDeleteChannelError(c, serverID, channelID, err)
 		return
 	}
 
@@ -1855,6 +2123,7 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	}
 	tokenEpoch := middleware.TokenCredentialEpoch(c)
 	var outcome mfaenforce.Outcome
+	var deleted deletedChannel
 	in := deleteChannelInput{
 		serverID: serverID, userID: userID, tokenEpoch: tokenEpoch, channelID: channelID,
 		preflightVoice: preflightVoice, confirm: confirm,
@@ -1862,7 +2131,7 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	plan, err := h.authority.RunChannelAuthorityMutation(ctx, serverID, voiceIDs,
 		func(ctx context.Context, tx *sql.Tx) error {
 			var writeErr error
-			outcome, writeErr = h.deleteChannelTx(ctx, tx, in)
+			outcome, writeErr = h.deleteChannelTx(ctx, tx, in, &deleted)
 			return writeErr
 		}, userID,
 	)
@@ -1875,6 +2144,8 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	h.authority.CompleteChannelAuthorityMutation(ctx, serverID, []string{channelID}, plan)
 
 	h.log.Info("Channel deleted", "channel_id", channelID, "user_id", userID)
+	h.auditChannelChange(ctx, serverID, userID, channelID, "channel_deleted",
+		map[string]interface{}{"cascaded_channel_ids": deleted.cascadedChannelIDs})
 
 	h.broadcastChannelDeleted(serverID, channelID)
 
@@ -1928,12 +2199,20 @@ type deleteChannelInput struct {
 	confirm                                 channelGateConfirm
 }
 
+// deletedChannel is what deleteChannelTx read under lock for the
+// channel_deleted audit: the linked text channels its DELETE cascaded to, in
+// id order. IDs only, like every channel-targeted audit row.
+type deletedChannel struct {
+	cascadedChannelIDs []string
+}
+
 // deleteChannelTx is DeleteChannel's write inside withAuthorityCapture, which
 // has already taken the advisory lock, the actor's users row FOR NO KEY UPDATE
 // and the servers row FOR UPDATE. The dangerous-action gate (#3454 A-7) goes
 // right after GuardTx and re-takes both rows at the strength the capture
-// holds, so it adds no lock edge; the channel lock, the membership read and
-// the ManageChannels check (I7) follow, then Require, then the DELETE.
+// holds, so it adds no lock edge; the channel lock, the lock on its linked
+// text channels, the membership read and the channel-scope ManageChannels
+// check (I7) follow, then Require, then the DELETE.
 //
 // I-RETRY: RunChannelAuthorityMutation runs this exactly once and never
 // retries. errChannelAuthoritySetChanged is the route's terminal 409, and
@@ -1941,7 +2220,7 @@ type deleteChannelInput struct {
 // verifying may return it. A rollback restores any factor Require spent
 // (A-1), so a client's own retry after a 409 re-verifies rather than finding
 // its code consumed.
-func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChannelInput) (mfaenforce.Outcome, error) {
+func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChannelInput, deleted *deletedChannel) (mfaenforce.Outcome, error) {
 	if err := credepoch.GuardFamilyTx(ctx, tx, in.userID, in.tokenEpoch); err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
@@ -1961,7 +2240,11 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	if lockedServerID != in.serverID || lockedVoice != in.preflightVoice {
 		return mfaenforce.Unconfirmed, errChannelAuthoritySetChanged
 	}
-	if err := h.authorizeDeleteChannelTx(ctx, tx, in.serverID, in.userID); err != nil {
+	linked, err := lockLinkedTextChannelsTx(ctx, tx, in.channelID)
+	if err != nil {
+		return mfaenforce.Unconfirmed, err
+	}
+	if err := h.authorizeDeleteChannelTx(ctx, tx, in.serverID, in.userID, append([]string{in.channelID}, linked...)); err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
 	outcome, err := h.requireChannelGate(ctx, tx, g, in.userID, stepup.PurposeChannelDelete, in.confirm, true)
@@ -1971,27 +2254,66 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE id = $1 AND server_id = $2`, in.channelID, in.serverID); err != nil {
 		return mfaenforce.Unconfirmed, fmt.Errorf("delete channel: %w", err)
 	}
+	*deleted = deletedChannel{cascadedChannelIDs: append([]string{}, linked...)}
 	return outcome, nil
 }
 
 // authorizeDeleteChannelTx is DeleteChannel's ManageChannels check under the
-// capture's locks, at server scope like the pooled check it re-verifies. A
-// member who lost the bit since that check gets manageChannelsDenial on tx.
-func (h *Handler) authorizeDeleteChannelTx(ctx context.Context, tx *sql.Tx, serverID, userID string) error {
+// capture's locks, at channel scope on every channel the DELETE removes (the
+// channel, then the linked text channels it cascades to), like the pooled
+// check it re-verifies. A member who lost the bit since that check gets
+// manageChannelsDenial on tx at the denied channel's scope.
+func (h *Handler) authorizeDeleteChannelTx(ctx context.Context, tx *sql.Tx, serverID, userID string, channelIDs []string) error {
 	if err := tx.QueryRowContext(ctx, `SELECT user_id FROM server_members WHERE server_id = $1 AND user_id = $2 FOR SHARE`, serverID, userID).Scan(new(string)); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return rbac.ErrNotMember
 		}
 		return err
 	}
-	perms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
+	return h.authorizeManageChannelsTx(ctx, tx, serverID, userID, false, channelIDs)
+}
+
+// linkedTextChannelsQuery lists the channels a DELETE of $1 cascades to
+// through linked_voice_channel_id (migration 000023). The cascade follows the
+// column whatever the parent's type, so it is not filtered by type. The lock
+// uses the one channel lock order (#467, D16); every row it locks is a chat,
+// so that is id order.
+const (
+	linkedTextChannelsQuery       = `SELECT id FROM channels WHERE linked_voice_channel_id = $1 ORDER BY id`
+	lockLinkedTextChannelsTxQuery = `SELECT id FROM channels WHERE linked_voice_channel_id = $1 ORDER BY (linked_voice_channel_id IS NOT NULL), id FOR UPDATE`
+)
+
+// deleteChannelScopeOnPool is channelID and, from an unlocked read, every
+// linked text channel its DELETE cascades to. A failed read leaves the
+// children out: the pool only refuses, and deleteChannelTx reads them again
+// under lock.
+func (h *Handler) deleteChannelScopeOnPool(ctx context.Context, channelID string) []string {
+	var linked []string
+	rows, err := h.db.QueryContext(ctx, linkedTextChannelsQuery, channelID)
+	if err == nil {
+		linked, err = scanChannelIDs(rows, "linked text channels")
+	}
 	if err != nil {
-		return err
+		h.log.Warn("Failed to read linked text channels", "failure_class", "delete_channel_linked_read", "error", err)
 	}
-	if !perms.Has(rbac.PermManageChannels) {
-		return manageChannelsDenial(ctx, tx, serverID, "", userID)
+	return append([]string{channelID}, linked...)
+}
+
+// lockLinkedTextChannelsTx locks FOR UPDATE, in id order, every linked text
+// channel the DELETE of channelID cascades to. The caller has already locked
+// channelID itself, so the order is the voice row, then its children.
+func lockLinkedTextChannelsTx(ctx context.Context, tx *sql.Tx, channelID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, lockLinkedTextChannelsTxQuery, channelID)
+	if err != nil {
+		return nil, fmt.Errorf("lock linked text channels: %w", err)
 	}
-	return nil
+	return scanChannelIDs(rows, "linked text channels")
+}
+
+// scanChannelIDs reads a one-column channel id result and closes rows. It
+// reuses the key-distribution scan, which reads any one-column id result.
+func scanChannelIDs(rows *sql.Rows, what string) ([]string, error) {
+	return scanKeyDistributionUserIDs(rows, what)
 }
 
 // GetUnreadCounts returns per-channel unread message counts for the channels the

@@ -2573,6 +2573,14 @@ paths:
 
         permission. Rate limit: 30 requests per minute (user-based).
 
+
+        The response also carries the override catalog (#452): `overridable_permissions`
+        is the set a category override accepts (`"1568669192"`, the text and voice sets
+        together), and `overridable_permissions_by_type` gives the set each child channel
+        type keeps. `capabilities.channel_scoped_management` is always `true` on this
+        server version; it marks a server that supports channel-scoped management, not a
+        right of the caller.
+
         '
       operationId: listCategoryOverrides
       security:
@@ -2597,6 +2605,26 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/CategoryOverride'
+                  overridable_permissions:
+                    type: string
+                    pattern: '^[0-9]+$'
+                    description: Bits a category override accepts, as a decimal string.
+                    example: '1568669192'
+                  overridable_permissions_by_type:
+                    type: object
+                    description: Bits each child channel type accepts, as decimal strings.
+                    properties:
+                      text:
+                        type: string
+                        example: '1296104456'
+                      bulletin:
+                        type: string
+                        example: '1296104456'
+                      voice:
+                        type: string
+                        example: '1568668168'
+                  capabilities:
+                    $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
         '400':
           description: Invalid category ID
           content:
@@ -2658,7 +2686,7 @@ paths:
         including the 429 and the fail-closed 503 above, and become reachable again once a later change
         makes catalog bits dangerous grants (planned for voice bits 33-35).
 
-        **Permission catalog (#452).** Category overrides accept only bits from the channel override catalog (bits 3, 9-22, 24, 26-28; bit 30 is refused for now). A write carrying any other bit is refused with a 400 `invalid_override_bits`.
+        **Permission catalog (#452).** Category overrides accept only bits from the channel override catalog (bits 3, 9-22, 24, 26-28 and 30). A write carrying any other bit is refused with a 400 `invalid_override_bits`. This route stays server-scoped: it needs Manage Channels at server scope, and Manage Channel Permissions (bit 30) on a channel does not open it.
       operationId: upsertCategoryOverride
       security:
       - BearerAuth: []
@@ -2699,8 +2727,10 @@ paths:
                 - $ref: '#/components/schemas/Error'
         '403':
           description: >-
-            Insufficient permissions (Manage Channels required), or the allow bits include permissions
-            the caller does not hold. On a server that enforces MFA on dangerous actions the same status
+            Insufficient permissions (Manage Channels required), with the body `{"error": "Insufficient
+            permissions"}`, or the allow bits include permissions the caller does not hold, with the body
+            `{"error": "Cannot grant permissions you do not have"}` (an actor whose MFA-masked
+            permissions carry Administrator holds every bit). On a server that enforces MFA on dangerous actions the same status
             also carries the gate's refusals (#3454): `mfa_required: true` with `methods` when no
             `mfa_code` was sent, `Invalid MFA code` for a wrong, replayed or wrong-purpose code, and
             `mfa_enrollment_required: true` when the actor has no inline MFA factor. None of them
@@ -2906,7 +2936,17 @@ paths:
         channel''s current type. A request with any other type, text to bulletin included, is refused
         with a 400 and nothing is changed. To change a type, delete the channel and create it again.
 
-        Requires owner or admin role.
+        Requires Manage Channels on this channel (see below).
+
+        Since #452 the check is Manage Channels (bit 3) on this channel: a channel allow of bit 3
+        lets a member update that channel, and a channel deny of bit 3 blocks a server-scope
+        holder. Moving the channel to another category (a `group_id` that differs from the
+        stored one) also needs Manage Channels at server scope, and its refusal is the
+        server-scope one. Resending the current `group_id` stays channel-scoped. A legacy
+        channel allow of Administrator (bit 62) never counts as bit 3 here. The owner and a
+        role-granted Administrator keep their bypass. A refusal is 403 `{"error": "insufficient
+        permissions"}`; on an enforcing server it is `mfa_enrollment_required: true` when inline
+        MFA enrollment would lift it.
 
         Rate limit: 10 requests per minute.
 
@@ -2970,7 +3010,14 @@ paths:
       - Channels
       summary: Delete a channel
       description: >-
-        Permanently delete a channel. Requires owner or admin role.
+        Permanently delete a channel. Requires Manage Channels on this channel (see below).
+
+        Since #452 the check is Manage Channels (bit 3) on this channel. Deleting a voice
+        channel also deletes its linked text channels, so it needs bit 3 on each of them too.
+        A legacy channel allow of Administrator (bit 62) never counts as bit 3 here. The owner
+        and a role-granted Administrator keep their bypass. A refusal is 403 `{"error":
+        "insufficient permissions"}`; on an enforcing server it is `mfa_enrollment_required:
+        true` when inline MFA enrollment would lift it.
 
         Rate limit: 5 requests per minute.
 
@@ -3046,8 +3093,9 @@ paths:
       summary: Update channel message expiration
       description: >-
         Set, clear, or resume the shared message-expiration policy for a text channel. `set` is
-        valid only for text channels; `clear` and `resume` are also valid when a channel has been
-        retyped as non-text. Requires `Manage Channels`. The complete JSON document is limited to 1
+        valid only for text channels; `clear` and `resume` are also valid on a non-text channel.
+        Requires `Manage Channels` on this channel (a channel-scope allow counts; the check is
+        bitwise, so a legacy channel-override Administrator bit does not). The complete JSON document is limited to 1
         KiB. Each request performs at most five 5,000-row backfill batches; remaining work stays
         resumable. The endpoint stamps and backfills expiry metadata; the separate startup preflight
         and five-minute worker remove eligible messages.
@@ -3518,11 +3566,19 @@ paths:
       summary: List channel permission overrides
       description: 'Return all SBAC permission overrides for a channel, ordered by target type
 
-        then creation time. Requires the Manage Channels permission (prevents
+        then creation time. Requires Manage Channels at server scope, or Manage Channel
 
-        leaking access-control information to regular members).
+        Permissions (bit 30) on this channel, which keeps access-control
+
+        information from regular members.
 
         Rate limit: 30 requests per minute (user-based).
+
+
+        The response also carries `overridable_permissions`, the bits an override on this
+        channel accepts, as a decimal string: `"1296104456"` for a text or bulletin channel,
+        `"1568668168"` for a voice channel (any other type gets the text set).
+        `capabilities.channel_scoped_management` is always `true` on this server version.
 
         '
       operationId: listChannelOverrides
@@ -3542,10 +3598,17 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/ChannelOverride'
+                  overridable_permissions:
+                    type: string
+                    pattern: '^[0-9]+$'
+                    description: Bits an override on this channel accepts, as a decimal string.
+                    example: '1296104456'
+                  capabilities:
+                    $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Insufficient permissions (Manage Channels required)
+          description: Insufficient permissions (Manage Channels at server scope, or Manage Permissions on this channel)
           content:
             application/json:
               schema:
@@ -3565,9 +3628,11 @@ paths:
       description: >-
         Upsert an SBAC permission override for a user or role on a channel
 
-        (keyed on channel + target type + target ID). Requires the Manage
+        (keyed on channel + target type + target ID). Requires Manage Channels
 
-        Channels permission. Allow bits must be a subset of the caller's own
+        at server scope, or Manage Channel Permissions (bit 30) on this channel
+
+        (see below). Allow bits must be a subset of the caller's own
 
         effective permissions unless the caller has Administrator (deny bits
 
@@ -3597,7 +3662,19 @@ paths:
         including the 429 and the fail-closed 503 above, and become reachable again once a later change
         makes catalog bits dangerous grants (planned for voice bits 33-35).
 
-        **Permission catalog (#452).** A channel override accepts only the bits that mean something for the channel's type: text and bulletin channels take bits 3, 10-15, 22, 24, 26 and 27; voice channels take bits 3, 9, 11-22, 24, 26-28 (bit 10 is text-only). Bit 30 is refused for now. A type outside text, bulletin and voice is treated as text. A write carrying any other bit is refused with a 400 `invalid_override_bits`.
+        **Permission catalog (#452).** A channel override accepts only the bits that mean something for the channel's type: text and bulletin channels take bits 3, 10-15, 22, 24, 26, 27 and 30; voice channels take bits 3, 9, 11-22, 24, 26-28 and 30 (bit 10 is text-only). A type outside text, bulletin and voice is treated as text. A write carrying any other bit is refused with a 400 `invalid_override_bits`.
+
+
+        **Delegated overrides (#452).** A member without Manage Channels at server scope who
+        holds Manage Channel Permissions (bit 30) on this channel may write an override here.
+        The write is refused with the same 403 `Insufficient permissions` when it changes
+        bit 3 or bit 30, edits a row that carries either bit, changes a bit the caller does
+        not hold on this channel, would add a permission to the caller (directly, through
+        one of their roles or through `@all`), targets the caller, targets a user the caller
+        does not outrank, or targets a role at or above the caller's highest role. A role
+        target from another server also gets that 403 here. On a channel that syncs its
+        permissions with its category the write is refused with a 409. A member with Manage
+        Channels at server scope takes the unchanged rules above.
       operationId: upsertChannelOverride
       security:
       - BearerAuth: []
@@ -3637,8 +3714,15 @@ paths:
                 - $ref: '#/components/schemas/Error'
         '403':
           description: >-
-            Insufficient permissions (Manage Channels required), or the allow bits include permissions
-            the caller does not hold. On a server that enforces MFA on dangerous actions the same status
+            Insufficient permissions (Manage Channels at server scope, or Manage Permissions on this
+            channel), or a delegated write breaks one of the delegation rules above (including allow
+            or deny bits the caller does not hold on this channel); every such refusal is the same
+            `{"error": "Insufficient permissions"}`. A caller with Manage Channels at server scope whose
+            allow bits include permissions they do not hold gets `{"error": "Cannot grant permissions
+            you do not have"}` instead, unless their MFA-masked permissions carry Administrator, which
+            holds every bit. On an enforcing server a caller without either permission whose
+            inline MFA enrollment would grant one gets `mfa_enrollment_required: true` instead. On a
+            server that enforces MFA on dangerous actions the same status
             also carries the gate's refusals (#3454): `mfa_required: true` with `methods` when no
             `mfa_code` was sent, `Invalid MFA code` for a wrong, replayed or wrong-purpose code, and
             `mfa_enrollment_required: true` when the actor has no inline MFA factor. None of them
@@ -3657,6 +3741,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            A delegated write (caller without Manage Channels at server scope) on a channel whose
+            permissions are synced with its category. Nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelPermissionsSyncedError'
         '429':
           $ref: '#/components/responses/RateOrStepUpBudgetLimited'
         '500':
@@ -3668,8 +3760,18 @@ paths:
       tags:
       - Channels
       summary: Delete a channel permission override
-      description: 'Delete a single SBAC permission override from a channel. Requires the Manage Channels
-        permission.
+      description: 'Delete a single SBAC permission override from a channel. Requires Manage Channels
+        at server scope, or Manage Channel Permissions (bit 30) on this channel (see below).
+
+        Since #452 a member without Manage Channels at server scope who holds Manage Channel
+
+        Permissions (bit 30) on this channel may delete an override under the same delegation
+
+        rules as the upsert. For such a caller the order is: the permission refusal (403, or
+
+        `mfa_enrollment_required`), the synced channel (409 `permissions_synced`), a missing
+
+        override (404), the delegation rules (403), then a temporary move grant (409).
 
         Rate limit: 10 requests per minute.
 
@@ -3706,17 +3808,34 @@ paths:
                 - $ref: '#/components/schemas/LinkedVoiceChatError'
                 - $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions (Manage Channels required)
+          description: >-
+            Insufficient permissions (Manage Channels at server scope, or Manage Permissions on this
+            channel), or a delegated delete that breaks a delegation rule; the body is the same
+            `{"error": "Insufficient permissions"}`. On an enforcing server a caller whose inline MFA
+            enrollment would grant either permission gets `mfa_enrollment_required: true` instead.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                - $ref: '#/components/schemas/DangerousActionMFAForbiddenError'
+                - $ref: '#/components/schemas/Error'
         '404':
           description: Channel or override not found
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            The override is a temporary move grant (`{"error": "Temporary move access is
+            system-managed"}`), or, for a delegated delete, the channel's permissions are synced with
+            its category (`permissions_synced: true`).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/ChannelPermissionsSyncedError'
+                - $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/RateLimited'
   /channels/{id}/permission-sync:
@@ -3813,6 +3932,8 @@ paths:
                       The caller's effective permission bitfield, decimal encoded.
                       A string rather than an integer because the bitfield reaches bit 62 and JSON numbers lose precision above 2^53.
                     example: '484687360'
+                  capabilities:
+                    $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
         '400':
           $ref: '#/components/responses/BadRequest'
         '404':
@@ -16279,6 +16400,14 @@ paths:
 
         their own highest position, and only roles whose permissions are a subset of their own.
 
+        The role''s channel overrides count too: on every channel where one of the role''s overrides
+
+        allows bits, the actor must hold those bits on that channel, or the request gets the same
+
+        403 `{"error": "Cannot grant permissions you do not have"}`. An Administrator is exempt from
+
+        both subset checks only while their MFA-masked permissions still carry Administrator.
+
         Rate limit: 5 requests per minute.
 
         '
@@ -16314,7 +16443,7 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Insufficient permissions, role position at/above the actor's own, or permission
-            escalation
+            escalation at server level or on any channel the role's overrides allow bits on
           content:
             application/json:
               schema:
@@ -17642,7 +17771,7 @@ paths:
         - Voice
       summary: Force-disconnect a member from voice
       description: >-
-        Durably queue disconnect commands for exact registered voice sessions in this server, including staged sessions. Requires Move Members and role hierarchy. Move Members is also checked on each channel holding a target session: sessions in channels the caller cannot see are not touched, and a visible channel where the caller lacks Move Members refuses the whole request with 403. No registered target in a channel the caller can see returns 409. HTTP 202 with enforcement_status queued confirms durable acceptance, not transport closure. Applied disconnects emit voice.left, which drives temporary SBAC grant cleanup. Rate limit: 10 requests per minute per user.
+        Durably queue disconnect commands for exact registered voice sessions in this server, including staged sessions. Requires Move Members and role hierarchy. Since #452 Move Members is decided at channel scope, with no server-scope step: before hierarchy is checked, a caller who could hold Move Members on no channel of this server gets the same 403 `Insufficient permissions` whatever else is wrong with the request. Move Members is checked on each channel holding a target session: sessions in channels the caller cannot see are not touched, and a visible channel where the caller lacks Move Members refuses the whole request with 403. No registered target in a channel the caller can see returns 409. HTTP 202 with enforcement_status queued confirms durable acceptance, not transport closure. Applied disconnects emit voice.left, which drives temporary SBAC grant cleanup. Rate limit: 10 requests per minute per user.
       operationId: voiceServerDisconnect
       security:
         - BearerAuth: []
@@ -17679,9 +17808,9 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           description:
-            Not a member of this server, insufficient permissions (Move Members required at
-            server scope and on every visible channel holding a target session), or hierarchy
-            violation (target has equal or higher role position)
+            Not a member of this server, insufficient permissions (Move Members required on
+            every visible channel holding a target session; a channel allow grants it, a channel
+            deny refuses it), or hierarchy violation (target has equal or higher role position)
           content:
             application/json:
               schema:
@@ -17713,8 +17842,11 @@ paths:
 
         Authorization: the caller is checked before the body is parsed or any voice state is
         read. A self-move requires server membership and the caller''s own View and Join access
-        to the destination. Moving another member requires Move Members at server scope, on the
-        destination and on every source channel the caller can see, plus the caller''s own View
+        to the destination; it needs no Move Members. Moving another member requires Move Members
+        on the destination and on every source channel the caller can see (since #452 there is
+        no server-scope Move step: a channel allow grants it and a channel deny refuses it; a
+        caller who could hold Move Members on no channel of this server gets the same 403
+        `Insufficient permissions` before the body is read), plus the caller''s own View
         and Join access to the destination; when a temporary grant is needed the caller must
         also hold Speak there. By deliberate design (ADR-0023) move does NOT enforce role
         hierarchy: a Move Members holder may move any member, including higher roles and the
@@ -17918,7 +18050,9 @@ paths:
         than the caller (this is a moderation action — it does NOT inherit the move endpoint''s
         hierarchy exception). `channel_id` must be a voice channel of this server on which the
         caller holds View and Move Members; a missing, foreign, non-voice or inaccessible channel
-        answers 403.
+        answers 403. Since #452 there is no server-scope Move step: Move Members on `channel_id`
+        decides, and a caller who could hold Move Members on no channel of this server gets the
+        same 403 `Insufficient permissions` before hierarchy or the body is checked.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -17967,7 +18101,7 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Not a member of this server, insufficient permissions (Move Members required
-            at server scope and on channel_id, plus View on channel_id; a missing, foreign or
+            on channel_id, plus View on channel_id; a missing, foreign or
             non-voice channel_id answers the same 403), or hierarchy violation (target has equal
             or higher role position)
           content:
@@ -22417,6 +22551,31 @@ components:
           type: string
       required:
       - error
+    ChannelScopedManagementCapabilities:
+      type: object
+      description: >-
+        Server features for channel-scoped management (#452). `channel_scoped_management` is a
+        fixed `true` on every server that supports per-channel Manage Channels, delegated
+        overrides and channel-scope Move Members. It describes the server, not the caller; the
+        caller's own rights come from `GET /channels/{id}/permissions`. A server without the feature omits the
+        object.
+      properties:
+        channel_scoped_management:
+          type: boolean
+          example: true
+    ChannelPermissionsSyncedError:
+      type: object
+      description: A delegated override write on a channel whose permissions are synced with its category (#452).
+      required:
+      - error
+      - permissions_synced
+      properties:
+        error:
+          type: string
+          example: Channel permissions are synced with its category
+        permissions_synced:
+          type: boolean
+          example: true
     InvalidOverrideBitsError:
       type: object
       additionalProperties: false

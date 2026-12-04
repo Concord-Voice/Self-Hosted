@@ -108,6 +108,8 @@ func (h *Handler) UpdateExpiration(c *gin.Context) {
 	// either can arrive first. The issue order is pinned by
 	// TestChannelExpiration_PolicyIsAnnouncedWhileTheDueDeletionIsStillHeld.
 	h.settleChannelGate(c.Request.Context(), outcome, confirm, userID)
+	h.auditChannelChange(c.Request.Context(), serverID, userID, channelID, "channel_expiration_updated",
+		map[string]interface{}{"requested_fields": []string{"expiration"}})
 	h.broadcastChannelExpirationEvent(channelID, userID, staged, policy)
 	// The deletion and the backfill share one deadline measured from the
 	// handler's start, so the response still goes out inside the server's
@@ -176,7 +178,9 @@ func (h *Handler) resolveChannelExpirationServer(c *gin.Context, channelID strin
 // refunds once the transaction has rolled back (refundChannelGateIfBusy).
 //
 // Order: the gate's locks (lockChannelExpirationGateTx), the channel lock,
-// the channel-scope ManageChannels check (I7), the channel-type check, then
+// the channel-scope ManageChannels check (I7, authorizeManageChannelsTx:
+// UpdateChannel's bitwise rule, so a legacy channel-override bit 62 is never
+// bit 3), the channel-type check, then
 // Require when the request shortens retention or turns pinned expiry on,
 // judged against the window and the effective include_pinned value read under
 // the channel lock. Require precedes every write, so a refusal writes nothing.
@@ -197,19 +201,8 @@ func (h *Handler) authorizeChannelExpirationTx(
 		return mfaenforce.Unconfirmed, false, nil
 	}
 
-	permissions, err := h.resolver.ResolveChannelPermissionsTx(ctx, tx, serverID, userID, channelID)
-	if errors.Is(err, rbac.ErrNotMember) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
-		return mfaenforce.Unconfirmed, false, nil
-	}
-	if err != nil {
-		h.log.Error("Failed to resolve channel expiration permission", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
-		return mfaenforce.Unconfirmed, false, nil
-	}
-	if !permissions.Has(rbac.PermManageChannels) {
-		// RS5 at channel scope, on tx: the check above resolved this channel.
-		h.respondChannelExpirationError(c, manageChannelsDenial(ctx, tx, serverID, channelID, userID))
+	if err := h.authorizeManageChannelsTx(ctx, tx, serverID, userID, false, []string{channelID}); err != nil {
+		h.respondChannelExpirationAuthority(c, err)
 		return mfaenforce.Unconfirmed, false, nil
 	}
 	if request.Mode == "set" && locked.channelType != "text" {
@@ -223,6 +216,27 @@ func (h *Handler) authorizeChannelExpirationTx(
 		return mfaenforce.Unconfirmed, false, err
 	}
 	return outcome, true, nil
+}
+
+// respondChannelExpirationAuthority answers authorizeManageChannelsTx's error
+// on the expiration route with the bodies the route gave before it shared
+// UpdateChannel's bitwise rule (#452): a refusal (errManageChannelsDenied, or
+// the RS5 *stepup.Error from manageChannelsRefusal) goes to
+// respondChannelExpirationError; a resolve error naming a non-member, or a
+// channel outside the server (rbac.ErrChannelNotInServer wraps
+// rbac.ErrNotMember), is the 404; any other resolve error is the route's 500.
+// The refusal is matched first, because a *stepup.Error unwraps to its cause.
+func (h *Handler) respondChannelExpirationAuthority(c *gin.Context, err error) {
+	var stepErr *stepup.Error
+	switch {
+	case errors.Is(err, errManageChannelsDenied), errors.As(err, &stepErr):
+		h.respondChannelExpirationError(c, err)
+	case errors.Is(err, rbac.ErrNotMember):
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
+	default:
+		h.log.Error("Failed to resolve channel expiration permission", "failure_class", "channel_expiration_authority_resolve", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
+	}
 }
 
 // lockChannelExpirationGateTx takes the expiration transaction's server-level
