@@ -35,10 +35,10 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 chmod 0755 "$TMP"
 LIB="$TMP/lock-functions.sh"
-awk '/^(secure_fallback_deploy_lock|tighten_fallback_deploy_lock|acquire_deploy_transaction_lock)\(\) \{$/,/^\}$/' \
+awk '/^(secure_fallback_deploy_lock|tighten_fallback_deploy_lock|fallback_deploy_lock_predates_fix|acquire_deploy_transaction_lock)\(\) \{$/,/^\}$/' \
   "$CTL" >"$LIB"
-[[ $(grep -c '^[a-z_]*() {$' "$LIB") -eq 3 ]] || {
-  echo "FAIL: could not extract the three lock functions from concord-ctl.sh"
+[[ $(grep -c '^[a-z_]*() {$' "$LIB") -eq 4 ]] || {
+  echo "FAIL: could not extract the four lock functions from concord-ctl.sh"
   exit 1
 }
 
@@ -72,9 +72,26 @@ if acquire && [[ "$(stat -c '%u:%a:%i' "$LOCK")" == "0:600:$before_ino" ]]; then
   pass "existing 0644 lock tightened to 0600 on the same inode"
 else fail "0644 lock not tightened in place: $(stat -c '%u:%a:%i' "$LOCK")"; fi
 
-# The proven attack: an unprivileged shared flock on a pre-fix 0644 lock taken
-# before the verb runs. The holder keeps its descriptor after the chmod, so the
-# verb still meets contention once; it must not be able to take a new one.
+# The proven attack, held across the update: an unprivileged shared flock on a
+# pre-fix 0644 lock. Tightening waits for the lock, so the verb cannot repair
+# it; it must fail with the remediation, not a bare "busy", and leave the file.
+rm -f "$LOCK"
+(umask 022; : >"$LOCK")
+before="$(stat -c '%u:%a:%i:%Z' "$LOCK")"
+as_nobody bash -c 'exec 9<"$1" && /usr/bin/flock -n -s 9 && exec sleep 30' _ "$LOCK" 2>/dev/null &
+holder=$!
+sleep 1
+if ! acquire 2>"$TMP/held.err" \
+   && grep -q 'pre-update mode (644)' "$TMP/held.err" \
+   && grep -qF "fuser -v $LOCK" "$TMP/held.err" \
+   && [[ "$(stat -c '%u:%a:%i:%Z' "$LOCK")" == "$before" ]]; then
+  pass "unprivileged holder of a pre-fix lock: verb fails with remediation, file unchanged"
+else fail "pre-fix holder not reported: $(cat "$TMP/held.err")"; fi
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+
+# Once that holder is gone, the next verb tightens the lock, and an
+# unprivileged user can no longer take a new hold.
 rm -f "$LOCK"
 (umask 022; : >"$LOCK")
 acquire >/dev/null 2>&1

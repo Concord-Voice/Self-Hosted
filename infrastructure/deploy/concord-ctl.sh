@@ -6513,6 +6513,25 @@ tighten_fallback_deploy_lock() {
   fi
 }
 
+# A busy fallback lock that is still readable by others (pre-fix 0644) may be
+# held by any local user who opened it before the update. Tightening waits for
+# the lock, so such a holder blocks every verb until it exits: say so, and how
+# to clear it, instead of reporting an ordinary busy lock.
+fallback_deploy_lock_predates_fix() {
+  local lock_path="$1" mode=""
+
+  (( DEPLOY_TRANSACTION_LOCK_FALLBACK )) || return 0
+  mode="$(stat -c '%a' -- "$lock_path" 2>/dev/null \
+    || stat -f '%Lp' -- "$lock_path" 2>/dev/null)" || mode=""
+  [[ "$mode" != 600 ]] || return 0
+  echo "    The lock still has its pre-update mode ($mode), so any local user can" >&2
+  echo "    hold it, and it is tightened to 0600 only once a command gets it." >&2
+  echo "    Find the holder: fuser -v $lock_path (or: lsof $lock_path)." >&2
+  echo "    If it is a concord-ctl or concord-selfhost run, let it finish. Otherwise" >&2
+  echo "    stop that process, or, after confirming no concord-ctl is running," >&2
+  echo "    remove the lock file; the next command recreates it as 0600." >&2
+}
+
 acquire_deploy_transaction_lock() {
   local operation="$1" lock_rc=0 lock_backend=""
 
@@ -6616,6 +6635,7 @@ acquire_deploy_transaction_lock() {
       echo "  ✗ ${operation}: deploy transaction lock is busy at $lock_path" >&2
       echo "    Another deploy, nginx-reload, sudoers-sync, or the healthwatch actor" >&2
       echo "    (#3107) holds it; no changes were made." >&2
+      fallback_deploy_lock_predates_fix "$lock_path"
     else
       echo "  ✗ ${operation}: failed to acquire deploy transaction lock at $lock_path (rc=$lock_rc)" >&2
     fi
