@@ -34,23 +34,27 @@ A voice channel's chat now uses its voice channel's permissions, so a member who
 
 ### Fixed
 
+- **Account authority:** `authority-ceremony` now refuses a delegation spec, succession spec or anchors file that has anything other than whitespace after its JSON object. Before, a stray `]` or `}` after the object was ignored.
+- **Control plane:** Admin Console request bodies, the step-up grace stamp and the host agent's setup install now refuse a stray `]` or `}` after the JSON object, as they already refused other trailing data.
 - **Operations:** A combined control-plane and media rebuild waits for the serving media instance to regain Protocol 4 readiness before starting the cutover.
 
 ### Security
 
 - **MFA:** `mfa-rekey` now exits 1 when any TOTP seed still requires a non-active key after the run, including a row skipped because it changed concurrently, and prints a `PENDING` count. The final count waits for in-flight writes. Before, such a run could report success while a seed still needed the key about to be retired ([#552](https://github.com/Concord-Voice/Self-Hosted/pull/552)).
+- **Self-hosting:** A local user can no longer hold the deploy lock to block `concord-ctl` and `concord-selfhost` commands such as restart, stop, rebuild and update. When `/var/lib/concord` does not exist, the lock file is `.deploy-transaction.lock` in the deploy directory. Before, it was readable by every user, so any local account could lock it and make each of those commands fail with "deploy transaction lock is busy". The lock file is now created with mode 0600. The first locked command that gets the lock after the update changes an existing lock to 0600 without replacing the file. It changes the lock only while holding it, so a command that started before the update finishes undisturbed. A command now refuses a lock file that is a symbolic link, is not a regular file, or is owned by another user. A process that opened the old lock before the update can keep it busy until that process stops; while it does, commands fail with steps to find the holder (`fuser -v` or `lsof` on the lock file) and clear it.
 - **Host Agent:** Time out request bodies and responses after 30 seconds, and cap open connections on the agent socket, with a separate small pool for peers other than the control plane, so a local client that stalls or floods the socket cannot hold the agent's connections open or lock the control plane out.
 - **Media Plane:** Screen and screen-audio copies now have their own limit of three extra consumers per participant, so they can no longer use the larger Frames Picture-in-Picture allowance, which now covers only microphones and cameras ([#551](https://github.com/Concord-Voice/Self-Hosted/pull/551)).
 - **Media Plane:** Update the mediasoup worker installer to use the patched tar 8 dependency.
 - **Encryption:** Joining a server by invite now records pending key requests only for channels the new member can view, and sends one `key_needed` event per channel, only to members who can view that channel. Before, a join recorded a request for every channel and broadcast every channel ID, hidden ones included, to the whole server. The join, the automatic enrollment on a first key fetch and `POST /e2ee/keys/:context_id/rewrap` now also wait for a concurrent VIEW removal instead of racing it. A key fetch or rewrap that waits more than 3 seconds on the server visibility lock gives up; the fetch still answers 404 with `pending: true`, and the rewrap answers 500 ([#459](https://github.com/Concord-Voice/Self-Hosted/pull/459)).
 - **Images:** Upgrade busybox, ssl_client and OpenSSL in the control-plane, media-plane and Redis auth controller images to fix CVE-2026-140044, CVE-2026-107494 and CVE-2026-124709.
+- **Self-hosting:** Stop local users from blocking certificate provisioning and renewal-hook updates by locking the Certbot hook directory. Hook writers now lock a root-only file instead.
 - **Channels:** **BREAKING** A voice channel's chat now uses its voice channel's permissions. A member who cannot see the voice channel can no longer read the chat or get its encryption key, and a member who can see it can read the chat. Setting or deleting a permission override on the chat, or turning on category sync for it, answers 400 `linked_voice_chat`. Migration 000210 removes the chat's own overrides and sync, keeping receipts, so a View Text deny on a chat stops applying: to keep a member out, deny View Voice Channels on the voice channel. The self-host runbook lists the removed denies. Do not run an earlier release against this schema: it would open every chat that a chat-level deny kept private.
 
 ## [0.4.0] - 2026-12-01
 
 The first official Self-Hosted 0.4 release includes the server and installer changes from the unpublished 0.4 drafts. It includes the bundled MinIO fixes, the media-plane dependency updates, and installer and recovery fixes. Existing operators should follow the verified release guide for the supported update path.
 
-**154 Total Changes** | 33 Added | 10 Changed | 1 Deprecated | 2 Removed | 29 Fixed | 79 Security
+**152 Total Changes** | 33 Added | 10 Changed | 1 Deprecated | 2 Removed | 27 Fixed | 79 Security
 
 ### Added
 
@@ -117,9 +121,7 @@ The first official Self-Hosted 0.4 release includes the server and installer cha
 - **Authentication:** MFA backup-code claims now consume only the matched code, so concurrent sign-ins using different codes do not invalidate each other.
 - **Voice:** A Server Voice join delivered twice, for example to both control planes during a blue-green cutover, no longer disconnects the user who just joined. The participant row now records the admission and socket it consumed, so the second delivery is treated as a replay of the committed join even when the two control planes stamped it differently.
 - **Redis:** With managed Redis credentials (`REDIS_CREDENTIAL_MODE=managed`), the control plane may now use the Admin Console's step-up handles for server actions, so step-up-gated server actions complete. It may also read (but not write) the voice-join pause key, so voice joins no longer log a Redis permission error on every attempt.
-- **Account authority:** Recovery ceremonies can sign and add a succession that clears a delegation halt, while other commands and malformed trust inputs remain refused. Removed an obsolete private-policy citation that blocked importing the server changes into Hosted.
 - **Account authority:** Recovery ceremonies can sign and add a succession that clears a delegation halt, while other commands and malformed trust inputs remain refused. Removed an obsolete private-policy citation that blocked importing the server changes downstream.
-- **Authentication:** Removed the compiled `authority-ceremony` binary that was committed with the tool's source. Build the tool from source; build outputs are now ignored.
 - **Voice:** `concord-ctl.sh media-legacy-pause` and `media-legacy-resume` now work with managed Redis credentials (`REDIS_CREDENTIAL_MODE=managed`). The Redis credential controller used to refuse every read and write of the voice-join pause, so a pause could not be set, given a test user or lifted.
 - **Voice:** Voice room presence writes to Redis now time out like the other media-plane Redis calls, and clearing an empty room no longer removes a user who joined during the clear.
 - **Self-hosted CI:** Build and configuration checks now provide explicit WebSocket budget settings, so required production inputs do not prevent those checks from rendering Compose.

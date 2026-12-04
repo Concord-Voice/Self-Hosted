@@ -329,6 +329,7 @@ func TestSetupInstallRefusesBadAnswers(t *testing.T) {
 	for _, body := range []string{
 		``, `[]`, `{}`, `{"CFG_DOMAIN":1}`, `{"PATH":"/tmp"}`, `{"CFG_DOMAIN":"a\nCFG_TLS_MODE=local"}`,
 		`{"CFG_DOMAIN":"a\r"}`, `{"CFG_DOMAIN":"a\u0000"}`, `{"CFG_DOMAIN":"a"} {"CFG_DOMAIN":"b"}`,
+		`{"CFG_DOMAIN":"a"}]`, `{"CFG_DOMAIN":"a"}}{"CFG_DOMAIN":"b"}`,
 		`{"CFG_DOMAIN":"` + strings.Repeat("a", setupMaxBody) + `"}`,
 	} {
 		if rec := call(s, http.MethodPost, "/api/install", tok, body); rec.Code != http.StatusBadRequest {

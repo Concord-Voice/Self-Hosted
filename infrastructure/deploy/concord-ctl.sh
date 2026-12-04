@@ -6378,10 +6378,12 @@ print(" ".join(sorted(set(svcs) - closure - set(voice))))
 # concord. Keeping that inode is load-bearing: kernel lock ownership, not file
 # existence, controls admission.
 DEPLOY_TRANSACTION_LOCK_PATH="/var/lib/concord/deploy-transaction.lock"
+DEPLOY_TRANSACTION_LOCK_FALLBACK=0
 if [[ ! -d /var/lib/concord ]]; then
   DEPLOY_TRANSACTION_LOCK_PATH="$(cd "$CONFIG_DEPLOY_DIR" && pwd -P)/.deploy-transaction.lock" || exit 1
+  DEPLOY_TRANSACTION_LOCK_FALLBACK=1
 fi
-readonly DEPLOY_TRANSACTION_LOCK_PATH
+readonly DEPLOY_TRANSACTION_LOCK_PATH DEPLOY_TRANSACTION_LOCK_FALLBACK
 # The rail serializes on the managed lock inode only, never the fallback: the
 # same admission acquire_deploy_transaction_lock applies to nginx-reload.
 if (( CONTROL_PLANE_BLUEGREEN )) && [[ "$DEPLOY_TRANSACTION_LOCK_PATH" != /var/lib/concord/* ]]; then
@@ -6454,6 +6456,82 @@ if [[ "${1:-}" == "$CONTROL_PLANE_FLIP_REENTRY_MARKER" ]]; then
   shift
 fi
 
+# The configuration-directory fallback sits in a world-traversable tree. A lock
+# any local user can open is a lock any local user can flock, and that holds
+# every locked verb busy. Keep it a regular file owned by the caller (root on an
+# install) with mode 0600. Before acquisition, create it owner-only and refuse
+# anything else; never unlink it, because kernel lock ownership, not the path,
+# controls admission.
+secure_fallback_deploy_lock() {
+  local operation="$1" lock_path="$2" owner=""
+
+  # noclobber never follows a symlink and never truncates an existing lock.
+  if [[ ! -e "$lock_path" && ! -L "$lock_path" ]]; then
+    (umask 077; set -o noclobber; : >"$lock_path") 2>/dev/null || true
+  fi
+  owner="$(stat -c '%u' -- "$lock_path" 2>/dev/null \
+    || stat -f '%u' -- "$lock_path" 2>/dev/null)" || owner=""
+  if [[ -L "$lock_path" || ! -f "$lock_path" || "$owner" != "$EUID" ]]; then
+    echo "  ✗ ${operation}: deploy transaction lock at $lock_path is not a regular file owned by uid $EUID; refusing" >&2
+    return 1
+  fi
+}
+
+# Tighten a pre-fix 0644 fallback lock to 0600 on the same inode. Call it only
+# while holding the transaction lock: an active pre-update holder pins the
+# lock's mode (voice-boot-containment.py recheck), so changing it under that
+# holder would read as a replaced lock and abort its stop/restart bookkeeping.
+tighten_fallback_deploy_lock() {
+  local operation="$1" lock_path="$2" meta="" fd_ino=""
+
+  secure_fallback_deploy_lock "$operation" "$lock_path" || return 1
+  if ! exec 7>>"$lock_path"; then
+    echo "  ✗ ${operation}: cannot open deploy transaction lock at $lock_path" >&2
+    return 1
+  fi
+  meta="$(stat -c '%a' -- "$lock_path" 2>/dev/null \
+    || stat -f '%Lp' -- "$lock_path" 2>/dev/null)" || meta=""
+  if [[ "$meta" != 600 ]]; then
+    # Change the opened inode, never a symlink target: Linux resolves the
+    # descriptor's magic link, and BSD/macOS chmod -h never follows a link.
+    if [[ -e /proc/self/fd/7 ]]; then
+      chmod 0600 /proc/self/fd/7
+    else
+      chmod -h 0600 -- "$lock_path"
+    fi 2>/dev/null
+  fi
+  # Recheck the path and the descriptor are still one inode. Compare inode
+  # numbers only: macOS reports /dev/fd nodes on a different device.
+  meta="$(stat -c '%u:%a:%i' -- "$lock_path" 2>/dev/null \
+    || stat -f '%u:%Lp:%i' -- "$lock_path" 2>/dev/null)" || meta=""
+  fd_ino="$(stat -L -c '%i' /dev/fd/7 2>/dev/null \
+    || stat -L -f '%i' /dev/fd/7 2>/dev/null)" || fd_ino=""
+  exec 7>&-
+  if [[ -L "$lock_path" || -z "$fd_ino" || "$meta" != "$EUID:600:$fd_ino" ]]; then
+    echo "  ✗ ${operation}: cannot make deploy transaction lock at $lock_path owner-only (0600); refusing" >&2
+    return 1
+  fi
+}
+
+# A busy fallback lock that is still readable by others (pre-fix 0644) may be
+# held by any local user who opened it before the update. Tightening waits for
+# the lock, so such a holder blocks every verb until it exits: say so, and how
+# to clear it, instead of reporting an ordinary busy lock.
+fallback_deploy_lock_predates_fix() {
+  local lock_path="$1" mode=""
+
+  (( DEPLOY_TRANSACTION_LOCK_FALLBACK )) || return 0
+  mode="$(stat -c '%a' -- "$lock_path" 2>/dev/null \
+    || stat -f '%Lp' -- "$lock_path" 2>/dev/null)" || mode=""
+  [[ "$mode" != 600 ]] || return 0
+  echo "    The lock still has its pre-update mode ($mode), so any local user can" >&2
+  echo "    hold it, and it is tightened to 0600 only once a command gets it." >&2
+  echo "    Find the holder: fuser -v $lock_path (or: lsof $lock_path)." >&2
+  echo "    If it is a concord-ctl or concord-selfhost run, let it finish. Otherwise" >&2
+  echo "    stop that process, or, after confirming no concord-ctl is running," >&2
+  echo "    remove the lock file; the next command recreates it as 0600." >&2
+}
+
 acquire_deploy_transaction_lock() {
   local operation="$1" lock_rc=0 lock_backend=""
 
@@ -6478,12 +6556,21 @@ acquire_deploy_transaction_lock() {
   local status_path="" child_status=""
 
   if (( CONCORD_CTL_LOCKF_REENTRY_INTERNAL || CONCORD_CTL_FLIP_REENTRY_INTERNAL )); then
+    # The lockf parent holds the lock for this re-entered child, so the child
+    # is where that backend tightens a pre-fix fallback lock.
+    if (( CONCORD_CTL_LOCKF_REENTRY_INTERNAL && DEPLOY_TRANSACTION_LOCK_FALLBACK )); then
+      tighten_fallback_deploy_lock "$operation" "$lock_path" || exit 1
+    fi
     return 0
+  fi
+
+  if (( DEPLOY_TRANSACTION_LOCK_FALLBACK )); then
+    secure_fallback_deploy_lock "$operation" "$lock_path" || exit 1
   fi
 
   if [[ -x /usr/bin/flock ]]; then
     lock_backend=flock
-    if ! exec 9>"$lock_path"; then
+    if ! exec 9>>"$lock_path"; then
       echo "  ✗ ${operation}: cannot open deploy transaction lock at $lock_path" >&2
       exit 1
     fi
@@ -6548,10 +6635,15 @@ acquire_deploy_transaction_lock() {
       echo "  ✗ ${operation}: deploy transaction lock is busy at $lock_path" >&2
       echo "    Another deploy, nginx-reload, sudoers-sync, or the healthwatch actor" >&2
       echo "    (#3107) holds it; no changes were made." >&2
+      fallback_deploy_lock_predates_fix "$lock_path"
     else
       echo "  ✗ ${operation}: failed to acquire deploy transaction lock at $lock_path (rc=$lock_rc)" >&2
     fi
     exit 1
+  fi
+  # Only the flock backend reaches here holding the lock.
+  if (( DEPLOY_TRANSACTION_LOCK_FALLBACK )); then
+    tighten_fallback_deploy_lock "$operation" "$lock_path" || exit 1
   fi
 }
 
