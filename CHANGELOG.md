@@ -44,6 +44,7 @@ Channel management can now be delegated on a single channel, and Administrator n
 
 ### Fixed
 
+- **Roles:** Assigning a role is no longer refused for override rows that confer nothing: a role's rows on a voice channel's chat, and a legacy Administrator (bit 62) channel allow, which the assignment removes. A member who can join a voice channel only through such a legacy allow can also move themself into it again.
 - **Account authority:** `authority-ceremony` now refuses a delegation spec, succession spec or anchors file that has anything other than whitespace after its JSON object. Before, a stray `]` or `}` after the object was ignored.
 - **Control plane:** Admin Console request bodies, the step-up grace stamp and the host agent's setup install now refuse a stray `]` or `}` after the JSON object, as they already refused other trailing data.
 - **Operations:** A combined control-plane and media rebuild waits for the serving media instance to regain Protocol 4 readiness before starting the cutover.
