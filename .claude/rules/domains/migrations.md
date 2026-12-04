@@ -1016,7 +1016,13 @@ not remove the rule.
 `RETURNING`. If the trigger moved the version anyway (the exemption was not applied),
 the row is rolled back and the run aborts with an error naming the user id and key
 version, so the fallback is never silent. An aborted run still prints its partial
-result, `Failed` rows included, then exits 1; a re-run converges. Every reader uses
+result, `Failed` rows included, then exits 1; a re-run converges. A completed run
+also exits 1 when its final count finds rows still under a non-active key (`Failed`
+rows, and rows the CAS skipped because they changed concurrently) and prints a
+`PENDING` line. That count takes a SHARE lock on `user_mfa_totp`, so it waits for
+in-flight writes. A write that starts after the count is not covered: put every server
+on the new active key version before the final run, and retire the old key only after
+a live run exits 0. `--dry-run` always exits 0 and is a report, not a gate. Every reader uses
 `NULLIF(current_setting(name, true), '')`: on PostgreSQL 16, after a transaction-local
 `set_config` commits, the same session reads `''`, not NULL
 (`TestMigration000189_GUCReadsEmptyAfterLocalSetCommits`).
