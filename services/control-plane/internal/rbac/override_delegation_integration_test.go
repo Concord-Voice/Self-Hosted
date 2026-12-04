@@ -1006,6 +1006,23 @@ func TestAssignRole_ChannelAllowActorLacks_Refused(t *testing.T) {
 		"assign a role whose channel allow the actor lacks")
 }
 
+// A role's row on a linked chat confers nothing (#467 I1), so AssignRole's
+// channel half must not count it. The control plants the same row on an
+// ordinary text channel and is refused. PR 569 review, Codex.
+func TestAssignRole_DeadLinkedChatRoleRowConfersNothing_Allowed(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f, other := newDGAssignFixture(t, ts)
+	chat := rgLinkedChat(t, ts, f.serverID)
+	ts.CreateLegacyChannelOverride(t, chat, "role", f.lowRole, dgBit62|dgUnheld, 0)
+	f.requireAssigned(t, f.assign(t, f.actor.AccessToken, other.ID, f.lowRole), other.ID, f.lowRole,
+		"a dead linked-chat row confers nothing")
+
+	g, otherG := newDGAssignFixture(t, ts)
+	ts.CreateLegacyChannelOverride(t, g.channelID, "role", g.lowRole, dgBit62|dgUnheld, 0)
+	g.requireAssignRefused(t, g.assign(t, g.actor.AccessToken, otherG.ID, g.lowRole), otherG.ID, g.lowRole,
+		"the same row on a text channel still confers ManageAllMessages")
+}
+
 func TestAssignRole_ChannelAllowsActorHolds_Allowed(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f, other := newDGAssignFixture(t, ts)

@@ -2046,12 +2046,14 @@ func roleGuardError(ctx context.Context, tx *sql.Tx, serverID string, guardErr e
 // role $1 on a channel of server $2, in channel-id order. The resolver reads a
 // role's channel-scope grants from this table alone: it never reads
 // category_permission_overrides, and a synced channel holds copied rows. So
-// these rows are everything the role confers inside channels.
+// these rows are everything the role confers inside channels. A linked chat's
+// rows are left out: no resolver reads them (#467 I1), so they confer nothing.
 const roleChannelOverrideAllowsQuery = `
 	SELECT o.channel_id, o.allow
 	FROM channel_permission_overrides o
 	INNER JOIN channels c ON c.id = o.channel_id
 	WHERE o.target_type = 'role' AND o.target_id = $1 AND c.server_id = $2
+	  AND c.linked_voice_channel_id IS NULL
 	ORDER BY o.channel_id`
 
 // roleChannelConferredBits is what one of a role's channel override rows

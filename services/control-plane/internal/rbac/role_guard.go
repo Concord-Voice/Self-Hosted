@@ -423,7 +423,7 @@ func (h *Handler) preCheckOwnerConferral(
 		//nolint:nilerr // deliberate: same fail-open rule as MaskFor above.
 		return nil
 	}
-	return maskedOwnerConferral(res.Permissions | allows)
+	return maskedOwnerConferral(res.Permissions | int64(roleChannelConferredBits(Permission(allows))))
 }
 
 // roleGuardRequest is one guard evaluation's inputs.

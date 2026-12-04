@@ -212,8 +212,9 @@ func isRoleGateError(err error) bool {
 // actor RS4 holds.
 //
 // The same-server predicates match what can confer: the resolver applies a
-// role override only on the role's own server. Both target lookups use
-// (target_type, target_id) indexes.
+// role override only on the role's own server. A linked chat's rows are left
+// out for the same reason: no resolver reads them (#467 I1). Both target
+// lookups use (target_type, target_id) indexes.
 //
 // Each allow is the merged value, inactive_any_rank included (Security#71):
 // an assignment confers a row's set flags whatever their base state, which
@@ -224,6 +225,7 @@ const roleOverrideAllowsQuery = `
 		SELECT o.allow | o.inactive_any_rank AS allow FROM channel_permission_overrides o
 		JOIN channels c ON c.id = o.channel_id
 		WHERE o.target_type = 'role' AND o.target_id = $1 AND c.server_id = $2
+		  AND c.linked_voice_channel_id IS NULL
 		UNION ALL
 		SELECT o.allow | o.inactive_any_rank AS allow FROM category_permission_overrides o
 		JOIN channel_groups g ON g.id = o.category_id
@@ -244,7 +246,9 @@ func roleOverrideAllows(ctx context.Context, q rowQuerier, serverID, roleID stri
 // to the masked owner set, MFAMask{Enforcing: true}.Apply(OwnerPermissions),
 // instead of bypassing the subset check. What the assignment confers is the
 // role's own bitfield plus every ALLOW bit its overrides carry
-// (roleOverrideAllowsQuery). A conferral with a bit outside the masked set is
+// (roleOverrideAllowsQuery), less bit 62: AssignRole strips it from the role's
+// channel rows before it writes member_roles (roleChannelConferredBits), and a
+// category row cannot hold it (000209). A conferral with a bit outside the masked set is
 // refused with the enrollment body: the refusal an inline factor would lift.
 // An enrolled owner keeps the bypass and pays no override read. Both reads run
 // on q, the guard's transaction, and a failed read is a 500, never a grant.
@@ -260,7 +264,7 @@ func unenrolledOwnerConferral(ctx context.Context, q rowQuerier, req roleGuardRe
 	if err != nil {
 		return stepup.VerificationFailed(err)
 	}
-	return maskedOwnerConferral(base | allows)
+	return maskedOwnerConferral(base | int64(roleChannelConferredBits(Permission(allows))))
 }
 
 // maskedOwnerConferral refuses conferred when it carries a bit the masked owner

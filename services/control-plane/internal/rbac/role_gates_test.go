@@ -574,6 +574,16 @@ func TestRoleGate_RS4CountsOverrideAllows(t *testing.T) {
 		_, err := ts.DB.Exec(rgCategoryOverrideSQL, rgCategory(t, ts.DB, f.serverID), roleID, allow)
 		require.NoError(t, err)
 	}
+	// A linked chat's own rows confer nothing (#467 I1): the resolver reads its
+	// voice channel's. PR 569 review, Codex.
+	linkedChatOverride := func(t *testing.T, f rgFixture, roleID string, allow int64) {
+		ts.CreateChannelOverride(t, rgLinkedChat(t, ts, f.serverID), "role", roleID, allow, 0)
+	}
+	// AssignRole strips bit 62 from the role's channel rows before it writes
+	// member_roles, so a legacy bit-62 allow is never conferred.
+	legacyBit62Override := func(t *testing.T, f rgFixture, roleID string, allow int64) {
+		ts.CreateLegacyChannelOverride(t, ts.CreateTestChannel(t, f.serverID, "rs4"), "role", roleID, allow, 0)
+	}
 	cases := []struct {
 		name     string
 		enrolled bool
@@ -589,6 +599,11 @@ func TestRoleGate_RS4CountsOverrideAllows(t *testing.T) {
 		{"channel override, unmasked bit", false, channelOverride, int64(rbac.PermSendMessages), rgOK},
 		{"enrolled owner keeps the bypass", true, channelOverride, int64(rbac.PermManageChannels), rgOK},
 		{"override on another server's channel", false, foreignChannelOverride, int64(rbac.PermManageChannels), rgOK},
+		{"dead row on a linked chat, ManageAllMessages", false, linkedChatOverride,
+			int64(rbac.PermManageAllMessages), rgOK},
+		{"legacy channel row, bit 62 only", false, legacyBit62Override, int64(rbac.PermAdministrator), rgOK},
+		{"legacy channel row, bit 62 and ManageAllMessages", false, legacyBit62Override,
+			int64(rbac.PermAdministrator | rbac.PermManageAllMessages), rgEnrollment},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1138,4 +1153,16 @@ func runBusyVerificationCase(t *testing.T, ts *testhelpers.TestServer, r rgBusyR
 	require.Equal(t, r.okStatus, w.Code, w.Body.String())
 	assert.True(t, r.applied(t, ts, f), "the right code lands")
 	assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "a verified commit clears the budget")
+}
+
+// rgLinkedChat creates a voice channel and its linked chat, the row
+// createLinkedTextChannel inserts, and returns the chat's id.
+func rgLinkedChat(t *testing.T, ts *testhelpers.TestServer, serverID string) string {
+	t.Helper()
+	voiceID := ts.CreateVoiceChannel(t, serverID, "rs4-voice")
+	chatID := uuid.NewString()
+	_, err := ts.DB.Exec(`INSERT INTO channels (id, server_id, name, type, linked_voice_channel_id, position)
+		VALUES ($1, $2, 'rs4-voice', 'text', $3, 1)`, chatID, serverID, voiceID)
+	require.NoError(t, err)
+	return chatID
 }
