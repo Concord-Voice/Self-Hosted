@@ -20,7 +20,8 @@ type RekeyFailure struct {
 type RekeyResult struct {
 	Scanned int            // dry-run: rows pending; live: rows examined
 	Rekeyed int            // rows re-sealed to the active version
-	Skipped int            // rows skipped by the CAS guard (concurrently rewritten)
+	Skipped int            // rows skipped by the CAS guard (concurrently changed)
+	Pending int            // completed live pass: rows still not sealed under the active version, Failed rows included
 	Failed  []RekeyFailure // rows that could not be decrypted (left untouched)
 }
 
@@ -33,9 +34,13 @@ type RekeyResult struct {
 //     rewrap as no change of material (#3680 H1); no other code may set it.
 //     A rewrap the trigger nonetheless treats as material is rolled back and
 //     aborts the run, so the fallback is never silent;
-//   - CAS tail (key_version + prior ciphertext + material_version) makes a
-//     concurrent re-enrollment or confirmation a harmless skip — server writes
-//     are always active-version;
+//   - CAS tail (key_version + prior ciphertext + material_version) protects a
+//     concurrent re-enrollment or confirmation; a final pending count
+//     distinguishes an active-version rewrite from a row that still needs the
+//     retired key, so callers cannot mistake the latter for convergence. The
+//     count takes a SHARE lock, so it waits for writes already in flight; a
+//     write that starts after it is the runbook's job (move every server to
+//     the new active version before the final run);
 //   - an aborted run still returns the partial result, the failed rows
 //     included;
 //   - keyset pagination on user_id advances past failed rows, so an
@@ -49,25 +54,28 @@ func Rekey(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun
 	active := ring.ActiveVersion()
 
 	if dryRun {
-		if err := db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM user_mfa_totp WHERE key_version <> $1`, active,
-		).Scan(&res.Scanned); err != nil {
-			return res, fmt.Errorf("count pending rows: %w", err)
+		var err error
+		if res.Scanned, err = countPendingRows(ctx, db, active); err != nil {
+			return res, err
 		}
 		return res, nil
 	}
 
-	// Keyset pagination on the native uuid PK. The zero uuid is the first-page
-	// sentinel — every real gen_random_uuid() is strictly greater — so it never
-	// matches a live row. Comparing/ordering by user_id (not user_id::text) lets
-	// the primary-key index satisfy both the filter and the sort.
-	cursor := zeroUUID
+	// Keyset pagination on the native uuid PK. An empty cursor is the first page
+	// (no cursor predicate), so no uuid value, the nil uuid included, is skipped.
+	// Comparing/ordering by user_id (not user_id::text) lets the primary-key
+	// index satisfy both the filter and the sort.
+	cursor := ""
 	for {
 		batch, err := fetchPendingBatch(ctx, db, active, cursor, batchSize)
 		if err != nil {
 			return res, err
 		}
 		if len(batch) == 0 {
+			res.Pending, err = countPendingRowsLocked(ctx, db, active)
+			if err != nil {
+				return res, fmt.Errorf("verify rekey convergence: %w", err)
+			}
 			return res, nil
 		}
 		cursor, err = applyBatch(ctx, db, ring, batch, &res)
@@ -77,6 +85,52 @@ func Rekey(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun
 	}
 }
 
+// countPendingRows returns the number of seeds that still require a non-active
+// key. A live Rekey pass repeats this count after pagination, because a CAS loss
+// can leave a concurrently confirmed row behind the cursor without changing
+// its key_version.
+func countPendingRows(ctx context.Context, db *sql.DB, active int) (int, error) {
+	var pending int
+	if err := db.QueryRowContext(ctx, countPendingSQL, active).Scan(&pending); err != nil {
+		return 0, fmt.Errorf("count pending rows: %w", err)
+	}
+	return pending, nil
+}
+
+const countPendingSQL = `SELECT COUNT(*) FROM user_mfa_totp WHERE key_version <> $1`
+
+// countPendingRowsLocked is the live run's final count. The SHARE lock waits for
+// every in-flight write to user_mfa_totp to commit, so a write that read the old
+// key before the count cannot land after it unseen. It blocks writes only for
+// the count itself.
+func countPendingRowsLocked(ctx context.Context, db *sql.DB, active int) (_ int, err error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, fmt.Errorf("begin convergence check: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, fmt.Errorf("rollback convergence check: %w", rbErr))
+		}
+	}()
+	// The timeout bounds the wait for in-flight writes, so a stuck writer
+	// fails the check instead of hanging the run.
+	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '15s'`); err != nil {
+		return 0, fmt.Errorf("set convergence lock timeout: %w", err)
+	}
+	if _, err = tx.ExecContext(ctx, `LOCK TABLE user_mfa_totp IN SHARE MODE`); err != nil {
+		return 0, fmt.Errorf("lock for convergence check: %w", err)
+	}
+	var pending int
+	if err = tx.QueryRowContext(ctx, countPendingSQL, active).Scan(&pending); err != nil {
+		return 0, fmt.Errorf("count pending rows: %w", err)
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit convergence check: %w", err)
+	}
+	return pending, nil
+}
+
 // rekeyOutcome classifies what happened to a single row. The zero value is
 // rekeyAborted, so an outcome left unset never counts as a re-sealed row.
 type rekeyOutcome int
@@ -84,7 +138,7 @@ type rekeyOutcome int
 const (
 	rekeyAborted   rekeyOutcome = iota // infrastructure failure; only ever paired with a non-nil error
 	rekeyDone                          // re-sealed to the active version
-	rekeySkipped                       // CAS guard matched 0 rows (concurrent rewrite)
+	rekeySkipped                       // CAS guard matched 0 rows (row changed concurrently; may still need the retired key)
 	rekeyFailedRow                     // could not decrypt/re-seal; left untouched
 )
 
@@ -136,7 +190,9 @@ func rekeyRow(ctx context.Context, db *sql.DB, ring *Keyring, r pendingRow) (rek
 		return rekeyAborted, nil, fmt.Errorf("reseal user %s (key_version %d): %w", r.userID, r.version, err)
 	}
 	if n == 0 {
-		return rekeySkipped, nil, nil // concurrent rewrite (server writes are active-version)
+		// A skip is not proof the row moved to the active version: a confirmation
+		// keeps key_version. Rekey's final pending count decides convergence.
+		return rekeySkipped, nil, nil
 	}
 	return rekeyDone, nil, nil
 }
@@ -204,10 +260,6 @@ func resealRowTx(ctx context.Context, db *sql.DB, r pendingRow, enc, nonce []byt
 	return 1, nil
 }
 
-// zeroUUID is the keyset-pagination first-page sentinel (see Rekey). No real
-// gen_random_uuid() equals it, so `user_id > zeroUUID` selects every row.
-const zeroUUID = "00000000-0000-0000-0000-000000000000"
-
 // pendingRow is one user_mfa_totp row awaiting re-encryption.
 type pendingRow struct {
 	userID          string
@@ -222,12 +274,22 @@ type pendingRow struct {
 // could not process. A failure to close the result set is returned like any
 // other read error, with no batch.
 func fetchPendingBatch(ctx context.Context, db *sql.DB, active int, cursor string, batchSize int) (batch []pendingRow, err error) {
-	rows, err := db.QueryContext(ctx, `
+	var rows *sql.Rows
+	if cursor == "" { // first page: no cursor predicate
+		rows, err = db.QueryContext(ctx, `
 		SELECT user_id, totp_secret_enc, totp_secret_nonce, key_version, material_version
 		  FROM user_mfa_totp
-		 WHERE key_version <> $1 AND user_id > $2::uuid
+		 WHERE key_version <> $1
 		 ORDER BY user_id
-		 LIMIT $3`, active, cursor, batchSize)
+		 LIMIT $2`, active, batchSize)
+	} else {
+		rows, err = db.QueryContext(ctx, `
+		SELECT user_id, totp_secret_enc, totp_secret_nonce, key_version, material_version
+		  FROM user_mfa_totp
+		 WHERE key_version <> $1 AND user_id > $3::uuid
+		 ORDER BY user_id
+		 LIMIT $2`, active, batchSize, cursor)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("select pending rows: %w", err)
 	}
