@@ -40,6 +40,7 @@ A voice channel's chat now uses its voice channel's permissions, so a member who
 
 ### Security
 
+- **Host Agent:** Time out request bodies and responses after 30 seconds, and cap open connections on the agent socket, with a separate small pool for peers other than the control plane, so a local client that stalls or floods the socket cannot hold the agent's connections open or lock the control plane out.
 - **Media Plane:** Screen and screen-audio copies now have their own limit of three extra consumers per participant, so they can no longer use the larger Frames Picture-in-Picture allowance, which now covers only microphones and cameras ([#551](https://github.com/Concord-Voice/Self-Hosted/pull/551)).
 - **Media Plane:** Update the mediasoup worker installer to use the patched tar 8 dependency.
 - **Encryption:** Joining a server by invite now records pending key requests only for channels the new member can view, and sends one `key_needed` event per channel, only to members who can view that channel. Before, a join recorded a request for every channel and broadcast every channel ID, hidden ones included, to the whole server. The join, the automatic enrollment on a first key fetch and `POST /e2ee/keys/:context_id/rewrap` now also wait for a concurrent VIEW removal instead of racing it. A key fetch or rewrap that waits more than 3 seconds on the server visibility lock gives up; the fetch still answers 404 with `pending: true`, and the rewrap answers 500 ([#459](https://github.com/Concord-Voice/Self-Hosted/pull/459)).
