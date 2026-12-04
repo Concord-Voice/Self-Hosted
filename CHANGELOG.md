@@ -38,6 +38,7 @@ Channel management can now be delegated on a single channel, and Administrator n
 
 ### Changed
 
+- **Channels:** **BREAKING** Manage Channels (bit 3) and Move Members are now checked on the channel, so a channel deny of either now blocks a member who holds it on the server, for channel update, delete and expiration and for voice Move, Disconnect and Revoke Temporary Access. Those voice actions no longer require Move Members on the server ([#477](https://github.com/Concord-Voice/Self-Hosted/pull/477)).
 - **Roles:** A member who holds Administrator through a role can now create, update and assign roles carrying permissions their roles do not list, because Administrator holds every permission. On a server that enforces MFA, an Administrator who has not enrolled is still refused ([#477](https://github.com/Concord-Voice/Self-Hosted/pull/477)).
 
 ### Fixed
