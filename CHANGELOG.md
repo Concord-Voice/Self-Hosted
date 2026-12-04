@@ -46,6 +46,7 @@ Channel management can now be delegated on a single channel, and Administrator n
 - **Account authority:** `authority-ceremony` now refuses a delegation spec, succession spec or anchors file that has anything other than whitespace after its JSON object. Before, a stray `]` or `}` after the object was ignored.
 - **Control plane:** Admin Console request bodies, the step-up grace stamp and the host agent's setup install now refuse a stray `]` or `}` after the JSON object, as they already refused other trailing data.
 - **Operations:** A combined control-plane and media rebuild waits for the serving media instance to regain Protocol 4 readiness before starting the cutover.
+- **Voice:** A member who leaves a server, or is kicked or banned, now gets their server mute, server deafen or timeout back on rejoin. A participant who leaves or is removed from a group DM gets their hard mute or hard deafen back when re-added. A mute or deafen stays until a moderator or group admin clears it, and a timeout still ends at its original time. Only departures after the upgrade are kept. A group admin can no longer clear a hard mute or deafen on themselves ([#PRNUM](https://github.com/Concord-Voice/Self-Hosted/pull/PRNUM)).
 
 ### Security
 

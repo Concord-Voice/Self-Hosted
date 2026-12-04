@@ -6973,7 +6973,7 @@ paths:
                   success:
                     type: boolean
         "400":
-          description: Invalid conversation/user ID, or conversation is not a group DM
+          description: Invalid conversation/user ID, a group admin targeting themselves, or conversation is not a group DM
           content:
             application/json:
               schema:
@@ -7040,7 +7040,7 @@ paths:
                   success:
                     type: boolean
         "400":
-          description: Invalid conversation/user ID, or conversation is not a group DM
+          description: Invalid conversation/user ID, a group admin targeting themselves, or conversation is not a group DM
           content:
             application/json:
               schema:
@@ -7108,7 +7108,7 @@ paths:
                   success:
                     type: boolean
         "400":
-          description: Invalid conversation/user ID, or conversation is not a group DM
+          description: Invalid conversation/user ID, a group admin targeting themselves, or conversation is not a group DM
           content:
             application/json:
               schema:
@@ -7175,7 +7175,7 @@ paths:
                   success:
                     type: boolean
         "400":
-          description: Invalid conversation/user ID, or conversation is not a group DM
+          description: Invalid conversation/user ID, a group admin targeting themselves, or conversation is not a group DM
           content:
             application/json:
               schema:
