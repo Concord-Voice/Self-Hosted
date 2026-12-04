@@ -6459,27 +6459,39 @@ fi
 # The configuration-directory fallback sits in a world-traversable tree. A lock
 # any local user can open is a lock any local user can flock, and that holds
 # every locked verb busy. Keep it a regular file owned by the caller (root on an
-# install) with mode 0600. A pre-fix 0644 lock is tightened in place: the inode
-# is kept because kernel lock ownership, not the path, controls admission.
+# install) with mode 0600. Before acquisition, create it owner-only and refuse
+# anything else; never unlink it, because kernel lock ownership, not the path,
+# controls admission.
 secure_fallback_deploy_lock() {
-  local operation="$1" lock_path="$2" meta="" fd_ino=""
+  local operation="$1" lock_path="$2" owner=""
 
   # noclobber never follows a symlink and never truncates an existing lock.
   if [[ ! -e "$lock_path" && ! -L "$lock_path" ]]; then
     (umask 077; set -o noclobber; : >"$lock_path") 2>/dev/null || true
   fi
-  meta="$(stat -c '%u:%a:%i' -- "$lock_path" 2>/dev/null \
-    || stat -f '%u:%Lp:%i' -- "$lock_path" 2>/dev/null)" || meta=""
-  if [[ -L "$lock_path" || ! -f "$lock_path" || "${meta%%:*}" != "$EUID" ]]; then
+  owner="$(stat -c '%u' -- "$lock_path" 2>/dev/null \
+    || stat -f '%u' -- "$lock_path" 2>/dev/null)" || owner=""
+  if [[ -L "$lock_path" || ! -f "$lock_path" || "$owner" != "$EUID" ]]; then
     echo "  ✗ ${operation}: deploy transaction lock at $lock_path is not a regular file owned by uid $EUID; refusing" >&2
     return 1
   fi
+}
+
+# Tighten a pre-fix 0644 fallback lock to 0600 on the same inode. Call it only
+# while holding the transaction lock: an active pre-update holder pins the
+# lock's mode (voice-boot-containment.py recheck), so changing it under that
+# holder would read as a replaced lock and abort its stop/restart bookkeeping.
+tighten_fallback_deploy_lock() {
+  local operation="$1" lock_path="$2" meta="" fd_ino=""
+
+  secure_fallback_deploy_lock "$operation" "$lock_path" || return 1
   if ! exec 7>>"$lock_path"; then
     echo "  ✗ ${operation}: cannot open deploy transaction lock at $lock_path" >&2
     return 1
   fi
-  meta="${meta%:*}"
-  if [[ "${meta#*:}" != 600 ]]; then
+  meta="$(stat -c '%a' -- "$lock_path" 2>/dev/null \
+    || stat -f '%Lp' -- "$lock_path" 2>/dev/null)" || meta=""
+  if [[ "$meta" != 600 ]]; then
     # Change the opened inode, never a symlink target: Linux resolves the
     # descriptor's magic link, and BSD/macOS chmod -h never follows a link.
     if [[ -e /proc/self/fd/7 ]]; then
@@ -6494,12 +6506,11 @@ secure_fallback_deploy_lock() {
     || stat -f '%u:%Lp:%i' -- "$lock_path" 2>/dev/null)" || meta=""
   fd_ino="$(stat -L -c '%i' /dev/fd/7 2>/dev/null \
     || stat -L -f '%i' /dev/fd/7 2>/dev/null)" || fd_ino=""
+  exec 7>&-
   if [[ -L "$lock_path" || -z "$fd_ino" || "$meta" != "$EUID:600:$fd_ino" ]]; then
-    exec 7>&-
     echo "  ✗ ${operation}: cannot make deploy transaction lock at $lock_path owner-only (0600); refusing" >&2
     return 1
   fi
-  exec 7>&-
 }
 
 acquire_deploy_transaction_lock() {
@@ -6526,6 +6537,11 @@ acquire_deploy_transaction_lock() {
   local status_path="" child_status=""
 
   if (( CONCORD_CTL_LOCKF_REENTRY_INTERNAL || CONCORD_CTL_FLIP_REENTRY_INTERNAL )); then
+    # The lockf parent holds the lock for this re-entered child, so the child
+    # is where that backend tightens a pre-fix fallback lock.
+    if (( CONCORD_CTL_LOCKF_REENTRY_INTERNAL && DEPLOY_TRANSACTION_LOCK_FALLBACK )); then
+      tighten_fallback_deploy_lock "$operation" "$lock_path" || exit 1
+    fi
     return 0
   fi
 
@@ -6604,6 +6620,10 @@ acquire_deploy_transaction_lock() {
       echo "  ✗ ${operation}: failed to acquire deploy transaction lock at $lock_path (rc=$lock_rc)" >&2
     fi
     exit 1
+  fi
+  # Only the flock backend reaches here holding the lock.
+  if (( DEPLOY_TRANSACTION_LOCK_FALLBACK )); then
+    tighten_fallback_deploy_lock "$operation" "$lock_path" || exit 1
   fi
 }
 

@@ -35,10 +35,10 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 chmod 0755 "$TMP"
 LIB="$TMP/lock-functions.sh"
-awk '/^(secure_fallback_deploy_lock|acquire_deploy_transaction_lock)\(\) \{$/,/^\}$/' \
+awk '/^(secure_fallback_deploy_lock|tighten_fallback_deploy_lock|acquire_deploy_transaction_lock)\(\) \{$/,/^\}$/' \
   "$CTL" >"$LIB"
-[[ $(grep -c '^[a-z_]*() {$' "$LIB") -eq 2 ]] || {
-  echo "FAIL: could not extract both lock functions from concord-ctl.sh"
+[[ $(grep -c '^[a-z_]*() {$' "$LIB") -eq 3 ]] || {
+  echo "FAIL: could not extract the three lock functions from concord-ctl.sh"
   exit 1
 }
 
@@ -104,6 +104,22 @@ mkdir "$LOCK"
 if ! acquire 2>/dev/null; then pass "non-regular lock (directory) refused"
 else fail "directory lock accepted"; fi
 rmdir "$LOCK"
+
+# A pre-update holder pins the lock's mode, so a busy verb must leave a 0644
+# lock exactly as it was: the holder's transaction finishes undisturbed.
+rm -f "$LOCK"
+(umask 022; : >"$LOCK")
+exec 5>>"$LOCK"
+/usr/bin/flock -n 5
+before="$(stat -c '%u:%a:%i:%Z' "$LOCK")"
+sleep 1
+if ! acquire 2>/dev/null && [[ "$(stat -c '%u:%a:%i:%Z' "$LOCK")" == "$before" ]]; then
+  pass "busy verb leaves a held 0644 lock unchanged"
+else fail "busy verb changed a held lock: $before -> $(stat -c '%u:%a:%i:%Z' "$LOCK")"; fi
+exec 5>&-
+if acquire && [[ "$(stat -c '%a' "$LOCK")" == 600 ]]; then
+  pass "the next verb after the holder exits tightens the lock"
+else fail "lock not tightened after the holder exited"; fi
 
 # A genuine root holder still makes the verb report busy.
 acquire >/dev/null 2>&1
