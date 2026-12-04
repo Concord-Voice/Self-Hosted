@@ -762,7 +762,7 @@ class CertificateReplacement(unittest.TestCase):
                     self.assertEqual("owned-neighbor-canary\n", sentinel.read_text())
 
     def test_renewal_hook_creates_root_owned_lock_after_older_release(self):
-        hook = self.provision_installed_renewal_hook()
+        self.provision_installed_renewal_hook()
         self.next_renewal_helper()
         lock = self.root/".concord-renewal-hook.lock"
         meta = json.loads((self.root/"metadata.json").read_text())
