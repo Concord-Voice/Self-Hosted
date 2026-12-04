@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -338,7 +339,8 @@ func parseGraceStamp(raw string) (graceStamp, bool) {
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var s graceStamp
-	if err := dec.Decode(&s); err != nil || dec.More() {
+	// More() is false before a stray ] or }, so only EOF proves nothing follows.
+	if err := dec.Decode(&s); err != nil || !errors.Is(dec.Decode(new(any)), io.EOF) {
 		return graceStamp{}, false
 	}
 	if s.UserGen == "" || !s.Strength.valid() {

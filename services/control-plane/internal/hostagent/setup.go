@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net/http"
@@ -217,7 +218,8 @@ func (s *Setup) preflight(w http.ResponseWriter, r *http.Request) {
 func (s *Setup) install(w http.ResponseWriter, r *http.Request) {
 	var answers map[string]string
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, setupMaxBody))
-	if dec.Decode(&answers) != nil || dec.More() {
+	// More() is false before a stray ] or }, so only EOF proves nothing follows.
+	if dec.Decode(&answers) != nil || !errors.Is(dec.Decode(new(any)), io.EOF) {
 		refuse(w, http.StatusBadRequest, "invalid_body")
 		return
 	}

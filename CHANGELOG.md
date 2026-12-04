@@ -34,6 +34,8 @@ A voice channel's chat now uses its voice channel's permissions, so a member who
 
 ### Fixed
 
+- **Account authority:** `authority-ceremony` now refuses a delegation spec, succession spec or anchors file that has anything other than whitespace after its JSON object. Before, a stray `]` or `}` after the object was ignored.
+- **Control plane:** Admin Console request bodies, the step-up grace stamp and the host agent's setup install now refuse a stray `]` or `}` after the JSON object, as they already refused other trailing data.
 - **Operations:** A combined control-plane and media rebuild waits for the serving media instance to regain Protocol 4 readiness before starting the cutover.
 
 ### Security
@@ -49,7 +51,7 @@ A voice channel's chat now uses its voice channel's permissions, so a member who
 
 The first official Self-Hosted 0.4 release includes the server and installer changes from the unpublished 0.4 drafts. It includes the bundled MinIO fixes, the media-plane dependency updates, and installer and recovery fixes. Existing operators should follow the verified release guide for the supported update path.
 
-**154 Total Changes** | 33 Added | 10 Changed | 1 Deprecated | 2 Removed | 29 Fixed | 79 Security
+**152 Total Changes** | 33 Added | 10 Changed | 1 Deprecated | 2 Removed | 27 Fixed | 79 Security
 
 ### Added
 
@@ -116,9 +118,7 @@ The first official Self-Hosted 0.4 release includes the server and installer cha
 - **Authentication:** MFA backup-code claims now consume only the matched code, so concurrent sign-ins using different codes do not invalidate each other.
 - **Voice:** A Server Voice join delivered twice, for example to both control planes during a blue-green cutover, no longer disconnects the user who just joined. The participant row now records the admission and socket it consumed, so the second delivery is treated as a replay of the committed join even when the two control planes stamped it differently.
 - **Redis:** With managed Redis credentials (`REDIS_CREDENTIAL_MODE=managed`), the control plane may now use the Admin Console's step-up handles for server actions, so step-up-gated server actions complete. It may also read (but not write) the voice-join pause key, so voice joins no longer log a Redis permission error on every attempt.
-- **Account authority:** Recovery ceremonies can sign and add a succession that clears a delegation halt, while other commands and malformed trust inputs remain refused. Removed an obsolete private-policy citation that blocked importing the server changes into Hosted.
 - **Account authority:** Recovery ceremonies can sign and add a succession that clears a delegation halt, while other commands and malformed trust inputs remain refused. Removed an obsolete private-policy citation that blocked importing the server changes downstream.
-- **Authentication:** Removed the compiled `authority-ceremony` binary that was committed with the tool's source. Build the tool from source; build outputs are now ignored.
 - **Voice:** `concord-ctl.sh media-legacy-pause` and `media-legacy-resume` now work with managed Redis credentials (`REDIS_CREDENTIAL_MODE=managed`). The Redis credential controller used to refuse every read and write of the voice-join pause, so a pause could not be set, given a test user or lifted.
 - **Voice:** Voice room presence writes to Redis now time out like the other media-plane Redis calls, and clearing an empty room no longer removes a user who joined during the clear.
 - **Self-hosted CI:** Build and configuration checks now provide explicit WebSocket budget settings, so required production inputs do not prevent those checks from rendering Compose.

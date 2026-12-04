@@ -505,3 +505,24 @@ func TestServerActionHandleIsSingleUse(t *testing.T) {
 		t.Fatalf("agent action calls: %+v", calls())
 	}
 }
+
+// TestDecodeStrictRefusesTrailingData: one object, then only whitespace. A
+// stray ] or } after it is refused too, which dec.More() alone missed.
+func TestDecodeStrictRefusesTrailingData(t *testing.T) {
+	decode := func(body string) error {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		var dst struct {
+			A int `json:"a"`
+		}
+		return decodeStrict(c, &dst, 1<<10)
+	}
+	if err := decode("{\"a\":1}\n"); err != nil {
+		t.Fatalf("one object: %v", err)
+	}
+	for _, body := range []string{`{"a":1}{}`, `{"a":1}]`, `{"a":1}}{"a":2}`, `{"a":1} x`} {
+		if err := decode(body); err == nil {
+			t.Errorf("body %q was accepted", body)
+		}
+	}
+}
