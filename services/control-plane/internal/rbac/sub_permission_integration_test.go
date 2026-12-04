@@ -2,7 +2,7 @@
 
 package rbac_test
 
-// Security#71 Task 1.2 (https://github.com/Concord-Voice/Security/issues/71):
+// Security#71 Task 1.2:
 // the inactive-flag column, the Owner/Admin verdict on bits 33-35, the subset
 // checks without them, and the deny refusal, driven over HTTP through the real
 // router. A flag stays set; it takes effect only while its base permission is
