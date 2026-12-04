@@ -376,6 +376,10 @@ before changing transaction order. See [API semantics](../../../docs/api/README.
 the as-built record and
 cutover/rollback procedure.
 
+## Account suspension ends billing
+
+The founders pricing terms say the price lock ends when an account is banned, or suspended or terminated for a breach of the terms. No such writer exists yet: age verification's disable is the only account disable, and billing does not read it. The account-key authority's operator `suspend` is a key state, not a platform ban; if it ever becomes the ban mechanism, this rule applies to it. The first change that bans, suspends or terminates an account for a breach must also cancel every Stripe subscription the user pays for, in the same change and with tests. Use a leased outbox like `billing_erasure_outbox` (migration 000182), so no Stripe call runs inside the user transaction.
+
 ## Auth & Security
 
 **Password-login fallback integrity.** `users.PatchSecurity` and
