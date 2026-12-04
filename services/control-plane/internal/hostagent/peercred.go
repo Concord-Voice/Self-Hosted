@@ -24,6 +24,12 @@ func peerFromContext(ctx context.Context) (Peer, bool) {
 	return peer, ok
 }
 
+// PeerUID reports the kernel-reported UID of a Unix-socket client.
+func PeerUID(conn net.Conn) (int, bool) {
+	peer, err := readPeerCredentials(conn)
+	return peer.UID, err == nil
+}
+
 // PeerConnContext captures SO_PEERCRED once per accepted Unix connection.
 // An unavailable credential leaves the request without a peer and is denied.
 func PeerConnContext(ctx context.Context, conn net.Conn) context.Context {

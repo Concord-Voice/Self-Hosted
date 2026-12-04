@@ -12,7 +12,7 @@ docker buildx build --platform "linux/$arch" --target buildkit --output "type=oc
 docker buildx build --platform "linux/$arch" --target rootless --output "type=oci,dest=$rootless" "$context"
 ```
 
-Use new paths for the build context and output archives. `prepare.py` verifies source commits, patch checksums, patched inputs and the locked Alpine APKs. The final APK installation uses the downloaded signed packages offline and checks the installed inventory. The recipe builds the main programs with Go 1.26.11 and the auxiliary programs with Go 1.27.4. BuildKit uses go-archive 0.3.3. The BuildKit, RootlessKit and runc binaries use x/net 0.62.0.
+Use new paths for the build context and output archives. `prepare.py` verifies source commits, patch checksums, patched inputs and the locked Alpine APKs. The final APK installation uses the downloaded signed packages offline and checks the installed inventory. The recipe builds the main and auxiliary programs with Go 1.27.4. BuildKit uses go-archive 0.3.3. The BuildKit, RootlessKit and runc binaries use x/net 0.62.0.
 
 These images target native Hosted Compose builds and the MinIO publisher. They omit QEMU helpers for executing foreign architecture binaries. The MinIO recipe runs its compiler on the worker's architecture and cross-compiles for both target images without running the foreign output during the build.
 

@@ -1096,10 +1096,6 @@
       "sha256": "sha256:3b723ab805f716f03820dfeee4289181d9ade76a34d628f9bb36120e44fe767e",
       "url": "https://codeload.github.com/containernetworking/plugins/tar.gz/adc3e6b5b581638afbd194cf2e9319ecbb0151a1"
     },
-    "upstream/go1.26.11.src.tar.gz": {
-      "sha256": "sha256:d44101b0ff27ed2a4c75ad46c17b9c74359209e2eb2ca7c9df6cb4fdb68e1969",
-      "url": "https://go.dev/dl/go1.26.11.src.tar.gz"
-    },
     "upstream/go1.27.4.src.tar.gz": {
       "sha256": "sha256:73cfb8571aec0c01177687db87163d46aa20e9779672772891aa17654d9a6099",
       "url": "https://go.dev/dl/go1.27.4.src.tar.gz"
@@ -1440,7 +1436,7 @@
   },
   "schema": 1,
   "toolchain_images": {
-    "buildkit_toolchain": "docker.io/library/golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52",
+    "buildkit_toolchain": "docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34",
     "helper_toolchain": "docker.io/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280"
   }
 }
