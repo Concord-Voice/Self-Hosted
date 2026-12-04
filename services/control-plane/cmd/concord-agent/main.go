@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -54,6 +55,14 @@ const (
 	setupMaxConns          = 16
 	setupMaxConnsPerSource = 4
 	setupWriteTimeout      = 30 * time.Second
+	// agentMaxConns bounds the control plane's connections to the agent socket.
+	// Other socket-group peers share agentMaxOtherConns, so they cannot use up
+	// the control plane's slots; they still reach the handler to be audited.
+	agentMaxConns      = 32
+	agentMaxOtherConns = 4
+	// agentIOTimeout bounds each request's body read and response write. The
+	// long read routes extend their own write deadline.
+	agentIOTimeout = 30 * time.Second
 )
 
 func main() {
@@ -129,13 +138,11 @@ func run() int {
 		log.Printf("concord-agent: startup failed: %v", err)
 		return 1
 	}
-	srv := &http.Server{
-		Handler:           agent,
-		ConnContext:       hostagent.PeerConnContext,
-		ReadHeaderTimeout: 5 * time.Second,
-		MaxHeaderBytes:    8 << 10,
-		IdleTimeout:       60 * time.Second,
-	}
+	srv := newAgentServer(agent)
+	ln = capConns(srv, ln, func(conn net.Conn) bool {
+		peer, ok := hostagent.PeerUID(conn)
+		return ok && peer == uid
+	}, agentMaxConns, agentMaxOtherConns)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	configureAlerts(ctx, agent)
@@ -175,6 +182,66 @@ func run() int {
 		return exitTrustReady
 	}
 	return 0
+}
+
+func newAgentServer(agent http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           agent,
+		ConnContext:       hostagent.PeerConnContext,
+		ReadHeaderTimeout: 5 * time.Second,
+		// Bound body reads, including net/http's post-handler drain for
+		// rejected methods and bodyless GETs. net/http clears this deadline
+		// once the body hits EOF, so it never cancels a long handler.
+		ReadTimeout: agentIOTimeout,
+		// Bound responses to a client that stops reading; health and log
+		// follow extend their own deadline per request.
+		WriteTimeout:   agentIOTimeout,
+		MaxHeaderBytes: 8 << 10,
+		IdleTimeout:    60 * time.Second,
+	}
+}
+
+// connCap closes connections past their pool's limit at accept. It does not
+// wrap them, as netutil.LimitListener does, because the peer check needs the
+// raw *net.UnixConn. srv's ConnState returns a slot when a connection ends.
+type connCap struct {
+	net.Listener
+	trusted   func(net.Conn) bool
+	own, rest chan struct{}
+	pools     sync.Map // net.Conn -> its pool
+}
+
+func capConns(srv *http.Server, ln net.Listener, trusted func(net.Conn) bool, own, rest int) net.Listener {
+	c := &connCap{Listener: ln, trusted: trusted, own: make(chan struct{}, own), rest: make(chan struct{}, rest)}
+	srv.ConnState = func(conn net.Conn, state http.ConnState) {
+		if state != http.StateClosed && state != http.StateHijacked {
+			return
+		}
+		if pool, ok := c.pools.LoadAndDelete(conn); ok {
+			<-pool.(chan struct{})
+		}
+	}
+	return c
+}
+
+func (c *connCap) Accept() (net.Conn, error) {
+	for {
+		conn, err := c.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		pool := c.rest
+		if c.trusted(conn) {
+			pool = c.own
+		}
+		select {
+		case pool <- struct{}{}:
+			c.pools.Store(conn, pool)
+			return conn, nil
+		default:
+			_ = conn.Close()
+		}
+	}
 }
 
 // configureAlerts installs the out-of-band alert destination. The alert is the

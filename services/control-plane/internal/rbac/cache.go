@@ -233,8 +233,8 @@ func (c *PermissionCache) scanAndUnlink(ctx context.Context, patterns ...string)
 	var keys []string
 	for _, pattern := range patterns {
 		iter := c.redis.Scan(ctx, 0, pattern, 100).Iterator()
-		for iter.Next(ctx) {
-			keys = append(keys, iter.Val())
+		for key := range iter.Vals(ctx) {
+			keys = append(keys, key)
 		}
 		if err := iter.Err(); err != nil {
 			return err
@@ -275,8 +275,8 @@ func (c *PermissionCache) Invalidate(ctx context.Context, serverID, userID strin
 	pattern := fmt.Sprintf("perm:%s:%s:*", permgen.CanonicalID(serverID), permgen.CanonicalID(userID))
 	keys := []string{serverKey}
 	iter := c.redis.Scan(ctx, 0, pattern, 100).Iterator()
-	for iter.Next(ctx) {
-		keys = append(keys, iter.Val())
+	for key := range iter.Vals(ctx) {
+		keys = append(keys, key)
 	}
 	if err := iter.Err(); err != nil {
 		return err

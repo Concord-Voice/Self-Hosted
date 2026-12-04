@@ -505,7 +505,6 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, action stri
 	if name == "" {
 		s.auditDenial(AuditEvent{Outcome: "denied", Reason: "request_refused"})
 		refuse(w, http.StatusNotFound, "unknown_action")
-		log.Printf("concord-agent: refused unknown action")
 		return
 	}
 	if r.Method != http.MethodPost {

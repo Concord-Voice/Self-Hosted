@@ -68,6 +68,7 @@ import {
   MAX_RECV_TRANSPORTS_PER_PARTICIPANT,
   MAX_CONSUMERS_PER_PRODUCER_PER_PARTICIPANT,
   MAX_DUPLICATE_CONSUMERS_PER_PARTICIPANT,
+  MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT,
   MAX_CONSUMERS_PER_PARTICIPANT,
   KEYFRAME_REQUEST_DELAY_MS,
   MAX_SERVER_VOICE_PARTICIPANTS,
@@ -6051,6 +6052,55 @@ describe('RoomManager', () => {
       }
 
       expect(manager.getParticipant('room-1', 'u-2')!.consumers.size).toBe(8);
+    });
+
+    it('limits screen copies while preserving transient PiP replacement', async () => {
+      const transports = [
+        await addRecvTransport(),
+        await addRecvTransport(),
+        await addRecvTransport(),
+      ];
+      const publisher = manager.getParticipant('room-1', 'u-1')!;
+      const screenProducerIds = Array.from({ length: 8 }, (_, index) => `screen-producer-${index}`);
+
+      for (const id of screenProducerIds) {
+        publisher.producers.set(id, {
+          producer: createMockProducer({ id, kind: 'video' }) as any,
+          source: 'screen',
+          kind: 'video',
+          policed: false,
+          createdAtMs: 0,
+        });
+        await expect(manager.consume('room-1', 'u-2', id, transports[0].id)).resolves.not.toBeNull();
+      }
+
+      // A stale and replacement PiP transport may overlap for one screen.
+      const staleScreenCopy = await manager.consume(
+        'room-1',
+        'u-2',
+        screenProducerIds[0],
+        transports[1].id
+      );
+      await expect(
+        manager.consume('room-1', 'u-2', screenProducerIds[0], transports[2].id)
+      ).resolves.not.toBeNull();
+      // The remaining non-Frames slot still supports another ordinary screen PiP.
+      await expect(
+        manager.consume('room-1', 'u-2', screenProducerIds[1], transports[1].id)
+      ).resolves.not.toBeNull();
+
+      expect(MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT).toBe(3);
+      expect(manager.getParticipant('room-1', 'u-2')!.consumers.size).toBe(11);
+      await expect(
+        manager.consume('room-1', 'u-2', screenProducerIds[2], transports[1].id)
+      ).rejects.toThrow('Non-Frames duplicate consumer limit reached');
+      expect(transports[1].consume).toHaveBeenCalledTimes(2);
+
+      expect(manager.closeConsumer('room-1', 'u-2', staleScreenCopy!.id)).toBe(true);
+      await expect(
+        manager.consume('room-1', 'u-2', screenProducerIds[2], transports[1].id)
+      ).resolves.not.toBeNull();
+      expect(transports[1].consume).toHaveBeenCalledTimes(3);
     });
 
     it('prevents cloning one producer across every receive transport', async () => {
