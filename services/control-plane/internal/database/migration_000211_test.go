@@ -694,8 +694,8 @@ func TestMigration000211_ReupgradeSkipsLegacyAdministratorRows(t *testing.T) {
 	e.down()
 	// No bit-62 row can hold a flag, so the down never saves one. Plant one to
 	// pin the restore-by-row-id's own bit-62 skip.
-	e.exec(`INSERT INTO any_rank_rollback_state (kind, parent_id, row_id, target_type, target_id, merged_any_rank)
-		VALUES ('channel', $1, $2, 'role', $3, $4)`, v2, legacy2, r2, m211AnyMove)
+	e.exec(`INSERT INTO any_rank_rollback_state (kind, parent_id, row_id, merged_any_rank)
+		VALUES ('channel', $1, $2, $3)`, v2, legacy2, m211AnyMove)
 	plainVersion := e.rowVersion("channel_permission_overrides", plain4)
 	roleVersion := e.rowVersion("roles", r2)
 	e.up()
@@ -1039,4 +1039,37 @@ func TestMigration000211_CutoverGateSeesMigration(t *testing.T) {
 	st, err = database.MigrationStatus(ctx, db)
 	require.NoError(t, err)
 	require.True(t, st.Current())
+}
+
+// The down's saved table holds no user id. It restores by row id only, so a copy of a
+// user-target override's target would outlive that user once the live row is gone
+// (migrations.md, the 000210 receipts rule). PR 569 review, Copilot.
+func TestMigration000211_DownSavesNoUserIdentity(t *testing.T) {
+	e := newM211(t)
+	e.up()
+	voice := e.channel("voice", nil, false)
+	cat := e.category()
+	user := uuid.New()
+	chUser, catUser := uuid.New(), uuid.New()
+	e.exec(`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+		VALUES ($1, $2, 'user', $3, $4, 0)`, chUser, voice, user, m211Move|m211AnyMove)
+	e.exec(`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny)
+		VALUES ($1, $2, 'user', $3, $4, 0)`, catUser, cat, user, m211Deafen|m211AnyDeaf)
+
+	e.down()
+
+	var cols string
+	require.NoError(t, e.tx.QueryRow(`SELECT string_agg(column_name::text, ',' ORDER BY column_name)
+		FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'any_rank_rollback_state'`).Scan(&cols))
+	assert.Equal(t, "kind,merged_any_rank,parent_id,row_id", cols, "the saved table has no target columns")
+	assert.Zero(t, e.int64Of(`SELECT COUNT(*) FROM any_rank_rollback_state s
+		WHERE strpos(to_jsonb(s)::text, $1::text) > 0`, user), "no saved row holds the user id")
+	assert.Equal(t, m211AnyMove, e.int64Of(`SELECT merged_any_rank FROM any_rank_rollback_state WHERE row_id = $1`, chUser))
+	assert.Equal(t, m211AnyDeaf, e.int64Of(`SELECT merged_any_rank FROM any_rank_rollback_state WHERE row_id = $1`, catUser))
+
+	e.up()
+	assert.Equal(t, [2]int64{m211Move | m211AnyMove, 0}, e.ovLiveInactive("channel_permission_overrides", chUser))
+	assert.Equal(t, [2]int64{m211Deafen | m211AnyDeaf, 0}, e.ovLiveInactive("category_permission_overrides", catUser))
+	assert.True(t, e.stateTableGone())
 }

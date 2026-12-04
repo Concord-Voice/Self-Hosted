@@ -81,7 +81,7 @@ func TestVoiceAnyRankRollback_RespectsCurrentSchema(t *testing.T) {
 				_, err = tx.Exec(`DROP TABLE ` + pq.QuoteIdentifier(current) + `.any_rank_rollback_state`)
 				require.NoError(t, err)
 				_, err = tx.Exec(`CREATE TABLE public.any_rank_rollback_state (
-					kind TEXT, parent_id UUID, row_id UUID, target_type VARCHAR(10), target_id UUID, merged_any_rank BIGINT)`)
+					kind TEXT, parent_id UUID, row_id UUID, merged_any_rank BIGINT)`)
 				require.NoError(t, err)
 				_, err = tx.Exec(`INSERT INTO public.any_rank_rollback_state (kind, parent_id, merged_any_rank)
 					VALUES ('role', $1, 0)`, role)

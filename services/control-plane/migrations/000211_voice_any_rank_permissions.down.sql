@@ -11,8 +11,9 @@
 -- through current_schema() (the 000170 shape, migrations.md "Down guards", #2624;
 -- never a public. prefix). Columns: kind 'role', 'channel' or 'category'; parent_id
 -- the role, channel or category id; row_id the override row's id (the up matches by
--- it); target_type and target_id the override's target (NULL for 'role');
--- merged_any_rank (live | inactive_any_rank) & S.
+-- it); merged_any_rank (live | inactive_any_rank) & S. It has no target column: the up
+-- matches by row id only, so the table holds no user id that could outlive an erased
+-- account (migrations.md, the 000210 receipts rule).
 --
 -- Same lock order as the up and 000144. `channels` is never locked.
 
@@ -33,18 +34,16 @@ BEGIN
         kind            TEXT NOT NULL,
         parent_id       UUID NOT NULL,
         row_id          UUID,
-        target_type     VARCHAR(10),
-        target_id       UUID,
         merged_any_rank BIGINT NOT NULL)$q$, migration_schema);
     EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, merged_any_rank)
         SELECT 'role', id, (permissions | inactive_any_rank) & 60129542144::bigint
           FROM roles$q$, migration_schema);
-    EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, row_id, target_type, target_id, merged_any_rank)
-        SELECT 'channel', channel_id, id, target_type, target_id, (allow | inactive_any_rank) & 60129542144::bigint
+    EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, row_id, merged_any_rank)
+        SELECT 'channel', channel_id, id, (allow | inactive_any_rank) & 60129542144::bigint
           FROM channel_permission_overrides
          WHERE (allow | inactive_any_rank) & 60129542144::bigint <> 0$q$, migration_schema);
-    EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, row_id, target_type, target_id, merged_any_rank)
-        SELECT 'category', category_id, id, target_type, target_id, (allow | inactive_any_rank) & 60129542144::bigint
+    EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, row_id, merged_any_rank)
+        SELECT 'category', category_id, id, (allow | inactive_any_rank) & 60129542144::bigint
           FROM category_permission_overrides
          WHERE (allow | inactive_any_rank) & 60129542144::bigint <> 0$q$, migration_schema);
 END $$;

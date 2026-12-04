@@ -369,22 +369,22 @@ LOCK TABLE roles, channel_permission_overrides, category_permission_overrides IN
 --    with that row's id (the up matches override rows by it). The table is created in current_schema(), where the
 --    up looks for it, and named as in the up's step 2 (the 000170 shape; never public., #2624).
 --    Columns: kind 'role', 'channel' or 'category'; parent_id roles.id, channel_id or category_id; row_id the
---    override row's id; target_type and target_id the override's target; the last three NULL for 'role';
---    merged_any_rank (live | inactive_any_rank) & S.
+--    override row's id (NULL for 'role'); merged_any_rank (live | inactive_any_rank) & S. No target column:
+--    the up matches by row id only, so the table holds no user id (PR 569 review, the 000210 receipts rule).
 DO $$
 DECLARE
   migration_schema TEXT := current_schema();
 BEGIN
   EXECUTE format($q$CREATE TABLE %1$I.any_rank_rollback_state (
-    kind TEXT NOT NULL, parent_id UUID NOT NULL, row_id UUID, target_type VARCHAR(10), target_id UUID,
+    kind TEXT NOT NULL, parent_id UUID NOT NULL, row_id UUID,
     merged_any_rank BIGINT NOT NULL)$q$, migration_schema);
   EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, merged_any_rank)
     SELECT 'role', id, (permissions | inactive_any_rank) & 60129542144::bigint FROM roles$q$, migration_schema);
-  EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, row_id, target_type, target_id, merged_any_rank)
-    SELECT 'channel', channel_id, id, target_type, target_id, (allow | inactive_any_rank) & 60129542144::bigint
+  EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, row_id, merged_any_rank)
+    SELECT 'channel', channel_id, id, (allow | inactive_any_rank) & 60129542144::bigint
       FROM channel_permission_overrides WHERE (allow | inactive_any_rank) & 60129542144::bigint <> 0$q$, migration_schema);
-  EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, row_id, target_type, target_id, merged_any_rank)
-    SELECT 'category', category_id, id, target_type, target_id, (allow | inactive_any_rank) & 60129542144::bigint
+  EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, row_id, merged_any_rank)
+    SELECT 'category', category_id, id, (allow | inactive_any_rank) & 60129542144::bigint
       FROM category_permission_overrides WHERE (allow | inactive_any_rank) & 60129542144::bigint <> 0$q$, migration_schema);
 END $$;
 -- 2. Drop the six inactive CHECKs and the inactive_any_rank column on the three tables.
