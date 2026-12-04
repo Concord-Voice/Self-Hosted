@@ -2033,7 +2033,9 @@ func (h *Handler) preflightRevokeChannelScope(c *gin.Context, serverID, actorID,
 // server-scope Move step, it keeps an actor who cannot move anyone into the
 // destination out of the visibility lock and every voice-state read. It reads
 // the actor's cached permissions on the destination and requires VIEW and
-// JOIN, plus Move Members unless this is a self-move. A destination that is
+// JOIN, plus Move Members unless this is a self-move. Only a moderated move
+// drops a legacy channel-override bit 62 (poolHasVoiceModPerms); a self-move
+// keeps it, as its transaction does. A destination that is
 // not a voice channel of this server (a text channel, a missing channel or a
 // channel of another server) gets the same 403 the transaction gives. A
 // failed type read moves on to the permission read, and a failed permission
@@ -2054,7 +2056,15 @@ func (h *Handler) preflightMoveDestination(c *gin.Context, mod *voiceModContext,
 		}
 		return true
 	}
-	if !h.poolHasVoiceModPerms(reqCtx, perms, mod.serverID, actorID, destID, moveDestinationRequired(mod.self)) {
+	required := moveDestinationRequired(mod.self)
+	// A self-move is decided by resolveActorVoiceChannelTx, which keeps the
+	// resolver's bit-62 meaning (#452 I8), so only a moderated move drops a
+	// legacy channel-override bit 62 here (resolveActorVoiceModChannelTx).
+	admit := hasAllPerms(perms, required)
+	if admit && !mod.self {
+		admit = h.poolHasVoiceModPerms(reqCtx, perms, mod.serverID, actorID, destID, required)
+	}
+	if !admit {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return false
 	}
