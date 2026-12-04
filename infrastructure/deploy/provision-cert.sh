@@ -166,11 +166,12 @@ acquire_renewal_hook_lock() {
       err 'tls-provision: renewal hook transaction lock unavailable (not a root-owned 0600 regular file); delivery not started'
       return 1
     fi
-    if ! { exec {renewal_lock_fd}>>"$renewal_lock"; } 2>/dev/null ||
-        ! flock -xn "$renewal_lock_fd" 2>/dev/null; then
+    # Semgrep 1.121.0 cannot parse "! { exec {fd}>>...; }", so negate after.
+    { exec {renewal_lock_fd}>>"$renewal_lock"; } 2>/dev/null &&
+      flock -xn "$renewal_lock_fd" 2>/dev/null || {
       err 'tls-provision: renewal hook transaction lock unavailable (held by another writer); delivery not started'
       return 1
-    fi
+    }
     if [[ -f "$renewal_lock" && ! -L "$renewal_lock" &&
           "$(stat -Lc '%u:%g:%a' "$renewal_lock" 2>/dev/null)" == '0:0:600' ]] &&
         [[ "$renewal_lock" -ef "/proc/self/fd/$renewal_lock_fd" ]]; then
@@ -680,7 +681,7 @@ mode_letsencrypt() (
   trap 'exit 143' TERM
   install_required_renewal_hook "$domain" || return 1
 
-  if (close_renewal_lock_for_child; exec certbot certonly \
+  if (close_renewal_lock_for_child; certbot certonly \
       --no-directory-hooks \
       --webroot -w /var/www/html \
       -d "$domain" -d "api.${domain}" -d "media.${domain}" -d "turn.${domain}" \
@@ -704,7 +705,7 @@ mode_letsencrypt() (
     # Explicitly managed CF upload (SaaS SPKI-pin, #658). Preserve the managed
     # flow's non-fatal upload observability without granting public authority.
     if [[ "$managed_upload" == true && -f "${HOOK_DIR}/upload-cert-to-cloudflare.sh" ]]; then
-      if (close_renewal_lock_for_child; RENEWED_LINEAGE="$dir" exec bash "${HOOK_DIR}/upload-cert-to-cloudflare.sh"); then
+      if (close_renewal_lock_for_child; RENEWED_LINEAGE="$dir" bash "${HOOK_DIR}/upload-cert-to-cloudflare.sh"); then
         log "✓ CloudFlare custom cert uploaded (or managed upload skipped)"
       else
         warn "CloudFlare upload failed. After creating /etc/concord/cloudflare.env run:"
