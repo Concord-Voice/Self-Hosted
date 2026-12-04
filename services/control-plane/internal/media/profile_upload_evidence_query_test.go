@@ -34,9 +34,10 @@ func TestUnresolvedProfileUploadEvidenceQuery_UsesCollateCIndex(t *testing.T) {
 	}
 	id := uuid.NewString()
 	// EXPLAIN EXECUTE takes no bind parameters, so the arguments are literals.
-	args := []string{pq.QuoteLiteral(id), "20"}
-	for _, key := range []string{"avatars/" + id + "/", "avatars/" + id + "0", "banners/" + id + "/", "banners/" + id + "0"} {
-		args = append(args, pq.QuoteLiteral(key))
+	args := []string{
+		pq.QuoteLiteral(id), "20",
+		pq.QuoteLiteral("avatars/" + id + "/"), pq.QuoteLiteral("avatars/" + id + "0"),
+		pq.QuoteLiteral("banners/" + id + "/"), pq.QuoteLiteral("banners/" + id + "0"),
 	}
 	rows, err := tx.Query(`EXPLAIN EXECUTE evidence_plan(` + strings.Join(args, ", ") + `)`)
 	require.NoError(t, err)

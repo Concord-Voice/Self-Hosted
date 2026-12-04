@@ -1903,14 +1903,16 @@ func (h *Handler) createProfileTier1UploadIntent(c *gin.Context, userID, profile
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStoreImage})
 		return false
 	}
+	avatarKey := tier1StorageKey(purposeAvatar, lockedUserID, "", "")
+	bannerKey := tier1StorageKey(purposeBanner, lockedUserID, "", "")
 	var unresolvedEvidence int
 	if err := tx.QueryRowContext(ctx, unresolvedProfileUploadEvidenceQuery,
 		lockedUserID,
 		maxUnresolvedProfileUploadEvidence,
-		"avatars/"+lockedUserID+"/",
-		"avatars/"+lockedUserID+"0",
-		"banners/"+lockedUserID+"/",
-		"banners/"+lockedUserID+"0",
+		avatarKey+"/",
+		avatarKey+"0",
+		bannerKey+"/",
+		bannerKey+"0",
 	).Scan(&unresolvedEvidence); err != nil {
 		h.log.Error("Failed to count unresolved profile upload evidence", "error", err, "profile_slot", profileSlot)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStoreImage})
