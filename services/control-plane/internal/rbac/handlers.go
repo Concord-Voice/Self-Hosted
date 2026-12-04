@@ -2556,7 +2556,7 @@ type UpsertOverrideRequest struct {
 
 // authorizeChannelOverrideRead is the authority to read a channel's overrides,
 // shared by ListChannelOverrides and GetChannelOverrideEffective so the two
-// cannot drift (Security#71 §7.3). On refusal it writes the 403 or 500 and
+// cannot drift. On refusal it writes the 403 or 500 and
 // returns false.
 func (h *Handler) authorizeChannelOverrideRead(c *gin.Context, serverID, channelID, userID string) bool {
 	// Require PermManageChannels to view overrides (prevents leaking access control info)
@@ -3679,9 +3679,9 @@ func (h *Handler) revalidateServerSubscribers(serverID string) {
 }
 
 // authorizeCategoryOverrideRead is the authority to read a category's
-// overrides, shared by ListCategoryOverrides and GetCategoryOverrideEffective
-// (Security#71 §7.3): server-scope Manage Channels only. On refusal it writes
-// the 403 or 500 and returns false.
+// overrides, shared by ListCategoryOverrides and GetCategoryOverrideEffective:
+// server-scope Manage Channels only. On refusal it writes the 403 or 500 and
+// returns false.
 func (h *Handler) authorizeCategoryOverrideRead(c *gin.Context, serverID, userID string) bool {
 	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
 	if permErr != nil {

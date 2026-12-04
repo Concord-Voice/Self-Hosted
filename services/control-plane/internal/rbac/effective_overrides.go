@@ -11,7 +11,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Effective-permissions values for the override editor (Security#71 §7.3).
+// Effective-permissions values for the override editor.
 //
 // For one target on one channel or category the editor needs two values: what
 // the target holds there without its own override row, and what it holds with
@@ -228,7 +228,7 @@ func (h *Handler) respondEffectiveValues(c *gin.Context, serverID string, t effe
 }
 
 // GetChannelOverrideEffective returns a target's values on a channel without
-// and with its own override row (Security#71 §7.3). Order: path id, query
+// and with its own override row. Order: path id, query
 // (both 400 before any read), channel (404), the list GET's authorization,
 // and only then the target (404).
 func (h *Handler) GetChannelOverrideEffective(c *gin.Context) {

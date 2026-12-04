@@ -69,7 +69,7 @@ func channelScopedManagementCapability() map[string]bool {
 // list GETs only (D-P20): channel_scoped_management plus the flags for
 // features those GETs lead to. effective_permissions says this binary serves
 // GET /channels/{id}/overrides/effective and GET
-// /categories/{id}/overrides/effective (Security#71). GET
+// /categories/{id}/overrides/effective. GET
 // /channels/{id}/permissions keeps channelScopedManagementCapability, so it
 // never advertises a feature it does not have.
 func overrideListCapabilities() map[string]bool {

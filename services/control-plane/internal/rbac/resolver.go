@@ -703,7 +703,7 @@ func readChannelOverrides(ctx context.Context, q rowQuerier, serverID, userID, c
 }
 
 // readCategoryOverrides reads one category's overrides for userID on q, the
-// category counterpart of readChannelOverrides (Security#71 §7.3). The query
+// category counterpart of readChannelOverrides. The query
 // has no GROUP BY, so it always returns exactly one row, all zero when no
 // override matches.
 func readCategoryOverrides(ctx context.Context, q rowQuerier, serverID, userID, categoryID string) (channelOverrides, error) {
@@ -1197,8 +1197,8 @@ const batchChannelOverrideQuery = `
 // category_permission_overrides for one category ($1), server ($2) and member
 // ($3): the same server-qualified user_roles CTE (#2869), which covers @all
 // because @all is an ordinary member_roles row, and the same target
-// predicate. It is what a synced child resolves to before its type mask
-// (Security#71 §7.3). With no GROUP BY it always returns one row.
+// predicate. It is what a synced child resolves to before its type mask.
+// With no GROUP BY it always returns one row.
 const categoryOverrideAggregateQuery = `
 	WITH user_roles AS (
 		SELECT mr.role_id

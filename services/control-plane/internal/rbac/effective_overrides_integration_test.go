@@ -24,7 +24,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 )
 
-// anyRankSeedMask is bits 33-35 (Security#71 SH PR 1's any-rank bits). Seeded
+// anyRankSeedMask is bits 33-35 (the voice any-rank bits). Seeded
 // override rows clear it, so they meet SH PR 1's CHECKs on either side of it;
 // before SH PR 1 widens the voice set the clear is a no-op. Once SH PR 1 is in
 // the stack it may be replaced by rbac.AnyRankPermissions.
