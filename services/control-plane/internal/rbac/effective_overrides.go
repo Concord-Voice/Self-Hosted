@@ -23,8 +23,9 @@ import (
 //     layers alone and "with" is all four. A role's value is its own
 //     baseline, and its row is the only layer on top of it.
 //   - The owner and a member whose raw role bits carry Administrator (bit 62)
-//     skip overrides entirely, exactly as the resolver's bypasses do, so for
-//     them both values are equal and overrides_ignored is true.
+//     skip overrides entirely, exactly as the resolver's bypasses do, and so
+//     does a role whose own permissions carry it. For them both values are
+//     equal and overrides_ignored is true.
 //   - Every value is ANDed with the set an override there may hold, so it
 //     never carries a bit the editor cannot show.
 //   - Values are raw: no MFA mask applies (D-P13), so an unenrolled target on
