@@ -36,6 +36,8 @@ type fakeStripe struct {
 	// Runtime resources (PR-2): what the webhook, Reconcile, the outbox and
 	// the Portal endpoint read and write.
 	subscriptions []*fakeSubscription
+	invoices      []*fakeInvoice // seeded invoices (fakestripe_invoices_test.go)
+	now           int64          // fake clock for canceled_at; see setNow
 	schedules     map[string]*fakeSchedule
 	customers     map[string]bool // customer ids that exist
 	// deletedCustomers are ids this account once held and deleted: Stripe
@@ -148,12 +150,19 @@ type fakeSubscription struct {
 	AutomaticTax              *stripe.SubscriptionAutomaticTax `json:"automatic_tax,omitempty"`
 	LatestInvoice             any                              `json:"latest_invoice,omitempty"`
 	PendingUpdate             map[string]any                   `json:"pending_update,omitempty"`
+	CanceledAt                int64                            `json:"canceled_at,omitempty"`
+	EndedAt                   int64                            `json:"ended_at,omitempty"`
+	CancellationDetails       *fakeCancellationDetails         `json:"cancellation_details,omitempty"`
 	couponIDs                 []string                         // test-side source of Discounts
 	pendingPaymentStatus      string                           // test-side failed payment status
 	pendingPriorPaymentStatus string                           // earlier invoice attempt
 	pendingInvoiceURL         string                           // optional test-side hosted invoice override
 	pendingPriceID            string                           // test-side pending update target
 	pendingMetadata           map[string]string                // test-side metadata awaiting payment
+}
+
+type fakeCancellationDetails struct {
+	Reason string `json:"reason"`
 }
 
 type fakeSubItems struct {
@@ -292,6 +301,9 @@ func (f *fakeStripe) handler() http.Handler {
 	mux.HandleFunc("POST /v1/subscriptions/{id}", f.updateSubscription)
 	mux.HandleFunc("POST /v1/invoices/create_preview", f.createInvoicePreview)
 	mux.HandleFunc("GET /v1/invoices/{id}", f.retrieveInvoice)
+	mux.HandleFunc("GET /v1/invoices", f.listInvoices)
+	mux.HandleFunc("POST /v1/invoices/{id}/void", f.voidInvoice)
+	mux.HandleFunc("DELETE /v1/subscriptions/{id}", f.cancelSubscription)
 	mux.HandleFunc("POST /v1/subscription_schedules", f.createSchedule)
 	mux.HandleFunc("GET /v1/subscription_schedules/{id}", f.retrieveSchedule)
 	mux.HandleFunc("POST /v1/subscription_schedules/{id}", f.updateSchedule)
@@ -655,6 +667,8 @@ func (f *fakeStripe) updateSubscription(w http.ResponseWriter, r *http.Request) 
 		}
 		if r.Form.Get("cancel_at_period_end") == "true" {
 			sub.CancelAtPeriodEnd = true
+			sub.CanceledAt = f.now
+			sub.CancellationDetails = &fakeCancellationDetails{Reason: "cancellation_requested"}
 			f.writeJSON(w, f.renderSubscription(sub, requestsExpand(r.Form, "discounts")))
 			return
 		}
@@ -714,6 +728,12 @@ func (f *fakeStripe) createInvoicePreview(w http.ResponseWriter, r *http.Request
 }
 
 func (f *fakeStripe) retrieveInvoice(w http.ResponseWriter, r *http.Request) {
+	for _, inv := range f.invoices {
+		if inv.ID == r.PathValue("id") {
+			f.writeJSON(w, inv.render())
+			return
+		}
+	}
 	for _, sub := range f.subscriptions {
 		if "in_"+sub.ID != r.PathValue("id") || sub.PendingUpdate == nil {
 			continue
