@@ -182,6 +182,35 @@ const (
 	maxUnresolvedProfileUploadEvidence = 20
 )
 
+// unresolvedProfileUploadEvidenceQuery counts a user's open upload intents and
+// erasure obligations, each up to $2. $3–$6 are the avatar and banner key ranges
+// [prefix, prefix with its trailing '/' bumped to '0'). The ranges compare under
+// COLLATE "C": a linguistic collation such as en_US ignores punctuation on the
+// first pass, so the range would miss keys there and the cap would never fire.
+// The obligation table keeps permanent key-reuse tombstones (000118) for every
+// user, so the ranges must be served by migration 000211's COLLATE "C" index;
+// PostgreSQL uses that index only when the predicate names the same collation.
+const unresolvedProfileUploadEvidenceQuery = `
+	WITH bounded_evidence AS (
+		SELECT 1
+		FROM (
+			SELECT 1
+			FROM tier1_profile_upload_intents
+			WHERE user_id = $1
+			LIMIT $2
+		) AS active_intents
+		UNION ALL
+		SELECT 1
+		FROM (
+			SELECT 1
+			FROM tier1_erasure_delete_obligations AS obligation
+			WHERE (obligation.storage_key COLLATE "C" >= $3 AND obligation.storage_key COLLATE "C" < $4)
+				OR (obligation.storage_key COLLATE "C" >= $5 AND obligation.storage_key COLLATE "C" < $6)
+			LIMIT $2
+		) AS unresolved_obligations
+	)
+	SELECT COUNT(*) FROM bounded_evidence`
+
 // Allowed MIME types for Tier 1 image uploads
 var allowedImageTypes = map[string]bool{
 	mimeJPEG: true,
@@ -1874,39 +1903,14 @@ func (h *Handler) createProfileTier1UploadIntent(c *gin.Context, userID, profile
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStoreImage})
 		return false
 	}
-	avatarPrefix := fmt.Sprintf("avatars/%s/", lockedUserID)
-	bannerPrefix := fmt.Sprintf("banners/%s/", lockedUserID)
-	// starts_with compares bytes, so the match holds under any database
-	// collation. A key range (prefix <= key < prefix with '/' bumped to '0')
-	// misses keys under a linguistic collation such as en_US, which ignores
-	// punctuation on the first pass, and the cap then never fires.
-	// ponytail: no index serves the prefix match; the table holds only pending
-	// deletes and LIMIT bounds the count. Add a COLLATE "C" index if it grows.
 	var unresolvedEvidence int
-	if err := tx.QueryRowContext(ctx, `
-		WITH bounded_evidence AS (
-			SELECT 1
-			FROM (
-				SELECT 1
-				FROM tier1_profile_upload_intents
-				WHERE user_id = $1
-				LIMIT $2
-			) AS active_intents
-			UNION ALL
-			SELECT 1
-			FROM (
-				SELECT 1
-				FROM tier1_erasure_delete_obligations AS obligation
-				WHERE starts_with(obligation.storage_key, $3)
-					OR starts_with(obligation.storage_key, $4)
-				LIMIT $2
-			) AS unresolved_obligations
-		)
-		SELECT COUNT(*) FROM bounded_evidence`,
+	if err := tx.QueryRowContext(ctx, unresolvedProfileUploadEvidenceQuery,
 		lockedUserID,
 		maxUnresolvedProfileUploadEvidence,
-		avatarPrefix,
-		bannerPrefix,
+		"avatars/"+lockedUserID+"/",
+		"avatars/"+lockedUserID+"0",
+		"banners/"+lockedUserID+"/",
+		"banners/"+lockedUserID+"0",
 	).Scan(&unresolvedEvidence); err != nil {
 		h.log.Error("Failed to count unresolved profile upload evidence", "error", err, "profile_slot", profileSlot)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStoreImage})
