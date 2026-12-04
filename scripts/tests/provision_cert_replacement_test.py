@@ -690,14 +690,31 @@ class CertificateReplacement(unittest.TestCase):
         self.assertNotIn("coturn-restart", (self.root/"effects").read_text())
         self.assertEqual(predecessor, self.hook_contract_snapshot(hook))
 
-    def test_held_hook_directory_refuses_both_writers_before_effects(self):
+    def test_unprivileged_hook_directory_lock_does_not_block_writers(self):
+        hook = self.provision_installed_renewal_hook()
+        self.next_renewal_helper()
+        lock = os.open(hook.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for mode in ("letsencrypt", "renewal-hook"):
+                with self.subTest(mode=mode):
+                    rc, output = self.invoke(mode)
+                    self.assertEqual(0, rc, output)
+                    self.assertIn("Certificate source and coturn delivery complete.", output)
+        finally:
+            os.close(lock)
+
+    def test_protected_hook_lock_refuses_both_writers_before_effects(self):
         hook = self.provision_installed_renewal_hook()
         self.next_renewal_helper()
         predecessor = self.hook_contract_snapshot(hook)
         (self.root/"effects").write_text("")
-        lock = os.open(hook.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock = self.root/".concord-renewal-hook.lock"
+        self.assertTrue(lock.is_file() and not lock.is_symlink())
+        self.assertEqual(0o600, stat.S_IMODE(lock.stat().st_mode))
+        self.assertNotEqual(hook.parent, lock.parent)
+        with lock.open("a+b") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             for mode in ("letsencrypt", "renewal-hook"):
                 with self.subTest(mode=mode):
                     rc, output = self.invoke(mode)
@@ -706,12 +723,59 @@ class CertificateReplacement(unittest.TestCase):
                     self.assertEqual(predecessor, self.hook_contract_snapshot(hook))
                     self.assertEqual([], list(hook.parent.glob(".copy-certs.*")))
                     self.assertEqual("", (self.root/"effects").read_text())
-        finally:
-            os.close(lock)
 
         rc, output = self.invoke("renewal-hook")
         self.assertEqual(0, rc, output)
         self.assertNotEqual(predecessor, self.hook_contract_snapshot(hook))
+
+    def test_untrusted_renewal_hook_lock_refuses_both_writers_before_effects(self):
+        hook = self.provision_installed_renewal_hook()
+        self.next_renewal_helper()
+        predecessor = self.hook_contract_snapshot(hook)
+        lock = self.root/".concord-renewal-hook.lock"
+        sentinel = self.root/"renewal-lock-sentinel"
+        sentinel.write_text("owned-neighbor-canary\n")
+        sentinel.chmod(0o600)
+        for fault in ("symlink", "directory", "mode", "owner", "group"):
+            if lock.is_symlink() or lock.is_file(): lock.unlink()
+            elif lock.is_dir(): lock.rmdir()
+            meta = json.loads((self.root/"metadata.json").read_text())
+            meta.pop(str(lock), None)
+            if fault == "symlink": lock.symlink_to(sentinel)
+            elif fault == "directory": lock.mkdir(mode=0o700)
+            else:
+                lock.write_text("")
+                lock.chmod(0o644 if fault == "mode" else 0o600)
+                if fault == "owner": meta[str(lock)] = [1000, 0, 0o600]
+                if fault == "group": meta[str(lock)] = [0, 1000, 0o600]
+            (self.root/"metadata.json").write_text(json.dumps(meta))
+            for mode in ("letsencrypt", "renewal-hook"):
+                with self.subTest(fault=fault, mode=mode):
+                    (self.root/"effects").write_text("")
+                    rc, output = self.invoke(mode)
+                    self.assertEqual(1, rc, output)
+                    self.assertIn("renewal hook transaction lock unavailable"
+                                  " (not a root-owned 0600 regular file)", output)
+                    self.assertEqual(predecessor, self.hook_contract_snapshot(hook))
+                    self.assertEqual([], list(hook.parent.glob(".copy-certs.*")))
+                    self.assertEqual("", (self.root/"effects").read_text())
+                    self.assertEqual("owned-neighbor-canary\n", sentinel.read_text())
+
+    def test_renewal_hook_creates_root_owned_lock_after_older_release(self):
+        self.provision_installed_renewal_hook()
+        self.next_renewal_helper()
+        lock = self.root/".concord-renewal-hook.lock"
+        meta = json.loads((self.root/"metadata.json").read_text())
+        self.assertEqual([0, 0, 0o600], meta[str(lock)], "creation must pin root ownership")
+        # A host provisioned by an older release has no lock file yet.
+        lock.unlink()
+        meta.pop(str(lock))
+        (self.root/"metadata.json").write_text(json.dumps(meta))
+        rc, output = self.invoke("renewal-hook")
+        self.assertEqual(0, rc, output)
+        self.assertTrue(lock.is_file() and not lock.is_symlink())
+        self.assertEqual(0o600, stat.S_IMODE(lock.stat().st_mode))
+        self.assertEqual([0, 0, 0o600], json.loads((self.root/"metadata.json").read_text())[str(lock)])
 
     def next_renewal_helper(self):
         # Owned candidate differs from the working installed generation, but
