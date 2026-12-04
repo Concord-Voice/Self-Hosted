@@ -97,12 +97,7 @@ func countPendingRows(ctx context.Context, db *sql.DB, active int) (int, error) 
 	return pending, nil
 }
 
-const (
-	countPendingSQL = `SELECT COUNT(*) FROM user_mfa_totp WHERE key_version <> $1`
-	// convergenceLockTimeout bounds the wait for in-flight writes, so a stuck
-	// writer fails the check instead of hanging the run.
-	convergenceLockTimeout = "15s"
-)
+const countPendingSQL = `SELECT COUNT(*) FROM user_mfa_totp WHERE key_version <> $1`
 
 // countPendingRowsLocked is the live run's final count. The SHARE lock waits for
 // every in-flight write to user_mfa_totp to commit, so a write that read the old
@@ -118,7 +113,9 @@ func countPendingRowsLocked(ctx context.Context, db *sql.DB, active int) (_ int,
 			err = errors.Join(err, fmt.Errorf("rollback convergence check: %w", rbErr))
 		}
 	}()
-	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '`+convergenceLockTimeout+`'`); err != nil {
+	// The timeout bounds the wait for in-flight writes, so a stuck writer
+	// fails the check instead of hanging the run.
+	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '15s'`); err != nil {
 		return 0, fmt.Errorf("set convergence lock timeout: %w", err)
 	}
 	if _, err = tx.ExecContext(ctx, `LOCK TABLE user_mfa_totp IN SHARE MODE`); err != nil {
@@ -277,20 +274,21 @@ type pendingRow struct {
 // could not process. A failure to close the result set is returned like any
 // other read error, with no batch.
 func fetchPendingBatch(ctx context.Context, db *sql.DB, active int, cursor string, batchSize int) (batch []pendingRow, err error) {
-	const (
-		pendingBatchSelect = `
-		SELECT user_id, totp_secret_enc, totp_secret_nonce, key_version, material_version
-		  FROM user_mfa_totp
-		 WHERE key_version <> $1`
-		pendingBatchOrder = `
-		 ORDER BY user_id
-		 LIMIT $2`
-	)
 	var rows *sql.Rows
 	if cursor == "" { // first page: no cursor predicate
-		rows, err = db.QueryContext(ctx, pendingBatchSelect+pendingBatchOrder, active, batchSize)
+		rows, err = db.QueryContext(ctx, `
+		SELECT user_id, totp_secret_enc, totp_secret_nonce, key_version, material_version
+		  FROM user_mfa_totp
+		 WHERE key_version <> $1
+		 ORDER BY user_id
+		 LIMIT $2`, active, batchSize)
 	} else {
-		rows, err = db.QueryContext(ctx, pendingBatchSelect+` AND user_id > $3::uuid`+pendingBatchOrder, active, batchSize, cursor)
+		rows, err = db.QueryContext(ctx, `
+		SELECT user_id, totp_secret_enc, totp_secret_nonce, key_version, material_version
+		  FROM user_mfa_totp
+		 WHERE key_version <> $1 AND user_id > $3::uuid
+		 ORDER BY user_id
+		 LIMIT $2`, active, batchSize, cursor)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("select pending rows: %w", err)
