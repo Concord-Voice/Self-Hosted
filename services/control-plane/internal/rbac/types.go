@@ -143,12 +143,12 @@ const TextChannelOverridablePermissions = PermManageChannels | PermViewTextChann
 
 // VoiceChannelOverridablePermissions (C_voice) is the set a permission override
 // on a voice channel may carry (#452, D-M11, D-M12): C_text minus bit 10, plus
-// the voice-only bits 9, 16-21 and 28, and the any-rank sub-permissions 33-35
-// (Security#71). A voice channel accepts the other text
-// bits because it carries an embedded text chat. Bit 10 (View Text Channels) is
-// excluded because a voice channel's visibility is bit 9, so bit 10 is inert
-// there. C_voice does not contain C_text: bit 10 is text-only. The voice-only
-// set is C_voice &^ C_text and is never kept as its own literal.
+// the voice-only bits 9, 16-21, 28 and 33-35 (the any-rank sub-permissions,
+// Security#71). A voice channel accepts the other text bits because it carries
+// an embedded text chat. Bit 10 (View Text Channels) is excluded because a
+// voice channel's visibility is bit 9, so bit 10 is inert there. C_voice does
+// not contain C_text: bit 10 is text-only. The voice-only set is
+// C_voice &^ C_text and is never kept as its own literal.
 const VoiceChannelOverridablePermissions = (TextChannelOverridablePermissions &^ PermViewTextChannels) |
 	PermViewVoiceChannels | PermJoinVoice | PermSpeak | PermMuteMembers | PermDeafenMembers |
 	PermMoveMembers | PermScreenShare | PermVideo | AnyRankPermissions
@@ -160,9 +160,10 @@ const ChannelOverridablePermissions = TextChannelOverridablePermissions |
 	VoiceChannelOverridablePermissions
 
 // VoiceOnlyChannelPermissions are the voice bits with no meaning in a text
-// channel (bits 9, 16-21 and 28, 0x103F0200). A voice channel's linked chat
-// never carries them (#467). It is derived from the two catalogs, so a voice
-// bit added to C_voice later is dropped from the chat without another edit.
+// channel: bits 9, 16-21, 28 and the any-rank sub-permissions 33-35,
+// 0xE103F0200. A voice channel's linked chat never carries them (#467). It is
+// derived from the two catalogs, so a voice bit added to C_voice later is
+// dropped from the chat without another edit.
 const VoiceOnlyChannelPermissions = VoiceChannelOverridablePermissions &^ TextChannelOverridablePermissions
 
 // ServerOnlyPermissions is every concrete permission that only means something

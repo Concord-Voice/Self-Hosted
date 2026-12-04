@@ -184,6 +184,8 @@ Every Proposed row is kept. Three of them combine into consequences the lead sho
 | `dangerousGrantPermissions` after D-P2 | 4, 25, 33-35, 62 | `0x4000000E02000010` | `4611686078590484496` |
 | `tempGrantAllow`, **unchanged** | 9, 16, 17 | `0x30200` | `197120` |
 
+Because `V` includes 33-35, #467's mapping T drops them from a voice channel's linked chat, so a chat never carries an any-rank flag. T drops their bases 18-20 too.
+
 Pin rules (extend #452's pin test; rename `TestMaskLiterals_Concrete7FFFFFFF_Dangerous4200419B` to match the new literal):
 - `S ⊆ C_voice`, `S & C_text == 0`, `S & DangerousPermissions == 0`, `S ⊆ ConcretePermissions`, `S ⊆ OwnerPermissions`.
 - `ModeratorPermissions & S == 0`, `AdminPermissions & S == 0`, `OwnerPermissions & S == S`.

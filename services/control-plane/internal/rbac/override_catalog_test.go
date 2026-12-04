@@ -7,11 +7,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// voiceOnlyBits are bits 9, 16-21 and 28: in C_voice, not in C_text.
-var voiceOnlyBits = []int{9, 16, 17, 18, 19, 20, 21, 28}
+// voiceOnlyBits are bits 9, 16-21, 28 and 33-35: in C_voice, not in C_text.
+var voiceOnlyBits = []int{9, 16, 17, 18, 19, 20, 21, 28, 33, 34, 35}
 
 // The expected sets below derive from ChannelOverridablePermissions; that value
-// is fixed to the literal 0x5D7FFE08 by TestChannelTypeCatalogs_PinLiterals.
+// is fixed to the literal 0xE5D7FFE08 by TestChannelTypeCatalogs_PinLiterals.
 func TestValidateOverrideBits_Matrix(t *testing.T) {
 	// Every bit 0-63 against the union Stage A accepts.
 	for i := 0; i < 64; i++ {
@@ -74,6 +74,7 @@ func TestValidateOverrideBits_VoiceChannelAcceptsVoiceCatalogRefusesViewText(t *
 	assert.Equal(t, viewText, invalidOverrideBits(viewText|int64(PermSpeak), viewText|int64(PermSpeak), accepted), "only bit 10 is reported when mixed with accepted bits")
 	assert.Zero(t, invalidOverrideBits(viewText, viewText, OverridablePermissionsForChannelType("text")), "CONTROL: bit 10 stays accepted on a text channel")
 	assert.Zero(t, invalidOverrideBits(1<<30, 1<<30, accepted), "bit 30 is accepted on a voice channel")
+	assert.Zero(t, invalidOverrideBits(int64(AnyRankPermissions), 0, accepted), "the any-rank bits 33-35 are accepted in a voice allow")
 }
 
 // Bit 30 is in the text, voice and category sets; a bit outside the type's set

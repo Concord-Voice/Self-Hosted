@@ -99,7 +99,7 @@ func lcSetup(t *testing.T) *lcFixture {
 	}
 	// Literal expectations from mapping T (bit numbers in the comments).
 	f.members["owner"] = &lcMember{name: "owner", user: f.owner,
-		want: rbac.OwnerPermissions &^ rbac.VoiceOnlyChannelPermissions, visible: true}
+		want: rbac.Permission(0x6FC0FDFF), visible: true} // {0-8,10-15,22-27,29,30}: 9, 16-21, 28 and 33-35 dropped
 	f.order = append(f.order, "owner")
 	add("admin", adminRole, rbac.PermAdministrator|lcBitInvite|lcBitViewText, true) // {62,6,10}
 	add("voicedenied", viewer, lcBitInvite, false)                                  // {6}: bit 9 denied below
