@@ -336,7 +336,9 @@ func (h *Handler) preCheckRoleMutation(
 	}
 	actorPerms := mask.Apply(Permission(res.ActorBasePermissions))
 
-	conferred, err := roleConferredBits(ctx, h.db, serverID, roleID, mode, requested, res, actorPerms)
+	conferred, err := roleConferredBits(ctx, h.db, roleGuardRequest{
+		ServerID: serverID, RoleID: roleID, Mode: mode, Requested: requested,
+	}, res, actorPerms)
 	if err != nil {
 		//nolint:nilerr // deliberate: the override read follows the same
 		// fail-open rule as the guard read above.
@@ -364,11 +366,10 @@ func (h *Handler) preCheckRoleMutation(
 //
 // q is the pool on the pre-check and the transaction in the guard.
 func roleConferredBits(
-	ctx context.Context, q rowQuerier, serverID, roleID string,
-	mode conferredMode, requested int64, res roleGuardResult, actorPerms Permission,
+	ctx context.Context, q rowQuerier, req roleGuardRequest, res roleGuardResult, actorPerms Permission,
 ) (int64, error) {
-	if mode != confersTargetRole {
-		return int64(Permission(requested) &^ AnyRankPermissions), nil
+	if req.Mode != confersTargetRole {
+		return int64(Permission(req.Requested) &^ AnyRankPermissions), nil
 	}
 	if actorPerms.Has(PermAdministrator) {
 		return res.Permissions, nil
@@ -377,7 +378,7 @@ func roleConferredBits(
 	if AnyRankPermissions&^actorPerms == 0 {
 		return conferred, nil
 	}
-	allows, err := roleOverrideAllows(ctx, q, serverID, roleID)
+	allows, err := roleOverrideAllows(ctx, q, req.ServerID, req.RoleID)
 	if err != nil {
 		return 0, err
 	}
@@ -540,7 +541,7 @@ func (h *Handler) evaluateRoleGuard(
 	}
 
 	// A failed override read is a fault, never a pass: it answers 500.
-	conferredBits, err := roleConferredBits(ctx, q, serverID, roleID, mode, requested, res, actorPerms)
+	conferredBits, err := roleConferredBits(ctx, q, req, res, actorPerms)
 	if err != nil {
 		return res, err
 	}
