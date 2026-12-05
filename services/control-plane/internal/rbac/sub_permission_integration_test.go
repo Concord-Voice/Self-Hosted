@@ -2,11 +2,10 @@
 
 package rbac_test
 
-// Task 1.2:
-// the inactive-flag column, the Owner/Admin verdict on bits 33-35, the subset
-// checks without them, and the deny refusal, driven over HTTP through the real
-// router. A flag stays set; it takes effect only while its base permission is
-// on in the same row.
+// Task 1.2: the inactive-flag column, the Owner/Admin verdict on bits 33-35,
+// the subset checks without them, and the deny refusal, driven over HTTP
+// through the real router. A flag stays set; it takes effect only while its
+// base permission is on in the same row.
 
 import (
 	"context"
