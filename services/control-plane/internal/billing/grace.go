@@ -1,6 +1,9 @@
 package billing
 
 import (
+	"context"
+	"database/sql"
+	"fmt"
 	"time"
 
 	"github.com/stripe/stripe-go/v87"
@@ -203,4 +206,18 @@ func voidWorkFor(decision settlementDecision, invoices []*stripe.Invoice, graceI
 		}
 	}
 	return w
+}
+
+// enqueueSettlementSQL queues one settlement per subscription (spec §5.1). A
+// replayed or late event hits the conflict; a completed row is never reopened.
+const enqueueSettlementSQL = `INSERT INTO billing_grace_settlements (stripe_subscription_id, stripe_customer_id)
+VALUES ($1, $2) ON CONFLICT (stripe_subscription_id) DO NOTHING`
+
+// enqueueSettlement runs inside Reconcile's transaction, after the upsert, so
+// a failure rolls the whole reconcile back and Stripe redelivers.
+func enqueueSettlement(ctx context.Context, tx *sql.Tx, subID, cusID string) error {
+	if _, err := tx.ExecContext(ctx, enqueueSettlementSQL, subID, cusID); err != nil {
+		return withStage(stageEnqueueSettlement, fmt.Errorf("billing: reconcile: enqueue settlement: %w", err))
+	}
+	return nil
 }

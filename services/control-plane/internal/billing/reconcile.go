@@ -69,26 +69,27 @@ const (
 // Failure stages, the logKeyStage values Reconcile tags its errors with. Each
 // names the statement or call that failed; none carries error text.
 const (
-	stageConnAcquire     = "conn_acquire"
-	stageAdvisoryLock    = "advisory_lock"
-	stageAdvisoryUnlock  = "advisory_unlock"
-	stageConnClose       = "conn_close"
-	stageFetchSub        = "fetch_subscription"
-	stageBegin           = "begin"
-	stageReadMapping     = "read_mapping"
-	stageLockPayer       = "lock_payer"
-	stageSelfHeal        = "self_heal"
-	stageTierBefore      = "tier_before"
-	stageReadStoredRow   = "read_stored_row"
-	stageOwnerTierBefore = "owner_tier_before"
-	stageUpsert          = "upsert_subscription"
-	stageDedupeInsert    = "dedupe_insert"
-	stageTierAfter       = "tier_after"
-	stageOwnerTierAfter  = "owner_tier_after"
-	stageCountLiveRows   = "count_live_rows"
-	stageCommit          = "commit"
-	stageRollback        = "rollback"
-	stageTierPush        = "tier_push"
+	stageConnAcquire       = "conn_acquire"
+	stageAdvisoryLock      = "advisory_lock"
+	stageAdvisoryUnlock    = "advisory_unlock"
+	stageConnClose         = "conn_close"
+	stageFetchSub          = "fetch_subscription"
+	stageBegin             = "begin"
+	stageReadMapping       = "read_mapping"
+	stageLockPayer         = "lock_payer"
+	stageSelfHeal          = "self_heal"
+	stageTierBefore        = "tier_before"
+	stageReadStoredRow     = "read_stored_row"
+	stageOwnerTierBefore   = "owner_tier_before"
+	stageUpsert            = "upsert_subscription"
+	stageDedupeInsert      = "dedupe_insert"
+	stageEnqueueSettlement = "enqueue_settlement"
+	stageTierAfter         = "tier_after"
+	stageOwnerTierAfter    = "owner_tier_after"
+	stageCountLiveRows     = "count_live_rows"
+	stageCommit            = "commit"
+	stageRollback          = "rollback"
+	stageTierPush          = "tier_push"
 )
 
 const (
@@ -379,6 +380,11 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 	}
 	if out.seats, err = s.reconcileSeats(ctx, tx, in, payer, locked, holder, out.changed); err != nil {
 		return reconcileOutcome{}, err
+	}
+	if in.fields.SettlementDue {
+		if err := enqueueSettlement(ctx, tx, in.subID, in.fields.CustomerID); err != nil {
+			return reconcileOutcome{}, err
+		}
 	}
 	if err := s.finishWrite(ctx, tx, in, &out); err != nil {
 		return reconcileOutcome{}, err
