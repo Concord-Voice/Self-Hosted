@@ -149,9 +149,9 @@ No automatic increase or counter reset occurs. The down migration refuses on
 a populated installation; retain this migration and use a compatible binary
 instead of dropping history or undoing a security bound.
 
-## Isolated issuance pools (migration 000210)
+## Isolated issuance pools (migration 000215)
 
-Migration 000210 installs dormant pool accounting. Until activation, the
+Migration 000215 installs dormant pool accounting. Until activation, the
 000208 limit and the monitoring query above remain authoritative. Installation
 does **not** itself isolate users: an operator must fund separate pools and
 admit their authors and servers. No account, server or membership endpoint can
@@ -202,7 +202,7 @@ Legacy writes can continue consuming the old ceiling while pools are staged.
 If the cutover rejects an overfunded plan, reduce an unspent staged pool with
 `SELECT message_id_quota_resize_staged_pool(:'pool_id'::uuid, :new_cap::bigint);`
 and verify the totals again. Staged configuration cannot be discarded by the
-000210 down migration; activation commits the allocation and cannot be undone.
+000215 down migration; activation commits the allocation and cannot be undone.
 
 ### Activate and verify
 
@@ -217,9 +217,9 @@ timeout leaves the old accounting live; inspect transaction and migration
 state before retrying. No control-plane restart is required for the database
 trigger to select the new path. A binary rollback must use a release whose
 bundled latest migration exactly matches the clean database version, including
-000210 and any later migrations: both the normal migration runner and read-only
+000215 and any later migrations: both the normal migration runner and read-only
 verify mode reject a version mismatch. That compatible binary
-retains the same generic capacity responses. Do not run the 000210 down
+retains the same generic capacity responses. Do not run the 000215 down
 migration after
 activation; it refuses to discard funded accounting.
 

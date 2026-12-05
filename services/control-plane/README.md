@@ -347,8 +347,8 @@ Migration 000208 deliberately refuses rollback after any message or permanent
 message-ID reservation exists. Do not use `make migrate-down` to remove that
 security bound from a used installation. Keep the migration and use a compatible
 server binary; see the [message-ID reservation operator procedure](../../docs/design/message-id-reservation-baseline.md#prospective-issuance-quota-migration-000208).
-Migration 000210 installs dormant isolated capacity pools. Its down refuses
-after activation or staged configuration; see the [pool activation procedure](../../docs/design/message-id-reservation-baseline.md#isolated-issuance-pools-migration-000210).
+Migration 000215 installs dormant isolated capacity pools. Its down refuses
+after activation or staged configuration; see the [pool activation procedure](../../docs/design/message-id-reservation-baseline.md#isolated-issuance-pools-migration-000215).
 
 ### How Migrations Work
 

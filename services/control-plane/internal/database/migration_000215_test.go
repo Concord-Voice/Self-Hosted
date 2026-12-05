@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMigration000210_ProtectedCapacityAndErasure(t *testing.T) {
+func TestMigration000215_ProtectedCapacityAndErasure(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
@@ -65,7 +65,7 @@ func TestMigration000210_ProtectedCapacityAndErasure(t *testing.T) {
 	_, err = tx.Exec(`INSERT INTO messages (id, channel_id, user_id, content, key_version) VALUES ($1, $2, $3, 'public', 1)`, publicID, channelID, guestID)
 	require.NoError(t, err)
 	rejectedID := uuid.New()
-	migration000210ExpectCapacity(t, tx, `INSERT INTO messages (id, channel_id, user_id, content, key_version) VALUES ($1, $2, $3, 'rejected', 1)`, rejectedID, channelID, guestID)
+	migration000215ExpectCapacity(t, tx, `INSERT INTO messages (id, channel_id, user_id, content, key_version) VALUES ($1, $2, $3, 'rejected', 1)`, rejectedID, channelID, guestID)
 	var count int
 	require.NoError(t, tx.QueryRow(`SELECT count(*) FROM message_id_reservations WHERE message_id = $1`, rejectedID).Scan(&count))
 	assert.Zero(t, count, "refusal must roll back the reservation")
@@ -87,12 +87,12 @@ func TestMigration000210_ProtectedCapacityAndErasure(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tx.Exec(`INSERT INTO dm_messages (id, conversation_id, user_id, content, key_version) VALUES ($1, $2, $3, 'protected dm', 1)`, uuid.New(), conversationID, authorID)
 	require.NoError(t, err)
-	assert.EqualValues(t, 1, migration000210PoolUsage(t, tx, publicPool))
-	assert.EqualValues(t, 1, migration000210PoolUsage(t, tx, guestPool))
-	assert.EqualValues(t, 2, migration000210PoolUsage(t, tx, protectedPool), "retry must not charge twice")
+	assert.EqualValues(t, 1, migration000215PoolUsage(t, tx, publicPool))
+	assert.EqualValues(t, 1, migration000215PoolUsage(t, tx, guestPool))
+	assert.EqualValues(t, 2, migration000215PoolUsage(t, tx, protectedPool), "retry must not charge twice")
 	_, err = tx.Exec(`SAVEPOINT active_down_attempt`)
 	require.NoError(t, err)
-	down := migrationReadFile(t, "../../migrations/000210_message_id_quota_isolation.down.sql")
+	down := migrationReadFile(t, "../../migrations/000215_message_id_quota_isolation.down.sql")
 	_, err = tx.Exec(down)
 	require.ErrorContains(t, err, "refusing to discard message ID quota configuration")
 	_, err = tx.Exec(`ROLLBACK TO SAVEPOINT active_down_attempt`)
@@ -102,12 +102,12 @@ func TestMigration000210_ProtectedCapacityAndErasure(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tx.QueryRow(`SELECT count(*) FROM message_id_quota_author_bindings WHERE user_id = $1`, authorID).Scan(&count))
 	assert.Zero(t, count)
-	assert.EqualValues(t, 2, migration000210PoolUsage(t, tx, protectedPool), "erasure must not refund spent capacity")
+	assert.EqualValues(t, 2, migration000215PoolUsage(t, tx, protectedPool), "erasure must not refund spent capacity")
 	require.NoError(t, tx.QueryRow(`SELECT funded FROM message_id_quota_capacity WHERE singleton`).Scan(&funded))
 	assert.EqualValues(t, 5, funded, "erasure must not refund funded capacity")
 }
 
-func TestMigration000210_ConcurrentGrantsCannotOverfund(t *testing.T) {
+func TestMigration000215_ConcurrentGrantsCannotOverfund(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 	// Concurrent calls need committed configuration on separate connections.
@@ -156,7 +156,7 @@ func TestMigration000210_ConcurrentGrantsCannotOverfund(t *testing.T) {
 	assert.Equal(t, funded, total)
 }
 
-func TestMigration000210_ConcurrentSpendHonorsPoolCeiling(t *testing.T) {
+func TestMigration000215_ConcurrentSpendHonorsPoolCeiling(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 	defer func() {
@@ -214,7 +214,7 @@ func TestMigration000210_ConcurrentSpendHonorsPoolCeiling(t *testing.T) {
 	assert.EqualValues(t, 2, issued)
 }
 
-func TestMigration000210_RejectsOverfundingAndUnsafeDown(t *testing.T) {
+func TestMigration000215_RejectsOverfundingAndUnsafeDown(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 	_, _, _, _, _ = migration000206Fixture(t, db)
@@ -244,7 +244,7 @@ func TestMigration000210_RejectsOverfundingAndUnsafeDown(t *testing.T) {
 
 	_, err = tx.Exec(`SAVEPOINT down_attempt`)
 	require.NoError(t, err)
-	down := migrationReadFile(t, "../../migrations/000210_message_id_quota_isolation.down.sql")
+	down := migrationReadFile(t, "../../migrations/000215_message_id_quota_isolation.down.sql")
 	_, err = tx.Exec(down)
 	require.ErrorContains(t, err, "refusing to discard message ID quota configuration")
 	_, err = tx.Exec(`ROLLBACK TO SAVEPOINT down_attempt`)
@@ -254,7 +254,7 @@ func TestMigration000210_RejectsOverfundingAndUnsafeDown(t *testing.T) {
 	assert.Equal(t, 1, pools, "refused downgrade must preserve staged allocation")
 }
 
-func TestMigration000210_PostActivationPoolFundingIsBounded(t *testing.T) {
+func TestMigration000215_PostActivationPoolFundingIsBounded(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 	tx, err := db.Begin()
@@ -287,7 +287,7 @@ func TestMigration000210_PostActivationPoolFundingIsBounded(t *testing.T) {
 	assert.Equal(t, 2, poolCount)
 }
 
-func TestMigration000210_ResizeStagedPoolAfterLegacySpend(t *testing.T) {
+func TestMigration000215_ResizeStagedPoolAfterLegacySpend(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 	_, _, channelID, authorID, _ := migration000206Fixture(t, db)
@@ -319,7 +319,7 @@ func TestMigration000210_ResizeStagedPoolAfterLegacySpend(t *testing.T) {
 	assert.EqualValues(t, 1, funded)
 }
 
-func TestMigration000210_ActivationPreservesConcurrentCeilingRaise(t *testing.T) {
+func TestMigration000215_ActivationPreservesConcurrentCeilingRaise(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 	defer func() {
@@ -367,14 +367,14 @@ func TestMigration000210_ActivationPreservesConcurrentCeilingRaise(t *testing.T)
 	assert.EqualValues(t, 1, funded)
 }
 
-func migration000210PoolUsage(t *testing.T, tx *sql.Tx, poolID uuid.UUID) int64 {
+func migration000215PoolUsage(t *testing.T, tx *sql.Tx, poolID uuid.UUID) int64 {
 	t.Helper()
 	var issued int64
 	require.NoError(t, tx.QueryRow(`SELECT COALESCE(sum(issued), 0) FROM message_id_quota_pool_shards WHERE pool_id = $1`, poolID).Scan(&issued))
 	return issued
 }
 
-func migration000210ExpectCapacity(t *testing.T, tx *sql.Tx, query string, args ...any) {
+func migration000215ExpectCapacity(t *testing.T, tx *sql.Tx, query string, args ...any) {
 	t.Helper()
 	_, err := tx.Exec(`SAVEPOINT capacity_attempt`)
 	require.NoError(t, err)
