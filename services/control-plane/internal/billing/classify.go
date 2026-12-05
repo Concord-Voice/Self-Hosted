@@ -31,7 +31,10 @@ type rowFields struct {
 	CancelAtPeriodEnd bool
 	CancelAt          sql.NullTime
 	CustomerID        string
-	Malformed         string // "" or the fail-closed reason, for the error log
+	// SettlementDue is settlementDue(sub): Reconcile enqueues a grace
+	// settlement. Not a column, so sameAs does not compare it.
+	SettlementDue bool
+	Malformed     string // "" or the fail-closed reason, for the error log
 }
 
 // classify maps a fetched subscription (items.data.price and discounts
@@ -55,6 +58,7 @@ func classify(sub *stripe.Subscription) (rowFields, error) {
 		PeriodEnd:         time.Unix(first.CurrentPeriodEnd, 0).UTC(),
 		CancelAtPeriodEnd: sub.CancelAtPeriodEnd,
 		FoundersRate:      hasFoundersDiscount(sub.Discounts),
+		SettlementDue:     settlementDue(sub),
 	}
 	if sub.Customer != nil {
 		out.CustomerID = sub.Customer.ID

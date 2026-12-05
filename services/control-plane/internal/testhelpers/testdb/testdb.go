@@ -341,6 +341,7 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		stripe_webhook_events,
 		billing_erasure_outbox,
 		billing_credit_outbox,
+		billing_grace_settlements,
 		user_presence_settings
 	CASCADE`)
 	if err != nil {
