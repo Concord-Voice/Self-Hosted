@@ -71,6 +71,7 @@ const (
 	errMsgVoiceCallNoLongerActive    = "Voice call is no longer active"
 	errMsgVoiceCallAlreadyActive     = "voice call already active"
 	errMsgCannotTargetSelf           = "Cannot mute yourself"
+	errMsgCannotEnforceOnSelf        = "Cannot target yourself"
 	errMsgTargetNotInVoice           = "Target user is not in this voice call"
 	errMsgFailedCheckParticipation   = "Failed to check DM participation"
 	errMsgFailedAuthorize            = "Failed to authorize"
@@ -3891,6 +3892,11 @@ func (h *Handler) loadDMAttachments(messageIDs []string) (map[string][]models.At
 // Returns the canonical conversation ID, canonical target ID, and true if
 // authorization succeeds, so callers query and emit one spelling.
 // Returns empty strings and false (with HTTP error already sent) on failure.
+//
+// After the admin check it refuses an admin who targets themselves (400); a
+// non-admin keeps the 403 above. A hard mute or deafen is one the user cannot
+// undo, and an admin may hold one: another admin set it, or succession
+// promoted a sanctioned member.
 func (h *Handler) authorizeDMGroupAdmin(c *gin.Context, errMsgNotAdmin string) (convID, targetID string, ok bool) {
 	actorID := c.GetString("user_id")
 	convID, err := requestid.Param(c, "id")
@@ -3924,6 +3930,10 @@ func (h *Handler) authorizeDMGroupAdmin(c *gin.Context, errMsgNotAdmin string) (
 	}
 	if actorRole != "admin" {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotAdmin})
+		return "", "", false
+	}
+	if actorID == targetID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgCannotEnforceOnSelf})
 		return "", "", false
 	}
 

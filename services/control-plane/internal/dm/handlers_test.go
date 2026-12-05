@@ -501,6 +501,11 @@ func TestDMTopologyBlockRejectsNewConversationAndGroup(t *testing.T) {
 
 	tx, err := ts.DB.Begin()
 	require.NoError(t, err)
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			t.Errorf("rollback block setup: %v", rbErr)
+		}
+	}()
 	require.NoError(t, dmblock.RecordBlockTx(context.Background(), tx, caller.ID, target.ID, uuid.NewString()))
 	require.NoError(t, tx.Commit())
 
@@ -1772,6 +1777,11 @@ func TestGetKeys_BlockedTopologyFailsClosed(t *testing.T) {
 
 	tx, err := ts.DB.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			t.Errorf("rollback block setup: %v", rbErr)
+		}
+	}()
 	require.NoError(t, dmblock.RecordBlockTx(context.Background(), tx, caller.ID, target.ID, uuid.NewString()))
 	require.NoError(t, tx.Commit())
 
