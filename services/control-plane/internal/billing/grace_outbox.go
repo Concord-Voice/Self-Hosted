@@ -464,20 +464,8 @@ func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, dec
 		class = c
 	}
 	work := voidWorkFor(decision, invoices, row.graceInvoiceID.String)
-	for _, id := range work.drafts {
-		inv, err := s.finalizeGraceDraft(ctx, id)
-		if err != nil {
-			return "", err
-		}
-		switch {
-		case inv == nil:
-		case inv.Status == stripe.InvoiceStatusOpen:
-			work.targets = append(work.targets, id)
-		case inv.AmountPaid > 0 || inv.StartingBalance != inv.EndingBalance:
-			// Paid at finalization from the customer's credit balance: a void
-			// cannot return it, so an operator credits it back by hand.
-			work.paid = append(work.paid, id)
-		}
+	if err := s.finalizeDrafts(ctx, &work); err != nil {
+		return "", err
 	}
 	for _, id := range work.targets {
 		c, err := s.voidGraceInvoice(ctx, id)
@@ -496,6 +484,27 @@ func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, dec
 		class = classPostGracePaid
 	}
 	return class, nil
+}
+
+// finalizeDrafts finalizes each draft target and files it as a void target,
+// or as paid when finalization spent the customer's credit on it.
+func (s *Service) finalizeDrafts(ctx context.Context, work *voidWork) error {
+	for _, id := range work.drafts {
+		inv, err := s.finalizeGraceDraft(ctx, id)
+		if err != nil {
+			return err
+		}
+		switch {
+		case inv == nil:
+		case inv.Status == stripe.InvoiceStatusOpen:
+			work.targets = append(work.targets, id)
+		case inv.AmountPaid > 0 || inv.StartingBalance != inv.EndingBalance:
+			// Paid at finalization from the customer's credit balance: a void
+			// cannot return it, so an operator credits it back by hand.
+			work.paid = append(work.paid, id)
+		}
+	}
+	return nil
 }
 
 // mergeClass combines operator classes: void_blocked wins, because that
