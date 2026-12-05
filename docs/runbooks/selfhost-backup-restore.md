@@ -164,7 +164,7 @@ SELECT id, channel_id, updated_at FROM channel_permission_overrides WHERE (allow
 SELECT id, category_id, updated_at FROM category_permission_overrides WHERE (allow & 8) <> 0 ORDER BY updated_at DESC;
 ```
 
-To roll back to a release before 000209, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `permission_override_strip_receipts` is absent before resuming service. The self-host image ships no `migrate` binary and publishes no Postgres port, so there is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree can run the 000209 down; its restore limits are in the migrations rules.
+To roll back to a release before 000209, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `permission_override_strip_receipts` is absent before resuming service. The self-host image ships no `migrate` binary, and the self-host Compose overlay removes the Postgres port. So there is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree cannot reach a release before 000209 in place either. No release ends at 000208. The 000208 and 000206 downs refuse if a message exists, or if one was stored or deleted after 000206 ran. The 000206 down also refuses once the message ID reservation backfill has run. Recover that release in a fresh database as above.
 
 ### Migration 000210 (linked voice chat authority)
 
@@ -200,3 +200,91 @@ WHERE r.deny <> 0;
 The receipt tables hold IDs and permission bitfields only. They stay until the 000210 down drops them. Do not drop them by hand: the cleanup runner and account erasure write to `linked_chat_override_receipts`, so without it the cleanup fails on every pass and every account erasure fails.
 
 To roll back to a release before 000210, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `linked_chat_override_receipts` is absent before resuming service. There is no supported in-place down on a self-host install. Never run a release before 000210 against a database that has 000210: it reads a chat's own overrides, which the migration deleted, so every chat that a chat-level deny kept private becomes readable, with its key, to members with View Text Channels. Operators who run `cmd/migrate` from the source tree can run the 000210 down. It turns sync back on and restores the deleted override rows from the receipts (the newest receipt when one target has several), then drops the receipt tables. It cannot restore the Administrator bit on rows the cleanup runner removed (they come back without it), rows whose channel or user was deleted since, or chat keys the cleanup runner purged. It does not restore temporary move grants, because their voice sessions have ended.
+
+### Migration 000211 (voice any-rank permissions)
+
+The control plane applies 000211 when it boots, like every migration. This upgrade stops the service briefly; the deploy script does not run old and new binaries together. Never apply this migration by hand while the old control plane is serving.
+
+What it does to your data:
+
+- On a first upgrade, every role that holds Move Members gets "Move any rank". So Move keeps its reach.
+- On a first upgrade, channel and category overrides do not change, and none is given "Move any rank". So Move that an override grants reaches only members of equal or lower rank. To widen it, an Owner or Administrator turns on "Move any rank" on that override. For a channel that follows its category, turn it on in the category override.
+- On a first upgrade, "Mute any rank" and "Deafen any rank" start off everywhere. The migration gives these two flags to no role or override. But this release widens some voice actions. Its release notes list each change.
+- After an in-place rollback, the next upgrade puts the saved flags back instead, as the rollback notes below say.
+- Any value stored in those bits before the upgrade is cleared first. Nothing read those bits before this release.
+- It adds a column named `inactive_any_rank` to the role, channel override and category override tables.
+- It widens the four override catalog CHECK constraints to admit the new bits. It adds CHECK constraints: a live "any rank" bit needs its base permission, and no deny holds one. Other new CHECK constraints cover the new column.
+- It takes a short exclusive lock on the role and override tables (3 s lock timeout). The tables are small, so the lock is brief.
+
+If the lock times out, the migration rolls back whole, so nothing is lost. Flags that an earlier rollback saved stay in `any_rank_rollback_state`. The control plane then refuses to boot on a dirty version. Find what held the lock while Postgres still runs, as the note after the source-tree list below says. On a self-host install, run its query with `docker compose … exec postgres psql -U concord -d concord`. Do this before `concord-selfhost stop`, which ends every session. A self-host install has no supported way to clear the dirty version in place (see below). On a self-host install, recover the prior release from its pre-update captures, as for a rollback.
+
+Operators who run `cmd/migrate` from a source tree clear the dirty version in place:
+
+1. Find and end what held the lock, as the note after this list says.
+2. In `services/control-plane` of the checkout of this release, run `go run ./cmd/server migrations status` with `DATABASE_URL` set. If it prints `migrations status: unavailable`, it could not read the database. Fix `DATABASE_URL`, then do this step again. Otherwise, it must print `dirty 211`. If it prints `pending <p> 211` or `current 211`, the force in step 5 already ran. Step 4 says how to find `<p>`. Skip steps 3 to 5. If it prints `dirty` with another version, a different migration failed. Use the recovery notes of that migration.
+3. Confirm that `roles` has no `inactive_any_rank` column. This shows that nothing of 000211 committed. If the column is there, the upgrade committed: force 211 in step 5, not `<p>`.
+4. Find `<p>`, the migration just before 000211. It is the highest number below 211 among the `.up.sql` files in `services/control-plane/migrations`. In this release it is 210.
+5. In `services/control-plane`, move any `.env` file aside and set the full environment. Steps 5 and 6 of the source-tree rollback below say how. Then run `go build ./cmd/migrate` and `./migrate -command=force -force-version=<p>`. If `./migrate` prints an error and ends, put back any `.env` file you moved. Fix the cause, then go back to step 2. If `./migrate` does not end and prints no result or error, another session can block it. Find that session as the note after this list says. If `./migrate` ends while you look, end no session. Put back any `.env` file you moved, then go back to step 2. Otherwise, stop the command and put back any `.env` file you moved. End the blocking session as the note says. When it has ended, go back to step 2.
+6. Put the `.env` file back if you moved it. Then boot the control plane again.
+
+To find what blocks `./migrate`, leave it running. From another terminal, run this query against the same database. It lists each session that blocks another session. That can be another migration run, a control plane that boots, a backup or an open transaction.
+
+```sql
+SELECT a.pid, a.application_name, a.client_addr, a.client_port, a.state, a.xact_start,
+       left(a.query, 60) AS query
+  FROM pg_stat_activity a
+ WHERE a.pid IN (SELECT unnest(pg_blocking_pids(w.pid)) FROM pg_stat_activity w);
+```
+
+Run the query as a superuser of the database. Another user sees no query or client for the session of another role, and cannot end it. If the query lists no session, `./migrate` can still be trying to connect. Check the `DATABASE_URL` that you gave it.
+
+The `application_name` and `query` columns show what each session runs. A backup shows `pg_dump`. An empty `client_addr` with a `client_port` of -1 is a client on the database host itself. Through a published Docker port, these two columns can show the Docker proxy, not the client.
+
+A lock timeout ends the migration, so the query above then lists nothing. To find what held the role and override tables, run this query instead:
+
+```sql
+SELECT DISTINCT a.pid, a.application_name, a.state, a.xact_start, left(a.query, 60) AS query
+  FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+ WHERE l.granted
+   AND l.relation IN ('roles'::regclass, 'channel_permission_overrides'::regclass,
+                      'category_permission_overrides'::regclass);
+```
+
+A `pid` is a process of the database server. Never stop it with `kill` from a shell. Wait for a migration run or a backup to end. For any other session, stop its client. If you cannot find or stop that client, run `SELECT pg_terminate_backend(<pid>);`.
+
+The self-host image ships no `migrate` binary. The self-host Compose overlay removes the Postgres port that the base Compose file publishes. The control plane's `DATABASE_URL` names the host `postgres`, which resolves only on the Compose network. So there is no supported in-place down on a self-host install. To roll back past this release there, do these steps:
+
+1. On the host of this release, run `concord-selfhost stop`. Keep that host and its volumes as they are until the recovery passes its checks.
+2. Recover the prior release in a fresh database. Follow [Restoring onto a new host](#restoring-onto-a-new-host) with the matched pre-update captures from the [coordinated recovery set](#capturing-a-coordinated-recovery-set). The restore starts the stack itself. Keep ingress closed until step 5 says to open it.
+3. Confirm that `roles` has no `inactive_any_rank` column.
+4. If the latest migration of the prior release is below 000209, also confirm that `permission_override_strip_receipts` is absent. The 000209 notes ask for this check.
+5. After steps 3 and 4 pass, review [What a restore rolls back](#what-a-restore-rolls-back). Re-apply each change that you can make, starting with any change made in response to a compromise. Then open ingress, and tell users that the instance is back. Ask each user to repeat any password or credential change made after the captures.
+
+This loses every change made after those captures, including every "any rank" setting. The next upgrade finds no saved flags. So it again gives "Move any rank" to every role that has Move Members. Clear it again on any role that should not have it.
+
+Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. The published v0.4.0 is the first such release. Run `git fetch --tags --force`, because the `v0.4.0` tag was moved. Then check out the older release again. A fetch does not change a checkout that already exists. Its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher.
+
+The 000206 and 000208 downs refuse if a message exists, or if one was stored or deleted after 000206 ran. The 000206 down also refuses once the message ID reservation backfill has run. To reach a release older than 000209, recover it in a fresh database as above. This rollback is stop-start too:
+
+1. Get the control-plane image of the older release. Steps 3, 7 and 8 run it.
+2. Stop the control plane.
+3. In the older image, run `./main migrations status` with `DATABASE_URL` set. If it prints `migrations status: unavailable`, it could not read the database. In a container, `localhost` names the container itself. Fix `DATABASE_URL`, then do this step again. Otherwise, it prints `ahead <current> <latest>`. `<latest>` is the latest migration of that image. If `<latest>` is below 209, compare it with the highest `.up.sql` in the older checkout. If that is 209 or higher, the image is stale. Build the image again from that checkout, then do this step again. Otherwise, put back any `.env` file you moved. Then stop, and recover that release in a fresh database, as above. If it prints `current <latest>`, the rollback is done: go to step 7. If it prints `dirty <v>` before a down of these steps ran, the upgrade failed at migration `<v>`. For `dirty 211`, do steps 1 to 5 of the list above that clears a dirty version. For another `<v>`, use the recovery notes of that migration. Then do this step again. If it prints `dirty <v>` after a down ran, follow the paragraph after step 8.
+4. In `services/control-plane` of the checkout of this release, look in `migrations` for the `.up.sql` numbered `<current>`. If it is missing, use a checkout of a release that holds it. Then count `k`. It is the number of `.up.sql` files in `migrations` numbered above `<latest>` and at most `<current>`. Never run step 6 with a `k` of 0: `cmd/migrate` runs one down for it. A migration that `k` counts can have its own rollback notes. Look in the copy of this runbook in the checkout that you count from. Find the "Migration" section of that migration under "Updating to a release tag". Also do what those notes say. For 000211, the notes are these steps.
+5. Look for a `.env` file in the same directory. If there is one, move it aside until step 7. `cmd/migrate` fills each variable that you did not set from it, `DATABASE_URL` included.
+6. In the same directory, run `go build ./cmd/migrate`. Then run `./migrate -command=down -steps=<k>`. Give it the full environment of the control plane. `cmd/migrate` loads and checks the full control-plane configuration. With `ENVIRONMENT` unset or `production`, `DATABASE_URL` alone is not enough. If `./migrate` prints an error and ends, follow the paragraph after step 8. If `./migrate` does not end and prints no result or error, another session can block it. Find that session with the query after the list that clears a dirty version. If `./migrate` ends while you look, end no session. Start again at step 3. Otherwise, stop the command. End the blocking session as the last paragraph of that note says. When it has ended, start again at step 3.
+7. In the older image, run `./main migrations status` again. If it prints `current <latest>`, put the `.env` file back if you moved it. If it prints anything else, follow the paragraph after step 8.
+8. Start the older image.
+
+If a down fails, for example on its 3 s lock timeout, check the status in the older image. If it prints `migrations status: unavailable`, fix `DATABASE_URL` and check again. For a lock timeout, find what held the tables. Use the table query in the note after the list that clears a dirty version. If the status prints `current <latest>`, the down completed. Go to step 7. If it prints `ahead`, the down did not start, or it stopped between two migrations. Fix the cause. Then start again at step 3. If it prints `dirty <v>`, `<v>` is the version below the migration whose down failed. That migration is the lowest `.up.sql` above `<v>` in `migrations`. Use the 000211 checks below only when it is 000211. Usually nothing of that down is kept, and the schema still holds that migration. Then force its own number, not `<v>`. Run `./migrate -command=force -force-version=<n>` with the environment of step 6. `<n>` is that number, or for 000211 the number that the checks below give. If it ends with an error, fix the cause and run it again. If it does not end and prints no result or error, handle the blocking session as in step 6. For 000211, look at `roles` first:
+
+- If `roles` still has `inactive_any_rank`, force 211.
+- If the column is gone and `any_rank_rollback_state` exists, the down committed, but its version write failed. Force `<v>`.
+
+Fix the cause. Then start again at step 3, because an earlier down of the same run can have completed. If step 3 prints `current <latest>`, go to step 7.
+
+The down saves every flag in a table named `any_rank_rollback_state` and leaves the table in place. The next upgrade puts each flag back on the role or override that it came from. Run that upgrade against the same database with the control plane's own settings. An upgrade that does not find the table gives "Move any rank" to every role that has Move Members. These steps lose no flag, with these exceptions:
+
+- A role or override created again while the database is rolled back has a new id. Its flags do not come back.
+- A role created while the database is rolled back, or given Move Members while it is rolled back, gets "Move any rank". Clear it where it is not wanted.
+- A channel that follows its category takes its flags from the category override. If that category override was created again, neither gets flags back.
+- On a channel that follows its category, an override can still hold the legacy Administrator permission. That override keeps fewer flags than its category. It gets the "any rank" settings of the category after two events. First, the Administrator override cleanup removes that permission. Then a change to the overrides of the category copies them to the channel again.

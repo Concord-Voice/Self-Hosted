@@ -20,7 +20,7 @@ func permBits(ps ...Permission) Permission {
 func permBit(n uint) Permission { return Permission(1) << n }
 
 func TestVoiceOnlyChannelPermissions_Literal(t *testing.T) {
-	assert.Equal(t, Permission(0x103F0200), VoiceOnlyChannelPermissions)
+	assert.Equal(t, Permission(0xE103F0200), VoiceOnlyChannelPermissions)
 	assert.Equal(t, ChannelOverridablePermissions, VoiceOnlyChannelPermissions|TextChannelOverridablePermissions)
 	assert.Zero(t, VoiceOnlyChannelPermissions&TextChannelOverridablePermissions, "voice-only bits are not text bits")
 }
@@ -47,6 +47,9 @@ func TestLinkedChatPermissions_Table(t *testing.T) {
 		{"view voice alone", permBit(9), permBit(10)},
 		{"every channel bit but view voice leaves none", ChannelOverridablePermissions &^ PermViewVoiceChannels, 0},
 		{"manage channels survives with view voice", permBits(permBit(9), permBit(3)), permBits(permBit(3), permBit(10))},
+		{"any-rank sub-bits are dropped with their bases", permBits(permBit(9), permBit(11), permBit(18), permBit(19), permBit(20), permBit(33), permBit(34), permBit(35)), permBits(permBit(10), permBit(11))},
+		{"a lone any-rank sub-bit is dropped", permBits(permBit(9), permBit(35)), permBit(10)},
+		{"any-rank bits without view voice leave none", permBits(permBit(12), permBit(33), permBit(35)), 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -58,6 +61,7 @@ func TestLinkedChatPermissions_Table(t *testing.T) {
 		got := LinkedChatPermissions(OwnerPermissions)
 		assert.True(t, got.Has(PermViewTextChannels))
 		assert.Zero(t, got&VoiceOnlyChannelPermissions, "no voice-only bit reaches a chat")
+		assert.Zero(t, got&Permission(0xE00000000), "no any-rank bit reaches a chat")
 		assert.Equal(t, OwnerPermissions&^VoiceOnlyChannelPermissions, got)
 	})
 

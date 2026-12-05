@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
@@ -42,7 +43,8 @@ func TestUpsertChannelOverride_DemotedActorRejectedByTransactionalAuthority(t *t
 	_, err = tx.Exec(`DELETE FROM member_roles WHERE server_id = $1 AND user_id = $2 AND role_id = $3`, serverID, actor.ID, roleID)
 	require.NoError(t, err)
 
-	completed := invokeOverrideHandler(t, actor.ID, channelID, rbac.UpsertOverrideRequest{TargetType: "user", TargetID: actor.ID, Allow: int64(rbac.PermSendMessages)}, h.UpsertChannelOverride)
+	completed := invokeOverrideHandler(t, actor, channelID, rbac.UpsertOverrideRequest{TargetType: "user", TargetID: actor.ID, Allow: int64(rbac.PermSendMessages)}, h.UpsertChannelOverride)
+	waitForVisibilityLockWaiter(t, ts.DB)
 	require.NoError(t, tx.Commit())
 	w := <-completed
 	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
@@ -101,7 +103,8 @@ func TestUpsertCategoryOverride_DemotedActorRejectedByTransactionalAuthority(t *
 	_, err = tx.Exec(`DELETE FROM member_roles WHERE server_id = $1 AND user_id = $2 AND role_id = $3`, serverID, actor.ID, roleID)
 	require.NoError(t, err)
 
-	completed := invokeOverrideHandler(t, actor.ID, categoryID, rbac.UpsertOverrideRequest{TargetType: "user", TargetID: actor.ID, Allow: int64(rbac.PermSendMessages)}, h.UpsertCategoryOverride)
+	completed := invokeOverrideHandler(t, actor, categoryID, rbac.UpsertOverrideRequest{TargetType: "user", TargetID: actor.ID, Allow: int64(rbac.PermSendMessages)}, h.UpsertCategoryOverride)
+	waitForVisibilityLockWaiter(t, ts.DB)
 	require.NoError(t, tx.Commit())
 	w := <-completed
 	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
@@ -110,16 +113,17 @@ func TestUpsertCategoryOverride_DemotedActorRejectedByTransactionalAuthority(t *
 	assert.Zero(t, count)
 }
 
-func invokeOverrideHandler(t *testing.T, actorID, id string, body rbac.UpsertOverrideRequest, handler func(*gin.Context)) <-chan *httptest.ResponseRecorder {
+func invokeOverrideHandler(t *testing.T, actor testhelpers.TestUser, id string, body rbac.UpsertOverrideRequest, handler func(*gin.Context)) <-chan *httptest.ResponseRecorder {
 	t.Helper()
 	payload, err := json.Marshal(body)
 	require.NoError(t, err)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Params = gin.Params{{Key: "id", Value: id}}
-	c.Set("user_id", actorID)
+	c.Set("user_id", actor.ID)
 	c.Request = httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(payload))
 	c.Request.Header.Set("Content-Type", "application/json")
+	testhelpers.AttachAccessIdentity(t, c, actor)
 	completed := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		handler(c)
@@ -439,4 +443,18 @@ func createStaleRBACCategory(t *testing.T, ts *testhelpers.TestServer, serverID 
 	_, err := ts.DB.Exec(`INSERT INTO channel_groups (id, server_id, name, position) VALUES ($1, $2, 'stale-category', 0)`, categoryID, serverID)
 	require.NoError(t, err)
 	return categoryID
+}
+
+// waitForVisibilityLockWaiter waits until a backend of this database waits on
+// an advisory lock: the handler's transaction queued on the visibility capture
+// lock the test transaction holds, so the demotion commits only after the
+// handler's pool pre-check passed and its transactional authority decides.
+func waitForVisibilityLockWaiter(t *testing.T, db *sql.DB) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory')`).Scan(&waiting)
+		return err == nil && waiting
+	}, 30*time.Second, 10*time.Millisecond, "the handler never waited on the visibility capture lock")
 }

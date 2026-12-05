@@ -29,10 +29,11 @@ import (
 //     requireRoleGate when the new allow newly confers a dangerous bit;
 //  3. after COMMIT, settleRoleGate.
 //
-// The gate fires on (new_allow &^ prior_allow) & D ≠ 0 (grantsDangerous).
-// Denies are never gated: adding or removing one confers nothing. On an
-// enforcing server the category upsert also fires when its own sync copy would
-// newly confer a D bit on a synced child, for ANY target (categoryCopyFires):
+// The gate fires on (new_allow &^ prior_allow) & D ≠ 0 (grantsDangerous), both
+// merged values (Security#71, D-P32). Denies are never gated: adding or
+// removing one confers nothing. On an enforcing server the category upsert also
+// fires when its own sync copy would newly confer a D bit other than the
+// any-rank bits on a synced child, for ANY target (categoryCopyFires):
 // the copy rewrites every child from every category row, so a request whose
 // own row confers nothing can still restore another target's dangerous allow a
 // child had diverged from. The copy that runs when a channel is created in, or
@@ -43,13 +44,18 @@ import (
 // lock strength. Under READ COMMITTED it reads the latest committed version; a
 // row that does not exist yet, or was deleted concurrently, is prior 0, which
 // can only over-gate (#3454 §4).
+//
+// It is the merged allow, inactive_any_rank included (Security#71, D-P32), as
+// the request is: setting an any-rank flag fires whether its base permission
+// is on or off in the row, and turning the base permission on or off never
+// does, because the merged flag state does not change.
 const (
 	channelOverridePriorAllowQuery = `
-		SELECT allow FROM channel_permission_overrides
+		SELECT allow | inactive_any_rank FROM channel_permission_overrides
 		WHERE channel_id = $1 AND target_type = $2 AND target_id = $3
 		FOR NO KEY UPDATE`
 	categoryOverridePriorAllowQuery = `
-		SELECT allow FROM category_permission_overrides
+		SELECT allow | inactive_any_rank FROM category_permission_overrides
 		WHERE category_id = $1 AND target_type = $2 AND target_id = $3
 		FOR NO KEY UPDATE`
 )
@@ -133,45 +139,49 @@ func (h *Handler) authorizeOverrideUpsert(
 // server scope like the check that made it. The escalation denial needs no
 // RS5: ManageChannels is a masked bit, so an actor the mask binds has already
 // been refused above.
+//
+// It also returns actorPerms, the masked server-scope value
+// resolveManageChannelsTx read, for the caller's any-rank verdict.
 func (h *Handler) authorizeOverrideUpsertTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID, tokenEpoch string, allow int64, confirm roleGateConfirm,
-) (mfaenforce.Gate, error) {
+) (mfaenforce.Gate, Permission, error) {
 	g, err := lockOverrideUpsertGateTx(ctx, tx, serverID, userID, tokenEpoch, confirm)
 	if err != nil {
-		return g, err
+		return g, 0, err
 	}
 	actorPerms, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID)
 	if errors.Is(err, errManageChannelsDenied) {
 		if e := EnrollmentDenial(ctx, tx, serverID, "", userID, PermManageChannels); e != nil {
-			return g, e
+			return g, 0, e
 		}
 	}
 	if err != nil {
-		return g, err
+		return g, 0, err
 	}
-	return g, overrideUpsertEscalationVerdict(actorPerms, allow)
+	return g, actorPerms, overrideUpsertEscalationVerdict(actorPerms, allow)
 }
 
 // authorizeChannelOverrideUpsertTx is authorizeOverrideUpsertTx for the
 // channel route (#452 §7.2 transaction steps 1 and 2): the same GuardTx and
 // gate locks, then ResolveServerPermissionsTx. With server-scope
-// ManageChannels the escalation verdict runs unchanged. Without it, delegated
-// is true and the caller takes the delegated path, which decides the denial
-// and its RS5 itself; no verdict is returned here.
+// ManageChannels the escalation verdict runs unchanged and actorPerms is the
+// masked server-scope value, for the any-rank verdict. Without it, delegated
+// is true, actorPerms is 0, and the caller takes the delegated path, which
+// decides the denial and its RS5 itself; no verdict is returned here.
 func (h *Handler) authorizeChannelOverrideUpsertTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID, tokenEpoch string, allow int64, confirm roleGateConfirm,
-) (g mfaenforce.Gate, delegated bool, err error) {
+) (g mfaenforce.Gate, actorPerms Permission, delegated bool, err error) {
 	if g, err = lockOverrideUpsertGateTx(ctx, tx, serverID, userID, tokenEpoch, confirm); err != nil {
-		return g, false, err
+		return g, 0, false, err
 	}
-	actorPerms, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID)
+	actorPerms, err = h.resolveManageChannelsTx(ctx, tx, serverID, userID)
 	if errors.Is(err, errManageChannelsDenied) {
-		return g, true, nil
+		return g, 0, true, nil
 	}
 	if err != nil {
-		return g, false, err
+		return g, 0, false, err
 	}
-	return g, false, overrideUpsertEscalationVerdict(actorPerms, allow)
+	return g, actorPerms, false, overrideUpsertEscalationVerdict(actorPerms, allow)
 }
 
 // lockOverrideUpsertGateTx is the head both upserts' writes share: GuardTx and
@@ -188,8 +198,11 @@ func lockOverrideUpsertGateTx(
 // overrideUpsertEscalationVerdict is the server-manager path's escalation
 // check on the requested allow: subsetEscalationVerdict, so an Administrator
 // is exempt and anyone else may allow only bits they hold at server scope.
+// The any-rank bits are left out here and never in subsetEscalationVerdict,
+// which AssignRole's count of a role's flags shares (Security#71, D-P28): the
+// any-rank verdict governs them, after this check.
 func overrideUpsertEscalationVerdict(actorPerms Permission, allow int64) error {
-	return subsetEscalationVerdict(actorPerms, allow)
+	return subsetEscalationVerdict(actorPerms, int64(Permission(allow)&^AnyRankPermissions))
 }
 
 // subsetEscalationVerdict is the one escalation subset check of the role and
@@ -247,7 +260,8 @@ func (h *Handler) requireOverrideGate(
 }
 
 // overrideAllowFires is the request's own arm: grantsDangerous over the
-// target row's prior allow, a missing row being prior 0.
+// target row's merged prior allow, a missing row being prior 0. req.Allow is
+// the merged wire value.
 func overrideAllowFires(ctx context.Context, tx *sql.Tx, priorQuery, parentID string, req UpsertOverrideRequest) (bool, error) {
 	if Permission(req.Allow)&dangerousGrantPermissions == 0 {
 		return false, nil
@@ -263,12 +277,17 @@ func overrideAllowFires(ctx context.Context, tx *sql.Tx, priorQuery, parentID st
 // categoryCopyFires is the category upsert's copy arm: whether rewriting the
 // locked synced children from the post-write category rows newly confers a
 // dangerous grant on any target of any child (categoryCopyFiresQuery).
+//
+// The any-rank bits are masked out (Security#71, LF, D-P32): a copy onto
+// synced children never prompts for them, because the category's own row took
+// the request arm when it was written. With bits 62, 25 and 4 outside the
+// override catalog, the arm can no longer fire, as #452 found (D-P3).
 func categoryCopyFires(
 	ctx context.Context, tx *sql.Tx, categoryID string, req UpsertOverrideRequest, syncedChildIDs []string,
 ) (bool, error) {
 	var fires bool
 	if err := tx.QueryRowContext(ctx, categoryCopyFiresQuery, categoryID, req.TargetType, req.TargetID, req.Allow,
-		pq.Array(syncedChildIDs), int64(dangerousGrantPermissions)).Scan(&fires); err != nil {
+		pq.Array(syncedChildIDs), int64(dangerousGrantPermissions&^AnyRankPermissions)).Scan(&fires); err != nil {
 		return false, fmt.Errorf("read category copy conferral: %w", err)
 	}
 	return fires, nil
