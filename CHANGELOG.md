@@ -45,6 +45,7 @@ Channel management can now be delegated on a single channel, and Administrator n
 
 ### Fixed
 
+- **Media:** The limit on unfinished avatar and banner uploads now applies on databases with a linguistic collation such as en_US. Before, it never counted pending deletes there, so it never refused an upload. The check now reads a byte-ordered index (migration 000212) instead of scanning every deletion record.
 - **Roles:** On a server that enforces MFA, an owner with no MFA method enrolled is no longer refused when assigning a role whose channel overrides still hold a legacy Administrator (bit 62) allow. The assignment removes that allow, so it confers nothing ([#569](https://github.com/Concord-Voice/Self-Hosted/pull/569)).
 - **Account authority:** `authority-ceremony` now refuses a delegation spec, succession spec or anchors file that has anything other than whitespace after its JSON object. Before, a stray `]` or `}` after the object was ignored.
 - **Control plane:** Admin Console request bodies, the step-up grace stamp and the host agent's setup install now refuse a stray `]` or `}` after the JSON object, as they already refused other trailing data.
