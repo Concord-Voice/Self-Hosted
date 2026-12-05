@@ -2775,7 +2775,10 @@ paths:
       operationId: deleteCategoryOverride
       description: 'Remove a category permission override. Requires the Manage Channels
 
-        permission. Cascades the delete to permission-synced child channels.
+        permission. Cascades the delete to permission-synced child channels. The order
+        is: Manage Channels (403), a missing override (404), a temporary move grant on
+        a synced child (409), then the "any rank" verdict (403
+        `any_rank_requires_administrator`).
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -2825,6 +2828,17 @@ paths:
                 - $ref: '#/components/schemas/Error'
         '404':
           description: Category or override not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            A permission-synced child channel holds a temporary move grant for the row's target
+            (`{"error": "Temporary move access is system-managed"}`). Nothing is deleted. A 409
+            also answers when the synced child set changed during the delete
+            (`Category sync membership changed; retry`) or when the delete would affect more
+            than 500 channels.
           content:
             application/json:
               schema:

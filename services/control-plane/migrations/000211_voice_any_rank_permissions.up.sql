@@ -10,9 +10,10 @@
 --   bit 62 (admin)        4611686018427387904
 --
 -- ONE TRANSACTION, THE 000144 LOCK ORDER. SET LOCAL lock_timeout, then one LOCK TABLE
--- of the three RBAC tables. `channels` is read in step 7 for the type mask and is
--- deliberately NOT locked (an app transaction can hold a channels row lock while it
--- waits on the override tables, which would deadlock until the timeout).
+-- of the three RBAC tables. `channels` is read in step 7 (type, sync_permissions,
+-- group_id) and is deliberately NOT locked (an app transaction can hold a channels
+-- row lock while it waits on the override tables, which would deadlock until the
+-- timeout).
 --
 -- WHAT THE UP DOES, in order.
 --   1. Strip stored bits 33-35 from roles.permissions (roles.permissions is bound
