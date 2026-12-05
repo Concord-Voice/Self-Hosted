@@ -64,6 +64,7 @@ const (
 	classPostGracePaid       = "post_grace_paid"
 	classVoidBlocked         = "void_blocked"
 	classSubscriptionMissing = "subscription_missing"
+	classProrateOverpaid     = "prorate_overpaid"
 
 	graceVoidKeyPrefix    = "grace-void:"
 	graceCancelKeyPrefix  = "grace-exit-cancel:"
@@ -255,13 +256,15 @@ func (s *Service) execute(ctx context.Context, row graceSettlementRow, sub *stri
 			}
 		}
 	}
+	class := ""
 	if decision == decisionProrateAnnual {
-		if err := s.prorateGraceInvoice(ctx, row.graceInvoiceID.String, invoices, sub.EndedAt); err != nil {
+		c, err := s.prorateGraceInvoice(ctx, row.graceInvoiceID.String, invoices, sub.EndedAt)
+		if err != nil {
 			return 0, graceOutcome{}, err
 		}
+		class = c
 	}
 	work := voidWorkFor(decision, invoices, row.graceInvoiceID.String)
-	class := ""
 	for _, id := range work.targets {
 		c, err := s.voidGraceInvoice(ctx, id)
 		if err != nil {
@@ -297,16 +300,29 @@ func (s *Service) execute(ctx context.Context, row graceSettlementRow, sub *stri
 }
 
 // prorateGraceInvoice lowers the annual grace invoice to the days used with a
-// credit note. Idempotent beyond the key's lifetime: an invoice already at or
-// below what it owes gets nothing more. A paid or voided invoice is skipped.
-func (s *Service) prorateGraceInvoice(ctx context.Context, id string, invoices []*stripe.Invoice, endedAt int64) error {
+// credit note. The credit is measured from the invoice total less earlier
+// pre-payment credit notes, so a re-run credits nothing twice and a customer
+// balance applied to the invoice still counts toward what was owed. Stripe
+// caps a credit at what remains; when the customer already paid or had
+// applied more than the days used owe, the remainder is credited and the row
+// is flagged for an operator refund. A paid or voided invoice is skipped.
+func (s *Service) prorateGraceInvoice(ctx context.Context, id string, invoices []*stripe.Invoice, endedAt int64) (string, error) {
 	for _, inv := range invoices {
 		if inv.ID != id || !invoiceUnpaid(inv) {
 			continue
 		}
-		credit := inv.AmountDue - proratedOwed(inv, endedAt)
+		credit := inv.Total - inv.PrePaymentCreditNotesAmount - proratedOwed(inv, endedAt)
 		if credit <= 0 {
-			return nil
+			return "", nil
+		}
+		class := ""
+		if credit > inv.AmountRemaining {
+			credit, class = inv.AmountRemaining, classProrateOverpaid
+			s.Log.Error("billing: an annual grace invoice was paid past the days used; refund the difference by hand",
+				logKeyInvoiceID, id, logKeyErrorClass, classProrateOverpaid)
+		}
+		if credit <= 0 {
+			return class, nil
 		}
 		params := &stripe.CreditNoteCreateParams{
 			Invoice: stripe.String(id), Amount: stripe.Int64(credit),
@@ -314,10 +330,11 @@ func (s *Service) prorateGraceInvoice(ctx context.Context, id string, invoices [
 		}
 		params.SetIdempotencyKey(graceProrateKeyPrefix + id)
 		if _, err := s.Stripe.V1CreditNotes.Create(ctx, params); err != nil {
-			return withStage(stageGraceProrate, fmt.Errorf("billing: grace outbox: credit note: %w", err))
+			return "", withStage(stageGraceProrate, fmt.Errorf("billing: grace outbox: credit note: %w", err))
 		}
+		return class, nil
 	}
-	return nil
+	return "", nil
 }
 
 // voidGraceInvoice voids id. On a refusal it re-reads the invoice and returns

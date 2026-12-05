@@ -382,3 +382,43 @@ func TestGraceOutbox_AnnualProratesWithCreditNote(t *testing.T) {
 	assert.Len(t, fake.requestsTo(http.MethodPost, "/v1/credit_notes"), 1)
 	assert.Equal(t, int64(821), fake.invoiceAmountDue("in_yr"))
 }
+
+func annualFixture(t *testing.T, inv fakeInvoice) (*fakeStripe, *testEnv) {
+	t.Helper()
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	newPayer(t, env, "cus_yr")
+	fake.seedSubscription("sub_yr", "cus_yr", PlanWing, "year", annualEnd)
+	fake.cancelSubscriptionAt("sub_yr", graceFeb+30*graceDay, graceFeb+30*graceDay, "payment_failed")
+	inv.ID, inv.Status, inv.Customer, inv.Subscription = "in_yr", "open", "cus_yr", "sub_yr"
+	inv.AttemptCount, inv.FinalizedAt, inv.LineStart, inv.LineEnd = 4, graceFailAt, graceFeb, annualEnd
+	fake.seedInvoice(inv)
+	enqueueGrace(t, env.DB, "sub_yr", "cus_yr")
+	return fake, env
+}
+
+func TestGraceOutbox_AnnualProrateCountsAppliedBalance(t *testing.T) {
+	// 500 of customer balance was applied: Stripe shows 9499 due on a 9999 total.
+	fake, env := annualFixture(t, fakeInvoice{Total: 9999, AmountDue: 9499})
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+	notes := fake.requestsTo(http.MethodPost, "/v1/credit_notes")
+	require.Len(t, notes, 1)
+	assert.Equal(t, "9178", notes[0].Form.Get("amount"))
+	assert.Equal(t, int64(321), fake.invoiceAmountDue("in_yr"), "821 owed less the 500 balance already applied")
+	assert.False(t, mustGraceState(t, env.DB, "sub_yr").ErrorClass.Valid)
+}
+
+func TestGraceOutbox_AnnualProratePaidPastOwedFlagsOperator(t *testing.T) {
+	// 900 already paid, more than the 821 the days used owe.
+	fake, env := annualFixture(t, fakeInvoice{AmountDue: 9999, AmountPaid: 900})
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+	notes := fake.requestsTo(http.MethodPost, "/v1/credit_notes")
+	require.Len(t, notes, 1)
+	assert.Equal(t, "9099", notes[0].Form.Get("amount"), "capped at what remains")
+	st := mustGraceState(t, env.DB, "sub_yr")
+	assert.True(t, st.Completed)
+	assert.Equal(t, classProrateOverpaid, st.ErrorClass.String)
+	assert.Contains(t, env.Logs.String(), classProrateOverpaid)
+}

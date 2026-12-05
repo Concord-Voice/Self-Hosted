@@ -30,6 +30,7 @@ type fakeInvoice struct {
 	AmountDue        int64
 	AmountPaid       int64
 	Total            int64 // defaults to AmountDue; a credit note lowers AmountDue only
+	PrePaymentCredit int64 // sum of pre-payment credit notes
 	Currency         string
 }
 
@@ -53,7 +54,8 @@ func (inv *fakeInvoice) render() map[string]any {
 		"period_start": inv.PeriodStart, "period_end": inv.PeriodEnd,
 		"hosted_invoice_url": inv.HostedInvoiceURL,
 		"amount_due":         inv.AmountDue, "amount_paid": inv.AmountPaid, "currency": inv.Currency,
-		"total": inv.Total,
+		"total": inv.Total, "pre_payment_credit_notes_amount": inv.PrePaymentCredit,
+		"amount_remaining": inv.AmountDue - inv.AmountPaid,
 	}
 }
 
@@ -251,6 +253,7 @@ func (f *fakeStripe) createCreditNote(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		inv.AmountDue -= amount
+		inv.PrePaymentCredit += amount
 		f.writeJSON(w, map[string]any{"id": "cn_" + inv.ID, "object": "credit_note", "invoice": inv.ID, "amount": amount})
 		return
 	}
