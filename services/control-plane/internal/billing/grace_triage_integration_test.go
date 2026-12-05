@@ -354,3 +354,28 @@ func TestGraceOutbox_CreditPaidDraftLoggedBeforeFinalizeRetry(t *testing.T) {
 	requireLogLine(t, env, "ERROR", "billing: a grace settlement needs an operator; the rest is retried",
 		"error_class="+classPostGracePaid)
 }
+
+func TestGraceOutbox_ExitGraceInvoicePaidBeforeVoidRetryNeedsOperator(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	exitFixture(t, env, "sub_pv", "cus_pv")
+	fake.requestCancelAt("sub_pv", graceFailAt+graceDay)
+	enqueueGrace(t, env.DB, "sub_pv", "cus_pv")
+	fake.failOn(http.MethodPost, "/v1/invoices/in_feb_sub_pv/void", http.StatusInternalServerError, serverErrorBody)
+	fake.failOn(http.MethodGet, "/v1/invoices/in_feb_sub_pv", http.StatusInternalServerError, serverErrorBody)
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+	require.Len(t, fake.requestsTo(http.MethodDelete, subPath+"sub_pv"), 1, "the exit cancelled before the void failed")
+
+	// The customer pays the still-open grace invoice before the retry.
+	clearFailure(fake, http.MethodPost, "/v1/invoices/in_feb_sub_pv/void")
+	clearFailure(fake, http.MethodGet, "/v1/invoices/in_feb_sub_pv")
+	setInvoice(fake, "in_feb_sub_pv", func(inv *fakeInvoice) { inv.Status = "paid"; inv.AmountPaid = 899 })
+	expireLease(t, env, "sub_pv")
+	out := env.Svc.settleSubscriptionNow(graceCtx(t), "sub_pv", "cus_pv")
+
+	st := mustGraceState(t, env.DB, "sub_pv")
+	assert.True(t, st.Completed)
+	assert.Equal(t, classPostGracePaid, st.ErrorClass.String, "a payment after the cancel is refunded by an operator")
+	assert.NotEqual(t, graceWaived, out.state)
+}

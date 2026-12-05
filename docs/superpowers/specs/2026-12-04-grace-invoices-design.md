@@ -266,7 +266,8 @@ could turn a granted exit into a refusal.
 - Invoice lines are read in full: when a listed invoice's `lines.has_more` is set, the
   worker pages `V1Invoices.ListLines` before deriving the service period.
 - **Not retried; operator alert** (ERROR log, row completed with the class):
-  `post_grace_paid` (a target was already paid: refund it by hand), `void_blocked` (Stripe
+  `post_grace_paid` (a target was already paid, or an exit's grace invoice was paid after
+  the cancel and before a void retry: refund it by hand), `void_blocked` (Stripe
   refused the void because of a partial payment: issue a credit note by hand),
   `subscription_missing` (retrieve answered `resource_missing`, usually a key from another
   Stripe account). When a later step fails after such a class was found (for example a

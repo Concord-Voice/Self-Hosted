@@ -202,14 +202,16 @@ type voidWork struct {
 }
 
 // voidWorkFor lists what a recorded decision voids. An exit voids every
-// unpaid invoice; void_post_grace voids those whose service period starts at
-// or after the end of the recorded grace invoice's period.
+// unpaid invoice; its own grace invoice, if paid since the decision (after the
+// cancel, before a failed void's retry), goes to an operator for a refund.
+// void_post_grace voids those whose service period starts at or after the end
+// of the recorded grace invoice's period.
 func voidWorkFor(decision settlementDecision, invoices []*stripe.Invoice, graceInvoiceID string) voidWork {
 	switch decision {
 	case decisionExit:
 		var w voidWork
 		for _, inv := range invoices {
-			w.add(inv, false)
+			w.add(inv, inv.ID == graceInvoiceID)
 		}
 		return w
 	case decisionVoidPostGrace, decisionProrateAnnual:
