@@ -300,6 +300,71 @@ func TestUpsertChannelOverride_VoiceChannelLocksItsChat(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Any-rank bits on a chat (Security#71)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// anyRankMoveDeny400 is the sub_permission_deny refusal of a deny that carries
+// bit 35 (34359738368), by value. invalid_bits names the sub-bit only.
+const anyRankMoveDeny400 = `{"error":"\"Any rank\" permissions cannot be denied","sub_permission_deny":true,"invalid_bits":"34359738368"}`
+
+// anyRankMove is bits 20 and 35, Move Members and its any-rank flag.
+const anyRankMove = rbac.PermMoveMembers | rbac.PermMoveMembersAnyRank
+
+// upsertBits is a user override for the member with the given allow and deny.
+func (f *linkedChatFixture) upsertBits(t *testing.T, actor testhelpers.TestUser, channelID string, allow, deny rbac.Permission) *httptest.ResponseRecorder {
+	t.Helper()
+	body := fmt.Sprintf(`{"target_type":"user","target_id":%q,"allow":%q,"deny":%q}`,
+		f.member.ID, bitsJSON(int64(allow)), bitsJSON(int64(deny)))
+	return f.call(t, f.h.UpsertChannelOverride, http.MethodPut, gin.Params{{Key: "id", Value: channelID}}, actor, body)
+}
+
+// C holds the any-rank bits 33-35 since Security#71, so Stage A passes an
+// allow of bits 20 and 35. The request then reaches the linked-chat refusal and
+// answers its 400, not the catalog 400 Stage A gave before S joined C.
+func TestUpsertChannelOverride_LinkedChat_AnyRankAllow400(t *testing.T) {
+	f := newLinkedChatFixture(t)
+
+	requireLinkedVoiceChat400(t, f.upsertBits(t, f.owner, f.chatID, anyRankMove, 0))
+	assert.Empty(t, f.overrideRows(t, f.chatID), "the refused upsert wrote no row on the chat")
+	assert.Zero(t, f.capture.calls(), "the pool stage refused before any presence capture was prepared")
+}
+
+// A caller without Manage Channels gets the route's existing 403 for the same
+// allow, on the chat and on a text channel alike. The owner's 400 on the chat
+// is the control: an always-403 handler fails it.
+func TestUpsertChannelOverride_LinkedChat_AnyRankAllowUnauthorizedGets403(t *testing.T) {
+	f := newLinkedChatFixture(t)
+
+	requireLinkedVoiceChat400(t, f.upsertBits(t, f.owner, f.chatID, anyRankMove, 0))
+	requirePlainForbidden(t, f.upsertBits(t, f.member, f.chatID, anyRankMove, 0))
+	requirePlainForbidden(t, f.upsertBits(t, f.member, f.textID, anyRankMove, 0))
+	assert.Empty(t, f.overrideRows(t, f.chatID))
+}
+
+// A deny that carries bit 35 answers the sub_permission_deny 400 before any
+// database read. Every caller gets it on every channel ID: the chat, a text
+// channel, and an ID no channel has. A read would answer that last ID with 404,
+// which the control shows. Nothing is written and no capture is prepared.
+func TestUpsertChannelOverride_LinkedChat_AnyRankDeny400(t *testing.T) {
+	f := newLinkedChatFixture(t)
+	unknownID := uuid.NewString()
+
+	w := f.upsert(t, f.owner, unknownID)
+	require.Equal(t, http.StatusNotFound, w.Code, "CONTROL: a request that reads the channel row gets 404: %s", w.Body.String())
+
+	for name, channelID := range map[string]string{"chat": f.chatID, "text": f.textID, "unknown": unknownID} {
+		for _, actor := range []testhelpers.TestUser{f.owner, f.member} {
+			w := f.upsertBits(t, actor, channelID, 0, anyRankMove)
+			require.Equal(t, http.StatusBadRequest, w.Code, "%s: %s", name, w.Body.String())
+			assert.JSONEq(t, anyRankMoveDeny400, w.Body.String(), name)
+		}
+	}
+	assert.Empty(t, f.overrideRows(t, f.chatID), "the refused deny wrote no row on the chat")
+	assert.Empty(t, f.overrideRows(t, f.textID), "the refused deny wrote no row on the text channel")
+	assert.Zero(t, f.capture.calls(), "the deny refusal came before any presence capture was prepared")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Override delete
 // ─────────────────────────────────────────────────────────────────────────────
 

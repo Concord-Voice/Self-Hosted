@@ -1610,11 +1610,11 @@ func TestCleanup_PassAndAuditFailureClasses(t *testing.T) {
 }
 
 // The runner masks each stripped row to its own channel's type set (D-M11,
-// D-M12): a row holding the whole union C keeps C_text on a text or bulletin
-// channel and C_voice on a voice channel, so a voice row loses bit 10 and a
-// non-voice row loses every voice-only bit. T4a's tests cover one voice-only
-// allow on a text row and a voice row that keeps Join Voice; none covers
-// bulletin, the deny column, or bit 10 on a voice row.
+// D-M12): a row holding #452's whole union C, without S, keeps C_text on a
+// text or bulletin channel and #452's C_voice on a voice channel, so a voice
+// row loses bit 10 and a non-voice row loses every voice-only bit. T4a's
+// tests cover one voice-only allow on a text row and a voice row that keeps
+// Join Voice; none covers bulletin, the deny column, or bit 10 on a voice row.
 func TestCleanup_MasksRowToChannelType(t *testing.T) {
 	f := newCleanupFixture(t)
 	bulletin := f.ts.CreateTestChannel(t, f.serverID, "cleanup-bulletin")

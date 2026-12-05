@@ -252,11 +252,15 @@ func TestTypeBits400_DecidedUnderChannelLock(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // Catalog literals from the #452 spec, by value, so no expectation in this
-// package is derived from the code under test. The cleanup tests share them.
+// package is derived from the code under test. The cleanup tests and the
+// engines-agree draws share them. catalogCText is still C_text. catalogCVoice
+// and catalogC are #452's C_voice and C, without the any-rank bits 33-35 (S,
+// Security#71). The fixtures write catalogC into deny columns, and 000211's
+// CHECK refuses a deny that carries S.
 const (
 	catalogCText  = int64(0x4D40FC08) // C_text
-	catalogCVoice = int64(0x5D7FFA08) // C_voice
-	catalogC      = int64(0x5D7FFE08) // C
+	catalogCVoice = int64(0x5D7FFA08) // #452's C_voice, without S
+	catalogC      = int64(0x5D7FFE08) // #452's C, without S
 )
 
 // syncFixture is a server whose @everyone role lacks View Text Channels, so a
@@ -380,7 +384,7 @@ func TestCategorySync_MasksVoiceOnlyForTextChildren_NoViewChange(t *testing.T) {
 		assert.Equal(t, [2]int64{f.viewText | send, attach}, f.rowOn(t, channelID, "user", f.member.ID),
 			"the voice-only bits leave the copy, bit 10 and the other C_text bits stay")
 		assert.Equal(t, [2]int64{catalogCText, catalogCText}, f.rowOn(t, channelID, "role", f.unheld),
-			"a category row holding C copies as C_text")
+			"a category row holding #452's C copies as C_text")
 		assert.True(t, f.memberSees(t, channelID, f.viewText), "the member keeps VIEW")
 		assert.Equal(t, f.bothHolders(), f.keyHolders(t, channelID), "no key is purged")
 	}
@@ -433,7 +437,7 @@ func TestCategorySync_VoiceChildKeepsVoiceBits(t *testing.T) {
 		assert.Equal(t, [2]int64{voiceOnlyAllow | send, voiceOnlyDeny}, f.rowOn(t, channelID, "user", f.member.ID),
 			"every voice-only bit stays, bit 10 leaves the allow and the deny")
 		assert.Equal(t, [2]int64{catalogCVoice, catalogCVoice}, f.rowOn(t, channelID, "role", f.unheld),
-			"a category row holding C copies as C_voice")
+			"a category row holding #452's C copies as #452's C_voice")
 		assert.True(t, f.memberSees(t, channelID, f.viewVc), "the member keeps View Voice")
 		assert.Equal(t, f.bothHolders(), f.keyHolders(t, channelID), "no key is purged")
 	}
@@ -554,9 +558,32 @@ func TestCategoryCopy_KeepsBit3Allow(t *testing.T) {
 // asserted by Go type after decoding into map[string]any.
 const (
 	wireTextSet     = "1296104456"
-	wireVoiceSet    = "1568668168"
-	wireCategorySet = "1568669192"
+	wireVoiceSet    = "61698210312" // C_voice with the any-rank bits 33-35 (Security#71)
+	wireCategorySet = "61698211336" // C with the any-rank bits 33-35 (Security#71)
 )
+
+// A category row holding a voice parent bit together with its any-rank bit
+// (Mute | Mute any rank) copies to a text child with neither: C_text holds
+// neither bit 18 nor any of S. A voice child keeps the row whole. Neither copy
+// may trip the database parent or catalog CHECKs. Regression lock for the
+// per-type mask (Security#71).
+func TestCategorySync_TextChildDropsParentAndAnyRankTogether(t *testing.T) {
+	const muteAndAnyRank = int64(8590196736) // bit 18 | bit 33
+	const parentAndS = int64(1<<18) | int64(rbac.AnyRankPermissions)
+
+	f := newSyncFixture(t)
+	f.seedCategoryUserRow(t, muteAndAnyRank, 0)
+	text := f.child(t, "text", false)
+	voice := f.child(t, "voice", false)
+
+	f.enableSync(t, text)
+	f.enableSync(t, voice)
+
+	assert.Zero(t, f.rowOn(t, text, "user", f.member.ID)[0]&parentAndS,
+		"a text child keeps no bit of Mute | any-rank")
+	assert.Equal(t, [2]int64{muteAndAnyRank, 0}, f.rowOn(t, voice, "user", f.member.ID),
+		"a voice child keeps the whole row")
+}
 
 func getJSONMap(t *testing.T, ts *testhelpers.TestServer, path, token string) map[string]any {
 	t.Helper()

@@ -49,11 +49,11 @@ func TestListServersMFAMask_EnrollmentReadWithOrWithoutAnEnforcingRow(t *testing
 	}
 }
 
-// concreteMinusDangerous is 0x7FFFFFFF &^ 0x4200419B — what an unenrolled
+// concreteMinusDangerous is 0xE7FFFFFFF &^ 0x4200419B — what an unenrolled
 // Administrator or owner is masked to on an enforcing server (rbac
 // package's own mfa_mask_test.go pins the same literal). Local copy: this
 // package cannot import an unexported rbac-package test constant.
-const concreteMinusDangerous = int64(0x3DFFBE64)
+const concreteMinusDangerous = int64(0xE3DFFBE64)
 
 // mfaListServersEnforceServer flips servers.enforce_mfa_dangerous_actions
 // (#3453), mirroring rbac_test's enforceMFA helper for this package.

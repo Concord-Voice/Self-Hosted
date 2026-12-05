@@ -36,8 +36,11 @@ import (
 // grant gates confirm (#3454 X9): a role write or an override allow is gated
 // when it newly confers one of these bits. It is narrower than
 // DangerousPermissions, the set the mask withholds: conferring ManageRoles, for
-// example, hands out no authority the actor could not already exercise.
-const dangerousGrantPermissions = PermAdministrator | PermManageDevResources | PermManageCryptoRotation
+// example, hands out no authority the actor could not already exercise. The
+// voice any-rank sub-permissions are in it (Security#71, D-P2), so setting one
+// asks for a step-up on an enforcing server.
+const dangerousGrantPermissions = PermAdministrator | PermManageDevResources | PermManageCryptoRotation |
+	AnyRankPermissions
 
 // grantsDangerous reports whether writing next over prior newly confers a bit
 // in dangerousGrantPermissions: (next &^ prior) & D ≠ 0. A row that does not
@@ -209,15 +212,22 @@ func isRoleGateError(err error) bool {
 // actor RS4 holds.
 //
 // The same-server predicates match what can confer: the resolver applies a
-// role override only on the role's own server. Both target lookups use
-// (target_type, target_id) indexes.
+// role override only on the role's own server. A linked chat's rows are left
+// out for the same reason: no resolver reads them (#467 I1). Both target
+// lookups use (target_type, target_id) indexes.
+//
+// Each allow is the merged value, inactive_any_rank included (Security#71):
+// an assignment confers a row's set flags whatever their base state, which
+// AssignRole counts for an assigner without Administrator. RS4 is unaffected,
+// since the masked owner set keeps S.
 const roleOverrideAllowsQuery = `
 	SELECT COALESCE(BIT_OR(allow), 0) FROM (
-		SELECT o.allow FROM channel_permission_overrides o
+		SELECT o.allow | o.inactive_any_rank AS allow FROM channel_permission_overrides o
 		JOIN channels c ON c.id = o.channel_id
 		WHERE o.target_type = 'role' AND o.target_id = $1 AND c.server_id = $2
+		  AND c.linked_voice_channel_id IS NULL
 		UNION ALL
-		SELECT o.allow FROM category_permission_overrides o
+		SELECT o.allow | o.inactive_any_rank AS allow FROM category_permission_overrides o
 		JOIN channel_groups g ON g.id = o.category_id
 		WHERE o.target_type = 'role' AND o.target_id = $1 AND g.server_id = $2
 	) AS allows`
@@ -236,7 +246,9 @@ func roleOverrideAllows(ctx context.Context, q rowQuerier, serverID, roleID stri
 // to the masked owner set, MFAMask{Enforcing: true}.Apply(OwnerPermissions),
 // instead of bypassing the subset check. What the assignment confers is the
 // role's own bitfield plus every ALLOW bit its overrides carry
-// (roleOverrideAllowsQuery). A conferral with a bit outside the masked set is
+// (roleOverrideAllowsQuery), less bit 62: AssignRole strips it from the role's
+// channel rows before it writes member_roles (roleChannelConferredBits), and a
+// category row cannot hold it (000209). A conferral with a bit outside the masked set is
 // refused with the enrollment body: the refusal an inline factor would lift.
 // An enrolled owner keeps the bypass and pays no override read. Both reads run
 // on q, the guard's transaction, and a failed read is a 500, never a grant.
@@ -252,7 +264,7 @@ func unenrolledOwnerConferral(ctx context.Context, q rowQuerier, req roleGuardRe
 	if err != nil {
 		return stepup.VerificationFailed(err)
 	}
-	return maskedOwnerConferral(base | allows)
+	return maskedOwnerConferral(base | int64(roleChannelConferredBits(Permission(allows))))
 }
 
 // maskedOwnerConferral refuses conferred when it carries a bit the masked owner
