@@ -133,6 +133,35 @@ func UnsyncedChannelAnyRankTx(ctx context.Context, tx *sql.Tx, channelIDs []stri
 	return Permission(s), nil
 }
 
+// syncedChannelCopiedAnyRankQuery is the copied-rows read: the merged S on a
+// channel's override rows.
+const syncedChannelCopiedAnyRankQuery = `SELECT COALESCE(BIT_OR((allow | inactive_any_rank) & $2::bigint), 0)
+	FROM channel_permission_overrides WHERE channel_id = $1`
+
+// syncedChannelCopiedAnyRankTx is the merged S on the copied rows of a synced
+// channel: the flags that turning sync off makes the channel's own (D-P26,
+// consequence 9). It first locks the channel row FOR UPDATE, the lock the
+// category cascades take, so the two take turns. A missing channel, or one
+// whose sync is already off, is 0, so the idempotent disable takes no verdict.
+func syncedChannelCopiedAnyRankTx(ctx context.Context, tx *sql.Tx, channelID string) (Permission, error) {
+	var synced bool
+	err := tx.QueryRowContext(ctx, `SELECT sync_permissions FROM channels WHERE id = $1 FOR UPDATE`, channelID).Scan(&synced)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("lock channel for sync disable: %w", err)
+	}
+	if !synced {
+		return 0, nil
+	}
+	var s int64
+	if err := tx.QueryRowContext(ctx, syncedChannelCopiedAnyRankQuery, channelID, int64(AnyRankPermissions)).Scan(&s); err != nil {
+		return 0, fmt.Errorf("read synced channel any-rank flags: %w", err)
+	}
+	return Permission(s), nil
+}
+
 // rejectOverrideSubPermissionDeny writes the deny 400 and returns false when
 // the request denies a sub-bit. A sub-permission cannot be denied: a deny of
 // its base permission removes it (D-P5). Both override upserts run it before

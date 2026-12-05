@@ -4589,13 +4589,23 @@ func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID
 
 // disableChannelPermissionSync serializes removal from a category's sync set
 // with category cascades. It intentionally leaves existing overrides intact.
+// The copied rows then become the channel's own, so their merged any-rank
+// flags take the verdict first (Security#71, D-P26, consequence 9).
 func (h *Handler) disableChannelPermissionSync(ctx context.Context, serverID, channelID, userID, tokenEpoch string) (PresenceRecheckPlan, error) {
 	return h.withAuthorityCapture(ctx, serverID, []string{channelID}, nil,
 		func(ctx context.Context, tx *sql.Tx) error {
 			if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
 				return err
 			}
-			if _, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID); err != nil {
+			actorPerms, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID)
+			if err != nil {
+				return err
+			}
+			kept, err := syncedChannelCopiedAnyRankTx(ctx, tx, channelID)
+			if err != nil {
+				return err
+			}
+			if err := RequireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, kept); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE channels SET sync_permissions = FALSE WHERE id = $1`, channelID); err != nil {

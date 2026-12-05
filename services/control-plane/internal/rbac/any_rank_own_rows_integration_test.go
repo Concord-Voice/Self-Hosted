@@ -8,7 +8,8 @@ package rbac_test
 // rows (D-P26, D-P27). Each reads the merged value, so a flag stored in
 // inactive_any_rank counts. Copies onto synced children never take the verdict
 // and never prompt (LF); they carry the inactive column under the per-type
-// mask (D-P30). Sync disable keeps copied flags (consequence 9).
+// mask (D-P30). Sync disable keeps copied flags as the channel's own, so it
+// takes the verdict on them too (consequence 9).
 
 import (
 	"context"
@@ -282,8 +283,10 @@ func TestAnyRankExempt_CategoryUpsertCascade(t *testing.T) {
 	t.Run("enforcing, enrolled, no code", func(t *testing.T) { run(t, newAGFixture(t, ts, true).arFixture) })
 }
 
-// Consequence 9: sync disable keeps the copied rows, flags included; the
-// channel's rows are then its own, and deleting one takes the verdict.
+// Consequence 9: sync disable keeps the copied rows, flags included. The
+// flags become the channel's own, so only the owner or an Administrator may
+// turn sync off over them. Deleting a kept row then takes the verdict.
+// Kills: no verdict on sync disable.
 func TestAnyRankSyncDisable_KeepsCopiedFlags(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newARFixture(t, ts, false)
@@ -292,7 +295,11 @@ func TestAnyRankSyncDisable_KeepsCopiedFlags(t *testing.T) {
 	orSeed(t, ts, ogCategoryParent, categoryID, target, arMutePair, 0, 0)
 	copied := orSeed(t, ts, ogChannelParent, childID, target, arMutePair, 0, 0)
 
-	w := orSetSync(ts, childID, f.mgr.AccessToken, false)
+	arRequireBody(t, orSetSync(ts, childID, f.mgr.AccessToken, false), http.StatusForbidden, arAnyRankBody(arBit33))
+	assert.True(t, orSynced(t, ts, childID), "the refused disable leaves the channel synced")
+	assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, childID, "role", target))
+
+	w := orSetSync(ts, childID, f.admin.AccessToken, false)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.False(t, orSynced(t, ts, childID))
 	assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, childID, "role", target))
@@ -302,6 +309,98 @@ func TestAnyRankSyncDisable_KeepsCopiedFlags(t *testing.T) {
 	w = orDelete(ts, channelOverridePath(childID, copied), f.owner.AccessToken)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.False(t, arChannelRow(t, ts, childID, "role", target).ok)
+}
+
+// The enable-then-disable chain (review finding F17). A member with Manage
+// Channels cannot set Move (any rank) on a channel's own row directly. Turning
+// sync on copies the category's flag in (LF). Turning sync off would keep it as
+// the channel's own, so the disable gets the same 403 and the channel stays
+// synced. The owner's category control still reaches it.
+// Kills: no verdict on sync disable; the disable reading the own-rows query,
+// which is 0 on a synced channel.
+func TestAnyRankSyncDisable_EnableDisableChainRefused(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	categoryID, _ := f.category(t, false)
+	channelID := ts.CreateVoiceChannel(t, f.serverID, "or-chain")
+	assignChannelToCategory(t, ts, channelID, categoryID, false)
+	target := f.role(t, 0, 0)
+	orSeed(t, ts, ogCategoryParent, categoryID, target, arMovePair, 0, 0)
+	copied := arRow{allow: arMovePair, ok: true}
+
+	// The control: the direct write of the same row is refused.
+	w := arPut(ts, channelOverridesPath(channelID), f.mgr.AccessToken, "role", target, arMovePair, 0)
+	arRequireBody(t, w, http.StatusForbidden, arAnyRankBody(arBit35))
+	assert.False(t, arChannelRow(t, ts, channelID, "role", target).ok, "the refused write stored nothing")
+
+	w = orSetSync(ts, channelID, f.mgr.AccessToken, true)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, copied, arChannelRow(t, ts, channelID, "role", target), "the enable copies the flag in")
+
+	arRequireBody(t, orSetSync(ts, channelID, f.mgr.AccessToken, false), http.StatusForbidden, arAnyRankBody(arBit35))
+	assert.True(t, orSynced(t, ts, channelID), "the refused disable leaves the channel synced")
+	assert.Equal(t, copied, arChannelRow(t, ts, channelID, "role", target))
+
+	w = orSetSync(ts, channelID, f.owner.AccessToken, false)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.False(t, orSynced(t, ts, channelID))
+	assert.Equal(t, copied, arChannelRow(t, ts, channelID, "role", target), "the owner's disable keeps the row")
+}
+
+// Sync disable takes the verdict only on the flags it makes the channel's own.
+// A member who is neither the owner nor an Administrator turns sync off on a
+// synced channel whose copies carry no flag. The same member's disable of a
+// channel that is already unsynced is a no-op, even when its own row carries a
+// flag.
+// Kills: an unconditional refusal; a verdict not gated on the locked sync flag.
+func TestAnyRankSyncDisable_NoFlagOrAlreadyUnsynced(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+
+	t.Run("synced, the copies carry no flag", func(t *testing.T) {
+		categoryID, childID := f.category(t, true)
+		target := f.role(t, 0, 0)
+		orSeed(t, ts, ogCategoryParent, categoryID, target, arBit20, 0, 0)
+		orSeed(t, ts, ogChannelParent, childID, target, arBit20, 0, 0)
+		w := orSetSync(ts, childID, f.mgr.AccessToken, false)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.False(t, orSynced(t, ts, childID))
+		assert.Equal(t, arRow{allow: arBit20, ok: true}, arChannelRow(t, ts, childID, "role", target))
+	})
+
+	t.Run("already unsynced, the own row carries a flag", func(t *testing.T) {
+		categoryID, _ := f.category(t, false)
+		channelID := ts.CreateVoiceChannel(t, f.serverID, "or-unsynced")
+		assignChannelToCategory(t, ts, channelID, categoryID, false)
+		target := f.role(t, 0, 0)
+		orSeed(t, ts, ogChannelParent, channelID, target, arMovePair, 0, 0)
+		w := orSetSync(ts, channelID, f.mgr.AccessToken, false)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.False(t, orSynced(t, ts, channelID))
+		assert.Equal(t, arRow{allow: arMovePair, ok: true}, arChannelRow(t, ts, channelID, "role", target))
+	})
+}
+
+// On a server that enforces MFA, an enrolled Administrator turns sync off over
+// copied flags with no step-up code and spends no step-up budget. The effect
+// does not change, so the disable never prompts (LF, D-P32).
+// Kills: a step-up gate on sync disable.
+func TestAnyRankSyncDisable_EnrolledAdministratorNoStepUp(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newAGFixture(t, ts, true)
+	rgEnrollWebAuthn(t, ts.DB, f.admin.ID)
+	invalidatePermCache(t, ts, f.serverID, f.admin.ID)
+	categoryID, childID := f.category(t, true)
+	target := f.role(t, 0, 0)
+	orSeed(t, ts, ogCategoryParent, categoryID, target, arMovePair, 0, 0)
+	orSeed(t, ts, ogChannelParent, childID, target, arMovePair, 0, 0)
+	budget := rgBudget(t, ts.Redis, f.admin.ID)
+
+	w := orSetSync(ts, childID, f.admin.AccessToken, false)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.False(t, orSynced(t, ts, childID))
+	assert.Equal(t, arRow{allow: arMovePair, ok: true}, arChannelRow(t, ts, childID, "role", target))
+	assert.Equal(t, budget, rgBudget(t, ts.Redis, f.admin.ID), "the shared step-up budget is untouched")
 }
 
 // D-P26: a direct server-manager delete of a synced child's copied row takes
@@ -501,10 +600,12 @@ func TestAnyRankSplit_SkippedSplitFailsWith500(t *testing.T) {
 	})
 }
 
-// Consequence 9: sync disable keeps a flag stored in inactive_any_rank, and a
-// non-admin's clear of that row still gets the 403 (the flag counts merged).
-// Kills: sync disable clearing or merging the inactive column; the clear's
-// verdict reading the live column alone.
+// Consequence 9: a flag stored in inactive_any_rank counts like a live one. A
+// non-admin's sync disable over it gets the 403, an Administrator's keeps it,
+// and a non-admin's clear of the kept row still gets the 403.
+// Kills: the disable's read on the allow column alone; sync disable clearing
+// or merging the inactive column; the clear's verdict reading the live column
+// alone.
 func TestAnyRankSyncDisable_KeepsInactiveCopiedFlag(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newARFixture(t, ts, false)
@@ -515,7 +616,11 @@ func TestAnyRankSyncDisable_KeepsInactiveCopiedFlag(t *testing.T) {
 	want := arRow{inactive: arBit33, ok: true}
 	require.Equal(t, want, arChannelRow(t, ts, childID, "role", target), "setup: the copy holds 33 only inactive")
 
-	w := orSetSync(ts, childID, f.mgr.AccessToken, false)
+	arRequireBody(t, orSetSync(ts, childID, f.mgr.AccessToken, false), http.StatusForbidden, arAnyRankBody(arBit33))
+	assert.True(t, orSynced(t, ts, childID), "the refused disable leaves the channel synced")
+	assert.Equal(t, want, arChannelRow(t, ts, childID, "role", target), "the refused disable wrote nothing")
+
+	w := orSetSync(ts, childID, f.admin.AccessToken, false)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.False(t, orSynced(t, ts, childID))
 	assert.Equal(t, want, arChannelRow(t, ts, childID, "role", target), "the copy keeps its inactive flag")
