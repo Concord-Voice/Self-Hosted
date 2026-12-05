@@ -17,9 +17,10 @@ import (
 // Migration 000212 keeps server_muted, server_deafened and a running server
 // timeout across a gap in membership. An AFTER DELETE trigger on server_members
 // and on dm_participants copies a set flag (and, for servers, a timeout that
-// has not passed) into a departed_* table, and a BEFORE INSERT trigger puts it
-// back on the next membership row and deletes the kept row. Cascades from a
-// parent delete keep nothing.
+// has not passed) into a departed_* table. When the deleted row has neither, it
+// deletes the matching kept row instead. A BEFORE INSERT trigger puts a kept
+// row back on the next membership row and deletes it. Cascades from a parent
+// delete keep nothing.
 //
 // Every test reinstalls 000212 from the files on disk (down, then up), so the
 // assertions run against the SQL in this tree and not against whatever an
@@ -205,15 +206,17 @@ func TestMigration000212_UpDownUp(t *testing.T) {
 			WHERE schemaname = current_schema()
 			  AND indexname IN ('idx_departed_server_member_sanctions_user', 'idx_departed_dm_participant_sanctions_user')`))
 		// Four row triggers, enabled, with the right timing and event.
-		// tgtype bits: 1 = ROW, 2 = BEFORE, 4 = INSERT, 8 = DELETE.
+		// tgtype bits: 1 = ROW, 2 = BEFORE, 4 = INSERT, 8 = DELETE. Retain has
+		// no WHEN clause: it must run for every deleted row, because an
+		// unflagged delete drops a kept row and a WHEN clause cannot see it.
 		for _, tc := range []struct {
 			name, table string
 			tgtype      int
 			qual        bool
 		}{
-			{"retain_server_member_sanctions", "server_members", 1 | 8, true},
+			{"retain_server_member_sanctions", "server_members", 1 | 8, false},
 			{"restore_server_member_sanctions", "server_members", 1 | 2 | 4, false},
-			{"retain_dm_participant_sanctions", "dm_participants", 1 | 8, true},
+			{"retain_dm_participant_sanctions", "dm_participants", 1 | 8, false},
 			{"restore_dm_participant_sanctions", "dm_participants", 1 | 2 | 4, false},
 		} {
 			var tgtype int
@@ -505,18 +508,127 @@ func TestMigration000212_RedepartureLiveValuesWin(t *testing.T) {
 	})
 }
 
+// The live row wins even when it has nothing to keep. A sanction cleared on the
+// live row must stay cleared when a stale kept row sits beside it. Deleting a
+// row with no flag and no running timeout deletes the matching kept row and
+// keeps nothing, so rejoin brings nothing back. Where there is no kept row the
+// delete changes nothing, and another member's kept row is never touched.
+func TestMigration000212_ClearedDepartureDropsKeptRow(t *testing.T) {
+	t.Run("server member", func(t *testing.T) {
+		f := newMigration212Fixture(t)
+		owner, cleared, lapsed, plain, departed := f.user(t), f.user(t), f.user(t), f.user(t), f.user(t)
+		server := f.server(t, owner)
+		f.member(t, server, departed, true, false)
+		f.exec(t, `DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, server, departed)
+		_, _, found := f.keptServer(t, server, departed)
+		require.True(t, found, "precondition: another member's kept row in the same server")
+
+		// A moderator cleared every sanction on cleared. lapsed holds only a
+		// timeout that has run out, which is no sanction. plain was never
+		// sanctioned and has no kept row.
+		f.member(t, server, cleared, true, true)
+		f.timeOut(t, server, cleared, "1 day")
+		f.exec(t, `UPDATE server_members SET server_muted = false, server_deafened = false, timed_out_until = NULL
+			WHERE server_id = $1 AND user_id = $2`, server, cleared)
+		f.member(t, server, lapsed, false, false)
+		f.timeOut(t, server, lapsed, "-1 minute")
+		f.member(t, server, plain, false, false)
+		f.exec(t, `INSERT INTO departed_server_member_sanctions (user_id, server_id, server_muted, server_deafened, timed_out_until)
+			VALUES ($1, $3, true, true, now() + interval '30 days'), ($2, $3, true, false, now() + interval '30 days')`,
+			cleared, lapsed, server)
+		// cleared also has a kept row in another server. The delete must keep it.
+		elsewhere := f.server(t, owner)
+		f.member(t, elsewhere, cleared, true, false)
+		f.exec(t, `DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, elsewhere, cleared)
+
+		members := map[string]string{"cleared": cleared, "lapsed": lapsed, "plain": plain}
+		for _, u := range members {
+			f.exec(t, `DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, server, u)
+		}
+		for name, u := range members {
+			_, _, found = f.keptServer(t, server, u)
+			assert.False(t, found, "%s: a delete with nothing to keep leaves no kept row", name)
+		}
+		m, d, found := f.keptServer(t, server, departed)
+		require.True(t, found, "the delete drops only the departing member's kept row")
+		assert.Equal(t, [2]bool{true, false}, [2]bool{m, d})
+		m, d, found = f.keptServer(t, elsewhere, cleared)
+		require.True(t, found, "an unflagged delete in one server keeps the member's kept row in another")
+		assert.Equal(t, [2]bool{true, false}, [2]bool{m, d})
+
+		for name, u := range members {
+			f.ts.AddMemberToServer(t, server, u, "member")
+			m, d = f.memberFlags(t, server, u)
+			assert.Equal(t, [2]bool{false, false}, [2]bool{m, d}, "%s: rejoin brings back no cleared flag", name)
+			assert.False(t, f.memberTimeout(t, server, u).Valid, "%s: rejoin brings back no timeout", name)
+		}
+		assert.Equal(t, 1, f.count(t, `SELECT count(*) FROM departed_server_member_sanctions WHERE server_id = $1`, server),
+			"only the departed member's kept row remains")
+	})
+
+	t.Run("group participant", func(t *testing.T) {
+		f := newMigration212Fixture(t)
+		admin, cleared, plain, departed := f.user(t), f.user(t), f.user(t), f.user(t)
+		conversation := f.group(t, admin, cleared, plain, departed)
+		f.exec(t, `UPDATE dm_participants SET server_muted = true WHERE conversation_id = $1 AND user_id = $2`, conversation, departed)
+		f.exec(t, `DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2`, conversation, departed)
+		_, _, found := f.keptDM(t, conversation, departed)
+		require.True(t, found, "precondition: another participant's kept row in the same group")
+
+		// An admin cleared both sanctions on cleared. plain has no kept row.
+		f.exec(t, `UPDATE dm_participants SET server_muted = true, server_deafened = true
+			WHERE conversation_id = $1 AND user_id = $2`, conversation, cleared)
+		f.exec(t, `UPDATE dm_participants SET server_muted = false, server_deafened = false
+			WHERE conversation_id = $1 AND user_id = $2`, conversation, cleared)
+		f.exec(t, `INSERT INTO departed_dm_participant_sanctions (user_id, conversation_id, server_muted, server_deafened)
+			VALUES ($1, $2, true, true)`, cleared, conversation)
+		// cleared also has a kept row in another group. The delete must keep it.
+		other := f.group(t, admin, cleared, plain)
+		f.exec(t, `UPDATE dm_participants SET server_muted = true WHERE conversation_id = $1 AND user_id = $2`, other, cleared)
+		f.exec(t, `DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2`, other, cleared)
+
+		participants := map[string]string{"cleared": cleared, "plain": plain}
+		for _, u := range participants {
+			f.exec(t, `DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2`, conversation, u)
+		}
+		for name, u := range participants {
+			_, _, found = f.keptDM(t, conversation, u)
+			assert.False(t, found, "%s: a delete with nothing to keep leaves no kept row", name)
+		}
+		m, d, found := f.keptDM(t, conversation, departed)
+		require.True(t, found, "the delete drops only the departing participant's kept row")
+		assert.Equal(t, [2]bool{true, false}, [2]bool{m, d})
+		m, d, found = f.keptDM(t, other, cleared)
+		require.True(t, found, "an unflagged delete in one group keeps the participant's kept row in another")
+		assert.Equal(t, [2]bool{true, false}, [2]bool{m, d})
+
+		for name, u := range participants {
+			f.exec(t, `INSERT INTO dm_participants (conversation_id, user_id, role) VALUES ($1, $2, 'member')`, conversation, u)
+			m, d = f.participantFlags(t, conversation, u)
+			assert.Equal(t, [2]bool{false, false}, [2]bool{m, d}, "%s: re-add brings back no cleared flag", name)
+		}
+		assert.Equal(t, 1, f.count(t, `SELECT count(*) FROM departed_dm_participant_sanctions WHERE conversation_id = $1`, conversation),
+			"only the departed participant's kept row remains")
+	})
+}
+
 // A cascade from a parent delete must neither fail nor keep a row. Without the
 // parent-gone skip, retain inserts a row whose FK points at the deleted parent
-// and the whole delete fails with 23503.
+// and the whole delete fails with 23503. Each case also has an unsanctioned
+// row beside a stale kept row. Retain returns at the parent-gone check for
+// that row too, and the parent's own cascade removes the kept row.
 func TestMigration000212_CascadesKeepNothing(t *testing.T) {
 	t.Run("server delete", func(t *testing.T) {
 		f := newMigration212Fixture(t)
-		owner, live, left, timedOut := f.user(t), f.user(t), f.user(t), f.user(t)
+		owner, live, left, timedOut, cleared := f.user(t), f.user(t), f.user(t), f.user(t), f.user(t)
 		server := f.server(t, owner)
 		f.member(t, server, live, true, false)
 		f.member(t, server, left, true, true)
 		f.member(t, server, timedOut, false, false)
 		f.timeOut(t, server, timedOut, "1 day")
+		f.member(t, server, cleared, false, false)
+		f.exec(t, `INSERT INTO departed_server_member_sanctions (user_id, server_id, server_muted, server_deafened)
+			VALUES ($1, $2, true, false)`, cleared, server)
 		f.exec(t, `DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, server, left)
 		_, _, found := f.keptServer(t, server, left)
 		require.True(t, found, "precondition: a kept row for the server")
@@ -528,12 +640,17 @@ func TestMigration000212_CascadesKeepNothing(t *testing.T) {
 	t.Run("erasure of a muted member", func(t *testing.T) {
 		f := newMigration212Fixture(t)
 		owner, victim := f.user(t), f.user(t)
-		server, other := f.server(t, owner), f.server(t, owner)
+		server, other, cleared := f.server(t, owner), f.server(t, owner), f.server(t, owner)
 		f.member(t, server, victim, true, false)
 		f.member(t, other, victim, true, false)
 		f.exec(t, `DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, other, victim)
-		conversation := f.group(t, owner, victim)
+		f.member(t, cleared, victim, false, false)
+		f.exec(t, `INSERT INTO departed_server_member_sanctions (user_id, server_id, server_muted, server_deafened)
+			VALUES ($1, $2, true, false)`, victim, cleared)
+		conversation, quiet := f.group(t, owner, victim), f.group(t, owner, victim)
 		f.exec(t, `UPDATE dm_participants SET server_muted = true WHERE conversation_id = $1 AND user_id = $2`, conversation, victim)
+		f.exec(t, `INSERT INTO departed_dm_participant_sanctions (user_id, conversation_id, server_muted, server_deafened)
+			VALUES ($1, $2, true, false)`, victim, quiet)
 
 		f.exec(t, `DELETE FROM users WHERE id = $1`, victim)
 		assert.Zero(t, f.count(t, `SELECT count(*) FROM departed_server_member_sanctions WHERE user_id = $1`, victim))
@@ -542,27 +659,36 @@ func TestMigration000212_CascadesKeepNothing(t *testing.T) {
 
 	t.Run("erasure of an owner cascades a muted other member", func(t *testing.T) {
 		f := newMigration212Fixture(t)
-		owner, other, timedOut := f.user(t), f.user(t), f.user(t)
+		owner, other, timedOut, cleared := f.user(t), f.user(t), f.user(t), f.user(t)
 		server := f.server(t, owner)
 		f.member(t, server, other, true, false)
 		f.member(t, server, timedOut, false, false)
 		f.timeOut(t, server, timedOut, "1 day")
-		conversation := f.group(t, owner, other)
+		f.member(t, server, cleared, false, false)
+		conversation := f.group(t, owner, other, cleared)
 		f.exec(t, `UPDATE dm_participants SET server_muted = true WHERE conversation_id = $1 AND user_id = $2`, conversation, other)
+		f.exec(t, `INSERT INTO departed_server_member_sanctions (user_id, server_id, server_muted, server_deafened)
+			VALUES ($1, $2, true, false)`, cleared, server)
+		f.exec(t, `INSERT INTO departed_dm_participant_sanctions (user_id, conversation_id, server_muted, server_deafened)
+			VALUES ($1, $2, true, false)`, cleared, conversation)
 
 		// The other members are alive, so only the server or conversation
 		// check can skip these rows.
 		f.exec(t, `DELETE FROM users WHERE id = $1`, owner)
-		assert.Equal(t, 1, f.count(t, `SELECT count(*) FROM users WHERE id = $1`, other))
-		assert.Zero(t, f.count(t, `SELECT count(*) FROM departed_server_member_sanctions WHERE user_id IN ($1, $2)`, other, timedOut))
-		assert.Zero(t, f.count(t, `SELECT count(*) FROM departed_dm_participant_sanctions WHERE user_id = $1`, other))
+		assert.Equal(t, 2, f.count(t, `SELECT count(*) FROM users WHERE id IN ($1, $2)`, other, cleared))
+		assert.Zero(t, f.count(t, `SELECT count(*) FROM departed_server_member_sanctions WHERE user_id IN ($1, $2, $3)`,
+			other, timedOut, cleared))
+		assert.Zero(t, f.count(t, `SELECT count(*) FROM departed_dm_participant_sanctions WHERE user_id IN ($1, $2)`, other, cleared))
 	})
 
 	t.Run("conversation delete", func(t *testing.T) {
 		f := newMigration212Fixture(t)
-		admin, live, left := f.user(t), f.user(t), f.user(t)
-		conversation := f.group(t, admin, live, left)
-		f.exec(t, `UPDATE dm_participants SET server_muted = true WHERE conversation_id = $1 AND user_id <> $2`, conversation, admin)
+		admin, live, left, cleared := f.user(t), f.user(t), f.user(t), f.user(t)
+		conversation := f.group(t, admin, live, left, cleared)
+		f.exec(t, `UPDATE dm_participants SET server_muted = true WHERE conversation_id = $1 AND user_id IN ($2, $3)`,
+			conversation, live, left)
+		f.exec(t, `INSERT INTO departed_dm_participant_sanctions (user_id, conversation_id, server_muted, server_deafened)
+			VALUES ($1, $2, true, false)`, cleared, conversation)
 		f.exec(t, `DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2`, conversation, left)
 		_, _, found := f.keptDM(t, conversation, left)
 		require.True(t, found, "precondition: a kept row for the conversation")
@@ -594,12 +720,14 @@ func TestMigration000212_CascadesKeepNothing(t *testing.T) {
 // cascade reaches a surviving member's row; a locking read would wait on that
 // member's users row, which another transaction may hold. Owner erasure does
 // not lock a group co-participant who is not in a call, so the DM check needs
-// the same pin as the server one.
+// the same pin as the server one. The unflagged path runs the same check first,
+// so the cleared cases pin it too.
 func TestMigration000212_CascadeSkipTakesNoSurvivingParentLock(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// seed gives owner a server or group with a sanctioned other member and
-		// returns a count query, on that container's id, that the cascade empties.
+		// seed gives owner a server or group with a sanctioned other member, or
+		// an unsanctioned one beside a stale kept row, and returns a count
+		// query, on that container's id, that the cascade empties.
 		seed func(t *testing.T, f *migration212Fixture, owner, other string) (container, remaining string)
 	}{
 		{"server member", func(t *testing.T, f *migration212Fixture, owner, other string) (string, string) {
@@ -611,6 +739,19 @@ func TestMigration000212_CascadeSkipTakesNoSurvivingParentLock(t *testing.T) {
 			conversation := f.group(t, owner, other) // created_by = owner, ON DELETE CASCADE
 			f.exec(t, `UPDATE dm_participants SET server_muted = true WHERE conversation_id = $1 AND user_id = $2`,
 				conversation, other)
+			return conversation, `SELECT count(*) FROM dm_participants WHERE conversation_id = $1`
+		}},
+		{"server member, cleared beside a kept row", func(t *testing.T, f *migration212Fixture, owner, other string) (string, string) {
+			server := f.server(t, owner)
+			f.member(t, server, other, false, false)
+			f.exec(t, `INSERT INTO departed_server_member_sanctions (user_id, server_id, server_muted, server_deafened)
+				VALUES ($1, $2, true, false)`, other, server)
+			return server, `SELECT count(*) FROM server_members WHERE server_id = $1`
+		}},
+		{"group participant, cleared beside a kept row", func(t *testing.T, f *migration212Fixture, owner, other string) (string, string) {
+			conversation := f.group(t, owner, other)
+			f.exec(t, `INSERT INTO departed_dm_participant_sanctions (user_id, conversation_id, server_muted, server_deafened)
+				VALUES ($1, $2, true, false)`, other, conversation)
 			return conversation, `SELECT count(*) FROM dm_participants WHERE conversation_id = $1`
 		}},
 	} {
@@ -637,6 +778,66 @@ func TestMigration000212_CascadeSkipTakesNoSurvivingParentLock(t *testing.T) {
 			require.Zero(t, left, "precondition: the cascade reached the sanctioned row")
 			require.NoError(t, eraser.Rollback())
 			require.NoError(t, holder.Rollback())
+		})
+	}
+}
+
+// Retain checks for a gone parent before it looks at the flags, so a cascade
+// returns before the unflagged path's kept-row delete. Without that order a
+// cascade still keeps nothing, because the parent's own cascade removes the
+// same kept rows, and no row count can tell. The cost shows instead: one
+// kept-table lookup for each deleted membership row. This test counts the
+// lookups a parent delete makes, from the stats of its own transaction.
+func TestMigration000212_CascadeSkipsKeptRowLookup(t *testing.T) {
+	const members = 6
+	for _, tc := range []struct {
+		name, kept string
+		// seed gives owner a server or group with unsanctioned members and
+		// returns the parent delete and the parent id.
+		seed func(t *testing.T, f *migration212Fixture, owner string, users []string) (parentDelete, id string)
+	}{
+		{"server delete", "departed_server_member_sanctions",
+			func(t *testing.T, f *migration212Fixture, owner string, users []string) (string, string) {
+				server := f.server(t, owner)
+				for _, u := range users {
+					f.member(t, server, u, false, false)
+				}
+				return `DELETE FROM servers WHERE id = $1`, server
+			}},
+		{"conversation delete", "departed_dm_participant_sanctions",
+			func(t *testing.T, f *migration212Fixture, owner string, users []string) (string, string) {
+				return `DELETE FROM dm_conversations WHERE id = $1`, f.group(t, append([]string{owner}, users...)...)
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMigration212Fixture(t)
+			owner := f.user(t)
+			users := make([]string, members)
+			for i := range users {
+				users[i] = f.user(t)
+			}
+			parentDelete, id := tc.seed(t, f, owner, users)
+
+			// Stats are flushed only between transactions, so both reads see
+			// the same counters and the difference is this delete's own.
+			tx, err := f.ts.DB.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			lookups := func() int64 {
+				var n int64
+				require.NoError(t, tx.QueryRow(`SELECT seq_scan + COALESCE(idx_scan, 0) FROM pg_stat_xact_user_tables
+					WHERE schemaname = current_schema() AND relname = $1`, tc.kept).Scan(&n))
+				return n
+			}
+			before := lookups()
+			_, err = tx.Exec(parentDelete, id)
+			require.NoError(t, err)
+			// The parent's own ON DELETE CASCADE into the kept table is one lookup.
+			delta := lookups() - before
+			t.Logf("%s lookups during the parent delete: %d", tc.kept, delta)
+			require.GreaterOrEqual(t, delta, int64(1), "the parent's own cascade into %s must be counted, or this test proves nothing", tc.kept)
+			assert.Less(t, delta, int64(members), "a cascade must not look up a kept row for each member")
+			require.NoError(t, tx.Rollback())
 		})
 	}
 }

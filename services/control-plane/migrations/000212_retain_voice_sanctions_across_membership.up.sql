@@ -12,27 +12,42 @@
 --
 -- Like 000146's reject_blocked_dm_participant, these triggers are the backstop
 -- for every writer, including processes still running a pre-000212 binary and
--- direct SQL. AFTER DELETE keeps a set flag or a running timeout; BEFORE INSERT
+-- direct SQL. AFTER DELETE keeps a set flag or a running timeout. BEFORE INSERT
 -- applies it and deletes it. A timeout is kept only while it runs: retain
 -- stores timed_out_until only when it is later than now(), and restore applies
 -- a kept timeout only when it is still later than now(), keeping the later of
--- the kept and the new value. now() is the transaction start, so the WHEN
--- clause and the stored value always agree.
+-- the kept and the new value. now() is the transaction start, so retain's test
+-- and the stored value always agree.
+--
+-- The live row always wins. Direct SQL, or a writer with triggers off (a
+-- data-only restore, or session_replication_role = replica), can leave a kept
+-- row beside a live row. When that live row is deleted with a set flag or a
+-- running timeout, retain overwrites the kept row. When it has neither, retain
+-- deletes the kept row and inserts nothing, because the CHECKs refuse a row
+-- that keeps nothing. So a sanction cleared on the live row stays cleared.
+-- Retain therefore runs for every deleted row and has no WHEN clause: a WHEN
+-- clause cannot read the kept table. On a server delete it runs once per
+-- member and returns after one primary-key read of servers. server_members
+-- already fires one RI trigger per deleted row, for member_roles.
 --
 -- Cascades keep nothing. The retirement sweeper, server delete and account
 -- erasure delete the parent first, so the cascade reaches a membership row
--- whose parent is already gone. Retain sees that and returns. An insert would
--- fail this table's own FK and abort the delete. That check must stay a plain
--- read: a locking read would lock a surviving member's users row inside owner
--- erasure. DeleteGroup and the DM block reconciler's empty-conversation delete
--- remove participants first: retain keeps their flags, and the conversation
--- delete in the same transaction cascades those rows away. Kept rows leave
--- with their parents through ON DELETE CASCADE.
+-- whose parent is already gone. Retain checks that first, for every row, and
+-- returns. An insert would fail this table's own FK and abort the delete. The
+-- unflagged delete would do no harm, because the parent's own cascade removes
+-- the same kept rows, but it would cost one kept-table lookup per row. The
+-- check must stay a plain read: a locking read would lock a surviving member's
+-- users row inside owner erasure. DeleteGroup and the DM block reconciler's
+-- empty-conversation delete remove participants first: retain keeps their
+-- flags, and the conversation delete in the same transaction cascades those
+-- rows away. Kept rows leave with their parents through ON DELETE CASCADE.
 --
 -- Locks. Every explicit removal holds the users row and the server or
--- conversation row before its DELETE, so the kept row's FK checks take no new
--- lock. A new writer that deletes a flagged or timed-out row must do the same.
--- Restore takes
+-- conversation row before its DELETE. So the FK checks of a flagged row's kept
+-- row take no new lock. An unflagged row's kept-row delete takes only that
+-- row's lock, because a delete runs no FK check against its parents. Either
+-- way the kept row is locked after its parents. A new writer that deletes a
+-- membership row must hold the same locks first, flagged or not. Restore takes
 -- the FOR KEY SHARE locks that the new row's own FKs take, users first, BEFORE
 -- it deletes the kept row. So the kept row is always locked after its parents,
 -- the same order as a parent delete's cascade. Restore never raises on a
@@ -86,7 +101,13 @@ BEGIN
        OR NOT EXISTS (SELECT 1 FROM users WHERE id = OLD.user_id) THEN
         RETURN NULL;
     END IF;
-    -- The live row wins over a kept row left from an earlier departure.
+    -- The live row wins over a kept row left from an earlier departure. With
+    -- nothing to keep, drop that kept row. The CHECK refuses an empty one.
+    IF (OLD.server_muted OR OLD.server_deafened OR OLD.timed_out_until > now()) IS NOT TRUE THEN
+        DELETE FROM departed_server_member_sanctions
+        WHERE server_id = OLD.server_id AND user_id = OLD.user_id;
+        RETURN NULL;
+    END IF;
     INSERT INTO departed_server_member_sanctions
         (user_id, server_id, server_muted, server_deafened, timed_out_until)
     VALUES (OLD.user_id, OLD.server_id, OLD.server_muted, OLD.server_deafened,
@@ -124,10 +145,11 @@ BEGIN
 END;
 $$;
 
+-- No WHEN clause: an unflagged delete must reach the kept table, and a WHEN
+-- clause cannot read it.
 CREATE TRIGGER retain_server_member_sanctions
     AFTER DELETE ON server_members
-    FOR EACH ROW WHEN (OLD.server_muted OR OLD.server_deafened OR OLD.timed_out_until > now())
-    EXECUTE FUNCTION retain_server_member_sanctions();
+    FOR EACH ROW EXECUTE FUNCTION retain_server_member_sanctions();
 
 CREATE TRIGGER restore_server_member_sanctions
     BEFORE INSERT ON server_members
@@ -141,7 +163,13 @@ BEGIN
        OR NOT EXISTS (SELECT 1 FROM users WHERE id = OLD.user_id) THEN
         RETURN NULL;
     END IF;
-    -- The live row wins over a kept row left from an earlier departure.
+    -- The live row wins over a kept row left from an earlier departure. With
+    -- nothing to keep, drop that kept row. The CHECK refuses an empty one.
+    IF (OLD.server_muted OR OLD.server_deafened) IS NOT TRUE THEN
+        DELETE FROM departed_dm_participant_sanctions
+        WHERE conversation_id = OLD.conversation_id AND user_id = OLD.user_id;
+        RETURN NULL;
+    END IF;
     INSERT INTO departed_dm_participant_sanctions (user_id, conversation_id, server_muted, server_deafened)
     VALUES (OLD.user_id, OLD.conversation_id, OLD.server_muted, OLD.server_deafened)
     ON CONFLICT (conversation_id, user_id) DO UPDATE
@@ -170,10 +198,10 @@ BEGIN
 END;
 $$;
 
+-- No WHEN clause, as for server_members.
 CREATE TRIGGER retain_dm_participant_sanctions
     AFTER DELETE ON dm_participants
-    FOR EACH ROW WHEN (OLD.server_muted OR OLD.server_deafened)
-    EXECUTE FUNCTION retain_dm_participant_sanctions();
+    FOR EACH ROW EXECUTE FUNCTION retain_dm_participant_sanctions();
 
 -- Sorts after 000146's reject_blocked_dm_participant, so the block guard runs
 -- first (and has already locked the users rows and the conversation).
