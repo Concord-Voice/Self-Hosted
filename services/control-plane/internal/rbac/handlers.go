@@ -3028,9 +3028,12 @@ func (h *Handler) channelOverrideAnyRankVerdictTx(
 		return err
 	}
 	state.priorMerged = mergeAnyRank(prior.allow, prior.inactive)
+	// user_id is canonical by the auth middleware's contract (canonicalUserID).
+	// This call is here for the Security166 static guard, so the other owner
+	// comparisons need no call.
 	actorID, err := requestid.Canonical(req.userID)
 	if err != nil {
-		return err
+		return fmt.Errorf("rbac: canonical actor for any-rank verdict: %w", err)
 	}
 	return overrideAnyRankVerdict(req.request.Allow, state.priorMerged, actorID == g.OwnerID, actorPerms)
 }
