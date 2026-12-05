@@ -247,45 +247,61 @@ func loadRoleEffectiveValues(ctx context.Context, q rowQuerier, serverID, roleID
 	return without, with, ignored, nil
 }
 
+// withOverrideReadTx runs read in one read-only REPEATABLE READ transaction.
+// read writes its own error response and returns false; the transaction then
+// rolls back. When read returns true the transaction commits and the caller
+// writes the 200. A begin or commit failure is a 500. what names the read in
+// the log lines.
+func (h *Handler) withOverrideReadTx(c *gin.Context, what string, read func(ctx context.Context, tx *sql.Tx) bool) bool {
+	ctx := c.Request.Context()
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		h.log.Error("Failed to begin "+what, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		return false
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Warn("Failed to roll back "+what, "error", rbErr)
+		}
+	}()
+	if !read(ctx, tx) {
+		return false
+	}
+	if err := tx.Commit(); err != nil {
+		h.log.Error("Failed to commit "+what, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		return false
+	}
+	return true
+}
+
 // respondEffectiveValues loads the values in one read-only REPEATABLE READ
 // snapshot whose first statement re-checks the scope, so a channel or category
 // deleted after the pool lookup is the route's own 404, and the scope,
 // membership, role and override reads agree. It writes the 200, a 404 or a
 // 500, and no cache entry and no audit row.
 func (h *Handler) respondEffectiveValues(c *gin.Context, serverID string, t effectiveTargetQuery, s effectiveScope) {
-	ctx := c.Request.Context()
-	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
-	if err != nil {
-		h.log.Error("Failed to begin effective permissions read", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
-		return
-	}
-	defer func() {
-		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Warn("Failed to roll back effective permissions read", "error", rbErr)
+	var resp effectiveOverridesResponse
+	ok := h.withOverrideReadTx(c, "effective permissions read", func(ctx context.Context, tx *sql.Tx) bool {
+		var err error
+		resp, err = loadEffectiveValues(ctx, tx, serverID, t, s)
+		switch {
+		case errors.Is(err, errEffectiveScopeNotFound):
+			respondOverrideScopeNotFound(c, s.category)
+		case errors.Is(err, errEffectiveTargetNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": errMsgTargetNotFound, "target_not_found": true})
+		case err != nil:
+			h.log.Error("Failed to compute effective permissions", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		default:
+			return true
 		}
-	}()
-
-	resp, err := loadEffectiveValues(ctx, tx, serverID, t, s)
-	if errors.Is(err, errEffectiveScopeNotFound) {
-		respondOverrideScopeNotFound(c, s.category)
-		return
+		return false
+	})
+	if ok {
+		c.JSON(http.StatusOK, resp)
 	}
-	if errors.Is(err, errEffectiveTargetNotFound) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgTargetNotFound, "target_not_found": true})
-		return
-	}
-	if err != nil {
-		h.log.Error("Failed to compute effective permissions", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		h.log.Error("Failed to commit effective permissions read", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
-		return
-	}
-	c.JSON(http.StatusOK, resp)
 }
 
 // GetChannelOverrideEffective returns a target's values on a channel without

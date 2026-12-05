@@ -2609,64 +2609,54 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 	// the channel, so a channel deleted after the lookup above is a 404, not
 	// an empty list. The type it reads selects the catalog set the response
 	// advertises (#452, D-M11).
-	ctx := c.Request.Context()
-	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
-	if err != nil {
-		h.log.Error("Failed to begin override list read", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
-		return
-	}
-	defer func() {
-		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Warn("Failed to roll back override list read", "error", rbErr)
+	var set Permission
+	overrides := []ChannelOverride{}
+	if !h.withOverrideReadTx(c, "override list read", func(ctx context.Context, tx *sql.Tx) bool {
+		var err error
+		set, err = readOverrideScope(ctx, tx, serverID, effectiveScope{id: channelID})
+		if errors.Is(err, errEffectiveScopeNotFound) {
+			respondOverrideScopeNotFound(c, false)
+			return false
 		}
-	}()
-	set, err := readOverrideScope(ctx, tx, serverID, effectiveScope{id: channelID})
-	if errors.Is(err, errEffectiveScopeNotFound) {
-		respondOverrideScopeNotFound(c, false)
-		return
-	}
-	if err != nil {
-		h.log.Error(errMsgFailedQueryChannel, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
-		return
-	}
+		if err != nil {
+			h.log.Error(errMsgFailedQueryChannel, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+			return false
+		}
 
-	query := `
+		query := `
 		SELECT id, channel_id, target_type, target_id, allow, deny, created_at, updated_at
 		FROM channel_permission_overrides
 		WHERE channel_id = $1
 		ORDER BY target_type, created_at
 	`
 
-	rows, err := tx.QueryContext(ctx, query, channelID)
-	if err != nil {
-		h.log.Error("Failed to query overrides", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
-		return
-	}
-	defer rows.Close() //nolint:errcheck
-
-	overrides := []ChannelOverride{}
-	for rows.Next() {
-		var override ChannelOverride
-		if err := rows.Scan(
-			&override.ID, &override.ChannelID, &override.TargetType, &override.TargetID,
-			&override.Allow, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
-		); err != nil {
-			continue
+		rows, err := tx.QueryContext(ctx, query, channelID)
+		if err != nil {
+			h.log.Error("Failed to query overrides", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+			return false
 		}
-		overrides = append(overrides, override)
-	}
+		defer rows.Close() //nolint:errcheck
 
-	if err := rows.Err(); err != nil {
-		h.log.Error("Failed to iterate overrides", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		h.log.Error("Failed to commit override list read", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		for rows.Next() {
+			var override ChannelOverride
+			if err := rows.Scan(
+				&override.ID, &override.ChannelID, &override.TargetType, &override.TargetID,
+				&override.Allow, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
+			); err != nil {
+				continue
+			}
+			overrides = append(overrides, override)
+		}
+
+		if err := rows.Err(); err != nil {
+			h.log.Error("Failed to iterate overrides", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+			return false
+		}
+		return true
+	}) {
 		return
 	}
 
