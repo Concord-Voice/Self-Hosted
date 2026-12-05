@@ -302,6 +302,55 @@ func TestWireMerge_ComputedPermissionsStayLive(t *testing.T) {
 	assert.Zero(t, perms&arS, "the server list")
 }
 
+// The two effective GETs compute values too, so they carry live bits only. A
+// role storing Move any rank inactive, with a voice-channel row and a category
+// row that each store Mute any rank inactive, reports no bit of S on either
+// endpoint, for the role and for a member holding it, while both list GETs show
+// the flags. The control moves every flag live beside its base bit, and both
+// endpoints then report bits 33 and 35. Kills: an effective read of
+// inactive_any_rank.
+func TestWireMerge_EffectiveOverridesStayLive(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newARFixture(t, ts, false)
+	roleID := f.role(t, 0, arBit35)
+	ts.AssignRoleToUser(t, f.serverID, f.member.ID, roleID)
+	categoryID := createTestCategory(t, ts, f.serverID, "wm-eff-cat")
+	arSeedChannelRow(t, ts, f.voiceID, "role", roleID, 0, arBit33)
+	arSeedCategoryRow(t, ts, categoryID, "role", roleID, 0, arBit33)
+	token := f.owner.AccessToken
+
+	assert.Equal(t, wmInactiveMute, wmListedOverrides(t, ts, channelOverridesPath(f.voiceID), token)[roleID], "the channel list")
+	assert.Equal(t, wmInactiveMute, wmListedOverrides(t, ts, categoryOverridesPath(categoryID), token)[roleID], "the category list")
+
+	paths := map[string]string{"channel": channelEffectivePath(f.voiceID), "category": categoryEffectivePath(categoryID)}
+	targets := [][2]string{{"role", roleID}, {"user", f.member.ID}}
+	values := func(t *testing.T, path, targetType, targetID string) effectiveResult {
+		t.Helper()
+		return decodeEffective(t, ts.DoRequest(http.MethodGet, effectiveURL(path, targetType, targetID), nil, testhelpers.AuthHeaders(token)))
+	}
+	for name, path := range paths {
+		for _, tgt := range targets {
+			got := values(t, path, tgt[0], tgt[1])
+			assert.Zero(t, int64(got.without|got.with)&arS, "%s %s", name, tgt[0])
+		}
+	}
+
+	_, err := ts.DB.Exec(`UPDATE roles SET permissions = $2, inactive_any_rank = 0 WHERE id = $1`, roleID, arMovePair)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`UPDATE channel_permission_overrides SET allow = $2, inactive_any_rank = 0
+		WHERE target_type = 'role' AND target_id = $1`, roleID, arMutePair)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`UPDATE category_permission_overrides SET allow = $2, inactive_any_rank = 0
+		WHERE target_type = 'role' AND target_id = $1`, roleID, arMutePair)
+	require.NoError(t, err)
+	for name, path := range paths {
+		for _, tgt := range targets {
+			got := values(t, path, tgt[0], tgt[1])
+			assert.Equal(t, arBit33|arBit35, int64(got.with)&(arBit33|arBit35), "CONTROL: %s %s reads the live flags", name, tgt[0])
+		}
+	}
+}
+
 // I13 at the channel-scope resolver entry points TestAnyRankInactive_NoCrossRowPairing
 // does not call: an inactive flag never pairs with its base permission from
 // another row. Each case then moves the flag into the live column of the same

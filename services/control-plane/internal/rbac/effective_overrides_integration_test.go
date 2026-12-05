@@ -24,12 +24,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 )
 
-// anyRankSeedMask is bits 33-35 (the voice any-rank bits). Seeded
-// override rows clear it, so they meet SH PR 1's CHECKs on either side of it;
-// before SH PR 1 widens the voice set the clear is a no-op. Once SH PR 1 is in
-// the stack it may be replaced by rbac.AnyRankPermissions.
-const anyRankSeedMask = 0xE00000000
-
 const (
 	effInvalidTargetBody  = `{"error":"Invalid target"}`
 	effTargetNotFoundBody = `{"error":"Target not found","target_not_found":true}`
@@ -167,7 +161,7 @@ func invalidTargetQueries(id string) map[string]string {
 // GET /channels/{id}/overrides/effective
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Authorize before reveal (§7.3 step 3): a caller the list GET refuses gets
+// Authorize before reveal: a caller the list GET refuses gets
 // its exact 403, and no statement carrying the target id runs. The owner on the
 // same armed hook is the CONTROL that the hook sees the target read at all.
 func TestEffectiveOverrides_Channel_UnauthorizedCallerRefusedBeforeTargetRead(t *testing.T) {
@@ -427,7 +421,7 @@ func TestEffectiveOverrides_Channel_ValuesStayInsideTypeSet(t *testing.T) {
 	f := newEffFixture(t, ts)
 	x := ts.CreateTestChannel(t, f.serverID, "eff-text")
 	const stored = 60131378176 // ViewText | Mute | Deafen | Move | bits 33-35
-	require.Equal(t, int64(rbac.PermViewTextChannels|rbac.PermMuteMembers|rbac.PermDeafenMembers|rbac.PermMoveMembers)|anyRankSeedMask, int64(stored))
+	require.Equal(t, int64(rbac.PermViewTextChannels|rbac.PermMuteMembers|rbac.PermDeafenMembers|rbac.PermMoveMembers|rbac.AnyRankPermissions), int64(stored))
 	r := ts.CreateTestRole(t, f.serverID, "wide", 5, stored)
 	holder := f.addMember(t, r)
 
@@ -470,32 +464,119 @@ func TestEffectiveOverrides_Channel_TemporaryMoveGrantIsTheUserLayer(t *testing.
 	assert.NotEqual(t, got.without, got.with, "the grant's bits are not already held")
 }
 
-// For every stored row on a channel, with_override == (without | allow) &^ deny,
-// and without_override equals a value computed here from the seeded roles and
-// rows, so an error the resolver makes in both values still fails.
-func TestEffectiveOverrides_Channel_ClientFormulaHoldsForEveryStoredRow(t *testing.T) {
+// liveAllow is the client formula's rule for a row's allow as the list GET
+// returns it: drop each any-rank flag (bits 33-35) whose base permission
+// (bits 18-20) is off in that same allow. Written out here, not taken from the
+// package, so the documented expression itself is what the test checks.
+func liveAllow(allow rbac.Permission) rbac.Permission {
+	return allow &^ (allow & (((^allow >> 18) & 7) << 33))
+}
+
+// listedRow is one row of a list GET, as a client reads it.
+type listedRow struct {
+	targetType, targetID string
+	allow, deny          rbac.Permission
+}
+
+func listedRows(t *testing.T, f effFixture, path string) []listedRow {
+	t.Helper()
+	var body struct {
+		Overrides []struct {
+			TargetType string `json:"target_type"`
+			TargetID   string `json:"target_id"`
+			Allow      string `json:"allow"`
+			Deny       string `json:"deny"`
+		} `json:"overrides"`
+	}
+	w := f.get(path, f.owner.AccessToken)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	testhelpers.ParseJSON(t, w, &body)
+	rows := make([]listedRow, 0, len(body.Overrides))
+	for _, o := range body.Overrides {
+		rows = append(rows, listedRow{
+			targetType: o.TargetType,
+			targetID:   o.TargetID,
+			allow:      wireBits(t, o.Allow, "allow"),
+			deny:       wireBits(t, o.Deny, "deny"),
+		})
+	}
+	return rows
+}
+
+// formulaScope is one place a stored row lives: a voice channel or a category.
+type formulaScope struct {
+	set       rbac.Permission
+	insertSQL string
+	create    func(t *testing.T, ts *testhelpers.TestServer, serverID string) string
+	listPath  func(id string) string
+	effective func(f effFixture, t *testing.T, id, targetType, targetID string) effectiveResult
+}
+
+// For every stored row on a voice channel and on a category, with_override ==
+// (without | live) &^ deny, with allow as the list GET returns it, and
+// without_override equals a value computed here from the seeded roles and
+// rows, so an error the resolver makes in both values still fails. A seeded
+// allow may carry bits 33-35: a flag whose base bit is off beside it is stored
+// inactive, as the write paths store it, so some rows hold a flag inactive and
+// some live. A deny never carries them, because the write paths refuse it.
+func TestEffectiveOverrides_ClientFormulaHoldsForEveryStoredRow(t *testing.T) {
+	scopes := map[string]formulaScope{
+		"channel": {
+			set: vsetBits,
+			insertSQL: `INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny, inactive_any_rank)
+				VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			create: func(t *testing.T, ts *testhelpers.TestServer, serverID string) string {
+				return ts.CreateVoiceChannel(t, serverID, "eff-formula")
+			},
+			listPath:  channelOverridesPath,
+			effective: effFixture.channel,
+		},
+		"category": {
+			set: rbac.ChannelOverridablePermissions,
+			insertSQL: `INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny, inactive_any_rank)
+				VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			create: func(t *testing.T, ts *testhelpers.TestServer, serverID string) string {
+				return createTestCategory(t, ts, serverID, "eff-formula-cat")
+			},
+			listPath:  categoryOverridesPath,
+			effective: effFixture.category,
+		},
+	}
+	for name, sc := range scopes {
+		t.Run(name, func(t *testing.T) { checkClientFormula(t, sc) })
+	}
+}
+
+func checkClientFormula(t *testing.T, sc formulaScope) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newEffFixture(t, ts)
-	x := ts.CreateVoiceChannel(t, f.serverID, "eff-formula")
+	x := sc.create(t, ts, f.serverID)
 	//nolint:gosec // G404: a fixed seed makes the seeded rows reproducible; this is not security randomness.
 	rng := rand.New(rand.NewPCG(71, 452))
-	rowBits := func() int64 { return int64((rbac.Permission(rng.Int64()) & vsetBits) &^ anyRankSeedMask) }
+	seed := func(targetType, targetID string) {
+		t.Helper()
+		allow := rbac.Permission(rng.Int64()) & sc.set
+		live := liveAllow(allow)
+		deny := (rbac.Permission(rng.Int64()) & sc.set) &^ rbac.AnyRankPermissions
+		_, err := ts.DB.Exec(sc.insertSQL, uuid.NewString(), x, targetType, targetID, int64(live), int64(deny), int64(allow&^live))
+		require.NoError(t, err)
+	}
 
-	// @all holds no bit of the voice set and each role few of them, so the
-	// role rows decide most of a member's value: an error in how the rows
-	// combine then changes it.
+	// @all holds no bit of the set and each role few of them, so the role rows
+	// decide most of a member's value: an error in how the rows combine then
+	// changes it.
 	everyone, _ := f.defaultRole(t)
-	_, err := ts.DB.Exec(`UPDATE roles SET permissions = permissions & ~$2::bigint WHERE id = $1`, everyone, int64(vsetBits))
+	_, err := ts.DB.Exec(`UPDATE roles SET permissions = permissions & ~$2::bigint WHERE id = $1`, everyone, int64(sc.set))
 	require.NoError(t, err)
 	_, b := f.defaultRole(t)
 	rolePerms := map[string]rbac.Permission{everyone: b}
-	ts.CreateChannelOverride(t, x, "role", everyone, rowBits(), rowBits())
+	seed("role", everyone)
 	roles := make([]string, 3)
 	for i := range roles {
-		perms := (rbac.Permission(rng.Int64()&rng.Int64()&rng.Int64()) &^ rbac.PermAdministrator) &^ anyRankSeedMask
+		perms := (rbac.Permission(rng.Int64()&rng.Int64()&rng.Int64()) &^ rbac.PermAdministrator) &^ rbac.AnyRankPermissions
 		roles[i] = ts.CreateTestRole(t, f.serverID, "formula-"+strconv.Itoa(i), 5+i, int64(perms))
 		rolePerms[roles[i]] = perms
-		ts.CreateChannelOverride(t, x, "role", roles[i], rowBits(), rowBits())
+		seed("role", roles[i])
 	}
 	heldBy := map[string][]string{}
 	layered := 0
@@ -511,52 +592,85 @@ func TestEffectiveOverrides_Channel_ClientFormulaHoldsForEveryStoredRow(t *testi
 		if len(held) > 0 {
 			layered++
 		}
-		ts.CreateChannelOverride(t, x, "user", m.ID, rowBits(), rowBits())
+		seed("user", m.ID)
 	}
 	require.Positive(t, layered, "some member must hold a role row beside @all's, so the role layers combine")
 
-	type storedRow struct {
-		targetType, targetID string
-		allow, deny          rbac.Permission
-	}
-	var stored []storedRow
-	rows, err := ts.DB.Query(`SELECT target_type, target_id, allow, deny FROM channel_permission_overrides WHERE channel_id = $1`, x)
-	require.NoError(t, err)
-	for rows.Next() {
-		var r storedRow
-		require.NoError(t, rows.Scan(&r.targetType, &r.targetID, &r.allow, &r.deny))
-		stored = append(stored, r)
-	}
-	require.NoError(t, rows.Err())
-	require.NoError(t, rows.Close())
+	stored := listedRows(t, f, sc.listPath(x))
 	require.Len(t, stored, 10, "@all, 3 role rows and 6 member rows")
-	rowOf := make(map[string]storedRow, len(stored))
+	rowOf := make(map[string]listedRow, len(stored))
+	inactiveRows, liveFlagRows := 0, 0
 	for _, r := range stored {
 		rowOf[r.targetID] = r
+		if liveAllow(r.allow) != r.allow {
+			inactiveRows++
+		}
+		if liveAllow(r.allow)&rbac.AnyRankPermissions != 0 {
+			liveFlagRows++
+		}
 	}
+	require.Positive(t, inactiveRows, "some row must store a flag inactive, or the live rule is never exercised")
+	require.Positive(t, liveFlagRows, "some row must hold a flag live, or a formula that drops every flag would pass")
 
 	// wantWithout is a target's value without its own row. A role's is its own
 	// baseline. A member's is the BIT_OR of @all and the held roles, then the
-	// allows and the denies of those roles' rows.
-	wantWithout := func(r storedRow) rbac.Permission {
+	// live allows and the denies of those roles' rows.
+	wantWithout := func(r listedRow) rbac.Permission {
 		if r.targetType == "role" {
-			return rolePerms[r.targetID] & vsetBits
+			return rolePerms[r.targetID] & sc.set
 		}
-		raw, roleAllow, roleDeny := b, rowOf[everyone].allow, rowOf[everyone].deny
+		raw, roleAllow, roleDeny := b, liveAllow(rowOf[everyone].allow), rowOf[everyone].deny
 		for _, h := range heldBy[r.targetID] {
 			raw |= rolePerms[h]
-			roleAllow |= rowOf[h].allow
+			roleAllow |= liveAllow(rowOf[h].allow)
 			roleDeny |= rowOf[h].deny
 		}
-		return ((raw | roleAllow) &^ roleDeny) & vsetBits
+		return ((raw | roleAllow) &^ roleDeny) & sc.set
 	}
 
 	for _, r := range stored {
-		got := f.channel(t, x, r.targetType, r.targetID)
+		got := sc.effective(f, t, x, r.targetType, r.targetID)
 		assert.False(t, got.ignored, "%s %s", r.targetType, r.targetID)
 		assert.Equal(t, wantWithout(r), got.without, "independent without_override: %s %s", r.targetType, r.targetID)
-		assert.Equal(t, (got.without|r.allow)&^r.deny, got.with, "%s %s", r.targetType, r.targetID)
+		assert.Equal(t, (got.without|liveAllow(r.allow))&^r.deny, got.with, "%s %s", r.targetType, r.targetID)
 	}
+}
+
+// At the effective endpoint, an inactive flag never pairs with its base
+// permission from another role. Member T holds role A with Move Members live
+// and role B with only Move any rank, stored inactive; T's own row on voice X
+// allows Speak. Both of T's values carry bit 20 and not bit 35, and role B's
+// carry no bit of S. The control moves B's flag live beside its base bit, and
+// both targets then report bit 35. Kills: an effective read of
+// inactive_any_rank.
+func TestEffectiveOverrides_Channel_InactiveFlagNeverPairs(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	x := ts.CreateVoiceChannel(t, f.serverID, "eff-i13")
+	roleA := ts.CreateTestRole(t, f.serverID, "i13-a", 5, int64(rbac.PermMoveMembers))
+	roleB := uuid.NewString()
+	_, err := ts.DB.Exec(`INSERT INTO roles (id, server_id, name, position, permissions, inactive_any_rank, is_default, is_managed)
+		VALUES ($1, $2, 'i13-b', 6, 0, $3, FALSE, FALSE)`, roleB, f.serverID, int64(rbac.PermMoveMembersAnyRank))
+	require.NoError(t, err)
+	target := f.addMember(t, roleA, roleB)
+	ts.CreateChannelOverride(t, x, "user", target.ID, int64(rbac.PermSpeak), 0)
+
+	member := f.channel(t, x, "user", target.ID)
+	assert.NotZero(t, member.without&rbac.PermMoveMembers, "without_override carries bit 20")
+	assert.NotZero(t, member.with&rbac.PermMoveMembers, "with_override carries bit 20")
+	assert.Zero(t, (member.without|member.with)&rbac.PermMoveMembersAnyRank, "the inactive flag never pairs with role A's bit 20")
+	assert.NotZero(t, member.with&rbac.PermSpeak, "CONTROL: T's own row applies")
+	role := f.channel(t, x, "role", roleB)
+	assert.Zero(t, (role.without|role.with)&rbac.AnyRankPermissions, "role B carries no bit of S")
+
+	_, err = ts.DB.Exec(`UPDATE roles SET permissions = $2, inactive_any_rank = 0 WHERE id = $1`,
+		roleB, int64(rbac.PermMoveMembers|rbac.PermMoveMembersAnyRank))
+	require.NoError(t, err)
+	member = f.channel(t, x, "user", target.ID)
+	assert.NotZero(t, member.without&rbac.PermMoveMembersAnyRank, "CONTROL: a live flag reaches without_override")
+	assert.NotZero(t, member.with&rbac.PermMoveMembersAnyRank, "CONTROL: a live flag reaches with_override")
+	role = f.channel(t, x, "role", roleB)
+	assert.NotZero(t, role.without&role.with&rbac.PermMoveMembersAnyRank, "CONTROL: role B's live flag is reported")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -782,7 +896,7 @@ func TestEffectiveOverrides_Channel_ReadsShareOneSnapshot(t *testing.T) {
 	assert.NotZero(t, got.with&rbac.PermMuteMembers, "CONTROL: the rewritten row is read now")
 }
 
-// A linked chat has no permissions of its own (#467, D8): its values are its
+// A linked chat has no permissions of its own (#467): its values are its
 // voice channel's, so the endpoint refuses it with the override writes' 400.
 // The refusal comes after the list GET's authorization, so a caller without
 // access gets the 403 and cannot tell which channel is a chat.

@@ -52,8 +52,10 @@ func TestEffectiveRoleValues_AdministratorRoleIgnoresOverrides(t *testing.T) {
 }
 
 // TestEffectiveValues_ClientDraftFormula_Property pins what the client relies
-// on (§7.3): the edited row is the last layer applied, so with_override is
+// on: the edited row is the last layer applied, so with_override is
 // always (without_override | allow) &^ deny, and neither value leaves the set.
+// allow here is the live column the resolver reads; the wire's merged allow
+// is covered by TestEffectiveOverrides_ClientFormulaHoldsForEveryStoredRow.
 func TestEffectiveValues_ClientDraftFormula_Property(t *testing.T) {
 	//nolint:gosec // G404: a fixed seed makes the property test reproducible; this is not security randomness.
 	r := rand.New(rand.NewPCG(71, 3))
