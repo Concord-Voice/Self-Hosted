@@ -1009,7 +1009,7 @@ func (h *Handler) authorizeCreateRoleTx(ctx context.Context, tx *sql.Tx, serverI
 		return err
 	}
 	if invalid := anyRankChangeVerdict(anyRankChanged(requested, 0), userID == ownerID, actorPerms); invalid != 0 {
-		return AnyRankRefusal{Invalid: invalid}
+		return anyRankRefusal{Invalid: invalid}
 	}
 	return nil
 }
@@ -2823,7 +2823,7 @@ func (h *Handler) respondCredentialEpochError(c *gin.Context, err error) bool {
 
 func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, channelID string, state channelOverrideWriteState, err error) {
 	var invalidForType errOverrideBitsInvalidForChannelType
-	var anyRank AnyRankRefusal
+	var anyRank anyRankRefusal
 	switch {
 	case isRoleGateError(err):
 		// First: a gate or RS5 refusal carries its own status and body (#3454 §7).
@@ -2838,7 +2838,7 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 	case errors.Is(err, errEscalationDenied):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 	case errors.As(err, &anyRank):
-		RespondAnyRankRequiresAdministrator(c, anyRank.Invalid)
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, errForeignRoleTarget):
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgForeignRoleTarget})
 	case errors.Is(err, errLinkedVoiceChat):
@@ -3210,7 +3210,7 @@ func (h *Handler) decideDelegatedUpsertTx(
 // delegate holds no server-wide authority, so only a change to the merged
 // any-rank bits resolves the actor's masked server-scope permissions, on tx,
 // never the channel-scope value the delegated check read (RBACD 7), and asks
-// RequireAnyRankChangeTx.
+// requireAnyRankChangeTx.
 func (h *Handler) delegatedAnyRankChangeTx(ctx context.Context, tx *sql.Tx, serverID, userID string, changed Permission) error {
 	if changed == 0 {
 		return nil
@@ -3219,7 +3219,7 @@ func (h *Handler) delegatedAnyRankChangeTx(ctx context.Context, tx *sql.Tx, serv
 	if err != nil {
 		return err
 	}
-	return RequireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, changed)
+	return requireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, changed)
 }
 
 // lockChannelOverrideAuthorityQuery locks the channel and, when it is a voice
@@ -3429,7 +3429,7 @@ func (h *Handler) respondChannelOverrideDeleteError(
 	c *gin.Context, serverID, channelID string, administratorStrips []administratorOverrideStrip, err error,
 ) {
 	var stepErr *stepup.Error
-	var anyRank AnyRankRefusal
+	var anyRank anyRankRefusal
 	switch {
 	case h.respondCredentialEpochError(c, err):
 	case errors.As(err, &stepErr):
@@ -3437,7 +3437,7 @@ func (h *Handler) respondChannelOverrideDeleteError(
 	case errors.Is(err, errManageChannelsDenied), errors.Is(err, ErrNotMember), errors.Is(err, errDelegatedOverrideRefused):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
 	case errors.As(err, &anyRank):
-		RespondAnyRankRequiresAdministrator(c, anyRank.Invalid)
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, errChannelOverrideSynced):
 		respondChannelOverrideSynced(c)
 	case errors.Is(err, errLinkedVoiceChat):
@@ -3665,7 +3665,7 @@ func (h *Handler) respondCategoryOverrideWriteError(
 	channelIDs []string,
 	administratorStrips []administratorOverrideStrip,
 ) {
-	var anyRank AnyRankRefusal
+	var anyRank anyRankRefusal
 	switch {
 	case isRoleGateError(err):
 		// First: a gate or RS5 refusal carries its own status and body (#3454 §7).
@@ -3677,7 +3677,7 @@ func (h *Handler) respondCategoryOverrideWriteError(
 	case errors.Is(err, errEscalationDenied):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 	case errors.As(err, &anyRank):
-		RespondAnyRankRequiresAdministrator(c, anyRank.Invalid)
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, errForeignRoleTarget):
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgForeignRoleTarget})
 	default:
@@ -4073,12 +4073,12 @@ func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, 
 	if h.respondCredentialEpochError(c, err) {
 		return
 	}
-	var anyRank AnyRankRefusal
+	var anyRank anyRankRefusal
 	switch {
 	case errors.Is(err, errManageChannelsDenied), errors.Is(err, ErrNotMember):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
 	case errors.As(err, &anyRank):
-		RespondAnyRankRequiresAdministrator(c, anyRank.Invalid)
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, sql.ErrNoRows):
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgOverrideNotFound})
 	default:
@@ -4120,7 +4120,7 @@ func (h *Handler) deleteChannelOverrideTx(
 	}
 	// Security#71 (D-P26): deleting the row clears its flags, read merged
 	// under the row lock, after the move-grant 409.
-	if err := RequireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, row.bits.allow&AnyRankPermissions); err != nil {
+	if err := requireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, row.bits.allow&AnyRankPermissions); err != nil {
 		return nil, nil, nil, err
 	}
 	*deleted = deletedChannelOverride{row: row, authority: AuthorityServer}
@@ -4377,9 +4377,9 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 		respondLinkedVoiceChat(c)
 		return
 	}
-	var anyRank AnyRankRefusal
+	var anyRank anyRankRefusal
 	if errors.As(err, &anyRank) {
-		RespondAnyRankRequiresAdministrator(c, anyRank.Invalid)
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 		return
 	}
 	if req.syncPermissions && errors.Is(err, errTemporaryChannelOverrideManaged) {
@@ -4513,11 +4513,11 @@ func (h *Handler) enableChannelPermissionSyncTx(
 	// Security#71 (D-P26, LF): turning sync on deletes the channel's own rows,
 	// so their merged flags take the verdict, read under the channel lock
 	// before the flag flips. The copy-in adds nothing.
-	ownAnyRank, err := UnsyncedChannelAnyRankTx(ctx, tx, []string{req.channelID})
+	ownAnyRank, err := unsyncedChannelAnyRankTx(ctx, tx, []string{req.channelID})
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := RequireAnyRankChangeTx(ctx, tx, req.serverID, req.userID, actorPerms, ownAnyRank); err != nil {
+	if err := requireAnyRankChangeTx(ctx, tx, req.serverID, req.userID, actorPerms, ownAnyRank); err != nil {
 		return nil, nil, err
 	}
 	return h.FencePostStateLossTx(ctx, tx, req.serverID, req.userID, []string{req.channelID}, func() error {
@@ -4608,7 +4608,7 @@ func (h *Handler) disableChannelPermissionSync(ctx context.Context, serverID, ch
 			if err != nil {
 				return err
 			}
-			if err := RequireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, kept); err != nil {
+			if err := requireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, kept); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE channels SET sync_permissions = FALSE WHERE id = $1`, channelID); err != nil {
@@ -4681,7 +4681,7 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			}
 			// Security#71 (D-P26, LF): the category row's own merged flags
 			// take the verdict; the child cascade deletes copies.
-			if err := RequireAnyRankChangeTx(ctx, tx, authority.serverID, authority.userID, actorPerms, locked.anyRank); err != nil {
+			if err := requireAnyRankChangeTx(ctx, tx, authority.serverID, authority.userID, actorPerms, locked.anyRank); err != nil {
 				return err
 			}
 			var fenceErr error

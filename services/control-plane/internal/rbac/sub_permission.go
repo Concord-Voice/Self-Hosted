@@ -67,16 +67,16 @@ func anyRankChangeVerdict(changed Permission, isOwner bool, actorPerms Permissio
 	return changed
 }
 
-// AnyRankRefusal is the verdict's refusal. Invalid is the changed sub-bits,
+// anyRankRefusal is the verdict's refusal. Invalid is the changed sub-bits,
 // which the 403 reports.
-type AnyRankRefusal struct{ Invalid Permission }
+type anyRankRefusal struct{ Invalid Permission }
 
-func (e AnyRankRefusal) Error() string {
+func (e anyRankRefusal) Error() string {
 	return "rbac: any-rank change needs the owner or an Administrator"
 }
 
-// RespondAnyRankRequiresAdministrator writes the verdict's 403.
-func RespondAnyRankRequiresAdministrator(c *gin.Context, invalid Permission) {
+// respondAnyRankRequiresAdministrator writes the verdict's 403.
+func respondAnyRankRequiresAdministrator(c *gin.Context, invalid Permission) {
 	c.JSON(http.StatusForbidden, gin.H{
 		"error":                           errMsgAnyRankRequiresAdministrator,
 		"any_rank_requires_administrator": true,
@@ -89,13 +89,13 @@ func RespondAnyRankRequiresAdministrator(c *gin.Context, invalid Permission) {
 // reads, not a row the write changes.
 const anyRankOwnerQuery = `SELECT owner_id FROM servers WHERE id = $1`
 
-// RequireAnyRankChangeTx is the verdict for a route that holds no owner
+// requireAnyRankChangeTx is the verdict for a route that holds no owner
 // identity: nil when changed is 0 or actorPerms carries Administrator, else
-// nil for the owner and AnyRankRefusal for anyone else. A missing servers row
+// nil for the owner and anyRankRefusal for anyone else. A missing servers row
 // reads as no owner and refuses. actorPerms is the masked server-scope value
 // from ResolveServerPermissionsTx; a caller holding only a channel-scope value
 // resolves it on tx, and only when changed is not 0.
-func RequireAnyRankChangeTx(ctx context.Context, tx *sql.Tx, serverID, actorID string, actorPerms, changed Permission) error {
+func requireAnyRankChangeTx(ctx context.Context, tx *sql.Tx, serverID, actorID string, actorPerms, changed Permission) error {
 	if anyRankChangeVerdict(changed, false, actorPerms) == 0 {
 		return nil
 	}
@@ -104,7 +104,7 @@ func RequireAnyRankChangeTx(ctx context.Context, tx *sql.Tx, serverID, actorID s
 		return fmt.Errorf("rbac: read server owner for any-rank verdict: %w", err)
 	}
 	if invalid := anyRankChangeVerdict(changed, ownerID.Valid && ownerID.String == actorID, actorPerms); invalid != 0 {
-		return AnyRankRefusal{Invalid: invalid}
+		return anyRankRefusal{Invalid: invalid}
 	}
 	return nil
 }
@@ -117,11 +117,11 @@ const unsyncedChannelAnyRankQuery = `SELECT COALESCE(BIT_OR((cpo.allow | cpo.ina
 	JOIN channels ch ON ch.id = cpo.channel_id
 	WHERE cpo.channel_id = ANY($1::uuid[]) AND NOT ch.sync_permissions`
 
-// UnsyncedChannelAnyRankTx is the merged S on the own rows of the unsynced
+// unsyncedChannelAnyRankTx is the merged S on the own rows of the unsynced
 // channels among channelIDs: the flags a write that deletes those rows, by
 // turning sync on, removes (D-P26, LF). Callers read it before the write flips
 // sync, with the channels locked. An empty list is 0 and sends no statement.
-func UnsyncedChannelAnyRankTx(ctx context.Context, tx *sql.Tx, channelIDs []string) (Permission, error) {
+func unsyncedChannelAnyRankTx(ctx context.Context, tx *sql.Tx, channelIDs []string) (Permission, error) {
 	if len(channelIDs) == 0 {
 		return 0, nil
 	}
@@ -215,7 +215,7 @@ func readOverridePriorRowTx(ctx context.Context, tx *sql.Tx, query string, args 
 // requested allow (merged, as sent) against the stored row's merged allow.
 func overrideAnyRankVerdict(requestedAllow, priorMerged int64, isOwner bool, actorPerms Permission) error {
 	if invalid := anyRankChangeVerdict(anyRankChanged(requestedAllow, priorMerged), isOwner, actorPerms); invalid != 0 {
-		return AnyRankRefusal{Invalid: invalid}
+		return anyRankRefusal{Invalid: invalid}
 	}
 	return nil
 }

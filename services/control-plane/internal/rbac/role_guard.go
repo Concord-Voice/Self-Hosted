@@ -394,7 +394,7 @@ func roleAnyRankVerdict(mode conferredMode, requested int64, res roleGuardResult
 	}
 	changed := anyRankChanged(requested, mergeAnyRank(res.Permissions, res.InactiveAnyRank))
 	if invalid := anyRankChangeVerdict(changed, false, actorPerms); invalid != 0 {
-		return AnyRankRefusal{Invalid: invalid}
+		return anyRankRefusal{Invalid: invalid}
 	}
 	return nil
 }
@@ -588,7 +588,7 @@ func isGuardLockTimeout(err error) bool {
 // above your own position", etc.); failureMsg is the caller-specific 500 body.
 func (h *Handler) mapGuardError(c *gin.Context, err error, hierarchyMsg, failureMsg string) bool {
 	var flagErr roleFlagDenied
-	var anyRank AnyRankRefusal
+	var anyRank anyRankRefusal
 	switch {
 	case err == nil:
 		return false
@@ -614,7 +614,7 @@ func (h *Handler) mapGuardError(c *gin.Context, err error, hierarchyMsg, failure
 	case errors.Is(err, errEscalationDenied):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 	case errors.As(err, &anyRank):
-		RespondAnyRankRequiresAdministrator(c, anyRank.Invalid)
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, ErrNotMember):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
 	case errors.Is(err, errGuardLockTimeout), isGuardLockTimeout(err):
