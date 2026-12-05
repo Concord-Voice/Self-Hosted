@@ -65,8 +65,9 @@ const (
 	classVoidBlocked         = "void_blocked"
 	classSubscriptionMissing = "subscription_missing"
 
-	graceVoidKeyPrefix   = "grace-void:"
-	graceCancelKeyPrefix = "grace-exit-cancel:"
+	graceVoidKeyPrefix    = "grace-void:"
+	graceCancelKeyPrefix  = "grace-exit-cancel:"
+	graceProrateKeyPrefix = "grace-prorate:"
 
 	// settleNowBudget bounds an inline run for a waiting user.
 	settleNowBudget = 10 * time.Second
@@ -79,6 +80,7 @@ const (
 	stageGraceListInv  = "grace_list_invoices"
 	stageGraceRetrieve = "grace_retrieve_subscription"
 	stageGraceCancel   = "grace_cancel"
+	stageGraceProrate  = "grace_prorate"
 	stageGraceVoid     = "grace_void"
 )
 
@@ -253,6 +255,11 @@ func (s *Service) execute(ctx context.Context, row graceSettlementRow, sub *stri
 			}
 		}
 	}
+	if decision == decisionProrateAnnual {
+		if err := s.prorateGraceInvoice(ctx, row.graceInvoiceID.String, invoices, sub.EndedAt); err != nil {
+			return 0, graceOutcome{}, err
+		}
+	}
 	work := voidWorkFor(decision, invoices, row.graceInvoiceID.String)
 	class := ""
 	for _, id := range work.targets {
@@ -287,6 +294,30 @@ func (s *Service) execute(ctx context.Context, row graceSettlementRow, sub *stri
 	}
 	step, _, err := s.complete(ctx, row, class)
 	return step, out, err
+}
+
+// prorateGraceInvoice lowers the annual grace invoice to the days used with a
+// credit note. Idempotent beyond the key's lifetime: an invoice already at or
+// below what it owes gets nothing more. A paid or voided invoice is skipped.
+func (s *Service) prorateGraceInvoice(ctx context.Context, id string, invoices []*stripe.Invoice, endedAt int64) error {
+	for _, inv := range invoices {
+		if inv.ID != id || !invoiceUnpaid(inv) {
+			continue
+		}
+		credit := inv.AmountDue - proratedOwed(inv, endedAt)
+		if credit <= 0 {
+			return nil
+		}
+		params := &stripe.CreditNoteCreateParams{
+			Invoice: stripe.String(id), Amount: stripe.Int64(credit),
+			Reason: stripe.String(string(stripe.CreditNoteReasonOrderChange)),
+		}
+		params.SetIdempotencyKey(graceProrateKeyPrefix + id)
+		if _, err := s.Stripe.V1CreditNotes.Create(ctx, params); err != nil {
+			return withStage(stageGraceProrate, fmt.Errorf("billing: grace outbox: credit note: %w", err))
+		}
+	}
+	return nil
 }
 
 // voidGraceInvoice voids id. On a refusal it re-reads the invoice and returns

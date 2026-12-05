@@ -227,6 +227,7 @@ could turn a granted exit into a refusal.
 |---|---|---|
 | `exit` | If `S` is not `canceled`: `V1Subscriptions.Cancel(S, invoice_now=false, prorate=false)`. Then void every invoice of `S` that is `open` or `uncollectible`, the anchor included. Then a best-effort `Reconcile(S)` so the row and tier move without waiting for the webhook. | no invoice of `S` is `open`, `uncollectible` or `draft` |
 | `void_post_grace` | Void each target, recomputed against the recorded `grace_invoice_id`. | no target is `open`, `uncollectible` or `draft` |
+| `prorate_annual` | As `void_post_grace`. Before the voids, a credit note (`V1CreditNotes.Create`, `reason=order_change`, Idempotency-Key `grace-prorate:<invoice id>`) lowers the open annual grace invoice to what the days used owe: `total × used_days ÷ period_days`, a started day counting as used, rounded down. Decided when the subscription's price recurs yearly and the grace invoice is unpaid. | as `void_post_grace`, and the grace invoice's `amount_due` is at or below what the days used owe |
 | `none` | none | immediately |
 
 - Each void calls `V1Invoices.VoidInvoice` with Idempotency-Key `grace-void:<invoice id>`;

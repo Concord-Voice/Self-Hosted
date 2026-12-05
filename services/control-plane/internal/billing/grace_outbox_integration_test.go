@@ -348,3 +348,37 @@ func TestErasureOutbox_DeletesSettlementRows(t *testing.T) {
 	_, ok = loadGraceState(t, env.DB, "sub_er2")
 	assert.True(t, ok, "a failed erasure keeps them")
 }
+
+func TestGraceOutbox_AnnualProratesWithCreditNote(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	newPayer(t, env, "cus_yr")
+	fake.seedSubscription("sub_yr", "cus_yr", PlanWing, "year", annualEnd)
+	fake.cancelSubscriptionAt("sub_yr", graceFeb+30*graceDay, graceFeb+30*graceDay, "payment_failed")
+	fake.seedInvoice(fakeInvoice{ID: "in_yr", Status: "open", Customer: "cus_yr", Subscription: "sub_yr",
+		AttemptCount: 4, FinalizedAt: graceFailAt, LineStart: graceFeb, LineEnd: annualEnd, AmountDue: 9999})
+	enqueueGrace(t, env.DB, "sub_yr", "cus_yr")
+
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+
+	notes := fake.requestsTo(http.MethodPost, "/v1/credit_notes")
+	require.Len(t, notes, 1)
+	assert.Equal(t, "grace-prorate:in_yr", notes[0].IdempotencyKey)
+	assert.Equal(t, "in_yr", notes[0].Form.Get("invoice"))
+	assert.Equal(t, "9178", notes[0].Form.Get("amount"))
+	assert.Equal(t, "order_change", notes[0].Form.Get("reason"))
+	assert.Equal(t, "open", fake.invoiceStatus("in_yr"), "the used days stay owed")
+	assert.Equal(t, int64(821), fake.invoiceAmountDue("in_yr"))
+	st := mustGraceState(t, env.DB, "sub_yr")
+	assert.Equal(t, string(decisionProrateAnnual), st.Decision.String)
+	assert.True(t, st.Completed)
+
+	// A re-run (crash after the credit, before completion) credits nothing twice.
+	_, err = env.DB.Exec(`UPDATE billing_grace_settlements SET completed_at = NULL, next_attempt_at = NOW() WHERE stripe_subscription_id = 'sub_yr'`)
+	require.NoError(t, err)
+	_, err = env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+	assert.Len(t, fake.requestsTo(http.MethodPost, "/v1/credit_notes"), 1)
+	assert.Equal(t, int64(821), fake.invoiceAmountDue("in_yr"))
+}

@@ -24,6 +24,9 @@ type settlementDecision string
 const (
 	decisionExit          settlementDecision = "exit"
 	decisionVoidPostGrace settlementDecision = "void_post_grace"
+	// decisionProrateAnnual is void_post_grace plus a credit note that lowers
+	// an annual grace invoice to the days used (spec §14 D1).
+	decisionProrateAnnual settlementDecision = "prorate_annual"
 	decisionNone          settlementDecision = "none"
 )
 
@@ -155,8 +158,34 @@ func decideSettlement(sub *stripe.Subscription, invoices []*stripe.Invoice, orig
 	if a := anchorAt(invoices, sub.EndedAt); a != nil {
 		plan.graceInvoiceID = a.ID
 		plan.firstFailedAt = time.Unix(invoiceFinalizedAt(a), 0).UTC()
+		if subscriptionInterval(sub) == stripe.PriceRecurringIntervalYear && invoiceUnpaid(a) &&
+			proratedOwed(a, sub.EndedAt) < a.Total {
+			plan.decision = decisionProrateAnnual
+		}
 	}
 	return plan
+}
+
+func subscriptionInterval(sub *stripe.Subscription) stripe.PriceRecurringInterval {
+	if sub.Items == nil || len(sub.Items.Data) == 0 || sub.Items.Data[0] == nil ||
+		sub.Items.Data[0].Price == nil || sub.Items.Data[0].Price.Recurring == nil {
+		return ""
+	}
+	return sub.Items.Data[0].Price.Recurring.Interval
+}
+
+// proratedOwed is what the grace invoice still owes for the days from its
+// service-period start to endedAt. A started day counts as used; the amount
+// rounds down. ponytail: whole days, not seconds, to match the D1 wording.
+func proratedOwed(inv *stripe.Invoice, endedAt int64) int64 {
+	p, ok := invoiceServicePeriod(inv)
+	if !ok || p.end <= p.start {
+		return inv.Total
+	}
+	const day = int64(24 * 60 * 60)
+	total := (p.end - p.start + day - 1) / day
+	used := (min(max(endedAt, p.start), p.end) - p.start + day - 1) / day
+	return inv.Total * used / total
 }
 
 type voidWork struct {
@@ -180,7 +209,7 @@ func voidWorkFor(decision settlementDecision, invoices []*stripe.Invoice, graceI
 				w.drafts++
 			}
 		}
-	case decisionVoidPostGrace:
+	case decisionVoidPostGrace, decisionProrateAnnual:
 		var graceEnd int64
 		found := false
 		for _, inv := range invoices {

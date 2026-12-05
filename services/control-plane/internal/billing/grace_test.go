@@ -169,3 +169,40 @@ func TestSettlementDue(t *testing.T) {
 		})
 	}
 }
+
+func withInterval(sub *stripe.Subscription, interval stripe.PriceRecurringInterval) *stripe.Subscription {
+	sub.Items = &stripe.SubscriptionItemList{Data: []*stripe.SubscriptionItem{{
+		Price: &stripe.Price{Recurring: &stripe.PriceRecurring{Interval: interval}},
+	}}}
+	return sub
+}
+
+// annualEnd is a year-long service period from graceFeb.
+var annualEnd = graceFeb + 365*graceDay
+
+func TestDecideSettlement_AnnualProratesToDaysUsed(t *testing.T) {
+	endedAt := graceFeb + 30*graceDay
+	invs := []*stripe.Invoice{graceInvoice("in_year", stripe.InvoiceStatusOpen, 4, graceFailAt, graceFeb, annualEnd)}
+	invs[0].Total = 9999
+	sub := withInterval(graceSub(stripe.SubscriptionStatusCanceled, stripe.SubscriptionCancellationDetailsReasonPaymentFailed, endedAt), stripe.PriceRecurringIntervalYear)
+
+	plan := decideSettlement(sub, invs, graceOriginEvent)
+	assert.Equal(t, decisionProrateAnnual, plan.decision)
+	assert.Equal(t, "in_year", plan.graceInvoiceID)
+	assert.Equal(t, int64(821), proratedOwed(invs[0], endedAt), "9999 x 30/365, rounded down")
+
+	monthly := withInterval(graceSub(stripe.SubscriptionStatusCanceled, stripe.SubscriptionCancellationDetailsReasonPaymentFailed, endedAt), stripe.PriceRecurringIntervalMonth)
+	assert.Equal(t, decisionVoidPostGrace, decideSettlement(monthly, invs, graceOriginEvent).decision, "control: monthly does not prorate")
+
+	invs[0].Status = stripe.InvoiceStatusPaid
+	invs[0].StatusTransitions.PaidAt = endedAt + 60
+	assert.Equal(t, decisionVoidPostGrace, decideSettlement(sub, invs, graceOriginEvent).decision, "a paid year is not credited")
+}
+
+func TestProratedOwed_PartialDayCountsAsUsed(t *testing.T) {
+	inv := graceInvoice("in_year", stripe.InvoiceStatusOpen, 1, graceFailAt, graceFeb, annualEnd)
+	inv.Total = 36500
+	assert.Equal(t, int64(100), proratedOwed(inv, graceFeb+1), "one second into the year is one day")
+	assert.Equal(t, int64(36500), proratedOwed(inv, annualEnd+graceDay), "past the end owes the whole year")
+	assert.Equal(t, int64(0), proratedOwed(inv, graceFeb), "ended at the start owes nothing")
+}

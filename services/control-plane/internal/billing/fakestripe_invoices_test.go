@@ -29,6 +29,7 @@ type fakeInvoice struct {
 	HostedInvoiceURL string
 	AmountDue        int64
 	AmountPaid       int64
+	Total            int64 // defaults to AmountDue; a credit note lowers AmountDue only
 	Currency         string
 }
 
@@ -52,6 +53,7 @@ func (inv *fakeInvoice) render() map[string]any {
 		"period_start": inv.PeriodStart, "period_end": inv.PeriodEnd,
 		"hosted_invoice_url": inv.HostedInvoiceURL,
 		"amount_due":         inv.AmountDue, "amount_paid": inv.AmountPaid, "currency": inv.Currency,
+		"total": inv.Total,
 	}
 }
 
@@ -61,6 +63,9 @@ func (f *fakeStripe) seedInvoice(inv fakeInvoice) {
 	defer f.mu.Unlock()
 	if inv.Currency == "" {
 		inv.Currency = "usd"
+	}
+	if inv.Total == 0 {
+		inv.Total = inv.AmountDue
 	}
 	if inv.HostedInvoiceURL == "" {
 		inv.HostedInvoiceURL = "https://invoice.stripe.com/i/test_" + inv.ID
@@ -229,4 +234,36 @@ func TestFakeStripe_InvoiceListVoidAndCancel(t *testing.T) {
 	assert.True(t, h.CancelAtPeriodEnd)
 	assert.Equal(t, int64(1800000000), h.CanceledAt, "a cancel request stamps canceled_at")
 	assert.Equal(t, stripe.SubscriptionStatusActive, h.Status)
+}
+
+// createCreditNote follows Stripe for an open invoice: the amount lowers
+// amount_due and may not exceed what remains.
+func (f *fakeStripe) createCreditNote(w http.ResponseWriter, r *http.Request) {
+	var amount int64
+	_, _ = fmt.Sscan(r.Form.Get("amount"), &amount)
+	for _, inv := range f.invoices {
+		if inv.ID != r.Form.Get("invoice") {
+			continue
+		}
+		if (inv.Status != "open" && inv.Status != "uncollectible") || amount <= 0 || amount > inv.AmountDue-inv.AmountPaid {
+			f.writeRaw(w, http.StatusBadRequest,
+				`{"error":{"type":"invalid_request_error","message":"The credit note amount is invalid."}}`)
+			return
+		}
+		inv.AmountDue -= amount
+		f.writeJSON(w, map[string]any{"id": "cn_" + inv.ID, "object": "credit_note", "invoice": inv.ID, "amount": amount})
+		return
+	}
+	f.writeRaw(w, http.StatusNotFound, resourceMissingBody)
+}
+
+func (f *fakeStripe) invoiceAmountDue(id string) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, inv := range f.invoices {
+		if inv.ID == id {
+			return inv.AmountDue
+		}
+	}
+	return -1
 }
