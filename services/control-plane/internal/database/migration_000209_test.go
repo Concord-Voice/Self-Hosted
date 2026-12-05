@@ -61,6 +61,7 @@ func newMigration209Fixture(t *testing.T, label string) *migration209Fixture {
 		up:   migrationReadFile(t, "../../migrations/000209_channel_override_catalog.up.sql"),
 		down: migrationReadFile(t, "../../migrations/000209_channel_override_catalog.down.sql"),
 	}
+	migration211Lifted(t, ts)
 	require.True(t, f.applied(t), "the test database must be on the 000209 schema before the test starts")
 	owner := ts.CreateTestUser(t, "m209"+label)
 	f.server = ts.CreateTestServer(t, owner.ID, "Migration 000209 "+label)
@@ -578,7 +579,10 @@ func m209Numbers(def string) []string {
 // from the rbac constants. Neither side hard-codes the literal.
 func TestCheckLiteralMatchesGoConst(t *testing.T) {
 	f := newMigration209Fixture(t, "literal")
-	catalog := fmt.Sprint(int64(rbac.ChannelOverridablePermissions))
+	// 000209's literal is historical (D-P24): C without the any-rank bits that
+	// 000211 added. 000211's widened literal is pinned in migration_000211_test.go.
+	historicalC := rbac.ChannelOverridablePermissions &^ rbac.AnyRankPermissions
+	catalog := fmt.Sprint(int64(historicalC))
 	admin := fmt.Sprint(int64(rbac.PermAdministrator))
 
 	for _, tc := range []struct {
@@ -600,7 +604,7 @@ func TestCheckLiteralMatchesGoConst(t *testing.T) {
 
 	// Strip masks, as they appear in the up migration text.
 	const bit3 = rbac.PermManageChannels
-	acceptedC := rbac.ChannelOverridablePermissions &^ rbac.PermManageChannelPermissions
+	acceptedC := historicalC &^ rbac.PermManageChannelPermissions
 	textKeep := rbac.TextChannelOverridablePermissions &^ rbac.PermManageChannelPermissions
 	for _, lit := range []int64{
 		int64(acceptedC),              // category/voice deny keep (C0)

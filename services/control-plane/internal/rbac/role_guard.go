@@ -113,6 +113,10 @@ type roleGuardResult struct {
 	// The AUTHORITATIVE path ignores this field and resolves through
 	// ResolveServerPermissionsTx, which additionally distinguishes ErrNotMember.
 	ActorBasePermissions int64
+	// InactiveAnyRank is the role's inactive_any_rank (Security#71): its set
+	// any-rank flags whose base permission is off. Permissions stays the live
+	// column; mergeAnyRank(Permissions, InactiveAnyRank) is the flag state.
+	InactiveAnyRank int64
 }
 
 // roleGuardQuery reads every operand of BOTH guards in ONE statement, so they
@@ -180,7 +184,7 @@ type roleGuardResult struct {
 // writes, so locking either would only manufacture a roles<->servers edge that
 // does not need to exist (#3453).
 const roleGuardSelect = `
-	SELECT r.is_managed, r.is_default, r.position, r.permissions,
+	SELECT r.is_managed, r.is_default, r.position, r.permissions, r.inactive_any_rank,
 	       (SELECT COALESCE(MAX(r2.position), 0)
 	          FROM member_roles mr
 	          INNER JOIN roles r2 ON mr.role_id = r2.id AND r2.server_id = mr.server_id
@@ -332,12 +336,67 @@ func (h *Handler) preCheckRoleMutation(
 	}
 	actorPerms := mask.Apply(Permission(res.ActorBasePermissions))
 
-	conferred := requested
-	if mode == confersTargetRole {
-		conferred = res.Permissions
+	conferred, err := roleConferredBits(ctx, h.db, roleGuardRequest{
+		ServerID: serverID, RoleID: roleID, Mode: mode, Requested: requested,
+	}, res, actorPerms)
+	if err != nil {
+		//nolint:nilerr // deliberate: the override read follows the same
+		// fail-open rule as the guard read above.
+		return nil
 	}
 	// actorPerms is masked, so the Administrator exemption matches the guard's.
-	return subsetEscalationVerdict(actorPerms, conferred)
+	if err := subsetEscalationVerdict(actorPerms, conferred); err != nil {
+		return err
+	}
+	return roleAnyRankVerdict(mode, requested, res, actorPerms)
+}
+
+// roleConferredBits is what a non-owner's role subset check compares
+// (Security#71, D-P28). It is never folded into subsetEscalationVerdict, which
+// the override writers share.
+//
+//   - confersRequested: the request without S. The any-rank verdict governs S
+//     (roleAnyRankVerdict), so a Manage Roles holder may toggle the base
+//     permission of a role that stores a flag they do not hold.
+//   - confersTargetRole: an assignment confers the role's flags whatever their
+//     base state, so for an actor without Administrator the role's merged
+//     bitfield is counted, with S kept, plus the merged S of its role-target
+//     override rows (roleOverrideAllows). An actor holding all of S, or
+//     Administrator, skips that read: it cannot change the verdict.
+//
+// q is the pool on the pre-check and the transaction in the guard.
+func roleConferredBits(
+	ctx context.Context, q rowQuerier, req roleGuardRequest, res roleGuardResult, actorPerms Permission,
+) (int64, error) {
+	if req.Mode != confersTargetRole {
+		return int64(Permission(req.Requested) &^ AnyRankPermissions), nil
+	}
+	if actorPerms.Has(PermAdministrator) {
+		return res.Permissions, nil
+	}
+	conferred := mergeAnyRank(res.Permissions, res.InactiveAnyRank)
+	if AnyRankPermissions&^actorPerms == 0 {
+		return conferred, nil
+	}
+	allows, err := roleOverrideAllows(ctx, q, req.ServerID, req.RoleID)
+	if err != nil {
+		return 0, err
+	}
+	return conferred | int64(Permission(allows)&AnyRankPermissions), nil
+}
+
+// roleAnyRankVerdict is UpdateRole's any-rank verdict for a non-owner: the
+// request against the role's merged stored value. It runs after the subset
+// check, so an escalation answers first (§7.1).
+func roleAnyRankVerdict(mode conferredMode, requested int64, res roleGuardResult, actorPerms Permission) error {
+	if mode != confersRequested {
+		return nil
+	}
+	changed := anyRankChanged(requested, mergeAnyRank(res.Permissions, res.InactiveAnyRank))
+	if invalid := anyRankChangeVerdict(changed, false, actorPerms); invalid != 0 {
+		return anyRankRefusal{Invalid: invalid}
+	}
+	return nil
 }
 
 // preCheckOwnerConferral is RS4's pooled pre-check (#3454 §6), the owner's
@@ -365,7 +424,7 @@ func (h *Handler) preCheckOwnerConferral(
 		//nolint:nilerr // deliberate: same fail-open rule as MaskFor above.
 		return nil
 	}
-	return maskedOwnerConferral(res.Permissions | allows)
+	return maskedOwnerConferral(res.Permissions | int64(roleChannelConferredBits(Permission(allows))))
 }
 
 // roleGuardRequest is one guard evaluation's inputs.
@@ -406,7 +465,7 @@ func (h *Handler) evaluateRoleGuard(
 	var enforceMFA sql.NullBool
 
 	err := q.QueryRowContext(ctx, query, roleID, serverID, actorID).Scan(
-		&res.IsManaged, &res.IsDefault, &res.Position, &res.Permissions,
+		&res.IsManaged, &res.IsDefault, &res.Position, &res.Permissions, &res.InactiveAnyRank,
 		&actorMaxPosition, &ownerID, &enforceMFA, &res.ActorBasePermissions,
 	)
 	switch {
@@ -481,13 +540,17 @@ func (h *Handler) evaluateRoleGuard(
 		return res, permErr
 	}
 
-	conferredBits := requested
-	if mode == confersTargetRole {
-		conferredBits = res.Permissions
+	// A failed override read is a fault, never a pass: it answers 500.
+	conferredBits, err := roleConferredBits(ctx, q, req, res, actorPerms)
+	if err != nil {
+		return res, err
 	}
 	// ResolveServerPermissionsTx returns the MASKED set, so bit 62 here is an
 	// Administrator the mask left whole; it covers every bit (Mark, 2026-12-02).
-	return res, subsetEscalationVerdict(actorPerms, conferredBits)
+	if err := subsetEscalationVerdict(actorPerms, conferredBits); err != nil {
+		return res, err
+	}
+	return res, roleAnyRankVerdict(mode, requested, res, actorPerms)
 }
 
 // guardLockTimeout is the SET LOCAL statement every guarded write closure runs
@@ -525,6 +588,7 @@ func isGuardLockTimeout(err error) bool {
 // above your own position", etc.); failureMsg is the caller-specific 500 body.
 func (h *Handler) mapGuardError(c *gin.Context, err error, hierarchyMsg, failureMsg string) bool {
 	var flagErr roleFlagDenied
+	var anyRank anyRankRefusal
 	switch {
 	case err == nil:
 		return false
@@ -549,6 +613,8 @@ func (h *Handler) mapGuardError(c *gin.Context, err error, hierarchyMsg, failure
 		c.JSON(http.StatusForbidden, gin.H{"error": flagErr.msg})
 	case errors.Is(err, errEscalationDenied):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
+	case errors.As(err, &anyRank):
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, ErrNotMember):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
 	case errors.Is(err, errGuardLockTimeout), isGuardLockTimeout(err):

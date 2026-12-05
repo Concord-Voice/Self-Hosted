@@ -186,7 +186,9 @@ func hasAllPerms(p, required rbac.Permission) bool {
 // cached, masked permissions on channelID. When hasAllPerms admits, it applies
 // resolveActorVoiceModChannelTx's rule on raw pool reads: a bit 62 that comes
 // from a channel override, not from the actor's roles, is dropped, so the pool
-// refuses what the transaction refuses (#477 Phase 8). A read error admits:
+// refuses what the transaction refuses (#477 Phase 8). Use it only where the
+// transaction resolves through resolveActorVoiceModChannelTx: a self-move's
+// transaction keeps bit 62, so its preflight does not call this. A read error admits:
 // the pool only refuses, and the transaction stays the decision.
 //
 // The raw reads run only when perms could carry an override bit 62: perms hold

@@ -582,8 +582,10 @@ func (h *Handler) ListRoles(c *gin.Context) {
 		return
 	}
 
+	// permissions on the wire is the flag state, the two columns merged
+	// (Security#71 D-P31).
 	query := `
-		SELECT id, server_id, name, color, emoji, position, permissions,
+		SELECT id, server_id, name, color, emoji, position, permissions, inactive_any_rank,
 		       is_default, is_managed, mentionable, display_separately, created_at, updated_at
 		FROM roles
 		WHERE server_id = $1
@@ -601,15 +603,17 @@ func (h *Handler) ListRoles(c *gin.Context) {
 	roles := []Role{}
 	for rows.Next() {
 		var role Role
+		var inactive int64
 		if err := rows.Scan(
 			&role.ID, &role.ServerID, &role.Name, &role.Color, &role.Emoji,
-			&role.Position, &role.Permissions, &role.IsDefault, &role.IsManaged,
+			&role.Position, &role.Permissions, &inactive, &role.IsDefault, &role.IsManaged,
 			&role.Mentionable, &role.DisplaySeparately, &role.CreatedAt, &role.UpdatedAt,
 		); err != nil {
 			h.log.Error("Failed to scan role", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchRoles})
 			return
 		}
+		role.Permissions = mergeAnyRank(role.Permissions, inactive)
 		roles = append(roles, role)
 	}
 
@@ -923,7 +927,7 @@ func (h *Handler) createRoleTx(
 	if gateErr != nil {
 		return false, outcome, gateErr
 	}
-	if authErr := h.authorizeCreateRoleTx(ctx, tx, serverID, userID, req.Permissions); authErr != nil {
+	if authErr := h.authorizeCreateRoleTx(ctx, tx, serverID, userID, g.OwnerID, req.Permissions); authErr != nil {
 		return false, outcome, authErr
 	}
 
@@ -945,12 +949,14 @@ func (h *Handler) createRoleTx(
 	}
 	role.Position = position
 
+	// The request is the flag state; the row stores it split (Security#71).
+	live, inactive := splitAnyRank(req.Permissions)
 	if insErr := tx.QueryRowContext(ctx, `
-		INSERT INTO roles (id, server_id, name, color, emoji, position, permissions, mentionable, display_separately)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO roles (id, server_id, name, color, emoji, position, permissions, inactive_any_rank, mentionable, display_separately)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING created_at, updated_at`,
 		role.ID, serverID, req.Name, req.Color, req.Emoji,
-		role.Position, req.Permissions, req.Mentionable, req.DisplaySeparately,
+		role.Position, live, inactive, req.Mentionable, req.DisplaySeparately,
 	).Scan(&role.CreatedAt, &role.UpdatedAt); insErr != nil {
 		return false, outcome, roleInsertError(insErr)
 	}
@@ -968,7 +974,12 @@ func (h *Handler) createRoleTx(
 // mfa_enrollment_required (#3454 §14.1), read on tx. The escalation denial
 // needs no RS5: an actor the mask binds has already lost ManageRoles itself,
 // so only an actor the mask does not bind reaches it.
-func (h *Handler) authorizeCreateRoleTx(ctx context.Context, tx *sql.Tx, serverID, userID string, requested int64) error {
+//
+// The subset check leaves the any-rank bits out; the any-rank verdict runs
+// after it against a stored value of 0 (Security#71, D-P26, D-P28), so only the
+// owner (ownerID, read under the gate's lock) or an Administrator may create a
+// role carrying a flag.
+func (h *Handler) authorizeCreateRoleTx(ctx context.Context, tx *sql.Tx, serverID, userID, ownerID string, requested int64) error {
 	actorPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
 	if err != nil {
 		// %w, not %v: errors.Is unwraps, so ErrNotMember stays matchable and
@@ -994,7 +1005,13 @@ func (h *Handler) authorizeCreateRoleTx(ctx context.Context, tx *sql.Tx, serverI
 	}
 	// actorPerms is masked (ResolveServerPermissionsTx), so only an enrolled or
 	// non-enforcing Administrator passes on bit 62.
-	return subsetEscalationVerdict(actorPerms, requested)
+	if err := subsetEscalationVerdict(actorPerms, int64(Permission(requested)&^AnyRankPermissions)); err != nil {
+		return err
+	}
+	if invalid := anyRankChangeVerdict(anyRankChanged(requested, 0), userID == ownerID, actorPerms); invalid != 0 {
+		return anyRankRefusal{Invalid: invalid}
+	}
+	return nil
 }
 
 // roleServerFKConstraint is roles.server_id's foreign key to servers(id).
@@ -1112,7 +1129,7 @@ func (h *Handler) UpdateRole(c *gin.Context) {
 	}
 
 	query := "UPDATE roles SET " + strings.Join(updates, ", ") +
-		", updated_at = NOW() WHERE id = $1 AND server_id = $2 RETURNING id, server_id, name, color, emoji, position, permissions, is_default, is_managed, mentionable, display_separately, created_at, updated_at"
+		", updated_at = NOW() WHERE id = $1 AND server_id = $2 RETURNING id, server_id, name, color, emoji, position, permissions, inactive_any_rank, is_default, is_managed, mentionable, display_separately, created_at, updated_at"
 
 	// roles.update is always fresh (D-2): the charge reads no grace.
 	confirm, ok := h.chargeRoleGate(c, serverID, userID, stepup.PurposeRoleUpdate, gateCode)
@@ -1129,15 +1146,16 @@ func (h *Handler) UpdateRole(c *gin.Context) {
 		confirm:         confirm,
 	}
 	var (
-		role    Role
-		outcome mfaenforce.Outcome
+		role        Role
+		outcome     mfaenforce.Outcome
+		priorMerged int64
 	)
 	// nil channelIDs = server scope: every voice channel with active senders.
 	// nil onlyUserID = the full candidate set (a role edit can change any
 	// member's visibility).
 	writeRole := func(ctx context.Context, tx *sql.Tx) error {
-		updated, gated, err := h.updateRoleTx(ctx, tx, txRequest, query, args)
-		role, outcome = updated, gated
+		updated, gated, prior, err := h.updateRoleTx(ctx, tx, txRequest, query, args)
+		role, outcome, priorMerged = updated, gated, prior
 		return err
 	}
 	plan, mutation, err := h.runRoleUpdate(c.Request.Context(), txRequest, writeRole)
@@ -1157,7 +1175,7 @@ func (h *Handler) UpdateRole(c *gin.Context) {
 
 	h.settleRoleGate(c.Request.Context(), outcome, confirm, userID)
 	h.completeRoleUpdate(c.Request.Context(), serverID, req.Permissions != nil, plan, mutation)
-	h.auditRoleUpdate(c, serverID, userID, roleID, req)
+	h.auditRoleUpdate(c, serverID, userID, roleID, req, priorMerged)
 	h.broadcastRoleUpdated(serverID, roleID, role)
 
 	h.log.Info("Role updated", "role_id", roleID, "server_id", serverID)
@@ -1212,18 +1230,22 @@ type roleUpdateTxRequest struct {
 // by the wrapper, so the gate adds no edge; then the permission and hierarchy
 // verdicts; then the prior bitfield; then Require when the write newly confers
 // a dangerous grant. Any other edit takes no new lock (I-UNGATED).
+//
+// It also returns the role's merged stored bitfield as the gate read it, for
+// the audit's old_permissions, and 0 when the request writes no permissions.
+// The returned role's Permissions is the merged value (Security#71).
 func (h *Handler) updateRoleTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	req roleUpdateTxRequest,
 	query string,
 	args []interface{},
-) (Role, mfaenforce.Outcome, error) {
+) (Role, mfaenforce.Outcome, int64, error) {
 	if err := credepoch.GuardFamilyTx(ctx, tx, req.userID, req.credentialEpoch); err != nil {
-		return Role{}, mfaenforce.Unconfirmed, err
+		return Role{}, mfaenforce.Unconfirmed, 0, err
 	}
 	if err := applyGuardLockTimeout(ctx, tx); err != nil {
-		return Role{}, mfaenforce.Unconfirmed, err
+		return Role{}, mfaenforce.Unconfirmed, 0, err
 	}
 	gated := req.guardMode == confersRequested
 	var g mfaenforce.Gate
@@ -1231,11 +1253,11 @@ func (h *Handler) updateRoleTx(
 		var err error
 		if g, err = lockRoleGateTx(ctx, tx, req.serverID, req.userID,
 			stepup.LockForNoKeyUpdate, mfaenforce.ServerForUpdate, req.confirm); err != nil {
-			return Role{}, mfaenforce.Unconfirmed, err
+			return Role{}, mfaenforce.Unconfirmed, 0, err
 		}
 	}
 	if err := h.requireRoleMutationPermissionTx(ctx, tx, req.serverID, req.userID, PermManageRoles); err != nil {
-		return Role{}, mfaenforce.Unconfirmed, err
+		return Role{}, mfaenforce.Unconfirmed, 0, err
 	}
 	// Authoritative guard: same transaction, same snapshot, one row lock.
 	// Must stay below capturePresenceVisibility, which runs before this callback.
@@ -1243,24 +1265,26 @@ func (h *Handler) updateRoleTx(
 		ctx, tx, req.serverID, req.userID, req.roleID, req.guardMode, req.guardRequested,
 	)
 	if err != nil {
-		return Role{}, mfaenforce.Unconfirmed, err
+		return Role{}, mfaenforce.Unconfirmed, 0, err
 	}
 	if err := rejectRoleFlags(result, "Cannot modify managed roles", ""); err != nil {
-		return Role{}, mfaenforce.Unconfirmed, err
+		return Role{}, mfaenforce.Unconfirmed, 0, err
 	}
-	outcome := mfaenforce.Unconfirmed
+	outcome, priorMerged := mfaenforce.Unconfirmed, int64(0)
 	if gated {
-		if outcome, err = h.requireRoleUpdateGate(ctx, tx, g, req); err != nil {
-			return Role{}, outcome, err
+		if outcome, priorMerged, err = h.requireRoleUpdateGate(ctx, tx, g, req); err != nil {
+			return Role{}, outcome, 0, err
 		}
 	}
 	var role Role
+	var inactive int64
 	err = tx.QueryRowContext(ctx, query, args...).Scan(
 		&role.ID, &role.ServerID, &role.Name, &role.Color, &role.Emoji,
-		&role.Position, &role.Permissions, &role.IsDefault, &role.IsManaged,
+		&role.Position, &role.Permissions, &inactive, &role.IsDefault, &role.IsManaged,
 		&role.Mentionable, &role.DisplaySeparately, &role.CreatedAt, &role.UpdatedAt,
 	)
-	return role, outcome, err
+	role.Permissions = mergeAnyRank(role.Permissions, inactive)
+	return role, outcome, priorMerged, err
 }
 
 // requireRoleUpdateGate reads the role's prior bitfield and runs the gate when
@@ -1281,17 +1305,25 @@ func (h *Handler) updateRoleTx(
 // unassign and reorder guards) first takes LockServerVisibilityCapture, and
 // this transaction holds it and servers FOR UPDATE: no second holder can be
 // waiting to make the same upgrade.
+//
+// The gate compares merged values (Security#71, D-P32): the stored row's
+// mergeAnyRank(permissions, inactive_any_rank) against the merged request, so
+// setting an any-rank flag fires whether its base permission is on or off, and
+// turning the base permission on or off never does. It returns that merged
+// prior for the audit.
 func (h *Handler) requireRoleUpdateGate(
 	ctx context.Context, tx *sql.Tx, g mfaenforce.Gate, req roleUpdateTxRequest,
-) (mfaenforce.Outcome, error) {
-	var prior int64
+) (mfaenforce.Outcome, int64, error) {
+	var prior, priorInactive int64
 	err := tx.QueryRowContext(ctx,
-		`SELECT permissions FROM roles WHERE id = $1 AND server_id = $2 FOR NO KEY UPDATE`, req.roleID, req.serverID,
-	).Scan(&prior)
+		`SELECT permissions, inactive_any_rank FROM roles WHERE id = $1 AND server_id = $2 FOR NO KEY UPDATE`, req.roleID, req.serverID,
+	).Scan(&prior, &priorInactive)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return mfaenforce.Unconfirmed, fmt.Errorf("update role: read prior permissions: %w", err)
+		return mfaenforce.Unconfirmed, 0, fmt.Errorf("update role: read prior permissions: %w", err)
 	}
-	return h.requireRoleGate(ctx, tx, g, req.userID, req.confirm, grantsDangerous(prior, req.guardRequested))
+	priorMerged := mergeAnyRank(prior, priorInactive)
+	outcome, err := h.requireRoleGate(ctx, tx, g, req.userID, req.confirm, grantsDangerous(priorMerged, req.guardRequested))
+	return outcome, priorMerged, err
 }
 
 // validateRoleModifiable checks that the role exists, belongs to the server, and is not managed.
@@ -1334,8 +1366,13 @@ func (h *Handler) buildRoleUpdateClauses(req UpdateRoleRequest, roleID, serverID
 		argIdx++
 	}
 	if req.Permissions != nil {
+		// The request is the flag state; the row stores it split (Security#71).
+		live, inactive := splitAnyRank(*req.Permissions)
 		updates = append(updates, "permissions = $"+strconv.Itoa(argIdx))
-		args = append(args, *req.Permissions)
+		args = append(args, live)
+		argIdx++
+		updates = append(updates, "inactive_any_rank = $"+strconv.Itoa(argIdx))
+		args = append(args, inactive)
 		argIdx++
 	}
 	if req.Mentionable != nil {
@@ -1369,7 +1406,9 @@ func (h *Handler) validateRoleColor(c *gin.Context, color *string, updates *[]st
 }
 
 // auditRoleUpdate writes an audit log entry for a role update if audit logging is configured.
-func (h *Handler) auditRoleUpdate(c *gin.Context, serverID, userID, roleID string, req UpdateRoleRequest) {
+// priorMerged is the role's merged bitfield before the write; both values are
+// merged, so the entry shows the flag state.
+func (h *Handler) auditRoleUpdate(c *gin.Context, serverID, userID, roleID string, req UpdateRoleRequest, priorMerged int64) {
 	if h.audit == nil {
 		return
 	}
@@ -1378,6 +1417,7 @@ func (h *Handler) auditRoleUpdate(c *gin.Context, serverID, userID, roleID strin
 		metadata["new_name"] = *req.Name
 	}
 	if req.Permissions != nil {
+		metadata["old_permissions"] = Permission(priorMerged)
 		metadata["new_permissions"] = Permission(*req.Permissions)
 	}
 	h.logAudit(c.Request.Context(), serverID, &userID, "role_updated", "role", &roleID, metadata)
@@ -2006,12 +2046,14 @@ func roleGuardError(ctx context.Context, tx *sql.Tx, serverID string, guardErr e
 // role $1 on a channel of server $2, in channel-id order. The resolver reads a
 // role's channel-scope grants from this table alone: it never reads
 // category_permission_overrides, and a synced channel holds copied rows. So
-// these rows are everything the role confers inside channels.
+// these rows are everything the role confers inside channels. A linked chat's
+// rows are left out: no resolver reads them (#467 I1), so they confer nothing.
 const roleChannelOverrideAllowsQuery = `
 	SELECT o.channel_id, o.allow
 	FROM channel_permission_overrides o
 	INNER JOIN channels c ON c.id = o.channel_id
 	WHERE o.target_type = 'role' AND o.target_id = $1 AND c.server_id = $2
+	  AND c.linked_voice_channel_id IS NULL
 	ORDER BY o.channel_id`
 
 // roleChannelConferredBits is what one of a role's channel override rows
@@ -2593,8 +2635,10 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
+	// allow on the wire is the flag state, the two columns merged
+	// (Security#71 D-P31).
 	query := `
-		SELECT id, channel_id, target_type, target_id, allow, deny, created_at, updated_at
+		SELECT id, channel_id, target_type, target_id, allow, inactive_any_rank, deny, created_at, updated_at
 		FROM channel_permission_overrides
 		WHERE channel_id = $1
 		ORDER BY target_type, created_at
@@ -2611,12 +2655,18 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 	overrides := []ChannelOverride{}
 	for rows.Next() {
 		var override ChannelOverride
+		var inactive int64
 		if err := rows.Scan(
 			&override.ID, &override.ChannelID, &override.TargetType, &override.TargetID,
-			&override.Allow, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
+			&override.Allow, &inactive, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
 		); err != nil {
-			continue
+			// A skipped row would answer 200 without it, hiding its stored
+			// any-rank flag from a client that re-saves the list (D-P31).
+			h.log.Error("Failed to scan override", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+			return
 		}
+		override.Allow = mergeAnyRank(override.Allow, inactive)
 		overrides = append(overrides, override)
 	}
 
@@ -2673,16 +2723,19 @@ func (h *Handler) UpsertChannelOverride(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"override": state.override})
 }
 
+// channelOverrideInsertQuery writes both halves of the split allow (Security#71):
+// $5 is the live allow and $8 its inactive_any_rank.
 const channelOverrideInsertQuery = `
 	INSERT INTO channel_permission_overrides
-		(id, channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
-	SELECT $1::uuid, $2::uuid, $3::varchar, $4::uuid, $5::bigint, $6::bigint, FALSE, NULL, NULL
+		(id, channel_id, target_type, target_id, allow, deny, inactive_any_rank, is_temporary, temporary_reason, granted_at)
+	SELECT $1::uuid, $2::uuid, $3::varchar, $4::uuid, $5::bigint, $6::bigint, $8::bigint, FALSE, NULL, NULL
 	WHERE $3::varchar <> 'role' OR EXISTS (
 		SELECT 1 FROM roles WHERE id = $4::uuid AND server_id = $7::uuid
 	)
 	ON CONFLICT (channel_id, target_type, target_id) DO UPDATE
 	SET allow = EXCLUDED.allow,
 		deny = EXCLUDED.deny,
+		inactive_any_rank = EXCLUDED.inactive_any_rank,
 		is_temporary = FALSE,
 		temporary_reason = NULL,
 		granted_at = NULL,
@@ -2713,6 +2766,10 @@ func (h *Handler) loadAuthorizedChannelOverride(c *gin.Context) (channelOverride
 	}
 	// Stage A (#452): the catalog union, before any database read.
 	if !rejectInvalidOverrideBits(c, req.request, ChannelOverridablePermissions) {
+		return channelOverrideRequest{}, false
+	}
+	// A sub-permission cannot be denied (Security#71), also before any read.
+	if !rejectOverrideSubPermissionDeny(c, req.request) {
 		return channelOverrideRequest{}, false
 	}
 	if !h.loadChannelOverrideServer(c, &req) {
@@ -2766,6 +2823,7 @@ func (h *Handler) respondCredentialEpochError(c *gin.Context, err error) bool {
 
 func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, channelID string, state channelOverrideWriteState, err error) {
 	var invalidForType errOverrideBitsInvalidForChannelType
+	var anyRank anyRankRefusal
 	switch {
 	case isRoleGateError(err):
 		// First: a gate or RS5 refusal carries its own status and body (#3454 §7).
@@ -2779,6 +2837,8 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 		respondChannelOverrideSynced(c)
 	case errors.Is(err, errEscalationDenied):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
+	case errors.As(err, &anyRank):
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, errForeignRoleTarget):
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgForeignRoleTarget})
 	case errors.Is(err, errLinkedVoiceChat):
@@ -2830,8 +2890,11 @@ func (h *Handler) auditChannelOverrideWrite(ctx context.Context, req channelOver
 	if state.delegated {
 		authority = AuthorityChannelDelegate
 	}
+	// Merged values (Security#71): the request is the flag state, and
+	// old_allow is the stored row's.
 	h.logAudit(ctx, req.serverID, &req.userID, action, "channel", &req.channelID,
-		map[string]interface{}{"target_type": req.request.TargetType, "target_id": req.request.TargetID, "allow": Permission(req.request.Allow), "deny": Permission(req.request.Deny), "authority": authority})
+		map[string]interface{}{"target_type": req.request.TargetType, "target_id": req.request.TargetID, "allow": Permission(req.request.Allow), "deny": Permission(req.request.Deny), "authority": authority,
+			"old_allow": Permission(state.priorMerged)})
 	h.logAdministratorStrips(ctx, req.serverID, &req.userID, StripCauseOverrideUpsert, state.administratorStrips, state.ordinaryRotations)
 }
 
@@ -2855,6 +2918,9 @@ type channelOverrideWriteState struct {
 	// delegated is true when the channel-scoped delegated path wrote the
 	// override (#452 §7.2), for the audit row's authority.
 	delegated bool
+	// priorMerged is the stored row's merged allow, allow | inactive_any_rank
+	// (Security#71), 0 when there was none, for the audit's old_allow.
+	priorMerged int64
 }
 
 // upsertChannelOverrideTx is UpsertChannelOverride's write inside
@@ -2868,7 +2934,7 @@ func (h *Handler) upsertChannelOverrideTx(
 	query string,
 	state *channelOverrideWriteState,
 ) error {
-	g, delegated, err := h.authorizeChannelOverrideUpsertTx(ctx, tx, req.serverID, req.userID, req.credentialEpoch, req.request.Allow, req.confirm)
+	g, actorPerms, delegated, err := h.authorizeChannelOverrideUpsertTx(ctx, tx, req.serverID, req.userID, req.credentialEpoch, req.request.Allow, req.confirm)
 	if err != nil {
 		return err
 	}
@@ -2891,6 +2957,11 @@ func (h *Handler) upsertChannelOverrideTx(
 		return err
 	}
 	state.supersededTemporaryGrant = superseded
+	// The any-rank verdict (Security#71), after the escalation check and
+	// before the gate, on the stored row read under the gate's own lock.
+	if err := h.channelOverrideAnyRankVerdictTx(ctx, tx, req, g, actorPerms, state); err != nil {
+		return err
+	}
 	// After the temporary-grant lock, which is FOR UPDATE on the same row. The
 	// prior read here takes NO KEY UPDATE; on the ordinary path the bit-62
 	// strip below may then take FOR UPDATE on that same row, upgrading the lock
@@ -2944,11 +3015,36 @@ func (h *Handler) upsertChannelOverrideTx(
 	)
 }
 
+// channelOverrideAnyRankVerdictTx is the server-manager path's any-rank
+// verdict: the request against the stored row's merged allow, read with
+// channelOverridePriorRowQuery, which keeps state.priorMerged for the audit.
+func (h *Handler) channelOverrideAnyRankVerdictTx(
+	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, g mfaenforce.Gate, actorPerms Permission,
+	state *channelOverrideWriteState,
+) error {
+	prior, err := readOverridePriorRowTx(ctx, tx, channelOverridePriorRowQuery,
+		req.channelID, req.request.TargetType, req.request.TargetID)
+	if err != nil {
+		return err
+	}
+	state.priorMerged = mergeAnyRank(prior.allow, prior.inactive)
+	// user_id is canonical by the auth middleware's contract (canonicalUserID).
+	// This call is here for the Security166 static guard, so the other owner
+	// comparisons need no call.
+	actorID, err := requestid.Canonical(req.userID)
+	if err != nil {
+		return fmt.Errorf("rbac: canonical actor for any-rank verdict: %w", err)
+	}
+	return overrideAnyRankVerdict(req.request.Allow, state.priorMerged, actorID == g.OwnerID, actorPerms)
+}
+
 // writeChannelOverrideTx is the upsert's DML, query, on both paths. A role
-// target outside the server inserts nothing and is errForeignRoleTarget.
+// target outside the server inserts nothing and is errForeignRoleTarget. The
+// allow is written split (Security#71).
 func writeChannelOverrideTx(ctx context.Context, tx *sql.Tx, req channelOverrideRequest, query string, state *channelOverrideWriteState) error {
+	live, inactive := splitAnyRank(req.request.Allow)
 	err := tx.QueryRowContext(ctx, query,
-		state.override.ID, req.channelID, req.request.TargetType, req.request.TargetID, req.request.Allow, req.request.Deny, req.serverID,
+		state.override.ID, req.channelID, req.request.TargetType, req.request.TargetID, live, req.request.Deny, req.serverID, inactive,
 	).Scan(&state.override.ID, &state.override.CreatedAt, &state.override.UpdatedAt, &state.isInsert)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errForeignRoleTarget
@@ -3076,7 +3172,8 @@ func (h *Handler) stripDecideWriteDelegatedUpsertTx(
 // channel lock. A refusal returns before any write. Whether the write
 // supersedes a move grant is state.supersededTemporaryGrant, the flag that
 // picked the caller's branch, read under the same row lock: R4 then counts
-// every bit of the proposed row.
+// every bit of the proposed row except S, which the any-rank verdict decides
+// (Security#71).
 func (h *Handler) decideDelegatedUpsertTx(
 	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, channelType string,
 	actorMasked Permission, g mfaenforce.Gate, state *channelOverrideWriteState,
@@ -3093,6 +3190,10 @@ func (h *Handler) decideDelegatedUpsertTx(
 	}); err != nil {
 		return err
 	}
+	state.priorMerged = int64(prior.allow)
+	if err := h.delegatedAnyRankChangeTx(ctx, tx, req.serverID, req.userID, anyRankChanged(req.request.Allow, state.priorMerged)); err != nil {
+		return err
+	}
 	if state.gateOutcome, err = h.requireOverrideGate(ctx, tx, g, overrideGateInput{
 		priorQuery: channelOverridePriorAllowQuery, parentID: req.channelID, req: req.request,
 		actorID: req.userID, confirm: req.confirm,
@@ -3103,6 +3204,22 @@ func (h *Handler) decideDelegatedUpsertTx(
 		return errOverrideBitsInvalidForChannelType{invalid: invalid}
 	}
 	return nil
+}
+
+// delegatedAnyRankChangeTx is the delegated paths' any-rank verdict: a
+// delegate holds no server-wide authority, so only a change to the merged
+// any-rank bits resolves the actor's masked server-scope permissions, on tx,
+// never the channel-scope value the delegated check read (RBACD 7), and asks
+// requireAnyRankChangeTx.
+func (h *Handler) delegatedAnyRankChangeTx(ctx context.Context, tx *sql.Tx, serverID, userID string, changed Permission) error {
+	if changed == 0 {
+		return nil
+	}
+	actorPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
+	if err != nil {
+		return err
+	}
+	return requireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, changed)
 }
 
 // lockChannelOverrideAuthorityQuery locks the channel and, when it is a voice
@@ -3312,12 +3429,15 @@ func (h *Handler) respondChannelOverrideDeleteError(
 	c *gin.Context, serverID, channelID string, administratorStrips []administratorOverrideStrip, err error,
 ) {
 	var stepErr *stepup.Error
+	var anyRank anyRankRefusal
 	switch {
 	case h.respondCredentialEpochError(c, err):
 	case errors.As(err, &stepErr):
 		mfaenforce.WriteError(c, h.log, err, nil)
 	case errors.Is(err, errManageChannelsDenied), errors.Is(err, ErrNotMember), errors.Is(err, errDelegatedOverrideRefused):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	case errors.As(err, &anyRank):
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, errChannelOverrideSynced):
 		respondChannelOverrideSynced(c)
 	case errors.Is(err, errLinkedVoiceChat):
@@ -3400,13 +3520,13 @@ func (h *Handler) getCategoryServerID(categoryID string) (string, error) {
 }
 
 const categoryOverrideUpsertQuery = `
-	INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny)
-	SELECT $1::uuid, $2::uuid, $3::varchar, $4::uuid, $5::bigint, $6::bigint
+	INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny, inactive_any_rank)
+	SELECT $1::uuid, $2::uuid, $3::varchar, $4::uuid, $5::bigint, $6::bigint, $8::bigint
 	WHERE $3::varchar <> 'role' OR EXISTS (
 		SELECT 1 FROM roles WHERE id = $4::uuid AND server_id = $7::uuid
 	)
 	ON CONFLICT (category_id, target_type, target_id) DO UPDATE
-	SET allow = EXCLUDED.allow, deny = EXCLUDED.deny, updated_at = NOW()
+	SET allow = EXCLUDED.allow, deny = EXCLUDED.deny, inactive_any_rank = EXCLUDED.inactive_any_rank, updated_at = NOW()
 	RETURNING id, created_at, updated_at, (xmax = 0) AS is_insert
 `
 
@@ -3421,6 +3541,9 @@ type categoryOverrideWriteState struct {
 	// gateOutcome is what the dangerous-action gate decided on the attempt
 	// that reached write, for settleRoleGate after the commit.
 	gateOutcome mfaenforce.Outcome
+	// priorMerged is the stored row's merged allow (Security#71), 0 when
+	// there was none, for the audit's old_allow.
+	priorMerged int64
 }
 
 type categoryAuthorityRequest struct {
@@ -3478,7 +3601,7 @@ func (h *Handler) upsertCategoryOverrideTx(
 ) error {
 	// A retried attempt never carries the strips of a rolled-back one.
 	state.administratorStrips = nil
-	g, err := h.authorizeOverrideUpsertTx(ctx, tx, authority.serverID, authority.userID, authority.credentialEpoch, req.Allow, confirm)
+	g, actorPerms, err := h.authorizeOverrideUpsertTx(ctx, tx, authority.serverID, authority.userID, authority.credentialEpoch, req.Allow, confirm)
 	if err != nil {
 		return err
 	}
@@ -3488,6 +3611,15 @@ func (h *Handler) upsertCategoryOverrideTx(
 	}
 	if conflict {
 		return errTemporaryChannelOverrideManaged
+	}
+	// The any-rank verdict (Security#71) on the stored row, before the gate.
+	prior, err := readOverridePriorRowTx(ctx, tx, categoryOverridePriorRowQuery, authority.categoryID, req.TargetType, req.TargetID)
+	if err != nil {
+		return err
+	}
+	state.priorMerged = mergeAnyRank(prior.allow, prior.inactive)
+	if err := overrideAnyRankVerdict(req.Allow, state.priorMerged, authority.userID == g.OwnerID, actorPerms); err != nil {
+		return err
 	}
 	if state.gateOutcome, err = h.requireOverrideGate(ctx, tx, g, overrideGateInput{
 		priorQuery: categoryOverridePriorAllowQuery, parentID: authority.categoryID, req: req,
@@ -3512,8 +3644,9 @@ func upsertCategoryOverrideRow(
 	lockedChannelIDs []string,
 	state *categoryOverrideWriteState,
 ) error {
+	live, inactive := splitAnyRank(req.Allow)
 	if err := tx.QueryRowContext(ctx, categoryOverrideUpsertQuery,
-		state.override.ID, categoryID, req.TargetType, req.TargetID, req.Allow, req.Deny, serverID,
+		state.override.ID, categoryID, req.TargetType, req.TargetID, live, req.Deny, serverID, inactive,
 	).Scan(&state.override.ID, &state.override.CreatedAt, &state.override.UpdatedAt, &state.isInsert); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return errForeignRoleTarget
@@ -3532,6 +3665,7 @@ func (h *Handler) respondCategoryOverrideWriteError(
 	channelIDs []string,
 	administratorStrips []administratorOverrideStrip,
 ) {
+	var anyRank anyRankRefusal
 	switch {
 	case isRoleGateError(err):
 		// First: a gate or RS5 refusal carries its own status and body (#3454 §7).
@@ -3542,6 +3676,8 @@ func (h *Handler) respondCategoryOverrideWriteError(
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
 	case errors.Is(err, errEscalationDenied):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
+	case errors.As(err, &anyRank):
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, errForeignRoleTarget):
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgForeignRoleTarget})
 	default:
@@ -3697,8 +3833,10 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 		return
 	}
 
+	// allow on the wire is the flag state, the two columns merged
+	// (Security#71 D-P31).
 	query := `
-		SELECT id, category_id, target_type, target_id, allow, deny, created_at, updated_at
+		SELECT id, category_id, target_type, target_id, allow, inactive_any_rank, deny, created_at, updated_at
 		FROM category_permission_overrides
 		WHERE category_id = $1
 		ORDER BY target_type, created_at
@@ -3715,12 +3853,18 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 	overrides := []CategoryOverride{}
 	for rows.Next() {
 		var override CategoryOverride
+		var inactive int64
 		if err := rows.Scan(
 			&override.ID, &override.CategoryID, &override.TargetType, &override.TargetID,
-			&override.Allow, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
+			&override.Allow, &inactive, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
 		); err != nil {
-			continue
+			// A skipped row would answer 200 without it, hiding its stored
+			// any-rank flag from a client that re-saves the list (D-P31).
+			h.log.Error("Failed to scan category override", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+			return
 		}
+		override.Allow = mergeAnyRank(override.Allow, inactive)
 		overrides = append(overrides, override)
 	}
 
@@ -3761,6 +3905,10 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 	// Stage A (#452): a category accepts the union C, checked before any
 	// database read. There is no stage B for a category.
 	if !rejectInvalidOverrideBits(c, req, ChannelOverridablePermissions) {
+		return
+	}
+	// A sub-permission cannot be denied (Security#71), also before any read.
+	if !rejectOverrideSubPermissionDeny(c, req) {
 		return
 	}
 
@@ -3816,6 +3964,8 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 				"target_id":   req.TargetID,
 				"allow":       Permission(req.Allow),
 				"deny":        Permission(req.Deny),
+				// Merged values (Security#71): old_allow is the stored row's.
+				"old_allow": Permission(state.priorMerged),
 			})
 	}
 	h.logAdministratorStrips(c.Request.Context(), serverID, &userID, StripCauseCategoryOverrideUpsert, state.administratorStrips, state.rotations)
@@ -3923,9 +4073,12 @@ func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, 
 	if h.respondCredentialEpochError(c, err) {
 		return
 	}
+	var anyRank anyRankRefusal
 	switch {
 	case errors.Is(err, errManageChannelsDenied), errors.Is(err, ErrNotMember):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	case errors.As(err, &anyRank):
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 	case errors.Is(err, sql.ErrNoRows):
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgOverrideNotFound})
 	default:
@@ -3936,18 +4089,20 @@ func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, 
 // deleteChannelOverrideTx strips the channel's legacy bit-62 rows first,
 // inside the fenced write (#452 §7.1 inline strip): deleting a user row that
 // holds a bit-62 deny would otherwise unmask a surviving bit-62 role allow.
-// The stripped rows are returned for the post-commit audit.
+// The stripped rows are returned for the post-commit audit. Before the fenced
+// write, a row carrying a flag takes the any-rank verdict (Security#71).
 func (h *Handler) deleteChannelOverrideTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	serverID, userID, channelID, overrideID string,
 	deleted *deletedChannelOverride,
 ) ([]keyrotation.Rotation, map[string][]string, []administratorOverrideStrip, error) {
-	if _, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID); err != nil {
-		if errors.Is(err, errManageChannelsDenied) {
-			// #452 §7.2: no server-scope bit 3 on tx, so the delegated path decides.
-			return h.deleteDelegatedChannelOverrideTx(ctx, tx, serverID, userID, channelID, overrideID, deleted)
-		}
+	actorPerms, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID)
+	if errors.Is(err, errManageChannelsDenied) {
+		// #452 §7.2: no server-scope bit 3 on tx, so the delegated path decides.
+		return h.deleteDelegatedChannelOverrideTx(ctx, tx, serverID, userID, channelID, overrideID, deleted)
+	}
+	if err != nil {
 		return nil, nil, nil, err
 	}
 	_, linkedChat, err := lockChannelOverrideAuthority(ctx, tx, channelID, serverID)
@@ -3961,6 +4116,11 @@ func (h *Handler) deleteChannelOverrideTx(
 	}
 	row, err := rejectTemporaryChannelOverrideDelete(ctx, tx, channelID, overrideID)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+	// Security#71 (D-P26): deleting the row clears its flags, read merged
+	// under the row lock, after the move-grant 409.
+	if err := requireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, row.bits.allow&AnyRankPermissions); err != nil {
 		return nil, nil, nil, err
 	}
 	*deleted = deletedChannelOverride{row: row, authority: AuthorityServer}
@@ -4016,10 +4176,12 @@ func (h *Handler) deleteDelegatedChannelOverrideTx(
 
 // decideDelegatedDeleteTx is the delegated delete's verdicts on the locked row,
 // after the entry check (403/RS5) and the synced 409: a missing row (404), then
-// R1-R7 with next = (0, 0) (403), then the temporary move grant (409).
-// rejectTemporaryChannelOverrideDelete reads the row by id FOR UPDATE; a
-// missing row has no target to decide on and returns sql.ErrNoRows. The target
-// and the prior bits come from that locked row, never from the request.
+// R1-R7 with next = (0, 0) (403), then the temporary move grant (409), then
+// the any-rank verdict on the row's merged flags (Security#71, D-P26; review
+// finding B4), which R4 leaves to it. rejectTemporaryChannelOverrideDelete
+// reads the row by id FOR UPDATE; a missing row has no target to decide on and
+// returns sql.ErrNoRows. The target and the prior bits come from that locked
+// row, never from the request.
 func (h *Handler) decideDelegatedDeleteTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID, channelID, overrideID string, actorMasked Permission,
 ) (deletedChannelOverride, error) {
@@ -4034,7 +4196,10 @@ func (h *Handler) decideDelegatedDeleteTx(
 	}); decideErr != nil {
 		return deleted, decideErr
 	}
-	return deleted, err
+	if err != nil {
+		return deleted, err
+	}
+	return deleted, h.delegatedAnyRankChangeTx(ctx, tx, serverID, userID, row.bits.allow&AnyRankPermissions)
 }
 
 // deleteChannelOverrideRowTx is the delete's DML on both paths: the row by id,
@@ -4083,9 +4248,11 @@ type deletedChannelOverride struct {
 
 const (
 	// channelOverrideByIDSelect reads one row by id, unlocked on the delegated
-	// delete's pre-check.
+	// delete's pre-check. Its allow is the merged value, inactive_any_rank
+	// included (Security#71), so every reader sees the row's flags: R1-R7 on
+	// both delegated paths and the any-rank verdict on both delete paths.
 	channelOverrideByIDSelect = `
-		SELECT target_type, target_id, allow, deny, is_temporary, COALESCE(temporary_reason, '')
+		SELECT target_type, target_id, allow | inactive_any_rank, deny, is_temporary, COALESCE(temporary_reason, '')
 		FROM channel_permission_overrides WHERE id = $1 AND channel_id = $2`
 	// channelOverrideByIDLockQuery is the same read FOR UPDATE, the lock
 	// rejectTemporaryChannelOverrideDelete has always taken.
@@ -4107,9 +4274,9 @@ func readChannelOverrideByID(ctx context.Context, q rowQuerier, query, channelID
 
 // rejectTemporaryChannelOverrideDelete locks the row a delete removes FOR
 // UPDATE and returns it, with errTemporaryChannelOverrideManaged when it is a
-// lifecycle-owned temporary move grant. It also reads the row's target, allow
-// and deny (#452 §7.2 Delete), so the delegated path decides R1-R7 on the
-// locked row; the server-manager path ignores the row.
+// lifecycle-owned temporary move grant. It also reads the row's target, merged
+// allow and deny (#452 §7.2 Delete), so the delegated path decides R1-R7 on
+// the locked row, and both paths take the any-rank verdict on its flags.
 func rejectTemporaryChannelOverrideDelete(ctx context.Context, tx *sql.Tx, channelID, overrideID string) (storedChannelOverride, error) {
 	row, err := readChannelOverrideByID(ctx, tx, channelOverrideByIDLockQuery, channelID, overrideID)
 	if err != nil {
@@ -4208,6 +4375,11 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 	}
 	if errors.Is(err, errLinkedVoiceChat) {
 		respondLinkedVoiceChat(c)
+		return
+	}
+	var anyRank anyRankRefusal
+	if errors.As(err, &anyRank) {
+		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 		return
 	}
 	if req.syncPermissions && errors.Is(err, errTemporaryChannelOverrideManaged) {
@@ -4321,7 +4493,8 @@ func (h *Handler) enableChannelPermissionSyncTx(
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := h.resolveManageChannelsTx(ctx, tx, req.serverID, req.userID); err != nil {
+	actorPerms, err := h.resolveManageChannelsTx(ctx, tx, req.serverID, req.userID)
+	if err != nil {
 		return nil, nil, err
 	}
 	// The linked-chat refusal, authoritative (#467, D8): after the
@@ -4336,6 +4509,16 @@ func (h *Handler) enableChannelPermissionSyncTx(
 	}
 	if conflict {
 		return nil, nil, errTemporaryChannelOverrideManaged
+	}
+	// Security#71 (D-P26, LF): turning sync on deletes the channel's own rows,
+	// so their merged flags take the verdict, read under the channel lock
+	// before the flag flips. The copy-in adds nothing.
+	ownAnyRank, err := unsyncedChannelAnyRankTx(ctx, tx, []string{req.channelID})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := requireAnyRankChangeTx(ctx, tx, req.serverID, req.userID, actorPerms, ownAnyRank); err != nil {
+		return nil, nil, err
 	}
 	return h.FencePostStateLossTx(ctx, tx, req.serverID, req.userID, []string{req.channelID}, func() error {
 		var err error
@@ -4369,9 +4552,11 @@ func revalidateChannelPermissionSyncTx(ctx context.Context, tx *sql.Tx, serverID
 }
 
 // replaceChannelOverridesForSyncTx replaces one channel's overrides with its
-// category's rows. Each copied allow and deny is masked to the child's type set
-// (#452 D-M11, I9): C_voice for a voice child, C_text for every other type,
-// NULL included. A row that masks to zero is kept. It returns the bit-62 rows
+// category's rows. Each copied allow, deny and inactive_any_rank is masked to
+// the child's type set (#452 D-M11, I9; Security#71 D-P30): C_voice for a voice
+// child, C_text for every other type, NULL included, so a text child holds no
+// flag. The copy takes no any-rank verdict (LF). A row that masks to zero is
+// kept. It returns the bit-62 rows
 // it deleted, for the post-commit audit (Phase 4 M4); the caller has already
 // refused with 409 while a move_granted row exists.
 func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID, categoryID string) ([]administratorOverrideStrip, error) {
@@ -4386,10 +4571,11 @@ func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID
 		return nil, fmt.Errorf("delete channel overrides for sync: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny, inactive_any_rank)
 		SELECT gen_random_uuid(), $1, category.target_type, category.target_id,
 			category.allow & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
-			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
+			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
+			category.inactive_any_rank & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
 		FROM category_permission_overrides AS category
 		JOIN channels AS ch ON ch.id = $1
 		WHERE category.category_id = $2
@@ -4406,13 +4592,23 @@ func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID
 
 // disableChannelPermissionSync serializes removal from a category's sync set
 // with category cascades. It intentionally leaves existing overrides intact.
+// The copied rows then become the channel's own, so their merged any-rank
+// flags take the verdict first (Security#71, D-P26, consequence 9).
 func (h *Handler) disableChannelPermissionSync(ctx context.Context, serverID, channelID, userID, tokenEpoch string) (PresenceRecheckPlan, error) {
 	return h.withAuthorityCapture(ctx, serverID, []string{channelID}, nil,
 		func(ctx context.Context, tx *sql.Tx) error {
 			if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
 				return err
 			}
-			if _, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID); err != nil {
+			actorPerms, err := h.resolveManageChannelsTx(ctx, tx, serverID, userID)
+			if err != nil {
+				return err
+			}
+			kept, err := syncedChannelCopiedAnyRankTx(ctx, tx, channelID)
+			if err != nil {
+				return err
+			}
+			if err := requireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, kept); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE channels SET sync_permissions = FALSE WHERE id = $1`, channelID); err != nil {
@@ -4468,7 +4664,8 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			if err := credepoch.GuardFamilyTx(ctx, tx, authority.userID, authority.credentialEpoch); err != nil {
 				return err
 			}
-			if _, err := h.resolveManageChannelsTx(ctx, tx, authority.serverID, authority.userID); err != nil {
+			actorPerms, err := h.resolveManageChannelsTx(ctx, tx, authority.serverID, authority.userID)
+			if err != nil {
 				return err
 			}
 			locked, err := lockCategoryOverrideForDeleteTx(ctx, tx, overrideID, authority.categoryID, targetType, targetID)
@@ -4481,6 +4678,11 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			}
 			if conflict {
 				return errTemporaryChannelOverrideManaged
+			}
+			// Security#71 (D-P26, LF): the category row's own merged flags
+			// take the verdict; the child cascade deletes copies.
+			if err := requireAnyRankChangeTx(ctx, tx, authority.serverID, authority.userID, actorPerms, locked.anyRank); err != nil {
+				return err
 			}
 			var fenceErr error
 			*rotations, *deniedByChannel, fenceErr = h.FencePostStateLossTx(ctx, tx, authority.serverID, authority.userID, lockedChannelIDs, func() error {
@@ -4495,28 +4697,33 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 }
 
 // lockedCategoryOverride is the category override row a delete removes, with
-// the target read under lockCategoryOverrideForDeleteTx's row lock.
+// the target and the merged flags (Security#71) read under
+// lockCategoryOverrideForDeleteTx's row lock.
 type lockedCategoryOverride struct {
 	id, categoryID       string
 	targetType, targetID string
+	anyRank              Permission
 }
 
 // lockCategoryOverrideForDeleteTx locks the category override row FOR UPDATE
 // and requires the target read under that lock to be the caller's targetType
-// and targetID. A failed read returns the wrapped scan error; a different
-// target returns sql.ErrNoRows.
+// and targetID. It also reads the row's merged allow, masked to S. A failed
+// read returns the wrapped scan error; a different target returns
+// sql.ErrNoRows.
 func lockCategoryOverrideForDeleteTx(
 	ctx context.Context, tx *sql.Tx, overrideID, categoryID, targetType, targetID string,
 ) (lockedCategoryOverride, error) {
 	locked := lockedCategoryOverride{id: overrideID, categoryID: categoryID}
+	var merged int64
 	if err := tx.QueryRowContext(ctx, `
-		SELECT target_type, target_id
+		SELECT target_type, target_id, allow | inactive_any_rank
 		FROM category_permission_overrides
 		WHERE id = $1 AND category_id = $2
 		FOR UPDATE`, overrideID, categoryID,
-	).Scan(&locked.targetType, &locked.targetID); err != nil {
+	).Scan(&locked.targetType, &locked.targetID, &merged); err != nil {
 		return lockedCategoryOverride{}, fmt.Errorf("lock category override for delete: %w", err)
 	}
+	locked.anyRank = Permission(merged) & AnyRankPermissions
 	if locked.targetType != targetType || locked.targetID != targetID {
 		return lockedCategoryOverride{}, sql.ErrNoRows
 	}
@@ -4627,7 +4834,9 @@ func (h *Handler) syncedChannelsForCategory(
 
 // replaceCategoryOverridesForChannelsTx replaces each listed child's overrides
 // with the category's rows, masked per child to its type set like
-// replaceChannelOverridesForSyncTx (#452 D-M11, I9). It returns the bit-62
+// replaceChannelOverridesForSyncTx (#452 D-M11, I9), inactive_any_rank
+// included (Security#71 D-P30); the copy takes no any-rank verdict (LF). It
+// returns the bit-62
 // rows it deleted, for the post-commit audit (Phase 4 M4); every caller has
 // already refused with 409 while a move_granted row exists on the children.
 //
@@ -4650,10 +4859,11 @@ func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 		return nil, fmt.Errorf("replace synced category overrides: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+		INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny, inactive_any_rank)
 		SELECT gen_random_uuid(), child.channel_id, category.target_type, category.target_id,
 			category.allow & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
-			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
+			category.deny & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END,
+			category.inactive_any_rank & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
 		FROM unnest($1::uuid[]) AS child(channel_id)
 		JOIN channels AS ch ON ch.id = child.channel_id AND ch.linked_voice_channel_id IS NULL
 		CROSS JOIN category_permission_overrides AS category

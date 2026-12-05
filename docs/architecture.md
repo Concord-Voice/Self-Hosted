@@ -58,7 +58,7 @@ nginx normally derives client identity from its peer. The wrapper measures the D
 
 ### Control-plane blue-green deploys
 
-The [deploy controller](../infrastructure/deploy/concord-ctl.sh) selects `control-plane-single` and `media-single` for self-hosted instances. A rebuild can interrupt service on this host. The [overlap analysis](superpowers/specs/2026-11-14-253-control-plane-overlap-analysis.md) describes the two-process design for managed deployments.
+The [deploy controller](../infrastructure/deploy/concord-ctl.sh) selects `control-plane-single` and `media-single` for self-hosted instances. A rebuild can interrupt service on this host. The [overlap analysis](superpowers/specs/2026-11-14-253-control-plane-overlap-analysis.md) describes the two-process design for managed deployments. A migration that must never run beside an older binary needs no deploy change: `control-plane-single` stops the old control plane before the new image starts and migrates, and on the blue-green rail the schema gate reads `pending`, so the rebuild takes the drained path, which does the same. Migration 000211, which adds the voice any-rank permission bits, relies on this, and `TestMigration000211_CutoverGateSeesMigration` pins the gate.
 
 ## User authentication
 
