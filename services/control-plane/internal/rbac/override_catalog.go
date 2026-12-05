@@ -66,12 +66,12 @@ func channelScopedManagementCapability() map[string]bool {
 }
 
 // overrideListCapabilities is the capabilities object on the two override
-// list GETs only (Desktop voice-any-rank spec D1): channel_scoped_management
-// plus the flags for features those GETs lead to. effective_permissions says
-// this binary serves GET /channels/{id}/overrides/effective and GET
-// /categories/{id}/overrides/effective. GET /channels/{id}/permissions keeps
-// channelScopedManagementCapability, so it never advertises a feature it does
-// not have.
+// list GETs only: channel_scoped_management plus the flags for features those
+// GETs lead to. effective_permissions says this binary serves
+// GET /channels/{id}/overrides/effective and
+// GET /categories/{id}/overrides/effective. GET /channels/{id}/permissions
+// keeps channelScopedManagementCapability, so it never advertises a feature
+// it does not have.
 func overrideListCapabilities() map[string]bool {
 	caps := channelScopedManagementCapability()
 	caps["effective_permissions"] = true

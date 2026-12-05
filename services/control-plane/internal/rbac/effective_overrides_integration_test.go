@@ -1154,8 +1154,7 @@ type capabilitiesBody struct {
 }
 
 // Both override list GETs advertise the effective endpoints; GET
-// /channels/{id}/permissions, which has no such feature, does not (Desktop
-// voice-any-rank spec D1).
+// /channels/{id}/permissions, which has no such feature, does not.
 func TestListOverrides_EffectivePermissionsCapability(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newEffFixture(t, ts)
