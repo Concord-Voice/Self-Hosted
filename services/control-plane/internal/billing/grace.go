@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stripe/stripe-go/v87"
 )
 
@@ -220,4 +222,34 @@ func enqueueSettlement(ctx context.Context, tx *sql.Tx, subID, cusID string) err
 		return withStage(stageEnqueueSettlement, fmt.Errorf("billing: reconcile: enqueue settlement: %w", err))
 	}
 	return nil
+}
+
+// graceResponse is the cancel answer's grace object; false omits it (nothing
+// was owed by the time the settlement ran).
+func graceResponse(o graceOutcome) (gin.H, bool) {
+	switch o.state {
+	case graceWaived, gracePending:
+		return gin.H{"outcome": o.state}, true
+	case graceOwed:
+		h := gin.H{"outcome": graceOwed}
+		if o.anchor != nil {
+			if u, ok := payableInvoiceURL(o.anchor.HostedInvoiceURL); ok {
+				h["invoice_url"] = u
+			}
+			h["amount_due"] = o.anchor.AmountDue
+			h["currency"] = string(o.anchor.Currency)
+		}
+		return h, true
+	}
+	return nil, false
+}
+
+// payableInvoiceURL passes a hosted invoice URL to a client only when it is
+// https on invoice.stripe.com with no userinfo: the client opens it.
+func payableInvoiceURL(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host != "invoice.stripe.com" || u.User != nil {
+		return "", false
+	}
+	return u.String(), true
 }

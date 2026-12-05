@@ -870,7 +870,7 @@ func (s *Service) CancelSubscription(c *gin.Context) {
 		s.planChangeFailure(c, err)
 		return
 	}
-	if sub.Customer == nil || sub.Customer.ID != customer || sub.Status != stripe.SubscriptionStatusActive || sub.CancelAtPeriodEnd || sub.CancelAt != 0 {
+	if sub.Customer == nil || sub.Customer.ID != customer || !cancelableStatus(sub.Status) || sub.CancelAtPeriodEnd || sub.CancelAt != 0 {
 		abortWebhook(c, http.StatusConflict, "plan_change_conflict")
 		return
 	}
@@ -904,5 +904,18 @@ func (s *Service) CancelSubscription(c *gin.Context) {
 	s.unlockSubscription(ctx, conn, subID)
 	conn = nil
 	s.reconcilePlanChange(ctx, subID)
-	c.JSON(http.StatusOK, gin.H{"canceling": true})
+	body := gin.H{"canceling": true}
+	if sub.Status == stripe.SubscriptionStatusPastDue {
+		// The 7-day exit (spec §6.1): settle now so the answer says what is owed.
+		if grace, ok := graceResponse(s.settleSubscriptionNow(ctx, subID, customer)); ok {
+			body["grace"] = grace
+		}
+	}
+	c.JSON(http.StatusOK, body)
+}
+
+// cancelableStatus: past_due may cancel in-app too, for the 7-day exit.
+// trialing stays refused: no failed payment can exist yet.
+func cancelableStatus(st stripe.SubscriptionStatus) bool {
+	return st == stripe.SubscriptionStatusActive || st == stripe.SubscriptionStatusPastDue
 }
