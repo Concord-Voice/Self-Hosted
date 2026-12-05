@@ -31,6 +31,7 @@ type fakeInvoice struct {
 	AmountPaid       int64
 	Total            int64 // defaults to AmountDue; a credit note lowers AmountDue only
 	PrePaymentCredit int64 // sum of pre-payment credit notes
+	CreditApplied    int64 // customer balance applied at finalization
 	Currency         string
 	LinesPaged       bool // the list embeds only a one-off item; the subscription line is on the lines endpoint
 }
@@ -68,6 +69,7 @@ func (inv *fakeInvoice) render() map[string]any {
 		"hosted_invoice_url": inv.HostedInvoiceURL,
 		"amount_due":         inv.AmountDue, "amount_paid": inv.AmountPaid, "currency": inv.Currency,
 		"total": inv.Total, "pre_payment_credit_notes_amount": inv.PrePaymentCredit,
+		"starting_balance": -inv.CreditApplied, "ending_balance": 0,
 		"amount_remaining": inv.AmountDue - inv.AmountPaid,
 	}
 }

@@ -351,12 +351,18 @@ func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, dec
 	}
 	work := voidWorkFor(decision, invoices, row.graceInvoiceID.String)
 	for _, id := range work.drafts {
-		open, err := s.finalizeGraceDraft(ctx, id)
+		inv, err := s.finalizeGraceDraft(ctx, id)
 		if err != nil {
 			return "", err
 		}
-		if open {
+		switch {
+		case inv == nil:
+		case inv.Status == stripe.InvoiceStatusOpen:
 			work.targets = append(work.targets, id)
+		case inv.AmountPaid > 0 || inv.StartingBalance != inv.EndingBalance:
+			// Paid at finalization from the customer's credit balance: a void
+			// cannot return it, so an operator credits it back by hand.
+			work.paid = append(work.paid, id)
 		}
 	}
 	for _, id := range work.targets {
@@ -376,20 +382,19 @@ func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, dec
 
 // finalizeGraceDraft finalizes a draft target with auto_advance off, so it can
 // be voided: Stripe refuses to delete a subscription's draft, and never
-// finalizes a canceled subscription's drafts by itself. It reports whether the
-// invoice is now open. One already gone, or paid at finalization (nothing
-// due), needs no void. One finalized meanwhile fails here, and the retry lists
-// it as open and voids it.
-func (s *Service) finalizeGraceDraft(ctx context.Context, id string) (bool, error) {
+// finalizes a canceled subscription's drafts by itself. It returns the
+// finalized invoice, or nil when it is already gone. One finalized meanwhile
+// fails here, and the retry lists it as open and voids it.
+func (s *Service) finalizeGraceDraft(ctx context.Context, id string) (*stripe.Invoice, error) {
 	inv, err := s.Stripe.V1Invoices.FinalizeInvoice(ctx, id,
 		&stripe.InvoiceFinalizeInvoiceParams{AutoAdvance: stripe.Bool(false)})
 	if err != nil {
 		if isResourceMissing(err) {
-			return false, nil
+			return nil, nil
 		}
-		return false, withStage(stageGraceDraft, fmt.Errorf("billing: grace outbox: finalize draft: %w", err))
+		return nil, withStage(stageGraceDraft, fmt.Errorf("billing: grace outbox: finalize draft: %w", err))
 	}
-	return inv.Status == stripe.InvoiceStatusOpen, nil
+	return inv, nil
 }
 
 // reconcileAfterExit is best effort: the row and tier move now instead of on

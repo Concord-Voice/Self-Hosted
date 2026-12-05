@@ -60,6 +60,27 @@ func TestGraceOutbox_DraftTargetGoneOrPaidAtFinalize(t *testing.T) {
 	assert.Empty(t, fake.requestsTo(http.MethodPost, "/v1/invoices/in_apr_dg/void"))
 }
 
+func TestGraceOutbox_DraftPaidFromCreditNeedsOperator(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	newPayer(t, env, "cus_dc")
+	seedCanceledFakeSub(t, fake, "sub_dc", "cus_dc", "payment_failed")
+	fake.seedInvoice(fakeInvoice{ID: "in_feb_dc", Status: "open", Customer: "cus_dc", Subscription: "sub_dc",
+		AttemptCount: 5, FinalizedAt: graceFailAt, LineStart: graceFeb, LineEnd: graceMar})
+	// The customer's credit covers the whole draft, so Stripe pays it at finalization.
+	fake.seedInvoice(fakeInvoice{ID: "in_mar_dc", Status: "draft", Customer: "cus_dc", Subscription: "sub_dc",
+		LineStart: graceMar, LineEnd: graceApr, CreditApplied: 899})
+	enqueueGrace(t, env.DB, "sub_dc", "cus_dc")
+
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+
+	st := mustGraceState(t, env.DB, "sub_dc")
+	assert.True(t, st.Completed)
+	assert.Equal(t, classPostGracePaid, st.ErrorClass.String,
+		"credit spent on a period after grace is returned by an operator")
+}
+
 func TestGraceOutbox_UndecidedRowRequeuedDuringRunIsKept(t *testing.T) {
 	fake := newFakeStripe(t)
 	env := newTestService(t, fake)
