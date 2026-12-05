@@ -2,8 +2,9 @@ package rbac
 
 // The voice any-rank sub-permissions (Security#71, bits 33-35, S =
 // AnyRankPermissions). Each sub-bit has a base permission in the same row
-// (anyRankParent). A flag stays set; it takes effect only while its base
-// permission is on in the same row.
+// (33 on 18, 34 on 19 and 35 on 20). splitAnyRank encodes the pairing. A flag
+// stays set; it takes effect only while its base permission is on in the same
+// row.
 //
 // Storage (D-P4, D-P25): a row keeps a sub-bit whose base permission is on in
 // its live column (roles.permissions, an override's allow), and one whose base
@@ -36,13 +37,6 @@ const (
 	errMsgSubPermissionDeny            = `"Any rank" permissions cannot be denied`
 )
 
-// anyRankParent maps each any-rank sub-permission to its base permission.
-var anyRankParent = map[Permission]Permission{
-	PermMuteMembersAnyRank:   PermMuteMembers,
-	PermDeafenMembersAnyRank: PermDeafenMembers,
-	PermMoveMembersAnyRank:   PermMoveMembers,
-}
-
 // splitAnyRank splits a requested value into the two stored columns: a
 // sub-bit whose base permission is off in p goes to inactive, everything else
 // stays live. Bits 18-20 are the parents of bits 33-35, in the same order.
@@ -55,12 +49,6 @@ func splitAnyRank(p int64) (live, inactive int64) {
 // response and event carries it.
 func mergeAnyRank(live, inactive int64) int64 {
 	return live | inactive
-}
-
-// subPermissionsInDeny is the sub-bits a deny carries. A sub-permission
-// cannot be denied: a deny of its base permission removes it (D-P5).
-func subPermissionsInDeny(deny int64) Permission {
-	return Permission(deny) & AnyRankPermissions
 }
 
 // anyRankChanged is the sub-bits a write changes. Both arguments are merged
@@ -145,24 +133,21 @@ func UnsyncedChannelAnyRankTx(ctx context.Context, tx *sql.Tx, channelIDs []stri
 	return Permission(s), nil
 }
 
-// respondSubPermissionDeny writes the deny refusal's 400.
-func respondSubPermissionDeny(c *gin.Context, invalid Permission) {
+// rejectOverrideSubPermissionDeny writes the deny 400 and returns false when
+// the request denies a sub-bit. A sub-permission cannot be denied: a deny of
+// its base permission removes it (D-P5). Both override upserts run it before
+// any database read.
+func rejectOverrideSubPermissionDeny(c *gin.Context, req UpsertOverrideRequest) bool {
+	invalid := Permission(req.Deny) & AnyRankPermissions
+	if invalid == 0 {
+		return true
+	}
 	c.JSON(http.StatusBadRequest, gin.H{
 		"error":               errMsgSubPermissionDeny,
 		"sub_permission_deny": true,
 		"invalid_bits":        strconv.FormatInt(int64(invalid), 10),
 	})
-}
-
-// rejectOverrideSubPermissionDeny writes the deny 400 and returns false when
-// the request denies a sub-bit. Both override upserts run it before any
-// database read.
-func rejectOverrideSubPermissionDeny(c *gin.Context, req UpsertOverrideRequest) bool {
-	if invalid := subPermissionsInDeny(req.Deny); invalid != 0 {
-		respondSubPermissionDeny(c, invalid)
-		return false
-	}
-	return true
+	return false
 }
 
 // The stored row an override upsert replaces, both columns, with the same
@@ -171,23 +156,23 @@ func rejectOverrideSubPermissionDeny(c *gin.Context, req UpsertOverrideRequest) 
 // only; the delegated path reads its own locked prior row, already merged.
 const (
 	channelOverridePriorRowQuery = `
-		SELECT allow, deny, inactive_any_rank FROM channel_permission_overrides
+		SELECT allow, inactive_any_rank FROM channel_permission_overrides
 		WHERE channel_id = $1 AND target_type = $2 AND target_id = $3
 		FOR NO KEY UPDATE`
 	categoryOverridePriorRowQuery = `
-		SELECT allow, deny, inactive_any_rank FROM category_permission_overrides
+		SELECT allow, inactive_any_rank FROM category_permission_overrides
 		WHERE category_id = $1 AND target_type = $2 AND target_id = $3
 		FOR NO KEY UPDATE`
 )
 
 // overridePriorRow is one stored override row.
-type overridePriorRow struct{ allow, deny, inactive int64 }
+type overridePriorRow struct{ allow, inactive int64 }
 
 // readOverridePriorRowTx reads the stored row with query on tx. A missing row
 // is all zero.
 func readOverridePriorRowTx(ctx context.Context, tx *sql.Tx, query string, args ...any) (overridePriorRow, error) {
 	var row overridePriorRow
-	err := tx.QueryRowContext(ctx, query, args...).Scan(&row.allow, &row.deny, &row.inactive)
+	err := tx.QueryRowContext(ctx, query, args...).Scan(&row.allow, &row.inactive)
 	if errors.Is(err, sql.ErrNoRows) {
 		return overridePriorRow{}, nil
 	}

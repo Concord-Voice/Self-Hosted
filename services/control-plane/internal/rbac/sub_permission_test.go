@@ -6,25 +6,25 @@ package rbac
 
 import (
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestAnyRankParent_MapsExactly(t *testing.T) {
-	require.Len(t, anyRankParent, 3)
-	assert.Equal(t, Permission(1<<18), anyRankParent[Permission(1<<33)])
-	assert.Equal(t, Permission(1<<19), anyRankParent[Permission(1<<34)])
-	assert.Equal(t, Permission(1<<20), anyRankParent[Permission(1<<35)])
-}
-
+// Each pair is named: 33 on 18, 34 on 19, 35 on 20. A sub-bit beside the
+// wrong parent goes inactive.
 func TestSplitAnyRank_Matrix(t *testing.T) {
 	s := int64(AnyRankPermissions)
 	cases := []struct{ in, live, inactive int64 }{
 		{1 << 33, 0, 1 << 33},
 		{1<<18 | 1<<33, 1<<18 | 1<<33, 0},
+		{1<<19 | 1<<34, 1<<19 | 1<<34, 0},
+		{1<<18 | 1<<34, 1 << 18, 1 << 34},
 		{1<<20 | 1<<35 | 1<<33, 1<<20 | 1<<35, 1 << 33},
 		{s, 0, s},
 		{int64(ConcretePermissions), int64(ConcretePermissions), 0},
@@ -132,8 +132,32 @@ func TestDelegatedOverrideDecision_R4AndR5ExcludeAnyRank(t *testing.T) {
 		errDelegationR5SelfGain, "gaining a base permission")
 }
 
-func TestSubPermissionsInDeny_Matrix(t *testing.T) {
-	assert.Equal(t, Permission(1<<33), subPermissionsInDeny(1<<33))
-	assert.Zero(t, subPermissionsInDeny(1<<18))
-	assert.Equal(t, AnyRankPermissions, subPermissionsInDeny(int64(AnyRankPermissions)|1<<18))
+// A deny that carries a sub-bit is refused with the 400 and the refused bits.
+// A deny of a base permission alone passes and writes nothing.
+func TestRejectOverrideSubPermissionDeny_Matrix(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name    string
+		deny    int64
+		invalid string
+	}{
+		{"one sub-bit", 1 << 33, "8589934592"},
+		{"a base permission only", 1 << 18, ""},
+		{"every sub-bit and a base permission", int64(AnyRankPermissions) | 1<<18, "60129542144"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			ok := rejectOverrideSubPermissionDeny(c, UpsertOverrideRequest{Deny: tc.deny})
+			if tc.invalid == "" {
+				assert.True(t, ok)
+				assert.Zero(t, w.Body.Len(), "no body is written")
+				return
+			}
+			assert.False(t, ok)
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.JSONEq(t, `{"error":"\"Any rank\" permissions cannot be denied","sub_permission_deny":true,"invalid_bits":"`+
+				tc.invalid+`"}`, w.Body.String())
+		})
+	}
 }

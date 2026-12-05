@@ -3188,7 +3188,7 @@ func (h *Handler) decideDelegatedUpsertTx(
 		return err
 	}
 	state.priorMerged = int64(prior.allow)
-	if err := h.delegatedAnyRankVerdictTx(ctx, tx, req, state.priorMerged); err != nil {
+	if err := h.delegatedAnyRankChangeTx(ctx, tx, req.serverID, req.userID, anyRankChanged(req.request.Allow, state.priorMerged)); err != nil {
 		return err
 	}
 	if state.gateOutcome, err = h.requireOverrideGate(ctx, tx, g, overrideGateInput{
@@ -3201,12 +3201,6 @@ func (h *Handler) decideDelegatedUpsertTx(
 		return errOverrideBitsInvalidForChannelType{invalid: invalid}
 	}
 	return nil
-}
-
-// delegatedAnyRankVerdictTx is the delegated upsert's any-rank verdict
-// (Security#71) on the requested allow against the merged prior.
-func (h *Handler) delegatedAnyRankVerdictTx(ctx context.Context, tx *sql.Tx, req channelOverrideRequest, priorMerged int64) error {
-	return h.delegatedAnyRankChangeTx(ctx, tx, req.serverID, req.userID, anyRankChanged(req.request.Allow, priorMerged))
 }
 
 // delegatedAnyRankChangeTx is the delegated paths' any-rank verdict: a
