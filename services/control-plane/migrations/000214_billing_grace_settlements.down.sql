@@ -1,5 +1,5 @@
--- 000213_billing_grace_settlements.down.sql
--- Guarded down for 000213 (000182 shape, schema-aware).
+-- 000214_billing_grace_settlements.down.sql
+-- Guarded down for 000214 (000182 shape, schema-aware).
 --
 -- A decided row records what was done at Stripe (an invoice voided, a credit
 -- note issued, a subscription cancelled), or a decision still to be carried
@@ -11,8 +11,8 @@
 --
 -- Recovery after a refused down: golang-migrate records the TARGET version as
 -- dirty before it runs this file, while the file's implicit transaction rolled
--- back and the schema is still at 213. Confirm the table exists, then
--- `force 213` and boot. Never force the previous version. See
+-- back and the schema is still at 214. Confirm the table exists, then
+-- `force 214` and boot. Never force the previous version. See
 -- .claude/rules/domains/migrations.md.
 DO $$
 DECLARE

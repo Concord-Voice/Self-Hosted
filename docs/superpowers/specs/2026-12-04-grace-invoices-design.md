@@ -300,9 +300,9 @@ could turn a granted exit into a refusal.
 - Erasure: after `eraseCustomer` succeeds, the erasure worker deletes that Customer's
   settlement rows. They hold only Stripe ids, and nothing is collectable afterwards.
 
-### 5.6 Data model: migration 000213
+### 5.6 Data model: migration 000214
 
-`000213_billing_grace_settlements.up.sql` is the next free number at origin/main
+`000214_billing_grace_settlements.up.sql` is the next free number at origin/main
 38e48c36; renumber if another PR takes it first.
 
 ```sql
@@ -358,7 +358,7 @@ ON CONFLICT (stripe_subscription_id) DO NOTHING;
   'prorate_annual')`, or
   `decision IS NOT NULL AND completed_at IS NULL`; then drop. Undecided rows are dropped: a
   re-up re-runs the backfill and new events re-enqueue. After a refused down, confirm the
-  table exists, then `force 213`, never the previous version.
+  table exists, then `force 214`, never the previous version.
 
 ## 6. The 7-day exit by channel
 
@@ -441,7 +441,7 @@ Under the per-Customer Checkout lock, after `customerHasLiveSubscription` (so
 
 ## 9. Invoices that predate the deploy
 
-Migration 000213 enqueues every locally stored Stripe subscription already `canceled`, with
+Migration 000214 enqueues every locally stored Stripe subscription already `canceled`, with
 `origin = 'backfill'`. The worker applies **P1 only** to those rows. A customer who
 cancelled before this deploy kept access to the end of the period, so the exit's premise
 (access ends now) never held, and the CHECK forbids `exit` on a backfill row. Rows that are
@@ -513,8 +513,8 @@ the Stripe docs.
 **Docs to update (same PR):**
 - `docs/api/openapi.yaml`: checkout-session `409 invoice_due` and its body; the subscription
   cancel route accepts `past_due` and returns `grace`.
-- `.claude/rules/domains/migrations.md` "Stripe billing": a 000213 row with its down guard and
-  `force 213` recovery; `billing_grace_settlements` in "Key Tables Reference" and in the no-FK
+- `.claude/rules/domains/migrations.md` "Stripe billing": a 000214 row with its down guard and
+  `force 214` recovery; `billing_grace_settlements` in "Key Tables Reference" and in the no-FK
   `truncateAllTablesOnce` note.
 - `CLAUDE.md` Key Counts, through the counts script (migration count).
 - `services/control-plane/migrations/README.md`, if it lists the billing tables.

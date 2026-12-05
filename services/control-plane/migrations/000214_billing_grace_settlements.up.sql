@@ -1,4 +1,4 @@
--- 000213_billing_grace_settlements.up.sql
+-- 000214_billing_grace_settlements.up.sql
 -- One settlement per Stripe subscription that ended while an invoice was
 -- unpaid (spec docs/superpowers/specs/2026-12-04-grace-invoices-design.md §5.6).
 --

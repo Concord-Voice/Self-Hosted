@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000213)
+## Existing Migrations (000001–000214)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -324,7 +324,7 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000209 | channel_override_catalog | Strips channel and category permission overrides to the per-type catalog (voice keeps the voice subset, which drops bit 10; text and bulletin keep the text subset; categories keep the union) and records the prior values in `permission_override_strip_receipts`. Adds four VALID catalog CHECKs (channel and category) and two NOT VALID bit-62 CHECKs on channel overrides; the Go cleanup removes the remaining bit-62 rows. The down restores stripped bits from the receipts but never bit 30, or bit 62 on categories. |
 | 000210 | linked_chat_voice_authority | A voice channel's linked chat now uses its voice channel's permissions (#467), so its own state is removed: clears `sync_permissions` on every linked chat and deletes every linked chat override row without bit 62, recording both in `linked_chat_sync_receipts` and `linked_chat_override_receipts`. Bit-62 rows are left for the Go cleanup step, which writes them to the same receipt table with bit 62 cleared. Row locks only, 3 s lock timeout. The down restores the flags and the receipt rows whose channel (and user target) still exists, except temporary move grants, with bit 62 masked out, then drops both tables; it cannot restore bit 62 or purged chat keys. |
 | 000211 | voice_any_rank_permissions | Adds voice any-rank permission bits 33-35 (Mute, Deafen and Move Members any rank). Strips stray bits 33-35 from roles, backfills Move any rank into roles that hold Move Members, and widens the four override catalog CHECKs to include the new bits. Adds CHECKs that each any-rank bit implies its base bit and that no override deny holds one, plus an `inactive_any_rank` column with its CHECKs on roles and both override tables. The down drops all of these and keeps the rollback state for a later up. |
-| 000213 | billing_grace_settlements | Grace settlement outbox: one row per Stripe subscription that ended or is ending past due, with no FK. Records the settlement decision (`exit`, `void_post_grace`, `prorate_annual`, `none`) before any Stripe write; CHECKs pin the 7-day exit evidence and the decided/completed pairing. Backfills canceled Stripe rows as `origin = 'backfill'`. The down refuses while any row records a decision that wrote to Stripe, or a decision not yet completed. |
+| 000214 | billing_grace_settlements | Grace settlement outbox: one row per Stripe subscription that ended or is ending past due, with no FK. Records the settlement decision (`exit`, `void_post_grace`, `prorate_annual`, `none`) before any Stripe write; CHECKs pin the 7-day exit evidence and the decided/completed pairing. Backfills canceled Stripe rows as `origin = 'backfill'`. The down refuses while any row records a decision that wrote to Stripe, or a decision not yet completed. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

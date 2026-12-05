@@ -11,24 +11,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000213: billing_grace_settlements, one settlement per Stripe
+// Migration 000214: billing_grace_settlements, one settlement per Stripe
 // subscription that ended while an invoice was unpaid. Round trips and
 // refusals run in rolled-back transactions, as in the 000182 tests.
 
-const migration000213Refusal = "cannot drop billing_grace_settlements while recorded settlement decisions exist"
+const migration000214Refusal = "cannot drop billing_grace_settlements while recorded settlement decisions exist"
 
-func migration000213UpSQL(t *testing.T) string {
+func migration000214UpSQL(t *testing.T) string {
 	t.Helper()
-	return migrationReadFile(t, "../../migrations/000213_billing_grace_settlements.up.sql")
+	return migrationReadFile(t, "../../migrations/000214_billing_grace_settlements.up.sql")
 }
 
-func migration000213DownSQL(t *testing.T) string {
+func migration000214DownSQL(t *testing.T) string {
 	t.Helper()
-	return migrationReadFile(t, "../../migrations/000213_billing_grace_settlements.down.sql")
+	return migrationReadFile(t, "../../migrations/000214_billing_grace_settlements.down.sql")
 }
 
-// migration000213Insert writes a settlement row; decision "" leaves it undecided.
-func migration000213Insert(q migrationExecer, origin, decision string, completed bool) error {
+// migration000214Insert writes a settlement row; decision "" leaves it undecided.
+func migration000214Insert(q migrationExecer, origin, decision string, completed bool) error {
 	var dec, decidedAt, completedAt any
 	if decision != "" {
 		dec, decidedAt = decision, time.Now()
@@ -44,8 +44,8 @@ func migration000213Insert(q migrationExecer, origin, decision string, completed
 	return err
 }
 
-// migration000213InsertExit writes an exit row whose cancel request came gap after the failure.
-func migration000213InsertExit(q migrationExecer, origin, gap string) error {
+// migration000214InsertExit writes an exit row whose cancel request came gap after the failure.
+func migration000214InsertExit(q migrationExecer, origin, gap string) error {
 	_, err := q.Exec(`
 		INSERT INTO billing_grace_settlements
 		    (stripe_subscription_id, stripe_customer_id, origin, decision, decided_at,
@@ -56,7 +56,7 @@ func migration000213InsertExit(q migrationExecer, origin, gap string) error {
 	return err
 }
 
-func TestMigration000213_UpDownUpRoundTrip(t *testing.T) {
+func TestMigration000214_UpDownUpRoundTrip(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
@@ -79,25 +79,25 @@ func TestMigration000213_UpDownUpRoundTrip(t *testing.T) {
 		assert.NotContains(t, line, "FOREIGN KEY")
 	}
 
-	_, err = tx.Exec(migration000213DownSQL(t))
+	_, err = tx.Exec(migration000214DownSQL(t))
 	require.NoError(t, err, "the down must drop a table with no decided rows")
 	assert.Empty(t, migrationSchemaSnapshot(t, tx, "billing_grace_settlements"))
-	_, err = tx.Exec(migration000213DownSQL(t))
+	_, err = tx.Exec(migration000214DownSQL(t))
 	require.NoError(t, err, "a second down must return without error")
 
-	_, err = tx.Exec(migration000213UpSQL(t))
+	_, err = tx.Exec(migration000214UpSQL(t))
 	require.NoError(t, err)
 	assert.Equal(t, applied, migrationSchemaSnapshot(t, tx, "billing_grace_settlements"))
 }
 
-func TestMigration000213_BackfillsOnlyCanceledStripeRows(t *testing.T) {
+func TestMigration000214_BackfillsOnlyCanceledStripeRows(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
-	_, err = tx.Exec(migration000213DownSQL(t))
+	_, err = tx.Exec(migration000214DownSQL(t))
 	require.NoError(t, err)
 
 	canceledSub := "sub_test_" + uuid.NewString()
@@ -116,7 +116,7 @@ func TestMigration000213_BackfillsOnlyCanceledStripeRows(t *testing.T) {
 		testhelpers.CreateUser(t, db))
 	require.NoError(t, err)
 
-	_, err = tx.Exec(migration000213UpSQL(t))
+	_, err = tx.Exec(migration000214UpSQL(t))
 	require.NoError(t, err)
 
 	var n int
@@ -131,25 +131,25 @@ func TestMigration000213_BackfillsOnlyCanceledStripeRows(t *testing.T) {
 	assert.False(t, decided)
 }
 
-func TestMigration000213_ExitEvidenceCheck(t *testing.T) {
+func TestMigration000214_ExitEvidenceCheck(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
-	require.NoError(t, migration000213InsertExit(db, "event", "7 days"), "exactly 7 days is inside the exit")
-	err := migration000213InsertExit(db, "event", "7 days 1 second")
+	require.NoError(t, migration000214InsertExit(db, "event", "7 days"), "exactly 7 days is inside the exit")
+	err := migration000214InsertExit(db, "event", "7 days 1 second")
 	migrationRequirePQError(t, err, "23514", "billing_grace_settlements_exit_evidence_check")
 
-	require.NoError(t, migration000213InsertExit(db, "event", "1 hour"), "control for the backfill refusal")
-	err = migration000213InsertExit(db, "backfill", "1 hour")
+	require.NoError(t, migration000214InsertExit(db, "event", "1 hour"), "control for the backfill refusal")
+	err = migration000214InsertExit(db, "backfill", "1 hour")
 	migrationRequirePQError(t, err, "23514", "billing_grace_settlements_exit_evidence_check")
 }
 
-func TestMigration000213_DecidedAndCompletedChecks(t *testing.T) {
+func TestMigration000214_DecidedAndCompletedChecks(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
-	require.NoError(t, migration000213Insert(db, "event", "void_post_grace", true), "control")
-	require.NoError(t, migration000213Insert(db, "event", "prorate_annual", false), "control: annual proration is a decision")
+	require.NoError(t, migration000214Insert(db, "event", "void_post_grace", true), "control")
+	require.NoError(t, migration000214Insert(db, "event", "prorate_annual", false), "control: annual proration is a decision")
 
 	_, err := db.Exec(`
 		INSERT INTO billing_grace_settlements (stripe_subscription_id, stripe_customer_id, decision)
@@ -161,11 +161,11 @@ func TestMigration000213_DecidedAndCompletedChecks(t *testing.T) {
 		VALUES ($1, 'cus_test', NOW())`, "sub_test_"+uuid.NewString())
 	migrationRequirePQError(t, err, "23514", "billing_grace_settlements_completed_check")
 
-	err = migration000213Insert(db, "event", "refund", false)
+	err = migration000214Insert(db, "event", "refund", false)
 	migrationRequirePQError(t, err, "23514", "billing_grace_settlements_decision_check")
 }
 
-func TestMigration000213_ColumnChecks(t *testing.T) {
+func TestMigration000214_ColumnChecks(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
@@ -184,10 +184,10 @@ func TestMigration000213_ColumnChecks(t *testing.T) {
 	}
 }
 
-func TestMigration000213_DownRefusesDecidedRows(t *testing.T) {
+func TestMigration000214_DownRefusesDecidedRows(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	down := migration000213DownSQL(t)
+	down := migration000214DownSQL(t)
 
 	for _, tc := range []struct {
 		name, decision string
@@ -206,18 +206,18 @@ func TestMigration000213_DownRefusesDecidedRows(t *testing.T) {
 			require.NoError(t, err)
 			defer migrationRollback(t, tx)
 			if tc.decision == "exit" {
-				require.NoError(t, migration000213InsertExit(tx, "event", "1 hour"))
+				require.NoError(t, migration000214InsertExit(tx, "event", "1 hour"))
 				// Completed, so only the exit arm of the guard can refuse it.
 				_, err = tx.Exec(`UPDATE billing_grace_settlements SET completed_at = NOW() WHERE decision = 'exit'`)
 				require.NoError(t, err)
 			} else {
-				require.NoError(t, migration000213Insert(tx, "event", tc.decision, tc.completed))
+				require.NoError(t, migration000214Insert(tx, "event", tc.decision, tc.completed))
 			}
 
 			_, err = tx.Exec(down)
 			if tc.refuse {
 				migrationRequirePQError(t, err, "23001", "")
-				assert.Contains(t, err.Error(), migration000213Refusal)
+				assert.Contains(t, err.Error(), migration000214Refusal)
 				return
 			}
 			require.NoError(t, err)
@@ -225,8 +225,8 @@ func TestMigration000213_DownRefusesDecidedRows(t *testing.T) {
 	}
 
 	t.Run("checks only after it holds the lock", func(t *testing.T) {
-		migrationRequireGuardRunsUnderLock(t, db, down, "billing_grace_settlements", migration000213Refusal,
-			func(tx *sql.Tx) error { return migration000213Insert(tx, "event", "void_post_grace", true) })
+		migrationRequireGuardRunsUnderLock(t, db, down, "billing_grace_settlements", migration000214Refusal,
+			func(tx *sql.Tx) error { return migration000214Insert(tx, "event", "void_post_grace", true) })
 	})
 
 	var present bool

@@ -19,7 +19,7 @@
 - Never log or store `hosted_invoice_url`; return it only when it parses as `https` with host `invoice.stripe.com`.
 - Stripe ids are logged only under the constant keys `logKeySubID`, `logKeyCustomerID`, plus a new `logKeyInvoiceID = "stripe_invoice_id"`.
 - Idempotency-Key `grace-void:<invoice id>` on each void; `grace-exit-cancel:<subscription id>` on the exit cancel.
-- Migration `000213_billing_grace_settlements` (renumber on collision); guarded down in the 000182 shape; recovery `force 213`.
+- Migration `000214_billing_grace_settlements` (renumber on collision); guarded down in the 000182 shape; recovery `force 214`.
 - Public repository: no private repository names, private issue numbers or private product names in code, comments, tests, commits or PR text.
 - Commits: Conventional Commits with a bare `type:` (no scope).
 - Field and method names follow spec §10 (R1-R7, checked 2026-12-04). On any void error, re-fetch the invoice and classify by its `status` (spec §10 R3); never match on an error code.
@@ -34,12 +34,12 @@
 
 ---
 
-### Task 1: Migration 000213 and test-database wiring
+### Task 1: Migration 000214 and test-database wiring
 
 **Files:**
-- Create: `services/control-plane/migrations/000213_billing_grace_settlements.up.sql`
-- Create: `services/control-plane/migrations/000213_billing_grace_settlements.down.sql`
-- Create: `services/control-plane/internal/database/migration_000213_test.go`
+- Create: `services/control-plane/migrations/000214_billing_grace_settlements.up.sql`
+- Create: `services/control-plane/migrations/000214_billing_grace_settlements.down.sql`
+- Create: `services/control-plane/internal/database/migration_000214_test.go`
 - Modify: `services/control-plane/internal/testhelpers/testdb/testdb.go` (no-FK truncate list, beside `billing_erasure_outbox`)
 - Modify: `services/control-plane/internal/testhelpers/testdb_test.go` if it pins that list
 - Modify: `.claude/rules/domains/migrations.md` ("Stripe billing" table and recovery table, "Shape rules writers keep", "Key Tables Reference")
@@ -48,17 +48,17 @@
 **Interfaces:**
 - Produces: table `billing_grace_settlements` exactly as spec §5.6 (columns, three named CHECKs, `idx_billing_grace_settlements_due`, `idx_billing_grace_settlements_customer`, backfill insert).
 
-- [ ] **Step 1: Write the failing migration tests** in `migration_000213_test.go`, following `migration_000182_test.go`:
-  - `TestMigration000213_BackfillsOnlyCanceledStripeRows`: before up (run the down first), seed a `stripe` row `canceled`, a `stripe` row `active`, a `code` row; after up, exactly one row, `origin = 'backfill'`, `decision IS NULL`.
-  - `TestMigration000213_ExitEvidenceCheck`: an `exit` row with `cancel_requested_at - first_failed_at = 7 days` inserts; `7 days 1 second` fails with SQLSTATE `23514`; an `exit` row with `origin = 'backfill'` fails `23514`. Each refusal paired with its passing control.
-  - `TestMigration000213_DecidedAndCompletedChecks`: `decision` without `decided_at` fails; `completed_at` with NULL `decision` fails.
-  - `TestMigration000213_DownRefusesDecidedRows`: with a `void_post_grace` row the down raises `restrict_violation`; with a decided-but-uncompleted `none` row it raises; with only undecided rows it drops. Use `migrationRequireGuardRunsUnderLock` for the lock-before-test proof.
-- [ ] **Step 2: Run them to see them fail.** `cd services/control-plane && go test -race -p 1 ./internal/database/ -run TestMigration000213 -v`. Expected: FAIL (no such migration file).
+- [ ] **Step 1: Write the failing migration tests** in `migration_000214_test.go`, following `migration_000182_test.go`:
+  - `TestMigration000214_BackfillsOnlyCanceledStripeRows`: before up (run the down first), seed a `stripe` row `canceled`, a `stripe` row `active`, a `code` row; after up, exactly one row, `origin = 'backfill'`, `decision IS NULL`.
+  - `TestMigration000214_ExitEvidenceCheck`: an `exit` row with `cancel_requested_at - first_failed_at = 7 days` inserts; `7 days 1 second` fails with SQLSTATE `23514`; an `exit` row with `origin = 'backfill'` fails `23514`. Each refusal paired with its passing control.
+  - `TestMigration000214_DecidedAndCompletedChecks`: `decision` without `decided_at` fails; `completed_at` with NULL `decision` fails.
+  - `TestMigration000214_DownRefusesDecidedRows`: with a `void_post_grace` row the down raises `restrict_violation`; with a decided-but-uncompleted `none` row it raises; with only undecided rows it drops. Use `migrationRequireGuardRunsUnderLock` for the lock-before-test proof.
+- [ ] **Step 2: Run them to see them fail.** `cd services/control-plane && go test -race -p 1 ./internal/database/ -run TestMigration000214 -v`. Expected: FAIL (no such migration file).
 - [ ] **Step 3: Write the up file** from spec §5.6, with a header comment naming the table's purpose, the no-FK choice, the backfill and the down guard.
 - [ ] **Step 4: Write the down file**: `to_regclass(format('%I.billing_grace_settlements', current_schema()))` guard, `LOCK TABLE … IN ACCESS EXCLUSIVE MODE`, the two refusal predicates of spec §5.6 with `ERRCODE = 'restrict_violation'`, then `DROP TABLE`. Every statement schema-qualified with `format('%I.…', current_schema())`; never `public.`.
 - [ ] **Step 5: Add `billing_grace_settlements` to the no-FK truncate list** in `testdb.go`.
 - [ ] **Step 6: Run the tests.** Same command; expected PASS. Then run `squawk` through pre-commit on the up file; expected no findings.
-- [ ] **Step 7: Update `migrations.md`** (000213 row; refused down leaves the version dirty, confirm the table exists, force 213, never the previous version; key-table entry; no-FK note) and run `./scripts/update-claude-md-counts.sh`.
+- [ ] **Step 7: Update `migrations.md`** (000214 row; refused down leaves the version dirty, confirm the table exists, force 214, never the previous version; key-table entry; no-FK note) and run `./scripts/update-claude-md-counts.sh`.
 - [ ] **Step 8: Commit.** `git commit -m "feat: add billing_grace_settlements outbox with backfill"`
 
 ### Task 2: Fake Stripe invoices, void and subscription cancel (test-only)

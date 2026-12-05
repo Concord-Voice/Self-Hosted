@@ -875,7 +875,7 @@ a Stripe row, a Customer mapping or an erasure obligation exists.
   listed: `CASCADE` from `users` clears it, as it clears the other FK children
   of `users`.
 
-**Grace settlements (000213).** `billing_grace_settlements`: one row per Stripe
+**Grace settlements (000214).** `billing_grace_settlements`: one row per Stripe
 subscription that ended while an invoice was unpaid (spec
 `docs/superpowers/specs/2026-12-04-grace-invoices-design.md` §5.6). Reconcile
 enqueues with `ON CONFLICT (stripe_subscription_id) DO UPDATE SET enqueues =
@@ -886,9 +886,9 @@ before any Stripe write. Stripe ids only, no FK. `_exit_evidence_check` refuses
 an exit more than 7 days after the first failed payment, and any exit on a
 `backfill` row. The up backfills every canceled `stripe` row as `backfill`. The
 down is the guarded shape above: it refuses while any row records a void, a
-credit note or an exit, or any decided row is uncompleted. A refused 000213 down
+credit note or an exit, or any decided row is uncompleted. A refused 000214 down
 leaves the previous version dirty; confirm `billing_grace_settlements` exists,
-then force **213**, never the previous version.
+then force **214**, never the previous version.
 
 ## Account-guard maturity (migration 000189, #3680)
 
@@ -1247,5 +1247,5 @@ Never add a rule to `excluded_rules` to quiet one migration.
 - `stripe_customers` (migration 000180, #2033) — user ↔ Stripe Customer, one each way; `last_checkout_at` feeds the drift worker's discovery pass; cascades with the user; guarded down.
 - `stripe_webhook_events` (migration 000181, #2033) — webhook dedupe by `evt_` id; no payload column; 30-day retention by `processed_at`; plain down.
 - `billing_erasure_outbox` (migration 000182, #2033) — pending Stripe Customer erasures, written with `ON CONFLICT (stripe_customer_id) DO NOTHING`; no user id and no FK, so an obligation outlives its user; guarded down.
-- `billing_grace_settlements` (migration 000213) — one settlement per Stripe subscription that ended with an unpaid invoice; Stripe ids only, no FK; guarded down. See "Stripe billing" above.
+- `billing_grace_settlements` (migration 000214) — one settlement per Stripe subscription that ended with an unpaid invoice; Stripe ids only, no FK; guarded down. See "Stripe billing" above.
 - `accountguard_state` (migration 000189, #3680) — singleton activation marker for the account guard: one row, `activated_at` NULL until PR7b sets it; first reader is PR3's runner, which treats a missing row as an error. Guarded down; see "Account-guard maturity" above.
