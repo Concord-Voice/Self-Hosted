@@ -154,6 +154,11 @@ func TestMigration000212_BlockedReAddKeepsSanction(t *testing.T) {
 
 	tx, err := ts.DB.Begin()
 	require.NoError(t, err)
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			t.Errorf("rollback block setup: %v", rbErr)
+		}
+	}()
 	require.NoError(t, dmblock.RecordBlockTx(context.Background(), tx, blocker.ID, leaver.ID, uuid.NewString()))
 	// The blocked friendship is what 000146's guard reads. It must be written in
 	// the transaction that records the reconciliation evidence.

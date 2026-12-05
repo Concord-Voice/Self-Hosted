@@ -60,12 +60,15 @@ func TestDMHardEnforcementSuccessorCannotClearOwnMute(t *testing.T) {
 
 // Admins sanctioned by another admin cannot clear their own mute or deafen,
 // and no admin can set one on themselves. Another admin can still clear both.
+// A member who is not an admin and targets themselves still gets 403, because
+// the admin check runs before the self check.
 func TestDMHardEnforcementAdminCannotTargetSelf(t *testing.T) {
 	ts := setupTS(t)
 	creator := ts.CreateTestUser(t, "hsacreator")
 	mutedAdmin := ts.CreateTestUser(t, "hsamuted")
 	deafenedAdmin := ts.CreateTestUser(t, "hsadeafened")
-	convID := createTestGroup(t, ts, creator, mutedAdmin, deafenedAdmin)
+	member := ts.CreateTestUser(t, "hsamember")
+	convID := createTestGroup(t, ts, creator, mutedAdmin, deafenedAdmin, member)
 	creatorAuth := testhelpers.AuthHeaders(creator.AccessToken)
 	for _, u := range []testhelpers.TestUser{mutedAdmin, deafenedAdmin} {
 		w := ts.DoRequest(http.MethodPatch, pathDMConversationsPrefix+convID+pathMembersSlash+u.ID,
@@ -88,6 +91,20 @@ func TestDMHardEnforcementAdminCannotTargetSelf(t *testing.T) {
 	requireSelfTargetRefused(t, ts.DoRequest(http.MethodPost, dmHardPath(convID, creator.ID, pathDeafen), nil, creatorAuth))
 	gotMuted, gotDeafened = liveDMSanction(t, ts, convID, creator.ID)
 	assert.Equal(t, [2]bool{false, false}, [2]bool{gotMuted, gotDeafened}, "a refused self-sanction changes nothing")
+
+	memberAuth := testhelpers.AuthHeaders(member.AccessToken)
+	for _, tc := range []struct{ method, action, msg string }{
+		{http.MethodPost, pathMute, "Only group admins can server-mute"},
+		{http.MethodDelete, pathMute, "Only group admins can remove server-mute"},
+		{http.MethodPost, pathDeafen, "Only group admins can server-deafen"},
+		{http.MethodDelete, pathDeafen, "Only group admins can remove server-deafen"},
+	} {
+		w := ts.DoRequest(tc.method, dmHardPath(convID, member.ID, tc.action), nil, memberAuth)
+		require.Equal(t, http.StatusForbidden, w.Code, "%s %s: %s", tc.method, tc.action, w.Body.String())
+		assert.Contains(t, w.Body.String(), tc.msg)
+	}
+	gotMuted, gotDeafened = liveDMSanction(t, ts, convID, member.ID)
+	assert.Equal(t, [2]bool{false, false}, [2]bool{gotMuted, gotDeafened}, "a non-admin self-target changes nothing")
 
 	requireDMSanctionWrite(t, ts.DoRequest(http.MethodDelete, dmHardPath(convID, mutedAdmin.ID, pathMute), nil, creatorAuth))
 	requireDMSanctionWrite(t, ts.DoRequest(http.MethodDelete, dmHardPath(convID, deafenedAdmin.ID, pathDeafen), nil, creatorAuth))
