@@ -376,7 +376,7 @@ func (s *Service) invoiceSettled(c *gin.Context, cus string) bool {
 	}
 	s.Log.Info("billing: checkout refused while an invoice is open",
 		logKeyCustomerID, cus, logKeyInvoiceID, inv.ID)
-	body := gin.H{"error": checkoutErrInvoiceDue, "amount_due": inv.AmountDue, "currency": string(inv.Currency)}
+	body := gin.H{"error": checkoutErrInvoiceDue, "amount_due": inv.AmountRemaining, "currency": string(inv.Currency)}
 	if u, ok := payableInvoiceURL(inv.HostedInvoiceURL); ok {
 		body["invoice_url"] = u
 	}

@@ -143,9 +143,64 @@ func TestSettleNow_ExitWithBlockedVoidReportsOwed(t *testing.T) {
 	require.NotNil(t, out.anchor)
 	assert.Equal(t, "in_feb_sub_xb", out.anchor.ID)
 	assert.Equal(t, classVoidBlocked, mustGraceState(t, env.DB, "sub_xb").ErrorClass.String)
+	h, ok := graceResponse(out)
+	require.True(t, ok)
+	assert.Equal(t, out.anchor.AmountRemaining, h["amount_due"], "the cancel answer names what is still owed")
+	assert.Less(t, h["amount_due"], out.anchor.AmountDue)
 
 	again := env.Svc.settleSubscriptionNow(graceCtx(t), "sub_xb", "cus_xb")
 	assert.Equal(t, graceOwed, again.state, "the completed row is not reported as waived either")
+}
+
+func TestSettleNow_ExitBlockedVoidWinsOverLaterPaid(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	exitFixture(t, env, "sub_xp", "cus_xp")
+	fake.mu.Lock()
+	for _, inv := range fake.invoices {
+		if inv.ID == "in_feb_sub_xp" {
+			inv.AmountPaid = 100
+		}
+	}
+	fake.mu.Unlock()
+	// Listed open, then paid before its void.
+	fake.seedInvoice(fakeInvoice{ID: "in_mar_xp", Status: "open", Customer: "cus_xp", Subscription: "sub_xp",
+		AttemptCount: 1, FinalizedAt: graceMarFinal, LineStart: graceMar, LineEnd: graceApr, AmountDue: 899})
+	fake.failOn(http.MethodPost, "/v1/invoices/in_mar_xp/void", http.StatusBadRequest,
+		`{"error":{"type":"invalid_request_error","message":"You can only void open invoices (paid)."}}`)
+	fake.failOn(http.MethodGet, "/v1/invoices/in_mar_xp", http.StatusOK,
+		`{"id":"in_mar_xp","object":"invoice","status":"paid","amount_paid":899}`)
+	fake.requestCancelAt("sub_xp", graceFailAt+graceDay)
+
+	out := env.Svc.settleSubscriptionNow(graceCtx(t), "sub_xp", "cus_xp")
+
+	assert.Equal(t, graceOwed, out.state, "the partly paid invoice is still owed, whatever voids after it")
+	assert.Equal(t, classVoidBlocked, mustGraceState(t, env.DB, "sub_xp").ErrorClass.String)
+}
+
+func TestGraceOutbox_OperatorClassLoggedBeforeRetry(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	exitFixture(t, env, "sub_xl", "cus_xl")
+	fake.mu.Lock()
+	for _, inv := range fake.invoices {
+		if inv.ID == "in_feb_sub_xl" {
+			inv.AmountPaid = 100
+		}
+	}
+	fake.mu.Unlock()
+	fake.seedInvoice(fakeInvoice{ID: "in_mar_xl", Status: "open", Customer: "cus_xl", Subscription: "sub_xl",
+		AttemptCount: 1, FinalizedAt: graceMarFinal, LineStart: graceMar, LineEnd: graceApr, AmountDue: 899})
+	fake.failOn(http.MethodPost, "/v1/invoices/in_mar_xl/void", http.StatusInternalServerError, serverErrorBody)
+	fake.failOn(http.MethodGet, "/v1/invoices/in_mar_xl", http.StatusInternalServerError, serverErrorBody)
+	fake.requestCancelAt("sub_xl", graceFailAt+graceDay)
+	enqueueGrace(t, env.DB, "sub_xl", "cus_xl")
+
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+
+	require.False(t, mustGraceState(t, env.DB, "sub_xl").Completed, "the failed void is retried")
+	assert.Contains(t, env.Logs.String(), "needs an operator; the rest is retried", "the operator class is reported before the retry")
 }
 
 func TestSettleNow_SettledRowReportsItsOutcome(t *testing.T) {

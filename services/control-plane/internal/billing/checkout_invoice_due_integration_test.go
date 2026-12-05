@@ -35,6 +35,17 @@ func decodeBody(t *testing.T, w interface{ Bytes() []byte }) map[string]any {
 	return got
 }
 
+func TestCheckout_PartlyPaidInvoice_ReportsRemaining(t *testing.T) {
+	env, user := invoiceDueEnv(t, "cus_pp")
+	env.Fake.seedInvoice(fakeInvoice{ID: "in_pp", Status: "open", Customer: "cus_pp", Subscription: "sub_gone",
+		AttemptCount: 4, FinalizedAt: graceFailAt, LineStart: graceFeb, LineEnd: graceMar,
+		AmountDue: 999, AmountPaid: 100})
+
+	w := postCheckout(env.Svc, user, bodyWingYearly)
+	require.Equal(t, http.StatusConflict, w.Code, "body: %s", w.Body.String())
+	assert.EqualValues(t, 899, decodeBody(t, w.Body)["amount_due"], "what is still owed, not the original amount")
+}
+
 func TestCheckout_OpenInvoice_Refuses409(t *testing.T) {
 	env, user := invoiceDueEnv(t, "cus_due")
 	seedOpenInvoice(env, "in_new", "cus_due", "open", graceMarFinal, "")

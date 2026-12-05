@@ -15290,7 +15290,7 @@ paths:
                       amount_due:
                         type: integer
                         format: int64
-                        description: Smallest currency unit
+                        description: What is still owed (Stripe amount_remaining), in the smallest currency unit
                       currency:
                         type: string
         '401':
@@ -22601,7 +22601,7 @@ components:
         amount_due:
           type: integer
           format: int64
-          description: Smallest currency unit
+          description: What is still owed (Stripe amount_remaining), in the smallest currency unit
         currency:
           type: string
     ChannelScopedManagementCapabilities:

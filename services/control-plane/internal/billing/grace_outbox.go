@@ -368,16 +368,29 @@ func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, dec
 	for _, id := range work.targets {
 		c, err := s.voidGraceInvoice(ctx, id)
 		if err != nil {
+			if class != "" {
+				// A retry may not see this outcome again (an exit skips paid
+				// invoices), so it is reported now.
+				s.Log.Error("billing: a grace settlement needs an operator; the rest is retried",
+					logKeySubID, row.subID, logKeyErrorClass, class)
+			}
 			return "", err
 		}
-		if c != "" {
-			class = c
-		}
+		class = mergeClass(class, c)
 	}
 	if len(work.paid) > 0 && class == "" {
 		class = classPostGracePaid
 	}
 	return class, nil
+}
+
+// mergeClass combines operator classes: void_blocked wins, because that
+// invoice stays collectible and the answer must say owed.
+func mergeClass(cur, c string) string {
+	if c == "" || cur == classVoidBlocked {
+		return cur
+	}
+	return c
 }
 
 // finalizeGraceDraft finalizes a draft target with auto_advance off, so it can
