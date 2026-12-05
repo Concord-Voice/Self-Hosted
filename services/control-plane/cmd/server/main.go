@@ -1211,7 +1211,7 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 		log.Info("Cleanup: purged expired step-up tokens", logKeyCount, n)
 	}
 
-	// Task 4: Remove kept server timeouts that have passed (migration 000212).
+	// Task 4: Remove kept server timeouts that have passed (migration 000213).
 	// A departed member who never rejoins never reaches restore, the only
 	// other place that drops one. The sweep locks only kept rows, skips a row
 	// a request holds, and runs on its own budget inside taskCtx.

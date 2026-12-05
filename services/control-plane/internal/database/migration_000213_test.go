@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000212 keeps server_muted, server_deafened and a running server
+// Migration 000213 keeps server_muted, server_deafened and a running server
 // timeout across a gap in membership. An AFTER DELETE trigger on server_members
 // and on dm_participants copies a set flag (and, for servers, a timeout that
 // has not passed) into a departed_* table. When the deleted row has neither, it
@@ -22,7 +22,7 @@ import (
 // row back on the next membership row and deletes it. Cascades from a parent
 // delete keep nothing.
 //
-// Every test reinstalls 000212 from the files on disk (down, then up), so the
+// Every test reinstalls 000213 from the files on disk (down, then up), so the
 // assertions run against the SQL in this tree and not against whatever an
 // earlier binary left in the shared database. Cleanup puts the database back on
 // the schema it had when the test started.
@@ -41,8 +41,8 @@ func newMigration212Fixture(t *testing.T) *migration212Fixture {
 	f := &migration212Fixture{
 		ts:   ts,
 		ctx:  context.Background(),
-		up:   migrationReadFile(t, "../../migrations/000212_retain_voice_sanctions_across_membership.up.sql"),
-		down: migrationReadFile(t, "../../migrations/000212_retain_voice_sanctions_across_membership.down.sql"),
+		up:   migrationReadFile(t, "../../migrations/000213_retain_voice_sanctions_across_membership.up.sql"),
+		down: migrationReadFile(t, "../../migrations/000213_retain_voice_sanctions_across_membership.down.sql"),
 	}
 	f.wasUp = f.applied(t)
 	if f.wasUp {
@@ -82,7 +82,7 @@ func (f *migration212Fixture) user(t *testing.T) string {
 
 func (f *migration212Fixture) server(t *testing.T, owner string) string {
 	t.Helper()
-	return f.ts.CreateTestServer(t, owner, "Migration 000212")
+	return f.ts.CreateTestServer(t, owner, "Migration 000213")
 }
 
 // member adds user to server, then sets the flags with an UPDATE, the way the
@@ -184,7 +184,7 @@ func (f *migration212Fixture) participantFlags(t *testing.T, conversation, user 
 }
 
 // The schema the up creates and the down removes.
-func TestMigration000212_UpDownUp(t *testing.T) {
+func TestMigration000213_UpDownUp(t *testing.T) {
 	f := newMigration212Fixture(t)
 
 	requireShape := func(t *testing.T) {
@@ -312,7 +312,7 @@ func TestMigration000212_UpDownUp(t *testing.T) {
 // Retain copies each flag into its own column, restore puts each back and
 // consumes the kept row, an unflagged delete keeps nothing, and a moderator's
 // clear is final.
-func TestMigration000212_ServerMemberRetainAndRestore(t *testing.T) {
+func TestMigration000213_ServerMemberRetainAndRestore(t *testing.T) {
 	f := newMigration212Fixture(t)
 	owner := f.user(t)
 	server := f.server(t, owner)
@@ -357,7 +357,7 @@ func TestMigration000212_ServerMemberRetainAndRestore(t *testing.T) {
 	assert.Equal(t, [2]bool{false, false}, [2]bool{m, d}, "a moderator's clear is final")
 }
 
-func TestMigration000212_DMParticipantRetainAndRestore(t *testing.T) {
+func TestMigration000213_DMParticipantRetainAndRestore(t *testing.T) {
 	f := newMigration212Fixture(t)
 	admin, deafOnly, muteOnly, plain := f.user(t), f.user(t), f.user(t), f.user(t)
 	conversation := f.group(t, admin, deafOnly, muteOnly, plain)
@@ -391,7 +391,7 @@ func TestMigration000212_DMParticipantRetainAndRestore(t *testing.T) {
 // A running timeout is kept and comes back, to the same instant, with the
 // member. An expired timeout is dropped, both when the member leaves and when
 // it runs out while they are away. A timeout and a mute travel in one kept row.
-func TestMigration000212_ServerMemberTimeoutRetainAndRestore(t *testing.T) {
+func TestMigration000213_ServerMemberTimeoutRetainAndRestore(t *testing.T) {
 	f := newMigration212Fixture(t)
 	owner := f.user(t)
 	server := f.server(t, owner)
@@ -468,7 +468,7 @@ func TestMigration000212_ServerMemberTimeoutRetainAndRestore(t *testing.T) {
 // A kept row left beside a live row (written with the triggers off, for
 // example by a data-only restore) is overwritten when that live row is
 // deleted: the live row's values win, timeout included.
-func TestMigration000212_RedepartureLiveValuesWin(t *testing.T) {
+func TestMigration000213_RedepartureLiveValuesWin(t *testing.T) {
 	t.Run("server member", func(t *testing.T) {
 		f := newMigration212Fixture(t)
 		owner, deafened, timedOut := f.user(t), f.user(t), f.user(t)
@@ -513,7 +513,7 @@ func TestMigration000212_RedepartureLiveValuesWin(t *testing.T) {
 // row with no flag and no running timeout deletes the matching kept row and
 // keeps nothing, so rejoin brings nothing back. Where there is no kept row the
 // delete changes nothing, and another member's kept row is never touched.
-func TestMigration000212_ClearedDepartureDropsKeptRow(t *testing.T) {
+func TestMigration000213_ClearedDepartureDropsKeptRow(t *testing.T) {
 	t.Run("server member", func(t *testing.T) {
 		f := newMigration212Fixture(t)
 		owner, cleared, lapsed, plain, departed := f.user(t), f.user(t), f.user(t), f.user(t), f.user(t)
@@ -617,7 +617,7 @@ func TestMigration000212_ClearedDepartureDropsKeptRow(t *testing.T) {
 // and the whole delete fails with 23503. Each case also has an unsanctioned
 // row beside a stale kept row. Retain returns at the parent-gone check for
 // that row too, and the parent's own cascade removes the kept row.
-func TestMigration000212_CascadesKeepNothing(t *testing.T) {
+func TestMigration000213_CascadesKeepNothing(t *testing.T) {
 	t.Run("server delete", func(t *testing.T) {
 		f := newMigration212Fixture(t)
 		owner, live, left, timedOut, cleared := f.user(t), f.user(t), f.user(t), f.user(t), f.user(t)
@@ -722,7 +722,7 @@ func TestMigration000212_CascadesKeepNothing(t *testing.T) {
 // not lock a group co-participant who is not in a call, so the DM check needs
 // the same pin as the server one. The unflagged path runs the same check first,
 // so the cleared cases pin it too.
-func TestMigration000212_CascadeSkipTakesNoSurvivingParentLock(t *testing.T) {
+func TestMigration000213_CascadeSkipTakesNoSurvivingParentLock(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// seed gives owner a server or group with a sanctioned other member, or
@@ -788,7 +788,7 @@ func TestMigration000212_CascadeSkipTakesNoSurvivingParentLock(t *testing.T) {
 // same kept rows, and no row count can tell. The cost shows instead: one
 // kept-table lookup for each deleted membership row. This test counts the
 // lookups a parent delete makes, from the stats of its own transaction.
-func TestMigration000212_CascadeSkipsKeptRowLookup(t *testing.T) {
+func TestMigration000213_CascadeSkipsKeptRowLookup(t *testing.T) {
 	const members = 6
 	for _, tc := range []struct {
 		name, kept string
@@ -852,8 +852,8 @@ func TestMigration000212_CascadeSkipsKeptRowLookup(t *testing.T) {
 // conversation, so with it on the insert would wait inside the guard, before
 // restore starts, and the case would pass whatever order restore used. With it
 // off, restore's own PERFORMs are what wait. The name order that keeps the
-// guard first is pinned in TestMigration000212_UpDownUp.
-func TestMigration000212_RestoreLocksParentsBeforeDepartedRow(t *testing.T) {
+// guard first is pinned in TestMigration000213_UpDownUp.
+func TestMigration000213_RestoreLocksParentsBeforeDepartedRow(t *testing.T) {
 	serverInsert := `INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')`
 	serverProbe := `SELECT 1 FROM departed_server_member_sanctions WHERE server_id = $1 AND user_id = $2 FOR UPDATE NOWAIT`
 	dmInsert := `INSERT INTO dm_participants (conversation_id, user_id, role) VALUES ($1, $2, 'member')`
@@ -934,7 +934,7 @@ func TestMigration000212_RestoreLocksParentsBeforeDepartedRow(t *testing.T) {
 // server, restore's FOR KEY SHARE on servers waits for the removal's FOR
 // UPDATE. In a group DM, the 000146 block guard's FOR NO KEY UPDATE on the
 // conversation waits for the removal's FOR NO KEY UPDATE, before restore runs.
-func TestMigration000212_RemovalLockMakesRejoinSeeKeptRow(t *testing.T) {
+func TestMigration000213_RemovalLockMakesRejoinSeeKeptRow(t *testing.T) {
 	t.Run("server row", func(t *testing.T) {
 		f := newMigration212Fixture(t)
 		owner, target := f.user(t), f.user(t)

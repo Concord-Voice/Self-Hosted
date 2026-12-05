@@ -15,10 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000212 keeps a server mute or deafen across a gap in membership.
+// Migration 000213 keeps a server mute or deafen across a gap in membership.
 // These tests drive the real kick, leave, ban, unban, invite-join and
 // direct-add routes, then read the live server_members row after the member
-// comes back. Without the 000212 triggers the new row has both flags false.
+// comes back. Without the 000213 triggers the new row has both flags false.
 
 func voiceSanctionPath(serverID, userID, action string) string {
 	return fmt.Sprintf("/api/v1/servers/%s/voice/%s/%s", serverID, userID, action)
@@ -38,7 +38,7 @@ func liveSanction(t *testing.T, ts *testhelpers.TestServer, serverID, userID str
 	return muted, deafened
 }
 
-// keptSanction reads the row 000212 keeps while the user is not a member.
+// keptSanction reads the row 000213 keeps while the user is not a member.
 func keptSanction(t *testing.T, ts *testhelpers.TestServer, serverID, userID string) (muted, deafened, found bool) {
 	t.Helper()
 	err := ts.DB.QueryRow(
@@ -78,7 +78,7 @@ func joinServerByInvite(t *testing.T, ts *testhelpers.TestServer, serverID strin
 }
 
 // A muted member who is kicked and joins again by invite is still muted.
-func TestMigration000212_KickedMutedMemberRejoinsByInviteMuted(t *testing.T) {
+func TestMigration000213_KickedMutedMemberRejoinsByInviteMuted(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "rsKickOwner")
 	member := ts.CreateTestUser(t, "rsKickMember")
@@ -106,7 +106,7 @@ func TestMigration000212_KickedMutedMemberRejoinsByInviteMuted(t *testing.T) {
 }
 
 // A deafened member who leaves and is added back directly is still deafened.
-func TestMigration000212_SelfLeaveThenDirectAddRestoresDeafen(t *testing.T) {
+func TestMigration000213_SelfLeaveThenDirectAddRestoresDeafen(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "rsLeaveOwner")
 	member := ts.CreateTestUser(t, "rsLeaveMember")
@@ -137,7 +137,7 @@ func TestMigration000212_SelfLeaveThenDirectAddRestoresDeafen(t *testing.T) {
 
 // Ban, a second ban of the departed user, unban and invite join: the mute
 // survives. An unflagged member goes through the same steps with no kept row.
-func TestMigration000212_BanUnbanRejoinRestores(t *testing.T) {
+func TestMigration000213_BanUnbanRejoinRestores(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "rsBanOwner")
 	muted := ts.CreateTestUser(t, "rsBanMuted")
@@ -191,7 +191,7 @@ func TestMigration000212_BanUnbanRejoinRestores(t *testing.T) {
 
 // A moderator who unmutes a rejoined member makes that final: the next leave
 // and rejoin bring back no mute.
-func TestMigration000212_ModeratorClearIsFinal(t *testing.T) {
+func TestMigration000213_ModeratorClearIsFinal(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "rsClearOwner")
 	member := ts.CreateTestUser(t, "rsClearMember")
@@ -236,7 +236,7 @@ func liveTimeout(t *testing.T, ts *testhelpers.TestServer, serverID, userID stri
 	return until
 }
 
-// keptTimeout reads timed_out_until on the row 000212 keeps. The row must exist.
+// keptTimeout reads timed_out_until on the row 000213 keeps. The row must exist.
 func keptTimeout(t *testing.T, ts *testhelpers.TestServer, serverID, userID string) sql.NullTime {
 	t.Helper()
 	var until sql.NullTime
@@ -256,7 +256,7 @@ func requireSameTimeout(t *testing.T, want, got sql.NullTime, msg string) {
 // Leaving is no way out of a timeout. A timed-out member who leaves, and a
 // timed-out and muted member who is kicked, both join again by invite still
 // timed out until the original time, and the kicked member is still muted.
-func TestMigration000212_TimedOutMemberStaysTimedOutAfterRejoin(t *testing.T) {
+func TestMigration000213_TimedOutMemberStaysTimedOutAfterRejoin(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "rsTimeoutOwner")
 	leaver := ts.CreateTestUser(t, "rsTimeoutLeaver")

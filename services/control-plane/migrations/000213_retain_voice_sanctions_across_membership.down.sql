@@ -1,7 +1,7 @@
--- 000212 down: stop carrying sanctions across membership gaps.
+-- 000213 down: stop carrying sanctions across membership gaps.
 -- Not guarded, on purpose. Kept rows are moderation state, not evidence or a
 -- privacy obligation (contrast 000098). Dropping them returns departed members
--- to pre-000212 behaviour: they rejoin unsanctioned. A guard would refuse after
+-- to pre-000213 behaviour: they rejoin unsanctioned. A guard would refuse after
 -- the first kick of a muted member and remove the rollback for good.
 -- Dropping a trigger, and dropping an FK with its table, takes ACCESS EXCLUSIVE
 -- on that table and on each referenced table. Take them all now, in canonical

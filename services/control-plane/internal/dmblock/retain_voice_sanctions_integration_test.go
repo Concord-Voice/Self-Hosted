@@ -15,10 +15,10 @@ import (
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
-// Migration 000212 keeps a group admin's hard mute or hard deafen when the
+// Migration 000213 keeps a group admin's hard mute or hard deafen when the
 // block reconciler removes a participant from a group that survives, and a
 // later re-add puts it back.
-func TestMigration000212_DMBlockReconciliationRetains(t *testing.T) {
+func TestMigration000213_DMBlockReconciliationRetains(t *testing.T) {
 	db, _ := dbtest.SetupTestDB(t)
 	a, b, survivor := canonicalPair(dbtest.CreateUser(t, db), dbtest.CreateUser(t, db), dbtest.CreateUser(t, db))
 	conversation, operation := uuid.New(), uuid.New()
@@ -76,7 +76,7 @@ func (noBlobRetirer) EnqueueBlobDeletes([]AttachmentBlobRef) {}
 // conversation, in one transaction. Retain keeps the removed pair's sanctions
 // for that moment, and the conversation delete cascades them away together
 // with a kept row from an earlier departure.
-func TestMigration000212_DMBlockEmptyConversationLeavesNoDepartedRows(t *testing.T) {
+func TestMigration000213_DMBlockEmptyConversationLeavesNoDepartedRows(t *testing.T) {
 	db, _ := dbtest.SetupTestDB(t)
 	a, b, departed := canonicalPair(dbtest.CreateUser(t, db), dbtest.CreateUser(t, db), dbtest.CreateUser(t, db))
 	conversation, operation := uuid.New(), uuid.New()

@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000212 keeps a running timeout on a departed member's kept row.
+// Migration 000213 keeps a running timeout on a departed member's kept row.
 // Restore drops a kept timeout that has passed, but a member who never returns
 // never reaches restore. The hourly cleanup removes the passed timeout instead:
 // it deletes a kept row that holds nothing else, and sets the timeout to NULL

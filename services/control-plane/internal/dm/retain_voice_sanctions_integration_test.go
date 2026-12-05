@@ -18,10 +18,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000212 keeps a group admin's hard mute or hard deafen across a gap
+// Migration 000213 keeps a group admin's hard mute or hard deafen across a gap
 // in group membership. These tests drive the real hard-mute, hard-deafen,
 // leave, remove and re-add routes, then read the live dm_participants row.
-// Without the 000212 triggers the re-added row has both flags false.
+// Without the 000213 triggers the re-added row has both flags false.
 
 func requireDMSanctionWrite(t *testing.T, w *httptest.ResponseRecorder) {
 	t.Helper()
@@ -37,7 +37,7 @@ func liveDMSanction(t *testing.T, ts *testhelpers.TestServer, convID, userID str
 	return muted, deafened
 }
 
-// keptDMSanction reads the row 000212 keeps while the user is not a participant.
+// keptDMSanction reads the row 000213 keeps while the user is not a participant.
 func keptDMSanction(t *testing.T, ts *testhelpers.TestServer, convID, userID string) (muted, deafened, found bool) {
 	t.Helper()
 	err := ts.DB.QueryRow(
@@ -80,7 +80,7 @@ func readdGroupMember(t *testing.T, ts *testhelpers.TestServer, convID string, a
 
 // A hard-muted participant who leaves, and a hard-deafened participant whom the
 // admin removes, both get their sanction back when the admin re-adds them.
-func TestMigration000212_GroupDMHardMuteSurvivesLeaveAndRemoval(t *testing.T) {
+func TestMigration000213_GroupDMHardMuteSurvivesLeaveAndRemoval(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "rsdmadmin")
 	bystander := ts.CreateTestUser(t, "rsdmbystander")
@@ -137,8 +137,8 @@ func TestMigration000212_GroupDMHardMuteSurvivesLeaveAndRemoval(t *testing.T) {
 // re-add. The handler refuses it before any INSERT (403), and a raw INSERT that
 // skips the handler is refused by 000146's database guard (23514), which rolls
 // back the whole statement, restore's DELETE included. The trigger name order
-// that runs the guard first is pinned by TestMigration000212_UpDownUp.
-func TestMigration000212_BlockedReAddKeepsSanction(t *testing.T) {
+// that runs the guard first is pinned by TestMigration000213_UpDownUp.
+func TestMigration000213_BlockedReAddKeepsSanction(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "rsdmblkadmin")
 	blocker := ts.CreateTestUser(t, "rsdmblkblocker")

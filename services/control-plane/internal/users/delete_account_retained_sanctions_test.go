@@ -14,10 +14,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000212 keeps a departed member's server mute or deafen in
+// Migration 000213 keeps a departed member's server mute or deafen in
 // departed_server_member_sanctions and departed_dm_participant_sanctions.
 // Account erasure reaches flagged membership rows only through cascades. The
-// 000212 retain triggers must skip those cascades, or the kept-row insert fails
+// 000213 retain triggers must skip those cascades, or the kept-row insert fails
 // its own foreign key and aborts the erasure.
 
 func sanctionSeedServer(t *testing.T, db *sql.DB, owner uuid.UUID) uuid.UUID {
@@ -75,7 +75,7 @@ func sanctionCount(t *testing.T, db *sql.DB, query string, arg uuid.UUID) int {
 
 // Erasing a muted member, with live and kept sanctions in servers and groups
 // it does not own, succeeds and leaves no kept row for that user.
-func TestMigration000212_ErasureOfMutedMemberSucceeds(t *testing.T) {
+func TestMigration000213_ErasureOfMutedMemberSucceeds(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	t.Cleanup(cleanup)
 	owner, erased, other := testdb.CreateUser(t, db), testdb.CreateUser(t, db), testdb.CreateUser(t, db)
@@ -107,7 +107,7 @@ func TestMigration000212_ErasureOfMutedMemberSucceeds(t *testing.T) {
 // Erasing an owner deletes its servers and the groups it created. Their muted
 // members and kept rows go with them, the erasure succeeds and the other
 // users survive.
-func TestMigration000212_ErasureOfOwnerCascadesMutedOtherMember(t *testing.T) {
+func TestMigration000213_ErasureOfOwnerCascadesMutedOtherMember(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	t.Cleanup(cleanup)
 	owner, muted, departed := testdb.CreateUser(t, db), testdb.CreateUser(t, db), testdb.CreateUser(t, db)

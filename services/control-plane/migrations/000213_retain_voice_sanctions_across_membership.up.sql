@@ -12,7 +12,7 @@
 --
 -- Like 000146's reject_blocked_dm_participant, these triggers are the backstop
 -- for every writer that takes the removal lock below, including processes
--- still running a pre-000212 binary. Restore reads the kept row only after its
+-- still running a pre-000213 binary. Restore reads the kept row only after its
 -- parent-lock wait. Its FOR KEY SHARE on servers waits only for FOR UPDATE. In
 -- a group DM, the block guard's FOR NO KEY UPDATE on the conversation waits
 -- for FOR NO KEY UPDATE or stronger. So a writer that deletes a membership
@@ -225,6 +225,6 @@ CREATE TRIGGER restore_dm_participant_sanctions
     FOR EACH ROW EXECUTE FUNCTION restore_dm_participant_sanctions();
 
 COMMENT ON TABLE departed_server_member_sanctions IS
-    'Server mute/deafen and running timeout of a member whose server_members row was removed (leave, kick, ban). Written and consumed by the 000212 triggers. The hourly cleanup removes a timeout once it has passed, and the whole row when it holds nothing else.';
+    'Server mute/deafen and running timeout of a member whose server_members row was removed (leave, kick, ban). Written and consumed by the 000213 triggers. The hourly cleanup removes a timeout once it has passed, and the whole row when it holds nothing else.';
 COMMENT ON TABLE departed_dm_participant_sanctions IS
-    'Group-DM admin mute/deafen of a participant whose dm_participants row was removed (leave, kick, block reconciliation); written and consumed only by the 000212 triggers.';
+    'Group-DM admin mute/deafen of a participant whose dm_participants row was removed (leave, kick, block reconciliation); written and consumed only by the 000213 triggers.';

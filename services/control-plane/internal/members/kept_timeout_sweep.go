@@ -35,7 +35,7 @@ const (
 )
 
 // SweepLapsedKeptTimeouts removes kept server timeouts that have passed
-// (migration 000212). A member who never rejoins never reaches restore, which
+// (migration 000213). A member who never rejoins never reaches restore, which
 // is the only other place that drops one. It first deletes kept rows that hold
 // only a passed timeout, then sets a passed timeout to NULL on kept rows that
 // still hold a flag. It reports how many rows it deleted or changed, on an

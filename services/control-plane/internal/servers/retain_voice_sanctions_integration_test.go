@@ -12,12 +12,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000212 keeps a server mute, deafen or running timeout when a
+// Migration 000213 keeps a server mute, deafen or running timeout when a
 // membership row is deleted, except when the server goes too. DELETE
 // /servers/:id deletes the servers row, so the cascade reaches every
 // membership row with its server already gone: retain must skip them, and the
 // kept row of a member who left earlier cascades away with the server.
-func TestMigration000212_DeleteServerWithSanctionsSucceeds(t *testing.T) {
+func TestMigration000213_DeleteServerWithSanctionsSucceeds(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "rsDelOwner")
 	muted := ts.CreateTestUser(t, "rsDelMuted")
