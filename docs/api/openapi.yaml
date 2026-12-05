@@ -2790,8 +2790,9 @@ paths:
         `overrides_ignored` for the server owner and Administrator roles and holders. They
         equal what a permission-synced child channel resolves to before its type set: a
         synced voice child's values are these values ANDed with the voice set. A client
-        derives a draft row's effect as `(without_override | allow) &^ deny`. The response
-        does not say which row grants a bit.
+        derives a draft row's effect as `(without_override | live) &^ deny`, with `live`
+        taken from the row's `allow` as on the channel route. The response does not say
+        which row grants a bit.
       operationId: getCategoryOverrideEffective
       security:
       - BearerAuth: []
@@ -3895,9 +3896,14 @@ paths:
         `with_override` applies its row; no other role's row enters either value. The
         server owner and a member or role whose role permissions hold Administrator ignore
         overrides: `overrides_ignored` is `true` and both values are equal. A target with no
-        row gets equal values. The member's own row is the last layer applied, so a client
-        derives a draft row's effect as `(without_override | allow) &^ deny`, which equals
-        `with_override` for the stored row. The response does not say which row grants a bit.
+        row gets equal values. Both values are live permissions: an "any rank" flag (bits
+        33-35) that a row or role stores inactive, because its base permission (bit 18, 19 or
+        20) is off beside it, is in neither value. The member's own row is the last layer
+        applied, so a client derives a draft row's effect as
+        `(without_override | live) &^ deny`, where `live` is the row's `allow` less its
+        inactive flags: `allow &^ (allow & (((^allow >> 18) & 7) << 33))`. For the stored
+        row, with `allow` as `GET /channels/{id}/overrides` returns it, this equals
+        `with_override`. The response does not say which row grants a bit.
       operationId: getChannelOverrideEffective
       security:
       - BearerAuth: []
@@ -22820,12 +22826,16 @@ components:
         without_override:
           type: string
           pattern: '^[0-9]+$'
-          description: The target's permissions here without its own override row.
+          description: >-
+            The target's live permissions here without its own override row. An "any rank"
+            flag stored inactive is not included.
           example: '1245696'
         with_override:
           type: string
           pattern: '^[0-9]+$'
-          description: The target's permissions here with its own override row.
+          description: >-
+            The target's live permissions here with its own override row. An "any rank" flag
+            stored inactive is not included.
           example: '1769984'
         overrides_ignored:
           type: boolean

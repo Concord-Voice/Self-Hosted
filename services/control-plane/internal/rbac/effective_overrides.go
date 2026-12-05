@@ -33,9 +33,16 @@ import (
 //     unenrolled target on an enforcing server reads the same as an enrolled
 //     one.
 //
+//   - Values are live: every read takes the live permission columns, never
+//     inactive_any_rank, so an any-rank flag stored inactive is in neither
+//     value, as in every other computed permission.
+//
 // Together these make the client's draft formula exact: with_override ==
-// (without_override | allow) &^ deny for the stored row, because allow and
-// deny sit inside the set and the row is applied last.
+// (without_override | live) &^ deny for the stored row, because allow and
+// deny sit inside the set and the row is applied last. live is the row's
+// allow as the list GET returns it, less each any-rank flag whose base
+// permission is off in that same allow (the inactive part splitAnyRank
+// stores apart).
 
 // effectiveUserValues returns a member's value on one channel or category
 // without and with the member's own override row. o is the member's override
@@ -338,7 +345,7 @@ func (h *Handler) GetChannelOverrideEffective(c *gin.Context) {
 	if !h.authorizeChannelOverrideRead(c, serverID, channelID, userID) {
 		return
 	}
-	// A linked chat's values are its voice channel's (#467, D8), so the chat's
+	// A linked chat's values are its voice channel's (#467), so the chat's
 	// own empty rows would preview wrong values. Refused after authorization,
 	// like the override writes. One stage is enough: the link column is
 	// written only by INSERT, so this read cannot go stale.

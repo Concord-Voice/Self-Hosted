@@ -2604,8 +2604,8 @@ func (h *Handler) authorizeChannelOverrideRead(c *gin.Context, serverID, channel
 	// Require PermManageChannels to view overrides (prevents leaking access control info)
 	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
 	if permErr == nil && !hasPerm {
-		// #452 §7.2 List: Manage Permissions on this channel also reads its
-		// overrides. Category lists stay server-scoped.
+		// Manage Permissions on this channel also reads its overrides.
+		// Category lists stay server-scoped.
 		hasPerm, permErr = h.holdsChannelManagePermissions(c.Request.Context(), serverID, userID, channelID)
 	}
 	if permErr != nil {
@@ -2650,7 +2650,7 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 	// One read-only REPEATABLE READ snapshot whose first statement re-reads
 	// the channel, so a channel deleted after the lookup above is a 404, not
 	// an empty list. The type it reads selects the catalog set the response
-	// advertises (#452, D-M11).
+	// advertises.
 	var set Permission
 	overrides := []ChannelOverride{}
 	if !h.withOverrideReadTx(c, "override list read", func(ctx context.Context, tx *sql.Tx) bool {
