@@ -18,6 +18,10 @@
 -- a kept timeout only when it is still later than now(), keeping the later of
 -- the kept and the new value. now() is the transaction start, so retain's test
 -- and the stored value always agree.
+-- The hourly cleanup (members.SweepLapsedKeptTimeouts) deletes a kept row whose
+-- only content is a timeout that has passed, and sets a passed timeout to NULL
+-- on a row that still holds a flag. It locks only kept rows, SKIP LOCKED, so it
+-- never waits in the lock order below.
 --
 -- The live row always wins. Direct SQL, or a writer with triggers off (a
 -- data-only restore, or session_replication_role = replica), can leave a kept
@@ -210,6 +214,6 @@ CREATE TRIGGER restore_dm_participant_sanctions
     FOR EACH ROW EXECUTE FUNCTION restore_dm_participant_sanctions();
 
 COMMENT ON TABLE departed_server_member_sanctions IS
-    'Server mute/deafen and running timeout of a member whose server_members row was removed (leave, kick, ban); written and consumed only by the 000212 triggers.';
+    'Server mute/deafen and running timeout of a member whose server_members row was removed (leave, kick, ban). Written and consumed by the 000212 triggers. The hourly cleanup removes a timeout once it has passed.';
 COMMENT ON TABLE departed_dm_participant_sanctions IS
     'Group-DM admin mute/deafen of a participant whose dm_participants row was removed (leave, kick, block reconciliation); written and consumed only by the 000212 triggers.';

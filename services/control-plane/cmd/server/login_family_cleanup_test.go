@@ -43,6 +43,12 @@ func TestLoginFamilyCleanupRunsLastWithOwnBudget(t *testing.T) {
 	_, err = db.Exec(`INSERT INTO step_up_tokens (token_hash, user_id, factor, purpose, expires_at)
  VALUES (decode(repeat('ab',32),'hex'), $1, 'password', 'cleanup-test', NOW() - INTERVAL '1 day')`, user)
 	require.NoError(t, err)
+	serverID := uuid.NewString()
+	_, err = db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'cleanup-test', $2)`, serverID, user)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO departed_server_member_sanctions (user_id, server_id, server_muted, server_deafened, timed_out_until)
+ VALUES ($1, $2, false, false, NOW() - INTERVAL '1 minute')`, user, serverID)
+	require.NoError(t, err)
 	key := "presence:" + uuid.NewString()
 	require.NoError(t, rdb.Set(context.Background(), key, "online", 0).Err())
 	t.Cleanup(func() { assert.NoError(t, rdb.Del(context.Background(), key).Err()) })
@@ -53,11 +59,13 @@ func TestLoginFamilyCleanupRunsLastWithOwnBudget(t *testing.T) {
 	ownership := func(ctx context.Context) {
 		ownershipCalls++
 		ownershipCtx = ctx
-		var refresh, stepUp int
+		var refresh, stepUp, kept int
 		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM refresh_tokens`).Scan(&refresh))
 		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM step_up_tokens`).Scan(&stepUp))
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM departed_server_member_sanctions`).Scan(&kept))
 		assert.Equal(t, 1, refresh, "both old refresh-token phases must precede ownership cleanup")
 		assert.Zero(t, stepUp, "step-up sweep must precede ownership cleanup")
+		assert.Zero(t, kept, "kept-timeout sweep must precede ownership cleanup")
 		exists, queryErr := rdb.Exists(ctx, key).Result()
 		require.NoError(t, queryErr)
 		assert.Zero(t, exists, "presence cleanup must precede ownership cleanup")
