@@ -2579,7 +2579,8 @@ paths:
         together), and `overridable_permissions_by_type` gives the set each child channel
         type keeps. `capabilities.channel_scoped_management` is always `true` on this
         server version; it marks a server that supports channel-scoped management, not a
-        right of the caller.
+        right of the caller. `capabilities.effective_permissions` is always `true` as well: this
+        server version serves `GET /categories/{id}/overrides/effective`.
 
         '
       operationId: listCategoryOverrides
@@ -2624,7 +2625,7 @@ paths:
                         type: string
                         example: '61698210312'
                   capabilities:
-                    $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
+                    $ref: '#/components/schemas/OverrideListCapabilities'
         '400':
           description: Invalid category ID
           content:
@@ -2767,6 +2768,78 @@ paths:
           $ref: '#/components/responses/DangerousActionGateFailed'
         '503':
           $ref: '#/components/responses/DangerousActionUnavailable'
+  /categories/{id}/overrides/effective:
+    get:
+      tags:
+      - ChannelGroups
+      summary: Get a target's permissions without and with its category override
+      description: >-
+        Return what one member or role holds on this category without its own override row
+        (`without_override`) and with it (`with_override`), for the override editor.
+        Authorization equals `GET /categories/{id}/overrides`: Manage Channels at server
+        scope. Manage Channel Permissions (bit 30) on a child channel does not open it. A
+        caller without it gets that route's 403 before anything about the target is read.
+        Rate limit: 30 requests per minute (user-based).
+
+
+        The values use the category's own rows and the category set
+        (`overridable_permissions` is `"61698211336"`, the text and voice sets together), with
+        the same rules as `GET /channels/{id}/overrides/effective`: raw values with no MFA
+        mask, the member's role permissions with the role rows applied and then with the
+        member's own row, or a role's own permissions and then with its row, and
+        `overrides_ignored` for the server owner and Administrator roles and holders. They
+        equal what a permission-synced child channel resolves to before its type set: a
+        synced voice child's values are these values ANDed with the voice set. A client
+        derives a draft row's effect as `(without_override | live) &^ deny`, with `live`
+        taken from the row's `allow` as on the channel route. The response does not say
+        which row grants a bit.
+      operationId: getCategoryOverrideEffective
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Category (channel group) UUID
+      - $ref: '#/components/parameters/EffectiveTargetType'
+      - $ref: '#/components/parameters/EffectiveTargetId'
+      responses:
+        '200':
+          description: The target's values on the category
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OverrideEffectiveValues'
+        '400':
+          description: >-
+            Invalid category ID, or `{"error":"Invalid target"}` when `target_type` is not `user` or
+            `role`, `target_id` is not a canonical lower-case UUID, or either parameter is missing
+            or repeated. Nothing is read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions, the same body as `GET /categories/{id}/overrides`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: >-
+            Category not found, or, after authorization, a target that is not a member of the
+            category's server or a role of it (`target_not_found: true`).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/EffectiveTargetNotFoundError'
+                - $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /categories/{id}/overrides/{override_id}:
     delete:
       tags:
@@ -3611,7 +3684,9 @@ paths:
         The response also carries `overridable_permissions`, the bits an override on this
         channel accepts, as a decimal string: `"1296104456"` for a text or bulletin channel,
         `"61698210312"` for a voice channel (any other type gets the text set).
-        `capabilities.channel_scoped_management` is always `true` on this server version.
+        `capabilities.channel_scoped_management` is always `true` on this server version, and
+        so is `capabilities.effective_permissions`: this server version serves
+        `GET /channels/{id}/overrides/effective`.
 
         '
       operationId: listChannelOverrides
@@ -3637,7 +3712,7 @@ paths:
                     description: Bits an override on this channel accepts, as a decimal string.
                     example: '1296104456'
                   capabilities:
-                    $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
+                    $ref: '#/components/schemas/OverrideListCapabilities'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -3799,6 +3874,81 @@ paths:
           $ref: '#/components/responses/DangerousActionGateFailed'
         '503':
           $ref: '#/components/responses/DangerousActionUnavailable'
+  /channels/{id}/overrides/effective:
+    get:
+      tags:
+      - Channels
+      summary: Get a target's permissions without and with its channel override
+      description: >-
+        Return what one member or role holds on this channel without its own override row
+        (`without_override`) and with it (`with_override`), for the override editor.
+        Authorization equals `GET /channels/{id}/overrides`: Manage Channels at server
+        scope, or Manage Channel Permissions (bit 30) on this channel. A caller without it
+        gets that route's 403 before anything about the target is read. Rate limit: 30
+        requests per minute (user-based).
+
+
+        Both values are raw (no MFA mask) and ANDed with `overridable_permissions`, the set
+        an override on this channel accepts (`"1296104456"` for a text or bulletin channel,
+        `"61698210312"` for a voice channel). For a member, `without_override` is the member's
+        role permissions with the role override rows applied, and `with_override` adds the
+        member's own row. For a role, `without_override` is the role's own permissions and
+        `with_override` applies its row; no other role's row enters either value. The
+        server owner and a member or role whose role permissions hold Administrator ignore
+        overrides: `overrides_ignored` is `true` and both values are equal. A target with no
+        row gets equal values. Both values are live permissions: an "any rank" flag (bits
+        33-35) that a row or role stores inactive, because its base permission (bit 18, 19 or
+        20) is off beside it, is in neither value. The member's own row is the last layer
+        applied, so a client derives a draft row's effect as
+        `(without_override | live) &^ deny`, where `live` is the row's `allow` less its
+        inactive flags: `allow &^ (allow & (((^allow >> 18) & 7) << 33))`. For the stored
+        row, with `allow` as `GET /channels/{id}/overrides` returns it, this equals
+        `with_override`. The response does not say which row grants a bit.
+      operationId: getChannelOverrideEffective
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/EffectiveTargetType'
+      - $ref: '#/components/parameters/EffectiveTargetId'
+      responses:
+        '200':
+          description: The target's values on the channel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OverrideEffectiveValues'
+        '400':
+          description: >-
+            Invalid channel ID, or `{"error":"Invalid target"}` when `target_type` is not `user` or
+            `role`, `target_id` is not a canonical lower-case UUID, or either parameter is missing
+            or repeated. Nothing is read. After authorization, a voice channel's chat gets
+            `linked_voice_chat: true`: the chat uses its voice channel's permissions, so read the
+            voice channel instead.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/LinkedVoiceChatError'
+                - $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions, the same body as `GET /channels/{id}/overrides`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: >-
+            Channel not found, or, after authorization, a target that is not a member of the
+            channel's server or a role of it (`target_not_found: true`).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/EffectiveTargetNotFoundError'
+                - $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /channels/{id}/overrides/{override_id}:
     delete:
       tags:
@@ -20905,6 +21055,24 @@ components:
         type: string
         format: uuid
       description: Server UUID
+    EffectiveTargetType:
+      name: target_type
+      in: query
+      required: true
+      description: Whether `target_id` names a member or a role. Exactly one value.
+      schema:
+        type: string
+        enum:
+        - user
+        - role
+    EffectiveTargetId:
+      name: target_id
+      in: query
+      required: true
+      description: The member's user ID or the role ID, as a canonical lower-case UUID. Exactly one value.
+      schema:
+        type: string
+        format: uuid
     ChannelId:
       name: id
       in: path
@@ -22629,6 +22797,79 @@ components:
           type: string
       required:
       - error
+    OverrideEffectiveValues:
+      type: object
+      description: >-
+        A target's permissions on a channel or category without and with its own override row.
+        Every bitfield is a decimal string.
+      required:
+      - target_type
+      - target_id
+      - overridable_permissions
+      - without_override
+      - with_override
+      - overrides_ignored
+      properties:
+        target_type:
+          type: string
+          enum:
+          - user
+          - role
+        target_id:
+          type: string
+          format: uuid
+        overridable_permissions:
+          type: string
+          pattern: '^[0-9]+$'
+          description: The set an override here accepts; both values lie inside it.
+          example: '61698210312'
+        without_override:
+          type: string
+          pattern: '^[0-9]+$'
+          description: >-
+            The target's live permissions here without its own override row. An "any rank"
+            flag stored inactive is not included.
+          example: '1245696'
+        with_override:
+          type: string
+          pattern: '^[0-9]+$'
+          description: >-
+            The target's live permissions here with its own override row. An "any rank" flag
+            stored inactive is not included.
+          example: '1769984'
+        overrides_ignored:
+          type: boolean
+          description: True for the server owner and for Administrator roles and holders, which overrides do not affect.
+          example: false
+    EffectiveTargetNotFoundError:
+      type: object
+      description: The target is not a member of the server, or not a role of it.
+      required:
+      - error
+      - target_not_found
+      properties:
+        error:
+          type: string
+          example: Target not found
+        target_not_found:
+          type: boolean
+          enum:
+          - true
+    OverrideListCapabilities:
+      description: >-
+        Server features advertised on the two override list GETs only. `GET
+        /channels/{id}/permissions` carries `ChannelScopedManagementCapabilities` and never
+        `effective_permissions`. Each flag describes the server, not the caller.
+      allOf:
+      - $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
+      - type: object
+        properties:
+          effective_permissions:
+            type: boolean
+            description: >-
+              The server serves `GET /channels/{id}/overrides/effective` and
+              `GET /categories/{id}/overrides/effective`. A server without them omits the flag.
+            example: true
     ChannelScopedManagementCapabilities:
       type: object
       description: >-
@@ -22676,8 +22917,9 @@ components:
     LinkedVoiceChatError:
       type: object
       description: >-
-        A permission write that names a voice channel's linked chat (#467). The chat uses its voice channel's
-        permissions and has none of its own. Nothing was changed. Route on `linked_voice_chat`, never the message text.
+        A request that names a voice channel's linked chat (#467): an override write, a permission-sync write, or
+        `GET /channels/{id}/overrides/effective`. The chat uses its voice channel's permissions and has none of its own.
+        Nothing was changed. Route on `linked_voice_chat`, never the message text.
       additionalProperties: false
       properties:
         error:

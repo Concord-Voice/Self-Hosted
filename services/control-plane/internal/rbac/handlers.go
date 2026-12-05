@@ -36,6 +36,8 @@ const (
 	errMsgRoleNotFound             = "Role not found"
 	errMsgChannelNotFound          = "Channel not found"
 	errMsgCategoryNotFound         = "Category not found"
+	errMsgInvalidTarget            = "Invalid target"
+	errMsgTargetNotFound           = "Target not found"
 	errMsgFailedCreateRole         = "Failed to create role"
 	errMsgFailedUpdateRole         = "Failed to update role"
 	errMsgFailedDeleteRole         = "Failed to delete role"
@@ -2594,6 +2596,30 @@ type UpsertOverrideRequest struct {
 	MFACode string `json:"mfa_code" binding:"max=256"`
 }
 
+// authorizeChannelOverrideRead is the authority to read a channel's overrides,
+// shared by ListChannelOverrides and GetChannelOverrideEffective so the two
+// cannot drift. On refusal it writes the 403 or 500 and
+// returns false.
+func (h *Handler) authorizeChannelOverrideRead(c *gin.Context, serverID, channelID, userID string) bool {
+	// Require PermManageChannels to view overrides (prevents leaking access control info)
+	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
+	if permErr == nil && !hasPerm {
+		// Manage Permissions on this channel also reads its overrides.
+		// Category lists stay server-scoped.
+		hasPerm, permErr = h.holdsChannelManagePermissions(c.Request.Context(), serverID, userID, channelID)
+	}
+	if permErr != nil {
+		h.log.Error(errMsgFailedCheckPermissions, "error", permErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
+		return false
+	}
+	if !hasPerm {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+		return false
+	}
+	return true
+}
+
 // ListChannelOverrides returns all permission overrides for a channel
 func (h *Handler) ListChannelOverrides(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -2604,10 +2630,9 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
-	// Verify channel exists and get server ID for membership check. The type
-	// selects the catalog set the response advertises (#452, D-M11).
-	var serverID, channelType string
-	err := h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType)
+	// Verify channel exists and get server ID for membership check.
+	var serverID string
+	err := h.db.QueryRowContext(c.Request.Context(), `SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&serverID)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return
@@ -2618,61 +2643,69 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
-	// Require PermManageChannels to view overrides (prevents leaking access control info)
-	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
-	if permErr == nil && !hasPerm {
-		// #452 §7.2 List: Manage Permissions on this channel also reads its
-		// overrides. Category lists stay server-scoped.
-		hasPerm, permErr = h.holdsChannelManagePermissions(c.Request.Context(), serverID, userID, channelID)
-	}
-	if permErr != nil {
-		h.log.Error(errMsgFailedCheckPermissions, "error", permErr)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
-		return
-	}
-	if !hasPerm {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	if !h.authorizeChannelOverrideRead(c, serverID, channelID, userID) {
 		return
 	}
 
-	// allow on the wire is the flag state, the two columns merged
-	// (Security#71 D-P31).
-	query := `
+	// One read-only REPEATABLE READ snapshot whose first statement re-reads
+	// the channel, so a channel deleted after the lookup above is a 404, not
+	// an empty list. The type it reads selects the catalog set the response
+	// advertises.
+	var set Permission
+	overrides := []ChannelOverride{}
+	if !h.withOverrideReadTx(c, "override list read", func(ctx context.Context, tx *sql.Tx) bool {
+		var err error
+		set, err = readOverrideScope(ctx, tx, serverID, effectiveScope{id: channelID})
+		if errors.Is(err, errEffectiveScopeNotFound) {
+			respondOverrideScopeNotFound(c, false)
+			return false
+		}
+		if err != nil {
+			h.log.Error(errMsgFailedQueryChannel, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+			return false
+		}
+
+		// allow on the wire is the flag state: the two columns merged.
+		query := `
 		SELECT id, channel_id, target_type, target_id, allow, inactive_any_rank, deny, created_at, updated_at
 		FROM channel_permission_overrides
 		WHERE channel_id = $1
 		ORDER BY target_type, created_at
 	`
 
-	rows, err := h.db.Query(query, channelID)
-	if err != nil {
-		h.log.Error("Failed to query overrides", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
-		return
-	}
-	defer rows.Close() //nolint:errcheck
-
-	overrides := []ChannelOverride{}
-	for rows.Next() {
-		var override ChannelOverride
-		var inactive int64
-		if err := rows.Scan(
-			&override.ID, &override.ChannelID, &override.TargetType, &override.TargetID,
-			&override.Allow, &inactive, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
-		); err != nil {
-			// A skipped row would answer 200 without it, hiding its stored
-			// any-rank flag from a client that re-saves the list (D-P31).
-			h.log.Error("Failed to scan override", "error", err)
+		rows, err := tx.QueryContext(ctx, query, channelID)
+		if err != nil {
+			h.log.Error("Failed to query overrides", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
-			return
+			return false
 		}
-		override.Allow = mergeAnyRank(override.Allow, inactive)
-		overrides = append(overrides, override)
-	}
+		defer rows.Close() //nolint:errcheck
 
-	if err := rows.Err(); err != nil {
-		h.log.Error("Failed to iterate overrides", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		for rows.Next() {
+			var override ChannelOverride
+			var inactive int64
+			if err := rows.Scan(
+				&override.ID, &override.ChannelID, &override.TargetType, &override.TargetID,
+				&override.Allow, &inactive, &override.Deny, &override.CreatedAt, &override.UpdatedAt,
+			); err != nil {
+				// A skipped row would answer 200 without it, hiding its stored
+				// any-rank flag from a client that re-saves the list.
+				h.log.Error("Failed to scan override", "error", err)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+				return false
+			}
+			override.Allow = mergeAnyRank(override.Allow, inactive)
+			overrides = append(overrides, override)
+		}
+
+		if err := rows.Err(); err != nil {
+			h.log.Error("Failed to iterate overrides", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+			return false
+		}
+		return true
+	}) {
 		return
 	}
 
@@ -2680,8 +2713,8 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 	// upsert's type check accepts, and the capability flag.
 	c.JSON(http.StatusOK, gin.H{
 		"overrides":               overrides,
-		"overridable_permissions": overridablePermissionsWire(OverridablePermissionsForChannelType(channelType)),
-		"capabilities":            channelScopedManagementCapability(),
+		"overridable_permissions": overridablePermissionsWire(set),
+		"capabilities":            overrideListCapabilities(),
 	})
 }
 
@@ -3801,6 +3834,24 @@ func (h *Handler) revalidateServerSubscribers(serverID string) {
 	h.hub.RevalidateServerSubscriptions(serverUUID)
 }
 
+// authorizeCategoryOverrideRead is the authority to read a category's
+// overrides, shared by ListCategoryOverrides and GetCategoryOverrideEffective:
+// server-scope Manage Channels only. On refusal it writes the 403 or 500 and
+// returns false.
+func (h *Handler) authorizeCategoryOverrideRead(c *gin.Context, serverID, userID string) bool {
+	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
+	if permErr != nil {
+		h.log.Error(errMsgFailedCheckPermissions, "error", permErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
+		return false
+	}
+	if !hasPerm {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+		return false
+	}
+	return true
+}
+
 // ListCategoryOverrides returns all permission overrides for a category
 func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -3822,14 +3873,7 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 		return
 	}
 
-	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", PermManageChannels)
-	if permErr != nil {
-		h.log.Error(errMsgFailedCheckPermissions, "error", permErr)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPermissions})
-		return
-	}
-	if !hasPerm {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
+	if !h.authorizeCategoryOverrideRead(c, serverID, userID) {
 		return
 	}
 
@@ -3881,7 +3925,7 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 		"overrides":                       overrides,
 		"overridable_permissions":         overridablePermissionsWire(ChannelOverridablePermissions),
 		"overridable_permissions_by_type": overridablePermissionsByType(),
-		"capabilities":                    channelScopedManagementCapability(),
+		"capabilities":                    overrideListCapabilities(),
 	})
 }
 
