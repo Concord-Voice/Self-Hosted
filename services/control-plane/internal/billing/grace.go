@@ -190,7 +190,7 @@ func proratedOwed(inv *stripe.Invoice, endedAt int64) int64 {
 
 type voidWork struct {
 	targets []string // invoices to void
-	drafts  []string // draft targets to delete: Stripe never finalizes them after a cancel
+	drafts  []string // draft targets to finalize, then void: Stripe never finalizes them after a cancel
 	paid    []string // post-grace invoices already paid: operator class
 }
 
@@ -235,7 +235,7 @@ func graceInvoiceEnd(invoices []*stripe.Invoice, graceInvoiceID string) (int64, 
 	return 0, false
 }
 
-// add files inv as a void target, a draft to delete, or (when paidCounts)
+// add files inv as a void target, a draft to finalize, or (when paidCounts)
 // a paid post-grace invoice for an operator.
 func (w *voidWork) add(inv *stripe.Invoice, paidCounts bool) {
 	switch {

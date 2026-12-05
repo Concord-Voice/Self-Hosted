@@ -89,7 +89,7 @@ const (
 	stageGraceCancel   = "grace_cancel"
 	stageGraceProrate  = "grace_prorate"
 	stageGraceVoid     = "grace_void"
-	stageGraceDraft    = "grace_delete_draft"
+	stageGraceDraft    = "grace_finalize_draft"
 	stageGraceLines    = "grace_list_lines"
 )
 
@@ -338,8 +338,8 @@ func (s *Service) cancelForExit(ctx context.Context, subID string, sub *stripe.S
 	return nil
 }
 
-// applyDecision issues the annual credit, deletes draft targets and voids the
-// rest, and returns any operator class.
+// applyDecision issues the annual credit, finalizes draft targets, voids every
+// target, and returns any operator class.
 func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, decision settlementDecision, sub *stripe.Subscription, invoices []*stripe.Invoice) (string, error) {
 	class := ""
 	if decision == decisionProrateAnnual {
@@ -351,8 +351,12 @@ func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, dec
 	}
 	work := voidWorkFor(decision, invoices, row.graceInvoiceID.String)
 	for _, id := range work.drafts {
-		if err := s.deleteGraceDraft(ctx, id); err != nil {
+		open, err := s.finalizeGraceDraft(ctx, id)
+		if err != nil {
 			return "", err
+		}
+		if open {
+			work.targets = append(work.targets, id)
 		}
 	}
 	for _, id := range work.targets {
@@ -370,15 +374,22 @@ func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, dec
 	return class, nil
 }
 
-// deleteGraceDraft deletes a draft target. A canceled subscription's drafts
-// have auto_advance off, so Stripe never finalizes them. An invoice already
-// gone counts as deleted; one finalized meanwhile fails the delete, and the
-// retry voids it.
-func (s *Service) deleteGraceDraft(ctx context.Context, id string) error {
-	if _, err := s.Stripe.V1Invoices.Delete(ctx, id, nil); err != nil && !isResourceMissing(err) {
-		return withStage(stageGraceDraft, fmt.Errorf("billing: grace outbox: delete draft: %w", err))
+// finalizeGraceDraft finalizes a draft target with auto_advance off, so it can
+// be voided: Stripe refuses to delete a subscription's draft, and never
+// finalizes a canceled subscription's drafts by itself. It reports whether the
+// invoice is now open. One already gone, or paid at finalization (nothing
+// due), needs no void. One finalized meanwhile fails here, and the retry lists
+// it as open and voids it.
+func (s *Service) finalizeGraceDraft(ctx context.Context, id string) (bool, error) {
+	inv, err := s.Stripe.V1Invoices.FinalizeInvoice(ctx, id,
+		&stripe.InvoiceFinalizeInvoiceParams{AutoAdvance: stripe.Bool(false)})
+	if err != nil {
+		if isResourceMissing(err) {
+			return false, nil
+		}
+		return false, withStage(stageGraceDraft, fmt.Errorf("billing: grace outbox: finalize draft: %w", err))
 	}
-	return nil
+	return inv.Status == stripe.InvoiceStatusOpen, nil
 }
 
 // reconcileAfterExit is best effort: the row and tier move now instead of on

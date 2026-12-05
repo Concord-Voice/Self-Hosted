@@ -12,7 +12,7 @@ import (
 // race, the exit's reconcile order and outcome, settled rows an inline run
 // cannot claim, and invoice lines past the embedded page.
 
-func TestGraceOutbox_DraftTargetDeleted(t *testing.T) {
+func TestGraceOutbox_DraftTargetFinalizedAndVoided(t *testing.T) {
 	fake := newFakeStripe(t)
 	env := newTestService(t, fake)
 	newPayer(t, env, "cus_dr")
@@ -20,18 +20,44 @@ func TestGraceOutbox_DraftTargetDeleted(t *testing.T) {
 	fake.seedInvoice(fakeInvoice{ID: "in_feb_dr", Status: "open", Customer: "cus_dr", Subscription: "sub_dr",
 		AttemptCount: 5, FinalizedAt: graceFailAt, LineStart: graceFeb, LineEnd: graceMar})
 	fake.seedInvoice(fakeInvoice{ID: "in_mar_dr", Status: "draft", Customer: "cus_dr", Subscription: "sub_dr",
-		LineStart: graceMar, LineEnd: graceApr})
+		LineStart: graceMar, LineEnd: graceApr, AmountDue: 899})
 	enqueueGrace(t, env.DB, "sub_dr", "cus_dr")
 
 	n, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
 	require.NoError(t, err)
 	assert.Equal(t, 1, n)
 
-	require.Len(t, fake.requestsTo(http.MethodDelete, "/v1/invoices/in_mar_dr"), 1,
-		"Stripe never finalizes a canceled subscription's draft, so it is deleted")
-	assert.Empty(t, fake.invoiceStatus("in_mar_dr"))
+	fin := fake.requestsTo(http.MethodPost, "/v1/invoices/in_mar_dr/finalize")
+	require.Len(t, fin, 1, "Stripe refuses to delete a subscription's draft, so it is finalized")
+	assert.Equal(t, "false", fin[0].Form.Get("auto_advance"), "so Stripe never attempts the payment")
+	assert.Empty(t, fake.requestsTo(http.MethodDelete, "/v1/invoices/in_mar_dr"))
+	assert.Equal(t, "void", fake.invoiceStatus("in_mar_dr"), "and then voided")
 	assert.Equal(t, "open", fake.invoiceStatus("in_feb_dr"), "the grace invoice stays owed")
 	assert.True(t, mustGraceState(t, env.DB, "sub_dr").Completed)
+}
+
+func TestGraceOutbox_DraftTargetGoneOrPaidAtFinalize(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	newPayer(t, env, "cus_dg")
+	seedCanceledFakeSub(t, fake, "sub_dg", "cus_dg", "payment_failed")
+	fake.seedInvoice(fakeInvoice{ID: "in_feb_dg", Status: "open", Customer: "cus_dg", Subscription: "sub_dg",
+		AttemptCount: 5, FinalizedAt: graceFailAt, LineStart: graceFeb, LineEnd: graceMar})
+	fake.seedInvoice(fakeInvoice{ID: "in_mar_dg", Status: "draft", Customer: "cus_dg", Subscription: "sub_dg",
+		LineStart: graceMar, LineEnd: graceApr, AmountDue: 899})
+	fake.seedInvoice(fakeInvoice{ID: "in_apr_dg", Status: "draft", Customer: "cus_dg", Subscription: "sub_dg",
+		LineStart: graceApr, LineEnd: graceApr + 30*graceDay})
+	fake.failOn(http.MethodPost, "/v1/invoices/in_mar_dg/finalize", http.StatusNotFound, resourceMissingBody)
+	enqueueGrace(t, env.DB, "sub_dg", "cus_dg")
+
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+
+	st := mustGraceState(t, env.DB, "sub_dg")
+	assert.True(t, st.Completed, "a draft already gone needs no void")
+	assert.False(t, st.ErrorClass.Valid, "a draft paid at finalize (nothing due) is not an operator case")
+	assert.Equal(t, "paid", fake.invoiceStatus("in_apr_dg"))
+	assert.Empty(t, fake.requestsTo(http.MethodPost, "/v1/invoices/in_apr_dg/void"))
 }
 
 func TestGraceOutbox_UndecidedRowRequeuedDuringRunIsKept(t *testing.T) {

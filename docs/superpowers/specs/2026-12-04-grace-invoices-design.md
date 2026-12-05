@@ -234,10 +234,12 @@ could turn a granted exit into a refusal.
 
 - Each void calls `V1Invoices.VoidInvoice` with Idempotency-Key `grace-void:<invoice id>`;
   the cancel uses `grace-exit-cancel:<subscription id>`.
-- A target still in `draft` (renewal created, not yet finalized) is deleted with
-  `V1Invoices.Delete`: Stripe sets `auto_advance=false` on a canceled subscription's
-  drafts, so it never finalizes them. A draft already gone counts as deleted; one
-  finalized meanwhile fails the delete, and the retry voids it.
+- A target still in `draft` (renewal created, not yet finalized) is finalized with
+  `V1Invoices.FinalizeInvoice(auto_advance=false)` and then voided as above: Stripe
+  refuses to delete a subscription's draft, and sets `auto_advance=false` on a canceled
+  subscription's drafts, so it never finalizes them by itself. A draft already gone,
+  or paid at finalization because nothing was due, needs no void; one finalized
+  meanwhile fails the finalize, and the retry voids it.
 - An exit reconciles right after its cancel, before any void, so a failed void never
   delays the end of access. When Stripe refuses an exit's void (`void_blocked`), the
   cancel answer reports `owed` with that invoice, not `waived`.

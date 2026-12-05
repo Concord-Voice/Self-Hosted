@@ -63,8 +63,8 @@ func (inv *fakeInvoice) render() map[string]any {
 		},
 		"attempt_count":      inv.AttemptCount,
 		"status_transitions": map[string]any{"finalized_at": inv.FinalizedAt, "paid_at": inv.PaidAt},
-		"lines": inv.embeddedLines(),
-		"period_start": inv.PeriodStart, "period_end": inv.PeriodEnd,
+		"lines":              inv.embeddedLines(),
+		"period_start":       inv.PeriodStart, "period_end": inv.PeriodEnd,
 		"hosted_invoice_url": inv.HostedInvoiceURL,
 		"amount_due":         inv.AmountDue, "amount_paid": inv.AmountPaid, "currency": inv.Currency,
 		"total": inv.Total, "pre_payment_credit_notes_amount": inv.PrePaymentCredit,
@@ -191,11 +191,39 @@ func (f *fakeStripe) listInvoiceLines(w http.ResponseWriter, r *http.Request) {
 	f.writeRaw(w, http.StatusNotFound, resourceMissingBody)
 }
 
-// deleteInvoice follows Stripe: only a draft can be deleted.
+// finalizeInvoice follows Stripe: only a draft finalizes; it opens, or is paid
+// at once when nothing is due.
+func (f *fakeStripe) finalizeInvoice(w http.ResponseWriter, r *http.Request) {
+	for _, inv := range f.invoices {
+		if inv.ID != r.PathValue("id") {
+			continue
+		}
+		if inv.Status != "draft" {
+			f.writeRaw(w, http.StatusBadRequest,
+				`{"error":{"type":"invalid_request_error","message":"This invoice is already finalized."}}`)
+			return
+		}
+		inv.Status = "open"
+		if inv.AmountDue == 0 {
+			inv.Status = "paid"
+		}
+		f.writeJSON(w, inv.render())
+		return
+	}
+	f.writeRaw(w, http.StatusNotFound, resourceMissingBody)
+}
+
+// deleteInvoice follows Stripe: only a one-off draft can be deleted; a
+// subscription's draft must be finalized and voided.
 func (f *fakeStripe) deleteInvoice(w http.ResponseWriter, r *http.Request) {
 	for i, inv := range f.invoices {
 		if inv.ID != r.PathValue("id") {
 			continue
+		}
+		if inv.Subscription != "" {
+			f.writeRaw(w, http.StatusBadRequest,
+				`{"error":{"type":"invalid_request_error","message":"You can't delete invoices created by subscriptions."}}`)
+			return
 		}
 		if inv.Status != "draft" {
 			f.writeRaw(w, http.StatusBadRequest,
