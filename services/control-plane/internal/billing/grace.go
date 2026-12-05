@@ -262,7 +262,7 @@ func (w *voidWork) add(inv *stripe.Invoice, paidCounts bool) {
 const enqueueSettlementSQL = `INSERT INTO billing_grace_settlements (stripe_subscription_id, stripe_customer_id)
 VALUES ($1, $2) ON CONFLICT (stripe_subscription_id) DO UPDATE
 SET enqueues = billing_grace_settlements.enqueues + 1
-WHERE billing_grace_settlements.decision IS NULL`
+WHERE billing_grace_settlements.completed_at IS NULL`
 
 // enqueueSettlement runs inside Reconcile's transaction, after the upsert, so
 // a failure rolls the whole reconcile back and Stripe redelivers.

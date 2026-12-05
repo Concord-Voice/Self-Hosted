@@ -43,6 +43,13 @@ const (
 
 	readDecisionSQL = `SELECT decision, grace_invoice_id FROM billing_grace_settlements WHERE id = $1`
 
+	// reopenStaleExitSQL returns an exit that no longer holds to undecided,
+	// so the row is decided again from current Stripe state.
+	reopenStaleExitSQL = `UPDATE billing_grace_settlements
+		SET decision = NULL, decided_at = NULL, grace_invoice_id = NULL,
+			first_failed_at = NULL, cancel_requested_at = NULL, last_error_class = $2
+		WHERE id = $1 AND decision = 'exit' AND completed_at IS NULL`
+
 	// completeGraceSQL, failGraceSQL and releaseGraceSQL skip a completed row:
 	// a run whose lease ran out must not overwrite another run's outcome.
 	completeGraceSQL = `UPDATE billing_grace_settlements
@@ -124,6 +131,7 @@ type graceSettlementRow struct {
 	id, subID, cusID, origin string
 	attempts, enqueues       int
 	decision, graceInvoiceID sql.NullString
+	reopened                 bool // a stale exit was returned to undecided in this pass
 }
 
 // graceStep is how one pass over a row ended.
@@ -295,13 +303,18 @@ func (s *Service) settleRow(ctx context.Context, row graceSettlementRow) (graceS
 		return 0, graceOutcome{}, err
 	}
 	if !row.decision.Valid {
-		plan := decideSettlement(sub, invoices, row.origin)
-		if plan.undecided {
-			return s.dropUndecided(ctx, row, invoices)
-		}
-		if err := s.recordDecision(ctx, &row, plan); err != nil {
-			return 0, graceOutcome{}, err
-		}
+		return s.decideAndExecute(ctx, row, sub, invoices)
+	}
+	return s.execute(ctx, row, sub, invoices)
+}
+
+func (s *Service) decideAndExecute(ctx context.Context, row graceSettlementRow, sub *stripe.Subscription, invoices []*stripe.Invoice) (graceStep, graceOutcome, error) {
+	plan := decideSettlement(sub, invoices, row.origin)
+	if plan.undecided {
+		return s.dropUndecided(ctx, row, invoices)
+	}
+	if err := s.recordDecision(ctx, &row, plan); err != nil {
+		return 0, graceOutcome{}, err
 	}
 	return s.execute(ctx, row, sub, invoices)
 }
@@ -340,18 +353,50 @@ func (s *Service) recordDecision(ctx context.Context, row *graceSettlementRow, p
 // execute carries out the recorded decision (spec §5.4). It never re-derives.
 func (s *Service) execute(ctx context.Context, row graceSettlementRow, sub *stripe.Subscription, invoices []*stripe.Invoice) (graceStep, graceOutcome, error) {
 	decision := settlementDecision(row.decision.String)
-	if decision == decisionExit && exitStale(row, sub, invoices) {
+	if decision == decisionExit {
+		return s.executeExit(ctx, row, sub, invoices)
+	}
+	return s.applyAndComplete(ctx, row, decision, sub, invoices)
+}
+
+// executeExit cancels, then voids. An exit that no longer holds is not
+// completed: the row goes back to undecided and is decided again, so a later
+// cancel or failed renewal still gets its settlement.
+func (s *Service) executeExit(ctx context.Context, row graceSettlementRow, sub *stripe.Subscription, invoices []*stripe.Invoice) (graceStep, graceOutcome, error) {
+	if exitStale(row, sub, invoices) {
 		s.Log.Info("billing: grace exit skipped: the invoice was paid or the cancel reversed",
 			logKeySubID, row.subID, logKeyErrorClass, classExitStale)
-		return s.completeAnswer(ctx, row, classExitStale)
-	}
-	if decision == decisionExit {
-		if err := s.cancelForExit(ctx, row.subID, sub); err != nil {
+		if row.reopened {
+			// ponytail: a re-decided exit that is stale at once cannot happen
+			// today; completing stops a loop if decideSettlement ever drifts.
+			return s.completeAnswer(ctx, row, classExitStale)
+		}
+		if err := s.reopenStaleExit(ctx, &row); err != nil {
 			return 0, graceOutcome{}, err
 		}
-		// Access ends with the cancel, before any invoice work can fail.
-		s.reconcileAfterExit(ctx, row.subID)
+		return s.decideAndExecute(ctx, row, sub, invoices)
 	}
+	if err := s.cancelForExit(ctx, row.subID, sub); err != nil {
+		return 0, graceOutcome{}, err
+	}
+	// Access ends with the cancel, before any invoice work can fail.
+	s.reconcileAfterExit(ctx, row.subID)
+	return s.applyAndComplete(ctx, row, decisionExit, sub, invoices)
+}
+
+func (s *Service) reopenStaleExit(ctx context.Context, row *graceSettlementRow) error {
+	res, err := s.DB.ExecContext(ctx, reopenStaleExitSQL, row.id, classExitStale)
+	if err != nil {
+		return withStage(stageGraceDB, fmt.Errorf("billing: grace outbox: reopen stale exit: %w", err))
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return withStage(stageGraceDB, errors.New("billing: grace outbox: reopen stale exit: row changed"))
+	}
+	row.decision, row.graceInvoiceID, row.reopened = sql.NullString{}, sql.NullString{}, true
+	return nil
+}
+
+func (s *Service) applyAndComplete(ctx context.Context, row graceSettlementRow, decision settlementDecision, sub *stripe.Subscription, invoices []*stripe.Invoice) (graceStep, graceOutcome, error) {
 	class, err := s.applyDecision(ctx, row, decision, sub, invoices)
 	if err != nil {
 		return 0, graceOutcome{}, err

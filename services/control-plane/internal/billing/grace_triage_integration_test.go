@@ -77,11 +77,9 @@ func TestGraceOutbox_ExitStaleWhenGraceInvoicePaid(t *testing.T) {
 	out := env.Svc.settleSubscriptionNow(graceCtx(t), "sub_sp", "cus_sp")
 
 	assert.Len(t, fake.requestsTo(http.MethodDelete, subPath+"sub_sp"), 1, "only the failed cancel: the retry cancels nothing")
-	st := mustGraceState(t, env.DB, "sub_sp")
-	assert.True(t, st.Completed)
-	assert.Equal(t, classExitStale, st.ErrorClass.String)
 	assert.Equal(t, graceNone, out.state, "nothing was waived and nothing is owed")
-	assert.Equal(t, graceNone, env.Svc.settledOutcome(graceCtx(t), "sub_sp").state)
+	_, ok := loadGraceState(t, env.DB, "sub_sp")
+	assert.False(t, ok, "the stale exit is decided again and dropped, not completed")
 }
 
 func TestGraceOutbox_ExitStaleWhenCancelReversed(t *testing.T) {
@@ -104,8 +102,46 @@ func TestGraceOutbox_ExitStaleWhenCancelReversed(t *testing.T) {
 
 	assert.Len(t, fake.requestsTo(http.MethodDelete, subPath+"sub_sr"), 1, "the kept subscription is not cancelled")
 	assert.Equal(t, "open", fake.invoiceStatus("in_feb_sub_sr"), "and nothing is waived")
-	assert.Equal(t, classExitStale, mustGraceState(t, env.DB, "sub_sr").ErrorClass.String)
 	assert.Equal(t, graceOwed, out.state)
+	_, ok := loadGraceState(t, env.DB, "sub_sr")
+	assert.False(t, ok, "no completed row is left to block a later settlement")
+
+	// The customer cancels again: a new settlement is enqueued and carried out.
+	fake.requestCancelAt("sub_sr", graceFailAt+2*graceDay)
+	enqueueGrace(t, env.DB, "sub_sr", "cus_sr")
+	expireLease(t, env, "sub_sr")
+	again := env.Svc.settleSubscriptionNow(graceCtx(t), "sub_sr", "cus_sr")
+
+	assert.Equal(t, graceWaived, again.state, "the second cancel gets the exit")
+	assert.Equal(t, "void", fake.invoiceStatus("in_feb_sub_sr"))
+}
+
+func TestGraceOutbox_EnqueueDuringStaleExitKeepsRow(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	exitFixture(t, env, "sub_eq", "cus_eq")
+	fake.requestCancelAt("sub_eq", graceFailAt+graceDay)
+	enqueueGrace(t, env.DB, "sub_eq", "cus_eq")
+	fake.failOn(http.MethodDelete, subPath+"sub_eq", http.StatusInternalServerError, serverErrorBody)
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+	clearFailure(fake, http.MethodDelete, subPath+"sub_eq")
+	fake.mu.Lock()
+	fake.findSubscription("sub_eq").CancelAtPeriodEnd = false
+	fake.mu.Unlock()
+	expireLease(t, env, "sub_eq")
+	rows, err := env.Svc.claimGrace(graceCtx(t), claimGraceSQL, outboxLease.Seconds(), outboxBatch)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
+	// An event lands after the claim, while the row still records the exit.
+	enqueueGrace(t, env.DB, "sub_eq", "cus_eq")
+	_, _, err = env.Svc.settleRow(graceCtx(t), rows[0])
+	require.NoError(t, err)
+
+	st, ok := loadGraceState(t, env.DB, "sub_eq")
+	require.True(t, ok, "the queued event keeps the row for another decision")
+	assert.False(t, st.Completed)
 }
 
 func TestGraceOutbox_CancelReversedBeforeDecisionIsNoExit(t *testing.T) {

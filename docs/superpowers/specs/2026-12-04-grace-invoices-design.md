@@ -155,14 +155,13 @@ OR (status in {past_due, unpaid} AND (cancel_at_period_end OR cancel_at != 0))
 INSERT INTO billing_grace_settlements (stripe_subscription_id, stripe_customer_id)
 VALUES ($1, $2) ON CONFLICT (stripe_subscription_id) DO UPDATE
 SET enqueues = billing_grace_settlements.enqueues + 1
-WHERE billing_grace_settlements.decision IS NULL
+WHERE billing_grace_settlements.completed_at IS NULL
 ```
 
 This is a DB-only write in a transaction that already makes no Stripe call, placed after
 the upsert and so after every lock the reconcile takes. Duplicate or replayed events only
-raise `enqueues` on an undecided row, so a worker that read the row before the event
-cannot drop it as undecided (it deletes only while `enqueues` is unchanged); a decided
-row is left as it is. A completed row is never reopened: one settlement per
+raise `enqueues` on an uncompleted row, so a worker that read the row before the event
+cannot drop it as undecided (it deletes only while `enqueues` is unchanged). A completed row is never reopened: one settlement per
 subscription, and a cancelled subscription cannot be revived. A late event reads current
 Stripe state, so it cannot enqueue anything the current state does not justify.
 
@@ -250,9 +249,11 @@ could turn a granted exit into a refusal.
 - An exit is carried out only while it still holds. Before its cancel, the worker
   re-reads the subscription: if it is not canceled and either no cancel is still
   requested (`cancel_at_period_end` false and no `cancel_at`) or the grace invoice is
-  paid, the row completes with the class `exit_stale`, with no cancel and no voids. The
-  answer is then what is owed now (`owed` with the oldest open invoice, else no `grace`),
-  never `waived`.
+  paid, there is no cancel and no void: the row returns to undecided (`last_error_class`
+  `exit_stale`) and is decided again in the same pass from current Stripe state. A kept
+  plan is undecided and the row is dropped, so a later cancel or failed renewal enqueues
+  a new settlement. The answer is what is owed now (`owed` with the oldest open invoice,
+  else no `grace`), never `waived`.
 - The answer after any completed settlement reads Stripe again: `waived` only for an
   exit that completed with no class, otherwise `owed` while an open invoice remains.
 - A completed row is never written again: completion, failure and lease-release updates

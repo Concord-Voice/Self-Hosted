@@ -129,7 +129,7 @@
 
 **Interfaces:**
 - Consumes: `settlementDue` (Task 3); the fake helpers (Task 2); the table (Task 1).
-- Produces: `const enqueueSettlementSQL` (spec §5.1, the insert with `ON CONFLICT (stripe_subscription_id) DO UPDATE SET enqueues = enqueues + 1 WHERE decision IS NULL`); `func enqueueSettlement(ctx context.Context, tx *sql.Tx, subID, cusID string) error` tagged with a new stage `stageEnqueueSettlement = "enqueue_settlement"`.
+- Produces: `const enqueueSettlementSQL` (spec §5.1, the insert with `ON CONFLICT (stripe_subscription_id) DO UPDATE SET enqueues = enqueues + 1 WHERE completed_at IS NULL`); `func enqueueSettlement(ctx context.Context, tx *sql.Tx, subID, cusID string) error` tagged with a new stage `stageEnqueueSettlement = "enqueue_settlement"`.
 
 - [ ] **Step 1: Write the failing integration tests** (real Postgres, `fakeStripe`, webhook through the Gin handler as `webhook_integration_test.go` does):
   - `TestWebhook_SubscriptionDeletedPaymentFailed_EnqueuesOneRow`: one `customer.subscription.deleted` for a sub the fake shows canceled with `payment_failed`: one row, `origin = 'event'`, `decision IS NULL`, `stripe_customer_id` set.

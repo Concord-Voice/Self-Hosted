@@ -879,7 +879,7 @@ a Stripe row, a Customer mapping or an erasure obligation exists.
 subscription that ended while an invoice was unpaid (spec
 `docs/superpowers/specs/2026-12-04-grace-invoices-design.md` §5.6). Reconcile
 enqueues with `ON CONFLICT (stripe_subscription_id) DO UPDATE SET enqueues =
-enqueues + 1 WHERE decision IS NULL`, which fences the worker's undecided-row delete
+enqueues + 1 WHERE completed_at IS NULL`, which fences the worker's undecided-row delete
 (it deletes only while `enqueues` is unchanged); the settlement
 worker records `decision` (`exit`, `void_post_grace`, `prorate_annual`, `none`)
 before any Stripe write. Stripe ids only, no FK. `_exit_evidence_check` refuses
