@@ -3929,8 +3929,11 @@ paths:
             own overrides; when their merged allow carries an "any rank" flag (bits 33-35, live or
             inactive) and the caller is neither the owner nor an Administrator, the enable is refused
             with `any_rank_requires_administrator: true` (Security#71) and the channel stays unsynced.
-            The rows copied in from the category are not checked, and disabling sync keeps the copied
-            rows, flags included.
+            The rows copied in from the category are not checked. Disabling sync keeps the copied rows,
+            flags included, as the channel's own. When they carry an "any rank" flag, live or inactive,
+            and the caller is neither the owner nor an Administrator, the disable is refused with
+            `any_rank_requires_administrator: true` and the channel stays synced. Disabling sync on a
+            channel that is already unsynced is not checked.
           content:
             application/json:
               schema:
