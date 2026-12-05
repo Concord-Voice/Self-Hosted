@@ -145,6 +145,8 @@ func TestMigration000208_DownGuardAndUnusedRoundTrip(t *testing.T) {
 
 	down := migrationReadFile(t, "../../migrations/000208_bound_message_id_reservation_growth.down.sql")
 	up := migrationReadFile(t, "../../migrations/000208_bound_message_id_reservation_growth.up.sql")
+	successorDown := migrationReadFile(t, "../../migrations/000215_message_id_quota_isolation.down.sql")
+	successorUp := migrationReadFile(t, "../../migrations/000215_message_id_quota_isolation.up.sql")
 
 	_, _, _, _, _ = migration000206Fixture(t, db)
 	locker, err := db.Begin()
@@ -173,12 +175,18 @@ func TestMigration000208_DownGuardAndUnusedRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tx.Exec(`UPDATE message_id_reservation_quota SET issued = 0`)
 	require.NoError(t, err)
+	// The successor's dormant trigger references 000208. Unwind migrations in
+	// version order before exercising the unused-installation downgrade.
+	_, err = tx.Exec(successorDown)
+	require.NoError(t, err)
 	_, err = tx.Exec(down)
 	require.NoError(t, err)
 	var present sql.NullString
 	require.NoError(t, tx.QueryRow(`SELECT to_regclass('message_id_reservation_quota')`).Scan(&present))
 	assert.False(t, present.Valid)
 	_, err = tx.Exec(up)
+	require.NoError(t, err)
+	_, err = tx.Exec(successorUp)
 	require.NoError(t, err)
 	require.NoError(t, tx.QueryRow(`SELECT to_regclass('message_id_reservation_quota')`).Scan(&present))
 	assert.True(t, present.Valid)
