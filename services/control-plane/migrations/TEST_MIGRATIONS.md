@@ -93,6 +93,12 @@ must be applied first. After an up, check that `idx_admin_audit_login_success` a
 `idx_admin_audit_event_result_ts` are valid (`pg_index.indisvalid`). If an up stops
 part way, drop the INVALID index before you force the version.
 
+Migration 000212 holds one `CREATE INDEX CONCURRENTLY` for the unresolved profile
+upload cap and nothing else. After an up, check that `idx_tier1_erasure_obligations_key_c`
+is valid (`pg_index.indisvalid`). If an up stops part way, drop the INVALID index before
+you force the version. `TestUnresolvedProfileUploadEvidenceQuery_UsesCollateCIndex`
+(`internal/media`) pins that the cap's query uses it.
+
 Migration 000160 creates the bounded pending channel-admission table and expiry index.
 Migration 000161 adds the exact admission and socket identity columns. The positive
 authorization-revision sequence is owned by migration 000159; do not recreate or drop it.
