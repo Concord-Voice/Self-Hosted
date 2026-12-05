@@ -182,6 +182,35 @@ const (
 	maxUnresolvedProfileUploadEvidence = 20
 )
 
+// unresolvedProfileUploadEvidenceQuery counts a user's open upload intents and
+// erasure obligations, each up to $2. $3–$6 are the avatar and banner key ranges
+// [prefix, prefix with its trailing '/' bumped to '0'). The ranges compare under
+// COLLATE "C": a linguistic collation such as en_US ignores punctuation on the
+// first pass, so the range would miss keys there and the cap would never fire.
+// The obligation table keeps permanent key-reuse tombstones (000118) for every
+// user, so the ranges must be served by migration 000212's COLLATE "C" index;
+// PostgreSQL uses that index only when the predicate names the same collation.
+const unresolvedProfileUploadEvidenceQuery = `
+	WITH bounded_evidence AS (
+		SELECT 1
+		FROM (
+			SELECT 1
+			FROM tier1_profile_upload_intents
+			WHERE user_id = $1
+			LIMIT $2
+		) AS active_intents
+		UNION ALL
+		SELECT 1
+		FROM (
+			SELECT 1
+			FROM tier1_erasure_delete_obligations AS obligation
+			WHERE (obligation.storage_key COLLATE "C" >= $3 AND obligation.storage_key COLLATE "C" < $4)
+				OR (obligation.storage_key COLLATE "C" >= $5 AND obligation.storage_key COLLATE "C" < $6)
+			LIMIT $2
+		) AS unresolved_obligations
+	)
+	SELECT COUNT(*) FROM bounded_evidence`
+
 // Allowed MIME types for Tier 1 image uploads
 var allowedImageTypes = map[string]bool{
 	mimeJPEG: true,
@@ -1874,40 +1903,16 @@ func (h *Handler) createProfileTier1UploadIntent(c *gin.Context, userID, profile
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStoreImage})
 		return false
 	}
-	avatarPrefix := fmt.Sprintf("avatars/%s/", lockedUserID)
-	bannerPrefix := fmt.Sprintf("banners/%s/", lockedUserID)
-	// The range bounds use the byte immediately after '/' so the primary-key
-	// lookup is limited to immutable generations for this user, rather than
-	// scanning all permanent obligations. LIMIT keeps the count work bounded.
+	avatarKey := tier1StorageKey(purposeAvatar, lockedUserID, "", "")
+	bannerKey := tier1StorageKey(purposeBanner, lockedUserID, "", "")
 	var unresolvedEvidence int
-	if err := tx.QueryRowContext(ctx, `
-		WITH bounded_evidence AS (
-			SELECT 1
-			FROM (
-				SELECT 1
-				FROM tier1_profile_upload_intents
-				WHERE user_id = $1
-				LIMIT $2
-			) AS active_intents
-			UNION ALL
-			SELECT 1
-			FROM (
-				SELECT 1
-				FROM tier1_erasure_delete_obligations AS obligation
-				WHERE (
-					(obligation.storage_key >= $3 AND obligation.storage_key < $4)
-					OR (obligation.storage_key >= $5 AND obligation.storage_key < $6)
-				)
-				LIMIT $2
-			) AS unresolved_obligations
-		)
-		SELECT COUNT(*) FROM bounded_evidence`,
+	if err := tx.QueryRowContext(ctx, unresolvedProfileUploadEvidenceQuery,
 		lockedUserID,
 		maxUnresolvedProfileUploadEvidence,
-		avatarPrefix,
-		fmt.Sprintf("avatars/%s0", lockedUserID),
-		bannerPrefix,
-		fmt.Sprintf("banners/%s0", lockedUserID),
+		avatarKey+"/",
+		avatarKey+"0",
+		bannerKey+"/",
+		bannerKey+"0",
 	).Scan(&unresolvedEvidence); err != nil {
 		h.log.Error("Failed to count unresolved profile upload evidence", "error", err, "profile_slot", profileSlot)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStoreImage})
