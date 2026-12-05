@@ -254,8 +254,8 @@ func TestTypeBits400_DecidedUnderChannelLock(t *testing.T) {
 // Catalog literals from the #452 spec, by value, so no expectation in this
 // package is derived from the code under test. The cleanup tests and the
 // engines-agree draws share them. catalogCText is still C_text. catalogCVoice
-// and catalogC are #452's C_voice and C, without the any-rank bits 33-35 (S,
-// Security#71). The fixtures write catalogC into deny columns, and 000211's
+// and catalogC are #452's C_voice and C, without the any-rank bits 33-35 (S).
+// The fixtures write catalogC into deny columns, and 000211's
 // CHECK refuses a deny that carries S.
 const (
 	catalogCText  = int64(0x4D40FC08) // C_text
@@ -558,15 +558,15 @@ func TestCategoryCopy_KeepsBit3Allow(t *testing.T) {
 // asserted by Go type after decoding into map[string]any.
 const (
 	wireTextSet     = "1296104456"
-	wireVoiceSet    = "61698210312" // C_voice with the any-rank bits 33-35 (Security#71)
-	wireCategorySet = "61698211336" // C with the any-rank bits 33-35 (Security#71)
+	wireVoiceSet    = "61698210312" // C_voice with the any-rank bits 33-35
+	wireCategorySet = "61698211336" // C with the any-rank bits 33-35
 )
 
 // A category row holding a voice parent bit together with its any-rank bit
 // (Mute | Mute any rank) copies to a text child with neither: C_text holds
 // neither bit 18 nor any of S. A voice child keeps the row whole. Neither copy
 // may trip the database parent or catalog CHECKs. Regression lock for the
-// per-type mask (Security#71).
+// per-type mask.
 func TestCategorySync_TextChildDropsParentAndAnyRankTogether(t *testing.T) {
 	const muteAndAnyRank = int64(8590196736) // bit 18 | bit 33
 	const parentAndS = int64(1<<18) | int64(rbac.AnyRankPermissions)

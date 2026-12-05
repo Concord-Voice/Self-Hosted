@@ -113,7 +113,7 @@ type roleGuardResult struct {
 	// The AUTHORITATIVE path ignores this field and resolves through
 	// ResolveServerPermissionsTx, which additionally distinguishes ErrNotMember.
 	ActorBasePermissions int64
-	// InactiveAnyRank is the role's inactive_any_rank (Security#71): its set
+	// InactiveAnyRank is the role's inactive_any_rank: its set
 	// any-rank flags whose base permission is off. Permissions stays the live
 	// column; mergeAnyRank(Permissions, InactiveAnyRank) is the flag state.
 	InactiveAnyRank int64
@@ -352,7 +352,7 @@ func (h *Handler) preCheckRoleMutation(
 }
 
 // roleConferredBits is what a non-owner's role subset check compares
-// (Security#71, D-P28). It is never folded into subsetEscalationVerdict, which
+// (D-P28). It is never folded into subsetEscalationVerdict, which
 // the override writers share.
 //
 //   - confersRequested: the request without S. The any-rank verdict governs S

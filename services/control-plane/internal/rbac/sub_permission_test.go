@@ -1,6 +1,6 @@
 package rbac
 
-// Security#71 Task 1.2: the pure helpers of the any-rank sub-permissions. The
+// Task 1.2: the pure helpers of the any-rank sub-permissions. The
 // split keeps a set flag whose base permission is off in its own column; the
 // merge is what every response carries, and it is the flag state.
 
@@ -78,7 +78,7 @@ func TestAnyRankChanged_MergedValues(t *testing.T) {
 	assert.Equal(t, Permission(1<<35), anyRankChanged(1<<20, 1<<20|1<<35), "clearing the flag")
 }
 
-// Security#71 Task 1.3 (D-P32, LD): the gate compares merged values, so it
+// Task 1.3 (D-P32, LD): the gate compares merged values, so it
 // fires when a flag is set, whatever its base state, and never when a base
 // permission is turned on or off or a flag is cleared.
 func TestGrantsDangerous_MergedAnyRank(t *testing.T) {

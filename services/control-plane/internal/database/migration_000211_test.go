@@ -19,7 +19,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
-// Migration 000211 (Security#71): the voice any-rank permission bits 33-35.
+// Migration 000211: the voice any-rank permission bits 33-35.
 // The up strips stored bits 33 and 34 from roles, backfills "Move any rank"
 // onto every role holding Move, swaps the override catalog CHECKs and adds the
 // parent, deny and inactive-flag constraints. The down saves every flag in
@@ -1033,7 +1033,7 @@ func TestMigration000211_DownLockOrderThroughPgLocks(t *testing.T) {
 }
 
 // TestMigration000211_CutoverGateSeesMigration pins the stop-start cutover
-// (Security#71 LG). 000211 must never run beside an older binary. The
+// (LG): 000211 must never run beside an older binary. The
 // blue-green rail's gate (`control-plane migrations status` in a fresh
 // container of the built image) and green's MIGRATIONS_MODE=verify both read
 // this binary's migration source, so a database still at the previous

@@ -2,7 +2,7 @@
 
 package rbac_test
 
-// Security#71 D-P31 (Review Focus 3): every response and event that carries a
+// D-P31 (Review Focus 3): every response and event that carries a
 // role's permissions or an override's allow carries the merged value,
 // live | inactive_any_rank, as a decimal string. Computed permissions carry
 // live bits only. TestWireMerge_CensusCoversEveryEmitter (package rbac) names

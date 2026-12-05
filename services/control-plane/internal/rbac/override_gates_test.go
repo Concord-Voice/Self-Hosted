@@ -159,7 +159,7 @@ func ogClassify(w *httptest.ResponseRecorder) string {
 // After #452 PR 1 the dangerous-grant bits 62, 25 and 4 are not in the
 // override catalog, so the gate cannot fire for them through the override
 // routes: the catalog refuses those bits first. Bits 33-35 are catalog bits and
-// reach the request arm (Security#71, D-P3; any_rank_gate_integration_test.go).
+// reach the request arm (D-P3; any_rank_gate_integration_test.go).
 // These helpers assert that refusal, and that the catalog's own dangerous bits
 // (3, 14, 30) pass ungated.
 var (
@@ -321,7 +321,7 @@ func TestOverrideGate_BudgetIsNeverChargedAfterTheCatalogRefusal(t *testing.T) {
 // allow are all ungated on an enforcing server with no code. Adding one of the
 // dangerous-grant bits 62, 25 and 4 is refused by the catalog (the gate cannot
 // fire for them through these routes after #452 PR 1; bits 33-35 reach the
-// request arm, Security#71), and the existing row is untouched.
+// request arm), and the existing row is untouched.
 // Kills: the catalog check removed (the grant bit lands over the row).
 func TestOverrideGate_AddingADangerousGrantBitIsRefusedByTheCatalog(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
@@ -426,7 +426,7 @@ func TestOverrideGate_RS5InTheTransaction(t *testing.T) {
 // never runs here: a catalog dangerous allow commits on the retry with no code,
 // and bit 62 is refused by the catalog with the token unspent. Bits 33-35
 // reach the request arm; their forced-retry pin is in
-// TestAnyRankGate_OverrideRequestArmPins (Security#71).
+// TestAnyRankGate_OverrideRequestArmPins.
 // Kills: the set comparison moved after write in
 // withStableSyncedCategoryAuthority (no retry); the catalog check removed (the
 // grant bit lands or reaches the verifier).
@@ -521,8 +521,8 @@ func TestOverrideGate_FlipWaitsForTheGate(t *testing.T) {
 // lock ordering cannot be exercised with bits 62, 25 and 4, because the gate
 // cannot fire for them through the override routes after #452 PR 1 (the
 // override catalog refuses them). Bits 33-35 reach the request arm, and
-// TestAnyRankGate_OverrideRequestArmPins pins the ordering with them
-// (Security#71). While another transaction holds a delete of the seeded catalog row
+// TestAnyRankGate_OverrideRequestArmPins pins the ordering with them.
+// While another transaction holds a delete of the seeded catalog row
 // open, a grant bit is refused by the catalog at once, without waiting on that
 // lock; after the delete commits, the catalog's dangerous bits land with no code.
 // Kills: the catalog check removed (the grant bit lands or waits on the row).

@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Pins for the voice any-rank sub-permissions (Security#71, spec §6). Every
+// Pins for the voice any-rank sub-permissions (spec §6). Every
 // expected value is a hand-derived literal from the spec's bit table, never a
 // value computed from the sets under test, so a wrong constant cannot agree
 // with its own expectation.

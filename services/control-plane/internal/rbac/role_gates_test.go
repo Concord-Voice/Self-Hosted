@@ -1062,7 +1062,7 @@ func rgBusyRoutes() []rgBusyRoute {
 			},
 		}
 	}
-	// An override route sends allow 18|33 (Security#71): the any-rank bits are
+	// An override route sends allow 18|33: the any-rank bits are
 	// the dangerous-grant bits that reach the override request arm.
 	override := func(i int, parent func(f ogFixture) string, call func(h *rbac.Handler, c *gin.Context)) rgBusyRoute {
 		r := overrides[i]
@@ -1101,7 +1101,7 @@ func (r rgBusyRoute) do(t *testing.T, ts *testhelpers.TestServer, h *rbac.Handle
 // The override routes are driven with allow 18|33: bits 62, 25 and 4 cannot
 // reach the gate through them (the #452 PR 1 catalog refuses those bits
 // first), but bits 33-35 are catalog bits and reach the request arm
-// (Security#71, D-P3). The fixture's channel and synced child are voice
+// (D-P3). The fixture's channel and synced child are voice
 // channels, so that allow lands once verified. The role routes guard the
 // same set.
 //

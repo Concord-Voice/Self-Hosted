@@ -585,7 +585,7 @@ func (h *Handler) ListRoles(c *gin.Context) {
 	}
 
 	// permissions on the wire is the flag state, the two columns merged
-	// (Security#71 D-P31).
+	// (D-P31).
 	query := `
 		SELECT id, server_id, name, color, emoji, position, permissions, inactive_any_rank,
 		       is_default, is_managed, mentionable, display_separately, created_at, updated_at
@@ -951,7 +951,7 @@ func (h *Handler) createRoleTx(
 	}
 	role.Position = position
 
-	// The request is the flag state; the row stores it split (Security#71).
+	// The request is the flag state; the row stores it split.
 	live, inactive := splitAnyRank(req.Permissions)
 	if insErr := tx.QueryRowContext(ctx, `
 		INSERT INTO roles (id, server_id, name, color, emoji, position, permissions, inactive_any_rank, mentionable, display_separately)
@@ -978,7 +978,7 @@ func (h *Handler) createRoleTx(
 // so only an actor the mask does not bind reaches it.
 //
 // The subset check leaves the any-rank bits out; the any-rank verdict runs
-// after it against a stored value of 0 (Security#71, D-P26, D-P28), so only the
+// after it against a stored value of 0 (D-P26, D-P28), so only the
 // owner (ownerID, read under the gate's lock) or an Administrator may create a
 // role carrying a flag.
 func (h *Handler) authorizeCreateRoleTx(ctx context.Context, tx *sql.Tx, serverID, userID, ownerID string, requested int64) error {
@@ -1235,7 +1235,7 @@ type roleUpdateTxRequest struct {
 //
 // It also returns the role's merged stored bitfield as the gate read it, for
 // the audit's old_permissions, and 0 when the request writes no permissions.
-// The returned role's Permissions is the merged value (Security#71).
+// The returned role's Permissions is the merged value.
 func (h *Handler) updateRoleTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1308,7 +1308,7 @@ func (h *Handler) updateRoleTx(
 // this transaction holds it and servers FOR UPDATE: no second holder can be
 // waiting to make the same upgrade.
 //
-// The gate compares merged values (Security#71, D-P32): the stored row's
+// The gate compares merged values (D-P32): the stored row's
 // mergeAnyRank(permissions, inactive_any_rank) against the merged request, so
 // setting an any-rank flag fires whether its base permission is on or off, and
 // turning the base permission on or off never does. It returns that merged
@@ -1368,7 +1368,7 @@ func (h *Handler) buildRoleUpdateClauses(req UpdateRoleRequest, roleID, serverID
 		argIdx++
 	}
 	if req.Permissions != nil {
-		// The request is the flag state; the row stores it split (Security#71).
+		// The request is the flag state; the row stores it split.
 		live, inactive := splitAnyRank(*req.Permissions)
 		updates = append(updates, "permissions = $"+strconv.Itoa(argIdx))
 		args = append(args, live)
@@ -2756,7 +2756,7 @@ func (h *Handler) UpsertChannelOverride(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"override": state.override})
 }
 
-// channelOverrideInsertQuery writes both halves of the split allow (Security#71):
+// channelOverrideInsertQuery writes both halves of the split allow:
 // $5 is the live allow and $8 its inactive_any_rank.
 const channelOverrideInsertQuery = `
 	INSERT INTO channel_permission_overrides
@@ -2801,7 +2801,7 @@ func (h *Handler) loadAuthorizedChannelOverride(c *gin.Context) (channelOverride
 	if !rejectInvalidOverrideBits(c, req.request, ChannelOverridablePermissions) {
 		return channelOverrideRequest{}, false
 	}
-	// A sub-permission cannot be denied (Security#71), also before any read.
+	// A sub-permission cannot be denied, also before any read.
 	if !rejectOverrideSubPermissionDeny(c, req.request) {
 		return channelOverrideRequest{}, false
 	}
@@ -2923,7 +2923,7 @@ func (h *Handler) auditChannelOverrideWrite(ctx context.Context, req channelOver
 	if state.delegated {
 		authority = AuthorityChannelDelegate
 	}
-	// Merged values (Security#71): the request is the flag state, and
+	// Merged values: the request is the flag state, and
 	// old_allow is the stored row's.
 	h.logAudit(ctx, req.serverID, &req.userID, action, "channel", &req.channelID,
 		map[string]interface{}{"target_type": req.request.TargetType, "target_id": req.request.TargetID, "allow": Permission(req.request.Allow), "deny": Permission(req.request.Deny), "authority": authority,
@@ -2951,8 +2951,8 @@ type channelOverrideWriteState struct {
 	// delegated is true when the channel-scoped delegated path wrote the
 	// override (#452 §7.2), for the audit row's authority.
 	delegated bool
-	// priorMerged is the stored row's merged allow, allow | inactive_any_rank
-	// (Security#71), 0 when there was none, for the audit's old_allow.
+	// priorMerged is the stored row's merged allow, allow | inactive_any_rank,
+	// 0 when there was none, for the audit's old_allow.
 	priorMerged int64
 }
 
@@ -2990,7 +2990,7 @@ func (h *Handler) upsertChannelOverrideTx(
 		return err
 	}
 	state.supersededTemporaryGrant = superseded
-	// The any-rank verdict (Security#71), after the escalation check and
+	// The any-rank verdict, after the escalation check and
 	// before the gate, on the stored row read under the gate's own lock.
 	if err := h.channelOverrideAnyRankVerdictTx(ctx, tx, req, g, actorPerms, state); err != nil {
 		return err
@@ -3073,7 +3073,7 @@ func (h *Handler) channelOverrideAnyRankVerdictTx(
 
 // writeChannelOverrideTx is the upsert's DML, query, on both paths. A role
 // target outside the server inserts nothing and is errForeignRoleTarget. The
-// allow is written split (Security#71).
+// allow is written split.
 func writeChannelOverrideTx(ctx context.Context, tx *sql.Tx, req channelOverrideRequest, query string, state *channelOverrideWriteState) error {
 	live, inactive := splitAnyRank(req.request.Allow)
 	err := tx.QueryRowContext(ctx, query,
@@ -3205,8 +3205,7 @@ func (h *Handler) stripDecideWriteDelegatedUpsertTx(
 // channel lock. A refusal returns before any write. Whether the write
 // supersedes a move grant is state.supersededTemporaryGrant, the flag that
 // picked the caller's branch, read under the same row lock: R4 then counts
-// every bit of the proposed row except S, which the any-rank verdict decides
-// (Security#71).
+// every bit of the proposed row except S, which the any-rank verdict decides.
 func (h *Handler) decideDelegatedUpsertTx(
 	ctx context.Context, tx *sql.Tx, req channelOverrideRequest, channelType string,
 	actorMasked Permission, g mfaenforce.Gate, state *channelOverrideWriteState,
@@ -3574,7 +3573,7 @@ type categoryOverrideWriteState struct {
 	// gateOutcome is what the dangerous-action gate decided on the attempt
 	// that reached write, for settleRoleGate after the commit.
 	gateOutcome mfaenforce.Outcome
-	// priorMerged is the stored row's merged allow (Security#71), 0 when
+	// priorMerged is the stored row's merged allow, 0 when
 	// there was none, for the audit's old_allow.
 	priorMerged int64
 }
@@ -3645,7 +3644,7 @@ func (h *Handler) upsertCategoryOverrideTx(
 	if conflict {
 		return errTemporaryChannelOverrideManaged
 	}
-	// The any-rank verdict (Security#71) on the stored row, before the gate.
+	// The any-rank verdict on the stored row, before the gate.
 	prior, err := readOverridePriorRowTx(ctx, tx, categoryOverridePriorRowQuery, authority.categoryID, req.TargetType, req.TargetID)
 	if err != nil {
 		return err
@@ -3878,7 +3877,7 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 	}
 
 	// allow on the wire is the flag state, the two columns merged
-	// (Security#71 D-P31).
+	// (D-P31).
 	query := `
 		SELECT id, category_id, target_type, target_id, allow, inactive_any_rank, deny, created_at, updated_at
 		FROM category_permission_overrides
@@ -3951,7 +3950,7 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 	if !rejectInvalidOverrideBits(c, req, ChannelOverridablePermissions) {
 		return
 	}
-	// A sub-permission cannot be denied (Security#71), also before any read.
+	// A sub-permission cannot be denied, also before any read.
 	if !rejectOverrideSubPermissionDeny(c, req) {
 		return
 	}
@@ -4008,7 +4007,7 @@ func (h *Handler) UpsertCategoryOverride(c *gin.Context) {
 				"target_id":   req.TargetID,
 				"allow":       Permission(req.Allow),
 				"deny":        Permission(req.Deny),
-				// Merged values (Security#71): old_allow is the stored row's.
+				// Merged values: old_allow is the stored row's.
 				"old_allow": Permission(state.priorMerged),
 			})
 	}
@@ -4134,7 +4133,7 @@ func (h *Handler) respondCategoryOverrideDeleteError(c *gin.Context, err error, 
 // inside the fenced write (#452 §7.1 inline strip): deleting a user row that
 // holds a bit-62 deny would otherwise unmask a surviving bit-62 role allow.
 // The stripped rows are returned for the post-commit audit. Before the fenced
-// write, a row carrying a flag takes the any-rank verdict (Security#71).
+// write, a row carrying a flag takes the any-rank verdict.
 func (h *Handler) deleteChannelOverrideTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -4162,7 +4161,7 @@ func (h *Handler) deleteChannelOverrideTx(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	// Security#71 (D-P26): deleting the row clears its flags, read merged
+	// D-P26: deleting the row clears its flags, read merged
 	// under the row lock, after the move-grant 409.
 	if err := requireAnyRankChangeTx(ctx, tx, serverID, userID, actorPerms, row.bits.allow&AnyRankPermissions); err != nil {
 		return nil, nil, nil, err
@@ -4221,7 +4220,7 @@ func (h *Handler) deleteDelegatedChannelOverrideTx(
 // decideDelegatedDeleteTx is the delegated delete's verdicts on the locked row,
 // after the entry check (403/RS5) and the synced 409: a missing row (404), then
 // R1-R7 with next = (0, 0) (403), then the temporary move grant (409), then
-// the any-rank verdict on the row's merged flags (Security#71, D-P26; review
+// the any-rank verdict on the row's merged flags (D-P26; review
 // finding B4), which R4 leaves to it. rejectTemporaryChannelOverrideDelete
 // reads the row by id FOR UPDATE; a missing row has no target to decide on and
 // returns sql.ErrNoRows. The target and the prior bits come from that locked
@@ -4293,7 +4292,7 @@ type deletedChannelOverride struct {
 const (
 	// channelOverrideByIDSelect reads one row by id, unlocked on the delegated
 	// delete's pre-check. Its allow is the merged value, inactive_any_rank
-	// included (Security#71), so every reader sees the row's flags: R1-R7 on
+	// included, so every reader sees the row's flags: R1-R7 on
 	// both delegated paths and the any-rank verdict on both delete paths.
 	channelOverrideByIDSelect = `
 		SELECT target_type, target_id, allow | inactive_any_rank, deny, is_temporary, COALESCE(temporary_reason, '')
@@ -4554,7 +4553,7 @@ func (h *Handler) enableChannelPermissionSyncTx(
 	if conflict {
 		return nil, nil, errTemporaryChannelOverrideManaged
 	}
-	// Security#71 (D-P26, LF): turning sync on deletes the channel's own rows,
+	// D-P26, LF: turning sync on deletes the channel's own rows,
 	// so their merged flags take the verdict, read under the channel lock
 	// before the flag flips. The copy-in adds nothing.
 	ownAnyRank, err := unsyncedChannelAnyRankTx(ctx, tx, []string{req.channelID})
@@ -4597,7 +4596,7 @@ func revalidateChannelPermissionSyncTx(ctx context.Context, tx *sql.Tx, serverID
 
 // replaceChannelOverridesForSyncTx replaces one channel's overrides with its
 // category's rows. Each copied allow, deny and inactive_any_rank is masked to
-// the child's type set (#452 D-M11, I9; Security#71 D-P30): C_voice for a voice
+// the child's type set (#452 D-M11, I9; D-P30): C_voice for a voice
 // child, C_text for every other type, NULL included, so a text child holds no
 // flag. The copy takes no any-rank verdict (LF). A row that masks to zero is
 // kept. It returns the bit-62 rows
@@ -4637,7 +4636,7 @@ func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID
 // disableChannelPermissionSync serializes removal from a category's sync set
 // with category cascades. It intentionally leaves existing overrides intact.
 // The copied rows then become the channel's own, so their merged any-rank
-// flags take the verdict first (Security#71, D-P26, consequence 9).
+// flags take the verdict first (D-P26, consequence 9).
 func (h *Handler) disableChannelPermissionSync(ctx context.Context, serverID, channelID, userID, tokenEpoch string) (PresenceRecheckPlan, error) {
 	return h.withAuthorityCapture(ctx, serverID, []string{channelID}, nil,
 		func(ctx context.Context, tx *sql.Tx) error {
@@ -4723,7 +4722,7 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 			if conflict {
 				return errTemporaryChannelOverrideManaged
 			}
-			// Security#71 (D-P26, LF): the category row's own merged flags
+			// D-P26, LF: the category row's own merged flags
 			// take the verdict; the child cascade deletes copies.
 			if err := requireAnyRankChangeTx(ctx, tx, authority.serverID, authority.userID, actorPerms, locked.anyRank); err != nil {
 				return err
@@ -4741,7 +4740,7 @@ func (h *Handler) deleteCategoryOverrideWithCapture(
 }
 
 // lockedCategoryOverride is the category override row a delete removes, with
-// the target and the merged flags (Security#71) read under
+// the target and the merged flags read under
 // lockCategoryOverrideForDeleteTx's row lock.
 type lockedCategoryOverride struct {
 	id, categoryID       string
@@ -4879,7 +4878,7 @@ func (h *Handler) syncedChannelsForCategory(
 // replaceCategoryOverridesForChannelsTx replaces each listed child's overrides
 // with the category's rows, masked per child to its type set like
 // replaceChannelOverridesForSyncTx (#452 D-M11, I9), inactive_any_rank
-// included (Security#71 D-P30); the copy takes no any-rank verdict (LF). It
+// included (D-P30); the copy takes no any-rank verdict (LF). It
 // returns the bit-62
 // rows it deleted, for the post-commit audit (Phase 4 M4); every caller has
 // already refused with 409 while a move_granted row exists on the children.

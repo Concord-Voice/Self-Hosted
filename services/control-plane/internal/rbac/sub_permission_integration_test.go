@@ -2,7 +2,7 @@
 
 package rbac_test
 
-// Security#71 Task 1.2:
+// Task 1.2:
 // the inactive-flag column, the Owner/Admin verdict on bits 33-35, the subset
 // checks without them, and the deny refusal, driven over HTTP through the real
 // router. A flag stays set; it takes effect only while its base permission is
@@ -1176,7 +1176,7 @@ func TestSubPermission_TextAndBulletinChannelRefuseAfterAuthorization(t *testing
 	}
 }
 
-// Security#71 G1 gaps: invalid_bits is exactly the changed flags (two at once,
+// G1 gaps: invalid_bits is exactly the changed flags (two at once,
 // or one changed beside an unchanged stored flag), a flag set while its base
 // permission is off is a set, and the verdict does not read which of Manage
 // Roles and Manage Channels the actor holds.

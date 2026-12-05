@@ -144,8 +144,8 @@ func delegatedOverrideDecision(
 	if supersedesTemporaryGrant {
 		r4Bits |= proposed.allow | proposed.deny
 	}
-	// R4 and R5 leave the any-rank bits to the any-rank verdict (Security#71,
-	// D-P28). The mask goes on the final R4 bits, after the supersession OR,
+	// R4 and R5 leave the any-rank bits to the any-rank verdict (D-P28).
+	// The mask goes on the final R4 bits, after the supersession OR,
 	// which would otherwise add S back (review findings F4, B2); R1's changed
 	// stays unmasked, since R2 reads it.
 	r4Bits &^= AnyRankPermissions
@@ -173,7 +173,7 @@ func delegatedOverrideDecision(
 	}
 	// R5: no self-gain, actorRawAfter &^ actorRawBefore == 0 (D-M7, D-P16).
 	// This blocks the #2724 self-unmute and an @all deny removal that frees
-	// the actor. The gain excludes S (Security#71, D-P28): a set flag taking
+	// the actor. The gain excludes S (D-P28): a set flag taking
 	// effect with its base permission is not a gain, while gaining the base
 	// permission still is.
 	if (actorRawAfter&^actorRawBefore)&^AnyRankPermissions != 0 {
@@ -294,7 +294,7 @@ const (
 	// channelOverridePriorBitsSelect reads the row a delegated upsert replaces
 	// (§7.2 pool step 6). The pool reads it with its move-grant flag
 	// (channelOverridePriorRowPreCheckQuery); the transaction locks it. Both
-	// read the merged allow, inactive_any_rank included (Security#71), so R1
+	// read the merged allow, inactive_any_rank included, so R1
 	// and the any-rank verdict compare merged values and an unchanged re-save
 	// is never a change.
 	channelOverridePriorBitsSelect = `

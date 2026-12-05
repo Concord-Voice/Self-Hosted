@@ -11,12 +11,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Catalog literals from the #452 and Security#71 specs (D-M11, D-M12), pinned
+// Catalog literals from the #452 and any-rank specs (D-M11, D-M12), pinned
 // here by value so a type-change assertion never derives its expectation from
 // the code under test.
 const (
 	typeChangeCText         = int64(0x4D40FC08)  // C_text
-	typeChangeCVoice        = int64(0xE5D7FFA08) // C_voice, with the any-rank bits 33-35 (Security#71)
+	typeChangeCVoice        = int64(0xE5D7FFA08) // C_voice, with the any-rank bits 33-35
 	typeChangeC             = int64(0xE5D7FFE08) // C = C_text | C_voice
 	typeChangeTextOnly      = int64(0x400)       // bit 10, View Text Channels
 	typeChangeVoiceOnly     = int64(0xE103F0200) // C_voice &^ C_text

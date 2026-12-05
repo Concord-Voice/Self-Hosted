@@ -29,7 +29,7 @@ var (
 
 // concreteMinusDangerous is 0xE7FFFFFFF &^ 0x4200419B: what an unenrolled
 // Administrator (or owner) keeps on an enforcing server, the any-rank bits
-// 33-35 included (Security#71).
+// 33-35 included.
 const concreteMinusDangerous = rbac.Permission(0xE3DFFBE64)
 
 // U1 (table). Kills: EXPAND removed (the Administrator rows lose every

@@ -1280,7 +1280,7 @@ func (h *Handler) userLevelAction(c *gin.Context, perm rbac.Permission, action, 
 		c.JSON(http.StatusInternalServerError, gin.H{"error": failMsg})
 		return
 	}
-	// Channel scope (Concord-Voice/Security issue 168): sessions in channels the
+	// Channel scope: sessions in channels the
 	// actor cannot see are dropped; a visible channel without perm refuses.
 	specs, err = filterAuthorizedSessionSpecsTx(c.Request.Context(), tx, h.resolver, ctx.serverID, c.GetString("user_id"), perm, specs)
 	if err != nil {
@@ -1482,7 +1482,7 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
 		return
 	}
-	// Channel scope (Concord-Voice/Security issue 168, #452 D-M6): sessions in
+	// Channel scope (#452 D-M6): sessions in
 	// channels the actor cannot see are dropped; a visible channel without Move
 	// refuses. This is the Move Members decision.
 	specs, err = filterChannelScopedSessionSpecsTx(c.Request.Context(), tx, h.resolver, ctx.serverID, c.GetString("user_id"), rbac.PermMoveMembers, specs)
@@ -1531,7 +1531,7 @@ type tempAccessRevokeRequest struct {
 // parsed (this is a moderation action, NOT the move exception; there is no
 // server-scope Move step, #452 D-M6), then, inside the revoke transaction,
 // require the named channel to be a voice channel of this server on which the
-// actor holds VIEW and Move Members (Concord-Voice/Security issue 168).
+// actor holds VIEW and Move Members.
 // preflightRevokeChannelScope gives that 403 on the pool first. A missing,
 // foreign, non-voice or inaccessible channel answers the same 403. If no
 // temporary grant exists for (user, channel) the revoke is a no-op and
@@ -1632,7 +1632,7 @@ type moveRequest struct {
 // mayHoldMoveSomewhere. preflightMoveDestination then refuses on the
 // actor's cached destination permissions before any transaction, lock or
 // voice-state read. The move is then decided at both channels inside the
-// transaction that commits it (Concord-Voice/Security issue 168): Move Members
+// transaction that commits it: Move Members
 // at the destination and at every source channel the actor can see, and VIEW
 // and JOIN at the destination. A self-move needs only membership and the
 // actor's own VIEW and JOIN at the destination, and never writes a temporary
