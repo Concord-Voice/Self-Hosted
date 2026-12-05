@@ -466,7 +466,7 @@ func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, dec
 		}
 		class = c
 	}
-	work := voidWorkFor(decision, invoices, row.graceInvoiceID.String)
+	work := voidWorkFor(decision, invoices, row.graceInvoiceID.String, row.decidedAt.Time.Unix())
 	if err := s.finalizeDrafts(ctx, &work); err != nil {
 		s.reportBeforeRetry(row, withPaid(class, work))
 		return "", err

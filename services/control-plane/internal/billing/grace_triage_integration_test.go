@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -377,5 +378,34 @@ func TestGraceOutbox_ExitGraceInvoicePaidBeforeVoidRetryNeedsOperator(t *testing
 	st := mustGraceState(t, env.DB, "sub_pv")
 	assert.True(t, st.Completed)
 	assert.Equal(t, classPostGracePaid, st.ErrorClass.String, "a payment after the cancel is refunded by an operator")
+	assert.NotEqual(t, graceWaived, out.state)
+}
+
+func TestGraceOutbox_ExitOtherInvoicePaidBeforeVoidRetryNeedsOperator(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	exitFixture(t, env, "sub_po", "cus_po")
+	fake.seedInvoice(fakeInvoice{ID: "in_mar_po", Status: "open", Customer: "cus_po", Subscription: "sub_po",
+		AttemptCount: 1, FinalizedAt: graceMarFinal, LineStart: graceMar, LineEnd: graceApr, AmountDue: 899})
+	fake.requestCancelAt("sub_po", graceFailAt+graceDay)
+	enqueueGrace(t, env.DB, "sub_po", "cus_po")
+	fake.failOn(http.MethodPost, "/v1/invoices/in_mar_po/void", http.StatusInternalServerError, serverErrorBody)
+	fake.failOn(http.MethodGet, "/v1/invoices/in_mar_po", http.StatusInternalServerError, serverErrorBody)
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+	require.False(t, mustGraceState(t, env.DB, "sub_po").Completed, "the failed void is retried")
+
+	// The customer pays the second invoice, not the grace invoice, before the retry.
+	clearFailure(fake, http.MethodPost, "/v1/invoices/in_mar_po/void")
+	clearFailure(fake, http.MethodGet, "/v1/invoices/in_mar_po")
+	setInvoice(fake, "in_mar_po", func(inv *fakeInvoice) {
+		inv.Status, inv.AmountPaid, inv.PaidAt = "paid", 899, time.Now().Unix()+60
+	})
+	expireLease(t, env, "sub_po")
+	out := env.Svc.settleSubscriptionNow(graceCtx(t), "sub_po", "cus_po")
+
+	st := mustGraceState(t, env.DB, "sub_po")
+	assert.True(t, st.Completed)
+	assert.Equal(t, classPostGracePaid, st.ErrorClass.String, "a payment after the decision is refunded by an operator")
 	assert.NotEqual(t, graceWaived, out.state)
 }

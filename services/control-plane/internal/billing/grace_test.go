@@ -55,7 +55,7 @@ func TestDecideSettlement_EvidenceVoidsMarchKeepsFebruary(t *testing.T) {
 	require.False(t, plan.undecided)
 	assert.Equal(t, decisionVoidPostGrace, plan.decision)
 	assert.Equal(t, "in_feb", plan.graceInvoiceID)
-	assert.Equal(t, []string{"in_mar"}, voidWorkFor(plan.decision, invs, plan.graceInvoiceID).targets)
+	assert.Equal(t, []string{"in_mar"}, voidWorkFor(plan.decision, invs, plan.graceInvoiceID, 0).targets)
 }
 
 func TestDecideSettlement_GracePaidAfterCancelStillAnchors(t *testing.T) {
@@ -66,7 +66,7 @@ func TestDecideSettlement_GracePaidAfterCancelStillAnchors(t *testing.T) {
 	plan := decideSettlement(sub, invs, graceOriginEvent)
 	assert.Equal(t, decisionVoidPostGrace, plan.decision)
 	assert.Equal(t, "in_feb", plan.graceInvoiceID)
-	assert.Equal(t, []string{"in_mar"}, voidWorkFor(plan.decision, invs, plan.graceInvoiceID).targets)
+	assert.Equal(t, []string{"in_mar"}, voidWorkFor(plan.decision, invs, plan.graceInvoiceID, 0).targets)
 }
 
 func exitSub(canceledAt int64) *stripe.Subscription {
@@ -125,19 +125,19 @@ func TestDecideSettlement_NormalCancelIsNone(t *testing.T) {
 func TestVoidWorkFor_DraftAndPaidTargets(t *testing.T) {
 	invs := evidenceInvoices()
 	invs[0].Status = stripe.InvoiceStatusDraft
-	w := voidWorkFor(decisionVoidPostGrace, invs, "in_feb")
+	w := voidWorkFor(decisionVoidPostGrace, invs, "in_feb", 0)
 	assert.Empty(t, w.targets)
 	assert.Equal(t, []string{"in_mar"}, w.drafts)
 
 	invs[0].Status = stripe.InvoiceStatusPaid
-	w = voidWorkFor(decisionVoidPostGrace, invs, "in_feb")
+	w = voidWorkFor(decisionVoidPostGrace, invs, "in_feb", 0)
 	assert.Empty(t, w.targets)
 	assert.Equal(t, []string{"in_mar"}, w.paid)
 
-	exit := voidWorkFor(decisionExit, evidenceInvoices(), "in_feb")
+	exit := voidWorkFor(decisionExit, evidenceInvoices(), "in_feb", 0)
 	assert.ElementsMatch(t, []string{"in_mar", "in_feb"}, exit.targets, "an exit voids every open invoice")
 
-	assert.Empty(t, voidWorkFor(decisionNone, evidenceInvoices(), "").targets)
+	assert.Empty(t, voidWorkFor(decisionNone, evidenceInvoices(), "", 0).targets)
 }
 
 func TestInvoiceServicePeriod_IgnoresInvoiceLevelPeriod(t *testing.T) {
@@ -205,4 +205,18 @@ func TestProratedOwed_PartialDayCountsAsUsed(t *testing.T) {
 	assert.Equal(t, int64(100), proratedOwed(inv, graceFeb+1), "one second into the year is one day")
 	assert.Equal(t, int64(36500), proratedOwed(inv, annualEnd+graceDay), "past the end owes the whole year")
 	assert.Equal(t, int64(0), proratedOwed(inv, graceFeb), "ended at the start owes nothing")
+}
+
+func TestVoidWorkFor_ExitPaidSinceDecisionNeedsOperator(t *testing.T) {
+	const decidedAt = int64(1_000_000)
+	invs := evidenceInvoices()
+	history := &stripe.Invoice{ID: "in_old", Status: stripe.InvoiceStatusPaid,
+		StatusTransitions: &stripe.InvoiceStatusTransitions{PaidAt: decidedAt - 60}}
+	since := &stripe.Invoice{ID: "in_new", Status: stripe.InvoiceStatusPaid,
+		StatusTransitions: &stripe.InvoiceStatusTransitions{PaidAt: decidedAt + 60}}
+	invs = append(invs, history, since)
+
+	w := voidWorkFor(decisionExit, invs, "in_feb", decidedAt)
+	assert.Equal(t, []string{"in_new"}, w.paid, "only a payment after the decision goes to an operator")
+	assert.Empty(t, voidWorkFor(decisionExit, invs, "in_feb", 0).paid, "with no decision time, no other invoice counts")
 }
