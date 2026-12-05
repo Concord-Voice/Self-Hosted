@@ -469,7 +469,9 @@ func TestEffectiveOverrides_Channel_TemporaryMoveGrantIsTheUserLayer(t *testing.
 	assert.NotEqual(t, got.without, got.with, "the grant's bits are not already held")
 }
 
-// For every stored row on a channel, with_override == (without | allow) &^ deny.
+// For every stored row on a channel, with_override == (without | allow) &^ deny,
+// and without_override equals a value computed here from the seeded roles and
+// rows, so an error the resolver makes in both values still fails.
 func TestEffectiveOverrides_Channel_ClientFormulaHoldsForEveryStoredRow(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newEffFixture(t, ts)
@@ -478,14 +480,24 @@ func TestEffectiveOverrides_Channel_ClientFormulaHoldsForEveryStoredRow(t *testi
 	rng := rand.New(rand.NewPCG(71, 452))
 	rowBits := func() int64 { return int64((rbac.Permission(rng.Int64()) & vsetBits) &^ anyRankSeedMask) }
 
+	// @all holds no bit of the voice set and each role few of them, so the
+	// role rows decide most of a member's value: an error in how the rows
+	// combine then changes it.
 	everyone, _ := f.defaultRole(t)
+	_, err := ts.DB.Exec(`UPDATE roles SET permissions = permissions & ~$2::bigint WHERE id = $1`, everyone, int64(vsetBits))
+	require.NoError(t, err)
+	_, b := f.defaultRole(t)
+	rolePerms := map[string]rbac.Permission{everyone: b}
 	ts.CreateChannelOverride(t, x, "role", everyone, rowBits(), rowBits())
 	roles := make([]string, 3)
 	for i := range roles {
-		perms := (rbac.Permission(rng.Int64()) &^ rbac.PermAdministrator) &^ anyRankSeedMask
+		perms := (rbac.Permission(rng.Int64()&rng.Int64()&rng.Int64()) &^ rbac.PermAdministrator) &^ anyRankSeedMask
 		roles[i] = ts.CreateTestRole(t, f.serverID, "formula-"+strconv.Itoa(i), 5+i, int64(perms))
+		rolePerms[roles[i]] = perms
 		ts.CreateChannelOverride(t, x, "role", roles[i], rowBits(), rowBits())
 	}
+	heldBy := map[string][]string{}
+	layered := 0
 	for range 6 {
 		var held []string
 		for _, r := range roles {
@@ -494,8 +506,13 @@ func TestEffectiveOverrides_Channel_ClientFormulaHoldsForEveryStoredRow(t *testi
 			}
 		}
 		m := f.addMember(t, held...)
+		heldBy[m.ID] = held
+		if len(held) > 0 {
+			layered++
+		}
 		ts.CreateChannelOverride(t, x, "user", m.ID, rowBits(), rowBits())
 	}
+	require.Positive(t, layered, "some member must hold a role row beside @all's, so the role layers combine")
 
 	type storedRow struct {
 		targetType, targetID string
@@ -512,10 +529,31 @@ func TestEffectiveOverrides_Channel_ClientFormulaHoldsForEveryStoredRow(t *testi
 	require.NoError(t, rows.Err())
 	require.NoError(t, rows.Close())
 	require.Len(t, stored, 10, "@all, 3 role rows and 6 member rows")
+	rowOf := make(map[string]storedRow, len(stored))
+	for _, r := range stored {
+		rowOf[r.targetID] = r
+	}
+
+	// wantWithout is a target's value without its own row. A role's is its own
+	// baseline. A member's is the BIT_OR of @all and the held roles, then the
+	// allows and the denies of those roles' rows.
+	wantWithout := func(r storedRow) rbac.Permission {
+		if r.targetType == "role" {
+			return rolePerms[r.targetID] & vsetBits
+		}
+		raw, roleAllow, roleDeny := b, rowOf[everyone].allow, rowOf[everyone].deny
+		for _, h := range heldBy[r.targetID] {
+			raw |= rolePerms[h]
+			roleAllow |= rowOf[h].allow
+			roleDeny |= rowOf[h].deny
+		}
+		return ((raw | roleAllow) &^ roleDeny) & vsetBits
+	}
 
 	for _, r := range stored {
 		got := f.channel(t, x, r.targetType, r.targetID)
 		assert.False(t, got.ignored, "%s %s", r.targetType, r.targetID)
+		assert.Equal(t, wantWithout(r), got.without, "independent without_override: %s %s", r.targetType, r.targetID)
 		assert.Equal(t, (got.without|r.allow)&^r.deny, got.with, "%s %s", r.targetType, r.targetID)
 	}
 }
@@ -607,6 +645,140 @@ func TestEffectiveOverrides_Channel_StoreFaultIs500(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, probe.Commit(), "the read must consume the commit fault")
 	})
+}
+
+// Every read on the route's path that fails is a 500 with the route's own
+// body, never a 403, a 404 or a 200 built from a missing value. Each case runs
+// on a fresh server with no permission cached, so the read it arms runs. The
+// same request without the fault is the CONTROL that the fault is the only
+// cause.
+func TestEffectiveOverrides_StoreFaultsAre500(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	const (
+		memberRead  = `FROM server_members WHERE server_id = $1 AND user_id = $2`
+		fetchFailed = `{"error":"Failed to fetch overrides"}`
+		checkFailed = `{"error":"Failed to check permissions"}`
+	)
+
+	type scene struct {
+		f                             effFixture
+		target, delegate              testhelpers.TestUser
+		roleID, channelID, categoryID string
+	}
+	newScene := func(t *testing.T) scene {
+		t.Helper()
+		f := newEffFixture(t, ts)
+		s := scene{f: f, target: f.addMember(t)}
+		s.roleID = ts.CreateTestRole(t, f.serverID, "eff-fault-target", 5, int64(rbac.PermSpeak))
+		s.channelID = ts.CreateVoiceChannel(t, f.serverID, "eff-fault")
+		s.categoryID = createTestCategory(t, ts, f.serverID, "eff-fault-cat")
+		delegateRole := ts.CreateTestRole(t, f.serverID, "eff-fault-delegate", 6, 0)
+		ts.CreateChannelOverride(t, s.channelID, "role", delegateRole, int64(rbac.PermManageChannelPermissions), 0)
+		s.delegate = f.addMember(t, delegateRole)
+		for _, u := range []string{f.owner.ID, s.delegate.ID, s.target.ID} {
+			invalidatePermCache(t, ts, f.serverID, u)
+		}
+		return s
+	}
+	channelArg := func(s scene) string { return s.channelID }
+	categoryArg := func(s scene) string { return s.categoryID }
+	serverArg := func(s scene) string { return s.f.serverID }
+	ownerArg := func(s scene) string { return s.f.owner.ID }
+	delegateArg := func(s scene) string { return s.delegate.ID }
+	targetArg := func(s scene) string { return s.target.ID }
+	roleArg := func(s scene) string { return s.roleID }
+
+	cases := []struct {
+		name     string
+		sequence []string
+		arg      func(s scene) string
+		category bool // the category endpoint, else the channel endpoint
+		role     bool // the target is s.roleID, else s.target
+		delegate bool // the caller is s.delegate, else the owner
+		body     string
+	}{
+		{name: "channel lookup", sequence: []string{`linked_voice_channel_id IS NOT NULL FROM channels WHERE id = $1`},
+			arg: channelArg, body: fetchFailed},
+		{name: "category lookup", sequence: []string{`SELECT server_id FROM channel_groups WHERE id = $1`},
+			arg: categoryArg, category: true, body: fetchFailed},
+		{name: "caller authorization/channel", sequence: []string{memberRead}, arg: ownerArg, body: checkFailed},
+		{name: "caller authorization/category", sequence: []string{memberRead}, arg: ownerArg, category: true, body: checkFailed},
+		// The first membership read is the delegate's server-scope resolve,
+		// the second its channel-scope resolve for bit 30.
+		{name: "delegated authorization/channel", sequence: []string{memberRead, memberRead},
+			arg: delegateArg, delegate: true, body: checkFailed},
+		{name: "target membership/channel", sequence: []string{memberRead}, arg: targetArg, body: fetchFailed},
+		{name: "target membership/category", sequence: []string{memberRead}, arg: targetArg, category: true, body: fetchFailed},
+		// The resolver's owner read also selects enforce_mfa_dangerous_actions,
+		// so this fragment matches only the target's owner read.
+		{name: "target owner read/channel", sequence: []string{`SELECT owner_id FROM servers WHERE id = $1`},
+			arg: serverArg, body: fetchFailed},
+		{name: "target owner read/category", sequence: []string{`SELECT owner_id FROM servers WHERE id = $1`},
+			arg: serverArg, category: true, body: fetchFailed},
+		{name: "channel user aggregate", sequence: []string{`GROUP BY cpo.channel_id`}, arg: targetArg, body: fetchFailed},
+		{name: "category user aggregate", sequence: []string{`FROM category_permission_overrides cpo`},
+			arg: targetArg, category: true, body: fetchFailed},
+		{name: "category role row", sequence: []string{`SELECT allow, deny FROM category_permission_overrides`},
+			arg: roleArg, category: true, role: true, body: fetchFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newScene(t)
+			scope := channelEffectivePath(s.channelID)
+			if tc.category {
+				scope = categoryEffectivePath(s.categoryID)
+			}
+			path := effectiveURL(scope, "user", s.target.ID)
+			if tc.role {
+				path = effectiveURL(scope, "role", s.roleID)
+			}
+			token := s.f.owner.AccessToken
+			if tc.delegate {
+				token = s.delegate.AccessToken
+			}
+
+			hook.ArmArg(tc.sequence, tc.arg(s), nil, stmthook.ErrInjected)
+			w := s.f.get(path, token)
+			seen, _ := hook.Report()
+			require.Equal(t, len(tc.sequence), seen, "the armed read must fire the hook")
+			assert.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+			assert.JSONEq(t, tc.body, w.Body.String())
+
+			w = s.f.get(path, token)
+			assert.Equal(t, http.StatusOK, w.Code, "CONTROL: the same request without the fault: %s", w.Body.String())
+		})
+	}
+}
+
+// The scope, role and role-row reads share one snapshot. A role row rewritten
+// and committed just before the role-row read is not seen, so the values
+// never mix two states of the table.
+func TestEffectiveOverrides_Channel_ReadsShareOneSnapshot(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	f := newEffFixture(t, ts)
+	x := ts.CreateVoiceChannel(t, f.serverID, "eff-snapshot")
+	roleID := ts.CreateTestRole(t, f.serverID, "eff-snapshot", 5, int64(rbac.PermViewVoiceChannels|rbac.PermSpeak))
+	ts.CreateChannelOverride(t, x, "role", roleID, 0, int64(rbac.PermSpeak))
+	rewriteRow := func() error {
+		_, err := ts.DB.Exec(`UPDATE channel_permission_overrides SET allow = $3, deny = 0
+			WHERE channel_id = $1 AND target_type = 'role' AND target_id = $2`, x, roleID, int64(rbac.PermMuteMembers))
+		return err
+	}
+
+	hook.ArmArg([]string{`SELECT allow, deny FROM channel_permission_overrides`}, roleID, rewriteRow, nil)
+	got := f.channel(t, x, "role", roleID)
+	seen, betweenErr := hook.Report()
+	require.Equal(t, 1, seen, "the role-row read must fire the hook")
+	require.NoError(t, betweenErr)
+	assert.False(t, got.ignored)
+	assert.Zero(t, got.with&rbac.PermSpeak, "the snapshot still holds the Speak deny")
+	assert.Zero(t, got.with&rbac.PermMuteMembers, "the snapshot does not hold the new Mute allow")
+
+	got = f.channel(t, x, "role", roleID)
+	assert.NotZero(t, got.with&rbac.PermSpeak, "CONTROL: the rewritten row is read now")
+	assert.NotZero(t, got.with&rbac.PermMuteMembers, "CONTROL: the rewritten row is read now")
 }
 
 // A linked chat has no permissions of its own (#467, D8): its values are its
@@ -774,6 +946,51 @@ func TestEffectiveOverrides_Category_ValuesInsideUnion(t *testing.T) {
 			assert.NotZero(t, got.without&rbac.PermViewTextChannels, "CONTROL: an in-set bit is reported")
 		})
 	}
+}
+
+// The owner and bit-62 holders skip a category's overrides too: the bypasses
+// do not depend on the scope.
+func TestEffectiveOverrides_Category_OwnerAndAdministratorIgnoreOverrides(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newEffFixture(t, ts)
+	catID := createTestCategory(t, ts, f.serverID, "eff-cat-bypass")
+	admin := ts.CreateTestRole(t, f.serverID, "administrator", 5, int64(rbac.PermAdministrator))
+	adminMember := f.addMember(t, admin)
+	denySpeak := func(t *testing.T, targetType, targetID string) {
+		t.Helper()
+		_, err := ts.DB.Exec(`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny)
+			VALUES ($1, $2, $3, $4, 0, $5)`, uuid.New().String(), catID, targetType, targetID, int64(rbac.PermSpeak))
+		require.NoError(t, err)
+	}
+	denySpeak(t, "user", f.owner.ID)
+	denySpeak(t, "user", adminMember.ID)
+	denySpeak(t, "role", admin)
+
+	t.Run("owner", func(t *testing.T) {
+		got := f.category(t, catID, "user", f.owner.ID)
+		assert.True(t, got.ignored)
+		assert.Equal(t, rbac.OwnerPermissions&rbac.ChannelOverridablePermissions, got.without)
+		assert.Equal(t, rbac.OwnerPermissions&rbac.ChannelOverridablePermissions, got.with)
+	})
+	t.Run("member with a bit-62 role", func(t *testing.T) {
+		got := f.category(t, catID, "user", adminMember.ID)
+		assert.True(t, got.ignored)
+		assert.Equal(t, rbac.ChannelOverridablePermissions, got.without)
+		assert.Equal(t, rbac.ChannelOverridablePermissions, got.with)
+	})
+	t.Run("bit-62 role", func(t *testing.T) {
+		got := f.category(t, catID, "role", admin)
+		assert.True(t, got.ignored)
+		assert.Equal(t, rbac.ChannelOverridablePermissions, got.without)
+		assert.Equal(t, rbac.ChannelOverridablePermissions, got.with)
+	})
+	t.Run("CONTROL: a plain member's user deny applies", func(t *testing.T) {
+		denySpeak(t, "user", f.member.ID)
+		got := f.category(t, catID, "user", f.member.ID)
+		assert.False(t, got.ignored)
+		assert.NotZero(t, got.without&rbac.PermSpeak, "@all grants Speak without the row")
+		assert.Zero(t, got.with&rbac.PermSpeak)
+	})
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
