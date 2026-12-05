@@ -253,7 +253,9 @@ could turn a granted exit into a refusal.
   `exit_stale`) and is decided again in the same pass from current Stripe state. A kept
   plan is undecided and the row is dropped, so a later cancel or failed renewal enqueues
   a new settlement. The answer is what is owed now (`owed` with the oldest open invoice,
-  else no `grace`), never `waived`.
+  else no `grace`), never `waived`. The return to undecided is fenced on the
+  `decided_at` the run read, so a run whose lease ran out cannot clear an exit another
+  run recorded since.
 - The answer after any completed settlement reads Stripe again: `waived` only for an
   exit that completed with no class, otherwise `owed` while an open invoice remains.
 - A completed row is never written again: completion, failure and lease-release updates
@@ -267,7 +269,9 @@ could turn a granted exit into a refusal.
   `post_grace_paid` (a target was already paid: refund it by hand), `void_blocked` (Stripe
   refused the void because of a partial payment: issue a credit note by hand),
   `subscription_missing` (retrieve answered `resource_missing`, usually a key from another
-  Stripe account).
+  Stripe account). When a later step fails after such a class was found (for example a
+  draft paid from credit, then a failed finalize), the ERROR is logged before the retry,
+  because the retry may not see that outcome again.
 - **Retried with `outboxBackoff`:** any other Stripe error, permission errors included,
   and any database error.
 - A row whose Customer has no `stripe_customers` mapping (account erased or Customer

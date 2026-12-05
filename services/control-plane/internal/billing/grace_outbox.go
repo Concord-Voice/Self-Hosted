@@ -34,21 +34,23 @@ const (
 		WHERE stripe_subscription_id = $2 AND completed_at IS NULL AND next_attempt_at <= NOW()
 		RETURNING ` + graceRowColumns
 
-	graceRowColumns = `id, stripe_subscription_id, stripe_customer_id, origin, attempts, decision, grace_invoice_id, enqueues`
+	graceRowColumns = `id, stripe_subscription_id, stripe_customer_id, origin, attempts, decision, grace_invoice_id, enqueues, decided_at`
 
 	recordDecisionSQL = `UPDATE billing_grace_settlements
 		SET decision = $2, grace_invoice_id = $3, first_failed_at = $4,
 			cancel_requested_at = $5, decided_at = NOW()
 		WHERE id = $1 AND decision IS NULL`
 
-	readDecisionSQL = `SELECT decision, grace_invoice_id FROM billing_grace_settlements WHERE id = $1`
+	readDecisionSQL = `SELECT decision, grace_invoice_id, decided_at FROM billing_grace_settlements WHERE id = $1`
 
 	// reopenStaleExitSQL returns an exit that no longer holds to undecided,
-	// so the row is decided again from current Stripe state.
+	// so the row is decided again from current Stripe state. It is fenced on
+	// the decided_at this run read: a run whose lease ran out cannot clear an
+	// exit another run recorded since.
 	reopenStaleExitSQL = `UPDATE billing_grace_settlements
 		SET decision = NULL, decided_at = NULL, grace_invoice_id = NULL,
 			first_failed_at = NULL, cancel_requested_at = NULL, last_error_class = $2
-		WHERE id = $1 AND decision = 'exit' AND completed_at IS NULL`
+		WHERE id = $1 AND decision = 'exit' AND completed_at IS NULL AND decided_at = $3`
 
 	// completeGraceSQL, failGraceSQL and releaseGraceSQL skip a completed row:
 	// a run whose lease ran out must not overwrite another run's outcome.
@@ -131,6 +133,7 @@ type graceSettlementRow struct {
 	id, subID, cusID, origin string
 	attempts, enqueues       int
 	decision, graceInvoiceID sql.NullString
+	decidedAt                sql.NullTime
 	reopened                 bool // a stale exit was returned to undecided in this pass
 }
 
@@ -266,7 +269,7 @@ func (s *Service) claimGrace(ctx context.Context, query string, args ...any) ([]
 	var rows []graceSettlementRow
 	for rs.Next() {
 		var r graceSettlementRow
-		if err := rs.Scan(&r.id, &r.subID, &r.cusID, &r.origin, &r.attempts, &r.decision, &r.graceInvoiceID, &r.enqueues); err != nil {
+		if err := rs.Scan(&r.id, &r.subID, &r.cusID, &r.origin, &r.attempts, &r.decision, &r.graceInvoiceID, &r.enqueues, &r.decidedAt); err != nil {
 			return nil, withStage(stageGraceClaim, fmt.Errorf("billing: grace outbox: scan: %w", err))
 		}
 		rows = append(rows, r)
@@ -344,7 +347,7 @@ func (s *Service) recordDecision(ctx context.Context, row *graceSettlementRow, p
 		nullString(plan.graceInvoiceID), nullTime(plan.firstFailedAt), nullTime(plan.cancelRequestedAt)); err != nil {
 		return withStage(stageGraceDB, fmt.Errorf("billing: grace outbox: record decision: %w", err))
 	}
-	if err := s.DB.QueryRowContext(ctx, readDecisionSQL, row.id).Scan(&row.decision, &row.graceInvoiceID); err != nil {
+	if err := s.DB.QueryRowContext(ctx, readDecisionSQL, row.id).Scan(&row.decision, &row.graceInvoiceID, &row.decidedAt); err != nil {
 		return withStage(stageGraceDB, fmt.Errorf("billing: grace outbox: read decision: %w", err))
 	}
 	return nil
@@ -385,14 +388,14 @@ func (s *Service) executeExit(ctx context.Context, row graceSettlementRow, sub *
 }
 
 func (s *Service) reopenStaleExit(ctx context.Context, row *graceSettlementRow) error {
-	res, err := s.DB.ExecContext(ctx, reopenStaleExitSQL, row.id, classExitStale)
+	res, err := s.DB.ExecContext(ctx, reopenStaleExitSQL, row.id, classExitStale, row.decidedAt)
 	if err != nil {
 		return withStage(stageGraceDB, fmt.Errorf("billing: grace outbox: reopen stale exit: %w", err))
 	}
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return withStage(stageGraceDB, errors.New("billing: grace outbox: reopen stale exit: row changed"))
 	}
-	row.decision, row.graceInvoiceID, row.reopened = sql.NullString{}, sql.NullString{}, true
+	row.decision, row.graceInvoiceID, row.decidedAt, row.reopened = sql.NullString{}, sql.NullString{}, sql.NullTime{}, true
 	return nil
 }
 
@@ -465,25 +468,36 @@ func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, dec
 	}
 	work := voidWorkFor(decision, invoices, row.graceInvoiceID.String)
 	if err := s.finalizeDrafts(ctx, &work); err != nil {
+		s.reportBeforeRetry(row, withPaid(class, work))
 		return "", err
 	}
 	for _, id := range work.targets {
 		c, err := s.voidGraceInvoice(ctx, id)
 		if err != nil {
-			if class != "" {
-				// A retry may not see this outcome again (an exit skips paid
-				// invoices), so it is reported now.
-				s.Log.Error("billing: a grace settlement needs an operator; the rest is retried",
-					logKeySubID, row.subID, logKeyErrorClass, class)
-			}
+			s.reportBeforeRetry(row, withPaid(class, work))
 			return "", err
 		}
 		class = mergeClass(class, c)
 	}
+	return withPaid(class, work), nil
+}
+
+// withPaid adds the paid-target class when no other class is set.
+func withPaid(class string, work voidWork) string {
 	if len(work.paid) > 0 && class == "" {
-		class = classPostGracePaid
+		return classPostGracePaid
 	}
-	return class, nil
+	return class
+}
+
+// reportBeforeRetry logs an operator class found before a step failed. A
+// retry may not see it again (an exit skips paid invoices, and a draft paid
+// from credit is no longer a draft), so it is reported now.
+func (s *Service) reportBeforeRetry(row graceSettlementRow, class string) {
+	if class != "" {
+		s.Log.Error("billing: a grace settlement needs an operator; the rest is retried",
+			logKeySubID, row.subID, logKeyErrorClass, class)
+	}
 }
 
 // finalizeDrafts finalizes each draft target and files it as a void target,

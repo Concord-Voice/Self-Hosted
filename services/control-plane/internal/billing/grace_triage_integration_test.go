@@ -301,3 +301,56 @@ func TestErasureOutbox_GraceDeleteFailureKeepsErasureRow(t *testing.T) {
 	assert.True(t, ok)
 	assert.Contains(t, env.Logs.String(), "removing an erased customer's grace settlements failed")
 }
+
+func TestGraceOutbox_StaleRunCannotReopenRedecidedExit(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	exitFixture(t, env, "sub_rd", "cus_rd")
+	fake.requestCancelAt("sub_rd", graceFailAt+graceDay)
+	enqueueGrace(t, env.DB, "sub_rd", "cus_rd")
+	fake.failOn(http.MethodDelete, subPath+"sub_rd", http.StatusInternalServerError, serverErrorBody)
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+	clearFailure(fake, http.MethodDelete, subPath+"sub_rd")
+	fake.mu.Lock()
+	fake.findSubscription("sub_rd").CancelAtPeriodEnd = false
+	fake.mu.Unlock()
+	expireLease(t, env, "sub_rd")
+	rows, err := env.Svc.claimGrace(graceCtx(t), claimGraceSQL, outboxLease.Seconds(), outboxBatch)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
+	// Another run re-decides the exit after this run read the row.
+	_, err = env.DB.ExecContext(graceCtx(t),
+		`UPDATE billing_grace_settlements SET decided_at = decided_at + INTERVAL '1 second' WHERE stripe_subscription_id = 'sub_rd'`)
+	require.NoError(t, err)
+	_, _, err = env.Svc.settleRow(graceCtx(t), rows[0])
+	require.Error(t, err, "the stale run must not reopen the newer exit")
+
+	st := mustGraceState(t, env.DB, "sub_rd")
+	assert.Equal(t, "exit", st.Decision.String, "the newer exit is kept")
+}
+
+func TestGraceOutbox_CreditPaidDraftLoggedBeforeFinalizeRetry(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	newPayer(t, env, "cus_cv")
+	seedCanceledFakeSub(t, fake, "sub_cv", "cus_cv", "payment_failed")
+	fake.seedInvoice(fakeInvoice{ID: "in_feb_cv", Status: "open", Customer: "cus_cv", Subscription: "sub_cv",
+		AttemptCount: 5, FinalizedAt: graceFailAt, LineStart: graceFeb, LineEnd: graceMar})
+	fake.seedInvoice(fakeInvoice{ID: "in_mar_cv", Status: "draft", Customer: "cus_cv", Subscription: "sub_cv",
+		LineStart: graceMar, LineEnd: graceApr, CreditApplied: 899})
+	// A later draft cannot be finalized, after the first was paid from credit.
+	fake.seedInvoice(fakeInvoice{ID: "in_apr_cv", Status: "draft", Customer: "cus_cv", Subscription: "sub_cv",
+		LineStart: graceApr, LineEnd: graceApr + 30*graceDay})
+	fake.failOn(http.MethodPost, "/v1/invoices/in_apr_cv/finalize", http.StatusInternalServerError, serverErrorBody)
+	fake.failOn(http.MethodGet, "/v1/invoices/in_apr_cv", http.StatusInternalServerError, serverErrorBody)
+	enqueueGrace(t, env.DB, "sub_cv", "cus_cv")
+
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+
+	require.False(t, mustGraceState(t, env.DB, "sub_cv").Completed, "the failed finalize is retried")
+	requireLogLine(t, env, "ERROR", "billing: a grace settlement needs an operator; the rest is retried",
+		"error_class="+classPostGracePaid)
+}
