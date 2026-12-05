@@ -144,6 +144,11 @@ func delegatedOverrideDecision(
 	if supersedesTemporaryGrant {
 		r4Bits |= proposed.allow | proposed.deny
 	}
+	// R4 and R5 leave the any-rank bits to the any-rank verdict (Security#71,
+	// D-P28). The mask goes on the final R4 bits, after the supersession OR,
+	// which would otherwise add S back (review findings F4, B2); R1's changed
+	// stays unmasked, since R2 reads it.
+	r4Bits &^= AnyRankPermissions
 
 	// R2: changed & (bit3|bit30) == 0, with bit 62 added for legacy rows (I7;
 	// see delegationManagerBits).
@@ -156,8 +161,8 @@ func delegatedOverrideDecision(
 		return errDelegationR3RowCarriesManagerBit
 	}
 	// R4: changed &^ actorMasked == 0. The actor holds every bit that changes,
-	// in allow or deny, deletes included. On a supersession r4Bits is changed
-	// | next.allow | next.deny (see above).
+	// in allow or deny, deletes included, S aside. On a supersession r4Bits is
+	// (changed | next.allow | next.deny) &^ S (see above).
 	// spec-ref §7.2: actorMasked is the holding before the write. The rule is
 	// that the actor holds the bits, and §7.2 resolves the actor's channel
 	// permissions before R1-R7 run. R4 is about authority over the bits being
@@ -168,8 +173,10 @@ func delegatedOverrideDecision(
 	}
 	// R5: no self-gain, actorRawAfter &^ actorRawBefore == 0 (D-M7, D-P16).
 	// This blocks the #2724 self-unmute and an @all deny removal that frees
-	// the actor.
-	if actorRawAfter&^actorRawBefore != 0 {
+	// the actor. The gain excludes S (Security#71, D-P28): a set flag taking
+	// effect with its base permission is not a gain, while gaining the base
+	// permission still is.
+	if (actorRawAfter&^actorRawBefore)&^AnyRankPermissions != 0 {
 		return errDelegationR5SelfGain
 	}
 
@@ -286,9 +293,12 @@ const (
 
 	// channelOverridePriorBitsSelect reads the row a delegated upsert replaces
 	// (§7.2 pool step 6). The pool reads it with its move-grant flag
-	// (channelOverridePriorRowPreCheckQuery); the transaction locks it.
+	// (channelOverridePriorRowPreCheckQuery); the transaction locks it. Both
+	// read the merged allow, inactive_any_rank included (Security#71), so R1
+	// and the any-rank verdict compare merged values and an unchanged re-save
+	// is never a change.
 	channelOverridePriorBitsSelect = `
-	SELECT allow, deny FROM channel_permission_overrides
+	SELECT allow | inactive_any_rank, deny FROM channel_permission_overrides
 	WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`
 	// channelOverridePriorBitsLockQuery is the same read FOR UPDATE, in the
 	// write transaction (§7.2 transaction step 5).
@@ -300,7 +310,7 @@ const (
 	// unlocked, and only refuses: the transaction decides on the flag it read
 	// under the row lock (channelOverrideWriteState.supersededTemporaryGrant).
 	channelOverridePriorRowPreCheckQuery = `
-	SELECT allow, deny,
+	SELECT allow | inactive_any_rank, deny,
 	       target_type = 'user' AND is_temporary AND COALESCE(temporary_reason, '') = 'move_granted'
 	FROM channel_permission_overrides
 	WHERE channel_id = $1 AND target_type = $2 AND target_id = $3`
