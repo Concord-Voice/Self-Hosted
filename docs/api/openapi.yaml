@@ -15257,11 +15257,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`manage_existing`: the caller already has a live Stripe subscription; manage it in the Portal. `seat_member` (#2470): the caller holds an active Wing seat; they leave the Wing before buying their own plan.'
+          description: '`manage_existing`: the caller already has a live Stripe subscription; manage it in the Portal. `seat_member` (#2470): the caller holds an active Wing seat; they leave the Wing before buying their own plan. `invoice_due`: an ended subscription left an invoice open; the caller pays it before a new subscription starts. The body names the oldest open invoice. `invoice_url` is present only when the hosted invoice URL is https on invoice.stripe.com. Uncollectible invoices do not block.'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/BillingInvoiceDue'
         '413':
           description: Request body too large
           content:
@@ -15271,7 +15273,7 @@ paths:
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
-          description: '`purchase_unavailable`: purchasing is off or the caller is not allowlisted. `billing_unavailable`: Stripe failed, the price for the plan is not active, or the account was erased during the request.'
+          description: '`purchase_unavailable`: purchasing is off or the caller is not allowlisted. `billing_unavailable`: Stripe failed, the price for the plan is not active, or the account was erased during the request. A grace settlement for the caller that cannot finish yet also answers `billing_unavailable`, so no pay link is given for an invoice the settlement may void.'
           content:
             application/json:
               schema:
@@ -15464,12 +15466,46 @@ paths:
     post:
       tags: [Platform]
       summary: Confirm period-end cancellation of a booked subscription
+      description: >-
+        Accepts an active or past_due subscription; trialing is refused with 409.
+        For past_due the cancel settles what is owed at once and the answer
+        carries `grace`. `waived`: the cancel came within 7 days of the first
+        failed payment, so every open invoice is voided and access ends now.
+        `owed`: the first unpaid invoice stays owed and later ones are voided;
+        `invoice_url` (only when https on invoice.stripe.com), `amount_remaining` and
+        `currency` describe it. `pending`: the settlement is not finished yet (a
+        Stripe error, or another run holds it); a worker finishes it. `grace` is
+        absent for an active subscription and when nothing is owed.
       operationId: cancelBookedSubscription
       security:
       - BearerAuth: []
       responses:
         '200':
           description: Stripe subscription set to cancel at period end; app-owned booking released
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [canceling]
+                properties:
+                  canceling:
+                    type: boolean
+                  grace:
+                    type: object
+                    required: [outcome]
+                    properties:
+                      outcome:
+                        type: string
+                        enum: [waived, owed, pending]
+                      invoice_url:
+                        type: string
+                        format: uri
+                      amount_remaining:
+                        type: integer
+                        format: int64
+                        description: What is still owed (Stripe amount_remaining), in the smallest currency unit
+                      currency:
+                        type: string
         '401':
           description: Missing or invalid bearer token
         '403':
@@ -22797,6 +22833,24 @@ components:
           type: string
       required:
       - error
+    BillingInvoiceDue:
+      type: object
+      description: Checkout refused because an invoice is open (`error` is `invoice_due`).
+      required: [error, amount_remaining, currency]
+      properties:
+        error:
+          type: string
+          enum: [invoice_due]
+        invoice_url:
+          type: string
+          format: uri
+          description: Stripe's invoice payment page; present only when https on invoice.stripe.com
+        amount_remaining:
+          type: integer
+          format: int64
+          description: What is still owed (Stripe amount_remaining), in the smallest currency unit
+        currency:
+          type: string
     OverrideEffectiveValues:
       type: object
       description: >-
