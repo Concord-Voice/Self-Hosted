@@ -702,6 +702,20 @@ func readChannelOverrides(ctx context.Context, q rowQuerier, serverID, userID, c
 	return o, nil
 }
 
+// readCategoryOverrides reads one category's overrides for userID on q, the
+// category counterpart of readChannelOverrides. The query
+// has no GROUP BY, so it always returns exactly one row, all zero when no
+// override matches.
+func readCategoryOverrides(ctx context.Context, q rowQuerier, serverID, userID, categoryID string) (channelOverrides, error) {
+	var o channelOverrides
+	err := q.QueryRowContext(ctx, categoryOverrideAggregateQuery, categoryID, serverID, userID).
+		Scan(&o.roleAllow, &o.roleDeny, &o.userAllow, &o.userDeny)
+	if err != nil {
+		return channelOverrides{}, fmt.Errorf("failed to resolve category overrides: %w", err)
+	}
+	return o, nil
+}
+
 // computeEffectivePermissions implements the two-layer permission resolution model:
 // 1. RBAC: OR together permissions from all user's roles
 // 2. SBAC: Apply channel-specific overrides (deny > allow)
@@ -1178,6 +1192,29 @@ const batchChannelOverrideQuery = `
 	      OR (cpo.target_type = 'user' AND cpo.target_id = $3)
 	  )
 	GROUP BY cpo.channel_id`
+
+// categoryOverrideAggregateQuery is batchChannelOverrideQuery over
+// category_permission_overrides for one category ($1), server ($2) and member
+// ($3): the same server-qualified user_roles CTE (#2869), which covers @all
+// because @all is an ordinary member_roles row, and the same target
+// predicate. It is what a synced child resolves to before its type mask.
+// With no GROUP BY it always returns one row.
+const categoryOverrideAggregateQuery = `
+	WITH user_roles AS (
+		SELECT mr.role_id
+		FROM member_roles mr
+		INNER JOIN roles r ON r.id = mr.role_id AND r.server_id = mr.server_id
+		WHERE mr.server_id = $2 AND mr.user_id = $3
+	)
+	SELECT` + sbacChannelOverrideColumns + `
+	FROM category_permission_overrides cpo
+	WHERE cpo.category_id = $1::uuid
+	  -- A category of another server must not borrow $2's role overrides (#2869).
+	  AND cpo.category_id IN (SELECT id FROM channel_groups WHERE server_id = $2)
+	  AND (
+	      (cpo.target_type = 'role' AND cpo.target_id IN (SELECT role_id FROM user_roles))
+	      OR (cpo.target_type = 'user' AND cpo.target_id = $3)
+	  )`
 
 // GetVisibleChannelIDs returns a list of channel IDs that the user can view.
 // Visibility is type-aware: text/bulletin channels require PermViewTextChannels,

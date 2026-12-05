@@ -215,6 +215,55 @@ func TestCrossServerMemberRoleRowGrantsNothing(t *testing.T) {
 			"the escalation check must not count the foreign role's PermBan")
 	})
 
+	// The effective-permissions endpoints read the same aggregates: the foreign
+	// row's PermAdministrator must not set overrides_ignored, and an override
+	// naming the foreign role must not reach the holder's with_override.
+	effective := func(t *testing.T, path string) (with int64, ignored bool) {
+		t.Helper()
+		w := ts.DoRequest("GET", path+"/overrides/effective?target_type=user&target_id="+holder.ID, nil,
+			testhelpers.AuthHeaders(ownerA.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body struct {
+			WithOverride     string `json:"with_override"`
+			OverridesIgnored bool   `json:"overrides_ignored"`
+		}
+		testhelpers.ParseJSON(t, w, &body)
+		with, err := strconv.ParseInt(body.WithOverride, 10, 64)
+		require.NoError(t, err)
+		return with, body.OverridesIgnored
+	}
+	pin := int64(rbac.PermPinMessages)
+
+	t.Run("effective endpoint on a voice channel", func(t *testing.T) {
+		foreignVoice := ts.CreateVoiceChannel(t, serverA, "xsrv-eff-voice")
+		ownVoice := ts.CreateVoiceChannel(t, serverA, "xsrv-eff-voice-control")
+		ts.CreateChannelOverride(t, foreignVoice, "role", foreignRole, pin, 0)
+		ts.CreateChannelOverride(t, ownVoice, "role", ownRole, pin, 0)
+
+		with, ignored := effective(t, pathChannelsPrefix+foreignVoice)
+		assert.False(t, ignored, "the foreign role's PermAdministrator is not the holder's")
+		assert.Zero(t, with&pin, "an override on the foreign role confers nothing")
+		with, _ = effective(t, pathChannelsPrefix+ownVoice)
+		assert.NotZero(t, with&pin, "CONTROL: the same allow on the holder's own role applies")
+	})
+
+	t.Run("effective endpoint on a category", func(t *testing.T) {
+		foreignCat := createTestCategory(t, ts, serverA, "xsrv-eff-cat")
+		ownCat := createTestCategory(t, ts, serverA, "xsrv-eff-cat-control")
+		for cat, role := range map[string]string{foreignCat: foreignRole, ownCat: ownRole} {
+			_, err := ts.DB.ExecContext(ctx,
+				`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny)
+				 VALUES (gen_random_uuid(), $1, 'role', $2, $3, 0)`, cat, role, pin)
+			require.NoError(t, err)
+		}
+
+		with, ignored := effective(t, pathCategoriesPrefix+foreignCat)
+		assert.False(t, ignored, "the foreign role's PermAdministrator is not the holder's")
+		assert.Zero(t, with&pin, "a category override on the foreign role confers nothing")
+		with, _ = effective(t, pathCategoriesPrefix+ownCat)
+		assert.NotZero(t, with&pin, "CONTROL: the same allow on the holder's own role applies")
+	})
+
 	// Last: resolveNewRolePosition shifts existing positions.
 	t.Run("CreateRole places the new role below the holder's same-server ceiling", func(t *testing.T) {
 		w := ts.DoRequest("POST", "/api/v1/servers/"+serverA+"/roles",
