@@ -102,8 +102,8 @@
   - `func anchorAt(invoices []*stripe.Invoice, at int64) *stripe.Invoice`
   - `type settlementPlan struct { decision settlementDecision; undecided bool; graceInvoiceID string; firstFailedAt, cancelRequestedAt time.Time }` (`undecided` = spec §5.3 case 4: delete the row)
   - `func decideSettlement(sub *stripe.Subscription, invoices []*stripe.Invoice, origin string) settlementPlan`
-  - `type voidWork struct { targets []string; drafts int; paid []string }`
-  - `func voidWorkFor(decision settlementDecision, invoices []*stripe.Invoice, graceInvoiceID string) voidWork` (exit: every `open`/`uncollectible`; void_post_grace: §5.3 rule 2 against the recorded anchor; `draft` counted; `paid` targets listed for the operator class)
+  - `type voidWork struct { targets []string; drafts []string; paid []string }`
+  - `func voidWorkFor(decision settlementDecision, invoices []*stripe.Invoice, graceInvoiceID string) voidWork` (exit: every `open`/`uncollectible`; void_post_grace: §5.3 rule 2 against the recorded anchor; `draft` targets listed to finalize with `auto_advance=false`, then void; `paid` targets listed for the operator class)
 
 - [ ] **Step 1: Write the failing table tests** in `grace_test.go`. Fixture times are the evidence: `feb = 2027-02-01T00:00Z`, `failAt = 2027-02-01T01:00Z`, `mar = 2027-03-01T00:00Z`, `marFinal = 2027-03-01T01:00Z`, `cancelAt = 2027-03-01T01:43Z`. Cases and assertions:
   - `TestDecideSettlement_EvidenceVoidsMarchKeepsFebruary`: Feb invoice (open, attempts 5, line Feb-Mar), March invoice (open, attempts 2, line Mar-Apr, finalized before the cancel), sub canceled at `cancelAt`, reason `payment_failed`. `decision == decisionVoidPostGrace`, `graceInvoiceID == "in_feb"`, and `voidWorkFor(...).targets == []string{"in_mar"}`. (Review Focus 1)
@@ -112,7 +112,7 @@
   - `TestDecideSettlement_ExitRefusedWhenGraceAlreadyPaid`: Feb `paid` after the request: `undecided == true`.
   - `TestDecideSettlement_BackfillNeverExits`: the exit fixture with `origin = backfill` and status `canceled`: `decisionNone`.
   - `TestDecideSettlement_NormalCancelIsNone`: status `canceled`, reason `cancellation_requested`, no open invoices: `decisionNone`.
-  - `TestVoidWorkFor_DraftAndPaidTargets`: a March `draft` gives `drafts == 1`, no target; a March `paid` gives `paid == ["in_mar"]`.
+  - `TestVoidWorkFor_DraftAndPaidTargets`: a March `draft` gives `drafts == ["in_mar"]`, no target; a March `paid` gives `paid == ["in_mar"]`.
   - `TestInvoiceServicePeriod_IgnoresInvoiceLevelPeriod`: invoice `period_start/end` = Jan-Feb, line = Feb-Mar: returns Feb-Mar; an invoice with no subscription-item line returns `false`.
   - `TestSettlementDue`: canceled → true; past_due + `cancel_at_period_end` → true; past_due alone → false; active + `cancel_at_period_end` → false; unpaid + `cancel_at` → true.
 - [ ] **Step 2: Run them to see them fail.** `go test -race ./internal/billing/ -run 'TestDecideSettlement|TestVoidWorkFor|TestInvoiceServicePeriod|TestSettlementDue' -v`. Expected: FAIL (undefined).
@@ -129,7 +129,7 @@
 
 **Interfaces:**
 - Consumes: `settlementDue` (Task 3); the fake helpers (Task 2); the table (Task 1).
-- Produces: `const enqueueSettlementSQL` (spec §5.1, the insert with `ON CONFLICT (stripe_subscription_id) DO NOTHING`); `func enqueueSettlement(ctx context.Context, tx *sql.Tx, subID, cusID string) error` tagged with a new stage `stageEnqueueSettlement = "enqueue_settlement"`.
+- Produces: `const enqueueSettlementSQL` (spec §5.1, the insert with `ON CONFLICT (stripe_subscription_id) DO UPDATE SET enqueues = enqueues + 1 WHERE decision IS NULL`); `func enqueueSettlement(ctx context.Context, tx *sql.Tx, subID, cusID string) error` tagged with a new stage `stageEnqueueSettlement = "enqueue_settlement"`.
 
 - [ ] **Step 1: Write the failing integration tests** (real Postgres, `fakeStripe`, webhook through the Gin handler as `webhook_integration_test.go` does):
   - `TestWebhook_SubscriptionDeletedPaymentFailed_EnqueuesOneRow`: one `customer.subscription.deleted` for a sub the fake shows canceled with `payment_failed`: one row, `origin = 'event'`, `decision IS NULL`, `stripe_customer_id` set.
@@ -156,7 +156,7 @@
   - `func (s *Service) settleSubscriptionNow(ctx context.Context, subID, cusID string) graceOutcome` (inserts if missing, claims by subscription id, 10 s detached budget, `pending` on any failure or when not claimable)
   - `func (s *Service) listSubscriptionInvoices(ctx context.Context, subID string) ([]*stripe.Invoice, error)` (all statuses, all pages)
   - Stored classes: `classPostGracePaid = "post_grace_paid"`, `classVoidBlocked = "void_blocked"`, `classSubscriptionMissing = "subscription_missing"`
-  - SQL consts: `claimGraceSQL`, `claimGraceBySubSQL`, `recordDecisionSQL` (spec §5.3), `completeGraceSQL`, `failGraceSQL`, `deferGraceSQL` (draft: `next_attempt_at = NOW() + 1 hour`, attempts unchanged), `deleteUndecidedGraceSQL` (`WHERE id = $1 AND decision IS NULL`), `deleteCustomerGraceSQL`.
+  - SQL consts: `claimGraceSQL`, `claimGraceBySubSQL`, `recordDecisionSQL` (spec §5.3), `completeGraceSQL`, `failGraceSQL`, `deleteUndecidedGraceSQL` (`WHERE id = $1 AND decision IS NULL AND enqueues = $2`); completion, failure and release updates all require `completed_at IS NULL`, `deleteCustomerGraceSQL`.
   - Outcome mapping for callers: recorded `exit` → `waived`; `undecided` with an anchor still `open`/`uncollectible` → `owed` (anchor set); `undecided` without one → `none`; anything not finished → `pending`.
 
 - [ ] **Step 1: Write the failing integration tests:**
@@ -165,7 +165,7 @@
   - `TestGraceOutbox_CrashAfterExitCancelFollowsRecordedDecision`: row pre-recorded `exit` (evidence timestamps), fake sub already canceled with `canceled_at = failAt + 20d`: the pass voids Feb and makes no `DELETE /v1/subscriptions`. (Review Focus 3)
   - `TestGraceOutbox_ExitCancelsThenVoids`: past_due, `requestCancelAt(failAt + 3d)`: one `DELETE /v1/subscriptions/{id}` with key `grace-exit-cancel:<id>`, then a void of Feb; row `exit`.
   - `TestGraceOutbox_PaidTargetCompletesWithOperatorClass` and `TestGraceOutbox_PartialPaymentVoidBlocked`: row completed, `last_error_class` `post_grace_paid` / `void_blocked`, ERROR line logged (use the existing log-line helpers in `loglines_helpers_test.go`).
-  - `TestGraceOutbox_DraftTargetDefers`: March `draft`: row not completed, `attempts` unchanged, `next_attempt_at` about one hour out.
+  - `TestGraceOutbox_DraftTargetFinalizedAndVoided`: March `draft`: finalized with `auto_advance=false`, then voided; the row completes.
   - `TestGraceOutbox_UnmappedCustomerCompletesNone` and `TestGraceOutbox_SubscriptionMissing`.
   - `TestGraceOutbox_UndecidedNonTerminalDeletesRow`: past_due with a request after day 7: the row is gone and nothing was written to Stripe.
   - `TestSettleNow_ConcurrentWithWorkerOneClaims`: lease the row as the worker would (claim SQL in the test), then `settleSubscriptionNow` returns `pending` and the fake records no write. (Review Focus 4)

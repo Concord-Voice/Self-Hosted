@@ -15261,8 +15261,9 @@ paths:
         failed payment, so every open invoice is voided and access ends now.
         `owed`: the first unpaid invoice stays owed and later ones are voided;
         `invoice_url` (only when https on invoice.stripe.com), `amount_remaining` and
-        `currency` describe it. `pending`: Stripe could not be reached; a worker
-        finishes the settlement. `grace` is absent for an active subscription.
+        `currency` describe it. `pending`: the settlement is not finished yet (a
+        Stripe error, or another run holds it); a worker finishes it. `grace` is
+        absent for an active subscription and when nothing is owed.
       operationId: cancelBookedSubscription
       security:
       - BearerAuth: []

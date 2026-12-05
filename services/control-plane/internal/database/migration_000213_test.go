@@ -165,6 +165,25 @@ func TestMigration000213_DecidedAndCompletedChecks(t *testing.T) {
 	migrationRequirePQError(t, err, "23514", "billing_grace_settlements_decision_check")
 }
 
+func TestMigration000213_ColumnChecks(t *testing.T) {
+	db, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+
+	const head = `INSERT INTO billing_grace_settlements (stripe_subscription_id, stripe_customer_id, `
+	for _, tc := range []struct{ name, query, good, bad, constraint string }{
+		{"enqueues", head + `enqueues) VALUES ($1, 'cus_test', $2)`, "1", "0", "billing_grace_settlements_enqueues_check"},
+		{"attempts", head + `attempts) VALUES ($1, 'cus_test', $2)`, "0", "-1", "billing_grace_settlements_attempts_check"},
+		{"origin", head + `origin) VALUES ($1, 'cus_test', $2)`, "backfill", "x", "billing_grace_settlements_origin_check"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.Exec(tc.query, "sub_test_"+uuid.NewString(), tc.good)
+			require.NoError(t, err, "control")
+			_, err = db.Exec(tc.query, "sub_test_"+uuid.NewString(), tc.bad)
+			migrationRequirePQError(t, err, "23514", tc.constraint)
+		})
+	}
+}
+
 func TestMigration000213_DownRefusesDecidedRows(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
@@ -178,6 +197,7 @@ func TestMigration000213_DownRefusesDecidedRows(t *testing.T) {
 		{"void_post_grace", "void_post_grace", true, true},
 		{"prorate_annual", "prorate_annual", true, true},
 		{"decided but uncompleted none", "none", false, true},
+		{"exit", "exit", true, true},
 		{"completed none", "none", true, false},
 		{"undecided", "", false, false},
 	} {
@@ -185,7 +205,14 @@ func TestMigration000213_DownRefusesDecidedRows(t *testing.T) {
 			tx, err := db.Begin()
 			require.NoError(t, err)
 			defer migrationRollback(t, tx)
-			require.NoError(t, migration000213Insert(tx, "event", tc.decision, tc.completed))
+			if tc.decision == "exit" {
+				require.NoError(t, migration000213InsertExit(tx, "event", "1 hour"))
+				// Completed, so only the exit arm of the guard can refuse it.
+				_, err = tx.Exec(`UPDATE billing_grace_settlements SET completed_at = NOW() WHERE decision = 'exit'`)
+				require.NoError(t, err)
+			} else {
+				require.NoError(t, migration000213Insert(tx, "event", tc.decision, tc.completed))
+			}
 
 			_, err = tx.Exec(down)
 			if tc.refuse {

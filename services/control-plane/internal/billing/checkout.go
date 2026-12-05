@@ -30,7 +30,7 @@ const (
 	checkoutErrPurchase = "purchase_unavailable"
 	checkoutErrManage   = "manage_existing"
 	// checkoutErrInvoiceDue: an ended subscription left an invoice open; it
-	// is paid before a new subscription starts (spec §6.2).
+	// is paid before a new subscription starts (spec §7).
 	checkoutErrInvoiceDue = "invoice_due"
 
 	pendingGraceByCustomerSQL = `SELECT stripe_subscription_id FROM billing_grace_settlements
@@ -347,7 +347,7 @@ func (s *Service) logCheckoutFailure(err error, cus string) {
 }
 
 // invoiceSettled runs any pending grace settlement inline, then refuses while
-// an invoice is open (spec §6.2). A settlement still pending answers 503: its
+// an invoice is open (spec §7). A settlement still pending answers 503: its
 // void would change which invoice is owed, so no pay link is given yet.
 func (s *Service) invoiceSettled(c *gin.Context, cus string) bool {
 	ctx := c.Request.Context()

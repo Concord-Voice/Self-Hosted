@@ -43,14 +43,16 @@ const (
 
 	readDecisionSQL = `SELECT decision, grace_invoice_id FROM billing_grace_settlements WHERE id = $1`
 
+	// completeGraceSQL, failGraceSQL and releaseGraceSQL skip a completed row:
+	// a run whose lease ran out must not overwrite another run's outcome.
 	completeGraceSQL = `UPDATE billing_grace_settlements
-		SET completed_at = NOW(), last_error_class = $2 WHERE id = $1`
+		SET completed_at = NOW(), last_error_class = $2 WHERE id = $1 AND completed_at IS NULL`
 
 	failGraceSQL = `UPDATE billing_grace_settlements
 		SET attempts = attempts + 1,
 			next_attempt_at = NOW() + make_interval(secs => $2),
 			last_error_class = $3
-		WHERE id = $1`
+		WHERE id = $1 AND completed_at IS NULL`
 
 	// deleteUndecidedGraceSQL deletes only when no reconcile queued the row
 	// again after it was claimed ($2 is the claimed enqueues).
@@ -58,7 +60,8 @@ const (
 		WHERE id = $1 AND decision IS NULL AND enqueues = $2`
 
 	// releaseGraceSQL makes a re-queued row due again at once; not a failure.
-	releaseGraceSQL = `UPDATE billing_grace_settlements SET next_attempt_at = NOW() WHERE id = $1`
+	releaseGraceSQL = `UPDATE billing_grace_settlements SET next_attempt_at = NOW()
+		WHERE id = $1 AND completed_at IS NULL`
 
 	// settledGraceSQL reads a row an inline run could not claim.
 	settledGraceSQL = `SELECT decision, completed_at IS NOT NULL, last_error_class
@@ -71,6 +74,17 @@ const (
 	classVoidBlocked         = "void_blocked"
 	classSubscriptionMissing = "subscription_missing"
 	classProrateOverpaid     = "prorate_overpaid"
+	// classExitStale: the customer paid the grace invoice or reversed the
+	// cancel before the exit ran, so nothing is cancelled or waived.
+	classExitStale = "exit_stale"
+
+	// graceAlertAttempts is the failure count at which a row that keeps
+	// failing is logged as an error: it blocks the customer's checkout.
+	graceAlertAttempts = 6
+
+	// graceBookkeepingBudget bounds the row writes that must land even when
+	// the run's own context has ended.
+	graceBookkeepingBudget = 5 * time.Second
 
 	graceVoidKeyPrefix    = "grace-void:"
 	graceCancelKeyPrefix  = "grace-exit-cancel:"
@@ -161,6 +175,8 @@ func (s *Service) settleSubscriptionNow(ctx context.Context, subID, cusID string
 	}
 	rows, err := s.claimGrace(ctx, claimGraceBySubSQL, outboxLease.Seconds(), subID)
 	if err != nil {
+		s.Log.Warn("billing: claiming a grace settlement failed",
+			logKeySubID, subID, logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
 		return graceOutcome{state: gracePending}
 	}
 	if len(rows) == 0 {
@@ -186,9 +202,14 @@ func (s *Service) settledOutcome(ctx context.Context, subID string) graceOutcome
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		// The worker found nothing to decide and deleted the row.
-	case err != nil || !completed:
+	case err != nil:
+		s.Log.Warn("billing: reading a grace settlement failed",
+			logKeySubID, subID, logKeyErrorClass, errorClass(err), logKeyStage, stageGraceDB)
 		return graceOutcome{state: gracePending}
-	case decision.String == string(decisionExit) && class.String != classVoidBlocked:
+	case !completed:
+		return graceOutcome{state: gracePending}
+	case decision.String == string(decisionExit) && !class.Valid:
+		// Any class on an exit means something stayed owed or was paid.
 		return graceOutcome{state: graceWaived}
 	}
 	return s.owedNow(ctx, subID)
@@ -198,10 +219,31 @@ func (s *Service) settledOutcome(ctx context.Context, subID string) graceOutcome
 func (s *Service) owedNow(ctx context.Context, subID string) graceOutcome {
 	invoices, err := s.listSubscriptionInvoices(ctx, subID)
 	if err != nil {
+		s.Log.Warn("billing: listing invoices for a grace answer failed",
+			logKeySubID, subID, logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
 		return graceOutcome{state: gracePending}
 	}
+	return owedFrom(invoices)
+}
+
+// owedFrom reports the grace anchor still owed, else the oldest open invoice:
+// checkout refuses on any open invoice, so the cancel answer names it too.
+func owedFrom(invoices []*stripe.Invoice) graceOutcome {
 	if a := anchorAt(invoices, math.MaxInt64); a != nil {
 		return graceOutcome{state: graceOwed, anchor: a}
+	}
+	var oldest *stripe.Invoice
+	for _, inv := range invoices {
+		if inv == nil || inv.Status != stripe.InvoiceStatusOpen {
+			continue
+		}
+		if oldest == nil || invoiceFinalizedAt(inv) < invoiceFinalizedAt(oldest) ||
+			(invoiceFinalizedAt(inv) == invoiceFinalizedAt(oldest) && inv.ID < oldest.ID) {
+			oldest = inv
+		}
+	}
+	if oldest != nil {
+		return graceOutcome{state: graceOwed, anchor: oldest}
 	}
 	return graceOutcome{state: graceNone}
 }
@@ -235,6 +277,8 @@ func (s *Service) settleRow(ctx context.Context, row graceSettlementRow) (graceS
 	}
 	if !mapped {
 		// Account erased or Customer deleted: nothing is collectable through Concord.
+		s.Log.Warn("billing: grace settlement Customer has no account; row completed with nothing to settle",
+			logKeySubID, row.subID, logKeyCustomerID, row.cusID)
 		return s.completeAs(ctx, row, decisionNone, "")
 	}
 	sub, err := s.Stripe.V1Subscriptions.Retrieve(ctx, row.subID, nil)
@@ -277,11 +321,7 @@ func (s *Service) dropUndecided(ctx context.Context, row graceSettlementRow, inv
 		}
 		return graceStepDeferred, graceOutcome{state: gracePending}, nil
 	}
-	out := graceOutcome{state: graceNone}
-	if a := anchorAt(invoices, math.MaxInt64); a != nil {
-		out = graceOutcome{state: graceOwed, anchor: a}
-	}
-	return graceStepDeleted, out, nil
+	return graceStepDeleted, owedFrom(invoices), nil
 }
 
 // recordDecision writes plan unless another run decided first, then loads
@@ -300,9 +340,12 @@ func (s *Service) recordDecision(ctx context.Context, row *graceSettlementRow, p
 // execute carries out the recorded decision (spec §5.4). It never re-derives.
 func (s *Service) execute(ctx context.Context, row graceSettlementRow, sub *stripe.Subscription, invoices []*stripe.Invoice) (graceStep, graceOutcome, error) {
 	decision := settlementDecision(row.decision.String)
-	out := graceOutcome{state: graceNone}
+	if decision == decisionExit && exitStale(row, sub, invoices) {
+		s.Log.Info("billing: grace exit skipped: the invoice was paid or the cancel reversed",
+			logKeySubID, row.subID, logKeyErrorClass, classExitStale)
+		return s.completeAnswer(ctx, row, classExitStale)
+	}
 	if decision == decisionExit {
-		out.state = graceWaived
 		if err := s.cancelForExit(ctx, row.subID, sub); err != nil {
 			return 0, graceOutcome{}, err
 		}
@@ -317,12 +360,38 @@ func (s *Service) execute(ctx context.Context, row graceSettlementRow, sub *stri
 		s.Log.Error("billing: a grace settlement needs an operator; row completed",
 			logKeySubID, row.subID, logKeyDecision, string(decision), logKeyErrorClass, class)
 	}
-	step, _, err := s.complete(ctx, row, class)
-	if err == nil && decision == decisionExit && class == classVoidBlocked {
-		// A partly paid invoice stays collectible: the exit waived the rest only.
-		out = s.owedNow(ctx, row.subID)
+	return s.completeAnswer(ctx, row, class)
+}
+
+// completeAnswer completes the row and answers the caller: an exit that
+// waived everything is waived; anything else reports what is still owed.
+func (s *Service) completeAnswer(ctx context.Context, row graceSettlementRow, class string) (graceStep, graceOutcome, error) {
+	step, err := s.complete(ctx, row, class)
+	if err != nil {
+		return 0, graceOutcome{}, err
 	}
-	return step, out, err
+	if row.decision.String == string(decisionExit) && class == "" {
+		return step, graceOutcome{state: graceWaived}, nil
+	}
+	return step, s.owedNow(ctx, row.subID), nil
+}
+
+// exitStale: before an exit cancels a live subscription, the grace invoice
+// must still be unpaid and the cancel still requested. The decision was
+// recorded earlier; a retry can run after either changed.
+func exitStale(row graceSettlementRow, sub *stripe.Subscription, invoices []*stripe.Invoice) bool {
+	if sub.Status == stripe.SubscriptionStatusCanceled {
+		return false
+	}
+	if !cancelStillRequested(sub) {
+		return true
+	}
+	for _, inv := range invoices {
+		if inv != nil && inv.ID == row.graceInvoiceID.String {
+			return !invoiceUnpaid(inv)
+		}
+	}
+	return true
 }
 
 // cancelForExit ends the subscription now; an already canceled one is left.
@@ -521,31 +590,58 @@ func (s *Service) completeAs(ctx context.Context, row graceSettlementRow, decisi
 			return 0, graceOutcome{}, err
 		}
 	}
-	return s.complete(ctx, row, class)
+	step, err := s.complete(ctx, row, class)
+	return step, graceOutcome{state: graceNone}, err
 }
 
-func (s *Service) complete(ctx context.Context, row graceSettlementRow, class string) (graceStep, graceOutcome, error) {
-	if _, err := s.DB.ExecContext(ctx, completeGraceSQL, row.id, nullString(class)); err != nil {
-		return 0, graceOutcome{}, withStage(stageGraceDB, fmt.Errorf("billing: grace outbox: complete: %w", err))
+// complete marks the row done. It writes on its own short context, so a run
+// whose budget ran out after the Stripe work still records it.
+func (s *Service) complete(ctx context.Context, row graceSettlementRow, class string) (graceStep, error) {
+	ctx, cancel := bookkeepingContext(ctx)
+	defer cancel()
+	res, err := s.DB.ExecContext(ctx, completeGraceSQL, row.id, nullString(class))
+	if err != nil {
+		return 0, withStage(stageGraceDB, fmt.Errorf("billing: grace outbox: complete: %w", err))
 	}
-	out := graceOutcome{state: graceNone}
-	if row.decision.String == string(decisionExit) {
-		out.state = graceWaived
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		s.Log.Warn("billing: a grace settlement was already completed or removed",
+			logKeySubID, row.subID, logKeyStage, stageGraceDB)
 	}
-	return graceStepDone, out, nil
+	return graceStepDone, nil
+}
+
+func bookkeepingContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), graceBookkeepingBudget)
 }
 
 // recordGraceFailure keeps the row with a backoff. The class, never the
 // message, is stored and logged.
 func (s *Service) recordGraceFailure(ctx context.Context, row graceSettlementRow, cause error) {
+	ctx, cancel := bookkeepingContext(ctx)
+	defer cancel()
 	class := errorClass(cause)
 	next := outboxBackoff(row.attempts + 1)
-	if _, err := s.DB.ExecContext(ctx, failGraceSQL, row.id, next.Seconds(), class); err != nil {
+	res, err := s.DB.ExecContext(ctx, failGraceSQL, row.id, next.Seconds(), class)
+	switch {
+	case err != nil:
 		s.Log.Error("billing: recording a grace settlement failure failed",
 			logKeySubID, row.subID, logKeyErrorClass, errorClass(err), logKeyStage, stageGraceDB)
+	default:
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			// Another run completed the row; its outcome stands.
+			s.Log.Warn("billing: a grace settlement failure was not recorded: the row is completed or removed",
+				logKeySubID, row.subID, logKeyErrorClass, class, logKeyStage, errorStage(cause))
+			return
+		}
+	}
+	attempts := row.attempts + 1
+	if attempts >= graceAlertAttempts {
+		s.Log.Error("billing: a grace settlement keeps failing; the customer cannot check out until it settles",
+			logKeySubID, row.subID, logKeyAttempts, attempts, logKeyErrorClass, class, logKeyStage, errorStage(cause))
+		return
 	}
 	s.Log.Warn("billing: settling a grace invoice failed; will retry",
-		logKeySubID, row.subID, logKeyAttempts, row.attempts+1, logKeyErrorClass, class, logKeyStage, errorStage(cause))
+		logKeySubID, row.subID, logKeyAttempts, attempts, logKeyErrorClass, class, logKeyStage, errorStage(cause))
 }
 
 func nullString(v string) sql.NullString { return sql.NullString{String: v, Valid: v != ""} }

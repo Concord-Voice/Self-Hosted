@@ -153,12 +153,16 @@ OR (status in {past_due, unpaid} AND (cancel_at_period_end OR cancel_at != 0))
 
 ```sql
 INSERT INTO billing_grace_settlements (stripe_subscription_id, stripe_customer_id)
-VALUES ($1, $2) ON CONFLICT (stripe_subscription_id) DO NOTHING
+VALUES ($1, $2) ON CONFLICT (stripe_subscription_id) DO UPDATE
+SET enqueues = billing_grace_settlements.enqueues + 1
+WHERE billing_grace_settlements.decision IS NULL
 ```
 
 This is a DB-only write in a transaction that already makes no Stripe call, placed after
-the upsert and so after every lock the reconcile takes. Duplicate or replayed events hit
-`ON CONFLICT DO NOTHING`. A completed row is never reopened: one settlement per
+the upsert and so after every lock the reconcile takes. Duplicate or replayed events only
+raise `enqueues` on an undecided row, so a worker that read the row before the event
+cannot drop it as undecided (it deletes only while `enqueues` is unchanged); a decided
+row is left as it is. A completed row is never reopened: one settlement per
 subscription, and a cancelled subscription cannot be revived. A late event reads current
 Stripe state, so it cannot enqueue anything the current state does not justify.
 
@@ -243,6 +247,19 @@ could turn a granted exit into a refusal.
 - An exit reconciles right after its cancel, before any void, so a failed void never
   delays the end of access. When Stripe refuses an exit's void (`void_blocked`), the
   cancel answer reports `owed` with that invoice, not `waived`.
+- An exit is carried out only while it still holds. Before its cancel, the worker
+  re-reads the subscription: if it is not canceled and either no cancel is still
+  requested (`cancel_at_period_end` false and no `cancel_at`) or the grace invoice is
+  paid, the row completes with the class `exit_stale`, with no cancel and no voids. The
+  answer is then what is owed now (`owed` with the oldest open invoice, else no `grace`),
+  never `waived`.
+- The answer after any completed settlement reads Stripe again: `waived` only for an
+  exit that completed with no class, otherwise `owed` while an open invoice remains.
+- A completed row is never written again: completion, failure and lease-release updates
+  all require `completed_at IS NULL`, so a run whose lease expired cannot overwrite the
+  outcome of the run that finished. Failure and completion bookkeeping write on a context
+  detached from the request (5 s budget), so a client that disconnects cannot leave a
+  finished settlement unrecorded. A row failing for the 6th time logs an ERROR.
 - Invoice lines are read in full: when a listed invoice's `lines.has_more` is set, the
   worker pages `V1Invoices.ListLines` before deriving the service period.
 - **Not retried; operator alert** (ERROR log, row completed with the class):
@@ -290,7 +307,7 @@ CREATE TABLE billing_grace_settlements (
   origin                 VARCHAR(16) NOT NULL DEFAULT 'event'
                            CHECK (origin IN ('event', 'backfill')),
   decision               VARCHAR(16) NULL
-                           CHECK (decision IN ('exit', 'void_post_grace', 'none')),
+                           CHECK (decision IN ('exit', 'void_post_grace', 'prorate_annual', 'none')),
   grace_invoice_id       TEXT NULL,
   first_failed_at        TIMESTAMPTZ NULL,
   cancel_requested_at    TIMESTAMPTZ NULL,
@@ -331,7 +348,8 @@ ON CONFLICT (stripe_subscription_id) DO NOTHING;
   backfill row.
 - Plain `CREATE INDEX` on a table created in the same file (migrations rules, 000181).
 - **Down:** the 000182 shape, schema-aware. Lock the table `ACCESS EXCLUSIVE`, then refuse
-  (`restrict_violation`) while any row has `decision IN ('exit', 'void_post_grace')`, or
+  (`restrict_violation`) while any row has `decision IN ('exit', 'void_post_grace',
+  'prorate_annual')`, or
   `decision IS NOT NULL AND completed_at IS NULL`; then drop. Undecided rows are dropped: a
   re-up re-runs the backfill and new events re-enqueue. After a refused down, confirm the
   table exists, then `force 213`, never the previous version.
@@ -385,7 +403,7 @@ Under the per-Customer Checkout lock, after `customerHasLiveSubscription` (so
 
 1. If the Customer has a settlement row with `completed_at IS NULL`, run
    `settleSubscriptionNow` for it (bounded). If it is still unfinished, answer
-   `503 portal_unavailable` (retryable, existing code). Otherwise a customer could be sent
+   `503 billing_unavailable` (retryable, existing code). Otherwise a customer could be sent
    to pay a post-grace invoice that is about to be voided.
 2. List the Customer's invoices with `status = open` (every page). If any exist, refuse
    with the **oldest** (earliest `status_transitions.finalized_at`):

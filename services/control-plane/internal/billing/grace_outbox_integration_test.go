@@ -289,7 +289,9 @@ func TestSettleNow_ConcurrentWithWorkerOneClaims(t *testing.T) {
 	_, err = env.DB.Exec(`UPDATE billing_grace_settlements SET next_attempt_at = NOW() WHERE stripe_subscription_id = 'sub_cc'`)
 	require.NoError(t, err)
 	out = env.Svc.settleSubscriptionNow(graceCtx(t), "sub_cc", "cus_cc")
-	assert.Equal(t, graceNone, out.state)
+	assert.Equal(t, graceOwed, out.state, "the grace invoice stays owed after the later ones are voided")
+	require.NotNil(t, out.anchor)
+	assert.Equal(t, "in_feb_sub_cc", out.anchor.ID)
 	assert.Equal(t, "void", fake.invoiceStatus("in_mar_sub_cc"))
 }
 

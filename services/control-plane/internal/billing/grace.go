@@ -126,6 +126,12 @@ type settlementPlan struct {
 	cancelRequestedAt time.Time
 }
 
+// cancelStillRequested: the subscription ended, or is set to end. A customer
+// who reversed the cancel in the Portal keeps it.
+func cancelStillRequested(sub *stripe.Subscription) bool {
+	return sub.Status == stripe.SubscriptionStatusCanceled || sub.CancelAtPeriodEnd || sub.CancelAt != 0
+}
+
 func cancellationReason(sub *stripe.Subscription) stripe.SubscriptionCancellationDetailsReason {
 	if sub.CancellationDetails == nil {
 		return ""
@@ -136,7 +142,8 @@ func cancellationReason(sub *stripe.Subscription) stripe.SubscriptionCancellatio
 // decideSettlement applies spec §5.3, in order.
 func decideSettlement(sub *stripe.Subscription, invoices []*stripe.Invoice, origin string) settlementPlan {
 	reason := cancellationReason(sub)
-	if origin == graceOriginEvent && reason == stripe.SubscriptionCancellationDetailsReasonCancellationRequested && sub.CanceledAt != 0 {
+	if origin == graceOriginEvent && reason == stripe.SubscriptionCancellationDetailsReasonCancellationRequested &&
+		sub.CanceledAt != 0 && cancelStillRequested(sub) {
 		tr := sub.CanceledAt
 		if a := anchorAt(invoices, tr); a != nil && invoiceUnpaid(a) {
 			f := invoiceFinalizedAt(a)
