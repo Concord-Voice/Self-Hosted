@@ -32,6 +32,26 @@ type fakeInvoice struct {
 	Total            int64 // defaults to AmountDue; a credit note lowers AmountDue only
 	PrePaymentCredit int64 // sum of pre-payment credit notes
 	Currency         string
+	LinesPaged       bool // the list embeds only a one-off item; the subscription line is on the lines endpoint
+}
+
+// lines is every line of inv: the subscription line, after a one-off item
+// when LinesPaged.
+func (inv *fakeInvoice) lines() []any {
+	sub := map[string]any{
+		"id": "il_" + inv.ID, "object": "line_item",
+		"period": map[string]any{"start": inv.LineStart, "end": inv.LineEnd},
+		"parent": map[string]any{"type": "subscription_item_details"},
+	}
+	if !inv.LinesPaged {
+		return []any{sub}
+	}
+	item := map[string]any{
+		"id": "il_item_" + inv.ID, "object": "line_item",
+		"period": map[string]any{"start": inv.LineStart, "end": inv.LineStart},
+		"parent": map[string]any{"type": "invoice_item_details"},
+	}
+	return []any{item, sub}
 }
 
 func (inv *fakeInvoice) render() map[string]any {
@@ -43,20 +63,18 @@ func (inv *fakeInvoice) render() map[string]any {
 		},
 		"attempt_count":      inv.AttemptCount,
 		"status_transitions": map[string]any{"finalized_at": inv.FinalizedAt, "paid_at": inv.PaidAt},
-		"lines": map[string]any{
-			"object": "list", "has_more": false,
-			"data": []any{map[string]any{
-				"id": "il_" + inv.ID, "object": "line_item",
-				"period": map[string]any{"start": inv.LineStart, "end": inv.LineEnd},
-				"parent": map[string]any{"type": "subscription_item_details"},
-			}},
-		},
+		"lines": inv.embeddedLines(),
 		"period_start": inv.PeriodStart, "period_end": inv.PeriodEnd,
 		"hosted_invoice_url": inv.HostedInvoiceURL,
 		"amount_due":         inv.AmountDue, "amount_paid": inv.AmountPaid, "currency": inv.Currency,
 		"total": inv.Total, "pre_payment_credit_notes_amount": inv.PrePaymentCredit,
 		"amount_remaining": inv.AmountDue - inv.AmountPaid,
 	}
+}
+
+func (inv *fakeInvoice) embeddedLines() map[string]any {
+	all := inv.lines()
+	return map[string]any{"object": "list", "has_more": len(all) > 1, "data": all[:1]}
 }
 
 // seedInvoice stores inv; zero fields get Stripe-like defaults.
@@ -157,6 +175,35 @@ func (f *fakeStripe) voidInvoice(w http.ResponseWriter, r *http.Request) {
 		}
 		inv.Status = "void"
 		f.writeJSON(w, inv.render())
+		return
+	}
+	f.writeRaw(w, http.StatusNotFound, resourceMissingBody)
+}
+
+// listInvoiceLines answers every line of one invoice on a single page.
+func (f *fakeStripe) listInvoiceLines(w http.ResponseWriter, r *http.Request) {
+	for _, inv := range f.invoices {
+		if inv.ID == r.PathValue("id") {
+			f.writeJSON(w, fakeList{Object: "list", URL: "/v1/invoices/" + inv.ID + "/lines", Data: inv.lines()})
+			return
+		}
+	}
+	f.writeRaw(w, http.StatusNotFound, resourceMissingBody)
+}
+
+// deleteInvoice follows Stripe: only a draft can be deleted.
+func (f *fakeStripe) deleteInvoice(w http.ResponseWriter, r *http.Request) {
+	for i, inv := range f.invoices {
+		if inv.ID != r.PathValue("id") {
+			continue
+		}
+		if inv.Status != "draft" {
+			f.writeRaw(w, http.StatusBadRequest,
+				fmt.Sprintf(`{"error":{"type":"invalid_request_error","message":"You can only delete draft invoices (%s)."}}`, inv.Status))
+			return
+		}
+		f.invoices = append(f.invoices[:i], f.invoices[i+1:]...)
+		f.writeJSON(w, map[string]any{"id": inv.ID, "object": "invoice", "deleted": true})
 		return
 	}
 	f.writeRaw(w, http.StatusNotFound, resourceMissingBody)

@@ -2,8 +2,10 @@
 -- One settlement per Stripe subscription that ended while an invoice was
 -- unpaid (spec docs/superpowers/specs/2026-12-04-grace-invoices-design.md §5.6).
 --
--- Reconcile inserts a row (ON CONFLICT DO NOTHING) when a subscription is
--- canceled, or past_due/unpaid with a cancel requested. The settlement worker
+-- Reconcile inserts a row when a subscription is canceled, or past_due/unpaid
+-- with a cancel requested. A repeat insert on an undecided row adds one to
+-- enqueues, so the worker deletes an undecided row only when no reconcile
+-- queued it again while the worker read Stripe. The settlement worker
 -- records its decision before any Stripe write, then voids, cancels or
 -- prorates with idempotency keys and stamps completed_at.
 --
@@ -33,6 +35,8 @@ CREATE TABLE billing_grace_settlements (
                                CONSTRAINT billing_grace_settlements_attempts_check CHECK (attempts >= 0),
     next_attempt_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_error_class       VARCHAR(32) NULL,
+    enqueues               INTEGER NOT NULL DEFAULT 1
+                               CONSTRAINT billing_grace_settlements_enqueues_check CHECK (enqueues >= 1),
     CONSTRAINT billing_grace_settlements_decided_check
         CHECK ((decision IS NULL) = (decided_at IS NULL)),
     CONSTRAINT billing_grace_settlements_completed_check

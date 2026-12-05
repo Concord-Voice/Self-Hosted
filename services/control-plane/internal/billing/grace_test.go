@@ -127,7 +127,7 @@ func TestVoidWorkFor_DraftAndPaidTargets(t *testing.T) {
 	invs[0].Status = stripe.InvoiceStatusDraft
 	w := voidWorkFor(decisionVoidPostGrace, invs, "in_feb")
 	assert.Empty(t, w.targets)
-	assert.Equal(t, 1, w.drafts)
+	assert.Equal(t, []string{"in_mar"}, w.drafts)
 
 	invs[0].Status = stripe.InvoiceStatusPaid
 	w = voidWorkFor(decisionVoidPostGrace, invs, "in_feb")

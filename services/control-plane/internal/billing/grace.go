@@ -190,7 +190,7 @@ func proratedOwed(inv *stripe.Invoice, endedAt int64) int64 {
 
 type voidWork struct {
 	targets []string // invoices to void
-	drafts  int      // drafts that would be targets once finalized
+	drafts  []string // draft targets to delete: Stripe never finalizes them after a cancel
 	paid    []string // post-grace invoices already paid: operator class
 }
 
@@ -235,23 +235,27 @@ func graceInvoiceEnd(invoices []*stripe.Invoice, graceInvoiceID string) (int64, 
 	return 0, false
 }
 
-// add files inv as a void target, a draft to wait for, or (when paidCounts)
+// add files inv as a void target, a draft to delete, or (when paidCounts)
 // a paid post-grace invoice for an operator.
 func (w *voidWork) add(inv *stripe.Invoice, paidCounts bool) {
 	switch {
 	case invoiceUnpaid(inv):
 		w.targets = append(w.targets, inv.ID)
 	case inv.Status == stripe.InvoiceStatusDraft:
-		w.drafts++
+		w.drafts = append(w.drafts, inv.ID)
 	case paidCounts && inv.Status == stripe.InvoiceStatusPaid:
 		w.paid = append(w.paid, inv.ID)
 	}
 }
 
 // enqueueSettlementSQL queues one settlement per subscription (spec §5.1). A
-// replayed or late event hits the conflict; a completed row is never reopened.
+// repeat on an undecided row counts one more enqueue, so a worker that read
+// the subscription before this reconcile keeps the row (deleteUndecidedGraceSQL).
+// A decided or completed row is never changed or reopened.
 const enqueueSettlementSQL = `INSERT INTO billing_grace_settlements (stripe_subscription_id, stripe_customer_id)
-VALUES ($1, $2) ON CONFLICT (stripe_subscription_id) DO NOTHING`
+VALUES ($1, $2) ON CONFLICT (stripe_subscription_id) DO UPDATE
+SET enqueues = billing_grace_settlements.enqueues + 1
+WHERE billing_grace_settlements.decision IS NULL`
 
 // enqueueSettlement runs inside Reconcile's transaction, after the upsert, so
 // a failure rolls the whole reconcile back and Stripe redelivers.

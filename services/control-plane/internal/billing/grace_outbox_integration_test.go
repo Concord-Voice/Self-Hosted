@@ -226,27 +226,6 @@ func TestGraceOutbox_PartialPaymentVoidBlocked(t *testing.T) {
 		"invoice_id=in_mar_sub_pp")
 }
 
-func TestGraceOutbox_DraftTargetDefers(t *testing.T) {
-	fake := newFakeStripe(t)
-	env := newTestService(t, fake)
-	newPayer(t, env, "cus_dr")
-	seedCanceledFakeSub(t, fake, "sub_dr", "cus_dr", "payment_failed")
-	fake.seedInvoice(fakeInvoice{ID: "in_feb_dr", Status: "open", Customer: "cus_dr", Subscription: "sub_dr",
-		AttemptCount: 5, FinalizedAt: graceFailAt, LineStart: graceFeb, LineEnd: graceMar})
-	fake.seedInvoice(fakeInvoice{ID: "in_mar_dr", Status: "draft", Customer: "cus_dr", Subscription: "sub_dr",
-		LineStart: graceMar, LineEnd: graceApr})
-	enqueueGrace(t, env.DB, "sub_dr", "cus_dr")
-
-	n, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
-	require.NoError(t, err)
-	assert.Zero(t, n)
-
-	st := mustGraceState(t, env.DB, "sub_dr")
-	assert.False(t, st.Completed)
-	assert.Zero(t, st.Attempts, "waiting for a draft is not a failure")
-	assert.InDelta(t, time.Hour.Seconds(), st.NextIn.Seconds(), 60)
-}
-
 func TestGraceOutbox_UnmappedCustomerCompletesNone(t *testing.T) {
 	fake := newFakeStripe(t)
 	env := newTestService(t, fake)

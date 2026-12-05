@@ -1,0 +1,141 @@
+package billing
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// Review fixes on the grace settlement worker: drafts, the undecided-row
+// race, the exit's reconcile order and outcome, settled rows an inline run
+// cannot claim, and invoice lines past the embedded page.
+
+func TestGraceOutbox_DraftTargetDeleted(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	newPayer(t, env, "cus_dr")
+	seedCanceledFakeSub(t, fake, "sub_dr", "cus_dr", "payment_failed")
+	fake.seedInvoice(fakeInvoice{ID: "in_feb_dr", Status: "open", Customer: "cus_dr", Subscription: "sub_dr",
+		AttemptCount: 5, FinalizedAt: graceFailAt, LineStart: graceFeb, LineEnd: graceMar})
+	fake.seedInvoice(fakeInvoice{ID: "in_mar_dr", Status: "draft", Customer: "cus_dr", Subscription: "sub_dr",
+		LineStart: graceMar, LineEnd: graceApr})
+	enqueueGrace(t, env.DB, "sub_dr", "cus_dr")
+
+	n, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+
+	require.Len(t, fake.requestsTo(http.MethodDelete, "/v1/invoices/in_mar_dr"), 1,
+		"Stripe never finalizes a canceled subscription's draft, so it is deleted")
+	assert.Empty(t, fake.invoiceStatus("in_mar_dr"))
+	assert.Equal(t, "open", fake.invoiceStatus("in_feb_dr"), "the grace invoice stays owed")
+	assert.True(t, mustGraceState(t, env.DB, "sub_dr").Completed)
+}
+
+func TestGraceOutbox_UndecidedRowRequeuedDuringRunIsKept(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	exitFixture(t, env, "sub_rq", "cus_rq")
+	fake.requestCancelAt("sub_rq", graceFailAt+8*graceDay)
+	enqueueGrace(t, env.DB, "sub_rq", "cus_rq")
+	rows, err := env.Svc.claimGrace(graceCtx(t), claimGraceSQL, outboxLease.Seconds(), outboxBatch)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
+	// Smart Retries cancel the subscription while the worker holds the row.
+	enqueueGrace(t, env.DB, "sub_rq", "cus_rq")
+	step, out, err := env.Svc.settleRow(graceCtx(t), rows[0])
+
+	require.NoError(t, err)
+	assert.Equal(t, graceStepDeferred, step)
+	assert.Equal(t, gracePending, out.state)
+	st, ok := loadGraceState(t, env.DB, "sub_rq")
+	require.True(t, ok, "a row queued again during the run is kept")
+	assert.False(t, st.Decision.Valid)
+	assert.LessOrEqual(t, st.NextIn.Seconds(), 1.0, "and due at once")
+	assert.Zero(t, st.Attempts, "keeping it is not a failure")
+}
+
+func TestGraceOutbox_ExitReconcilesBeforeAVoidFails(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	exitFixture(t, env, "sub_xr", "cus_xr")
+	fake.requestCancelAt("sub_xr", graceFailAt+3*graceDay)
+	enqueueGrace(t, env.DB, "sub_xr", "cus_xr")
+	fake.failOn(http.MethodPost, "/v1/invoices/in_feb_sub_xr/void", http.StatusInternalServerError, serverErrorBody)
+	fake.failOn(http.MethodGet, "/v1/invoices/in_feb_sub_xr", http.StatusInternalServerError, serverErrorBody)
+
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+
+	assert.False(t, mustGraceState(t, env.DB, "sub_xr").Completed, "the void is retried")
+	var status string
+	require.NoError(t, env.DB.QueryRow(
+		`SELECT status FROM subscriptions WHERE stripe_subscription_id = 'sub_xr'`).Scan(&status))
+	assert.Equal(t, "canceled", status, "access ends with the cancel, not with the voids")
+}
+
+func TestSettleNow_ExitWithBlockedVoidReportsOwed(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	exitFixture(t, env, "sub_xb", "cus_xb")
+	fake.mu.Lock()
+	for _, inv := range fake.invoices {
+		if inv.ID == "in_feb_sub_xb" {
+			inv.AmountPaid = 100
+		}
+	}
+	fake.mu.Unlock()
+	fake.requestCancelAt("sub_xb", graceFailAt+graceDay)
+
+	out := env.Svc.settleSubscriptionNow(graceCtx(t), "sub_xb", "cus_xb")
+
+	assert.Equal(t, graceOwed, out.state, "a partly paid invoice Stripe will not void is still owed")
+	require.NotNil(t, out.anchor)
+	assert.Equal(t, "in_feb_sub_xb", out.anchor.ID)
+	assert.Equal(t, classVoidBlocked, mustGraceState(t, env.DB, "sub_xb").ErrorClass.String)
+
+	again := env.Svc.settleSubscriptionNow(graceCtx(t), "sub_xb", "cus_xb")
+	assert.Equal(t, graceOwed, again.state, "the completed row is not reported as waived either")
+}
+
+func TestSettleNow_SettledRowReportsItsOutcome(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	seedEvidence(t, env, "sub_sd", "cus_sd")
+	exitFixture(t, env, "sub_sx", "cus_sx")
+	fake.requestCancelAt("sub_sx", graceFailAt+graceDay)
+	enqueueGrace(t, env.DB, "sub_sx", "cus_sx")
+	n, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+	require.Equal(t, 2, n, "the worker settles both before the inline runs")
+
+	out := env.Svc.settleSubscriptionNow(graceCtx(t), "sub_sd", "cus_sd")
+	assert.Equal(t, graceOwed, out.state, "a settled row is not pending")
+	require.NotNil(t, out.anchor)
+	assert.Equal(t, "in_feb_sub_sd", out.anchor.ID)
+
+	assert.Equal(t, graceWaived, env.Svc.settleSubscriptionNow(graceCtx(t), "sub_sx", "cus_sx").state)
+}
+
+func TestGraceOutbox_SubscriptionLineOnLaterPage(t *testing.T) {
+	fake := newFakeStripe(t)
+	env := newTestService(t, fake)
+	newPayer(t, env, "cus_lp")
+	seedCanceledFakeSub(t, fake, "sub_lp", "cus_lp", "payment_failed")
+	fake.seedInvoice(fakeInvoice{ID: "in_feb_lp", Status: "open", Customer: "cus_lp", Subscription: "sub_lp",
+		AttemptCount: 5, FinalizedAt: graceFailAt, LineStart: graceFeb, LineEnd: graceMar, AmountDue: 899})
+	fake.seedInvoice(fakeInvoice{ID: "in_mar_lp", Status: "open", Customer: "cus_lp", Subscription: "sub_lp",
+		AttemptCount: 2, FinalizedAt: graceMarFinal, LineStart: graceMar, LineEnd: graceApr, AmountDue: 899,
+		LinesPaged: true})
+	enqueueGrace(t, env.DB, "sub_lp", "cus_lp")
+
+	_, err := env.Svc.ProcessGraceOutbox(graceCtx(t))
+	require.NoError(t, err)
+
+	assert.NotEmpty(t, fake.requestsTo(http.MethodGet, "/v1/invoices/in_mar_lp/lines"))
+	assert.Equal(t, "void", fake.invoiceStatus("in_mar_lp"), "the period comes from every line, not the embedded page")
+	assert.Equal(t, "open", fake.invoiceStatus("in_feb_lp"))
+}

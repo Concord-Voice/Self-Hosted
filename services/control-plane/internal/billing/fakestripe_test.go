@@ -303,6 +303,8 @@ func (f *fakeStripe) handler() http.Handler {
 	mux.HandleFunc("GET /v1/invoices/{id}", f.retrieveInvoice)
 	mux.HandleFunc("GET /v1/invoices", f.listInvoices)
 	mux.HandleFunc("POST /v1/invoices/{id}/void", f.voidInvoice)
+	mux.HandleFunc("GET /v1/invoices/{id}/lines", f.listInvoiceLines)
+	mux.HandleFunc("DELETE /v1/invoices/{id}", f.deleteInvoice)
 	mux.HandleFunc("POST /v1/credit_notes", f.createCreditNote)
 	mux.HandleFunc("DELETE /v1/subscriptions/{id}", f.cancelSubscription)
 	mux.HandleFunc("POST /v1/subscription_schedules", f.createSchedule)

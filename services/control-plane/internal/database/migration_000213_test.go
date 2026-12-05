@@ -72,7 +72,7 @@ func TestMigration000213_UpDownUpRoundTrip(t *testing.T) {
 	} {
 		assert.Contains(t, applied, line)
 	}
-	for _, name := range []string{"decided_check", "completed_check", "exit_evidence_check", "decision_check", "origin_check"} {
+	for _, name := range []string{"decided_check", "completed_check", "exit_evidence_check", "decision_check", "origin_check", "enqueues_check"} {
 		assert.NotEmpty(t, migrationSnapshotLine(applied, "constraint billing_grace_settlements_"+name+" "), name)
 	}
 	for _, line := range applied {

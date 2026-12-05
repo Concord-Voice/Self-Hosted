@@ -206,7 +206,9 @@ no recorded decision. It reads no clock: every time it compares is a Stripe time
 4. **Not yet terminal, no exit** (for example `past_due` with an at-period-end cancel
    requested after day 7): no decision. The row is deleted, and a later reconcile
    re-enqueues it if the subscription changes again (for instance when Smart Retries
-   cancel it).
+   cancel it). A reconcile that enqueues while the worker holds the row adds one to
+   `enqueues`; the delete matches the claimed `enqueues` only, so that row is kept and
+   made due at once instead of being lost.
 
 Before any Stripe side effect the worker records the decision in one autocommit statement:
 
@@ -232,8 +234,15 @@ could turn a granted exit into a refusal.
 
 - Each void calls `V1Invoices.VoidInvoice` with Idempotency-Key `grace-void:<invoice id>`;
   the cancel uses `grace-exit-cancel:<subscription id>`.
-- A target still in `draft` (renewal created, not yet finalized) reschedules the row one
-  hour out without counting a failure; once Stripe finalizes it, it is voided.
+- A target still in `draft` (renewal created, not yet finalized) is deleted with
+  `V1Invoices.Delete`: Stripe sets `auto_advance=false` on a canceled subscription's
+  drafts, so it never finalizes them. A draft already gone counts as deleted; one
+  finalized meanwhile fails the delete, and the retry voids it.
+- An exit reconciles right after its cancel, before any void, so a failed void never
+  delays the end of access. When Stripe refuses an exit's void (`void_blocked`), the
+  cancel answer reports `owed` with that invoice, not `waived`.
+- Invoice lines are read in full: when a listed invoice's `lines.has_more` is set, the
+  worker pages `V1Invoices.ListLines` before deriving the service period.
 - **Not retried; operator alert** (ERROR log, row completed with the class):
   `post_grace_paid` (a target was already paid: refund it by hand), `void_blocked` (Stripe
   refused the void because of a partial payment: issue a credit note by hand),
@@ -252,10 +261,13 @@ could turn a granted exit into a refusal.
   the same 30 s tick, batch 10, 5 min lease, `FOR UPDATE SKIP LOCKED`, and 30 s to 1 h
   backoff.
 - `settleSubscriptionNow(ctx, subID, cusID)` runs one subscription's row for a waiting
-  user. It inserts the row if missing (`ON CONFLICT DO NOTHING`), claims it by
+  user. It inserts the row if missing (the enqueue statement `Reconcile` uses), claims it by
   subscription id with the same lease (`… WHERE stripe_subscription_id = $1 AND
   completed_at IS NULL AND next_attempt_at <= NOW()`), and returns `pending` if the worker
-  holds it. It runs on a context detached from the request and bounded to 10 s.
+  holds it. When the claim finds no row because it is already settled, it answers from
+  that row: `waived` for a completed exit without `void_blocked`, else `owed` with the
+  oldest invoice still open (or nothing). It runs on a context detached from the request
+  and bounded to 10 s.
 - The worker does **not** take the subscription advisory lock. The lease excludes other
   settlement runs, every Stripe action is checked against current state and idempotent,
   and the recorded decision removes the only time-dependent step. `Reconcile` is called
@@ -286,6 +298,7 @@ CREATE TABLE billing_grace_settlements (
   attempts               INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   next_attempt_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_error_class       VARCHAR(32) NULL,
+  enqueues               INTEGER NOT NULL DEFAULT 1 CHECK (enqueues >= 1),
   CONSTRAINT billing_grace_settlements_decided_check
     CHECK ((decision IS NULL) = (decided_at IS NULL)),
   CONSTRAINT billing_grace_settlements_completed_check
