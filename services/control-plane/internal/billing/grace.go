@@ -198,45 +198,54 @@ type voidWork struct {
 // unpaid invoice; void_post_grace voids those whose service period starts at
 // or after the end of the recorded grace invoice's period.
 func voidWorkFor(decision settlementDecision, invoices []*stripe.Invoice, graceInvoiceID string) voidWork {
-	var w voidWork
 	switch decision {
 	case decisionExit:
+		var w voidWork
 		for _, inv := range invoices {
-			switch {
-			case invoiceUnpaid(inv):
-				w.targets = append(w.targets, inv.ID)
-			case inv.Status == stripe.InvoiceStatusDraft:
-				w.drafts++
-			}
+			w.add(inv, false)
 		}
+		return w
 	case decisionVoidPostGrace, decisionProrateAnnual:
-		var graceEnd int64
-		found := false
-		for _, inv := range invoices {
-			if inv.ID == graceInvoiceID {
-				p, ok := invoiceServicePeriod(inv)
-				graceEnd, found = p.end, ok
-			}
-		}
-		if !found {
-			return w
-		}
-		for _, inv := range invoices {
-			p, ok := invoiceServicePeriod(inv)
-			if inv.ID == graceInvoiceID || !ok || p.start < graceEnd {
-				continue
-			}
-			switch {
-			case invoiceUnpaid(inv):
-				w.targets = append(w.targets, inv.ID)
-			case inv.Status == stripe.InvoiceStatusDraft:
-				w.drafts++
-			case inv.Status == stripe.InvoiceStatusPaid:
-				w.paid = append(w.paid, inv.ID)
-			}
+		return postGraceVoidWork(invoices, graceInvoiceID)
+	}
+	return voidWork{}
+}
+
+func postGraceVoidWork(invoices []*stripe.Invoice, graceInvoiceID string) voidWork {
+	var w voidWork
+	graceEnd, found := graceInvoiceEnd(invoices, graceInvoiceID)
+	if !found {
+		return w
+	}
+	for _, inv := range invoices {
+		if p, ok := invoiceServicePeriod(inv); ok && inv.ID != graceInvoiceID && p.start >= graceEnd {
+			w.add(inv, true)
 		}
 	}
 	return w
+}
+
+func graceInvoiceEnd(invoices []*stripe.Invoice, graceInvoiceID string) (int64, bool) {
+	for _, inv := range invoices {
+		if inv.ID == graceInvoiceID {
+			p, ok := invoiceServicePeriod(inv)
+			return p.end, ok
+		}
+	}
+	return 0, false
+}
+
+// add files inv as a void target, a draft to wait for, or (when paidCounts)
+// a paid post-grace invoice for an operator.
+func (w *voidWork) add(inv *stripe.Invoice, paidCounts bool) {
+	switch {
+	case invoiceUnpaid(inv):
+		w.targets = append(w.targets, inv.ID)
+	case inv.Status == stripe.InvoiceStatusDraft:
+		w.drafts++
+	case paidCounts && inv.Status == stripe.InvoiceStatusPaid:
+		w.paid = append(w.paid, inv.ID)
+	}
 }
 
 // enqueueSettlementSQL queues one settlement per subscription (spec §5.1). A

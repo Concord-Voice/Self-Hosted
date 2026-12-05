@@ -904,14 +904,20 @@ func (s *Service) CancelSubscription(c *gin.Context) {
 	s.unlockSubscription(ctx, conn, subID)
 	conn = nil
 	s.reconcilePlanChange(ctx, subID)
+	c.JSON(http.StatusOK, s.cancelAnswer(ctx, sub.Status, subID, customer))
+}
+
+// cancelAnswer is the cancel's 200 body. For past_due it settles now (the
+// 7-day exit, spec §6.1) so the answer says what is owed.
+func (s *Service) cancelAnswer(ctx context.Context, status stripe.SubscriptionStatus, subID, customer string) gin.H {
 	body := gin.H{"canceling": true}
-	if sub.Status == stripe.SubscriptionStatusPastDue {
-		// The 7-day exit (spec §6.1): settle now so the answer says what is owed.
-		if grace, ok := graceResponse(s.settleSubscriptionNow(ctx, subID, customer)); ok {
-			body["grace"] = grace
-		}
+	if status != stripe.SubscriptionStatusPastDue {
+		return body
 	}
-	c.JSON(http.StatusOK, body)
+	if grace, ok := graceResponse(s.settleSubscriptionNow(ctx, subID, customer)); ok {
+		body["grace"] = grace
+	}
+	return body
 }
 
 // cancelableStatus: past_due may cancel in-app too, for the 7-day exit.

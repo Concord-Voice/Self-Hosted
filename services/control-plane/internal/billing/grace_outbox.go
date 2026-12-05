@@ -213,20 +213,26 @@ func (s *Service) settleRow(ctx context.Context, row graceSettlementRow) (graceS
 	if !row.decision.Valid {
 		plan := decideSettlement(sub, invoices, row.origin)
 		if plan.undecided {
-			if _, err := s.DB.ExecContext(ctx, deleteUndecidedGraceSQL, row.id); err != nil {
-				return 0, graceOutcome{}, withStage(stageGraceDB, fmt.Errorf("billing: grace outbox: delete undecided: %w", err))
-			}
-			out := graceOutcome{state: graceNone}
-			if a := anchorAt(invoices, math.MaxInt64); a != nil {
-				out = graceOutcome{state: graceOwed, anchor: a}
-			}
-			return graceStepDeleted, out, nil
+			return s.dropUndecided(ctx, row, invoices)
 		}
 		if err := s.recordDecision(ctx, &row, plan); err != nil {
 			return 0, graceOutcome{}, err
 		}
 	}
 	return s.execute(ctx, row, sub, invoices)
+}
+
+// dropUndecided deletes a row the rule cannot decide yet (spec §5.3 case 4)
+// and reports what is owed now.
+func (s *Service) dropUndecided(ctx context.Context, row graceSettlementRow, invoices []*stripe.Invoice) (graceStep, graceOutcome, error) {
+	if _, err := s.DB.ExecContext(ctx, deleteUndecidedGraceSQL, row.id); err != nil {
+		return 0, graceOutcome{}, withStage(stageGraceDB, fmt.Errorf("billing: grace outbox: delete undecided: %w", err))
+	}
+	out := graceOutcome{state: graceNone}
+	if a := anchorAt(invoices, math.MaxInt64); a != nil {
+		out = graceOutcome{state: graceOwed, anchor: a}
+	}
+	return graceStepDeleted, out, nil
 }
 
 // recordDecision writes plan unless another run decided first, then loads
@@ -248,34 +254,13 @@ func (s *Service) execute(ctx context.Context, row graceSettlementRow, sub *stri
 	out := graceOutcome{state: graceNone}
 	if decision == decisionExit {
 		out.state = graceWaived
-		if sub.Status != stripe.SubscriptionStatusCanceled {
-			params := &stripe.SubscriptionCancelParams{InvoiceNow: stripe.Bool(false), Prorate: stripe.Bool(false)}
-			params.SetIdempotencyKey(graceCancelKeyPrefix + row.subID)
-			if _, err := s.Stripe.V1Subscriptions.Cancel(ctx, row.subID, params); err != nil {
-				return 0, graceOutcome{}, withStage(stageGraceCancel, fmt.Errorf("billing: grace outbox: cancel: %w", err))
-			}
-		}
-	}
-	class := ""
-	if decision == decisionProrateAnnual {
-		c, err := s.prorateGraceInvoice(ctx, row.graceInvoiceID.String, invoices, sub.EndedAt)
-		if err != nil {
+		if err := s.cancelForExit(ctx, row.subID, sub); err != nil {
 			return 0, graceOutcome{}, err
 		}
-		class = c
 	}
-	work := voidWorkFor(decision, invoices, row.graceInvoiceID.String)
-	for _, id := range work.targets {
-		c, err := s.voidGraceInvoice(ctx, id)
-		if err != nil {
-			return 0, graceOutcome{}, err
-		}
-		if c != "" {
-			class = c
-		}
-	}
-	if len(work.paid) > 0 && class == "" {
-		class = classPostGracePaid
+	work, class, err := s.applyDecision(ctx, row, decision, sub, invoices)
+	if err != nil {
+		return 0, graceOutcome{}, err
 	}
 	// A draft is voided once Stripe finalizes it; wait for that first.
 	if work.drafts > 0 {
@@ -289,14 +274,59 @@ func (s *Service) execute(ctx context.Context, row graceSettlementRow, sub *stri
 			logKeySubID, row.subID, logKeyDecision, string(decision), logKeyErrorClass, class)
 	}
 	if decision == decisionExit {
-		// Best effort: the row and tier move now instead of on the webhook.
-		if _, err := s.Reconcile(ctx, row.subID, "", ""); err != nil {
-			s.Log.Warn("billing: reconcile after a grace exit failed; the webhook will finish it",
-				logKeySubID, row.subID, logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
-		}
+		s.reconcileAfterExit(ctx, row.subID)
 	}
 	step, _, err := s.complete(ctx, row, class)
 	return step, out, err
+}
+
+// cancelForExit ends the subscription now; an already canceled one is left.
+func (s *Service) cancelForExit(ctx context.Context, subID string, sub *stripe.Subscription) error {
+	if sub.Status == stripe.SubscriptionStatusCanceled {
+		return nil
+	}
+	params := &stripe.SubscriptionCancelParams{InvoiceNow: stripe.Bool(false), Prorate: stripe.Bool(false)}
+	params.SetIdempotencyKey(graceCancelKeyPrefix + subID)
+	if _, err := s.Stripe.V1Subscriptions.Cancel(ctx, subID, params); err != nil {
+		return withStage(stageGraceCancel, fmt.Errorf("billing: grace outbox: cancel: %w", err))
+	}
+	return nil
+}
+
+// applyDecision issues the annual credit and the voids, and returns the void
+// work and any operator class.
+func (s *Service) applyDecision(ctx context.Context, row graceSettlementRow, decision settlementDecision, sub *stripe.Subscription, invoices []*stripe.Invoice) (voidWork, string, error) {
+	class := ""
+	if decision == decisionProrateAnnual {
+		c, err := s.prorateGraceInvoice(ctx, row.graceInvoiceID.String, invoices, sub.EndedAt)
+		if err != nil {
+			return voidWork{}, "", err
+		}
+		class = c
+	}
+	work := voidWorkFor(decision, invoices, row.graceInvoiceID.String)
+	for _, id := range work.targets {
+		c, err := s.voidGraceInvoice(ctx, id)
+		if err != nil {
+			return voidWork{}, "", err
+		}
+		if c != "" {
+			class = c
+		}
+	}
+	if len(work.paid) > 0 && class == "" {
+		class = classPostGracePaid
+	}
+	return work, class, nil
+}
+
+// reconcileAfterExit is best effort: the row and tier move now instead of on
+// the webhook.
+func (s *Service) reconcileAfterExit(ctx context.Context, subID string) {
+	if _, err := s.Reconcile(ctx, subID, "", ""); err != nil {
+		s.Log.Warn("billing: reconcile after a grace exit failed; the webhook will finish it",
+			logKeySubID, subID, logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
+	}
 }
 
 // prorateGraceInvoice lowers the annual grace invoice to the days used with a
