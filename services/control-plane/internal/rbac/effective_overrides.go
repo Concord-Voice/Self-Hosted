@@ -28,8 +28,10 @@ import (
 //     equal and overrides_ignored is true.
 //   - Every value is ANDed with the set an override there may hold, so it
 //     never carries a bit the editor cannot show.
-//   - Values are raw: no MFA mask applies (D-P13), so an unenrolled target on
-//     an enforcing server reads the same as an enrolled one.
+//   - Values are raw: no MFA mask applies, because the editor shows what the
+//     roles and override rows grant, and enrollment is part of neither. So an
+//     unenrolled target on an enforcing server reads the same as an enrolled
+//     one.
 //
 // Together these make the client's draft formula exact: with_override ==
 // (without_override | allow) &^ deny for the stored row, because allow and

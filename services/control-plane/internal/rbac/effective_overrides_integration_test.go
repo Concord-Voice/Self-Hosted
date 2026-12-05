@@ -398,8 +398,9 @@ func TestEffectiveOverrides_Channel_OwnerAndAdministratorIgnoreOverrides(t *test
 	})
 }
 
-// Values are raw (D-P13): an unenrolled target on an enforcing server reads
-// what an enrolled one reads, dangerous bits included.
+// Values are raw, because the editor shows what roles and override rows grant
+// and enrollment is part of neither. An unenrolled target on an enforcing
+// server reads what an enrolled one reads, dangerous bits included.
 func TestEffectiveOverrides_Channel_RawValuesIgnoreMFAMask(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newEffFixture(t, ts)
@@ -1153,7 +1154,8 @@ type capabilitiesBody struct {
 }
 
 // Both override list GETs advertise the effective endpoints; GET
-// /channels/{id}/permissions, which has no such feature, does not (D-P20).
+// /channels/{id}/permissions, which has no such feature, does not (Desktop
+// voice-any-rank spec D1).
 func TestListOverrides_EffectivePermissionsCapability(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	f := newEffFixture(t, ts)

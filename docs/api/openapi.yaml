@@ -22829,8 +22829,9 @@ components:
     LinkedVoiceChatError:
       type: object
       description: >-
-        A permission write that names a voice channel's linked chat (#467). The chat uses its voice channel's
-        permissions and has none of its own. Nothing was changed. Route on `linked_voice_chat`, never the message text.
+        A request that names a voice channel's linked chat (#467): an override write, a permission-sync write, or
+        `GET /channels/{id}/overrides/effective`. The chat uses its voice channel's permissions and has none of its own.
+        Nothing was changed. Route on `linked_voice_chat`, never the message text.
       additionalProperties: false
       properties:
         error:
