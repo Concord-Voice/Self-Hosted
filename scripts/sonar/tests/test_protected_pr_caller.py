@@ -421,6 +421,21 @@ class CallerTests(unittest.TestCase):
         self.assertEqual(self.opener.call_count, 3)  # DONE was never polled.
         self.sleep.assert_called_once_with(10)  # Only the sleep after RUNNING.
 
+    def test_poll_accepts_a_run_whose_head_commit_message_is_large(self):
+        # A run response embeds main's head commit, message included. A long squash
+        # message on main made every poll larger than 64 KiB and failed every PR.
+        big = Response(200, {**RUN, "status": "completed", "conclusion": "success",
+                             "head_commit": {"message": "x" * 100_000}})
+        opener, _ = self._watch([DISPATCHED, big])
+        self.assertEqual(opener.call_count, 2)
+
+    def test_poll_still_bounds_the_run_response(self):
+        huge = Response(200, {**RUN, "status": "completed", "conclusion": "success",
+                              "head_commit": {"message": "x" * CALLER.MAX_RUN_RESPONSE}})
+        with self.assertRaises(CALLER.Invalid):
+            self._watch([DISPATCHED, huge])
+        self.assertEqual(self.opener.call_count, 2)
+
     def test_poll_malformed_response_fails_without_retry(self):
         for response in (Response(202, RUN), Response(200, b""), Response(200, b"[]")):
             with self.subTest(status=response.status, raw=response.raw), \

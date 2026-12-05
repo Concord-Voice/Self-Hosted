@@ -40,6 +40,9 @@ OIDC_HOST = re.compile(r"(?:[a-z0-9-]+\.)+actions\.githubusercontent\.com\Z")
 MAX_INPUT = 24 * 1024
 MAX_PROOF = 64 * 1024
 MAX_RESPONSE = 64 * 1024
+# A run response embeds main's head commit, message included, so its size follows the
+# longest squash message on main. ponytail: fixed cap, the same as the preparer's MAX_API.
+MAX_RUN_RESPONSE = 2 * 1024 * 1024
 MAX_POLLS = 270  # Poll slots: 45 minutes at POLL_SECONDS; the child scanner may run for 40.
 POLL_SECONDS = 10
 NOT_VISIBLE_POLLS = 6  # A 404 in the first six polls, before the run is seen, is it not being visible yet.
@@ -301,7 +304,7 @@ def dispatch_watch(args):
             break
         delay = POLL_SECONDS
         try:
-            run = request_json(url, token, call="poll")
+            run = request_json(url, token, call="poll", limit=MAX_RUN_RESPONSE)
         except ApiError as exc:
             # Transient only: network, 429, 5xx, and a 404 while the new run is not yet visible.
             # Anything else (403, 401, a 404 late or after the run was seen) fails at once.
