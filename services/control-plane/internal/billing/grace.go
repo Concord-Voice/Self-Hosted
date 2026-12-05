@@ -1,0 +1,206 @@
+package billing
+
+import (
+	"time"
+
+	"github.com/stripe/stripe-go/v87"
+)
+
+// Grace settlement decision core (spec docs/superpowers/specs/
+// 2026-12-04-grace-invoices-design.md §5.1-§5.3). Pure: it reads no clock,
+// every time it compares is a Stripe timestamp.
+
+// graceExitWindow is the 7-day exit: a cancel requested within this long of
+// the first failed payment waives what is still owed.
+const graceExitWindow = 7 * 24 * time.Hour
+
+type settlementDecision string
+
+const (
+	decisionExit          settlementDecision = "exit"
+	decisionVoidPostGrace settlementDecision = "void_post_grace"
+	decisionNone          settlementDecision = "none"
+)
+
+// Row origins: billing_grace_settlements.origin.
+const (
+	graceOriginEvent    = "event"
+	graceOriginBackfill = "backfill"
+)
+
+// settlementDue is the enqueue condition (spec §5.1).
+func settlementDue(sub *stripe.Subscription) bool {
+	switch sub.Status {
+	case stripe.SubscriptionStatusCanceled:
+		return true
+	case stripe.SubscriptionStatusPastDue, stripe.SubscriptionStatusUnpaid:
+		return sub.CancelAtPeriodEnd || sub.CancelAt != 0
+	}
+	return false
+}
+
+type servicePeriod struct{ start, end int64 }
+
+// invoiceServicePeriod spans the invoice's subscription-item lines. The
+// invoice-level period_start/period_end look back one period on subscription
+// invoices, so they are never read.
+func invoiceServicePeriod(inv *stripe.Invoice) (servicePeriod, bool) {
+	var p servicePeriod
+	found := false
+	if inv.Lines == nil {
+		return p, false
+	}
+	for _, line := range inv.Lines.Data {
+		if line == nil || line.Period == nil || line.Parent == nil ||
+			line.Parent.Type != stripe.InvoiceLineItemParentTypeSubscriptionItemDetails {
+			continue
+		}
+		if !found || line.Period.Start < p.start {
+			p.start = line.Period.Start
+		}
+		if !found || line.Period.End > p.end {
+			p.end = line.Period.End
+		}
+		found = true
+	}
+	return p, found
+}
+
+func invoiceFinalizedAt(inv *stripe.Invoice) int64 {
+	if inv.StatusTransitions == nil {
+		return 0
+	}
+	return inv.StatusTransitions.FinalizedAt
+}
+
+func invoiceUnpaid(inv *stripe.Invoice) bool {
+	return inv.Status == stripe.InvoiceStatusOpen || inv.Status == stripe.InvoiceStatusUncollectible
+}
+
+// openAt: unpaid now, or paid only after at. Keeps the anchor independent of
+// when the worker runs.
+func openAt(inv *stripe.Invoice, at int64) bool {
+	if invoiceUnpaid(inv) {
+		return true
+	}
+	return inv.Status == stripe.InvoiceStatusPaid && inv.StatusTransitions != nil &&
+		inv.StatusTransitions.PaidAt > at
+}
+
+// anchorAt is the grace invoice at time at: the attempted, open-at-at invoice
+// with the earliest service period (ties: finalized_at, then id).
+func anchorAt(invoices []*stripe.Invoice, at int64) *stripe.Invoice {
+	var best *stripe.Invoice
+	var bestPeriod servicePeriod
+	for _, inv := range invoices {
+		if inv == nil || inv.AttemptCount < 1 || !openAt(inv, at) {
+			continue
+		}
+		p, ok := invoiceServicePeriod(inv)
+		if !ok {
+			continue
+		}
+		if best == nil || p.start < bestPeriod.start ||
+			(p.start == bestPeriod.start && invoiceFinalizedAt(inv) < invoiceFinalizedAt(best)) ||
+			(p.start == bestPeriod.start && invoiceFinalizedAt(inv) == invoiceFinalizedAt(best) && inv.ID < best.ID) {
+			best, bestPeriod = inv, p
+		}
+	}
+	return best
+}
+
+type settlementPlan struct {
+	decision       settlementDecision
+	undecided      bool // spec §5.3 case 4: delete the row
+	graceInvoiceID string
+	firstFailedAt  time.Time
+	// cancelRequestedAt is set for an exit only.
+	cancelRequestedAt time.Time
+}
+
+func cancellationReason(sub *stripe.Subscription) stripe.SubscriptionCancellationDetailsReason {
+	if sub.CancellationDetails == nil {
+		return ""
+	}
+	return sub.CancellationDetails.Reason
+}
+
+// decideSettlement applies spec §5.3, in order.
+func decideSettlement(sub *stripe.Subscription, invoices []*stripe.Invoice, origin string) settlementPlan {
+	reason := cancellationReason(sub)
+	if origin == graceOriginEvent && reason == stripe.SubscriptionCancellationDetailsReasonCancellationRequested && sub.CanceledAt != 0 {
+		tr := sub.CanceledAt
+		if a := anchorAt(invoices, tr); a != nil && invoiceUnpaid(a) {
+			f := invoiceFinalizedAt(a)
+			if f != 0 && f <= tr && time.Duration(tr-f)*time.Second <= graceExitWindow {
+				return settlementPlan{
+					decision: decisionExit, graceInvoiceID: a.ID,
+					firstFailedAt: time.Unix(f, 0).UTC(), cancelRequestedAt: time.Unix(tr, 0).UTC(),
+				}
+			}
+		}
+	}
+	if sub.Status != stripe.SubscriptionStatusCanceled {
+		return settlementPlan{undecided: true}
+	}
+	if reason != stripe.SubscriptionCancellationDetailsReasonPaymentFailed {
+		return settlementPlan{decision: decisionNone}
+	}
+	plan := settlementPlan{decision: decisionVoidPostGrace}
+	if a := anchorAt(invoices, sub.EndedAt); a != nil {
+		plan.graceInvoiceID = a.ID
+		plan.firstFailedAt = time.Unix(invoiceFinalizedAt(a), 0).UTC()
+	}
+	return plan
+}
+
+type voidWork struct {
+	targets []string // invoices to void
+	drafts  int      // drafts that would be targets once finalized
+	paid    []string // post-grace invoices already paid: operator class
+}
+
+// voidWorkFor lists what a recorded decision voids. An exit voids every
+// unpaid invoice; void_post_grace voids those whose service period starts at
+// or after the end of the recorded grace invoice's period.
+func voidWorkFor(decision settlementDecision, invoices []*stripe.Invoice, graceInvoiceID string) voidWork {
+	var w voidWork
+	switch decision {
+	case decisionExit:
+		for _, inv := range invoices {
+			switch {
+			case invoiceUnpaid(inv):
+				w.targets = append(w.targets, inv.ID)
+			case inv.Status == stripe.InvoiceStatusDraft:
+				w.drafts++
+			}
+		}
+	case decisionVoidPostGrace:
+		var graceEnd int64
+		found := false
+		for _, inv := range invoices {
+			if inv.ID == graceInvoiceID {
+				p, ok := invoiceServicePeriod(inv)
+				graceEnd, found = p.end, ok
+			}
+		}
+		if !found {
+			return w
+		}
+		for _, inv := range invoices {
+			p, ok := invoiceServicePeriod(inv)
+			if inv.ID == graceInvoiceID || !ok || p.start < graceEnd {
+				continue
+			}
+			switch {
+			case invoiceUnpaid(inv):
+				w.targets = append(w.targets, inv.ID)
+			case inv.Status == stripe.InvoiceStatusDraft:
+				w.drafts++
+			case inv.Status == stripe.InvoiceStatusPaid:
+				w.paid = append(w.paid, inv.ID)
+			}
+		}
+	}
+	return w
+}
