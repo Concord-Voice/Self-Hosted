@@ -97,9 +97,9 @@ func outboxBackoff(attempts int) time.Duration {
 	return min(d, outboxMaxBackoff)
 }
 
-// RunOutboxWorker processes the erasure and code-credit outboxes at startup
-// and then every outboxInterval until ctx is canceled. It blocks; start it
-// with go.
+// RunOutboxWorker processes the erasure, code-credit and grace settlement
+// outboxes at startup and then every outboxInterval until ctx is canceled. It
+// blocks; start it with go.
 func (s *Service) RunOutboxWorker(ctx context.Context) {
 	runTicker(ctx, outboxInterval, func(ctx context.Context) {
 		deleted, err := s.ProcessOutbox(ctx)
@@ -117,6 +117,14 @@ func (s *Service) RunOutboxWorker(ctx context.Context) {
 				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
 		case applied > 0:
 			s.Log.Info("billing: applied code credits", "applied", applied)
+		}
+		settled, err := s.ProcessGraceOutbox(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			s.Log.Warn("billing: grace settlement outbox pass failed",
+				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
+		case settled > 0:
+			s.Log.Info("billing: settled grace invoices", "settled", settled)
 		}
 	})
 }
@@ -139,6 +147,13 @@ func (s *Service) ProcessOutbox(ctx context.Context) (deleted int, err error) {
 				return deleted, cerr // the lease expires and the row is retried
 			}
 			s.recordOutboxFailure(ctx, row, err)
+			continue
+		}
+		// Settlement rows hold only Stripe ids, and nothing is collectable now.
+		if _, err := s.DB.ExecContext(ctx, deleteCustomerGraceSQL, row.customerID); err != nil {
+			// The erasure row stays; the next pass confirms the deletion and retries this.
+			s.Log.Warn("billing: removing an erased customer's grace settlements failed",
+				logKeyCustomerID, row.customerID, logKeyErrorClass, errorClass(err), logKeyStage, "delete_grace_rows")
 			continue
 		}
 		if _, err := s.DB.ExecContext(ctx, deleteOutboxSQL, row.id); err != nil {

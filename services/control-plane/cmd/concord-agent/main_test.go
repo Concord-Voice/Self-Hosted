@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -326,6 +328,159 @@ func TestStartSetupSkipsAnInstalledHost(t *testing.T) {
 	}
 }
 
+func TestNewAgentServerSetsIOTimeouts(t *testing.T) {
+	server := newAgentServer(http.NotFoundHandler())
+	if server.ReadTimeout != 30*time.Second || server.WriteTimeout != 30*time.Second {
+		t.Fatalf("read %v write %v, want 30s each", server.ReadTimeout, server.WriteTimeout)
+	}
+}
+
+// serveShortAgent serves newAgentServer(h) on loopback TCP with its I/O
+// timeouts shortened to d, and returns the address.
+func serveShortAgent(t *testing.T, h http.Handler, d time.Duration, limit int) string {
+	t.Helper()
+	return serveCappedAgent(t, h, d, func(net.Conn) bool { return true }, limit, 0)
+}
+
+func serveCappedAgent(t *testing.T, h http.Handler, d time.Duration, trusted func(net.Conn) bool, own, rest int) string {
+	t.Helper()
+	srv := newAgentServer(h)
+	srv.ReadTimeout, srv.WriteTimeout = d, d
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if own > 0 {
+		ln = capConns(srv, ln, trusted, own, rest)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return ln.Addr().String()
+}
+
+// closedWithin reports whether the server closes conn within d.
+func closedWithin(conn net.Conn, d time.Duration) bool {
+	_ = conn.SetReadDeadline(time.Now().Add(d))
+	_, err := io.Copy(io.Discard, conn)
+	var ne net.Error
+	return err == nil || !errors.As(err, &ne) || !ne.Timeout()
+}
+
+// A client that stalls mid-body on a route that refuses without reading must
+// not hold the connection: net/http drains the body after the handler.
+func TestAgentServerClosesStalledBodies(t *testing.T) {
+	agent := hostagent.NewServer(hostagent.ExecRunner{CLI: "/nonexistent"})
+	addr := serveShortAgent(t, agent, 200*time.Millisecond, 0)
+	for name, req := range map[string]string{
+		"fixed":   "POST /v1/actions/nope HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\r\nabc",
+		"chunked": "POST /v1/actions/nope HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3e8\r\nabc",
+	} {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = conn.Write([]byte(req))
+		if !closedWithin(conn, 3*time.Second) {
+			t.Errorf("%s: stalled body still held the connection after 3s", name)
+		}
+		_ = conn.Close()
+	}
+	resp, err := http.Post("http://"+addr+"/v1/actions/nope", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("complete body: %v", err)
+	}
+	_ = resp.Body.Close()
+	// Loopback TCP has no peer credentials, so this is a peer_forbidden
+	// refusal, which must not keep the connection alive.
+	if resp.StatusCode != http.StatusForbidden || !resp.Close {
+		t.Fatalf("refused peer: status %d, close %v", resp.StatusCode, resp.Close)
+	}
+}
+
+// The read deadline must not cancel a handler that outlives it, as health and
+// log follow do; net/http lifts it once the request is read.
+func TestAgentServerReadTimeoutSparesLongHandlers(t *testing.T) {
+	const d = 100 * time.Millisecond
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute))
+		select {
+		case <-r.Context().Done():
+			http.Error(w, "cancelled", http.StatusServiceUnavailable)
+		case <-time.After(5 * d):
+			_, _ = io.WriteString(w, "ok")
+		}
+	})
+	addr := serveShortAgent(t, h, d, 0)
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		req, _ := http.NewRequest(method, "http://"+addr+"/v1/logs?follow=1", strings.NewReader("{}"))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if string(body) != "ok" {
+			t.Fatalf("%s: handler cut short: %d %q", method, resp.StatusCode, body)
+		}
+	}
+}
+
+// A client that stops reading must not stall the handler's writes forever.
+func TestAgentServerWriteTimeoutReleasesHandler(t *testing.T) {
+	done := make(chan error, 1)
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		chunk := make([]byte, 64<<10)
+		for {
+			if _, err := w.Write(chunk); err != nil {
+				done <- err
+				return
+			}
+		}
+	})
+	addr := serveShortAgent(t, h, 200*time.Millisecond, 0)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = conn.Write([]byte("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler still writing to a client that stopped reading")
+	}
+}
+
+func TestCapConnsClosesExcessAndFreesSlots(t *testing.T) {
+	addr := serveShortAgent(t, http.NotFoundHandler(), time.Second, 1)
+	first, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !closedWithin(second, 3*time.Second) {
+		t.Fatal("connection past the cap was not closed")
+	}
+	_ = second.Close()
+	_ = first.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		resp, err := http.Get("http://" + addr + "/")
+		if err == nil {
+			_ = resp.Body.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot not returned after close: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestNewSetupServerSetsWriteTimeout(t *testing.T) {
 	server := newSetupServer(http.NotFoundHandler())
 	if server.WriteTimeout != setupWriteTimeout {
@@ -412,4 +567,29 @@ func TestStartSetupRefusesAWritableWizardDir(t *testing.T) {
 	if _, err := os.Lstat(tokenFile); !os.IsNotExist(err) {
 		t.Fatalf("token written for a refused setup: %v", err)
 	}
+}
+
+// Other socket-group peers must not use up the control plane's slots.
+func TestCapConnsKeepsOtherPeersOffTheControlPlanesSlots(t *testing.T) {
+	var accepted atomic.Int32
+	trusted := func(net.Conn) bool { return accepted.Add(1) > 2 } // the first two dials are other peers
+	addr := serveCappedAgent(t, http.NotFoundHandler(), time.Second, trusted, 1, 1)
+	other, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	excess, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !closedWithin(excess, 3*time.Second) {
+		t.Fatal("other peer past its pool was not closed")
+	}
+	_ = excess.Close()
+	resp, err := http.Get("http://" + addr + "/")
+	if err != nil {
+		t.Fatalf("control plane locked out while other peers hold their pool: %v", err)
+	}
+	_ = resp.Body.Close()
 }

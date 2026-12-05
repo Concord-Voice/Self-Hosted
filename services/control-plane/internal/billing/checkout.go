@@ -29,6 +29,12 @@ const (
 
 	checkoutErrPurchase = "purchase_unavailable"
 	checkoutErrManage   = "manage_existing"
+	// checkoutErrInvoiceDue: an ended subscription left an invoice open; it
+	// is paid before a new subscription starts (spec §7).
+	checkoutErrInvoiceDue = "invoice_due"
+
+	pendingGraceByCustomerSQL = `SELECT stripe_subscription_id FROM billing_grace_settlements
+WHERE stripe_customer_id = $1 AND completed_at IS NULL`
 
 	// stripeMsgNoSuchCustomer starts Stripe's message for an unknown Customer.
 	stripeMsgNoSuchCustomer = "No such customer"
@@ -153,6 +159,9 @@ func (s *Service) CheckoutSession(c *gin.Context) {
 	}
 	if live {
 		abortWebhook(c, http.StatusConflict, checkoutErrManage)
+		return
+	}
+	if !s.invoiceSettled(c, cus) {
 		return
 	}
 	session, err := s.openSession(ctx, userID, cus, price, req.Plan, eligible)
@@ -335,4 +344,79 @@ func (s *Service) logCheckoutFailure(err error, cus string) {
 		attrs = append(attrs, "param", boundString(se.Param, portalMaxParamLog))
 	}
 	s.Log.Error("billing: checkout failed", attrs...)
+}
+
+// invoiceSettled runs any pending grace settlement inline, then refuses while
+// an invoice is open (spec §7). A settlement still pending answers 503: its
+// void would change which invoice is owed, so no pay link is given yet.
+func (s *Service) invoiceSettled(c *gin.Context, cus string) bool {
+	ctx := c.Request.Context()
+	subs, err := s.pendingGraceSubscriptions(ctx, cus)
+	if err != nil {
+		s.logCheckoutFailure(err, cus)
+		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+		return false
+	}
+	for _, sub := range subs {
+		if s.settleSubscriptionNow(ctx, sub, cus).state == gracePending {
+			s.Log.Warn("billing: checkout refused while a grace settlement is pending",
+				logKeyCustomerID, cus, logKeySubID, sub)
+			abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+			return false
+		}
+	}
+	inv, err := s.oldestOpenInvoice(ctx, cus)
+	if err != nil {
+		s.logCheckoutFailure(err, cus)
+		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+		return false
+	}
+	if inv == nil {
+		return true
+	}
+	s.Log.Info("billing: checkout refused while an invoice is open",
+		logKeyCustomerID, cus, logKeyInvoiceID, inv.ID)
+	body := gin.H{"error": checkoutErrInvoiceDue, "amount_remaining": inv.AmountRemaining, "currency": string(inv.Currency)}
+	if u, ok := payableInvoiceURL(inv.HostedInvoiceURL); ok {
+		body["invoice_url"] = u
+	}
+	c.AbortWithStatusJSON(http.StatusConflict, body)
+	return false
+}
+
+func (s *Service) pendingGraceSubscriptions(ctx context.Context, cus string) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx, pendingGraceByCustomerSQL, cus)
+	if err != nil {
+		return nil, withStage(stageGraceDB, fmt.Errorf("billing: checkout: pending settlements: %w", err))
+	}
+	defer func() { _ = rows.Close() }()
+	var subs []string
+	for rows.Next() {
+		var sub string
+		if err := rows.Scan(&sub); err != nil {
+			return nil, withStage(stageGraceDB, fmt.Errorf("billing: checkout: pending settlements: %w", err))
+		}
+		subs = append(subs, sub)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, withStage(stageGraceDB, fmt.Errorf("billing: checkout: pending settlements: %w", err))
+	}
+	return subs, nil
+}
+
+// oldestOpenInvoice is the Customer's earliest-finalized open invoice, or nil.
+// Uncollectible invoices do not block: Stripe stopped collecting them.
+func (s *Service) oldestOpenInvoice(ctx context.Context, cus string) (*stripe.Invoice, error) {
+	params := &stripe.InvoiceListParams{Customer: stripe.String(cus), Status: stripe.String(string(stripe.InvoiceStatusOpen))}
+	var oldest *stripe.Invoice
+	for inv, err := range s.Stripe.V1Invoices.List(ctx, params).All(ctx) {
+		if err != nil {
+			return nil, withStage("list_invoices", fmt.Errorf("billing: checkout: list invoices: %w", err))
+		}
+		if oldest == nil || invoiceFinalizedAt(inv) < invoiceFinalizedAt(oldest) ||
+			(invoiceFinalizedAt(inv) == invoiceFinalizedAt(oldest) && inv.ID < oldest.ID) {
+			oldest = inv
+		}
+	}
+	return oldest, nil
 }

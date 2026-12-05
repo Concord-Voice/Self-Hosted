@@ -1,7 +1,21 @@
 # https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
-
-# Weekly runs on 2026-10-27/28 hit startup_failure (a GitHub billing problem,
-# not this file). Any merged edit here makes Dependabot re-check every entry.
+#
+# Policy (Mark, 2026-12-03): keep Dependabot noise low.
+#   - npm, Go and GitHub Actions: weekly. Each entry opens ONE grouped pull
+#     request for all minor and patch updates. A major update arrives on its
+#     own pull request, so a breaking change never holds back the safe batch.
+#   - Docker and Docker Compose images: monthly. Dependabot has no security
+#     updates for images; the nightly Trivy leg of container-image-scan.yml
+#     reports fixable HIGH/CRITICAL CVEs in the service images every day.
+#   - Cooldown: 7 days for version updates. GitHub does not apply cooldown to
+#     security updates, so those open as soon as an advisory is published.
+#     Cooldown cannot vary by advisory severity.
+#   - Each npm entry bundles its security updates into one pull request.
+#
+# This repository is mirrored into Hosted, so Hosted's dependabot.yml must not
+# watch any directory listed here.
+#
+# Any merged edit here makes Dependabot re-check every entry.
 version: 2
 updates:
   # ─── GitHub Actions ────────────────────────────────────────────────
@@ -20,7 +34,8 @@ updates:
       - "area: deps"
       - "area: ci-cd"
     groups:
-      actions:
+      actions-minor-patch:
+        update-types: ["minor", "patch"]
         patterns:
           - "*"
 
@@ -39,12 +54,28 @@ updates:
     labels:
       - "area: deps"
       - "area: ci-cd"
+    groups:
+      npm-minor-patch:
+        update-types: ["minor", "patch"]
+        patterns:
+          - "*"
+      npm-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
 
   # ─── Shared packages (root workspace: packages/*) ──────────────────
   # Watch the root lockfile and both dependency-bearing package manifests.
-  # Groups for packages this workspace
-  # does not use match nothing and are kept so the entry stays a copy of the
-  # desktop one (epic #3947).
+  #
+  # Group order matters: a dependency joins the FIRST group it matches.
+  # `vitest-major` exists because @vitest/coverage-istanbul declares an EXACT
+  # peer pin on vitest. Split into two pull requests, neither half can merge
+  # (PR #3256 and PR #3257 in media-plane), so the pair moves together.
+  # `npm-security` is the security-run counterpart: a group without
+  # `applies-to` does not exist on a security run, and grouping all security
+  # fixes also keeps a co-vulnerable vitest pair together. A security fix for
+  # only one half that crosses the exact-peer boundary still fails `npm ci`;
+  # no grouping can fix that (#3293).
   - package-ecosystem: "npm"
     directories:
       - "/"
@@ -62,122 +93,25 @@ updates:
     labels:
       - "area: deps"
       - "area: desktop"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 5
     groups:
-      electron-forge:
+      npm-minor-patch:
+        update-types: ["minor", "patch"]
         patterns:
-          - "@electron-forge/*"
-          - "@reforged/*"
-          # plugin-fuses peers on @electron/fuses; listed here, ahead of
-          # electron-core's "@electron/*", so a fuses major arrives with it
-          # rather than alone and failing ERESOLVE (#3165).
-          - "@electron/fuses"
-      electron-core:
+          - "*"
+      vitest-major:
+        update-types: ["major"]
         patterns:
-          - "electron"
-          - "electron-updater"
-          - "electron-squirrel-startup"
-          - "@electron/*"
-      react:
-        patterns:
-          - "react"
-          - "react-dom"
-          - "react-router*"
-          - "@types/react"
-          - "@types/react-dom"
-          - "use-sync-external-store"
-      state:
-        patterns:
-          - "zustand"
-      media:
-        patterns:
-          - "mediasoup-client"
-          - "socket.io-client"
-      desktop-prod:
-        patterns:
-          - "lucide-react"
-          - "minisearch"
-          - "qrcode"
-          - "@msgpack/msgpack"
-          - "hash-wasm"
-      validation:
-        # Runtime payload validators (#709 introduced zod at the WebSocket
-        # dispatch boundary). Grouped so a zod bump rolls as one PR rather
-        # than fanning out across unrelated batches.
-        patterns:
-          - "zod"
-          - "valibot"
-          - "@valibot/*"
-      dev-tooling:
-        dependency-type: "development"
-        patterns:
-          - "eslint*"
-          - "@eslint/*"
-          - "@eslint-react/*"
-          - "@typescript-eslint/*"
-          - "typescript-eslint"
-          - "eslint-config-prettier"
-          - "eslint-plugin-*"
-          - "prettier"
-          - "typescript"
-          - "globals"
-      build-tooling:
-        dependency-type: "development"
-        patterns:
-          - "vite"
-          - "@vitejs/*"
           - "vitest"
           - "@vitest/*"
-          - "concurrently"
-      vitest-pair-security:
-        # A group without `applies-to` does not merely DEFAULT to version
-        # updates — dependabot FILTERS by it. `dependency_group_engine.rb`
-        # (`from_job_config`) keeps only `security-updates` groups on a security
-        # run and only `version-updates` groups otherwise, so on a security run
-        # the group above does not exist at all. Raised by Codex on PR #3284.
-        #
-        # WHAT THIS DOES AND DOES NOT FIX — the narrower claim, after a Codex
-        # follow-up on the same PR corrected an overstatement that stood here. A
-        # security run is ADVISORY-DRIVEN: only dependencies carrying an advisory
-        # are eligible, and a group AGGREGATES eligible updates rather than opting
-        # a healthy package into the run. So this group covers the case where BOTH
-        # halves are vulnerable (which would otherwise be two PRs), and it does
-        # NOT rescue the case where only one half has an advisory whose patched
-        # release crosses the exact-peer boundary — that still yields a one-sided
-        # PR that fails `npm ci`, and no grouping syntax can fix it. Closing that
-        # needs automation advancing both manifest entries together, or an upstream
-        # end to the exact-peer coupling — tracked in #3293, which carries the three
-        # candidate mechanisms. Keep this group regardless: it costs nothing and it
-        # does close the co-vulnerable case.
-        #
-        # Deliberately scoped to the vitest pair and NOT mirrored for every
-        # other group: `@vitest/coverage-istanbul` declares an EXACT peer pin on
-        # `vitest`, so a split there is UNMERGEABLE. A split in a convenience
-        # group (react, electron-core, …) is merely noisy, and mirroring all of
-        # them would double this file to guard against untidiness. Add a sibling
-        # here only for a pair whose split cannot be merged.
-        #
-        # This group is REQUIRED in every npm entry that groups the pair; the
-        # other three carry a pointer back to this comment.
+      npm-security:
         applies-to: security-updates
-        dependency-type: "development"
         patterns:
-          - "vitest"
-          - "@vitest/*"
-      testing:
-        dependency-type: "development"
-        patterns:
-          - "@testing-library/*"
-          - "jsdom"
-          - "msw"
-      types:
-        dependency-type: "development"
-        patterns:
-          - "@types/node"
-          - "@types/qrcode"
+          - "*"
     versioning-strategy: increase
 
   # ─── Admin Portal (React) ──────────────────────────────────────────
+  # Same groups as the root workspace; see the comment there.
   - package-ecosystem: "npm"
     directory: "/client/admin"
     schedule:
@@ -192,55 +126,35 @@ updates:
     labels:
       - "area: deps"
       - "area: admin-portal"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 5
     groups:
-      react:
+      npm-minor-patch:
+        update-types: ["minor", "patch"]
+        patterns:
+          - "*"
+      vitest-major:
+        update-types: ["major"]
+        patterns:
+          - "vitest"
+          - "@vitest/*"
+      react-major:
+        # react and react-dom must move together, with their type packages.
+        update-types: ["major"]
         patterns:
           - "react"
           - "react-dom"
           - "@types/react"
           - "@types/react-dom"
-      build-tooling:
-        dependency-type: "development"
-        patterns:
-          - "vite"
-          - "@vitejs/*"
-          - "typescript"
-      testing:
-        dependency-type: "development"
-        patterns:
-          - "@playwright/test"
-          - "@testing-library/*"
-          - "@vitest/*"
-          - "vitest"
-          - "jsdom"
-          - "msw"
-      vitest-pair-security:
-        # Required sibling — see `vitest-pair-security` under the root workspace for
-        # why a group without `applies-to` is INVISIBLE to security updates.
-        # Narrower than the `testing` group above on purpose: only the
-        # exact-peer-pinned pair, not playwright/testing-library/jsdom/msw.
+      npm-security:
         applies-to: security-updates
-        dependency-type: "development"
         patterns:
-          - "vitest"
-          - "@vitest/*"
-      lint-tooling:
-        dependency-type: "development"
-        patterns:
-          - "eslint*"
-          - "@eslint/*"
-          - "@eslint-react/*"
-          - "@typescript-eslint/*"
-          - "typescript-eslint"
-          - "prettier"
-          - "globals"
-      icons:
-        patterns:
-          - "lucide-react"
+          - "*"
     versioning-strategy: increase
 
   # ─── Media Plane (Node.js + mediasoup) ─────────────────────────────
+  # Same groups as the root workspace; see the comment there. mediasoup keeps
+  # its own pull request even for minor and patch updates: an SFU bump needs a
+  # two-person call check before merge, and that must not hold back the rest.
   - package-ecosystem: "npm"
     directory: "/services/media-plane"
     schedule:
@@ -255,60 +169,27 @@ updates:
     labels:
       - "area: deps"
       - "area: media-plane"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 5
     groups:
       mediasoup:
         patterns:
           - "mediasoup"
-      socket-io:
+      npm-minor-patch:
+        update-types: ["minor", "patch"]
         patterns:
-          - "socket.io"
-      server:
-        patterns:
-          - "express"
-          - "dotenv"
-          - "jsonwebtoken"
-          - "nats"
-          - "redis"
-          - "winston"
-      dev-tooling:
-        dependency-type: "development"
-        patterns:
-          - "eslint*"
-          - "@eslint/*"
-          - "@typescript-eslint/*"
-          - "typescript-eslint"
-          - "prettier"
-          - "typescript"
-          - "tsx"
-          - "globals"
-      testing:
-        # @vitest/coverage-istanbul declares an EXACT peer pin on vitest
-        # (`npm view @vitest/coverage-istanbul@5.0.0 peerDependencies` ->
-        # `{ vitest: '5.0.0' }`). Ungrouped, the two arrived as PR #3257 and
-        # PR #3256, and NEITHER could merge alone: whichever landed first left
-        # an unsatisfiable peer on the package that produces the Istanbul lcov
-        # the SonarCloud coverage gate reads. Grouping is the fix here because
-        # both halves ARE simultaneously available, which is exactly what a group
-        # bundles. It cannot help when one half is not yet published — the
-        # @electron/fuses 2.x hold (#3165, lifted with Forge 8 in PR #3794) was
-        # that case, and only an ignore: rule could stop it regenerating.
-        dependency-type: "development"
+          - "*"
+      vitest-major:
+        update-types: ["major"]
         patterns:
           - "vitest"
           - "@vitest/*"
-      vitest-pair-security:
-        # Required sibling — see `vitest-pair-security` under the root workspace for
-        # why a group without `applies-to` is INVISIBLE to security updates.
+      npm-security:
+        # mediasoup stays out so an SFU security fix gets its own PR too.
         applies-to: security-updates
-        dependency-type: "development"
         patterns:
-          - "vitest"
-          - "@vitest/*"
-      types:
-        dependency-type: "development"
-        patterns:
-          - "@types/*"
+          - "*"
+        exclude-patterns:
+          - "mediasoup"
     versioning-strategy: increase
 
   # ─── Control Plane (Go) ────────────────────────────────────────────
@@ -326,17 +207,21 @@ updates:
     labels:
       - "area: deps"
       - "area: control-plane"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 5
     groups:
-      go-all:
+      go-minor-patch:
+        update-types: ["minor", "patch"]
         patterns:
           - "*"
 
   # ─── Python (pre-commit / workflow tooling) ────────────────────────
   # .github/requirements-pyyaml.txt is consumed by ioc-scanning.yml, pr-ci.yml,
   # workflow-validate.yml, selfhost-release-guards.yml and the pin check in
-  # required-pr-build.yml, which installs it on the runner's system Python, so it
-  # carries the cp312-cp314 x86_64 wheel hashes. It was the repo's first pip manifest and
+  # required-pr-build.yml, which install it on the runner's system Python with
+  # --require-hashes --only-binary=:all:. Dependabot rewrites it with the hash of
+  # every file PyPI publishes for the pinned release (all wheels plus the sdist),
+  # which covers the cp312-cp314 x86_64 and arm64 runners; do not trim the set by
+  # hand, the next bump restores it. It was the repo's first pip manifest and
   # the sole pkg:pypi component in the CycloneDX SBOM, so it was the one
   # ecosystem in the SBOM with no dependabot coverage at all.
   # `exclude-paths` globs are relative to `directory`, so "semgrep/**" keeps
@@ -419,7 +304,7 @@ updates:
   # publication and recorded legal approval. An automated base-image bump
   # cannot satisfy that process, so it must stay a human-initiated refresh.
   #
-  # FOUR TIERS, ONE BLOCK EACH. A base-image bump is reviewed for what it can
+  # A base-image bump is reviewed for what it can
   # break, and that differs by tier, so each tier arrives as its own pull
   # request with its own merge decision. Do not merge two tiers into one block:
   # the grouped pull request that results hides which decision is being made.
@@ -434,8 +319,7 @@ updates:
       - "/services/control-plane"
       - "/services/media-plane"
     schedule:
-      interval: "weekly"
-      day: "tuesday"
+      interval: "monthly"
       time: "05:00"
       timezone: "Etc/UTC"
     commit-message:
@@ -463,8 +347,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/infrastructure/docker/postgres"
     schedule:
-      interval: "weekly"
-      day: "tuesday"
+      interval: "monthly"
       time: "05:00"
       timezone: "Etc/UTC"
     commit-message:
@@ -483,7 +366,7 @@ updates:
       # both compose files declare `image: concordvoice-postgres:16-alpine` — so a
       # FROM bump alone ships an image whose tag says 16 and whose contents are
       # not. PR #3210 was closed for exactly this; without this rule it returns
-      # every Tuesday.
+      # every month.
       #
       # Minors and patches within 16 still flow. This ALSO covers security PRs —
       # GitHub documents `ignore` as governing both update classes — so a
@@ -511,8 +394,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/infrastructure/docker/buildtools"
     schedule:
-      interval: "weekly"
-      day: "tuesday"
+      interval: "monthly"
       time: "05:00"
       timezone: "Etc/UTC"
     commit-message:
@@ -522,6 +404,28 @@ updates:
     labels:
       - "area: deps"
       - "area: ci-cd"
+    open-pull-requests-limit: 5
+    groups:
+      base-images:
+        patterns:
+          - "*"
+
+  # Maintained BuildKit has its own release and native qualification. Review
+  # each proposed base update together with its source and APK locks.
+  - package-ecosystem: "docker"
+    directory: "/infrastructure/docker/buildkit"
+    schedule:
+      interval: "monthly"
+      time: "05:00"
+      timezone: "Etc/UTC"
+    commit-message:
+      prefix: "chore"
+    cooldown:
+      default-days: 7
+    labels:
+      - "area: deps"
+      - "area: ci-cd"
+      - "risk: security"
     open-pull-requests-limit: 5
     groups:
       base-images:
@@ -546,8 +450,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/infrastructure/deploy/tests"
     schedule:
-      interval: "weekly"
-      day: "tuesday"
+      interval: "monthly"
       time: "05:00"
       timezone: "Etc/UTC"
     commit-message:
@@ -590,8 +493,7 @@ updates:
       - dependency-name: "redis"
       - dependency-name: "nats"
     schedule:
-      interval: "weekly"
-      day: "tuesday"
+      interval: "monthly"
       time: "05:00"
       timezone: "Etc/UTC"
     commit-message:

@@ -32,6 +32,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/managedredis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/members"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/migrationrunner"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
@@ -1153,6 +1154,10 @@ func runCleanupJob(ctx context.Context, db *sql.DB, redisClient *redis.Client, l
 // runCleanup's 30 s: what it has not drained by then waits for the next hour.
 const stepUpSweepBudget = 10 * time.Second
 
+// keptTimeoutSweepBudget is the lapsed kept-timeout sweep's share of
+// runCleanup's 30 s: what it has not removed by then waits for the next hour.
+const keptTimeoutSweepBudget = 5 * time.Second
+
 // loginFamilySweepBudget is the retired login-family evidence sweep's own
 // budget. It is derived from the caller's context rather than runCleanup's
 // 30 s task context, so the tasks before it cannot exhaust it, while parent
@@ -1206,16 +1211,29 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 		log.Info("Cleanup: purged expired step-up tokens", logKeyCount, n)
 	}
 
-	// Task 4: Clean stale Redis presence keys
+	// Task 4: Remove kept server timeouts that have passed (migration 000213).
+	// A departed member who never rejoins never reaches restore, the only
+	// other place that drops one. The sweep locks only kept rows, skips a row
+	// a request holds, and runs on its own budget inside taskCtx.
+	keptCtx, keptCancel := context.WithTimeout(taskCtx, keptTimeoutSweepBudget)
+	n, err = members.SweepLapsedKeptTimeouts(keptCtx, db)
+	keptCancel()
+	if err != nil {
+		log.Error("Cleanup: failed to sweep lapsed kept timeouts", "error", err, logKeyCount, n)
+	} else if n > 0 {
+		log.Info("Cleanup: swept lapsed kept timeouts", logKeyCount, n)
+	}
+
+	// Task 5: Clean stale Redis presence keys
 	cleanupStalePresence(taskCtx, redisClient, log)
 
-	// Task 5: Auto-complete expired ownership transfers through the ownership
+	// Task 6: Auto-complete expired ownership transfers through the ownership
 	// handler, which owns its capture-bound authority transaction.
 	if ownershipCleanup != nil {
 		ownershipCleanup(taskCtx)
 	}
 
-	// Task 6: Retire eligible login-family evidence on its own bounded budget.
+	// Task 7: Retire eligible login-family evidence on its own bounded budget.
 	// The adapter owns bounded pages and complete-unit commits.
 	familyCtx, familyCancel := context.WithTimeout(ctx, loginFamilySweepBudget)
 	result, sweepErr := sweep(familyCtx, db, 100)

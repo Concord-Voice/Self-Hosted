@@ -152,7 +152,7 @@ func TestPermissionNoBitOverlap(t *testing.T) {
 // never computed from the sets under test, so a wrong constant cannot agree with
 // its own expectation (#452).
 func TestChannelOverridablePermissions_PinsCatalog(t *testing.T) {
-	assert.Equal(t, Permission(0x5D7FFE08), ChannelOverridablePermissions, "C")
+	assert.Equal(t, Permission(0xE5D7FFE08), ChannelOverridablePermissions, "C")
 	assert.Equal(t, Permission(0x228001F7), ServerOnlyPermissions, "S")
 	assert.Zero(t, ChannelOverridablePermissions&ServerOnlyPermissions, "C and S are disjoint")
 
@@ -175,22 +175,24 @@ func TestChannelOverridablePermissions_PinsCatalog(t *testing.T) {
 
 func TestChannelTypeCatalogs_PinLiterals(t *testing.T) {
 	assert.Equal(t, Permission(0x4D40FC08), TextChannelOverridablePermissions, "C_text")
-	assert.Equal(t, Permission(0x5D7FFA08), VoiceChannelOverridablePermissions, "C_voice")
-	assert.Equal(t, Permission(0x5D7FFE08), ChannelOverridablePermissions, "C")
+	assert.Equal(t, Permission(0xE5D7FFA08), VoiceChannelOverridablePermissions, "C_voice")
+	assert.Equal(t, Permission(0xE5D7FFE08), ChannelOverridablePermissions, "C")
 	assert.Equal(t, ChannelOverridablePermissions, TextChannelOverridablePermissions|VoiceChannelOverridablePermissions)
-	assert.Equal(t, Permission(0x103F0200),
-		VoiceChannelOverridablePermissions&^TextChannelOverridablePermissions, "voice-only bits 9, 16-21, 28")
+	assert.Equal(t, Permission(0xE103F0200),
+		VoiceChannelOverridablePermissions&^TextChannelOverridablePermissions, "voice-only bits 9, 16-21, 28, 33-35")
 	assert.Equal(t, Permission(0x400), TextChannelOverridablePermissions&^VoiceChannelOverridablePermissions, "text-only is exactly bit 10")
 
-	// PR 1 refuses bit 30 everywhere, in the one place it is written.
-	assert.Equal(t, Permission(0x1D7FFE08), acceptedOverrideBitsPR1)
-	assert.Zero(t, acceptedOverrideBitsPR1&PermManageChannelPermissions)
+	// Bit 30 is a catalog bit on both types and on the union.
+	assert.Equal(t, Permission(0xE5D7FFE08), ChannelOverridablePermissions)
+	assert.Equal(t, PermManageChannelPermissions, ChannelOverridablePermissions&PermManageChannelPermissions)
+	assert.Equal(t, PermManageChannelPermissions, TextChannelOverridablePermissions&PermManageChannelPermissions)
+	assert.Equal(t, PermManageChannelPermissions, VoiceChannelOverridablePermissions&PermManageChannelPermissions)
 
 	assert.Equal(t, Permission(1<<30), PermManageChannelPermissions)
 	assert.Equal(t, "manage_channel_permissions", PermissionNames[PermManageChannelPermissions])
 	assert.Equal(t, Permission(0x4200419B), DangerousPermissions)
-	assert.Equal(t, Permission(0x7FFFFFFF), ConcretePermissions)
-	assert.Equal(t, Permission(0x7FFFFFFF), OwnerPermissions)
+	assert.Equal(t, Permission(0xE7FFFFFFF), ConcretePermissions)
+	assert.Equal(t, Permission(0xE7FFFFFFF), OwnerPermissions)
 
 	assert.Equal(t, VoiceChannelOverridablePermissions, OverridablePermissionsForChannelType("voice"))
 	for _, ct := range []string{"text", "bulletin", "", "unknown"} {

@@ -8,14 +8,39 @@
 
 | Part | Content |
 |---|---|
-| `postgres.dump` | `pg_dump --format=custom` of the `concord` database, taken while the stack runs |
+| `postgres.dump` | `pg_dump --format=custom` of the `concord` database. PostgreSQL must be running. |
 | `minio.tar` | The bundled MinIO volume. Present only in bundled storage mode. With BYO S3, back up your bucket using your provider's own tools. |
 | `env` | The root `.env`, **including every secret**. Restore compares every value except `JWT_SECRET`, which it replaces. |
 | `manifest.json` | Schema, release, storage mode, creation time, and a SHA-256 for each part |
 
 Treat the archive like the `.env` it contains: copy it off the host to encrypted storage, and never commit it. `/backups/` is git-ignored.
 
-MinIO data is copied while MinIO runs. The copy is crash-consistent, but the stack is not paused. Stop the stack first if you need a frozen copy.
+During a live backup, MinIO is copied without pausing the stack. Use a maintenance window to capture a coordinated recovery set for a new host or a release downgrade.
+
+### Capturing a coordinated recovery set
+
+The application archive excludes the NATS JetStream volume, PostgreSQL cluster roles and TLS certificates. A provisioned voice-command receipt in PostgreSQL binds the database to its original JetStream stream and owner store. An empty or newly initialized broker cannot satisfy the receipt.
+
+1. Use an exclusive maintenance window. For a prior release with guarded
+   media retirement, run its `concord-selfhost stop` while media, control plane
+   and NATS are still available. Require success before capturing anything.
+   The wrapper retires media before stopping the whole project. Restart only
+   the existing PostgreSQL container for `pg_dump` with
+   `docker compose … start postgres` and wait for PostgreSQL readiness.
+   Run selected Compose commands from the existing physical install root
+   with its `.env`, base, production and Self-Hosted files, and the `services`
+   profile.
+
+   The reviewed v0.3.0 recovery pair uses the legacy wrapper. Its capture
+   stops `media-plane` in the selected Compose model and confirms a clean exit
+   while control plane and NATS are still available, then stops the remaining
+   application writers and leaves PostgreSQL running for the dump. Use a
+   pair-specific reviewed sequence for any other legacy wrapper.
+2. Resolve JetStream from the selected NATS container's named mount at `/data`. Check that the corresponding Compose volume has the selected project label and logical volume `nats-data`. Stop NATS before copying it. Copy the complete stopped volume and preserve its file ownership and modes, including the stream, durable consumer and owner store linked to the PostgreSQL receipt.
+3. Stop bundled MinIO before taking the application backup. In BYO S3 mode, capture and verify the provider backup while application writers are stopped. Capture the application archive before resuming any writers.
+4. Record the matching release, database schema, and PostgreSQL cluster roles and attributes required by the dump. Capture the certificate configuration separately. Store the application archive and broker copy together in encrypted off-host storage, and verify both checksums before using them for recovery.
+
+Keep the pre-update copies separate from any volumes or database touched by the newer version.
 
 With `--json`, stdout carries `{"schema":1,"ok":true,"archive":"<file name>"}` on success and `{"schema":1,"ok":false}` on failure. Progress goes to stderr.
 
@@ -37,7 +62,9 @@ restarts. A second request receives 429 `backup_rate_limited`.
 
 ## Restore
 
-`concord-selfhost restore ARCHIVE --confirm [--json]` **replaces the database** and, in bundled mode, **all stored files**. Before it stops anything, it refuses an archive when any of these is true:
+Run restore in an exclusive maintenance window. Wait for it to finish before running another lifecycle or restore command against this project.
+
+`concord-selfhost restore ARCHIVE --confirm [--json]` replaces the database objects in the backup and, in bundled mode, restores the stored files from the backup. Database objects created after the backup can remain. Before it stops anything, it refuses an archive if any of the following conditions apply.
 
 - It contains anything other than the top-level directory and the four known parts (`manifest.json`, `postgres.dump`, `env`, `minio.tar`) as regular files. The archive is read once, and each part is written by its name, never by a path from the archive.
 - A part is missing, a part is not in the manifest, or a checksum does not match.
@@ -54,7 +81,8 @@ When every check passes, the command:
 5. Revokes every restored active refresh token with a timestamp one hour in the past, so the 30-second grace-recovery path cannot revive it.
 6. Deletes old opaque admin sessions, enrollment and login challenges, step-up grants, WebSocket tickets, recovery-code markers, email verification tokens, and SSO continuation tokens from Redis, plus the cached credential epochs, then verifies none remain. Other Redis state is preserved.
 7. In bundled mode, unpacks the archived MinIO copy into the volume, then replaces the old objects with it.
-8. Runs `concord-selfhost up`, then `concord-selfhost health`.
+8. Removes the selected Compose project's containers and networks while preserving its named volumes.
+9. Runs `concord-selfhost up`, then `concord-selfhost health`.
 
 The new signing secret invalidates every pre-restore signed access, challenge, and recovery token; restored refresh tokens are revoked and old opaque Redis authorization state is cleared too. Sign in again after a successful restore. This prevents a recovery token consumed after the backup was made from becoming valid when the restored system has no Redis replay marker, and prevents an old refresh token or admin session from regaining access. Both application planes start together with the same new secret.
 
@@ -62,7 +90,7 @@ Expect refresh failures after startup as each client presents a token that resto
 
 ### What a restore rolls back
 
-The database returns to the moment of the backup. Rotating the signing secret and revoking sessions do not undo that. Any of these made after the backup are lost, and the old values work again:
+Restore returns the database objects in the dump to their backed-up contents. Objects created after the backup, such as a schema or table added by a newer release, can remain. For a release change, follow the pair's reviewed recovery procedure and verify the resulting schema before resuming service. Signing-secret rotation and session revocation still apply. Changes to these backed-up records made after the backup are lost, and the old values work again:
 
 - password changes and password resets;
 - removed passkeys, security keys, and admin WebAuthn credentials;
@@ -75,40 +103,43 @@ After a successful restore, re-apply each such change that you know of, starting
 
 ### Restoring onto a new host
 
-1. Install the **same release** with the installer.
-2. Extract `env` from the archive with `tar -xzf ARCHIVE ./env`.
-3. Replace `.env` with it, and set its mode to `0600`. Restore retains its database and encryption keys but replaces its `JWT_SECRET`.
-4. Run `restore`.
+1. Install the **same release** with the installer. Keep the original application stack stopped. Prepare destination nginx, certificates, hosting and NAT settings for the archived install identity. Set up the selected release's required security-event log boundary. Leave both application planes stopped on the destination until restore starts them.
+2. Verify the [coordinated recovery set](#capturing-a-coordinated-recovery-set). In a private directory, extract `env` with `tar -xzf ARCHIVE ./env`. Install it as the destination `.env` with mode `0600`. This preserves the database and encryption keys for this install. Restore replaces `JWT_SECRET`.
+3. Prepare a fresh PostgreSQL database and the cluster-level roles required by the matching release before loading the dump. Preserve their release-defined attributes, ownership markers and grants. For a fresh bundled v0.3.0 database, the reviewed [role prelude](examples/selfhost-v030-recovery-roles.sql) prepares the restricted admin role from [migration 000077](../../services/control-plane/migrations/000077_admin_auth.up.sql) and database-scoped metrics reader from [migration 000088](../../services/control-plane/migrations/000088_ops_metrics_reader.up.sql). It expects the empty `concord` database and the `concord` cluster owner. Use the role prelude for this preparation and let the backup restore the schema.
+4. Load the matching stopped JetStream copy into the empty destination volume selected for the NATS container's `/data` mount before starting NATS. If the database has a provisioned transport receipt and the matching broker copy is missing, keep the application stopped until continuity can be established. The receipt and the durable owner state must be preserved. For BYO S3, restore and verify the matching provider snapshot at the archived endpoint and bucket before running the wrapper.
+5. Run `restore`. The tested v0.3.0 recovery uses matching-release backports for [admitting the shipped coturn wrapper](https://github.com/Concord-Voice/Self-Hosted/pull/471), [rotating signed and refresh-session authority](https://github.com/Concord-Voice/Self-Hosted/pull/308) and [removing temporary Compose containers before guarded up](https://github.com/Concord-Voice/Self-Hosted/pull/474). Verify the equivalent behavior on the reviewed recovery copy before application startup.
+6. Verify the recovered schema is clean and matches the expected release. Check the restored database records and object readback, healthy control and media planes, and TURN TLS. Verify that the restored voice transport matches the captured receipt and that an unexpired former access token and its refresh token are rejected. Verify a fresh sign-in separately.
 
-The `.env` check exists because the database and its keys must come from the same install. Copying the archived `env` into place is therefore a deliberate step. Older archives remain pinned to their original release identity; upgrading the checkout makes restore refuse them. Before a new-host or Redis-loss restore of an older archive, use a reviewed backport of this restore helper on the matching-release checkout, or arrange equivalent signing-key rotation before either application plane starts.
+A restore on an existing host also needs the broker state that matches the database snapshot. For a migration-bearing downgrade, restore into a fresh database with the matched role and broker setup above. A successful in-place import can leave newer schema objects behind, and a newer dependency can make `pg_restore --clean` fail.
 
 ### When restore fails partway
 
 - **The stop or the signing-secret install fails:** nothing was restored and `.env` is unchanged. Fix the failure, then either re-run restore or run `concord-selfhost up` to resume the prior state.
 - **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The stack stays stopped. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore; do not run `concord-selfhost up` first.
 - **The MinIO step fails:** the archive is unpacked beside the live objects and swapped in only after it unpacks fully, so a bad stream leaves the old objects in place. The database has already been restored by then. Fix the failure and re-run the same restore before starting the stack.
+- **Compose teardown fails:** restore exits without starting the application. Backing services may still be running. Fix the teardown failure and re-run the same restore before starting the stack.
 
 ## Updating to a release tag
 
 `concord-selfhost update --to vX.Y.Z --confirm [--json]` works only in a git checkout of Self-Hosted. It runs these steps:
 
-1. It refuses if `infrastructure/deploy/release-signers` names no key, which is true **today**. The release key is added when the release-signing work starts signing tags. Until then, every tag is refused.
+1. It requires a key in `infrastructure/deploy/release-signers`. The shipped file is empty of keys, so the Git-checkout updater remains disabled. Follow the [attested archive procedure](selfhost-archive-update.md) for release updates.
 2. It refuses if tracked files have local changes.
 3. It fetches only that tag into a private ref (`refs/concord-update/candidate`), so local tags are never replaced. It refuses unless `git verify-tag` passes against `release-signers` (SSH signatures) and the signed tag object names the requested tag and points at a commit. The name check stops an older signed release from being served under a newer tag name.
 4. It runs `backup`. If the backup fails, nothing has changed.
 5. It checks out the tag (detached), then runs the **tag's own** `concord-selfhost up` and `health`.
 
-If health fails, the command prints the two commands to roll back: check out the previous commit, then restore the backup it just took. A backup can only be restored onto the release that wrote it, so check out the previous commit first.
+Before an update that changes the schema, capture a [coordinated recovery set](#capturing-a-coordinated-recovery-set). If health fails, the command prints the prior checkout and restore commands. For a migration-bearing rollback, recover that prior release in a fresh database with the matched broker copy. The built-in backup made by `update` supplies the application archive only.
 
 Once `concord-selfhost authority init` or `upgrade` has run, `up` also migrates the account-key authority's database. Backups do not include that database, so a rollback leaves the authority's schema where the newer release put it. If the older release's authority then refuses that schema, `up` warns and the rest of the stack still runs; nothing calls the authority until the client integration ships.
 
 ### Migration 000209 (channel override catalog)
 
-The control plane applies 000209 when it boots, like every migration. It briefly takes an exclusive lock on the role and override tables (3 s lock timeout), strips permission bits that no channel can use from existing overrides, and records each stripped value in `permission_override_strip_receipts`. It also removes every existing Manage Channels allow (bit 3) from channel and category overrides. Some of those are live today: a channel's Manage Channels allow lets that member change the channel's message expiration, and after the upgrade they lose it until an admin grants it again. Bit-3 denies are kept. Expect a notice with the number of rows it changed per table. If the lock times out, the migration rolls back whole and the control plane refuses to boot on a dirty version; the recovery rule is in the migrations rules.
+The control plane applies 000209 when it boots, like every migration. It briefly takes an exclusive lock on the role and override tables (3 s lock timeout), strips permission bits that no channel can use from existing overrides, and records each stripped value in `permission_override_strip_receipts`. It also removes every existing Manage Channels allow (bit 3) from channel and category overrides. Some of those are live today: a channel's Manage Channels allow lets that member change the channel's message expiration, and after the upgrade they lose it until an admin grants it again. Bit-3 denies are kept. The migration's own row-count notice reaches no log (the control plane sets no notice handler, and Postgres does not log NOTICE by default), so count what it changed from the receipts: `SELECT override_table, count(*) FROM permission_override_strip_receipts GROUP BY override_table;`. If the lock times out, the migration rolls back whole and the control plane refuses to boot on a dirty version; the recovery rule is in the migrations rules.
 
 An older binary cannot start against a database at version 209: it has no 000209 migration file, so its boot migration fails and the boot is fatal. Only a process that was already running before the migration keeps working, and a write from it that would store a bit the new constraints refuse fails with a 500. The legacy Administrator (bit 62) override rows stay until the new binary's cleanup runner removes them, 30 seconds after boot and every 10 minutes after that, until a pass finds none.
 
-The new binary refuses every channel type change (`PATCH /channels/:id` with a different `type` answers 400); to change a type, delete the channel and create it again. An old process still accepts a type change, so while an old process and the new one run side by side, keep the overlap short and make no channel type change between voice and text or bulletin. An old process changes the type without translating the channel's own overrides, so a private channel can become visible to members its category excluded. An old process can also still write a value the new constraints admit: a user override rewritten while a role keeps a legacy Administrator allow (as before this release, until the cleanup runner reaches that channel), or the Manage Permissions bit (bit 30), which this release does not enforce. After cutover, run this query. On the new binary it returns nothing; for each row it does return, re-add the view deny for the channel's current type (View Text Channels on a text or bulletin channel, View Voice Channels on a voice channel):
+The new binary refuses every channel type change (`PATCH /channels/:id` with a different `type` answers 400); to change a type, delete the channel and create it again. An old process still accepts a type change, so while an old process and the new one run side by side, keep the overlap short and make no channel type change between voice and text or bulletin. An old process changes the type without translating the channel's own overrides, so a private channel can become visible to members its category excluded. An old process can also still write a value the new constraints admit: a user override rewritten while a role keeps a legacy Administrator allow (as before this release, until the cleanup runner reaches that channel), or a Manage Channel Permissions allow (bit 30), which the new binary honours as per-channel override delegation, so review any bit-30 allow written during the overlap. After cutover, run this query. On the new binary it returns nothing; for each row it does return, re-add the view deny for the channel's current type (View Text Channels on a text or bulletin channel, View Voice Channels on a voice channel):
 
 ```sql
 SELECT o.channel_id, o.id FROM channel_permission_overrides o JOIN channels c ON c.id = o.channel_id
@@ -133,4 +164,141 @@ SELECT id, channel_id, updated_at FROM channel_permission_overrides WHERE (allow
 SELECT id, category_id, updated_at FROM category_permission_overrides WHERE (allow & 8) <> 0 ORDER BY updated_at DESC;
 ```
 
-To roll back to a release before 000209, use the rollback above: check out the previous commit, then restore the backup that `update` took. The restore returns the database to its pre-000209 state, which also removes the receipts. The self-host image ships no `migrate` binary and publishes no Postgres port, so there is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree can run the 000209 down; its restore limits are in the migrations rules.
+To roll back to a release before 000209, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `permission_override_strip_receipts` is absent before resuming service. The self-host image ships no `migrate` binary, and the self-host Compose overlay removes the Postgres port. So there is no supported in-place down on a self-host install. Operators who run `cmd/migrate` from the source tree cannot reach a release before 000209 in place either. No release ends at 000208. The 000208 and 000206 downs refuse if a message exists, or if one was stored or deleted after 000206 ran. The 000206 down also refuses once the message ID reservation backfill has run. Recover that release in a fresh database as above.
+
+### Migration 000210 (linked voice chat authority)
+
+A voice channel's chat now uses its voice channel's permissions. A member who can see the voice channel can see its chat, and a member who cannot see the voice channel cannot see the chat or read its history. The chat has no permissions of its own: the API refuses to set or delete an override on it, or to turn on category sync for it, with a 400 `linked_voice_chat`.
+
+The control plane applies 000210 when it boots. It takes row locks only (3 s lock timeout), so channels stay usable while it runs. It turns off category sync on every voice channel chat and deletes the chat's own permission overrides, recording both in two receipt tables, `linked_chat_sync_receipts` and `linked_chat_override_receipts`. Overrides that carry the legacy Administrator bit (bit 62) are not deleted by the migration. The new binary's cleanup runner removes them later, together with any chat keys a member should no longer hold. Expect a notice with the number of chats whose sync it turned off, the number of override rows it deleted, and the number of chats under a parent that is not a voice channel of the same server. If the lock times out, the migration rolls back whole and the control plane refuses to boot on a dirty version; the recovery rule is in the migrations rules.
+
+A chat whose linked parent is not a voice channel of the same server is left in place, but nobody can see or use it after the upgrade, the owner included. The notice counts these. List them with:
+
+```sql
+SELECT c.id AS chat_id, c.server_id, c.linked_voice_channel_id AS parent_id,
+       p.type AS parent_type, p.server_id AS parent_server_id
+FROM channels c
+LEFT JOIN channels p ON p.id = c.linked_voice_channel_id
+WHERE c.linked_voice_channel_id IS NOT NULL
+  AND (p.id IS NULL OR p.type IS DISTINCT FROM 'voice' OR p.server_id <> c.server_id);
+```
+
+An empty result means no chat is affected.
+
+During a blue-green overlap, an old process still treats a chat as a channel with its own permissions. It can write a chat override, turn on a chat's sync, or hand out a chat key after the migration ran. It also decides a chat's access from the chat's own overrides, which the migration deleted, so for the length of the overlap it lets any member with View Text Channels read a chat that a chat-level deny kept private, and gives them its key. The new binary never reads a chat's own overrides when it decides access. The next boot's cleanup pass removes those rows and purges any such key. The cleanup runner can finish while the overlap is still running, so keep the overlap short, and restart the new control plane once after the last old process has stopped. That restart runs a fresh cleanup pass with no old process left to undo it.
+
+The migration also removes deliberate chat restrictions. A member denied View Text Channels on a voice channel's chat, but allowed to see the voice channel, can read that chat after the upgrade. To keep such a member out, deny View Voice Channels on the voice channel instead. List the denies the upgrade removed with:
+
+```sql
+SELECT r.channel_id AS chat_id, c.linked_voice_channel_id AS voice_channel_id,
+       r.target_type, r.target_id, r.deny
+FROM linked_chat_override_receipts r
+JOIN channels c ON c.id = r.channel_id
+WHERE r.deny <> 0;
+```
+
+The receipt tables hold IDs and permission bitfields only. They stay until the 000210 down drops them. Do not drop them by hand: the cleanup runner and account erasure write to `linked_chat_override_receipts`, so without it the cleanup fails on every pass and every account erasure fails.
+
+To roll back to a release before 000210, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Verify the prior schema and that `linked_chat_override_receipts` is absent before resuming service. There is no supported in-place down on a self-host install. Never run a release before 000210 against a database that has 000210: it reads a chat's own overrides, which the migration deleted, so every chat that a chat-level deny kept private becomes readable, with its key, to members with View Text Channels. Operators who run `cmd/migrate` from the source tree can run the 000210 down. It turns sync back on and restores the deleted override rows from the receipts (the newest receipt when one target has several), then drops the receipt tables. It cannot restore the Administrator bit on rows the cleanup runner removed (they come back without it), rows whose channel or user was deleted since, or chat keys the cleanup runner purged. It does not restore temporary move grants, because their voice sessions have ended.
+
+### Migration 000211 (voice any-rank permissions)
+
+The control plane applies 000211 when it boots, like every migration. This upgrade stops the service briefly; the deploy script does not run old and new binaries together. Never apply this migration by hand while the old control plane is serving.
+
+What it does to your data:
+
+- On a first upgrade, every role that holds Move Members gets "Move any rank". So Move keeps its reach.
+- On a first upgrade, channel and category overrides do not change, and none is given "Move any rank". So Move that an override grants reaches only members of equal or lower rank. To widen it, an Owner or Administrator turns on "Move any rank" on that override. For a channel that follows its category, turn it on in the category override.
+- On a first upgrade, "Mute any rank" and "Deafen any rank" start off everywhere. The migration gives these two flags to no role or override. But this release widens some voice actions. Its release notes list each change.
+- After an in-place rollback, the next upgrade puts the saved flags back instead, as the rollback notes below say.
+- Any value stored in those bits before the upgrade is cleared first. Nothing read those bits before this release.
+- It adds a column named `inactive_any_rank` to the role, channel override and category override tables.
+- It widens the four override catalog CHECK constraints to admit the new bits. It adds CHECK constraints: a live "any rank" bit needs its base permission, and no deny holds one. Other new CHECK constraints cover the new column.
+- It takes a short exclusive lock on the role and override tables (3 s lock timeout). The tables are small, so the lock is brief.
+
+If the lock times out, the migration rolls back whole, so nothing is lost. Flags that an earlier rollback saved stay in `any_rank_rollback_state`. The control plane then refuses to boot on a dirty version. Find what held the lock while Postgres still runs, as the note after the source-tree list below says. On a self-host install, run its query with `docker compose … exec postgres psql -U concord -d concord`. Do this before `concord-selfhost stop`, which ends every session. A self-host install has no supported way to clear the dirty version in place (see below). On a self-host install, recover the prior release from its pre-update captures, as for a rollback.
+
+Operators who run `cmd/migrate` from a source tree clear the dirty version in place:
+
+1. Find and end what held the lock, as the note after this list says.
+2. In `services/control-plane` of the checkout of this release, run `go run ./cmd/server migrations status` with `DATABASE_URL` set. If it prints `migrations status: unavailable`, it could not read the database. Fix `DATABASE_URL`, then do this step again. Otherwise, it must print `dirty 211`. If it prints `pending <p> 211` or `current 211`, the force in step 5 already ran. Step 4 says how to find `<p>`. Skip steps 3 to 5. If it prints `dirty` with another version, a different migration failed. Use the recovery notes of that migration.
+3. Confirm that `roles` has no `inactive_any_rank` column. This shows that nothing of 000211 committed. If the column is there, the upgrade committed: force 211 in step 5, not `<p>`.
+4. Find `<p>`, the migration just before 000211. It is the highest number below 211 among the `.up.sql` files in `services/control-plane/migrations`. In this release it is 210.
+5. In `services/control-plane`, move any `.env` file aside and set the full environment. Steps 5 and 6 of the source-tree rollback below say how. Then run `go build ./cmd/migrate` and `./migrate -command=force -force-version=<p>`. If `./migrate` prints an error and ends, put back any `.env` file you moved. Fix the cause, then go back to step 2. If `./migrate` does not end and prints no result or error, another session can block it. Find that session as the note after this list says. If `./migrate` ends while you look, end no session. Put back any `.env` file you moved, then go back to step 2. Otherwise, stop the command and put back any `.env` file you moved. End the blocking session as the note says. When it has ended, go back to step 2.
+6. Put the `.env` file back if you moved it. Then boot the control plane again.
+
+To find what blocks `./migrate`, leave it running. From another terminal, run this query against the same database. It lists each session that blocks another session. That can be another migration run, a control plane that boots, a backup or an open transaction.
+
+```sql
+SELECT a.pid, a.application_name, a.client_addr, a.client_port, a.state, a.xact_start,
+       left(a.query, 60) AS query
+  FROM pg_stat_activity a
+ WHERE a.pid IN (SELECT unnest(pg_blocking_pids(w.pid)) FROM pg_stat_activity w);
+```
+
+Run the query as a superuser of the database. Another user sees no query or client for the session of another role, and cannot end it. If the query lists no session, `./migrate` can still be trying to connect. Check the `DATABASE_URL` that you gave it.
+
+The `application_name` and `query` columns show what each session runs. A backup shows `pg_dump`. An empty `client_addr` with a `client_port` of -1 is a client on the database host itself. Through a published Docker port, these two columns can show the Docker proxy, not the client.
+
+A lock timeout ends the migration, so the query above then lists nothing. To find what held the role and override tables, run this query instead:
+
+```sql
+SELECT DISTINCT a.pid, a.application_name, a.state, a.xact_start, left(a.query, 60) AS query
+  FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+ WHERE l.granted
+   AND l.relation IN ('roles'::regclass, 'channel_permission_overrides'::regclass,
+                      'category_permission_overrides'::regclass);
+```
+
+A `pid` is a process of the database server. Never stop it with `kill` from a shell. Wait for a migration run or a backup to end. For any other session, stop its client. If you cannot find or stop that client, run `SELECT pg_terminate_backend(<pid>);`.
+
+The self-host image ships no `migrate` binary. The self-host Compose overlay removes the Postgres port that the base Compose file publishes. The control plane's `DATABASE_URL` names the host `postgres`, which resolves only on the Compose network. So there is no supported in-place down on a self-host install. To roll back past this release there, do these steps:
+
+1. On the host of this release, run `concord-selfhost stop`. Keep that host and its volumes as they are until the recovery passes its checks.
+2. Recover the prior release in a fresh database. Follow [Restoring onto a new host](#restoring-onto-a-new-host) with the matched pre-update captures from the [coordinated recovery set](#capturing-a-coordinated-recovery-set). The restore starts the stack itself. Keep ingress closed until step 5 says to open it.
+3. Confirm that `roles` has no `inactive_any_rank` column.
+4. If the latest migration of the prior release is below 000209, also confirm that `permission_override_strip_receipts` is absent. The 000209 notes ask for this check.
+5. After steps 3 and 4 pass, review [What a restore rolls back](#what-a-restore-rolls-back). Re-apply each change that you can make, starting with any change made in response to a compromise. Then open ingress, and tell users that the instance is back. Ask each user to repeat any password or credential change made after the captures.
+
+This loses every change made after those captures, including every "any rank" setting. The next upgrade finds no saved flags. So it again gives "Move any rank" to every role that has Move Members. Clear it again on any role that should not have it.
+
+Operators who run `cmd/migrate` from a source tree can roll back in place. The command must reach the Postgres server, and `DATABASE_URL` must point to it. These steps roll back only to a release whose latest migration is 000209 or higher. The published v0.4.0 is the first such release. Run `git fetch --tags --force`, because the `v0.4.0` tag was moved. Then check out the older release again. A fetch does not change a checkout that already exists. Its highest `.up.sql` in `services/control-plane/migrations` must be 209 or higher.
+
+The 000206 and 000208 downs refuse if a message exists, or if one was stored or deleted after 000206 ran. The 000206 down also refuses once the message ID reservation backfill has run. To reach a release older than 000209, recover it in a fresh database as above. This rollback is stop-start too:
+
+1. Get the control-plane image of the older release. Steps 3, 7 and 8 run it.
+2. Stop the control plane.
+3. In the older image, run `./main migrations status` with `DATABASE_URL` set. If it prints `migrations status: unavailable`, it could not read the database. In a container, `localhost` names the container itself. Fix `DATABASE_URL`, then do this step again. Otherwise, it prints `ahead <current> <latest>`. `<latest>` is the latest migration of that image. If `<latest>` is below 209, compare it with the highest `.up.sql` in the older checkout. If that is 209 or higher, the image is stale. Build the image again from that checkout, then do this step again. Otherwise, put back any `.env` file you moved. Then stop, and recover that release in a fresh database, as above. If it prints `current <latest>`, the rollback is done: go to step 7. If it prints `dirty <v>` before a down of these steps ran, the upgrade failed at migration `<v>`. For `dirty 211`, do steps 1 to 5 of the list above that clears a dirty version. For another `<v>`, use the recovery notes of that migration. Then do this step again. If it prints `dirty <v>` after a down ran, follow the paragraph after step 8.
+4. In `services/control-plane` of the checkout of this release, look in `migrations` for the `.up.sql` numbered `<current>`. If it is missing, use a checkout of a release that holds it. Then count `k`. It is the number of `.up.sql` files in `migrations` numbered above `<latest>` and at most `<current>`. Never run step 6 with a `k` of 0: `cmd/migrate` runs one down for it. A migration that `k` counts can have its own rollback notes. Look in the copy of this runbook in the checkout that you count from. Find the "Migration" section of that migration under "Updating to a release tag". Also do what those notes say. For 000211, the notes are these steps.
+5. Look for a `.env` file in the same directory. If there is one, move it aside until step 7. `cmd/migrate` fills each variable that you did not set from it, `DATABASE_URL` included.
+6. In the same directory, run `go build ./cmd/migrate`. Then run `./migrate -command=down -steps=<k>`. Give it the full environment of the control plane. `cmd/migrate` loads and checks the full control-plane configuration. With `ENVIRONMENT` unset or `production`, `DATABASE_URL` alone is not enough. If `./migrate` prints an error and ends, follow the paragraph after step 8. If `./migrate` does not end and prints no result or error, another session can block it. Find that session with the query after the list that clears a dirty version. If `./migrate` ends while you look, end no session. Start again at step 3. Otherwise, stop the command. End the blocking session as the last paragraph of that note says. When it has ended, start again at step 3.
+7. In the older image, run `./main migrations status` again. If it prints `current <latest>`, put the `.env` file back if you moved it. If it prints anything else, follow the paragraph after step 8.
+8. Start the older image.
+
+If a down fails, for example on its 3 s lock timeout, check the status in the older image. If it prints `migrations status: unavailable`, fix `DATABASE_URL` and check again. For a lock timeout, find what held the tables. Use the table query in the note after the list that clears a dirty version. If the status prints `current <latest>`, the down completed. Go to step 7. If it prints `ahead`, the down did not start, or it stopped between two migrations. Fix the cause. Then start again at step 3. If it prints `dirty <v>`, `<v>` is the version below the migration whose down failed. That migration is the lowest `.up.sql` above `<v>` in `migrations`. Use the 000211 checks below only when it is 000211. Usually nothing of that down is kept, and the schema still holds that migration. Then force its own number, not `<v>`. Run `./migrate -command=force -force-version=<n>` with the environment of step 6. `<n>` is that number, or for 000211 the number that the checks below give. If it ends with an error, fix the cause and run it again. If it does not end and prints no result or error, handle the blocking session as in step 6. For 000211, look at `roles` first:
+
+- If `roles` still has `inactive_any_rank`, force 211.
+- If the column is gone and `any_rank_rollback_state` exists, the down committed, but its version write failed. Force `<v>`.
+
+Fix the cause. Then start again at step 3, because an earlier down of the same run can have completed. If step 3 prints `current <latest>`, go to step 7.
+
+The down saves every flag in a table named `any_rank_rollback_state` and leaves the table in place. The next upgrade puts each flag back on the role or override that it came from. Run that upgrade against the same database with the control plane's own settings. An upgrade that does not find the table gives "Move any rank" to every role that has Move Members. These steps lose no flag, with these exceptions:
+
+- A role or override created again while the database is rolled back has a new id. Its flags do not come back.
+- A role created while the database is rolled back, or given Move Members while it is rolled back, gets "Move any rank". Clear it where it is not wanted.
+- A channel that follows its category takes its flags from the category override. If that category override was created again, neither gets flags back.
+- On a channel that follows its category, an override can still hold the legacy Administrator permission. That override keeps fewer flags than its category. It gets the "any rank" settings of the category after two events. First, the Administrator override cleanup removes that permission. Then a change to the overrides of the category copies them to the channel again.
+
+### Migration 000213 (retained voice sanctions)
+
+A server mute, a server deafen and a running timeout now survive leave and rejoin. Before, a sanctioned member who left the server, or was kicked, or was banned and then unbanned, came back with no mute, deafen or timeout. So a timed-out member could end their own timeout by leaving and joining again. A group admin's hard mute or hard deafen in a group DM had the same gap. After the upgrade, the member gets the same mute, deafen or timeout back on rejoin. A mute or deafen stays until a moderator or group admin clears it. A timeout still ends at its original time.
+
+Only members who leave after the upgrade keep a sanction. A member who left, was kicked or was banned before 000213 rejoins without it, so sanction them again after they return. A kept sanction can be cleared only after the member is back. A group admin can no longer set or clear a hard mute or hard deafen on themselves: the four hard mute and deafen routes answer 400 when the admin names their own ID. So a sanctioned member who becomes admin when the creator leaves stays sanctioned.
+
+The control plane applies 000213 when it boots. It adds two tables, `departed_server_member_sanctions` and `departed_dm_participant_sanctions`, and four row triggers. It changes no existing row. It takes a SHARE ROW EXCLUSIVE lock on `users`, `servers`, `dm_conversations`, `server_members` and `dm_participants`, with a 3 s lock timeout. Writes to those tables wait while it runs, and reads continue. The migration changes only the catalog, so the wait is short. A long transaction on any of those tables makes the lock time out. Then the migration rolls back whole and the control plane refuses to boot on a dirty version. The recovery steps are in `.claude/rules/domains/migrations.md`, section "Departed-member voice sanctions". Apply it in a quiet period.
+
+The triggers act on every writer. If you delete a membership row by hand, first run `SELECT 1 FROM servers WHERE id = '<server id>' FOR UPDATE` in the same transaction. For a group DM, run `SELECT 1 FROM dm_conversations WHERE id = '<conversation id>' FOR NO KEY UPDATE`. A process that still runs the previous release during a blue-green overlap is covered as soon as the migration commits. A kept row holds a user ID, a server or conversation ID, two flags and, for a server, the time a running timeout ends. The hourly cleanup removes that time once the timeout ends, and removes the whole row when it holds nothing else. A kept row holds no departure time. Server delete, group delete and account erasure remove it. A data-only restore, or any write with triggers off, can leave a kept row beside a member who is still in the server or group. The member's own row wins when they next leave. If that row has no sanction then, for example because a moderator or group admin cleared it, the kept row is deleted and the member rejoins unsanctioned.
+
+Rolling back 000213 with its down migration is supported, but the rollback discards every kept mute, deafen and timeout. There is no in-place down on a self-host install, because the self-host image ships no `migrate` binary and publishes no Postgres port. Operators who run `cmd/migrate` from the source tree can run the 000213 down. Otherwise, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Stop the control plane before you run the down. The down takes an ACCESS EXCLUSIVE lock on the same five tables, with a 3 s lock timeout, and that lock conflicts with every read. The down drops the four triggers and both tables. If it fails, it leaves the version below 213 recorded dirty with the schema still at 213: force version 213, never the lower version, then run the down again (see the migrations section named above). The roll-back loses every kept mute, deafen and timeout. A member who left while sanctioned rejoins without that sanction, as before 000213. A member who is still in the server or group keeps the flags and the timeout on the membership row.
+
+The 000213 down returns the schema only to the previous migration. An older release cannot boot on a database at a version for which it has no migration file. To start an older release, run the down of every later migration, newest first, back to that release's last migration (`-steps=N`), and follow each migration's own rollback section: the 000210 section, for example, forbids a release before 000210 on a 000210 schema. Otherwise, recover the prior release in a fresh database.

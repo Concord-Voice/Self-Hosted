@@ -17,7 +17,7 @@ import time
 from typing import NoReturn
 
 
-IMAGE = "coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e"
+IMAGE = "coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01"
 CERT_ROOT = "/opt/concord/certs/coturn"
 CERT_TARGET = "/etc/coturn/certs"
 CERT_PATH = CERT_TARGET + "/cert.pem"
@@ -30,10 +30,16 @@ CERT_FILE_LIMIT = 4 * 1024 * 1024
 HANDSHAKE_REFUSAL = "self-host TLS handshake refused"
 LEAF_MISMATCH_REFUSAL = "self-host TLS leaf mismatch refused"
 DEADLINE_REFUSAL = "self-host TLS deadline exceeded"
-CONFIG_SOURCE_SUFFIX = "infrastructure/docker/coturn/turnserver.conf"
 CONFIG_TARGET = "/etc/coturn/turnserver.conf"
+WRAPPER_TARGET = "/usr/local/bin/coturn-entrypoint.sh"
+ENTRYPOINT = ["/bin/sh", WRAPPER_TARGET]
+REPOSITORY_MOUNTS = {
+    CONFIG_TARGET: "infrastructure/docker/coturn/turnserver.conf",
+    WRAPPER_TARGET: "infrastructure/docker/coturn/coturn-entrypoint.sh",
+}
 INSPECT_TEMPLATE = (
     '{"Config":{"Image":{{json .Config.Image}},"User":{{json .Config.User}},'
+    '"Entrypoint":{{json .Config.Entrypoint}},'
     '"Labels":{"com.docker.compose.project":{{json (index .Config.Labels "com.docker.compose.project")}},'
     '"com.docker.compose.service":{{json (index .Config.Labels "com.docker.compose.service")}}},'
     '"Cmd":{{json .Config.Cmd}}},"State":{"Status":{{json .State.Status}},'
@@ -89,7 +95,7 @@ def validate_model(model):
         service = _required(services, "coturn", "self-host TLS model refused")
         _need(_required(service, "image", "self-host TLS model refused") == IMAGE,
               "self-host TLS model refused")
-        _need(service.get("user") in (None, "") and service.get("entrypoint") in (None, []),
+        _need(service.get("user") in (None, "") and service.get("entrypoint") == ENTRYPOINT,
               "self-host TLS model refused")
         command = _required(service, "command", "self-host TLS model refused")
         _need(isinstance(command, list) and all(isinstance(arg, str) for arg in command),
@@ -109,13 +115,14 @@ def validate_model(model):
         _need(mount.get("target") == CERT_TARGET and mount.get("type") == "bind"
               and mount.get("source") == CERT_ROOT
               and mount.get("read_only") is True, "self-host TLS model refused")
-        config_mounts = _mounts_beneath(volumes, "target", CONFIG_TARGET)
-        _need(len(config_mounts) == 1, "self-host TLS model refused")
-        config_mount = config_mounts[0]
-        _need(config_mount.get("target") == CONFIG_TARGET and config_mount.get("type") == "bind"
-              and config_mount.get("read_only") is True
-              and isinstance(config_mount.get("source"), str)
-              and posixpath.isabs(config_mount["source"]), "self-host TLS model refused")
+        for target in REPOSITORY_MOUNTS:
+            repository_mounts = _mounts_beneath(volumes, "target", target)
+            _need(len(repository_mounts) == 1, "self-host TLS model refused")
+            repository_mount = repository_mounts[0]
+            _need(repository_mount.get("target") == target and repository_mount.get("type") == "bind"
+                  and repository_mount.get("read_only") is True
+                  and isinstance(repository_mount.get("source"), str)
+                  and posixpath.isabs(repository_mount["source"]), "self-host TLS model refused")
         ports = _required(service, "ports", "self-host TLS model refused")
         _need(isinstance(ports, list), "self-host TLS model refused")
         tls_ports = [port for port in ports if isinstance(port, dict)
@@ -197,6 +204,7 @@ def validate_container(container, project):
               "self-host TLS consumer refused")
         _need(_required(config, "User", "self-host TLS consumer refused") in
               ("nobody:nogroup", "65534:65533"), "self-host TLS consumer refused")
+        _need(config.get("Entrypoint") == ENTRYPOINT, "self-host TLS consumer refused")
         command = _required(config, "Cmd", "self-host TLS consumer refused")
         _need(isinstance(command, list) and all(isinstance(arg, str) for arg in command)
               and command and command[0] == "turnserver"
@@ -218,13 +226,14 @@ def validate_container(container, project):
         _need(mount.get("Destination") == CERT_TARGET and mount.get("Type") == "bind"
               and mount.get("Source") == CERT_ROOT
               and mount.get("RW") is False, "self-host TLS consumer refused")
-        config_mounts = _mounts_beneath(mounts, "Destination", CONFIG_TARGET)
-        _need(len(config_mounts) == 1, "self-host TLS consumer refused")
-        config_mount = config_mounts[0]
-        _need(config_mount.get("Destination") == CONFIG_TARGET
-              and config_mount.get("Type") == "bind" and config_mount.get("RW") is False
-              and isinstance(config_mount.get("Source"), str)
-              and posixpath.isabs(config_mount["Source"]), "self-host TLS consumer refused")
+        for target in REPOSITORY_MOUNTS:
+            repository_mounts = _mounts_beneath(mounts, "Destination", target)
+            _need(len(repository_mounts) == 1, "self-host TLS consumer refused")
+            repository_mount = repository_mounts[0]
+            _need(repository_mount.get("Destination") == target
+                  and repository_mount.get("Type") == "bind" and repository_mount.get("RW") is False
+                  and isinstance(repository_mount.get("Source"), str)
+                  and posixpath.isabs(repository_mount["Source"]), "self-host TLS consumer refused")
         network = _required(container, "NetworkSettings", "self-host TLS consumer refused")
         published = _required(network, "Ports", "self-host TLS consumer refused")
         _need(isinstance(published, dict), "self-host TLS consumer refused")
@@ -506,11 +515,10 @@ def _compose_model(root: str, project: str, compose_args: list[str], deadline: f
               "self-host TLS model refused")
         validate_model(model)
         service = model["services"]["coturn"]
-        config_mounts = [mount for mount in service["volumes"]
-                         if isinstance(mount, dict) and mount.get("target") == CONFIG_TARGET]
-        expected_source = os.path.join(root, CONFIG_SOURCE_SUFFIX)
-        _need(len(config_mounts) == 1 and config_mounts[0].get("source") == expected_source,
-              "self-host TLS model refused")
+        for target, suffix in REPOSITORY_MOUNTS.items():
+            repository_mount = _mounts_beneath(service["volumes"], "target", target)[0]
+            _need(repository_mount.get("source") == os.path.join(root, suffix),
+                  "self-host TLS model refused")
         return model
     except TLSRefusalError:
         raise
@@ -537,11 +545,10 @@ def _selected_container(root: str, project: str, compose_args: list[str], deadli
         _refuse("self-host TLS consumer unavailable")
     validate_container(container, project)
     mounts = container["Mounts"]
-    config_mounts = [mount for mount in mounts
-                     if isinstance(mount, dict) and mount.get("Destination") == CONFIG_TARGET]
-    expected_source = os.path.join(root, CONFIG_SOURCE_SUFFIX)
-    _need(len(config_mounts) == 1 and config_mounts[0].get("Source") == expected_source,
-          "self-host TLS consumer refused")
+    for target, suffix in REPOSITORY_MOUNTS.items():
+        repository_mount = _mounts_beneath(mounts, "Destination", target)[0]
+        _need(repository_mount.get("Source") == os.path.join(root, suffix),
+              "self-host TLS consumer refused")
     return container
 
 

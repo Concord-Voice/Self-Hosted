@@ -113,9 +113,9 @@ It prints the union of supported operations from both surfaces and the
 `verify-openapi-coverage` CI job checks it against the router in both drift
 directions, so it cannot fall behind the way this table can.
 
-Counts measured on 2026-11-18: 305 operations use 27 tags in `openapi.yaml`
+Counts measured on 2026-12-02: 308 operations use 27 tags in `openapi.yaml`
 (24 tags are declared in its top-level list), plus 4 `Admin Metrics` operations
-in `admin-metrics.openapi.yaml`: 309 supported operations across both surfaces.
+in `admin-metrics.openapi.yaml`: 312 supported operations across both surfaces.
 
 | Tag | Ops | Representative paths | Auth |
 | --- | ---: | --- | --- |
@@ -126,8 +126,8 @@ in `admin-metrics.openapi.yaml`: 309 supported operations across both surfaces.
 | Servers | 22 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
 | Members | 12 | `/servers/{id}/members`, `/servers/{id}/members/{userId}`, `/servers/{id}/bans`, `/servers/{id}/member-public-keys` | Bearer |
 | Invites | 7 | `/servers/{id}/invites`, `/invites/join`, `/invites/{code}`, `/invites/{code}/{icon,preview}` | Mixed — preview/icon public, the rest Bearer |
-| Channels | 14 | `/channels`, `/channels/{id}`, `/channels/{id}/{read,overrides}` | Bearer |
-| ChannelGroups | 8 | `/servers/{id}/channel-groups`, `/categories/{id}/overrides`, `/categories/{id}/overrides/{override_id}` | Bearer |
+| Channels | 15 | `/channels`, `/channels/{id}`, `/channels/{id}/{read,overrides}`, `/channels/{id}/overrides/effective` | Bearer. Channel overrides, and their effective-permissions read: Manage Channels at server scope, or Manage Channel Permissions (bit 30) on the channel under the delegation rules (#452). PATCH and DELETE `/channels/{id}`: Manage Channels on the channel; a category move also needs it at server scope |
+| ChannelGroups | 9 | `/servers/{id}/channel-groups`, `/categories/{id}/overrides`, `/categories/{id}/overrides/{override_id}`, `/categories/{id}/overrides/effective` | Bearer. Category overrides, and their effective-permissions read, stay server-scope Manage Channels |
 | Messages | 13 | `/channels/{id}/messages`, `/channels/{id}/messages/bulk`, `/channels/{id}/pins`, `/messages/{id}` | Bearer |
 | DM | 31 | `/dm/conversations`, `/dm/conversations/{personal,group}`, `/dm/conversations/{id}/{hide,clear}`, `/dm/conversations/{id}/{messages,members,keys,read}` | Bearer |
 | Direct Messages | 2 | `/dm/conversations/{id}/members/{userId}` | Bearer — a stray tag spelling of `DM` in the spec, listed so the row count reconciles |

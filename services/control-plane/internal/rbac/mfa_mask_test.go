@@ -27,9 +27,10 @@ var (
 	offMask        = rbac.MFAMask{}
 )
 
-// concreteMinusDangerous is 0x7FFFFFFF &^ 0x4200419B: what an unenrolled
-// Administrator (or owner) keeps on an enforcing server.
-const concreteMinusDangerous = rbac.Permission(0x3DFFBE64)
+// concreteMinusDangerous is 0xE7FFFFFFF &^ 0x4200419B: what an unenrolled
+// Administrator (or owner) keeps on an enforcing server, the any-rank bits
+// 33-35 included.
+const concreteMinusDangerous = rbac.Permission(0xE3DFFBE64)
 
 // U1 (table). Kills: EXPAND removed (the Administrator rows lose every
 // concrete bit), Dangerous applied before EXPAND (EXPAND re-adds them), bit 62
@@ -51,7 +52,7 @@ func TestMFAMaskApplyTable(t *testing.T) {
 		{"unenrolled Administrator is expanded, then masked", unenrolledMask, rbac.PermAdministrator, concreteMinusDangerous},
 		{"unenrolled Administrator role over @all", unenrolledMask, 0x400000001ce3be00, concreteMinusDangerous},
 		{"undefined bits pass through the expansion", unenrolledMask, rbac.PermAdministrator | 1<<40, concreteMinusDangerous | 1<<40},
-		{"undefined bits pass through without bit 62", unenrolledMask, rbac.PermKick | 1<<33, 1 << 33},
+		{"undefined bits pass through without bit 62", unenrolledMask, rbac.PermKick | 1<<40, 1 << 40},
 		{"zero stays zero", unenrolledMask, 0, 0},
 		{"every dangerous bit alone is removed", unenrolledMask, rbac.DangerousPermissions, 0},
 	}
@@ -94,7 +95,7 @@ func concreteBits() []rbac.Permission {
 // concrete bit.
 func TestMFAMaskApplyPreservesEveryNonDangerousBit(t *testing.T) {
 	bits := concreteBits()
-	require.Len(t, bits, 31)
+	require.Len(t, bits, 34)
 	for i := 0; i < 2000; i++ {
 		raw := derivedRaw("I1", i)
 		if i%2 == 0 {
@@ -129,7 +130,7 @@ func TestMFAMaskApplyIsIdempotent(t *testing.T) {
 // U3. Pins both constants and their bit lists.
 func TestMFAMaskConstantsArePinned(t *testing.T) {
 	assert.Equal(t, rbac.Permission(0x4200419B), rbac.DangerousPermissions)
-	assert.Equal(t, rbac.Permission(0x7FFFFFFF), rbac.ConcretePermissions)
+	assert.Equal(t, rbac.Permission(0xE7FFFFFFF), rbac.ConcretePermissions)
 	var dangerousBits []int
 	for i := 0; i < 64; i++ {
 		if rbac.DangerousPermissions&(rbac.Permission(1)<<i) != 0 {

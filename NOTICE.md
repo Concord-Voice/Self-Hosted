@@ -3,7 +3,7 @@
 **Generated:** 2026-10-30
 **MinIO distribution addendum updated:** 2026-09-27
 **Admin portal family added:** 2026-08-28
-**Concord Voice License:** [Concord Voice Source License 1.0 (CVSL 1.0)](./LICENSE) → AGPL-3.0-or-later on 2030-02-15
+**Concord Voice License:** [Concord Voice Source License 1.1 (CVSL 1.1)](./LICENSE) → AGPL-3.0-or-later on 2030-02-15
 **Audit reference:** [docs/legal/dependency-license-audit.md](docs/legal/dependency-license-audit.md)
 
 This NOTICE file lists the third-party open-source software used by Concord
@@ -13,7 +13,7 @@ contributions of these projects to the Concord Voice platform.
 
 ## Summary
 
-Concord Voice distributes 212 third-party software components across its three
+Concord Voice distributes 207 third-party software components across its three
 CVSL application artifact families:
 
 - **61** Go modules linked into the control-plane runtime binaries. The image
@@ -21,14 +21,14 @@ CVSL application artifact families:
   `mfa-rekey` (`services/control-plane/Dockerfile:39-41,57-59`) — and the table
   is the union of what all three link. The image also carries the admin portal
   bundle below, so it is not Go-only.
-- **145** npm packages in the media-plane production bundle
+- **140** npm packages in the media-plane production bundle
 - **6** npm packages in the admin portal production bundle (`client/admin`),
   compiled by the `admin-ui-builder` stage and copied into the control-plane
   runtime image at `/admin-ui` (`services/control-plane/Dockerfile:8,66`)
 
 (Counts exclude Concord Voice's own private packages — `@concordvoice/media-plane`
 and `@concordvoice/admin` — and the local stub override
-`node-domexception-stub`. Those are first-party components, not third-party
+`node-domexception-stub`, and `@concordvoice/mediasoup-tar-compat`. Those are first-party components, not third-party
 attributions. The separately distributed MinIO server image described below is
 also excluded from this linked/bundled application dependency count.)
 
@@ -39,21 +39,21 @@ attributes it.
 
 Application-dependency license distribution:
 
-| License family | Share | Compatible with CVSL 1.0 + AGPL-3.0 |
+| License family | Share | Compatible with CVSL 1.1 + AGPL-3.0 |
 |---|---|---|
-| MIT | 76.9% (163) | ✓ |
-| Apache-2.0 | 7.5% (16) | ✓ |
-| BSD-3-Clause | 6.6% (14) | ✓ |
-| ISC | 4.2% (9) | ✓ |
+| MIT | 78.3% (162) | ✓ |
+| Apache-2.0 | 7.7% (16) | ✓ |
+| BSD-3-Clause | 6.8% (14) | ✓ |
+| ISC | 3.9% (8) | ✓ |
 | BSD-2-Clause | 2.4% (5) | ✓ |
-| BlueOak-1.0.0 | 1.9% (4) | ✓ |
+| BlueOak-1.0.0 | 0.5% (1) | ✓ |
 | Unlicense | 0.5% (1) | ✓ |
 | MPL-2.0 (build-time only) | not in the count above | ✓ |
 | CC-BY-3.0 / CC-BY-4.0 (build-data only) | not in the count above | ✓ (attribution required) |
 
-Shares are exact counts over the 212 components tabulated below, not estimates.
+Shares are exact counts over the 207 components tabulated below, not estimates.
 The final two rows cover build-time and build-data dependencies, which are not
-part of that 212 and therefore carry no share of it; see
+part of that 207 and therefore carry no share of it; see
 [docs/legal/dependency-license-audit.md](docs/legal/dependency-license-audit.md)
 for their treatment.
 
@@ -61,7 +61,7 @@ No GPL, AGPL, SSPL, BUSL, Elastic License, Commons Clause, or other strong
 copyleft / non-commercial dependency is linked into or bundled with the three
 CVSL application artifact families counted above. Concord's separately
 distributed MinIO server image is an AGPL-3.0-or-later upstream program and is
-recorded separately below; it is not part of the 212-component count.
+recorded separately below; it is not part of the 207-component count.
 
 ## License Texts
 
@@ -102,16 +102,16 @@ shipped `node_modules`.
 Concord distributes a standalone MinIO server derived from the upstream release
 below. The derivative applies a bounded dependency patch to `go.mod` and
 `go.sum`; it is not linked into a Concord application binary and is not
-relicensed under CVSL 1.0.
+relicensed under CVSL 1.1.
 
 | Item | Recorded value |
 | --- | --- |
 | Upstream release | `RELEASE.2025-10-15T17-29-55Z` |
 | Upstream commit | `9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a` |
-| Derivative commit | `823f9aa2bd624e7fa0bcc2217c4174d9ed6e1c8a` |
+| Derivative commit | `083ea5733a2d4e5bf086b662d069c845f7240e09` |
 | Upstream license | AGPL-3.0-or-later |
-| Runtime package | `ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62` |
-| Corresponding-source package | `ghcr.io/concord-voice/minio-source:RELEASE.2025-10-15T17-29-55Z.CONCORD.823f9aa2bd62` |
+| Runtime package | `ghcr.io/concord-voice/minio:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` |
+| Corresponding-source package | `ghcr.io/concord-voice/minio-source:RELEASE.2025-10-15T17-29-55Z.CONCORD.083ea5733a2d` |
 
 The corresponding-source package contains the derivative source archive and
 checksum, the dependency patch and checksum, `go.mod` and `go.sum` checksums,
@@ -194,7 +194,7 @@ current tree rather than a guarantee.
 | github.com/vmihailenco/tagparser/v2 | v2.0.0 | BSD-2-Clause |
 | github.com/x448/float16 | v0.8.4 | MIT |
 | github.com/zeebo/xxh3 | v1.1.0 | BSD-2-Clause |
-| go.mongodb.org/mongo-driver/v2 | v2.10.0 | Apache-2.0 |
+| go.mongodb.org/mongo-driver/v2 | v2.10.1 | Apache-2.0 |
 | go.uber.org/atomic | v1.12.0 | MIT |
 | go.yaml.in/yaml/v3 | v3.0.6 | MIT |
 | golang.org/x/crypto | v0.59.0 | BSD-3-Clause |
@@ -218,7 +218,6 @@ bundle (services/media-plane):
 |---|---|---|---|
 | @colors/colors | 1.6.0 | MIT | https://github.com/DABH/colors.js |
 | @dabh/diagnostics | 2.0.8 | MIT | https://github.com/DABH/diagnostics |
-| @isaacs/fs-minipass | 4.0.1 | ISC | https://github.com/npm/fs-minipass |
 | @redis/bloom | 6.3.0 | MIT | https://github.com/redis/node-redis |
 | @redis/client | 6.3.0 | MIT | https://github.com/redis/node-redis |
 | @redis/json | 6.3.0 | MIT | https://github.com/redis/node-redis |
@@ -238,7 +237,6 @@ bundle (services/media-plane):
 | bytes | 3.1.2 | MIT | https://github.com/visionmedia/bytes.js |
 | call-bind-apply-helpers | 1.0.2 | MIT | https://github.com/ljharb/call-bind-apply-helpers |
 | call-bound | 1.0.4 | MIT | https://github.com/ljharb/call-bound |
-| chownr | 3.0.0 | BlueOak-1.0.0 | https://github.com/isaacs/chownr |
 | color-convert | 3.1.3 | MIT | https://github.com/Qix-/color-convert |
 | color-name | 2.1.0 | MIT | https://github.com/colorjs/color-name |
 | color-string | 2.1.4 | MIT | https://github.com/Qix-/color-string |
@@ -305,8 +303,6 @@ bundle (services/media-plane):
 | mime-db | 1.54.0 | MIT | https://github.com/jshttp/mime-db |
 | mime-types | 2.1.35 | MIT | https://github.com/jshttp/mime-types |
 | mime-types | 3.0.2 | MIT | https://github.com/jshttp/mime-types |
-| minipass | 7.1.3 | BlueOak-1.0.0 | https://github.com/isaacs/minipass |
-| minizlib | 3.1.0 | MIT | https://github.com/isaacs/minizlib |
 | ms | 2.1.3 | MIT | https://github.com/vercel/ms |
 | nats | 2.29.3 | Apache-2.0 | https://github.com/nats-io/nats.node |
 | negotiator | 0.6.3 | MIT | https://github.com/jshttp/negotiator |
@@ -345,7 +341,7 @@ bundle (services/media-plane):
 | statuses | 2.0.2 | MIT | https://github.com/jshttp/statuses |
 | string_decoder | 1.3.0 | MIT | https://github.com/nodejs/string_decoder |
 | supports-color | 11.0.0 | MIT | https://github.com/chalk/supports-color |
-| tar | 7.5.22 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
+| tar | 8.0.5 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
 | text-hex | 1.0.0 | MIT | https://github.com/3rd-Eden/text-hex |
 | toidentifier | 1.0.1 | MIT | https://github.com/component/toidentifier |
 | triple-beam | 1.4.1 | MIT | https://github.com/winstonjs/triple-beam |
@@ -360,7 +356,6 @@ bundle (services/media-plane):
 | winston | 3.19.0 | MIT | https://github.com/winstonjs/winston |
 | wrappy | 1.0.2 | ISC | https://github.com/npm/wrappy |
 | ws | 8.21.3 | MIT | https://github.com/websockets/ws |
-| yallist | 5.0.0 | BlueOak-1.0.0 | https://github.com/isaacs/yallist |
 
 ---
 
@@ -381,7 +376,7 @@ covering the other.
 |---|---|---|---|
 | @types/react | 19.3.0 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | csstype | 3.2.3 | MIT | https://github.com/frenic/csstype |
-| lucide-react | 1.61.0 | ISC | https://github.com/lucide-icons/lucide |
+| lucide-react | 1.78.0 | ISC | https://github.com/lucide-icons/lucide |
 | react-dom | 19.3.1 | MIT | https://github.com/react/react |
 | react | 19.3.1 | MIT | https://github.com/react/react |
 | scheduler | 0.28.0 | MIT | https://github.com/react/react |

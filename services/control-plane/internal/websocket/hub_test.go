@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2260,7 +2261,7 @@ func TestRespondPersistMessageError(t *testing.T) {
 		hub.clients[client.ID] = client
 		deadline := time.Now().UTC().Add(time.Hour)
 
-		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, "", &deadline))
+		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, uuid.New(), "", &deadline))
 		response := readClientMsg(t, client)
 		data := response["data"].(map[string]interface{})
 		assert.Equal(t, "member_timed_out", data["code"])
@@ -2273,7 +2274,7 @@ func TestRespondPersistMessageError(t *testing.T) {
 		client := newTestClient(hub, uuid.New())
 		hub.clients[client.ID] = client
 
-		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, errMsgFailedSaveMessage, nil))
+		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, uuid.New(), errMsgFailedSaveMessage, nil))
 		response := readClientMsg(t, client)
 		data := response["data"].(map[string]interface{})
 		assert.Equal(t, errMsgFailedSaveMessage, data[keyMessage])
@@ -2284,7 +2285,7 @@ func TestRespondPersistMessageError(t *testing.T) {
 		client := newTestClient(hub, uuid.New())
 		hub.clients[client.ID] = client
 
-		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, reservationquota.Code, nil))
+		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, uuid.New(), reservationquota.Code, nil))
 		response := readClientMsg(t, client)
 		data := response["data"].(map[string]interface{})
 		assert.Equal(t, reservationquota.Code, data["code"])
@@ -2292,8 +2293,38 @@ func TestRespondPersistMessageError(t *testing.T) {
 	})
 
 	t.Run("empty result continues", func(t *testing.T) {
-		assert.False(t, newMinimalHub().respondPersistMessageError(IncomingMessage{}, "", nil))
+		assert.False(t, newMinimalHub().respondPersistMessageError(IncomingMessage{}, uuid.Nil, "", nil))
 	})
+}
+
+func TestCapacityErrorData(t *testing.T) {
+	scopeID := uuid.New()
+
+	for _, test := range []struct {
+		name     string
+		nonce    string
+		scopeKey string
+		valid    bool
+	}{
+		{name: "channel valid nonce", nonce: "channel-nonce", scopeKey: keyChannelID, valid: true},
+		{name: "conversation valid nonce", nonce: "conversation-nonce", scopeKey: keyConversationID, valid: true},
+		{name: "missing nonce", scopeKey: keyChannelID},
+		{name: "oversized nonce", nonce: strings.Repeat("n", 129), scopeKey: keyConversationID},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := capacityErrorData(test.nonce, test.scopeKey, scopeID)
+
+			assert.Equal(t, reservationquota.Message, data[keyMessage])
+			if test.valid {
+				assert.Equal(t, test.nonce, data[keyNonce])
+				assert.Equal(t, scopeID.String(), data[test.scopeKey])
+				return
+			}
+			assert.NotContains(t, data, keyNonce)
+			assert.NotContains(t, data, keyChannelID)
+			assert.NotContains(t, data, keyConversationID)
+		})
+	}
 }
 
 // --- sendErrorWithData tests ---

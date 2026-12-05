@@ -582,6 +582,25 @@ func TestServerMove_HierarchyCrossNoGrant_Audited(t *testing.T) {
 	assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "hierarchy_crossed"))
 }
 
+// TestServerMove_BelowMoveHiddenDestination_WritesGrant: a mover ranked BELOW the
+// target moves it into a destination the target cannot see. No any-rank verdict
+// applies, so the move succeeds and the temporary grant row is written (D-P27).
+func TestServerMove_BelowMoveHiddenDestination_WritesGrant(t *testing.T) {
+	f := newMoveFixture(t, "mvc_below_grant", true)
+	senior := f.ts.CreateTestRole(t, f.serverID, "Senior", 10, int64(rbac.PermMoveMembers))
+	f.ts.AssignRoleToUser(t, f.serverID, f.target.ID, senior)
+	hideVoiceChannel(t, f.ts, f.serverID, f.to)
+	// A USER override beats the @all role deny; the fixture's role allow cannot.
+	f.ts.CreateChannelOverride(t, f.to, "user", f.mover.ID, int64(rbac.PermViewVoiceChannels|rbac.PermJoinVoice|rbac.PermSpeak), 0)
+	require.False(t, moveTempOverrideExists(t, f.ts, f.to, f.target.ID), "precondition: no grant yet")
+
+	code, body := f.move(t, f.mover, f.target.ID, f.to)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.True(t, moveTempOverrideExists(t, f.ts, f.to, f.target.ID), "a Below move into a hidden destination must write the temporary grant")
+	assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "temporary_grant"))
+	assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "hierarchy_crossed"))
+}
+
 func TestServerMove_OwnerWithChannelDeny_Succeeds(t *testing.T) {
 	f := newMoveFixture(t, "mvc_ownerdeny", false)
 	f.ts.CreateChannelOverride(t, f.to, "user", f.owner.ID, 0,

@@ -332,6 +332,14 @@ export interface Participant {
   producerCopies: Map<string, number>;
   /** Subset of `pendingConsumeKeys` reserved as duplicates of a held producer. */
   pendingDuplicateKeys: Set<string>;
+  /**
+   * Committed duplicates whose server-recorded source is not eligible for the
+   * expanded Frames PiP allowance (`mic` / `camera`). Kept separately so screen
+   * copies cannot spend capacity reserved for Frames PiP.
+   */
+  nonFramesDuplicateConsumers: number;
+  /** Non-Frames subset of `pendingDuplicateKeys`, with the same lifecycle. */
+  pendingNonFramesDuplicateKeys: Set<string>;
   // ── Per-user media entitlement (#1300) ─────────────────────────────────
   /**
    * Subscription tier label — server-authoritative (#1300, never
@@ -709,6 +717,19 @@ export const MAX_DUPLICATE_CONSUMERS_PER_PARTICIPANT =
   MAX_SERVER_VOICE_PARTICIPANTS +
   ABSOLUTE_VIDEO_PUBLISHER_CEILING +
   (PIP_RECV_TRANSPORTS_PER_PARTICIPANT - 1);
+
+/**
+ * Duplicate budget for sources that Frames PiP does not copy. This preserves
+ * the original bounded allowance for screen PiP replacement overlap without
+ * letting screen or screen-audio copies spend the population-sized Frames
+ * budget above.
+ */
+export const MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT =
+  MAX_RECV_TRANSPORTS_PER_PARTICIPANT - 1;
+
+function usesFramesPipDuplicateBudget(source: unknown): boolean {
+  return source === 'mic' || source === 'camera';
+}
 
 /**
  * Absolute participant consumer ceiling. A maximally populated channel can
@@ -2529,6 +2550,8 @@ export class RoomManager {
       pendingConsumeKeys: new Set(),
       producerCopies: new Map(),
       pendingDuplicateKeys: new Set(),
+      nonFramesDuplicateConsumers: 0,
+      pendingNonFramesDuplicateKeys: new Set(),
       rtpCapabilities: rtpCapabilities ?? null,
       joinedAt: new Date(),
       serverMuted: false,
@@ -3085,6 +3108,7 @@ export class RoomManager {
     }
     participant.consumers.clear();
     participant.producerCopies.clear();
+    participant.nonFramesDuplicateConsumers = 0;
     // Fourth consumer-removal convergence point (#2032): every consumer just
     // went away, so the whole dedupe index goes with them.
     participant.consumersByKey.clear();
@@ -4571,6 +4595,7 @@ export class RoomManager {
     producerId: string
   ): void {
     const wasPendingDuplicate = participant.pendingDuplicateKeys.delete(key);
+    participant.pendingNonFramesDuplicateKeys.delete(key);
     participant.pendingConsumeKeys.delete(key);
     if (!wasPendingDuplicate && !participant.producerCopies.has(producerId)) {
       this.promotePendingConsumerToPrimary(participant, producerId);
@@ -4649,7 +4674,7 @@ export class RoomManager {
       return describeConsumer(alreadyConsuming, producerId, producerUserId, producerEntry.source);
     }
 
-    this.reserveConsumerSlot(consumer, key, producerId);
+    this.reserveConsumerSlot(consumer, key, producerId, producerEntry.source);
 
     // Create consumer on the specified (or default) recv transport
     let newConsumer: Consumer;
@@ -4683,8 +4708,7 @@ export class RoomManager {
       this.ensureProducerOpenDuringConsume(producerEntry.producer, newConsumer);
       consumer.consumers.set(newConsumer.id, newConsumer);
       consumer.consumersByKey.set(key, newConsumer.id);
-      consumer.producerCopies.set(producerId, (consumer.producerCopies.get(producerId) ?? 0) + 1);
-      this.markPendingConsumersDuplicate(consumer, producerId);
+      this.commitConsumerCopy(consumer, producerId, producerEntry.source);
       // Register cleanup before the awaits below so a close during priority or
       // layer setup also releases the per-producer copy reservation.
       newConsumer.on('transportclose', () => {
@@ -6310,7 +6334,8 @@ export class RoomManager {
   private reserveConsumerSlot(
     participant: Participant,
     key: string,
-    producerId: string
+    producerId: string,
+    source: MediaSource
   ): void {
     if (participant.pendingConsumeKeys.has(key)) {
       throw new Error('consume_in_progress');
@@ -6352,14 +6377,39 @@ export class RoomManager {
       );
     }
 
+    if (
+      isDuplicate &&
+      !usesFramesPipDuplicateBudget(source) &&
+      participant.nonFramesDuplicateConsumers + participant.pendingNonFramesDuplicateKeys.size >=
+        MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT
+    ) {
+      throw new Error(
+        `Non-Frames duplicate consumer limit reached (max ${MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT})`
+      );
+    }
+
     participant.pendingConsumeKeys.add(key);
-    if (isDuplicate) participant.pendingDuplicateKeys.add(key);
+    if (isDuplicate) {
+      participant.pendingDuplicateKeys.add(key);
+      if (!usesFramesPipDuplicateBudget(source)) {
+        participant.pendingNonFramesDuplicateKeys.add(key);
+      }
+    }
   }
 
   /** Remove one committed consumer and its `producerCopies` count, once. */
   private releaseConsumerEntry(participant: Participant, consumerId: string, producerId: string): void {
-    if (!participant.consumers.delete(consumerId)) return;
+    const consumer = participant.consumers.get(consumerId);
+    if (!consumer || !participant.consumers.delete(consumerId)) return;
     const copies = participant.producerCopies.get(producerId) ?? 0;
+    if (copies > 1 && !usesFramesPipDuplicateBudget(consumer.appData.source)) {
+      if (participant.nonFramesDuplicateConsumers > 0) {
+        participant.nonFramesDuplicateConsumers -= 1;
+      } else {
+        // An unpaired release means some path skipped the increment; surface it.
+        logger.warn('Non-Frames duplicate counter underflow', { producerId });
+      }
+    }
     if (copies <= 1) {
       participant.producerCopies.delete(producerId);
       this.promotePendingConsumerToPrimary(participant, producerId);
@@ -6367,11 +6417,30 @@ export class RoomManager {
     else participant.producerCopies.set(producerId, copies - 1);
   }
 
+  /** Count one committed copy of `producerId`, including its non-Frames duplicate share. */
+  private commitConsumerCopy(participant: Participant, producerId: string, source: MediaSource): void {
+    const committedCopies = participant.producerCopies.get(producerId) ?? 0;
+    participant.producerCopies.set(producerId, committedCopies + 1);
+    if (committedCopies > 0 && !usesFramesPipDuplicateBudget(source)) {
+      participant.nonFramesDuplicateConsumers += 1;
+    }
+    this.markPendingConsumersDuplicate(participant, producerId, source);
+  }
+
   /** A committed copy makes every still-pending copy of that producer a duplicate. */
-  private markPendingConsumersDuplicate(participant: Participant, producerId: string): void {
+  private markPendingConsumersDuplicate(
+    participant: Participant,
+    producerId: string,
+    source: MediaSource
+  ): void {
     for (const transportId of participant.recvTransports.keys()) {
       const key = consumerKey(producerId, transportId);
-      if (participant.pendingConsumeKeys.has(key)) participant.pendingDuplicateKeys.add(key);
+      if (participant.pendingConsumeKeys.has(key)) {
+        participant.pendingDuplicateKeys.add(key);
+        if (!usesFramesPipDuplicateBudget(source)) {
+          participant.pendingNonFramesDuplicateKeys.add(key);
+        }
+      }
     }
   }
 
@@ -6380,7 +6449,10 @@ export class RoomManager {
     if (participant.producerCopies.has(producerId)) return;
     for (const transportId of participant.recvTransports.keys()) {
       const key = consumerKey(producerId, transportId);
-      if (participant.pendingDuplicateKeys.delete(key)) return;
+      if (participant.pendingDuplicateKeys.delete(key)) {
+        participant.pendingNonFramesDuplicateKeys.delete(key);
+        return;
+      }
     }
   }
 

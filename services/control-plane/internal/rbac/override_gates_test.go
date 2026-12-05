@@ -156,15 +156,21 @@ func ogClassify(w *httptest.ResponseRecorder) string {
 	return classifyRoleGate(roleGateRoute{okStatus: http.StatusOK}, w)
 }
 
-// After #452 PR 1 no dangerous-grant bit (62, 25, 4) is in the override
-// catalog, so the dangerous-action gate cannot fire through the override
-// routes: the catalog refuses those bits first. These helpers assert that
-// refusal, and that the catalog's own dangerous bits (3, 14) pass ungated.
+// After #452 PR 1 the dangerous-grant bits 62, 25 and 4 are not in the
+// override catalog, so the gate cannot fire for them through the override
+// routes: the catalog refuses those bits first. Bits 33-35 are catalog bits and
+// reach the request arm (D-P3; any_rank_gate_integration_test.go).
+// These helpers assert that refusal, and that the catalog's own dangerous bits
+// (3, 14, 30) pass ungated.
 var (
 	ogGrantBits = []int64{
 		int64(rbac.PermManageCryptoRotation), int64(rbac.PermAdministrator), int64(rbac.PermManageDevResources),
 	}
-	ogCatalogDangerousBits = []int64{int64(rbac.PermManageChannels), int64(rbac.PermManageAllMessages)}
+	// Bit 30 (Manage Channel Permissions) is in DangerousPermissions and, since
+	// #452 PR 2, in the catalog, so it reaches the gate as a catalog bit.
+	ogCatalogDangerousBits = []int64{
+		int64(rbac.PermManageChannels), int64(rbac.PermManageAllMessages), int64(rbac.PermManageChannelPermissions),
+	}
 )
 
 // ogAssertGrantBitsRefused sends each dangerous-grant bit as an allow, with
@@ -312,10 +318,10 @@ func TestOverrideGate_BudgetIsNeverChargedAfterTheCatalogRefusal(t *testing.T) {
 
 // Over a row already holding a catalog dangerous allow, re-sending it, adding
 // a deny (even a dangerous one), removing a deny and adding a non-dangerous
-// allow are all ungated on an enforcing server with no code. Adding a
-// dangerous-grant bit is refused by the catalog (the gate cannot fire through
-// these routes after #452 PR 1: no dangerous-grant bit is in the catalog), and
-// the existing row is untouched.
+// allow are all ungated on an enforcing server with no code. Adding one of the
+// dangerous-grant bits 62, 25 and 4 is refused by the catalog (the gate cannot
+// fire for them through these routes after #452 PR 1; bits 33-35 reach the
+// request arm), and the existing row is untouched.
 // Kills: the catalog check removed (the grant bit lands over the row).
 func TestOverrideGate_AddingADangerousGrantBitIsRefusedByTheCatalog(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
@@ -415,10 +421,12 @@ func TestOverrideGate_RS5InTheTransaction(t *testing.T) {
 // The category forced-retry pin (§14.9, A-1). A synced child added between
 // withStableSyncedCategoryAuthority's preflight and its locked re-read forces
 // errCategorySyncSetChanged on attempt 1, which returns before write, so only
-// attempt 2 writes. The gate cannot fire through this route after #452 PR 1
-// (no dangerous-grant bit is in the override catalog), so the verifier never
-// runs: a catalog dangerous allow commits on the retry with no code, and a
-// dangerous-grant bit is refused by the catalog with the token unspent.
+// attempt 2 writes. The gate cannot fire through this route for bits 62, 25
+// and 4 after #452 PR 1 (the override catalog refuses them), so the verifier
+// never runs here: a catalog dangerous allow commits on the retry with no code,
+// and bit 62 is refused by the catalog with the token unspent. Bits 33-35
+// reach the request arm; their forced-retry pin is in
+// TestAnyRankGate_OverrideRequestArmPins.
 // Kills: the set comparison moved after write in
 // withStableSyncedCategoryAuthority (no retry); the catalog check removed (the
 // grant bit lands or reaches the verifier).
@@ -480,8 +488,8 @@ func TestOverrideGate_FlipWaitsForTheGate(t *testing.T) {
 	hook, hookedDB := stmthook.Open(t)
 	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
 	firstWrite := map[string]string{
-		"UpsertChannelOverride":  `(id, channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)`,
-		"UpsertCategoryOverride": `INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny)`,
+		"UpsertChannelOverride":  `(id, channel_id, target_type, target_id, allow, deny, inactive_any_rank, is_temporary, temporary_reason, granted_at)`,
+		"UpsertCategoryOverride": `INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny, inactive_any_rank)`,
 	}
 	for _, r := range overrideGateRoutes() {
 		t.Run(r.name, func(t *testing.T) {
@@ -510,9 +518,11 @@ func TestOverrideGate_FlipWaitsForTheGate(t *testing.T) {
 }
 
 // Converted from the gate's prior-allow read under a concurrent delete: that
-// lock ordering cannot be exercised because the gate cannot fire through the
-// override routes after #452 PR 1 (no dangerous-grant bit is in the override
-// catalog). While another transaction holds a delete of the seeded catalog row
+// lock ordering cannot be exercised with bits 62, 25 and 4, because the gate
+// cannot fire for them through the override routes after #452 PR 1 (the
+// override catalog refuses them). Bits 33-35 reach the request arm, and
+// TestAnyRankGate_OverrideRequestArmPins pins the ordering with them.
+// While another transaction holds a delete of the seeded catalog row
 // open, a grant bit is refused by the catalog at once, without waiting on that
 // lock; after the delete commits, the catalog's dangerous bits land with no code.
 // Kills: the catalog check removed (the grant bit lands or waits on the row).
@@ -587,9 +597,10 @@ func ogOverrideSnapshot(t *testing.T, ts *testhelpers.TestServer, f ogFixture) [
 }
 
 // The category upsert's sync copy rewrites every synced child from every
-// category row. The gate (and its copy arm) cannot fire through this route
-// after #452 PR 1: no dangerous-grant bit is in the override catalog, so the
-// copy can only restore a catalog dangerous allow, which is ungated. Here the
+// category row. The gate cannot fire through this route for bits 62, 25 and
+// 4, which the catalog refuses (#452 PR 1). Bits 33-35 reach the request arm
+// (D-P3), but the copy arm never prompts for them (LF), so a copy that
+// restores a catalog dangerous allow is ungated. Here the
 // child diverged from the category by losing a target's dangerous allow. An
 // edit carrying a dangerous-grant bit is refused by the catalog and writes
 // neither the category row nor the child; an edit without one lands with no

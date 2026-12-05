@@ -671,6 +671,28 @@ func TestPreCheckRoleMutation_Verdicts(t *testing.T) {
 	}
 }
 
+// The pre-check's escalation half reads the actor's permissions MASKED, so an
+// Administrator through a role is exempt only while bit 62 survives the mask:
+// unenrolled on an enforcing server it loses bit 62 and is denied a dangerous
+// bit (Manage Channels) early, as the authoritative guard would deny it. Kills:
+// the pre-check comparing raw ActorBasePermissions (bit 62 intact, so the
+// exemption passes it), which no HTTP test sees because the guard re-decides.
+func TestPreCheckRoleMutation_MaskedAdministratorIsNotExempt(t *testing.T) {
+	f := newGuardFixture(t)
+	f.grantActorRole(t, 5, PermAdministrator)
+	below := f.createRole(t, "below", 1, 0)
+	ctx := context.Background()
+
+	require.NoError(t,
+		f.h.preCheckRoleMutation(ctx, f.serverID, f.actorID, below, confersRequested, int64(PermManageChannels)),
+		"control: a non-enforcing server leaves bit 62, so the Administrator is exempt")
+
+	guardExec(t, f.db, `UPDATE servers SET enforce_mfa_dangerous_actions = TRUE WHERE id = $1`, f.serverID)
+	require.ErrorIs(t,
+		f.h.preCheckRoleMutation(ctx, f.serverID, f.actorID, below, confersRequested, int64(PermManageChannels)),
+		errEscalationDenied)
+}
+
 // The one function in this file whose ERROR PATH IS THE SECURITY DECISION.
 //
 // On any fault the pre-check must return nil and let the authoritative

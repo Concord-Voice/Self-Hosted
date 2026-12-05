@@ -25,14 +25,15 @@ import (
 //   - ResolveEffectivePermissionsForChannelsFresh, the batched Go resolver;
 //   - GetVisibleChannelIDs, the per-server SQL channel list.
 //
-// Override rows come from each channel's type set (C_text on text and bulletin,
-// C_voice on voice) and, on text and bulletin, also from the union C: the
+// Override rows come from #452's catalog literals, which predate the any-rank
+// bits 33-35 (S): each channel's type set (C_text on text and
+// bulletin, C_voice on voice) and, on text and bulletin, also the union C. The
 // voice-only bits there are the inert residual I9 describes. Every state that
 // carries them is re-applied with them masked off and must give the same
 // verdict for every pair, so the residual is proven inert in all four
-// engines, not only equally handled by them. No drawn value
-// can carry bit 62: every draw is masked to one of the three catalog literals
-// (role bits to 0-30). The seed is fixed and every failure prints it.
+// engines, not only equally handled by them. No drawn value carries S or
+// bit 62: every draw is masked to one of those three literals (role bits to
+// 0-30). The seed is fixed and every failure prints it.
 const (
 	enginesAgreeSeed          uint64 = 452_2026_11_28
 	enginesAgreeIterations           = 160 // about 30 s under -race locally (two passes per state)
@@ -40,7 +41,7 @@ const (
 	enginesAgreeCustomRoles          = 3
 	enginesAgreeConcreteBits         = int64(0x7FFFFFFF) // bits 0-30
 	enginesAgreeBit62                = int64(1) << 62
-	enginesAgreeVoiceOnlyBits        = int64(0x103F0200) // C_voice &^ C_text
+	enginesAgreeVoiceOnlyBits        = catalogCVoice &^ catalogCText // #452's voice-only bits, without S
 )
 
 type enginesAgreeChannel struct {
@@ -121,8 +122,9 @@ func sparse(rng *rand.Rand, mask int64) int64 {
 	return rng.Int64() & rng.Int64() & mask
 }
 
-// draw builds one random state. Each override row's set is C_voice on voice;
-// on text and bulletin it is C_text or, half the time, the union C.
+// draw builds one random state. Each override row's set is #452's C_voice on
+// voice. On text and bulletin it is C_text or, half the time, #452's union C.
+// These are #452's literals, without S, so no draw carries S or bit 62.
 func (f *enginesAgreeFixture) draw(rng *rand.Rand) enginesAgreeState {
 	s := enginesAgreeState{rolePerms: map[string]int64{}, memberRoles: map[string][]string{}}
 	for _, roleID := range append([]string{f.everyone}, f.roles...) {

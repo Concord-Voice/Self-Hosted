@@ -45,7 +45,7 @@ repos:
         name: Test the bash heredoc-hang guard and its wiring (#3426)
         entry: scripts/test-check-bash-heredoc-hang.sh
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^(\.pre-commit-config\.yaml|scripts/(check|test-check)-bash-heredoc-hang\.sh)$'
         pass_filenames: false
 
@@ -53,14 +53,14 @@ repos:
         name: Go toolchain matches all Docker builders
         entry: python3 scripts/check-go-toolchain.py
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^(services/control-plane/(go\.mod|Dockerfile(?:\.(?:ops-agent|redis-auth-controller))?)|scripts/(?:test-)?check-go-toolchain\.py|\.pre-commit-config\.yaml)$'
         pass_filenames: false
       - id: test-go-toolchain-alignment
         name: Test Go toolchain guard (planted mismatches)
         entry: python3 scripts/test-check-go-toolchain.py
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^(scripts/(?:test-)?check-go-toolchain\.py|scripts/check-license-check-go-pin\.sh|\.github/workflows/license-check\.yml|\.pre-commit-config\.yaml)$'
         pass_filenames: false
 
@@ -223,7 +223,7 @@ repos:
         # and 10 (parser failure) still block.
         entry: bash -c 'scripts/security/check-self-hosted-runners.sh; rc=$?; [ "$rc" = "2" ] && exit 0 || exit $rc'
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         pass_filenames: false
         files: '^\.github/workflows/.*\.ya?ml$'
 
@@ -320,7 +320,7 @@ repos:
         name: workflow lint — workflow_call contract (permissions superset + secrets agree)
         entry: bash .github/scripts/lint-workflow-call-contract.sh .
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^(\.github/scripts/lint-workflow-call-contract\.sh|\.github/scripts/tests/lint-workflow-call-contract\.test\.sh|\.github/workflows/.*\.ya?ml)$'
         pass_filenames: false
 
@@ -328,7 +328,7 @@ repos:
         name: workflow lint self-test — workflow_call contract
         entry: bash .github/scripts/tests/lint-workflow-call-contract.test.sh
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^(\.github/scripts/lint-workflow-call-contract\.sh|\.github/scripts/tests/lint-workflow-call-contract\.test\.sh|\.github/workflows/.*\.ya?ml)$'
         pass_filenames: false
 
@@ -342,7 +342,7 @@ repos:
         entry: .github/scripts/lint-multisecret-andcheck.sh
         args: ['.github/workflows/']
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^\.github/workflows/.*\.ya?ml$'
         pass_filenames: false
 
@@ -444,7 +444,7 @@ repos:
         name: squawk (PostgreSQL migration lint)
         entry: squawk
         language: python
-        additional_dependencies: ['squawk-cli==2.71.0']
+        additional_dependencies: ['squawk-cli==2.74.0']
         files: '^services/control-plane/(migrations|internal/authority/store/migrations)/[0-9]{6}_[^/]+\.up\.sql$'
 
   # ── TypeScript / React (Desktop Client) ───────────────────────────────────
@@ -577,7 +577,7 @@ repos:
         name: 'license-check reads the canonical Go toolchain'
         entry: scripts/check-license-check-go-pin.sh
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^(\.github/workflows/license-check\.yml|services/control-plane/(go\.mod|Dockerfile(?:\.ops-agent)?)|scripts/check-license-check-go-pin\.sh|scripts/(?:test-)?check-go-toolchain\.py|\.pre-commit-config\.yaml)$'
         pass_filenames: false
 
@@ -698,7 +698,7 @@ repos:
         entry: bash scripts/tests/run-selfhost-deploy-tests.sh
         # test-selfhost-byo-s3.sh parses Compose files with PyYAML.
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^(\.pre-commit-config\.yaml|docker-compose(\.production)?\.yml|docker-compose\.(selfhost|byo-s3)\.yml|infrastructure/deploy/(deploy-manifest\.txt|install-selfhost\.sh|provision-cert\.sh|copy-certs\.sh|provision-production\.sh|concord-selfhost|concord-ctl\.sh|selfhost-port-posture\.py|selfhost-storage\.sh|selfhost-(backup|update|authority)\.sh|release-signers|selfhost-security-event-logging\.sh|selfhost-tls\.(sh|py)|tests/(Dockerfile\.selfhost-hook|selfhost-acceptance\.py|test-(selfhost-(storage|backup|update|authority|byo-s3|cert-delivery|tls-readiness|tls-callers|tls-selected-consumer|acceptance)|copy-certs)\.sh|test-selfhost-tls-selected-consumer\.py|test-copy-certs-labels\.py|(?:test_selfhost_(tls|acceptance)|selfhost_acceptance_support)\.py|selfhost-cert-test-tools\.sh|test-security-event-logging\.sh|test-control-plane-secrets\.sh|security_event_publication_test\.py))|infrastructure/docker/coturn/turnserver\.conf|scripts/tests/(run-selfhost-deploy-tests\.sh|test-(install-selfhost|provision-cert|concord-selfhost)\.sh|provision_cert_replacement_test\.py))$'
         pass_filenames: false
 
@@ -720,7 +720,7 @@ repos:
         name: 'Test go-transitive-flush PR-body render (#1212)'
         entry: bash scripts/tests/test-go-transitive-flush-render.sh
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^(\.pre-commit-config\.yaml|\.github/workflows/go-transitive-flush\.yml|scripts/tests/test-go-transitive-flush-render\.sh)$'
         pass_filenames: false
 
@@ -793,7 +793,7 @@ repos:
         # blocked from committing: fail-closed, but on a dependency the hook config
         # never provisioned (CodeRabbit, PR #3325). Version tracks
         # .github/requirements-pyyaml.txt — the audit suite asserts they match.
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         # Every manifest in the checker's WORKSPACES must appear here, or editing it
         # does not even trigger the control — `pre-commit run pin-exception-lint
         # --files <worker package.json>` reported "no files to check" while the
@@ -812,7 +812,7 @@ repos:
         # blocked from committing: fail-closed, but on a dependency the hook config
         # never provisioned (CodeRabbit, PR #3325). Version tracks
         # .github/requirements-pyyaml.txt — the audit suite asserts they match.
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^scripts/security/(check-pin-exceptions\.mjs|test-check-pin-exceptions\.sh)$'
         pass_filenames: false
       # Fires when dependabot.yml moves, because that is the edit that can leave an
@@ -833,7 +833,7 @@ repos:
         # blocked from committing: fail-closed, but on a dependency the hook config
         # never provisioned (CodeRabbit, PR #3325). Version tracks
         # .github/requirements-pyyaml.txt — the audit suite asserts they match.
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         # `(.*/)?` not `.*/`: the latter REQUIRES a slash, so a root-level
         # package.json or go.mod never triggered the hook and a new root-level
         # update root could land uncovered (CodeRabbit, PR #3325).
@@ -851,7 +851,7 @@ repos:
         # blocked from committing: fail-closed, but on a dependency the hook config
         # never provisioned (CodeRabbit, PR #3325). Version tracks
         # .github/requirements-pyyaml.txt — the audit suite asserts they match.
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^scripts/security/(audit-dependabot-coverage\.sh|test-audit-dependabot-coverage\.sh|check-pin-exceptions\.mjs)$'
         pass_filenames: false
       - id: npm-install-lockfile-sync
@@ -879,7 +879,7 @@ repos:
         name: Test frozen hook revision guard
         entry: python3 scripts/test-hook-revs-are-shas.py
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^(\.pre-commit-config\.yaml|scripts/test-hook-revs-are-shas\.py)$'
         pass_filenames: false
 
@@ -906,7 +906,7 @@ repos:
         name: 'Test image publisher Docker Engine pins'
         entry: python3 scripts/tests/test-publish-minio-engine-pins.py
         language: python
-        additional_dependencies: ['PyYAML==6.0.3']
+        additional_dependencies: ['PyYAML==6.0.4']
         files: '^(\.pre-commit-config\.yaml|\.github/(workflows/publish-(buildtools-base|minio-image)\.yml|ci/docker-engine-packages\.lock)|scripts/ci/(probe-publisher-engine\.py|require-docker-engine\.sh)|scripts/tests/test-publish-minio-engine-pins\.py)$'
         pass_filenames: false
 

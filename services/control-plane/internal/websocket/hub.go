@@ -2240,7 +2240,18 @@ func (h *Hub) sendMemberTimedOut(clientID uuid.UUID, timedOutUntil time.Time) {
 	})
 }
 
-func (h *Hub) respondPersistMessageError(msg IncomingMessage, persistErr string, timedOutUntil *time.Time) bool {
+func capacityErrorData(nonce, scopeKey string, scopeID uuid.UUID) map[string]interface{} {
+	data := map[string]interface{}{
+		keyMessage: reservationquota.Message,
+	}
+	if nonce != "" && len(nonce) <= 128 {
+		data[keyNonce] = nonce
+		data[scopeKey] = scopeID.String()
+	}
+	return data
+}
+
+func (h *Hub) respondPersistMessageError(msg IncomingMessage, channelUUID uuid.UUID, persistErr string, timedOutUntil *time.Time) bool {
 	if timedOutUntil != nil {
 		h.sendMemberTimedOut(msg.ClientID, *timedOutUntil)
 		return true
@@ -2249,9 +2260,8 @@ func (h *Hub) respondPersistMessageError(msg IncomingMessage, persistErr string,
 		return false
 	}
 	if persistErr == reservationquota.Code {
-		h.sendErrorWithData(msg.ClientID, reservationquota.Code, map[string]interface{}{
-			keyMessage: reservationquota.Message,
-		})
+		nonce, _ := msg.Data[keyNonce].(string)
+		h.sendErrorWithData(msg.ClientID, reservationquota.Code, capacityErrorData(nonce, keyChannelID, channelUUID))
 		return true
 	}
 	h.sendError(msg.ClientID, persistErr)
@@ -4388,7 +4398,7 @@ func (h *Hub) handleMessage(msg IncomingMessage) {
 		keyVersion: input.keyVersion, attachmentIDs: input.attachmentIDs,
 		embedsSuppressed: embedsSuppressed, replyToID: replyToID, gifSlug: input.gifSlug,
 	})
-	if h.respondPersistMessageError(msg, persistErr, timedOutUntil) {
+	if h.respondPersistMessageError(msg, channelUUID, persistErr, timedOutUntil) {
 		return
 	}
 	if h.opsCounter != nil {
@@ -6020,9 +6030,8 @@ func (h *Hub) handleDMMessage(msg IncomingMessage) {
 		}
 		if reservationquota.IsExhausted(err) {
 			log.Printf("Message ID issuance quota exhausted: %v", err)
-			h.sendErrorWithData(msg.ClientID, reservationquota.Code, map[string]interface{}{
-				keyMessage: reservationquota.Message,
-			})
+			nonce, _ := msg.Data[keyNonce].(string)
+			h.sendErrorWithData(msg.ClientID, reservationquota.Code, capacityErrorData(nonce, keyConversationID, convUUID))
 			return
 		}
 		// Any guard/store failure logs and returns the retryable save error (a

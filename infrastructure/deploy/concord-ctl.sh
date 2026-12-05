@@ -460,7 +460,7 @@ fi
 readonly EGRESS_RECEIPT=/etc/concord/egress-commissioned.json
 readonly EGRESS_ENGINE=/usr/local/sbin/nightwatch-egress
 readonly EGRESS_COMPANION=/usr/local/sbin/concord-egress
-readonly EGRESS_BUILD_IMAGE='moby/buildkit:v0.34.1-rootless@sha256:f68752a5a94acfcdad2d07867b7075601a421638e17fc5f28efc1c814d0c4f89'
+readonly EGRESS_BUILD_IMAGE='ghcr.io/concord-voice/buildkit:v0.35.1-concord.1-rootless@sha256:655f796113c59f39f43fa77a9c01219bde7ab18acf31b5d77bcdcca19fe388f1'
 
 managed_egress_role() {
   case "$COMPOSE_OVERRIDE" in
@@ -2798,6 +2798,7 @@ voice_enforcement_rollout_wait_media() {
 
 voice_enforcement_rollout_retire_slot() (
   local project="$1" slot="$2" id boot capture_read capture_write capture_pid rc=0 value state record
+  local capture_timeout=45
   local -a evidence=()
   id="$(voice_enforcement_rollout_slot_id "$project" "$slot")" || {
     echo 'voice-enforcement-rollout: absent or ambiguous predecessor association' >&2
@@ -2813,8 +2814,13 @@ voice_enforcement_rollout_retire_slot() (
   fi
   # One live owner retains its actual kernel descriptors across stop and the
   # CP commit. No pathname/inode/argv reconstruction can stand in for this.
+  # Docker removes Self-Hosted media's 2,000 published UDP ports before
+  # returning from stop. Allow for that cleanup without changing SIGKILL grace.
+  if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]]; then
+    capture_timeout=105
+  fi
   coproc VOICE_BOOT_CAPTURE { python3 "$SCRIPT_DIR/voice-boot-containment.py" hold-container \
-    --container-id "$id" --slot "$slot" --compose-project "$project" --timeout-seconds 45 \
+    --container-id "$id" --slot "$slot" --compose-project "$project" --timeout-seconds "$capture_timeout" \
     --lock-path "$DEPLOY_TRANSACTION_LOCK_PATH"; }
   capture_read="${VOICE_BOOT_CAPTURE[0]}"; capture_write="${VOICE_BOOT_CAPTURE[1]}"; capture_pid="$VOICE_BOOT_CAPTURE_PID"
   trap 'exec {capture_write}>&-; exec {capture_read}<&-; kill "$capture_pid" 2>/dev/null || true; wait "$capture_pid" 2>/dev/null || true' EXIT
@@ -2839,8 +2845,14 @@ voice_enforcement_rollout_retire_slot() (
       ;;
     *) echo 'voice-enforcement-rollout: retired-boot observation failed' >&2; return 1 ;;
   esac
-  printf 'publish-stopped\n' >&"$capture_write" || return 1
-  IFS= read -r -t 10 record <&"$capture_read" || return 1
+  # Keep a closed observation pipe from terminating this subshell before it can report the phase.
+  trap '' PIPE
+  { printf 'publish-stopped\n' >&"$capture_write" &&
+    IFS= read -r -t 10 record <&"$capture_read"; } 2>/dev/null || {
+    echo "voice-enforcement-rollout: $slot stopped-media observation owner did not confirm receipt publication" >&2
+    return 1
+  }
+  trap - PIPE
   [[ ${#record} -le 4096 ]] || return 1
   printf 'release\n' >&"$capture_write" || return 1
   exec {capture_write}>&-
@@ -2890,6 +2902,23 @@ voice_enforcement_rollout_preflight_media() {
     [[ -z "$ids" || "$ids" =~ ^[0-9a-f]{64}$ ]] || return 1
     [[ -z "$ids" ]] || voice_enforcement_rollout_preflight_slot "$project" "$slot" "$ids" || return 1
   done <<<"${inventory#*$'\n'}"
+}
+
+# A completed self-host stop leaves PostgreSQL offline. Under the deploy lock,
+# an exact stopped association can confirm a no-op, never authorize a mutation.
+selfhost_stack_already_stopped() {
+  local project="$SELFHOST_STORAGE_PROJECT_NAME" ids id state media_id
+  ids="$(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$project" \
+    --format '{{.ID}}')" || return 1
+  [[ -n "$ids" ]] || return 1
+  while IFS= read -r id; do
+    [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+    state="$(docker inspect --type container --format '{{.State.Status}}' "$id")" || return 1
+    [[ "$state" == exited ]] || return 1
+  done <<<"$ids"
+  media_id="$(voice_enforcement_rollout_slot_id "$project" media-plane)" || return 1
+  voice_enforcement_rollout_association association-read "$project" media-plane \
+    --container-id "$media_id" >/dev/null
 }
 
 voice_enforcement_rollout_stop_media() {
@@ -5497,7 +5526,12 @@ print(" ".join(sorted(set(s) - closure - excluded)))
       echo 'media-bluegreen: cannot resolve full service order; refusing' >&2
       return 1
     }
-    { IFS= read -r deps || true; IFS= read -r rest || true; } <<<"$plan"
+    deps="${plan%%$'\n'*}"
+    rest=''
+    if [[ "$plan" == *$'\n'* ]]; then
+      rest="${plan#*$'\n'}"
+      rest="${rest%%$'\n'*}"
+    fi
     read -r -a deps_arr <<<"$deps"
     read -r -a rest_arr <<<"$rest"
   fi
@@ -5554,6 +5588,13 @@ print(" ".join(sorted(set(s) - closure - excluded)))
     else
       media_bluegreen_dependencies_ready || return 1
     fi
+    # The serving slot can need another Protocol 4 health poll after control-plane replacement.
+    if (( start_cp == 1 )) && [[ "$active" != none ]]; then
+      media_bluegreen_wait_ready "$active" "$(media_bluegreen_port "$active")" false true || {
+        echo "media-bluegreen: active ${active} did not regain readiness after control-plane replacement; refusing cutover" >&2
+        return 1
+      }
+    fi
     media_bluegreen_cutover_locked || return 1
     voice_enforcement_rollout_activate || return 1
   fi
@@ -5585,6 +5626,7 @@ print(" ".join(sorted(set(s) - closure - excluded)))
 # returns 1. Only the rail calls this.
 control_plane_bluegreen_live_port() {
   local path="$CONTROL_PLANE_LIVE_VHOST" dir line port="" blocks=0 servers=0 in_block=0 bad=0
+  local server_line_pattern='^ {4}server 127\.0\.0\.1:(8080|8081);$'
   dir="${path%/*}"
   if [[ ! -e "$path" && ! -L "$path" ]]; then
     [[ -d "$dir" && -x "$dir" ]] || return 1
@@ -5598,7 +5640,7 @@ control_plane_bluegreen_live_port() {
       in_block=1
     elif (( in_block )) && [[ "$line" == '}' ]]; then
       in_block=0
-    elif (( in_block )) && [[ "$line" =~ ^\ {4}server\ 127\.0\.0\.1:(8080|8081)\;$ ]]; then
+    elif (( in_block )) && [[ "$line" =~ $server_line_pattern ]]; then
       port="${BASH_REMATCH[1]}"
       servers=$((servers + 1))
     elif (( in_block )) && [[ "$line" =~ ^[[:space:]]*server([[:space:]]|\;|$) ]]; then
@@ -6294,10 +6336,13 @@ print(" ".join(sorted(set(svcs) - closure - set(voice))))
     echo "rebuild: cannot resolve the service order from the Compose configuration." >&2
     return 1
   fi
-  # `|| true`: command substitution strips the trailing newline, so an EMPTY
-  # second line leaves `read` at EOF, which returns 1 and would abort under
-  # `set -e` — an empty remainder is a legitimate plan, not an error.
-  { IFS= read -r closure || true; IFS= read -r rest || true; } <<<"$plan"
+  # Command substitution strips a trailing empty stage.
+  closure="${plan%%$'\n'*}"
+  rest=''
+  if [[ "$plan" == *$'\n'* ]]; then
+    rest="${plan#*$'\n'}"
+    rest="${rest%%$'\n'*}"
+  fi
   read -r -a closure_arr <<<"$closure"
   read -r -a rest_arr <<<"$rest"
 
@@ -6333,10 +6378,12 @@ print(" ".join(sorted(set(svcs) - closure - set(voice))))
 # concord. Keeping that inode is load-bearing: kernel lock ownership, not file
 # existence, controls admission.
 DEPLOY_TRANSACTION_LOCK_PATH="/var/lib/concord/deploy-transaction.lock"
+DEPLOY_TRANSACTION_LOCK_FALLBACK=0
 if [[ ! -d /var/lib/concord ]]; then
   DEPLOY_TRANSACTION_LOCK_PATH="$(cd "$CONFIG_DEPLOY_DIR" && pwd -P)/.deploy-transaction.lock" || exit 1
+  DEPLOY_TRANSACTION_LOCK_FALLBACK=1
 fi
-readonly DEPLOY_TRANSACTION_LOCK_PATH
+readonly DEPLOY_TRANSACTION_LOCK_PATH DEPLOY_TRANSACTION_LOCK_FALLBACK
 # The rail serializes on the managed lock inode only, never the fallback: the
 # same admission acquire_deploy_transaction_lock applies to nginx-reload.
 if (( CONTROL_PLANE_BLUEGREEN )) && [[ "$DEPLOY_TRANSACTION_LOCK_PATH" != /var/lib/concord/* ]]; then
@@ -6409,6 +6456,82 @@ if [[ "${1:-}" == "$CONTROL_PLANE_FLIP_REENTRY_MARKER" ]]; then
   shift
 fi
 
+# The configuration-directory fallback sits in a world-traversable tree. A lock
+# any local user can open is a lock any local user can flock, and that holds
+# every locked verb busy. Keep it a regular file owned by the caller (root on an
+# install) with mode 0600. Before acquisition, create it owner-only and refuse
+# anything else; never unlink it, because kernel lock ownership, not the path,
+# controls admission.
+secure_fallback_deploy_lock() {
+  local operation="$1" lock_path="$2" owner=""
+
+  # noclobber never follows a symlink and never truncates an existing lock.
+  if [[ ! -e "$lock_path" && ! -L "$lock_path" ]]; then
+    (umask 077; set -o noclobber; : >"$lock_path") 2>/dev/null || true
+  fi
+  owner="$(stat -c '%u' -- "$lock_path" 2>/dev/null \
+    || stat -f '%u' -- "$lock_path" 2>/dev/null)" || owner=""
+  if [[ -L "$lock_path" || ! -f "$lock_path" || "$owner" != "$EUID" ]]; then
+    echo "  ✗ ${operation}: deploy transaction lock at $lock_path is not a regular file owned by uid $EUID; refusing" >&2
+    return 1
+  fi
+}
+
+# Tighten a pre-fix 0644 fallback lock to 0600 on the same inode. Call it only
+# while holding the transaction lock: an active pre-update holder pins the
+# lock's mode (voice-boot-containment.py recheck), so changing it under that
+# holder would read as a replaced lock and abort its stop/restart bookkeeping.
+tighten_fallback_deploy_lock() {
+  local operation="$1" lock_path="$2" meta="" fd_ino=""
+
+  secure_fallback_deploy_lock "$operation" "$lock_path" || return 1
+  if ! exec 7>>"$lock_path"; then
+    echo "  ✗ ${operation}: cannot open deploy transaction lock at $lock_path" >&2
+    return 1
+  fi
+  meta="$(stat -c '%a' -- "$lock_path" 2>/dev/null \
+    || stat -f '%Lp' -- "$lock_path" 2>/dev/null)" || meta=""
+  if [[ "$meta" != 600 ]]; then
+    # Change the opened inode, never a symlink target: Linux resolves the
+    # descriptor's magic link, and BSD/macOS chmod -h never follows a link.
+    if [[ -e /proc/self/fd/7 ]]; then
+      chmod 0600 /proc/self/fd/7
+    else
+      chmod -h 0600 -- "$lock_path"
+    fi 2>/dev/null
+  fi
+  # Recheck the path and the descriptor are still one inode. Compare inode
+  # numbers only: macOS reports /dev/fd nodes on a different device.
+  meta="$(stat -c '%u:%a:%i' -- "$lock_path" 2>/dev/null \
+    || stat -f '%u:%Lp:%i' -- "$lock_path" 2>/dev/null)" || meta=""
+  fd_ino="$(stat -L -c '%i' /dev/fd/7 2>/dev/null \
+    || stat -L -f '%i' /dev/fd/7 2>/dev/null)" || fd_ino=""
+  exec 7>&-
+  if [[ -L "$lock_path" || -z "$fd_ino" || "$meta" != "$EUID:600:$fd_ino" ]]; then
+    echo "  ✗ ${operation}: cannot make deploy transaction lock at $lock_path owner-only (0600); refusing" >&2
+    return 1
+  fi
+}
+
+# A busy fallback lock that is still readable by others (pre-fix 0644) may be
+# held by any local user who opened it before the update. Tightening waits for
+# the lock, so such a holder blocks every verb until it exits: say so, and how
+# to clear it, instead of reporting an ordinary busy lock.
+fallback_deploy_lock_predates_fix() {
+  local lock_path="$1" mode=""
+
+  (( DEPLOY_TRANSACTION_LOCK_FALLBACK )) || return 0
+  mode="$(stat -c '%a' -- "$lock_path" 2>/dev/null \
+    || stat -f '%Lp' -- "$lock_path" 2>/dev/null)" || mode=""
+  [[ "$mode" != 600 ]] || return 0
+  echo "    The lock still has its pre-update mode ($mode), so any local user can" >&2
+  echo "    hold it, and it is tightened to 0600 only once a command gets it." >&2
+  echo "    Find the holder: fuser -v $lock_path (or: lsof $lock_path)." >&2
+  echo "    If it is a concord-ctl or concord-selfhost run, let it finish. Otherwise" >&2
+  echo "    stop that process, or, after confirming no concord-ctl is running," >&2
+  echo "    remove the lock file; the next command recreates it as 0600." >&2
+}
+
 acquire_deploy_transaction_lock() {
   local operation="$1" lock_rc=0 lock_backend=""
 
@@ -6433,12 +6556,21 @@ acquire_deploy_transaction_lock() {
   local status_path="" child_status=""
 
   if (( CONCORD_CTL_LOCKF_REENTRY_INTERNAL || CONCORD_CTL_FLIP_REENTRY_INTERNAL )); then
+    # The lockf parent holds the lock for this re-entered child, so the child
+    # is where that backend tightens a pre-fix fallback lock.
+    if (( CONCORD_CTL_LOCKF_REENTRY_INTERNAL && DEPLOY_TRANSACTION_LOCK_FALLBACK )); then
+      tighten_fallback_deploy_lock "$operation" "$lock_path" || exit 1
+    fi
     return 0
+  fi
+
+  if (( DEPLOY_TRANSACTION_LOCK_FALLBACK )); then
+    secure_fallback_deploy_lock "$operation" "$lock_path" || exit 1
   fi
 
   if [[ -x /usr/bin/flock ]]; then
     lock_backend=flock
-    if ! exec 9>"$lock_path"; then
+    if ! exec 9>>"$lock_path"; then
       echo "  ✗ ${operation}: cannot open deploy transaction lock at $lock_path" >&2
       exit 1
     fi
@@ -6503,10 +6635,15 @@ acquire_deploy_transaction_lock() {
       echo "  ✗ ${operation}: deploy transaction lock is busy at $lock_path" >&2
       echo "    Another deploy, nginx-reload, sudoers-sync, or the healthwatch actor" >&2
       echo "    (#3107) holds it; no changes were made." >&2
+      fallback_deploy_lock_predates_fix "$lock_path"
     else
       echo "  ✗ ${operation}: failed to acquire deploy transaction lock at $lock_path (rc=$lock_rc)" >&2
     fi
     exit 1
+  fi
+  # Only the flock backend reaches here holding the lock.
+  if (( DEPLOY_TRANSACTION_LOCK_FALLBACK )); then
+    tighten_fallback_deploy_lock "$operation" "$lock_path" || exit 1
   fi
 }
 
@@ -7735,6 +7872,7 @@ else:
       # control_plane_bluegreen_live_port, gets its one server line rewritten
       # to cp_port. With the rail off the port is ignored and nothing changes.
       local cp_rail=0 in_cp=0 cp_blocks=0 cp_servers=0 cp_bad=0
+      local server_line_pattern='^ {4}server 127\.0\.0\.1:(8080|8081);$'
       if [[ "${CONTROL_PLANE_BLUEGREEN:-0}" == 1 ]]; then
         cp_rail=1
         [[ "$cp_port" == 8080 || "$cp_port" == 8081 ]] || return 1
@@ -7758,7 +7896,7 @@ else:
         elif (( cp_rail && in_cp )) && [[ "$line" == '}' ]]; then
           in_cp=0
           printf '%s\n' "$line"
-        elif (( cp_rail && in_cp )) && [[ "$line" =~ ^\ {4}server\ 127\.0\.0\.1:(8080|8081)\;$ ]]; then
+        elif (( cp_rail && in_cp )) && [[ "$line" =~ $server_line_pattern ]]; then
           printf '    server 127.0.0.1:%s;\n' "$cp_port"
           cp_servers=$((cp_servers + 1))
         elif (( cp_rail && in_cp )) && [[ "$line" =~ ^[[:space:]]*server([[:space:]]|\;|$) ]]; then
@@ -8523,6 +8661,10 @@ else:
     # Stale-MinIO recovery refuses on its own faults; it runs before media retirement.
     if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]]; then
       selfhost_storage_stop_stale_minio || exit 1
+      if selfhost_stack_already_stopped; then
+        echo "Done."
+        exit 0
+      fi
     fi
     voice_enforcement_rollout_stop_media || exit 1
     # An interrupted cutover can leave the green one-off running, and stopping
@@ -8533,7 +8675,7 @@ else:
     if (( CONTROL_PLANE_BLUEGREEN )) && control_plane_bluegreen_marker_present; then
       control_plane_bluegreen_reap_green || exit 1
     fi
-    if [[ "$REDIS_CREDENTIAL_MODE" == managed ]]; then
+    if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost || "$REDIS_CREDENTIAL_MODE" == managed ]]; then
       cd "$DEPLOY_DIR" && managed_compose_mutate stop || exit 1
     else
       cd "$DEPLOY_DIR" && managed_compose_mutate down || exit 1

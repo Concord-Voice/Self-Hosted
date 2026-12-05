@@ -32,7 +32,7 @@ FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6
 
 LABEL org.opencontainers.image.source="https://github.com/Concord-Voice/Self-Hosted"
 LABEL org.opencontainers.image.description="Concord Voice media-plane (mediasoup SFU)"
-LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.0"
+LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.1"
 LABEL org.concord.redis-credential-modes="legacy,managed"
 
 WORKDIR /app
@@ -49,8 +49,10 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack 
     /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
 
 # zlib: CVE-2026-4738 is fixed in 1.4-r0, which the pinned base predates.
+# busybox, ssl_client: CVE-2026-140044 is fixed in 1.37.0-r32. OpenSSL
+# (libcrypto3, libssl3): CVE-2026-107494 and CVE-2026-124709 are fixed in 3.5.10-r0.
 # Same upgrade as the control-plane runtime stage.
-RUN apk --no-cache upgrade zlib
+RUN apk --no-cache upgrade zlib busybox ssl_client libcrypto3 libssl3
 
 # Run as non-root user. UID/GID 10007 is fixed and differs from control-plane
 # (10006) so the managed Redis controller can tell the two apart by peer UID.

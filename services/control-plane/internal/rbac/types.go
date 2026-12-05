@@ -72,10 +72,23 @@ const (
 	// Override-management permissions
 	PermManageChannelPermissions Permission = 1 << 30 // Edit permission overrides on channels and categories (#452)
 
+	// Voice any-rank sub-permissions. Each extends its base
+	// permission (bit 18, 19 or 20) to members of any rank, and takes effect
+	// only while that base permission is on in the same row.
+	PermMuteMembersAnyRank   Permission = 1 << 33 // Server-mute a member of any rank
+	PermDeafenMembersAnyRank Permission = 1 << 34 // Server-deafen a member of any rank
+	PermMoveMembersAnyRank   Permission = 1 << 35 // Move a member of any rank
+
 	// Administrator (superuser) - grants all permissions
 	// Use bit 62 instead of 63 to avoid int64 overflow (bit 63 is sign bit)
 	PermAdministrator Permission = 1 << 62
 )
+
+// AnyRankPermissions (S) is the three voice any-rank sub-permissions, bits
+// 33-35. S sits in ConcretePermissions, OwnerPermissions and
+// VoiceChannelOverridablePermissions, and never in C_text,
+// DangerousPermissions or a preset, so using a sub-bit is never masked.
+const AnyRankPermissions = PermMuteMembersAnyRank | PermDeafenMembersAnyRank | PermMoveMembersAnyRank
 
 // BasePermissions defines the minimal permissions for the @all default role
 // These are granted to all server members by default
@@ -93,8 +106,10 @@ var AdminPermissions = ModeratorPermissions | PermManageChannels | PermManageRol
 	PermManageChannelPermissions
 
 // OwnerPermissions grants all non-administrator permissions plus server management
-// Owner does NOT get PermAdministrator by default (explicit security decision)
-var OwnerPermissions = AdminPermissions | PermManageServer | PermManageCryptoRotation | PermMentionEveryone
+// Owner does NOT get PermAdministrator by default (explicit security decision).
+// It holds the voice any-rank sub-permissions, which no preset does.
+var OwnerPermissions = AdminPermissions | PermManageServer | PermManageCryptoRotation | PermMentionEveryone |
+	AnyRankPermissions
 
 // DangerousPermissions is the set an enforcing server withholds from a member
 // with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14, 25 and 30.
@@ -115,7 +130,7 @@ const ConcretePermissions = PermManageServer | PermManageRoles | PermManageRoles
 	PermJoinVoice | PermSpeak | PermMuteMembers | PermDeafenMembers | PermMoveMembers |
 	PermScreenShare | PermAttachFiles | PermUseExternalEmoji | PermMentionEveryone |
 	PermManageDevResources | PermMentionRoles | PermMentionUsers | PermVideo | PermTimeoutMembers |
-	PermManageChannelPermissions
+	PermManageChannelPermissions | PermMuteMembersAnyRank | PermDeafenMembersAnyRank | PermMoveMembersAnyRank
 
 // TextChannelOverridablePermissions (C_text) is the set a permission override
 // on a text or bulletin channel may carry (#452, D-M11): bits 3, 10-15, 22,
@@ -128,20 +143,28 @@ const TextChannelOverridablePermissions = PermManageChannels | PermViewTextChann
 
 // VoiceChannelOverridablePermissions (C_voice) is the set a permission override
 // on a voice channel may carry (#452, D-M11, D-M12): C_text minus bit 10, plus
-// the voice-only bits 9, 16-21 and 28. A voice channel accepts the other text
-// bits because it carries an embedded text chat. Bit 10 (View Text Channels) is
-// excluded because a voice channel's visibility is bit 9, so bit 10 is inert
-// there. C_voice does not contain C_text: bit 10 is text-only. The voice-only
-// set is C_voice &^ C_text and is never kept as its own literal.
+// the voice-only bits 9, 16-21, 28 and 33-35 (the any-rank sub-permissions).
+// A voice channel accepts the other text bits because it carries
+// an embedded text chat. Bit 10 (View Text Channels) is excluded because a
+// voice channel's visibility is bit 9, so bit 10 is inert there. C_voice does
+// not contain C_text: bit 10 is text-only. The voice-only set is
+// C_voice &^ C_text and is never kept as its own literal.
 const VoiceChannelOverridablePermissions = (TextChannelOverridablePermissions &^ PermViewTextChannels) |
 	PermViewVoiceChannels | PermJoinVoice | PermSpeak | PermMuteMembers | PermDeafenMembers |
-	PermMoveMembers | PermScreenShare | PermVideo
+	PermMoveMembers | PermScreenShare | PermVideo | AnyRankPermissions
 
 // ChannelOverridablePermissions (C) is C_text | C_voice, neither containing the
 // other: what a category override may carry, and what the database CHECK on the
 // override tables admits (#452). Bit 62 is in no catalog set.
 const ChannelOverridablePermissions = TextChannelOverridablePermissions |
 	VoiceChannelOverridablePermissions
+
+// VoiceOnlyChannelPermissions are the voice bits with no meaning in a text
+// channel: bits 9, 16-21, 28 and the any-rank sub-permissions 33-35,
+// 0xE103F0200. A voice channel's linked chat never carries them (#467). It is
+// derived from the two catalogs, so a voice bit added to C_voice later is
+// dropped from the chat without another edit.
+const VoiceOnlyChannelPermissions = VoiceChannelOverridablePermissions &^ TextChannelOverridablePermissions
 
 // ServerOnlyPermissions is every concrete permission that only means something
 // at server scope, so no override may carry it (#452): bits 0, 1, 2, 4-8, 23,
@@ -150,13 +173,6 @@ const ChannelOverridablePermissions = TextChannelOverridablePermissions |
 const ServerOnlyPermissions = PermManageServer | PermManageRoles | PermManageRolesAssign |
 	PermManageCryptoRotation | PermViewAuditLog | PermInvite | PermKick | PermBan |
 	PermUseExternalEmoji | PermManageDevResources | PermTimeoutMembers
-
-// acceptedOverrideBitsPR1 is C without bit 30: the most an override write
-// accepts until channel-scoped delegation lands (#452 PR 1). It is the one
-// place the bit-30 refusal is expressed. A per-type set is narrowed with
-// "set & acceptedOverrideBitsPR1", which equals "set &^ bit 30" because every
-// per-type set is a subset of C.
-const acceptedOverrideBitsPR1 = ChannelOverridablePermissions &^ PermManageChannelPermissions
 
 // OverridablePermissionsForChannelType returns the catalog set for a channel of
 // the given type (#452, D-M11): C_voice for "voice" and C_text for every other
@@ -191,8 +207,8 @@ type MFAMask struct {
 // unchanged. Otherwise bit 62 is EXPANDED into ConcretePermissions — an
 // Administrator keeps every non-dangerous concrete bit, because Permission.Has
 // stops short-circuiting once bit 62 is cleared — and the dangerous bits are
-// removed. Undefined bits 31–61 pass through untouched; bit 63 is never set.
-// Apply is idempotent.
+// removed. Undefined bits 31–32 and 36–61 pass through untouched; bit 63 is
+// never set. Apply is idempotent.
 func (m MFAMask) Apply(p Permission) Permission {
 	if !m.Enforcing || m.Enrolled {
 		return p
@@ -203,19 +219,29 @@ func (m MFAMask) Apply(p Permission) Permission {
 	return p &^ DangerousPermissions
 }
 
-// MaskFor reads userID's MFA enrollment when, and only when, the server
-// enforces. A non-enforcing server issues no statement, which is what keeps the
-// resolver's statement count unchanged when enforcement is off (spec I2, C-1).
+// MaskFor reads userID's MFA enrollment on every call, whether or not the
+// server enforces, so a masked resolve issues the same statements either way
+// and its work cannot disclose the server's setting (the #1240 equal-work
+// rule). This supersedes spec I2 / C-1, which kept a non-enforcing server's
+// resolve one statement shorter (Mark, 2026-12-02). A non-enforcing server
+// gets the zero mask whatever the read returned.
 //
 // Enrollment is policy P1, read through stepup.InlineMFAMethods so P1 has one
-// definition. A read error is returned wrapped AND with the restrictive mask
-// (enforcing, not enrolled) beside it, so a caller that logs the error and
-// carries on still fails closed on the permission.
+// definition. On an enforcing server a read error is returned wrapped AND with
+// the restrictive mask (enforcing, not enrolled) beside it, so a caller that
+// logs the error and carries on still fails closed on the permission.
 func MaskFor(ctx context.Context, q rowQuerier, userID string, enforcing bool) (MFAMask, error) {
+	methods, err := stepup.InlineMFAMethods(ctx, q, userID)
 	if !enforcing {
+		// A read error is ignored on purpose: the zero mask applies whatever
+		// enrollment is, so the error changes no answer. The read ran, so the
+		// work stayed equal. Ignoring it spares a pooled querier's resolve on a
+		// non-enforcing server a dependency on a value it does not use. On a
+		// transaction querier it spares nothing: the failed statement aborts the
+		// transaction (25P02), so the caller's next statement fails and the
+		// request still fails closed.
 		return MFAMask{}, nil
 	}
-	methods, err := stepup.InlineMFAMethods(ctx, q, userID)
 	if err != nil {
 		return MFAMask{Enforcing: true}, fmt.Errorf("resolve MFA enrollment: %w", err)
 	}
@@ -274,5 +300,8 @@ var PermissionNames = map[Permission]string{
 	PermVideo:                    "video",
 	PermTimeoutMembers:           "timeout_members",
 	PermManageChannelPermissions: "manage_channel_permissions",
+	PermMuteMembersAnyRank:       "mute_members_any_rank",
+	PermDeafenMembersAnyRank:     "deafen_members_any_rank",
+	PermMoveMembersAnyRank:       "move_members_any_rank",
 	PermAdministrator:            "administrator",
 }
