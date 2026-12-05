@@ -11,9 +11,19 @@
 -- Group DMs have no timeout.
 --
 -- Like 000146's reject_blocked_dm_participant, these triggers are the backstop
--- for every writer, including processes still running a pre-000212 binary and
--- direct SQL. AFTER DELETE keeps a set flag or a running timeout. BEFORE INSERT
--- applies it and deletes it. A timeout is kept only while it runs: retain
+-- for every writer that takes the removal lock below, including processes
+-- still running a pre-000212 binary. Restore reads the kept row only after its
+-- parent-lock wait. Its FOR KEY SHARE on servers waits only for FOR UPDATE. In
+-- a group DM, the block guard's FOR NO KEY UPDATE on the conversation waits
+-- for FOR NO KEY UPDATE or stronger. So a writer that deletes a membership
+-- row, direct SQL included, must first lock the servers row FOR UPDATE, or the
+-- dm_conversations row FOR NO KEY UPDATE. Without that lock, a rejoin at the
+-- same moment reads before the removal commits, waits on the deleted row, and
+-- lands with no sanction beside the kept row. Every removal path takes the
+-- lock. The restoring insert must run at READ COMMITTED.
+--
+-- AFTER DELETE keeps a set flag or a running timeout. BEFORE INSERT applies it
+-- and deletes it. A timeout is kept only while it runs: retain
 -- stores timed_out_until only when it is later than now(), and restore applies
 -- a kept timeout only when it is still later than now(), keeping the later of
 -- the kept and the new value. now() is the transaction start, so retain's test
@@ -46,8 +56,9 @@
 -- flags, and the conversation delete in the same transaction cascades those
 -- rows away. Kept rows leave with their parents through ON DELETE CASCADE.
 --
--- Locks. Every explicit removal holds the users row and the server or
--- conversation row before its DELETE. So the FK checks of a flagged row's kept
+-- Locks. Every explicit removal holds the users row, and the servers row FOR
+-- UPDATE or the dm_conversations row FOR NO KEY UPDATE, before its DELETE.
+-- So the FK checks of a flagged row's kept
 -- row take no new lock. An unflagged row's kept-row delete takes only that
 -- row's lock, because a delete runs no FK check against its parents. Either
 -- way the kept row is locked after its parents. A new writer that deletes a

@@ -928,3 +928,79 @@ func TestMigration000212_RestoreLocksParentsBeforeDepartedRow(t *testing.T) {
 		})
 	}
 }
+
+// A removal that first takes the lock in the writer rule makes a concurrent
+// rejoin wait until the removal commits, so restore reads the kept row. On a
+// server, restore's FOR KEY SHARE on servers waits for the removal's FOR
+// UPDATE. In a group DM, the 000146 block guard's FOR NO KEY UPDATE on the
+// conversation waits for the removal's FOR NO KEY UPDATE, before restore runs.
+func TestMigration000212_RemovalLockMakesRejoinSeeKeptRow(t *testing.T) {
+	t.Run("server row", func(t *testing.T) {
+		f := newMigration212Fixture(t)
+		owner, target := f.user(t), f.user(t)
+		server := f.server(t, owner)
+		f.member(t, server, target, true, false)
+		until := f.timeOut(t, server, target, "1 hour")
+
+		f.removeUnderLockWhileRejoining(t,
+			`SELECT 1 FROM servers WHERE id = $1 FOR UPDATE`,
+			`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`,
+			`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member') ON CONFLICT DO NOTHING`,
+			server, target)
+
+		muted, deafened := f.memberFlags(t, server, target)
+		assert.True(t, muted, "the rejoin must wait for the removal and get the mute back")
+		assert.False(t, deafened)
+		requireSameInstant(t, until, f.memberTimeout(t, server, target), "the rejoin must get the kept timeout back")
+		assert.Zero(t, f.count(t, `SELECT count(*) FROM departed_server_member_sanctions WHERE server_id = $1 AND user_id = $2`,
+			server, target), "the rejoin must consume the kept row")
+	})
+	t.Run("group DM", func(t *testing.T) {
+		f := newMigration212Fixture(t)
+		owner, target := f.user(t), f.user(t)
+		conversation := f.group(t, owner, target)
+		f.exec(t, `UPDATE dm_participants SET server_muted = true WHERE conversation_id = $1 AND user_id = $2`, conversation, target)
+
+		f.removeUnderLockWhileRejoining(t,
+			`SELECT 1 FROM dm_conversations WHERE id = $1 FOR NO KEY UPDATE`,
+			`DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2`,
+			`INSERT INTO dm_participants (conversation_id, user_id, role) VALUES ($1, $2, 'member')`,
+			conversation, target)
+
+		muted, deafened := f.participantFlags(t, conversation, target)
+		assert.True(t, muted, "the re-add must wait for the removal and get the mute back")
+		assert.False(t, deafened)
+		assert.Zero(t, f.count(t, `SELECT count(*) FROM departed_dm_participant_sanctions WHERE conversation_id = $1 AND user_id = $2`,
+			conversation, target), "the re-add must consume the kept row")
+	})
+}
+
+// removeUnderLockWhileRejoining runs lockSQL (on container) and removeSQL (on
+// container, user) in one transaction. It then starts insertSQL (on container,
+// user) on the pool, waits until that insert waits on the removal, and commits
+// the removal.
+func (f *migration212Fixture) removeUnderLockWhileRejoining(t *testing.T, lockSQL, removeSQL, insertSQL, container, user string) {
+	t.Helper()
+	probe, err := sql.Open("postgres", testdb.DatabaseURL())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, probe.Close()) })
+
+	remover, err := f.ts.DB.Begin()
+	require.NoError(t, err)
+	defer migrationRollback(t, remover)
+	var removerTxID int64
+	require.NoError(t, remover.QueryRow(`SELECT txid_current()`).Scan(&removerTxID))
+	_, err = remover.Exec(lockSQL, container)
+	require.NoError(t, err)
+	_, err = remover.Exec(removeSQL, container, user)
+	require.NoError(t, err)
+
+	result := make(chan error, 1)
+	go func() {
+		_, execErr := f.ts.DB.Exec(insertSQL, container, user)
+		result <- execErr
+	}()
+	testdb.WaitForRowLockWaiter(t, probe, removerTxID)
+	require.NoError(t, remover.Commit())
+	require.NoError(t, <-result)
+}
