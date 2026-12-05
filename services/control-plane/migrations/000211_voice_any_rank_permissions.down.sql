@@ -11,7 +11,9 @@
 -- through current_schema() (the 000170 shape, migrations.md "Down guards", #2624;
 -- never a public. prefix). Columns: kind 'role', 'channel' or 'category'; parent_id
 -- the role, channel or category id; row_id the override row's id (the up matches by
--- it); merged_any_rank (live | inactive_any_rank) & S. It has no target column: the up
+-- it); merged_any_rank (live | inactive_any_rank) & S; held_move, on a role row,
+-- whether the role held Move (bit 20), so the up's step 2 skips only those roles and
+-- backfills a role given Move while rolled back. It has no target column: the up
 -- matches by row id only, so the table holds no user id that could outlive an erased
 -- account (migrations.md, the 000210 receipts rule).
 --
@@ -34,9 +36,11 @@ BEGIN
         kind            TEXT NOT NULL,
         parent_id       UUID NOT NULL,
         row_id          UUID,
-        merged_any_rank BIGINT NOT NULL)$q$, migration_schema);
-    EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, merged_any_rank)
-        SELECT 'role', id, (permissions | inactive_any_rank) & 60129542144::bigint
+        merged_any_rank BIGINT NOT NULL,
+        held_move       BOOLEAN NOT NULL DEFAULT FALSE)$q$, migration_schema);
+    EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, merged_any_rank, held_move)
+        SELECT 'role', id, (permissions | inactive_any_rank) & 60129542144::bigint,
+               permissions & 1048576::bigint <> 0
           FROM roles$q$, migration_schema);
     EXECUTE format($q$INSERT INTO %1$I.any_rank_rollback_state (kind, parent_id, row_id, merged_any_rank)
         SELECT 'channel', channel_id, id, (allow | inactive_any_rank) & 60129542144::bigint

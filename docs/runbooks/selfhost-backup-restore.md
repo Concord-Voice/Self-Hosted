@@ -285,6 +285,6 @@ Fix the cause. Then start again at step 3, because an earlier down of the same r
 The down saves every flag in a table named `any_rank_rollback_state` and leaves the table in place. The next upgrade puts each flag back on the role or override that it came from. Run that upgrade against the same database with the control plane's own settings. An upgrade that does not find the table gives "Move any rank" to every role that has Move Members. These steps lose no flag, with these exceptions:
 
 - A role or override created again while the database is rolled back has a new id. Its flags do not come back.
-- A role created while the database is rolled back gets "Move any rank" if it has Move Members. Clear it where it is not wanted.
+- A role created while the database is rolled back, or given Move Members while it is rolled back, gets "Move any rank". Clear it where it is not wanted.
 - A channel that follows its category takes its flags from the category override. If that category override was created again, neither gets flags back.
 - On a channel that follows its category, an override can still hold the legacy Administrator permission. That override keeps fewer flags than its category. It gets the "any rank" settings of the category after two events. First, the Administrator override cleanup removes that permission. Then a change to the overrides of the category copies them to the channel again.

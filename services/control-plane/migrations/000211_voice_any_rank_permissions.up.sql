@@ -21,8 +21,10 @@
 --      no strip: 000209's catalog CHECKs, added VALID, keep these bits out of them.
 --   2. Backfill bit 35 into every role holding bit 20 (Move keeps its old reach).
 --      After a rollback the down left any_rank_rollback_state in current_schema():
---      only the roles that table does not list are backfilled; step 7 restores the
---      listed roles' saved flags instead.
+--      only the roles that did not hold Move when the down ran are backfilled, so
+--      a role given Move while rolled back gets it like a new role. Step 7
+--      restores the listed roles' saved flags. A table an older down left has no
+--      held_move column, and then every role it lists is skipped.
 --   3. Widen 000209's four catalog CHECKs to C_new.
 --   4. Add the five live CHECKs: each sub-bit implies its parent in the same value,
 --      and neither override deny column may hold a sub-bit.
@@ -64,7 +66,9 @@ BEGIN
     RAISE NOTICE '000211 strip: % role(s) held stored any-rank bits', stripped;
 END $$;
 
--- 2. Backfill Move any rank, skipping the roles a rollback saved.
+-- 2. Backfill Move any rank, skipping the roles that held Move when a rollback's down
+-- ran. A table an older down left has no held_move column: then skip every role it
+-- lists, as that down's up did, rather than fail on the column.
 DO $$
 DECLARE
     migration_schema TEXT := current_schema();
@@ -74,12 +78,21 @@ BEGIN
         UPDATE roles
            SET permissions = permissions | 34359738368::bigint
          WHERE permissions & 1048576::bigint <> 0;
-    ELSE
+    ELSIF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = migration_schema
+                         AND table_name = 'any_rank_rollback_state'
+                         AND column_name = 'held_move') THEN
         EXECUTE format($q$UPDATE roles r
                SET permissions = r.permissions | 34359738368::bigint
              WHERE r.permissions & 1048576::bigint <> 0
                AND NOT EXISTS (SELECT 1 FROM %1$I.any_rank_rollback_state s
                                 WHERE s.kind = 'role' AND s.parent_id = r.id)$q$, migration_schema);
+    ELSE
+        EXECUTE format($q$UPDATE roles r
+               SET permissions = r.permissions | 34359738368::bigint
+             WHERE r.permissions & 1048576::bigint <> 0
+               AND NOT EXISTS (SELECT 1 FROM %1$I.any_rank_rollback_state s
+                                WHERE s.kind = 'role' AND s.parent_id = r.id AND s.held_move)$q$, migration_schema);
     END IF;
     GET DIAGNOSTICS backfilled = ROW_COUNT;
     RAISE NOTICE '000211 backfill: % role(s) gained Move any rank', backfilled;

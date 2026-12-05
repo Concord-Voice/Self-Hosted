@@ -504,6 +504,49 @@ func TestMigration000211_RollbackRoleCreatedBetweenGetsBackfill(t *testing.T) {
 	assert.Equal(t, m211Move, e.rolePerm(listedCleared), "a listed role is not backfilled")
 }
 
+// A role given Move while rolled back gets the backfill, like a role created while
+// rolled back. A role that held Move when the down ran keeps its saved choice.
+// PR 569 review, F14.
+func TestMigration000211_RollbackRoleGainedMoveGetsBackfill(t *testing.T) {
+	e := newM211(t)
+	e.up()
+	gained := e.roleI(m211Deafen, 0)
+	gainedFlag := e.roleI(0, m211AnyMute)
+	heldCleared := e.roleI(m211Move, 0)
+
+	e.down()
+	for _, id := range []uuid.UUID{gained, gainedFlag} {
+		e.exec(`UPDATE roles SET permissions = permissions | $2 WHERE id = $1`, id, m211Move)
+	}
+	e.up()
+
+	assert.Equal(t, [2]int64{m211Deafen | m211MoveFull, 0}, e.roleLiveInactive(gained), "a role given Move while rolled back gets the backfill")
+	assert.Equal(t, [2]int64{m211MoveFull, m211AnyMute}, e.roleLiveInactive(gainedFlag), "step 7 still restores its other saved flags")
+	assert.Equal(t, [2]int64{m211Move, 0}, e.roleLiveInactive(heldCleared), "a role that held Move keeps its cleared flag")
+	assert.True(t, e.stateTableGone())
+}
+
+// A state table an older down left has no held_move column. The up then skips every
+// role it lists, as before, instead of failing on the column and leaving 211 dirty.
+// PR 569 review, F14.
+func TestMigration000211_RollbackStaleStateTableSkipsEveryListedRole(t *testing.T) {
+	e := newM211(t)
+	e.up()
+	gained := e.roleI(m211Deafen, 0)
+	heldCleared := e.roleI(m211Move, 0)
+
+	e.down()
+	e.exec(`ALTER TABLE any_rank_rollback_state DROP COLUMN IF EXISTS held_move`)
+	e.exec(`UPDATE roles SET permissions = permissions | $2 WHERE id = $1`, gained, m211Move)
+	created := e.role(m211Move)
+	e.up()
+
+	assert.Equal(t, [2]int64{m211Deafen | m211Move, 0}, e.roleLiveInactive(gained), "a role a stale table lists is not backfilled")
+	assert.Equal(t, [2]int64{m211Move, 0}, e.roleLiveInactive(heldCleared))
+	assert.Equal(t, [2]int64{m211MoveFull, 0}, e.roleLiveInactive(created), "a role the stale table does not list gets the backfill")
+	assert.True(t, e.stateTableGone())
+}
+
 func TestMigration000211_RollbackSkipsDeletedOverrideRow(t *testing.T) {
 	e := newM211(t)
 	e.up()
@@ -1062,7 +1105,7 @@ func TestMigration000211_DownSavesNoUserIdentity(t *testing.T) {
 	require.NoError(t, e.tx.QueryRow(`SELECT string_agg(column_name::text, ',' ORDER BY column_name)
 		FROM information_schema.columns
 		WHERE table_schema = current_schema() AND table_name = 'any_rank_rollback_state'`).Scan(&cols))
-	assert.Equal(t, "kind,merged_any_rank,parent_id,row_id", cols, "the saved table has no target columns")
+	assert.Equal(t, "held_move,kind,merged_any_rank,parent_id,row_id", cols, "the saved table has no target columns")
 	assert.Zero(t, e.int64Of(`SELECT COUNT(*) FROM any_rank_rollback_state s
 		WHERE strpos(to_jsonb(s)::text, $1::text) > 0`, user), "no saved row holds the user id")
 	assert.Equal(t, m211AnyMove, e.int64Of(`SELECT merged_any_rank FROM any_rank_rollback_state WHERE row_id = $1`, chUser))
