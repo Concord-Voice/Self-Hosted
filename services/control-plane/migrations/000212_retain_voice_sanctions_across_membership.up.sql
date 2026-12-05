@@ -23,7 +23,7 @@
 -- lock. The restoring insert must run at READ COMMITTED.
 --
 -- AFTER DELETE keeps a set flag or a running timeout. BEFORE INSERT applies it
--- and deletes it. A timeout is kept only while it runs: retain
+-- and deletes it. The triggers act only on a running timeout: retain
 -- stores timed_out_until only when it is later than now(), and restore applies
 -- a kept timeout only when it is still later than now(), keeping the later of
 -- the kept and the new value. now() is the transaction start, so retain's test
@@ -225,6 +225,6 @@ CREATE TRIGGER restore_dm_participant_sanctions
     FOR EACH ROW EXECUTE FUNCTION restore_dm_participant_sanctions();
 
 COMMENT ON TABLE departed_server_member_sanctions IS
-    'Server mute/deafen and running timeout of a member whose server_members row was removed (leave, kick, ban). Written and consumed by the 000212 triggers. The hourly cleanup removes a timeout once it has passed.';
+    'Server mute/deafen and running timeout of a member whose server_members row was removed (leave, kick, ban). Written and consumed by the 000212 triggers. The hourly cleanup removes a timeout once it has passed, and the whole row when it holds nothing else.';
 COMMENT ON TABLE departed_dm_participant_sanctions IS
     'Group-DM admin mute/deafen of a participant whose dm_participants row was removed (leave, kick, block reconciliation); written and consumed only by the 000212 triggers.';
