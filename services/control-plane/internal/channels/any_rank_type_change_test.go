@@ -2,7 +2,7 @@
 
 package channels_test
 
-// Security#71 Task 1.7: regression locks. Every channel type change stays
+// Task 1.7: regression locks. Every channel type change stays
 // refused (SH #460) and keeps the any-rank rows; synced moves, bulk reorders
 // and group deletes stay exempt from the any-rank verdict and never ask for an
 // MFA code. Moves never turn sync_permissions on.

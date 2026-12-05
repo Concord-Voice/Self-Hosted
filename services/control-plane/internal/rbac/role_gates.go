@@ -37,7 +37,7 @@ import (
 // when it newly confers one of these bits. It is narrower than
 // DangerousPermissions, the set the mask withholds: conferring ManageRoles, for
 // example, hands out no authority the actor could not already exercise. The
-// voice any-rank sub-permissions are in it (Security#71, D-P2), so setting one
+// voice any-rank sub-permissions are in it (any-rank D-P2), so setting one
 // asks for a step-up on an enforcing server.
 const dangerousGrantPermissions = PermAdministrator | PermManageDevResources | PermManageCryptoRotation |
 	AnyRankPermissions
@@ -216,7 +216,7 @@ func isRoleGateError(err error) bool {
 // out for the same reason: no resolver reads them (#467 I1). Both target
 // lookups use (target_type, target_id) indexes.
 //
-// Each allow is the merged value, inactive_any_rank included (Security#71):
+// Each allow is the merged value, inactive_any_rank included:
 // an assignment confers a row's set flags whatever their base state, which
 // AssignRole counts for an assigner without Administrator. RS4 is unaffected,
 // since the masked owner set keeps S.

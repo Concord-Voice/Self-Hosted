@@ -13,7 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Voice moderation authority (Concord-Voice/Security issue 168, #452 D-M6).
+// Voice moderation authority (#452 D-M6).
 //
 // The preamble authorizes the actor on the pool before any voice-state read,
 // transaction or lock. Mute and Deafen keep a narrow-only gate: the

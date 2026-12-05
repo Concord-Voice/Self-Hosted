@@ -1,6 +1,6 @@
 package rbac
 
-// Security#71 D-P31 (Review Focus 3): the census of the functions that put a
+// D-P31 (Review Focus 3): the census of the functions that put a
 // role's permissions or an override's allow on the wire. Every function under
 // internal/ that builds a Role, ChannelOverride or CategoryOverride, or scans
 // a row into one of their fields, is an emitter, and each must be listed in

@@ -2,7 +2,7 @@
 
 package rbac_test
 
-// Security#71 Task 1.3: the grant gate compares merged values (D-P2, D-P32,
+// Task 1.3: the grant gate compares merged values (D-P2, D-P32,
 // LD), so it asks for a factor when a flag is set, whether its base
 // permission is on or off, and never when a base permission is turned on or
 // off or a flag is cleared. Copies onto synced children never prompt (LF).

@@ -2,7 +2,7 @@
 
 package rbac_test
 
-// Security#71 Task 1.6: the Owner/Admin verdict on the writes that remove a
+// Task 1.6: the Owner/Admin verdict on the writes that remove a
 // row's flag without a request allow: both override deletes (the delegated
 // delete included) and sync enable, which deletes an unsynced channel's own
 // rows (D-P26, D-P27). Each reads the merged value, so a flag stored in

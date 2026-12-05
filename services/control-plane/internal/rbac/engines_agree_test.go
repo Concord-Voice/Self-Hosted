@@ -26,7 +26,7 @@ import (
 //   - GetVisibleChannelIDs, the per-server SQL channel list.
 //
 // Override rows come from #452's catalog literals, which predate the any-rank
-// bits 33-35 (S, Security#71): each channel's type set (C_text on text and
+// bits 33-35 (S): each channel's type set (C_text on text and
 // bulletin, C_voice on voice) and, on text and bulletin, also the union C. The
 // voice-only bits there are the inert residual I9 describes. Every state that
 // carries them is re-applied with them masked off and must give the same

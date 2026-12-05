@@ -1,6 +1,6 @@
 package rbac
 
-// The voice any-rank sub-permissions (Security#71, bits 33-35, S =
+// The voice any-rank sub-permissions (bits 33-35, S =
 // AnyRankPermissions). Each sub-bit has a base permission in the same row
 // (33 on 18, 34 on 19 and 35 on 20). splitAnyRank encodes the pairing. A flag
 // stays set; it takes effect only while its base permission is on in the same

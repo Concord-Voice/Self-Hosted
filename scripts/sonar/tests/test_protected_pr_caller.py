@@ -429,11 +429,23 @@ class CallerTests(unittest.TestCase):
         opener, _ = self._watch([DISPATCHED, big])
         self.assertEqual(opener.call_count, 2)
 
-    def test_poll_still_bounds_the_run_response(self):
-        huge = Response(200, {**RUN, "status": "completed", "conclusion": "success",
-                              "head_commit": {"message": "x" * CALLER.MAX_RUN_RESPONSE}})
-        with self.assertRaises(CALLER.Invalid):
-            self._watch([DISPATCHED, huge])
+    @staticmethod
+    def _run_of_size(size):
+        """A completed run response whose encoded body is exactly size bytes."""
+        def body(pad):
+            return json.dumps({**RUN, "status": "completed", "conclusion": "success",
+                               "head_commit": {"message": "x" * pad}}).encode()
+        raw = body(size - len(body(0)))
+        assert len(raw) == size
+        return Response(200, raw)
+
+    def test_poll_accepts_a_run_response_of_exactly_the_cap(self):
+        opener, _ = self._watch([DISPATCHED, self._run_of_size(CALLER.MAX_RUN_RESPONSE)])
+        self.assertEqual(opener.call_count, 2)
+
+    def test_poll_rejects_a_run_response_one_byte_over_the_cap(self):
+        with self.assertRaisesRegex(CALLER.Invalid, "size invalid"):
+            self._watch([DISPATCHED, self._run_of_size(CALLER.MAX_RUN_RESPONSE + 1)])
         self.assertEqual(self.opener.call_count, 2)
 
     def test_poll_malformed_response_fails_without_retry(self):

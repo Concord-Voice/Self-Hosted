@@ -30,7 +30,7 @@ import (
 //  3. after COMMIT, settleRoleGate.
 //
 // The gate fires on (new_allow &^ prior_allow) & D ≠ 0 (grantsDangerous), both
-// merged values (Security#71, D-P32). Denies are never gated: adding or
+// merged values (D-P32). Denies are never gated: adding or
 // removing one confers nothing. On an enforcing server the category upsert also
 // fires when its own sync copy would newly confer a D bit other than the
 // any-rank bits on a synced child, for ANY target (categoryCopyFires):
@@ -45,7 +45,7 @@ import (
 // row that does not exist yet, or was deleted concurrently, is prior 0, which
 // can only over-gate (#3454 §4).
 //
-// It is the merged allow, inactive_any_rank included (Security#71, D-P32), as
+// It is the merged allow, inactive_any_rank included (D-P32), as
 // the request is: setting an any-rank flag fires whether its base permission
 // is on or off in the row, and turning the base permission on or off never
 // does, because the merged flag state does not change.
@@ -199,7 +199,7 @@ func lockOverrideUpsertGateTx(
 // check on the requested allow: subsetEscalationVerdict, so an Administrator
 // is exempt and anyone else may allow only bits they hold at server scope.
 // The any-rank bits are left out here and never in subsetEscalationVerdict,
-// which AssignRole's count of a role's flags shares (Security#71, D-P28): the
+// which AssignRole's count of a role's flags shares (any-rank D-P28): the
 // any-rank verdict governs them, after this check.
 func overrideUpsertEscalationVerdict(actorPerms Permission, allow int64) error {
 	return subsetEscalationVerdict(actorPerms, int64(Permission(allow)&^AnyRankPermissions))
@@ -278,7 +278,7 @@ func overrideAllowFires(ctx context.Context, tx *sql.Tx, priorQuery, parentID st
 // locked synced children from the post-write category rows newly confers a
 // dangerous grant on any target of any child (categoryCopyFiresQuery).
 //
-// The any-rank bits are masked out (Security#71, LF, D-P32): a copy onto
+// The any-rank bits are masked out (LF, D-P32): a copy onto
 // synced children never prompts for them, because the category's own row took
 // the request arm when it was written. With bits 62, 25 and 4 outside the
 // override catalog, the arm can no longer fire, as #452 found (D-P3).

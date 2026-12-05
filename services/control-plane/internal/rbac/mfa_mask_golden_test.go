@@ -52,7 +52,7 @@ const rs9OwnerMentionEveryone = rbac.PermMentionEveryone
 // golden is 0x7FFFFFFF. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
 const pr452OwnerManageChannelPermissions = rbac.PermManageChannelPermissions
 
-// s71OwnerAnyRank is the third intended delta (Security#71): OwnerPermissions
+// s71OwnerAnyRank is the third intended delta: OwnerPermissions
 // gains the voice any-rank sub-permissions, bits 33-35, so the owner golden is
 // 0xE7FFFFFFF. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
 const s71OwnerAnyRank = rbac.AnyRankPermissions
@@ -533,10 +533,10 @@ func TestMFAMaskGolden_RS9DeltaIsOneNewBit(t *testing.T) {
 	require.Equal(t, 1, bits.OnesCount64(uint64(pr452OwnerManageChannelPermissions)),
 		"the #452 delta must be exactly one bit")
 	require.Equal(t, rbac.Permission(0), (goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions)&s71OwnerAnyRank,
-		"the Security#71 delta must be bits no earlier baseline had")
+		"the any-rank delta must be bits no earlier baseline had")
 	require.Equal(t, 3, bits.OnesCount64(uint64(s71OwnerAnyRank)),
-		"the Security#71 delta must be exactly bits 33-35")
+		"the any-rank delta must be exactly bits 33-35")
 	require.Equal(t, rbac.OwnerPermissions,
 		goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions|s71OwnerAnyRank,
-		"OwnerPermissions must be the 3421022 baseline plus the RS9, #452 and Security#71 deltas, and nothing else")
+		"OwnerPermissions must be the 3421022 baseline plus the RS9, #452 and any-rank deltas, and nothing else")
 }

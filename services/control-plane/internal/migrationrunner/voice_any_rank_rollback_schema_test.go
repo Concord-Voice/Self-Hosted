@@ -15,7 +15,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
-// Security#71: migration 000211 saves every any-rank flag in
+// Migration 000211 saves every any-rank flag in
 // any_rank_rollback_state when it goes down, and the next up reads it back. The
 // table is named only through current_schema(), never public., so both files
 // must act on the schema where the table lives even when the RBAC tables

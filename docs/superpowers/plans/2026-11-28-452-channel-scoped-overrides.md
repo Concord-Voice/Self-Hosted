@@ -22,7 +22,7 @@
     - Voice-only `V = C_voice &^ C_text = 0x103F0200 = 272564736`, derived and never its own literal.
     - PR 1 text set `C_text₀ = 0x0D40FC08 = 222362632`.
     - Text allow keep-mask `0x0D40FC00 = 222362624`. Text deny keep-mask `222362632`.
-  - Bits 31-35 are **not** #452's. #120 and Security#71 widen `C` in their own migrations.
+  - Bits 31-35 are **not** #452's. #120 and the voice any-rank sub-permissions work (bits 33-35) widen `C` in their own migrations.
   - `ServerOnlyPermissions = 0x228001F7 = 578814455`.
   - `ConcretePermissions = 0x7FFFFFFF`.
   - `DangerousPermissions = 0x4200419B`.
@@ -550,7 +550,7 @@ These tasks follow spec D-M11, I9, §6 and §7.1. Tasks 1.16-1.19 depend on 1.1-
 - **Evidence:** all pass.
 
 ### Task 3.3: Remove `categoryCopyFires`, keep the request branch of `overrideAllowFires`
-- **Files:** `internal/rbac/override_gates.go`: remove `categoryCopyFires` and the statement it runs, and keep only the request branch of `overrideAllowFires` (spec §7.3 step 2, D-P13). Security#71 makes that branch live again when it adds its in-catalog bits 33-35 to `dangerousGrantPermissions`. RS4 (`internal/rbac/role_gates.go`) is not touched.
+- **Files:** `internal/rbac/override_gates.go`: remove `categoryCopyFires` and the statement it runs, and keep only the request branch of `overrideAllowFires` (spec §7.3 step 2, D-P13). The voice any-rank sub-permissions work makes that branch live again when it adds its in-catalog bits 33-35 to `dangerousGrantPermissions`. RS4 (`internal/rbac/role_gates.go`) is not touched.
 - **Owner:** backend-developer
 - **Depends on:** none in PR 3
 - **Tests:** added by Task 3.4.

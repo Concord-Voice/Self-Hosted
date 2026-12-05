@@ -1136,7 +1136,7 @@ func TestAssignRole_ChannelConferralRefusal_StatusDoesNotDiscloseVoiceOccupancy(
 	assert.Equal(t, quietRec.Body.String(), busyRec.Body.String(), "byte-identical refusals")
 }
 
-// Security#71 F3: UpdateRole's any-rank 403 comes from the pooled pre-check,
+// F3: UpdateRole's any-rank 403 comes from the pooled pre-check,
 // before presence capture, so it is the same below and above the capture
 // bound. A non-admin Manage Roles holder clears 35 on a role storing 20|35, on
 // a quiet server and on one past presenceCaptureMaxChannels: both get the

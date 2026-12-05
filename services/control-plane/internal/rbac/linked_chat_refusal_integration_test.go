@@ -300,7 +300,7 @@ func TestUpsertChannelOverride_VoiceChannelLocksItsChat(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Any-rank bits on a chat (Security#71)
+// Any-rank bits on a chat
 // ─────────────────────────────────────────────────────────────────────────────
 
 // anyRankMoveDeny400 is the sub_permission_deny refusal of a deny that carries
@@ -318,7 +318,7 @@ func (f *linkedChatFixture) upsertBits(t *testing.T, actor testhelpers.TestUser,
 	return f.call(t, f.h.UpsertChannelOverride, http.MethodPut, gin.Params{{Key: "id", Value: channelID}}, actor, body)
 }
 
-// C holds the any-rank bits 33-35 since Security#71, so Stage A passes an
+// C holds the any-rank bits 33-35 since the any-rank work, so Stage A passes an
 // allow of bits 20 and 35. The request then reaches the linked-chat refusal and
 // answers its 400, not the catalog 400 Stage A gave before S joined C.
 func TestUpsertChannelOverride_LinkedChat_AnyRankAllow400(t *testing.T) {
