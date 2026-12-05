@@ -188,7 +188,7 @@ const (
 // COLLATE "C": a linguistic collation such as en_US ignores punctuation on the
 // first pass, so the range would miss keys there and the cap would never fire.
 // The obligation table keeps permanent key-reuse tombstones (000118) for every
-// user, so the ranges must be served by migration 000211's COLLATE "C" index;
+// user, so the ranges must be served by migration 000212's COLLATE "C" index;
 // PostgreSQL uses that index only when the predicate names the same collation.
 const unresolvedProfileUploadEvidenceQuery = `
 	WITH bounded_evidence AS (

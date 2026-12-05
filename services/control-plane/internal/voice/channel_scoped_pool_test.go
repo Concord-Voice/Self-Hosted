@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -304,4 +305,42 @@ func TestRevokeTempAccess_HierarchyReadFailureIs500WithClass(t *testing.T) {
 		assert.Contains(t, body, "equal or higher role position")
 		assert.NotContains(t, logs.String(), "voice_mod_hierarchy_read")
 	})
+}
+
+// A self-move is decided by resolveActorVoiceChannelTx, which keeps the general
+// resolver's bit-62 meaning (#452 I8), so the pool must not drop a legacy channel
+// bit 62 for it: a member whose access to the destination comes only from such a
+// row is admitted to the transaction and moved, as a plain join would admit them.
+// The control without the row is still refused before BeginTx. The moderated-move
+// strip is pinned by TestPoolHasVoiceModPerms_ChannelBit62StrippedOnThePool.
+// PR 569 review, Codex.
+func TestPreflightMoveDestination_SelfMoveLegacyBit62MatchesTransaction(t *testing.T) {
+	for _, enforcing := range []bool{false, true} {
+		for _, legacy := range []bool{true, false} {
+			t.Run("enforcing="+strconv.FormatBool(enforcing)+"/legacy="+strconv.FormatBool(legacy), func(t *testing.T) {
+				f := newDelegateFixture(t, "poolself")
+				from := f.voiceChannel(t, "poolself-from")
+				to := f.voiceChannel(t, "poolself-to")
+				hideVoiceChannel(t, f.ts, f.serverID, to)
+				if legacy {
+					f.legacyAdminAllow(t, to)
+				}
+				joinVoice(t, f.ts, from, f.delegate.ID)
+				testhelpers.SetServerMFAEnforcement(t, f.ts.DB, f.serverID, enforcing)
+				router, counter, _, _ := faultyHandler(t, f.ts)
+				call := moderationCall{"move", http.MethodPost, "/move", map[string]string{"target_channel_id": to}}
+				code, body := doModeration(t, router, f.delegate.ID, f.serverID, f.delegate.ID, call)
+				if !legacy {
+					assert.Equal(t, http.StatusForbidden, code, body)
+					assert.JSONEq(t, insufficientBody, body)
+					assert.Zero(t, counter.n.Load(), "refused before BeginTx")
+					return
+				}
+				assert.Equal(t, http.StatusOK, code, body)
+				assert.Positive(t, counter.n.Load(), "admitted to the transaction")
+				assert.False(t, moveTempOverrideExists(t, f.ts, to, f.delegate.ID), "a self-move inserts no temp grant")
+				assert.Equal(t, 0, auditMoveCount(t, f.ts, f.serverID, f.delegate.ID), "a self-move is never audited")
+			})
+		}
+	}
 }

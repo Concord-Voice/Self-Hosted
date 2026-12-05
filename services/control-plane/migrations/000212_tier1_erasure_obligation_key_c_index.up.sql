@@ -1,4 +1,4 @@
--- 000211_tier1_erasure_obligation_key_c_index.up.sql
+-- 000212_tier1_erasure_obligation_key_c_index.up.sql
 -- Serves the unresolved profile upload cap (createProfileTier1UploadIntent),
 -- which counts a user's erasure obligations by key prefix. The table keeps
 -- permanent key-reuse tombstones (000118) for every user, so without this

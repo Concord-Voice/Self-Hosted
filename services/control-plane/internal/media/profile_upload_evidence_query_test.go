@@ -11,7 +11,7 @@ import (
 )
 
 // The unresolved-evidence count reaches tier1_erasure_delete_obligations
-// through migration 000211's COLLATE "C" index, also under a generic plan.
+// through migration 000212's COLLATE "C" index, also under a generic plan.
 // The table keeps a permanent tombstone for every deleted profile key, so a
 // sequential scan here grows with every user's history while the upload holds
 // the user row lock. The index serves the ranges only when the predicate
