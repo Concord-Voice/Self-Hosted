@@ -15260,7 +15260,7 @@ paths:
         carries `grace`. `waived`: the cancel came within 7 days of the first
         failed payment, so every open invoice is voided and access ends now.
         `owed`: the first unpaid invoice stays owed and later ones are voided;
-        `invoice_url` (only when https on invoice.stripe.com), `amount_due` and
+        `invoice_url` (only when https on invoice.stripe.com), `amount_remaining` and
         `currency` describe it. `pending`: Stripe could not be reached; a worker
         finishes the settlement. `grace` is absent for an active subscription.
       operationId: cancelBookedSubscription
@@ -15287,7 +15287,7 @@ paths:
                       invoice_url:
                         type: string
                         format: uri
-                      amount_due:
+                      amount_remaining:
                         type: integer
                         format: int64
                         description: What is still owed (Stripe amount_remaining), in the smallest currency unit
@@ -22589,7 +22589,7 @@ components:
     BillingInvoiceDue:
       type: object
       description: Checkout refused because an invoice is open (`error` is `invoice_due`).
-      required: [error, amount_due, currency]
+      required: [error, amount_remaining, currency]
       properties:
         error:
           type: string
@@ -22598,7 +22598,7 @@ components:
           type: string
           format: uri
           description: Stripe's invoice payment page; present only when https on invoice.stripe.com
-        amount_due:
+        amount_remaining:
           type: integer
           format: int64
           description: What is still owed (Stripe amount_remaining), in the smallest currency unit

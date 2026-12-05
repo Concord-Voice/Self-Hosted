@@ -61,7 +61,7 @@ func TestCancelSubscription_PastDueAfter7Days_Owed(t *testing.T) {
 
 	assert.Equal(t, map[string]any{
 		"outcome": "owed", "invoice_url": "https://invoice.stripe.com/i/test_in_feb_change",
-		"amount_due": float64(999), "currency": "usd",
+		"amount_remaining": float64(999), "currency": "usd",
 	}, got["grace"])
 	assert.Empty(t, env.Fake.requestsTo(http.MethodDelete, subPath+"sub_change"))
 	assert.Empty(t, voidRequests(env.Fake, "in_feb_change"))

@@ -351,10 +351,10 @@ ON CONFLICT (stripe_subscription_id) DO NOTHING;
 { "canceling": true,
   "grace": { "outcome": "waived",
              "invoice_url": "https://invoice.stripe.com/...",
-             "amount_due": 999, "currency": "usd" } }
+             "amount_remaining": 999, "currency": "usd" } }
 ```
 
-  `outcome` is `waived`, `owed` or `pending`; `invoice_url`, `amount_due` and `currency`
+  `outcome` is `waived`, `owed` or `pending`; `invoice_url`, `amount_remaining` and `currency`
   are present for `owed` only. `grace` is present only for a `past_due` cancel that leaves
   an invoice waived, owed or undecided (a `past_due` customer whose invoice was paid a moment
   before gets the plain `active` answer), and `canceling: true` stays, so current clients
@@ -393,7 +393,7 @@ Under the per-Customer Checkout lock, after `customerHasLiveSubscription` (so
 ```
 409 {"error": "invoice_due",
      "invoice_url": "https://invoice.stripe.com/...",
-     "amount_due": 999, "currency": "usd"}
+     "amount_remaining": 999, "currency": "usd"}
 ```
 
 - `invoice_url` is included only when it parses as `https` with host `invoice.stripe.com`;

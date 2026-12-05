@@ -145,8 +145,8 @@ func TestSettleNow_ExitWithBlockedVoidReportsOwed(t *testing.T) {
 	assert.Equal(t, classVoidBlocked, mustGraceState(t, env.DB, "sub_xb").ErrorClass.String)
 	h, ok := graceResponse(out)
 	require.True(t, ok)
-	assert.Equal(t, out.anchor.AmountRemaining, h["amount_due"], "the cancel answer names what is still owed")
-	assert.Less(t, h["amount_due"], out.anchor.AmountDue)
+	assert.Equal(t, out.anchor.AmountRemaining, h["amount_remaining"], "the cancel answer names what is still owed")
+	assert.Less(t, h["amount_remaining"], out.anchor.AmountDue)
 
 	again := env.Svc.settleSubscriptionNow(graceCtx(t), "sub_xb", "cus_xb")
 	assert.Equal(t, graceOwed, again.state, "the completed row is not reported as waived either")

@@ -278,7 +278,7 @@ func graceResponse(o graceOutcome) (gin.H, bool) {
 			if u, ok := payableInvoiceURL(o.anchor.HostedInvoiceURL); ok {
 				h["invoice_url"] = u
 			}
-			h["amount_due"] = o.anchor.AmountRemaining
+			h["amount_remaining"] = o.anchor.AmountRemaining
 			h["currency"] = string(o.anchor.Currency)
 		}
 		return h, true

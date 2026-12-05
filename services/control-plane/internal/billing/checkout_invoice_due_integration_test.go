@@ -43,7 +43,7 @@ func TestCheckout_PartlyPaidInvoice_ReportsRemaining(t *testing.T) {
 
 	w := postCheckout(env.Svc, user, bodyWingYearly)
 	require.Equal(t, http.StatusConflict, w.Code, "body: %s", w.Body.String())
-	assert.EqualValues(t, 899, decodeBody(t, w.Body)["amount_due"], "what is still owed, not the original amount")
+	assert.EqualValues(t, 899, decodeBody(t, w.Body)["amount_remaining"], "what is still owed, not the original amount")
 }
 
 func TestCheckout_OpenInvoice_Refuses409(t *testing.T) {
@@ -56,7 +56,7 @@ func TestCheckout_OpenInvoice_Refuses409(t *testing.T) {
 	got := decodeBody(t, w.Body)
 	assert.Equal(t, "invoice_due", got["error"])
 	assert.Equal(t, "https://invoice.stripe.com/i/test_in_old", got["invoice_url"], "the older invoice")
-	assert.EqualValues(t, 999, got["amount_due"])
+	assert.EqualValues(t, 999, got["amount_remaining"])
 	assert.Equal(t, "usd", got["currency"])
 	assert.Empty(t, env.Fake.requestsTo(http.MethodPost, sessionsListPath), "no session created")
 	for _, w := range env.Fake.writes() {
