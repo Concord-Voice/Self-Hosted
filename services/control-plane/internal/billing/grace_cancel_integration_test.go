@@ -42,8 +42,9 @@ func TestCancelSubscription_PastDueWithin7Days_Waives(t *testing.T) {
 	got := cancelBody(t, postPlanAction(user, "/billing/subscription-cancel", env.Svc.CancelSubscription))
 
 	assert.Equal(t, map[string]any{"outcome": "waived"}, got["grace"])
-	var order []string
-	for _, r := range env.Fake.writes() {
+	writes := env.Fake.writes()
+	order := make([]string, 0, len(writes))
+	for _, r := range writes {
 		order = append(order, r.Method+" "+r.Path)
 	}
 	assert.Equal(t, []string{
