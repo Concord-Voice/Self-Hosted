@@ -37,7 +37,7 @@ import (
 // when it newly confers one of these bits. It is narrower than
 // DangerousPermissions, the set the mask withholds: conferring ManageRoles, for
 // example, hands out no authority the actor could not already exercise. The
-// voice any-rank sub-permissions are in it (D-P2), so setting one
+// voice any-rank sub-permissions are in it (any-rank D-P2), so setting one
 // asks for a step-up on an enforcing server.
 const dangerousGrantPermissions = PermAdministrator | PermManageDevResources | PermManageCryptoRotation |
 	AnyRankPermissions

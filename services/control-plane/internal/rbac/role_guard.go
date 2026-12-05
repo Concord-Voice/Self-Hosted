@@ -352,7 +352,7 @@ func (h *Handler) preCheckRoleMutation(
 }
 
 // roleConferredBits is what a non-owner's role subset check compares
-// (D-P28). It is never folded into subsetEscalationVerdict, which
+// (any-rank D-P28). It is never folded into subsetEscalationVerdict, which
 // the override writers share.
 //
 //   - confersRequested: the request without S. The any-rank verdict governs S

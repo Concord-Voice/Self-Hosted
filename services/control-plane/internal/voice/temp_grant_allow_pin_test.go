@@ -8,7 +8,7 @@ import (
 )
 
 // A temporary move grant confers View, Join and Speak and nothing else: no
-// voice moderation bit and no any-rank sub-permission (D-P19).
+// voice moderation bit and no any-rank sub-permission (any-rank D-P19).
 // Widening tempGrantAllow must fail here, not pass review.
 func TestTempGrantAllow_CarriesNoModerationBits(t *testing.T) {
 	moderation := rbac.PermMuteMembers | rbac.PermDeafenMembers | rbac.PermMoveMembers | rbac.AnyRankPermissions

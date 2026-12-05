@@ -199,7 +199,7 @@ func lockOverrideUpsertGateTx(
 // check on the requested allow: subsetEscalationVerdict, so an Administrator
 // is exempt and anyone else may allow only bits they hold at server scope.
 // The any-rank bits are left out here and never in subsetEscalationVerdict,
-// which AssignRole's count of a role's flags shares (D-P28): the
+// which AssignRole's count of a role's flags shares (any-rank D-P28): the
 // any-rank verdict governs them, after this check.
 func overrideUpsertEscalationVerdict(actorPerms Permission, allow int64) error {
 	return subsetEscalationVerdict(actorPerms, int64(Permission(allow)&^AnyRankPermissions))

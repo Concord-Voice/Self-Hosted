@@ -1101,7 +1101,7 @@ func (r rgBusyRoute) do(t *testing.T, ts *testhelpers.TestServer, h *rbac.Handle
 // The override routes are driven with allow 18|33: bits 62, 25 and 4 cannot
 // reach the gate through them (the #452 PR 1 catalog refuses those bits
 // first), but bits 33-35 are catalog bits and reach the request arm
-// (D-P3). The fixture's channel and synced child are voice
+// (any-rank D-P3). The fixture's channel and synced child are voice
 // channels, so that allow lands once verified. The role routes guard the
 // same set.
 //
