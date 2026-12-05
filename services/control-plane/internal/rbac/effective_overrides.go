@@ -77,14 +77,61 @@ type effectiveOverridesResponse struct {
 type effectiveTargetQuery struct{ targetType, targetID string }
 
 // effectiveScope is where the values are computed: a channel, or a category
-// when category is set, and the set its overrides may hold.
+// when category is set, and the set its overrides may hold. readOverrideScope
+// fills set inside the snapshot.
 type effectiveScope struct {
 	category bool
 	id       string
 	set      Permission
 }
 
-var errEffectiveTargetNotFound = errors.New("effective target not found")
+var (
+	errEffectiveTargetNotFound = errors.New("effective target not found")
+	errEffectiveScopeNotFound  = errors.New("effective scope not found")
+)
+
+const (
+	overrideChannelScopeQuery  = `SELECT COALESCE(type, '') FROM channels WHERE id = $1 AND server_id = $2`
+	overrideCategoryScopeQuery = `SELECT EXISTS(SELECT 1 FROM channel_groups WHERE id = $1 AND server_id = $2)`
+)
+
+// readOverrideScope re-reads scope s and returns the set its overrides may
+// hold. Run it as the first statement of a REPEATABLE READ transaction:
+// PostgreSQL takes the snapshot there, so a scope deleted after the handler's
+// pool lookup is errEffectiveScopeNotFound, and one deleted later stays
+// visible to every read after it. The set comes from the channel type read
+// here, so it agrees with the rows read in the same snapshot.
+func readOverrideScope(ctx context.Context, q rowQuerier, serverID string, s effectiveScope) (Permission, error) {
+	if s.category {
+		var exists bool
+		if err := q.QueryRowContext(ctx, overrideCategoryScopeQuery, s.id, serverID).Scan(&exists); err != nil {
+			return 0, fmt.Errorf("read override scope: %w", err)
+		}
+		if !exists {
+			return 0, errEffectiveScopeNotFound
+		}
+		return ChannelOverridablePermissions, nil
+	}
+	var channelType string
+	err := q.QueryRowContext(ctx, overrideChannelScopeQuery, s.id, serverID).Scan(&channelType)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, errEffectiveScopeNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read override scope: %w", err)
+	}
+	return OverridablePermissionsForChannelType(channelType), nil
+}
+
+// respondOverrideScopeNotFound writes the route's own 404 for a scope that is
+// gone.
+func respondOverrideScopeNotFound(c *gin.Context, category bool) {
+	msg := errMsgChannelNotFound
+	if category {
+		msg = errMsgCategoryNotFound
+	}
+	c.JSON(http.StatusNotFound, gin.H{"error": msg})
+}
 
 // parseEffectiveTargetQuery validates the target query without reading the
 // database. Each parameter must appear exactly once, and target_id must be
@@ -112,9 +159,15 @@ const (
 )
 
 // loadEffectiveValues computes one target's values in scope s. It runs only
-// after the caller is authorized, and reports a target that is not a member
-// of, or a role of, serverID as errEffectiveTargetNotFound.
+// after the caller is authorized. Its first statement re-reads the scope, so a
+// scope that is gone is errEffectiveScopeNotFound, and a target that is not a
+// member of, or a role of, serverID is errEffectiveTargetNotFound.
 func loadEffectiveValues(ctx context.Context, q rowQuerier, serverID string, t effectiveTargetQuery, s effectiveScope) (effectiveOverridesResponse, error) {
+	set, err := readOverrideScope(ctx, q, serverID, s)
+	if err != nil {
+		return effectiveOverridesResponse{}, err
+	}
+	s.set = set
 	load := loadUserEffectiveValues
 	if t.targetType == "role" {
 		load = loadRoleEffectiveValues
@@ -193,8 +246,10 @@ func loadRoleEffectiveValues(ctx context.Context, q rowQuerier, serverID, roleID
 }
 
 // respondEffectiveValues loads the values in one read-only REPEATABLE READ
-// snapshot, so the membership, role and override reads agree, and writes the
-// 200, the typed 404 or a 500. It writes no cache entry and no audit row.
+// snapshot whose first statement re-checks the scope, so a channel or category
+// deleted after the pool lookup is the route's own 404, and the scope,
+// membership, role and override reads agree. It writes the 200, a 404 or a
+// 500, and no cache entry and no audit row.
 func (h *Handler) respondEffectiveValues(c *gin.Context, serverID string, t effectiveTargetQuery, s effectiveScope) {
 	ctx := c.Request.Context()
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
@@ -210,6 +265,10 @@ func (h *Handler) respondEffectiveValues(c *gin.Context, serverID string, t effe
 	}()
 
 	resp, err := loadEffectiveValues(ctx, tx, serverID, t, s)
+	if errors.Is(err, errEffectiveScopeNotFound) {
+		respondOverrideScopeNotFound(c, s.category)
+		return
+	}
 	if errors.Is(err, errEffectiveTargetNotFound) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgTargetNotFound, "target_not_found": true})
 		return
@@ -244,9 +303,10 @@ func (h *Handler) GetChannelOverrideEffective(c *gin.Context) {
 		return
 	}
 
-	var serverID, channelType string
+	// The type is read again inside the snapshot (readOverrideScope).
+	var serverID string
 	var linkedChat bool
-	err = h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, COALESCE(type, ''), linked_voice_channel_id IS NOT NULL FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType, &linkedChat)
+	err = h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, linked_voice_channel_id IS NOT NULL FROM channels WHERE id = $1`, channelID).Scan(&serverID, &linkedChat)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return
@@ -268,7 +328,7 @@ func (h *Handler) GetChannelOverrideEffective(c *gin.Context) {
 		respondLinkedVoiceChat(c)
 		return
 	}
-	h.respondEffectiveValues(c, serverID, target, effectiveScope{id: channelID, set: OverridablePermissionsForChannelType(channelType)})
+	h.respondEffectiveValues(c, serverID, target, effectiveScope{id: channelID})
 }
 
 // GetCategoryOverrideEffective is GetChannelOverrideEffective for a category:
@@ -302,5 +362,5 @@ func (h *Handler) GetCategoryOverrideEffective(c *gin.Context) {
 	if !h.authorizeCategoryOverrideRead(c, serverID, userID) {
 		return
 	}
-	h.respondEffectiveValues(c, serverID, target, effectiveScope{category: true, id: categoryID, set: ChannelOverridablePermissions})
+	h.respondEffectiveValues(c, serverID, target, effectiveScope{category: true, id: categoryID})
 }

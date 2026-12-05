@@ -2588,10 +2588,9 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
-	// Verify channel exists and get server ID for membership check. The type
-	// selects the catalog set the response advertises (#452, D-M11).
-	var serverID, channelType string
-	err := h.db.QueryRowContext(c.Request.Context(), `SELECT server_id, COALESCE(type, '') FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType)
+	// Verify channel exists and get server ID for membership check.
+	var serverID string
+	err := h.db.QueryRowContext(c.Request.Context(), `SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&serverID)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 		return
@@ -2606,6 +2605,33 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
+	// One read-only REPEATABLE READ snapshot whose first statement re-reads
+	// the channel, so a channel deleted after the lookup above is a 404, not
+	// an empty list. The type it reads selects the catalog set the response
+	// advertises (#452, D-M11).
+	ctx := c.Request.Context()
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		h.log.Error("Failed to begin override list read", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		return
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Warn("Failed to roll back override list read", "error", rbErr)
+		}
+	}()
+	set, err := readOverrideScope(ctx, tx, serverID, effectiveScope{id: channelID})
+	if errors.Is(err, errEffectiveScopeNotFound) {
+		respondOverrideScopeNotFound(c, false)
+		return
+	}
+	if err != nil {
+		h.log.Error(errMsgFailedQueryChannel, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		return
+	}
+
 	query := `
 		SELECT id, channel_id, target_type, target_id, allow, deny, created_at, updated_at
 		FROM channel_permission_overrides
@@ -2613,7 +2639,7 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		ORDER BY target_type, created_at
 	`
 
-	rows, err := h.db.Query(query, channelID)
+	rows, err := tx.QueryContext(ctx, query, channelID)
 	if err != nil {
 		h.log.Error("Failed to query overrides", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
@@ -2638,12 +2664,17 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
 		return
 	}
+	if err := tx.Commit(); err != nil {
+		h.log.Error("Failed to commit override list read", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchOverrides})
+		return
+	}
 
 	// #452 PR 2: the set this channel's overrides may hold, the same set the
 	// upsert's type check accepts, and the capability flag.
 	c.JSON(http.StatusOK, gin.H{
 		"overrides":               overrides,
-		"overridable_permissions": overridablePermissionsWire(OverridablePermissionsForChannelType(channelType)),
+		"overridable_permissions": overridablePermissionsWire(set),
 		"capabilities":            overrideListCapabilities(),
 	})
 }

@@ -777,6 +777,154 @@ func TestEffectiveOverrides_Category_ValuesInsideUnion(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// A scope deleted after the handler's pool lookup
+// ─────────────────────────────────────────────────────────────────────────────
+
+const (
+	channelScopeRead  = `FROM channels WHERE id = $1 AND server_id = $2`
+	categoryScopeRead = `FROM channel_groups WHERE id = $1 AND server_id = $2`
+)
+
+// deleteScope is a hook callback that deletes a channel or a category on the
+// fixture pool, so the delete commits beside the request's own transaction.
+func deleteScope(ts *testhelpers.TestServer, query, id string) func() error {
+	return func() error {
+		_, err := ts.DB.Exec(query, id)
+		return err
+	}
+}
+
+// The handler finds the scope on the pool before it authorizes, and reads the
+// values in a snapshot afterwards. A scope deleted before the snapshot is the
+// route's own 404, never a 200 built from the empty rows the cascade left. A
+// scope deleted once the snapshot is taken still reads as it was, so the
+// values never mix the two states.
+func TestEffectiveOverrides_ScopeDeletedAfterLookup(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	f := newEffFixture(t, ts)
+	target := f.addMember(t)
+	_, b := f.defaultRole(t)
+	require.NotZero(t, b&rbac.PermViewTextChannels, "@all must hold View Text for the seeded deny to show")
+	viewText := int64(rbac.PermViewTextChannels)
+	const targetMemberRead = `FROM server_members WHERE server_id = $1 AND user_id = $2`
+
+	scopes := []struct {
+		name, scopeRead, deleteSQL, notFound string
+		path                                 func(string) string
+		create                               func(t *testing.T) string
+	}{
+		{
+			name:      "channel",
+			scopeRead: channelScopeRead,
+			deleteSQL: `DELETE FROM channels WHERE id = $1`,
+			notFound:  `{"error":"Channel not found"}`,
+			path:      channelEffectivePath,
+			create: func(t *testing.T) string {
+				// A text channel, so the delete cascades to no linked chat.
+				id := ts.CreateTestChannel(t, f.serverID, "eff-gone")
+				ts.CreateChannelOverride(t, id, "user", target.ID, 0, viewText)
+				return id
+			},
+		},
+		{
+			name:      "category",
+			scopeRead: categoryScopeRead,
+			deleteSQL: `DELETE FROM channel_groups WHERE id = $1`,
+			notFound:  `{"error":"Category not found"}`,
+			path:      categoryEffectivePath,
+			create: func(t *testing.T) string {
+				id := createTestCategory(t, ts, f.serverID, "eff-gone-cat")
+				_, err := ts.DB.Exec(`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny)
+					VALUES ($1, $2, 'user', $3, 0, $4)`, uuid.New().String(), id, target.ID, viewText)
+				require.NoError(t, err)
+				return id
+			},
+		},
+	}
+	for _, sc := range scopes {
+		t.Run(sc.name+"/deleted before the snapshot", func(t *testing.T) {
+			id := sc.create(t)
+			path := effectiveURL(sc.path(id), "user", target.ID)
+			hook.ArmArg([]string{sc.scopeRead}, id, deleteScope(ts, sc.deleteSQL, id), nil)
+			w := f.get(path, f.owner.AccessToken)
+			seen, betweenErr := hook.Report()
+			require.Equal(t, 1, seen, "the in-snapshot scope read must fire the hook")
+			require.NoError(t, betweenErr)
+			assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+			assert.JSONEq(t, sc.notFound, w.Body.String())
+		})
+		t.Run(sc.name+"/deleted inside the snapshot", func(t *testing.T) {
+			id := sc.create(t)
+			path := effectiveURL(sc.path(id), "user", target.ID)
+			// The owner's own reads carry the owner's id, so only the
+			// target's membership read matches.
+			hook.ArmArg([]string{targetMemberRead}, target.ID, deleteScope(ts, sc.deleteSQL, id), nil)
+			got := decodeEffective(t, f.get(path, f.owner.AccessToken))
+			seen, betweenErr := hook.Report()
+			require.Equal(t, 1, seen, "the target's membership read must fire the hook")
+			require.NoError(t, betweenErr)
+			assert.False(t, got.ignored)
+			assert.NotZero(t, got.without&rbac.PermViewTextChannels, "without the row the target sees the scope")
+			assert.Zero(t, got.with&rbac.PermViewTextChannels, "the snapshot still holds the deleted scope's row")
+
+			w := f.get(path, f.owner.AccessToken)
+			assert.Equal(t, http.StatusNotFound, w.Code, "CONTROL: the scope is gone now: %s", w.Body.String())
+		})
+	}
+}
+
+// ListChannelOverrides reads its rows the same way: a channel deleted before
+// the snapshot is a 404, not an empty list, and one deleted inside it still
+// lists its rows.
+func TestListChannelOverrides_ChannelDeletedAfterLookup(t *testing.T) {
+	hook, hookedDB := stmthook.Open(t)
+	ts := testhelpers.SetupTestServerWithRouterDB(t, hookedDB)
+	f := newEffFixture(t, ts)
+	target := f.addMember(t)
+	const deleteChannel = `DELETE FROM channels WHERE id = $1`
+	seeded := func(t *testing.T) string {
+		t.Helper()
+		id := ts.CreateTestChannel(t, f.serverID, "list-gone")
+		ts.CreateChannelOverride(t, id, "user", target.ID, 0, int64(rbac.PermViewTextChannels))
+		return id
+	}
+
+	t.Run("deleted before the snapshot", func(t *testing.T) {
+		id := seeded(t)
+		hook.ArmArg([]string{channelScopeRead}, id, deleteScope(ts, deleteChannel, id), nil)
+		w := f.get(channelOverridesPath(id), f.owner.AccessToken)
+		seen, betweenErr := hook.Report()
+		require.Equal(t, 1, seen, "the in-snapshot channel read must fire the hook")
+		require.NoError(t, betweenErr)
+		assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+		assert.JSONEq(t, `{"error":"Channel not found"}`, w.Body.String())
+	})
+	t.Run("deleted inside the snapshot", func(t *testing.T) {
+		id := seeded(t)
+		hook.ArmArg([]string{`ORDER BY target_type, created_at`}, id, deleteScope(ts, deleteChannel, id), nil)
+		w := f.get(channelOverridesPath(id), f.owner.AccessToken)
+		seen, betweenErr := hook.Report()
+		require.Equal(t, 1, seen, "the override list read must fire the hook")
+		require.NoError(t, betweenErr)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body struct {
+			Overrides []struct {
+				TargetID string `json:"target_id"`
+			} `json:"overrides"`
+			OverridablePermissions string `json:"overridable_permissions"`
+		}
+		testhelpers.ParseJSON(t, w, &body)
+		require.Len(t, body.Overrides, 1, "the snapshot still holds the deleted channel's row")
+		assert.Equal(t, target.ID, body.Overrides[0].TargetID)
+		assert.Equal(t, strconv.FormatInt(int64(rbac.TextChannelOverridablePermissions), 10), body.OverridablePermissions)
+
+		w = f.get(channelOverridesPath(id), f.owner.AccessToken)
+		assert.Equal(t, http.StatusNotFound, w.Code, "CONTROL: the channel is gone now: %s", w.Body.String())
+	})
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // capabilities.effective_permissions
 // ─────────────────────────────────────────────────────────────────────────────
 
