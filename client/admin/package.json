@@ -16,12 +16,12 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
-    "lucide-react": "^1.81.0",
+    "lucide-react": "^1.84.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@eslint-react/eslint-plugin": "^5.30.6",
+    "@eslint-react/eslint-plugin": "^5.30.7",
     "@playwright/test": "^1.65.1",
     "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
@@ -32,8 +32,8 @@
     "@typescript/native": "npm:typescript@~7.0.2",
     "@vitejs/plugin-react": "^6.3.0",
     "@vitest/coverage-istanbul": "^5.1.2",
-    "eslint": "^10.15.0",
-    "eslint-config-prettier": "^10.1.8",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
     "globals": "^17.14.0",
     "jsdom": "^31.0.1",
     "msw": "^3.0.8",
