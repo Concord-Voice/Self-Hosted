@@ -24,7 +24,7 @@ RUN npm run build && test -f dist/index.html
 # the shipped stdlib directly, without a GOTOOLCHAIN build-time download.
 # The `go` directive separately controls the module's compatibility defaults.
 # scripts/check-go-toolchain.py enforces alignment with Dockerfile.ops-agent.
-FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+FROM golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968 AS builder
 
 WORKDIR /app
 
