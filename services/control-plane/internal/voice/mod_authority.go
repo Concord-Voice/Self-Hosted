@@ -314,6 +314,7 @@ func findVoiceChannelsTx(ctx context.Context, tx *sql.Tx, serverID, targetID str
 		SELECT vp.channel_id FROM voice_participants vp
 		JOIN channels c ON c.id = vp.channel_id
 		WHERE c.server_id = $1 AND vp.user_id = $2
+		  AND vp.disconnected_at IS NULL
 		ORDER BY vp.channel_id
 	`, serverID, targetID)
 	if err != nil {

@@ -186,6 +186,10 @@ type Client struct {
 	// but misapply them to Custom Status, so live activity deltas remain disabled
 	// until a client opts into the corrected contract.
 	activityRichPresenceCapable bool
+	// voiceRosterV2Capable is declared explicitly on the authenticated WebSocket
+	// upgrade (?voice_roster_v2=1). Legacy clients reject unknown event types or
+	// soft_disconnected actions, so v2-only voice frames are gated on this flag.
+	voiceRosterV2Capable bool
 	// richPresenceDelivered is the activity projection currently queued for this
 	// connection. The active-category erasure terminal consults it before naming
 	// a sender, so an opted-in client cannot observe clears for state it never

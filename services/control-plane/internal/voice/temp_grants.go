@@ -247,6 +247,7 @@ func verifyTemporaryGrantSource(
 			SELECT 1 FROM voice_participants vp
 			JOIN channels source ON source.id = vp.channel_id
 			WHERE vp.channel_id = $1 AND vp.user_id = $2 AND source.server_id = $3
+			  AND vp.disconnected_at IS NULL
 		)`, expectedSourceChannelID, userID, serverID,
 	).Scan(&sourceStillCurrent); err != nil {
 		return fmt.Errorf("temp grant source participant check: %w", err)
@@ -509,7 +510,11 @@ func orphanTemporaryGrantEligibleTx(ctx context.Context, tx *sql.Tx, channelID, 
 	}
 	var participantExists bool
 	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS (SELECT 1 FROM voice_participants WHERE channel_id = $1 AND user_id = $2)`,
+		`SELECT EXISTS (
+			SELECT 1 FROM voice_participants
+			WHERE channel_id = $1 AND user_id = $2
+			  AND (disconnected_at IS NULL OR disconnect_expires_at > clock_timestamp())
+		)`,
 		channelID, userID,
 	).Scan(&participantExists); err != nil {
 		return false, fmt.Errorf("recheck orphan temporary grant participant: %w", err)

@@ -1,0 +1,622 @@
+package voice_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
+	"github.com/google/uuid"
+	gorillaWS "github.com/gorilla/websocket"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func connectSoftPresenceWSClient(
+	t *testing.T,
+	ts *testhelpers.TestServer,
+	user testhelpers.TestUser,
+	v2Capable bool,
+) *gorillaWS.Conn {
+	t.Helper()
+	httpServer := httptest.NewServer(ts.Router)
+	t.Cleanup(httpServer.Close)
+
+	issued := ts.DoRequest(http.MethodPost, "/api/v1/auth/ws-ticket", nil,
+		testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, issued.Code)
+	var body struct {
+		Ticket string `json:"ticket"`
+	}
+	testhelpers.ParseJSON(t, issued, &body)
+	require.NotEmpty(t, body.Ticket)
+
+	wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") +
+		"/api/v1/ws?ticket=" + body.Ticket + "&activity_rich_presence=1"
+	if v2Capable {
+		wsURL += "&voice_roster_v2=1"
+	}
+	conn, resp, err := gorillaWS.DefaultDialer.Dial(wsURL, nil)
+	require.NoError(t, err)
+	if resp != nil && resp.Body != nil {
+		t.Cleanup(func() { _ = resp.Body.Close() })
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+	return conn
+}
+
+func waitForVoiceStateAction(
+	t *testing.T,
+	conn *gorillaWS.Conn,
+	wantType, wantAction, wantUserID string,
+) voiceWireEnvelope {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for {
+		var envelope voiceWireEnvelope
+		require.NoError(t, conn.ReadJSON(&envelope))
+		if envelope.Type != wantType {
+			continue
+		}
+		action, _ := envelope.Data["action"].(string)
+		if action != wantAction {
+			continue
+		}
+		if wantUserID != "" {
+			uid, _ := envelope.Data["user_id"].(string)
+			if uid != wantUserID {
+				continue
+			}
+		}
+		return envelope
+	}
+}
+
+func requireNoVoiceStateAction(
+	t *testing.T,
+	conn *gorillaWS.Conn,
+	wantType, forbiddenAction string,
+) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+	for {
+		var envelope voiceWireEnvelope
+		err := conn.ReadJSON(&envelope)
+		if err == nil {
+			if envelope.Type == wantType {
+				action, _ := envelope.Data["action"].(string)
+				require.NotEqual(t, forbiddenAction, action,
+					"received forbidden %s action %q on client", wantType, forbiddenAction)
+			}
+			continue
+		}
+		var netErr net.Error
+		require.True(t, errors.As(err, &netErr) && netErr.Timeout(),
+			"expected read timeout proving non-delivery of %s/%s, got %v", wantType, forbiddenAction, err)
+		return
+	}
+}
+
+func queryServerVoiceSoftDisconnectTimes(
+	t *testing.T,
+	db *sql.DB,
+	channelID, userID string,
+) (sql.NullTime, sql.NullTime, time.Time) {
+	t.Helper()
+	var discAt, expAt sql.NullTime
+	var eventAt time.Time
+	require.NoError(t, db.QueryRow(`
+		SELECT disconnected_at, disconnect_expires_at, lifecycle_event_at
+		FROM voice_participants
+		WHERE channel_id = $1 AND user_id = $2
+	`, channelID, userID).Scan(&discAt, &expAt, &eventAt))
+	return discAt, expAt, eventAt
+}
+
+func queryDMVoiceSoftDisconnectTimes(
+	t *testing.T,
+	db *sql.DB,
+	conversationID, userID string,
+) (sql.NullTime, sql.NullTime, time.Time) {
+	t.Helper()
+	var discAt, expAt sql.NullTime
+	var eventAt time.Time
+	require.NoError(t, db.QueryRow(`
+		SELECT disconnected_at, disconnect_expires_at, lifecycle_event_at
+		FROM dm_voice_participants
+		WHERE conversation_id = $1 AND user_id = $2
+	`, conversationID, userID).Scan(&discAt, &expAt, &eventAt))
+	return discAt, expAt, eventAt
+}
+
+func TestServerVoiceUncleanDisconnectEntersSoftPresenceAndHoldsMoveGrant(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+
+	owner := ts.CreateTestUser(t, "sp_srv_owner")
+	target := ts.CreateTestUser(t, "sp_srv_target")
+	viewerV2 := ts.CreateTestUser(t, "sp_srv_viewer_v2")
+	viewerLegacy := ts.CreateTestUser(t, "sp_srv_viewer_leg")
+
+	avatarPath := "/api/v1/media/avatars/" + target.ID
+	_, err := ts.DB.Exec(
+		`UPDATE users SET display_name = $2, avatar_url = $3 WHERE id = $1`,
+		target.ID, "Target Display", avatarPath,
+	)
+	require.NoError(t, err)
+
+	serverID := ts.CreateTestServer(t, owner.ID, "SoftPresence Server")
+	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
+	ts.AddMemberToServer(t, serverID, viewerV2.ID, "admin")
+	ts.AddMemberToServer(t, serverID, viewerLegacy.ID, "admin")
+
+	publicVC := ts.CreateVoiceChannel(t, serverID, "public-vc")
+	restrictedVC := ts.CreateVoiceChannel(t, serverID, "restricted-vc")
+	hideVoiceChannel(t, ts, serverID, restrictedVC)
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+	// Join public VC, then move into restricted VC to receive a move_granted temp override.
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": publicVC,
+		"userId":    target.ID,
+		"username":  target.Username,
+		"timestamp": base.Format(time.RFC3339Nano),
+	}))
+	moveResp := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
+		map[string]interface{}{"target_channel_id": restrictedVC},
+		testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, moveResp.Code)
+	require.True(t, moveTempOverrideExists(t, ts, restrictedVC, target.ID))
+
+	// Target joins restricted VC, then age granted_at past the 60s move grace.
+	joinedRestrictedAt := base.Add(time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": restrictedVC,
+		"userId":    target.ID,
+		"username":  target.Username,
+		"timestamp": joinedRestrictedAt.Format(time.RFC3339Nano),
+	}))
+	_, err = ts.DB.Exec(`
+		UPDATE channel_permission_overrides
+		SET granted_at = clock_timestamp() - INTERVAL '2 minutes'
+		WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2
+	`, restrictedVC, target.ID)
+	require.NoError(t, err)
+
+	// Connect both a v2 WS client and a legacy WS client subscribed to serverID.
+	v2Conn := connectSoftPresenceWSClient(t, ts, viewerV2, true)
+	legacyConn := connectSoftPresenceWSClient(t, ts, viewerLegacy, false)
+	synchronizeVoiceWireClient(t, v2Conn)
+	synchronizeVoiceWireClient(t, legacyConn)
+	subscribeVoiceWireServer(t, v2Conn, serverID)
+	subscribeVoiceWireServer(t, legacyConn, serverID)
+
+	// Deliver unclean voice.left.
+	uncleanAt := joinedRestrictedAt.Add(time.Second)
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      restrictedVC,
+		"userId":         target.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      uncleanAt.Format(time.RFC3339Nano),
+	}))
+
+	discAt, expAt, eventAt := queryServerVoiceSoftDisconnectTimes(t, ts.DB, restrictedVC, target.ID)
+	require.True(t, discAt.Valid, "unclean disconnect must set disconnected_at")
+	require.True(t, expAt.Valid, "unclean disconnect must set disconnect_expires_at")
+	assert.Equal(t, 60*time.Second, expAt.Time.Sub(discAt.Time))
+
+	// v2 client receives enriched soft_disconnected; legacy client MUST NOT.
+	softFrame := waitForVoiceStateAction(t, v2Conn, "voice_state_update", "soft_disconnected", target.ID)
+	assert.Equal(t, restrictedVC, softFrame.Data["channel_id"])
+	assert.Equal(t, serverID, softFrame.Data["server_id"])
+	assert.Equal(t, "soft_disconnected", softFrame.Data["connection_state"])
+	assert.Equal(t, avatarPath, softFrame.Data["avatar_url"])
+	assert.Equal(t, "Target Display", softFrame.Data["display_name"])
+	assert.Equal(t, float64(eventAt.UTC().UnixMicro()), softFrame.Data["event_ts_us"])
+	assert.NotEmpty(t, softFrame.Data["disconnected_at"])
+	assert.NotEmpty(t, softFrame.Data["disconnect_expires_at"])
+
+	requireNoVoiceStateAction(t, legacyConn, "voice_state_update", "soft_disconnected")
+
+	// Temp-SBAC hold: orphanTemporaryGrantEligibleTx MUST return false even though granted_at is 2m old.
+	eligible, err := voice.OrphanTemporaryGrantEligibleForTest(context.Background(), ts.DB, restrictedVC, target.ID)
+	require.NoError(t, err)
+	assert.False(t, eligible, "move_granted must be held throughout the 60s soft-disconnect window")
+	assert.True(t, moveTempOverrideExists(t, ts, restrictedVC, target.ID))
+
+	// ServerMove MUST refuse moving a soft-disconnected user.
+	moveWhileSoft := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
+		map[string]interface{}{"target_channel_id": publicVC},
+		testhelpers.AuthHeaders(owner.AccessToken))
+	assert.Equal(t, http.StatusConflict, moveWhileSoft.Code, "ServerMove must refuse moving a soft-disconnected user")
+
+	// AuthorizeJoin MUST still succeed while move_granted is held.
+	joinResp := ts.DoRequest(http.MethodPost, "/api/v1/channels/"+restrictedVC+"/voice/join", nil,
+		testhelpers.AuthHeaders(target.AccessToken))
+	assert.Equal(t, http.StatusOK, joinResp.Code, "reclaim AuthorizeJoin must succeed while move_granted is held")
+
+	// Review Focus #1: duplicate unclean voice.left MUST NOT extend disconnect_expires_at.
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      restrictedVC,
+		"userId":         target.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      uncleanAt.Add(2 * time.Second).Format(time.RFC3339Nano),
+	}))
+	discAt2, expAt2, _ := queryServerVoiceSoftDisconnectTimes(t, ts.DB, restrictedVC, target.ID)
+	require.True(t, discAt2.Valid)
+	require.True(t, expAt2.Valid)
+	assert.True(t, discAt.Time.Equal(discAt2.Time), "duplicate unclean leave must not shift disconnected_at")
+	assert.True(t, expAt.Time.Equal(expAt2.Time), "duplicate unclean leave must not extend disconnect_expires_at")
+
+	// Heartbeat without target and server room_empty MUST preserve unexpired soft-disconnected row
+	// and suppress room_empty broadcast.
+	sub.HandleHeartbeat(mustJSON(t, map[string]interface{}{
+		"channelId": restrictedVC,
+		"userIds":   []string{},
+		"timestamp": uncleanAt.Add(3 * time.Second).Format(time.RFC3339Nano),
+	}))
+	assert.True(t, voiceParticipantExists(t, ts.DB, restrictedVC, target.ID))
+
+	sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
+		"channelId": restrictedVC,
+		"timestamp": uncleanAt.Add(4 * time.Second).Format(time.RFC3339Nano),
+	}))
+	assert.True(t, voiceParticipantExists(t, ts.DB, restrictedVC, target.ID))
+	requireNoVoiceStateAction(t, v2Conn, "voice_state_update", "room_empty")
+
+	// Review Focus #1: reclaim via voice.joined, then deliver stale unclean voice.left -> fenced out!
+	reclaimAt := uncleanAt.Add(5 * time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": restrictedVC,
+		"userId":    target.ID,
+		"username":  target.Username,
+		"timestamp": reclaimAt.Format(time.RFC3339Nano),
+	}))
+	reclaimedFrame := waitForVoiceStateAction(t, v2Conn, "voice_state_update", "joined", target.ID)
+	assert.Equal(t, true, reclaimedFrame.Data["reclaimed"])
+	assert.Equal(t, "connected", reclaimedFrame.Data["connection_state"])
+
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      restrictedVC,
+		"userId":         target.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      uncleanAt.Add(2 * time.Second).Format(time.RFC3339Nano),
+	}))
+	discAfterStale, expAfterStale, _ := queryServerVoiceSoftDisconnectTimes(t, ts.DB, restrictedVC, target.ID)
+	assert.False(t, discAfterStale.Valid, "stale unclean voice.left must not clobber a newer join")
+	assert.False(t, expAfterStale.Valid)
+}
+
+func TestServerVoiceReclaimEmitsReclaimedTrueAndClearsSoftDisconnect(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+
+	owner := ts.CreateTestUser(t, "sp_rec_owner")
+	viewer := ts.CreateTestUser(t, "sp_rec_viewer")
+	avatarPath := "/api/v1/media/avatars/" + owner.ID
+	_, err := ts.DB.Exec(`UPDATE users SET display_name = 'Owner Name', avatar_url = $2 WHERE id = $1`, owner.ID, avatarPath)
+	require.NoError(t, err)
+
+	serverID := ts.CreateTestServer(t, owner.ID, "SoftPresence Reclaim")
+	ts.AddMemberToServer(t, serverID, viewer.ID, roleMember)
+	channelID := ts.CreateVoiceChannel(t, serverID, "reclaim-vc")
+
+	v2Conn := connectSoftPresenceWSClient(t, ts, viewer, true)
+	synchronizeVoiceWireClient(t, v2Conn)
+	subscribeVoiceWireServer(t, v2Conn, serverID)
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-5 * time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": channelID,
+		"userId":    owner.ID,
+		"username":  owner.Username,
+		"timestamp": base.Format(time.RFC3339Nano),
+	}))
+	initialJoin := waitForVoiceStateAction(t, v2Conn, "voice_state_update", "joined", owner.ID)
+	_, hasReclaimed := initialJoin.Data["reclaimed"]
+	assert.False(t, hasReclaimed)
+	assert.Equal(t, avatarPath, initialJoin.Data["avatar_url"])
+	assert.Equal(t, "connected", initialJoin.Data["connection_state"])
+
+	uncleanAt := base.Add(time.Second)
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      channelID,
+		"userId":         owner.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      uncleanAt.Format(time.RFC3339Nano),
+	}))
+	softFrame := waitForVoiceStateAction(t, v2Conn, "voice_state_update", "soft_disconnected", owner.ID)
+	softTs, ok := softFrame.Data["event_ts_us"].(float64)
+	require.True(t, ok)
+
+	reclaimAt := uncleanAt.Add(time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": channelID,
+		"userId":    owner.ID,
+		"username":  owner.Username,
+		"timestamp": reclaimAt.Format(time.RFC3339Nano),
+	}))
+	reclaimFrame := waitForVoiceStateAction(t, v2Conn, "voice_state_update", "joined", owner.ID)
+	assert.Equal(t, true, reclaimFrame.Data["reclaimed"])
+	assert.Equal(t, "connected", reclaimFrame.Data["connection_state"])
+	assert.Equal(t, avatarPath, reclaimFrame.Data["avatar_url"])
+	reclaimTs, ok := reclaimFrame.Data["event_ts_us"].(float64)
+	require.True(t, ok)
+	assert.Greater(t, reclaimTs, softTs, "reclaim event_ts_us must strictly exceed soft_disconnected event_ts_us")
+
+	discAt, expAt, _ := queryServerVoiceSoftDisconnectTimes(t, ts.DB, channelID, owner.ID)
+	assert.False(t, discAt.Valid)
+	assert.False(t, expAt.Valid)
+}
+
+func TestCrossScopeJoinAutoDismissesPriorSoftDisconnectAndRevokesTempSBAC(t *testing.T) {
+	t.Run("server soft-disconnect dismissed on join to different server VC", func(t *testing.T) {
+		ts := testhelpers.SetupTestServer(t)
+		sub := newTestSubscriber(ts)
+
+		owner := ts.CreateTestUser(t, "sp_xs_owner")
+		target := ts.CreateTestUser(t, "sp_xs_target")
+		serverID := ts.CreateTestServer(t, owner.ID, "CrossScope Server")
+		ts.AddMemberToServer(t, serverID, target.ID, roleMember)
+
+		vcPublic := ts.CreateVoiceChannel(t, serverID, "xs-public")
+		vcRestricted := ts.CreateVoiceChannel(t, serverID, "xs-restricted")
+		hideVoiceChannel(t, ts, serverID, vcRestricted)
+
+		ownerConn := connectSoftPresenceWSClient(t, ts, owner, true)
+		synchronizeVoiceWireClient(t, ownerConn)
+		subscribeVoiceWireServer(t, ownerConn, serverID)
+
+		base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": vcPublic,
+			"userId":    target.ID,
+			"username":  target.Username,
+			"timestamp": base.Format(time.RFC3339Nano),
+		}))
+		moveResp := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
+			map[string]interface{}{"target_channel_id": vcRestricted},
+			testhelpers.AuthHeaders(owner.AccessToken))
+		require.Equal(t, http.StatusOK, moveResp.Code)
+		require.True(t, moveTempOverrideExists(t, ts, vcRestricted, target.ID))
+
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": vcRestricted,
+			"userId":    target.ID,
+			"username":  target.Username,
+			"timestamp": base.Add(time.Second).Format(time.RFC3339Nano),
+		}))
+		sub.HandleLeft(mustJSON(t, map[string]interface{}{
+			"channelId":      vcRestricted,
+			"userId":         target.ID,
+			"disconnectKind": "unclean",
+			"timestamp":      base.Add(2 * time.Second).Format(time.RFC3339Nano),
+		}))
+		waitForVoiceStateAction(t, ownerConn, "voice_state_update", "soft_disconnected", target.ID)
+
+		// Now target joins vcPublic -> vcRestricted soft-disconnect must be atomically finalized!
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": vcPublic,
+			"userId":    target.ID,
+			"username":  target.Username,
+			"timestamp": base.Add(3 * time.Second).Format(time.RFC3339Nano),
+		}))
+
+		assert.False(t, voiceParticipantExists(t, ts.DB, vcRestricted, target.ID), "prior soft-disconnected VC row must be deleted")
+		assert.True(t, voiceParticipantExists(t, ts.DB, vcPublic, target.ID), "new VC row must be active")
+		assert.False(t, moveTempOverrideExists(t, ts, vcRestricted, target.ID), "move_granted override must be revoked atomically")
+
+		var revCount int
+		require.NoError(t, ts.DB.QueryRow(
+			`SELECT COUNT(*) FROM key_revocations WHERE channel_id = $1 AND reason = 'temp_access_revoked'`,
+			vcRestricted,
+		).Scan(&revCount))
+		assert.GreaterOrEqual(t, revCount, 1, "CSK rotation must be recorded on temp-SBAC revocation")
+
+		leftFrame := waitForVoiceStateAction(t, ownerConn, "voice_state_update", "left", target.ID)
+		assert.Equal(t, vcRestricted, leftFrame.Data["channel_id"])
+	})
+
+	t.Run("server soft-disconnect dismissed on join to DM call", func(t *testing.T) {
+		ts := testhelpers.SetupTestServer(t)
+		sub := newTestSubscriber(ts)
+
+		owner := ts.CreateTestUser(t, "sp_xs_dm_owner")
+		target := ts.CreateTestUser(t, "sp_xs_dm_target")
+		serverID := ts.CreateTestServer(t, owner.ID, "CrossScope DM Server")
+		ts.AddMemberToServer(t, serverID, target.ID, roleMember)
+
+		vcPublic := ts.CreateVoiceChannel(t, serverID, "xs-dm-public")
+		vcRestricted := ts.CreateVoiceChannel(t, serverID, "xs-dm-restricted")
+		hideVoiceChannel(t, ts, serverID, vcRestricted)
+		convID := ts.CreateDMConversation(t, owner.ID, target.ID)
+		convUUID := uuid.MustParse(convID)
+		callID := uuid.New()
+
+		require.NoError(t, dm.RefreshDMVoiceCallLease(
+			context.Background(), ts.Redis,
+			dm.VoiceCallLease{
+				ConversationID: convUUID,
+				CallID:         callID,
+				CallerUserID:   uuid.MustParse(target.ID),
+			},
+			dm.DMVoiceCallLeaseTTL,
+			true,
+		))
+
+		ownerConn := connectSoftPresenceWSClient(t, ts, owner, true)
+		synchronizeVoiceWireClient(t, ownerConn)
+		subscribeVoiceWireServer(t, ownerConn, serverID)
+
+		base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": vcPublic,
+			"userId":    target.ID,
+			"username":  target.Username,
+			"timestamp": base.Format(time.RFC3339Nano),
+		}))
+		moveResp := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
+			map[string]interface{}{"target_channel_id": vcRestricted},
+			testhelpers.AuthHeaders(owner.AccessToken))
+		require.Equal(t, http.StatusOK, moveResp.Code)
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": vcRestricted,
+			"userId":    target.ID,
+			"username":  target.Username,
+			"timestamp": base.Add(time.Second).Format(time.RFC3339Nano),
+		}))
+		sub.HandleLeft(mustJSON(t, map[string]interface{}{
+			"channelId":      vcRestricted,
+			"userId":         target.ID,
+			"disconnectKind": "unclean",
+			"timestamp":      base.Add(2 * time.Second).Format(time.RFC3339Nano),
+		}))
+		waitForVoiceStateAction(t, ownerConn, "voice_state_update", "soft_disconnected", target.ID)
+
+		// Target joins DM call -> Server VC restricted soft-disconnect + move_granted must be atomically revoked.
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": convID,
+			"callId":    callID.String(),
+			"userId":    target.ID,
+			"username":  target.Username,
+			"timestamp": base.Add(3 * time.Second).Format(time.RFC3339Nano),
+		}))
+
+		assert.True(t, dmVoiceParticipantExists(t, ts.DB, convID, target.ID))
+		assert.False(t, voiceParticipantExists(t, ts.DB, vcRestricted, target.ID))
+		assert.False(t, moveTempOverrideExists(t, ts, vcRestricted, target.ID))
+
+		var revCount int
+		require.NoError(t, ts.DB.QueryRow(
+			`SELECT COUNT(*) FROM key_revocations WHERE channel_id = $1 AND reason = 'temp_access_revoked'`,
+			vcRestricted,
+		).Scan(&revCount))
+		assert.GreaterOrEqual(t, revCount, 1)
+
+		leftFrame := waitForVoiceStateAction(t, ownerConn, "voice_state_update", "left", target.ID)
+		assert.Equal(t, vcRestricted, leftFrame.Data["channel_id"])
+	})
+}
+
+func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+
+	peerA := ts.CreateTestUser(t, "sp_dm_peera")
+	peerB := ts.CreateTestUser(t, "sp_dm_peerb")
+	convID := ts.CreateDMConversation(t, peerA.ID, peerB.ID)
+	convUUID := uuid.MustParse(convID)
+	callID := uuid.New()
+
+	require.NoError(t, dm.RefreshDMVoiceCallLease(
+		context.Background(), ts.Redis,
+		dm.VoiceCallLease{
+			ConversationID: convUUID,
+			CallID:         callID,
+			CallerUserID:   uuid.MustParse(peerA.ID),
+		},
+		dm.DMVoiceCallLeaseTTL,
+		true,
+	))
+
+	peerBV2Conn := connectSoftPresenceWSClient(t, ts, peerB, true)
+	peerBLegacyConn := connectSoftPresenceWSClient(t, ts, peerB, false)
+	synchronizeVoiceWireClient(t, peerBV2Conn)
+	synchronizeVoiceWireClient(t, peerBLegacyConn)
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": convID,
+		"callId":    callID.String(),
+		"userId":    peerA.ID,
+		"username":  peerA.Username,
+		"timestamp": base.Format(time.RFC3339Nano),
+	}))
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": convID,
+		"callId":    callID.String(),
+		"userId":    peerB.ID,
+		"username":  peerB.Username,
+		"timestamp": base.Add(time.Second).Format(time.RFC3339Nano),
+	}))
+	waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "joined", peerB.ID)
+	waitForVoiceStateAction(t, peerBLegacyConn, "dm_voice_state_update", "joined", peerB.ID)
+
+	// Peer A drops unclean while Peer B is active -> Peer A becomes soft_disconnected.
+	uncleanA := base.Add(2 * time.Second)
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      convID,
+		"callId":         callID.String(),
+		"userId":         peerA.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      uncleanA.Format(time.RFC3339Nano),
+	}))
+
+	discAt, expAt, eventAt := queryDMVoiceSoftDisconnectTimes(t, ts.DB, convID, peerA.ID)
+	require.True(t, discAt.Valid)
+	require.True(t, expAt.Valid)
+	assert.Equal(t, 60*time.Second, expAt.Time.Sub(discAt.Time))
+
+	softFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "soft_disconnected", peerA.ID)
+	assert.Equal(t, convID, softFrame.Data["conversation_id"])
+	assert.Equal(t, "soft_disconnected", softFrame.Data["connection_state"])
+	assert.Equal(t, float64(eventAt.UTC().UnixMicro()), softFrame.Data["event_ts_us"])
+	requireNoVoiceStateAction(t, peerBLegacyConn, "dm_voice_state_update", "soft_disconnected")
+
+	// Heartbeat listing only active Peer B MUST preserve Peer A's soft-disconnected row.
+	sub.HandleHeartbeat(mustJSON(t, map[string]interface{}{
+		"channelId":    convID,
+		"callId":       callID.String(),
+		"callerUserId": peerA.ID,
+		"userIds":      []string{peerB.ID},
+		"timestamp":    uncleanA.Add(time.Second).Format(time.RFC3339Nano),
+	}))
+	assert.True(t, dmVoiceParticipantExists(t, ts.DB, convID, peerA.ID), "DM heartbeat must preserve unexpired soft-disconnected peer")
+
+	// Review Focus #3: Peer B (last active peer) drops unclean -> falls through to hard delete,
+	// then voice.room_empty clears BOTH Peer A and Peer B, persists call_event, and frees VoiceCallLease.
+	leaveB := uncleanA.Add(2 * time.Second)
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      convID,
+		"callId":         callID.String(),
+		"userId":         peerB.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      leaveB.Format(time.RFC3339Nano),
+	}))
+	assert.False(t, dmVoiceParticipantExists(t, ts.DB, convID, peerB.ID), "last active DM peer must hard-delete rather than soft-disconnect")
+
+	roomEmptyAt := leaveB.Add(time.Second)
+	sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
+		"channelId":          convID,
+		"callId":             callID.String(),
+		"callerUserId":       peerA.ID,
+		"participantUserIds": []string{peerA.ID, peerB.ID},
+		"startedAt":          base.Format(time.RFC3339Nano),
+		"timestamp":          roomEmptyAt.Format(time.RFC3339Nano),
+	}))
+
+	assert.False(t, dmVoiceParticipantExists(t, ts.DB, convID, peerA.ID), "voice.room_empty must delete soft-disconnected peer")
+	assert.False(t, dmVoiceParticipantExists(t, ts.DB, convID, peerB.ID))
+
+	var callEventCount int
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT COUNT(*) FROM messages WHERE conversation_id = $1 AND message_type = 'call_event'`,
+		convID,
+	).Scan(&callEventCount))
+	assert.GreaterOrEqual(t, callEventCount, 1, "voice.room_empty must persist call_event")
+
+	// Subsequent ring MUST succeed (no 409 Conflict from trapped VoiceCallLease).
+	ringResp := ts.DoRequest(http.MethodPost, "/api/v1/dm/conversations/"+convID+"/voice/ring", nil,
+		testhelpers.AuthHeaders(peerA.AccessToken))
+	assert.Equal(t, http.StatusOK, ringResp.Code, "re-ringing DM after room_empty must not hit 409 Conflict")
+}

@@ -5109,6 +5109,9 @@ func (h *Hub) handleServerBroadcast(msg ServerBroadcastMessage) (admitted bool) 
 		if !ok {
 			continue
 		}
+		if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
+			continue
+		}
 		client.enqueueOutbound(data)
 	}
 	return true
@@ -5120,6 +5123,9 @@ func (h *Hub) handleAuthorizedServerVoiceBroadcast(msg ServerBroadcastMessage, d
 	for clientID := range subscribers {
 		client, ok := h.clients[clientID]
 		if !ok {
+			continue
+		}
+		if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
 			continue
 		}
 		recipients = append(recipients, channelDeliveryRecipient{clientID: clientID, userID: client.UserID})
@@ -5134,6 +5140,9 @@ func (h *Hub) handleAuthorizedServerVoiceBroadcast(msg ServerBroadcastMessage, d
 			}
 			client, ok := h.clients[clientID]
 			if !ok {
+				continue
+			}
+			if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
 				continue
 			}
 			recipients = append(recipients, channelDeliveryRecipient{clientID: clientID, userID: client.UserID})
@@ -5208,7 +5217,7 @@ func (h *Hub) BroadcastToServerChannelAuthorizedContext(
 	serverID, channelID uuid.UUID,
 	msg OutgoingMessage,
 ) bool {
-	return h.broadcastToServerChannelAuthorizedContext(ctx, serverID, channelID, uuid.Nil, true, nil, msg)
+	return h.broadcastToServerChannelAuthorizedContext(ctx, serverID, channelID, uuid.Nil, true, false, nil, msg)
 }
 
 // BroadcastToServerChannelViewAuthorizedContext reaches current server or
@@ -5364,7 +5373,18 @@ func (h *Hub) BroadcastToServerVoiceParticipantContext(
 	serverID, channelID, participantID uuid.UUID,
 	msg OutgoingMessage,
 ) bool {
-	return h.broadcastToServerChannelAuthorizedContext(ctx, serverID, channelID, participantID, true, nil, msg)
+	return h.broadcastToServerChannelAuthorizedContext(ctx, serverID, channelID, participantID, true, false, nil, msg)
+}
+
+// BroadcastToServerVoiceParticipantV2Context sends a v2-only Server Voice
+// participant lifecycle event (such as soft_disconnected) strictly to clients
+// that negotiated ?voice_roster_v2=1 and retain channel view permission.
+func (h *Hub) BroadcastToServerVoiceParticipantV2Context(
+	ctx context.Context,
+	serverID, channelID, participantID uuid.UUID,
+	msg OutgoingMessage,
+) bool {
+	return h.broadcastToServerChannelAuthorizedContext(ctx, serverID, channelID, participantID, true, true, nil, msg)
 }
 
 // BroadcastToServerVoiceParticipantReliableContext is the terminal-lifecycle
@@ -5377,7 +5397,7 @@ func (h *Hub) BroadcastToServerVoiceParticipantReliableContext(
 	receipt := make(chan ServerVoiceTerminalDeliveryOutcome, 1)
 	delivery := ServerVoiceTerminalDelivery{Outcome: receipt, Stopped: h.done}
 	accepted := h.broadcastToServerChannelAuthorizedContext(
-		ctx, serverID, channelID, participantID, true, receipt, msg,
+		ctx, serverID, channelID, participantID, true, false, receipt, msg,
 	)
 	return delivery, accepted
 }
@@ -5386,6 +5406,7 @@ func (h *Hub) broadcastToServerChannelAuthorizedContext(
 	ctx context.Context,
 	serverID, channelID, participantID uuid.UUID,
 	retryOnAuthorizationInvalidation bool,
+	requireVoiceRosterV2 bool,
 	terminalReceipt chan ServerVoiceTerminalDeliveryOutcome,
 	msg OutgoingMessage,
 ) bool {
@@ -5404,6 +5425,7 @@ func (h *Hub) broadcastToServerChannelAuthorizedContext(
 		ServerID:                 serverID,
 		ChannelID:                channelID,
 		RequireVoiceViewAuth:     true,
+		RequireVoiceRosterV2:     requireVoiceRosterV2,
 		serverVoiceParticipantID: participantID,
 		serverVoiceRetryOnAuthorizationInvalidation: retryOnAuthorizationInvalidation,
 		serverVoiceTerminalReceipt:                  terminalReceipt,
@@ -5507,6 +5529,9 @@ func (h *Hub) handleUserBroadcast(msg UserBroadcastMessage) {
 		}
 		client, ok := h.clients[clientID]
 		if !ok {
+			continue
+		}
+		if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
 			continue
 		}
 		client.enqueueOutbound(data)
@@ -6622,6 +6647,9 @@ func (h *Hub) handleDMBroadcast(msg DMBroadcastMessage) {
 		if msg.ExcludeUser != nil && client.UserID == *msg.ExcludeUser {
 			continue
 		}
+		if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
+			continue
+		}
 		if !h.isCurrentDMParticipant(msg.ConversationID, client.UserID) {
 			delete(subscribers, clientID)
 			continue
@@ -6742,6 +6770,32 @@ func (h *Hub) BroadcastToDMParticipantsContext(
 	conversationID uuid.UUID,
 	msg OutgoingMessage,
 ) bool {
+	return h.broadcastToDMParticipantsContext(ctx, conversationID, false, msg)
+}
+
+// BroadcastToDMParticipantsV2 sends a v2-only DM voice event (such as
+// soft_disconnected) exclusively to participant clients that negotiated
+// ?voice_roster_v2=1.
+func (h *Hub) BroadcastToDMParticipantsV2(conversationID uuid.UUID, msg OutgoingMessage) {
+	h.BroadcastToDMParticipantsV2Context(context.Background(), conversationID, msg)
+}
+
+// BroadcastToDMParticipantsV2Context is the deadline-aware form of
+// BroadcastToDMParticipantsV2.
+func (h *Hub) BroadcastToDMParticipantsV2Context(
+	ctx context.Context,
+	conversationID uuid.UUID,
+	msg OutgoingMessage,
+) bool {
+	return h.broadcastToDMParticipantsContext(ctx, conversationID, true, msg)
+}
+
+func (h *Hub) broadcastToDMParticipantsContext(
+	ctx context.Context,
+	conversationID uuid.UUID,
+	requireVoiceRosterV2 bool,
+	msg OutgoingMessage,
+) bool {
 	if ctx == nil || ctx.Err() != nil {
 		return false
 	}
@@ -6751,7 +6805,7 @@ func (h *Hub) BroadcastToDMParticipantsContext(
 	default:
 	}
 	if h.db == nil {
-		return h.broadcastToDMContext(ctx, conversationID, msg)
+		return h.broadcastToDMContext(ctx, conversationID, requireVoiceRosterV2, msg)
 	}
 	participants, err := h.resolveDMParticipantsContext(ctx, conversationID)
 	if err != nil {
@@ -6759,14 +6813,18 @@ func (h *Hub) BroadcastToDMParticipantsContext(
 			return false
 		}
 		log.Printf("Failed to resolve DM participants for terminal delivery: %v", err)
-		return h.broadcastToDMContext(ctx, conversationID, msg)
+		return h.broadcastToDMContext(ctx, conversationID, requireVoiceRosterV2, msg)
 	}
 	if len(participants) == 0 {
-		return h.broadcastToDMContext(ctx, conversationID, msg)
+		return h.broadcastToDMContext(ctx, conversationID, requireVoiceRosterV2, msg)
 	}
 	for userID := range participants {
 		select {
-		case h.userBroadcast <- UserBroadcastMessage{UserID: userID, Data: msg}:
+		case h.userBroadcast <- UserBroadcastMessage{
+			UserID:               userID,
+			Data:                 msg,
+			RequireVoiceRosterV2: requireVoiceRosterV2,
+		}:
 		case <-ctx.Done():
 			return false
 		case <-h.done:
@@ -6776,9 +6834,18 @@ func (h *Hub) BroadcastToDMParticipantsContext(
 	return true
 }
 
-func (h *Hub) broadcastToDMContext(ctx context.Context, conversationID uuid.UUID, msg OutgoingMessage) bool {
+func (h *Hub) broadcastToDMContext(
+	ctx context.Context,
+	conversationID uuid.UUID,
+	requireVoiceRosterV2 bool,
+	msg OutgoingMessage,
+) bool {
 	select {
-	case h.dmBroadcast <- DMBroadcastMessage{ConversationID: conversationID, Data: msg}:
+	case h.dmBroadcast <- DMBroadcastMessage{
+		ConversationID:       conversationID,
+		Data:                 msg,
+		RequireVoiceRosterV2: requireVoiceRosterV2,
+	}:
 		return true
 	case <-ctx.Done():
 		return false

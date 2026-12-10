@@ -526,3 +526,23 @@ func (t *TestTempGrantManager) RevokeWithAuthorizationForTest(
 	return t.m.revokeTemporaryChannelAccessWithCredential(ctx, serverID, channelID, userID,
 		temporaryGrantAuthorization{guardCredential: guardCredential, authority: authority})
 }
+
+// OrphanTemporaryGrantEligibleForTest evaluates orphanTemporaryGrantEligibleTx
+// inside a short transaction for integration tests verifying temp-SBAC holds.
+func OrphanTemporaryGrantEligibleForTest(ctx context.Context, db *sql.DB, channelID, userID string) (bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	eligible, err := orphanTemporaryGrantEligibleTx(ctx, tx, channelID, userID)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return eligible, nil
+}
