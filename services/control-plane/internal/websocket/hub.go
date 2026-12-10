@@ -1050,13 +1050,24 @@ func (h *Hub) drainSecurityEventEmissions(emission securityEventEmission) {
 	}
 }
 
-// RevalidateChannelSubscriptions queues a visibility recheck for one channel.
+// RevalidateChannelSubscriptions queues a visibility recheck for one channel
+// and triggers a coalesced RBAC-filtered server voice count broadcast.
 func (h *Hub) RevalidateChannelSubscriptions(serverID, channelID uuid.UUID) {
 	if h == nil {
 		return
 	}
-	h.invalidateServerVoiceDeliveryChannel(serverID, channelID)
+	h.RevalidateChannelSubscriptionsOnly(serverID, channelID)
 	h.BroadcastServerVoiceCounts()
+}
+
+// RevalidateChannelSubscriptionsOnly queues a visibility recheck for one
+// channel without emitting a server voice count update. Used by fail-closed
+// ambiguous-commit compensation where durable occupancy is unknown.
+func (h *Hub) RevalidateChannelSubscriptionsOnly(serverID, channelID uuid.UUID) {
+	if h == nil {
+		return
+	}
+	h.invalidateServerVoiceDeliveryChannel(serverID, channelID)
 	if h.revalidateChannel == nil {
 		return
 	}

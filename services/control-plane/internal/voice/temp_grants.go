@@ -369,7 +369,7 @@ func (m *tempGrantManager) revalidateTemporaryGrantAuthority(ctx context.Context
 	serverUUID, serverErr := uuid.Parse(serverID)
 	channelUUID, channelErr := uuid.Parse(channelID)
 	if serverErr == nil && channelErr == nil {
-		m.hub.RevalidateChannelSubscriptions(serverUUID, channelUUID)
+		m.hub.RevalidateChannelSubscriptionsOnly(serverUUID, channelUUID)
 	}
 }
 
@@ -547,7 +547,7 @@ func (m *tempGrantManager) completeAmbiguousTemporaryGrantRevocation(
 		serverUUID, serverErr := uuid.Parse(serverID)
 		channelUUID, channelErr := uuid.Parse(channelID)
 		if serverErr == nil && channelErr == nil {
-			m.hub.RevalidateChannelSubscriptions(serverUUID, channelUUID)
+			m.hub.RevalidateChannelSubscriptionsOnly(serverUUID, channelUUID)
 		}
 	}
 	m.revalidateLinkedChatSubscriptions(safeCtx, serverID, channelID)
@@ -572,7 +572,11 @@ func (m *tempGrantManager) revalidateLinkedChatSubscriptions(ctx context.Context
 		m.log.Error("temp revoke ambiguous linked chat lookup", "error", err, "failure_class", "linked_chat_lookup", "channel_id", channelID, "server_id", serverID)
 		return
 	}
-	m.revalidateSubscriptions(serverUUID, chatIDs)
+	for _, linkedID := range chatIDs {
+		if channelUUID, parseErr := uuid.Parse(linkedID); parseErr == nil {
+			m.hub.RevalidateChannelSubscriptionsOnly(serverUUID, channelUUID)
+		}
+	}
 }
 
 // revalidateSubscriptions revalidates the WebSocket subscribers of each
