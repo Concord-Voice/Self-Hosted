@@ -12,7 +12,7 @@
  * arrives from the server), while `chat.ts` defines APPLICATION models (what
  * stores hold). Handlers in useWebSocketMessages.ts transform wire → app.
  *
- * 85 schemas total: 81 subscriber events (handled via wsService.on) + 4
+ * 86 schemas total: 82 subscriber events (handled via wsService.on) + 4
  * envelope-only events (connected, connection_ready, heartbeat_ack,
  * auth_renew_result) consumed
  * internally by wsService.handleMessage — all must be in the union so that
@@ -190,10 +190,11 @@ const FriendRequestPayloadSchema = z.object({
 // ── Voice ─────────────────────────────────────────────────────────────
 
 /** Constrained voice action enum used by both voice_state_update events. */
-const VoiceActionSchema = z.enum([
+export const VoiceActionSchema = z.enum([
   'joined',
   'left',
   'room_empty',
+  'soft_disconnected',
   'muted',
   'unmuted',
   'video_on',
@@ -205,6 +206,67 @@ const VoiceActionSchema = z.enum([
   'server_deafened',
   'server_undeafened',
 ]);
+
+/** Voice participant connection state (v2 soft-presence grace). */
+export const VoiceConnectionStateSchema = z.enum(['connected', 'soft_disconnected']);
+
+/** Canonical voice participant wire shape (snapshot & v2 rosters). */
+export const VoiceRosterParticipantSchema = z.object({
+  user_id: UUID,
+  username: z.string().max(128),
+  display_name: z.string().max(128).nullable().optional(),
+  avatar_url: MediaURL.nullable().optional(),
+  is_muted: z.boolean(),
+  is_deafened: z.boolean(),
+  is_video_on: z.boolean(),
+  is_screen_sharing: z.boolean(),
+  server_muted: z.boolean(),
+  server_deafened: z.boolean(),
+  joined_at: ISOTimestamp,
+  connection_state: VoiceConnectionStateSchema,
+  disconnected_at: ISOTimestamp.nullable().optional(),
+  disconnect_expires_at: ISOTimestamp.nullable().optional(),
+  event_ts_us: z.number().int().nonnegative(),
+});
+
+/** Unexpired caller-owned soft-disconnect slot returned in `voice_roster_snapshot`. */
+export const SelfSoftDisconnectSchema = z.discriminatedUnion('scope', [
+  z.object({
+    scope: z.literal('server_channel'),
+    server_id: UUID,
+    server_name: z.string().max(200),
+    channel_id: UUID,
+    channel_name: z.string().max(200),
+    disconnected_at: ISOTimestamp,
+    disconnect_expires_at: ISOTimestamp,
+  }),
+  z.object({
+    scope: z.literal('dm_call'),
+    conversation_id: UUID,
+    conversation_name: z.string().max(200).nullable().optional(),
+    is_group: z.boolean(),
+    call_id: UUID.nullable().optional(),
+    disconnected_at: ISOTimestamp,
+    disconnect_expires_at: ISOTimestamp,
+  }),
+]);
+
+/** Additive optional fields shared by `voice_state_update` and `dm_voice_state_update`. */
+const VoiceStateUpdateAdditiveFields = {
+  avatar_url: MediaURL.nullable().optional(),
+  is_muted: z.boolean().optional(),
+  is_deafened: z.boolean().optional(),
+  is_video_on: z.boolean().optional(),
+  is_screen_sharing: z.boolean().optional(),
+  server_muted: z.boolean().optional(),
+  server_deafened: z.boolean().optional(),
+  joined_at: ISOTimestamp.nullable().optional(),
+  connection_state: VoiceConnectionStateSchema.optional(),
+  disconnected_at: ISOTimestamp.nullable().optional(),
+  disconnect_expires_at: ISOTimestamp.nullable().optional(),
+  reclaimed: z.boolean().optional(),
+  event_ts_us: z.number().int().nonnegative().optional(),
+};
 
 // ── Presence ──────────────────────────────────────────────────────────
 
@@ -918,7 +980,7 @@ export const FriendCodeClaimedSchema = z.object({
   }),
 });
 
-// ──────────── Voice (6 events) — Task A6 + #1209 DM ring ──────────────
+// ──────────── Voice (9 events) — Task A6 + #1209 DM ring + voice roster v2
 
 /**
  * `voice_state_update` — server-channel voice state.
@@ -932,8 +994,9 @@ export const VoiceStateUpdateSchema = z.object({
     action: VoiceActionSchema,
     server_id: UUID.optional(),
     user_id: UUID.optional(),
-    username: z.string().optional(),
-    display_name: z.string().optional(),
+    username: z.string().max(128).optional(),
+    display_name: z.string().max(128).nullable().optional(),
+    ...VoiceStateUpdateAdditiveFields,
   }),
 });
 
@@ -986,10 +1049,11 @@ export const DMVoiceStateUpdateSchema = z.object({
     conversation_id: UUID,
     action: VoiceActionSchema,
     user_id: UUID.optional(),
-    username: z.string().optional(),
-    display_name: z.string().optional(),
+    username: z.string().max(128).optional(),
+    display_name: z.string().max(128).nullable().optional(),
     /** #4179: the call a `left` / `room_empty` belongs to; absent when unknown or from older servers. */
     call_id: UUID.optional(),
+    ...VoiceStateUpdateAdditiveFields,
   }),
 });
 
@@ -1064,6 +1128,35 @@ export const DMVoiceCallTimedOutSchema = z.object({
   data: z.object({
     conversation_id: UUID,
     ring_id: UUID,
+  }),
+});
+
+/**
+ * `voice_roster_snapshot` — v2-only (`?voice_roster_v2=1`) initial bootstrap
+ * snapshot of occupied visible server voice channels, active DM/Group DM calls,
+ * and any unexpired caller-owned soft-disconnect slot.
+ * Server emitter: `services/control-plane/internal/websocket/voice_bootstrap.go` (`sendVoiceBootstrapSnapshots`).
+ */
+export const VoiceRosterSnapshotSchema = z.object({
+  type: z.literal('voice_roster_snapshot'),
+  data: z.object({
+    snapshot_ts_us: z.number().int().nonnegative(),
+    server_channels: z.record(
+      UUID,
+      z.object({
+        server_id: UUID,
+        participants: z.array(VoiceRosterParticipantSchema).max(500),
+      })
+    ),
+    dm_calls: z.record(
+      UUID,
+      z.object({
+        call_id: UUID.nullable().optional(),
+        is_group: z.boolean(),
+        participants: z.array(VoiceRosterParticipantSchema).max(500),
+      })
+    ),
+    self_soft_disconnect: SelfSoftDisconnectSchema.nullable().optional(),
   }),
 });
 
@@ -1881,7 +1974,7 @@ export const ServerPurgedSchema = z.object({
 });
 
 // ════════════════════════════════════════════════════════════════════════
-// 4. The discriminated union (85 schemas: 81 subscriber + 4 envelope)
+// 4. The discriminated union (86 schemas: 82 subscriber + 4 envelope)
 // ════════════════════════════════════════════════════════════════════════
 
 /** Message-expiration policy change (#1351).
@@ -2012,7 +2105,7 @@ export const WebSocketEventSchema = z.discriminatedUnion('type', [
   FriendRemovedSchema,
   FriendCodeClaimedSchema,
 
-  // Voice (8)
+  // Voice (9)
   VoiceStateUpdateSchema,
   VoiceMoveSchema,
   ChannelAccessRevokedSchema,
@@ -2021,6 +2114,7 @@ export const WebSocketEventSchema = z.discriminatedUnion('type', [
   DMVoiceCallCanceledSchema,
   DMVoiceCallDeclinedSchema,
   DMVoiceCallTimedOutSchema,
+  VoiceRosterSnapshotSchema,
 
   // Presence (5)
   PresenceSchema,
@@ -2092,10 +2186,11 @@ export const WebSocketEventSchema = z.discriminatedUnion('type', [
   HeartbeatAckSchema,
   AuthRenewResultSchema,
 ]);
-// TOTAL: 85 schemas (81 subscriber + 4 envelope-only;
+// TOTAL: 86 schemas (82 subscriber + 4 envelope-only;
 // +channel_purged/dm_purged/server_purged #1352; +heartbeat_ack CF keepalive;
 // +6 server-role events #2359; +server_permissions_changed/permissions_changed
-// #3456; +auth_renew_result control-socket token renewal).
+// #3456; +auth_renew_result control-socket token renewal;
+// +voice_roster_snapshot voice roster v2).
 // The count is asserted in tests/unit/types/ws-events.test.ts so an addition
 // cannot silently drift the number quoted in [internal]rules/frontend.md.
 
@@ -2144,6 +2239,10 @@ export type FriendPayload = z.infer<typeof FriendPayloadSchema>;
 export type FriendRequestPayload = z.infer<typeof FriendRequestPayloadSchema>;
 
 // Voice
+export type VoiceConnectionState = z.infer<typeof VoiceConnectionStateSchema>;
+export type VoiceRosterParticipantPayload = z.infer<typeof VoiceRosterParticipantSchema>;
+export type SelfSoftDisconnectPayload = z.infer<typeof SelfSoftDisconnectSchema>;
+export type VoiceRosterSnapshotPayload = z.infer<typeof VoiceRosterSnapshotSchema>['data'];
 export type VoiceStateUpdatePayload = z.infer<typeof VoiceStateUpdateSchema>['data'];
 export type VoiceMovePayload = z.infer<typeof VoiceMoveSchema>['data'];
 export type ChannelAccessRevokedPayload = z.infer<typeof ChannelAccessRevokedSchema>['data'];

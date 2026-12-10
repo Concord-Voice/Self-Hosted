@@ -18,7 +18,7 @@ func requireCheckConstraintViolation(t *testing.T, err error, wantConstraint str
 	require.Error(t, err)
 	var pqErr *pq.Error
 	require.ErrorAs(t, err, &pqErr)
-	assert.Equal(t, pq.ErrorCode("23514"), pqErr.Code)
+	assert.Equal(t, "23514", string(pqErr.Code))
 	assert.Equal(t, wantConstraint, pqErr.Constraint)
 }
 
