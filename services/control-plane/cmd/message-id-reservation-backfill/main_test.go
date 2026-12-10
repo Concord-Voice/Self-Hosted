@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"flag"
+	"log"
 	"os"
 	"testing"
 	"time"
@@ -72,20 +74,40 @@ func TestReservationBackfillPreservesCommittedGateWhenDeleteCaptureCleanupTimesO
 	_, err = locker.ExecContext(context.Background(), `BEGIN; LOCK TABLE messages IN SHARE ROW EXCLUSIVE MODE`)
 	require.NoError(t, err)
 
+	var diagnostics bytes.Buffer
+	previousWriter := log.Writer()
+	log.SetOutput(&diagnostics)
+	t.Cleanup(func() { log.SetOutput(previousWriter) })
+
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	err = (&reservationBackfill{db: db, batchSize: 1}).run(ctx)
 	require.ErrorContains(t, err, "remove temporary message ID delete capture")
+	assert.NotContains(t, diagnostics.String(), "release message ID reservation lock:")
+	assert.NotContains(t, diagnostics.String(), "close dedicated database connection:")
 
 	var complete bool
 	require.NoError(t, db.QueryRow(`
 		SELECT backfill_complete FROM message_id_reservation_rollout WHERE singleton = TRUE`).Scan(&complete))
 	assert.True(t, complete, "a cleanup lock timeout must not roll back the verified baseline")
 
+	// The blocker is a different backend. A session can reacquire its own lock.
+	assertAvailable := func() {
+		t.Helper()
+		var acquired bool
+		require.NoError(t, locker.QueryRowContext(context.Background(),
+			`SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, advisoryLockName).Scan(&acquired))
+		require.True(t, acquired, "another backend must be able to take the backfill lock")
+	}
+	assertAvailable()
+
 	_, err = locker.ExecContext(context.Background(), `ROLLBACK`)
 	require.NoError(t, err)
 
-	require.NoError(t, (&reservationBackfill{db: db, batchSize: 1}).run(context.Background()))
+	retryCtx, stopRetry := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopRetry()
+	require.NoError(t, (&reservationBackfill{db: db, batchSize: 1}).run(retryCtx))
+	assertAvailable()
 	var deleteCaptureTriggers int
 	require.NoError(t, db.QueryRow(`
 		SELECT count(*)
