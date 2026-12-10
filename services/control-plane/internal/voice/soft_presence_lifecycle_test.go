@@ -3,8 +3,6 @@ package voice_test
 import (
 	"context"
 	"database/sql"
-	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -89,22 +87,24 @@ func requireNoVoiceStateAction(
 	wantType, forbiddenAction string,
 ) {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+	// Use a connection_ready_probe causal barrier instead of a read timeout:
+	// gorilla/websocket permanently poisons subsequent reads after a timeout.
+	require.NoError(t, conn.WriteJSON(map[string]interface{}{
+		"type": "connection_ready_probe",
+		"data": map[string]interface{}{"protocol_version": 2},
+	}))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
 	for {
 		var envelope voiceWireEnvelope
-		err := conn.ReadJSON(&envelope)
-		if err == nil {
-			if envelope.Type == wantType {
-				action, _ := envelope.Data["action"].(string)
-				require.NotEqual(t, forbiddenAction, action,
-					"received forbidden %s action %q on client", wantType, forbiddenAction)
-			}
-			continue
+		require.NoError(t, conn.ReadJSON(&envelope))
+		if envelope.Type == wantType {
+			action, _ := envelope.Data["action"].(string)
+			require.NotEqual(t, forbiddenAction, action,
+				"received forbidden %s action %q on client", wantType, forbiddenAction)
 		}
-		var netErr net.Error
-		require.True(t, errors.As(err, &netErr) && netErr.Timeout(),
-			"expected read timeout proving non-delivery of %s/%s, got %v", wantType, forbiddenAction, err)
-		return
+		if envelope.Type == "connection_ready" {
+			return
+		}
 	}
 }
 
@@ -202,10 +202,10 @@ func TestServerVoiceUncleanDisconnectEntersSoftPresenceAndHoldsMoveGrant(t *test
 	// Connect both a v2 WS client and a legacy WS client subscribed to serverID.
 	v2Conn := connectSoftPresenceWSClient(t, ts, viewerV2, true)
 	legacyConn := connectSoftPresenceWSClient(t, ts, viewerLegacy, false)
-	synchronizeVoiceWireClient(t, v2Conn)
-	synchronizeVoiceWireClient(t, legacyConn)
 	subscribeVoiceWireServer(t, v2Conn, serverID)
 	subscribeVoiceWireServer(t, legacyConn, serverID)
+	synchronizeVoiceWireClient(t, v2Conn)
+	synchronizeVoiceWireClient(t, legacyConn)
 
 	// Deliver unclean voice.left.
 	uncleanAt := joinedRestrictedAt.Add(time.Second)
@@ -318,8 +318,8 @@ func TestServerVoiceReclaimEmitsReclaimedTrueAndClearsSoftDisconnect(t *testing.
 	channelID := ts.CreateVoiceChannel(t, serverID, "reclaim-vc")
 
 	v2Conn := connectSoftPresenceWSClient(t, ts, viewer, true)
-	synchronizeVoiceWireClient(t, v2Conn)
 	subscribeVoiceWireServer(t, v2Conn, serverID)
+	synchronizeVoiceWireClient(t, v2Conn)
 
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-5 * time.Second)
 	sub.HandleJoined(mustJSON(t, map[string]interface{}{
@@ -380,8 +380,8 @@ func TestCrossScopeJoinAutoDismissesPriorSoftDisconnectAndRevokesTempSBAC(t *tes
 		hideVoiceChannel(t, ts, serverID, vcRestricted)
 
 		ownerConn := connectSoftPresenceWSClient(t, ts, owner, true)
-		synchronizeVoiceWireClient(t, ownerConn)
 		subscribeVoiceWireServer(t, ownerConn, serverID)
+		synchronizeVoiceWireClient(t, ownerConn)
 
 		base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 		sub.HandleJoined(mustJSON(t, map[string]interface{}{
@@ -461,8 +461,8 @@ func TestCrossScopeJoinAutoDismissesPriorSoftDisconnectAndRevokesTempSBAC(t *tes
 		))
 
 		ownerConn := connectSoftPresenceWSClient(t, ts, owner, true)
-		synchronizeVoiceWireClient(t, ownerConn)
 		subscribeVoiceWireServer(t, ownerConn, serverID)
+		synchronizeVoiceWireClient(t, ownerConn)
 
 		base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 		sub.HandleJoined(mustJSON(t, map[string]interface{}{

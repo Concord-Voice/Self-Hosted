@@ -172,8 +172,8 @@ func TestDismissSoftPresenceServerVCRevokesTempSBACAndIsIdempotent(t *testing.T)
 
 	// Connect owner WS to observe the broadcast "left" event.
 	ownerConn := connectSoftPresenceWSClient(t, ts, owner, true)
-	synchronizeVoiceWireClient(t, ownerConn)
 	subscribeVoiceWireServer(t, ownerConn, serverID)
+	synchronizeVoiceWireClient(t, ownerConn)
 
 	revocationsBefore := countChannelKeyRevocations(t, ts, restrictedVC)
 
@@ -344,11 +344,17 @@ func TestSoftPresenceReaperExpiresServerAndDMParticipants(t *testing.T) {
 	require.NoError(t, err)
 
 	ownerConn := connectSoftPresenceWSClient(t, ts, owner, true)
-	synchronizeVoiceWireClient(t, ownerConn)
 	subscribeVoiceWireServer(t, ownerConn, serverID)
+	synchronizeVoiceWireClient(t, ownerConn)
 
 	dmPeerBConn := connectSoftPresenceWSClient(t, ts, dmPeerB, true)
 	synchronizeVoiceWireClient(t, dmPeerBConn)
+
+	// Drain any pre-existing clear plans from the earlier soft-disconnect step so
+	// we prove the reaper itself records fresh terminal active-presence plans.
+	_, err = ts.DB.Exec(`DELETE FROM presence_active_pending_plans WHERE user_id IN ($1, $2)`,
+		expiredTarget.ID, dmPeerA.ID)
+	require.NoError(t, err)
 
 	revocationsBefore := countChannelKeyRevocations(t, ts, restrictedVC)
 	serverPlansBefore := countActivePresencePlans(t, ts, expiredTarget.ID, "server_voice")
@@ -421,8 +427,8 @@ func TestServerDisconnectAndRevokeTempAccessOnSoftDisconnectedUser(t *testing.T)
 		assert.True(t, moveTempOverrideExists(t, ts, restrictedVC, target.ID))
 
 		ownerConn := connectSoftPresenceWSClient(t, ts, owner, true)
-		synchronizeVoiceWireClient(t, ownerConn)
 		subscribeVoiceWireServer(t, ownerConn, serverID)
+		synchronizeVoiceWireClient(t, ownerConn)
 		revocationsBefore := countChannelKeyRevocations(t, ts, restrictedVC)
 
 		// Authorized owner disconnects soft-disconnected target with no live SFU socket.
@@ -447,8 +453,8 @@ func TestServerDisconnectAndRevokeTempAccessOnSoftDisconnectedUser(t *testing.T)
 		seedSoftDisconnectedRestrictedMember(t, ts, owner, revokeTarget, serverID, publicVC, restrictedVC)
 
 		ownerConn := connectSoftPresenceWSClient(t, ts, owner, true)
-		synchronizeVoiceWireClient(t, ownerConn)
 		subscribeVoiceWireServer(t, ownerConn, serverID)
+		synchronizeVoiceWireClient(t, ownerConn)
 		revocationsBefore := countChannelKeyRevocations(t, ts, restrictedVC)
 
 		revokeResp := ts.DoRequest(http.MethodDelete, voiceEnforcePath(serverID, revokeTarget.ID, pathTempAccess),
