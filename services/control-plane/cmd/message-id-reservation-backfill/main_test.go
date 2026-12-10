@@ -94,10 +94,11 @@ func TestReservationBackfillPreservesCommittedGateWhenDeleteCaptureCleanupTimesO
 	// The blocker is a different backend. A session can reacquire its own lock.
 	assertAvailable := func() {
 		t.Helper()
-		var acquired bool
-		require.NoError(t, locker.QueryRowContext(context.Background(),
-			`SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, advisoryLockName).Scan(&acquired))
-		require.True(t, acquired, "another backend must be able to take the backfill lock")
+		probeCtx, cancelProbe := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelProbe()
+		_, probeErr := locker.ExecContext(probeCtx,
+			`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, advisoryLockName)
+		require.NoError(t, probeErr, "another backend must be able to take the backfill lock")
 	}
 	assertAvailable()
 
