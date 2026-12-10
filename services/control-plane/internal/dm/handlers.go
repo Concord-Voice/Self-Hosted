@@ -3212,6 +3212,45 @@ func (h *Handler) AuthorizeVoiceJoin(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+type dmVoiceParticipant struct {
+	UserID              string     `json:"user_id"`
+	Username            string     `json:"username"`
+	DisplayName         string     `json:"display_name,omitempty"`
+	AvatarURL           string     `json:"avatar_url,omitempty"`
+	IsMuted             bool       `json:"is_muted"`
+	IsDeafened          bool       `json:"is_deafened"`
+	IsVideoOn           bool       `json:"is_video_on"`
+	IsScreenSharing     bool       `json:"is_screen_sharing"`
+	JoinedAt            string     `json:"joined_at"`
+	ConnectionState     string     `json:"connection_state"`
+	DisconnectedAt      *time.Time `json:"disconnected_at,omitempty"`
+	DisconnectExpiresAt *time.Time `json:"disconnect_expires_at,omitempty"`
+	EventTsUs           int64      `json:"event_ts_us"`
+}
+
+func applyDMVoiceSoftPresenceMetadata(
+	p *dmVoiceParticipant,
+	disconnectedAt, disconnectExpiresAt sql.NullTime,
+	lifecycleEventAt time.Time,
+) {
+	if disconnectedAt.Valid {
+		p.ConnectionState = "soft_disconnected"
+		disc := disconnectedAt.Time.UTC()
+		p.DisconnectedAt = &disc
+		if disconnectExpiresAt.Valid {
+			exp := disconnectExpiresAt.Time.UTC()
+			p.DisconnectExpiresAt = &exp
+		}
+	} else {
+		p.ConnectionState = "connected"
+		p.DisconnectedAt = nil
+		p.DisconnectExpiresAt = nil
+	}
+	if !lifecycleEventAt.IsZero() {
+		p.EventTsUs = lifecycleEventAt.UTC().UnixMicro()
+	}
+}
+
 // GetVoiceParticipants returns users currently in a DM voice call.
 // GET /dm/conversations/:id/voice/participants
 func (h *Handler) GetVoiceParticipants(c *gin.Context) {
@@ -3228,10 +3267,12 @@ func (h *Handler) GetVoiceParticipants(c *gin.Context) {
 
 	rows, err := h.db.Query(`
 		SELECT vp.user_id, u.username, COALESCE(u.display_name, ''), COALESCE(u.avatar_url, ''),
-		       vp.is_muted, vp.is_deafened, vp.is_video_on, vp.is_screen_sharing, vp.joined_at
+		       vp.is_muted, vp.is_deafened, vp.is_video_on, vp.is_screen_sharing, vp.joined_at,
+		       vp.disconnected_at, vp.disconnect_expires_at, vp.lifecycle_event_at
 		FROM dm_voice_participants vp
 		INNER JOIN users u ON u.id = vp.user_id
 		WHERE vp.conversation_id = $1
+		  AND (vp.disconnected_at IS NULL OR vp.disconnect_expires_at > clock_timestamp())
 		ORDER BY vp.joined_at ASC
 	`, convID)
 	if err != nil {
@@ -3239,31 +3280,36 @@ func (h *Handler) GetVoiceParticipants(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch participants"})
 		return
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			h.log.Warn("Failed to close DM voice participant rows", "error", closeErr)
+		}
+	}()
 
-	type voiceParticipant struct {
-		UserID          string `json:"user_id"`
-		Username        string `json:"username"`
-		DisplayName     string `json:"display_name,omitempty"`
-		AvatarURL       string `json:"avatar_url,omitempty"`
-		IsMuted         bool   `json:"is_muted"`
-		IsDeafened      bool   `json:"is_deafened"`
-		IsVideoOn       bool   `json:"is_video_on"`
-		IsScreenSharing bool   `json:"is_screen_sharing"`
-		JoinedAt        string `json:"joined_at"`
-	}
-
-	participants := []voiceParticipant{}
+	participants := []dmVoiceParticipant{}
 	for rows.Next() {
-		var p voiceParticipant
+		var (
+			p                   dmVoiceParticipant
+			disconnectedAt      sql.NullTime
+			disconnectExpiresAt sql.NullTime
+			lifecycleEventAt    time.Time
+		)
 		if err := rows.Scan(
 			&p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL,
 			&p.IsMuted, &p.IsDeafened, &p.IsVideoOn, &p.IsScreenSharing, &p.JoinedAt,
+			&disconnectedAt, &disconnectExpiresAt, &lifecycleEventAt,
 		); err != nil {
 			h.log.Error("Failed to scan DM voice participant", "error", err)
-			continue
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch participants"})
+			return
 		}
+		applyDMVoiceSoftPresenceMetadata(&p, disconnectedAt, disconnectExpiresAt, lifecycleEventAt)
 		participants = append(participants, p)
+	}
+	if err := rows.Err(); err != nil {
+		h.log.Error("Error iterating DM voice participants", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch participants"})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"participants": participants})

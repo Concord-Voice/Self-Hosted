@@ -405,6 +405,12 @@ type RouterDependencies struct {
 	// receiver, so an embedder or test that leaves this unset gets a
 	// never-draining default rather than a panic.
 	Readiness *health.Readiness
+
+	// OnVoiceSubscriber, when non-nil, receives the router's voice.NATSSubscriber
+	// after configuration so cmd/server can run and cleanly drain process-owned
+	// background workers (e.g., the 2s soft-presence reaper) without altering
+	// NewRouter's pinned return signature.
+	OnVoiceSubscriber func(*voice.NATSSubscriber)
 }
 
 // requirePresenceRecheckWired fails startup when either Rich Presence capture
@@ -870,6 +876,19 @@ func wireVoicePendingAdmissionCleanup(
 			return voice.ReconcileExpiredVoicePendingAdmissions(ctx, db, limit)
 		},
 	)
+}
+
+func wireVoiceSoftPresence(
+	voiceHandler *voice.Handler,
+	voiceSub *voice.NATSSubscriber,
+	activePlanReconciler *activepresence.Reconciler,
+	dependencies RouterDependencies,
+) {
+	voiceHandler.SetSoftPresenceCleaner(voiceSub)
+	activePlanReconciler.SetSoftPresenceCleanup(voiceSub.ReconcileExpiredSoftDisconnectedVoice)
+	if dependencies.OnVoiceSubscriber != nil {
+		dependencies.OnVoiceSubscriber(voiceSub)
+	}
 }
 
 // connectNATS keeps startup usable when the optional inter-service bus is
@@ -1459,6 +1478,7 @@ func NewRouter(
 	}
 	requireServerVoiceCleanupWired(log, activePlanReconciler)
 	requireActivePlanCleanupsWired(log, activePlanReconciler)
+	wireVoiceSoftPresence(voiceHandler, voiceSub, activePlanReconciler, dependencies)
 	// API v1 routes
 	noStore := func(c *gin.Context) {
 		c.Header(headerCacheControl, "no-store")
@@ -2672,6 +2692,12 @@ func NewRouter(
 			protected.POST("/ownership/reverse/:token",
 				middleware.RateLimitByUser(redis, 3, 15*time.Minute),
 				ownershipHandler.ReverseTransfer,
+			)
+
+			// Voice soft-presence self-dismissal (30 requests per minute per user)
+			protected.POST("/voice/soft-presence/dismiss",
+				middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+				voiceHandler.DismissSoftPresence,
 			)
 
 			// Channel routes

@@ -202,14 +202,30 @@ type serverVoiceTerminalResult struct {
 
 // withServerVoiceTerminalTransaction commits a participant terminal mutation
 // together with any eligible temporary grant revocation. The order is fixed:
-// visibility advisory lock, exact lifecycle lock, then the channel lock taken
-// by RecordKeyRevocationTx. A grant discovered after the preflight gets no
-// destructive mutation: retrying with a captured audience is fail-closed.
+// visibility advisory lock, optional pre-lifecycle credential/authority guard,
+// exact lifecycle lock, then the channel lock taken by RecordKeyRevocationTx.
+// A grant discovered after the preflight gets no destructive mutation: retrying
+// with a captured audience is fail-closed.
 func (s *NATSSubscriber) withServerVoiceTerminalTransaction(
 	ctx context.Context,
 	serverID string,
 	channelID, userID uuid.UUID,
 	respectGrace bool,
+	requalify, deleteParticipant func(context.Context, *sql.Tx) (bool, error),
+	afterRevoke ...func(context.Context, *sql.Tx) error,
+) (result serverVoiceTerminalResult, returnErr error) {
+	return s.withServerVoiceTerminalTransactionGuarded(
+		ctx, serverID, channelID, userID, respectGrace, "", nil, requalify, deleteParticipant, afterRevoke...,
+	)
+}
+
+func (s *NATSSubscriber) withServerVoiceTerminalTransactionGuarded(
+	ctx context.Context,
+	serverID string,
+	channelID, userID uuid.UUID,
+	respectGrace bool,
+	actorID string,
+	beforeLifecycleLock func(context.Context, *sql.Tx) error,
 	requalify, deleteParticipant func(context.Context, *sql.Tx) (bool, error),
 	afterRevoke ...func(context.Context, *sql.Tx) error,
 ) (result serverVoiceTerminalResult, returnErr error) {
@@ -240,6 +256,11 @@ func (s *NATSSubscriber) withServerVoiceTerminalTransaction(
 	}()
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
 		return result, fmt.Errorf("lock server voice terminal visibility: %w", err)
+	}
+	if beforeLifecycleLock != nil {
+		if err := beforeLifecycleLock(ctx, tx); err != nil {
+			return result, err
+		}
 	}
 	if err := LockServerVoiceLifecycleTx(ctx, tx, userID); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -287,7 +308,7 @@ func (s *NATSSubscriber) withServerVoiceTerminalTransaction(
 	}
 	if result.participantRemoved && temporary {
 		result.rotations, result.temporaryRemoved, err = s.tempGrant.deleteTemporaryGrantAlreadyLocked(
-			ctx, tx, channelID.String(), userID.String(), "",
+			ctx, tx, channelID.String(), userID.String(), actorID,
 		)
 		if err != nil {
 			return result, err
@@ -5104,10 +5125,17 @@ const (
 	// participant remains visible in soft_disconnected state before reaping.
 	softPresenceGraceTTL = 60 * time.Second
 
+	// softPresenceReaperBatchLimit caps each 2s soft-presence reaper pass per table.
+	softPresenceReaperBatchLimit = 100
+
 	voiceDisconnectKindExplicit = "explicit"
 	voiceDisconnectKindForced   = "forced"
 	voiceDisconnectKindUnclean  = "unclean"
 )
+
+// softPresenceReaperInterval controls the 2s soft-presence expiry ticker cadence.
+// Unexported var solely so unit tests can exercise the loop without waiting 2s.
+var softPresenceReaperInterval = 2 * time.Second
 
 func normalizeDisconnectKind(raw string) string {
 	switch raw {
@@ -6895,9 +6923,14 @@ func (s *NATSSubscriber) broadcastPrivateVoiceLeft(
 	if s.privateVoiceStateBroadcastHook != nil {
 		s.privateVoiceStateBroadcastHook(conversationID, senderID, "left")
 	}
+	if s.hub == nil {
+		return
+	}
 	data := map[string]interface{}{
 		"conversation_id": conversationID.String(),
-		"user_id":         senderID.String(), "action": "left",
+		"user_id":         senderID.String(),
+		"action":          "left",
+		"event_ts_us":     time.Now().UTC().UnixMicro(),
 	}
 	withDMVoiceCallID(data, callID)
 	s.hub.BroadcastToDMParticipants(conversationID, websocket.OutgoingMessage{
@@ -8733,10 +8766,11 @@ func (s *NATSSubscriber) broadcastServerVoiceTerminalContext(
 	return s.hub.BroadcastToServerVoiceParticipantReliableContext(ctx, room.serverUUID, channelID, participantID, websocket.OutgoingMessage{
 		Type: "voice_state_update",
 		Data: map[string]interface{}{
-			"channel_id": channelID.String(),
-			"user_id":    participantID.String(),
-			"action":     action,
-			"server_id":  room.serverID,
+			"channel_id":  channelID.String(),
+			"user_id":     participantID.String(),
+			"action":      action,
+			"server_id":   room.serverID,
+			"event_ts_us": time.Now().UTC().UnixMicro(),
 		},
 	})
 }
@@ -10076,6 +10110,16 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnect(
 	serverID, channelID, userID uuid.UUID,
 	expiredOnly bool,
 ) (bool, error) {
+	return s.finalizeServerVoiceSoftDisconnectGuarded(ctx, serverID, channelID, userID, expiredOnly, "", nil)
+}
+
+func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnectGuarded(
+	ctx context.Context,
+	serverID, channelID, userID uuid.UUID,
+	expiredOnly bool,
+	actorID string,
+	beforeLifecycleLock func(context.Context, *sql.Tx) error,
+) (bool, error) {
 	var (
 		operationID    uuid.UUID
 		disconnectedAt time.Time
@@ -10085,12 +10129,14 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnect(
 		userID:    userID,
 		serverID:  serverID,
 	}
-	result, err := s.withServerVoiceTerminalTransaction(
+	result, err := s.withServerVoiceTerminalTransactionGuarded(
 		ctx,
 		serverID.String(),
 		channelID,
 		userID,
 		false,
+		actorID,
+		beforeLifecycleLock,
 		func(txCtx context.Context, tx *sql.Tx) (bool, error) {
 			var exists bool
 			query := `
@@ -10105,6 +10151,7 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnect(
 					SELECT EXISTS (
 						SELECT 1 FROM voice_participants
 						WHERE channel_id = $1 AND user_id = $2
+						  AND disconnect_expires_at IS NOT NULL
 						  AND disconnect_expires_at <= clock_timestamp()
 					)
 				`
@@ -10125,6 +10172,7 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnect(
 				query = `
 					DELETE FROM voice_participants
 					WHERE channel_id = $1 AND user_id = $2
+					  AND disconnect_expires_at IS NOT NULL
 					  AND disconnect_expires_at <= clock_timestamp()
 					RETURNING disconnected_at
 				`
@@ -10162,23 +10210,44 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnect(
 		)
 		cancelPostCommit()
 	}
+	s.drainSoftPresenceServerTerminalOutbox(ctx, channelID, userID, operationID)
+	return true, nil
+}
+
+func (s *NATSSubscriber) drainSoftPresenceServerTerminalOutbox(
+	ctx context.Context,
+	channelID, userID, operationID uuid.UUID,
+) {
+	if s == nil || operationID == uuid.Nil {
+		return
+	}
 	outcomes := serverVoiceTerminalOutcomes{captured: 1}
-	if _, drainErr := s.drainServerVoiceTerminalOutboxCandidate(ctx, serverVoiceTerminalOutboxCandidate{
-		channelID:   channelID,
-		userID:      userID,
-		operationID: operationID,
-	}, &outcomes); drainErr != nil {
-		s.log.Warn("Soft-presence server terminal outbox drain deferred", "failure_class", "delivery")
+	if s.hub != nil {
+		if _, drainErr := s.drainServerVoiceTerminalOutboxCandidate(ctx, serverVoiceTerminalOutboxCandidate{
+			channelID:   channelID,
+			userID:      userID,
+			operationID: operationID,
+		}, &outcomes); drainErr != nil {
+			s.log.Warn("Soft-presence server terminal outbox drain deferred", "failure_class", "delivery")
+		}
+		s.hub.BroadcastServerVoiceCounts()
 	}
 	s.recordServerVoiceTerminalOutboxOutcomes(outcomes)
-	s.hub.BroadcastServerVoiceCounts()
-	return true, nil
 }
 
 func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnect(
 	ctx context.Context,
 	conversationID, userID uuid.UUID,
 	expiredOnly bool,
+) (removed bool, returnErr error) {
+	return s.finalizePrivateVoiceSoftDisconnectGuarded(ctx, conversationID, userID, expiredOnly, nil)
+}
+
+func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnectGuarded(
+	ctx context.Context,
+	conversationID, userID uuid.UUID,
+	expiredOnly bool,
+	beforeLocks func(context.Context, *sql.Tx) error,
 ) (removed bool, returnErr error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -10187,6 +10256,11 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnect(
 	defer func() {
 		returnErr = joinRollbackErr(returnErr, tx.Rollback(), "rollback private soft-disconnect finalize")
 	}()
+	if beforeLocks != nil {
+		if err := beforeLocks(ctx, tx); err != nil {
+			return false, err
+		}
+	}
 	if err := lockPrivateVoiceParticipantSet(ctx, tx, conversationID); err != nil {
 		return false, err
 	}
@@ -10210,6 +10284,7 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnect(
 		query = `
 			DELETE FROM dm_voice_participants
 			WHERE conversation_id = $1 AND user_id = $2
+			  AND disconnect_expires_at IS NOT NULL
 			  AND disconnect_expires_at <= clock_timestamp()
 			RETURNING disconnected_at
 		`
@@ -10241,4 +10316,203 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnect(
 	presence.InvalidateActivityBuildCache(ctx)
 	s.broadcastPrivateVoiceLeft(conversationID, userID, uuid.Nil)
 	return true, nil
+}
+
+// ReconcileExpiredSoftDisconnectedServerVoice reaps a bounded batch of server
+// voice participants whose soft-disconnect grace window has elapsed, preserving
+// the composite lock order, temp-SBAC revocation, CSK rotation, and durable
+// outbox/activepresence guarantees.
+func (s *NATSSubscriber) ReconcileExpiredSoftDisconnectedServerVoice(
+	ctx context.Context,
+	limit int,
+) (removed int, returnErr error) {
+	if s == nil || s.db == nil {
+		return 0, errors.New("soft-presence server reconciliation requires a database")
+	}
+	if limit <= 0 {
+		limit = softPresenceReaperBatchLimit
+	}
+	if limit > maxServerVoiceParticipantIDs {
+		limit = maxServerVoiceParticipantIDs
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT vp.channel_id, vp.user_id, c.server_id
+		FROM voice_participants vp
+		JOIN channels c ON c.id = vp.channel_id
+		WHERE vp.disconnect_expires_at IS NOT NULL
+		  AND vp.disconnect_expires_at <= clock_timestamp()
+		ORDER BY vp.disconnect_expires_at ASC, vp.channel_id ASC, vp.user_id ASC
+		LIMIT $1
+	`, limit)
+	if err != nil {
+		return 0, fmt.Errorf("discover expired soft-disconnected server voice participants: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			returnErr = errors.Join(returnErr, fmt.Errorf("close expired soft-disconnected server voice discovery: %w", closeErr))
+		}
+	}()
+
+	candidates := make([]staleServerVoiceParticipant, 0, limit)
+	for rows.Next() {
+		var candidate staleServerVoiceParticipant
+		if scanErr := rows.Scan(&candidate.channelID, &candidate.userID, &candidate.serverID); scanErr != nil {
+			return 0, fmt.Errorf("scan expired soft-disconnected server voice participant: %w", scanErr)
+		}
+		candidates = append(candidates, candidate)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return 0, fmt.Errorf("iterate expired soft-disconnected server voice participants: %w", rowsErr)
+	}
+
+	for _, candidate := range candidates {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return removed, errors.Join(returnErr, ctxErr)
+		}
+		deleted, finalizeErr := s.finalizeServerVoiceSoftDisconnect(
+			ctx, candidate.serverID, candidate.channelID, candidate.userID, true,
+		)
+		if finalizeErr != nil {
+			returnErr = errors.Join(returnErr, finalizeErr)
+			continue
+		}
+		if deleted {
+			removed++
+		}
+	}
+	return removed, returnErr
+}
+
+type expiredSoftDisconnectedDMVoiceParticipant struct {
+	conversationID uuid.UUID
+	userID         uuid.UUID
+}
+
+// ReconcileExpiredSoftDisconnectedDMVoice reaps a bounded batch of DM / Group DM
+// voice participants whose soft-disconnect grace window has elapsed, taking
+// users FOR KEY SHARE before deleting and capturing a conservative activepresence
+// clear plan in the same transaction.
+func (s *NATSSubscriber) ReconcileExpiredSoftDisconnectedDMVoice(
+	ctx context.Context,
+	limit int,
+) (removed int, returnErr error) {
+	if s == nil || s.db == nil {
+		return 0, errors.New("soft-presence DM reconciliation requires a database")
+	}
+	if limit <= 0 {
+		limit = softPresenceReaperBatchLimit
+	}
+	if limit > maxPrivateVoiceParticipantIDs {
+		limit = maxPrivateVoiceParticipantIDs
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT conversation_id, user_id
+		FROM dm_voice_participants
+		WHERE disconnect_expires_at IS NOT NULL
+		  AND disconnect_expires_at <= clock_timestamp()
+		ORDER BY disconnect_expires_at ASC, conversation_id ASC, user_id ASC
+		LIMIT $1
+	`, limit)
+	if err != nil {
+		return 0, fmt.Errorf("discover expired soft-disconnected private voice participants: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			returnErr = errors.Join(returnErr, fmt.Errorf("close expired soft-disconnected private voice discovery: %w", closeErr))
+		}
+	}()
+
+	candidates := make([]expiredSoftDisconnectedDMVoiceParticipant, 0, limit)
+	for rows.Next() {
+		var candidate expiredSoftDisconnectedDMVoiceParticipant
+		if scanErr := rows.Scan(&candidate.conversationID, &candidate.userID); scanErr != nil {
+			return 0, fmt.Errorf("scan expired soft-disconnected private voice participant: %w", scanErr)
+		}
+		candidates = append(candidates, candidate)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return 0, fmt.Errorf("iterate expired soft-disconnected private voice participants: %w", rowsErr)
+	}
+
+	for _, candidate := range candidates {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return removed, errors.Join(returnErr, ctxErr)
+		}
+		deleted, finalizeErr := s.finalizePrivateVoiceSoftDisconnect(
+			ctx, candidate.conversationID, candidate.userID, true,
+		)
+		if finalizeErr != nil {
+			returnErr = errors.Join(returnErr, finalizeErr)
+			continue
+		}
+		if deleted {
+			removed++
+		}
+	}
+	return removed, returnErr
+}
+
+// ReconcileExpiredSoftDisconnectedVoice runs both server and DM expired
+// soft-presence reconciliation passes under a single bounded safety-net hook
+// suitable for activepresence.Reconciler.SetSoftPresenceCleanup.
+func (s *NATSSubscriber) ReconcileExpiredSoftDisconnectedVoice(
+	ctx context.Context,
+	limit int,
+) (int, error) {
+	serverRemoved, serverErr := s.ReconcileExpiredSoftDisconnectedServerVoice(ctx, limit)
+	if ctx.Err() != nil {
+		return serverRemoved, errors.Join(serverErr, ctx.Err())
+	}
+	dmRemoved, dmErr := s.ReconcileExpiredSoftDisconnectedDMVoice(ctx, limit)
+	return serverRemoved + dmRemoved, errors.Join(serverErr, dmErr)
+}
+
+// StartSoftPresenceReaper launches the dedicated 2-second partial-index reaper
+// for expired soft-disconnected server and DM voice participants. It exits
+// cleanly when ctx is cancelled and reports completion through wg when non-nil.
+func (s *NATSSubscriber) StartSoftPresenceReaper(ctx context.Context, wg *sync.WaitGroup) {
+	if s == nil || s.db == nil {
+		return
+	}
+	if wg != nil {
+		wg.Add(1)
+	}
+	go func() {
+		if wg != nil {
+			defer wg.Done()
+		}
+		interval := softPresenceReaperInterval
+		if interval <= 0 {
+			interval = 2 * time.Second
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.runSoftPresenceReaperPass(ctx)
+			}
+		}
+	}()
+}
+
+func (s *NATSSubscriber) runSoftPresenceReaperPass(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	passCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := s.ReconcileExpiredSoftDisconnectedServerVoice(passCtx, softPresenceReaperBatchLimit); err != nil && ctx.Err() == nil {
+		s.log.Error("Soft-presence server reaper pass failed",
+			"failure_class", "soft_presence_reap", "is_dm", false)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if _, err := s.ReconcileExpiredSoftDisconnectedDMVoice(passCtx, softPresenceReaperBatchLimit); err != nil && ctx.Err() == nil {
+		s.log.Error("Soft-presence private reaper pass failed",
+			"failure_class", "soft_presence_reap", "is_dm", true)
+	}
 }

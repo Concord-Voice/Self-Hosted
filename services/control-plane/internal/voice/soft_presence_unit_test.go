@@ -1,10 +1,18 @@
 package voice
 
 import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -161,4 +169,213 @@ func TestNATSSubscriberRichPresenceLogGuard(t *testing.T) {
 	findings, err := richPresenceLifecycleLogFindings("nats.go", source)
 	require.NoError(t, err)
 	require.Empty(t, findings, "NATSSubscriber log calls in nats.go must obey the closed allowlist")
+}
+
+func TestParseDismissSoftPresenceRequestUnit(t *testing.T) {
+	chID := uuid.New()
+	convID := uuid.New()
+
+	t.Run("accepts empty nil whitespace and valid scoped payloads", func(t *testing.T) {
+		parsed, errMsg := parseDismissSoftPresenceRequest(nil)
+		require.Empty(t, errMsg)
+		assert.Empty(t, parsed.scope)
+		assert.Equal(t, uuid.Nil, parsed.channelID)
+		assert.Equal(t, uuid.Nil, parsed.conversationID)
+
+		for _, raw := range []string{"", "   \n\t ", "{}"} {
+			p, parseMsg := parseDismissSoftPresenceRequest(strings.NewReader(raw))
+			require.Empty(t, parseMsg, "raw=%q", raw)
+			assert.Empty(t, p.scope)
+			assert.Equal(t, uuid.Nil, p.channelID)
+			assert.Equal(t, uuid.Nil, p.conversationID)
+		}
+
+		p, errMsg := parseDismissSoftPresenceRequest(strings.NewReader(`{"scope":"server_channel"}`))
+		require.Empty(t, errMsg)
+		assert.Equal(t, softPresenceScopeServerChannel, p.scope)
+		assert.Equal(t, uuid.Nil, p.channelID)
+
+		p, errMsg = parseDismissSoftPresenceRequest(strings.NewReader(`{"channel_id":"` + chID.String() + `"}`))
+		require.Empty(t, errMsg)
+		assert.Equal(t, softPresenceScopeServerChannel, p.scope)
+		assert.Equal(t, chID, p.channelID)
+
+		p, errMsg = parseDismissSoftPresenceRequest(strings.NewReader(`{"scope":"server_channel","channel_id":"` + chID.String() + `"}`))
+		require.Empty(t, errMsg)
+		assert.Equal(t, softPresenceScopeServerChannel, p.scope)
+		assert.Equal(t, chID, p.channelID)
+
+		p, errMsg = parseDismissSoftPresenceRequest(strings.NewReader(`{"scope":"dm_call"}`))
+		require.Empty(t, errMsg)
+		assert.Equal(t, softPresenceScopeDMCall, p.scope)
+		assert.Equal(t, uuid.Nil, p.conversationID)
+
+		p, errMsg = parseDismissSoftPresenceRequest(strings.NewReader(`{"conversation_id":"` + convID.String() + `"}`))
+		require.Empty(t, errMsg)
+		assert.Equal(t, softPresenceScopeDMCall, p.scope)
+		assert.Equal(t, convID, p.conversationID)
+
+		p, errMsg = parseDismissSoftPresenceRequest(strings.NewReader(`{"scope":"dm_call","conversation_id":"` + convID.String() + `"}`))
+		require.Empty(t, errMsg)
+		assert.Equal(t, softPresenceScopeDMCall, p.scope)
+		assert.Equal(t, convID, p.conversationID)
+	})
+
+	t.Run("rejects malformed unknown mismatched and dual-id payloads fail-closed", func(t *testing.T) {
+		invalidCases := []struct {
+			name string
+			raw  string
+		}{
+			{name: "malformed json", raw: `{"scope":`},
+			{name: "trailing garbage", raw: `{}{}`},
+			{name: "unknown field", raw: `{"extra":"nope"}`},
+			{name: "oversized body", raw: `{"scope":"` + strings.Repeat("a", maxSoftPresenceDismissBytes+10) + `"}`},
+			{name: "unknown scope", raw: `{"scope":"dm_conversation"}`},
+			{name: "invalid channel uuid", raw: `{"channel_id":"not-a-uuid"}`},
+			{name: "nil channel uuid", raw: `{"channel_id":"` + uuid.Nil.String() + `"}`},
+			{name: "invalid conversation uuid", raw: `{"conversation_id":"not-a-uuid"}`},
+			{name: "nil conversation uuid", raw: `{"conversation_id":"` + uuid.Nil.String() + `"}`},
+			{name: "both channel and conversation ids", raw: `{"channel_id":"` + chID.String() + `","conversation_id":"` + convID.String() + `"}`},
+			{name: "mismatched dm_call with channel_id", raw: `{"scope":"dm_call","channel_id":"` + chID.String() + `"}`},
+			{name: "mismatched server_channel with conversation_id", raw: `{"scope":"server_channel","conversation_id":"` + convID.String() + `"}`},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, errMsg := parseDismissSoftPresenceRequest(strings.NewReader(tc.raw))
+				require.NotEmpty(t, errMsg)
+			})
+		}
+	})
+}
+
+func TestDismissSoftPresenceHandlerValidationUnit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := &Handler{}
+
+	t.Run("missing authenticated user fails closed with 401", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/voice/soft-presence/dismiss", strings.NewReader(`{}`))
+		h.DismissSoftPresence(c)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
+
+	t.Run("invalid request body fails closed with 400 before touching db", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("user_id", uuid.NewString())
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/voice/soft-presence/dismiss",
+			strings.NewReader(`{"scope":"server_channel","conversation_id":"`+uuid.NewString()+`"}`))
+		h.DismissSoftPresence(c)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+}
+
+func TestApplyParticipantSoftPresenceMetadataUnit(t *testing.T) {
+	userID := uuid.NewString()
+	eventAt := time.Date(2026, 12, 10, 21, 10, 0, 123456000, time.UTC)
+	discAt := eventAt.Add(15 * time.Second)
+	expAt := discAt.Add(softPresenceGraceTTL)
+
+	t.Run("connected participant omits disconnect timestamps", func(t *testing.T) {
+		p := Participant{
+			UserID:   userID,
+			Username: "alice",
+			JoinedAt: eventAt.Format(time.RFC3339Nano),
+		}
+		applyParticipantSoftPresenceMetadata(&p, sql.NullTime{}, sql.NullTime{}, eventAt)
+		assert.Equal(t, "connected", p.ConnectionState)
+		assert.Nil(t, p.DisconnectedAt)
+		assert.Nil(t, p.DisconnectExpiresAt)
+		assert.Equal(t, eventAt.UnixMicro(), p.EventTsUs)
+
+		raw, err := json.Marshal(p)
+		require.NoError(t, err)
+		var decoded map[string]interface{}
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.Equal(t, "connected", decoded["connection_state"])
+		_, hasDisc := decoded["disconnected_at"]
+		_, hasExp := decoded["disconnect_expires_at"]
+		assert.False(t, hasDisc)
+		assert.False(t, hasExp)
+		tsVal, ok := decoded["event_ts_us"].(float64)
+		require.True(t, ok)
+		assert.Equal(t, float64(eventAt.UnixMicro()), tsVal)
+	})
+
+	t.Run("soft-disconnected participant includes timestamps and event_ts_us", func(t *testing.T) {
+		p := Participant{
+			UserID:   userID,
+			Username: "bob",
+			JoinedAt: eventAt.Format(time.RFC3339Nano),
+		}
+		applyParticipantSoftPresenceMetadata(
+			&p,
+			sql.NullTime{Time: discAt, Valid: true},
+			sql.NullTime{Time: expAt, Valid: true},
+			discAt,
+		)
+		assert.Equal(t, "soft_disconnected", p.ConnectionState)
+		require.NotNil(t, p.DisconnectedAt)
+		require.NotNil(t, p.DisconnectExpiresAt)
+		assert.Equal(t, discAt, *p.DisconnectedAt)
+		assert.Equal(t, expAt, *p.DisconnectExpiresAt)
+		assert.Equal(t, discAt.UnixMicro(), p.EventTsUs)
+
+		raw, err := json.Marshal(p)
+		require.NoError(t, err)
+		var decoded map[string]interface{}
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.Equal(t, "soft_disconnected", decoded["connection_state"])
+		discStr, ok := decoded["disconnected_at"].(string)
+		require.True(t, ok)
+		assert.Equal(t, discAt.Format(time.RFC3339Nano), discStr)
+		expStr, ok := decoded["disconnect_expires_at"].(string)
+		require.True(t, ok)
+		assert.Equal(t, expAt.Format(time.RFC3339Nano), expStr)
+	})
+}
+
+func TestSoftPresenceReaperNilSafetyAndShutdownUnit(t *testing.T) {
+	assert.Equal(t, 2*time.Second, softPresenceReaperInterval)
+	assert.Equal(t, 100, softPresenceReaperBatchLimit)
+
+	var nilSub *NATSSubscriber
+	_, err := nilSub.ReconcileExpiredSoftDisconnectedServerVoice(context.Background(), 10)
+	require.Error(t, err)
+	_, err = nilSub.ReconcileExpiredSoftDisconnectedDMVoice(context.Background(), 10)
+	require.Error(t, err)
+
+	emptySub := &NATSSubscriber{}
+	_, err = emptySub.ReconcileExpiredSoftDisconnectedServerVoice(context.Background(), 10)
+	require.Error(t, err)
+	_, err = emptySub.ReconcileExpiredSoftDisconnectedDMVoice(context.Background(), 10)
+	require.Error(t, err)
+
+	// StartSoftPresenceReaper on nil/db-less subscriber returns without adding to wg.
+	var wg sync.WaitGroup
+	nilSub.StartSoftPresenceReaper(context.Background(), &wg)
+	emptySub.StartSoftPresenceReaper(context.Background(), &wg)
+	wg.Wait()
+
+	// Exercise the ticker loop & clean WaitGroup drain on context cancellation.
+	origInterval := softPresenceReaperInterval
+	softPresenceReaperInterval = 5 * time.Millisecond
+	t.Cleanup(func() { softPresenceReaperInterval = origInterval })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Pre-cancel before starting so the goroutine exits cleanly without hitting a DB.
+	cancel()
+	subWithDummyDB := &NATSSubscriber{db: &sql.DB{}}
+	subWithDummyDB.StartSoftPresenceReaper(ctx, &wg)
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("StartSoftPresenceReaper did not drain cleanly on cancelled context")
+	}
 }
