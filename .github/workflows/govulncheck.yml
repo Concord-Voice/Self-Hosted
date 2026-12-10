@@ -138,6 +138,17 @@ jobs:
         working-directory: services/control-plane
         run: govulncheck -format sarif ./... > govulncheck.sarif
 
+      - name: Drop duplicate call stacks
+        # govulncheck can repeat an identical call stack within one result. The SARIF
+        # schema requires unique stack items, and upload-sarif rejects the whole file
+        # otherwise, which hides a real finding behind a schema error.
+        working-directory: services/control-plane
+        run: |
+          set -euo pipefail
+          jq '.runs[]?.results[]? |= (if has("stacks") then .stacks |= unique else . end)' \
+            govulncheck.sarif > govulncheck.dedup.sarif
+          mv govulncheck.dedup.sarif govulncheck.sarif
+
       - name: Upload SARIF to Code Scanning
         # first-party, SHA-pinned for Alpha Code Scanning Gate (#1431).
         # Keep the trailing version comment bare: dependabot only rewrites that
