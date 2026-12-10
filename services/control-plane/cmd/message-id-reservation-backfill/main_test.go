@@ -31,7 +31,7 @@ func TestReservationBackfillCompletesVerifiedBaseline(t *testing.T) {
 	var issuedBefore int
 	require.NoError(t, db.QueryRow(`SELECT sum(issued) FROM message_id_reservation_quota`).Scan(&issuedBefore))
 
-	require.NoError(t, (&reservationBackfill{db: db, batchSize: 1}).run(context.Background()))
+	require.NoError(t, (&reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}).run(context.Background()))
 	var issuedAfter int
 	require.NoError(t, db.QueryRow(`SELECT sum(issued) FROM message_id_reservation_quota`).Scan(&issuedAfter))
 	assert.Equal(t, issuedBefore, issuedAfter, "historical reservation backfill must not spend new issuance")
@@ -81,7 +81,7 @@ func TestReservationBackfillPreservesCommittedGateWhenDeleteCaptureCleanupTimesO
 
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	err = (&reservationBackfill{db: db, batchSize: 1}).run(ctx)
+	err = (&reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}).run(ctx)
 	require.ErrorContains(t, err, "remove temporary message ID delete capture")
 	assert.NotContains(t, diagnostics.String(), "release message ID reservation lock:")
 	assert.NotContains(t, diagnostics.String(), "close dedicated database connection:")
@@ -106,7 +106,7 @@ func TestReservationBackfillPreservesCommittedGateWhenDeleteCaptureCleanupTimesO
 
 	retryCtx, stopRetry := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stopRetry()
-	require.NoError(t, (&reservationBackfill{db: db, batchSize: 1}).run(retryCtx))
+	require.NoError(t, (&reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}).run(retryCtx))
 	assertAvailable()
 	var deleteCaptureTriggers int
 	require.NoError(t, db.QueryRow(`
@@ -125,7 +125,7 @@ func TestReservationBackfillRejectsPreexistingCrossTableCollision(t *testing.T) 
 	collidingID := uuid.New()
 	insertReservationFixture(t, db, collidingID, collidingID)
 
-	err := (&reservationBackfill{db: db, batchSize: 1}).run(context.Background())
+	err := (&reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}).run(context.Background())
 	require.ErrorContains(t, err, "cross-table collision")
 
 	var complete bool
@@ -139,7 +139,7 @@ func TestReservationBackfillRevalidatesCompletedBaseline(t *testing.T) {
 	defer cleanup()
 
 	insertReservationFixture(t, db, uuid.New(), uuid.New())
-	backfill := &reservationBackfill{db: db, batchSize: 1}
+	backfill := &reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}
 	require.NoError(t, backfill.run(context.Background()))
 	require.NoError(t, backfill.run(context.Background()))
 }
@@ -148,7 +148,7 @@ func TestReservationBackfillRejectsIncompleteOrMissingState(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
-	backfill := &reservationBackfill{db: db, batchSize: 1}
+	backfill := &reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}
 	messageID, _ := insertReservationFixture(t, db, uuid.New(), uuid.New())
 	_, err := testdb.ExecReplica(db, `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
 	require.NoError(t, err)
@@ -173,7 +173,7 @@ func TestReservationBackfillFailsClosedWhenCompletedBaselineIsIncomplete(t *test
 	_, err = db.Exec(`UPDATE message_id_reservation_rollout SET backfill_complete = TRUE WHERE singleton = TRUE`)
 	require.NoError(t, err)
 
-	err = (&reservationBackfill{db: db, batchSize: 1}).run(context.Background())
+	err = (&reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}).run(context.Background())
 	require.ErrorContains(t, err, "anti-join is incomplete")
 }
 
@@ -197,12 +197,7 @@ func TestReservationBackfillFailsClosedForMissingReservationTable(t *testing.T) 
 		require.NoError(t, dropErr)
 	}()
 
-	backfillDB, err := sql.Open("postgres", testdb.DatabaseURL()+"&search_path=s177_missing_reservations")
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, backfillDB.Close())
-	}()
-	err = (&reservationBackfill{db: backfillDB, batchSize: 1}).run(context.Background())
+	err = (&reservationBackfill{databaseURL: testdb.DatabaseURL() + "&search_path=s177_missing_reservations", batchSize: 1}).run(context.Background())
 	require.ErrorContains(t, err, "reserve messages batch")
 }
 
@@ -227,12 +222,7 @@ func TestReservationBackfillFailsClosedWhenCompletionCannotPersist(t *testing.T)
 		require.NoError(t, dropErr)
 	}()
 
-	backfillDB, err := sql.Open("postgres", testdb.DatabaseURL()+"&search_path=s177_completion_rejected")
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, backfillDB.Close())
-	}()
-	err = (&reservationBackfill{db: backfillDB, batchSize: 1}).run(context.Background())
+	err = (&reservationBackfill{databaseURL: testdb.DatabaseURL() + "&search_path=s177_completion_rejected", batchSize: 1}).run(context.Background())
 	require.ErrorContains(t, err, "mark message ID reservation baseline complete")
 }
 
@@ -241,9 +231,11 @@ func TestReservationBackfillDatabaseErrorsFailClosed(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, closedDB.Close())
 
-	backfill := &reservationBackfill{db: closedDB, batchSize: 1}
+	backfill := &reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}
 	ctx := context.Background()
-	require.ErrorContains(t, backfill.run(ctx), "acquire dedicated database connection")
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorContains(t, backfill.run(cancelled), "acquire dedicated database connection")
 	_, err = backfill.backfillComplete(ctx, closedDB)
 	require.ErrorContains(t, err, "read message ID reservation rollout state")
 	require.ErrorContains(t, backfill.verifyBaseline(ctx, closedDB), "check message ID cross-table collisions")
@@ -329,10 +321,10 @@ func TestDropDeleteCaptureExecutesBothStatementsAndStopsOnFailure(t *testing.T) 
 }
 
 func TestMainVerifiesCompletedBaseline(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	_, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
-	require.NoError(t, (&reservationBackfill{db: db, batchSize: 1}).run(context.Background()))
+	require.NoError(t, (&reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}).run(context.Background()))
 	t.Setenv("DATABASE_URL", testdb.DatabaseURL())
 	originalArgs, originalFlags := os.Args, flag.CommandLine
 	os.Args = []string{originalArgs[0]}
