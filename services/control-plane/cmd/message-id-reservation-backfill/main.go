@@ -20,8 +20,8 @@ import (
 const advisoryLockName = "message-id-reservation-backfill-v1"
 
 type reservationBackfill struct {
-	db        *sql.DB
-	batchSize int
+	databaseURL string
+	batchSize   int
 }
 
 func main() {
@@ -40,23 +40,9 @@ func main() {
 		log.Fatal("timeout must not be negative")
 	}
 
-	db, err := sql.Open("postgres", *databaseURL)
-	if err != nil {
-		log.Fatalf("open database: %v", err)
-	}
-	defer func() {
-		if closeErr := db.Close(); closeErr != nil {
-			log.Printf("close database: %v", closeErr)
-		}
-	}()
-
 	ctx, cancel := backfillContext(*runTimeout)
 	defer cancel()
-	if err := db.PingContext(ctx); err != nil {
-		log.Fatalf("ping database: %v", err)
-	}
-
-	if err := (&reservationBackfill{db: db, batchSize: *batchSize}).run(ctx); err != nil {
+	if err := (&reservationBackfill{databaseURL: *databaseURL, batchSize: *batchSize}).run(ctx); err != nil {
 		log.Fatalf("message ID reservation baseline failed: %v", err)
 	}
 	log.Println("message ID reservation baseline verified; no message-v1 writer was enabled")
@@ -70,12 +56,22 @@ func backfillContext(timeout time.Duration) (context.Context, context.CancelFunc
 }
 
 func (b *reservationBackfill) run(ctx context.Context) error {
-	conn, err := b.db.Conn(ctx)
+	// Owning the pool makes Close retire the PostgreSQL session and its lock.
+	db, err := sql.Open("postgres", b.databaseURL)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			log.Printf("close database: %v", closeErr)
+		}
+	}()
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire dedicated database connection: %w", err)
 	}
 	defer func() {
-		if closeErr := conn.Close(); closeErr != nil {
+		if closeErr := conn.Close(); closeErr != nil && !errors.Is(closeErr, sql.ErrConnDone) {
 			log.Printf("close dedicated database connection: %v", closeErr)
 		}
 	}()
@@ -83,11 +79,6 @@ func (b *reservationBackfill) run(ctx context.Context) error {
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, advisoryLockName); err != nil {
 		return fmt.Errorf("acquire message ID reservation lock: %w", err)
 	}
-	defer func() {
-		if _, unlockErr := conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, advisoryLockName); unlockErr != nil {
-			log.Printf("release message ID reservation lock: %v", unlockErr)
-		}
-	}()
 
 	complete, err := b.backfillComplete(ctx, conn)
 	if err != nil {
