@@ -2194,6 +2194,15 @@ type ChannelAudiencePermissionChecker interface {
 	FilterVisibleUserIDsForChannelFresh(ctx context.Context, serverID, channelID string, candidateUserIDs []string) ([]string, error)
 }
 
+// VoiceVisibilityChecker batches voice-channel visibility resolution for
+// WebSocket voice roster bootstrap and RBAC-filtered server voice counts.
+// Production supplies it through SetChannelPermissionChecker via the RBAC
+// resolver adapter.
+type VoiceVisibilityChecker interface {
+	FilterVisibleChannelIDsForUser(ctx context.Context, userID string, channelIDs []string) ([]string, error)
+	FilterVisibleUsersForChannelsFresh(ctx context.Context, serverID string, channelIDs []string, candidateUserIDs []string) (map[string][]string, error)
+}
+
 const (
 	permViewVoiceChannels   int64 = 1 << 9
 	permViewTextChannels    int64 = 1 << 10

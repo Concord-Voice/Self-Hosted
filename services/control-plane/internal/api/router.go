@@ -177,6 +177,29 @@ func (a *permissionCheckerAdapter) FilterVisibleUserIDsForChannelFresh(
 	return a.resolver.FilterVisibleUserIDsForChannelFresh(ctx, serverID, channelID, candidateUserIDs)
 }
 
+func (a *permissionCheckerAdapter) FilterVisibleChannelIDsForUser(
+	ctx context.Context,
+	userID string,
+	channelIDs []string,
+) ([]string, error) {
+	return a.resolver.FilterVisibleChannelIDsForUser(ctx, userID, channelIDs)
+}
+
+func (a *permissionCheckerAdapter) FilterVisibleUsersForChannelsFresh(
+	ctx context.Context,
+	serverID string,
+	channelIDs []string,
+	candidateUserIDs []string,
+) (map[string][]string, error) {
+	return a.resolver.FilterVisibleUsersForChannelsFresh(ctx, serverID, channelIDs, candidateUserIDs)
+}
+
+var (
+	_ websocket.ChannelPermissionChecker         = (*permissionCheckerAdapter)(nil)
+	_ websocket.ChannelAudiencePermissionChecker = (*permissionCheckerAdapter)(nil)
+	_ websocket.VoiceVisibilityChecker           = (*permissionCheckerAdapter)(nil)
+)
+
 // configureTrustedProxies applies the CIDR allowlist (validated + defaulted at
 // config Load time, production-guarded) and emits a startup audit log. When a
 // request arrives from a trusted peer, Gin iterates RemoteIPHeaders
