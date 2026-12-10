@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/google/uuid"
@@ -163,6 +164,11 @@ func TestServerVoiceUncleanDisconnectEntersSoftPresenceAndHoldsMoveGrant(t *test
 	publicVC := ts.CreateVoiceChannel(t, serverID, "public-vc")
 	restrictedVC := ts.CreateVoiceChannel(t, serverID, "restricted-vc")
 	hideVoiceChannel(t, ts, serverID, restrictedVC)
+	// Grant both viewers explicit PermViewVoiceChannels on restrictedVC because
+	// AddMemberToServer(..., "admin") does not carry PermAdministrator and the
+	// @all deny override intentionally hides restrictedVC from non-authorized users.
+	ts.CreateChannelOverride(t, restrictedVC, "user", viewerV2.ID, int64(rbac.PermViewVoiceChannels), 0)
+	ts.CreateChannelOverride(t, restrictedVC, "user", viewerLegacy.ID, int64(rbac.PermViewVoiceChannels), 0)
 
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 	// Join public VC, then move into restricted VC to receive a move_granted temp override.
@@ -610,7 +616,7 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 
 	var callEventCount int
 	require.NoError(t, ts.DB.QueryRow(
-		`SELECT COUNT(*) FROM messages WHERE conversation_id = $1 AND message_type = 'call_event'`,
+		`SELECT COUNT(*) FROM dm_messages WHERE conversation_id = $1 AND type = 'call_event'`,
 		convID,
 	).Scan(&callEventCount))
 	assert.GreaterOrEqual(t, callEventCount, 1, "voice.room_empty must persist call_event")

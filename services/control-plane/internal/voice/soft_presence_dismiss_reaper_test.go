@@ -50,7 +50,7 @@ func countActivePresencePlans(t *testing.T, ts *testhelpers.TestServer, userID, 
 	t.Helper()
 	var count int
 	require.NoError(t, ts.DB.QueryRow(
-		`SELECT COUNT(*) FROM presence_active_pending_plans WHERE subject_id = $1 AND category = $2`,
+		`SELECT COUNT(*) FROM presence_active_pending_plans WHERE user_id = $1 AND category = $2`,
 		userID, category,
 	).Scan(&count))
 	return count
@@ -71,6 +71,7 @@ func seedSoftDisconnectedRestrictedMember(
 		"username":  target.Username,
 		"timestamp": base.Format(time.RFC3339Nano),
 	}))
+	require.True(t, voiceParticipantExists(t, ts.DB, publicVC, target.ID), "target must be active in publicVC before move")
 	moveResp := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
 		map[string]interface{}{"target_channel_id": restrictedVC},
 		testhelpers.AuthHeaders(owner.AccessToken))
@@ -438,14 +439,19 @@ func TestServerDisconnectAndRevokeTempAccessOnSoftDisconnectedUser(t *testing.T)
 	})
 
 	t.Run("RevokeTempAccess ejects soft-disconnected user atomically and rotates CSK", func(t *testing.T) {
-		seedSoftDisconnectedRestrictedMember(t, ts, owner, target, serverID, publicVC, restrictedVC)
+		// Use a fresh target user so subtest 1's Redis voice lifecycle fence
+		// timestamp cannot reject subtest 2's backdated join event.
+		revokeTarget := ts.CreateTestUser(t, "mod_soft_target_revoke")
+		ts.AddMemberToServer(t, serverID, revokeTarget.ID, roleMember)
+
+		seedSoftDisconnectedRestrictedMember(t, ts, owner, revokeTarget, serverID, publicVC, restrictedVC)
 
 		ownerConn := connectSoftPresenceWSClient(t, ts, owner, true)
 		synchronizeVoiceWireClient(t, ownerConn)
 		subscribeVoiceWireServer(t, ownerConn, serverID)
 		revocationsBefore := countChannelKeyRevocations(t, ts, restrictedVC)
 
-		revokeResp := ts.DoRequest(http.MethodDelete, voiceEnforcePath(serverID, target.ID, pathTempAccess),
+		revokeResp := ts.DoRequest(http.MethodDelete, voiceEnforcePath(serverID, revokeTarget.ID, pathTempAccess),
 			map[string]interface{}{"channel_id": restrictedVC},
 			testhelpers.AuthHeaders(owner.AccessToken))
 		require.Equal(t, http.StatusOK, revokeResp.Code)
@@ -455,11 +461,11 @@ func TestServerDisconnectAndRevokeTempAccessOnSoftDisconnectedUser(t *testing.T)
 		testhelpers.ParseJSON(t, revokeResp, &revokeBody)
 		assert.True(t, revokeBody.Revoked)
 
-		assert.Equal(t, 0, countServerVoiceParticipantRow(t, ts, restrictedVC, target.ID))
-		assert.False(t, moveTempOverrideExists(t, ts, restrictedVC, target.ID))
+		assert.Equal(t, 0, countServerVoiceParticipantRow(t, ts, restrictedVC, revokeTarget.ID))
+		assert.False(t, moveTempOverrideExists(t, ts, restrictedVC, revokeTarget.ID))
 		assert.Greater(t, countChannelKeyRevocations(t, ts, restrictedVC), revocationsBefore)
 
-		leftFrame := waitForVoiceStateAction(t, ownerConn, "voice_state_update", "left", target.ID)
+		leftFrame := waitForVoiceStateAction(t, ownerConn, "voice_state_update", "left", revokeTarget.ID)
 		assert.Equal(t, restrictedVC, leftFrame.Data["channel_id"])
 	})
 }

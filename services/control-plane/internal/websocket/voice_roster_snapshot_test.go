@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1080,9 +1081,7 @@ func TestSelfSoftDisconnectNamePrivacy(t *testing.T) {
 	assert.Equal(t, "Peer Friendly", *dm1.ConversationName)
 
 	// 2. Blocking the peer immediately suppresses conversation_name to null.
-	_, err = db.Exec(`INSERT INTO friendships (requester_id, addressee_id, status) VALUES ($1, $2, 'blocked')`,
-		viewer.String(), peer.String())
-	require.NoError(t, err)
+	seedBlockedFriendshipWithReconciliation(t, db, viewer, peer)
 
 	c2 := newTestGatingClient(hub, viewer, true)
 	c2.beginVoiceBootstrap()
@@ -1118,4 +1117,184 @@ func TestSelfSoftDisconnectNamePrivacy(t *testing.T) {
 	s3 := decodeSnapshotFrame(t, readFrameWithTimeout(t, c3, time.Second))
 	assert.Equal(t, "null", string(s3.Data.SelfSoftDisconnect),
 		"viewer without PermViewVoiceChannels must receive self_soft_disconnect: null")
+}
+
+func seedBlockedFriendshipWithReconciliation(t *testing.T, db *sql.DB, requester, addressee uuid.UUID) {
+	t.Helper()
+	tx, err := db.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.Exec(`INSERT INTO friendships (requester_id, addressee_id, status) VALUES ($1, $2, 'blocked')`,
+		requester.String(), addressee.String())
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO dm_block_reconciliations (user_a_id, user_b_id, operation_id, remove_a, remove_b)
+		VALUES (LEAST($1::uuid, $2::uuid), GREATEST($1::uuid, $2::uuid), $3, TRUE, FALSE)`,
+		requester.String(), addressee.String(), uuid.New())
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+}
+
+// TestVoiceBootstrapMembershipAndE2BlockFilters is an adversarial test proving:
+//  1. A lingering voice_participants row for a user removed from server_members is
+//     excluded from BOTH voice_roster_snapshot.server_channels AND server_voice_counts.
+//  2. A lingering dm_voice_participants row for a user removed from dm_participants
+//     is excluded from voice_roster_snapshot.dm_calls.
+//  3. In a 1:1 DM, blocked or disabled non-self peers are excluded from
+//     voice_roster_snapshot.dm_calls while the viewer's own soft-disconnect slot
+//     is preserved with conversation_name: null.
+func TestVoiceBootstrapMembershipAndE2BlockFilters(t *testing.T) {
+	db := setupHubTestDB(t)
+	hub := NewHub(db, nil)
+	hub.SetChannelPermissionChecker(&testChannelPermissionChecker{db: db})
+
+	owner := seedVoiceTestUser(t, db, "bootmem_owner")
+	exMember := seedVoiceTestUser(t, db, "bootmem_exsrv")
+	viewer := seedVoiceTestUser(t, db, "bootmem_viewer")
+	exDMPeer := seedVoiceTestUser(t, db, "bootmem_exdm")
+	blockedPeer := seedVoiceTestUser(t, db, "bootmem_blocked")
+	disabledPeer := seedVoiceTestUser(t, db, "bootmem_disabled")
+
+	_, err := db.Exec(`UPDATE users SET disabled = TRUE WHERE id = $1`, disabledPeer.String())
+	require.NoError(t, err)
+
+	// Server with owner + viewer as members, but exMember is NOT in server_members.
+	serverID := uuid.New()
+	_, err = db.Exec(`INSERT INTO servers (id, name, owner_id, allow_embedded_content) VALUES ($1, 'FilterSrv', $2, true)`,
+		serverID.String(), owner.String())
+	require.NoError(t, err)
+	defaultRoleID := uuid.New()
+	_, err = db.Exec(`INSERT INTO roles (id, server_id, name, position, permissions, is_default) VALUES ($1, $2, '@all', 0, $3, true)`,
+		defaultRoleID.String(), serverID.String(), testPermViewVoiceChannels)
+	require.NoError(t, err)
+	for _, m := range []struct {
+		id   uuid.UUID
+		role string
+	}{{owner, "owner"}, {viewer, "member"}} {
+		_, err = db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, $3)`,
+			serverID.String(), m.id.String(), m.role)
+		require.NoError(t, err)
+		_, err = db.Exec(`INSERT INTO member_roles (server_id, user_id, role_id) VALUES ($1, $2, $3)`,
+			serverID.String(), m.id.String(), defaultRoleID.String())
+		require.NoError(t, err)
+	}
+	vcID := uuid.New()
+	_, err = db.Exec(`INSERT INTO channels (id, server_id, name, type) VALUES ($1, $2, 'OpenVC', 'voice')`,
+		vcID.String(), serverID.String())
+	require.NoError(t, err)
+	// Insert both owner (valid member) and exMember (non-member) into voice_participants.
+	_, err = db.Exec(`INSERT INTO voice_participants (channel_id, user_id) VALUES ($1, $2), ($1, $3)`,
+		vcID.String(), owner.String(), exMember.String())
+	require.NoError(t, err)
+
+	// Group DM with viewer + exDMPeer (where exDMPeer is NOT in dm_participants).
+	groupConvID := uuid.New()
+	_, err = db.Exec(`INSERT INTO dm_conversations (id, is_group, name, created_by) VALUES ($1, TRUE, 'Crew', $2)`,
+		groupConvID.String(), viewer.String())
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2)`,
+		groupConvID.String(), viewer.String())
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO dm_voice_participants (conversation_id, user_id) VALUES ($1, $2), ($1, $3)`,
+		groupConvID.String(), viewer.String(), exDMPeer.String())
+	require.NoError(t, err)
+
+	// 1:1 DM with blockedPeer (both in dm_participants & dm_voice_participants; viewer soft-disconnected, peer active).
+	blockedConvID := uuid.New()
+	_, err = db.Exec(`INSERT INTO dm_conversations (id, is_group, created_by) VALUES ($1, FALSE, $2)`,
+		blockedConvID.String(), viewer.String())
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2), ($1, $3)`,
+		blockedConvID.String(), viewer.String(), blockedPeer.String())
+	require.NoError(t, err)
+	discAt := time.Now().UTC().Add(-5 * time.Second).Truncate(time.Microsecond)
+	expAt := discAt.Add(60 * time.Second)
+	_, err = db.Exec(`INSERT INTO dm_voice_participants (conversation_id, user_id, disconnected_at, disconnect_expires_at) VALUES ($1, $2, $3, $4)`,
+		blockedConvID.String(), viewer.String(), discAt, expAt)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO dm_voice_participants (conversation_id, user_id) VALUES ($1, $2)`,
+		blockedConvID.String(), blockedPeer.String())
+	require.NoError(t, err)
+	seedBlockedFriendshipWithReconciliation(t, db, viewer, blockedPeer)
+
+	// 1:1 DM with disabledPeer (both in dm_participants; disabledPeer in dm_voice_participants).
+	disabledConvID := uuid.New()
+	_, err = db.Exec(`INSERT INTO dm_conversations (id, is_group, created_by) VALUES ($1, FALSE, $2)`,
+		disabledConvID.String(), viewer.String())
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2), ($1, $3)`,
+		disabledConvID.String(), viewer.String(), disabledPeer.String())
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO dm_voice_participants (conversation_id, user_id) VALUES ($1, $2)`,
+		disabledConvID.String(), disabledPeer.String())
+	require.NoError(t, err)
+
+	// Verify bootstrap snapshot + counts.
+	client := newTestGatingClient(hub, viewer, true)
+	client.beginVoiceBootstrap()
+	hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+
+	snap := decodeSnapshotFrame(t, readFrameWithTimeout(t, client, time.Second))
+	counts := decodeCountsFrame(t, readFrameWithTimeout(t, client, time.Second))
+
+	// Server VC: only owner appears, exMember excluded, count == 1.
+	srvEntry, ok := snap.Data.ServerChannels[vcID.String()]
+	require.True(t, ok)
+	require.Len(t, srvEntry.Participants, 1, "ex-server-member must be excluded from server voice roster")
+	assert.Equal(t, owner.String(), srvEntry.Participants[0].UserID)
+	assert.Equal(t, 1, counts.Data.Counts[serverID.String()], "bootstrap count must exclude ex-server-member")
+
+	// Occupancy query used by BroadcastServerVoiceCounts MUST also exclude exMember (count == 1).
+	occ, occErr := hub.queryVoiceChannelOccupancy(context.Background())
+	require.NoError(t, occErr)
+	require.Len(t, occ[serverID], 1)
+	assert.Equal(t, 1, occ[serverID][0].count, "queryVoiceChannelOccupancy must exclude ex-server-member")
+
+	// Group DM: only viewer appears, exDMPeer excluded.
+	grpEntry, ok := snap.Data.DMCalls[groupConvID.String()]
+	require.True(t, ok)
+	require.Len(t, grpEntry.Participants, 1, "non-member exDMPeer must be excluded from DM roster")
+	assert.Equal(t, viewer.String(), grpEntry.Participants[0].UserID)
+
+	// Blocked 1:1 DM: blockedPeer excluded, viewer's own soft-disconnected slot retained with conversation_name: null.
+	blkEntry, ok := snap.Data.DMCalls[blockedConvID.String()]
+	require.True(t, ok)
+	require.Len(t, blkEntry.Participants, 1, "blocked 1:1 DM peer must be excluded from DM roster")
+	assert.Equal(t, viewer.String(), blkEntry.Participants[0].UserID)
+	var selfSoft selfSoftDisconnectDMCall
+	require.NoError(t, json.Unmarshal(snap.Data.SelfSoftDisconnect, &selfSoft))
+	assert.Equal(t, blockedConvID.String(), selfSoft.ConversationID)
+	assert.Nil(t, selfSoft.ConversationName)
+
+	// Disabled 1:1 DM: disabledPeer excluded entirely (conversation omitted from dm_calls).
+	assert.NotContains(t, snap.Data.DMCalls, disabledConvID.String(),
+		"disabled 1:1 DM peer must be excluded from DM roster")
+}
+
+func TestVoiceBootstrapSQLAndLogHygiene(t *testing.T) {
+	source, err := os.ReadFile("voice_bootstrap.go") // #nosec G304 -- fixed sibling source
+	require.NoError(t, err)
+	text := string(source)
+
+	assert.NotContains(t, text, ": %v\"", "voice_bootstrap.go must not log raw driver errors with %v")
+	assert.NotContains(t, text, "LEFT JOIN server_members sm_p",
+		"queryBootstrapServerVoiceRows must INNER JOIN server_members sm_p")
+
+	occStart := strings.Index(text, "func (h *Hub) queryVoiceChannelOccupancy(")
+	require.GreaterOrEqual(t, occStart, 0)
+	occEnd := strings.Index(text[occStart+1:], "\nfunc ")
+	require.Greater(t, occEnd, 0)
+	assert.Contains(t, text[occStart:occStart+1+occEnd], "INNER JOIN server_members sm_p",
+		"queryVoiceChannelOccupancy must INNER JOIN server_members sm_p")
+
+	dmStart := strings.Index(text, "func (h *Hub) queryBootstrapDMVoiceRows(")
+	require.GreaterOrEqual(t, dmStart, 0)
+	dmEnd := strings.Index(text[dmStart+1:], "\nfunc ")
+	require.Greater(t, dmEnd, 0)
+	dmBody := text[dmStart : dmStart+1+dmEnd]
+	assert.Contains(t, dmBody, "INNER JOIN dm_participants dp_p",
+		"queryBootstrapDMVoiceRows must INNER JOIN dm_participants dp_p")
+	assert.Contains(t, dmBody, "u.disabled = FALSE",
+		"queryBootstrapDMVoiceRows must exclude disabled 1:1 DM peers")
+	assert.Contains(t, dmBody, "f.status = 'blocked'",
+		"queryBootstrapDMVoiceRows must exclude blocked 1:1 DM peers")
 }

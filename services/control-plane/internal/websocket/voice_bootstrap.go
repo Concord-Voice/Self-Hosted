@@ -238,7 +238,7 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 			client.cancelVoiceBootstrap()
 			return
 		}
-		log.Printf("[hub] failed to query server voice bootstrap rows: %v", err)
+		log.Printf("[hub] failed to query server voice bootstrap rows: %T", err)
 		client.finishVoiceBootstrapWithoutSnapshot(ctx)
 		return
 	}
@@ -289,7 +289,7 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 				client.cancelVoiceBootstrap()
 				return
 			}
-			log.Printf("[hub] failed to query DM voice bootstrap rows: %v", dmErr)
+			log.Printf("[hub] failed to query DM voice bootstrap rows: %T", dmErr)
 			// Fail closed on DM roster error: omit DM calls rather than leaking partial data.
 			dmRows = nil
 			distinctConvIDs = nil
@@ -365,7 +365,7 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 		var marshalErr error
 		snapshotBytes, marshalErr = json.Marshal(snapshotMsg)
 		if marshalErr != nil {
-			log.Printf("[hub] failed to marshal voice_roster_snapshot: %v", marshalErr)
+			log.Printf("[hub] failed to marshal voice_roster_snapshot: %T", marshalErr)
 			client.finishVoiceBootstrapWithoutSnapshot(ctx)
 			return
 		}
@@ -379,7 +379,7 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 	}
 	countsBytes, err := json.Marshal(countsMsg)
 	if err != nil {
-		log.Printf("[hub] failed to marshal server_voice_counts bootstrap frame: %v", err)
+		log.Printf("[hub] failed to marshal server_voice_counts bootstrap frame: %T", err)
 		client.finishVoiceBootstrapWithoutSnapshot(ctx)
 		return
 	}
@@ -417,9 +417,9 @@ func (h *Hub) queryBootstrapServerVoiceRows(
 		        ON sm_viewer.server_id = c.server_id
 		       AND sm_viewer.user_id = $1
 		INNER JOIN users u ON u.id = vp.user_id
-		LEFT JOIN server_members sm_p
-		       ON sm_p.server_id = c.server_id
-		      AND sm_p.user_id = vp.user_id
+		INNER JOIN server_members sm_p
+		        ON sm_p.server_id = c.server_id
+		       AND sm_p.user_id = vp.user_id
 		WHERE c.type = 'voice'
 		  AND c.linked_voice_channel_id IS NULL
 		  AND (vp.disconnected_at IS NULL OR vp.disconnect_expires_at > clock_timestamp())
@@ -552,8 +552,27 @@ func (h *Hub) queryBootstrapDMVoiceRows(
 		INNER JOIN dm_participants dp_viewer
 		        ON dp_viewer.conversation_id = dvp.conversation_id
 		       AND dp_viewer.user_id = $1
+		INNER JOIN dm_participants dp_p
+		        ON dp_p.conversation_id = dvp.conversation_id
+		       AND dp_p.user_id = dvp.user_id
 		INNER JOIN users u ON u.id = dvp.user_id
 		WHERE (dvp.disconnected_at IS NULL OR dvp.disconnect_expires_at > clock_timestamp())
+		  AND (
+		      dc.is_group = TRUE
+		      OR dvp.user_id = $1
+		      OR (
+		          u.disabled = FALSE
+		          AND NOT EXISTS (
+		              SELECT 1
+		              FROM friendships f
+		              WHERE f.status = 'blocked'
+		                AND (
+		                    (f.requester_id = $1 AND f.addressee_id = dvp.user_id)
+		                    OR (f.requester_id = dvp.user_id AND f.addressee_id = $1)
+		                )
+		          )
+		      )
+		  )
 		ORDER BY dvp.conversation_id ASC, dvp.joined_at ASC, dvp.user_id ASC
 	`, viewerID)
 	if err != nil {
@@ -707,6 +726,9 @@ func (h *Hub) queryVoiceChannelOccupancy(ctx context.Context) (occupancy map[uui
 		SELECT c.server_id, vp.channel_id, COUNT(vp.id)
 		FROM voice_participants vp
 		INNER JOIN channels c ON c.id = vp.channel_id
+		INNER JOIN server_members sm_p
+		        ON sm_p.server_id = c.server_id
+		       AND sm_p.user_id = vp.user_id
 		WHERE c.type = 'voice'
 		  AND c.linked_voice_channel_id IS NULL
 		  AND (vp.disconnected_at IS NULL OR vp.disconnect_expires_at > clock_timestamp())
@@ -878,7 +900,7 @@ func (h *Hub) runServerVoiceCountWorker(ctx context.Context, snapshot voiceCount
 	occupancyByServer, err := h.queryVoiceChannelOccupancy(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			log.Printf("[hub] failed to query server voice channel occupancy: %v", err)
+			log.Printf("[hub] failed to query server voice channel occupancy: %T", err)
 		}
 		return
 	}
@@ -1001,7 +1023,7 @@ func (h *Hub) dispatchSubscribedVoiceCounts(clientID, userID uuid.UUID, subscrib
 		})
 		if err != nil {
 			if ctx.Err() == nil {
-				log.Printf("[hub] failed to query voice counts on subscribe: %v", err)
+				log.Printf("[hub] failed to query voice counts on subscribe: %T", err)
 			}
 			return
 		}
@@ -1090,7 +1112,7 @@ func (h *Hub) applyVoiceCountCatchup(c voiceCountCatchup) {
 	}
 	data, err := json.Marshal(msg)
 	if err != nil {
-		log.Printf("[hub] failed to marshal server voice-count catch-up: %v", err)
+		log.Printf("[hub] failed to marshal server voice-count catch-up: %T", err)
 		return
 	}
 	client.enqueueVoiceOutbound(data)

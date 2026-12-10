@@ -3270,6 +3270,9 @@ func (h *Handler) GetVoiceParticipants(c *gin.Context) {
 		       vp.is_muted, vp.is_deafened, vp.is_video_on, vp.is_screen_sharing, vp.joined_at,
 		       vp.disconnected_at, vp.disconnect_expires_at, vp.lifecycle_event_at
 		FROM dm_voice_participants vp
+		INNER JOIN dm_participants dp_p
+		        ON dp_p.conversation_id = vp.conversation_id
+		       AND dp_p.user_id = vp.user_id
 		INNER JOIN users u ON u.id = vp.user_id
 		WHERE vp.conversation_id = $1
 		  AND (vp.disconnected_at IS NULL OR vp.disconnect_expires_at > clock_timestamp())

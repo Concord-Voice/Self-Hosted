@@ -835,12 +835,12 @@ func settingsRecipientsWithoutState(
 func settingsEvidenceQuery(category Category) (string, error) {
 	switch category {
 	case CategoryServerVoice:
-		return `SELECT EXISTS (SELECT 1 FROM voice_participants WHERE user_id = $1),
+		return `SELECT EXISTS (SELECT 1 FROM voice_participants WHERE user_id = $1 AND disconnected_at IS NULL),
 			EXISTS (SELECT 1 FROM server_voice_terminal_outbox WHERE user_id = $1)
 			OR EXISTS (SELECT 1 FROM presence_active_pending_plans
 			           WHERE user_id = $1 AND category = 'server_voice')`, nil
 	case CategoryPrivateCall:
-		return `SELECT EXISTS (SELECT 1 FROM dm_voice_participants WHERE user_id = $1),
+		return `SELECT EXISTS (SELECT 1 FROM dm_voice_participants WHERE user_id = $1 AND disconnected_at IS NULL),
 			EXISTS (SELECT 1 FROM presence_active_pending_plans
 			        WHERE user_id = $1 AND category = 'private_call')`, nil
 	default:
@@ -864,7 +864,7 @@ func serverSettingsRecipientsFromRow(
 	var channels int
 	if err := dependencies.db.QueryRowContext(ctx, `
 		SELECT channel_id, lifecycle_event_at, count(*) OVER ()
-		FROM voice_participants WHERE user_id = $1
+		FROM voice_participants WHERE user_id = $1 AND disconnected_at IS NULL
 		ORDER BY channel_id LIMIT 1
 	`, userID).Scan(&channelID, &lifecycleAt, &channels); err != nil {
 		return nil, fmt.Errorf("read server voice settings scope: %w", err)
@@ -945,7 +945,7 @@ func privateSettingsRecipientsFromRow(
 	var calls int
 	if err := db.QueryRowContext(ctx, `
 		SELECT conversation_id, count(*) OVER ()
-		FROM dm_voice_participants WHERE user_id = $1
+		FROM dm_voice_participants WHERE user_id = $1 AND disconnected_at IS NULL
 		ORDER BY conversation_id LIMIT 1
 	`, userID).Scan(&conversationID, &calls); err != nil {
 		return nil, fmt.Errorf("read private call settings scope: %w", err)
@@ -978,6 +978,7 @@ func exactCurrentPrivateCallScope(
 		SELECT conversation_id, lifecycle_event_at
 		FROM dm_voice_participants
 		WHERE user_id = $1
+		  AND disconnected_at IS NULL
 		ORDER BY conversation_id
 		LIMIT 2
 	`, userID)

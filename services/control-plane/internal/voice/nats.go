@@ -202,8 +202,9 @@ type serverVoiceTerminalResult struct {
 
 // withServerVoiceTerminalTransaction commits a participant terminal mutation
 // together with any eligible temporary grant revocation. The order is fixed:
-// visibility advisory lock, optional pre-lifecycle credential/authority guard,
-// exact lifecycle lock, then the channel lock taken by RecordKeyRevocationTx.
+// visibility advisory lock, exact lifecycle lock, optional post-lifecycle
+// credential/authority guard (users FOR SHARE), then temp-grant and channel
+// locks taken by RecordKeyRevocationTx.
 // A grant discovered after the preflight gets no destructive mutation: retrying
 // with a captured audience is fail-closed.
 func (s *NATSSubscriber) withServerVoiceTerminalTransaction(
@@ -225,7 +226,7 @@ func (s *NATSSubscriber) withServerVoiceTerminalTransactionGuarded(
 	channelID, userID uuid.UUID,
 	respectGrace bool,
 	actorID string,
-	beforeLifecycleLock func(context.Context, *sql.Tx) error,
+	afterLifecycleLock func(context.Context, *sql.Tx) error,
 	requalify, deleteParticipant func(context.Context, *sql.Tx) (bool, error),
 	afterRevoke ...func(context.Context, *sql.Tx) error,
 ) (result serverVoiceTerminalResult, returnErr error) {
@@ -257,16 +258,16 @@ func (s *NATSSubscriber) withServerVoiceTerminalTransactionGuarded(
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
 		return result, fmt.Errorf("lock server voice terminal visibility: %w", err)
 	}
-	if beforeLifecycleLock != nil {
-		if err := beforeLifecycleLock(ctx, tx); err != nil {
-			return result, err
-		}
-	}
 	if err := LockServerVoiceLifecycleTx(ctx, tx, userID); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return result, fmt.Errorf("lock server voice terminal lifecycle: %w", ctxErr)
 		}
 		return result, fmt.Errorf("lock server voice terminal lifecycle: %w", err)
+	}
+	if afterLifecycleLock != nil {
+		if err := afterLifecycleLock(ctx, tx); err != nil {
+			return result, err
+		}
 	}
 	if !s.lifecycleStillFull(ctx) {
 		return result, nil
@@ -6054,7 +6055,13 @@ func (s *NATSSubscriber) refreshOnlyHeartbeat(
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE voice_participants
-		SET lifecycle_event_at = $3
+		SET lifecycle_event_at = CASE
+				WHEN disconnected_at IS NOT NULL
+				THEN GREATEST($3, lifecycle_event_at + INTERVAL '1 microsecond')
+				ELSE $3
+			END,
+		    disconnected_at = NULL,
+		    disconnect_expires_at = NULL
 		WHERE channel_id = $1 AND user_id = ANY($2::uuid[])
 		  AND lifecycle_event_at <= $3
 	`, channelID, pq.Array(ids), eventAt); err != nil {
@@ -6085,7 +6092,13 @@ func (s *NATSSubscriber) refreshOnlyJoined(
 	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE voice_participants
-		SET lifecycle_event_at = $3
+		SET lifecycle_event_at = CASE
+				WHEN disconnected_at IS NOT NULL
+				THEN GREATEST($3, lifecycle_event_at + INTERVAL '1 microsecond')
+				ELSE $3
+			END,
+		    disconnected_at = NULL,
+		    disconnect_expires_at = NULL
 		WHERE channel_id = $1 AND user_id = $2
 		  AND lifecycle_event_at <= $3
 	`, channelID, senderID, eventAt)
@@ -10118,7 +10131,7 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnectGuarded(
 	serverID, channelID, userID uuid.UUID,
 	expiredOnly bool,
 	actorID string,
-	beforeLifecycleLock func(context.Context, *sql.Tx) error,
+	afterLifecycleLock func(context.Context, *sql.Tx) error,
 ) (bool, error) {
 	var (
 		operationID    uuid.UUID
@@ -10136,8 +10149,15 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnectGuarded(
 		userID,
 		false,
 		actorID,
-		beforeLifecycleLock,
+		afterLifecycleLock,
 		func(txCtx context.Context, tx *sql.Tx) (bool, error) {
+			userExists, lockErr := lockExistingServerVoiceUserTx(txCtx, tx, userID)
+			if lockErr != nil {
+				return false, fmt.Errorf("lock soft-disconnected server voice participant user: %w", lockErr)
+			}
+			if !userExists {
+				return false, nil
+			}
 			var exists bool
 			query := `
 				SELECT EXISTS (
@@ -10247,7 +10267,7 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnectGuarded(
 	ctx context.Context,
 	conversationID, userID uuid.UUID,
 	expiredOnly bool,
-	beforeLocks func(context.Context, *sql.Tx) error,
+	afterLocks func(context.Context, *sql.Tx) error,
 ) (removed bool, returnErr error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -10256,16 +10276,20 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnectGuarded(
 	defer func() {
 		returnErr = joinRollbackErr(returnErr, tx.Rollback(), "rollback private soft-disconnect finalize")
 	}()
-	if beforeLocks != nil {
-		if err := beforeLocks(ctx, tx); err != nil {
-			return false, err
-		}
-	}
+	// Acquire canonical private-call advisory locks BEFORE any users row lock
+	// (credepoch.GuardFamilyTx -> users FOR SHARE, lockExistingServerVoiceUserTx ->
+	// users FOR KEY SHARE) so concurrent handlePrivateVoiceJoined / handleDMHeartbeat
+	// cannot AB-BA deadlock with private soft-disconnect dismissal.
 	if err := lockPrivateVoiceParticipantSet(ctx, tx, conversationID); err != nil {
 		return false, err
 	}
 	if _, err := lockPrivateVoiceParticipantLifecycles(ctx, tx, []uuid.UUID{userID}); err != nil {
 		return false, err
+	}
+	if afterLocks != nil {
+		if err := afterLocks(ctx, tx); err != nil {
+			return false, err
+		}
 	}
 	userExists, err := lockExistingServerVoiceUserTx(ctx, tx, userID)
 	if err != nil {

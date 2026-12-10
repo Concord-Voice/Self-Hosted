@@ -1524,13 +1524,15 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 	}
 	tx, err := h.db.BeginTx(c.Request.Context(), nil)
 	if err != nil {
-		h.log.Error("disconnect: begin transaction", "error", err)
+		h.log.Error("disconnect: begin transaction",
+			"failure_class", "tx_begin", "error_type", fmt.Sprintf("%T", err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
 		return
 	}
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Error("disconnect: rollback", "error", rbErr)
+			h.log.Error("disconnect: rollback",
+				"failure_class", "tx_rollback", "error_type", fmt.Sprintf("%T", rbErr))
 		}
 	}()
 	if !h.guardVoiceModEffectTx(c, tx, ctx, rbac.PermMoveMembers, true, errMsgFailedDisconnectMember) {
@@ -1568,7 +1570,8 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 		// read-only transaction before executing the canonical composite terminal
 		// transaction per soft-disconnected channel.
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Error("disconnect: rollback before soft-presence cleanup", "error", rbErr)
+			h.log.Error("disconnect: rollback before soft-presence cleanup",
+				"failure_class", "tx_rollback", "error_type", fmt.Sprintf("%T", rbErr))
 		}
 		h.disconnectSoftDisconnectedChannels(c, ctx, actorID, softChannelIDs)
 		return
@@ -1585,7 +1588,8 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 	// The authority decision and exact delivery obligations share one commit.
 	// A failed or ambiguous commit is not confirmed queue acceptance.
 	if err := h.commitVoiceEffectTx(tx); err != nil {
-		h.log.Error("disconnect: commit transaction", "error", err)
+		h.log.Error("disconnect: commit transaction",
+			"failure_class", "tx_commit", "error_type", fmt.Sprintf("%T", err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
 		return
 	}
@@ -1690,7 +1694,8 @@ func (h *Handler) disconnectSoftDisconnectedChannels(
 				h.respondVoiceModAuthorityTxError(c, finalizeErr, errMsgFailedDisconnectMember, "voice_disconnect_authority_read")
 				return
 			}
-			h.log.Error("disconnect: finalize soft-disconnected member", "error", finalizeErr)
+			h.log.Error("disconnect: finalize soft-disconnected member",
+				"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", finalizeErr))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
 			return
 		}
@@ -1736,7 +1741,8 @@ func (h *Handler) finalizeSoftDisconnectedChannelsBestEffort(
 		if _, finalizeErr := cleaner.finalizeServerVoiceSoftDisconnectGuarded(
 			reqCtx, serverUUID, chID, targetUUID, false, actorID, guard,
 		); finalizeErr != nil {
-			h.log.Warn("disconnect: supplemental soft-presence cleanup failed", "error", finalizeErr)
+			h.log.Warn("disconnect: supplemental soft-presence cleanup failed",
+				"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", finalizeErr))
 		}
 	}
 }
@@ -1854,7 +1860,8 @@ func (h *Handler) DismissSoftPresence(c *gin.Context) {
 	if req.scope == "" || req.scope == softPresenceScopeServerChannel {
 		candidates, lookupErr := cleaner.findOtherSoftDisconnectedServerVoice(reqCtx, userUUID, uuid.Nil)
 		if lookupErr != nil {
-			h.log.Error("dismiss soft-presence: server lookup failed", "error", lookupErr)
+			h.log.Error("dismiss soft-presence: server lookup failed",
+				"failure_class", "soft_presence_lookup", "error_type", fmt.Sprintf("%T", lookupErr))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
 			return
 		}
@@ -1870,7 +1877,8 @@ func (h *Handler) DismissSoftPresence(c *gin.Context) {
 					h.respondVoiceGuardTxError(c, finalizeErr, errMsgFailedDismissSoft)
 					return
 				}
-				h.log.Error("dismiss soft-presence: server finalize failed", "error", finalizeErr)
+				h.log.Error("dismiss soft-presence: server finalize failed",
+					"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", finalizeErr))
 				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
 				return
 			}
@@ -1885,7 +1893,8 @@ func (h *Handler) DismissSoftPresence(c *gin.Context) {
 	if req.scope == "" || req.scope == softPresenceScopeDMCall {
 		dmCandidates, lookupErr := cleaner.findOtherSoftDisconnectedDMVoice(reqCtx, userUUID, uuid.Nil)
 		if lookupErr != nil {
-			h.log.Error("dismiss soft-presence: private lookup failed", "error", lookupErr)
+			h.log.Error("dismiss soft-presence: private lookup failed",
+				"failure_class", "soft_presence_lookup", "error_type", fmt.Sprintf("%T", lookupErr))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
 			return
 		}
@@ -1901,7 +1910,8 @@ func (h *Handler) DismissSoftPresence(c *gin.Context) {
 					h.respondVoiceGuardTxError(c, finalizeErr, errMsgFailedDismissSoft)
 					return
 				}
-				h.log.Error("dismiss soft-presence: private finalize failed", "error", finalizeErr)
+				h.log.Error("dismiss soft-presence: private finalize failed",
+					"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", finalizeErr))
 				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
 				return
 			}

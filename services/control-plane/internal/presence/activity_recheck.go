@@ -76,7 +76,7 @@ func CurrentServerVoiceScope(
 		SELECT vp.channel_id, vp.lifecycle_event_at
 		FROM voice_participants vp
 		JOIN channels c ON c.id = vp.channel_id
-		WHERE vp.user_id = $1 AND c.type = 'voice'
+		WHERE vp.user_id = $1 AND c.type = 'voice' AND vp.disconnected_at IS NULL
 		ORDER BY vp.channel_id
 		LIMIT 2
 	`, senderID)
