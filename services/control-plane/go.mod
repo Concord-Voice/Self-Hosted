@@ -1,6 +1,6 @@
 module github.com/Concord-Voice/Self-Hosted/services/control-plane
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/alicebob/miniredis/v2 v2.41.0
@@ -25,9 +25,9 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/stripe/stripe-go/v87 v87.2.0
 	github.com/vmihailenco/msgpack/v5 v5.4.1
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/image v0.48.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
