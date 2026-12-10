@@ -1,6 +1,6 @@
--- 000215_voice_soft_presence.down.sql
+-- 000216_voice_soft_presence.down.sql
 -- Removes the soft-presence disconnect columns, CHECK constraints, and partial
--- indexes added by 000215 from voice_participants and dm_voice_participants.
+-- indexes added by 000216 from voice_participants and dm_voice_participants.
 -- Preserves the canonical voice_participants -> dm_voice_participants lock
 -- acquisition order.
 

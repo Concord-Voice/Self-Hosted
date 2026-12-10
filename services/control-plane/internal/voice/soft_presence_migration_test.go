@@ -171,9 +171,9 @@ func TestVoiceSoftPresenceColumnsAndConstraints(t *testing.T) {
 	})
 
 	t.Run("partial_indexes_and_down_up_round_trip", func(t *testing.T) {
-		upBytes, err := os.ReadFile("../../migrations/000215_voice_soft_presence.up.sql")
+		upBytes, err := os.ReadFile("../../migrations/000216_voice_soft_presence.up.sql")
 		require.NoError(t, err)
-		downBytes, err := os.ReadFile("../../migrations/000215_voice_soft_presence.down.sql")
+		downBytes, err := os.ReadFile("../../migrations/000216_voice_soft_presence.down.sql")
 		require.NoError(t, err)
 
 		tx, err := ts.DB.Begin()

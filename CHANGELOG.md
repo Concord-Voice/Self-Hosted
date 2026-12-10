@@ -49,6 +49,8 @@ Channel management can now be delegated on a single channel, and Administrator n
 
 ### Fixed
 
+- **Operations:** The message ID reservation backfill can be retried after trigger cleanup times out. It releases the advisory lock by closing its PostgreSQL session, avoiding a panic during teardown ([#589](https://github.com/Concord-Voice/Self-Hosted/pull/589)).
+
 - **Media:** The limit on unfinished avatar and banner uploads now applies on databases with a linguistic collation such as en_US. Before, it never counted pending deletes there, so it never refused an upload. The check now reads a byte-ordered index (migration 000212) instead of scanning every deletion record.
 - **Roles:** On a server that enforces MFA, an owner with no MFA method enrolled is no longer refused when assigning a role whose channel overrides still hold a legacy Administrator (bit 62) allow. The assignment removes that allow, so it confers nothing ([#569](https://github.com/Concord-Voice/Self-Hosted/pull/569)).
 - **Account authority:** `authority-ceremony` now refuses a delegation spec, succession spec or anchors file that has anything other than whitespace after its JSON object. Before, a stray `]` or `}` after the object was ignored.
@@ -58,6 +60,7 @@ Channel management can now be delegated on a single channel, and Administrator n
 
 ### Security
 
+- **Messages:** Added opt-in isolated capacity pools for permanent message IDs. Operators can reserve finite capacity for admitted authors and servers while public traffic stays in its own pool; installation alone does not activate the protection.
 - **MFA:** `mfa-rekey` now exits 1 when any TOTP seed still requires a non-active key after the run, including a row skipped because it changed concurrently, and prints a `PENDING` count. The final count waits for in-flight writes. Before, such a run could report success while a seed still needed the key about to be retired ([#552](https://github.com/Concord-Voice/Self-Hosted/pull/552)).
 - **Self-hosting:** A local user can no longer hold the deploy lock to block `concord-ctl` and `concord-selfhost` commands such as restart, stop, rebuild and update. When `/var/lib/concord` does not exist, the lock file is `.deploy-transaction.lock` in the deploy directory. Before, it was readable by every user, so any local account could lock it and make each of those commands fail with "deploy transaction lock is busy". The lock file is now created with mode 0600. The first locked command that gets the lock after the update changes an existing lock to 0600 without replacing the file. It changes the lock only while holding it, so a command that started before the update finishes undisturbed. A command now refuses a lock file that is a symbolic link, is not a regular file, or is owned by another user. A process that opened the old lock before the update can keep it busy until that process stops; while it does, commands fail with steps to find the holder (`fuser -v` or `lsof` on the lock file) and clear it.
 - **Host Agent:** Time out request bodies and responses after 30 seconds, and cap open connections on the agent socket, with a separate small pool for peers other than the control plane, so a local client that stalls or floods the socket cannot hold the agent's connections open or lock the control plane out.

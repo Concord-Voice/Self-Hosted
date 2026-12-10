@@ -1,4 +1,4 @@
--- 000215_voice_soft_presence.up.sql
+-- 000216_voice_soft_presence.up.sql
 -- Adds nullable soft-presence disconnect timestamps, pair/order CHECK
 -- constraints, and partial reaper/self-lookup indexes on voice_participants
 -- and dm_voice_participants (spec
