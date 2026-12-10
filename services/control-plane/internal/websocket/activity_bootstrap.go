@@ -406,11 +406,14 @@ func (h *Hub) runClientBootstrap(
 		return
 	}
 	if !completed {
+		client.cancelVoiceBootstrap()
 		return
 	}
 
-	// Voice counts are informational and must never overtake the replacement.
-	h.sendVoiceCountsSnapshot(ctx, client)
+	// Voice roster snapshot and initial RBAC-filtered server voice counts are
+	// built inside the bounded client bootstrap worker after presence replacement
+	// finishes, then flushed atomically ahead of buffered live voice deltas.
+	h.sendVoiceBootstrapSnapshots(ctx, client)
 }
 
 func (h *Hub) loadClientBootstrapActivity(
@@ -627,6 +630,7 @@ func (h *Hub) failClientBootstrap(
 	err error,
 ) {
 	client.cancelBootstrap()
+	client.cancelVoiceBootstrap()
 	if parentCtx.Err() != nil {
 		return
 	}

@@ -46,6 +46,12 @@ const (
 	// replay plus base/Rich Presence deltas that arrive while it is rebuilt.
 	clientBootstrapFrameLimit         = 256
 	clientBootstrapBufferedFrameLimit = clientBootstrapFrameLimit - 1
+
+	// voiceBootstrapFrameLimit bounds live voice deltas buffered per client while
+	// voice_roster_snapshot and the initial RBAC-filtered server_voice_counts are
+	// assembled. Independent of clientBootstrapFrameLimit so voice churn can never
+	// fail the privacy-critical presence replacement bootstrap.
+	voiceBootstrapFrameLimit = 256
 )
 
 var (
@@ -62,6 +68,14 @@ const (
 	bootstrapBufferEnqueued
 	bootstrapBufferOverflow
 	bootstrapBufferCanceled
+)
+
+type voiceBootstrapBufferOutcome uint8
+
+const (
+	voiceBootstrapBufferInactive voiceBootstrapBufferOutcome = iota
+	voiceBootstrapBufferEnqueued
+	voiceBootstrapBufferCanceled
 )
 
 type dmMessageDeliveryEnqueueOutcome uint8
@@ -252,6 +266,16 @@ type Client struct {
 	bootstrapFailed   bool
 	bootstrapReplay   [][]byte
 	bootstrapLive     [][]byte
+
+	// voiceBootstrapMu orders voice_roster_snapshot + initial server_voice_counts
+	// ahead of live voice deltas (voice_state_update, dm_voice_state_update,
+	// server_voice_counts). Completely independent of bootstrapMu /
+	// failClientBootstrap. Lock order: sendMu -> voiceBootstrapMu. Never acquires
+	// Hub.mu or bootstrapMu while holding voiceBootstrapMu.
+	voiceBootstrapMu       sync.Mutex
+	voiceBootstrapActive   bool
+	voiceBootstrapCanceled bool
+	voiceBootstrapQueue    [][]byte
 }
 
 // setPresenceSnapshotCoverage records the senders the client's snapshot ACTUALLY
@@ -373,6 +397,116 @@ func (c *Client) cancelBootstrap() {
 	c.bootstrapRichPresenceSnapshot = nil
 	c.bootstrapRichPresenceSnapshotSet = false
 	c.bootstrapRichPresenceLive = nil
+}
+
+func (c *Client) beginVoiceBootstrap() {
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+	c.voiceBootstrapActive = true
+	c.voiceBootstrapCanceled = false
+	c.voiceBootstrapQueue = nil
+}
+
+func (c *Client) cancelVoiceBootstrap() {
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+	c.voiceBootstrapActive = false
+	c.voiceBootstrapCanceled = true
+	c.voiceBootstrapQueue = nil
+}
+
+func (c *Client) bufferVoiceBootstrapFrame(data []byte) voiceBootstrapBufferOutcome {
+	if c.securityTerminal.Load() {
+		return voiceBootstrapBufferCanceled
+	}
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+	if c.voiceBootstrapCanceled {
+		return voiceBootstrapBufferCanceled
+	}
+	if !c.voiceBootstrapActive {
+		return voiceBootstrapBufferInactive
+	}
+	cloned := append([]byte(nil), data...)
+	if len(c.voiceBootstrapQueue) >= voiceBootstrapFrameLimit {
+		// Bounded memory: evict oldest buffered delta so the newest voice state
+		// survives without failing or disconnecting the client.
+		copy(c.voiceBootstrapQueue, c.voiceBootstrapQueue[1:])
+		c.voiceBootstrapQueue[len(c.voiceBootstrapQueue)-1] = cloned
+		return voiceBootstrapBufferEnqueued
+	}
+	c.voiceBootstrapQueue = append(c.voiceBootstrapQueue, cloned)
+	return voiceBootstrapBufferEnqueued
+}
+
+// enqueueVoiceOutbound delivers voice_state_update, dm_voice_state_update, and
+// server_voice_counts frames, buffering them in voiceBootstrapQueue while this
+// client's voice bootstrap snapshot is still being constructed.
+func (c *Client) enqueueVoiceOutbound(data []byte) bool {
+	if c.securityTerminal.Load() {
+		return false
+	}
+	switch c.bufferVoiceBootstrapFrame(data) {
+	case voiceBootstrapBufferEnqueued:
+		return true
+	case voiceBootstrapBufferCanceled:
+		return false
+	case voiceBootstrapBufferInactive:
+	}
+	return c.enqueueOutbound(data)
+}
+
+// completeVoiceBootstrap atomically enqueues the initial voice_roster_snapshot
+// (when non-nil), the initial RBAC-filtered server_voice_counts (when non-nil),
+// and all buffered live voice deltas in strict FIFO order, then disarms
+// voiceBootstrapActive. Holding sendMu across the flush guarantees no
+// concurrent post-bootstrap producer can overtake the snapshot or queued deltas.
+func (c *Client) completeVoiceBootstrap(ctx context.Context, snapshotFrame, countsFrame []byte) bool {
+	if c.securityTerminal.Load() {
+		c.cancelVoiceBootstrap()
+		return false
+	}
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	c.bootstrapMu.Lock()
+	bootstrapCanceled := c.bootstrapCanceled
+	c.bootstrapMu.Unlock()
+
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+
+	if bootstrapCanceled || c.voiceBootstrapCanceled || (ctx != nil && ctx.Err() != nil) ||
+		c.securityTerminal.Load() || c.sendClosed || c.Send == nil {
+		c.voiceBootstrapActive = false
+		c.voiceBootstrapQueue = nil
+		return false
+	}
+
+	if snapshotFrame != nil {
+		select {
+		case c.Send <- snapshotFrame:
+		default:
+		}
+	}
+	if countsFrame != nil {
+		select {
+		case c.Send <- countsFrame:
+		default:
+		}
+	}
+	for _, frame := range c.voiceBootstrapQueue {
+		select {
+		case c.Send <- frame:
+		default:
+		}
+	}
+	c.voiceBootstrapActive = false
+	c.voiceBootstrapQueue = nil
+	return true
+}
+
+func (c *Client) finishVoiceBootstrapWithoutSnapshot(ctx context.Context) {
+	c.completeVoiceBootstrap(ctx, nil, nil)
 }
 
 func (c *Client) enqueueOutbound(data []byte) bool {
@@ -584,6 +718,7 @@ func (c *Client) closeOutbound() {
 // cancellation and close cleanup after it unpublishes the client.
 func (c *Client) forceRevoke(data []byte) {
 	c.cancelBootstrap()
+	c.cancelVoiceBootstrap()
 	// A pending privacy clear deliberately owns sendClosed while its writer drains
 	// the ordered terminal frames. Auth/session revocation supersedes that
 	// best-effort ordering: close the transport now, otherwise both this method
@@ -642,6 +777,7 @@ func (c *Client) schedulePrivacyClearsThenClose(frames [][]byte) bool {
 		return false
 	}
 	c.cancelBootstrap()
+	c.cancelVoiceBootstrap()
 	if !c.sendMu.TryLock() {
 		return false
 	}

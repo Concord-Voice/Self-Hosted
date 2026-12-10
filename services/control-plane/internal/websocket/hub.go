@@ -437,8 +437,16 @@ type Hub struct {
 	// handleDisconnectSession on Run, so only Run writes it.
 	rebindSession chan sessionRebind
 
-	// Signal to recompute and broadcast server voice counts
-	voiceCountSignal chan struct{}
+	// Signal to recompute and broadcast server voice counts. Consumed on Hub.Run
+	// to arm a 250ms coalesce timer; actual SQL + RBAC visibility work runs off
+	// Hub.Run bounded by voiceCountSlots (2 workers max).
+	voiceCountSignal        chan struct{}
+	voiceCountSlots         chan struct{}
+	voiceCountSlotFreed     chan struct{}
+	voiceCountTimer         *time.Timer
+	voiceCountPending       bool
+	voiceCountWg            sync.WaitGroup
+	voiceCountCoalesceDelay time.Duration
 
 	// Revalidate channel subscriptions after RBAC/SBAC changes. These are consumed
 	// on the Run goroutine, which owns subscription maps.
@@ -549,13 +557,15 @@ type channelRevalidation struct {
 	channelID uuid.UUID
 }
 
-// voiceCountCatchup carries an off-loop voice-count query result back to the Run
-// goroutine for the on-subscribe catch-up (CV-CAN-030). clientID identifies the
-// subscriber to deliver to; the Run loop re-derives that client's subscribed set
-// (which it owns) and performs the send, so the DB query stays off the loop.
+// voiceCountCatchup carries an off-loop RBAC-filtered voice-count query result
+// back to the Run goroutine for the on-subscribe catch-up (CV-CAN-030).
+// clientID identifies the subscriber to deliver to; the Run loop re-derives
+// that client's subscribed set (which it owns) and performs the send, omitting
+// any server in failedServers fail-closed.
 type voiceCountCatchup struct {
-	clientID uuid.UUID
-	counts   map[string]int
+	clientID      uuid.UUID
+	counts        map[string]int
+	failedServers map[string]bool
 }
 
 type channelDeliveryKind uint8
@@ -582,6 +592,7 @@ type channelDeliveryRequest struct {
 	recipients                       []channelDeliveryRecipient
 	requireVoiceChannelAuth          bool
 	requireChannelViewAuth           bool
+	isVoiceEvent                     bool
 	serverVoiceParticipantID         uuid.UUID
 	retryOnAuthorizationInvalidation bool
 	serverVoiceTerminalReceipt       chan ServerVoiceTerminalDeliveryOutcome
@@ -599,6 +610,7 @@ type channelDeliveryResult struct {
 	serverID                         uuid.UUID
 	channelID                        uuid.UUID
 	requireChannelViewAuth           bool
+	isVoiceEvent                     bool
 	authzEpoch                       uint64
 	data                             []byte
 	decisions                        []channelDeliveryDecision
@@ -804,6 +816,8 @@ func newHub(db *sql.DB, redisClient *redis.Client, opsCounters ...OpsCounter) *H
 		securityCleanup:              make(chan *Client),
 		rebindSession:                make(chan sessionRebind),
 		voiceCountSignal:             make(chan struct{}, 1),
+		voiceCountSlots:              make(chan struct{}, voiceCountWorkerSlotLimit),
+		voiceCountSlotFreed:          make(chan struct{}, 1),
 		revalidateChannel:            make(chan channelRevalidation, 256),
 		revalidateServer:             make(chan uuid.UUID, 16),
 		subscriptionRevalidationWake: make(chan struct{}, 1),
@@ -1042,6 +1056,7 @@ func (h *Hub) RevalidateChannelSubscriptions(serverID, channelID uuid.UUID) {
 		return
 	}
 	h.invalidateServerVoiceDeliveryChannel(serverID, channelID)
+	h.BroadcastServerVoiceCounts()
 	if h.revalidateChannel == nil {
 		return
 	}
@@ -1273,6 +1288,7 @@ func (h *Hub) RevalidateServerSubscriptions(serverID uuid.UUID) {
 		return
 	}
 	h.invalidateServerVoiceDeliveryServer(serverID)
+	h.BroadcastServerVoiceCounts()
 	if h.revalidateServer == nil {
 		return
 	}
@@ -1419,6 +1435,10 @@ func (h *Hub) Run() {
 		if h.onlineCountTimer != nil {
 			onlineCountC = h.onlineCountTimer.C
 		}
+		var voiceCountC <-chan time.Time
+		if h.voiceCountTimer != nil {
+			voiceCountC = h.voiceCountTimer.C
+		}
 		serverVoiceBroadcast := h.serverVoiceBroadcast
 		if deferredServerBroadcasts.blocked != nil {
 			serverVoiceBroadcast = nil
@@ -1493,7 +1513,13 @@ func (h *Hub) Run() {
 			h.flushOnlineCounts()
 
 		case <-h.voiceCountSignal:
-			h.broadcastServerVoiceCounts()
+			h.scheduleVoiceCountBroadcast()
+
+		case <-voiceCountC:
+			h.fireVoiceCountBroadcastTimer()
+
+		case <-h.voiceCountSlotFreed:
+			h.onVoiceCountSlotFreed()
 
 		case req := <-h.revalidateChannel:
 			h.handleChannelRevalidation(req)
@@ -1514,6 +1540,10 @@ func (h *Hub) Run() {
 			h.applyPresenceAudience(result)
 
 		case <-h.done:
+			if h.voiceCountTimer != nil {
+				h.voiceCountTimer.Stop()
+				h.voiceCountTimer = nil
+			}
 			h.shutdownClients()
 			return
 		}
@@ -1540,6 +1570,9 @@ func (h *Hub) shutdownClients() {
 	// Server Voice workers own permission-check contexts. Cancel first, then
 	// join after the admission mutex establishes that no worker can be added.
 	h.stopServerVoiceDeliveryWorkers()
+	// Join off-Run voice-count workers before closing client outbound queues so
+	// no worker can retain a client pointer across queue close or DB teardown.
+	h.voiceCountWg.Wait()
 
 	// Unpublish clients before closing their queues. Typed delivery workers were
 	// joined above and no longer retain client pointers.
@@ -1567,6 +1600,7 @@ func (h *Hub) shutdownClients() {
 	// Cancel async work, wait for completion, then close connection queues.
 	for _, client := range clients {
 		client.cancelBootstrap()
+		client.cancelVoiceBootstrap()
 		if client.asyncCancel != nil {
 			client.asyncCancel()
 		}
@@ -1636,9 +1670,11 @@ func (h *Hub) handleRegister(client *Client) {
 	}
 	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // cancel stored in client.asyncCancel, called by Run shutdown and handleUnregister
 	client.asyncCancel = cancel
-	// Start the replacement boundary before publishing the client in Hub maps so
-	// no privacy-critical or base-presence delta can overtake its snapshot.
+	// Start the replacement and voice-bootstrap boundaries before publishing the
+	// client in Hub maps so no privacy-critical, base-presence, or live voice
+	// delta can overtake its respective snapshot.
 	client.beginBootstrap()
+	client.beginVoiceBootstrap()
 	isFirstConnection := h.registerClient(client)
 
 	if isFirstConnection {
@@ -1832,68 +1868,6 @@ func (h *Hub) resolveVisibleStatus(ctx context.Context, uid, viewerID uuid.UUID)
 	}
 }
 
-func (h *Hub) sendVoiceCountsSnapshot(ctx context.Context, client *Client) {
-	if h.db == nil {
-		return
-	}
-	// CV-CAN-030: scope the initial voice-count snapshot to the servers this
-	// client's user is a member of — a client must not learn voice activity for
-	// servers it does not belong to. This runs off the Run goroutine (registration
-	// goroutine), so it filters via SQL membership rather than the in-memory
-	// serverSubscriptions map (which the client has not populated yet at register
-	// and which is owned by the Run goroutine).
-	rows, err := h.db.QueryContext(ctx, `
-		SELECT c.server_id, COUNT(vp.id)
-		FROM voice_participants vp
-		JOIN channels c ON c.id = vp.channel_id
-		JOIN server_members sm ON sm.server_id = c.server_id AND sm.user_id = $1
-		GROUP BY c.server_id
-	`, client.UserID)
-	if err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		log.Printf("Failed to query voice counts for new client: %v", err)
-		return
-	}
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil {
-			log.Printf("Failed to close voice-count snapshot rows: %v", closeErr)
-		}
-	}()
-
-	counts := make(map[string]int)
-	for rows.Next() {
-		var serverID string
-		var count int
-		if err := rows.Scan(&serverID, &count); err != nil {
-			log.Printf("Failed to scan voice count for new client: %v", err)
-			return
-		}
-		counts[serverID] = count
-	}
-	if err := rows.Err(); err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		log.Printf("Failed to iterate voice counts for new client: %v", err)
-		return
-	}
-
-	msg := OutgoingMessage{
-		Type: "server_voice_counts",
-		Data: map[string]interface{}{
-			keyCounts: counts,
-		},
-	}
-	data, err := json.Marshal(msg)
-	if err != nil {
-		log.Printf("Failed to marshal voice-count snapshot: %v", err)
-		return
-	}
-	client.enqueuePostBootstrap(ctx, data)
-}
-
 // handleUnregister unregisters a client
 func (h *Hub) handleUnregister(client *Client) {
 	if client.securityTerminal.Load() && !client.securityCleanupReady {
@@ -1907,6 +1881,7 @@ func (h *Hub) handleUnregister(client *Client) {
 	}
 
 	client.cancelBootstrap()
+	client.cancelVoiceBootstrap()
 	if client.asyncCancel != nil {
 		client.asyncCancel()
 	}
@@ -2777,6 +2752,7 @@ func allowAllChannelDelivery(req channelDeliveryRequest) channelDeliveryResult {
 		serverID:                         req.serverID,
 		channelID:                        req.channelID,
 		requireChannelViewAuth:           req.requireChannelViewAuth,
+		isVoiceEvent:                     req.isVoiceEvent,
 		data:                             req.data,
 		decisions:                        make([]channelDeliveryDecision, 0, len(req.recipients)),
 		retryOnAuthorizationInvalidation: req.retryOnAuthorizationInvalidation,
@@ -2798,6 +2774,7 @@ func denyAllChannelDelivery(req channelDeliveryRequest) channelDeliveryResult {
 		serverID:                         req.serverID,
 		channelID:                        req.channelID,
 		requireChannelViewAuth:           req.requireChannelViewAuth,
+		isVoiceEvent:                     req.isVoiceEvent,
 		data:                             req.data,
 		decisions:                        make([]channelDeliveryDecision, 0, len(req.recipients)),
 		retryOnAuthorizationInvalidation: req.retryOnAuthorizationInvalidation,
@@ -2829,6 +2806,7 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 		serverID:                         req.serverID,
 		channelID:                        req.channelID,
 		requireChannelViewAuth:           req.requireChannelViewAuth,
+		isVoiceEvent:                     req.isVoiceEvent,
 		data:                             req.data,
 		decisions:                        make([]channelDeliveryDecision, 0, len(req.recipients)),
 		retryOnAuthorizationInvalidation: req.retryOnAuthorizationInvalidation,
@@ -3124,7 +3102,11 @@ func (h *Hub) enqueueServerBroadcastDeliveryLocked(result channelDeliveryResult)
 		if !subscribed {
 			continue
 		}
-		if !client.enqueueOutbound(result.data) {
+		if result.isVoiceEvent {
+			if !client.enqueueVoiceOutbound(result.data) {
+				failedClients = append(failedClients, client)
+			}
+		} else if !client.enqueueOutbound(result.data) {
 			failedClients = append(failedClients, client)
 		}
 	}
@@ -3367,85 +3349,14 @@ func (h *Hub) handleSubscribeServer(msg IncomingMessage) {
 	// frames to force repeated full voice_participants aggregations (singleflight
 	// only collapses concurrent in-flight queries, not sequential ones).
 	if !alreadySubscribed {
-		h.dispatchSubscribedVoiceCounts(client.ID)
-	}
-}
-
-// voiceCountSFKey is the singleflight key for the on-subscribe catch-up query.
-// The aggregation is global, so a single constant key collapses all concurrent
-// dispatches onto one in-flight query.
-const voiceCountSFKey = "voice-counts"
-
-// dispatchSubscribedVoiceCounts queries current voice counts off the Run
-// goroutine and hands the result back via voiceCountCatchupResults, so a burst
-// of subscribe_server messages (e.g. a reconnect storm) cannot stall the single
-// Run loop on per-subscribe DB round-trips. Mirrors dispatchChannelDelivery. The
-// query touches no hub maps (h.db is safe for concurrent use); the scoping to the
-// client's subscribed set and the actual send happen on the Run loop in
-// applyVoiceCountCatchup, which owns serverSubscriptions and the send lifecycle.
-//
-// The catch-up aggregation is global and identical for every subscriber, so the
-// query is run through singleflight: concurrent dispatches during a reconnect
-// storm share one in-flight query instead of each issuing its own full-table
-// scan, bounding DB load rather than amplifying it. The shared result is a
-// per-server count map that callers only read, so sharing it across callers is
-// safe (each caller filters to its own subscribed set on the Run loop).
-func (h *Hub) dispatchSubscribedVoiceCounts(clientID uuid.UUID) {
-	results := h.voiceCountCatchupResults
-	if results == nil {
-		return
-	}
-	done := h.done
-	go func() {
-		v, err, _ := h.voiceCountSF.Do(voiceCountSFKey, func() (interface{}, error) {
-			return h.queryServerVoiceCounts()
-		})
-		if err != nil {
-			log.Printf("Failed to query voice counts on subscribe: %v", err)
-			return
+		subscribedServers := make([]uuid.UUID, 0, len(h.serverSubscriptions))
+		for sid, members := range h.serverSubscriptions {
+			if members[client.ID] {
+				subscribedServers = append(subscribedServers, sid)
+			}
 		}
-		counts, _ := v.(map[string]int)
-		select {
-		case results <- voiceCountCatchup{clientID: clientID, counts: counts}:
-		case <-done:
-		}
-	}()
-}
-
-// applyVoiceCountCatchup delivers the freshly queried voice-count snapshot to the
-// subscribing client, scoped to the servers it is currently subscribed to. The
-// frontend replaces (does not merge) its voice-count map on each
-// server_voice_counts message, so the payload carries the client's complete
-// subscribed set, mirroring broadcastServerVoiceCounts. Runs on the Run goroutine,
-// which owns serverSubscriptions and the client's Send channel (CV-CAN-030).
-func (h *Hub) applyVoiceCountCatchup(c voiceCountCatchup) {
-	client, ok := h.clients[c.clientID]
-	if !ok {
-		return // client disconnected before the query returned
+		h.dispatchSubscribedVoiceCounts(client.ID, client.UserID, subscribedServers)
 	}
-
-	// Report every subscribed server, defaulting to 0 when it has no voice
-	// participants (matches the broadcast contract so a drop-to-zero is explicit).
-	counts := make(map[string]int)
-	for serverID, subs := range h.serverSubscriptions {
-		if subs[c.clientID] {
-			counts[serverID.String()] = c.counts[serverID.String()]
-		}
-	}
-	if len(counts) == 0 {
-		return
-	}
-
-	msg := OutgoingMessage{
-		Type: "server_voice_counts",
-		Data: map[string]interface{}{keyCounts: counts},
-	}
-	data, err := json.Marshal(msg)
-	if err != nil {
-		log.Printf("Failed to marshal server voice-count catch-up: %v", err)
-		return
-	}
-	client.enqueueOutbound(data)
 }
 
 // handleUnsubscribeServer unsubscribes a client from server-level notifications
@@ -5077,11 +4988,15 @@ func (h *Hub) handleServerBroadcast(msg ServerBroadcastMessage) (admitted bool) 
 		defer func() {
 			if admitted {
 				h.evictServerSubscriber(msg.ServerID, *msg.PruneUserAfter)
+				h.BroadcastServerVoiceCounts()
 			}
 		}()
 	}
 	if msg.PruneOnly {
 		return true
+	}
+	if isVoiceCountInvalidatingServerEvent(msg.Data.Type) {
+		h.BroadcastServerVoiceCounts()
 	}
 
 	data, err := json.Marshal(msg.Data)
@@ -5104,6 +5019,7 @@ func (h *Hub) handleServerBroadcast(msg ServerBroadcastMessage) (admitted bool) 
 		return true
 	}
 
+	isVoiceEvent := isVoiceBootstrapBufferedEventType(msg.Data.Type)
 	for clientID := range subscribers {
 		client, ok := h.clients[clientID]
 		if !ok {
@@ -5112,7 +5028,11 @@ func (h *Hub) handleServerBroadcast(msg ServerBroadcastMessage) (admitted bool) 
 		if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
 			continue
 		}
-		client.enqueueOutbound(data)
+		if isVoiceEvent {
+			client.enqueueVoiceOutbound(data)
+		} else {
+			client.enqueueOutbound(data)
+		}
 	}
 	return true
 }
@@ -5157,6 +5077,7 @@ func (h *Hub) handleAuthorizedServerVoiceBroadcast(msg ServerBroadcastMessage, d
 		recipients:                       recipients,
 		requireVoiceChannelAuth:          msg.RequireVoiceViewAuth,
 		requireChannelViewAuth:           msg.RequireChannelViewAuth,
+		isVoiceEvent:                     isVoiceBootstrapBufferedEventType(msg.Data.Type),
 		serverVoiceParticipantID:         msg.serverVoiceParticipantID,
 		retryOnAuthorizationInvalidation: msg.serverVoiceRetryOnAuthorizationInvalidation,
 		serverVoiceTerminalReceipt:       msg.serverVoiceTerminalReceipt,
@@ -5523,6 +5444,11 @@ func (h *Hub) handleUserBroadcast(msg UserBroadcastMessage) {
 		return
 	}
 
+	if msg.Data.Type == "channel_access_revoked" {
+		h.BroadcastServerVoiceCounts()
+	}
+
+	isVoiceEvent := isVoiceBootstrapBufferedEventType(msg.Data.Type)
 	for clientID := range clients {
 		if msg.ExcludeClientID != nil && clientID == *msg.ExcludeClientID {
 			continue
@@ -5534,7 +5460,11 @@ func (h *Hub) handleUserBroadcast(msg UserBroadcastMessage) {
 		if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
 			continue
 		}
-		client.enqueueOutbound(data)
+		if isVoiceEvent {
+			client.enqueueVoiceOutbound(data)
+		} else {
+			client.enqueueOutbound(data)
+		}
 	}
 }
 
@@ -6638,6 +6568,7 @@ func (h *Hub) handleDMBroadcast(msg DMBroadcastMessage) {
 		log.Printf("Failed to marshal DM broadcast message: %v", err)
 		return
 	}
+	isVoiceEvent := isVoiceBootstrapBufferedEventType(msg.Data.Type)
 	for clientID := range subscribers {
 		client, ok := h.clients[clientID]
 		if !ok {
@@ -6655,7 +6586,11 @@ func (h *Hub) handleDMBroadcast(msg DMBroadcastMessage) {
 			continue
 		}
 
-		if !client.enqueueOutbound(messageData) {
+		if isVoiceEvent {
+			if !client.enqueueVoiceOutbound(messageData) {
+				h.handleUnregister(client)
+			}
+		} else if !client.enqueueOutbound(messageData) {
 			h.handleUnregister(client)
 		}
 	}
@@ -8203,96 +8138,6 @@ func (h *Hub) computeServerCounts(serverMembers map[string][]uuid.UUID, visibleO
 		counts[sid] = count
 	}
 	return counts
-}
-
-// queryServerVoiceCounts returns the current voice participant count per server,
-// keyed by server ID string. Shared by the periodic broadcast and the on-subscribe
-// catch-up so both compute counts identically.
-func (h *Hub) queryServerVoiceCounts() (map[string]int, error) {
-	rows, err := h.db.Query(`
-		SELECT c.server_id, COUNT(vp.id)
-		FROM voice_participants vp
-		JOIN channels c ON c.id = vp.channel_id
-		GROUP BY c.server_id
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil {
-			log.Printf("Failed to close server voice-count rows: %v", closeErr)
-		}
-	}()
-
-	counts := make(map[string]int)
-	for rows.Next() {
-		var serverID string
-		var count int
-		if err := rows.Scan(&serverID, &count); err != nil {
-			return nil, fmt.Errorf("scan server voice count: %w", err)
-		}
-		counts[serverID] = count
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate server voice counts: %w", err)
-	}
-	return counts, nil
-}
-
-// broadcastServerVoiceCounts queries voice_participants to compute per-server
-// voice user counts and broadcasts them to all connected clients.
-func (h *Hub) broadcastServerVoiceCounts() {
-	counts, err := h.queryServerVoiceCounts()
-	if err != nil {
-		log.Printf("Failed to query server voice counts: %v", err)
-		return
-	}
-
-	// CV-CAN-030: send each client only the counts for servers it is subscribed
-	// to (a subset of its memberships), instead of the full cross-server map to
-	// every client. Runs on the Run goroutine, which owns serverSubscriptions.
-	// Each subscribed server is reported with its current count (0 when it has no
-	// voice participants) so a drop-to-zero still reaches the client.
-	perClient := make(map[uuid.UUID]map[string]int)
-	for serverUUID, subs := range h.serverSubscriptions {
-		count := counts[serverUUID.String()]
-		for clientID := range subs {
-			m := perClient[clientID]
-			if m == nil {
-				m = make(map[string]int)
-				perClient[clientID] = m
-			}
-			m[serverUUID.String()] = count
-		}
-	}
-	// Scoping forces a distinct payload per subscribed-server set rather than one
-	// shared marshal for everyone, but many clients share the same set (e.g. every
-	// client viewing the same server), yielding byte-identical payloads. Marshal
-	// once per distinct set and reuse the bytes, so this hot path on the single Run
-	// goroutine does not re-marshal the same map for every client under voice
-	// churn. Sharing an immutable []byte across Send channels is the same pattern
-	// handleGlobalBroadcast/handleServerBroadcast already use.
-	payloadCache := make(map[string][]byte, len(perClient))
-	for clientID, filtered := range perClient {
-		client, ok := h.clients[clientID]
-		if !ok {
-			continue
-		}
-		key := voiceCountPayloadKey(filtered)
-		data, cached := payloadCache[key]
-		if !cached {
-			var err error
-			data, err = json.Marshal(OutgoingMessage{
-				Type: "server_voice_counts",
-				Data: map[string]interface{}{keyCounts: filtered},
-			})
-			if err != nil {
-				continue
-			}
-			payloadCache[key] = data
-		}
-		client.enqueueOutbound(data)
-	}
 }
 
 // voiceCountPayloadKey builds a canonical, collision-free signature of a per-client
