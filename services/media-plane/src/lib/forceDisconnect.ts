@@ -114,6 +114,7 @@ export interface ForceDisconnectIO {
           credentialEpoch?: unknown;
           roomId?: unknown;
           voiceEnforcementSession?: VoiceEnforcementSession;
+          forcedDisconnect?: boolean;
         };
       }
     >;
@@ -274,6 +275,9 @@ async function removeExactVoiceEnforcementSession(
   }
 
   let terminallyAbsent = false;
+  if (socket?.data && (provisionalExact || admittedExact || sameVoiceEnforcementSession(locallyOwned, session))) {
+    socket.data.forcedDisconnect = true;
+  }
   if (provisionalExact) {
     terminallyAbsent = await roomManager.removeProvisionalParticipantForEnforcement(
       roomId,
@@ -286,7 +290,8 @@ async function removeExactVoiceEnforcementSession(
       roomId,
       userId,
       socketId,
-      sessionGeneration
+      sessionGeneration,
+      'forced'
     );
   } else if (
     sameVoiceEnforcementSession(locallyOwned, session) &&
@@ -326,6 +331,7 @@ async function removeExactVoiceEnforcementSession(
     (sameVoiceEnforcementSession(socket.data?.voiceEnforcementSession, session) ||
       stillRegisteringCapturedCandidate)
   ) {
+    if (socket.data) socket.data.forcedDisconnect = true;
     socket.emit('force-disconnect', { channelId: roomId, reason: 'authority_revoked' });
     socket.disconnect(true);
   }
@@ -740,6 +746,7 @@ function disconnectCapturedSocket(
   }
   const socket = captured?.socket;
   if (!socket) return;
+  if (socket.data) socket.data.forcedDisconnect = true;
   socket.emit('force-disconnect', payload);
   socket.disconnect(true);
 }
@@ -809,6 +816,7 @@ function sweepStaleSockets(
       continue;
     }
     try {
+      if (socket.data) socket.data.forcedDisconnect = true;
       socket.disconnect(true);
     } catch {
       logger.error('Failed to disconnect stale socket on revocation', { channelId, socketId });
@@ -906,6 +914,9 @@ export async function handleForceDisconnect(
       })
   );
   let changed = false;
+  for (const captured of capturedSockets.values()) {
+    if (captured.socket?.data) captured.socket.data.forcedDisconnect = true;
+  }
   if (exactProvisional) {
     changed = await roomManager.removeProvisionalParticipantForEnforcement(
       channelId,
@@ -924,7 +935,8 @@ export async function handleForceDisconnect(
         channelId,
         userId,
         exactParticipant.socketId,
-        exactParticipant.voiceEnforcementSessionGeneration
+        exactParticipant.voiceEnforcementSessionGeneration,
+        'forced'
       )) || changed;
   }
 
@@ -1115,6 +1127,9 @@ async function handleCredentialEpochEviction(
         admissionId: undefined,
       };
     });
+  for (const captured of capturedSockets) {
+    if (captured.socket.data) captured.socket.data.forcedDisconnect = true;
+  }
   for (const session of sessions) {
     if (session.provisional) {
       await roomManager.removeProvisionalParticipantForEnforcement(
@@ -1131,7 +1146,8 @@ async function handleCredentialEpochEviction(
         session.roomId,
         userId,
         session.socketId,
-        session.sessionGeneration
+        session.sessionGeneration,
+        'forced'
       );
     }
     await roomManager.awaitNativeTermination(
@@ -1159,6 +1175,7 @@ async function handleCredentialEpochEviction(
     )
       continue;
     const roomId = typeof captured.roomId === 'string' ? captured.roomId : '';
+    if (socket.data) socket.data.forcedDisconnect = true;
     socket.emit('force-disconnect', { channelId: roomId, reason: 'credential_rotated' });
     socket.disconnect(true);
   }

@@ -955,6 +955,7 @@ export class NatsService {
             channelId: event.roomId,
             userId: event.userId,
             callId: event.callId,
+            disconnectKind: event.disconnectKind,
             timestamp: this.nextVoiceLifecycleTimestamp(),
           });
           break;

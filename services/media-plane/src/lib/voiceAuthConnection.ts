@@ -6,6 +6,7 @@ import {
 import { logger } from './logger.js';
 import { bearerAttestationHeaders, createServiceHopProofHeaders } from '../middleware/auth.js';
 import type { VoiceEnforcementSession } from './voiceEnforcementSession.js';
+import type { VoiceDisconnectKind } from './disconnectClassification.js';
 
 const connectionBrand = Symbol();
 export interface ConnectionHandle { readonly [connectionBrand]: true }
@@ -48,7 +49,8 @@ interface RoomState {
   connection: ConnectionState;
   session: VoiceEnforcementSession;
   operations: Set<Promise<void>>;
-  closeNative: () => Promise<void>;
+  closeNative: (disconnectKind: VoiceDisconnectKind) => Promise<void>;
+  disconnectKind?: VoiceDisconnectKind;
   nativeClosed: boolean;
   attached: boolean;
   terminal?: Completion;
@@ -299,7 +301,11 @@ export class VoiceAuthConnections {
     state.tokenExpiresAt = deadline;
   }
 
-  reserveRoom(handle: ConnectionHandle, session: VoiceEnforcementSession, closeNative: () => Promise<void>): void {
+  reserveRoom(
+    handle: ConnectionHandle,
+    session: VoiceEnforcementSession,
+    closeNative: (disconnectKind: VoiceDisconnectKind) => Promise<void>
+  ): void {
     this.assertProductive(handle);
     const state = this.owned(handle);
     if (this.retained >= CAPACITY) throw new Error('Voice identity capacity exhausted');
@@ -406,9 +412,13 @@ export class VoiceAuthConnections {
     return this.roomOwned(session).connection.handle;
   }
 
-  releaseRoom(session: VoiceEnforcementSession): Promise<void> {
+  releaseRoom(
+    session: VoiceEnforcementSession,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ): Promise<void> {
     const room = this.roomOwned(session);
     if (!room.terminal) {
+      room.disconnectKind = disconnectKind;
       room.terminal = completion();
       // The first release of the last attached, live room restarts the idle clock.
       // A retry, or a room that never attached, leaves it alone.
@@ -423,7 +433,7 @@ export class VoiceAuthConnections {
   private async closeRoom(room: RoomState): Promise<void> {
     await Promise.all(room.operations);
     if (!room.nativeClosed) {
-      await room.closeNative();
+      await room.closeNative(room.disconnectKind ?? 'explicit');
       room.nativeClosed = true;
     }
     const binding = room.connection.binding;
@@ -435,13 +445,21 @@ export class VoiceAuthConnections {
     this.retained--;
   }
 
-  terminate(handle: ConnectionHandle): Promise<void> {
+  terminate(
+    handle: ConnectionHandle,
+    disconnectKind: VoiceDisconnectKind = 'forced'
+  ): Promise<void> {
     const state = this.owned(handle);
     if (!state.terminal) {
       state.state = 'terminal';
       state.terminal = completion();
       // Fence EVERY child before the first native/remote await or disconnect callback.
-      for (const room of state.rooms.values()) room.terminal ??= completion();
+      for (const room of state.rooms.values()) {
+        if (!room.terminal) {
+          room.disconnectKind = disconnectKind;
+          room.terminal = completion();
+        }
+      }
       try { state.disconnect(); } catch { /* Cleanup still owns this generation. */ }
     }
     // Repeated exact commands retry failed child release attempts on their
@@ -536,9 +554,11 @@ export class VoiceAuthConnections {
     for (const state of idle) void this.terminate(state.handle);
   }
 
-  terminateAll(): Promise<void> {
+  terminateAll(disconnectKind: VoiceDisconnectKind = 'forced'): Promise<void> {
     if (this.draining) return this.draining;
-    const tasks = [...this.connections.values()].map((state) => this.terminate(state.handle));
+    const tasks = [...this.connections.values()].map((state) =>
+      this.terminate(state.handle, disconnectKind)
+    );
     for (const room of this.legacyRooms.values()) tasks.push(this.releaseLegacyRoom(room.session));
     this.draining = Promise.all(tasks).then(() => undefined).finally(() => { this.draining = undefined; });
     return this.draining;
@@ -552,7 +572,7 @@ export class VoiceAuthConnections {
         (state.binding !== undefined && state.binding.familyId !== value.familyId)) return undefined;
     // Fence conservatively without granting ACK authority from an untrusted
     // family assertion. A later retry may use a CP-verified binding.
-    const task = this.terminate(state.handle);
+    const task = this.terminate(state.handle, 'forced');
     return state.binding ? task : undefined;
   }
 }

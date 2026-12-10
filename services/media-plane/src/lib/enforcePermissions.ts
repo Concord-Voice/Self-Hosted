@@ -35,7 +35,7 @@ export interface EnforcePermissionsIO {
       {
         emit: (event: string, ...args: unknown[]) => void;
         disconnect: (close?: boolean) => void;
-        data?: { userId?: string; roomId?: string };
+        data?: { userId?: string; roomId?: string; forcedDisconnect?: boolean };
       }
     >;
   };
@@ -135,15 +135,27 @@ async function disconnectRevokedVoiceAccess({
     }
   }
   if (provisionalPermissionsUpdated && provisionalSocketId) {
+    const provisionalSocket = io.sockets.sockets.get(provisionalSocketId);
+    if (provisionalSocket?.data) provisionalSocket.data.forcedDisconnect = true;
     await roomManager.removeProvisionalParticipantForEnforcement(
       channelId,
       userId,
       provisionalSocketId
     );
-    io.sockets.sockets.get(provisionalSocketId)?.disconnect(true);
+    provisionalSocket?.disconnect(true);
   }
   if (participantPermissionsUpdated && participant) {
-    await roomManager.leaveRoomIfSocketOwned(channelId, userId, participant.socketId);
+    for (const socketId of activeSocketIDs) {
+      const socket = io.sockets.sockets.get(socketId);
+      if (socket?.data) socket.data.forcedDisconnect = true;
+    }
+    await roomManager.leaveRoomIfSocketOwned(
+      channelId,
+      userId,
+      participant.socketId,
+      undefined,
+      'forced'
+    );
     for (const socketId of activeSocketIDs) io.sockets.sockets.get(socketId)?.disconnect(true);
   }
 }

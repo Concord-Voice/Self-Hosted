@@ -119,7 +119,13 @@ describe('handleForceDisconnect (#487 P3)', () => {
     });
     expect(disconnect).toHaveBeenCalledWith(true);
     // Reuses RoomManager.leaveRoom for authoritative teardown (emits user-left -> voice.left).
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
   });
 
   it('is a no-op when the user is not in the room (idempotent)', async () => {
@@ -235,7 +241,7 @@ describe('handleForceDisconnect (#487 P3)', () => {
     expect(
       leaveRoomIfSocketOwned,
       'a matching call revocation must evict the participant'
-    ).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    ).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined, 'forced');
     expect(disconnect).toHaveBeenCalledWith(true);
 
     const { rm: unscopedRM, leaveRoomIfSocketOwned: unscopedLeave } = makeRoomManager({
@@ -291,7 +297,13 @@ describe('handleForceDisconnect (#487 P3)', () => {
 
     await handleForceDisconnect(rm, io, CHANNEL_ID, USER_ID, undefined, REVOKED);
 
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
   });
 
   it('disconnects and silently removes an in-flight DM candidate (#2407)', async () => {
@@ -333,7 +345,13 @@ describe('handleForceDisconnect (#487 P3)', () => {
       pendingSocketId,
       undefined
     );
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
   });
 
   it('tears down exact admitted state before synchronous socket disconnect cleanup (#2407)', async () => {
@@ -433,7 +451,13 @@ describe('handleForceDisconnect (#487 P3)', () => {
 
     await handleForceDisconnect(rm, io, CHANNEL_ID, USER_ID, emit, REVOKED);
 
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
     expect(disconnect).toHaveBeenCalledWith(true);
     expect(emit).toHaveBeenCalledTimes(1);
     expect(emit).toHaveBeenCalledWith(
@@ -508,7 +532,13 @@ describe('handleForceDisconnect (#487 P3)', () => {
         REVOKED
       )
     ).resolves.toBeUndefined();
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
   });
 });
 
@@ -527,7 +557,13 @@ describe('handleForceDisconnect reasons (#2153)', () => {
       ['force-disconnect', { channelId: CHANNEL_ID, reason: 'media_policy', retryAfterSec: 900 }],
     ]);
     expect(disconnect).toHaveBeenCalledWith(true);
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
   });
 
   it('closes only the exact unmeterable send transport without an abuse cooldown', async () => {
@@ -552,7 +588,13 @@ describe('handleForceDisconnect reasons (#2153)', () => {
       sendTransportId: 'send-current',
     });
     expect(getParticipant).toHaveBeenCalledWith(CHANNEL_ID, USER_ID);
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
     expect(emit).toHaveBeenCalledWith('force-disconnect', {
       channelId: CHANNEL_ID,
       reason: 'stats_unavailable',
@@ -1153,8 +1195,20 @@ describe('credential-epoch ejection', () => {
       supersededCredentialEpoch,
     });
     expect(removeProvisional).toHaveBeenCalledWith('room-pending', userId, 'socket-pending', undefined);
-    expect(leaveRoom).toHaveBeenCalledWith('room-admitted', userId, 'socket-admitted', undefined);
-    expect(leaveRoom).toHaveBeenCalledWith('room-missing', userId, 'socket-missing', undefined);
+    expect(leaveRoom).toHaveBeenCalledWith(
+      'room-admitted',
+      userId,
+      'socket-admitted',
+      undefined,
+      'forced'
+    );
+    expect(leaveRoom).toHaveBeenCalledWith(
+      'room-missing',
+      userId,
+      'socket-missing',
+      undefined,
+      'forced'
+    );
     expect(sockets.get('socket-pending')?.emit).toHaveBeenCalledWith('force-disconnect', {
       channelId: 'room-pending',
       reason: 'credential_rotated',
