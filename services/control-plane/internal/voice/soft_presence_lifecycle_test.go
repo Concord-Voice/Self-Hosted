@@ -1002,7 +1002,8 @@ func TestDMVoiceFreshJoinAfterSoftDisconnectExpiryBeforeReaper(t *testing.T) {
 	// Expire Peer A's soft-disconnect grace window WITHOUT running the reaper.
 	_, err = ts.DB.Exec(`
 		UPDATE dm_voice_participants
-		SET disconnect_expires_at = clock_timestamp() - INTERVAL '1 second'
+		SET disconnected_at = clock_timestamp() - INTERVAL '61 seconds',
+		    disconnect_expires_at = clock_timestamp() - INTERVAL '1 second'
 		WHERE conversation_id = $1 AND user_id = $2
 	`, convID, peerA.ID)
 	require.NoError(t, err)
