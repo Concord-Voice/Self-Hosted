@@ -227,6 +227,12 @@ func TestReservationBackfillFailsClosedWhenCompletionCannotPersist(t *testing.T)
 	require.ErrorContains(t, err, "mark message ID reservation baseline complete")
 }
 
+func TestReservationBackfillRejectsMalformedDatabaseURL(t *testing.T) {
+	backfill := reservationBackfill{databaseURL: "postgres://[", batchSize: 1}
+	err := backfill.run(context.Background())
+	require.ErrorContains(t, err, "open database:")
+}
+
 func TestReservationBackfillDatabaseErrorsFailClosed(t *testing.T) {
 	closedDB, err := sql.Open("postgres", testdb.DatabaseURL())
 	require.NoError(t, err)
