@@ -1,6 +1,8 @@
 """Regression for Self-Hosted#147 run41367890055: event/API merge identity split."""
 import copy
+import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -179,6 +181,34 @@ class ScanRevisionBindingTests(unittest.TestCase):
             self.assertEqual(self.event_merge, upload['commit_sha'])
             self.assertEqual(self.event_merge, upload['checked_out'])
             self.assertEqual('refs/heads/main', upload['ref'])
+
+
+class GovulncheckSarifTests(unittest.TestCase):
+    def test_scan_preserves_findings_and_first_distinct_stacks(self):
+        steps = workflow('govulncheck.yml')['jobs']['govulncheck']['steps']
+        scan = next(step['run'] for step in steps if step.get('name') == 'Scan (SARIF)')
+        first = {'message': {'text': 'z'}, 'frames': []}
+        same = dict(reversed(list(first.items())))
+        second = {'message': {'text': 'a'}, 'frames': []}
+        results = [
+            {'ruleId': 'GO-1', 'level': 'error', 'stacks': [first, second, same, second]},
+            {'ruleId': 'GO-2', 'level': 'note', 'stacks': [second, first]},
+            {'ruleId': 'GO-3', 'level': 'warning'}, {'ruleId': 'GO-4', 'stacks': []},
+        ]
+        raw = {'version': '2.1.0', 'runs': [{'results': results}, {'results': results[:1]}, {}]}
+        expected = copy.deepcopy(raw)
+        for run in expected['runs'][:2]:
+            run['results'][0]['stacks'] = [first, second]
+        with tempfile.TemporaryDirectory() as tmp:
+            # Feed the real workflow step scanner output on stdin, including a failing scan.
+            command = 'govulncheck() { cat; return "$scanner_rc"; }\n' + scan
+            for scanner_rc in (0, 42):
+                with self.subTest(scanner_rc=scanner_rc):
+                    outcome = subprocess.run(['bash', '-ec', f'scanner_rc={scanner_rc}\n' + command],
+                                             cwd=tmp, input=json.dumps(raw), text=True, capture_output=True)
+                    self.assertEqual(scanner_rc, outcome.returncode, outcome.stderr)
+                    if scanner_rc == 0:
+                        self.assertEqual(expected, json.loads((Path(tmp) / 'govulncheck.sarif').read_text()))
 
 
 if __name__ == '__main__':

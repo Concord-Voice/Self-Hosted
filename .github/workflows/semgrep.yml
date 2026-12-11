@@ -508,6 +508,16 @@ jobs:
           done
           # END strip-suppressed-sarif
 
+      - name: Restore the merge SHA for SARIF uploads
+        if: inputs.external-verdict && (inputs.run-custom || inputs.run-community)
+        env:
+          MERGE_SHA: ${{ inputs.selected-merge-sha }}
+        run: |
+          set -euo pipefail
+          # upload-sarif reads git HEAD before its sha input. Keep the scanned files and reports in place.
+          test "$(git rev-parse HEAD^)" = "$MERGE_SHA"
+          git reset --soft "$MERGE_SHA"
+
       - name: Upload custom-rules SARIF to Code Scanning
         if: inputs.run-custom && (inputs.external-verdict || github.event_name != 'pull_request')
         # Ordinary PR runs scan but do not upload: the protected run owns these
