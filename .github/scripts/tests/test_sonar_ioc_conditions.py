@@ -892,6 +892,34 @@ exit "$MOCK_SCAN_EXIT"
             self.assertEqual("*.md\n", (repo / "docs/.semgrepignore").read_text())
             self.assertEqual("eval(input())\n", (repo / "app/main.py").read_text(), "the PR's code is still scanned")
 
+            restore = steps[names.index("Restore the merge SHA for SARIF uploads")]
+            self.assertEqual("inputs.external-verdict && (inputs.run-custom || inputs.run-community)", restore["if"])
+            self.assertEqual("${{ inputs.selected-merge-sha }}", restore["env"]["MERGE_SHA"])
+            self.assertLess(names.index("Strip in-source-suppressed results from SARIF"), steps.index(restore))
+            reports = ("semgrep-custom", "semgrep-community")
+            for category in reports:
+                upload = next(s for s in steps if s.get("with", {}).get("category") == category)
+                self.assertLess(steps.index(restore), steps.index(upload))
+                write(upload["with"]["sarif_file"], category)
+
+            def restore_for_upload(sha):
+                return subprocess.run(["bash", "-e", "-c", restore["run"]], cwd=repo,
+                                      env={**os.environ, "MERGE_SHA": sha}, capture_output=True)
+
+            overlay = git_revision(repo, "rev-parse", "HEAD")
+            self.assertNotEqual(base, pr)
+            self.assertNotEqual(pr, overlay)
+            self.assertNotEqual(0, restore_for_upload(base).returncode)
+            self.assertEqual(overlay, git_revision(repo, "rev-parse", "HEAD"))
+            self.assertEqual(0, restore_for_upload(pr).returncode)
+            self.assertEqual(pr, git_revision(repo, "rev-parse", "HEAD"))
+            self.assertEqual("rules: [base]\n", (repo / ".semgrep/rule.yml").read_text())
+            self.assertEqual(".semgrep/tests/\n", (repo / ".semgrepignore").read_text())
+            for category in reports:
+                report = repo / (category + ".sarif")
+                self.assertFalse(report.is_symlink())
+                self.assertEqual(category, report.read_text())
+
 
 class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
     """Exercise the actual Actions definitions that own the protected verdict."""
@@ -942,7 +970,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         jobs = self.wrapper["jobs"]
         call = jobs["pr-ci"]
         self.assertEqual(call["uses"],
-                         "Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@13d5de18447836c0f5b786915f94770bdf5eed39")
+                         "Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@0a7aec184ba4c1c61759df1ed08a806e95f45494")
         self.assertEqual(call["with"], {"trusted-source": "true", "enforcement-only": "true"})
         self.assertNotIn("secrets", call)
         self.assertNotIn("ioc", jobs)
