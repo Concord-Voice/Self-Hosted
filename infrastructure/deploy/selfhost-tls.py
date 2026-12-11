@@ -30,6 +30,27 @@ CERT_FILE_LIMIT = 4 * 1024 * 1024
 HANDSHAKE_REFUSAL = "self-host TLS handshake refused"
 LEAF_MISMATCH_REFUSAL = "self-host TLS leaf mismatch refused"
 DEADLINE_REFUSAL = "self-host TLS deadline exceeded"
+TLS_VERSION_REQUIRED = "TLSv1.3"
+PQC_HYBRID = "hybrid"
+PQC_CLASSICAL = "classical"
+PQC_UNKNOWN = "unknown"
+PQC_UNAVAILABLE = "unavailable"
+# Closed casefolded mapping of OpenSSL/IANA TLS 1.3 group names to sanitized
+# (canonical_key_exchange, pqc_status) pairs. Raw group strings are never echoed.
+TLS_GROUP_CATALOG: dict[str, tuple[str, str]] = {
+    "x25519mlkem768": ("X25519MLKEM768", PQC_HYBRID),
+    "secp256r1mlkem768": ("SecP256r1MLKEM768", PQC_HYBRID),
+    "secp384r1mlkem1024": ("SecP384r1MLKEM1024", PQC_HYBRID),
+    "x25519": ("X25519", PQC_CLASSICAL),
+    "x448": ("X448", PQC_CLASSICAL),
+    "secp256r1": ("secp256r1", PQC_CLASSICAL),
+    "prime256v1": ("secp256r1", PQC_CLASSICAL),
+    "p-256": ("secp256r1", PQC_CLASSICAL),
+    "secp384r1": ("secp384r1", PQC_CLASSICAL),
+    "p-384": ("secp384r1", PQC_CLASSICAL),
+    "secp521r1": ("secp521r1", PQC_CLASSICAL),
+    "p-521": ("secp521r1", PQC_CLASSICAL),
+}
 CONFIG_TARGET = "/etc/coturn/turnserver.conf"
 WRAPPER_TARGET = "/usr/local/bin/coturn-entrypoint.sh"
 ENTRYPOINT = ["/bin/sh", WRAPPER_TARGET]
@@ -284,13 +305,35 @@ def _read_public_leaf(path: str) -> tuple[bytes, str]:
         return None  # not reached: _refuse always raises
 
 
+def _classify_key_exchange(raw_group: object) -> tuple[str, str]:
+    """Map an OpenSSL/IANA group name through the closed allowlist."""
+    if not isinstance(raw_group, str) or not raw_group:
+        return (PQC_UNAVAILABLE, PQC_UNAVAILABLE)
+    return TLS_GROUP_CATALOG.get(raw_group.casefold(), (PQC_UNKNOWN, PQC_UNKNOWN))
+
+
+def _observe_key_exchange(tls_socket: ssl.SSLSocket) -> tuple[str, str]:
+    """Inspect negotiated TLS 1.3 key-exchange group when Python/OpenSSL exposes it."""
+    group_fn = getattr(tls_socket, "group", None)
+    if not callable(group_fn):
+        return (PQC_UNAVAILABLE, PQC_UNAVAILABLE)
+    try:
+        raw_group = group_fn()
+    except (AttributeError, NotImplementedError, OSError, ssl.SSLError, RuntimeError, TypeError, ValueError):
+        return (PQC_UNAVAILABLE, PQC_UNAVAILABLE)
+    return _classify_key_exchange(raw_group)
+
+
 def _tls_context(first_leaf_pem: str) -> ssl.SSLContext:
     try:
         _need(hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN")
-              and hasattr(ssl.SSLContext, "hostname_checks_common_name"),
+              and hasattr(ssl.SSLContext, "hostname_checks_common_name")
+              and bool(getattr(ssl, "HAS_TLSv1_3", False))
+              and hasattr(ssl, "TLSVersion")
+              and hasattr(ssl.TLSVersion, "TLSv1_3"),
               "self-host TLS prerequisite unavailable")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_mode = ssl.CERT_REQUIRED
         context.check_hostname = True
         context.hostname_checks_common_name = False
@@ -311,7 +354,7 @@ def _remaining(deadline: float, reason: str = "self-host TLS deadline exceeded")
     return remaining
 
 
-def _observe_tls_until(cert_path: str, domain: str, port: int, deadline: float) -> None:
+def _observe_tls_until(cert_path: str, domain: str, port: int, deadline: float) -> dict[str, str]:
     _need(_valid_domain(domain) and isinstance(port, int) and 1 <= port <= 65535,
           "self-host TLS handshake refused")
     _remaining(deadline)
@@ -346,13 +389,20 @@ def _observe_tls_until(cert_path: str, domain: str, port: int, deadline: float) 
             peer_der = tls_socket.getpeercert(binary_form=True)
             _need(isinstance(peer_der, bytes) and len(peer_der) > 0,
                   "self-host TLS handshake refused")
+            _need(tls_socket.version() == TLS_VERSION_REQUIRED,
+                  HANDSHAKE_REFUSAL)
+            key_exchange, pqc_status = _observe_key_exchange(tls_socket)
             current_der, _current_pem = _read_public_leaf(cert_path)
             if peer_der != expected_der or current_der != expected_der:
                 failure_class = LEAF_MISMATCH_REFUSAL
             _remaining(deadline)
             if time.monotonic() < attempt_deadline \
                     and peer_der == expected_der and current_der == expected_der:
-                return None
+                return {
+                    "tls_version": TLS_VERSION_REQUIRED,
+                    "key_exchange": key_exchange,
+                    "pqc_status": pqc_status,
+                }
             retry = True
         except socket.timeout:
             if time.monotonic() >= deadline:
@@ -585,9 +635,14 @@ def _main(argv: list[str]) -> int:
             print("self-host TLS admission ready")
             return 0
         _selected_container(root, project, compose_args, deadline, env)
-        _observe_tls_until(str(Path(cert_root) / "cert.pem"), domain, TLS_PORT, deadline)
+        observation = _observe_tls_until(str(Path(cert_root) / "cert.pem"), domain, TLS_PORT, deadline)
         _remaining(deadline)
-        print("self-host coturn TLS ready")
+        print(
+            f"self-host coturn TLS ready "
+            f"(tls={observation['tls_version']} "
+            f"key_exchange={observation['key_exchange']} "
+            f"pqc={observation['pqc_status']})"
+        )
         return 0
     except TLSRefusalError as error:
         print(str(error), file=sys.stderr)
