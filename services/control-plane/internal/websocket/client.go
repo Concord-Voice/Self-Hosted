@@ -470,17 +470,18 @@ func (c *Client) enqueueVoiceOutbound(data []byte) bool {
 // Fails closed by canceling voice bootstrap and disconnecting the client when
 // the voice bootstrap queue overflowed or c.Send lacks headroom for all frames.
 func (c *Client) completeVoiceBootstrap(ctx context.Context, snapshotFrame, countsFrame []byte) bool {
-	return c.completeVoiceBootstrapWithAuth(ctx, snapshotFrame, countsFrame, nil)
+	delivered, _ := c.completeVoiceBootstrapWithAuth(ctx, snapshotFrame, countsFrame, nil)
+	return delivered
 }
 
 func (c *Client) completeVoiceBootstrapWithAuth(
 	ctx context.Context,
 	snapshotFrame, countsFrame []byte,
 	checkAuth func() bool,
-) bool {
+) (delivered bool, authMismatch bool) {
 	if c.securityTerminal.Load() {
 		c.cancelVoiceBootstrap()
-		return false
+		return false, false
 	}
 	c.sendMu.Lock()
 	c.bootstrapMu.Lock()
@@ -494,10 +495,19 @@ func (c *Client) completeVoiceBootstrapWithAuth(
 		c.voiceBootstrapQueue = nil
 		c.voiceBootstrapMu.Unlock()
 		c.sendMu.Unlock()
-		return false
+		return false, false
 	}
-	if (ctx != nil && ctx.Err() != nil) || (checkAuth != nil && !checkAuth()) {
-		return c.failVoiceBootstrapFlushLocked()
+	if ctx != nil && ctx.Err() != nil {
+		c.failVoiceBootstrapFlushLocked()
+		return false, false
+	}
+	if checkAuth != nil && !checkAuth() {
+		// Keep voiceBootstrapActive armed so the caller can perform a bounded
+		// retry with fresh post-revocation DB/RBAC state without dropping live
+		// deltas or needlessly disconnecting on a single concurrent revocation.
+		c.voiceBootstrapMu.Unlock()
+		c.sendMu.Unlock()
+		return false, true
 	}
 
 	totalFrames := len(c.voiceBootstrapQueue)
@@ -508,18 +518,20 @@ func (c *Client) completeVoiceBootstrapWithAuth(
 		totalFrames++
 	}
 	if c.voiceBootstrapOverflowed || cap(c.Send)-len(c.Send) < totalFrames {
-		return c.failVoiceBootstrapFlushLocked()
+		c.failVoiceBootstrapFlushLocked()
+		return false, false
 	}
 
 	if !c.flushVoiceBootstrapFramesLocked(snapshotFrame, countsFrame) {
-		return c.failVoiceBootstrapFlushLocked()
+		c.failVoiceBootstrapFlushLocked()
+		return false, false
 	}
 	c.voiceBootstrapActive = false
 	c.voiceBootstrapOverflowed = false
 	c.voiceBootstrapQueue = nil
 	c.voiceBootstrapMu.Unlock()
 	c.sendMu.Unlock()
-	return true
+	return true, false
 }
 
 func (c *Client) flushVoiceBootstrapFramesLocked(snapshotFrame, countsFrame []byte) bool {

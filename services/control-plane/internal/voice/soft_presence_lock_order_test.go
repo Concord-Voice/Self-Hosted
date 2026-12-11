@@ -810,3 +810,60 @@ func TestDMHeartbeatReclaimBroadcastsJoinedWithReclaimedTrue_SH9(t *testing.T) {
 	assert.Contains(t, body, "prior_soft AS MATERIALIZED", "bulkRefreshPrivateVoiceParticipants must snapshot soft-disconnected rows before upsert")
 	assert.Contains(t, body, "AS was_reclaimed", "bulkRefreshPrivateVoiceParticipants must return was_reclaimed")
 }
+
+// TestDMHeartbeatRestorationOmitsEventMetadata_SH10 proves SH-10:
+// non-reclaimed heartbeat recovery emits authoritative joined state without
+// populating username/display_name, while reclaimed peers retain reclaimed=true.
+func TestDMHeartbeatRestorationOmitsEventMetadata_SH10(t *testing.T) {
+	convID := uuid.New()
+	userID := uuid.New()
+	callID := uuid.New()
+	eventAt := time.Now().UTC().Truncate(time.Microsecond)
+
+	restored := buildDMVoiceStateUpdateData(convID.String(), userID.String(), "joined", callID, nil, false, eventAt)
+	assert.Equal(t, convID.String(), restored["conversation_id"])
+	assert.Equal(t, userID.String(), restored["user_id"])
+	assert.Equal(t, "joined", restored["action"])
+	assert.Equal(t, callID.String(), restored["call_id"])
+	assert.Equal(t, "connected", restored["connection_state"])
+	assert.Equal(t, eventAt.UTC().UnixMicro(), restored["event_ts_us"])
+	_, hasUsername := restored["username"]
+	_, hasDisplayName := restored["display_name"]
+	_, hasReclaimed := restored["reclaimed"]
+	assert.False(t, hasUsername, "non-reclaimed heartbeat recovery must not set username")
+	assert.False(t, hasDisplayName, "non-reclaimed heartbeat recovery must not set display_name")
+	assert.False(t, hasReclaimed, "non-reclaimed heartbeat recovery must not set reclaimed")
+
+	source, err := os.ReadFile("nats.go") // #nosec G304 -- fixed sibling source
+	require.NoError(t, err)
+	text := string(source)
+	start := strings.Index(text, "func (s *NATSSubscriber) broadcastDMHeartbeatChanges(")
+	require.GreaterOrEqual(t, start, 0)
+	end := strings.Index(text[start+1:], "\nfunc ")
+	require.Greater(t, end, 0)
+	body := text[start : start+1+end]
+	assert.Contains(t, body, "if reclaimed {\n\t\t\t\tmeta = s.resolvePrivateVoiceParticipantMeta(",
+		"broadcastDMHeartbeatChanges must only load profile metadata for reclaimed soft-disconnected peers")
+}
+
+// TestDMVoiceJoinedReplacesExpiredSoftDisconnectAsFreshJoin_SH13 proves SH-13:
+// upsertPrivateVoiceParticipantRow allows a fresh DM voice.joined to replace an
+// expired soft-disconnect row before the reaper runs, resetting joined_at and
+// returning reclaimed=false (while unexpired soft-disconnects still return reclaimed=true).
+func TestDMVoiceJoinedReplacesExpiredSoftDisconnectAsFreshJoin_SH13(t *testing.T) {
+	source, err := os.ReadFile("nats.go") // #nosec G304 -- fixed sibling source
+	require.NoError(t, err)
+	text := string(source)
+	start := strings.Index(text, "func upsertPrivateVoiceParticipantRow(")
+	require.GreaterOrEqual(t, start, 0)
+	end := strings.Index(text[start+1:], "\nfunc ")
+	require.Greater(t, end, 0)
+	body := text[start : start+1+end]
+
+	assert.Contains(t, body, "(disconnected_at IS NOT NULL AND disconnect_expires_at > clock_timestamp()) AS was_soft_disconnected",
+		"reclaimed must only be true for unexpired soft-disconnect rows")
+	assert.NotContains(t, body, "AND (participant.disconnected_at IS NULL OR participant.disconnect_expires_at > clock_timestamp())",
+		"fresh DM voice.joined must be allowed to replace an expired soft-disconnect row before the reaper runs")
+	assert.Contains(t, body, "WHEN participant.disconnected_at IS NOT NULL\n\t\t\t\t\t AND participant.disconnect_expires_at <= clock_timestamp()\n\t\t\t\t\tTHEN EXCLUDED.joined_at",
+		"replacing an expired DM soft-disconnect row must reset joined_at")
+}

@@ -40,7 +40,10 @@ vi.mock('@/config/index.js', () => ({
   },
 }));
 
-import { classifySocketDisconnectReason } from '../src/lib/disconnectClassification.js';
+import {
+  classifySocketDisconnectReason,
+  isForcedDisconnectForSocketData,
+} from '../src/lib/disconnectClassification.js';
 import {
   RoomManager,
   SUPPORTED_MEDIA_FRAME_CRYPTO_VERSION,
@@ -212,12 +215,13 @@ describe('forceDisconnect forced flag and disconnectKind propagation', () => {
       userId: string;
       roomId: string;
       forcedDisconnect?: boolean;
+      forcedDisconnectSessionGeneration?: string;
     } = {
       userId: USER_ID,
       roomId: CHANNEL_ID,
     };
     const leaveRoomIfSocketOwned = vi.fn(async () => {
-      events.push(`leave:forced=${String(socketData.forcedDisconnect)}`);
+      events.push(`leave:scopedGen=${String(socketData.forcedDisconnectSessionGeneration)}`);
       return true;
     });
     const socket = {
@@ -257,7 +261,7 @@ describe('forceDisconnect forced flag and disconnectKind propagation', () => {
       SESSION_GEN,
       'forced'
     );
-    expect(events).toEqual(['leave:forced=true', 'disconnect:forced=true']);
+    expect(events).toEqual([`leave:scopedGen=${SESSION_GEN}`, 'disconnect:forced=true']);
   });
 
   it('removeExactVoiceEnforcementSession marks forcedDisconnect=true before leaveRoomIfSocketOwned(..., "forced") and disconnect', async () => {
@@ -277,6 +281,7 @@ describe('forceDisconnect forced flag and disconnectKind propagation', () => {
       roomId: string;
       voiceEnforcementSession: typeof session;
       forcedDisconnect?: boolean;
+      forcedDisconnectSessionGeneration?: string;
     } = {
       userId: USER_ID,
       credentialEpoch: CRED_EPOCH,
@@ -284,7 +289,7 @@ describe('forceDisconnect forced flag and disconnectKind propagation', () => {
       voiceEnforcementSession: session,
     };
     const leaveRoomIfSocketOwned = vi.fn(async () => {
-      events.push(`leave:forced=${String(socketData.forcedDisconnect)}`);
+      events.push(`leave:forced=${String(isForcedDisconnectForSocketData(socketData))}`);
       return true;
     });
     const socket = {
@@ -380,13 +385,14 @@ describe('forceDisconnect forced flag and disconnectKind propagation', () => {
       credentialEpoch: string;
       roomId: string;
       forcedDisconnect?: boolean;
+      forcedDisconnectSessionGeneration?: string;
     } = {
       userId: USER_ID,
       credentialEpoch: CRED_EPOCH,
       roomId: CHANNEL_ID,
     };
     const leaveRoomIfSocketOwned = vi.fn(async () => {
-      events.push(`leave:forced=${String(socketData.forcedDisconnect)}`);
+      events.push(`leave:scopedGen=${String(socketData.forcedDisconnectSessionGeneration)}`);
       return true;
     });
     const socket = {
@@ -455,7 +461,7 @@ describe('forceDisconnect forced flag and disconnectKind propagation', () => {
       SESSION_GEN,
       'forced'
     );
-    expect(events).toEqual(['leave:forced=true', 'disconnect:forced=true']);
+    expect(events).toEqual([`leave:scopedGen=${SESSION_GEN}`, 'disconnect:forced=true']);
   });
 });
 
@@ -480,7 +486,7 @@ describe('media-plane index.ts heartbeat & disconnect wiring', () => {
   it('passes explicit on leave-room and classifies disconnect reason via classifySocketDisconnectReason', () => {
     expect(indexSrc).toContain("await handleLeaveRoom(socket, 'explicit')");
     expect(indexSrc).toContain(
-      'classifySocketDisconnectReason(reason, Boolean(data.forcedDisconnect))'
+      'classifySocketDisconnectReason(\n        reason,\n        isForcedDisconnectForSocketData(data)\n      )'
     );
     expect(indexSrc).toContain('voiceAuthConnections.releaseRoom(enforcementSession, disconnectKind)');
     expect(indexSrc).toContain(

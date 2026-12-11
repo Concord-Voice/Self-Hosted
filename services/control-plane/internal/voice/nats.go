@@ -3531,7 +3531,13 @@ func upsertPrivateVoiceParticipantRow(
 				(conversation_id, user_id, joined_at, lifecycle_event_at)
 			VALUES ($1, $2, $3, $3)
 			ON CONFLICT (conversation_id, user_id) DO UPDATE
-			SET lifecycle_event_at = CASE
+			SET joined_at = CASE
+					WHEN participant.disconnected_at IS NOT NULL
+					 AND participant.disconnect_expires_at <= clock_timestamp()
+					THEN EXCLUDED.joined_at
+					ELSE participant.joined_at
+				END,
+				lifecycle_event_at = CASE
 					WHEN participant.disconnected_at IS NOT NULL
 					THEN GREATEST(EXCLUDED.lifecycle_event_at, participant.lifecycle_event_at + INTERVAL '1 microsecond')
 					ELSE EXCLUDED.lifecycle_event_at
@@ -3539,7 +3545,6 @@ func upsertPrivateVoiceParticipantRow(
 				disconnected_at = NULL,
 				disconnect_expires_at = NULL
 			WHERE participant.lifecycle_event_at <= EXCLUDED.lifecycle_event_at
-			  AND (participant.disconnected_at IS NULL OR participant.disconnect_expires_at > clock_timestamp())
 			RETURNING lifecycle_event_at
 		)
 		SELECT
@@ -8282,7 +8287,10 @@ func (s *NATSSubscriber) broadcastDMHeartbeatChanges(
 			s.privateVoiceStateBroadcastHook(conversationID, participantID, "joined")
 		}
 		if s.hub != nil {
-			meta := s.resolvePrivateVoiceParticipantMeta(ctx, conversationID, participantID, "", "", eventAt)
+			var meta *voiceParticipantBroadcastMeta
+			if reclaimed {
+				meta = s.resolvePrivateVoiceParticipantMeta(ctx, conversationID, participantID, "", "", eventAt)
+			}
 			s.hub.BroadcastToDMParticipants(conversationID, websocket.OutgoingMessage{
 				Type: "dm_voice_state_update",
 				Data: buildDMVoiceStateUpdateData(

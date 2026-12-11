@@ -1,5 +1,31 @@
 export type VoiceDisconnectKind = 'explicit' | 'forced' | 'unclean';
 
+export interface ScopedForcedDisconnectSocketData {
+  forcedDisconnect?: boolean;
+  forcedDisconnectSessionGeneration?: string;
+  voiceEnforcementSession?: { sessionGeneration?: string };
+}
+
+/**
+ * Resolve whether a socket's current voice session is subject to a forced
+ * server-initiated disconnect.
+ *
+ * Unconditional `forcedDisconnect` marks socket-wide forced teardowns (e.g.,
+ * token expiry or confirmed disconnect). `forcedDisconnectSessionGeneration`
+ * scopes pre-await ejection markers strictly to the captured session generation
+ * so a same-socket successor session that takes over during teardown awaits is
+ * never misclassified as `'forced'` on a later unclean transport drop.
+ */
+export function isForcedDisconnectForSocketData(
+  data: ScopedForcedDisconnectSocketData | undefined
+): boolean {
+  if (!data) return false;
+  if (data.forcedDisconnect) return true;
+  const scopedGeneration = data.forcedDisconnectSessionGeneration;
+  if (!scopedGeneration) return false;
+  return data.voiceEnforcementSession?.sessionGeneration === scopedGeneration;
+}
+
 const UNCLEAN_REASONS = new Set([
   'ping timeout',
   'transport close',

@@ -1431,64 +1431,185 @@ func TestVoiceBootstrapSQLAndLogHygiene(t *testing.T) {
 		"queryBootstrapDMVoiceRows must exclude blocked 1:1 DM peers")
 }
 
-// TestVoiceBootstrapAuthRevocationFenceUnit proves SH-1: if permission or
-// membership revocation bumps voiceAuthRev while bootstrap queries are in
-// flight, sendVoiceBootstrapSnapshots suppresses the stale snapshot and
-// disconnects the client fail-closed so it reconnects for fresh state.
+// TestVoiceBootstrapAuthRevocationFenceUnit proves SH-1 and SH-11:
+//  1. A single genuine mid-flight revocation affecting the viewer's observed
+//     server retries cleanly (bounded to 3 attempts) and delivers fresh
+//     post-revocation state without needlessly disconnecting.
+//  2. Persistent mid-flight revocations across all 3 attempts fail closed and
+//     disconnect the client with zero stale frames delivered.
+//  3. Client-initiated unsubscribe frames, routine DM broadcasts, and unrelated
+//     user/server revocations NEVER invalidate or disconnect a bootstrapping client.
 func TestVoiceBootstrapAuthRevocationFenceUnit(t *testing.T) {
-	serverID := uuid.New()
-	channelID := uuid.New()
-	viewer := uuid.New()
 	joinedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
 
-	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-	db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
-		switch {
-		case strings.Contains(query, "FROM voice_participants"):
-			entered <- struct{}{}
-			<-release
-			return serverVoiceBootstrapCols, [][]driver.Value{{
-				serverID.String(), "Srv", channelID.String(), "Secret VC",
-				uuid.NewString(), "alice", "Alice", "",
-				false, false, false, false, false, false,
-				joinedAt, nil, nil, joinedAt,
-			}}, nil
-		case strings.Contains(query, "FROM dm_voice_participants"):
-			return dmVoiceBootstrapCols, nil, nil
-		default:
-			return nil, nil, errors.New("unexpected query")
+	t.Run("single mid-flight revocation retries cleanly and delivers fresh post-revocation state", func(t *testing.T) {
+		serverID := uuid.New()
+		channelID := uuid.New()
+		viewer := uuid.New()
+
+		var attempts atomic.Int32
+		var hubRef atomic.Pointer[Hub]
+		checker := newStubVoiceVisibilityChecker()
+		checker.grant(viewer, channelID)
+
+		db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			switch {
+			case strings.Contains(query, "FROM voice_participants"):
+				attempt := attempts.Add(1)
+				if attempt == 1 {
+					// Revoke viewer's channel access mid-flight during attempt 1.
+					checker.revoke(viewer, channelID)
+					if h := hubRef.Load(); h != nil {
+						h.RevalidateChannelSubscriptionsOnly(serverID, channelID)
+					}
+				}
+				return serverVoiceBootstrapCols, [][]driver.Value{{
+					serverID.String(), "Srv", channelID.String(), "Secret VC",
+					uuid.NewString(), "alice", "Alice", "",
+					false, false, false, false, false, false,
+					joinedAt, nil, nil, joinedAt,
+				}}, nil
+			case strings.Contains(query, "FROM dm_voice_participants"):
+				return dmVoiceBootstrapCols, nil, nil
+			default:
+				return nil, nil, errors.New("unexpected query")
+			}
+		})
+
+		hub := NewHub(db, nil)
+		hub.SetChannelPermissionChecker(checker)
+		hubRef.Store(hub)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
 		}
+
+		client := newTestGatingClient(hub, viewer, true)
+		client.beginVoiceBootstrap()
+		hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+
+		assert.Equal(t, int32(2), attempts.Load(), "must retry once after single mid-flight revocation")
+		assert.Equal(t, int32(0), disconnected.Load(), "clean retry must not disconnect client")
+		snap := decodeSnapshotFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Empty(t, snap.Data.ServerChannels, "retried snapshot must reflect post-revocation visibility")
 	})
 
-	checker := newStubVoiceVisibilityChecker()
-	checker.grant(viewer, channelID)
+	t.Run("persistent mid-flight revocations across 3 attempts fail closed and disconnect", func(t *testing.T) {
+		serverID := uuid.New()
+		channelID := uuid.New()
+		viewer := uuid.New()
 
-	hub := NewHub(db, nil)
-	hub.SetChannelPermissionChecker(checker)
-	var disconnected atomic.Int32
-	hub.customTextClientDisconnect = func(_ *Client) error {
-		disconnected.Add(1)
-		return nil
-	}
+		var attempts atomic.Int32
+		var hubRef atomic.Pointer[Hub]
+		db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			switch {
+			case strings.Contains(query, "FROM voice_participants"):
+				attempts.Add(1)
+				if h := hubRef.Load(); h != nil {
+					h.RevalidateChannelSubscriptionsOnly(serverID, channelID)
+				}
+				return serverVoiceBootstrapCols, [][]driver.Value{{
+					serverID.String(), "Srv", channelID.String(), "Secret VC",
+					uuid.NewString(), "alice", "Alice", "",
+					false, false, false, false, false, false,
+					joinedAt, nil, nil, joinedAt,
+				}}, nil
+			case strings.Contains(query, "FROM dm_voice_participants"):
+				return dmVoiceBootstrapCols, nil, nil
+			default:
+				return nil, nil, errors.New("unexpected query")
+			}
+		})
 
-	client := newTestGatingClient(hub, viewer, true)
-	client.beginVoiceBootstrap()
+		checker := newStubVoiceVisibilityChecker()
+		checker.grant(viewer, channelID)
+		hub := NewHub(db, nil)
+		hub.SetChannelPermissionChecker(checker)
+		hubRef.Store(hub)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+		client := newTestGatingClient(hub, viewer, true)
+		client.beginVoiceBootstrap()
 		hub.sendVoiceBootstrapSnapshots(context.Background(), client)
-	}()
 
-	<-entered
-	// Simulate mid-flight RBAC/membership revocation while bootstrap SQL is running.
-	hub.RevalidateChannelSubscriptionsOnly(serverID, channelID)
-	close(release)
-	<-done
+		assert.Equal(t, int32(maxVoiceBootstrapAuthRetries), attempts.Load(), "must exhaust bounded 3-attempt retry budget")
+		assert.Equal(t, int32(1), disconnected.Load(), "persistent revocation must disconnect client fail-closed")
+		assert.Empty(t, client.Send, "stale voice_roster_snapshot must not be delivered after persistent revocation")
+	})
 
-	assert.Equal(t, int32(1), disconnected.Load(), "mid-flight revocation must disconnect client fail-closed")
-	assert.Empty(t, client.Send, "stale voice_roster_snapshot must not be delivered after revocation")
+	t.Run("unrelated client unsubscribe and unrelated user or server revocations do not abort bootstrap", func(t *testing.T) {
+		serverA := uuid.New()
+		serverB := uuid.New()
+		chanA := uuid.New()
+		chanOther := uuid.New()
+		viewer := uuid.New()
+		otherUser := uuid.New()
+
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var attempts atomic.Int32
+		db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			switch {
+			case strings.Contains(query, "FROM voice_participants"):
+				attempts.Add(1)
+				entered <- struct{}{}
+				<-release
+				return serverVoiceBootstrapCols, [][]driver.Value{{
+					serverA.String(), "SrvA", chanA.String(), "Lounge",
+					uuid.NewString(), "alice", "Alice", "",
+					false, false, false, false, false, false,
+					joinedAt, nil, nil, joinedAt,
+				}}, nil
+			case strings.Contains(query, "FROM dm_voice_participants"):
+				return dmVoiceBootstrapCols, nil, nil
+			default:
+				return nil, nil, errors.New("unexpected query")
+			}
+		})
+
+		checker := newStubVoiceVisibilityChecker()
+		checker.grant(viewer, chanA)
+		hub := NewHub(db, nil)
+		hub.SetChannelPermissionChecker(checker)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+
+		client := newTestGatingClient(hub, viewer, true)
+		otherClient := newTestGatingClient(hub, otherUser, true)
+		hub.clients[otherClient.ID] = otherClient
+		hub.serverSubscriptions[serverB] = map[uuid.UUID]bool{otherClient.ID: true}
+		hub.dmSubscriptions[chanOther] = map[uuid.UUID]bool{otherClient.ID: true}
+
+		client.beginVoiceBootstrap()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+		}()
+
+		<-entered
+		// Unrelated client-initiated unsubscribes + unrelated server/user revocations:
+		hub.handleUnsubscribe(IncomingMessage{ClientID: otherClient.ID, Data: map[string]interface{}{"channel_id": chanOther.String()}})
+		hub.handleUnsubscribeServer(IncomingMessage{ClientID: otherClient.ID, Data: map[string]interface{}{"server_id": serverB.String()}})
+		hub.handleUnsubscribeDM(IncomingMessage{ClientID: otherClient.ID, Data: map[string]interface{}{"conversation_id": chanOther.String()}})
+		hub.RevalidateServerSubscriptions(serverB)
+		hub.evictServerSubscriber(serverA, otherUser)
+		close(release)
+		<-done
+
+		assert.Equal(t, int32(1), attempts.Load(), "unrelated unsubscribes and revocations must not trigger retry")
+		assert.Equal(t, int32(0), disconnected.Load(), "unrelated activity must not disconnect bootstrapping client")
+		snap := decodeSnapshotFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Contains(t, snap.Data.ServerChannels, chanA.String())
+	})
 }
 
 // TestVoiceBootstrapDeadlineTimeoutDisconnectsClientUnit proves SH-7: a context
@@ -1610,24 +1731,33 @@ func TestVoiceCountWorkerAndCatchupAuthAndGenerationFencesUnit(t *testing.T) {
 		clientID: client.ID,
 		counts:   map[string]int{serverA.String(): 2},
 		subGen:   oldSubGen,
-		authRev:  hub.currentVoiceAuthRevision(),
+		authSnap: hub.captureVoiceAuthRevSnapshot(viewer, []uuid.UUID{serverA, serverB}),
 	})
 	assert.Empty(t, client.Send, "catch-up with superseded voiceSubGen must be dropped")
 
-	// 4. Subscribe catch-up with stale authRev is discarded and re-triggers BroadcastServerVoiceCounts.
+	// 4. Subscribe catch-up with stale authSnap is discarded and re-triggers BroadcastServerVoiceCounts.
 	currentSubGen := client.voiceSubGen.Load()
-	oldAuthRev := hub.currentVoiceAuthRevision()
+	oldAuthSnap := hub.captureVoiceAuthRevSnapshot(viewer, []uuid.UUID{serverA, serverB})
 	hub.InvalidatePresenceAudiences()
 	hub.applyVoiceCountCatchup(voiceCountCatchup{
 		clientID: client.ID,
 		counts:   map[string]int{serverA.String(): 2},
 		subGen:   currentSubGen,
-		authRev:  oldAuthRev,
+		authSnap: oldAuthSnap,
 	})
-	assert.Empty(t, client.Send, "catch-up with stale authRev must be discarded")
+	assert.Empty(t, client.Send, "catch-up with stale authSnap must be discarded")
 	select {
 	case <-hub.voiceCountSignal:
 	default:
-		t.Fatal("stale authRev catch-up must reschedule BroadcastServerVoiceCounts")
+		t.Fatal("stale authSnap catch-up must reschedule BroadcastServerVoiceCounts")
 	}
+
+	// 5. Unrelated user eviction does NOT starve or discard viewer's count publication.
+	otherUser := uuid.New()
+	freshSnap := hub.snapshotServerVoiceCountTargets()
+	hub.evictServerSubscriber(serverB, otherUser)
+	hub.runServerVoiceCountWorker(context.Background(), freshSnap)
+	unaffected := decodeCountsFrame(t, readFrameWithTimeout(t, client, time.Second))
+	assert.Equal(t, 2, unaffected.Data.Counts[serverA.String()],
+		"unrelated user eviction must not discard or starve viewer's server_voice_counts")
 }

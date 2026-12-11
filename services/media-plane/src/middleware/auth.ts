@@ -10,7 +10,10 @@ import { isCanonicalEnforcementUUID } from '../lib/enforcementCommand.js';
 import { HANDSHAKE_USERNAME_MAX_CHARS } from '../lib/wireBounds.js';
 import type { SecurityEventInput } from '../lib/securityEvent.js';
 import type { TokenBucket } from '../lib/rateLimit.js';
-import { classifySocketDisconnectReason } from '../lib/disconnectClassification.js';
+import {
+  classifySocketDisconnectReason,
+  isForcedDisconnectForSocketData,
+} from '../lib/disconnectClassification.js';
 
 // CV-CAN-007: upper bound of a valid effective-permission bitfield. The
 // control-plane serializes it via strconv.FormatInt(int64(perms), 10) where
@@ -75,6 +78,8 @@ export interface AuthenticatedSocketData {
   rateBuckets?: Map<string, TokenBucket>;
   /** Set before server-initiated force-disconnect / auth revocation so disconnect classification resolves to 'forced'. */
   forcedDisconnect?: boolean;
+  /** Session-scoped forced-disconnect marker set before teardown awaits so same-socket successors are never poisoned. */
+  forcedDisconnectSessionGeneration?: string;
 }
 
 function verifySocketToken(token: string): JwtClaims & { exp: number } {
@@ -113,7 +118,7 @@ export function createVoiceAuthConnectionMiddleware(owner: VoiceAuthConnections,
       voiceConnections.set(socket, { owner, handle });
       const exact = handle;
       const close = (reason?: string) => {
-        const forced = Boolean(data.forcedDisconnect);
+        const forced = isForcedDisconnectForSocketData(data);
         let disconnectKind: 'explicit' | 'forced' | 'unclean';
         if (typeof reason === 'string') {
           disconnectKind = classifySocketDisconnectReason(reason, forced);

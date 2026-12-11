@@ -447,7 +447,10 @@ type Hub struct {
 	voiceCountPending       bool
 	voiceCountWg            sync.WaitGroup
 	voiceCountCoalesceDelay time.Duration
-	voiceAuthRev            atomic.Uint64
+	voiceGlobalAuthRev      atomic.Uint64
+	voiceAuthRevMu          sync.RWMutex
+	voiceUserAuthRev        map[uuid.UUID]uint64
+	voiceServerAuthRev      map[uuid.UUID]uint64
 	voiceCountDispatchGen   atomic.Uint64
 	voiceCountPublishMu     sync.Mutex
 	voiceCountLastGen       uint64
@@ -571,7 +574,7 @@ type voiceCountCatchup struct {
 	counts        map[string]int
 	failedServers map[string]bool
 	subGen        uint64
-	authRev       uint64
+	authSnap      voiceAuthRevSnapshot
 }
 
 type channelDeliveryKind uint8
@@ -1073,7 +1076,7 @@ func (h *Hub) RevalidateChannelSubscriptionsOnly(serverID, channelID uuid.UUID) 
 	if h == nil {
 		return
 	}
-	h.bumpVoiceAuthRevision()
+	h.bumpServerVoiceAuthRevision(serverID)
 	h.invalidateServerVoiceDeliveryChannel(serverID, channelID)
 	if h.revalidateChannel == nil {
 		return
@@ -1305,7 +1308,7 @@ func (h *Hub) RevalidateServerSubscriptions(serverID uuid.UUID) {
 	if h == nil {
 		return
 	}
-	h.bumpVoiceAuthRevision()
+	h.bumpServerVoiceAuthRevision(serverID)
 	h.invalidateServerVoiceDeliveryServer(serverID)
 	h.BroadcastServerVoiceCounts()
 	if h.revalidateServer == nil {
@@ -3305,7 +3308,6 @@ func (h *Hub) handleUnsubscribe(msg IncomingMessage) {
 	}
 
 	h.removeChannelSubscription(channelUUID, client)
-	h.bumpVoiceAuthRevision()
 
 	log.Printf("Client %s unsubscribed from channel %s", sanitizeLogValue(client.ID.String()), sanitizeLogValue(channelUUID.String()))
 }
@@ -3401,7 +3403,6 @@ func (h *Hub) handleUnsubscribeServer(msg IncomingMessage) {
 		if clients[client.ID] {
 			delete(clients, client.ID)
 			client.voiceSubGen.Add(1)
-			h.bumpVoiceAuthRevision()
 		}
 		if len(clients) == 0 {
 			delete(h.serverSubscriptions, serverUUID)
@@ -5021,7 +5022,7 @@ func (h *Hub) handleServerBroadcast(msg ServerBroadcastMessage) (admitted bool) 
 		return true
 	}
 	if isVoiceCountInvalidatingServerEvent(msg.Data.Type) {
-		h.bumpVoiceAuthRevision()
+		h.bumpServerVoiceAuthRevision(msg.ServerID)
 		h.BroadcastServerVoiceCounts()
 	}
 
@@ -5635,10 +5636,7 @@ func (h *Hub) handleUnsubscribeDM(msg IncomingMessage) {
 	}
 
 	if clients, ok := h.dmSubscriptions[convUUID]; ok {
-		if clients[msg.ClientID] {
-			delete(clients, msg.ClientID)
-			h.bumpVoiceAuthRevision()
-		}
+		delete(clients, msg.ClientID)
 		if len(clients) == 0 {
 			delete(h.dmSubscriptions, convUUID)
 		}
@@ -6059,6 +6057,7 @@ func (h *Hub) handleDMMessage(msg IncomingMessage) {
 	if err != nil {
 		if errors.Is(err, errDMNotParticipant) {
 			h.removeFromSubscriptionMap(h.dmSubscriptions, convUUID, client.ID)
+			h.bumpUserVoiceAuthRevision(client.UserID)
 			h.sendError(msg.ClientID, "Not a participant of this conversation")
 			return
 		}
@@ -6663,7 +6662,7 @@ func (h *Hub) deliverDMBroadcastToClient(
 	}
 	if !h.isCurrentDMParticipant(msg.ConversationID, client.UserID) {
 		delete(subscribers, client.ID)
-		h.bumpVoiceAuthRevision()
+		h.bumpUserVoiceAuthRevision(client.UserID)
 		return true
 	}
 	if isVoiceEvent {
@@ -6747,7 +6746,6 @@ func (h *Hub) BroadcastToDMParticipantsExceptContext(
 	if ctx == nil || ctx.Err() != nil || h.db == nil {
 		return false
 	}
-	h.bumpVoiceAuthRevision()
 	select {
 	case <-h.done:
 		return false
@@ -6971,7 +6969,7 @@ func (h *Hub) DisconnectUserContext(ctx context.Context, userID uuid.UUID) bool 
 // serverSubscriptions; callers reach it via BroadcastToServerAndPrune so the eviction
 // is ordered relative to server broadcasts. CV-CAN-027/028.
 func (h *Hub) evictServerSubscriber(serverID, userID uuid.UUID) {
-	h.bumpVoiceAuthRevision()
+	h.bumpUserVoiceAuthRevision(userID)
 	subscribers, ok := h.serverSubscriptions[serverID]
 	if !ok {
 		return
@@ -7355,7 +7353,7 @@ func (h *Hub) applyPresenceAudience(result presenceAudienceResult) {
 // the voice, active-presence and voice-presence reactions — for which a post-hoc
 // bump is all a reaction can offer.
 func (h *Hub) InvalidatePresenceAudiences() {
-	h.bumpVoiceAuthRevision()
+	h.bumpGlobalVoiceAuthRevision()
 	h.serverVoiceDeliveryMu.Lock()
 	defer h.serverVoiceDeliveryMu.Unlock()
 	h.presenceAuthzState.Add(1 << presenceAuthzEpochShift)
@@ -7397,7 +7395,6 @@ func (h *Hub) BeginAudienceRevocation() func() {
 	if h.audienceRevocationBeforeOpen != nil {
 		h.audienceRevocationBeforeOpen()
 	}
-	h.bumpVoiceAuthRevision()
 	h.serverVoiceDeliveryMu.Lock()
 	h.presenceAuthzState.Add(1<<presenceAuthzEpochShift | 1)
 	h.signalPresenceAuthzChangeLocked()
@@ -7405,7 +7402,6 @@ func (h *Hub) BeginAudienceRevocation() func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			h.bumpVoiceAuthRevision()
 			h.serverVoiceDeliveryMu.Lock()
 			h.presenceAuthzState.Add(^uint64(0))
 			h.signalPresenceAuthzChangeLocked()

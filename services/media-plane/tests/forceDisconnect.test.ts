@@ -18,6 +18,10 @@ import {
   type ForceDisconnectOptions,
   type ForceDisconnectRoomManager,
 } from '../src/lib/forceDisconnect.js';
+import {
+  classifySocketDisconnectReason,
+  isForcedDisconnectForSocketData,
+} from '../src/lib/disconnectClassification.js';
 import { logger } from '../src/lib/logger.js';
 import { releaseVoiceEnforcementSession } from '../src/lib/voiceEnforcementSession.js';
 import {
@@ -1396,8 +1400,72 @@ describe('credential-epoch ejection', () => {
 
     await expect(handler(command())).resolves.toMatchObject({ ok: true, userId, supersededCredentialEpoch });
     expect(socket.data.voiceEnforcementSession).toBe(successorSession);
+    expect(socket.data.forcedDisconnect).not.toBe(true);
+    expect(
+      classifySocketDisconnectReason('transport close', isForcedDisconnectForSocketData(socket.data))
+    ).toBe('unclean');
     expect(socket.emit).not.toHaveBeenCalled();
     expect(socket.disconnect).not.toHaveBeenCalled();
+  });
+
+  it('scopes pre-await forcedDisconnect marker to captured session so a same-socket successor stays unclean on transport drop (SH-12)', async () => {
+    const oldGeneration = '11111111-1111-4111-8111-111111111111';
+    const successorGeneration = '22222222-2222-4222-8222-222222222222';
+    const oldSession = {
+      sessionGeneration: oldGeneration,
+      nodeBootId: '33333333-3333-4333-8333-333333333333',
+      roomId: CHANNEL_ID,
+      roomKind: 'channel' as const,
+      userId: USER_ID,
+      credentialEpoch: 'epoch-1',
+      socketId: SOCKET_ID,
+    };
+    const successorSession = {
+      ...oldSession,
+      sessionGeneration: successorGeneration,
+    };
+    const socket = {
+      emit: vi.fn(),
+      disconnect: vi.fn(),
+      data: {
+        userId: USER_ID,
+        roomId: CHANNEL_ID,
+        credentialEpoch: 'epoch-1',
+        voiceEnforcementSession: oldSession,
+      } as Record<string, unknown>,
+    };
+    const io: ForceDisconnectIO = {
+      sockets: {
+        sockets: new Map([[SOCKET_ID, socket]]),
+        adapter: { rooms: new Map() },
+      },
+    };
+    let midAwaitOldSessionClassification: string | undefined;
+    const { rm } = makeRoomManager({
+      socketId: SOCKET_ID,
+      voiceEnforcementSessionGeneration: oldGeneration,
+    });
+    vi.mocked(rm.leaveRoomIfSocketOwned).mockImplementation(async () => {
+      // While the old session is still active mid-await, an organic transport drop
+      // MUST still classify as 'forced'.
+      midAwaitOldSessionClassification = classifySocketDisconnectReason(
+        'transport close',
+        isForcedDisconnectForSocketData(socket.data)
+      );
+      // Then a successor session takes over the same socket during the await.
+      socket.data.voiceEnforcementSession = successorSession;
+      return true;
+    });
+
+    await handleForceDisconnect(rm, io, CHANNEL_ID, USER_ID, undefined, REVOKED);
+
+    expect(midAwaitOldSessionClassification).toBe('forced');
+    expect(socket.emit).not.toHaveBeenCalled();
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(socket.data.forcedDisconnect).not.toBe(true);
+    expect(
+      classifySocketDisconnectReason('transport close', isForcedDisconnectForSocketData(socket.data))
+    ).toBe('unclean');
   });
 
   it('rejects malformed or same-epoch commands before touching room state', async () => {

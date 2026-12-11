@@ -58,7 +58,10 @@ import { createExpressErrorHandler } from './lib/expressErrorHandler.js';
 import { createOriginGate } from './lib/originGate.js';
 import { createAdmissionGate } from './lib/admissionGate.js';
 import { SecurityEventWriter } from './lib/securityEvent.js';
-import { classifySocketDisconnectReason } from './lib/disconnectClassification.js';
+import {
+  classifySocketDisconnectReason,
+  isForcedDisconnectForSocketData,
+} from './lib/disconnectClassification.js';
 import type { VoiceDisconnectKind } from './lib/disconnectClassification.js';
 import type { EmitSecurityEvent } from './lib/securityEvent.js';
 import {
@@ -2219,7 +2222,10 @@ async function main() {
 
     // ── disconnect ───────────────────────────────────────────────────
     socket.on('disconnect', async (reason) => {
-      const disconnectKind = classifySocketDisconnectReason(reason, Boolean(data.forcedDisconnect));
+      const disconnectKind = classifySocketDisconnectReason(
+        reason,
+        isForcedDisconnectForSocketData(data)
+      );
       logger.info('Client disconnected', {
         socketId: socket.id,
         userId: data.userId,

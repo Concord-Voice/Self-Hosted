@@ -115,6 +115,7 @@ export interface ForceDisconnectIO {
           roomId?: unknown;
           voiceEnforcementSession?: VoiceEnforcementSession;
           forcedDisconnect?: boolean;
+          forcedDisconnectSessionGeneration?: string;
         };
       }
     >;
@@ -351,7 +352,7 @@ async function removeExactVoiceEnforcementSession(
   }
 
   if (socket?.data && (provisionalExact || admittedExact || matchesLocalSession)) {
-    socket.data.forcedDisconnect = true;
+    socket.data.forcedDisconnectSessionGeneration = sessionGeneration;
   }
   const terminallyAbsent = await resolveExactVoiceSessionAbsence({
     roomManager,
@@ -897,10 +898,17 @@ function sweepStaleSockets(
  * a no-op if the user has neither session in the room (already left).
  */
 function markCapturedSocketsForced(
-  capturedSockets: Iterable<{ socket?: ForceDisconnectSocket }>
+  capturedSockets: Iterable<{
+    socket?: ForceDisconnectSocket;
+    session?: VoiceEnforcementSession;
+    sessionGeneration?: string;
+  }>
 ): void {
   for (const captured of capturedSockets) {
-    if (captured.socket?.data) captured.socket.data.forcedDisconnect = true;
+    const generation = captured.session?.sessionGeneration ?? captured.sessionGeneration;
+    if (captured.socket?.data && generation) {
+      captured.socket.data.forcedDisconnectSessionGeneration = generation;
+    }
   }
 }
 

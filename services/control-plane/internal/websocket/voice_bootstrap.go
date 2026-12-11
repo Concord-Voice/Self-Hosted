@@ -95,10 +95,18 @@ type voiceChannelOccupancy struct {
 	count     int
 }
 
+type voiceAuthRevSnapshot struct {
+	globalRev  uint64
+	userID     uuid.UUID
+	userRev    uint64
+	serverRevs map[uuid.UUID]uint64
+}
+
 type voiceCountClientTarget struct {
 	client            *Client
 	userID            uuid.UUID
 	subGen            uint64
+	userAuthRev       uint64
 	subscribedServers []uuid.UUID
 }
 
@@ -106,31 +114,137 @@ type voiceCountBroadcastSnapshot struct {
 	targets           []voiceCountClientTarget
 	serverSubscribers map[uuid.UUID][]uuid.UUID
 	dispatchGen       uint64
-	authRev           uint64
+	authSnap          voiceAuthRevSnapshot
 }
 
-func (h *Hub) currentVoiceAuthRevision() uint64 {
-	if h == nil {
-		return 0
-	}
-	return h.voiceAuthRev.Load()
-}
+const maxVoiceBootstrapAuthRetries = 3
 
-func (h *Hub) bumpVoiceAuthRevision() {
+func (h *Hub) bumpGlobalVoiceAuthRevision() {
 	if h == nil {
 		return
 	}
-	h.voiceAuthRev.Add(1)
+	h.voiceGlobalAuthRev.Add(1)
 }
 
-func (h *Hub) voiceAuthRevisionMatches(startRev uint64) bool {
+func (h *Hub) bumpUserVoiceAuthRevision(userID uuid.UUID) {
+	if h == nil || userID == uuid.Nil {
+		return
+	}
+	h.voiceAuthRevMu.Lock()
+	if h.voiceUserAuthRev == nil {
+		h.voiceUserAuthRev = make(map[uuid.UUID]uint64)
+	}
+	h.voiceUserAuthRev[userID]++
+	h.voiceAuthRevMu.Unlock()
+}
+
+func (h *Hub) bumpServerVoiceAuthRevision(serverID uuid.UUID) {
+	if h == nil || serverID == uuid.Nil {
+		return
+	}
+	h.voiceAuthRevMu.Lock()
+	if h.voiceServerAuthRev == nil {
+		h.voiceServerAuthRev = make(map[uuid.UUID]uint64)
+	}
+	h.voiceServerAuthRev[serverID]++
+	h.voiceAuthRevMu.Unlock()
+}
+
+func (h *Hub) currentUserVoiceAuthRevision(userID uuid.UUID) uint64 {
+	if h == nil || userID == uuid.Nil {
+		return 0
+	}
+	h.voiceAuthRevMu.RLock()
+	rev := h.voiceUserAuthRev[userID]
+	h.voiceAuthRevMu.RUnlock()
+	return rev
+}
+
+func (h *Hub) captureVoiceAuthRevSnapshot(userID uuid.UUID, serverIDs []uuid.UUID) voiceAuthRevSnapshot {
+	if h == nil {
+		return voiceAuthRevSnapshot{}
+	}
+	snap := voiceAuthRevSnapshot{
+		globalRev: h.voiceGlobalAuthRev.Load(),
+		userID:    userID,
+	}
+	h.voiceAuthRevMu.RLock()
+	if userID != uuid.Nil {
+		snap.userRev = h.voiceUserAuthRev[userID]
+	}
+	if serverIDs != nil {
+		snap.serverRevs = make(map[uuid.UUID]uint64, len(serverIDs))
+		for _, sid := range serverIDs {
+			snap.serverRevs[sid] = h.voiceServerAuthRev[sid]
+		}
+	} else if len(h.voiceServerAuthRev) > 0 {
+		snap.serverRevs = make(map[uuid.UUID]uint64, len(h.voiceServerAuthRev))
+		for sid, rev := range h.voiceServerAuthRev {
+			snap.serverRevs[sid] = rev
+		}
+	}
+	h.voiceAuthRevMu.RUnlock()
+	return snap
+}
+
+func (h *Hub) voiceAuthSnapshotMatches(snap voiceAuthRevSnapshot, serverIDs []uuid.UUID) bool {
 	if h == nil {
 		return true
 	}
-	if h.presenceAuthzState.Load()&presenceAuthzOpenMask != 0 {
+	if h.voiceGlobalAuthRev.Load() != snap.globalRev {
 		return false
 	}
-	return h.voiceAuthRev.Load() == startRev
+	h.voiceAuthRevMu.RLock()
+	defer h.voiceAuthRevMu.RUnlock()
+	if snap.userID != uuid.Nil && h.voiceUserAuthRev[snap.userID] != snap.userRev {
+		return false
+	}
+	for _, sid := range serverIDs {
+		if h.voiceServerAuthRev[sid] != snap.serverRevs[sid] {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Hub) voiceCountTargetAuthMatches(target voiceCountClientTarget, authSnap voiceAuthRevSnapshot) bool {
+	if h == nil {
+		return true
+	}
+	if h.voiceGlobalAuthRev.Load() != authSnap.globalRev {
+		return false
+	}
+	h.voiceAuthRevMu.RLock()
+	defer h.voiceAuthRevMu.RUnlock()
+	if h.voiceUserAuthRev[target.userID] != target.userAuthRev {
+		return false
+	}
+	for _, sid := range target.subscribedServers {
+		if h.voiceServerAuthRev[sid] != authSnap.serverRevs[sid] {
+			return false
+		}
+	}
+	return true
+}
+
+func collectBootstrapObservedServers(rows []serverVoiceRosterRow) []uuid.UUID {
+	if len(rows) == 0 {
+		return nil
+	}
+	seen := make(map[uuid.UUID]struct{}, len(rows))
+	servers := make([]uuid.UUID, 0, len(rows))
+	for _, row := range rows {
+		sid, err := uuid.Parse(row.serverID)
+		if err != nil {
+			continue
+		}
+		if _, ok := seen[sid]; ok {
+			continue
+		}
+		seen[sid] = struct{}{}
+		servers = append(servers, sid)
+	}
+	return servers
 }
 
 func isVoiceBootstrapBufferedEventType(eventType string) bool {
@@ -422,10 +536,11 @@ func (h *Hub) buildVoiceRosterSnapshotFrame(
 // then atomically flushes [voice_roster_snapshot (v2-only), server_voice_counts,
 // ...voiceBootstrapQueue] and disarms voiceBootstrapActive.
 //
-// Captures the hub's voiceAuthRev BEFORE querying and verifies it atomically
-// under sendMu + voiceBootstrapMu before delivery; any mid-flight permission or
-// membership revocation or deadline timeout fails closed and disconnects the
-// client so it reconnects for a fresh authorized snapshot.
+// Captures viewer/server/global authorization revisions BEFORE querying and
+// verifies them atomically under sendMu + voiceBootstrapMu before delivery.
+// On a mid-flight authorization revocation affecting this viewer or its observed
+// servers, retries up to maxVoiceBootstrapAuthRetries times with fresh DB/RBAC
+// state before failing closed and disconnecting the client.
 func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 	if client == nil {
 		return
@@ -442,19 +557,33 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 		client.finishVoiceBootstrapWithoutSnapshot(ctx)
 		return
 	}
-
-	startAuthRev := h.currentVoiceAuthRevision()
-	serverRows, distinctChannelIDs, err := h.queryBootstrapServerVoiceRows(ctx, client.UserID)
-	if err != nil {
+	for attempt := 0; attempt < maxVoiceBootstrapAuthRetries; attempt++ {
 		if ctx.Err() != nil {
 			client.failVoiceBootstrapAndDisconnect()
 			return
 		}
+		delivered, authMismatch := h.attemptVoiceBootstrapSnapshot(ctx, client)
+		if delivered || !authMismatch {
+			return
+		}
+	}
+	client.failVoiceBootstrapAndDisconnect()
+}
+
+func (h *Hub) attemptVoiceBootstrapSnapshot(ctx context.Context, client *Client) (bool, bool) {
+	startAuthSnap := h.captureVoiceAuthRevSnapshot(client.UserID, nil)
+	serverRows, distinctChannelIDs, err := h.queryBootstrapServerVoiceRows(ctx, client.UserID)
+	if err != nil {
+		if ctx.Err() != nil {
+			client.failVoiceBootstrapAndDisconnect()
+			return false, false
+		}
 		log.Printf("[hub] failed to query server voice bootstrap rows: %T", err)
 		client.finishVoiceBootstrapWithoutSnapshot(ctx)
-		return
+		return false, false
 	}
 
+	observedServers := collectBootstrapObservedServers(serverRows)
 	visibleChannels := h.filterVisibleBootstrapServerChannels(ctx, client.UserID, distinctChannelIDs)
 	srvSummary := summarizeBootstrapServerVoiceRows(serverRows, visibleChannels)
 
@@ -464,11 +593,11 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 		snapshotBytes, canceled, built = h.buildVoiceRosterSnapshotFrame(ctx, client.UserID, srvSummary)
 		if canceled {
 			client.failVoiceBootstrapAndDisconnect()
-			return
+			return false, false
 		}
 		if !built {
 			client.finishVoiceBootstrapWithoutSnapshot(ctx)
-			return
+			return false, false
 		}
 	}
 
@@ -481,11 +610,11 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 	if err != nil {
 		log.Printf("[hub] failed to marshal server_voice_counts bootstrap frame: %T", err)
 		client.finishVoiceBootstrapWithoutSnapshot(ctx)
-		return
+		return false, false
 	}
 
-	client.completeVoiceBootstrapWithAuth(ctx, snapshotBytes, countsBytes, func() bool {
-		return h.voiceAuthRevisionMatches(startAuthRev)
+	return client.completeVoiceBootstrapWithAuth(ctx, snapshotBytes, countsBytes, func() bool {
+		return h.voiceAuthSnapshotMatches(startAuthSnap, observedServers)
 	})
 }
 
@@ -935,10 +1064,13 @@ func (h *Hub) snapshotServerVoiceCountTargets() voiceCountBroadcastSnapshot {
 
 	targets := make([]voiceCountClientTarget, 0, len(perClient))
 	for _, target := range perClient {
+		target.userAuthRev = h.currentUserVoiceAuthRevision(target.userID)
 		targets = append(targets, *target)
 	}
 	serverSubscribers := make(map[uuid.UUID][]uuid.UUID, len(serverUserSets))
+	subscribedServerIDs := make([]uuid.UUID, 0, len(serverUserSets))
 	for serverID, userSet := range serverUserSets {
+		subscribedServerIDs = append(subscribedServerIDs, serverID)
 		users := make([]uuid.UUID, 0, len(userSet))
 		for userID := range userSet {
 			users = append(users, userID)
@@ -950,7 +1082,7 @@ func (h *Hub) snapshotServerVoiceCountTargets() voiceCountBroadcastSnapshot {
 		targets:           targets,
 		serverSubscribers: serverSubscribers,
 		dispatchGen:       h.voiceCountDispatchGen.Add(1),
-		authRev:           h.currentVoiceAuthRevision(),
+		authSnap:          h.captureVoiceAuthRevSnapshot(uuid.Nil, subscribedServerIDs),
 	}
 }
 
@@ -1125,7 +1257,7 @@ func marshalFilteredServerVoiceCounts(
 
 func (h *Hub) publishServerVoiceCountTargets(
 	snapshot voiceCountBroadcastSnapshot,
-	startAuthRev uint64,
+	authSnap voiceAuthRevSnapshot,
 	visibleCountsByServer map[uuid.UUID]map[uuid.UUID]int,
 	failedServers map[uuid.UUID]bool,
 ) {
@@ -1134,7 +1266,7 @@ func (h *Hub) publishServerVoiceCountTargets(
 		h.voiceCountPublishMu.Unlock()
 		return
 	}
-	if !h.voiceAuthRevisionMatches(startAuthRev) {
+	if h.voiceGlobalAuthRev.Load() != authSnap.globalRev {
 		h.voiceCountPublishMu.Unlock()
 		h.BroadcastServerVoiceCounts()
 		return
@@ -1146,9 +1278,9 @@ func (h *Hub) publishServerVoiceCountTargets(
 	payloadCache := make(map[string][]byte, len(snapshot.targets))
 	needsReschedule := false
 	for _, target := range snapshot.targets {
-		if !h.voiceAuthRevisionMatches(startAuthRev) {
+		if !h.voiceCountTargetAuthMatches(target, authSnap) {
 			needsReschedule = true
-			break
+			continue
 		}
 		if target.client.voiceSubGen.Load() != target.subGen {
 			continue
@@ -1169,15 +1301,15 @@ func (h *Hub) publishServerVoiceCountTargets(
 //     (FilterVisibleUsersForChannelsFresh) against PermViewVoiceChannels.
 //  3. Fails closed: omits any occupied server whose RBAC lookup is unavailable
 //     or errored.
-//  4. Verifies dispatch generation, voiceAuthRev, and per-client subscription
-//     generation before enqueueing deduplicated JSON payloads.
+//  4. Verifies dispatch generation, scoped authorization revisions, and
+//     per-client subscription generation before enqueueing deduplicated JSON.
 func (h *Hub) runServerVoiceCountWorker(ctx context.Context, snapshot voiceCountBroadcastSnapshot) {
 	if h.db == nil || len(snapshot.targets) == 0 {
 		return
 	}
-	startAuthRev := snapshot.authRev
+	authSnap := snapshot.authSnap
 	if snapshot.dispatchGen == 0 {
-		startAuthRev = h.currentVoiceAuthRevision()
+		authSnap = h.captureVoiceAuthRevSnapshot(uuid.Nil, nil)
 	}
 	occupancyByServer, err := h.queryVoiceChannelOccupancy(ctx)
 	if err != nil {
@@ -1189,7 +1321,7 @@ func (h *Hub) runServerVoiceCountWorker(ctx context.Context, snapshot voiceCount
 	visibleCountsByServer, failedServers := h.resolveVisibleServerVoiceCounts(
 		ctx, occupancyByServer, snapshot.serverSubscribers,
 	)
-	h.publishServerVoiceCountTargets(snapshot, startAuthRev, visibleCountsByServer, failedServers)
+	h.publishServerVoiceCountTargets(snapshot, authSnap, visibleCountsByServer, failedServers)
 }
 
 // broadcastServerVoiceCounts executes one RBAC-filtered voice-count broadcast
@@ -1287,7 +1419,7 @@ func (h *Hub) dispatchSubscribedVoiceCountsWithGen(
 		return
 	}
 	done := h.done
-	startAuthRev := h.currentVoiceAuthRevision()
+	startAuthSnap := h.captureVoiceAuthRevSnapshot(userID, subscribedServers)
 	h.voiceCountWg.Add(1)
 	go func() {
 		defer h.voiceCountWg.Done()
@@ -1305,7 +1437,7 @@ func (h *Hub) dispatchSubscribedVoiceCountsWithGen(
 		}
 		occupancyByServer, _ := v.(map[uuid.UUID][]voiceChannelOccupancy)
 		counts, failedServers := h.filterSubscribedVoiceCounts(ctx, userID, subscribedServers, occupancyByServer)
-		if !h.voiceAuthRevisionMatches(startAuthRev) {
+		if !h.voiceAuthSnapshotMatches(startAuthSnap, subscribedServers) {
 			h.BroadcastServerVoiceCounts()
 			return
 		}
@@ -1316,11 +1448,21 @@ func (h *Hub) dispatchSubscribedVoiceCountsWithGen(
 			counts:        counts,
 			failedServers: failedServers,
 			subGen:        subGen,
-			authRev:       startAuthRev,
+			authSnap:      startAuthSnap,
 		}:
 		case <-done:
 		}
 	}()
+}
+
+func (h *Hub) clientSubscribedServers(clientID uuid.UUID) []uuid.UUID {
+	var servers []uuid.UUID
+	for serverID, subs := range h.serverSubscriptions {
+		if subs[clientID] {
+			servers = append(servers, serverID)
+		}
+	}
+	return servers
 }
 
 // applyVoiceCountCatchup delivers the RBAC-filtered voice-count catch-up to the
@@ -1334,16 +1476,14 @@ func (h *Hub) applyVoiceCountCatchup(c voiceCountCatchup) {
 	if client.voiceSubGen.Load() != c.subGen {
 		return // superseded by a newer subscribe/unsubscribe
 	}
-	if !h.voiceAuthRevisionMatches(c.authRev) {
+	currentServers := h.clientSubscribedServers(c.clientID)
+	if !h.voiceAuthSnapshotMatches(c.authSnap, currentServers) {
 		h.BroadcastServerVoiceCounts()
 		return
 	}
 
 	counts := make(map[string]int)
-	for serverID, subs := range h.serverSubscriptions {
-		if !subs[c.clientID] {
-			continue
-		}
+	for _, serverID := range currentServers {
 		sid := serverID.String()
 		if c.failedServers != nil && c.failedServers[sid] {
 			continue

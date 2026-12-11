@@ -947,3 +947,88 @@ func TestDMVoiceHeartbeatReclaimsSoftDisconnectedParticipantWithReclaimedTrue(t 
 	assert.Equal(t, true, reclaimFrame.Data["reclaimed"],
 		"DM heartbeat reclaim of soft-disconnected peer must emit reclaimed=true")
 }
+
+func TestDMVoiceFreshJoinAfterSoftDisconnectExpiryBeforeReaper(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+
+	peerA := ts.CreateTestUser(t, "sp_dmexp_peera")
+	peerB := ts.CreateTestUser(t, "sp_dmexp_peerb")
+	_, err := ts.DB.Exec(`
+		INSERT INTO friendships (requester_id, addressee_id, status)
+		VALUES ($1, $2, 'accepted')
+	`, peerA.ID, peerB.ID)
+	require.NoError(t, err)
+	convID := ts.CreateDMConversation(t, peerA.ID, peerB.ID)
+	convUUID := uuid.MustParse(convID)
+	callID := uuid.New()
+
+	require.NoError(t, dm.RefreshDMVoiceCallLease(
+		context.Background(), ts.Redis,
+		dm.VoiceCallLease{
+			ConversationID: convUUID,
+			CallID:         callID,
+			CallerUserID:   uuid.MustParse(peerA.ID),
+		},
+		dm.DMVoiceCallLeaseTTL,
+		true,
+	))
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": convID,
+		"callId":    callID.String(),
+		"userId":    peerA.ID,
+		"username":  peerA.Username,
+		"timestamp": base.Format(time.RFC3339Nano),
+	}))
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": convID,
+		"callId":    callID.String(),
+		"userId":    peerB.ID,
+		"username":  peerB.Username,
+		"timestamp": base.Add(time.Second).Format(time.RFC3339Nano),
+	}))
+
+	uncleanA := base.Add(2 * time.Second)
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      convID,
+		"callId":         callID.String(),
+		"userId":         peerA.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      uncleanA.Format(time.RFC3339Nano),
+	}))
+
+	// Expire Peer A's soft-disconnect grace window WITHOUT running the reaper.
+	_, err = ts.DB.Exec(`
+		UPDATE dm_voice_participants
+		SET disconnect_expires_at = clock_timestamp() - INTERVAL '1 second'
+		WHERE conversation_id = $1 AND user_id = $2
+	`, convID, peerA.ID)
+	require.NoError(t, err)
+
+	peerBV2Conn := connectSoftPresenceWSClient(t, ts, peerB, true)
+	synchronizeVoiceWireClient(t, peerBV2Conn)
+
+	// Fresh DM voice.joined after expiry MUST clear the expired soft-disconnect
+	// row and broadcast joined with reclaimed omitted/false (NOT a grace reclaim).
+	freshJoinAt := uncleanA.Add(2 * time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": convID,
+		"callId":    callID.String(),
+		"userId":    peerA.ID,
+		"username":  peerA.Username,
+		"timestamp": freshJoinAt.Format(time.RFC3339Nano),
+	}))
+
+	discAfter, expAfter, _ := queryDMVoiceSoftDisconnectTimes(t, ts.DB, convID, peerA.ID)
+	assert.False(t, discAfter.Valid, "fresh DM join after expiry must clear disconnected_at")
+	assert.False(t, expAfter.Valid, "fresh DM join after expiry must clear disconnect_expires_at")
+
+	joinedFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "joined", peerA.ID)
+	assert.Equal(t, convID, joinedFrame.Data["conversation_id"])
+	assert.Equal(t, callID.String(), joinedFrame.Data["call_id"])
+	reclaimedVal, hasReclaimed := joinedFrame.Data["reclaimed"]
+	assert.False(t, hasReclaimed && reclaimedVal == true,
+		"fresh DM join after soft-disconnect expiry must NOT set reclaimed=true")
+}
