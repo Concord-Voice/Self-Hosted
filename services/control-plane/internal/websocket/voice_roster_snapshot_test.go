@@ -1924,6 +1924,50 @@ func TestVoiceBootstrapAuthRevocationFenceUnit(t *testing.T) {
 		assert.Empty(t, counts.Data.Counts, "rebuilt bootstrap counts must be empty")
 		assert.Empty(t, client.Send, "stale pre-revocation buffered server_voice_counts frame must be discarded")
 	})
+
+	t.Run("SQL error fallback after mid-flight revocation discards pre-revocation buffered frames and disconnects", func(t *testing.T) {
+		serverID := uuid.New()
+		secretVC := uuid.New()
+		viewer := uuid.New()
+
+		var hubRef atomic.Pointer[Hub]
+		var clientRef atomic.Pointer[Client]
+		preRevDelta, err := json.Marshal(OutgoingMessage{
+			Type: "voice_state_update",
+			Data: map[string]interface{}{
+				"channel_id": secretVC.String(),
+				"user_id":    uuid.NewString(),
+				"action":     "joined",
+			},
+		})
+		require.NoError(t, err)
+
+		db := openVoiceRosterStubDB(t, func(_ context.Context, _ string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			if c := clientRef.Load(); c != nil {
+				require.True(t, c.enqueueVoiceOutboundForServer(serverID, preRevDelta))
+			}
+			if h := hubRef.Load(); h != nil {
+				h.RevalidateChannelSubscriptionsOnly(serverID, secretVC)
+			}
+			return nil, nil, errors.New("transient sql query failure")
+		})
+
+		hub := NewHub(db, nil)
+		hubRef.Store(hub)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+
+		client := newTestGatingClient(hub, viewer, true)
+		clientRef.Store(client)
+		client.beginVoiceBootstrap()
+		hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+
+		assert.Equal(t, int32(1), disconnected.Load(), "SQL-error fallback after revocation must disconnect fail-closed")
+		assert.Empty(t, client.Send, "pre-revocation buffered frame must never be flushed on SQL-error fallback")
+	})
 }
 
 // TestVoiceBootstrapDeadlineTimeoutDisconnectsClientUnit proves SH-7: a context

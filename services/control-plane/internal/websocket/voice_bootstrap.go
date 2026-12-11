@@ -564,7 +564,7 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 		return
 	}
 	if h.db == nil {
-		client.finishVoiceBootstrapWithoutSnapshot(ctx)
+		h.finishVoiceBootstrapFallback(ctx, client, h.prepareVoiceBootstrapAttemptAuth(client, false), nil)
 		return
 	}
 	for attempt := 0; attempt < maxVoiceBootstrapAuthRetries; attempt++ {
@@ -578,6 +578,21 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 		}
 	}
 	client.failVoiceBootstrapAndDisconnect()
+}
+
+func (h *Hub) finishVoiceBootstrapFallback(
+	ctx context.Context,
+	client *Client,
+	startAuthSnap voiceAuthRevSnapshot,
+	observedServers []uuid.UUID,
+) {
+	_, authMismatch := client.completeVoiceBootstrapWithAuth(ctx, nil, nil, func(bufferedServers []uuid.UUID) bool {
+		return h.voiceAuthSnapshotMatches(startAuthSnap, observedServers) &&
+			h.voiceAuthSnapshotMatches(startAuthSnap, bufferedServers)
+	})
+	if authMismatch {
+		client.failVoiceBootstrapAndDisconnect()
+	}
 }
 
 func (h *Hub) prepareVoiceBootstrapAttemptAuth(client *Client, isRetry bool) voiceAuthRevSnapshot {
@@ -601,7 +616,7 @@ func (h *Hub) attemptVoiceBootstrapSnapshot(ctx context.Context, client *Client,
 			return false, false
 		}
 		log.Printf("[hub] failed to query server voice bootstrap rows: %T", err)
-		client.finishVoiceBootstrapWithoutSnapshot(ctx)
+		h.finishVoiceBootstrapFallback(ctx, client, startAuthSnap, nil)
 		return false, false
 	}
 
@@ -618,7 +633,7 @@ func (h *Hub) attemptVoiceBootstrapSnapshot(ctx context.Context, client *Client,
 			return false, false
 		}
 		if !built {
-			client.finishVoiceBootstrapWithoutSnapshot(ctx)
+			h.finishVoiceBootstrapFallback(ctx, client, startAuthSnap, observedServers)
 			return false, false
 		}
 	}
@@ -631,7 +646,7 @@ func (h *Hub) attemptVoiceBootstrapSnapshot(ctx context.Context, client *Client,
 	})
 	if err != nil {
 		log.Printf("[hub] failed to marshal server_voice_counts bootstrap frame: %T", err)
-		client.finishVoiceBootstrapWithoutSnapshot(ctx)
+		h.finishVoiceBootstrapFallback(ctx, client, startAuthSnap, observedServers)
 		return false, false
 	}
 

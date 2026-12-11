@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -617,16 +618,11 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	}))
 	assert.Equal(t, int32(0), disconnects.Load(), "DM unclean soft-disconnect must not disconnect Rich Presence clients")
 
-	discAt, expAt, eventAt := queryDMVoiceSoftDisconnectTimes(t, ts.DB, convID, peerA.ID)
+	discAt, expAt, _ := queryDMVoiceSoftDisconnectTimes(t, ts.DB, convID, peerA.ID)
 	require.True(t, discAt.Valid)
 	require.True(t, expAt.Valid)
 	assert.Equal(t, 60*time.Second, expAt.Time.Sub(discAt.Time))
 
-	softFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "soft_disconnected", peerA.ID)
-	assert.Equal(t, convID, softFrame.Data["conversation_id"])
-	assert.Equal(t, callID.String(), softFrame.Data["call_id"])
-	assert.Equal(t, "soft_disconnected", softFrame.Data["connection_state"])
-	assert.Equal(t, float64(eventAt.UTC().UnixMicro()), softFrame.Data["event_ts_us"])
 	// Verify peerBLegacyConn never receives dm_voice_state_update(soft_disconnected)
 	// before ClearPrivateCall's privacy clear-then-close finishes.
 	require.NoError(t, peerBLegacyConn.SetReadDeadline(time.Now().Add(2*time.Second)))
@@ -643,9 +639,14 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	}
 
 	// Reconnect peerB's v2 WS observer after ClearPrivateCall's expected
-	// privacy-clear close so we verify room_empty arrives cleanly with 0
-	// replica-wide DisconnectAllRichPresenceClients() calls.
+	// privacy-clear close and verify voice_roster_snapshot + subsequent room_empty.
 	peerBV2Observer := connectSoftPresenceWSClient(t, ts, peerB, true)
+	snapAfterSoft := waitForVoiceWireType(t, peerBV2Observer, "voice_roster_snapshot")
+	dmCallsMap, ok := snapAfterSoft.Data["dm_calls"].(map[string]interface{})
+	require.True(t, ok)
+	dmEntryMap, ok := dmCallsMap[convID].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, callID.String(), dmEntryMap["call_id"])
 	synchronizeVoiceWireClient(t, peerBV2Observer)
 
 	// Heartbeat listing only active Peer B MUST preserve Peer A's soft-disconnected row.
@@ -836,6 +837,81 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 		var payload presence.PrivateCallPayload
 		require.NoError(t, json.Unmarshal(state.Payload, &payload))
 		assert.Equal(t, 3, payload.ParticipantCount)
+	}
+}
+
+func TestGroupDMVoiceSoftPresenceBroadcastsLiveSoftDisconnected(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+
+	peerA := ts.CreateTestUser(t, "sp_gdmlive_peera")
+	peerB := ts.CreateTestUser(t, "sp_gdmlive_peerb")
+	observer := ts.CreateTestUser(t, "sp_gdmlive_obs")
+	convID := ts.CreateGroupDMConversation(t, peerA.ID, peerB.ID, observer.ID)
+	callID := uuid.New()
+
+	_, err := ts.DB.Exec(`
+		INSERT INTO user_presence_settings (user_id, master_enabled, private_call_tier, private_call_show_details)
+		VALUES ($1, TRUE, $4, TRUE), ($2, TRUE, $4, TRUE), ($3, TRUE, $4, TRUE)
+	`, peerA.ID, peerB.ID, observer.ID, presence.TierOff)
+	require.NoError(t, err)
+
+	require.NoError(t, dm.RefreshDMVoiceCallLease(
+		context.Background(), ts.Redis,
+		dm.VoiceCallLease{
+			ConversationID: uuid.MustParse(convID),
+			CallID:         callID,
+			CallerUserID:   uuid.MustParse(peerA.ID),
+		},
+		dm.DMVoiceCallLeaseTTL,
+		true,
+	))
+
+	// Observer is a Group DM participant not in the voice call (so not in Peer A's
+	// Private Call Rich Presence audience and never disconnected by privacy clear).
+	obsV2Conn := connectSoftPresenceWSClient(t, ts, observer, true)
+	obsLegacyConn := connectSoftPresenceWSClient(t, ts, observer, false)
+	synchronizeVoiceWireClient(t, obsV2Conn)
+	synchronizeVoiceWireClient(t, obsLegacyConn)
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+	for idx, u := range []testhelpers.TestUser{peerA, peerB} {
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": convID,
+			"callId":    callID.String(),
+			"userId":    u.ID,
+			"username":  u.Username,
+			"timestamp": base.Add(time.Duration(idx) * time.Second).Format(time.RFC3339Nano),
+		}))
+	}
+	waitForVoiceStateAction(t, obsV2Conn, "dm_voice_state_update", "joined", peerB.ID)
+
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      convID,
+		"callId":         callID.String(),
+		"userId":         peerA.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      base.Add(4 * time.Second).Format(time.RFC3339Nano),
+	}))
+
+	_, _, eventAt := queryDMVoiceSoftDisconnectTimes(t, ts.DB, convID, peerA.ID)
+	softFrame := waitForVoiceStateAction(t, obsV2Conn, "dm_voice_state_update", "soft_disconnected", peerA.ID)
+	assert.Equal(t, convID, softFrame.Data["conversation_id"])
+	assert.Equal(t, callID.String(), softFrame.Data["call_id"])
+	assert.Equal(t, "soft_disconnected", softFrame.Data["connection_state"])
+	assert.Equal(t, float64(eventAt.UTC().UnixMicro()), softFrame.Data["event_ts_us"])
+	assert.NotEmpty(t, softFrame.Data["disconnected_at"])
+	assert.NotEmpty(t, softFrame.Data["disconnect_expires_at"])
+	require.NoError(t, obsLegacyConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for {
+		var env voiceWireEnvelope
+		if readErr := obsLegacyConn.ReadJSON(&env); readErr != nil {
+			break
+		}
+		if env.Type == "dm_voice_state_update" {
+			action, _ := env.Data["action"].(string)
+			require.NotEqual(t, "soft_disconnected", action, "legacy Group DM observer must not receive soft_disconnected")
+		}
 	}
 }
 
@@ -1221,12 +1297,13 @@ func TestTwoReplicaHubsConvergeSoftDisconnectBroadcasts(t *testing.T) {
 	// 2. DM call multi-replica unclean disconnect convergence.
 	peerA := ts.CreateTestUser(t, "sp_rep_dm_peera")
 	peerB := ts.CreateTestUser(t, "sp_rep_dm_peerb")
+	dmObserver := ts.CreateTestUser(t, "sp_rep_dm_obs")
+	convID := ts.CreateGroupDMConversation(t, peerA.ID, peerB.ID, dmObserver.ID)
 	_, err := ts.DB.Exec(`
-		INSERT INTO friendships (requester_id, addressee_id, status)
-		VALUES ($1, $2, 'accepted')
-	`, peerA.ID, peerB.ID)
+		INSERT INTO user_presence_settings (user_id, master_enabled, private_call_tier, private_call_show_details)
+		VALUES ($1, TRUE, $4, TRUE), ($2, TRUE, $4, TRUE), ($3, TRUE, $4, TRUE)
+	`, peerA.ID, peerB.ID, dmObserver.ID, presence.TierOff)
 	require.NoError(t, err)
-	convID := ts.CreateDMConversation(t, peerA.ID, peerB.ID)
 	callID := uuid.New()
 	require.NoError(t, dm.RefreshDMVoiceCallLease(
 		context.Background(), ts.Redis,
@@ -1239,8 +1316,8 @@ func TestTwoReplicaHubsConvergeSoftDisconnectBroadcasts(t *testing.T) {
 		true,
 	))
 
-	dmWinnerConn := connectSoftPresenceWSClient(t, ts, peerB, true)
-	dmLoserConn := connectSoftPresenceReplicaWSClient(t, ts, replicaURL, peerB)
+	dmWinnerConn := connectSoftPresenceWSClient(t, ts, dmObserver, true)
+	dmLoserConn := connectSoftPresenceReplicaWSClient(t, ts, replicaURL, dmObserver)
 	synchronizeVoiceWireClient(t, dmWinnerConn)
 	synchronizeVoiceWireClient(t, dmLoserConn)
 
@@ -1285,6 +1362,19 @@ func TestTwoReplicaHubsConvergeSoftDisconnectBroadcasts(t *testing.T) {
 
 	// Also verify 2-replica server heartbeat reclaim replay preserves reclaimed=true
 	// and lifecycleEventAt so the losing replica emits joined(reclaimed=true) to its local Hub.
+	// Reconnect fresh server WS observers because ClearServerVoice in step 1 closes
+	// Rich Presence viewers via DeliverRichPresenceClearsThenDisconnect.
+	srvWinnerConn := connectSoftPresenceWSClient(t, ts, owner, true)
+	srvLoserConn := connectSoftPresenceReplicaWSClient(t, ts, replicaURL, owner)
+	require.NoError(t, srvWinnerConn.WriteJSON(map[string]interface{}{
+		"type": "subscribe_server", "data": map[string]interface{}{"server_id": serverID},
+	}))
+	require.NoError(t, srvLoserConn.WriteJSON(map[string]interface{}{
+		"type": "subscribe_server", "data": map[string]interface{}{"server_id": serverID},
+	}))
+	synchronizeVoiceWireClient(t, srvWinnerConn)
+	synchronizeVoiceWireClient(t, srvLoserConn)
+
 	srvHeartbeatPayload := mustJSON(t, map[string]interface{}{
 		"channelId": vc,
 		"userIds":   []string{target.ID},
@@ -1293,8 +1383,8 @@ func TestTwoReplicaHubsConvergeSoftDisconnectBroadcasts(t *testing.T) {
 	winner.HandleHeartbeat(srvHeartbeatPayload)
 	loser.HandleHeartbeat(srvHeartbeatPayload)
 
-	srvWinnerReclaim := waitForVoiceStateActionInChannel(t, winnerConn, "voice_state_update", "joined", target.ID, vc)
-	srvLoserReclaim := waitForVoiceStateActionInChannel(t, loserConn, "voice_state_update", "joined", target.ID, vc)
+	srvWinnerReclaim := waitForVoiceStateActionInChannel(t, srvWinnerConn, "voice_state_update", "joined", target.ID, vc)
+	srvLoserReclaim := waitForVoiceStateActionInChannel(t, srvLoserConn, "voice_state_update", "joined", target.ID, vc)
 	assert.Equal(t, true, srvWinnerReclaim.Data["reclaimed"])
 	assert.Equal(t, true, srvLoserReclaim.Data["reclaimed"],
 		"losing replica must preserve reclaimed=true via serverVoiceMutationReplay on heartbeat reclaim")
@@ -1469,4 +1559,45 @@ func TestCrossScopeSoftDisconnectCleanupFencesNewerDisconnects(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assert.False(t, removedDM, "locked DM finalizer must reject row with lifecycle_event_at > maxLifecycleEventAt")
+}
+
+func TestLoadServerVoiceMutationReplayDeletesInvalidReclaimPayloads(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+	ctx := context.Background()
+
+	senderID := uuid.New()
+	targetID := uuid.New()
+	baseEventAt := time.Date(2026, 7, 16, 2, 30, 0, 0, time.UTC)
+
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "reclaim with added",
+			payload: `{"target_room_id":"` + targetID.String() + `","added":true,"reclaimed":true,"removed_room_ids":[]}`,
+		},
+		{
+			name:    "negative event time",
+			payload: `{"target_room_id":"` + targetID.String() + `","added":false,"reclaimed":true,"removed_room_ids":[],"lifecycle_event_at_us":-1}`,
+		},
+		{
+			name:    "non-boolean reclaimed",
+			payload: `{"target_room_id":"` + targetID.String() + `","added":false,"removed_room_ids":[],"reclaimed":"yes"}`,
+		},
+	}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eventAt := baseEventAt.Add(time.Duration(idx+1) * time.Second)
+			replayKey := "voice:result:server:" + senderID.String() + ":" + strconv.FormatInt(eventAt.UnixMicro(), 10)
+			require.NoError(t, ts.Redis.Set(ctx, replayKey, tc.payload, presence.ActivityStateTTL).Err())
+
+			err := sub.LoadServerVoiceMutationReplayForTest(ctx, senderID, targetID, eventAt)
+			require.Error(t, err)
+			assert.Zero(t, ts.Redis.Exists(ctx, replayKey).Val(),
+				"rejected replay payload must be deleted from Redis")
+		})
+	}
 }

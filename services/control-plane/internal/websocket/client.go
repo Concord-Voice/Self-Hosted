@@ -677,10 +677,6 @@ func (c *Client) failVoiceBootstrapFlushLocked() bool {
 	return false
 }
 
-func (c *Client) finishVoiceBootstrapWithoutSnapshot(ctx context.Context) {
-	c.completeVoiceBootstrap(ctx, nil, nil)
-}
-
 func (c *Client) enqueueOutbound(data []byte) bool {
 	return c.enqueueOutboundChecked(context.Background(), data, nil)
 }
