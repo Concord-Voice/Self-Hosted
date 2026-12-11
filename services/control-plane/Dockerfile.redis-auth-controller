@@ -4,7 +4,7 @@ WORKDIR /app
 COPY go.mod go.sum ./
 # Fail the build if a future digest update changes the reviewed release line.
 RUN GOTOOLCHAIN=local go version | grep -q '^go version go1\.27\.5 ' \
-    && grep -Eq '^3\.24\.' /etc/alpine-release \
+    && grep -Eq '^3\.25\.' /etc/alpine-release \
     && go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/redis-auth-controller ./cmd/redis-auth-controller
