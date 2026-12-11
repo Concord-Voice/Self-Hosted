@@ -474,7 +474,7 @@ func (c *Client) completeVoiceBootstrap(ctx context.Context, snapshotFrame, coun
 	c.bootstrapMu.Unlock()
 
 	c.voiceBootstrapMu.Lock()
-	if bootstrapCanceled || c.voiceBootstrapCanceled || !c.voiceBootstrapActive ||
+	if bootstrapCanceled || c.voiceBootstrapCanceled ||
 		(ctx != nil && ctx.Err() != nil) || c.securityTerminal.Load() || c.sendClosed || c.Send == nil {
 		c.voiceBootstrapActive = false
 		c.voiceBootstrapQueue = nil

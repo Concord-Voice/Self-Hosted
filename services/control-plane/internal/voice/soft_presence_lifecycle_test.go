@@ -523,6 +523,11 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 
 	peerA := ts.CreateTestUser(t, "sp_dm_peera")
 	peerB := ts.CreateTestUser(t, "sp_dm_peerb")
+	_, err := ts.DB.Exec(`
+		INSERT INTO friendships (requester_id, addressee_id, status)
+		VALUES ($1, $2, 'accepted')
+	`, peerA.ID, peerB.ID)
+	require.NoError(t, err)
 	convID := ts.CreateDMConversation(t, peerA.ID, peerB.ID)
 	convUUID := uuid.MustParse(convID)
 	callID := uuid.New()
@@ -589,7 +594,26 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	assert.Equal(t, callID.String(), softFrame.Data["call_id"])
 	assert.Equal(t, "soft_disconnected", softFrame.Data["connection_state"])
 	assert.Equal(t, float64(eventAt.UTC().UnixMicro()), softFrame.Data["event_ts_us"])
-	requireNoVoiceStateAction(t, peerBLegacyConn, "dm_voice_state_update", "soft_disconnected")
+	// Verify peerBLegacyConn never receives dm_voice_state_update(soft_disconnected)
+	// before ClearPrivateCall's privacy clear-then-close finishes.
+	require.NoError(t, peerBLegacyConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for {
+		var env voiceWireEnvelope
+		readErr := peerBLegacyConn.ReadJSON(&env)
+		if readErr != nil {
+			break
+		}
+		if env.Type == "dm_voice_state_update" {
+			action, _ := env.Data["action"].(string)
+			require.NotEqual(t, "soft_disconnected", action, "legacy client must not receive soft_disconnected")
+		}
+	}
+
+	// Reconnect peerB's v2 WS observer after ClearPrivateCall's expected
+	// privacy-clear close so we verify room_empty arrives cleanly with 0
+	// replica-wide DisconnectAllRichPresenceClients() calls.
+	peerBV2Observer := connectSoftPresenceWSClient(t, ts, peerB, true)
+	synchronizeVoiceWireClient(t, peerBV2Observer)
 
 	// Heartbeat listing only active Peer B MUST preserve Peer A's soft-disconnected row.
 	sub.HandleHeartbeat(mustJSON(t, map[string]interface{}{
@@ -630,7 +654,7 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	assert.False(t, dmVoiceParticipantExists(t, ts.DB, convID, peerB.ID))
 
 	// WS observer remains connected and receives room_empty.
-	roomEmptyFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "room_empty", "")
+	roomEmptyFrame := waitForVoiceStateAction(t, peerBV2Observer, "dm_voice_state_update", "room_empty", "")
 	assert.Equal(t, convID, roomEmptyFrame.Data["conversation_id"])
 	assert.Equal(t, callID.String(), roomEmptyFrame.Data["call_id"])
 
@@ -718,6 +742,16 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 	}))
 	assert.Equal(t, int32(0), disconnects.Load(), "Group DM soft-disconnect must not disconnect Rich Presence clients")
 
+	// Peer B's active WS receives dm_voice_state_update(soft_disconnected)
+	// BEFORE ClearPrivateCall delivers rich_presence_clear and closes the socket
+	// for privacy refresh; reconnect afterwards to observe reclaim.
+	softFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "soft_disconnected", peerA.ID)
+	assert.Equal(t, convID, softFrame.Data["conversation_id"])
+	assert.Equal(t, callID.String(), softFrame.Data["call_id"])
+	clearFrame := waitForVoiceWireType(t, peerBV2Conn, "rich_presence_clear")
+	assert.Equal(t, peerA.ID, clearFrame.Data["user_id"])
+	assert.Equal(t, string(presence.CategoryPrivateCall), clearFrame.Data["category"])
+
 	_, peerAFound, err := store.Get(context.Background(), uuid.MustParse(peerA.ID), presence.CategoryPrivateCall)
 	require.NoError(t, err)
 	assert.False(t, peerAFound, "soft-disconnected Group DM peer must have Private Call Rich Presence cleared synchronously")
@@ -731,6 +765,9 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 		assert.Equal(t, 2, payload.ParticipantCount, "remaining active Group DM peer %s must immediately reflect participant_count=2", u.Username)
 	}
 
+	peerBV2Reconnected := connectSoftPresenceWSClient(t, ts, peerB, true)
+	synchronizeVoiceWireClient(t, peerBV2Reconnected)
+
 	// Peer A reclaims -> dm_voice_state_update(joined) carries reclaimed=true AND active call_id,
 	// and Peer B/C participant_count returns to 3 with 0 Rich Presence disconnects.
 	reclaimA := uncleanA.Add(2 * time.Second)
@@ -741,7 +778,7 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 		"username":  peerA.Username,
 		"timestamp": reclaimA.Format(time.RFC3339Nano),
 	}))
-	reclaimFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "joined", peerA.ID)
+	reclaimFrame := waitForVoiceStateAction(t, peerBV2Reconnected, "dm_voice_state_update", "joined", peerA.ID)
 	assert.Equal(t, true, reclaimFrame.Data["reclaimed"])
 	assert.Equal(t, callID.String(), reclaimFrame.Data["call_id"], "reclaimed dm_voice_state_update(joined) must include active call_id")
 	assert.Equal(t, int32(0), disconnects.Load())

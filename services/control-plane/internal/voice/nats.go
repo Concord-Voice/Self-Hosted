@@ -8212,6 +8212,9 @@ func (s *NATSSubscriber) refreshDMHeartbeatParticipants(
 	removedParticipants map[uuid.UUID]bool,
 ) {
 	for _, participant := range currentParticipants {
+		if participant.hasDisconnectedAt {
+			continue
+		}
 		refreshAt := eventAt
 		if participant.lifecycleEventAt.After(refreshAt) {
 			refreshAt = participant.lifecycleEventAt
@@ -9812,9 +9815,26 @@ func (s *NATSSubscriber) handleServerVoiceUncleanLeft(
 	eventAt time.Time,
 ) bool {
 	var (
-		applied bool
-		meta    *voiceParticipantBroadcastMeta
+		applied         bool
+		baseBroadcasted bool
+		meta            *voiceParticipantBroadcastMeta
 	)
+	broadcastSoftDisconnected := func(broadcastCtx context.Context) {
+		if baseBroadcasted {
+			return
+		}
+		baseBroadcasted = true
+		if !s.hub.BroadcastToServerVoiceParticipantV2Context(
+			broadcastCtx, room.serverUUID, channelID, senderID, websocket.OutgoingMessage{
+				Type: "voice_state_update",
+				Data: buildServerVoiceStateUpdateData(
+					channelID.String(), room.serverID, senderID.String(), "soft_disconnected", meta, false, eventAt,
+				),
+			},
+		) {
+			s.log.Error("server voice soft-disconnect delivery failed", "failure_class", "delivery")
+		}
+	}
 	activityErr := s.activity.ClearServerVoice(
 		ctx,
 		senderID,
@@ -9833,6 +9853,7 @@ func (s *NATSSubscriber) handleServerVoiceUncleanLeft(
 				},
 			)
 			if mutationErr == nil && mutationApplied {
+				broadcastSoftDisconnected(mutationCtx)
 				presence.InvalidateActivityBuildCache(mutationCtx)
 			}
 			return mutationApplied, mutationErr
@@ -9846,16 +9867,7 @@ func (s *NATSSubscriber) handleServerVoiceUncleanLeft(
 	if !applied {
 		return false
 	}
-	if !s.hub.BroadcastToServerVoiceParticipantV2Context(
-		ctx, room.serverUUID, channelID, senderID, websocket.OutgoingMessage{
-			Type: "voice_state_update",
-			Data: buildServerVoiceStateUpdateData(
-				channelID.String(), room.serverID, senderID.String(), "soft_disconnected", meta, false, eventAt,
-			),
-		},
-	) {
-		s.log.Error("server voice soft-disconnect delivery failed", "failure_class", "delivery")
-	}
+	broadcastSoftDisconnected(ctx)
 	return true
 }
 
@@ -9947,8 +9959,26 @@ func (s *NATSSubscriber) handlePrivateVoiceUncleanLeft(
 	var (
 		meta                 *voiceParticipantBroadcastMeta
 		softApplied          bool
+		baseBroadcasted      bool
 		fallbackToHardDelete bool
 	)
+	broadcastSoftDisconnected := func(broadcastCtx context.Context) {
+		if baseBroadcasted {
+			return
+		}
+		baseBroadcasted = true
+		if s.privateVoiceStateBroadcastHook != nil {
+			s.privateVoiceStateBroadcastHook(conversationID, senderID, "soft_disconnected")
+		}
+		if !s.hub.BroadcastToDMParticipantsV2Context(broadcastCtx, conversationID, websocket.OutgoingMessage{
+			Type: "dm_voice_state_update",
+			Data: buildDMVoiceStateUpdateData(
+				conversationID.String(), senderID.String(), "soft_disconnected", callID, meta, false, eventAt,
+			),
+		}) {
+			s.log.Error("Private Call soft-disconnect delivery failed", "failure_class", "delivery")
+		}
+	}
 	if callID == uuid.Nil {
 		var markErr error
 		meta, softApplied, fallbackToHardDelete, markErr = s.markPrivateVoiceSoftDisconnected(
@@ -9964,16 +9994,10 @@ func (s *NATSSubscriber) handlePrivateVoiceUncleanLeft(
 		if !softApplied {
 			return true, false
 		}
+		broadcastSoftDisconnected(ctx)
 		presence.InvalidateActivityBuildCache(ctx)
 		s.disconnectAllRichPresenceClients()
 	} else {
-		participantRecords, readErr := s.collectVoiceParticipantRecords(ctx, conversationID, true)
-		if readErr != nil {
-			s.log.Error(logPrivatePreMutationReadFailure, "failure_class", "state_read")
-			s.disconnectAllRichPresenceClients()
-			return true, false
-		}
-		preMutationParticipants := privateVoiceParticipantSet(participantRecords)
 		activityErr := s.activity.ClearPrivateCall(
 			ctx,
 			senderID,
@@ -9981,7 +10005,7 @@ func (s *NATSSubscriber) handlePrivateVoiceUncleanLeft(
 				Category: presence.CategoryPrivateCall, RoomID: conversationID,
 				LifecycleID: callID, EventAt: eventAt,
 			},
-			preMutationParticipants,
+			nil,
 			func(mutationCtx context.Context) (bool, error) {
 				var markErr error
 				meta, softApplied, fallbackToHardDelete, markErr = s.markPrivateVoiceSoftDisconnected(
@@ -9993,6 +10017,7 @@ func (s *NATSSubscriber) handlePrivateVoiceUncleanLeft(
 				if !softApplied {
 					return false, nil
 				}
+				broadcastSoftDisconnected(mutationCtx)
 				presence.InvalidateActivityBuildCache(mutationCtx)
 				return true, nil
 			},
@@ -10013,17 +10038,7 @@ func (s *NATSSubscriber) handlePrivateVoiceUncleanLeft(
 			map[uuid.UUID]bool{senderID: true},
 		)
 	}
-	if s.privateVoiceStateBroadcastHook != nil {
-		s.privateVoiceStateBroadcastHook(conversationID, senderID, "soft_disconnected")
-	}
-	if !s.hub.BroadcastToDMParticipantsV2Context(ctx, conversationID, websocket.OutgoingMessage{
-		Type: "dm_voice_state_update",
-		Data: buildDMVoiceStateUpdateData(
-			conversationID.String(), senderID.String(), "soft_disconnected", callID, meta, false, eventAt,
-		),
-	}) {
-		s.log.Error("Private Call soft-disconnect delivery failed", "failure_class", "delivery")
-	}
+	broadcastSoftDisconnected(ctx)
 	return true, true
 }
 
