@@ -9,9 +9,12 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -331,4 +334,192 @@ func TestVoiceSoftPresenceHandlers_NoRawErrorLogging(t *testing.T) {
 		body := text[start : start+len(fnName)+end]
 		assert.NotContains(t, body, `"error",`, "%s must not log raw driver error values", fnName)
 	}
+}
+
+// TestClearDMRoomEmptyParticipant_SoftDisconnectedBypassesActivityClearAndPreservesLockOrder
+// proves S-1 without needing a live database:
+//  1. When participant.hasDisconnectedAt is true, clearDMRoomEmptyParticipant does NOT
+//     route through s.activity.ClearPrivateCallTerminal (s.activity is nil here and would
+//     panic if invoked) and NEVER invokes DisconnectAllRichPresenceClients.
+//  2. The direct delete transaction preserves canonical lock order:
+//     advisory locks (set + lifecycle) -> users FOR KEY SHARE -> DELETE -> activepresence.InsertPlanTx -> COMMIT.
+func TestClearDMRoomEmptyParticipant_SoftDisconnectedBypassesActivityClearAndPreservesLockOrder(t *testing.T) {
+	userID := uuid.New()
+	convID := uuid.New()
+	eventAt := time.Now().UTC().Truncate(time.Microsecond)
+
+	probe := &lockOrderProbeConnector{userExists: true, userID: userID, rowExists: true}
+	db := openLockOrderProbeDB(t, probe)
+
+	var disconnects atomic.Int32
+	sub := &NATSSubscriber{
+		db:  db,
+		log: logger.New("test"),
+		disconnectAllRichPresenceClientsHook: func() {
+			disconnects.Add(1)
+		},
+	}
+
+	var observedApplied bool
+	var observedErr error
+	sub.dmTerminalDeleteObservedHook = func(_ uuid.UUID, applied bool, err error) {
+		observedApplied = applied
+		observedErr = err
+	}
+
+	cleanupGuard := dmRoomEmptyCleanupGuard{
+		subscriber:     sub,
+		conversationID: convID,
+		callID:         uuid.Nil,
+	}
+	applied := sub.clearDMRoomEmptyParticipant(
+		context.Background(),
+		voiceParticipantRecord{
+			userID:            userID,
+			lifecycleEventAt:  eventAt.Add(-time.Second),
+			softDisconnected:  true,
+			hasDisconnectedAt: true,
+		},
+		convID,
+		uuid.Nil,
+		eventAt,
+		map[uuid.UUID]bool{userID: true},
+		&cleanupGuard,
+	)
+	require.True(t, applied)
+	require.True(t, observedApplied)
+	require.NoError(t, observedErr)
+	assert.Equal(t, int32(0), disconnects.Load(), "soft-disconnected DM terminal clear must not disconnect Rich Presence clients")
+
+	events := probe.snapshotEvents()
+	advisoryIndexes := []int{}
+	keyShareIdx := -1
+	deleteIdx := -1
+	planIdx := -1
+	commitIdx := -1
+	for i, ev := range events {
+		switch ev {
+		case "ADVISORY_LOCK":
+			advisoryIndexes = append(advisoryIndexes, i)
+		case "USERS_FOR_KEY_SHARE":
+			keyShareIdx = i
+		case "DELETE_DM_VOICE_PARTICIPANT":
+			deleteIdx = i
+		case "INSERT_ACTIVE_PRESENCE_PLAN":
+			planIdx = i
+		case "COMMIT":
+			commitIdx = i
+		}
+	}
+	require.Len(t, advisoryIndexes, 2, "must acquire set + user advisory locks: %v", events)
+	require.Greater(t, keyShareIdx, advisoryIndexes[1], "users FOR KEY SHARE must follow advisory locks: %v", events)
+	require.Greater(t, deleteIdx, keyShareIdx, "DELETE must follow users FOR KEY SHARE: %v", events)
+	require.Greater(t, planIdx, deleteIdx, "activepresence.InsertPlanTx must follow DELETE: %v", events)
+	require.Greater(t, commitIdx, planIdx, "COMMIT must follow activepresence.InsertPlanTx: %v", events)
+
+	// Adversarial check with non-nil callID: even when callID != uuid.Nil, a soft-disconnected
+	// participant MUST NOT call s.activity.ClearPrivateCallTerminal (s.activity is nil; calling
+	// it would panic) and MUST NOT invoke DisconnectAllRichPresenceClients.
+	nonNilCallID := uuid.New()
+	nonNilGuard := dmRoomEmptyCleanupGuard{
+		subscriber:     sub,
+		conversationID: convID,
+		callID:         nonNilCallID,
+		releaseCleanup: func() {}, // pre-acquired so cleanupGuard.begin is a no-op without Redis
+	}
+	_ = sub.clearDMRoomEmptyParticipant(
+		context.Background(),
+		voiceParticipantRecord{
+			userID:            userID,
+			lifecycleEventAt:  eventAt.Add(-time.Second),
+			softDisconnected:  true,
+			hasDisconnectedAt: true,
+		},
+		convID,
+		nonNilCallID,
+		eventAt,
+		map[uuid.UUID]bool{userID: true},
+		&nonNilGuard,
+	)
+	assert.Equal(t, int32(0), disconnects.Load(), "soft-disconnected DM room-empty with callID must never trigger DisconnectAllRichPresenceClients")
+}
+
+// TestBroadcastPrivateVoiceJoined_PopulatesActiveCallID proves S-5 for both
+// explicit callID propagation and event.CallID resolution (including reclaimed: true).
+func TestBroadcastPrivateVoiceJoined_PopulatesActiveCallID(t *testing.T) {
+	convID := uuid.New()
+	senderID := uuid.New()
+	callID := uuid.New()
+	eventAt := time.Now().UTC().Truncate(time.Microsecond)
+
+	hub := websocket.NewHub(nil, nil)
+	go hub.Run()
+	defer hub.Shutdown()
+
+	var joinedHookCalls atomic.Int32
+	var stateHookAction string
+	sub := &NATSSubscriber{
+		hub: hub,
+		log: logger.New("test"),
+		privateJoinBroadcastHook: func(gotConv, gotSender uuid.UUID) {
+			if gotConv == convID && gotSender == senderID {
+				joinedHookCalls.Add(1)
+			}
+		},
+		privateVoiceStateBroadcastHook: func(_, _ uuid.UUID, action string) {
+			stateHookAction = action
+		},
+	}
+
+	// Verify resolveActiveDMVoiceCallID parses valid event.CallID and fails closed on empty/invalid.
+	assert.Equal(t, callID, sub.resolveActiveDMVoiceCallID(context.Background(), convID, callID.String()))
+	assert.Equal(t, uuid.Nil, sub.resolveActiveDMVoiceCallID(context.Background(), convID, ""))
+	assert.Equal(t, uuid.Nil, sub.resolveActiveDMVoiceCallID(context.Background(), convID, "not-a-uuid"))
+
+	// Verify buildDMVoiceStateUpdateData carries call_id for both initial join and reclaimed=true.
+	meta := &voiceParticipantBroadcastMeta{username: "alice", lifecycleEventAt: eventAt}
+	initialData := buildDMVoiceStateUpdateData(convID.String(), senderID.String(), "joined", callID, meta, false, eventAt)
+	assert.Equal(t, "joined", initialData["action"])
+	assert.Equal(t, callID.String(), initialData["call_id"])
+	_, hasReclaimed := initialData["reclaimed"]
+	assert.False(t, hasReclaimed)
+
+	reclaimCallID := sub.resolveActiveDMVoiceCallID(context.Background(), convID, uuid.NewString())
+	require.NotEqual(t, uuid.Nil, reclaimCallID)
+	reclaimData := buildDMVoiceStateUpdateData(convID.String(), senderID.String(), "joined", reclaimCallID, meta, true, eventAt.Add(time.Second))
+	assert.Equal(t, "joined", reclaimData["action"])
+	assert.Equal(t, reclaimCallID.String(), reclaimData["call_id"])
+	assert.Equal(t, true, reclaimData["reclaimed"])
+
+	// Exercise broadcastPrivateVoiceJoined directly (ensuring non-nil callID is forwarded into
+	// buildDMVoiceStateUpdateData rather than hardcoded uuid.Nil).
+	sub.broadcastPrivateVoiceJoined(
+		context.Background(),
+		voiceJoinedEvent{
+			ChannelID: convID.String(),
+			CallID:    callID.String(),
+			UserID:    senderID.String(),
+			Username:  "alice",
+		},
+		convID,
+		senderID,
+		callID,
+		true,
+		eventAt,
+	)
+	assert.Equal(t, int32(1), joinedHookCalls.Load())
+	assert.Equal(t, "joined", stateHookAction)
+
+	source, err := os.ReadFile("nats.go") // #nosec G304 -- fixed sibling source
+	require.NoError(t, err)
+	text := string(source)
+	start := strings.Index(text, "func (s *NATSSubscriber) broadcastPrivateVoiceJoined(")
+	require.GreaterOrEqual(t, start, 0)
+	end := strings.Index(text[start+1:], "\nfunc ")
+	require.Greater(t, end, 0)
+	body := text[start : start+1+end]
+	assert.NotContains(t, body, `buildDMVoiceStateUpdateData(event.ChannelID, event.UserID, "joined", uuid.Nil`,
+		"broadcastPrivateVoiceJoined must pass resolved active callID rather than hardcoded uuid.Nil")
+	assert.Contains(t, body, `buildDMVoiceStateUpdateData(event.ChannelID, event.UserID, "joined", callID`,
+		"broadcastPrivateVoiceJoined must forward active callID into dm_voice_state_update")
 }

@@ -272,10 +272,11 @@ type Client struct {
 	// server_voice_counts). Completely independent of bootstrapMu /
 	// failClientBootstrap. Lock order: sendMu -> voiceBootstrapMu. Never acquires
 	// Hub.mu or bootstrapMu while holding voiceBootstrapMu.
-	voiceBootstrapMu       sync.Mutex
-	voiceBootstrapActive   bool
-	voiceBootstrapCanceled bool
-	voiceBootstrapQueue    [][]byte
+	voiceBootstrapMu         sync.Mutex
+	voiceBootstrapActive     bool
+	voiceBootstrapCanceled   bool
+	voiceBootstrapOverflowed bool
+	voiceBootstrapQueue      [][]byte
 }
 
 // setPresenceSnapshotCoverage records the senders the client's snapshot ACTUALLY
@@ -404,6 +405,7 @@ func (c *Client) beginVoiceBootstrap() {
 	defer c.voiceBootstrapMu.Unlock()
 	c.voiceBootstrapActive = true
 	c.voiceBootstrapCanceled = false
+	c.voiceBootstrapOverflowed = false
 	c.voiceBootstrapQueue = nil
 }
 
@@ -412,6 +414,7 @@ func (c *Client) cancelVoiceBootstrap() {
 	defer c.voiceBootstrapMu.Unlock()
 	c.voiceBootstrapActive = false
 	c.voiceBootstrapCanceled = true
+	c.voiceBootstrapOverflowed = false
 	c.voiceBootstrapQueue = nil
 }
 
@@ -427,14 +430,11 @@ func (c *Client) bufferVoiceBootstrapFrame(data []byte) voiceBootstrapBufferOutc
 	if !c.voiceBootstrapActive {
 		return voiceBootstrapBufferInactive
 	}
-	cloned := append([]byte(nil), data...)
-	if len(c.voiceBootstrapQueue) >= voiceBootstrapFrameLimit {
-		// Bounded memory: evict oldest buffered delta so the newest voice state
-		// survives without failing or disconnecting the client.
-		copy(c.voiceBootstrapQueue, c.voiceBootstrapQueue[1:])
-		c.voiceBootstrapQueue[len(c.voiceBootstrapQueue)-1] = cloned
-		return voiceBootstrapBufferEnqueued
+	if c.voiceBootstrapOverflowed || len(c.voiceBootstrapQueue) >= voiceBootstrapFrameLimit {
+		c.voiceBootstrapOverflowed = true
+		return voiceBootstrapBufferCanceled
 	}
+	cloned := append([]byte(nil), data...)
 	c.voiceBootstrapQueue = append(c.voiceBootstrapQueue, cloned)
 	return voiceBootstrapBufferEnqueued
 }
@@ -461,48 +461,81 @@ func (c *Client) enqueueVoiceOutbound(data []byte) bool {
 // and all buffered live voice deltas in strict FIFO order, then disarms
 // voiceBootstrapActive. Holding sendMu across the flush guarantees no
 // concurrent post-bootstrap producer can overtake the snapshot or queued deltas.
+// Fails closed by canceling voice bootstrap and disconnecting the client when
+// the voice bootstrap queue overflowed or c.Send lacks headroom for all frames.
 func (c *Client) completeVoiceBootstrap(ctx context.Context, snapshotFrame, countsFrame []byte) bool {
 	if c.securityTerminal.Load() {
 		c.cancelVoiceBootstrap()
 		return false
 	}
 	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
 	c.bootstrapMu.Lock()
 	bootstrapCanceled := c.bootstrapCanceled
 	c.bootstrapMu.Unlock()
 
 	c.voiceBootstrapMu.Lock()
-	defer c.voiceBootstrapMu.Unlock()
-
-	if bootstrapCanceled || c.voiceBootstrapCanceled || (ctx != nil && ctx.Err() != nil) ||
-		c.securityTerminal.Load() || c.sendClosed || c.Send == nil {
+	if bootstrapCanceled || c.voiceBootstrapCanceled || !c.voiceBootstrapActive ||
+		(ctx != nil && ctx.Err() != nil) || c.securityTerminal.Load() || c.sendClosed || c.Send == nil {
 		c.voiceBootstrapActive = false
 		c.voiceBootstrapQueue = nil
+		c.voiceBootstrapMu.Unlock()
+		c.sendMu.Unlock()
 		return false
 	}
 
+	totalFrames := len(c.voiceBootstrapQueue)
 	if snapshotFrame != nil {
-		select {
-		case c.Send <- snapshotFrame:
-		default:
-		}
+		totalFrames++
 	}
 	if countsFrame != nil {
-		select {
-		case c.Send <- countsFrame:
-		default:
-		}
+		totalFrames++
+	}
+	if c.voiceBootstrapOverflowed || cap(c.Send)-len(c.Send) < totalFrames {
+		return c.failVoiceBootstrapFlushLocked()
+	}
+
+	if snapshotFrame != nil && !enqueueBootstrapFrame(c.Send, snapshotFrame) {
+		return c.failVoiceBootstrapFlushLocked()
+	}
+	if countsFrame != nil && !enqueueBootstrapFrame(c.Send, countsFrame) {
+		return c.failVoiceBootstrapFlushLocked()
 	}
 	for _, frame := range c.voiceBootstrapQueue {
-		select {
-		case c.Send <- frame:
-		default:
+		if !enqueueBootstrapFrame(c.Send, frame) {
+			return c.failVoiceBootstrapFlushLocked()
 		}
 	}
 	c.voiceBootstrapActive = false
+	c.voiceBootstrapOverflowed = false
 	c.voiceBootstrapQueue = nil
+	c.voiceBootstrapMu.Unlock()
+	c.sendMu.Unlock()
 	return true
+}
+
+// failVoiceBootstrapFlushLocked releases voiceBootstrapMu and sendMu before
+// closing the socket so the client cleanly reconnects for a fresh voice roster
+// snapshot instead of running silently with dropped roster frames. Callers must
+// hold both sendMu and voiceBootstrapMu.
+func (c *Client) failVoiceBootstrapFlushLocked() bool {
+	c.voiceBootstrapActive = false
+	c.voiceBootstrapCanceled = true
+	c.voiceBootstrapOverflowed = true
+	c.voiceBootstrapQueue = nil
+	c.voiceBootstrapMu.Unlock()
+	c.sendMu.Unlock()
+	if c.Hub != nil {
+		if err := c.Hub.disconnectPrivacyCriticalClient(c); err != nil {
+			log.Printf("[hub] voice bootstrap queue disconnect failed: %T", err)
+		}
+		return false
+	}
+	if c.Conn != nil {
+		if err := c.Conn.Close(); err != nil && !alreadyDisconnected(err) {
+			log.Printf("[hub] voice bootstrap queue disconnect failed: %T", err)
+		}
+	}
+	return false
 }
 
 func (c *Client) finishVoiceBootstrapWithoutSnapshot(ctx context.Context) {

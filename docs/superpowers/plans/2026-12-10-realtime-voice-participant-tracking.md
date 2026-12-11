@@ -30,15 +30,15 @@
 
 ---
 
-### Task 1: Database Migration `000215_voice_soft_presence`
+### Task 1: Database Migration `000216_voice_soft_presence`
 
 **Files:**
-- Create: `services/control-plane/migrations/000215_voice_soft_presence.up.sql`
-- Create: `services/control-plane/migrations/000215_voice_soft_presence.down.sql`
+- Create: `services/control-plane/migrations/000216_voice_soft_presence.up.sql`
+- Create: `services/control-plane/migrations/000216_voice_soft_presence.down.sql`
 - Test: `services/control-plane/internal/voice/soft_presence_migration_test.go`
 
 **Interfaces:**
-- Consumes: Existing `voice_participants` and `dm_voice_participants` tables at schema version `000214`.
+- Consumes: Existing `voice_participants` and `dm_voice_participants` tables at schema version `000215`.
 - Produces: Nullable `disconnected_at TIMESTAMPTZ` and `disconnect_expires_at TIMESTAMPTZ` columns, pair/order CHECK constraints, and partial reaper & self-lookup indexes on both `voice_participants` and `dm_voice_participants`.
 
 - [ ] **Step 1: Write the failing migration invariant test**
@@ -97,9 +97,9 @@ func TestVoiceSoftPresenceColumnsAndConstraints(t *testing.T) {
 Run: `cd services/control-plane && go test -v -run TestVoiceSoftPresenceColumnsAndConstraints ./internal/voice/...`
 Expected: FAIL because `disconnected_at` column does not exist yet.
 
-- [ ] **Step 3: Create `000215_voice_soft_presence.up.sql` and `.down.sql`**
+- [ ] **Step 3: Create `000216_voice_soft_presence.up.sql` and `.down.sql`**
 
-`services/control-plane/migrations/000215_voice_soft_presence.up.sql`:
+`services/control-plane/migrations/000216_voice_soft_presence.up.sql`:
 ```sql
 ALTER TABLE voice_participants
     ADD COLUMN disconnected_at TIMESTAMPTZ NULL,
@@ -134,7 +134,7 @@ CREATE INDEX idx_dm_voice_participants_user_soft_disconnect
     WHERE disconnected_at IS NOT NULL;
 ```
 
-`services/control-plane/migrations/000215_voice_soft_presence.down.sql`:
+`services/control-plane/migrations/000216_voice_soft_presence.down.sql`:
 ```sql
 DROP INDEX IF EXISTS idx_dm_voice_participants_user_soft_disconnect;
 DROP INDEX IF EXISTS idx_dm_voice_participants_disconnect_expires;
@@ -161,7 +161,7 @@ Expected: PASS (also verify down/up idempotency if a local migration test exists
 - [ ] **Step 5: Commit**
 
 ```bash
-git add services/control-plane/migrations/000215_voice_soft_presence.up.sql services/control-plane/migrations/000215_voice_soft_presence.down.sql services/control-plane/internal/voice/soft_presence_migration_test.go
+git add services/control-plane/migrations/000216_voice_soft_presence.up.sql services/control-plane/migrations/000216_voice_soft_presence.down.sql services/control-plane/internal/voice/soft_presence_migration_test.go
 git commit -m "feat: add soft-presence disconnect columns to voice participant tables" -m "Co-Authored-By: Antigravity <noreply@google.com>"
 ```
 
@@ -341,7 +341,7 @@ git commit -m "feat: add batched RBAC voice channel visibility helpers" -m "Co-A
 - Test: `services/control-plane/internal/voice/soft_presence_lifecycle_test.go`
 
 **Interfaces:**
-- Consumes: `000215` columns (`disconnected_at`, `disconnect_expires_at`), `voice.left.disconnectKind`, `withServerVoiceTerminalTransaction`, `activepresence.InsertPlanTx`.
+- Consumes: `000216` columns (`disconnected_at`, `disconnect_expires_at`), `voice.left.disconnectKind`, `withServerVoiceTerminalTransaction`, `activepresence.InsertPlanTx`.
 - Produces:
   - `softPresenceGraceTTL = 60 * time.Second`
   - Enriched `voice_state_update` & `dm_voice_state_update` payloads carrying `avatar_url` (omitted when empty), `is_muted`, `is_deafened`, `is_video_on`, `is_screen_sharing`, `server_muted`, `server_deafened`, `joined_at`, `connection_state`, `disconnected_at`, `disconnect_expires_at`, `reclaimed`, `event_ts_us`.
@@ -492,12 +492,12 @@ git commit -m "feat: add 2s soft-presence reaper, dismiss endpoint, and soft-dis
 **Files:**
 - Modify: `services/control-plane/internal/websocket/handler.go:146,188,337-343`
 - Modify: `services/control-plane/internal/websocket/client.go:188` (add `voiceRosterV2Capable bool`, per-client `voiceBootstrapMu` / `voiceBootstrapActive` / `voiceBootstrapQueue`)
-- Modify: `services/control-plane/internal/websocket/activity_bootstrap.go:413`
+- Create: `services/control-plane/internal/websocket/voice_bootstrap.go`
 - Modify: `services/control-plane/internal/websocket/hub.go:1495,1835-1895,8135-8251`
 - Test: `services/control-plane/internal/websocket/voice_roster_snapshot_test.go`
 
 **Interfaces:**
-- Consumes: `VoiceVisibilityChecker` (`FilterVisibleChannelIDsForUser`, `FilterVisibleUsersForChannelsFresh` from Task 3), `000215` columns, `clientBootstrapSlots = 8`.
+- Consumes: `VoiceVisibilityChecker` (`FilterVisibleChannelIDsForUser`, `FilterVisibleUsersForChannelsFresh` from Task 3), `000216` columns, `clientBootstrapSlots = 8`.
 - Produces:
   - `?voice_roster_v2=1` query flag → `client.voiceRosterV2Capable`
   - `voice_roster_snapshot` bootstrap frame with `snapshot_ts_us`, `server_channels`, `dm_calls`, `self_soft_disconnect` (E-2 privacy rules: verified membership + `PermViewVoiceChannels` for server VC; nullable `dm_conversations.name` for group DM; active unblocked non-erased peer name for 1:1 DM else `null`)
@@ -528,7 +528,7 @@ Expected: FAIL (legacy `sendVoiceCountsSnapshot` counts all channels unfiltered;
 1. `handler.go` & `client.go`:
    - Add `requestSupportsVoiceRosterV2(request *http.Request) bool` mirroring `requestSupportsActivityRichPresence`; populate `Client.voiceRosterV2Capable`.
    - Add `voiceBootstrapMu sync.Mutex`, `voiceBootstrapActive bool`, `voiceBootstrapQueue [][]byte` on `Client` (independent of `failClientBootstrap`). Outbound voice frames (`voice_state_update`, `dm_voice_state_update`, `server_voice_counts`) buffer while `voiceBootstrapActive == true` and flush atomically once bootstrap finishes.
-2. `activity_bootstrap.go` & `hub.go`:
+2. `voice_bootstrap.go` & `hub.go`:
    - Replace `sendVoiceCountsSnapshot` (`hub.go:1835`) with `sendVoiceBootstrapSnapshots(ctx, client)`:
      - Queries occupied server voice channels across `client.UserID`'s memberships (`disconnected_at IS NULL OR disconnect_expires_at > clock_timestamp()`). Fast-path: 0 occupied channels skips RBAC query.
      - Filters distinct occupied channel IDs via `VoiceVisibilityChecker.FilterVisibleChannelIDsForUser`.

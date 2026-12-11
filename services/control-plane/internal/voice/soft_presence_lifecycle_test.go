@@ -3,13 +3,16 @@ package voice_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
@@ -540,6 +543,11 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	synchronizeVoiceWireClient(t, peerBV2Conn)
 	synchronizeVoiceWireClient(t, peerBLegacyConn)
 
+	var disconnects atomic.Int32
+	sub.SetDisconnectAllRichPresenceClientsHookForTest(func() {
+		disconnects.Add(1)
+	})
+
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 	sub.HandleJoined(mustJSON(t, map[string]interface{}{
 		"channelId": convID,
@@ -555,8 +563,10 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 		"username":  peerB.Username,
 		"timestamp": base.Add(time.Second).Format(time.RFC3339Nano),
 	}))
-	waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "joined", peerB.ID)
-	waitForVoiceStateAction(t, peerBLegacyConn, "dm_voice_state_update", "joined", peerB.ID)
+	joinedV2Frame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "joined", peerB.ID)
+	assert.Equal(t, callID.String(), joinedV2Frame.Data["call_id"], "dm_voice_state_update(joined) must include active call_id")
+	joinedLegacyFrame := waitForVoiceStateAction(t, peerBLegacyConn, "dm_voice_state_update", "joined", peerB.ID)
+	assert.Equal(t, callID.String(), joinedLegacyFrame.Data["call_id"])
 
 	// Peer A drops unclean while Peer B is active -> Peer A becomes soft_disconnected.
 	uncleanA := base.Add(2 * time.Second)
@@ -567,6 +577,7 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 		"disconnectKind": "unclean",
 		"timestamp":      uncleanA.Format(time.RFC3339Nano),
 	}))
+	assert.Equal(t, int32(0), disconnects.Load(), "DM unclean soft-disconnect must not disconnect Rich Presence clients")
 
 	discAt, expAt, eventAt := queryDMVoiceSoftDisconnectTimes(t, ts.DB, convID, peerA.ID)
 	require.True(t, discAt.Valid)
@@ -575,6 +586,7 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 
 	softFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "soft_disconnected", peerA.ID)
 	assert.Equal(t, convID, softFrame.Data["conversation_id"])
+	assert.Equal(t, callID.String(), softFrame.Data["call_id"])
 	assert.Equal(t, "soft_disconnected", softFrame.Data["connection_state"])
 	assert.Equal(t, float64(eventAt.UTC().UnixMicro()), softFrame.Data["event_ts_us"])
 	requireNoVoiceStateAction(t, peerBLegacyConn, "dm_voice_state_update", "soft_disconnected")
@@ -590,7 +602,8 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	assert.True(t, dmVoiceParticipantExists(t, ts.DB, convID, peerA.ID), "DM heartbeat must preserve unexpired soft-disconnected peer")
 
 	// Review Focus #3: Peer B (last active peer) drops unclean -> falls through to hard delete,
-	// then voice.room_empty clears BOTH Peer A and Peer B, persists call_event, and frees VoiceCallLease.
+	// then voice.room_empty clears BOTH Peer A and Peer B, persists call_event, and frees VoiceCallLease,
+	// all with ZERO replica-wide DisconnectAllRichPresenceClients() calls.
 	leaveB := uncleanA.Add(2 * time.Second)
 	sub.HandleLeft(mustJSON(t, map[string]interface{}{
 		"channelId":      convID,
@@ -600,6 +613,7 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 		"timestamp":      leaveB.Format(time.RFC3339Nano),
 	}))
 	assert.False(t, dmVoiceParticipantExists(t, ts.DB, convID, peerB.ID), "last active DM peer must hard-delete rather than soft-disconnect")
+	assert.Equal(t, int32(0), disconnects.Load(), "last active DM peer unclean drop must not disconnect Rich Presence clients")
 
 	roomEmptyAt := leaveB.Add(time.Second)
 	sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
@@ -611,8 +625,14 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 		"timestamp":          roomEmptyAt.Format(time.RFC3339Nano),
 	}))
 
+	assert.Equal(t, int32(0), disconnects.Load(), "terminating a DM call with a soft-disconnected peer must trigger 0 DisconnectAllRichPresenceClients() calls")
 	assert.False(t, dmVoiceParticipantExists(t, ts.DB, convID, peerA.ID), "voice.room_empty must delete soft-disconnected peer")
 	assert.False(t, dmVoiceParticipantExists(t, ts.DB, convID, peerB.ID))
+
+	// WS observer remains connected and receives room_empty.
+	roomEmptyFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "room_empty", "")
+	assert.Equal(t, convID, roomEmptyFrame.Data["conversation_id"])
+	assert.Equal(t, callID.String(), roomEmptyFrame.Data["call_id"])
 
 	var callEventCount int
 	require.NoError(t, ts.DB.QueryRow(
@@ -625,4 +645,113 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	ringResp := ts.DoRequest(http.MethodPost, "/api/v1/dm/conversations/"+convID+"/voice/ring", nil,
 		testhelpers.AuthHeaders(peerA.AccessToken))
 	assert.Equal(t, http.StatusOK, ringResp.Code, "re-ringing DM after room_empty must not hit 409 Conflict")
+}
+
+func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+
+	var disconnects atomic.Int32
+	sub.SetDisconnectAllRichPresenceClientsHookForTest(func() {
+		disconnects.Add(1)
+	})
+
+	peerA := ts.CreateTestUser(t, "sp_gdm_peera")
+	peerB := ts.CreateTestUser(t, "sp_gdm_peerb")
+	peerC := ts.CreateTestUser(t, "sp_gdm_peerc")
+	convID := ts.CreateGroupDMConversation(t, peerA.ID, peerB.ID, peerC.ID)
+	convUUID := uuid.MustParse(convID)
+	callID := uuid.New()
+
+	_, err := ts.DB.Exec(`
+		INSERT INTO user_presence_settings
+			(user_id, master_enabled, private_call_tier, private_call_show_details)
+		VALUES ($1, TRUE, $4, TRUE), ($2, TRUE, $4, TRUE), ($3, TRUE, $4, TRUE)
+	`, peerA.ID, peerB.ID, peerC.ID, presence.TierOff)
+	require.NoError(t, err)
+
+	require.NoError(t, dm.RefreshDMVoiceCallLease(
+		context.Background(), ts.Redis,
+		dm.VoiceCallLease{
+			ConversationID: convUUID,
+			CallID:         callID,
+			CallerUserID:   uuid.MustParse(peerA.ID),
+		},
+		dm.DMVoiceCallLeaseTTL,
+		true,
+	))
+
+	peerBV2Conn := connectSoftPresenceWSClient(t, ts, peerB, true)
+	synchronizeVoiceWireClient(t, peerBV2Conn)
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+	for idx, u := range []testhelpers.TestUser{peerA, peerB, peerC} {
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": convID,
+			"callId":    callID.String(),
+			"userId":    u.ID,
+			"username":  u.Username,
+			"timestamp": base.Add(time.Duration(idx) * time.Second).Format(time.RFC3339Nano),
+		}))
+	}
+	waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "joined", peerC.ID)
+
+	store := presence.NewActivityStore(ts.Redis)
+	for _, u := range []testhelpers.TestUser{peerA, peerB, peerC} {
+		state, found, getErr := store.Get(context.Background(), uuid.MustParse(u.ID), presence.CategoryPrivateCall)
+		require.NoError(t, getErr)
+		require.True(t, found, "active Group DM peer %s must have Private Call Rich Presence", u.Username)
+		var payload presence.PrivateCallPayload
+		require.NoError(t, json.Unmarshal(state.Payload, &payload))
+		assert.Equal(t, 3, payload.ParticipantCount)
+	}
+
+	// Peer A drops unclean while Peer B and Peer C remain active:
+	// Peer A's Private Call Rich Presence must clear synchronously and Peer B/C's participant_count must drop 3 -> 2.
+	uncleanA := base.Add(4 * time.Second)
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      convID,
+		"callId":         callID.String(),
+		"userId":         peerA.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      uncleanA.Format(time.RFC3339Nano),
+	}))
+	assert.Equal(t, int32(0), disconnects.Load(), "Group DM soft-disconnect must not disconnect Rich Presence clients")
+
+	_, peerAFound, err := store.Get(context.Background(), uuid.MustParse(peerA.ID), presence.CategoryPrivateCall)
+	require.NoError(t, err)
+	assert.False(t, peerAFound, "soft-disconnected Group DM peer must have Private Call Rich Presence cleared synchronously")
+
+	for _, u := range []testhelpers.TestUser{peerB, peerC} {
+		state, found, getErr := store.Get(context.Background(), uuid.MustParse(u.ID), presence.CategoryPrivateCall)
+		require.NoError(t, getErr)
+		require.True(t, found, "remaining active Group DM peer %s must retain Private Call Rich Presence", u.Username)
+		var payload presence.PrivateCallPayload
+		require.NoError(t, json.Unmarshal(state.Payload, &payload))
+		assert.Equal(t, 2, payload.ParticipantCount, "remaining active Group DM peer %s must immediately reflect participant_count=2", u.Username)
+	}
+
+	// Peer A reclaims -> dm_voice_state_update(joined) carries reclaimed=true AND active call_id,
+	// and Peer B/C participant_count returns to 3 with 0 Rich Presence disconnects.
+	reclaimA := uncleanA.Add(2 * time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": convID,
+		"callId":    callID.String(),
+		"userId":    peerA.ID,
+		"username":  peerA.Username,
+		"timestamp": reclaimA.Format(time.RFC3339Nano),
+	}))
+	reclaimFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "joined", peerA.ID)
+	assert.Equal(t, true, reclaimFrame.Data["reclaimed"])
+	assert.Equal(t, callID.String(), reclaimFrame.Data["call_id"], "reclaimed dm_voice_state_update(joined) must include active call_id")
+	assert.Equal(t, int32(0), disconnects.Load())
+
+	for _, u := range []testhelpers.TestUser{peerA, peerB, peerC} {
+		state, found, getErr := store.Get(context.Background(), uuid.MustParse(u.ID), presence.CategoryPrivateCall)
+		require.NoError(t, getErr)
+		require.True(t, found)
+		var payload presence.PrivateCallPayload
+		require.NoError(t, json.Unmarshal(state.Payload, &payload))
+		assert.Equal(t, 3, payload.ParticipantCount)
+	}
 }

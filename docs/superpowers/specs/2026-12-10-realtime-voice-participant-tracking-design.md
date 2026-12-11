@@ -148,9 +148,9 @@ This design establishes real-time, RBAC/SBAC-enforced voice rosters across Serve
 
 ## 4. Backend Specification (`Self-Hosted`)
 
-### 4.1 Database Migration (`000215_voice_soft_presence.{up,down}.sql`)
+### 4.1 Database Migration (`000216_voice_soft_presence.{up,down}.sql`)
 
-- Single-transaction zero-downtime PG 16 DDL (next sequential number after `000214_billing_grace_settlements`; no `CONCURRENTLY`):
+- Single-transaction zero-downtime PG 16 DDL (next sequential number after `000215_message_id_quota_isolation`; no `CONCURRENTLY`):
   - `ALTER TABLE voice_participants` and `ALTER TABLE dm_voice_participants`:
     - `ADD COLUMN disconnected_at TIMESTAMPTZ NULL`, `ADD COLUMN disconnect_expires_at TIMESTAMPTZ NULL`
     - `CHECK ((disconnected_at IS NULL) = (disconnect_expires_at IS NULL))`
@@ -247,7 +247,7 @@ Checked against `.claude/repo-config.json` `hooks.protected_patterns` in both ta
 |---|---|---|---|---|
 | `Self-Hosted` | `services/control-plane/internal/rbac/voice_visibility.go` | Create | `"/rbac/"` | Adds two read-only batched visibility helpers (`FilterVisibleChannelIDsForUser`, `FilterVisibleUsersForChannelsFresh`) reusing existing `PermViewVoiceChannels` RBAC/SBAC SQL predicates verbatim. Zero permission-bit, hierarchy, or cache-invalidation edits. |
 | `Self-Hosted` | `services/control-plane/internal/rbac/voice_visibility_test.go` | Create | `"/rbac/"` | Unit/integration tests for the two batched visibility helpers. |
-| `Self-Hosted` | `services/control-plane/migrations/000215_voice_soft_presence.up.sql` & `.down.sql` | Create | `migrations.dir` *(schema governance)* | Zero-downtime PG 16 nullable columns, CHECK constraints, and partial indexes. |
+| `Self-Hosted` | `services/control-plane/migrations/000216_voice_soft_presence.up.sql` & `.down.sql` | Create | `migrations.dir` *(schema governance)* | Zero-downtime PG 16 nullable columns, CHECK constraints, and partial indexes. |
 | `Desktop` | **None** | N/A | N/A | All Desktop edits live in `desktop/src/renderer/**` and `desktop/tests/**` (no `/crypto`, `/e2ee`, `/auth/`, `/rbac/`, `preload/`, or `main/` changes). |
 
 ---
@@ -263,7 +263,7 @@ Checked against `.claude/repo-config.json` `hooks.protected_patterns` in both ta
 | New code coverage | `≥ 80%` | `go test -cover`, Vitest `--coverage`, SonarCloud new-code coverage |
 | Wire & compatibility invariants | `0` wire violations on v2 & non-v2 clients; `86` schemas in both `packages/protocol` & `Desktop` `ws-events.ts` | Protocol + Desktop Zod tests, Go WS capability-gate tests |
 | Store & UI/a11y invariants | `45` stores (0 new); `0` new CSS tokens; `var(--text-warning-strong)` ≥4.60:1 across all 34 themes; `#3514` preserved; visual captures in dark & light themes | Vitest component/a11y tests + Phase 4 visual verification |
-| Migration & OpenAPI gates | `000215` up/down round-trip clean; `scripts/api/check-openapi-coverage.sh` passes | Control-plane migration test + OpenAPI coverage script |
+| Migration & OpenAPI gates | `000216` up/down round-trip clean; `scripts/api/check-openapi-coverage.sh` passes | Control-plane migration test + OpenAPI coverage script |
 
 ### 7.2 Docs to Update (Ship in Same PRs)
 

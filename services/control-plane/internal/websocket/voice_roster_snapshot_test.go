@@ -569,7 +569,7 @@ func TestVoiceBootstrapBuffersLiveDeltasAfterSnapshot(t *testing.T) {
 	f5 := decodeTestFrame(t, readFrameWithTimeout(t, client, time.Second))
 	assert.Equal(t, "left", f5.Data["action"])
 
-	// Bounded queue safety + concurrent producer -race stress test.
+	// Bounded queue safety + concurrent producer -race stress test up to exact limit.
 	boundedClient := &Client{
 		ID:                   uuid.New(),
 		UserID:               viewer,
@@ -582,7 +582,7 @@ func TestVoiceBootstrapBuffersLiveDeltasAfterSnapshot(t *testing.T) {
 
 	var wg sync.WaitGroup
 	const workers = 4
-	const perWorker = (voiceBootstrapFrameLimit / workers) + 20
+	const perWorker = voiceBootstrapFrameLimit / workers
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(workerIdx int) {
@@ -602,20 +602,159 @@ func TestVoiceBootstrapBuffersLiveDeltasAfterSnapshot(t *testing.T) {
 
 	boundedClient.voiceBootstrapMu.Lock()
 	queuedLen := len(boundedClient.voiceBootstrapQueue)
+	overflowed := boundedClient.voiceBootstrapOverflowed
 	boundedClient.voiceBootstrapMu.Unlock()
-	assert.Equal(t, voiceBootstrapFrameLimit, queuedLen, "voiceBootstrapQueue must remain strictly bounded at voiceBootstrapFrameLimit")
+	assert.Equal(t, voiceBootstrapFrameLimit, queuedLen, "voiceBootstrapQueue must hold up to voiceBootstrapFrameLimit frames")
+	assert.False(t, overflowed, "exact-limit buffering must not mark overflowed")
 
-	// Voice bootstrap overflow must never mark presence bootstrap failed.
+	// Voice bootstrap buffering must never mark presence bootstrap failed.
 	boundedClient.bootstrapMu.Lock()
 	assert.False(t, boundedClient.bootstrapFailed)
 	boundedClient.bootstrapMu.Unlock()
 
 	hub.sendVoiceBootstrapSnapshots(context.Background(), boundedClient)
-	// First two frames are still snapshot + counts, followed by bounded queued deltas.
+	// First two frames are still snapshot + counts, followed by all buffered deltas.
 	b1 := decodeTestFrame(t, readFrameWithTimeout(t, boundedClient, time.Second))
 	b2 := decodeTestFrame(t, readFrameWithTimeout(t, boundedClient, time.Second))
 	assert.Equal(t, "voice_roster_snapshot", b1.Type)
 	assert.Equal(t, "server_voice_counts", b2.Type)
+}
+
+func TestCompleteVoiceBootstrapFailsClosedOnFullSendOrOverflowUnit(t *testing.T) {
+	viewer := uuid.New()
+	db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+		switch {
+		case strings.Contains(query, "FROM voice_participants"):
+			return serverVoiceBootstrapCols, nil, nil
+		case strings.Contains(query, "FROM dm_voice_participants"):
+			return dmVoiceBootstrapCols, nil, nil
+		default:
+			return nil, nil, errors.New("unexpected query")
+		}
+	})
+
+	t.Run("full c.Send channel fails closed and disconnects client", func(t *testing.T) {
+		hub := NewHub(db, nil)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+
+		// Buffer capacity 2 with 1 pre-existing frame leaves headroom 1 < 2 required
+		// for [voice_roster_snapshot, server_voice_counts].
+		client := &Client{
+			ID:                   uuid.New(),
+			UserID:               viewer,
+			Hub:                  hub,
+			Send:                 make(chan []byte, 2),
+			Channels:             make(map[uuid.UUID]bool),
+			voiceRosterV2Capable: true,
+		}
+		preexisting := []byte(`{"type":"ping"}`)
+		client.Send <- preexisting
+		client.beginVoiceBootstrap()
+
+		snapshotFrame := []byte(`{"type":"voice_roster_snapshot","data":{}}`)
+		countsFrame := []byte(`{"type":"server_voice_counts","data":{"counts":{}}}`)
+		ok := client.completeVoiceBootstrap(context.Background(), snapshotFrame, countsFrame)
+		assert.False(t, ok, "completeVoiceBootstrap must return false when c.Send lacks headroom")
+		assert.Equal(t, int32(1), disconnected.Load(), "backpressured voice bootstrap must disconnect client so it reconnects cleanly")
+
+		// Pre-existing frame remains untouched; snapshot was NOT partially enqueued or silently dropped.
+		assert.Equal(t, 1, len(client.Send))
+		assert.Equal(t, preexisting, <-client.Send)
+
+		client.voiceBootstrapMu.Lock()
+		assert.False(t, client.voiceBootstrapActive)
+		assert.True(t, client.voiceBootstrapCanceled)
+		assert.Empty(t, client.voiceBootstrapQueue)
+		client.voiceBootstrapMu.Unlock()
+	})
+
+	t.Run("overflowed voiceBootstrapQueue fails closed under concurrent load", func(t *testing.T) {
+		hub := NewHub(db, nil)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+
+		client := &Client{
+			ID:                   uuid.New(),
+			UserID:               viewer,
+			Hub:                  hub,
+			Send:                 make(chan []byte, voiceBootstrapFrameLimit+16),
+			Channels:             make(map[uuid.UUID]bool),
+			voiceRosterV2Capable: true,
+		}
+		client.beginVoiceBootstrap()
+
+		var wg sync.WaitGroup
+		const workers = 4
+		const perWorker = (voiceBootstrapFrameLimit / workers) + 20
+		var rejectedCount atomic.Int32
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(workerIdx int) {
+				defer wg.Done()
+				for i := 0; i < perWorker; i++ {
+					frame, mErr := json.Marshal(OutgoingMessage{
+						Type: "voice_state_update",
+						Data: map[string]interface{}{"seq": workerIdx*1000 + i},
+					})
+					if mErr == nil && !client.enqueueVoiceOutbound(frame) {
+						rejectedCount.Add(1)
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		assert.Positive(t, rejectedCount.Load(), "frames beyond voiceBootstrapFrameLimit must be rejected rather than bypassing snapshot")
+
+		client.voiceBootstrapMu.Lock()
+		queuedLen := len(client.voiceBootstrapQueue)
+		overflowed := client.voiceBootstrapOverflowed
+		client.voiceBootstrapMu.Unlock()
+		assert.Equal(t, voiceBootstrapFrameLimit, queuedLen, "voiceBootstrapQueue must remain strictly bounded at voiceBootstrapFrameLimit")
+		assert.True(t, overflowed, "overflow must latch voiceBootstrapOverflowed")
+
+		// Voice bootstrap overflow must remain decoupled from presence bootstrapFailed.
+		client.bootstrapMu.Lock()
+		assert.False(t, client.bootstrapFailed)
+		client.bootstrapMu.Unlock()
+
+		// Completing via sendVoiceBootstrapSnapshots must fail closed and disconnect,
+		// enqueueing zero frames to c.Send.
+		hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+		assert.Equal(t, int32(1), disconnected.Load(), "overflowed voice bootstrap must disconnect client")
+		assert.Empty(t, client.Send, "overflowed voice bootstrap must not emit partial roster frames")
+	})
+
+	t.Run("sendVoiceBootstrapSnapshots fails closed when c.Send is completely full", func(t *testing.T) {
+		hub := NewHub(db, nil)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+
+		client := &Client{
+			ID:                   uuid.New(),
+			UserID:               viewer,
+			Hub:                  hub,
+			Send:                 make(chan []byte, 1),
+			Channels:             make(map[uuid.UUID]bool),
+			voiceRosterV2Capable: true,
+		}
+		client.Send <- []byte(`{"type":"blocker"}`)
+		client.beginVoiceBootstrap()
+
+		hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+		assert.Equal(t, int32(1), disconnected.Load(), "full c.Send during sendVoiceBootstrapSnapshots must disconnect client")
+		assert.Equal(t, 1, len(client.Send))
+	})
 }
 
 func TestSelfSoftDisconnectNamePrivacyUnit(t *testing.T) {
