@@ -264,9 +264,12 @@ TURNS (`5349/tcp`). Legacy TLS 1.2-only probes and clients are intentionally rej
   (`X25519`/`secp256r1`) and automatically upgrades to hybrid post-quantum
   `X25519MLKEM768` once the host upgrades to OpenSSL 3.5+, with zero config changes.
 - **Coturn TURNS (`5349/tcp`):** `infrastructure/docker/coturn/turnserver.conf`
-  sets `no-tlsv1_2`, enforcing TLS 1.3 minimum on `5349/tcp` while preserving the
-  `DTLSv1.2` floor for DTLS (`turnserver(1)`). The pinned
-  `coturn/coturn:4.19.2-alpine` image (OpenSSL 3.5+) negotiates
+  sets `no-tlsv1_2`, enforcing a TLS 1.3 minimum on `5349/tcp`. DTLS listeners
+  are disabled by default (`--dtls` is not enabled) and are **unsupported** with
+  `no-tlsv1_2` on the pinned `coturn/coturn:4.19.2-alpine` image because
+  upstream `4.19.2` caps `dtls_ctx` to `DTLS1_VERSION` when `no-tlsv1_2` is
+  set (`src/apps/relay/mainrelay.c`), rather than retaining `DTLSv1.2`. On TCP
+  TURNS (`5349/tcp`), `coturn/coturn:4.19.2-alpine` (OpenSSL 3.5+) negotiates
   `X25519MLKEM768` by default.
 - **Readiness output (`selfhost-tls.py` / `concord-selfhost health`):**
   `infrastructure/deploy/selfhost-tls.py` enforces `ssl.TLSVersion.TLSv1_3`

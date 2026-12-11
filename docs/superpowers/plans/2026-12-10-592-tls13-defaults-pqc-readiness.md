@@ -102,7 +102,7 @@
 - **Changes (via `docs-writer`):**
   - Update intro and completion sections to reflect TLS 1.3 verification and the structured `selfhost-tls.py` status line.
   - Add **TLS protocol floor and post-quantum readiness** section covering:
-    - TLS 1.3-only floor on host nginx (`443/tcp`, all server blocks including Admin Console) and coturn (`5349/tcp`; `DTLSv1.2` preserved for DTLS).
+    - TLS 1.3-only floor on host nginx (`443/tcp`, all server blocks including Admin Console) and coturn (`5349/tcp`; DTLS listeners disabled by default and unsupported under `no-tlsv1_2` on pinned `coturn:4.19.2-alpine`).
     - `X25519MLKEM768` hybrid PQC active by default on `coturn/coturn:4.19.2-alpine` (OpenSSL 3.5+); host nginx uses `ssl_ecdh_curve auto;` for automatic upgrade once host OpenSSL ≥ 3.5.
     - Structured `selfhost-tls.py` / `concord-selfhost health` readiness output (`tls=TLSv1.3 key_exchange=<token> pqc=<token>`) and graceful `unavailable` reporting on Python < 3.15 / OpenSSL < 3.2.
     - Manual verification command (`openssl s_client -connect <host>:5349 -servername <domain> -tls1_3 -brief` and `-tls1_2` negative check).

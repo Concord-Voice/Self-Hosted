@@ -25,7 +25,7 @@ Self-hosted Concord Voice deployments currently permit TLS 1.2 downgrade on both
 - **OpenSSL (Context7 `/openssl/openssl`, `openssl-3.5.9/NEWS.md`, `wiki/TLS1.3`):**
   - OpenSSL 3.5.0+ includes and prefers hybrid PQC KEM groups (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) by default; `ssl_conf_command` is unnecessary.
 - **coturn (`turnserver(1)`, Context7 `/coturn/coturn`, `man/man1/turnserver.1`):**
-  - `no-tlsv1_2` sets `TLSv1.3`/`DTLSv1.2` as the minimum supported protocol version.
+  - `no-tlsv1_2` enforces `TLSv1.3` minimum on `5349/tcp` (`SSL_CTX_set_min_proto_version(tls_ctx, TLS1_3_VERSION)`). Although `turnserver(1)` states `TLSv1.3`/`DTLSv1.2`, upstream `coturn` `4.19.2` (`src/apps/relay/mainrelay.c:4522-4537`) disables DTLS listeners by default unless `--dtls` is passed and calls `SSL_CTX_set_max_proto_version(dtls_ctx, DTLS1_VERSION)` when `no-tlsv1_2` is set; opt-in DTLS is therefore unsupported on pinned `coturn:4.19.2-alpine`.
   - Default `--ec-curve-name` and `--cipher-list` use OpenSSL library defaults for TLS 1.3 (automatically negotiating `X25519MLKEM768` on `coturn/coturn:4.19.2-alpine`).
 - **Python `ssl` (CPython, Context7 `/python/cpython`, `Doc/library/ssl.rst`, `v3.14.10` & `main`):**
   - Python 3.10+ requires OpenSSL ≥ 1.1.1 (PEP 644); `ssl.HAS_TLSv1_3` still guards custom `no-tls1_3` builds.
@@ -41,7 +41,7 @@ Self-hosted Concord Voice deployments currently permit TLS 1.2 downgrade on both
 | **D1** | PQC key-exchange detection & sanitization | Pure stdlib `SSLSocket.group()` feature detection + closed `TLS_GROUP_CATALOG` | Preserves zero-subprocess, single-monotonic-deadline, zero-ambient-trust, and zero-raw-diagnostic-leak invariants (`selfhost-tls.py`, `test_selfhost_tls.py`, `test-selfhost-tls-readiness.sh`). Unrecognized non-empty strings map to `("unknown", "unknown")`; absent `group()`, `None`, `""`, non-`str`, or `NotImplementedError`/`ssl.SSLError`/`OSError` map to `("unavailable", "unavailable")`. |
 | **D2** | Case sensitivity & OpenSSL aliases | Casefolded lookup table (`raw_group.casefold()`, no `.strip()`) | Handles OpenSSL's `"x25519"`, `"prime256v1"`, `"p-256"` aliases accurately while mapping whitespace-padded or hostile strings to `("unknown", "unknown")`. |
 | **D3** | Local pre-commit parity vs hook image | Register `test-selfhost-tls-defaults.sh` in `scripts/tests/run-selfhost-deploy-tests.sh` `SUITES`; extend `.pre-commit-config.yaml` (`selfhost-deploy-tests` `files:` regex) and `test-selfhost-byo-s3.sh` (`tls_inputs`) to cover `infrastructure/deploy/nginx/concordvoice.conf`, `infrastructure/deploy/nginx/admin-console.conf.template`, and `infrastructure/deploy/tests/test-selfhost-tls-defaults.sh`; do **not** modify `Dockerfile.selfhost-hook` | Ensures local pre-commit triggers `run-selfhost-deploy-tests.sh` on nginx TLS template and suite edits as well as `selfhost-tls.(sh\|py)` and `turnserver.conf`, while CI (`pr-ci.yml`) installs `nginx` and auto-runs all `infrastructure/deploy/tests/test-*.sh`. `test-selfhost-tls-defaults.sh` runs static + `render_nginx` + coturn-config checks everywhere and live `nginx` TLS 1.3/1.2 handshakes whenever `nginx` is on `PATH` (failing closed if `CI` is set and `nginx` is absent). |
-| **D4** | Coturn protocol floor directive | `no-tlsv1_2` alone | Per `turnserver(1)`, `no-tlsv1_2` sets `TLSv1.3`/`DTLSv1.2` as the minimum supported protocol version in one directive while keeping `DTLSv1.2` intact and satisfying `coturn-entrypoint.sh`. |
+| **D4** | Coturn protocol floor directive | `no-tlsv1_2` alone | Enforces `TLSv1.3` minimum on TCP TURNS (`5349/tcp`) in one directive while satisfying `coturn-entrypoint.sh`. DTLS listeners are off by default (`--dtls` is not enabled) and explicitly documented as unsupported under `no-tlsv1_2` on pinned `coturn:4.19.2-alpine` (whose `mainrelay.c` caps `dtls_ctx` to `DTLS1_VERSION`). |
 | **D5** | Live coturn TLS 1.2 refusal verification | Daemon-free `test-selfhost-tls-defaults.sh` + live stdlib TLS 1.2-only refusal probe in `test-selfhost-tls-selected-consumer.py` | Keeps `test-selfhost-tls-defaults.sh` compatible with `--network none`; `test-selfhost-tls-selected-consumer.py` already boots pinned `coturn:4.19.2-alpine` with the shipped `turnserver.conf`. Runbook documents external `openssl s_client -tls1_3 -brief` verification for `X25519MLKEM768`. |
 | **OQ1** | `admin-console.conf.template` scope | **Included in #592** | `admin-console.conf.template` currently omits `ssl_protocols` and silently inherits TLS 1.0–1.2 defaults from `/etc/nginx/nginx.conf`. Hardening it closes the last TLS 1.2 vhost in `infrastructure/deploy/nginx/` with zero renderer/test breakage (`concord-ctl.sh` `render_admin_config()` checks `server_blocks == 1` and `# CONCORD_ADMIN_CLIENT_IP_PROVENANCE`). |
 | **OQ3** | Installer `render_nginx` verification | **Included in `test-selfhost-tls-defaults.sh`** | Exercises the real unprivileged `install-selfhost.sh render_nginx` output through `nginx -t` and live loopback TLS 1.3/1.2 handshakes. |
@@ -73,7 +73,9 @@ In `infrastructure/deploy/nginx/admin-console.conf.template` (under `ssl_certifi
 
 Under `# ── Security ──` (after `fingerprint`):
 ```ini
-# Enforce TLS 1.3 minimum on 5349/tcp while preserving DTLSv1.2 floor (turnserver(1)).
+# Enforce TLS 1.3 minimum on 5349/tcp. DTLS listeners are off by default
+# (no --dtls flag) and unsupported with no-tlsv1_2 on coturn 4.19.2, which
+# caps dtls_ctx max version to DTLS1_VERSION in mainrelay.c.
 # OpenSSL 3.5+ defaults in coturn/coturn:4.19.2-alpine negotiate X25519MLKEM768 automatically.
 no-tlsv1_2
 ```
@@ -133,5 +135,5 @@ no-tlsv1_2
 6. `infrastructure/deploy/tests/test-selfhost-tls-readiness.sh` verifies structured TLS 1.3 stdout, rejects a TLS 1.2-only loopback listener, and retains zero-leak + shared-deadline checks.
 7. `infrastructure/deploy/tests/test-selfhost-tls-defaults.sh` passes locally and in `scripts/tests/run-selfhost-deploy-tests.sh` (failing closed under `CI=true` if `nginx` is absent).
 8. Existing regression suites pass: `test-control-plane-bluegreen-nginx.sh`, `test-selfhost-tls-callers.sh`, `scripts/tests/test-concord-selfhost.sh`, `scripts/tests/test-install-selfhost.sh`.
-9. **Docs to update:** `docs/runbooks/self-hosted-tls.md` documents the TLS 1.3 floor on nginx + coturn `5349/tcp` (with `DTLSv1.2` preserved), PQC `X25519MLKEM768` readiness, `selfhost-tls.py` status tokens and graceful `unavailable` fallback, and manual `openssl s_client` verification.
+9. **Docs to update:** `docs/runbooks/self-hosted-tls.md` documents the TLS 1.3 floor on nginx + coturn `5349/tcp` (with DTLS listeners explicitly documented as disabled by default and unsupported under `no-tlsv1_2` on pinned `coturn:4.19.2-alpine`), PQC `X25519MLKEM768` readiness, `selfhost-tls.py` status tokens and graceful `unavailable` fallback, and manual `openssl s_client` verification.
 10. **Out of scope (tracked under `#591`):** `.github/SECURITY.md` (org-wide Hosted + Self-Hosted doc) and `docs/runbooks/selfhost-machine-output.md` (`health --json` `schema: 1` unchanged).
