@@ -4,7 +4,7 @@ GHSA-g3hv-75wg-m249 affects minimatch versions from 7.0.0 up to, but not includi
 
 The old CI license checker depends on `glob@7`, which reads minimatch's `_glob` matcher field. Forcing minimatch 11 under that old glob crashes the checker during a real production inventory. The locked tool therefore uses `license-checker-rseidelsohn@5.0.1` with tool-local minimatch 11.0.3 and glob 14.0.3 overrides. Glob 14.0.3 also clears GHSA-3g3m-2fjr-6pw4. These overrides cross seven declared dependency ranges, recorded in the tool's `.override-range-baseline.json`; the linter must continue to expose any new consumer or range change.
 
-The root workspace now resolves minimatch 11.0.8 within the ranges declared by ESLint 10.15.0, `@eslint/config-array` 0.23.6, and `@typescript-eslint/typescript-estree` 8.73.0. The two temporary scoped minimatch overrides and their three baseline rows have been removed.
+The root workspace now resolves minimatch 11.0.10 within the ranges declared by ESLint 10.15.0, `@eslint/config-array` 0.23.6, and `@typescript-eslint/typescript-estree` 8.73.0. The two temporary scoped minimatch overrides and their three baseline rows have been removed.
 
 The root workspace keeps the scoped `@microsoft/eslint-formatter-sarif` override to `$eslint`. The formatter declares `eslint@^8.9.0` and loads the host ESLint through `require.main.require('eslint')`. The override removes the unused nested ESLint 8 tree, which previously brought in four minimatch 3.1.5 copies and `glob@7`. The root baseline records the formatter’s exact resolution at ESLint 10.15.0.
 
