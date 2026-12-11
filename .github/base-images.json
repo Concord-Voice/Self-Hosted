@@ -38,25 +38,25 @@
       "build_contexts": ["admin_ui"],
       "stages": [
         {"alias": "admin-ui-builder", "registry": "docker.io", "repository": "library/node", "tag": "^26-alpine$"},
-        {"alias": "builder", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.[0-9]+-alpine$"},
+        {"alias": "builder", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.[0-9]+-alpine3\\.25$"},
         {"registry": "docker.io", "repository": "library/alpine", "tag": "^3\\.24$"}
       ]
     },
     "services/control-plane/Dockerfile.account-authority": {
       "stages": [
-        {"alias": "builder", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.[0-9]+-alpine$"},
+        {"alias": "builder", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.[0-9]+-alpine3\\.25$"},
         {"scratch": true}
       ]
     },
     "services/control-plane/Dockerfile.ops-agent": {
       "stages": [
-        {"alias": "builder", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.[0-9]+-alpine$"},
+        {"alias": "builder", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.[0-9]+-alpine3\\.25$"},
         {"scratch": true}
       ]
     },
     "services/control-plane/Dockerfile.redis-auth-controller": {
       "stages": [
-        {"alias": "builder", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.[0-9]+-alpine$"},
+        {"alias": "builder", "registry": "docker.io", "repository": "library/golang", "tag": "^1\\.27\\.[0-9]+-alpine3\\.25$"},
         {"registry": "docker.io", "repository": "library/alpine", "tag": "^3\\.24$"}
       ]
     },
