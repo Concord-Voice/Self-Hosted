@@ -1468,6 +1468,38 @@ describe('credential-epoch ejection', () => {
     ).toBe('unclean');
   });
 
+  it('falls back to forcedDisconnect=true before teardown awaits when captured socket has no sessionGeneration (SH-15)', async () => {
+    const socket = {
+      emit: vi.fn(),
+      disconnect: vi.fn(),
+      data: {
+        userId: USER_ID,
+        roomId: CHANNEL_ID,
+      } as Record<string, unknown>,
+    };
+    const io: ForceDisconnectIO = {
+      sockets: {
+        sockets: new Map([[SOCKET_ID, socket]]),
+        adapter: { rooms: new Map() },
+      },
+    };
+    let midAwaitClassification: string | undefined;
+    const { rm } = makeRoomManager({ socketId: SOCKET_ID });
+    vi.mocked(rm.leaveRoomIfSocketOwned).mockImplementation(async () => {
+      midAwaitClassification = classifySocketDisconnectReason(
+        'transport close',
+        isForcedDisconnectForSocketData(socket.data)
+      );
+      return true;
+    });
+
+    await handleForceDisconnect(rm, io, CHANNEL_ID, USER_ID, undefined, REVOKED);
+
+    expect(midAwaitClassification).toBe('forced');
+    expect(socket.data.forcedDisconnect).toBe(true);
+    expect(socket.disconnect).toHaveBeenCalledWith(true);
+  });
+
   it('rejects malformed or same-epoch commands before touching room state', async () => {
     const getSessions = vi.fn(() => []);
     const handler = createCredentialEpochEjectionAckHandler(

@@ -1610,6 +1610,126 @@ func TestVoiceBootstrapAuthRevocationFenceUnit(t *testing.T) {
 		snap := decodeSnapshotFrame(t, readFrameWithTimeout(t, client, time.Second))
 		assert.Contains(t, snap.Data.ServerChannels, chanA.String())
 	})
+
+	t.Run("open BeginAudienceRevocation bracket blocks delivery and retries cleanly after release (SH-14)", func(t *testing.T) {
+		serverID := uuid.New()
+		channelID := uuid.New()
+		viewer := uuid.New()
+
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+		var attempts atomic.Int32
+		checker := newStubVoiceVisibilityChecker()
+		checker.grant(viewer, channelID)
+
+		db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			switch {
+			case strings.Contains(query, "FROM voice_participants"):
+				if attempts.Add(1) == 1 {
+					entered <- struct{}{}
+					<-release
+				}
+				return serverVoiceBootstrapCols, [][]driver.Value{{
+					serverID.String(), "Srv", channelID.String(), "Secret VC",
+					uuid.NewString(), "alice", "Alice", "",
+					false, false, false, false, false, false,
+					joinedAt, nil, nil, joinedAt,
+				}}, nil
+			case strings.Contains(query, "FROM dm_voice_participants"):
+				return dmVoiceBootstrapCols, nil, nil
+			default:
+				return nil, nil, errors.New("unexpected query")
+			}
+		})
+
+		hub := NewHub(db, nil)
+		hub.SetChannelPermissionChecker(checker)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+
+		client := newTestGatingClient(hub, viewer, true)
+		client.beginVoiceBootstrap()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+		}()
+
+		<-entered
+		// Open a revocation bracket while attempt 1 is in flight and keep it open
+		// until after attempt 1 finishes its query.
+		closeBracket := hub.BeginAudienceRevocation()
+		close(release)
+		time.Sleep(15 * time.Millisecond)
+		assert.Empty(t, client.Send, "open BeginAudienceRevocation bracket must block bootstrap delivery")
+
+		// Revoke visibility before closing the bracket, then release.
+		checker.revoke(viewer, channelID)
+		closeBracket()
+		<-done
+
+		assert.Equal(t, int32(2), attempts.Load(), "bootstrap must retry after revocation bracket closes")
+		assert.Equal(t, int32(0), disconnected.Load())
+		snap := decodeSnapshotFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Empty(t, snap.Data.ServerChannels, "retried snapshot must reflect post-bracket visibility")
+	})
+
+	t.Run("BeginAudienceRevocation that opens and closes mid-query triggers retry rather than delivering pre-commit state (SH-14)", func(t *testing.T) {
+		serverID := uuid.New()
+		channelID := uuid.New()
+		viewer := uuid.New()
+
+		var attempts atomic.Int32
+		var hubRef atomic.Pointer[Hub]
+		checker := newStubVoiceVisibilityChecker()
+		checker.grant(viewer, channelID)
+
+		db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			switch {
+			case strings.Contains(query, "FROM voice_participants"):
+				if attempts.Add(1) == 1 {
+					// Open AND close the revocation bracket completely during attempt 1.
+					if h := hubRef.Load(); h != nil {
+						closeBracket := h.BeginAudienceRevocation()
+						checker.revoke(viewer, channelID)
+						closeBracket()
+					}
+				}
+				return serverVoiceBootstrapCols, [][]driver.Value{{
+					serverID.String(), "Srv", channelID.String(), "Secret VC",
+					uuid.NewString(), "alice", "Alice", "",
+					false, false, false, false, false, false,
+					joinedAt, nil, nil, joinedAt,
+				}}, nil
+			case strings.Contains(query, "FROM dm_voice_participants"):
+				return dmVoiceBootstrapCols, nil, nil
+			default:
+				return nil, nil, errors.New("unexpected query")
+			}
+		})
+
+		hub := NewHub(db, nil)
+		hub.SetChannelPermissionChecker(checker)
+		hubRef.Store(hub)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+
+		client := newTestGatingClient(hub, viewer, true)
+		client.beginVoiceBootstrap()
+		hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+
+		assert.Equal(t, int32(2), attempts.Load(), "completed mid-query revocation bracket must still trigger retry")
+		assert.Equal(t, int32(0), disconnected.Load())
+		snap := decodeSnapshotFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Empty(t, snap.Data.ServerChannels, "retried snapshot must not deliver pre-commit visibility")
+	})
 }
 
 // TestVoiceBootstrapDeadlineTimeoutDisconnectsClientUnit proves SH-7: a context

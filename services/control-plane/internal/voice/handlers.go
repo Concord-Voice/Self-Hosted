@@ -805,6 +805,58 @@ func (h *Handler) GetParticipants(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"participants": participants})
 }
 
+func (h *Handler) reapExpiredSoftPresenceBeforeJoin(c *gin.Context, userID string) bool {
+	userUUID, parseErr := uuid.Parse(userID)
+	if parseErr != nil || userUUID == uuid.Nil {
+		return true
+	}
+	if _, reapErr := h.softPresenceCleaner().reapExpiredSoftDisconnectedServerVoiceForUser(
+		c.Request.Context(), userUUID,
+	); reapErr != nil {
+		h.log.Error("voice join: expired soft-presence cleanup failed",
+			"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", reapErr))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
+		return false
+	}
+	return true
+}
+
+func (h *Handler) resolveVoiceJoinTiers(
+	ctx context.Context,
+	userID, preflightServerID string,
+) (string, string) {
+	userTier := entitlements.TierFree
+	if h.entCache != nil {
+		userTier = h.entCache.GetTier(ctx, userID)
+	}
+	return userTier, h.serverTier(ctx, preflightServerID)
+}
+
+type voiceJoinFinalizeParams struct {
+	tx                *sql.Tx
+	isMediaHop        bool
+	preflightServerID string
+	channelID         string
+	userID            string
+	admission         voiceJoinAdmission
+	authorization     voiceJoinAuthorization
+}
+
+func (h *Handler) finalizeVoiceJoinAuthorizationTx(
+	c *gin.Context,
+	params voiceJoinFinalizeParams,
+) (voiceJoinAuthorization, int64, bool) {
+	if params.isMediaHop && params.admission.Activate {
+		return h.completeActivatedVoiceAdmission(
+			c, params.tx, params.preflightServerID, params.channelID, params.userID, params.admission,
+		)
+	}
+	revision, committed := h.commitVoiceJoinAuthorization(
+		c, params.tx, params.isMediaHop, params.channelID, params.userID, params.admission, params.authorization,
+	)
+	return params.authorization, revision, committed
+}
+
 // AuthorizeJoin checks that a user can join a voice channel and returns
 // media plane connection details.
 // POST /channels/:id/voice/join
@@ -825,24 +877,13 @@ func (h *Handler) AuthorizeJoin(c *gin.Context) {
 	// Finalize any expired soft-disconnect slot (and its held move_granted
 	// override) BEFORE running RBAC/temp-grant authorization so a post-deadline
 	// reconnect can never ride an expired temp grant while waiting for the 2s reaper.
-	if userUUID, parseErr := uuid.Parse(userID); parseErr == nil && userUUID != uuid.Nil {
-		if _, reapErr := h.softPresenceCleaner().reapExpiredSoftDisconnectedServerVoiceForUser(
-			c.Request.Context(), userUUID,
-		); reapErr != nil {
-			h.log.Error("voice join: expired soft-presence cleanup failed",
-				"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", reapErr))
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
-			return
-		}
+	if !h.reapExpiredSoftPresenceBeforeJoin(c, userID) {
+		return
 	}
 	// Both resolvers may read through to Postgres. Do that before acquiring the
 	// credential and visibility fences so a cold cache cannot lease a second
 	// pool connection while the authorization transaction owns the first.
-	userTier := entitlements.TierFree
-	if h.entCache != nil {
-		userTier = h.entCache.GetTier(c.Request.Context(), userID)
-	}
-	serverTier := h.serverTier(c.Request.Context(), preflightServerID)
+	userTier, serverTier := h.resolveVoiceJoinTiers(c.Request.Context(), userID, preflightServerID)
 
 	// The credential guard owns the users row until the authoritative channel,
 	// membership, and permission decision has been made. Committing it before
@@ -874,6 +915,21 @@ func (h *Handler) AuthorizeJoin(c *gin.Context) {
 		return
 	}
 
+	var completed bool
+	var authorizationRevision int64
+	authorization, authorizationRevision, completed = h.finalizeVoiceJoinAuthorizationTx(c, voiceJoinFinalizeParams{
+		tx:                tx,
+		isMediaHop:        isMediaHop,
+		preflightServerID: preflightServerID,
+		channelID:         channelID,
+		userID:            userID,
+		admission:         admission,
+		authorization:     authorization,
+	})
+	if !completed {
+		return
+	}
+	channelID = authorization.channelID
 	// Resolve the server's Mach tier once and reuse it for both the media
 	// entitlement and the room-cap tier below: same serverID and request
 	// context, so the result is identical, and once #1556 makes serverTier a
@@ -890,22 +946,6 @@ func (h *Handler) AuthorizeJoin(c *gin.Context) {
 	// for wire stability. DMs do NOT carry this field (see dm/handlers.go) — there
 	// the media-plane derives the cap from the max present-participant tier.
 	mediaEnt, roomOwnerTier := resolveVoiceJoinMediaEntitlements(userTier, serverTier, authorization.audioQualityTier)
-	var authorizationRevision int64
-	if isMediaHop && admission.Activate {
-		var completed bool
-		authorization, authorizationRevision, completed = h.completeActivatedVoiceAdmission(c, tx, preflightServerID, channelID, userID, admission)
-		if !completed {
-			return
-		}
-		channelID = authorization.channelID
-		mediaEnt, roomOwnerTier = resolveVoiceJoinMediaEntitlements(userTier, serverTier, authorization.audioQualityTier)
-	} else {
-		var committed bool
-		authorizationRevision, committed = h.commitVoiceJoinAuthorization(c, tx, isMediaHop, channelID, userID, admission, authorization)
-		if !committed {
-			return
-		}
-	}
 
 	h.log.Info("Voice join authorized", "user_id", sanitizeLogValue(userID), "channel_id", sanitizeLogValue(channelID), "server_id", sanitizeLogValue(authorization.serverID), "media_tier", mediaEnt.Tier)
 

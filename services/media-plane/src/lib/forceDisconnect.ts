@@ -899,15 +899,18 @@ function sweepStaleSockets(
  */
 function markCapturedSocketsForced(
   capturedSockets: Iterable<{
-    socket?: ForceDisconnectSocket;
+    socket: ForceDisconnectSocket;
     session?: VoiceEnforcementSession;
     sessionGeneration?: string;
   }>
 ): void {
   for (const captured of capturedSockets) {
+    if (!captured.socket?.data) continue;
     const generation = captured.session?.sessionGeneration ?? captured.sessionGeneration;
-    if (captured.socket?.data && generation) {
+    if (generation) {
       captured.socket.data.forcedDisconnectSessionGeneration = generation;
+    } else {
+      captured.socket.data.forcedDisconnect = true;
     }
   }
 }

@@ -96,10 +96,11 @@ type voiceChannelOccupancy struct {
 }
 
 type voiceAuthRevSnapshot struct {
-	globalRev  uint64
-	userID     uuid.UUID
-	userRev    uint64
-	serverRevs map[uuid.UUID]uint64
+	globalRev          uint64
+	presenceAuthzState uint64
+	userID             uuid.UUID
+	userRev            uint64
+	serverRevs         map[uuid.UUID]uint64
 }
 
 type voiceCountClientTarget struct {
@@ -160,13 +161,22 @@ func (h *Hub) currentUserVoiceAuthRevision(userID uuid.UUID) uint64 {
 	return rev
 }
 
+func (h *Hub) presenceAuthzBracketClean(startState uint64) bool {
+	if h == nil {
+		return true
+	}
+	current := h.presenceAuthzState.Load()
+	return current&presenceAuthzOpenMask == 0 && current == startState
+}
+
 func (h *Hub) captureVoiceAuthRevSnapshot(userID uuid.UUID, serverIDs []uuid.UUID) voiceAuthRevSnapshot {
 	if h == nil {
 		return voiceAuthRevSnapshot{}
 	}
 	snap := voiceAuthRevSnapshot{
-		globalRev: h.voiceGlobalAuthRev.Load(),
-		userID:    userID,
+		globalRev:          h.voiceGlobalAuthRev.Load(),
+		presenceAuthzState: h.presenceAuthzState.Load(),
+		userID:             userID,
 	}
 	h.voiceAuthRevMu.RLock()
 	if userID != uuid.Nil {
@@ -191,7 +201,7 @@ func (h *Hub) voiceAuthSnapshotMatches(snap voiceAuthRevSnapshot, serverIDs []uu
 	if h == nil {
 		return true
 	}
-	if h.voiceGlobalAuthRev.Load() != snap.globalRev {
+	if h.voiceGlobalAuthRev.Load() != snap.globalRev || !h.presenceAuthzBracketClean(snap.presenceAuthzState) {
 		return false
 	}
 	h.voiceAuthRevMu.RLock()
@@ -211,7 +221,7 @@ func (h *Hub) voiceCountTargetAuthMatches(target voiceCountClientTarget, authSna
 	if h == nil {
 		return true
 	}
-	if h.voiceGlobalAuthRev.Load() != authSnap.globalRev {
+	if h.voiceGlobalAuthRev.Load() != authSnap.globalRev || !h.presenceAuthzBracketClean(authSnap.presenceAuthzState) {
 		return false
 	}
 	h.voiceAuthRevMu.RLock()
@@ -558,7 +568,7 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 		return
 	}
 	for attempt := 0; attempt < maxVoiceBootstrapAuthRetries; attempt++ {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !h.waitForServerVoiceAuthorizationClear(ctx.Done()) {
 			client.failVoiceBootstrapAndDisconnect()
 			return
 		}
@@ -1266,7 +1276,7 @@ func (h *Hub) publishServerVoiceCountTargets(
 		h.voiceCountPublishMu.Unlock()
 		return
 	}
-	if h.voiceGlobalAuthRev.Load() != authSnap.globalRev {
+	if h.voiceGlobalAuthRev.Load() != authSnap.globalRev || !h.presenceAuthzBracketClean(authSnap.presenceAuthzState) {
 		h.voiceCountPublishMu.Unlock()
 		h.BroadcastServerVoiceCounts()
 		return

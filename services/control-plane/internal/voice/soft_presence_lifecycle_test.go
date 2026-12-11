@@ -1033,3 +1033,206 @@ func TestDMVoiceFreshJoinAfterSoftDisconnectExpiryBeforeReaper(t *testing.T) {
 	assert.False(t, hasReclaimed && reclaimedVal == true,
 		"fresh DM join after soft-disconnect expiry must NOT set reclaimed=true")
 }
+
+func TestServerVoiceHeartbeatReclaimsSoftDisconnectedParticipantWithReclaimedTrue(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+
+	owner := ts.CreateTestUser(t, "sp_srvhb_owner")
+	target := ts.CreateTestUser(t, "sp_srvhb_target")
+	serverID := ts.CreateTestServer(t, owner.ID, "Server Heartbeat Reclaim")
+	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
+	vc := ts.CreateVoiceChannel(t, serverID, "hb-reclaim-vc")
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": vc,
+		"userId":    target.ID,
+		"username":  target.Username,
+		"timestamp": base.Format(time.RFC3339Nano),
+	}))
+	uncleanAt := base.Add(time.Second)
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      vc,
+		"userId":         target.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      uncleanAt.Format(time.RFC3339Nano),
+	}))
+	discAt, _, _ := queryServerVoiceSoftDisconnectTimes(t, ts.DB, vc, target.ID)
+	require.True(t, discAt.Valid, "target must be soft-disconnected before heartbeat reclaim")
+
+	ownerV2Conn := connectSoftPresenceWSClient(t, ts, owner, true)
+	subscribeVoiceWireServer(t, ownerV2Conn, serverID)
+	synchronizeVoiceWireClient(t, ownerV2Conn)
+
+	// Media-plane heartbeat reports target active again -> DB clears soft-disconnect
+	// and v2 WS receives voice_state_update(joined, reclaimed: true, connection_state: connected).
+	hbAt := uncleanAt.Add(2 * time.Second)
+	sub.HandleHeartbeat(mustJSON(t, map[string]interface{}{
+		"channelId": vc,
+		"userIds":   []string{target.ID},
+		"timestamp": hbAt.Format(time.RFC3339Nano),
+	}))
+
+	discAfter, expAfter, _ := queryServerVoiceSoftDisconnectTimes(t, ts.DB, vc, target.ID)
+	assert.False(t, discAfter.Valid, "server heartbeat reclaim must clear disconnected_at")
+	assert.False(t, expAfter.Valid, "server heartbeat reclaim must clear disconnect_expires_at")
+
+	reclaimFrame := waitForVoiceStateAction(t, ownerV2Conn, "voice_state_update", "joined", target.ID)
+	assert.Equal(t, vc, reclaimFrame.Data["channel_id"])
+	assert.Equal(t, serverID, reclaimFrame.Data["server_id"])
+	assert.Equal(t, true, reclaimFrame.Data["reclaimed"], "server heartbeat reclaim must emit reclaimed=true")
+	assert.Equal(t, "connected", reclaimFrame.Data["connection_state"])
+}
+
+func connectSoftPresenceReplicaWSClient(
+	t *testing.T,
+	ts *testhelpers.TestServer,
+	replicaURL string,
+	user testhelpers.TestUser,
+) *gorillaWS.Conn {
+	t.Helper()
+	issued := ts.DoRequest(http.MethodPost, "/api/v1/auth/ws-ticket", nil,
+		testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, issued.Code)
+	var body struct {
+		Ticket string `json:"ticket"`
+	}
+	testhelpers.ParseJSON(t, issued, &body)
+	require.NotEmpty(t, body.Ticket)
+
+	wsURL := "ws" + strings.TrimPrefix(replicaURL, "http") +
+		"/api/v1/ws?ticket=" + body.Ticket + "&activity_rich_presence=1&voice_roster_v2=1"
+	conn, resp, err := gorillaWS.DefaultDialer.Dial(wsURL, nil)
+	require.NoError(t, err)
+	if resp != nil && resp.Body != nil {
+		t.Cleanup(func() { _ = resp.Body.Close() })
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+	return conn
+}
+
+func TestTwoReplicaHubsConvergeSoftDisconnectBroadcasts(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	winner := newTestSubscriber(ts)
+	replicaHub, replicaURL := newVoiceReplicaHub(t, ts)
+	loser := newTestSubscriberWithHub(ts, replicaHub)
+
+	var winnerDisconnects, loserDisconnects atomic.Int32
+	winner.SetDisconnectAllRichPresenceClientsHookForTest(func() { winnerDisconnects.Add(1) })
+	loser.SetDisconnectAllRichPresenceClientsHookForTest(func() { loserDisconnects.Add(1) })
+
+	// 1. Server VC multi-replica unclean disconnect convergence.
+	owner := ts.CreateTestUser(t, "sp_rep_srv_owner")
+	target := ts.CreateTestUser(t, "sp_rep_srv_target")
+	serverID := ts.CreateTestServer(t, owner.ID, "Two Replica SoftPresence")
+	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
+	vc := ts.CreateVoiceChannel(t, serverID, "rep-vc")
+
+	winnerConn := connectSoftPresenceWSClient(t, ts, owner, true)
+	loserConn := connectSoftPresenceReplicaWSClient(t, ts, replicaURL, owner)
+	subscribeVoiceWireServer(t, winnerConn, serverID)
+	subscribeVoiceWireServer(t, loserConn, serverID)
+	synchronizeVoiceWireClient(t, winnerConn)
+	synchronizeVoiceWireClient(t, loserConn)
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+	joinedPayload := mustJSON(t, map[string]interface{}{
+		"channelId": vc,
+		"userId":    target.ID,
+		"username":  target.Username,
+		"timestamp": base.Format(time.RFC3339Nano),
+	})
+	winner.HandleJoined(joinedPayload)
+	loser.HandleJoined(joinedPayload)
+	waitForVoiceStateAction(t, winnerConn, "voice_state_update", "joined", target.ID)
+
+	uncleanPayload := mustJSON(t, map[string]interface{}{
+		"channelId":      vc,
+		"userId":         target.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      base.Add(time.Second).Format(time.RFC3339Nano),
+	})
+	winner.HandleLeft(uncleanPayload)
+	discAfterWinner, expAfterWinner, _ := queryServerVoiceSoftDisconnectTimes(t, ts.DB, vc, target.ID)
+	require.True(t, discAfterWinner.Valid)
+
+	loser.HandleLeft(uncleanPayload)
+	discAfterLoser, expAfterLoser, _ := queryServerVoiceSoftDisconnectTimes(t, ts.DB, vc, target.ID)
+	assert.True(t, discAfterWinner.Time.Equal(discAfterLoser.Time), "losing replica must not mutate disconnected_at")
+	assert.True(t, expAfterWinner.Time.Equal(expAfterLoser.Time), "losing replica must not extend disconnect_expires_at")
+
+	winnerSoft := waitForVoiceStateAction(t, winnerConn, "voice_state_update", "soft_disconnected", target.ID)
+	loserSoft := waitForVoiceStateAction(t, loserConn, "voice_state_update", "soft_disconnected", target.ID)
+	assert.Equal(t, winnerSoft.Data["disconnected_at"], loserSoft.Data["disconnected_at"])
+	assert.Equal(t, winnerSoft.Data["disconnect_expires_at"], loserSoft.Data["disconnect_expires_at"])
+	assert.Equal(t, winnerSoft.Data["event_ts_us"], loserSoft.Data["event_ts_us"])
+	assert.Equal(t, int32(0), winnerDisconnects.Load())
+	assert.Equal(t, int32(0), loserDisconnects.Load())
+
+	// 2. DM call multi-replica unclean disconnect convergence.
+	peerA := ts.CreateTestUser(t, "sp_rep_dm_peera")
+	peerB := ts.CreateTestUser(t, "sp_rep_dm_peerb")
+	_, err := ts.DB.Exec(`
+		INSERT INTO friendships (requester_id, addressee_id, status)
+		VALUES ($1, $2, 'accepted')
+	`, peerA.ID, peerB.ID)
+	require.NoError(t, err)
+	convID := ts.CreateDMConversation(t, peerA.ID, peerB.ID)
+	callID := uuid.New()
+	require.NoError(t, dm.RefreshDMVoiceCallLease(
+		context.Background(), ts.Redis,
+		dm.VoiceCallLease{
+			ConversationID: uuid.MustParse(convID),
+			CallID:         callID,
+			CallerUserID:   uuid.MustParse(peerA.ID),
+		},
+		dm.DMVoiceCallLeaseTTL,
+		true,
+	))
+
+	dmWinnerConn := connectSoftPresenceWSClient(t, ts, peerB, true)
+	dmLoserConn := connectSoftPresenceReplicaWSClient(t, ts, replicaURL, peerB)
+	synchronizeVoiceWireClient(t, dmWinnerConn)
+	synchronizeVoiceWireClient(t, dmLoserConn)
+
+	for idx, u := range []testhelpers.TestUser{peerA, peerB} {
+		payload := mustJSON(t, map[string]interface{}{
+			"channelId": convID,
+			"callId":    callID.String(),
+			"userId":    u.ID,
+			"username":  u.Username,
+			"timestamp": base.Add(time.Duration(idx+2) * time.Second).Format(time.RFC3339Nano),
+		})
+		winner.HandleJoined(payload)
+		loser.HandleJoined(payload)
+	}
+	waitForVoiceStateAction(t, dmWinnerConn, "dm_voice_state_update", "joined", peerB.ID)
+
+	dmUnclean := mustJSON(t, map[string]interface{}{
+		"channelId":      convID,
+		"callId":         callID.String(),
+		"userId":         peerA.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      base.Add(5 * time.Second).Format(time.RFC3339Nano),
+	})
+	winner.HandleLeft(dmUnclean)
+	dmDiscWinner, dmExpWinner, _ := queryDMVoiceSoftDisconnectTimes(t, ts.DB, convID, peerA.ID)
+	require.True(t, dmDiscWinner.Valid)
+
+	loser.HandleLeft(dmUnclean)
+	dmDiscLoser, dmExpLoser, _ := queryDMVoiceSoftDisconnectTimes(t, ts.DB, convID, peerA.ID)
+	assert.True(t, dmDiscWinner.Time.Equal(dmDiscLoser.Time), "losing DM replica must not mutate disconnected_at")
+	assert.True(t, dmExpWinner.Time.Equal(dmExpLoser.Time), "losing DM replica must not extend disconnect_expires_at")
+
+	dmWinnerSoft := waitForVoiceStateAction(t, dmWinnerConn, "dm_voice_state_update", "soft_disconnected", peerA.ID)
+	dmLoserSoft := waitForVoiceStateAction(t, dmLoserConn, "dm_voice_state_update", "soft_disconnected", peerA.ID)
+	assert.Equal(t, callID.String(), dmLoserSoft.Data["call_id"])
+	assert.Equal(t, dmWinnerSoft.Data["disconnected_at"], dmLoserSoft.Data["disconnected_at"])
+	assert.Equal(t, dmWinnerSoft.Data["disconnect_expires_at"], dmLoserSoft.Data["disconnect_expires_at"])
+	assert.Equal(t, dmWinnerSoft.Data["event_ts_us"], dmLoserSoft.Data["event_ts_us"])
+	assert.Equal(t, int32(0), winnerDisconnects.Load())
+	assert.Equal(t, int32(0), loserDisconnects.Load())
+}

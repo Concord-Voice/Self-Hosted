@@ -649,10 +649,18 @@ func TestExpiredSoftDisconnectPreJoinReapAndReclaimGuard_SH3(t *testing.T) {
 	authEnd := strings.Index(handlersText[authStart+1:], "\nfunc ")
 	require.Greater(t, authEnd, 0)
 	authBody := handlersText[authStart : authStart+1+authEnd]
-	reapIdx := strings.Index(authBody, "reapExpiredSoftDisconnectedServerVoiceForUser(")
+	reapIdx := strings.Index(authBody, "reapExpiredSoftPresenceBeforeJoin(")
 	beginTxIdx := strings.Index(authBody, "BeginTx(")
 	require.Greater(t, reapIdx, 0, "AuthorizeJoin must reap expired soft-disconnected rows")
 	require.Greater(t, beginTxIdx, reapIdx, "pre-join reap must run BEFORE opening the AuthorizeJoin auth transaction")
+
+	helperStart := strings.Index(handlersText, "func (h *Handler) reapExpiredSoftPresenceBeforeJoin(")
+	require.GreaterOrEqual(t, helperStart, 0)
+	helperEnd := strings.Index(handlersText[helperStart+1:], "\nfunc ")
+	require.Greater(t, helperEnd, 0)
+	helperBody := handlersText[helperStart : helperStart+1+helperEnd]
+	assert.Contains(t, helperBody, "reapExpiredSoftDisconnectedServerVoiceForUser(",
+		"reapExpiredSoftPresenceBeforeJoin must invoke reapExpiredSoftDisconnectedServerVoiceForUser")
 }
 
 // TestDMVoiceLeftUsesCapturedEventAtAndFencesSoftCleanup_SH6 proves SH-6:
@@ -866,4 +874,86 @@ func TestDMVoiceJoinedReplacesExpiredSoftDisconnectAsFreshJoin_SH13(t *testing.T
 		"fresh DM voice.joined must be allowed to replace an expired soft-disconnect row before the reaper runs")
 	assert.Contains(t, body, "WHEN participant.disconnected_at IS NOT NULL\n\t\t\t\t\t AND participant.disconnect_expires_at <= clock_timestamp()\n\t\t\t\t\tTHEN EXCLUDED.joined_at",
 		"replacing an expired DM soft-disconnect row must reset joined_at")
+}
+
+// TestServerHeartbeatReclaimBroadcastsJoinedWithReclaimedTrue_SH16 proves SH-16:
+//   - broadcastServerHeartbeatPresence routes reclaimed server heartbeat rows to
+//     broadcastServerVoiceReclaimedHeartbeatContext, emitting joined + reclaimed=true
+//     + connection_state="connected" while preserving non-reclaimed heartbeat recovery.
+func TestServerHeartbeatReclaimBroadcastsJoinedWithReclaimedTrue_SH16(t *testing.T) {
+	serverID := uuid.New()
+	channelID := uuid.New()
+	userID := uuid.New()
+	eventAt := time.Now().UTC().Truncate(time.Microsecond)
+
+	meta := &voiceParticipantBroadcastMeta{
+		username:         "reclaimed_user",
+		displayName:      "Reclaimed User",
+		lifecycleEventAt: eventAt,
+	}
+	reclaimData := buildServerVoiceStateUpdateData(
+		channelID.String(), serverID.String(), userID.String(), "joined", meta, true, eventAt,
+	)
+	assert.Equal(t, "joined", reclaimData["action"])
+	assert.Equal(t, true, reclaimData["reclaimed"])
+	assert.Equal(t, "connected", reclaimData["connection_state"])
+	assert.Equal(t, eventAt.UTC().UnixMicro(), reclaimData["event_ts_us"])
+
+	source, err := os.ReadFile("nats.go") // #nosec G304 -- fixed sibling source
+	require.NoError(t, err)
+	text := string(source)
+	start := strings.Index(text, "func (s *NATSSubscriber) broadcastServerHeartbeatPresence(")
+	require.GreaterOrEqual(t, start, 0)
+	end := strings.Index(text[start+1:], "\nfunc ")
+	require.Greater(t, end, 0)
+	body := text[start : start+1+end]
+	assert.Contains(t, body, "if mutationResult.reclaimed",
+		"broadcastServerHeartbeatPresence must handle reclaimed soft-disconnected server participants")
+	assert.Contains(t, body, "broadcastServerVoiceReclaimedHeartbeatContext(",
+		"reclaimed server heartbeat participant must broadcast joined with reclaimed=true")
+}
+
+// TestMultiReplicaSoftDisconnectReplayMatch_SH17 proves SH-17:
+//   - When a losing control-plane replica's UPDATE affects 0 rows on an unclean
+//     voice.left, markServerVoiceSoftDisconnected and markPrivateVoiceSoftDisconnected
+//     check for an already-applied matching unexpired soft-disconnect row and return
+//     replayLocal=true (with applied=false) so local Hub v2 WS clients receive
+//     soft_disconnected without re-mutating DB or triggering Rich Presence disconnects.
+func TestMultiReplicaSoftDisconnectReplayMatch_SH17(t *testing.T) {
+	source, err := os.ReadFile("nats.go") // #nosec G304 -- fixed sibling source
+	require.NoError(t, err)
+	text := string(source)
+
+	for _, pair := range []struct {
+		loader string
+		table  string
+	}{
+		{"func loadMatchingServerVoiceSoftDisconnectTx(", "FROM voice_participants"},
+		{"func loadMatchingPrivateVoiceSoftDisconnectTx(", "FROM dm_voice_participants"},
+	} {
+		start := strings.Index(text, pair.loader)
+		require.GreaterOrEqual(t, start, 0, "missing %s", pair.loader)
+		end := strings.Index(text[start+1:], "\nfunc ")
+		require.Greater(t, end, 0)
+		body := text[start : start+1+end]
+		assert.Contains(t, body, pair.table)
+		assert.Contains(t, body, "disconnected_at IS NOT NULL")
+		assert.Contains(t, body, "disconnect_expires_at > clock_timestamp()")
+		assert.Contains(t, body, "lifecycle_event_at >= $3")
+		assert.Contains(t, body, "lifecycle_event_at <= $3 + INTERVAL '1 microsecond'")
+	}
+
+	for _, handler := range []string{
+		"func (s *NATSSubscriber) handleServerVoiceUncleanLeft(",
+		"func (s *NATSSubscriber) handlePrivateVoiceUncleanLeftExact(",
+		"func (s *NATSSubscriber) handlePrivateVoiceUncleanLeftLegacy(",
+	} {
+		start := strings.Index(text, handler)
+		require.GreaterOrEqual(t, start, 0, "missing %s", handler)
+		end := strings.Index(text[start+1:], "\nfunc ")
+		require.Greater(t, end, 0)
+		body := text[start : start+1+end]
+		assert.Contains(t, body, "markResult.replayLocal",
+			"%s must replay matching soft_disconnected broadcast on losing replica", handler)
+	}
 }
