@@ -13,8 +13,7 @@ import (
 	"os"
 	"time"
 
-	// Register the PostgreSQL driver used by sql.Open.
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 const advisoryLockName = "message-id-reservation-backfill-v1"
@@ -57,10 +56,11 @@ func backfillContext(timeout time.Duration) (context.Context, context.CancelFunc
 
 func (b *reservationBackfill) run(ctx context.Context) error {
 	// Owning the pool makes Close retire the PostgreSQL session and its lock.
-	db, err := sql.Open("postgres", b.databaseURL)
+	connector, err := pq.NewConnector(b.databaseURL)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
+	db := sql.OpenDB(connector)
 	defer func() {
 		if closeErr := db.Close(); closeErr != nil {
 			log.Printf("close database: %v", closeErr)

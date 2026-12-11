@@ -49,7 +49,7 @@ Channel management can now be delegated on a single channel, and Administrator n
 
 ### Fixed
 
-- **Operations:** The message ID reservation backfill can be retried after trigger cleanup times out. It releases the advisory lock by closing its PostgreSQL session, avoiding a panic during teardown ([#589](https://github.com/Concord-Voice/Self-Hosted/pull/589)).
+- **Operations:** The message ID reservation backfill can be retried after trigger cleanup times out. It releases the advisory lock by closing its PostgreSQL session, avoiding a panic during teardown ([#589](https://github.com/Concord-Voice/Self-Hosted/pull/589)). An invalid PostgreSQL connection string now fails before the pool opens.
 
 - **Media:** The limit on unfinished avatar and banner uploads now applies on databases with a linguistic collation such as en_US. Before, it never counted pending deletes there, so it never refused an upload. The check now reads a byte-ordered index (migration 000212) instead of scanning every deletion record.
 - **Roles:** On a server that enforces MFA, an owner with no MFA method enrolled is no longer refused when assigning a role whose channel overrides still hold a legacy Administrator (bit 62) allow. The assignment removes that allow, so it confers nothing ([#569](https://github.com/Concord-Voice/Self-Hosted/pull/569)).
