@@ -60,6 +60,7 @@ Channel management can now be delegated on a single channel, and Administrator n
 
 ### Security
 
+- **Media Plane:** The development tooling now resolves `minimatch` to patched version 11.0.10 and no longer needs the stale override-range exceptions. This does not change server runtime dependencies or behavior.
 - **Dependencies:** The control plane and its container builders use Go 1.27.5 and `golang.org/x/net` v0.64.0. This fixes vulnerabilities in `net/http`, HTTP/2, `encoding/json` and `mime/multipart` that the control plane's code can reach ([GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037), [GO-2026-7038](https://pkg.go.dev/vuln/GO-2026-7038), [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039), [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049), [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051), [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052)).
 - **Messages:** Added opt-in isolated capacity pools for permanent message IDs. Operators can reserve finite capacity for admitted authors and servers while public traffic stays in its own pool; installation alone does not activate the protection.
 - **MFA:** `mfa-rekey` now exits 1 when any TOTP seed still requires a non-active key after the run, including a row skipped because it changed concurrently, and prints a `PENDING` count. The final count waits for in-flight writes. Before, such a run could report success while a seed still needed the key about to be retired ([#552](https://github.com/Concord-Voice/Self-Hosted/pull/552)).
