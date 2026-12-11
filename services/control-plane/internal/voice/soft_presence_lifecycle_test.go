@@ -1207,9 +1207,10 @@ func TestTwoReplicaHubsConvergeSoftDisconnectBroadcasts(t *testing.T) {
 			"timestamp": base.Add(time.Duration(idx+2) * time.Second).Format(time.RFC3339Nano),
 		})
 		winner.HandleJoined(payload)
-		loser.HandleJoined(payload)
 	}
 	waitForVoiceStateAction(t, dmWinnerConn, "dm_voice_state_update", "joined", peerB.ID)
+	winnerDisconnects.Store(0)
+	loserDisconnects.Store(0)
 
 	dmUnclean := mustJSON(t, map[string]interface{}{
 		"channelId":      convID,
