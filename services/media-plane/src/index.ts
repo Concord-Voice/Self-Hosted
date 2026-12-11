@@ -2503,7 +2503,7 @@ async function main() {
     await finalPoll;
     if (!shutdownTerminalWork) throw new Error('Shutdown terminal owner unavailable');
     await shutdownTerminalWork;
-    await voiceAuthConnections.terminateAll();
+    await voiceAuthConnections.terminateAll('unclean');
     if (voiceEnforcementReleaseQueue.outstandingCount() !== 0)
       throw new Error('Shutdown retains voice identities');
     // Keep exact subscribers alive through registry release and actual child exit.
@@ -2564,7 +2564,7 @@ async function main() {
       // Before the drain: terminateAll() clears `draining` when it settles, and a live
       // sweep would then start new terminal work during the rest of shutdown.
       clearInterval(voiceAuthIdleInterval);
-      shutdownTerminalWork = voiceAuthConnections.terminateAll();
+      shutdownTerminalWork = voiceAuthConnections.terminateAll('unclean');
       enforcementAvailability.stop();
       stopObservingRequiredSubscriptions();
       natsService.stopRequiredSubscriptionRecovery();

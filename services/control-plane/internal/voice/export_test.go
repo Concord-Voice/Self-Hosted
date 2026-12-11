@@ -482,7 +482,7 @@ func (s *NATSSubscriber) UseTierViolationQueueForTest(queue string) {
 
 // BroadcastPrivateVoiceLeft exposes the DM "left" broadcaster (#4179).
 func (s *NATSSubscriber) BroadcastPrivateVoiceLeft(conversationID, senderID, callID uuid.UUID) {
-	s.broadcastPrivateVoiceLeft(conversationID, senderID, callID)
+	s.broadcastPrivateVoiceLeft(conversationID, senderID, callID, time.Now())
 }
 
 // BroadcastPrivateVoiceRoomEmpty exposes the DM "room_empty" broadcaster (#4179).

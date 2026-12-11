@@ -650,4 +650,75 @@ describe('VoiceAuthConnections disconnectKind forwarding', () => {
       disconnectKind: 'unclean',
     });
   });
+
+  it('preserves unclean reconnect grace on graceful shutdown terminateAll("unclean") while keeping default terminateAll() forced', async () => {
+    const runDrain = async (explicitKind?: 'unclean') => {
+      const fetchMock = makeAuthFetch();
+      const owners = new VoiceAuthConnections({
+        nodeBootId: NODE_BOOT_ID,
+        secret: SHARED_SECRET,
+        controlPlaneUrl: 'http://control-plane.test',
+        fetch: fetchMock as unknown as typeof fetch,
+        now: () => FIXED_NOW_MS,
+      });
+      const router = createMockRouter();
+      const mediasoup = createMockMediasoupService(router);
+      const manager = new RoomManager(mediasoup as unknown as MediasoupService);
+      manager.setVoiceAuthConnections(owners);
+      const events: RoomEvent[] = [];
+      manager.onEvent((event) => {
+        events.push(event);
+      });
+
+      const handle = owners.reserve({
+        socketId: SOCKET_ID,
+        userId: USER_ID,
+        credentialEpoch: CRED_EPOCH,
+        token: 'jwt-token',
+        tokenExpiresAt: FIXED_NOW_MS + 60_000,
+        disconnect: vi.fn(),
+      });
+      await owners.register(handle);
+      const session = {
+        sessionGeneration: SESSION_GEN,
+        nodeBootId: NODE_BOOT_ID,
+        roomId: CHANNEL_ID,
+        roomKind: 'channel' as const,
+        userId: USER_ID,
+        credentialEpoch: CRED_EPOCH,
+        socketId: SOCKET_ID,
+      };
+      manager.reserveVoiceAuthRoom(handle, session);
+      await manager.joinRoom(CHANNEL_ID, USER_ID, SOCKET_ID, { username: 'alice' }, undefined, {
+        mediaFrameCryptoVersion: SUPPORTED_MEDIA_FRAME_CRYPTO_VERSION,
+        roomContext: { roomKind: 'channel' },
+        voiceEnforcementSessionGeneration: SESSION_GEN,
+      });
+
+      if (explicitKind) {
+        await owners.terminateAll(explicitKind);
+      } else {
+        await owners.terminateAll();
+      }
+      return events.find((event) => event.type === 'user-left');
+    };
+
+    expect(await runDrain('unclean')).toMatchObject({
+      type: 'user-left',
+      roomId: CHANNEL_ID,
+      userId: USER_ID,
+      disconnectKind: 'unclean',
+    });
+    expect(await runDrain()).toMatchObject({
+      type: 'user-left',
+      roomId: CHANNEL_ID,
+      userId: USER_ID,
+      disconnectKind: 'forced',
+    });
+
+    const indexSrc = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+    expect(indexSrc).toContain("shutdownTerminalWork = voiceAuthConnections.terminateAll('unclean')");
+    expect(indexSrc).toContain("await voiceAuthConnections.terminateAll('unclean')");
+    expect(indexSrc).toContain('const owned = voiceAuthConnections.terminateAll();');
+  });
 });

@@ -792,3 +792,157 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 		assert.Equal(t, 3, payload.ParticipantCount)
 	}
 }
+
+func TestAuthorizeJoinReapsExpiredSoftDisconnectAndRevokesHeldMoveGrant(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+
+	owner := ts.CreateTestUser(t, "sp_expjoin_owner")
+	target := ts.CreateTestUser(t, "sp_expjoin_target")
+
+	serverID := ts.CreateTestServer(t, owner.ID, "Expired Soft Join Server")
+	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
+
+	publicVC := ts.CreateVoiceChannel(t, serverID, "public-vc")
+	restrictedVC := ts.CreateVoiceChannel(t, serverID, "restricted-vc")
+	hideVoiceChannel(t, ts, serverID, restrictedVC)
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": publicVC,
+		"userId":    target.ID,
+		"username":  target.Username,
+		"timestamp": base.Format(time.RFC3339Nano),
+	}))
+	moveResp := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
+		map[string]interface{}{"target_channel_id": restrictedVC},
+		testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, moveResp.Code)
+	require.True(t, moveTempOverrideExists(t, ts, restrictedVC, target.ID))
+
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": restrictedVC,
+		"userId":    target.ID,
+		"username":  target.Username,
+		"timestamp": base.Add(time.Second).Format(time.RFC3339Nano),
+	}))
+	_, err := ts.DB.Exec(`
+		UPDATE channel_permission_overrides
+		SET granted_at = clock_timestamp() - INTERVAL '2 minutes'
+		WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2
+	`, restrictedVC, target.ID)
+	require.NoError(t, err)
+
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      restrictedVC,
+		"userId":         target.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      base.Add(2 * time.Second).Format(time.RFC3339Nano),
+	}))
+	require.True(t, voiceParticipantExists(t, ts.DB, restrictedVC, target.ID))
+	require.True(t, moveTempOverrideExists(t, ts, restrictedVC, target.ID))
+
+	// Expire the soft-disconnect deadline WITHOUT running the background reaper.
+	_, err = ts.DB.Exec(`
+		UPDATE voice_participants
+		SET disconnect_expires_at = clock_timestamp() - INTERVAL '1 second'
+		WHERE channel_id = $1 AND user_id = $2
+	`, restrictedVC, target.ID)
+	require.NoError(t, err)
+
+	// AuthorizeJoin MUST eagerly reap the expired slot + revoke its held move_granted
+	// override before RBAC evaluation, returning 403 Forbidden.
+	joinResp := ts.DoRequest(http.MethodPost, "/api/v1/channels/"+restrictedVC+"/voice/join", nil,
+		testhelpers.AuthHeaders(target.AccessToken))
+	assert.Equal(t, http.StatusForbidden, joinResp.Code,
+		"AuthorizeJoin must reject post-deadline reconnect even before the background reaper ticks")
+	assert.False(t, voiceParticipantExists(t, ts.DB, restrictedVC, target.ID),
+		"expired soft-disconnected row must be deleted during pre-join reap")
+	assert.False(t, moveTempOverrideExists(t, ts, restrictedVC, target.ID),
+		"held move_granted override must be revoked during pre-join reap")
+
+	var revCount int
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT COUNT(*) FROM key_revocations WHERE channel_id = $1 AND reason = 'temp_access_revoked'`,
+		restrictedVC,
+	).Scan(&revCount))
+	assert.GreaterOrEqual(t, revCount, 1, "temp_access_revoked key rotation must be recorded")
+}
+
+func TestDMVoiceHeartbeatReclaimsSoftDisconnectedParticipantWithReclaimedTrue(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+
+	peerA := ts.CreateTestUser(t, "sp_hb_peera")
+	peerB := ts.CreateTestUser(t, "sp_hb_peerb")
+	_, err := ts.DB.Exec(`
+		INSERT INTO friendships (requester_id, addressee_id, status)
+		VALUES ($1, $2, 'accepted')
+	`, peerA.ID, peerB.ID)
+	require.NoError(t, err)
+	convID := ts.CreateDMConversation(t, peerA.ID, peerB.ID)
+	convUUID := uuid.MustParse(convID)
+	callID := uuid.New()
+
+	require.NoError(t, dm.RefreshDMVoiceCallLease(
+		context.Background(), ts.Redis,
+		dm.VoiceCallLease{
+			ConversationID: convUUID,
+			CallID:         callID,
+			CallerUserID:   uuid.MustParse(peerA.ID),
+		},
+		dm.DMVoiceCallLeaseTTL,
+		true,
+	))
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": convID,
+		"callId":    callID.String(),
+		"userId":    peerA.ID,
+		"username":  peerA.Username,
+		"timestamp": base.Format(time.RFC3339Nano),
+	}))
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": convID,
+		"callId":    callID.String(),
+		"userId":    peerB.ID,
+		"username":  peerB.Username,
+		"timestamp": base.Add(time.Second).Format(time.RFC3339Nano),
+	}))
+
+	uncleanA := base.Add(2 * time.Second)
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      convID,
+		"callId":         callID.String(),
+		"userId":         peerA.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      uncleanA.Format(time.RFC3339Nano),
+	}))
+	discAt, _, _ := queryDMVoiceSoftDisconnectTimes(t, ts.DB, convID, peerA.ID)
+	require.True(t, discAt.Valid, "Peer A must be soft-disconnected before heartbeat reclaim")
+
+	peerBV2Conn := connectSoftPresenceWSClient(t, ts, peerB, true)
+	synchronizeVoiceWireClient(t, peerBV2Conn)
+
+	// Media-plane heartbeat reports Peer A active again (e.g., missed voice.joined):
+	// DB clears disconnected_at AND WS receives dm_voice_state_update(joined, reclaimed: true).
+	hbAt := uncleanA.Add(2 * time.Second)
+	sub.HandleHeartbeat(mustJSON(t, map[string]interface{}{
+		"channelId":    convID,
+		"callId":       callID.String(),
+		"callerUserId": peerA.ID,
+		"userIds":      []string{peerA.ID, peerB.ID},
+		"timestamp":    hbAt.Format(time.RFC3339Nano),
+	}))
+
+	discAfter, expAfter, _ := queryDMVoiceSoftDisconnectTimes(t, ts.DB, convID, peerA.ID)
+	assert.False(t, discAfter.Valid, "heartbeat reclaim must clear disconnected_at")
+	assert.False(t, expAfter.Valid, "heartbeat reclaim must clear disconnect_expires_at")
+
+	reclaimFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "joined", peerA.ID)
+	assert.Equal(t, convID, reclaimFrame.Data["conversation_id"])
+	assert.Equal(t, callID.String(), reclaimFrame.Data["call_id"])
+	assert.Equal(t, true, reclaimFrame.Data["reclaimed"],
+		"DM heartbeat reclaim of soft-disconnected peer must emit reclaimed=true")
+}

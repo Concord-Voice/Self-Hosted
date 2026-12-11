@@ -1023,7 +1023,7 @@ func TestBroadcastServerVoiceCountsOffRunCoalescingAndDedupUnit(t *testing.T) {
 	assert.Equal(t, 0, counts3.Data.Counts[serverB.String()])
 	assert.Equal(t, int32(1), queryCalls.Load(), "20 coalesced signals must run exactly 1 occupancy query")
 
-	// 2. Bounded voiceCountSlots = 2 + dirty re-dispatch when saturated.
+	// 2. Serialized voiceCountSlots = 1 + dirty re-dispatch when saturated.
 	blockQueries.Store(true)
 	hub.BroadcastServerVoiceCounts()
 	select {
@@ -1032,27 +1032,20 @@ func TestBroadcastServerVoiceCountsOffRunCoalescingAndDedupUnit(t *testing.T) {
 		t.Fatal("worker 1 did not start")
 	}
 
-	// Trigger worker 2 while worker 1 holds slot 1.
+	// Slot 1 is full; fire 2 more signals which must coalesce into voiceCountPending without exceeding 1 worker.
 	hub.BroadcastServerVoiceCounts()
-	select {
-	case <-enteredCh:
-	case <-time.After(time.Second):
-		t.Fatal("worker 2 did not start")
-	}
-
-	// Both slots are now full; fire a 3rd signal which must mark dirty without exceeding 2 workers.
 	hub.BroadcastServerVoiceCounts()
 	time.Sleep(60 * time.Millisecond)
 	assert.LessOrEqual(t, maxConcurrent.Load(), int32(voiceCountWorkerSlotLimit),
-		"concurrent voice count workers must never exceed voiceCountSlots (2)")
+		"concurrent voice count workers must never exceed voiceCountSlots (1)")
 
-	// Release blocked workers; the pending dirty signal MUST automatically run a 3rd worker.
+	// Release blocked worker; the pending dirty signal MUST automatically run a follow-up worker.
 	blockQueries.Store(false)
 	close(releaseCh)
 
 	require.Eventually(t, func() bool {
-		return queryCalls.Load() >= 4 // 1 initial + 2 blocked + 1 dirty re-dispatch
-	}, time.Second, 10*time.Millisecond, "dirty signal arriving while all voiceCountSlots were busy must never be dropped")
+		return queryCalls.Load() >= 3 // 1 initial + 1 blocked + 1 dirty re-dispatch
+	}, time.Second, 10*time.Millisecond, "dirty signal arriving while voiceCountSlots was busy must never be dropped")
 
 	// 3. On-subscribe catch-up filters hidden SBAC channels via FilterVisibleChannelIDsForUser
 	// end-to-end through Hub.Run -> applyVoiceCountCatchup -> c3.Send.
@@ -1436,4 +1429,205 @@ func TestVoiceBootstrapSQLAndLogHygiene(t *testing.T) {
 		"queryBootstrapDMVoiceRows must exclude disabled 1:1 DM peers")
 	assert.Contains(t, dmBody, "f.status = 'blocked'",
 		"queryBootstrapDMVoiceRows must exclude blocked 1:1 DM peers")
+}
+
+// TestVoiceBootstrapAuthRevocationFenceUnit proves SH-1: if permission or
+// membership revocation bumps voiceAuthRev while bootstrap queries are in
+// flight, sendVoiceBootstrapSnapshots suppresses the stale snapshot and
+// disconnects the client fail-closed so it reconnects for fresh state.
+func TestVoiceBootstrapAuthRevocationFenceUnit(t *testing.T) {
+	serverID := uuid.New()
+	channelID := uuid.New()
+	viewer := uuid.New()
+	joinedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+		switch {
+		case strings.Contains(query, "FROM voice_participants"):
+			entered <- struct{}{}
+			<-release
+			return serverVoiceBootstrapCols, [][]driver.Value{{
+				serverID.String(), "Srv", channelID.String(), "Secret VC",
+				uuid.NewString(), "alice", "Alice", "",
+				false, false, false, false, false, false,
+				joinedAt, nil, nil, joinedAt,
+			}}, nil
+		case strings.Contains(query, "FROM dm_voice_participants"):
+			return dmVoiceBootstrapCols, nil, nil
+		default:
+			return nil, nil, errors.New("unexpected query")
+		}
+	})
+
+	checker := newStubVoiceVisibilityChecker()
+	checker.grant(viewer, channelID)
+
+	hub := NewHub(db, nil)
+	hub.SetChannelPermissionChecker(checker)
+	var disconnected atomic.Int32
+	hub.customTextClientDisconnect = func(_ *Client) error {
+		disconnected.Add(1)
+		return nil
+	}
+
+	client := newTestGatingClient(hub, viewer, true)
+	client.beginVoiceBootstrap()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+	}()
+
+	<-entered
+	// Simulate mid-flight RBAC/membership revocation while bootstrap SQL is running.
+	hub.RevalidateChannelSubscriptionsOnly(serverID, channelID)
+	close(release)
+	<-done
+
+	assert.Equal(t, int32(1), disconnected.Load(), "mid-flight revocation must disconnect client fail-closed")
+	assert.Empty(t, client.Send, "stale voice_roster_snapshot must not be delivered after revocation")
+}
+
+// TestVoiceBootstrapDeadlineTimeoutDisconnectsClientUnit proves SH-7: a context
+// deadline during server or DM bootstrap queries disconnects a still-connected
+// client rather than silently latching voiceBootstrapCanceled.
+func TestVoiceBootstrapDeadlineTimeoutDisconnectsClientUnit(t *testing.T) {
+	viewer := uuid.New()
+
+	t.Run("deadline exceeded during server voice query disconnects client", func(t *testing.T) {
+		db := openVoiceRosterStubDB(t, func(ctx context.Context, _ string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		})
+		hub := NewHub(db, nil)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+		client := newTestGatingClient(hub, viewer, true)
+		client.beginVoiceBootstrap()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer cancel()
+		hub.sendVoiceBootstrapSnapshots(ctx, client)
+
+		assert.Equal(t, int32(1), disconnected.Load(), "deadline timeout on server voice bootstrap must disconnect client")
+		assert.Empty(t, client.Send)
+	})
+
+	t.Run("deadline exceeded during DM voice query disconnects client", func(t *testing.T) {
+		db := openVoiceRosterStubDB(t, func(ctx context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			if strings.Contains(query, "FROM voice_participants") {
+				return serverVoiceBootstrapCols, nil, nil
+			}
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		})
+		hub := NewHub(db, nil)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+		client := newTestGatingClient(hub, viewer, true)
+		client.beginVoiceBootstrap()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer cancel()
+		hub.sendVoiceBootstrapSnapshots(ctx, client)
+
+		assert.Equal(t, int32(1), disconnected.Load(), "deadline timeout on DM voice bootstrap must disconnect client")
+		assert.Empty(t, client.Send)
+	})
+}
+
+// TestVoiceCountWorkerAndCatchupAuthAndGenerationFencesUnit proves SH-2 and SH-4:
+//  1. Off-Run voice-count worker discards stale counts and reschedules when voiceAuthRev bumps mid-query.
+//  2. Off-Run voice-count worker drops superseded dispatch generations.
+//  3. Subscribe catch-up discards stale counts on voiceAuthRev change and drops superseded voiceSubGen results.
+func TestVoiceCountWorkerAndCatchupAuthAndGenerationFencesUnit(t *testing.T) {
+	serverA := uuid.New()
+	serverB := uuid.New()
+	chanA := uuid.New()
+	viewer := uuid.New()
+
+	var bumpOnQuery atomic.Bool
+	var hubRef atomic.Pointer[Hub]
+	db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+		if !strings.Contains(query, "GROUP BY c.server_id, vp.channel_id") {
+			return nil, nil, errors.New("unexpected query")
+		}
+		if bumpOnQuery.CompareAndSwap(true, false) {
+			if h := hubRef.Load(); h != nil {
+				h.InvalidatePresenceAudiences()
+			}
+		}
+		return occupancyCols, [][]driver.Value{{serverA.String(), chanA.String(), int64(2)}}, nil
+	})
+
+	checker := newStubVoiceVisibilityChecker()
+	checker.grant(viewer, chanA)
+
+	hub := NewHub(db, nil)
+	hub.voiceCountCoalesceDelay = 15 * time.Millisecond
+	hub.SetChannelPermissionChecker(checker)
+	hubRef.Store(hub)
+
+	client := newTestGatingClient(hub, viewer, true)
+	hub.clients[client.ID] = client
+	hub.serverSubscriptions[serverA] = map[uuid.UUID]bool{client.ID: true}
+
+	// 1. Mid-query auth revocation discards worker publication and signals a retry.
+	bumpOnQuery.Store(true)
+	staleSnap := hub.snapshotServerVoiceCountTargets()
+	hub.runServerVoiceCountWorker(context.Background(), staleSnap)
+	assert.Empty(t, client.Send, "worker must discard counts when voiceAuthRev changes mid-query")
+	select {
+	case <-hub.voiceCountSignal:
+	default:
+		t.Fatal("worker must re-schedule BroadcastServerVoiceCounts after auth revocation discard")
+	}
+
+	// 2. Superseded dispatch generation is dropped.
+	olderSnap := hub.snapshotServerVoiceCountTargets()
+	newerSnap := hub.snapshotServerVoiceCountTargets()
+	hub.runServerVoiceCountWorker(context.Background(), newerSnap)
+	fresh := decodeCountsFrame(t, readFrameWithTimeout(t, client, time.Second))
+	assert.Equal(t, 2, fresh.Data.Counts[serverA.String()])
+
+	hub.runServerVoiceCountWorker(context.Background(), olderSnap)
+	assert.Empty(t, client.Send, "superseded voice count generation must be dropped")
+
+	// 3. Stale subscribe catch-up with older voiceSubGen is dropped (never zeroes newly subscribed serverB).
+	hub.serverSubscriptions[serverB] = map[uuid.UUID]bool{client.ID: true}
+	oldSubGen := client.voiceSubGen.Load()
+	client.voiceSubGen.Add(1)
+	hub.applyVoiceCountCatchup(voiceCountCatchup{
+		clientID: client.ID,
+		counts:   map[string]int{serverA.String(): 2},
+		subGen:   oldSubGen,
+		authRev:  hub.currentVoiceAuthRevision(),
+	})
+	assert.Empty(t, client.Send, "catch-up with superseded voiceSubGen must be dropped")
+
+	// 4. Subscribe catch-up with stale authRev is discarded and re-triggers BroadcastServerVoiceCounts.
+	currentSubGen := client.voiceSubGen.Load()
+	oldAuthRev := hub.currentVoiceAuthRevision()
+	hub.InvalidatePresenceAudiences()
+	hub.applyVoiceCountCatchup(voiceCountCatchup{
+		clientID: client.ID,
+		counts:   map[string]int{serverA.String(): 2},
+		subGen:   currentSubGen,
+		authRev:  oldAuthRev,
+	})
+	assert.Empty(t, client.Send, "catch-up with stale authRev must be discarded")
+	select {
+	case <-hub.voiceCountSignal:
+	default:
+		t.Fatal("stale authRev catch-up must reschedule BroadcastServerVoiceCounts")
+	}
 }

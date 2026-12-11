@@ -822,6 +822,19 @@ func (h *Handler) AuthorizeJoin(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// Finalize any expired soft-disconnect slot (and its held move_granted
+	// override) BEFORE running RBAC/temp-grant authorization so a post-deadline
+	// reconnect can never ride an expired temp grant while waiting for the 2s reaper.
+	if userUUID, parseErr := uuid.Parse(userID); parseErr == nil && userUUID != uuid.Nil {
+		if _, reapErr := h.softPresenceCleaner().reapExpiredSoftDisconnectedServerVoiceForUser(
+			c.Request.Context(), userUUID,
+		); reapErr != nil {
+			h.log.Error("voice join: expired soft-presence cleanup failed",
+				"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", reapErr))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
+			return
+		}
+	}
 	// Both resolvers may read through to Postgres. Do that before acquiring the
 	// credential and visibility fences so a cold cache cannot lease a second
 	// pool connection while the authorization transaction owns the first.
@@ -1768,30 +1781,55 @@ type parsedDismissSoftPresenceRequest struct {
 	conversationID uuid.UUID
 }
 
-func parseDismissSoftPresenceRequest(body io.Reader) (parsedDismissSoftPresenceRequest, string) {
-	var parsed parsedDismissSoftPresenceRequest
+func decodeDismissSoftPresenceBody(body io.Reader) (dismissSoftPresenceRequest, bool, string) {
+	var req dismissSoftPresenceRequest
 	if body == nil {
-		return parsed, ""
+		return req, false, ""
 	}
 	raw, err := io.ReadAll(io.LimitReader(body, maxSoftPresenceDismissBytes+1))
-	if err != nil {
-		return parsed, errMsgInvalidDismissRequest
-	}
-	if len(raw) > maxSoftPresenceDismissBytes {
-		return parsed, errMsgInvalidDismissRequest
+	if err != nil || len(raw) > maxSoftPresenceDismissBytes {
+		return req, false, errMsgInvalidDismissRequest
 	}
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
-		return parsed, ""
+		return req, false, ""
 	}
-	var req dismissSoftPresenceRequest
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		return parsed, errMsgInvalidDismissRequest
+		return req, false, errMsgInvalidDismissRequest
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return parsed, errMsgInvalidDismissRequest
+		return req, false, errMsgInvalidDismissRequest
+	}
+	return req, true, ""
+}
+
+func applyDismissScopeTarget(
+	rawID, expectedScope, invalidErr, mismatchErr string,
+	parsed *parsedDismissSoftPresenceRequest,
+	assign func(uuid.UUID),
+) string {
+	if rawID == "" {
+		return ""
+	}
+	id, err := uuid.Parse(rawID)
+	if err != nil || id == uuid.Nil {
+		return invalidErr
+	}
+	if parsed.scope != "" && parsed.scope != expectedScope {
+		return mismatchErr
+	}
+	parsed.scope = expectedScope
+	assign(id)
+	return ""
+}
+
+func parseDismissSoftPresenceRequest(body io.Reader) (parsedDismissSoftPresenceRequest, string) {
+	var parsed parsedDismissSoftPresenceRequest
+	req, hasBody, errMsg := decodeDismissSoftPresenceBody(body)
+	if errMsg != "" || !hasBody {
+		return parsed, errMsg
 	}
 	if req.Scope != "" && req.Scope != softPresenceScopeServerChannel && req.Scope != softPresenceScopeDMCall {
 		return parsed, "Invalid scope"
@@ -1800,29 +1838,111 @@ func parseDismissSoftPresenceRequest(body io.Reader) (parsedDismissSoftPresenceR
 		return parsed, "Cannot specify both channel_id and conversation_id"
 	}
 	parsed.scope = req.Scope
-	if req.ChannelID != "" {
-		channelID, parseErr := uuid.Parse(req.ChannelID)
-		if parseErr != nil || channelID == uuid.Nil {
-			return parsed, errMsgInvalidChannelIDBody
-		}
-		if parsed.scope != "" && parsed.scope != softPresenceScopeServerChannel {
-			return parsed, "channel_id does not match scope"
-		}
-		parsed.scope = softPresenceScopeServerChannel
-		parsed.channelID = channelID
+	if msg := applyDismissScopeTarget(
+		req.ChannelID, softPresenceScopeServerChannel, errMsgInvalidChannelIDBody, "channel_id does not match scope",
+		&parsed, func(id uuid.UUID) { parsed.channelID = id },
+	); msg != "" {
+		return parsed, msg
 	}
-	if req.ConversationID != "" {
-		conversationID, parseErr := uuid.Parse(req.ConversationID)
-		if parseErr != nil || conversationID == uuid.Nil {
-			return parsed, "Invalid conversation_id"
-		}
-		if parsed.scope != "" && parsed.scope != softPresenceScopeDMCall {
-			return parsed, "conversation_id does not match scope"
-		}
-		parsed.scope = softPresenceScopeDMCall
-		parsed.conversationID = conversationID
+	if msg := applyDismissScopeTarget(
+		req.ConversationID, softPresenceScopeDMCall, "Invalid conversation_id", "conversation_id does not match scope",
+		&parsed, func(id uuid.UUID) { parsed.conversationID = id },
+	); msg != "" {
+		return parsed, msg
 	}
 	return parsed, ""
+}
+
+type dismissSoftPresenceOutcome struct {
+	dismissed      bool
+	scope          string
+	channelID      uuid.UUID
+	conversationID uuid.UUID
+}
+
+func (h *Handler) handleDismissFinalizeError(c *gin.Context, logMsg string, err error) {
+	if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
+		h.respondVoiceGuardTxError(c, err, errMsgFailedDismissSoft)
+		return
+	}
+	h.log.Error(logMsg, "failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", err))
+	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
+}
+
+func (h *Handler) dismissServerSoftPresenceForUser(
+	c *gin.Context,
+	cleaner *NATSSubscriber,
+	userUUID uuid.UUID,
+	req parsedDismissSoftPresenceRequest,
+	credGuard func(context.Context, *sql.Tx) error,
+	outcome *dismissSoftPresenceOutcome,
+) bool {
+	if req.scope != "" && req.scope != softPresenceScopeServerChannel {
+		return true
+	}
+	candidates, lookupErr := cleaner.findOtherSoftDisconnectedServerVoice(c.Request.Context(), userUUID, uuid.Nil)
+	if lookupErr != nil {
+		h.log.Error("dismiss soft-presence: server lookup failed",
+			"failure_class", "soft_presence_lookup", "error_type", fmt.Sprintf("%T", lookupErr))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
+		return false
+	}
+	for _, candidate := range candidates {
+		if req.channelID != uuid.Nil && candidate.channelID != req.channelID {
+			continue
+		}
+		removed, finalizeErr := cleaner.finalizeServerVoiceSoftDisconnectGuarded(
+			c.Request.Context(), candidate.serverID, candidate.channelID, userUUID, false, "", credGuard,
+		)
+		if finalizeErr != nil {
+			h.handleDismissFinalizeError(c, "dismiss soft-presence: server finalize failed", finalizeErr)
+			return false
+		}
+		if removed && !outcome.dismissed {
+			outcome.dismissed = true
+			outcome.scope = softPresenceScopeServerChannel
+			outcome.channelID = candidate.channelID
+		}
+	}
+	return true
+}
+
+func (h *Handler) dismissPrivateSoftPresenceForUser(
+	c *gin.Context,
+	cleaner *NATSSubscriber,
+	userUUID uuid.UUID,
+	req parsedDismissSoftPresenceRequest,
+	credGuard func(context.Context, *sql.Tx) error,
+	outcome *dismissSoftPresenceOutcome,
+) bool {
+	if req.scope != "" && req.scope != softPresenceScopeDMCall {
+		return true
+	}
+	dmCandidates, lookupErr := cleaner.findOtherSoftDisconnectedDMVoice(c.Request.Context(), userUUID, uuid.Nil)
+	if lookupErr != nil {
+		h.log.Error("dismiss soft-presence: private lookup failed",
+			"failure_class", "soft_presence_lookup", "error_type", fmt.Sprintf("%T", lookupErr))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
+		return false
+	}
+	for _, convID := range dmCandidates {
+		if req.conversationID != uuid.Nil && convID != req.conversationID {
+			continue
+		}
+		removed, finalizeErr := cleaner.finalizePrivateVoiceSoftDisconnectGuarded(
+			c.Request.Context(), convID, userUUID, false, credGuard,
+		)
+		if finalizeErr != nil {
+			h.handleDismissFinalizeError(c, "dismiss soft-presence: private finalize failed", finalizeErr)
+			return false
+		}
+		if removed && !outcome.dismissed {
+			outcome.dismissed = true
+			outcome.scope = softPresenceScopeDMCall
+			outcome.conversationID = convID
+		}
+	}
+	return true
 }
 
 // DismissSoftPresence ejects the authenticated caller's soft-disconnected
@@ -1843,102 +1963,34 @@ func (h *Handler) DismissSoftPresence(c *gin.Context) {
 		return
 	}
 
-	reqCtx := c.Request.Context()
 	tokenEpoch := middleware.TokenCredentialEpoch(c)
 	credGuard := func(txCtx context.Context, tx *sql.Tx) error {
 		return credepoch.GuardFamilyTx(txCtx, tx, userID, tokenEpoch)
 	}
 	cleaner := h.softPresenceCleaner()
-
-	var (
-		dismissed               bool
-		dismissedScope          string
-		dismissedChannelID      uuid.UUID
-		dismissedConversationID uuid.UUID
-	)
-
-	if req.scope == "" || req.scope == softPresenceScopeServerChannel {
-		candidates, lookupErr := cleaner.findOtherSoftDisconnectedServerVoice(reqCtx, userUUID, uuid.Nil)
-		if lookupErr != nil {
-			h.log.Error("dismiss soft-presence: server lookup failed",
-				"failure_class", "soft_presence_lookup", "error_type", fmt.Sprintf("%T", lookupErr))
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
-			return
-		}
-		for _, candidate := range candidates {
-			if req.channelID != uuid.Nil && candidate.channelID != req.channelID {
-				continue
-			}
-			removed, finalizeErr := cleaner.finalizeServerVoiceSoftDisconnectGuarded(
-				reqCtx, candidate.serverID, candidate.channelID, userUUID, false, "", credGuard,
-			)
-			if finalizeErr != nil {
-				if errors.Is(finalizeErr, credepoch.ErrEpochMismatch) || errors.Is(finalizeErr, credepoch.ErrBlocked) {
-					h.respondVoiceGuardTxError(c, finalizeErr, errMsgFailedDismissSoft)
-					return
-				}
-				h.log.Error("dismiss soft-presence: server finalize failed",
-					"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", finalizeErr))
-				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
-				return
-			}
-			if removed && !dismissed {
-				dismissed = true
-				dismissedScope = softPresenceScopeServerChannel
-				dismissedChannelID = candidate.channelID
-			}
-		}
+	var outcome dismissSoftPresenceOutcome
+	if !h.dismissServerSoftPresenceForUser(c, cleaner, userUUID, req, credGuard, &outcome) {
+		return
 	}
-
-	if req.scope == "" || req.scope == softPresenceScopeDMCall {
-		dmCandidates, lookupErr := cleaner.findOtherSoftDisconnectedDMVoice(reqCtx, userUUID, uuid.Nil)
-		if lookupErr != nil {
-			h.log.Error("dismiss soft-presence: private lookup failed",
-				"failure_class", "soft_presence_lookup", "error_type", fmt.Sprintf("%T", lookupErr))
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
-			return
-		}
-		for _, convID := range dmCandidates {
-			if req.conversationID != uuid.Nil && convID != req.conversationID {
-				continue
-			}
-			removed, finalizeErr := cleaner.finalizePrivateVoiceSoftDisconnectGuarded(
-				reqCtx, convID, userUUID, false, credGuard,
-			)
-			if finalizeErr != nil {
-				if errors.Is(finalizeErr, credepoch.ErrEpochMismatch) || errors.Is(finalizeErr, credepoch.ErrBlocked) {
-					h.respondVoiceGuardTxError(c, finalizeErr, errMsgFailedDismissSoft)
-					return
-				}
-				h.log.Error("dismiss soft-presence: private finalize failed",
-					"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", finalizeErr))
-				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
-				return
-			}
-			if removed && !dismissed {
-				dismissed = true
-				dismissedScope = softPresenceScopeDMCall
-				dismissedConversationID = convID
-			}
-		}
+	if !h.dismissPrivateSoftPresenceForUser(c, cleaner, userUUID, req, credGuard, &outcome) {
+		return
 	}
-
-	if !dismissed {
+	if !outcome.dismissed {
 		c.JSON(http.StatusOK, gin.H{"dismissed": false})
 		return
 	}
-	if dismissedScope == softPresenceScopeServerChannel {
+	if outcome.scope == softPresenceScopeServerChannel {
 		c.JSON(http.StatusOK, gin.H{
 			"dismissed":  true,
 			"scope":      softPresenceScopeServerChannel,
-			"channel_id": dismissedChannelID.String(),
+			"channel_id": outcome.channelID.String(),
 		})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"dismissed":       true,
 		"scope":           softPresenceScopeDMCall,
-		"conversation_id": dismissedConversationID.String(),
+		"conversation_id": outcome.conversationID.String(),
 	})
 }
 

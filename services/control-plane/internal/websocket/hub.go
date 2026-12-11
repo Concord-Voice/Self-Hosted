@@ -439,7 +439,7 @@ type Hub struct {
 
 	// Signal to recompute and broadcast server voice counts. Consumed on Hub.Run
 	// to arm a 250ms coalesce timer; actual SQL + RBAC visibility work runs off
-	// Hub.Run bounded by voiceCountSlots (2 workers max).
+	// Hub.Run serialized by voiceCountSlots (1 worker max) and generation-fenced.
 	voiceCountSignal        chan struct{}
 	voiceCountSlots         chan struct{}
 	voiceCountSlotFreed     chan struct{}
@@ -447,6 +447,10 @@ type Hub struct {
 	voiceCountPending       bool
 	voiceCountWg            sync.WaitGroup
 	voiceCountCoalesceDelay time.Duration
+	voiceAuthRev            atomic.Uint64
+	voiceCountDispatchGen   atomic.Uint64
+	voiceCountPublishMu     sync.Mutex
+	voiceCountLastGen       uint64
 
 	// Revalidate channel subscriptions after RBAC/SBAC changes. These are consumed
 	// on the Run goroutine, which owns subscription maps.
@@ -566,6 +570,8 @@ type voiceCountCatchup struct {
 	clientID      uuid.UUID
 	counts        map[string]int
 	failedServers map[string]bool
+	subGen        uint64
+	authRev       uint64
 }
 
 type channelDeliveryKind uint8
@@ -1067,6 +1073,7 @@ func (h *Hub) RevalidateChannelSubscriptionsOnly(serverID, channelID uuid.UUID) 
 	if h == nil {
 		return
 	}
+	h.bumpVoiceAuthRevision()
 	h.invalidateServerVoiceDeliveryChannel(serverID, channelID)
 	if h.revalidateChannel == nil {
 		return
@@ -1298,6 +1305,7 @@ func (h *Hub) RevalidateServerSubscriptions(serverID uuid.UUID) {
 	if h == nil {
 		return
 	}
+	h.bumpVoiceAuthRevision()
 	h.invalidateServerVoiceDeliveryServer(serverID)
 	h.BroadcastServerVoiceCounts()
 	if h.revalidateServer == nil {
@@ -2186,7 +2194,7 @@ type ChannelAudiencePermissionChecker interface {
 // resolver adapter.
 type VoiceVisibilityChecker interface {
 	FilterVisibleChannelIDsForUser(ctx context.Context, userID string, channelIDs []string) ([]string, error)
-	FilterVisibleUsersForChannelsFresh(ctx context.Context, serverID string, channelIDs []string, candidateUserIDs []string) (map[string][]string, error)
+	FilterVisibleUsersForChannelsFresh(ctx context.Context, serverID string, channelIDs, candidateUserIDs []string) (map[string][]string, error)
 }
 
 const (
@@ -3297,6 +3305,7 @@ func (h *Hub) handleUnsubscribe(msg IncomingMessage) {
 	}
 
 	h.removeChannelSubscription(channelUUID, client)
+	h.bumpVoiceAuthRevision()
 
 	log.Printf("Client %s unsubscribed from channel %s", sanitizeLogValue(client.ID.String()), sanitizeLogValue(channelUUID.String()))
 }
@@ -3360,13 +3369,14 @@ func (h *Hub) handleSubscribeServer(msg IncomingMessage) {
 	// frames to force repeated full voice_participants aggregations (singleflight
 	// only collapses concurrent in-flight queries, not sequential ones).
 	if !alreadySubscribed {
+		subGen := client.voiceSubGen.Add(1)
 		subscribedServers := make([]uuid.UUID, 0, len(h.serverSubscriptions))
 		for sid, members := range h.serverSubscriptions {
 			if members[client.ID] {
 				subscribedServers = append(subscribedServers, sid)
 			}
 		}
-		h.dispatchSubscribedVoiceCounts(client.ID, client.UserID, subscribedServers)
+		h.dispatchSubscribedVoiceCountsWithGen(client.ID, client.UserID, subscribedServers, subGen)
 	}
 }
 
@@ -3388,7 +3398,11 @@ func (h *Hub) handleUnsubscribeServer(msg IncomingMessage) {
 	}
 
 	if clients, ok := h.serverSubscriptions[serverUUID]; ok {
-		delete(clients, client.ID)
+		if clients[client.ID] {
+			delete(clients, client.ID)
+			client.voiceSubGen.Add(1)
+			h.bumpVoiceAuthRevision()
+		}
 		if len(clients) == 0 {
 			delete(h.serverSubscriptions, serverUUID)
 		}
@@ -5007,18 +5021,14 @@ func (h *Hub) handleServerBroadcast(msg ServerBroadcastMessage) (admitted bool) 
 		return true
 	}
 	if isVoiceCountInvalidatingServerEvent(msg.Data.Type) {
+		h.bumpVoiceAuthRevision()
 		h.BroadcastServerVoiceCounts()
 	}
 
 	data, err := json.Marshal(msg.Data)
 	if err != nil {
 		log.Printf("Failed to marshal server broadcast: %v", err)
-		if msg.serverVoiceTerminalReceipt != nil {
-			select {
-			case msg.serverVoiceTerminalReceipt <- ServerVoiceTerminalDeliveryRetryableDependency:
-			default:
-			}
-		}
+		notifyServerVoiceTerminalMarshalError(msg.serverVoiceTerminalReceipt)
 		return admitted
 	}
 	if msg.RequireVoiceViewAuth || msg.RequireChannelViewAuth {
@@ -5029,14 +5039,33 @@ func (h *Hub) handleServerBroadcast(msg ServerBroadcastMessage) (admitted bool) 
 	if !ok {
 		return true
 	}
+	h.deliverServerBroadcastToSubscribers(
+		subscribers,
+		data,
+		isVoiceBootstrapBufferedEventType(msg.Data.Type),
+		msg.RequireVoiceRosterV2,
+	)
+	return true
+}
 
-	isVoiceEvent := isVoiceBootstrapBufferedEventType(msg.Data.Type)
+func notifyServerVoiceTerminalMarshalError(receipt chan ServerVoiceTerminalDeliveryOutcome) {
+	if receipt == nil {
+		return
+	}
+	select {
+	case receipt <- ServerVoiceTerminalDeliveryRetryableDependency:
+	default:
+	}
+}
+
+func (h *Hub) deliverServerBroadcastToSubscribers(
+	subscribers map[uuid.UUID]bool,
+	data []byte,
+	isVoiceEvent, requireVoiceRosterV2 bool,
+) {
 	for clientID := range subscribers {
 		client, ok := h.clients[clientID]
-		if !ok {
-			continue
-		}
-		if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
+		if !ok || (requireVoiceRosterV2 && !client.voiceRosterV2Capable) {
 			continue
 		}
 		if isVoiceEvent {
@@ -5045,39 +5074,37 @@ func (h *Hub) handleServerBroadcast(msg ServerBroadcastMessage) (admitted bool) 
 			client.enqueueOutbound(data)
 		}
 	}
-	return true
+}
+
+func (h *Hub) appendAuthorizedBroadcastRecipients(
+	recipients []channelDeliveryRecipient,
+	clientIDs, skip map[uuid.UUID]bool,
+	requireVoiceRosterV2 bool,
+) []channelDeliveryRecipient {
+	for clientID := range clientIDs {
+		if skip != nil && skip[clientID] {
+			continue
+		}
+		client, ok := h.clients[clientID]
+		if !ok || (requireVoiceRosterV2 && !client.voiceRosterV2Capable) {
+			continue
+		}
+		recipients = append(recipients, channelDeliveryRecipient{clientID: clientID, userID: client.UserID})
+	}
+	return recipients
 }
 
 func (h *Hub) handleAuthorizedServerVoiceBroadcast(msg ServerBroadcastMessage, data []byte) bool {
 	subscribers := h.serverSubscriptions[msg.ServerID]
 	recipients := make([]channelDeliveryRecipient, 0, len(subscribers))
-	for clientID := range subscribers {
-		client, ok := h.clients[clientID]
-		if !ok {
-			continue
-		}
-		if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
-			continue
-		}
-		recipients = append(recipients, channelDeliveryRecipient{clientID: clientID, userID: client.UserID})
-	}
+	recipients = h.appendAuthorizedBroadcastRecipients(recipients, subscribers, nil, msg.RequireVoiceRosterV2)
 	if msg.RequireChannelViewAuth {
 		// Channel-only subscribers still expect channel_purged. A client in
 		// both sets receives one event, and every recipient takes the same
 		// uncached permission check below.
-		for clientID := range h.channelSubscriptions[msg.ChannelID] {
-			if subscribers[clientID] {
-				continue
-			}
-			client, ok := h.clients[clientID]
-			if !ok {
-				continue
-			}
-			if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
-				continue
-			}
-			recipients = append(recipients, channelDeliveryRecipient{clientID: clientID, userID: client.UserID})
-		}
+		recipients = h.appendAuthorizedBroadcastRecipients(
+			recipients, h.channelSubscriptions[msg.ChannelID], subscribers, msg.RequireVoiceRosterV2,
+		)
 	}
 	return h.dispatchChannelDelivery(channelDeliveryRequest{
 		kind:                             channelDeliveryServerBroadcast,
@@ -5149,7 +5176,12 @@ func (h *Hub) BroadcastToServerChannelAuthorizedContext(
 	serverID, channelID uuid.UUID,
 	msg OutgoingMessage,
 ) bool {
-	return h.broadcastToServerChannelAuthorizedContext(ctx, serverID, channelID, uuid.Nil, true, false, nil, msg)
+	return h.broadcastToServerChannelAuthorizedContext(ctx, serverVoiceAuthorizedBroadcastParams{
+		serverID:                         serverID,
+		channelID:                        channelID,
+		retryOnAuthorizationInvalidation: true,
+		msg:                              msg,
+	})
 }
 
 // BroadcastToServerChannelViewAuthorizedContext reaches current server or
@@ -5305,7 +5337,13 @@ func (h *Hub) BroadcastToServerVoiceParticipantContext(
 	serverID, channelID, participantID uuid.UUID,
 	msg OutgoingMessage,
 ) bool {
-	return h.broadcastToServerChannelAuthorizedContext(ctx, serverID, channelID, participantID, true, false, nil, msg)
+	return h.broadcastToServerChannelAuthorizedContext(ctx, serverVoiceAuthorizedBroadcastParams{
+		serverID:                         serverID,
+		channelID:                        channelID,
+		participantID:                    participantID,
+		retryOnAuthorizationInvalidation: true,
+		msg:                              msg,
+	})
 }
 
 // BroadcastToServerVoiceParticipantV2Context sends a v2-only Server Voice
@@ -5316,7 +5354,14 @@ func (h *Hub) BroadcastToServerVoiceParticipantV2Context(
 	serverID, channelID, participantID uuid.UUID,
 	msg OutgoingMessage,
 ) bool {
-	return h.broadcastToServerChannelAuthorizedContext(ctx, serverID, channelID, participantID, true, true, nil, msg)
+	return h.broadcastToServerChannelAuthorizedContext(ctx, serverVoiceAuthorizedBroadcastParams{
+		serverID:                         serverID,
+		channelID:                        channelID,
+		participantID:                    participantID,
+		retryOnAuthorizationInvalidation: true,
+		requireVoiceRosterV2:             true,
+		msg:                              msg,
+	})
 }
 
 // BroadcastToServerVoiceParticipantReliableContext is the terminal-lifecycle
@@ -5328,19 +5373,30 @@ func (h *Hub) BroadcastToServerVoiceParticipantReliableContext(
 ) (ServerVoiceTerminalDelivery, bool) {
 	receipt := make(chan ServerVoiceTerminalDeliveryOutcome, 1)
 	delivery := ServerVoiceTerminalDelivery{Outcome: receipt, Stopped: h.done}
-	accepted := h.broadcastToServerChannelAuthorizedContext(
-		ctx, serverID, channelID, participantID, true, false, receipt, msg,
-	)
+	accepted := h.broadcastToServerChannelAuthorizedContext(ctx, serverVoiceAuthorizedBroadcastParams{
+		serverID:                         serverID,
+		channelID:                        channelID,
+		participantID:                    participantID,
+		retryOnAuthorizationInvalidation: true,
+		terminalReceipt:                  receipt,
+		msg:                              msg,
+	})
 	return delivery, accepted
+}
+
+type serverVoiceAuthorizedBroadcastParams struct {
+	serverID                         uuid.UUID
+	channelID                        uuid.UUID
+	participantID                    uuid.UUID
+	retryOnAuthorizationInvalidation bool
+	requireVoiceRosterV2             bool
+	terminalReceipt                  chan ServerVoiceTerminalDeliveryOutcome
+	msg                              OutgoingMessage
 }
 
 func (h *Hub) broadcastToServerChannelAuthorizedContext(
 	ctx context.Context,
-	serverID, channelID, participantID uuid.UUID,
-	retryOnAuthorizationInvalidation bool,
-	requireVoiceRosterV2 bool,
-	terminalReceipt chan ServerVoiceTerminalDeliveryOutcome,
-	msg OutgoingMessage,
+	params serverVoiceAuthorizedBroadcastParams,
 ) bool {
 	if ctx == nil {
 		return false
@@ -5354,14 +5410,14 @@ func (h *Hub) broadcastToServerChannelAuthorizedContext(
 		return false
 	}
 	serverMessage := ServerBroadcastMessage{
-		ServerID:                 serverID,
-		ChannelID:                channelID,
+		ServerID:                 params.serverID,
+		ChannelID:                params.channelID,
 		RequireVoiceViewAuth:     true,
-		RequireVoiceRosterV2:     requireVoiceRosterV2,
-		serverVoiceParticipantID: participantID,
-		serverVoiceRetryOnAuthorizationInvalidation: retryOnAuthorizationInvalidation,
-		serverVoiceTerminalReceipt:                  terminalReceipt,
-		Data:                                        msg,
+		RequireVoiceRosterV2:     params.requireVoiceRosterV2,
+		serverVoiceParticipantID: params.participantID,
+		serverVoiceRetryOnAuthorizationInvalidation: params.retryOnAuthorizationInvalidation,
+		serverVoiceTerminalReceipt:                  params.terminalReceipt,
+		Data:                                        params.msg,
 	}
 	select {
 	case h.serverVoiceBroadcast <- serverMessage:
@@ -5579,7 +5635,10 @@ func (h *Hub) handleUnsubscribeDM(msg IncomingMessage) {
 	}
 
 	if clients, ok := h.dmSubscriptions[convUUID]; ok {
-		delete(clients, msg.ClientID)
+		if clients[msg.ClientID] {
+			delete(clients, msg.ClientID)
+			h.bumpVoiceAuthRevision()
+		}
 		if len(clients) == 0 {
 			delete(h.dmSubscriptions, convUUID)
 		}
@@ -6585,26 +6644,32 @@ func (h *Hub) handleDMBroadcast(msg DMBroadcastMessage) {
 		if !ok {
 			continue
 		}
-
-		if msg.ExcludeUser != nil && client.UserID == *msg.ExcludeUser {
-			continue
-		}
-		if msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable {
-			continue
-		}
-		if !h.isCurrentDMParticipant(msg.ConversationID, client.UserID) {
-			delete(subscribers, clientID)
-			continue
-		}
-
-		if isVoiceEvent {
-			if !client.enqueueVoiceOutbound(messageData) {
-				h.handleUnregister(client)
-			}
-		} else if !client.enqueueOutbound(messageData) {
+		if !h.deliverDMBroadcastToClient(msg, subscribers, client, messageData, isVoiceEvent) {
 			h.handleUnregister(client)
 		}
 	}
+}
+
+func (h *Hub) deliverDMBroadcastToClient(
+	msg DMBroadcastMessage,
+	subscribers map[uuid.UUID]bool,
+	client *Client,
+	messageData []byte,
+	isVoiceEvent bool,
+) bool {
+	if (msg.ExcludeUser != nil && client.UserID == *msg.ExcludeUser) ||
+		(msg.RequireVoiceRosterV2 && !client.voiceRosterV2Capable) {
+		return true
+	}
+	if !h.isCurrentDMParticipant(msg.ConversationID, client.UserID) {
+		delete(subscribers, client.ID)
+		h.bumpVoiceAuthRevision()
+		return true
+	}
+	if isVoiceEvent {
+		return client.enqueueVoiceOutbound(messageData)
+	}
+	return client.enqueueOutbound(messageData)
 }
 
 func (h *Hub) isCurrentDMParticipant(conversationID, userID uuid.UUID) bool {
@@ -6682,6 +6747,7 @@ func (h *Hub) BroadcastToDMParticipantsExceptContext(
 	if ctx == nil || ctx.Err() != nil || h.db == nil {
 		return false
 	}
+	h.bumpVoiceAuthRevision()
 	select {
 	case <-h.done:
 		return false
@@ -6905,6 +6971,7 @@ func (h *Hub) DisconnectUserContext(ctx context.Context, userID uuid.UUID) bool 
 // serverSubscriptions; callers reach it via BroadcastToServerAndPrune so the eviction
 // is ordered relative to server broadcasts. CV-CAN-027/028.
 func (h *Hub) evictServerSubscriber(serverID, userID uuid.UUID) {
+	h.bumpVoiceAuthRevision()
 	subscribers, ok := h.serverSubscriptions[serverID]
 	if !ok {
 		return
@@ -6914,7 +6981,12 @@ func (h *Hub) evictServerSubscriber(serverID, userID uuid.UUID) {
 		return
 	}
 	for clientID := range clientIDs {
-		delete(subscribers, clientID)
+		if subscribers[clientID] {
+			delete(subscribers, clientID)
+			if client, exists := h.clients[clientID]; exists {
+				client.voiceSubGen.Add(1)
+			}
+		}
 	}
 	if len(subscribers) == 0 {
 		delete(h.serverSubscriptions, serverID)
@@ -7283,6 +7355,7 @@ func (h *Hub) applyPresenceAudience(result presenceAudienceResult) {
 // the voice, active-presence and voice-presence reactions — for which a post-hoc
 // bump is all a reaction can offer.
 func (h *Hub) InvalidatePresenceAudiences() {
+	h.bumpVoiceAuthRevision()
 	h.serverVoiceDeliveryMu.Lock()
 	defer h.serverVoiceDeliveryMu.Unlock()
 	h.presenceAuthzState.Add(1 << presenceAuthzEpochShift)
@@ -7324,6 +7397,7 @@ func (h *Hub) BeginAudienceRevocation() func() {
 	if h.audienceRevocationBeforeOpen != nil {
 		h.audienceRevocationBeforeOpen()
 	}
+	h.bumpVoiceAuthRevision()
 	h.serverVoiceDeliveryMu.Lock()
 	h.presenceAuthzState.Add(1<<presenceAuthzEpochShift | 1)
 	h.signalPresenceAuthzChangeLocked()
@@ -7331,6 +7405,7 @@ func (h *Hub) BeginAudienceRevocation() func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			h.bumpVoiceAuthRevision()
 			h.serverVoiceDeliveryMu.Lock()
 			h.presenceAuthzState.Add(^uint64(0))
 			h.signalPresenceAuthzChangeLocked()

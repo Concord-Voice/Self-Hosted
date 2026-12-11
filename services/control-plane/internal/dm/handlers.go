@@ -3278,9 +3278,10 @@ func (h *Handler) GetVoiceParticipants(c *gin.Context) {
 		  AND (vp.disconnected_at IS NULL OR vp.disconnect_expires_at > clock_timestamp())
 		ORDER BY vp.joined_at ASC
 	`, convID)
+	const errMsgFailedFetchDMParticipants = "Failed to fetch participants"
 	if err != nil {
 		h.log.Error("Failed to query DM voice participants", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch participants"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchDMParticipants})
 		return
 	}
 	defer func() {
@@ -3303,7 +3304,7 @@ func (h *Handler) GetVoiceParticipants(c *gin.Context) {
 			&disconnectedAt, &disconnectExpiresAt, &lifecycleEventAt,
 		); err != nil {
 			h.log.Error("Failed to scan DM voice participant", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch participants"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchDMParticipants})
 			return
 		}
 		applyDMVoiceSoftPresenceMetadata(&p, disconnectedAt, disconnectExpiresAt, lifecycleEventAt)
@@ -3311,7 +3312,7 @@ func (h *Handler) GetVoiceParticipants(c *gin.Context) {
 	}
 	if err := rows.Err(); err != nil {
 		h.log.Error("Error iterating DM voice participants", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch participants"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchDMParticipants})
 		return
 	}
 

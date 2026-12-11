@@ -106,6 +106,28 @@ function resolvePermissionUpdateArguments(
   return { emit, authorizationRevision };
 }
 
+function collectActiveRoomSocketIDs(
+  io: EnforcePermissionsIO,
+  channelId: string,
+  userId: string,
+  primarySocketId: string
+): Set<string> {
+  const activeSocketIDs = new Set<string>([primarySocketId]);
+  for (const [socketId, socket] of io.sockets.sockets) {
+    if (socket.data?.userId === userId && socket.data.roomId === channelId) {
+      activeSocketIDs.add(socketId);
+    }
+  }
+  return activeSocketIDs;
+}
+
+function markSocketsForced(io: EnforcePermissionsIO, socketIDs: Iterable<string>): void {
+  for (const socketId of socketIDs) {
+    const socket = io.sockets.sockets.get(socketId);
+    if (socket?.data) socket.data.forcedDisconnect = true;
+  }
+}
+
 async function disconnectRevokedVoiceAccess({
   roomManager,
   io,
@@ -125,30 +147,21 @@ async function disconnectRevokedVoiceAccess({
   provisionalSocketId: string | undefined;
   provisionalPermissionsUpdated: boolean;
 }): Promise<void> {
-  const activeSocketIDs = new Set<string>();
-  if (participantPermissionsUpdated && participant) {
-    activeSocketIDs.add(participant.socketId);
-    for (const [socketId, socket] of io.sockets.sockets) {
-      if (socket.data?.userId === userId && socket.data.roomId === channelId) {
-        activeSocketIDs.add(socketId);
-      }
-    }
-  }
+  const activeSocketIDs =
+    participantPermissionsUpdated && participant
+      ? collectActiveRoomSocketIDs(io, channelId, userId, participant.socketId)
+      : undefined;
   if (provisionalPermissionsUpdated && provisionalSocketId) {
-    const provisionalSocket = io.sockets.sockets.get(provisionalSocketId);
-    if (provisionalSocket?.data) provisionalSocket.data.forcedDisconnect = true;
+    markSocketsForced(io, [provisionalSocketId]);
     await roomManager.removeProvisionalParticipantForEnforcement(
       channelId,
       userId,
       provisionalSocketId
     );
-    provisionalSocket?.disconnect(true);
+    io.sockets.sockets.get(provisionalSocketId)?.disconnect(true);
   }
-  if (participantPermissionsUpdated && participant) {
-    for (const socketId of activeSocketIDs) {
-      const socket = io.sockets.sockets.get(socketId);
-      if (socket?.data) socket.data.forcedDisconnect = true;
-    }
+  if (activeSocketIDs && participant) {
+    markSocketsForced(io, activeSocketIDs);
     await roomManager.leaveRoomIfSocketOwned(
       channelId,
       userId,

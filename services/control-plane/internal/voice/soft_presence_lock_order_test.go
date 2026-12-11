@@ -21,12 +21,15 @@ import (
 )
 
 type lockOrderProbeConnector struct {
-	mu          sync.Mutex
-	events      []string
-	userExists  bool
-	userID      uuid.UUID
-	rowExists   bool
-	commitCount int
+	mu                      sync.Mutex
+	events                  []string
+	userExists              bool
+	userID                  uuid.UUID
+	rowExists               bool
+	newerDMRowExists        bool
+	deletedLifecycleEventAt time.Time
+	expiredServerChannels   []staleServerVoiceParticipant
+	commitCount             int
 }
 
 func (c *lockOrderProbeConnector) record(event string) {
@@ -87,6 +90,11 @@ func (c *lockOrderProbeConn) QueryContext(
 			return &lockOrderProbeRows{columns: []string{"id"}, done: true}, nil
 		}
 		return &lockOrderProbeRows{columns: []string{"id"}, values: []driver.Value{c.probe.userID.String()}}, nil
+	case strings.Contains(query, "FROM channel_permission_overrides") && strings.Contains(query, "FOR UPDATE"):
+		return &lockOrderProbeRows{
+			columns: []string{"permanent", "temporary", "fresh"},
+			values:  []driver.Value{false, false, false},
+		}, nil
 	case strings.Contains(query, "FROM channel_permission_overrides") && strings.Contains(query, "is_temporary"):
 		return &lockOrderProbeRows{
 			columns: []string{"temporary", "permanent"},
@@ -97,13 +105,32 @@ func (c *lockOrderProbeConn) QueryContext(
 			columns: []string{"exists"},
 			values:  []driver.Value{c.probe.rowExists},
 		}, nil
-	case strings.Contains(query, "DELETE FROM dm_voice_participants"):
-		if !c.probe.rowExists {
-			return &lockOrderProbeRows{columns: []string{"disconnected_at"}, done: true}, nil
+	case strings.Contains(query, "SELECT EXISTS") && strings.Contains(query, "FROM dm_voice_participants"):
+		return &lockOrderProbeRows{
+			columns: []string{"exists"},
+			values:  []driver.Value{c.probe.newerDMRowExists},
+		}, nil
+	case strings.Contains(query, "SELECT vp.channel_id, c.server_id"):
+		rowSets := make([][]driver.Value, 0, len(c.probe.expiredServerChannels))
+		for _, ch := range c.probe.expiredServerChannels {
+			rowSets = append(rowSets, []driver.Value{ch.channelID.String(), ch.serverID.String()})
 		}
 		return &lockOrderProbeRows{
-			columns: []string{"disconnected_at"},
-			values:  []driver.Value{time.Now().UTC()},
+			columns: []string{"channel_id", "server_id"},
+			rowSets: rowSets,
+		}, nil
+	case strings.Contains(query, "DELETE FROM dm_voice_participants"):
+		if !c.probe.rowExists {
+			return &lockOrderProbeRows{columns: []string{"disconnected_at", "lifecycle_event_at"}, done: true}, nil
+		}
+		now := time.Now().UTC()
+		lifecycleAt := c.probe.deletedLifecycleEventAt
+		if lifecycleAt.IsZero() {
+			lifecycleAt = now
+		}
+		return &lockOrderProbeRows{
+			columns: []string{"disconnected_at", "lifecycle_event_at"},
+			values:  []driver.Value{now, lifecycleAt},
 		}, nil
 	case strings.Contains(query, "DELETE FROM voice_participants"):
 		if !c.probe.rowExists {
@@ -134,6 +161,10 @@ func classifyLockOrderSQL(query string) string {
 		return "INSERT_ACTIVE_PRESENCE_PLAN"
 	case strings.Contains(query, "server_voice_terminal_outbox"):
 		return "INSERT_SERVER_VOICE_OUTBOX"
+	case strings.Contains(query, "SELECT EXISTS") && strings.Contains(query, "FROM dm_voice_participants"):
+		return "CHECK_NEWER_DM_VOICE_ROW"
+	case strings.Contains(query, "SELECT vp.channel_id, c.server_id"):
+		return "DISCOVER_USER_EXPIRED_SERVER_VOICE"
 	case strings.Contains(query, "UPDATE voice_participants"):
 		return "UPDATE_VOICE_PARTICIPANTS"
 	default:
@@ -159,12 +190,22 @@ func (t *lockOrderProbeTx) Rollback() error {
 type lockOrderProbeRows struct {
 	columns []string
 	values  []driver.Value
+	rowSets [][]driver.Value
+	idx     int
 	done    bool
 }
 
 func (r *lockOrderProbeRows) Columns() []string { return r.columns }
 func (*lockOrderProbeRows) Close() error        { return nil }
 func (r *lockOrderProbeRows) Next(dest []driver.Value) error {
+	if r.rowSets != nil {
+		if r.idx >= len(r.rowSets) {
+			return io.EOF
+		}
+		copy(dest, r.rowSets[r.idx])
+		r.idx++
+		return nil
+	}
 	if r.done {
 		return io.EOF
 	}
@@ -522,4 +563,250 @@ func TestBroadcastPrivateVoiceJoined_PopulatesActiveCallID(t *testing.T) {
 		"broadcastPrivateVoiceJoined must pass resolved active callID rather than hardcoded uuid.Nil")
 	assert.Contains(t, body, `buildDMVoiceStateUpdateData(event.ChannelID, event.UserID, "joined", callID`,
 		"broadcastPrivateVoiceJoined must forward active callID into dm_voice_state_update")
+}
+
+// TestExpiredSoftDisconnectPreJoinReapAndReclaimGuard_SH3 proves SH-3:
+//  1. reapExpiredSoftDisconnectedServerVoiceForUser discovers expired rows for the
+//     user and runs canonical lock-order terminal cleanup (including outbox + activepresence).
+//  2. AuthorizeJoin invokes reapExpiredSoftDisconnectedServerVoiceForUser before RBAC
+//     evaluation, and moveServerVoiceParticipant / refreshOnlyJoined refuse to reclaim
+//     soft-disconnected rows past disconnect_expires_at.
+func TestExpiredSoftDisconnectPreJoinReapAndReclaimGuard_SH3(t *testing.T) {
+	serverID := uuid.New()
+	channelID := uuid.New()
+	userID := uuid.New()
+	probe := &lockOrderProbeConnector{
+		userExists: true,
+		userID:     userID,
+		rowExists:  true,
+		expiredServerChannels: []staleServerVoiceParticipant{
+			{channelID: channelID, serverID: serverID, userID: userID},
+		},
+	}
+	db := openLockOrderProbeDB(t, probe)
+	sub := &NATSSubscriber{db: db, tempGrant: &tempGrantManager{db: db}, log: logger.New("test")}
+
+	removed, err := sub.reapExpiredSoftDisconnectedServerVoiceForUser(context.Background(), userID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, removed)
+
+	events := probe.snapshotEvents()
+	discoverIdx := -1
+	advisoryIndexes := []int{}
+	keyShareIdx := -1
+	deleteIdx := -1
+	planIdx := -1
+	outboxIdx := -1
+	commitIdx := -1
+	for i, ev := range events {
+		switch ev {
+		case "DISCOVER_USER_EXPIRED_SERVER_VOICE":
+			discoverIdx = i
+		case "ADVISORY_LOCK":
+			advisoryIndexes = append(advisoryIndexes, i)
+		case "USERS_FOR_KEY_SHARE":
+			keyShareIdx = i
+		case "DELETE_SERVER_VOICE_PARTICIPANT":
+			deleteIdx = i
+		case "INSERT_ACTIVE_PRESENCE_PLAN":
+			planIdx = i
+		case "INSERT_SERVER_VOICE_OUTBOX":
+			outboxIdx = i
+		case "COMMIT":
+			commitIdx = i
+		}
+	}
+	require.GreaterOrEqual(t, discoverIdx, 0, "must discover expired rows for user: %v", events)
+	require.Len(t, advisoryIndexes, 2, "must acquire visibility + lifecycle advisory locks: %v", events)
+	require.Greater(t, keyShareIdx, advisoryIndexes[1])
+	require.Greater(t, deleteIdx, keyShareIdx)
+	require.Greater(t, planIdx, deleteIdx)
+	require.Greater(t, outboxIdx, planIdx)
+	require.Greater(t, commitIdx, outboxIdx)
+
+	// Verify SQL reclaim guards in nats.go and pre-join reap in handlers.go.
+	natsSrc, err := os.ReadFile("nats.go") // #nosec G304 -- fixed sibling source
+	require.NoError(t, err)
+	natsText := string(natsSrc)
+	for _, fnName := range []string{
+		"func moveServerVoiceParticipant(",
+		"func (s *NATSSubscriber) refreshOnlyJoined(",
+	} {
+		start := strings.Index(natsText, fnName)
+		require.GreaterOrEqual(t, start, 0, "missing %s", fnName)
+		end := strings.Index(natsText[start+len(fnName):], "\nfunc ")
+		require.Greater(t, end, 0)
+		body := natsText[start : start+len(fnName)+end]
+		assert.Contains(t, body, "disconnect_expires_at > clock_timestamp()",
+			"%s must refuse post-deadline reclaim of expired soft-disconnect rows", fnName)
+	}
+
+	handlersSrc, err := os.ReadFile("handlers.go") // #nosec G304 -- fixed sibling source
+	require.NoError(t, err)
+	handlersText := string(handlersSrc)
+	authStart := strings.Index(handlersText, "func (h *Handler) AuthorizeJoin(")
+	require.GreaterOrEqual(t, authStart, 0)
+	authEnd := strings.Index(handlersText[authStart+1:], "\nfunc ")
+	require.Greater(t, authEnd, 0)
+	authBody := handlersText[authStart : authStart+1+authEnd]
+	reapIdx := strings.Index(authBody, "reapExpiredSoftDisconnectedServerVoiceForUser(")
+	beginTxIdx := strings.Index(authBody, "BeginTx(")
+	require.Greater(t, reapIdx, 0, "AuthorizeJoin must reap expired soft-disconnected rows")
+	require.Greater(t, beginTxIdx, reapIdx, "pre-join reap must run BEFORE opening the AuthorizeJoin auth transaction")
+}
+
+// TestDMVoiceLeftUsesCapturedEventAtAndFencesSoftCleanup_SH6 proves SH-6:
+//  1. buildDMVoiceLeftUpdateData emits captured eventAt.UTC().UnixMicro() (never time.Now())
+//     and tags active call_id when present.
+//  2. finalizePrivateVoiceSoftDisconnectGuarded broadcasts left when no newer DM participant
+//     row exists, and suppresses the stale left broadcast when a concurrent successor join exists.
+func TestDMVoiceLeftUsesCapturedEventAtAndFencesSoftCleanup_SH6(t *testing.T) {
+	convID := uuid.New()
+	userID := uuid.New()
+	callID := uuid.New()
+	historical := time.Date(2026, 5, 1, 12, 30, 45, 123456000, time.UTC)
+
+	leftData := buildDMVoiceLeftUpdateData(convID, userID, callID, historical)
+	assert.Equal(t, convID.String(), leftData["conversation_id"])
+	assert.Equal(t, userID.String(), leftData["user_id"])
+	assert.Equal(t, "left", leftData["action"])
+	assert.Equal(t, callID.String(), leftData["call_id"])
+	assert.Equal(t, historical.UTC().UnixMicro(), leftData["event_ts_us"])
+
+	beforeFallback := time.Now().UTC().UnixMicro()
+	fallbackData := buildDMVoiceLeftUpdateData(convID, userID, uuid.Nil, time.Time{})
+	fallbackTs, ok := fallbackData["event_ts_us"].(int64)
+	require.True(t, ok)
+	assert.GreaterOrEqual(t, fallbackTs, beforeFallback)
+	_, hasCallID := fallbackData["call_id"]
+	assert.False(t, hasCallID)
+
+	// Case 1: no concurrent successor join -> terminal left broadcasts after commit.
+	probeNoSuccessor := &lockOrderProbeConnector{
+		userExists:              true,
+		userID:                  userID,
+		rowExists:               true,
+		newerDMRowExists:        false,
+		deletedLifecycleEventAt: historical,
+	}
+	dbNoSuccessor := openLockOrderProbeDB(t, probeNoSuccessor)
+	var leftBroadcasts atomic.Int32
+	subNoSuccessor := &NATSSubscriber{
+		db:  dbNoSuccessor,
+		log: logger.New("test"),
+		privateVoiceStateBroadcastHook: func(gotConv, gotUser uuid.UUID, action string) {
+			if gotConv == convID && gotUser == userID && action == "left" {
+				leftBroadcasts.Add(1)
+			}
+		},
+	}
+	removed, err := subNoSuccessor.finalizePrivateVoiceSoftDisconnectGuarded(
+		context.Background(), convID, userID, false, nil,
+	)
+	require.NoError(t, err)
+	assert.True(t, removed)
+	assert.Equal(t, int32(1), leftBroadcasts.Load(), "terminal cleanup without successor join must broadcast left")
+	assert.Contains(t, probeNoSuccessor.snapshotEvents(), "CHECK_NEWER_DM_VOICE_ROW")
+
+	// Case 2: concurrent successor join exists -> stale terminal left MUST be suppressed.
+	probeWithSuccessor := &lockOrderProbeConnector{
+		userExists:              true,
+		userID:                  userID,
+		rowExists:               true,
+		newerDMRowExists:        true,
+		deletedLifecycleEventAt: historical,
+	}
+	dbWithSuccessor := openLockOrderProbeDB(t, probeWithSuccessor)
+	var suppressedBroadcasts atomic.Int32
+	subWithSuccessor := &NATSSubscriber{
+		db:  dbWithSuccessor,
+		log: logger.New("test"),
+		privateVoiceStateBroadcastHook: func(_, _ uuid.UUID, action string) {
+			if action == "left" {
+				suppressedBroadcasts.Add(1)
+			}
+		},
+	}
+	removed, err = subWithSuccessor.finalizePrivateVoiceSoftDisconnectGuarded(
+		context.Background(), convID, userID, false, nil,
+	)
+	require.NoError(t, err)
+	assert.True(t, removed)
+	assert.Equal(t, int32(0), suppressedBroadcasts.Load(),
+		"stale soft-disconnect terminal cleanup must suppress left broadcast when a newer successor join exists")
+}
+
+// TestDMHeartbeatReclaimBroadcastsJoinedWithReclaimedTrue_SH9 proves SH-9:
+//   - broadcastDMHeartbeatChanges emits dm_voice_state_update(joined) for a participant
+//     present in beforeParticipants when marked in reclaimedParticipants, while skipping
+//     already-active non-reclaimed participants.
+//   - bulkRefreshPrivateVoiceParticipants captures prior_soft rows and returns was_reclaimed.
+func TestDMHeartbeatReclaimBroadcastsJoinedWithReclaimedTrue_SH9(t *testing.T) {
+	convID := uuid.New()
+	callID := uuid.New()
+	activePeer := uuid.New()
+	reclaimedPeer := uuid.New()
+	freshPeer := uuid.New()
+	removedPeer := uuid.New()
+	eventAt := time.Now().UTC().Truncate(time.Microsecond)
+
+	var (
+		mu      sync.Mutex
+		emitted []string
+	)
+	sub := &NATSSubscriber{
+		log: logger.New("test"),
+		privateVoiceStateBroadcastHook: func(gotConv, gotUser uuid.UUID, action string) {
+			if gotConv != convID {
+				return
+			}
+			mu.Lock()
+			emitted = append(emitted, action+":"+gotUser.String())
+			mu.Unlock()
+		},
+	}
+
+	removed := sub.broadcastDMHeartbeatChanges(
+		context.Background(),
+		convID,
+		callID,
+		eventAt,
+		dmHeartbeatRefreshPreparation{
+			beforeParticipants: map[uuid.UUID]bool{
+				activePeer:    true,
+				reclaimedPeer: true,
+			},
+		},
+		dmHeartbeatRefreshResult{
+			appliedParticipants: map[uuid.UUID]bool{
+				activePeer:    true,
+				reclaimedPeer: true,
+				freshPeer:     true,
+			},
+			reclaimedParticipants: map[uuid.UUID]bool{
+				reclaimedPeer: true,
+			},
+			removedParticipantIDs: []uuid.UUID{removedPeer},
+		},
+	)
+	assert.True(t, removed[removedPeer])
+
+	mu.Lock()
+	got := append([]string(nil), emitted...)
+	mu.Unlock()
+	assert.NotContains(t, got, "joined:"+activePeer.String(), "already-active peer must not re-broadcast joined")
+	assert.Contains(t, got, "joined:"+reclaimedPeer.String(), "soft-disconnected peer reclaimed by heartbeat must broadcast joined")
+	assert.Contains(t, got, "joined:"+freshPeer.String(), "newly discovered peer must broadcast joined")
+	assert.Contains(t, got, "left:"+removedPeer.String(), "removed peer must broadcast left")
+
+	source, err := os.ReadFile("nats.go") // #nosec G304 -- fixed sibling source
+	require.NoError(t, err)
+	text := string(source)
+	start := strings.Index(text, "func bulkRefreshPrivateVoiceParticipants(")
+	require.GreaterOrEqual(t, start, 0)
+	end := strings.Index(text[start+1:], "\nfunc ")
+	require.Greater(t, end, 0)
+	body := text[start : start+1+end]
+	assert.Contains(t, body, "prior_soft AS MATERIALIZED", "bulkRefreshPrivateVoiceParticipants must snapshot soft-disconnected rows before upsert")
+	assert.Contains(t, body, "AS was_reclaimed", "bulkRefreshPrivateVoiceParticipants must return was_reclaimed")
 }

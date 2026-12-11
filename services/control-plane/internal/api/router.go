@@ -188,8 +188,7 @@ func (a *permissionCheckerAdapter) FilterVisibleChannelIDsForUser(
 func (a *permissionCheckerAdapter) FilterVisibleUsersForChannelsFresh(
 	ctx context.Context,
 	serverID string,
-	channelIDs []string,
-	candidateUserIDs []string,
+	channelIDs, candidateUserIDs []string,
 ) (map[string][]string, error) {
 	return a.resolver.FilterVisibleUsersForChannelsFresh(ctx, serverID, channelIDs, candidateUserIDs)
 }

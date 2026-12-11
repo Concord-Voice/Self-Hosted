@@ -113,12 +113,13 @@ export function createVoiceAuthConnectionMiddleware(owner: VoiceAuthConnections,
       voiceConnections.set(socket, { owner, handle });
       const exact = handle;
       const close = (reason?: string) => {
-        const disconnectKind =
-          typeof reason === 'string'
-            ? classifySocketDisconnectReason(reason, Boolean(data.forcedDisconnect))
-            : data.forcedDisconnect
-              ? 'forced'
-              : 'explicit';
+        const forced = Boolean(data.forcedDisconnect);
+        let disconnectKind: 'explicit' | 'forced' | 'unclean';
+        if (typeof reason === 'string') {
+          disconnectKind = classifySocketDisconnectReason(reason, forced);
+        } else {
+          disconnectKind = forced ? 'forced' : 'explicit';
+        }
         void owner.terminate(exact, disconnectKind);
       };
       // Namespace middleware failure need not emit socket disconnect. Engine

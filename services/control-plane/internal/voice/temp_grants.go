@@ -687,21 +687,68 @@ func (m *tempGrantManager) deleteTemporaryGrantWithCapture(
 	return plan, rotations, removed, returnErr
 }
 
+func parseTemporaryGrantTargetIDs(serverID, channelID, userID string) (uuid.UUID, uuid.UUID, uuid.UUID, error) {
+	parsedServerID, err := uuid.Parse(serverID)
+	if err != nil || parsedServerID == uuid.Nil {
+		return uuid.Nil, uuid.Nil, uuid.Nil, errors.New("invalid temporary grant server")
+	}
+	parsedChannelID, err := uuid.Parse(channelID)
+	if err != nil || parsedChannelID == uuid.Nil {
+		return uuid.Nil, uuid.Nil, uuid.Nil, errors.New("invalid temporary grant channel")
+	}
+	parsedUserID, err := uuid.Parse(userID)
+	if err != nil || parsedUserID == uuid.Nil {
+		return uuid.Nil, uuid.Nil, uuid.Nil, errors.New("invalid temporary grant user")
+	}
+	return parsedServerID, parsedChannelID, parsedUserID, nil
+}
+
+func runTemporaryGrantAuthorityGuardTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	authorization temporaryGrantAuthorization,
+) error {
+	if authorization.authority == nil {
+		return nil
+	}
+	if err := authorization.authority(ctx, tx); err != nil {
+		return fmt.Errorf("temp revoke authority guard: %w", err)
+	}
+	return nil
+}
+
+func deleteSoftDisconnectedParticipantForTempRevokeTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	userExists bool,
+	channelID, userID uuid.UUID,
+) (bool, error) {
+	if !userExists {
+		return false, nil
+	}
+	var softDisconnectedAt time.Time
+	err := tx.QueryRowContext(ctx, `
+		DELETE FROM voice_participants
+		WHERE channel_id = $1 AND user_id = $2
+		  AND disconnected_at IS NOT NULL
+		RETURNING disconnected_at
+	`, channelID, userID).Scan(&softDisconnectedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("temp revoke delete soft-disconnected participant: %w", err)
+	}
+	return true, nil
+}
+
 func (m *tempGrantManager) deleteTemporaryGrantWithCaptureSoftCleanup(
 	ctx context.Context,
 	serverID, channelID, userID string, authorization temporaryGrantAuthorization,
 ) (plan rbac.PresenceRecheckPlan, rotations []keyrotation.Rotation, removed bool, softTerminalOpID uuid.UUID, returnErr error) {
-	parsedServerID, err := uuid.Parse(serverID)
-	if err != nil || parsedServerID == uuid.Nil {
-		return nil, nil, false, uuid.Nil, errors.New("invalid temporary grant server")
-	}
-	parsedChannelID, err := uuid.Parse(channelID)
-	if err != nil || parsedChannelID == uuid.Nil {
-		return nil, nil, false, uuid.Nil, errors.New("invalid temporary grant channel")
-	}
-	parsedUserID, err := uuid.Parse(userID)
-	if err != nil || parsedUserID == uuid.Nil {
-		return nil, nil, false, uuid.Nil, errors.New("invalid temporary grant user")
+	parsedServerID, parsedChannelID, parsedUserID, err := parseTemporaryGrantTargetIDs(serverID, channelID, userID)
+	if err != nil {
+		return nil, nil, false, uuid.Nil, err
 	}
 	plan, err = m.prepareTemporaryGrantCapture(ctx, serverID, channelID, userID)
 	if err != nil {
@@ -715,19 +762,14 @@ func (m *tempGrantManager) deleteTemporaryGrantWithCaptureSoftCleanup(
 		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke begin: %w", err)
 	}
 	defer func() {
-		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-			returnErr = errors.Join(returnErr, fmt.Errorf("temp revoke rollback: %w", rollbackErr))
-		}
+		returnErr = joinRollbackErr(returnErr, tx.Rollback(), "temp revoke rollback")
 	}()
 
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
 		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke lock: %w", err)
 	}
 	if err := LockServerVoiceLifecycleTx(ctx, tx, parsedUserID); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke lifecycle lock: %w", ctxErr)
-		}
-		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke lifecycle lock: %w", err)
+		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke lifecycle lock: %w", firstNonNilErr(ctx.Err(), err))
 	}
 	// Run credential/authority guards after visibility and lifecycle locks so all
 	// server-voice terminal/revoke paths follow one acyclic lock order:
@@ -737,10 +779,8 @@ func (m *tempGrantManager) deleteTemporaryGrantWithCaptureSoftCleanup(
 			return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke credential guard: %w", err)
 		}
 	}
-	if authorization.authority != nil {
-		if err := authorization.authority(ctx, tx); err != nil {
-			return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke authority guard: %w", err)
-		}
+	if err := runTemporaryGrantAuthorityGuardTx(ctx, tx, authorization); err != nil {
+		return nil, nil, false, uuid.Nil, err
 	}
 	userExists, err := lockExistingServerVoiceUserTx(ctx, tx, parsedUserID)
 	if err != nil {
@@ -757,30 +797,16 @@ func (m *tempGrantManager) deleteTemporaryGrantWithCaptureSoftCleanup(
 		FOR UPDATE
 	`, channelID, userID, tempGrantReason).Scan(&hasTempGrant)
 	if errors.Is(lockErr, sql.ErrNoRows) {
-		if err := tx.Commit(); err != nil {
-			return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke no-op commit: %w", err)
-		}
-		return plan, nil, false, uuid.Nil, nil
+		return plan, nil, false, uuid.Nil, commitTerminalNoOpTx(tx, "temp revoke no-op commit")
 	}
 	if lockErr != nil {
 		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke lock override: %w", lockErr)
 	}
 
-	var softRemoved bool
-	if userExists {
-		var softDisconnectedAt time.Time
-		softErr := tx.QueryRowContext(ctx, `
-			DELETE FROM voice_participants
-			WHERE channel_id = $1 AND user_id = $2
-			  AND disconnected_at IS NOT NULL
-			RETURNING disconnected_at
-		`, parsedChannelID, parsedUserID).Scan(&softDisconnectedAt)
-		softRemoved = softErr == nil
-		if softErr != nil && !errors.Is(softErr, sql.ErrNoRows) {
-			return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke delete soft-disconnected participant: %w", softErr)
-		}
+	softRemoved, err := deleteSoftDisconnectedParticipantForTempRevokeTx(ctx, tx, userExists, parsedChannelID, parsedUserID)
+	if err != nil {
+		return nil, nil, false, uuid.Nil, err
 	}
-
 	rotations, removed, err = m.deleteTemporaryGrantAlreadyLocked(
 		ctx, tx, channelID, userID, authorization.actorID,
 	)
@@ -789,13 +815,8 @@ func (m *tempGrantManager) deleteTemporaryGrantWithCaptureSoftCleanup(
 	}
 	if removed && softRemoved {
 		softTerminalOpID, err = captureSoftPresenceServerVoiceObligationsTx(
-			ctx,
-			tx,
-			staleServerVoiceParticipant{
-				channelID: parsedChannelID,
-				userID:    parsedUserID,
-				serverID:  parsedServerID,
-			},
+			ctx, tx,
+			staleServerVoiceParticipant{channelID: parsedChannelID, userID: parsedUserID, serverID: parsedServerID},
 			time.Now(),
 		)
 		if err != nil {

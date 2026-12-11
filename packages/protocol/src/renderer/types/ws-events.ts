@@ -1145,7 +1145,7 @@ export const VoiceRosterSnapshotSchema = z.object({
       UUID,
       z.object({
         server_id: UUID,
-        participants: z.array(VoiceRosterParticipantSchema).max(500),
+        participants: z.array(VoiceRosterParticipantSchema).max(1000),
       })
     ),
     dm_calls: z.record(

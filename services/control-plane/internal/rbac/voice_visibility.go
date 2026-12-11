@@ -164,8 +164,7 @@ func (r *Resolver) FilterVisibleChannelIDsForUser(
 func (r *Resolver) FilterVisibleUsersForChannelsFresh(
 	ctx context.Context,
 	serverID string,
-	channelIDs []string,
-	candidateUserIDs []string,
+	channelIDs, candidateUserIDs []string,
 ) (visibleByChannel map[string][]string, returnErr error) {
 	if r == nil || r.db == nil {
 		return nil, errResolverDBUnavailable

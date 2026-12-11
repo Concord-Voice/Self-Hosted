@@ -16,7 +16,7 @@ import (
 
 const (
 	defaultVoiceCountCoalesceDelay = 250 * time.Millisecond
-	voiceCountWorkerSlotLimit      = 2
+	voiceCountWorkerSlotLimit      = 1
 	voiceCountWorkerTimeout        = 5 * time.Second
 	dmVoiceCallLeaseKeyPrefix      = "dm_voice_call_lease:"
 )
@@ -98,12 +98,39 @@ type voiceChannelOccupancy struct {
 type voiceCountClientTarget struct {
 	client            *Client
 	userID            uuid.UUID
+	subGen            uint64
 	subscribedServers []uuid.UUID
 }
 
 type voiceCountBroadcastSnapshot struct {
 	targets           []voiceCountClientTarget
 	serverSubscribers map[uuid.UUID][]uuid.UUID
+	dispatchGen       uint64
+	authRev           uint64
+}
+
+func (h *Hub) currentVoiceAuthRevision() uint64 {
+	if h == nil {
+		return 0
+	}
+	return h.voiceAuthRev.Load()
+}
+
+func (h *Hub) bumpVoiceAuthRevision() {
+	if h == nil {
+		return
+	}
+	h.voiceAuthRev.Add(1)
+}
+
+func (h *Hub) voiceAuthRevisionMatches(startRev uint64) bool {
+	if h == nil {
+		return true
+	}
+	if h.presenceAuthzState.Load()&presenceAuthzOpenMask != 0 {
+		return false
+	}
+	return h.voiceAuthRev.Load() == startRev
 }
 
 func isVoiceBootstrapBufferedEventType(eventType string) bool {
@@ -146,43 +173,53 @@ func formatVoiceTimestamp(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
-func buildVoiceRosterParticipant(
-	userID, username, displayName, avatarURL string,
-	isMuted, isDeafened, isVideoOn, isScreenSharing, serverMuted, serverDeafened bool,
-	joinedAt time.Time,
-	disconnectedAt, disconnectExpiresAt sql.NullTime,
-	lifecycleEventAt time.Time,
-) voiceRosterParticipant {
+type voiceRosterParticipantInput struct {
+	userID              string
+	username            string
+	displayName         string
+	avatarURL           string
+	isMuted             bool
+	isDeafened          bool
+	isVideoOn           bool
+	isScreenSharing     bool
+	serverMuted         bool
+	serverDeafened      bool
+	joinedAt            time.Time
+	disconnectedAt      sql.NullTime
+	disconnectExpiresAt sql.NullTime
+	lifecycleEventAt    time.Time
+}
+
+func buildVoiceRosterParticipant(in voiceRosterParticipantInput) voiceRosterParticipant {
 	p := voiceRosterParticipant{
-		UserID:          userID,
-		Username:        username,
-		DisplayName:     nullableNonEmptyString(displayName),
-		AvatarURL:       nullableNonEmptyString(avatarURL),
-		IsMuted:         isMuted,
-		IsDeafened:      isDeafened,
-		IsVideoOn:       isVideoOn,
-		IsScreenSharing: isScreenSharing,
-		ServerMuted:     serverMuted,
-		ServerDeafened:  serverDeafened,
-		JoinedAt:        formatVoiceTimestamp(joinedAt),
+		UserID:          in.userID,
+		Username:        in.username,
+		DisplayName:     nullableNonEmptyString(in.displayName),
+		AvatarURL:       nullableNonEmptyString(in.avatarURL),
+		IsMuted:         in.isMuted,
+		IsDeafened:      in.isDeafened,
+		IsVideoOn:       in.isVideoOn,
+		IsScreenSharing: in.isScreenSharing,
+		ServerMuted:     in.serverMuted,
+		ServerDeafened:  in.serverDeafened,
+		JoinedAt:        formatVoiceTimestamp(in.joinedAt),
 		ConnectionState: "connected",
 	}
-	if disconnectedAt.Valid {
+	if in.disconnectedAt.Valid {
 		p.ConnectionState = "soft_disconnected"
-		discStr := formatVoiceTimestamp(disconnectedAt.Time)
+		discStr := formatVoiceTimestamp(in.disconnectedAt.Time)
 		p.DisconnectedAt = &discStr
-		if disconnectExpiresAt.Valid {
-			expStr := formatVoiceTimestamp(disconnectExpiresAt.Time)
+		if in.disconnectExpiresAt.Valid {
+			expStr := formatVoiceTimestamp(in.disconnectExpiresAt.Time)
 			p.DisconnectExpiresAt = &expStr
 		}
 	}
-	eventAt := lifecycleEventAt
+	eventAt := in.lifecycleEventAt
 	if eventAt.IsZero() {
-		eventAt = joinedAt
+		eventAt = in.joinedAt
 	}
 	if !eventAt.IsZero() {
-		tsUs := eventAt.UTC().UnixMicro()
-		if tsUs > 0 {
+		if tsUs := eventAt.UTC().UnixMicro(); tsUs > 0 {
 			p.EventTsUs = tsUs
 		}
 	}
@@ -214,17 +251,191 @@ func (h *Hub) workerContext() context.Context {
 	return context.Background()
 }
 
+type serverVoiceBootstrapSummary struct {
+	channels             map[string]voiceRosterServerChannel
+	counts               map[string]int
+	selfSoft             *selfSoftDisconnectServerChannel
+	selfDisconnectedTime time.Time
+}
+
+type dmVoiceBootstrapSummary struct {
+	calls                map[string]voiceRosterDMCall
+	selfSoft             *selfSoftDisconnectDMCall
+	selfDisconnectedTime time.Time
+	selfIsGroup          bool
+	selfConvName         string
+}
+
+func summarizeBootstrapServerVoiceRows(
+	serverRows []serverVoiceRosterRow,
+	visibleChannels map[string]bool,
+) serverVoiceBootstrapSummary {
+	summary := serverVoiceBootstrapSummary{
+		channels: make(map[string]voiceRosterServerChannel),
+		counts:   make(map[string]int),
+	}
+	for _, row := range serverRows {
+		if !visibleChannels[row.channelID] {
+			continue
+		}
+		entry, exists := summary.channels[row.channelID]
+		if !exists {
+			entry = voiceRosterServerChannel{
+				ServerID:     row.serverID,
+				Participants: []voiceRosterParticipant{},
+			}
+		}
+		entry.Participants = append(entry.Participants, row.participant)
+		summary.channels[row.channelID] = entry
+		summary.counts[row.serverID]++
+		updateSelfServerSoftDisconnect(&summary, row)
+	}
+	return summary
+}
+
+func updateSelfServerSoftDisconnect(summary *serverVoiceBootstrapSummary, row serverVoiceRosterRow) {
+	if !row.hasSelfSoftDisconn || row.participant.DisconnectedAt == nil || row.participant.DisconnectExpiresAt == nil {
+		return
+	}
+	if summary.selfSoft != nil && !row.disconnectedAtTime.After(summary.selfDisconnectedTime) {
+		return
+	}
+	summary.selfDisconnectedTime = row.disconnectedAtTime
+	summary.selfSoft = &selfSoftDisconnectServerChannel{
+		Scope:               "server_channel",
+		ServerID:            row.serverID,
+		ServerName:          row.serverName,
+		ChannelID:           row.channelID,
+		ChannelName:         row.channelName,
+		DisconnectedAt:      *row.participant.DisconnectedAt,
+		DisconnectExpiresAt: *row.participant.DisconnectExpiresAt,
+	}
+}
+
+func summarizeBootstrapDMVoiceRows(
+	dmRows []dmVoiceRosterRow,
+	callIDs map[string]*string,
+) dmVoiceBootstrapSummary {
+	summary := dmVoiceBootstrapSummary{
+		calls: make(map[string]voiceRosterDMCall, len(callIDs)),
+	}
+	for _, row := range dmRows {
+		entry, exists := summary.calls[row.conversationID]
+		if !exists {
+			entry = voiceRosterDMCall{
+				CallID:       callIDs[row.conversationID],
+				IsGroup:      row.isGroup,
+				Participants: []voiceRosterParticipant{},
+			}
+		}
+		entry.Participants = append(entry.Participants, row.participant)
+		summary.calls[row.conversationID] = entry
+		updateSelfDMSoftDisconnect(&summary, row, callIDs[row.conversationID])
+	}
+	return summary
+}
+
+func updateSelfDMSoftDisconnect(
+	summary *dmVoiceBootstrapSummary,
+	row dmVoiceRosterRow,
+	callID *string,
+) {
+	if !row.hasSelfSoftDisconn || row.participant.DisconnectedAt == nil || row.participant.DisconnectExpiresAt == nil {
+		return
+	}
+	if summary.selfSoft != nil && !row.disconnectedAtTime.After(summary.selfDisconnectedTime) {
+		return
+	}
+	summary.selfDisconnectedTime = row.disconnectedAtTime
+	summary.selfIsGroup = row.isGroup
+	summary.selfConvName = row.conversationName
+	summary.selfSoft = &selfSoftDisconnectDMCall{
+		Scope:               "dm_call",
+		ConversationID:      row.conversationID,
+		IsGroup:             row.isGroup,
+		CallID:              callID,
+		DisconnectedAt:      *row.participant.DisconnectedAt,
+		DisconnectExpiresAt: *row.participant.DisconnectExpiresAt,
+	}
+}
+
+func (h *Hub) resolveBootstrapSelfSoftDisconnect(
+	ctx context.Context,
+	viewerID uuid.UUID,
+	srv serverVoiceBootstrapSummary,
+	dm dmVoiceBootstrapSummary,
+) interface{} {
+	if srv.selfSoft == nil && dm.selfSoft == nil {
+		return nil
+	}
+	if dm.selfSoft != nil && (srv.selfSoft == nil || dm.selfDisconnectedTime.After(srv.selfDisconnectedTime)) {
+		dm.selfSoft.ConversationName = h.resolveDMSoftDisconnectName(
+			ctx, viewerID, dm.selfSoft.ConversationID, dm.selfIsGroup, dm.selfConvName,
+		)
+		return dm.selfSoft
+	}
+	return srv.selfSoft
+}
+
+func (h *Hub) buildVoiceRosterSnapshotFrame(
+	ctx context.Context,
+	viewerID uuid.UUID,
+	srv serverVoiceBootstrapSummary,
+) (frame []byte, ctxCanceled bool, ok bool) {
+	dmRows, distinctConvIDs, dmErr := h.queryBootstrapDMVoiceRows(ctx, viewerID)
+	if dmErr != nil {
+		if ctx.Err() != nil {
+			return nil, true, false
+		}
+		log.Printf("[hub] failed to query DM voice bootstrap rows: %T", dmErr)
+		// Fail closed on DM roster error: omit DM calls rather than leaking partial data.
+		dmRows = nil
+		distinctConvIDs = nil
+	}
+	callIDs := h.lookupDMVoiceCallIDs(ctx, distinctConvIDs)
+	dmSummary := summarizeBootstrapDMVoiceRows(dmRows, callIDs)
+	selfSoft := h.resolveBootstrapSelfSoftDisconnect(ctx, viewerID, srv, dmSummary)
+
+	snapshotTsUs := time.Now().UTC().UnixMicro()
+	if snapshotTsUs < 0 {
+		snapshotTsUs = 0
+	}
+	snapshotBytes, err := json.Marshal(OutgoingMessage{
+		Type: "voice_roster_snapshot",
+		Data: map[string]interface{}{
+			"snapshot_ts_us":       snapshotTsUs,
+			"server_channels":      srv.channels,
+			"dm_calls":             dmSummary.calls,
+			"self_soft_disconnect": selfSoft,
+		},
+	})
+	if err != nil {
+		log.Printf("[hub] failed to marshal voice_roster_snapshot: %T", err)
+		return nil, false, false
+	}
+	return snapshotBytes, false, true
+}
+
 // sendVoiceBootstrapSnapshots builds the RBAC-filtered server voice roster,
 // authorized DM voice calls, privacy-filtered self_soft_disconnect, and derived
 // server_voice_counts inside the bounded client bootstrap worker (off Hub.Run),
 // then atomically flushes [voice_roster_snapshot (v2-only), server_voice_counts,
 // ...voiceBootstrapQueue] and disarms voiceBootstrapActive.
+//
+// Captures the hub's voiceAuthRev BEFORE querying and verifies it atomically
+// under sendMu + voiceBootstrapMu before delivery; any mid-flight permission or
+// membership revocation or deadline timeout fails closed and disconnects the
+// client so it reconnects for a fresh authorized snapshot.
 func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 	if client == nil {
 		return
 	}
-	if ctx.Err() != nil || client.securityTerminal.Load() {
+	if client.securityTerminal.Load() {
 		client.cancelVoiceBootstrap()
+		return
+	}
+	if ctx.Err() != nil {
+		client.failVoiceBootstrapAndDisconnect()
 		return
 	}
 	if h.db == nil {
@@ -232,10 +443,11 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 		return
 	}
 
+	startAuthRev := h.currentVoiceAuthRevision()
 	serverRows, distinctChannelIDs, err := h.queryBootstrapServerVoiceRows(ctx, client.UserID)
 	if err != nil {
 		if ctx.Err() != nil {
-			client.cancelVoiceBootstrap()
+			client.failVoiceBootstrapAndDisconnect()
 			return
 		}
 		log.Printf("[hub] failed to query server voice bootstrap rows: %T", err)
@@ -244,147 +456,37 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 	}
 
 	visibleChannels := h.filterVisibleBootstrapServerChannels(ctx, client.UserID, distinctChannelIDs)
-
-	serverChannels := make(map[string]voiceRosterServerChannel)
-	serverCounts := make(map[string]int)
-	var selfServerSoft *selfSoftDisconnectServerChannel
-	var selfServerDisconnectedAt time.Time
-
-	for _, row := range serverRows {
-		if !visibleChannels[row.channelID] {
-			continue
-		}
-		entry, exists := serverChannels[row.channelID]
-		if !exists {
-			entry = voiceRosterServerChannel{
-				ServerID:     row.serverID,
-				Participants: []voiceRosterParticipant{},
-			}
-		}
-		entry.Participants = append(entry.Participants, row.participant)
-		serverChannels[row.channelID] = entry
-		serverCounts[row.serverID]++
-
-		if row.hasSelfSoftDisconn && row.participant.DisconnectedAt != nil && row.participant.DisconnectExpiresAt != nil {
-			if selfServerSoft == nil || row.disconnectedAtTime.After(selfServerDisconnectedAt) {
-				selfServerDisconnectedAt = row.disconnectedAtTime
-				selfServerSoft = &selfSoftDisconnectServerChannel{
-					Scope:               "server_channel",
-					ServerID:            row.serverID,
-					ServerName:          row.serverName,
-					ChannelID:           row.channelID,
-					ChannelName:         row.channelName,
-					DisconnectedAt:      *row.participant.DisconnectedAt,
-					DisconnectExpiresAt: *row.participant.DisconnectExpiresAt,
-				}
-			}
-		}
-	}
+	srvSummary := summarizeBootstrapServerVoiceRows(serverRows, visibleChannels)
 
 	var snapshotBytes []byte
 	if client.voiceRosterV2Capable {
-		dmRows, distinctConvIDs, dmErr := h.queryBootstrapDMVoiceRows(ctx, client.UserID)
-		if dmErr != nil {
-			if ctx.Err() != nil {
-				client.cancelVoiceBootstrap()
-				return
-			}
-			log.Printf("[hub] failed to query DM voice bootstrap rows: %T", dmErr)
-			// Fail closed on DM roster error: omit DM calls rather than leaking partial data.
-			dmRows = nil
-			distinctConvIDs = nil
+		var canceled, built bool
+		snapshotBytes, canceled, built = h.buildVoiceRosterSnapshotFrame(ctx, client.UserID, srvSummary)
+		if canceled {
+			client.failVoiceBootstrapAndDisconnect()
+			return
 		}
-
-		callIDs := h.lookupDMVoiceCallIDs(ctx, distinctConvIDs)
-		dmCalls := make(map[string]voiceRosterDMCall, len(distinctConvIDs))
-		var selfDMSoft *selfSoftDisconnectDMCall
-		var selfDMDisconnectedAt time.Time
-		var selfDMIsGroup bool
-		var selfDMConvName string
-
-		for _, row := range dmRows {
-			entry, exists := dmCalls[row.conversationID]
-			if !exists {
-				entry = voiceRosterDMCall{
-					CallID:       callIDs[row.conversationID],
-					IsGroup:      row.isGroup,
-					Participants: []voiceRosterParticipant{},
-				}
-			}
-			entry.Participants = append(entry.Participants, row.participant)
-			dmCalls[row.conversationID] = entry
-
-			if row.hasSelfSoftDisconn && row.participant.DisconnectedAt != nil && row.participant.DisconnectExpiresAt != nil {
-				if selfDMSoft == nil || row.disconnectedAtTime.After(selfDMDisconnectedAt) {
-					selfDMDisconnectedAt = row.disconnectedAtTime
-					selfDMIsGroup = row.isGroup
-					selfDMConvName = row.conversationName
-					selfDMSoft = &selfSoftDisconnectDMCall{
-						Scope:               "dm_call",
-						ConversationID:      row.conversationID,
-						IsGroup:             row.isGroup,
-						CallID:              callIDs[row.conversationID],
-						DisconnectedAt:      *row.participant.DisconnectedAt,
-						DisconnectExpiresAt: *row.participant.DisconnectExpiresAt,
-					}
-				}
-			}
-		}
-
-		var selfSoftDisconnect interface{}
-		switch {
-		case selfServerSoft != nil && selfDMSoft != nil:
-			if selfDMDisconnectedAt.After(selfServerDisconnectedAt) {
-				selfDMSoft.ConversationName = h.resolveDMSoftDisconnectName(ctx, client.UserID, selfDMSoft.ConversationID, selfDMIsGroup, selfDMConvName)
-				selfSoftDisconnect = selfDMSoft
-			} else {
-				selfSoftDisconnect = selfServerSoft
-			}
-		case selfServerSoft != nil:
-			selfSoftDisconnect = selfServerSoft
-		case selfDMSoft != nil:
-			selfDMSoft.ConversationName = h.resolveDMSoftDisconnectName(ctx, client.UserID, selfDMSoft.ConversationID, selfDMIsGroup, selfDMConvName)
-			selfSoftDisconnect = selfDMSoft
-		default:
-			selfSoftDisconnect = nil
-		}
-
-		snapshotTsUs := time.Now().UTC().UnixMicro()
-		if snapshotTsUs < 0 {
-			snapshotTsUs = 0
-		}
-		snapshotMsg := OutgoingMessage{
-			Type: "voice_roster_snapshot",
-			Data: map[string]interface{}{
-				"snapshot_ts_us":       snapshotTsUs,
-				"server_channels":      serverChannels,
-				"dm_calls":             dmCalls,
-				"self_soft_disconnect": selfSoftDisconnect,
-			},
-		}
-		var marshalErr error
-		snapshotBytes, marshalErr = json.Marshal(snapshotMsg)
-		if marshalErr != nil {
-			log.Printf("[hub] failed to marshal voice_roster_snapshot: %T", marshalErr)
+		if !built {
 			client.finishVoiceBootstrapWithoutSnapshot(ctx)
 			return
 		}
 	}
 
-	countsMsg := OutgoingMessage{
+	countsBytes, err := json.Marshal(OutgoingMessage{
 		Type: "server_voice_counts",
 		Data: map[string]interface{}{
-			keyCounts: serverCounts,
+			keyCounts: srvSummary.counts,
 		},
-	}
-	countsBytes, err := json.Marshal(countsMsg)
+	})
 	if err != nil {
 		log.Printf("[hub] failed to marshal server_voice_counts bootstrap frame: %T", err)
 		client.finishVoiceBootstrapWithoutSnapshot(ctx)
 		return
 	}
 
-	client.completeVoiceBootstrap(ctx, snapshotBytes, countsBytes)
+	client.completeVoiceBootstrapWithAuth(ctx, snapshotBytes, countsBytes, func() bool {
+		return h.voiceAuthRevisionMatches(startAuthRev)
+	})
 }
 
 func (h *Hub) queryBootstrapServerVoiceRows(
@@ -468,12 +570,22 @@ func (h *Hub) queryBootstrapServerVoiceRows(
 		); err != nil {
 			return nil, nil, err
 		}
-		participant := buildVoiceRosterParticipant(
-			userID, username, displayName, avatarURL,
-			isMuted, isDeafened, isVideoOn, isScreenSharing,
-			serverMuted, serverDeafened,
-			joinedAt, disconnectedAt, disconnectExpiresAt, lifecycleEventAt,
-		)
+		participant := buildVoiceRosterParticipant(voiceRosterParticipantInput{
+			userID:              userID,
+			username:            username,
+			displayName:         displayName,
+			avatarURL:           avatarURL,
+			isMuted:             isMuted,
+			isDeafened:          isDeafened,
+			isVideoOn:           isVideoOn,
+			isScreenSharing:     isScreenSharing,
+			serverMuted:         serverMuted,
+			serverDeafened:      serverDeafened,
+			joinedAt:            joinedAt,
+			disconnectedAt:      disconnectedAt,
+			disconnectExpiresAt: disconnectExpiresAt,
+			lifecycleEventAt:    lifecycleEventAt,
+		})
 		row := serverVoiceRosterRow{
 			serverID:           serverID,
 			serverName:         serverName,
@@ -614,12 +726,20 @@ func (h *Hub) queryBootstrapDMVoiceRows(
 		); err != nil {
 			return nil, nil, err
 		}
-		participant := buildVoiceRosterParticipant(
-			userID, username, displayName, avatarURL,
-			isMuted, isDeafened, isVideoOn, isScreenSharing,
-			false, false,
-			joinedAt, disconnectedAt, disconnectExpiresAt, lifecycleEventAt,
-		)
+		participant := buildVoiceRosterParticipant(voiceRosterParticipantInput{
+			userID:              userID,
+			username:            username,
+			displayName:         displayName,
+			avatarURL:           avatarURL,
+			isMuted:             isMuted,
+			isDeafened:          isDeafened,
+			isVideoOn:           isVideoOn,
+			isScreenSharing:     isScreenSharing,
+			joinedAt:            joinedAt,
+			disconnectedAt:      disconnectedAt,
+			disconnectExpiresAt: disconnectExpiresAt,
+			lifecycleEventAt:    lifecycleEventAt,
+		})
 		row := dmVoiceRosterRow{
 			conversationID:     conversationID,
 			isGroup:            isGroup,
@@ -776,32 +896,40 @@ func (h *Hub) queryVoiceChannelOccupancy(ctx context.Context) (occupancy map[uui
 
 // snapshotServerVoiceCountTargets copies subscriber membership in memory on Hub.Run
 // so off-Run workers never touch Hub-owned maps.
+func recordVoiceCountSubscriber(
+	perClient map[uuid.UUID]*voiceCountClientTarget,
+	serverUserSets map[uuid.UUID]map[uuid.UUID]struct{},
+	serverID uuid.UUID,
+	client *Client,
+) {
+	target := perClient[client.ID]
+	if target == nil {
+		target = &voiceCountClientTarget{
+			client: client,
+			userID: client.UserID,
+			subGen: client.voiceSubGen.Load(),
+		}
+		perClient[client.ID] = target
+	}
+	target.subscribedServers = append(target.subscribedServers, serverID)
+
+	userSet := serverUserSets[serverID]
+	if userSet == nil {
+		userSet = make(map[uuid.UUID]struct{})
+		serverUserSets[serverID] = userSet
+	}
+	userSet[client.UserID] = struct{}{}
+}
+
 func (h *Hub) snapshotServerVoiceCountTargets() voiceCountBroadcastSnapshot {
 	perClient := make(map[uuid.UUID]*voiceCountClientTarget)
 	serverUserSets := make(map[uuid.UUID]map[uuid.UUID]struct{})
 
 	for serverID, subs := range h.serverSubscriptions {
 		for clientID := range subs {
-			client, ok := h.clients[clientID]
-			if !ok {
-				continue
+			if client, ok := h.clients[clientID]; ok {
+				recordVoiceCountSubscriber(perClient, serverUserSets, serverID, client)
 			}
-			target := perClient[clientID]
-			if target == nil {
-				target = &voiceCountClientTarget{
-					client: client,
-					userID: client.UserID,
-				}
-				perClient[clientID] = target
-			}
-			target.subscribedServers = append(target.subscribedServers, serverID)
-
-			userSet := serverUserSets[serverID]
-			if userSet == nil {
-				userSet = make(map[uuid.UUID]struct{})
-				serverUserSets[serverID] = userSet
-			}
-			userSet[client.UserID] = struct{}{}
 		}
 	}
 
@@ -821,6 +949,8 @@ func (h *Hub) snapshotServerVoiceCountTargets() voiceCountBroadcastSnapshot {
 	return voiceCountBroadcastSnapshot{
 		targets:           targets,
 		serverSubscribers: serverSubscribers,
+		dispatchGen:       h.voiceCountDispatchGen.Add(1),
+		authRev:           h.currentVoiceAuthRevision(),
 	}
 }
 
@@ -833,9 +963,9 @@ func (h *Hub) scheduleVoiceCountBroadcast() {
 }
 
 // fireVoiceCountBroadcastTimer runs on Hub.Run when the 250ms coalesce timer
-// expires. It snapshots subscribers in memory and dispatches onto the bounded
-// voiceCountSlots (2) worker semaphore. If all slots are busy, it marks
-// voiceCountPending so the latest state is dispatched as soon as a slot frees.
+// expires. It snapshots subscribers in memory and dispatches onto the
+// serialized voiceCountSlots (1) worker semaphore. If busy, it marks
+// voiceCountPending so the latest state is dispatched as soon as the slot frees.
 func (h *Hub) fireVoiceCountBroadcastTimer() {
 	h.voiceCountTimer = nil
 	h.tryDispatchVoiceCountBroadcast()
@@ -879,9 +1009,157 @@ func (h *Hub) tryDispatchVoiceCountBroadcast() {
 			h.runServerVoiceCountWorker(ctx, snapshot)
 		}()
 	default:
-		// All worker slots are occupied; retain dirty flag so the next freed slot
+		// Worker slot is occupied; retain dirty flag so the next freed slot
 		// dispatches a fresh snapshot without losing the latest state.
 		h.voiceCountPending = true
+	}
+}
+
+func (h *Hub) computeVisibleCountsForServer(
+	ctx context.Context,
+	checker VoiceVisibilityChecker,
+	serverID uuid.UUID,
+	channels []voiceChannelOccupancy,
+	subscribers []uuid.UUID,
+) (map[uuid.UUID]int, bool) {
+	if checker == nil {
+		log.Printf("[hub] voice visibility checker unavailable; omitting occupied server count fail-closed")
+		return nil, false
+	}
+	channelIDs := make([]string, 0, len(channels))
+	countByChannel := make(map[string]int, len(channels))
+	for _, ch := range channels {
+		chStr := ch.channelID.String()
+		channelIDs = append(channelIDs, chStr)
+		countByChannel[chStr] = ch.count
+	}
+	candidateUserIDs := make([]string, 0, len(subscribers))
+	for _, uid := range subscribers {
+		candidateUserIDs = append(candidateUserIDs, uid.String())
+	}
+
+	visibleByChannel, rbacErr := checker.FilterVisibleUsersForChannelsFresh(
+		ctx, serverID.String(), channelIDs, candidateUserIDs,
+	)
+	if rbacErr != nil {
+		if ctx.Err() == nil {
+			log.Printf("[hub] voice visibility RBAC lookup failed; omitting server count fail-closed: %T", rbacErr)
+		}
+		return nil, false
+	}
+
+	return tallyVisibleUserCounts(visibleByChannel, countByChannel, len(subscribers)), true
+}
+
+func tallyVisibleUserCounts(
+	visibleByChannel map[string][]string,
+	countByChannel map[string]int,
+	capacity int,
+) map[uuid.UUID]int {
+	perUser := make(map[uuid.UUID]int, capacity)
+	for chID, userIDs := range visibleByChannel {
+		chCount := countByChannel[chID]
+		if chCount <= 0 {
+			continue
+		}
+		for _, userIDStr := range userIDs {
+			if uid, parseErr := uuid.Parse(userIDStr); parseErr == nil {
+				perUser[uid] += chCount
+			}
+		}
+	}
+	return perUser
+}
+
+func (h *Hub) resolveVisibleServerVoiceCounts(
+	ctx context.Context,
+	occupancyByServer map[uuid.UUID][]voiceChannelOccupancy,
+	serverSubscribers map[uuid.UUID][]uuid.UUID,
+) (map[uuid.UUID]map[uuid.UUID]int, map[uuid.UUID]bool) {
+	checker := h.voiceVisibilityChecker()
+	visibleCountsByServer := make(map[uuid.UUID]map[uuid.UUID]int, len(occupancyByServer))
+	failedServers := make(map[uuid.UUID]bool)
+
+	for serverID, channels := range occupancyByServer {
+		subscribers := serverSubscribers[serverID]
+		if len(channels) == 0 || len(subscribers) == 0 {
+			continue
+		}
+		perUser, ok := h.computeVisibleCountsForServer(ctx, checker, serverID, channels, subscribers)
+		if !ok {
+			failedServers[serverID] = true
+			continue
+		}
+		visibleCountsByServer[serverID] = perUser
+	}
+	return visibleCountsByServer, failedServers
+}
+
+func marshalFilteredServerVoiceCounts(
+	target voiceCountClientTarget,
+	visibleCountsByServer map[uuid.UUID]map[uuid.UUID]int,
+	failedServers map[uuid.UUID]bool,
+	payloadCache map[string][]byte,
+) ([]byte, bool) {
+	filtered := make(map[string]int, len(target.subscribedServers))
+	for _, serverID := range target.subscribedServers {
+		if failedServers[serverID] {
+			continue
+		}
+		filtered[serverID.String()] = visibleCountsByServer[serverID][target.userID]
+	}
+	key := voiceCountPayloadKey(filtered)
+	if data, cached := payloadCache[key]; cached {
+		return data, true
+	}
+	data, err := json.Marshal(OutgoingMessage{
+		Type: "server_voice_counts",
+		Data: map[string]interface{}{keyCounts: filtered},
+	})
+	if err != nil {
+		return nil, false
+	}
+	payloadCache[key] = data
+	return data, true
+}
+
+func (h *Hub) publishServerVoiceCountTargets(
+	snapshot voiceCountBroadcastSnapshot,
+	startAuthRev uint64,
+	visibleCountsByServer map[uuid.UUID]map[uuid.UUID]int,
+	failedServers map[uuid.UUID]bool,
+) {
+	h.voiceCountPublishMu.Lock()
+	if snapshot.dispatchGen > 0 && snapshot.dispatchGen < h.voiceCountLastGen {
+		h.voiceCountPublishMu.Unlock()
+		return
+	}
+	if !h.voiceAuthRevisionMatches(startAuthRev) {
+		h.voiceCountPublishMu.Unlock()
+		h.BroadcastServerVoiceCounts()
+		return
+	}
+	if snapshot.dispatchGen > h.voiceCountLastGen {
+		h.voiceCountLastGen = snapshot.dispatchGen
+	}
+
+	payloadCache := make(map[string][]byte, len(snapshot.targets))
+	needsReschedule := false
+	for _, target := range snapshot.targets {
+		if !h.voiceAuthRevisionMatches(startAuthRev) {
+			needsReschedule = true
+			break
+		}
+		if target.client.voiceSubGen.Load() != target.subGen {
+			continue
+		}
+		if data, ok := marshalFilteredServerVoiceCounts(target, visibleCountsByServer, failedServers, payloadCache); ok {
+			target.client.enqueueVoiceOutbound(data)
+		}
+	}
+	h.voiceCountPublishMu.Unlock()
+	if needsReschedule {
+		h.BroadcastServerVoiceCounts()
 	}
 }
 
@@ -891,11 +1169,15 @@ func (h *Hub) tryDispatchVoiceCountBroadcast() {
 //     (FilterVisibleUsersForChannelsFresh) against PermViewVoiceChannels.
 //  3. Fails closed: omits any occupied server whose RBAC lookup is unavailable
 //     or errored.
-//  4. Deduplicates marshaled JSON payloads via voiceCountPayloadKey and enqueues
-//     through each client's voice-bootstrap-aware enqueueVoiceOutbound helper.
+//  4. Verifies dispatch generation, voiceAuthRev, and per-client subscription
+//     generation before enqueueing deduplicated JSON payloads.
 func (h *Hub) runServerVoiceCountWorker(ctx context.Context, snapshot voiceCountBroadcastSnapshot) {
 	if h.db == nil || len(snapshot.targets) == 0 {
 		return
+	}
+	startAuthRev := snapshot.authRev
+	if snapshot.dispatchGen == 0 {
+		startAuthRev = h.currentVoiceAuthRevision()
 	}
 	occupancyByServer, err := h.queryVoiceChannelOccupancy(ctx)
 	if err != nil {
@@ -904,89 +1186,10 @@ func (h *Hub) runServerVoiceCountWorker(ctx context.Context, snapshot voiceCount
 		}
 		return
 	}
-
-	checker := h.voiceVisibilityChecker()
-	visibleCountsByServer := make(map[uuid.UUID]map[uuid.UUID]int, len(occupancyByServer))
-	failedServers := make(map[uuid.UUID]bool)
-
-	for serverID, channels := range occupancyByServer {
-		if len(channels) == 0 {
-			continue
-		}
-		subscribers := snapshot.serverSubscribers[serverID]
-		if len(subscribers) == 0 {
-			continue
-		}
-		if checker == nil {
-			log.Printf("[hub] voice visibility checker unavailable; omitting occupied server count fail-closed")
-			failedServers[serverID] = true
-			continue
-		}
-		channelIDs := make([]string, 0, len(channels))
-		countByChannel := make(map[string]int, len(channels))
-		for _, ch := range channels {
-			chStr := ch.channelID.String()
-			channelIDs = append(channelIDs, chStr)
-			countByChannel[chStr] = ch.count
-		}
-		candidateUserIDs := make([]string, 0, len(subscribers))
-		for _, uid := range subscribers {
-			candidateUserIDs = append(candidateUserIDs, uid.String())
-		}
-
-		visibleByChannel, rbacErr := checker.FilterVisibleUsersForChannelsFresh(
-			ctx, serverID.String(), channelIDs, candidateUserIDs,
-		)
-		if rbacErr != nil {
-			if ctx.Err() == nil {
-				log.Printf("[hub] voice visibility RBAC lookup failed; omitting server count fail-closed: %T", rbacErr)
-			}
-			failedServers[serverID] = true
-			continue
-		}
-
-		perUser := make(map[uuid.UUID]int, len(subscribers))
-		for chID, userIDs := range visibleByChannel {
-			chCount := countByChannel[chID]
-			if chCount <= 0 {
-				continue
-			}
-			for _, userIDStr := range userIDs {
-				uid, parseErr := uuid.Parse(userIDStr)
-				if parseErr != nil {
-					continue
-				}
-				perUser[uid] += chCount
-			}
-		}
-		visibleCountsByServer[serverID] = perUser
-	}
-
-	payloadCache := make(map[string][]byte, len(snapshot.targets))
-	for _, target := range snapshot.targets {
-		filtered := make(map[string]int, len(target.subscribedServers))
-		for _, serverID := range target.subscribedServers {
-			if failedServers[serverID] {
-				// Fail closed: omit any server whose RBAC visibility could not be verified.
-				continue
-			}
-			filtered[serverID.String()] = visibleCountsByServer[serverID][target.userID]
-		}
-		key := voiceCountPayloadKey(filtered)
-		data, cached := payloadCache[key]
-		if !cached {
-			var marshalErr error
-			data, marshalErr = json.Marshal(OutgoingMessage{
-				Type: "server_voice_counts",
-				Data: map[string]interface{}{keyCounts: filtered},
-			})
-			if marshalErr != nil {
-				continue
-			}
-			payloadCache[key] = data
-		}
-		target.client.enqueueVoiceOutbound(data)
-	}
+	visibleCountsByServer, failedServers := h.resolveVisibleServerVoiceCounts(
+		ctx, occupancyByServer, snapshot.serverSubscribers,
+	)
+	h.publishServerVoiceCountTargets(snapshot, startAuthRev, visibleCountsByServer, failedServers)
 }
 
 // broadcastServerVoiceCounts executes one RBAC-filtered voice-count broadcast
@@ -1001,17 +1204,90 @@ func (h *Hub) broadcastServerVoiceCounts() {
 // concurrent subscribers before each subscriber applies its own RBAC filter.
 const voiceCountSFKey = "voice-counts"
 
+func collectSubscribedOccupiedChannels(
+	subscribedServers []uuid.UUID,
+	occupancyByServer map[uuid.UUID][]voiceChannelOccupancy,
+) ([]string, map[string]voiceChannelOccupancy, map[uuid.UUID]bool) {
+	var occupiedChannelIDs []string
+	channelMeta := make(map[string]voiceChannelOccupancy)
+	occupiedServers := make(map[uuid.UUID]bool)
+	for _, serverID := range subscribedServers {
+		for _, ch := range occupancyByServer[serverID] {
+			chStr := ch.channelID.String()
+			occupiedChannelIDs = append(occupiedChannelIDs, chStr)
+			channelMeta[chStr] = ch
+			occupiedServers[serverID] = true
+		}
+	}
+	return occupiedChannelIDs, channelMeta, occupiedServers
+}
+
+func failClosedOccupiedServers(occupiedServers map[uuid.UUID]bool) map[string]bool {
+	failed := make(map[string]bool, len(occupiedServers))
+	for serverID := range occupiedServers {
+		failed[serverID.String()] = true
+	}
+	return failed
+}
+
+func (h *Hub) filterSubscribedVoiceCounts(
+	ctx context.Context,
+	userID uuid.UUID,
+	subscribedServers []uuid.UUID,
+	occupancyByServer map[uuid.UUID][]voiceChannelOccupancy,
+) (map[string]int, map[string]bool) {
+	occupiedChannelIDs, channelMeta, occupiedServers := collectSubscribedOccupiedChannels(
+		subscribedServers, occupancyByServer,
+	)
+	counts := make(map[string]int, len(subscribedServers))
+	if len(occupiedChannelIDs) == 0 {
+		return counts, nil
+	}
+	checker := h.voiceVisibilityChecker()
+	if checker == nil {
+		return counts, failClosedOccupiedServers(occupiedServers)
+	}
+	allowedIDs, rbacErr := checker.FilterVisibleChannelIDsForUser(ctx, userID.String(), occupiedChannelIDs)
+	if rbacErr != nil {
+		if ctx.Err() == nil {
+			log.Printf("[hub] voice visibility lookup failed on subscribe; omitting occupied servers fail-closed: %T", rbacErr)
+		}
+		return counts, failClosedOccupiedServers(occupiedServers)
+	}
+	for _, chStr := range allowedIDs {
+		if ch, ok := channelMeta[chStr]; ok {
+			counts[ch.serverID.String()] += ch.count
+		}
+	}
+	return counts, nil
+}
+
 // dispatchSubscribedVoiceCounts queries channel-level voice occupancy off Hub.Run
 // (coalescing reconnect storms via singleflight), filters occupied channels in
 // subscribedServers against PermViewVoiceChannels via FilterVisibleChannelIDsForUser
 // (failing closed on nil checker or error), and returns the per-server counts
 // to Hub.Run via voiceCountCatchupResults.
 func (h *Hub) dispatchSubscribedVoiceCounts(clientID, userID uuid.UUID, subscribedServers []uuid.UUID) {
+	var subGen uint64
+	h.mu.RLock()
+	if client, ok := h.clients[clientID]; ok {
+		subGen = client.voiceSubGen.Load()
+	}
+	h.mu.RUnlock()
+	h.dispatchSubscribedVoiceCountsWithGen(clientID, userID, subscribedServers, subGen)
+}
+
+func (h *Hub) dispatchSubscribedVoiceCountsWithGen(
+	clientID, userID uuid.UUID,
+	subscribedServers []uuid.UUID,
+	subGen uint64,
+) {
 	results := h.voiceCountCatchupResults
 	if results == nil || h.db == nil {
 		return
 	}
 	done := h.done
+	startAuthRev := h.currentVoiceAuthRevision()
 	h.voiceCountWg.Add(1)
 	go func() {
 		defer h.voiceCountWg.Done()
@@ -1028,47 +1304,10 @@ func (h *Hub) dispatchSubscribedVoiceCounts(clientID, userID uuid.UUID, subscrib
 			return
 		}
 		occupancyByServer, _ := v.(map[uuid.UUID][]voiceChannelOccupancy)
-
-		var occupiedChannelIDs []string
-		channelMeta := make(map[string]voiceChannelOccupancy)
-		occupiedServers := make(map[uuid.UUID]bool)
-		for _, serverID := range subscribedServers {
-			for _, ch := range occupancyByServer[serverID] {
-				chStr := ch.channelID.String()
-				occupiedChannelIDs = append(occupiedChannelIDs, chStr)
-				channelMeta[chStr] = ch
-				occupiedServers[serverID] = true
-			}
-		}
-
-		counts := make(map[string]int, len(subscribedServers))
-		var failedServers map[string]bool
-
-		if len(occupiedChannelIDs) > 0 {
-			checker := h.voiceVisibilityChecker()
-			if checker == nil {
-				failedServers = make(map[string]bool, len(occupiedServers))
-				for serverID := range occupiedServers {
-					failedServers[serverID.String()] = true
-				}
-			} else {
-				allowedIDs, rbacErr := checker.FilterVisibleChannelIDsForUser(ctx, userID.String(), occupiedChannelIDs)
-				if rbacErr != nil {
-					if ctx.Err() == nil {
-						log.Printf("[hub] voice visibility lookup failed on subscribe; omitting occupied servers fail-closed: %T", rbacErr)
-					}
-					failedServers = make(map[string]bool, len(occupiedServers))
-					for serverID := range occupiedServers {
-						failedServers[serverID.String()] = true
-					}
-				} else {
-					for _, chStr := range allowedIDs {
-						if ch, ok := channelMeta[chStr]; ok {
-							counts[ch.serverID.String()] += ch.count
-						}
-					}
-				}
-			}
+		counts, failedServers := h.filterSubscribedVoiceCounts(ctx, userID, subscribedServers, occupancyByServer)
+		if !h.voiceAuthRevisionMatches(startAuthRev) {
+			h.BroadcastServerVoiceCounts()
+			return
 		}
 
 		select {
@@ -1076,6 +1315,8 @@ func (h *Hub) dispatchSubscribedVoiceCounts(clientID, userID uuid.UUID, subscrib
 			clientID:      clientID,
 			counts:        counts,
 			failedServers: failedServers,
+			subGen:        subGen,
+			authRev:       startAuthRev,
 		}:
 		case <-done:
 		}
@@ -1089,6 +1330,13 @@ func (h *Hub) applyVoiceCountCatchup(c voiceCountCatchup) {
 	client, ok := h.clients[c.clientID]
 	if !ok {
 		return // client disconnected before the query returned
+	}
+	if client.voiceSubGen.Load() != c.subGen {
+		return // superseded by a newer subscribe/unsubscribe
+	}
+	if !h.voiceAuthRevisionMatches(c.authRev) {
+		h.BroadcastServerVoiceCounts()
+		return
 	}
 
 	counts := make(map[string]int)
