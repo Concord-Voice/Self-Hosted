@@ -10146,11 +10146,15 @@ func (s *NATSSubscriber) markServerVoiceSoftDisconnected(
 	}
 	var disconnectedAt, disconnectExpiresAt, lifecycleEventAt time.Time
 	err = tx.QueryRowContext(ctx, `
+		WITH disconnect_clock AS MATERIALIZED (
+			SELECT clock_timestamp() AS at
+		)
 		UPDATE voice_participants
-		   SET disconnected_at = clock_timestamp(),
-		       disconnect_expires_at = clock_timestamp() + ($4::bigint * INTERVAL '1 second'),
+		   SET disconnected_at = disconnect_clock.at,
+		       disconnect_expires_at = disconnect_clock.at + ($4::bigint * INTERVAL '1 second'),
 		       lifecycle_event_at = GREATEST($3, lifecycle_event_at + INTERVAL '1 microsecond'),
 		       lifecycle_observed_at = GREATEST(lifecycle_observed_at, clock_timestamp())
+		  FROM disconnect_clock
 		 WHERE channel_id = $1
 		   AND user_id = $2
 		   AND disconnected_at IS NULL
@@ -10389,10 +10393,14 @@ func (s *NATSSubscriber) markPrivateVoiceSoftDisconnected(
 	}
 	var disconnectedAt, disconnectExpiresAt, lifecycleEventAt time.Time
 	err = tx.QueryRowContext(ctx, `
+		WITH disconnect_clock AS MATERIALIZED (
+			SELECT clock_timestamp() AS at
+		)
 		UPDATE dm_voice_participants
-		   SET disconnected_at = clock_timestamp(),
-		       disconnect_expires_at = clock_timestamp() + ($4::bigint * INTERVAL '1 second'),
+		   SET disconnected_at = disconnect_clock.at,
+		       disconnect_expires_at = disconnect_clock.at + ($4::bigint * INTERVAL '1 second'),
 		       lifecycle_event_at = GREATEST($3, lifecycle_event_at + INTERVAL '1 microsecond')
+		  FROM disconnect_clock
 		 WHERE conversation_id = $1
 		   AND user_id = $2
 		   AND disconnected_at IS NULL
