@@ -136,7 +136,13 @@ jobs:
 
       - name: Scan (SARIF)
         working-directory: services/control-plane
-        run: govulncheck -format sarif ./... > govulncheck.sarif
+        run: |
+          set -o pipefail
+          # govulncheck can emit identical stacks for one finding. SARIF requires unique entries.
+          govulncheck -format sarif ./... | jq -e '
+            (.runs[].results[]? | .stacks | arrays) |=
+              (reduce .[] as $stack ([]; if any(.[]; . == $stack) then . else . + [$stack] end))
+          ' > govulncheck.sarif
 
       - name: Upload SARIF to Code Scanning
         # first-party, SHA-pinned for Alpha Code Scanning Gate (#1431).
