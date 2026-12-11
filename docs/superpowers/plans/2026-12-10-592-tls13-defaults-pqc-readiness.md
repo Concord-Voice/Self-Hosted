@@ -15,7 +15,7 @@
 | **Wave 1** | **T1: Nginx TLS 1.3 hardening** | Inline (D0: small targeted edits to files already in context) | `infrastructure/deploy/nginx/concordvoice.conf`, `infrastructure/deploy/nginx/admin-console.conf.template` | None |
 | **Wave 1** | **T2: Coturn TLS 1.3 hardening** | Inline (D0: 3-line config edit) + `test-writer` (D3) for live consumer negative test | `infrastructure/docker/coturn/turnserver.conf`, `infrastructure/deploy/tests/test-selfhost-tls-selected-consumer.py` | None |
 | **Wave 1** | **T3: `selfhost-tls.py` TLS 1.3 + PQC reporting & unit tests** | Inline (D0/D4: production edit in `selfhost-tls.py`) + `test-writer` subagent (D3: isolated test authoring in `test_selfhost_tls.py`) | `infrastructure/deploy/selfhost-tls.py`, `infrastructure/deploy/tests/test_selfhost_tls.py` | None |
-| **Wave 2** | **T4: Integration & defaults test suites** | `test-writer` subagent (D3: isolated test authoring) + orchestrator execution | `infrastructure/deploy/tests/test-selfhost-tls-readiness.sh`, `infrastructure/deploy/tests/test-selfhost-tls-defaults.sh`, `scripts/tests/run-selfhost-deploy-tests.sh` | After T1–T3 |
+| **Wave 2** | **T4: Integration & defaults test suites** | `test-writer` subagent (D3: isolated test authoring) + orchestrator execution | `infrastructure/deploy/tests/test-selfhost-tls-readiness.sh`, `infrastructure/deploy/tests/test-selfhost-tls-defaults.sh`, `infrastructure/deploy/tests/test-selfhost-byo-s3.sh`, `scripts/tests/run-selfhost-deploy-tests.sh`, `.pre-commit-config.yaml` | After T1–T3 |
 | **Wave 2** | **T5: Runbook documentation** | `docs-writer` subagent (parallel with T4) | `docs/runbooks/self-hosted-tls.md` | After T1–T3 |
 
 ---
@@ -77,7 +77,9 @@
 - **Files:**
   - `infrastructure/deploy/tests/test-selfhost-tls-readiness.sh`
   - `infrastructure/deploy/tests/test-selfhost-tls-defaults.sh` (new, `chmod +x`)
+  - `infrastructure/deploy/tests/test-selfhost-byo-s3.sh`
   - `scripts/tests/run-selfhost-deploy-tests.sh`
+  - `.pre-commit-config.yaml`
 - **Changes:**
   - In `test-selfhost-tls-readiness.sh`:
     - Assert `ready.out` and `byo-ready.out` match `^self-host coturn TLS ready \(tls=TLSv1\.3 key_exchange=[A-Za-z0-9]+ pqc=(hybrid|classical|unknown|unavailable)\)$` (and on Python < 3.15 specifically `unavailable`).
