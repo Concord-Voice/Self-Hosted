@@ -457,7 +457,7 @@ func (c *Client) resetVoiceBootstrapQueue() {
 	}
 }
 
-func (c *Client) bufferVoiceBootstrapFrame(serverID uuid.UUID, data []byte) voiceBootstrapBufferOutcome {
+func (c *Client) bufferVoiceBootstrapFrame(serverIDs []uuid.UUID, data []byte) voiceBootstrapBufferOutcome {
 	if c.securityTerminal.Load() {
 		return voiceBootstrapBufferCanceled
 	}
@@ -475,27 +475,41 @@ func (c *Client) bufferVoiceBootstrapFrame(serverID uuid.UUID, data []byte) voic
 	}
 	cloned := append([]byte(nil), data...)
 	c.voiceBootstrapQueue = append(c.voiceBootstrapQueue, cloned)
-	if serverID != uuid.Nil {
+	c.recordVoiceBootstrapServersLocked(serverIDs)
+	return voiceBootstrapBufferEnqueued
+}
+
+func (c *Client) recordVoiceBootstrapServersLocked(serverIDs []uuid.UUID) {
+	for _, serverID := range serverIDs {
+		if serverID == uuid.Nil {
+			continue
+		}
 		if c.voiceBootstrapServers == nil {
 			c.voiceBootstrapServers = make(map[uuid.UUID]struct{})
 		}
 		c.voiceBootstrapServers[serverID] = struct{}{}
 	}
-	return voiceBootstrapBufferEnqueued
 }
 
 // enqueueVoiceOutbound delivers voice_state_update, dm_voice_state_update, and
 // server_voice_counts frames, buffering them in voiceBootstrapQueue while this
 // client's voice bootstrap snapshot is still being constructed.
 func (c *Client) enqueueVoiceOutbound(data []byte) bool {
-	return c.enqueueVoiceOutboundForServer(uuid.Nil, data)
+	return c.enqueueVoiceOutboundForServers(nil, data)
 }
 
 func (c *Client) enqueueVoiceOutboundForServer(serverID uuid.UUID, data []byte) bool {
+	if serverID == uuid.Nil {
+		return c.enqueueVoiceOutboundForServers(nil, data)
+	}
+	return c.enqueueVoiceOutboundForServers([]uuid.UUID{serverID}, data)
+}
+
+func (c *Client) enqueueVoiceOutboundForServers(serverIDs []uuid.UUID, data []byte) bool {
 	if c.securityTerminal.Load() {
 		return false
 	}
-	switch c.bufferVoiceBootstrapFrame(serverID, data) {
+	switch c.bufferVoiceBootstrapFrame(serverIDs, data) {
 	case voiceBootstrapBufferEnqueued:
 		return true
 	case voiceBootstrapBufferCanceled:

@@ -84,6 +84,39 @@ func waitForVoiceStateAction(
 	}
 }
 
+func waitForVoiceStateActionInChannel(
+	t *testing.T,
+	conn *gorillaWS.Conn,
+	wantType, wantAction, wantUserID, wantChannelID string,
+) voiceWireEnvelope {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for {
+		var envelope voiceWireEnvelope
+		require.NoError(t, conn.ReadJSON(&envelope))
+		if envelope.Type != wantType {
+			continue
+		}
+		action, _ := envelope.Data["action"].(string)
+		if action != wantAction {
+			continue
+		}
+		if wantUserID != "" {
+			uid, _ := envelope.Data["user_id"].(string)
+			if uid != wantUserID {
+				continue
+			}
+		}
+		if wantChannelID != "" {
+			cid, _ := envelope.Data["channel_id"].(string)
+			if cid != wantChannelID {
+				continue
+			}
+		}
+		return envelope
+	}
+}
+
 func requireNoVoiceStateAction(
 	t *testing.T,
 	conn *gorillaWS.Conn,
@@ -432,7 +465,7 @@ func TestCrossScopeJoinAutoDismissesPriorSoftDisconnectAndRevokesTempSBAC(t *tes
 		).Scan(&revCount))
 		assert.GreaterOrEqual(t, revCount, 1, "CSK rotation must be recorded on temp-SBAC revocation")
 
-		leftFrame := waitForVoiceStateAction(t, ownerConn, "voice_state_update", "left", target.ID)
+		leftFrame := waitForVoiceStateActionInChannel(t, ownerConn, "voice_state_update", "left", target.ID, vcRestricted)
 		assert.Equal(t, vcRestricted, leftFrame.Data["channel_id"])
 	})
 
@@ -512,7 +545,7 @@ func TestCrossScopeJoinAutoDismissesPriorSoftDisconnectAndRevokesTempSBAC(t *tes
 		).Scan(&revCount))
 		assert.GreaterOrEqual(t, revCount, 1)
 
-		leftFrame := waitForVoiceStateAction(t, ownerConn, "voice_state_update", "left", target.ID)
+		leftFrame := waitForVoiceStateActionInChannel(t, ownerConn, "voice_state_update", "left", target.ID, vcRestricted)
 		assert.Equal(t, vcRestricted, leftFrame.Data["channel_id"])
 	})
 }
@@ -742,12 +775,9 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 	}))
 	assert.Equal(t, int32(0), disconnects.Load(), "Group DM soft-disconnect must not disconnect Rich Presence clients")
 
-	// Peer B's active WS receives dm_voice_state_update(soft_disconnected)
-	// BEFORE ClearPrivateCall delivers rich_presence_clear and closes the socket
-	// for privacy refresh; reconnect afterwards to observe reclaim.
-	softFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "soft_disconnected", peerA.ID)
-	assert.Equal(t, convID, softFrame.Data["conversation_id"])
-	assert.Equal(t, callID.String(), softFrame.Data["call_id"])
+	// ClearPrivateCall delivers rich_presence_clear on Peer B's active WS before
+	// closing the socket for privacy refresh; reconnect afterwards to observe
+	// peerA's soft_disconnected state in voice_roster_snapshot and subsequent reclaim.
 	clearFrame := waitForVoiceWireType(t, peerBV2Conn, "rich_presence_clear")
 	assert.Equal(t, peerA.ID, clearFrame.Data["user_id"])
 	assert.Equal(t, string(presence.CategoryPrivateCall), clearFrame.Data["category"])
@@ -766,6 +796,22 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 	}
 
 	peerBV2Reconnected := connectSoftPresenceWSClient(t, ts, peerB, true)
+	snapFrame := waitForVoiceWireType(t, peerBV2Reconnected, "voice_roster_snapshot")
+	dmCalls, ok := snapFrame.Data["dm_calls"].(map[string]interface{})
+	require.True(t, ok, "reconnected v2 client must receive dm_calls in voice_roster_snapshot")
+	dmEntry, ok := dmCalls[convID].(map[string]interface{})
+	require.True(t, ok, "reconnected v2 snapshot must include active Group DM call")
+	assert.Equal(t, callID.String(), dmEntry["call_id"])
+	participants, ok := dmEntry["participants"].([]interface{})
+	require.True(t, ok)
+	foundPeerASoft := false
+	for _, rawP := range participants {
+		pMap, _ := rawP.(map[string]interface{})
+		if pMap["user_id"] == peerA.ID && pMap["connection_state"] == "soft_disconnected" {
+			foundPeerASoft = true
+		}
+	}
+	assert.True(t, foundPeerASoft, "reconnected v2 snapshot must reflect Peer A as soft_disconnected")
 	synchronizeVoiceWireClient(t, peerBV2Reconnected)
 
 	// Peer A reclaims -> dm_voice_state_update(joined) carries reclaimed=true AND active call_id,
@@ -1236,6 +1282,24 @@ func TestTwoReplicaHubsConvergeSoftDisconnectBroadcasts(t *testing.T) {
 	assert.Equal(t, dmWinnerSoft.Data["event_ts_us"], dmLoserSoft.Data["event_ts_us"])
 	assert.Equal(t, int32(0), winnerDisconnects.Load())
 	assert.Equal(t, int32(0), loserDisconnects.Load())
+
+	// Also verify 2-replica server heartbeat reclaim replay preserves reclaimed=true
+	// and lifecycleEventAt so the losing replica emits joined(reclaimed=true) to its local Hub.
+	srvHeartbeatPayload := mustJSON(t, map[string]interface{}{
+		"channelId": vc,
+		"userIds":   []string{target.ID},
+		"timestamp": base.Add(4 * time.Second).Format(time.RFC3339Nano),
+	})
+	winner.HandleHeartbeat(srvHeartbeatPayload)
+	loser.HandleHeartbeat(srvHeartbeatPayload)
+
+	srvWinnerReclaim := waitForVoiceStateActionInChannel(t, winnerConn, "voice_state_update", "joined", target.ID, vc)
+	srvLoserReclaim := waitForVoiceStateActionInChannel(t, loserConn, "voice_state_update", "joined", target.ID, vc)
+	assert.Equal(t, true, srvWinnerReclaim.Data["reclaimed"])
+	assert.Equal(t, true, srvLoserReclaim.Data["reclaimed"],
+		"losing replica must preserve reclaimed=true via serverVoiceMutationReplay on heartbeat reclaim")
+	assert.Equal(t, srvWinnerReclaim.Data["event_ts_us"], srvLoserReclaim.Data["event_ts_us"],
+		"losing replica must preserve committed lifecycleEventAt via serverVoiceMutationReplay")
 }
 
 // TestCrossScopeSoftDisconnectCleanupFencesNewerDisconnects verifies that a

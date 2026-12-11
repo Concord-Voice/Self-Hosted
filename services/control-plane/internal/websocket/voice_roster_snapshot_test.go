@@ -1873,6 +1873,57 @@ func TestVoiceBootstrapAuthRevocationFenceUnit(t *testing.T) {
 		assert.Equal(t, "server_voice_counts", counts.Type)
 		assert.Empty(t, client.Send, "pre-revocation buffered frame must be discarded and never flushed")
 	})
+
+	t.Run("buffered server_voice_counts frame covering revoked server triggers retry and is discarded", func(t *testing.T) {
+		serverID := uuid.New()
+		secretVC := uuid.New()
+		viewer := uuid.New()
+
+		var attempts atomic.Int32
+		db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			switch {
+			case strings.Contains(query, "FROM voice_participants"):
+				attempts.Add(1)
+				return serverVoiceBootstrapCols, nil, nil
+			case strings.Contains(query, "FROM dm_voice_participants"):
+				return dmVoiceBootstrapCols, nil, nil
+			default:
+				return nil, nil, errors.New("unexpected query")
+			}
+		})
+
+		hub := NewHub(db, nil)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+
+		client := newTestGatingClient(hub, viewer, true)
+		hub.clients[client.ID] = client
+		hub.serverSubscriptions[serverID] = map[uuid.UUID]bool{client.ID: true}
+		client.beginVoiceBootstrap()
+
+		// Buffer a pre-revocation server_voice_counts frame via applyVoiceCountCatchup.
+		hub.applyVoiceCountCatchup(voiceCountCatchup{
+			clientID: client.ID,
+			counts:   map[string]int{serverID.String(): 2},
+			subGen:   client.voiceSubGen.Load(),
+			authSnap: hub.captureVoiceAuthRevSnapshot(viewer, []uuid.UUID{serverID}),
+		})
+
+		// Revoke visibility on serverID while DB has 0 rows for serverID.
+		hub.RevalidateChannelSubscriptionsOnly(serverID, secretVC)
+		hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+
+		assert.Equal(t, int32(2), attempts.Load(), "buffered server_voice_counts for revoked server must trigger retry")
+		assert.Equal(t, int32(0), disconnected.Load())
+		snap := decodeSnapshotFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Empty(t, snap.Data.ServerChannels)
+		counts := decodeCountsFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Empty(t, counts.Data.Counts, "rebuilt bootstrap counts must be empty")
+		assert.Empty(t, client.Send, "stale pre-revocation buffered server_voice_counts frame must be discarded")
+	})
 }
 
 // TestVoiceBootstrapDeadlineTimeoutDisconnectsClientUnit proves SH-7: a context

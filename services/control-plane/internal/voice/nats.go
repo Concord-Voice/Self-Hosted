@@ -3696,9 +3696,11 @@ type serverVoiceMutationResult struct {
 }
 
 type serverVoiceMutationReplay struct {
-	TargetRoomID   string   `json:"target_room_id"`
-	Added          bool     `json:"added"`
-	RemovedRoomIDs []string `json:"removed_room_ids"`
+	TargetRoomID       string   `json:"target_room_id"`
+	Added              bool     `json:"added"`
+	RemovedRoomIDs     []string `json:"removed_room_ids"`
+	Reclaimed          bool     `json:"reclaimed,omitempty"`
+	LifecycleEventAtUs int64    `json:"lifecycle_event_at_us,omitempty"`
 }
 
 func serverVoiceMutationReplayKey(senderID uuid.UUID, eventAt time.Time) (string, error) {
@@ -3719,7 +3721,22 @@ func validateServerVoiceMutationReplay(
 		targetRoomID != wantTarget {
 		return serverVoiceMutationResult{}, errors.New("invalid server voice mutation replay target")
 	}
-	result := serverVoiceMutationResult{applied: true, added: replay.Added, duplicate: true}
+	if replay.Added && replay.Reclaimed {
+		return serverVoiceMutationResult{}, errors.New("invalid server voice mutation replay reclaim state")
+	}
+	result := serverVoiceMutationResult{
+		applied:   true,
+		added:     replay.Added,
+		reclaimed: replay.Reclaimed,
+		duplicate: true,
+	}
+	if replay.LifecycleEventAtUs != 0 {
+		ts := time.UnixMicro(replay.LifecycleEventAtUs).UTC()
+		if replay.LifecycleEventAtUs < 0 || !presence.IsValidActivitySourceTime(ts) {
+			return serverVoiceMutationResult{}, errors.New("invalid server voice mutation replay event time")
+		}
+		result.lifecycleEventAt = ts
+	}
 	seen := make(map[uuid.UUID]bool, len(replay.RemovedRoomIDs))
 	if replay.RemovedRoomIDs == nil || len(replay.RemovedRoomIDs) > maxVoiceReplayRemovedRooms {
 		return serverVoiceMutationResult{}, errors.New("invalid server voice mutation replay removals")
@@ -3752,9 +3769,13 @@ func (s *NATSSubscriber) storeServerVoiceMutationReplay(
 	replay := serverVoiceMutationReplay{
 		TargetRoomID: targetRoomID.String(),
 		Added:        result.added,
+		Reclaimed:    result.reclaimed,
 		RemovedRoomIDs: make(
 			[]string, 0, len(result.removedRoomIDs),
 		),
+	}
+	if !result.lifecycleEventAt.IsZero() && presence.IsValidActivitySourceTime(result.lifecycleEventAt) {
+		replay.LifecycleEventAtUs = result.lifecycleEventAt.UTC().UnixMicro()
 	}
 	for _, roomID := range result.removedRoomIDs {
 		replay.RemovedRoomIDs = append(replay.RemovedRoomIDs, roomID.String())
@@ -3817,35 +3838,10 @@ func (s *NATSSubscriber) loadServerVoiceMutationReplay(
 			ctx, key, errors.New("malformed server voice mutation replay"),
 		)
 	}
-	payload := []byte(payloadString)
-	fields, err := decodeServerVoiceMutationReplayFields(payload)
+	replay, err := parseServerVoiceMutationReplay([]byte(payloadString))
 	if err != nil {
 		return serverVoiceMutationResult{}, false, s.deleteServerVoiceMutationReplay(
-			ctx, key, errors.New("malformed server voice mutation replay"),
-		)
-	}
-	targetRaw, hasTarget := fields["target_room_id"]
-	addedRaw, hasAdded := fields["added"]
-	removedRaw, hasRemoved := fields["removed_room_ids"]
-	if !hasTarget || !hasAdded || !hasRemoved || bytes.Equal(bytes.TrimSpace(removedRaw), []byte("null")) {
-		return serverVoiceMutationResult{}, false, s.deleteServerVoiceMutationReplay(
-			ctx, key, errors.New("malformed server voice mutation replay"),
-		)
-	}
-	var replay serverVoiceMutationReplay
-	if err := json.Unmarshal(targetRaw, &replay.TargetRoomID); err != nil {
-		return serverVoiceMutationResult{}, false, s.deleteServerVoiceMutationReplay(
-			ctx, key, errors.New("malformed server voice mutation replay"),
-		)
-	}
-	if err := json.Unmarshal(addedRaw, &replay.Added); err != nil {
-		return serverVoiceMutationResult{}, false, s.deleteServerVoiceMutationReplay(
-			ctx, key, errors.New("malformed server voice mutation replay"),
-		)
-	}
-	if err := json.Unmarshal(removedRaw, &replay.RemovedRoomIDs); err != nil {
-		return serverVoiceMutationResult{}, false, s.deleteServerVoiceMutationReplay(
-			ctx, key, errors.New("malformed server voice mutation replay"),
+			ctx, key, err,
 		)
 	}
 	result, err := validateServerVoiceMutationReplay(replay, targetRoomID)
@@ -3857,6 +3853,51 @@ func (s *NATSSubscriber) loadServerVoiceMutationReplay(
 	return result, true, nil
 }
 
+func parseServerVoiceMutationReplay(payload []byte) (serverVoiceMutationReplay, error) {
+	malformedErr := errors.New("malformed server voice mutation replay")
+	fields, err := decodeServerVoiceMutationReplayFields(payload)
+	if err != nil {
+		return serverVoiceMutationReplay{}, malformedErr
+	}
+	targetRaw, hasTarget := fields["target_room_id"]
+	addedRaw, hasAdded := fields["added"]
+	removedRaw, hasRemoved := fields["removed_room_ids"]
+	if !hasTarget || !hasAdded || !hasRemoved || bytes.Equal(bytes.TrimSpace(removedRaw), []byte("null")) {
+		return serverVoiceMutationReplay{}, malformedErr
+	}
+	var replay serverVoiceMutationReplay
+	if err := json.Unmarshal(targetRaw, &replay.TargetRoomID); err != nil {
+		return serverVoiceMutationReplay{}, malformedErr
+	}
+	if err := json.Unmarshal(addedRaw, &replay.Added); err != nil {
+		return serverVoiceMutationReplay{}, malformedErr
+	}
+	if err := json.Unmarshal(removedRaw, &replay.RemovedRoomIDs); err != nil {
+		return serverVoiceMutationReplay{}, malformedErr
+	}
+	if err := parseOptionalServerVoiceReplayFields(fields, &replay); err != nil {
+		return serverVoiceMutationReplay{}, malformedErr
+	}
+	return replay, nil
+}
+
+func parseOptionalServerVoiceReplayFields(
+	fields map[string]json.RawMessage,
+	replay *serverVoiceMutationReplay,
+) error {
+	if reclaimedRaw, hasReclaimed := fields["reclaimed"]; hasReclaimed {
+		if err := json.Unmarshal(reclaimedRaw, &replay.Reclaimed); err != nil {
+			return err
+		}
+	}
+	if eventAtRaw, hasEventAt := fields["lifecycle_event_at_us"]; hasEventAt {
+		if err := json.Unmarshal(eventAtRaw, &replay.LifecycleEventAtUs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func decodeServerVoiceMutationReplayFields(
 	payload []byte,
 ) (map[string]json.RawMessage, error) {
@@ -3866,7 +3907,7 @@ func decodeServerVoiceMutationReplayFields(
 		return nil, errors.New("server voice mutation replay must be an object")
 	}
 
-	fields := make(map[string]json.RawMessage, 3)
+	fields := make(map[string]json.RawMessage, 5)
 	for decoder.More() {
 		if err := decodeServerVoiceMutationReplayField(decoder, fields); err != nil {
 			return nil, err
@@ -3874,7 +3915,7 @@ func decodeServerVoiceMutationReplayFields(
 	}
 
 	closing, err := decoder.Token()
-	if err != nil || closing != json.Delim('}') || len(fields) != 3 {
+	if err != nil || closing != json.Delim('}') || len(fields) < 3 || len(fields) > 5 {
 		return nil, errors.New("invalid server voice mutation replay object")
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
@@ -3895,7 +3936,9 @@ func decodeServerVoiceMutationReplayField(
 	if !ok {
 		return errors.New("invalid server voice mutation replay key")
 	}
-	if field != "target_room_id" && field != "added" && field != "removed_room_ids" {
+	switch field {
+	case "target_room_id", "added", "removed_room_ids", "reclaimed", "lifecycle_event_at_us":
+	default:
 		return errors.New("unexpected server voice mutation replay field")
 	}
 	if _, duplicate := fields[field]; duplicate {

@@ -1309,7 +1309,7 @@ func (h *Hub) publishServerVoiceCountTargets(
 			continue
 		}
 		if data, ok := marshalFilteredServerVoiceCounts(target, visibleCountsByServer, failedServers, payloadCache); ok {
-			target.client.enqueueVoiceOutbound(data)
+			target.client.enqueueVoiceOutboundForServers(target.subscribedServers, data)
 		}
 	}
 	h.voiceCountPublishMu.Unlock()
@@ -1526,5 +1526,5 @@ func (h *Hub) applyVoiceCountCatchup(c voiceCountCatchup) {
 		log.Printf("[hub] failed to marshal server voice-count catch-up: %T", err)
 		return
 	}
-	client.enqueueVoiceOutbound(data)
+	client.enqueueVoiceOutboundForServers(currentServers, data)
 }
