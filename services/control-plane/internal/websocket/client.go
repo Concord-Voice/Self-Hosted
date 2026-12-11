@@ -46,6 +46,12 @@ const (
 	// replay plus base/Rich Presence deltas that arrive while it is rebuilt.
 	clientBootstrapFrameLimit         = 256
 	clientBootstrapBufferedFrameLimit = clientBootstrapFrameLimit - 1
+
+	// voiceBootstrapFrameLimit bounds live voice deltas buffered per client while
+	// voice_roster_snapshot and the initial RBAC-filtered server_voice_counts are
+	// assembled. Independent of clientBootstrapFrameLimit so voice churn can never
+	// fail the privacy-critical presence replacement bootstrap.
+	voiceBootstrapFrameLimit = 256
 )
 
 var (
@@ -62,6 +68,14 @@ const (
 	bootstrapBufferEnqueued
 	bootstrapBufferOverflow
 	bootstrapBufferCanceled
+)
+
+type voiceBootstrapBufferOutcome uint8
+
+const (
+	voiceBootstrapBufferInactive voiceBootstrapBufferOutcome = iota
+	voiceBootstrapBufferEnqueued
+	voiceBootstrapBufferCanceled
 )
 
 type dmMessageDeliveryEnqueueOutcome uint8
@@ -186,6 +200,10 @@ type Client struct {
 	// but misapply them to Custom Status, so live activity deltas remain disabled
 	// until a client opts into the corrected contract.
 	activityRichPresenceCapable bool
+	// voiceRosterV2Capable is declared explicitly on the authenticated WebSocket
+	// upgrade (?voice_roster_v2=1). Legacy clients reject unknown event types or
+	// soft_disconnected actions, so v2-only voice frames are gated on this flag.
+	voiceRosterV2Capable bool
 	// richPresenceDelivered is the activity projection currently queued for this
 	// connection. The active-category erasure terminal consults it before naming
 	// a sender, so an opted-in client cannot observe clears for state it never
@@ -248,6 +266,26 @@ type Client struct {
 	bootstrapFailed   bool
 	bootstrapReplay   [][]byte
 	bootstrapLive     [][]byte
+
+	// voiceBootstrapMu orders voice_roster_snapshot + initial server_voice_counts
+	// ahead of live voice deltas (voice_state_update, dm_voice_state_update,
+	// server_voice_counts). Completely independent of bootstrapMu /
+	// failClientBootstrap. Lock order: sendMu -> voiceBootstrapMu. Never acquires
+	// Hub.mu or bootstrapMu while holding voiceBootstrapMu.
+	voiceBootstrapMu               sync.Mutex
+	voiceBootstrapActive           bool
+	voiceBootstrapCanceled         bool
+	voiceBootstrapOverflowed       bool
+	voiceBootstrapQueue            [][]byte
+	voiceBootstrapServers          map[uuid.UUID]struct{}
+	voiceBootstrapArmedAuthSnap    voiceAuthRevSnapshot
+	hasVoiceBootstrapArmedAuthSnap bool
+
+	// voiceSubGen increments whenever this client's serverSubscriptions set
+	// changes (subscribe, unsubscribe, or eviction), fencing off-Run voice-count
+	// workers and subscribe catch-ups so superseded results never overwrite or
+	// zero out newly subscribed servers.
+	voiceSubGen atomic.Uint64
 }
 
 // setPresenceSnapshotCoverage records the senders the client's snapshot ACTUALLY
@@ -369,6 +407,274 @@ func (c *Client) cancelBootstrap() {
 	c.bootstrapRichPresenceSnapshot = nil
 	c.bootstrapRichPresenceSnapshotSet = false
 	c.bootstrapRichPresenceLive = nil
+}
+
+func (c *Client) beginVoiceBootstrap() {
+	var armedSnap voiceAuthRevSnapshot
+	var hasArmedSnap bool
+	if c.Hub != nil {
+		armedSnap = c.Hub.captureVoiceAuthRevSnapshot(c.UserID, nil)
+		hasArmedSnap = true
+	}
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+	c.voiceBootstrapActive = true
+	c.voiceBootstrapCanceled = false
+	c.voiceBootstrapOverflowed = false
+	c.voiceBootstrapQueue = nil
+	c.voiceBootstrapServers = nil
+	c.voiceBootstrapArmedAuthSnap = armedSnap
+	c.hasVoiceBootstrapArmedAuthSnap = hasArmedSnap
+}
+
+func (c *Client) cancelVoiceBootstrap() {
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+	c.voiceBootstrapActive = false
+	c.voiceBootstrapCanceled = true
+	c.voiceBootstrapOverflowed = false
+	c.voiceBootstrapQueue = nil
+	c.voiceBootstrapServers = nil
+	c.hasVoiceBootstrapArmedAuthSnap = false
+}
+
+func (c *Client) consumeVoiceBootstrapArmedAuthSnap() (voiceAuthRevSnapshot, bool) {
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+	snap := c.voiceBootstrapArmedAuthSnap
+	hasSnap := c.hasVoiceBootstrapArmedAuthSnap
+	c.hasVoiceBootstrapArmedAuthSnap = false
+	return snap, hasSnap
+}
+
+func (c *Client) resetVoiceBootstrapQueue() {
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+	if c.voiceBootstrapActive && !c.voiceBootstrapCanceled {
+		c.voiceBootstrapQueue = nil
+		c.voiceBootstrapServers = nil
+		c.voiceBootstrapOverflowed = false
+	}
+}
+
+func (c *Client) bufferVoiceBootstrapFrame(serverIDs []uuid.UUID, data []byte) voiceBootstrapBufferOutcome {
+	if c.securityTerminal.Load() {
+		return voiceBootstrapBufferCanceled
+	}
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+	if c.voiceBootstrapCanceled {
+		return voiceBootstrapBufferCanceled
+	}
+	if !c.voiceBootstrapActive {
+		return voiceBootstrapBufferInactive
+	}
+	if c.voiceBootstrapOverflowed || len(c.voiceBootstrapQueue) >= voiceBootstrapFrameLimit {
+		c.voiceBootstrapOverflowed = true
+		return voiceBootstrapBufferCanceled
+	}
+	cloned := append([]byte(nil), data...)
+	c.voiceBootstrapQueue = append(c.voiceBootstrapQueue, cloned)
+	c.recordVoiceBootstrapServersLocked(serverIDs)
+	return voiceBootstrapBufferEnqueued
+}
+
+func (c *Client) recordVoiceBootstrapServersLocked(serverIDs []uuid.UUID) {
+	for _, serverID := range serverIDs {
+		if serverID == uuid.Nil {
+			continue
+		}
+		if c.voiceBootstrapServers == nil {
+			c.voiceBootstrapServers = make(map[uuid.UUID]struct{})
+		}
+		c.voiceBootstrapServers[serverID] = struct{}{}
+	}
+}
+
+// enqueueVoiceOutbound delivers voice_state_update, dm_voice_state_update, and
+// server_voice_counts frames, buffering them in voiceBootstrapQueue while this
+// client's voice bootstrap snapshot is still being constructed.
+func (c *Client) enqueueVoiceOutbound(data []byte) bool {
+	return c.enqueueVoiceOutboundForServers(nil, data)
+}
+
+func (c *Client) enqueueVoiceOutboundForServer(serverID uuid.UUID, data []byte) bool {
+	if serverID == uuid.Nil {
+		return c.enqueueVoiceOutboundForServers(nil, data)
+	}
+	return c.enqueueVoiceOutboundForServers([]uuid.UUID{serverID}, data)
+}
+
+func (c *Client) enqueueVoiceOutboundForServers(serverIDs []uuid.UUID, data []byte) bool {
+	if c.securityTerminal.Load() {
+		return false
+	}
+	switch c.bufferVoiceBootstrapFrame(serverIDs, data) {
+	case voiceBootstrapBufferEnqueued:
+		return true
+	case voiceBootstrapBufferCanceled:
+		return false
+	case voiceBootstrapBufferInactive:
+	}
+	return c.enqueueOutbound(data)
+}
+
+// completeVoiceBootstrap atomically enqueues the initial voice_roster_snapshot
+// (when non-nil), the initial RBAC-filtered server_voice_counts (when non-nil),
+// and all buffered live voice deltas in strict FIFO order, then disarms
+// voiceBootstrapActive. Holding sendMu across the flush guarantees no
+// concurrent post-bootstrap producer can overtake the snapshot or queued deltas.
+// Fails closed by canceling voice bootstrap and disconnecting the client when
+// the voice bootstrap queue overflowed or c.Send lacks headroom for all frames.
+func (c *Client) completeVoiceBootstrap(ctx context.Context, snapshotFrame, countsFrame []byte) bool {
+	delivered, _ := c.completeVoiceBootstrapWithAuth(ctx, snapshotFrame, countsFrame, nil)
+	return delivered
+}
+
+func (c *Client) completeVoiceBootstrapWithAuth(
+	ctx context.Context,
+	snapshotFrame, countsFrame []byte,
+	checkAuth func(bufferedServers []uuid.UUID) bool,
+) (delivered bool, authMismatch bool) {
+	if c.securityTerminal.Load() {
+		c.cancelVoiceBootstrap()
+		return false, false
+	}
+	c.sendMu.Lock()
+	c.bootstrapMu.Lock()
+	bootstrapCanceled := c.bootstrapCanceled
+	c.bootstrapMu.Unlock()
+
+	c.voiceBootstrapMu.Lock()
+	if bootstrapCanceled || c.voiceBootstrapCanceled ||
+		c.securityTerminal.Load() || c.sendClosed || c.Send == nil {
+		c.voiceBootstrapActive = false
+		c.voiceBootstrapQueue = nil
+		c.voiceBootstrapServers = nil
+		c.hasVoiceBootstrapArmedAuthSnap = false
+		c.voiceBootstrapMu.Unlock()
+		c.sendMu.Unlock()
+		return false, false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		c.failVoiceBootstrapFlushLocked()
+		return false, false
+	}
+	if checkAuth != nil && !checkAuth(c.bufferedVoiceBootstrapServersLocked()) {
+		// Discard pre-revocation buffered deltas before returning so a retry
+		// cannot flush frames authorized before the revocation completed.
+		c.voiceBootstrapQueue = nil
+		c.voiceBootstrapServers = nil
+		c.voiceBootstrapOverflowed = false
+		c.voiceBootstrapMu.Unlock()
+		c.sendMu.Unlock()
+		return false, true
+	}
+
+	totalFrames := len(c.voiceBootstrapQueue)
+	if snapshotFrame != nil {
+		totalFrames++
+	}
+	if countsFrame != nil {
+		totalFrames++
+	}
+	if c.voiceBootstrapOverflowed || cap(c.Send)-len(c.Send) < totalFrames {
+		c.failVoiceBootstrapFlushLocked()
+		return false, false
+	}
+
+	if !c.flushVoiceBootstrapFramesLocked(snapshotFrame, countsFrame) {
+		c.failVoiceBootstrapFlushLocked()
+		return false, false
+	}
+	c.voiceBootstrapActive = false
+	c.voiceBootstrapOverflowed = false
+	c.voiceBootstrapQueue = nil
+	c.voiceBootstrapServers = nil
+	c.hasVoiceBootstrapArmedAuthSnap = false
+	c.voiceBootstrapMu.Unlock()
+	c.sendMu.Unlock()
+	return true, false
+}
+
+func (c *Client) bufferedVoiceBootstrapServersLocked() []uuid.UUID {
+	if len(c.voiceBootstrapServers) == 0 {
+		return nil
+	}
+	servers := make([]uuid.UUID, 0, len(c.voiceBootstrapServers))
+	for serverID := range c.voiceBootstrapServers {
+		servers = append(servers, serverID)
+	}
+	return servers
+}
+
+func (c *Client) flushVoiceBootstrapFramesLocked(snapshotFrame, countsFrame []byte) bool {
+	if snapshotFrame != nil && !enqueueBootstrapFrame(c.Send, snapshotFrame) {
+		return false
+	}
+	if countsFrame != nil && !enqueueBootstrapFrame(c.Send, countsFrame) {
+		return false
+	}
+	for _, frame := range c.voiceBootstrapQueue {
+		if !enqueueBootstrapFrame(c.Send, frame) {
+			return false
+		}
+	}
+	return true
+}
+
+// failVoiceBootstrapAndDisconnect cancels voice bootstrap and disconnects a
+// still-connected client when voice bootstrap fails (for example, deadline
+// exceeded during SQL/RBAC queries) so the client cleanly reconnects instead
+// of remaining alive with voiceBootstrapCanceled permanently latched.
+func (c *Client) failVoiceBootstrapAndDisconnect() {
+	if c == nil {
+		return
+	}
+	if c.securityTerminal.Load() {
+		c.cancelVoiceBootstrap()
+		return
+	}
+	c.sendMu.Lock()
+	c.voiceBootstrapMu.Lock()
+	if c.voiceBootstrapCanceled || c.sendClosed || c.securityTerminal.Load() {
+		c.voiceBootstrapActive = false
+		c.voiceBootstrapCanceled = true
+		c.voiceBootstrapQueue = nil
+		c.voiceBootstrapServers = nil
+		c.hasVoiceBootstrapArmedAuthSnap = false
+		c.voiceBootstrapMu.Unlock()
+		c.sendMu.Unlock()
+		return
+	}
+	c.failVoiceBootstrapFlushLocked()
+}
+
+// failVoiceBootstrapFlushLocked releases voiceBootstrapMu and sendMu before
+// closing the socket so the client cleanly reconnects for a fresh voice roster
+// snapshot instead of running silently with dropped roster frames. Callers must
+// hold both sendMu and voiceBootstrapMu.
+func (c *Client) failVoiceBootstrapFlushLocked() bool {
+	c.voiceBootstrapActive = false
+	c.voiceBootstrapCanceled = true
+	c.voiceBootstrapOverflowed = true
+	c.voiceBootstrapQueue = nil
+	c.voiceBootstrapServers = nil
+	c.hasVoiceBootstrapArmedAuthSnap = false
+	c.voiceBootstrapMu.Unlock()
+	c.sendMu.Unlock()
+	if c.Hub != nil {
+		if err := c.Hub.disconnectPrivacyCriticalClient(c); err != nil {
+			log.Printf("[hub] voice bootstrap queue disconnect failed: %T", err)
+		}
+		return false
+	}
+	if c.Conn != nil {
+		if err := c.Conn.Close(); err != nil && !alreadyDisconnected(err) {
+			log.Printf("[hub] voice bootstrap queue disconnect failed: %T", err)
+		}
+	}
+	return false
 }
 
 func (c *Client) enqueueOutbound(data []byte) bool {
@@ -580,6 +886,7 @@ func (c *Client) closeOutbound() {
 // cancellation and close cleanup after it unpublishes the client.
 func (c *Client) forceRevoke(data []byte) {
 	c.cancelBootstrap()
+	c.cancelVoiceBootstrap()
 	// A pending privacy clear deliberately owns sendClosed while its writer drains
 	// the ordered terminal frames. Auth/session revocation supersedes that
 	// best-effort ordering: close the transport now, otherwise both this method
@@ -638,6 +945,7 @@ func (c *Client) schedulePrivacyClearsThenClose(frames [][]byte) bool {
 		return false
 	}
 	c.cancelBootstrap()
+	c.cancelVoiceBootstrap()
 	if !c.sendMu.TryLock() {
 		return false
 	}

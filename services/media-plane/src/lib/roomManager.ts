@@ -1,5 +1,6 @@
 import type { ConnectionHandle, VoiceAuthConnections } from './voiceAuthConnection.js';
 import type { VoiceEnforcementSession } from './voiceEnforcementSession.js';
+import type { VoiceDisconnectKind } from './disconnectClassification.js';
 import type {
   Router,
   WebRtcTransport,
@@ -1202,6 +1203,7 @@ export type RoomEvent =
       socketId: string;
       e2eeEpoch: number;
       callId?: string;
+      disconnectKind: VoiceDisconnectKind;
     }
   | {
       type: 'room-empty';
@@ -1709,11 +1711,16 @@ export class RoomManager {
     const owner = this.voiceAuthConnections;
     if (!owner) throw new Error('Voice connection ownership unavailable');
     const native: OwnedVoiceNativeRoom = { session: { ...session } };
-    owner.reserveRoom(handle, session, () => this.closeOwnedVoiceNativeRoom(native));
+    owner.reserveRoom(handle, session, (disconnectKind) =>
+      this.closeOwnedVoiceNativeRoom(native, disconnectKind)
+    );
     this.ownedVoiceNativeRooms.set(session.sessionGeneration, native);
   }
 
-  private async closeOwnedVoiceNativeRoom(native: OwnedVoiceNativeRoom): Promise<void> {
+  private async closeOwnedVoiceNativeRoom(
+    native: OwnedVoiceNativeRoom,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ): Promise<void> {
     const { session, room, participant } = native;
     // A zero-resource witness comes from this retained reservation's complete
     // creation history, not from a lookup that happened to miss a participant.
@@ -1743,8 +1750,13 @@ export class RoomManager {
     }
     await this.removeProvisionalParticipantForEnforcement(session.roomId, session.userId,
       session.socketId, session.sessionGeneration);
-    await this.leaveRoomIfSocketOwned(session.roomId, session.userId,
-      session.socketId, session.sessionGeneration);
+    await this.leaveRoomIfSocketOwned(
+      session.roomId,
+      session.userId,
+      session.socketId,
+      session.sessionGeneration,
+      disconnectKind
+    );
     if (room && this.rooms.get(session.roomId) === room && room.participants.size === 0 &&
         room.pendingDMParticipants.size === 0 && room.pendingChannelParticipants.size === 0)
       await this.closeRoom(session.roomId, room, false);
@@ -2848,14 +2860,18 @@ export class RoomManager {
   }
 
   /** Remove a participant from a room. Cleans up all their transports, producers, consumers. */
-  async leaveRoom(roomId: string, userId: string): Promise<void> {
+  async leaveRoom(
+    roomId: string,
+    userId: string,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ): Promise<void> {
     const room = this.rooms.get(roomId);
     const participant = room?.participants.get(userId);
     if (!room || !participant) {
       await this.awaitNativeTermination(roomId, userId);
       return;
     }
-    if (!this.removeParticipantSession(room, roomId, userId)) return;
+    if (!this.removeParticipantSession(room, roomId, userId, disconnectKind)) return;
 
     // Tear down room if empty
     if (
@@ -2960,11 +2976,16 @@ export class RoomManager {
   }
 
   /** Remove only the participant session still owned by one exact socket. */
-  removeParticipantIfSocketOwned(roomId: string, userId: string, socketId: string): boolean {
+  removeParticipantIfSocketOwned(
+    roomId: string,
+    userId: string,
+    socketId: string,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ): boolean {
     const room = this.rooms.get(roomId);
     const participant = room?.participants.get(userId);
     if (!room || participant?.socketId !== socketId) return false;
-    return this.removeParticipantSession(room, roomId, userId);
+    return this.removeParticipantSession(room, roomId, userId, disconnectKind);
   }
 
   /** Exact-socket rollback for a staged channel candidate or admitted session. */
@@ -2972,7 +2993,8 @@ export class RoomManager {
     roomId: string,
     userId: string,
     socketId: string,
-    sessionGeneration?: string
+    sessionGeneration?: string,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
   ): Promise<boolean> {
     const room = this.rooms.get(roomId);
     const pending = room?.pendingChannelParticipants.get(userId);
@@ -2989,7 +3011,7 @@ export class RoomManager {
     if (participant === pending) {
       this.retainNativeTermination(room, participant);
       room.pendingChannelParticipants.delete(userId);
-    } else if (!this.removeParticipantSession(room, roomId, userId)) return false;
+    } else if (!this.removeParticipantSession(room, roomId, userId, disconnectKind)) return false;
     if (
       room.participants.size === 0 &&
       room.pendingDMParticipants.size === 0 &&
@@ -3031,7 +3053,12 @@ export class RoomManager {
    * use this seam to atomically replace a stale socket while preserving the
    * active DM call; explicit leaves close an empty room after this returns.
    */
-  private removeParticipantSession(room: Room, roomId: string, userId: string): boolean {
+  private removeParticipantSession(
+    room: Room,
+    roomId: string,
+    userId: string,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ): boolean {
     const participant = room.participants.get(userId);
     if (!participant) return false;
 
@@ -3060,6 +3087,7 @@ export class RoomManager {
       socketId: participant.socketId,
       e2eeEpoch: room.e2eeEpoch,
       callId: room.callId,
+      disconnectKind,
     });
 
     return true;

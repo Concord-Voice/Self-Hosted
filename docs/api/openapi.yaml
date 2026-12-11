@@ -4748,6 +4748,82 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/RateLimited'
+  /voice/soft-presence/dismiss:
+    post:
+      tags:
+      - Voice
+      summary: Dismiss caller soft-disconnected voice presence
+      operationId: dismissVoiceSoftPresence
+      description: >-
+        Immediately terminates the authenticated caller's unexpired soft-disconnected voice
+        presence slot (without affecting an active connected voice session). For server voice
+        channels, atomically revokes any held temporary SBAC channel override, rotates the channel
+        key when required, and broadcasts a terminal `left` event plus updated `server_voice_counts`.
+        For DM/group DM calls, removes the soft-disconnected row and broadcasts `dm_voice_state_update`
+        with `action: "left"`. The request body is optional; omitting it dismisses any caller-owned
+        soft-disconnected slot across server and DM voice scopes. Unknown JSON fields are rejected.
+        Rate limit: 30 requests per minute (user-based).
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                scope:
+                  type: string
+                  enum:
+                  - server_channel
+                  - dm_call
+                  description: Optional scope filter. Must match `channel_id` or `conversation_id` when supplied.
+                channel_id:
+                  type: string
+                  format: uuid
+                  description: Optional server voice channel ID to dismiss; mutually exclusive with `conversation_id`.
+                conversation_id:
+                  type: string
+                  format: uuid
+                  description: Optional DM conversation ID to dismiss; mutually exclusive with `channel_id`.
+      responses:
+        '200':
+          description: 'Dismissal result (`dismissed: false` when no matching soft-disconnected row existed).'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - dismissed
+                properties:
+                  dismissed:
+                    type: boolean
+                  scope:
+                    type: string
+                    enum:
+                    - server_channel
+                    - dm_call
+                  channel_id:
+                    type: string
+                    format: uuid
+                  conversation_id:
+                    type: string
+                    format: uuid
+        '400':
+          description: Malformed JSON, unknown field, invalid UUID/scope, or conflicting scope and target ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required or credential epoch superseded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /internal/voice/enforcement/health:
     post:
       tags:
@@ -4954,7 +5030,8 @@ paths:
       tags:
       - Voice
       summary: List voice channel participants
-      description: 'Get the list of users currently connected to this voice channel.
+      description: 'Get the list of users currently connected to or within the unexpired 60-second
+        soft-disconnected grace window for this voice channel. Expired soft-disconnected rows are excluded.
 
         Rate limit: 30 requests per minute (user-based).
 
@@ -7014,7 +7091,8 @@ paths:
       - DM
       - Voice
       summary: List DM voice call participants
-      description: 'Get participants currently in a DM voice call.
+      description: 'Get participants currently connected to or within the unexpired 60-second
+        soft-disconnected grace window for a DM voice call. Expired soft-disconnected rows are excluded.
 
         Rate limit: 30 requests per minute (user-based).
 
@@ -20760,6 +20838,10 @@ paths:
         - Server sends `presence_snapshot` with base presence and freshly authorized Server Voice/Private
         Call activity
 
+        - When `?voice_roster_v2=1` is supplied, server sends `voice_roster_snapshot` (RBAC-filtered
+        occupied server voice channels, active DM/group DM calls, and any caller-owned `self_soft_disconnect`)
+        followed by RBAC-filtered `server_voice_counts` and any buffered live voice deltas
+
         - Client subscribes to channels/servers
 
         - Ping/pong: 54s ping interval, 60s pong timeout
@@ -20847,6 +20929,14 @@ paths:
         | `presence` | `user_id`, `status`, `timestamp` | User status change |
 
         | `server_online_counts` | `counts` (server_id → count) | Updated online counts |
+
+        | `server_voice_counts` | `counts` (server_id → count) | RBAC-filtered per-server voice participant counts (including unexpired soft-disconnected participants in channels visible to the viewer) |
+
+        | `voice_roster_snapshot` | `snapshot_ts_us`, `server_channels`, `dm_calls`, `self_soft_disconnect` | Sent on connect only when `?voice_roster_v2=1` is present; provides RBAC-filtered server voice rosters, active DM calls, and any unexpired caller soft-disconnect slot |
+
+        | `voice_state_update` | `channel_id`, `action`, `server_id`, `user_id`, `username`, `display_name`, optional v2 fields (`avatar_url`, mute/video/screen/server-mod flags, `joined_at`, `connection_state`, `disconnected_at`, `disconnect_expires_at`, `reclaimed`, `event_ts_us`) | Server voice channel state delta; `action: "soft_disconnected"` is delivered only to `?voice_roster_v2=1` connections |
+
+        | `dm_voice_state_update` | `conversation_id`, `action`, `user_id`, `username`, `display_name`, `call_id`, optional v2 fields (`avatar_url`, mute/video/screen flags, `joined_at`, `connection_state`, `disconnected_at`, `disconnect_expires_at`, `reclaimed`, `event_ts_us`) | DM voice call state delta; `action: "soft_disconnected"` is delivered only to `?voice_roster_v2=1` connections |
 
         | `unread_notify` | `channel_id`, `server_id` | Unread notification |
 
@@ -20962,6 +21052,18 @@ paths:
           The parameter must occur exactly once with the exact value `1`; missing, malformed, or duplicate
           values fail closed to legacy delivery. Custom Status delivery and safe enriched reconnect snapshot
           fields do not require this capability.
+      - name: voice_roster_v2
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: >-
+          Enables v2 voice roster bootstrap (`voice_roster_snapshot`) and `action: "soft_disconnected"`
+          transitions on `voice_state_update` and `dm_voice_state_update` for this connection.
+          The parameter must occur exactly once with the exact value `1`; missing, malformed, or duplicate
+          values fail closed to legacy delivery (never receiving `voice_roster_snapshot` or `soft_disconnected`).
       responses:
         '101':
           description: Switching Protocols (WebSocket upgrade)
@@ -25062,6 +25164,26 @@ components:
         joined_at:
           type: string
           format: date-time
+        connection_state:
+          type: string
+          enum:
+          - connected
+          - soft_disconnected
+          description: Current voice connection state (`connected` or unexpired `soft_disconnected` grace).
+        disconnected_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: UTC timestamp when the participant entered soft-disconnected grace; omitted when connected.
+        disconnect_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: UTC timestamp when soft-disconnected grace expires (60 seconds after disconnect); omitted when connected.
+        event_ts_us:
+          type: integer
+          format: int64
+          description: Microsecond UTC timestamp of the latest lifecycle transition for stale-event ordering.
     IceServer:
       type: object
       properties:

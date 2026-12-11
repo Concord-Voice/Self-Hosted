@@ -347,7 +347,7 @@ func (e *Executor) activeSenders(
 		SELECT vp.user_id, vp.channel_id, vp.lifecycle_event_at
 		FROM voice_participants vp
 		JOIN channels c ON c.id = vp.channel_id
-		WHERE vp.channel_id = $1 AND c.type = 'voice'
+		WHERE vp.channel_id = $1 AND c.type = 'voice' AND vp.disconnected_at IS NULL
 		ORDER BY vp.user_id
 	`, channelID)
 	if err != nil {
@@ -391,7 +391,7 @@ func (e *Executor) activeVoiceChannelsForServer(
 		SELECT DISTINCT c.id
 		FROM channels c
 		JOIN voice_participants vp ON vp.channel_id = c.id
-		WHERE c.server_id = $1 AND c.type = 'voice'
+		WHERE c.server_id = $1 AND c.type = 'voice' AND vp.disconnected_at IS NULL
 		ORDER BY c.id
 	`, serverID)
 	if err != nil {

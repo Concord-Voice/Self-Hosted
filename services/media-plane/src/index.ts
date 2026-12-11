@@ -58,6 +58,11 @@ import { createExpressErrorHandler } from './lib/expressErrorHandler.js';
 import { createOriginGate } from './lib/originGate.js';
 import { createAdmissionGate } from './lib/admissionGate.js';
 import { SecurityEventWriter } from './lib/securityEvent.js';
+import {
+  classifySocketDisconnectReason,
+  isForcedDisconnectForSocketData,
+} from './lib/disconnectClassification.js';
+import type { VoiceDisconnectKind } from './lib/disconnectClassification.js';
 import type { EmitSecurityEvent } from './lib/securityEvent.js';
 import {
   createCredentialEpochEjectionAckHandler,
@@ -1177,6 +1182,9 @@ async function main() {
     // Down from the 45 s default: this is the window a client holds a socket
     // with zero authentication.
     connectTimeout: 10_000,
+    // Tuned heartbeat bounds dead-peer detection to 10-20s (down from 45s default).
+    pingInterval: 10_000,
+    pingTimeout: 10_000,
     // perMessageDeflate is left at its `false` default DELIBERATELY.
     // Compression on attacker-controlled inbound payloads is a
     // decompression-amplification vector. Do not enable it for "performance".
@@ -2204,7 +2212,7 @@ async function main() {
     // ── leave-room ───────────────────────────────────────────────────
     withRateLimit(socket, 'leave-room', async (_, callback?) => {
       try {
-        await handleLeaveRoom(socket);
+        await handleLeaveRoom(socket, 'explicit');
         if (callback) callback({ success: true });
       } catch (error) {
         logger.error('Error leaving room', { error, userId: data.userId });
@@ -2214,14 +2222,19 @@ async function main() {
 
     // ── disconnect ───────────────────────────────────────────────────
     socket.on('disconnect', async (reason) => {
+      const disconnectKind = classifySocketDisconnectReason(
+        reason,
+        isForcedDisconnectForSocketData(data)
+      );
       logger.info('Client disconnected', {
         socketId: socket.id,
         userId: data.userId,
         reason,
+        disconnectKind,
       });
 
       try {
-        await handleLeaveRoom(socket);
+        await handleLeaveRoom(socket, disconnectKind);
       } catch (error) {
         logger.error('Error during disconnect cleanup', {
           error,
@@ -2232,7 +2245,10 @@ async function main() {
   });
 
   /** Shared cleanup for leave-room and disconnect */
-  async function handleLeaveRoom(socket: Socket) {
+  async function handleLeaveRoom(
+    socket: Socket,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ) {
     const socketData = socket.data as AuthenticatedSocketData;
     const roomId = socketData.roomId;
     const userId = socketData.userId;
@@ -2242,7 +2258,8 @@ async function main() {
     // Start the retained family-aware task once, fencing before any cleanup
     // await. Its native callback owns exact RoomManager teardown.
     const familyRelease = enforcementSession?.connectionGeneration
-      ? voiceAuthConnections.releaseRoom(enforcementSession) : undefined;
+      ? voiceAuthConnections.releaseRoom(enforcementSession, disconnectKind)
+      : undefined;
 
     const releaseEnforcementSession = async () => {
       const session = enforcementSession;
@@ -2288,7 +2305,11 @@ async function main() {
     if (familyRelease) await familyRelease;
     else {
       await roomManager.leaveRoomIfSocketOwned(
-        roomId, userId, socket.id, enforcementSession?.sessionGeneration
+        roomId,
+        userId,
+        socket.id,
+        enforcementSession?.sessionGeneration,
+        disconnectKind
       );
     }
     try {
@@ -2330,6 +2351,7 @@ async function main() {
       io.to(event.roomId).except(event.socketId).emit('user-left', {
         userId: event.userId,
         e2eeEpoch: event.e2eeEpoch,
+        disconnectKind: event.disconnectKind,
       });
     }
 
@@ -2487,7 +2509,7 @@ async function main() {
     await finalPoll;
     if (!shutdownTerminalWork) throw new Error('Shutdown terminal owner unavailable');
     await shutdownTerminalWork;
-    await voiceAuthConnections.terminateAll();
+    await voiceAuthConnections.terminateAll('unclean');
     if (voiceEnforcementReleaseQueue.outstandingCount() !== 0)
       throw new Error('Shutdown retains voice identities');
     // Keep exact subscribers alive through registry release and actual child exit.
@@ -2548,7 +2570,7 @@ async function main() {
       // Before the drain: terminateAll() clears `draining` when it settles, and a live
       // sweep would then start new terminal work during the rest of shutdown.
       clearInterval(voiceAuthIdleInterval);
-      shutdownTerminalWork = voiceAuthConnections.terminateAll();
+      shutdownTerminalWork = voiceAuthConnections.terminateAll('unclean');
       enforcementAvailability.stop();
       stopObservingRequiredSubscriptions();
       natsService.stopRequiredSubscriptionRecovery();

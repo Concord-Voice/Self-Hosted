@@ -51,7 +51,7 @@ describe('idle voice identity sweep wiring in src/index.ts', () => {
     );
     expect(scheduled).not.toBeNull();
     const clearAt = indexSrc.indexOf(`clearInterval(${scheduled?.[1] ?? ''})`);
-    const drainAt = indexSrc.indexOf('shutdownTerminalWork = voiceAuthConnections.terminateAll()');
+    const drainAt = indexSrc.indexOf("shutdownTerminalWork = voiceAuthConnections.terminateAll('unclean')");
     expect(clearAt).toBeGreaterThan(0);
     // terminateAll() clears `draining` when it settles, so a live sweep would run again.
     expect(drainAt).toBeGreaterThan(clearAt);

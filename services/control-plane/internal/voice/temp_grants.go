@@ -247,6 +247,7 @@ func verifyTemporaryGrantSource(
 			SELECT 1 FROM voice_participants vp
 			JOIN channels source ON source.id = vp.channel_id
 			WHERE vp.channel_id = $1 AND vp.user_id = $2 AND source.server_id = $3
+			  AND vp.disconnected_at IS NULL
 		)`, expectedSourceChannelID, userID, serverID,
 	).Scan(&sourceStillCurrent); err != nil {
 		return fmt.Errorf("temp grant source participant check: %w", err)
@@ -368,7 +369,7 @@ func (m *tempGrantManager) revalidateTemporaryGrantAuthority(ctx context.Context
 	serverUUID, serverErr := uuid.Parse(serverID)
 	channelUUID, channelErr := uuid.Parse(channelID)
 	if serverErr == nil && channelErr == nil {
-		m.hub.RevalidateChannelSubscriptions(serverUUID, channelUUID)
+		m.hub.RevalidateChannelSubscriptionsOnly(serverUUID, channelUUID)
 	}
 }
 
@@ -391,17 +392,26 @@ func (m *tempGrantManager) revokeTemporaryChannelAccess(ctx context.Context, ser
 }
 
 func (m *tempGrantManager) revokeTemporaryChannelAccessWithCredential(ctx context.Context, serverID, channelID, userID string, authorization temporaryGrantAuthorization) (bool, error) {
-	plan, rotations, removed, err := m.deleteTemporaryGrantWithCapture(ctx, serverID, channelID, userID, authorization)
+	removed, _, err := m.revokeTemporaryChannelAccessWithSoftCleanup(ctx, serverID, channelID, userID, authorization)
+	return removed, err
+}
+
+func (m *tempGrantManager) revokeTemporaryChannelAccessWithSoftCleanup(
+	ctx context.Context,
+	serverID, channelID, userID string,
+	authorization temporaryGrantAuthorization,
+) (bool, uuid.UUID, error) {
+	plan, rotations, removed, softTerminalOpID, err := m.deleteTemporaryGrantWithCaptureSoftCleanup(ctx, serverID, channelID, userID, authorization)
 	if err != nil {
-		return false, err
+		return false, uuid.Nil, err
 	}
 	if !removed {
 		// No temporary grant → permanent grant or none at all; do nothing.
 		// Total no-op: no capture is dispatched, no viewer is disconnected.
-		return false, nil
+		return false, uuid.Nil, nil
 	}
 	m.completeTemporaryGrantRevocation(ctx, serverID, channelID, userID, plan, rotations)
-	return true, nil
+	return true, softTerminalOpID, nil
 }
 
 func (m *tempGrantManager) prepareOrphanTemporaryGrantCapture(
@@ -509,7 +519,11 @@ func orphanTemporaryGrantEligibleTx(ctx context.Context, tx *sql.Tx, channelID, 
 	}
 	var participantExists bool
 	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS (SELECT 1 FROM voice_participants WHERE channel_id = $1 AND user_id = $2)`,
+		`SELECT EXISTS (
+			SELECT 1 FROM voice_participants
+			WHERE channel_id = $1 AND user_id = $2
+			  AND (disconnected_at IS NULL OR disconnect_expires_at > clock_timestamp())
+		)`,
 		channelID, userID,
 	).Scan(&participantExists); err != nil {
 		return false, fmt.Errorf("recheck orphan temporary grant participant: %w", err)
@@ -533,7 +547,7 @@ func (m *tempGrantManager) completeAmbiguousTemporaryGrantRevocation(
 		serverUUID, serverErr := uuid.Parse(serverID)
 		channelUUID, channelErr := uuid.Parse(channelID)
 		if serverErr == nil && channelErr == nil {
-			m.hub.RevalidateChannelSubscriptions(serverUUID, channelUUID)
+			m.hub.RevalidateChannelSubscriptionsOnly(serverUUID, channelUUID)
 		}
 	}
 	m.revalidateLinkedChatSubscriptions(safeCtx, serverID, channelID)
@@ -558,7 +572,11 @@ func (m *tempGrantManager) revalidateLinkedChatSubscriptions(ctx context.Context
 		m.log.Error("temp revoke ambiguous linked chat lookup", "error", err, "failure_class", "linked_chat_lookup", "channel_id", channelID, "server_id", serverID)
 		return
 	}
-	m.revalidateSubscriptions(serverUUID, chatIDs)
+	for _, linkedID := range chatIDs {
+		if channelUUID, parseErr := uuid.Parse(linkedID); parseErr == nil {
+			m.hub.RevalidateChannelSubscriptionsOnly(serverUUID, channelUUID)
+		}
+	}
 }
 
 // revalidateSubscriptions revalidates the WebSocket subscribers of each
@@ -655,70 +673,163 @@ func temporaryGrantRevokedChannelIDs(channelID string, rotations []keyrotation.R
 // deleteTemporaryGrantWithCapture runs the is_temporary DELETE atomically with
 // the pre-mutation Server Voice visibility capture, under the per-server
 // advisory lock, so the captured set is the exact pre-write authorized audience
-// (#2445). Phase 1 runs before BeginTx; phase 2 runs under the lock.
+// (#2445). Phase 1 runs before BeginTx; phase 2 runs under the lock. When the
+// target holds a soft-disconnected voice_participants row (no live SFU socket),
+// it also removes that row and records the durable activepresence/outbox
+// obligations in the same transaction under the canonical composite lock order.
 func (m *tempGrantManager) deleteTemporaryGrantWithCapture(
 	ctx context.Context,
 	serverID, channelID, userID string, authorization temporaryGrantAuthorization,
 ) (plan rbac.PresenceRecheckPlan, rotations []keyrotation.Rotation, removed bool, returnErr error) {
+	plan, rotations, removed, _, returnErr = m.deleteTemporaryGrantWithCaptureSoftCleanup(
+		ctx, serverID, channelID, userID, authorization,
+	)
+	return plan, rotations, removed, returnErr
+}
+
+func parseTemporaryGrantTargetIDs(serverID, channelID, userID string) (uuid.UUID, uuid.UUID, uuid.UUID, error) {
+	parsedServerID, err := uuid.Parse(serverID)
+	if err != nil || parsedServerID == uuid.Nil {
+		return uuid.Nil, uuid.Nil, uuid.Nil, errors.New("invalid temporary grant server")
+	}
+	parsedChannelID, err := uuid.Parse(channelID)
+	if err != nil || parsedChannelID == uuid.Nil {
+		return uuid.Nil, uuid.Nil, uuid.Nil, errors.New("invalid temporary grant channel")
+	}
 	parsedUserID, err := uuid.Parse(userID)
 	if err != nil || parsedUserID == uuid.Nil {
-		return nil, nil, false, errors.New("invalid temporary grant user")
+		return uuid.Nil, uuid.Nil, uuid.Nil, errors.New("invalid temporary grant user")
+	}
+	return parsedServerID, parsedChannelID, parsedUserID, nil
+}
+
+func runTemporaryGrantAuthorityGuardTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	authorization temporaryGrantAuthorization,
+) error {
+	if authorization.authority == nil {
+		return nil
+	}
+	if err := authorization.authority(ctx, tx); err != nil {
+		return fmt.Errorf("temp revoke authority guard: %w", err)
+	}
+	return nil
+}
+
+func deleteSoftDisconnectedParticipantForTempRevokeTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	userExists bool,
+	channelID, userID uuid.UUID,
+) (bool, error) {
+	if !userExists {
+		return false, nil
+	}
+	var softDisconnectedAt time.Time
+	err := tx.QueryRowContext(ctx, `
+		DELETE FROM voice_participants
+		WHERE channel_id = $1 AND user_id = $2
+		  AND disconnected_at IS NOT NULL
+		RETURNING disconnected_at
+	`, channelID, userID).Scan(&softDisconnectedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("temp revoke delete soft-disconnected participant: %w", err)
+	}
+	return true, nil
+}
+
+func (m *tempGrantManager) deleteTemporaryGrantWithCaptureSoftCleanup(
+	ctx context.Context,
+	serverID, channelID, userID string, authorization temporaryGrantAuthorization,
+) (plan rbac.PresenceRecheckPlan, rotations []keyrotation.Rotation, removed bool, softTerminalOpID uuid.UUID, returnErr error) {
+	parsedServerID, parsedChannelID, parsedUserID, err := parseTemporaryGrantTargetIDs(serverID, channelID, userID)
+	if err != nil {
+		return nil, nil, false, uuid.Nil, err
 	}
 	plan, err = m.prepareTemporaryGrantCapture(ctx, serverID, channelID, userID)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, uuid.Nil, err
 	}
 
 	defer m.hub.BeginAudienceRevocation()()
 
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("temp revoke begin: %w", err)
+		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke begin: %w", err)
 	}
 	defer func() {
-		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-			returnErr = errors.Join(returnErr, fmt.Errorf("temp revoke rollback: %w", rollbackErr))
-		}
+		returnErr = joinRollbackErr(returnErr, tx.Rollback(), "temp revoke rollback")
 	}()
 
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
-		return nil, nil, false, fmt.Errorf("temp revoke lock: %w", err)
-	}
-	// Same order as guardTemporaryGrantAuthorization: the credential guard when
-	// guardCredential is set, then the authority closure whenever one is
-	// supplied. Only cleanup revokes pass no closure.
-	if authorization.guardCredential {
-		if err := credepoch.GuardFamilyTx(ctx, tx, authorization.actorID, authorization.credentialEpoch); err != nil {
-			return nil, nil, false, fmt.Errorf("temp revoke credential guard: %w", err)
-		}
-	}
-	if authorization.authority != nil {
-		if err := authorization.authority(ctx, tx); err != nil {
-			return nil, nil, false, fmt.Errorf("temp revoke authority guard: %w", err)
-		}
+		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke lock: %w", err)
 	}
 	if err := LockServerVoiceLifecycleTx(ctx, tx, parsedUserID); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, nil, false, fmt.Errorf("temp revoke lifecycle lock: %w", ctxErr)
+		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke lifecycle lock: %w", firstNonNilErr(ctx.Err(), err))
+	}
+	// Run credential/authority guards after visibility and lifecycle locks so all
+	// server-voice terminal/revoke paths follow one acyclic lock order:
+	// LockServerVisibilityCapture -> LockServerVoiceLifecycleTx -> users -> overrides/channels.
+	if authorization.guardCredential {
+		if err := credepoch.GuardFamilyTx(ctx, tx, authorization.actorID, authorization.credentialEpoch); err != nil {
+			return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke credential guard: %w", err)
 		}
-		return nil, nil, false, fmt.Errorf("temp revoke lifecycle lock: %w", err)
+	}
+	if err := runTemporaryGrantAuthorityGuardTx(ctx, tx, authorization); err != nil {
+		return nil, nil, false, uuid.Nil, err
+	}
+	userExists, err := lockExistingServerVoiceUserTx(ctx, tx, parsedUserID)
+	if err != nil {
+		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke lock target user: %w", err)
 	}
 	if err := m.captureTemporaryGrantVisibility(ctx, tx, plan); err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, uuid.Nil, err
+	}
+	var hasTempGrant int
+	lockErr := tx.QueryRowContext(ctx, `
+		SELECT 1 FROM channel_permission_overrides
+		WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2
+		  AND is_temporary = true AND temporary_reason = $3
+		FOR UPDATE
+	`, channelID, userID, tempGrantReason).Scan(&hasTempGrant)
+	if errors.Is(lockErr, sql.ErrNoRows) {
+		return plan, nil, false, uuid.Nil, commitTerminalNoOpTx(tx, "temp revoke no-op commit")
+	}
+	if lockErr != nil {
+		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke lock override: %w", lockErr)
+	}
+
+	softRemoved, err := deleteSoftDisconnectedParticipantForTempRevokeTx(ctx, tx, userExists, parsedChannelID, parsedUserID)
+	if err != nil {
+		return nil, nil, false, uuid.Nil, err
 	}
 	rotations, removed, err = m.deleteTemporaryGrantAlreadyLocked(
 		ctx, tx, channelID, userID, authorization.actorID,
 	)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, uuid.Nil, err
+	}
+	if removed && softRemoved {
+		softTerminalOpID, err = captureSoftPresenceServerVoiceObligationsTx(
+			ctx, tx,
+			staleServerVoiceParticipant{channelID: parsedChannelID, userID: parsedUserID, serverID: parsedServerID},
+			time.Now(),
+		)
+		if err != nil {
+			return nil, nil, false, uuid.Nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		if removed {
 			m.completeAmbiguousTemporaryGrantRevocation(ctx, serverID, channelID, userID, plan)
 		}
-		return nil, nil, false, fmt.Errorf("temp revoke commit: %w", err)
+		return nil, nil, false, uuid.Nil, fmt.Errorf("temp revoke commit: %w", err)
 	}
-	return plan, rotations, removed, nil
+	return plan, rotations, removed, softTerminalOpID, nil
 }
 
 // prepareTemporaryGrantCapture builds the pre-mutation visibility plan outside

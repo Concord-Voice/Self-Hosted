@@ -329,6 +329,7 @@ func runControlPlane() (runErr error) {
 	// nil-checks its receiver and returns ErrReconcilerNotWired — and the worker
 	// never starts, because a failed startup pass aborts before startWorkers.
 	var activePlanReconciler *activepresence.Reconciler
+	var voiceSub *voice.NATSSubscriber
 	runtime, startupErr := startActivityHistoryRuntime(activityHistoryRuntimeDependencies{
 		startupContext:      context.Background(),
 		workerContext:       cleanupCtx,
@@ -356,6 +357,9 @@ func runControlPlane() (runErr error) {
 					RedisRuntime:         redisRuntime,
 					RedisTLSConfig:       redisTLSConfig,
 					WSEventAdmitter:      wsEventAdmitter,
+					OnVoiceSubscriber: func(sub *voice.NATSSubscriber) {
+						voiceSub = sub
+					},
 				},
 			)
 			if routerErr != nil {
@@ -394,10 +398,12 @@ func runControlPlane() (runErr error) {
 	}()
 	var expirySweeper *expiration.Sweeper
 	var expirationWorkers sync.WaitGroup
+	var bgWG sync.WaitGroup
 	waitActivityHistoryWorkers := runtime.waitWorkers
 	waitTier1ErasureReclaimer := func() {}
 	waitFeedbackScreenshots := func() {}
 	waitBackgroundWorkers := func() {
+		bgWG.Wait()
 		expirationWorkers.Wait()
 		waitActivityHistoryWorkers()
 		waitTier1ErasureReclaimer()
@@ -407,6 +413,10 @@ func runControlPlane() (runErr error) {
 		if voicePermissionEnforcer != nil {
 			voicePermissionEnforcer.Close()
 		}
+	}
+
+	if voiceSub != nil {
+		voiceSub.StartSoftPresenceReaper(cleanupCtx, &bgWG)
 	}
 
 	go runCleanupJob(cleanupCtx, db, redisClient, log, completeExpiredOwnershipTransfers)

@@ -4,6 +4,7 @@
 package voice
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -11,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strconv"
@@ -558,6 +560,7 @@ type Handler struct {
 	roomPlacement                     *roomplacement.Selector
 	redis                             *redis.Client
 	tempGrant                         *tempGrantManager
+	softPresence                      *NATSSubscriber
 	afterVoiceAdmissionPrepareForTest func()
 	commitVoiceEffectTxForTest        func(*sql.Tx) error
 	beforeTemporaryGrantForTest       func()
@@ -617,6 +620,27 @@ func (h *Handler) SetPresenceRecheck(p rbac.PresenceRecheck) {
 	h.tempGrant.SetPresenceRecheck(p)
 }
 
+// SetSoftPresenceCleaner wires the shared voice NATSSubscriber so REST
+// soft-presence dismissal and moderation ejection reuse the exact terminal
+// transaction, outbox, and metrics plumbing.
+func (h *Handler) SetSoftPresenceCleaner(s *NATSSubscriber) {
+	h.softPresence = s
+}
+
+func (h *Handler) softPresenceCleaner() *NATSSubscriber {
+	if h.softPresence != nil {
+		return h.softPresence
+	}
+	return &NATSSubscriber{
+		db:        h.db,
+		log:       h.log,
+		hub:       h.hub,
+		nats:      h.nats,
+		redis:     h.redis,
+		tempGrant: h.tempGrant,
+	}
+}
+
 func (h *Handler) serverTier(ctx context.Context, serverID string) string {
 	if h.serverTiers != nil {
 		return h.serverTiers.GetServerTier(ctx, serverID)
@@ -635,17 +659,44 @@ func (h *Handler) respondVoiceGuardTxError(c *gin.Context, guardErr error, gener
 
 // Participant represents a user currently in a voice channel.
 type Participant struct {
-	UserID          string `json:"user_id"`
-	Username        string `json:"username"`
-	DisplayName     string `json:"display_name,omitempty"`
-	AvatarURL       string `json:"avatar_url,omitempty"`
-	IsMuted         bool   `json:"is_muted"`
-	IsDeafened      bool   `json:"is_deafened"`
-	IsVideoOn       bool   `json:"is_video_on"`
-	IsScreenSharing bool   `json:"is_screen_sharing"`
-	JoinedAt        string `json:"joined_at"`
-	ServerMuted     bool   `json:"server_muted"`
-	ServerDeafened  bool   `json:"server_deafened"`
+	UserID              string     `json:"user_id"`
+	Username            string     `json:"username"`
+	DisplayName         string     `json:"display_name,omitempty"`
+	AvatarURL           string     `json:"avatar_url,omitempty"`
+	IsMuted             bool       `json:"is_muted"`
+	IsDeafened          bool       `json:"is_deafened"`
+	IsVideoOn           bool       `json:"is_video_on"`
+	IsScreenSharing     bool       `json:"is_screen_sharing"`
+	JoinedAt            string     `json:"joined_at"`
+	ServerMuted         bool       `json:"server_muted"`
+	ServerDeafened      bool       `json:"server_deafened"`
+	ConnectionState     string     `json:"connection_state"`
+	DisconnectedAt      *time.Time `json:"disconnected_at,omitempty"`
+	DisconnectExpiresAt *time.Time `json:"disconnect_expires_at,omitempty"`
+	EventTsUs           int64      `json:"event_ts_us"`
+}
+
+func applyParticipantSoftPresenceMetadata(
+	p *Participant,
+	disconnectedAt, disconnectExpiresAt sql.NullTime,
+	lifecycleEventAt time.Time,
+) {
+	if disconnectedAt.Valid {
+		p.ConnectionState = "soft_disconnected"
+		disc := disconnectedAt.Time.UTC()
+		p.DisconnectedAt = &disc
+		if disconnectExpiresAt.Valid {
+			exp := disconnectExpiresAt.Time.UTC()
+			p.DisconnectExpiresAt = &exp
+		}
+	} else {
+		p.ConnectionState = "connected"
+		p.DisconnectedAt = nil
+		p.DisconnectExpiresAt = nil
+	}
+	if !lifecycleEventAt.IsZero() {
+		p.EventTsUs = lifecycleEventAt.UTC().UnixMicro()
+	}
 }
 
 // GetParticipants returns all users currently in a voice channel.
@@ -698,16 +749,19 @@ func (h *Handler) GetParticipants(c *gin.Context) {
 		return
 	}
 
-	// Fetch voice participants with user details and server enforcement flags
+	// Fetch voice participants with user details, server enforcement flags, and
+	// soft-presence metadata, excluding expired soft-disconnects before the 2s reaper runs.
 	rows, err := h.db.Query(`
 		SELECT vp.user_id, u.username, COALESCE(u.display_name, ''), COALESCE(u.avatar_url, ''),
 		       vp.is_muted, vp.is_deafened, vp.is_video_on, vp.is_screen_sharing, vp.joined_at,
-		       sm.server_muted, sm.server_deafened
+		       sm.server_muted, sm.server_deafened,
+		       vp.disconnected_at, vp.disconnect_expires_at, vp.lifecycle_event_at
 		FROM voice_participants vp
 		INNER JOIN users u ON u.id = vp.user_id
 		INNER JOIN channels c ON c.id = vp.channel_id
 		INNER JOIN server_members sm ON sm.server_id = c.server_id AND sm.user_id = vp.user_id
 		WHERE vp.channel_id = $1
+		  AND (vp.disconnected_at IS NULL OR vp.disconnect_expires_at > clock_timestamp())
 		ORDER BY vp.joined_at ASC
 	`, channelID)
 	if err != nil {
@@ -723,16 +777,23 @@ func (h *Handler) GetParticipants(c *gin.Context) {
 
 	participants := []Participant{}
 	for rows.Next() {
-		var p Participant
+		var (
+			p                   Participant
+			disconnectedAt      sql.NullTime
+			disconnectExpiresAt sql.NullTime
+			lifecycleEventAt    time.Time
+		)
 		if err := rows.Scan(
 			&p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL,
 			&p.IsMuted, &p.IsDeafened, &p.IsVideoOn, &p.IsScreenSharing, &p.JoinedAt,
 			&p.ServerMuted, &p.ServerDeafened,
+			&disconnectedAt, &disconnectExpiresAt, &lifecycleEventAt,
 		); err != nil {
 			h.log.Error("Failed to scan voice participant", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchParticipants})
 			return
 		}
+		applyParticipantSoftPresenceMetadata(&p, disconnectedAt, disconnectExpiresAt, lifecycleEventAt)
 		participants = append(participants, p)
 	}
 	if err := rows.Err(); err != nil {
@@ -742,6 +803,58 @@ func (h *Handler) GetParticipants(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"participants": participants})
+}
+
+func (h *Handler) reapExpiredSoftPresenceBeforeJoin(c *gin.Context, userID string) bool {
+	userUUID, parseErr := uuid.Parse(userID)
+	if parseErr != nil || userUUID == uuid.Nil {
+		return true
+	}
+	if _, reapErr := h.softPresenceCleaner().reapExpiredSoftDisconnectedServerVoiceForUser(
+		c.Request.Context(), userUUID,
+	); reapErr != nil {
+		h.log.Error("voice join: expired soft-presence cleanup failed",
+			"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", reapErr))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
+		return false
+	}
+	return true
+}
+
+func (h *Handler) resolveVoiceJoinTiers(
+	ctx context.Context,
+	userID, preflightServerID string,
+) (string, string) {
+	userTier := entitlements.TierFree
+	if h.entCache != nil {
+		userTier = h.entCache.GetTier(ctx, userID)
+	}
+	return userTier, h.serverTier(ctx, preflightServerID)
+}
+
+type voiceJoinFinalizeParams struct {
+	tx                *sql.Tx
+	isMediaHop        bool
+	preflightServerID string
+	channelID         string
+	userID            string
+	admission         voiceJoinAdmission
+	authorization     voiceJoinAuthorization
+}
+
+func (h *Handler) finalizeVoiceJoinAuthorizationTx(
+	c *gin.Context,
+	params voiceJoinFinalizeParams,
+) (voiceJoinAuthorization, int64, bool) {
+	if params.isMediaHop && params.admission.Activate {
+		return h.completeActivatedVoiceAdmission(
+			c, params.tx, params.preflightServerID, params.channelID, params.userID, params.admission,
+		)
+	}
+	revision, committed := h.commitVoiceJoinAuthorization(
+		c, params.tx, params.isMediaHop, params.channelID, params.userID, params.admission, params.authorization,
+	)
+	return params.authorization, revision, committed
 }
 
 // AuthorizeJoin checks that a user can join a voice channel and returns
@@ -761,14 +874,16 @@ func (h *Handler) AuthorizeJoin(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// Finalize any expired soft-disconnect slot (and its held move_granted
+	// override) BEFORE running RBAC/temp-grant authorization so a post-deadline
+	// reconnect can never ride an expired temp grant while waiting for the 2s reaper.
+	if !h.reapExpiredSoftPresenceBeforeJoin(c, userID) {
+		return
+	}
 	// Both resolvers may read through to Postgres. Do that before acquiring the
 	// credential and visibility fences so a cold cache cannot lease a second
 	// pool connection while the authorization transaction owns the first.
-	userTier := entitlements.TierFree
-	if h.entCache != nil {
-		userTier = h.entCache.GetTier(c.Request.Context(), userID)
-	}
-	serverTier := h.serverTier(c.Request.Context(), preflightServerID)
+	userTier, serverTier := h.resolveVoiceJoinTiers(c.Request.Context(), userID, preflightServerID)
 
 	// The credential guard owns the users row until the authoritative channel,
 	// membership, and permission decision has been made. Committing it before
@@ -800,6 +915,21 @@ func (h *Handler) AuthorizeJoin(c *gin.Context) {
 		return
 	}
 
+	var completed bool
+	var authorizationRevision int64
+	authorization, authorizationRevision, completed = h.finalizeVoiceJoinAuthorizationTx(c, voiceJoinFinalizeParams{
+		tx:                tx,
+		isMediaHop:        isMediaHop,
+		preflightServerID: preflightServerID,
+		channelID:         channelID,
+		userID:            userID,
+		admission:         admission,
+		authorization:     authorization,
+	})
+	if !completed {
+		return
+	}
+	channelID = authorization.channelID
 	// Resolve the server's Mach tier once and reuse it for both the media
 	// entitlement and the room-cap tier below: same serverID and request
 	// context, so the result is identical, and once #1556 makes serverTier a
@@ -816,22 +946,6 @@ func (h *Handler) AuthorizeJoin(c *gin.Context) {
 	// for wire stability. DMs do NOT carry this field (see dm/handlers.go) — there
 	// the media-plane derives the cap from the max present-participant tier.
 	mediaEnt, roomOwnerTier := resolveVoiceJoinMediaEntitlements(userTier, serverTier, authorization.audioQualityTier)
-	var authorizationRevision int64
-	if isMediaHop && admission.Activate {
-		var completed bool
-		authorization, authorizationRevision, completed = h.completeActivatedVoiceAdmission(c, tx, preflightServerID, channelID, userID, admission)
-		if !completed {
-			return
-		}
-		channelID = authorization.channelID
-		mediaEnt, roomOwnerTier = resolveVoiceJoinMediaEntitlements(userTier, serverTier, authorization.audioQualityTier)
-	} else {
-		var committed bool
-		authorizationRevision, committed = h.commitVoiceJoinAuthorization(c, tx, isMediaHop, channelID, userID, admission, authorization)
-		if !committed {
-			return
-		}
-	}
 
 	h.log.Info("Voice join authorized", "user_id", sanitizeLogValue(userID), "channel_id", sanitizeLogValue(channelID), "server_id", sanitizeLogValue(authorization.serverID), "media_tier", mediaEnt.Tier)
 
@@ -1463,13 +1577,15 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 	}
 	tx, err := h.db.BeginTx(c.Request.Context(), nil)
 	if err != nil {
-		h.log.Error("disconnect: begin transaction", "error", err)
+		h.log.Error("disconnect: begin transaction",
+			"failure_class", "tx_begin", "error_type", fmt.Sprintf("%T", err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
 		return
 	}
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Error("disconnect: rollback", "error", rbErr)
+			h.log.Error("disconnect: rollback",
+				"failure_class", "tx_rollback", "error_type", fmt.Sprintf("%T", rbErr))
 		}
 	}()
 	if !h.guardVoiceModEffectTx(c, tx, ctx, rbac.PermMoveMembers, true, errMsgFailedDisconnectMember) {
@@ -1485,17 +1601,36 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 	// Channel scope (#452 D-M6): sessions in
 	// channels the actor cannot see are dropped; a visible channel without Move
 	// refuses. This is the Move Members decision.
-	specs, err = filterChannelScopedSessionSpecsTx(c.Request.Context(), tx, h.resolver, ctx.serverID, c.GetString("user_id"), rbac.PermMoveMembers, specs)
+	actorID := c.GetString("user_id")
+	specs, err = filterChannelScopedSessionSpecsTx(c.Request.Context(), tx, h.resolver, ctx.serverID, actorID, rbac.PermMoveMembers, specs)
 	if err != nil {
 		h.respondVoiceModAuthorityTxError(c, err, errMsgFailedDisconnectMember, "voice_disconnect_authority_read")
 		return
 	}
-	if len(specs) == 0 {
+	softChannelIDs, err := captureAuthorizedSoftDisconnectedChannelsTx(
+		c.Request.Context(), tx, h.resolver, ctx.serverID, actorID, ctx.targetID, rbac.PermMoveMembers,
+	)
+	if err != nil {
+		h.respondVoiceModAuthorityTxError(c, err, errMsgFailedDisconnectMember, "voice_disconnect_authority_read")
+		return
+	}
+	if len(specs) == 0 && len(softChannelIDs) == 0 {
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgTargetNotInVoice})
 		return
 	}
+	if len(specs) == 0 {
+		// No live SFU socket remains for a soft-disconnected user; release the
+		// read-only transaction before executing the canonical composite terminal
+		// transaction per soft-disconnected channel.
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Error("disconnect: rollback before soft-presence cleanup",
+				"failure_class", "tx_rollback", "error_type", fmt.Sprintf("%T", rbErr))
+		}
+		h.disconnectSoftDisconnectedChannels(c, ctx, actorID, softChannelIDs)
+		return
+	}
 
-	if err := enqueueServerVoiceCommandsTx(c.Request.Context(), tx, specs, c.GetString("user_id")); err != nil {
+	if err := enqueueServerVoiceCommandsTx(c.Request.Context(), tx, specs, actorID); err != nil {
 		if respondVoiceCommandQueueFull(c, err) {
 			return
 		}
@@ -1506,11 +1641,397 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 	// The authority decision and exact delivery obligations share one commit.
 	// A failed or ambiguous commit is not confirmed queue acceptance.
 	if err := h.commitVoiceEffectTx(tx); err != nil {
-		h.log.Error("disconnect: commit transaction", "error", err)
+		h.log.Error("disconnect: commit transaction",
+			"failure_class", "tx_commit", "error_type", fmt.Sprintf("%T", err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
 		return
 	}
+	if len(softChannelIDs) > 0 {
+		h.finalizeSoftDisconnectedChannelsBestEffort(c, ctx, actorID, softChannelIDs)
+	}
 	c.JSON(http.StatusAccepted, gin.H{"message": "Disconnect command queued", "enforcement_status": "queued"})
+}
+
+func captureAuthorizedSoftDisconnectedChannelsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	resolver *rbac.Resolver,
+	serverID, actorID, targetID string,
+	perm rbac.Permission,
+) (authorized []uuid.UUID, returnErr error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT vp.channel_id
+		FROM voice_participants vp
+		INNER JOIN channels c ON c.id = vp.channel_id
+		WHERE c.server_id = $1
+		  AND c.type = 'voice'
+		  AND vp.user_id = $2
+		  AND vp.disconnected_at IS NOT NULL
+		ORDER BY vp.channel_id
+	`, serverID, targetID)
+	if err != nil {
+		return nil, fmt.Errorf("query soft-disconnected server voice channels: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			returnErr = errors.Join(returnErr, fmt.Errorf("close soft-disconnected server voice channels: %w", closeErr))
+		}
+	}()
+	var candidates []uuid.UUID
+	for rows.Next() {
+		var channelID uuid.UUID
+		if scanErr := rows.Scan(&channelID); scanErr != nil {
+			return nil, fmt.Errorf("scan soft-disconnected server voice channel: %w", scanErr)
+		}
+		candidates = append(candidates, channelID)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, fmt.Errorf("iterate soft-disconnected server voice channels: %w", rowsErr)
+	}
+	for _, channelID := range candidates {
+		perms, present, resolveErr := resolveActorVoiceModChannelTx(ctx, tx, resolver, serverID, actorID, channelID.String())
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		if !present || !hasAllPerms(perms, rbac.PermViewVoiceChannels) {
+			continue
+		}
+		if !hasAllPerms(perms, perm) {
+			return nil, errVoiceModPermission
+		}
+		authorized = append(authorized, channelID)
+	}
+	return authorized, nil
+}
+
+func (h *Handler) disconnectSoftDisconnectedChannels(
+	c *gin.Context,
+	mod *voiceModContext,
+	actorID string,
+	channelIDs []uuid.UUID,
+) {
+	serverUUID, err := uuid.Parse(mod.serverID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
+		return
+	}
+	targetUUID, err := uuid.Parse(mod.targetID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
+		return
+	}
+	reqCtx := c.Request.Context()
+	tokenEpoch := middleware.TokenCredentialEpoch(c)
+	cleaner := h.softPresenceCleaner()
+	removedCount := 0
+	for _, channelID := range channelIDs {
+		chID := channelID
+		guard := func(txCtx context.Context, termTx *sql.Tx) error {
+			if guardErr := credepoch.GuardFamilyTx(txCtx, termTx, actorID, tokenEpoch); guardErr != nil {
+				return guardErr
+			}
+			if authErr := revalidateVoiceModAuthorityTx(txCtx, termTx, h.resolver, mod, actorID, rbac.PermMoveMembers, true); authErr != nil {
+				return authErr
+			}
+			return requireActorVoiceChannelPermTx(txCtx, termTx, h.resolver, mod.serverID, actorID, chID.String(), rbac.PermMoveMembers)
+		}
+		removed, finalizeErr := cleaner.finalizeServerVoiceSoftDisconnectGuarded(
+			reqCtx, serverUUID, chID, targetUUID, false, actorID, guard,
+		)
+		if finalizeErr != nil {
+			if errors.Is(finalizeErr, credepoch.ErrEpochMismatch) || errors.Is(finalizeErr, credepoch.ErrBlocked) {
+				h.respondVoiceGuardTxError(c, finalizeErr, errMsgFailedDisconnectMember)
+				return
+			}
+			if isVoiceModAuthorityError(finalizeErr) {
+				h.respondVoiceModAuthorityTxError(c, finalizeErr, errMsgFailedDisconnectMember, "voice_disconnect_authority_read")
+				return
+			}
+			h.log.Error("disconnect: finalize soft-disconnected member",
+				"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", finalizeErr))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
+			return
+		}
+		if removed {
+			removedCount++
+		}
+	}
+	if removedCount == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgTargetNotInVoice})
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{"message": "Disconnect applied", "enforcement_status": "queued"})
+}
+
+func (h *Handler) finalizeSoftDisconnectedChannelsBestEffort(
+	c *gin.Context,
+	mod *voiceModContext,
+	actorID string,
+	channelIDs []uuid.UUID,
+) {
+	serverUUID, err := uuid.Parse(mod.serverID)
+	if err != nil {
+		return
+	}
+	targetUUID, err := uuid.Parse(mod.targetID)
+	if err != nil {
+		return
+	}
+	reqCtx := c.Request.Context()
+	tokenEpoch := middleware.TokenCredentialEpoch(c)
+	cleaner := h.softPresenceCleaner()
+	for _, channelID := range channelIDs {
+		chID := channelID
+		guard := func(txCtx context.Context, termTx *sql.Tx) error {
+			if guardErr := credepoch.GuardFamilyTx(txCtx, termTx, actorID, tokenEpoch); guardErr != nil {
+				return guardErr
+			}
+			if authErr := revalidateVoiceModAuthorityTx(txCtx, termTx, h.resolver, mod, actorID, rbac.PermMoveMembers, true); authErr != nil {
+				return authErr
+			}
+			return requireActorVoiceChannelPermTx(txCtx, termTx, h.resolver, mod.serverID, actorID, chID.String(), rbac.PermMoveMembers)
+		}
+		if _, finalizeErr := cleaner.finalizeServerVoiceSoftDisconnectGuarded(
+			reqCtx, serverUUID, chID, targetUUID, false, actorID, guard,
+		); finalizeErr != nil {
+			h.log.Warn("disconnect: supplemental soft-presence cleanup failed",
+				"failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", finalizeErr))
+		}
+	}
+}
+
+const (
+	softPresenceScopeServerChannel = "server_channel"
+	softPresenceScopeDMCall        = "dm_call"
+
+	errMsgInvalidDismissRequest = "Invalid soft-presence dismiss request"
+	errMsgFailedDismissSoft     = "Failed to dismiss soft-presence"
+	maxSoftPresenceDismissBytes = 4 * 1024
+)
+
+type dismissSoftPresenceRequest struct {
+	Scope          string `json:"scope"`
+	ChannelID      string `json:"channel_id"`
+	ConversationID string `json:"conversation_id"`
+}
+
+type parsedDismissSoftPresenceRequest struct {
+	scope          string
+	channelID      uuid.UUID
+	conversationID uuid.UUID
+}
+
+func decodeDismissSoftPresenceBody(body io.Reader) (dismissSoftPresenceRequest, bool, string) {
+	var req dismissSoftPresenceRequest
+	if body == nil {
+		return req, false, ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxSoftPresenceDismissBytes+1))
+	if err != nil || len(raw) > maxSoftPresenceDismissBytes {
+		return req, false, errMsgInvalidDismissRequest
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return req, false, ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return req, false, errMsgInvalidDismissRequest
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return req, false, errMsgInvalidDismissRequest
+	}
+	return req, true, ""
+}
+
+func applyDismissScopeTarget(
+	rawID, expectedScope, invalidErr, mismatchErr string,
+	parsed *parsedDismissSoftPresenceRequest,
+	assign func(uuid.UUID),
+) string {
+	if rawID == "" {
+		return ""
+	}
+	id, err := uuid.Parse(rawID)
+	if err != nil || id == uuid.Nil {
+		return invalidErr
+	}
+	if parsed.scope != "" && parsed.scope != expectedScope {
+		return mismatchErr
+	}
+	parsed.scope = expectedScope
+	assign(id)
+	return ""
+}
+
+func parseDismissSoftPresenceRequest(body io.Reader) (parsedDismissSoftPresenceRequest, string) {
+	var parsed parsedDismissSoftPresenceRequest
+	req, hasBody, errMsg := decodeDismissSoftPresenceBody(body)
+	if errMsg != "" || !hasBody {
+		return parsed, errMsg
+	}
+	if req.Scope != "" && req.Scope != softPresenceScopeServerChannel && req.Scope != softPresenceScopeDMCall {
+		return parsed, "Invalid scope"
+	}
+	if req.ChannelID != "" && req.ConversationID != "" {
+		return parsed, "Cannot specify both channel_id and conversation_id"
+	}
+	parsed.scope = req.Scope
+	if msg := applyDismissScopeTarget(
+		req.ChannelID, softPresenceScopeServerChannel, errMsgInvalidChannelIDBody, "channel_id does not match scope",
+		&parsed, func(id uuid.UUID) { parsed.channelID = id },
+	); msg != "" {
+		return parsed, msg
+	}
+	if msg := applyDismissScopeTarget(
+		req.ConversationID, softPresenceScopeDMCall, "Invalid conversation_id", "conversation_id does not match scope",
+		&parsed, func(id uuid.UUID) { parsed.conversationID = id },
+	); msg != "" {
+		return parsed, msg
+	}
+	return parsed, ""
+}
+
+type dismissSoftPresenceOutcome struct {
+	dismissed      bool
+	scope          string
+	channelID      uuid.UUID
+	conversationID uuid.UUID
+}
+
+func (h *Handler) handleDismissFinalizeError(c *gin.Context, logMsg string, err error) {
+	if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
+		h.respondVoiceGuardTxError(c, err, errMsgFailedDismissSoft)
+		return
+	}
+	h.log.Error(logMsg, "failure_class", "soft_presence_finalize", "error_type", fmt.Sprintf("%T", err))
+	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
+}
+
+func (h *Handler) dismissServerSoftPresenceForUser(
+	c *gin.Context,
+	cleaner *NATSSubscriber,
+	userUUID uuid.UUID,
+	req parsedDismissSoftPresenceRequest,
+	credGuard func(context.Context, *sql.Tx) error,
+	outcome *dismissSoftPresenceOutcome,
+) bool {
+	if req.scope != "" && req.scope != softPresenceScopeServerChannel {
+		return true
+	}
+	candidates, lookupErr := cleaner.findOtherSoftDisconnectedServerVoice(c.Request.Context(), userUUID, uuid.Nil)
+	if lookupErr != nil {
+		h.log.Error("dismiss soft-presence: server lookup failed",
+			"failure_class", "soft_presence_lookup", "error_type", fmt.Sprintf("%T", lookupErr))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
+		return false
+	}
+	for _, candidate := range candidates {
+		if req.channelID != uuid.Nil && candidate.channelID != req.channelID {
+			continue
+		}
+		removed, finalizeErr := cleaner.finalizeServerVoiceSoftDisconnectGuarded(
+			c.Request.Context(), candidate.serverID, candidate.channelID, userUUID, false, "", credGuard,
+		)
+		if finalizeErr != nil {
+			h.handleDismissFinalizeError(c, "dismiss soft-presence: server finalize failed", finalizeErr)
+			return false
+		}
+		if removed && !outcome.dismissed {
+			outcome.dismissed = true
+			outcome.scope = softPresenceScopeServerChannel
+			outcome.channelID = candidate.channelID
+		}
+	}
+	return true
+}
+
+func (h *Handler) dismissPrivateSoftPresenceForUser(
+	c *gin.Context,
+	cleaner *NATSSubscriber,
+	userUUID uuid.UUID,
+	req parsedDismissSoftPresenceRequest,
+	credGuard func(context.Context, *sql.Tx) error,
+	outcome *dismissSoftPresenceOutcome,
+) bool {
+	if req.scope != "" && req.scope != softPresenceScopeDMCall {
+		return true
+	}
+	dmCandidates, lookupErr := cleaner.findOtherSoftDisconnectedDMVoice(c.Request.Context(), userUUID, uuid.Nil)
+	if lookupErr != nil {
+		h.log.Error("dismiss soft-presence: private lookup failed",
+			"failure_class", "soft_presence_lookup", "error_type", fmt.Sprintf("%T", lookupErr))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDismissSoft})
+		return false
+	}
+	for _, convID := range dmCandidates {
+		if req.conversationID != uuid.Nil && convID != req.conversationID {
+			continue
+		}
+		removed, finalizeErr := cleaner.finalizePrivateVoiceSoftDisconnectGuarded(
+			c.Request.Context(), convID, userUUID, false, credGuard,
+		)
+		if finalizeErr != nil {
+			h.handleDismissFinalizeError(c, "dismiss soft-presence: private finalize failed", finalizeErr)
+			return false
+		}
+		if removed && !outcome.dismissed {
+			outcome.dismissed = true
+			outcome.scope = softPresenceScopeDMCall
+			outcome.conversationID = convID
+		}
+	}
+	return true
+}
+
+// DismissSoftPresence ejects the authenticated caller's soft-disconnected
+// voice participant row (never touching an active session), revoking any held
+// temporary SBAC override and rotating channel keys atomically for server VCs.
+//
+// POST /api/v1/voice/soft-presence/dismiss
+func (h *Handler) DismissSoftPresence(c *gin.Context) {
+	userID := c.GetString("user_id")
+	userUUID, err := uuid.Parse(userID)
+	if err != nil || userUUID == uuid.Nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": authRequiredMessage})
+		return
+	}
+	req, errMsg := parseDismissSoftPresenceRequest(c.Request.Body)
+	if errMsg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
+		return
+	}
+
+	tokenEpoch := middleware.TokenCredentialEpoch(c)
+	credGuard := func(txCtx context.Context, tx *sql.Tx) error {
+		return credepoch.GuardFamilyTx(txCtx, tx, userID, tokenEpoch)
+	}
+	cleaner := h.softPresenceCleaner()
+	var outcome dismissSoftPresenceOutcome
+	if !h.dismissServerSoftPresenceForUser(c, cleaner, userUUID, req, credGuard, &outcome) {
+		return
+	}
+	if !h.dismissPrivateSoftPresenceForUser(c, cleaner, userUUID, req, credGuard, &outcome) {
+		return
+	}
+	if !outcome.dismissed {
+		c.JSON(http.StatusOK, gin.H{"dismissed": false})
+		return
+	}
+	if outcome.scope == softPresenceScopeServerChannel {
+		c.JSON(http.StatusOK, gin.H{
+			"dismissed":  true,
+			"scope":      softPresenceScopeServerChannel,
+			"channel_id": outcome.channelID.String(),
+		})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"dismissed":       true,
+		"scope":           softPresenceScopeDMCall,
+		"conversation_id": outcome.conversationID.String(),
+	})
 }
 
 // --- Moderator temp-grant revoke (#487 Scope C) ---
@@ -1569,7 +2090,7 @@ func (h *Handler) RevokeTempAccess(c *gin.Context) {
 	if !h.preflightRevokeChannelScope(c, ctx.serverID, actorID, req.ChannelID) {
 		return
 	}
-	removed, err := h.tempGrant.revokeTemporaryChannelAccessWithCredential(
+	removed, softTerminalOpID, err := h.tempGrant.revokeTemporaryChannelAccessWithSoftCleanup(
 		reqCtx, ctx.serverID, req.ChannelID, ctx.targetID,
 		temporaryGrantAuthorization{
 			actorID:         actorID,
@@ -1596,6 +2117,13 @@ func (h *Handler) RevokeTempAccess(c *gin.Context) {
 		h.log.Error("temp-access revoke", "error", err, "channel_id", req.ChannelID, "target_id", ctx.targetID, "server_id", ctx.serverID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRevokeTempAccess})
 		return
+	}
+	if removed && softTerminalOpID != uuid.Nil {
+		channelUUID, chErr := uuid.Parse(req.ChannelID)
+		targetUUID, tgtErr := uuid.Parse(ctx.targetID)
+		if chErr == nil && tgtErr == nil {
+			h.softPresenceCleaner().drainSoftPresenceServerTerminalOutbox(reqCtx, channelUUID, targetUUID, softTerminalOpID)
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{"revoked": removed})

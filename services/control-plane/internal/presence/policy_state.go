@@ -25,7 +25,8 @@ func loadServerVoiceState(
 		FROM channels c
 		JOIN servers s ON s.id = c.server_id
 		JOIN server_members sm ON sm.server_id = c.server_id AND sm.user_id = $3
-		JOIN voice_participants vp ON vp.channel_id = c.id AND vp.user_id = $3
+		JOIN voice_participants vp
+		  ON vp.channel_id = c.id AND vp.user_id = $3 AND vp.disconnected_at IS NULL
 		WHERE c.server_id = $1 AND c.id = $2 AND c.type = 'voice'
 	`, input.Context.ServerID, input.Context.ChannelID, senderID).Scan(
 		&state.channelName,
@@ -97,6 +98,7 @@ func loadPrivateCallParticipants(
 		LEFT JOIN dm_participants dp
 		  ON dp.conversation_id = vp.conversation_id AND dp.user_id = vp.user_id
 		WHERE vp.conversation_id = $1
+		  AND vp.disconnected_at IS NULL
 		ORDER BY vp.user_id
 		LIMIT $2
 	`, conversationID, maxPrivateCallParticipants+1)

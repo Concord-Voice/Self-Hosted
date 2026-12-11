@@ -2,6 +2,7 @@ import type { Server, Socket } from 'socket.io';
 import type { Participant, Room, RoomManager } from './roomManager.js';
 import { handleForceDisconnect, type ForceDisconnectIO } from './forceDisconnect.js';
 import type { EmitSecurityEvent } from './securityEvent.js';
+import type { VoiceDisconnectKind } from './disconnectClassification.js';
 import { decodeVoiceCommand, isVersionedVoiceCommand, type VoiceCommand } from './voiceCommand.js';
 
 export type DispatchResult = 'applied' | 'already_complete' | 'target_absent';
@@ -428,7 +429,8 @@ export class VoiceCommandDispatcher {
             roomId,
             command.userId,
             captured.participant.socketId,
-            captured.participant.voiceEnforcementSessionGeneration
+            captured.participant.voiceEnforcementSessionGeneration,
+            'forced'
           );
         }
         return manager.removeProvisionalParticipantForEnforcement(
@@ -438,7 +440,13 @@ export class VoiceCommandDispatcher {
           captured.participant.voiceEnforcementSessionGeneration
         );
       },
-      leaveRoomIfSocketOwned: async () => {
+      leaveRoomIfSocketOwned: async (
+        _roomId: string,
+        _userId: string,
+        _socketId: string,
+        _sessionGeneration?: string,
+        disconnectKind: VoiceDisconnectKind = 'forced'
+      ) => {
         await this.options.ensureAuthority();
         if (
           manager.getRoom(roomId) !== captured.room ||
@@ -449,7 +457,8 @@ export class VoiceCommandDispatcher {
           roomId,
           command.userId,
           captured.participant.socketId,
-          captured.participant.voiceEnforcementSessionGeneration
+          captured.participant.voiceEnforcementSessionGeneration,
+          disconnectKind
         );
       },
     };
@@ -469,7 +478,13 @@ export class VoiceCommandDispatcher {
                       }),
                     disconnect: (close) =>
                       active.fanout.push(() => {
-                        if (this.socketCurrent(command, captured)) delayedSocket.disconnect(close);
+                        if (this.socketCurrent(command, captured)) {
+                          if (delayedSocket.data && typeof delayedSocket.data === 'object') {
+                            (delayedSocket.data as { forcedDisconnect?: boolean }).forcedDisconnect =
+                              true;
+                          }
+                          delayedSocket.disconnect(close);
+                        }
                       }),
                   },
                 ],

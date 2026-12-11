@@ -40,7 +40,7 @@ import {
   FriendRequestAcceptedSchema,
   FriendRemovedSchema,
   FriendCodeClaimedSchema,
-  // Voice (8)
+  // Voice (9)
   VoiceStateUpdateSchema,
   VoiceMoveSchema,
   ChannelAccessRevokedSchema,
@@ -49,6 +49,7 @@ import {
   DMVoiceCallCanceledSchema,
   DMVoiceCallDeclinedSchema,
   DMVoiceCallTimedOutSchema,
+  VoiceRosterSnapshotSchema,
   // Presence (5)
   PresenceSchema,
   PresenceSnapshotSchema,
@@ -688,7 +689,7 @@ describe('ws-events schemas — happy path (one per event)', () => {
     expect(result.success).toBe(true);
   });
 
-  // ──────────── Voice (2) ──────────────────────────────────────────────
+  // ──────────── Voice (9) ──────────────────────────────────────────────
 
   it('VoiceStateUpdateSchema accepts a canonical voice-state envelope', () => {
     const result = VoiceStateUpdateSchema.safeParse({
@@ -700,6 +701,74 @@ describe('ws-events schemas — happy path (one per event)', () => {
       },
     });
     expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.data.avatar_url).toBeUndefined();
+      expect(result.data.data.connection_state).toBeUndefined();
+      expect(result.data.data.event_ts_us).toBeUndefined();
+      expect(result.data.data.reclaimed).toBeUndefined();
+    }
+  });
+
+  it('VoiceStateUpdateSchema accepts soft_disconnected and all additive v2 fields', () => {
+    const result = VoiceStateUpdateSchema.safeParse({
+      type: 'voice_state_update',
+      data: {
+        channel_id: UUID_A,
+        server_id: UUID_C,
+        action: 'soft_disconnected',
+        user_id: UUID_B,
+        username: 'alice',
+        display_name: 'Alice',
+        avatar_url: `/api/v1/media/avatars/${UUID_B}`,
+        is_muted: true,
+        is_deafened: false,
+        is_video_on: false,
+        is_screen_sharing: false,
+        server_muted: false,
+        server_deafened: false,
+        joined_at: '2026-12-10T20:55:00.000000Z',
+        connection_state: 'soft_disconnected',
+        disconnected_at: '2026-12-10T20:57:00.123456Z',
+        disconnect_expires_at: '2026-12-10T20:58:00.123456Z',
+        reclaimed: false,
+        event_ts_us: 1796936220123456,
+      },
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.data.action).toBe('soft_disconnected');
+      expect(result.data.data.connection_state).toBe('soft_disconnected');
+      expect(result.data.data.event_ts_us).toBe(1796936220123456);
+    }
+  });
+
+  it('VoiceStateUpdateSchema accepts reclaimed join and rejects empty avatar_url', () => {
+    const validReclaim = VoiceStateUpdateSchema.safeParse({
+      type: 'voice_state_update',
+      data: {
+        channel_id: UUID_A,
+        action: 'joined',
+        user_id: UUID_B,
+        avatar_url: null,
+        connection_state: 'connected',
+        disconnected_at: null,
+        disconnect_expires_at: null,
+        reclaimed: true,
+        event_ts_us: 1796936225000000,
+      },
+    });
+    expect(validReclaim.success).toBe(true);
+
+    const invalidAvatar = VoiceStateUpdateSchema.safeParse({
+      type: 'voice_state_update',
+      data: {
+        channel_id: UUID_A,
+        action: 'joined',
+        user_id: UUID_B,
+        avatar_url: '',
+      },
+    });
+    expect(invalidAvatar.success).toBe(false);
   });
 
   it('VoiceMoveSchema accepts a canonical voice-move envelope', () => {
@@ -737,6 +806,51 @@ describe('ws-events schemas — happy path (one per event)', () => {
       },
     });
     expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.data.avatar_url).toBeUndefined();
+      expect(result.data.data.connection_state).toBeUndefined();
+      expect(result.data.data.event_ts_us).toBeUndefined();
+      expect(result.data.data.reclaimed).toBeUndefined();
+    }
+  });
+
+  it('DMVoiceStateUpdateSchema accepts soft_disconnected, all additive v2 fields, and rejects empty avatar_url', () => {
+    const valid = DMVoiceStateUpdateSchema.safeParse({
+      type: 'dm_voice_state_update',
+      data: {
+        conversation_id: UUID_A,
+        action: 'soft_disconnected',
+        user_id: UUID_B,
+        username: 'bob',
+        display_name: 'Bob',
+        call_id: UUID_C,
+        avatar_url: `/api/v1/media/avatars/${UUID_B}`,
+        is_muted: false,
+        is_deafened: true,
+        is_video_on: false,
+        is_screen_sharing: false,
+        server_muted: false,
+        server_deafened: false,
+        joined_at: '2026-12-10T20:55:00.000000Z',
+        connection_state: 'soft_disconnected',
+        disconnected_at: '2026-12-10T20:57:00.123456Z',
+        disconnect_expires_at: '2026-12-10T20:58:00.123456Z',
+        reclaimed: true,
+        event_ts_us: 1796936220123456,
+      },
+    });
+    expect(valid.success).toBe(true);
+
+    const invalidAvatar = DMVoiceStateUpdateSchema.safeParse({
+      type: 'dm_voice_state_update',
+      data: {
+        conversation_id: UUID_A,
+        action: 'joined',
+        user_id: UUID_B,
+        avatar_url: '',
+      },
+    });
+    expect(invalidAvatar.success).toBe(false);
   });
 
   // #4179: call_id scopes a terminal event to the call it belongs to.
@@ -2705,10 +2819,10 @@ describe('Server role events (#2359)', () => {
     }
   });
 
-  it('WebSocketEventSchema has exactly 85 members', () => {
+  it('WebSocketEventSchema has exactly 86 members', () => {
     // Pins the count quoted in [internal]rules/frontend.md and in the ws-events.ts
     // header, so a future addition cannot silently drift the docs.
-    expect(WebSocketEventSchema.options).toHaveLength(85);
+    expect(WebSocketEventSchema.options).toHaveLength(86);
   });
 });
 
@@ -2887,5 +3001,313 @@ describe('Wing seat events (#2033 PR-5)', () => {
         data: { expires_at: '2026-10-31T00:00:00Z' },
       }).success
     ).toBe(false);
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════
+// Voice roster v2 snapshot & soft-presence
+// ════════════════════════════════════════════════════════════════════════
+
+describe('VoiceRosterSnapshotSchema', () => {
+  const CONNECTED_PARTICIPANT = {
+    user_id: UUID_A,
+    username: 'alice',
+    display_name: 'Alice',
+    avatar_url: `/api/v1/media/avatars/${UUID_A}`,
+    is_muted: false,
+    is_deafened: false,
+    is_video_on: false,
+    is_screen_sharing: false,
+    server_muted: false,
+    server_deafened: false,
+    joined_at: '2026-12-10T20:55:00.000000Z',
+    connection_state: 'connected' as const,
+    disconnected_at: null,
+    disconnect_expires_at: null,
+    event_ts_us: 1796936100000000,
+  };
+
+  const SOFT_DISCONNECTED_PARTICIPANT = {
+    user_id: UUID_B,
+    username: 'bob',
+    display_name: null,
+    avatar_url: null,
+    is_muted: true,
+    is_deafened: false,
+    is_video_on: false,
+    is_screen_sharing: false,
+    server_muted: false,
+    server_deafened: false,
+    joined_at: '2026-12-10T20:55:00.000000Z',
+    connection_state: 'soft_disconnected' as const,
+    disconnected_at: '2026-12-10T20:57:00.123456Z',
+    disconnect_expires_at: '2026-12-10T20:58:00.123456Z',
+    event_ts_us: 1796936220123456,
+  };
+
+  it('parses server_channels, dm_calls, and server_channel self_soft_disconnect via union', () => {
+    const payload = {
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {
+          [UUID_C]: {
+            server_id: UUID_A,
+            participants: [CONNECTED_PARTICIPANT, SOFT_DISCONNECTED_PARTICIPANT],
+          },
+        },
+        dm_calls: {
+          [UUID_B]: {
+            call_id: UUID_C,
+            is_group: false,
+            participants: [CONNECTED_PARTICIPANT],
+          },
+        },
+        self_soft_disconnect: {
+          scope: 'server_channel',
+          server_id: UUID_A,
+          server_name: 'Ops',
+          channel_id: UUID_C,
+          channel_name: 'Standup',
+          disconnected_at: '2026-12-10T20:57:00.123456Z',
+          disconnect_expires_at: '2026-12-10T20:58:00.123456Z',
+        },
+      },
+    };
+
+    const direct = VoiceRosterSnapshotSchema.safeParse(payload);
+    expect(direct.success).toBe(true);
+
+    const routed = WebSocketEventSchema.safeParse(payload);
+    expect(routed.success).toBe(true);
+    if (routed.success) {
+      expect(routed.data.type).toBe('voice_roster_snapshot');
+    }
+  });
+
+  it('parses dm_call self_soft_disconnect with nullable conversation_name and call_id', () => {
+    const withNames = VoiceRosterSnapshotSchema.safeParse({
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {},
+        dm_calls: {
+          [UUID_B]: {
+            call_id: null,
+            is_group: true,
+            participants: [CONNECTED_PARTICIPANT],
+          },
+        },
+        self_soft_disconnect: {
+          scope: 'dm_call',
+          conversation_id: UUID_B,
+          conversation_name: 'Design Sync',
+          is_group: true,
+          call_id: UUID_C,
+          disconnected_at: '2026-12-10T20:57:00.123456Z',
+          disconnect_expires_at: '2026-12-10T20:58:00.123456Z',
+        },
+      },
+    });
+    expect(withNames.success).toBe(true);
+
+    const withNulls = VoiceRosterSnapshotSchema.safeParse({
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {},
+        dm_calls: {},
+        self_soft_disconnect: {
+          scope: 'dm_call',
+          conversation_id: UUID_B,
+          conversation_name: null,
+          is_group: false,
+          call_id: null,
+          disconnected_at: '2026-12-10T20:57:00.123456Z',
+          disconnect_expires_at: '2026-12-10T20:58:00.123456Z',
+        },
+      },
+    });
+    expect(withNulls.success).toBe(true);
+  });
+
+  it('parses null and omitted self_soft_disconnect', () => {
+    const withNull = VoiceRosterSnapshotSchema.safeParse({
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {},
+        dm_calls: {},
+        self_soft_disconnect: null,
+      },
+    });
+    expect(withNull.success).toBe(true);
+
+    const withOmitted = VoiceRosterSnapshotSchema.safeParse({
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {},
+        dm_calls: {},
+      },
+    });
+    expect(withOmitted.success).toBe(true);
+    if (withOmitted.success) {
+      expect(withOmitted.data.data.self_soft_disconnect).toBeUndefined();
+    }
+  });
+
+  it('rejects empty string avatar_url on snapshot participants', () => {
+    const result = VoiceRosterSnapshotSchema.safeParse({
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {
+          [UUID_C]: {
+            server_id: UUID_A,
+            participants: [
+              {
+                ...CONNECTED_PARTICIPANT,
+                avatar_url: '',
+              },
+            ],
+          },
+        },
+        dm_calls: {},
+        self_soft_disconnect: null,
+      },
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues.some((issue) => issue.path.includes('avatar_url'))).toBe(true);
+    }
+  });
+
+  it('rejects unknown connection_state and unknown self_soft_disconnect scope', () => {
+    const badState = VoiceRosterSnapshotSchema.safeParse({
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {
+          [UUID_C]: {
+            server_id: UUID_A,
+            participants: [
+              {
+                ...CONNECTED_PARTICIPANT,
+                connection_state: 'ghosted',
+              },
+            ],
+          },
+        },
+        dm_calls: {},
+        self_soft_disconnect: null,
+      },
+    });
+    expect(badState.success).toBe(false);
+
+    const badScope = VoiceRosterSnapshotSchema.safeParse({
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {},
+        dm_calls: {},
+        self_soft_disconnect: {
+          scope: 'stage_channel',
+          channel_id: UUID_C,
+          disconnected_at: '2026-12-10T20:57:00.123456Z',
+          disconnect_expires_at: '2026-12-10T20:58:00.123456Z',
+        },
+      },
+    });
+    expect(badScope.success).toBe(false);
+  });
+
+  it('aligns display_name nullable+optional on voice_state_update and dm_voice_state_update and enforces string/collection max bounds', () => {
+    const nullDisplayServer = WebSocketEventSchema.safeParse({
+      type: 'voice_state_update',
+      data: {
+        channel_id: UUID_C,
+        action: 'joined',
+        user_id: UUID_B,
+        username: 'bob',
+        display_name: null,
+      },
+    });
+    expect(nullDisplayServer.success).toBe(true);
+
+    const nullDisplayDM = WebSocketEventSchema.safeParse({
+      type: 'dm_voice_state_update',
+      data: {
+        conversation_id: UUID_C,
+        action: 'joined',
+        user_id: UUID_B,
+        username: 'bob',
+        display_name: null,
+      },
+    });
+    expect(nullDisplayDM.success).toBe(true);
+
+    const oversizedDisplayName = WebSocketEventSchema.safeParse({
+      type: 'voice_state_update',
+      data: {
+        channel_id: UUID_C,
+        action: 'joined',
+        user_id: UUID_B,
+        username: 'bob',
+        display_name: 'x'.repeat(129),
+      },
+    });
+    expect(oversizedDisplayName.success).toBe(false);
+
+    const oversizedServerName = VoiceRosterSnapshotSchema.safeParse({
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {},
+        dm_calls: {},
+        self_soft_disconnect: {
+          scope: 'server_channel',
+          server_id: UUID_A,
+          server_name: 'S'.repeat(201),
+          channel_id: UUID_C,
+          channel_name: 'Voice',
+          disconnected_at: '2026-12-10T20:57:00.123456Z',
+          disconnect_expires_at: '2026-12-10T20:58:00.123456Z',
+        },
+      },
+    });
+    expect(oversizedServerName.success).toBe(false);
+
+    const atMaxParticipants = VoiceRosterSnapshotSchema.safeParse({
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {
+          [UUID_C]: {
+            server_id: UUID_A,
+            participants: Array.from({ length: 1000 }, () => CONNECTED_PARTICIPANT),
+          },
+        },
+        dm_calls: {},
+        self_soft_disconnect: null,
+      },
+    });
+    expect(atMaxParticipants.success).toBe(true);
+
+    const tooManyParticipants = VoiceRosterSnapshotSchema.safeParse({
+      type: 'voice_roster_snapshot',
+      data: {
+        snapshot_ts_us: 1796936224123456,
+        server_channels: {
+          [UUID_C]: {
+            server_id: UUID_A,
+            participants: Array.from({ length: 1001 }, () => CONNECTED_PARTICIPANT),
+          },
+        },
+        dm_calls: {},
+        self_soft_disconnect: null,
+      },
+    });
+    expect(tooManyParticipants.success).toBe(false);
   });
 });

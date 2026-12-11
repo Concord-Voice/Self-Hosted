@@ -18,6 +18,10 @@ import {
   type ForceDisconnectOptions,
   type ForceDisconnectRoomManager,
 } from '../src/lib/forceDisconnect.js';
+import {
+  classifySocketDisconnectReason,
+  isForcedDisconnectForSocketData,
+} from '../src/lib/disconnectClassification.js';
 import { logger } from '../src/lib/logger.js';
 import { releaseVoiceEnforcementSession } from '../src/lib/voiceEnforcementSession.js';
 import {
@@ -119,7 +123,13 @@ describe('handleForceDisconnect (#487 P3)', () => {
     });
     expect(disconnect).toHaveBeenCalledWith(true);
     // Reuses RoomManager.leaveRoom for authoritative teardown (emits user-left -> voice.left).
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
   });
 
   it('is a no-op when the user is not in the room (idempotent)', async () => {
@@ -235,7 +245,7 @@ describe('handleForceDisconnect (#487 P3)', () => {
     expect(
       leaveRoomIfSocketOwned,
       'a matching call revocation must evict the participant'
-    ).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    ).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined, 'forced');
     expect(disconnect).toHaveBeenCalledWith(true);
 
     const { rm: unscopedRM, leaveRoomIfSocketOwned: unscopedLeave } = makeRoomManager({
@@ -291,7 +301,13 @@ describe('handleForceDisconnect (#487 P3)', () => {
 
     await handleForceDisconnect(rm, io, CHANNEL_ID, USER_ID, undefined, REVOKED);
 
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
   });
 
   it('disconnects and silently removes an in-flight DM candidate (#2407)', async () => {
@@ -333,7 +349,13 @@ describe('handleForceDisconnect (#487 P3)', () => {
       pendingSocketId,
       undefined
     );
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
   });
 
   it('tears down exact admitted state before synchronous socket disconnect cleanup (#2407)', async () => {
@@ -433,7 +455,13 @@ describe('handleForceDisconnect (#487 P3)', () => {
 
     await handleForceDisconnect(rm, io, CHANNEL_ID, USER_ID, emit, REVOKED);
 
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
     expect(disconnect).toHaveBeenCalledWith(true);
     expect(emit).toHaveBeenCalledTimes(1);
     expect(emit).toHaveBeenCalledWith(
@@ -508,7 +536,13 @@ describe('handleForceDisconnect (#487 P3)', () => {
         REVOKED
       )
     ).resolves.toBeUndefined();
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
   });
 });
 
@@ -527,7 +561,13 @@ describe('handleForceDisconnect reasons (#2153)', () => {
       ['force-disconnect', { channelId: CHANNEL_ID, reason: 'media_policy', retryAfterSec: 900 }],
     ]);
     expect(disconnect).toHaveBeenCalledWith(true);
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
   });
 
   it('closes only the exact unmeterable send transport without an abuse cooldown', async () => {
@@ -552,7 +592,13 @@ describe('handleForceDisconnect reasons (#2153)', () => {
       sendTransportId: 'send-current',
     });
     expect(getParticipant).toHaveBeenCalledWith(CHANNEL_ID, USER_ID);
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID, undefined);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
     expect(emit).toHaveBeenCalledWith('force-disconnect', {
       channelId: CHANNEL_ID,
       reason: 'stats_unavailable',
@@ -1153,8 +1199,20 @@ describe('credential-epoch ejection', () => {
       supersededCredentialEpoch,
     });
     expect(removeProvisional).toHaveBeenCalledWith('room-pending', userId, 'socket-pending', undefined);
-    expect(leaveRoom).toHaveBeenCalledWith('room-admitted', userId, 'socket-admitted', undefined);
-    expect(leaveRoom).toHaveBeenCalledWith('room-missing', userId, 'socket-missing', undefined);
+    expect(leaveRoom).toHaveBeenCalledWith(
+      'room-admitted',
+      userId,
+      'socket-admitted',
+      undefined,
+      'forced'
+    );
+    expect(leaveRoom).toHaveBeenCalledWith(
+      'room-missing',
+      userId,
+      'socket-missing',
+      undefined,
+      'forced'
+    );
     expect(sockets.get('socket-pending')?.emit).toHaveBeenCalledWith('force-disconnect', {
       channelId: 'room-pending',
       reason: 'credential_rotated',
@@ -1342,8 +1400,104 @@ describe('credential-epoch ejection', () => {
 
     await expect(handler(command())).resolves.toMatchObject({ ok: true, userId, supersededCredentialEpoch });
     expect(socket.data.voiceEnforcementSession).toBe(successorSession);
+    expect(socket.data.forcedDisconnect).not.toBe(true);
+    expect(
+      classifySocketDisconnectReason('transport close', isForcedDisconnectForSocketData(socket.data))
+    ).toBe('unclean');
     expect(socket.emit).not.toHaveBeenCalled();
     expect(socket.disconnect).not.toHaveBeenCalled();
+  });
+
+  it('scopes pre-await forcedDisconnect marker to captured session so a same-socket successor stays unclean on transport drop (SH-12)', async () => {
+    const oldGeneration = '11111111-1111-4111-8111-111111111111';
+    const successorGeneration = '22222222-2222-4222-8222-222222222222';
+    const oldSession = {
+      sessionGeneration: oldGeneration,
+      nodeBootId: '33333333-3333-4333-8333-333333333333',
+      roomId: CHANNEL_ID,
+      roomKind: 'channel' as const,
+      userId: USER_ID,
+      credentialEpoch: 'epoch-1',
+      socketId: SOCKET_ID,
+    };
+    const successorSession = {
+      ...oldSession,
+      sessionGeneration: successorGeneration,
+    };
+    const socket = {
+      emit: vi.fn(),
+      disconnect: vi.fn(),
+      data: {
+        userId: USER_ID,
+        roomId: CHANNEL_ID,
+        credentialEpoch: 'epoch-1',
+        voiceEnforcementSession: oldSession,
+      } as Record<string, unknown>,
+    };
+    const io: ForceDisconnectIO = {
+      sockets: {
+        sockets: new Map([[SOCKET_ID, socket]]),
+        adapter: { rooms: new Map() },
+      },
+    };
+    let midAwaitOldSessionClassification: string | undefined;
+    const { rm } = makeRoomManager({
+      socketId: SOCKET_ID,
+      voiceEnforcementSessionGeneration: oldGeneration,
+    });
+    vi.mocked(rm.leaveRoomIfSocketOwned).mockImplementation(async () => {
+      // While the old session is still active mid-await, an organic transport drop
+      // MUST still classify as 'forced'.
+      midAwaitOldSessionClassification = classifySocketDisconnectReason(
+        'transport close',
+        isForcedDisconnectForSocketData(socket.data)
+      );
+      // Then a successor session takes over the same socket during the await.
+      socket.data.voiceEnforcementSession = successorSession;
+      return true;
+    });
+
+    await handleForceDisconnect(rm, io, CHANNEL_ID, USER_ID, undefined, REVOKED);
+
+    expect(midAwaitOldSessionClassification).toBe('forced');
+    expect(socket.emit).not.toHaveBeenCalled();
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    expect(socket.data.forcedDisconnect).not.toBe(true);
+    expect(
+      classifySocketDisconnectReason('transport close', isForcedDisconnectForSocketData(socket.data))
+    ).toBe('unclean');
+  });
+
+  it('falls back to forcedDisconnect=true before teardown awaits when captured socket has no sessionGeneration (SH-15)', async () => {
+    const socket = {
+      emit: vi.fn(),
+      disconnect: vi.fn(),
+      data: {
+        userId: USER_ID,
+        roomId: CHANNEL_ID,
+      } as Record<string, unknown>,
+    };
+    const io: ForceDisconnectIO = {
+      sockets: {
+        sockets: new Map([[SOCKET_ID, socket]]),
+        adapter: { rooms: new Map() },
+      },
+    };
+    let midAwaitClassification: string | undefined;
+    const { rm } = makeRoomManager({ socketId: SOCKET_ID });
+    vi.mocked(rm.leaveRoomIfSocketOwned).mockImplementation(async () => {
+      midAwaitClassification = classifySocketDisconnectReason(
+        'transport close',
+        isForcedDisconnectForSocketData(socket.data)
+      );
+      return true;
+    });
+
+    await handleForceDisconnect(rm, io, CHANNEL_ID, USER_ID, undefined, REVOKED);
+
+    expect(midAwaitClassification).toBe('forced');
+    expect(socket.data.forcedDisconnect).toBe(true);
+    expect(socket.disconnect).toHaveBeenCalledWith(true);
   });
 
   it('rejects malformed or same-epoch commands before touching room state', async () => {

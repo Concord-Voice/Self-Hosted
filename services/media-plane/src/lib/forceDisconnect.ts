@@ -114,6 +114,8 @@ export interface ForceDisconnectIO {
           credentialEpoch?: unknown;
           roomId?: unknown;
           voiceEnforcementSession?: VoiceEnforcementSession;
+          forcedDisconnect?: boolean;
+          forcedDisconnectSessionGeneration?: string;
         };
       }
     >;
@@ -235,6 +237,81 @@ function isExactVoiceEnforcementParticipant(
   );
 }
 
+type ForceDisconnectSocket = ReturnType<ForceDisconnectIO['sockets']['sockets']['get']>;
+
+interface ExactVoiceSessionAbsenceCheck {
+  roomManager: VoiceEnforcementSessionRoomManager;
+  session: VoiceEnforcementSession;
+  provisionalExact: boolean;
+  admittedExact: boolean;
+  provisionalSocketId: string | undefined;
+  admittedSocketId: string | undefined;
+  socketPresent: boolean;
+  matchesLocalSession: boolean;
+}
+
+async function resolveExactVoiceSessionAbsence(
+  check: ExactVoiceSessionAbsenceCheck
+): Promise<boolean> {
+  const { roomId, userId, socketId, sessionGeneration } = check.session;
+  if (check.provisionalExact) {
+    return check.roomManager.removeProvisionalParticipantForEnforcement(
+      roomId,
+      userId,
+      socketId,
+      sessionGeneration
+    );
+  }
+  if (check.admittedExact) {
+    return check.roomManager.leaveRoomIfSocketOwned(
+      roomId,
+      userId,
+      socketId,
+      sessionGeneration,
+      'forced'
+    );
+  }
+  const neitherParticipantMatchesSocket =
+    check.provisionalSocketId !== socketId && check.admittedSocketId !== socketId;
+  // Either RoomManager already replaced this exact socket with a successor, or
+  // no local state names it. In both cases the exact durable row is absent.
+  return neitherParticipantMatchesSocket && (check.matchesLocalSession || !check.socketPresent);
+}
+
+interface EnforcedSessionSocketCheck {
+  roomManager: VoiceEnforcementSessionRoomManager;
+  io: ForceDisconnectIO;
+  session: VoiceEnforcementSession;
+  socket: ForceDisconnectSocket;
+  provisionalExact: boolean;
+  locallyOwned: VoiceEnforcementSession | undefined;
+  capturedSocketState: { userId?: unknown; credentialEpoch?: unknown; roomId?: unknown };
+}
+
+function shouldDisconnectEnforcedSessionSocket(
+  check: EnforcedSessionSocketCheck
+): boolean {
+  const { roomManager, io, session, socket } = check;
+  if (!socket || io.sockets.sockets.get(session.socketId) !== socket) return false;
+  const currentAdmitted = roomManager.getParticipant(session.roomId, session.userId);
+  const currentProvisional = roomManager.getProvisionalParticipant(session.roomId, session.userId);
+  const successorOwnsSocket = [currentAdmitted, currentProvisional].some(
+    (current) =>
+      current?.socketId === session.socketId &&
+      current.voiceEnforcementSessionGeneration !== session.sessionGeneration
+  );
+  if (successorOwnsSocket) return false;
+  if (sameVoiceEnforcementSession(socket.data?.voiceEnforcementSession, session)) return true;
+  return (
+    check.provisionalExact &&
+    check.locallyOwned === undefined &&
+    socket.data?.voiceEnforcementSession === undefined &&
+    socket.data?.userId === check.capturedSocketState.userId &&
+    socket.data?.credentialEpoch === check.capturedSocketState.credentialEpoch &&
+    socket.data?.roomId === check.capturedSocketState.roomId
+  );
+}
+
 async function removeExactVoiceEnforcementSession(
   roomManager: VoiceEnforcementSessionRoomManager,
   io: ForceDisconnectIO,
@@ -250,12 +327,13 @@ async function removeExactVoiceEnforcementSession(
   );
   const socket = io.sockets.sockets.get(socketId);
   const locallyOwned = socket?.data?.voiceEnforcementSession;
+  const matchesLocalSession = sameVoiceEnforcementSession(locallyOwned, session);
   const capturedSocketState = {
     userId: socket?.data?.userId,
     credentialEpoch: socket?.data?.credentialEpoch,
     roomId: socket?.data?.roomId,
   };
-  if (socket && !sameVoiceEnforcementSession(locallyOwned, session) && !provisionalExact) {
+  if (socket && !matchesLocalSession && !provisionalExact) {
     return false;
   }
 
@@ -273,59 +351,34 @@ async function removeExactVoiceEnforcementSession(
     return false;
   }
 
-  let terminallyAbsent = false;
-  if (provisionalExact) {
-    terminallyAbsent = await roomManager.removeProvisionalParticipantForEnforcement(
-      roomId,
-      userId,
-      socketId,
-      sessionGeneration
-    );
-  } else if (admittedExact) {
-    terminallyAbsent = await roomManager.leaveRoomIfSocketOwned(
-      roomId,
-      userId,
-      socketId,
-      sessionGeneration
-    );
-  } else if (
-    sameVoiceEnforcementSession(locallyOwned, session) &&
-    provisional?.socketId !== socketId &&
-    admitted?.socketId !== socketId
-  ) {
-    // RoomManager has already replaced this exact socket with a successor;
-    // its old transports were closed by replacement. Disconnect only the
-    // stale socket whose durable identity still matches this command.
-    terminallyAbsent = true;
-  } else if (!socket && provisional?.socketId !== socketId && admitted?.socketId !== socketId) {
-    // No local state names the exact socket. A different successor may be
-    // present under this user, but it is not the durable row being released.
-    terminallyAbsent = true;
+  if (socket?.data && (provisionalExact || admittedExact || matchesLocalSession)) {
+    socket.data.forcedDisconnectSessionGeneration = sessionGeneration;
   }
-
+  const terminallyAbsent = await resolveExactVoiceSessionAbsence({
+    roomManager,
+    session,
+    provisionalExact,
+    admittedExact,
+    provisionalSocketId: provisional?.socketId,
+    admittedSocketId: admitted?.socketId,
+    socketPresent: Boolean(socket),
+    matchesLocalSession,
+  });
   if (!terminallyAbsent) return false;
   await roomManager.awaitNativeTermination(roomId, userId, socketId, sessionGeneration);
-  const currentAdmitted = roomManager.getParticipant(roomId, userId);
-  const currentProvisional = roomManager.getProvisionalParticipant(roomId, userId);
-  const successorOwnsSocket = [currentAdmitted, currentProvisional].some(
-    (current) =>
-      current?.socketId === socketId &&
-      current.voiceEnforcementSessionGeneration !== sessionGeneration
-  );
-  const stillRegisteringCapturedCandidate =
-    provisionalExact &&
-    locallyOwned === undefined &&
-    socket?.data?.voiceEnforcementSession === undefined &&
-    socket?.data?.userId === capturedSocketState.userId &&
-    socket?.data?.credentialEpoch === capturedSocketState.credentialEpoch &&
-    socket?.data?.roomId === capturedSocketState.roomId;
   if (
     socket &&
-    io.sockets.sockets.get(socketId) === socket &&
-    !successorOwnsSocket &&
-    (sameVoiceEnforcementSession(socket.data?.voiceEnforcementSession, session) ||
-      stillRegisteringCapturedCandidate)
+    shouldDisconnectEnforcedSessionSocket({
+      roomManager,
+      io,
+      session,
+      socket,
+      provisionalExact,
+      locallyOwned,
+      capturedSocketState,
+    })
   ) {
+    if (socket.data) socket.data.forcedDisconnect = true;
     socket.emit('force-disconnect', { channelId: roomId, reason: 'authority_revoked' });
     socket.disconnect(true);
   }
@@ -740,6 +793,7 @@ function disconnectCapturedSocket(
   }
   const socket = captured?.socket;
   if (!socket) return;
+  if (socket.data) socket.data.forcedDisconnect = true;
   socket.emit('force-disconnect', payload);
   socket.disconnect(true);
 }
@@ -809,6 +863,7 @@ function sweepStaleSockets(
       continue;
     }
     try {
+      if (socket.data) socket.data.forcedDisconnect = true;
       socket.disconnect(true);
     } catch {
       logger.error('Failed to disconnect stale socket on revocation', { channelId, socketId });
@@ -842,6 +897,67 @@ function sweepStaleSockets(
  * provisional cleanup seams rather than recreating lifecycle logic. Idempotent:
  * a no-op if the user has neither session in the room (already left).
  */
+function markCapturedSocketsForced(
+  capturedSockets: Iterable<{
+    socket: ForceDisconnectSocket;
+    session?: VoiceEnforcementSession;
+    sessionGeneration?: string;
+  }>
+): void {
+  for (const captured of capturedSockets) {
+    if (!captured.socket?.data) continue;
+    const generation = captured.session?.sessionGeneration ?? captured.sessionGeneration;
+    if (generation) {
+      captured.socket.data.forcedDisconnectSessionGeneration = generation;
+    } else {
+      captured.socket.data.forcedDisconnect = true;
+    }
+  }
+}
+
+interface ForceDisconnectTeardownTarget {
+  socketId: string;
+  voiceEnforcementSessionGeneration?: string;
+}
+
+async function teardownExactForceDisconnectSessions(
+  roomManager: ForceDisconnectRoomManager,
+  channelId: string,
+  userId: string,
+  exactParticipant: ForceDisconnectTeardownTarget | undefined,
+  exactProvisional: ForceDisconnectTeardownTarget | undefined
+): Promise<boolean> {
+  let changed = false;
+  if (exactProvisional) {
+    changed = await roomManager.removeProvisionalParticipantForEnforcement(
+      channelId,
+      userId,
+      exactProvisional.socketId,
+      exactProvisional.voiceEnforcementSessionGeneration
+    );
+  }
+  if (exactParticipant) {
+    changed =
+      (await roomManager.leaveRoomIfSocketOwned(
+        channelId,
+        userId,
+        exactParticipant.socketId,
+        exactParticipant.voiceEnforcementSessionGeneration,
+        'forced'
+      )) || changed;
+  }
+  for (const target of [exactProvisional, exactParticipant]) {
+    if (!target) continue;
+    await roomManager.awaitNativeTermination(
+      channelId,
+      userId,
+      target.socketId,
+      target.voiceEnforcementSessionGeneration
+    );
+  }
+  return changed;
+}
+
 export async function handleForceDisconnect(
   roomManager: ForceDisconnectRoomManager,
   io: ForceDisconnectIO,
@@ -861,6 +977,9 @@ export async function handleForceDisconnect(
   );
   if (!exact.valid) return;
   const { participant: exactParticipant, provisional: exactProvisional } = exact;
+  const exactTargets = [exactParticipant, exactProvisional].filter(
+    (target): target is NonNullable<typeof target> => target !== undefined
+  );
   // Captured before the first await below; see captureSweepTargets.
   const sweepTargets = captureSweepTargets(
     roomManager,
@@ -868,83 +987,43 @@ export async function handleForceDisconnect(
     channelId,
     userId,
     options,
-    new Set(
-      [exactParticipant?.socketId, exactProvisional?.socketId].filter(
-        (socketId): socketId is string => socketId !== undefined
-      )
-    )
+    new Set(exactTargets.map((target) => target.socketId))
   );
-  if (!exactParticipant && !exactProvisional) {
+  if (exactTargets.length === 0) {
     sweepStaleSockets(roomManager, io, channelId, userId, sweepTargets);
     await roomManager.awaitNativeTermination(channelId, userId, options.socketId);
     return;
   }
 
-  // Cancel the captured A1 state before disconnecting either socket. Socket.IO
-  // fires the admitted socket's disconnect handler synchronously, so this keeps
-  // its terminal decision correct. The enforcement-specific seam also finalizes
-  // a room that was already pending-only: silently without admitted history, or
-  // through normal terminal lifecycle with history. Exact ownership prevents
-  // this command from deleting a successor session.
   const capturedSockets = new Map(
-    [exactParticipant, exactProvisional]
-      .filter((target) => target !== undefined)
-      .map((target) => {
-        const socket = io.sockets.sockets.get(target.socketId);
-        return [
-          target.socketId,
-          {
-            socket,
-            session: socket?.data?.voiceEnforcementSession,
-            userId: socket?.data?.userId,
-            credentialEpoch: socket?.data?.credentialEpoch,
-            roomId: channelId,
-            sessionGeneration: target.voiceEnforcementSessionGeneration,
-            admissionId: target.admissionId,
-          },
-        ] as const;
-      })
+    exactTargets.map((target) => {
+      const socket = io.sockets.sockets.get(target.socketId);
+      return [
+        target.socketId,
+        {
+          socket,
+          session: socket?.data?.voiceEnforcementSession,
+          userId: socket?.data?.userId,
+          credentialEpoch: socket?.data?.credentialEpoch,
+          roomId: channelId,
+          sessionGeneration: target.voiceEnforcementSessionGeneration,
+          admissionId: target.admissionId,
+        },
+      ] as const;
+    })
   );
-  let changed = false;
-  if (exactProvisional) {
-    changed = await roomManager.removeProvisionalParticipantForEnforcement(
-      channelId,
-      userId,
-      exactProvisional.socketId,
-      exactProvisional.voiceEnforcementSessionGeneration
-    );
-  }
-
-  // Tear down the captured admitted session before force-closing its socket.
-  // Socket.IO dispatches disconnect cleanup synchronously, which would otherwise
-  // erase exact ownership before this authoritative RoomManager call can run.
-  if (exactParticipant) {
-    changed =
-      (await roomManager.leaveRoomIfSocketOwned(
-        channelId,
-        userId,
-        exactParticipant.socketId,
-        exactParticipant.voiceEnforcementSessionGeneration
-      )) || changed;
-  }
-
-  for (const target of [exactProvisional, exactParticipant].filter(
-    (target): target is NonNullable<typeof target> => Boolean(target)
-  )) {
-    await roomManager.awaitNativeTermination(
-      channelId,
-      userId,
-      target.socketId,
-      target.voiceEnforcementSessionGeneration
-    );
-  }
+  markCapturedSocketsForced(capturedSockets.values());
+  const changed = await teardownExactForceDisconnectSessions(
+    roomManager,
+    channelId,
+    userId,
+    exactParticipant,
+    exactProvisional
+  );
 
   // Tell every admitted/provisional session to leave, then force each socket
   // closed. A Set handles the defensive case where both registries name one ID.
-  const socketIds = new Set<string>();
-  if (exactParticipant) socketIds.add(exactParticipant.socketId);
-  if (exactProvisional) socketIds.add(exactProvisional.socketId);
-  for (const socketId of socketIds) {
+  for (const socketId of capturedSockets.keys()) {
     disconnectCapturedSocket(
       roomManager,
       io,
@@ -1085,6 +1164,55 @@ export function createCredentialEpochEjectionAckHandler(
   };
 }
 
+async function evictSupersededEpochSessions(
+  roomManager: CredentialEpochEvictionRoomManager,
+  userId: string,
+  sessions: ReturnType<CredentialEpochEvictionRoomManager['getSupersededCredentialEpochSessions']>
+): Promise<void> {
+  for (const session of sessions) {
+    if (session.provisional) {
+      await roomManager.removeProvisionalParticipantForEnforcement(
+        session.roomId,
+        userId,
+        session.socketId,
+        session.sessionGeneration
+      );
+    }
+  }
+  for (const session of sessions) {
+    if (!session.provisional) {
+      await roomManager.leaveRoomIfSocketOwned(
+        session.roomId,
+        userId,
+        session.socketId,
+        session.sessionGeneration,
+        'forced'
+      );
+    }
+    await roomManager.awaitNativeTermination(
+      session.roomId,
+      userId,
+      session.socketId,
+      session.sessionGeneration
+    );
+  }
+}
+
+function hasOtherRemainingEpochSession(
+  remainingSessions: ReturnType<
+    CredentialEpochEvictionRoomManager['getSupersededCredentialEpochSessions']
+  >,
+  socketId: string,
+  roomId: unknown,
+  sessionGeneration: string | undefined
+): boolean {
+  return remainingSessions.some(
+    (current) =>
+      current.socketId === socketId &&
+      (current.roomId !== roomId || current.sessionGeneration !== sessionGeneration)
+  );
+}
+
 async function handleCredentialEpochEviction(
   roomManager: CredentialEpochEvictionRoomManager,
   io: ForceDisconnectIO,
@@ -1115,32 +1243,8 @@ async function handleCredentialEpochEviction(
         admissionId: undefined,
       };
     });
-  for (const session of sessions) {
-    if (session.provisional) {
-      await roomManager.removeProvisionalParticipantForEnforcement(
-        session.roomId,
-        userId,
-        session.socketId,
-        session.sessionGeneration
-      );
-    }
-  }
-  for (const session of sessions) {
-    if (!session.provisional) {
-      await roomManager.leaveRoomIfSocketOwned(
-        session.roomId,
-        userId,
-        session.socketId,
-        session.sessionGeneration
-      );
-    }
-    await roomManager.awaitNativeTermination(
-      session.roomId,
-      userId,
-      session.socketId,
-      session.sessionGeneration
-    );
-  }
+  markCapturedSocketsForced(capturedSockets);
+  await evictSupersededEpochSessions(roomManager, userId, sessions);
   await roomManager.awaitNativeTerminationForCredentialEpoch(userId, supersededCredentialEpoch);
   const remainingSessions = roomManager.getSupersededCredentialEpochSessions(
     userId,
@@ -1150,15 +1254,17 @@ async function handleCredentialEpochEviction(
     const { socket, socketId } = captured;
     if (
       !matchesCapturedSocket(io, socketId, captured) ||
-      remainingSessions.some(
-        (current) =>
-          current.socketId === socketId &&
-          (current.roomId !== captured.roomId ||
-            current.sessionGeneration !== captured.sessionGeneration)
+      hasOtherRemainingEpochSession(
+        remainingSessions,
+        socketId,
+        captured.roomId,
+        captured.sessionGeneration
       )
-    )
+    ) {
       continue;
+    }
     const roomId = typeof captured.roomId === 'string' ? captured.roomId : '';
+    if (socket.data) socket.data.forcedDisconnect = true;
     socket.emit('force-disconnect', { channelId: roomId, reason: 'credential_rotated' });
     socket.disconnect(true);
   }

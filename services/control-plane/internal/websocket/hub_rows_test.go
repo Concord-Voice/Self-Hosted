@@ -154,19 +154,19 @@ func openBlockingChannelContextDB(t *testing.T) (*sql.DB, *blockingChannelContex
 }
 
 func TestQueryServerVoiceCountsReturnsScanError(t *testing.T) {
-	db := openScriptedRowsDB(t, []string{"server_id", "count"}, [][]driver.Value{{"server-1", "not-an-int"}}, nil)
+	db := openScriptedRowsDB(t, []string{"server_id", "channel_id", "count"}, [][]driver.Value{{uuid.NewString(), uuid.NewString(), "not-an-int"}}, nil)
 	hub := NewHub(db, nil)
 
-	_, err := hub.queryServerVoiceCounts()
+	_, err := hub.queryVoiceChannelOccupancy(context.Background())
 	require.Error(t, err)
 }
 
 func TestQueryServerVoiceCountsReturnsIterationError(t *testing.T) {
 	wantErr := errors.New("row iteration failed")
-	db := openScriptedRowsDB(t, []string{"server_id", "count"}, nil, wantErr)
+	db := openScriptedRowsDB(t, []string{"server_id", "channel_id", "count"}, nil, wantErr)
 	hub := NewHub(db, nil)
 
-	_, err := hub.queryServerVoiceCounts()
+	_, err := hub.queryVoiceChannelOccupancy(context.Background())
 	require.ErrorIs(t, err, wantErr)
 }
 
@@ -192,7 +192,7 @@ func TestSendVoiceCountsSnapshotSuppressesPartialScanResult(t *testing.T) {
 	hub := NewHub(db, nil)
 	client := newTestClient(hub, uuid.New())
 
-	hub.sendVoiceCountsSnapshot(context.Background(), client)
+	hub.sendVoiceBootstrapSnapshots(context.Background(), client)
 
 	select {
 	case msg := <-client.Send:
