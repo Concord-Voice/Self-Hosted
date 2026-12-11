@@ -1730,6 +1730,149 @@ func TestVoiceBootstrapAuthRevocationFenceUnit(t *testing.T) {
 		snap := decodeSnapshotFrame(t, readFrameWithTimeout(t, client, time.Second))
 		assert.Empty(t, snap.Data.ServerChannels, "retried snapshot must not deliver pre-commit visibility")
 	})
+
+	t.Run("retry across revocation discards pre-revocation buffered deltas and delivers only post-revocation deltas", func(t *testing.T) {
+		serverID := uuid.New()
+		secretVC := uuid.New()
+		publicVC := uuid.New()
+		viewer := uuid.New()
+
+		var attempts atomic.Int32
+		var hubRef atomic.Pointer[Hub]
+		var clientRef atomic.Pointer[Client]
+		checker := newStubVoiceVisibilityChecker()
+		checker.grant(viewer, secretVC)
+		checker.grant(viewer, publicVC)
+
+		preRevDelta, err := json.Marshal(OutgoingMessage{
+			Type: "voice_state_update",
+			Data: map[string]interface{}{
+				"channel_id": secretVC.String(),
+				"user_id":    uuid.NewString(),
+				"action":     "joined",
+			},
+		})
+		require.NoError(t, err)
+		postRevDelta, err := json.Marshal(OutgoingMessage{
+			Type: "voice_state_update",
+			Data: map[string]interface{}{
+				"channel_id": publicVC.String(),
+				"user_id":    uuid.NewString(),
+				"action":     "joined",
+			},
+		})
+		require.NoError(t, err)
+
+		db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			switch {
+			case strings.Contains(query, "FROM voice_participants"):
+				switch attempts.Add(1) {
+				case 1:
+					if c := clientRef.Load(); c != nil {
+						require.True(t, c.enqueueVoiceOutboundForServer(serverID, preRevDelta))
+					}
+					checker.revoke(viewer, secretVC)
+					if h := hubRef.Load(); h != nil {
+						h.RevalidateChannelSubscriptionsOnly(serverID, secretVC)
+					}
+				case 2:
+					if c := clientRef.Load(); c != nil {
+						require.True(t, c.enqueueVoiceOutboundForServer(serverID, postRevDelta))
+					}
+				}
+				return serverVoiceBootstrapCols, [][]driver.Value{{
+					serverID.String(), "Srv", secretVC.String(), "Secret VC",
+					uuid.NewString(), "alice", "Alice", "",
+					false, false, false, false, false, false,
+					joinedAt, nil, nil, joinedAt,
+				}}, nil
+			case strings.Contains(query, "FROM dm_voice_participants"):
+				return dmVoiceBootstrapCols, nil, nil
+			default:
+				return nil, nil, errors.New("unexpected query")
+			}
+		})
+
+		hub := NewHub(db, nil)
+		hub.SetChannelPermissionChecker(checker)
+		hubRef.Store(hub)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+
+		client := newTestGatingClient(hub, viewer, true)
+		clientRef.Store(client)
+		client.beginVoiceBootstrap()
+		hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+
+		assert.Equal(t, int32(2), attempts.Load(), "must retry once after mid-flight revocation")
+		assert.Equal(t, int32(0), disconnected.Load(), "clean retry must not disconnect client")
+
+		snap := decodeSnapshotFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Empty(t, snap.Data.ServerChannels, "rebuilt snapshot must exclude revoked channel")
+		counts := decodeCountsFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Equal(t, "server_voice_counts", counts.Type)
+		delta := decodeTestFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Equal(t, "voice_state_update", delta.Type)
+		assert.Equal(t, publicVC.String(), delta.Data["channel_id"],
+			"only post-revocation buffered delta may be flushed after retry; pre-revocation delta must be discarded")
+		assert.Empty(t, client.Send, "no pre-revocation buffered delta may remain in outbound queue")
+	})
+
+	t.Run("pre-bootstrap server revocation discards pre-buffered frame even when DB roster is empty", func(t *testing.T) {
+		serverID := uuid.New()
+		secretVC := uuid.New()
+		viewer := uuid.New()
+
+		var attempts atomic.Int32
+		db := openVoiceRosterStubDB(t, func(_ context.Context, query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			switch {
+			case strings.Contains(query, "FROM voice_participants"):
+				attempts.Add(1)
+				return serverVoiceBootstrapCols, nil, nil
+			case strings.Contains(query, "FROM dm_voice_participants"):
+				return dmVoiceBootstrapCols, nil, nil
+			default:
+				return nil, nil, errors.New("unexpected query")
+			}
+		})
+
+		hub := NewHub(db, nil)
+		var disconnected atomic.Int32
+		hub.customTextClientDisconnect = func(_ *Client) error {
+			disconnected.Add(1)
+			return nil
+		}
+
+		client := newTestGatingClient(hub, viewer, true)
+		client.beginVoiceBootstrap()
+
+		preRevDelta, err := json.Marshal(OutgoingMessage{
+			Type: "voice_state_update",
+			Data: map[string]interface{}{
+				"channel_id": secretVC.String(),
+				"user_id":    uuid.NewString(),
+				"action":     "joined",
+			},
+		})
+		require.NoError(t, err)
+		require.True(t, client.enqueueVoiceOutboundForServer(serverID, preRevDelta))
+
+		// Server-scoped revocation lands after beginVoiceBootstrap() and before
+		// sendVoiceBootstrapSnapshots() runs, while DB has 0 rows for serverID.
+		hub.RevalidateChannelSubscriptionsOnly(serverID, secretVC)
+		hub.sendVoiceBootstrapSnapshots(context.Background(), client)
+
+		assert.Equal(t, int32(2), attempts.Load(), "buffered frame server revocation must trigger retry even with empty DB")
+		assert.Equal(t, int32(0), disconnected.Load())
+		snap := decodeSnapshotFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Empty(t, snap.Data.ServerChannels)
+		counts := decodeCountsFrame(t, readFrameWithTimeout(t, client, time.Second))
+		assert.Equal(t, "server_voice_counts", counts.Type)
+		assert.Empty(t, client.Send, "pre-revocation buffered frame must be discarded and never flushed")
+	})
 }
 
 // TestVoiceBootstrapDeadlineTimeoutDisconnectsClientUnit proves SH-7: a context

@@ -272,11 +272,14 @@ type Client struct {
 	// server_voice_counts). Completely independent of bootstrapMu /
 	// failClientBootstrap. Lock order: sendMu -> voiceBootstrapMu. Never acquires
 	// Hub.mu or bootstrapMu while holding voiceBootstrapMu.
-	voiceBootstrapMu         sync.Mutex
-	voiceBootstrapActive     bool
-	voiceBootstrapCanceled   bool
-	voiceBootstrapOverflowed bool
-	voiceBootstrapQueue      [][]byte
+	voiceBootstrapMu               sync.Mutex
+	voiceBootstrapActive           bool
+	voiceBootstrapCanceled         bool
+	voiceBootstrapOverflowed       bool
+	voiceBootstrapQueue            [][]byte
+	voiceBootstrapServers          map[uuid.UUID]struct{}
+	voiceBootstrapArmedAuthSnap    voiceAuthRevSnapshot
+	hasVoiceBootstrapArmedAuthSnap bool
 
 	// voiceSubGen increments whenever this client's serverSubscriptions set
 	// changes (subscribe, unsubscribe, or eviction), fencing off-Run voice-count
@@ -407,12 +410,21 @@ func (c *Client) cancelBootstrap() {
 }
 
 func (c *Client) beginVoiceBootstrap() {
+	var armedSnap voiceAuthRevSnapshot
+	var hasArmedSnap bool
+	if c.Hub != nil {
+		armedSnap = c.Hub.captureVoiceAuthRevSnapshot(c.UserID, nil)
+		hasArmedSnap = true
+	}
 	c.voiceBootstrapMu.Lock()
 	defer c.voiceBootstrapMu.Unlock()
 	c.voiceBootstrapActive = true
 	c.voiceBootstrapCanceled = false
 	c.voiceBootstrapOverflowed = false
 	c.voiceBootstrapQueue = nil
+	c.voiceBootstrapServers = nil
+	c.voiceBootstrapArmedAuthSnap = armedSnap
+	c.hasVoiceBootstrapArmedAuthSnap = hasArmedSnap
 }
 
 func (c *Client) cancelVoiceBootstrap() {
@@ -422,9 +434,30 @@ func (c *Client) cancelVoiceBootstrap() {
 	c.voiceBootstrapCanceled = true
 	c.voiceBootstrapOverflowed = false
 	c.voiceBootstrapQueue = nil
+	c.voiceBootstrapServers = nil
+	c.hasVoiceBootstrapArmedAuthSnap = false
 }
 
-func (c *Client) bufferVoiceBootstrapFrame(data []byte) voiceBootstrapBufferOutcome {
+func (c *Client) consumeVoiceBootstrapArmedAuthSnap() (voiceAuthRevSnapshot, bool) {
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+	snap := c.voiceBootstrapArmedAuthSnap
+	hasSnap := c.hasVoiceBootstrapArmedAuthSnap
+	c.hasVoiceBootstrapArmedAuthSnap = false
+	return snap, hasSnap
+}
+
+func (c *Client) resetVoiceBootstrapQueue() {
+	c.voiceBootstrapMu.Lock()
+	defer c.voiceBootstrapMu.Unlock()
+	if c.voiceBootstrapActive && !c.voiceBootstrapCanceled {
+		c.voiceBootstrapQueue = nil
+		c.voiceBootstrapServers = nil
+		c.voiceBootstrapOverflowed = false
+	}
+}
+
+func (c *Client) bufferVoiceBootstrapFrame(serverID uuid.UUID, data []byte) voiceBootstrapBufferOutcome {
 	if c.securityTerminal.Load() {
 		return voiceBootstrapBufferCanceled
 	}
@@ -442,6 +475,12 @@ func (c *Client) bufferVoiceBootstrapFrame(data []byte) voiceBootstrapBufferOutc
 	}
 	cloned := append([]byte(nil), data...)
 	c.voiceBootstrapQueue = append(c.voiceBootstrapQueue, cloned)
+	if serverID != uuid.Nil {
+		if c.voiceBootstrapServers == nil {
+			c.voiceBootstrapServers = make(map[uuid.UUID]struct{})
+		}
+		c.voiceBootstrapServers[serverID] = struct{}{}
+	}
 	return voiceBootstrapBufferEnqueued
 }
 
@@ -449,10 +488,14 @@ func (c *Client) bufferVoiceBootstrapFrame(data []byte) voiceBootstrapBufferOutc
 // server_voice_counts frames, buffering them in voiceBootstrapQueue while this
 // client's voice bootstrap snapshot is still being constructed.
 func (c *Client) enqueueVoiceOutbound(data []byte) bool {
+	return c.enqueueVoiceOutboundForServer(uuid.Nil, data)
+}
+
+func (c *Client) enqueueVoiceOutboundForServer(serverID uuid.UUID, data []byte) bool {
 	if c.securityTerminal.Load() {
 		return false
 	}
-	switch c.bufferVoiceBootstrapFrame(data) {
+	switch c.bufferVoiceBootstrapFrame(serverID, data) {
 	case voiceBootstrapBufferEnqueued:
 		return true
 	case voiceBootstrapBufferCanceled:
@@ -477,7 +520,7 @@ func (c *Client) completeVoiceBootstrap(ctx context.Context, snapshotFrame, coun
 func (c *Client) completeVoiceBootstrapWithAuth(
 	ctx context.Context,
 	snapshotFrame, countsFrame []byte,
-	checkAuth func() bool,
+	checkAuth func(bufferedServers []uuid.UUID) bool,
 ) (delivered bool, authMismatch bool) {
 	if c.securityTerminal.Load() {
 		c.cancelVoiceBootstrap()
@@ -493,6 +536,8 @@ func (c *Client) completeVoiceBootstrapWithAuth(
 		c.securityTerminal.Load() || c.sendClosed || c.Send == nil {
 		c.voiceBootstrapActive = false
 		c.voiceBootstrapQueue = nil
+		c.voiceBootstrapServers = nil
+		c.hasVoiceBootstrapArmedAuthSnap = false
 		c.voiceBootstrapMu.Unlock()
 		c.sendMu.Unlock()
 		return false, false
@@ -501,10 +546,12 @@ func (c *Client) completeVoiceBootstrapWithAuth(
 		c.failVoiceBootstrapFlushLocked()
 		return false, false
 	}
-	if checkAuth != nil && !checkAuth() {
-		// Keep voiceBootstrapActive armed so the caller can perform a bounded
-		// retry with fresh post-revocation DB/RBAC state without dropping live
-		// deltas or needlessly disconnecting on a single concurrent revocation.
+	if checkAuth != nil && !checkAuth(c.bufferedVoiceBootstrapServersLocked()) {
+		// Discard pre-revocation buffered deltas before returning so a retry
+		// cannot flush frames authorized before the revocation completed.
+		c.voiceBootstrapQueue = nil
+		c.voiceBootstrapServers = nil
+		c.voiceBootstrapOverflowed = false
 		c.voiceBootstrapMu.Unlock()
 		c.sendMu.Unlock()
 		return false, true
@@ -529,9 +576,22 @@ func (c *Client) completeVoiceBootstrapWithAuth(
 	c.voiceBootstrapActive = false
 	c.voiceBootstrapOverflowed = false
 	c.voiceBootstrapQueue = nil
+	c.voiceBootstrapServers = nil
+	c.hasVoiceBootstrapArmedAuthSnap = false
 	c.voiceBootstrapMu.Unlock()
 	c.sendMu.Unlock()
 	return true, false
+}
+
+func (c *Client) bufferedVoiceBootstrapServersLocked() []uuid.UUID {
+	if len(c.voiceBootstrapServers) == 0 {
+		return nil
+	}
+	servers := make([]uuid.UUID, 0, len(c.voiceBootstrapServers))
+	for serverID := range c.voiceBootstrapServers {
+		servers = append(servers, serverID)
+	}
+	return servers
 }
 
 func (c *Client) flushVoiceBootstrapFramesLocked(snapshotFrame, countsFrame []byte) bool {
@@ -567,6 +627,8 @@ func (c *Client) failVoiceBootstrapAndDisconnect() {
 		c.voiceBootstrapActive = false
 		c.voiceBootstrapCanceled = true
 		c.voiceBootstrapQueue = nil
+		c.voiceBootstrapServers = nil
+		c.hasVoiceBootstrapArmedAuthSnap = false
 		c.voiceBootstrapMu.Unlock()
 		c.sendMu.Unlock()
 		return
@@ -583,6 +645,8 @@ func (c *Client) failVoiceBootstrapFlushLocked() bool {
 	c.voiceBootstrapCanceled = true
 	c.voiceBootstrapOverflowed = true
 	c.voiceBootstrapQueue = nil
+	c.voiceBootstrapServers = nil
+	c.hasVoiceBootstrapArmedAuthSnap = false
 	c.voiceBootstrapMu.Unlock()
 	c.sendMu.Unlock()
 	if c.Hub != nil {

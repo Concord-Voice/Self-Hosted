@@ -3125,7 +3125,7 @@ func (h *Hub) enqueueServerBroadcastDeliveryLocked(result channelDeliveryResult)
 			continue
 		}
 		if result.isVoiceEvent {
-			if !client.enqueueVoiceOutbound(result.data) {
+			if !client.enqueueVoiceOutboundForServer(result.serverID, result.data) {
 				failedClients = append(failedClients, client)
 			}
 		} else if !client.enqueueOutbound(result.data) {
@@ -5041,6 +5041,7 @@ func (h *Hub) handleServerBroadcast(msg ServerBroadcastMessage) (admitted bool) 
 		return true
 	}
 	h.deliverServerBroadcastToSubscribers(
+		msg.ServerID,
 		subscribers,
 		data,
 		isVoiceBootstrapBufferedEventType(msg.Data.Type),
@@ -5060,6 +5061,7 @@ func notifyServerVoiceTerminalMarshalError(receipt chan ServerVoiceTerminalDeliv
 }
 
 func (h *Hub) deliverServerBroadcastToSubscribers(
+	serverID uuid.UUID,
 	subscribers map[uuid.UUID]bool,
 	data []byte,
 	isVoiceEvent, requireVoiceRosterV2 bool,
@@ -5070,7 +5072,7 @@ func (h *Hub) deliverServerBroadcastToSubscribers(
 			continue
 		}
 		if isVoiceEvent {
-			client.enqueueVoiceOutbound(data)
+			client.enqueueVoiceOutboundForServer(serverID, data)
 		} else {
 			client.enqueueOutbound(data)
 		}

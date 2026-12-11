@@ -6501,14 +6501,14 @@ func (s *NATSSubscriber) handlePrivateVoiceJoined(
 		mutation.apply,
 	)
 	if mutation.durablyApplied {
+		broadcastAt := mutation.committedEventAt
+		if broadcastAt.IsZero() {
+			broadcastAt = eventAt
+		}
 		if !mutation.baseBroadcasted {
-			broadcastAt := mutation.committedEventAt
-			if broadcastAt.IsZero() {
-				broadcastAt = eventAt
-			}
 			s.broadcastPrivateVoiceJoined(ctx, event, conversationID, mutation.senderID, mutation.callID, mutation.reclaimed, broadcastAt)
 		}
-		s.finalizeOtherScopeSoftDisconnects(ctx, mutation.senderID, uuid.Nil, conversationID)
+		s.finalizeOtherScopeSoftDisconnects(ctx, mutation.senderID, uuid.Nil, conversationID, broadcastAt)
 	}
 	if activityErr != nil {
 		if !mutation.durablyApplied {
@@ -6764,7 +6764,7 @@ func (s *NATSSubscriber) handleServerVoiceJoined(
 			event.ChannelID, room.serverID, event.UserID, "joined", meta, result.reclaimed, broadcastAt,
 		),
 	})
-	s.finalizeOtherScopeSoftDisconnects(ctx, senderID, channelID, uuid.Nil)
+	s.finalizeOtherScopeSoftDisconnects(ctx, senderID, channelID, uuid.Nil, broadcastAt)
 	return true
 }
 
@@ -10440,28 +10440,37 @@ func captureSoftPresenceServerVoiceObligationsTx(
 	return operationID, nil
 }
 
+type softDisconnectFinalizeOptions struct {
+	expiredOnly         bool
+	maxLifecycleEventAt time.Time
+	actorID             string
+	afterLifecycleLock  func(context.Context, *sql.Tx) error
+}
+
 func (s *NATSSubscriber) finalizeOtherScopeSoftDisconnects(
 	ctx context.Context,
 	userID, excludeServerChannelID, excludeDMConversationID uuid.UUID,
+	triggerEventAt time.Time,
 ) {
 	if s == nil || s.db == nil || userID == uuid.Nil {
 		return
 	}
-	serverCandidates, err := s.findOtherSoftDisconnectedServerVoice(ctx, userID, excludeServerChannelID)
+	serverCandidates, err := s.findOtherSoftDisconnectedServerVoiceBefore(ctx, userID, excludeServerChannelID, triggerEventAt)
 	if err != nil {
 		s.log.Error("Cross-scope server soft-presence lookup failed", "failure_class", "state_read")
 	}
+	opts := softDisconnectFinalizeOptions{maxLifecycleEventAt: triggerEventAt}
 	for _, candidate := range serverCandidates {
-		if _, finalizeErr := s.finalizeServerVoiceSoftDisconnect(ctx, candidate.serverID, candidate.channelID, userID, false); finalizeErr != nil {
+		if _, finalizeErr := s.finalizeServerVoiceSoftDisconnectWithOptions(ctx, candidate.serverID, candidate.channelID, userID, opts); finalizeErr != nil {
 			s.log.Error("Cross-scope server soft-presence cleanup failed", "failure_class", "state_write")
 		}
 	}
-	dmCandidates, err := s.findOtherSoftDisconnectedDMVoice(ctx, userID, excludeDMConversationID)
+	dmCandidates, err := s.findOtherSoftDisconnectedDMVoiceBefore(ctx, userID, excludeDMConversationID, triggerEventAt)
 	if err != nil {
 		s.log.Error("Cross-scope private soft-presence lookup failed", "failure_class", "state_read")
 	}
 	for _, conversationID := range dmCandidates {
-		if _, finalizeErr := s.finalizePrivateVoiceSoftDisconnect(ctx, conversationID, userID, false); finalizeErr != nil {
+		if _, finalizeErr := s.finalizePrivateVoiceSoftDisconnectWithOptions(ctx, conversationID, userID, opts); finalizeErr != nil {
 			s.log.Error("Cross-scope private soft-presence cleanup failed", "failure_class", "state_write")
 		}
 	}
@@ -10470,7 +10479,16 @@ func (s *NATSSubscriber) finalizeOtherScopeSoftDisconnects(
 func (s *NATSSubscriber) findOtherSoftDisconnectedServerVoice(
 	ctx context.Context,
 	userID, excludeChannelID uuid.UUID,
+) ([]staleServerVoiceParticipant, error) {
+	return s.findOtherSoftDisconnectedServerVoiceBefore(ctx, userID, excludeChannelID, time.Time{})
+}
+
+func (s *NATSSubscriber) findOtherSoftDisconnectedServerVoiceBefore(
+	ctx context.Context,
+	userID, excludeChannelID uuid.UUID,
+	maxLifecycleEventAt time.Time,
 ) (candidates []staleServerVoiceParticipant, returnErr error) {
+	maxEventAt := sql.NullTime{Time: maxLifecycleEventAt, Valid: !maxLifecycleEventAt.IsZero()}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT vp.channel_id, c.server_id
 		FROM voice_participants vp
@@ -10478,9 +10496,10 @@ func (s *NATSSubscriber) findOtherSoftDisconnectedServerVoice(
 		WHERE vp.user_id = $1
 		  AND vp.disconnected_at IS NOT NULL
 		  AND ($2::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR vp.channel_id <> $2)
+		  AND ($3::timestamptz IS NULL OR vp.lifecycle_event_at <= $3)
 		ORDER BY vp.channel_id
 		LIMIT 32
-	`, userID, excludeChannelID)
+	`, userID, excludeChannelID, maxEventAt)
 	if err != nil {
 		return nil, fmt.Errorf("query soft-disconnected server voice scopes: %w", err)
 	}
@@ -10505,16 +10524,26 @@ func (s *NATSSubscriber) findOtherSoftDisconnectedServerVoice(
 func (s *NATSSubscriber) findOtherSoftDisconnectedDMVoice(
 	ctx context.Context,
 	userID, excludeConversationID uuid.UUID,
+) ([]uuid.UUID, error) {
+	return s.findOtherSoftDisconnectedDMVoiceBefore(ctx, userID, excludeConversationID, time.Time{})
+}
+
+func (s *NATSSubscriber) findOtherSoftDisconnectedDMVoiceBefore(
+	ctx context.Context,
+	userID, excludeConversationID uuid.UUID,
+	maxLifecycleEventAt time.Time,
 ) (conversationIDs []uuid.UUID, returnErr error) {
+	maxEventAt := sql.NullTime{Time: maxLifecycleEventAt, Valid: !maxLifecycleEventAt.IsZero()}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT conversation_id
 		FROM dm_voice_participants
 		WHERE user_id = $1
 		  AND disconnected_at IS NOT NULL
 		  AND ($2::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR conversation_id <> $2)
+		  AND ($3::timestamptz IS NULL OR lifecycle_event_at <= $3)
 		ORDER BY conversation_id
 		LIMIT 32
-	`, userID, excludeConversationID)
+	`, userID, excludeConversationID, maxEventAt)
 	if err != nil {
 		return nil, fmt.Errorf("query soft-disconnected private voice scopes: %w", err)
 	}
@@ -10541,7 +10570,9 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnect(
 	serverID, channelID, userID uuid.UUID,
 	expiredOnly bool,
 ) (bool, error) {
-	return s.finalizeServerVoiceSoftDisconnectGuarded(ctx, serverID, channelID, userID, expiredOnly, "", nil)
+	return s.finalizeServerVoiceSoftDisconnectWithOptions(ctx, serverID, channelID, userID, softDisconnectFinalizeOptions{
+		expiredOnly: expiredOnly,
+	})
 }
 
 func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnectGuarded(
@@ -10551,10 +10582,23 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnectGuarded(
 	actorID string,
 	afterLifecycleLock func(context.Context, *sql.Tx) error,
 ) (bool, error) {
+	return s.finalizeServerVoiceSoftDisconnectWithOptions(ctx, serverID, channelID, userID, softDisconnectFinalizeOptions{
+		expiredOnly:        expiredOnly,
+		actorID:            actorID,
+		afterLifecycleLock: afterLifecycleLock,
+	})
+}
+
+func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnectWithOptions(
+	ctx context.Context,
+	serverID, channelID, userID uuid.UUID,
+	opts softDisconnectFinalizeOptions,
+) (bool, error) {
 	var (
 		operationID    uuid.UUID
 		disconnectedAt time.Time
 	)
+	maxEventAt := sql.NullTime{Time: opts.maxLifecycleEventAt, Valid: !opts.maxLifecycleEventAt.IsZero()}
 	candidate := staleServerVoiceParticipant{
 		channelID: channelID,
 		userID:    userID,
@@ -10565,8 +10609,8 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnectGuarded(
 		channelID:          channelID,
 		userID:             userID,
 		respectGrace:       false,
-		actorID:            actorID,
-		afterLifecycleLock: afterLifecycleLock,
+		actorID:            opts.actorID,
+		afterLifecycleLock: opts.afterLifecycleLock,
 		requalify: func(txCtx context.Context, tx *sql.Tx) (bool, error) {
 			userExists, lockErr := lockExistingServerVoiceUserTx(txCtx, tx, userID)
 			if lockErr != nil {
@@ -10581,19 +10625,21 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnectGuarded(
 					SELECT 1 FROM voice_participants
 					WHERE channel_id = $1 AND user_id = $2
 					  AND disconnected_at IS NOT NULL
+					  AND ($3::timestamptz IS NULL OR lifecycle_event_at <= $3)
 				)
 			`
-			if expiredOnly {
+			if opts.expiredOnly {
 				query = `
 					SELECT EXISTS (
 						SELECT 1 FROM voice_participants
 						WHERE channel_id = $1 AND user_id = $2
 						  AND disconnect_expires_at IS NOT NULL
 						  AND disconnect_expires_at <= clock_timestamp()
+						  AND ($3::timestamptz IS NULL OR lifecycle_event_at <= $3)
 					)
 				`
 			}
-			if scanErr := tx.QueryRowContext(txCtx, query, channelID, userID).Scan(&exists); scanErr != nil {
+			if scanErr := tx.QueryRowContext(txCtx, query, channelID, userID, maxEventAt).Scan(&exists); scanErr != nil {
 				return false, fmt.Errorf("requalify soft-disconnected server voice participant: %w", scanErr)
 			}
 			return exists, nil
@@ -10603,18 +10649,20 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnectGuarded(
 				DELETE FROM voice_participants
 				WHERE channel_id = $1 AND user_id = $2
 				  AND disconnected_at IS NOT NULL
+				  AND ($3::timestamptz IS NULL OR lifecycle_event_at <= $3)
 				RETURNING disconnected_at
 			`
-			if expiredOnly {
+			if opts.expiredOnly {
 				query = `
 					DELETE FROM voice_participants
 					WHERE channel_id = $1 AND user_id = $2
 					  AND disconnect_expires_at IS NOT NULL
 					  AND disconnect_expires_at <= clock_timestamp()
+					  AND ($3::timestamptz IS NULL OR lifecycle_event_at <= $3)
 					RETURNING disconnected_at
 				`
 			}
-			scanErr := tx.QueryRowContext(txCtx, query, channelID, userID).Scan(&disconnectedAt)
+			scanErr := tx.QueryRowContext(txCtx, query, channelID, userID, maxEventAt).Scan(&disconnectedAt)
 			if errors.Is(scanErr, sql.ErrNoRows) {
 				return false, nil
 			}
@@ -10627,7 +10675,7 @@ func (s *NATSSubscriber) finalizeServerVoiceSoftDisconnectGuarded(
 			func(txCtx context.Context, tx *sql.Tx) error {
 				var obErr error
 				planEventAt := disconnectedAt
-				if expiredOnly || planEventAt.IsZero() {
+				if opts.expiredOnly || planEventAt.IsZero() {
 					planEventAt = time.Now()
 				}
 				operationID, obErr = captureSoftPresenceServerVoiceObligationsTx(txCtx, tx, candidate, planEventAt)
@@ -10679,7 +10727,9 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnect(
 	conversationID, userID uuid.UUID,
 	expiredOnly bool,
 ) (removed bool, returnErr error) {
-	return s.finalizePrivateVoiceSoftDisconnectGuarded(ctx, conversationID, userID, expiredOnly, nil)
+	return s.finalizePrivateVoiceSoftDisconnectWithOptions(ctx, conversationID, userID, softDisconnectFinalizeOptions{
+		expiredOnly: expiredOnly,
+	})
 }
 
 func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnectGuarded(
@@ -10688,9 +10738,21 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnectGuarded(
 	expiredOnly bool,
 	afterLocks func(context.Context, *sql.Tx) error,
 ) (removed bool, returnErr error) {
+	return s.finalizePrivateVoiceSoftDisconnectWithOptions(ctx, conversationID, userID, softDisconnectFinalizeOptions{
+		expiredOnly:        expiredOnly,
+		afterLifecycleLock: afterLocks,
+	})
+}
+
+func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnectWithOptions(
+	ctx context.Context,
+	conversationID, userID uuid.UUID,
+	opts softDisconnectFinalizeOptions,
+) (removed bool, returnErr error) {
 	// Resolve active call_id from Redis BEFORE beginning the SQL transaction
 	// (no Redis calls between BEGIN and COMMIT).
 	callID := s.resolveActiveDMVoiceCallID(ctx, conversationID, "")
+	maxEventAt := sql.NullTime{Time: opts.maxLifecycleEventAt, Valid: !opts.maxLifecycleEventAt.IsZero()}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -10709,8 +10771,8 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnectGuarded(
 	if _, err := lockPrivateVoiceParticipantLifecycles(ctx, tx, []uuid.UUID{userID}); err != nil {
 		return false, err
 	}
-	if afterLocks != nil {
-		if err := afterLocks(ctx, tx); err != nil {
+	if opts.afterLifecycleLock != nil {
+		if err := opts.afterLifecycleLock(ctx, tx); err != nil {
 			return false, err
 		}
 	}
@@ -10725,14 +10787,16 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnectGuarded(
 		DELETE FROM dm_voice_participants
 		WHERE conversation_id = $1 AND user_id = $2
 		  AND disconnected_at IS NOT NULL
+		  AND ($3::timestamptz IS NULL OR lifecycle_event_at <= $3)
 		RETURNING disconnected_at, lifecycle_event_at
 	`
-	if expiredOnly {
+	if opts.expiredOnly {
 		query = `
 			DELETE FROM dm_voice_participants
 			WHERE conversation_id = $1 AND user_id = $2
 			  AND disconnect_expires_at IS NOT NULL
 			  AND disconnect_expires_at <= clock_timestamp()
+			  AND ($3::timestamptz IS NULL OR lifecycle_event_at <= $3)
 			RETURNING disconnected_at, lifecycle_event_at
 		`
 	}
@@ -10740,7 +10804,7 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnectGuarded(
 		disconnectedAt   time.Time
 		lifecycleEventAt time.Time
 	)
-	err = tx.QueryRowContext(ctx, query, conversationID, userID).Scan(&disconnectedAt, &lifecycleEventAt)
+	err = tx.QueryRowContext(ctx, query, conversationID, userID, maxEventAt).Scan(&disconnectedAt, &lifecycleEventAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -10748,7 +10812,7 @@ func (s *NATSSubscriber) finalizePrivateVoiceSoftDisconnectGuarded(
 		return false, fmt.Errorf("delete soft-disconnected private voice participant: %w", err)
 	}
 	planEventAt := disconnectedAt
-	if expiredOnly || planEventAt.IsZero() {
+	if opts.expiredOnly || planEventAt.IsZero() {
 		planEventAt = time.Now()
 	}
 	if err := activepresence.InsertPlanTx(ctx, tx, activepresence.Plan{

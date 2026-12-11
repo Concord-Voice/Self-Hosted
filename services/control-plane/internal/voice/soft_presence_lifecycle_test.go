@@ -1237,3 +1237,172 @@ func TestTwoReplicaHubsConvergeSoftDisconnectBroadcasts(t *testing.T) {
 	assert.Equal(t, int32(0), winnerDisconnects.Load())
 	assert.Equal(t, int32(0), loserDisconnects.Load())
 }
+
+// TestCrossScopeSoftDisconnectCleanupFencesNewerDisconnects verifies that a
+// delayed post-commit cross-scope cleanup from an older join A cannot delete a
+// newer soft-disconnect in server channel B (nor its held move_granted SBAC
+// override) or in DM conversation B, while still finalizing older soft-disconnects
+// whose lifecycle_event_at <= triggerEventAt.
+func TestCrossScopeSoftDisconnectCleanupFencesNewerDisconnects(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+	ctx := context.Background()
+
+	owner := ts.CreateTestUser(t, "sp_fence_owner")
+	target := ts.CreateTestUser(t, "sp_fence_target")
+	peer := ts.CreateTestUser(t, "sp_fence_peer")
+	serverID := ts.CreateTestServer(t, owner.ID, "Cross Scope Fence Server")
+	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
+	vcOlder := ts.CreateVoiceChannel(t, serverID, "older-vc")
+	vcJoinA := ts.CreateVoiceChannel(t, serverID, "join-a-vc")
+	vcNewerB := ts.CreateVoiceChannel(t, serverID, "newer-b-vc")
+
+	_, err := ts.DB.Exec(`
+		INSERT INTO friendships (requester_id, addressee_id, status)
+		VALUES ($1, $2, 'accepted')
+	`, target.ID, peer.ID)
+	require.NoError(t, err)
+	dmNewer := ts.CreateDMConversation(t, target.ID, peer.ID)
+	dmCallID := uuid.New()
+	require.NoError(t, dm.RefreshDMVoiceCallLease(
+		ctx, ts.Redis,
+		dm.VoiceCallLease{
+			ConversationID: uuid.MustParse(dmNewer),
+			CallID:         dmCallID,
+			CallerUserID:   uuid.MustParse(target.ID),
+		},
+		dm.DMVoiceCallLeaseTTL,
+		true,
+	))
+
+	base := time.Now().UTC().Truncate(time.Microsecond).Add(-20 * time.Second)
+
+	// 1. Target joins older VC and soft-disconnects BEFORE join A.
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": vcOlder,
+		"userId":    target.ID,
+		"username":  target.Username,
+		"timestamp": base.Format(time.RFC3339Nano),
+	}))
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      vcOlder,
+		"userId":         target.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      base.Add(2 * time.Second).Format(time.RFC3339Nano),
+	}))
+	olderDiscAt, _, _ := queryServerVoiceSoftDisconnectTimes(t, ts.DB, vcOlder, target.ID)
+	require.True(t, olderDiscAt.Valid)
+
+	// Trigger timestamp representing join A committing at base+5s.
+	joinATriggerAt := base.Add(5 * time.Second)
+
+	// 2. Target subsequently joins newer server VC B (with a held move_granted
+	// override) and newer DM call, then soft-disconnects from both AFTER joinATriggerAt.
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": vcNewerB,
+		"userId":    target.ID,
+		"username":  target.Username,
+		"timestamp": base.Add(7 * time.Second).Format(time.RFC3339Nano),
+	}))
+	_, err = ts.DB.Exec(`
+		INSERT INTO channel_permission_overrides (channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
+		VALUES ($1, 'user', $2, $3, 0, true, 'move_granted', clock_timestamp())
+	`, vcNewerB, target.ID, int64(rbac.PermViewVoiceChannels|rbac.PermJoinVoice|rbac.PermSpeak))
+	require.NoError(t, err)
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      vcNewerB,
+		"userId":         target.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      base.Add(9 * time.Second).Format(time.RFC3339Nano),
+	}))
+
+	// Re-insert older soft-disconnect row so both an older row and a newer row
+	// coexist when the delayed join A cleanup fires.
+	_, err = ts.DB.Exec(`
+		INSERT INTO voice_participants (channel_id, user_id, joined_at, disconnected_at, disconnect_expires_at, lifecycle_event_at)
+		VALUES ($1, $2, $3, $4, $5, $4)
+		ON CONFLICT (channel_id, user_id) DO UPDATE
+		SET disconnected_at = EXCLUDED.disconnected_at,
+		    disconnect_expires_at = EXCLUDED.disconnect_expires_at,
+		    lifecycle_event_at = EXCLUDED.lifecycle_event_at
+	`, vcOlder, target.ID, base, base.Add(2*time.Second), time.Now().UTC().Add(50*time.Second))
+	require.NoError(t, err)
+
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": dmNewer,
+		"callId":    dmCallID.String(),
+		"userId":    peer.ID,
+		"username":  peer.Username,
+		"timestamp": base.Add(10 * time.Second).Format(time.RFC3339Nano),
+	}))
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": dmNewer,
+		"callId":    dmCallID.String(),
+		"userId":    target.ID,
+		"username":  target.Username,
+		"timestamp": base.Add(11 * time.Second).Format(time.RFC3339Nano),
+	}))
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId":      dmNewer,
+		"callId":         dmCallID.String(),
+		"userId":         target.ID,
+		"disconnectKind": "unclean",
+		"timestamp":      base.Add(12 * time.Second).Format(time.RFC3339Nano),
+	}))
+
+	// Ensure newer server VC B soft-disconnect is still present before delayed cleanup
+	// (the DM join at +10s cleaned vcNewerB at +9s; re-mark vcNewerB at +13s so both
+	// newer server VC B and newer DM B are strictly newer than joinATriggerAt).
+	_, err = ts.DB.Exec(`
+		INSERT INTO voice_participants (channel_id, user_id, joined_at, disconnected_at, disconnect_expires_at, lifecycle_event_at)
+		VALUES ($1, $2, $3, $4, $5, $4)
+		ON CONFLICT (channel_id, user_id) DO UPDATE
+		SET disconnected_at = EXCLUDED.disconnected_at,
+		    disconnect_expires_at = EXCLUDED.disconnect_expires_at,
+		    lifecycle_event_at = EXCLUDED.lifecycle_event_at
+	`, vcNewerB, target.ID, base.Add(7*time.Second), base.Add(13*time.Second), time.Now().UTC().Add(55*time.Second))
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`
+		INSERT INTO channel_permission_overrides (channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
+		VALUES ($1, 'user', $2, $3, 0, true, 'move_granted', clock_timestamp())
+		ON CONFLICT (channel_id, target_type, target_id) DO UPDATE SET is_temporary = true, temporary_reason = 'move_granted'
+	`, vcNewerB, target.ID, int64(rbac.PermViewVoiceChannels|rbac.PermJoinVoice|rbac.PermSpeak))
+	require.NoError(t, err)
+
+	// 3. Delayed post-commit cleanup from join A (triggerEventAt = base+5s) runs.
+	targetUUID := uuid.MustParse(target.ID)
+	sub.FinalizeOtherScopeSoftDisconnectsForTest(ctx, targetUUID, uuid.MustParse(vcJoinA), uuid.Nil, joinATriggerAt)
+
+	// Older soft-disconnect (lifecycle_event_at = base+2s <= joinATriggerAt) MUST be finalized.
+	var olderCount int
+	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM voice_participants WHERE channel_id = $1 AND user_id = $2`, vcOlder, target.ID).Scan(&olderCount))
+	assert.Equal(t, 0, olderCount, "older soft-disconnect <= triggerEventAt must be finalized")
+
+	// Newer server VC B soft-disconnect AND its move_granted override MUST survive.
+	newerDiscAt, _, _ := queryServerVoiceSoftDisconnectTimes(t, ts.DB, vcNewerB, target.ID)
+	assert.True(t, newerDiscAt.Valid, "newer server soft-disconnect > triggerEventAt must survive delayed older join cleanup")
+	var moveGrantedCount int
+	require.NoError(t, ts.DB.QueryRow(`
+		SELECT COUNT(*) FROM channel_permission_overrides
+		WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2 AND is_temporary = TRUE AND temporary_reason = 'move_granted'
+	`, vcNewerB, target.ID).Scan(&moveGrantedCount))
+	assert.Equal(t, 1, moveGrantedCount, "move_granted override for newer soft-disconnect must survive delayed older join cleanup")
+
+	// Newer DM soft-disconnect MUST survive.
+	newerDMDiscAt, _, _ := queryDMVoiceSoftDisconnectTimes(t, ts.DB, dmNewer, target.ID)
+	assert.True(t, newerDMDiscAt.Valid, "newer DM soft-disconnect > triggerEventAt must survive delayed older join cleanup")
+
+	// 4. Direct locked finalizers MUST also reject rows newer than maxLifecycleEventAt
+	// even if discovered before the row's lifecycle advanced.
+	removedServer, err := sub.FinalizeServerVoiceSoftDisconnectBeforeForTest(
+		ctx, uuid.MustParse(serverID), uuid.MustParse(vcNewerB), targetUUID, joinATriggerAt,
+	)
+	require.NoError(t, err)
+	assert.False(t, removedServer, "locked server finalizer must reject row with lifecycle_event_at > maxLifecycleEventAt")
+
+	removedDM, err := sub.FinalizePrivateVoiceSoftDisconnectBeforeForTest(
+		ctx, uuid.MustParse(dmNewer), targetUUID, joinATriggerAt,
+	)
+	require.NoError(t, err)
+	assert.False(t, removedDM, "locked DM finalizer must reject row with lifecycle_event_at > maxLifecycleEventAt")
+}

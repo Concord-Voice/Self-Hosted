@@ -572,7 +572,7 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 			client.failVoiceBootstrapAndDisconnect()
 			return
 		}
-		delivered, authMismatch := h.attemptVoiceBootstrapSnapshot(ctx, client)
+		delivered, authMismatch := h.attemptVoiceBootstrapSnapshot(ctx, client, attempt > 0)
 		if delivered || !authMismatch {
 			return
 		}
@@ -580,8 +580,20 @@ func (h *Hub) sendVoiceBootstrapSnapshots(ctx context.Context, client *Client) {
 	client.failVoiceBootstrapAndDisconnect()
 }
 
-func (h *Hub) attemptVoiceBootstrapSnapshot(ctx context.Context, client *Client) (bool, bool) {
-	startAuthSnap := h.captureVoiceAuthRevSnapshot(client.UserID, nil)
+func (h *Hub) prepareVoiceBootstrapAttemptAuth(client *Client, isRetry bool) voiceAuthRevSnapshot {
+	if isRetry {
+		snap := h.captureVoiceAuthRevSnapshot(client.UserID, nil)
+		client.resetVoiceBootstrapQueue()
+		return snap
+	}
+	if armedSnap, ok := client.consumeVoiceBootstrapArmedAuthSnap(); ok {
+		return armedSnap
+	}
+	return h.captureVoiceAuthRevSnapshot(client.UserID, nil)
+}
+
+func (h *Hub) attemptVoiceBootstrapSnapshot(ctx context.Context, client *Client, isRetry bool) (bool, bool) {
+	startAuthSnap := h.prepareVoiceBootstrapAttemptAuth(client, isRetry)
 	serverRows, distinctChannelIDs, err := h.queryBootstrapServerVoiceRows(ctx, client.UserID)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -623,8 +635,9 @@ func (h *Hub) attemptVoiceBootstrapSnapshot(ctx context.Context, client *Client)
 		return false, false
 	}
 
-	return client.completeVoiceBootstrapWithAuth(ctx, snapshotBytes, countsBytes, func() bool {
-		return h.voiceAuthSnapshotMatches(startAuthSnap, observedServers)
+	return client.completeVoiceBootstrapWithAuth(ctx, snapshotBytes, countsBytes, func(bufferedServers []uuid.UUID) bool {
+		return h.voiceAuthSnapshotMatches(startAuthSnap, observedServers) &&
+			h.voiceAuthSnapshotMatches(startAuthSnap, bufferedServers)
 	})
 }
 
