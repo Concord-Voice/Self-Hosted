@@ -1,6 +1,6 @@
 # NOTICE — Third-Party Software Used by Concord Voice
 
-**Generated:** 2026-10-30
+**Generated:** 2026-12-10
 **MinIO distribution addendum updated:** 2026-09-27
 **Admin portal family added:** 2026-08-28
 **Concord Voice License:** [Concord Voice Source License 1.1 (CVSL 1.1)](./LICENSE) → AGPL-3.0-or-later on 2030-02-15
@@ -13,7 +13,7 @@ contributions of these projects to the Concord Voice platform.
 
 ## Summary
 
-Concord Voice distributes 207 third-party software components across its three
+Concord Voice distributes 209 third-party software components across its three
 CVSL application artifact families:
 
 - **61** Go modules linked into the control-plane runtime binaries. The image
@@ -21,7 +21,7 @@ CVSL application artifact families:
   `mfa-rekey` (`services/control-plane/Dockerfile:39-41,57-59`) — and the table
   is the union of what all three link. The image also carries the admin portal
   bundle below, so it is not Go-only.
-- **140** npm packages in the media-plane production bundle
+- **142** npm packages in the media-plane production bundle
 - **6** npm packages in the admin portal production bundle (`client/admin`),
   compiled by the `admin-ui-builder` stage and copied into the control-plane
   runtime image at `/admin-ui` (`services/control-plane/Dockerfile:8,66`)
@@ -41,19 +41,19 @@ Application-dependency license distribution:
 
 | License family | Share | Compatible with CVSL 1.1 + AGPL-3.0 |
 |---|---|---|
-| MIT | 78.3% (162) | ✓ |
+| MIT | 78.5% (164) | ✓ |
 | Apache-2.0 | 7.7% (16) | ✓ |
-| BSD-3-Clause | 6.8% (14) | ✓ |
-| ISC | 3.9% (8) | ✓ |
+| BSD-3-Clause | 6.7% (14) | ✓ |
+| ISC | 3.8% (8) | ✓ |
 | BSD-2-Clause | 2.4% (5) | ✓ |
 | BlueOak-1.0.0 | 0.5% (1) | ✓ |
 | Unlicense | 0.5% (1) | ✓ |
 | MPL-2.0 (build-time only) | not in the count above | ✓ |
 | CC-BY-3.0 / CC-BY-4.0 (build-data only) | not in the count above | ✓ (attribution required) |
 
-Shares are exact counts over the 207 components tabulated below, not estimates.
+Shares are exact counts over the 209 components tabulated below, not estimates.
 The final two rows cover build-time and build-data dependencies, which are not
-part of that 207 and therefore carry no share of it; see
+part of that 209 and therefore carry no share of it; see
 [docs/legal/dependency-license-audit.md](docs/legal/dependency-license-audit.md)
 for their treatment.
 
@@ -61,7 +61,7 @@ No GPL, AGPL, SSPL, BUSL, Elastic License, Commons Clause, or other strong
 copyleft / non-commercial dependency is linked into or bundled with the three
 CVSL application artifact families counted above. Concord's separately
 distributed MinIO server image is an AGPL-3.0-or-later upstream program and is
-recorded separately below; it is not part of the 207-component count.
+recorded separately below; it is not part of the 209-component count.
 
 ## License Texts
 
@@ -145,7 +145,7 @@ current tree rather than a guarantee.
 
 | Module | Version | License |
 |---|---|---|
-| github.com/boombuler/barcode | v1.1.0 | MIT |
+| github.com/boombuler/barcode | v1.1.1 | MIT |
 | github.com/cespare/xxhash/v2 | v2.3.0 | MIT |
 | github.com/coreos/go-oidc/v3 | v3.21.0 | Apache-2.0 |
 | github.com/dustin/go-humanize | v1.1.0 | MIT |
@@ -159,15 +159,15 @@ current tree rather than a guarantee.
 | github.com/go-playground/validator/v10 | v10.30.6 | MIT |
 | github.com/go-viper/mapstructure/v2 | v2.5.0 | MIT |
 | github.com/go-webauthn/webauthn | v0.18.2 | BSD-3-Clause |
-| github.com/go-webauthn/x | v0.3.1 | BSD-3-Clause |
+| github.com/go-webauthn/x | v0.4.1 | BSD-3-Clause |
 | github.com/goccy/go-yaml | v1.19.2 | MIT |
-| github.com/golang-jwt/jwt/v5 | v5.3.1 | MIT |
+| github.com/golang-jwt/jwt/v5 | v5.4.0 | MIT |
 | github.com/golang-migrate/migrate/v4 | v4.20.2-0.20261116072128-a746b101346e | MIT |
 | github.com/google/go-tpm | v0.9.8 | Apache-2.0 |
 | github.com/google/uuid | v1.6.0 | BSD-3-Clause |
-| github.com/gorilla/websocket | v1.5.3 | BSD-2-Clause |
+| github.com/gorilla/websocket | v1.5.4-0.20240701034025-d67f41855da4 | BSD-2-Clause |
 | github.com/joho/godotenv | v1.5.1 | MIT |
-| github.com/klauspost/compress | v1.20.4 | MIT |
+| github.com/klauspost/compress | v1.20.5 | MIT |
 | github.com/klauspost/cpuid/v2 | v2.4.2 | MIT |
 | github.com/klauspost/crc32 | v1.3.0 | BSD-3-Clause |
 | github.com/leodido/go-urn | v1.5.0 | MIT |
@@ -176,18 +176,18 @@ current tree rather than a guarantee.
 | github.com/minio/crc64nvme | v1.1.1 | Apache-2.0 |
 | github.com/minio/md5-simd | v1.1.2 | Apache-2.0 |
 | github.com/minio/minio-go/v7 | v7.4.1 | Apache-2.0 |
-| github.com/nats-io/nats.go | v1.55.0 | Apache-2.0 |
+| github.com/nats-io/nats.go | v1.56.0 | Apache-2.0 |
 | github.com/nats-io/nkeys | v0.4.17 | Apache-2.0 |
 | github.com/nats-io/nuid | v1.0.1 | Apache-2.0 |
 | github.com/pelletier/go-toml/v2 | v2.4.3 | MIT |
 | github.com/philhofer/fwd | v1.2.1 | MIT |
 | github.com/pquerna/otp | v1.5.0 | Apache-2.0 |
 | github.com/quic-go/qpack | v0.6.0 | MIT |
-| github.com/quic-go/quic-go | v0.65.0 | MIT |
-| github.com/redis/go-redis/v9 | v9.23.0 | BSD-2-Clause |
+| github.com/quic-go/quic-go | v0.66.0 | MIT |
+| github.com/redis/go-redis/v9 | v9.24.1 | BSD-2-Clause |
 | github.com/rs/xid | v1.6.0 | MIT |
 | github.com/shopspring/decimal | v1.6.0 | MIT |
-| github.com/stripe/stripe-go/v87 | v87.1.0 | MIT |
+| github.com/stripe/stripe-go/v87 | v87.2.0 | MIT |
 | github.com/tinylib/msgp | v1.6.5 | MIT |
 | github.com/ugorji/go/codec | v1.3.2 | MIT |
 | github.com/vmihailenco/msgpack/v5 | v5.4.1 | BSD-2-Clause |
@@ -197,9 +197,9 @@ current tree rather than a guarantee.
 | go.mongodb.org/mongo-driver/v2 | v2.10.1 | Apache-2.0 |
 | go.uber.org/atomic | v1.12.0 | MIT |
 | go.yaml.in/yaml/v3 | v3.0.6 | MIT |
-| golang.org/x/crypto | v0.59.0 | BSD-3-Clause |
+| golang.org/x/crypto | v0.60.0 | BSD-3-Clause |
 | golang.org/x/image | v0.48.0 | BSD-3-Clause |
-| golang.org/x/net | v0.62.0 | BSD-3-Clause |
+| golang.org/x/net | v0.64.0 | BSD-3-Clause |
 | golang.org/x/oauth2 | v0.38.0 | BSD-3-Clause |
 | golang.org/x/sync | v0.25.0 | BSD-3-Clause |
 | golang.org/x/sys | v0.50.0 | BSD-3-Clause |
@@ -217,18 +217,19 @@ bundle (services/media-plane):
 | Package | Version | License | Repository |
 |---|---|---|---|
 | @colors/colors | 1.6.0 | MIT | https://github.com/DABH/colors.js |
-| @dabh/diagnostics | 2.0.8 | MIT | https://github.com/DABH/diagnostics |
-| @redis/bloom | 6.3.0 | MIT | https://github.com/redis/node-redis |
-| @redis/client | 6.3.0 | MIT | https://github.com/redis/node-redis |
-| @redis/json | 6.3.0 | MIT | https://github.com/redis/node-redis |
-| @redis/search | 6.3.0 | MIT | https://github.com/redis/node-redis |
-| @redis/time-series | 6.3.0 | MIT | https://github.com/redis/node-redis |
+| @colors/colors | 1.6.1 | MIT | https://github.com/DABH/colors.js |
+| @dabh/diagnostics | 2.0.9 | MIT | https://github.com/DABH/diagnostics |
+| @redis/bloom | 6.4.0 | MIT | https://github.com/redis/node-redis |
+| @redis/client | 6.4.0 | MIT | https://github.com/redis/node-redis |
+| @redis/json | 6.4.0 | MIT | https://github.com/redis/node-redis |
+| @redis/search | 6.4.0 | MIT | https://github.com/redis/node-redis |
+| @redis/time-series | 6.4.0 | MIT | https://github.com/redis/node-redis |
 | @so-ric/colorspace | 1.1.6 | MIT | https://github.com/so-ric/colorspace |
 | @socket.io/component-emitter | 3.1.2 | MIT | https://github.com/socketio/emitter |
 | @types/cors | 2.8.19 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
-| @types/node | 26.6.5 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
+| @types/node | 26.6.11 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | @types/triple-beam | 1.3.5 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
-| @types/ws | 8.18.1 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
+| @types/ws | 8.18.2 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | accepts | 1.3.8 | MIT | https://github.com/jshttp/accepts |
 | accepts | 2.0.0 | MIT | https://github.com/jshttp/accepts |
 | async | 3.2.6 | MIT | https://github.com/caolan/async |
@@ -238,7 +239,7 @@ bundle (services/media-plane):
 | call-bind-apply-helpers | 1.0.2 | MIT | https://github.com/ljharb/call-bind-apply-helpers |
 | call-bound | 1.0.4 | MIT | https://github.com/ljharb/call-bound |
 | color-convert | 3.1.3 | MIT | https://github.com/Qix-/color-convert |
-| color-name | 2.1.0 | MIT | https://github.com/colorjs/color-name |
+| color-name | 2.1.1 | MIT | https://github.com/colorjs/color-name |
 | color-string | 2.1.4 | MIT | https://github.com/Qix-/color-string |
 | color | 5.0.3 | MIT | https://github.com/Qix-/color |
 | content-disposition | 2.0.1 | MIT | https://github.com/jshttp/content-disposition |
@@ -253,9 +254,9 @@ bundle (services/media-plane):
 | ecdsa-sig-formatter | 1.0.11 | Apache-2.0 | https://github.com/Brightspace/node-ecdsa-sig-formatter |
 | ee-first | 1.1.1 | MIT | https://github.com/jonathanong/ee-first |
 | enabled | 2.0.0 | MIT | https://github.com/3rd-Eden/enabled |
-| encodeurl | 2.0.0 | MIT | https://github.com/pillarjs/encodeurl |
+| encodeurl | 2.0.2 | MIT | https://github.com/pillarjs/encodeurl |
 | engine.io-parser | 5.2.3 | MIT | https://github.com/socketio/socket.io |
-| engine.io | 6.6.11 | MIT | https://github.com/socketio/socket.io |
+| engine.io | 6.6.13 | MIT | https://github.com/socketio/socket.io |
 | es-define-property | 1.0.1 | MIT | https://github.com/ljharb/es-define-property |
 | es-errors | 1.3.0 | MIT | https://github.com/ljharb/es-errors |
 | es-object-atoms | 1.1.2 | MIT | https://github.com/ljharb/es-object-atoms |
@@ -281,6 +282,7 @@ bundle (services/media-plane):
 | iconv-lite | 0.7.3 | MIT | https://github.com/pillarjs/iconv-lite |
 | inherits | 2.0.4 | ISC | https://github.com/isaacs/inherits |
 | ipaddr.js | 1.9.1 | MIT | https://github.com/whitequark/ipaddr.js |
+| ipaddr.js | 2.5.0 | MIT | https://github.com/whitequark/ipaddr.js |
 | is-promise | 4.0.0 | MIT | https://github.com/then/is-promise |
 | is-stream | 2.0.1 | MIT | https://github.com/sindresorhus/is-stream |
 | jsonwebtoken | 9.0.3 | MIT | https://github.com/auth0/node-jsonwebtoken |
@@ -296,8 +298,8 @@ bundle (services/media-plane):
 | lodash.once | 4.1.1 | MIT | https://github.com/lodash/lodash |
 | logform | 2.7.0 | MIT | https://github.com/winstonjs/logform |
 | math-intrinsics | 1.1.0 | MIT | https://github.com/es-shims/math-intrinsics |
-| media-typer | 1.1.0 | MIT | https://github.com/jshttp/media-typer |
-| mediasoup | 3.31.0 | ISC | https://github.com/versatica/mediasoup |
+| media-typer | 1.1.1 | MIT | https://github.com/jshttp/media-typer |
+| mediasoup | 3.32.2 | ISC | https://github.com/versatica/mediasoup |
 | merge-descriptors | 2.0.0 | MIT | https://github.com/sindresorhus/merge-descriptors |
 | mime-db | 1.52.0 | MIT | https://github.com/jshttp/mime-db |
 | mime-db | 1.54.0 | MIT | https://github.com/jshttp/mime-db |
@@ -306,27 +308,27 @@ bundle (services/media-plane):
 | ms | 2.1.3 | MIT | https://github.com/vercel/ms |
 | nats | 2.29.3 | Apache-2.0 | https://github.com/nats-io/nats.node |
 | negotiator | 0.6.3 | MIT | https://github.com/jshttp/negotiator |
-| negotiator | 1.0.0 | MIT | https://github.com/jshttp/negotiator |
+| negotiator | 1.1.0 | MIT | https://github.com/jshttp/negotiator |
 | nkeys.js | 1.1.0 | Apache-2.0 | https://github.com/nats-io/nkeys.js |
 | node-fetch | 3.3.2 | MIT | https://github.com/node-fetch/node-fetch |
 | object-assign | 4.1.1 | MIT | https://github.com/sindresorhus/object-assign |
 | object-inspect | 1.13.4 | MIT | https://github.com/inspect-js/object-inspect |
-| on-finished | 2.4.1 | MIT | https://github.com/jshttp/on-finished |
+| on-finished | 2.4.2 | MIT | https://github.com/jshttp/on-finished |
 | once | 1.4.0 | ISC | https://github.com/isaacs/once |
 | one-time | 1.0.0 | MIT | https://github.com/3rd-Eden/one-time |
 | parseurl | 1.3.3 | MIT | https://github.com/pillarjs/parseurl |
-| path-to-regexp | 8.4.0 | MIT | https://github.com/pillarjs/path-to-regexp |
+| path-to-regexp | 8.4.2 | MIT | https://github.com/pillarjs/path-to-regexp |
 | proxy-addr | 2.0.8 | MIT | https://github.com/jshttp/proxy-addr |
-| qs | 6.16.1 | BSD-3-Clause | https://github.com/ljharb/qs |
-| range-parser | 1.2.1 | MIT | https://github.com/jshttp/range-parser |
+| qs | 6.17.1 | BSD-3-Clause | https://github.com/ljharb/qs |
+| range-parser | 1.3.0 | MIT | https://github.com/jshttp/range-parser |
 | raw-body | 3.0.2 | MIT | https://github.com/stream-utils/raw-body |
 | readable-stream | 3.6.2 | MIT | https://github.com/nodejs/readable-stream |
-| redis | 6.3.0 | MIT | https://github.com/redis/node-redis |
+| redis | 6.4.0 | MIT | https://github.com/redis/node-redis |
 | router | 2.2.0 | MIT | https://github.com/pillarjs/router |
 | safe-buffer | 5.2.1 | MIT | https://github.com/feross/safe-buffer |
 | safe-stable-stringify | 2.5.0 | MIT | https://github.com/BridgeAR/safe-stable-stringify |
 | safer-buffer | 2.1.2 | MIT | https://github.com/ChALkeR/safer-buffer |
-| semver | 7.7.4 | ISC | https://github.com/npm/node-semver |
+| semver | 7.8.6 | ISC | https://github.com/npm/node-semver |
 | send | 1.2.1 | MIT | https://github.com/pillarjs/send |
 | serve-static | 2.2.1 | MIT | https://github.com/expressjs/serve-static |
 | setprototypeof | 1.2.0 | ISC | https://github.com/wesleytodd/setprototypeof |
@@ -334,7 +336,7 @@ bundle (services/media-plane):
 | side-channel-map | 1.0.1 | MIT | https://github.com/ljharb/side-channel-map |
 | side-channel-weakmap | 1.0.2 | MIT | https://github.com/ljharb/side-channel-weakmap |
 | side-channel | 1.1.1 | MIT | https://github.com/ljharb/side-channel |
-| socket.io-adapter | 2.5.7 | MIT | https://github.com/socketio/socket.io |
+| socket.io-adapter | 2.5.9 | MIT | https://github.com/socketio/socket.io |
 | socket.io-parser | 4.2.7 | MIT | https://github.com/socketio/socket.io |
 | socket.io | 4.8.4 | MIT | https://github.com/socketio/socket.io |
 | stack-trace | 0.0.10 | MIT | https://github.com/felixge/node-stack-trace |
@@ -355,7 +357,7 @@ bundle (services/media-plane):
 | winston-transport | 4.9.0 | MIT | https://github.com/winstonjs/winston-transport |
 | winston | 3.19.0 | MIT | https://github.com/winstonjs/winston |
 | wrappy | 1.0.2 | ISC | https://github.com/npm/wrappy |
-| ws | 8.21.3 | MIT | https://github.com/websockets/ws |
+| ws | 8.23.1 | MIT | https://github.com/websockets/ws |
 
 ---
 
@@ -374,9 +376,9 @@ covering the other.
 
 | Package | Version | License | Repository |
 |---|---|---|---|
-| @types/react | 19.3.0 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
+| @types/react | 19.3.3 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | csstype | 3.2.3 | MIT | https://github.com/frenic/csstype |
-| lucide-react | 1.78.0 | ISC | https://github.com/lucide-icons/lucide |
+| lucide-react | 1.81.0 | ISC | https://github.com/lucide-icons/lucide |
 | react-dom | 19.3.1 | MIT | https://github.com/react/react |
 | react | 19.3.1 | MIT | https://github.com/react/react |
 | scheduler | 0.28.0 | MIT | https://github.com/react/react |
