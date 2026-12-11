@@ -845,7 +845,8 @@ func TestAuthorizeJoinReapsExpiredSoftDisconnectAndRevokesHeldMoveGrant(t *testi
 	// Expire the soft-disconnect deadline WITHOUT running the background reaper.
 	_, err = ts.DB.Exec(`
 		UPDATE voice_participants
-		SET disconnect_expires_at = clock_timestamp() - INTERVAL '1 second'
+		SET disconnected_at = clock_timestamp() - INTERVAL '61 seconds',
+		    disconnect_expires_at = clock_timestamp() - INTERVAL '1 second'
 		WHERE channel_id = $1 AND user_id = $2
 	`, restrictedVC, target.ID)
 	require.NoError(t, err)
