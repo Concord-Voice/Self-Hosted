@@ -508,6 +508,20 @@ jobs:
           done
           # END strip-suppressed-sarif
 
+      - name: Point HEAD back at the selected merge commit
+        # upload-sarif reports `git rev-parse HEAD` as the analysis commit, not its
+        # `sha` input. The rules-and-ignore commit above exists only on this runner,
+        # so leaving HEAD there fails every upload with "commit not found".
+        # --soft moves HEAD only; the scanned tree, with the base's rules, stays.
+        if: inputs.external-verdict
+        env:
+          MERGE_SHA: ${{ inputs.selected-merge-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid selected merge SHA."; exit 1; }
+          git reset -q --soft "$MERGE_SHA"
+          test "$(git rev-parse HEAD)" = "$MERGE_SHA"
+
       - name: Upload custom-rules SARIF to Code Scanning
         if: inputs.run-custom && (inputs.external-verdict || github.event_name != 'pull_request')
         # Ordinary PR runs scan but do not upload: the protected run owns these
