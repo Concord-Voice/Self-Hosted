@@ -415,6 +415,9 @@ if grep -qE 'fixture-turn-secret|opaque-.*sentinel|-----BEGIN|PRIVATE KEY|/opt/c
   "$state/admit.out" "$state/admit.err" "$state/ready.out" "$state/ready.err"; then
   fail 'private output contained secret, raw diagnostic, or key material'
 fi
+[[ $(wc -l <"$state/ready.out") -eq 1 ]] \
+  && grep -qxE '^self-host coturn TLS ready \(tls=TLSv1\.3 key_exchange=[A-Za-z0-9]+ pqc=(hybrid|classical|unknown|unavailable)\)$' "$state/ready.out" \
+  || fail 'ordinary TLS readiness output did not match structured TLS 1.3 contract'
 
 # Every TLS consumer call must preserve the exact currently resolved authority.
 # Validate each ordinary config/ps invocation, not merely the earlier resolver.
@@ -463,6 +466,9 @@ selfhost_tls_ready >"$state/byo-ready.out" 2>"$state/byo-ready.err" \
   || fail 'BYO selected authority did not reach the TLS readiness consumer'
 if grep -qE 'synthetic-access|synthetic-secret|fixture-turn-secret|PRIVATE KEY|/opt/concord/|example\.invalid' \
   "$state/byo-admit.out" "$state/byo-admit.err" "$state/byo-ready.out" "$state/byo-ready.err"; then fail 'BYO readiness leaked private fixture values'; fi
+[[ $(wc -l <"$state/byo-ready.out") -eq 1 ]] \
+  && grep -qxE '^self-host coturn TLS ready \(tls=TLSv1\.3 key_exchange=[A-Za-z0-9]+ pqc=(hybrid|classical|unknown|unavailable)\)$' "$state/byo-ready.out" \
+  || fail 'BYO TLS readiness output did not match structured TLS 1.3 contract'
 
 # Same otherwise-valid resolved control reaches each private refusal boundary.
 export TLS_SCENARIO=render-error
@@ -516,6 +522,45 @@ elapsed_ns=$((after-before))
 (( elapsed_ns < 1500000000 )) || fail 'staged shared deadline exceeded bounded failure time'
 if grep -qE 'opaque-.*sentinel|fixture-turn-secret|/opt/concord/|example\.invalid' "$state/staged-refusal"; then
   fail 'staged deadline refusal exposed raw diagnostics'
+fi
+
+# Swap to a TLS 1.2-only loopback listener and verify fail-closed refusal with
+# the exact handshake refusal reason and zero diagnostic leakage.
+kill "$listener_pid" 2>/dev/null || true
+wait "$listener_pid" 2>/dev/null || true
+unset listener_pid
+export TLS_SCENARIO=ok
+cat >"$stage/listener-tls12.py" <<'PY'
+import pathlib, socket, ssl, sys
+sock=socket.socket(); sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+sock.bind(("127.0.0.1",5349)); sock.listen(20)
+ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+ctx.maximum_version=ssl.TLSVersion.TLSv1_2
+ctx.load_cert_chain(sys.argv[1],sys.argv[2])
+pathlib.Path(sys.argv[3]).touch()
+while True:
+    conn,_=sock.accept()
+    try:
+        conn.settimeout(4)
+        with ctx.wrap_socket(conn,server_side=True): pass
+    except (OSError,ssl.SSLError):
+        try: conn.close()
+        except OSError: pass
+PY
+python3 "$stage/listener-tls12.py" "$CERT_ROOT/cert.pem" "$CERT_ROOT/key.pem" "$state/listener-tls12-ready" \
+  >"$state/listener-tls12.log" 2>&1 &
+listener_pid=$!
+for _ in {1..100}; do [[ -e "$state/listener-tls12-ready" ]] && break; sleep 0.02; done
+[[ -e "$state/listener-tls12-ready" ]] || fail 'SETUP: TLS 1.2-only loopback listener did not bind 5349'
+rc=0; selfhost_tls_ready 1 >"$state/tls12-refusal.out" 2>"$state/tls12-refusal.err" || rc=$?
+[[ $rc -ne 0 ]] || fail 'readiness accepted a TLS 1.2-only listener'
+[[ ! -s "$state/tls12-refusal.out" ]] || fail 'TLS 1.2 refusal emitted unexpected stdout'
+[[ $(cat "$state/tls12-refusal.err") == 'self-host TLS handshake refused' ]] \
+  || fail 'TLS 1.2-only listener did not return fixed handshake refusal'
+if grep -qE 'synthetic-access|synthetic-secret|fixture-turn-secret|opaque-.*sentinel|-----BEGIN|PRIVATE KEY|/opt/concord/|example\.invalid|TLSv1\.2' \
+  "$state/tls12-refusal.out" "$state/tls12-refusal.err"; then
+  fail 'TLS 1.2 refusal leaked private fixture values or raw diagnostics'
 fi
 
 printf 'PASS: self-host TLS source and decoder contracts\n'

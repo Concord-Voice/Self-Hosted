@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import builtins
+import contextlib
 import io
 import os
 from pathlib import Path
@@ -381,7 +382,7 @@ class LoopbackTLS(unittest.TestCase):
         cls._openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=ignored.invalid", "-keyout", str(key), "-out", str(csr))
         cls._openssl("x509", "-req", "-in", str(csr), "-CA", str(cls.ca_cert), "-CAkey", str(cls.ca_key), "-CAcreateserial", "-days", "3", "-sha256", "-extfile", str(ext), "-out", str(cert))
 
-    def start_server(self, cert, key, behavior="tls"):
+    def start_server(self, cert, key, behavior="tls", maximum_version: ssl.TLSVersion | None = None):
         ready = threading.Event()
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -404,6 +405,8 @@ class LoopbackTLS(unittest.TestCase):
                     # Pin the floor so the fixture's protocol range is not a
                     # second variable in these certificate-trust tests.
                     context.minimum_version = ssl.TLSVersion.TLSv1_2
+                    if maximum_version is not None:
+                        context.maximum_version = maximum_version
                     context.load_cert_chain(str(cert), str(key))
                     tls_conn = context.wrap_socket(conn, server_side=True)
                     tls_conn.close()
@@ -722,6 +725,218 @@ class LoopbackTLS(unittest.TestCase):
             if old is None: os.environ.pop("SSLKEYLOGFILE", None)
             else: os.environ["SSLKEYLOGFILE"] = old
             stop.set(); listener.close(); thread.join(timeout=1)
+
+    def test_tls13_happy_path_returns_sanitized_telemetry(self):
+        listener, stop, thread, port = self.start_server(self.leaf_cert, self.leaf_key)
+        try:
+            observation = SUBJECT.observe_tls(str(self.leaf_cert), self.domain, port, 5)
+        finally:
+            stop.set(); listener.close(); thread.join(timeout=1)
+        self.assertIsInstance(observation, dict)
+        self.assertEqual(set(observation), {"tls_version", "key_exchange", "pqc_status"})
+        self.assertEqual(observation["tls_version"], "TLSv1.3")
+        allowed_groups = {token for token, _ in SUBJECT.TLS_GROUP_CATALOG.values()}
+        if hasattr(ssl.SSLSocket, "group") and ssl.OPENSSL_VERSION_INFO >= (3, 2, 0):
+            self.assertIn(observation["pqc_status"], (SUBJECT.PQC_HYBRID, SUBJECT.PQC_CLASSICAL))
+            self.assertIn(observation["key_exchange"], allowed_groups)
+        else:
+            self.assertEqual(observation["key_exchange"], SUBJECT.PQC_UNAVAILABLE)
+            self.assertEqual(observation["pqc_status"], SUBJECT.PQC_UNAVAILABLE)
+
+    def test_tls12_only_server_is_refused(self):
+        listener, stop, thread, port = self.start_server(
+            self.leaf_cert, self.leaf_key, maximum_version=ssl.TLSVersion.TLSv1_2
+        )
+        began = time.monotonic()
+        try:
+            assert_one_safe_refusal(
+                self,
+                SUBJECT.observe_tls,
+                str(self.leaf_cert),
+                self.domain,
+                port,
+                0.6,
+                expected_reason=HANDSHAKE_REFUSAL_REASON,
+            )
+        finally:
+            stop.set(); listener.close(); thread.join(timeout=1)
+        self.assertLess(time.monotonic() - began, 2.0, "TLS 1.2 refusal exceeded bounded budget")
+
+    def test_post_handshake_non_tls13_version_is_refused(self):
+        for reported_version in ("TLSv1.2", None):
+            with self.subTest(reported_version=reported_version):
+                listener, stop, thread, port = self.start_server(self.leaf_cert, self.leaf_key)
+                version_calls = []
+
+                def fake_version(sock):
+                    version_calls.append(True)
+                    return reported_version
+
+                try:
+                    with patch.object(ssl.SSLSocket, "version", fake_version):
+                        assert_one_safe_refusal(
+                            self,
+                            SUBJECT.observe_tls,
+                            str(self.leaf_cert),
+                            self.domain,
+                            port,
+                            0.4,
+                            expected_reason=HANDSHAKE_REFUSAL_REASON,
+                        )
+                finally:
+                    stop.set(); listener.close(); thread.join(timeout=1)
+                self.assertTrue(version_calls, "post-handshake version check was not reached")
+
+    def test_missing_tls13_prerequisite_fails_fast_without_retrying(self):
+        fake_tls_version = type("FakeTLSVersion", (), {"TLSv1_2": ssl.TLSVersion.TLSv1_2})()
+        cases = (
+            ("HAS_TLSv1_3", False),
+            ("TLSVersion", fake_tls_version),
+        )
+        for attr, replacement in cases:
+            with self.subTest(attr=attr):
+                with patch.object(ssl, attr, replacement), \
+                     patch.object(time, "sleep") as mock_sleep, \
+                     patch.object(socket, "socket") as mock_socket:
+                    assert_one_safe_refusal(
+                        self,
+                        SUBJECT.observe_tls,
+                        str(self.leaf_cert),
+                        self.domain,
+                        5349,
+                        5,
+                        expected_reason="self-host TLS prerequisite unavailable",
+                    )
+                mock_sleep.assert_not_called()
+                mock_socket.assert_not_called()
+
+
+class TestPQCReadinessAndCLI(unittest.TestCase):
+    def test_classify_key_exchange_matrix(self):
+        cases = (
+            # Hybrid PQC groups
+            ("X25519MLKEM768", ("X25519MLKEM768", "hybrid")),
+            ("SecP256r1MLKEM768", ("SecP256r1MLKEM768", "hybrid")),
+            ("SecP384r1MLKEM1024", ("SecP384r1MLKEM1024", "hybrid")),
+            ("x25519mlkem768", ("X25519MLKEM768", "hybrid")),
+            # Classical groups and OpenSSL/IANA aliases
+            ("X25519", ("X25519", "classical")),
+            ("x25519", ("X25519", "classical")),
+            ("X448", ("X448", "classical")),
+            ("x448", ("X448", "classical")),
+            ("secp256r1", ("secp256r1", "classical")),
+            ("prime256v1", ("secp256r1", "classical")),
+            ("P-256", ("secp256r1", "classical")),
+            ("secp384r1", ("secp384r1", "classical")),
+            ("P-384", ("secp384r1", "classical")),
+            ("secp521r1", ("secp521r1", "classical")),
+            ("P-521", ("secp521r1", "classical")),
+            # Unrecognized or hostile strings must never be reflected
+            ("brainpoolP256r1", ("unknown", "unknown")),
+            ("X25519; injected=1", ("unknown", "unknown")),
+            (" X25519 ", ("unknown", "unknown")),
+            ("/opt/concord/secret", ("unknown", "unknown")),
+            # Unavailable / empty / non-string
+            (None, ("unavailable", "unavailable")),
+            ("", ("unavailable", "unavailable")),
+            (123, ("unavailable", "unavailable")),
+        )
+        for raw_group, expected in cases:
+            with self.subTest(raw_group=raw_group):
+                self.assertEqual(SUBJECT._classify_key_exchange(raw_group), expected)
+
+    def test_observe_key_exchange_handles_socket_variants_and_errors(self):
+        class StubSocket:
+            def __init__(self, result=None, exc=None):
+                self._result = result
+                self._exc = exc
+
+            def group(self):
+                if self._exc is not None:
+                    raise self._exc
+                return self._result
+
+        self.assertEqual(SUBJECT._observe_key_exchange(object()), ("unavailable", "unavailable"))
+        non_callable = type("NonCallableGroupSocket", (), {"group": "X25519"})()
+        self.assertEqual(SUBJECT._observe_key_exchange(non_callable), ("unavailable", "unavailable"))
+        self.assertEqual(
+            SUBJECT._observe_key_exchange(StubSocket(exc=NotImplementedError())),
+            ("unavailable", "unavailable"),
+        )
+        self.assertEqual(
+            SUBJECT._observe_key_exchange(StubSocket(exc=ssl.SSLError("unsupported"))),
+            ("unavailable", "unavailable"),
+        )
+        for bad_value in (None, "", 123):
+            with self.subTest(bad_value=bad_value):
+                self.assertEqual(
+                    SUBJECT._observe_key_exchange(StubSocket(result=bad_value)),
+                    ("unavailable", "unavailable"),
+                )
+        self.assertEqual(
+            SUBJECT._observe_key_exchange(StubSocket(result="X25519MLKEM768")),
+            ("X25519MLKEM768", "hybrid"),
+        )
+        self.assertEqual(
+            SUBJECT._observe_key_exchange(StubSocket(result="prime256v1")),
+            ("secp256r1", "classical"),
+        )
+        hostile = "/opt/concord/secret"
+        observed = SUBJECT._observe_key_exchange(StubSocket(result=hostile))
+        self.assertEqual(observed, ("unknown", "unknown"))
+        self.assertNotIn(hostile, observed)
+
+    def test_main_ready_stdout_contract_and_admit_unchanged(self):
+        with tempfile.TemporaryDirectory(prefix="concord-tls-cli-") as temp:
+            ready_cases = (
+                (
+                    {"tls_version": "TLSv1.3", "key_exchange": "X25519MLKEM768", "pqc_status": "hybrid"},
+                    "self-host coturn TLS ready (tls=TLSv1.3 key_exchange=X25519MLKEM768 pqc=hybrid)",
+                ),
+                (
+                    {"tls_version": "TLSv1.3", "key_exchange": "X25519", "pqc_status": "classical"},
+                    "self-host coturn TLS ready (tls=TLSv1.3 key_exchange=X25519 pqc=classical)",
+                ),
+                (
+                    {"tls_version": "TLSv1.3", "key_exchange": "unknown", "pqc_status": "unknown"},
+                    "self-host coturn TLS ready (tls=TLSv1.3 key_exchange=unknown pqc=unknown)",
+                ),
+                (
+                    {"tls_version": "TLSv1.3", "key_exchange": "unavailable", "pqc_status": "unavailable"},
+                    "self-host coturn TLS ready (tls=TLSv1.3 key_exchange=unavailable pqc=unavailable)",
+                ),
+            )
+            for observation, expected_line in ready_cases:
+                with self.subTest(pqc_status=observation["pqc_status"]):
+                    stdout = io.StringIO()
+                    stderr = io.StringIO()
+                    with patch.object(SUBJECT, "_read_tls_data", return_value=("example.invalid", SUBJECT.CERT_ROOT)), \
+                         patch.object(SUBJECT, "validate_metadata", return_value=None), \
+                         patch.object(SUBJECT, "_compose_model", return_value={}), \
+                         patch.object(SUBJECT, "_selected_container", return_value={}), \
+                         patch.object(SUBJECT, "_observe_tls_until", return_value=observation), \
+                         contextlib.redirect_stdout(stdout), \
+                         contextlib.redirect_stderr(stderr):
+                        rc = SUBJECT._main(["ready", temp, "concordfixture", "5", "", "--", "-f", "docker-compose.yml"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(stderr.getvalue(), "")
+                    self.assertEqual(stdout.getvalue(), expected_line + "\n")
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch.object(SUBJECT, "_read_tls_data", return_value=("example.invalid", SUBJECT.CERT_ROOT)), \
+                 patch.object(SUBJECT, "validate_metadata", return_value=None), \
+                 patch.object(SUBJECT, "_compose_model", return_value={}), \
+                 patch.object(SUBJECT, "_selected_container") as mock_container, \
+                 patch.object(SUBJECT, "_observe_tls_until") as mock_observe, \
+                 contextlib.redirect_stdout(stdout), \
+                 contextlib.redirect_stderr(stderr):
+                rc = SUBJECT._main(["admit", temp, "concordfixture", "5", "", "--", "-f", "docker-compose.yml"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertEqual(stdout.getvalue(), "self-host TLS admission ready\n")
+            mock_container.assert_not_called()
+            mock_observe.assert_not_called()
 
 
 if __name__ == "__main__":

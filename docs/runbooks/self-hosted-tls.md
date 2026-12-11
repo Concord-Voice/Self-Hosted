@@ -10,9 +10,10 @@ proxy + coturn TURNS) in one of three modes. All three converge on the **same
 canonical cert directory**. The installer prints the selected `sudo` command and
 reports `Install configured. Certificate delivery and coturn TLS checks are pending.`
 Provisioning reports `Certificate source and coturn delivery complete.` only after
-source validation and required fan-out work finish. The self-host lifecycle reports
+source validation and required fan-out work finish. The self-host lifecycle reports sanitized fixed-token protocol and key-exchange status
+(`self-host coturn TLS ready (tls=TLSv1.3 key_exchange=<token> pqc=<token>)`) and
 `coturn TLS listener loaded the selected certificate (5349).` only after its bounded,
-hostname-verified handshake confirms the selected leaf.
+hostname-verified **TLS 1.3** handshake confirms the selected leaf.
 
 The basic self-host release requires a parsed IPv4 `PUBLIC_IP`; IPv6-only TURN
 deployment is unsupported. The standalone certificate helper can still handle
@@ -216,8 +217,9 @@ mean coturn has loaded the certificate yet. Then install the rendered vhost, run
 `sudo nginx -t`, reload nginx, prepare the security-event log boundary, and start the
 stack with `./infrastructure/deploy/concord-selfhost up`. Finish with
 `./infrastructure/deploy/concord-selfhost health`. That command reports the selected
-certificate as loaded only after a bounded TLS handshake on the local published
-5349/TCP listener returns the expected leaf.
+certificate as loaded—along with sanitized fixed-token protocol and key-exchange
+status—only after a bounded **TLS 1.3** handshake on the local published 5349/TCP
+listener returns the expected leaf.
 
 If delivery fails but the source pair is still valid, preserve it and retry only the
 existing copy hook with the quoted command shown by the failure guidance. Replace
@@ -248,12 +250,63 @@ public ingress, NAT traversal, relay reachability or TURN allocation. Local
 self-signed certificates remain untrusted by desktop clients; imported certificates
 must be trusted and cover the service names clients use.
 
+## TLS protocol floor and post-quantum readiness
+
+Self-hosted origins enforce **TLS 1.3** across both host nginx (`443/tcp`) and coturn
+TURNS (`5349/tcp`). Legacy TLS 1.2-only probes and clients are intentionally rejected.
+
+- **Host nginx (`443/tcp`):** All three HTTPS `server` blocks in
+  `infrastructure/deploy/nginx/concordvoice.conf` (API/apex, media, and TURN
+  444-sink) and `infrastructure/deploy/nginx/admin-console.conf.template` enforce
+  `ssl_protocols TLSv1.3;`, `ssl_ecdh_curve auto;`, and
+  `ssl_prefer_server_ciphers off;` (dropping TLS 1.2 `ssl_ciphers`). On Debian 12
+  and Ubuntu 24.04 (OpenSSL 3.0), this negotiates classical TLS 1.3 groups
+  (`X25519`/`secp256r1`) and automatically upgrades to hybrid post-quantum
+  `X25519MLKEM768` once the host upgrades to OpenSSL 3.5+, with zero config changes.
+- **Coturn TURNS (`5349/tcp`):** `infrastructure/docker/coturn/turnserver.conf`
+  sets `no-tlsv1_2`, enforcing a TLS 1.3 minimum on `5349/tcp`. DTLS listeners
+  are disabled by default (`--dtls` is not enabled) and are **unsupported** with
+  `no-tlsv1_2` on the pinned `coturn/coturn:4.19.2-alpine` image because
+  upstream `4.19.2` caps `dtls_ctx` to `DTLS1_VERSION` when `no-tlsv1_2` is
+  set (`src/apps/relay/mainrelay.c`), rather than retaining `DTLSv1.2`. On TCP
+  TURNS (`5349/tcp`), `coturn/coturn:4.19.2-alpine` (OpenSSL 3.5+) negotiates
+  `X25519MLKEM768` by default.
+- **Readiness output (`selfhost-tls.py` / `concord-selfhost health`):**
+  `infrastructure/deploy/selfhost-tls.py` enforces `ssl.TLSVersion.TLSv1_3`
+  (failing closed with `self-host TLS handshake refused` on TLS 1.2-only
+  listeners) and emits the fixed-token line:
+
+  ```text
+  self-host coturn TLS ready (tls=TLSv1.3 key_exchange=<token> pqc=<token>)
+  ```
+
+  where `pqc` is one of:
+  - `hybrid` — `X25519MLKEM768`, `SecP256r1MLKEM768`, or `SecP384r1MLKEM1024`
+  - `classical` — `X25519`, `X448`, `secp256r1`, `secp384r1`, or `secp521r1`
+  - `unknown` — unrecognized group (raw OpenSSL strings are never echoed)
+  - `unavailable` — host Python < 3.15 or OpenSSL < 3.2 lacking
+    `SSLSocket.group()`, including stock Debian 12 / Ubuntu 24.04
+
+  `concord-selfhost health --json` `schema: 1` is unchanged.
+- **Manual verification:** From an OpenSSL 3.5+ client, run read-only
+  `openssl s_client` checks:
+
+  ```bash
+  # Positive TLS 1.3 / PQC check (expect TLSv1.3 and X25519MLKEM768 for coturn)
+  openssl s_client -connect <host>:5349 -servername <domain> -tls1_3 -brief </dev/null
+
+  # Negative TLS 1.2 rejection check (expect handshake failure on :5349 and :443)
+  openssl s_client -connect <host>:5349 -servername <domain> -tls1_2 </dev/null
+  openssl s_client -connect <host>:443 -servername <domain> -tls1_2 </dev/null
+  ```
+
 ## Security notes
 
 - No custom crypto: all issuance and validation uses `openssl` and `certbot` only.
 - The scripts never log key material, key fingerprints, PEM bytes, raw environment
-  values or raw TLS diagnostics. Certificate paths and public-certificate
-  fingerprints may be shown.
+  values or raw TLS diagnostics (including raw OpenSSL group names; readiness
+  output uses fixed allowlisted tokens only). Certificate paths and
+  public-certificate fingerprints may be shown.
 - The source private key is mode `0600`; the delivered coturn key is mode `0400`
   with owner `65534:65533`, under root-owned `0711` directories.
 - coturn `turns:<host>:5349` works in all three modes. `copy-certs.sh` mounts the

@@ -17,6 +17,8 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -328,6 +330,49 @@ def observe(module_path: Path, cert_path: Path, port: int, budget: float,
             "bounded selected consumer TLS observation had the wrong result")
 
 
+def refuse_tls12(cert_path: Path, port: int) -> None:
+    """Require the live coturn TLS listener on 5349/tcp to refuse TLS 1.2-only handshakes."""
+    pem = cert_path.read_text(encoding="utf-8")
+    begin = "-----BEGIN CERTIFICATE-----"
+    end = "-----END CERTIFICATE-----"
+    first = pem.find(begin)
+    last = pem.find(end, first + len(begin)) if first >= 0 else -1
+    require(first >= 0 and last >= 0,
+            "selected consumer certificate was unavailable for TLS 1.2 refusal check")
+    first_leaf_pem = pem[first:last + len(end)] + "\n"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.maximum_version = ssl.TLSVersion.TLSv1_2
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
+    context.hostname_checks_common_name = False
+    if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.load_verify_locations(cadata=first_leaf_pem)
+    try:
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+    except OSError:
+        raise AcceptanceFailure("selected coturn listener unreachable during TLS 1.2 refusal check") from None
+    with raw:
+        try:
+            with context.wrap_socket(raw, server_hostname=DOMAIN,
+                                     do_handshake_on_connect=False) as tls_sock:
+                tls_sock.do_handshake()
+                raise AcceptanceFailure(
+                    f"selected coturn listener admitted TLS 1.2 downgrade ({tls_sock.version()})"
+                )
+        except AcceptanceFailure:
+            raise
+        except ssl.SSLCertVerificationError:
+            raise AcceptanceFailure(
+                "selected coturn listener reached cert verification on TLS 1.2 instead of rejecting protocol"
+            ) from None
+        except (ssl.SSLError, ConnectionResetError, BrokenPipeError, EOFError):
+            return
+        except OSError:
+            raise AcceptanceFailure("selected coturn TLS 1.2 refusal check failed unexpectedly") from None
+
+
 def validate_projection(model: dict, project: Path) -> tuple[list[str], str, str]:
     service = model.get("services", {}).get("coturn")
     require(isinstance(service, dict), "selected Compose model omitted coturn")
@@ -615,6 +660,7 @@ def main() -> None:
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             observe(DEPLOY / "selfhost-tls.py", cert_path,
                     port, 15.0, should_succeed=True)
+            refuse_tls12(cert_path, port)
         require(consumer_id is not None, "owned selected coturn consumer was not created")
         print(f"selected-consumer identity mapping: runtime project={runtime_project}; container-name projection={runtime_name}; hook project={runtime_project}/coturn")
         print(f"selected-consumer image mapping: compose={CANONICAL_IMAGE}; runtime={IMAGE}; id={coturn_image_id}")

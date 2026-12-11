@@ -19,6 +19,7 @@ SUITES=(
   infrastructure/deploy/tests/test-selfhost-cert-delivery.sh
   infrastructure/deploy/tests/test-selfhost-tls-readiness.sh
   infrastructure/deploy/tests/test-selfhost-tls-callers.sh
+  infrastructure/deploy/tests/test-selfhost-tls-defaults.sh
   infrastructure/deploy/tests/test-copy-certs.sh
   infrastructure/deploy/tests/test-selfhost-tls-selected-consumer.sh
 )

@@ -21,6 +21,11 @@ server {
     ssl_certificate     /etc/nginx/cloudflare/origin.pem;
     ssl_certificate_key /etc/nginx/cloudflare/origin.key;
 
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve auto;
+    ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
+
     # CONCORD_ADMIN_CLIENT_IP_PROVENANCE
 
     # TLS selects the client-certificate policy before HTTP Host routing. Do
