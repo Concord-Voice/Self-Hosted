@@ -204,3 +204,34 @@ func TestRecordDMFence_DepartingUsersDoNotCountAsRemaining(t *testing.T) {
 		require.Len(t, fenceRows(t, db, conv), 1)
 	})
 }
+
+// TestRecordDMFence_ReportsEachStatementFailure: each statement names its
+// failure, and the caller gets the error with no epochs.
+func TestRecordDMFence_ReportsEachStatementFailure(t *testing.T) {
+	db := krSetupDB(t)
+	owner, member := fenceSeedUser(t, db), fenceSeedUser(t, db)
+	conv := fenceSeedConversation(t, db, []string{owner, member}, 1)
+	cases := []struct {
+		name    string
+		prepare func(*testing.T, *sql.Tx)
+		want    string
+	}{
+		{"epoch read", krRenameTable("dm_channel_keys"), "record dm fence: read epoch"},
+		{"participant read", krRenameTable("dm_participants"), "record dm fence: read participants"},
+		{"ledger insert", krFailOn("dm_key_revocations", "INSERT"), "record dm fence: insert"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tx, err := db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			tc.prepare(t, tx)
+			revoked, successor, err := keyrotation.RecordDMFenceTx(ctx, tx, conv, []string{member}, "member_removed", owner)
+			require.ErrorContains(t, err, tc.want)
+			require.Zero(t, revoked)
+			require.Zero(t, successor)
+		})
+	}
+	require.Empty(t, fenceRows(t, db, conv))
+}

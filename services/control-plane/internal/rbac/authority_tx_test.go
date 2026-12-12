@@ -549,3 +549,72 @@ func TestFenceKnownLossTx_RemainingMemberKeepsVisibilityWalk(t *testing.T) {
 		assert.NotContains(t, users, departed, "a member who still sees %s keeps it", channelID)
 	}
 }
+
+// TestFenceKnownLossTx_RefusesNonCanonicalInputBeforeAnyStatement: a malformed
+// server, actor, channel or denied-user ID is refused with no transaction
+// statement (the tx is nil, so any statement would panic).
+func TestFenceKnownLossTx_RefusesNonCanonicalInputBeforeAnyStatement(t *testing.T) {
+	h := &Handler{}
+	valid := uuid.NewString()
+	cases := []struct {
+		name                     string
+		serverID, actorID, users string
+		channelIDs               []string
+		want                     string
+	}{
+		{"server", "not-a-uuid", valid, valid, []string{valid}, "server"},
+		{"actor", valid, "not-a-uuid", valid, []string{valid}, "invalid user ID"},
+		{"channel", valid, valid, valid, []string{"not-a-uuid"}, "channel ID"},
+		{"denied user", valid, valid, "not-a-uuid", []string{valid}, "candidate user ID"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rotations, denied, err := h.FenceKnownLossTx(context.Background(), nil, tc.serverID, tc.actorID, tc.users, tc.channelIDs)
+			require.Error(t, err)
+			assert.Contains(t, strings.ToLower(err.Error()), strings.ToLower(tc.want))
+			assert.Nil(t, rotations)
+			assert.Nil(t, denied)
+		})
+	}
+}
+
+// TestFenceKnownLossTx_NoChannelsIsNoop: an empty channel set issues no
+// statement and returns empty, non-nil results.
+func TestFenceKnownLossTx_NoChannelsIsNoop(t *testing.T) {
+	h := &Handler{}
+	rotations, denied, err := h.FenceKnownLossTx(context.Background(), nil, uuid.NewString(), uuid.NewString(), uuid.NewString(), nil)
+	require.NoError(t, err)
+	assert.NotNil(t, rotations)
+	assert.Empty(t, rotations)
+	assert.NotNil(t, denied)
+	assert.Empty(t, denied)
+}
+
+// TestFenceKnownLossTx_ReportsStatementFailures: a failed membership read and
+// a failed set-based rotation each return their error and no partial result.
+func TestFenceKnownLossTx_ReportsStatementFailures(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	serverID, departed, channelIDs := departedFenceFixture(t, db)
+	h := &Handler{db: db, resolver: NewResolver(db, nil, nil)}
+	cases := []struct {
+		name, rename, want string
+	}{
+		{"membership read", "server_members", "check departed user membership"},
+		{"set-based rotation", "channel_initial_key_distributions", "revoke topology channel key candidates"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tx, err := db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			_, err = tx.Exec(`ALTER TABLE ` + tc.rename + ` RENAME TO authority_tx_gone`)
+			require.NoError(t, err)
+			rotations, denied, err := h.FenceKnownLossTx(ctx, tx, serverID, departed, departed, channelIDs)
+			require.ErrorContains(t, err, tc.want)
+			assert.Nil(t, rotations)
+			assert.Nil(t, denied)
+		})
+	}
+}
