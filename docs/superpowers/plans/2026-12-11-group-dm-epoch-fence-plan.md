@@ -82,7 +82,7 @@ No lockfiles change.
 ```bash
 cd services/control-plane
 # Test DB and Redis per docs/development.md "Testing"; -p 1 is required.
-export DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/concord?sslmode=disable
+export DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/concord?sslmode=disable  # pragma: allowlist secret
 ```
 
 ---
