@@ -2,17 +2,20 @@ package database_test
 
 import (
 	"database/sql"
+	"regexp"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
-// Migration 000220: the control-plane runtime roles. concord_rt is a NOLOGIN
-// group that holds every runtime grant; concord_app is the login identity and
-// a member of it. The migration never sets LOGIN or a password.
+// Migration 000220: the control-plane runtime roles, named per database
+// (RuntimeRoleNames). The tests write the short names concord_rt (the NOLOGIN
+// group that holds every runtime grant) and concord_app (the login identity, a
+// member of it); the helpers replace them with the derived names. The migration never sets LOGIN or a password.
 //
 // Every test runs on a transaction that is always rolled back. It runs the
 // down FILE TEXT and then the up FILE TEXT, so it starts from a database
@@ -25,6 +28,60 @@ type m220Env struct {
 	tx    *sql.Tx
 	upSQL string
 	dnSQL string
+	rt    string // the runtime group for the test database
+	app   string // the login role for the test database
+	dbase string // the test database's name
+	later string // 000221's down, run first so 000220's down sees its own state
+}
+
+// m220RoleToken matches the short names the tests write, concord_rt and
+// concord_app, but not concord_admin_rt or the concord_rt_ops_reader_*
+// functions. sub replaces them with the test database's derived names.
+var m220RoleToken = regexp.MustCompile(`\bconcord_(app|rt)\b`)
+
+func (e *m220Env) sub(s string) string {
+	return m220RoleToken.ReplaceAllStringFunc(s, func(m string) string {
+		if m == "concord_app" {
+			return e.app
+		}
+		return e.rt
+	})
+}
+
+func (e *m220Env) subArgs(args []any) []any {
+	out := make([]any, len(args))
+	for i, a := range args {
+		if v, ok := a.(string); ok {
+			a = e.sub(v)
+		}
+		out[i] = a
+	}
+	return out
+}
+
+func (e *m220Env) row(q string, args ...any) *sql.Row {
+	return e.tx.QueryRow(e.sub(q), e.subArgs(args)...)
+}
+
+func (e *m220Env) query(q string, args ...any) (*sql.Rows, error) {
+	return e.tx.Query(e.sub(q), e.subArgs(args)...)
+}
+
+// comment sets the comment on a role (a short or a full name). The test
+// database name and the markers hold no quote.
+func (e *m220Env) comment(role, text string) {
+	e.t.Helper()
+	if text == "" {
+		e.exec(`COMMENT ON ROLE ` + quoteIdent(e.sub(role)) + ` IS NULL`)
+		return
+	}
+	e.exec(`COMMENT ON ROLE ` + quoteIdent(e.sub(role)) + ` IS '` + text + `'`)
+}
+
+// mark gives role (a short name) this database's ownership marker.
+func (e *m220Env) mark(role string) {
+	e.t.Helper()
+	e.comment(role, "concord-cp-runtime:"+e.dbase)
 }
 
 func m220Read(t *testing.T, direction string) string {
@@ -48,29 +105,36 @@ func newM220Raw(t *testing.T) *m220Env {
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	t.Cleanup(func() { migrationRollback(t, tx) })
-	return &m220Env{t: t, db: db, tx: tx, upSQL: upSQL, dnSQL: dnSQL}
+	var dbName string
+	require.NoError(t, tx.QueryRow(`SELECT current_database()`).Scan(&dbName))
+	rt, app := database.RuntimeRoleNames(dbName)
+	later := migrationReadFile(t, "../../migrations/000221_cp_runtime_reach_hardening.down.sql")
+	return &m220Env{t: t, db: db, tx: tx, upSQL: upSQL, dnSQL: dnSQL, rt: rt, app: app, dbase: dbName, later: later}
 }
 
 func (e *m220Env) exec(q string, args ...any) {
 	e.t.Helper()
-	_, err := e.tx.Exec(q, args...)
+	_, err := e.tx.Exec(e.sub(q), e.subArgs(args)...)
 	require.NoError(e.t, err)
 }
 
-func (e *m220Env) up()   { e.t.Helper(); e.exec(e.upSQL) }
-func (e *m220Env) down() { e.t.Helper(); e.exec(e.dnSQL) }
+func (e *m220Env) up() { e.t.Helper(); e.exec(e.upSQL) }
+
+// down undoes 000221 and then 000220: the database under test is migrated
+// to the latest version.
+func (e *m220Env) down() { e.t.Helper(); e.exec(e.later); e.exec(e.dnSQL) }
 
 func (e *m220Env) boolOf(q string, args ...any) bool {
 	e.t.Helper()
 	var v bool
-	require.NoError(e.t, e.tx.QueryRow(q, args...).Scan(&v))
+	require.NoError(e.t, e.row(q, args...).Scan(&v))
 	return v
 }
 
 func (e *m220Env) intOf(q string, args ...any) int {
 	e.t.Helper()
 	var v int
-	require.NoError(e.t, e.tx.QueryRow(q, args...).Scan(&v))
+	require.NoError(e.t, e.row(q, args...).Scan(&v))
 	return v
 }
 
@@ -78,7 +142,7 @@ func (e *m220Env) intOf(q string, args ...any) int {
 func (e *m220Env) refuse(code, q string, args ...any) {
 	e.t.Helper()
 	e.exec(`SAVEPOINT m220`)
-	_, err := e.tx.Exec(q, args...)
+	_, err := e.tx.Exec(e.sub(q), e.subArgs(args)...)
 	migrationRequirePQError(e.t, err, code, "")
 	e.exec(`ROLLBACK TO SAVEPOINT m220`)
 }
@@ -97,7 +161,7 @@ func (e *m220Env) runtimeRefuses(code, q string, args ...any) {
 	e.t.Helper()
 	e.exec(`SAVEPOINT m220_rr`)
 	e.exec(`SET LOCAL ROLE concord_app`)
-	_, err := e.tx.Exec(q, args...)
+	_, err := e.tx.Exec(e.sub(q), e.subArgs(args)...)
 	migrationRequirePQError(e.t, err, code, "")
 	e.exec(`ROLLBACK TO SAVEPOINT m220_rr`)
 }
@@ -116,7 +180,7 @@ func TestMigration000220_RoleAttributes(t *testing.T) {
 	e := newM220(t)
 	for _, role := range []string{"concord_rt", "concord_app"} {
 		var super, createDB, createRole, repl, bypass, login bool
-		require.NoError(t, e.tx.QueryRow(`SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolcanlogin
+		require.NoError(t, e.row(`SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolcanlogin
 			FROM pg_roles WHERE rolname = $1`, role).Scan(&super, &createDB, &createRole, &repl, &bypass, &login))
 		assert.False(t, super, role)
 		assert.False(t, createDB, role)
@@ -133,7 +197,7 @@ func TestMigration000220_Memberships(t *testing.T) {
 		member, role         string
 		inherit, set, admins bool
 	}
-	rows, err := e.tx.Query(`SELECT m.rolname, r.rolname, a.inherit_option, a.set_option, a.admin_option
+	rows, err := e.query(`SELECT m.rolname, r.rolname, a.inherit_option, a.set_option, a.admin_option
 		FROM pg_auth_members a
 		JOIN pg_roles m ON m.oid = a.member
 		JOIN pg_roles r ON r.oid = a.roleid
@@ -148,8 +212,8 @@ func TestMigration000220_Memberships(t *testing.T) {
 	}
 	require.NoError(t, rows.Close())
 	assert.Equal(t, []edge{
-		{member: "concord_app", role: "concord_rt", inherit: true, set: true},
-		{member: "concord_rt", role: "concord_admin_rt", inherit: false, set: true},
+		{member: e.app, role: e.rt, inherit: true, set: true},
+		{member: e.rt, role: "concord_admin_rt", inherit: false, set: true},
 	}, got)
 	assert.True(t, e.boolOf(`SELECT pg_has_role('concord_app', 'concord_admin_rt', 'SET')`))
 	assert.False(t, e.boolOf(`SELECT pg_has_role('concord_app', 'concord_admin_rt', 'USAGE')`))
@@ -210,7 +274,7 @@ func TestMigration000220_CarveOuts(t *testing.T) {
 // nothing, so it can neither disable a trigger nor skip it by replica mode.
 func TestMigration000220_TriggerGuardedTables(t *testing.T) {
 	e := newM220(t)
-	rows, err := e.tx.Query(`SELECT c.relname, tg.tgname
+	rows, err := e.query(`SELECT c.relname, tg.tgname
 		FROM pg_trigger tg
 		JOIN pg_class c ON c.oid = tg.tgrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -250,6 +314,8 @@ func TestMigration000220_Idempotent(t *testing.T) {
 	e.down()
 	e.exec(`CREATE ROLE concord_app NOLOGIN CREATEDB REPLICATION`)
 	e.exec(`CREATE ROLE concord_rt NOLOGIN CREATEROLE BYPASSRLS`)
+	e.mark("concord_app")
+	e.mark("concord_rt")
 	e.up()
 	for _, role := range []string{"concord_rt", "concord_app"} {
 		assert.False(t, e.boolOf(`SELECT rolcreatedb OR rolreplication OR rolcreaterole OR rolbypassrls OR rolsuper
@@ -261,10 +327,10 @@ func TestMigration000220_RerunKeepsLogin(t *testing.T) {
 	e := newM220(t)
 	e.setTestLogin()
 	var before string
-	require.NoError(t, e.tx.QueryRow(`SELECT rolpassword FROM pg_authid WHERE rolname = 'concord_app'`).Scan(&before))
+	require.NoError(t, e.row(`SELECT rolpassword FROM pg_authid WHERE rolname = 'concord_app'`).Scan(&before))
 	e.up()
 	var after string
-	require.NoError(t, e.tx.QueryRow(`SELECT rolpassword FROM pg_authid WHERE rolname = 'concord_app'`).Scan(&after))
+	require.NoError(t, e.row(`SELECT rolpassword FROM pg_authid WHERE rolname = 'concord_app'`).Scan(&after))
 	assert.Equal(t, before, after)
 	assert.True(t, e.boolOf(`SELECT rolcanlogin FROM pg_roles WHERE rolname = 'concord_app'`))
 	assert.True(t, e.boolOf(`SELECT rolvaliduntil = '2100-01-01 00:00:00+00' FROM pg_roles WHERE rolname = 'concord_app'`))
@@ -297,7 +363,7 @@ func TestMigration000220_DownKeepsLoginRole(t *testing.T) {
 
 func TestMigration000220_Wrappers(t *testing.T) {
 	e := newM220(t)
-	rows, err := e.tx.Query(`SELECT p.proname, p.prosecdef, r.rolname, COALESCE(p.proconfig, '{}')::text,
+	rows, err := e.query(`SELECT p.proname, p.prosecdef, r.rolname, COALESCE(p.proconfig, '{}')::text,
 			has_function_privilege('public', p.oid, 'EXECUTE'),
 			has_function_privilege('concord_app', p.oid, 'EXECUTE')
 		FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner
@@ -313,7 +379,7 @@ func TestMigration000220_Wrappers(t *testing.T) {
 		assert.Equal(t, "{\"search_path=pg_catalog, public, pg_temp\"}", config, name)
 		assert.False(t, public, name)
 		assert.True(t, runtime, name)
-		assert.NotEqual(t, "concord_app", owner, name)
+		assert.NotEqual(t, e.app, owner, name)
 	}
 	require.NoError(t, rows.Close())
 	assert.Equal(t, []string{
@@ -326,3 +392,152 @@ func quoteIdent(s string) string {
 	return `"` + s + `"`
 }
 
+// Only the two expected edges may name the runtime roles: no other member of
+// concord_rt or concord_app, and no member of concord_admin_rt beyond
+// concord_rt and the owner that 000077 granted it to.
+func TestMigration000220_MembershipGrantees(t *testing.T) {
+	for _, grant := range []string{"concord_rt", "concord_app", "concord_admin_rt"} {
+		t.Run(grant, func(t *testing.T) {
+			e := newM220(t)
+			e.exec(`CREATE ROLE m220_extra NOLOGIN`)
+			e.exec(`GRANT ` + grant + ` TO m220_extra`)
+			e.refuse("55000", e.upSQL)
+			e.exec(`REVOKE ` + grant + ` FROM m220_extra`)
+			e.up()
+		})
+	}
+}
+
+// m220OwnerOnlyTables are written only by migrations, by owner-operated
+// functions or by the SECURITY DEFINER quota charge trigger.
+var m220OwnerOnlyTables = []string{
+	"accountguard_state",
+	"expiration_held_stamps_evidence",
+	"expiration_keep_pins_evidence",
+	"linked_chat_sync_receipts",
+	"message_id_quota_author_bindings",
+	"message_id_quota_capacity",
+	"message_id_quota_pool_shards",
+	"message_id_quota_pools",
+	"message_id_quota_server_bindings",
+	"message_id_reservation_account_usage",
+	"message_id_reservation_policy",
+	"message_id_reservation_quota",
+	"message_id_reservation_rollout",
+	"permission_override_strip_receipts",
+	"schema_migrations",
+}
+
+func TestMigration000220_OwnerOnlyTables(t *testing.T) {
+	e := newM220(t)
+	for _, table := range m220OwnerOnlyTables {
+		t.Run(table, func(t *testing.T) {
+			assert.True(t, e.boolOf(`SELECT has_table_privilege('concord_app', $1, 'SELECT')`, table))
+			for _, priv := range []string{"INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
+				assert.False(t, e.boolOf(`SELECT has_table_privilege('concord_app', $1, $2)`, table, priv), priv)
+			}
+		})
+	}
+	e.runtimeRefuses("42501", `UPDATE message_id_reservation_policy SET max_per_account = max_per_account`)
+	e.runtimeRefuses("42501", `UPDATE message_id_quota_capacity SET activated = activated`)
+
+	e.exec(`GRANT UPDATE (max_per_account) ON message_id_reservation_policy TO PUBLIC`)
+	e.refuse("55000", e.upSQL)
+	e.exec(`REVOKE UPDATE (max_per_account) ON message_id_reservation_policy FROM PUBLIC`)
+	e.exec(`GRANT INSERT ON message_id_quota_pools TO concord_admin_rt`)
+	e.refuse("55000", e.upSQL)
+}
+
+// The runtime still sends messages: the quota charge trigger writes its
+// counters with the owner's rights.
+func TestMigration000220_RuntimeChargesQuota(t *testing.T) {
+	e := newM220Raw(t)
+	_, _, channelID, userID, conversationID := migration000206Fixture(t, e.db)
+	e.down()
+	e.up()
+	before := e.intOf(`SELECT COALESCE((SELECT issued FROM message_id_reservation_account_usage WHERE user_id = $1), 0)`, userID)
+	e.asRuntime(func() {
+		e.exec(`INSERT INTO messages (id, channel_id, user_id, content, key_version)
+			VALUES (gen_random_uuid(), $1, $2, 'runtime', 1)`, channelID, userID)
+		e.exec(`INSERT INTO dm_messages (id, conversation_id, user_id, content, key_version)
+			VALUES (gen_random_uuid(), $1, $2, 'runtime', 1)`, conversationID, userID)
+		assert.Equal(t, before+2, e.intOf(`SELECT issued FROM message_id_reservation_account_usage WHERE user_id = $1`, userID))
+	})
+	assert.True(t, e.boolOf(`SELECT prosecdef FROM pg_proc WHERE proname = 'charge_message_id_reservation_quota'`))
+}
+
+// The roles are per database: their names come from the database name, and
+// RuntimeRoleNames gives the same names the migration created.
+func TestMigration000220_NamesArePerDatabase(t *testing.T) {
+	e := newM220(t)
+	assert.True(t, e.boolOf(`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, e.rt))
+	assert.True(t, e.boolOf(`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, e.app))
+	assert.True(t, e.boolOf(`SELECT $1 = 'concord_app_' || md5(current_database())`, e.app))
+	for _, role := range []string{e.rt, e.app} {
+		assert.True(t, e.boolOf(`SELECT shobj_description(oid, 'pg_authid') = 'concord-cp-runtime:' || current_database()
+			FROM pg_roles WHERE rolname = $1`, role), role)
+	}
+}
+
+// A pre-existing role with the derived name is adopted only with this
+// database's marker.
+func TestMigration000220_AdoptsOnlyMarkedRoles(t *testing.T) {
+	for _, role := range []string{"concord_rt", "concord_app"} {
+		t.Run(role, func(t *testing.T) {
+			e := newM220Raw(t)
+			e.down()
+			e.exec(`CREATE ROLE concord_rt NOLOGIN`)
+			e.exec(`CREATE ROLE concord_app NOLOGIN`)
+			e.mark("concord_rt")
+			e.mark("concord_app")
+			e.comment(role, "")
+			e.refuse("55000", e.upSQL)
+			e.comment(role, "concord-cp-runtime:"+e.dbase+"_other")
+			e.refuse("55000", e.upSQL)
+			e.mark(role)
+			e.up()
+		})
+	}
+}
+
+// The runtime roles hold no privilege on another database.
+func TestMigration000220_NoPeerDatabaseGrant(t *testing.T) {
+	for _, role := range []string{"concord_rt", "concord_app"} {
+		t.Run(role, func(t *testing.T) {
+			e := newM220(t)
+			e.exec(`GRANT CONNECT ON DATABASE postgres TO ` + role)
+			e.refuse("55000", e.upSQL)
+			e.exec(`REVOKE CONNECT ON DATABASE postgres FROM ` + role)
+			e.up()
+		})
+	}
+}
+
+// concord_admin_rt is shared by the cluster: another database's runtime
+// group may be a member, but only a NOLOGIN role whose name matches its
+// marker.
+func TestMigration000220_PeerRuntimeGroupInAdminRole(t *testing.T) {
+	peer, _ := database.RuntimeRoleNames("m220_peer_db")
+	cases := []struct {
+		name, marker, attrs string
+		ok                  bool
+	}{
+		{"marked peer", "concord-cp-runtime:m220_peer_db", "NOLOGIN", true},
+		{"peer can log in", "concord-cp-runtime:m220_peer_db", "LOGIN", false},
+		{"marker names another database", "concord-cp-runtime:m220_other_db", "NOLOGIN", false},
+		{"no marker", "", "NOLOGIN", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newM220(t)
+			e.exec(`CREATE ROLE ` + quoteIdent(peer) + ` ` + c.attrs)
+			e.comment(peer, c.marker)
+			e.exec(`GRANT concord_admin_rt TO ` + quoteIdent(peer))
+			if c.ok {
+				e.up()
+			} else {
+				e.refuse("55000", e.upSQL)
+			}
+		})
+	}
+}

@@ -1,26 +1,38 @@
 -- 000220: control-plane runtime roles.
 --
--- concord_rt is a NOLOGIN group that holds every runtime grant: table
--- read/write, no DDL, no object ownership. concord_app is the login identity
--- and a member of it. The role that runs migrations stays the owner of every
--- object. This file never sets LOGIN or a password, and a re-run never
--- changes concord_app's LOGIN, password or VALID UNTIL: the deploy tooling
--- sets those. Every check below fails closed with SQLSTATE 55000.
+-- Both roles are per database, named from md5(current_database()) like the
+-- operations metrics reader (000088): the runtime group
+-- concord_rt_<md5> is a NOLOGIN role that holds every runtime grant (table
+-- read/write, no DDL, no object ownership), and the login identity
+-- concord_app_<md5> is a member of it. For the self-host database "concord"
+-- the names are constant (internal/database.RuntimeRoleNames). Each role
+-- carries the marker comment 'concord-cp-runtime:<database>'; a pre-existing
+-- role with any other comment is refused. The role that runs migrations stays
+-- the owner of every object. This file never sets LOGIN or a password, and a
+-- re-run never changes the login role's LOGIN, password or VALID UNTIL: the
+-- deploy tooling sets those. Every check below fails closed with SQLSTATE
+-- 55000.
 
--- Roles. Create once; on a re-run re-pin only the attributes that are never
--- legitimate on these roles.
+-- Roles. Create once with the ownership marker; adopt only a role that
+-- carries this database's marker. On a re-run re-pin only the attributes that
+-- are never legitimate on these roles.
 DO $$
 DECLARE
+    marker text := 'concord-cp-runtime:' || current_database();
     r text;
+    found oid;
+    note text;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['concord_rt', 'concord_app'] LOOP
-        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
-            BEGIN
-                EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
-                               'NOREPLICATION NOBYPASSRLS PASSWORD NULL', r);
-            EXCEPTION WHEN duplicate_object THEN
-                NULL; -- another database on this cluster created it first
-            END;
+    FOREACH r IN ARRAY ARRAY['concord_rt_' || md5(current_database()), 'concord_app_' || md5(current_database())] LOOP
+        SELECT oid, shobj_description(oid, 'pg_authid') INTO found, note
+        FROM pg_roles WHERE rolname = r;
+        IF found IS NULL THEN
+            EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
+                           'NOREPLICATION NOBYPASSRLS PASSWORD NULL', r);
+            EXECUTE format('COMMENT ON ROLE %I IS %L', r, marker);
+        ELSIF note IS DISTINCT FROM marker THEN
+            RAISE EXCEPTION 'refusing to adopt a runtime role without this database''s ownership marker'
+                USING ERRCODE = '55000';
         END IF;
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r
                    AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)) THEN
@@ -28,32 +40,57 @@ BEGIN
         END IF;
     END LOOP;
     -- The group never logs in.
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'concord_rt' AND rolcanlogin) THEN
-        ALTER ROLE concord_rt NOLOGIN;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'concord_rt_' || md5(current_database()) AND rolcanlogin) THEN
+        EXECUTE format('ALTER ROLE %I NOLOGIN', 'concord_rt_' || md5(current_database()));
     END IF;
 END
 $$;
 
 -- Memberships. The audit path (SET LOCAL ROLE concord_admin_rt) works through
--- the chain concord_app -> concord_rt -> concord_admin_rt, by SET only.
-GRANT concord_rt TO concord_app WITH INHERIT TRUE, SET TRUE;
-GRANT concord_admin_rt TO concord_rt WITH INHERIT FALSE, SET TRUE;
-
--- Membership and reach checks. The three roles may be members of nothing but
--- the two edges above, each granted once and without ADMIN OPTION, so
--- concord_app reaches exactly {concord_app, concord_rt, concord_admin_rt}
--- (predefined roles count as any other role).
+-- the chain login role -> runtime group -> concord_admin_rt, by SET only.
 DO $$
 DECLARE
-    app oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_app');
-    rt oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_rt');
+    rt text := 'concord_rt_' || md5(current_database());
+    app text := 'concord_app_' || md5(current_database());
+BEGIN
+    EXECUTE format('GRANT %I TO %I WITH INHERIT TRUE, SET TRUE', rt, app);
+    EXECUTE format('GRANT concord_admin_rt TO %I WITH INHERIT FALSE, SET TRUE', rt);
+END
+$$;
+
+-- Membership and reach checks, in both directions. The two roles and
+-- concord_admin_rt may be members of nothing but the two edges above, each
+-- granted once and without ADMIN OPTION, so the login role reaches exactly
+-- {login role, runtime group, concord_admin_rt} (predefined roles count as
+-- any other role). No other role may be a member of the runtime group or the
+-- login role. concord_admin_rt (000077) is shared by the cluster, so its
+-- members may be this database's runtime group, the owner that 000077 granted
+-- it to, and the runtime group of another database: a role named
+-- concord_rt_<md5(name)> that carries the marker for that same name and
+-- cannot log in. The two roles hold no privilege on any other database.
+DO $$
+DECLARE
+    app oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_app_' || md5(current_database()));
+    rt oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_rt_' || md5(current_database()));
     adm oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_admin_rt');
+    owner_role oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
 BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_auth_members
-        WHERE member IN (app, rt, adm)
+        WHERE (member IN (app, rt, adm) OR roleid IN (app, rt))
           AND NOT ((member = app AND roleid = rt AND inherit_option AND set_option AND NOT admin_option)
                 OR (member = rt AND roleid = adm AND NOT inherit_option AND set_option AND NOT admin_option))
+    ) OR EXISTS (
+        SELECT 1 FROM pg_auth_members m
+        WHERE m.roleid = adm AND m.member NOT IN (rt, owner_role)
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_roles g
+              WHERE g.oid = m.member AND NOT g.rolcanlogin
+                AND shobj_description(g.oid, 'pg_authid') LIKE 'concord-cp-runtime:%'
+                AND g.rolname = 'concord_rt_' || md5(substr(shobj_description(g.oid, 'pg_authid'), 20)))
+    ) OR EXISTS (
+        SELECT 1 FROM pg_database d, aclexplode(d.datacl) a
+        WHERE d.datname <> current_database() AND a.grantee IN (app, rt)
     ) OR (SELECT count(*) FROM pg_auth_members WHERE member = app) <> 1
       OR (SELECT count(*) FROM pg_auth_members WHERE member = rt) <> 1 THEN
         RAISE EXCEPTION 'runtime role memberships or reach are not the expected set'
@@ -95,43 +132,105 @@ $$;
 -- No role but the owner creates objects in public.
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 
--- Grants. 000221 removes TEMPORARY again.
+-- Grants. 000221 removes TEMPORARY again. Objects later migrations create
+-- get the same grants through the default privileges, so they need no grant
+-- lines of their own.
 DO $$
+DECLARE
+    rt text := 'concord_rt_' || md5(current_database());
 BEGIN
-    EXECUTE format('GRANT CONNECT, TEMPORARY ON DATABASE %I TO concord_rt', current_database());
+    EXECUTE format('GRANT CONNECT, TEMPORARY ON DATABASE %I TO %I', current_database(), rt);
+    EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', rt);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I', rt);
+    EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', rt);
+    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public '
+                   'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', rt);
+    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public '
+                   'GRANT USAGE, SELECT ON SEQUENCES TO %I', rt);
 END
 $$;
-GRANT USAGE ON SCHEMA public TO concord_rt;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO concord_rt;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO concord_rt;
--- Objects later migrations create get the same grants, so they need no
--- grant lines of their own.
-ALTER DEFAULT PRIVILEGES IN SCHEMA public
-    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO concord_rt;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public
-    GRANT USAGE, SELECT ON SEQUENCES TO concord_rt;
 
--- Carve-outs (the complete list). A writer that lowers the recorded version
--- would make the owner replay up-files; the audit log is append-only through
--- SET LOCAL ROLE concord_admin_rt (000077).
-REVOKE INSERT, UPDATE, DELETE ON schema_migrations FROM concord_rt;
-REVOKE INSERT, UPDATE, DELETE ON admin_audit_log FROM concord_rt;
+-- Carve-outs (the complete list). The runtime keeps SELECT on each table.
+-- * schema_migrations: a writer that lowers the recorded version would make
+--   the owner replay up-files.
+-- * admin_audit_log: append-only through SET LOCAL ROLE concord_admin_rt
+--   (000077), so the group itself writes nothing.
+-- * Owner-operated state: the message ID quota and reservation settings
+--   (000206, 000208, 000215), written only by owner-operated functions, the
+--   backfill tool and the charge trigger below; the account-guard activation
+--   marker (000189); and the evidence and receipt tables that only migrations
+--   write (000168, 000209, 000210). Tables that a runtime write reaches
+--   through a trigger (the departed-member sanctions, message_id_reservations,
+--   message_purges_kept_pins) and linked_chat_override_receipts, which the
+--   cleanup step and account erasure write, keep their grants.
+DO $$
+DECLARE
+    rt text := 'concord_rt_' || md5(current_database());
+BEGIN
+    EXECUTE format($q$REVOKE INSERT, UPDATE, DELETE ON schema_migrations FROM %1$I$q$, rt);
+    EXECUTE format($q$REVOKE INSERT, UPDATE, DELETE ON admin_audit_log FROM %1$I$q$, rt);
+    EXECUTE format($q$REVOKE INSERT, UPDATE, DELETE ON
+    accountguard_state,
+    expiration_held_stamps_evidence,
+    expiration_keep_pins_evidence,
+    linked_chat_sync_receipts,
+    message_id_quota_author_bindings,
+    message_id_quota_capacity,
+    message_id_quota_pool_shards,
+    message_id_quota_pools,
+    message_id_quota_server_bindings,
+    message_id_reservation_account_usage,
+    message_id_reservation_policy,
+    message_id_reservation_quota,
+    message_id_reservation_rollout,
+    permission_override_strip_receipts
+FROM %1$I$q$, rt);
+END
+$$;
+
+-- Every message insert charges the quota through this trigger. It writes only
+-- the issued counters and takes FOR SHARE on the bindings, so it runs with the
+-- owner's rights and the runtime holds no write on the quota tables. A trigger
+-- function cannot be called directly.
+ALTER FUNCTION public.charge_message_id_reservation_quota()
+    SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 -- Check the carve-outs by effective privilege, whatever its source (direct,
 -- PUBLIC or a predefined role).
 DO $$
 DECLARE
     r text;
+    t text;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['concord_app', 'concord_rt', 'concord_admin_rt'] LOOP
-        IF has_any_column_privilege(r, 'public.schema_migrations', 'INSERT')
-           OR has_any_column_privilege(r, 'public.schema_migrations', 'UPDATE')
-           OR has_table_privilege(r, 'public.schema_migrations', 'DELETE')
-           OR has_table_privilege(r, 'public.schema_migrations', 'TRUNCATE')
-           OR has_any_column_privilege(r, 'public.admin_audit_log', 'UPDATE')
+    FOREACH r IN ARRAY ARRAY['concord_app_' || md5(current_database()), 'concord_rt_' || md5(current_database()), 'concord_admin_rt'] LOOP
+        FOREACH t IN ARRAY ARRAY[
+            'schema_migrations',
+            'accountguard_state',
+            'expiration_held_stamps_evidence',
+            'expiration_keep_pins_evidence',
+            'linked_chat_sync_receipts',
+            'message_id_quota_author_bindings',
+            'message_id_quota_capacity',
+            'message_id_quota_pool_shards',
+            'message_id_quota_pools',
+            'message_id_quota_server_bindings',
+            'message_id_reservation_account_usage',
+            'message_id_reservation_policy',
+            'message_id_reservation_quota',
+            'message_id_reservation_rollout',
+            'permission_override_strip_receipts'] LOOP
+            IF has_any_column_privilege(r, 'public.' || t, 'INSERT')
+               OR has_any_column_privilege(r, 'public.' || t, 'UPDATE')
+               OR has_table_privilege(r, 'public.' || t, 'DELETE')
+               OR has_table_privilege(r, 'public.' || t, 'TRUNCATE') THEN
+                RAISE EXCEPTION 'runtime role set can write an owner-only table'
+                    USING ERRCODE = '55000';
+            END IF;
+        END LOOP;
+        IF has_any_column_privilege(r, 'public.admin_audit_log', 'UPDATE')
            OR has_table_privilege(r, 'public.admin_audit_log', 'DELETE')
            OR has_table_privilege(r, 'public.admin_audit_log', 'TRUNCATE') THEN
-            RAISE EXCEPTION 'runtime role set can write a carved-out table'
+            RAISE EXCEPTION 'runtime role set can rewrite the audit log'
                 USING ERRCODE = '55000';
         END IF;
     END LOOP;
@@ -147,7 +246,7 @@ DO $$
 DECLARE
     r text;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['concord_app', 'concord_rt', 'concord_admin_rt'] LOOP
+    FOREACH r IN ARRAY ARRAY['concord_app_' || md5(current_database()), 'concord_rt_' || md5(current_database()), 'concord_admin_rt'] LOOP
         IF has_function_privilege(r, 'pg_catalog.lo_creat(integer)', 'EXECUTE')
            OR has_function_privilege(r, 'pg_catalog.lo_create(oid)', 'EXECUTE')
            OR has_function_privilege(r, 'pg_catalog.lo_from_bytea(oid, bytea)', 'EXECUTE') THEN
@@ -160,8 +259,14 @@ $$;
 
 -- 000159 and 000189 granted their sequences to current_user; grant them to
 -- the runtime group by name too. The current_user grants stay.
-GRANT USAGE, SELECT ON SEQUENCE public.voice_authorization_revision_seq TO concord_rt;
-GRANT USAGE ON SEQUENCE public.accountguard_material_version_seq TO concord_rt;
+DO $$
+DECLARE
+    rt text := 'concord_rt_' || md5(current_database());
+BEGIN
+    EXECUTE format($q$GRANT USAGE, SELECT ON SEQUENCE public.voice_authorization_revision_seq TO %1$I$q$, rt);
+    EXECUTE format($q$GRANT USAGE ON SEQUENCE public.accountguard_material_version_seq TO %1$I$q$, rt);
+END
+$$;
 
 -- Wrappers for the operations metrics reader. Each takes no input, acts only
 -- on the reader role derived from the database name, runs with the owner's
@@ -240,7 +345,11 @@ REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_disable(),
     public.concord_rt_ops_reader_enable(),
     public.concord_rt_ops_reader_terminate(),
     public.concord_rt_ops_reader_password_is_null() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.concord_rt_ops_reader_disable(),
+DO $$
+BEGIN
+    EXECUTE format($q$GRANT EXECUTE ON FUNCTION public.concord_rt_ops_reader_disable(),
     public.concord_rt_ops_reader_enable(),
     public.concord_rt_ops_reader_terminate(),
-    public.concord_rt_ops_reader_password_is_null() TO concord_rt;
+    public.concord_rt_ops_reader_password_is_null() TO %I$q$, 'concord_rt_' || md5(current_database()));
+END
+$$;

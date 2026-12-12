@@ -38,6 +38,11 @@ there: those arms are the skip list. `scripts/tests/test-install-selfhost.sh` is
 
 ---
 
+
+> **Role names (decided after review).** The runtime roles are per database, named like the operations metrics reader (000088): the group is `concord_rt_<md5(database name)>` and the login identity is `concord_app_<md5(database name)>`. Each carries the marker comment `concord-cp-runtime:<database name>`, and 000220 refuses (SQLSTATE 55000) a pre-existing role with that name whose marker is missing or names another database. Fixed cluster-wide names would let one database adopt roles another database created, and a cluster commonly holds several app databases (a development database beside its test databases). In this document `concord_rt` and `concord_app` are short for the derived names. `internal/database.RuntimeRoleNames(db)` is the one function that derives them; for the self-host database `concord` they are always `concord_rt_5b0ffbd3218541ee7a1587fcc6de565a` and `concord_app_5b0ffbd3218541ee7a1587fcc6de565a`. The runtime DSN and the login-role ensure step use the login name from that function, never a fixed name. `concord_admin_rt` (000077) stays one cluster-wide role; its members may be this database's group, the owner, and another database's group whose name matches its own marker. The runtime roles hold no privilege on any other database.
+
+> Any project that imports these migrations maps its own runtime roles onto the derived names; nothing outside `RuntimeRoleNames` may hard-code them.
+
 ## PR 1: roles, grants and wrappers
 
 ### Task 1: migration 000220 runtime roles (tests first)

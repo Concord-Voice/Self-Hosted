@@ -70,7 +70,7 @@ in 0400 files owned by the reading uid (`selfhost-authority.sh:222-224`, `:341-3
 | # | Requirement | Basis |
 |---|---|---|
 | R1 | Split the roles. The runtime role gets table read/write only: no DDL, no object ownership, no CREATEROLE, no TEMPORARY. The migrating role stays the owner of every object. | Issue #220 Problem |
-| R2 | Role names: NOLOGIN group `concord_rt` holds every runtime grant. LOGIN identity `concord_app` is a member of it. The owner stays `concord`, so live databases need no ownership change in #220. | Issue #220 Scope; Q1 |
+| R2 | Role names, per database: NOLOGIN group `concord_rt_<md5(db)>` holds every runtime grant. LOGIN identity `concord_app_<md5(db)>` is a member of it. Both carry the `concord-cp-runtime:<db>` marker; a pre-existing role without it is refused (55000). `database.RuntimeRoleNames` derives the names. The owner stays `concord`, so live databases need no ownership change in #220. | Issue #220 Scope; Q1 |
 | R3 | The CP's privileged calls go through owner-owned `SECURITY DEFINER` wrappers that take no input. | Issue #220 Scope |
 | R4 | The migrations never set LOGIN or a password, and never change `concord_app`'s LOGIN or password on a re-run. The deploy tooling sets them. Migrations hold no credential material. | `.claude/rules/migrations.md` §Security |
 | R5 | In the self-host mode, migrations run as the owner in a one-shot step before every CP start that can change the schema. The CP only checks the schema version. | Issue #220 Scope; `docker-compose.authority.yml:15-16` |
@@ -78,6 +78,9 @@ in 0400 files owned by the reading uid (`selfhost-authority.sh:222-224`, `:341-3
 | R7 | The default contract mode and the dev stack keep their current behaviour (CP as `concord`, startup migrations, `POSTGRES_PASSWORD` in `.env`). | `docker-compose.selfhost.yml:2-5` |
 | R8 | Every backup taken before the upgrade stays restorable, on the upgraded release and, after the documented rollback step, on the previous release. | `selfhost-backup.sh:253-290`; `selfhost-update.sh:79-81` |
 | R9 | Every finding is fixed in this work or a companion PR worked now. Nothing is deferred. | Project review policy |
+
+
+> **Role names (decided after review).** The runtime roles are per database, named like the operations metrics reader (000088): the group is `concord_rt_<md5(database name)>` and the login identity is `concord_app_<md5(database name)>`. Each carries the marker comment `concord-cp-runtime:<database name>`, and 000220 refuses (SQLSTATE 55000) a pre-existing role with that name whose marker is missing or names another database. Fixed cluster-wide names would let one database adopt roles another database created, and a cluster commonly holds several app databases (a development database beside its test databases). In this document `concord_rt` and `concord_app` are short for the derived names. `internal/database.RuntimeRoleNames(db)` is the one function that derives them; for the self-host database `concord` they are always `concord_rt_5b0ffbd3218541ee7a1587fcc6de565a` and `concord_app_5b0ffbd3218541ee7a1587fcc6de565a`. The runtime DSN and the login-role ensure step use the login name from that function, never a fixed name. `concord_admin_rt` (000077) stays one cluster-wide role; its members may be this database's group, the owner, and another database's group whose name matches its own marker. The runtime roles hold no privilege on any other database.
 
 ## 3. Design
 
