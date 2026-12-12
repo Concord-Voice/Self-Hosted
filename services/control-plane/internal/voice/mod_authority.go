@@ -48,6 +48,14 @@ import (
 // errVoiceModPermission, with the parent but without the rank's need it is
 // errVoiceModHierarchy.
 
+const msgPoolRankSkipped = "voice moderation pool rank check skipped"
+
+// voiceActor identifies the member whose permissions apply within a server.
+type voiceActor struct {
+	serverID string
+	userID   string
+}
+
 // voiceModScope selects which authority steps a voice moderation route runs,
 // on the pool and again in its transaction.
 type voiceModScope uint8
@@ -184,7 +192,7 @@ func (h *Handler) voiceModPoolServer(c *gin.Context, p voiceModPreamble, serverI
 	}
 	rank, err := h.resolver.VoiceRank(ctx, serverID, actorID, targetID)
 	if err != nil {
-		h.log.Error("voice moderation pool rank check skipped", "failure_class", "voice_mod_pool_rank_read", "error", err)
+		h.log.Error(msgPoolRankSkipped, "failure_class", "voice_mod_pool_rank_read", "error", err)
 		return true
 	}
 	need, err := voiceNeed(rank, p.parent, p.sub)
@@ -193,7 +201,7 @@ func (h *Handler) voiceModPoolServer(c *gin.Context, p voiceModPreamble, serverI
 			c.JSON(http.StatusForbidden, gin.H{"error": errMsgHierarchyViolation})
 			return false
 		}
-		h.log.Error("voice moderation pool rank check skipped", "failure_class", "voice_mod_pool_rank_invalid", "error", err)
+		h.log.Error(msgPoolRankSkipped, "failure_class", "voice_mod_pool_rank_invalid", "error", err)
 		return true
 	}
 	if !hasAllPerms(perms, need) {
@@ -223,13 +231,13 @@ func (h *Handler) voiceModPoolRank(c *gin.Context, p voiceModPreamble, serverID,
 	need := p.parent
 	rank, err := h.resolver.VoiceRank(ctx, serverID, actorID, targetID)
 	if err != nil {
-		h.log.Error("voice moderation pool rank check skipped", "failure_class", "voice_mod_pool_rank_read", "error", err)
+		h.log.Error(msgPoolRankSkipped, "failure_class", "voice_mod_pool_rank_read", "error", err)
 	} else if need, err = voiceNeed(rank, p.parent, p.sub); err != nil {
 		if errors.Is(err, errVoiceModHierarchy) {
 			c.JSON(http.StatusForbidden, gin.H{"error": errMsgHierarchyViolation})
 			return 0, false
 		}
-		h.log.Error("voice moderation pool rank check skipped", "failure_class", "voice_mod_pool_rank_invalid", "error", err)
+		h.log.Error(msgPoolRankSkipped, "failure_class", "voice_mod_pool_rank_invalid", "error", err)
 		need = p.parent
 	}
 	if !h.mayHoldVoicePermOrSkip(ctx, serverID, actorID, p.parent) {
@@ -578,18 +586,18 @@ func moveDestinationRequired(selfMove bool) rbac.Permission {
 // Move Members, is errVoiceModZeroPermission. A missing VIEW, JOIN or Move
 // Members, including a missing, non-voice or foreign channel, is
 // errVoiceModPermission; Move Members held without need is
-// errVoiceModHierarchy (A15). Every test is voiceChannelHasAll. It returns the
-// actor's permissions on the destination and the actorAdmin its tests used, so
-// a caller's grant check reads the same values.
+// errVoiceModHierarchy (A15). A self-move uses the normal join checks.
+// Return the destination permissions and administrator verdict together so
+// the grant check reads the same values.
 func authorizeMoveDestinationTx(
-	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID, destID string,
+	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, actor voiceActor, destID string,
 	selfMove bool, need rbac.Permission,
 ) (perms rbac.Permission, actorAdmin bool, err error) {
 	if (selfMove && need != 0) || (!selfMove && need&rbac.PermMoveMembers == 0) {
 		return 0, false, errVoiceModZeroPermission
 	}
 	if selfMove {
-		perms, present, err := resolveActorVoiceChannelTx(ctx, tx, r, serverID, actorID, destID)
+		perms, present, err := resolveActorVoiceChannelTx(ctx, tx, r, actor.serverID, actor.userID, destID)
 		if err != nil {
 			return 0, false, err
 		}
@@ -598,14 +606,14 @@ func authorizeMoveDestinationTx(
 		}
 		return perms, false, nil
 	}
-	perms, present, err := resolveActorVoiceModChannelTx(ctx, tx, r, serverID, actorID, destID)
+	perms, present, err := resolveActorVoiceModChannelTx(ctx, tx, r, actor.serverID, actor.userID, destID)
 	if err != nil {
 		return 0, false, err
 	}
 	if !present {
 		return 0, false, errVoiceModPermission
 	}
-	actorAdmin, err = actorRawAdministratorTx(ctx, tx, serverID, actorID)
+	actorAdmin, err = actorRawAdministratorTx(ctx, tx, actor.serverID, actor.userID)
 	if err != nil {
 		return 0, false, err
 	}
@@ -680,23 +688,23 @@ func revalidateMoveActorTx(ctx context.Context, tx *sql.Tx, serverID, actorID st
 // target's rank on the grant transaction's snapshot. The caller reads it only
 // after that transaction commits, to record any_rank_used.
 func revalidateVoiceMoveAuthorityTx(
-	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID, targetID, sourceID, destID string,
+	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, actor voiceActor, targetID, sourceID, destID string,
 ) (rbac.VoiceRank, error) {
 	mod := &voiceModContext{
-		serverID: serverID, targetID: targetID,
+		serverID: actor.serverID, targetID: targetID,
 		parent: rbac.PermMoveMembers, sub: rbac.PermMoveMembersAnyRank, scope: scopeMove,
 	}
-	if err := revalidateVoiceModAuthorityTx(ctx, tx, r, mod, actorID); err != nil {
+	if err := revalidateVoiceModAuthorityTx(ctx, tx, r, mod, actor.userID); err != nil {
 		return 0, err
 	}
-	destPerms, actorAdmin, err := authorizeMoveDestinationTx(ctx, tx, r, serverID, actorID, destID, false, mod.need)
+	destPerms, actorAdmin, err := authorizeMoveDestinationTx(ctx, tx, r, actor, destID, false, mod.need)
 	if err != nil {
 		return 0, err
 	}
 	if !voiceChannelHasAll(destPerms, tempGrantAllow, actorAdmin) {
 		return 0, errVoiceModPermission
 	}
-	visible, err := authorizeMoveSourcesTx(ctx, tx, r, serverID, actorID, mod.need, []string{sourceID})
+	visible, err := authorizeMoveSourcesTx(ctx, tx, r, actor.serverID, actor.userID, mod.need, []string{sourceID})
 	if err != nil {
 		return 0, err
 	}
@@ -717,31 +725,9 @@ func revalidateVoiceMoveAuthorityTx(
 // error, never a pass. Every test is voiceChannelHasAll. The session mute and
 // deafen and Disconnect decide here, with need recomputed in the transaction.
 func filterAuthorizedSessionSpecsTx(
-	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID string,
+	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, actor voiceActor,
 	parent, need rbac.Permission, specs []voicecommand.CommandSpec,
 ) ([]voicecommand.CommandSpec, error) {
-	return filterSessionSpecsByChannelTx(ctx, tx, r, serverID, actorID,
-		sessionSpecAction{parent: parent, need: need, specs: specs})
-}
-
-// sessionSpecAction is what a session filter decides: the session command
-// specs, and what the actor must hold on each visible spec's channel: parent,
-// or else the refusal is errVoiceModPermission, and need, or else it is
-// errVoiceModHierarchy.
-type sessionSpecAction struct {
-	parent, need rbac.Permission
-	specs        []voicecommand.CommandSpec
-}
-
-// filterSessionSpecsByChannelTx is the body of filterAuthorizedSessionSpecsTx.
-// It resolves the actor's permissions on each distinct channel with
-// resolveActorVoiceModChannelTx, and reads the actor's raw Administrator once
-// for every channel.
-func filterSessionSpecsByChannelTx(
-	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID string,
-	action sessionSpecAction,
-) ([]voicecommand.CommandSpec, error) {
-	parent, need, specs := action.parent, action.need, action.specs
 	if parent == 0 || need == 0 {
 		return nil, errVoiceModZeroPermission
 	}
@@ -750,18 +736,17 @@ func filterSessionSpecsByChannelTx(
 			return nil, fmt.Errorf("voice session command spec %d has no channel ID", i)
 		}
 	}
-	kept := make([]voicecommand.CommandSpec, 0, len(specs))
 	if len(specs) == 0 {
-		return kept, nil
+		return []voicecommand.CommandSpec{}, nil
 	}
-	actorAdmin, err := actorRawAdministratorTx(ctx, tx, serverID, actorID)
+	actorAdmin, err := actorRawAdministratorTx(ctx, tx, actor.serverID, actor.userID)
 	if err != nil {
 		return nil, err
 	}
 	// decide reports whether the actor can see channelID and, when they can,
 	// refuses the request unless they hold parent and need there.
 	decide := func(channelID string) (bool, error) {
-		perms, present, err := resolveActorVoiceModChannelTx(ctx, tx, r, serverID, actorID, channelID)
+		perms, present, err := resolveActorVoiceModChannelTx(ctx, tx, r, actor.serverID, actor.userID, channelID)
 		if err != nil {
 			return false, err
 		}
@@ -770,11 +755,19 @@ func filterSessionSpecsByChannelTx(
 		}
 		return true, voiceChannelSplit(perms, parent, need, actorAdmin)
 	}
+	return filterVisibleSessions(specs, decide)
+}
+
+// filterVisibleSessions applies one decision per channel in session order.
+// The caller has validated that every spec has a channel ID.
+func filterVisibleSessions(specs []voicecommand.CommandSpec, decide func(string) (bool, error)) ([]voicecommand.CommandSpec, error) {
+	kept := make([]voicecommand.CommandSpec, 0, len(specs))
 	visibleByChannel := make(map[string]bool, len(specs))
 	for _, spec := range specs {
 		channelID := *spec.ChannelID
 		visible, decided := visibleByChannel[channelID]
 		if !decided {
+			var err error
 			if visible, err = decide(channelID); err != nil {
 				return nil, err
 			}
@@ -791,23 +784,22 @@ func filterSessionSpecsByChannelTx(
 // this server on which the actor holds VIEW, parent and need. A zero parent or
 // need is errVoiceModZeroPermission. A missing VIEW or parent, including a
 // missing, non-voice or foreign channel, is errVoiceModPermission; VIEW and
-// parent without need is errVoiceModHierarchy (A15). Every test is
-// voiceChannelHasAll. Only RevokeTempAccess calls it, which channel scope
-// alone authorizes (#452 D-M6), with the rank's need (L14).
+// parent without need is errVoiceModHierarchy (A15). Temporary-access revocation
+// and soft-disconnect cleanup check rank in the transaction applying the effect.
 func requireActorVoiceChannelPermTx(
-	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID, channelID string, parent, need rbac.Permission,
+	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, actor voiceActor, channelID string, parent, need rbac.Permission,
 ) error {
 	if parent == 0 || need == 0 {
 		return errVoiceModZeroPermission
 	}
-	perms, present, err := resolveActorVoiceModChannelTx(ctx, tx, r, serverID, actorID, channelID)
+	perms, present, err := resolveActorVoiceModChannelTx(ctx, tx, r, actor.serverID, actor.userID, channelID)
 	if err != nil {
 		return err
 	}
 	if !present {
 		return errVoiceModPermission
 	}
-	actorAdmin, err := actorRawAdministratorTx(ctx, tx, serverID, actorID)
+	actorAdmin, err := actorRawAdministratorTx(ctx, tx, actor.serverID, actor.userID)
 	if err != nil {
 		return err
 	}

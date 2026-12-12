@@ -40,13 +40,13 @@ func AuthorizeMoveDestinationTxForTest(
 	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID, destID string,
 	selfMove bool, need rbac.Permission,
 ) (perms rbac.Permission, actorAdmin bool, err error) {
-	return authorizeMoveDestinationTx(ctx, tx, r, serverID, actorID, destID, selfMove, need)
+	return authorizeMoveDestinationTx(ctx, tx, r, voiceActor{serverID: serverID, userID: actorID}, destID, selfMove, need)
 }
 
 func RevalidateVoiceMoveAuthorityTxForTest(
 	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID, targetID, sourceID, destID string,
 ) error {
-	_, err := revalidateVoiceMoveAuthorityTx(ctx, tx, r, serverID, actorID, targetID, sourceID, destID)
+	_, err := revalidateVoiceMoveAuthorityTx(ctx, tx, r, voiceActor{serverID: serverID, userID: actorID}, targetID, sourceID, destID)
 	return err
 }
 
@@ -60,13 +60,13 @@ func FilterAuthorizedSessionSpecsTxForTest(
 	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID string,
 	parent, need rbac.Permission, specs []voicecommand.CommandSpec,
 ) ([]voicecommand.CommandSpec, error) {
-	return filterAuthorizedSessionSpecsTx(ctx, tx, r, serverID, actorID, parent, need, specs)
+	return filterAuthorizedSessionSpecsTx(ctx, tx, r, voiceActor{serverID: serverID, userID: actorID}, parent, need, specs)
 }
 
 func RequireActorVoiceChannelPermTxForTest(
 	ctx context.Context, tx *sql.Tx, r *rbac.Resolver, serverID, actorID, channelID string, parent, need rbac.Permission,
 ) error {
-	return requireActorVoiceChannelPermTx(ctx, tx, r, serverID, actorID, channelID, parent, need)
+	return requireActorVoiceChannelPermTx(ctx, tx, r, voiceActor{serverID: serverID, userID: actorID}, channelID, parent, need)
 }
 
 func VoiceNeedForTest(rank rbac.VoiceRank, parent, sub rbac.Permission) (rbac.Permission, error) {

@@ -1602,15 +1602,13 @@ const hierarchyPositionsCTE = `
 		)`
 
 func (r *Resolver) checkHierarchy(ctx context.Context, q rowQuerier, serverID, actorID, targetID string) error {
-	// canonicalPermissionIDs passes an empty third ID through (a channel is
-	// optional there), and the owner and Administrator shortcuts below would
-	// then return nil. A target is required.
-	if targetID == "" {
-		return fmt.Errorf(errMsgHierarchyCheckFailed, errors.New("invalid target ID: empty"))
-	}
-	serverID, actorID, targetID, err := canonicalPermissionIDs(serverID, actorID, targetID)
+	serverID, actorID, _, err := canonicalPermissionIDs(serverID, actorID, "")
 	if err != nil {
 		return fmt.Errorf(errMsgHierarchyCheckFailed, err)
+	}
+	targetID, err = requestid.Canonical(targetID)
+	if err != nil {
+		return fmt.Errorf(errMsgHierarchyCheckFailed, fmt.Errorf("invalid target ID: %w", err))
 	}
 	// Server owner bypasses hierarchy — owner can moderate anyone
 	var ownerID string

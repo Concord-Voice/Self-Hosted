@@ -1571,7 +1571,7 @@ func (h *Handler) userLevelAction(c *gin.Context, parent, sub rbac.Permission, a
 	// actor cannot see are dropped; a visible channel without parent refuses
 	// as insufficient, and one with parent but without the rank’s need as
 	// hierarchy (A15).
-	specs, err = filterAuthorizedSessionSpecsTx(c.Request.Context(), tx, h.resolver, ctx.serverID, c.GetString("user_id"), parent, ctx.need, specs)
+	specs, err = filterAuthorizedSessionSpecsTx(c.Request.Context(), tx, h.resolver, voiceActor{serverID: ctx.serverID, userID: c.GetString("user_id")}, parent, ctx.need, specs)
 	if err != nil {
 		h.respondVoiceModAuthorityTxError(c, err, failMsg, "voice_session_authority_read")
 		return
@@ -1807,12 +1807,7 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisconnectMember})
 		return
 	}
-	defer func() {
-		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Error("disconnect: rollback",
-				"failure_class", "tx_rollback", "error_type", fmt.Sprintf("%T", rbErr))
-		}
-	}()
+	defer h.rollbackDisconnect(tx, "disconnect: rollback")
 	if !h.guardVoiceModEffectTx(c, tx, ctx, errMsgFailedDisconnectMember) {
 		return
 	}
@@ -1827,15 +1822,16 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 	// channels the actor cannot see are dropped; a visible channel without Move
 	// refuses as insufficient, and one with Move but without the required rank permission as
 	// hierarchy (A15). This is the Move Members decision.
-	specs, err = filterAuthorizedSessionSpecsTx(c.Request.Context(), tx, h.resolver, ctx.serverID, c.GetString("user_id"),
+	actorID := c.GetString("user_id")
+	actor := voiceActor{serverID: ctx.serverID, userID: actorID}
+	specs, err = filterAuthorizedSessionSpecsTx(c.Request.Context(), tx, h.resolver, actor,
 		ctx.parent, ctx.need, specs)
 	if err != nil {
 		h.respondVoiceModAuthorityTxError(c, err, errMsgFailedDisconnectMember, "voice_disconnect_authority_read")
 		return
 	}
-	actorID := c.GetString("user_id")
 	softChannelIDs, err := captureAuthorizedSoftDisconnectedChannelsTx(
-		c.Request.Context(), tx, h.resolver, ctx.serverID, actorID, ctx.targetID, ctx.parent, ctx.need,
+		c.Request.Context(), tx, h.resolver, actor, ctx.targetID, ctx.parent, ctx.need,
 	)
 	if err != nil {
 		h.respondVoiceModAuthorityTxError(c, err, errMsgFailedDisconnectMember, "voice_disconnect_authority_read")
@@ -1857,10 +1853,7 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 		// No live SFU socket remains for a soft-disconnected user; release the
 		// read-only transaction before executing the canonical composite terminal
 		// transaction per soft-disconnected channel.
-		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Error("disconnect: rollback before soft-presence cleanup",
-				"failure_class", "tx_rollback", "error_type", fmt.Sprintf("%T", rbErr))
-		}
+		h.rollbackDisconnect(tx, "disconnect: rollback before soft-presence cleanup")
 		h.disconnectSoftDisconnectedChannels(c, ctx, actorID, softChannelIDs, &audit)
 		return
 	}
@@ -1887,11 +1880,18 @@ func (h *Handler) ServerDisconnect(c *gin.Context) {
 	}
 	c.JSON(http.StatusAccepted, gin.H{"message": "Disconnect command queued", "enforcement_status": "queued"})
 }
+
+func (h *Handler) rollbackDisconnect(tx *sql.Tx, message string) {
+	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		h.log.Error(message, "failure_class", "tx_rollback", "error_type", fmt.Sprintf("%T", err))
+	}
+}
+
 func captureAuthorizedSoftDisconnectedChannelsTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	resolver *rbac.Resolver,
-	serverID, actorID, targetID string,
+	actor voiceActor, targetID string,
 	parent, need rbac.Permission,
 ) (authorized []uuid.UUID, returnErr error) {
 	rows, err := tx.QueryContext(ctx, `
@@ -1903,7 +1903,7 @@ func captureAuthorizedSoftDisconnectedChannelsTx(
 		  AND vp.user_id = $2
 		  AND vp.disconnected_at IS NOT NULL
 		ORDER BY vp.channel_id
-	`, serverID, targetID)
+	`, actor.serverID, targetID)
 	if err != nil {
 		return nil, fmt.Errorf("query soft-disconnected server voice channels: %w", err)
 	}
@@ -1923,12 +1923,12 @@ func captureAuthorizedSoftDisconnectedChannelsTx(
 	if rowsErr := rows.Err(); rowsErr != nil {
 		return nil, fmt.Errorf("iterate soft-disconnected server voice channels: %w", rowsErr)
 	}
-	actorAdmin, err := actorRawAdministratorTx(ctx, tx, serverID, actorID)
+	actorAdmin, err := actorRawAdministratorTx(ctx, tx, actor.serverID, actor.userID)
 	if err != nil {
 		return nil, err
 	}
 	for _, channelID := range candidates {
-		perms, present, resolveErr := resolveActorVoiceModChannelTx(ctx, tx, resolver, serverID, actorID, channelID.String())
+		perms, present, resolveErr := resolveActorVoiceModChannelTx(ctx, tx, resolver, actor.serverID, actor.userID, channelID.String())
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
@@ -1974,7 +1974,7 @@ func (h *Handler) disconnectSoftDisconnectedChannels(
 			if authErr := revalidateVoiceModAuthorityTx(txCtx, termTx, h.resolver, &decision, actorID); authErr != nil {
 				return authErr
 			}
-			return requireActorVoiceChannelPermTx(txCtx, termTx, h.resolver, mod.serverID, actorID, chID.String(), decision.parent, decision.need)
+			return requireActorVoiceChannelPermTx(txCtx, termTx, h.resolver, voiceActor{serverID: mod.serverID, userID: actorID}, chID.String(), decision.parent, decision.need)
 		}
 		removed, finalizeErr := cleaner.finalizeServerVoiceSoftDisconnectGuarded(
 			reqCtx, serverUUID, chID, targetUUID, false, actorID, guard,
@@ -2033,7 +2033,7 @@ func (h *Handler) finalizeSoftDisconnectedChannelsBestEffort(
 			if authErr := revalidateVoiceModAuthorityTx(txCtx, termTx, h.resolver, &decision, actorID); authErr != nil {
 				return authErr
 			}
-			return requireActorVoiceChannelPermTx(txCtx, termTx, h.resolver, mod.serverID, actorID, chID.String(), decision.parent, decision.need)
+			return requireActorVoiceChannelPermTx(txCtx, termTx, h.resolver, voiceActor{serverID: mod.serverID, userID: actorID}, chID.String(), decision.parent, decision.need)
 		}
 		if removed, finalizeErr := cleaner.finalizeServerVoiceSoftDisconnectGuarded(
 			reqCtx, serverUUID, chID, targetUUID, false, actorID, guard,
@@ -2358,7 +2358,7 @@ func (h *Handler) RevokeTempAccess(c *gin.Context) {
 				if err := revalidateVoiceModAuthorityTx(txCtx, tx, h.resolver, ctx, actorID); err != nil {
 					return err
 				}
-				return requireActorVoiceChannelPermTx(txCtx, tx, h.resolver, ctx.serverID, actorID, req.ChannelID,
+				return requireActorVoiceChannelPermTx(txCtx, tx, h.resolver, voiceActor{serverID: ctx.serverID, userID: actorID}, req.ChannelID,
 					rbac.PermMoveMembers, ctx.need)
 			},
 		},
@@ -2594,7 +2594,7 @@ func (h *Handler) decideServerMoveTx(
 	if mod.self {
 		destNeed = 0
 	}
-	destPerms, actorAdmin, err := authorizeMoveDestinationTx(ctx, tx, h.resolver, mod.serverID, actorID, destID, mod.self, destNeed)
+	destPerms, actorAdmin, err := authorizeMoveDestinationTx(ctx, tx, h.resolver, voiceActor{serverID: mod.serverID, userID: actorID}, destID, mod.self, destNeed)
 	if err != nil {
 		h.respondVoiceModAuthorityTxError(c, err, errMsgMovePrep, "voice_move_destination_read")
 		return serverMoveDecision{}, false
@@ -2764,7 +2764,7 @@ func (h *Handler) prepareModeratedMove(c *gin.Context, serverID, actorID, target
 			expectedSourceChannelID: sourceChannelID,
 			guardCredential:         true,
 			authority: func(txCtx context.Context, tx *sql.Tx) error {
-				rank, err := revalidateVoiceMoveAuthorityTx(txCtx, tx, h.resolver, serverID, actorID, targetID, sourceChannelID, targetChannelID)
+				rank, err := revalidateVoiceMoveAuthorityTx(txCtx, tx, h.resolver, voiceActor{serverID: serverID, userID: actorID}, targetID, sourceChannelID, targetChannelID)
 				if err != nil {
 					return err
 				}
