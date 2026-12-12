@@ -489,6 +489,9 @@ type Hub struct {
 	serverVoiceDeliveryBeforeEnqueue func()
 	// Test seam invoked when a delivery observes an open channel mutation fence.
 	serverVoiceDeliveryMutationWaitHook func(uuid.UUID, uuid.UUID)
+	// Test seam invoked after a DM frame passes its epoch pre-check and before
+	// the persist transaction starts. Nil in production.
+	beforeDMPersistHook func(uuid.UUID)
 
 	// Results from off-loop voice-count queries issued on subscribe_server. The
 	// query runs on a worker goroutine so a burst of subscriptions cannot stall
@@ -5821,22 +5824,27 @@ func (h *Hub) enforceDMEpoch(msg IncomingMessage, convUUID uuid.UUID, keyVersion
 		issued, err := keyrotation.IssuedDMEpoch(context.Background(), h.db, convUUID.String())
 		return h.admitIssuedEpoch(msg, keyVersion, issued, err)
 	}
-	currentEpoch := 1
-	if err := h.db.QueryRow(
-		`SELECT COALESCE(MAX(key_version), 1) FROM dm_channel_keys WHERE conversation_id = $1`,
-		convUUID,
-	).Scan(&currentEpoch); err != nil {
-		log.Printf("Failed to fetch current epoch for DM %s: %v", sanitizeLogValue(convUUID.String()), err)
-		h.sendError(msg.ClientID, errMsgFailedVerifyKeyEpoch)
-		return false
-	}
+	h.sendDMEpochRevoked(msg, convUUID)
+	return false
+}
+
+// sendDMEpochRevoked answers a DM send at a revoked epoch. current_epoch is
+// the newest issued epoch, which names a departure fence's successor before
+// anyone has minted it. The pre-check and the under-lock refusal share this
+// reply so their payloads cannot drift.
+func (h *Hub) sendDMEpochRevoked(msg IncomingMessage, convUUID uuid.UUID) {
 	convID := convUUID.String()
+	currentEpoch, err := keyrotation.IssuedDMEpoch(context.Background(), h.db, convID)
+	if err != nil {
+		log.Printf("Failed to fetch current epoch for DM %s: %v", sanitizeLogValue(convID), err)
+		h.sendError(msg.ClientID, errMsgFailedVerifyKeyEpoch)
+		return
+	}
 	h.sendErrorWithData(msg.ClientID, "epoch_revoked", map[string]interface{}{
 		"current_epoch":   currentEpoch,
 		keyConversationID: convID,
 		keyChannelID:      convID,
 	})
-	return false
 }
 
 func (h *Hub) persistDMMessage(convUUID, userID uuid.UUID, credEpoch string, input *dmMessageInput) (uuid.UUID, time.Time, time.Time, []models.AttachmentSummary, error) {
@@ -6055,6 +6063,9 @@ func (h *Hub) handleDMMessage(msg IncomingMessage) {
 	}
 
 	input.identity = msg.accessIdentity()
+	if h.beforeDMPersistHook != nil {
+		h.beforeDMPersistHook(convUUID)
+	}
 	messageID, createdAt, updatedAt, expiresAt, attachments, err := h.persistDMMessageWithExpiry(convUUID, msg.UserID, msg.CredEpoch, input)
 	if err != nil {
 		if errors.Is(err, errDMNotParticipant) {
@@ -6067,6 +6078,11 @@ func (h *Hub) handleDMMessage(msg IncomingMessage) {
 			log.Printf("Message ID issuance quota exhausted: %v", err)
 			nonce, _ := msg.Data[keyNonce].(string)
 			h.sendErrorWithData(msg.ClientID, reservationquota.Code, capacityErrorData(nonce, keyConversationID, convUUID))
+			return
+		}
+		if errors.Is(err, errDMKeyEpochRevoked) {
+			// A departure fenced the epoch after the pre-check admitted the frame.
+			h.sendDMEpochRevoked(msg, convUUID)
 			return
 		}
 		// Any guard/store failure logs and returns the retryable save error (a
