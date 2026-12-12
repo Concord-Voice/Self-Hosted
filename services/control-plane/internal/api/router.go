@@ -484,7 +484,8 @@ func graphPresenceWiringComplete(c graphPresenceConsumers) bool {
 		c.dm.HasActivePlanRail() &&
 		c.servers.HasActivePlanRail() &&
 		c.erasure.HasActivePlanDrain() &&
-		c.erasure.AudienceFenceWired()
+		c.erasure.AudienceFenceWired() &&
+		c.erasure.HasChannelKeyFencer()
 }
 
 // graphPresenceConsumers groups the seven consumers the boot guard interrogates.
@@ -1374,6 +1375,9 @@ func NewRouter(
 	// the same reason the guard below runs here: accountService does not exist
 	// until buildPrivacyHandler returns on the line above.
 	accountService.SetActivePlanRail(activePlanRail)
+	// Account erasure fences every non-owned server's channel keys through the
+	// same authority coordinator member removal uses; the boot guard asserts it.
+	accountService.SetChannelKeyFencer(rbacHandler)
 
 	// Durable erasure wiring: Tier-1 wakes its worker and Tier-2 goes only to
 	// the existing purge queue.

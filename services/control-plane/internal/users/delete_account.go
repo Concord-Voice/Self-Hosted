@@ -17,11 +17,13 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehook"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -206,6 +208,29 @@ type committedAccountDeletion struct {
 	commitUnresolved bool
 	// familyOwners locate the login families the erasure made terminal.
 	familyOwners []loginfamily.DeliveryOwner
+	// serverFences are the channel key fences of the non-owned servers the
+	// account left, delivered after commit.
+	serverFences []erasureServerFence
+}
+
+// ChannelKeyFencer is the part of the RBAC authority coordinator that fences
+// a departing member's server channel keys, as member removal does.
+type ChannelKeyFencer interface {
+	LockServerAuthorityChannelsTx(context.Context, *sql.Tx, string) ([]string, error)
+	FenceKnownLossTx(context.Context, *sql.Tx, string, string, string, []string) ([]keyrotation.Rotation, map[string][]string, error)
+	CompleteChannelAuthorityMutationWithRotations(context.Context, string, []string, rbac.PresenceRecheckPlan, []keyrotation.Rotation, map[string][]string)
+}
+
+// ErrChannelKeyFencerUnavailable refuses an erasure that would leave a
+// non-owned server's channel keys unfenced because no fencer is wired.
+var ErrChannelKeyFencerUnavailable = errors.New("delete account: channel key fencer unavailable")
+
+// erasureServerFence is one non-owned server's committed channel key fence.
+type erasureServerFence struct {
+	serverID        string
+	channelIDs      []string
+	rotations       []keyrotation.Rotation
+	deniedByChannel map[string][]string
 }
 
 // AccountService is the concrete AccountDeleter backed by the primary
@@ -218,6 +243,9 @@ type AccountService struct {
 	mfaVerifier     stepup.MFATxCodeVerifier
 	activityCleanup *Handler
 	channelDeleted  ChannelDeletedBroadcaster
+	// channelKeyFencer advances the key epoch of every channel of a server
+	// the account belongs to but does not own. nil refuses such an erasure.
+	channelKeyFencer ChannelKeyFencer
 
 	// reclaimMedia wakes durable Tier-1 retry processing and enqueues Tier-2
 	// refs after commit. A nil callback delays Tier-1 until the fixed worker
@@ -413,6 +441,13 @@ func (s *AccountService) SetErasedSeatNotifier(notify ErasedSeatNotifier) {
 	s.seatsErased = notify
 }
 
+// SetChannelKeyFencer binds the server channel key fence the erasure runs for
+// every non-owned server membership.
+func (s *AccountService) SetChannelKeyFencer(fencer ChannelKeyFencer) { s.channelKeyFencer = fencer }
+
+// HasChannelKeyFencer reports whether SetChannelKeyFencer was called.
+func (s *AccountService) HasChannelKeyFencer() bool { return s.channelKeyFencer != nil }
+
 // SetChannelDeletedBroadcaster binds the post-commit incomplete-channel event.
 func (s *AccountService) SetChannelDeletedBroadcaster(broadcaster ChannelDeletedBroadcaster) {
 	s.channelDeleted = broadcaster
@@ -530,6 +565,7 @@ func (s *AccountService) finishCommittedErasure(
 	if committed.commitUnresolved {
 		return
 	}
+	s.deliverErasureServerFences(ctx, committed.serverFences)
 	if s.seatsErased != nil && len(committed.seats) > 0 {
 		s.seatsErased(ctx, committed.seats)
 	}
@@ -663,7 +699,8 @@ func (s *AccountService) deleteAccount(
 	}()
 	var seats []ErasedSeat
 	var familyOwners []loginfamily.DeliveryOwner
-	channelIDs, serverIDs, plan, drained, stranded, err := s.deleteAccountTx(ctx, tx, request, candidates, survivorSubjects, &seats, &familyOwners)
+	var serverFences []erasureServerFence
+	channelIDs, serverIDs, plan, drained, stranded, err := s.deleteAccountTx(ctx, tx, request, candidates, survivorSubjects, &seats, &familyOwners, &serverFences)
 	if err != nil {
 		// CauseWriteFailed and friends prove no commit happened, so Abandon does
 		// NOT disconnect anyone on those causes -- the deferred rollback discards
@@ -687,6 +724,7 @@ func (s *AccountService) deleteAccount(
 		stranded:         stranded,
 		survivorSubjects: append([]uuid.UUID(nil), (*survivorSubjects)...),
 		familyOwners:     familyOwners,
+		serverFences:     serverFences,
 	}
 	if err := presencehook.Complete(ctx, s.graphPresence, tx, plan); err != nil {
 		switch {
@@ -703,6 +741,91 @@ func (s *AccountService) deleteAccount(
 		}
 	}
 	return committed, nil
+}
+
+// fenceErasedServerChannelsTx removes the account from every server it belongs
+// to but does not own and fences each such server's channel keys in tx, as
+// member removal does. Servers are visited in ID order; each channel set is
+// locked FOR UPDATE in the D16 order before the membership row is deleted. No
+// server visibility lock is taken: it must be a transaction's first
+// statement, and the erasure already orders users before channels without it.
+func (s *AccountService) fenceErasedServerChannelsTx(ctx context.Context, tx *sql.Tx, userID string) ([]erasureServerFence, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT sm.server_id FROM server_members sm
+		JOIN servers sv ON sv.id = sm.server_id
+		WHERE sm.user_id = $1 AND sv.owner_id <> $1
+		ORDER BY sm.server_id`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("delete account: read non-owned servers: %w", err)
+	}
+	var serverIDs []string
+	for rows.Next() {
+		var serverID string
+		if err := rows.Scan(&serverID); err != nil {
+			return nil, errors.Join(fmt.Errorf("delete account: scan non-owned server: %w", err), rows.Close())
+		}
+		serverIDs = append(serverIDs, serverID)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, fmt.Errorf("delete account: iterate non-owned servers: %w", err)
+	}
+	if len(serverIDs) == 0 {
+		return nil, nil
+	}
+	if s.channelKeyFencer == nil {
+		return nil, ErrChannelKeyFencerUnavailable
+	}
+	fences := make([]erasureServerFence, 0, len(serverIDs))
+	for _, serverID := range serverIDs {
+		channelIDs, err := s.channelKeyFencer.LockServerAuthorityChannelsTx(ctx, tx, serverID)
+		if err != nil {
+			return nil, fmt.Errorf("delete account: lock server channels: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, serverID, userID); err != nil {
+			return nil, fmt.Errorf("delete account: leave server: %w", err)
+		}
+		rotations, denied, err := s.channelKeyFencer.FenceKnownLossTx(ctx, tx, serverID, userID, userID, channelIDs)
+		if err != nil {
+			return nil, fmt.Errorf("delete account: fence server channel keys: %w", err)
+		}
+		fences = append(fences, erasureServerFence{serverID: serverID, channelIDs: channelIDs, rotations: rotations, deniedByChannel: denied})
+	}
+	return fences, nil
+}
+
+// appendFenceDeletedChannels adds the channels the server fences deleted to
+// the erasure's channel_deleted fan-out, once each.
+func appendFenceDeletedChannels(channelIDs, serverIDs pq.StringArray, fences []erasureServerFence) (pq.StringArray, pq.StringArray) {
+	seen := make(map[string]bool, len(channelIDs))
+	for _, channelID := range channelIDs {
+		seen[channelID] = true
+	}
+	for _, fence := range fences {
+		for _, rotation := range fence.rotations {
+			for _, channelID := range rotation.DeletedChannelIDs {
+				if seen[channelID] {
+					continue
+				}
+				seen[channelID] = true
+				channelIDs = append(channelIDs, channelID)
+				serverIDs = append(serverIDs, fence.serverID)
+			}
+		}
+	}
+	return channelIDs, serverIDs
+}
+
+// deliverErasureServerFences sends each committed server fence's key
+// revocation cues, as member removal does after its commit. Best effort: the
+// ledger is authoritative.
+func (s *AccountService) deliverErasureServerFences(ctx context.Context, fences []erasureServerFence) {
+	if s.channelKeyFencer == nil {
+		return
+	}
+	for _, fence := range fences {
+		s.channelKeyFencer.CompleteChannelAuthorityMutationWithRotations(ctx, fence.serverID, fence.channelIDs, nil, fence.rotations, fence.deniedByChannel)
+	}
 }
 
 // runPostCommitObligations discharges everything the erasure owes AFTER its
@@ -801,6 +924,7 @@ func (s *AccountService) deleteAccountTx(
 	survivorSubjects *[]uuid.UUID,
 	seats *[]ErasedSeat,
 	familyOwners *[]loginfamily.DeliveryOwner,
+	serverFences *[]erasureServerFence,
 ) (pq.StringArray, pq.StringArray, presencecapture.Plan, drainedObligation, erasedMedia, error) {
 	creatorID, userAuthority, err := lockErasureSubjects(ctx, tx, request.Actor.UserID.String(), candidates)
 	if err != nil {
@@ -929,11 +1053,23 @@ func (s *AccountService) deleteAccountTx(
 		return nil, nil, plan, drainedObligation{}, erasedMedia{},
 			fmt.Errorf("delete account: clear staged screenshots: %w", err)
 	}
+	// Erasure is a global revocation: advance the key epoch of every channel
+	// the account could read in a server it does not own, before the users
+	// delete. After the presence capture above, which has read the audience the
+	// explicit membership delete removes, and before deleteIncompleteChannelsTx,
+	// so each server's full channel set is locked in the D16 order before that
+	// call locks a subset of it. Owned servers are deleted by the cascade.
+	if *serverFences, err = s.fenceErasedServerChannelsTx(ctx, tx, lockedUserID); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
+	}
 
 	channelIDs, serverIDs, err := deleteIncompleteChannelsTx(ctx, tx, lockedUserID)
 	if err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
+	// A fence rotation deletes a channel whose initial key distribution can no
+	// longer finish; announce it with the erasure's own deletions.
+	channelIDs, serverIDs = appendFenceDeletedChannels(channelIDs, serverIDs, *serverFences)
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM dm_block_reconciliations
 		WHERE user_a_id = $1 OR user_b_id = $1`, lockedUserID); err != nil {
