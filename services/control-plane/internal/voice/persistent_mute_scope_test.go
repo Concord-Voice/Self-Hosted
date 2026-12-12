@@ -82,15 +82,18 @@ func (f sessionScopeFixture) serverMuted(t *testing.T) bool {
 	return muted
 }
 
-// TestServerMute_ChannelDenyMute_StillApplies pins D-168c: persistent server mute is
-// a server-scope action; a channel DENY of MUTE_MEMBERS does not narrow it.
-func TestServerMute_ChannelDenyMute_StillApplies(t *testing.T) {
+// TestServerMute_ChannelDenyMute_Blocks pins voice any-rank L11, which replaces
+// D-168c: a channel DENY of MUTE_MEMBERS on a visible channel the target is in
+// refuses the persistent server mute, with the insufficient-permissions body,
+// and writes nothing.
+func TestServerMute_ChannelDenyMute_Blocks(t *testing.T) {
 	f := newSessionScopeFixture(t, "psm_deny", rbac.PermMuteMembers)
 	f.ts.CreateChannelOverride(t, f.channelID, "user", f.actor.ID, 0, int64(rbac.PermMuteMembers))
 
 	code, body := f.post(t, f.target.ID, pathMute)
-	assert.Equal(t, http.StatusOK, code, body)
-	assert.True(t, f.serverMuted(t), "persistent mute is written regardless of channel overrides")
+	assert.Equal(t, http.StatusForbidden, code, body)
+	assert.JSONEq(t, insufficientBody, body)
+	assert.False(t, f.serverMuted(t), "a refused server mute writes no policy")
 }
 
 func TestServerMute_NoChannelDeny_Applies(t *testing.T) {

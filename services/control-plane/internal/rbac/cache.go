@@ -58,11 +58,9 @@ type PermissionCache struct {
 }
 
 const (
-	// permValueVersion prefixes every value this binary writes. A pre-#3453
-	// binary's strconv.ParseInt rejects "2|…", and parseCachedValue rejects a
-	// bare integer, so neither binary can serve the other's entries during a
-	// rolling deploy.
-	permValueVersion = "2"
+	// Version 3 computes parent denies before applying member overrides.
+	// Reject v2 cache entries that could retain a denied any-rank bit.
+	permValueVersion = "3"
 )
 
 // GenTags are the generations a value is tagged with. An empty field means the
@@ -246,7 +244,7 @@ func (c *PermissionCache) scanAndUnlink(ctx context.Context, patterns ...string)
 	return nil
 }
 
-// parseCachedValue accepts exactly "2|<int64>|<ugen>|<sgen>". A bare integer
+// parseCachedValue accepts exactly "3|<int64>|<ugen>|<sgen>". A bare integer
 // (the pre-#3453 format) and anything else is rejected.
 func parseCachedValue(s string) (Permission, GenTags, bool) {
 	parts := strings.Split(s, "|")

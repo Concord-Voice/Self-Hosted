@@ -73,26 +73,73 @@ Voice moderation is a narrow-only gate: the server-scope bit stays necessary, an
   - destination: a voice channel of this server on which the actor holds `VIEW_VOICE_CHANNELS`, `JOIN_VOICE` and, unless self, Move Members. A missing, non-voice, foreign or inaccessible destination answers the same 403 (`authorizeMoveDestinationTx`);
   - source: every voice channel the target occupies, sorted (`findVoiceChannelsTx`). Channels the actor cannot see are dropped; none left answers the existing 409 not-in-voice. Every visible source requires Move Members, else 403 (`authorizeMoveSourcesTx`);
   - grant: when the target needs a temporary grant, the actor's destination permissions must hold all of `tempGrantAllow` (`VIEW | CONNECT | SPEAK`), so a mover cannot confer a bit they lack.
-- **In-transaction re-check.** `revalidateVoiceMoveAuthorityTx` recomposes membership, server-scope Move (no hierarchy), the destination stage, `tempGrantAllow`, and the source stage, and is the only authority closure a moderated move passes to the grant transaction. A source no longer visible answers 409; a destination deleted since the decision answers 403. `grantTemporaryChannelAccessWithCredential` refuses a nil closure with `errTemporaryGrantAuthorityRequired` before `BeginTx` and runs the closure whether or not the credential guard is on.
+- **In-transaction re-check.** `revalidateVoiceMoveAuthorityTx` recomposes membership, server-scope Move (no hierarchy), the destination stage, `tempGrantAllow`, and the source stage, and is the only authority closure a moderated move passes to the grant transaction. A source no longer visible answers 409; a destination deleted since the decision answers 403. `grantTemporaryChannelAccessWithCredential` refuses a nil closure with `errTemporaryGrantAuthorityRequired` before `BeginTx` and runs the closure whether or not the credential guard is on. **"No hierarchy" is superseded by Decision 5: the closure ranks the target again.**
 - **Session actions** (user-mute, user-deafen, disconnect) filter their captured command specs per channel (`filterAuthorizedSessionSpecsTx`): a channel the actor cannot see is dropped, a visible channel without the bit refuses the whole request with 403, and no remaining spec answers the existing not-in-voice response.
 - **Temp-access revoke** requires the named channel to be a voice channel of this server on which the actor holds `VIEW_VOICE_CHANNELS` and Move Members (`requireActorVoiceChannelPermTx`, inside the revoke transaction). The old pool-side channel check, which answered 400, is gone. A foreign or non-voice channel now answers 403. A refuse-only pool preflight (`preflightRevokeChannelScope`) gives the same 403 before the presence capture, so a refused revoke does no work in a channel the actor cannot see. It never grants: a lookup error falls through to the transaction, which decides.
-- **Persistent server mute/deafen** (`ServerMute`, `ServerUnmute`, `ServerDeafen`, `ServerUndeafen`) stay at server scope by decision: a channel DENY of the bit does not affect them, and a test pins that.
+- **Persistent server mute/deafen** (`ServerMute`, `ServerUnmute`, `ServerDeafen`, `ServerUndeafen`) stay at server scope by decision: a channel DENY of the bit does not affect them, and a test pins that. **Superseded by Decision 5.**
 - **Audit.** `auditVoiceMove` writes one `voice_member_moved` row for every non-self move that crosses hierarchy or writes a temporary grant (best-effort, after commit).
 - **Route removal.** The unused channel-scoped voice authorization-preview route is deleted; no client or service called it.
 
 ### Consequences
 - **Upgrade behaviour:** latent channel DENY rows for Mute, Deafen or Move Members start to take effect on session actions and moves. Organizer roles that moved people into channels they cannot enter need access to those channels. Several 400 answers on move and temp-access revoke become 403.
 - **Accepted (R12):** a channel override carrying the Administrator bit satisfies the new channel checks, because they use the resolver's own semantics (the same ones `AuthorizeJoin` uses). No new authority arises, because the server-scope bit stays necessary. The class closes at the resolver under an internal security issue (internal development reference omitted), which also carries the "channel ALLOW confers the bit" half of an internal security issue (internal development reference omitted).
-- **Reviewer note:** `rbac-reviewer` — multi-bit checks use `hasAllPerms`, never `Permission.Has(A|B)` (any-of); channel resolves test `rbac.ErrChannelNotInServer` before `rbac.ErrNotMember`; move remains the only `requireHierarchy=false` call.
+- **Reviewer note:** `rbac-reviewer` — multi-bit checks use `hasAllPerms`, never `Permission.Has(A|B)` (any-of); channel resolves test `rbac.ErrChannelNotInServer` before `rbac.ErrNotMember`; move remains the only `requireHierarchy=false` call. **The last clause is superseded by Decision 5.**
 
 ### Amendment (2026-11-29, #452 PR 2) — Move Members is decided per channel
 
 This amendment supersedes the "narrow-only gate" sentence of Decision 3 (its first Decision paragraph) and revises its "Authorize before reveal" ordering for three routes. The original text above is left as written.
 
 - **Superseded: narrow-only gate.** For `ServerMove`, `ServerDisconnect` and `RevokeTempAccess` the server-scope Move Members step is gone (`voiceModPreamble.skipServerScopePerm`, set on all three). Move Members is decided at each channel the action touches, so a channel ALLOW grants it and a channel DENY still refuses. Mute and Deafen keep the narrow-only gate: the server-scope bit stays necessary for them.
-- **Revised: ordering.** Pool order on those three routes is path IDs (400) → membership (403 `Not a member of this server`) → `mayHoldMoveSomewhere` in the permission slot (403 `Insufficient permissions`) → hierarchy (Disconnect and Revoke only) → body parse. `mayHoldMoveSomewhere` is a refuse-only over-approximation: it passes for the owner, for a role carrying Move Members or raw Administrator, or for a channel override of this server allowing Move Members to the actor or one of their server-qualified roles. A member who can hold Move Members on no channel gets the same byte-identical 403 whatever else is wrong with the request; a lookup error falls through to the transaction. A self-move returns before that step and needs no Move Members. On `ServerMove` the refuse-only `preflightMoveDestination` then runs after the body parse and before `BeginTx`.
-- **In the transaction**, the move, disconnect and revoke authority closures check membership (and hierarchy for disconnect and revoke) without the server-scope bit. The destination, source, session-filter and temp-access channel checks stay authoritative.
+- **Revised: ordering.** Pool order on those three routes is path IDs (400) → membership (403 `Not a member of this server`) → `mayHoldMoveSomewhere` in the permission slot (403 `Insufficient permissions`) → hierarchy (Disconnect and Revoke only) → body parse. `mayHoldMoveSomewhere` is a refuse-only over-approximation: it passes for the owner, for a role carrying Move Members or raw Administrator, or for a channel override of this server allowing Move Members to the actor or one of their server-qualified roles. A member who can hold Move Members on no channel gets the same byte-identical 403 whatever else is wrong with the request; a lookup error falls through to the transaction. A self-move returns before that step and needs no Move Members. On `ServerMove` the refuse-only `preflightMoveDestination` then runs after the body parse and before `BeginTx`. **Superseded by Decision 5 for Move and Revoke. The voice any-rank amendment below covers Disconnect.**
+- **In the transaction**, the move, disconnect and revoke authority closures check membership (and hierarchy for disconnect and revoke) without the server-scope bit. The destination, source, session-filter and temp-access channel checks stay authoritative. **Superseded by Decision 5 for Move and Revoke. The voice any-rank amendment below covers Disconnect.**
 - **R12 narrowed.** Those channel checks read through `resolveActorVoiceModChannelTx`, which drops a channel-override Administrator bit unless the actor's raw role base holds it. A legacy channel allow of bit 62 therefore never stands in for Move Members; the owner and a role-granted Administrator keep their bypass.
+
+### Amendment (2026-12-04, voice any-rank) — voice moderation is rank-aware
+
+This amendment supersedes "Mute and Deafen keep the narrow-only gate", the "Persistent server mute/deafen" bullet, and the Disconnect hierarchy step of the amendments above. The text above is left as written.
+
+- **Session mute, session deafen and Disconnect follow a rank rule.** An actor reaches a target at or below their own rank with the parent bit (Mute 18, Deafen 19, Move 20) and every target with the parent and its any-rank bit (33, 34, 35). There is no server-scope step on these routes, so a channel override alone grants them in that channel. Disconnect refuses an actor acting on themselves unless they own the server or hold Administrator.
+- **The pool only refuses; the transaction decides.** The transaction ranks the target again under the visibility lock, and each channel check refuses with `Insufficient permissions` without the parent and with the hierarchy body with the parent but without the rank's need.
+- **Persistent server mute and deafen follow the rank rule at server scope, and a visible channel deny refuses them (L11).** These routes and their undo keep the server-scope parent bit, so a channel allow never grants them. A target that ranks above the actor, or the owner, also needs the any-rank bit at server scope. When the target is in voice, a deny of the parent bit in any voice channel the actor can see and the target is in, is joining or holds a voice session in refuses the request. A channel the actor cannot see is skipped. A target not in voice is decided at server scope alone. An undeafen also clears the server mute, so on a server-muted target it needs the Mute rule as well: Mute Members at server scope, Mute any rank where the rank rule asks for it, and no visible channel deny of Mute Members.
+- **`ServerMove` stays the only route with no hierarchy or rank step.** **Superseded by Decision 5.**
+
+---
+
+## Decision 5 — Move is rank-checked like every other voice action
+
+**Date:** 2026-12-04 · **Design:** voice any-rank permissions
+
+### Context
+Decision 2 let a Move Members holder move anyone, the owner included. The voice any-rank design gives each voice action an "any rank" bit (Mute any rank 33, Deafen any rank 34, Move any rank 35), so a server can choose who reaches a higher member. Move no longer needs to be an exception. The migration gives "Move any rank" to every role that holds Move Members, so a Move holder still moves anyone after the upgrade.
+
+### Decision
+This decision supersedes Decision 2 and the last bullet of the voice any-rank amendment above. It also supersedes three parts of Decision 3: the "stay at server scope" bullet, "no hierarchy" in the in-transaction re-check bullet, and the last clause of the reviewer note, which names move as the only `requireHierarchy=false` call. For Move and Revoke it supersedes the #452 amendment's "Revised: ordering" and "In the transaction" bullets. `mayHoldMoveSomewhere` is gone, and Revoke no longer runs the strict hierarchy step. Move is no longer the hierarchy exception.
+
+- **The rank rule (D-P8, D-P9).** `VoiceRankTx` (`internal/rbac/voice_rank.go`) places the target against the actor. The owner reaches everyone. An Administrator reaches everyone but the owner. A member reaches every member whose highest role position is at or below their own. A target who is the actor is `Self`, which is refused unless the actor owns the server or holds Administrator; a self-move is not ranked at all. An action whose permission is P and whose any-rank bit is S needs P on a target the actor reaches (`AtOrAbove`) and P and S on one they do not (`Below`). Without P the answer is 403 `Insufficient permissions`. With P but without what the rank needs, it is the hierarchy 403. A bit 62 in a channel value never satisfies a voice check.
+- **Routes.** "Pool" runs before `BeginTx` and reads no voice state; it only refuses. "Transaction" runs after the visibility lock and the credential guard, uncached, and decides. `need` is P for `AtOrAbove` and P and S for `Below`.
+
+  | Route | Pool | Transaction |
+  |---|---|---|
+  | `user-mute`, `user-deafen` | Membership. Rank. P on some voice channel, else 403 insufficient; for `Below`, P and S on some voice channel, else 403 hierarchy. | Membership and rank again. Each visible channel the target has a session in needs `need`. |
+  | `mute`, `deafen` and their undo | Membership. P at server scope, else 403 insufficient. Rank: `Self`, or `Below` without S at server scope, is 403 hierarchy. | Membership, P and `need` at server scope, rank again. Each visible voice channel the target is in needs `need`: a deny there refuses (L11). |
+  | `move` | Membership. A self-move stops here. Rank and the same two checks as `user-mute`, with Move. After the body: the destination needs View Voice Channels, Join Voice and Move Members, else 403 insufficient, then `need`, else 403 hierarchy. | Membership and rank again. The destination and every visible source need `need`. The grant transaction ranks the target again (`revalidateVoiceMoveAuthorityTx`). |
+  | `disconnect` | As `user-mute`, with Move. | As `user-mute`, with Move. |
+  | `temp-access` revoke | As `user-mute`, with Move. After the body: the named channel needs View Voice Channels and Move Members, else 403 insufficient, then `need`, else 403 hierarchy. | Membership and rank again. The named channel needs View Voice Channels, Move Members and `need`. |
+
+- **Move audit.** The `voice_member_moved` row keeps `hierarchy_crossed`, the strict `CheckHierarchyTx` answer. A move that needed "Move any rank" is a move with the rank `Below`.
+- **Server mute channel step (L11).** The persistent server mute and deafen and their undo now consult channels: a deny of the action's permission in a voice channel the actor can see and the target is in refuses the request.
+- **Temporary grants confer no moderation bit (I7, D-P19).** The grant writer stores exactly `tempGrantAllow` (View Voice Channels, Join Voice, Speak), and its refresh of a temporary row also clears `inactive_any_rank`.
+
+### Consequences
+Accepted:
+- **D-P12: hidden channels do not block.** A deny on a channel the actor cannot see is skipped, as the session actions already skip it. Honouring it would tell the actor that the target is in that channel.
+- **D-P14: Administrators reach the owner** for mute, deafen, move, disconnect and revoke. The owner can undo each action and can remove the Administrator's role.
+- **D-P15: on upgrade, Move holders gain any-rank Disconnect and Revoke Temporary Access,** because the migration gives them "Move any rank". A Move holder could already move the owner into an empty channel, which has the same effect as a disconnect.
+- **D-P16: strict becomes equal.** Members at the same position can now mute, deafen, move, disconnect and revoke each other. Acting on yourself stays refused.
+
+To make Move rank-checked on a server again, turn off "Move any rank" on the role.
+
+**Reviewer note:** `rbac-reviewer` — multi-bit checks use `hasAllPerms` on a server-scope value and `voiceChannelHasAll` on a channel-scope value (D-P9). `checkHierarchy` stays strict for kick, ban, timeout and roles. A voice moderation route without a rank step, other than a self-move, is a finding.
 
 ---
 
@@ -102,6 +149,7 @@ This amendment supersedes the "narrow-only gate" sentence of Decision 3 (its fir
 - Per-channel CSK rotation (shared with member-removal): `services/control-plane/internal/keyrotation/rotator.go`
 - Move endpoint: `services/control-plane/internal/voice/handlers.go` (`ServerMove`)
 - Channel-scoped moderation authority (Decision 3): `services/control-plane/internal/voice/mod_authority.go`
+- Voice rank (Decision 5): `services/control-plane/internal/rbac/voice_rank.go`
 - Force-disconnect: NATS `voice.enforce.disconnect` → `services/media-plane/src/lib/forceDisconnect.ts`
 - Client purge signal: WS `channel_access_revoked` → `client/desktop/src/renderer/hooks/useWebSocketMessages.ts`
 - Orphan sweep: `services/control-plane/internal/voice/temp_grant_sweep.go`

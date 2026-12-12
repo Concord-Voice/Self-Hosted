@@ -67,7 +67,7 @@ func effectiveRoleValues(rolePerms, rowAllow, rowDeny, set Permission) (without,
 	if rolePerms&PermAdministrator != 0 {
 		return set, set, true
 	}
-	return rolePerms & set, ((rolePerms | rowAllow) &^ rowDeny) & set, false
+	return rolePerms & set, ((rolePerms | rowAllow) &^ expandAnyRankDeny(rowDeny)) & set, false
 }
 
 // effectiveOverridesResponse is the 200 body of both effective endpoints.

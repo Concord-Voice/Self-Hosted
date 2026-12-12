@@ -17325,6 +17325,13 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/Role'
+                  capabilities:
+                    type: object
+                    properties:
+                      voice_any_rank:
+                        type: boolean
+                        description: Supports rank-aware Mute, Deafen and Move Members.
+                        example: true
                   viewer:
                     $ref: '#/components/schemas/RoleListViewer'
         '400':
@@ -17992,7 +17999,7 @@ paths:
         - Voice
       summary: Server-deafen a member
       description: >-
-        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. Existing moderation permission and role hierarchy checks apply. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
+        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. The caller needs Deafen Members (`deafen_members`) at server scope. A channel override that allows Deafen Members does not enable this route. Reach follows the voice rank. With Deafen Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Deafen any rank (`deafen_members_any_rank`) at server scope. The server owner reaches every member. An Administrator reaches every member, the owner included. A caller who is neither the owner nor an Administrator cannot target themselves. When the target is in voice, the caller must also hold Deafen Members on each voice channel the target is in, is joining or holds a voice session in, if the caller can see that channel. A channel deny of Deafen Members there refuses the request. Channels the caller cannot see are skipped. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
       operationId: voiceServerDeafen
       security:
         - BearerAuth: []
@@ -18028,7 +18035,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description: Not a member of this server, insufficient permissions, or hierarchy violation
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Deafen Members at server scope, or a visible voice channel the target is in, is joining or holds a voice session in denies it. `Cannot moderate a member with equal or higher role position`: the caller has Deafen Members, but the target is out of reach and the caller lacks Deafen any rank at server scope; or the caller targets themselves and is neither the owner nor an Administrator.
           content:
             application/json:
               schema:
@@ -18052,7 +18060,7 @@ paths:
         - Voice
       summary: Remove a server deafen from a member
       description: >-
-        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. Existing moderation permission and role hierarchy checks apply. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
+        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. The caller needs Deafen Members (`deafen_members`) at server scope. A channel override that allows Deafen Members does not enable this route. Reach follows the voice rank. With Deafen Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Deafen any rank (`deafen_members_any_rank`) at server scope. The server owner reaches every member. An Administrator reaches every member, the owner included. A caller who is neither the owner nor an Administrator cannot target themselves. When the target is in voice, the caller must also hold Deafen Members on each voice channel the target is in, is joining or holds a voice session in, if the caller can see that channel. A channel deny of Deafen Members there refuses the request. Channels the caller cannot see are skipped. Undeafen also clears the server mute. When the target is server-muted, the caller must also hold Mute Members at server scope, Mute any rank for a member above their position or the owner, and Mute Members on each visible voice channel above. Otherwise the request is refused and neither flag changes. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
       operationId: voiceServerUndeafen
       security:
         - BearerAuth: []
@@ -18088,7 +18096,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description: Not a member of this server, insufficient permissions, or hierarchy violation
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Deafen Members at server scope, or a visible voice channel the target is in, is joining or holds a voice session in denies it. `Cannot moderate a member with equal or higher role position`: the caller has Deafen Members, but the target is out of reach and the caller lacks Deafen any rank at server scope; or the caller targets themselves and is neither the owner nor an Administrator.
           content:
             application/json:
               schema:
@@ -18113,7 +18122,7 @@ paths:
         - Voice
       summary: Force-disconnect a member from voice
       description: >-
-        Durably queue disconnect commands for exact registered voice sessions in this server, including staged sessions. Requires Move Members and role hierarchy. Since #452 Move Members is decided at channel scope, with no server-scope step: before hierarchy is checked, a caller who could hold Move Members on no channel of this server gets the same 403 `Insufficient permissions` whatever else is wrong with the request. Move Members is checked on each channel holding a target session: sessions in channels the caller cannot see are not touched, and a visible channel where the caller lacks Move Members refuses the whole request with 403. No registered target in a channel the caller can see returns 409. HTTP 202 with enforcement_status queued confirms durable acceptance, not transport closure. Applied disconnects emit voice.left, which drives temporary SBAC grant cleanup. Rate limit: 10 requests per minute per user.
+        Durably queue disconnect commands for exact registered voice sessions in this server, including staged sessions. Move Members (`move_members`) is decided at channel scope, with no server-scope step: the caller needs it on each visible channel that holds a target session, so a channel allow grants it and a channel deny refuses it. Reach follows the voice rank. With Move Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Move any rank (`move_members_any_rank`) on that channel. The upgrade that added Move any rank set it on every role that held Move Members. The server owner reaches every member. An Administrator reaches every member, the owner included. A caller who is neither the owner nor an Administrator cannot disconnect themselves: 403 `Cannot moderate a member with equal or higher role position`. Before any voice state is read, that self check runs first; then a caller who can hold Move Members on no voice channel of this server gets 403 `Insufficient permissions`, and a caller who can hold Move Members but not Move any rank on any voice channel gets 403 `Cannot moderate a member with equal or higher role position` for a target out of reach. That text is kept for compatibility; a member at the same position is within reach. Sessions in channels the caller cannot see are not touched. A visible channel where the caller lacks Move Members refuses the whole request with 403 `Insufficient permissions`, and one where the caller has Move Members but the target is out of reach refuses it with the hierarchy 403. No registered target in a channel the caller can see returns 409. HTTP 202 with enforcement_status queued confirms durable acceptance, not transport closure. Applied disconnects emit voice.left, which drives temporary SBAC grant cleanup. Rate limit: 10 requests per minute per user.
       operationId: voiceServerDisconnect
       security:
         - BearerAuth: []
@@ -18149,10 +18158,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description:
-            Not a member of this server, insufficient permissions (Move Members required on
-            every visible channel holding a target session; a channel allow grants it, a channel
-            deny refuses it), or hierarchy violation (target has equal or higher role position)
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Move Members on a visible channel that holds a target session (a channel allow grants it, a channel deny refuses it), or can hold it on no voice channel. `Cannot moderate a member with equal or higher role position`: the caller has Move Members, but the target has a higher role position or owns the server and the caller lacks Move any rank; or the caller targets themselves and is neither the owner nor an Administrator.
           content:
             application/json:
               schema:
@@ -18190,10 +18197,18 @@ paths:
         caller who could hold Move Members on no channel of this server gets the same 403
         `Insufficient permissions` before the body is read), plus the caller''s own View
         and Join access to the destination; when a temporary grant is needed the caller must
-        also hold Speak there. By deliberate design (ADR-0023) move does NOT enforce role
-        hierarchy: a Move Members holder may move any member, including higher roles and the
-        server owner. Every non-self move that crosses hierarchy or writes a temporary grant is
-        recorded in the audit log.
+        also hold Speak there. Reach follows the voice rank (ADR-0023 Decision 5). With Move
+        Members alone, the caller reaches a member whose highest role position is at or below
+        their own, a member at the same position included. A member with a higher position, or
+        the server owner, also needs Move any rank (`move_members_any_rank`) on the destination
+        and on every source channel the caller can see. The server owner reaches every member.
+        An Administrator reaches every member, the owner included. A channel where the caller
+        has Move Members but the target is out of reach refuses the move with 403 `Cannot
+        moderate a member with equal or higher role position`. That text is kept for
+        compatibility; a member at the same position is within reach. Before the body is read,
+        a caller who can hold Move Members but not Move any rank on any voice channel gets that
+        403 for a target out of reach. Every non-self move that crosses hierarchy or writes a
+        temporary grant is recorded in the audit log.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -18240,7 +18255,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Not a member of this server, or insufficient permissions (see Authorization above). A missing, non-voice, foreign or inaccessible destination answers the same 403.
+          description: Not a member of this server, insufficient permissions, or a target out of the caller's reach (see Authorization above). A missing, non-voice, foreign or inaccessible destination answers the same 403 as insufficient permissions.
           content:
             application/json:
               schema:
@@ -18257,7 +18272,7 @@ paths:
         - Voice
       summary: Server-mute a member
       description: >-
-        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. Existing moderation permission and role hierarchy checks apply. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
+        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. The caller needs Mute Members (`mute_members`) at server scope. A channel override that allows Mute Members does not enable this route. Reach follows the voice rank. With Mute Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Mute any rank (`mute_members_any_rank`) at server scope. The server owner reaches every member. An Administrator reaches every member, the owner included. A caller who is neither the owner nor an Administrator cannot target themselves. When the target is in voice, the caller must also hold Mute Members on each voice channel the target is in, is joining or holds a voice session in, if the caller can see that channel. A channel deny of Mute Members there refuses the request. Channels the caller cannot see are skipped. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
       operationId: voiceServerMute
       security:
         - BearerAuth: []
@@ -18293,9 +18308,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description:
-            Not a member of this server, insufficient permissions, or hierarchy violation (target
-            has equal or higher role position)
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Mute Members at server scope, or a visible voice channel the target is in, is joining or holds a voice session in denies it. `Cannot moderate a member with equal or higher role position`: the caller has Mute Members, but the target is out of reach and the caller lacks Mute any rank at server scope; or the caller targets themselves and is neither the owner nor an Administrator.
           content:
             application/json:
               schema:
@@ -18319,7 +18333,7 @@ paths:
         - Voice
       summary: Remove a server mute from a member
       description: >-
-        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. Existing moderation permission and role hierarchy checks apply. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
+        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. The caller needs Mute Members (`mute_members`) at server scope. A channel override that allows Mute Members does not enable this route. Reach follows the voice rank. With Mute Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Mute any rank (`mute_members_any_rank`) at server scope. The server owner reaches every member. An Administrator reaches every member, the owner included. A caller who is neither the owner nor an Administrator cannot target themselves. When the target is in voice, the caller must also hold Mute Members on each voice channel the target is in, is joining or holds a voice session in, if the caller can see that channel. A channel deny of Mute Members there refuses the request. Channels the caller cannot see are skipped. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
       operationId: voiceServerUnmute
       security:
         - BearerAuth: []
@@ -18355,7 +18369,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description: Not a member of this server, insufficient permissions, or hierarchy violation
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Mute Members at server scope, or a visible voice channel the target is in, is joining or holds a voice session in denies it. `Cannot moderate a member with equal or higher role position`: the caller has Mute Members, but the target is out of reach and the caller lacks Mute any rank at server scope; or the caller targets themselves and is neither the owner nor an Administrator.
           content:
             application/json:
               schema:
@@ -18388,13 +18403,25 @@ paths:
         If no TEMPORARY grant exists for the (user, channel) pair the call is a no-op and returns
         `revoked: false`; a permanent override is never touched.
 
-        Requires the Move Members permission; the target must be strictly lower in role hierarchy
-        than the caller (this is a moderation action — it does NOT inherit the move endpoint''s
-        hierarchy exception). `channel_id` must be a voice channel of this server on which the
-        caller holds View and Move Members; a missing, foreign, non-voice or inaccessible channel
-        answers 403. Since #452 there is no server-scope Move step: Move Members on `channel_id`
-        decides, and a caller who could hold Move Members on no channel of this server gets the
-        same 403 `Insufficient permissions` before hierarchy or the body is checked.
+        `channel_id` must be a voice channel of this server on which the caller holds View and
+        Move Members; a missing, foreign, non-voice or inaccessible channel answers 403
+        `Insufficient permissions`. Since #452 there is no server-scope Move step: Move Members
+        on `channel_id` decides. Reach follows the voice rank
+        (ADR-0023 Decision 5). With Move Members alone, the caller reaches a member whose
+        highest role position is at or below their own, a member at the same position included.
+        A member with a higher position, or the server owner, also needs Move any rank
+        (`move_members_any_rank`) on `channel_id`. The server owner reaches every member. An
+        Administrator reaches every member, the owner included. A target out of reach answers 403
+        `Cannot moderate a member with equal or higher role position`. That text is kept for
+        compatibility; a member at the same position is within reach.
+
+        After the membership check, three checks run before the body is read, in this order. A
+        caller who is neither the owner nor an Administrator cannot target themselves: 403
+        `Cannot moderate a member with equal or higher role position`. A caller who can hold Move Members on no voice channel
+        of this server gets 403 `Insufficient permissions`. A caller who can hold Move Members
+        but not Move any rank on any voice channel gets 403 `Cannot moderate a member with
+        equal or higher role position` for a target out of reach. Each of these answers comes
+        before the 400 for a missing or invalid `channel_id`.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -18444,8 +18471,8 @@ paths:
         '403':
           description: Not a member of this server, insufficient permissions (Move Members required
             on channel_id, plus View on channel_id; a missing, foreign or
-            non-voice channel_id answers the same 403), or hierarchy violation (target has equal
-            or higher role position)
+            non-voice channel_id answers the same 403), a target out of the caller's reach,
+            or the caller themselves (see the description)
           content:
             application/json:
               schema:
@@ -18456,7 +18483,7 @@ paths:
         - Voice
       summary: Send a user-level deafen command
       description: >-
-        Durably queue user-level moderation for exact registered voice sessions in this scope. Cannot target yourself; existing membership, permission and hierarchy checks apply. The permission is also checked on each channel holding a target session: sessions in channels the caller cannot see are not touched, and a visible channel where the caller lacks the permission refuses the whole request with 403. The participant can undo this user-level action. HTTP 202 with enforcement_status queued confirms durable acceptance, not media application. Rate limit: 10 requests per minute per user.
+        Durably queue a user-level deafen for exact registered voice sessions in this scope. Cannot target yourself (400). The caller needs Deafen Members (`deafen_members`) on each visible channel that holds a target session. No server-scope permission is required, so a channel override that allows Deafen Members enables this session deafen in that channel. The persistent server deafen (`POST /servers/{id}/voice/{userId}/deafen`) still needs Deafen Members at server scope. Reach follows the voice rank. With Deafen Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Deafen any rank (`deafen_members_any_rank`) on that channel. The server owner reaches every member. An Administrator reaches every member, the owner included. Sessions in channels the caller cannot see are not touched; if no target session is in a channel the caller can see, the response is 400. A visible channel where the caller lacks Deafen Members refuses the whole request with 403 `Insufficient permissions`. A visible channel where the caller has Deafen Members but the target is out of reach refuses it with 403 `Cannot moderate a member with equal or higher role position`. That text is kept for compatibility; a member at the same position is within reach. Before any voice state is read, a caller who can hold Deafen Members on no voice channel gets the first 403, and a caller who can hold Deafen Members but not Deafen any rank on any voice channel gets the second 403 for a target out of reach. The participant can undo this user-level action. HTTP 202 with enforcement_status queued confirms durable acceptance, not media application. Rate limit: 10 requests per minute per user.
       operationId: voiceUserDeafen
       security:
         - BearerAuth: []
@@ -18491,7 +18518,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description: Not a member of this server, insufficient permissions at server scope or on a visible channel holding a target session, or hierarchy violation
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Deafen Members on a visible channel that holds a target session, or can hold it on no voice channel. `Cannot moderate a member with equal or higher role position`: the caller has Deafen Members, but the target has a higher role position or owns the server and the caller lacks Deafen any rank.
           content:
             application/json:
               schema:
@@ -18510,7 +18538,7 @@ paths:
         - Voice
       summary: Send a user-level mute command
       description: >-
-        Durably queue user-level moderation for exact registered voice sessions in this scope. Cannot target yourself; existing membership, permission and hierarchy checks apply. The permission is also checked on each channel holding a target session: sessions in channels the caller cannot see are not touched, and a visible channel where the caller lacks the permission refuses the whole request with 403. The participant can undo this user-level action. HTTP 202 with enforcement_status queued confirms durable acceptance, not media application. Rate limit: 10 requests per minute per user.
+        Durably queue a user-level mute for exact registered voice sessions in this scope. Cannot target yourself (400). The caller needs Mute Members (`mute_members`) on each visible channel that holds a target session. No server-scope permission is required, so a channel override that allows Mute Members enables this session mute in that channel. The persistent server mute (`POST /servers/{id}/voice/{userId}/mute`) still needs Mute Members at server scope. Reach follows the voice rank. With Mute Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Mute any rank (`mute_members_any_rank`) on that channel. The server owner reaches every member. An Administrator reaches every member, the owner included. Sessions in channels the caller cannot see are not touched; if no target session is in a channel the caller can see, the response is 400. A visible channel where the caller lacks Mute Members refuses the whole request with 403 `Insufficient permissions`. A visible channel where the caller has Mute Members but the target is out of reach refuses it with 403 `Cannot moderate a member with equal or higher role position`. That text is kept for compatibility; a member at the same position is within reach. Before any voice state is read, a caller who can hold Mute Members on no voice channel gets the first 403, and a caller who can hold Mute Members but not Mute any rank on any voice channel gets the second 403 for a target out of reach. The participant can undo this user-level action. HTTP 202 with enforcement_status queued confirms durable acceptance, not media application. Rate limit: 10 requests per minute per user.
       operationId: voiceUserMute
       security:
         - BearerAuth: []
@@ -18545,7 +18573,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description: Not a member of this server, insufficient permissions at server scope or on a visible channel holding a target session, or hierarchy violation
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Mute Members on a visible channel that holds a target session, or can hold it on no voice channel. `Cannot moderate a member with equal or higher role position`: the caller has Mute Members, but the target has a higher role position or owns the server and the caller lacks Mute any rank.
           content:
             application/json:
               schema:
@@ -23015,7 +23044,7 @@ components:
       description: >-
         Server features advertised on the two override list GETs only. `GET
         /channels/{id}/permissions` carries `ChannelScopedManagementCapabilities` and never
-        `effective_permissions`. Each flag describes the server, not the caller.
+        `effective_permissions` or `voice_any_rank`. Each flag describes the server, not the caller.
       allOf:
       - $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
       - type: object
@@ -23025,6 +23054,10 @@ components:
             description: >-
               The server serves `GET /channels/{id}/overrides/effective` and
               `GET /categories/{id}/overrides/effective`. A server without them omits the flag.
+            example: true
+          voice_any_rank:
+            type: boolean
+            description: Supports rank-aware Mute, Deafen and Move Members.
             example: true
     ChannelScopedManagementCapabilities:
       type: object

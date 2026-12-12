@@ -472,7 +472,7 @@ Unchanged: kick, ban, timeout and role routes; `authorizeVoiceMod`'s remaining c
 ```
 - `action` ∈ `server_mute`, `server_unmute`, `server_deafen`, `server_undeafen`, `user_mute`, `user_deafen`, `disconnect`, `temp_access_revoked`.
 - `channel_ids`: visible channels only (never a hidden one).
-- `permission`: the sub-bit as a `Permission`, so `auditMetadataForStorage` writes a decimal string.
+- `permission` is every any-rank bit the committed action needed, ORed into one `Permission` and written as one decimal string. A server undeafen of a server-muted target whose mute pass ranks Below records Deafen any rank and Mute any rank.
 - Moves: `voice_member_moved` gains `"any_rank_used": true|false`.
 
 #### Capability (PR 2)
