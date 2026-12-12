@@ -12,7 +12,7 @@ import (
 // routes shared would let a token minted for one be spent on the other.
 func TestPurposes_ClosedSet(t *testing.T) {
 	all := Purposes()
-	require.Len(t, all, 47, "one purpose per consumer route; update the table and this count together")
+	require.Len(t, all, 49, "one purpose per consumer route; update the table and this count together")
 
 	seen := map[Purpose]bool{}
 	for _, p := range all {
@@ -21,7 +21,7 @@ func TestPurposes_ClosedSet(t *testing.T) {
 		seen[p] = true
 	}
 	for _, p := range []Purpose{
-		PurposeBackupEmailSet, PurposeEmailSmsDisable, PurposeServerMFAEnforcementOff,
+		PurposeBackupEmailSet, PurposeEmailSmsDisable, PurposePhoneEnrollment, PurposePhoneDisable, PurposeServerMFAEnforcementOff,
 		PurposeDMPurge, PurposeSessionRevoke, PurposeOwnershipTransfer, PurposePasswordChange, PurposeE2EEKeyReset,
 		PurposeMessageDelete, PurposeDMMessageDelete, PurposeChannelPurge, PurposeServerPurge,
 		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
@@ -39,6 +39,8 @@ func TestPurposes_ClosedSet(t *testing.T) {
 	require.Equal(t, Purpose("dm.message_delete"), PurposeDMMessageDelete)
 	require.Equal(t, Purpose("messages.channel_purge"), PurposeChannelPurge)
 	require.Equal(t, Purpose("messages.server_purge"), PurposeServerPurge)
+	require.Equal(t, Purpose("mfa_settings.phone_enrollment"), PurposePhoneEnrollment)
+	require.Equal(t, Purpose("mfa_settings.phone_disable"), PurposePhoneDisable)
 
 	// The dangerous-action purposes (#3454) are wire-visible: #3456's desktop
 	// sends them in the WebAuthn begin body. Pinned by value, in A-5's order.
@@ -88,7 +90,7 @@ func TestGraceEligiblePurposes_ClosedSet(t *testing.T) {
 		PurposeServerDelete, PurposeServerMFAEnforcementOff, PurposeRoleCreate, PurposeRoleUpdate,
 		PurposeChannelOverrideUpsert, PurposeCategoryOverrideUpsert,
 		// The own-rule-only and settings routes are outside D-2 entirely.
-		PurposeDMClear, PurposeDMPurge, PurposeTOTPDisable, PurposePasswordChange,
+		PurposeDMClear, PurposeDMPurge, PurposeTOTPDisable, PurposePhoneEnrollment, PurposePhoneDisable, PurposePasswordChange,
 		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
 		"", "not.a.purpose",
 	} {

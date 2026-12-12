@@ -1,0 +1,216 @@
+package mfa
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
+)
+
+// PhoneMFACleanupBatch is deliberately small: cleanup is a periodic backstop,
+// not a reason to hold a long transaction during a login or enrollment surge.
+const PhoneMFACleanupBatch = 100
+
+// PhoneMFACleanupResult records committed rows removed from the bounded pass.
+// Destination claims are intentionally separate because their safe-reuse
+// deadline can outlive both an operation and its account.
+type PhoneMFACleanupResult struct {
+	Operations        int64
+	CandidateReceipts int64
+	DestinationFences int64
+	RecoveryProofs    int64
+	ConsentReceipts   int64
+}
+
+// Total is the number of rows committed by this cleanup pass.
+func (r PhoneMFACleanupResult) Total() int64 {
+	return r.Operations + r.CandidateReceipts + r.DestinationFences + r.RecoveryProofs + r.ConsentReceipts
+}
+
+// CleanupExpiredPhoneMFA removes expired phone-MFA artifacts in bounded,
+// independently committed batches. Each predicate uses PostgreSQL's clock so a
+// host clock cannot make a live proof, consent receipt, or destination fence
+// disappear early. It never deletes an enabled factor or its active consent.
+func CleanupExpiredPhoneMFA(ctx context.Context, db *sql.DB, limit int) (PhoneMFACleanupResult, error) {
+	if db == nil {
+		return PhoneMFACleanupResult{}, fmt.Errorf("cleanup phone MFA artifacts: database is nil")
+	}
+	if limit < 1 {
+		limit = PhoneMFACleanupBatch
+	}
+
+	var result PhoneMFACleanupResult
+	var err error
+	if result.Operations, result.CandidateReceipts, err = cleanupExpiredPhoneOperations(ctx, db, limit); err != nil {
+		return result, err
+	}
+	if result.RecoveryProofs, err = cleanupExpiredPhoneRecoveryProofs(ctx, db, limit); err != nil {
+		return result, err
+	}
+	if result.ConsentReceipts, err = cleanupExpiredPhoneConsentReceipts(ctx, db, limit); err != nil {
+		return result, err
+	}
+	if result.DestinationFences, err = cleanupExpiredPhoneDestinationFences(ctx, db, limit); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func cleanupExpiredPhoneOperations(ctx context.Context, db *sql.DB, limit int) (operations, candidateReceipts int64, err error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, 0, fmt.Errorf("begin expired phone operation cleanup: %w", err)
+	}
+	defer func() {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && rollbackErr != sql.ErrTxDone {
+			err = errors.Join(err, fmt.Errorf("rollback expired phone operation cleanup: %w", rollbackErr))
+		}
+	}()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT operation_id::text, purpose
+		FROM phone_mfa_operations
+		WHERE expires_at <= clock_timestamp()
+		ORDER BY expires_at, operation_id
+		LIMIT $1
+		FOR UPDATE SKIP LOCKED`, limit)
+	if err != nil {
+		return 0, 0, fmt.Errorf("select expired phone operations: %w", err)
+	}
+	type expiredOperation struct {
+		id      string
+		purpose PhoneOperationPurpose
+	}
+	var expired []expiredOperation
+	for rows.Next() {
+		var operation expiredOperation
+		if err = rows.Scan(&operation.id, &operation.purpose); err != nil {
+			_ = rows.Close()
+			return 0, 0, fmt.Errorf("scan expired phone operation: %w", err)
+		}
+		expired = append(expired, operation)
+	}
+	if err = rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, 0, fmt.Errorf("iterate expired phone operations: %w", err)
+	}
+	if err = rows.Close(); err != nil {
+		return 0, 0, fmt.Errorf("close expired phone operations: %w", err)
+	}
+
+	for _, operation := range expired {
+		if operation.purpose == PhonePurposeEnrollment {
+			// A pending enrollment receipt is keyed to its operation and route.
+			// It retains the pseudonymous receipt and its original retention policy,
+			// but an expired ceremony must no longer retain the account linkage.
+			result, updateErr := tx.ExecContext(ctx, `UPDATE phone_mfa_consent_events
+				SET user_id = NULL, factor_id = NULL
+				WHERE consent_id IN ($1::uuid, $2::uuid)
+				  AND action = 'grant' AND factor_id IS NULL AND retained_until IS NOT NULL`,
+				phoneConsentID(operation.id, config.PhoneMFARouteText),
+				phoneConsentID(operation.id, config.PhoneMFARouteWhatsApp))
+			if updateErr != nil {
+				return operations, candidateReceipts, fmt.Errorf("unlink expired phone enrollment receipt: %w", updateErr)
+			}
+			n, countErr := result.RowsAffected()
+			if countErr != nil {
+				return operations, candidateReceipts, fmt.Errorf("count unlinked expired phone enrollment receipt: %w", countErr)
+			}
+			candidateReceipts += n
+		}
+		result, deleteErr := tx.ExecContext(ctx, `DELETE FROM phone_mfa_operations WHERE operation_id = $1::uuid`, operation.id)
+		if deleteErr != nil {
+			return operations, candidateReceipts, fmt.Errorf("delete expired phone operation: %w", deleteErr)
+		}
+		n, countErr := result.RowsAffected()
+		if countErr != nil {
+			return operations, candidateReceipts, fmt.Errorf("count expired phone operation: %w", countErr)
+		}
+		if n != 1 {
+			return operations, candidateReceipts, fmt.Errorf("delete expired phone operation: expected one row, got %d", n)
+		}
+		operations += n
+	}
+	if err = tx.Commit(); err != nil {
+		return operations, candidateReceipts, fmt.Errorf("commit expired phone operation cleanup: %w", err)
+	}
+	return operations, candidateReceipts, nil
+}
+
+func cleanupExpiredPhoneRecoveryProofs(ctx context.Context, db *sql.DB, limit int) (int64, error) {
+	res, err := db.ExecContext(ctx, `
+		WITH expired AS (
+			SELECT recovery_jti
+			FROM mfa_recovery_phone_proofs
+			WHERE expires_at <= clock_timestamp()
+			ORDER BY expires_at, recovery_jti
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		DELETE FROM mfa_recovery_phone_proofs AS proof
+		USING expired
+		WHERE proof.recovery_jti = expired.recovery_jti`, limit)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired phone recovery proofs: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count expired phone recovery proofs: %w", err)
+	}
+	return n, nil
+}
+
+func cleanupExpiredPhoneConsentReceipts(ctx context.Context, db *sql.DB, limit int) (int64, error) {
+	res, err := db.ExecContext(ctx, `
+		WITH expired AS (
+			SELECT event.consent_id
+			FROM phone_mfa_consent_events AS event
+			WHERE event.retained_until IS NOT NULL
+			  AND event.retained_until <= clock_timestamp()
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM user_mfa_phone_factors AS factor
+				WHERE factor.factor_id = event.factor_id AND factor.enabled
+			  )
+			ORDER BY event.retained_until, event.consent_id
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		DELETE FROM phone_mfa_consent_events AS event
+		USING expired
+		WHERE event.consent_id = expired.consent_id`, limit)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired phone consent receipts: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count expired phone consent receipts: %w", err)
+	}
+	return n, nil
+}
+
+func cleanupExpiredPhoneDestinationFences(ctx context.Context, db *sql.DB, limit int) (int64, error) {
+	res, err := db.ExecContext(ctx, `
+		WITH expired AS (
+			SELECT service_namespace, destination_digest
+			FROM phone_mfa_destination_claims
+			WHERE safe_reuse_after <= clock_timestamp()
+			ORDER BY safe_reuse_after, service_namespace, destination_digest
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		DELETE FROM phone_mfa_destination_claims AS claim
+		USING expired
+		WHERE claim.service_namespace = expired.service_namespace
+		  AND claim.destination_digest = expired.destination_digest`, limit)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired phone destination fences: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count expired phone destination fences: %w", err)
+	}
+	return n, nil
+}

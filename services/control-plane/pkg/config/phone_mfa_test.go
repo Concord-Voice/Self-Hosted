@@ -1,0 +1,105 @@
+package config
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func phoneMFAEnvironment() map[string]string {
+	return map[string]string{ // #nosec G101 -- synthetic credentials for an offline parser test.
+		"PHONE_MFA_ENABLED":                "true",
+		"TWILIO_VERIFY_API_KEY_SID":        "SK" + strings.Repeat("0", 32),
+		"TWILIO_VERIFY_API_KEY_SECRET":     "test-api-key-secret",
+		"TWILIO_VERIFY_SERVICE_SID":        "VA0123456789abcdef0123456789abcdef",
+		"PHONE_MFA_DESTINATION_HMAC_KEY":   strings.Repeat("fixture-", 4),
+		"PHONE_MFA_CONSENT_VERSION":        "2026-12-12",
+		"PHONE_MFA_TERMS_URL":              "https://operator.example.test/terms",
+		"PHONE_MFA_PRIVACY_URL":            "https://operator.example.test/privacy",
+		"PHONE_MFA_ROUTES":                 "text,whatsapp",
+		"PHONE_MFA_CONSENT_RETENTION_DAYS": "30",
+	}
+}
+
+func phoneMFALookup(values map[string]string) func(string) (string, bool) {
+	return func(key string) (string, bool) {
+		value, found := values[key]
+		return value, found
+	}
+}
+
+func TestLoadPhoneMFAConfig_DisabledNeedsNoSecrets(t *testing.T) {
+	for _, enabled := range []string{"", "false"} {
+		t.Run(enabled, func(t *testing.T) {
+			cfg, err := LoadPhoneMFAConfig(phoneMFALookup(map[string]string{"PHONE_MFA_ENABLED": enabled}))
+			require.NoError(t, err)
+			assert.False(t, cfg.Available())
+			assert.Empty(t, cfg.PublicRoutes())
+		})
+	}
+}
+
+func TestLoadPhoneMFAConfig_EnabledReadsValidatedPublicContract(t *testing.T) {
+	cfg, err := LoadPhoneMFAConfig(phoneMFALookup(phoneMFAEnvironment()))
+	require.NoError(t, err)
+	require.True(t, cfg.Available())
+	assert.Equal(t, []PhoneMFARoute{PhoneMFARouteText, PhoneMFARouteWhatsApp}, cfg.PublicRoutes())
+	assert.Equal(t, 30, cfg.ConsentRetentionDays)
+	routes := cfg.PublicRoutes()
+	routes[0] = PhoneMFARouteWhatsApp
+	assert.Equal(t, PhoneMFARouteText, cfg.PublicRoutes()[0])
+}
+
+func TestLoadPhoneMFAConfig_EnabledRejectsMissingRequiredValues(t *testing.T) {
+	for _, key := range []string{
+		"TWILIO_VERIFY_API_KEY_SID", "TWILIO_VERIFY_API_KEY_SECRET",
+		"TWILIO_VERIFY_SERVICE_SID", "PHONE_MFA_DESTINATION_HMAC_KEY",
+		"PHONE_MFA_CONSENT_VERSION", "PHONE_MFA_TERMS_URL",
+		"PHONE_MFA_PRIVACY_URL", "PHONE_MFA_ROUTES",
+	} {
+		t.Run(key, func(t *testing.T) {
+			values := phoneMFAEnvironment()
+			delete(values, key)
+			_, err := LoadPhoneMFAConfig(phoneMFALookup(values))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), key)
+		})
+	}
+}
+
+func TestLoadPhoneMFAConfig_RejectsInvalidBoundaryValues(t *testing.T) {
+	tests := []struct {
+		name, key, value, want string
+	}{
+		{"non boolean enabled", "PHONE_MFA_ENABLED", "TRUE", "PHONE_MFA_ENABLED"},
+		{"bad API key SID", "TWILIO_VERIFY_API_KEY_SID", "SK-short", "TWILIO_VERIFY_API_KEY_SID"},
+		{"bad service SID", "TWILIO_VERIFY_SERVICE_SID", "VA-short", "TWILIO_VERIFY_SERVICE_SID"},
+		{"short destination key", "PHONE_MFA_DESTINATION_HMAC_KEY", "too-short", "PHONE_MFA_DESTINATION_HMAC_KEY"},
+		{"HTTP terms URL", "PHONE_MFA_TERMS_URL", "http://operator.example.test/terms", "PHONE_MFA_TERMS_URL"},
+		{"terms fragment", "PHONE_MFA_TERMS_URL", "https://operator.example.test/terms#part", "PHONE_MFA_TERMS_URL"},
+		{"duplicate route", "PHONE_MFA_ROUTES", "text,text", "PHONE_MFA_ROUTES"},
+		{"unknown route", "PHONE_MFA_ROUTES", "voice", "PHONE_MFA_ROUTES"},
+		{"invalid retention", "PHONE_MFA_CONSENT_RETENTION_DAYS", "0", "PHONE_MFA_CONSENT_RETENTION_DAYS"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			values := phoneMFAEnvironment()
+			values[tt.key] = tt.value
+			_, err := LoadPhoneMFAConfig(phoneMFALookup(values))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
+func TestPhoneMFAConfigStringRedactsAllSecrets(t *testing.T) {
+	cfg, err := LoadPhoneMFAConfig(phoneMFALookup(phoneMFAEnvironment()))
+	require.NoError(t, err)
+	printed := cfg.String()
+	for _, value := range []string{cfg.APIKeySID, cfg.APIKeySecret, cfg.ServiceSID, cfg.DestinationHMACKey} {
+		assert.NotContains(t, printed, value)
+	}
+	assert.True(t, strings.Contains(printed, "[REDACTED"))
+}

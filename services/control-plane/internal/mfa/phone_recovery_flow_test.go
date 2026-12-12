@@ -1,0 +1,477 @@
+package mfa_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/devicerecovery"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+	"github.com/pquerna/otp"
+	"github.com/pquerna/otp/totp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	phoneRecoveryVerifyCodePath = "/api/v1/auth/recovery/verify-code"
+	phoneRecoveryMFAVerifyPath  = "/api/v1/auth/mfa/verify"
+	phoneRecoveryPhoneSendPath  = "/api/v1/auth/mfa/phone/send"
+	phoneRecoveryResetPath      = "/api/v1/auth/recovery/reset-password"
+	phoneRecoveryDevicePath     = "/api/v1/auth/recovery/device-request"
+	phoneRecoverySocialPath     = "/api/v1/auth/recovery/social-request"
+	phoneRecoveryTestCode       = "764321"
+)
+
+// TestPhoneRecoveryDefaultHardenedRequiresEmailAndPhone proves the default
+// hardened setting becomes a compound recovery ceremony only after a phone is
+// verified. The email proof alone receives no recovery authority.
+func TestPhoneRecoveryDefaultHardenedRequiresEmailAndPhone(t *testing.T) {
+	ts, provider, user, _, challenge := phoneRecoveryFixture(t, nil)
+
+	missing := ts.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]string{
+		"mfa_challenge_token": challenge, "method": "sms", "code": phoneRecoveryTestCode,
+	}, nil)
+	require.NotEqual(t, http.StatusOK, missing.Code, missing.Body.String())
+	starts, checks := provider.callCounts()
+	assert.Equal(t, 1, starts, "missing recovery proof must not send a second provider verification")
+	assert.Equal(t, 1, checks, "missing recovery proof must not check a second provider verification")
+
+	recoveryToken := completePhoneRecovery(t, ts, challenge)
+	assert.NotEmpty(t, recoveryToken)
+	starts, checks = provider.callCounts()
+	assert.Equal(t, 2, starts)
+	assert.Equal(t, 2, checks)
+
+	// The proof and its local operation are both terminally consumed. A second
+	// provider approval cannot mint a sibling recovery token from this JTI.
+	replay := ts.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]string{
+		"mfa_challenge_token": challenge, "method": "sms", "code": phoneRecoveryTestCode,
+	}, nil)
+	assert.NotEqual(t, http.StatusOK, replay.Code, replay.Body.String())
+	assert.NotContains(t, replay.Body.String(), "recovery_token")
+
+	var consumedAt time.Time
+	require.NoError(t, ts.DB.QueryRow(`SELECT consumed_at FROM mfa_recovery_phone_proofs WHERE user_id = $1`, user.ID).Scan(&consumedAt))
+	assert.False(t, consumedAt.IsZero())
+}
+
+// TestPhoneRecoveryReservedInlineFactorRequiresAllLegs ensures an existing
+// reserved factor remains required in addition to email and verified phone.
+func TestPhoneRecoveryReservedInlineFactorRequiresAllLegs(t *testing.T) {
+	ts, _, _, secret, challenge := phoneRecoveryFixture(t, []string{"totp"})
+
+	phonePending := completePhoneRecoveryResponse(t, ts, challenge)
+	require.Equal(t, true, phonePending["verified"])
+	require.Equal(t, true, phonePending["mfa_required"])
+	assert.NotContains(t, phonePending, "recovery_token")
+
+	// Phone enrollment's step-up spent the current TOTP step. The verifier
+	// accepts one forward-skew step, which is the next unspent authenticator
+	// proof and avoids turning this recovery test into a timing race.
+	code, err := totp.GenerateCodeCustom(secret, time.Now().Add(30*time.Second), totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	require.NoError(t, err)
+	complete := ts.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]string{
+		"mfa_challenge_token": challenge, "method": "totp", "code": code,
+	}, nil)
+	require.Equal(t, http.StatusOK, complete.Code, complete.Body.String())
+	var response map[string]any
+	testhelpers.ParseJSON(t, complete, &response)
+	assert.NotEmpty(t, response["recovery_token"])
+}
+
+// TestPhoneRecoveryReservedInlineAlternativesAcceptTOTP proves the existing
+// TOTP/WebAuthn reservation is one alternative group: email, phone, and one
+// inline proof are required, not both local authenticators.
+func TestPhoneRecoveryReservedInlineAlternativesAcceptTOTP(t *testing.T) {
+	ts, _, _, secret, challenge := phoneRecoveryFixture(t, []string{"totp", "webauthn"})
+
+	pending := completePhoneRecoveryResponse(t, ts, challenge)
+	require.Equal(t, true, pending["verified"])
+	require.Equal(t, true, pending["mfa_required"])
+	code, err := totp.GenerateCodeCustom(secret, time.Now().Add(30*time.Second), totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	require.NoError(t, err)
+	complete := ts.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]string{
+		"mfa_challenge_token": challenge, "method": "totp", "code": code,
+	}, nil)
+	require.Equal(t, http.StatusOK, complete.Code, complete.Body.String())
+	var response map[string]any
+	testhelpers.ParseJSON(t, complete, &response)
+	require.NotEmpty(t, response["recovery_token"])
+}
+
+// TestPhoneRecoveryStalePhoneFactorCannotFinish verifies that changing the
+// factor incarnation after the email proof and phone send invalidates the
+// final composite proof rather than falling back to email recovery.
+func TestPhoneRecoveryStalePhoneFactorCannotFinish(t *testing.T) {
+	ts, _, user, _, challenge := phoneRecoveryFixture(t, nil)
+
+	sent := ts.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath, map[string]string{
+		"mfa_challenge_token": challenge, "route": "text",
+	}, nil)
+	require.Equal(t, http.StatusAccepted, sent.Code, sent.Body.String())
+	_, err := ts.DB.Exec(`UPDATE user_mfa_phone_factors SET factor_revision = gen_random_uuid(), updated_at = clock_timestamp() WHERE user_id = $1`, user.ID)
+	require.NoError(t, err)
+
+	denied := ts.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]string{
+		"mfa_challenge_token": challenge, "method": "sms", "code": phoneRecoveryTestCode,
+	}, nil)
+	assert.NotEqual(t, http.StatusOK, denied.Code, denied.Body.String())
+	assert.NotContains(t, denied.Body.String(), "recovery_token")
+}
+
+// TestPhoneRecoveryChallengeBindsCurrentEpoch proves that a recovery challenge
+// minted for a previously rotated account carries the stored epoch through the
+// real email, phone, final-mint, and consumer path.
+func TestPhoneRecoveryChallengeBindsCurrentEpoch(t *testing.T) {
+	ts, _, user, _, _ := phoneRecoveryFixture(t, nil)
+	const epoch = "phone616-recovery-epoch"
+	_, err := ts.DB.Exec(`UPDATE users SET credential_epoch = $1 WHERE id = $2`, epoch, user.ID)
+	require.NoError(t, err)
+
+	challenge := phoneRecoveryChallenge(t, ts, user)
+	challengeClaims, err := mfa.ValidateChallengeToken(challenge, testhelpers.TestJWTSecret, mfa.PurposeRecoveryChallenge)
+	require.NoError(t, err)
+	require.Equal(t, epoch, challengeClaims.CredentialEpoch)
+
+	token := completePhoneRecovery(t, ts, challenge)
+	claims, err := mfa.ValidateChallengeToken(token, testhelpers.TestJWTSecret, mfa.PurposeRecovery)
+	require.NoError(t, err)
+	require.Equal(t, epoch, claims.CredentialEpoch)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
+	consumed := ts.DoRequest(http.MethodPost, phoneRecoveryDevicePath, phoneRecoveryDeviceBody(t, user.ID, token), nil)
+	require.Equal(t, http.StatusOK, consumed.Code, consumed.Body.String())
+}
+
+// TestPhoneRecoveryRotatedEpochCannotStartPhoneProof makes the epoch rotate
+// after email proof. The challenge must not issue a phone operation or fall
+// back to email-only authority.
+func TestPhoneRecoveryRotatedEpochCannotStartPhoneProof(t *testing.T) {
+	ts, _, user, _, challenge := phoneRecoveryFixture(t, nil)
+	_, err := ts.DB.Exec(`UPDATE users SET credential_epoch = gen_random_uuid()::text WHERE id = $1`, user.ID)
+	require.NoError(t, err)
+
+	denied := ts.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath, map[string]string{
+		"mfa_challenge_token": challenge, "route": "text",
+	}, nil)
+	assert.NotEqual(t, http.StatusAccepted, denied.Code, denied.Body.String())
+	assert.NotContains(t, denied.Body.String(), "recovery_token")
+}
+
+// TestPhoneRecoveryLateInlinePolicyBlocksMint shows that final mint evaluates
+// policy as it exists now, not only when email proof opened the ceremony.
+func TestPhoneRecoveryLateInlinePolicyBlocksMint(t *testing.T) {
+	ts, _, user, _, challenge := phoneRecoveryFixture(t, nil)
+	_, err := ts.DB.Exec(`UPDATE users SET recovery_only_methods = ARRAY['totp']::text[] WHERE id = $1`, user.ID)
+	require.NoError(t, err)
+
+	sent := ts.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath, map[string]string{
+		"mfa_challenge_token": challenge, "route": "text",
+	}, nil)
+	require.Equal(t, http.StatusAccepted, sent.Code, sent.Body.String())
+	deniedMint := ts.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]string{
+		"mfa_challenge_token": challenge, "method": "sms", "code": phoneRecoveryTestCode,
+	}, nil)
+	assert.NotEqual(t, http.StatusOK, deniedMint.Code, deniedMint.Body.String())
+	assert.NotContains(t, deniedMint.Body.String(), "recovery_token")
+}
+
+// TestPhoneRecoveryNewInlinePolicyBlocksConsumer proves a completed compound
+// token is also re-evaluated under the users lock before a recovery consumer
+// acts. Keep it separate from the mint case because a rejected final mint
+// correctly preserves its provider-approved destination reservation.
+func TestPhoneRecoveryNewInlinePolicyBlocksConsumer(t *testing.T) {
+	ts, _, user, _, challenge := phoneRecoveryFixture(t, nil)
+	token := completePhoneRecovery(t, ts, challenge)
+	_, err := ts.DB.Exec(`UPDATE users SET recovery_only_methods = ARRAY['totp']::text[] WHERE id = $1`, user.ID)
+	require.NoError(t, err)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
+	deniedConsume := ts.DoRequest(http.MethodPost, phoneRecoveryDevicePath, phoneRecoveryDeviceBody(t, user.ID, token), nil)
+	assert.NotEqual(t, http.StatusOK, deniedConsume.Code, deniedConsume.Body.String())
+}
+
+// TestPhoneRecoveryProviderDisableReenableInvalidatesToken verifies a token
+// completed under an old provider generation cannot survive disable and a
+// later re-enable on a replacement active generation.
+func TestPhoneRecoveryProviderDisableReenableInvalidatesToken(t *testing.T) {
+	ts, _, user, _, challenge := phoneRecoveryFixture(t, nil)
+	token := completePhoneRecovery(t, ts, challenge)
+
+	var oldGeneration string
+	require.NoError(t, ts.DB.QueryRow(`SELECT generation_id::text FROM phone_mfa_deployment_state WHERE singleton`).Scan(&oldGeneration))
+	var newGeneration string
+	require.NoError(t, ts.DB.QueryRow(`INSERT INTO phone_mfa_provider_generations
+		(service_namespace, provider_service_sid, state, activated_at)
+		VALUES ('phone-mfa', $1, 'active', clock_timestamp()) RETURNING generation_id::text`, ts.Config.PhoneMFA.ServiceSID).Scan(&newGeneration))
+	_, err := ts.DB.Exec(`UPDATE phone_mfa_provider_generations SET state = 'disabled' WHERE generation_id = $1::uuid`, oldGeneration)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`UPDATE phone_mfa_deployment_state SET generation_id = $1::uuid WHERE singleton`, newGeneration)
+	require.NoError(t, err)
+
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
+	denied := ts.DoRequest(http.MethodPost, phoneRecoveryDevicePath, phoneRecoveryDeviceBody(t, user.ID, token), nil)
+	assert.NotEqual(t, http.StatusOK, denied.Code, denied.Body.String())
+}
+
+// TestPhoneRecoveryStaleRedeemedEmailCannotOpenPhoneProof simulates a primary
+// email change after the recovery code was redeemed but before the durable
+// email-and-phone proof is written. The old redeemed address cannot bless its
+// replacement account email.
+func TestPhoneRecoveryStaleRedeemedEmailCannotOpenPhoneProof(t *testing.T) {
+	ts, provider, user, _, _ := phoneRecoveryFixture(t, nil)
+	verifiedEmail := user.Email
+	_, err := ts.DB.Exec(`UPDATE users SET email = $1 WHERE id = $2`, "phone616-changed@example.test", user.ID)
+	require.NoError(t, err)
+
+	h := phoneRecoveryHandler(t, ts, provider)
+	_, _, err = h.GenerateRecoveryChallenge(context.Background(), user.ID, verifiedEmail)
+	require.ErrorIs(t, err, auth.ErrRecoveryProofInvalid)
+}
+
+// TestPhoneRecoveryRedisOnlyLegacySMSBlocksEmailOnly ensures the Redis-only
+// legacy SMS marker survives the locked policy read. No verified phone factor
+// exists here, so email proof must fail closed instead of minting authority.
+func TestPhoneRecoveryRedisOnlyLegacySMSBlocksEmailOnly(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	user := ts.CreateTestUser(t, "phone616_legacy_sms_test")
+	require.NoError(t, ts.Redis.Set(context.Background(), fmt.Sprintf("mfa_emailsms_enabled:%s:sms", user.ID), "1", 0).Err())
+	seedPhoneRecoveryCode(t, ts, user.Email, phoneRecoveryTestCode, user.ID)
+
+	denied := ts.DoRequest(http.MethodPost, phoneRecoveryVerifyCodePath, map[string]string{
+		"email": user.Email, "code": phoneRecoveryTestCode,
+	}, nil)
+	assert.NotEqual(t, http.StatusOK, denied.Code, denied.Body.String())
+	assert.NotContains(t, denied.Body.String(), "recovery_token")
+}
+
+// TestPhoneRecoveryTokenGuardsEveryRecoveryConsumer proves a compound token
+// reaches the password, device, and social recovery policy guards. Each flow
+// has its own JTI because password reset intentionally consumes its token.
+func TestPhoneRecoveryTokenGuardsEveryRecoveryConsumer(t *testing.T) {
+	ts, provider, user, _, firstChallenge := phoneRecoveryFixture(t, nil)
+
+	deviceToken := completePhoneRecovery(t, ts, firstChallenge)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
+	device := ts.DoRequest(http.MethodPost, phoneRecoveryDevicePath, phoneRecoveryDeviceBody(t, user.ID, deviceToken), nil)
+	require.Equal(t, http.StatusOK, device.Code, device.Body.String())
+
+	socialToken := completePhoneRecovery(t, ts, phoneRecoveryChallenge(t, ts, user))
+	_, err := ts.DB.Exec(`INSERT INTO recovery_circles (id, user_id, threshold_k, total_shares_n, created_at)
+		VALUES ($1, $2, 2, 3, clock_timestamp())`, uuid.NewString(), user.ID)
+	require.NoError(t, err)
+	social := unpausedSocialRecovery(t, ts, provider, map[string]string{
+		"recovery_token": socialToken, "ephemeral_public_key": base64.StdEncoding.EncodeToString([]byte("phone616-social")),
+	})
+	require.Equal(t, http.StatusOK, social.Code, social.Body.String())
+
+	// This test intentionally creates three independent recovery ceremonies for
+	// three different consumers. Reset only this fixture's durable account,
+	// destination and source budgets so that the terminal consumer assertion is
+	// not obscured by the enrollment and earlier fixture ceremonies.
+	resetPhoneRecoverySendBudget(t, ts, user)
+	passwordToken := completePhoneRecovery(t, ts, phoneRecoveryChallenge(t, ts, user))
+	_, wrappedKey, salt := testhelpers.E2EETestKeys()
+	reset := ts.DoRequest(http.MethodPost, phoneRecoveryResetPath, map[string]string{
+		"recovery_token": passwordToken, "new_password": "Phone616RecoveryPassword!", "wrapped_private_key": wrappedKey,
+		"key_derivation_salt": salt, "key_derivation_alg": "argon2id",
+	}, nil)
+	require.Equal(t, http.StatusOK, reset.Code, reset.Body.String())
+
+	// A reset rotates the credential epoch; replay cannot reach a recovery
+	// consumer even though the original composite proof row is durable.
+	replay := ts.DoRequest(http.MethodPost, phoneRecoveryResetPath, map[string]string{
+		"recovery_token": passwordToken, "new_password": "Phone616RecoveryPassword!", "wrapped_private_key": wrappedKey,
+		"key_derivation_salt": salt, "key_derivation_alg": "argon2id",
+	}, nil)
+	assert.Equal(t, http.StatusUnauthorized, replay.Code, replay.Body.String())
+}
+
+func phoneRecoveryFixture(t *testing.T, reserved []string) (*testhelpers.TestServer, *recordingPhoneProvider, testhelpers.TestUser, string, string) {
+	t.Helper()
+	provider := &recordingPhoneProvider{}
+	host, port, roots, enrollmentEmailCode := captureVerificationEmail(t)
+	ts := testhelpers.SetupTestServerWithPhoneVerificationProviderAndSMTP(t, provider, host, port, roots)
+	user := ts.CreateTestUser(t, "phone616_recovery_test")
+	secret, _ := enrollTOTP(t, ts, user)
+
+	code, err := totp.GenerateCodeCustom(secret, time.Now(), totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	require.NoError(t, err)
+	start := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/setup", map[string]any{
+		"password": testPassword, "mfa_code": code, "phone": "+14155550123", "route": "text",
+		"consent_version": "test-phone-consent-v1", "consented": true,
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusCreated, start.Code, start.Body.String())
+	var operation map[string]any
+	testhelpers.ParseJSON(t, start, &operation)
+	enrollmentID, ok := operation["enrollment_id"].(string)
+	require.True(t, ok)
+	emailCode := enrollmentEmailCode()
+	verified := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/verify", map[string]string{
+		"enrollment_id": enrollmentID, "code": phoneRecoveryTestCode, "email_code": emailCode,
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, verified.Code, verified.Body.String())
+
+	if reserved == nil {
+		reserved = []string{}
+	}
+	if containsString(reserved, "webauthn") {
+		_, err = ts.DB.Exec(`INSERT INTO user_mfa_webauthn
+			(user_id, credential_id, public_key, sign_count, credential_name, credential_type)
+			VALUES ($1, $2, $3, 0, 'Recovery test key', 'hardware')`, user.ID, []byte("phone616-webauthn-"+uuid.NewString()), []byte("phone616-public-key"))
+		require.NoError(t, err)
+	}
+	_, err = ts.DB.Exec(`UPDATE users SET recovery_hardened = TRUE, recovery_only_methods = $1 WHERE id = $2`, pqTextArray(reserved), user.ID)
+	require.NoError(t, err)
+	return ts, provider, user, secret, phoneRecoveryChallenge(t, ts, user)
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func phoneRecoveryChallenge(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser) string {
+	t.Helper()
+	seedPhoneRecoveryCode(t, ts, user.Email, phoneRecoveryTestCode, user.ID)
+	verified := ts.DoRequest(http.MethodPost, phoneRecoveryVerifyCodePath, map[string]string{
+		"email": user.Email, "code": phoneRecoveryTestCode,
+	}, nil)
+	require.Equal(t, http.StatusOK, verified.Code, verified.Body.String())
+	var response map[string]any
+	testhelpers.ParseJSON(t, verified, &response)
+	require.Equal(t, true, response["mfa_required"])
+	challenge, ok := response["mfa_challenge_token"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, challenge)
+	methods, ok := response["methods"].([]any)
+	require.True(t, ok)
+	require.Contains(t, methods, "sms")
+	return challenge
+}
+
+func completePhoneRecovery(t *testing.T, ts *testhelpers.TestServer, challenge string) string {
+	t.Helper()
+	response := completePhoneRecoveryResponse(t, ts, challenge)
+	token, ok := response["recovery_token"].(string)
+	require.True(t, ok)
+	return token
+}
+
+func completePhoneRecoveryResponse(t *testing.T, ts *testhelpers.TestServer, challenge string) map[string]any {
+	t.Helper()
+	sent := ts.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath, map[string]string{
+		"mfa_challenge_token": challenge, "route": "text",
+	}, nil)
+	require.Equal(t, http.StatusAccepted, sent.Code, sent.Body.String())
+	verified := ts.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]string{
+		"mfa_challenge_token": challenge, "method": "sms", "code": phoneRecoveryTestCode,
+	}, nil)
+	require.Equal(t, http.StatusOK, verified.Code, verified.Body.String())
+	var response map[string]any
+	testhelpers.ParseJSON(t, verified, &response)
+	return response
+}
+
+func seedPhoneRecoveryCode(t *testing.T, ts *testhelpers.TestServer, email, code, userID string) {
+	t.Helper()
+	hash := sha256.Sum256([]byte(code))
+	record, err := json.Marshal(map[string]any{
+		"code_hash": hex.EncodeToString(hash[:]), "user_id": userID, "attempts": 0,
+	})
+	require.NoError(t, err)
+	require.NoError(t, ts.Redis.Set(context.Background(), "recovery_code:"+email, record, 10*time.Minute).Err())
+}
+
+// pqTextArray keeps test SQL parameter construction local without exposing a
+// phone destination or relying on PostgreSQL array literal interpolation.
+func pqTextArray(values []string) any { return pq.Array(values) }
+
+func resetPhoneRecoverySendBudget(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser) {
+	t.Helper()
+	var destinationDigest string
+	require.NoError(t, ts.DB.QueryRow(`SELECT destination_digest FROM user_mfa_phone_factors WHERE user_id = $1 AND enabled`, user.ID).Scan(&destinationDigest))
+	mac := hmac.New(sha256.New, []byte(ts.Config.PhoneMFA.DestinationHMACKey))
+	_, err := mac.Write([]byte("concord/phone-mfa/source/v1\x00" + "192.0.2.1"))
+	require.NoError(t, err)
+	prefix := "mfa:{phone-budget}:send:"
+	require.NoError(t, ts.Redis.Del(context.Background(), prefix+"account:"+user.ID, prefix+"destination:"+destinationDigest,
+		prefix+"source:"+hex.EncodeToString(mac.Sum(nil))).Err())
+}
+
+func phoneRecoveryDeviceBody(t *testing.T, userID, token string) devicerecovery.CreateBody {
+	t.Helper()
+	raw, err := os.ReadFile("../../../../docs/design/trusted-recovery-v2-vectors.json")
+	require.NoError(t, err)
+	var vector struct {
+		Context devicerecovery.Context `json:"context"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &vector))
+	return devicerecovery.CreateBody{
+		ProtocolVersion:    2,
+		RecoveryToken:      token,
+		ServerOrigin:       vector.Context.ServerOrigin,
+		AccountBinding:     devicerecovery.AccountBinding(userID),
+		RequesterNonce:     vector.Context.RequesterNonce,
+		RequesterPublicKey: vector.Context.RequesterPublicKey,
+	}
+}
+
+// unpausedSocialRecovery mirrors the established social-handler test shape:
+// production deliberately pauses public social recovery, so the test mounts
+// only the real handler and its real MFA policy checker to exercise the token
+// guard rather than asserting the unrelated pause middleware.
+func unpausedSocialRecovery(t *testing.T, ts *testhelpers.TestServer, provider *recordingPhoneProvider, body map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := phoneRecoveryHandler(t, ts, provider)
+	authHandler := auth.NewHandler(ts.DB, ts.Redis, logger.NewWithWriter(io.Discard), testhelpers.TestJWTSecret, nil)
+	authHandler.SetMFAChecker(handler)
+	router := gin.New()
+	router.POST(phoneRecoverySocialPath, authHandler.CreateSocialRecoveryRequest)
+	payload, err := json.Marshal(body)
+	require.NoError(t, err)
+	request := httptest.NewRequest(http.MethodPost, phoneRecoverySocialPath, bytes.NewReader(payload))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	return response
+}
+
+func phoneRecoveryHandler(t *testing.T, ts *testhelpers.TestServer, provider *recordingPhoneProvider) *mfa.Handler {
+	t.Helper()
+	keyring, err := mfa.ParseKeyring(ts.Config.MFAEncryptionKey, ts.Config.MFAEncryptionKeyVersion, ts.Config.MFAEncryptionKeysRetired)
+	require.NoError(t, err)
+	var generationID string
+	require.NoError(t, ts.DB.QueryRow(`SELECT generation_id::text FROM phone_mfa_deployment_state WHERE singleton`).Scan(&generationID))
+	phone, err := mfa.NewPhoneOperations(ts.DB, keyring, ts.Config.PhoneMFA, provider, generationID, ts.Redis)
+	require.NoError(t, err)
+	checker := mfa.NewHandler(ts.DB, ts.Redis, logger.NewWithWriter(io.Discard), keyring, testhelpers.TestJWTSecret, nil, "test")
+	checker.SetPhoneOperations(phone)
+	return checker
+}

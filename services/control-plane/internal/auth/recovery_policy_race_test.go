@@ -189,7 +189,7 @@ func TestRecoveryPolicyRace_FinalIssuanceRechecksPolicy(t *testing.T) {
 		authHandler.SetMFAChecker(mfaHandler)
 		completer := &issuancePolicyCompleter{delegate: authHandler, after: func() { tightenRecoveryPolicy(t, ts, user.ID) }}
 		mfaHandler.SetRecoveryCompleter(completer)
-		challenge, _, err := mfaHandler.GenerateRecoveryChallenge(context.Background(), user.ID)
+		challenge, _, err := mfaHandler.GenerateRecoveryChallenge(context.Background(), user.ID, user.Email)
 		require.NoError(t, err)
 		code, err := totp.GenerateCode(secret, time.Now())
 		require.NoError(t, err)

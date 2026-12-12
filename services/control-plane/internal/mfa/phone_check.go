@@ -1,0 +1,179 @@
+package mfa
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"regexp"
+	"time"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
+	"github.com/google/uuid"
+)
+
+var phoneVerificationCode = regexp.MustCompile(`^[A-Za-z0-9]{4,10}$`)
+
+// CheckEnrollment checks a candidate in its original settings session.
+func (p *PhoneOperations) CheckEnrollment(ctx context.Context, r PhoneEnrollmentCheck) (PhoneProof, error) {
+	if _, err := uuid.Parse(r.OperationID); err != nil || r.SessionID == "" {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	return p.check(ctx, r.UserID, PhonePurposeEnrollment, "", r.CredentialEpoch, r.SessionID, r.OperationID, r.Code)
+}
+
+// CheckChallenge checks the verification pinned to the signed continuation.
+func (p *PhoneOperations) CheckChallenge(ctx context.Context, r PhoneChallengeCheck) (PhoneProof, error) {
+	if r.ChallengeJTI == "" || (r.Purpose != PhonePurposeLogin && r.Purpose != PhonePurposeRecovery) {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	return p.check(ctx, r.UserID, r.Purpose, r.ChallengeJTI, r.CredentialEpoch, "", "", r.Code)
+}
+
+func (p *PhoneOperations) check(ctx context.Context, userID string, purpose PhoneOperationPurpose, challengeJTI, credentialEpoch, sessionID, operationID, code string) (PhoneProof, error) {
+	if err := p.requireAvailable(); err != nil {
+		return PhoneProof{}, err
+	}
+	if userID == "" || !phoneVerificationCode.MatchString(code) {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	tx, err := p.beginTx(ctx)
+	if err != nil {
+		return PhoneProof{}, fmt.Errorf("begin phone verification: %w", err)
+	}
+	defer rollbackPhone(tx)
+	currentEpoch, err := lockPhoneOwner(ctx, tx, userID, purpose, sessionID)
+	if err != nil {
+		return PhoneProof{}, err
+	}
+	if currentEpoch != credentialEpoch {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	if err := RequirePhoneGenerationTx(ctx, tx, p.generationID, p.phone); err != nil {
+		return PhoneProof{}, err
+	}
+
+	var id, factorID, factorRevision, providerSID, digest string
+	var ciphertext, nonce []byte
+	var keyVersion, attempts int
+	var deadline time.Time
+	const readOperation = `
+SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text, o.destination_digest,
+       CASE WHEN o.purpose='enrollment' THEN o.phone_ciphertext ELSE f.phone_ciphertext END,
+       CASE WHEN o.purpose='enrollment' THEN o.phone_nonce ELSE f.phone_nonce END,
+       CASE WHEN o.purpose='enrollment' THEN o.encryption_key_version ELSE f.encryption_key_version END,
+       c.provider_verification_sid, o.check_attempts, LEAST(o.expires_at,clock_timestamp()+interval '10 seconds')
+  FROM phone_mfa_operations o
+  LEFT JOIN user_mfa_phone_factors f ON f.factor_id=o.factor_id AND f.factor_revision=o.factor_revision AND f.enabled
+  JOIN LATERAL (SELECT provider_verification_sid FROM phone_mfa_challenges
+                 WHERE operation_id=o.operation_id AND provider_state='pending'
+                 ORDER BY sent_at DESC LIMIT 1) c ON true
+ WHERE o.user_id=$1 AND o.purpose=$2 AND COALESCE(o.credential_epoch,'')=$3
+   AND o.state='pending' AND o.expires_at>clock_timestamp()
+   AND o.provider_generation=$4
+   AND (($5='' AND o.operation_id::text=$6) OR ($5<>'' AND o.challenge_jti=$5))
+   AND ($7='' OR o.auth_session_id=$7)
+   AND (o.purpose='enrollment' OR f.factor_id IS NOT NULL)
+ FOR UPDATE OF o`
+	if err := tx.QueryRowContext(ctx, readOperation, userID, purpose, credentialEpoch, p.generationID, challengeJTI, operationID, sessionID).Scan(&id, &factorID, &factorRevision, &digest, &ciphertext, &nonce, &keyVersion, &providerSID, &attempts, &deadline); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return PhoneProof{}, ErrPhoneMFAInvalid
+		}
+		return PhoneProof{}, fmt.Errorf("lock phone verification: %w", err)
+	}
+	if attempts >= phoneOperationMaxChecks {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	dispatchID := uuid.NewString()
+	reservation, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET check_attempts=check_attempts+1,dispatch_generation=$2,dispatch_state='in_flight',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_state='completed'`, id, dispatchID)
+	if err != nil {
+		return PhoneProof{}, fmt.Errorf("record phone verification attempt: %w", err)
+	}
+	reserved, err := reservation.RowsAffected()
+	if err != nil {
+		return PhoneProof{}, fmt.Errorf("count phone verification reservation: %w", err)
+	}
+	if reserved != 1 {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	isEnrollment := purpose == PhonePurposeEnrollment
+	if isEnrollment {
+		factorID = id
+	}
+	phone, err := p.keyring.openPhone(userID, factorID, isEnrollment, ciphertext, nonce, keyVersion)
+	if err != nil {
+		return PhoneProof{}, fmt.Errorf("open phone verification destination: %w", err)
+	}
+	if err := p.charge(ctx, "check", userID, digest); err != nil {
+		return PhoneProof{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return PhoneProof{}, fmt.Errorf("commit phone verification reservation: %w", err)
+	}
+	netCtx, cancel := context.WithDeadline(ctx, deadline)
+	result, checkErr := p.provider.Check(netCtx, phoneverify.CheckRequest{VerificationSID: providerSID, To: phone, Code: code})
+	cancel()
+	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer stop()
+	if checkErr != nil {
+		return p.markUncertainCheck(recordCtx, id, dispatchID, checkErr)
+	}
+	return p.recordCheckResult(recordCtx, id, dispatchID, userID, purpose, challengeJTI, credentialEpoch, factorID, factorRevision, providerSID, result)
+}
+
+func (p *PhoneOperations) recordCheckResult(ctx context.Context, operationID, dispatchID, userID string, purpose PhoneOperationPurpose, challengeJTI, credentialEpoch, factorID, factorRevision, providerSID string, result phoneverify.CheckResult) (PhoneProof, error) {
+	tx, err := p.beginTx(ctx)
+	if err != nil {
+		return PhoneProof{}, fmt.Errorf("begin phone check result: %w", err)
+	}
+	defer rollbackPhone(tx)
+	if err := p.generationActiveTx(ctx, tx); err != nil {
+		return PhoneProof{}, err
+	}
+	if result.Status != phoneverify.StatusApproved {
+		if result.Status != phoneverify.StatusPending {
+			if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET state='expired',dispatch_state='completed',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_generation=$2 AND state='pending' AND dispatch_state='in_flight'`, operationID, dispatchID); err != nil {
+				return PhoneProof{}, fmt.Errorf("expire phone operation: %w", err)
+			}
+		} else if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET dispatch_state='completed',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_generation=$2 AND state='pending' AND dispatch_state='in_flight'`, operationID, dispatchID); err != nil {
+			return PhoneProof{}, fmt.Errorf("complete pending phone check: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return PhoneProof{}, fmt.Errorf("commit rejected phone check: %w", err)
+		}
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET state='approved',dispatch_state='completed',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_generation=$2 AND state='pending' AND provider_generation=$3 AND dispatch_state='in_flight' AND expires_at>clock_timestamp()`, operationID, dispatchID, p.generationID)
+	if err != nil {
+		return PhoneProof{}, fmt.Errorf("approve phone operation: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return PhoneProof{}, fmt.Errorf("count phone approval: %w", err)
+	}
+	if n != 1 {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_challenges SET provider_state='approved',approved_at=clock_timestamp(),updated_at=clock_timestamp() WHERE operation_id=$1 AND provider_verification_sid=$2 AND provider_state='pending'`, operationID, providerSID); err != nil {
+		return PhoneProof{}, fmt.Errorf("approve provider phone check: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return PhoneProof{}, fmt.Errorf("commit approved phone check: %w", err)
+	}
+	return PhoneProof{OperationID: operationID, UserID: userID, Purpose: purpose, ChallengeJTI: challengeJTI, CredentialEpoch: credentialEpoch, FactorID: factorID, FactorRevision: factorRevision}, nil
+}
+
+func (p *PhoneOperations) markUncertainCheck(ctx context.Context, operationID, dispatchID string, cause error) (PhoneProof, error) {
+	tx, err := p.beginTx(ctx)
+	if err != nil {
+		return PhoneProof{}, fmt.Errorf("begin uncertain phone check: %w", err)
+	}
+	defer rollbackPhone(tx)
+	if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET state='send_unknown',dispatch_state='unknown',quarantine_until=clock_timestamp()+$3*interval '1 second',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_generation=$2 AND state='pending' AND dispatch_state='in_flight'`, operationID, dispatchID, int(phoneOperationFence.Seconds())); err != nil {
+		return PhoneProof{}, fmt.Errorf("fence uncertain phone check: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return PhoneProof{}, fmt.Errorf("commit uncertain phone check: %w", err)
+	}
+	return PhoneProof{}, fmt.Errorf("%w: %w", ErrPhoneMFAUncertain, cause)
+}

@@ -1,0 +1,240 @@
+# Optional phone MFA with Twilio Verify
+
+Phone MFA is off until you configure and enable it. When it is off, Concord Voice
+does not construct a Twilio client or send a phone-verification request. SMTP
+email keeps its existing behavior.
+
+Phone MFA uses one Twilio Verify Service for this deployment. Configure a
+separate Service for each deployment environment. Do not reuse the Service or
+lookup secret across unrelated installations.
+
+## Before enabling
+
+Prepare these values through the same secret-management path that supplies the
+control-plane configuration.
+
+| Setting | Purpose |
+|---|---|
+| PHONE_MFA_ENABLED=true | Enables phone MFA after the remaining settings validate. |
+| TWILIO_VERIFY_API_KEY_SID | Restricted Twilio Verify API key identity. |
+| TWILIO_VERIFY_API_KEY_SECRET | Restricted Twilio Verify API key secret. |
+| TWILIO_VERIFY_SERVICE_SID | The dedicated Verify Service SID. |
+| PHONE_MFA_DESTINATION_HMAC_KEY | At least 32 bytes for durable, non-plaintext destination lookup. |
+| PHONE_MFA_ROUTES | Comma-separated text, whatsapp, or both. |
+| PHONE_MFA_CONSENT_VERSION | Your published consent-disclosure revision. |
+| PHONE_MFA_TERMS_URL | Absolute public HTTPS Terms URL. |
+| PHONE_MFA_PRIVACY_URL | Absolute public HTTPS Privacy URL. |
+| PHONE_MFA_CONSENT_RETENTION_DAYS | Consent-receipt retention after termination. Defaults to 30 and accepts 1 through 3650. |
+
+Text asks Twilio Verify for SMS. Twilio can upgrade delivery to RCS or fall back
+to SMS, so describe it as Text message and disclose that SMS can arrive.
+WhatsApp is offered only when it appears in PHONE_MFA_ROUTES. Provision its
+sender and templates before advertising it.
+
+Before anyone requests a code, the client must show the phone-number use,
+message-and-data-rates disclosure, Terms and Privacy links, and a way to
+withdraw consent. The operator owns the legal text and the current
+PHONE_MFA_CONSENT_VERSION. Record a new version before changing its meaning.
+
+## Enable
+
+1. Deploy the version containing the phone-MFA schema and readers with
+   PHONE_MFA_ENABLED=false. Let every older control-plane replica drain before
+   enabling phone enrollment.
+2. Confirm normal SMTP registration and email MFA still work.
+3. Add the complete configuration above to every control-plane replica through
+   the deployment's secret-management path.
+4. Restart or roll out the compatible control plane through your normal
+   deployment procedure.
+5. Request GET /api/v1/server/capabilities. A supported deployment advertises
+   the phone-MFA capability and its allowed routes. A missing capability means
+   clients must not offer phone enrollment.
+6. Use a non-production or dedicated test account to enroll a number, complete
+   a login challenge, and exercise recovery. Do not use an API credential or
+   phone number in logs, issue comments, or repository files.
+
+## Route gates and wire checks
+
+Phone controls are gated twice: `auth.phoneMfa` in `GET
+/api/v1/server/capabilities` controls whether a client offers them, and the
+server checks the same enabled configuration on every phone route. A missing
+`auth.phoneMfa` object means a client does not offer enrollment or phone
+delivery. It is not a reason to substitute phone for SMTP email.
+
+| Route | Gate | Verified wire contract |
+|---|---|---|
+| `GET /api/v1/mfa/phone` | Bearer authentication; this owner-status route remains available when dispatch is operator-disabled | `200` returns `enabled`, `masked_destination`, `routes`, `consent_version`, and `withdrawal_available`. |
+| `POST /api/v1/mfa/phone/setup` | Bearer authentication, enabled configuration, and enrollment step-up | The client supplies `phone`, `route`, `consent_version`, `consented: true`, and the route's password/MFA credentials. The server compares the echoed version with its current configured version before delivery. |
+| `POST /api/v1/mfa/phone/retry` and `/verify` | Same authenticated account and original enrollment session | Retry accepts `enrollment_id` and `route`; a route switch additionally requires `consented: true` and exact `consent_version`, while an already-consented route omits both. Verify accepts `enrollment_id` and `code`, plus `email_code` when the current hardened policy requires the SMTP proof. Neither accepts a provider identifier. |
+| `POST /api/v1/mfa/phone/disable` | Bearer authentication and factor-removal step-up | Withdrawal stays available to the authenticated owner even when delivery is disabled or the provider is unavailable. |
+| `POST /api/v1/auth/mfa/phone/send` | A signed, unspent login, SSO-link, or recovery challenge and a configured route | The body is `mfa_challenge_token` and `route`; no caller-controlled number, account, purpose, enrollment ID, or provider ID is accepted. Refresh and upgrade challenges are refused. |
+| `POST /api/v1/auth/mfa/verify` | Existing signed challenge plus an offered `sms` method | The phone check body is `mfa_challenge_token`, `method: "sms"`, and `code`; the server derives the delivery operation from the signed challenge. |
+
+These are representative redacted payloads for a compatible deployment. Do not
+copy a real access token, password, telephone number, code, enrollment ID, or
+challenge into a shell history or a ticket.
+
+```json
+POST /api/v1/mfa/phone/setup
+{
+  "phone": "+15555550100",
+  "route": "text",
+  "consent_version": "2026-12-12",
+  "consented": true,
+  "password": "<password>",
+  "mfa_code": "<current-standard-factor>"
+}
+
+201 Created
+{
+  "enrollment_id": "<opaque-uuid>",
+  "masked_destination": "+*******0100",
+  "route": "text",
+  "expires_at": "2026-12-12T17:10:00Z",
+  "retry_after": "2026-12-12T17:00:30Z",
+  "requires_email_code": true
+}
+```
+
+When `requires_email_code` is true, finish the enrollment with the code from
+the existing, working SMTP delivery path as well as the phone code. The email
+code is bound to that enrollment, account, session, credential epoch, and
+current primary email; unavailable SMTP prevents activation.
+
+```json
+POST /api/v1/mfa/phone/verify
+{"enrollment_id":"<opaque-uuid>","code":"<phone-code>","email_code":"<email-code>"}
+
+200 OK
+{"enabled":true}
+```
+
+```json
+POST /api/v1/auth/mfa/phone/send
+{"mfa_challenge_token":"<signed-challenge>","route":"text"}
+
+202 Accepted
+{"sent":true}
+
+POST /api/v1/auth/mfa/verify
+{"mfa_challenge_token":"<signed-challenge>","method":"sms","code":"<code>"}
+```
+
+The send response deliberately does not disclose a destination, enrollment ID,
+provider verification ID, or proof. A successful `sms` verification follows the
+existing login or SSO continuation. During hardened recovery it records only a
+phone proof: when another required proof remains, the response is `200
+{"verified":true,"purpose":"recovery_challenge","mfa_required":true}`;
+only the complete email-plus-phone ceremony can return recovery authority.
+
+An enabled configuration with a missing, malformed, or unsafe value stops
+startup with the setting name. A disabled configuration accepts none of the
+Twilio settings.
+
+## Deployment fingerprints
+
+Before enabling and after every change, record a deployment fingerprint in the
+private operator change record for every serving replica. Record the control
+plane image digest or build revision, applied migration level, the durable
+phone-MFA configuration generation, and a redacted `auth.phoneMfa` capability
+response. Record secret-manager reference/version IDs for the API key secret,
+MFA encryption key, and destination HMAC key; never record their values or a
+derived digest in tickets, logs, or the repository. The replicas must agree on
+the Verify Service SID, routes, consent revision, disclosure URLs, key
+references, and configuration generation before traffic is enabled.
+
+On a disable, re-enable, service change, or incompatible key/configuration
+change, drain old workers and outstanding provider dispatch first. The durable
+generation fences old operations; compare the new capability response and
+direct route behavior on every replica before admitting phone traffic. Do not
+rotate the destination lookup HMAC key while enabled factors or live fences
+exist.
+
+## What the service stores
+
+Concord Voice encrypts the enrolled E.164 number and uses a separate keyed
+digest to serialize live delivery work. It records the consent version, route
+and timestamp. Verification codes, full numbers, API secrets and raw provider
+responses are excluded from normal application logs and public responses.
+
+Pending enrollment consent expires with its ceremony. Revocation and expiry
+clear abandoned consent material. Withdrawing or replacing a number stops
+future sends and removes the routable value. The server retains a
+pseudonymous consent or withdrawal receipt for
+PHONE_MFA_CONSENT_RETENTION_DAYS, then purges it. A hash-only destination fence
+can remain until the provider-safety window expires, so a late provider response
+cannot authorize a new account. It contains no routable number, account ID,
+consent record, or provider verification ID.
+
+Rotate the destination lookup secret only in a maintenance procedure: disable
+phone MFA, drain every replica, confirm there are no enabled factors or live
+destination fences, then wait at least 15 minutes after the last Redis window
+before changing the key. Rotate the encrypted-number key through the established
+MFA rekey procedure, keeping decrypt-only keys available until every active
+phone factor has been re-encrypted.
+
+## Delivery, retries, and provider uncertainty
+
+Each phone request is bound to one account, purpose, signed challenge and
+enrolled-factor revision. Concord Voice keeps one live delivery operation for a
+destination across replicas. A retry reuses the same ceremony and rate budget.
+The normal manual cooldown is 30 seconds, and a ceremony permits at most three
+application sends. Account, route, IP, and operation budgets can also refuse a
+send or retry with 429 and `Retry-After`; wait for that value rather than
+starting a parallel ceremony. Twilio-managed fallback does not create a second
+application send.
+
+The service accepts only a definitive approval for its pinned Verify Service and
+verification ID. A timeout, a malformed reply, or a provider 404 can describe
+more than one provider state. It never grants a session or recovery authority.
+The active operation becomes unavailable until its safety window ends, then the
+user starts a fresh ceremony or uses another eligible factor.
+
+## Recovery and factor removal
+
+An email-only account keeps its existing recovery behavior. A verified phone on
+an account with hardened recovery requires both the existing email proof and a
+phone proof from the same recovery ceremony. Any required reserved TOTP or
+WebAuthn proof still applies. A partial proof cannot issue a recovery token,
+reset a password, or approve device or social recovery.
+
+Disabling the provider suspends phone sends and checks. It does not remove the
+enrolled factor, relax hardened recovery, or turn a partial proof into account
+recovery. Keep an independently usable non-phone sign-in factor for every
+phone-enrolled account. An authenticated account owner can remove the phone
+factor through the ordinary MFA step-up route when the provider is disabled.
+After an operator disable, use the last status response's
+`withdrawal_available` value as the owner-facing availability signal; do not
+advertise a new phone enrollment or delivery route.
+
+## Disable and rollback
+
+For an immediate operational stop, set PHONE_MFA_ENABLED=false on every
+compatible replica and roll out the configuration. Drain in-flight requests,
+fence pending phone operations, then confirm that new phone routes no longer
+send and that SMTP email continues to work. Messages already accepted by Twilio
+can still arrive.
+
+Do not treat a feature disable as a binary downgrade. Older binaries can only
+read the legacy Redis SMS state and can conflict with durable phone-factor state.
+Before booting an older binary against this database, remove phone factors
+through authenticated step-up, allow phone and recovery operations to expire,
+verify a compatible sign-in and recovery path for every affected account, and
+follow the release-specific database rollback procedure. The rollback refuses
+to discard live factors, pending phone or recovery-proof authority, retained
+consent receipts, or an unexpired destination-fence quarantine; drain those
+states before retrying it. Keep the additive schema while compatible readers
+are still serving.
+
+## Operator checks
+
+- Confirm the public capability is absent or disabled before exposing a
+  deployment with no complete phone configuration.
+- Confirm every replica has the same service, route, consent and key settings
+  before enabling enrollment.
+- After an enable, verify the authenticated status endpoint returns only a
+  masked destination.
+- During an incident, use the compatible-build disable procedure first. Preserve
+  the database and rate-limit state for later investigation.
+- Keep the consent disclosure, Terms and Privacy pages available for the version
+  recorded by each active enrollment.

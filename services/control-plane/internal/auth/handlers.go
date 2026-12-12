@@ -58,9 +58,17 @@ type SessionDisconnector interface {
 // RecoveryClaims contains the user_id extracted from a validated recovery token.
 type RecoveryClaims struct {
 	RecoveryFactor string // Set only from a verified recovery-purpose JWT.
-	UserID         string
-	JTI            string
-	ExpiresAt      time.Time // Verified JWT expiry; only the device ceremony uses this lifetime.
+	// RecoveryProofID identifies a compound email-and-phone recovery ceremony.
+	// Empty retains the established email or inline-factor recovery token shape.
+	RecoveryProofID string
+	// RecoveryPhoneFactorID and RecoveryPhoneFactorRevision are signed
+	// provenance from the phone proof that the MFA policy checks again under the
+	// users lock before every recovery-token consumer acts.
+	RecoveryPhoneFactorID       string
+	RecoveryPhoneFactorRevision string
+	UserID                      string
+	JTI                         string
+	ExpiresAt                   time.Time // Verified JWT expiry; only the device ceremony uses this lifetime.
 	// CredentialEpoch is the users.credential_epoch the token was issued
 	// against; empty means the account had never rotated.
 	CredentialEpoch string
@@ -76,6 +84,20 @@ var ErrRecoveryPolicyUnavailable = errors.New("recovery policy unavailable")
 // ErrRecoveryProofInvalid rejects a verified factor that no longer meets current policy.
 var ErrRecoveryProofInvalid = errors.New("recovery proof does not satisfy policy")
 
+// ErrMFAProofUnavailable means the terminal MFA proof cannot be revalidated.
+// A caller must not mint a session while it cannot establish the proof's current
+// authority, including a disabled phone provider generation.
+var ErrMFAProofUnavailable = errors.New("mfa proof unavailable")
+
+// ErrMFAProofInvalid rejects a terminal MFA proof that no longer belongs to the
+// requested user, challenge, factor revision, or credential epoch.
+var ErrMFAProofInvalid = errors.New("mfa proof invalid")
+
+// LoginProofValidator is invoked inside the authoritative session-mint
+// transaction after the users-row lock and credential-epoch fence. It is the
+// only place an external-factor approval may become session authority.
+type LoginProofValidator func(context.Context, *sql.Tx) error
+
 // MFAChecker checks if a user has MFA enabled and returns their methods.
 // Defined as an interface to avoid circular imports (mfa imports auth).
 type MFAChecker interface {
@@ -85,7 +107,7 @@ type MFAChecker interface {
 	GetLoginMethods(ctx context.Context, userID string) ([]string, error)
 	// GetRecoveryMethods returns additional reserved factors after email proof.
 	GetRecoveryMethods(ctx context.Context, userID string) ([]string, error)
-	GenerateRecoveryChallenge(ctx context.Context, userID string) (token string, jti string, err error)
+	GenerateRecoveryChallenge(ctx context.Context, userID, verifiedEmail string) (token string, jti string, err error)
 	// GenerateLoginChallenge creates a challenge token for the two-step login flow.
 	// Returns the signed JWT and the JTI. Stores remember_me in Redis keyed by JTI.
 	// credEpoch is the user's durable credential epoch at authorization time (#2418);
@@ -112,6 +134,51 @@ type MFAChecker interface {
 	// ValidateRecoveryToken validates a recovery-purpose JWT and returns the claims.
 	ValidateRecoveryToken(ctx context.Context, tokenString string) (*RecoveryClaims, error)
 	ValidateRecoveryClaimsTx(ctx context.Context, tx *sql.Tx, claims *RecoveryClaims) error
+}
+
+// primaryLoginMethodsReader is intentionally optional so existing MFAChecker
+// implementations and test doubles retain the conservative legacy surface.
+// The production MFA handler uses it to offer a durable, provider-enabled SMS
+// factor on primary login and SSO flows only; refresh and upgrade continue to
+// call GetLoginMethods and can never accept phone proof.
+type primaryLoginMethodsReader interface {
+	GetPrimaryLoginMethods(ctx context.Context, userID string) ([]string, error)
+}
+
+// nonPrimaryLoginMethodsReader reports factors usable by refresh and upgrade
+// ceremonies. A durable sign-in phone factor deliberately has no such
+// ceremony: it must produce an error rather than be silently treated as no MFA.
+type nonPrimaryLoginMethodsReader interface {
+	GetNonPrimaryLoginMethods(ctx context.Context, userID string) ([]string, error)
+}
+
+// phoneSignInPolicyReader checks a durable phone factor under the caller's
+// already-held users-row lock. It is optional so legacy test doubles remain
+// valid; the production MFA handler provides it.
+type phoneSignInPolicyReader interface {
+	PhoneSignInRequiredTx(ctx context.Context, tx *sql.Tx, userID string) (bool, error)
+}
+
+func (h *Handler) primaryLoginMethods(ctx context.Context, userID string) ([]string, error) {
+	if reader, ok := h.mfaChecker.(primaryLoginMethodsReader); ok {
+		return reader.GetPrimaryLoginMethods(ctx, userID)
+	}
+	return h.mfaChecker.GetLoginMethods(ctx, userID)
+}
+
+func (h *Handler) nonPrimaryLoginMethods(ctx context.Context, userID string) ([]string, error) {
+	if reader, ok := h.mfaChecker.(nonPrimaryLoginMethodsReader); ok {
+		return reader.GetNonPrimaryLoginMethods(ctx, userID)
+	}
+	return h.mfaChecker.GetLoginMethods(ctx, userID)
+}
+
+func (h *Handler) phoneSignInRequiredTx(ctx context.Context, tx *sql.Tx, userID string) (bool, error) {
+	reader, ok := h.mfaChecker.(phoneSignInPolicyReader)
+	if !ok {
+		return false, nil
+	}
+	return reader.PhoneSignInRequiredTx(ctx, tx, userID)
 }
 
 const (
@@ -1741,7 +1808,7 @@ func (h *Handler) handleMFAChallenge(ctx context.Context, c *gin.Context, userID
 	// loginMethods is load-bearing for the response, so its failure is fatal.
 	// allMethods only feeds the recovery-only hint, so a failure there degrades
 	// to an empty hint rather than blocking a login that can still proceed.
-	loginMethods, err := h.mfaChecker.GetLoginMethods(ctx, userID)
+	loginMethods, err := h.primaryLoginMethods(ctx, userID)
 	if err != nil {
 		h.log.Error("Failed to read MFA login methods", "error", err, "user_id", userID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
@@ -1941,6 +2008,20 @@ func (h *Handler) Login(c *gin.Context) {
 // CompleteLogin issues tokens and creates a session for the given user.
 // Called directly from Login (no MFA) or from the MFA verify handler after successful verification.
 func (h *Handler) CompleteLogin(c *gin.Context, userID string, rememberMe bool, expectedEpoch string, primaryAuthMethod securityevent.AuthMethod) bool {
+	return h.completeLogin(c, userID, rememberMe, expectedEpoch, primaryAuthMethod, nil)
+}
+
+// CompleteLoginWithProof completes a password or SSO MFA challenge only after
+// the caller's terminal-factor proof revalidates under the users lock.
+func (h *Handler) CompleteLoginWithProof(c *gin.Context, userID string, rememberMe bool, expectedEpoch string, primaryAuthMethod securityevent.AuthMethod, proof LoginProofValidator) bool {
+	if proof == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+		return false
+	}
+	return h.completeLogin(c, userID, rememberMe, expectedEpoch, primaryAuthMethod, proof)
+}
+
+func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, expectedEpoch string, primaryAuthMethod securityevent.AuthMethod, proof LoginProofValidator) bool {
 	primaryAuthMethod, valid := loginPrimaryAuthMethod(primaryAuthMethod)
 	if !valid {
 		h.log.Warn("Login mint refused: invalid primary authentication method")
@@ -2010,6 +2091,17 @@ func (h *Handler) CompleteLogin(c *gin.Context, userID string, rememberMe bool, 
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventCredentialEpoch, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonCredentialEpochMismatch})
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
 		return false
+	}
+	if proof != nil {
+		if err := proof(ctx, tx); err != nil {
+			switch {
+			case errors.Is(err, ErrMFAProofUnavailable):
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAUnavailable})
+			default:
+				c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+			}
+			return false
+		}
 	}
 
 	// Read the E2EE keys BEFORE minting anything. This ordering is load-bearing:
@@ -2576,7 +2668,7 @@ func (h *Handler) handleSuspiciousMachineID(c *gin.Context, token models.Refresh
 	}
 
 	ctx := c.Request.Context()
-	loginMethods, loginMethodsErr := h.mfaChecker.GetLoginMethods(ctx, token.UserID)
+	loginMethods, loginMethodsErr := h.nonPrimaryLoginMethods(ctx, token.UserID)
 	if loginMethodsErr != nil {
 		h.log.Error("Failed to read MFA login methods for suspicious refresh", "error", loginMethodsErr, "user_id", token.UserID)
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
@@ -2639,7 +2731,7 @@ func (h *Handler) checkPreMFASessionLock(c *gin.Context, token models.RefreshTok
 	}
 
 	ctx := c.Request.Context()
-	loginMethods, err := h.mfaChecker.GetLoginMethods(ctx, token.UserID)
+	loginMethods, err := h.nonPrimaryLoginMethods(ctx, token.UserID)
 	if err != nil {
 		return h.failPreMFASessionLock(c, "Failed to read MFA login methods for pre-MFA session", err, token.UserID)
 	}
@@ -2730,7 +2822,7 @@ func (h *Handler) failPreMFASessionLock(c *gin.Context, message string, err erro
 // deadline across three backing calls).
 func (h *Handler) buildMFAChallengeResponse(ctx context.Context, errorCode, message, challengeToken, userID, jti string) (gin.H, error) {
 	// loginMethods is load-bearing for the response — an empty list is the hard-stuck bug.
-	loginMethods, err := h.mfaChecker.GetLoginMethods(ctx, userID)
+	loginMethods, err := h.nonPrimaryLoginMethods(ctx, userID)
 	if err != nil {
 		h.log.Error("Failed to read MFA login methods", "error", err, "user_id", userID)
 		return nil, fmt.Errorf("read MFA login methods: %w", err)
@@ -4074,7 +4166,7 @@ func (h *Handler) RecoveryVerifyCode(c *gin.Context) {
 	// The budget is cleared only once recovery has completed: a consumed code
 	// whose completion was refused or failed proved nothing that should
 	// return the address's failed attempts.
-	if h.recoveryPolicyAllowsEmailCompletion(ctx, c, record.UserID) && h.CompleteRecovery(c, record.UserID, "email") {
+	if h.recoveryPolicyAllowsEmailCompletion(ctx, c, record.UserID, req.Email) && h.CompleteRecovery(c, record.UserID, "email") {
 		h.clearRecoveryFailureBudget(c, budgetKey)
 	}
 }
@@ -4111,7 +4203,7 @@ func (h *Handler) verifyRecoveryEmailToken(ctx context.Context, c *gin.Context, 
 		return
 	}
 	if len(methods) > 0 {
-		h.issueRecoveryChallenge(ctx, c, record.UserID, methods)
+		h.issueRecoveryChallenge(ctx, c, record.UserID, methods, addr)
 		return
 	}
 	if h.CompleteRecovery(c, record.UserID, "email") {
@@ -4241,13 +4333,13 @@ func (h *Handler) recoveryMethods(ctx context.Context, c *gin.Context, userID st
 	return methods, true
 }
 
-func (h *Handler) recoveryPolicyAllowsEmailCompletion(ctx context.Context, c *gin.Context, userID string) bool {
+func (h *Handler) recoveryPolicyAllowsEmailCompletion(ctx context.Context, c *gin.Context, userID, verifiedEmail string) bool {
 	methods, ok := h.recoveryMethods(ctx, c, userID)
 	if !ok {
 		return false
 	}
 	if len(methods) > 0 {
-		h.issueRecoveryChallenge(ctx, c, userID, methods)
+		h.issueRecoveryChallenge(ctx, c, userID, methods, verifiedEmail)
 		return false
 	}
 	return true
@@ -4312,6 +4404,34 @@ func (h *Handler) CompleteRecovery(c *gin.Context, userID, verifiedFactor string
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errRecoveryVerificationFailed})
 		return false
 	}
+	return h.completeRecovery(c, userID, verifiedFactor, func(ctx context.Context, tx *sql.Tx) (string, string, error) {
+		return h.mfaChecker.IssueRecoveryTokenTx(ctx, tx, userID, verifiedFactor)
+	})
+}
+
+// recoveryChallengeTokenIssuer is implemented by MFA handlers that support a
+// compound recovery proof bound to the signed recovery-challenge JTI.
+type recoveryChallengeTokenIssuer interface {
+	IssueRecoveryChallengeTokenTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, verifiedFactor string) (token string, jti string, err error)
+}
+
+// CompleteRecoveryChallenge mints recovery authority only after the MFA
+// verifier recorded every proof for this recovery challenge. The JTI is never
+// derived from client JSON.
+func (h *Handler) CompleteRecoveryChallenge(c *gin.Context, userID, verifiedFactor, recoveryJTI string) bool {
+	issuer, ok := h.mfaChecker.(recoveryChallengeTokenIssuer)
+	if !ok || recoveryJTI == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errRecoveryVerificationFailed})
+		return false
+	}
+	return h.completeRecovery(c, userID, verifiedFactor, func(ctx context.Context, tx *sql.Tx) (string, string, error) {
+		return issuer.IssueRecoveryChallengeTokenTx(ctx, tx, userID, recoveryJTI, verifiedFactor)
+	})
+}
+
+type recoveryTokenIssuer func(context.Context, *sql.Tx) (string, string, error)
+
+func (h *Handler) completeRecovery(c *gin.Context, userID, verifiedFactor string, issue recoveryTokenIssuer) bool {
 	// The email or MFA verifier supplies this proof before final token issuance.
 	tx, err := h.db.BeginTx(c.Request.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -4321,7 +4441,7 @@ func (h *Handler) CompleteRecovery(c *gin.Context, userID, verifiedFactor string
 	defer h.rollbackRecoveryPolicyTx(tx)
 
 	// Policy, the users lock and the stamped credential epoch are one decision.
-	recoveryToken, _, err := h.mfaChecker.IssueRecoveryTokenTx(c.Request.Context(), tx, userID, verifiedFactor)
+	recoveryToken, _, err := issue(c.Request.Context(), tx)
 	if err != nil {
 		h.rollbackRecoveryPolicyTx(tx)
 		if writeRecoveryPolicyError(c, err) {
@@ -4370,8 +4490,11 @@ func (h *Handler) CompleteRecovery(c *gin.Context, userID, verifiedFactor string
 	return true
 }
 
-func (h *Handler) issueRecoveryChallenge(ctx context.Context, c *gin.Context, userID string, methods []string) {
-	token, jti, err := h.mfaChecker.GenerateRecoveryChallenge(ctx, userID)
+func (h *Handler) issueRecoveryChallenge(ctx context.Context, c *gin.Context, userID string, methods []string, verifiedEmail string) {
+	token, jti, err := h.mfaChecker.GenerateRecoveryChallenge(ctx, userID, verifiedEmail)
+	if writeRecoveryPolicyError(c, err) {
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errRecoveryVerificationFailed})
 		return

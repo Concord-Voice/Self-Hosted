@@ -95,7 +95,7 @@ func (s *mfaMethodsStub) IssueRecoveryTokenTx(context.Context, *sql.Tx, string, 
 func (*mfaMethodsStub) GetRecoveryMethods(context.Context, string) ([]string, error) {
 	return nil, nil
 }
-func (*mfaMethodsStub) GenerateRecoveryChallenge(context.Context, string) (string, string, error) {
+func (*mfaMethodsStub) GenerateRecoveryChallenge(context.Context, string, string) (string, string, error) {
 	return "", "", nil
 }
 func (s *mfaMethodsStub) ValidateRecoveryToken(context.Context, string) (*RecoveryClaims, error) {
