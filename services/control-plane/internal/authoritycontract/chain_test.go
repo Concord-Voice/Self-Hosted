@@ -51,7 +51,7 @@ func TestVerifyBundleGenesisFixSuppliesNoPin(t *testing.T) {
 	t.Run("VerifyBundle refuses with or without the fix", func(t *testing.T) {
 		for name, f := range map[string]*Fix{"the verified genesis status as fix": {Status: fix}, "no fix": nil} {
 			head, r := VerifyBundle(tr, hw, genesis, bundle, f)
-			require.Equal(t, ReasonTransitionInvalid, r, "%s: A0 admits no enroll_existing", name)
+			require.Equal(t, ReasonPinChanged, r, "%s: A0 admits no enroll_existing", name)
 			require.Equal(t, genesis.Bytes(), head.Bytes(), "%s: prev is returned unchanged", name)
 		}
 	})
@@ -70,7 +70,7 @@ func TestVerifyBundleGenesisFixSuppliesNoPin(t *testing.T) {
 
 		head, _, _, r = VerifyChain(tr, hw, genesis, ChainInput{Bundles: [][]byte{bundle}, Status: status},
 			AccountMemory{Pin: other}, nowOf(t, cv.NowMs), UseNewSecret)
-		require.Equal(t, ReasonTransitionInvalid, r, "under another first-sight pin the chain cannot start")
+		require.Equal(t, ReasonPinChanged, r, "under another first-sight pin the chain cannot start")
 		require.Equal(t, genesis.Bytes(), head.Bytes())
 	})
 }

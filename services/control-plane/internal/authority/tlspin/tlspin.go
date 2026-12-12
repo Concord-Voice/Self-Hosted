@@ -16,6 +16,7 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"math/big"
+	"slices"
 	"time"
 
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
@@ -28,7 +29,7 @@ const ServerName = "concord-account-authority"
 var (
 	notBefore = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	notAfter  = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
-	groups    = []tls.CurveID{tls.SecP384r1MLKEM1024, tls.CurveP384}
+	groups    = []tls.CurveID{tls.SecP384r1MLKEM1024} // hybrid only: no classical fallback
 	alpn      = []string{"http/1.1"}
 )
 
@@ -124,7 +125,7 @@ func Pin(c *x509.Certificate) []byte {
 }
 
 func base(cert tls.Certificate) *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: groups,
+	return &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: slices.Clone(groups),
 		Certificates: []tls.Certificate{cert}, NextProtos: alpn}
 }
 

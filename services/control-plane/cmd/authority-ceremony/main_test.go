@@ -554,6 +554,7 @@ func TestSignSuccession(t *testing.T) {
 	tr := r.Trust(t)
 	require.NoError(t, tr.AddSigned(signed))
 	require.Equal(t, uint64(1), tr.CurrentGen())
+	require.Contains(t, stdout, "Destroy recovery keys A′ and B′ of generation 0 once every shipped trust holds generation 1.")
 	a, b := tr.CurrentPrimaries()
 	require.Equal(t, authoritytest.Point(next[0]), a)
 	require.Equal(t, authoritytest.Point(next[1]), b)
@@ -801,6 +802,12 @@ func TestMakeAnchors(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, stdout, "sha384="+hex.EncodeToString(ac.Digest(b)))
 	require.Contains(t, stdout, "primary_a="+hex.EncodeToString(authoritytest.Point(keys[0])))
+	// The encoded anchors carry the root_gen element (#8) as 0: a struct
+	// compare cannot tell a written 0 from an element the file lacks.
+	var elems []json.RawMessage
+	require.NoError(t, json.Unmarshal(b, &elems))
+	require.Len(t, elems, 9, "header, realm_id, four keys and root_gen")
+	require.Equal(t, "0", string(elems[8]), "make-anchors writes root_gen 0")
 	a, err := ac.DecodeAnchors(b)
 	require.NoError(t, err)
 	require.Equal(t, ac.Anchors{RealmID: id, PrimaryA: authoritytest.Point(keys[0]), PrimaryB: authoritytest.Point(keys[1]),
@@ -870,15 +877,30 @@ func TestShowTrust(t *testing.T) {
 	code, stdout, stderr := runTool("", "show-trust", "--anchors", anchors,
 		"--trust", f.file("trust", trustFile(d1.Signed, d2.Signed)))
 	require.Equal(t, 0, code, stderr)
-	require.Equal(t, fmt.Sprintf("realm_id=%s\ngeneration=0\nserial=%d\nmin_valid_serial=%d\nnot_before_ms=%d\nnot_after_ms=%d\n",
-		r.ID, d2.D.Serial, d2.D.MinValidSerial, d2.D.NotBeforeMs, d2.D.NotAfterMs), stdout)
+	hexPt := func(k *ecdsa.PrivateKey) string { return hex.EncodeToString(authoritytest.Point(k)) }
+	require.Equal(t, fmt.Sprintf("realm_id=%s\ngeneration=0\nserial=%d\nmin_valid_serial=%d\nnot_before_ms=%d\nnot_after_ms=%d\nprimary_a=%s\nprimary_b=%s\n",
+		r.ID, d2.D.Serial, d2.D.MinValidSerial, d2.D.NotBeforeMs, d2.D.NotAfterMs, hexPt(r.PrimaryA), hexPt(r.PrimaryB)), stdout)
 
 	code, _, _ = runTool("", "show-trust", "--anchors", anchors, "--trust", f.file("empty", trustFile()))
 	require.Equal(t, 1, code, "an empty trust")
-	succ := signedSuccession(t, r, newKeys(t, 4))
+	next := newKeys(t, 4)
+	succ := signedSuccession(t, r, next)
 	code, _, stderr = runTool("", "show-trust", "--anchors", anchors, "--trust", f.file("succ", trustFile(succ, d1.Signed)))
 	require.Equal(t, 1, code, "a succession with no delegation of the new generation is halted")
 	require.Contains(t, stderr, "no valid delegation for the current generation", "the halt says why")
+
+	// After a succession and the new generation's first delegation, the
+	// primaries are the new generation's: the keys renew must sign with.
+	g1 := d1.D
+	g1.ProductRootGen = 1
+	msg := g1.Encode()
+	g1Signed := ac.Signed{Type: "delegation", Msg: msg, SigA: authoritytest.SignRaw(t, next[0], msg),
+		SigB: authoritytest.SignRaw(t, next[1], msg)}.Encode()
+	code, stdout, stderr = runTool("", "show-trust", "--anchors", anchors,
+		"--trust", f.file("gen1", trustFile(succ, d1.Signed, g1Signed)))
+	require.Equal(t, 0, code, stderr)
+	require.Contains(t, stdout, "\ngeneration=1\n")
+	require.Contains(t, stdout, "\nprimary_a="+hexPt(next[0])+"\nprimary_b="+hexPt(next[1])+"\n")
 	other := authoritytest.NewRealm(t)
 	code, _, _ = runTool("", "show-trust", "--anchors", f.file("other", other.AnchorBytes),
 		"--trust", f.file("trust1", trustFile(d1.Signed)))

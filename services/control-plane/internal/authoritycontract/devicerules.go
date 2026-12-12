@@ -117,9 +117,13 @@ func ApplyDeviceOp(set []byte, in DeviceOpInput, issuedAtMs, deltaMs uint64) ([]
 	return out, ""
 }
 
-// preCheck is step 6's malformed_for_op for the recovery ops: B's per-kind
-// positions and the bind_wait pattern (DR9 (a)).
+// preCheck is step 6's malformed_for_op: the reserved op (§4.7), never
+// applied, and for the recovery ops B's per-kind positions and the bind_wait
+// pattern (DR9 (a)).
 func preCheck(in DeviceOpInput) (RecoveryBind, Refusal) {
+	if in.Op == OpRotateDKX {
+		return RecoveryBind{}, RefusalMalformedForOp
+	}
 	if in.Op != OpBindRecovery && in.Op != OpCancelRecoveryBind && in.Op != OpRecover {
 		return RecoveryBind{}, ""
 	}

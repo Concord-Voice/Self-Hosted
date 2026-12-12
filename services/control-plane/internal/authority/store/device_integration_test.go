@@ -324,3 +324,25 @@ func TestDeviceTransactionsPassTheReleaseGate(t *testing.T) {
 		t.Fatalf("device transaction with replication unconfirmed = %+v, want 503 replication and no signed outcome bytes", out)
 	}
 }
+
+// The reserved device op decodes (A2's pattern admits its name, so it is not
+// 400 malformed) and step 6 refuses it as malformed_for_op: a 200 refused
+// with no device_events row.
+func TestReservedDeviceOpIsRefusedNotMalformed(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.enrolledWith()
+	b := a.BuildDevice(t, authoritytest.DeviceSpec{Op: ac.OpRotateDKX, Factors: []string{ac.FactorPassword},
+		Mutate: func(p *authoritytest.DeviceParts) {
+			if p.Submit.DeviceIntent != nil {
+				p.Submit.SigRoot = authoritytest.SignSig(t, a.Root, ac.RoleCurrentRoot, ac.Digest(p.Submit.DeviceIntent))
+			}
+		}})
+	before := countRows(t, e, "device_events")
+	out := e.device(b.Bytes)
+	if out.HTTP != 200 || out.Kind != KindRefused || out.Code != string(ac.RefusalMalformedForOp) {
+		t.Fatalf("rotate_dkx = %+v, want 200 refused malformed_for_op", out)
+	}
+	if after := countRows(t, e, "device_events"); after != before {
+		t.Fatalf("a refused reserved op wrote %d device_events rows", after-before)
+	}
+}

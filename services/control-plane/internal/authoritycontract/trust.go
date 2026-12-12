@@ -65,11 +65,16 @@ func pairwiseDistinct(keys [][]byte) bool {
 	return true
 }
 
-// NewTrust is T1: the anchors' four keys MUST be pairwise distinct (LD-3).
-// The keys are copied, so the caller's slices cannot change the Trust.
+// NewTrust is T1: the anchors' four keys MUST be pairwise distinct (LD-3),
+// and root_gen MUST be 0: v1 admits no other anchors generation, so no
+// succession at or below root_gen is ever admitted. The keys are copied, so
+// the caller's slices cannot change the Trust.
 func NewTrust(a Anchors) (*Trust, error) {
 	if a.Encode() == nil {
 		return nil, malformed("anchors")
+	}
+	if a.RootGen != 0 {
+		return nil, malformed("anchors root_gen: v1 admits only generation 0")
 	}
 	g := genKeys{slices.Clone(a.PrimaryA), slices.Clone(a.PrimaryB), slices.Clone(a.RecoveryA), slices.Clone(a.RecoveryB)}
 	if !pairwiseDistinct(g.all()) {

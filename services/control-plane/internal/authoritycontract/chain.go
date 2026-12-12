@@ -391,7 +391,7 @@ type stepOut struct {
 // AccountMemory; nil from VerifyBundle); it is read only when prev is the
 // genesis head. prevIdx is prev's index length when prev is canonical
 // (indexLen), else -1; it decides how E3-08 is judged (headMove.fits).
-func verifyBundleStep(t *Trust, hw HighWater, prev ChainHead, prevIdx int, raw []byte, seq0Pin []byte) (stepOut, bool, Reason) {
+func verifyBundleStep(t *Trust, hw HighWater, prev ChainHead, prevIdx int, raw []byte, seq0Pin, acceptedPin []byte) (stepOut, bool, Reason) {
 	pb, r := parseBundle(raw)
 	if r != ReasonOK {
 		return stepOut{}, false, r
@@ -401,7 +401,12 @@ func verifyBundleStep(t *Trust, hw HighWater, prev ChainHead, prevIdx int, raw [
 		return stepOut{}, false, r
 	}
 	if pp.Seq == 0 {
+		// The admitted seq-0 pin: the first-sight pin, or the pin the user
+		// accepted for this account (LD-28), whichever the result carries.
 		pp.Pin = slices.Clone(seq0Pin)
+		if len(acceptedPin) > 0 && bytes.Equal(pb.res.LegacyEKDigest, acceptedPin) {
+			pp.Pin = slices.Clone(acceptedPin)
+		}
 	}
 	if r := linkCheck(pb, prev, pp, t.realm); r != ReasonOK {
 		return stepOut{}, false, r
@@ -462,6 +467,11 @@ func underSigningDelegation(t *Trust, prev ChainHead, prevIdx int, pp pub, pb pa
 			continue
 		}
 		r := pre(t, pb, pp, d)
+		if r == ReasonOK && !bytes.Equal(pb.res.LegacyEKDigest, pp.Pin) {
+			// Every chain pin mismatch is pin_changed, compared once before
+			// R3: the pin never changes, "" included (V3-05).
+			r = ReasonPinChanged
+		}
 		var st stepOut
 		if r == ReasonOK {
 			st, r = pickHypothesis(t, prev, prevIdx, pp, pb, d)
@@ -501,7 +511,7 @@ func pre(t *Trust, pb parsedBundle, pp pub, del Delegation) Reason {
 // after-head extends the matched one in place of a copy (headmove.go,
 // "Moving a head in time linear in the chain").
 func pickHypothesis(t *Trust, prev ChainHead, prevIdx int, pp pub, pb parsedBundle, del Delegation) (stepOut, Reason) {
-	fix, err := fixStatus(prev.Fix)
+	fix, fixPend, err := fixStatuses(prev)
 	if err != nil {
 		return stepOut{}, ReasonMalformed
 	}
@@ -515,7 +525,7 @@ func pickHypothesis(t *Trust, prev ChainHead, prevIdx int, pp pub, pb parsedBund
 	rs := make([]Reason, len(hs))
 	cs := make([]*bundleCtx, len(hs))
 	for i, h := range hs {
-		if !fixAllows(fix, pp, pb.res.IssuedAtMs, h.act) { // before formHypothesis: a ruled-out H_act copies nothing
+		if !fixesAllow(fix, fixPend, pp, pb.res.IssuedAtMs, h.act) { // before formHypothesis: a ruled-out H_act copies nothing
 			rs[i] = ReasonHypothesisConflict
 			continue
 		}
@@ -528,6 +538,15 @@ func pickHypothesis(t *Trust, prev ChainHead, prevIdx int, pp pub, pb parsedBund
 		return stepOut{}, r
 	}
 	c := cs[i]
+	// §2.22 check 6's position and key clauses run after R3 has selected the
+	// hypothesis, on its head (E3-06). As a selection check it would refuse
+	// H_act for a key n's activation burns while H_pend fails checkPost, and
+	// R3 would report hypothesis_conflict in place of transition_invalid.
+	if c.row.N == 20 {
+		if r := checkRecoverIndex(c.head, pb.bind); r != ReasonOK {
+			return stepOut{}, r
+		}
+	}
 	after, move := c.head, c.move
 	move.appendResult(&after, pb, segmentOf(c.head, c.f.Root))
 	afterIdx, ok := move.fits(after, prevIdx)
@@ -579,11 +598,14 @@ func VerifyBundle(t *Trust, hw HighWater, prev ChainHead, bundle []byte, fix *Fi
 		if r != ReasonOK {
 			return prev, r
 		}
-		if !keepsFix(prev.Fix, a.st, a.hp) {
+		if !keepsActivationFix(prev.Fix, a.st, a.hp) {
 			in.Fix = slices.Clone(fix.Status) // the head outlives the caller's buffer (CWE-375)
 		}
+		if !keepsPendingFix(prev.FixPending, a.st, a.hp) {
+			in.FixPending = slices.Clone(fix.Status)
+		}
 	}
-	st, sup, r := verifyBundleStep(t, hw, in, idx, bundle, nil)
+	st, sup, r := verifyBundleStep(t, hw, in, idx, bundle, nil, nil)
 	if r != ReasonOK {
 		return prev, r
 	}
@@ -678,7 +700,7 @@ func ReplayAuthorityBundle(t *Trust, hw HighWater, prev ChainHead, bundle, pin [
 	if !ok {
 		return prev, false, ReasonMalformed
 	}
-	st, sup, r := verifyBundleStep(t, hw, in, idx, bundle, slices.Clone(pin))
+	st, sup, r := verifyBundleStep(t, hw, in, idx, bundle, slices.Clone(pin), nil)
 	if r != ReasonOK {
 		return prev, false, r
 	}
@@ -758,7 +780,7 @@ func (t *Trust) verifyChainSteps(hw HighWater, from ChainHead, bundles [][]byte,
 	}
 	steps := make([]chainStep, 0, len(bundles))
 	for _, b := range bundles {
-		st, sup, r := verifyBundleStep(t, hw, head, idx, b, seq0Pin)
+		st, sup, r := verifyBundleStep(t, hw, head, idx, b, seq0Pin, mem.AcceptedPin)
 		if r != ReasonOK {
 			return fail(r)
 		}
@@ -780,57 +802,71 @@ func (t *Trust) verifyChainSteps(hw HighWater, from ChainHead, bundles [][]byte,
 	return head, steps, vs, hw2, r
 }
 
-// retainFix is R4's retained status: kept only for a raw pending head, and
-// replaced by a newly verified status only where keepsFix allows.
+// retainFix is R4's retained statuses: kept only for a raw pending head, each
+// slot replaced by a newly verified status only where its rule allows.
 func retainFix(h ChainHead, signed []byte, st Status) ChainHead {
 	hp, r := headPub(h)
 	if r != ReasonOK || hp.State != StatePending {
-		h.Fix = nil
+		h.Fix, h.FixPending = nil, nil
 		return h
 	}
-	if !keepsFix(h.Fix, st, hp) {
+	if !keepsActivationFix(h.Fix, st, hp) {
 		h.Fix = slices.Clone(signed)
+	}
+	if !keepsPendingFix(h.FixPending, st, hp) {
+		h.FixPending = slices.Clone(signed)
 	}
 	return h
 }
 
-// keepsFix is R4's retention rule (RT-1, RT-1b; DoR:642, :738, :2106): whether
-// the retained fix old (stored bytes, "" for none) stays when st, a verified
-// status naming the raw pending head hp, arrives. One slot holds one fix
-// (D-269), so the rule keeps what the client must never lose:
+// The retention rules (RT-1, RT-1b; DoR:642, :738, :2106). Each reports
+// whether the slot's retained fix old (stored bytes, "" for none) stays when
+// st, a verified status naming the raw pending head hp, arrives. The two
+// slots hold what the client must never lose:
 //
-//   - an activation fix is replaced only by an earlier activation: R4 fixes
-//     H_act for issued >= T, so the earliest activation fixes the widest
-//     range, and row 22's check 4 refuses a restore-cancel on it ("a
-//     held_status never overrides a fix"). Neither a held or pending status
-//     nor a later activation replaces it: either would let one RSK revert a
-//     change the client saw activate (a restore-cancel, or a cancel
-//     back-dated into the gap a later activation leaves), and the client
-//     would wrap to the older EK again (DoR:2106);
-//   - an activation replaces a pending fix, and what that fix fixed (H_pend
-//     for issued <= T) is lost (RT-1c, a DoR question: full R4 needs a
-//     pending and an activation fix at once, and the chain-head has one slot);
-//   - of two pending fixes, held or not, the newer stays: it fixes H_pend for
-//     the wider range (decision A8).
+//   - fix (keepsActivationFix) holds the earliest activation: R4 fixes H_act
+//     for issued >= T, so the earliest activation fixes the widest range, and
+//     row 22's check 4 refuses a restore-cancel on it ("a held_status never
+//     overrides a fix"). Only an earlier activation replaces it; a held or
+//     pending status never reaches this slot, and a later activation would
+//     let one RSK revert a change the client saw activate (DoR:2106);
+//   - fix_pending (keepsPendingFix) holds the latest effectively pending
+//     status, held or not: R4 fixes H_pend for issued <= T, so the newest
+//     fixes the widest range (decision A8). An activation never reaches it.
 //
-// A stored fix that does not decode or names another head fixes nothing
-// (fixAllows), so any verified status replaces it; on a head that is not raw
-// pending no fix is kept at all. What breaks it: replacing by as_of alone,
-// whatever the two statuses show (decision A8 as first built).
-func keepsFix(old []byte, st Status, hp pub) bool {
-	if hp.State != StatePending {
+// A stored fix that does not decode, names another head, or is of the other
+// kind fixes nothing in its slot, so a status of the slot's kind replaces it;
+// on a head that is not raw pending no fix is kept at all.
+func keepsActivationFix(old []byte, st Status, hp pub) bool {
+	if effectivePending(hp, st) {
+		return true
+	}
+	o := slotFix(old, hp)
+	if o == nil || effectivePending(hp, *o) {
 		return false
 	}
-	o, err := fixStatus(old)
-	if err != nil || o == nil || o.Seq != hp.Seq || !bytes.Equal(o.HeadEntryDigest, hp.Entry) {
-		return false
+	return st.AsOfMs >= o.AsOfMs
+}
+
+func keepsPendingFix(old []byte, st Status, hp pub) bool {
+	if !effectivePending(hp, st) {
+		return true
 	}
-	oldAct, newAct := !effectivePending(hp, *o), !effectivePending(hp, st)
-	switch {
-	case oldAct:
-		return !newAct || st.AsOfMs >= o.AsOfMs
-	case newAct:
+	o := slotFix(old, hp)
+	if o == nil || !effectivePending(hp, *o) {
 		return false
 	}
 	return o.AsOfMs >= st.AsOfMs
+}
+
+// slotFix is a stored fix that decodes and names the raw pending head hp, or nil.
+func slotFix(old []byte, hp pub) *Status {
+	if hp.State != StatePending {
+		return nil
+	}
+	o, err := fixStatus(old)
+	if err != nil || o == nil || o.Seq != hp.Seq || !bytes.Equal(o.HeadEntryDigest, hp.Entry) {
+		return nil
+	}
+	return o
 }

@@ -168,6 +168,9 @@ func verifyStatus(t *Trust, hw HighWater, head ChainHead, signed []byte, mem Acc
 	if r != ReasonOK {
 		return VerifiedStatus{Reason: r}, hw, r
 	}
+	if r := capsReason(a.d, use); r != ReasonOK {
+		return VerifiedStatus{Reason: r}, hw, r
+	}
 	st, hp := a.st, a.hp
 	if r := freshness(st, a.d, nowMs, use); r != ReasonOK {
 		return VerifiedStatus{Reason: r}, hw, r
@@ -214,6 +217,16 @@ func (v *VerifiedStatus) seal(use Use) {
 		served: v.continuity || v.Status.State == StateAbsent}
 }
 
+// capsReason is required_caps on the delegation T6 selected (§4.7): a v1
+// verifier knows no capability, so a delegation that lists any refuses a new
+// secret (upgrade_required). History does not seal, so it still reads.
+func capsReason(d Delegation, use Use) Reason {
+	if use == UseNewSecret && len(d.RequiredCaps) > 0 {
+		return ReasonUpgradeRequired
+	}
+	return ReasonOK
+}
+
 // olderThanTau is τ freshness (DoR:919): as_of more than d's tau_ms before now.
 // The chain status and the private ledger's device-status share it.
 func olderThanTau(asOfMs uint64, d Delegation, nowMs uint64) bool {
@@ -248,8 +261,24 @@ func freshness(st Status, d Delegation, nowMs uint64, use Use) Reason {
 // (DoR:924), so holding would hide the substitution for as long as it lasts.
 func stateVerdict(eff pub, st Status, mem AccountMemory, d Delegation, use Use, vs *VerifiedStatus) Reason {
 	if eff.State != StateAbsent && len(mem.Pin) > 0 && !bytes.Equal(mem.Pin, eff.Pin) {
-		return ReasonPinChanged
+		// An accepted pin carries into enrolment (LD-28): for a new secret the
+		// state decides, and ok becomes ok_accepted_pin (flagged unverified).
+		// History, and any other pin, stay pin_changed.
+		if use != UseNewSecret || len(mem.AcceptedPin) == 0 || !bytes.Equal(mem.AcceptedPin, eff.Pin) {
+			return ReasonPinChanged
+		}
+		r := pinnedStateVerdict(eff, st, mem, d, use, vs)
+		if r == ReasonOK {
+			vs.AcceptedPin = true
+			return ReasonOKAcceptedPin
+		}
+		return r
 	}
+	return pinnedStateVerdict(eff, st, mem, d, use, vs)
+}
+
+// pinnedStateVerdict is stateVerdict once the head pin is admitted.
+func pinnedStateVerdict(eff pub, st Status, mem AccountMemory, d Delegation, use Use, vs *VerifiedStatus) Reason {
 	if st.Held == 1 {
 		if eff.State == StateAbsent && absentVerdict(st, mem, d, use, &VerifiedStatus{}) == ReasonPinChanged {
 			return ReasonPinChanged

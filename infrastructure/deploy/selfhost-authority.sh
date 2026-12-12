@@ -34,7 +34,7 @@ readonly AUTHORITY_APP_UID=65532 AUTHORITY_PG_UID=70 AUTHORITY_CP_UID=10006
 # SHA-384 of the empty population: a fresh install has no legacy accounts to
 # seal (§2.17). cmd/authority-ceremony's tests check it against the contract.
 readonly AUTHORITY_EMPTY_POPULATION_DIGEST=38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b
-# Every scope value, sorted; checked by the same test.
+# Every scope value except the reserved rotate_dkx, sorted; checked by the same test.
 readonly AUTHORITY_SCOPE='add_device bind_recovery cancel_pending cancel_recovery_bind enroll_existing enroll_new erase recover replace_root revoke_root rotate_ek rotate_root status suspend unsuspend'
 # DoR Tier 2 defaults: tau 10 min, delta 72 h, G 15 min, lifetime 180 d
 # (under the 400-d ceiling). health warns 21 d before not_after_ms.
@@ -549,6 +549,20 @@ _authority_renew_keys() {
   serial="$(_authority_trust_value "$tool" "$dir" "$dir/public/trust" serial)" || { _authority_fail 'show-trust failed on the current trust'; return 1; }
   next=$((serial + 1)) spec="$dir/ceremony/delegation-$next.json" signed="$dir/ceremony/delegation-$next.signed"
   [[ -f "$dir/ceremony/delegation-$serial.json" ]] || { _authority_fail "no record of delegation $serial in $dir/ceremony"; return 1; }
+  # After a succession (docs/self-hosting/authority-key-succession.md) the
+  # record and root-keys must be the new generation's: sign-delegation needs
+  # the current primaries, and serials restart in each generation.
+  local gen rec_gen k want got
+  gen="$(_authority_trust_value "$tool" "$dir" "$dir/public/trust" generation)" || { _authority_fail 'show-trust gave no generation'; return 1; }
+  rec_gen="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["product_root_gen"]))' "$dir/ceremony/delegation-$serial.json")" \
+    || { _authority_fail "cannot read the generation of delegation $serial"; return 1; }
+  [[ "$rec_gen" == "$gen" ]] \
+    || { _authority_fail "$dir/ceremony/delegation-$serial.json is generation $rec_gen, but the trust's current delegation is generation $gen: after a succession, record the new generation's delegation there (docs/self-hosting/authority-key-succession.md)"; return 1; }
+  for k in a b; do
+    want="$("$tool" show-trust --anchors "$dir/public/anchors" --trust "$dir/public/trust" | sed -n "s/^primary_$k=//p")"
+    _authority_point got -in "$dir/root-keys/primary-$k.pem" 2>/dev/null && [[ "$got" == "$want" ]] \
+      || { _authority_fail "$dir/root-keys/primary-$k.pem is not primary ${k^^} of generation $gen: after a succession, install the new generation's primary keys there (docs/self-hosting/authority-key-succession.md)"; return 1; }
+  done
   [[ ! -e "$spec" && ! -e "$signed" ]] || { _authority_fail "$spec or its signed copy already exists"; return 1; }
   # The next delegation keeps the last TLS key listed, so that must be the key
   # in use. If it is not (files restored by hand), renew would drop the live key
@@ -578,15 +592,15 @@ _authority_renew_keys() {
   # key and adds a new one when asked; an outgoing key drops out.
   python3 -c '
 import json, sys
-src, dst, serial, rsk, cak, tls, nb, life = sys.argv[1:]
+src, dst, serial, rsk, cak, tls, nb, life, gen = sys.argv[1:]
 d = json.load(open(src))
-d.update(serial=int(serial), min_valid_serial=int(serial), rsk_public_keys=[rsk], cak_public_keys=[cak],
+d.update(serial=int(serial), min_valid_serial=int(serial), product_root_gen=int(gen), rsk_public_keys=[rsk], cak_public_keys=[cak],
          authority_tls_keys=d["authority_tls_keys"][-1:] + ([tls] if tls else []),
          not_before_ms=int(nb), not_after_ms=int(nb) + int(life))
 with open(dst, "x") as f:
     json.dump(d, f, separators=(",", ":"))
     f.write("\n")
-' "$dir/ceremony/delegation-$serial.json" "$spec" "$next" "$rsk_point" "$cak_point" "$tls_point" "$((now - 60000))" "$AUTHORITY_LIFETIME_MS" \
+' "$dir/ceremony/delegation-$serial.json" "$spec" "$next" "$rsk_point" "$cak_point" "$tls_point" "$((now - 60000))" "$AUTHORITY_LIFETIME_MS" "$gen" \
     || { _authority_warn 'cannot write the next delegation spec'; _authority_renew_unstage "$dir" "$next"; return 1; }
 
   echo "Signing delegation $next..."

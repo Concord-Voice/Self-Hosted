@@ -68,11 +68,13 @@ func rootByDigest(h ChainHead, d []byte) []byte {
 	return b
 }
 
-// checkBindingProof is §2.22's checks 1–4 and 6 (check 4's sig_recovery half
-// runs in independentSigs); it hands check 5's segment to the row's
-// post-state rule. Failures of checks 1–3 and of check 6's position or key
-// clause are transition_invalid, check 6's realm clause is realm_mismatch,
-// and check 4 is bad_signature (V3-11).
+// checkBindingProof is §2.22's checks 1–4 and check 6's realm clause (check
+// 4's sig_recovery half runs in independentSigs); it hands check 5's segment
+// to the row's post-state rule. Failures of checks 1–3 are
+// transition_invalid, check 6's realm clause is realm_mismatch, and check 4
+// is bad_signature (V3-11). Check 6's position and key clauses
+// (checkRecoverIndex) are not part of the match: they run once, on the
+// hypothesis R3 selected (pickHypothesis, E3-06).
 func checkBindingProof(c *bundleCtx) Reason {
 	b := c.pb.bind
 	if b == nil || len(c.pb.raw.RecoveryBindSig) == 0 {
@@ -90,9 +92,6 @@ func checkBindingProof(c *bundleCtx) Reason {
 	}
 	if !VerifyP384(root, sigMsg(RoleCurrentRoot, c.pb.bindDigest), c.pb.raw.RecoveryBindSig) { // 4
 		return ReasonBadSignature
-	}
-	if r := checkRecoverIndex(c.head, b); r != ReasonOK { // 6
-		return r
 	}
 	c.bindingSegment = segmentOf(c.head, root) // 5
 	return ReasonOK
@@ -126,8 +125,8 @@ func bindingRoot(c *bundleCtx, b *RecoveryBind) ([]byte, Reason) {
 }
 
 // checkRecoverIndex is check 6's position and key clauses against every
-// activated recover the hypothesis head records (E2-3, D-277, E3-06): B is at
-// or after each one's seq, and its key is none of theirs.
+// activated recover the selected hypothesis's head records (E2-3, D-277,
+// E3-06): B is at or after each one's seq, and its key is none of theirs.
 func checkRecoverIndex(h ChainHead, b *RecoveryBind) Reason {
 	key := b64s(Digest(b.RecoveryKey))
 	for _, rec := range h.RecoverIndex {

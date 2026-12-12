@@ -1,9 +1,9 @@
 // Command authority-ceremony is the account-key authority's workstation tool
 // (#3593, DoR §2.16 and §4): it signs a delegation with the two product-root
 // primaries (LD-3, the 2-of-2 ceremony), a succession with the two recovery
-// keys (T2), and an operator intent with an operator YubiKey (LD-4). The
-// managed realm signs with YubiKeys on an operator workstation; a self-host
-// install signs with software keys in files (--key-file, D-218). It also
+// keys (T2), and an operator intent with an operator YubiKey (LD-4). A realm
+// whose operator signs with hardware keys on a workstation uses YubiKeys; a
+// self-host install signs with software keys in files (--key-file, D-218). It also
 // writes a realm's anchors file (make-anchors) and prints a trust file's
 // current delegation for scripts (show-trust). It is never built into a
 // server image (D-43).
@@ -247,7 +247,9 @@ func signSuccession(args []string, e env) error {
 	if err := c.run(); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(e.out, "wrote %s: generation %d to %d, digest %x\n", *outPath, m.PrevRootGen, m.NewRootGen, ac.Digest(msg))
+	_, err = fmt.Fprintf(e.out, "wrote %s: generation %d to %d, digest %x\n"+
+		"Destroy recovery keys A′ and B′ of generation %d once every shipped trust holds generation %d.\n",
+		*outPath, m.PrevRootGen, m.NewRootGen, ac.Digest(msg), m.PrevRootGen, m.NewRootGen)
 	return err
 }
 
@@ -487,7 +489,7 @@ func readSpec(path string) ([]byte, ac.Delegation, error) {
 	d := ac.Delegation{RealmID: s.RealmID, Serial: s.Serial, MinValidSerial: s.MinValidSerial,
 		ProductRootGen: s.ProductRootGen, NotBeforeMs: s.NotBeforeMs, NotAfterMs: s.NotAfterMs,
 		Scope: s.Scope, AcceptedVersions: s.AcceptedVersions, TauMs: s.TauMs, DeltaMs: s.DeltaMs, GMs: s.GMs,
-		CutoverAtMs: s.CutoverAtMs}
+		CutoverAtMs: s.CutoverAtMs, RequiredCaps: []string{}} // a v1 delegation lists no capability
 	for _, f := range []struct {
 		name string
 		in   []string
@@ -799,7 +801,7 @@ func makeAnchors(args []string, e env) error {
 	if err := readStrict(*specPath, anchorsFields, &s); err != nil {
 		return err
 	}
-	a := ac.Anchors{RealmID: s.RealmID}
+	a := ac.Anchors{RealmID: s.RealmID, RootGen: 0} // v1 anchors are generation 0
 	for _, f := range []struct {
 		name, in string
 		out      *[]byte
@@ -845,9 +847,13 @@ func showTrust(args []string, e env) error {
 		return fmt.Errorf("trust: %w", tr.Halted())
 	}
 	hw := tr.HighWater()
+	// primary_a and primary_b are the current generation's primaries, the
+	// keys sign-delegation requires: renew checks its key files against them,
+	// so a succession whose primaries are not installed fails before it signs.
+	pa, pb := tr.CurrentPrimaries()
 	p := &printer{w: e.out}
-	p.f("realm_id=%s\ngeneration=%d\nserial=%d\nmin_valid_serial=%d\nnot_before_ms=%d\nnot_after_ms=%d\n",
-		d.RealmID, hw.Gen, hw.Serial, hw.MinValid, d.NotBeforeMs, d.NotAfterMs)
+	p.f("realm_id=%s\ngeneration=%d\nserial=%d\nmin_valid_serial=%d\nnot_before_ms=%d\nnot_after_ms=%d\nprimary_a=%x\nprimary_b=%x\n",
+		d.RealmID, hw.Gen, hw.Serial, hw.MinValid, d.NotBeforeMs, d.NotAfterMs, pa, pb)
 	return p.err
 }
 

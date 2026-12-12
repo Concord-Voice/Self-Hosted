@@ -88,6 +88,8 @@ const opt = (k) => ({ ...k, empty: true });
 const INF = Infinity;
 const P97 = B(97, 'point');
 const EKSPKI = B(550, 'ekspki');
+// ek-binding's ek_public_key: up to 8 192 bytes; ek_alg chooses its length and parse (CROSS).
+const EKKEY = { t: 'b', upTo: 8192, chk: 'ekkey' };
 const DEV = S(319, 'dev');
 const D48 = B(48);
 const D48o = opt(B(48));
@@ -99,8 +101,9 @@ const SIGo = opt(B(96));
 const PUBLISHED_OPS = ['cancel_pending', 'enroll_existing', 'enroll_new', 'erase', 'recover', 'replace_root',
   'revoke_root', 'rotate_ek', 'rotate_root', 'suspend', 'unsuspend'];
 const DEVICE_OPS = ['add_device', 'bind_recovery', 'cancel_recovery_bind', 'enroll_existing', 'enroll_new',
-  'recover', 'replace_root', 'rotate_ek', 'rotate_root', 'unsuspend'];
-const SCOPE = [...PUBLISHED_OPS, 'add_device', 'bind_recovery', 'cancel_recovery_bind', 'status'];
+  'recover', 'replace_root', 'rotate_dkx', 'rotate_ek', 'rotate_root', 'unsuspend'];
+// rotate_dkx is reserved (§4.7): it decodes and jsApply refuses it as malformed_for_op.
+const SCOPE = [...PUBLISHED_OPS, 'add_device', 'bind_recovery', 'cancel_recovery_bind', 'rotate_dkx', 'status'];
 const STATES = ['absent', 'active', 'suspended', 'pending', 'disputed', 'erased'];
 const PRIOR = ['', 'absent', 'active', 'suspended'];
 const ASSURANCE = ['', 'initial', 'continuity', 'recovery', 'unverified'];
@@ -122,6 +125,8 @@ const REFUSALS = ['authz_out_of_window', 'device_key_bound', 'device_limit', 'de
 const ERRORS = ['malformed', 'bad_signature', 'bad_authz', 'request_conflict', 'too_large', 'store', 'signer',
   'clock', 'reconcile', 'not_sealed', 'busy', 'not_ready', 'not_leader', 'replication', 'disk'];
 
+const GRANT_MANIFEST_MEMBERS = 5000;
+
 export const LAYOUTS = {
   intent: [['realm_id', S36], ['account_id', S36], ['request_id', S36V4], ['op', E(...PUBLISHED_OPS)],
     ['expires_at_ms', U1], ['expected_seq', U], ['expected_recovery_gen', U], ['expected_head_digest', D48o],
@@ -130,7 +135,7 @@ export const LAYOUTS = {
   sig: [['role', E(...ROLES)], ['digest', D48]],
   'legacy-ek-pop': [['realm_id', S36], ['account_id', S36], ['intent_digest', D48], ['legacy_ek_digest', D48]],
   'ek-binding': [['realm_id', S36], ['account_id', S36], ['root_digest', D48], ['ek_generation', U1],
-    ['ek_alg', E('rsa-oaep-4096-sha256')], ['ek_public_key', EKSPKI]],
+    ['ek_alg', E('rsa-oaep-4096-sha256')], ['ek_public_key', EKKEY]],
   'cp-authz': [['realm_id', S36], ['account_id', S36], ['request_id', S36V4], ['intent_digest', D48],
     ['actor', E(...ACTORS)], ['asserted_at_ms', U1], ['evidence_digest', D48]],
   'cp-evidence': [['request_id', S36V4], ['factors', A(E(...FACTORS), 0, 14)], ['mfa_enrolled', U01],
@@ -154,25 +159,29 @@ export const LAYOUTS = {
   delegation: [['realm_id', S36], ['serial', U1], ['min_valid_serial', U], ['product_root_gen', U],
     ['rsk_public_keys', A(P97, 1, 4)], ['cak_public_keys', A(P97, 1, 4)], ['operator_public_keys', A(P97, 0, 4)],
     ['authority_tls_keys', A(P97, 1, 8)], ['cp_tls_pins', A(D48, 1, 8)], ['not_before_ms', U],
-    ['not_after_ms', U], ['scope', A(E(...SCOPE), 1, 15)], ['accepted_versions', A(S(4, 'version'), 1, 8)],
-    ['tau_ms', U], ['delta_ms', U], ['g_ms', U], ['cutover_at_ms', U]],
+    ['not_after_ms', U], ['scope', A(E(...SCOPE), 1, 16)], ['accepted_versions', A(S(4, 'version'), 1, 8)],
+    ['tau_ms', U], ['delta_ms', U], ['g_ms', U], ['cutover_at_ms', U], ['required_caps', A(S(32, 'cap'), 0, 4)]],
   succession: [['realm_id', S36], ['prev_root_gen', U], ['new_root_gen', U], ['new_primary_a', P97],
     ['new_primary_b', P97], ['new_recovery_a', P97], ['new_recovery_b', P97]],
-  anchors: [['realm_id', S36], ['primary_a', P97], ['primary_b', P97], ['recovery_a', P97], ['recovery_b', P97]],
+  'grant-manifest': [['realm_id', S36], ['conversation_id', S36], ['epoch', U1],
+    ['eligible', A(S36, 1, GRANT_MANIFEST_MEMBERS)], ['withheld', A(S36, 0, GRANT_MANIFEST_MEMBERS)],
+    ['delivered', A(S36, 0, GRANT_MANIFEST_MEMBERS)]],
+  anchors: [['realm_id', S36], ['primary_a', P97], ['primary_b', P97], ['recovery_a', P97], ['recovery_b', P97],
+    ['root_gen', U]],
   signed: [['type', E(...SIGNED_TYPES)], ['msg', BUP(4096)], ['sig_a', SIG], ['sig_b', SIGo]],
   statuses: [['items', L(BUP(6144, 'signed'), 0, 500)]],
   trust: [['items', L(BUP(6144, 'signed'), 1, 256)]],
   bundle: [['intent', BUP(2048, 'intent')], ['sig_candidate', SIGo], ['sig_current_root', SIGo],
     ['sig_operator', SIGo], ['sig_recovery', SIGo], ['legacy_pop_sig', opt(B(512))], ['legacy_spki', opt(EKSPKI)],
-    ['ek_binding', opt(BUP(2048, 'ek-binding'))], ['ek_binding_sig', SIGo],
+    ['ek_binding', opt(BUP(12288, 'ek-binding'))], ['ek_binding_sig', SIGo],
     ['recovery_bind', opt(BUP(1024, 'recovery-bind'))], ['recovery_bind_sig', SIGo],
     ['cp_authz', BUP(1024, 'cp-authz')], ['cp_authz_sig', SIGo], ['result', BUP(4096, 'result')],
     ['result_sig', SIG], ['held_status', opt(BUP(6144, 'signed'))]],
-  history: [['account_id', S36], ['bundles', L(BUP(32768, 'bundle'), 0, 200)]],
+  history: [['account_id', S36], ['bundles', L(BUP(40960, 'bundle'), 0, 200)]],
   relay: [['intent', BUP(2048, 'intent')], ['sig_current_root', SIGo], ['legacy_pop_sig', opt(B(512))],
     ['legacy_spki', opt(EKSPKI)]],
   'query-req': [['query', BUP(1024, 'query')], ['query_sig', BONE(96, 512)], ['legacy_spki', opt(EKSPKI)]],
-  'query-resp': [['status', opt(BUP(6144, 'signed'))], ['bundles', L(BUP(32768, 'bundle'), 0, 16)],
+  'query-resp': [['status', opt(BUP(6144, 'signed'))], ['bundles', L(BUP(40960, 'bundle'), 0, 16)],
     ['device_status', opt(BUP(2048, 'signed'))], ['device_bundles', L(BUP(8192, 'device-bundle'), 0, 16)]],
   'device-set': [['realm_id', S36], ['account_id', S36], ['active', A(DEV, 0, 10)], ['pending', opt(DEV)],
     ['recovery_key', opt(P97)], ['recovery_bind_digest', D48o], ['replacement_key', opt(P97)],
@@ -201,27 +210,27 @@ export const LAYOUTS = {
     ['device_entry_digest', D48], ['epk', P97], ['nonce', B(12)], ['ct', BUP(4096)]],
   'device-secrets': [['root_pkcs8', opt(BUP(256))], ['ek_pkcs8', BUP(2600)]],
   'relay-recover': [['intent', opt(BUP(2048, 'intent'))], ['sig_candidate', SIGo], ['sig_recovery', SIG],
-    ['ek_binding', opt(BUP(2048, 'ek-binding'))], ['ek_binding_sig', SIGo],
+    ['ek_binding', opt(BUP(12288, 'ek-binding'))], ['ek_binding_sig', SIGo],
     ['recovery_bind', opt(BUP(1024, 'recovery-bind'))], ['recovery_bind_sig', SIGo],
     ['device_intent', opt(BUP(2048, 'device-intent'))], ['sig_new_device', SIGo]],
   submit: [['intent', BUP(2048, 'intent')], ['sig_candidate', SIGo], ['sig_current_root', SIGo],
     ['sig_operator', SIGo], ['sig_recovery', SIGo], ['legacy_pop_sig', opt(B(512))], ['legacy_spki', opt(EKSPKI)],
-    ['ek_binding', opt(BUP(2048, 'ek-binding'))], ['ek_binding_sig', SIGo],
+    ['ek_binding', opt(BUP(12288, 'ek-binding'))], ['ek_binding_sig', SIGo],
     ['recovery_bind', opt(BUP(1024, 'recovery-bind'))], ['recovery_bind_sig', SIGo],
     ['cp_authz', BUP(1024, 'cp-authz')], ['cp_authz_sig', SIG], ['cp_evidence', BUP(1024, 'cp-evidence')],
     ['device_intent', opt(BUP(2048, 'device-intent'))], ['sig_actor', SIGo], ['sig_new_device', SIGo]],
-  'import-item': [['bundle', opt(BUP(32768, 'bundle'))], ['device_bundle', opt(BUP(8192, 'device-bundle'))],
+  'import-item': [['bundle', opt(BUP(40960, 'bundle'))], ['device_bundle', opt(BUP(8192, 'device-bundle'))],
     ['cp_evidence', opt(BUP(1024, 'cp-evidence'))]],
-  'import-batch': [['items', L(BUP(56320, 'import-item'), 1, 64)]],
+  'import-batch': [['items', L(BUP(67584, 'import-item'), 1, 64)]],
   'legacy-batch': [['rows', A(S(101, 'legacyRow'), 1, 8192)]],
   committed: [['result', BUP(4096, 'result')], ['result_sig', SIG],
     ['device_result', opt(BUP(1024, 'device-result'))], ['device_result_sig', SIGo]],
   refused: [['request_id', S36V4], ['code', E(...REFUSALS)]],
   error: [['code', E(...ERRORS)]],
-  head: [['status', BUP(6144, 'signed')], ['latest_bundle', opt(BUP(32768, 'bundle'))],
+  head: [['status', BUP(6144, 'signed')], ['latest_bundle', opt(BUP(40960, 'bundle'))],
     ['device_status', BUP(2048, 'signed')]],
   'status-req': [['account_ids', A(S36, 1, 500)]],
-  'hold-req': [['bundles', L(BUP(32768, 'bundle'), 1, 16)]],
+  'hold-req': [['bundles', L(BUP(40960, 'bundle'), 1, 16)]],
   'pending-heads': [['account_ids', A(S36, 0, 500)], ['next', opt(S36)]],
   signer: [['realm_id', S36], ['product_root_gen', U], ['delegation_serial', U1], ['restore_epoch', U],
     ['reconciled', U01], ['max_commit_id', U], ['held_count', U], ['legacy_sealed', U01],
@@ -235,20 +244,21 @@ export const LAYOUTS = {
     ['cp_evidence', BUP(1024, 'cp-evidence')]],
   'device-committed': [['device_bundle', BUP(8192, 'device-bundle')]],
   'chain-head': [['realm_id', S36], ['account_id', S36], ['head_result', opt(BUP(4096, 'result'))],
-    ['fix', opt(BUP(6144, 'signed'))], ['active_ek_spki', opt(EKSPKI)], ['active_ek_generation', U],
+    ['fix', opt(BUP(6144, 'signed'))], ['fix_pending', opt(BUP(6144, 'signed'))], ['active_ek_spki', opt(EKSPKI)], ['active_ek_generation', U],
     ['pending_ek_spki', opt(EKSPKI)], ['pending_ek_generation', U], ['pending_recovery_key', opt(P97)],
     ['seq_index', L(S(129, 'seqRec'), 0, INF)], ['root_index', A(S(208, 'rootRec'), 0, INF)],
     ['ek_index', A(D48, 0, INF)], ['recover_index', A(S(81, 'recoverRec'), 0, INF)]],
   'device-head': [['realm_id', S36], ['account_id', S36], ['self_device_id', opt(S36V4)],
     ['last_device_result', opt(BUP(1024, 'device-result'))], ['device_set', opt(BUP(4608, 'device-set'))],
     ['chain_head_digest', D48], ['admitted_by', A(S(73, 'admittedRec'), 0, 11)],
-    ['secrets', L(S(946, 'secretsRec'), 0, INF)]],
+    ['secrets', L(S(946, 'secretsRec'), 0, INF)], ['status_as_of_ms', U]],
 };
 
 export const CAPS = {
   anchors: 1024, signed: 6144, 'device-set': 4608, 'device-wrap': 6144, 'device-intent': 2048,
-  'device-bundle': 8192, 'device-history': 180224, 'recovery-bind': 1024, 'relay-recover': 10278,
-  'device-result': 1024, 'device-secrets': 4080, trust: 2097152, 'chain-head': 16777216, 'device-head': 16777216,
+  'device-bundle': 8192, 'device-history': 180224, 'recovery-bind': 1024, 'relay-recover': 24576,
+  'device-result': 1024, 'device-secrets': 4080, trust: 2097152, bundle: 40960, submit: 32768, 'chain-head': 16777216, 'device-head': 16777216,
+  'grant-manifest': 393216,
 };
 
 const b64Len = (n) => Math.ceil(n / 3) * 4;
@@ -285,6 +295,7 @@ const exact = (s, n) => {
 // (webcrypto); decode checks it, encode checks the shape.
 const STRCHK = {
   version: (s) => { if (!/^[1-9][0-9]{0,3}$/.test(s)) throw new Malformed('version'); },
+  cap: (s) => { if (!/^[a-z0-9][a-z0-9._-]{0,31}$/.test(s)) throw new Malformed('capability'); },
   legacyRow: (s) => { const p = parts(s, 2); if (!isUUID(p[0])) throw new Malformed('legacy row'); exact(p[1], 48); },
   seqRec: (s) => { const p = parts(s, 2); exact(p[0], 48); if (p[1] !== '') exact(p[1], 48); },
   rootRec: (s) => {
@@ -381,6 +392,10 @@ function writeValue(k, x, name) {
 // Cross-position rules the design of record names malformed and that read
 // only the message's own positions (the plan's A1 list).
 const CROSS = {
+  'ek-binding': (v) => {
+    if (v.ek_alg !== 'rsa-oaep-4096-sha256') throw new Malformed('ek_alg');
+    checkEkSpkiTemplate(v.ek_public_key);
+  },
   signed: (v) => {
     const want = utf8(`["${PREFIX}",1,"${v.type}",`);
     if (!equalBytes(v.msg.subarray(0, want.length), want)) throw new Malformed('signed type is not msg[2]');
@@ -414,6 +429,18 @@ const CROSS = {
     if (!slot && hasKey) throw new Malformed('slot key without digest');
     if (slot && !hasKey && !bound) throw new Malformed('pending unbind without a bound key');
     if (hasKey && equalBytes(v.replacement_key, v.recovery_key)) throw new Malformed('refresh to the bound key');
+  },
+  // delivered and withheld partition eligible. Each list is already strictly
+  // ascending, so equal sizes and every eligible member in exactly one of the
+  // two decide both rules.
+  'grant-manifest': (v) => {
+    if (v.withheld.length + v.delivered.length !== v.eligible.length) throw new Malformed('grant-manifest partition');
+    const w = new Set(v.withheld);
+    const d = new Set(v.delivered);
+    for (const e of v.eligible) {
+      if (w.has(e) && d.has(e)) throw new Malformed('grant-manifest overlap');
+      if (!w.has(e) && !d.has(e)) throw new Malformed('grant-manifest partition');
+    }
   },
   'recovery-bind': (v) => {
     if (v.escrow_public_key.length > 0 && equalBytes(v.escrow_public_key, v.recovery_key)) {
@@ -731,6 +758,7 @@ async function devString(mature) {
 const GEN = {
   dev: (max) => devString(max ? MAX_SAFE : 1),
   version: async (max, i) => String(max ? 1000 + i : 1 + i),
+  cap: async (max, i) => (max ? String(i).padStart(32, 'a') : `cap${i}`),
   legacyRow: async (_max, i) => `${String(i).padStart(8, '0')}-0000-4000-8000-${String(i).padStart(12, '0')}.${b64e(rnd(48))}`,
   seqRec: async (max) => `${b64e(rnd(48))}.${max ? b64e(rnd(48)) : ''}`,
   rootRec: async (max) => `${b64e(rnd(48))}.${b64e(await nextPoint())}.${max ? 'continuity' : 'initial'}`,
@@ -753,7 +781,7 @@ async function sampleScalar(k, mode, i) {
     }
     case 'b': {
       if (k.chk === 'point') return nextPoint();
-      if (k.chk === 'ekspki') return (await ek()).spki;
+      if (k.chk === 'ekspki' || k.chk === 'ekkey') return (await ek()).spki;
       const cap = k.upTo ?? Math.max(...k.sizes);
       if (max) return rnd(cap);
       if (mode === 'typical' && k.hold) return typicalBytes(k.hold);
@@ -776,6 +804,12 @@ async function sampleField(k, opts) {
 
 // FIXUP makes typical values meaningful and keeps the A1 cross rules true.
 const FIXUP = {
+  'grant-manifest': async (v, opts) => {
+    if (opts.count === 'typical') v.eligible = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    v.eligible.sort(cmp);
+    v.withheld = opts.count === 'typical' ? [v.eligible[1]] : [];
+    v.delivered = v.eligible.filter((e) => !v.withheld.includes(e));
+  },
   signed: async (v, opts) => {
     if (opts.item === 'max') {
       v.type = 'delegation';
@@ -1005,6 +1039,21 @@ async function arraysAndEvidence(ctx) {
   await ctx.neg('neg/delegation/version-0', 'delegation', encodeRaw('delegation', dv, { accepted_versions: '["0"]' }));
   await ctx.neg('neg/delegation/version-10000', 'delegation', encodeRaw('delegation', dv, { accepted_versions: '["10000"]' }));
   await ctx.neg('neg/delegation/scope-device-status', 'delegation', encodeRaw('delegation', dv, { scope: '["device-status"]' }));
+  // scope is a<e>[1..16]: all 16 values, the reserved rotate_dkx included,
+  // are admitted; 17 items are over the count. The enum has 16 values, so a
+  // 17th item is always a duplicate as well (either rule refuses it).
+  await ctx.pos('pos/delegation/scope-all-16', 'delegation', encode('delegation', { ...dv, scope: [...SCOPE] }));
+  await ctx.pos('pos/delegation/scope-reserved-op-only', 'delegation', encode('delegation', { ...dv, scope: ['rotate_dkx'] }));
+  await ctx.neg('neg/delegation/scope-17', 'delegation', encodeRaw('delegation', dv,
+    { scope: `[${[...SCOPE, 'status'].sort(cmp).map((x) => `"${x}"`).join(',')}]` }));
+  // required_caps (§4.7): a<s≤32 matching [a-z0-9][a-z0-9._-]{0,31}>[0..4].
+  await ctx.pos('pos/delegation/required-caps-grammar', 'delegation',
+    encode('delegation', { ...dv, required_caps: ['a', 'b.c', 'd-e', 'f_g9'] }));
+  for (const [name, caps] of [['over-count', '["a","b","c","d","e"]'], ['33-chars', `["${'a'.repeat(33)}"]`],
+    ['uppercase', '["Upgrade"]'], ['leading-dot', '[".a"]'], ['empty-string', '[""]'], ['unsorted', '["b","a"]'],
+    ['duplicate', '["a","a"]']]) {
+    await ctx.neg(`neg/delegation/required-caps-${name}`, 'delegation', encodeRaw('delegation', dv, { required_caps: caps }));
+  }
   const ev = await buildValues('cp-evidence', TYPICAL);
   await ctx.pos('pos/cp-evidence/all-14-factors', 'cp-evidence', encode('cp-evidence', { ...ev, factors: [...FACTORS] }));
   await ctx.neg('neg/cp-evidence/backup-email-recovery', 'cp-evidence', encodeRaw('cp-evidence', ev, { factors: '["backup-email-recovery"]' }));
@@ -1032,6 +1081,25 @@ async function base64AndKeys(ctx) {
     await ctx.neg(`neg/anchors/point-${n}`, 'anchors', encodeRaw('anchors', av, { primary_a: `"${b64e(b)}"` }));
   }
 
+  // grant-manifest set rules (pos/grant-manifest/typical comes from everyLayout:
+  // one withheld member, two delivered). Every vector stays a few members long;
+  // the member bound and the 384 KiB cap are checked in Go and vitest.
+  const gm = await buildValues('grant-manifest', TYPICAL);
+  const [m0, m1, m2] = gm.eligible;
+  const ids = (xs) => `[${xs.map((x) => `"${x}"`).join(',')}]`;
+  await ctx.pos('pos/grant-manifest/all-delivered', 'grant-manifest',
+    encode('grant-manifest', { ...gm, withheld: [], delivered: gm.eligible }));
+  await ctx.neg('neg/grant-manifest/overlap', 'grant-manifest',
+    encodeRaw('grant-manifest', gm, { withheld: ids([m1]), delivered: ids([m0, m1]) }));
+  await ctx.neg('neg/grant-manifest/union-mismatch', 'grant-manifest',
+    encodeRaw('grant-manifest', gm, { withheld: ids([m1]), delivered: ids([m0]) }));
+  await ctx.neg('neg/grant-manifest/unsorted', 'grant-manifest',
+    encodeRaw('grant-manifest', gm, { eligible: ids([m2, m1, m0]), withheld: ids([m1]), delivered: ids([m0, m2]) }));
+  // The cap is over CAP_VECTOR_BUDGET, so the CAPS loop skips it; a run of 'A's
+  // is cheap to store and pins the new cap in both implementations.
+  await ctx.neg('neg/grant-manifest/cap-plus-one', 'grant-manifest',
+    new Uint8Array(CAPS['grant-manifest'] + 1).fill(65));
+
   const bv = await buildValues('bundle', TYPICAL);
   await ctx.neg('neg/bundle/sig-95', 'bundle', encodeRaw('bundle', bv, { result_sig: `"${b64e(rnd(95))}"` }));
   await ctx.neg('neg/bundle/sig-97', 'bundle', encodeRaw('bundle', bv, { result_sig: `"${b64e(rnd(97))}"` }));
@@ -1042,6 +1110,13 @@ async function base64AndKeys(ctx) {
   for (const [n, b] of await badSpkis()) {
     await ctx.neg(`neg/ek-binding/spki-${n}`, 'ek-binding', encodeRaw('ek-binding', ekv, { ek_public_key: `"${b64e(b)}"` }));
   }
+  // ek_public_key is b≤8192, sized by ek_alg: an rsa-oaep-4096-sha256 key is the
+  // exact 550-byte SPKI, so a key at the position cap is malformed by the alg rule.
+  const ekPad = (n) => concat(ekv.ek_public_key, new Uint8Array(n - ekv.ek_public_key.length));
+  await ctx.neg('neg/ek-binding/rsa-key-at-position-cap', 'ek-binding',
+    encodeRaw('ek-binding', ekv, { ek_public_key: `"${b64e(ekPad(8192))}"` }));
+  await ctx.neg('neg/ek-binding/key-over-position-cap', 'ek-binding',
+    encodeRaw('ek-binding', ekv, { ek_public_key: `"${b64e(ekPad(8193))}"` }));
 
   const iv = await buildValues('intent', TYPICAL);
   await ctx.neg('neg/intent/request-id-v1', 'intent', encodeRaw('intent', iv, { request_id: '"6ba7b810-9dad-11d1-80b4-00c04fd430c8"' }));
@@ -1158,11 +1233,12 @@ async function ledger(ctx) {
 async function heads(ctx) {
   const realm = crypto.randomUUID();
   const account = crypto.randomUUID();
-  const chain = (o) => encode('chain-head', { realm_id: realm, account_id: account, head_result: E0, fix: E0,
+  const chain = (o) => encode('chain-head', { realm_id: realm, account_id: account, head_result: E0, fix: E0, fix_pending: E0,
     active_ek_spki: E0, active_ek_generation: 0, pending_ek_spki: E0, pending_ek_generation: 0, pending_recovery_key: E0,
     seq_index: [], root_index: [], ek_index: [], recover_index: [], ...o });
   const devHead = async (ch, o) => encodeRaw('device-head', { realm_id: realm, account_id: account, self_device_id: '',
-    last_device_result: E0, device_set: E0, chain_head_digest: await sha384(ch), admitted_by: [], secrets: [], ...o }, {});
+    last_device_result: E0, device_set: E0, chain_head_digest: await sha384(ch), admitted_by: [], secrets: [],
+    status_as_of_ms: 0, ...o }, {});
   const pushHead = async (name, dh, ch, ok) => {
     let accepted;
     try {
@@ -1181,6 +1257,8 @@ async function heads(ctx) {
   await ctx.pos('pos/chain-head/genesis', 'chain-head', genesis);
   await pushHead('pos/device-head/genesis-monitor', await devHead(genesis, {}), genesis, true);
   await pushHead('pos/device-head/genesis-own', await devHead(genesis, { self_device_id: crypto.randomUUID() }), genesis, true);
+  // The ledger floor: the as_of of the last device-status verified.
+  await pushHead('pos/device-head/status-as-of', await devHead(genesis, { status_as_of_ms: T0 + DAY }), genesis, true);
 
   const root = await nextPoint();
   const { spki } = await ek();
@@ -1192,6 +1270,8 @@ async function heads(ctx) {
     seq_index: [`${b64e(rnd(48))}.`, seqRec], root_index: [rootRec], ek_index: [rnd(48)],
     recover_index: [recRec, `10.${b64e(rnd(48))}`] });
   await ctx.pos('pos/chain-head/records-at-caps', 'chain-head', caps);
+  await ctx.pos('pos/chain-head/both-fix-slots', 'chain-head',
+    chain({ head_result: ctx.typical.result, fix: ctx.typical.signed, fix_pending: ctx.typical.signed }));
   const ct = text(caps);
   await ctx.neg('neg/chain-head/seq-record-over', 'chain-head', raw(ct.replace(`"${seqRec}"`, `"${seqRec}A"`)));
   await ctx.neg('neg/chain-head/root-record-over', 'chain-head', raw(ct.replace(`"${rootRec}"`, `"${rootRec}A"`)));
@@ -1528,7 +1608,7 @@ export const VERDICT = Object.fromEntries([
     'chain_gap', 'head_mismatch', 'status_future', 'absent_unpinned', 'absent_after_cutover', 'absent_after_enrolled',
     'delegation_window', 'out_of_scope', 'status_superseded', 'realm_mismatch', 'device_status_mismatch', 'device_gap',
     'device_fork', 'device_rule', 'wrap_invalid'].map((r) => [r, 'withhold']),
-  ['trust_halt', 'halt'], ['sender_side', 'refuse-op'],
+  ['trust_halt', 'halt'], ['sender_side', 'refuse-op'], ['upgrade_required', 'refuse-op'],
 ]);
 
 export const A2_TYPES = ['chain', 'bundle-verify', 'device-ledger', 'device-wrap-open', 'apply-device-op', 'normalize',
@@ -1576,7 +1656,7 @@ export class Realm {
     r.gens = [await Realm.genKeys()];
     const g = r.gens[0];
     r.anchors = encode('anchors', { realm_id: r.id, primary_a: g.A.pt, primary_b: g.B.pt, recovery_a: g.RA.pt,
-      recovery_b: g.RB.pt });
+      recovery_b: g.RB.pt, root_gen: 0 });
     r.items = [];
     r.dels = [];
     if (o.delegate !== false) await r.delegate(o.del ?? {});
@@ -1603,7 +1683,7 @@ export class Realm {
       cp_tls_pins: o.pins ?? [rnd(48)],
       not_before_ms: o.nb ?? T0 - DAY, not_after_ms: o.na ?? T0 + 180 * DAY, scope: o.scope ?? [...SCOPE],
       accepted_versions: ['1'], tau_ms: o.tau ?? TAU, delta_ms: o.delta ?? DELTA, g_ms: o.g ?? GRACE,
-      cutover_at_ms: o.cutover ?? 0, ...(o.v ?? {}) };
+      cutover_at_ms: o.cutover ?? 0, required_caps: o.caps ?? [], ...(o.v ?? {}) };
     const msg = encode('delegation', v);
     const g = o.keys ?? this.gens[gen];
     const signed = encode('signed', { type: 'delegation', msg, sig_a: await wSign(o.signA ?? g.A, msg),
@@ -1962,7 +2042,7 @@ export class Account {
     a.pin = o.pin ? (await legacy()).pin : E0;
     a.s = { seq: 0, entry: E0, state: 'absent', prior: '', susp: [], root: null, rr: 0, ek: E0, ekGen: 0, pend: null,
       pendEk: E0, pendGen: 0, pinRev: 0, rg: 0, anb: 0, assurance: '', issued: 0, op: '', seg: '', recKey: null };
-    a.h = { realm_id: realm.id, account_id: a.id, head_result: E0, fix: E0, active_ek_spki: E0, active_ek_generation: 0,
+    a.h = { realm_id: realm.id, account_id: a.id, head_result: E0, fix: E0, fix_pending: E0, active_ek_spki: E0, active_ek_generation: 0,
       pending_ek_spki: E0, pending_ek_generation: 0, pending_recovery_key: E0, seq_index: [], root_index: [],
       ek_index: [], recover_index: [] };
     a.clock = T0;
@@ -2156,6 +2236,7 @@ export class Account {
       ? (await decode('recovery-bind', bindB)).recovery_key : E0;
     h.head_result = resultB;
     h.fix = E0;
+    h.fix_pending = E0;
   }
 
   // status signs the effective state at as_of (R5): pending while held or
@@ -2360,6 +2441,7 @@ export async function jsApply(S0, inp, issued, delta) {
   APPLY_LOG?.push({ S0: cloneS(S0), inp: { ...inp, head: { ...inp.head } }, issued, delta });
   const S = cloneS(S0);
   const no = (refusal) => ({ S: null, refusal });
+  if (inp.op === 'rotate_dkx') return no('malformed_for_op'); // reserved (§4.7): never applied
   let B = null;
   if (['bind_recovery', 'cancel_recovery_bind', 'recover'].includes(inp.op)) {
     try {
@@ -2754,7 +2836,7 @@ Account.prototype.effectiveSet = function (st, o = {}) {
 
 Account.prototype.genesisDeviceHead = async function (self = this.L.self) {
   return encode('device-head', { realm_id: this.r.id, account_id: this.id, self_device_id: self, last_device_result: E0,
-    device_set: E0, chain_head_digest: await sha384(this.heads[0]), admitted_by: [], secrets: [] });
+    device_set: E0, chain_head_digest: await sha384(this.heads[0]), admitted_by: [], secrets: [], status_as_of_ms: 0 });
 };
 
 // statusR4Of reads the positions R4's retention rule compares from a signed
@@ -2769,36 +2851,48 @@ function statusR4Of(signedB) {
     asOf: f('as_of_ms') };
 }
 
-// retainedFix is R4's retention rule (Go keepsFix, chain.go; red-team RT-1,
-// RT-1b; DoR:642, :738, :2106): the fix a raw pending head keeps when statusB,
-// verified against it, meets the fix prevB it already holds. An activation
-// fix gives way only to an earlier activation (a held or pending status, or a
-// later activation, never replaces it); an activation replaces a pending fix
-// (RT-1c: that fix's H_pend range is lost); of two pending fixes the newer
-// stays; a fix naming another head, or none, gives way. R5 makes a status
-// pending exactly when held or as_of < its anb.
-function retainedFix(prevB, statusB) {
-  if (!prevB?.length) return statusB;
-  const o = statusR4Of(prevB);
+// retainedFixes is R4's retention rule over the chain head's two slots (Go
+// keepsActivationFix and keepsPendingFix, chain.go; DoR:642, :738, :2106):
+// statusB, verified against a raw pending head, meets the fixes it holds.
+// The activation slot (fix) keeps the earliest activation: only an earlier
+// activation replaces it, and a held or pending status never reaches it. The
+// pending slot (fix_pending) keeps the newest effectively pending status, held
+// or not (decision A8), and an activation never reaches it. A fix naming
+// another head, of the other kind, or none, gives way to a status of its
+// slot's kind. R5 makes a status pending exactly when held or as_of < its anb.
+function retainedFixes(prev, statusB) {
   const s = statusR4Of(statusB);
-  if (o.seq !== s.seq || o.entry !== s.entry) return statusB;
   const act = (x) => !(x.held === 1 || x.asOf < x.anb);
-  if (act(o)) return act(s) && s.asOf < o.asOf ? statusB : prevB;
-  if (act(s)) return statusB;
-  return o.asOf >= s.asOf ? prevB : statusB;
+  const names = (b) => {
+    if (!b?.length) return null;
+    const o = statusR4Of(b);
+    return o.seq === s.seq && o.entry === s.entry ? o : null;
+  };
+  let { fix, fix_pending } = prev;
+  if (act(s)) {
+    const o = names(fix);
+    if (!o || !act(o) || s.asOf < o.asOf) fix = statusB;
+  } else {
+    const o = names(fix_pending);
+    if (!o || act(o) || o.asOf < s.asOf) fix_pending = statusB;
+  }
+  return { fix, fix_pending };
 }
 
 // expectedChainHead is the head VerifyChain persists: a raw-pending head
-// keeps a verified status as its fix under R4's retention rule (retainedFix).
-// o.prevFix is the fix the head the call starts from holds (default the
-// model head's own, which a result always empties): a call that verifies a
-// result drops it, since it named the previous head (§2.12, V3-10).
+// keeps a verified status in its fix slots under R4's retention rule
+// (retainedFixes). o.prevFix and o.prevFixPending are the fixes the head the
+// call starts from holds (default the model head's own, which a result always
+// empties): a call that verifies a result drops them, since they named the
+// previous head (§2.12, V3-10).
 Account.prototype.expectedChainHead = function (statusB, o = {}) {
   if (this.L.indexAhead) {
     throw new Error('generator bug: a private op activated a pending head that no verified result records (§2.12, A8)');
   }
-  const fix = this.s.state === 'pending' ? retainedFix(o.prevFix ?? this.h.fix, statusB) : E0;
-  return encode('chain-head', { ...this.h, fix });
+  const slots = this.s.state === 'pending'
+    ? retainedFixes({ fix: o.prevFix ?? this.h.fix, fix_pending: o.prevFixPending ?? this.h.fix_pending }, statusB)
+    : { fix: E0, fix_pending: E0 };
+  return encode('chain-head', { ...this.h, ...slots });
 };
 
 // o.chain pairs it with a chain-head the caller supplies: after a private op
@@ -2812,7 +2906,7 @@ Account.prototype.expectedDeviceHead = async function (statusB, o = {}) {
   return encode('device-head', { realm_id: this.r.id, account_id: this.id, self_device_id: o.self ?? this.L.self,
     last_device_result: this.L.lastResult, device_set: this.L.dseq ? encodeS(this.r.id, this.id, S) : E0,
     chain_head_digest: await sha384(chain), admitted_by: [...this.L.admitted].filter(([id]) => ids.has(id)).map(([id, by]) => `${id}.${by}`),
-    secrets: this.L.secrets });
+    secrets: this.L.secrets, status_as_of_ms: Math.max(o.prevAsOf ?? 0, st.as_of_ms) });
 };
 
 // ── 9. Verification vectors (PR-A2) ───────────────────────────────────────
@@ -2841,7 +2935,7 @@ async function chainVec(ctx, name, a, reason, o = {}) {
   await pushA2(ctx, { name, type: 'chain', anchors: b64e(o.anchors ?? a.r.anchors), trust: (o.items ?? a.r.items).map(b64e),
     hw: o.hw ?? HW0, prev_head: b64e(o.prevHead ?? a.heads[from]), bundles: (o.bundles ?? a.bundles.slice(from)).map(b64e),
     bytes_b64: b64e(status), fix: '', mem: o.mem ?? a.mem(), now_ms: o.now ?? a.clock + 2_000, use: o.use ?? 'new-secret',
-    expect: expectOf(reason, o.head ? { head_b64: b64e(a.expectedChainHead(status, { prevFix: o.prevFix })) } : {}) });
+    expect: expectOf(reason, o.head ? { head_b64: b64e(a.expectedChainHead(status, { prevFix: o.prevFix, prevFixPending: o.prevFixPending })) } : {}) });
 }
 
 async function bundleVec(ctx, name, a, reason, bundle, o = {}) {
@@ -2976,6 +3070,9 @@ async function trustVectors(ctx) {
   const av = await decode('anchors', a.r.anchors);
   await chainVec(ctx, 'trust/t1/anchors-two-keys-equal', a, 'malformed',
     { from: 1, anchors: encode('anchors', { ...av, recovery_b: av.primary_a }) });
+  // root_gen is a seam: v1 trust construction admits only generation 0.
+  await chainVec(ctx, 'trust/t1/anchors-root-gen-1', a, 'malformed',
+    { from: 1, anchors: encode('anchors', { ...av, root_gen: 1 }) });
 
   a = await enrolled();
   const d1 = await decode('signed', a.r.items[0]);
@@ -2998,6 +3095,34 @@ async function trustVectors(ctx) {
     const b = await enrolled();
     await b.r.delegate({ serial: 2, ...(await mk()) });
     await chainVec(ctx, `trust/key-separation/${name}`, b, 'delegation_unknown', { from: 1 });
+  }
+  // required_caps (§4.7): a v1 verifier knows no capability, so a status under
+  // a delegation that lists one refuses a new secret; history still reads.
+  for (const [name, caps, reason, use] of [['required-caps-empty', [], 'ok', 'new-secret'],
+    ['required-caps-unknown', ['x'], 'upgrade_required', 'new-secret'],
+    ['required-caps-unknown-history', ['x'], 'ok', 'history']]) {
+    const b = await enrolled();
+    await b.r.delegate({ serial: 2, caps });
+    await chainVec(ctx, `trust/${name}`, b, reason, { from: 1, use });
+  }
+  // upgrade_required is decided on the delegation T6 selected, before
+  // freshness and the state verdict, so it wins over a stale, future, held or
+  // pin-changed status. Each control is the same status under no capability.
+  const capsOver = [
+    ['stale', 'status_stale_tau', async (b) => ({ now: b.clock + TAU + 5_000 })],
+    ['future', 'status_future', async (b) => ({ now: b.clock - EPS - 5_000 })],
+    ['pin-changed', 'pin_changed', async (b) => ({ mem: b.mem({ pin: b64e(rnd(48)) }) })],
+    ['held', 'held', async (b) => {
+      await b.op('replace_root');
+      return { st: { held: 1 } };
+    }],
+  ];
+  for (const [name, under, mk] of capsOver) {
+    for (const [caps, reason, tag] of [[['x'], 'upgrade_required', 'unknown'], [[], under, 'none']]) {
+      const b = await enrolled();
+      await b.r.delegate({ serial: 2, caps });
+      await chainVec(ctx, `trust/required-caps-${tag}-over-${name}`, b, reason, { from: 1, ...(await mk(b)) });
+    }
   }
   a = await enrolled();
   await a.r.delegate({ serial: 2, rsk: a.r.dels[0].rsk });
@@ -3100,16 +3225,16 @@ async function seqZeroPinVectors(ctx) {
   // its fix: A0 admits no enroll_existing (§2.9 rows 2-3 start from Ap), so a
   // status pin this caller's first sight never judged cannot make a pending
   // head verify as continuity (V3-05).
-  await bundleVec(ctx, 'pin/seq0/bundle-fix-supplies-no-pin', a, 'transition_invalid', a.bundles[0],
+  await bundleVec(ctx, 'pin/seq0/bundle-fix-supplies-no-pin', a, 'pin_changed', a.bundles[0],
     { prevHead: a.heads[0], fix: genesisStatus });
   await chainVec(ctx, 'pin/seq0/chain-first-contact-takes-the-status-pin', a, 'ok', { mem: a.mem({ pin: '' }) });
-  await chainVec(ctx, 'pin/seq0/chain-under-another-first-sight-pin', a, 'transition_invalid',
+  await chainVec(ctx, 'pin/seq0/chain-under-another-first-sight-pin', a, 'pin_changed',
     { mem: a.mem({ pin: b64e(rnd(48)) }) });
 
   a = await Account.create(realm, { pin: true });
   const genesis = a.heads[0];
   const b = await a.op('enroll_existing', { pop: true, dry: true });
-  await bundleVec(ctx, 'pin/seq0/bundle-without-a-fix-knows-no-pin', a, 'transition_invalid', b, { prevHead: genesis });
+  await bundleVec(ctx, 'pin/seq0/bundle-without-a-fix-knows-no-pin', a, 'pin_changed', b, { prevHead: genesis });
   await bundleVec(ctx, 'pin/seq0/bundle-fix-forged', a, 'bad_signature', b,
     { prevHead: genesis, fix: await a.status({ key: await wKey() }) });
   const stranger = await Account.create(realm, { pin: true });
@@ -3118,8 +3243,24 @@ async function seqZeroPinVectors(ctx) {
 
   const u = await Account.create(realm);
   const injected = await u.op('erase', { dry: true, mutResult: (r) => { r.legacy_ek_digest = rnd(48); } });
-  await bundleVec(ctx, 'pin/seq0/injected-pin-on-erase-from-a0', u, 'transition_invalid', injected, { prevHead: u.heads[0] });
-  await chainVec(ctx, 'pin/seq0/chain-injected-pin-on-erase-from-a0', u, 'transition_invalid', { bundles: [injected] });
+  await bundleVec(ctx, 'pin/seq0/injected-pin-on-erase-from-a0', u, 'pin_changed', injected, { prevHead: u.heads[0] });
+  await chainVec(ctx, 'pin/seq0/chain-injected-pin-on-erase-from-a0', u, 'pin_changed', { bundles: [injected] });
+
+  // Every chain pin mismatch is pin_changed, compared once before R3, so two
+  // hypotheses cannot turn it into hypothesis_conflict.
+  const e = await Account.create(realm, { pin: true });
+  await e.op('enroll_existing', { pop: true });
+  const eAct = { st: { asOf: e.s.anb + 1_000 }, now: e.s.anb + 2_000 };
+  await bundleVec(ctx, 'pin/chain-mismatch-two-hypotheses-is-pin-changed', e, 'pin_changed',
+    await e.fork().op('rotate_ek', { at: e.s.anb + 1_000, dry: true, mutResult: (x) => { x.legacy_ek_digest = rnd(48); } }));
+  await chainVec(ctx, 'pin/chain-mismatch-is-pin-changed', e, 'pin_changed',
+    { ...eAct, mem: e.mem({ pin: b64e(rnd(48)), acceptedPin: b64e(rnd(48)) }) });
+  // An accepted pin carries into enrolment (LD-28): the chain may carry it, and
+  // the member stays flagged unverified; history still reports pin_changed.
+  // The persisted head is the same under both uses.
+  const acc = e.mem({ pin: b64e(rnd(48)), acceptedPin: b64e(e.pin) });
+  await chainVec(ctx, 'pin/accepted-carries-into-enrolment', e, 'ok_accepted_pin', { ...eAct, mem: acc, head: true });
+  await chainVec(ctx, 'pin/accepted-history-is-pin-changed', e, 'pin_changed', { ...eAct, mem: acc, use: 'history', head: true });
 }
 
 // DoR §3.1 "Transitions" (rows 1–19; rows 20–22 are Tasks 17–18), the
@@ -3319,6 +3460,20 @@ async function replayAndHeadVectors(ctx) {
     await q.fork().op('rotate_ek', { at: q.s.anb + 1_000, dry: true }), { prevHead: before, fix });
   await bundleVec(ctx, 'r4/fix-keeps-h-pend', q, 'ok',
     await q.fork().op('replace_root', { at: q.s.anb + 1_000, noActivate: true, dry: true }), { prevHead: before, fix });
+  // R4's two slots: a held fix at T1 stays in fix_pending beside a later
+  // activation fix at T2, so H_act stays ruled out for issued <= T1 (with one
+  // slot the activation replaced the held fix and admitted H_act).
+  const laterAct = await q.status({ asOf: q.s.anb + 6_000 });
+  const bothHead = q.expectedChainHead(laterAct, { prevFix: E0, prevFixPending: fix });
+  await bundleVec(ctx, 'r4/pending-fix-kept-beside-activation-fix', q, 'hypothesis_conflict',
+    await q.fork().op('rotate_ek', { at: q.s.anb + 1_000, dry: true }), { prevHead: bothHead });
+  // A newer held status replaces an older non-held pending fix in fix_pending
+  // (decision A8: held or not, the newer stays) and leaves fix empty.
+  const olderPend = await q.status({ asOf: q.s.anb - 60_000 });
+  const newerHeld = await q.status({ held: 1, asOf: q.s.anb + 2_000 });
+  await chainVec(ctx, 'r4/held-fix-fills-pending-slot', q, 'held', { from: q.bundles.length,
+    prevHead: q.expectedChainHead(olderPend, { prevFix: E0, prevFixPending: E0 }), prevFix: E0, prevFixPending: olderPend,
+    status: newerHeld, now: statusR4Of(newerHeld).asOf + 1_000, head: true });
 
   // R1: issued_at_ms is non-decreasing, so an equal value is admitted.
   const e = await enrolled({ realm });
@@ -3476,6 +3631,18 @@ async function recoveryVectors(ctx) {
     { binding: first, recoverySigner: fresh, mutB: (b) => { b.recovery_key = fresh.pt; }, dry: true }, 'transition_invalid');
   await a.bindRecovery({ wait: 'now', key: first.key });
   await step(ctx, 'neg/proof/6-key-burned-by-an-activated-recover', a, 'recover', { dry: true }, 'transition_invalid');
+
+  // E3-06: recover n is still raw pending, and n+1, issued at its
+  // anb and built on H_act, replays n's own binding proof. Under H_pend the
+  // key is not burned, but the result is H_act's post-state, so checkPost
+  // refuses it; R3 selects H_act, and check 6 runs on the selected head
+  // afterwards and refuses the burned key: transition_invalid, never
+  // hypothesis_conflict.
+  const e306 = await bound();
+  const e306Bind = e306.L.bound;
+  await e306.op('recover');
+  await step(ctx, 'neg/e3-06/recover-reuses-burned-key', e306, 'recover', { binding: e306Bind, at: e306.s.anb, dry: true },
+    'transition_invalid');
 
   // recover_index is ascending bytewise over its text, not numerically
   // (DoR:865, E3-07): recovers activated at seq 9 and then seq 11 persist as
@@ -3774,6 +3941,12 @@ async function deviceRuleVectors(ctx) {
   for (const [op, i] of firsts) {
     for (const [m, f] of Object.entries(muts)) await applyVec(ctx, `apply/${op}/${m}`, idsAt('apply', i), calls[i], f(calls[i].inp));
   }
+  // The reserved op (§4.7): its device-intent decodes, and step 6 refuses it
+  // on a set and head where the first unsuspend was admitted.
+  const di = await decode('device-intent', ctx.typical['device-intent']);
+  await ctx.pos('pos/device-intent/reserved-op', 'device-intent', encode('device-intent', { ...di, op: 'rotate_dkx' }));
+  const ui = firsts.get('unsuspend');
+  await applyVec(ctx, 'neg/device-op/reserved-op-refused', idsAt('apply', ui), calls[ui], { ...calls[ui].inp, op: 'rotate_dkx' });
   for (const [i, n] of norms.entries()) await normVec(ctx, `normalize/scenario/${pad2(i)}`, idsAt('norm', i), n.S0, n.f);
   // A pending device, a bound key and a slot, so every flag changes something.
   const ri = norms.findLastIndex((n) => n.S0.pending && n.S0.key.length && n.S0.rdig.length);
@@ -3947,16 +4120,20 @@ BUILDERS.push(intentForOpVectors);
 // erase keeps its pending device in the tombstone), DR9 (c) and C4-4 (decision
 // A10: a tie completes first). A vector whose chain verified carries the heads
 // VerifyDeviceLedger persists (o.heads; by default only for ok).
+// o.prevAsOf sets the genesis device head's persisted ledger floor
+// (status_as_of_ms), which the call never lowers.
 async function ledgerVec(ctx, name, a, reason, o = {}) {
   const status = o.status ?? (await a.status(o.st));
   const ds = o.deviceStatus ?? (await a.deviceStatus(status, o.ds));
   const dbs = o.dbundles ?? a.L.dbundles;
   const heads = o.heads ?? reason === 'ok';
+  let prevDev = await a.genesisDeviceHead(a.L.self);
+  if (o.prevAsOf) prevDev = encode('device-head', { ...(await decode('device-head', prevDev)), status_as_of_ms: o.prevAsOf });
   await pushA2(ctx, { name, type: 'device-ledger', anchors: b64e(a.r.anchors), trust: a.r.items.map(b64e), hw: HW0,
-    prev_head: b64e(a.heads[0]), prev_device_head: b64e(await a.genesisDeviceHead(a.L.self)), bundles: a.bundles.map(b64e),
+    prev_head: b64e(a.heads[0]), prev_device_head: b64e(prevDev), bundles: a.bundles.map(b64e),
     device_bundles: dbs.map(b64e), bytes_b64: b64e(status), device_status: b64e(ds), mem: a.mem(), now_ms: o.now ?? a.clock + 2_000,
     use: o.use ?? 'new-secret', expect: expectOf(reason, heads ? { head_b64: b64e(a.expectedChainHead(status)),
-      device_head_b64: b64e(await a.expectedDeviceHead(status)) } : {}) });
+      device_head_b64: b64e(await a.expectedDeviceHead(status, { prevAsOf: o.prevAsOf })) } : {}) });
 }
 
 // reattachLast replaces the account's last entry, an attached one, with the same
@@ -3983,6 +4160,12 @@ async function ledgerVectors(ctx) {
   const realm = await Realm.create({ del: { ops: [await wKey()] } });
   const a = await enrolled({ realm });
   await ledgerVec(ctx, 'ledger/genesis-device', a, 'ok');
+  // The ledger floor binds private entries only: an attached entry's issued_at
+  // is its result's, which R1 bounds, so a persisted floor more than ε past it
+  // still admits it (a private entry there is issued_bounds), and the floor
+  // stays where it was.
+  const enrolIssued = (await decode('result', (await decode('bundle', a.bundles[0])).result)).issued_at_ms;
+  await ledgerVec(ctx, 'ledger/floor-exempts-an-attached-entry', a, 'ok', { prevAsOf: enrolIssued + EPS + 1 });
   const firstRoot = a.s.root; // the root a back-dated entry would sign under (D-272)
   const { nd: d1 } = await a.addDevice({ at: a.clock + 60_000 });
   await a.addDevice({ at: a.clock + 60_000 });
@@ -4042,6 +4225,12 @@ async function ledgerVectors(ctx) {
   b = a.fork();
   await b.addDevice({ at: b.clock + 60_000, mutDi: (di) => { di.removed_device_ids = [d1.id]; } });
   await ledgerVec(ctx, 'ledger/add-device-uses-a-position-it-does-not', b, 'device_rule');
+  // §4.7: an RSK-signed entry naming the reserved op in its device-intent and
+  // device-result decodes, and the ledger refuses it (the for-op check is
+  // malformed_for_op on it, as jsApply is): never applied.
+  b = a.fork();
+  await b.addDevice({ at: b.clock + 60_000, mutDi: (di) => { di.op = 'rotate_dkx'; }, mutDr: (dr) => { dr.op = 'rotate_dkx'; } });
+  await ledgerVec(ctx, 'ledger/device-result-reserved-op-refused', b, 'device_rule');
   // DoR:413-414, :1305: an op with an actor device built on another private head
   // than the one its entry lands on, as a replayed device-intent is, is a device
   // rule failure on own devices (the authority's stale_device_seq, DoR:1449).
@@ -4248,10 +4437,12 @@ async function ledgerVec2(ctx, name, a, c1, reason, o = {}) {
   let heads = {};
   if (reason === 'ok') {
     // The second call starts from c1's persisted head, whose fix is the first
-    // call's status: R4's retention rule (retainedFix) decides which one stays.
-    const prevFix = (await decode('chain-head', c1.chain)).fix;
-    const chain = c1.raw.expectedChainHead(status, { prevFix });
-    heads = { head_b64: b64e(chain), device_head_b64: b64e(await a.expectedDeviceHead(status, { chain })) };
+    // call's status: R4's retention rule (retainedFixes) decides which ones stay.
+    const c1h = await decode('chain-head', c1.chain);
+    const chain = c1.raw.expectedChainHead(status, { prevFix: c1h.fix, prevFixPending: c1h.fix_pending });
+    // The floor is never lowered: the second call keeps the larger as_of.
+    const prevAsOf = (await decode('device-head', c1.device)).status_as_of_ms;
+    heads = { head_b64: b64e(chain), device_head_b64: b64e(await a.expectedDeviceHead(status, { chain, prevAsOf })) };
   }
   await pushA2(ctx, { name, type: 'device-ledger', anchors: b64e(a.r.anchors), trust: a.r.items.map(b64e), hw: HW0,
     prev_head: b64e(c1.chain), prev_device_head: b64e(c1.device), bundles: [],
@@ -4296,10 +4487,55 @@ async function ledgerAcrossCallsVectors(ctx) {
   await ledgerVec2(ctx, 'ledger/across-calls/replace-root-activated-then-a-delta-bind', pa, c1p, 'ok',
     { st: { asOf: pa.clock + 120_000 } });
 
+  // The ledger floor: the first call persists its device-status's
+  // as_of T as status_as_of_ms, and a later private entry issued more than ε
+  // before T is issued_bounds, on a raw pending head and on an active one
+  // (which retains no fix to carry an as_of). Issued at T − ε is the control.
+  // add_device needs an active head, so on the raw pending head T is past
+  // the anb: the entry takes the derived activation, and the first call's
+  // chain-head (a fork before it) stays raw.
+  // entry is the private op issued at `at` (add_device by default); o.held
+  // makes the first call's status held, so the raw head keeps it as its
+  // pending fix (fix_pending).
+  const floorAt = async (name, mk, back, reason, entry = (f, at) => f.addDevice({ at }), o = {}) => {
+    const f = await enrolled({ realm });
+    await mk(f);
+    const T = Math.max(f.clock, f.s.state === 'pending' ? f.s.anb : 0) + 600_000;
+    const c1f = await callOne(f, await f.status({ asOf: T, held: o.held ? 1 : 0 }), f.fork());
+    await entry(f, T - EPS - back);
+    await ledgerVec2(ctx, name, f, c1f, reason, { st: { asOf: T + 60_000 } });
+  };
+  const pendingHead = (f) => f.op('replace_root');
+  const activeHead = async () => {};
+  await floorAt('ledger/private-entry-below-status-as-of', pendingHead, 1, 'issued_bounds');
+  await floorAt('ledger/private-entry-at-status-as-of', pendingHead, 0, 'ok');
+  await floorAt('ledger/floor-on-active-head', activeHead, 1, 'issued_bounds');
+  await floorAt('ledger/floor-on-active-head-at-status-as-of', activeHead, 0, 'ok');
+  // The floor binds every private op: bind_recovery, and cancel_recovery_bind
+  // (sheet form, over a delta-wait slot still pending at T).
+  const bindAt = (f, at) => f.bindRecovery({ wait: 'now', at });
+  const slotted = async (f) => {
+    await f.bindRecovery({ wait: 'now' });
+    await f.bindRecovery({ wait: 'delta' });
+  };
+  const cancelAt = (f, at) => f.cancelRecoveryBind({ at });
+  await floorAt('ledger/floor-bind-recovery-below-status-as-of', activeHead, 1, 'issued_bounds', bindAt);
+  await floorAt('ledger/floor-bind-recovery-at-status-as-of', activeHead, 0, 'ok', bindAt);
+  await floorAt('ledger/floor-cancel-recovery-bind-below-status-as-of', slotted, 1, 'issued_bounds', cancelAt);
+  await floorAt('ledger/floor-cancel-recovery-bind-at-status-as-of', slotted, 0, 'ok', cancelAt);
+  // R4 in the ledger walk reads fix_pending too: the first call's status is
+  // held at T, past the anb, so the persisted raw head keeps it as its pending
+  // fix and H_act is ruled out for an event at or before T. add_device at
+  // T − ε needs the head active, so no hypothesis admits it (device_rule);
+  // private-entry-at-status-as-of (a status that is not held) is the control.
+  await floorAt('ledger/pending-fix-rules-out-activation-for-a-private-entry', pendingHead, 0, 'device_rule', undefined,
+    { held: true });
+
   // RT6-9 across calls: the first call's device-status showed the slot pending
   // at T1, past nb + g (the authority extended it, L.slotExt). A later entry
   // issued at or before T1 whose set shows the slot completed matches neither
-  // hypothesis that status leaves (device_rule).
+  // hypothesis that status leaves (device_rule). T1 is ε past the entry, the
+  // most the ledger floor lets a later private entry trail it.
   const q = await enrolled({ realm });
   await q.op('replace_root');
   const qRaw = q.fork();
@@ -4307,7 +4543,7 @@ async function ledgerAcrossCallsVectors(ctx) {
   await q.bindRecovery({ wait: 'delta' });
   q.L.slotExt = 3_600_000;
   const tc = q.L.S.nb + q.L.slotG;
-  const c1q = await callOne(q, await q.status({ asOf: tc + 600_000 }), qRaw);
+  const c1q = await callOne(q, await q.status({ asOf: tc + EPS }), qRaw);
   const early = q.fork();
   early.L.slotExt = 0;
   await early.addDevice({ at: tc });
@@ -4581,7 +4817,7 @@ async function stateVerdictVectors(ctx) {
 BUILDERS.push(stateVerdictVectors);
 
 // ── 9g. Fix retention, the trust's realm, the first-sight pin (PR-A2) ────
-// R4's retention rule (retainedFix; red-team RT-1, RT-1b): each r4/retain
+// R4's retention rule (retainedFixes; red-team RT-1, RT-1b): each r4/retain
 // vector starts from the head an earlier call persisted for a raw pending
 // head (fix = the earlier status) and verifies a later status alone, so its
 // expect.head_b64 pins which status the head keeps, in Go and Node alike.
@@ -4608,8 +4844,10 @@ async function fixRetentionVectors(ctx) {
     ['pending-then-older-pending', pend, await at(anb - 120_000), 'pending_from_active'],
   ];
   for (const [name, old, status, reason] of cases) {
-    await chainVec(ctx, `r4/retain/${name}`, p, reason, { from: p.bundles.length, prevHead: p.expectedChainHead(old),
-      prevFix: old, status, now: statusR4Of(status).asOf + 1_000, head: true });
+    const prevHead = p.expectedChainHead(old);
+    const ph = await decode('chain-head', prevHead);
+    await chainVec(ctx, `r4/retain/${name}`, p, reason, { from: p.bundles.length, prevHead,
+      prevFix: ph.fix, prevFixPending: ph.fix_pending, status, now: statusR4Of(status).asOf + 1_000, head: true });
   }
 
   const other = '11111111-1111-4111-8111-ffffffffffff';
@@ -4656,10 +4894,10 @@ async function main(argv) {
   }
   const { body, count, draws } = await buildSafeVectorFile();
   const bytes = Buffer.byteLength(body);
-  // 8 MiB, raised from the plan's 4 MiB by a recorded decision (PR-A2, 2026-10-09):
-  // the DoR's single committed path holds A2's full set. Over it, stop and report.
-  if (bytes > 8 * 1024 * 1024) {
-    throw new Error(`vectors.json would be ${bytes} bytes, over the 8 MiB budget: stop and report (PR-A2 contract doc, "As built")`);
+  // 12 MiB: room for larger key sizes and the vectors they add (contract doc,
+  // "As built"). The DoR's single committed path holds the full set. Over it, stop and report.
+  if (bytes > 12 * 1024 * 1024) {
+    throw new Error(`vectors.json would be ${bytes} bytes, over the 12 MiB budget: stop and report (PR-A2 contract doc, "As built")`);
   }
   writeFileSync(VECTORS_PATH, body);
   console.error(`wrote ${count} vectors in ${draws} draw(s); runtime-only boundaries: ${RUNTIME_ONLY.join(', ') || 'none'}`);

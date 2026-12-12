@@ -114,18 +114,77 @@ describe('gen.mjs codec (independent implementation of DoR §2.3–§2.6)', () =
   }, 30_000);
 
   it('computes the DoR worst cases independently of Go', () => {
-    expect(gen.maxLen('bundle')).toBe(24388);
-    expect(gen.maxLen('submit')).toBe(14963);
+    expect(gen.maxLen('bundle')).toBe(38040);
+    expect(gen.maxLen('submit')).toBe(28615);
     expect(gen.maxLen('device-submit')).toBe(7681);
-    expect(gen.maxLen('import-item')).toBe(56038);
+    expect(gen.maxLen('import-item')).toBe(66962);
     expect(gen.maxLen('device-set')).toBe(4087);
     expect(gen.maxLen('device-bundle')).toBe(7812);
     expect(gen.maxLen('device-history')).toBe(174921);
     expect(gen.maxLen('recovery-bind')).toBe(678);
-    expect(gen.maxLen('relay-recover')).toBe(10278);
+    expect(gen.maxLen('relay-recover')).toBe(23930);
     expect(gen.maxLen('device-secrets')).toBe(3866);
-    expect(Object.keys(gen.LAYOUTS)).toHaveLength(46);
+    expect(Object.keys(gen.LAYOUTS)).toHaveLength(47);
     expect(gen.FACTORS).toHaveLength(14);
+  });
+
+  it('holds the size reserves for larger keys: cap passes, cap + 1 is malformed', async () => {
+    const pos: [string, string, boolean, number][] = [
+      ['bundle', 'ek_binding', false, 12288], ['submit', 'ek_binding', false, 12288],
+      ['relay-recover', 'ek_binding', false, 12288], ['history', 'bundles', true, 40960],
+      ['query-resp', 'bundles', true, 40960], ['import-item', 'bundle', false, 40960],
+      ['head', 'latest_bundle', false, 40960], ['hold-req', 'bundles', true, 40960],
+      ['import-batch', 'items', true, 67584],
+    ];
+    for (const [tag, field, list, cap] of pos) {
+      const k = (gen.LAYOUTS as Record<string, [string, { t: string; upTo?: number; elem?: { upTo?: number }; k?: { upTo?: number } }][]>)[tag]
+        .find(([n]) => n === field)![1];
+      const upTo = list ? (k.elem ?? k.k)?.upTo : (k.upTo ?? k.k?.upTo);
+      expect(upTo, `${tag}.${field}`).toBe(cap);
+    }
+    for (const [tag, cap] of [['bundle', 40960], ['relay-recover', 24576], ['submit', 32768]] as const) {
+      expect(gen.capOf(tag)).toBe(cap);
+      expect(gen.maxLen(tag)).toBeLessThanOrEqual(cap);
+      await expect(gen.decode(tag, new Uint8Array(cap + 1))).rejects.toBeInstanceOf(gen.Malformed);
+    }
+    const scope = gen.LAYOUTS.delegation.find(([n]: [string]) => n === 'scope')![1] as { max?: number; maxN?: number };
+    expect(scope.max ?? scope.maxN).toBe(16);
+  });
+
+  // gmRaw writes a grant-manifest without the codec, so a test can build bytes that encode refuses.
+  const gmRaw = (v: Record<string, unknown>) => raw(JSON.stringify([gen.PREFIX, 1, 'grant-manifest', v.realm_id,
+    v.conversation_id, v.epoch, v.eligible, v.withheld, v.delivered]));
+
+  it('bounds the grant manifest: 5 000 members fit the cap, cap + 1 is malformed, sets must partition', async () => {
+    const ids = Array.from({ length: 5000 }, (_, i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`);
+    const m = { realm_id: id(), conversation_id: id(), epoch: gen.MAX_SAFE, eligible: ids,
+      withheld: ids.slice(0, 2500), delivered: ids.slice(2500) };
+    const b = gen.encode('grant-manifest', m);
+    expect(gen.capOf('grant-manifest')).toBe(393216);
+    expect(b.length).toBeLessThanOrEqual(393216);
+    expect(await gen.decode('grant-manifest', b)).toEqual(m);
+    // At the cap the body passes the length check and fails at parse; cap + 1 fails on length.
+    await expect(gen.decode('grant-manifest', new Uint8Array(393216).fill(65))).rejects.not.toThrow('length');
+    await expect(gen.decode('grant-manifest', new Uint8Array(393217).fill(65))).rejects.toThrow('length');
+    // Three full lists: a valid layout with invalid sets, over the cap, refused on length.
+    const full = gmRaw({ ...m, withheld: ids, delivered: ids });
+    expect(full.length).toBeGreaterThan(393216);
+    await expect(gen.decode('grant-manifest', full)).rejects.toThrow('length');
+    const few = ids.slice(0, 3);
+    const extra = `00000000-0000-4000-8000-${'9'.repeat(12)}`;
+    for (const [withheld, delivered, rule] of [
+      [few.slice(0, 1), few.slice(0, 2), 'overlap'],
+      [few.slice(0, 1), few, 'partition'],
+      [few.slice(0, 1), few.slice(1, 2), 'partition'],
+      [few.slice(0, 1), [few[1], extra], 'partition'],
+      [[], [], 'partition'],
+    ]) {
+      const v = { ...m, eligible: few, withheld, delivered };
+      expect(() => gen.encode('grant-manifest', v)).toThrow(rule);
+      await expect(gen.decode('grant-manifest', gmRaw(v))).rejects.toThrow(rule);
+    }
+    expect(() => gen.encode('grant-manifest', { ...m, eligible: [...ids, `00000000-0000-4000-8000-${'9'.repeat(12)}`],
+      delivered: [...ids.slice(2500), `00000000-0000-4000-8000-${'9'.repeat(12)}`] })).toThrow(gen.Malformed);
   });
 
   it('refuses non-boolean age-claim flags, which Go cannot express (%t)', () => {

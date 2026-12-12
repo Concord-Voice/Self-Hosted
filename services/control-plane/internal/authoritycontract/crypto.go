@@ -181,7 +181,9 @@ func checkPoint(b []byte) error  { _, err := ParsePoint(b); return err }
 func checkEKSPKI(b []byte) error { _, err := ValidateEKSPKI(b); return err }
 
 // kP97 is every b97 position: all of them are P-384 points (§2.4).
-// kEKSPKI is every b550 position: ek_public_key and legacy_spki.
+// kEKSPKI is every b550 position: legacy_spki and the chain head's EK slots.
+// ek-binding's ek_public_key is b≤8192 instead: ek_alg chooses its length and
+// parse (EKBinding.crossCheck).
 var (
 	kP97    = kB(97).withBin(checkPoint)
 	kEKSPKI = kB(550).withBin(checkEKSPKI)
