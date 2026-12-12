@@ -51,6 +51,15 @@ func mergeAnyRank(live, inactive int64) int64 {
 	return live | inactive
 }
 
+// A deny of Mute, Deafen or Move also removes the corresponding any-rank bit
+// at that layer. A later allow of the parent alone cannot restore the flag.
+func expandAnyRankDeny(deny Permission) Permission {
+	return deny | ((deny & (PermMuteMembers | PermDeafenMembers | PermMoveMembers)) << 15)
+}
+
+// SQL counterpart of expandAnyRankDeny, applied before aggregating override rows.
+const expandedChannelDenySQL = "(cpo.deny | (((cpo.deny >> 18) & 7) << 33))"
+
 // anyRankChanged is the sub-bits a write changes. Both arguments are merged
 // values, so a base permission toggled on or off changes nothing here.
 func anyRankChanged(requested, stored int64) Permission {

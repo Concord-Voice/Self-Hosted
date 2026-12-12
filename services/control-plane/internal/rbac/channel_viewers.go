@@ -92,7 +92,7 @@ func filterVisibleUserIDsForChannel(
 		role_overrides AS (
 			SELECT members.user_id,
 			       COALESCE(BIT_OR(cpo.allow), 0) AS role_allow,
-			       COALESCE(BIT_OR(cpo.deny), 0) AS role_deny
+			       COALESCE(BIT_OR(` + expandedChannelDenySQL + `), 0) AS role_deny
 			FROM members
 			LEFT JOIN member_roles mr
 			  ON mr.server_id = $1 AND mr.user_id = members.user_id
@@ -107,7 +107,7 @@ func filterVisibleUserIDsForChannel(
 		user_overrides AS (
 			SELECT members.user_id,
 			       COALESCE(BIT_OR(cpo.allow), 0) AS user_allow,
-			       COALESCE(BIT_OR(cpo.deny), 0) AS user_deny
+			       COALESCE(BIT_OR(` + expandedChannelDenySQL + `), 0) AS user_deny
 			FROM members
 			LEFT JOIN channel_permission_overrides cpo
 			  ON cpo.channel_id = (SELECT target.id FROM target)

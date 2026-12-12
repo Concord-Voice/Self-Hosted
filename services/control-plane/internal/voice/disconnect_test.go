@@ -86,6 +86,7 @@ func TestServerDisconnect_HierarchyBlocked(t *testing.T) {
 	w := ts.DoRequest("POST", voiceEnforcePath(serverID, target.ID, pathDisconnect),
 		nil, testhelpers.AuthHeaders(mover.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code, "disconnect enforces hierarchy (no ADR-0023 exception)")
+	assert.JSONEq(t, hierarchyBody, w.Body.String(), "Move held without its any-rank bit is the hierarchy refusal (A15)")
 	requireNoServerOutboxCommands(t, ts.DB)
 }
 
@@ -103,12 +104,12 @@ func TestServerDisconnect_TargetNotInVoice(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, w.Code)
 }
 
-// TestServerDisconnect_Self: the self-target guard does NOT apply to disconnect
-// (requireHierarchy=true path), but the owner disconnecting themselves still hits
-// the hierarchy check against themselves (CheckHierarchy passes for self) and a
-// exact registered session, so the owner CAN queue their own disconnect → 202. The relevant
-// security property is that a non-self moderator cannot exceed hierarchy; for self
-// the action is harmless. This documents durable acceptance for the self path.
+// TestServerDisconnect_Self: the session routes' self-target 400 does NOT apply
+// to disconnect. The owner ranks themselves at or above (VoiceRank, D-P8) and
+// has an exact registered session, so the owner CAN queue their own disconnect
+// → 202. A non-owner, non-Administrator actor ranks themselves RankSelf and is
+// refused with the hierarchy body (TestDisconnect_RankRule). This documents
+// durable acceptance for the owner's self path.
 func TestServerDisconnect_Self(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "dc_self_owner")

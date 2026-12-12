@@ -53,7 +53,7 @@ func TestEffectiveRoleValues_AdministratorRoleIgnoresOverrides(t *testing.T) {
 
 // TestEffectiveValues_ClientDraftFormula_Property pins what the client relies
 // on: the edited row is the last layer applied, so with_override is
-// always (without_override | allow) &^ deny, and neither value leaves the set.
+// always (without_override | allow) &^ expandAnyRankDeny(deny), and neither value leaves the set.
 // allow here is the live column the resolver reads; the wire's merged allow
 // is covered by TestEffectiveOverrides_ClientFormulaHoldsForEveryStoredRow.
 func TestEffectiveValues_ClientDraftFormula_Property(t *testing.T) {
@@ -75,7 +75,7 @@ func TestEffectiveValues_ClientDraftFormula_Property(t *testing.T) {
 		raw := nonAdmin()
 
 		without, with, ignored := effectiveUserValues(false, raw, o, set)
-		if ignored || without&^set != 0 || with&^set != 0 || (without|o.userAllow)&^o.userDeny != with {
+		if ignored || without&^set != 0 || with&^set != 0 || (without|o.userAllow)&^expandAnyRankDeny(o.userDeny) != with {
 			t.Fatalf("user case %d: raw=%d o=%+v set=%d -> without=%d with=%d ignored=%v",
 				i, raw, o, set, without, with, ignored)
 		}
@@ -83,7 +83,7 @@ func TestEffectiveValues_ClientDraftFormula_Property(t *testing.T) {
 		rolePerms := nonAdmin()
 		rowAllow, rowDeny := Permission(r.Int64())&set, Permission(r.Int64())&set
 		without, with, ignored = effectiveRoleValues(rolePerms, rowAllow, rowDeny, set)
-		if ignored || without&^set != 0 || with&^set != 0 || (without|rowAllow)&^rowDeny != with {
+		if ignored || without&^set != 0 || with&^set != 0 || (without|rowAllow)&^expandAnyRankDeny(rowDeny) != with {
 			t.Fatalf("role case %d: role=%d allow=%d deny=%d set=%d -> without=%d with=%d ignored=%v",
 				i, rolePerms, rowAllow, rowDeny, set, without, with, ignored)
 		}

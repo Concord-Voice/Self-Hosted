@@ -30,6 +30,8 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+## [0.4.1] - 2026-12-12
+
 Channel management can now be delegated on a single channel, and Administrator now holds every permission when editing roles. A voice channel's chat now uses its voice channel's permissions, so a member who cannot see the voice channel can no longer read the chat or get its key. The media plane uses the patched tar 8, and the service images get patched busybox and OpenSSL. When failed payments end a subscription, invoices billed after the first unpaid one are voided, and a past-due subscriber who cancels within 7 days of the first failed payment owes nothing.
 
 ### Added
@@ -61,6 +63,8 @@ Channel management can now be delegated on a single channel, and Administrator n
 - **Voice:** A member who leaves a server, or is kicked or banned, now gets their server mute, server deafen or timeout back on rejoin. A participant who leaves or is removed from a group DM gets their hard mute or hard deafen back when re-added. A mute or deafen stays until a moderator or group admin clears it, and a timeout still ends at its original time. Only departures after the upgrade are kept ([#573](https://github.com/Concord-Voice/Self-Hosted/pull/573)).
 
 ### Security
+
+- **Voice moderation:** Mute, Deafen and Move Members apply to members of equal or lower rank. Moderating someone above the actor requires the corresponding any-rank grant. Supported clients can display these controls in the role, voice-channel and category editors.
 
 - **Media Plane:** The development tooling now resolves `minimatch` to patched version 11.0.10 and no longer needs the stale override-range exceptions. This does not change server runtime dependencies or behavior.
 - **Dependencies:** The control plane and its container builders use Go 1.27.5 and `golang.org/x/net` v0.64.0. This fixes vulnerabilities in `net/http`, HTTP/2, `encoding/json` and `mime/multipart` that the control plane's code can reach ([GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037), [GO-2026-7038](https://pkg.go.dev/vuln/GO-2026-7038), [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039), [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049), [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051), [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052)).

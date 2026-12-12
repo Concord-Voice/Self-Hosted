@@ -376,7 +376,8 @@ func (r *Resolver) ResolveChannelPermissionsTx(
 func (r *Resolver) ConferrableChannelPermissionsTx(
 	ctx context.Context, tx *sql.Tx, serverID, userID string, channelIDs []string,
 ) (map[string]Permission, error) {
-	return r.conferrableChannelPermissions(ctx, tx, serverID, userID, channelIDs)
+	held, _, err := r.conferrableChannelPermissions(ctx, tx, serverID, userID, channelIDs)
+	return held, err
 }
 
 // conferrableChannelPermissions is ConferrableChannelPermissionsTx on any q.
@@ -386,39 +387,39 @@ func (r *Resolver) ConferrableChannelPermissionsTx(
 // ever refuses on the result.
 func (r *Resolver) conferrableChannelPermissions(
 	ctx context.Context, q rowsQuerier, serverID, userID string, channelIDs []string,
-) (map[string]Permission, error) {
+) (map[string]Permission, bool, error) {
 	serverID, userID, _, err := canonicalPermissionIDs(serverID, userID, "")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	canonicalChannelIDs := make([]string, 0, len(channelIDs))
 	for _, channelID := range channelIDs {
 		canonical, err := requestid.Canonical(channelID)
 		if err != nil {
-			return nil, fmt.Errorf("invalid channel ID: %w", err)
+			return nil, false, fmt.Errorf("invalid channel ID: %w", err)
 		}
 		canonicalChannelIDs = append(canonicalChannelIDs, canonical)
 	}
 	permsByChannel := make(map[string]Permission, len(canonicalChannelIDs))
 	if len(canonicalChannelIDs) == 0 {
-		return permsByChannel, nil
+		return permsByChannel, false, nil
 	}
 	basePerms, isOwner, mask, err := r.resolveServerPermissions(ctx, q, serverID, userID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// A linked chat resolves through its voice channel and takes T at the exit
 	// (#467), as in ResolveChannelPermissionsTx.
 	authorities, err := resolveChannelAuthority(ctx, q, serverID, canonicalChannelIDs)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	rawByAuthority := make(map[string]Permission, len(authorities))
 	authorityIDs := make([]string, 0, len(authorities))
 	for _, channelID := range canonicalChannelIDs {
 		authority, ok := authorities[channelID]
 		if !ok {
-			return nil, ErrChannelNotInServer
+			return nil, false, ErrChannelNotInServer
 		}
 		if _, seen := rawByAuthority[authority.authorityID]; !seen {
 			rawByAuthority[authority.authorityID] = basePerms
@@ -428,7 +429,7 @@ func (r *Resolver) conferrableChannelPermissions(
 	// The bypass reads the RAW base, as in ResolveChannelPermissionsTx.
 	if !isOwner && !basePerms.Has(PermAdministrator) {
 		if err := r.applyBatchedChannelOverrides(ctx, q, authorityIDs, serverID, userID, basePerms, rawByAuthority); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		// The base carries no bit 62 here, so any bit 62 came from an override.
 		for authorityID, raw := range rawByAuthority {
@@ -439,7 +440,9 @@ func (r *Resolver) conferrableChannelPermissions(
 		authority := authorities[channelID]
 		permsByChannel[channelID] = authority.exitPermissions(mask.Apply(rawByAuthority[authority.authorityID]))
 	}
-	return permsByChannel, nil
+	// Delegated assigners must hold even inactive any-rank grants they hand on.
+	includeInactive := !isOwner && !mask.Apply(basePerms).Has(PermAdministrator)
+	return permsByChannel, includeInactive, nil
 }
 
 // ChannelPermissionsWithCandidate simulates one override write against the
@@ -678,9 +681,9 @@ type channelOverrides struct {
 // Administrator or owner bypasses; the caller decides those first.
 func (o channelOverrides) apply(base Permission) Permission {
 	perms := base | o.roleAllow
-	perms &^= o.roleDeny
+	perms &^= expandAnyRankDeny(o.roleDeny)
 	perms |= o.userAllow
-	return perms &^ o.userDeny
+	return perms &^ expandAnyRankDeny(o.userDeny)
 }
 
 // readChannelOverrides reads one channel's overrides for userID on q through
@@ -1171,9 +1174,9 @@ func bumpWithFallback(ctx context.Context, id string, bump, fallback func(contex
 // not flagged by gosec G201/G202 or the concord-go-sql-sprintf semgrep rule.
 const sbacChannelOverrideColumns = `
 				COALESCE(BIT_OR(cpo.allow) FILTER (WHERE cpo.target_type = 'role'), 0) AS role_allow,
-				COALESCE(BIT_OR(cpo.deny)  FILTER (WHERE cpo.target_type = 'role'), 0) AS role_deny,
+				COALESCE(BIT_OR(` + expandedChannelDenySQL + `)  FILTER (WHERE cpo.target_type = 'role'), 0) AS role_deny,
 				COALESCE(BIT_OR(cpo.allow) FILTER (WHERE cpo.target_type = 'user'), 0) AS user_allow,
-				COALESCE(BIT_OR(cpo.deny)  FILTER (WHERE cpo.target_type = 'user'), 0) AS user_deny`
+				COALESCE(BIT_OR(` + expandedChannelDenySQL + `)  FILTER (WHERE cpo.target_type = 'user'), 0) AS user_deny`
 
 const batchChannelOverrideQuery = `
 	WITH user_roles AS (
@@ -1580,7 +1583,31 @@ func (r *Resolver) CheckHierarchyTx(ctx context.Context, q rowQuerier, serverID,
 	return r.checkHierarchy(ctx, q, serverID, actorID, targetID)
 }
 
+// hierarchyPositionsCTE names the highest role position of the actor ($2) as
+// actor_max and of the target ($3) as target_max in server $1. Each join is
+// server-qualified, and a member with no role row counts as position 0.
+// checkHierarchy compares the two with >, VoiceRankTx with >=.
+const hierarchyPositionsCTE = `
+		WITH actor_max AS (
+			SELECT COALESCE(MAX(r.position), 0) AS pos
+			FROM member_roles mr
+			INNER JOIN roles r ON mr.role_id = r.id AND r.server_id = mr.server_id
+			WHERE mr.server_id = $1 AND mr.user_id = $2
+		),
+		target_max AS (
+			SELECT COALESCE(MAX(r.position), 0) AS pos
+			FROM member_roles mr
+			INNER JOIN roles r ON mr.role_id = r.id AND r.server_id = mr.server_id
+			WHERE mr.server_id = $1 AND mr.user_id = $3
+		)`
+
 func (r *Resolver) checkHierarchy(ctx context.Context, q rowQuerier, serverID, actorID, targetID string) error {
+	// canonicalPermissionIDs passes an empty third ID through (a channel is
+	// optional there), and the owner and Administrator shortcuts below would
+	// then return nil. A target is required.
+	if targetID == "" {
+		return fmt.Errorf(errMsgHierarchyCheckFailed, errors.New("invalid target ID: empty"))
+	}
 	serverID, actorID, targetID, err := canonicalPermissionIDs(serverID, actorID, targetID)
 	if err != nil {
 		return fmt.Errorf(errMsgHierarchyCheckFailed, err)
@@ -1618,19 +1645,7 @@ func (r *Resolver) checkHierarchy(ctx context.Context, q rowQuerier, serverID, a
 	}
 
 	// Fall back to position-based comparison for non-owner, non-admin actors
-	query := `
-		WITH actor_max AS (
-			SELECT COALESCE(MAX(r.position), 0) AS pos
-			FROM member_roles mr
-			INNER JOIN roles r ON mr.role_id = r.id AND r.server_id = mr.server_id
-			WHERE mr.server_id = $1 AND mr.user_id = $2
-		),
-		target_max AS (
-			SELECT COALESCE(MAX(r.position), 0) AS pos
-			FROM member_roles mr
-			INNER JOIN roles r ON mr.role_id = r.id AND r.server_id = mr.server_id
-			WHERE mr.server_id = $1 AND mr.user_id = $3
-		)
+	query := hierarchyPositionsCTE + `
 		SELECT actor_max.pos > target_max.pos AS can_modify
 		FROM actor_max, target_max
 	`

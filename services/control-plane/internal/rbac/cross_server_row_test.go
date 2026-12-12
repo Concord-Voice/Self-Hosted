@@ -101,6 +101,13 @@ func TestCrossServerMemberRoleRowGrantsNothing(t *testing.T) {
 			"CONTROL: position 10 outranks an @all-only member")
 		assert.NoError(t, res.CheckHierarchy(ctx, serverA, above.ID, holder.ID),
 			"target side: the foreign 999 must not make the holder immune to a position-500 member")
+
+		rank, err := res.VoiceRank(ctx, serverA, holder.ID, above.ID)
+		require.NoError(t, err)
+		assert.Equal(t, rbac.RankBelow, rank, "voice rank: position 999 must not lift the holder over a position-500 member")
+		rank, err = res.VoiceRank(ctx, serverA, above.ID, holder.ID)
+		require.NoError(t, err)
+		assert.Equal(t, rbac.RankAtOrAbove, rank, "voice rank, reverse: the foreign 999 must not put the holder out of reach")
 	})
 
 	t.Run("ListRoles reports the same-server ceiling", func(t *testing.T) {

@@ -176,13 +176,15 @@ func (m *tempGrantManager) grantTemporaryChannelAccessWithCredential(
 
 	// Insert (or refresh an existing TEMP row). The ON CONFLICT ... WHERE is_temporary
 	// predicate makes a permanent row a committed no-op and never overwrites it.
+	// A refresh also clears inactive_any_rank, so a temporary row holds exactly
+	// tempGrantAllow, 0 and 0 (D-P19, I7).
 	var grantXmin string
 	err = tx.QueryRowContext(ctx,
 		`INSERT INTO channel_permission_overrides
 		   (channel_id, target_type, target_id, allow, deny, is_temporary, temporary_reason, granted_at)
 		 VALUES ($1, 'user', $2, $3, 0, true, $4, clock_timestamp())
 		 ON CONFLICT (channel_id, target_type, target_id)
-		   DO UPDATE SET allow = EXCLUDED.allow, deny = 0, is_temporary = true,
+		   DO UPDATE SET allow = EXCLUDED.allow, deny = 0, inactive_any_rank = 0, is_temporary = true,
 		                 temporary_reason = $4, granted_at = clock_timestamp()
 		   WHERE channel_permission_overrides.is_temporary
 		 RETURNING xmin::text`,
