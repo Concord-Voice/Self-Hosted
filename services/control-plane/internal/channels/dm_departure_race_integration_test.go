@@ -43,12 +43,16 @@ func holdTableWrites(t *testing.T, db *sql.DB, table string) func() {
 	return release
 }
 
-// waitForWaiters waits until n backends wait on an ungranted lock.
+// waitForWaiters waits until n backends of this test's database wait on an
+// ungranted lock. pg_locks spans the whole cluster, and CI runs other package
+// binaries against it at the same time, so the count is scoped to the database.
 func waitForWaiters(t *testing.T, db *sql.DB, n int) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		var waiting int
-		require.NoError(t, db.QueryRow(`SELECT COUNT(DISTINCT pid) FROM pg_locks WHERE NOT granted`).Scan(&waiting))
+		require.NoError(t, db.QueryRow(`SELECT COUNT(DISTINCT l.pid) FROM pg_locks l
+			JOIN pg_stat_activity a ON a.pid = l.pid
+			WHERE NOT l.granted AND a.datname = current_database()`).Scan(&waiting))
 		return waiting >= n
 	}, 15*time.Second, 20*time.Millisecond, "expected %d waiting transactions", n)
 }
