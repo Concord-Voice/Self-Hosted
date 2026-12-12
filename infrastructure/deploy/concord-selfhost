@@ -141,8 +141,14 @@ stdin_is_terminal() { [[ -t 0 ]]; }
 
 verb_admin() {
   local uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-  if [[ ($# -ne 3 && $# -ne 5) || "$1" != reset-enrollment || "$2" != --username || -z "$3" ]] \
-    || [[ $# -eq 5 && ("$4" != --admin-id || ! "$5" =~ $uuid_re) ]]; then
+  # Simple tests only: the pinned Semgrep cannot parse a parenthesised group inside [[ ]].
+  local bad=0
+  if [[ $# -ne 3 && $# -ne 5 ]]; then bad=1
+  elif [[ "$1" != reset-enrollment || "$2" != --username || -z "$3" ]]; then bad=1
+  elif [[ $# -eq 5 && "$4" != --admin-id ]]; then bad=1
+  elif [[ $# -eq 5 ]] && ! [[ "$5" =~ $uuid_re ]]; then bad=1
+  fi
+  if (( bad )); then
     echo 'concord-selfhost: expected admin reset-enrollment --username <handle> [--admin-id <uuid>]' >&2
     return 1
   fi
