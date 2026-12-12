@@ -338,7 +338,8 @@ func (p *PhoneOperations) consumeValidatedRecoveryPhoneProofTx(ctx context.Conte
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations
 		SET state = 'consumed', consumed_at = clock_timestamp(), expires_at = $2, updated_at = clock_timestamp()
-		WHERE operation_id = $1::uuid AND state = 'approved'`, operationID, recoveryTokenExpiresAt)
+		WHERE operation_id = $1::uuid AND state = 'approved'
+		  AND expires_at > clock_timestamp() AND $2 > clock_timestamp()`, operationID, recoveryTokenExpiresAt)
 	if err != nil {
 		return fmt.Errorf("%w: consume recovery phone operation: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
@@ -354,7 +355,8 @@ func (p *PhoneOperations) consumeValidatedRecoveryPhoneProofTx(ctx context.Conte
 	}
 	result, err = tx.ExecContext(ctx, `UPDATE mfa_recovery_phone_proofs
 		SET consumed_at = clock_timestamp(), expires_at = $3, updated_at = clock_timestamp()
-		WHERE recovery_jti = $1 AND user_id = $2 AND consumed_at IS NULL`, recoveryJTI, userID, recoveryTokenExpiresAt)
+		WHERE recovery_jti = $1 AND user_id = $2 AND consumed_at IS NULL
+		  AND expires_at > clock_timestamp() AND $3 > clock_timestamp()`, recoveryJTI, userID, recoveryTokenExpiresAt)
 	if err != nil {
 		return fmt.Errorf("%w: consume recovery phone proof: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}

@@ -82,6 +82,28 @@ func TestPhoneRecoveryProofTransactionsAreAtomic(t *testing.T) {
 			require.True(t, available)
 		})
 	}
+	// Time may pass while taking the remaining locks. A validated record
+	// that lapses before consumption must not receive the new JWT deadline.
+	for _, tc := range []struct{ name, expire string }{
+		{"operation", `UPDATE phone_mfa_operations SET created_at=clock_timestamp()-interval '6 minutes',
+			expires_at=clock_timestamp()-interval '1 second' WHERE operation_id=$1`},
+		{"proof", `UPDATE mfa_recovery_phone_proofs SET created_at=clock_timestamp()-interval '6 minutes',
+			expires_at=clock_timestamp()-interval '1 second' WHERE operation_id=$1`},
+	} {
+		t.Run("expired before commit/"+tc.name, func(t *testing.T) {
+			tx, err := base.BeginTx(t.Context(), nil)
+			require.NoError(t, err)
+			defer rollbackPhone(tx)
+			_, id, err := ops.validateRecoveryProofTx(t.Context(), tx, recoveryProofValidationRequest{
+				userID: user, recoveryJTI: proof.ChallengeJTI, credentialEpoch: proof.CredentialEpoch,
+			})
+			require.NoError(t, err)
+			_, err = tx.ExecContext(t.Context(), tc.expire, id)
+			require.NoError(t, err)
+			err = ops.consumeValidatedRecoveryPhoneProofTx(t.Context(), tx, user, proof.ChallengeJTI, id, until)
+			require.ErrorIs(t, err, auth.ErrRecoveryProofInvalid)
+		})
+	}
 	tx, err = base.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
 	token, _, err := ops.issueRecoveryTokenWithProofTx(t.Context(), tx, user, proof.ChallengeJTI, proof.CredentialEpoch, nil, "email", JWTSecret("test"))
