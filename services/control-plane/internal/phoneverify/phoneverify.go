@@ -22,6 +22,7 @@ const (
 	verifyOrigin           = "https://verify.twilio.com"
 	verifyServicesPath     = "/v2/Services/"
 	verifyResponseMaxBytes = 64 * 1024
+	contentTypeHeader      = "Content-Type"
 )
 
 var (
@@ -286,7 +287,7 @@ func (c *Client) post(ctx context.Context, path string, form url.Values) (verify
 	if err != nil {
 		return verifyResponse{}, ErrInvalidResponse
 	}
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set(contentTypeHeader, "application/x-www-form-urlencoded")
 	request.SetBasicAuth(c.apiKeySID, c.secret)
 
 	response, err := c.client.Do(request)
@@ -323,8 +324,12 @@ func (c *Client) post(ctx context.Context, path string, form url.Values) (verify
 // A 404 can also indicate a bad route. Only cancellation of the pinned
 // resource can use this result, never a start or a code check.
 func cancellationNotFound(response *http.Response, path string) error {
-	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" || len(response.Header.Values("Content-Type")) != 1 {
+	values := response.Header.Values(contentTypeHeader)
+	if len(values) != 1 {
+		return ErrTerminal
+	}
+	mediaType, _, err := mime.ParseMediaType(values[0])
+	if err != nil || mediaType != "application/json" {
 		return ErrTerminal
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, verifyResponseMaxBytes+1))

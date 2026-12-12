@@ -136,6 +136,20 @@ func TestCancelRecognizesOnlyConfirmedMissingVerification(t *testing.T) {
 	}
 }
 
+func TestCancelRequiresOneContentType(t *testing.T) {
+	for _, values := range [][]string{nil, {"application/json", "text/html"}, {"application/json", "application/json"}} {
+		p := testProvider(t, func(*http.Request) (*http.Response, error) {
+			resp := testHTTPResponse(http.StatusNotFound, `{"status":404,"code":60431}`)
+			for _, value := range values {
+				resp.Header.Add("Content-Type", value)
+			}
+			return resp, nil
+		})
+		err := p.Cancel(t.Context(), CancelRequest{VerificationSID: testVerifySID, To: testNumber, AllowedChannels: []Channel{ChannelText}})
+		require.ErrorIs(t, err, ErrTerminal)
+	}
+}
+
 func TestMissingVerificationIsNotCancellationOnStartOrCheck(t *testing.T) {
 	p := testProvider(t, func(*http.Request) (*http.Response, error) {
 		resp := testHTTPResponse(http.StatusNotFound, `{"status":404,"code":60431}`)
