@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000217)
+## Existing Migrations (000001–000218)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -330,6 +330,7 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000215 | message_id_quota_isolation | Adds dormant finite public/protected issuance pools and operator-only activation. Channel writes use a protected pool only when server and author bind to the same pool; DMs use the author binding. Activation snapshots legacy spend and seals the old shards. The down refuses after activation or staging. See the [operator procedure](../../../docs/design/message-id-reservation-baseline.md#isolated-issuance-pools-migration-000215). |
 | 000216 | voice_soft_presence | Adds nullable `disconnected_at` and `disconnect_expires_at` (`TIMESTAMPTZ`) columns, pair/order CHECK constraints, and partial reaper and self-lookup indexes to `voice_participants` and `dm_voice_participants` for 60-second DB-authoritative soft-presence disconnect grace. Single-transaction PG 16 DDL preserving `voice_participants -> dm_voice_participants` lock order; the down drops the indexes, constraints, and columns idempotently. |
 | 000217 | account_erasure_jobs | Creates `account_erasure_jobs` (one row per queued account erasure: the request-time Custom Status audience as `UUID[]`, `requested_at`, a worker `lease_until`, `attempts`) and `account_erasure_fence_progress` (one row per channel to fence, `done` set in the fence batch transaction, partial pending index). Both cascade from the account; progress rows cascade from their channel. The down drops both tables; a pending job is lost and its account stays disabled. |
+| 000218 | account_erasure_job_enumeration | Adds `enumerated` (`BOOLEAN`, default false) and `enumerated_through` (`UUID` server cursor) to `account_erasure_jobs`. The job, not the request, records the channels to fence, in bounded chunks outside the users lock; the final step refuses until `enumerated` is set. The down drops both columns. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

@@ -167,19 +167,14 @@ func TestEraseFenceWorstCase(t *testing.T) {
 	}
 }
 
-// TestEraseJobScale runs the whole erasure job (request transaction, 50-channel
-// fence batches, final transaction) and reports the longest batch lock hold
-// and the total job time. Post-commit cues are left out (undeliveredFencer).
+// TestEraseJobScale runs the whole erasure job (request transaction,
+// enumeration chunks, 50-channel fence batches, final transaction) and reports
+// the request transaction, the longest and mean lock hold of the chunks and
+// of the batches, and the total job time. Post-commit cues are left out
+// (undeliveredFencer).
 //
-// Measured 2026-12-11 on the local test Postgres (postgres:16-alpine in
-// Docker):
-//
-//	realistic  request 142 ms, 20 batches, longest hold 135 ms, mean 59 ms, total 1.6 s
-//	stress     request 3.9 s, 1,000 batches, longest hold 448 ms, mean 44 ms, total 49 s
-//
-// Asserted: every batch under the 2 s stress limit, and the realistic request
-// transaction under 500 ms. The stress request transaction (50,000 progress
-// rows under the account's users lock) exceeds 2 s and is logged, not asserted.
+// Asserted (spec OQ-8): the request transaction under 500 ms realistic and
+// 2 s stress, and every enumeration chunk and fence batch under 2 s.
 func TestEraseJobScale(t *testing.T) {
 	if testing.Short() {
 		t.Skip("scale measurement")
@@ -209,19 +204,28 @@ func TestEraseJobScale(t *testing.T) {
 			total := time.Since(start)
 			require.NoError(t, err)
 
-			var longest, sum time.Duration
-			channels := 0
-			for _, stat := range stats {
-				longest = max(longest, stat.Hold)
-				sum += stat.Hold
-				channels += stat.Channels
+			holds := func(stats []ErasureBatchStat) (longest, mean time.Duration, channels int) {
+				var sum time.Duration
+				for _, stat := range stats {
+					longest = max(longest, stat.Hold)
+					sum += stat.Hold
+					channels += stat.Channels
+				}
+				return longest, sum / time.Duration(max(len(stats), 1)), channels
+			}
+			chunkLongest, chunkMean, recorded := holds(stats.enumerations)
+			longest, mean, channels := holds(stats.batches)
+			for _, stat := range stats.batches {
 				assert.LessOrEqual(t, stat.Channels, erasureFenceBatchSize)
 			}
-			t.Logf("erasure job %s: channels=%d request_tx=%s batches=%d longest_batch_hold=%s mean_batch_hold=%s total=%s",
-				tc.name, channels, request, len(stats), longest, sum/time.Duration(max(len(stats), 1)), total)
+			t.Logf("erasure job %s: channels=%d request_tx=%s chunks=%d longest_chunk_hold=%s mean_chunk_hold=%s batches=%d longest_batch_hold=%s mean_batch_hold=%s total=%s",
+				tc.name, channels, request, len(stats.enumerations), chunkLongest, chunkMean, len(stats.batches), longest, mean, total)
+			assert.Equal(t, tc.servers*tc.channels, recorded)
 			assert.Equal(t, tc.servers*tc.channels, channels)
 			assert.Equal(t, 0, countUsers(t, db, member))
 			assert.Less(t, longest, 2*time.Second, "a fence batch exceeds the spec OQ-8 stress limit")
+			assert.Less(t, chunkLongest, 2*time.Second, "an enumeration chunk exceeds the spec OQ-8 stress limit")
+			assert.Less(t, request, 2*time.Second, "the request transaction exceeds the spec OQ-8 stress limit")
 			if tc.name == "realistic" {
 				assert.Less(t, request, 500*time.Millisecond, "the request transaction exceeds the spec OQ-8 realistic limit")
 			}

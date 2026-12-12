@@ -15,20 +15,28 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 )
 
-// Account erasure runs as a job (migration 000217, spec OQ-8).
+// Account erasure runs as a job (migrations 000217 and 000218, spec OQ-8).
 //
 //  1. The request, in ONE transaction, checks the actor and the fresh proof,
 //     disables the account (reason account_erasure, so login and refresh
 //     refuse it), stores the Custom Status audience it computes (server
-//     co-members included) and records one progress row per channel of every
-//     server the account belongs to but does not own.
-//  2. The job fences the recorded channels in committed batches of at most 50.
+//     co-members included) and enqueues the job. It records no channel, so
+//     its users lock covers a fixed amount of work.
+//  2. The job records one progress row per channel of every server the
+//     account belongs to but does not own, in committed chunks of whole
+//     servers (about erasureEnumerateChunkChannels rows each), outside the
+//     users lock. The account is disabled, so it cannot join a server; a
+//     server it leaves before its chunk is not recorded, and the server's
+//     own removal path fenced it.
+//  3. The job fences the recorded channels in committed batches of at most 50.
 //     Each batch leaves the batch's servers, fences its channels and marks
-//     their rows done in the same transaction. A retry resumes from the
-//     pending rows.
-//  3. The final transaction is the erasure transaction. It refuses while any
-//     row is pending, clears the stored audience together with the live one,
-//     and deletes the account row last; the delete cascades the job.
+//     their rows done in the same transaction. The batch that leaves a server
+//     records the server's channels created after its chunk. A retry resumes
+//     from the enumeration cursor and the pending rows.
+//  4. The final transaction is the erasure transaction. It refuses until the
+//     enumeration is complete and no row is pending, clears the stored
+//     audience together with the live one, and deletes the account row last;
+//     the delete cascades the job.
 //
 // The request runs the job before it answers. When the job has not finished,
 // the request returns ErrErasureQueued and the background worker resumes it.
@@ -38,12 +46,19 @@ import (
 // returned. The worker resumes it.
 var ErrErasureQueued = errors.New("account erasure queued")
 
-// ErrErasureFencePending refuses the final erasure transaction while a channel
-// of the job is not fenced.
+// ErrErasureFencePending refuses the final erasure transaction while the job
+// has not enumerated every server or a recorded channel is not fenced.
 var ErrErasureFencePending = errors.New("delete account: channel fence pending")
 
 const (
 	erasureFenceBatchSize = 50
+	// erasureEnumerateChunkChannels bounds one enumeration chunk: it takes
+	// whole servers in server order while the channels of the servers before
+	// each one stay under this count. A server holds at most 500 channels, so
+	// a chunk records fewer than 1,500 rows.
+	erasureEnumerateChunkChannels = 1000
+	// erasureEnumerateChunkServers bounds the servers one chunk considers.
+	erasureEnumerateChunkServers = 100
 	// erasureJobLease keeps the worker off a job the request is still running,
 	// and off a job another worker took.
 	erasureJobLease = 5 * time.Minute
@@ -51,14 +66,21 @@ const (
 	ErasureWorkerInterval = 30 * time.Second
 )
 
-// ErasureBatchStat is one committed fence batch: its channel count and how
-// long its transaction held its locks.
+// ErasureBatchStat is one committed job transaction (an enumeration chunk or a
+// fence batch): its channel count and how long it held its locks.
 type ErasureBatchStat struct {
 	Channels int
 	Hold     time.Duration
 }
 
-// enqueueAccountErasure is the request-time transaction.
+// erasureJobStats are the committed transactions of one job run.
+type erasureJobStats struct {
+	enumerations []ErasureBatchStat
+	batches      []ErasureBatchStat
+}
+
+// enqueueAccountErasure is the request-time transaction. It records no
+// channel: the job enumerates them outside the users lock.
 // It takes the final transaction's subject locks (the account and its
 // private-call candidates) in the same order, and terminates every login
 // family of the account, so its sockets close when the request commits.
@@ -117,24 +139,6 @@ func (s *AccountService) enqueueAccountErasure(ctx context.Context, request Acco
 		creatorID, pq.Array(viewers), int(erasureJobLease/time.Second)); err != nil {
 		return fmt.Errorf("enqueue erasure: insert job: %w", err)
 	}
-	// Each row's foreign key takes KEY SHARE on its channel, so the insert
-	// carries the D16 channel lock order.
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO account_erasure_fence_progress (user_id, server_id, channel_id)
-		SELECT $1, c.server_id, c.id
-		FROM channels c
-		JOIN server_members sm ON sm.server_id = c.server_id AND sm.user_id = $1
-		JOIN servers sv ON sv.id = c.server_id AND sv.owner_id <> $1
-		WHERE NOT EXISTS (
-			-- The account's own incomplete channels are deleted by the final
-			-- transaction after it captures their media; a fence rotation here
-			-- would delete them (and cascade their media rows) first.
-			SELECT 1 FROM channel_initial_key_distributions d
-			WHERE d.channel_id = c.id AND d.creator_id = $1)
-		ORDER BY (c.linked_voice_channel_id IS NOT NULL), c.id
-		ON CONFLICT (user_id, channel_id) DO NOTHING`, creatorID); err != nil {
-		return fmt.Errorf("enqueue erasure: record channels: %w", err)
-	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("enqueue erasure: commit: %w", err)
 	}
@@ -168,6 +172,143 @@ func (s *AccountService) authorizeErasureTx(ctx context.Context, tx *sql.Tx, cre
 func (s *AccountService) RunAccountErasureJob(ctx context.Context, userID uuid.UUID) error {
 	_, err := s.runErasureJob(ctx, userID, "")
 	return err
+}
+
+// runErasureEnumeration records the channels of the next chunk of non-owned
+// servers until every server is recorded. A failure leaves the committed
+// chunks and the cursor in place, so a retry resumes after them.
+func (s *AccountService) runErasureEnumeration(ctx context.Context, userID uuid.UUID) ([]ErasureBatchStat, error) {
+	var stats []ErasureBatchStat
+	for {
+		stat, finished, err := s.enumerateErasureChunk(ctx, userID)
+		if err != nil {
+			return stats, err
+		}
+		if finished {
+			return stats, nil
+		}
+		stats = append(stats, stat)
+	}
+}
+
+// enumerateErasureChunk records one chunk: the next servers after the cursor,
+// in server order (at least one server). It does not take the users lock; the
+// job row lock serializes two runs of the same job. It reports finished once
+// no server is left.
+func (s *AccountService) enumerateErasureChunk(ctx context.Context, userID uuid.UUID) (stat ErasureBatchStat, finished bool, returnErr error) {
+	start := time.Now()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return stat, false, fmt.Errorf("erasure enumeration: begin tx: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			returnErr = errors.Join(returnErr, fmt.Errorf("erasure enumeration: rollback: %w", rbErr))
+		}
+	}()
+	var enumerated bool
+	var cursor uuid.NullUUID
+	err = tx.QueryRowContext(ctx, `
+		SELECT enumerated, enumerated_through FROM account_erasure_jobs
+		WHERE user_id = $1 FOR UPDATE`, userID).Scan(&enumerated, &cursor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return stat, false, errors.New("erasure enumeration: job missing")
+	}
+	if err != nil {
+		return stat, false, fmt.Errorf("erasure enumeration: lock job: %w", err)
+	}
+	if enumerated {
+		return stat, true, nil
+	}
+	serverIDs, err := nextErasureEnumerationServersTx(ctx, tx, userID, cursor)
+	if err != nil {
+		return stat, false, err
+	}
+	if len(serverIDs) == 0 {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE account_erasure_jobs SET enumerated = TRUE WHERE user_id = $1`, userID); err != nil {
+			return stat, false, fmt.Errorf("erasure enumeration: mark complete: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return stat, false, fmt.Errorf("erasure enumeration: commit: %w", err)
+		}
+		return stat, true, nil
+	}
+	recorded, err := recordErasureServerChannelsTx(ctx, tx, userID, serverIDs)
+	if err != nil {
+		return stat, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE account_erasure_jobs SET enumerated_through = $2 WHERE user_id = $1`,
+		userID, serverIDs[len(serverIDs)-1]); err != nil {
+		return stat, false, fmt.Errorf("erasure enumeration: advance cursor: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return stat, false, fmt.Errorf("erasure enumeration: commit: %w", err)
+	}
+	return ErasureBatchStat{Channels: recorded, Hold: time.Since(start)}, false, nil
+}
+
+// recordErasureServerChannelsTx records a progress row for every channel of
+// the servers that has none yet.
+func recordErasureServerChannelsTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, serverIDs []string) (int, error) {
+	// Each row's foreign key takes KEY SHARE on its channel, so the insert
+	// takes each server's channels in the D16 order, server by server, as the
+	// fence batches lock them.
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO account_erasure_fence_progress (user_id, server_id, channel_id)
+		SELECT $1, c.server_id, c.id
+		FROM channels c
+		WHERE c.server_id = ANY($2::uuid[])
+		  AND NOT EXISTS (
+			-- The account's own incomplete channels are deleted by the final
+			-- transaction after it captures their media; a fence rotation here
+			-- would delete them (and cascade their media rows) first.
+			SELECT 1 FROM channel_initial_key_distributions d
+			WHERE d.channel_id = c.id AND d.creator_id = $1)
+		ORDER BY c.server_id, (c.linked_voice_channel_id IS NOT NULL), c.id
+		ON CONFLICT (user_id, channel_id) DO NOTHING`, userID, pq.Array(serverIDs))
+	if err != nil {
+		return 0, fmt.Errorf("erasure job: record channels: %w", err)
+	}
+	recorded, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("erasure job: count recorded channels: %w", err)
+	}
+	return int(recorded), nil
+}
+
+// nextErasureEnumerationServersTx reads the next non-owned servers after the
+// cursor, in server order, while the channels of the servers before each one
+// stay under erasureEnumerateChunkChannels.
+func nextErasureEnumerationServersTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, cursor uuid.NullUUID) (serverIDs []string, returnErr error) {
+	rows, err := tx.QueryContext(ctx, `
+		WITH next AS (
+			SELECT sm.server_id,
+				(SELECT COUNT(*) FROM channels c WHERE c.server_id = sm.server_id) AS channels
+			FROM server_members sm
+			JOIN servers sv ON sv.id = sm.server_id AND sv.owner_id <> $1
+			WHERE sm.user_id = $1 AND ($2::uuid IS NULL OR sm.server_id > $2::uuid)
+			ORDER BY sm.server_id
+			LIMIT $3
+		), ranked AS (
+			SELECT server_id, SUM(channels) OVER (ORDER BY server_id) - channels AS before
+			FROM next
+		)
+		SELECT server_id::text FROM ranked WHERE before < $4 ORDER BY server_id`,
+		userID, cursor, erasureEnumerateChunkServers, erasureEnumerateChunkChannels)
+	if err != nil {
+		return nil, fmt.Errorf("erasure enumeration: read servers: %w", err)
+	}
+	defer func() { returnErr = errors.Join(returnErr, rows.Close()) }()
+	for rows.Next() {
+		var serverID string
+		if err := rows.Scan(&serverID); err != nil {
+			return nil, fmt.Errorf("erasure enumeration: scan server: %w", err)
+		}
+		serverIDs = append(serverIDs, serverID)
+	}
+	return serverIDs, rows.Err()
 }
 
 // RunErasureWorker resumes queued erasure jobs until ctx ends. Each pass takes
@@ -220,12 +361,18 @@ func (s *AccountService) resumeOneErasureJob(ctx context.Context) bool {
 	return true
 }
 
-// runErasureJob runs every pending batch and then the final transaction. It
-// returns the batch stats. A failure before the final commit wraps
-// ErrErasureQueued; the final transaction's own outcomes are returned as the
-// single-transaction erasure returned them.
-func (s *AccountService) runErasureJob(ctx context.Context, userID uuid.UUID, mfaCode string) ([]ErasureBatchStat, error) {
-	var stats []ErasureBatchStat
+// runErasureJob enumerates the remaining servers, runs every pending batch and
+// then the final transaction. It returns the committed transactions' stats. A
+// failure before the final commit wraps ErrErasureQueued; the final
+// transaction's own outcomes are returned as the single-transaction erasure
+// returned them.
+func (s *AccountService) runErasureJob(ctx context.Context, userID uuid.UUID, mfaCode string) (erasureJobStats, error) {
+	var stats erasureJobStats
+	enumerations, err := s.runErasureEnumeration(ctx, userID)
+	stats.enumerations = enumerations
+	if err != nil {
+		return stats, errors.Join(ErrErasureQueued, err)
+	}
 	for {
 		stat, err := s.runErasureFenceBatch(ctx, userID)
 		if err != nil {
@@ -234,9 +381,9 @@ func (s *AccountService) runErasureJob(ctx context.Context, userID uuid.UUID, mf
 		if stat.Channels == 0 {
 			break
 		}
-		stats = append(stats, stat)
+		stats.batches = append(stats.batches, stat)
 	}
-	err := s.finishErasureJob(ctx, userID, mfaCode)
+	err = s.finishErasureJob(ctx, userID, mfaCode)
 	switch {
 	case err == nil, errors.Is(err, presencecapture.ErrCommitUnresolved), errors.Is(err, presencecapture.ErrPostCommitDelivery):
 		return stats, err
@@ -263,12 +410,14 @@ func (s *AccountService) finishErasureJob(ctx context.Context, userID uuid.UUID,
 }
 
 // erasureJobStateTx reads, under the final transaction's users lock, whether
-// any channel is still pending and the audience the request stored.
+// the enumeration is incomplete or any channel is still pending, and the
+// audience the request stored.
 func erasureJobStateTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID) (map[uuid.UUID]bool, error) {
 	var pending bool
 	var stored []string
 	err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS(SELECT 1 FROM account_erasure_fence_progress WHERE user_id = $1 AND NOT done),
+		SELECT NOT enumerated
+				OR EXISTS(SELECT 1 FROM account_erasure_fence_progress WHERE user_id = $1 AND NOT done),
 			ARRAY(SELECT unnest(custom_text_audience)::text)
 		FROM account_erasure_jobs WHERE user_id = $1`, userID).Scan(&pending, pq.Array(&stored))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -318,7 +467,7 @@ func (s *AccountService) runErasureFenceBatch(ctx context.Context, userID uuid.U
 	fences := make([]erasureServerFence, 0, len(batch))
 	var channelIDs []string
 	for _, group := range batch {
-		fence, err := s.fenceErasureBatchServerTx(ctx, tx, userID.String(), group)
+		fence, err := s.fenceErasureBatchServerTx(ctx, tx, userID, group)
 		if err != nil {
 			return stat, err
 		}
@@ -379,17 +528,35 @@ func pendingErasureBatchTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID) (b
 // fenceErasureBatchServerTx locks one server's batch channels in the D16
 // order, leaves the server (idempotent) and fences the channels as a departed
 // non-member, as fenceErasedServerChannelsTx does for a whole server.
-func (s *AccountService) fenceErasureBatchServerTx(ctx context.Context, tx *sql.Tx, userID string, group erasureBatchServer) (erasureServerFence, error) {
-	if _, err := tx.ExecContext(ctx, `
+//
+// The batch that leaves the server locks every channel of the server instead
+// (the same D16 order) and records the channels created after the server's
+// enumeration chunk, so a later batch fences them. The caller holds the users
+// row FOR UPDATE, so no membership of the account appears meanwhile.
+func (s *AccountService) fenceErasureBatchServerTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, group erasureBatchServer) (erasureServerFence, error) {
+	var member bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
+		group.serverID, userID).Scan(&member); err != nil {
+		return erasureServerFence{}, fmt.Errorf("erasure batch: read membership: %w", err)
+	}
+	if member {
+		if _, err := s.channelKeyFencer.LockServerAuthorityChannelsTx(ctx, tx, group.serverID); err != nil {
+			return erasureServerFence{}, fmt.Errorf("erasure batch: lock server channels: %w", err)
+		}
+		if _, err := recordErasureServerChannelsTx(ctx, tx, userID, []string{group.serverID}); err != nil {
+			return erasureServerFence{}, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, group.serverID, userID); err != nil {
+			return erasureServerFence{}, fmt.Errorf("erasure batch: leave server: %w", err)
+		}
+	} else if _, err := tx.ExecContext(ctx, `
 		SELECT id FROM channels WHERE id = ANY($1::uuid[])
 		ORDER BY (linked_voice_channel_id IS NOT NULL), id FOR UPDATE`, pq.Array(group.channelIDs)); err != nil {
 		return erasureServerFence{}, fmt.Errorf("erasure batch: lock channels: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, group.serverID, userID); err != nil {
-		return erasureServerFence{}, fmt.Errorf("erasure batch: leave server: %w", err)
-	}
-	rotations, denied, err := s.channelKeyFencer.FenceKnownLossTx(ctx, tx, group.serverID, userID, userID, group.channelIDs)
+	rotations, denied, err := s.channelKeyFencer.FenceKnownLossTx(ctx, tx, group.serverID, userID.String(), userID.String(), group.channelIDs)
 	if err != nil {
 		return erasureServerFence{}, fmt.Errorf("erasure batch: fence channel keys: %w", err)
 	}

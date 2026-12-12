@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -69,10 +71,18 @@ func TestErasureJobFencesInBatchesAndDeletesAccountLast(t *testing.T) {
 	disabled, reason := disabledFor(t, db, erased)
 	assert.True(t, disabled, "the request disables the account before any fence")
 	assert.Equal(t, "account_erasure", reason)
-	_, pending := erasureProgress(t, db, erased)
-	require.Equal(t, len(first)+len(second), pending, "the request records every channel to fence")
-
+	done, pending := erasureProgress(t, db, erased)
+	require.Zero(t, done+pending, "the request records no channel under the users lock")
 	err := service.finishErasureJob(context.Background(), erased, "")
+	require.ErrorIs(t, err, ErrErasureFencePending, "the account row is deleted only after the enumeration")
+
+	chunks, err := service.runErasureEnumeration(context.Background(), erased)
+	require.NoError(t, err)
+	require.Len(t, chunks, 1)
+	_, pending = erasureProgress(t, db, erased)
+	require.Equal(t, len(first)+len(second), pending, "the job records every channel to fence")
+
+	err = service.finishErasureJob(context.Background(), erased, "")
 	require.ErrorIs(t, err, ErrErasureFencePending, "the account row is deleted only when nothing is pending")
 	require.Equal(t, 1, countUsers(t, db, erased))
 
@@ -152,6 +162,8 @@ func TestErasureJobAudienceCoversServersLeftInEarlierBatches(t *testing.T) {
 	ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
 	require.NoError(t, service.enqueueAccountErasure(ctx,
 		AccountErasureRequest{Actor: loginfamilyIdentityForTest(ctx, erased), testBypassProof: true}, nil))
+	_, err = service.runErasureEnumeration(context.Background(), erased)
+	require.NoError(t, err)
 	stat, err := service.runErasureFenceBatch(context.Background(), erased)
 	require.NoError(t, err)
 	require.Equal(t, 3, stat.Channels)
@@ -182,4 +194,114 @@ func TestErasureWorkerResumesALapsedJob(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, service.resumeOneErasureJob(context.Background()))
 	assert.Equal(t, 0, countUsers(t, db, erased))
+}
+
+// TestErasureEnumerationReadsMembershipsAfterTheRequest: the job enumerates
+// after the request commits and outside the users lock. A server the account
+// left between the request and the enumeration is not recorded (its removal
+// path owns that fence), a channel created meanwhile is recorded, and a
+// channel created after its server's chunk is recorded by the batch that
+// leaves the server.
+func TestErasureEnumerationReadsMembershipsAfterTheRequest(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	owner, erased := testdb.CreateUser(t, db), testdb.CreateUser(t, db)
+	leftServer, leftChannels := seedKeyedServer(t, db, owner, []uuid.UUID{erased}, 3)
+	keptServer, keptChannels := seedKeyedServer(t, db, owner, []uuid.UUID{erased}, 3)
+	service := newFencedAccountService(t, db)
+	ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
+	require.NoError(t, service.enqueueAccountErasure(ctx,
+		AccountErasureRequest{Actor: loginfamilyIdentityForTest(ctx, erased), testBypassProof: true}, nil))
+
+	_, err := db.Exec(`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, leftServer, erased)
+	require.NoError(t, err)
+	beforeChunk := seedKeyedChannel(t, db, keptServer, owner, erased)
+
+	// Another transaction holds the account's users row for the whole
+	// enumeration: the enumeration must not wait on it.
+	holder, err := db.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback() })
+	_, err = holder.Exec(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, erased)
+	require.NoError(t, err)
+	enumerateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = service.runErasureEnumeration(enumerateCtx, erased)
+	require.NoError(t, err, "the enumeration runs outside the users lock")
+	require.NoError(t, holder.Rollback())
+
+	afterChunk := seedKeyedChannel(t, db, keptServer, owner, erased)
+	require.NoError(t, service.RunAccountErasureJob(context.Background(), erased))
+	assert.Equal(t, 0, countUsers(t, db, erased))
+	for _, channelID := range leftChannels {
+		_, _, found := channelRevocations(t, db, channelID)
+		assert.False(t, found, "a server left before the enumeration is not fenced by the job")
+	}
+	for _, channelID := range append(append(keptChannels, beforeChunk), afterChunk) {
+		revoked, successor, found := channelRevocations(t, db, channelID)
+		require.True(t, found, "every channel of a server the account still belonged to is fenced")
+		assert.Equal(t, 1, revoked)
+		assert.Equal(t, 2, successor)
+	}
+}
+
+// TestErasureEnumerationResumesAfterMidEnumerationFailure fails the second
+// enumeration chunk, then runs the job again: the first chunk stays recorded,
+// the cursor resumes after it, and every channel is fenced once.
+func TestErasureEnumerationResumesAfterMidEnumerationFailure(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	owner, erased := testdb.CreateUser(t, db), testdb.CreateUser(t, db)
+	seedScaleServers(t, db, owner, erased, 3, 500)
+	var servers []uuid.UUID
+	rows, err := db.Query(`SELECT id FROM servers WHERE owner_id = $1 ORDER BY id`, owner)
+	require.NoError(t, err)
+	for rows.Next() {
+		var id uuid.UUID
+		require.NoError(t, rows.Scan(&id))
+		servers = append(servers, id)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Len(t, servers, 3)
+	service := newFencedAccountService(t, db)
+	service.channelKeyFencer = undeliveredFencer{service.channelKeyFencer}
+
+	drop := failErasureAt(t, db, "account_erasure_fence_progress", fmt.Sprintf("NEW.server_id = '%s'", servers[2]))
+	err = eraseForTest(t, db, service, erased)
+	require.ErrorIs(t, err, ErrErasureQueued, "a job that fails while enumerating is queued, not lost")
+	done, pending := erasureProgress(t, db, erased)
+	assert.Equal(t, 1000, done+pending, "the first chunk (two servers) stays recorded")
+	assert.Zero(t, done, "no batch runs before the enumeration completes")
+	var cursor uuid.NullUUID
+	var enumerated bool
+	require.NoError(t, db.QueryRow(`SELECT enumerated, enumerated_through FROM account_erasure_jobs WHERE user_id = $1`,
+		erased).Scan(&enumerated, &cursor))
+	assert.False(t, enumerated)
+	assert.Equal(t, servers[1], cursor.UUID, "the cursor names the last committed server")
+
+	drop()
+	require.NoError(t, service.RunAccountErasureJob(context.Background(), erased))
+	assert.Equal(t, 0, countUsers(t, db, erased))
+	var fenced, twice int
+	require.NoError(t, db.QueryRow(`
+		SELECT COUNT(DISTINCT kr.channel_id), COUNT(*) - COUNT(DISTINCT kr.channel_id)
+		FROM key_revocations kr JOIN channels c ON c.id = kr.channel_id
+		WHERE c.server_id = ANY($1::uuid[])`, pq.Array(servers)).Scan(&fenced, &twice))
+	assert.Equal(t, 1500, fenced)
+	assert.Zero(t, twice, "a resumed enumeration fences no channel twice")
+}
+
+// seedKeyedChannel adds one text channel at epoch 1 for the given users.
+func seedKeyedChannel(t *testing.T, db *sql.DB, serverID uuid.UUID, users ...uuid.UUID) uuid.UUID {
+	t.Helper()
+	channelID := uuid.New()
+	_, err := db.Exec(`INSERT INTO channels (id, server_id, name, type) VALUES ($1, $2, 'late', 'text')`, channelID, serverID)
+	require.NoError(t, err)
+	for _, user := range users {
+		_, err := db.Exec(`INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version) VALUES ($1, $2, 'wrapped', 1)`,
+			channelID, user)
+		require.NoError(t, err)
+	}
+	return channelID
 }
