@@ -227,6 +227,10 @@ func tgReadAccessRevoked(t *testing.T, conn *gorillaWS.Conn, window time.Duratio
 func tgConnectQuietObserver(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser) *gorillaWS.Conn {
 	t.Helper()
 	conn := connectVoiceWireClient(t, ts, user)
+	// The ready probe can complete while the initial voice snapshot is still
+	// being authorized. Wait for its counts frame before revoking access so
+	// the observer sees the live revocation after bootstrap.
+	waitForVoiceWireType(t, conn, "server_voice_counts")
 	synchronizeVoiceWireClient(t, conn)
 	return conn
 }
