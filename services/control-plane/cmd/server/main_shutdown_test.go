@@ -319,9 +319,21 @@ func TestOpenAdminOpsMetricsReaderIntegration(t *testing.T) {
 	if _, err := db.Exec(serverOpsMetricsMigration(t, "000088_ops_metrics_reader.up.sql")); err != nil {
 		t.Fatalf("create operations metrics reader role: %v", err)
 	}
+	// The isolated reader database holds only 000086 and 000088: install the
+	// reader wrappers exactly as 000220 and 000221 write them.
+	if _, err := db.Exec(serverOpsMetricsReaderWrappers(t)); err != nil {
+		t.Fatalf("create operations metrics reader wrappers: %v", err)
+	}
 	t.Cleanup(func() {
 		if cleanupErr := database.DisableOpsMetricsReaderLogin(context.Background(), db); cleanupErr != nil {
 			t.Errorf("disable operations metrics reader login: %v", cleanupErr)
+		}
+		if _, cleanupErr := db.Exec(`DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_disable();
+			DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_enable();
+			DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_terminate();
+			DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_password_is_null();
+			DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_renew();`); cleanupErr != nil {
+			t.Errorf("drop operations metrics reader wrappers: %v", cleanupErr)
 		}
 		if _, cleanupErr := db.Exec(serverOpsMetricsMigration(t, "000088_ops_metrics_reader.down.sql")); cleanupErr != nil {
 			t.Errorf("drop operations metrics reader role: %v", cleanupErr)
@@ -358,6 +370,34 @@ func serverOpsMetricsMigration(t *testing.T, name string) string {
 		t.Fatalf("read migration %s: %v", name, err)
 	}
 	return string(contents)
+}
+
+// serverOpsMetricsReaderWrappers returns the reader wrapper definitions as
+// 000220 and 000221 write them (000221 replaces enable and adds renew), with
+// EXECUTE taken from PUBLIC.
+func serverOpsMetricsReaderWrappers(t *testing.T) string {
+	t.Helper()
+	cut := func(text, from, to string) string {
+		start := strings.Index(text, from)
+		if start < 0 {
+			t.Fatalf("wrapper block %q not found", from)
+		}
+		end := strings.Index(text[start:], to)
+		if end < 0 {
+			t.Fatalf("wrapper block end %q not found", to)
+		}
+		return text[start : start+end]
+	}
+	return cut(serverOpsMetricsMigration(t, "000220_cp_runtime_role.up.sql"),
+		"CREATE OR REPLACE FUNCTION public.concord_rt_ops_reader_disable()",
+		"REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_disable()") +
+		cut(serverOpsMetricsMigration(t, "000221_cp_runtime_reach_hardening.up.sql"),
+			"CREATE OR REPLACE FUNCTION public.concord_rt_ops_reader_enable()",
+			"REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_renew()") + `
+REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_disable(), public.concord_rt_ops_reader_enable(),
+    public.concord_rt_ops_reader_terminate(), public.concord_rt_ops_reader_password_is_null(),
+    public.concord_rt_ops_reader_renew() FROM PUBLIC;
+`
 }
 
 func TestShutdownControlPlaneWaitsForHTTPDrain(t *testing.T) {
