@@ -13252,8 +13252,9 @@ paths:
         restricts its backup codes for sign-in. Inline step-up keeps its existing factor rules.
         If the account has an eligible non-phone sign-in method (TOTP, WebAuthn or email),
         at least one must remain available even when a verified phone is enrolled.
-        Selecting sms requires an eligible verified phone. Selecting email or sms
-        automatically enables hardened recovery.
+        Selecting sms requires an eligible verified phone and at least one other
+        method (TOTP, WebAuthn or email) that remains eligible for sign-in.
+        Selecting email or sms automatically enables hardened recovery.
 
         Rate limit: 5 requests per minute (user-based).
 

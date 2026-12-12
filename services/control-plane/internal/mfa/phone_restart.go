@@ -58,11 +58,17 @@ func (p *PhoneOperations) cancelExpiredChallenge(ctx context.Context, canceler p
 	cancel()
 	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer stop()
-	if err != nil {
+	status := phoneverify.StatusCanceled
+	switch err {
+	case phoneverify.ErrVerificationGone:
+		status = phoneverify.StatusDeleted
+	case nil:
+		// The adapter verified a matching canceled response.
+	default:
 		_, err = p.markUncertainCheck(recordCtx, d.id, d.nonce, err)
 		return err
 	}
-	return p.recordTerminalVerification(recordCtx, d.id, d.nonce, d.cancel.VerificationSID, phoneverify.StatusCanceled)
+	return p.recordTerminalVerification(recordCtx, d.id, d.nonce, d.cancel.VerificationSID, status)
 }
 
 // A confirmed terminal result ends only the pinned verification. Expiry of

@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -29,8 +31,10 @@ var (
 	ErrUnavailable = errors.New("phone verification is unavailable")
 	// ErrRateLimited is a provider refusal that callers map to their existing local retry policy.
 	ErrRateLimited = errors.New("phone verification is rate limited")
-	// ErrTerminal is a terminal provider result such as an expired or already-consumed verification.
+	// ErrTerminal reports a generic 404. It cannot prove cancellation.
 	ErrTerminal = errors.New("phone verification is terminal")
+	// ErrVerificationGone is specific to cancellation of a pinned verification.
+	ErrVerificationGone = errors.New("phone verification no longer exists")
 	// ErrRejected is a provider refusal without a safe public diagnostic.
 	ErrRejected = errors.New("phone verification was rejected")
 	// ErrInvalidResponse prevents a malformed or mismatched response from authorizing an action.
@@ -292,6 +296,9 @@ func (c *Client) post(ctx context.Context, path string, form url.Values) (verify
 	defer func() {
 		_ = response.Body.Close()
 	}()
+	if response.StatusCode == http.StatusNotFound && form.Get("Status") == string(StatusCanceled) {
+		return verifyResponse{}, cancellationNotFound(response, path)
+	}
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusCreated {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64*1024))
 		return verifyResponse{}, providerStatus(response.StatusCode)
@@ -311,6 +318,40 @@ func (c *Client) post(ctx context.Context, path string, form url.Values) (verify
 		return verifyResponse{}, ErrInvalidResponse
 	}
 	return decoded, nil
+}
+
+// A 404 can also indicate a bad route. Only cancellation of the pinned
+// resource can use this result, never a start or a code check.
+func cancellationNotFound(response *http.Response, path string) error {
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" || len(response.Header.Values("Content-Type")) != 1 {
+		return ErrTerminal
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, verifyResponseMaxBytes+1))
+	if err != nil || len(body) > verifyResponseMaxBytes {
+		return ErrTerminal
+	}
+	var detail struct {
+		Status   int    `json:"status"`
+		Code     int    `json:"code"`
+		Message  string `json:"message"`
+		MoreInfo string `json:"more_info"`
+	}
+	// Reject duplicate names, trailing values and conflicting extra fields.
+	if err := jsonv2.Unmarshal(body, &detail, jsonv2.RejectUnknownMembers(true)); err != nil || detail.Status != http.StatusNotFound {
+		return ErrTerminal
+	}
+	switch detail.Code {
+	case 60431: // Verify-specific missing verification
+		return ErrVerificationGone
+	case 20404: // Generic not found. Verify can omit the API version in its message.
+		for _, resource := range []string{path, strings.TrimPrefix(path, "/v2")} {
+			if detail.Message == "The requested resource "+resource+" was not found" {
+				return ErrVerificationGone
+			}
+		}
+	}
+	return ErrTerminal
 }
 
 func verifyChannel(channel Channel) (string, error) {

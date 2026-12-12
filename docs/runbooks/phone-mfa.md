@@ -57,11 +57,12 @@ PHONE_MFA_CONSENT_VERSION. Record a new version before changing its meaning.
 
 ## Route gates and wire checks
 
-Phone controls are gated twice: `auth.phoneMfa` in `GET
-/api/v1/server/capabilities` controls whether a client offers them, and the
-server checks the same enabled configuration on every phone route. A missing
-`auth.phoneMfa` object means a client does not offer enrollment or phone
-delivery. It is not a reason to substitute phone for SMTP email.
+Clients offer enrollment and phone delivery only when `GET
+/api/v1/server/capabilities` includes `auth.phoneMfa`. The server also checks
+that delivery is enabled before starting, retrying or verifying enrollment
+and before sending a challenge. Authenticated owners can still check their
+status and withdraw consent while delivery is disabled. Withdrawal requires
+the usual factor-removal step-up. SMTP email remains independent.
 
 | Route | Gate | Verified wire contract |
 |---|---|---|
@@ -177,10 +178,16 @@ start a new challenge. The server first asks Verify to cancel the previous
 verification using its saved ID. Cleanup keeps that ID only while needed
 for cancellation, at most until the destination reservation expires. The
 old code cannot complete the new challenge. A confirmed cancellation or
-other confirmed terminal rejection releases the reservation. A timeout,
-a missing verification (HTTP 404), or an ambiguous response leaves the
-reservation in place for the rest of the safety window (24 hours and five
-minutes from the last send). Do not clear it manually.
+other confirmed terminal result releases the reservation.
+
+When canceling the saved verification, the server treats a Twilio HTTP 404
+as confirmation only for [60431](https://www.twilio.com/docs/api/errors/60431)
+or for [20404](https://www.twilio.com/docs/api/errors/20404) with a message
+naming the exact saved service and verification. The server checks the
+current factor and policy again before sending a new code. A generic 404,
+a timeout or any ambiguous response keeps the reservation for the rest of
+the safety window (24 hours and five minutes from the last send). Do not
+clear it manually.
 
 Rotate the destination lookup secret only in a maintenance procedure: disable
 phone MFA, drain every replica, confirm there are no enabled factors or live

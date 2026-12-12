@@ -135,6 +135,34 @@ func TestPhoneRestartRecoveryRequiresItsOwnEmailProof(t *testing.T) {
 	require.Equal(t, mfa.PhonePurposeRecovery, proof.Purpose)
 }
 
+func TestPhoneRestartConfirmedMissingVerificationRetiresOnlyOldChallenge(t *testing.T) {
+	f := newRestartFixture(t)
+	f.expire(t)
+	previousSID := f.provider.sid
+	f.provider.onCancel = func(context.Context) error { return phoneverify.ErrVerificationGone }
+	fresh := f.fresh()
+	op, err := f.engine.StartChallenge(t.Context(), fresh)
+	require.NoError(t, err)
+	require.NotEqual(t, f.first.ID, op.ID)
+	require.Len(t, f.provider.cancellations, 1)
+	require.Equal(t, previousSID, f.provider.cancellations[0].VerificationSID)
+	require.Equal(t, 2, f.provider.starts)
+
+	var oldState, providerState string
+	require.NoError(t, f.ts.DB.QueryRow(`SELECT o.state,c.provider_state FROM phone_mfa_operations o
+		JOIN phone_mfa_challenges c USING (operation_id)
+		WHERE o.operation_id=$1 AND c.provider_verification_sid=$2`, f.first.ID, previousSID).Scan(&oldState, &providerState))
+	require.Equal(t, "expired", oldState)
+	require.Equal(t, "deleted", providerState)
+	_, err = f.check(t, f.challenge)
+	require.ErrorIs(t, err, mfa.ErrPhoneMFAInvalid)
+	require.Zero(t, f.provider.checks)
+	f.provider.checkStatus = phoneverify.StatusApproved
+	proof, err := f.check(t, fresh)
+	require.NoError(t, err)
+	require.Equal(t, op.ID, proof.OperationID)
+}
+
 func TestPhoneRestartUnconfirmedCancellationPreservesFence(t *testing.T) {
 	f := newRestartFixture(t)
 	f.expire(t)
