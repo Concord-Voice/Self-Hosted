@@ -190,7 +190,8 @@ openssl pkey -in "$EXPORT/recovery-a.p8" -passin pass:wrong-passphrase -noout 2>
 python3 - "$AUTH/ceremony/delegation-1.json" "$(hex384 rsk)" "$(hex384 cp-tls-key.pin)" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["scope"] == sorted(d["scope"]) and len(d["scope"]) == 15
+assert d["scope"] == sorted(d["scope"]) and len(d["scope"]) == 14
+assert "enroll_existing" not in d["scope"] and "status" in d["scope"]
 assert d["not_after_ms"] - d["not_before_ms"] == 15552000000
 assert d["rsk_public_keys"][0].startswith("04" + sys.argv[2])
 assert d["cp_tls_pins"] == [sys.argv[3]]
@@ -198,7 +199,7 @@ assert (d["serial"], d["min_valid_serial"], d["product_root_gen"]) == (1, 1, 0)
 assert (d["tau_ms"], d["delta_ms"], d["g_ms"]) == (600000, 259200000, 900000)
 PY
 spec_rc=$?
-if [[ $spec_rc -eq 0 ]]; then pass "the first delegation carries the keys, the full scope and 180 days"
+if [[ $spec_rc -eq 0 ]]; then pass "the first delegation carries the keys, the granted scope and 180 days"
 else fail "the first delegation spec is wrong"
 fi
 

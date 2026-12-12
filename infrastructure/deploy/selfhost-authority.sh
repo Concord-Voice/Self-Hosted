@@ -34,8 +34,10 @@ readonly AUTHORITY_APP_UID=65532 AUTHORITY_PG_UID=70 AUTHORITY_CP_UID=10006
 # SHA-384 of the empty population: a fresh install has no legacy accounts to
 # seal (§2.17). cmd/authority-ceremony's tests check it against the contract.
 readonly AUTHORITY_EMPTY_POPULATION_DIGEST=38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b
-# Every scope value, sorted; checked by the same test.
-readonly AUTHORITY_SCOPE='add_device bind_recovery cancel_pending cancel_recovery_bind enroll_existing enroll_new erase recover replace_root revoke_root rotate_ek rotate_root status suspend unsuspend'
+# The delegation scope that init, upgrade and renew grant, sorted; checked by
+# the same test. enroll_existing is withheld until legacy-key retention and the
+# own-pin check ship (DoR D-102, D-168, D-183); the contract still defines it.
+readonly AUTHORITY_SCOPE='add_device bind_recovery cancel_pending cancel_recovery_bind enroll_new erase recover replace_root revoke_root rotate_ek rotate_root status suspend unsuspend'
 # DoR Tier 2 defaults: tau 10 min, delta 72 h, G 15 min, lifetime 180 d
 # (under the 400-d ceiling). health warns 21 d before not_after_ms.
 readonly AUTHORITY_TAU_MS=600000 AUTHORITY_DELTA_MS=259200000 AUTHORITY_G_MS=900000
