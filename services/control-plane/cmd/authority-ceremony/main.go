@@ -847,9 +847,13 @@ func showTrust(args []string, e env) error {
 		return fmt.Errorf("trust: %w", tr.Halted())
 	}
 	hw := tr.HighWater()
+	// primary_a and primary_b are the current generation's primaries, the
+	// keys sign-delegation requires: renew checks its key files against them,
+	// so a succession whose primaries are not installed fails before it signs.
+	pa, pb := tr.CurrentPrimaries()
 	p := &printer{w: e.out}
-	p.f("realm_id=%s\ngeneration=%d\nserial=%d\nmin_valid_serial=%d\nnot_before_ms=%d\nnot_after_ms=%d\n",
-		d.RealmID, hw.Gen, hw.Serial, hw.MinValid, d.NotBeforeMs, d.NotAfterMs)
+	p.f("realm_id=%s\ngeneration=%d\nserial=%d\nmin_valid_serial=%d\nnot_before_ms=%d\nnot_after_ms=%d\nprimary_a=%x\nprimary_b=%x\n",
+		d.RealmID, hw.Gen, hw.Serial, hw.MinValid, d.NotBeforeMs, d.NotAfterMs, pa, pb)
 	return p.err
 }
 
