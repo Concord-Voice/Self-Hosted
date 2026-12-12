@@ -14,7 +14,7 @@ import (
 )
 
 func TestRuntimeURL_SwapsOnlyTheUser(t *testing.T) {
-	owner := "postgres://concord:owner-pw@db.example:6543/concord_test?sslmode=disable&connect_timeout=5"
+	owner := "postgres://concord:owner-pw@db.example:6543/concord_test?sslmode=disable&connect_timeout=5" // #nosec G101 -- fixture URL, not a credential
 	got, err := runtimeURLFor(owner)
 	require.NoError(t, err)
 	u, err := url.Parse(got)
