@@ -3394,6 +3394,16 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 		return
 	}
 
+	restrictPhone := slices.Contains(requested, "sms")
+	var delivery emailSmsState
+	if restrictPhone {
+		delivery = h.readEmailSmsForSync(ctx, userID)
+		if !delivery.known || h.phone == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationUnavailable})
+			return
+		}
+	}
+
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateSettings})
@@ -3404,12 +3414,7 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch MFA status"})
 		return
 	}
-	phoneEligible := false
-	if slices.Contains(requested, "sms") {
-		if h.phone == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationUnavailable})
-			return
-		}
+	if restrictPhone {
 		eligible, err := h.phone.FactorEligibleTx(ctx, tx, userID)
 		if err != nil {
 			h.log.Error("Failed to read phone MFA eligibility for recovery-only update", "error", err, "user_id", userID)
@@ -3420,7 +3425,12 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "A verified phone MFA method is required"})
 			return
 		}
-		phoneEligible = true
+		// Rebuild from the locked account before checking the last sign-in
+		// method. A stale listing can both hide and invent an authenticator.
+		if err := h.syncMFAFlagsTx(ctx, tx, userID, delivery); err != nil {
+			h.failMFAFactorWrite(c, "Failed to sync MFA flags for phone recovery policy", errMsgFailedUpdateSettings, err)
+			return
+		}
 	}
 	var enabledMethods []string
 	err = tx.QueryRowContext(ctx, `SELECT mfa_methods FROM users WHERE id=$1`, userID).Scan(pq.Array(&enabledMethods))
@@ -3429,11 +3439,9 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch MFA status"})
 		return
 	}
-	if phoneEligible && !containsStr(enabledMethods, "sms") {
-		enabledMethods = append(enabledMethods, "sms")
-	}
-
-	if strandsSignIn(enabledMethods, requested) {
+	// Legacy SMS-only accounts can still clear restrictions. A verified
+	// phone can be reserved only with another usable sign-in method.
+	if strandsSignIn(enabledMethods, requested) || (restrictPhone && countLoginEligible(enabledMethods, requested) == 0) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "At least one MFA method must remain eligible for login"})
 		return
 	}

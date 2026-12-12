@@ -359,6 +359,41 @@ func TestPhoneMFAStatusReconciliationRetainsDurablePhoneForRecoveryOnly(t *testi
 	assert.NotContains(t, challenge.Methods, "sms", "the recovery-only phone must not remain eligible at the next sign-in")
 }
 
+// A stale listing cannot stand in for the last real sign-in factor. Normal
+// removal already protects the last authenticator, so seed drift directly.
+func TestPhoneRecoveryOnlyRefusesToReserveLastSignInFactor(t *testing.T) {
+	ts, _, user, _, _ := phoneRecoveryFixture(t, nil)
+	_, err := ts.DB.Exec(`UPDATE user_mfa_totp SET enabled=false WHERE user_id=$1`, user.ID)
+	require.NoError(t, err)
+
+	for _, listing := range []string{"{sms}", "{sms,totp}"} {
+		_, err = ts.DB.Exec(`UPDATE users SET mfa_methods=$1 WHERE id=$2`, listing, user.ID)
+		require.NoError(t, err)
+		response := ts.DoRequest(http.MethodPut, urlRecoveryOnly, map[string]any{
+			"password": testPassword, "methods": []string{"sms"},
+		}, testhelpers.AuthHeaders(user.AccessToken))
+		require.Equal(t, http.StatusBadRequest, response.Code)
+		require.Contains(t, response.Body.String(), "At least one MFA method must remain eligible")
+		var restricted bool
+		require.NoError(t, ts.DB.QueryRow(`SELECT 'sms'=ANY(recovery_only_methods) FROM users WHERE id=$1`, user.ID).Scan(&restricted))
+		require.False(t, restricted)
+	}
+}
+
+func TestPhoneRecoveryOnlyRepairsDriftBeforeRestricting(t *testing.T) {
+	ts, _, user, secret, _ := phoneRecoveryFixture(t, nil)
+	_, err := ts.DB.Exec(`UPDATE users SET mfa_methods='{}' WHERE id=$1`, user.ID)
+	require.NoError(t, err)
+	response := ts.DoRequest(http.MethodPut, urlRecoveryOnly, map[string]any{
+		"password": testPassword, "mfa_code": phoneSettingsTOTPCode(t, secret), "methods": []string{"sms"},
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, response.Code)
+	var reconciled bool
+	require.NoError(t, ts.DB.QueryRow(`SELECT mfa_methods @> ARRAY['totp','sms']::text[]
+		AND recovery_only_methods=ARRAY['sms']::text[] FROM users WHERE id=$1`, user.ID).Scan(&reconciled))
+	require.True(t, reconciled)
+}
+
 func TestPhoneEnrollmentSMTPFailureReturnsRetryableOperation(t *testing.T) {
 	provider := &recordingPhoneProvider{}
 	host, port, roots, mailCode := captureVerificationEmail(t, true)
