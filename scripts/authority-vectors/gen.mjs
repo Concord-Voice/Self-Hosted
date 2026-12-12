@@ -3535,6 +3535,18 @@ async function recoveryVectors(ctx) {
   await a.bindRecovery({ wait: 'now', key: first.key });
   await step(ctx, 'neg/proof/6-key-burned-by-an-activated-recover', a, 'recover', { dry: true }, 'transition_invalid');
 
+  // E3-06: recover n is still raw pending, and n+1, issued at its
+  // anb and built on H_act, replays n's own binding proof. Under H_pend the
+  // key is not burned, but the result is H_act's post-state, so checkPost
+  // refuses it; R3 selects H_act, and check 6 runs on the selected head
+  // afterwards and refuses the burned key: transition_invalid, never
+  // hypothesis_conflict.
+  const e306 = await bound();
+  const e306Bind = e306.L.bound;
+  await e306.op('recover');
+  await step(ctx, 'neg/e3-06/recover-reuses-burned-key', e306, 'recover', { binding: e306Bind, at: e306.s.anb, dry: true },
+    'transition_invalid');
+
   // recover_index is ascending bytewise over its text, not numerically
   // (DoR:865, E3-07): recovers activated at seq 9 and then seq 11 persist as
   // ["11.…", "9.…"]. The chain starts from the persisted head at seq 8, so the

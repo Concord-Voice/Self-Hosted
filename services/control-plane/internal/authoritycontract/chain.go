@@ -538,6 +538,15 @@ func pickHypothesis(t *Trust, prev ChainHead, prevIdx int, pp pub, pb parsedBund
 		return stepOut{}, r
 	}
 	c := cs[i]
+	// §2.22 check 6's position and key clauses run after R3 has selected the
+	// hypothesis, on its head (E3-06). As a selection check it would refuse
+	// H_act for a key n's activation burns while H_pend fails checkPost, and
+	// R3 would report hypothesis_conflict in place of transition_invalid.
+	if c.row.N == 20 {
+		if r := checkRecoverIndex(c.head, pb.bind); r != ReasonOK {
+			return stepOut{}, r
+		}
+	}
 	after, move := c.head, c.move
 	move.appendResult(&after, pb, segmentOf(c.head, c.f.Root))
 	afterIdx, ok := move.fits(after, prevIdx)
