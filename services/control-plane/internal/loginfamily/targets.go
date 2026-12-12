@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -16,7 +17,7 @@ type captureFilter struct {
 	sids     []string
 	preserve uuid.UUID
 	epoch    string
-	staged   uuid.UUID
+	staged   []string
 }
 
 // ResolveTargetSIDTx captures the owned family for a SID, including an already-terminal family.
@@ -54,39 +55,30 @@ func CaptureDisplacementTargetsTx(ctx context.Context, tx *sql.Tx, user UserAuth
 	if err := checkUser(ctx, tx, user, true); err != nil {
 		return Targets{}, err
 	}
-	if err := prepareTargetStorage(ctx, tx, user.state); err != nil {
-		return Targets{}, err
-	}
-	staged, err := newToken()
-	if err != nil {
-		return Targets{}, err
-	}
 	// Keep unused fallback metadata out of the machine query entirely: binding
 	// an IP parameter would parse it as inet even in an unselected CASE arm.
-	predicate := ` AND r.machine_id=$3`
-	args := []any{user.userID, staged, machineID}
+	predicate := ` AND r.machine_id=$2`
+	args := []any{user.userID, machineID}
 	if machineID == "" {
-		predicate = ` AND r.ip_address=$3 AND r.user_agent=$4`
-		args = []any{user.userID, staged, ipAddress, userAgent}
+		predicate = ` AND r.ip_address=$2 AND r.user_agent=$3`
+		args = []any{user.userID, ipAddress, userAgent}
 	}
-	// Validate all matched SIDs and retain their deduplicated families in one
+	// Validate all matched SIDs and return their deduplicated families from one
 	// statement snapshot. Refresh cleanup may remove expired rows without the
-	// user lock, so later family pages must read only this frozen SQL frontier.
+	// user lock, so later family pages read only this frozen frontier, held in
+	// memory (the runtime role has no TEMPORARY privilege).
 	// LEFT JOIN preserves missing/foreign membership as a uniform refusal.
 	var valid bool
-	err = tx.QueryRowContext(ctx, `WITH matched AS MATERIALIZED (
+	var staged pq.StringArray
+	err := tx.QueryRowContext(ctx, `WITH matched AS MATERIALIZED (
  SELECT f.family_id FROM refresh_tokens r
  LEFT JOIN login_family_sids s ON s.sid=r.id AND s.user_id=r.user_id
  LEFT JOIN login_families f ON f.family_id=s.family_id AND f.user_id=r.user_id
  WHERE r.user_id=$1 AND r.revoked_at IS NULL`+predicate+`
-), validity AS MATERIALIZED (
- SELECT NOT EXISTS (SELECT 1 FROM matched WHERE family_id IS NULL) AS valid
-), staged AS (
- INSERT INTO pg_temp.loginfamily_targets(capture,family_id)
- SELECT DISTINCT $2::uuid,family_id FROM matched WHERE (SELECT valid FROM validity)
- RETURNING family_id
 )
-SELECT valid FROM validity`, args...).Scan(&valid)
+SELECT NOT EXISTS (SELECT 1 FROM matched WHERE family_id IS NULL),
+ COALESCE((SELECT array_agg(DISTINCT family_id ORDER BY family_id) FROM matched
+  WHERE family_id IS NOT NULL), '{}')`, args...).Scan(&valid, &staged)
 	if err != nil {
 		return Targets{}, sqlFailure(err)
 	}
@@ -130,31 +122,27 @@ func CaptureEpochTargetsTx(ctx context.Context, tx *sql.Tx, user UserAuthority, 
 	}
 	return captureTargets(ctx, tx, user, captureFilter{kind: "epoch", epoch: epoch})
 }
+// captureTargets locks the frontier page by page in ascending family_id order
+// and keeps it in memory, so it needs no temporary relation.
 func captureTargets(ctx context.Context, tx *sql.Tx, user UserAuthority, filter captureFilter) (Targets, error) {
-	if err := prepareTargetStorage(ctx, tx, user.state); err != nil {
-		return Targets{}, err
-	}
 	token, err := newToken()
 	if err != nil {
 		return Targets{}, err
 	}
+	var families []uuid.UUID
 	after := uuid.Nil
 	for {
 		page, err := capturePage(ctx, tx, user.userID, filter, after)
 		if err != nil {
 			return Targets{}, err
 		}
-		for _, id := range page {
-			if _, err = tx.ExecContext(ctx, `INSERT INTO pg_temp.loginfamily_targets(capture,family_id) VALUES ($1,$2)`, token, id); err != nil {
-				return Targets{}, sqlFailure(err)
-			}
-		}
+		families = append(families, page...)
 		if len(page) < targetPageSize {
 			break
 		}
 		after = page[len(page)-1]
 	}
-	targets := Targets{user: user, token: token}
+	targets := Targets{user: user, token: token, families: families}
 	if filter.kind == "epoch" {
 		epoch := filter.epoch
 		targets.epoch = &epoch
@@ -168,9 +156,8 @@ func capturePage(ctx context.Context, tx *sql.Tx, user uuid.UUID, filter capture
    OR ($3='epoch' AND f.credential_epoch=$5)
    OR ($3='sids' AND EXISTS (SELECT 1 FROM login_family_sids s
        WHERE s.family_id=f.family_id AND s.user_id=$1 AND s.sid=ANY($6::uuid[])))
-   OR ($3='displacement' AND EXISTS (SELECT 1 FROM pg_temp.loginfamily_targets t
-       WHERE t.capture=$7 AND t.family_id=f.family_id)))
- ORDER BY f.family_id LIMIT 100 FOR NO KEY UPDATE OF f`, user, after, filter.kind, filter.preserve, filter.epoch, pq.Array(filter.sids), filter.staged)
+   OR ($3='displacement' AND f.family_id=ANY($7::uuid[])))
+ ORDER BY f.family_id LIMIT 100 FOR NO KEY UPDATE OF f`, user, after, filter.kind, filter.preserve, filter.epoch, pq.Array(filter.sids), pq.Array(filter.staged))
 	if err != nil {
 		return nil, sqlFailure(err)
 	}
@@ -201,7 +188,8 @@ func checkTargets(ctx context.Context, tx *sql.Tx, targets Targets) error {
 }
 
 // CapturedFamilySubsetTx intersects a caller's bounded local candidates with
-// the exact transaction-captured frontier without loading that frontier.
+// the exact transaction-captured frontier. The frontier is sorted, so each
+// candidate is a binary search.
 func CapturedFamilySubsetTx(ctx context.Context, tx *sql.Tx, targets Targets, candidates []uuid.UUID) ([]uuid.UUID, error) {
 	if err := checkTargets(ctx, tx, targets); err != nil {
 		return nil, err
@@ -210,34 +198,32 @@ func CapturedFamilySubsetTx(ctx context.Context, tx *sql.Tx, targets Targets, ca
 	if err != nil || len(ids) == 0 {
 		return nil, err
 	}
-	values := make([]string, 0, len(ids))
-	for _, id := range ids {
-		values = append(values, id.String())
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT family_id FROM pg_temp.loginfamily_targets
- WHERE capture=$1 AND family_id=ANY($2::uuid[]) ORDER BY family_id`, targets.token, pq.Array(values))
-	if err != nil {
-		return nil, sqlFailure(err)
-	}
 	var selected []uuid.UUID
-	for rows.Next() {
-		var id uuid.UUID
-		if err = rows.Scan(&id); err != nil {
-			break
+	for _, id := range ids {
+		if _, found := slices.BinarySearchFunc(targets.families, id, compareID); found {
+			selected = append(selected, id)
 		}
-		selected = append(selected, id)
-	}
-	err = errors.Join(err, rows.Err(), rows.Close())
-	if err != nil {
-		return nil, sqlFailure(err)
 	}
 	return selected, nil
 }
 
-func capturedPage(ctx context.Context, tx *sql.Tx, targets Targets, after uuid.UUID) (page []familyRecord, retErr error) {
+// compareID orders UUIDs bytewise, as PostgreSQL orders uuid values.
+func compareID(a, b uuid.UUID) int { return slices.Compare(a[:], b[:]) }
+
+// familyArray renders ids as a uuid[] parameter.
+func familyArray(ids []uuid.UUID) any {
+	values := make([]string, 0, len(ids))
+	for _, id := range ids {
+		values = append(values, id.String())
+	}
+	return pq.Array(values)
+}
+
+// capturedPage reads one chunk (at most a page) of the captured frontier.
+func capturedPage(ctx context.Context, tx *sql.Tx, targets Targets, chunk []uuid.UUID) (page []familyRecord, retErr error) {
 	rows, err := tx.QueryContext(ctx, `SELECT f.user_id,f.family_id,f.credential_epoch,f.terminal_at,f.auth_operation_id,f.epoch_generation
- FROM pg_temp.loginfamily_targets t JOIN login_families f ON f.family_id=t.family_id
- WHERE t.capture=$1 AND f.user_id=$2 AND f.family_id>$3 ORDER BY f.family_id LIMIT 100`, targets.token, targets.user.userID, after)
+ FROM login_families f
+ WHERE f.family_id=ANY($1::uuid[]) AND f.user_id=$2 ORDER BY f.family_id`, familyArray(chunk), targets.user.userID)
 	if err != nil {
 		return nil, sqlFailure(err)
 	}
@@ -259,20 +245,4 @@ func capturedPage(ctx context.Context, tx *sql.Tx, targets Targets, after uuid.U
 		return nil, sqlFailure(err)
 	}
 	return page, nil
-}
-
-// Only captures require temporary SQL storage. Productive guards and mint paths
-// incur no temporary-table DDL. Rows live until the caller commits or rolls back.
-func prepareTargetStorage(ctx context.Context, tx *sql.Tx, state *authorityState) error {
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.targetsReady {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE loginfamily_targets
- (capture UUID NOT NULL, family_id UUID NOT NULL, PRIMARY KEY (capture, family_id)) ON COMMIT DROP`); err != nil {
-		return sqlFailure(err)
-	}
-	state.targetsReady = true
-	return nil
 }

@@ -4,12 +4,13 @@ import (
 	"crypto/sha256"
 	lf "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
-	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -73,7 +74,8 @@ func displacementStagingQuery(t *testing.T, fallback bool) string {
 		}
 	}
 	query := expand(queries[0])
-	require.True(t, strings.Contains(query, "INSERT INTO pg_temp.loginfamily_targets"))
+	require.True(t, strings.Contains(query, "array_agg(DISTINCT family_id ORDER BY family_id)"))
+	require.False(t, strings.Contains(query, "pg_temp"))
 	t.Logf("task8-displacement-source sha256=%x function=CaptureDisplacementTargetsTx fallback=%t", sha256.Sum256(raw), fallback)
 	return query
 }
@@ -105,16 +107,22 @@ func TestDisplacementQueryWorkloadActualStagingCTEs(t *testing.T) {
 			}
 			_, err := lf.CaptureDisplacementTargetsTx(ctx, tx, actor, machine, "198.51.100.1", "fixture-agent")
 			require.NoError(t, err)
-			capture := uuid.New()
-			args := []any{user, capture, machine}
+			args := []any{user, machine}
 			if fallback {
-				args = []any{user, capture, "198.51.100.1", "fixture-agent"}
+				args = []any{user, "198.51.100.1", "fixture-agent"}
 			}
-			workloadPlan(t, tx, "actual-displacement-staging-"+name, displacementStagingQuery(t, fallback), args...)
-			var staged int
-			require.NoError(t, tx.QueryRow(`SELECT count(*) FROM pg_temp.loginfamily_targets WHERE capture=$1`, capture).Scan(&staged))
-			require.Equal(t, 207, staged)
-			t.Logf("task8-displacement matched_refresh_rows=621 excluded_refresh_rows=3 distinct_staged_families=%d TEMP_privilege=usable EXPLAIN_ANALYZE_executes_INSERT=true rollback=true", staged)
+			query := displacementStagingQuery(t, fallback)
+			workloadPlan(t, tx, "actual-displacement-staging-"+name, query, args...)
+			var valid bool
+			var staged pq.StringArray
+			require.NoError(t, tx.QueryRow(query, args...).Scan(&valid, &staged))
+			require.True(t, valid)
+			require.Len(t, staged, 207)
+			require.True(t, slices.IsSorted(staged))
+			var temps int
+			require.NoError(t, tx.QueryRow(`SELECT count(*) FROM pg_class WHERE relpersistence = 't'`).Scan(&temps))
+			require.Zero(t, temps)
+			t.Logf("task8-displacement matched_refresh_rows=621 excluded_refresh_rows=3 distinct_staged_families=%d temporary_relations=0 rollback=true", len(staged))
 			require.NoError(t, tx.Rollback())
 			require.EqualValues(t, 208, count(t, db, `SELECT count(*) FROM login_families`))
 			require.EqualValues(t, 624, count(t, db, `SELECT count(*) FROM refresh_tokens`))

@@ -58,9 +58,9 @@ func RevokeFamiliesForEpochTx(ctx context.Context, tx *sql.Tx, targets Targets, 
 }
 func revokeCaptured(ctx context.Context, tx *sql.Tx, targets Targets, cause AuthCause, epoch *EpochOwner) (RevocationResult, error) {
 	run := capturedRevocation{tx: tx, targets: targets, cause: cause, epoch: epoch}
-	after := uuid.Nil
-	for {
-		page, err := capturedPage(ctx, tx, targets, after)
+	for start := 0; start < len(targets.families); start += targetPageSize {
+		chunk := targets.families[start:min(start+targetPageSize, len(targets.families))]
+		page, err := capturedPage(ctx, tx, targets, chunk)
 		if err != nil {
 			return RevocationResult{}, err
 		}
@@ -69,10 +69,6 @@ func revokeCaptured(ctx context.Context, tx *sql.Tx, targets Targets, cause Auth
 				return RevocationResult{}, err
 			}
 		}
-		if len(page) < targetPageSize {
-			break
-		}
-		after = page[len(page)-1].binding.FamilyID
 	}
 	if run.operation != uuid.Nil {
 		if err := sealRevocationOperation(ctx, tx, run.operation); err != nil {
@@ -188,9 +184,9 @@ func capturedOwners(ctx context.Context, tx *sql.Tx, targets Targets) (owners []
 	// result, never a second copy/map proportional to the family frontier.
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT CASE WHEN f.auth_operation_id IS NOT NULL THEN 'auth' ELSE 'epoch' END AS kind,
  f.user_id,f.auth_operation_id,f.epoch_generation
- FROM pg_temp.loginfamily_targets t JOIN login_families f ON f.family_id=t.family_id
- WHERE t.capture=$1 AND f.user_id=$2 AND f.terminal_at IS NOT NULL
- ORDER BY kind,f.user_id,f.auth_operation_id,f.epoch_generation`, targets.token, targets.user.userID)
+ FROM login_families f
+ WHERE f.family_id=ANY($1::uuid[]) AND f.user_id=$2 AND f.terminal_at IS NOT NULL
+ ORDER BY kind,f.user_id,f.auth_operation_id,f.epoch_generation`, familyArray(targets.families), targets.user.userID)
 	if err != nil {
 		return nil, sqlFailure(err)
 	}
