@@ -78,6 +78,7 @@ func SignSig(t testing.TB, k *ecdsa.PrivateKey, role string, digest []byte) []by
 	return p1363(t, k, ac.Sig{Role: role, Digest: digest}.Encode())
 }
 
+// allScope is every scope value except the reserved rotate_dkx, sorted.
 func allScope() []string {
 	s := []string{ac.OpCancelPending, ac.OpEnrollExisting, ac.OpEnrollNew, ac.OpErase, ac.OpRecover, ac.OpReplaceRoot,
 		ac.OpRevokeRoot, ac.OpRotateEK, ac.OpRotateRoot, ac.OpSuspend, ac.OpUnsuspend, ac.OpAddDevice, ac.OpBindRecovery,
