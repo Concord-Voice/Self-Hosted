@@ -51,6 +51,7 @@ Channel management can now be delegated on a single channel, and Administrator n
 
 ### Fixed
 
+- **Voice:** Server voice joins and heartbeat recoveries now broadcast the participant’s stored profile, media flags, server mute and deafen state, and timestamps. If those details cannot be read, the participant update rolls back.
 - **Operations:** The message ID reservation backfill can be retried after trigger cleanup times out. It releases the advisory lock by closing its PostgreSQL session, avoiding a panic during teardown ([#589](https://github.com/Concord-Voice/Self-Hosted/pull/589)). An invalid PostgreSQL connection string now fails before the pool opens.
 
 - **Media:** The limit on unfinished avatar and banner uploads now applies on databases with a linguistic collation such as en_US. Before, it never counted pending deletes there, so it never refused an upload. The check now reads a byte-ordered index (migration 000212) instead of scanning every deletion record.
