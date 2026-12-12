@@ -56,14 +56,7 @@ func RekeyPhoneFactors(ctx context.Context, db *sql.DB, ring *Keyring, batchSize
 	}
 	active := ring.ActiveVersion()
 	if dryRun {
-		counts, countErr := countPendingPhoneRekeyRowsQuery(ctx, db, active)
-		if countErr != nil {
-			return result, countErr
-		}
-		result.Scanned = counts.factors
-		result.CandidatePending = counts.candidates
-		result.Pending = counts.total()
-		return result, nil
+		return dryRunPhoneFactorRekey(ctx, db, active, result)
 	}
 
 	cursor := ""
@@ -101,6 +94,17 @@ func RekeyPhoneFactors(ctx context.Context, db *sql.DB, ring *Keyring, batchSize
 			}
 		}
 	}
+}
+
+func dryRunPhoneFactorRekey(ctx context.Context, db *sql.DB, active int, result PhoneRekeyResult) (PhoneRekeyResult, error) {
+	counts, err := countPendingPhoneRekeyRowsQuery(ctx, db, active)
+	if err != nil {
+		return result, err
+	}
+	result.Scanned = counts.factors
+	result.CandidatePending = counts.candidates
+	result.Pending = counts.total()
+	return result, nil
 }
 
 func phoneMFARekeySchemaAvailable(ctx context.Context, db *sql.DB) (bool, error) {

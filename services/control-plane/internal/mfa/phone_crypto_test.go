@@ -44,6 +44,49 @@ func TestPhoneContactCipherBindsAccountRecordAndUse(t *testing.T) {
 	require.NotEqual(t, a, b)
 }
 
+func TestPhoneContactRejectsInvalidStorageMaterial(t *testing.T) {
+	ring, err := ParseKeyring(strings.Repeat("31", 32), 1, "")
+	require.NoError(t, err)
+	owner, record := uuid.NewString(), uuid.NewString()
+	const phone = "+12025550133"
+	for _, tt := range []struct {
+		name, owner, record, number string
+		key                         *Keyring
+	}{
+		{"invalid owner", "invalid", record, phone, ring},
+		{"invalid record", owner, "invalid", phone, ring},
+		{"noncanonical phone", owner, record, "+1 202 555 0133", ring},
+		{"unavailable key", owner, record, phone, &Keyring{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ciphertext, nonce, version, err := tt.key.sealPhone(tt.owner, tt.record, true, tt.number)
+			require.ErrorIs(t, err, errPhoneCiphertext)
+			require.Empty(t, ciphertext)
+			require.Empty(t, nonce)
+			require.Zero(t, version)
+		})
+	}
+	for _, tt := range []struct {
+		name, owner       string
+		ciphertext, nonce []byte
+		version           int
+	}{
+		{"invalid owner", "invalid", nil, make([]byte, phoneNonceSize), 1},
+		{"invalid nonce", owner, nil, nil, 1},
+		{"oversized sealed value", owner, make([]byte, 65), make([]byte, phoneNonceSize), 1},
+		{"unknown key version", owner, nil, make([]byte, phoneNonceSize), 2},
+	} {
+		t.Run("open/"+tt.name, func(t *testing.T) {
+			number, err := ring.openPhone(tt.owner, record, true, tt.ciphertext, tt.nonce, tt.version)
+			require.ErrorIs(t, err, errPhoneCiphertext)
+			require.Empty(t, number)
+		})
+	}
+	digest, err := phoneDestinationDigest(nil, phone)
+	require.ErrorIs(t, err, errPhoneCiphertext)
+	require.Empty(t, digest)
+}
+
 func TestPhoneDeploymentFingerprintsBindIndependentLookupKey(t *testing.T) {
 	cfg := config.PhoneMFAConfig{
 		DestinationHMACKey: strings.Repeat("k", 32),

@@ -26,6 +26,15 @@ type PhoneRecoveryProof struct {
 	FactorRevision string
 }
 
+type recoveryProofValidationRequest struct {
+	userID          string
+	recoveryJTI     string
+	credentialEpoch string
+	consumed        bool
+	expected        PhoneRecoveryProof
+	currentInline   []string
+}
+
 // hasEnabledRecoveryPhone keeps the historical email-only recovery path
 // available when phone MFA is not configured. Once a phone operations service
 // is wired, an unreadable factor store fails recovery closed.
@@ -298,7 +307,12 @@ func (p *PhoneOperations) RecordRecoveryPhoneProofTx(ctx context.Context, tx *sq
 // caller holds the user lock, then consumes exactly the recovery proof and its
 // approved local operation before final recovery authority is signed.
 func (p *PhoneOperations) ValidateRecoveryPhoneProofTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, credentialEpoch string, currentInline []string) (PhoneRecoveryProof, error) {
-	proof, operationID, err := p.validateRecoveryProofTx(ctx, tx, userID, recoveryJTI, credentialEpoch, false, PhoneRecoveryProof{}, currentInline)
+	proof, operationID, err := p.validateRecoveryProofTx(ctx, tx, recoveryProofValidationRequest{
+		userID:          userID,
+		recoveryJTI:     recoveryJTI,
+		credentialEpoch: credentialEpoch,
+		currentInline:   currentInline,
+	})
 	if err != nil {
 		return PhoneRecoveryProof{}, err
 	}
@@ -340,49 +354,54 @@ func (p *PhoneOperations) ValidateRecoveryPhoneProofTx(ctx context.Context, tx *
 // factor replacement, factor disable, email change, epoch rotation, expiry,
 // or a malformed/mismatched durable recovery transaction.
 func (p *PhoneOperations) ValidateConsumedRecoveryPhoneProofTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, credentialEpoch string, expected PhoneRecoveryProof, currentInline []string) error {
-	_, _, err := p.validateRecoveryProofTx(ctx, tx, userID, recoveryJTI, credentialEpoch, true, expected, currentInline)
+	_, _, err := p.validateRecoveryProofTx(ctx, tx, recoveryProofValidationRequest{
+		userID:          userID,
+		recoveryJTI:     recoveryJTI,
+		credentialEpoch: credentialEpoch,
+		consumed:        true,
+		expected:        expected,
+		currentInline:   currentInline,
+	})
 	return err
 }
 
-func (p *PhoneOperations) validateRecoveryProofTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, credentialEpoch string, consumed bool, expected PhoneRecoveryProof, currentInline []string) (PhoneRecoveryProof, string, error) {
-	if tx == nil || userID == "" || recoveryJTI == "" || !validRecoveryInlineMethods(currentInline) {
+func (p *PhoneOperations) validateRecoveryProofTx(ctx context.Context, tx *sql.Tx, request recoveryProofValidationRequest) (PhoneRecoveryProof, string, error) {
+	if tx == nil || request.userID == "" || request.recoveryJTI == "" || !validRecoveryInlineMethods(request.currentInline) {
 		return PhoneRecoveryProof{}, "", auth.ErrRecoveryProofInvalid
 	}
-	consumedClause := "IS NULL"
-	operationState := "approved"
-	if consumed {
-		consumedClause = "IS NOT NULL"
-		operationState = "consumed"
-	}
-	query := `SELECT factor_id::text, factor_revision::text, credential_epoch, email_fingerprint, email_proof_id,
+	const query = `SELECT factor_id::text, factor_revision::text, credential_epoch, email_fingerprint, email_proof_id,
 		operation_id::text, required_inline_methods, proved_inline_methods,
 		email_proved_at IS NOT NULL, phone_proved_at IS NOT NULL
 		FROM mfa_recovery_phone_proofs
-		WHERE recovery_jti = $1 AND user_id = $2 AND consumed_at ` + consumedClause + `
+		WHERE recovery_jti = $1 AND user_id = $2 AND (consumed_at IS NOT NULL) = $3
 		AND expires_at > clock_timestamp() FOR UPDATE`
+	operationState := "approved"
+	if request.consumed {
+		operationState = "consumed"
+	}
 	var proof PhoneRecoveryProof
 	var storedEpoch, emailFingerprint, emailProofID, operationID string
 	var required, proved []string
 	var emailProved, phoneProved bool
-	if err := tx.QueryRowContext(ctx, query, recoveryJTI, userID).Scan(&proof.FactorID, &proof.FactorRevision,
+	if err := tx.QueryRowContext(ctx, query, request.recoveryJTI, request.userID, request.consumed).Scan(&proof.FactorID, &proof.FactorRevision,
 		&storedEpoch, &emailFingerprint, &emailProofID, &operationID, pq.Array(&required), pq.Array(&proved), &emailProved, &phoneProved); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PhoneRecoveryProof{}, "", auth.ErrRecoveryProofInvalid
 		}
 		return PhoneRecoveryProof{}, "", fmt.Errorf("%w: lock completed phone recovery proof: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
-	if !sameRecoveryEpoch(storedEpoch, credentialEpoch) || emailProofID == "" || operationID == "" || !emailProved || !phoneProved || !recoveryInlineAlternativeSatisfied(proved, required) || !recoveryInlineAlternativeSatisfied(proved, currentInline) {
+	if !sameRecoveryEpoch(storedEpoch, request.credentialEpoch) || emailProofID == "" || operationID == "" || !emailProved || !phoneProved || !recoveryInlineAlternativeSatisfied(proved, required) || !recoveryInlineAlternativeSatisfied(proved, request.currentInline) {
 		return PhoneRecoveryProof{}, "", auth.ErrRecoveryProofInvalid
 	}
-	if expected.FactorID != "" && (subtle.ConstantTimeCompare([]byte(proof.FactorID), []byte(expected.FactorID)) != 1 ||
-		subtle.ConstantTimeCompare([]byte(proof.FactorRevision), []byte(expected.FactorRevision)) != 1) {
+	if request.expected.FactorID != "" && (subtle.ConstantTimeCompare([]byte(proof.FactorID), []byte(request.expected.FactorID)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(proof.FactorRevision), []byte(request.expected.FactorRevision)) != 1) {
 		return PhoneRecoveryProof{}, "", auth.ErrRecoveryProofInvalid
 	}
-	if err := p.validateRecoveryCurrentStateTx(ctx, tx, userID, proof, emailFingerprint); err != nil {
+	if err := p.validateRecoveryCurrentStateTx(ctx, tx, request.userID, proof, emailFingerprint); err != nil {
 		return PhoneRecoveryProof{}, "", err
 	}
-	phoneProof := PhoneProof{OperationID: operationID, UserID: userID, ChallengeJTI: recoveryJTI,
-		CredentialEpoch: credentialEpoch, FactorID: proof.FactorID, FactorRevision: proof.FactorRevision, Purpose: PhonePurposeRecovery}
+	phoneProof := PhoneProof{OperationID: operationID, UserID: request.userID, ChallengeJTI: request.recoveryJTI,
+		CredentialEpoch: request.credentialEpoch, FactorID: proof.FactorID, FactorRevision: proof.FactorRevision, Purpose: PhonePurposeRecovery}
 	if err := p.validateRecoveryOperationTx(ctx, tx, phoneProof, operationState); err != nil {
 		return PhoneRecoveryProof{}, "", err
 	}

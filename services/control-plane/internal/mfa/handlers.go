@@ -100,6 +100,8 @@ const (
 	errMsgFailedListSocialReqs       = "Failed to list social recovery requests"
 	errMsgFailedSubmitResponse       = "Failed to submit response"
 	errMsgMFAVerificationUnavailable = "MFA verification unavailable"
+	errMsgInvalidMFAChallenge        = "Invalid MFA challenge"
+	errMsgMFAChallengeAlreadyUsed    = "MFA challenge already used"
 	errMsgTooManyAttempts            = "Too many failed attempts. Try again later."
 	errMsgKeyNotFound                = "Credential not found"
 	errMsgFailedVerifyCode           = "Failed to verify code"
@@ -2147,97 +2149,142 @@ type verifyRequest struct {
 // Verify validates an MFA challenge (TOTP, backup code, or WebAuthn).
 // This endpoint is unauthenticated — identity comes from the challenge token.
 func (h *Handler) Verify(c *gin.Context) {
-	var req verifyRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequest})
-		return
-	}
-
-	claims, purpose, expired := h.parseChallengeToken(req.ChallengeToken)
-	if claims == nil {
-		if expired {
-			h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeExpired, RouteTemplate: securityevent.RouteAuthMFAVerify})
-		} else {
-			h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeInvalid, RouteTemplate: securityevent.RouteAuthMFAVerify})
-		}
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired MFA challenge token"})
-		return
-	}
-
-	ctx := c.Request.Context()
-
-	lockoutKey := fmt.Sprintf(redisKeyMFAVerifyLockout, claims.UserID)
-	if h.challengeRefused(ctx, c, claims, lockoutKey) {
-		return
-	}
-
-	// Judging a code can spend it: a backup code is marked used and a WebAuthn
-	// ceremony is deleted. Everything a Redis failure could still stop on is
-	// therefore read first, so an outage never costs the user a factor.
-	rememberMe, err := h.readRememberMe(ctx, claims, purpose)
-	if err != nil {
-		h.verifyDependencyFailed(c, claims.UserID, err)
-		return
-	}
-	var restricted []string
-	if purpose == PurposeRecoveryChallenge {
-		restricted, err = h.GetRecoveryMethods(ctx, claims.UserID)
-	} else {
-		restricted, err = h.recoveryOnlyMethods(ctx, claims.UserID)
-	}
-	if err != nil {
-		h.verifyDependencyFailed(c, claims.UserID, err)
-		return
-	}
-
-	attemptsKey := fmt.Sprintf(redisKeyMFAVerifyAttempts, claims.UserID)
-	attempt, charged, ok := h.reserveVerifyAttempt(ctx, c, claims, attemptsKey, lockoutKey)
+	req, claims, purpose, ok := h.parseVerifyRequest(c)
 	if !ok {
 		return
 	}
-	if purpose == PurposeRecoveryChallenge && !containsStr(restricted, recoveryFactor(req.Method)) {
-		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, lockoutKey, attempt)
+	ctx := c.Request.Context()
+	state, ok := h.prepareVerify(ctx, c, claims, purpose)
+	if !ok {
+		return
+	}
+	if state.rejectsRecoveryMethod(req.Method) {
+		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, state.lockoutKey, state.attempt)
 		return
 	}
 	if req.Method == "sms" {
-		h.verifyPhoneChallenge(ctx, c, req, claims, purpose, rememberMe, attempt, lockoutKey)
+		h.verifyPhoneChallenge(ctx, c, req, state)
 		return
 	}
-	verified, matchedMethod, responded := h.verifyByMethod(ctx, c, req, claims, purpose != PurposeRecoveryChallenge && containsStr(restricted, "totp"), charged)
+	verified, matchedMethod, responded := h.verifyByMethod(ctx, c, req, claims, purpose != PurposeRecoveryChallenge && containsStr(state.restricted, "totp"), state.charged)
 	if responded {
 		return // Early return already sent a response (e.g. bad request)
 	}
-	if verified && purpose != PurposeRecoveryChallenge && containsStr(restricted, answeredFactor(req.Method, matchedMethod)) {
+	if verified && state.rejectsSignInMethod(req.Method, matchedMethod) {
 		// A recovery-only method cannot answer this challenge. It is refused
 		// exactly as a wrong code is, so the answer never confirms the code.
 		verified = false
 	}
 
 	if !verified {
-		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, lockoutKey, attempt)
+		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, state.lockoutKey, state.attempt)
 		return
 	}
-	if purpose == PurposeRecoveryChallenge {
-		staged, ready, err := h.stageRecoveryInlineProof(ctx, claims.UserID, claims.ID, recoveryFactor(matchedMethod))
-		if err != nil {
-			h.verifyDependencyFailed(c, claims.UserID, err)
-			return
-		}
-		if staged {
-			if !ready {
-				c.JSON(http.StatusOK, gin.H{"verified": true, "purpose": string(PurposeRecoveryChallenge), "mfa_required": true})
-				return
-			}
-			completer, ok := h.recoveryCompleter.(RecoveryChallengeCompleter)
-			if !ok || !completer.CompleteRecoveryChallenge(c, claims.UserID, recoveryFactor(matchedMethod), claims.ID) {
-				return
-			}
-			h.emitHTTPEvent(c, mfaChallengeVerifiedEvent(matchedMethod))
-			return
-		}
+	if purpose == PurposeRecoveryChallenge && h.finishRecoveryInlineProof(ctx, c, claims, matchedMethod) {
+		return
 	}
 
-	h.completeVerifiedChallenge(ctx, c, claims, purpose, matchedMethod, rememberMe)
+	h.completeVerifiedChallenge(ctx, c, claims, purpose, matchedMethod, state.rememberMe)
+}
+
+type verifyChallengeState struct {
+	claims     *ChallengeClaims
+	purpose    ChallengePurpose
+	rememberMe bool
+	restricted []string
+	attempt    int64
+	charged    stepup.Charged
+	lockoutKey string
+}
+
+func (h *Handler) parseVerifyRequest(c *gin.Context) (verifyRequest, *ChallengeClaims, ChallengePurpose, bool) {
+	var req verifyRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequest})
+		return verifyRequest{}, nil, "", false
+	}
+	claims, purpose, expired := h.parseChallengeToken(req.ChallengeToken)
+	if claims != nil {
+		return req, claims, purpose, true
+	}
+	event := securityevent.Event{
+		EventType:     securityevent.EventMFA,
+		Outcome:       securityevent.OutcomeDenied,
+		Severity:      securityevent.SeverityMedium,
+		ReasonCode:    securityevent.ReasonChallengeInvalid,
+		RouteTemplate: securityevent.RouteAuthMFAVerify,
+	}
+	if expired {
+		event.ReasonCode = securityevent.ReasonChallengeExpired
+	}
+	h.emitHTTPEvent(c, event)
+	c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired MFA challenge token"})
+	return verifyRequest{}, nil, "", false
+}
+
+func (h *Handler) prepareVerify(ctx context.Context, c *gin.Context, claims *ChallengeClaims, purpose ChallengePurpose) (verifyChallengeState, bool) {
+	state := verifyChallengeState{
+		claims:     claims,
+		purpose:    purpose,
+		lockoutKey: fmt.Sprintf(redisKeyMFAVerifyLockout, claims.UserID),
+	}
+	if h.challengeRefused(ctx, c, claims, state.lockoutKey) {
+		return verifyChallengeState{}, false
+	}
+	// Judging a code can spend it: a backup code is marked used and a WebAuthn
+	// ceremony is deleted. Everything a Redis failure could still stop on is
+	// therefore read first, so an outage never costs the user a factor.
+	var err error
+	state.rememberMe, err = h.readRememberMe(ctx, claims, purpose)
+	if err != nil {
+		h.verifyDependencyFailed(c, claims.UserID, err)
+		return verifyChallengeState{}, false
+	}
+	if purpose == PurposeRecoveryChallenge {
+		state.restricted, err = h.GetRecoveryMethods(ctx, claims.UserID)
+	} else {
+		state.restricted, err = h.recoveryOnlyMethods(ctx, claims.UserID)
+	}
+	if err != nil {
+		h.verifyDependencyFailed(c, claims.UserID, err)
+		return verifyChallengeState{}, false
+	}
+	attemptsKey := fmt.Sprintf(redisKeyMFAVerifyAttempts, claims.UserID)
+	var ok bool
+	state.attempt, state.charged, ok = h.reserveVerifyAttempt(ctx, c, claims, attemptsKey, state.lockoutKey)
+	if !ok {
+		return verifyChallengeState{}, false
+	}
+	return state, true
+}
+
+func (s verifyChallengeState) rejectsRecoveryMethod(method string) bool {
+	return s.purpose == PurposeRecoveryChallenge && !containsStr(s.restricted, recoveryFactor(method))
+}
+
+func (s verifyChallengeState) rejectsSignInMethod(requested, matched string) bool {
+	return s.purpose != PurposeRecoveryChallenge && containsStr(s.restricted, answeredFactor(requested, matched))
+}
+
+func (h *Handler) finishRecoveryInlineProof(ctx context.Context, c *gin.Context, claims *ChallengeClaims, matchedMethod string) bool {
+	staged, ready, err := h.stageRecoveryInlineProof(ctx, claims.UserID, claims.ID, recoveryFactor(matchedMethod))
+	if err != nil {
+		h.verifyDependencyFailed(c, claims.UserID, err)
+		return true
+	}
+	if !staged {
+		return false
+	}
+	if !ready {
+		c.JSON(http.StatusOK, gin.H{"verified": true, "purpose": string(PurposeRecoveryChallenge), "mfa_required": true})
+		return true
+	}
+	completer, ok := h.recoveryCompleter.(RecoveryChallengeCompleter)
+	if !ok || !completer.CompleteRecoveryChallenge(c, claims.UserID, recoveryFactor(matchedMethod), claims.ID) {
+		return true
+	}
+	h.emitHTTPEvent(c, mfaChallengeVerifiedEvent(matchedMethod))
+	return true
 }
 
 // recoveryOnlyMethods returns the user's recovery-only methods, which may not
@@ -2442,7 +2489,7 @@ func (h *Handler) challengeRefused(ctx context.Context, c *gin.Context, claims *
 	}
 	if used > 0 {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeInvalid, RouteTemplate: securityevent.RouteAuthMFAVerify})
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "MFA challenge already used"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgMFAChallengeAlreadyUsed})
 		return true
 	}
 	locked, err := h.redis.Exists(ctx, lockoutKey).Result()
@@ -2498,7 +2545,7 @@ func (h *Handler) completeVerifiedChallenge(ctx context.Context, c *gin.Context,
 	}
 	if !claimed {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeInvalid, RouteTemplate: securityevent.RouteAuthMFAVerify})
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "MFA challenge already used"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgMFAChallengeAlreadyUsed})
 		return
 	}
 	// A stale count only brings the next lockout closer.

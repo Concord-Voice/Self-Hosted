@@ -85,23 +85,25 @@ func recoveryMethods(reserved, flags []string, hardened, totpEnabled, webauthnEn
 	if hardened && phoneEnabled {
 		methods = append(methods, "sms")
 	}
+	return appendReservedRecoveryMethods(methods, reserved, totpEnabled, webauthnEnabled)
+}
+
+func appendReservedRecoveryMethods(methods, reserved []string, totpEnabled, webauthnEnabled bool) ([]string, error) {
 	for _, method := range reserved {
+		enabled := true
 		switch method {
 		case "totp":
-			if totpEnabled && !containsStr(methods, method) {
-				methods = append(methods, method)
-			}
+			enabled = totpEnabled
 		case "webauthn":
-			if webauthnEnabled && !containsStr(methods, method) {
-				methods = append(methods, method)
-			}
-		case "email": // Proved by the recovery email code.
-		case "sms":
-			if !phoneEnabled || !containsStr(methods, method) {
-				methods = append(methods, method)
-			}
+			enabled = webauthnEnabled
+		case "email": // The recovery email code already proved this factor.
+			continue
+		case "sms": // recoveryMethods already required a verified phone for reserved SMS.
 		default:
 			return nil, fmt.Errorf("unknown recovery factor")
+		}
+		if enabled && !containsStr(methods, method) {
+			methods = append(methods, method)
 		}
 	}
 	return methods, nil

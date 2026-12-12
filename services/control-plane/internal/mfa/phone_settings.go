@@ -392,14 +392,18 @@ func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 		return
 	}
 	if requirement.required {
-		key := phoneEnrollmentEmailProofKey(userID, req.EnrollmentID)
-		if err := releaseOwnedScript.Run(ctx, h.redis, []string{key}, emailProofValue).Err(); err != nil {
-			h.log.Warn("Failed to consume phone enrollment email proof", "error", err)
-		}
+		h.releaseEnrollmentEmailProof(ctx, userID, req.EnrollmentID, emailProofValue)
 	}
 	h.invalidatePermissionState(ctx, userID)
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorEnabled})
 	c.JSON(http.StatusOK, gin.H{"enabled": true})
+}
+
+func (h *Handler) releaseEnrollmentEmailProof(ctx context.Context, userID, enrollmentID, value string) {
+	key := phoneEnrollmentEmailProofKey(userID, enrollmentID)
+	if err := releaseOwnedScript.Run(ctx, h.redis, []string{key}, value).Err(); err != nil {
+		h.log.Warn("Failed to consume phone enrollment email proof", "error", err)
+	}
 }
 
 func (h *Handler) verifyEnrollmentEmailProofTx(

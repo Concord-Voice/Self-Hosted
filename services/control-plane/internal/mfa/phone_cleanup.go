@@ -112,29 +112,29 @@ func cleanupExpiredPhoneOperations(ctx context.Context, db *sql.DB, limit int) (
 				phoneConsentID(operation.id, config.PhoneMFARouteText),
 				phoneConsentID(operation.id, config.PhoneMFARouteWhatsApp))
 			if updateErr != nil {
-				return operations, candidateReceipts, fmt.Errorf("unlink expired phone enrollment receipt: %w", updateErr)
+				return 0, 0, fmt.Errorf("unlink expired phone enrollment receipt: %w", updateErr)
 			}
 			n, countErr := result.RowsAffected()
 			if countErr != nil {
-				return operations, candidateReceipts, fmt.Errorf("count unlinked expired phone enrollment receipt: %w", countErr)
+				return 0, 0, fmt.Errorf("count unlinked expired phone enrollment receipt: %w", countErr)
 			}
 			candidateReceipts += n
 		}
 		result, deleteErr := tx.ExecContext(ctx, `DELETE FROM phone_mfa_operations WHERE operation_id = $1::uuid`, operation.id)
 		if deleteErr != nil {
-			return operations, candidateReceipts, fmt.Errorf("delete expired phone operation: %w", deleteErr)
+			return 0, 0, fmt.Errorf("delete expired phone operation: %w", deleteErr)
 		}
 		n, countErr := result.RowsAffected()
 		if countErr != nil {
-			return operations, candidateReceipts, fmt.Errorf("count expired phone operation: %w", countErr)
+			return 0, 0, fmt.Errorf("count expired phone operation: %w", countErr)
 		}
 		if n != 1 {
-			return operations, candidateReceipts, fmt.Errorf("delete expired phone operation: expected one row, got %d", n)
+			return 0, 0, fmt.Errorf("delete expired phone operation: expected one row, got %d", n)
 		}
 		operations += n
 	}
 	if err = tx.Commit(); err != nil {
-		return operations, candidateReceipts, fmt.Errorf("commit expired phone operation cleanup: %w", err)
+		return 0, 0, fmt.Errorf("commit expired phone operation cleanup: %w", err)
 	}
 	return operations, candidateReceipts, nil
 }

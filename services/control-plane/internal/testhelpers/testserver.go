@@ -118,6 +118,13 @@ func SetupTestServerWithPhoneVerificationProvider(t *testing.T, provider phoneve
 	return setupTestServerWithSMTP(t, nil, provider, "", 0, nil)
 }
 
+// SetupTestServerWithPhoneProviderAndRouterDB uses routerDB for the request and
+// keeps the regular fixture pool available for observing committed state.
+func SetupTestServerWithPhoneProviderAndRouterDB(t *testing.T, routerDB *sql.DB, provider phoneverify.Provider) *TestServer {
+	t.Helper()
+	return setupTestServer(t, routerDB, provider)
+}
+
 func setupTestServer(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.Provider) *TestServer {
 	return setupTestServerWithSMTP(t, routerDB, phoneProvider, "", 0, nil)
 }

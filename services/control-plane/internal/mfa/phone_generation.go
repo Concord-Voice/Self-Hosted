@@ -17,6 +17,10 @@ import (
 const (
 	phoneMFAGenerationLock      = "concord-voice:phone-mfa:deployment"
 	disabledPhoneMFAFingerprint = "disabled"
+	readPhoneDeploymentState    = `SELECT generation_id::text, config_fingerprint, lookup_fingerprint
+        FROM phone_mfa_deployment_state WHERE singleton = TRUE`
+	readPhoneMFADeploymentStateForShareQuery  = readPhoneDeploymentState + " FOR SHARE"
+	readPhoneMFADeploymentStateForUpdateQuery = readPhoneDeploymentState + " FOR UPDATE"
 )
 
 var errPhoneGenerationTransition = errors.New("phone MFA configuration transition requires a drained disabled deployment")
@@ -184,13 +188,12 @@ type phoneMFADeploymentState struct {
 }
 
 func readPhoneMFADeploymentStateTx(ctx context.Context, tx *sql.Tx, forUpdate bool) (phoneMFADeploymentState, error) {
-	lock := "FOR SHARE"
+	query := readPhoneMFADeploymentStateForShareQuery
 	if forUpdate {
-		lock = "FOR UPDATE"
+		query = readPhoneMFADeploymentStateForUpdateQuery
 	}
 	var state phoneMFADeploymentState
-	err := tx.QueryRowContext(ctx, `SELECT generation_id::text, config_fingerprint, lookup_fingerprint
-		FROM phone_mfa_deployment_state WHERE singleton = TRUE `+lock).Scan(
+	err := tx.QueryRowContext(ctx, query).Scan(
 		&state.GenerationID, &state.ConfigFingerprint, &state.LookupFingerprint)
 	return state, err
 }

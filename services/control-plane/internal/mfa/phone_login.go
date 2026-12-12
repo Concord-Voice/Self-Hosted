@@ -36,7 +36,7 @@ func (h *Handler) PhoneChallengeSend(c *gin.Context) {
 		return
 	}
 	if purpose == PurposeLogin && !validLoginCompletionKind(claims.CompletionKind) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid MFA challenge"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidMFAChallenge})
 		return
 	}
 	if h.phone == nil {
@@ -49,7 +49,7 @@ func (h *Handler) PhoneChallengeSend(c *gin.Context) {
 		return
 	}
 	if used != 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "MFA challenge already used"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgMFAChallengeAlreadyUsed})
 		return
 	}
 	if _, err := h.phone.StartChallenge(c.Request.Context(), PhoneChallengeStart{
@@ -90,20 +90,21 @@ func (h *Handler) writePhoneChallengeStartError(c *gin.Context, err error) {
 	}
 }
 
-func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req verifyRequest, claims *ChallengeClaims, purpose ChallengePurpose, rememberMe bool, attempt int64, lockoutKey string) {
+func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req verifyRequest, state verifyChallengeState) {
+	claims := state.claims
 	if req.Code == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgCodeRequired})
 		return
 	}
-	if h.phone == nil || (purpose != PurposeLogin && purpose != PurposeRecoveryChallenge) {
-		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, lockoutKey, attempt)
+	if h.phone == nil || (state.purpose != PurposeLogin && state.purpose != PurposeRecoveryChallenge) {
+		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, state.lockoutKey, state.attempt)
 		return
 	}
 	proof, err := h.phone.CheckChallenge(ctx, PhoneChallengeCheck{
 		UserID:          claims.UserID,
 		ChallengeJTI:    claims.ID,
 		CredentialEpoch: claims.CredentialEpoch,
-		Purpose:         phonePurpose(purpose),
+		Purpose:         phonePurpose(state.purpose),
 		Code:            strings.TrimSpace(req.Code),
 	})
 	if err != nil {
@@ -114,15 +115,15 @@ func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req 
 			setPhoneRetryAfter(c, err)
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": errMsgTooManyAttempts})
 		default:
-			h.refuseWrongCode(ctx, c, req.Method, claims.UserID, lockoutKey, attempt)
+			h.refuseWrongCode(ctx, c, req.Method, claims.UserID, state.lockoutKey, state.attempt)
 		}
 		return
 	}
-	if purpose == PurposeRecoveryChallenge {
+	if state.purpose == PurposeRecoveryChallenge {
 		h.completeVerifiedRecoveryPhone(ctx, c, claims, proof)
 		return
 	}
-	h.completeVerifiedPhoneLogin(ctx, c, claims, proof, rememberMe)
+	h.completeVerifiedPhoneLogin(ctx, c, claims, proof, state.rememberMe)
 }
 
 func (h *Handler) completeVerifiedPhoneLogin(ctx context.Context, c *gin.Context, claims *ChallengeClaims, proof PhoneProof, rememberMe bool) {
@@ -132,7 +133,7 @@ func (h *Handler) completeVerifiedPhoneLogin(ctx context.Context, c *gin.Context
 		return
 	}
 	if !claimed {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "MFA challenge already used"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgMFAChallengeAlreadyUsed})
 		return
 	}
 	h.delBestEffort(ctx, "Failed to clear MFA verification attempt counter", claims.UserID, fmt.Sprintf(redisKeyMFAVerifyAttempts, claims.UserID))
@@ -160,14 +161,14 @@ func (h *Handler) completeVerifiedPhoneLogin(ctx context.Context, c *gin.Context
 	case "", CompletionKindLogin:
 		primaryAuthMethod, err := normalizePrimaryAuthMethod(claims.PrimaryAuthMethod)
 		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid MFA challenge"})
+			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidMFAChallenge})
 			return
 		}
 		completed = completer.CompleteLoginWithProof(c, claims.UserID, rememberMe, claims.CredentialEpoch, primaryAuthMethod, validator)
 	case CompletionKindSSOLink:
 		completed = completer.CompleteSSOLinkWithProof(c, claims.UserID, claims.ID, claims.CredentialEpoch, "sms", validator)
 	default:
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid MFA challenge"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidMFAChallenge})
 		return
 	}
 	if completed {
