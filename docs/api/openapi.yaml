@@ -1359,14 +1359,15 @@ paths:
         against the account. A code is single use with 5 attempts per code, and wrong codes also
         consume a separate per-normalized-email budget of 10 attempts per 24 hours; that budget is
         not reset by beginning recovery again and a completed recovery clears it. When the server
-        sets RECOVERY_LEGACY_CODE=false, a code submission gets 400. When a reserved
-        authenticator app or security key is enabled, return a five-minute recovery_challenge MFA
-        token and offered methods, without recovery authority or key material. Complete that challenge
-        through /auth/mfa/verify. Backup codes satisfy a reserved authenticator app. Email ownership
-        alone satisfies a reserved email factor; one additional reserved inline factor is required
-        when configured. Factor availability is read from actual enrollment state, and the policy is
-        rechecked at MFA verification. Unknown policy or an enrolled SMS requirement fails closed;
-        hardened mode remains dormant without enrolled SMS, which has no recovery verifier yet.
+        sets RECOVERY_LEGACY_CODE=false, a code submission gets 400. A verified email satisfies a
+        reserved email factor. If further proof is required, this endpoint returns a five-minute
+        recovery_challenge token and the offered methods. With hardened recovery and a verified phone,
+        the client must request phone delivery through /auth/mfa/phone/send and present the code to
+        /auth/mfa/verify with the same challenge and method sms. If the account also reserves an
+        authenticator app or security key, one of those proofs is required as well. Backup codes
+        satisfy a reserved authenticator app. A partial proof returns mfa_required until the required
+        proofs are complete. Hardened recovery adds no phone requirement to an email-only account.
+        An unknown policy or a legacy SMS requirement without a verified phone blocks recovery.
         Accounts needing no additional factor receive the existing recovery token and wrapped key data.
         Final tokens use purpose recovery_v3, live 15 minutes, carry signed recovery_factor provenance
         and name the credential epoch they were issued against; a password change, completed recovery
@@ -1405,7 +1406,7 @@ paths:
                   description: 6-digit recovery code
       responses:
         '200':
-          description: Email verified — reserved-factor challenge or final recovery token issued
+          description: Email verified. The response contains an MFA challenge or the final recovery token.
           content:
             application/json:
               schema:
@@ -1424,7 +1425,7 @@ paths:
                 properties:
                   mfa_required:
                     type: boolean
-                    description: True when an additional reserved-factor proof is required
+                    description: True when the account requires phone proof, a reserved inline factor, or both.
                   mfa_challenge_token:
                     type: string
                     description: recovery_challenge purpose; cannot authorize recovery operations
@@ -1433,7 +1434,7 @@ paths:
                     minItems: 1
                     items:
                       type: string
-                      enum: [totp, webauthn]
+                      enum: [totp, webauthn, sms]
                   webauthn_options:
                     type: object
                     description: Required when WebAuthn is the only offered method. The client also binds publicKey.rpId to the selected server.
@@ -12521,7 +12522,8 @@ paths:
 
         10 minutes). Requires an already-active standard MFA method. Email codes
 
-        are delivered via the email service; SMS is dev-only (403 outside a development or test environment).
+        are delivered via the email service. This legacy route accepts SMS only in development
+        and test. Production phone enrollment uses /mfa/phone/setup on an opted-in instance.
 
         In a development or test environment, SMS codes are returned in the response (`dev_codes`).
 
@@ -12652,7 +12654,8 @@ paths:
       summary: Verify email/SMS codes and activate methods
       description: 'Verifies the pending code(s) and activates the corresponding method(s).
 
-        In hardened recovery mode, both email AND sms codes must be provided.
+        In development and test, the legacy hardened flow requires both local codes.
+        Production email enrollment accepts the email code. Phone enrollment uses /mfa/phone/verify.
 
         Once the change commits, every connected client of the account receives
         a `permissions_changed` WebSocket event (`data` is `{}`). It is the same
@@ -12962,9 +12965,9 @@ paths:
       tags:
       - MFA
       summary: Toggle hardened recovery mode
-      description: 'When enabled, account recovery requires BOTH an email code AND an SMS
-
-        code simultaneously (dual-channel).
+      description: 'With a verified phone enrolled, hardened recovery requires the recovery email
+        proof and a phone code for the same recovery challenge. Email-only accounts continue
+        to use the recovery email and any reserved inline factor.
 
         Rate limit: 5 requests per minute (user-based).
 
@@ -13245,19 +13248,12 @@ paths:
       tags:
       - MFA
       summary: Set recovery-only MFA methods
-      description: 'Marks MFA methods as recovery-only (not usable for sign-in). The list
-
-        governs sign-in only: a step-up still accepts every factor. A recovery-only
-
-        TOTP also restricts its backup codes. A restriction must leave at least one
-
-        enabled sign-in method (TOTP, WebAuthn or email; SMS cannot answer a sign-in
-
-        challenge), unless the account has none, in which case the list can still be
-
-        set or cleared. Listing email or SMS automatically enables hardened recovery
-
-        mode.
+      description: 'Mark selected MFA methods as recovery-only. A recovery-only TOTP also
+        restricts its backup codes for sign-in. Inline step-up keeps its existing factor rules.
+        If the account has an eligible non-phone sign-in method (TOTP, WebAuthn or email),
+        at least one must remain available even when a verified phone is enrolled.
+        Selecting sms requires an eligible verified phone. Selecting email or sms
+        automatically enables hardened recovery.
 
         Rate limit: 5 requests per minute (user-based).
 

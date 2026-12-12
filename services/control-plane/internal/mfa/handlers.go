@@ -3216,9 +3216,8 @@ func webAuthnCredentialSignCount(user *WebAuthnUser, credentialID []byte) (uint3
 
 // ── Recovery-Only Methods ─────────────────────────────────────────────────────
 
-// signInFactor reports whether Verify can answer a sign-in challenge with m.
-// SMS is not one: it has no Verify branch, so a restriction that leaves SMS as
-// the only other method leaves nothing that can sign in.
+// signInFactor identifies methods that remain usable when phone delivery is off.
+// Primary sign-in resolves verified phone eligibility from the durable factor.
 func signInFactor(m string) bool {
 	return m == "totp" || m == "webauthn" || m == "email"
 }
@@ -3238,10 +3237,8 @@ func countLoginEligible(enabledMethods, recoveryOnlyMethods []string) int {
 	return count
 }
 
-// strandsSignIn reports whether restricting these methods would take away the
-// account's last sign-in method. An account with none to begin with (SMS only,
-// possible only in development and test) has nothing to strand, so clearing or
-// setting its list is not refused (#3563 review).
+// strandsSignIn protects the account's last provider-independent sign-in method.
+// Accounts with no such method can still clear or replace their restrictions.
 func strandsSignIn(enabledMethods, recoveryOnlyMethods []string) bool {
 	return countLoginEligible(enabledMethods, nil) > 0 &&
 		countLoginEligible(enabledMethods, recoveryOnlyMethods) == 0
@@ -3408,9 +3405,8 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 	})
 }
 
-// SetRecoveryHardened toggles dual-channel hardened mode for Email+SMS recovery.
-// When enabled, account recovery requires BOTH an email code AND an SMS code simultaneously.
-// An attacker must compromise both channels — neither alone is sufficient.
+// SetRecoveryHardened controls whether an enrolled phone must also be proved
+// during recovery. The verified email opens the challenge for the phone proof.
 func (h *Handler) SetRecoveryHardened(c *gin.Context) {
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
@@ -3446,8 +3442,8 @@ func (h *Handler) SetRecoveryHardened(c *gin.Context) {
 
 // ── Email/SMS MFA ──────────────────────────────────────────────────────────────
 //
-// Email setup sends codes through the configured email service. SMS remains
-// unavailable in production until an SMS provider is wired.
+// Email setup sends codes through the configured email service. Production
+// phone enrollment uses the separate phone settings routes.
 
 // generateNumericCode creates a cryptographically random N-digit numeric code.
 func generateNumericCode(digits int) (string, error) {
@@ -3532,9 +3528,8 @@ func (h *Handler) sendEmailSmsSetupEmail(c *gin.Context, userID, userEmail strin
 	return true
 }
 
-// EmailSmsSetup enables email and/or SMS as MFA methods.
-// Requires password + MFA (if active). Email codes are delivered via the email service;
-// SMS is still dev-only (requires Twilio integration).
+// EmailSmsSetup issues email codes after settings step-up. The legacy local
+// SMS code flow is limited to development and test.
 func (h *Handler) EmailSmsSetup(c *gin.Context) {
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
@@ -3686,15 +3681,9 @@ func (h *Handler) EmailSmsVerify(c *gin.Context) {
 		return
 	}
 
-	// Hardened mode also asks for an SMS code, and SMS cannot be enrolled
-	// outside development and test until a provider is integrated
-	// (validateEmailSmsMethods). Until then its dual-code rule is dormant
-	// there, and the settings UI shows the toggle dormant: enforced, it made
-	// email MFA impossible to activate, because recovery_hardened defaults to
-	// TRUE (000030). Development and test still enforce it, so an account
-	// holding the default cannot activate email alone there.
-	// ponytail: revisit that default before SMS ships, or every account will
-	// start demanding an SMS code at activation.
+	// The legacy development/test flow accepts both local codes. Production
+	// email enrollment stays available to email-only accounts with the
+	// historical hardened default. Phone enrollment verifies its own proofs.
 	if recoveryHardened && h.devCodesAllowed() {
 		if errMsg := ValidateHardenedModeCodes(req.Codes); errMsg != "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
