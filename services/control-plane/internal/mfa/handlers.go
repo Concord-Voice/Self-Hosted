@@ -2783,7 +2783,7 @@ func (h *Handler) completeVerifyPurpose(ctx context.Context, c *gin.Context, cla
 		switch claims.CompletionKind {
 		case "", CompletionKindLogin, CompletionKindSSOLink:
 		default:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid MFA challenge"})
+			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidMFAChallenge})
 			return false
 		}
 		if h.loginCompleter == nil {
@@ -2798,7 +2798,7 @@ func (h *Handler) completeVerifyPurpose(ctx context.Context, c *gin.Context, cla
 		}
 		primaryAuthMethod, err := normalizePrimaryAuthMethod(claims.PrimaryAuthMethod)
 		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid MFA challenge"})
+			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidMFAChallenge})
 			return false
 		}
 		return h.loginCompleter.CompleteLogin(c, claims.UserID, rememberMe, claims.CredentialEpoch, primaryAuthMethod)

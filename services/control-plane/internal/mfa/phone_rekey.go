@@ -74,26 +74,33 @@ func RekeyPhoneFactors(ctx context.Context, db *sql.DB, ring *Keyring, batchSize
 			result.Pending = counts.total()
 			return result, nil
 		}
-		for _, row := range batch {
-			cursor = row.factorID
-			result.Scanned++
-			outcome, rekeyErr := rekeyPhoneFactorRow(ctx, db, ring, row)
-			if rekeyErr != nil {
-				var rowFailure *phoneRekeyFailureError
-				if errors.As(rekeyErr, &rowFailure) {
-					result.Failed = append(result.Failed, rowFailure.failure)
-					continue
-				}
-				return result, rekeyErr
+		if err := applyPhoneRekeyBatch(ctx, db, ring, batch, &result); err != nil {
+			return result, err
+		}
+		cursor = batch[len(batch)-1].factorID
+	}
+}
+
+func applyPhoneRekeyBatch(ctx context.Context, db *sql.DB, ring *Keyring, batch []pendingPhoneFactorRow, result *PhoneRekeyResult) error {
+	for _, row := range batch {
+		result.Scanned++
+		outcome, err := rekeyPhoneFactorRow(ctx, db, ring, row)
+		if err != nil {
+			var rowFailure *phoneRekeyFailureError
+			if errors.As(err, &rowFailure) {
+				result.Failed = append(result.Failed, rowFailure.failure)
+				continue
 			}
-			switch outcome {
-			case rekeyDone:
-				result.Rekeyed++
-			case rekeySkipped:
-				result.Skipped++
-			}
+			return err
+		}
+		switch outcome {
+		case rekeyDone:
+			result.Rekeyed++
+		case rekeySkipped:
+			result.Skipped++
 		}
 	}
+	return nil
 }
 
 func dryRunPhoneFactorRekey(ctx context.Context, db *sql.DB, active int, result PhoneRekeyResult) (PhoneRekeyResult, error) {
