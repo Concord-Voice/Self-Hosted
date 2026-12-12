@@ -237,7 +237,7 @@ export const LAYOUTS = {
     ['cp_evidence', BUP(1024, 'cp-evidence')]],
   'device-committed': [['device_bundle', BUP(8192, 'device-bundle')]],
   'chain-head': [['realm_id', S36], ['account_id', S36], ['head_result', opt(BUP(4096, 'result'))],
-    ['fix', opt(BUP(6144, 'signed'))], ['active_ek_spki', opt(EKSPKI)], ['active_ek_generation', U],
+    ['fix', opt(BUP(6144, 'signed'))], ['fix_pending', opt(BUP(6144, 'signed'))], ['active_ek_spki', opt(EKSPKI)], ['active_ek_generation', U],
     ['pending_ek_spki', opt(EKSPKI)], ['pending_ek_generation', U], ['pending_recovery_key', opt(P97)],
     ['seq_index', L(S(129, 'seqRec'), 0, INF)], ['root_index', A(S(208, 'rootRec'), 0, INF)],
     ['ek_index', A(D48, 0, INF)], ['recover_index', A(S(81, 'recoverRec'), 0, INF)]],
@@ -1171,7 +1171,7 @@ async function ledger(ctx) {
 async function heads(ctx) {
   const realm = crypto.randomUUID();
   const account = crypto.randomUUID();
-  const chain = (o) => encode('chain-head', { realm_id: realm, account_id: account, head_result: E0, fix: E0,
+  const chain = (o) => encode('chain-head', { realm_id: realm, account_id: account, head_result: E0, fix: E0, fix_pending: E0,
     active_ek_spki: E0, active_ek_generation: 0, pending_ek_spki: E0, pending_ek_generation: 0, pending_recovery_key: E0,
     seq_index: [], root_index: [], ek_index: [], recover_index: [], ...o });
   const devHead = async (ch, o) => encodeRaw('device-head', { realm_id: realm, account_id: account, self_device_id: '',
@@ -1205,6 +1205,8 @@ async function heads(ctx) {
     seq_index: [`${b64e(rnd(48))}.`, seqRec], root_index: [rootRec], ek_index: [rnd(48)],
     recover_index: [recRec, `10.${b64e(rnd(48))}`] });
   await ctx.pos('pos/chain-head/records-at-caps', 'chain-head', caps);
+  await ctx.pos('pos/chain-head/both-fix-slots', 'chain-head',
+    chain({ head_result: ctx.typical.result, fix: ctx.typical.signed, fix_pending: ctx.typical.signed }));
   const ct = text(caps);
   await ctx.neg('neg/chain-head/seq-record-over', 'chain-head', raw(ct.replace(`"${seqRec}"`, `"${seqRec}A"`)));
   await ctx.neg('neg/chain-head/root-record-over', 'chain-head', raw(ct.replace(`"${rootRec}"`, `"${rootRec}A"`)));
@@ -1975,7 +1977,7 @@ export class Account {
     a.pin = o.pin ? (await legacy()).pin : E0;
     a.s = { seq: 0, entry: E0, state: 'absent', prior: '', susp: [], root: null, rr: 0, ek: E0, ekGen: 0, pend: null,
       pendEk: E0, pendGen: 0, pinRev: 0, rg: 0, anb: 0, assurance: '', issued: 0, op: '', seg: '', recKey: null };
-    a.h = { realm_id: realm.id, account_id: a.id, head_result: E0, fix: E0, active_ek_spki: E0, active_ek_generation: 0,
+    a.h = { realm_id: realm.id, account_id: a.id, head_result: E0, fix: E0, fix_pending: E0, active_ek_spki: E0, active_ek_generation: 0,
       pending_ek_spki: E0, pending_ek_generation: 0, pending_recovery_key: E0, seq_index: [], root_index: [],
       ek_index: [], recover_index: [] };
     a.clock = T0;
@@ -2169,6 +2171,7 @@ export class Account {
       ? (await decode('recovery-bind', bindB)).recovery_key : E0;
     h.head_result = resultB;
     h.fix = E0;
+    h.fix_pending = E0;
   }
 
   // status signs the effective state at as_of (R5): pending while held or
@@ -2782,36 +2785,48 @@ function statusR4Of(signedB) {
     asOf: f('as_of_ms') };
 }
 
-// retainedFix is R4's retention rule (Go keepsFix, chain.go; red-team RT-1,
-// RT-1b; DoR:642, :738, :2106): the fix a raw pending head keeps when statusB,
-// verified against it, meets the fix prevB it already holds. An activation
-// fix gives way only to an earlier activation (a held or pending status, or a
-// later activation, never replaces it); an activation replaces a pending fix
-// (RT-1c: that fix's H_pend range is lost); of two pending fixes the newer
-// stays; a fix naming another head, or none, gives way. R5 makes a status
-// pending exactly when held or as_of < its anb.
-function retainedFix(prevB, statusB) {
-  if (!prevB?.length) return statusB;
-  const o = statusR4Of(prevB);
+// retainedFixes is R4's retention rule over the chain head's two slots (Go
+// keepsActivationFix and keepsPendingFix, chain.go; DoR:642, :738, :2106):
+// statusB, verified against a raw pending head, meets the fixes it holds.
+// The activation slot (fix) keeps the earliest activation: only an earlier
+// activation replaces it, and a held or pending status never reaches it. The
+// pending slot (fix_pending) keeps the newest effectively pending status, held
+// or not (decision A8), and an activation never reaches it. A fix naming
+// another head, of the other kind, or none, gives way to a status of its
+// slot's kind. R5 makes a status pending exactly when held or as_of < its anb.
+function retainedFixes(prev, statusB) {
   const s = statusR4Of(statusB);
-  if (o.seq !== s.seq || o.entry !== s.entry) return statusB;
   const act = (x) => !(x.held === 1 || x.asOf < x.anb);
-  if (act(o)) return act(s) && s.asOf < o.asOf ? statusB : prevB;
-  if (act(s)) return statusB;
-  return o.asOf >= s.asOf ? prevB : statusB;
+  const names = (b) => {
+    if (!b?.length) return null;
+    const o = statusR4Of(b);
+    return o.seq === s.seq && o.entry === s.entry ? o : null;
+  };
+  let { fix, fix_pending } = prev;
+  if (act(s)) {
+    const o = names(fix);
+    if (!o || !act(o) || s.asOf < o.asOf) fix = statusB;
+  } else {
+    const o = names(fix_pending);
+    if (!o || act(o) || o.asOf < s.asOf) fix_pending = statusB;
+  }
+  return { fix, fix_pending };
 }
 
 // expectedChainHead is the head VerifyChain persists: a raw-pending head
-// keeps a verified status as its fix under R4's retention rule (retainedFix).
-// o.prevFix is the fix the head the call starts from holds (default the
-// model head's own, which a result always empties): a call that verifies a
-// result drops it, since it named the previous head (§2.12, V3-10).
+// keeps a verified status in its fix slots under R4's retention rule
+// (retainedFixes). o.prevFix and o.prevFixPending are the fixes the head the
+// call starts from holds (default the model head's own, which a result always
+// empties): a call that verifies a result drops them, since they named the
+// previous head (§2.12, V3-10).
 Account.prototype.expectedChainHead = function (statusB, o = {}) {
   if (this.L.indexAhead) {
     throw new Error('generator bug: a private op activated a pending head that no verified result records (§2.12, A8)');
   }
-  const fix = this.s.state === 'pending' ? retainedFix(o.prevFix ?? this.h.fix, statusB) : E0;
-  return encode('chain-head', { ...this.h, fix });
+  const slots = this.s.state === 'pending'
+    ? retainedFixes({ fix: o.prevFix ?? this.h.fix, fix_pending: o.prevFixPending ?? this.h.fix_pending }, statusB)
+    : { fix: E0, fix_pending: E0 };
+  return encode('chain-head', { ...this.h, ...slots });
 };
 
 // o.chain pairs it with a chain-head the caller supplies: after a private op
@@ -2854,7 +2869,7 @@ async function chainVec(ctx, name, a, reason, o = {}) {
   await pushA2(ctx, { name, type: 'chain', anchors: b64e(o.anchors ?? a.r.anchors), trust: (o.items ?? a.r.items).map(b64e),
     hw: o.hw ?? HW0, prev_head: b64e(o.prevHead ?? a.heads[from]), bundles: (o.bundles ?? a.bundles.slice(from)).map(b64e),
     bytes_b64: b64e(status), fix: '', mem: o.mem ?? a.mem(), now_ms: o.now ?? a.clock + 2_000, use: o.use ?? 'new-secret',
-    expect: expectOf(reason, o.head ? { head_b64: b64e(a.expectedChainHead(status, { prevFix: o.prevFix })) } : {}) });
+    expect: expectOf(reason, o.head ? { head_b64: b64e(a.expectedChainHead(status, { prevFix: o.prevFix, prevFixPending: o.prevFixPending })) } : {}) });
 }
 
 async function bundleVec(ctx, name, a, reason, bundle, o = {}) {
@@ -3332,6 +3347,20 @@ async function replayAndHeadVectors(ctx) {
     await q.fork().op('rotate_ek', { at: q.s.anb + 1_000, dry: true }), { prevHead: before, fix });
   await bundleVec(ctx, 'r4/fix-keeps-h-pend', q, 'ok',
     await q.fork().op('replace_root', { at: q.s.anb + 1_000, noActivate: true, dry: true }), { prevHead: before, fix });
+  // R4's two slots: a held fix at T1 stays in fix_pending beside a later
+  // activation fix at T2, so H_act stays ruled out for issued <= T1 (with one
+  // slot the activation replaced the held fix and admitted H_act).
+  const laterAct = await q.status({ asOf: q.s.anb + 6_000 });
+  const bothHead = q.expectedChainHead(laterAct, { prevFix: E0, prevFixPending: fix });
+  await bundleVec(ctx, 'r4/pending-fix-kept-beside-activation-fix', q, 'hypothesis_conflict',
+    await q.fork().op('rotate_ek', { at: q.s.anb + 1_000, dry: true }), { prevHead: bothHead });
+  // A newer held status replaces an older non-held pending fix in fix_pending
+  // (decision A8: held or not, the newer stays) and leaves fix empty.
+  const olderPend = await q.status({ asOf: q.s.anb - 60_000 });
+  const newerHeld = await q.status({ held: 1, asOf: q.s.anb + 2_000 });
+  await chainVec(ctx, 'r4/held-fix-fills-pending-slot', q, 'held', { from: q.bundles.length,
+    prevHead: q.expectedChainHead(olderPend, { prevFix: E0, prevFixPending: E0 }), prevFix: E0, prevFixPending: olderPend,
+    status: newerHeld, now: statusR4Of(newerHeld).asOf + 1_000, head: true });
 
   // R1: issued_at_ms is non-decreasing, so an equal value is admitted.
   const e = await enrolled({ realm });
@@ -4261,9 +4290,9 @@ async function ledgerVec2(ctx, name, a, c1, reason, o = {}) {
   let heads = {};
   if (reason === 'ok') {
     // The second call starts from c1's persisted head, whose fix is the first
-    // call's status: R4's retention rule (retainedFix) decides which one stays.
-    const prevFix = (await decode('chain-head', c1.chain)).fix;
-    const chain = c1.raw.expectedChainHead(status, { prevFix });
+    // call's status: R4's retention rule (retainedFixes) decides which ones stay.
+    const c1h = await decode('chain-head', c1.chain);
+    const chain = c1.raw.expectedChainHead(status, { prevFix: c1h.fix, prevFixPending: c1h.fix_pending });
     heads = { head_b64: b64e(chain), device_head_b64: b64e(await a.expectedDeviceHead(status, { chain })) };
   }
   await pushA2(ctx, { name, type: 'device-ledger', anchors: b64e(a.r.anchors), trust: a.r.items.map(b64e), hw: HW0,
@@ -4594,7 +4623,7 @@ async function stateVerdictVectors(ctx) {
 BUILDERS.push(stateVerdictVectors);
 
 // ── 9g. Fix retention, the trust's realm, the first-sight pin (PR-A2) ────
-// R4's retention rule (retainedFix; red-team RT-1, RT-1b): each r4/retain
+// R4's retention rule (retainedFixes; red-team RT-1, RT-1b): each r4/retain
 // vector starts from the head an earlier call persisted for a raw pending
 // head (fix = the earlier status) and verifies a later status alone, so its
 // expect.head_b64 pins which status the head keeps, in Go and Node alike.
@@ -4621,8 +4650,10 @@ async function fixRetentionVectors(ctx) {
     ['pending-then-older-pending', pend, await at(anb - 120_000), 'pending_from_active'],
   ];
   for (const [name, old, status, reason] of cases) {
-    await chainVec(ctx, `r4/retain/${name}`, p, reason, { from: p.bundles.length, prevHead: p.expectedChainHead(old),
-      prevFix: old, status, now: statusR4Of(status).asOf + 1_000, head: true });
+    const prevHead = p.expectedChainHead(old);
+    const ph = await decode('chain-head', prevHead);
+    await chainVec(ctx, `r4/retain/${name}`, p, reason, { from: p.bundles.length, prevHead,
+      prevFix: ph.fix, prevFixPending: ph.fix_pending, status, now: statusR4Of(status).asOf + 1_000, head: true });
   }
 
   const other = '11111111-1111-4111-8111-ffffffffffff';

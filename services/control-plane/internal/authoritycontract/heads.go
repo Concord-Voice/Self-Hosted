@@ -139,18 +139,19 @@ func checkSecretsRecord(s string) error {
 	return checkEKSPKI(spki)
 }
 
-// ChainHead is the persisted `chain-head` (16, D-269). Callers store and
-// compare it only as bytes.
+// ChainHead is the persisted `chain-head` (17, D-269). Callers store and
+// compare it only as bytes. Fix holds R4's earliest activation fix and
+// FixPending its latest pending fix (held or not).
 type ChainHead struct {
-	RealmID, AccountID            string
-	HeadResult, Fix, ActiveEKSPKI []byte
-	ActiveEKGeneration            uint64
-	PendingEKSPKI                 []byte
-	PendingEKGeneration           uint64
-	PendingRecoveryKey            []byte
-	SeqIndex, RootIndex           []string
-	EKIndex                       [][]byte
-	RecoverIndex                  []string
+	RealmID, AccountID                        string
+	HeadResult, Fix, FixPending, ActiveEKSPKI []byte
+	ActiveEKGeneration                        uint64
+	PendingEKSPKI                             []byte
+	PendingEKGeneration                       uint64
+	PendingRecoveryKey                        []byte
+	SeqIndex, RootIndex                       []string
+	EKIndex                                   [][]byte
+	RecoverIndex                              []string
 }
 
 func (h *ChainHead) spec() (string, []field) {
@@ -159,6 +160,7 @@ func (h *ChainHead) spec() (string, []field) {
 		{"account_id", kS36, &h.AccountID},                                                  // 4
 		{"head_result", kBUpTo(4096).OrEmpty(), &h.HeadResult},                              // 5
 		{"fix", kBUpTo(6144).OrEmpty(), &h.Fix},                                             // 6
+		{"fix_pending", kBUpTo(6144).OrEmpty(), &h.FixPending},                              // 7
 		{"active_ek_spki", kEKSPKI.OrEmpty(), &h.ActiveEKSPKI},                              // 7
 		{"active_ek_generation", kU, &h.ActiveEKGeneration},                                 // 8
 		{"pending_ek_spki", kEKSPKI.OrEmpty(), &h.PendingEKSPKI},                            // 9

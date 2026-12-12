@@ -154,11 +154,11 @@ func TestVerifyBundleFixArgumentNeverReplacesAnActivationFix(t *testing.T) {
 	// A supplied activation does replace a stored held fix (R4: an activation
 	// replaces a pending fix), so the same restore-cancel is then refused.
 	heldHead := p.headSawActivate
-	heldHead.Fix = p.heldStatus(p.t1 + 60_000)
+	heldHead.Fix, heldHead.FixPending = nil, p.heldStatus(p.t1+60_000)
 	_, r = VerifyBundle(p.tr, HighWater{}, heldHead, b3, nil)
 	require.Equal(t, ReasonOK, r, "control: a held fix admits the restore-cancel (H_pend)")
 	_, r = VerifyBundle(p.tr, HighWater{}, heldHead, b3, &Fix{Status: p.s1})
-	require.Equal(t, ReasonHypothesisConflict, r, "a supplied activation fix replaces a stored pending one")
+	require.Equal(t, ReasonHypothesisConflict, r, "a supplied activation fix fills the activation slot beside a stored pending one")
 }
 
 // RT-1b: the same slot also moved an activation fix FORWARD on every ordinary
@@ -198,47 +198,50 @@ func TestRetainFixKeepsTheEarliestActivationAfterARefresh(t *testing.T) {
 }
 
 // The retention rule itself, arm by arm (retainFix; VerifyBundle's fix
-// argument goes through the same keepsFix): an activation fix is replaced
-// only by an earlier activation; a held or pending status never replaces it;
-// an activation replaces a pending fix (RT-1c: that fix's H_pend range is
-// lost); of two pending fixes the newer stays; a fix that names no head this
-// one is, or none at all, is replaced.
+// argument goes through the same rules): the activation slot (fix) is
+// replaced only by an earlier activation and never by a held or pending
+// status; the pending slot (fix_pending) keeps the newer of two pending
+// statuses, held or not, and never takes an activation; a fix that names no
+// head this one is, or none at all, is replaced by a status of its slot's kind.
 func TestRetainFixRetentionRule(t *testing.T) {
 	p := newForgePendingReplace(t)
 	h := p.headSawActivate
 	act := func(at uint64) []byte { return p.activated(at) }
+	other := p.status(Status{Seq: 1, HeadEntryDigest: p.entry1, State: StateActive,
+		ActiveRootDigest: Digest(pointOf(t, p.root1)), EKBindingDigest: p.ekb1D, AsOfMs: testT0})
+	pend1, pend2 := p.pending(p.anb-1, false), p.pending(p.anb-2, false)
+	heldLater, heldAt, actLater, actEarlier := p.heldStatus(p.t1+1), p.heldStatus(p.t1), act(p.t1+1), actEarlier
 	cases := []struct {
-		name     string
-		old, new []byte
-		keep     bool
+		name                 string
+		oldFix, oldPend, new []byte
+		wantFix, wantPend    []byte
 	}{
-		{"activation, then a later held status", p.s1, p.heldStatus(p.t1 + 1), true},
-		{"activation, then a later activation", p.s1, act(p.t1 + 1), true},
-		{"activation, then the same activation", p.s1, p.s1, true},
-		{"activation, then an earlier activation", p.s1, act(p.anb), false},
-		{"activation, then an earlier pending status", p.s1, p.pending(p.anb-1, false), true},
-		{"pending, then an activation", p.pending(p.anb-1, false), act(p.anb), false},
-		{"held, then an earlier activation", p.heldStatus(p.t1 + 1), p.s1, false},
-		{"pending, then a newer pending status", p.pending(p.anb-2, false), p.pending(p.anb-1, false), false},
-		{"pending, then an older pending status", p.pending(p.anb-1, false), p.pending(p.anb-2, false), true},
-		{"pending, then a held status as of the same instant", p.heldStatus(p.t1), p.heldStatus(p.t1), true},
-		{"no fix", nil, p.s1, false},
-		{"a fix naming another head", p.status(Status{Seq: 1, HeadEntryDigest: p.entry1, State: StateActive,
-			ActiveRootDigest: Digest(pointOf(t, p.root1)), EKBindingDigest: p.ekb1D, AsOfMs: testT0}), p.heldStatus(p.t1), false},
-		{"an undecodable fix", []byte("junk"), p.heldStatus(p.t1), false},
+		{"activation, then a later held status", p.s1, nil, heldLater, p.s1, heldLater},
+		{"activation, then a later activation", p.s1, nil, actLater, p.s1, nil},
+		{"activation, then the same activation", p.s1, nil, p.s1, p.s1, nil},
+		{"activation, then an earlier activation", p.s1, nil, actEarlier, actEarlier, nil},
+		{"activation, then an earlier pending status", p.s1, nil, pend1, p.s1, pend1},
+		{"pending, then an activation", nil, pend1, actEarlier, actEarlier, pend1},
+		{"held, then an earlier activation", nil, heldLater, p.s1, p.s1, heldLater},
+		{"pending, then a newer pending status", nil, pend2, pend1, nil, pend1},
+		{"pending, then an older pending status", nil, pend1, pend2, nil, pend1},
+		{"pending, then a held status as of the same instant", nil, heldAt, heldAt, nil, heldAt},
+		{"no fix, an activation", nil, nil, p.s1, p.s1, nil},
+		{"no fix, a held status", nil, nil, heldAt, nil, heldAt},
+		{"a pending fix naming another head", nil, other, heldAt, nil, heldAt},
+		{"an activation fix naming another head", other, nil, p.s1, p.s1, nil},
+		{"an undecodable pending fix", nil, []byte("junk"), heldAt, nil, heldAt},
+		{"an undecodable activation fix", []byte("junk"), nil, p.s1, p.s1, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			st, err := fixStatus(tc.new)
 			require.NoError(t, err)
 			head := h
-			head.Fix = tc.old
-			got := retainFix(head, tc.new, *st).Fix
-			want := tc.new
-			if tc.keep {
-				want = tc.old
-			}
-			require.Equal(t, want, got)
+			head.Fix, head.FixPending = tc.oldFix, tc.oldPend
+			got := retainFix(head, tc.new, *st)
+			require.Equal(t, tc.wantFix, got.Fix, "fix")
+			require.Equal(t, tc.wantPend, got.FixPending, "fix_pending")
 		})
 	}
 }
