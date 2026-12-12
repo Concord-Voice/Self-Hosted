@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -31,6 +33,46 @@ type PhoneMFAConfig struct {
 	TermsURL             string
 	PrivacyURL           string
 	Routes               []PhoneMFARoute
+}
+
+// validatePhoneMFADestinationKeyIndependence keeps a compromise of the
+// destination lookup key from also disclosing an MFA at-rest key. It applies
+// only to an enabled phone-MFA deployment; disabled installations retain their
+// inert configuration behavior.
+func (c *Config) validatePhoneMFADestinationKeyIndependence() error {
+	if !c.PhoneMFA.Enabled {
+		return nil
+	}
+	candidates := [][]byte{[]byte(c.PhoneMFA.DestinationHMACKey)}
+	if decoded, err := hex.DecodeString(c.PhoneMFA.DestinationHMACKey); err == nil && len(decoded) == 32 {
+		candidates = append(candidates, decoded)
+	}
+	for _, encoded := range append([]string{c.MFAEncryptionKey}, retiredMFAEncryptionKeys(c.MFAEncryptionKeysRetired)...) {
+		root, err := hex.DecodeString(encoded)
+		if err != nil || len(root) != 32 {
+			continue
+		}
+		for _, candidate := range candidates {
+			if subtle.ConstantTimeCompare(candidate, root) == 1 {
+				return fmt.Errorf("PHONE_MFA_DESTINATION_HMAC_KEY must differ from MFA_ENCRYPTION_KEY and MFA_ENCRYPTION_KEYS_RETIRED")
+			}
+		}
+	}
+	return nil
+}
+
+// retiredMFAEncryptionKeys extracts only key material from the established
+// version:key list. Invalid entries remain the keyring parser's responsibility.
+func retiredMFAEncryptionKeys(raw string) []string {
+	entries := strings.Split(raw, ",")
+	keys := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		_, key, found := strings.Cut(strings.TrimSpace(entry), ":")
+		if found {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 // Available reports whether startup accepted a complete phone-MFA configuration.

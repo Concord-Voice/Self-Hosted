@@ -714,7 +714,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '403':
         '409':
           description: A destination is conservatively fenced by a live operation; the response does not identify the destination or its owner
           content:
@@ -12206,12 +12205,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [enabled, routes, consent_version, withdrawal_available]
+                required: [enabled, masked_destination, routes, consent_version, withdrawal_available]
                 properties:
                   enabled:
                     type: boolean
                   masked_destination:
                     type: string
+                    description: Empty when the account has no enabled phone factor.
                   routes:
                     type: array
                     items:
@@ -12222,14 +12222,26 @@ paths:
                   withdrawal_available:
                     type: boolean
                     description: True when the authenticated owner may withdraw the factor through POST /mfa/phone/disable, including after operator delivery is disabled.
+        '401':
+          description: A valid account session is required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Phone MFA is unavailable on this deployment
+          description: Account access was refused or the factor changed during the status read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Failed to read or decrypt the current phone factor
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: The phone-factor store is unavailable; the server does not report disabled on an unreadable state
+          description: The phone settings service or a required dependency is unavailable
           content:
             application/json:
               schema:
@@ -12281,7 +12293,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/PhoneMFAOperation'
         '400':
-          description: Malformed body, invalid E.164 number, unsupported route, or missing disclosure affirmation
+          description: Malformed body, a missing required field or consent, or no eligible MFA method for enrollment
           content:
             application/json:
               schema:
@@ -12293,7 +12305,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Phone MFA is disabled or settings step-up was refused
+          description: Phone MFA is disabled, settings step-up was refused, or the destination, route, or consent revision is invalid
           content:
             application/json:
               schema:
@@ -12311,11 +12323,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: The provider or durable phone state is unavailable. No factor is enabled.
+          description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneMFAEnrollmentUnavailable'
   /mfa/phone/retry:
     post:
       tags:
@@ -12357,13 +12369,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/PhoneMFAOperation'
         '400':
-          description: Malformed request or route
+          description: Malformed request, missing enrollment ID or route, or incomplete consent fields
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '401':
-          description: Session, enrollment, or operation ownership is invalid
+          description: A valid account session is required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Phone MFA is disabled or the enrollment, session, route, or consent is invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: A live operation prevents retry. The response does not disclose the destination or its owner.
           content:
             application/json:
               schema:
@@ -12375,11 +12399,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: The provider or durable phone state is unavailable. No factor is enabled.
+          description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneMFAEnrollmentUnavailable'
   /mfa/phone/verify:
     post:
       tags:
@@ -27149,6 +27173,21 @@ components:
           - webauthn
           description: Advisory. The factor to preselect among methods (most recently used, then the strongest). Omitted
             when none applies or when the read fails; it never decides whether a challenge is issued.
+    PhoneMFAEnrollmentUnavailable:
+      allOf:
+      - $ref: '#/components/schemas/Error'
+      - type: object
+        description: After confirmed phone dispatch, an email delivery failure includes all three retry fields for the originating account and session.
+        properties:
+          enrollment_id:
+            type: string
+            format: uuid
+          retry_after:
+            type: string
+            format: date-time
+          expires_at:
+            type: string
+            format: date-time
     PhoneMFAOperation:
       type: object
       required:
@@ -27157,6 +27196,7 @@ components:
       - route
       - expires_at
       - retry_after
+      - requires_email_code
       properties:
         enrollment_id:
           type: string
@@ -27174,7 +27214,7 @@ components:
           format: date-time
         requires_email_code:
           type: boolean
-          description: Present and true when the current hardened enrollment policy requires the SMTP email proof before phone activation.
+          description: True when activation requires the SMTP proof for this enrollment.
     MfaStatus:
       type: object
       properties:

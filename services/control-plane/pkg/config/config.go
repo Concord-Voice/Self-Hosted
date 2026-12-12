@@ -939,6 +939,9 @@ func (c *Config) validate() error {
 	if err := c.validateSiteID(); err != nil {
 		return err
 	}
+	if err := c.validatePhoneMFADestinationKeyIndependence(); err != nil {
+		return err
+	}
 	// #1283 env-integrity invariant. CONCORD_ENV=test enables two test-only
 	// backdoors: auth.isTestEnv() writes the plaintext `test_only:`
 	// verification code, and isE2ETestEnv() (#1277) relaxes the per-IP auth

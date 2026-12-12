@@ -342,7 +342,7 @@ func TestPhoneRecoveryTokenGuardsEveryRecoveryConsumer(t *testing.T) {
 func phoneRecoveryFixture(t *testing.T, reserved []string) (*testhelpers.TestServer, *recordingPhoneProvider, testhelpers.TestUser, string, string) {
 	t.Helper()
 	provider := &recordingPhoneProvider{}
-	host, port, roots, enrollmentEmailCode := captureVerificationEmail(t)
+	host, port, roots, enrollmentEmailCode := captureVerificationEmail(t, false)
 	ts := testhelpers.SetupTestServerWithPhoneVerificationProviderAndSMTP(t, provider, host, port, roots)
 	user := ts.CreateTestUser(t, "phone616_recovery_test")
 	secret, _ := enrollTOTP(t, ts, user)

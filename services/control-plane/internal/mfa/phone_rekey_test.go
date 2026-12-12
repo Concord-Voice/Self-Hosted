@@ -86,3 +86,64 @@ func TestRekeyPhoneFactorsReportsUndecryptableEnabledFactor(t *testing.T) {
 	assert.Equal(t, 3, result.Failed[0].SealedVersion)
 	assert.Equal(t, 1, result.Pending)
 }
+
+func seedPhoneRekeyCandidate(t *testing.T, db *sql.DB, userID string) string {
+	t.Helper()
+	oldRing, _ := phoneRekeyRings(t)
+	operationID := uuid.NewString()
+	ciphertext, nonce, version, err := oldRing.sealPhone(userID, operationID, true, "+15555550102")
+	require.NoError(t, err)
+	generationID := uuid.NewString()
+	_, err = db.Exec(`INSERT INTO phone_mfa_provider_generations
+		(generation_id, service_namespace, provider_service_sid, state, activated_at)
+		VALUES ($1, 'phone-rekey', 'VArekey', 'active', clock_timestamp())`, generationID)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO phone_mfa_operations
+		(operation_id, user_id, purpose, factor_revision, destination_digest, provider_generation,
+			credential_epoch, state, expires_at, phone_ciphertext, phone_nonce, encryption_key_version,
+			consent_version, terms_url, privacy_url)
+		VALUES ($1, $2, 'enrollment', $3, $4, $5, '', 'pending', clock_timestamp()+interval '5 minutes',
+			$6, $7, $8, 'phone-rekey-v1', 'https://terms.test', 'https://privacy.test')`,
+		operationID, userID, uuid.NewString(), strings.Repeat("c", 64), generationID, ciphertext, nonce, version)
+	require.NoError(t, err)
+	return operationID
+}
+
+func TestRekeyPhoneFactorsRetainsLiveOldKeyCandidateDependency(t *testing.T) {
+	db, userID, _, _ := seedPhoneRekeyFactor(t, true)
+	_, activeRing := phoneRekeyRings(t)
+	operationID := seedPhoneRekeyCandidate(t, db, userID)
+
+	dry, err := RekeyPhoneFactors(context.Background(), db, activeRing, 10, true)
+	require.NoError(t, err)
+	assert.Equal(t, 1, dry.Scanned)
+	assert.Equal(t, 1, dry.CandidatePending)
+	assert.Equal(t, 2, dry.Pending)
+
+	result, err := RekeyPhoneFactors(context.Background(), db, activeRing, 10, false)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Rekeyed)
+	assert.Equal(t, 1, result.CandidatePending)
+	assert.Equal(t, 1, result.Pending)
+	var version int
+	require.NoError(t, db.QueryRow(`SELECT encryption_key_version FROM phone_mfa_operations WHERE operation_id = $1`, operationID).Scan(&version))
+	assert.Equal(t, 1, version, "the live candidate must remain usable with its original key")
+
+	_, err = db.Exec(`UPDATE phone_mfa_operations
+		SET created_at = clock_timestamp()-interval '10 minutes', expires_at = clock_timestamp()-interval '1 second'
+		WHERE operation_id = $1`, operationID)
+	require.NoError(t, err)
+	afterExpiry, err := RekeyPhoneFactors(context.Background(), db, activeRing, 10, false)
+	require.NoError(t, err)
+	assert.Zero(t, afterExpiry.CandidatePending)
+	assert.Zero(t, afterExpiry.Pending)
+
+	_, err = db.Exec(`UPDATE phone_mfa_operations SET state = 'consumed', consumed_at = clock_timestamp(),
+		expires_at = clock_timestamp()+interval '5 minutes',
+		phone_ciphertext = NULL, phone_nonce = NULL, encryption_key_version = NULL WHERE operation_id = $1`, operationID)
+	require.NoError(t, err)
+	afterCompletion, err := RekeyPhoneFactors(context.Background(), db, activeRing, 10, false)
+	require.NoError(t, err)
+	assert.Zero(t, afterCompletion.CandidatePending)
+	assert.Zero(t, afterCompletion.Pending)
+}

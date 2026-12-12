@@ -20,6 +20,7 @@ type scriptedPhoneDelivery struct {
 	sid            string
 	checkErr       error
 	checkStatus    phoneverify.Status
+	checkedRoutes  []phoneverify.Channel
 }
 
 func (s *scriptedPhoneDelivery) Start(_ context.Context, r phoneverify.StartRequest) (phoneverify.Verification, error) {
@@ -28,10 +29,11 @@ func (s *scriptedPhoneDelivery) Start(_ context.Context, r phoneverify.StartRequ
 	s.starts++
 	return phoneverify.Verification{SID: s.sid, Channel: r.Channel, Status: phoneverify.StatusPending}, nil
 }
-func (s *scriptedPhoneDelivery) Check(_ context.Context, _ phoneverify.CheckRequest) (phoneverify.CheckResult, error) {
+func (s *scriptedPhoneDelivery) Check(_ context.Context, r phoneverify.CheckRequest) (phoneverify.CheckResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.checks++
+	s.checkedRoutes = r.AllowedChannels
 	status := s.checkStatus
 	if status == "" {
 		status = phoneverify.StatusPending
@@ -96,6 +98,13 @@ func TestPhoneSendKeepsDestinationBoundAcrossAccountsAndRoutes(t *testing.T) {
 	_, err = other.RetryEnrollment(ctx, r.UserID, r.SessionID, op.ID, r.Route)
 	require.ErrorIs(t, err, mfa.ErrPhoneMFACooldown)
 	require.Equal(t, 3, provider.starts)
+	provider.checkStatus = phoneverify.StatusApproved
+	_, err = other.CheckEnrollment(ctx, mfa.PhoneEnrollmentCheck{
+		UserID: r.UserID, SessionID: r.SessionID, CredentialEpoch: r.CredentialEpoch,
+		OperationID: op.ID, Code: "271301",
+	})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []phoneverify.Channel{phoneverify.ChannelText, phoneverify.ChannelWhatsApp}, provider.checkedRoutes)
 }
 func TestPhoneAmbiguousCheckKeepsFenceAfterOwnerDeletion(t *testing.T) {
 	provider := &scriptedPhoneDelivery{checkErr: phoneverify.ErrUnavailable}

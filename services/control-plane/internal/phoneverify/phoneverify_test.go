@@ -47,7 +47,11 @@ func testHTTPResponse(status int, body string) *http.Response {
 }
 
 func providerJSON(sid, serviceSID, to string, status Status) string {
-	return fmt.Sprintf("{%q:%q,%q:%q,%q:%q,%q:%q}", "sid", sid, "service_sid", serviceSID, "to", to, "status", status)
+	return providerJSONWithChannel(sid, serviceSID, to, status, "sms")
+}
+
+func providerJSONWithChannel(sid, serviceSID, to string, status Status, channel string) string {
+	return fmt.Sprintf("{%q:%q,%q:%q,%q:%q,%q:%q,%q:%q}", "sid", sid, "service_sid", serviceSID, "to", to, "status", status, "channel", channel)
 }
 
 func TestNormalizeE164(t *testing.T) {
@@ -118,6 +122,40 @@ func TestStartRejectsMismatchedProviderResponse(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidResponse)
 }
 
+func TestStartValidatesProviderDeliveryChannel(t *testing.T) {
+	tests := []struct {
+		name    string
+		request Channel
+		body    string
+		wantErr bool
+	}{
+		{name: "matching SMS", request: ChannelText, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusPending, "sms")},
+		{name: "RCS upgrade", request: ChannelText, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusPending, "rcs")},
+		{name: "WhatsApp SMS fallback", request: ChannelWhatsApp, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusPending, "sms")},
+		{name: "mismatched RCS", request: ChannelWhatsApp, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusPending, "rcs"), wantErr: true},
+		{name: "unconsented WhatsApp", request: ChannelText, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusPending, "whatsapp"), wantErr: true},
+		{name: "unknown channel", request: ChannelText, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusPending, "call"), wantErr: true},
+		{name: "missing channel", request: ChannelText, body: fmt.Sprintf("{%q:%q,%q:%q,%q:%q,%q:%q}", "sid", testVerifySID, "service_sid", testServiceSID, "to", testNumber, "status", StatusPending), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			provider := testProvider(t, func(*http.Request) (*http.Response, error) {
+				calls++
+				return testHTTPResponse(http.StatusCreated, tt.body), nil
+			})
+			verification, err := provider.Start(context.Background(), StartRequest{To: testNumber, Channel: tt.request})
+			require.Equal(t, 1, calls, "one provider POST per start")
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrInvalidResponse)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.request, verification.Channel)
+		})
+	}
+}
+
 func TestCheckPinsSIDDestinationAndApprovedStatus(t *testing.T) {
 	provider := testProvider(t, func(request *http.Request) (*http.Response, error) {
 		assert.Equal(t, "https://verify.twilio.com/v2/Services/"+testServiceSID+"/VerificationCheck", request.URL.String())
@@ -130,9 +168,52 @@ func TestCheckPinsSIDDestinationAndApprovedStatus(t *testing.T) {
 		assert.Empty(t, form.Get("To"))
 		return testHTTPResponse(http.StatusOK, providerJSON(testVerifySID, testServiceSID, testNumber, StatusApproved)), nil
 	})
-	result, err := provider.Check(context.Background(), CheckRequest{VerificationSID: testVerifySID, To: testNumber, Code: "123456"})
+	result, err := provider.Check(context.Background(), CheckRequest{VerificationSID: testVerifySID, To: testNumber, Code: "123456", AllowedChannels: []Channel{ChannelText}})
 	require.NoError(t, err)
 	assert.Equal(t, StatusApproved, result.Status)
+}
+
+func TestCheckValidatesProviderDeliveryChannel(t *testing.T) {
+	tests := []struct {
+		name     string
+		channels []Channel
+		body     string
+		wantErr  bool
+	}{
+		{name: "matching SMS", channels: []Channel{ChannelText}, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusApproved, "sms")},
+		{name: "approved WhatsApp from consented cross-route retry", channels: []Channel{ChannelText, ChannelWhatsApp}, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusApproved, "whatsapp")},
+		{name: "unconsented WhatsApp", channels: []Channel{ChannelText}, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusApproved, "whatsapp"), wantErr: true},
+		{name: "unknown channel", channels: []Channel{ChannelText}, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusApproved, "call"), wantErr: true},
+		{name: "missing channel", channels: []Channel{ChannelText}, body: fmt.Sprintf("{%q:%q,%q:%q,%q:%q,%q:%q}", "sid", testVerifySID, "service_sid", testServiceSID, "to", testNumber, "status", StatusApproved), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			provider := testProvider(t, func(*http.Request) (*http.Response, error) {
+				calls++
+				return testHTTPResponse(http.StatusOK, tt.body), nil
+			})
+			result, err := provider.Check(context.Background(), CheckRequest{VerificationSID: testVerifySID, To: testNumber, Code: "123456", AllowedChannels: tt.channels})
+			require.Equal(t, 1, calls, "one provider POST per check")
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrInvalidResponse)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, StatusApproved, result.Status)
+		})
+	}
+}
+
+func TestStartRejectsOversizedResponse(t *testing.T) {
+	calls := 0
+	provider := testProvider(t, func(*http.Request) (*http.Response, error) {
+		calls++
+		return testHTTPResponse(http.StatusCreated, providerJSON(testVerifySID, testServiceSID, testNumber, StatusPending)+strings.Repeat(" ", verifyResponseMaxBytes)), nil
+	})
+	_, err := provider.Start(context.Background(), StartRequest{To: testNumber, Channel: ChannelText})
+	require.ErrorIs(t, err, ErrInvalidResponse)
+	require.Equal(t, 1, calls)
 }
 
 func TestProviderRefusalsDoNotReturnSuccess(t *testing.T) {
@@ -142,7 +223,7 @@ func TestProviderRefusalsDoNotReturnSuccess(t *testing.T) {
 		err  error
 	}{
 		{"not found is terminal", func(p *Client) error {
-			_, err := p.Check(context.Background(), CheckRequest{VerificationSID: testVerifySID, To: testNumber, Code: "123456"})
+			_, err := p.Check(context.Background(), CheckRequest{VerificationSID: testVerifySID, To: testNumber, Code: "123456", AllowedChannels: []Channel{ChannelText}})
 			return err
 		}, ErrTerminal},
 		{"rate limit is not approval", func(p *Client) error {

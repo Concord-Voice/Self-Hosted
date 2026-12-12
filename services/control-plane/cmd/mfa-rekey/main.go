@@ -175,7 +175,7 @@ func reportPhone(res mfa.PhoneRekeyResult, dryRun bool, activeVersion int, stdou
 		return 0
 	}
 	if dryRun {
-		_, _ = fmt.Fprintf(stdout, "phone dry-run: %d active factor(s) pending re-encryption to version %d\n", res.Scanned, activeVersion)
+		_, _ = fmt.Fprintf(stdout, "phone dry-run: %d active factor(s) need re-encryption to version %d. %d live enrollment/replacement candidate(s) still require an older key.\n", res.Scanned, activeVersion, res.CandidatePending)
 		return 0
 	}
 	_, _ = fmt.Fprintf(stdout, "phone factors rekeyed %d, skipped %d (changed concurrently), failed %d\n", res.Rekeyed, res.Skipped, len(res.Failed))
@@ -183,7 +183,7 @@ func reportPhone(res mfa.PhoneRekeyResult, dryRun bool, activeVersion int, stdou
 		_, _ = fmt.Fprintf(stderr, "FAILED phone_factor=%s sealed_version=%d: %v\n", failure.FactorID, failure.SealedVersion, failure.Err)
 	}
 	if res.Pending > 0 {
-		_, _ = fmt.Fprintf(stderr, "PENDING: %d active phone factor(s) still require a non-active key (includes the %d FAILED above); re-run mfa-rekey and do not retire the old key until this is 0\n", res.Pending, len(res.Failed))
+		_, _ = fmt.Fprintf(stderr, "PENDING: %d active factor(s) and %d live enrollment/replacement candidate(s) still require an older key. Wait for candidates to complete or expire and rerun mfa-rekey. Retain the old key until both counts are zero.\n", res.Pending-res.CandidatePending, res.CandidatePending)
 	}
 	if res.Pending > 0 || len(res.Failed) > 0 {
 		return 1

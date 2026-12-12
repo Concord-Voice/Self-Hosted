@@ -24,7 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func captureVerificationEmail(t *testing.T) (string, int, *x509.CertPool, func() string) {
+func captureVerificationEmail(t *testing.T, rejectFirst bool) (string, int, *x509.CertPool, func() string) {
 	t.Helper()
 	certServer := httptest.NewTLSServer(nil)
 	certificate := certServer.TLS.Certificates[0]
@@ -36,58 +36,70 @@ func captureVerificationEmail(t *testing.T) (string, int, *x509.CertPool, func()
 	t.Cleanup(func() { _ = listener.Close() })
 	mail := make(chan string, 1)
 	go func() {
-		conn, acceptErr := listener.Accept()
-		if acceptErr != nil {
-			return
+		connections := 1
+		if rejectFirst {
+			connections = 2
 		}
-		defer func() { _ = conn.Close() }()
-		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-			return
-		}
-		reader := bufio.NewReader(conn)
-		write := func(line string) { _, _ = fmt.Fprintf(conn, "%s\r\n", line) }
-		write("220 test ESMTP")
-		for {
-			line, readErr := reader.ReadString('\n')
-			if readErr != nil {
+		for attempt := 0; attempt < connections; attempt++ {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
 				return
 			}
-			command := strings.ToUpper(strings.TrimSpace(line))
-			switch {
-			case strings.HasPrefix(command, "EHLO"):
-				write("250-localhost")
-				write("250 STARTTLS")
-			case command == "STARTTLS":
-				write("220 Ready for TLS")
-				secure := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12})
-				if err := secure.Handshake(); err != nil {
+			func() {
+				defer func() { _ = conn.Close() }()
+				if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 					return
 				}
-				conn = secure
-				reader = bufio.NewReader(secure)
-			case strings.HasPrefix(command, "HELO"), strings.HasPrefix(command, "MAIL FROM:"), strings.HasPrefix(command, "RCPT TO:"):
-				write("250 OK")
-			case command == "DATA":
-				write("354 continue")
-				var body strings.Builder
+				reader := bufio.NewReader(conn)
+				write := func(line string) { _, _ = fmt.Fprintf(conn, "%s\r\n", line) }
+				write("220 test ESMTP")
 				for {
-					data, e := reader.ReadString('\n')
-					if e != nil {
+					line, readErr := reader.ReadString('\n')
+					if readErr != nil {
 						return
 					}
-					if strings.TrimSpace(data) == "." {
-						break
+					command := strings.ToUpper(strings.TrimSpace(line))
+					switch {
+					case strings.HasPrefix(command, "EHLO"):
+						write("250-localhost")
+						write("250 STARTTLS")
+					case command == "STARTTLS":
+						write("220 Ready for TLS")
+						secure := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12})
+						if err := secure.Handshake(); err != nil {
+							return
+						}
+						conn = secure
+						reader = bufio.NewReader(secure)
+					case strings.HasPrefix(command, "HELO"), strings.HasPrefix(command, "MAIL FROM:"), strings.HasPrefix(command, "RCPT TO:"):
+						write("250 OK")
+					case command == "DATA":
+						write("354 continue")
+						var body strings.Builder
+						for {
+							data, readErr := reader.ReadString('\n')
+							if readErr != nil {
+								return
+							}
+							if strings.TrimSpace(data) == "." {
+								break
+							}
+							body.WriteString(data)
+						}
+						if rejectFirst && attempt == 0 {
+							write("554 delivery rejected")
+							return
+						}
+						mail <- body.String()
+						write("250 OK")
+					case command == "QUIT":
+						write("221 bye")
+						return
+					default:
+						write("250 OK")
 					}
-					body.WriteString(data)
 				}
-				mail <- body.String()
-				write("250 OK")
-			case command == "QUIT":
-				write("221 bye")
-				return
-			default:
-				write("250 OK")
-			}
+			}()
 		}
 	}()
 	host, portText, err := net.SplitHostPort(listener.Addr().String())
@@ -165,6 +177,10 @@ func TestPhoneMFARoutesFailClosedWithoutDeliveringWhenProviderIsDisabled(t *test
 	headers := testhelpers.AuthHeaders(user.AccessToken)
 	status := ts.DoRequest(http.MethodGet, "/api/v1/mfa/phone", nil, headers)
 	require.Equal(t, http.StatusOK, status.Code)
+	var response map[string]any
+	testhelpers.ParseJSON(t, status, &response)
+	assert.Equal(t, []any{}, response["routes"])
+	assert.Equal(t, "", response["masked_destination"])
 
 	for _, tc := range []struct {
 		name   string
@@ -192,7 +208,7 @@ func TestPhoneMFARoutesFailClosedWithoutDeliveringWhenProviderIsDisabled(t *test
 
 func TestPhoneMFAEnrollmentWithInjectedProviderPersistsOnlyVerifiedFactor(t *testing.T) {
 	provider := &recordingPhoneProvider{}
-	host, port, roots, mailCode := captureVerificationEmail(t)
+	host, port, roots, mailCode := captureVerificationEmail(t, false)
 	ts := testhelpers.SetupTestServerWithPhoneVerificationProviderAndSMTP(t, provider, host, port, roots)
 	user := ts.CreateTestUser(t, "phoneenrollment")
 	secret, _ := enrollTOTP(t, ts, user)
@@ -281,4 +297,82 @@ func TestPhoneMFAEnrollmentWithInjectedProviderPersistsOnlyVerifiedFactor(t *tes
 	starts, checks = provider.callCounts()
 	assert.Equal(t, 2, starts)
 	assert.Equal(t, 2, checks)
+}
+
+func TestPhoneEnrollmentSMTPFailureReturnsRetryableOperation(t *testing.T) {
+	provider := &recordingPhoneProvider{}
+	host, port, roots, mailCode := captureVerificationEmail(t, true)
+	ts := testhelpers.SetupTestServerWithPhoneVerificationProviderAndSMTP(t, provider, host, port, roots)
+	user := ts.CreateTestUser(t, "phone-smtp-retry")
+	other := ts.CreateTestUser(t, "phone-smtp-other")
+	secret, _ := enrollTOTP(t, ts, user)
+	code, err := totp.GenerateCodeCustom(secret, time.Now(), totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	require.NoError(t, err)
+
+	start := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/setup", map[string]any{
+		"password": testPassword, "mfa_code": code,
+		"phone": "+1 (415) 555-0123", "route": "text",
+		"consent_version": "test-phone-consent-v1", "consented": true,
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusServiceUnavailable, start.Code, start.Body.String())
+	var failure map[string]any
+	testhelpers.ParseJSON(t, start, &failure)
+	enrollmentID, ok := failure["enrollment_id"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, enrollmentID)
+	assert.NotEmpty(t, failure["expires_at"])
+	assert.NotEmpty(t, failure["retry_after"])
+	assert.Equal(t, "Email verification is temporarily unavailable", failure["error"])
+	assert.NotContains(t, failure, "masked_destination")
+	assert.NotContains(t, failure, "route")
+
+	var enabled int
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM user_mfa_phone_factors WHERE user_id = $1 AND enabled`, user.ID).Scan(&enabled))
+	assert.Zero(t, enabled, "failed email proof must not activate a phone factor")
+	starts, checks := provider.callCounts()
+	assert.Equal(t, 1, starts)
+	assert.Zero(t, checks)
+
+	foreign := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/retry", map[string]any{
+		"enrollment_id": enrollmentID, "route": "text",
+	}, testhelpers.AuthHeaders(other.AccessToken))
+	require.Equal(t, http.StatusForbidden, foreign.Code, foreign.Body.String())
+	starts, _ = provider.callCounts()
+	assert.Equal(t, 1, starts, "another account must not trigger a retry")
+
+	cooldown := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/retry", map[string]any{
+		"enrollment_id": enrollmentID, "route": "text",
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusTooManyRequests, cooldown.Code, cooldown.Body.String())
+	starts, _ = provider.callCounts()
+	assert.Equal(t, 1, starts, "cooldown must not send again")
+
+	_, err = ts.DB.Exec(`UPDATE phone_mfa_operations SET next_send_at = now() - interval '1 second' WHERE operation_id = $1`, enrollmentID)
+	require.NoError(t, err)
+	retry := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/retry", map[string]any{
+		"enrollment_id": enrollmentID, "route": "text",
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusAccepted, retry.Code, retry.Body.String())
+	starts, checks = provider.callCounts()
+	assert.Equal(t, 2, starts)
+	assert.Zero(t, checks)
+
+	missingEmailProof := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/verify", map[string]any{
+		"enrollment_id": enrollmentID, "code": "123456",
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusForbidden, missingEmailProof.Code, missingEmailProof.Body.String())
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM user_mfa_phone_factors WHERE user_id = $1 AND enabled`, user.ID).Scan(&enabled))
+	assert.Zero(t, enabled, "email proof remains mandatory")
+
+	verify := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/verify", map[string]any{
+		"enrollment_id": enrollmentID, "code": "123456", "email_code": mailCode(),
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, verify.Code, verify.Body.String())
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM user_mfa_phone_factors WHERE user_id = $1 AND enabled`, user.ID).Scan(&enabled))
+	assert.Equal(t, 1, enabled)
+	starts, checks = provider.callCounts()
+	assert.Equal(t, 2, starts)
+	assert.Equal(t, 1, checks)
 }

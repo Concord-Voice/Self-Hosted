@@ -30,7 +30,7 @@ func (p *PhoneOperations) PhoneStatus(ctx context.Context, userID string) (Phone
 		return PhoneStatus{}, err
 	}
 	if !factor.Enabled {
-		return PhoneStatus{}, nil
+		return PhoneStatus{Routes: []config.PhoneMFARoute{}}, nil
 	}
 	var ciphertext, nonce []byte
 	var version int
@@ -50,7 +50,7 @@ func (p *PhoneOperations) PhoneStatus(ctx context.Context, userID string) (Phone
 		Enabled:        true,
 		MaskedPhone:    phoneMaskE164(phone),
 		ConsentVersion: factor.ConsentVersion,
-		Routes:         append([]config.PhoneMFARoute(nil), factor.Routes...),
+		Routes:         append([]config.PhoneMFARoute{}, factor.Routes...),
 	}, nil
 }
 

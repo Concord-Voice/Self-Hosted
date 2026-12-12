@@ -250,7 +250,7 @@ func (h *Handler) PhoneEnrollmentStart(c *gin.Context) {
 		return
 	}
 	if err := h.issueEnrollmentEmailProof(ctx, requirement, userID, sessionID, credentialEpoch, operation.ID); err != nil {
-		h.writePhoneOperationError(c, err)
+		writePhoneEnrollmentEmailDeliveryFailure(c, operation)
 		return
 	}
 	h.clearStepUpAfterSuccess(c, userID)
@@ -294,7 +294,7 @@ func (h *Handler) PhoneEnrollmentRetry(c *gin.Context) {
 		return
 	}
 	if err := h.issueEnrollmentEmailProof(ctx, requirement, userID, sessionID, credentialEpoch, operation.ID); err != nil {
-		h.writePhoneOperationError(c, err)
+		writePhoneEnrollmentEmailDeliveryFailure(c, operation)
 		return
 	}
 	h.writePhoneOperation(c, http.StatusAccepted, operation, requirement.required)
@@ -513,6 +513,17 @@ func (h *Handler) writePhoneOperation(c *gin.Context, status int, operation Phon
 		"masked_destination":  operation.MaskedPhone,
 		"route":               operation.Route,
 		"requires_email_code": requiresEmailCode,
+	})
+}
+
+// After a confirmed phone dispatch, the owner can retry the same enrollment
+// if delivery of its required email proof fails.
+func writePhoneEnrollmentEmailDeliveryFailure(c *gin.Context, operation PhoneOperation) {
+	c.JSON(http.StatusServiceUnavailable, gin.H{
+		"error":         "Email verification is temporarily unavailable",
+		"enrollment_id": operation.ID,
+		"expires_at":    operation.ExpiresAt,
+		"retry_after":   operation.RetryAfter,
 	})
 }
 

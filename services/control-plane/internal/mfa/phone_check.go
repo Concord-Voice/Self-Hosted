@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 var phoneVerificationCode = regexp.MustCompile(`^[A-Za-z0-9]{4,10}$`)
@@ -54,6 +56,7 @@ func (p *PhoneOperations) check(ctx context.Context, userID string, purpose Phon
 	}
 
 	var id, factorID, factorRevision, providerSID, digest string
+	var sentRoutes []string
 	var ciphertext, nonce []byte
 	var keyVersion, attempts int
 	var deadline time.Time
@@ -62,12 +65,14 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
        CASE WHEN o.purpose='enrollment' THEN o.phone_ciphertext ELSE f.phone_ciphertext END,
        CASE WHEN o.purpose='enrollment' THEN o.phone_nonce ELSE f.phone_nonce END,
        CASE WHEN o.purpose='enrollment' THEN o.encryption_key_version ELSE f.encryption_key_version END,
-       c.provider_verification_sid, o.check_attempts, LEAST(o.expires_at,clock_timestamp()+interval '10 seconds')
+       c.provider_verification_sid, c.routes, o.check_attempts, LEAST(o.expires_at,clock_timestamp()+interval '10 seconds')
   FROM phone_mfa_operations o
   LEFT JOIN user_mfa_phone_factors f ON f.factor_id=o.factor_id AND f.factor_revision=o.factor_revision AND f.enabled
-  JOIN LATERAL (SELECT provider_verification_sid FROM phone_mfa_challenges
-                 WHERE operation_id=o.operation_id AND provider_state='pending'
-                 ORDER BY sent_at DESC LIMIT 1) c ON true
+  JOIN LATERAL (
+       SELECT MIN(provider_verification_sid) AS provider_verification_sid, array_agg(route ORDER BY route) AS routes
+         FROM phone_mfa_challenges WHERE operation_id=o.operation_id AND provider_state='pending'
+       HAVING COUNT(DISTINCT provider_verification_sid)=1 AND COUNT(provider_verification_sid)=COUNT(*)
+  ) c ON true
  WHERE o.user_id=$1 AND o.purpose=$2 AND COALESCE(o.credential_epoch,'')=$3
    AND o.state='pending' AND o.expires_at>clock_timestamp()
    AND o.provider_generation=$4
@@ -75,7 +80,7 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
    AND ($7='' OR o.auth_session_id=$7)
    AND (o.purpose='enrollment' OR f.factor_id IS NOT NULL)
  FOR UPDATE OF o`
-	if err := tx.QueryRowContext(ctx, readOperation, userID, purpose, credentialEpoch, p.generationID, challengeJTI, operationID, sessionID).Scan(&id, &factorID, &factorRevision, &digest, &ciphertext, &nonce, &keyVersion, &providerSID, &attempts, &deadline); err != nil {
+	if err := tx.QueryRowContext(ctx, readOperation, userID, purpose, credentialEpoch, p.generationID, challengeJTI, operationID, sessionID).Scan(&id, &factorID, &factorRevision, &digest, &ciphertext, &nonce, &keyVersion, &providerSID, pq.Array(&sentRoutes), &attempts, &deadline); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PhoneProof{}, ErrPhoneMFAInvalid
 		}
@@ -83,6 +88,16 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 	}
 	if attempts >= phoneOperationMaxChecks {
 		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	// A route switch can retain the Verify SID. Bind its check to the routes
+	// already dispatched for that verification in this operation.
+	allowedChannels := make([]phoneverify.Channel, 0, len(sentRoutes))
+	for _, route := range sentRoutes {
+		channel, err := p.route(config.PhoneMFARoute(route))
+		if err != nil {
+			return PhoneProof{}, ErrPhoneMFAInvalid
+		}
+		allowedChannels = append(allowedChannels, channel)
 	}
 	dispatchID := uuid.NewString()
 	reservation, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET check_attempts=check_attempts+1,dispatch_generation=$2,dispatch_state='in_flight',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_state='completed'`, id, dispatchID)
@@ -111,7 +126,7 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 		return PhoneProof{}, fmt.Errorf("commit phone verification reservation: %w", err)
 	}
 	netCtx, cancel := context.WithDeadline(ctx, deadline)
-	result, checkErr := p.provider.Check(netCtx, phoneverify.CheckRequest{VerificationSID: providerSID, To: phone, Code: code})
+	result, checkErr := p.provider.Check(netCtx, phoneverify.CheckRequest{VerificationSID: providerSID, To: phone, Code: code, AllowedChannels: allowedChannels})
 	cancel()
 	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer stop()

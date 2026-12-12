@@ -24,15 +24,20 @@ type PhoneRekeyResult struct {
 	Scanned         int
 	Rekeyed         int
 	Skipped         int
-	Pending         int
-	Failed          []PhoneRekeyFailure
+	// CandidatePending counts unexpired enrollment/replacement ciphertext still
+	// sealed under a non-active key. Candidates are deliberately not rewrapped:
+	// their approval must complete with the same key material that created them.
+	CandidatePending int
+	Pending          int
+	Failed           []PhoneRekeyFailure
 }
 
 // RekeyPhoneFactors re-seals verified, enabled phone factors to the active MFA
-// key version. Pending enrollment payloads are short-lived operation artifacts;
-// only the durable verified factor is rewrapped here. Every row uses a CAS on
-// the old ciphertext and sealing version, so withdrawal or replacement wins
-// rather than being overwritten by a stale rekey worker.
+// key version. Pending enrollment payloads are short-lived operation artifacts
+// and are not rewrapped; they remain an explicit old-key dependency until they
+// complete or expire. Every durable-factor row uses a CAS on the old ciphertext
+// and sealing version, so withdrawal or replacement wins rather than being
+// overwritten by a stale rekey worker.
 func RekeyPhoneFactors(ctx context.Context, db *sql.DB, ring *Keyring, batchSize int, dryRun bool) (PhoneRekeyResult, error) {
 	var result PhoneRekeyResult
 	if db == nil || ring == nil {
@@ -51,10 +56,13 @@ func RekeyPhoneFactors(ctx context.Context, db *sql.DB, ring *Keyring, batchSize
 	}
 	active := ring.ActiveVersion()
 	if dryRun {
-		result.Scanned, err = countPendingPhoneFactorRows(ctx, db, active)
-		if err != nil {
-			return result, err
+		counts, countErr := countPendingPhoneRekeyRowsQuery(ctx, db, active)
+		if countErr != nil {
+			return result, countErr
 		}
+		result.Scanned = counts.factors
+		result.CandidatePending = counts.candidates
+		result.Pending = counts.total()
 		return result, nil
 	}
 
@@ -65,10 +73,12 @@ func RekeyPhoneFactors(ctx context.Context, db *sql.DB, ring *Keyring, batchSize
 			return result, fetchErr
 		}
 		if len(batch) == 0 {
-			result.Pending, err = countPendingPhoneFactorRowsLocked(ctx, db, active)
-			if err != nil {
-				return result, fmt.Errorf("verify phone rekey convergence: %w", err)
+			counts, countErr := countPendingPhoneRekeyRowsLocked(ctx, db, active)
+			if countErr != nil {
+				return result, fmt.Errorf("verify phone rekey convergence: %w", countErr)
 			}
+			result.CandidatePending = counts.candidates
+			result.Pending = counts.total()
 			return result, nil
 		}
 		for _, row := range batch {
@@ -101,20 +111,34 @@ func phoneMFARekeySchemaAvailable(ctx context.Context, db *sql.DB) (bool, error)
 	return available, nil
 }
 
-func countPendingPhoneFactorRows(ctx context.Context, db *sql.DB, active int) (int, error) {
-	var pending int
-	if err := db.QueryRowContext(ctx, phoneFactorPendingCountSQL, active).Scan(&pending); err != nil {
-		return 0, fmt.Errorf("count pending phone factors: %w", err)
-	}
-	return pending, nil
+const phoneRekeyPendingCountSQL = `SELECT
+	(SELECT COUNT(*) FROM user_mfa_phone_factors WHERE enabled AND encryption_key_version <> $1),
+	(SELECT COUNT(*) FROM phone_mfa_operations
+		WHERE purpose = 'enrollment' AND phone_ciphertext IS NOT NULL
+			AND encryption_key_version <> $1 AND expires_at > clock_timestamp()
+			AND state IN ('issuing', 'pending', 'send_unknown', 'approved'))`
+
+type phoneRekeyPendingCounts struct {
+	factors    int
+	candidates int
 }
 
-const phoneFactorPendingCountSQL = `SELECT COUNT(*) FROM user_mfa_phone_factors WHERE enabled AND encryption_key_version <> $1`
+func (c phoneRekeyPendingCounts) total() int { return c.factors + c.candidates }
 
-func countPendingPhoneFactorRowsLocked(ctx context.Context, db *sql.DB, active int) (_ int, err error) {
+func countPendingPhoneRekeyRowsQuery(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, active int) (phoneRekeyPendingCounts, error) {
+	var counts phoneRekeyPendingCounts
+	if err := q.QueryRowContext(ctx, phoneRekeyPendingCountSQL, active).Scan(&counts.factors, &counts.candidates); err != nil {
+		return phoneRekeyPendingCounts{}, fmt.Errorf("count pending phone rekey dependencies: %w", err)
+	}
+	return counts, nil
+}
+
+func countPendingPhoneRekeyRowsLocked(ctx context.Context, db *sql.DB, active int) (_ phoneRekeyPendingCounts, err error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return 0, fmt.Errorf("begin phone rekey convergence check: %w", err)
+		return phoneRekeyPendingCounts{}, fmt.Errorf("begin phone rekey convergence check: %w", err)
 	}
 	defer func() {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
@@ -122,19 +146,25 @@ func countPendingPhoneFactorRowsLocked(ctx context.Context, db *sql.DB, active i
 		}
 	}()
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '15s'`); err != nil {
-		return 0, fmt.Errorf("set phone rekey convergence lock timeout: %w", err)
+		return phoneRekeyPendingCounts{}, fmt.Errorf("set phone rekey convergence lock timeout: %w", err)
+	}
+	// Enrollment completion locks its operation before changing the durable
+	// factor. Keep that order while taking table locks so the final snapshot
+	// cannot race activation or deadlock behind it.
+	if _, err = tx.ExecContext(ctx, `LOCK TABLE phone_mfa_operations IN SHARE MODE`); err != nil {
+		return phoneRekeyPendingCounts{}, fmt.Errorf("lock phone operations for convergence check: %w", err)
 	}
 	if _, err = tx.ExecContext(ctx, `LOCK TABLE user_mfa_phone_factors IN SHARE MODE`); err != nil {
-		return 0, fmt.Errorf("lock phone factors for convergence check: %w", err)
+		return phoneRekeyPendingCounts{}, fmt.Errorf("lock phone factors for convergence check: %w", err)
 	}
-	var pending int
-	if err = tx.QueryRowContext(ctx, phoneFactorPendingCountSQL, active).Scan(&pending); err != nil {
-		return 0, fmt.Errorf("count pending phone factors: %w", err)
+	counts, err := countPendingPhoneRekeyRowsQuery(ctx, tx, active)
+	if err != nil {
+		return phoneRekeyPendingCounts{}, err
 	}
 	if err = tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit phone rekey convergence check: %w", err)
+		return phoneRekeyPendingCounts{}, fmt.Errorf("commit phone rekey convergence check: %w", err)
 	}
-	return pending, nil
+	return counts, nil
 }
 
 type pendingPhoneFactorRow struct {

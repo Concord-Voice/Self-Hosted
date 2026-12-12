@@ -19,7 +19,7 @@ control-plane configuration.
 | TWILIO_VERIFY_API_KEY_SID | Restricted Twilio Verify API key identity. |
 | TWILIO_VERIFY_API_KEY_SECRET | Restricted Twilio Verify API key secret. |
 | TWILIO_VERIFY_SERVICE_SID | The dedicated Verify Service SID. |
-| PHONE_MFA_DESTINATION_HMAC_KEY | At least 32 bytes for durable, non-plaintext destination lookup. |
+| PHONE_MFA_DESTINATION_HMAC_KEY | Independently generated secret of at least 32 bytes for destination lookup. Keep it distinct from every active and retired MFA encryption key. |
 | PHONE_MFA_ROUTES | Comma-separated text, whatsapp, or both. |
 | PHONE_MFA_CONSENT_VERSION | Your published consent-disclosure revision. |
 | PHONE_MFA_TERMS_URL | Absolute public HTTPS Terms URL. |
@@ -29,7 +29,9 @@ control-plane configuration.
 Text asks Twilio Verify for SMS. Twilio can upgrade delivery to RCS or fall back
 to SMS, so describe it as Text message and disclose that SMS can arrive.
 WhatsApp is offered only when it appears in PHONE_MFA_ROUTES. Provision its
-sender and templates before advertising it.
+sender and templates before advertising it. Leave the SMS-to-WhatsApp channel
+override disabled on the dedicated Verify Service. Disclose that a WhatsApp
+request may fall back to SMS. [Twilio Verify channel selection](https://www.twilio.com/docs/verify/fallback-scenarios)
 
 Before anyone requests a code, the client must show the phone-number use,
 message-and-data-rates disclosure, Terms and Privacy links, and a way to
@@ -90,7 +92,7 @@ POST /api/v1/mfa/phone/setup
   "enrollment_id": "<opaque-uuid>",
   "masked_destination": "+*******0100",
   "route": "text",
-  "expires_at": "2026-12-12T17:10:00Z",
+  "expires_at": "2026-12-12T17:05:00Z",
   "retry_after": "2026-12-12T17:00:30Z",
   "requires_email_code": true
 }
@@ -99,7 +101,10 @@ POST /api/v1/mfa/phone/setup
 When `requires_email_code` is true, finish the enrollment with the code from
 the existing, working SMTP delivery path as well as the phone code. The email
 code is bound to that enrollment, account, session, credential epoch, and
-current primary email; unavailable SMTP prevents activation.
+current primary email. If phone delivery succeeds and email delivery fails,
+the server returns 503 with the pending `enrollment_id`, `retry_after`, and
+`expires_at`. Use that ID from the same account and session to retry after
+the cooldown and before expiry. Activation still requires both codes.
 
 ```json
 POST /api/v1/mfa/phone/verify
@@ -128,8 +133,8 @@ phone proof: when another required proof remains, the response is `200
 only the complete email-plus-phone ceremony can return recovery authority.
 
 An enabled configuration with a missing, malformed, or unsafe value stops
-startup with the setting name. A disabled configuration accepts none of the
-Twilio settings.
+startup with the setting name. When phone MFA is disabled, startup ignores
+Twilio settings and requires no provider credentials.
 
 ## Deployment fingerprints
 
@@ -169,9 +174,14 @@ consent record, or provider verification ID.
 Rotate the destination lookup secret only in a maintenance procedure: disable
 phone MFA, drain every replica, confirm there are no enabled factors or live
 destination fences, then wait at least 15 minutes after the last Redis window
-before changing the key. Rotate the encrypted-number key through the established
-MFA rekey procedure, keeping decrypt-only keys available until every active
-phone factor has been re-encrypted.
+before changing the key.
+
+To rotate the MFA encryption key, roll the new active key and the old decrypt-only
+key to every serving replica and drain writers that still use the old active
+version. Run `mfa-rekey` to re-encrypt verified phone factors. A pending phone
+enrollment or replacement can still need the old key until it finishes or
+expires. Keep the decrypt-only key available and rerun `mfa-rekey` until it
+exits successfully with no factors or live enrollments requiring that key.
 
 ## Delivery, retries, and provider uncertainty
 

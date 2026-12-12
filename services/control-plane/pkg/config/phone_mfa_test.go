@@ -103,3 +103,39 @@ func TestPhoneMFAConfigStringRedactsAllSecrets(t *testing.T) {
 	}
 	assert.True(t, strings.Contains(printed, "[REDACTED"))
 }
+
+func TestConfigValidatePhoneMFADestinationKeyIndependence(t *testing.T) {
+	active := strings.Repeat("ab", 32)
+	retired := strings.Repeat("cd", 32)
+	decodedActive := strings.Repeat("\xab", 32)
+	for _, tc := range []struct {
+		name, destination, retiredKeys string
+		disabled                       bool
+		wantErr                        bool
+	}{
+		{name: "active hexadecimal case differs", destination: strings.ToUpper(active), wantErr: true},
+		{name: "active raw bytes", destination: decodedActive, wantErr: true},
+		{name: "retired hexadecimal", destination: strings.ToUpper(retired), retiredKeys: "1:" + retired, wantErr: true},
+		{name: "retired entry whitespace", destination: retired, retiredKeys: " 1:" + retired + "  ", wantErr: true},
+		{name: "independent", destination: strings.Repeat("fixture-", 4), retiredKeys: "1:" + retired},
+		{name: "disabled", destination: active, disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{
+				Environment:              "development",
+				MFAEncryptionKey:         active,
+				MFAEncryptionKeysRetired: tc.retiredKeys,
+				PhoneMFA:                 PhoneMFAConfig{Enabled: !tc.disabled, DestinationHMACKey: tc.destination},
+			}
+			err := cfg.validate()
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "PHONE_MFA_DESTINATION_HMAC_KEY")
+				assert.NotContains(t, err.Error(), active)
+				assert.NotContains(t, err.Error(), retired)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}

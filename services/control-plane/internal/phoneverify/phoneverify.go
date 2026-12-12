@@ -3,6 +3,7 @@
 package phoneverify
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 )
 
 const verifyOrigin = "https://verify.twilio.com"
+
+const verifyResponseMaxBytes = 64 * 1024
 
 var (
 	// ErrDisabled means callers attempted to construct a provider for a disabled deployment.
@@ -83,11 +86,13 @@ type Verification struct {
 	Channel Channel
 }
 
-// CheckRequest binds a submitted code to exactly one locally pinned Verify SID.
+// CheckRequest binds a submitted code to exactly one locally pinned Verify SID
+// and the consented routes that can have produced its code.
 type CheckRequest struct {
 	VerificationSID string
 	To              string
 	Code            string
+	AllowedChannels []Channel
 }
 
 // CheckResult contains only the terminal status necessary for the caller's
@@ -188,7 +193,7 @@ func (c *Client) Start(ctx context.Context, request StartRequest) (Verification,
 		return Verification{}, err
 	}
 	if response.SID == "" || !validSID(response.SID, "VE") || response.ServiceSID != c.serviceID ||
-		response.To != to || response.Status != StatusPending {
+		response.To != to || response.Status != StatusPending || !responseChannelAllowed(response.Channel, []Channel{request.Channel}) {
 		return Verification{}, ErrInvalidResponse
 	}
 	return Verification{SID: response.SID, Status: response.Status, Channel: request.Channel}, nil
@@ -204,6 +209,9 @@ func (c *Client) Check(ctx context.Context, request CheckRequest) (CheckResult, 
 	if err != nil || !validSID(request.VerificationSID, "VE") || !validCode(request.Code) {
 		return CheckResult{}, ErrRejected
 	}
+	if !requestedChannelsValid(request.AllowedChannels) {
+		return CheckResult{}, ErrRejected
+	}
 	response, err := c.post(ctx, "/v2/Services/"+c.serviceID+"/VerificationCheck", url.Values{
 		"VerificationSid": {request.VerificationSID},
 		"Code":            {request.Code},
@@ -211,7 +219,8 @@ func (c *Client) Check(ctx context.Context, request CheckRequest) (CheckResult, 
 	if err != nil {
 		return CheckResult{}, err
 	}
-	if response.SID != request.VerificationSID || response.ServiceSID != c.serviceID || response.To != to || !knownStatus(response.Status) {
+	if response.SID != request.VerificationSID || response.ServiceSID != c.serviceID || response.To != to ||
+		!knownStatus(response.Status) || !responseChannelAllowed(response.Channel, request.AllowedChannels) {
 		return CheckResult{}, ErrInvalidResponse
 	}
 	return CheckResult{Status: response.Status}, nil
@@ -222,6 +231,7 @@ type verifyResponse struct {
 	ServiceSID string `json:"service_sid"`
 	To         string `json:"to"`
 	Status     Status `json:"status"`
+	Channel    string `json:"channel"`
 }
 
 func (c *Client) post(ctx context.Context, path string, form url.Values) (verifyResponse, error) {
@@ -244,8 +254,12 @@ func (c *Client) post(ctx context.Context, path string, form url.Values) (verify
 		return verifyResponse{}, providerStatus(response.StatusCode)
 	}
 
+	body, err := io.ReadAll(io.LimitReader(response.Body, verifyResponseMaxBytes+1))
+	if err != nil || len(body) > verifyResponseMaxBytes {
+		return verifyResponse{}, ErrInvalidResponse
+	}
 	var decoded verifyResponse
-	decoder := json.NewDecoder(io.LimitReader(response.Body, 64*1024))
+	decoder := json.NewDecoder(bytes.NewReader(body))
 	if err := decoder.Decode(&decoded); err != nil {
 		return verifyResponse{}, ErrInvalidResponse
 	}
@@ -265,6 +279,34 @@ func verifyChannel(channel Channel) (string, error) {
 	default:
 		return "", ErrRejected
 	}
+}
+
+func requestedChannelsValid(channels []Channel) bool {
+	if len(channels) == 0 {
+		return false
+	}
+	for _, channel := range channels {
+		if _, err := verifyChannel(channel); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func responseChannelAllowed(response string, requested []Channel) bool {
+	for _, channel := range requested {
+		switch channel {
+		case ChannelText:
+			if response == "sms" || response == "rcs" {
+				return true
+			}
+		case ChannelWhatsApp:
+			if response == "whatsapp" || response == "sms" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func validSID(value, prefix string) bool {
