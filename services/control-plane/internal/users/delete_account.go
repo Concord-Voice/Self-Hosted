@@ -69,6 +69,9 @@ type AccountErasureRequest struct {
 	// preserving legacy data-cleanup test coverage without a proofless exported
 	// production entry point.
 	testBypassProof bool
+	// job marks the final transaction of a committed erasure job, which the
+	// request-time transaction already authorized.
+	job bool
 }
 
 // EmailErasureConfirmation is the authority snapshot bound to an unverified
@@ -515,18 +518,20 @@ func (s *AccountService) DeleteAccount(ctx context.Context, request AccountErasu
 		return errErasureActorMismatch()
 	}
 	creatorID := request.Actor.UserID
+	// Refuse a private-call fan-out or wiring the final step cannot complete
+	// before the request commits the job.
 	candidates, err := s.erasurePrivateCallCandidates(ctx, creatorID)
 	if err != nil {
 		return err
 	}
-	defer s.settleErasurePasswordAttempt(request.PasswordAttempt, "Could not settle account-erasure password attempt")
-	survivorSubjects := append([]uuid.UUID(nil), candidates...)
-	committed, operationErr := s.deleteAccountWithActivityCleanup(
-		ctx, request, creatorID, candidates, &survivorSubjects,
-	)
-	s.refundBusyErasure(ctx, operationErr, request.MFACharge)
-	s.finishCommittedErasure(ctx, creatorID.String(), request.MFACode, committed)
-	return operationErr
+	enqueueErr := s.enqueueAccountErasure(ctx, request, candidates)
+	s.settleErasurePasswordAttempt(request.PasswordAttempt, "Could not settle account-erasure password attempt")
+	s.refundBusyErasure(ctx, enqueueErr, request.MFACharge)
+	if enqueueErr != nil {
+		return enqueueErr
+	}
+	_, err = s.runErasureJob(ctx, creatorID, request.MFACode)
+	return err
 }
 
 // requestIsErasureActor reports whether the request's actor is the verified
@@ -958,22 +963,16 @@ func (s *AccountService) deleteAccountTx(
 	if err != nil {
 		return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
 	}
-	if err := guardErasureActorTx(ctx, tx, creatorID); err != nil {
+	// A job's final transaction was authorized by the request's transaction;
+	// it runs only once every recorded channel is fenced, and clears the
+	// audience the request stored with the live one.
+	var storedAudience map[uuid.UUID]bool
+	if request.job {
+		if storedAudience, err = erasureJobStateTx(ctx, tx, creatorID); err != nil {
+			return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
+		}
+	} else if err := s.authorizeErasureTx(ctx, tx, creatorID, request); err != nil {
 		return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
-	}
-	if !request.testBypassProof {
-		protectedOwnedServers, err := lockProtectedErasureOwnedServersTx(ctx, tx, creatorID)
-		if err != nil {
-			return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
-		}
-		if err := s.verifyErasureStepUpTx(ctx, tx, creatorID, request); err != nil {
-			return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
-		}
-		if !equalUUIDSets(request.ConfirmedOwnedServerIDs, protectedOwnedServers) {
-			return nil, nil, nil, drainedObligation{}, erasedMedia{}, &ErrErasureOwnedServerSetDrifted{
-				RequiredOwnedServerIDs: stringifyUUIDs(protectedOwnedServers),
-			}
-		}
 	}
 	// Terminal evidence must precede conversations and every users cascade.
 	targets, err := loginfamily.CaptureUserTargetsTx(ctx, tx, userAuthority, nil)
@@ -984,7 +983,11 @@ func (s *AccountService) deleteAccountTx(
 	if err != nil {
 		return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
 	}
-	*familyOwners = revoked.Owners
+	// A job's request transaction already terminated and closed these
+	// families; closing them again here would repeat the socket fence.
+	if !request.job {
+		*familyOwners = revoked.Owners
+	}
 	participatedConversations, err := lockErasureConversations(ctx, tx, creatorID)
 	if err != nil {
 		return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
@@ -1013,6 +1016,12 @@ func (s *AccountService) deleteAccountTx(
 	if audienceErr != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, fmt.Errorf(
 			"delete account: capture custom-text audience: %w", audienceErr)
+	}
+	if len(storedAudience) > 0 && customTextAudience == nil {
+		customTextAudience = make(map[uuid.UUID]bool, len(storedAudience))
+	}
+	for viewer := range storedAudience {
+		customTextAudience[viewer] = true
 	}
 
 	// Drain the durable active-category obligation under the user-row lock, and

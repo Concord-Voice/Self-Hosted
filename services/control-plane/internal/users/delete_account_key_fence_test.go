@@ -154,7 +154,10 @@ func TestEraseRefusedWithoutChannelFencer(t *testing.T) {
 	assert.Equal(t, 0, countUsers(t, db, loner))
 }
 
-func TestEraseChannelFenceRollsBackWithErasure(t *testing.T) {
+// TestEraseFailedFinalStepKeepsCommittedFences: the erasure job commits its
+// fences in batches before the final transaction, so a final step that fails
+// leaves the fences (and the departure) in place and the job queued.
+func TestEraseFailedFinalStepKeepsCommittedFences(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	t.Cleanup(cleanup)
 	owner, erased := testdb.CreateUser(t, db), testdb.CreateUser(t, db)
@@ -169,9 +172,10 @@ func TestEraseChannelFenceRollsBackWithErasure(t *testing.T) {
 		require.NoError(t, restoreErr)
 	})
 
-	require.Error(t, eraseForTest(t, db, newFencedAccountService(t, db), erased))
+	require.ErrorIs(t, eraseForTest(t, db, newFencedAccountService(t, db), erased), ErrErasureQueued)
 	assert.Equal(t, 1, countUsers(t, db, erased))
-	assert.True(t, membershipExists(t, db, serverID, erased))
-	_, _, found := channelRevocations(t, db, channels[0])
-	assert.False(t, found, "a failed erasure leaves no channel fence")
+	assert.False(t, membershipExists(t, db, serverID, erased), "the fence batch left the server")
+	revoked, _, found := channelRevocations(t, db, channels[0])
+	assert.True(t, found, "a committed fence batch survives a failed final step")
+	assert.Equal(t, 1, revoked)
 }

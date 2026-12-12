@@ -194,9 +194,10 @@ func TestLoginFamilySecurityErasureEvidenceSurvivesUser(t *testing.T) {
 			}
 			require.Equal(t, 1, capture.captures)
 			require.Equal(t, 1, capture.completes)
-			if outcome == "rollback" {
-				require.Empty(t, fence.families, "a rolled-back erasure fences nothing")
-			} else {
+			// The request transaction terminates and fences the erased user's
+			// families before the final transaction, so every outcome, a
+			// rolled-back final step included, has fenced them.
+			{
 				// A committed (or committed-but-unacknowledged) erasure fences the
 				// erased user's sockets before returning; the survivor is untouched.
 				var erased []uuid.UUID
@@ -218,11 +219,11 @@ func TestLoginFamilySecurityErasureEvidenceSurvivesUser(t *testing.T) {
 			require.NoError(t, ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id=$1)`, user.ID).Scan(&exists))
 			require.Equal(t, outcome == "rollback", exists)
 			require.NoError(t, ts.DB.QueryRow(`SELECT terminal_at IS NOT NULL,auth_operation_id FROM login_families WHERE family_id=$1`, family).Scan(&terminal, &operation))
-			require.Equal(t, outcome != "rollback", terminal)
+			require.True(t, terminal, "the request transaction terminates the family, whatever the final step does")
 			var survivorLive bool
 			require.NoError(t, ts.DB.QueryRow(`SELECT terminal_at IS NULL FROM login_families WHERE family_id=$1`, other).Scan(&survivorLive))
 			require.True(t, survivorLive)
-			if outcome != "rollback" {
+			{
 				require.True(t, operation.Valid)
 				var sealed bool
 				require.NoError(t, ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM login_family_revocations o JOIN login_family_revocation_targets t USING(operation_id,user_id) WHERE o.operation_id=$1 AND o.scope='user' AND o.reason='erasure' AND o.sealed_at IS NOT NULL AND t.family_id=$2)`, operation.String, family).Scan(&sealed))

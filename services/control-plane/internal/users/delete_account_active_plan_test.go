@@ -410,11 +410,8 @@ func TestDeleteAccountDoesNotDeadlockAgainstDMMessageEditOrder(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() { done <- service.DeleteAccountForTest(creatorActor, creator.String()) }()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("erasure did not reach the staged contention point")
-	}
+	// The request transaction takes the survivor lock before the activity
+	// suppression the hook stages, so the row-lock wait is the contention point.
 	testdb.WaitForRowLockWaiter(t, probe, editorTxID)
 	assert.False(t, drain.captureWasCalled(), "capture must not run while erasure waits on survivor user")
 	var waitingPID int64
@@ -433,6 +430,7 @@ func TestDeleteAccountDoesNotDeadlockAgainstDMMessageEditOrder(t *testing.T) {
 		t.Fatal("erasure exceeded bounded liveness window")
 	}
 	assert.True(t, drain.captureWasCalled(), "capture must run after survivor user lock is released")
+	<-started
 }
 
 // The drain seam is declared at the consumer so this package depends on the two
