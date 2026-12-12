@@ -92,8 +92,9 @@ func seedBatchFenceFixture(t *testing.T, db *sql.DB) batchFenceFixture {
 	orphanChat := insertChannel("text", orphanVoice)
 	key(orphanChat, departed)
 
-	nonChats := []string{textA, textB, voiceID, orphanVoice}
 	chats := []string{chat, orphanChat}
+	nonChats := make([]string, 0, 4+len(chats))
+	nonChats = append(nonChats, textA, textB, voiceID, orphanVoice)
 	sort.Strings(nonChats)
 	sort.Strings(chats)
 	return batchFenceFixture{departed: departed, order: append(nonChats, chats...)}
