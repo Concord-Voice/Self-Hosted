@@ -22,25 +22,31 @@ hex384() { printf '%s' "$1" | openssl dgst -sha384 -r | cut -c1-96; }
 
 # The fake ceremony tool: copies its input to --out and records its argv, so
 # a trust file is the last delegation spec. show-trust prints that spec's
-# fields as the real one does.
+# fields as the real one does, and the current primaries: those of the
+# anchors, or after a simulated succession those in primaries beside $CALLS.
 cat >"$WORK/fake-tool" <<'TOOL'
 #!/usr/bin/env bash
 printf 'tool %s\n' "$*" >>"$CALLS"
-verb="$1"; shift; in='' out='' trust=''
+verb="$1"; shift; in='' out='' trust='' anchors=''
 while (( $# )); do
   case "$1" in
     --spec|--signed) in="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
     --trust) trust="$2"; shift 2 ;;
+    --anchors) anchors="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
 [[ "$verb" == "${TOOL_FAIL:-}" ]] && exit 1
 if [[ "$verb" == show-trust ]]; then
+  prim="${CALLS%/*}/primaries"; [[ -f "$prim" ]] || prim="$anchors"
   exec python3 -c 'import json, sys
 d = json.load(open(sys.argv[1]))
 for k in ("realm_id", "serial", "min_valid_serial", "not_before_ms", "not_after_ms"):
-    print("%s=%s" % (k, d[k]))' "$trust"
+    print("%s=%s" % (k, d[k]))
+print("generation=%s" % d.get("product_root_gen", 0))
+p = json.load(open(sys.argv[2]))
+print("primary_a=%s\nprimary_b=%s" % (p["primary_a"], p["primary_b"]))' "$trust" "$prim"
 fi
 cp -- "$in" "$out" || exit 1
 [[ "$verb" == make-anchors ]] && printf 'wrote %s\nsha384=%s\n' "$out" "$(openssl dgst -sha384 -r "$out" | cut -c1-96)"
@@ -399,7 +405,7 @@ NOT_ROOT=1 VERB=renew run_init '' && fail "renew ran as non-root" \
 # Renew refuses when the key in use is not the last one listed, when a
 # FILE.prev is left from a failed rollback, when a TLS key was staged without
 # the flag, and an empty argument.
-: >"$CALLS"; saved_tls="$(cat "$AUTH/secrets/tls-key")"
+: >"$CALLS"
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -outform DER -out "$ROOT/other-tls-key" 2>/dev/null
 cp "$AUTH/secrets/tls-key" "$ROOT/live-tls-key"; chmod u+w "$AUTH/secrets/tls-key"; cat "$ROOT/other-tls-key" >"$AUTH/secrets/tls-key"
 VERB=renew run_init '' && fail "renew ran with a TLS key the delegation does not list" \
@@ -415,6 +421,45 @@ VERB=renew run_init '' '' && fail "renew took an empty argument" \
   || { grep -qF 'usage: concord-selfhost authority renew [--rotate-tls]' "$ROOT/out" && pass "renew refuses an empty argument" || fail "empty argument: $(cat "$ROOT/out")"; }
 VERB=renew run_init '' --now && fail "renew took an argument" \
   || { grep -qF 'usage: concord-selfhost authority renew [--rotate-tls]' "$ROOT/out" && pass "renew refuses arguments" || fail "usage: $(cat "$ROOT/out")"; }
+# ── renew after a succession ───────────────────────────────────────────
+# Simulate one: new primaries for generation 1 (show-trust reads them from
+# $ROOT/primaries), and the new generation's first delegation, serial 7, as
+# the trust and its record. Renew needs both the record and root-keys of
+# generation 1.
+point() { openssl pkey -in "$1" -pubout -outform DER | tail -c 97 | od -An -v -tx1 | tr -d ' \n'; }
+for k in a b; do openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$ROOT/new-primary-$k.pem" 2>/dev/null; done
+printf '{"primary_a":"%s","primary_b":"%s"}\n' "$(point "$ROOT/new-primary-a.pem")" "$(point "$ROOT/new-primary-b.pem")" >"$ROOT/primaries"
+gen_spec() { python3 -c 'import json, sys
+d = json.load(open(sys.argv[1])); d.update(product_root_gen=int(sys.argv[3]), serial=7, min_valid_serial=7)
+json.dump(d, open(sys.argv[2], "w"))' "$AUTH/ceremony/delegation-6.json" "$1" "$2"; }
+gen_spec "$AUTH/public/trust" 1
+gen_spec "$AUTH/ceremony/delegation-7.json" 0
+: >"$CALLS"
+VERB=renew run_init '' && fail "renew ran on a generation 0 record under a generation 1 trust" \
+  || { grep -qF "delegation-7.json is generation 0, but the trust's current delegation is generation 1" "$ROOT/out" \
+       && [[ ! -e "$AUTH/stage" && ! -e "$AUTH/ceremony/delegation-8.json" ]] && ! grep -q sign-delegation "$CALLS" \
+       && pass "renew refuses a record of another generation than the trust's" || fail "record generation: $(cat "$ROOT/out")"; }
+gen_spec "$AUTH/ceremony/delegation-7.json" 1
+: >"$CALLS"
+VERB=renew run_init '' && fail "renew ran with the old generation's primaries" \
+  || { grep -qF 'root-keys/primary-a.pem is not primary A of generation 1' "$ROOT/out" \
+       && [[ ! -e "$AUTH/stage" && ! -e "$AUTH/ceremony/delegation-8.json" ]] && ! grep -q sign-delegation "$CALLS" \
+       && pass "renew refuses root-keys that are not the current generation's primaries" || fail "primaries: $(cat "$ROOT/out")"; }
+cp "$ROOT/new-primary-a.pem" "$AUTH/root-keys/primary-a.pem"
+: >"$CALLS"
+VERB=renew run_init '' && fail "renew ran with only primary A of generation 1" \
+  || { grep -qF 'root-keys/primary-b.pem is not primary B of generation 1' "$ROOT/out" && ! grep -q sign-delegation "$CALLS" \
+       && pass "renew checks primary B as well" || fail "primary B: $(cat "$ROOT/out")"; }
+cp "$ROOT/new-primary-b.pem" "$AUTH/root-keys/primary-b.pem"
+: >"$CALLS"; docker_set SALT=9
+if VERB=renew run_init ''; then
+  python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); sys.exit(not (d["product_root_gen"] == 1 and d["serial"] == 8))' \
+      "$AUTH/ceremony/delegation-8.json" \
+    && grep -qF -- "--key-file $AUTH/root-keys/primary-a.pem --key-file $AUTH/root-keys/primary-b.pem --yes" "$CALLS" \
+    && pass "renew after a succession signs generation 1 serial 8 with the new primaries" || fail "after succession: $(cat "$AUTH/ceremony/delegation-8.json")"
+else
+  fail "renew after a succession failed: $(cat "$ROOT/out")"
+fi
 saved_root="$ROOT"
 saved_auth="$AUTH"
 fixture; VERB=renew run_init '' && fail "renew ran without an authority" \
@@ -442,7 +487,7 @@ in30=$(( now_ms + 30 * 86400000 )) in20=$(( now_ms + 20 * 86400000 )) past=$(( n
 [[ "$(health_rc "$past")" == 1 ]] && grep -qF 'has expired' "$ROOT/out" && pass "health fails once expired" || fail "expired: $(cat "$ROOT/out")"
 # With the tool there, health rewrites a missing record (an authority set up
 # before it existed); without it, a missing or unreadable record fails.
-[[ "$(health_rc none)" == 0 && "$(cat "$AUTH/public/delegation-not-after-ms")" == "$(jget "$AUTH/ceremony/delegation-6.json" not_after_ms)" ]] \
+[[ "$(health_rc none)" == 0 && "$(cat "$AUTH/public/delegation-not-after-ms")" == "$(jget "$AUTH/ceremony/delegation-8.json" not_after_ms)" ]] \
   && pass "health backfills a missing expiry record from the trust" || fail "backfill: $(cat "$ROOT/out")"
 chmod 0600 "$AUTH/tools/authority-ceremony"
 [[ "$(health_rc garbage)" == 1 && "$(health_rc none)" == 1 ]] && pass "health fails on a missing or unreadable record" || fail "bad record: $(cat "$ROOT/out")"
