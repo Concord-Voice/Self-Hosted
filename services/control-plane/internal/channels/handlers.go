@@ -5722,33 +5722,29 @@ func (h *Handler) RotateKey(c *gin.Context) {
 }
 
 // ValidateEpochs checks if any of the client's cached key epochs have been revoked.
-// Called on reconnect to catch missed key_revocation WebSocket events. It reads
-// key_revocations only, so it covers server channels, not DM conversations.
+// Called on reconnect to catch missed key_revocation WebSocket events. epochs
+// holds server channels (key_revocations) and dm_epochs holds DM
+// conversations (dm_key_revocations); at least one of the two must be sent.
 // POST /api/v1/e2ee/validate-epochs
 func (h *Handler) ValidateEpochs(c *gin.Context) {
 	userID := c.GetString("user_id")
 
 	var req struct {
-		Epochs map[string]int `json:"epochs" binding:"required"` // channel_id → current cached epoch
+		Epochs   map[string]int `json:"epochs"`    // channel_id → current cached epoch
+		DMEpochs map[string]int `json:"dm_epochs"` // conversation_id → current cached epoch
 	}
 	if !bindStrictJSONBody(c, &req, maxEpochValidationRequestBytes) {
 		return
 	}
-	if len(req.Epochs) > maxEpochValidationEntries {
+	if req.Epochs == nil && req.DMEpochs == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		return
+	}
+	if len(req.Epochs) > maxEpochValidationEntries || len(req.DMEpochs) > maxEpochValidationEntries {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyEpochs})
 		return
 	}
-	canonicalEpochs := make(map[string]int, len(req.Epochs))
-	for channelID, clientEpoch := range req.Epochs {
-		canonicalChannelID, err := requestid.Canonical(channelID)
-		if err != nil || clientEpoch <= 0 {
-			continue // A stale cache key must not block validation of valid channels.
-		}
-		// Check the oldest positive epoch so an alias cannot hide a missed revocation.
-		if previous, exists := canonicalEpochs[canonicalChannelID]; !exists || clientEpoch < previous {
-			canonicalEpochs[canonicalChannelID] = clientEpoch
-		}
-	}
+	canonicalEpochs := canonicalValidationEpochs(req.Epochs)
 
 	var revocations []epochRevocationInfo
 	accessLost := []string{}
@@ -5781,7 +5777,71 @@ func (h *Handler) ValidateEpochs(c *gin.Context) {
 		revocations = []epochRevocationInfo{}
 	}
 
-	c.JSON(http.StatusOK, gin.H{"revocations": revocations, "access_lost": accessLost})
+	dmRevocations := []epochRevocationInfo{}
+	for conversationID, clientEpoch := range canonicalValidationEpochs(req.DMEpochs) {
+		if err := h.appendDMEpochRevocation(c.Request.Context(), &dmRevocations, conversationID, userID, clientEpoch); err != nil {
+			h.log.Error("Failed to check DM epoch revocation", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to validate epochs"})
+			return
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"revocations": revocations, "access_lost": accessLost, "dm_revocations": dmRevocations})
+}
+
+// canonicalValidationEpochs canonicalizes the IDs of one epochs map. A
+// malformed ID or a non-positive epoch is skipped, so a stale cache key cannot
+// block validation of valid entries. Aliases keep their oldest positive
+// epoch, so an alias cannot hide a missed revocation.
+func canonicalValidationEpochs(epochs map[string]int) map[string]int {
+	canonical := make(map[string]int, len(epochs))
+	for id, clientEpoch := range epochs {
+		canonicalID, err := requestid.Canonical(id)
+		if err != nil || clientEpoch <= 0 {
+			continue
+		}
+		if previous, exists := canonical[canonicalID]; !exists || clientEpoch < previous {
+			canonical[canonicalID] = clientEpoch
+		}
+	}
+	return canonical
+}
+
+// appendDMEpochRevocation reports a revoked DM epoch to a participant. A
+// non-participant or unknown conversation is omitted silently: it is never
+// reported as access_lost, which purges server channels on the client, and
+// its existence is not revealed. The successor named is the newest issued
+// epoch, so a fence whose successor is not minted yet still names it.
+func (h *Handler) appendDMEpochRevocation(ctx context.Context, revocations *[]epochRevocationInfo, conversationID, userID string, clientEpoch int) error {
+	var participant bool
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM dm_participants WHERE conversation_id = $1 AND user_id = $2)`,
+		conversationID, userID).Scan(&participant); err != nil {
+		return err
+	}
+	if !participant {
+		return nil
+	}
+	revocation := epochRevocationInfo{ChannelID: conversationID}
+	err := h.db.QueryRowContext(ctx, `
+		SELECT revoked_epoch, successor_epoch, reason
+		FROM dm_key_revocations
+		WHERE conversation_id = $1 AND revoked_epoch = $2`,
+		conversationID, clientEpoch,
+	).Scan(&revocation.RevokedEpoch, &revocation.SuccessorEpoch, &revocation.Reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	issued, err := keyrotation.IssuedDMEpoch(ctx, h.db, conversationID)
+	if err != nil {
+		return err
+	}
+	revocation.SuccessorEpoch = max(revocation.SuccessorEpoch, issued)
+	*revocations = append(*revocations, revocation)
+	return nil
 }
 
 type epochRevocationInfo struct {

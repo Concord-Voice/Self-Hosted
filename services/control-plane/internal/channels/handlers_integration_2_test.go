@@ -2967,3 +2967,103 @@ func TestDistributeUnifiedKeysDM_OutsiderOnRealConversationMintsNoKey(t *testing
 	assert.Empty(t, keys,
 		"an outsider's refused request must not spend or create the real conversation's budget")
 }
+
+// dmEpochFixture is a 1:1 conversation at epoch 1 whose epoch a departure
+// fenced (1 -> 2), plus a user who is not a participant.
+func dmEpochFixture(t *testing.T, prefix string) (*testhelpers.TestServer, testhelpers.TestUser, testhelpers.TestUser, string) {
+	t.Helper()
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, prefix+"-u")
+	peer := ts.CreateTestUser(t, prefix+"-p")
+	outsider := ts.CreateTestUser(t, prefix+"-x")
+	convID := ts.CreateDMConversation(t, user.ID, peer.ID)
+	ts.SeedDMKey(t, convID, user.ID, 1)
+	ts.SeedDMKey(t, convID, peer.ID, 1)
+	_, err := ts.DB.Exec(`INSERT INTO dm_key_revocations (conversation_id, revoked_epoch, successor_epoch, reason)
+		VALUES ($1, 1, 2, 'member_removed')`, convID)
+	require.NoError(t, err)
+	return ts, user, outsider, convID
+}
+
+func TestValidateEpochs_DMRevocationReported(t *testing.T) {
+	ts, user, _, convID := dmEpochFixture(t, "vedm-rep")
+	w := ts.DoRequest("POST", pathValidateEpochs, map[string]interface{}{
+		"dm_epochs": map[string]int{strings.ToUpper(convID): 1},
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, []interface{}{map[string]interface{}{
+		"channel_id": convID, "revoked_epoch": float64(1), "successor_epoch": float64(2), "reason": "member_removed",
+	}}, body["dm_revocations"])
+	assert.Empty(t, body["access_lost"])
+	assert.Empty(t, body["revocations"])
+}
+
+func TestValidateEpochs_DMNonParticipantOmitted(t *testing.T) {
+	ts, _, outsider, convID := dmEpochFixture(t, "vedm-out")
+	w := ts.DoRequest("POST", pathValidateEpochs, map[string]interface{}{
+		"dm_epochs": map[string]int{convID: 1, uuid.NewString(): 1},
+	}, testhelpers.AuthHeaders(outsider.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, []interface{}{}, body["dm_revocations"])
+	assert.Empty(t, body["access_lost"])
+}
+
+func TestValidateEpochs_DMCurrentEpochNotReported(t *testing.T) {
+	ts, user, _, convID := dmEpochFixture(t, "vedm-cur")
+	ts.SeedDMKey(t, convID, user.ID, 2)
+	w := ts.DoRequest("POST", pathValidateEpochs, map[string]interface{}{
+		"dm_epochs": map[string]int{convID: 2},
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, []interface{}{}, body["dm_revocations"])
+}
+
+func TestValidateEpochs_EmptyBodyRejected(t *testing.T) {
+	ts, user, _, _ := dmEpochFixture(t, "vedm-empty")
+	w := ts.DoRequest("POST", pathValidateEpochs, map[string]interface{}{}, testhelpers.AuthHeaders(user.AccessToken))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestValidateEpochs_DMEntryCapEnforced(t *testing.T) {
+	ts, user, _, _ := dmEpochFixture(t, "vedm-cap")
+	epochs := make(map[string]int, 501)
+	for i := 0; i < 501; i++ {
+		epochs[fmt.Sprintf("00000000-0000-0000-0000-%012d", i)] = 1
+	}
+	w := ts.DoRequest("POST", pathValidateEpochs, map[string]interface{}{"dm_epochs": epochs},
+		testhelpers.AuthHeaders(user.AccessToken))
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+}
+
+func TestValidateEpochs_ChannelAndDMMapsTogether(t *testing.T) {
+	ts, user, _, convID := dmEpochFixture(t, "vedm-both")
+	unknownChannel := uuid.NewString()
+	w := ts.DoRequest("POST", pathValidateEpochs, map[string]interface{}{
+		"epochs":    map[string]int{unknownChannel: 1},
+		"dm_epochs": map[string]int{convID: 1},
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, []interface{}{unknownChannel}, body["access_lost"])
+	assert.Len(t, body["dm_revocations"], 1)
+}
+
+func TestValidateEpochs_ChannelOnlyUnchanged(t *testing.T) {
+	ts, user, _, _ := dmEpochFixture(t, "vedm-chan")
+	w := ts.DoRequest("POST", pathValidateEpochs, map[string]interface{}{
+		"epochs": map[string]int{},
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, []interface{}{}, body["revocations"])
+	assert.Equal(t, []interface{}{}, body["access_lost"])
+	assert.Equal(t, []interface{}{}, body["dm_revocations"])
+}
