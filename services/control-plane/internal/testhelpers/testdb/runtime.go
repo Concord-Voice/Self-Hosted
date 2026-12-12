@@ -1,0 +1,139 @@
+package testdb
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lib/pq"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dbroles"
+)
+
+// runtimeLoginLockID serialises the runtime login bootstrap across test
+// processes that share one database. It differs from testDBAdvisoryLockID so
+// a process holding the shared test lock never waits on itself.
+const runtimeLoginLockID int64 = 0x434f4e434f5250 // "CONCORP"
+
+// runtimeLoginLockTimeout bounds the bootstrap's wait for runtimeLoginLockID.
+// A variable only so the package's own test can shorten it.
+var runtimeLoginLockTimeout = 30 * time.Second
+
+// errRuntimeLoginLock is the fixed bootstrap refusal when the lock wait times
+// out. It names no URL, role password or verifier.
+var errRuntimeLoginLock = errors.New("testdb: timed out waiting for the runtime login bootstrap lock")
+
+// RuntimeDatabaseURL returns DatabaseURL with its user swapped for the
+// database's runtime login role (dbroles.RuntimeRoleNames) and a password
+// derived from the owner URL. Host, database and query parameters are kept.
+func RuntimeDatabaseURL() (string, error) {
+	return runtimeURLFor(DatabaseURL())
+}
+
+func runtimeURLFor(ownerURL string) (string, error) {
+	u, err := url.Parse(ownerURL)
+	if err != nil {
+		return "", errors.New("testdb: parse database URL")
+	}
+	dbName := strings.TrimPrefix(u.Path, "/")
+	if dbName == "" {
+		return "", errors.New("testdb: database URL names no database")
+	}
+	_, login := dbroles.RuntimeRoleNames(dbName)
+	u.User = url.UserPassword(login, runtimePassword(u, dbName))
+	return u.String(), nil
+}
+
+// runtimePassword derives the runtime login password for a test database from
+// the owner credential. It exists only in test helpers; production generates a
+// random runtime password.
+func runtimePassword(owner *url.URL, dbName string) string {
+	ownerPassword, _ := owner.User.Password()
+	sum := sha256.Sum256([]byte("concord-test-runtime-login\x00" + ownerPassword + "\x00" + dbName))
+	return hex.EncodeToString(sum[:])
+}
+
+// ensureRuntimeLogin gives the runtime login role LOGIN and the derived
+// password when it cannot already sign in with it. It runs on the owner pool
+// under runtimeLoginLockID so concurrent packages do not race.
+func ensureRuntimeLogin(ctx context.Context, owner *sql.DB, runtimeURL string) error {
+	if runtimeLoginWorks(ctx, runtimeURL) {
+		return nil
+	}
+	u, err := url.Parse(runtimeURL)
+	if err != nil {
+		return errors.New("testdb: parse runtime database URL")
+	}
+	login := u.User.Username()
+	password, _ := u.User.Password()
+
+	conn, err := owner.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("testdb: reserve runtime login bootstrap connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	lockCtx, cancel := context.WithTimeout(ctx, runtimeLoginLockTimeout)
+	defer cancel()
+	tx, err := conn.BeginTx(lockCtx, nil)
+	if err != nil {
+		return fmt.Errorf("testdb: begin runtime login bootstrap: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(lockCtx, `SELECT pg_advisory_xact_lock($1)`, runtimeLoginLockID); err != nil {
+		if errors.Is(lockCtx.Err(), context.DeadlineExceeded) {
+			return errRuntimeLoginLock
+		}
+		return errors.New("testdb: take the runtime login bootstrap lock")
+	}
+	if runtimeLoginWorks(ctx, runtimeURL) {
+		return nil
+	}
+	// The statement carries the password, so an error is reported without
+	// its text.
+	stmt := `ALTER ROLE ` + pq.QuoteIdentifier(login) + ` LOGIN PASSWORD ` + pq.QuoteLiteral(password)
+	if _, err := tx.ExecContext(ctx, stmt); err != nil {
+		return errors.New("testdb: grant the runtime login role LOGIN")
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.New("testdb: commit the runtime login bootstrap")
+	}
+	return nil
+}
+
+func runtimeLoginWorks(ctx context.Context, runtimeURL string) bool {
+	db, err := sql.Open("postgres", runtimeURL)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = db.Close() }()
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return db.PingContext(pingCtx) == nil
+}
+
+// AdminDB opens a pool as the database owner for fixtures that need more than
+// the runtime role may do: TRUNCATE, replica-mode statements, DDL and role
+// changes. The pool closes when the test ends. Call it only from a test that
+// already holds SetupTestDB's lock.
+func AdminDB(t testing.TB) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("postgres", DatabaseURL())
+	if err != nil {
+		t.Fatalf("testdb: failed to open owner database: %v", err)
+	}
+	db.SetMaxOpenConns(3)
+	db.SetMaxIdleConns(1)
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("testdb: failed to close owner database: %v", err)
+		}
+	})
+	return db
+}

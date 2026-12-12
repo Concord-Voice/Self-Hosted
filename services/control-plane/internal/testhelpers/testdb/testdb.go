@@ -106,6 +106,49 @@ func SetupTestDB(t *testing.T) (*sql.DB, func()) {
 	return db, cleanup
 }
 
+// RuntimeDB returns a pool connected as the runtime login role, as the
+// self-host control plane connects, for a test that already holds
+// SetupTestDB's lock. It bootstraps the role's LOGIN on the owner pool. The
+// pool closes when the test ends.
+func RuntimeDB(t testing.TB, owner *sql.DB) *sql.DB {
+	t.Helper()
+	db, err := openRuntimeDB(owner)
+	if err != nil {
+		t.Fatalf("testdb: runtime pool failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("testdb: failed to close runtime database: %v", err)
+		}
+	})
+	return db
+}
+
+// openRuntimeDB bootstraps the runtime login on the owner pool and opens a
+// pool as that role, sized like the owner pool.
+func openRuntimeDB(owner *sql.DB) (*sql.DB, error) {
+	runtimeURL, err := RuntimeDatabaseURL()
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureRuntimeLogin(context.Background(), owner, runtimeURL); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("postgres", runtimeURL)
+	if err != nil {
+		return nil, errors.New("testdb: open runtime database")
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, errors.New("testdb: ping runtime database")
+	}
+	db.SetMaxOpenConns(5)
+	db.SetMaxIdleConns(2)
+	db.SetConnMaxLifetime(30 * time.Second)
+	db.SetConnMaxIdleTime(10 * time.Second)
+	return db, nil
+}
+
 // CreateUser inserts the smallest user row required by database-focused tests.
 func CreateUser(t *testing.T, db *sql.DB) uuid.UUID {
 	t.Helper()
