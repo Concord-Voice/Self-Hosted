@@ -54,6 +54,10 @@ func TestPhoneRecoveryProofTransactionsAreAtomic(t *testing.T) {
 	require.NoError(t, ops.RecordRecoveryPhoneProofTx(t.Context(), tx, proof))
 	require.NoError(t, tx.Commit())
 
+	issue := recoveryTokenIssueRequest{
+		userID: user, recoveryJTI: proof.ChallengeJTI,
+		credentialEpoch: proof.CredentialEpoch, verifiedFactor: "email",
+	}
 	for _, tt := range []struct{ name, fragment string }{
 		{"consume approved operation", "SET state = 'consumed', consumed_at"},
 		{"retrieve consumed destination", "SELECT destination_digest FROM phone_mfa_operations"},
@@ -65,7 +69,7 @@ func TestPhoneRecoveryProofTransactionsAreAtomic(t *testing.T) {
 			hook.Arm([]string{tt.fragment}, nil, stmthook.ErrInjected)
 			tx, err := db.BeginTx(t.Context(), nil)
 			require.NoError(t, err)
-			token, _, err := ops.issueRecoveryTokenWithProofTx(t.Context(), tx, user, proof.ChallengeJTI, proof.CredentialEpoch, nil, "email", JWTSecret("test"))
+			token, _, err := ops.issueRecoveryTokenWithProofTx(t.Context(), tx, issue, JWTSecret("test"))
 			require.NoError(t, tx.Rollback())
 			require.ErrorIs(t, err, auth.ErrRecoveryPolicyUnavailable)
 			require.ErrorIs(t, err, stmthook.ErrInjected)
@@ -106,7 +110,7 @@ func TestPhoneRecoveryProofTransactionsAreAtomic(t *testing.T) {
 	}
 	tx, err = base.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
-	token, _, err := ops.issueRecoveryTokenWithProofTx(t.Context(), tx, user, proof.ChallengeJTI, proof.CredentialEpoch, nil, "email", JWTSecret("test"))
+	token, _, err := ops.issueRecoveryTokenWithProofTx(t.Context(), tx, issue, JWTSecret("test"))
 	require.NoError(t, err)
 	require.NotEmpty(t, token)
 	require.NoError(t, tx.Commit())

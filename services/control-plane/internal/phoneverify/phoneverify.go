@@ -16,9 +16,11 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 )
 
-const verifyOrigin = "https://verify.twilio.com"
-
-const verifyResponseMaxBytes = 64 * 1024
+const (
+	verifyOrigin           = "https://verify.twilio.com"
+	verifyServicesPath     = "/v2/Services/"
+	verifyResponseMaxBytes = 64 * 1024
+)
 
 var (
 	// ErrDisabled means callers attempted to construct a provider for a disabled deployment.
@@ -200,7 +202,7 @@ func (c *Client) Start(ctx context.Context, request StartRequest) (Verification,
 	if err != nil {
 		return Verification{}, err
 	}
-	response, err := c.post(ctx, "/v2/Services/"+c.serviceID+"/Verifications", url.Values{
+	response, err := c.post(ctx, verifyServicesPath+c.serviceID+"/Verifications", url.Values{
 		"To":      {to},
 		"Channel": {channel},
 	})
@@ -227,7 +229,7 @@ func (c *Client) Check(ctx context.Context, request CheckRequest) (CheckResult, 
 	if !requestedChannelsValid(request.AllowedChannels) {
 		return CheckResult{}, ErrRejected
 	}
-	response, err := c.post(ctx, "/v2/Services/"+c.serviceID+"/VerificationCheck", url.Values{
+	response, err := c.post(ctx, verifyServicesPath+c.serviceID+"/VerificationCheck", url.Values{
 		"VerificationSid": {request.VerificationSID},
 		"Code":            {request.Code},
 	})
@@ -254,7 +256,7 @@ func (c *Client) Cancel(ctx context.Context, request CancelRequest) error {
 	if !requestedChannelsValid(request.AllowedChannels) {
 		return ErrRejected
 	}
-	response, err := c.post(ctx, "/v2/Services/"+c.serviceID+"/Verifications/"+request.VerificationSID, url.Values{
+	response, err := c.post(ctx, verifyServicesPath+c.serviceID+"/Verifications/"+request.VerificationSID, url.Values{
 		"Status": {string(StatusCanceled)},
 	})
 	if err != nil {

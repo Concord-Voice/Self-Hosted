@@ -303,26 +303,36 @@ func (p *PhoneOperations) RecordRecoveryPhoneProofTx(ctx context.Context, tx *sq
 	return nil
 }
 
+// recoveryTokenIssueRequest carries the challenge and policy observed under
+// the user lock. Issuance always validates an unconsumed proof.
+type recoveryTokenIssueRequest struct {
+	userID          string
+	recoveryJTI     string
+	credentialEpoch string
+	currentInline   []string
+	verifiedFactor  string
+}
+
 // issueRecoveryTokenWithProofTx validates every durable proof anchor while the
 // caller holds the user lock, creates final recovery authority, then consumes
 // exactly the proof and approved operation under the final JWT's signed expiry.
 // Keeping these stages in one transaction prevents a final token from outliving
 // either durable guard, without extending unfinished challenges.
-func (p *PhoneOperations) issueRecoveryTokenWithProofTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, credentialEpoch string, currentInline []string, verifiedFactor string, jwtSecret JWTSecret) (string, string, error) {
+func (p *PhoneOperations) issueRecoveryTokenWithProofTx(ctx context.Context, tx *sql.Tx, req recoveryTokenIssueRequest, jwtSecret JWTSecret) (string, string, error) {
 	proof, operationID, err := p.validateRecoveryProofTx(ctx, tx, recoveryProofValidationRequest{
-		userID:          userID,
-		recoveryJTI:     recoveryJTI,
-		credentialEpoch: credentialEpoch,
-		currentInline:   currentInline,
+		userID:          req.userID,
+		recoveryJTI:     req.recoveryJTI,
+		credentialEpoch: req.credentialEpoch,
+		currentInline:   req.currentInline,
 	})
 	if err != nil {
 		return "", "", err
 	}
-	token, jti, recoveryTokenExpiresAt, err := generateRecoveryTokenWithProofExpiry(userID, verifiedFactor, jwtSecret, CredEpoch(credentialEpoch), recoveryJTI, proof)
+	token, jti, recoveryTokenExpiresAt, err := generateRecoveryTokenWithProofExpiry(req.userID, req.verifiedFactor, jwtSecret, CredEpoch(req.credentialEpoch), req.recoveryJTI, proof)
 	if err != nil {
 		return "", "", err
 	}
-	if err := p.consumeValidatedRecoveryPhoneProofTx(ctx, tx, userID, recoveryJTI, operationID, recoveryTokenExpiresAt); err != nil {
+	if err := p.consumeValidatedRecoveryPhoneProofTx(ctx, tx, req.userID, req.recoveryJTI, operationID, recoveryTokenExpiresAt); err != nil {
 		return "", "", err
 	}
 	return token, jti, nil
