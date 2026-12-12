@@ -14,7 +14,7 @@ func TestChainHeadHasPendingFixSlot(t *testing.T) {
 	t.Parallel()
 	tag, fs := (&ChainHead{}).spec()
 	require.Equal(t, "chain-head", tag)
-	require.Len(t, fs, 15, "17 elements")
+	require.Len(t, fs, 14, "17 elements")
 	require.Equal(t, "fix", fs[3].name, "#6")
 	require.Equal(t, "fix_pending", fs[4].name, "#7")
 	require.Equal(t, 6144, fs[4].k.upTo)
@@ -92,4 +92,20 @@ func TestHeadMoveClearsBothFixSlots(t *testing.T) {
 	cleared := retainFix(after, p.s1, *st)
 	require.Empty(t, cleared.Fix, "a head that is not raw pending keeps no fix")
 	require.Empty(t, cleared.FixPending)
+}
+
+// The ledger walk reads the raw pending head under both retained fixes: a held
+// pending fix at T rules out reading it as activated for an event at or before T.
+func TestLedgerReadHonoursThePendingFix(t *testing.T) {
+	f := newLedgerFixture(t)
+	from, raw := carriedHead(t, f, OpRecover, f.s.bytes(t), 3, nil)
+	from.Chain.FixPending = newTestRealm(t).status(t, func(s *Status) {
+		s.Seq, s.HeadEntryDigest, s.State, s.PriorState, s.Held = 3, raw.Entry, StatePending, StateActive, 1
+		s.ActivationNotBeforeMs = raw.ANB
+		s.AsOfMs, s.ValidUntilMs = 7_000, 7_000+259_200_000
+	})
+	w := carriedWalk(t, from, activate(raw), 9_000)
+	require.False(t, w.mayRead(raw, 3, 6_000, true), "the pending fix rules out H_act for an event at or before its as_of")
+	require.True(t, w.mayRead(raw, 3, 6_000, false))
+	require.True(t, w.mayRead(raw, 3, 9_000, true), "control: after the fix's as_of H_act stands")
 }

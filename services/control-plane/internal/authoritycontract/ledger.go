@@ -366,7 +366,8 @@ type ledgerWalk struct {
 	t          *Trust
 	hw         HighWater
 	from       ChainHead
-	fix        *Status // R4: the from head's retained status; nil when it has none
+	fix        *Status // R4: the from head's retained activation fix; nil when it has none
+	fixPend    *Status // R4: the from head's retained pending fix; nil when it has none
 	steps      []chainStep
 	final      pub    // the effective head the verified status shows
 	asOf       uint64 // the verified status's as_of_ms
@@ -391,11 +392,11 @@ func newLedgerWalk(t *Trust, hw HighWater, from DeviceHead, steps []chainStep, f
 		(len(from.DeviceSet) == 0) != (len(from.LastDeviceResult) == 0) {
 		return nil, ReasonMalformed
 	}
-	fix, err := fixStatus(from.Chain.Fix)
+	fix, fixPend, err := fixStatuses(from.Chain)
 	if err != nil {
 		return nil, ReasonMalformed
 	}
-	w := &ledgerWalk{t: t, hw: hw, from: from.Chain, fix: fix, steps: steps, final: final, asOf: asOf,
+	w := &ledgerWalk{t: t, hw: hw, from: from.Chain, fix: fix, fixPend: fixPend, steps: steps, final: final, asOf: asOf,
 		set: EmptyDeviceSet(from.RealmID, from.AccountID), admitted: map[string]string{},
 		self: from.SelfDeviceID, secrets: slices.Clone(from.Secrets)}
 	if len(from.LastDeviceResult) > 0 {
@@ -444,7 +445,7 @@ func (w *ledgerWalk) carry(set DeviceSet, last DeviceResult) Reason {
 	if taken {
 		w.actDone = base
 	}
-	w.slotFloor = slotFloorOf(set, raw, w.fix, taken)
+	w.slotFloor = slotFloorOf(set, raw, w.fix, w.fixPend, taken)
 	return ReasonOK
 }
 
@@ -475,12 +476,24 @@ type slotFloor struct {
 	never  bool
 }
 
-func slotFloorOf(set DeviceSet, raw pub, fix *Status, taken bool) slotFloor {
-	if len(set.ReplacementBindDigest) == 0 || !fixNames(fix, raw) {
+func slotFloorOf(set DeviceSet, raw pub, fix, fixPend *Status, taken bool) slotFloor {
+	if len(set.ReplacementBindDigest) == 0 {
 		return slotFloor{}
 	}
-	return slotFloor{digest: set.ReplacementBindDigest, after: fix.AsOfMs,
-		never: installsRoot(raw) && !taken && !effectivePending(raw, *fix)}
+	f := slotFloor{digest: set.ReplacementBindDigest}
+	named := false
+	for _, x := range []*Status{fix, fixPend} { // each retained fix proves the set as of its as_of; the newer is wider
+		if !fixNames(x, raw) {
+			continue
+		}
+		named = true
+		f.after = max(f.after, x.AsOfMs)
+		f.never = f.never || (installsRoot(raw) && !taken && !effectivePending(raw, *x))
+	}
+	if !named {
+		return slotFloor{}
+	}
+	return f
 }
 
 // fixNames reports a retained fix for the raw pending head p, read as fixAllows
@@ -552,7 +565,7 @@ func (w *ledgerWalk) mayRead(raw pub, k, x uint64, act bool) bool {
 	if act && x < raw.ANB {
 		return false
 	}
-	if k == uint64(len(w.from.SeqIndex)) && !fixAllows(w.fix, raw, x, act) {
+	if k == uint64(len(w.from.SeqIndex)) && !fixesAllow(w.fix, w.fixPend, raw, x, act) {
 		return false
 	}
 	vAct, at := w.verdict(k)

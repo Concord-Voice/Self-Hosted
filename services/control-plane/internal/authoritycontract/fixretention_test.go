@@ -210,7 +210,7 @@ func TestRetainFixRetentionRule(t *testing.T) {
 	other := p.status(Status{Seq: 1, HeadEntryDigest: p.entry1, State: StateActive,
 		ActiveRootDigest: Digest(pointOf(t, p.root1)), EKBindingDigest: p.ekb1D, AsOfMs: testT0})
 	pend1, pend2 := p.pending(p.anb-1, false), p.pending(p.anb-2, false)
-	heldLater, heldAt, actLater, actEarlier := p.heldStatus(p.t1+1), p.heldStatus(p.t1), act(p.t1+1), actEarlier
+	heldLater, heldAt, actLater, actEarlier := p.heldStatus(p.t1+1), p.heldStatus(p.t1), act(p.t1+1), act(p.anb)
 	cases := []struct {
 		name                 string
 		oldFix, oldPend, new []byte
