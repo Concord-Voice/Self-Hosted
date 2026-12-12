@@ -13,24 +13,42 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/policy"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 )
 
-// selfhost-authority.sh writes the first delegation with values of its own:
-// the empty population's digest for seal-legacy, the scope it grants (every
-// value but enroll_existing), and the lifetime. This keeps them equal to the contract.
-func TestSelfhostAuthorityScriptMatchesTheContract(t *testing.T) {
+// The scope above is the control: the authority's admission refuses an op
+// outside its delegation's scope before it reads the head or the bundle.
+func TestSelfhostAuthorityScopeRefusesEnrollExisting(t *testing.T) {
+	scope := strings.Fields(scriptValue(t, "AUTHORITY_SCOPE"))
+	admit := func(op string) policy.Decision {
+		return policy.Admit(policy.Input{Head: policy.Head{Pub: ac.GenesisPublishedHead()},
+			Intent: ac.Intent{Op: op}, Actor: ac.ActorUser, Scope: scope})
+	}
+	require.Equal(t, ac.RefusalPolicyDisabled, admit(ac.OpEnrollExisting).Refusal)
+	// Not vacuous: an op the script grants passes the scope step.
+	require.NotEqual(t, ac.RefusalPolicyDisabled, admit(ac.OpEnrollNew).Refusal)
+}
+
+// scriptValue reads one assignment out of selfhost-authority.sh. A quoted
+// value may hold spaces; an unquoted one ends at whitespace.
+func scriptValue(t *testing.T, name string) string {
+	t.Helper()
 	src, err := os.ReadFile("../../../../infrastructure/deploy/selfhost-authority.sh")
 	if errors.Is(err, fs.ErrNotExist) {
 		t.Skip("selfhost-authority.sh is not in this tree")
 	}
 	require.NoError(t, err)
-	// A quoted value may hold spaces; an unquoted one ends at whitespace.
-	value := func(name string) string {
-		m := regexp.MustCompile(`(?m)\b` + name + `=(?:'([^']*)'|(\S+))`).FindSubmatch(src)
-		require.NotNil(t, m, name)
-		return string(m[1]) + string(m[2])
-	}
+	m := regexp.MustCompile(`(?m)\b` + name + `=(?:'([^']*)'|(\S+))`).FindSubmatch(src)
+	require.NotNil(t, m, name)
+	return string(m[1]) + string(m[2])
+}
+
+// selfhost-authority.sh writes the first delegation with values of its own:
+// the empty population's digest for seal-legacy, the scope it grants (every
+// value but enroll_existing), and the lifetime. This keeps them equal to the contract.
+func TestSelfhostAuthorityScriptMatchesTheContract(t *testing.T) {
+	value := func(name string) string { return scriptValue(t, name) }
 	ms := func(name string) uint64 {
 		v, err := strconv.ParseUint(value(name), 10, 64)
 		require.NoError(t, err, name)
