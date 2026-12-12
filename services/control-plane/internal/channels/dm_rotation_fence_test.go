@@ -181,7 +181,7 @@ func TestDistributeDMKeys_ZeroValueReservationFailsClosed(t *testing.T) {
 	f := newBudgetFixture(t)
 	two := 2
 	_, err := f.h.distributeDMKeys(context.Background(), f.owner, "", f.conv,
-		f.wraps(f.owner, f.member), nil, &two, dmRotationBudgetReservation{})
+		f.wraps(f.owner, f.member), nil, dmRotationRequest{explicitVersion: &two})
 	require.ErrorIs(t, err, errDMRotationBudgetUnavailable)
 	assert.Equal(t, []int{1}, f.versions(t, f.owner))
 	var ledger int
@@ -199,9 +199,9 @@ func TestDMRotationBudget_UnfencedFailsClosedOnRedisFault(t *testing.T) {
 	ctx := context.Background()
 	two, one := 2, 1
 
-	_, err := f.h.distributeDMKeys(ctx, f.owner, "", f.conv, f.wraps(f.owner, f.member), nil, &two, unavailable)
+	_, err := f.h.distributeDMKeys(ctx, f.owner, "", f.conv, f.wraps(f.owner, f.member), nil, dmRotationRequest{explicitVersion: &two, budget: unavailable})
 	require.ErrorIs(t, err, errDMRotationBudgetUnavailable)
-	_, err = f.h.distributeDMKeys(ctx, f.owner, "", f.conv, f.wraps(f.owner, f.member), nil, &two, exhausted)
+	_, err = f.h.distributeDMKeys(ctx, f.owner, "", f.conv, f.wraps(f.owner, f.member), nil, dmRotationRequest{explicitVersion: &two, budget: exhausted})
 	var exhaustedErr *dmRotationBudgetExhaustedError
 	require.ErrorAs(t, err, &exhaustedErr)
 	assert.Equal(t, time.Hour, exhaustedErr.retryAfter)
@@ -211,7 +211,7 @@ func TestDMRotationBudget_UnfencedFailsClosedOnRedisFault(t *testing.T) {
 	late := dbtest.CreateUser(t, f.db).String()
 	_, err = f.db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2)`, f.conv, late)
 	require.NoError(t, err)
-	outcome, err := f.h.distributeDMKeys(ctx, f.member, "", f.conv, f.wraps(late), nil, &one, unavailable)
+	outcome, err := f.h.distributeDMKeys(ctx, f.member, "", f.conv, f.wraps(late), nil, dmRotationRequest{explicitVersion: &one, budget: unavailable})
 	require.NoError(t, err)
 	assert.False(t, outcome.unfencedRotation)
 	assert.Equal(t, []int{1}, f.versions(t, late))
@@ -220,7 +220,7 @@ func TestDMRotationBudget_UnfencedFailsClosedOnRedisFault(t *testing.T) {
 	_, err = f.db.Exec(`INSERT INTO dm_key_revocations (conversation_id, revoked_epoch, successor_epoch, reason)
 		VALUES ($1, 1, 2, 'scheduled_rotation')`, f.conv)
 	require.NoError(t, err)
-	outcome, err = f.h.distributeDMKeys(ctx, f.member, "", f.conv, f.wraps(f.owner, f.member, late), nil, &two, unavailable)
+	outcome, err = f.h.distributeDMKeys(ctx, f.member, "", f.conv, f.wraps(f.owner, f.member, late), nil, dmRotationRequest{explicitVersion: &two, budget: unavailable})
 	require.NoError(t, err)
 	assert.False(t, outcome.unfencedRotation)
 	assert.Equal(t, []int{1, 2}, f.versions(t, f.member))

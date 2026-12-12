@@ -265,6 +265,12 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 		deliveryFailed = true
 	}
 
+	h.finishErasureResponse(c, userID, queued, deliveryFailed)
+}
+
+// finishErasureResponse de-authorizes the erased account's access tokens and
+// writes the response that matches how far the erasure got.
+func (h *Handler) finishErasureResponse(c *gin.Context, userID string, queued, deliveryFailed bool) {
 	if err := h.revokeAccessTokens(c, userID); err != nil {
 		if h.log != nil {
 			h.log.Error("erase-account: access token revocation failed",

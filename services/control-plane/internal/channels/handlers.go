@@ -99,6 +99,7 @@ const (
 	// middleware's own rejection (#2201).
 	errMsgAuthRequired            = "Authentication required"
 	errMsgInvalidContextID        = "Invalid context ID"
+	errMsgValidateEpochsFailed    = "Failed to validate epochs"
 	errMsgFailedProcessRewrap     = "Failed to process rewrap request"
 	errMsgFailedEnrollRewrap      = "Failed to enroll rewrap request"
 	errMsgContextNotFound         = "Context not found"
@@ -4912,6 +4913,14 @@ func (h *Handler) DistributeUnifiedKeys(c *gin.Context) {
 		return
 	}
 
+	h.distributeDMKeysFromRequest(c, userID, contextID)
+}
+
+// distributeDMKeysFromRequest binds the DM distribution body, reserves the
+// rotation budget slot an explicit key_version needs, runs the distribution
+// and writes the response. The caller has already admitted the participant
+// and the per-conversation rate limit.
+func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID string) {
 	var req DistributeChannelKeysRequest
 	if !bindStrictJSONBody(c, &req, maxDMWrappedKeysRequestBytes) {
 		return
@@ -4935,7 +4944,7 @@ func (h *Handler) DistributeUnifiedKeys(c *gin.Context) {
 	if req.KeyVersion != nil {
 		budget = h.reserveDMRotateBudget(c.Request.Context(), dmRotateBudgetKey(contextID))
 	}
-	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, req.WrappedKeys, req.WrappedKeyVersions, req.KeyVersion, budget)
+	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, req.WrappedKeys, req.WrappedKeyVersions, dmRotationRequest{explicitVersion: req.KeyVersion, budget: budget})
 	if distErr != nil || !outcome.unfencedRotation {
 		h.releaseDMRotateBudget(budget)
 	}
@@ -5115,19 +5124,26 @@ func lockDMKeyDistributionUsers(ctx context.Context, tx *sql.Tx, conversationID,
 	return subjects, nil
 }
 
+// dmRotationRequest carries the explicit key_version a caller claims and the
+// rotation budget reservation made for it.
+type dmRotationRequest struct {
+	explicitVersion *int
+	budget          dmRotationBudgetReservation
+}
+
 // distributeDMKeys runs one DM distribution transaction. budget is the
 // rotation budget reservation the caller made before it; the zero value
 // refuses an unfenced rotation. The caller releases the reservation unless
 // the outcome is a committed unfenced rotation.
-func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, conversationID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, explicitVersion *int, budget dmRotationBudgetReservation) (dmDistributionOutcome, error) {
+func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, conversationID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, rotation dmRotationRequest) (dmDistributionOutcome, error) {
 	batch := dmDistributionBatch{
 		actorID:             actorID,
 		tokenEpoch:          tokenEpoch,
 		conversationID:      conversationID,
 		wrappedKeys:         wrappedKeys,
 		wrappedKeyVersions:  wrappedKeyVersions,
-		explicitVersion:     explicitVersion,
-		budget:              budget,
+		explicitVersion:     rotation.explicitVersion,
+		budget:              rotation.budget,
 		afterSuccessorAdmit: h.afterDMSuccessorAdmitHook,
 	}
 	for attempt := 0; attempt < dmDistributionTopologyAttempts; attempt++ {
@@ -5760,7 +5776,7 @@ func (h *Handler) ValidateEpochs(c *gin.Context) {
 		isMember, canView, accessErr := h.channelKeyAccess(c.Request.Context(), canonicalChannelID, userID)
 		if accessErr != nil {
 			h.log.Error("Failed to check channel access for epoch validation", "error", accessErr)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to validate epochs"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgValidateEpochsFailed})
 			return
 		}
 		if !isMember || !canView {
@@ -5773,7 +5789,7 @@ func (h *Handler) ValidateEpochs(c *gin.Context) {
 
 		if err := h.appendEpochRevocation(&revocations, canonicalChannelID, clientEpoch); err != nil {
 			h.log.Error("Failed to check epoch revocation", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to validate epochs"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgValidateEpochsFailed})
 			return
 		}
 	}
@@ -5786,7 +5802,7 @@ func (h *Handler) ValidateEpochs(c *gin.Context) {
 	for conversationID, clientEpoch := range canonicalValidationEpochs(req.DMEpochs) {
 		if err := h.appendDMEpochRevocation(c.Request.Context(), &dmRevocations, conversationID, userID, clientEpoch); err != nil {
 			h.log.Error("Failed to check DM epoch revocation", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to validate epochs"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgValidateEpochsFailed})
 			return
 		}
 	}

@@ -53,7 +53,7 @@ func TestDMKeyDistributionDoesNotMintAfterMemberRemoval(t *testing.T) {
 		distributed, distributionErr := h.distributeDMKeys(
 			removalCtx, actor.String(), "", conversationID.String(),
 			map[string]string{target.String(): "attacker-wrap"},
-			map[string]int{target.String(): 2}, &successorVersion, dmRotationBudgetReservation{},
+			map[string]int{target.String(): 2}, dmRotationRequest{explicitVersion: &successorVersion},
 		)
 		distributionDone <- distributionResult{count: len(distributed.delivered), err: distributionErr}
 	}()
@@ -117,7 +117,7 @@ func TestDMKeyDistributionRetriesAfterLegacyRecipientRemovalDuringSnapshot(t *te
 			map[string]string{
 				actor.String():     "current-actor-wrap",
 				recipient.String(): "removed-recipient-wrap",
-			}, nil, nil, dmRotationBudgetReservation{})
+			}, nil, dmRotationRequest{})
 		done <- struct {
 			count int
 			err   error
@@ -168,7 +168,7 @@ func TestDMKeyDistributionAbsentActorFailsClosed(t *testing.T) {
 
 	h := &Handler{db: db, log: logger.New("test")}
 	distributed, distErr := h.distributeDMKeys(context.Background(), uuid.NewString(), "", conversationID.String(),
-		map[string]string{recipient.String(): "wrapped"}, nil, nil, dmRotationBudgetReservation{})
+		map[string]string{recipient.String(): "wrapped"}, nil, dmRotationRequest{})
 	require.ErrorIs(t, distErr, errDMKeyDistributorNotParticipant)
 	assert.Zero(t, len(distributed.delivered))
 
@@ -213,7 +213,7 @@ func TestDMKeyDistributionWaitsForRecipientBeforeParticipantSet(t *testing.T) {
 	}, 1)
 	go func() {
 		count, distErr := h.distributeDMKeys(ctx, actor.String(), "", conversationID.String(),
-			map[string]string{recipient.String(): "wrapped"}, nil, nil, dmRotationBudgetReservation{})
+			map[string]string{recipient.String(): "wrapped"}, nil, dmRotationRequest{})
 		done <- struct {
 			count int
 			err   error
@@ -277,7 +277,7 @@ func TestDMKeyDistributionDoesNotDeadlockWithConversationCascade(t *testing.T) {
 	distDone := make(chan error, 1)
 	go func() {
 		_, distErr := h.distributeDMKeys(ctx, actor.String(), "", conversationID.String(),
-			map[string]string{recipient.String(): "successor"}, nil, intPtr(2), dmRotationBudgetReservation{})
+			map[string]string{recipient.String(): "successor"}, nil, dmRotationRequest{explicitVersion: intPtr(2)})
 		distDone <- distErr
 	}()
 	dbtest.WaitForRowLockWaiter(t, db, parentTxID)

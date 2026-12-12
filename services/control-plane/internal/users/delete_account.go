@@ -718,11 +718,10 @@ func (s *AccountService) deleteAccount(
 			}
 		}
 	}()
-	var seats []ErasedSeat
-	var familyOwners []loginfamily.DeliveryOwner
-	var serverFences []erasureServerFence
-	var dmFences []erasureDMFence
-	channelIDs, serverIDs, plan, drained, stranded, err := s.deleteAccountTx(ctx, tx, request, candidates, survivorSubjects, &seats, &familyOwners, &serverFences, &dmFences)
+	// deleteAccountTx fills the seats, familyOwners, serverFences and dmFences
+	// of committed as it captures them.
+	committed := &committedAccountDeletion{}
+	channelIDs, serverIDs, plan, drained, stranded, err := s.deleteAccountTx(ctx, tx, request, candidates, survivorSubjects, committed)
 	if err != nil {
 		// CauseWriteFailed and friends prove no commit happened, so Abandon does
 		// NOT disconnect anyone on those causes -- the deferred rollback discards
@@ -740,15 +739,9 @@ func (s *AccountService) deleteAccount(
 	// erased principal's Custom Status resident on every other replica, which is
 	// the precise gap publishErasureCleared exists to close. So record it and
 	// fall through (rbac review, PR #2840).
-	committed := &committedAccountDeletion{
-		seats:      seats,
-		channelIDs: channelIDs, serverIDs: serverIDs, drained: drained,
-		stranded:         stranded,
-		survivorSubjects: append([]uuid.UUID(nil), (*survivorSubjects)...),
-		familyOwners:     familyOwners,
-		serverFences:     serverFences,
-		dmFences:         dmFences,
-	}
+	committed.channelIDs, committed.serverIDs, committed.drained = channelIDs, serverIDs, drained
+	committed.stranded = stranded
+	committed.survivorSubjects = append([]uuid.UUID(nil), (*survivorSubjects)...)
 	if err := presencehook.Complete(ctx, s.graphPresence, tx, plan); err != nil {
 		switch {
 		case errors.Is(err, presencecapture.ErrCommitUnresolved):
@@ -954,10 +947,7 @@ func (s *AccountService) deleteAccountTx(
 	request AccountErasureRequest,
 	candidates []uuid.UUID,
 	survivorSubjects *[]uuid.UUID,
-	seats *[]ErasedSeat,
-	familyOwners *[]loginfamily.DeliveryOwner,
-	serverFences *[]erasureServerFence,
-	dmFences *[]erasureDMFence,
+	out *committedAccountDeletion,
 ) (pq.StringArray, pq.StringArray, presencecapture.Plan, drainedObligation, erasedMedia, error) {
 	creatorID, userAuthority, err := lockErasureSubjects(ctx, tx, request.Actor.UserID.String(), candidates)
 	if err != nil {
@@ -986,7 +976,7 @@ func (s *AccountService) deleteAccountTx(
 	// A job's request transaction already terminated and closed these
 	// families; closing them again here would repeat the socket fence.
 	if !request.job {
-		*familyOwners = revoked.Owners
+		out.familyOwners = revoked.Owners
 	}
 	participatedConversations, err := lockErasureConversations(ctx, tx, creatorID)
 	if err != nil {
@@ -1097,10 +1087,10 @@ func (s *AccountService) deleteAccountTx(
 	// explicit membership delete removes, and before deleteIncompleteChannelsTx,
 	// so each server's full channel set is locked in the D16 order before that
 	// call locks a subset of it. Owned servers are deleted by the cascade.
-	if *dmFences, err = fenceErasedDMConversationsTx(ctx, tx, lockedUserID, participatedConversations); err != nil {
+	if out.dmFences, err = fenceErasedDMConversationsTx(ctx, tx, lockedUserID, participatedConversations); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
-	if *serverFences, err = s.fenceErasedServerChannelsTx(ctx, tx, lockedUserID); err != nil {
+	if out.serverFences, err = s.fenceErasedServerChannelsTx(ctx, tx, lockedUserID); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
 
@@ -1110,7 +1100,7 @@ func (s *AccountService) deleteAccountTx(
 	}
 	// A fence rotation deletes a channel whose initial key distribution can no
 	// longer finish; announce it with the erasure's own deletions.
-	channelIDs, serverIDs = appendFenceDeletedChannels(channelIDs, serverIDs, *serverFences)
+	channelIDs, serverIDs = appendFenceDeletedChannels(channelIDs, serverIDs, out.serverFences)
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM dm_block_reconciliations
 		WHERE user_a_id = $1 OR user_b_id = $1`, lockedUserID); err != nil {
@@ -1164,7 +1154,7 @@ func (s *AccountService) deleteAccountTx(
 			fmt.Errorf("delete account: scrub linked chat override receipts: %w", err)
 	}
 
-	if *seats, err = captureErasedSeats(ctx, tx, lockedUserID); err != nil {
+	if out.seats, err = captureErasedSeats(ctx, tx, lockedUserID); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
 
