@@ -150,6 +150,8 @@ A change must keep each of these. Each is written so that a reviewer can test it
 13. TURN never relays to an address inside a range denied in `infrastructure/docker/coturn/turnserver.conf`, and that list covers every loopback, private and link-local range.
 14. Account erasure deletes the account and de-authorizes its tokens before it reports success (`services/control-plane/internal/privacy/handler.go`).
 15. No log line carries a token, key, password, password hash or message content. For the auth package a test enforces the token part: `services/control-plane/internal/auth/log_emissions_test.go` fails on a log field that carries a token-derived value.
+16. A manual group DM key rotation, through either rotation route, is accepted only from the group's creator or an admin and only with a slot of the conversation's rotation budget, which is reserved atomically and refused when it cannot be reserved. A successor epoch that a revocation row already names is completed by any holder of the current epoch, and no wrap is stored for a user who is no longer a participant (`services/control-plane/internal/channels/handlers.go`, `services/control-plane/internal/channels/dm_rotation.go`).
+17. Account erasure removes the account from every server it belongs to but does not own and advances the key epoch of each of that server's channels in the erasure transaction, before the account row is deleted. An erasure that cannot write those fences rolls back (`services/control-plane/internal/users/delete_account.go`).
 
 ## Attack paths
 
