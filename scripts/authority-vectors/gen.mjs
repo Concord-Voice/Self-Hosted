@@ -244,7 +244,7 @@ export const LAYOUTS = {
   'device-head': [['realm_id', S36], ['account_id', S36], ['self_device_id', opt(S36V4)],
     ['last_device_result', opt(BUP(1024, 'device-result'))], ['device_set', opt(BUP(4608, 'device-set'))],
     ['chain_head_digest', D48], ['admitted_by', A(S(73, 'admittedRec'), 0, 11)],
-    ['secrets', L(S(946, 'secretsRec'), 0, INF)]],
+    ['secrets', L(S(946, 'secretsRec'), 0, INF)], ['status_as_of_ms', U]],
 };
 
 export const CAPS = {
@@ -1175,7 +1175,8 @@ async function heads(ctx) {
     active_ek_spki: E0, active_ek_generation: 0, pending_ek_spki: E0, pending_ek_generation: 0, pending_recovery_key: E0,
     seq_index: [], root_index: [], ek_index: [], recover_index: [], ...o });
   const devHead = async (ch, o) => encodeRaw('device-head', { realm_id: realm, account_id: account, self_device_id: '',
-    last_device_result: E0, device_set: E0, chain_head_digest: await sha384(ch), admitted_by: [], secrets: [], ...o }, {});
+    last_device_result: E0, device_set: E0, chain_head_digest: await sha384(ch), admitted_by: [], secrets: [],
+    status_as_of_ms: 0, ...o }, {});
   const pushHead = async (name, dh, ch, ok) => {
     let accepted;
     try {
@@ -1194,6 +1195,8 @@ async function heads(ctx) {
   await ctx.pos('pos/chain-head/genesis', 'chain-head', genesis);
   await pushHead('pos/device-head/genesis-monitor', await devHead(genesis, {}), genesis, true);
   await pushHead('pos/device-head/genesis-own', await devHead(genesis, { self_device_id: crypto.randomUUID() }), genesis, true);
+  // The ledger floor: the as_of of the last device-status verified.
+  await pushHead('pos/device-head/status-as-of', await devHead(genesis, { status_as_of_ms: T0 + DAY }), genesis, true);
 
   const root = await nextPoint();
   const { spki } = await ek();
@@ -2770,7 +2773,7 @@ Account.prototype.effectiveSet = function (st, o = {}) {
 
 Account.prototype.genesisDeviceHead = async function (self = this.L.self) {
   return encode('device-head', { realm_id: this.r.id, account_id: this.id, self_device_id: self, last_device_result: E0,
-    device_set: E0, chain_head_digest: await sha384(this.heads[0]), admitted_by: [], secrets: [] });
+    device_set: E0, chain_head_digest: await sha384(this.heads[0]), admitted_by: [], secrets: [], status_as_of_ms: 0 });
 };
 
 // statusR4Of reads the positions R4's retention rule compares from a signed
@@ -2840,7 +2843,7 @@ Account.prototype.expectedDeviceHead = async function (statusB, o = {}) {
   return encode('device-head', { realm_id: this.r.id, account_id: this.id, self_device_id: o.self ?? this.L.self,
     last_device_result: this.L.lastResult, device_set: this.L.dseq ? encodeS(this.r.id, this.id, S) : E0,
     chain_head_digest: await sha384(chain), admitted_by: [...this.L.admitted].filter(([id]) => ids.has(id)).map(([id, by]) => `${id}.${by}`),
-    secrets: this.L.secrets });
+    secrets: this.L.secrets, status_as_of_ms: Math.max(o.prevAsOf ?? 0, st.as_of_ms) });
 };
 
 // ── 9. Verification vectors (PR-A2) ───────────────────────────────────────
@@ -4321,7 +4324,9 @@ async function ledgerVec2(ctx, name, a, c1, reason, o = {}) {
     // call's status: R4's retention rule (retainedFixes) decides which ones stay.
     const c1h = await decode('chain-head', c1.chain);
     const chain = c1.raw.expectedChainHead(status, { prevFix: c1h.fix, prevFixPending: c1h.fix_pending });
-    heads = { head_b64: b64e(chain), device_head_b64: b64e(await a.expectedDeviceHead(status, { chain })) };
+    // The floor is never lowered: the second call keeps the larger as_of.
+    const prevAsOf = (await decode('device-head', c1.device)).status_as_of_ms;
+    heads = { head_b64: b64e(chain), device_head_b64: b64e(await a.expectedDeviceHead(status, { chain, prevAsOf })) };
   }
   await pushA2(ctx, { name, type: 'device-ledger', anchors: b64e(a.r.anchors), trust: a.r.items.map(b64e), hw: HW0,
     prev_head: b64e(c1.chain), prev_device_head: b64e(c1.device), bundles: [],
@@ -4366,10 +4371,33 @@ async function ledgerAcrossCallsVectors(ctx) {
   await ledgerVec2(ctx, 'ledger/across-calls/replace-root-activated-then-a-delta-bind', pa, c1p, 'ok',
     { st: { asOf: pa.clock + 120_000 } });
 
+  // The ledger floor: the first call persists its device-status's
+  // as_of T as status_as_of_ms, and a later private entry issued more than ε
+  // before T is issued_bounds, on a raw pending head and on an active one
+  // (which retains no fix to carry an as_of). Issued at T − ε is the control.
+  // add_device needs an active head, so on the raw pending head T is past
+  // the anb: the entry takes the derived activation, and the first call's
+  // chain-head (a fork before it) stays raw.
+  const floorAt = async (name, mk, back, reason) => {
+    const f = await enrolled({ realm });
+    await mk(f);
+    const T = Math.max(f.clock, f.s.state === 'pending' ? f.s.anb : 0) + 600_000;
+    const c1f = await callOne(f, await f.status({ asOf: T }), f.fork());
+    await f.addDevice({ at: T - EPS - back });
+    await ledgerVec2(ctx, name, f, c1f, reason, { st: { asOf: T + 60_000 } });
+  };
+  const pendingHead = (f) => f.op('replace_root');
+  const activeHead = async () => {};
+  await floorAt('ledger/private-entry-below-status-as-of', pendingHead, 1, 'issued_bounds');
+  await floorAt('ledger/private-entry-at-status-as-of', pendingHead, 0, 'ok');
+  await floorAt('ledger/floor-on-active-head', activeHead, 1, 'issued_bounds');
+  await floorAt('ledger/floor-on-active-head-at-status-as-of', activeHead, 0, 'ok');
+
   // RT6-9 across calls: the first call's device-status showed the slot pending
   // at T1, past nb + g (the authority extended it, L.slotExt). A later entry
   // issued at or before T1 whose set shows the slot completed matches neither
-  // hypothesis that status leaves (device_rule).
+  // hypothesis that status leaves (device_rule). T1 is ε past the entry, the
+  // most the ledger floor lets a later private entry trail it.
   const q = await enrolled({ realm });
   await q.op('replace_root');
   const qRaw = q.fork();
@@ -4377,7 +4405,7 @@ async function ledgerAcrossCallsVectors(ctx) {
   await q.bindRecovery({ wait: 'delta' });
   q.L.slotExt = 3_600_000;
   const tc = q.L.S.nb + q.L.slotG;
-  const c1q = await callOne(q, await q.status({ asOf: tc + 600_000 }), qRaw);
+  const c1q = await callOne(q, await q.status({ asOf: tc + EPS }), qRaw);
   const early = q.fork();
   early.L.slotExt = 0;
   await early.addDevice({ at: tc });

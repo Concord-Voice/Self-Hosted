@@ -190,10 +190,14 @@ func GenesisHead(realm, account string) ChainHead {
 }
 
 // DeviceHead is the persisted `device-head` (11) paired with its ChainHead.
+// StatusAsOfMs is the ledger floor: the highest as_of_ms of a
+// device-status a VerifyDeviceLedger call verified against, 0 for none. A
+// later private entry issued more than ε before it is issued_bounds.
 type DeviceHead struct {
 	RealmID, AccountID, SelfDeviceID string
 	LastDeviceResult, DeviceSet      []byte
 	AdmittedBy, Secrets              []string
+	StatusAsOfMs                     uint64
 	Chain                            ChainHead
 }
 
@@ -202,6 +206,7 @@ type deviceHeadWire struct {
 	RealmID, AccountID, SelfDeviceID             string
 	LastDeviceResult, DeviceSet, ChainHeadDigest []byte
 	AdmittedBy, Secrets                          []string
+	StatusAsOfMs                                 uint64
 }
 
 func (w *deviceHeadWire) spec() (string, []field) {
@@ -214,6 +219,7 @@ func (w *deviceHeadWire) spec() (string, []field) {
 		{"chain_head_digest", kB(48), &w.ChainHeadDigest},                                // 8
 		{"admitted_by", kA(kStr(73).withStr(checkAdmittedRecord), 0, 11), &w.AdmittedBy}, // 9
 		{"secrets", kL(kStr(946).withStr(checkSecretsRecord), 0, -1), &w.Secrets},        // 10
+		{"status_as_of_ms", kU, &w.StatusAsOfMs},                                         // 11
 	}
 }
 func (w deviceHeadWire) Encode() []byte { return encode(&w) }
@@ -225,7 +231,7 @@ func (h DeviceHead) Bytes() (deviceHead, chainHead []byte) {
 		return nil, nil
 	}
 	w := deviceHeadWire{h.RealmID, h.AccountID, h.SelfDeviceID, h.LastDeviceResult, h.DeviceSet,
-		Digest(chainHead), h.AdmittedBy, h.Secrets}
+		Digest(chainHead), h.AdmittedBy, h.Secrets, h.StatusAsOfMs}
 	if deviceHead = w.Encode(); deviceHead == nil {
 		return nil, nil
 	}
@@ -247,7 +253,7 @@ func ParseDeviceHead(deviceHead, chainHead []byte) (DeviceHead, error) {
 	}
 	return DeviceHead{RealmID: w.RealmID, AccountID: w.AccountID, SelfDeviceID: w.SelfDeviceID,
 		LastDeviceResult: w.LastDeviceResult, DeviceSet: w.DeviceSet, AdmittedBy: w.AdmittedBy,
-		Secrets: w.Secrets, Chain: chain}, nil
+		Secrets: w.Secrets, StatusAsOfMs: w.StatusAsOfMs, Chain: chain}, nil
 }
 
 // GenesisDeviceHead is the empty private head; self is "" for the CP monitor.

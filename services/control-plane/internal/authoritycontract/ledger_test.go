@@ -277,17 +277,22 @@ func TestVerifyDeviceLedgerIssuedBounds(t *testing.T) {
 			di: &DeviceIntent{ExpiresAtMs: expires}}
 	}
 	a := uint64(10_000_000)
-	require.Equal(t, ReasonOK, priv(OpAddDevice, a-EpsilonMs, a, a+600_000).issuedBounds(d), "asserted − ε")
-	require.Equal(t, ReasonIssuedBounds, priv(OpAddDevice, a-EpsilonMs-1, a, a+600_000).issuedBounds(d))
-	require.Equal(t, ReasonIssuedBounds, priv(OpAddDevice, a+600_000, a, a+600_000).issuedBounds(d), "issued < expires")
-	require.Equal(t, ReasonIssuedBounds, priv(OpBindRecovery, a+IntentWindowMs, a, a+IntentWindowMs+1).issuedBounds(d),
+	require.Equal(t, ReasonOK, priv(OpAddDevice, a-EpsilonMs, a, a+600_000).issuedBounds(d, 0), "asserted − ε")
+	require.Equal(t, ReasonIssuedBounds, priv(OpAddDevice, a-EpsilonMs-1, a, a+600_000).issuedBounds(d, 0))
+	require.Equal(t, ReasonIssuedBounds, priv(OpAddDevice, a+600_000, a, a+600_000).issuedBounds(d, 0), "issued < expires")
+	require.Equal(t, ReasonIssuedBounds, priv(OpBindRecovery, a+IntentWindowMs, a, a+IntentWindowMs+1).issuedBounds(d, 0),
 		"issued < asserted + INTENT_WINDOW_MS")
-	require.Equal(t, ReasonOK, priv(OpCancelRecoveryBind, a+tLedgerG+CancelSlackMs-1, a, a+1).issuedBounds(d),
+	require.Equal(t, ReasonOK, priv(OpCancelRecoveryBind, a+tLedgerG+CancelSlackMs-1, a, a+1).issuedBounds(d, 0),
 		"a cancel takes the cancel bounds")
-	require.Equal(t, ReasonIssuedBounds, priv(OpCancelRecoveryBind, a+tLedgerG+CancelSlackMs, a, a+1).issuedBounds(d))
-	require.Equal(t, ReasonIssuedBounds, priv(OpCancelRecoveryBind, a, a, a).issuedBounds(d), "a cancel needs expires > asserted")
+	require.Equal(t, ReasonIssuedBounds, priv(OpCancelRecoveryBind, a+tLedgerG+CancelSlackMs, a, a+1).issuedBounds(d, 0))
+	require.Equal(t, ReasonIssuedBounds, priv(OpCancelRecoveryBind, a, a, a).issuedBounds(d, 0), "a cancel needs expires > asserted")
 	attached := parsedDevice{dr: DeviceResult{Op: OpRotateEK, IssuedAtMs: 1}}
-	require.Equal(t, ReasonOK, attached.issuedBounds(d), "an attached entry's issued_at is its result's")
+	require.Equal(t, ReasonOK, attached.issuedBounds(d, 0), "an attached entry's issued_at is its result's")
+	floor := a + 60_000 // the ledger floor above asserted − ε
+	require.Equal(t, ReasonOK, priv(OpAddDevice, floor-EpsilonMs, a, a+600_000).issuedBounds(d, floor), "floor − ε")
+	require.Equal(t, ReasonIssuedBounds, priv(OpAddDevice, floor-EpsilonMs-1, a, a+600_000).issuedBounds(d, floor))
+	require.Equal(t, ReasonIssuedBounds, priv(OpCancelRecoveryBind, floor-EpsilonMs-1, a, a+1).issuedBounds(d, floor))
+	require.Equal(t, ReasonOK, attached.issuedBounds(d, floor), "the floor binds private entries only")
 }
 
 func TestDeviceViewQueries(t *testing.T) {

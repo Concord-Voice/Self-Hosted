@@ -293,12 +293,16 @@ func (p parsedDevice) forOp(step *chainStep) Reason {
 // asserted + g + CANCEL_SLACK_MS with expires > asserted, g being the grace of
 // the delegation that signed it. An attached entry's issued_at is its result's,
 // which R1 already bounded; a private entry with no cp-authz fails DR3 later.
-func (p parsedDevice) issuedBounds(d Delegation) Reason {
+// floor is the ledger floor, the persisted device head's
+// status_as_of_ms: a device-status co-signed at that instant listed the
+// ledger as of then, so an honest later private entry is issued after it,
+// within the same ε.
+func (p parsedDevice) issuedBounds(d Delegation, floor uint64) Reason {
 	if p.authz == nil || attachedOp(p.dr.Op) {
 		return ReasonOK
 	}
 	a, issued, expires := p.authz.AssertedAtMs, p.dr.IssuedAtMs, p.expires()
-	if issued+EpsilonMs < a {
+	if issued+EpsilonMs < a || issued+EpsilonMs < floor {
 		return ReasonIssuedBounds
 	}
 	if p.dr.Op == OpCancelRecoveryBind {
@@ -376,6 +380,7 @@ type ledgerWalk struct {
 	last       []byte // the last device entry digest
 	lastDR     []byte // the last device-result's bytes
 	floor      uint64 // DR7's ordering floor: the last entry's chain_seq (D-272)
+	asOfFloor  uint64 // the ledger floor: the from device head's status_as_of_ms
 	actDone    uint64 // the seq whose derived activation this hypothesis has taken
 	slotFloor  slotFloor
 	admitted   map[string]string
@@ -398,7 +403,7 @@ func newLedgerWalk(t *Trust, hw HighWater, from DeviceHead, steps []chainStep, f
 	}
 	w := &ledgerWalk{t: t, hw: hw, from: from.Chain, fix: fix, fixPend: fixPend, steps: steps, final: final, asOf: asOf,
 		set: EmptyDeviceSet(from.RealmID, from.AccountID), admitted: map[string]string{},
-		self: from.SelfDeviceID, secrets: slices.Clone(from.Secrets)}
+		self: from.SelfDeviceID, secrets: slices.Clone(from.Secrets), asOfFloor: from.StatusAsOfMs}
 	if len(from.LastDeviceResult) > 0 {
 		set, err := DecodeDeviceSet(from.DeviceSet)
 		dr, err2 := DecodeDeviceResult(from.LastDeviceResult)
@@ -921,7 +926,7 @@ func (w *ledgerWalk) applyUnder(p parsedDevice, step *chainStep, dels []Delegati
 // apply is the entry under delegation d: R1's bounds, the head it acted on,
 // DR3's signatures, the shared rules and the recomputed set digest.
 func (w *ledgerWalk) apply(p parsedDevice, step *chainStep, d Delegation) Reason {
-	if r := p.issuedBounds(d); r != ReasonOK {
+	if r := p.issuedBounds(d, w.asOfFloor); r != ReasonOK {
 		return r
 	}
 	eff, ek, r := w.actedOn(p, step)
@@ -1182,10 +1187,13 @@ func AuthenticateDeviceBundle(t *Trust, hw HighWater, bundle []byte) (DeviceResu
 	return p.dr, sup, ReasonOK
 }
 
-// deviceHead is the persisted device-head; device_set is "" until the first entry.
+// deviceHead is the persisted device-head; device_set is "" until the first
+// entry. status_as_of_ms becomes the verified status's as_of and is never
+// lowered; verifyDeviceStatus made the device-status's as_of that.
 func (w *ledgerWalk) deviceHead(from DeviceHead, head ChainHead) DeviceHead {
 	out := DeviceHead{RealmID: from.RealmID, AccountID: from.AccountID, SelfDeviceID: from.SelfDeviceID,
-		LastDeviceResult: w.lastDR, AdmittedBy: w.admittedRecords(), Secrets: w.secrets, Chain: head}
+		LastDeviceResult: w.lastDR, AdmittedBy: w.admittedRecords(), Secrets: w.secrets,
+		StatusAsOfMs: max(from.StatusAsOfMs, w.asOf), Chain: head}
 	if w.dseq > 0 {
 		out.DeviceSet = w.set
 	}
