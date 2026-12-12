@@ -2,6 +2,7 @@ package mfa
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -13,7 +14,10 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 )
 
-const phoneMFAGenerationLock = "concord-voice:phone-mfa:deployment"
+const (
+	phoneMFAGenerationLock      = "concord-voice:phone-mfa:deployment"
+	disabledPhoneMFAFingerprint = "disabled"
+)
 
 var errPhoneGenerationTransition = errors.New("phone MFA configuration transition requires a drained disabled deployment")
 
@@ -53,7 +57,7 @@ func initializePhoneGenerationTx(ctx context.Context, tx *sql.Tx, cfg config.Pho
 		current = phoneMFADeploymentState{}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO phone_mfa_deployment_state (singleton, generation_id, config_fingerprint, lookup_fingerprint)
-			VALUES (TRUE, NULL, $1, $2)`, disabledPhoneMFAConfigFingerprint(), phoneMFALookupFingerprint(cfg)); err != nil {
+			VALUES (TRUE, NULL, $1, $2)`, disabledPhoneMFAFingerprint, phoneMFALookupFingerprint(cfg)); err != nil {
 			return "", fmt.Errorf("create phone MFA deployment state: %w", err)
 		}
 	} else if err != nil {
@@ -128,7 +132,7 @@ func disablePhoneMFAGenerationTx(ctx context.Context, tx *sql.Tx, current phoneM
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE phone_mfa_deployment_state
 		SET generation_id = NULL, config_fingerprint = $1
-		WHERE singleton = TRUE`, disabledPhoneMFAConfigFingerprint()); err != nil {
+		WHERE singleton = TRUE`, disabledPhoneMFAFingerprint); err != nil {
 		return "", fmt.Errorf("record disabled phone MFA deployment state: %w", err)
 	}
 	return "", nil
@@ -223,26 +227,28 @@ func hasLivePhoneLookupReferencesTx(ctx context.Context, tx *sql.Tx) (bool, erro
 }
 
 func phoneMFAConfigFingerprint(cfg config.PhoneMFAConfig) string {
-	return phoneMFAFingerprint("config", cfg.APIKeySID, cfg.APIKeySecret, cfg.ServiceSID,
+	return phoneMFAFingerprint(cfg.DestinationHMACKey, "config", cfg.APIKeySID, cfg.APIKeySecret, cfg.ServiceSID,
 		cfg.ConsentVersion, cfg.TermsURL, cfg.PrivacyURL, strconv.Itoa(cfg.ConsentRetentionDays),
 		strings.Join(phoneMFARouteStrings(cfg.PublicRoutes()), ","))
 }
 
 func phoneMFALookupFingerprint(cfg config.PhoneMFAConfig) string {
-	return phoneMFAFingerprint("lookup", cfg.DestinationHMACKey)
-}
-
-func disabledPhoneMFAConfigFingerprint() string {
-	return phoneMFAFingerprint("disabled")
-}
-
-func phoneMFAFingerprint(parts ...string) string {
-	hash := sha256.New()
-	for _, part := range parts {
-		_, _ = fmt.Fprintf(hash, "%d:", len(part))
-		_, _ = hash.Write([]byte(part))
+	if cfg.DestinationHMACKey == "" {
+		return disabledPhoneMFAFingerprint
 	}
-	return hex.EncodeToString(hash.Sum(nil))
+	return phoneMFAFingerprint(cfg.DestinationHMACKey, "lookup")
+}
+
+// Key deployment tags with the independent lookup secret so a database reader
+// cannot test candidate provider credentials against the stored configuration.
+func phoneMFAFingerprint(key string, parts ...string) string {
+	mac := hmac.New(sha256.New, []byte(key))
+	_, _ = mac.Write([]byte("concord/phone-mfa/deployment/v1\x00"))
+	for _, part := range parts {
+		_, _ = fmt.Fprintf(mac, "%d:", len(part))
+		_, _ = mac.Write([]byte(part))
+	}
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func phoneMFARouteStrings(routes []config.PhoneMFARoute) []string {

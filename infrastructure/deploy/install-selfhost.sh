@@ -421,7 +421,7 @@ validate_smtp_host() {
     printf '%s\n' 'installer: SMTP host is required' >&2
     return 1
   fi
-  if python3 - "$host" 2>/dev/null <<'PY'; then
+  if python3 - "$host" 2>/dev/null <<'PY'
 import ipaddress, re, sys
 host = sys.argv[1]
 try:
@@ -452,6 +452,7 @@ try:
 except ValueError:
     sys.exit(1)
 PY
+  then
     return 0
   fi
   printf '%s\n' 'installer: invalid SMTP host' >&2
@@ -539,7 +540,7 @@ warn_public_ip() {
 validate_public_ip() {
   local ip="${1:-}"
   if [[ -n "$ip" && "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] &&
-    python3 - "$ip" 2>/dev/null <<'PY'; then
+    python3 - "$ip" 2>/dev/null <<'PY'
 import ipaddress, sys
 try:
     address = ipaddress.IPv4Address(sys.argv[1])
@@ -548,6 +549,7 @@ try:
 except ValueError:
     sys.exit(1)
 PY
+  then
     return 0
   fi
   echo -e "${RED}invalid public IP: expected an IPv4 address for basic self-host${NC}" >&2

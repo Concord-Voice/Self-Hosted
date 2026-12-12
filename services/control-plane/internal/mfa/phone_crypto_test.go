@@ -2,9 +2,13 @@ package mfa
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -38,4 +42,28 @@ func TestPhoneContactCipherBindsAccountRecordAndUse(t *testing.T) {
 	b, err := phoneDestinationDigest([]byte(strings.Repeat("b", 32)), number)
 	require.NoError(t, err)
 	require.NotEqual(t, a, b)
+}
+
+func TestPhoneDeploymentFingerprintsBindIndependentLookupKey(t *testing.T) {
+	cfg := config.PhoneMFAConfig{
+		DestinationHMACKey: strings.Repeat("k", 32),
+		APIKeySecret:       uuid.NewString(),
+	}
+	configTag := phoneMFAConfigFingerprint(cfg)
+	lookupTag := phoneMFALookupFingerprint(cfg)
+
+	// This independently specified tag identifies the lookup key without storing it.
+	mac := hmac.New(sha256.New, []byte(cfg.DestinationHMACKey))
+	_, _ = mac.Write([]byte("concord/phone-mfa/deployment/v1\x006:lookup"))
+	require.Equal(t, hex.EncodeToString(mac.Sum(nil)), lookupTag)
+	require.NotEqual(t, lookupTag, configTag)
+
+	rotatedProvider := cfg
+	rotatedProvider.APIKeySecret = uuid.NewString()
+	require.NotEqual(t, configTag, phoneMFAConfigFingerprint(rotatedProvider))
+	require.Equal(t, lookupTag, phoneMFALookupFingerprint(rotatedProvider))
+
+	cfg.DestinationHMACKey = strings.Repeat("j", 32)
+	require.NotEqual(t, lookupTag, phoneMFALookupFingerprint(cfg))
+	require.NotEqual(t, configTag, phoneMFAConfigFingerprint(cfg))
 }
