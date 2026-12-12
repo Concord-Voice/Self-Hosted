@@ -497,7 +497,9 @@ _authority_lifecycle() {
 # ── renew ──────────────────────────────────────────────────────────────
 # `authority renew` signs delegation serial + 1 with A and B (§2.16): a new
 # RSK and a new CAK, min_valid_serial = the new serial, a new 180-d window,
-# and everything else as the current delegation has it. The authority TLS
+# and everything else as the current delegation has it, except that the scope
+# keeps only the values AUTHORITY_SCOPE grants: a renewal drops an op this
+# release withholds and never adds one. The authority TLS
 # key rotates only when the operator asks (--rotate-tls), since it is not a
 # validity control (D-204), and by overlap (DoR T11, P-OVERLAP): the
 # delegation lists the live key and its successor, the authority switches to
@@ -544,7 +546,7 @@ _authority_renew() {
 
 _authority_renew_keys() {
   local dir="$1" rotate_tls="$2" stage="$1/stage" tool="$1/tools/authority-ceremony"
-  local serial next now spec signed
+  local serial next now spec signed dropped op
   # shellcheck disable=SC2034 # keygen sets a point and a pin; not every one is used
   local rsk_point rsk_pin cak_point cak_pin tls_point='' tls_pin
   [[ -x "$tool" ]] || { _authority_fail "no ceremony tool in $dir/tools"; return 1; }
@@ -577,18 +579,26 @@ _authority_renew_keys() {
   # The current delegation's spec, with the fields a renewal changes. The
   # live TLS key is the last one listed: init lists one, and a rotation lists
   # the outgoing key, then its successor. The next delegation keeps the live
-  # key and adds a new one when asked; an outgoing key drops out.
-  python3 -c '
+  # key and adds a new one when asked; an outgoing key drops out. The scope
+  # keeps only the values this release grants: a withheld op drops out and
+  # nothing is added. The values dropped are printed, for the report below.
+  dropped=$(python3 -c '
 import json, sys
-src, dst, serial, rsk, cak, tls, nb, life = sys.argv[1:]
+src, dst, serial, rsk, cak, tls, nb, life, granted = sys.argv[1:]
 d = json.load(open(src))
+allowed = set(granted.split())
+dropped = [s for s in d["scope"] if s not in allowed]
 d.update(serial=int(serial), min_valid_serial=int(serial), rsk_public_keys=[rsk], cak_public_keys=[cak],
          authority_tls_keys=d["authority_tls_keys"][-1:] + ([tls] if tls else []),
-         not_before_ms=int(nb), not_after_ms=int(nb) + int(life))
+         not_before_ms=int(nb), not_after_ms=int(nb) + int(life),
+         scope=[s for s in d["scope"] if s in allowed])
+if not d["scope"]:
+    sys.exit("no scope value is left")
 with open(dst, "x") as f:
     json.dump(d, f, separators=(",", ":"))
     f.write("\n")
-' "$dir/ceremony/delegation-$serial.json" "$spec" "$next" "$rsk_point" "$cak_point" "$tls_point" "$((now - 60000))" "$AUTHORITY_LIFETIME_MS" \
+print(" ".join(dropped))
+' "$dir/ceremony/delegation-$serial.json" "$spec" "$next" "$rsk_point" "$cak_point" "$tls_point" "$((now - 60000))" "$AUTHORITY_LIFETIME_MS" "$AUTHORITY_SCOPE") \
     || { _authority_warn 'cannot write the next delegation spec'; _authority_renew_unstage "$dir" "$next"; return 1; }
 
   echo "Signing delegation $next..."
@@ -613,6 +623,9 @@ with open(dst, "x") as f:
   fi
   # From here on delegation $next is the authority's: no way back (see above).
   rm -f -- "$dir/public/trust.prev" "$dir/secrets/rsk.prev" "$dir/cp/cak.prev" "$dir/secrets/tls-key.prev"
+  for op in $dropped; do
+    printf 'Delegation %s no longer grants %s.\n' "$next" "$op"
+  done
   _authority_record_not_after "$tool" "$dir" \
     || _authority_warn "health's expiry record was not updated; run: $tool show-trust --anchors $dir/public/anchors --trust $dir/public/trust | sed -n 's/^not_after_ms=//p' >$dir/public/delegation-not-after-ms"
   if _authority_compose up -d --no-deps --force-recreate authority && _authority_running; then

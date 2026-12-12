@@ -548,5 +548,51 @@ else
   fail "a failed signature: $(cat "$ROOT/out")"
 fi
 
+# ── renew on a realm set up before enroll_existing was withheld ───────
+# A 0.4.x realm lists all 15 values; renew keeps the 14 this release grants.
+fixture
+run_init "$good" --export-dir "$EXPORT" || fail "legacy-realm init: $(cat "$ROOT/out")"
+python3 - "$AUTH/ceremony/delegation-1.json" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+d["scope"] = sorted(d["scope"] + ["enroll_existing"])
+json.dump(d, open(p, "w"), separators=(",", ":"))
+PY
+: >"$CALLS"; docker_set SALT=7
+if VERB=renew run_init ''; then
+  python3 - "$AUTH/ceremony/delegation-1.json" "$AUTH/ceremony/delegation-2.json" <<'PY'
+import json, sys
+old, new = (json.load(open(p))["scope"] for p in sys.argv[1:])
+assert "enroll_existing" in old and "enroll_existing" not in new
+assert new == sorted(new) and new == [s for s in old if s != "enroll_existing"]
+PY
+  scope_rc=$?
+  [[ $scope_rc -eq 0 ]] && grep -qF 'Delegation 2 no longer grants enroll_existing.' "$ROOT/out" \
+    && pass "renew drops enroll_existing from a realm that lists it, and says so" \
+    || fail "renew kept a withheld op: $(cat "$AUTH/ceremony/delegation-2.json"; cat "$ROOT/out")"
+else
+  fail "renew of a legacy realm failed: $(cat "$ROOT/out")"
+fi
+
+# renew never adds a value the current delegation leaves out.
+python3 - "$AUTH/ceremony/delegation-2.json" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+d["scope"].remove("suspend")
+json.dump(d, open(p, "w"), separators=(",", ":"))
+PY
+: >"$CALLS"; docker_set SALT=8
+if VERB=renew run_init ''; then
+  python3 - "$AUTH/ceremony/delegation-3.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))["scope"]
+assert "suspend" not in s and "enroll_existing" not in s and len(s) == 13
+PY
+  widen_rc=$?
+  [[ $widen_rc -eq 0 ]] && pass "renew does not widen the scope" || fail "renew widened: $(cat "$AUTH/ceremony/delegation-3.json")"
+else
+  fail "renew of a narrowed realm failed: $(cat "$ROOT/out")"
+fi
+
 echo "failures: $fails"
 [[ $fails -eq 0 ]]
