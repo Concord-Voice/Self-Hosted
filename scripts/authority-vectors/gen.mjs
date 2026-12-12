@@ -1039,6 +1039,13 @@ async function arraysAndEvidence(ctx) {
   await ctx.neg('neg/delegation/version-0', 'delegation', encodeRaw('delegation', dv, { accepted_versions: '["0"]' }));
   await ctx.neg('neg/delegation/version-10000', 'delegation', encodeRaw('delegation', dv, { accepted_versions: '["10000"]' }));
   await ctx.neg('neg/delegation/scope-device-status', 'delegation', encodeRaw('delegation', dv, { scope: '["device-status"]' }));
+  // scope is a<e>[1..16]: all 16 values, the reserved rotate_dkx included,
+  // are admitted; 17 items are over the count. The enum has 16 values, so a
+  // 17th item is always a duplicate as well (either rule refuses it).
+  await ctx.pos('pos/delegation/scope-all-16', 'delegation', encode('delegation', { ...dv, scope: [...SCOPE] }));
+  await ctx.pos('pos/delegation/scope-reserved-op-only', 'delegation', encode('delegation', { ...dv, scope: ['rotate_dkx'] }));
+  await ctx.neg('neg/delegation/scope-17', 'delegation', encodeRaw('delegation', dv,
+    { scope: `[${[...SCOPE, 'status'].sort(cmp).map((x) => `"${x}"`).join(',')}]` }));
   // required_caps (§4.7): a<s≤32 matching [a-z0-9][a-z0-9._-]{0,31}>[0..4].
   await ctx.pos('pos/delegation/required-caps-grammar', 'delegation',
     encode('delegation', { ...dv, required_caps: ['a', 'b.c', 'd-e', 'f_g9'] }));
@@ -3098,6 +3105,25 @@ async function trustVectors(ctx) {
     await b.r.delegate({ serial: 2, caps });
     await chainVec(ctx, `trust/${name}`, b, reason, { from: 1, use });
   }
+  // upgrade_required is decided on the delegation T6 selected, before
+  // freshness and the state verdict, so it wins over a stale, future, held or
+  // pin-changed status. Each control is the same status under no capability.
+  const capsOver = [
+    ['stale', 'status_stale_tau', async (b) => ({ now: b.clock + TAU + 5_000 })],
+    ['future', 'status_future', async (b) => ({ now: b.clock - EPS - 5_000 })],
+    ['pin-changed', 'pin_changed', async (b) => ({ mem: b.mem({ pin: b64e(rnd(48)) }) })],
+    ['held', 'held', async (b) => {
+      await b.op('replace_root');
+      return { st: { held: 1 } };
+    }],
+  ];
+  for (const [name, under, mk] of capsOver) {
+    for (const [caps, reason, tag] of [[['x'], 'upgrade_required', 'unknown'], [[], under, 'none']]) {
+      const b = await enrolled();
+      await b.r.delegate({ serial: 2, caps });
+      await chainVec(ctx, `trust/required-caps-${tag}-over-${name}`, b, reason, { from: 1, ...(await mk(b)) });
+    }
+  }
   a = await enrolled();
   await a.r.delegate({ serial: 2, rsk: a.r.dels[0].rsk });
   await chainVec(ctx, 'trust/cross-delegation-rsk-reuse-is-not-t3', a, 'ok', { from: 1 });
@@ -4094,16 +4120,20 @@ BUILDERS.push(intentForOpVectors);
 // erase keeps its pending device in the tombstone), DR9 (c) and C4-4 (decision
 // A10: a tie completes first). A vector whose chain verified carries the heads
 // VerifyDeviceLedger persists (o.heads; by default only for ok).
+// o.prevAsOf sets the genesis device head's persisted ledger floor
+// (status_as_of_ms), which the call never lowers.
 async function ledgerVec(ctx, name, a, reason, o = {}) {
   const status = o.status ?? (await a.status(o.st));
   const ds = o.deviceStatus ?? (await a.deviceStatus(status, o.ds));
   const dbs = o.dbundles ?? a.L.dbundles;
   const heads = o.heads ?? reason === 'ok';
+  let prevDev = await a.genesisDeviceHead(a.L.self);
+  if (o.prevAsOf) prevDev = encode('device-head', { ...(await decode('device-head', prevDev)), status_as_of_ms: o.prevAsOf });
   await pushA2(ctx, { name, type: 'device-ledger', anchors: b64e(a.r.anchors), trust: a.r.items.map(b64e), hw: HW0,
-    prev_head: b64e(a.heads[0]), prev_device_head: b64e(await a.genesisDeviceHead(a.L.self)), bundles: a.bundles.map(b64e),
+    prev_head: b64e(a.heads[0]), prev_device_head: b64e(prevDev), bundles: a.bundles.map(b64e),
     device_bundles: dbs.map(b64e), bytes_b64: b64e(status), device_status: b64e(ds), mem: a.mem(), now_ms: o.now ?? a.clock + 2_000,
     use: o.use ?? 'new-secret', expect: expectOf(reason, heads ? { head_b64: b64e(a.expectedChainHead(status)),
-      device_head_b64: b64e(await a.expectedDeviceHead(status)) } : {}) });
+      device_head_b64: b64e(await a.expectedDeviceHead(status, { prevAsOf: o.prevAsOf })) } : {}) });
 }
 
 // reattachLast replaces the account's last entry, an attached one, with the same
@@ -4130,6 +4160,12 @@ async function ledgerVectors(ctx) {
   const realm = await Realm.create({ del: { ops: [await wKey()] } });
   const a = await enrolled({ realm });
   await ledgerVec(ctx, 'ledger/genesis-device', a, 'ok');
+  // The ledger floor binds private entries only: an attached entry's issued_at
+  // is its result's, which R1 bounds, so a persisted floor more than ε past it
+  // still admits it (a private entry there is issued_bounds), and the floor
+  // stays where it was.
+  const enrolIssued = (await decode('result', (await decode('bundle', a.bundles[0])).result)).issued_at_ms;
+  await ledgerVec(ctx, 'ledger/floor-exempts-an-attached-entry', a, 'ok', { prevAsOf: enrolIssued + EPS + 1 });
   const firstRoot = a.s.root; // the root a back-dated entry would sign under (D-272)
   const { nd: d1 } = await a.addDevice({ at: a.clock + 60_000 });
   await a.addDevice({ at: a.clock + 60_000 });
@@ -4189,6 +4225,12 @@ async function ledgerVectors(ctx) {
   b = a.fork();
   await b.addDevice({ at: b.clock + 60_000, mutDi: (di) => { di.removed_device_ids = [d1.id]; } });
   await ledgerVec(ctx, 'ledger/add-device-uses-a-position-it-does-not', b, 'device_rule');
+  // §4.7: an RSK-signed entry naming the reserved op in its device-intent and
+  // device-result decodes, and the ledger refuses it (the for-op check is
+  // malformed_for_op on it, as jsApply is): never applied.
+  b = a.fork();
+  await b.addDevice({ at: b.clock + 60_000, mutDi: (di) => { di.op = 'rotate_dkx'; }, mutDr: (dr) => { dr.op = 'rotate_dkx'; } });
+  await ledgerVec(ctx, 'ledger/device-result-reserved-op-refused', b, 'device_rule');
   // DoR:413-414, :1305: an op with an actor device built on another private head
   // than the one its entry lands on, as a replayed device-intent is, is a device
   // rule failure on own devices (the authority's stale_device_seq, DoR:1449).
@@ -4452,12 +4494,15 @@ async function ledgerAcrossCallsVectors(ctx) {
   // add_device needs an active head, so on the raw pending head T is past
   // the anb: the entry takes the derived activation, and the first call's
   // chain-head (a fork before it) stays raw.
-  const floorAt = async (name, mk, back, reason) => {
+  // entry is the private op issued at `at` (add_device by default); o.held
+  // makes the first call's status held, so the raw head keeps it as its
+  // pending fix (fix_pending).
+  const floorAt = async (name, mk, back, reason, entry = (f, at) => f.addDevice({ at }), o = {}) => {
     const f = await enrolled({ realm });
     await mk(f);
     const T = Math.max(f.clock, f.s.state === 'pending' ? f.s.anb : 0) + 600_000;
-    const c1f = await callOne(f, await f.status({ asOf: T }), f.fork());
-    await f.addDevice({ at: T - EPS - back });
+    const c1f = await callOne(f, await f.status({ asOf: T, held: o.held ? 1 : 0 }), f.fork());
+    await entry(f, T - EPS - back);
     await ledgerVec2(ctx, name, f, c1f, reason, { st: { asOf: T + 60_000 } });
   };
   const pendingHead = (f) => f.op('replace_root');
@@ -4466,6 +4511,25 @@ async function ledgerAcrossCallsVectors(ctx) {
   await floorAt('ledger/private-entry-at-status-as-of', pendingHead, 0, 'ok');
   await floorAt('ledger/floor-on-active-head', activeHead, 1, 'issued_bounds');
   await floorAt('ledger/floor-on-active-head-at-status-as-of', activeHead, 0, 'ok');
+  // The floor binds every private op: bind_recovery, and cancel_recovery_bind
+  // (sheet form, over a delta-wait slot still pending at T).
+  const bindAt = (f, at) => f.bindRecovery({ wait: 'now', at });
+  const slotted = async (f) => {
+    await f.bindRecovery({ wait: 'now' });
+    await f.bindRecovery({ wait: 'delta' });
+  };
+  const cancelAt = (f, at) => f.cancelRecoveryBind({ at });
+  await floorAt('ledger/floor-bind-recovery-below-status-as-of', activeHead, 1, 'issued_bounds', bindAt);
+  await floorAt('ledger/floor-bind-recovery-at-status-as-of', activeHead, 0, 'ok', bindAt);
+  await floorAt('ledger/floor-cancel-recovery-bind-below-status-as-of', slotted, 1, 'issued_bounds', cancelAt);
+  await floorAt('ledger/floor-cancel-recovery-bind-at-status-as-of', slotted, 0, 'ok', cancelAt);
+  // R4 in the ledger walk reads fix_pending too: the first call's status is
+  // held at T, past the anb, so the persisted raw head keeps it as its pending
+  // fix and H_act is ruled out for an event at or before T. add_device at
+  // T − ε needs the head active, so no hypothesis admits it (device_rule);
+  // private-entry-at-status-as-of (a status that is not held) is the control.
+  await floorAt('ledger/pending-fix-rules-out-activation-for-a-private-entry', pendingHead, 0, 'device_rule', undefined,
+    { held: true });
 
   // RT6-9 across calls: the first call's device-status showed the slot pending
   // at T1, past nb + g (the authority extended it, L.slotExt). A later entry
