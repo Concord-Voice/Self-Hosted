@@ -13,6 +13,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -246,6 +247,132 @@ func (h *Handler) consumeDMRotateBudget(key string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	middleware.IsRateLimited(ctx, h.redis, key, dmRotateLimit, dmRotateWindow)
+}
+
+// dmRotationBudgetStatus is the state of one per-conversation rotation budget
+// reservation. The zero value means "not reserved" and fails closed.
+type dmRotationBudgetStatus int
+
+const (
+	dmRotationBudgetNotReserved dmRotationBudgetStatus = iota
+	dmRotationBudgetReserved
+	dmRotationBudgetExhausted
+	dmRotationBudgetUnavailable
+)
+
+// dmRotationBudgetReservation is a slot taken (or refused) from the
+// per-conversation budget before the rotation transaction opens. Only an
+// unfenced rotation consults it; a fenced successor or a rewrap never does.
+type dmRotationBudgetReservation struct {
+	status     dmRotationBudgetStatus
+	retryAfter time.Duration
+	key        string
+}
+
+var (
+	// errDMRotationNotAuthorized: an unfenced group rotation by a participant
+	// who is neither the creator nor an admin.
+	errDMRotationNotAuthorized = errors.New("dm rotation requires the group creator or an admin")
+	// errDMRotationBudgetExhausted: the conversation spent its unfenced
+	// rotation budget. Use dmRotationBudgetExhaustedError for the retry time.
+	errDMRotationBudgetExhausted = errors.New("dm rotation budget exhausted")
+	// errDMRotationBudgetUnavailable: the budget could not be reserved, so an
+	// unfenced rotation fails closed.
+	errDMRotationBudgetUnavailable = errors.New("dm rotation budget unavailable")
+)
+
+// dmRotationBudgetExhaustedError carries the window's remaining time; it Is
+// errDMRotationBudgetExhausted.
+type dmRotationBudgetExhaustedError struct{ retryAfter time.Duration }
+
+func (e *dmRotationBudgetExhaustedError) Error() string { return errDMRotationBudgetExhausted.Error() }
+func (e *dmRotationBudgetExhaustedError) Is(target error) bool {
+	return target == errDMRotationBudgetExhausted
+}
+
+// allowsUnfencedRotation reports whether the reservation holds a slot.
+func (r dmRotationBudgetReservation) allowsUnfencedRotation() bool {
+	return r.status == dmRotationBudgetReserved
+}
+
+// unfencedRotationErr is nil for a held slot, the exhausted error for a spent
+// budget, and the unavailable error for everything else, the zero value
+// included.
+func (r dmRotationBudgetReservation) unfencedRotationErr() error {
+	switch r.status {
+	case dmRotationBudgetReserved:
+		return nil
+	case dmRotationBudgetExhausted:
+		return &dmRotationBudgetExhaustedError{retryAfter: r.retryAfter}
+	default:
+		return errDMRotationBudgetUnavailable
+	}
+}
+
+// reserveDMRotateBudgetScript takes one slot atomically. It returns -1 for a
+// reserved slot, or the window's remaining seconds when the budget is spent.
+// A key without an expiry is re-armed, so a lost EXPIRE cannot block forever.
+var reserveDMRotateBudgetScript = redis.NewScript(`
+local n = redis.call('INCR', KEYS[1])
+local ttl = redis.call('TTL', KEYS[1])
+if n == 1 or ttl < 0 then
+  redis.call('EXPIRE', KEYS[1], ARGV[2])
+  ttl = tonumber(ARGV[2])
+end
+if n > tonumber(ARGV[1]) then
+  redis.call('DECR', KEYS[1])
+  return ttl
+end
+return -1
+`)
+
+// releaseDMRotateBudgetScript returns one slot, never below zero.
+var releaseDMRotateBudgetScript = redis.NewScript(`
+local n = tonumber(redis.call('GET', KEYS[1]) or '0')
+if n > 0 then
+  return redis.call('DECR', KEYS[1])
+end
+return 0
+`)
+
+// reserveDMRotateBudget takes one slot of the per-conversation rotation
+// budget before the rotation transaction opens, so no Redis call runs
+// between BEGIN and COMMIT. Two callers can never both take the last slot.
+// Any Redis fault, a timeout or a nil client reports unavailable.
+func (h *Handler) reserveDMRotateBudget(ctx context.Context, key string) dmRotationBudgetReservation {
+	if h.redis == nil {
+		return dmRotationBudgetReservation{status: dmRotationBudgetUnavailable, key: key}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	ttl, err := reserveDMRotateBudgetScript.Run(ctx, h.redis, []string{key},
+		dmRotateLimit, int(dmRotateWindow/time.Second)).Int64()
+	if err != nil {
+		h.log.Warn("dm rotation budget unavailable", "error", err)
+		return dmRotationBudgetReservation{status: dmRotationBudgetUnavailable, key: key}
+	}
+	if ttl >= 0 {
+		retry := time.Duration(ttl) * time.Second
+		if retry <= 0 {
+			retry = time.Second
+		}
+		return dmRotationBudgetReservation{status: dmRotationBudgetExhausted, retryAfter: retry, key: key}
+	}
+	return dmRotationBudgetReservation{status: dmRotationBudgetReserved, key: key}
+}
+
+// releaseDMRotateBudget returns a reserved slot that no committed unfenced
+// rotation used. It is a no-op for any other reservation. A failed release is
+// logged and leaves the counter one high, which errs toward refusing.
+func (h *Handler) releaseDMRotateBudget(r dmRotationBudgetReservation) {
+	if r.status != dmRotationBudgetReserved || h.redis == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	if err := releaseDMRotateBudgetScript.Run(ctx, h.redis, []string{r.key}).Err(); err != nil {
+		h.log.Warn("dm rotation budget release failed", "error", err)
+	}
 }
 
 func (h *Handler) rollbackDMRotationTx(tx *sql.Tx) {
