@@ -158,7 +158,7 @@ export const LAYOUTS = {
     ['rsk_public_keys', A(P97, 1, 4)], ['cak_public_keys', A(P97, 1, 4)], ['operator_public_keys', A(P97, 0, 4)],
     ['authority_tls_keys', A(P97, 1, 8)], ['cp_tls_pins', A(D48, 1, 8)], ['not_before_ms', U],
     ['not_after_ms', U], ['scope', A(E(...SCOPE), 1, 16)], ['accepted_versions', A(S(4, 'version'), 1, 8)],
-    ['tau_ms', U], ['delta_ms', U], ['g_ms', U], ['cutover_at_ms', U]],
+    ['tau_ms', U], ['delta_ms', U], ['g_ms', U], ['cutover_at_ms', U], ['required_caps', A(S(32, 'cap'), 0, 4)]],
   succession: [['realm_id', S36], ['prev_root_gen', U], ['new_root_gen', U], ['new_primary_a', P97],
     ['new_primary_b', P97], ['new_recovery_a', P97], ['new_recovery_b', P97]],
   anchors: [['realm_id', S36], ['primary_a', P97], ['primary_b', P97], ['recovery_a', P97], ['recovery_b', P97]],
@@ -288,6 +288,7 @@ const exact = (s, n) => {
 // (webcrypto); decode checks it, encode checks the shape.
 const STRCHK = {
   version: (s) => { if (!/^[1-9][0-9]{0,3}$/.test(s)) throw new Malformed('version'); },
+  cap: (s) => { if (!/^[a-z0-9][a-z0-9._-]{0,31}$/.test(s)) throw new Malformed('capability'); },
   legacyRow: (s) => { const p = parts(s, 2); if (!isUUID(p[0])) throw new Malformed('legacy row'); exact(p[1], 48); },
   seqRec: (s) => { const p = parts(s, 2); exact(p[0], 48); if (p[1] !== '') exact(p[1], 48); },
   rootRec: (s) => {
@@ -738,6 +739,7 @@ async function devString(mature) {
 const GEN = {
   dev: (max) => devString(max ? MAX_SAFE : 1),
   version: async (max, i) => String(max ? 1000 + i : 1 + i),
+  cap: async (max, i) => (max ? String(i).padStart(32, 'a') : `cap${i}`),
   legacyRow: async (_max, i) => `${String(i).padStart(8, '0')}-0000-4000-8000-${String(i).padStart(12, '0')}.${b64e(rnd(48))}`,
   seqRec: async (max) => `${b64e(rnd(48))}.${max ? b64e(rnd(48)) : ''}`,
   rootRec: async (max) => `${b64e(rnd(48))}.${b64e(await nextPoint())}.${max ? 'continuity' : 'initial'}`,
@@ -1012,6 +1014,14 @@ async function arraysAndEvidence(ctx) {
   await ctx.neg('neg/delegation/version-0', 'delegation', encodeRaw('delegation', dv, { accepted_versions: '["0"]' }));
   await ctx.neg('neg/delegation/version-10000', 'delegation', encodeRaw('delegation', dv, { accepted_versions: '["10000"]' }));
   await ctx.neg('neg/delegation/scope-device-status', 'delegation', encodeRaw('delegation', dv, { scope: '["device-status"]' }));
+  // required_caps (§4.7): a<s≤32 matching [a-z0-9][a-z0-9._-]{0,31}>[0..4].
+  await ctx.pos('pos/delegation/required-caps-grammar', 'delegation',
+    encode('delegation', { ...dv, required_caps: ['a', 'b.c', 'd-e', 'f_g9'] }));
+  for (const [name, caps] of [['over-count', '["a","b","c","d","e"]'], ['33-chars', `["${'a'.repeat(33)}"]`],
+    ['uppercase', '["Upgrade"]'], ['leading-dot', '[".a"]'], ['empty-string', '[""]'], ['unsorted', '["b","a"]'],
+    ['duplicate', '["a","a"]']]) {
+    await ctx.neg(`neg/delegation/required-caps-${name}`, 'delegation', encodeRaw('delegation', dv, { required_caps: caps }));
+  }
   const ev = await buildValues('cp-evidence', TYPICAL);
   await ctx.pos('pos/cp-evidence/all-14-factors', 'cp-evidence', encode('cp-evidence', { ...ev, factors: [...FACTORS] }));
   await ctx.neg('neg/cp-evidence/backup-email-recovery', 'cp-evidence', encodeRaw('cp-evidence', ev, { factors: '["backup-email-recovery"]' }));
@@ -1547,7 +1557,7 @@ export const VERDICT = Object.fromEntries([
     'chain_gap', 'head_mismatch', 'status_future', 'absent_unpinned', 'absent_after_cutover', 'absent_after_enrolled',
     'delegation_window', 'out_of_scope', 'status_superseded', 'realm_mismatch', 'device_status_mismatch', 'device_gap',
     'device_fork', 'device_rule', 'wrap_invalid'].map((r) => [r, 'withhold']),
-  ['trust_halt', 'halt'], ['sender_side', 'refuse-op'],
+  ['trust_halt', 'halt'], ['sender_side', 'refuse-op'], ['upgrade_required', 'refuse-op'],
 ]);
 
 export const A2_TYPES = ['chain', 'bundle-verify', 'device-ledger', 'device-wrap-open', 'apply-device-op', 'normalize',
@@ -1622,7 +1632,7 @@ export class Realm {
       cp_tls_pins: o.pins ?? [rnd(48)],
       not_before_ms: o.nb ?? T0 - DAY, not_after_ms: o.na ?? T0 + 180 * DAY, scope: o.scope ?? [...SCOPE],
       accepted_versions: ['1'], tau_ms: o.tau ?? TAU, delta_ms: o.delta ?? DELTA, g_ms: o.g ?? GRACE,
-      cutover_at_ms: o.cutover ?? 0, ...(o.v ?? {}) };
+      cutover_at_ms: o.cutover ?? 0, required_caps: o.caps ?? [], ...(o.v ?? {}) };
     const msg = encode('delegation', v);
     const g = o.keys ?? this.gens[gen];
     const signed = encode('signed', { type: 'delegation', msg, sig_a: await wSign(o.signA ?? g.A, msg),
@@ -3031,6 +3041,15 @@ async function trustVectors(ctx) {
     const b = await enrolled();
     await b.r.delegate({ serial: 2, ...(await mk()) });
     await chainVec(ctx, `trust/key-separation/${name}`, b, 'delegation_unknown', { from: 1 });
+  }
+  // required_caps (§4.7): a v1 verifier knows no capability, so a status under
+  // a delegation that lists one refuses a new secret; history still reads.
+  for (const [name, caps, reason, use] of [['required-caps-empty', [], 'ok', 'new-secret'],
+    ['required-caps-unknown', ['x'], 'upgrade_required', 'new-secret'],
+    ['required-caps-unknown-history', ['x'], 'ok', 'history']]) {
+    const b = await enrolled();
+    await b.r.delegate({ serial: 2, caps });
+    await chainVec(ctx, `trust/${name}`, b, reason, { from: 1, use });
   }
   a = await enrolled();
   await a.r.delegate({ serial: 2, rsk: a.r.dels[0].rsk });

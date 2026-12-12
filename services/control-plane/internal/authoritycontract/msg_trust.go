@@ -23,7 +23,27 @@ func checkVersion(s string) error {
 	return nil
 }
 
-// Delegation is `delegation` (20), dual-signed by primaries A and B (LD-3).
+// checkCap is required_caps' item rule (§4.7): [a-z0-9][a-z0-9._-]{0,31}.
+// kStr(32) bounds the length.
+func checkCap(s string) error {
+	if len(s) == 0 || !capChar(s[0], false) {
+		return malformed("capability")
+	}
+	for i := 1; i < len(s); i++ {
+		if !capChar(s[i], true) {
+			return malformed("capability")
+		}
+	}
+	return nil
+}
+
+func capChar(c byte, inner bool) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (inner && (c == '.' || c == '_' || c == '-'))
+}
+
+// Delegation is `delegation` (21), dual-signed by primaries A and B (LD-3).
+// RequiredCaps (#20) names the capabilities a verifier must hold to seal a
+// new secret under it; a v1 verifier holds none, and a v1 writer sets [].
 type Delegation struct {
 	RealmID                                                                       string
 	Serial, MinValidSerial, ProductRootGen                                        uint64
@@ -31,6 +51,7 @@ type Delegation struct {
 	NotBeforeMs, NotAfterMs                                                       uint64
 	Scope, AcceptedVersions                                                       []string
 	TauMs, DeltaMs, GMs, CutoverAtMs                                              uint64
+	RequiredCaps                                                                  []string
 }
 
 func (m *Delegation) spec() (string, []field) {
@@ -52,6 +73,7 @@ func (m *Delegation) spec() (string, []field) {
 		{"delta_ms", kU, &m.DeltaMs},                                                        // 17
 		{"g_ms", kU, &m.GMs},                                                                // 18
 		{"cutover_at_ms", kU, &m.CutoverAtMs},                                               // 19
+		{"required_caps", kA(kStr(32).withStr(checkCap), 0, 4), &m.RequiredCaps},            // 20
 	}
 }
 

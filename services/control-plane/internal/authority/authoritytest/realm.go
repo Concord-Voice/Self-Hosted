@@ -150,7 +150,7 @@ func NewRealm(t testing.TB, opts ...RealmOption) *Realm {
 		OperatorPublicKeys: [][]byte{Point(r.Operator)}, AuthorityTLSKeys: [][]byte{Point(r.TLSKey)},
 		CPTLSPins: [][]byte{cpPin}, NotBeforeMs: now - 3_600_000,
 		NotAfterMs: now - 3_600_000 + 180*86_400_000, Scope: allScope(), AcceptedVersions: []string{"1"},
-		TauMs: 600_000, DeltaMs: 900_000, GMs: 120_000}
+		TauMs: 600_000, DeltaMs: 900_000, GMs: 120_000, RequiredCaps: []string{}}
 	for _, o := range opts {
 		o(&d)
 	}

@@ -487,7 +487,7 @@ func readSpec(path string) ([]byte, ac.Delegation, error) {
 	d := ac.Delegation{RealmID: s.RealmID, Serial: s.Serial, MinValidSerial: s.MinValidSerial,
 		ProductRootGen: s.ProductRootGen, NotBeforeMs: s.NotBeforeMs, NotAfterMs: s.NotAfterMs,
 		Scope: s.Scope, AcceptedVersions: s.AcceptedVersions, TauMs: s.TauMs, DeltaMs: s.DeltaMs, GMs: s.GMs,
-		CutoverAtMs: s.CutoverAtMs}
+		CutoverAtMs: s.CutoverAtMs, RequiredCaps: []string{}} // a v1 delegation lists no capability
 	for _, f := range []struct {
 		name string
 		in   []string

@@ -168,6 +168,9 @@ func verifyStatus(t *Trust, hw HighWater, head ChainHead, signed []byte, mem Acc
 	if r != ReasonOK {
 		return VerifiedStatus{Reason: r}, hw, r
 	}
+	if r := capsReason(a.d, use); r != ReasonOK {
+		return VerifiedStatus{Reason: r}, hw, r
+	}
 	st, hp := a.st, a.hp
 	if r := freshness(st, a.d, nowMs, use); r != ReasonOK {
 		return VerifiedStatus{Reason: r}, hw, r
@@ -212,6 +215,16 @@ func (v *VerifiedStatus) seal(use Use) {
 	}
 	v.wrap = &wrapTarget{ek: slices.Clone(v.ekSPKI), pin: slices.Clone(v.Pin),
 		served: v.continuity || v.Status.State == StateAbsent}
+}
+
+// capsReason is required_caps on the delegation T6 selected (§4.7): a v1
+// verifier knows no capability, so a delegation that lists any refuses a new
+// secret (upgrade_required). History does not seal, so it still reads.
+func capsReason(d Delegation, use Use) Reason {
+	if use == UseNewSecret && len(d.RequiredCaps) > 0 {
+		return ReasonUpgradeRequired
+	}
+	return ReasonOK
 }
 
 // olderThanTau is τ freshness (DoR:919): as_of more than d's tau_ms before now.
