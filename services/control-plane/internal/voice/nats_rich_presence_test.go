@@ -3451,22 +3451,83 @@ func assertServerJoinedBroadcast(
 	return true
 }
 
-func TestServerVoiceMetadataFailureRollsBackMutation(t *testing.T) {
+func TestHandleJoined_LegacyServerMetadataFailureRollsBackWithoutBroadcast(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
-	user := ts.CreateTestUser(t, "voice_metadata_failure")
-	serverID := ts.CreateTestServer(t, user.ID, "Voice metadata failure")
-	channelID := ts.CreateVoiceChannel(t, serverID, "voice")
 	hook, db := stmthook.Open(t)
-	sub := voice.NewNATSSubscriber(db, logger.New("test"), ts.Hub, nil, ts.Redis, nil, nil)
+	sub := newTestSubscriberWithVoiceDB(ts, db)
+	user := ts.CreateTestUser(t, "voice_metadata_failure")
+	viewer := ts.CreateTestUser(t, "voice_metadata_viewer")
+	serverID := ts.CreateTestServer(t, user.ID, "Voice metadata failure")
+	ts.AddMemberToServer(t, serverID, viewer.ID, "member")
+	channelID := ts.CreateVoiceChannel(t, serverID, "voice")
+	conn := connectVoiceWireClient(t, ts, viewer)
+	subscribeVoiceWireServer(t, conn, serverID)
+
 	fault := errors.New("injected metadata query failure")
 	hook.Arm([]string{"WITH prior_target AS MATERIALIZED", "LEFT JOIN server_members sm"}, nil, fault)
-	resultApplied, applied, err := sub.MutateServerVoiceParticipantForTest(t.Context(),
-		uuid.MustParse(serverID), uuid.MustParse(channelID), uuid.MustParse(user.ID), time.Now().UTC())
-	require.ErrorIs(t, err, fault)
-	require.ErrorContains(t, err, "load server voice participant broadcast metadata")
-	require.False(t, resultApplied)
-	require.False(t, applied)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": channelID, "userId": user.ID, "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+	}))
+
+	seen, _ := hook.Report()
+	require.Equal(t, 2, seen, "expected the move query followed by the metadata query")
 	require.False(t, voiceParticipantExists(t, ts.DB, channelID, user.ID))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, _, err := conn.ReadMessage()
+	var closeErr *gorillaWS.CloseError
+	require.ErrorAs(t, err, &closeErr)
+	require.Equal(t, gorillaWS.CloseAbnormalClosure, closeErr.Code)
+}
+
+func TestHandleJoined_LegacyServerCommitFailureDoesNotBroadcast(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+	sender := ts.CreateTestUser(t, "voice_commit_failure_sender")
+	viewer := ts.CreateTestUser(t, "voice_commit_failure_viewer")
+	serverID := ts.CreateTestServer(t, sender.ID, "Voice commit failure")
+	ts.AddMemberToServer(t, serverID, viewer.ID, "member")
+	channelID := ts.CreateVoiceChannel(t, serverID, "voice")
+	_, err := ts.DB.Exec(
+		`INSERT INTO user_presence_settings
+			(user_id, master_enabled, server_voice_tier, server_voice_show_details)
+		VALUES ($1, TRUE, $2, TRUE)`,
+		sender.ID, presence.TierServers,
+	)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`
+		CREATE FUNCTION test_fail_legacy_voice_join_commit() RETURNS trigger AS $$
+		BEGIN
+			RAISE EXCEPTION 'simulated legacy voice join commit failure';
+		END;
+		$$ LANGUAGE plpgsql;
+		CREATE CONSTRAINT TRIGGER test_fail_legacy_voice_join_commit
+			AFTER INSERT OR UPDATE ON voice_participants
+			DEFERRABLE INITIALLY DEFERRED
+			FOR EACH ROW EXECUTE FUNCTION test_fail_legacy_voice_join_commit();
+	`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = ts.DB.Exec(`
+			DROP TRIGGER IF EXISTS test_fail_legacy_voice_join_commit ON voice_participants;
+			DROP FUNCTION IF EXISTS test_fail_legacy_voice_join_commit();
+		`)
+	})
+	conn := connectVoiceWireClient(t, ts, viewer)
+	subscribeVoiceWireServer(t, conn, serverID)
+
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": channelID,
+		"userId":    sender.ID,
+		"username":  "legacy_event_name",
+		"timestamp": time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano),
+	}))
+
+	require.False(t, voiceParticipantExists(t, ts.DB, channelID, sender.ID))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, _, err = conn.ReadMessage()
+	var closeErr *gorillaWS.CloseError
+	require.ErrorAs(t, err, &closeErr)
+	require.Equal(t, gorillaWS.CloseAbnormalClosure, closeErr.Code)
 }
 
 func TestHandleHeartbeat_PrivateCallRestorationBroadcastsAuthoritativeBase(t *testing.T) {

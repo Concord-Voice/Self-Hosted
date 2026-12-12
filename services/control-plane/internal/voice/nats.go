@@ -8937,7 +8937,11 @@ func (s *NATSSubscriber) applyServerHeartbeatParticipant(
 		_, mutationErr = s.applyServerVoiceParticipantMutation(
 			serverID, channelID, config.previous.scope, config.previous.serverID, config.previous.exists, applyMutation,
 		)
-		if mutationErr == nil && mutationApplied {
+		if mutationErr != nil {
+			mutationResult = serverVoiceMutationResult{}
+			return false, mutationErr
+		}
+		if mutationApplied {
 			mutationResult, mutationErr = s.finishServerVoiceParticipantUpsert(
 				mutationCtx, channelID, participantID, eventAt, mutationResult, claimStatus,
 			)

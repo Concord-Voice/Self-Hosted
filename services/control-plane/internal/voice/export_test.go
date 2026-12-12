@@ -229,6 +229,7 @@ func (s *NATSSubscriber) RunVoiceLifecycleMutationForTest(
 }
 
 // UpsertServerVoiceParticipantForTest exposes the atomic move for integration tests.
+// It intentionally takes no server ID, so it skips broadcast metadata hydration.
 func (s *NATSSubscriber) UpsertServerVoiceParticipantForTest(
 	ctx context.Context,
 	channelID, senderID uuid.UUID,
@@ -243,14 +244,6 @@ func (s *NATSSubscriber) UpsertServerVoiceParticipantForTest(
 		Duplicate:              result.duplicate,
 		ReplayMissing:          result.replayMissing,
 	}, err
-}
-
-// MutateServerVoiceParticipantForTest reports both mutation and transaction outcomes.
-func (s *NATSSubscriber) MutateServerVoiceParticipantForTest(
-	ctx context.Context, serverID, channelID, userID uuid.UUID, eventAt time.Time,
-) (bool, bool, error) {
-	result, applied, _, err := s.mutateServerVoiceParticipant(ctx, serverID, channelID, userID, eventAt, nil, false)
-	return result.applied, applied, err
 }
 
 // LoadServerVoiceMutationReplayForTest exposes strict replay decoding errors.
