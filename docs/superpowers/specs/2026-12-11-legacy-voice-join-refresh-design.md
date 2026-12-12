@@ -1,7 +1,7 @@
 # Legacy Server Voice Join Metadata Refresh
 
-**Date** 2026-12-11  
-**Slug** `legacy-voice-join-refresh`  
+**Date** 2026-12-11
+**Slug** `legacy-voice-join-refresh`
 **Repositories** Desktop and Self-Hosted. Hosted receives the server work by mirror.
 
 ## Compatibility contract
