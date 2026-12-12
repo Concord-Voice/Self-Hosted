@@ -190,7 +190,8 @@ openssl pkey -in "$EXPORT/recovery-a.p8" -passin pass:wrong-passphrase -noout 2>
 python3 - "$AUTH/ceremony/delegation-1.json" "$(hex384 rsk)" "$(hex384 cp-tls-key.pin)" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["scope"] == sorted(d["scope"]) and len(d["scope"]) == 15
+assert d["scope"] == sorted(d["scope"]) and len(d["scope"]) == 14
+assert "enroll_existing" not in d["scope"] and "status" in d["scope"]
 assert d["not_after_ms"] - d["not_before_ms"] == 15552000000
 assert d["rsk_public_keys"][0].startswith("04" + sys.argv[2])
 assert d["cp_tls_pins"] == [sys.argv[3]]
@@ -198,7 +199,7 @@ assert (d["serial"], d["min_valid_serial"], d["product_root_gen"]) == (1, 1, 0)
 assert (d["tau_ms"], d["delta_ms"], d["g_ms"]) == (600000, 259200000, 900000)
 PY
 spec_rc=$?
-if [[ $spec_rc -eq 0 ]]; then pass "the first delegation carries the keys, the full scope and 180 days"
+if [[ $spec_rc -eq 0 ]]; then pass "the first delegation carries the keys, the granted scope and 180 days"
 else fail "the first delegation spec is wrong"
 fi
 
@@ -545,6 +546,52 @@ elif grep -q "sign-delegation failed" "$ROOT/out" && grep -q "remove $AUTH, any 
   pass "a failed signature stops before the database, naming what to remove"
 else
   fail "a failed signature: $(cat "$ROOT/out")"
+fi
+
+# ── renew on a realm set up before enroll_existing was withheld ───────
+# A 0.4.x realm lists all 15 values; renew keeps the 14 this release grants.
+fixture
+run_init "$good" --export-dir "$EXPORT" || fail "legacy-realm init: $(cat "$ROOT/out")"
+python3 - "$AUTH/ceremony/delegation-1.json" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+d["scope"] = sorted(d["scope"] + ["enroll_existing"])
+json.dump(d, open(p, "w"), separators=(",", ":"))
+PY
+: >"$CALLS"; docker_set SALT=7
+if VERB=renew run_init ''; then
+  python3 - "$AUTH/ceremony/delegation-1.json" "$AUTH/ceremony/delegation-2.json" <<'PY'
+import json, sys
+old, new = (json.load(open(p))["scope"] for p in sys.argv[1:])
+assert "enroll_existing" in old and "enroll_existing" not in new
+assert new == sorted(new) and new == [s for s in old if s != "enroll_existing"]
+PY
+  scope_rc=$?
+  [[ $scope_rc -eq 0 ]] && grep -qF 'Delegation 2 no longer grants enroll_existing.' "$ROOT/out" \
+    && pass "renew drops enroll_existing from a realm that lists it, and says so" \
+    || fail "renew kept a withheld op: $(cat "$AUTH/ceremony/delegation-2.json"; cat "$ROOT/out")"
+else
+  fail "renew of a legacy realm failed: $(cat "$ROOT/out")"
+fi
+
+# renew never adds a value the current delegation leaves out.
+python3 - "$AUTH/ceremony/delegation-2.json" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+d["scope"].remove("suspend")
+json.dump(d, open(p, "w"), separators=(",", ":"))
+PY
+: >"$CALLS"; docker_set SALT=8
+if VERB=renew run_init ''; then
+  python3 - "$AUTH/ceremony/delegation-3.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))["scope"]
+assert "suspend" not in s and "enroll_existing" not in s and len(s) == 13
+PY
+  widen_rc=$?
+  [[ $widen_rc -eq 0 ]] && pass "renew does not widen the scope" || fail "renew widened: $(cat "$AUTH/ceremony/delegation-3.json")"
+else
+  fail "renew of a narrowed realm failed: $(cat "$ROOT/out")"
 fi
 
 echo "failures: $fails"
