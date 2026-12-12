@@ -257,14 +257,21 @@ func TestPinnedAnchorFromKeyHandshakePassesOnBothEnds(t *testing.T) {
 
 // The authority link offers only the hybrid group: a peer limited to a
 // classical group fails the handshake on both ends rather than downgrade.
+// noSharedGroup reports that a handshake failed for want of a shared key
+// exchange group: the server names it, and the client sees the alert.
+func noSharedGroup(serr, cerr error) bool {
+	return (serr != nil && strings.Contains(serr.Error(), "no key exchanges supported by both client and server")) ||
+		(cerr != nil && strings.Contains(cerr.Error(), "tls: handshake failure"))
+}
+
 func TestClassicalOnlyPeerIsRefused(t *testing.T) {
 	t.Run("classical-only client", func(t *testing.T) {
 		p := newPair(t)
 		cli := p.cli.Clone()
 		cli.CurvePreferences = []tls.CurveID{tls.CurveP384}
 		_, _, serr, cerr := handshake(t, p.srv, cli)
-		if serr == nil || cerr == nil {
-			t.Fatalf("server %v, client %v: want both to fail", serr, cerr)
+		if serr == nil || cerr == nil || !noSharedGroup(serr, cerr) {
+			t.Fatalf("server %v, client %v: want both to fail for want of a shared group", serr, cerr)
 		}
 	})
 	t.Run("classical-only server", func(t *testing.T) {
@@ -272,10 +279,21 @@ func TestClassicalOnlyPeerIsRefused(t *testing.T) {
 		srv := p.srv.Clone()
 		srv.CurvePreferences = []tls.CurveID{tls.CurveP384}
 		_, _, serr, cerr := handshake(t, srv, p.cli)
-		if serr == nil || cerr == nil {
-			t.Fatalf("server %v, client %v: want both to fail", serr, cerr)
+		if serr == nil || cerr == nil || !noSharedGroup(serr, cerr) {
+			t.Fatalf("server %v, client %v: want both to fail for want of a shared group", serr, cerr)
 		}
 	})
+}
+
+// TestConfigsDoNotShareTheGroupsSlice: each config gets its own copy of
+// the group list, so a caller that edits one in place changes no other.
+func TestConfigsDoNotShareTheGroupsSlice(t *testing.T) {
+	p := newPair(t)
+	p.srv.CurvePreferences[0] = tls.CurveP384
+	q := newPair(t)
+	if q.cli.CurvePreferences[0] != tls.SecP384r1MLKEM1024 || q.srv.CurvePreferences[0] != tls.SecP384r1MLKEM1024 {
+		t.Fatalf("an in-place edit of one config reached the shared groups: %v", q.srv.CurvePreferences)
+	}
 }
 
 func TestOnlyHybridGroupOffered(t *testing.T) {

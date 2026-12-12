@@ -16,6 +16,7 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"math/big"
+	"slices"
 	"time"
 
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
@@ -124,7 +125,7 @@ func Pin(c *x509.Certificate) []byte {
 }
 
 func base(cert tls.Certificate) *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: groups,
+	return &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: slices.Clone(groups),
 		Certificates: []tls.Certificate{cert}, NextProtos: alpn}
 }
 
