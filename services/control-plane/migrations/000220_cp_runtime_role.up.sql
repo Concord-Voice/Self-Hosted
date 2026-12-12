@@ -23,7 +23,7 @@ DECLARE
     found oid;
     note text;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['concord_rt_' || md5(current_database()), 'concord_app_' || md5(current_database())] LOOP
+    FOREACH r IN ARRAY ARRAY['concord_rt_' || md5(current_database()), 'concord_app_' || md5(current_database()), 'concord_admin_rt_' || md5(current_database())] LOOP
         SELECT oid, shobj_description(oid, 'pg_authid') INTO found, note
         FROM pg_roles WHERE rolname = r;
         IF found IS NULL THEN
@@ -39,40 +39,60 @@ BEGIN
             EXECUTE format('ALTER ROLE %I NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', r);
         END IF;
     END LOOP;
-    -- The group never logs in.
+    -- The group and the audit role never log in.
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'concord_rt_' || md5(current_database()) AND rolcanlogin) THEN
         EXECUTE format('ALTER ROLE %I NOLOGIN', 'concord_rt_' || md5(current_database()));
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'concord_admin_rt_' || md5(current_database()) AND rolcanlogin) THEN
+        EXECUTE format('ALTER ROLE %I NOLOGIN', 'concord_admin_rt_' || md5(current_database()));
     END IF;
 END
 $$;
 
--- Memberships. The audit path (SET LOCAL ROLE concord_admin_rt) works through
--- the chain login role -> runtime group -> concord_admin_rt, by SET only.
+-- The audit role. 000077's concord_admin_rt is one role for the whole cluster,
+-- so a runtime that could SET it would reach every database's admin tables.
+-- The audit role concord_admin_rt_<md5> holds 000077's grants in this database
+-- only, and the control plane adopts it with SET LOCAL ROLE (internal/admin).
+DO $$
+DECLARE
+    adm text := 'concord_admin_rt_' || md5(current_database());
+BEGIN
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON admin_users TO %I', adm);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON admin_webauthn_credentials TO %I', adm);
+    EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE admin_audit_log_id_seq TO %I', adm);
+    EXECUTE format('GRANT SELECT, INSERT ON admin_audit_log TO %I', adm);
+END
+$$;
+
+-- Memberships. The audit path works through the chain login role -> runtime
+-- group -> audit role, by SET only. The owner keeps SET on the audit role so
+-- a control plane that still runs as the owner can adopt it.
 DO $$
 DECLARE
     rt text := 'concord_rt_' || md5(current_database());
     app text := 'concord_app_' || md5(current_database());
+    adm text := 'concord_admin_rt_' || md5(current_database());
 BEGIN
     EXECUTE format('GRANT %I TO %I WITH INHERIT TRUE, SET TRUE', rt, app);
-    EXECUTE format('GRANT concord_admin_rt TO %I WITH INHERIT FALSE, SET TRUE', rt);
+    EXECUTE format('GRANT %I TO %I WITH INHERIT FALSE, SET TRUE', adm, rt);
+    EXECUTE format('GRANT %I TO %I WITH INHERIT FALSE, SET TRUE', adm, current_user);
 END
 $$;
 
--- Membership and reach checks, in both directions. The two roles and
--- concord_admin_rt may be members of nothing but the two edges above, each
--- granted once and without ADMIN OPTION, so the login role reaches exactly
--- {login role, runtime group, concord_admin_rt} (predefined roles count as
--- any other role). No other role may be a member of the runtime group or the
--- login role. concord_admin_rt (000077) is shared by the cluster, so its
--- members may be this database's runtime group, the owner that 000077 granted
--- it to, and the runtime group of another database: a role named
--- concord_rt_<md5(name)> that carries the marker for that same name and
--- cannot log in. The two roles hold no privilege on any other database.
+-- Membership and reach checks, in both directions. The three roles may be
+-- members of nothing but the edges above, each granted once and without
+-- ADMIN OPTION, so the login role reaches exactly {login role, runtime group,
+-- audit role} (predefined roles count as any other role). No other role may be
+-- a member of the runtime group or the login role, and the audit role has no
+-- member but the runtime group and the owner. No other database's role is
+-- accepted anywhere: the audit role is per database, so a peer database's
+-- runtime never reaches this database's admin tables. The three roles hold no
+-- privilege on any other database.
 DO $$
 DECLARE
     app oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_app_' || md5(current_database()));
     rt oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_rt_' || md5(current_database()));
-    adm oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_admin_rt');
+    adm oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_admin_rt_' || md5(current_database()));
     owner_role oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
 BEGIN
     IF EXISTS (
@@ -81,16 +101,11 @@ BEGIN
           AND NOT ((member = app AND roleid = rt AND inherit_option AND set_option AND NOT admin_option)
                 OR (member = rt AND roleid = adm AND NOT inherit_option AND set_option AND NOT admin_option))
     ) OR EXISTS (
-        SELECT 1 FROM pg_auth_members m
-        WHERE m.roleid = adm AND m.member NOT IN (rt, owner_role)
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_roles g
-              WHERE g.oid = m.member AND NOT g.rolcanlogin
-                AND shobj_description(g.oid, 'pg_authid') LIKE 'concord-cp-runtime:%'
-                AND g.rolname = 'concord_rt_' || md5(substr(shobj_description(g.oid, 'pg_authid'), 20)))
+        SELECT 1 FROM pg_auth_members
+        WHERE roleid = adm AND member NOT IN (rt, owner_role)
     ) OR EXISTS (
         SELECT 1 FROM pg_database d, aclexplode(d.datacl) a
-        WHERE d.datname <> current_database() AND a.grantee IN (app, rt)
+        WHERE d.datname <> current_database() AND a.grantee IN (app, rt, adm)
     ) OR (SELECT count(*) FROM pg_auth_members WHERE member = app) <> 1
       OR (SELECT count(*) FROM pg_auth_members WHERE member = rt) <> 1 THEN
         RAISE EXCEPTION 'runtime role memberships or reach are not the expected set'
@@ -153,8 +168,8 @@ $$;
 -- Carve-outs (the complete list). The runtime keeps SELECT on each table.
 -- * schema_migrations: a writer that lowers the recorded version would make
 --   the owner replay up-files.
--- * admin_audit_log: append-only through SET LOCAL ROLE concord_admin_rt
---   (000077), so the group itself writes nothing.
+-- * admin_audit_log: append-only through SET LOCAL ROLE on the audit role,
+--   so the group itself writes nothing.
 -- * Owner-operated state: the message ID quota and reservation settings
 --   (000206, 000208, 000215), written only by owner-operated functions, the
 --   backfill tool and the charge trigger below; the account-guard activation
@@ -202,7 +217,7 @@ DECLARE
     r text;
     t text;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['concord_app_' || md5(current_database()), 'concord_rt_' || md5(current_database()), 'concord_admin_rt'] LOOP
+    FOREACH r IN ARRAY ARRAY['concord_app_' || md5(current_database()), 'concord_rt_' || md5(current_database()), 'concord_admin_rt_' || md5(current_database())] LOOP
         FOREACH t IN ARRAY ARRAY[
             'schema_migrations',
             'accountguard_state',
@@ -246,7 +261,7 @@ DO $$
 DECLARE
     r text;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['concord_app_' || md5(current_database()), 'concord_rt_' || md5(current_database()), 'concord_admin_rt'] LOOP
+    FOREACH r IN ARRAY ARRAY['concord_app_' || md5(current_database()), 'concord_rt_' || md5(current_database()), 'concord_admin_rt_' || md5(current_database())] LOOP
         IF has_function_privilege(r, 'pg_catalog.lo_creat(integer)', 'EXECUTE')
            OR has_function_privilege(r, 'pg_catalog.lo_create(oid)', 'EXECUTE')
            OR has_function_privilege(r, 'pg_catalog.lo_from_bytea(oid, bytea)', 'EXECUTE') THEN

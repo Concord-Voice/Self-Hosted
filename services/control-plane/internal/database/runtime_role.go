@@ -13,7 +13,8 @@ import (
 // "concord" they are always concord_rt_5b0ffbd3218541ee7a1587fcc6de565a and
 // concord_app_5b0ffbd3218541ee7a1587fcc6de565a. The deploy tooling builds
 // the runtime DSN and the login-role ensure step from login, never from a
-// fixed name.
+// fixed name. The audit role concord_admin_rt_<md5> follows the same rule
+// and is derived in SQL by internal/admin.
 func RuntimeRoleNames(dbName string) (group, login string) {
 	sum := md5.Sum([]byte(dbName)) // #nosec G401 -- role name derivation only
 	suffix := hex.EncodeToString(sum[:])

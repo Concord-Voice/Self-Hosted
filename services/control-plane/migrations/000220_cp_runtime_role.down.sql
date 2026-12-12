@@ -1,7 +1,7 @@
 -- 000220 down: drop the wrappers and default privileges and revoke the runtime
--- grants. The roles are per database (concord_rt_<md5>, concord_app_<md5>),
--- and each is dropped only when it carries this database's marker and no
--- other database depends on it. The login role is kept while it has LOGIN
+-- grants. The roles are per database (concord_rt_<md5>, concord_app_<md5>,
+-- concord_admin_rt_<md5>), and each is dropped only when it carries this
+-- database's marker and no other database depends on it. The login role is kept while it has LOGIN
 -- (the deploy tooling set it; this file never touches it).
 
 DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_disable();
@@ -22,7 +22,15 @@ DECLARE
     marker text := 'concord-cp-runtime:' || current_database();
     rt text := 'concord_rt_' || md5(current_database());
     app text := 'concord_app_' || md5(current_database());
+    adm text := 'concord_admin_rt_' || md5(current_database());
 BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = adm
+               AND shobj_description(oid, 'pg_authid') = marker) THEN
+        EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', adm);
+        EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', adm);
+        EXECUTE format('DROP ROLE %I', adm);
+    END IF;
+
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = rt) THEN
         EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public '
                        'REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM %I', rt);
@@ -32,12 +40,6 @@ BEGIN
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', rt);
         EXECUTE format('REVOKE ALL ON SCHEMA public FROM %I', rt);
         EXECUTE format('REVOKE ALL ON DATABASE %I FROM %I', current_database(), rt);
-        IF EXISTS (SELECT 1 FROM pg_auth_members m
-                   JOIN pg_roles r ON r.oid = m.roleid
-                   JOIN pg_roles g ON g.oid = m.member
-                   WHERE r.rolname = 'concord_admin_rt' AND g.rolname = rt) THEN
-            EXECUTE format('REVOKE concord_admin_rt FROM %I', rt);
-        END IF;
     END IF;
 
     IF EXISTS (SELECT 1 FROM pg_roles

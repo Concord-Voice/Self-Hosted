@@ -26,13 +26,15 @@ const (
 	AuditDenied = "denied"
 )
 
-// auditRole is the restricted Postgres role adopted per-transaction so the
+// auditRoleSQL adopts the restricted Postgres role per transaction so the
 // audit INSERT runs append-only: the role holds INSERT/SELECT on
 // admin_audit_log but NOT UPDATE/DELETE (migration 000077). Adopting it via
 // SET LOCAL ROLE makes append-only an ENFORCED Postgres guarantee, not just
-// app-layer intent. The constant name is fixed — do NOT parameterize it (it is
-// a SQL identifier, not a value; SET ROLE does not accept placeholders).
-const auditRole = "concord_admin_rt"
+// app-layer intent. Migration 000220 makes the role per database,
+// concord_admin_rt_<md5(database name)>, holding 000077's grants in this
+// database only, so the name is derived in SQL from current_database(). It
+// is never taken from input. set_config('role', ..., true) is SET LOCAL ROLE.
+const auditRoleSQL = `SELECT set_config('role', 'concord_admin_rt_' || md5(current_database()), true)`
 
 // AuditEvent is one append-only admin_audit_log entry (#1688). It records the
 // OUTCOME of a security-relevant admin action — never secrets, assertion bytes,
@@ -156,7 +158,7 @@ func (a *AuditLog) WriteWith(ctx context.Context, ev AuditEvent, before func(*sq
 	// Adopt the restricted role for the rest of this transaction. SET ROLE
 	// takes an identifier, not a bind parameter, so the role name is a fixed
 	// constant (never user input).
-	if _, err := tx.ExecContext(ctx, "SET LOCAL ROLE "+auditRole); err != nil {
+	if _, err := tx.ExecContext(ctx, auditRoleSQL); err != nil {
 		a.emitAuditWriteFailure(ctx)
 		return fmt.Errorf("%w: adopt audit role: %w", errAuditWrite, err)
 	}
