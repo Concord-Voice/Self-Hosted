@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000216)
+## Existing Migrations (000001–000220)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -329,6 +329,7 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000214 | billing_grace_settlements | Grace settlement outbox: one row per Stripe subscription that ended or is ending past due, with no FK. Records the settlement decision (`exit`, `void_post_grace`, `prorate_annual`, `none`) before any Stripe write; CHECKs pin the 7-day exit evidence and the decided/completed pairing. Backfills canceled Stripe rows as `origin = 'backfill'`. The down refuses while any row records a decision that wrote to Stripe, or a decision not yet completed. |
 | 000215 | message_id_quota_isolation | Adds dormant finite public/protected issuance pools and operator-only activation. Channel writes use a protected pool only when server and author bind to the same pool; DMs use the author binding. Activation snapshots legacy spend and seals the old shards. The down refuses after activation or staging. See the [operator procedure](../../../docs/design/message-id-reservation-baseline.md#isolated-issuance-pools-migration-000215). |
 | 000216 | voice_soft_presence | Adds nullable `disconnected_at` and `disconnect_expires_at` (`TIMESTAMPTZ`) columns, pair/order CHECK constraints, and partial reaper and self-lookup indexes to `voice_participants` and `dm_voice_participants` for 60-second DB-authoritative soft-presence disconnect grace. Single-transaction PG 16 DDL preserving `voice_participants -> dm_voice_participants` lock order; the down drops the indexes, constraints, and columns idempotently. |
+| 000220 | cp_runtime_role | Creates the NOLOGIN runtime group `concord_rt` and the login identity `concord_app` (no LOGIN or password: the deploy tooling sets them). Grants table read/write and sequence use to `concord_rt`, by default privileges for later objects, with `schema_migrations` and `admin_audit_log` writes carved out; revokes `CREATE` on `public` and the large-object creators from `PUBLIC`; adds four owner-owned `SECURITY DEFINER` wrappers for the operations metrics reader. Every check fails closed with `55000`. The down keeps `concord_app` while it has LOGIN or another database uses it. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
