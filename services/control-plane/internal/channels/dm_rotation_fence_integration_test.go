@@ -253,3 +253,30 @@ func TestRotateDMKey_FencedClaimDoesNotSpend(t *testing.T) {
 	assert.Equal(t, 10, g.budget(t))
 	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, g.ts, g.convID, g.member.ID))
 }
+
+// A participant with no encryption key cannot receive a wrap, so a successor
+// that waited for one would never complete. Completeness counts only keyed
+// participants, as the initial epoch already does.
+func TestFencedClaimSucceedsWithKeylessParticipant(t *testing.T) {
+	g := newFenceGroup(t, "fence-keyless")
+	keyless := g.ts.CreateTestUser(t, "fence-keyless-k")
+	_, err := g.ts.DB.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2)`, g.convID, keyless.ID)
+	require.NoError(t, err)
+	_, err = g.ts.DB.Exec(`DELETE FROM public_keys WHERE user_id = $1`, keyless.ID)
+	require.NoError(t, err)
+	g.fenceByDeparture(t)
+
+	code, body := g.claim(g.member, 2, g.ids(g.owner, g.member)...)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, g.ts, g.convID, g.owner.ID))
+	assert.Nil(t, dmKeyVersions(t, g.ts, g.convID, keyless.ID))
+}
+
+func TestClaimStillRefusedWhenKeyedParticipantOmitted(t *testing.T) {
+	g := newFenceGroup(t, "fence-keyed")
+	g.fenceByDeparture(t)
+	code, body := g.claim(g.member, 2, g.member.ID)
+	require.Equal(t, http.StatusBadRequest, code, body)
+	assert.Contains(t, body, `"missing":1`)
+	assert.Equal(t, []int{1}, dmKeyVersions(t, g.ts, g.convID, g.member.ID))
+}

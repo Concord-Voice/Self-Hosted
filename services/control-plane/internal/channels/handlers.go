@@ -5500,8 +5500,13 @@ func admitDMSuccessorClaimTx(ctx context.Context, tx *sql.Tx, conversationID, ac
 	if !holder {
 		return errDMEpochClaimNotHolder
 	}
-	rows, err := tx.QueryContext(ctx,
-		`SELECT user_id FROM dm_participants WHERE conversation_id = $1`, conversationID)
+	// Only participants with an encryption key can receive a wrap, so only
+	// they count toward completeness, as for the initial epoch. A keyless
+	// participant reaches the successor later through the pending queue.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT dp.user_id FROM dm_participants dp
+		WHERE dp.conversation_id = $1
+		  AND EXISTS (SELECT 1 FROM public_keys pk WHERE pk.user_id = dp.user_id)`, conversationID)
 	if err != nil {
 		return fmt.Errorf("read dm epoch claim participants: %w", err)
 	}
