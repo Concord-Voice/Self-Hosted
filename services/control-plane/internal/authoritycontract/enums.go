@@ -153,7 +153,7 @@ var (
 	signedTypes  = []string{"delegation", "device-status", "status", "succession"}
 	secretsOps   = []string{OpAddDevice, OpRotateEK, OpRotateRoot}
 	nodeRoles    = []string{"leader", "standby"}
-	ekAlgs       = []string{"rsa-oaep-4096-sha256"}
+	ekAlgs       = []string{EKAlgRSAOAEP4096}
 	refusalCodes = []string{string(RefusalAuthzOutOfWindow), string(RefusalDeviceKeyBound), string(RefusalDeviceLimit),
 		string(RefusalDeviceTooNew), string(RefusalDeviceUnknown), string(RefusalEKGeneration), string(RefusalEKMismatch),
 		string(RefusalEKReused), string(RefusalExpired), string(RefusalExpiryOutOfRange), string(RefusalHeld),

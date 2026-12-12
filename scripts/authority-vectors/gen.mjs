@@ -88,6 +88,8 @@ const opt = (k) => ({ ...k, empty: true });
 const INF = Infinity;
 const P97 = B(97, 'point');
 const EKSPKI = B(550, 'ekspki');
+// ek-binding's ek_public_key: up to 8 192 bytes; ek_alg chooses its length and parse (CROSS).
+const EKKEY = { t: 'b', upTo: 8192, chk: 'ekkey' };
 const DEV = S(319, 'dev');
 const D48 = B(48);
 const D48o = opt(B(48));
@@ -130,7 +132,7 @@ export const LAYOUTS = {
   sig: [['role', E(...ROLES)], ['digest', D48]],
   'legacy-ek-pop': [['realm_id', S36], ['account_id', S36], ['intent_digest', D48], ['legacy_ek_digest', D48]],
   'ek-binding': [['realm_id', S36], ['account_id', S36], ['root_digest', D48], ['ek_generation', U1],
-    ['ek_alg', E('rsa-oaep-4096-sha256')], ['ek_public_key', EKSPKI]],
+    ['ek_alg', E('rsa-oaep-4096-sha256')], ['ek_public_key', EKKEY]],
   'cp-authz': [['realm_id', S36], ['account_id', S36], ['request_id', S36V4], ['intent_digest', D48],
     ['actor', E(...ACTORS)], ['asserted_at_ms', U1], ['evidence_digest', D48]],
   'cp-evidence': [['request_id', S36V4], ['factors', A(E(...FACTORS), 0, 14)], ['mfa_enrolled', U01],
@@ -381,6 +383,10 @@ function writeValue(k, x, name) {
 // Cross-position rules the design of record names malformed and that read
 // only the message's own positions (the plan's A1 list).
 const CROSS = {
+  'ek-binding': (v) => {
+    if (v.ek_alg !== 'rsa-oaep-4096-sha256') throw new Malformed('ek_alg');
+    checkEkSpkiTemplate(v.ek_public_key);
+  },
   signed: (v) => {
     const want = utf8(`["${PREFIX}",1,"${v.type}",`);
     if (!equalBytes(v.msg.subarray(0, want.length), want)) throw new Malformed('signed type is not msg[2]');
@@ -753,7 +759,7 @@ async function sampleScalar(k, mode, i) {
     }
     case 'b': {
       if (k.chk === 'point') return nextPoint();
-      if (k.chk === 'ekspki') return (await ek()).spki;
+      if (k.chk === 'ekspki' || k.chk === 'ekkey') return (await ek()).spki;
       const cap = k.upTo ?? Math.max(...k.sizes);
       if (max) return rnd(cap);
       if (mode === 'typical' && k.hold) return typicalBytes(k.hold);
@@ -1042,6 +1048,13 @@ async function base64AndKeys(ctx) {
   for (const [n, b] of await badSpkis()) {
     await ctx.neg(`neg/ek-binding/spki-${n}`, 'ek-binding', encodeRaw('ek-binding', ekv, { ek_public_key: `"${b64e(b)}"` }));
   }
+  // ek_public_key is b≤8192, sized by ek_alg: an rsa-oaep-4096-sha256 key is the
+  // exact 550-byte SPKI, so a key at the position cap is malformed by the alg rule.
+  const ekPad = (n) => concat(ekv.ek_public_key, new Uint8Array(n - ekv.ek_public_key.length));
+  await ctx.neg('neg/ek-binding/rsa-key-at-position-cap', 'ek-binding',
+    encodeRaw('ek-binding', ekv, { ek_public_key: `"${b64e(ekPad(8192))}"` }));
+  await ctx.neg('neg/ek-binding/key-over-position-cap', 'ek-binding',
+    encodeRaw('ek-binding', ekv, { ek_public_key: `"${b64e(ekPad(8193))}"` }));
 
   const iv = await buildValues('intent', TYPICAL);
   await ctx.neg('neg/intent/request-id-v1', 'intent', encodeRaw('intent', iv, { request_id: '"6ba7b810-9dad-11d1-80b4-00c04fd430c8"' }));

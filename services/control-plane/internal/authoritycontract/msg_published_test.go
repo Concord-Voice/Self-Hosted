@@ -105,7 +105,7 @@ func TestPublishedLayoutsCarryNoDeviceField(t *testing.T) {
 // Every worst case fits each envelope position that carries it (§2.6).
 func TestPublishedFitTheirEnvelopePositions(t *testing.T) {
 	require.LessOrEqual(t, layoutMax(&Intent{}), 2048)     // bundle.intent, relay.intent
-	require.LessOrEqual(t, layoutMax(&EKBinding{}), 2048)  // bundle.ek_binding
+	require.LessOrEqual(t, layoutMax(&EKBinding{}), 12288) // bundle.ek_binding
 	require.LessOrEqual(t, layoutMax(&CPAuthz{}), 1024)    // bundle.cp_authz
 	require.LessOrEqual(t, layoutMax(&CPEvidence{}), 1024) // submit.cp_evidence
 	require.LessOrEqual(t, layoutMax(&Result{}), 4096)     // bundle.result
@@ -142,6 +142,9 @@ func publishedDocKind(k kind) string {
 		}
 		return fmt.Sprintf("u[%d..%d]", k.minU, k.maxU)
 	case tagBytes:
+		if len(k.sizes) == 0 && k.upTo != 0 && k.binChk == nil && !k.empty {
+			return fmt.Sprintf("b≤%d", k.upTo)
+		}
 		if len(k.sizes) != 1 || k.upTo != 0 {
 			return fmt.Sprintf("b?%v≤%d", k.sizes, k.upTo)
 		}
@@ -200,7 +203,7 @@ var publishedDocLayouts = []struct {
 	}},
 	{&EKBinding{}, 9, []publishedDocRow{
 		{"realm_id", "s36"}, {"account_id", "s36"}, {"root_digest", "b48"}, {"ek_generation", "u≥1"},
-		{"ek_alg", "e{rsa-oaep-4096-sha256}"}, {"ek_public_key", "b550*"},
+		{"ek_alg", "e{rsa-oaep-4096-sha256}"}, {"ek_public_key", "b≤8192"},
 	}},
 	{&CPAuthz{}, 10, []publishedDocRow{
 		{"realm_id", "s36"}, {"account_id", "s36"}, {"request_id", "s36v4"}, {"intent_digest", "b48"},
