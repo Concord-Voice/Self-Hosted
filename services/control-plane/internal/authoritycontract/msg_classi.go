@@ -30,7 +30,7 @@ func (m *Submit) spec() (string, []field) {
 		{"sig_recovery", kB(96).OrEmpty(), &m.SigRecovery},          // 7
 		{"legacy_pop_sig", kB(512).OrEmpty(), &m.LegacyPopSig},      // 8
 		{"legacy_spki", kEKSPKI.OrEmpty(), &m.LegacySPKI},           // 9
-		{"ek_binding", kBUpTo(2048).OrEmpty(), &m.EKBinding},        // 10
+		{"ek_binding", kBUpTo(12288).OrEmpty(), &m.EKBinding},       // 10
 		{"ek_binding_sig", kB(96).OrEmpty(), &m.EKBindingSig},       // 11
 		{"recovery_bind", kBUpTo(1024).OrEmpty(), &m.RecoveryBind},  // 12
 		{"recovery_bind_sig", kB(96).OrEmpty(), &m.RecoveryBindSig}, // 13
@@ -54,7 +54,7 @@ type ImportItem struct{ Bundle, DeviceBundle, CPEvidence []byte }
 
 func (m *ImportItem) spec() (string, []field) {
 	return "import-item", []field{
-		{"bundle", kBUpTo(32768).OrEmpty(), &m.Bundle},             // 3
+		{"bundle", kBUpTo(40960).OrEmpty(), &m.Bundle},             // 3
 		{"device_bundle", kBUpTo(8192).OrEmpty(), &m.DeviceBundle}, // 4
 		{"cp_evidence", kBUpTo(1024).OrEmpty(), &m.CPEvidence},     // 5
 	}
@@ -71,7 +71,7 @@ type ImportBatch struct{ Items [][]byte }
 
 func (m *ImportBatch) spec() (string, []field) {
 	return "import-batch", []field{
-		{"items", kL(kBUpTo(56320), 1, 64), &m.Items}, // 3
+		{"items", kL(kBUpTo(67584), 1, 64), &m.Items}, // 3
 	}
 }
 
@@ -166,7 +166,7 @@ type Head struct{ Status, LatestBundle, DeviceStatus []byte }
 func (m *Head) spec() (string, []field) {
 	return "head", []field{
 		{"status", kBUpTo(6144), &m.Status},                         // 3
-		{"latest_bundle", kBUpTo(32768).OrEmpty(), &m.LatestBundle}, // 4
+		{"latest_bundle", kBUpTo(40960).OrEmpty(), &m.LatestBundle}, // 4
 		{"device_status", kBUpTo(2048), &m.DeviceStatus},            // 5
 	}
 }
@@ -197,7 +197,7 @@ type HoldReq struct{ Bundles [][]byte }
 
 func (m *HoldReq) spec() (string, []field) {
 	return "hold-req", []field{
-		{"bundles", kL(kBUpTo(32768), 1, 16), &m.Bundles}, // 3
+		{"bundles", kL(kBUpTo(40960), 1, 16), &m.Bundles}, // 3
 	}
 }
 

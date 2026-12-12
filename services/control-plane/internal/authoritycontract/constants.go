@@ -49,9 +49,11 @@ const (
 	CapDeviceBundle  = 8192
 	CapDeviceHistory = 180_224
 	CapRecoveryBind  = 1024
-	CapRelayRecover  = 10_278
+	CapRelayRecover  = 24_576
 	CapDeviceResult  = 1024
 	CapDeviceSecrets = 4080
 	CapTrust         = 2_097_152
+	CapBundle        = 40_960
+	CapSubmit        = 32_768
 	HeadBlobMax      = 16_777_216
 )

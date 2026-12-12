@@ -114,18 +114,41 @@ describe('gen.mjs codec (independent implementation of DoR §2.3–§2.6)', () =
   }, 30_000);
 
   it('computes the DoR worst cases independently of Go', () => {
-    expect(gen.maxLen('bundle')).toBe(24388);
-    expect(gen.maxLen('submit')).toBe(14963);
+    expect(gen.maxLen('bundle')).toBe(38040);
+    expect(gen.maxLen('submit')).toBe(28615);
     expect(gen.maxLen('device-submit')).toBe(7681);
-    expect(gen.maxLen('import-item')).toBe(56038);
+    expect(gen.maxLen('import-item')).toBe(66962);
     expect(gen.maxLen('device-set')).toBe(4087);
     expect(gen.maxLen('device-bundle')).toBe(7812);
     expect(gen.maxLen('device-history')).toBe(174921);
     expect(gen.maxLen('recovery-bind')).toBe(678);
-    expect(gen.maxLen('relay-recover')).toBe(10278);
+    expect(gen.maxLen('relay-recover')).toBe(23930);
     expect(gen.maxLen('device-secrets')).toBe(3866);
     expect(Object.keys(gen.LAYOUTS)).toHaveLength(46);
     expect(gen.FACTORS).toHaveLength(14);
+  });
+
+  it('holds the size reserves for larger keys: cap passes, cap + 1 is malformed', async () => {
+    const pos: [string, string, boolean, number][] = [
+      ['bundle', 'ek_binding', false, 12288], ['submit', 'ek_binding', false, 12288],
+      ['relay-recover', 'ek_binding', false, 12288], ['history', 'bundles', true, 40960],
+      ['query-resp', 'bundles', true, 40960], ['import-item', 'bundle', false, 40960],
+      ['head', 'latest_bundle', false, 40960], ['hold-req', 'bundles', true, 40960],
+      ['import-batch', 'items', true, 67584],
+    ];
+    for (const [tag, field, list, cap] of pos) {
+      const k = (gen.LAYOUTS as Record<string, [string, { t: string; upTo?: number; elem?: { upTo?: number }; k?: { upTo?: number } }][]>)[tag]
+        .find(([n]) => n === field)![1];
+      const upTo = list ? (k.elem ?? k.k)?.upTo : (k.upTo ?? k.k?.upTo);
+      expect(upTo, `${tag}.${field}`).toBe(cap);
+    }
+    for (const [tag, cap] of [['bundle', 40960], ['relay-recover', 24576], ['submit', 32768]] as const) {
+      expect(gen.capOf(tag)).toBe(cap);
+      expect(gen.maxLen(tag)).toBeLessThanOrEqual(cap);
+      await expect(gen.decode(tag, new Uint8Array(cap + 1))).rejects.toBeInstanceOf(gen.Malformed);
+    }
+    const scope = gen.LAYOUTS.delegation.find(([n]: [string]) => n === 'scope')![1] as { max?: number; maxN?: number };
+    expect(scope.max ?? scope.maxN).toBe(16);
   });
 
   it('refuses non-boolean age-claim flags, which Go cannot express (%t)', () => {

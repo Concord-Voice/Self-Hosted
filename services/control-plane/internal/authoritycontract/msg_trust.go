@@ -46,7 +46,7 @@ func (m *Delegation) spec() (string, []field) {
 		{"cp_tls_pins", kA(kB(48), 1, MaxCPTLSPins), &m.CPTLSPins},                          // 11
 		{"not_before_ms", kU, &m.NotBeforeMs},                                               // 12
 		{"not_after_ms", kU, &m.NotAfterMs},                                                 // 13
-		{"scope", kA(kE(scopeValues...), 1, 15), &m.Scope},                                  // 14
+		{"scope", kA(kE(scopeValues...), 1, 16), &m.Scope},                                  // 14
 		{"accepted_versions", kA(kStr(4).withStr(checkVersion), 1, 8), &m.AcceptedVersions}, // 15
 		{"tau_ms", kU, &m.TauMs},                                                            // 16
 		{"delta_ms", kU, &m.DeltaMs},                                                        // 17
