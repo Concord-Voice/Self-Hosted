@@ -171,8 +171,19 @@ func runControlPlane() (runErr error) {
 	defer closeDatabase(db, log)
 
 	// Run migrations, or in verify mode refuse to start unless the schema is
-	// already current for this binary, writing nothing.
-	if err := runStartupMigrations(migrationsVerify,
+	// already current for this binary, writing nothing. In the default mode the
+	// role's rights decide: a role that cannot run migrations (the self-host
+	// runtime role) verifies and then serves as a live control plane, so the
+	// reader and metrics duties below still key on migrationsVerify.
+	startupVerifyOnly, err := resolveStartupMigrations(migrationsVerify, func() (bool, error) {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), migrationsProbeBudget)
+		defer probeCancel()
+		return database.CanRunMigrations(probeCtx, db)
+	})
+	if err != nil {
+		return fmt.Errorf("run migrations: %w", err)
+	}
+	if err := runStartupMigrations(startupVerifyOnly,
 		func() error { return database.RunMigrations(db) },
 		func() error {
 			verifyCtx, verifyCancel := context.WithTimeout(context.Background(), migrationsStatusBudget)
@@ -1459,12 +1470,45 @@ func cleanupStalePresence(ctx context.Context, redisClient stalePresenceStore, l
 }
 
 const (
-	migrationsCtlUsage       = "usage: control-plane migrations status"
+	migrationsCtlUsage       = "usage: control-plane migrations status|apply"
 	migrationsCtlUnavailable = "migrations status: unavailable"
+	unavailableApplyLine     = "migrations apply: unavailable"
+	schemaAheadApplyLine     = "migrations apply: schema ahead of this image"
 	migrationsStatusBudget   = 15 * time.Second
+	migrationsProbeBudget    = 15 * time.Second
 	migrationsExitNotCurrent = 3
 	migrationsExitUsage      = 64
 )
+
+// errSchemaAheadOfImage marks a database whose recorded version is newer than
+// the newest migration this image carries. Applying would change nothing the
+// image understands, so `migrations apply` refuses it.
+var errSchemaAheadOfImage = errors.New("schema ahead of this image")
+
+// errMigrationsProbe is the fixed startup refusal when the migration rights
+// probe fails. It never wraps the driver error, which can echo the DSN.
+var errMigrationsProbe = errors.New("probe migration rights: unavailable")
+
+// resolveStartupMigrations turns the configured mode into the startup action.
+// Verify mode (the blue/green standby) verifies without probing. Otherwise the
+// role's rights decide: one that can run migrations applies them, one that
+// cannot (the self-host runtime role) only verifies and then serves.
+func resolveStartupMigrations(standbyVerify bool, canRun func() (bool, error)) (verifyOnly bool, err error) {
+	if standbyVerify {
+		return true, nil
+	}
+	ok, err := canRun()
+	if err != nil {
+		return false, errMigrationsProbe
+	}
+	return !ok, nil
+}
+
+// migrationsCtlOps holds the database calls behind `control-plane migrations`.
+type migrationsCtlOps struct {
+	status func(ctx context.Context, dsn string) (migrationrunner.Status, error)
+	apply  func(ctx context.Context, dsn string) (migrationrunner.Status, error)
+}
 
 // parseMigrationsMode reports whether MIGRATIONS_MODE selects verify mode. It
 // accepts exactly "", "apply" or "verify". Anything else, including a case or
@@ -1489,41 +1533,100 @@ func runStartupMigrations(verifyOnly bool, apply func() error, verify func() err
 	return apply()
 }
 
-// runMigrationsCtl serves `control-plane migrations status`. It reads
-// DATABASE_URL directly rather than loading the full configuration.
+// runMigrationsCtl serves `control-plane migrations status|apply`. It reads
+// DATABASE_URL directly rather than loading the full configuration or a
+// dotenv file.
 func runMigrationsCtl(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	return runMigrationsCtlWith(args, getenv, stdout, stderr, readMigrationStatus)
+	return runMigrationsCtlWith(args, getenv, stdout, stderr,
+		migrationsCtlOps{status: readMigrationStatus, apply: applyMigrations})
 }
 
-// runMigrationsCtlWith prints the status line and exits 0 when the schema is
-// current and 3 otherwise. Any failure prints one fixed stderr line and exits
-// 1: connection and driver errors can echo the DSN's host, user or password.
+// runMigrationsCtlWith runs one verb. `status` prints the status line and
+// exits 0 when the schema is current and 3 otherwise. `apply` refuses a schema
+// ahead of this image, applies pending migrations, then prints the status line.
+// Any failure prints one fixed stderr line and exits 1: connection and driver
+// errors can echo the DSN's host, user or password.
 func runMigrationsCtlWith(
 	args []string,
 	getenv func(string) string,
 	stdout, stderr io.Writer,
-	status func(ctx context.Context, dsn string) (migrationrunner.Status, error),
+	ops migrationsCtlOps,
 ) int {
-	if len(args) != 1 || args[0] != "status" {
+	if len(args) != 1 || (args[0] != "status" && args[0] != "apply") {
 		return migrationsCtlRefuse(stderr, migrationsCtlUsage, migrationsExitUsage)
+	}
+	unavailable := migrationsCtlUnavailable
+	if args[0] == "apply" {
+		unavailable = unavailableApplyLine
 	}
 	dsn := getenv("DATABASE_URL")
 	if dsn == "" {
-		return migrationsCtlRefuse(stderr, migrationsCtlUnavailable, 1)
+		return migrationsCtlRefuse(stderr, unavailable, 1)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), migrationsStatusBudget)
 	defer cancel()
-	st, err := status(ctx, dsn)
+	st, err := ops.status(ctx, dsn)
 	if err != nil {
-		return migrationsCtlRefuse(stderr, migrationsCtlUnavailable, 1)
+		return migrationsCtlRefuse(stderr, unavailable, 1)
+	}
+	if args[0] == "apply" {
+		if schemaAheadOfImage(st) {
+			return migrationsCtlRefuse(stderr, schemaAheadApplyLine, 1)
+		}
+		st, err = ops.apply(context.Background(), dsn)
+		if errors.Is(err, errSchemaAheadOfImage) {
+			return migrationsCtlRefuse(stderr, schemaAheadApplyLine, 1)
+		}
+		if err != nil {
+			return migrationsCtlRefuse(stderr, unavailable, 1)
+		}
 	}
 	if _, err := fmt.Fprintln(stdout, st.Line()); err != nil {
-		return migrationsCtlRefuse(stderr, migrationsCtlUnavailable, 1)
+		return migrationsCtlRefuse(stderr, unavailable, 1)
 	}
 	if !st.Current() {
 		return migrationsExitNotCurrent
 	}
 	return 0
+}
+
+// schemaAheadOfImage reports a clean recorded version newer than the latest
+// migration this image carries. A dirty schema is left to the runner, which
+// refuses it without touching it.
+func schemaAheadOfImage(st migrationrunner.Status) bool {
+	return st.Initialised && !st.Dirty && st.Version > st.Latest
+}
+
+// applyMigrations opens dsn, re-checks for an ahead schema, applies pending
+// migrations as the connecting role and returns the resulting status.
+func applyMigrations(ctx context.Context, dsn string) (st migrationrunner.Status, err error) {
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		return migrationrunner.Status{}, fmt.Errorf("open database: %w", err)
+	}
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			st = migrationrunner.Status{}
+			err = errors.Join(err, fmt.Errorf("close database: %w", closeErr))
+		}
+	}()
+	beforeCtx, beforeCancel := context.WithTimeout(ctx, migrationsStatusBudget)
+	defer beforeCancel()
+	before, err := database.MigrationStatus(beforeCtx, db)
+	if err != nil {
+		return migrationrunner.Status{}, err
+	}
+	if schemaAheadOfImage(before) {
+		return migrationrunner.Status{}, errSchemaAheadOfImage
+	}
+	// The runner takes no context: a long migration is bounded by the
+	// caller's container timeout, not by the status budget.
+	if err := database.RunMigrations(db); err != nil {
+		return migrationrunner.Status{}, fmt.Errorf("apply migrations: %w", err)
+	}
+	afterCtx, afterCancel := context.WithTimeout(ctx, migrationsStatusBudget)
+	defer afterCancel()
+	return database.MigrationStatus(afterCtx, db)
 }
 
 // migrationsCtlRefuse writes one fixed line to stderr and returns code. A
