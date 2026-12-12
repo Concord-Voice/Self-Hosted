@@ -554,6 +554,7 @@ func TestSignSuccession(t *testing.T) {
 	tr := r.Trust(t)
 	require.NoError(t, tr.AddSigned(signed))
 	require.Equal(t, uint64(1), tr.CurrentGen())
+	require.Contains(t, stdout, "Destroy recovery keys A′ and B′ of generation 0 once every shipped trust holds generation 1.")
 	a, b := tr.CurrentPrimaries()
 	require.Equal(t, authoritytest.Point(next[0]), a)
 	require.Equal(t, authoritytest.Point(next[1]), b)
@@ -803,6 +804,7 @@ func TestMakeAnchors(t *testing.T) {
 	require.Contains(t, stdout, "primary_a="+hex.EncodeToString(authoritytest.Point(keys[0])))
 	a, err := ac.DecodeAnchors(b)
 	require.NoError(t, err)
+	require.Equal(t, uint64(0), a.RootGen, "make-anchors writes generation 0")
 	require.Equal(t, ac.Anchors{RealmID: id, PrimaryA: authoritytest.Point(keys[0]), PrimaryB: authoritytest.Point(keys[1]),
 		RecoveryA: authoritytest.Point(keys[2]), RecoveryB: authoritytest.Point(keys[3])}, a)
 }

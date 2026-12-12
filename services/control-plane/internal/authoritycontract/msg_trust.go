@@ -108,10 +108,14 @@ func (m Succession) Encode() []byte { return encode(&m) }
 // DecodeSuccession decodes b as the `succession` layout under EN5; any failure wraps ErrMalformed.
 func DecodeSuccession(b []byte) (Succession, error) { return decodeAs[Succession](b, 0) }
 
-// Anchors is `anchors` (8): unsigned, trusted by provenance (#3594).
+// Anchors is `anchors` (9): unsigned, trusted by provenance (#3594).
+// RootGen is the generation the anchors' keys belong to; v1 admits only 0
+// (NewTrust). A generation's signature suite is fixed by the succession that
+// creates it.
 type Anchors struct {
 	RealmID                                  string
 	PrimaryA, PrimaryB, RecoveryA, RecoveryB []byte
+	RootGen                                  uint64
 }
 
 func (m *Anchors) spec() (string, []field) {
@@ -121,6 +125,7 @@ func (m *Anchors) spec() (string, []field) {
 		{"primary_b", kP97, &m.PrimaryB},   // 5
 		{"recovery_a", kP97, &m.RecoveryA}, // 6
 		{"recovery_b", kP97, &m.RecoveryB}, // 7
+		{"root_gen", kU, &m.RootGen},       // 8
 	}
 }
 

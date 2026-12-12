@@ -161,7 +161,8 @@ export const LAYOUTS = {
     ['tau_ms', U], ['delta_ms', U], ['g_ms', U], ['cutover_at_ms', U], ['required_caps', A(S(32, 'cap'), 0, 4)]],
   succession: [['realm_id', S36], ['prev_root_gen', U], ['new_root_gen', U], ['new_primary_a', P97],
     ['new_primary_b', P97], ['new_recovery_a', P97], ['new_recovery_b', P97]],
-  anchors: [['realm_id', S36], ['primary_a', P97], ['primary_b', P97], ['recovery_a', P97], ['recovery_b', P97]],
+  anchors: [['realm_id', S36], ['primary_a', P97], ['primary_b', P97], ['recovery_a', P97], ['recovery_b', P97],
+    ['root_gen', U]],
   signed: [['type', E(...SIGNED_TYPES)], ['msg', BUP(4096)], ['sig_a', SIG], ['sig_b', SIGo]],
   statuses: [['items', L(BUP(6144, 'signed'), 0, 500)]],
   trust: [['items', L(BUP(6144, 'signed'), 1, 256)]],
@@ -1605,7 +1606,7 @@ export class Realm {
     r.gens = [await Realm.genKeys()];
     const g = r.gens[0];
     r.anchors = encode('anchors', { realm_id: r.id, primary_a: g.A.pt, primary_b: g.B.pt, recovery_a: g.RA.pt,
-      recovery_b: g.RB.pt });
+      recovery_b: g.RB.pt, root_gen: 0 });
     r.items = [];
     r.dels = [];
     if (o.delegate !== false) await r.delegate(o.del ?? {});
@@ -3019,6 +3020,9 @@ async function trustVectors(ctx) {
   const av = await decode('anchors', a.r.anchors);
   await chainVec(ctx, 'trust/t1/anchors-two-keys-equal', a, 'malformed',
     { from: 1, anchors: encode('anchors', { ...av, recovery_b: av.primary_a }) });
+  // root_gen is a seam: v1 trust construction admits only generation 0.
+  await chainVec(ctx, 'trust/t1/anchors-root-gen-1', a, 'malformed',
+    { from: 1, anchors: encode('anchors', { ...av, root_gen: 1 }) });
 
   a = await enrolled();
   const d1 = await decode('signed', a.r.items[0]);

@@ -247,7 +247,9 @@ func signSuccession(args []string, e env) error {
 	if err := c.run(); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(e.out, "wrote %s: generation %d to %d, digest %x\n", *outPath, m.PrevRootGen, m.NewRootGen, ac.Digest(msg))
+	_, err = fmt.Fprintf(e.out, "wrote %s: generation %d to %d, digest %x\n"+
+		"Destroy recovery keys A′ and B′ of generation %d once every shipped trust holds generation %d.\n",
+		*outPath, m.PrevRootGen, m.NewRootGen, ac.Digest(msg), m.PrevRootGen, m.NewRootGen)
 	return err
 }
 
@@ -799,7 +801,7 @@ func makeAnchors(args []string, e env) error {
 	if err := readStrict(*specPath, anchorsFields, &s); err != nil {
 		return err
 	}
-	a := ac.Anchors{RealmID: s.RealmID}
+	a := ac.Anchors{RealmID: s.RealmID, RootGen: 0} // v1 anchors are generation 0
 	for _, f := range []struct {
 		name, in string
 		out      *[]byte
