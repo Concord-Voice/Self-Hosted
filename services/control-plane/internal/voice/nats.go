@@ -6779,8 +6779,11 @@ func (s *NATSSubscriber) handleServerVoiceJoined(
 	}
 	result, activityErr := s.applyServerHeartbeatParticipant(
 		ctx, room.serverUUID, channelID, senderID, eventAt,
-		previousServerVoiceScope{scope: oldScope, serverID: oldServerID, exists: hasOldScope},
-		admission, true,
+		serverHeartbeatParticipantMutationConfig{
+			previous:     previousServerVoiceScope{scope: oldScope, serverID: oldServerID, exists: hasOldScope},
+			admission:    admission,
+			loadMetadata: true,
+		},
 	)
 	if errors.Is(activityErr, errServerVoiceParticipantLimit) {
 		s.log.Warn("Deferred server voice join at participant limit", "failure_class", "capacity")
@@ -8835,8 +8838,9 @@ func (s *NATSSubscriber) refreshServerHeartbeatParticipant(
 	}
 	mutationResult, activityErr := s.applyServerHeartbeatParticipant(
 		ctx, room.serverUUID, channelID, participantID, eventAt,
-		previousServerVoiceScope{scope: oldScope, serverID: oldServerID, exists: hasOldScope},
-		nil, false,
+		serverHeartbeatParticipantMutationConfig{
+			previous: previousServerVoiceScope{scope: oldScope, serverID: oldServerID, exists: hasOldScope},
+		},
 	)
 	if errors.Is(activityErr, errServerVoiceParticipantLimit) {
 		s.log.Warn("Deferred server voice heartbeat at participant limit", "failure_class", "capacity")
@@ -8896,13 +8900,17 @@ type previousServerVoiceScope struct {
 	exists   bool
 }
 
+type serverHeartbeatParticipantMutationConfig struct {
+	previous     previousServerVoiceScope
+	admission    *voiceJoinedAdmission
+	loadMetadata bool
+}
+
 func (s *NATSSubscriber) applyServerHeartbeatParticipant(
 	ctx context.Context,
 	serverID, channelID, participantID uuid.UUID,
 	eventAt time.Time,
-	previous previousServerVoiceScope,
-	admission *voiceJoinedAdmission,
-	loadMetadata bool,
+	config serverHeartbeatParticipantMutationConfig,
 ) (serverVoiceMutationResult, error) {
 	newScope := presence.Scope{
 		Category: presence.CategoryServerVoice, RoomID: channelID,
@@ -8920,14 +8928,14 @@ func (s *NATSSubscriber) applyServerHeartbeatParticipant(
 		)
 		applyMutation := func() (bool, error) {
 			mutationResult, mutationApplied, claimStatus, mutationErr = s.mutateServerVoiceParticipant(
-				mutationCtx, serverID, channelID, participantID, eventAt, admission, loadMetadata,
+				mutationCtx, serverID, channelID, participantID, eventAt, config.admission, config.loadMetadata,
 			)
 			// A commit error can leave the database outcome indeterminate. Fence
 			// that result too so terminal delivery retries rather than crossing it.
 			return mutationApplied || mutationResult.applied, mutationErr
 		}
 		_, mutationErr = s.applyServerVoiceParticipantMutation(
-			serverID, channelID, previous.scope, previous.serverID, previous.exists, applyMutation,
+			serverID, channelID, config.previous.scope, config.previous.serverID, config.previous.exists, applyMutation,
 		)
 		if mutationErr == nil && mutationApplied {
 			mutationResult, mutationErr = s.finishServerVoiceParticipantUpsert(
@@ -8939,9 +8947,9 @@ func (s *NATSSubscriber) applyServerHeartbeatParticipant(
 		}
 		return mutationResult.applied, mutationErr
 	}
-	if previous.exists && previous.scope.RoomID != channelID {
+	if config.previous.exists && config.previous.scope.RoomID != channelID {
 		return mutationResult, s.activity.MoveServerVoice(
-			ctx, participantID, previous.scope, newScope, mutation,
+			ctx, participantID, config.previous.scope, newScope, mutation,
 		)
 	}
 	return mutationResult, s.activity.RefreshServerVoice(

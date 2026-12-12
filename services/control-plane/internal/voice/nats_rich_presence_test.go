@@ -3327,18 +3327,22 @@ func TestHandleHeartbeat_PrivateCallDoesNotResurrectParticipantAfterNewerLeft(t 
 }
 
 func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t *testing.T) {
-	testServerJoinedBroadcast(t, true, false)
+	testServerJoinedBroadcast(t, true, false, false)
 }
 
 func TestHandleJoined_ServerBroadcastsParticipantMetadata(t *testing.T) {
-	testServerJoinedBroadcast(t, false, false)
+	testServerJoinedBroadcast(t, false, false, false)
 }
 
 func TestHandleJoined_LegacyRefreshBroadcastsParticipantMetadata(t *testing.T) {
-	testServerJoinedBroadcast(t, false, true)
+	testServerJoinedBroadcast(t, false, true, false)
 }
 
-func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected bool) {
+func TestHandleJoined_LegacyRefreshDuplicateReplayBroadcastsParticipantMetadata(t *testing.T) {
+	testServerJoinedBroadcast(t, false, true, true)
+}
+
+func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected, duplicate bool) {
 	t.Helper()
 	ts := testhelpers.SetupTestServer(t)
 	sub := newTestSubscriber(ts)
@@ -3394,21 +3398,9 @@ func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected bool) {
 		require.NoError(t, conn.ReadJSON(&envelope))
 		switch envelope.Type {
 		case "voice_state_update":
-			if envelope.Data["action"] != "joined" || envelope.Data["user_id"] != sender.ID {
+			if !assertServerJoinedBroadcast(t, envelope, channelID, serverID, sender.ID, sender.Username, joinedAt, eventAt) {
 				continue
 			}
-			require.Equal(t, channelID, envelope.Data["channel_id"])
-			require.Equal(t, serverID, envelope.Data["server_id"])
-			require.Equal(t, sender.Username, envelope.Data["username"])
-			require.Equal(t, "Stored Name", envelope.Data["display_name"])
-			require.Equal(t, "/avatar/test", envelope.Data["avatar_url"])
-			for _, key := range []string{"is_muted", "is_deafened", "is_video_on", "is_screen_sharing", "server_deafened"} {
-				require.Equal(t, false, envelope.Data[key], key)
-			}
-			require.Equal(t, true, envelope.Data["server_muted"])
-			require.Equal(t, "connected", envelope.Data["connection_state"])
-			require.Equal(t, joinedAt.Format(time.RFC3339Nano), envelope.Data["joined_at"])
-			require.Equal(t, float64(eventAt.UnixMicro()), envelope.Data["event_ts_us"])
 			gotJoined = true
 		case "server_voice_counts":
 			counts, ok := envelope.Data["counts"].(map[string]interface{})
@@ -3419,6 +3411,44 @@ func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected bool) {
 		}
 	}
 	require.True(t, voiceParticipantExists(t, ts.DB, channelID, sender.ID))
+	if !duplicate {
+		return
+	}
+
+	sub.HandleJoined(mustJSON(t, event))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for {
+		var envelope voiceWireEnvelope
+		require.NoError(t, conn.ReadJSON(&envelope))
+		if assertServerJoinedBroadcast(t, envelope, channelID, serverID, sender.ID, sender.Username, joinedAt, eventAt) {
+			return
+		}
+	}
+}
+
+func assertServerJoinedBroadcast(
+	t *testing.T,
+	envelope voiceWireEnvelope,
+	channelID, serverID, userID, username string,
+	joinedAt, eventAt time.Time,
+) bool {
+	t.Helper()
+	if envelope.Type != "voice_state_update" || envelope.Data["action"] != "joined" || envelope.Data["user_id"] != userID {
+		return false
+	}
+	require.Equal(t, channelID, envelope.Data["channel_id"])
+	require.Equal(t, serverID, envelope.Data["server_id"])
+	require.Equal(t, username, envelope.Data["username"])
+	require.Equal(t, "Stored Name", envelope.Data["display_name"])
+	require.Equal(t, "/avatar/test", envelope.Data["avatar_url"])
+	for _, key := range []string{"is_muted", "is_deafened", "is_video_on", "is_screen_sharing", "server_deafened"} {
+		require.Equal(t, false, envelope.Data[key], key)
+	}
+	require.Equal(t, true, envelope.Data["server_muted"])
+	require.Equal(t, "connected", envelope.Data["connection_state"])
+	require.Equal(t, joinedAt.Format(time.RFC3339Nano), envelope.Data["joined_at"])
+	require.Equal(t, float64(eventAt.UnixMicro()), envelope.Data["event_ts_us"])
+	return true
 }
 
 func TestServerVoiceMetadataFailureRollsBackMutation(t *testing.T) {
