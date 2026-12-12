@@ -275,7 +275,8 @@ Verbs:
                with primaries A and B, install it and restart the authority;
                if the authority does not stay up, keep it and fix the cause.
                --rotate-tls also gives the authority a new TLS key, listed
-               beside the old one, which the next renew drops
+               beside the old one, which the next renew drops. It also drops
+               any scope value this release no longer grants, and adds none.
   admin reset-enrollment --username HANDLE [--admin-id UUID]
                as root: resolve the admin ID, revoke its Host Agent authorizer,
                then reset its enrollment in the control plane; any failure
