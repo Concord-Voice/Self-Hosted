@@ -50,9 +50,6 @@ func (h *Handler) hasEnabledRecoveryPhoneTx(ctx context.Context, tx *sql.Tx, use
 // the recovery challenge. The challenge stays usable for the separate phone
 // proof, and all durable state remains tied to that one signed JTI.
 func (h *Handler) stageRecoveryInlineProof(ctx context.Context, userID, recoveryJTI, method string) (staged, ready bool, err error) {
-	if h.phone == nil {
-		return false, false, nil
-	}
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return false, false, fmt.Errorf("%w: begin recovery inline proof: %w", auth.ErrRecoveryPolicyUnavailable, err)
@@ -63,8 +60,15 @@ func (h *Handler) stageRecoveryInlineProof(ctx context.Context, userID, recovery
 	if err != nil {
 		return false, false, err
 	}
-	if !containsStr(methods, "sms") {
+	compound, err := h.recoveryPhoneProofPresentTx(ctx, tx, userID, recoveryJTI, credentialEpoch)
+	if err != nil {
+		return false, false, err
+	}
+	if !compound && !containsStr(methods, "sms") {
 		return false, false, nil
+	}
+	if h.phone == nil {
+		return true, false, auth.ErrRecoveryPolicyUnavailable
 	}
 	if method == "sms" || !containsStr(methods, method) {
 		return true, false, auth.ErrRecoveryProofInvalid

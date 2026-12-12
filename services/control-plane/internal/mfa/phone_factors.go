@@ -148,8 +148,8 @@ func (p *PhoneOperations) retireFactorsTx(ctx context.Context, tx *sql.Tx, userI
 		// has no factor foreign key. Once its operation is terminated, retain
 		// only the pseudonymous receipt for its originally captured duration.
 		if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_consent_events SET
-			user_id=NULL,factor_id=NULL,retained_until=clock_timestamp()+retention_days*interval '1 day'
-			WHERE user_id=$1 AND action='grant' AND retained_until IS NULL
+			user_id=NULL,retained_until=LEAST(retained_until,clock_timestamp()+retention_days*interval '1 day')
+			WHERE user_id=$1 AND action='grant' AND factor_id IS NULL
 				AND consent_id=ANY($2::uuid[])`, userID, pq.Array(consentIDs)); err != nil {
 			return err
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -182,7 +183,14 @@ func (h *Handler) IssueRecoveryChallengeTokenTx(ctx context.Context, tx *sql.Tx,
 	if len(methods) > 0 && !containsStr(methods, verifiedFactor) {
 		return "", "", auth.ErrRecoveryProofInvalid
 	}
-	if !containsStr(methods, "sms") {
+	compound, err := h.recoveryPhoneProofPresentTx(ctx, tx, userID, recoveryJTI, credEpoch)
+	if err != nil {
+		return "", "", err
+	}
+	if !compound {
+		if containsStr(methods, "sms") {
+			return "", "", auth.ErrRecoveryProofInvalid
+		}
 		if !recoveryInlineRequirementsSatisfied(methods, verifiedFactor) {
 			return "", "", auth.ErrRecoveryProofInvalid
 		}
@@ -196,6 +204,28 @@ func (h *Handler) IssueRecoveryChallengeTokenTx(ctx context.Context, tx *sql.Tx,
 		return "", "", err
 	}
 	return GenerateRecoveryTokenWithProof(userID, verifiedFactor, JWTSecret(h.jwtSecret), CredEpoch(credEpoch), recoveryJTI, proof)
+}
+
+// recoveryPhoneProofPresentTx preserves a recovery challenge's original proof
+// type. A JTI that opened a durable email-and-phone ceremony never downgrades
+// into the legacy inline path merely because current policy later relaxes.
+// The caller holds the users row before locking this proof row.
+func (h *Handler) recoveryPhoneProofPresentTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, credentialEpoch string) (bool, error) {
+	var storedEpoch string
+	err := tx.QueryRowContext(ctx, `SELECT credential_epoch
+		FROM mfa_recovery_phone_proofs
+		WHERE recovery_jti = $1 AND user_id = $2
+		FOR UPDATE`, recoveryJTI, userID).Scan(&storedEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("%w: lock recovery proof type: %w", auth.ErrRecoveryPolicyUnavailable, err)
+	}
+	if !sameRecoveryEpoch(storedEpoch, credentialEpoch) {
+		return true, auth.ErrRecoveryProofInvalid
+	}
+	return true, nil
 }
 
 // ValidateRecoveryClaimsTx linearizes recovery authority with policy, factor

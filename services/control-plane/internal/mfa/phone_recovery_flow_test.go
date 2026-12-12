@@ -249,6 +249,38 @@ func TestPhoneRecoveryStaleRedeemedEmailCannotOpenPhoneProof(t *testing.T) {
 	require.ErrorIs(t, err, auth.ErrRecoveryProofInvalid)
 }
 
+// TestPhoneRecoveryWithdrawalRequiresFreshChallenge prevents a JTI that
+// opened as email-and-phone recovery from downgrading to legacy authority when
+// the owner authentically withdraws the phone factor mid-ceremony. A fresh
+// email recovery ceremony after withdrawal follows the then-current email-only
+// policy instead.
+func TestPhoneRecoveryWithdrawalRequiresFreshChallenge(t *testing.T) {
+	ts, provider, user, secret, oldChallenge := phoneRecoveryFixture(t, nil)
+	oldClaims, err := mfa.ValidateChallengeToken(oldChallenge, testhelpers.TestJWTSecret, mfa.PurposeRecoveryChallenge)
+	require.NoError(t, err)
+
+	code, err := totp.GenerateCodeCustom(secret, time.Now().Add(30*time.Second), totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	require.NoError(t, err)
+	withdraw := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/disable", map[string]string{
+		"password": testPassword, "mfa_code": code,
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusNoContent, withdraw.Code, withdraw.Body.String())
+
+	checker := phoneRecoveryHandler(t, ts, provider)
+	tx, err := ts.DB.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	_, _, err = checker.IssueRecoveryChallengeTokenTx(context.Background(), tx, user.ID, oldClaims.ID, "email")
+	require.Error(t, err)
+	require.NoError(t, tx.Rollback())
+
+	// The old JTI is terminally bound to its compound proof, but a new email
+	// ceremony correctly reflects the account's now phone-free policy.
+	freshToken := phoneRecoveryEmailOnlyToken(t, ts, user)
+	require.NotEmpty(t, freshToken)
+}
+
 // TestPhoneRecoveryRedisOnlyLegacySMSBlocksEmailOnly ensures the Redis-only
 // legacy SMS marker survives the locked policy read. No verified phone factor
 // exists here, so email proof must fail closed instead of minting authority.
@@ -374,6 +406,21 @@ func phoneRecoveryChallenge(t *testing.T, ts *testhelpers.TestServer, user testh
 	require.True(t, ok)
 	require.Contains(t, methods, "sms")
 	return challenge
+}
+
+func phoneRecoveryEmailOnlyToken(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser) string {
+	t.Helper()
+	seedPhoneRecoveryCode(t, ts, user.Email, phoneRecoveryTestCode, user.ID)
+	verified := ts.DoRequest(http.MethodPost, phoneRecoveryVerifyCodePath, map[string]string{
+		"email": user.Email, "code": phoneRecoveryTestCode,
+	}, nil)
+	require.Equal(t, http.StatusOK, verified.Code, verified.Body.String())
+	var response map[string]any
+	testhelpers.ParseJSON(t, verified, &response)
+	require.NotContains(t, response, "mfa_challenge_token")
+	token, ok := response["recovery_token"].(string)
+	require.True(t, ok)
+	return token
 }
 
 func completePhoneRecovery(t *testing.T, ts *testhelpers.TestServer, challenge string) string {

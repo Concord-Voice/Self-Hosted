@@ -85,9 +85,10 @@ func seedPhoneWithdrawalFixture(t *testing.T, db *sql.DB, keepReplacement bool) 
 	insertCandidate(fixture.oldOperationID)
 	fixture.candidateGrantID = phoneConsentID(fixture.oldOperationID, config.PhoneMFARouteText)
 	_, err = db.ExecContext(ctx, `INSERT INTO phone_mfa_consent_events
-		(consent_id,user_id,destination_digest,action,route,consent_version,terms_url,privacy_url,retention_days)
-		VALUES ($1,$2,$3,'grant','text','withdraw-v1','https://terms.test','https://privacy.test',11)`,
-		fixture.candidateGrantID, fixture.userID, fixture.digest)
+		(consent_id,user_id,destination_digest,action,route,consent_version,terms_url,privacy_url,retention_days,retained_until)
+		SELECT $1,$2,$3,'grant','text','withdraw-v1','https://terms.test','https://privacy.test',11,expires_at+interval '11 days'
+		FROM phone_mfa_operations WHERE operation_id=$4`,
+		fixture.candidateGrantID, fixture.userID, fixture.digest, fixture.oldOperationID)
 	require.NoError(t, err)
 
 	if keepReplacement {
@@ -95,9 +96,10 @@ func seedPhoneWithdrawalFixture(t *testing.T, db *sql.DB, keepReplacement bool) 
 		insertCandidate(fixture.keepOperationID)
 		fixture.keepGrantID = phoneConsentID(fixture.keepOperationID, config.PhoneMFARouteWhatsApp)
 		_, err = db.ExecContext(ctx, `INSERT INTO phone_mfa_consent_events
-			(consent_id,user_id,destination_digest,action,route,consent_version,terms_url,privacy_url,retention_days)
-			VALUES ($1,$2,$3,'grant','whatsapp','withdraw-v1','https://terms.test','https://privacy.test',23)`,
-			fixture.keepGrantID, fixture.userID, fixture.digest)
+			(consent_id,user_id,destination_digest,action,route,consent_version,terms_url,privacy_url,retention_days,retained_until)
+			SELECT $1,$2,$3,'grant','whatsapp','withdraw-v1','https://terms.test','https://privacy.test',23,expires_at+interval '23 days'
+			FROM phone_mfa_operations WHERE operation_id=$4`,
+			fixture.keepGrantID, fixture.userID, fixture.digest, fixture.keepOperationID)
 		require.NoError(t, err)
 	}
 	_, err = db.ExecContext(ctx, `INSERT INTO phone_mfa_destination_claims
@@ -181,8 +183,10 @@ func TestPhoneReplacementRetiresOldFactorAndOnlyTerminatesSupersededCandidate(t 
 	require.NoError(t, db.QueryRow(`SELECT state,phone_ciphertext FROM phone_mfa_operations WHERE operation_id=$1`, fixture.keepOperationID).Scan(&state, &ciphertext))
 	require.Equal(t, "pending", state)
 	require.NotEmpty(t, ciphertext)
-	var userRetained, deadlineAbsent bool
-	require.NoError(t, db.QueryRow(`SELECT user_id IS NOT NULL,retained_until IS NULL FROM phone_mfa_consent_events WHERE consent_id=$1`, fixture.keepGrantID).Scan(&userRetained, &deadlineAbsent))
+	var userRetained, deadlinePreserved bool
+	require.NoError(t, db.QueryRow(`SELECT c.user_id=o.user_id,c.retained_until=o.expires_at+interval '23 days'
+		FROM phone_mfa_consent_events c JOIN phone_mfa_operations o ON o.operation_id=$2
+		WHERE c.consent_id=$1`, fixture.keepGrantID, fixture.keepOperationID).Scan(&userRetained, &deadlinePreserved))
 	require.True(t, userRetained)
-	require.True(t, deadlineAbsent)
+	require.True(t, deadlinePreserved)
 }
