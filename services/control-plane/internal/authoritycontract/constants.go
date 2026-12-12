@@ -56,4 +56,12 @@ const (
 	CapBundle        = 40_960
 	CapSubmit        = 32_768
 	HeadBlobMax      = 16_777_216
+	// CapGrantManifest is 384 KiB: eligible holds at most 5 000 entries of
+	// 39 B (36 characters, two quotes, a comma), 195 000 B; the set rules
+	// hold withheld and delivered to the same 5 000 entries, another
+	// 195 000 B; framing is about 120 B.
+	CapGrantManifest = 393_216
 )
+
+// GrantManifestMembers bounds each `grant-manifest` list.
+const GrantManifestMembers = 5000

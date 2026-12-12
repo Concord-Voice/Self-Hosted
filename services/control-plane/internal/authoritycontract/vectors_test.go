@@ -358,7 +358,7 @@ func TestVectorsCoverEveryLayout(t *testing.T) {
 func TestRegistryIsComplete(t *testing.T) {
 	require.Equal(t, []string{"anchors", "bundle", "chain-head", "committed", "cp-authz", "cp-evidence", "delegation",
 		"device-bundle", "device-committed", "device-head", "device-history", "device-intent", "device-result",
-		"device-secrets", "device-set", "device-status", "device-submit", "device-wrap", "ek-binding", "error", "head",
+		"device-secrets", "device-set", "device-status", "device-submit", "device-wrap", "ek-binding", "error", "grant-manifest", "head",
 		"history", "hold-req", "import-batch", "import-item", "intent", "legacy-batch", "legacy-ek-pop", "pending-heads",
 		"query", "query-req", "query-resp", "recovery-bind", "refused", "relay", "relay-recover", "result", "sig",
 		"signed", "signer", "status", "status-req", "statuses", "submit", "succession", "trust"}, Tags())

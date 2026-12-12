@@ -57,7 +57,7 @@ var standaloneCaps = map[string]int{
 	"device-intent": CapDeviceIntent, "device-bundle": CapDeviceBundle, "device-history": CapDeviceHistory,
 	"recovery-bind": CapRecoveryBind, "relay-recover": CapRelayRecover, "device-result": CapDeviceResult,
 	"device-secrets": CapDeviceSecrets, "trust": CapTrust, "bundle": CapBundle, "submit": CapSubmit,
-	"chain-head": HeadBlobMax, "device-head": HeadBlobMax,
+	"chain-head": HeadBlobMax, "device-head": HeadBlobMax, "grant-manifest": CapGrantManifest,
 }
 
 const encodedPrefix = `["` + Prefix + `",1,`

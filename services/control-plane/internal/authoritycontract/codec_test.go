@@ -361,6 +361,7 @@ func TestStandaloneCapsMatchSection23(t *testing.T) {
 		"trust":          2_097_152,
 		"chain-head":     16_777_216,
 		"device-head":    16_777_216,
+		"grant-manifest": 393_216,
 	}, standaloneCaps)
 }
 

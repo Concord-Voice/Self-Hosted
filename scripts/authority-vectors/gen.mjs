@@ -125,6 +125,8 @@ const REFUSALS = ['authz_out_of_window', 'device_key_bound', 'device_limit', 'de
 const ERRORS = ['malformed', 'bad_signature', 'bad_authz', 'request_conflict', 'too_large', 'store', 'signer',
   'clock', 'reconcile', 'not_sealed', 'busy', 'not_ready', 'not_leader', 'replication', 'disk'];
 
+const GRANT_MANIFEST_MEMBERS = 5000;
+
 export const LAYOUTS = {
   intent: [['realm_id', S36], ['account_id', S36], ['request_id', S36V4], ['op', E(...PUBLISHED_OPS)],
     ['expires_at_ms', U1], ['expected_seq', U], ['expected_recovery_gen', U], ['expected_head_digest', D48o],
@@ -161,6 +163,9 @@ export const LAYOUTS = {
     ['tau_ms', U], ['delta_ms', U], ['g_ms', U], ['cutover_at_ms', U], ['required_caps', A(S(32, 'cap'), 0, 4)]],
   succession: [['realm_id', S36], ['prev_root_gen', U], ['new_root_gen', U], ['new_primary_a', P97],
     ['new_primary_b', P97], ['new_recovery_a', P97], ['new_recovery_b', P97]],
+  'grant-manifest': [['realm_id', S36], ['conversation_id', S36], ['epoch', U1],
+    ['eligible', A(S36, 1, GRANT_MANIFEST_MEMBERS)], ['withheld', A(S36, 0, GRANT_MANIFEST_MEMBERS)],
+    ['delivered', A(S36, 0, GRANT_MANIFEST_MEMBERS)]],
   anchors: [['realm_id', S36], ['primary_a', P97], ['primary_b', P97], ['recovery_a', P97], ['recovery_b', P97],
     ['root_gen', U]],
   signed: [['type', E(...SIGNED_TYPES)], ['msg', BUP(4096)], ['sig_a', SIG], ['sig_b', SIGo]],
@@ -253,6 +258,7 @@ export const CAPS = {
   anchors: 1024, signed: 6144, 'device-set': 4608, 'device-wrap': 6144, 'device-intent': 2048,
   'device-bundle': 8192, 'device-history': 180224, 'recovery-bind': 1024, 'relay-recover': 24576,
   'device-result': 1024, 'device-secrets': 4080, trust: 2097152, bundle: 40960, submit: 32768, 'chain-head': 16777216, 'device-head': 16777216,
+  'grant-manifest': 393216,
 };
 
 const b64Len = (n) => Math.ceil(n / 3) * 4;
@@ -423,6 +429,18 @@ const CROSS = {
     if (!slot && hasKey) throw new Malformed('slot key without digest');
     if (slot && !hasKey && !bound) throw new Malformed('pending unbind without a bound key');
     if (hasKey && equalBytes(v.replacement_key, v.recovery_key)) throw new Malformed('refresh to the bound key');
+  },
+  // delivered and withheld partition eligible. Each list is already strictly
+  // ascending, so equal sizes and every eligible member in exactly one of the
+  // two decide both rules.
+  'grant-manifest': (v) => {
+    if (v.withheld.length + v.delivered.length !== v.eligible.length) throw new Malformed('grant-manifest partition');
+    const w = new Set(v.withheld);
+    const d = new Set(v.delivered);
+    for (const e of v.eligible) {
+      if (w.has(e) && d.has(e)) throw new Malformed('grant-manifest overlap');
+      if (!w.has(e) && !d.has(e)) throw new Malformed('grant-manifest partition');
+    }
   },
   'recovery-bind': (v) => {
     if (v.escrow_public_key.length > 0 && equalBytes(v.escrow_public_key, v.recovery_key)) {
@@ -786,6 +804,12 @@ async function sampleField(k, opts) {
 
 // FIXUP makes typical values meaningful and keeps the A1 cross rules true.
 const FIXUP = {
+  'grant-manifest': async (v, opts) => {
+    if (opts.count === 'typical') v.eligible = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    v.eligible.sort(cmp);
+    v.withheld = opts.count === 'typical' ? [v.eligible[1]] : [];
+    v.delivered = v.eligible.filter((e) => !v.withheld.includes(e));
+  },
   signed: async (v, opts) => {
     if (opts.item === 'max') {
       v.type = 'delegation';
@@ -1049,6 +1073,25 @@ async function base64AndKeys(ctx) {
     ['hybrid', hybrid], ['infinity', new Uint8Array([0])], ['short', p.subarray(0, 96)]]) {
     await ctx.neg(`neg/anchors/point-${n}`, 'anchors', encodeRaw('anchors', av, { primary_a: `"${b64e(b)}"` }));
   }
+
+  // grant-manifest set rules (pos/grant-manifest/typical comes from everyLayout:
+  // one withheld member, two delivered). Every vector stays a few members long;
+  // the member bound and the 384 KiB cap are checked in Go and vitest.
+  const gm = await buildValues('grant-manifest', TYPICAL);
+  const [m0, m1, m2] = gm.eligible;
+  const ids = (xs) => `[${xs.map((x) => `"${x}"`).join(',')}]`;
+  await ctx.pos('pos/grant-manifest/all-delivered', 'grant-manifest',
+    encode('grant-manifest', { ...gm, withheld: [], delivered: gm.eligible }));
+  await ctx.neg('neg/grant-manifest/overlap', 'grant-manifest',
+    encodeRaw('grant-manifest', gm, { withheld: ids([m1]), delivered: ids([m0, m1]) }));
+  await ctx.neg('neg/grant-manifest/union-mismatch', 'grant-manifest',
+    encodeRaw('grant-manifest', gm, { withheld: ids([m1]), delivered: ids([m0]) }));
+  await ctx.neg('neg/grant-manifest/unsorted', 'grant-manifest',
+    encodeRaw('grant-manifest', gm, { eligible: ids([m2, m1, m0]), withheld: ids([m1]), delivered: ids([m0, m2]) }));
+  // The cap is over CAP_VECTOR_BUDGET, so the CAPS loop skips it; a run of 'A's
+  // is cheap to store and pins the new cap in both implementations.
+  await ctx.neg('neg/grant-manifest/cap-plus-one', 'grant-manifest',
+    new Uint8Array(CAPS['grant-manifest'] + 1).fill(65));
 
   const bv = await buildValues('bundle', TYPICAL);
   await ctx.neg('neg/bundle/sig-95', 'bundle', encodeRaw('bundle', bv, { result_sig: `"${b64e(rnd(95))}"` }));
