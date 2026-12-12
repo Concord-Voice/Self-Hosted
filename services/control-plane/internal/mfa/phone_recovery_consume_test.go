@@ -58,7 +58,11 @@ func TestPhoneRecoveryConsumeContractRechecksCurrentIdentityAfterProofRead(t *te
 			p := phoneRecoveryStorageOps(h.db)
 			tx, err := h.db.BeginTx(context.Background(), nil)
 			require.NoError(t, err)
-			_, err = p.ValidateRecoveryPhoneProofTx(context.Background(), tx, "u", "j", "e1", nil)
+			_, _, err = p.validateRecoveryProofTx(context.Background(), tx, recoveryProofValidationRequest{
+				userID:          "u",
+				recoveryJTI:     "j",
+				credentialEpoch: "e1",
+			})
 			require.NoError(t, tx.Rollback())
 			require.ErrorIs(t, err, tc.want)
 			writes := strings.Join(state.statements, "\n")

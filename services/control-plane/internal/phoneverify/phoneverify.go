@@ -73,6 +73,13 @@ type Provider interface {
 	Check(context.Context, CheckRequest) (CheckResult, error)
 }
 
+// Canceler is an optional capability for providers that can cancel an existing
+// verification. It stays separate from Provider so existing test doubles and
+// alternate providers remain valid.
+type Canceler interface {
+	Cancel(context.Context, CancelRequest) error
+}
+
 // StartRequest contains a canonical destination and an explicitly consented route.
 type StartRequest struct {
 	To      string
@@ -92,6 +99,14 @@ type CheckRequest struct {
 	VerificationSID string
 	To              string
 	Code            string
+	AllowedChannels []Channel
+}
+
+// CancelRequest binds cancellation to one locally pinned Verify SID and the
+// consented routes that could have produced its code.
+type CancelRequest struct {
+	VerificationSID string
+	To              string
 	AllowedChannels []Channel
 }
 
@@ -226,6 +241,32 @@ func (c *Client) Check(ctx context.Context, request CheckRequest) (CheckResult, 
 	return CheckResult{Status: response.Status}, nil
 }
 
+// Cancel cancels one provider verification. The caller must provide the stored
+// destination and consented routes, so a response cannot cross an account boundary.
+func (c *Client) Cancel(ctx context.Context, request CancelRequest) error {
+	if c == nil {
+		return ErrDisabled
+	}
+	to, err := NormalizeE164(request.To)
+	if err != nil || !validSID(request.VerificationSID, "VE") {
+		return ErrRejected
+	}
+	if !requestedChannelsValid(request.AllowedChannels) {
+		return ErrRejected
+	}
+	response, err := c.post(ctx, "/v2/Services/"+c.serviceID+"/Verifications/"+request.VerificationSID, url.Values{
+		"Status": {string(StatusCanceled)},
+	})
+	if err != nil {
+		return err
+	}
+	if response.SID != request.VerificationSID || response.ServiceSID != c.serviceID || response.To != to ||
+		response.Status != StatusCanceled || !responseChannelAllowed(response.Channel, request.AllowedChannels) {
+		return ErrInvalidResponse
+	}
+	return nil
+}
+
 type verifyResponse struct {
 	SID        string `json:"sid"`
 	ServiceSID string `json:"service_sid"`
@@ -356,3 +397,4 @@ func providerStatus(status int) error {
 }
 
 var _ Provider = (*Client)(nil)
+var _ Canceler = (*Client)(nil)

@@ -171,6 +171,17 @@ can remain until the provider-safety window expires, so a late provider response
 cannot authorize a new account. It contains no routable number, account ID,
 consent record, or provider verification ID.
 
+An enabled verified number takes priority over another account's enrollment.
+After a sign-in or recovery challenge expires, the same verified owner can
+start a new challenge. The server first asks Verify to cancel the previous
+verification using its saved ID. Cleanup keeps that ID only while needed
+for cancellation, at most until the destination reservation expires. The
+old code cannot complete the new challenge. A confirmed cancellation or
+other confirmed terminal rejection releases the reservation. A timeout,
+a missing verification (HTTP 404), or an ambiguous response leaves the
+reservation in place for the rest of the safety window (24 hours and five
+minutes from the last send). Do not clear it manually.
+
 Rotate the destination lookup secret only in a maintenance procedure: disable
 phone MFA, drain every replica, confirm there are no enabled factors or live
 destination fences, then wait at least 15 minutes after the last Redis window

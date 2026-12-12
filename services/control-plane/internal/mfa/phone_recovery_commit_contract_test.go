@@ -57,7 +57,7 @@ func TestPhoneRecoveryProofTransactionsAreAtomic(t *testing.T) {
 	for _, tt := range []struct{ name, fragment string }{
 		{"consume approved operation", "SET state = 'consumed', consumed_at"},
 		{"retrieve consumed destination", "SELECT destination_digest FROM phone_mfa_operations"},
-		{"consume recovery proof", "SET consumed_at = clock_timestamp(), updated_at"},
+		{"consume recovery proof", "SET consumed_at = clock_timestamp(), expires_at = $3, updated_at"},
 		{"release destination", "UPDATE phone_mfa_destination_claims d"},
 	} {
 		t.Run("finish/"+tt.name, func(t *testing.T) {
@@ -65,11 +65,11 @@ func TestPhoneRecoveryProofTransactionsAreAtomic(t *testing.T) {
 			hook.Arm([]string{tt.fragment}, nil, stmthook.ErrInjected)
 			tx, err := db.BeginTx(t.Context(), nil)
 			require.NoError(t, err)
-			authority, err := ops.ValidateRecoveryPhoneProofTx(t.Context(), tx, user, proof.ChallengeJTI, proof.CredentialEpoch, nil)
+			token, _, err := ops.issueRecoveryTokenWithProofTx(t.Context(), tx, user, proof.ChallengeJTI, proof.CredentialEpoch, nil, "email", JWTSecret("test"))
 			require.NoError(t, tx.Rollback())
 			require.ErrorIs(t, err, auth.ErrRecoveryPolicyUnavailable)
 			require.ErrorIs(t, err, stmthook.ErrInjected)
-			require.Equal(t, PhoneRecoveryProof{}, authority)
+			require.Empty(t, token)
 			requirePhoneStorageFault(t, hook)
 			var approved, fenced, available bool
 			err = base.QueryRow(`SELECT o.state='approved', d.safe_reuse_after>clock_timestamp(), r.consumed_at IS NULL
@@ -84,9 +84,9 @@ func TestPhoneRecoveryProofTransactionsAreAtomic(t *testing.T) {
 	}
 	tx, err = base.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
-	authority, err := ops.ValidateRecoveryPhoneProofTx(t.Context(), tx, user, proof.ChallengeJTI, proof.CredentialEpoch, nil)
+	token, _, err := ops.issueRecoveryTokenWithProofTx(t.Context(), tx, user, proof.ChallengeJTI, proof.CredentialEpoch, nil, "email", JWTSecret("test"))
 	require.NoError(t, err)
-	require.Equal(t, PhoneRecoveryProof{FactorID: proof.FactorID, FactorRevision: proof.FactorRevision}, authority)
+	require.NotEmpty(t, token)
 	require.NoError(t, tx.Commit())
 }
 

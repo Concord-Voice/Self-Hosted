@@ -867,7 +867,7 @@ func lockUserForMFAWriteTx(ctx context.Context, tx *sql.Tx, userID string) error
 
 // writeMFAFlagsTx writes the flags from an already-read inline set. Use it
 // only when inline was read on this transaction after the users-row lock.
-func writeMFAFlagsTx(ctx context.Context, tx *sql.Tx, userID string, inline []string, es emailSmsState) error {
+func (h *Handler) writeMFAFlagsTx(ctx context.Context, tx *sql.Tx, userID string, inline []string, es emailSmsState) error {
 	methods := make([]string, 0, len(inline)+2) // non-nil: pq.Array must send '{}', never NULL
 	methods = append(methods, inline...)
 	if es.email {
@@ -875,6 +875,15 @@ func writeMFAFlagsTx(ctx context.Context, tx *sql.Tx, userID string, inline []st
 	}
 	if es.sms {
 		methods = append(methods, "sms")
+	}
+	if h.phone != nil {
+		phoneEnabled, err := h.phone.HasEnabledRecoveryPhoneTx(ctx, tx, userID)
+		if err != nil {
+			return fmt.Errorf("read verified phone factor for MFA flags: %w", err)
+		}
+		if phoneEnabled && !containsStr(methods, "sms") {
+			methods = append(methods, "sms")
+		}
 	}
 	query := mfaFlagsExactSQL
 	if !es.known {
@@ -894,13 +903,12 @@ func writeMFAFlagsTx(ctx context.Context, tx *sql.Tx, userID string, inline []st
 	return nil
 }
 
-// syncMFAFlagsTx derives the inline factors on tx and writes the flags.
-func syncMFAFlagsTx(ctx context.Context, tx *sql.Tx, userID string, es emailSmsState) error {
+func (h *Handler) syncMFAFlagsTx(ctx context.Context, tx *sql.Tx, userID string, es emailSmsState) error {
 	inline, err := stepup.InlineMFAMethods(ctx, tx, userID)
 	if err != nil {
 		return err
 	}
-	return writeMFAFlagsTx(ctx, tx, userID, inline, es)
+	return h.writeMFAFlagsTx(ctx, tx, userID, inline, es)
 }
 
 // withMFAFactorWriteTx runs write (nil for a flags-only resync) and the flag
@@ -923,7 +931,7 @@ func (h *Handler) withMFAFactorWriteTx(ctx context.Context, userID string, es em
 			return err
 		}
 	}
-	if err := syncMFAFlagsTx(ctx, tx, userID, es); err != nil {
+	if err := h.syncMFAFlagsTx(ctx, tx, userID, es); err != nil {
 		return err
 	}
 	commitErr := tx.Commit()
@@ -1056,13 +1064,21 @@ func (h *Handler) GetStatus(c *gin.Context) {
 	}
 
 	// Email/SMS MFA status (stored in Redis). Read before the resync so the
-	// resync compares — and writes — all four sources, not two.
+	// resync compares — and writes — all five sources, not two.
 	emailEnabled, smsEnabled, err := h.readEmailSmsEnabled(ctx, userID)
 	if err != nil {
 		h.failMFAStatus(c, "email_sms", err)
 		return
 	}
-	actual := mfaFactorState{totp: totpActive, webauthn: webauthnCount > 0, email: emailEnabled, sms: smsEnabled}
+	phoneEnabled := false
+	if h.phone != nil {
+		phoneEnabled, err = h.phone.HasEnabledRecoveryPhone(ctx, userID)
+		if err != nil {
+			h.failMFAStatus(c, "phone", err)
+			return
+		}
+	}
+	actual := mfaFactorState{totp: totpActive, webauthn: webauthnCount > 0, email: emailEnabled, sms: smsEnabled, phone: phoneEnabled}
 	if err := h.resyncStaleMFAFlags(ctx, userID, &flags, actual); err != nil {
 		h.failMFAStatus(c, "flags_resync", err)
 		return
@@ -1091,9 +1107,9 @@ func (h *Handler) failMFAStatus(c *gin.Context, stage string, err error) {
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedLoadMFAStatus})
 }
 
-// mfaFactorState is what the four factor sources say right now.
+// mfaFactorState is what the five factor sources say right now.
 type mfaFactorState struct {
-	totp, webauthn, email, sms bool
+	totp, webauthn, email, sms, phone bool
 }
 
 // agrees reports whether the denormalized methods list every factor that is
@@ -1102,7 +1118,7 @@ func (s mfaFactorState) agrees(methods []string) bool {
 	return s.totp == containsStr(methods, "totp") &&
 		s.webauthn == containsStr(methods, "webauthn") &&
 		s.email == containsStr(methods, "email") &&
-		s.sms == containsStr(methods, "sms")
+		(s.sms || s.phone) == containsStr(methods, "sms")
 }
 
 // addTOTPStatus fills GetStatus's TOTP fields and reports whether TOTP is
@@ -1153,7 +1169,7 @@ func (h *Handler) readMFAUserFlags(ctx context.Context, userID string) (mfaUserF
 }
 
 // resyncStaleMFAFlags self-heals the denormalized flags when they disagree
-// with any of the four factor sources — including email/SMS, which a commit
+// with any of the five factor sources — including email/SMS, which a commit
 // failing after EmailSmsDisable's Redis delete can leave listed — then
 // re-reads them into f. A failed resync is returned, never served as if the
 // flags were right: the caller answers 500 rather than showing a status the
@@ -1614,7 +1630,7 @@ func (h *Handler) TOTPDisable(c *gin.Context) {
 			return
 		}
 	}
-	if err := syncMFAFlagsTx(ctx, tx, userID, es); err != nil {
+	if err := h.syncMFAFlagsTx(ctx, tx, userID, es); err != nil {
 		h.log.Error("Failed to sync MFA flags after TOTP disable", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
 		return
@@ -2047,7 +2063,7 @@ func (h *Handler) WebAuthnDeleteCredential(c *gin.Context) {
 	if !h.deleteWebAuthnTx(c, tx, userID, credentialID, es) {
 		return
 	}
-	if err := syncMFAFlagsTx(ctx, tx, userID, es); err != nil {
+	if err := h.syncMFAFlagsTx(ctx, tx, userID, es); err != nil {
 		h.log.Error("Failed to sync MFA flags after WebAuthn delete", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteCredential})
 		return
@@ -3388,6 +3404,7 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch MFA status"})
 		return
 	}
+	phoneEligible := false
 	if slices.Contains(requested, "sms") {
 		if h.phone == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationUnavailable})
@@ -3403,6 +3420,7 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "A verified phone MFA method is required"})
 			return
 		}
+		phoneEligible = true
 	}
 	var enabledMethods []string
 	err = tx.QueryRowContext(ctx, `SELECT mfa_methods FROM users WHERE id=$1`, userID).Scan(pq.Array(&enabledMethods))
@@ -3410,6 +3428,9 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 		h.log.Error("Failed to read MFA methods for recovery-only update", "error", err, "user_id", userID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch MFA status"})
 		return
+	}
+	if phoneEligible && !containsStr(enabledMethods, "sms") {
+		enabledMethods = append(enabledMethods, "sms")
 	}
 
 	if strandsSignIn(enabledMethods, requested) {
@@ -3959,7 +3980,7 @@ func (h *Handler) EmailSmsDisable(c *gin.Context) {
 	// The new state is known exactly — both off — and subj.MFAMethods is the
 	// inline set LockSubjectTx read under this transaction's lock, so the
 	// flags are written here, in the same transaction, with no Redis read.
-	if err := writeMFAFlagsTx(ctx, tx, userID, subj.MFAMethods, emailSmsState{known: true}); err != nil {
+	if err := h.writeMFAFlagsTx(ctx, tx, userID, subj.MFAMethods, emailSmsState{known: true}); err != nil {
 		h.log.Error("Failed to write MFA flags for email/SMS disable", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableEmailSms})
 		return

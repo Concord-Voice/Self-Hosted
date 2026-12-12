@@ -37,10 +37,26 @@ func TestProviderContractMalformedAndHTTPResponsesFailClosed(t *testing.T) {
 			want: ErrInvalidResponse,
 		},
 		{
+			name: "mismatched cancellation response is rejected",
+			call: func(p *Client) error {
+				return p.Cancel(context.Background(), CancelRequest{VerificationSID: testVerifySID, To: "+14155550124", AllowedChannels: []Channel{ChannelText}})
+			},
+			status: http.StatusOK, body: providerJSON(testVerifySID, testServiceSID, testNumber, StatusCanceled),
+			want: ErrInvalidResponse,
+		},
+		{
 			name: "ordinary provider refusal is redacted",
 			call: func(p *Client) error {
 				_, err := p.Start(context.Background(), StartRequest{To: testNumber, Channel: ChannelText})
 				return err
+			},
+			status: http.StatusBadRequest, body: `{"message":"provider diagnostic must stay private"}`,
+			want: ErrRejected,
+		},
+		{
+			name: "cancellation provider refusal is redacted",
+			call: func(p *Client) error {
+				return p.Cancel(context.Background(), CancelRequest{VerificationSID: testVerifySID, To: testNumber, AllowedChannels: []Channel{ChannelText}})
 			},
 			status: http.StatusBadRequest, body: `{"message":"provider diagnostic must stay private"}`,
 			want: ErrRejected,
@@ -83,4 +99,23 @@ func TestProviderContractRejectsInvalidCheckBeforeTransport(t *testing.T) {
 	require.ErrorIs(t, err, ErrRejected)
 	assert.Zero(t, calls)
 	assert.NotContains(t, strings.ToLower(err.Error()), "code")
+}
+
+func TestProviderContractRejectsInvalidCancelBeforeTransport(t *testing.T) {
+	calls := 0
+	provider := testProvider(t, func(*http.Request) (*http.Response, error) {
+		calls++
+		return testHTTPResponse(http.StatusOK, "{}"), nil
+	})
+
+	for _, request := range []CancelRequest{
+		{VerificationSID: "VE/invalid", To: testNumber, AllowedChannels: []Channel{ChannelText}},
+		{VerificationSID: testVerifySID, To: "14155550123", AllowedChannels: []Channel{ChannelText}},
+		{VerificationSID: testVerifySID, To: testNumber, AllowedChannels: nil},
+		{VerificationSID: testVerifySID, To: testNumber, AllowedChannels: []Channel{"call"}},
+	} {
+		err := provider.Cancel(context.Background(), request)
+		require.ErrorIs(t, err, ErrRejected)
+		assert.Zero(t, calls)
+	}
 }

@@ -201,11 +201,8 @@ func (h *Handler) IssueRecoveryChallengeTokenTx(ctx context.Context, tx *sql.Tx,
 	if h.phone == nil {
 		return "", "", auth.ErrRecoveryPolicyUnavailable
 	}
-	proof, err := h.phone.ValidateRecoveryPhoneProofTx(ctx, tx, userID, recoveryJTI, credEpoch, recoveryInlineMethods(methods))
-	if err != nil {
-		return "", "", err
-	}
-	return GenerateRecoveryTokenWithProof(userID, verifiedFactor, JWTSecret(h.jwtSecret), CredEpoch(credEpoch), recoveryJTI, proof)
+	return h.phone.issueRecoveryTokenWithProofTx(ctx, tx, userID, recoveryJTI, credEpoch,
+		recoveryInlineMethods(methods), verifiedFactor, JWTSecret(h.jwtSecret))
 }
 
 // recoveryPhoneProofPresentTx preserves a recovery challenge's original proof

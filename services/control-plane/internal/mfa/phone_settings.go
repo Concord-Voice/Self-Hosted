@@ -382,7 +382,7 @@ func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 		h.failMFAFactorWrite(c, "Failed to complete phone enrollment", errMsgFailedActivateMFA, err)
 		return
 	}
-	if err := syncMFAFlagsTx(ctx, tx, userID, emailSmsState{known: true, email: emailEnabled, sms: true}); err != nil {
+	if err := h.syncMFAFlagsTx(ctx, tx, userID, emailSmsState{known: true, email: emailEnabled, sms: true}); err != nil {
 		h.failMFAFactorWrite(c, "Failed to update MFA flags after phone enrollment", errMsgFailedActivateMFA, err)
 		return
 	}
@@ -494,7 +494,7 @@ func (h *Handler) PhoneDisable(c *gin.Context) {
 		h.failMFAFactorWrite(c, "Failed to clear phone recovery-only method", errMsgFailedDisableEmailSms, err)
 		return
 	}
-	if err := writeMFAFlagsTx(ctx, tx, userID, subj.MFAMethods, emailSmsState{known: true, email: emailEnabled}); err != nil {
+	if err := h.writeMFAFlagsTx(ctx, tx, userID, subj.MFAMethods, emailSmsState{known: true, email: emailEnabled}); err != nil {
 		h.failMFAFactorWrite(c, "Failed to update MFA flags after phone withdrawal", errMsgFailedDisableEmailSms, err)
 		return
 	}

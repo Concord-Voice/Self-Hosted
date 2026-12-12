@@ -299,6 +299,66 @@ func TestPhoneMFAEnrollmentWithInjectedProviderPersistsOnlyVerifiedFactor(t *tes
 	assert.Equal(t, 2, checks)
 }
 
+// regression for #622: the durable phone factor must survive status's legacy
+// Redis-marker reconciliation so recovery-only can persist its policy.
+func TestPhoneMFAStatusReconciliationRetainsDurablePhoneForRecoveryOnly(t *testing.T) {
+	provider := &recordingPhoneProvider{}
+	host, port, roots, mailCode := captureVerificationEmail(t, false)
+	ts := testhelpers.SetupTestServerWithPhoneVerificationProviderAndSMTP(t, provider, host, port, roots)
+	user := ts.CreateTestUser(t, "phone-status-recovery-only")
+	secret, _ := enrollTOTP(t, ts, user)
+	auth := testhelpers.AuthHeaders(user.AccessToken)
+
+	code, err := totp.GenerateCodeCustom(secret, time.Now(), totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	require.NoError(t, err)
+	start := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/setup", map[string]any{
+		"password": testPassword, "mfa_code": code,
+		"phone": "+1 (415) 555-0142", "route": "text",
+		"consent_version": "test-phone-consent-v1", "consented": true,
+	}, auth)
+	require.Equal(t, http.StatusCreated, start.Code, start.Body.String())
+	var operation struct {
+		ID string `json:"enrollment_id"`
+	}
+	testhelpers.ParseJSON(t, start, &operation)
+	require.NotEmpty(t, operation.ID)
+	verified := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/verify", map[string]any{
+		"enrollment_id": operation.ID, "code": "123456", "email_code": mailCode(),
+	}, auth)
+	require.Equal(t, http.StatusOK, verified.Code, verified.Body.String())
+
+	status := ts.DoRequest(http.MethodGet, urlMFAStatus, nil, auth)
+	require.Equal(t, http.StatusOK, status.Code, status.Body.String())
+	var statusBody struct {
+		Methods []string `json:"methods"`
+	}
+	testhelpers.ParseJSON(t, status, &statusBody)
+	require.Contains(t, statusBody.Methods, "sms", "status reconciliation must retain a durable verified phone without a legacy Redis SMS marker")
+
+	recoveryOnly := ts.DoRequest(http.MethodPut, urlRecoveryOnly, map[string]any{
+		"password": testPassword, "mfa_code": phoneSettingsTOTPCode(t, secret), "methods": []string{"sms"},
+	}, auth)
+	require.Equal(t, http.StatusOK, recoveryOnly.Code, recoveryOnly.Body.String())
+	var recoveryOnlyBody struct {
+		Methods []string `json:"recovery_only_methods"`
+	}
+	testhelpers.ParseJSON(t, recoveryOnly, &recoveryOnlyBody)
+	require.Equal(t, []string{"sms"}, recoveryOnlyBody.Methods)
+
+	login := ts.DoRequest(http.MethodPost, urlAuthLogin, map[string]any{"email": user.Email, "password": testPassword}, nil)
+	require.Equal(t, http.StatusOK, login.Code, login.Body.String())
+	var challenge struct {
+		Token   string   `json:"mfa_challenge_token"`
+		Methods []string `json:"methods"`
+	}
+	testhelpers.ParseJSON(t, login, &challenge)
+	require.NotEmpty(t, challenge.Token)
+	assert.Contains(t, challenge.Methods, "totp")
+	assert.NotContains(t, challenge.Methods, "sms", "the recovery-only phone must not remain eligible at the next sign-in")
+}
+
 func TestPhoneEnrollmentSMTPFailureReturnsRetryableOperation(t *testing.T) {
 	provider := &recordingPhoneProvider{}
 	host, port, roots, mailCode := captureVerificationEmail(t, true)

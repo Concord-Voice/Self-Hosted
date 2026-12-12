@@ -121,15 +121,9 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 	if attempts >= phoneOperationMaxChecks {
 		return PhoneProof{}, ErrPhoneMFAInvalid
 	}
-	// A route switch can retain the Verify SID. Bind its check to the routes
-	// already dispatched for that verification in this operation.
-	allowedChannels := make([]phoneverify.Channel, 0, len(sentRoutes))
-	for _, route := range sentRoutes {
-		channel, err := p.route(config.PhoneMFARoute(route))
-		if err != nil {
-			return PhoneProof{}, ErrPhoneMFAInvalid
-		}
-		allowedChannels = append(allowedChannels, channel)
+	allowedChannels, err := p.dispatchedChannels(sentRoutes)
+	if err != nil {
+		return PhoneProof{}, err
 	}
 	dispatchID := uuid.NewString()
 	reservation, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET check_attempts=check_attempts+1,dispatch_generation=$2,dispatch_state='in_flight',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_state='completed'`, id, dispatchID)
@@ -181,7 +175,32 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 	return p.recordCheckResult(recordCtx, candidate, result)
 }
 
+func (p *PhoneOperations) dispatchedChannels(sentRoutes []string) ([]phoneverify.Channel, error) {
+	// A route switch can retain the Verify SID. Bind its check to the routes
+	// already dispatched for that verification in this operation.
+	allowedChannels := make([]phoneverify.Channel, 0, len(sentRoutes))
+	for _, route := range sentRoutes {
+		channel, err := p.route(config.PhoneMFARoute(route))
+		if err != nil {
+			return nil, ErrPhoneMFAInvalid
+		}
+		allowedChannels = append(allowedChannels, channel)
+	}
+	return allowedChannels, nil
+}
+
 func (p *PhoneOperations) recordCheckResult(ctx context.Context, candidate pendingPhoneCheckResult, result phoneverify.CheckResult) (PhoneProof, error) {
+	switch result.Status {
+	case phoneverify.StatusCanceled, phoneverify.StatusExpired, phoneverify.StatusFailed, phoneverify.StatusDeleted, phoneverify.StatusMaxed:
+		if err := p.recordTerminalVerification(ctx, candidate.OperationID, candidate.dispatchID, candidate.providerSID, result.Status); err != nil {
+			return PhoneProof{}, err
+		}
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	case phoneverify.StatusPending, phoneverify.StatusApproved:
+		// These can still yield a local proof and must retain the claim.
+	default:
+		return p.markUncertainCheck(ctx, candidate.OperationID, candidate.dispatchID, phoneverify.ErrInvalidResponse)
+	}
 	tx, err := p.beginTx(ctx)
 	if err != nil {
 		return PhoneProof{}, fmt.Errorf("begin phone check result: %w", err)
@@ -190,12 +209,8 @@ func (p *PhoneOperations) recordCheckResult(ctx context.Context, candidate pendi
 	if err := p.generationActiveTx(ctx, tx); err != nil {
 		return PhoneProof{}, err
 	}
-	if result.Status != phoneverify.StatusApproved {
-		if result.Status != phoneverify.StatusPending {
-			if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET state='expired',dispatch_state='completed',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_generation=$2 AND state='pending' AND dispatch_state='in_flight'`, candidate.OperationID, candidate.dispatchID); err != nil {
-				return PhoneProof{}, fmt.Errorf("expire phone operation: %w", err)
-			}
-		} else if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET dispatch_state='completed',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_generation=$2 AND state='pending' AND dispatch_state='in_flight'`, candidate.OperationID, candidate.dispatchID); err != nil {
+	if result.Status == phoneverify.StatusPending {
+		if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET dispatch_state='completed',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_generation=$2 AND state='pending' AND dispatch_state='in_flight'`, candidate.OperationID, candidate.dispatchID); err != nil {
 			return PhoneProof{}, fmt.Errorf("complete pending phone check: %w", err)
 		}
 		if err := tx.Commit(); err != nil {

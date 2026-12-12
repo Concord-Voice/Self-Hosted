@@ -205,6 +205,56 @@ func TestCheckValidatesProviderDeliveryChannel(t *testing.T) {
 	}
 }
 
+func TestCancelPinsProviderIdentityAndForm(t *testing.T) {
+	provider := testProvider(t, func(request *http.Request) (*http.Response, error) {
+		assert.Equal(t, http.MethodPost, request.Method)
+		assert.Equal(t, "https://verify.twilio.com/v2/Services/"+testServiceSID+"/Verifications/"+testVerifySID, request.URL.String())
+		user, password, ok := request.BasicAuth()
+		require.True(t, ok)
+		assert.Equal(t, testAPIKeySID, user)
+		assert.Equal(t, "test-secret", password)
+		body, err := io.ReadAll(request.Body)
+		require.NoError(t, err)
+		form, err := url.ParseQuery(string(body))
+		require.NoError(t, err)
+		assert.Equal(t, "canceled", form.Get("Status"))
+		return testHTTPResponse(http.StatusOK, providerJSON(testVerifySID, testServiceSID, testNumber, StatusCanceled)), nil
+	})
+	err := provider.Cancel(context.Background(), CancelRequest{VerificationSID: testVerifySID, To: testNumber, AllowedChannels: []Channel{ChannelText}})
+	require.NoError(t, err)
+}
+
+func TestCancelValidatesProviderDeliveryChannel(t *testing.T) {
+	tests := []struct {
+		name     string
+		channels []Channel
+		body     string
+		wantErr  bool
+	}{
+		{name: "matching SMS", channels: []Channel{ChannelText}, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusCanceled, "sms")},
+		{name: "consented WhatsApp", channels: []Channel{ChannelText, ChannelWhatsApp}, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusCanceled, "whatsapp")},
+		{name: "unconsented WhatsApp", channels: []Channel{ChannelText}, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusCanceled, "whatsapp"), wantErr: true},
+		{name: "unknown channel", channels: []Channel{ChannelText}, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusCanceled, "call"), wantErr: true},
+		{name: "wrong status", channels: []Channel{ChannelText}, body: providerJSONWithChannel(testVerifySID, testServiceSID, testNumber, StatusPending, "sms"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			provider := testProvider(t, func(*http.Request) (*http.Response, error) {
+				calls++
+				return testHTTPResponse(http.StatusOK, tt.body), nil
+			})
+			err := provider.Cancel(context.Background(), CancelRequest{VerificationSID: testVerifySID, To: testNumber, AllowedChannels: tt.channels})
+			require.Equal(t, 1, calls, "one provider POST per cancel")
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrInvalidResponse)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestStartRejectsOversizedResponse(t *testing.T) {
 	calls := 0
 	provider := testProvider(t, func(*http.Request) (*http.Response, error) {
@@ -225,6 +275,9 @@ func TestProviderRefusalsDoNotReturnSuccess(t *testing.T) {
 		{"not found is terminal", func(p *Client) error {
 			_, err := p.Check(context.Background(), CheckRequest{VerificationSID: testVerifySID, To: testNumber, Code: "123456", AllowedChannels: []Channel{ChannelText}})
 			return err
+		}, ErrTerminal},
+		{"not found cancellation is terminal", func(p *Client) error {
+			return p.Cancel(context.Background(), CancelRequest{VerificationSID: testVerifySID, To: testNumber, AllowedChannels: []Channel{ChannelText}})
 		}, ErrTerminal},
 		{"rate limit is not approval", func(p *Client) error {
 			_, err := p.Start(context.Background(), StartRequest{To: testNumber, Channel: ChannelText})

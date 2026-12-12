@@ -134,16 +134,25 @@ func GenerateRecoveryToken(userID, verifiedFactor string, jwtSecret JWTSecret, c
 // recovery proof. The proof data is signed and revalidated by the recovery
 // policy before a token consumer proceeds.
 func GenerateRecoveryTokenWithProof(userID, verifiedFactor string, jwtSecret JWTSecret, credEpoch CredEpoch, recoveryProofID string, phoneProof PhoneRecoveryProof) (string, string, error) {
+	token, jti, _, err := generateRecoveryTokenWithProofExpiry(userID, verifiedFactor, jwtSecret, credEpoch, recoveryProofID, phoneProof)
+	return token, jti, err
+}
+
+// generateRecoveryTokenWithProofExpiry returns the exact expiration signed into
+// the final recovery JWT. Compound recovery persists that same deadline with
+// the consumed proof and phone operation, so they remain available for exactly
+// the authority lifetime and no longer than it.
+func generateRecoveryTokenWithProofExpiry(userID, verifiedFactor string, jwtSecret JWTSecret, credEpoch CredEpoch, recoveryProofID string, phoneProof PhoneRecoveryProof) (string, string, time.Time, error) {
 	if !isRecoveryFactor(verifiedFactor) {
-		return "", "", fmt.Errorf("invalid recovery proof")
+		return "", "", time.Time{}, fmt.Errorf("invalid recovery proof")
 	}
 	// SMS authority is never a legacy stand-alone recovery proof. It can only
 	// arise from the typed compound path after a durable email-and-phone
 	// ceremony supplied both the recovery JTI and exact phone factor revision.
 	if verifiedFactor == "sms" && (recoveryProofID == "" || phoneProof.FactorID == "" || phoneProof.FactorRevision == "") {
-		return "", "", fmt.Errorf("invalid recovery proof")
+		return "", "", time.Time{}, fmt.Errorf("invalid recovery proof")
 	}
-	return generateChallengeTokenWithTTL(ChallengeClaims{
+	return generateChallengeTokenWithTTLAndExpiry(ChallengeClaims{
 		UserID:                      userID,
 		Purpose:                     PurposeRecovery,
 		RecoveryFactor:              verifiedFactor,
@@ -161,6 +170,13 @@ func isRecoveryFactor(factor string) bool {
 
 // generateChallengeTokenWithTTL creates a purpose-bound JWT with a configurable TTL.
 func generateChallengeTokenWithTTL(claims ChallengeClaims, jwtSecret JWTSecret, ttl time.Duration) (string, string, error) {
+	token, jti, _, err := generateChallengeTokenWithTTLAndExpiry(claims, jwtSecret, ttl)
+	return token, jti, err
+}
+
+// generateChallengeTokenWithTTLAndExpiry returns the exact NumericDate stored
+// in the signed JWT rather than recomputing a deadline from a second clock read.
+func generateChallengeTokenWithTTLAndExpiry(claims ChallengeClaims, jwtSecret JWTSecret, ttl time.Duration) (string, string, time.Time, error) {
 	jti := uuid.New().String()
 	now := time.Now()
 
@@ -175,10 +191,10 @@ func generateChallengeTokenWithTTL(claims ChallengeClaims, jwtSecret JWTSecret, 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	signed, err := token.SignedString([]byte(jwtSecret))
 	if err != nil {
-		return "", "", fmt.Errorf("sign challenge token: %w", err)
+		return "", "", time.Time{}, fmt.Errorf("sign challenge token: %w", err)
 	}
 
-	return signed, jti, nil
+	return signed, jti, claims.ExpiresAt.Time, nil
 }
 
 // ValidateChallengeToken validates an MFA challenge token and checks its purpose.

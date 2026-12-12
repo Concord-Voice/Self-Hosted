@@ -44,7 +44,10 @@ func TestPhoneRecoveryStorageContractRejectsMalformedAuthority(t *testing.T) {
 		{"wrong phone purpose", func() error {
 			return p.RecordRecoveryPhoneProofTx(ctx, nil, PhoneProof{UserID: "u", ChallengeJTI: "j", OperationID: "o", FactorID: "f", FactorRevision: "r", Purpose: PhonePurposeLogin})
 		}},
-		{"missing transaction for proof consumption", func() error { _, err := p.ValidateRecoveryPhoneProofTx(ctx, nil, "u", "j", "", nil); return err }},
+		{"missing transaction for proof consumption", func() error {
+			_, _, err := p.validateRecoveryProofTx(ctx, nil, recoveryProofValidationRequest{userID: "u", recoveryJTI: "j"})
+			return err
+		}},
 		{"missing transaction for consumed proof", func() error {
 			return p.ValidateConsumedRecoveryPhoneProofTx(ctx, nil, "u", "j", "", PhoneRecoveryProof{}, nil)
 		}},

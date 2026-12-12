@@ -303,10 +303,12 @@ func (p *PhoneOperations) RecordRecoveryPhoneProofTx(ctx context.Context, tx *sq
 	return nil
 }
 
-// ValidateRecoveryPhoneProofTx checks every durable proof anchor while the
-// caller holds the user lock, then consumes exactly the recovery proof and its
-// approved local operation before final recovery authority is signed.
-func (p *PhoneOperations) ValidateRecoveryPhoneProofTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, credentialEpoch string, currentInline []string) (PhoneRecoveryProof, error) {
+// issueRecoveryTokenWithProofTx validates every durable proof anchor while the
+// caller holds the user lock, creates final recovery authority, then consumes
+// exactly the proof and approved operation under the final JWT's signed expiry.
+// Keeping these stages in one transaction prevents a final token from outliving
+// either durable guard, without extending unfinished challenges.
+func (p *PhoneOperations) issueRecoveryTokenWithProofTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, credentialEpoch string, currentInline []string, verifiedFactor string, jwtSecret JWTSecret) (string, string, error) {
 	proof, operationID, err := p.validateRecoveryProofTx(ctx, tx, recoveryProofValidationRequest{
 		userID:          userID,
 		recoveryJTI:     recoveryJTI,
@@ -314,39 +316,57 @@ func (p *PhoneOperations) ValidateRecoveryPhoneProofTx(ctx context.Context, tx *
 		currentInline:   currentInline,
 	})
 	if err != nil {
-		return PhoneRecoveryProof{}, err
+		return "", "", err
+	}
+	token, jti, recoveryTokenExpiresAt, err := generateRecoveryTokenWithProofExpiry(userID, verifiedFactor, jwtSecret, CredEpoch(credentialEpoch), recoveryJTI, proof)
+	if err != nil {
+		return "", "", err
+	}
+	if err := p.consumeValidatedRecoveryPhoneProofTx(ctx, tx, userID, recoveryJTI, operationID, recoveryTokenExpiresAt); err != nil {
+		return "", "", err
+	}
+	return token, jti, nil
+}
+
+// consumeValidatedRecoveryPhoneProofTx spends the rows already locked and
+// validated by validateRecoveryProofTx. The final JWT is generated after its
+// proof fields are known but before this call, so both durable records receive
+// precisely the signed final-authority deadline in this same transaction.
+func (p *PhoneOperations) consumeValidatedRecoveryPhoneProofTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, operationID string, recoveryTokenExpiresAt time.Time) error {
+	if !recoveryTokenExpiresAt.After(time.Now()) {
+		return auth.ErrRecoveryProofInvalid
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations
-		SET state = 'consumed', consumed_at = clock_timestamp(), updated_at = clock_timestamp()
-		WHERE operation_id = $1::uuid AND state = 'approved'`, operationID)
+		SET state = 'consumed', consumed_at = clock_timestamp(), expires_at = $2, updated_at = clock_timestamp()
+		WHERE operation_id = $1::uuid AND state = 'approved'`, operationID, recoveryTokenExpiresAt)
 	if err != nil {
-		return PhoneRecoveryProof{}, fmt.Errorf("%w: consume recovery phone operation: %w", auth.ErrRecoveryPolicyUnavailable, err)
+		return fmt.Errorf("%w: consume recovery phone operation: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
 	if affected, err := result.RowsAffected(); err != nil {
-		return PhoneRecoveryProof{}, fmt.Errorf("%w: inspect recovery phone operation consumption: %w", auth.ErrRecoveryPolicyUnavailable, err)
+		return fmt.Errorf("%w: inspect recovery phone operation consumption: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	} else if affected != 1 {
-		return PhoneRecoveryProof{}, auth.ErrRecoveryProofInvalid
+		return auth.ErrRecoveryProofInvalid
 	}
 	var destinationDigest string
 	if err := tx.QueryRowContext(ctx, `SELECT destination_digest FROM phone_mfa_operations
 		WHERE operation_id = $1::uuid AND state = 'consumed'`, operationID).Scan(&destinationDigest); err != nil {
-		return PhoneRecoveryProof{}, fmt.Errorf("%w: read consumed recovery phone destination: %w", auth.ErrRecoveryPolicyUnavailable, err)
+		return fmt.Errorf("%w: read consumed recovery phone destination: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
 	result, err = tx.ExecContext(ctx, `UPDATE mfa_recovery_phone_proofs
-		SET consumed_at = clock_timestamp(), updated_at = clock_timestamp()
-		WHERE recovery_jti = $1 AND user_id = $2 AND consumed_at IS NULL`, recoveryJTI, userID)
+		SET consumed_at = clock_timestamp(), expires_at = $3, updated_at = clock_timestamp()
+		WHERE recovery_jti = $1 AND user_id = $2 AND consumed_at IS NULL`, recoveryJTI, userID, recoveryTokenExpiresAt)
 	if err != nil {
-		return PhoneRecoveryProof{}, fmt.Errorf("%w: consume recovery phone proof: %w", auth.ErrRecoveryPolicyUnavailable, err)
+		return fmt.Errorf("%w: consume recovery phone proof: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
 	if affected, err := result.RowsAffected(); err != nil {
-		return PhoneRecoveryProof{}, fmt.Errorf("%w: inspect recovery phone proof consumption: %w", auth.ErrRecoveryPolicyUnavailable, err)
+		return fmt.Errorf("%w: inspect recovery phone proof consumption: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	} else if affected != 1 {
-		return PhoneRecoveryProof{}, auth.ErrRecoveryProofInvalid
+		return auth.ErrRecoveryProofInvalid
 	}
 	if err := p.releaseConsumedDestinationTx(ctx, tx, operationID, destinationDigest); err != nil {
-		return PhoneRecoveryProof{}, fmt.Errorf("%w: release consumed recovery phone destination: %w", auth.ErrRecoveryPolicyUnavailable, err)
+		return fmt.Errorf("%w: release consumed recovery phone destination: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
-	return proof, nil
+	return nil
 }
 
 // ValidateConsumedRecoveryPhoneProofTx is the non-mutating guard used by

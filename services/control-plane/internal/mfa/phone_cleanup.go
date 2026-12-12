@@ -71,11 +71,19 @@ func cleanupExpiredPhoneOperations(ctx context.Context, db *sql.DB, limit int) (
 
 	rows, err := tx.QueryContext(ctx, `
 		SELECT operation_id::text, purpose
-		FROM phone_mfa_operations
+		FROM phone_mfa_operations o
 		WHERE expires_at <= clock_timestamp()
+		  -- Retain the pinned SID for a verified owner's safe restart only
+		  -- until its claim ends. This never extends authorization.
+		  AND NOT (o.purpose IN ('login','recovery_challenge') AND o.factor_id IS NOT NULL
+		    AND o.state='pending' AND o.dispatch_state IN ('completed','in_flight')
+		    AND EXISTS (SELECT 1 FROM phone_mfa_destination_claims d
+		      WHERE d.service_namespace=$2 AND d.destination_digest=o.destination_digest
+		        AND d.owner_operation_id=o.operation_id AND d.owner_generation=o.provider_generation
+		        AND d.safe_reuse_after>clock_timestamp()))
 		ORDER BY expires_at, operation_id
 		LIMIT $1
-		FOR UPDATE SKIP LOCKED`, limit)
+		FOR UPDATE SKIP LOCKED`, limit, phoneServiceNamespace)
 	if err != nil {
 		return 0, 0, fmt.Errorf("select expired phone operations: %w", err)
 	}

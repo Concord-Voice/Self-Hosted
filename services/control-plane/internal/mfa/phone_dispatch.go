@@ -18,6 +18,7 @@ import (
 // A dispatch is reserved in PostgreSQL before a single network request. The
 // dispatch ID distinguishes retries even when Verify returns the same SID.
 type phoneDispatch struct {
+	cancel                                        *phoneverify.CancelRequest
 	id, nonce, userID, phone, digest, expectedSID string
 	route                                         config.PhoneMFARoute
 	expires, deadline                             time.Time
@@ -77,7 +78,18 @@ func (p *PhoneOperations) send(ctx context.Context, r phoneSendRequest) (PhoneOp
 	if err != nil {
 		return PhoneOperation{}, err
 	}
-	d, err := p.reserveSend(ctx, r)
+	canceler, canCancel := p.provider.(phoneverify.Canceler)
+	d, err := p.reserveSend(ctx, r, canCancel && r.jti != "")
+	if err != nil {
+		return PhoneOperation{}, err
+	}
+	if d.cancel != nil {
+		if err := p.cancelExpiredChallenge(ctx, canceler, d); err != nil {
+			return PhoneOperation{}, err
+		}
+		// Revalidate the challenge, current consent, policy and budget after I/O.
+		d, err = p.reserveSend(ctx, r, false)
+	}
 	if err != nil {
 		return PhoneOperation{}, err
 	}
@@ -90,7 +102,7 @@ func (p *PhoneOperations) send(ctx context.Context, r phoneSendRequest) (PhoneOp
 	return p.recordSend(recordCtx, d, channel, result, sendErr)
 }
 
-func (p *PhoneOperations) reserveSend(ctx context.Context, r phoneSendRequest) (phoneDispatch, error) {
+func (p *PhoneOperations) reserveSend(ctx context.Context, r phoneSendRequest, canCancel bool) (phoneDispatch, error) {
 	var d phoneDispatch
 	tx, err := p.beginTx(ctx)
 	if err != nil {
@@ -119,10 +131,13 @@ func (p *PhoneOperations) reserveSend(ctx context.Context, r phoneSendRequest) (
 	if r.operationID != "" {
 		err = p.reserveRetryTx(ctx, tx, r, epoch, &d)
 	} else {
-		err = p.reserveFirstSendTx(ctx, tx, r, epoch, &d)
+		err = p.reserveFirstSendTx(ctx, tx, r, epoch, &d, canCancel)
 	}
 	if err != nil {
 		return d, err
+	}
+	if d.cancel != nil {
+		return d, tx.Commit()
 	}
 	if err = p.charge(ctx, "send", r.userID, d.digest); err != nil {
 		return d, err
@@ -193,7 +208,7 @@ func (p *PhoneOperations) challengeContactTx(ctx context.Context, tx *sql.Tx, r 
 	return f, phoneLookupErr(err)
 }
 
-func (p *PhoneOperations) reserveFirstSendTx(ctx context.Context, tx *sql.Tx, r phoneSendRequest, epoch string, d *phoneDispatch) error {
+func (p *PhoneOperations) reserveFirstSendTx(ctx context.Context, tx *sql.Tx, r phoneSendRequest, epoch string, d *phoneDispatch, canCancel bool) error {
 	d.id = uuid.NewString()
 	var f phoneMaterial
 	var storedVersion any
@@ -220,7 +235,10 @@ func (p *PhoneOperations) reserveFirstSendTx(ctx context.Context, tx *sql.Tx, r 
 		return err
 	}
 	d.digest = f.digest
-	if err = p.reserveDestinationTx(ctx, tx, d.digest, d.id); err != nil {
+	if err = p.reserveDestinationTx(ctx, tx, d.digest, d.id, r); err != nil {
+		if canCancel && errors.Is(err, ErrPhoneMFAConflict) {
+			return p.reserveCancellationTx(ctx, tx, d, f, r.jti)
+		}
 		return err
 	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO phone_mfa_operations

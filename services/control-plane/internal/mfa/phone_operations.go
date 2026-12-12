@@ -160,7 +160,7 @@ func (p *PhoneOperations) beginTx(ctx context.Context) (*sql.Tx, error) {
 
 func rollbackPhone(tx *sql.Tx) { _ = tx.Rollback() }
 
-func (p *PhoneOperations) reserveDestinationTx(ctx context.Context, tx *sql.Tx, digest, operationID string) error {
+func (p *PhoneOperations) reserveDestinationTx(ctx context.Context, tx *sql.Tx, digest, operationID string, r phoneSendRequest) error {
 	// The unique namespace/digest key serializes inserts including a missing
 	// row. A claim has no account FK, so deletion cannot shorten its deadline.
 	res, err := tx.ExecContext(ctx, `INSERT INTO phone_mfa_destination_claims
@@ -175,8 +175,27 @@ func (p *PhoneOperations) reserveDestinationTx(ctx context.Context, tx *sql.Tx, 
 		return fmt.Errorf("reserve phone destination: %w", err)
 	}
 	n, err := res.RowsAffected()
-	if err == nil && n == 0 {
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrPhoneMFAConflict
 	}
-	return err
+	if r.purpose != PhonePurposeEnrollment {
+		return nil
+	}
+	// Check in a new READ COMMITTED statement after acquiring the claim.
+	// A concurrent activation publishes the factor and releases that same
+	// claim in one transaction. A conflict rolls back our tentative claim.
+	var owned bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM user_mfa_phone_factors
+		WHERE destination_digest=$1 AND enabled AND user_id<>$2
+	)`, digest, r.userID).Scan(&owned); err != nil {
+		return fmt.Errorf("check verified phone destination: %w", err)
+	}
+	if owned {
+		return ErrPhoneMFAConflict
+	}
+	return nil
 }
