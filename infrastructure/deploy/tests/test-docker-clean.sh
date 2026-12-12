@@ -15,6 +15,14 @@ pass() { PASS=$((PASS + 1)); echo "  PASS: $1"; }
 fail() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
 assert_contains() { grep -Eq -- "$2" "$LOG" && pass "$1" || fail "$1 (no line matching '$2')"; }
 assert_not_contains() { grep -Eq -- "$2" "$LOG" && fail "$1 (found '$2')" || pass "$1"; }
+# The prune and disk-report calls, in order, must equal the remaining arguments.
+assert_sequence() {
+  local name="$1" got want
+  shift
+  got="$(grep -E 'prune|^system df$' "$LOG")"
+  want="$(printf '%s\n' "$@")"
+  [[ "$got" == "$want" ]] && pass "$name" || fail "$name (got: ${got//$'\n'/ | })"
+}
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -41,18 +49,21 @@ run_clean() {
 echo "Test 1: conservative mode caps the build cache"
 run_clean; rc=$?
 [[ $rc -eq 0 ]] && pass "exit 0" || { fail "exit $rc"; cat "$TMP/out"; }
-assert_contains "image prune keeps 168h" '^image prune -af --filter until=168h$'
-assert_contains "builder prune keeps 168h" '^builder prune -af --filter until=168h$'
-assert_contains "builder cache capped at 10GB" '^builder prune -af --max-used-space 10GB$'
-assert_not_contains "no egress prune in direct mode" 'buildx prune'
-assert_not_contains "never prunes volumes" 'volume|system prune'
+assert_sequence "reports, prunes by age, caps the cache, reports" \
+  'system df' \
+  'image prune -af --filter until=168h' \
+  'builder prune -af --filter until=168h' \
+  'builder prune -af --max-used-space 10GB' \
+  'system df'
 
 echo "Test 2: aggressive mode"
 run_clean --aggressive
-assert_contains "image prune without filter" '^image prune -af$'
-assert_contains "builder prune without filter" '^builder prune -af$'
-assert_contains "container prune keeps 24h" '^container prune -f --filter until=24h$'
-assert_not_contains "never prunes volumes" 'volume|system prune'
+assert_sequence "reports, prunes without a filter, reports" \
+  'system df' \
+  'image prune -af' \
+  'builder prune -af' \
+  'container prune -f --filter until=24h' \
+  'system df'
 
 echo "Test 3: a failing prune stops the run"
 DOCKER_STUB_FAIL="builder prune -af --filter" run_clean; rc=$?
