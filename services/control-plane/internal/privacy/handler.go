@@ -242,7 +242,15 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 	// deliveryFailed marks a DURABLE erasure whose presence delivery did not
 	// settle. The account is gone; only the fan-out failed.
 	var deliveryFailed bool
-	if err = h.account.DeleteAccount(c.Request.Context(), erasure); err != nil {
+	// queued marks an erasure whose job committed and disabled the account but
+	// had not finished when DeleteAccount returned; the worker resumes it.
+	var queued bool
+	if err = h.account.DeleteAccount(c.Request.Context(), erasure); errors.Is(err, users.ErrErasureQueued) {
+		queued = true
+		if h.log != nil {
+			h.log.Warn("erase-account: erasure job queued", "user_id", userID, "failure_class", "erasure_job")
+		}
+	} else if err != nil {
 		if h.writeDeleteAccountFailure(c, userID, err) {
 			return
 		}
@@ -265,6 +273,14 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 			)
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "access token revocation failed"})
+		return
+	}
+
+	// Disabled and de-authorized; the job deletes the account when it finishes.
+	// The client observes completion when the account no longer exists (any
+	// further request with its credentials answers as for an unknown account).
+	if queued {
+		c.JSON(http.StatusAccepted, gin.H{"status": "erasure_in_progress"})
 		return
 	}
 

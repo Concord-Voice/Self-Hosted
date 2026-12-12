@@ -429,6 +429,33 @@ func TestEraseAccount_DurableDeliveryFailureStillRevokesTokens(t *testing.T) {
 	assert.Positive(t, ttl, "the disabled marker must carry a TTL, not linger forever")
 }
 
+// A queued erasure job has disabled the account: the route revokes the access
+// tokens and answers 202 erasure_in_progress.
+func TestEraseAccount_QueuedJobRevokesTokensAndAnswersAccepted(t *testing.T) {
+	rdb := redistest.Client(t)
+	userID, jti := "queued-user-uuid", "queued-current-token"
+	stub := &stubAccountDeleter{err: errors.Join(users.ErrErasureQueued, errors.New("batch failed"))}
+	h := privacy.NewHandler(stub, rdb, logger.New("test"))
+	c, w := newTestContext(t, `{}`, userID)
+	c.Set(middleware.JWTClaimsContextKey, jwt.MapClaims{
+		"jti": jti,
+		"exp": float64(time.Now().Add(10 * time.Minute).Unix()),
+	})
+
+	h.EraseAccount(c)
+
+	require.True(t, stub.called)
+	assert.Equal(t, http.StatusAccepted, c.Writer.Status())
+	assert.JSONEq(t, `{"status":"erasure_in_progress"}`, w.Body.String())
+	ctx := context.Background()
+	blacklisted, err := rdb.Exists(ctx, "blacklist:"+jti).Result()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, blacklisted, "the access token's jti must be blacklisted")
+	disabled, err := rdb.Exists(ctx, middleware.UserDisabledKey(userID)).Result()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, disabled, "the user_disabled key must be set")
+}
+
 func TestEraseAccount_CandidateSetDriftReturnsConflictWithoutRevocation(t *testing.T) {
 	rdb := redistest.Client(t)
 	userID, jti := "drift-user-uuid", "drift-current-token"

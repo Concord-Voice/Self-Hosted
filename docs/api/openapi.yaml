@@ -14396,23 +14396,38 @@ paths:
         '204':
           description: Account erased
         '202':
-          description: Email confirmation sent; account remains present
+          description: >-
+            Accepted, not finished. Either an email confirmation was sent and
+            the account remains present (email_confirmation_required), or the
+            erasure job is queued (erasure_in_progress): the account is
+            disabled and its access tokens revoked now, and a background
+            worker deletes it when the remaining channel key fences and the
+            final step complete. Completion is observed when the account no
+            longer exists.
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: false
-                required: [status, request_id, expires_in]
-                properties:
-                  status:
-                    type: string
-                    enum: [email_confirmation_required]
-                  request_id:
-                    type: string
-                    format: uuid
-                  expires_in:
-                    type: integer
-                    description: Confirmation lifetime in seconds.
+                oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [status, request_id, expires_in]
+                    properties:
+                      status:
+                        type: string
+                        enum: [email_confirmation_required]
+                      request_id:
+                        type: string
+                        format: uuid
+                      expires_in:
+                        type: integer
+                        description: Confirmation lifetime in seconds.
+                  - type: object
+                    additionalProperties: false
+                    required: [status]
+                    properties:
+                      status:
+                        type: string
+                        enum: [erasure_in_progress]
         '400':
           description: Malformed body, unsupported field, or invalid owned-server acknowledgement
           content:

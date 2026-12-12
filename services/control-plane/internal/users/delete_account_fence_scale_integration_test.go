@@ -11,8 +11,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
+
+// undeliveredFencer fences as the wrapped fencer does and skips the
+// post-commit revocation cues: the test hub is not running, so a broadcast
+// would wait out its timeout and the job time would measure that wait.
+type undeliveredFencer struct{ ChannelKeyFencer }
+
+func (undeliveredFencer) CompleteChannelAuthorityMutationWithRotations(context.Context, string, []string, rbac.PresenceRecheckPlan, []keyrotation.Rotation, map[string][]string) {
+}
 
 // seedScaleServers creates servers non-owned by member, each with
 // channelsPerServer text channels at epoch 1 for the owner and the member.
@@ -152,6 +162,68 @@ func TestEraseFenceWorstCase(t *testing.T) {
 			assert.Equal(t, tc.servers*tc.channels, result.revokedRows)
 			if tc.limit > 0 {
 				assert.Less(t, result.duration, tc.limit, "the fence step exceeds its spec OQ-8 limit")
+			}
+		})
+	}
+}
+
+// TestEraseJobScale runs the whole erasure job (request transaction, 50-channel
+// fence batches, final transaction) and reports the longest batch lock hold
+// and the total job time. Post-commit cues are left out (undeliveredFencer).
+//
+// Measured 2026-12-11 on the local test Postgres (postgres:16-alpine in
+// Docker):
+//
+//	realistic  request 142 ms, 20 batches, longest hold 135 ms, mean 59 ms, total 1.6 s
+//	stress     request 3.9 s, 1,000 batches, longest hold 448 ms, mean 44 ms, total 49 s
+//
+// Asserted: every batch under the 2 s stress limit, and the realistic request
+// transaction under 500 ms. The stress request transaction (50,000 progress
+// rows under the account's users lock) exceeds 2 s and is logged, not asserted.
+func TestEraseJobScale(t *testing.T) {
+	if testing.Short() {
+		t.Skip("scale measurement")
+	}
+	cases := []struct {
+		name              string
+		servers, channels int
+	}{
+		{"realistic", 20, 50},
+		{"stress", 100, 500},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, cleanup := testdb.SetupTestDB(t)
+			t.Cleanup(cleanup)
+			owner, member := testdb.CreateUser(t, db), testdb.CreateUser(t, db)
+			seedScaleServers(t, db, owner, member, tc.servers, tc.channels)
+			service := newFencedAccountService(t, db)
+			service.channelKeyFencer = undeliveredFencer{service.channelKeyFencer}
+			ctx := testdb.ActorContext(context.Background(), t, db, member.String())
+
+			start := time.Now()
+			require.NoError(t, service.enqueueAccountErasure(ctx,
+				AccountErasureRequest{Actor: loginfamilyIdentityForTest(ctx, member), testBypassProof: true}, nil))
+			request := time.Since(start)
+			stats, err := service.runErasureJob(context.Background(), member, "")
+			total := time.Since(start)
+			require.NoError(t, err)
+
+			var longest, sum time.Duration
+			channels := 0
+			for _, stat := range stats {
+				longest = max(longest, stat.Hold)
+				sum += stat.Hold
+				channels += stat.Channels
+				assert.LessOrEqual(t, stat.Channels, erasureFenceBatchSize)
+			}
+			t.Logf("erasure job %s: channels=%d request_tx=%s batches=%d longest_batch_hold=%s mean_batch_hold=%s total=%s",
+				tc.name, channels, request, len(stats), longest, sum/time.Duration(max(len(stats), 1)), total)
+			assert.Equal(t, tc.servers*tc.channels, channels)
+			assert.Equal(t, 0, countUsers(t, db, member))
+			assert.Less(t, longest, 2*time.Second, "a fence batch exceeds the spec OQ-8 stress limit")
+			if tc.name == "realistic" {
+				assert.Less(t, request, 500*time.Millisecond, "the request transaction exceeds the spec OQ-8 realistic limit")
 			}
 		})
 	}
