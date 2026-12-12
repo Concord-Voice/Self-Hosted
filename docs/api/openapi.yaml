@@ -14342,7 +14342,11 @@ paths:
         link valid for 15 minutes and returns 202; retry with its request ID
         and token to erase.
         The confirmation is bound to the login family, credential epoch, and
-        owned-server set. Rate limit: 3 requests per 24 hours (user-based).
+        owned-server set. In the same transaction the account leaves every
+        server it belongs to but does not own, and each such server's channel
+        key epochs advance; the request is refused with 500, and nothing is
+        erased, when the server cannot fence those keys.
+        Rate limit: 3 requests per 24 hours (user-based).
       security:
       - BearerAuth: []
       requestBody:
@@ -14447,7 +14451,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '500':
-          description: Account erasure failed or its commit outcome could not be confirmed; do not assume the account remains present
+          description: >-
+            Account erasure failed or its commit outcome could not be confirmed;
+            do not assume the account remains present. Also returned, with the
+            account unchanged, when the account belongs to a server it does not
+            own and the server channel key fence is unavailable.
           content:
             application/json:
               schema:

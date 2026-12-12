@@ -375,6 +375,7 @@ export DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/conco
 - [ ] **Step 3: Decide.** If both pass, no code change and the single transaction stays. If either fails, implement the spec OQ-8 batching in `fenceErasedAccountKeysTx`: batches of 10 servers, each its own committed transaction, then a final transaction that re-fences leftovers and deletes the account. Add `TestEraseBatchFailureKeepsAccount` (a fault injected in batch 2 leaves the account row present, batch 1 committed, a retry completes) and `TestEraseBatchEveryFenceCommitsBeforeAccountDelete`.
 - [ ] **Step 4: Run** `go test -race -p 1 ./internal/users/ -run 'TestEraseFenceWorstCase|TestEraseBatch' -v`. Expected: PASS.
 - [ ] **Step 5: Commit.** `test: measure erasure fence cost and batch past the threshold`
+- **Status 2026-12-11.** Step 1 measured both cases over the threshold (spec OQ-8, Measured). The lead chose 50-channel batches run by a background job with the request returning 202; that replaces Step 3's 10-server batches. It waits on the set-based fence in the RBAC authority coordinator and on the open design points listed in spec OQ-8.
 
 ### Task 14: Desktop successor wraps skip keyless participants (D10)
 
