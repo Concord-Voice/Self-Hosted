@@ -197,8 +197,10 @@ func (s *AccountService) resumeOneErasureJob(ctx context.Context) bool {
 		WHERE user_id = (
 			SELECT user_id FROM account_erasure_jobs
 			WHERE lease_until IS NULL OR lease_until < NOW()
-			ORDER BY requested_at LIMIT 1
-			FOR UPDATE SKIP LOCKED)
+			ORDER BY requested_at LIMIT 1)
+		  -- Re-checked on the newest row version, so two workers that pick
+		  -- the same job lease it once: the second updates no row.
+		  AND (lease_until IS NULL OR lease_until < NOW())
 		RETURNING user_id`, int(erasureJobLease/time.Second)).Scan(&userID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false

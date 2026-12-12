@@ -451,7 +451,7 @@ func TestEraseAccount_QueuedJobRevokesTokensAndAnswersAccepted(t *testing.T) {
 	blacklisted, err := rdb.Exists(ctx, "blacklist:"+jti).Result()
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, blacklisted, "the access token's jti must be blacklisted")
-	disabled, err := rdb.Exists(ctx, middleware.UserDisabledKey(userID)).Result()
+	disabled, err := rdb.Exists(ctx, middleware.UserDisabledKey(c.GetString("user_id"))).Result()
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, disabled, "the user_disabled key must be set")
 }
