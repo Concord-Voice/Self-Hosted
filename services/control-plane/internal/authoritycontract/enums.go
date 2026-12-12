@@ -19,6 +19,11 @@ const (
 	OpBindRecovery       = "bind_recovery"
 	OpCancelRecoveryBind = "cancel_recovery_bind"
 	ScopeStatus          = "status"
+
+	// OpRotateDKX is reserved (§4.7): it decodes in device-intent #6,
+	// device-result #8 and delegation scope #14, and ApplyDeviceOp refuses it
+	// as malformed_for_op. No writer, route or ceremony emits it.
+	OpRotateDKX = "rotate_dkx"
 )
 
 // States (§2.5 result #10) and assurances (result #23).
@@ -136,8 +141,9 @@ var (
 	publishedOps = []string{OpCancelPending, OpEnrollExisting, OpEnrollNew, OpErase, OpRecover,
 		OpReplaceRoot, OpRevokeRoot, OpRotateEK, OpRotateRoot, OpSuspend, OpUnsuspend}
 	deviceOps = []string{OpAddDevice, OpBindRecovery, OpCancelRecoveryBind, OpEnrollExisting, OpEnrollNew,
-		OpRecover, OpReplaceRoot, OpRotateEK, OpRotateRoot, OpUnsuspend}
-	scopeValues       = append(slices.Clone(publishedOps), OpAddDevice, OpBindRecovery, OpCancelRecoveryBind, ScopeStatus)
+		OpRecover, OpReplaceRoot, OpRotateDKX, OpRotateEK, OpRotateRoot, OpUnsuspend}
+	scopeValues = append(slices.Clone(publishedOps), OpAddDevice, OpBindRecovery, OpCancelRecoveryBind, OpRotateDKX,
+		ScopeStatus)
 	stateValues       = []string{StateAbsent, StateActive, StateSuspended, StatePending, StateDisputed, StateErased}
 	priorStateValues  = []string{"", StateAbsent, StateActive, StateSuspended}
 	assuranceValues   = []string{"", AssuranceInitial, AssuranceContinuity, AssuranceRecovery, AssuranceUnverified}

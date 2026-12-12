@@ -249,7 +249,8 @@ func TestDeviceIntentForOpSingleFaults(t *testing.T) {
 	good[OpAddDevice] = private(withNew(withActor(devIntent(OpAddDevice))))
 	good[OpBindRecovery] = private(withBind(withActor(devIntent(OpBindRecovery))))
 	good[OpCancelRecoveryBind] = private(withBind(withActor(devIntent(OpCancelRecoveryBind))))
-	require.Len(t, good, len(deviceOps), "every device-intent op (§2.5 #6) has a row")
+	require.Len(t, good, len(deviceOps)-1, "every device-intent op (§2.5 #6) has a row but the reserved one (§4.7)")
+	require.NotContains(t, good, OpRotateDKX)
 	for op, di := range good {
 		require.Equal(t, Refusal(""), DeviceIntentForOp(di, cand), op)
 	}

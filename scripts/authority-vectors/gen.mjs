@@ -101,8 +101,9 @@ const SIGo = opt(B(96));
 const PUBLISHED_OPS = ['cancel_pending', 'enroll_existing', 'enroll_new', 'erase', 'recover', 'replace_root',
   'revoke_root', 'rotate_ek', 'rotate_root', 'suspend', 'unsuspend'];
 const DEVICE_OPS = ['add_device', 'bind_recovery', 'cancel_recovery_bind', 'enroll_existing', 'enroll_new',
-  'recover', 'replace_root', 'rotate_ek', 'rotate_root', 'unsuspend'];
-const SCOPE = [...PUBLISHED_OPS, 'add_device', 'bind_recovery', 'cancel_recovery_bind', 'status'];
+  'recover', 'replace_root', 'rotate_dkx', 'rotate_ek', 'rotate_root', 'unsuspend'];
+// rotate_dkx is reserved (§4.7): it decodes and jsApply refuses it as malformed_for_op.
+const SCOPE = [...PUBLISHED_OPS, 'add_device', 'bind_recovery', 'cancel_recovery_bind', 'rotate_dkx', 'status'];
 const STATES = ['absent', 'active', 'suspended', 'pending', 'disputed', 'erased'];
 const PRIOR = ['', 'absent', 'active', 'suspended'];
 const ASSURANCE = ['', 'initial', 'continuity', 'recovery', 'unverified'];
@@ -2379,6 +2380,7 @@ export async function jsApply(S0, inp, issued, delta) {
   APPLY_LOG?.push({ S0: cloneS(S0), inp: { ...inp, head: { ...inp.head } }, issued, delta });
   const S = cloneS(S0);
   const no = (refusal) => ({ S: null, refusal });
+  if (inp.op === 'rotate_dkx') return no('malformed_for_op'); // reserved (§4.7): never applied
   let B = null;
   if (['bind_recovery', 'cancel_recovery_bind', 'recover'].includes(inp.op)) {
     try {
@@ -3847,6 +3849,12 @@ async function deviceRuleVectors(ctx) {
   for (const [op, i] of firsts) {
     for (const [m, f] of Object.entries(muts)) await applyVec(ctx, `apply/${op}/${m}`, idsAt('apply', i), calls[i], f(calls[i].inp));
   }
+  // The reserved op (§4.7): its device-intent decodes, and step 6 refuses it
+  // on a set and head where the first unsuspend was admitted.
+  const di = await decode('device-intent', ctx.typical['device-intent']);
+  await ctx.pos('pos/device-intent/reserved-op', 'device-intent', encode('device-intent', { ...di, op: 'rotate_dkx' }));
+  const ui = firsts.get('unsuspend');
+  await applyVec(ctx, 'neg/device-op/reserved-op-refused', idsAt('apply', ui), calls[ui], { ...calls[ui].inp, op: 'rotate_dkx' });
   for (const [i, n] of norms.entries()) await normVec(ctx, `normalize/scenario/${pad2(i)}`, idsAt('norm', i), n.S0, n.f);
   // A pending device, a bound key and a slot, so every flag changes something.
   const ri = norms.findLastIndex((n) => n.S0.pending && n.S0.key.length && n.S0.rdig.length);

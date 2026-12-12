@@ -13,8 +13,8 @@ func TestClosedSets(t *testing.T) {
 		want int
 	}{
 		"published ops (§2.5 #6)":          {publishedOps, 11},
-		"device-intent ops (§2.5 #6)":      {deviceOps, 10},
-		"delegation scope (§2.5 #14)":      {scopeValues, 15},
+		"device-intent ops (§2.5 #6)":      {deviceOps, 11},
+		"delegation scope (§2.5 #14)":      {scopeValues, 16},
 		"factor vocabulary (LD-33, LD-41)": {factorNames, 14},
 		"refusal codes (§3.3)":             {refusalCodes, 27},
 		"error codes (§3.3)":               {errorCodes, 15},
@@ -41,11 +41,12 @@ func TestClosedSetMembership(t *testing.T) {
 	for name, c := range map[string]struct{ got, want []string }{
 		// §2.5 intent #6: the 11 published ops.
 		"publishedOps": {publishedOps, eleven},
-		// §2.5 device-intent #6 and device-result #8: the 10 device-ledger ops.
+		// §2.5 device-intent #6 and device-result #8: the 10 device-ledger ops and the reserved rotate_dkx (§4.7).
 		"deviceOps": {deviceOps, []string{"add_device", "bind_recovery", "cancel_recovery_bind",
-			"enroll_existing", "enroll_new", "recover", "replace_root", "rotate_ek", "rotate_root", "unsuspend"}},
-		// §2.5 delegation #14: the 11 published ops, the three private ops, and status.
-		"scopeValues": {scopeValues, append(slices.Clone(eleven), "add_device", "bind_recovery", "cancel_recovery_bind", "status")},
+			"enroll_existing", "enroll_new", "recover", "replace_root", "rotate_dkx", "rotate_ek", "rotate_root", "unsuspend"}},
+		// §2.5 delegation #14: the 11 published ops, the three private ops, the reserved rotate_dkx, and status.
+		"scopeValues": {scopeValues, append(slices.Clone(eleven), "add_device", "bind_recovery", "cancel_recovery_bind",
+			"rotate_dkx", "status")},
 		// §2.5 result #10 and status #7.
 		"stateValues": {stateValues, []string{"absent", "active", "suspended", "pending", "disputed", "erased"}},
 		// §2.5 result #11 and status #8: "" unless state is pending or disputed.

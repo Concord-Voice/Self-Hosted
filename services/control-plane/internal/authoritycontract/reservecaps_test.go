@@ -79,6 +79,7 @@ func TestDelegationScopeBound(t *testing.T) {
 	k := fieldKind(t, &Delegation{}, "scope")
 	require.Equal(t, 16, k.maxN)
 	all := slices.Sorted(slices.Values(scopeValues))
+	require.Len(t, all, 16, "the scope bound holds every scope value, the reserved rotate_dkx included")
 	require.NoError(t, writeStrings(new(bytes.Buffer), k, all))
 	over := append(slices.Clone(all), slices.Repeat([]string{all[0]}, 17-len(all))...)
 	require.ErrorIs(t, writeStrings(new(bytes.Buffer), k, over), ErrMalformed)
