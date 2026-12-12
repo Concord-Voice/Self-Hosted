@@ -149,6 +149,9 @@ type Handler struct {
 	responseBudget time.Duration
 	// pendingCursors seals the pending-keys next_cursor (pending_keys_page.go).
 	pendingCursors pendingCursorCodec
+	// afterDMSuccessorAdmitHook runs inside the DM distribution transaction
+	// right after a successor claim is admitted. Nil in production.
+	afterDMSuccessorAdmitHook func(*sql.Tx)
 }
 
 // SetAuthorityHandler wires the RBAC authority coordinator used only for
@@ -3527,6 +3530,12 @@ func keyDistributionErrorResponse(distErr error) (int, interface{}, bool) {
 	if errors.Is(distErr, errDMEpochClaimNotHolder) {
 		return http.StatusForbidden, gin.H{"error": errMsgRotationNotHolder}, true
 	}
+	if errors.Is(distErr, errDMRotationNotAuthorized) {
+		return http.StatusForbidden, gin.H{"error": errMsgRotationGroupAdminOnly}, true
+	}
+	if errors.Is(distErr, errDMRotationBudgetUnavailable) {
+		return http.StatusServiceUnavailable, gin.H{"error": errMsgRotationTemporarilyUnavailable}, true
+	}
 	if errors.Is(distErr, errDuplicateWrappedRecipient) {
 		return http.StatusBadRequest, gin.H{"error": "Duplicate wrapped-key recipient"}, true
 	}
@@ -4916,12 +4925,30 @@ func (h *Handler) DistributeUnifiedKeys(c *gin.Context) {
 		return
 	}
 
-	distributed, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, req.WrappedKeys, req.WrappedKeyVersions, req.KeyVersion)
+	// Only an explicit key_version can claim a successor, so only such a
+	// request reserves a rotation budget slot. The reservation is made before
+	// the transaction (no Redis call runs inside it) and is consulted only if
+	// the claim turns out to be an unfenced rotation; any other outcome
+	// returns the slot. Without key_version the zero value is passed, which
+	// fails an unfenced claim closed.
+	var budget dmRotationBudgetReservation
+	if req.KeyVersion != nil {
+		budget = h.reserveDMRotateBudget(c.Request.Context(), dmRotateBudgetKey(contextID))
+	}
+	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, req.WrappedKeys, req.WrappedKeyVersions, req.KeyVersion, budget)
+	if distErr != nil || !outcome.unfencedRotation {
+		h.releaseDMRotateBudget(budget)
+	}
 	if distErr != nil {
+		var exhausted *dmRotationBudgetExhaustedError
+		if errors.As(distErr, &exhausted) {
+			middleware.RespondRateLimited(c, exhausted.retryAfter, dmRotateLimit)
+			return
+		}
 		h.respondKeyDistributionError(c, distErr, contextID)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"distributed": distributed, "context_type": "dm"})
+	c.JSON(http.StatusOK, gin.H{"distributed": len(outcome.delivered), "context_type": "dm"})
 }
 
 type dmKeyVersionQueryRower interface {
@@ -5088,26 +5115,32 @@ func lockDMKeyDistributionUsers(ctx context.Context, tx *sql.Tx, conversationID,
 	return subjects, nil
 }
 
-func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, conversationID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, explicitVersion *int) (int, error) {
+// distributeDMKeys runs one DM distribution transaction. budget is the
+// rotation budget reservation the caller made before it; the zero value
+// refuses an unfenced rotation. The caller releases the reservation unless
+// the outcome is a committed unfenced rotation.
+func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, conversationID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, explicitVersion *int, budget dmRotationBudgetReservation) (dmDistributionOutcome, error) {
 	batch := dmDistributionBatch{
-		actorID:            actorID,
-		tokenEpoch:         tokenEpoch,
-		conversationID:     conversationID,
-		wrappedKeys:        wrappedKeys,
-		wrappedKeyVersions: wrappedKeyVersions,
-		explicitVersion:    explicitVersion,
+		actorID:             actorID,
+		tokenEpoch:          tokenEpoch,
+		conversationID:      conversationID,
+		wrappedKeys:         wrappedKeys,
+		wrappedKeyVersions:  wrappedKeyVersions,
+		explicitVersion:     explicitVersion,
+		budget:              budget,
+		afterSuccessorAdmit: h.afterDMSuccessorAdmitHook,
 	}
 	for attempt := 0; attempt < dmDistributionTopologyAttempts; attempt++ {
 		// #2201 review: request context, same rationale as distributeChannelKeysToMembers.
 		tx, err := h.db.BeginTx(ctx, nil)
 		if err != nil {
-			return 0, fmt.Errorf("begin dm distribution tx: %w", err)
+			return dmDistributionOutcome{}, fmt.Errorf("begin dm distribution tx: %w", err)
 		}
 		if err := setDistributionTimeouts(ctx, tx); err != nil {
 			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 				h.log.Error(msgDMDistributionRollbackFailed, "error", rbErr)
 			}
-			return 0, err
+			return dmDistributionOutcome{}, err
 		}
 		outcome, err := distributeDMKeysTx(ctx, tx, batch)
 		if err != nil {
@@ -5117,18 +5150,18 @@ func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, con
 			if errors.Is(err, dmblock.ErrMembershipChanged) && attempt+1 < dmDistributionTopologyAttempts {
 				continue
 			}
-			return 0, err
+			return dmDistributionOutcome{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 				h.log.Error(msgDMDistributionRollbackFailed, "error", rbErr)
 			}
-			return 0, fmt.Errorf("commit dm distribution tx: %w", err)
+			return dmDistributionOutcome{}, fmt.Errorf("commit dm distribution tx: %w", err)
 		}
 		h.notifyDMKeyDistribution(conversationID, outcome.delivered)
-		return len(outcome.delivered), nil
+		return outcome, nil
 	}
-	return 0, fmt.Errorf("retry dm distribution topology: %w", dmblock.ErrMembershipChanged)
+	return dmDistributionOutcome{}, fmt.Errorf("retry dm distribution topology: %w", dmblock.ErrMembershipChanged)
 }
 
 // dmDistributionOutcome is what one DM distribution transaction body wrote:
@@ -5138,6 +5171,9 @@ type dmDistributionOutcome struct {
 	keyVersion      int
 	previousVersion int
 	delivered       []string
+	// unfencedRotation is true when the batch established a successor that
+	// no fence named: a discretionary rotation that spent a budget slot.
+	unfencedRotation bool
 }
 
 // dmDistributionBatch is one caller's distribution request: who is posting
@@ -5154,6 +5190,12 @@ type dmDistributionBatch struct {
 	// reason is recorded in dm_key_revocations when this batch establishes a
 	// successor epoch; empty means dmSuccessorClaimReason.
 	reason string
+	// budget is the rotation budget reservation made before the transaction.
+	// Only an unfenced successor claim reads it; its zero value refuses one.
+	budget dmRotationBudgetReservation
+	// afterSuccessorAdmit is a test seam run right after a successor claim is
+	// admitted. Nil in production.
+	afterSuccessorAdmit func(*sql.Tx)
 }
 
 // dmSuccessorClaimReason is the ledger reason for a successor epoch that a
@@ -5230,10 +5272,21 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 		return dmDistributionOutcome{}, err
 	}
 	successorClaim := keyVersion > previousVersion
+	unfencedRotation := false
 	switch {
 	case successorClaim:
 		if err := admitDMSuccessorClaimTx(ctx, tx, conversationID, actorID, previousVersion, keyVersion, wrappedKeys); err != nil {
 			return dmDistributionOutcome{}, err
+		}
+		if batch.afterSuccessorAdmit != nil {
+			batch.afterSuccessorAdmit(tx)
+		}
+		if previousVersion > 0 {
+			unfenced, err := admitDMUnfencedRotationTx(ctx, tx, batch, previousVersion, keyVersion)
+			if err != nil {
+				return dmDistributionOutcome{}, err
+			}
+			unfencedRotation = unfenced
 		}
 	case previousVersion > 0:
 		if err := admitDMCurrentEpochWriteTx(ctx, tx, conversationID, actorID, previousVersion, keyVersion); err != nil {
@@ -5241,7 +5294,7 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 		}
 	}
 
-	outcome := dmDistributionOutcome{keyVersion: keyVersion, previousVersion: previousVersion}
+	outcome := dmDistributionOutcome{keyVersion: keyVersion, previousVersion: previousVersion, unfencedRotation: unfencedRotation}
 	delivered, alreadyHeld, stale, err := applyDMKeyBatchTx(ctx, tx, batch, keyVersion)
 	if err != nil {
 		return dmDistributionOutcome{}, err
@@ -5255,6 +5308,40 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 		return dmDistributionOutcome{}, err
 	}
 	return outcome, nil
+}
+
+// admitDMUnfencedRotationTx classifies an admitted successor claim of an
+// established epoch. A fenced successor is one a dm_key_revocations row
+// already names (revoked_epoch = previous, successor_epoch = claimed): a
+// departure or any other fence wrote it ahead of the mint, so any holder of
+// the previous epoch may complete it and no budget is read or spent,
+// whatever the row's reason. Any other successor is an unfenced, manual
+// rotation: in a group it needs the creator or an admin, and it needs the
+// budget slot reserved before the transaction. It reports whether the claim
+// is unfenced.
+func admitDMUnfencedRotationTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBatch, previousVersion, keyVersion int) (bool, error) {
+	var fenced bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM dm_key_revocations
+			WHERE conversation_id = $1 AND revoked_epoch = $2 AND successor_epoch = $3
+		)`, batch.conversationID, previousVersion, keyVersion).Scan(&fenced); err != nil {
+		return false, fmt.Errorf("classify dm successor claim: %w", err)
+	}
+	if fenced {
+		return false, nil
+	}
+	allowed, err := dmRotationAuthorityTx(ctx, tx, batch.conversationID, batch.actorID)
+	if err != nil {
+		return false, err
+	}
+	if !allowed {
+		return false, errDMRotationNotAuthorized
+	}
+	if err := batch.budget.unfencedRotationErr(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Pending rows are per recipient rather than per epoch. Clear one only while
@@ -5317,10 +5404,11 @@ func applyDMKeyBatchTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBatc
 // pending queue heals — but here the epoch it would have joined is about to be
 // revoked, and a participant holding only the revoked one cannot claim its way
 // out (they are not a holder). A stale recipient therefore refuses the whole
-// claim; the client refetches public keys and posts again. The ledger row
-// commits WITH the successor wraps, never ahead of them: membership changes
-// only cue a rotation (key_revocation), and the epoch is revoked here once its
-// successor exists for every participant.
+// claim; the client refetches public keys and posts again. For an unfenced
+// rotation the ledger row commits WITH the successor wraps. A fence may have
+// written the row ahead of the successor (a departure, for example); the claim
+// was then admitted as fenced (admitDMUnfencedRotationTx) and ON CONFLICT
+// keeps that earlier row.
 func recordDMSuccessorRevocationTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBatch, previousVersion, keyVersion, stale int) error {
 	if previousVersion == 0 || keyVersion <= previousVersion {
 		return nil

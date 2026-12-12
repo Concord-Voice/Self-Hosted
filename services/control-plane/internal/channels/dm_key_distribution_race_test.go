@@ -53,9 +53,9 @@ func TestDMKeyDistributionDoesNotMintAfterMemberRemoval(t *testing.T) {
 		distributed, distributionErr := h.distributeDMKeys(
 			removalCtx, actor.String(), "", conversationID.String(),
 			map[string]string{target.String(): "attacker-wrap"},
-			map[string]int{target.String(): 2}, &successorVersion,
+			map[string]int{target.String(): 2}, &successorVersion, dmRotationBudgetReservation{},
 		)
-		distributionDone <- distributionResult{count: distributed, err: distributionErr}
+		distributionDone <- distributionResult{count: len(distributed.delivered), err: distributionErr}
 	}()
 
 	// Distribution takes the actor's user lock before the participant-set
@@ -117,11 +117,11 @@ func TestDMKeyDistributionRetriesAfterLegacyRecipientRemovalDuringSnapshot(t *te
 			map[string]string{
 				actor.String():     "current-actor-wrap",
 				recipient.String(): "removed-recipient-wrap",
-			}, nil, nil)
+			}, nil, nil, dmRotationBudgetReservation{})
 		done <- struct {
 			count int
 			err   error
-		}{count, distErr}
+		}{len(count.delivered), distErr}
 	}()
 	dbtest.WaitForRowLockWaiter(t, db, removalTxID)
 	// This deliberately models an old writer during the rollout: it holds the
@@ -168,9 +168,9 @@ func TestDMKeyDistributionAbsentActorFailsClosed(t *testing.T) {
 
 	h := &Handler{db: db, log: logger.New("test")}
 	distributed, distErr := h.distributeDMKeys(context.Background(), uuid.NewString(), "", conversationID.String(),
-		map[string]string{recipient.String(): "wrapped"}, nil, nil)
+		map[string]string{recipient.String(): "wrapped"}, nil, nil, dmRotationBudgetReservation{})
 	require.ErrorIs(t, distErr, errDMKeyDistributorNotParticipant)
-	assert.Zero(t, distributed)
+	assert.Zero(t, len(distributed.delivered))
 
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -213,11 +213,11 @@ func TestDMKeyDistributionWaitsForRecipientBeforeParticipantSet(t *testing.T) {
 	}, 1)
 	go func() {
 		count, distErr := h.distributeDMKeys(ctx, actor.String(), "", conversationID.String(),
-			map[string]string{recipient.String(): "wrapped"}, nil, nil)
+			map[string]string{recipient.String(): "wrapped"}, nil, nil, dmRotationBudgetReservation{})
 		done <- struct {
 			count int
 			err   error
-		}{count, distErr}
+		}{len(count.delivered), distErr}
 	}()
 	dbtest.WaitForRowLockWaiter(t, db, recipientTxID)
 	require.False(t, grantedDistributionAdvisoryLock(t, db, lockKey),
@@ -277,7 +277,7 @@ func TestDMKeyDistributionDoesNotDeadlockWithConversationCascade(t *testing.T) {
 	distDone := make(chan error, 1)
 	go func() {
 		_, distErr := h.distributeDMKeys(ctx, actor.String(), "", conversationID.String(),
-			map[string]string{recipient.String(): "successor"}, nil, intPtr(2))
+			map[string]string{recipient.String(): "successor"}, nil, intPtr(2), dmRotationBudgetReservation{})
 		distDone <- distErr
 	}()
 	dbtest.WaitForRowLockWaiter(t, db, parentTxID)

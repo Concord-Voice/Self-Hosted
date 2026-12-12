@@ -2,16 +2,20 @@ package channels
 
 import (
 	"context"
+	"database/sql"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -124,6 +128,112 @@ func TestReserveDMRotateBudget_UnavailableRedis(t *testing.T) {
 	nilClient := &Handler{log: logger.New("test")}
 	r = nilClient.reserveDMRotateBudget(context.Background(), "ratelimit:dm_rotate:"+uuid.NewString())
 	assert.Equal(t, dmRotationBudgetUnavailable, r.status)
+}
+
+// budgetFixture is a group DM created by owner with member, both at epoch 1.
+type budgetFixture struct {
+	h             *Handler
+	db            *sql.DB
+	conv          string
+	owner, member string
+}
+
+func newBudgetFixture(t *testing.T) budgetFixture {
+	t.Helper()
+	db, cleanup := dbtest.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	owner, member := dbtest.CreateUser(t, db).String(), dbtest.CreateUser(t, db).String()
+	conv := uuid.NewString()
+	_, err := db.Exec(`INSERT INTO dm_conversations (id, is_group, created_by) VALUES ($1, true, $2)`, conv, owner)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2), ($1, $3)`, conv, owner, member)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO dm_channel_keys (conversation_id, user_id, wrapped_key, key_version)
+		VALUES ($1, $2, 'w', 1), ($1, $3, 'w', 1)`, conv, owner, member)
+	require.NoError(t, err)
+	return budgetFixture{h: &Handler{db: db, log: logger.New("test")}, db: db, conv: conv, owner: owner, member: member}
+}
+
+func (f budgetFixture) wraps(users ...string) map[string]string {
+	out := make(map[string]string, len(users))
+	for _, u := range users {
+		out[u] = "wrapped-" + u
+	}
+	return out
+}
+
+func (f budgetFixture) versions(t *testing.T, user string) []int {
+	t.Helper()
+	rows, err := f.db.Query(`SELECT key_version FROM dm_channel_keys WHERE conversation_id = $1 AND user_id = $2 ORDER BY key_version`, f.conv, user)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rows.Close()) }()
+	var out []int
+	for rows.Next() {
+		var v int
+		require.NoError(t, rows.Scan(&v))
+		out = append(out, v)
+	}
+	require.NoError(t, rows.Err())
+	return out
+}
+
+func TestDistributeDMKeys_ZeroValueReservationFailsClosed(t *testing.T) {
+	f := newBudgetFixture(t)
+	two := 2
+	_, err := f.h.distributeDMKeys(context.Background(), f.owner, "", f.conv,
+		f.wraps(f.owner, f.member), nil, &two, dmRotationBudgetReservation{})
+	require.ErrorIs(t, err, errDMRotationBudgetUnavailable)
+	assert.Equal(t, []int{1}, f.versions(t, f.owner))
+	var ledger int
+	require.NoError(t, f.db.QueryRow(`SELECT COUNT(*) FROM dm_key_revocations WHERE conversation_id = $1`, f.conv).Scan(&ledger))
+	assert.Zero(t, ledger)
+}
+
+// A Redis fault leaves the reservation unavailable. An unfenced claim then
+// fails closed, while a fenced claim and a current-epoch rewrap never read
+// the budget.
+func TestDMRotationBudget_UnfencedFailsClosedOnRedisFault(t *testing.T) {
+	f := newBudgetFixture(t)
+	unavailable := dmRotationBudgetReservation{status: dmRotationBudgetUnavailable}
+	exhausted := dmRotationBudgetReservation{status: dmRotationBudgetExhausted, retryAfter: time.Hour}
+	ctx := context.Background()
+	two, one := 2, 1
+
+	_, err := f.h.distributeDMKeys(ctx, f.owner, "", f.conv, f.wraps(f.owner, f.member), nil, &two, unavailable)
+	require.ErrorIs(t, err, errDMRotationBudgetUnavailable)
+	_, err = f.h.distributeDMKeys(ctx, f.owner, "", f.conv, f.wraps(f.owner, f.member), nil, &two, exhausted)
+	var exhaustedErr *dmRotationBudgetExhaustedError
+	require.ErrorAs(t, err, &exhaustedErr)
+	assert.Equal(t, time.Hour, exhaustedErr.retryAfter)
+	assert.Equal(t, []int{1}, f.versions(t, f.owner))
+
+	// A current-epoch rewrap for a participant without a wrap.
+	late := dbtest.CreateUser(t, f.db).String()
+	_, err = f.db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2)`, f.conv, late)
+	require.NoError(t, err)
+	outcome, err := f.h.distributeDMKeys(ctx, f.member, "", f.conv, f.wraps(late), nil, &one, unavailable)
+	require.NoError(t, err)
+	assert.False(t, outcome.unfencedRotation)
+	assert.Equal(t, []int{1}, f.versions(t, late))
+
+	// A fenced successor, claimed by a non-admin member.
+	_, err = f.db.Exec(`INSERT INTO dm_key_revocations (conversation_id, revoked_epoch, successor_epoch, reason)
+		VALUES ($1, 1, 2, 'scheduled_rotation')`, f.conv)
+	require.NoError(t, err)
+	outcome, err = f.h.distributeDMKeys(ctx, f.member, "", f.conv, f.wraps(f.owner, f.member, late), nil, &two, unavailable)
+	require.NoError(t, err)
+	assert.False(t, outcome.unfencedRotation)
+	assert.Equal(t, []int{1, 2}, f.versions(t, f.member))
+}
+
+func TestDMRotationErrorsMapToStatus(t *testing.T) {
+	status, _, known := keyDistributionErrorResponse(errDMRotationNotAuthorized)
+	assert.True(t, known)
+	assert.Equal(t, http.StatusForbidden, status)
+	status, body, known := keyDistributionErrorResponse(errDMRotationBudgetUnavailable)
+	assert.True(t, known)
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+	assert.Equal(t, gin.H{"error": errMsgRotationTemporarilyUnavailable}, body)
 }
 
 func TestReserveDMRotateBudget_ZeroValueFailsClosed(t *testing.T) {
