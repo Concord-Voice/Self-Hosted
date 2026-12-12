@@ -55,34 +55,30 @@ func TestReservedOpDecodesButIsNeverApplied(t *testing.T) {
 // so no writer, route or ceremony can emit it.
 func TestReservedOpIsNamedOnlyByTheContract(t *testing.T) {
 	t.Parallel()
-	root := filepath.Join("..", "..")
+	root := os.DirFS(filepath.Join("..", "..")) // services/control-plane, the module
 	allowed := map[string]bool{
-		filepath.Join("internal", "authoritycontract", "enums.go"):       true,
-		filepath.Join("internal", "authoritycontract", "patterns.go"):    true,
-		filepath.Join("internal", "authoritycontract", "devicerules.go"): true,
+		"internal/authoritycontract/enums.go":       true,
+		"internal/authoritycontract/patterns.go":    true,
+		"internal/authoritycontract/devicerules.go": true,
 	}
 	var hits []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(root, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
 			return nil
 		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return err
-		}
-		b, err := os.ReadFile(p)
+		b, err := fs.ReadFile(root, p)
 		if err != nil {
 			return err
 		}
 		src := string(b)
-		if strings.Contains(src, `"rotate_dkx"`) && rel != filepath.Join("internal", "authoritycontract", "enums.go") {
-			hits = append(hits, rel+": literal")
+		if strings.Contains(src, `"rotate_dkx"`) && p != "internal/authoritycontract/enums.go" {
+			hits = append(hits, p+": literal")
 		}
-		if strings.Contains(src, "OpRotateDKX") && !allowed[rel] {
-			hits = append(hits, rel)
+		if strings.Contains(src, "OpRotateDKX") && !allowed[p] {
+			hits = append(hits, p)
 		}
 		return nil
 	})

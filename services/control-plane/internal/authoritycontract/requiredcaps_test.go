@@ -100,17 +100,17 @@ func TestUnknownCapabilityIsUpgradeRequired(t *testing.T) {
 // required_caps, so no v1 writer, route or ceremony emits a capability.
 func TestRequiredCapsAreWrittenEmpty(t *testing.T) {
 	t.Parallel()
-	root := filepath.Join("..", "..")
+	root := os.DirFS(filepath.Join("..", "..")) // services/control-plane, the module
 	set := regexp.MustCompile(`RequiredCaps\s*(?::|=)\s*(\S+)`)
 	var hits []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(root, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
 			return nil
 		}
-		b, err := os.ReadFile(p)
+		b, err := fs.ReadFile(root, p)
 		if err != nil {
 			return err
 		}
