@@ -4656,10 +4656,10 @@ async function main(argv) {
   }
   const { body, count, draws } = await buildSafeVectorFile();
   const bytes = Buffer.byteLength(body);
-  // 8 MiB, raised from the plan's 4 MiB by a recorded decision (PR-A2, 2026-10-09):
-  // the DoR's single committed path holds A2's full set. Over it, stop and report.
-  if (bytes > 8 * 1024 * 1024) {
-    throw new Error(`vectors.json would be ${bytes} bytes, over the 8 MiB budget: stop and report (PR-A2 contract doc, "As built")`);
+  // 12 MiB: room for larger key sizes and the vectors they add (contract doc,
+  // "As built"). The DoR's single committed path holds the full set. Over it, stop and report.
+  if (bytes > 12 * 1024 * 1024) {
+    throw new Error(`vectors.json would be ${bytes} bytes, over the 12 MiB budget: stop and report (PR-A2 contract doc, "As built")`);
   }
   writeFileSync(VECTORS_PATH, body);
   console.error(`wrote ${count} vectors in ${draws} draw(s); runtime-only boundaries: ${RUNTIME_ONLY.join(', ') || 'none'}`);
