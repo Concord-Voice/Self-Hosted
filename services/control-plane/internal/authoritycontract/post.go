@@ -400,8 +400,9 @@ func checkPost(row Row, f pub, c rowCtx) Reason {
 		bytes.Equal(r.ActiveRoot, w.root) && r.RootRevoked == w.rootRevoked && bytes.Equal(r.EKBindingDigest, w.ek) &&
 		bytes.Equal(r.PendingRoot, w.pendRoot) && bytes.Equal(r.PendingEKBindingDigest, w.pendEK) &&
 		r.LegacyPinRevoked == w.pinRevoked && r.RecoveryGen == f.RG+row.DeltaRG &&
-		slices.Contains(allowedAssurance(row, f, c), r.Assurance) &&
-		bytes.Equal(r.LegacyEKDigest, f.Pin) // the pin never changes, "" included: f carries the seq-0 pin (V3-05)
+		slices.Contains(allowedAssurance(row, f, c), r.Assurance)
+	// The pin itself is compared once, before R3 (underSigningDelegation): no
+	// hypothesis changes it, so a mismatch is pin_changed under any of them.
 	// Row 1 admits only an account outside the population (DoR:680), and the
 	// pin is set only at a population account's first event (DoR:337), so a
 	// row-1 result carries no pin whatever the hypothesis knows. The

@@ -3128,16 +3128,16 @@ async function seqZeroPinVectors(ctx) {
   // its fix: A0 admits no enroll_existing (§2.9 rows 2-3 start from Ap), so a
   // status pin this caller's first sight never judged cannot make a pending
   // head verify as continuity (V3-05).
-  await bundleVec(ctx, 'pin/seq0/bundle-fix-supplies-no-pin', a, 'transition_invalid', a.bundles[0],
+  await bundleVec(ctx, 'pin/seq0/bundle-fix-supplies-no-pin', a, 'pin_changed', a.bundles[0],
     { prevHead: a.heads[0], fix: genesisStatus });
   await chainVec(ctx, 'pin/seq0/chain-first-contact-takes-the-status-pin', a, 'ok', { mem: a.mem({ pin: '' }) });
-  await chainVec(ctx, 'pin/seq0/chain-under-another-first-sight-pin', a, 'transition_invalid',
+  await chainVec(ctx, 'pin/seq0/chain-under-another-first-sight-pin', a, 'pin_changed',
     { mem: a.mem({ pin: b64e(rnd(48)) }) });
 
   a = await Account.create(realm, { pin: true });
   const genesis = a.heads[0];
   const b = await a.op('enroll_existing', { pop: true, dry: true });
-  await bundleVec(ctx, 'pin/seq0/bundle-without-a-fix-knows-no-pin', a, 'transition_invalid', b, { prevHead: genesis });
+  await bundleVec(ctx, 'pin/seq0/bundle-without-a-fix-knows-no-pin', a, 'pin_changed', b, { prevHead: genesis });
   await bundleVec(ctx, 'pin/seq0/bundle-fix-forged', a, 'bad_signature', b,
     { prevHead: genesis, fix: await a.status({ key: await wKey() }) });
   const stranger = await Account.create(realm, { pin: true });
@@ -3146,8 +3146,24 @@ async function seqZeroPinVectors(ctx) {
 
   const u = await Account.create(realm);
   const injected = await u.op('erase', { dry: true, mutResult: (r) => { r.legacy_ek_digest = rnd(48); } });
-  await bundleVec(ctx, 'pin/seq0/injected-pin-on-erase-from-a0', u, 'transition_invalid', injected, { prevHead: u.heads[0] });
-  await chainVec(ctx, 'pin/seq0/chain-injected-pin-on-erase-from-a0', u, 'transition_invalid', { bundles: [injected] });
+  await bundleVec(ctx, 'pin/seq0/injected-pin-on-erase-from-a0', u, 'pin_changed', injected, { prevHead: u.heads[0] });
+  await chainVec(ctx, 'pin/seq0/chain-injected-pin-on-erase-from-a0', u, 'pin_changed', { bundles: [injected] });
+
+  // Every chain pin mismatch is pin_changed, compared once before R3, so two
+  // hypotheses cannot turn it into hypothesis_conflict.
+  const e = await Account.create(realm, { pin: true });
+  await e.op('enroll_existing', { pop: true });
+  const eAct = { st: { asOf: e.s.anb + 1_000 }, now: e.s.anb + 2_000 };
+  await bundleVec(ctx, 'pin/chain-mismatch-two-hypotheses-is-pin-changed', e, 'pin_changed',
+    await e.fork().op('rotate_ek', { at: e.s.anb + 1_000, dry: true, mutResult: (x) => { x.legacy_ek_digest = rnd(48); } }));
+  await chainVec(ctx, 'pin/chain-mismatch-is-pin-changed', e, 'pin_changed',
+    { ...eAct, mem: e.mem({ pin: b64e(rnd(48)), acceptedPin: b64e(rnd(48)) }) });
+  // An accepted pin carries into enrolment (LD-28): the chain may carry it, and
+  // the member stays flagged unverified; history still reports pin_changed.
+  // The persisted head is the same under both uses.
+  const acc = e.mem({ pin: b64e(rnd(48)), acceptedPin: b64e(e.pin) });
+  await chainVec(ctx, 'pin/accepted-carries-into-enrolment', e, 'ok_accepted_pin', { ...eAct, mem: acc, head: true });
+  await chainVec(ctx, 'pin/accepted-history-is-pin-changed', e, 'pin_changed', { ...eAct, mem: acc, use: 'history', head: true });
 }
 
 // DoR §3.1 "Transitions" (rows 1–19; rows 20–22 are Tasks 17–18), the

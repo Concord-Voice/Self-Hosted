@@ -391,7 +391,7 @@ type stepOut struct {
 // AccountMemory; nil from VerifyBundle); it is read only when prev is the
 // genesis head. prevIdx is prev's index length when prev is canonical
 // (indexLen), else -1; it decides how E3-08 is judged (headMove.fits).
-func verifyBundleStep(t *Trust, hw HighWater, prev ChainHead, prevIdx int, raw []byte, seq0Pin []byte) (stepOut, bool, Reason) {
+func verifyBundleStep(t *Trust, hw HighWater, prev ChainHead, prevIdx int, raw []byte, seq0Pin, acceptedPin []byte) (stepOut, bool, Reason) {
 	pb, r := parseBundle(raw)
 	if r != ReasonOK {
 		return stepOut{}, false, r
@@ -401,7 +401,12 @@ func verifyBundleStep(t *Trust, hw HighWater, prev ChainHead, prevIdx int, raw [
 		return stepOut{}, false, r
 	}
 	if pp.Seq == 0 {
+		// The admitted seq-0 pin: the first-sight pin, or the pin the user
+		// accepted for this account (LD-28), whichever the result carries.
 		pp.Pin = slices.Clone(seq0Pin)
+		if len(acceptedPin) > 0 && bytes.Equal(pb.res.LegacyEKDigest, acceptedPin) {
+			pp.Pin = slices.Clone(acceptedPin)
+		}
 	}
 	if r := linkCheck(pb, prev, pp, t.realm); r != ReasonOK {
 		return stepOut{}, false, r
@@ -462,6 +467,11 @@ func underSigningDelegation(t *Trust, prev ChainHead, prevIdx int, pp pub, pb pa
 			continue
 		}
 		r := pre(t, pb, pp, d)
+		if r == ReasonOK && !bytes.Equal(pb.res.LegacyEKDigest, pp.Pin) {
+			// Every chain pin mismatch is pin_changed, compared once before
+			// R3: the pin never changes, "" included (V3-05).
+			r = ReasonPinChanged
+		}
 		var st stepOut
 		if r == ReasonOK {
 			st, r = pickHypothesis(t, prev, prevIdx, pp, pb, d)
@@ -586,7 +596,7 @@ func VerifyBundle(t *Trust, hw HighWater, prev ChainHead, bundle []byte, fix *Fi
 			in.FixPending = slices.Clone(fix.Status)
 		}
 	}
-	st, sup, r := verifyBundleStep(t, hw, in, idx, bundle, nil)
+	st, sup, r := verifyBundleStep(t, hw, in, idx, bundle, nil, nil)
 	if r != ReasonOK {
 		return prev, r
 	}
@@ -681,7 +691,7 @@ func ReplayAuthorityBundle(t *Trust, hw HighWater, prev ChainHead, bundle, pin [
 	if !ok {
 		return prev, false, ReasonMalformed
 	}
-	st, sup, r := verifyBundleStep(t, hw, in, idx, bundle, slices.Clone(pin))
+	st, sup, r := verifyBundleStep(t, hw, in, idx, bundle, slices.Clone(pin), nil)
 	if r != ReasonOK {
 		return prev, false, r
 	}
@@ -761,7 +771,7 @@ func (t *Trust) verifyChainSteps(hw HighWater, from ChainHead, bundles [][]byte,
 	}
 	steps := make([]chainStep, 0, len(bundles))
 	for _, b := range bundles {
-		st, sup, r := verifyBundleStep(t, hw, head, idx, b, seq0Pin)
+		st, sup, r := verifyBundleStep(t, hw, head, idx, b, seq0Pin, mem.AcceptedPin)
 		if r != ReasonOK {
 			return fail(r)
 		}

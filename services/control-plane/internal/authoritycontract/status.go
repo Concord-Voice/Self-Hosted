@@ -248,8 +248,24 @@ func freshness(st Status, d Delegation, nowMs uint64, use Use) Reason {
 // (DoR:924), so holding would hide the substitution for as long as it lasts.
 func stateVerdict(eff pub, st Status, mem AccountMemory, d Delegation, use Use, vs *VerifiedStatus) Reason {
 	if eff.State != StateAbsent && len(mem.Pin) > 0 && !bytes.Equal(mem.Pin, eff.Pin) {
-		return ReasonPinChanged
+		// An accepted pin carries into enrolment (LD-28): for a new secret the
+		// state decides, and ok becomes ok_accepted_pin (flagged unverified).
+		// History, and any other pin, stay pin_changed.
+		if use != UseNewSecret || len(mem.AcceptedPin) == 0 || !bytes.Equal(mem.AcceptedPin, eff.Pin) {
+			return ReasonPinChanged
+		}
+		r := pinnedStateVerdict(eff, st, mem, d, use, vs)
+		if r == ReasonOK {
+			vs.AcceptedPin = true
+			return ReasonOKAcceptedPin
+		}
+		return r
 	}
+	return pinnedStateVerdict(eff, st, mem, d, use, vs)
+}
+
+// pinnedStateVerdict is stateVerdict once the head pin is admitted.
+func pinnedStateVerdict(eff pub, st Status, mem AccountMemory, d Delegation, use Use, vs *VerifiedStatus) Reason {
 	if st.Held == 1 {
 		if eff.State == StateAbsent && absentVerdict(st, mem, d, use, &VerifiedStatus{}) == ReasonPinChanged {
 			return ReasonPinChanged

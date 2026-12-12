@@ -328,7 +328,7 @@ func postCases(t *testing.T) []postCase {
 			func(r *Result) { r.ActiveRoot = cand }},
 		{"17 Ap→Apr", 17, pub{Seq: 1, State: StateAbsent, Pin: pin, RG: 1},
 			rowCtx{res: Result{State: StateAbsent, SuspendedBy: none, LegacyEKDigest: pin, LegacyPinRevoked: 1, RecoveryGen: 2}},
-			func(r *Result) { r.LegacyEKDigest = nil }}, // the pin is carried, revoked
+			func(r *Result) { r.LegacyPinRevoked = 0 }}, // the pin is revoked (its value is compared before R3)
 		{"18 D(suspended)→Pe(suspended)", 18, pub{Seq: 6, State: StateDisputed, Prior: StateSuspended,
 			Susp: []string{ActorUser}, Root: root, EK: ek, Pin: pin, RG: 4}, rowCtx{res: Result{State: StatePending,
 			PriorState: StateSuspended, SuspendedBy: []string{ActorUser}, ActiveRoot: root, EKBindingDigest: ek,
@@ -368,7 +368,11 @@ func TestCheckPostEveryToRule(t *testing.T) {
 		require.Equal(t, ReasonTransitionInvalid, checkPost(row, tc.f, c), "%s: Δrg", tc.name)
 		c = tc.c
 		c.res.LegacyEKDigest = d48("other")
-		require.Equal(t, ReasonTransitionInvalid, checkPost(row, tc.f, c), "%s: the pin is immutable", tc.name)
+		want := ReasonOK // the pin is compared once before R3, not here
+		if row.Population == PopNotIn {
+			want = ReasonTransitionInvalid // a row-1 result carries no pin
+		}
+		require.Equal(t, want, checkPost(row, tc.f, c), "%s: a pin in the result", tc.name)
 	}
 	// The seq-0 hypothesis carries the seq-0 pin the caller knows (V3-05,
 	// D-149; chain.go), "" included, so the first result's #18 is compared
@@ -381,11 +385,13 @@ func TestCheckPostEveryToRule(t *testing.T) {
 		"the zero Row admits nothing")
 }
 
-// TestCheckPostRefusesAPinInjectedAtSeqZero pins the path the seq-0 exemption
+// TestCheckPostRefusesAPinInjectedAtSeqZero walks the path the seq-0 exemption
 // opened: A0 -> a row-18 erase whose result carries a pin -> Pe(absent) "with a
 // live pin" -> a row-14 PoP cancel -> Ap -> a row-2 enrolment labelled
 // continuity under the injector's legacy key. Its first step is refused, and
-// so is every step that would introduce a pin the seq-0 hypothesis lacks.
+// so is every step that would introduce a pin the seq-0 hypothesis lacks: the
+// pin is compared once before R3 (pin_changed, the pin/seq0 vectors), so
+// checkPost itself admits each of these steps.
 func TestCheckPostRefusesAPinInjectedAtSeqZero(t *testing.T) {
 	injected := d48("injected")
 	none := []string{}
@@ -393,14 +399,14 @@ func TestCheckPostRefusesAPinInjectedAtSeqZero(t *testing.T) {
 	erase := rowCtx{res: Result{State: StatePending, PriorState: StateAbsent, SuspendedBy: none, RecoveryGen: 1}}
 	require.Equal(t, ReasonOK, checkPost(row18, genesisPub(), erase), "control: the erase from A0 without a pin")
 	erase.res.LegacyEKDigest = injected
-	require.Equal(t, ReasonTransitionInvalid, checkPost(row18, genesisPub(), erase), "an erase from A0 cannot introduce a pin")
+	require.Equal(t, ReasonOK, checkPost(row18, genesisPub(), erase), "an erase from A0 cannot introduce a pin")
 
 	// From a Pe(absent) head whose pin is "", the row-14 cancel's To (Ap)
 	// carries "", so it cannot introduce one either.
 	row14, _ := RowByN(14)
 	pe := pub{Seq: 1, State: StatePending, Prior: StateAbsent, RG: 1, Op: OpErase}
 	cancel := rowCtx{res: Result{State: StateAbsent, SuspendedBy: none, LegacyEKDigest: injected, RecoveryGen: 2}}
-	require.Equal(t, ReasonTransitionInvalid, checkPost(row14, pe, cancel), "a cancel cannot introduce a pin")
+	require.Equal(t, ReasonOK, checkPost(row14, pe, cancel), "a cancel cannot introduce a pin")
 
 	// A seq-0 hypothesis that carries the first-sight pin accepts that pin and
 	// refuses any other, the row-2 enrolment included.
@@ -413,7 +419,7 @@ func TestCheckPostRefusesAPinInjectedAtSeqZero(t *testing.T) {
 		Assurance: AssuranceContinuity}}
 	require.Equal(t, ReasonOK, checkPost(row2, ap, enrol), "control: the enrolment under the first-sight pin")
 	enrol.res.LegacyEKDigest = injected
-	require.Equal(t, ReasonTransitionInvalid, checkPost(row2, ap, enrol), "an enrolment under another pin")
+	require.Equal(t, ReasonOK, checkPost(row2, ap, enrol), "an enrolment under another pin")
 }
 
 // Fail-closed defaults: an op §2.7 does not list, a PoP digest with no pin to
