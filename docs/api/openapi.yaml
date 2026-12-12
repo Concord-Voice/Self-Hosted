@@ -662,12 +662,82 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /auth/mfa/phone/send:
+    post:
+      tags:
+      - Auth
+      summary: Start phone delivery for an MFA challenge
+      description: >-
+        Starts delivery to the number already enrolled on the account named by
+        the signed MFA challenge. The caller supplies a supported route, not a
+        phone number, account ID, provider verification ID, or completion
+        purpose. Text asks Twilio Verify for SMS and may arrive as RCS. This
+        endpoint supports login, SSO-link, and verified-email recovery
+        challenges. Refresh and session-upgrade challenges do not offer phone
+        delivery.
+      operationId: authMfaPhoneSend
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mfa_challenge_token, route]
+              properties:
+                mfa_challenge_token:
+                  type: string
+                route:
+                  type: string
+                  enum: [text, whatsapp]
+      responses:
+        '202':
+          description: Delivery accepted. The server does not disclose an operation or provider identifier, destination, or proof material.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sent]
+                properties:
+                  sent:
+                    type: boolean
+                    enum: [true]
+        '400':
+          description: Malformed request, unsupported route, or a route refused by the current challenge binding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid, expired, or already-consumed MFA challenge
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: A destination is conservatively fenced by a live operation; the response does not identify the destination or its owner
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable phone state or the provider is unavailable. No phone proof or session authority is granted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /auth/mfa/verify:
     post:
       tags:
       - Auth
       summary: Verify an MFA challenge
-      description: 'Validate a TOTP, backup code, WebAuthn assertion, or email code against an MFA challenge
+      description: 'Validate a TOTP, backup code, WebAuthn assertion, email code, or a phone verification code against an MFA challenge
         token issued at login or after recovery email verification.
 
         Identity and completion kind come from the signed challenge token (single-use). A `sso_link`
@@ -692,9 +762,9 @@ paths:
             an SSO-link challenge returns access and refresh credentials only after the identity and
             session commit. Both successful session branches set the refresh cookie.
 
-            a recovery_challenge returns the recovery_token and recovery key metadata described
-            by /auth/recovery/verify-code after a currently reserved TOTP/backup code or WebAuthn
-            proof. Recovery challenges never issue login sessions. Other purposes return a
+            A hardened recovery_challenge returns the recovery_token and recovery key metadata described
+            by /auth/recovery/verify-code only after the email proof and its required phone proof
+            (and any reserved TOTP/backup-code or WebAuthn proof) succeed. Recovery challenges never issue login sessions. Other purposes return a
             `{verified, purpose, user_id}` acknowledgement.
 
             '
@@ -1289,14 +1359,15 @@ paths:
         against the account. A code is single use with 5 attempts per code, and wrong codes also
         consume a separate per-normalized-email budget of 10 attempts per 24 hours; that budget is
         not reset by beginning recovery again and a completed recovery clears it. When the server
-        sets RECOVERY_LEGACY_CODE=false, a code submission gets 400. When a reserved
-        authenticator app or security key is enabled, return a five-minute recovery_challenge MFA
-        token and offered methods, without recovery authority or key material. Complete that challenge
-        through /auth/mfa/verify. Backup codes satisfy a reserved authenticator app. Email ownership
-        alone satisfies a reserved email factor; one additional reserved inline factor is required
-        when configured. Factor availability is read from actual enrollment state, and the policy is
-        rechecked at MFA verification. Unknown policy or an enrolled SMS requirement fails closed;
-        hardened mode remains dormant without enrolled SMS, which has no recovery verifier yet.
+        sets RECOVERY_LEGACY_CODE=false, a code submission gets 400. A verified email satisfies a
+        reserved email factor. If further proof is required, this endpoint returns a five-minute
+        recovery_challenge token and the offered methods. With hardened recovery and a verified phone,
+        the client must request phone delivery through /auth/mfa/phone/send and present the code to
+        /auth/mfa/verify with the same challenge and method sms. If the account also reserves an
+        authenticator app or security key, one of those proofs is required as well. Backup codes
+        satisfy a reserved authenticator app. A partial proof returns mfa_required until the required
+        proofs are complete. Hardened recovery adds no phone requirement to an email-only account.
+        An unknown policy or a legacy SMS requirement without a verified phone blocks recovery.
         Accounts needing no additional factor receive the existing recovery token and wrapped key data.
         Final tokens use purpose recovery_v3, live 15 minutes, carry signed recovery_factor provenance
         and name the credential epoch they were issued against; a password change, completed recovery
@@ -1335,7 +1406,7 @@ paths:
                   description: 6-digit recovery code
       responses:
         '200':
-          description: Email verified — reserved-factor challenge or final recovery token issued
+          description: Email verified. The response contains an MFA challenge or the final recovery token.
           content:
             application/json:
               schema:
@@ -1354,7 +1425,7 @@ paths:
                 properties:
                   mfa_required:
                     type: boolean
-                    description: True when an additional reserved-factor proof is required
+                    description: True when the account requires phone proof, a reserved inline factor, or both.
                   mfa_challenge_token:
                     type: string
                     description: recovery_challenge purpose; cannot authorize recovery operations
@@ -1363,7 +1434,7 @@ paths:
                     minItems: 1
                     items:
                       type: string
-                      enum: [totp, webauthn]
+                      enum: [totp, webauthn, sms]
                   webauthn_options:
                     type: object
                     description: Required when WebAuthn is the only offered method. The client also binds publicKey.rpId to the selected server.
@@ -5180,6 +5251,47 @@ paths:
                         type: array
                         items:
                           type: string
+                      phoneMfa:
+                        type: object
+                        description: >-
+                          Present only when the server has started with a complete,
+                          enabled phone-MFA configuration. Its absence means phone
+                          enrollment and delivery are unavailable. This public
+                          descriptor never exposes provider credentials,
+                          provider identifiers, an enrolled phone number, or
+                          account-specific state.
+                        required:
+                        - enabled
+                        - routes
+                        - consentVersion
+                        - consentRetentionDays
+                        - termsUrl
+                        - privacyUrl
+                        - recoverySupported
+                        properties:
+                          enabled:
+                            type: boolean
+                            enum: [true]
+                          routes:
+                            type: array
+                            minItems: 1
+                            items:
+                              type: string
+                              enum: [text, whatsapp]
+                          consentVersion:
+                            type: string
+                          consentRetentionDays:
+                            type: integer
+                            minimum: 1
+                            maximum: 3650
+                          termsUrl:
+                            type: string
+                            format: uri
+                          privacyUrl:
+                            type: string
+                            format: uri
+                          recoverySupported:
+                            type: boolean
                       oauthProviders:
                         type: array
                         items:
@@ -12075,6 +12187,332 @@ paths:
                 $ref: '#/components/schemas/Error'
               example:
                 error: MFA service temporarily unavailable
+  /mfa/phone:
+    get:
+      tags:
+      - MFA
+      summary: Get phone MFA status
+      description: >-
+        Returns the authenticated caller's phone-MFA state. It returns only a
+        masked destination and never a provider verification ID, full phone
+        number, consent receipt, or another account's factor.
+      operationId: mfaPhoneStatus
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Phone MFA status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled, masked_destination, routes, consent_version, withdrawal_available]
+                properties:
+                  enabled:
+                    type: boolean
+                  masked_destination:
+                    type: string
+                    description: Empty when the account has no enabled phone factor.
+                  routes:
+                    type: array
+                    items:
+                      type: string
+                      enum: [text, whatsapp]
+                  consent_version:
+                    type: string
+                  withdrawal_available:
+                    type: boolean
+                    description: True when the authenticated owner may withdraw the factor through POST /mfa/phone/disable, including after operator delivery is disabled.
+        '401':
+          description: A valid account session is required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Account access was refused or the factor changed during the status read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Failed to read or decrypt the current phone factor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The phone settings service or a required dependency is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /mfa/phone/setup:
+    post:
+      tags:
+      - MFA
+      summary: Start phone MFA enrollment or replacement
+      description: >-
+        Requires the account's settings step-up. The submitted number is
+        normalized to E.164 before delivery. A prior verified phone remains
+        active until the new number is verified. The caller must affirm the
+        current route-specific disclosure before any delivery.
+      operationId: mfaPhoneSetup
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, route, consent_version, consented, password]
+              properties:
+                phone:
+                  type: string
+                  description: E.164 phone number
+                route:
+                  type: string
+                  enum: [text, whatsapp]
+                consent_version:
+                  type: string
+                  description: Exact consent revision advertised by auth.phoneMfa. The server rejects a stale or unknown revision and records only its current configured revision.
+                consented:
+                  type: boolean
+                  enum: [true]
+                  description: Explicit agreement to the server-advertised disclosure and requested route. Missing or false is refused before delivery.
+                password:
+                  type: string
+                mfa_code:
+                  type: string
+                  description: Required when the account's current settings step-up requires an inline factor.
+      responses:
+        '201':
+          description: Enrollment delivery started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneMFAOperation'
+        '400':
+          description: Malformed body, a missing required field or consent, or no eligible MFA method for enrollment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Session credential epoch is stale; no factor or delivery operation was changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Phone MFA is disabled, settings step-up was refused, or the destination, route, or consent revision is invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: A live delivery operation fences the destination; the response does not identify its owner
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Local settings, send, or route budget refused the request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneMFAEnrollmentUnavailable'
+  /mfa/phone/retry:
+    post:
+      tags:
+      - MFA
+      summary: Retry phone MFA enrollment delivery
+      description: >-
+        Retries the caller's current enrollment ceremony after its cooldown.
+        A retry keeps the original destination, account, consent record, and
+        cumulative send budget. It does not create a second enrollment.
+      operationId: mfaPhoneRetry
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enrollment_id, route]
+              properties:
+                enrollment_id:
+                  type: string
+                  format: uuid
+                route:
+                  type: string
+                  enum: [text, whatsapp]
+                consented:
+                  type: boolean
+                  enum: [true]
+                  description: Required with consent_version when switching to a route not already affirmed for this enrollment.
+                consent_version:
+                  type: string
+                  description: Required with consented for a route switch; must exactly match the active server disclosure revision.
+      responses:
+        '202':
+          description: Enrollment delivery accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneMFAOperation'
+        '400':
+          description: Malformed request, missing enrollment ID or route, or incomplete consent fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: A valid account session is required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Phone MFA is disabled or the enrollment, session, route, or consent is invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: A live operation prevents retry. The response does not disclose the destination or its owner.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: The cooldown or cumulative send budget refused the retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneMFAEnrollmentUnavailable'
+  /mfa/phone/verify:
+    post:
+      tags:
+      - MFA
+      summary: Verify a pending phone MFA enrollment
+      description: >-
+        Consumes a code only for the authenticated owner's pending enrollment.
+        A successful replacement atomically revokes pending operations for the
+        former factor after the new factor is committed.
+      operationId: mfaPhoneVerify
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enrollment_id, code]
+              properties:
+                enrollment_id:
+                  type: string
+                  format: uuid
+                code:
+                  type: string
+                  minLength: 4
+                  maxLength: 10
+                email_code:
+                  type: string
+                  description: Required when the current hardened enrollment policy requires the SMTP email proof bound to this enrollment, account, session, credential epoch, and primary email.
+      responses:
+        '200':
+          description: Phone factor enabled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled]
+                properties:
+                  enabled:
+                    type: boolean
+                    enum: [true]
+        '400':
+          description: Malformed request or code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Phone MFA is disabled, provider approval was absent, or current factor policy refuses activation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Local verification budget or lockout refused the request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Provider or durable-state failure. An uncertain or terminal provider result never enables a factor.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /mfa/phone/disable:
+    post:
+      tags:
+      - MFA
+      summary: Remove the authenticated caller's phone MFA factor
+      description: >-
+        Requires the ordinary factor-removal settings step-up. It revokes pending
+        phone operations and recovery proofs, removes the routable number, and
+        retains only the configured pseudonymous consent receipt. The endpoint
+        remains available when phone delivery is disabled.
+      operationId: mfaPhoneDisable
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MfaPasswordConfirmRequest'
+      responses:
+        '204':
+          description: Phone factor removed
+        '401':
+          description: Session credential epoch is stale; no factor was changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Settings step-up or last-factor policy refused removal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StepUpError'
+        '429':
+          $ref: '#/components/responses/StepUpAttemptsExhausted'
+        '503':
+          description: Phone-factor state is unavailable; no factor was changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /mfa/email-sms/setup:
     post:
       tags:
@@ -12084,7 +12522,8 @@ paths:
 
         10 minutes). Requires an already-active standard MFA method. Email codes
 
-        are delivered via the email service; SMS is dev-only (403 outside a development or test environment).
+        are delivered via the email service. This legacy route accepts SMS only in development
+        and test. Production phone enrollment uses /mfa/phone/setup on an opted-in instance.
 
         In a development or test environment, SMS codes are returned in the response (`dev_codes`).
 
@@ -12215,7 +12654,8 @@ paths:
       summary: Verify email/SMS codes and activate methods
       description: 'Verifies the pending code(s) and activates the corresponding method(s).
 
-        In hardened recovery mode, both email AND sms codes must be provided.
+        In development and test, the legacy hardened flow requires both local codes.
+        Production email enrollment accepts the email code. Phone enrollment uses /mfa/phone/verify.
 
         Once the change commits, every connected client of the account receives
         a `permissions_changed` WebSocket event (`data` is `{}`). It is the same
@@ -12525,9 +12965,9 @@ paths:
       tags:
       - MFA
       summary: Toggle hardened recovery mode
-      description: 'When enabled, account recovery requires BOTH an email code AND an SMS
-
-        code simultaneously (dual-channel).
+      description: 'With a verified phone enrolled, hardened recovery requires the recovery email
+        proof and a phone code for the same recovery challenge. Email-only accounts continue
+        to use the recovery email and any reserved inline factor.
 
         Rate limit: 5 requests per minute (user-based).
 
@@ -12808,19 +13248,12 @@ paths:
       tags:
       - MFA
       summary: Set recovery-only MFA methods
-      description: 'Marks MFA methods as recovery-only (not usable for sign-in). The list
-
-        governs sign-in only: a step-up still accepts every factor. A recovery-only
-
-        TOTP also restricts its backup codes. A restriction must leave at least one
-
-        enabled sign-in method (TOTP, WebAuthn or email; SMS cannot answer a sign-in
-
-        challenge), unless the account has none, in which case the list can still be
-
-        set or cleared. Listing email or SMS automatically enables hardened recovery
-
-        mode.
+      description: 'Mark selected MFA methods as recovery-only. A recovery-only TOTP also
+        restricts its backup codes for sign-in. Inline step-up keeps its existing factor rules.
+        If the account has an eligible non-phone sign-in method (TOTP, WebAuthn or email),
+        at least one must remain available even when a verified phone is enrolled.
+        Selecting sms requires an eligible verified phone. Selecting email or sms
+        automatically enables hardened recovery.
 
         Rate limit: 5 requests per minute (user-based).
 
@@ -13936,6 +14369,8 @@ paths:
                   - mfa_settings.recovery_hardened_set
                   - mfa_settings.email_sms_setup
                   - mfa_settings.email_sms_disable
+                  - mfa_settings.phone_enrollment
+                  - mfa_settings.phone_disable
                   - mfa_settings.backup_email_set
                   - mfa_settings.recovery_key_replace
                   - mfa_settings.recovery_key_remove
@@ -26241,9 +26676,10 @@ components:
           - backup_code
           - webauthn
           - email
+          - sms
         code:
           type: string
-          description: Required for totp, backup_code, and email methods
+          description: Required for totp, backup_code, email, and sms methods. For sms, the server derives the current durable delivery operation from the signed challenge; callers do not supply a provider ID or operation ID.
         assertion:
           type: object
           description: WebAuthn assertion JSON — required for the webauthn method
@@ -26733,6 +27169,48 @@ components:
           - webauthn
           description: Advisory. The factor to preselect among methods (most recently used, then the strongest). Omitted
             when none applies or when the read fails; it never decides whether a challenge is issued.
+    PhoneMFAEnrollmentUnavailable:
+      allOf:
+      - $ref: '#/components/schemas/Error'
+      - type: object
+        description: After confirmed phone dispatch, an email delivery failure includes all three retry fields for the originating account and session.
+        properties:
+          enrollment_id:
+            type: string
+            format: uuid
+          retry_after:
+            type: string
+            format: date-time
+          expires_at:
+            type: string
+            format: date-time
+    PhoneMFAOperation:
+      type: object
+      required:
+      - enrollment_id
+      - masked_destination
+      - route
+      - expires_at
+      - retry_after
+      - requires_email_code
+      properties:
+        enrollment_id:
+          type: string
+          format: uuid
+        masked_destination:
+          type: string
+        route:
+          type: string
+          enum: [text, whatsapp]
+        expires_at:
+          type: string
+          format: date-time
+        retry_after:
+          type: string
+          format: date-time
+        requires_email_code:
+          type: boolean
+          description: True when activation requires the SMTP proof for this enrollment.
     MfaStatus:
       type: object
       properties:

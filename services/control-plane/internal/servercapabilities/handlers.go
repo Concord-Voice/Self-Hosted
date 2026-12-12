@@ -77,12 +77,25 @@ type ServerInfo struct {
 
 // AuthInfo advertises auth options so the client renders the right login form.
 type AuthInfo struct {
-	EmailVerificationRequired bool     `json:"emailVerificationRequired"`
-	MFAEnabled                bool     `json:"mfaEnabled"`
-	MFAMethods                []string `json:"mfaMethods"`
-	OAuthProviders            []string `json:"oauthProviders"`
-	LDAPEnabled               bool     `json:"ldapEnabled"`
-	SAMLEnabled               bool     `json:"samlEnabled"`
+	EmailVerificationRequired bool          `json:"emailVerificationRequired"`
+	MFAEnabled                bool          `json:"mfaEnabled"`
+	MFAMethods                []string      `json:"mfaMethods"`
+	OAuthProviders            []string      `json:"oauthProviders"`
+	LDAPEnabled               bool          `json:"ldapEnabled"`
+	SAMLEnabled               bool          `json:"samlEnabled"`
+	PhoneMFA                  *PhoneMFAInfo `json:"phoneMfa,omitempty"`
+}
+
+// PhoneMFAInfo exposes only delivery choices and legal disclosure material.
+// Provider identities and credentials remain server-only.
+type PhoneMFAInfo struct {
+	Enabled              bool     `json:"enabled"`
+	Routes               []string `json:"routes"`
+	ConsentVersion       string   `json:"consentVersion"`
+	ConsentRetentionDays int      `json:"consentRetentionDays"`
+	TermsURL             string   `json:"termsUrl"`
+	PrivacyURL           string   `json:"privacyUrl"`
+	RecoverySupported    bool     `json:"recoverySupported"`
 }
 
 // FeaturesInfo advertises the feature surface the client clamps to.
@@ -189,6 +202,17 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			MFAEnforcedDangerousActions:     h.mfaEnforcedDangerousActions,
 		},
 		PolicyVersion: policyVersion,
+	}
+	if h.cfg.PhoneMFA.Available() {
+		resp.Auth.PhoneMFA = &PhoneMFAInfo{
+			Enabled:              true,
+			Routes:               phoneMFARoutes(h.cfg.PhoneMFA.PublicRoutes()),
+			ConsentVersion:       h.cfg.PhoneMFA.ConsentVersion,
+			ConsentRetentionDays: h.cfg.PhoneMFA.ConsentRetentionDays,
+			TermsURL:             h.cfg.PhoneMFA.TermsURL,
+			PrivacyURL:           h.cfg.PhoneMFA.PrivacyURL,
+			RecoverySupported:    true,
+		}
 	}
 	if h.chunkedAttachmentUpload {
 		// Route reachability is the outer gate. v3 additionally requires the

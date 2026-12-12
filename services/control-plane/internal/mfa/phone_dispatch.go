@@ -1,0 +1,374 @@
+package mfa
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
+	"github.com/google/uuid"
+)
+
+// A dispatch is reserved in PostgreSQL before a single network request. The
+// dispatch ID distinguishes retries even when Verify returns the same SID.
+type phoneDispatch struct {
+	id, nonce, userID, phone, digest, expectedSID string
+	route                                         config.PhoneMFARoute
+	expires, deadline                             time.Time
+}
+
+type phoneSendRequest struct {
+	userID, sessionID, jti, epoch, operationID, candidate, consent string
+	route                                                          config.PhoneMFARoute
+	purpose                                                        PhoneOperationPurpose
+}
+
+// StartEnrollment records consent before sending the first verification.
+func (p *PhoneOperations) StartEnrollment(ctx context.Context, r PhoneStartRequest) (PhoneOperation, error) {
+	if r.Purpose != PhonePurposeEnrollment || r.SessionID == "" || r.ConsentVersion != p.phone.ConsentVersion {
+		return PhoneOperation{}, ErrPhoneMFAInvalid
+	}
+	number, err := phoneNormalizeE164(r.Phone)
+	if err != nil {
+		return PhoneOperation{}, ErrPhoneMFAInvalid
+	}
+	return p.send(ctx, phoneSendRequest{userID: r.UserID, sessionID: r.SessionID, epoch: r.CredentialEpoch,
+		candidate: number, consent: r.ConsentVersion, purpose: PhonePurposeEnrollment, route: r.Route})
+}
+
+// RetryEnrollment charges the same operation and requires consent for a new route.
+func (p *PhoneOperations) RetryEnrollment(ctx context.Context, userID, sessionID, operationID string, route config.PhoneMFARoute, consent ...string) (PhoneOperation, error) {
+	if _, err := uuid.Parse(operationID); err != nil || sessionID == "" || len(consent) > 1 {
+		return PhoneOperation{}, ErrPhoneMFAInvalid
+	}
+	version := ""
+	if len(consent) == 1 {
+		version = consent[0]
+	}
+	return p.send(ctx, phoneSendRequest{userID: userID, sessionID: sessionID, operationID: operationID,
+		purpose: PhonePurposeEnrollment, route: route, consent: version})
+}
+
+// StartChallenge resolves the enrolled contact server-side for a signed challenge.
+func (p *PhoneOperations) StartChallenge(ctx context.Context, r PhoneChallengeStart) (PhoneOperation, error) {
+	if r.ChallengeJTI == "" || (r.Purpose != PhonePurposeLogin && r.Purpose != PhonePurposeRecovery) {
+		return PhoneOperation{}, ErrPhoneMFAInvalid
+	}
+	return p.send(ctx, phoneSendRequest{userID: r.UserID, jti: r.ChallengeJTI, epoch: r.CredentialEpoch, purpose: r.Purpose, route: r.Route})
+}
+
+// phoneConsentID links a temporary grant to its exact enrollment and route.
+// It is an identifier only and never grants proof of possession.
+func phoneConsentID(operationID string, route config.PhoneMFARoute) string {
+	return uuid.NewHash(sha256.New(), uuid.MustParse(operationID), []byte(route), 8).String()
+}
+
+func (p *PhoneOperations) send(ctx context.Context, r phoneSendRequest) (PhoneOperation, error) {
+	if err := p.requireAvailable(); err != nil {
+		return PhoneOperation{}, err
+	}
+	channel, err := p.route(r.route)
+	if err != nil {
+		return PhoneOperation{}, err
+	}
+	d, err := p.reserveSend(ctx, r)
+	if err != nil {
+		return PhoneOperation{}, err
+	}
+	// Even a suspended worker loses dispatch authority at this absolute time.
+	netCtx, cancel := context.WithDeadline(ctx, d.deadline)
+	result, sendErr := p.provider.Start(netCtx, phoneverify.StartRequest{To: d.phone, Channel: channel})
+	cancel()
+	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer stop()
+	return p.recordSend(recordCtx, d, channel, result, sendErr)
+}
+
+func (p *PhoneOperations) reserveSend(ctx context.Context, r phoneSendRequest) (phoneDispatch, error) {
+	var d phoneDispatch
+	tx, err := p.beginTx(ctx)
+	if err != nil {
+		return d, err
+	}
+	defer rollbackPhone(tx)
+	epoch, err := lockPhoneOwner(ctx, tx, r.userID, r.purpose, r.sessionID)
+	if err != nil {
+		return d, err
+	}
+	if r.operationID == "" && epoch != r.epoch {
+		return d, ErrPhoneMFAInvalid
+	}
+	if err = p.generationActiveTx(ctx, tx); err != nil {
+		return d, err
+	}
+	d.userID, d.route, d.nonce = r.userID, r.route, uuid.NewString()
+	// For signed challenges the server resolves the existing operation, including
+	// on a resend. Only an authenticated settings owner can supply an ID.
+	if r.jti != "" {
+		err = tx.QueryRowContext(ctx, `SELECT operation_id FROM phone_mfa_operations WHERE user_id=$1 AND challenge_jti=$2 AND purpose=$3`, r.userID, r.jti, r.purpose).Scan(&r.operationID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return d, err
+		}
+	}
+	if r.operationID != "" {
+		err = p.reserveRetryTx(ctx, tx, r, epoch, &d)
+	} else {
+		err = p.reserveFirstSendTx(ctx, tx, r, epoch, &d)
+	}
+	if err != nil {
+		return d, err
+	}
+	if err = p.charge(ctx, "send", r.userID, d.digest); err != nil {
+		return d, err
+	}
+	if err = tx.Commit(); err != nil {
+		return d, err
+	}
+	return d, nil
+}
+
+func phoneLookupErr(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrPhoneMFAInvalid
+	}
+	return err
+}
+
+// Settings requests carry the signed access identity from auth middleware.
+// Reserve provider work only while that exact login family is still live.
+func lockPhoneOwner(ctx context.Context, tx *sql.Tx, userID string, purpose PhoneOperationPurpose, sessionID string) (string, error) {
+	if purpose == PhonePurposeEnrollment {
+		identity, ok := loginfamily.AccessIdentityFromContext(ctx)
+		if !ok || identity.SID.String() != sessionID || identity.UserID.String() != userID {
+			return "", ErrPhoneMFAInvalid
+		}
+		if err := loginfamily.EnsureWriterBarrierTx(ctx, tx); err != nil {
+			return "", err
+		}
+	}
+	var epoch string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(credential_epoch,'') FROM users
+		WHERE id=$1 AND NOT disabled FOR NO KEY UPDATE`, userID).Scan(&epoch); err != nil {
+		return "", phoneLookupErr(err)
+	}
+	if purpose == PhonePurposeEnrollment {
+		if err := credepoch.GuardFamilyTx(ctx, tx, userID, epoch); err != nil {
+			if errors.Is(err, credepoch.ErrEpochMismatch) {
+				return "", ErrPhoneMFAInvalid
+			}
+			return "", err
+		}
+	}
+	return epoch, nil
+}
+
+type phoneMaterial struct {
+	id, revision, digest string
+	ciphertext, nonce    []byte
+	version              int
+}
+
+func (p *PhoneOperations) challengeContactTx(ctx context.Context, tx *sql.Tx, r phoneSendRequest) (phoneMaterial, error) {
+	var f phoneMaterial
+	// Active consent must include the chosen route and current disclosure.
+	err := tx.QueryRowContext(ctx, `SELECT f.factor_id, f.factor_revision, f.destination_digest,
+			f.phone_ciphertext,f.phone_nonce,f.encryption_key_version
+		FROM user_mfa_phone_factors f JOIN users u ON u.id=f.user_id
+		WHERE f.user_id=$1 AND f.enabled AND f.consent_version=$2
+		AND EXISTS (SELECT 1 FROM phone_mfa_consent_events c WHERE c.factor_id=f.factor_id
+			AND c.user_id=f.user_id AND c.action='grant' AND c.route=$3 AND c.consent_version=$2
+			AND c.retained_until IS NULL)
+		AND (($4='login' AND NOT ('sms'=ANY(COALESCE(u.recovery_only_methods,'{}'))))
+			OR ($4='recovery_challenge' AND EXISTS (SELECT 1 FROM mfa_recovery_phone_proofs e
+				WHERE e.user_id=f.user_id AND e.recovery_jti=$5 AND e.factor_id=f.factor_id
+				AND e.factor_revision=f.factor_revision AND e.email_proved_at IS NOT NULL
+				AND e.credential_epoch=$6 AND e.expires_at>clock_timestamp() AND e.consumed_at IS NULL)))`,
+		r.userID, p.phone.ConsentVersion, r.route, r.purpose, r.jti, r.epoch).Scan(&f.id, &f.revision, &f.digest, &f.ciphertext, &f.nonce, &f.version)
+	return f, phoneLookupErr(err)
+}
+
+func (p *PhoneOperations) reserveFirstSendTx(ctx context.Context, tx *sql.Tx, r phoneSendRequest, epoch string, d *phoneDispatch) error {
+	d.id = uuid.NewString()
+	var f phoneMaterial
+	var storedVersion any
+	var err error
+	if r.purpose == PhonePurposeEnrollment {
+		f.revision = uuid.NewString()
+		d.phone = r.candidate
+		f.digest, err = phoneDestinationDigest([]byte(p.phone.DestinationHMACKey), d.phone)
+		if err != nil {
+			return err
+		}
+		f.ciphertext, f.nonce, f.version, err = p.keyring.sealPhone(r.userID, d.id, true, d.phone)
+		storedVersion = f.version
+	} else {
+		f, err = p.challengeContactTx(ctx, tx, r)
+		if err != nil {
+			return err
+		}
+		d.phone, err = p.keyring.openPhone(r.userID, f.id, false, f.ciphertext, f.nonce, f.version)
+		// The enrolled row is the single owner of its routable contact data.
+		f.ciphertext, f.nonce = nil, nil
+	}
+	if err != nil {
+		return err
+	}
+	d.digest = f.digest
+	if err = p.reserveDestinationTx(ctx, tx, d.digest, d.id); err != nil {
+		return err
+	}
+	err = tx.QueryRowContext(ctx, `INSERT INTO phone_mfa_operations
+		(operation_id,user_id,purpose,challenge_jti,factor_id,factor_revision,destination_digest,provider_generation,
+			credential_epoch,auth_session_id,state,send_attempts,expires_at,phone_ciphertext,phone_nonce,encryption_key_version,
+			consent_version,terms_url,privacy_url,dispatch_generation,dispatch_state)
+		VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')::uuid,$6,$7,$8,$9,NULLIF($10,''),
+			'issuing',1,clock_timestamp()+$18*interval '1 second',$11,$12,$13,$14,$15,$16,$17,'in_flight')
+		RETURNING expires_at,LEAST(expires_at,clock_timestamp()+interval '10 seconds')`,
+		d.id, r.userID, r.purpose, r.jti, f.id, f.revision, d.digest, p.generationID, epoch, r.sessionID, f.ciphertext, f.nonce, storedVersion,
+		p.phone.ConsentVersion, p.phone.TermsURL, p.phone.PrivacyURL, d.nonce, int(phoneOperationTTL.Seconds())).Scan(&d.expires, &d.deadline)
+	if err != nil {
+		return err
+	}
+	if r.purpose == PhonePurposeEnrollment {
+		return p.recordEnrollmentConsentTx(ctx, tx, d)
+	}
+	return nil
+}
+
+func (p *PhoneOperations) recordEnrollmentConsentTx(ctx context.Context, tx *sql.Tx, d *phoneDispatch) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO phone_mfa_consent_events
+		(consent_id,user_id,destination_digest,action,route,consent_version,terms_url,privacy_url,retained_until,retention_days)
+		VALUES ($1,$2,$3,'grant',$4,$5,$6,$7,$8::timestamptz+$9*interval '1 day',$9)
+		ON CONFLICT(consent_id) DO NOTHING`, phoneConsentID(d.id, d.route), d.userID, d.digest, d.route, p.phone.ConsentVersion,
+		p.phone.TermsURL, p.phone.PrivacyURL, d.expires, p.phone.ConsentRetentionDays)
+	return err
+}
+
+func (p *PhoneOperations) reserveRetryTx(ctx context.Context, tx *sql.Tx, r phoneSendRequest, epoch string, d *phoneDispatch) error {
+	d.id = r.operationID
+	var f phoneMaterial
+	var state string
+	var cooldownSeconds int
+	var sends int
+	err := tx.QueryRowContext(ctx, `SELECT o.state,COALESCE(CEIL(EXTRACT(EPOCH FROM (
+		CASE WHEN o.send_attempts >= $9 THEN o.expires_at ELSE o.next_send_at END - clock_timestamp())))::int,0),o.send_attempts,o.expires_at,
+			COALESCE(o.factor_id::text,''),o.factor_revision,o.destination_digest,
+			o.phone_ciphertext,o.phone_nonce,COALESCE(o.encryption_key_version,0),
+			COALESCE((SELECT provider_verification_sid FROM phone_mfa_challenges WHERE operation_id=o.operation_id
+				AND provider_verification_sid IS NOT NULL ORDER BY sent_at DESC LIMIT 1),'')
+		FROM phone_mfa_operations o WHERE operation_id=$1 AND user_id=$2 AND purpose=$3
+			AND provider_generation=$4 AND credential_epoch=$5 AND expires_at>clock_timestamp()
+			AND COALESCE(auth_session_id,'')=$6 AND COALESCE(challenge_jti,'')=$7 AND consent_version=$8
+		FOR UPDATE OF o`, d.id, r.userID, r.purpose, p.generationID, epoch, r.sessionID, r.jti, p.phone.ConsentVersion, phoneOperationMaxSends).
+		Scan(&state, &cooldownSeconds, &sends, &d.expires, &f.id, &f.revision, &d.digest, &f.ciphertext, &f.nonce, &f.version, &d.expectedSID)
+	if err != nil {
+		return phoneLookupErr(err)
+	}
+	if state != "pending" || d.expectedSID == "" {
+		return ErrPhoneMFAConflict
+	}
+	if cooldownSeconds > 0 || sends >= phoneOperationMaxSends {
+		return phoneRetryDelay(max(1, cooldownSeconds))
+	}
+	if r.purpose == PhonePurposeEnrollment {
+		var consented bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM phone_mfa_consent_events WHERE consent_id=$1 AND user_id=$2
+			AND action='grant' AND route=$3 AND consent_version=$4)`, phoneConsentID(d.id, r.route), r.userID, r.route, p.phone.ConsentVersion).Scan(&consented)
+		if err != nil {
+			return err
+		}
+		if !consented {
+			if r.consent != p.phone.ConsentVersion {
+				return ErrPhoneMFAInvalid
+			}
+			if err = p.recordEnrollmentConsentTx(ctx, tx, d); err != nil {
+				return err
+			}
+		}
+		d.phone, err = p.keyring.openPhone(r.userID, d.id, true, f.ciphertext, f.nonce, f.version)
+	} else {
+		current, readErr := p.challengeContactTx(ctx, tx, r)
+		if readErr != nil {
+			return readErr
+		}
+		if current.id != f.id || current.revision != f.revision {
+			return ErrPhoneMFAInvalid
+		}
+		d.phone, err = p.keyring.openPhone(r.userID, f.id, false, current.ciphertext, current.nonce, current.version)
+	}
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE phone_mfa_destination_claims SET
+		safe_reuse_after=clock_timestamp()+$1*interval '1 second',updated_at=clock_timestamp()
+		WHERE service_namespace=$2 AND destination_digest=$3 AND owner_operation_id=$4 AND owner_generation=$5
+			AND safe_reuse_after>clock_timestamp()`, int(phoneOperationFence.Seconds()), phoneServiceNamespace, d.digest, d.id, p.generationID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrPhoneMFAConflict
+	}
+	err = tx.QueryRowContext(ctx, `UPDATE phone_mfa_operations SET state='issuing',dispatch_generation=$2,
+		dispatch_state='in_flight',send_attempts=send_attempts+1,updated_at=clock_timestamp()
+		WHERE operation_id=$1 AND dispatch_state='completed'
+		RETURNING LEAST(expires_at,clock_timestamp()+interval '10 seconds')`, d.id, d.nonce).Scan(&d.deadline)
+	return phoneLookupErr(err)
+}
+
+func (p *PhoneOperations) recordSend(ctx context.Context, d phoneDispatch, channel phoneverify.Channel, v phoneverify.Verification, sendErr error) (PhoneOperation, error) {
+	tx, err := p.beginTx(ctx)
+	if err != nil {
+		return PhoneOperation{}, err
+	}
+	defer rollbackPhone(tx)
+	if err = p.generationActiveTx(ctx, tx); err != nil {
+		return PhoneOperation{}, err
+	}
+	if sendErr != nil || v.Status != phoneverify.StatusPending || v.SID == "" || v.Channel != channel || (d.expectedSID != "" && v.SID != d.expectedSID) {
+		// Even a terminal provider response can follow an accepted earlier
+		// dispatch. Never infer the absence of a surviving code.
+		_, err = tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET state='send_unknown',dispatch_state='unknown',
+			quarantine_until=clock_timestamp()+$3*interval '1 second',updated_at=clock_timestamp()
+			WHERE operation_id=$1 AND dispatch_generation=$2 AND state='issuing' AND dispatch_state='in_flight'`, d.id, d.nonce, int(phoneOperationFence.Seconds()))
+		if err != nil {
+			return PhoneOperation{}, err
+		}
+		if err = tx.Commit(); err != nil {
+			return PhoneOperation{}, err
+		}
+		if errors.Is(sendErr, phoneverify.ErrRateLimited) {
+			return PhoneOperation{}, phoneRetryDelay(phoneOperationFence.Seconds())
+		}
+		return PhoneOperation{}, ErrPhoneMFAUncertain
+	}
+	var retry time.Time
+	err = tx.QueryRowContext(ctx, `UPDATE phone_mfa_operations SET state='pending',dispatch_state='completed',
+		next_send_at=clock_timestamp()+$4*interval '1 second',updated_at=clock_timestamp()
+		WHERE operation_id=$1 AND dispatch_generation=$2 AND provider_generation=$3 AND state='issuing'
+			AND dispatch_state='in_flight' AND expires_at>clock_timestamp() RETURNING next_send_at`, d.id, d.nonce, p.generationID, int(phoneOperationCooldown.Seconds())).Scan(&retry)
+	if err != nil {
+		return PhoneOperation{}, phoneLookupErr(err)
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO phone_mfa_challenges(operation_id,provider_generation,provider_verification_sid,route,sent_at)
+		VALUES($1,$2,$3,$4,clock_timestamp()) ON CONFLICT(operation_id,route) DO UPDATE SET
+			provider_verification_sid=EXCLUDED.provider_verification_sid,provider_state='pending',
+			sent_at=EXCLUDED.sent_at,updated_at=clock_timestamp()`, d.id, p.generationID, v.SID, d.route)
+	if err != nil {
+		return PhoneOperation{}, fmt.Errorf("pin phone verification: %w", err)
+	}
+	if err = tx.Commit(); err != nil {
+		return PhoneOperation{}, err
+	}
+	return PhoneOperation{ID: d.id, ExpiresAt: d.expires, RetryAfter: retry, MaskedPhone: phoneMaskE164(d.phone), Route: d.route}, nil
+}

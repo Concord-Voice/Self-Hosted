@@ -1,0 +1,175 @@
+package mfa
+
+import (
+	"context"
+	"database/sql/driver"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPhoneRecoveryProofTransactionsAreAtomic(t *testing.T) {
+	base, _, ops, user := newPhoneLoginPolicyFixture(t)
+	proof, digest := seedApprovedPhoneProof(t, base, ops, user, PhonePurposeRecovery)
+	var email string
+	require.NoError(t, base.QueryRow(`SELECT email FROM users WHERE id=$1`, user).Scan(&email))
+	until := time.Now().Add(10 * time.Minute)
+	begin := func(store *PhoneOperations) error {
+		return store.BeginRecoveryPhoneProof(t.Context(), user, proof.ChallengeJTI, email, proof.CredentialEpoch, until, []string{})
+	}
+
+	for _, tt := range []struct {
+		name, fragment string
+		rejectCommit   bool
+	}{
+		{"read recovery email", "SELECT email, COALESCE(credential_epoch", false},
+		{"lock enabled factor", "enabled FOR UPDATE", false},
+		{"insert email proof", "INSERT INTO mfa_recovery_phone_proofs", false},
+		{"commit email proof", "INSERT INTO mfa_recovery_phone_proofs", true},
+	} {
+		t.Run("begin/"+tt.name, func(t *testing.T) {
+			hook, db := stmthook.Open(t)
+			store := *ops
+			store.db = db
+			armPhoneStorageFault(hook, tt.fragment, tt.rejectCommit)
+			err := begin(&store)
+			require.ErrorIs(t, err, auth.ErrRecoveryPolicyUnavailable)
+			require.ErrorIs(t, err, stmthook.ErrInjected)
+			requirePhoneStorageFault(t, hook)
+			var created bool
+			require.NoError(t, base.QueryRow(`SELECT EXISTS(SELECT 1 FROM mfa_recovery_phone_proofs WHERE recovery_jti=$1)`, proof.ChallengeJTI).Scan(&created))
+			require.False(t, created)
+		})
+	}
+	require.NoError(t, begin(ops))
+	require.ErrorIs(t, begin(ops), auth.ErrRecoveryProofInvalid)
+
+	tx, err := base.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	require.NoError(t, ops.RecordRecoveryPhoneProofTx(t.Context(), tx, proof))
+	require.NoError(t, tx.Commit())
+
+	for _, tt := range []struct{ name, fragment string }{
+		{"consume approved operation", "SET state = 'consumed', consumed_at"},
+		{"retrieve consumed destination", "SELECT destination_digest FROM phone_mfa_operations"},
+		{"consume recovery proof", "SET consumed_at = clock_timestamp(), updated_at"},
+		{"release destination", "UPDATE phone_mfa_destination_claims d"},
+	} {
+		t.Run("finish/"+tt.name, func(t *testing.T) {
+			hook, db := stmthook.Open(t)
+			hook.Arm([]string{tt.fragment}, nil, stmthook.ErrInjected)
+			tx, err := db.BeginTx(t.Context(), nil)
+			require.NoError(t, err)
+			authority, err := ops.ValidateRecoveryPhoneProofTx(t.Context(), tx, user, proof.ChallengeJTI, proof.CredentialEpoch, nil)
+			require.NoError(t, tx.Rollback())
+			require.ErrorIs(t, err, auth.ErrRecoveryPolicyUnavailable)
+			require.ErrorIs(t, err, stmthook.ErrInjected)
+			require.Equal(t, PhoneRecoveryProof{}, authority)
+			requirePhoneStorageFault(t, hook)
+			var approved, fenced, available bool
+			err = base.QueryRow(`SELECT o.state='approved', d.safe_reuse_after>clock_timestamp(), r.consumed_at IS NULL
+    FROM phone_mfa_operations o JOIN phone_mfa_destination_claims d ON d.owner_operation_id=o.operation_id
+    JOIN mfa_recovery_phone_proofs r ON r.operation_id=o.operation_id
+    WHERE o.operation_id=$1 AND d.destination_digest=$2 AND r.recovery_jti=$3`, proof.OperationID, digest, proof.ChallengeJTI).Scan(&approved, &fenced, &available)
+			require.NoError(t, err)
+			require.True(t, approved)
+			require.True(t, fenced)
+			require.True(t, available)
+		})
+	}
+	tx, err = base.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	authority, err := ops.ValidateRecoveryPhoneProofTx(t.Context(), tx, user, proof.ChallengeJTI, proof.CredentialEpoch, nil)
+	require.NoError(t, err)
+	require.Equal(t, PhoneRecoveryProof{FactorID: proof.FactorID, FactorRevision: proof.FactorRevision}, authority)
+	require.NoError(t, tx.Commit())
+}
+
+// TestPhoneRecoveryCommitContractReadinessClassification keeps the readiness
+// query non-mutating and distinguishes an absent/expired proof from an
+// unavailable durable store.
+func TestPhoneRecoveryCommitContractReadinessClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		answer    scriptedAnswer
+		wantReady bool
+		want      error
+	}{
+		{"complete proof", scriptedAnswer{match: "email_proved_at IS NOT NULL", values: []driver.Value{"e1", []byte("{totp}"), []byte("{totp}"), true, true}}, true, nil},
+		{"missing proof", scriptedAnswer{match: "email_proved_at IS NOT NULL", noRows: true}, false, auth.ErrRecoveryProofInvalid},
+		{"store unavailable", scriptedAnswer{match: "email_proved_at IS NOT NULL", err: errReadFailed}, false, auth.ErrRecoveryPolicyUnavailable},
+		{"stale epoch", scriptedAnswer{match: "email_proved_at IS NOT NULL", values: []driver.Value{"e1", []byte("{}"), []byte("{}"), true, true}}, false, auth.ErrRecoveryProofInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := scriptedHandler(t, &mfaEventDB{}, "test", tc.answer)
+			tx, err := h.db.BeginTx(context.Background(), nil)
+			require.NoError(t, err)
+			ready, err := phoneRecoveryStorageOps(h.db).RecoveryProofReadyTx(context.Background(), tx, "u", "j", map[bool]string{true: "e1", false: "e2"}[tc.name != "stale epoch"])
+			require.NoError(t, tx.Rollback())
+			assert.Equal(t, tc.wantReady, ready)
+			if tc.want != nil {
+				require.ErrorIs(t, err, tc.want)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+// TestPhoneRecoveryCommitContractPhoneProofPreconditions establishes that a
+// provider approval cannot be persisted unless it names the same durable
+// factor incarnation and epoch as the email proof.
+func TestPhoneRecoveryCommitContractPhoneProofPreconditions(t *testing.T) {
+	valid := PhoneProof{UserID: "u", ChallengeJTI: "j", OperationID: "o", CredentialEpoch: "e1", FactorID: "f1", FactorRevision: "r1", Purpose: PhonePurposeRecovery}
+	for _, tc := range []struct {
+		name   string
+		answer scriptedAnswer
+		proof  PhoneProof
+		want   error
+	}{
+		{"missing proof", scriptedAnswer{match: "SELECT factor_id::text, factor_revision::text, credential_epoch", noRows: true}, valid, auth.ErrRecoveryProofInvalid},
+		{"proof store unavailable", scriptedAnswer{match: "SELECT factor_id::text, factor_revision::text, credential_epoch", err: errReadFailed}, valid, auth.ErrRecoveryPolicyUnavailable},
+		{"factor changed", scriptedAnswer{match: "SELECT factor_id::text, factor_revision::text, credential_epoch", values: []driver.Value{"f2", "r1", "e1"}}, valid, auth.ErrRecoveryProofInvalid},
+		{"epoch changed", scriptedAnswer{match: "SELECT factor_id::text, factor_revision::text, credential_epoch", values: []driver.Value{"f1", "r1", "e2"}}, valid, auth.ErrRecoveryProofInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &mfaEventDB{}
+			h, _ := scriptedHandler(t, state, "test", scriptedAnswer{match: "FOR NO KEY UPDATE", values: []driver.Value{"u"}}, tc.answer)
+			tx, err := h.db.BeginTx(context.Background(), nil)
+			require.NoError(t, err)
+			err = phoneRecoveryStorageOps(h.db).RecordRecoveryPhoneProofTx(context.Background(), tx, tc.proof)
+			require.NoError(t, tx.Rollback())
+			require.ErrorIs(t, err, tc.want)
+			assert.NotContains(t, strings.Join(state.statements, "\n"), "SET operation_id", "a rejected approval must not mutate the proof")
+		})
+	}
+}
+
+// TestPhoneRecoveryCommitContractChallengeIssuanceFailsClosed verifies final
+// issuance never falls back to email authority when the locked policy read or
+// durable proof type cannot be trusted.
+func TestPhoneRecoveryCommitContractChallengeIssuanceFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		queries []scriptedAnswer
+		want    error
+	}{
+		{"policy unavailable", []scriptedAnswer{{match: "FOR NO KEY UPDATE", values: []driver.Value{"u"}}, {match: recoveryPolicyQuery, err: errReadFailed}}, auth.ErrRecoveryPolicyUnavailable},
+		{"email proof changed epoch", []scriptedAnswer{{match: "FOR NO KEY UPDATE", values: []driver.Value{"u"}}, {match: recoveryPolicyQuery, values: []driver.Value{[]byte("{}"), false, []byte("{}"), false, false, "e1"}}, {match: "SELECT credential_epoch\n\t\tFROM mfa_recovery_phone_proofs", values: []driver.Value{"e2"}}}, auth.ErrRecoveryProofInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := scriptedHandler(t, &mfaEventDB{}, "test", tc.queries...)
+			tx, err := h.db.BeginTx(context.Background(), nil)
+			require.NoError(t, err)
+			token, _, err := h.IssueRecoveryChallengeTokenTx(context.Background(), tx, "u", "j", "email")
+			require.NoError(t, tx.Rollback())
+			require.ErrorIs(t, err, tc.want)
+			assert.Empty(t, token)
+		})
+	}
+}
