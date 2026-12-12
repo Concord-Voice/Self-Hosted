@@ -31,7 +31,6 @@ type m220Env struct {
 	rt    string // the runtime group for the test database
 	app   string // the login role for the test database
 	adm   string // the audit role for the test database
-	dbase string // the test database's name
 	later string // 000221's down, run first so 000220's down sees its own state
 }
 
@@ -71,21 +70,13 @@ func (e *m220Env) query(q string, args ...any) (*sql.Rows, error) {
 	return e.tx.Query(e.sub(q), e.subArgs(args)...)
 }
 
-// comment sets the comment on a role (a short or a full name). The test
-// database name and the markers hold no quote.
-func (e *m220Env) comment(role, text string) {
+// record writes role (a short or a full name) and its current oid into the
+// registry, as the migration does when it creates the role.
+func (e *m220Env) record(role string) {
 	e.t.Helper()
-	if text == "" {
-		e.exec(`COMMENT ON ROLE ` + quoteIdent(e.sub(role)) + ` IS NULL`)
-		return
-	}
-	e.exec(`COMMENT ON ROLE ` + quoteIdent(e.sub(role)) + ` IS '` + text + `'`)
-}
-
-// mark gives role (a short name) this database's ownership marker.
-func (e *m220Env) mark(role string) {
-	e.t.Helper()
-	e.comment(role, "concord-cp-runtime:"+e.dbase)
+	e.exec(`INSERT INTO runtime_role_registry (role_name, role_oid)
+		SELECT rolname, oid FROM pg_roles WHERE rolname = $1
+		ON CONFLICT (role_name) DO UPDATE SET role_oid = EXCLUDED.role_oid`, role)
 }
 
 func m220Read(t *testing.T, direction string) string {
@@ -113,7 +104,7 @@ func newM220Raw(t *testing.T) *m220Env {
 	require.NoError(t, tx.QueryRow(`SELECT current_database()`).Scan(&dbName))
 	rt, app := database.RuntimeRoleNames(dbName)
 	later := migrationReadFile(t, "../../migrations/000221_cp_runtime_reach_hardening.down.sql")
-	return &m220Env{t: t, db: db, tx: tx, upSQL: upSQL, dnSQL: dnSQL, rt: rt, app: app, dbase: dbName, later: later,
+	return &m220Env{t: t, db: db, tx: tx, upSQL: upSQL, dnSQL: dnSQL, rt: rt, app: app, later: later,
 		adm: "concord_admin_rt_" + rt[len("concord_rt_"):]}
 }
 
@@ -330,11 +321,8 @@ func TestMigration000220_Idempotent(t *testing.T) {
 	e.down()
 	e.up()
 
-	e.down()
-	e.exec(`CREATE ROLE concord_app NOLOGIN CREATEDB REPLICATION`)
-	e.exec(`CREATE ROLE concord_rt NOLOGIN CREATEROLE BYPASSRLS`)
-	e.mark("concord_app")
-	e.mark("concord_rt")
+	e.exec(`ALTER ROLE concord_app CREATEDB REPLICATION`)
+	e.exec(`ALTER ROLE concord_rt CREATEROLE BYPASSRLS`)
 	e.up()
 	for _, role := range []string{"concord_rt", "concord_app"} {
 		assert.False(t, e.boolOf(`SELECT rolcreatedb OR rolreplication OR rolcreaterole OR rolbypassrls OR rolsuper
@@ -367,6 +355,16 @@ func TestMigration000220_ReachRefusal(t *testing.T) {
 	e.refuse("55000", e.upSQL)
 	e.exec(`REVOKE concord_admin_rt FROM concord_rt`)
 	// The audit role is one of ours: a re-run re-pins its attributes.
+	// The owner's edge has exact options too: a re-run re-pins INHERIT and
+	// SET, and ADMIN OPTION, which no GRANT in the file removes, is refused.
+	e.exec(`SAVEPOINT m220_admin`)
+	e.exec(`GRANT concord_adm TO CURRENT_USER WITH ADMIN TRUE`)
+	e.refuse("55000", e.upSQL)
+	e.exec(`ROLLBACK TO SAVEPOINT m220_admin`)
+	e.exec(`GRANT concord_adm TO CURRENT_USER WITH INHERIT TRUE`)
+	e.up()
+	assert.False(t, e.boolOf(`SELECT inherit_option FROM pg_auth_members
+		WHERE roleid = 'concord_adm'::regrole AND member = current_user::regrole`))
 	e.exec(`ALTER ROLE concord_adm CREATEDB`)
 	e.up()
 	assert.False(t, e.boolOf(`SELECT rolcreatedb FROM pg_roles WHERE rolname = 'concord_adm'`))
@@ -449,6 +447,7 @@ var m220OwnerOnlyTables = []string{
 	"message_id_reservation_quota",
 	"message_id_reservation_rollout",
 	"permission_override_strip_receipts",
+	"runtime_role_registry",
 	"schema_migrations",
 }
 
@@ -497,31 +496,29 @@ func TestMigration000220_NamesArePerDatabase(t *testing.T) {
 	assert.True(t, e.boolOf(`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, e.rt))
 	assert.True(t, e.boolOf(`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, e.app))
 	assert.True(t, e.boolOf(`SELECT $1 = 'concord_app_' || md5(current_database())`, e.app))
-	for _, role := range []string{e.rt, e.app} {
-		assert.True(t, e.boolOf(`SELECT shobj_description(oid, 'pg_authid') = 'concord-cp-runtime:' || current_database()
-			FROM pg_roles WHERE rolname = $1`, role), role)
+	for _, role := range []string{e.rt, e.app, e.adm} {
+		assert.True(t, e.boolOf(`SELECT x.role_oid = g.oid FROM pg_roles g
+			JOIN runtime_role_registry x ON x.role_name = g.rolname WHERE g.rolname = $1`, role), role)
 	}
 }
 
-// A pre-existing role with the derived name is adopted only with this
-// database's marker.
-func TestMigration000220_AdoptsOnlyMarkedRoles(t *testing.T) {
-	for _, role := range []string{"concord_rt", "concord_app"} {
+// A role with a derived name is adopted only when the owner-only registry
+// records it with the same oid. A comment proves nothing.
+func TestMigration000220_AdoptsOnlyRecordedRoles(t *testing.T) {
+	for _, role := range []string{"concord_rt", "concord_app", "concord_adm"} {
 		t.Run(role, func(t *testing.T) {
-			e := newM220Raw(t)
-			e.down()
-			e.exec(`CREATE ROLE concord_rt NOLOGIN`)
-			e.exec(`CREATE ROLE concord_app NOLOGIN`)
-			e.mark("concord_rt")
-			e.mark("concord_app")
-			e.comment(role, "")
+			e := newM220(t)
+			e.exec(`DELETE FROM runtime_role_registry WHERE role_name = $1`, role)
 			e.refuse("55000", e.upSQL)
-			e.comment(role, "concord-cp-runtime:"+e.dbase+"_other")
+			e.exec(`INSERT INTO runtime_role_registry (role_name, role_oid) VALUES ($1, 1)`, role)
 			e.refuse("55000", e.upSQL)
-			e.mark(role)
+			e.record(role)
 			e.up()
 		})
 	}
+	e := newM220(t)
+	e.runtimeRefuses("42501", `UPDATE runtime_role_registry SET role_oid = role_oid`)
+	e.runtimeRefuses("42501", `DELETE FROM runtime_role_registry`)
 }
 
 // The runtime roles hold no privilege on another database.
@@ -551,7 +548,6 @@ func TestMigration000220_AuditRoleRefusesPeerMembers(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			e := newM220(t)
 			e.exec(`CREATE ROLE ` + quoteIdent(c.role) + ` NOLOGIN`)
-			e.comment(c.role, "concord-cp-runtime:m220_peer_db")
 			e.exec(`GRANT concord_adm TO ` + quoteIdent(c.role) + ` WITH INHERIT FALSE, SET TRUE`)
 			e.refuse("55000", e.upSQL)
 		})

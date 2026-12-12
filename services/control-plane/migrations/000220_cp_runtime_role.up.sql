@@ -5,33 +5,45 @@
 -- concord_rt_<md5> is a NOLOGIN role that holds every runtime grant (table
 -- read/write, no DDL, no object ownership), and the login identity
 -- concord_app_<md5> is a member of it. For the self-host database "concord"
--- the names are constant (internal/database.RuntimeRoleNames). Each role
--- carries the marker comment 'concord-cp-runtime:<database>'; a pre-existing
--- role with any other comment is refused. The role that runs migrations stays
+-- the names are constant (internal/database.RuntimeRoleNames). The owner-only
+-- table runtime_role_registry records the oid of each role this migration
+-- created; a pre-existing role with a derived name that the registry does not
+-- record is refused. (A role comment is no proof: any role with CREATEROLE can
+-- set one.) The role that runs migrations stays
 -- the owner of every object. This file never sets LOGIN or a password, and a
 -- re-run never changes the login role's LOGIN, password or VALID UNTIL: the
 -- deploy tooling sets those. Every check below fails closed with SQLSTATE
 -- 55000.
 
--- Roles. Create once with the ownership marker; adopt only a role that
--- carries this database's marker. On a re-run re-pin only the attributes that
--- are never legitimate on these roles.
+-- The registry of the roles this migration created. Owner-only: the runtime
+-- group keeps SELECT and loses every write below, checked by effective
+-- privilege.
+CREATE TABLE IF NOT EXISTS runtime_role_registry (
+    role_name text PRIMARY KEY,
+    role_oid oid NOT NULL
+);
+REVOKE ALL ON runtime_role_registry FROM PUBLIC;
+
+-- Roles. Create once and record; adopt only a role the registry records with
+-- the same oid. On a re-run re-pin only the attributes that are never
+-- legitimate on these roles.
 DO $$
 DECLARE
-    marker text := 'concord-cp-runtime:' || current_database();
     r text;
     found oid;
-    note text;
+    recorded oid;
 BEGIN
     FOREACH r IN ARRAY ARRAY['concord_rt_' || md5(current_database()), 'concord_app_' || md5(current_database()), 'concord_admin_rt_' || md5(current_database())] LOOP
-        SELECT oid, shobj_description(oid, 'pg_authid') INTO found, note
-        FROM pg_roles WHERE rolname = r;
+        SELECT oid INTO found FROM pg_roles WHERE rolname = r;
+        SELECT role_oid INTO recorded FROM runtime_role_registry WHERE role_name = r;
         IF found IS NULL THEN
             EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
                            'NOREPLICATION NOBYPASSRLS PASSWORD NULL', r);
-            EXECUTE format('COMMENT ON ROLE %I IS %L', r, marker);
-        ELSIF note IS DISTINCT FROM marker THEN
-            RAISE EXCEPTION 'refusing to adopt a runtime role without this database''s ownership marker'
+            SELECT oid INTO found FROM pg_roles WHERE rolname = r;
+            INSERT INTO runtime_role_registry (role_name, role_oid) VALUES (r, found)
+            ON CONFLICT (role_name) DO UPDATE SET role_oid = EXCLUDED.role_oid;
+        ELSIF recorded IS DISTINCT FROM found THEN
+            RAISE EXCEPTION 'refusing to adopt a runtime role this migration did not create'
                 USING ERRCODE = '55000';
         END IF;
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r
@@ -102,8 +114,11 @@ BEGIN
                 OR (member = rt AND roleid = adm AND NOT inherit_option AND set_option AND NOT admin_option))
     ) OR EXISTS (
         SELECT 1 FROM pg_auth_members
-        WHERE roleid = adm AND member NOT IN (rt, owner_role)
-    ) OR EXISTS (
+        WHERE roleid = adm
+          AND NOT (member IN (rt, owner_role)
+                   AND NOT inherit_option AND set_option AND NOT admin_option)
+    ) OR (SELECT count(*) FROM pg_auth_members WHERE roleid = adm) <> 2
+      OR EXISTS (
         SELECT 1 FROM pg_database d, aclexplode(d.datacl) a
         WHERE d.datname <> current_database() AND a.grantee IN (app, rt, adm)
     ) OR (SELECT count(*) FROM pg_auth_members WHERE member = app) <> 1
@@ -198,7 +213,8 @@ BEGIN
     message_id_reservation_policy,
     message_id_reservation_quota,
     message_id_reservation_rollout,
-    permission_override_strip_receipts
+    permission_override_strip_receipts,
+    runtime_role_registry
 FROM %1$I$q$, rt);
 END
 $$;
@@ -233,7 +249,8 @@ BEGIN
             'message_id_reservation_policy',
             'message_id_reservation_quota',
             'message_id_reservation_rollout',
-            'permission_override_strip_receipts'] LOOP
+            'permission_override_strip_receipts',
+            'runtime_role_registry'] LOOP
             IF has_any_column_privilege(r, 'public.' || t, 'INSERT')
                OR has_any_column_privilege(r, 'public.' || t, 'UPDATE')
                OR has_table_privilege(r, 'public.' || t, 'DELETE')

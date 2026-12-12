@@ -1,7 +1,8 @@
 -- 000220 down: drop the wrappers and default privileges and revoke the runtime
 -- grants. The roles are per database (concord_rt_<md5>, concord_app_<md5>,
--- concord_admin_rt_<md5>), and each is dropped only when it carries this
--- database's marker and no other database depends on it. The login role is kept while it has LOGIN
+-- concord_admin_rt_<md5>), and each is dropped only when runtime_role_registry
+-- records it with the same oid and no other database depends on it. The
+-- registry keeps the row of a role that is kept, and is dropped once empty. The login role is kept while it has LOGIN
 -- (the deploy tooling set it; this file never touches it).
 
 DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_disable();
@@ -19,16 +20,16 @@ GRANT EXECUTE ON FUNCTION pg_catalog.lo_creat(integer),
 DO $$
 DECLARE
     this_db oid := (SELECT oid FROM pg_database WHERE datname = current_database());
-    marker text := 'concord-cp-runtime:' || current_database();
     rt text := 'concord_rt_' || md5(current_database());
     app text := 'concord_app_' || md5(current_database());
     adm text := 'concord_admin_rt_' || md5(current_database());
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = adm
-               AND shobj_description(oid, 'pg_authid') = marker) THEN
+    IF EXISTS (SELECT 1 FROM pg_roles g JOIN runtime_role_registry x
+               ON x.role_name = g.rolname AND x.role_oid = g.oid WHERE g.rolname = adm) THEN
         EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', adm);
         EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', adm);
         EXECUTE format('DROP ROLE %I', adm);
+        DELETE FROM runtime_role_registry WHERE role_name = adm;
     END IF;
 
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = rt) THEN
@@ -42,21 +43,27 @@ BEGIN
         EXECUTE format('REVOKE ALL ON DATABASE %I FROM %I', current_database(), rt);
     END IF;
 
-    IF EXISTS (SELECT 1 FROM pg_roles
-               WHERE rolname = app AND NOT rolcanlogin
-                 AND shobj_description(oid, 'pg_authid') = marker)
+    IF EXISTS (SELECT 1 FROM pg_roles g JOIN runtime_role_registry x
+               ON x.role_name = g.rolname AND x.role_oid = g.oid
+               WHERE g.rolname = app AND NOT g.rolcanlogin)
        AND NOT EXISTS (SELECT 1 FROM pg_shdepend d JOIN pg_roles r ON r.oid = d.refobjid
                        WHERE d.refclassid = 'pg_authid'::regclass AND r.rolname = app
                          AND d.dbid <> this_db) THEN
         EXECUTE format('DROP ROLE %I', app);
+        DELETE FROM runtime_role_registry WHERE role_name = app;
     END IF;
 
-    IF EXISTS (SELECT 1 FROM pg_roles
-               WHERE rolname = rt AND shobj_description(oid, 'pg_authid') = marker)
+    IF EXISTS (SELECT 1 FROM pg_roles g JOIN runtime_role_registry x
+               ON x.role_name = g.rolname AND x.role_oid = g.oid WHERE g.rolname = rt)
        AND NOT EXISTS (SELECT 1 FROM pg_shdepend d JOIN pg_roles r ON r.oid = d.refobjid
                        WHERE d.refclassid = 'pg_authid'::regclass AND r.rolname = rt
                          AND d.dbid <> this_db) THEN
         EXECUTE format('DROP ROLE %I', rt);
+        DELETE FROM runtime_role_registry WHERE role_name = rt;
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM runtime_role_registry) THEN
+        DROP TABLE runtime_role_registry;
     END IF;
 END
 $$;

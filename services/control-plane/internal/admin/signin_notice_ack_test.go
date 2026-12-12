@@ -402,7 +402,7 @@ func TestWebAuthnLogin_NoticeFailureLogsItsStage(t *testing.T) {
 		stage, not string
 	}{
 		"count fails":   {dbFault{statement: admin.AdminsAddedQueryMarkerForTest}, "notice_read", "audit_write"},
-		"row not saved": {dbFault{statement: "SET LOCAL ROLE"}, "audit_write", "notice_read"},
+		"row not saved": {dbFault{statement: "set_config('role'"}, "audit_write", "notice_read"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var logs bytes.Buffer
