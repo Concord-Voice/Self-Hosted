@@ -229,6 +229,7 @@ func (s *NATSSubscriber) RunVoiceLifecycleMutationForTest(
 }
 
 // UpsertServerVoiceParticipantForTest exposes the atomic move for integration tests.
+// It intentionally takes no server ID, so it skips broadcast metadata hydration.
 func (s *NATSSubscriber) UpsertServerVoiceParticipantForTest(
 	ctx context.Context,
 	channelID, senderID uuid.UUID,

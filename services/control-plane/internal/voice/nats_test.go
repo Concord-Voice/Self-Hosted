@@ -37,6 +37,12 @@ func newTestSubscriber(ts *testhelpers.TestServer) *voice.NATSSubscriber {
 	return newTestSubscriberWithHub(ts, ts.Hub)
 }
 
+// newTestSubscriberWithVoiceDB routes the subscriber's direct queries through
+// voiceDB while the resolver and activity service keep using the fixture DB.
+func newTestSubscriberWithVoiceDB(ts *testhelpers.TestServer, voiceDB *sql.DB) *voice.NATSSubscriber {
+	return newTestSubscriberWithDBAndDelivery(ts, voiceDB, ts.Hub, nil, ts.Hub)
+}
+
 func newTestSubscriberWithHub(
 	ts *testhelpers.TestServer,
 	hub *concordws.Hub,
@@ -61,6 +67,16 @@ func newTestSubscriberWithDelivery(
 	nats *natsclient.Client,
 	delivery presence.Delivery,
 ) *voice.NATSSubscriber {
+	return newTestSubscriberWithDBAndDelivery(ts, ts.DB, hub, nats, delivery)
+}
+
+func newTestSubscriberWithDBAndDelivery(
+	ts *testhelpers.TestServer,
+	voiceDB *sql.DB,
+	hub *concordws.Hub,
+	nats *natsclient.Client,
+	delivery presence.Delivery,
+) *voice.NATSSubscriber {
 	log := logger.New("test")
 	resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), log)
 	activityStore := presence.NewActivityStore(ts.Redis)
@@ -75,7 +91,7 @@ func newTestSubscriberWithDelivery(
 		delivery,
 		permitAllPresence{},
 	)
-	return voice.NewNATSSubscriber(ts.DB, log, hub, nats, ts.Redis, resolver, activity)
+	return voice.NewNATSSubscriber(voiceDB, log, hub, nats, ts.Redis, resolver, activity)
 }
 
 type testCallLeaseVerifier struct {

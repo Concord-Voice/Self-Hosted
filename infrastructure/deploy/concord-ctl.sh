@@ -717,13 +717,21 @@ managed_compose_mutate() (
 
 managed_compose_build() (
   cd "$DEPLOY_DIR" || return
-  local mode image metadata
+  local mode
   mode="$(managed_egress_mode)" || return 1
   if [[ "$mode" == direct ]]; then
     voice_enforcement_rollout_guard_mutation "$@" || return 1
     $COMPOSE_CMD "$@"
     return
   fi
+  managed_egress_builder_up || return
+  managed_compose_mutate "$@"
+)
+
+# Starts the admitted egress builder and points buildx at it. Call it only from
+# a subshell in DEPLOY_DIR: it exports BUILDX_* and sets an EXIT trap.
+managed_egress_builder_up() {
+  local image metadata
   managed_egress_gate verify || return
   image="$($COMPOSE_CMD config --images egress-build)" || return
   [[ "$image" == "$EGRESS_BUILD_IMAGE" ]] || {
@@ -732,12 +740,23 @@ managed_compose_build() (
   }
   managed_compose_mutate up -d --no-deps --no-build --pull never --wait --wait-timeout 90 egress-build >&2 || return
   metadata="$(mktemp -d)" || return
-  trap 'rm -rf -- "$metadata"' EXIT
+  # Expanded now: the local is gone by the time the caller's subshell exits.
+  # shellcheck disable=SC2064
+  trap "rm -rf -- $(printf '%q' "$metadata")" EXIT
   export BUILDX_CONFIG="$metadata" BUILDX_BUILDER=concord-egress
   unset BUILDKIT_HOST
   docker buildx create --name concord-egress --driver remote --driver-opt default-load=true \
-    docker-container://concord-egress-build >/dev/null || return
-  managed_compose_mutate "$@"
+    docker-container://concord-egress-build >/dev/null
+}
+
+# The egress builder keeps its own cache, which the local builder prune cannot reach.
+docker_clean_egress_cache() (
+  cd "$DEPLOY_DIR" || return
+  local mode
+  mode="$(managed_egress_mode)" || return
+  [[ "$mode" == managed ]] || return 0
+  managed_egress_builder_up || return
+  docker buildx prune -af --max-used-space "$DOCKER_CLEAN_BUILD_CACHE_CAP"
 )
 
 control_plane_cli() (
@@ -6686,6 +6705,10 @@ if [[ "$MEDIA_DEPLOY_PROFILE" == media-bluegreen ]]; then
   esac
 fi
 
+# ponytail: one fixed ceiling for each build cache; make it a setting when a
+# host needs a different size.
+readonly DOCKER_CLEAN_BUILD_CACHE_CAP=10GB
+
 if [[ "${1:-help}" == docker-clean ]]; then
   # Reject typos before waiting for the lock or invoking the admission gate.
   case "${2:-}" in
@@ -8642,7 +8665,10 @@ else:
       echo "Mode: conservative (retain last 168h)"
       docker image prune -af --filter "until=168h"
       docker builder prune -af --filter "until=168h"
+      # The age filter alone leaves a cache in steady use unbounded.
+      docker builder prune -af --max-used-space "$DOCKER_CLEAN_BUILD_CACHE_CAP"
     fi
+    docker_clean_egress_cache
 
     echo ""
     echo "After:"
@@ -8737,7 +8763,7 @@ else:
     echo "  freshstart     Wipe all data, clear rollback image pin, rebuild from scratch"
     echo "  sync-releases  Manual operator-recovery — normal sync happens via GitHub Actions sync-releases.yml"
     echo "  verify-registration  Post-deploy smoke test for registration flow"
-    echo "  docker-clean   Prune unused images + builder cache (weekly cron target)"
+    echo "  docker-clean   Prune unused images + builder cache, capping each build cache at 10GB (weekly cron target)"
     echo "                 Add --aggressive to drop 7-day retention + prune stopped containers"
     echo "  stop           Stop all services"
     # An unknown verb must fail: a caller (concord-selfhost health) treats exit 0 as
