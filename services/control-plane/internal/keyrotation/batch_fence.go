@@ -51,10 +51,7 @@ func RecordKeyRevocationsAndPurgeUsersBatchTx(
 	if len(revocations) == 0 {
 		return result, nil
 	}
-	channelIDs := make([]string, len(revocations))
-	for i, revocation := range revocations {
-		channelIDs[i] = revocation.ChannelID
-	}
+	channelIDs := batchChannelIDs(revocations)
 	serverByChannel, err := lockBatchChannelsTx(ctx, tx, channelIDs)
 	if err != nil {
 		return result, err
@@ -65,46 +62,93 @@ func RecordKeyRevocationsAndPurgeUsersBatchTx(
 	}
 
 	byChannel := make(map[string]Rotation, len(revocations))
+	if err := recordIncompleteBatchTx(
+		ctx, tx, canDistribute, revocations, incomplete, reason, actorID, byChannel, result.Skipped,
+	); err != nil {
+		return result, err
+	}
+	complete := completeBatchRevocations(revocations, incomplete, result.Skipped)
+	if err := recordCompleteBatchTx(ctx, tx, complete, serverByChannel, reason, actorID, byChannel); err != nil {
+		return result, err
+	}
+	result.Rotations = orderedBatchRotations(revocations, byChannel)
+	return result, nil
+}
+
+func batchChannelIDs(revocations []BatchRevocation) []string {
+	channelIDs := make([]string, len(revocations))
+	for i, revocation := range revocations {
+		channelIDs[i] = revocation.ChannelID
+	}
+	return channelIDs
+}
+
+// recordIncompleteBatchTx rotates each incomplete channel through the
+// per-channel path, in the given order, skipping a channel an earlier rotation
+// deleted, and adds every other channel a rotation deleted to skipped.
+func recordIncompleteBatchTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	canDistribute InitialDistributorChecker,
+	revocations []BatchRevocation,
+	incomplete map[string]struct{},
+	reason, actorID string,
+	byChannel map[string]Rotation,
+	skipped map[string]struct{},
+) error {
 	for _, revocation := range revocations {
-		if _, isIncomplete := incomplete[revocation.ChannelID]; !isIncomplete {
-			continue
-		}
-		if _, gone := result.Skipped[revocation.ChannelID]; gone {
+		if !isIncompleteAndLive(revocation.ChannelID, incomplete, skipped) {
 			continue
 		}
 		rotation, err := RecordKeyRevocationAndPurgeUsersTx(
 			ctx, tx, canDistribute, revocation.ChannelID, reason, actorID, revocation.PurgeUserIDs,
 		)
 		if err != nil {
-			return result, err
+			return err
 		}
 		byChannel[revocation.ChannelID] = *rotation
-		for _, deletedID := range rotation.DeletedChannelIDs {
-			if deletedID != revocation.ChannelID {
-				result.Skipped[deletedID] = struct{}{}
-			}
+		markDeletedChannelsSkipped(revocation.ChannelID, rotation.DeletedChannelIDs, skipped)
+	}
+	return nil
+}
+
+func isIncompleteAndLive(channelID string, incomplete, skipped map[string]struct{}) bool {
+	_, isIncomplete := incomplete[channelID]
+	_, gone := skipped[channelID]
+	return isIncomplete && !gone
+}
+
+func markDeletedChannelsSkipped(channelID string, deletedIDs []string, skipped map[string]struct{}) {
+	for _, deletedID := range deletedIDs {
+		if deletedID != channelID {
+			skipped[deletedID] = struct{}{}
 		}
 	}
+}
 
+// completeBatchRevocations keeps, in order, the revocations whose channel has a
+// complete initial distribution and was not deleted earlier in the batch.
+func completeBatchRevocations(revocations []BatchRevocation, incomplete, skipped map[string]struct{}) []BatchRevocation {
 	complete := make([]BatchRevocation, 0, len(revocations))
 	for _, revocation := range revocations {
 		_, isIncomplete := incomplete[revocation.ChannelID]
-		_, gone := result.Skipped[revocation.ChannelID]
+		_, gone := skipped[revocation.ChannelID]
 		if !isIncomplete && !gone {
 			complete = append(complete, revocation)
 		}
 	}
-	if err := recordCompleteBatchTx(ctx, tx, complete, serverByChannel, reason, actorID, byChannel); err != nil {
-		return result, err
-	}
+	return complete
+}
 
-	result.Rotations = make([]Rotation, 0, len(revocations))
+// orderedBatchRotations returns the recorded rotations in the given channel order.
+func orderedBatchRotations(revocations []BatchRevocation, byChannel map[string]Rotation) []Rotation {
+	rotations := make([]Rotation, 0, len(revocations))
 	for _, revocation := range revocations {
 		if rotation, ok := byChannel[revocation.ChannelID]; ok {
-			result.Rotations = append(result.Rotations, rotation)
+			rotations = append(rotations, rotation)
 		}
 	}
-	return result, nil
+	return rotations
 }
 
 func lockBatchChannelsTx(ctx context.Context, tx *sql.Tx, channelIDs []string) (map[string]string, error) {
@@ -171,10 +215,7 @@ func recordCompleteBatchTx(
 	if len(complete) == 0 {
 		return nil
 	}
-	channelIDs := make([]string, len(complete))
-	for i, revocation := range complete {
-		channelIDs[i] = revocation.ChannelID
-	}
+	channelIDs := batchChannelIDs(complete)
 	revokedEpochs, err := readBatchEpochsTx(ctx, tx, channelIDs)
 	if err != nil {
 		return err
