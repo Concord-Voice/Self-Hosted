@@ -28,7 +28,7 @@ const ServerName = "concord-account-authority"
 var (
 	notBefore = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	notAfter  = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
-	groups    = []tls.CurveID{tls.SecP384r1MLKEM1024, tls.CurveP384}
+	groups    = []tls.CurveID{tls.SecP384r1MLKEM1024} // hybrid only: no classical fallback
 	alpn      = []string{"http/1.1"}
 )
 

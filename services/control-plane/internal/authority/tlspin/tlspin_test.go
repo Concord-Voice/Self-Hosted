@@ -255,6 +255,39 @@ func TestPinnedAnchorFromKeyHandshakePassesOnBothEnds(t *testing.T) {
 	}
 }
 
+// The authority link offers only the hybrid group: a peer limited to a
+// classical group fails the handshake on both ends rather than downgrade.
+func TestClassicalOnlyPeerIsRefused(t *testing.T) {
+	t.Run("classical-only client", func(t *testing.T) {
+		p := newPair(t)
+		cli := p.cli.Clone()
+		cli.CurvePreferences = []tls.CurveID{tls.CurveP384}
+		_, _, serr, cerr := handshake(t, p.srv, cli)
+		if serr == nil || cerr == nil {
+			t.Fatalf("server %v, client %v: want both to fail", serr, cerr)
+		}
+	})
+	t.Run("classical-only server", func(t *testing.T) {
+		p := newPair(t)
+		srv := p.srv.Clone()
+		srv.CurvePreferences = []tls.CurveID{tls.CurveP384}
+		_, _, serr, cerr := handshake(t, srv, p.cli)
+		if serr == nil || cerr == nil {
+			t.Fatalf("server %v, client %v: want both to fail", serr, cerr)
+		}
+	})
+}
+
+func TestOnlyHybridGroupOffered(t *testing.T) {
+	p := newPair(t)
+	want := []tls.CurveID{tls.SecP384r1MLKEM1024}
+	for name, c := range map[string]*tls.Config{"server": p.srv, "client": p.cli} {
+		if !slices.Equal(c.CurvePreferences, want) {
+			t.Fatalf("%s CurvePreferences %v, want %v", name, c.CurvePreferences, want)
+		}
+	}
+}
+
 // The measured reason the anchor carries no SAN (DoR:1633): an anchor with
 // the leaf's SAN is taken for the leaf itself and chain building refuses it.
 // This re-proves it on this toolchain; if it ever passes, OQ-7 applies.
