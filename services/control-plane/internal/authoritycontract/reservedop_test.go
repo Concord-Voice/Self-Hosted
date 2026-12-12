@@ -24,6 +24,8 @@ func TestReservedOpDecodesButIsNeverApplied(t *testing.T) {
 	require.Contains(t, scopeValues, OpRotateDKX)
 	require.NotContains(t, publishedOps, OpRotateDKX, "a reserved op has no published intent")
 	require.NotContains(t, secretsOps, OpRotateDKX)
+	_, ok := devicePartOf(OpRotateDKX)
+	require.False(t, ok, "a reserved op is no published op's device part")
 
 	di := devIntent(OpRotateDKX)
 	di.ExpiresAtMs, di.ExpectedDseq, di.ExpectedDeviceHead, di.ActorDeviceID = 9, 2, digestOf("dh"), newID()

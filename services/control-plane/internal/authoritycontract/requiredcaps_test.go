@@ -98,6 +98,10 @@ func TestUnknownCapabilityIsUpgradeRequired(t *testing.T) {
 
 // TestRequiredCapsAreWrittenEmpty: no non-test Go file sets a non-empty
 // required_caps, so no v1 writer, route or ceremony emits a capability.
+// This regexp scan is a tripwire, not a guarantee: it sees only a literal
+// `RequiredCaps:` or `RequiredCaps =` assignment, so a value set through a
+// helper, append or reflection passes it. PrecheckDelegation's refusal of a
+// non-empty list is the enforcement; this only flags the obvious edit.
 func TestRequiredCapsAreWrittenEmpty(t *testing.T) {
 	t.Parallel()
 	root := os.DirFS(filepath.Join("..", "..")) // services/control-plane, the module

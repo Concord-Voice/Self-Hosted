@@ -161,15 +161,15 @@ func (h *ChainHead) spec() (string, []field) {
 		{"head_result", kBUpTo(4096).OrEmpty(), &h.HeadResult},                              // 5
 		{"fix", kBUpTo(6144).OrEmpty(), &h.Fix},                                             // 6
 		{"fix_pending", kBUpTo(6144).OrEmpty(), &h.FixPending},                              // 7
-		{"active_ek_spki", kEKSPKI.OrEmpty(), &h.ActiveEKSPKI},                              // 7
-		{"active_ek_generation", kU, &h.ActiveEKGeneration},                                 // 8
-		{"pending_ek_spki", kEKSPKI.OrEmpty(), &h.PendingEKSPKI},                            // 9
-		{"pending_ek_generation", kU, &h.PendingEKGeneration},                               // 10
-		{"pending_recovery_key", kP97.OrEmpty(), &h.PendingRecoveryKey},                     // 11
-		{"seq_index", kL(kStr(129).withStr(checkSeqRecord), 0, -1), &h.SeqIndex},            // 12
-		{"root_index", kA(kStr(208).withStr(checkRootRecord), 0, -1), &h.RootIndex},         // 13
-		{"ek_index", kA(kB(48), 0, -1), &h.EKIndex},                                         // 14
-		{"recover_index", kA(kStr(81).withStr(checkRecoverRecord), 0, -1), &h.RecoverIndex}, // 15
+		{"active_ek_spki", kEKSPKI.OrEmpty(), &h.ActiveEKSPKI},                              // 8
+		{"active_ek_generation", kU, &h.ActiveEKGeneration},                                 // 9
+		{"pending_ek_spki", kEKSPKI.OrEmpty(), &h.PendingEKSPKI},                            // 10
+		{"pending_ek_generation", kU, &h.PendingEKGeneration},                               // 11
+		{"pending_recovery_key", kP97.OrEmpty(), &h.PendingRecoveryKey},                     // 12
+		{"seq_index", kL(kStr(129).withStr(checkSeqRecord), 0, -1), &h.SeqIndex},            // 13
+		{"root_index", kA(kStr(208).withStr(checkRootRecord), 0, -1), &h.RootIndex},         // 14
+		{"ek_index", kA(kB(48), 0, -1), &h.EKIndex},                                         // 15
+		{"recover_index", kA(kStr(81).withStr(checkRecoverRecord), 0, -1), &h.RecoverIndex}, // 16
 	}
 }
 

@@ -1,9 +1,9 @@
 // Command authority-ceremony is the account-key authority's workstation tool
 // (#3593, DoR §2.16 and §4): it signs a delegation with the two product-root
 // primaries (LD-3, the 2-of-2 ceremony), a succession with the two recovery
-// keys (T2), and an operator intent with an operator YubiKey (LD-4). The
-// managed realm signs with YubiKeys on an operator workstation; a self-host
-// install signs with software keys in files (--key-file, D-218). It also
+// keys (T2), and an operator intent with an operator YubiKey (LD-4). A realm
+// whose operator signs with hardware keys on a workstation uses YubiKeys; a
+// self-host install signs with software keys in files (--key-file, D-218). It also
 // writes a realm's anchors file (make-anchors) and prints a trust file's
 // current delegation for scripts (show-trust). It is never built into a
 // server image (D-43).

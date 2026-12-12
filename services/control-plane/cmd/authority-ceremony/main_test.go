@@ -802,9 +802,14 @@ func TestMakeAnchors(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, stdout, "sha384="+hex.EncodeToString(ac.Digest(b)))
 	require.Contains(t, stdout, "primary_a="+hex.EncodeToString(authoritytest.Point(keys[0])))
+	// The encoded anchors carry the root_gen element (#8) as 0: a struct
+	// compare cannot tell a written 0 from an element the file lacks.
+	var elems []json.RawMessage
+	require.NoError(t, json.Unmarshal(b, &elems))
+	require.Len(t, elems, 9, "header, realm_id, four keys and root_gen")
+	require.Equal(t, "0", string(elems[8]), "make-anchors writes root_gen 0")
 	a, err := ac.DecodeAnchors(b)
 	require.NoError(t, err)
-	require.Equal(t, uint64(0), a.RootGen, "make-anchors writes generation 0")
 	require.Equal(t, ac.Anchors{RealmID: id, PrimaryA: authoritytest.Point(keys[0]), PrimaryB: authoritytest.Point(keys[1]),
 		RecoveryA: authoritytest.Point(keys[2]), RecoveryB: authoritytest.Point(keys[3])}, a)
 }
