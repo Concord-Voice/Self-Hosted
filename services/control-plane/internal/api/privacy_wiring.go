@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 
 	"github.com/google/uuid"
@@ -67,6 +68,25 @@ func buildPrivacyHandler(
 	// itself rather than trusting that this line still exists.
 	account.SetAudienceFence(hub)
 	if hub != nil {
+		// The erasure's DM fences use the key_revocation shape the block
+		// reconciler sends (dmblock_wiring.go), after the commit.
+		account.SetDMKeyRevocationBroadcaster(func(ctx context.Context, conversationID string, revokedEpoch int, reason string) {
+			conversation, err := uuid.Parse(conversationID)
+			if err != nil {
+				return
+			}
+			if !hub.BroadcastToDMParticipantsExceptContext(ctx, conversation, nil, websocket.OutgoingMessage{
+				Type: "key_revocation",
+				Data: map[string]interface{}{
+					"channel_id":    conversationID,
+					"revoked_epoch": revokedEpoch,
+					"new_epoch":     revokedEpoch + 1,
+					"reason":        reason,
+				},
+			}) && log != nil {
+				log.Error("erase-account: DM key revocation delivery failed", "failure_class", "key_revocation_delivery")
+			}
+		})
 		account.SetChannelDeletedBroadcaster(func(serverID, channelID string) {
 			serverUUID, err := uuid.Parse(serverID)
 			if err != nil {

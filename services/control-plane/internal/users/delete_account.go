@@ -211,7 +211,14 @@ type committedAccountDeletion struct {
 	// serverFences are the channel key fences of the non-owned servers the
 	// account left, delivered after commit.
 	serverFences []erasureServerFence
+	// dmFences are the conversation key fences of the conversations the
+	// account took part in, announced after commit.
+	dmFences []erasureDMFence
 }
+
+// DMKeyRevocationBroadcaster announces a committed DM key fence to the
+// conversation's remaining participants.
+type DMKeyRevocationBroadcaster func(ctx context.Context, conversationID string, revokedEpoch int, reason string)
 
 // ChannelKeyFencer is the part of the RBAC authority coordinator that fences
 // a departing member's server channel keys, as member removal does.
@@ -246,6 +253,8 @@ type AccountService struct {
 	// channelKeyFencer advances the key epoch of every channel of a server
 	// the account belongs to but does not own. nil refuses such an erasure.
 	channelKeyFencer ChannelKeyFencer
+	// dmKeyRevoked announces each committed DM key fence after commit.
+	dmKeyRevoked DMKeyRevocationBroadcaster
 
 	// reclaimMedia wakes durable Tier-1 retry processing and enqueues Tier-2
 	// refs after commit. A nil callback delays Tier-1 until the fixed worker
@@ -445,6 +454,12 @@ func (s *AccountService) SetErasedSeatNotifier(notify ErasedSeatNotifier) {
 // every non-owned server membership.
 func (s *AccountService) SetChannelKeyFencer(fencer ChannelKeyFencer) { s.channelKeyFencer = fencer }
 
+// SetDMKeyRevocationBroadcaster wires the post-commit cue for the DM key
+// fences an erasure writes.
+func (s *AccountService) SetDMKeyRevocationBroadcaster(broadcast DMKeyRevocationBroadcaster) {
+	s.dmKeyRevoked = broadcast
+}
+
 // HasChannelKeyFencer reports whether SetChannelKeyFencer was called.
 func (s *AccountService) HasChannelKeyFencer() bool { return s.channelKeyFencer != nil }
 
@@ -566,6 +581,7 @@ func (s *AccountService) finishCommittedErasure(
 		return
 	}
 	s.deliverErasureServerFences(ctx, committed.serverFences)
+	s.deliverErasureDMFences(ctx, committed.dmFences)
 	if s.seatsErased != nil && len(committed.seats) > 0 {
 		s.seatsErased(ctx, committed.seats)
 	}
@@ -700,7 +716,8 @@ func (s *AccountService) deleteAccount(
 	var seats []ErasedSeat
 	var familyOwners []loginfamily.DeliveryOwner
 	var serverFences []erasureServerFence
-	channelIDs, serverIDs, plan, drained, stranded, err := s.deleteAccountTx(ctx, tx, request, candidates, survivorSubjects, &seats, &familyOwners, &serverFences)
+	var dmFences []erasureDMFence
+	channelIDs, serverIDs, plan, drained, stranded, err := s.deleteAccountTx(ctx, tx, request, candidates, survivorSubjects, &seats, &familyOwners, &serverFences, &dmFences)
 	if err != nil {
 		// CauseWriteFailed and friends prove no commit happened, so Abandon does
 		// NOT disconnect anyone on those causes -- the deferred rollback discards
@@ -725,6 +742,7 @@ func (s *AccountService) deleteAccount(
 		survivorSubjects: append([]uuid.UUID(nil), (*survivorSubjects)...),
 		familyOwners:     familyOwners,
 		serverFences:     serverFences,
+		dmFences:         dmFences,
 	}
 	if err := presencehook.Complete(ctx, s.graphPresence, tx, plan); err != nil {
 		switch {
@@ -828,6 +846,15 @@ func (s *AccountService) deliverErasureServerFences(ctx context.Context, fences 
 	}
 }
 
+func (s *AccountService) deliverErasureDMFences(ctx context.Context, fences []erasureDMFence) {
+	if s.dmKeyRevoked == nil {
+		return
+	}
+	for _, fence := range fences {
+		s.dmKeyRevoked(ctx, fence.conversationID, fence.revokedEpoch, "account_erased")
+	}
+}
+
 // runPostCommitObligations discharges everything the erasure owes AFTER its
 // commit. Every member is best effort by design: the users row is gone, so
 // failing the request would invite a retry against state that no longer exists.
@@ -925,6 +952,7 @@ func (s *AccountService) deleteAccountTx(
 	seats *[]ErasedSeat,
 	familyOwners *[]loginfamily.DeliveryOwner,
 	serverFences *[]erasureServerFence,
+	dmFences *[]erasureDMFence,
 ) (pq.StringArray, pq.StringArray, presencecapture.Plan, drainedObligation, erasedMedia, error) {
 	creatorID, userAuthority, err := lockErasureSubjects(ctx, tx, request.Actor.UserID.String(), candidates)
 	if err != nil {
@@ -957,7 +985,8 @@ func (s *AccountService) deleteAccountTx(
 		return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
 	}
 	*familyOwners = revoked.Owners
-	if err := lockErasureConversations(ctx, tx, creatorID); err != nil {
+	participatedConversations, err := lockErasureConversations(ctx, tx, creatorID)
+	if err != nil {
 		return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
 	}
 	lockedUserID := creatorID.String()
@@ -1059,6 +1088,9 @@ func (s *AccountService) deleteAccountTx(
 	// explicit membership delete removes, and before deleteIncompleteChannelsTx,
 	// so each server's full channel set is locked in the D16 order before that
 	// call locks a subset of it. Owned servers are deleted by the cascade.
+	if *dmFences, err = fenceErasedDMConversationsTx(ctx, tx, lockedUserID, participatedConversations); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
+	}
 	if *serverFences, err = s.fenceErasedServerChannelsTx(ctx, tx, lockedUserID); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
@@ -1350,11 +1382,13 @@ func lockErasureSubjects(ctx context.Context, tx *sql.Tx, userID string, candida
 	return creatorID, user, err
 }
 
-func lockErasureConversations(ctx context.Context, tx *sql.Tx, creatorID uuid.UUID) (returnErr error) {
+func lockErasureConversations(ctx context.Context, tx *sql.Tx, creatorID uuid.UUID) (participated []string, returnErr error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id FROM dm_conversations WHERE created_by = $1 ORDER BY id FOR UPDATE`, creatorID)
+		`SELECT id, created_by = $1 FROM dm_conversations
+		 WHERE created_by = $1 OR id IN (SELECT conversation_id FROM dm_participants WHERE user_id = $1)
+		 ORDER BY id FOR UPDATE`, creatorID)
 	if err != nil {
-		return fmt.Errorf("delete account: lock conversations: %w", err)
+		return nil, fmt.Errorf("delete account: lock conversations: %w", err)
 	}
 	defer func() {
 		if closeErr := rows.Close(); closeErr != nil {
@@ -1363,14 +1397,42 @@ func lockErasureConversations(ctx context.Context, tx *sql.Tx, creatorID uuid.UU
 	}()
 	for rows.Next() {
 		var conversationID uuid.UUID
-		if err := rows.Scan(&conversationID); err != nil {
-			return fmt.Errorf("delete account: scan locked conversation: %w", err)
+		var created bool
+		if err := rows.Scan(&conversationID, &created); err != nil {
+			return nil, fmt.Errorf("delete account: scan locked conversation: %w", err)
+		}
+		if !created {
+			participated = append(participated, conversationID.String())
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("delete account: iterate locked conversations: %w", err)
+		return nil, fmt.Errorf("delete account: iterate locked conversations: %w", err)
 	}
-	return nil
+	return participated, nil
+}
+
+// erasureDMFence is one conversation the erased account took part in but did
+// not create, fenced in the erasure transaction.
+type erasureDMFence struct {
+	conversationID string
+	revokedEpoch   int
+}
+
+// fenceErasedDMConversationsTx advances the key epoch of every conversation
+// the account took part in but did not create (created ones are deleted by
+// the cascade). The caller holds each conversation row FOR UPDATE.
+func fenceErasedDMConversationsTx(ctx context.Context, tx *sql.Tx, userID string, conversations []string) ([]erasureDMFence, error) {
+	var fences []erasureDMFence
+	for _, conversationID := range conversations {
+		revoked, _, err := keyrotation.RecordDMFenceTx(ctx, tx, conversationID, []string{userID}, "account_erased", "")
+		if err != nil {
+			return nil, fmt.Errorf("delete account: fence conversation key: %w", err)
+		}
+		if revoked > 0 {
+			fences = append(fences, erasureDMFence{conversationID: conversationID, revokedEpoch: revoked})
+		}
+	}
+	return fences, nil
 }
 
 func readCurrentErasurePrivateCallCandidates(
