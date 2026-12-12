@@ -974,14 +974,6 @@ func NewRouter(
 	dependencies RouterDependencies,
 ) (*gin.Engine, *websocket.Hub, *natsclient.Client, *OpsMetricsRuntime, *voice.PermissionEnforcer, rbac.PresenceRecheck, func(), *activepresence.Rail, *activepresence.Reconciler, func(context.Context), error) {
 	lifecycleCtx = normalizeLifecycleContext(lifecycleCtx)
-	mfaKeyring, err := mfa.ParseKeyring(cfg.MFAEncryptionKey, cfg.MFAEncryptionKeyVersion, cfg.MFAEncryptionKeysRetired)
-	if err != nil {
-		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
-	}
-	phoneOperations, err := initPhoneOperations(lifecycleCtx, db, redis, mfaKeyring, cfg.PhoneMFA, dependencies.PhoneVerificationProvider)
-	if err != nil {
-		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
-	}
 	store := dependencies.Store
 	metricsReader := dependencies.OpsMetricsReader
 	presenceHistoryService := dependencies.PresenceHistory
@@ -1016,6 +1008,17 @@ func NewRouter(
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 	if err := bindPresenceHistoryRuntime(hub, presenceHistoryService); err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+
+	// Fence the phone generation after admission validation and before opening
+	// NATS connections or starting the readiness prober.
+	mfaKeyring, err := mfa.ParseKeyring(cfg.MFAEncryptionKey, cfg.MFAEncryptionKeyVersion, cfg.MFAEncryptionKeysRetired)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+	phoneOperations, err := initPhoneOperations(lifecycleCtx, db, redis, mfaKeyring, cfg.PhoneMFA, dependencies.PhoneVerificationProvider)
+	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 
