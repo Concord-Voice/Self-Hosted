@@ -20,6 +20,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	concordws "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -3326,6 +3327,19 @@ func TestHandleHeartbeat_PrivateCallDoesNotResurrectParticipantAfterNewerLeft(t 
 }
 
 func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t *testing.T) {
+	testServerJoinedBroadcast(t, true, false)
+}
+
+func TestHandleJoined_ServerBroadcastsParticipantMetadata(t *testing.T) {
+	testServerJoinedBroadcast(t, false, false)
+}
+
+func TestHandleJoined_LegacyRefreshBroadcastsParticipantMetadata(t *testing.T) {
+	testServerJoinedBroadcast(t, false, true)
+}
+
+func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected bool) {
+	t.Helper()
 	ts := testhelpers.SetupTestServer(t)
 	sub := newTestSubscriber(ts)
 	sender := ts.CreateTestUser(t, "rp_server_restore_sender")
@@ -3333,12 +3347,26 @@ func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t 
 	serverID := ts.CreateTestServer(t, sender.ID, "RP Server Restore")
 	ts.AddMemberToServer(t, serverID, viewer.ID, "member")
 	channelID := ts.CreateVoiceChannel(t, serverID, "rp-server-restore")
-	_, err := ts.DB.Exec(`
+	_, err := ts.DB.Exec("UPDATE users SET display_name = 'Stored Name', avatar_url = '/avatar/test' WHERE id = $1", sender.ID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec("UPDATE server_members SET server_muted = TRUE WHERE server_id = $1 AND user_id = $2", serverID, sender.ID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`
 		INSERT INTO user_presence_settings
 			(user_id, master_enabled, server_voice_tier, server_voice_show_details)
 		VALUES ($1, TRUE, $2, TRUE)
 	`, sender.ID, presence.TierServers)
 	require.NoError(t, err)
+
+	eventAt := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Second)
+	joinedAt := eventAt
+	if alreadyConnected {
+		joinedAt = eventAt.Add(-time.Second)
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": channelID, "userId": sender.ID, "timestamp": joinedAt.Format(time.RFC3339Nano),
+		}))
+		require.True(t, voiceParticipantExists(t, ts.DB, channelID, sender.ID))
+	}
 
 	conn := connectVoiceWireClient(t, ts, viewer)
 	require.NoError(t, conn.WriteJSON(map[string]interface{}{
@@ -3347,11 +3375,16 @@ func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t 
 	}))
 	synchronizeVoiceWireClient(t, conn)
 
-	sub.HandleHeartbeat(mustJSON(t, map[string]interface{}{
-		"channelId": channelID,
-		"userIds":   []string{sender.ID},
-		"timestamp": time.Date(2026, 7, 15, 22, 30, 0, 0, time.UTC).Format(time.RFC3339Nano),
-	}))
+	event := map[string]interface{}{"channelId": channelID, "timestamp": eventAt.Format(time.RFC3339Nano)}
+	if heartbeat {
+		event["userIds"] = []string{sender.ID}
+		sub.HandleHeartbeat(mustJSON(t, event))
+	} else {
+		event["userId"] = sender.ID
+		event["username"] = "event_name"
+		event["displayName"] = "Event Name"
+		sub.HandleJoined(mustJSON(t, event))
+	}
 
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
 	gotJoined := false
@@ -3366,10 +3399,16 @@ func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t 
 			}
 			require.Equal(t, channelID, envelope.Data["channel_id"])
 			require.Equal(t, serverID, envelope.Data["server_id"])
-			_, hasUsername := envelope.Data["username"]
-			_, hasDisplayName := envelope.Data["display_name"]
-			require.False(t, hasUsername, "heartbeat recovery must not trust event username metadata")
-			require.False(t, hasDisplayName, "heartbeat recovery must not trust event display metadata")
+			require.Equal(t, sender.Username, envelope.Data["username"])
+			require.Equal(t, "Stored Name", envelope.Data["display_name"])
+			require.Equal(t, "/avatar/test", envelope.Data["avatar_url"])
+			for _, key := range []string{"is_muted", "is_deafened", "is_video_on", "is_screen_sharing", "server_deafened"} {
+				require.Equal(t, false, envelope.Data[key], key)
+			}
+			require.Equal(t, true, envelope.Data["server_muted"])
+			require.Equal(t, "connected", envelope.Data["connection_state"])
+			require.Equal(t, joinedAt.Format(time.RFC3339Nano), envelope.Data["joined_at"])
+			require.Equal(t, float64(eventAt.UnixMicro()), envelope.Data["event_ts_us"])
 			gotJoined = true
 		case "server_voice_counts":
 			counts, ok := envelope.Data["counts"].(map[string]interface{})
@@ -3380,6 +3419,24 @@ func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t 
 		}
 	}
 	require.True(t, voiceParticipantExists(t, ts.DB, channelID, sender.ID))
+}
+
+func TestServerVoiceMetadataFailureRollsBackMutation(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	user := ts.CreateTestUser(t, "voice_metadata_failure")
+	serverID := ts.CreateTestServer(t, user.ID, "Voice metadata failure")
+	channelID := ts.CreateVoiceChannel(t, serverID, "voice")
+	hook, db := stmthook.Open(t)
+	sub := voice.NewNATSSubscriber(db, logger.New("test"), ts.Hub, nil, ts.Redis, nil, nil)
+	fault := errors.New("injected metadata query failure")
+	hook.Arm([]string{"WITH prior_target AS MATERIALIZED", "LEFT JOIN server_members sm"}, nil, fault)
+	resultApplied, applied, err := sub.MutateServerVoiceParticipantForTest(t.Context(),
+		uuid.MustParse(serverID), uuid.MustParse(channelID), uuid.MustParse(user.ID), time.Now().UTC())
+	require.ErrorIs(t, err, fault)
+	require.ErrorContains(t, err, "load server voice participant broadcast metadata")
+	require.False(t, resultApplied)
+	require.False(t, applied)
+	require.False(t, voiceParticipantExists(t, ts.DB, channelID, user.ID))
 }
 
 func TestHandleHeartbeat_PrivateCallRestorationBroadcastsAuthoritativeBase(t *testing.T) {

@@ -245,6 +245,14 @@ func (s *NATSSubscriber) UpsertServerVoiceParticipantForTest(
 	}, err
 }
 
+// MutateServerVoiceParticipantForTest reports both mutation and transaction outcomes.
+func (s *NATSSubscriber) MutateServerVoiceParticipantForTest(
+	ctx context.Context, serverID, channelID, userID uuid.UUID, eventAt time.Time,
+) (bool, bool, error) {
+	result, applied, _, err := s.mutateServerVoiceParticipant(ctx, serverID, channelID, userID, eventAt, nil, false)
+	return result.applied, applied, err
+}
+
 // LoadServerVoiceMutationReplayForTest exposes strict replay decoding errors.
 func (s *NATSSubscriber) LoadServerVoiceMutationReplayForTest(
 	ctx context.Context,

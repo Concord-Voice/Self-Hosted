@@ -3685,6 +3685,7 @@ func (s *NATSSubscriber) deleteCapturedPrivateActivityGenerations(
 }
 
 type serverVoiceMutationResult struct {
+	meta                   *voiceParticipantBroadcastMeta
 	applied                bool
 	added                  bool
 	reclaimed              bool
@@ -3959,7 +3960,7 @@ func (s *NATSSubscriber) upsertServerVoiceParticipant(
 	admission *voiceJoinedAdmission,
 ) (serverVoiceMutationResult, error) {
 	mutationResult, applied, claimStatus, err := s.mutateServerVoiceParticipant(
-		ctx, channelID, senderID, eventAt, admission,
+		ctx, uuid.Nil, channelID, senderID, eventAt, admission, false,
 	)
 	if err != nil || !applied {
 		return mutationResult, err
@@ -3971,9 +3972,10 @@ func (s *NATSSubscriber) upsertServerVoiceParticipant(
 
 func (s *NATSSubscriber) mutateServerVoiceParticipant(
 	ctx context.Context,
-	channelID, senderID uuid.UUID,
+	serverID, channelID, senderID uuid.UUID,
 	eventAt time.Time,
 	admission *voiceJoinedAdmission,
+	loadMetadata bool,
 ) (serverVoiceMutationResult, bool, voiceLifecycleClaimStatus, error) {
 	var mutationResult serverVoiceMutationResult
 	applied, claimStatus, err := s.withVoiceLifecycleClaimStatus(
@@ -3986,13 +3988,25 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 		func(
 			ctx context.Context,
 			tx *sql.Tx,
-			_ voiceLifecycleClaimStatus,
+			claimStatus voiceLifecycleClaimStatus,
 		) (bool, error) {
 			var mutationErr error
 			mutationResult, mutationErr = moveServerVoiceParticipant(
 				ctx, tx, channelID, senderID, eventAt, admission,
 			)
-			return mutationResult.applied, mutationErr
+			if mutationErr != nil {
+				return false, mutationErr
+			}
+			if mutationResult.applied && serverID != uuid.Nil &&
+				(loadMetadata || admission != nil || mutationResult.added || mutationResult.reclaimed || claimStatus == voiceLifecycleDuplicate) {
+				meta, err := loadServerVoiceParticipantMetaTx(ctx, tx, serverID, channelID, senderID)
+				if err != nil {
+					mutationResult = serverVoiceMutationResult{}
+					return false, fmt.Errorf("load server voice participant broadcast metadata: %w", err)
+				}
+				mutationResult.meta = meta
+			}
+			return mutationResult.applied, nil
 		},
 	)
 	return mutationResult, applied, claimStatus, err
@@ -4023,6 +4037,7 @@ func (s *NATSSubscriber) finishServerVoiceParticipantUpsert(
 		return mutationResult, replayErr
 	}
 	if found {
+		replayed.meta = mutationResult.meta
 		return replayed, nil
 	}
 	mutationResult.replayMissing = true
@@ -6765,7 +6780,7 @@ func (s *NATSSubscriber) handleServerVoiceJoined(
 	result, activityErr := s.applyServerHeartbeatParticipant(
 		ctx, room.serverUUID, channelID, senderID, eventAt,
 		previousServerVoiceScope{scope: oldScope, serverID: oldServerID, exists: hasOldScope},
-		admission,
+		admission, true,
 	)
 	if errors.Is(activityErr, errServerVoiceParticipantLimit) {
 		s.log.Warn("Deferred server voice join at participant limit", "failure_class", "capacity")
@@ -6800,11 +6815,14 @@ func (s *NATSSubscriber) handleServerVoiceJoined(
 	if broadcastAt.IsZero() {
 		broadcastAt = eventAt
 	}
-	meta := s.resolveServerVoiceParticipantMeta(ctx, room.serverUUID, channelID, senderID, event.Username, event.DisplayName, broadcastAt)
+	if result.meta == nil {
+		s.log.Error("Missing server voice join metadata", "failure_class", "state_read")
+		return false
+	}
 	s.hub.BroadcastToServerVoiceParticipant(room.serverUUID, channelID, senderID, websocket.OutgoingMessage{
 		Type: "voice_state_update",
 		Data: buildServerVoiceStateUpdateData(
-			event.ChannelID, room.serverID, event.UserID, "joined", meta, result.reclaimed, broadcastAt,
+			event.ChannelID, room.serverID, event.UserID, "joined", result.meta, result.reclaimed, broadcastAt,
 		),
 	})
 	s.finalizeOtherScopeSoftDisconnects(ctx, senderID, channelID, uuid.Nil, broadcastAt)
@@ -8818,7 +8836,7 @@ func (s *NATSSubscriber) refreshServerHeartbeatParticipant(
 	mutationResult, activityErr := s.applyServerHeartbeatParticipant(
 		ctx, room.serverUUID, channelID, participantID, eventAt,
 		previousServerVoiceScope{scope: oldScope, serverID: oldServerID, exists: hasOldScope},
-		nil,
+		nil, false,
 	)
 	if errors.Is(activityErr, errServerVoiceParticipantLimit) {
 		s.log.Warn("Deferred server voice heartbeat at participant limit", "failure_class", "capacity")
@@ -8853,34 +8871,21 @@ func (s *NATSSubscriber) broadcastServerHeartbeatPresence(
 	mutationResult serverVoiceMutationResult,
 	eventAt time.Time,
 ) bool {
-	if mutationResult.added {
-		return s.broadcastServerVoiceParticipantContext(
-			ctx, room, channelID, participantID, "joined",
-		)
+	if !mutationResult.added && !mutationResult.reclaimed {
+		return true
 	}
-	if mutationResult.reclaimed {
-		return s.broadcastServerVoiceReclaimedHeartbeatContext(
-			ctx, room, channelID, participantID, mutationResult.lifecycleEventAt, eventAt,
-		)
+	if mutationResult.meta == nil {
+		s.log.Error("Missing server voice heartbeat join metadata", "failure_class", "state_read")
+		return false
 	}
-	return true
-}
-
-func (s *NATSSubscriber) broadcastServerVoiceReclaimedHeartbeatContext(
-	ctx context.Context,
-	room *roomContext,
-	channelID, participantID uuid.UUID,
-	committedEventAt, fallbackEventAt time.Time,
-) bool {
-	effectiveAt := committedEventAt
+	effectiveAt := mutationResult.lifecycleEventAt
 	if effectiveAt.IsZero() {
-		effectiveAt = fallbackEventAt
+		effectiveAt = eventAt
 	}
-	meta := s.resolveServerVoiceParticipantMeta(ctx, room.serverUUID, channelID, participantID, "", "", effectiveAt)
 	return s.hub.BroadcastToServerVoiceParticipantContext(ctx, room.serverUUID, channelID, participantID, websocket.OutgoingMessage{
 		Type: "voice_state_update",
 		Data: buildServerVoiceStateUpdateData(
-			channelID.String(), room.serverID, participantID.String(), "joined", meta, true, effectiveAt,
+			channelID.String(), room.serverID, participantID.String(), "joined", mutationResult.meta, mutationResult.reclaimed, effectiveAt,
 		),
 	})
 }
@@ -8897,6 +8902,7 @@ func (s *NATSSubscriber) applyServerHeartbeatParticipant(
 	eventAt time.Time,
 	previous previousServerVoiceScope,
 	admission *voiceJoinedAdmission,
+	loadMetadata bool,
 ) (serverVoiceMutationResult, error) {
 	newScope := presence.Scope{
 		Category: presence.CategoryServerVoice, RoomID: channelID,
@@ -8914,7 +8920,7 @@ func (s *NATSSubscriber) applyServerHeartbeatParticipant(
 		)
 		applyMutation := func() (bool, error) {
 			mutationResult, mutationApplied, claimStatus, mutationErr = s.mutateServerVoiceParticipant(
-				mutationCtx, channelID, participantID, eventAt, admission,
+				mutationCtx, serverID, channelID, participantID, eventAt, admission, loadMetadata,
 			)
 			// A commit error can leave the database outcome indeterminate. Fence
 			// that result too so terminal delivery retries rather than crossing it.
@@ -9932,31 +9938,6 @@ func loadPrivateVoiceParticipantMetaTx(
 		meta.disconnectExpiresAt = &t
 	}
 	return &meta, nil
-}
-
-func (s *NATSSubscriber) resolveServerVoiceParticipantMeta(
-	ctx context.Context,
-	serverID, channelID, userID uuid.UUID,
-	fallbackUsername, fallbackDisplayName string,
-	eventAt time.Time,
-) *voiceParticipantBroadcastMeta {
-	if s != nil && s.db != nil {
-		meta, err := loadServerVoiceParticipantMetaTx(ctx, s.db, serverID, channelID, userID)
-		if err == nil {
-			if meta.username == "" {
-				meta.username = fallbackUsername
-			}
-			if meta.displayName == "" {
-				meta.displayName = fallbackDisplayName
-			}
-			return meta
-		}
-	}
-	return &voiceParticipantBroadcastMeta{
-		username:         fallbackUsername,
-		displayName:      fallbackDisplayName,
-		lifecycleEventAt: eventAt,
-	}
 }
 
 func (s *NATSSubscriber) resolvePrivateVoiceParticipantMeta(

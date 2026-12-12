@@ -63,8 +63,10 @@ type lockOrderProbeConn struct{ probe *lockOrderProbeConnector }
 func (*lockOrderProbeConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("prepare not supported")
 }
-func (*lockOrderProbeConn) Close() error                { return nil }
-func (c *lockOrderProbeConn) Begin() (driver.Tx, error) { return &lockOrderProbeTx{probe: c.probe}, nil }
+func (*lockOrderProbeConn) Close() error { return nil }
+func (c *lockOrderProbeConn) Begin() (driver.Tx, error) {
+	return &lockOrderProbeTx{probe: c.probe}, nil
+}
 func (c *lockOrderProbeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	c.probe.record("BEGIN")
 	return &lockOrderProbeTx{probe: c.probe}, nil
@@ -877,9 +879,7 @@ func TestDMVoiceJoinedReplacesExpiredSoftDisconnectAsFreshJoin_SH13(t *testing.T
 }
 
 // TestServerHeartbeatReclaimBroadcastsJoinedWithReclaimedTrue_SH16 proves SH-16:
-//   - broadcastServerHeartbeatPresence routes reclaimed server heartbeat rows to
-//     broadcastServerVoiceReclaimedHeartbeatContext, emitting joined + reclaimed=true
-//     + connection_state="connected" while preserving non-reclaimed heartbeat recovery.
+//   - Heartbeat recovery carries the committed metadata and reclaim state.
 func TestServerHeartbeatReclaimBroadcastsJoinedWithReclaimedTrue_SH16(t *testing.T) {
 	serverID := uuid.New()
 	channelID := uuid.New()
@@ -907,10 +907,8 @@ func TestServerHeartbeatReclaimBroadcastsJoinedWithReclaimedTrue_SH16(t *testing
 	end := strings.Index(text[start+1:], "\nfunc ")
 	require.Greater(t, end, 0)
 	body := text[start : start+1+end]
-	assert.Contains(t, body, "if mutationResult.reclaimed",
-		"broadcastServerHeartbeatPresence must handle reclaimed soft-disconnected server participants")
-	assert.Contains(t, body, "broadcastServerVoiceReclaimedHeartbeatContext(",
-		"reclaimed server heartbeat participant must broadcast joined with reclaimed=true")
+	assert.Contains(t, body, "mutationResult.meta, mutationResult.reclaimed, effectiveAt",
+		"heartbeat recovery must broadcast the committed metadata and reclaim flag")
 }
 
 // TestMultiReplicaSoftDisconnectReplayMatch_SH17 proves SH-17:
