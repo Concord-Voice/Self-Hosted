@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
@@ -67,16 +68,29 @@ func upgradeDB(t *testing.T) (owner *sql.DB, ownerURL *url.URL, name string) {
 	return owner, ownerURL, name
 }
 
-// scramVerifier runs the deploy tooling's verifier script with the password on
-// stdin, as the ensure step does.
-func scramVerifier(t *testing.T, args []string, password string) (string, error) {
+// scramVerifierTimeout bounds one verifier run, as the ensure step does.
+const scramVerifierTimeout = 30 * time.Second
+
+// scramVerifier runs the deploy tooling's verifier script as the ensure step
+// does: every credential (the password, and for --check the stored verifier)
+// goes on stdin, one line each, and argv holds flags only.
+func scramVerifier(t *testing.T, args []string, stdinLines ...string) (string, error) {
 	t.Helper()
 	require.NotEmpty(t, scramVerifierScript)
-	cmd := exec.Command("python3", append([]string{"-I", scramVerifierScript}, args...)...) // #nosec G204 -- fixed test script
-	cmd.Stdin = strings.NewReader(password)
+	ctx, cancel := context.WithTimeout(context.Background(), scramVerifierTimeout)
+	defer cancel()
+	argv := append([]string{"-I", scramVerifierScript}, args...)
+	for _, arg := range argv {
+		for _, secret := range stdinLines {
+			require.NotContains(t, arg, secret, "no credential on argv")
+		}
+	}
+	cmd := exec.CommandContext(ctx, "python3", argv...) // #nosec G204 -- fixed test script, flags only
+	cmd.Stdin = strings.NewReader(strings.Join(stdinLines, "\n") + "\n")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	err := cmd.Run()
+	require.NoError(t, ctx.Err(), "the verifier script ran past its timeout")
 	return strings.TrimSpace(out.String()), err
 }
 
@@ -87,7 +101,7 @@ func ensureLogin(t *testing.T, owner *sql.DB, app, password string) (changed boo
 	var stored sql.NullString
 	require.NoError(t, owner.QueryRow(`SELECT rolpassword FROM pg_authid WHERE rolname = $1`, app).Scan(&stored))
 	if stored.Valid {
-		if _, err := scramVerifier(t, []string{"--check", stored.String}, password); err == nil {
+		if _, err := scramVerifier(t, []string{"--check"}, password, stored.String); err == nil {
 			return false
 		}
 	}

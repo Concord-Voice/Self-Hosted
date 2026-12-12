@@ -53,20 +53,60 @@ else
 fi
 check "password is read from stdin" grep -q 'sys.stdin' "$SCRIPT"
 
-# --check compares a stored verifier with the password on stdin.
-if printf '%s' "$rfc_password" | python3 -I "$SCRIPT" --check "$verifier"; then
+# --check reads the password and then the stored verifier, one line each, on
+# stdin. Neither is ever an argument.
+check_stdin() { printf '%s\n%s\n' "$1" "$2" | python3 -I "$SCRIPT" --check; }
+if check_stdin "$rfc_password" "$verifier"; then
   pass "--check exits 0 on a match"
 else
   fail "--check exits 0 on a match"
 fi
 set +e
-printf '%s' 'pencil2' | python3 -I "$SCRIPT" --check "$verifier"
+check_stdin 'pencil2' "$verifier"
 rc=$?
-printf '%s' "$rfc_password" | python3 -I "$SCRIPT" --check 'md5abc' 2>/dev/null
+check_stdin "$rfc_password" 'md5abc' 2>/dev/null
 rc_bad=$?
+printf '%s\n' "$rfc_password" | python3 -I "$SCRIPT" --check 2>/dev/null
+rc_missing=$?
+python3 -I "$SCRIPT" --check "$verifier" </dev/null >/dev/null 2>&1
+rc_argv=$?
 set -e
 check "--check exits 1 on a mismatch (got $rc)" test "$rc" = 1
 check "--check exits 1 on a non-SCRAM stored value (got $rc_bad)" test "$rc_bad" = 1
+check "--check refuses a missing stored verifier (got $rc_missing)" test "$rc_missing" = 2
+check "--check refuses a stored verifier on argv (got $rc_argv)" test "$rc_argv" = 2
+
+# The stored iteration count is bounded like the build path's: an out-of-range
+# count is a mismatch (exit 1, so the ensure step resets the verifier), and a
+# huge count returns at once instead of running PBKDF2 for it.
+# A verifier that genuinely matches the password at 4095 iterations: only the
+# lower bound can refuse it. The single quotes hold Python, not shell.
+# shellcheck disable=SC2016
+low="$(PW="$rfc_password" python3 -I -c '
+import base64, hashlib, hmac, os
+salt = base64.b64decode("W22ZaJ0SNY7soEsUEjb6gQ==")
+s = hashlib.pbkdf2_hmac("sha256", os.environ["PW"].encode(), salt, 4095)
+ck = hmac.new(s, b"Client Key", hashlib.sha256).digest()
+sk = hmac.new(s, b"Server Key", hashlib.sha256).digest()
+b = lambda r: base64.b64encode(r).decode()
+print(f"SCRAM-SHA-256$4095:{b(salt)}${b(hashlib.sha256(ck).digest())}:{b(sk)}")')"
+set +e
+check_stdin "$rfc_password" "$low"
+rc_low=$?
+set -e
+check "--check refuses a matching verifier below the iteration floor (got $rc_low)" test "$rc_low" = 1
+
+stored_tail="${verifier#SCRAM-SHA-256\$4096:}"
+for count in 10000001 999999999; do
+  set +e
+  started=$SECONDS
+  check_stdin "$rfc_password" "SCRAM-SHA-256\$$count:$stored_tail"
+  rc_count=$?
+  elapsed=$((SECONDS - started))
+  set -e
+  check "--check treats iteration count $count as a mismatch (got $rc_count)" test "$rc_count" = 1
+  check "--check returns at once for iteration count $count (${elapsed}s)" test "$elapsed" -le 2
+done
 
 # Without --salt a fresh random salt is used, so two runs differ, and each checks.
 a="$(printf '%s' "$rfc_password" | python3 -I "$SCRIPT")"
@@ -74,7 +114,7 @@ b="$(printf '%s' "$rfc_password" | python3 -I "$SCRIPT")"
 random_ok=false
 [[ $a != "$b" && $a == SCRAM-SHA-256\$4096:* ]] && random_ok=true
 check "a random salt is used by default" "$random_ok"
-if printf '%s' "$rfc_password" | python3 -I "$SCRIPT" --check "$a"; then
+if check_stdin "$rfc_password" "$a"; then
   pass "a default verifier checks"
 else
   fail "a default verifier checks"
