@@ -21,7 +21,7 @@ func TestCaptureErasureRejectsAMalformedPrincipal(t *testing.T) {
 	s := &AccountService{log: logger.New("test")}
 	s.SetGraphPresenceCapture(&noopErasureCapture{})
 
-	plan, err := s.captureErasureAlreadyGated(context.Background(), nil, "not-a-uuid")
+	plan, err := s.captureErasureAlreadyGated(context.Background(), nil, "not-a-uuid", nil)
 
 	require.Error(t, err, "a malformed principal must fail closed, not capture against uuid.Nil")
 	require.Nil(t, plan)
@@ -32,7 +32,7 @@ func TestCaptureErasureRejectsAMalformedPrincipal(t *testing.T) {
 func TestCaptureErasureIsANoOpWhenUnwired(t *testing.T) {
 	s := &AccountService{log: logger.New("test")}
 
-	plan, err := s.captureErasureAlreadyGated(context.Background(), nil, "11111111-1111-1111-1111-111111111111")
+	plan, err := s.captureErasureAlreadyGated(context.Background(), nil, "11111111-1111-1111-1111-111111111111", nil)
 
 	require.NoError(t, err)
 	require.Nil(t, plan)

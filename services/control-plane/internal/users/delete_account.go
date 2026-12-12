@@ -966,9 +966,9 @@ func (s *AccountService) deleteAccountTx(
 	// A job's final transaction was authorized by the request's transaction;
 	// it runs only once every recorded channel is fenced, and clears the
 	// audience the request stored with the live one.
-	var storedAudience map[uuid.UUID]bool
+	var stored erasureJobState
 	if request.job {
-		if storedAudience, err = erasureJobStateTx(ctx, tx, creatorID); err != nil {
+		if stored, err = erasureJobStateTx(ctx, tx, creatorID); err != nil {
 			return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
 		}
 	} else if err := s.authorizeErasureTx(ctx, tx, creatorID, request); err != nil {
@@ -1007,7 +1007,7 @@ func (s *AccountService) deleteAccountTx(
 	// This reconciles the SURVIVING senders whose audiences shrink. The erased
 	// principal's own state is handled separately and synchronously, by
 	// SuppressAllActivityAlreadyGated before this transaction opens.
-	plan, captureErr := s.captureErasureAlreadyGated(ctx, tx, lockedUserID)
+	plan, captureErr := s.captureErasureAlreadyGated(ctx, tx, lockedUserID, stored.graphPresenceAudience)
 	if captureErr != nil {
 		return nil, nil, nil, drainedObligation{}, erasedMedia{}, fmt.Errorf(
 			"delete account: capture presence: %w", captureErr)
@@ -1017,10 +1017,10 @@ func (s *AccountService) deleteAccountTx(
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, fmt.Errorf(
 			"delete account: capture custom-text audience: %w", audienceErr)
 	}
-	if len(storedAudience) > 0 && customTextAudience == nil {
-		customTextAudience = make(map[uuid.UUID]bool, len(storedAudience))
+	if len(stored.customTextAudience) > 0 && customTextAudience == nil {
+		customTextAudience = make(map[uuid.UUID]bool, len(stored.customTextAudience))
 	}
-	for viewer := range storedAudience {
+	for viewer := range stored.customTextAudience {
 		customTextAudience[viewer] = true
 	}
 
@@ -1699,10 +1699,15 @@ const NATSSubjectPresenceErasureCleared = "presence.erasure.cleared.v2"
 // carries the Custom Status topology, which is precisely that family's policy. A
 // dedicated erasure family would say the same two things while adding a fifth
 // value to a positionally dense enum that two slices are already appending to.
+//
+// priorAudience is the graph-presence audience a job's request stored (nil
+// outside a job). The capture adds it to the audience it reads, so the viewers
+// of servers the job left in earlier batches are reconciled too.
 func (s *AccountService) captureErasureAlreadyGated(
 	ctx context.Context,
 	tx *sql.Tx,
 	userID string,
+	priorAudience []uuid.UUID,
 ) (presencecapture.Plan, error) {
 	if s.graphPresence == nil {
 		return nil, nil
@@ -1714,9 +1719,10 @@ func (s *AccountService) captureErasureAlreadyGated(
 		return nil, fmt.Errorf("parse erasure principal: %w", err)
 	}
 	return s.graphPresence.CaptureInTx(ctx, tx, presencecapture.Subject{
-		Family:      presencecapture.FamilyMemberRemove,
-		FailPosture: presencecapture.FailClosedBlockWrite,
-		Principal:   parsed,
+		Family:        presencecapture.FamilyMemberRemove,
+		FailPosture:   presencecapture.FailClosedBlockWrite,
+		Principal:     parsed,
+		PriorAudience: priorAudience,
 	})
 }
 

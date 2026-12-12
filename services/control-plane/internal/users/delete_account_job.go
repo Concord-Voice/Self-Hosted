@@ -20,7 +20,9 @@ import (
 //  1. The request, in ONE transaction, checks the actor and the fresh proof,
 //     disables the account (reason account_erasure, so login and refresh
 //     refuse it), stores the Custom Status audience it computes (server
-//     co-members included) and enqueues the job. It records no channel, so
+//     co-members included) and the graph-presence audience (the same set
+//     when the account shows a Custom Status, otherwise empty), and enqueues
+//     the job. It records no channel, so
 //     its users lock covers a fixed amount of work.
 //  2. The job records one progress row per channel of every server the
 //     account belongs to but does not own, in committed chunks of whole
@@ -35,7 +37,8 @@ import (
 //     from the enumeration cursor and the pending rows.
 //  4. The final transaction is the erasure transaction. It refuses until the
 //     enumeration is complete and no row is pending, clears the stored
-//     audience together with the live one, and deletes the account row last;
+//     audiences together with the live ones (the graph-presence capture takes
+//     the stored one as its prior audience), and deletes the account row last;
 //     the delete cascades the job.
 //
 // The request runs the job before it answers. When the job has not finished,
@@ -127,16 +130,32 @@ func (s *AccountService) enqueueAccountErasure(ctx context.Context, request Acco
 	for viewer := range audience {
 		viewers = append(viewers, viewer.String())
 	}
-	// A repeated request keeps the audience an earlier one stored: the job may
+	// The graph-presence capture reconciles a Custom Status audience only while
+	// the account shows a Custom Status (graphpresence readTopologyActivity),
+	// and then it is exactly the audience above. The account is disabled from
+	// here on, so its settings do not change before the final step.
+	var showsCustomText bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE((SELECT master_enabled AND custom_text_tier > 0 AND COALESCE(custom_text, '') <> ''
+			FROM user_presence_settings WHERE user_id = $1), FALSE)`, creatorID).Scan(&showsCustomText); err != nil {
+		return fmt.Errorf("enqueue erasure: read custom-text activity: %w", err)
+	}
+	graphViewers := []string{}
+	if showsCustomText {
+		graphViewers = viewers
+	}
+	// A repeated request keeps the audiences an earlier one stored: the job may
 	// already have left servers whose co-members only that capture holds.
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO account_erasure_jobs (user_id, custom_text_audience, lease_until)
-		VALUES ($1, $2::uuid[], NOW() + $3 * INTERVAL '1 second')
+		INSERT INTO account_erasure_jobs (user_id, custom_text_audience, graph_presence_audience, lease_until)
+		VALUES ($1, $2::uuid[], $3::uuid[], NOW() + $4 * INTERVAL '1 second')
 		ON CONFLICT (user_id) DO UPDATE SET
 			custom_text_audience = ARRAY(SELECT DISTINCT unnest(
 				account_erasure_jobs.custom_text_audience || EXCLUDED.custom_text_audience)),
+			graph_presence_audience = ARRAY(SELECT DISTINCT unnest(
+				account_erasure_jobs.graph_presence_audience || EXCLUDED.graph_presence_audience)),
 			lease_until = EXCLUDED.lease_until`,
-		creatorID, pq.Array(viewers), int(erasureJobLease/time.Second)); err != nil {
+		creatorID, pq.Array(viewers), pq.Array(graphViewers), int(erasureJobLease/time.Second)); err != nil {
 		return fmt.Errorf("enqueue erasure: insert job: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -409,35 +428,49 @@ func (s *AccountService) finishErasureJob(ctx context.Context, userID uuid.UUID,
 	return err
 }
 
+// erasureJobState is what a job's request stored for the final step.
+type erasureJobState struct {
+	customTextAudience    map[uuid.UUID]bool
+	graphPresenceAudience []uuid.UUID
+}
+
 // erasureJobStateTx reads, under the final transaction's users lock, whether
 // the enumeration is incomplete or any channel is still pending, and the
-// audience the request stored.
-func erasureJobStateTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID) (map[uuid.UUID]bool, error) {
+// audiences the request stored.
+func erasureJobStateTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID) (erasureJobState, error) {
 	var pending bool
-	var stored []string
+	var stored, graph []string
 	err := tx.QueryRowContext(ctx, `
 		SELECT NOT enumerated
 				OR EXISTS(SELECT 1 FROM account_erasure_fence_progress WHERE user_id = $1 AND NOT done),
-			ARRAY(SELECT unnest(custom_text_audience)::text)
-		FROM account_erasure_jobs WHERE user_id = $1`, userID).Scan(&pending, pq.Array(&stored))
+			ARRAY(SELECT unnest(custom_text_audience)::text),
+			ARRAY(SELECT unnest(graph_presence_audience)::text)
+		FROM account_erasure_jobs WHERE user_id = $1`, userID).Scan(&pending, pq.Array(&stored), pq.Array(&graph))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, errors.New("delete account: erasure job missing")
+		return erasureJobState{}, errors.New("delete account: erasure job missing")
 	}
 	if err != nil {
-		return nil, fmt.Errorf("delete account: read erasure job: %w", err)
+		return erasureJobState{}, fmt.Errorf("delete account: read erasure job: %w", err)
 	}
 	if pending {
-		return nil, ErrErasureFencePending
+		return erasureJobState{}, ErrErasureFencePending
 	}
-	audience := make(map[uuid.UUID]bool, len(stored))
+	state := erasureJobState{customTextAudience: make(map[uuid.UUID]bool, len(stored))}
 	for _, viewer := range stored {
 		id, err := uuid.Parse(viewer)
 		if err != nil {
-			return nil, fmt.Errorf("delete account: parse stored audience: %w", err)
+			return erasureJobState{}, fmt.Errorf("delete account: parse stored audience: %w", err)
 		}
-		audience[id] = true
+		state.customTextAudience[id] = true
 	}
-	return audience, nil
+	for _, viewer := range graph {
+		id, err := uuid.Parse(viewer)
+		if err != nil {
+			return erasureJobState{}, fmt.Errorf("delete account: parse stored graph-presence audience: %w", err)
+		}
+		state.graphPresenceAudience = append(state.graphPresenceAudience, id)
+	}
+	return state, nil
 }
 
 // runErasureFenceBatch fences up to erasureFenceBatchSize pending channels in
