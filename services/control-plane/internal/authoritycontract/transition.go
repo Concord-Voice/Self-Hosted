@@ -1,5 +1,7 @@
 package authoritycontract
 
+import "bytes"
+
 // The authority's commit path (#3587 PR-B1) builds every published result
 // from the same row interpreter clients check results with, so authority
 // acceptance ⊆ client acceptance holds by construction (DoR §2.9 invariants,
@@ -83,8 +85,13 @@ func ExpectedPost(row Row, h PublishedHead, in Intent, outcomeP bool) Post {
 		PendRoot: w.pendRoot, PendEK: w.pendEK, PinRevoked: w.pinRevoked}
 }
 
-// CheckPost is the client-checkable check of res against row and h (post-state,
-// Δrg, assurance). The authority runs it on every result before signing.
+// CheckPost is the client-checkable check of res against row and h (pin,
+// post-state, Δrg, assurance). The authority runs it on every result before
+// signing. The pin is compared first, as the chain check compares it before R3:
+// the pin never changes, "" included (V3-05), so a mismatch is pin_changed.
 func CheckPost(row Row, h PublishedHead, in Intent, res Result, outcomeP bool, segment, bindingSegment Assurance) Reason {
+	if !bytes.Equal(res.LegacyEKDigest, h.Pin) {
+		return ReasonPinChanged
+	}
 	return checkPost(row, h.pub(), rowCtx{in: in, res: res, outcomeP: outcomeP, segment: segment, bindingSegment: bindingSegment})
 }
