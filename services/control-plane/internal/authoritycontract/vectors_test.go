@@ -364,9 +364,9 @@ func TestRegistryIsComplete(t *testing.T) {
 		"signed", "signer", "status", "status-req", "statuses", "submit", "succession", "trust"}, Tags())
 }
 
-// The drift check's CP-job leg (DoR §3.1). gen.mjs is private (scripts/ is not
-// mirrored); Go tests never run in the public mirror (public-ci-go.yml runs
-// build and vet only), so a missing generator here is a failure, not a skip.
+// The drift check's CP-job leg (DoR §3.1). gen.mjs is tracked under scripts/,
+// which every checkout that runs these tests has, so a missing generator here
+// is a failure, not a skip.
 func TestVectorsGeneratorDigest(t *testing.T) {
 	gen, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "scripts", "authority-vectors", "gen.mjs"))
 	require.NoError(t, err)
