@@ -70,39 +70,51 @@ func buildPrivacyHandler(
 	if hub != nil {
 		// The erasure's DM fences use the key_revocation shape the block
 		// reconciler sends (dmblock_wiring.go), after the commit.
-		account.SetDMKeyRevocationBroadcaster(func(ctx context.Context, conversationID string, revokedEpoch int, reason string) {
-			conversation, err := uuid.Parse(conversationID)
-			if err != nil {
-				return
-			}
-			if !hub.BroadcastToDMParticipantsExceptContext(ctx, conversation, nil, websocket.OutgoingMessage{
-				Type: "key_revocation",
-				Data: map[string]interface{}{
-					"channel_id":    conversationID,
-					"revoked_epoch": revokedEpoch,
-					"new_epoch":     revokedEpoch + 1,
-					"reason":        reason,
-				},
-			}) && log != nil {
-				log.Error("erase-account: DM key revocation delivery failed", "failure_class", "key_revocation_delivery")
-			}
-		})
-		account.SetChannelDeletedBroadcaster(func(serverID, channelID string) {
-			serverUUID, err := uuid.Parse(serverID)
-			if err != nil {
-				if log != nil {
-					log.Error("erase-account: invalid deleted channel server", "error", err)
-				}
-				return
-			}
-			hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
-				Type: "channel_deleted",
-				Data: map[string]interface{}{"channel_id": channelID, "server_id": serverID},
-			})
-		})
+		account.SetDMKeyRevocationBroadcaster(erasureDMKeyRevocationBroadcaster(hub, log))
+		account.SetChannelDeletedBroadcaster(erasureChannelDeletedBroadcaster(hub, log))
 	}
 	handler := privacy.NewHandler(account, redisClient, log)
 	handler.SetErasureEmailSender(stepUp.emailSender)
 	handler.SetOwnedServersDB(db)
 	return handler, account
+}
+
+// erasureDMKeyRevocationBroadcaster sends the key_revocation cue for a DM key
+// fence an erasure committed, to the conversation's remaining participants.
+func erasureDMKeyRevocationBroadcaster(hub *websocket.Hub, log *logger.Logger) users.DMKeyRevocationBroadcaster {
+	return func(ctx context.Context, conversationID string, revokedEpoch int, reason string) {
+		conversation, err := uuid.Parse(conversationID)
+		if err != nil {
+			return
+		}
+		if !hub.BroadcastToDMParticipantsExceptContext(ctx, conversation, nil, websocket.OutgoingMessage{
+			Type: "key_revocation",
+			Data: map[string]interface{}{
+				"channel_id":    conversationID,
+				"revoked_epoch": revokedEpoch,
+				"new_epoch":     revokedEpoch + 1,
+				"reason":        reason,
+			},
+		}) && log != nil {
+			log.Error("erase-account: DM key revocation delivery failed", "failure_class", "key_revocation_delivery")
+		}
+	}
+}
+
+// erasureChannelDeletedBroadcaster sends channel_deleted for an incomplete
+// channel an erasure deleted, to its server's subscribers.
+func erasureChannelDeletedBroadcaster(hub *websocket.Hub, log *logger.Logger) users.ChannelDeletedBroadcaster {
+	return func(serverID, channelID string) {
+		serverUUID, err := uuid.Parse(serverID)
+		if err != nil {
+			if log != nil {
+				log.Error("erase-account: invalid deleted channel server", "error", err)
+			}
+			return
+		}
+		hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
+			Type: "channel_deleted",
+			Data: map[string]interface{}{"channel_id": channelID, "server_id": serverID},
+		})
+	}
 }
