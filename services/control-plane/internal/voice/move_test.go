@@ -6,10 +6,13 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -220,32 +223,132 @@ func TestServerMove_PermanentViewDeny_RejectsBeforeSignal(t *testing.T) {
 		"grant must not insert a temp override on top of a permanent one")
 }
 
-// TestServerMove_HierarchyBypass_AuditsCrossing: a MOVE_MEMBERS holder moving a
-// HIGHER-ranked member → 200 (no hierarchy block) AND an audit_log entry.
-func TestServerMove_HierarchyBypass_AuditsCrossing(t *testing.T) {
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "mv_hier_owner")
-	mover := ts.CreateTestUser(t, "mv_hier_mover")
-	target := ts.CreateTestUser(t, "mv_hier_target")
-	serverID := ts.CreateTestServer(t, owner.ID, "Move Hierarchy")
-	ts.AddMemberToServer(t, serverID, mover.ID, roleMember)
-	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
+// TestServerMove_HigherTargetNeedsAnyRank: Move is rank-checked (ADR-0023
+// Decision 5). A Move holder is refused a higher member with the hierarchy
+// body; with "Move any rank" the move succeeds and is audited as crossing.
+func TestServerMove_HigherTargetNeedsAnyRank(t *testing.T) {
+	f := newMoveFixture(t, "mv_hier", true)
+	f.ts.AssignRoleToUser(t, f.serverID, f.target.ID, f.ts.CreateTestRole(t, f.serverID, "Senior", 10, int64(rbac.PermMoveMembers)))
 
-	// Mover (pos 5) has MOVE_MEMBERS; target (pos 10) OUTRANKS the mover.
-	moverRole := ts.CreateTestRole(t, serverID, "Mover", 5, int64(rbac.PermMoveMembers))
-	ts.AssignRoleToUser(t, serverID, mover.ID, moverRole)
-	higherRole := ts.CreateTestRole(t, serverID, "Senior", 10, int64(rbac.PermMoveMembers))
-	ts.AssignRoleToUser(t, serverID, target.ID, higherRole)
+	code, body := f.move(t, f.mover, f.target.ID, f.to)
+	assert.Equal(t, http.StatusForbidden, code, body)
+	assert.JSONEq(t, hierarchyBody, body)
+	assert.Equal(t, 0, auditMoveCount(t, f.ts, f.serverID, f.target.ID), "a refused move is not audited")
 
-	from := ts.CreateVoiceChannel(t, serverID, "voice-hier-from")
-	to := ts.CreateVoiceChannel(t, serverID, "voice-hier-to")
-	ts.CreateChannelOverride(t, to, "role", moverRole, int64(rbac.PermViewVoiceChannels|rbac.PermJoinVoice|rbac.PermSpeak), 0)
-	joinVoice(t, ts, from, target.ID)
+	f.setMoverPerms(t, 34360786944) // Move | Move any rank
+	code, body = f.move(t, f.mover, f.target.ID, f.to)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, 1, auditMoveCount(t, f.ts, f.serverID, f.target.ID), "hierarchy-crossing move must be audited")
+	assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "hierarchy_crossed"))
+}
 
-	w := ts.DoRequest("POST", voiceEnforcePath(serverID, target.ID, pathMove),
-		map[string]interface{}{"target_channel_id": to}, testhelpers.AuthHeaders(mover.AccessToken))
-	assert.Equal(t, http.StatusOK, w.Code, "MOVE_MEMBERS bypasses hierarchy (ADR-0023)")
-	assert.Equal(t, 1, auditMoveCount(t, ts, serverID, target.ID), "hierarchy-crossing move must be audited")
+// I2: a Move holder moving a higher member is refused on the pool, before the
+// transaction's visibility lock; a positive control shows the lock does hold
+// an authorized move.
+func TestServerMove_HigherTarget_RefusedBeforeBeginTx(t *testing.T) {
+	f := newMoveFixture(t, "mv_hier_lock", true)
+	f.ts.AssignRoleToUser(t, f.serverID, f.target.ID, f.ts.CreateTestRole(t, f.serverID, "Senior", 10, 0))
+	ctx := context.Background()
+	tx, err := f.ts.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	require.NoError(t, rbac.LockServerVisibilityCapture(ctx, tx, f.serverID))
+
+	type result struct {
+		code int
+		body string
+	}
+	call := func(actor testhelpers.TestUser) <-chan result {
+		ch := make(chan result, 1)
+		go func() {
+			code, body := f.move(t, actor, f.target.ID, f.to)
+			ch <- result{code, body}
+		}()
+		return ch
+	}
+
+	select {
+	case r := <-call(f.mover):
+		assert.Equal(t, http.StatusForbidden, r.code, r.body)
+		assert.JSONEq(t, hierarchyBody, r.body)
+	case <-time.After(2 * time.Second):
+		t.Fatal("a refused move waited on the visibility lock")
+	}
+
+	authorized := call(f.owner)
+	select {
+	case r := <-authorized:
+		t.Fatalf("control: an authorized move completed while the lock was held: %d %s", r.code, r.body)
+	case <-time.After(500 * time.Millisecond):
+	}
+	require.NoError(t, tx.Rollback())
+	select {
+	case r := <-authorized:
+		assert.Equal(t, http.StatusOK, r.code, r.body)
+	case <-time.After(10 * time.Second):
+		t.Fatal("control: the authorized move never completed after the lock was released")
+	}
+}
+
+// The destination grants Move and "Move any rank", so the pool admits a move
+// of a higher member; the source, where the mover holds Move only, refuses it
+// in the transaction with the hierarchy body. Nothing is signalled. Control:
+// with "Move any rank" on the role the same move is signalled.
+func TestServerMove_SourceWithoutAnyRank_RefusesBelowMove(t *testing.T) {
+	f := newMoveFixture(t, "mv_src_rank", false)
+	f.ts.CreateChannelOverride(t, f.to, "role", f.moverRole, int64(rbac.PermViewVoiceChannels|rbac.PermJoinVoice|rbac.PermSpeak|
+		rbac.PermMoveMembers|rbac.PermMoveMembersAnyRank), 0)
+	f.ts.AssignRoleToUser(t, f.serverID, f.target.ID, f.ts.CreateTestRole(t, f.serverID, "Senior", 10, 0))
+	conn := connectVoiceWireClient(t, f.ts, f.target)
+	before := allocatedCommands(t, f.ts.DB)
+
+	code, body := f.move(t, f.mover, f.target.ID, f.to)
+	assert.Equal(t, http.StatusForbidden, code, body)
+	assert.JSONEq(t, hierarchyBody, body)
+	assert.Equal(t, before, allocatedCommands(t, f.ts.DB), "a refused move writes no outbox row")
+	assert.Equal(t, 0, auditMoveCount(t, f.ts, f.serverID, f.target.ID))
+	requireNoVoiceWireType(t, conn, "voice_move")
+
+	// The negative window ends on a read timeout, which leaves conn unusable;
+	// the control reads on a second connection once the first has gone.
+	require.NoError(t, conn.Close())
+	require.Eventually(t, func() bool {
+		return f.ts.Hub.GetUserClientCount(uuid.MustParse(f.target.ID)) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	f.setMoverPerms(t, rbac.PermMoveMembers|rbac.PermMoveMembersAnyRank)
+	control := connectVoiceWireClient(t, f.ts, f.target)
+	code, body = f.move(t, f.mover, f.target.ID, f.to)
+	require.Equal(t, http.StatusOK, code, body)
+	env := waitForVoiceWireType(t, control, "voice_move")
+	assert.Equal(t, f.from, env.Data["from_channel_id"])
+}
+
+// D-P7, L15: after the backfill gives every Move role "Move any rank", a Move
+// holder moves the owner.
+func TestServerMove_AfterBackfill_MoveRoleMovesOwner(t *testing.T) {
+	f := newMoveFixture(t, "mv_backfill", true)
+	joinVoice(t, f.ts, f.from, f.owner.ID)
+	code, body := f.move(t, f.mover, f.owner.ID, f.to)
+	require.Equal(t, http.StatusForbidden, code, "precondition: Move alone does not reach the owner: %s", body)
+
+	_, err := f.ts.DB.Exec(`UPDATE roles SET permissions = permissions | 34359738368
+		WHERE permissions & 1048576 <> 0 AND server_id = $1`, f.serverID)
+	require.NoError(t, err)
+	require.NoError(t, redistest.Reset(context.Background(), f.ts.Redis))
+	code, body = f.move(t, f.mover, f.owner.ID, f.to)
+	assert.Equal(t, http.StatusOK, code, body)
+}
+
+// D-P16: a Move holder reaches a member at their own position without "Move
+// any rank".
+func TestServerMove_EqualRank_NoAnyRankNeeded(t *testing.T) {
+	f := newMoveFixture(t, "mv_equal", true)
+	peer := f.ts.CreateTestUser(t, "mv_equal_peer")
+	f.ts.AddMemberToServer(t, f.serverID, peer.ID, roleMember)
+	f.ts.AssignRoleToUser(t, f.serverID, peer.ID, f.ts.CreateTestRole(t, f.serverID, "Peer", 5, 0))
+	joinVoice(t, f.ts, f.from, peer.ID)
+	code, body := f.move(t, f.mover, peer.ID, f.to)
+	assert.Equal(t, http.StatusOK, code, body)
 }
 
 // TestServerMove_NoPermission: a base member without MOVE_MEMBERS → 403.
@@ -437,6 +540,15 @@ func (f moveFixture) move(t *testing.T, actor testhelpers.TestUser, targetID, de
 	return w.Code, strings.TrimSpace(w.Body.String())
 }
 
+// setMoverPerms sets the mover's role permissions and drops every cached
+// permission.
+func (f moveFixture) setMoverPerms(t *testing.T, perms rbac.Permission) {
+	t.Helper()
+	_, err := f.ts.DB.Exec(`UPDATE roles SET permissions = $1 WHERE id = $2`, int64(perms), f.moverRole)
+	require.NoError(t, err)
+	require.NoError(t, redistest.Reset(context.Background(), f.ts.Redis))
+}
+
 func (f moveFixture) requireRefusedNoGrant(t *testing.T, code int, body string) {
 	t.Helper()
 	assert.Equal(t, http.StatusForbidden, code, body)
@@ -573,6 +685,7 @@ func TestServerMove_SelfMove_NoDestinationAccess403(t *testing.T) {
 
 func TestServerMove_HierarchyCrossNoGrant_Audited(t *testing.T) {
 	f := newMoveFixture(t, "mvc_cross", true)
+	f.setMoverPerms(t, rbac.PermMoveMembers|rbac.PermMoveMembersAnyRank)
 	senior := f.ts.CreateTestRole(t, f.serverID, "Senior", 10, int64(rbac.PermMoveMembers))
 	f.ts.AssignRoleToUser(t, f.serverID, f.target.ID, senior)
 	code, body := f.move(t, f.mover, f.target.ID, f.to)
@@ -583,10 +696,12 @@ func TestServerMove_HierarchyCrossNoGrant_Audited(t *testing.T) {
 }
 
 // TestServerMove_BelowMoveHiddenDestination_WritesGrant: a mover ranked BELOW the
-// target moves it into a destination the target cannot see. No any-rank verdict
-// applies, so the move succeeds and the temporary grant row is written (D-P27).
+// target, holding "Move any rank", moves it into a destination the target cannot
+// see. No any-rank verdict applies to the grant, so the move succeeds and the
+// temporary grant row is written (D-P27).
 func TestServerMove_BelowMoveHiddenDestination_WritesGrant(t *testing.T) {
 	f := newMoveFixture(t, "mvc_below_grant", true)
+	f.setMoverPerms(t, rbac.PermMoveMembers|rbac.PermMoveMembersAnyRank)
 	senior := f.ts.CreateTestRole(t, f.serverID, "Senior", 10, int64(rbac.PermMoveMembers))
 	f.ts.AssignRoleToUser(t, f.serverID, f.target.ID, senior)
 	hideVoiceChannel(t, f.ts, f.serverID, f.to)
@@ -597,8 +712,51 @@ func TestServerMove_BelowMoveHiddenDestination_WritesGrant(t *testing.T) {
 	code, body := f.move(t, f.mover, f.target.ID, f.to)
 	require.Equal(t, http.StatusOK, code, body)
 	assert.True(t, moveTempOverrideExists(t, f.ts, f.to, f.target.ID), "a Below move into a hidden destination must write the temporary grant")
+	require.Equal(t, 1, auditMoveCount(t, f.ts, f.serverID, f.target.ID), "the move writes one voice_member_moved row")
 	assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "temporary_grant"))
 	assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "hierarchy_crossed"))
+	assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "any_rank_used"), "the grant path of a Below move records any_rank_used")
+}
+
+// D-P21, I12: a move keeps its one voice_member_moved row and records
+// any_rank_used. It is true when the mover ranks below the target, so the move
+// needed "Move any rank". It is false for a target the mover reaches, even on
+// a move that crosses hierarchy and writes a temporary grant. A move never
+// writes a voice_moderation_any_rank row.
+func TestServerMove_BelowMove_RecordsAnyRankUsed(t *testing.T) {
+	anyRankRows := func(t *testing.T, f moveFixture) int {
+		t.Helper()
+		var n int
+		require.NoError(t, f.ts.DB.QueryRow(`SELECT COUNT(*) FROM audit_log
+			WHERE server_id = $1 AND target_id = $2 AND action = 'voice_moderation_any_rank'`,
+			f.serverID, f.target.ID).Scan(&n))
+		return n
+	}
+	t.Run("a below move records true", func(t *testing.T) {
+		f := newMoveFixture(t, "mv_aru_below", true)
+		f.setMoverPerms(t, rbac.PermMoveMembers|rbac.PermMoveMembersAnyRank)
+		f.ts.AssignRoleToUser(t, f.serverID, f.target.ID, f.ts.CreateTestRole(t, f.serverID, "Senior", 10, 0))
+		code, body := f.move(t, f.mover, f.target.ID, f.to)
+		require.Equal(t, http.StatusOK, code, body)
+		assert.Equal(t, 1, auditMoveCount(t, f.ts, f.serverID, f.target.ID))
+		assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "any_rank_used"))
+		assert.Equal(t, 0, anyRankRows(t, f))
+	})
+	t.Run("an equal-rank crossed grant move records false", func(t *testing.T) {
+		f := newMoveFixture(t, "mv_aru_peer", true)
+		f.setMoverPerms(t, rbac.PermMoveMembers|rbac.PermMoveMembersAnyRank)
+		f.ts.AssignRoleToUser(t, f.serverID, f.target.ID, f.ts.CreateTestRole(t, f.serverID, "Peer", 5, 0))
+		hideVoiceChannel(t, f.ts, f.serverID, f.to)
+		// A USER override beats the @all role deny. The fixture's role allow cannot.
+		f.ts.CreateChannelOverride(t, f.to, "user", f.mover.ID, int64(rbac.PermViewVoiceChannels|rbac.PermJoinVoice|rbac.PermSpeak), 0)
+		code, body := f.move(t, f.mover, f.target.ID, f.to)
+		require.Equal(t, http.StatusOK, code, body)
+		assert.Equal(t, 1, auditMoveCount(t, f.ts, f.serverID, f.target.ID))
+		assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "hierarchy_crossed"))
+		assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "temporary_grant"))
+		assert.Equal(t, "false", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "any_rank_used"))
+		assert.Equal(t, 0, anyRankRows(t, f))
+	})
 }
 
 func TestServerMove_OwnerWithChannelDeny_Succeeds(t *testing.T) {
@@ -622,4 +780,62 @@ func TestServerMove_StaleCachePermissive_RefusedInTx(t *testing.T) {
 
 	code, body := f.move(t, f.mover, f.target.ID, f.to)
 	f.requireRefusedNoGrant(t, code, body)
+}
+
+// newAdministratorMoveFixture is newMoveFixture plus a member whose only role
+// holds exactly PermAdministrator. @all holds none of tempGrantAllow at server
+// scope and is hidden on `to`, so the target needs a temporary grant there. The
+// resolver's Administrator bypass returns the raw base, so the admin's value on
+// `to` carries bit 62 and no voice bit: only actorAdmin lets the admin confer
+// the grant.
+func newAdministratorMoveFixture(t *testing.T, tag string) (moveFixture, testhelpers.TestUser) {
+	t.Helper()
+	f := newMoveFixture(t, tag, false)
+	admin := f.ts.CreateTestUser(t, tag+"_admin")
+	f.ts.AddMemberToServer(t, f.serverID, admin.ID, roleMember)
+	adminRole := f.ts.CreateTestRole(t, f.serverID, "Administrator", 6, int64(rbac.PermAdministrator))
+	f.ts.AssignRoleToUser(t, f.serverID, admin.ID, adminRole)
+	_, err := f.ts.DB.Exec(`UPDATE roles SET permissions = permissions & ~$2::bigint WHERE server_id = $1 AND is_default`,
+		f.serverID, int64(voice.TempGrantAllow))
+	require.NoError(t, err)
+	hideVoiceChannel(t, f.ts, f.serverID, f.to)
+
+	resolver := rbac.NewResolver(f.ts.DB, rbac.NewPermissionCache(f.ts.Redis), logger.New("test"))
+	_, _, destPerms, err := resolver.ChannelPermissionsWithCandidate(context.Background(), f.ts.DB, f.serverID, admin.ID, f.to, nil)
+	require.NoError(t, err)
+	require.NotZero(t, destPerms&rbac.PermAdministrator, "liveness: the admin's destination value carries bit 62")
+	require.Zero(t, destPerms&voice.TempGrantAllow, "liveness: without bit 62 the admin holds none of tempGrantAllow on the destination")
+	require.False(t, moveTempOverrideExists(t, f.ts, f.to, f.target.ID), "precondition: no grant yet")
+	return f, admin
+}
+
+// An Administrator whose raw value on the destination holds no voice bit
+// confers the temporary grant: decideServerMoveTx and the grant's
+// revalidateVoiceMoveAuthorityTx both test tempGrantAllow with actorAdmin.
+func TestServerMove_AdministratorRoleMover_HiddenDestination_WritesGrant(t *testing.T) {
+	f, admin := newAdministratorMoveFixture(t, "mvc_admin_grant")
+	code, body := f.move(t, admin, f.target.ID, f.to)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.True(t, moveTempOverrideExists(t, f.ts, f.to, f.target.ID), "an Administrator's move into a hidden destination must write the temporary grant")
+	assert.Equal(t, "true", moveAuditMeta(t, f.ts, f.serverID, f.target.ID, "temporary_grant"))
+}
+
+// A regression cell, not proof of the actorAdmin path: the owner resolves to
+// OwnerPermissions, which hold tempGrantAllow, and actorAdmin is false here.
+// The Administrator-role test above is the one that needs actorAdmin.
+func TestServerMove_OwnerMover_HiddenDestination_WritesGrant(t *testing.T) {
+	f, _ := newAdministratorMoveFixture(t, "mvc_owner_grant")
+	code, body := f.move(t, f.owner, f.target.ID, f.to)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.True(t, moveTempOverrideExists(t, f.ts, f.to, f.target.ID), "the owner's move into a hidden destination must write the temporary grant")
+}
+
+func TestServerMove_RevalidateAuthority_AdministratorRole(t *testing.T) {
+	f, admin := newAdministratorMoveFixture(t, "mvc_admin_reval")
+	ctx := context.Background()
+	tx, err := f.ts.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	resolver := rbac.NewResolver(f.ts.DB, rbac.NewPermissionCache(f.ts.Redis), logger.New("test"))
+	assert.NoError(t, voice.RevalidateVoiceMoveAuthorityTxForTest(ctx, tx, resolver, f.serverID, admin.ID, f.target.ID, f.from, f.to))
 }
