@@ -201,8 +201,8 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 	if !ok {
 		return
 	}
-	identity, ok := loginfamily.AccessIdentityFromContext(c.Request.Context())
-	if !ok || identity.UserID.String() != userID {
+	identity, ok := erasureActor(c, userID)
+	if !ok {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthenticationRequired})
 		return
 	}
@@ -247,9 +247,7 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 	var queued bool
 	if err = h.account.DeleteAccount(c.Request.Context(), erasure); errors.Is(err, users.ErrErasureQueued) {
 		queued = true
-		if h.log != nil {
-			h.log.Warn("erase-account: erasure job queued", "user_id", userID, "failure_class", "erasure_job")
-		}
+		h.logErasureQueued(userID)
 	} else if err != nil {
 		if h.writeDeleteAccountFailure(c, userID, err) {
 			return
@@ -266,6 +264,19 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 	}
 
 	h.finishErasureResponse(c, userID, queued, deliveryFailed)
+}
+
+// erasureActor returns the request's access identity when it belongs to
+// userID; any other identity, or none, is refused.
+func erasureActor(c *gin.Context, userID string) (loginfamily.AccessIdentity, bool) {
+	identity, ok := loginfamily.AccessIdentityFromContext(c.Request.Context())
+	return identity, ok && identity.UserID.String() == userID
+}
+
+func (h *Handler) logErasureQueued(userID string) {
+	if h.log != nil {
+		h.log.Warn("erase-account: erasure job queued", "user_id", userID, "failure_class", "erasure_job")
+	}
 }
 
 // finishErasureResponse de-authorizes the erased account's access tokens and
