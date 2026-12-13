@@ -575,6 +575,8 @@ FIX="$WORK/concordfixture"; STATE="$WORK/state"; mkdir -p "$FIX/infrastructure/d
 mkdir -p "$FIX/infrastructure/deploy/nginx"
 cp -- "$ROOT/infrastructure/deploy/install-selfhost.sh" "$FIX/infrastructure/deploy/install-selfhost.sh"
 cp -- "$HELPER" "$FIX/infrastructure/deploy/selfhost-storage.sh"
+cp -- "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$FIX/infrastructure/deploy/"
+export CONCORD_DB_DIR="$WORK/concord-db"
 cp -- "$ROOT/infrastructure/deploy/nginx/concordvoice.conf" "$FIX/infrastructure/deploy/nginx/concordvoice.conf"
 # Whitelist only model source files; never copy a checkout directory or real environment.
 for model in docker-compose.yml docker-compose.production.yml docker-compose.selfhost.yml docker-compose.host-agent.yml; do cp -- "$ROOT/$model" "$FIX/$model"; done
