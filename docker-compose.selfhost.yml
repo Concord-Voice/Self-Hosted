@@ -16,7 +16,8 @@
 #
 # Database roles (#220). The control plane connects as the runtime login role,
 # which has no DDL. The owner password lives in two 0400 files under
-# ${CONCORD_DB_DIR:-/etc/concord-db}/secrets, not in .env: .env keeps
+# ${CONCORD_DB_DIR:-/etc/concord-db}/secrets (written by root with
+# `selfhost-db-roles.sh init-secrets`), not in .env: .env keeps
 # POSTGRES_PASSWORD only as the marker owner-password-in-secret-file, because the
 # base files interpolate it before this overlay merges. Every rendered use of it
 # is replaced here. control-plane-migrate runs `migrations apply` as the owner

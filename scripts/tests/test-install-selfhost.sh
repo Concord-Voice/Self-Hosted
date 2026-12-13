@@ -73,12 +73,17 @@ cp -- "$ROOT/infrastructure/deploy/nginx/cloudflare-aop-client-ip.conf" "$FIX/in
 if [[ -f "$ROOT/infrastructure/deploy/selfhost-storage.sh" ]]; then
   cp -- "$ROOT/infrastructure/deploy/selfhost-storage.sh" "$FIX/infrastructure/deploy/selfhost-storage.sh"
 fi
+# #220: the installer sources the shared writer rules and the database-secrets check.
+cp -- "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$FIX/infrastructure/deploy/selfhost-db-roles.sh"
+# The root-owned secrets directory the installer must neither find nor create.
+export CONCORD_DB_DIR="$STUB/concord-db"
 TARGET="$FIX/infrastructure/deploy/install-selfhost.sh"
 fixture_repo() {
   local destination=$1 model
   mkdir -p -- "$destination/infrastructure/deploy/nginx"
   cp -- "$SOURCE_TARGET" "$destination/infrastructure/deploy/install-selfhost.sh"
   cp -- "$ROOT/infrastructure/deploy/selfhost-storage.sh" "$destination/infrastructure/deploy/selfhost-storage.sh"
+  cp -- "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$destination/infrastructure/deploy/selfhost-db-roles.sh"
   cp -- "$ROOT/infrastructure/deploy/nginx/concordvoice.conf" "$destination/infrastructure/deploy/nginx/concordvoice.conf"
   cp -- "$ROOT/infrastructure/deploy/nginx/cloudflare-aop-client-ip.conf" "$destination/infrastructure/deploy/nginx/cloudflare-aop-client-ip.conf"
   for model in docker-compose.yml docker-compose.production.yml docker-compose.selfhost.yml docker-compose.byo-s3.yml; do
@@ -258,6 +263,7 @@ reset_task3() {
   rm -f -- "$STATE/rejected" "$STATE/stopped" "$STATE/rendered" "$STATE/tls" "$STATE/error-reached" "$STATE/publication-reached" "$STATE/staging-reached" "$STATE/preflight-reached" "$STATE/review-reached" "$STATE/terminal-result"
   rm -f -- "$STATE/writer-phase-output" "$STATE/writer-phase-reached" "$STATE/render-attempts" "$STATE/summary-reached" "$STATE/render-before-publication"
   rm -f -- "$FIX"/.env.new.*
+  rm -rf -- "$CONCORD_DB_DIR"
   : >"$STATE/calls.jsonl"; : >"$STATE/events"; : >"$STATE/captures"
   printf '%s' empty >"$STATE/scenario"
 }
@@ -427,6 +433,9 @@ writer_success() {
   [[ -f "$FIX/.env" && $(stat -c '%a' "$FIX/.env") == 600 ]] || return 1
   if [[ ${WRITER_VIA_MAIN:-no} == yes ]]; then [[ -e "$STATE/rendered" && -e "$STATE/tls" && -e "$STATE/summary-reached" ]] || return 1; fi
   ! compgen -G "$FIX/.env.new.*" >/dev/null || return 1
+  # #220: the operator-run installer writes no owner secret file and no
+  # back-fill copy; root's init-secrets does that later.
+  [[ ! -e "$FIX/.env.pre-db-roles" && ! -e "$CONCORD_DB_DIR" ]] || return 1
 python3 - "$FIX/.env" "${WRITER_MODE:-byo-s3}" "${WRITER_FEEDBACK:-yes}" "$STATE/calls.jsonl" <<'ENVASSERT'
 import json, pathlib, sys
 calls = [json.loads(line) for line in pathlib.Path(sys.argv[4]).read_text().splitlines()]
@@ -464,8 +473,10 @@ else:
         assert decode(fields[key])==value
     if sys.argv[3]=='yes': assert decode(fields['FEEDBACK_PAT'])==' -n = $cash "feedback" \\trail '
 
-for k in ('POSTGRES_PASSWORD','REDIS_PASSWORD','JWT_SECRET','TURN_SECRET','MINIO_ROOT_PASSWORD','MFA_ENCRYPTION_KEY'):
+for k in ('POSTGRES_APP_PASSWORD','REDIS_PASSWORD','JWT_SECRET','TURN_SECRET','MINIO_ROOT_PASSWORD','MFA_ENCRYPTION_KEY'):
     v=fields[k].strip('"'); assert len(v)==64 and all(c in 'abcdef0123456789' for c in v)
+# #220: the owner password never reaches .env; it keeps only the fixed marker.
+assert fields['POSTGRES_PASSWORD']=='owner-password-in-secret-file'
 ENVASSERT
 }
 writer_failure() {
@@ -791,7 +802,7 @@ TERMINATOR
   for entry in answers interactive; do
     reset_task3; answer_fixture; wizard_input; ENTRY_PATH=$entry contract 'entrypoint validates/preflights/fresh-checks/reviews before publication' entry_success
   done
-  for evidence in file symlink image receipt running stopped volume working-dir; do
+  for evidence in file symlink image receipt db-secrets running stopped volume working-dir; do
     reset_task3; answer_fixture; wizard_input
     contract 'fresh-entry refusal fixture positive control' entry_success
     [[ $LAST_CONTRACT_OK == yes ]] || continue
@@ -800,6 +811,7 @@ TERMINATOR
       file) printf 'synthetic-original\n' >"$FIX/.env";;
       symlink) ln -s "$FIX/missing-target" "$FIX/.env";;
       image|receipt) printf 'synthetic-artifact\n' >"$FIX/.env.activity-history-$evidence.local";;
+      db-secrets) mkdir -p "$CONCORD_DB_DIR/secrets";;  # #220: an earlier install's owner secrets
       *) printf '%s' "$evidence" >"$STATE/scenario";;
     esac
     contract 'existing instance evidence refuses before collection' fresh_entry_refusal
@@ -1433,7 +1445,7 @@ expected_operator="Example #1 \$Ops \${TOKEN} \"quoted\" O'Brien A\\'B tail\\"
 ) >"$log_env" 2>&1
 
 all_vars_ok=1
-for k in ENVIRONMENT DOMAIN PUBLIC_IP POSTGRES_PASSWORD REDIS_PASSWORD JWT_SECRET \
+for k in ENVIRONMENT DOMAIN PUBLIC_IP POSTGRES_PASSWORD POSTGRES_APP_PASSWORD REDIS_PASSWORD JWT_SECRET \
          MFA_ENCRYPTION_KEY TURN_SECRET TURN_REALM MINIO_ROOT_USER MINIO_ROOT_PASSWORD \
          MINIO_BUCKET TRUSTED_PROXY_CIDRS TRUSTED_PROXIES SMTP_HOST SMTP_PORT SMTP_USERNAME SMTP_PASSWORD \
          SMTP_FROM FEEDBACK_PAT FEEDBACK_REPO ACTIVITY_HISTORY_CLUSTER_ENABLED \
@@ -2120,6 +2132,20 @@ start_line=$(grep -nF 'Start the stack' <<<"$summary_out" | head -1 | cut -d: -f
 [[ -n "$boundary_line" && -n "$start_line" && "$boundary_line" -lt "$start_line" ]] \
   && pass "print_summary orders the boundary step before Start the stack" \
   || fail "boundary step (line ${boundary_line:-none}) not before Start the stack (line ${start_line:-none})"
+# #220: the operator cannot write the root-owned owner secret files, so the
+# summary names the exact root line `up` also prints, before Start the stack.
+init_cmd="sudo $(printf '%q' "$FIX/infrastructure/deploy/selfhost-db-roles.sh") init-secrets"
+if grep -qxF "       $init_cmd" <<<"$summary_out"; then
+  pass "print_summary prints the exact database init-secrets root line"
+else
+  fail "print_summary lacks the exact init-secrets line"
+fi
+secrets_line=$(grep -nF 'init-secrets' <<<"$summary_out" | head -1 | cut -d: -f1)
+if [[ -n "$secrets_line" && -n "$start_line" && "$secrets_line" -lt "$start_line" ]]; then
+  pass "print_summary orders the database secrets step before Start the stack"
+else
+  fail "database secrets step (line ${secrets_line:-none}) not before Start the stack"
+fi
 ! grep -qF 'provisioned now' <<<"$summary_out" \
   && pass "print_summary no longer claims local TLS is provisioned now" \
   || fail "print_summary still claims 'provisioned now'"
@@ -2133,7 +2159,7 @@ sum_plain="$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"$summary_out")"
 step_line() { grep -nE "^[[:space:]]*[0-9]+\\..*$1" <<<"$sum_plain" | head -1 | cut -d: -f1; }
 prev=0; order_ok=1; order_desc=''
 for step in 'Firewall \(UFW\)' 'TLS certs' 'Install the rendered nginx vhost' \
-            'security-event log boundary' 'Start the stack' 'Check health'; do
+            'security-event log boundary' 'database secrets' 'Start the stack' 'Check health'; do
   ln="$(step_line "$step")"
   order_desc+="[$step=${ln:-none}]"
   [[ -n "$ln" && "$ln" -gt "$prev" ]] || order_ok=0
@@ -3184,6 +3210,12 @@ got="$(pasted_argv 'sudo cp' <<<"$sum_bs")"
 argv_eq "$got" cp "$NGX_BS" /etc/nginx/conf.d/ \
   && pass "print_summary: nginx 'sudo cp' line survives a backslash-and-space path" \
   || fail "print_summary: nginx cp argv wrong for a backslash path: [$(tr '\n' '|' <<<"$got")]"
+got="$(pasted_argv 'init-secrets' <<<"$sum_bs")"
+if argv_eq "$got" "$CLONE_BS/infrastructure/deploy/selfhost-db-roles.sh" init-secrets; then
+  pass "print_summary: database init-secrets line survives a backslash-and-space path"
+else
+  fail "print_summary: init-secrets argv wrong for a backslash path: [$(tr '\n' '|' <<<"$got")]"
+fi
 rm -rf "$CLONE_BS"
 
 # 3d. A benign semicolon-and-space rendered-vhost path stays exactly one argument.

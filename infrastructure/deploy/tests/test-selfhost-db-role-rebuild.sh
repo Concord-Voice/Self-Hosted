@@ -117,20 +117,29 @@ check "the green standby still passes MIGRATIONS_MODE=verify" \
 green="$(extract_fn control_plane_bluegreen_start_green)"
 check "the green standby calls no migrate step" '[[ -n "$green" && "$green" != *selfhost_cp_db_step* ]]'
 
-# --- concord-selfhost up: back-fill before the controller -------------------
+# --- concord-selfhost up: the secrets check before the controller ------------
 # shellcheck source=infrastructure/deploy/concord-selfhost
 . "$DEPLOY/concord-selfhost"
 set +e
 require_security_log_boundary() { log boundary; }
-selfhost_db_roles_backfill() { log "backfill $1"; return "${BACKFILL_RC:-0}"; }
+selfhost_db_roles_require() { log "require $1"; return "${REQUIRE_RC:-0}"; }
 guarded_ctl() { log "ctl $*"; }
 authority_lifecycle() { log "authority $1"; }
 : >"$LOG"; main up >/dev/null 2>&1; rc=$?
-check "concord-selfhost up: boundary, back-fill, then the guarded rebuild" \
-  '[[ $rc == 0 && "$(calls)" == "boundary backfill $PROJECT_ROOT/.env ctl rebuild authority up " ]]'
-: >"$LOG"; BACKFILL_RC=1 main up >/dev/null 2>&1; rc=$?
-check "concord-selfhost up: a failed back-fill stops before the rebuild" \
+check "concord-selfhost up: boundary, secrets check, then the guarded rebuild" \
+  '[[ $rc == 0 && "$(calls)" == "boundary require $PROJECT_ROOT/.env ctl rebuild authority up " ]]'
+: >"$LOG"; REQUIRE_RC=1 main up >/dev/null 2>&1; rc=$?
+check "concord-selfhost up: a failed secrets check stops before the rebuild" \
   '[[ $rc != 0 ]] && ! grep -q "^ctl" "$LOG"'
+
+# The real check on an un-prepared install prints the exact init-secrets line
+# and starts nothing.
+CASE="$(mktemp -d)"; printf 'POSTGRES_PASSWORD=pre-upgrade-fixture\n' >"$CASE/env"
+out="$(CONCORD_DB_DIR="$CASE/db" bash -c '. "$1" && selfhost_db_roles_require "$2"' _ \
+  "$DEPLOY/selfhost-db-roles.sh" "$CASE/env" 2>&1)"; rc=$?
+rm -rf "$CASE"
+check "an un-prepared install is refused with the sudo init-secrets line" \
+  '[[ $rc != 0 && "$out" == *"sudo $DEPLOY/selfhost-db-roles.sh init-secrets"* ]]'
 
 echo "passed: $PASS  failed: $FAIL"
 [[ "$FAIL" -eq 0 ]]

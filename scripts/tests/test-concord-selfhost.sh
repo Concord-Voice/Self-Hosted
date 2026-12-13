@@ -20,6 +20,20 @@ trap 'rm -rf "$STUB" 2>/dev/null || true' EXIT
 # every existing `up` case at a real temp dir so they keep exercising delegation.
 export CONCORD_SECURITY_LOG_ROOT_OVERRIDE="$STUB/security-log-root"
 mkdir "$STUB/security-log-root"
+# #220: `up` refuses until root's init-secrets has run. Every fixture root gets
+# the database-roles helper, and its .env the marker and a runtime password,
+# beside synthetic secret files, so existing `up` cases keep exercising delegation.
+export CONCORD_DB_DIR="$STUB/concord-db"
+mkdir -p "$CONCORD_DB_DIR" && mkdir -m 0700 "$CONCORD_DB_DIR/secrets"
+printf 'synthetic-owner' >"$CONCORD_DB_DIR/secrets/owner-password"
+printf 'postgres:5432:concord:concord:synthetic-owner\n' >"$CONCORD_DB_DIR/secrets/owner-pgpass"
+chmod 0400 "$CONCORD_DB_DIR/secrets/owner-password" "$CONCORD_DB_DIR/secrets/owner-pgpass"
+DB_ROLES_ENV_LINES="$(printf '%s=owner-password-in-secret-file\n%s=%s' POSTGRES_PASSWORD \
+  POSTGRES_APP_PASSWORD "$(printf 'c%.0s' {1..64})")"
+copy_db_roles_helper() { # $1 = fixture root
+  cp "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$ROOT/infrastructure/deploy/selfhost-scram-verifier.py" \
+    "$1/infrastructure/deploy/"
+}
 
 fails=0
 pass() { echo "PASS: $1"; }
@@ -47,12 +61,13 @@ if [[ ! -f "$STORAGE_HELPER" ]]; then
 fi
 cp "$STORAGE_HELPER" "$SIMPLE_ROOT/infrastructure/deploy/selfhost-storage.sh"
 cp "$AUTHORITY_HELPER" "$SIMPLE_ROOT/infrastructure/deploy/selfhost-authority.sh"
+copy_db_roles_helper "$SIMPLE_ROOT"
 if ( source "$STORAGE_HELPER"; TRUSTED_PROXIES=198.51.100.0/24; export TRUSTED_PROXIES; selfhost_storage_scrub_environment; [[ ! -v TRUSTED_PROXIES ]] ); then
   pass "self-host Compose ignores ambient trusted media proxy override"
 else
   fail "self-host Compose can inherit ambient TRUSTED_PROXIES"
 fi
-printf 'INSTANCE_TYPE=self-hosted\nAUTHORITY_DIR=%s/no-authority\n' "$SIMPLE_ROOT" >"$SIMPLE_ROOT/.env"
+printf 'INSTANCE_TYPE=self-hosted\nAUTHORITY_DIR=%s/no-authority\n%s\n' "$SIMPLE_ROOT" "$DB_ROLES_ENV_LINES" >"$SIMPLE_ROOT/.env"
 touch "$SIMPLE_ROOT/docker-compose.yml" "$SIMPLE_ROOT/docker-compose.production.yml" \
   "$SIMPLE_ROOT/docker-compose.selfhost.yml"
 export SELFHOST_STUB_REJECT_LOG="$STUB/docker-reject.log"
@@ -239,6 +254,7 @@ mkdir -p "$CLONE/infrastructure/deploy"
 cp "$TARGET" "$CLONE/infrastructure/deploy/concord-selfhost"
 cp "$STORAGE_HELPER" "$CLONE/infrastructure/deploy/selfhost-storage.sh"
 cp "$AUTHORITY_HELPER" "$CLONE/infrastructure/deploy/selfhost-authority.sh"
+copy_db_roles_helper "$CLONE"
 : >"$STUB/ctl.log"
 up_err=$( PATH="$STUB:$PATH" SELFHOST_CTL_LOG="$STUB/ctl.log" \
   CONCORD_CTL_OVERRIDE="$STUB/concord-ctl" \
@@ -519,6 +535,7 @@ mkdir -p "$BEHAVIOR_ROOT/infrastructure/deploy" "$BEHAVIOR_STUB"
 cp "$SOURCE_TARGET" "$BEHAVIOR_ROOT/infrastructure/deploy/concord-selfhost"
 cp "$STORAGE_HELPER" "$BEHAVIOR_ROOT/infrastructure/deploy/selfhost-storage.sh"
 cp "$AUTHORITY_HELPER" "$BEHAVIOR_ROOT/infrastructure/deploy/selfhost-authority.sh"
+copy_db_roles_helper "$BEHAVIOR_ROOT"
 # This legacy wrapper/controller suite stubs the dedicated proxy boundary;
 # test-selfhost-proxy-gateway.sh exercises the real Docker provenance helper.
 cat >"$BEHAVIOR_ROOT/infrastructure/deploy/selfhost-proxy.sh" <<'PROXY_FIXTURE'
@@ -1057,6 +1074,14 @@ if [[ "${1:-}" == compose ]]; then
     esac
   done
   case "${args[i]:-}" in
+    exec)
+      # #220 migrate-and-ensure: postgres readiness, then the login ensure,
+      # which reads the stored login state and sends ALTER ROLE on stdin.
+      case " ${args[*]:i} " in
+        ' exec -T postgres pg_isready '*) exit 0 ;;
+        ' exec -T postgres psql '*' -At ') cat >/dev/null; printf 'false \n'; exit 0 ;;
+        ' exec -T postgres psql '*) cat >/dev/null; exit 0 ;;
+      esac ;;
     build|up|start|create|stop|down|restart|logs|config|pull|ps|run)
       # These are existing controller/wrapper dispatches. rm/volume/system
       # calls and unknown verbs never inherit a successful wildcard.
@@ -1172,6 +1197,7 @@ write_selfhost_contract() {
     printf 'CONTROL_PLANE_REPLICA_COUNT=%s\n' "$replicas"
     printf 'ACTIVITY_HISTORY_OPERATOR_NAME=\n'
     printf 'ACTIVITY_HISTORY_PRIVACY_POLICY_URL=\n'
+    printf '%s\n' "$DB_ROLES_ENV_LINES"
   } >"$BEHAVIOR_ROOT/.env"
 }
 
