@@ -30,8 +30,11 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+You can now offer optional phone MFA through Twilio Verify while keeping email delivery independent.
+
 ### Added
 
+- **Phone MFA:** Self-hosted operators can enable Twilio Verify enrollment and sign-in by configuring a dedicated Verify Service. Text delivery can use Twilio's RCS upgrade where available, and WhatsApp is offered only when the operator enables it. Concord Voice keeps the account, challenge and recovery decisions on the server, records consent before delivery, and never exposes phone numbers or verification codes in ordinary responses or logs ([#616](https://github.com/Concord-Voice/Self-Hosted/issues/616)).
 - **Authentication:** Revised the dormant account-key authority contract: a delegation can list the capabilities it requires, and the `authority-ceremony` `show-trust` verb prints the current generation's primaries. `concord-selfhost authority renew` now checks the generation and primaries after a succession. Nothing calls the new contract yet.
 
 ## [0.4.1] - 2026-12-12

@@ -48,6 +48,7 @@ before allocation; it does not change existing rows or reads.
 | `auth.emailVerificationRequired` | boolean | Always `true` — password registration always requires email verification; SMTP only changes delivery (real email vs the dev stdout/Redis code path). |
 | `auth.mfaEnabled` | boolean | Always `true` (MFA is structurally available). |
 | `auth.mfaMethods` | string[] | `["totp"]`, plus `"webauthn"` when a WebAuthn RP is configured. Always present (never `null`). |
+| `auth.phoneMfa` | object, optional | Present only after a complete, enabled phone-MFA configuration has passed startup validation. Its `enabled` value is `true`; `routes` lists the available `text` and/or `whatsapp` choices; `consentVersion`, `consentRetentionDays`, `termsUrl`, and `privacyUrl` are the operator's delivery disclosure; `recoverySupported` says the server supports the phone leg of hardened recovery. It never includes a Twilio identifier, credential, enrolled number, or account-specific state. A missing object means the client must not render phone enrollment or delivery controls. |
 | `auth.oauthProviders` | string[] | Subset of `["google","apple"]` per server SSO config on SaaS. Always `[]` on self-hosted, even when provider enable flags are true. Empty array (not `null`) suppresses the primary SSO options. |
 | `auth.ldapEnabled` | boolean | Currently always `false` (no backend yet; additive). |
 | `auth.samlEnabled` | boolean | Currently always `false` (no backend yet; additive). |
@@ -96,7 +97,8 @@ operator/disclosure-unavailable state.
 
 The schema is **versioned by addition**: new fields are optional. **Old clients
 ignore unknown fields, and new clients tolerate missing *optional* fields**. The
-rule covers additive fields only — the table above marks exactly one field optional,
+rule covers additive fields only — the table above marks `auth.phoneMfa` and
+`features.activityHistorySupported` optional,
 and the rest are always emitted. A client MUST NOT treat a missing
 `auth.mfaEnabled` or `features.e2eeEnforcedEverywhere` as a tolerable absence and
 degrade its posture; an absent non-optional field is a malformed response. The
@@ -125,6 +127,15 @@ GET /api/v1/server/capabilities
     "emailVerificationRequired": true,
     "mfaEnabled": true,
     "mfaMethods": ["totp", "webauthn"],
+    "phoneMfa": {
+      "enabled": true,
+      "routes": ["text", "whatsapp"],
+      "consentVersion": "2026-12",
+      "consentRetentionDays": 30,
+      "termsUrl": "https://example.com/terms",
+      "privacyUrl": "https://example.com/privacy",
+      "recoverySupported": true
+    },
     "oauthProviders": ["google", "apple"],
     "ldapEnabled": false,
     "samlEnabled": false

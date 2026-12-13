@@ -3,6 +3,7 @@ package email
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"embed"
 	"errors"
 	"fmt"
@@ -67,6 +68,13 @@ func NewService(cfg *config.Config, log *logger.Logger) *Service {
 		log:      log,
 		devMode:  devMode,
 		logCodes: devMode && (cfg.Environment == "development" || cfg.Environment == "test"),
+	}
+}
+
+// SetTrustedRoots supplies a CA pool for the configured SMTP host.
+func (s *Service) SetTrustedRoots(roots *x509.CertPool) {
+	if roots != nil {
+		s.tlsConfig = &tls.Config{RootCAs: roots, ServerName: s.host, MinVersion: tls.VersionTLS12}
 	}
 }
 

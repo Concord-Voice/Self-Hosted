@@ -303,6 +303,7 @@ type Config struct {
 	MFAEncryptionKeysRetired string   // Retired decrypt-only keys during a rotation window: "1:<hex64>,2:<hex64>" (normally empty)
 	WebAuthnRPID             string   // Relying Party ID (domain, e.g. "concordvoice.chat")
 	WebAuthnRPOrigins        []string // Allowed origins for WebAuthn (e.g. "https://concordvoice.chat")
+	PhoneMFA                 PhoneMFAConfig
 
 	// Admin console (#1688). AdminConsoleEnabled gates the entire platform-admin
 	// auth surface: when false (the default), the /admin routes are NOT mounted
@@ -496,6 +497,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	phoneMFA, err := LoadPhoneMFAConfig(os.LookupEnv)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		WSEventBudget: wsEventBudget,
@@ -552,6 +557,7 @@ func Load() (*Config, error) {
 		MFAEncryptionKeysRetired:  getEnv("MFA_ENCRYPTION_KEYS_RETIRED", ""),
 		WebAuthnRPID:              getEnv("WEBAUTHN_RP_ID", "localhost"),
 		WebAuthnRPOrigins:         parseOrigins(getEnv("WEBAUTHN_RP_ORIGINS", "http://localhost:3001")),
+		PhoneMFA:                  phoneMFA,
 		// Admin console (#1688) — dormant by default; the dev RP defaults point at
 		// https-localhost (the console requires Secure for the __Host- session
 		// cookie); the allowed-AAGUIDs default is empty (operator opts in to the gate).
@@ -931,6 +937,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := c.validateSiteID(); err != nil {
+		return err
+	}
+	if err := c.validatePhoneMFADestinationKeyIndependence(); err != nil {
 		return err
 	}
 	// #1283 env-integrity invariant. CONCORD_ENV=test enables two test-only

@@ -35,6 +35,8 @@ const (
 	PurposeRecoveryHardenedSet    Purpose = "mfa_settings.recovery_hardened_set"
 	PurposeEmailSmsSetup          Purpose = "mfa_settings.email_sms_setup"
 	PurposeEmailSmsDisable        Purpose = "mfa_settings.email_sms_disable"
+	PurposePhoneEnrollment        Purpose = "mfa_settings.phone_enrollment"
+	PurposePhoneDisable           Purpose = "mfa_settings.phone_disable"
 	PurposeBackupEmailSet         Purpose = "mfa_settings.backup_email_set"
 	PurposeRecoveryKeyReplace     Purpose = "mfa_settings.recovery_key_replace"
 	PurposeRecoveryKeyRemove      Purpose = "mfa_settings.recovery_key_remove"
@@ -109,6 +111,8 @@ var allPurposes = [...]Purpose{
 	PurposeRecoveryHardenedSet,
 	PurposeEmailSmsSetup,
 	PurposeEmailSmsDisable,
+	PurposePhoneEnrollment,
+	PurposePhoneDisable,
 	PurposeBackupEmailSet,
 	PurposeRecoveryKeyReplace,
 	PurposeRecoveryKeyRemove,

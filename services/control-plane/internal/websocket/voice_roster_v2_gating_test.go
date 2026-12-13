@@ -55,7 +55,7 @@ type voiceChannelStubRows struct {
 }
 
 func (r *voiceChannelStubRows) Columns() []string { return r.cols }
-func (*voiceChannelStubRows) Close() error       { return nil }
+func (*voiceChannelStubRows) Close() error        { return nil }
 func (r *voiceChannelStubRows) Next(dest []driver.Value) error {
 	if r.done {
 		return io.EOF
