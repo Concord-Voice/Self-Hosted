@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -120,19 +121,28 @@ func runtimeLoginWorks(ctx context.Context, runtimeURL string) bool {
 	return db.PingContext(pingCtx) == nil
 }
 
+// adminPools holds one owner pool per test, so a fixture that calls AdminDB
+// for every statement does not open a pool for each.
+var adminPools sync.Map
+
 // AdminDB opens a pool as the database owner for fixtures that need more than
 // the runtime role may do: TRUNCATE, replica-mode statements, DDL and role
-// changes. The pool closes when the test ends. Call it only from a test that
-// already holds SetupTestDB's lock.
+// changes. The pool is shared by every call of one test and closes when that
+// test ends. Call it only from a test that already holds SetupTestDB's lock.
 func AdminDB(t testing.TB) *sql.DB {
 	t.Helper()
+	if cached, ok := adminPools.Load(t); ok {
+		return cached.(*sql.DB)
+	}
 	db, err := sql.Open("postgres", DatabaseURL())
 	if err != nil {
 		t.Fatalf("testdb: failed to open owner database: %v", err)
 	}
 	db.SetMaxOpenConns(3)
 	db.SetMaxIdleConns(1)
+	adminPools.Store(t, db)
 	t.Cleanup(func() {
+		adminPools.Delete(t)
 		if err := db.Close(); err != nil {
 			t.Errorf("testdb: failed to close owner database: %v", err)
 		}

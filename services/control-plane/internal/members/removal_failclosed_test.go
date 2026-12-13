@@ -13,7 +13,7 @@ import (
 // A fabricated error object could not exercise the handler's classification.
 func failServerMemberDeletes(t *testing.T, ts *testhelpers.TestServer) {
 	t.Helper()
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE OR REPLACE FUNCTION concord_test_fail_member_delete() RETURNS TRIGGER AS $$
 		BEGIN
 			RAISE EXCEPTION 'concord test: forced server_members delete failure';
@@ -21,15 +21,15 @@ func failServerMemberDeletes(t *testing.T, ts *testhelpers.TestServer) {
 		$$ LANGUAGE plpgsql;
 	`)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE TRIGGER concord_test_fail_member_delete_trg
 		BEFORE DELETE ON server_members
 		FOR EACH ROW EXECUTE FUNCTION concord_test_fail_member_delete();
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`DROP TRIGGER IF EXISTS concord_test_fail_member_delete_trg ON server_members`)
-		_, _ = ts.DB.Exec(`DROP FUNCTION IF EXISTS concord_test_fail_member_delete()`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS concord_test_fail_member_delete_trg ON server_members`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS concord_test_fail_member_delete()`)
 	})
 }
 
