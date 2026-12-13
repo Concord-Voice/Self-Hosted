@@ -906,7 +906,7 @@ func TestMove_CrossServerMoveRoleFailsPoolCheck(t *testing.T) {
 	foreignRole := f.ts.CreateTestRole(t, serverB, "ForeignMove", 50, int64(rbac.PermMoveMembers))
 
 	ctx := context.Background()
-	tx, err := f.ts.DB.BeginTx(ctx, nil)
+	tx, err := testhelpers.AdminDB(t).BeginTx(ctx, nil) // replica mode needs the owner
 	require.NoError(t, err)
 	_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = 'replica'`)
 	if err == nil {
