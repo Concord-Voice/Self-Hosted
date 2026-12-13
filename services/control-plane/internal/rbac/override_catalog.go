@@ -74,6 +74,7 @@ func channelScopedManagementCapability() map[string]bool {
 // it does not have.
 func overrideListCapabilities() map[string]bool {
 	caps := channelScopedManagementCapability()
+	caps["voice_any_rank"] = true
 	caps["effective_permissions"] = true
 	return caps
 }
