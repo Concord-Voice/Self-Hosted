@@ -468,6 +468,10 @@ func TestEffectiveOverrides_Channel_TemporaryMoveGrantIsTheUserLayer(t *testing.
 // returns it: drop each any-rank flag (bits 33-35) whose base permission
 // (bits 18-20) is off in that same allow. Written out here, not taken from the
 // package, so the documented expression itself is what the test checks.
+func expandedDeny(deny rbac.Permission) rbac.Permission {
+	return deny | ((deny & (rbac.PermMuteMembers | rbac.PermDeafenMembers | rbac.PermMoveMembers)) << 15)
+}
+
 func liveAllow(allow rbac.Permission) rbac.Permission {
 	return allow &^ (allow & (((^allow >> 18) & 7) << 33))
 }
@@ -513,7 +517,7 @@ type formulaScope struct {
 }
 
 // For every stored row on a voice channel and on a category, with_override ==
-// (without | live) &^ deny, with allow as the list GET returns it, and
+// (without | live) &^ expandedDeny(deny), with allow as the list GET returns it, and
 // without_override equals a value computed here from the seeded roles and
 // rows, so an error the resolver makes in both values still fails. A seeded
 // allow may carry bits 33-35: a flag whose base bit is off beside it is stored
@@ -625,14 +629,14 @@ func checkClientFormula(t *testing.T, sc formulaScope) {
 			roleAllow |= liveAllow(rowOf[h].allow)
 			roleDeny |= rowOf[h].deny
 		}
-		return ((raw | roleAllow) &^ roleDeny) & sc.set
+		return ((raw | roleAllow) &^ expandedDeny(roleDeny)) & sc.set
 	}
 
 	for _, r := range stored {
 		got := sc.effective(f, t, x, r.targetType, r.targetID)
 		assert.False(t, got.ignored, "%s %s", r.targetType, r.targetID)
 		assert.Equal(t, wantWithout(r), got.without, "independent without_override: %s %s", r.targetType, r.targetID)
-		assert.Equal(t, (got.without|liveAllow(r.allow))&^r.deny, got.with, "%s %s", r.targetType, r.targetID)
+		assert.Equal(t, (got.without|liveAllow(r.allow))&^expandedDeny(r.deny), got.with, "%s %s", r.targetType, r.targetID)
 	}
 }
 

@@ -642,7 +642,7 @@ func (h *Handler) ListRoles(c *gin.Context) {
 		return
 	}
 
-	resp := gin.H{"roles": roles}
+	resp := gin.H{"roles": roles, "capabilities": gin.H{"voice_any_rank": true}}
 
 	// Self-scoped: the CALLER's own ceiling only, never another member's. The
 	// route carries RequireMembership so user_id is present; the emptiness
@@ -2051,7 +2051,7 @@ func roleGuardError(ctx context.Context, tx *sql.Tx, serverID string, guardErr e
 // these rows are everything the role confers inside channels. A linked chat's
 // rows are left out: no resolver reads them (#467 I1), so they confer nothing.
 const roleChannelOverrideAllowsQuery = `
-	SELECT o.channel_id, o.allow
+	SELECT o.channel_id, o.allow, o.inactive_any_rank
 	FROM channel_permission_overrides o
 	INNER JOIN channels c ON c.id = o.channel_id
 	WHERE o.target_type = 'role' AND o.target_id = $1 AND c.server_id = $2
@@ -2059,7 +2059,7 @@ const roleChannelOverrideAllowsQuery = `
 	ORDER BY o.channel_id`
 
 // roleChannelConferredBits is what one of a role's channel override rows
-// confers on a member who is given the role: its allow. A deny confers nothing.
+// confers on a member who is given the role: its allow and stored any-rank flags. A deny confers nothing.
 // Bit 62 is left out because AssignRole strips it from every row of the role
 // (stripRoleAdministratorOnServerTx) in the same transaction, before the
 // member_roles INSERT, so the assignment never confers it.
@@ -2071,6 +2071,7 @@ func roleChannelConferredBits(allow Permission) Permission {
 type roleChannelConferral struct {
 	channelID string
 	bits      Permission
+	inactive  Permission
 }
 
 // readRoleChannelConferrals reads, on q, the channels where roleID's override
@@ -2085,12 +2086,12 @@ func readRoleChannelConferrals(ctx context.Context, q rowsQuerier, serverID, rol
 	var out []roleChannelConferral
 	for rows.Next() {
 		var channelID string
-		var allow Permission
-		if err := rows.Scan(&channelID, &allow); err != nil {
+		var allow, inactive Permission
+		if err := rows.Scan(&channelID, &allow, &inactive); err != nil {
 			return nil, fmt.Errorf("scan role channel override: %w", err)
 		}
-		if bits := roleChannelConferredBits(allow); bits != 0 {
-			out = append(out, roleChannelConferral{channelID: channelID, bits: bits})
+		if bits := roleChannelConferredBits(allow); bits != 0 || inactive != 0 {
+			out = append(out, roleChannelConferral{channelID: channelID, bits: bits, inactive: inactive})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -2119,14 +2120,18 @@ func roleChannelConferralChannelIDs(conferrals []roleChannelConferral) []string 
 // 62 a channel override supplies, OwnerPermissions excludes it, and
 // MFAMask.Apply clears it, so a legacy override bit 62 and an unenrolled
 // Administrator on an enforcing server are still compared bitwise.
-func roleChannelConferralsHeld(conferrals []roleChannelConferral, held map[string]Permission) error {
+func roleChannelConferralsHeld(conferrals []roleChannelConferral, held map[string]Permission, includeInactive bool) error {
 	for _, conferral := range conferrals {
 		have := held[conferral.channelID]
 		if have&PermAdministrator != 0 {
 			continue
 		}
 		// A channel missing from held reads as 0 and refuses.
-		if conferral.bits&^have != 0 {
+		required := conferral.bits
+		if includeInactive {
+			required |= conferral.inactive
+		}
+		if required&^have != 0 {
 			return errEscalationDenied
 		}
 	}
@@ -2149,11 +2154,11 @@ func (h *Handler) requireRoleChannelConferralsHeldTx(ctx context.Context, tx *sq
 	if err != nil || len(conferrals) == 0 {
 		return err
 	}
-	held, err := h.resolver.ConferrableChannelPermissionsTx(ctx, tx, serverID, actorID, roleChannelConferralChannelIDs(conferrals))
+	held, includeInactive, err := h.resolver.conferrableChannelPermissions(ctx, tx, serverID, actorID, roleChannelConferralChannelIDs(conferrals))
 	if err != nil {
 		return err
 	}
-	return roleChannelConferralsHeld(conferrals, held)
+	return roleChannelConferralsHeld(conferrals, held, includeInactive)
 }
 
 // preCheckRoleChannelConferrals is requireRoleChannelConferralsHeldTx on the
@@ -2176,12 +2181,12 @@ func (h *Handler) preCheckRoleChannelConferrals(ctx context.Context, serverID, a
 		// authoritative check, as in preCheckRoleMutation.
 		return nil
 	}
-	held, err := h.resolver.conferrableChannelPermissions(ctx, h.db, serverID, actorID, roleChannelConferralChannelIDs(conferrals))
+	held, includeInactive, err := h.resolver.conferrableChannelPermissions(ctx, h.db, serverID, actorID, roleChannelConferralChannelIDs(conferrals))
 	if err != nil {
 		//nolint:nilerr // deliberate: same fail-open rule as the read above.
 		return nil
 	}
-	return roleChannelConferralsHeld(conferrals, held)
+	return roleChannelConferralsHeld(conferrals, held, includeInactive)
 }
 
 // AssignRole assigns a role to a member
