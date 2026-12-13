@@ -7,7 +7,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 // Migrations 000203 and 000204 index admin_audit_log for the admin sign-in
@@ -60,7 +59,7 @@ func TestMigration000203_000204_AreSingleConcurrentStatements(t *testing.T) {
 // internal/admin (TestSignInNoticeQuery_UsesIndexesUnderGenericPlan), which
 // can EXPLAIN the query itself.
 func TestMigration000203_000204_IndexesAreValid(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	t.Cleanup(cleanup)
 
 	for name, def := range map[string]string{

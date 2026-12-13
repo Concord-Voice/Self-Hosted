@@ -396,10 +396,10 @@ func TestVoiceAuthRoomFinalResourceSQLFailureIsUnavailable(t *testing.T) {
 	// The channel preflight only reads channels.server_id. Renaming this column
 	// leaves that read and the family prefix intact, then deterministically fails
 	// the final resource query SELECT id FROM servers. Restore before DB cleanup.
-	_, err := r.db.Exec(`ALTER TABLE servers RENAME COLUMN id TO voice_auth_room_test_id`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE servers RENAME COLUMN id TO voice_auth_room_test_id`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, restoreErr := r.db.Exec(`ALTER TABLE servers RENAME COLUMN voice_auth_room_test_id TO id`)
+		_, restoreErr := ownerPool(t).Exec(`ALTER TABLE servers RENAME COLUMN voice_auth_room_test_id TO id`)
 		require.NoError(t, restoreErr)
 	})
 	var serverID string

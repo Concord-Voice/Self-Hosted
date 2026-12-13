@@ -57,7 +57,7 @@ func migration000214InsertExit(q migrationExecer, origin, gap string) error {
 }
 
 func TestMigration000214_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -91,7 +91,7 @@ func TestMigration000214_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000214_BackfillsOnlyCanceledStripeRows(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -132,7 +132,7 @@ func TestMigration000214_BackfillsOnlyCanceledStripeRows(t *testing.T) {
 }
 
 func TestMigration000214_ExitEvidenceCheck(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	require.NoError(t, migration000214InsertExit(db, "event", "7 days"), "exactly 7 days is inside the exit")
@@ -145,7 +145,7 @@ func TestMigration000214_ExitEvidenceCheck(t *testing.T) {
 }
 
 func TestMigration000214_DecidedAndCompletedChecks(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	require.NoError(t, migration000214Insert(db, "event", "void_post_grace", true), "control")
@@ -166,7 +166,7 @@ func TestMigration000214_DecidedAndCompletedChecks(t *testing.T) {
 }
 
 func TestMigration000214_ColumnChecks(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	const head = `INSERT INTO billing_grace_settlements (stripe_subscription_id, stripe_customer_id, `
@@ -185,7 +185,7 @@ func TestMigration000214_ColumnChecks(t *testing.T) {
 }
 
 func TestMigration000214_DownRefusesDecidedRows(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000214DownSQL(t)
 

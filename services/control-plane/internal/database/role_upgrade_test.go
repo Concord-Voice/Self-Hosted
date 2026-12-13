@@ -36,7 +36,8 @@ var scramVerifierScript, _ = filepath.Abs(filepath.Join("..", "..", "..", "..", 
 // and the roles 000220 creates for it, at cleanup.
 func upgradeDB(t *testing.T) (owner *sql.DB, ownerURL *url.URL, name string) {
 	t.Helper()
-	shared, _ := testdb.SetupTestDB(t)
+	testdb.SetupTestDB(t)
+	shared := testdb.AdminDB(t)
 	var base string
 	require.NoError(t, shared.QueryRow(`SELECT current_database()`).Scan(&base))
 	name = base + "_role_upgrade"

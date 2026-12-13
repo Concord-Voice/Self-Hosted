@@ -8,13 +8,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 // CanRunMigrationsTx is true for a role that can apply migrations here and
 // false for the runtime role, so startup applies or only verifies.
 func TestCanRunMigrations(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	ctx := context.Background()
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)

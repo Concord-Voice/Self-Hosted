@@ -6,11 +6,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 func TestMigration000148To150_GenerationRolloutPhases(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	down134 := migrationReadFile(t, "../../migrations/000150_enforce_dm_block_voice_ejection_generation.down.sql")
@@ -71,7 +70,7 @@ func TestMigration000148To150_GenerationRolloutPhases(t *testing.T) {
 }
 
 func TestMigration000148To150_DownRestoresParentSchema(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	down134 := migrationReadFile(t, "../../migrations/000150_enforce_dm_block_voice_ejection_generation.down.sql")
@@ -109,7 +108,7 @@ func TestMigration000148To150_DownRestoresParentSchema(t *testing.T) {
 }
 
 func TestMigration000148_DownRetainsNonEmptyEvidence(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()

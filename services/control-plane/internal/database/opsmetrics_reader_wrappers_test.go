@@ -22,7 +22,8 @@ import (
 // only, and takes it away again at cleanup.
 func opsMetricsRuntimeDB(t *testing.T) (owner, runtime *sql.DB, reader string) {
 	t.Helper()
-	owner, _ = testdb.SetupTestDB(t)
+	testdb.SetupTestDB(t)
+	owner = testdb.AdminDB(t)
 	ctx := context.Background()
 	var dbName string
 	require.NoError(t, owner.QueryRowContext(ctx, `SELECT current_database()`).Scan(&dbName))

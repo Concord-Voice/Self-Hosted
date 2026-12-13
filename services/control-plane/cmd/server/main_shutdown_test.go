@@ -526,7 +526,9 @@ func TestShutdownOrdering_CleanupBeforePresenceClose(t *testing.T) {
 			int64(rbac.PermAdministrator), int64(rbac.PermViewTextChannels))
 
 		// A second router, with the cleanup enabled, on its own pool.
-		routerDB, err := sql.Open("postgres", testdb.DatabaseURL())
+		runtimeURL, err := testdb.RuntimeDatabaseURL()
+		require.NoError(t, err)
+		routerDB, err := sql.Open("postgres", runtimeURL)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = routerDB.Close() })
 		logs := &testhelpers.SyncBuffer{}

@@ -210,7 +210,7 @@ func TestSignInNotice_CountsAdminctlBootstrap(t *testing.T) {
 
 	username := uniqueAdminUsername("notice-boot")
 	t.Cleanup(func() { removeAdminNamed(t, db, username) })
-	tx, err := db.BeginTx(t.Context(), nil)
+	tx, err := ownerPool(t).BeginTx(t.Context(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`SELECT pg_advisory_xact_lock($1)`, admin.SignInNoticeLockKeyForTest)
@@ -336,7 +336,7 @@ func TestNoticeTransactions_ReadCommittedUnderRepeatableReadDefault(t *testing.T
 		require.Equal(t, 0, requireCounted(t, audit, viewerID))
 
 		createdID := pendingAdminNamed(t, db, uniqueAdminUsername("rr-in-flight"))
-		tx, err := db.BeginTx(t.Context(), nil)
+		tx, err := ownerPool(t).BeginTx(t.Context(), nil)
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback() }()
 		_, err = tx.Exec(`SELECT pg_advisory_xact_lock_shared($1)`, admin.SignInNoticeLockKeyForTest)

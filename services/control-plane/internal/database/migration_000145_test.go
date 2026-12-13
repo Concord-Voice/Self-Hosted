@@ -10,7 +10,7 @@ import (
 )
 
 func TestMigration000145_ParentLockSerializesRevocationInsert(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	conversationID := testhelpers.CreateUser(t, db)
 	ownerID := testhelpers.CreateUser(t, db)
 	_, err := db.Exec(`INSERT INTO dm_conversations (id, created_by) VALUES ($1, $2)`, conversationID, ownerID)

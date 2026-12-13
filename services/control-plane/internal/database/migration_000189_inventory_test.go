@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -168,7 +167,7 @@ func agSortedKeys[V any](m map[string]V) []string {
 }
 
 func TestMigration000189_CredentialColumnsAreAllClassified(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 
 	for _, table := range agSortedKeys(agInventory) {

@@ -96,7 +96,7 @@ func newM220(t *testing.T) *m220Env {
 func newM220Raw(t *testing.T) *m220Env {
 	t.Helper()
 	upSQL, dnSQL := m220Read(t, "up"), m220Read(t, "down")
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	t.Cleanup(func() { migrationRollback(t, tx) })
@@ -183,6 +183,10 @@ func (e *m220Env) setTestLogin() {
 
 func TestMigration000220_RoleAttributes(t *testing.T) {
 	e := newM220(t)
+	// SetupTestDB gives the runtime login role LOGIN for the pool it hands out; the
+	// migration under test leaves it NOLOGIN, so reset it inside this rolled-back
+	// transaction.
+	e.exec(`ALTER ROLE concord_app NOLOGIN PASSWORD NULL`)
 	for _, role := range []string{"concord_rt", "concord_app"} {
 		var super, createDB, createRole, repl, bypass, login bool
 		require.NoError(t, e.row(`SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolcanlogin

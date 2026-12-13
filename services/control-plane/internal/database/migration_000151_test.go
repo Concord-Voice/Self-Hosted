@@ -6,11 +6,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 func TestMigration000151_CredentialEpochVoiceEjectionsContract(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	up := migrationReadFile(t, "../../migrations/000151_add_credential_epoch_voice_ejections.up.sql")

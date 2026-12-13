@@ -265,10 +265,10 @@ func TestPublicFriendCodeAvatar(t *testing.T) {
 // t.Cleanup from the test body, so LIFO runs it before that truncation.
 func breakFriendCodesTable(t *testing.T, ts *testhelpers.TestServer) {
 	t.Helper()
-	_, err := ts.DB.Exec(`ALTER TABLE friend_codes RENAME TO friend_codes_945_broken`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE friend_codes RENAME TO friend_codes_945_broken`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec(`ALTER TABLE friend_codes_945_broken RENAME TO friend_codes`); err != nil {
+		if _, err := ownerPool(t).Exec(`ALTER TABLE friend_codes_945_broken RENAME TO friend_codes`); err != nil {
 			t.Errorf("failed to restore friend_codes: %v", err)
 		}
 	})

@@ -45,13 +45,13 @@ func insertAuditRowJSON(t *testing.T, db *sql.DB, adminID *string, actor, event,
 		raw = b
 	}
 	var id int64
-	require.NoError(t, db.QueryRow(
+	require.NoError(t, ownerPool(t).QueryRow(
 		`INSERT INTO admin_audit_log (ts, admin_id, actor, event_type, result, detail)
 		 VALUES (now() + $1::interval, $2, $3, $4, $5, $6) RETURNING id`,
 		offset, adminID, actor, event, result, raw,
 	).Scan(&id))
 	t.Cleanup(func() {
-		_, err := db.Exec(`DELETE FROM admin_audit_log WHERE id = $1`, id)
+		_, err := ownerPool(t).Exec(`DELETE FROM admin_audit_log WHERE id = $1`, id)
 		assert.NoError(t, err)
 	})
 }
