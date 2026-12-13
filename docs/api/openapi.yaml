@@ -720,6 +720,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PhoneRequestTooLarge'
         '429':
           description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After.
           content:
@@ -12345,6 +12347,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PhoneRequestTooLarge'
         '429':
           description: Local settings, send, or route budget refused the request
           content:
@@ -12421,6 +12425,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PhoneRequestTooLarge'
         '429':
           description: The cooldown or cumulative send budget refused the retry
           content:
@@ -12491,6 +12497,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PhoneRequestTooLarge'
         '429':
           description: Local verification budget or lockout refused the request
           content:
@@ -12537,6 +12545,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '413':
+          $ref: '#/components/responses/PhoneRequestTooLarge'
         '429':
           $ref: '#/components/responses/StepUpAttemptsExhausted'
         '503':
@@ -21812,6 +21822,12 @@ components:
               error_code:
                 type: string
                 enum: [voice_command_queue_full]
+    PhoneRequestTooLarge:
+      description: The request body exceeds 16 KiB.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
     BadRequest:
       description: Validation error
       content:
