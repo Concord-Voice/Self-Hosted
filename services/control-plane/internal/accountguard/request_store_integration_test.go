@@ -423,7 +423,12 @@ func TestRequestStoreCorruptOriginsAndNullCancelClassRefuse(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			f := newRequestFixture(t)
 			id := requestOpenActual(t, f)
-			tx := requestTx(t, f.db)
+			// The DDL cases need the owner; the runtime role cannot ALTER TABLE.
+			corruptDB := f.db
+			if scenario == "unknown-origin" || scenario == "null-proof-class" {
+				corruptDB = testdb.AdminDB(t)
+			}
+			tx := requestTx(t, corruptDB)
 			switch scenario {
 			case "absent-origin":
 				_, err := tx.ExecContext(t.Context(), `DELETE FROM account_pending_request_origins WHERE request_id=$1`, id)
