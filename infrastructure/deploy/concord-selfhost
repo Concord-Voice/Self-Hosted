@@ -5,7 +5,9 @@
 # Actions-pipeline verbs (sync-releases, verify-registration, sudoers-sync, nginx-reload).
 #
 # Usage: ./infrastructure/deploy/concord-selfhost <verb> [args]
-#   Run from the repo root (compose auto-loads ./.env). Migrations auto-run at startup.
+#   Run from the repo root (compose auto-loads ./.env). Before each control-plane
+#   start, `up` runs the migrations as the database owner in a one-shot
+#   control-plane-migrate container; the control plane itself has no DDL (#220).
 #
 # Exit codes: 0 ok | 1 runtime / unknown verb
 set -euo pipefail
@@ -548,11 +550,20 @@ authority_lifecycle() {
   echo "WARNING: the stack's $1 finished, but the account-key authority's did not (see above)" >&2
 }
 
+# db_roles_backfill — one-time move of the owner password out of .env into the
+# 0400 secret files, with a new runtime login password (#220). A finished
+# back-fill changes nothing; see selfhost-db-roles.sh.
+db_roles_backfill() {
+  # shellcheck source=selfhost-db-roles.sh
+  { declare -F selfhost_db_roles_backfill >/dev/null || source "$SCRIPT_DIR/selfhost-db-roles.sh"; } \
+    && selfhost_db_roles_backfill "$PROJECT_ROOT/.env"
+}
+
 # ── Verb dispatch ──────────────────────────────────────────────────────
 
 main() {
   case "${1:-}" in
-    up)         require_security_log_boundary && guarded_ctl rebuild && authority_lifecycle up ;;
+    up)         require_security_log_boundary && db_roles_backfill && guarded_ctl rebuild && authority_lifecycle up ;;
     activity-history-activate)
       shift
       guarded_ctl activity-history-activate "$@"
