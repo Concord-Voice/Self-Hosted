@@ -392,6 +392,11 @@ before running restore at the original install root.
    so also use the recorded prior archive digest to establish that this
    is the exact prior bundle. Restore rotates `JWT_SECRET`, requires all
    other environment bytes to match, and performs its own restart and health check.
+   If the update you are recovering from added the database roles (migrations
+   000220-000221), first run `cp -p .env.pre-db-roles .env` so the environment
+   matches the pre-update backup. After the restore,
+   disable the runtime login as described in
+   [Migrations 000220-000221](selfhost-backup-restore.md#migrations-000220-000221-database-roles).
 
    ```bash
    "$install_root/infrastructure/deploy/concord-selfhost" restore "$prior_backup" --confirm &&

@@ -70,7 +70,7 @@ Run restore in an exclusive maintenance window. Wait for it to finish before run
 - A part is missing, a part is not in the manifest, or a checksum does not match.
 - Its release differs from this install. The release is the git commit in a git checkout, or the content of `VERSION` in an install without git.
 - Its storage mode differs from this install.
-- Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry.
+- Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry. A backup taken before the database-roles update is the one exception; see [Migrations 000220-000221](#migrations-000220-000221-database-roles).
 
 When every check passes, the command:
 
@@ -302,3 +302,40 @@ The triggers act on every writer. If you delete a membership row by hand, first 
 Rolling back 000213 with its down migration is supported, but the rollback discards every kept mute, deafen and timeout. There is no in-place down on a self-host install, because the self-host image ships no `migrate` binary and publishes no Postgres port. Operators who run `cmd/migrate` from the source tree can run the 000213 down. Otherwise, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Stop the control plane before you run the down. The down takes an ACCESS EXCLUSIVE lock on the same five tables, with a 3 s lock timeout, and that lock conflicts with every read. The down drops the four triggers and both tables. If it fails, it leaves the version below 213 recorded dirty with the schema still at 213: force version 213, never the lower version, then run the down again (see the migrations section named above). The roll-back loses every kept mute, deafen and timeout. A member who left while sanctioned rejoins without that sanction, as before 000213. A member who is still in the server or group keeps the flags and the timeout on the membership row.
 
 The 000213 down returns the schema only to the previous migration. An older release cannot boot on a database at a version for which it has no migration file. To start an older release, run the down of every later migration, newest first, back to that release's last migration (`-steps=N`), and follow each migration's own rollback section: the 000210 section, for example, forbids a release before 000210 on a 000210 schema. Otherwise, recover the prior release in a fresh database.
+
+### Migrations 000220-000221 (database roles)
+
+The control plane no longer connects as the database owner. Migration 000220 creates a runtime login role, `concord_app_5b0ffbd3218541ee7a1587fcc6de565a`, that can read and write application data but cannot change the schema. Migration 000221 removes temporary tables, `TRUNCATE`, triggers and sequence updates from its reach. The owner `concord` applies migrations; the runtime serves requests.
+
+The update needs one root step. After you install the new release, `up` refuses and prints `sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets`. Run it once, then run `up` again. It does the following:
+
+1. Copies `.env` byte for byte to `.env.pre-db-roles` (mode 0600). It never overwrites that copy.
+2. Creates `/etc/concord-db/secrets` (mode 0700, owned by root) with `owner-password` (mode 0400, uid 70, read by Postgres) and `owner-pgpass` (mode 0400, uid 10006, read by the one-shot migration container).
+3. Writes the fixed value `owner-password-in-secret-file` in place of `POSTGRES_PASSWORD` in `.env`, and adds one new random `POSTGRES_APP_PASSWORD`.
+
+The owner password does not change. `up` then applies 000220 and 000221 as the owner and sets the runtime role's password. A second `up` prints `login unchanged` and applies nothing.
+
+Check the result:
+
+```bash
+docker compose … exec postgres psql -U concord -d concord -c '\du concord_app_*'
+```
+
+The runtime role has no `Superuser`, `Create role`, `Create DB`, `Replication` or `Bypass RLS` attribute. A `CREATE TABLE` as that role fails with `42501`.
+
+Every restore runs as root, for a backup taken before or after the update: `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`. Restore reads `owner-password` itself. A backup taken before the update has no `POSTGRES_APP_PASSWORD`, so restore accepts it on the upgraded release as an exception to the environment rule in [Restore](#restore), when all of these hold:
+
+- the archived `POSTGRES_PASSWORD` equals `owner-password`;
+- the current `.env` holds the marker and exactly one `POSTGRES_APP_PASSWORD=` line with 64 hex digits, not in an `export` form;
+- nothing else differs outside `JWT_SECRET`.
+
+Restore keeps the current `POSTGRES_PASSWORD` and `POSTGRES_APP_PASSWORD` lines. It refuses an archive whose owner password differs, and an archive that has `POSTGRES_APP_PASSWORD` when the current `.env` does not.
+
+To roll back to the previous release:
+
+1. Check out or install the previous release.
+2. Run `cp -p .env.pre-db-roles .env`.
+3. Restore a backup taken before the update with that release's restore.
+4. As the owner, run `ALTER ROLE concord_app_5b0ffbd3218541ee7a1587fcc6de565a NOLOGIN PASSWORD NULL;` through `docker compose … exec postgres psql -U concord -d concord`.
+
+Delete `.env.pre-db-roles` once you no longer need to roll back or to restore a backup taken before the update. Keep `/etc/concord-db/secrets` for as long as the install runs.
