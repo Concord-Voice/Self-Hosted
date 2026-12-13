@@ -207,7 +207,7 @@ func TestRetentionRejectsInvalidLimitAndUnavailableDependencies(t *testing.T) {
 func retentionTransportCleanup(t *testing.T, db *sql.DB) {
 	t.Helper()
 	t.Cleanup(func() {
-		_, err := testdb.ExecReplica(db, `TRUNCATE voice_auth_room_bindings,voice_auth_connections,voice_auth_room_closures,voice_auth_connection_closures,voice_auth_boot_fences CASCADE`)
+		_, err := testdb.ExecReplica(testdb.AdminDB(t), `TRUNCATE voice_auth_room_bindings,voice_auth_connections,voice_auth_room_closures,voice_auth_connection_closures,voice_auth_boot_fences CASCADE`)
 		require.NoError(t, err)
 	})
 }

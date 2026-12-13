@@ -34,7 +34,7 @@ func newFamilyHTTPFixture(t *testing.T) familyHTTPFixture {
 	rc := redistest.Client(t)
 	require.NoError(t, redistest.Reset(t.Context(), rc))
 	t.Cleanup(func() {
-		_, err := testdb.ExecReplica(db, `TRUNCATE login_family_rollout, login_family_revocations, login_families, login_family_sids CASCADE`)
+		_, err := testdb.ExecReplica(testdb.AdminDB(t), `TRUNCATE login_family_rollout, login_family_revocations, login_families, login_family_sids CASCADE`)
 		require.NoError(t, err)
 		_, err = db.Exec(`INSERT INTO login_family_rollout(id) VALUES (true)`)
 		require.NoError(t, err)
