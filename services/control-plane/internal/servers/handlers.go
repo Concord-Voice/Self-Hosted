@@ -1022,8 +1022,7 @@ func parseServerTagRequest(raw json.RawMessage) (parsedServerTag, *mediaRefusal)
 }
 
 const updateServerSQL = `
-	UPDATE servers
-	SET name = $1,
+	UPDATE servers SET name = $1,
 		updated_at = NOW(),
 		icon_url = CASE WHEN $2 THEN $3::text ELSE icon_url END,
 		banner_url = CASE WHEN $4 THEN $5::text ELSE banner_url END,
