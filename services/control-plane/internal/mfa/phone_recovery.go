@@ -259,6 +259,27 @@ func recoveryInlineAlternativeSatisfied(proved, required []string) bool {
 	return false
 }
 
+// The user and deployment are locked by check. Recover only an approval for
+// the same signed recovery challenge. Recording and issuing independently
+// revalidate the operation under their own locks before they can use it.
+func (p *PhoneOperations) approvedRecoveryTx(ctx context.Context, tx *sql.Tx, r phoneCheckRequest) (PhoneProof, error) {
+	proof := PhoneProof{UserID: r.userID, Purpose: PhonePurposeRecovery, ChallengeJTI: r.challengeJTI, CredentialEpoch: r.credentialEpoch}
+	err := tx.QueryRowContext(ctx, `SELECT o.operation_id, o.factor_id, o.factor_revision
+		FROM phone_mfa_operations o
+		JOIN mfa_recovery_phone_proofs r ON r.recovery_jti=o.challenge_jti AND r.user_id=o.user_id
+			AND r.credential_epoch=o.credential_epoch AND r.factor_id=o.factor_id AND r.factor_revision=o.factor_revision
+		WHERE o.user_id=$1 AND o.challenge_jti=$2 AND o.credential_epoch=$3 AND o.provider_generation=$4
+			AND o.purpose='recovery_challenge' AND o.state='approved' AND o.dispatch_state='completed'
+			AND o.expires_at>clock_timestamp() AND r.expires_at>clock_timestamp()
+			AND r.email_proved_at IS NOT NULL AND r.consumed_at IS NULL
+			AND (r.operation_id IS NULL OR r.operation_id=o.operation_id)`,
+		r.userID, r.challengeJTI, r.credentialEpoch, p.generationID).Scan(&proof.OperationID, &proof.FactorID, &proof.FactorRevision)
+	if err != nil {
+		return PhoneProof{}, phoneLookupErr(err)
+	}
+	return proof, nil
+}
+
 // RecordRecoveryPhoneProofTx converts a local, provider-approved recovery
 // operation into only the phone leg of a composite recovery proof. Provider
 // approval itself never mints recovery authority.
@@ -288,9 +309,12 @@ func (p *PhoneOperations) RecordRecoveryPhoneProofTx(ctx context.Context, tx *sq
 	if err := p.validateRecoveryOperationTx(ctx, tx, proof, "approved"); err != nil {
 		return err
 	}
+	// A later token transaction may have rolled back after this leg committed.
+	// Never replace a different operation or refresh the original proof time.
 	result, err := tx.ExecContext(ctx, `UPDATE mfa_recovery_phone_proofs
-		SET operation_id = $1::uuid, phone_proved_at = clock_timestamp(), updated_at = clock_timestamp()
-		WHERE recovery_jti = $2 AND user_id = $3 AND phone_proved_at IS NULL AND consumed_at IS NULL`,
+		SET operation_id = $1::uuid, phone_proved_at = COALESCE(phone_proved_at, clock_timestamp()), updated_at = clock_timestamp()
+		WHERE recovery_jti = $2 AND user_id = $3 AND consumed_at IS NULL AND expires_at > clock_timestamp()
+			AND ((operation_id IS NULL AND phone_proved_at IS NULL) OR operation_id = $1::uuid)`,
 		proof.OperationID, proof.ChallengeJTI, proof.UserID)
 	if err != nil {
 		return fmt.Errorf("%w: record phone recovery proof: %w", auth.ErrRecoveryPolicyUnavailable, err)

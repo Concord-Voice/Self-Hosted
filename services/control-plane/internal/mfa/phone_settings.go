@@ -300,15 +300,22 @@ func (h *Handler) PhoneEnrollmentRetry(c *gin.Context) {
 	h.writePhoneOperation(c, http.StatusAccepted, operation, requirement.required)
 }
 
+func bindPhoneVerification(c *gin.Context, req *phoneVerificationRequest) bool {
+	if !bindPhoneJSON(c, req, false) {
+		return false
+	}
+	if req.EnrollmentID == "" || req.Code == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Enrollment ID and verification code are required"})
+		return false
+	}
+	return true
+}
+
 // PhoneEnrollmentVerify checks Verify before opening the local write
 // transaction; provider I/O must never run while the users row is locked.
 func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 	var req phoneVerificationRequest
-	if !bindPhoneJSON(c, &req, false) {
-		return
-	}
-	if req.EnrollmentID == "" || req.Code == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Enrollment ID and verification code are required"})
+	if !bindPhoneVerification(c, &req) {
 		return
 	}
 	phone, ok := h.phoneEnrollmentOperations(c)

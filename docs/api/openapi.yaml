@@ -740,7 +740,11 @@ paths:
       description: 'Validate a TOTP, backup code, WebAuthn assertion, email code, or a phone verification code against an MFA challenge
         token issued at login or after recovery email verification.
 
-        Identity and completion kind come from the signed challenge token (single-use). A `sso_link`
+        Identity and completion kind come from the signed challenge. It can complete only once.
+        For compound recovery, keep the same unexpired token across proof steps. If a local failure
+        interrupts phone recovery after approval, repeat the original sms verification request.
+        A saved approval is usable only for that challenge. The server rechecks proof, expiry and
+        policy without a new provider check or delivery. A `sso_link`
         challenge consumes its pending provider identity before the locked final transaction; missing,
         expired, malformed and replayed pending records cannot complete ordinary login. Per-user lockout after 5 failed attempts
         (15 minutes).
@@ -762,6 +766,8 @@ paths:
             an SSO-link challenge returns access and refresh credentials only after the identity and
             session commit. Both successful session branches set the refresh cookie.
 
+            A partial recovery_challenge returns verified and mfa_required set to true. Provide the
+            remaining factor on the same challenge. No token or session is issued at this step.
             A hardened recovery_challenge returns the recovery_token and recovery key metadata described
             by /auth/recovery/verify-code only after the email proof and its required phone proof
             (and any reserved TOTP/backup-code or WebAuthn proof) succeed. Recovery challenges never issue login sessions. Other purposes return a
@@ -810,6 +816,20 @@ paths:
                       type: string
                       format: uuid
                     remember_me:
+                      type: boolean
+                      enum: [true]
+                - type: object
+                  description: Partial recovery proof accepted. Another factor is required.
+                  additionalProperties: false
+                  required: [verified, purpose, mfa_required]
+                  properties:
+                    verified:
+                      type: boolean
+                      enum: [true]
+                    purpose:
+                      type: string
+                      enum: [recovery_challenge]
+                    mfa_required:
                       type: boolean
                       enum: [true]
                 - type: object
@@ -893,7 +913,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '500':
-          description: A dependency failed. Before the code is judged (reuse marker, lockout, remember-me state, recovery-only methods, attempt count) nothing is spent and a right code answers like a wrong one, so retry while the challenge is valid. After an accepted code (the challenge claim, session issuance, the MFA-upgrade bypass) the challenge and the code are spent; start again.
+          description: >-
+            A dependency failed. Before verification, retry while the challenge is valid.
+            For a saved recovery phone approval, repeat the original verification request
+            on the same unexpired challenge. For a spent login or upgrade challenge, start again.
           content:
             application/json:
               schema:
@@ -901,9 +924,10 @@ paths:
         '503':
           description: >-
             Recovery completion is unavailable, could not confirm current policy
-            or could not commit. No recovery token was issued. This status also
-            applies when SSO-link pending state is unavailable after accepted MFA.
-            Restart the affected flow once the service is available.
+            or could not commit. No recovery token was issued. After service is restored,
+            an unconsumed phone approval can resume on the same unexpired recovery challenge.
+            Otherwise start recovery again. For unavailable SSO-link state after accepted MFA,
+            restart the SSO-link flow.
           content:
             application/json:
               schema:

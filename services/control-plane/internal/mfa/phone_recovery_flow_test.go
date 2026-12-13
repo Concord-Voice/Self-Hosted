@@ -20,6 +20,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/devicerecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -39,6 +40,162 @@ const (
 	phoneRecoverySocialPath     = "/api/v1/auth/recovery/social-request"
 	phoneRecoveryTestCode       = "764321"
 )
+
+// A successful provider check commits before the local proof and token transactions.
+func interruptedPhoneRecovery(t *testing.T, fragment string, reserveTOTP bool) (*testhelpers.TestServer, *recordingPhoneProvider, testhelpers.TestUser, string, string) {
+	t.Helper()
+	ts, hook, provider, user, secret := phoneHandlerFaultFixture(t)
+	id := phoneHandlerFaultEnroll(t, ts, user, secret)
+	require.Equal(t, http.StatusOK, verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", ""))
+	reserved := []string{}
+	if reserveTOTP {
+		reserved = append(reserved, "totp")
+	}
+	_, err := ts.DB.Exec(`UPDATE users SET recovery_hardened = TRUE, recovery_only_methods = $1 WHERE id = $2`, pqTextArray(reserved), user.ID)
+	require.NoError(t, err)
+	challenge := phoneRecoveryChallenge(t, ts, user)
+	sent := ts.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath, map[string]string{
+		"mfa_challenge_token": challenge, "route": "text",
+	}, nil)
+	require.Equal(t, http.StatusAccepted, sent.Code, sent.Body.String())
+	hook.Arm([]string{fragment}, nil, stmthook.ErrInjected)
+	failed := verifyRecoveryPhone(ts, challenge, phoneRecoveryTestCode)
+	seen, err := hook.Report()
+	require.NoError(t, err)
+	require.Equal(t, 1, seen)
+	require.Contains(t, []int{http.StatusInternalServerError, http.StatusServiceUnavailable}, failed.Code, failed.Body.String())
+	require.NotContains(t, failed.Body.String(), "recovery_token")
+	var state string
+	require.NoError(t, ts.DB.QueryRow(`SELECT state FROM phone_mfa_operations WHERE user_id=$1 AND purpose='recovery_challenge'`, user.ID).Scan(&state))
+	require.Equal(t, "approved", state)
+	return ts, provider, user, secret, challenge
+}
+
+func verifyRecoveryPhone(ts *testhelpers.TestServer, challenge, code string) *httptest.ResponseRecorder {
+	return ts.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]string{
+		"mfa_challenge_token": challenge, "method": "sms", "code": code,
+	}, nil)
+}
+
+func TestPhoneRecoveryResumeAfterLocalFailure(t *testing.T) {
+	for _, tc := range []struct{ name, fragment string }{
+		{"record phone proof", "SET operation_id = $1::uuid, phone_proved_at"},
+		{"check readiness", "email_proved_at IS NOT NULL, phone_proved_at IS NOT NULL"},
+		{"consume operation", "SET state = 'consumed', consumed_at"},
+		{"consume proof", "SET consumed_at = clock_timestamp(), expires_at = $3, updated_at"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, provider, _, _, challenge := interruptedPhoneRecovery(t, tc.fragment, false)
+			retry := verifyRecoveryPhone(ts, challenge, phoneRecoveryTestCode)
+			require.Equal(t, http.StatusOK, retry.Code, retry.Body.String())
+			var response map[string]any
+			testhelpers.ParseJSON(t, retry, &response)
+			require.NotEmpty(t, response["recovery_token"])
+			require.NotContains(t, response, "access_token")
+			replay := verifyRecoveryPhone(ts, challenge, phoneRecoveryTestCode)
+			require.NotEqual(t, http.StatusOK, replay.Code)
+			require.NotContains(t, replay.Body.String(), "recovery_token")
+			starts, checks := provider.callCounts()
+			require.Equal(t, 2, starts)
+			require.Equal(t, 2, checks)
+		})
+	}
+}
+
+func TestPhoneRecoveryResumeRejectsDifferentChallengeAndMalformedCode(t *testing.T) {
+	ts, provider, user, _, challenge := interruptedPhoneRecovery(t, "SET state = 'consumed', consumed_at", false)
+	other := phoneRecoveryChallenge(t, ts, user)
+	require.NotEqual(t, challenge, other)
+	for _, req := range []struct{ token, code string }{{other, phoneRecoveryTestCode}, {challenge, "!"}} {
+		resp := verifyRecoveryPhone(ts, req.token, req.code)
+		require.NotEqual(t, http.StatusOK, resp.Code)
+		require.NotContains(t, resp.Body.String(), "recovery_token")
+	}
+	require.Equal(t, http.StatusOK, verifyRecoveryPhone(ts, challenge, phoneRecoveryTestCode).Code)
+	starts, checks := provider.callCounts()
+	require.Equal(t, 2, starts)
+	require.Equal(t, 2, checks)
+}
+
+func TestPhoneRecoveryResumeRevalidatesProof(t *testing.T) {
+	for _, tc := range []struct{ name, change string }{
+		{"expired operation", `UPDATE phone_mfa_operations SET created_at=clock_timestamp()-interval '6 minutes',
+			expires_at=clock_timestamp()-interval '1 second' WHERE user_id=$1 AND purpose='recovery_challenge'`},
+		{"expired email proof", `UPDATE mfa_recovery_phone_proofs SET created_at=clock_timestamp()-interval '6 minutes',
+			expires_at=clock_timestamp()-interval '1 second' WHERE user_id=$1`},
+		{"email changed", `UPDATE users SET email='changed-recovery@example.test' WHERE id=$1`},
+		{"consent changed", `UPDATE user_mfa_phone_factors SET consent_version='obsolete' WHERE user_id=$1`},
+		{"provider no longer approved", `UPDATE phone_mfa_challenges SET provider_state='expired'
+			WHERE operation_id IN (SELECT operation_id FROM phone_mfa_operations WHERE user_id=$1 AND purpose='recovery_challenge')`},
+		{"new inline requirement", `UPDATE users SET recovery_only_methods=ARRAY['totp'] WHERE id=$1`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, provider, user, _, challenge := interruptedPhoneRecovery(t, "SET state = 'consumed', consumed_at", false)
+			res, err := ts.DB.Exec(tc.change, user.ID)
+			require.NoError(t, err)
+			n, err := res.RowsAffected()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, n)
+			retry := verifyRecoveryPhone(ts, challenge, phoneRecoveryTestCode)
+			require.NotContains(t, retry.Body.String(), "recovery_token")
+			var consumed bool
+			require.NoError(t, ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM mfa_recovery_phone_proofs WHERE user_id=$1 AND consumed_at IS NOT NULL)`, user.ID).Scan(&consumed))
+			require.False(t, consumed)
+			starts, checks := provider.callCounts()
+			require.Equal(t, 2, starts)
+			require.Equal(t, 2, checks)
+		})
+	}
+}
+
+func TestPhoneRecoveryResumePreservesInlineRequirementAndDeadline(t *testing.T) {
+	ts, _, user, secret, challenge := interruptedPhoneRecovery(t, "SET operation_id = $1::uuid, phone_proved_at", true)
+	var original struct{ proved, expires time.Time }
+	for i := 0; i < 2; i++ {
+		partial := verifyRecoveryPhone(ts, challenge, phoneRecoveryTestCode)
+		require.Equal(t, http.StatusOK, partial.Code, partial.Body.String())
+		require.JSONEq(t, `{"verified":true,"purpose":"recovery_challenge","mfa_required":true}`, partial.Body.String())
+		var proved, expires time.Time
+		require.NoError(t, ts.DB.QueryRow(`SELECT phone_proved_at, expires_at FROM mfa_recovery_phone_proofs WHERE user_id=$1`, user.ID).Scan(&proved, &expires))
+		if i == 0 {
+			original.proved, original.expires = proved, expires
+		}
+		require.Equal(t, original.proved, proved)
+		require.Equal(t, original.expires, expires)
+	}
+	done := ts.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]string{
+		"mfa_challenge_token": challenge, "method": "totp", "code": phoneHandlerFaultCode(t, secret, true),
+	}, nil)
+	require.Equal(t, http.StatusOK, done.Code, done.Body.String())
+	require.Contains(t, done.Body.String(), "recovery_token")
+}
+
+func TestPhoneRecoveryResumeConsumesOnce(t *testing.T) {
+	ts, provider, _, _, challenge := interruptedPhoneRecovery(t, "SET state = 'consumed', consumed_at", false)
+	start := make(chan struct{})
+	results := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		go func() {
+			<-start
+			results <- verifyRecoveryPhone(ts, challenge, phoneRecoveryTestCode)
+		}()
+	}
+	close(start)
+	successes := 0
+	for range 2 {
+		response := <-results
+		if response.Code == http.StatusOK {
+			require.Contains(t, response.Body.String(), "recovery_token")
+			successes++
+		} else {
+			require.NotContains(t, response.Body.String(), "recovery_token")
+		}
+	}
+	require.Equal(t, 1, successes)
+	starts, checks := provider.callCounts()
+	require.Equal(t, 2, starts)
+	require.Equal(t, 2, checks)
+}
 
 // TestPhoneRecoveryDefaultHardenedRequiresEmailAndPhone proves the default
 // hardened setting becomes a compound recovery ceremony only after a phone is

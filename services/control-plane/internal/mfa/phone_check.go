@@ -17,7 +17,6 @@ import (
 var phoneVerificationCode = regexp.MustCompile(`^[A-Za-z0-9]{4,10}$`)
 
 // Only the settings transaction may look for a previously approved enrollment.
-// Ordinary code checks still reject an operation with no pending challenge.
 var errNoPendingEnrollment = fmt.Errorf("no pending phone enrollment: %w", ErrPhoneMFAInvalid)
 
 type phoneCheckRequest struct {
@@ -63,6 +62,19 @@ func (p *PhoneOperations) CheckChallenge(ctx context.Context, r PhoneChallengeCh
 		credentialEpoch: r.CredentialEpoch,
 		code:            r.Code,
 	})
+}
+
+// A missing pending operation is the only point where a saved approval may
+// be considered. A login, rejected code or uncertain provider call cannot resume.
+func (p *PhoneOperations) noPendingCheckTx(ctx context.Context, tx *sql.Tx, request phoneCheckRequest) (PhoneProof, error) {
+	switch request.purpose {
+	case PhonePurposeEnrollment:
+		return PhoneProof{}, errNoPendingEnrollment
+	case PhonePurposeRecovery:
+		return p.approvedRecoveryTx(ctx, tx, request)
+	default:
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
 }
 
 func (p *PhoneOperations) check(ctx context.Context, request phoneCheckRequest) (PhoneProof, error) {
@@ -118,10 +130,7 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
  FOR UPDATE OF o`
 	if err := tx.QueryRowContext(ctx, readOperation, request.userID, request.purpose, request.credentialEpoch, p.generationID, request.challengeJTI, request.operationID, request.sessionID).Scan(&id, &factorID, &factorRevision, &digest, &ciphertext, &nonce, &keyVersion, &providerSID, pq.Array(&sentRoutes), &attempts, &deadline); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			if request.purpose == PhonePurposeEnrollment {
-				return PhoneProof{}, errNoPendingEnrollment
-			}
-			return PhoneProof{}, ErrPhoneMFAInvalid
+			return p.noPendingCheckTx(ctx, tx, request)
 		}
 		return PhoneProof{}, fmt.Errorf("lock phone verification: %w", err)
 	}

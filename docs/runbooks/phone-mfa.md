@@ -40,7 +40,8 @@ PHONE_MFA_CONSENT_VERSION. Record a new version before changing its meaning.
 
 ## Enable
 
-1. Deploy the version containing the phone-MFA schema and readers with
+1. Apply the phone schema (222) and lookup indexes (223–226) in version order.
+   Deploy the version containing the phone-MFA schema and readers with
    PHONE_MFA_ENABLED=false. Let every older control-plane replica drain before
    enabling phone enrollment.
 2. Confirm normal SMTP registration and email MFA still work.
@@ -140,9 +141,14 @@ existing login or SSO continuation. During hardened recovery it records only a
 phone proof: when another required proof remains, the response is `200
 {"verified":true,"purpose":"recovery_challenge","mfa_required":true}`;
 only the complete email-plus-phone ceremony can return recovery authority.
-If the recovery handler is unavailable after the final proof, the server returns
-HTTP 503 without a recovery token. Restore the recovery service and start
-a new recovery request.
+Keep the original challenge token for the remaining proof. If a local error
+interrupts recovery after phone approval, repeat the original `sms` verification
+request on that same unexpired challenge. A missing recovery handler returns
+HTTP 503 without a recovery token. Restore it before retrying. The server
+rechecks the saved approval, the current account and factor, and all required
+proofs without contacting Twilio again. A retry cannot extend the deadline
+or issue a second token. A spent or expired challenge requires a new recovery
+request. An existing destination quarantine can still delay a new send.
 
 An enabled configuration with a missing, malformed, or unsafe value stops
 startup with the setting name. When phone MFA is disabled, startup ignores
@@ -259,7 +265,9 @@ read the legacy Redis SMS state and can conflict with durable phone-factor state
 Before booting an older binary against this database, remove phone factors
 through authenticated step-up, allow phone and recovery operations to expire,
 verify a compatible sign-in and recovery path for every affected account, and
-follow the release-specific database rollback procedure. The rollback refuses
+follow the release-specific database rollback procedure. Roll back the lookup
+indexes in reverse order (226 through 223) before the schema. Run each concurrent
+index migration separately outside a transaction block. Migration 222 refuses
 to discard live factors, pending phone or recovery-proof authority, retained
 consent receipts, or an unexpired destination-fence quarantine; drain those
 states before retrying it. Keep the additive schema while compatible readers

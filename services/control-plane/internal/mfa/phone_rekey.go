@@ -16,9 +16,8 @@ type PhoneRekeyFailure struct {
 }
 
 // PhoneRekeyResult summarizes a pass over enabled, verified phone factors.
-// SchemaAvailable is false only on a database predating phone-MFA migration
-// 000217; this lets the established mfa-rekey command remain usable during a
-// rolling schema upgrade.
+// SchemaAvailable is false only on databases predating the phone schema.
+// The mfa-rekey command remains usable during a rolling schema upgrade.
 type PhoneRekeyResult struct {
 	SchemaAvailable bool
 	Scanned         int
