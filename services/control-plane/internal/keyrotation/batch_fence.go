@@ -61,10 +61,9 @@ func RecordKeyRevocationsAndPurgeUsersBatchTx(
 		return result, err
 	}
 
-	byChannel := make(map[string]Rotation, len(revocations))
-	if err := recordIncompleteBatchTx(
-		ctx, tx, canDistribute, revocations, incomplete, reason, actorID, byChannel, result.Skipped,
-	); err != nil {
+	byChannel, skipped, err := recordIncompleteBatchTx(ctx, tx, canDistribute, revocations, incomplete, reason, actorID)
+	result.Skipped = skipped
+	if err != nil {
 		return result, err
 	}
 	complete := completeBatchRevocations(revocations, incomplete, result.Skipped)
@@ -85,7 +84,8 @@ func batchChannelIDs(revocations []BatchRevocation) []string {
 
 // recordIncompleteBatchTx rotates each incomplete channel through the
 // per-channel path, in the given order, skipping a channel an earlier rotation
-// deleted, and adds every other channel a rotation deleted to skipped.
+// deleted. It returns the rotations by channel and the set of every other
+// channel a rotation deleted.
 func recordIncompleteBatchTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -93,9 +93,9 @@ func recordIncompleteBatchTx(
 	revocations []BatchRevocation,
 	incomplete map[string]struct{},
 	reason, actorID string,
-	byChannel map[string]Rotation,
-	skipped map[string]struct{},
-) error {
+) (map[string]Rotation, map[string]struct{}, error) {
+	byChannel := make(map[string]Rotation, len(revocations))
+	skipped := make(map[string]struct{})
 	for _, revocation := range revocations {
 		if !isIncompleteAndLive(revocation.ChannelID, incomplete, skipped) {
 			continue
@@ -104,12 +104,12 @@ func recordIncompleteBatchTx(
 			ctx, tx, canDistribute, revocation.ChannelID, reason, actorID, revocation.PurgeUserIDs,
 		)
 		if err != nil {
-			return err
+			return byChannel, skipped, err
 		}
 		byChannel[revocation.ChannelID] = *rotation
 		markDeletedChannelsSkipped(revocation.ChannelID, rotation.DeletedChannelIDs, skipped)
 	}
-	return nil
+	return byChannel, skipped, nil
 }
 
 func isIncompleteAndLive(channelID string, incomplete, skipped map[string]struct{}) bool {
