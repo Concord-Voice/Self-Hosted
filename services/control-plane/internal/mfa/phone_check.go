@@ -16,6 +16,10 @@ import (
 
 var phoneVerificationCode = regexp.MustCompile(`^[A-Za-z0-9]{4,10}$`)
 
+// Only the settings transaction may look for a previously approved enrollment.
+// Ordinary code checks still reject an operation with no pending challenge.
+var errNoPendingEnrollment = fmt.Errorf("no pending phone enrollment: %w", ErrPhoneMFAInvalid)
+
 type phoneCheckRequest struct {
 	userID          string
 	challengeJTI    string
@@ -34,7 +38,7 @@ type pendingPhoneCheckResult struct {
 
 // CheckEnrollment checks a candidate in its original settings session.
 func (p *PhoneOperations) CheckEnrollment(ctx context.Context, r PhoneEnrollmentCheck) (PhoneProof, error) {
-	if _, err := uuid.Parse(r.OperationID); err != nil || r.SessionID == "" {
+	if id, err := uuid.Parse(r.OperationID); err != nil || id.String() != r.OperationID || r.SessionID == "" {
 		return PhoneProof{}, ErrPhoneMFAInvalid
 	}
 	return p.check(ctx, phoneCheckRequest{
@@ -114,6 +118,9 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
  FOR UPDATE OF o`
 	if err := tx.QueryRowContext(ctx, readOperation, request.userID, request.purpose, request.credentialEpoch, p.generationID, request.challengeJTI, request.operationID, request.sessionID).Scan(&id, &factorID, &factorRevision, &digest, &ciphertext, &nonce, &keyVersion, &providerSID, pq.Array(&sentRoutes), &attempts, &deadline); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if request.purpose == PhonePurposeEnrollment {
+				return PhoneProof{}, errNoPendingEnrollment
+			}
 			return PhoneProof{}, ErrPhoneMFAInvalid
 		}
 		return PhoneProof{}, fmt.Errorf("lock phone verification: %w", err)

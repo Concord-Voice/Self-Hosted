@@ -338,14 +338,16 @@ func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 			return
 		}
 	}
-	proof, err := phone.CheckEnrollment(ctx, PhoneEnrollmentCheck{
+	check := PhoneEnrollmentCheck{
 		UserID:          userID,
 		SessionID:       sessionID,
 		CredentialEpoch: credentialEpoch,
 		OperationID:     req.EnrollmentID,
 		Code:            req.Code,
-	})
-	if h.writePhoneOperationError(c, err) {
+	}
+	proof, err := phone.CheckEnrollment(ctx, check)
+	resume := errors.Is(err, errNoPendingEnrollment)
+	if !resume && h.writePhoneOperationError(c, err) {
 		return
 	}
 
@@ -378,8 +380,13 @@ func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 		}
 		return
 	}
-	if err := phone.CompleteEnrollmentTx(ctx, tx, proof); err != nil {
-		h.failMFAFactorWrite(c, "Failed to complete phone enrollment", errMsgFailedActivateMFA, err)
+	if resume {
+		proof, err = phone.approvedEnrollmentTx(ctx, tx, check)
+		if h.writePhoneOperationError(c, err) {
+			return
+		}
+	}
+	if h.writePhoneOperationError(c, phone.CompleteEnrollmentTx(ctx, tx, proof, sessionID)) {
 		return
 	}
 	if err := h.syncMFAFlagsTx(ctx, tx, userID, emailSmsState{known: true, email: emailEnabled, sms: true}); err != nil {

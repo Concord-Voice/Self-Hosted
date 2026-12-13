@@ -10,10 +10,29 @@ import (
 	"github.com/lib/pq"
 )
 
+// approvedEnrollmentTx recovers the revision after a provider approval survived
+// a failed activation. The caller holds the owner lock and has rechecked email.
+// CompleteEnrollmentTx locks and consumes the approval in this same transaction.
+func (p *PhoneOperations) approvedEnrollmentTx(ctx context.Context, tx *sql.Tx, r PhoneEnrollmentCheck) (PhoneProof, error) {
+	var revision string
+	err := tx.QueryRowContext(ctx, `SELECT factor_revision FROM phone_mfa_operations
+		WHERE operation_id=$1 AND user_id=$2 AND auth_session_id=$3 AND credential_epoch=$4
+			AND purpose='enrollment' AND state='approved' AND dispatch_state='completed'
+			AND provider_generation=$5 AND consent_version=$6 AND expires_at>clock_timestamp()`,
+		r.OperationID, r.UserID, r.SessionID, r.CredentialEpoch, p.generationID, p.phone.ConsentVersion).Scan(&revision)
+	if err != nil {
+		return PhoneProof{}, phoneLookupErr(err)
+	}
+	return PhoneProof{
+		OperationID: r.OperationID, UserID: r.UserID, CredentialEpoch: r.CredentialEpoch,
+		Purpose: PhonePurposeEnrollment, FactorID: r.OperationID, FactorRevision: revision,
+	}, nil
+}
+
 // CompleteEnrollmentTx runs on the settings transaction after its users lock
 // and email-proof check. The old contact remains usable until this commits.
-func (p *PhoneOperations) CompleteEnrollmentTx(ctx context.Context, tx *sql.Tx, proof PhoneProof) error {
-	if tx == nil || proof.Purpose != PhonePurposeEnrollment || proof.OperationID == "" || proof.UserID == "" {
+func (p *PhoneOperations) CompleteEnrollmentTx(ctx context.Context, tx *sql.Tx, proof PhoneProof, sessionID string) error {
+	if tx == nil || proof.Purpose != PhonePurposeEnrollment || proof.OperationID == "" || proof.UserID == "" || sessionID == "" {
 		return ErrPhoneMFAInvalid
 	}
 	if err := p.generationActiveTx(ctx, tx); err != nil {
@@ -28,14 +47,14 @@ func (p *PhoneOperations) CompleteEnrollmentTx(ctx context.Context, tx *sql.Tx, 
 		WHERE o.operation_id=$1 AND o.user_id=$2 AND o.factor_revision=$3 AND o.purpose='enrollment'
 			AND o.consent_version=$4 AND o.provider_generation=$5 AND o.state='approved' AND o.dispatch_state='completed'
 			AND o.credential_epoch=$6 AND o.credential_epoch=COALESCE(u.credential_epoch,'') AND o.expires_at>clock_timestamp()
-			AND c.provider_generation=o.provider_generation
+			AND o.auth_session_id=$7 AND c.provider_generation=o.provider_generation
 			AND EXISTS (SELECT 1 FROM login_family_sids s
 				JOIN login_families lf ON lf.family_id=s.family_id AND lf.user_id=s.user_id
 				WHERE s.sid::text=COALESCE(o.auth_session_id,'') AND s.user_id=o.user_id
 					AND s.access_expires_at>clock_timestamp() AND lf.terminal_at IS NULL
 					AND lf.credential_epoch=o.credential_epoch)
 		ORDER BY c.sent_at DESC LIMIT 1 FOR UPDATE OF o`, proof.OperationID, proof.UserID, proof.FactorRevision,
-		p.phone.ConsentVersion, p.generationID, proof.CredentialEpoch).Scan(&f.ciphertext, &f.nonce, &f.version, &f.digest, &f.revision, &route)
+		p.phone.ConsentVersion, p.generationID, proof.CredentialEpoch, sessionID).Scan(&f.ciphertext, &f.nonce, &f.version, &f.digest, &f.revision, &route)
 	if err != nil {
 		return phoneLookupErr(err)
 	}

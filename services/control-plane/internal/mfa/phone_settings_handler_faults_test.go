@@ -94,10 +94,10 @@ func TestPhoneSettingsHandlerFaultsEnrollmentWritesRollBackTogether(t *testing.T
 			id := phoneHandlerFaultEnroll(t, ts, user, secret)
 			hook.Arm([]string{tt.statement}, nil, stmthook.ErrInjected)
 
-			response := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/verify", map[string]any{
-				"enrollment_id": id, "code": "123456",
-			}, testhelpers.AuthHeaders(user.AccessToken))
-			require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+			verify := func() int {
+				return verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", "")
+			}
+			require.Equal(t, http.StatusInternalServerError, verify())
 			seen, hookErr := hook.Report()
 			require.NoError(t, hookErr)
 			require.Equal(t, 1, seen)
@@ -110,8 +110,119 @@ func TestPhoneSettingsHandlerFaultsEnrollmentWritesRollBackTogether(t *testing.T
 			starts, checks := provider.callCounts()
 			assert.Equal(t, 1, starts)
 			assert.Equal(t, 1, checks, "provider approval cannot activate a factor after storage failure")
+
+			require.Equal(t, http.StatusOK, verify(), "the original session can finish local activation")
+			require.Equal(t, http.StatusForbidden, verify(), "an approval is consumed only once")
+			require.NoError(t, ts.DB.QueryRow(`SELECT state FROM phone_mfa_operations WHERE operation_id=$1`, id).Scan(&state))
+			require.Equal(t, "consumed", state)
+			require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM user_mfa_phone_factors WHERE user_id=$1 AND factor_id=$2 AND enabled`, user.ID, id).Scan(&factors))
+			require.Equal(t, 1, factors)
+			starts, checks = provider.callCounts()
+			assert.Equal(t, 1, starts)
+			assert.Equal(t, 1, checks, "resuming activation must not recheck the provider")
 		})
 	}
+}
+
+func interruptedPhoneEnrollment(t *testing.T) (*testhelpers.TestServer, *recordingPhoneProvider, testhelpers.TestUser, string) {
+	t.Helper()
+	ts, hook, provider, user, secret := phoneHandlerFaultFixture(t)
+	id := phoneHandlerFaultEnroll(t, ts, user, secret)
+	hook.Arm([]string{"INSERT INTO user_mfa_phone_factors"}, nil, stmthook.ErrInjected)
+	require.Equal(t, http.StatusInternalServerError, verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", ""))
+	seen, err := hook.Report()
+	require.NoError(t, err)
+	require.Equal(t, 1, seen)
+	return ts, provider, user, id
+}
+
+func verifyPhoneEnrollment(ts *testhelpers.TestServer, token, id, code, emailCode string) int {
+	return ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/verify", map[string]any{
+		"enrollment_id": id, "code": code, "email_code": emailCode,
+	}, testhelpers.AuthHeaders(token)).Code
+}
+
+func TestPhoneEnrollmentResumeRejectsOtherCallersAndMalformedRequests(t *testing.T) {
+	ts, provider, user, id := interruptedPhoneEnrollment(t)
+	other := ts.CreateTestUser(t, "phone-other-owner")
+	_, err := ts.DB.Exec(`UPDATE users SET recovery_hardened=FALSE WHERE id=$1`, other.ID)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, verifyPhoneEnrollment(ts, other.AccessToken, id, "123456", ""))
+	require.Equal(t, http.StatusForbidden, verifyPhoneEnrollment(ts, ts.RenewedAccessToken(t, user.ID), id, "123456", ""))
+	require.Equal(t, http.StatusForbidden, verifyPhoneEnrollment(ts, user.AccessToken, id, "!", ""))
+	require.Equal(t, http.StatusForbidden, verifyPhoneEnrollment(ts, user.AccessToken, "urn:uuid:"+id, "123456", ""))
+	require.Equal(t, http.StatusOK, verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", ""))
+	starts, checks := provider.callCounts()
+	assert.Equal(t, 1, starts)
+	assert.Equal(t, 1, checks)
+}
+
+func TestPhoneEnrollmentResumeConcurrentRequestsConsumeOnce(t *testing.T) {
+	ts, provider, user, id := interruptedPhoneEnrollment(t)
+	results := make(chan int, 2)
+	for range 2 {
+		go func() { results <- verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", "") }()
+	}
+	require.ElementsMatch(t, []int{http.StatusOK, http.StatusForbidden}, []int{<-results, <-results})
+	var factors int
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM user_mfa_phone_factors WHERE user_id=$1 AND enabled`, user.ID).Scan(&factors))
+	require.Equal(t, 1, factors)
+	starts, checks := provider.callCounts()
+	assert.Equal(t, 1, starts)
+	assert.Equal(t, 1, checks)
+}
+
+func TestPhoneEnrollmentResumeRechecksApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name, change string
+		want         int
+	}{
+		{"expired", `UPDATE phone_mfa_operations SET created_at=now()-interval '2 hours',expires_at=now()-interval '1 hour' WHERE operation_id=$1`, http.StatusForbidden},
+		{"different epoch", `UPDATE phone_mfa_operations SET credential_epoch='old-epoch' WHERE operation_id=$1`, http.StatusForbidden},
+		{"changed consent", `UPDATE phone_mfa_operations SET consent_version='old' WHERE operation_id=$1`, http.StatusForbidden},
+		{"unknown dispatch", `UPDATE phone_mfa_operations SET dispatch_state='unknown' WHERE operation_id=$1`, http.StatusForbidden},
+		{"revoked approval", `UPDATE phone_mfa_challenges SET provider_state='canceled' WHERE operation_id=$1`, http.StatusForbidden},
+		{"retired generation", `UPDATE phone_mfa_provider_generations SET state='retired' WHERE generation_id=(SELECT provider_generation FROM phone_mfa_operations WHERE operation_id=$1)`, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, provider, user, id := interruptedPhoneEnrollment(t)
+			res, err := ts.DB.Exec(tc.change, id)
+			require.NoError(t, err)
+			n, err := res.RowsAffected()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, n)
+			require.Equal(t, tc.want, verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", ""))
+			var factors int
+			require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM user_mfa_phone_factors WHERE user_id=$1`, user.ID).Scan(&factors))
+			require.Zero(t, factors)
+			starts, checks := provider.callCounts()
+			assert.Equal(t, 1, starts)
+			assert.Equal(t, 1, checks)
+		})
+	}
+}
+
+func TestPhoneEnrollmentResumeRequiresEmailAndInlineFactor(t *testing.T) {
+	provider := &recordingPhoneProvider{}
+	host, port, roots, mailCode := captureVerificationEmail(t, false)
+	ts := testhelpers.SetupTestServerWithPhoneVerificationProviderAndSMTP(t, provider, host, port, roots)
+	user := ts.CreateTestUser(t, "phone-resume-email")
+	secret, _ := enrollTOTP(t, ts, user)
+	id := phoneHandlerFaultEnroll(t, ts, user, secret)
+	emailCode := mailCode()
+	// Lose the inline factor between setup and verification. The provider approves
+	// the phone but local activation must wait until the prerequisite is restored.
+	_, err := ts.DB.Exec(`UPDATE user_mfa_totp SET enabled=false WHERE user_id=$1`, user.ID)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", emailCode))
+	_, err = ts.DB.Exec(`UPDATE user_mfa_totp SET enabled=true WHERE user_id=$1`, user.ID)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", ""))
+	require.Equal(t, http.StatusOK, verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", emailCode))
+	require.Equal(t, http.StatusForbidden, verifyPhoneEnrollment(ts, user.AccessToken, id, "123456", emailCode))
+	starts, checks := provider.callCounts()
+	assert.Equal(t, 1, starts)
+	assert.Equal(t, 1, checks)
 }
 
 func TestPhoneSettingsHandlerFaultsWithdrawalWritesRollBackTogether(t *testing.T) {
