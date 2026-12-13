@@ -54,6 +54,15 @@ type ChallengeClaims struct {
 	CompletionKind CompletionKind `json:"completion_kind,omitempty"`
 	// RecoveryFactor is the server-verified factor authorizing final recovery.
 	RecoveryFactor string `json:"recovery_factor,omitempty"`
+	// RecoveryProofID binds a recovery token to the compound recovery ceremony
+	// that supplied its email and phone proofs. It is empty for the established
+	// email and inline-factor recovery token format.
+	RecoveryProofID string `json:"recovery_proof_id,omitempty"`
+	// RecoveryPhoneFactorID and RecoveryPhoneFactorRevision bind compound
+	// recovery authority to the exact verified phone factor that supplied its
+	// proof. They are checked again before every recovery-token consumer acts.
+	RecoveryPhoneFactorID       string `json:"recovery_phone_factor_id,omitempty"`
+	RecoveryPhoneFactorRevision string `json:"recovery_phone_factor_revision,omitempty"`
 	// CredentialEpoch is the durable users.credential_epoch in effect when this
 	// challenge was issued (#2418). Redemption compares it against the epoch current
 	// at mint time, so a challenge issued before a destructive reset cannot complete
@@ -117,21 +126,57 @@ func GenerateChallengeToken(userID string, purpose ChallengePurpose, jwtSecret J
 // revokes it and its siblings. credEpoch must be read under the users row lock
 // that also evaluated recovery policy (Handler.IssueRecoveryTokenTx).
 func GenerateRecoveryToken(userID, verifiedFactor string, jwtSecret JWTSecret, credEpoch CredEpoch) (string, string, error) {
+	return GenerateRecoveryTokenWithProof(userID, verifiedFactor, jwtSecret, credEpoch, "", PhoneRecoveryProof{})
+}
+
+// GenerateRecoveryTokenWithProof signs final recovery authority for either an
+// established single-factor recovery proof or a compound email-and-phone
+// recovery proof. The proof data is signed and revalidated by the recovery
+// policy before a token consumer proceeds.
+func GenerateRecoveryTokenWithProof(userID, verifiedFactor string, jwtSecret JWTSecret, credEpoch CredEpoch, recoveryProofID string, phoneProof PhoneRecoveryProof) (string, string, error) {
+	token, jti, _, err := generateRecoveryTokenWithProofExpiry(userID, verifiedFactor, jwtSecret, credEpoch, recoveryProofID, phoneProof)
+	return token, jti, err
+}
+
+// generateRecoveryTokenWithProofExpiry returns the exact expiration signed into
+// the final recovery JWT. Compound recovery persists that same deadline with
+// the consumed proof and phone operation, so they remain available for exactly
+// the authority lifetime and no longer than it.
+func generateRecoveryTokenWithProofExpiry(userID, verifiedFactor string, jwtSecret JWTSecret, credEpoch CredEpoch, recoveryProofID string, phoneProof PhoneRecoveryProof) (string, string, time.Time, error) {
 	if !isRecoveryFactor(verifiedFactor) {
-		return "", "", fmt.Errorf("invalid recovery proof")
+		return "", "", time.Time{}, fmt.Errorf("invalid recovery proof")
 	}
-	return generateChallengeTokenWithTTL(ChallengeClaims{
-		UserID: userID, Purpose: PurposeRecovery, RecoveryFactor: verifiedFactor, CredentialEpoch: string(credEpoch),
+	// SMS authority is never a legacy stand-alone recovery proof. It can only
+	// arise from the typed compound path after a durable email-and-phone
+	// ceremony supplied both the recovery JTI and exact phone factor revision.
+	if verifiedFactor == "sms" && (recoveryProofID == "" || phoneProof.FactorID == "" || phoneProof.FactorRevision == "") {
+		return "", "", time.Time{}, fmt.Errorf("invalid recovery proof")
+	}
+	return generateChallengeTokenWithTTLAndExpiry(ChallengeClaims{
+		UserID:                      userID,
+		Purpose:                     PurposeRecovery,
+		RecoveryFactor:              verifiedFactor,
+		RecoveryProofID:             recoveryProofID,
+		RecoveryPhoneFactorID:       phoneProof.FactorID,
+		RecoveryPhoneFactorRevision: phoneProof.FactorRevision,
+		CredentialEpoch:             string(credEpoch),
 	}, jwtSecret, auth.RecoveryTokenTTL)
 }
 
 // isRecoveryFactor reports whether factor is one a recovery verifier proves.
 func isRecoveryFactor(factor string) bool {
-	return factor == "email" || factor == "totp" || factor == "webauthn"
+	return factor == "email" || factor == "totp" || factor == "webauthn" || factor == "sms"
 }
 
 // generateChallengeTokenWithTTL creates a purpose-bound JWT with a configurable TTL.
 func generateChallengeTokenWithTTL(claims ChallengeClaims, jwtSecret JWTSecret, ttl time.Duration) (string, string, error) {
+	token, jti, _, err := generateChallengeTokenWithTTLAndExpiry(claims, jwtSecret, ttl)
+	return token, jti, err
+}
+
+// generateChallengeTokenWithTTLAndExpiry returns the exact NumericDate stored
+// in the signed JWT rather than recomputing a deadline from a second clock read.
+func generateChallengeTokenWithTTLAndExpiry(claims ChallengeClaims, jwtSecret JWTSecret, ttl time.Duration) (string, string, time.Time, error) {
 	jti := uuid.New().String()
 	now := time.Now()
 
@@ -146,10 +191,10 @@ func generateChallengeTokenWithTTL(claims ChallengeClaims, jwtSecret JWTSecret, 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	signed, err := token.SignedString([]byte(jwtSecret))
 	if err != nil {
-		return "", "", fmt.Errorf("sign challenge token: %w", err)
+		return "", "", time.Time{}, fmt.Errorf("sign challenge token: %w", err)
 	}
 
-	return signed, jti, nil
+	return signed, jti, claims.ExpiresAt.Time, nil
 }
 
 // ValidateChallengeToken validates an MFA challenge token and checks its purpose.
