@@ -103,9 +103,12 @@ rule covers additive fields only — the table above marks `auth.phoneMfa` and
 and the rest are always emitted. A client MUST NOT treat a missing
 `auth.mfaEnabled` or `features.e2eeEnforcedEverywhere` as a tolerable absence and
 degrade its posture; an absent non-optional field is a malformed response. The
-one exception is `features.chunkedAttachmentUpload`, which any server predating
-#2157 omits: a client reads that absence as `false` and keeps the single-shot
-upload path rather than calling the response malformed. Clients MUST validate
+exceptions for additive capability booleans introduced after initial launch are
+`features.chunkedAttachmentUpload` (any server predating #2157 omits it; a
+client reads absence as `false` and keeps the single-shot upload path) and
+`features.serverTagsSupported` (any older server omits it; a client reads
+absence as `false` and hides server-tag controls), rather than calling the
+response malformed. Clients MUST validate
 at the boundary (zod per `[internal]rules/frontend.md`) and degrade gracefully rather
 than erroring on an unexpected shape. This is the single handshake that the
 self-hosted epic's SSO-suppression (#1619) and entitlement-unlock (#1620) children

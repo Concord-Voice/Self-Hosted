@@ -9210,8 +9210,8 @@ paths:
                   server_tag:
                     $ref: '#/components/schemas/ServerTag'
                     description: >-
-                      Active server tag when the server's tier allows server tags and one is
-                      configured; omitted otherwise.
+                      Active server tag when the invite is valid, the server's tier allows server
+                      tags, and one is configured; omitted otherwise.
                   member_count:
                     type: integer
                   valid:
@@ -15229,7 +15229,8 @@ paths:
       - Servers
       summary: Update a server
       description: >-
-        Update server name and icon. Requires owner or admin role.
+        Update server settings (`name`, `icon_url`, `banner_url`, `allow_embedded_content`, and
+        `server_tag`). Requires the Manage Server permission (`PermManageServer`).
 
         Rate limit: 10 requests per minute.
 
@@ -15292,13 +15293,16 @@ paths:
                 anyOf:
                 - $ref: '#/components/schemas/DangerousActionMFAForbiddenError'
                 - $ref: '#/components/schemas/AnimatedMediaRefusedError'
+                - $ref: '#/components/schemas/ServerTagTierForbiddenError'
                 - $ref: '#/components/schemas/Error'
         '400':
           description: >-
             Invalid server ID, an unreadable or invalid request body (including an `mfa_code` over
-            256 characters), an invalid `icon_url` or `banner_url`, or an inline `data:image/` icon
+            256 characters), an invalid `icon_url` or `banner_url`, an inline `data:image/` icon
             or banner that is over the size limit, is not a base64 URL declaring PNG, JPEG, GIF or
-            WebP, or whose bytes are not one of those formats (#3856). Animation is detected from
+            WebP, or whose bytes are not one of those formats (#3856), or an invalid `server_tag`
+            (`code`: `invalid_server_tag`, `invalid_server_tag_text`, `server_tag_reserved`,
+            `invalid_server_tag_icon`, or `invalid_server_tag_color`). Animation is detected from
             the decoded bytes, not the declared MIME type, and an image the server cannot classify
             is refused.
           content:
@@ -15423,9 +15427,9 @@ paths:
       tags:
       - Servers
       summary: Get a server's entitlement set
-      description: 'Get the server-axis entitlement set (Groundspeed free / Mach
-        boosted) for a server. Members only. Every server resolves to Groundspeed
-        today; the Mach tier ships with server subscriptions (v1.0).
+      description: 'Get the server-axis entitlement set (`groundspeed`, `mach1`,
+        `mach2`, `mach3`, or `selfhost` on self-hosted deployments) for a server.
+        Members only.
 
         Rate limit: 30 requests per minute.
 
@@ -15446,10 +15450,7 @@ paths:
                     type: object
                     properties:
                       Tier:
-                        type: string
-                        enum:
-                        - groundspeed
-                        - mach
+                        $ref: '#/components/schemas/ServerTier'
                       MaxServerCustomEmoji:
                         type: integer
                       MaxServerStickers:
@@ -21495,7 +21496,8 @@ paths:
         `ClearSenderActiveCategory` additionally require a previously delivered sender/category
         projection on this connection. |
 
-        | `server_updated` | `server_id`, `name`, `icon_url` | Server modified |
+        | `server_updated` | `server_id`, `name`, `icon_url`, `banner_url`, `allow_embedded_content`,
+        `server_tag` | Server modified |
 
         | `server_deleted` | `server_id` | Server deleted |
 
@@ -23794,6 +23796,30 @@ components:
       required:
       - error
       - code
+    ServerTagTierForbiddenError:
+      type: object
+      additionalProperties: false
+      description: >-
+        Returned when setting or changing `server_tag` on a server whose tier lacks
+        `AllowServerTag` (Groundspeed or Mach 1). Clearing to `null` or re-sending the
+        already-stored tag remains allowed.
+      properties:
+        error:
+          type: string
+          example: Server tags require Mach 2 or higher
+        code:
+          type: string
+          enum:
+          - server_tag_mach2
+        required_tier:
+          $ref: '#/components/schemas/ServerTier'
+        current_tier:
+          $ref: '#/components/schemas/ServerTier'
+      required:
+      - error
+      - code
+      - required_tier
+      - current_tier
     ActivityHistoryRequiredConsent:
       type: object
       additionalProperties: false
@@ -25272,7 +25298,10 @@ components:
       type: string
       enum:
       - groundspeed
-      - mach
+      - mach1
+      - mach2
+      - mach3
+      - selfhost
     MediaEntitlements:
       type: object
       properties:

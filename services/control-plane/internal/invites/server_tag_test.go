@@ -249,6 +249,32 @@ func TestGetInviteInfo_ServerTag(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("revoked and expired invites omit server_tag even on Mach 2 server", func(t *testing.T) {
+		serverID := h.ts.CreateTestServer(t, owner.ID, "Info Invalid Tag")
+		seedServerTag(t, h.ts, serverID, "LABS", "gem", "sky")
+		h.resolver.setTier(serverID, entitlements.TierMach2)
+
+		revokedCode := createInvite(t, h.ts, serverID, owner.AccessToken)
+		_, err := h.ts.DB.Exec(`UPDATE server_invites SET is_revoked = TRUE WHERE code = $1`, revokedCode)
+		require.NoError(t, err)
+
+		w := doInviteReq(t, h.router, http.MethodGet, "/api/v1/invites/"+revokedCode, nil, owner.AccessToken)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		body := parseJSONBody(t, w)
+		assert.Equal(t, false, body["valid"])
+		assert.NotContains(t, body, "server_tag")
+
+		expiredCode := createInvite(t, h.ts, serverID, owner.AccessToken)
+		_, err = h.ts.DB.Exec(`UPDATE server_invites SET expires_at = NOW() - INTERVAL '1 hour' WHERE code = $1`, expiredCode)
+		require.NoError(t, err)
+
+		w = doInviteReq(t, h.router, http.MethodGet, "/api/v1/invites/"+expiredCode, nil, owner.AccessToken)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		body = parseJSONBody(t, w)
+		assert.Equal(t, false, body["valid"])
+		assert.NotContains(t, body, "server_tag")
+	})
 }
 
 func TestJoinServer_PopulatesResolvedServerTierAndTag(t *testing.T) {

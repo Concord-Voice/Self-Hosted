@@ -185,6 +185,11 @@ func TestValidate_ReservedBlocklist(t *testing.T) {
 		{name: "accented latin ROOT", input: "RÖÖT"},
 		{name: "accented latin TEAM", input: "TÉAM"},
 		{name: "accented latin HELP", input: "HÉLP"},
+		{name: "lowercase l for I in ADMIN", input: "ADMlN"},
+		{name: "uppercase I for l in HELP", input: "HEIP"},
+		{name: "lowercase l for I in VERIF", input: "VERlF"},
+		{name: "lowercase i for l in OFFCL", input: "OFFCi"},
+		{name: "mixed Greek uppercase and lowercase l ADMIN", input: "AD\u039cl\u039d"},
 	}
 
 	for _, tc := range reserved {
@@ -410,6 +415,33 @@ func makeRawTag(serverID, text, icon, color string) servertag.RawTag {
 		Icon:     sql.NullString{String: icon, Valid: true},
 		Color:    sql.NullString{String: color, Valid: true},
 	}
+}
+
+func TestFilterForTier(t *testing.T) {
+	raw := makeRawTag("srv-1", "APEX", "shield", "cobalt")
+
+	for _, tier := range []string{entitlements.TierMach2, entitlements.TierMach3, entitlements.TierSelfHost} {
+		t.Run("entitled/"+tier, func(t *testing.T) {
+			got := servertag.FilterForTier(tier, raw)
+			require.NotNil(t, got)
+			assert.Equal(t, models.ServerTag{Text: "APEX", Icon: "shield", Color: "cobalt"}, *got)
+		})
+	}
+
+	for _, tier := range []string{"", "unknown", entitlements.TierGroundspeed, entitlements.TierMach1} {
+		t.Run("suppressed/"+tier, func(t *testing.T) {
+			assert.Nil(t, servertag.FilterForTier(tier, raw))
+		})
+	}
+
+	t.Run("incomplete tuple fails closed", func(t *testing.T) {
+		incomplete := servertag.RawTag{
+			ServerID: "srv-1",
+			Text:     sql.NullString{String: "APEX", Valid: true},
+			Icon:     sql.NullString{String: "shield", Valid: true},
+		}
+		assert.Nil(t, servertag.FilterForTier(entitlements.TierMach2, incomplete))
+	})
 }
 
 func TestFilterForDisplay(t *testing.T) {

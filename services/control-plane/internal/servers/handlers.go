@@ -123,19 +123,6 @@ type UpdateServerRequest struct {
 	MFACode string `json:"mfa_code" binding:"max=256"`
 }
 
-// tierMapResolver adapts an already-resolved map of server tiers to
-// entitlements.ServerTierResolver so read paths can share a single batched
-// tier lookup between ServerTier population and servertag display filtering.
-type tierMapResolver map[string]string
-
-func (m tierMapResolver) GetServerTier(_ context.Context, serverID string) string {
-	return m[serverID]
-}
-
-func (m tierMapResolver) GetServerTiers(_ context.Context, _ []string) map[string]string {
-	return m
-}
-
 func (h *Handler) getServerTier(ctx context.Context, serverID string) string {
 	if h.serverTiers == nil {
 		return entitlements.TierGroundspeed
@@ -161,14 +148,13 @@ func (h *Handler) populateServerTiersAndTags(
 		ids[i] = servers[i].ID
 	}
 	tiers := h.getServerTiers(ctx, ids)
-	filteredTags := servertag.BatchFilterForDisplay(ctx, tierMapResolver(tiers), rawTags)
 	for i := range servers {
 		tier := tiers[servers[i].ID]
 		if tier == "" {
 			tier = entitlements.TierGroundspeed
 		}
 		servers[i].ServerTier = tier
-		servers[i].ServerTag = filteredTags[i]
+		servers[i].ServerTag = servertag.FilterForTier(tier, rawTags[i])
 	}
 }
 
@@ -709,9 +695,8 @@ func (h *Handler) GetServer(c *gin.Context) {
 	}
 
 	server.ServerTier = h.getServerTier(c.Request.Context(), serverID)
-	server.ServerTag = servertag.FilterForDisplay(
-		c.Request.Context(),
-		tierMapResolver{serverID: server.ServerTier},
+	server.ServerTag = servertag.FilterForTier(
+		server.ServerTier,
 		servertag.RawTag{ServerID: serverID, Text: tagText, Icon: tagIcon, Color: tagColor},
 	)
 
@@ -856,11 +841,7 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 
 	h.log.Info("Server updated", "server_id", serverID, "user_id", userID)
 	server.ServerTier = serverTier
-	server.ServerTag = servertag.FilterForDisplay(
-		c.Request.Context(),
-		tierMapResolver{serverID: serverTier},
-		returnedTag,
-	)
+	server.ServerTag = servertag.FilterForTier(serverTier, returnedTag)
 
 	// Broadcast update to server subscribers so members see changes in real time
 	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
@@ -999,11 +980,11 @@ func parseServerTagRequest(raw json.RawMessage) (parsedServerTag, *mediaRefusal)
 	var in serverTagInput
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&in); err != nil {
+	if dec.Decode(&in) != nil {
 		return parsedServerTag{}, badServerTagRequest("invalid_server_tag", "Invalid server_tag format")
 	}
 	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
+	if dec.Decode(&trailing) != io.EOF {
 		return parsedServerTag{}, badServerTagRequest("invalid_server_tag", "Invalid server_tag format")
 	}
 	if in.Text == nil || in.Icon == nil || in.Color == nil {

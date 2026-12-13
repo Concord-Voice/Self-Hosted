@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
@@ -80,6 +82,9 @@ func setupServerTagHarness(t *testing.T) *serverTagHarness {
 
 	h := servers.NewHandler(ts.DB, log, ts.Hub, rbacResolver, resolver)
 	h.SetRedis(ts.Redis)
+	ring, err := mfa.ParseKeyring(strings.Repeat("00", 32), 1, "")
+	require.NoError(t, err)
+	h.SetMFAVerifier(mfa.NewHandler(ts.DB, ts.Redis, log, ring, testhelpers.TestJWTSecret, nil, "test"))
 
 	r := gin.New()
 	protected := r.Group("/api/v1")
@@ -563,6 +568,87 @@ func TestUpdateServer_ServerTag_RBACEnforced(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 
 	txt, ic, col := readDBServerTag(t, h.ts.DB, serverID)
+	assert.False(t, txt.Valid)
+	assert.False(t, ic.Valid)
+	assert.False(t, col.Valid)
+}
+
+func TestUpdateServer_ServerTag_MFAEnforced(t *testing.T) {
+	h := setupServerTagHarness(t)
+	env := &mfaEnv{ts: h.ts}
+	owner := h.ts.CreateTestUser(t, "tagmfaowner")
+	serverID := h.ts.CreateTestServer(t, owner.ID, "MFA Tag Server")
+	enrollMFATOTP(t, env, owner.ID)
+	setMFAFlag(t, env, serverID, true)
+
+	// 1. On a downgraded MFA-enforcing server, mfa_required must precede server_tag_mach2
+	// so unconfirmed callers cannot probe stored-tag state or bypass the gate.
+	h.resolver.setTier(serverID, entitlements.TierGroundspeed)
+	w := doTagReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+serverID, map[string]any{
+		"name": "MFA Tag Server",
+		"server_tag": map[string]any{
+			"text":  "APEX",
+			"icon":  "shield",
+			"color": "cobalt",
+		},
+	}, owner.AccessToken)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	body := parseBodyMap(t, w)
+	assert.Equal(t, true, body["mfa_required"])
+	assert.NotContains(t, body, "code")
+
+	// 2. With a valid mfa_code on the downgraded enforcing server, the tier check
+	// rejects with server_tag_mach2, rolls back the transaction (backup code stays unspent),
+	// and writes nothing.
+	w = doTagReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+serverID, map[string]any{
+		"name":     "MFA Tag Server",
+		"mfa_code": mfaBackupCode,
+		"server_tag": map[string]any{
+			"text":  "APEX",
+			"icon":  "shield",
+			"color": "cobalt",
+		},
+	}, owner.AccessToken)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	body = parseBodyMap(t, w)
+	assert.Equal(t, "server_tag_mach2", body["code"])
+	assert.False(t, backupCodeSpent(t, env, owner.ID), "rolled-back tier denial must not spend backup code")
+
+	// 3. On a Mach 2 MFA-enforcing server, setting a server tag requires mfa_code.
+	h.resolver.setTier(serverID, entitlements.TierMach2)
+	w = doTagReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+serverID, map[string]any{
+		"name": "MFA Tag Server",
+		"server_tag": map[string]any{
+			"text":  "APEX",
+			"icon":  "shield",
+			"color": "cobalt",
+		},
+	}, owner.AccessToken)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.Equal(t, true, parseBodyMap(t, w)["mfa_required"])
+
+	// 4. Retrying with valid mfa_code succeeds, persists the tag, and spends the backup code.
+	w = doTagReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+serverID, map[string]any{
+		"name":     "MFA Tag Server",
+		"mfa_code": mfaBackupCode,
+		"server_tag": map[string]any{
+			"text":  "APEX",
+			"icon":  "shield",
+			"color": "cobalt",
+		},
+	}, owner.AccessToken)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.True(t, backupCodeSpent(t, env, owner.ID))
+	txt, ic, col := readDBServerTag(t, h.ts.DB, serverID)
+	assert.Equal(t, sql.NullString{String: "APEX", Valid: true}, txt)
+	assert.Equal(t, sql.NullString{String: "shield", Valid: true}, ic)
+	assert.Equal(t, sql.NullString{String: "cobalt", Valid: true}, col)
+
+	// 5. Clearing server_tag to null within the same session's grace window succeeds.
+	w = doTagReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+serverID,
+		`{"name":"MFA Tag Server","server_tag":null}`, owner.AccessToken)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	txt, ic, col = readDBServerTag(t, h.ts.DB, serverID)
 	assert.False(t, txt.Valid)
 	assert.False(t, ic.Valid)
 	assert.False(t, col.Valid)

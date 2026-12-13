@@ -60,25 +60,6 @@ var validIconList = []string{
 	"sparkles",
 }
 
-var validIconSet = map[string]struct{}{
-	"shield":   {},
-	"star":     {},
-	"flame":    {},
-	"zap":      {},
-	"crown":    {},
-	"swords":   {},
-	"compass":  {},
-	"rocket":   {},
-	"gem":      {},
-	"leaf":     {},
-	"heart":    {},
-	"music":    {},
-	"gamepad":  {},
-	"code":     {},
-	"globe":    {},
-	"sparkles": {},
-}
-
 var validColorList = []string{
 	"rose",
 	"crimson",
@@ -94,56 +75,62 @@ var validColorList = []string{
 	"slate",
 }
 
-var validColorSet = map[string]struct{}{
-	"rose":    {},
-	"crimson": {},
-	"ember":   {},
-	"amber":   {},
-	"lime":    {},
-	"emerald": {},
-	"teal":    {},
-	"sky":     {},
-	"cobalt":  {},
-	"indigo":  {},
-	"violet":  {},
-	"slate":   {},
+var reservedTagWords = []string{
+	"admin",
+	"admn",
+	"staff",
+	"staf",
+	"mod",
+	"mods",
+	"sys",
+	"root",
+	"owner",
+	"ownr",
+	"team",
+	"bot",
+	"bots",
+	"dev",
+	"devs",
+	"help",
+	"corp",
+	"trust",
+	"safe",
+	"sec",
+	"cnrd",
+	"cncrd",
+	"conco",
+	"offcl",
+	"supp",
+	"supt",
+	"verif",
+	"guard",
+	"concord",
+	"system",
+	"official",
+	"support",
+	"security",
+	"verified",
 }
 
-var reservedTags = map[string]struct{}{
-	"admin":    {},
-	"admn":     {},
-	"staff":    {},
-	"staf":     {},
-	"mod":      {},
-	"mods":     {},
-	"sys":      {},
-	"root":     {},
-	"owner":    {},
-	"ownr":     {},
-	"team":     {},
-	"bot":      {},
-	"bots":     {},
-	"dev":      {},
-	"devs":     {},
-	"help":     {},
-	"corp":     {},
-	"trust":    {},
-	"safe":     {},
-	"sec":      {},
-	"cnrd":     {},
-	"cncrd":    {},
-	"conco":    {},
-	"offcl":    {},
-	"supp":     {},
-	"supt":     {},
-	"verif":    {},
-	"guard":    {},
-	"concord":  {},
-	"system":   {},
-	"official": {},
-	"support":  {},
-	"security": {},
-	"verified": {},
+var (
+	validIconSet  map[string]struct{}
+	validColorSet map[string]struct{}
+	reservedTags  map[string]struct{}
+)
+
+func init() {
+	validIconSet = make(map[string]struct{}, len(validIconList))
+	for _, icon := range validIconList {
+		validIconSet[icon] = struct{}{}
+	}
+	validColorSet = make(map[string]struct{}, len(validColorList))
+	for _, color := range validColorList {
+		validColorSet[color] = struct{}{}
+	}
+	reservedTags = make(map[string]struct{}, len(reservedTagWords))
+	for _, word := range reservedTagWords {
+		reservedTags[foldConfusables(norm.NFKD.String(word))] = struct{}{}
+	}
 }
 
 // uppercaseConfusableMap maps uppercase Cyrillic and Greek glyphs that are
@@ -166,6 +153,7 @@ var uppercaseConfusableMap = map[rune]rune{
 	'\u0405': 's', // Ѕ
 	'\u0422': 't', // Т
 	'\u0425': 'x', // Х
+	'\u04c0': 'i', // Ӏ (Cyrillic palochka)
 	// Greek uppercase homoglyphs
 	'\u0391': 'a', // Α
 	'\u0392': 'b', // Β
@@ -185,15 +173,17 @@ var uppercaseConfusableMap = map[rune]rune{
 
 // confusableMap folds common lowercase Latin/Cyrillic/Greek lookalikes and leet
 // digits/symbols to ASCII lowercase letters for reserved-tag impersonation
-// checks. '1', '!', '|', and Cyrillic palochka are handled separately because
-// they visually map to both 'i' and 'l'.
+// checks. Visually ambiguous 'l', '1', '!', '|', and Cyrillic palochka all
+// canonicalize to 'i' so 'i'/'I'/'l'/'L'/'1' substitutions match in one pass.
 var confusableMap = map[rune]rune{
-	// Latin lookalike
+	// Latin lookalikes
+	'l':      'i', // visually confusable with uppercase 'I' / '1'
 	'\u0131': 'i', // dotless i
 	// Cyrillic lowercase homoglyphs
 	'\u0430': 'a', // a
 	'\u0435': 'e', // ie
 	'\u0456': 'i', // byelorussian-ukrainian i
+	'\u04cf': 'i', // small palochka
 	'\u043e': 'o', // o
 	'\u0440': 'p', // er
 	'\u0441': 'c', // es
@@ -211,6 +201,9 @@ var confusableMap = map[rune]rune{
 	'\u03c7': 'x', // chi
 	// Leet / symbol substitutions
 	'0': 'o',
+	'1': 'i',
+	'!': 'i',
+	'|': 'i',
 	'3': 'e',
 	'4': 'a',
 	'5': 's',
@@ -344,21 +337,18 @@ func isMarkupDelimiter(r rune) bool {
 
 func isReservedText(text string) bool {
 	decomposed := norm.NFKD.String(text)
-	if _, ok := reservedTags[foldConfusables(decomposed, 'i')]; ok {
-		return true
-	}
-	_, ok := reservedTags[foldConfusables(decomposed, 'l')]
+	_, ok := reservedTags[foldConfusables(decomposed)]
 	return ok
 }
 
-func foldConfusables(s string, oneReplacement rune) string {
+func foldConfusables(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
 		if unicode.Is(unicode.Mn, r) {
 			continue
 		}
-		mapped := mapConfusableRune(r, oneReplacement)
+		mapped := mapConfusableRune(r)
 		if isASCIIAlnum(mapped) {
 			b.WriteRune(mapped)
 		}
@@ -366,11 +356,7 @@ func foldConfusables(s string, oneReplacement rune) string {
 	return b.String()
 }
 
-func mapConfusableRune(r, oneReplacement rune) rune {
-	switch r {
-	case '1', '!', '|', '\u04c0', '\u04cf':
-		return oneReplacement
-	}
+func mapConfusableRune(r rune) rune {
 	if mapped, ok := uppercaseConfusableMap[r]; ok {
 		return mapped
 	}
@@ -425,6 +411,16 @@ func (r RawTag) ToModel() *models.ServerTag {
 	}
 }
 
+// FilterForTier returns the displayable ServerTag for raw when its tuple is
+// complete and tier currently holds the AllowServerTag entitlement. Fails
+// closed to nil for empty, unrecognized, or non-entitled tiers.
+func FilterForTier(tier string, raw RawTag) *models.ServerTag {
+	if !raw.HasCompleteTuple() || !entitlements.ForServer(tier).AllowServerTag {
+		return nil
+	}
+	return raw.ToModel()
+}
+
 // FilterForDisplay returns the displayable ServerTag for raw when its tuple is
 // complete and its owning server currently holds the AllowServerTag entitlement.
 // Fails closed to nil when resolver is nil, serverID is empty, or the server
@@ -433,11 +429,7 @@ func FilterForDisplay(ctx context.Context, resolver entitlements.ServerTierResol
 	if resolver == nil || raw.ServerID == "" || !raw.HasCompleteTuple() {
 		return nil
 	}
-	tier := resolver.GetServerTier(ctx, raw.ServerID)
-	if !entitlements.ForServer(tier).AllowServerTag {
-		return nil
-	}
-	return raw.ToModel()
+	return FilterForTier(resolver.GetServerTier(ctx, raw.ServerID), raw)
 }
 
 // BatchFilterForDisplay resolves server tiers once for all unique servers with
@@ -457,12 +449,10 @@ func BatchFilterForDisplay(ctx context.Context, resolver entitlements.ServerTier
 
 	tiers := resolver.GetServerTiers(ctx, ids)
 	for i, raw := range raws {
-		if raw.ServerID == "" || !raw.HasCompleteTuple() {
+		if raw.ServerID == "" {
 			continue
 		}
-		if entitlements.ForServer(tiers[raw.ServerID]).AllowServerTag {
-			out[i] = raw.ToModel()
-		}
+		out[i] = FilterForTier(tiers[raw.ServerID], raw)
 	}
 	return out
 }

@@ -64,25 +64,6 @@ func (h *Handler) getServerTier(ctx context.Context, serverID string) string {
 	return entitlements.ResolveServerTier(ctx, h.db, serverID)
 }
 
-type staticServerTierResolver string
-
-func (t staticServerTierResolver) GetServerTier(_ context.Context, _ string) string {
-	return string(t)
-}
-
-func (t staticServerTierResolver) GetServerTiers(_ context.Context, serverIDs []string) map[string]string {
-	if len(serverIDs) == 0 {
-		return nil
-	}
-	res := make(map[string]string, len(serverIDs))
-	for _, id := range serverIDs {
-		if id != "" {
-			res[id] = string(t)
-		}
-	}
-	return res
-}
-
 // createInviteRequest is the JSON body for creating an invite.
 type createInviteRequest struct {
 	MaxUses   *int `json:"max_uses"`   // nil → default 1
@@ -646,7 +627,7 @@ func (h *Handler) JoinServer(c *gin.Context) {
 
 	server, serverID := joined.server, joined.serverID
 	server.ServerTier = h.getServerTier(ctx, server.ID)
-	server.ServerTag = servertag.FilterForDisplay(ctx, staticServerTierResolver(server.ServerTier), joined.rawTag)
+	server.ServerTag = servertag.FilterForTier(server.ServerTier, joined.rawTag)
 
 	h.log.Info("User joined server", "user_id", userID, "server_id", serverID)
 	h.broadcastMemberJoined(serverID, userID)
