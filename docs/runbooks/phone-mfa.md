@@ -198,11 +198,12 @@ reservation. The old code cannot complete the new challenge.
 
 If Verify approved a sign-in code but the server could not finish signing
 you in, wait for the old phone operation to expire and start a fresh sign-in.
-The server can send a new code without canceling an already approved
-verification. All delivery attempts must identify the same approved
+Every delivery recorded for the expired sign-in must refer to one approved
 verification. The account, credential epoch, factor revision and provider
-generation must still match. Current consent, sign-in policy and send limits
-still apply. The old approval cannot create a session or complete recovery.
+generation must still match. The server then sends a new code for the fresh
+sign-in without canceling the old verification. Current consent, sign-in
+policy and send limits still apply. The old approval cannot create a session
+or complete recovery.
 Cleanup keeps the evidence needed for either restart only until the
 reservation expires.
 
