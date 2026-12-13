@@ -44,7 +44,7 @@ func createLinkedTextChannel(t *testing.T, ts *testhelpers.TestServer, serverID,
 func plantCrossServerMemberRole(t *testing.T, ts *testhelpers.TestServer, serverID, userID, roleID string) {
 	t.Helper()
 	ctx := context.Background()
-	tx, err := ts.DB.BeginTx(ctx, nil)
+	tx, err := testhelpers.AdminDB(t).BeginTx(ctx, nil) // replica mode needs the owner
 	require.NoError(t, err)
 	_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = 'replica'`)
 	if err == nil {
