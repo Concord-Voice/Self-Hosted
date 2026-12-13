@@ -152,6 +152,26 @@ run_reset reset-enrollment --username alice extra >/dev/null 2>&1; rc=$?
 [[ "$rc" != 0 && ! -s "$CALLS" ]] && pass 'unknown trailing argument refuses before lookup' \
   || fail "argument refusal rc=$rc calls=$(cat "$CALLS")"
 
+# One case per branch of the argument check: each refuses with the usage line
+# before any lookup.
+expect_usage_refusal() {
+  local name="$1" err rc; shift
+  : >"$CALLS"
+  err="$(CALLS="$CALLS" run_reset "$@" 2>&1 >/dev/null)"; rc=$?
+  if [[ "$rc" != 0 && ! -s "$CALLS" && "$err" == *'expected admin reset-enrollment --username <handle> [--admin-id <uuid>]'* ]]; then
+    pass "refuses $name"
+  else
+    fail "refusal for $name rc=$rc err=$err calls=$(cat "$CALLS")"
+  fi
+}
+expect_usage_refusal 'a missing handle' reset-enrollment --username
+expect_usage_refusal 'four arguments' reset-enrollment --username alice --admin-id
+expect_usage_refusal 'another subcommand' other --username alice
+expect_usage_refusal 'another flag' reset-enrollment --user alice
+expect_usage_refusal 'an empty handle' reset-enrollment --username ''
+expect_usage_refusal 'another fourth flag' reset-enrollment --username alice --id "$ADMIN_ID"
+expect_usage_refusal 'a malformed admin ID' reset-enrollment --username alice --admin-id not-a-uuid
+
 # Without a terminal nobody confirms the account, so --admin-id is mandatory
 # and must match the admin the lookup resolved.
 OTHER_ID=0b9a3f55-2f1c-4d8e-9c55-6b2b0f1e7a10
