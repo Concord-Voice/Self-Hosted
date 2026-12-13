@@ -616,12 +616,12 @@ func TestUpdateRevocationMode_CommitAmbiguityKeepsResetAtomic(t *testing.T) {
 }
 
 func TestMigration000198_ConservativeCutoverAndGuardedDown(t *testing.T) {
-	db, _ := dbtest.SetupTestDB(t)
+	_, _ = dbtest.SetupTestDB(t) // migrates; the temp-table fixture runs on the owner pool
 	up, err := os.ReadFile("../../migrations/000198_add_session_revoke_allowance.up.sql")
 	require.NoError(t, err)
 	down, err := os.ReadFile("../../migrations/000198_add_session_revoke_allowance.down.sql")
 	require.NoError(t, err)
-	tx, err := db.Begin()
+	tx, err := dbtest.AdminDB(t).Begin() // CREATE TEMP needs the owner
 	require.NoError(t, err)
 	defer func() { require.NoError(t, tx.Rollback()) }()
 	_, err = tx.Exec(`CREATE TEMP TABLE users (id integer PRIMARY KEY) ON COMMIT DROP;
