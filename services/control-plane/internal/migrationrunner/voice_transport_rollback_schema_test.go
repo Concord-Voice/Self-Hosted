@@ -26,7 +26,8 @@ func TestVoiceTransportRollback_RespectsCurrentSchema(t *testing.T) {
 			t.Run(schema+"/"+state, func(t *testing.T) {
 				var db *sql.DB
 				if schema == "public" {
-					db, _ = testhelpers.SetupTestDB(t)
+					_, _ = testhelpers.SetupTestDB(t)
+					db = ownerPool(t) // rollback DDL needs the table owner
 				} else {
 					db = freshSchemaDB(t)
 				}

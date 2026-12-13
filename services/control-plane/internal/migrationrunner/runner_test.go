@@ -147,7 +147,7 @@ func TestRun_UnreadableVersionFails(t *testing.T) {
 
 	// The driver's version read selects the dirty column, so dropping it makes
 	// m.Version() fail while the table itself still exists.
-	_, err := ownerPool(t).Exec(`ALTER TABLE schema_migrations DROP COLUMN dirty`)
+	_, err := db.Exec(`ALTER TABLE schema_migrations DROP COLUMN dirty`)
 	require.NoError(t, err)
 
 	err = migrationrunner.Run(db, source)

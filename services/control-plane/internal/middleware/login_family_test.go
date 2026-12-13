@@ -176,7 +176,7 @@ func TestLoginFamilyHTTPPreservesEarlierRedisAndEpochGates(t *testing.T) {
 			admissionDB := broken
 			if name == "epoch" {
 				admissionDB = f.db
-				familyHTTPUnavailableTable(t, f.db)
+				familyHTTPUnavailableTable(t)
 			}
 			w := f.request(t, claims, admissionDB, fence, familyHTTPAllowed)
 			require.Equal(t, status, w.Code, w.Body.String())
@@ -189,7 +189,7 @@ func TestLoginFamilyHTTPUnavailableAuthorityIs503(t *testing.T) {
 	f := newFamilyHTTPFixture(t)
 	f.active(t)
 	// Keep the older theft SQL lookup healthy and break only new family authority.
-	familyHTTPUnavailableTable(t, f.db)
+	familyHTTPUnavailableTable(t)
 	w := f.request(t, f.claims(), f.db, nil, familyHTTPAllowed)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
 	require.JSONEq(t, `{"error":"Authentication temporarily unavailable"}`, w.Body.String())
@@ -251,12 +251,12 @@ func TestLoginFamilyHTTPVerifiedContextIntegrity(t *testing.T) {
 
 // Temporarily hide only the new authority table in this exclusive scratch DB.
 // Unlike closing the pool, this cannot fail at the older theft SQL gate.
-func familyHTTPUnavailableTable(t *testing.T, db *sql.DB) {
+func familyHTTPUnavailableTable(t *testing.T) {
 	t.Helper()
-	_, err := db.Exec(`ALTER TABLE login_family_sids RENAME TO family_http_fixture_unavailable`)
+	_, err := testdb.AdminDB(t).Exec(`ALTER TABLE login_family_sids RENAME TO family_http_fixture_unavailable`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := db.Exec(`ALTER TABLE family_http_fixture_unavailable RENAME TO login_family_sids`)
+		_, err := testdb.AdminDB(t).Exec(`ALTER TABLE family_http_fixture_unavailable RENAME TO login_family_sids`)
 		require.NoError(t, err)
 	})
 }

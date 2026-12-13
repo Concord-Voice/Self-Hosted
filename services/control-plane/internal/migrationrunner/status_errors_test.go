@@ -18,7 +18,7 @@ import (
 
 func TestReadStatus_EmptyVersionTableIsUninitialised(t *testing.T) {
 	db := freshSchemaDB(t)
-	_, err := ownerPool(t).Exec(`CREATE TABLE schema_migrations (version bigint NOT NULL, dirty boolean NOT NULL)`)
+	_, err := db.Exec(`CREATE TABLE schema_migrations (version bigint NOT NULL, dirty boolean NOT NULL)`)
 	require.NoError(t, err)
 
 	st, err := migrationrunner.ReadStatus(context.Background(), db, twoMigrations(t))
@@ -29,7 +29,7 @@ func TestReadStatus_EmptyVersionTableIsUninitialised(t *testing.T) {
 
 func TestReadStatus_VersionTableWithoutDirtyIsError(t *testing.T) {
 	db := freshSchemaDB(t)
-	_, err := ownerPool(t).Exec(`CREATE TABLE schema_migrations (version bigint NOT NULL)`)
+	_, err := db.Exec(`CREATE TABLE schema_migrations (version bigint NOT NULL)`)
 	require.NoError(t, err)
 	_, err = db.Exec(`INSERT INTO schema_migrations (version) VALUES (2)`)
 	require.NoError(t, err)
@@ -42,7 +42,7 @@ func TestReadStatus_VersionTableWithoutDirtyIsError(t *testing.T) {
 
 func TestReadStatus_NonIntegerVersionIsError(t *testing.T) {
 	db := freshSchemaDB(t)
-	_, err := ownerPool(t).Exec(`CREATE TABLE schema_migrations (version text NOT NULL, dirty boolean NOT NULL)`)
+	_, err := db.Exec(`CREATE TABLE schema_migrations (version text NOT NULL, dirty boolean NOT NULL)`)
 	require.NoError(t, err)
 	_, err = db.Exec(`INSERT INTO schema_migrations (version, dirty) VALUES ('two', FALSE)`)
 	require.NoError(t, err)

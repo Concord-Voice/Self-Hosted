@@ -162,7 +162,7 @@ func TestCreateServerAuditFailureRollsBack(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "servercapaudit")
 	exec := func(query string) {
-		_, err := ts.DB.Exec(query)
+		_, err := ownerPool(t).Exec(query)
 		require.NoError(t, err)
 	}
 	exec(`CREATE OR REPLACE FUNCTION test_refuse_server_created() RETURNS trigger
