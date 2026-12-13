@@ -1107,11 +1107,14 @@ PYSTALE
             : >"$SELFHOST_VOICE_STATE/stack-stopped"
             : >"$SELFHOST_VOICE_STATE/media-stopped"
             ;;
-          ' up '*' -- postgres ') rm -f "$SELFHOST_VOICE_STATE/stack-stopped" ;;
+          ' up '*' -- postgres '|' up --detach postgres ') rm -f "$SELFHOST_VOICE_STATE/stack-stopped" ;;
           ' up '*' media-plane ') rm -f "$SELFHOST_VOICE_STATE/media-stopped" ;;
         esac
       fi
-      if [[ "${args[i]}" == up && ( " $* " == *' media-plane '* || " $* " != *' --no-deps '* ) ]]; then
+      # #220: the migrate step's `up --detach postgres` starts postgres alone
+      # (it has no dependencies); it never creates the media-plane container.
+      if [[ "${args[i]}" == up && " ${args[*]:i} " != ' up --detach postgres ' \
+        && ( " $* " == *' media-plane '* || " $* " != *' --no-deps '* ) ]]; then
         : >"$SELFHOST_VOICE_STATE/media-created"
       fi
       exit 0 ;;
@@ -1844,18 +1847,25 @@ for path in paths:
     for row in map(json.loads, Path(path).read_text().splitlines()):
         args = row['argv']
         if args[:1] != ['compose']: continue
-        options, actual_files, i = {}, [], 1
+        options, actual_files, profiles, i = {}, [], [], 1
         while i < len(args) and args[i] in ('--env-file', '--project-directory', '--project-name', '--profile', '-f'):
             key, value = args[i:i+2]
             if key == '-f': actual_files.append(value)
+            elif key == '--profile': profiles.append(value)
             else:
                 assert key not in options
                 options[key] = value
             i += 2
         if actual_files == ['-']:
-            assert options == {'--project-directory': root, '--env-file': '/dev/null'}
+            assert options == {'--project-directory': root, '--env-file': '/dev/null'} and not profiles
             assert args[i:] == ['config', '--format', 'json']
             continue
+        # #220: only the one-shot migrate run adds its own profile.
+        if args[i:] == ['run', '--rm', '--no-deps', 'control-plane-migrate']:
+            assert profiles == ['services', 'cp-migrate']
+        else:
+            assert profiles == ['services']
+        options['--profile'] = profiles[0]
         assert actual_files == files and options == expected and row['cwd'] == root
         if args[i:] == ['config', '--format', 'json']: seen = True
     assert seen
@@ -2911,6 +2921,9 @@ for r in records:
         expected_profiles=["services","*"] if target else ["services"]
         if profiles != expected_profiles: sys.exit(1)
         all_profile_read = target
+    elif tail == ["run","--rm","--no-deps","control-plane-migrate"]:
+        # #220: only the one-shot migrate run adds its own profile.
+        if profiles != ["services","cp-migrate"]: sys.exit(1)
     elif profiles != ["services"]: sys.exit(1)
     models+=1
     expected_command="config" if wanted == "logs-model" else wanted
@@ -3357,7 +3370,11 @@ for record in map(json.loads, open(path)):
     assert authority["files"] == files and record["cwd"] == root
     assert authority["options"] == {"--env-file": root + "/.env",
         "--project-directory": root, "--project-name": "concord-selfhost"}
-    assert authority["profiles"] == ["services"]
+    # #220: only the one-shot migrate run adds its own profile.
+    if command == ["run", "--rm", "--no-deps", "control-plane-migrate"]:
+        assert authority["profiles"] == ["services", "cp-migrate"]
+    else:
+        assert authority["profiles"] == ["services"]
     selected = record["durable_selected"]
     assert set(selected) == keys and all(selected.values()), "durable value lost: " + ",".join(k for k in keys if not selected.get(k))
     assert record["image"] in ("", trusted), "untrusted image override survived"
@@ -3394,6 +3411,9 @@ run_installer_authority_matrix() { # bundled|byo-s3
     if [[ "$mode" == byo-s3 ]]; then write_byo_storage_block
     else printf 'SELFHOST_STORAGE_MODE=bundled\n' >>"$BEHAVIOR_ROOT/.env"; fi
     for key in $SELFHOST_INSTALLER_KEYS; do
+      # #220: write_selfhost_contract already wrote the durable POSTGRES_PASSWORD
+      # (the init-secrets marker); a second line is a duplicate key.
+      [[ "$key" != POSTGRES_PASSWORD ]] || continue
       value="fixture-durable-$key"
       case "$key" in
         ENVIRONMENT) value=production ;;
