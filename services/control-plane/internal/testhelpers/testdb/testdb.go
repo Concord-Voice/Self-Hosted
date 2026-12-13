@@ -59,44 +59,60 @@ func DatabaseURL() string {
 }
 
 // SetupTestDB creates a database connection, runs migrations, and returns a cleanup function.
+// The returned pool connects as the runtime login role, as the self-host
+// control plane does. Migrations and the between-test truncation run on an
+// owner pool private to this helper; fixtures that need owner rights call
+// AdminDB.
 func SetupTestDB(t *testing.T) (*sql.DB, func()) {
 	t.Helper()
 
 	dbURL := DatabaseURL()
 
-	db, err := sql.Open("postgres", dbURL)
+	owner, err := sql.Open("postgres", dbURL)
 	if err != nil {
 		t.Fatalf("testhelpers: failed to open database: %v", err)
 	}
 
-	if err := db.Ping(); err != nil {
+	if err := owner.Ping(); err != nil {
 		t.Fatalf("testhelpers: failed to ping database: %v", err)
 	}
 
-	db.SetMaxOpenConns(5)
-	db.SetMaxIdleConns(2)
-	db.SetConnMaxLifetime(30 * time.Second)
-	db.SetConnMaxIdleTime(10 * time.Second)
+	owner.SetMaxOpenConns(5)
+	owner.SetMaxIdleConns(2)
+	owner.SetConnMaxLifetime(30 * time.Second)
+	owner.SetConnMaxIdleTime(10 * time.Second)
 
 	releaseLock := acquireTestDatabaseLock(t, dbURL)
 
 	// Migrate once per package binary; cleanup truncation between tests ensures isolation.
-	if err := ensureMigrations(db); err != nil {
+	if err := ensureMigrations(owner); err != nil {
 		releaseLock()
-		if closeErr := db.Close(); closeErr != nil {
+		if closeErr := owner.Close(); closeErr != nil {
 			t.Errorf("testhelpers: failed to close database: %v", closeErr)
 		}
 		t.Fatalf("testhelpers: migration failed: %v", err)
 	}
 
+	db, err := openRuntimeDB(owner)
+	if err != nil {
+		releaseLock()
+		if closeErr := owner.Close(); closeErr != nil {
+			t.Errorf("testhelpers: failed to close database: %v", closeErr)
+		}
+		t.Fatalf("testhelpers: runtime pool failed: %v", err)
+	}
+
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
-			if err := TruncateAllTables(db); err != nil {
+			if err := TruncateAllTables(owner); err != nil {
 				t.Errorf("testhelpers: failed to truncate tables: %v", err)
 			}
 			releaseLock()
 			if err := db.Close(); err != nil {
+				t.Errorf("testhelpers: failed to close runtime database: %v", err)
+			}
+			if err := owner.Close(); err != nil {
 				t.Errorf("testhelpers: failed to close database: %v", err)
 			}
 		})
@@ -108,11 +124,11 @@ func SetupTestDB(t *testing.T) (*sql.DB, func()) {
 
 // RuntimeDB returns a pool connected as the runtime login role, as the
 // self-host control plane connects, for a test that already holds
-// SetupTestDB's lock. It bootstraps the role's LOGIN on the owner pool. The
+// SetupTestDB's lock. It bootstraps the role's LOGIN through AdminDB. The
 // pool closes when the test ends.
-func RuntimeDB(t testing.TB, owner *sql.DB) *sql.DB {
+func RuntimeDB(t testing.TB) *sql.DB {
 	t.Helper()
-	db, err := openRuntimeDB(owner)
+	db, err := openRuntimeDB(AdminDB(t))
 	if err != nil {
 		t.Fatalf("testdb: runtime pool failed: %v", err)
 	}

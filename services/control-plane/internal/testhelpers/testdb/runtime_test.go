@@ -42,9 +42,9 @@ func TestRuntimeURL_RefusesURLWithoutDatabase(t *testing.T) {
 
 func TestRuntimeDB_IsRuntimeRoleAndAdminDBIsOwner(t *testing.T) {
 	require.NotEmpty(t, os.Getenv("DATABASE_URL"), "explicit isolated database required")
-	owner, cleanup := SetupTestDB(t)
+	_, cleanup := SetupTestDB(t)
 	defer cleanup()
-	db := RuntimeDB(t, owner)
+	db := RuntimeDB(t)
 
 	var dbName, user string
 	require.NoError(t, db.QueryRow(`SELECT current_database(), current_user`).Scan(&dbName, &user))
