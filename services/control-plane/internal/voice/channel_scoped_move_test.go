@@ -281,10 +281,10 @@ func TestMove_ChannelAllowWithoutServerMove(t *testing.T) {
 
 // @all is a role row (roles.is_default) that every member holds through
 // member_roles, and the resolver applies its channel overrides through that
-// row. mayHoldMoveSomewhereQuery's role arm reads the same rows, so a member
-// whose only Move is an @all channel allow passes the pool check and moves on
-// that channel.
-// Kills: mayHoldMoveSomewhereQuery missing the @all role's channel overrides
+// row. mayHoldVoicePermSomewhereQuery's role arm reads the same rows, so a
+// member whose only Move is an @all channel allow passes the pool check and
+// moves on that channel.
+// Kills: mayHoldVoicePermSomewhereQuery missing the @all role's channel overrides
 // (the pool answers 403 before the transaction).
 func TestMove_EveryoneChannelAllowPassesPoolCheck(t *testing.T) {
 	f := newDelegateFixture(t, "mvall")
@@ -446,6 +446,33 @@ func TestChannelScopedMove_AdministratorRoleKeepsBypass(t *testing.T) {
 			assert.False(t, tempOverrideExists(t, f.ts.DB, grantCh, f.target.ID))
 		})
 	}
+}
+
+// An Administrator reaches the owner on Move and on the temp-access revoke
+// (ADR-0023 Decision 5, D-P14). The owner ranks above every Administrator, so
+// the need is Move Members with "Move any rank". The Administrator role holds
+// only bit 62, so the pool's need check, the destination preflight and the
+// transaction all pass on the raw role base. Kills: a role's bit 62 no longer
+// read as holding "Move any rank" on the pool or in the transaction.
+func TestChannelScopedMove_AdministratorReachesOwner(t *testing.T) {
+	f := newDelegateFixture(t, "cs_adminowner")
+	admin := f.ts.CreateTestUser(t, "cs_adminowner_admin")
+	f.ts.AddMemberToServer(t, f.serverID, admin.ID, roleMember)
+	f.ts.AssignRoleToUser(t, f.serverID, admin.ID,
+		f.ts.CreateTestRole(t, f.serverID, "Admin", 20, int64(rbac.PermAdministrator)))
+	from := f.voiceChannel(t, "cs-adminowner-from")
+	to := f.voiceChannel(t, "cs-adminowner-to")
+	joinVoice(t, f.ts, from, f.owner.ID)
+
+	code, body := f.moveChecked(t, admin, f.owner, from, to)
+	assert.Equal(t, http.StatusOK, code, "move: "+body)
+
+	grantCh := f.voiceChannel(t, "cs-adminowner-grant")
+	seedTempGrant(t, f.ts, f.serverID, grantCh, f.owner.ID)
+	w := f.revoke(t, admin, f.owner.ID, grantCh)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.JSONEq(t, `{"revoked":true}`, w.Body.String())
+	assert.False(t, tempOverrideExists(t, f.ts.DB, grantCh, f.owner.ID), "the owner's grant is revoked")
 }
 
 // Mute and Deafen keep the server-scope check: a channel Move allow does not
@@ -639,28 +666,28 @@ func TestChannelScopedShims_LegacyAdminBitRefused(t *testing.T) {
 	f.ts.CreateLegacyChannelOverride(t, legacy, "user", other.ID, int64(rbac.PermAdministrator), 0)
 
 	t.Run("destination", func(t *testing.T) {
-		_, err := voice.AuthorizeMoveDestinationTxForTest(ctx, f.tx(t), f.resolver, f.serverID, other.ID, good, false)
+		_, _, err := voice.AuthorizeMoveDestinationTxForTest(ctx, f.tx(t), f.resolver, f.serverID, other.ID, good, false, rbac.PermMoveMembers)
 		require.NoError(t, err, "control")
-		_, err = voice.AuthorizeMoveDestinationTxForTest(ctx, f.tx(t), f.resolver, f.serverID, other.ID, legacy, false)
+		_, _, err = voice.AuthorizeMoveDestinationTxForTest(ctx, f.tx(t), f.resolver, f.serverID, other.ID, legacy, false, rbac.PermMoveMembers)
 		assert.ErrorIs(t, err, voice.ErrVoiceModPermissionForTest)
 	})
 	t.Run("sources", func(t *testing.T) {
-		got, err := voice.AuthorizeMoveSourcesTxForTest(ctx, f.tx(t), f.resolver, f.serverID, other.ID, []string{good})
+		got, err := voice.AuthorizeMoveSourcesTxForTest(ctx, f.tx(t), f.resolver, f.serverID, other.ID, rbac.PermMoveMembers, []string{good})
 		require.NoError(t, err, "control")
 		assert.Equal(t, []string{good}, got)
-		_, err = voice.AuthorizeMoveSourcesTxForTest(ctx, f.tx(t), f.resolver, f.serverID, other.ID, []string{legacy})
+		_, err = voice.AuthorizeMoveSourcesTxForTest(ctx, f.tx(t), f.resolver, f.serverID, other.ID, rbac.PermMoveMembers, []string{legacy})
 		assert.ErrorIs(t, err, voice.ErrVoiceModPermissionForTest)
 	})
 	t.Run("required channel permission", func(t *testing.T) {
 		require.NoError(t, voice.RequireActorVoiceChannelPermTxForTest(
-			ctx, f.tx(t), f.resolver, f.serverID, other.ID, good, rbac.PermMoveMembers), "control")
+			ctx, f.tx(t), f.resolver, f.serverID, other.ID, good, rbac.PermMoveMembers, rbac.PermMoveMembers), "control")
 		err := voice.RequireActorVoiceChannelPermTxForTest(
-			ctx, f.tx(t), f.resolver, f.serverID, other.ID, legacy, rbac.PermMoveMembers)
+			ctx, f.tx(t), f.resolver, f.serverID, other.ID, legacy, rbac.PermMoveMembers, rbac.PermMoveMembers)
 		assert.ErrorIs(t, err, voice.ErrVoiceModPermissionForTest)
 	})
 	t.Run("owner keeps the bypass", func(t *testing.T) {
 		require.NoError(t, voice.RequireActorVoiceChannelPermTxForTest(
-			ctx, f.tx(t), f.resolver, f.serverID, f.owner.ID, legacy, rbac.PermMoveMembers))
+			ctx, f.tx(t), f.resolver, f.serverID, f.owner.ID, legacy, rbac.PermMoveMembers, rbac.PermMoveMembers))
 	})
 }
 

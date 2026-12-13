@@ -152,6 +152,10 @@ func faultyHandler(t *testing.T, ts *testhelpers.TestServer) (*gin.Engine, *begi
 // raw channel read.
 const rawRoleReadFragment = "AS total_permissions"
 
+// voiceRankReadFragment is voiceRankQuery's statement. The pool's VoiceRank is
+// its first match on a request and the transaction's VoiceRankTx the second.
+const voiceRankReadFragment = "AS at_or_above"
+
 // The pooled Move and Revoke checks drop a bit 62 that a channel override
 // gives (row 8): a delegate whose only Administrator is a legacy channel allow
 // is refused before BeginTx, on a non-enforcing server and on an enforcing one
@@ -166,15 +170,15 @@ func TestPoolHasVoiceModPerms_ChannelBit62StrippedOnThePool(t *testing.T) {
 	routes := []struct {
 		name string
 		// rawRoleReadNth is which RawRolePermissions read is the raw one for
-		// the legacy delegate: Revoke's pool hierarchy check reads it first.
+		// the legacy delegate: the pool rank read reads it first on both routes.
 		rawRoleReadNth int
 		// fullSetPoolReads is how many role reads the pool issues for the
-		// full-set role when the raw channel read runs (measured: one fewer
-		// when it does not; Revoke's pool reads the role twice before it).
+		// full-set role when the raw channel read runs (measured: 2 for Move,
+		// 3 for Revoke, one fewer when it does not).
 		fullSetPoolReads int
 		setup            func(t *testing.T, f delegateFixture, ch string) moderationCall
 	}{
-		{"move", 1, 1, func(t *testing.T, f delegateFixture, ch string) moderationCall {
+		{"move", 2, 2, func(t *testing.T, f delegateFixture, ch string) moderationCall {
 			from := f.voiceChannel(t, "pool-from")
 			f.allowMove(t, from)
 			joinVoice(t, f.ts, from, f.target.ID)
@@ -256,36 +260,42 @@ func TestPoolHasVoiceModPerms_ChannelBit62StrippedOnThePool(t *testing.T) {
 
 func legacyGrant(t *testing.T, f delegateFixture, ch string) { f.legacyAdminAllow(t, ch) }
 
-// A hierarchy read that fails is a 500 logged with voice_mod_hierarchy_read,
-// on the pool and inside the transaction (row 12); a real violation is still
-// the hierarchy 403. Kills: the read error mapped to the 403, or logged
-// without its class.
-func TestRevokeTempAccess_HierarchyReadFailureIs500WithClass(t *testing.T) {
-	const hierarchyRead = "WITH actor_max AS"
+// The revoke's rank read (L14, VoiceRank). A failed pool read is logged with
+// voice_mod_pool_rank_read and skipped, so the transaction decides and the
+// revoke goes through. A failed transaction read is a 500 logged with
+// voice_mod_rank_read and the call site's ids, and the grant is untouched. A
+// real Below target without "Move any rank" is still the hierarchy 403. Kills:
+// a pool read error made a refusal or a 500, the transaction read error mapped
+// to a 403 or logged without its class.
+func TestRevokeTempAccess_RankReadFailure(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		nth  int
-		inTx bool
-	}{{"pool read", 1, false}, {"transaction read", 2, true}} {
+		name  string
+		nth   int
+		inTx  bool
+		class string
+	}{{"pool read", 1, false, "voice_mod_pool_rank_read"}, {"transaction read", 2, true, "voice_mod_rank_read"}} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newDelegateFixture(t, "hier")
-			ch := f.voiceChannel(t, "hier-ch")
+			f := newDelegateFixture(t, "rank")
+			ch := f.voiceChannel(t, "rank-ch")
 			f.allowMove(t, ch)
 			seedTempGrant(t, f.ts, f.serverID, ch, f.target.ID)
 			router, counter, fault, logs := faultyHandler(t, f.ts)
 
-			fault.arm(hierarchyRead, tc.nth)
+			fault.arm(voiceRankReadFragment, tc.nth)
 			code, body := doModeration(t, router, f.delegate.ID, f.serverID, f.target.ID,
 				moderationCall{"revoke", http.MethodDelete, "/temp-access", map[string]string{"channel_id": ch}})
-			require.True(t, fault.fired(), "the hierarchy read faulted")
-			assert.Equal(t, http.StatusInternalServerError, code, body)
-			assert.Contains(t, logs.String(), "failure_class=voice_mod_hierarchy_read")
-			if tc.inTx {
-				for _, field := range []string{"server_id=" + f.serverID, "channel_id=" + ch, "target_id=" + f.target.ID} {
-					assert.Contains(t, logs.String(), field, "the 500 keeps the call site's ids")
-				}
+			require.True(t, fault.fired(), "the rank read faulted")
+			assert.Contains(t, logs.String(), "failure_class="+tc.class)
+			assert.Positive(t, counter.n.Load(), "the transaction ran")
+			if !tc.inTx {
+				assert.Equal(t, http.StatusOK, code, "the transaction decides: %s", body)
+				assert.False(t, tempOverrideExists(t, f.ts.DB, ch, f.target.ID), "the transaction revoked the grant")
+				return
 			}
-			assert.Equal(t, tc.inTx, counter.n.Load() > 0, "which read faulted")
+			assert.Equal(t, http.StatusInternalServerError, code, body)
+			for _, field := range []string{"server_id=" + f.serverID, "channel_id=" + ch, "target_id=" + f.target.ID} {
+				assert.Contains(t, logs.String(), field, "the 500 keeps the call site's ids")
+			}
 			assert.True(t, tempOverrideExists(t, f.ts.DB, ch, f.target.ID), "the grant is untouched")
 		})
 	}
@@ -303,8 +313,81 @@ func TestRevokeTempAccess_HierarchyReadFailureIs500WithClass(t *testing.T) {
 			moderationCall{"revoke", http.MethodDelete, "/temp-access", map[string]string{"channel_id": ch}})
 		assert.Equal(t, http.StatusForbidden, code, body)
 		assert.Contains(t, body, "equal or higher role position")
-		assert.NotContains(t, logs.String(), "voice_mod_hierarchy_read")
+		assert.NotContains(t, logs.String(), "rank_read")
+		assert.True(t, tempOverrideExists(t, f.ts.DB, ch, senior.ID), "a refused revoke leaves the grant")
 	})
+}
+
+// The pool rank read fails, so the pool's need falls back to Move Members and
+// the revoke preflight passes on a channel where the delegate holds Move alone.
+// The target ranks above the delegate. The transaction ranks the target again,
+// needs "Move any rank" on the named channel and refuses with the hierarchy
+// 403, and the grant stays. Kills: the revoke closure tests the pool's need
+// (ctx.poolNeed) in place of the need it computed (ctx.need).
+func TestRevokeTempAccess_PoolRankReadFailure_TransactionNeedDecides(t *testing.T) {
+	f := newDelegateFixture(t, "rvpool")
+	ch := f.voiceChannel(t, "rvpool-ch")
+	f.allowMove(t, ch)
+	senior := f.seniorTarget(t, "rvpool")
+	seedTempGrant(t, f.ts, f.serverID, ch, senior.ID)
+	router, counter, fault, logs := faultyHandler(t, f.ts)
+
+	fault.arm(voiceRankReadFragment, 1)
+	code, body := doModeration(t, router, f.delegate.ID, f.serverID, senior.ID,
+		moderationCall{"revoke", http.MethodDelete, pathTempAccess, map[string]string{"channel_id": ch}})
+	require.True(t, fault.fired(), "the pool rank read faulted")
+	assert.Contains(t, logs.String(), "failure_class=voice_mod_pool_rank_read")
+	assert.Positive(t, counter.n.Load(), "the pool's need passed the preflight, so the transaction ran")
+	assert.Equal(t, http.StatusForbidden, code, body)
+	assert.JSONEq(t, hierarchyBody, body)
+	assert.True(t, tempOverrideExists(t, f.ts.DB, ch, senior.ID), "a refused revoke leaves the grant")
+}
+
+// The Move twin of the revoke case above. The pool rank read fails, so the
+// pool's need falls back to Move Members and the destination preflight
+// passes. The decision transaction ranks the senior target again and needs
+// "Move any rank" on the destination and on every visible source. Each case
+// holds that bit on one of the two channels and Move alone on the other, so
+// only the check on the other channel can refuse. The answer is the hierarchy
+// 403 after BeginTx, the target gets no move signal and stays at its source,
+// and no audit row is written. The target can join the destination, so no
+// grant transaction runs. Kills: the destination check or the source check
+// tests the pool's need (mod.poolNeed) in place of the transaction's
+// (mod.need).
+func TestServerMove_PoolRankReadFailure_TransactionNeedDecides(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// anyRankAtDest gives the delegate "Move any rank" on the destination
+		// and Move alone on the source. false is the reverse.
+		anyRankAtDest bool
+	}{{"destination lacks the need", false}, {"source lacks the need", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDelegateFixture(t, "mvpool")
+			src := f.voiceChannel(t, "mvpool-src")
+			dest := f.voiceChannel(t, "mvpool-dest")
+			anyRank, moveOnly := src, dest
+			if tc.anyRankAtDest {
+				anyRank, moveOnly = dest, src
+			}
+			f.ts.CreateChannelOverride(t, anyRank, "user", f.delegate.ID, moveAnyRank, 0)
+			f.allowMove(t, moveOnly)
+			senior := f.seniorTarget(t, "mvpool")
+			joinVoice(t, f.ts, src, senior.ID)
+			router, counter, fault, logs := faultyHandler(t, f.ts)
+
+			fault.arm(voiceRankReadFragment, 1)
+			code, body := observeMove(t, f.ts, senior, src, dest, func() (int, string) {
+				return doModeration(t, router, f.delegate.ID, f.serverID, senior.ID,
+					moderationCall{"move", http.MethodPost, pathMove, map[string]string{"target_channel_id": dest}})
+			})
+			require.True(t, fault.fired(), "the pool rank read faulted")
+			assert.Contains(t, logs.String(), "failure_class=voice_mod_pool_rank_read")
+			assert.Positive(t, counter.n.Load(), "the pool's need passed the preflight, so the transaction ran")
+			assert.Equal(t, http.StatusForbidden, code, body)
+			assert.JSONEq(t, hierarchyBody, body)
+			assert.Equal(t, 0, auditMoveCount(t, f.ts, f.serverID, senior.ID), "a refused move writes no audit row")
+		})
+	}
 }
 
 // A self-move is decided by resolveActorVoiceChannelTx, which keeps the general
