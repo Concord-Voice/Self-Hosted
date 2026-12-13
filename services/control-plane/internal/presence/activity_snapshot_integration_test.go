@@ -41,7 +41,7 @@ func TestActivitySnapshot_PostgresCandidateSupersetAndFreshAuthorization(t *test
 	ctx := context.Background()
 
 	t.Run("server voice candidate is authorized against fresh policy", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
+		require.NoError(t, testhelpers.TruncateAllTables(ownerPool(t)))
 		require.NoError(t, redistest.Reset(ctx, redisClient))
 		viewerID := testhelpers.CreateUser(t, db)
 		senderID, serverID, channelID := createServerVoiceBuilderFixture(t, db, "Concord", "General")

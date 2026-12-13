@@ -14,6 +14,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
 // Regression for the accept-time eligibility gap in Wing +1 seats (follow-up to
@@ -209,14 +210,27 @@ func TestSeatAccept_EligibilityReadFailureFailsClosed(t *testing.T) {
 	seatID := invitedSeat(t, env.Svc, payer, holder)
 
 	ctx := context.Background()
+	// Break only the eligibility read, which names this table. The runtime role
+	// cannot alter tables, so the owner renames it before the seat transaction
+	// opens and restores it right after.
+	admin := dbtest.AdminDB(t)
+	_, renameErr := admin.ExecContext(ctx, `ALTER TABLE dm_block_reconciliations RENAME TO dm_block_reconciliations_gone`)
+	require.NoError(t, renameErr)
+	restored := false
+	restore := func() {
+		if restored {
+			return
+		}
+		restored = true
+		_, restoreErr := admin.ExecContext(context.Background(), `ALTER TABLE dm_block_reconciliations_gone RENAME TO dm_block_reconciliations`)
+		require.NoError(t, restoreErr)
+	}
+	t.Cleanup(restore)
 	_, err := env.Svc.runSeatTx(ctx, subID, []uuid.UUID{payer, holder},
 		func(tx *sql.Tx, present map[uuid.UUID]bool) (seatOutcome, error) {
-			// Break only the eligibility read, which names this table. The rename
-			// happens in the seat transaction, so the error rolls it back.
-			_, execErr := tx.ExecContext(ctx, `ALTER TABLE dm_block_reconciliations RENAME TO dm_block_reconciliations_gone`)
-			require.NoError(t, execErr)
 			return env.Svc.acceptLocked(ctx, tx, present, uuid.MustParse(seatID), payer, holder)
 		})
+	restore()
 
 	require.Error(t, err)
 	var refused *errSeatRefused
@@ -226,7 +240,7 @@ func TestSeatAccept_EligibilityReadFailureFailsClosed(t *testing.T) {
 	assert.Equal(t, SeatStatePending, state)
 	assert.Equal(t, 1, scalarInt(t, env.DB,
 		`SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'dm_block_reconciliations'`),
-		"the rename rolled back with the failed accept")
+		"the table is back under its own name after the fault is removed")
 }
 
 // waitForUsersLockWaiter returns once a backend is blocked on the users-row

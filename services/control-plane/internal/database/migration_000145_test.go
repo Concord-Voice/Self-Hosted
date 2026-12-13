@@ -33,7 +33,10 @@ func TestMigration000145_ParentLockSerializesRevocationInsert(t *testing.T) {
 	require.NoError(t, err)
 	oldConn, err := db.Conn(context.Background())
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, oldConn.Close()) })
+	// The owner pool holds three connections. The old-trigger probe returns its
+	// connection before the forward probe takes its own, so the lock-waiter
+	// query below still finds one free; Close on a closed Conn only errors.
+	t.Cleanup(func() { _ = oldConn.Close() })
 	insertTx, err := oldConn.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
 	defer func() { _ = insertTx.Rollback() }()
@@ -51,6 +54,7 @@ func TestMigration000145_ParentLockSerializesRevocationInsert(t *testing.T) {
 		t.Fatal("old FOR SHARE trigger unexpectedly waited on a parent FOR SHARE lock")
 	}
 	require.NoError(t, insertTx.Rollback())
+	require.NoError(t, oldConn.Close())
 	require.NoError(t, parentTx.Rollback())
 	_, err = db.Exec(up)
 	require.NoError(t, err)
