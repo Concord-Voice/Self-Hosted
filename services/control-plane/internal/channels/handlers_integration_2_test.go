@@ -14,6 +14,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/e2eekeys"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -1499,10 +1500,12 @@ func withRenamedTable(t *testing.T, ts *testhelpers.TestServer, table string, fn
 	t.Helper()
 	stmts, ok := renameTableStmts[table]
 	require.True(t, ok, "withRenamedTable: %q not in renameTableStmts allowlist", table)
-	_, err := ts.DB.Exec(stmts.rename)
+	// The rename is DDL, which only the owner may run.
+	owner := dbtest.AdminDB(t)
+	_, err := owner.Exec(stmts.rename)
 	require.NoError(t, err, "rename %s", table)
 	defer func() {
-		if _, revertErr := ts.DB.Exec(stmts.revert); revertErr != nil {
+		if _, revertErr := owner.Exec(stmts.revert); revertErr != nil {
 			t.Logf("testhelpers: failed to revert %s rename: %v", table, revertErr)
 		}
 	}()
