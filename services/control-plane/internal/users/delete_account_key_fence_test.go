@@ -145,6 +145,13 @@ func TestEraseRefusedWithoutChannelFencer(t *testing.T) {
 	require.ErrorIs(t, err, ErrChannelKeyFencerUnavailable)
 	assert.Equal(t, 1, countUsers(t, db, erased))
 	assert.True(t, membershipExists(t, db, serverID, erased))
+	// The refusal comes before any write: the account stays enabled and no
+	// erasure job is queued.
+	var disabled, queued bool
+	require.NoError(t, db.QueryRow(`SELECT disabled, EXISTS(SELECT 1 FROM account_erasure_jobs WHERE user_id = $1) FROM users WHERE id = $1`,
+		erased).Scan(&disabled, &queued))
+	assert.False(t, disabled, "an unwired fencer must not disable the account")
+	assert.False(t, queued, "an unwired fencer must not queue an erasure job")
 	_, _, found := channelRevocations(t, db, channels[0])
 	assert.False(t, found)
 

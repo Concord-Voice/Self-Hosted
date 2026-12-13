@@ -524,6 +524,9 @@ func (s *AccountService) DeleteAccount(ctx context.Context, request AccountErasu
 	if err != nil {
 		return err
 	}
+	if err := s.requireChannelFencerForErasure(ctx, creatorID); err != nil {
+		return err
+	}
 	enqueueErr := s.enqueueAccountErasure(ctx, request, candidates)
 	s.settleErasurePasswordAttempt(request.PasswordAttempt, "Could not settle account-erasure password attempt")
 	s.refundBusyErasure(ctx, enqueueErr, request.MFACharge)
@@ -560,6 +563,27 @@ func (s *AccountService) erasurePrivateCallCandidates(ctx context.Context, creat
 		return nil, errors.New("delete account: private-call erasure wiring unavailable")
 	}
 	return candidates, nil
+}
+
+// requireChannelFencerForErasure refuses, before any write, an erasure the job
+// could not finish: one with a non-owned server membership and no channel
+// fencer. The account then stays enabled and no job is queued. The job keeps
+// its own check for a membership added after this read.
+func (s *AccountService) requireChannelFencerForErasure(ctx context.Context, creatorID uuid.UUID) error {
+	if s.channelKeyFencer != nil {
+		return nil
+	}
+	var nonOwned bool
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM server_members sm
+		JOIN servers sv ON sv.id = sm.server_id
+		WHERE sm.user_id = $1 AND sv.owner_id <> $1)`, creatorID).Scan(&nonOwned); err != nil {
+		return fmt.Errorf("delete account: read non-owned servers: %w", err)
+	}
+	if nonOwned {
+		return ErrChannelKeyFencerUnavailable
+	}
+	return nil
 }
 
 // settleErasurePasswordAttempt settles the reserved password attempt on a
