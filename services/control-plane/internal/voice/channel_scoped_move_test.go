@@ -433,7 +433,7 @@ func TestChannelScopedMove_AdministratorRoleKeepsBypass(t *testing.T) {
 
 			// Each actor's Disconnect must queue its own command, so no earlier
 			// subtest's command can satisfy this one.
-			_, err := dbtest.ExecReplica(f.ts.DB, `DELETE FROM voice_command_outbox`)
+			_, err := dbtest.ExecReplica(dbtest.AdminDB(t), `DELETE FROM voice_command_outbox`)
 			require.NoError(t, err)
 			seedOutboxVoiceSession(t, f.ts, from, f.target.ID)
 			w := f.disconnect(t, actor.user, f.target.ID)
