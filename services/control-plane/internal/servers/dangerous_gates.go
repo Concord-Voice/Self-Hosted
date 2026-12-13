@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -139,16 +138,12 @@ func (h *Handler) updateServerGated(
 		if err != nil {
 			return err
 		}
-		setClauses, args, argIdx, mediaKeys := buildUpdateClauses(
+		args, mediaKeys := buildUpdateArgs(
 			in.serverID, in.req, in.iconURLProvided, in.iconURL, in.bannerURLProvided, in.bannerURL, effectiveTag,
 		)
-		args = append(args, in.serverID)
-		updateQuery := fmt.Sprintf("UPDATE servers SET %s WHERE id = $%d RETURNING name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at, tag_text, tag_icon, tag_color", //nolint:gosec // setClauses are hardcoded column names, argIdx is an integer — no injection risk // nosemgrep:concord-go-sql-sprintf
-			strings.Join(setClauses, ", "), argIdx)
 
 		var tagText, tagIcon, tagColor sql.NullString
-		// nosemgrep: go.net.sql.go-vanillasql-format-string-sqli-taint-med-conf.go-vanillasql-format-string-sqli-taint-med-conf,go.net.sql.go-vanillasql-format-string-sqli-taint.go-vanillasql-format-string-sqli-taint
-		err = tx.QueryRowContext(ctx, updateQuery, args...).Scan( //nolint:gosec // updateQuery composed by buildUpdateClauses: hardcoded column names + integer argIdx via fmt.Sprintf; user values flow only through args... as parameterized $N placeholders. See matching nosemgrep on the fmt.Sprintf above.
+		err = tx.QueryRowContext(ctx, updateServerSQL, args...).Scan(
 			&server.Name, &server.IconURL, &server.BannerURL, &server.OwnerID,
 			&server.AllowEmbeddedContent, &server.CreatedAt, &server.UpdatedAt,
 			&tagText, &tagIcon, &tagColor,

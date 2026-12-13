@@ -1021,53 +1021,58 @@ func parseServerTagRequest(raw json.RawMessage) (parsedServerTag, *mediaRefusal)
 	return parsedServerTag{action: serverTagSet, tag: validated}, nil
 }
 
-// buildUpdateClauses constructs the SET clauses, args, and media cleanup keys for UpdateServer.
-func buildUpdateClauses(
+const updateServerSQL = `
+	UPDATE servers
+	SET name = $1,
+		updated_at = NOW(),
+		icon_url = CASE WHEN $2 THEN $3::text ELSE icon_url END,
+		banner_url = CASE WHEN $4 THEN $5::text ELSE banner_url END,
+		allow_embedded_content = CASE WHEN $6 THEN $7::boolean ELSE allow_embedded_content END,
+		tag_text = CASE WHEN $8 THEN $9::text ELSE tag_text END,
+		tag_icon = CASE WHEN $8 THEN $10::text ELSE tag_icon END,
+		tag_color = CASE WHEN $8 THEN $11::text ELSE tag_color END
+	WHERE id = $12
+	RETURNING name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at, tag_text, tag_icon, tag_color
+`
+
+// buildUpdateArgs constructs the parameterized arguments and media cleanup keys for updateServerSQL.
+func buildUpdateArgs(
 	serverID string,
 	req UpdateServerRequest,
 	iconURLProvided bool, iconURL *string,
 	bannerURLProvided bool, bannerURL *string,
 	tag parsedServerTag,
-) (setClauses []string, args []interface{}, argIdx int, mediaKeysToDelete []string) {
-	setClauses = []string{"name = $1", "updated_at = NOW()"}
-	args = []interface{}{req.Name}
-	argIdx = 2
-
-	if iconURLProvided {
-		setClauses = append(setClauses, fmt.Sprintf("icon_url = $%d", argIdx))
-		args = append(args, iconURL)
-		argIdx++
-		if iconURL == nil {
-			mediaKeysToDelete = append(mediaKeysToDelete, fmt.Sprintf("server-icons/%s", serverID))
-		}
+) (args []interface{}, mediaKeysToDelete []string) {
+	if iconURLProvided && iconURL == nil {
+		mediaKeysToDelete = append(mediaKeysToDelete, fmt.Sprintf("server-icons/%s", serverID))
 	}
-	if bannerURLProvided {
-		setClauses = append(setClauses, fmt.Sprintf("banner_url = $%d", argIdx))
-		args = append(args, bannerURL)
-		argIdx++
-		if bannerURL == nil {
-			mediaKeysToDelete = append(mediaKeysToDelete, fmt.Sprintf("server-banners/%s", serverID))
-		}
-	}
-	if req.AllowEmbeddedContent != nil {
-		setClauses = append(setClauses, fmt.Sprintf("allow_embedded_content = $%d", argIdx))
-		args = append(args, *req.AllowEmbeddedContent)
-		argIdx++
-	}
-	switch tag.action {
-	case serverTagClear:
-		setClauses = append(setClauses, "tag_text = NULL", "tag_icon = NULL", "tag_color = NULL")
-	case serverTagSet:
-		setClauses = append(setClauses,
-			fmt.Sprintf("tag_text = $%d", argIdx),
-			fmt.Sprintf("tag_icon = $%d", argIdx+1),
-			fmt.Sprintf("tag_color = $%d", argIdx+2),
-		)
-		args = append(args, tag.tag.Text, tag.tag.Icon, tag.tag.Color)
-		argIdx += 3
+	if bannerURLProvided && bannerURL == nil {
+		mediaKeysToDelete = append(mediaKeysToDelete, fmt.Sprintf("server-banners/%s", serverID))
 	}
 
-	return setClauses, args, argIdx, mediaKeysToDelete
+	allowEmbeddedProvided := req.AllowEmbeddedContent != nil
+	allowEmbeddedVal := false
+	if allowEmbeddedProvided {
+		allowEmbeddedVal = *req.AllowEmbeddedContent
+	}
+
+	tagProvided := tag.action != serverTagAbsent
+	var tagText, tagIcon, tagColor sql.NullString
+	if tag.action == serverTagSet {
+		tagText = sql.NullString{String: tag.tag.Text, Valid: true}
+		tagIcon = sql.NullString{String: tag.tag.Icon, Valid: true}
+		tagColor = sql.NullString{String: tag.tag.Color, Valid: true}
+	}
+
+	args = []interface{}{
+		req.Name,
+		iconURLProvided, iconURL,
+		bannerURLProvided, bannerURL,
+		allowEmbeddedProvided, allowEmbeddedVal,
+		tagProvided, tagText, tagIcon, tagColor,
+		serverID,
+	}
+	return args, mediaKeysToDelete
 }
 
 // DeleteServer deletes a server (owner only)
