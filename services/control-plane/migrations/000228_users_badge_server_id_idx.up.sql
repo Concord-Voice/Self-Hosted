@@ -1,4 +1,4 @@
--- 000218_users_badge_server_id_idx.up.sql
+-- 000228_users_badge_server_id_idx.up.sql
 -- Partial index on users.badge_server_id supporting bounded post-commit cleanup
 -- and profile_updated fanout when a server tag is cleared or a server is deleted.
 --

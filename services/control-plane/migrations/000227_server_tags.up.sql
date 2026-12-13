@@ -1,4 +1,4 @@
--- 000217_server_tags.up.sql
+-- 000227_server_tags.up.sql
 -- Adds server-scoped tag columns on servers and the user-worn opt-in badge
 -- pointer on users.
 --
@@ -10,7 +10,7 @@
 -- DeleteServer or owner account erasure (ON DELETE CASCADE) against concurrent
 -- RemoveMember, BanMember, and PATCH /users/me transactions that follow the
 -- canonical users -> servers order. Read paths join server_members and servers
--- for immediate fail-closed revocation safety, and migration 000218 adds a
+-- for immediate fail-closed revocation safety, and migration 000228 adds a
 -- partial index concurrently for bounded post-commit wearer cleanup.
 --
 -- All four columns are nullable with no default (metadata-only on PG16).

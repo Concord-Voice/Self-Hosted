@@ -1,5 +1,5 @@
--- 000217_server_tags.down.sql
--- Guarded down migration for 000217_server_tags.
+-- 000227_server_tags.down.sql
+-- Guarded down migration for 000227_server_tags.
 --
 -- Acquires ACCESS EXCLUSIVE locks in canonical users -> servers order BEFORE
 -- checking for populated tag/badge data so no concurrent write can slip in
@@ -9,9 +9,9 @@
 -- so partial-rollback retries remain safe.
 --
 -- Recovery after a refused or timed-out down: golang-migrate records the target
--- version (216) as dirty while this file's implicit transaction rolled back and
--- the schema remains at 217. Confirm the columns still exist, then force 217
--- (never force 216 past this guard while tag or badge data exists).
+-- version (226) as dirty while this file's implicit transaction rolled back and
+-- the schema remains at 227. Confirm the columns still exist, then force 227
+-- (never force 226 past this guard while tag or badge data exists).
 
 SET LOCAL lock_timeout = '3s';
 
@@ -35,7 +35,7 @@ BEGIN
             INTO has_data;
         IF has_data THEN
             RAISE EXCEPTION
-                'cannot roll back 000217_server_tags: users.badge_server_id contains non-null data'
+                'cannot roll back 000227_server_tags: users.badge_server_id contains non-null data'
                 USING ERRCODE = 'restrict_violation';
         END IF;
     END IF;
@@ -53,7 +53,7 @@ BEGIN
                 INTO has_data;
             IF has_data THEN
                 RAISE EXCEPTION
-                    'cannot roll back 000217_server_tags: servers tag columns contain non-null data'
+                    'cannot roll back 000227_server_tags: servers tag columns contain non-null data'
                     USING ERRCODE = 'restrict_violation';
             END IF;
         END IF;

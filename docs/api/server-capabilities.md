@@ -48,6 +48,7 @@ before allocation; it does not change existing rows or reads.
 | `auth.emailVerificationRequired` | boolean | Always `true` — password registration always requires email verification; SMTP only changes delivery (real email vs the dev stdout/Redis code path). |
 | `auth.mfaEnabled` | boolean | Always `true` (MFA is structurally available). |
 | `auth.mfaMethods` | string[] | `["totp"]`, plus `"webauthn"` when a WebAuthn RP is configured. Always present (never `null`). |
+| `auth.phoneMfa` | object, optional | Present only after a complete, enabled phone-MFA configuration has passed startup validation. Its `enabled` value is `true`; `routes` lists the available `text` and/or `whatsapp` choices; `consentVersion`, `consentRetentionDays`, `termsUrl`, and `privacyUrl` are the operator's delivery disclosure; `recoverySupported` says the server supports the phone leg of hardened recovery. It never includes a Twilio identifier, credential, enrolled number, or account-specific state. A missing object means the client must not render phone enrollment or delivery controls. |
 | `auth.oauthProviders` | string[] | Subset of `["google","apple"]` per server SSO config on SaaS. Always `[]` on self-hosted, even when provider enable flags are true. Empty array (not `null`) suppresses the primary SSO options. |
 | `auth.ldapEnabled` | boolean | Currently always `false` (no backend yet; additive). |
 | `auth.samlEnabled` | boolean | Currently always `false` (no backend yet; additive). |
@@ -57,6 +58,7 @@ before allocation; it does not change existing rows or reads.
 | `features.entitlementMode` | string | `"saas"` or `"self-hosted-unlocked"` (derived from `instanceType`). On self-hosted, the control-plane entitlement resolver returns the maximal current entitlement set for every user. |
 | `features.activityHistorySupported` | boolean, optional | Emitted as `true` only when the cluster gate is enabled and the replica count was explicitly set to one. Otherwise omitted; the backend does not emit `false`. |
 | `features.chunkedAttachmentUpload` | boolean | Whether the chunked upload session routes are reachable on this deployment (#2157). Always emitted — deliberately not `omitempty`, because an explicit `false` is the useful answer when object storage or the session Redis is absent. Mirrors the route-registration condition exactly (`internal/api/router.go:816`). A server that predates the field omits it; the client's zero value is `false`, so it fails closed to the single-shot path. |
+| `features.serverTagsSupported` | boolean | Whether this deployment supports server tags (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false` and hides server-tag controls. |
 | `policyVersion` | string | Bumped when the server policy set changes. Current value: `"2026-10-01"`, including the self-hosted SSO policy. |
 
 ### SSO deployment policy
@@ -96,7 +98,8 @@ operator/disclosure-unavailable state.
 
 The schema is **versioned by addition**: new fields are optional. **Old clients
 ignore unknown fields, and new clients tolerate missing *optional* fields**. The
-rule covers additive fields only — the table above marks exactly one field optional,
+rule covers additive fields only — the table above marks `auth.phoneMfa` and
+`features.activityHistorySupported` optional,
 and the rest are always emitted. A client MUST NOT treat a missing
 `auth.mfaEnabled` or `features.e2eeEnforcedEverywhere` as a tolerable absence and
 degrade its posture; an absent non-optional field is a malformed response. The
@@ -125,6 +128,15 @@ GET /api/v1/server/capabilities
     "emailVerificationRequired": true,
     "mfaEnabled": true,
     "mfaMethods": ["totp", "webauthn"],
+    "phoneMfa": {
+      "enabled": true,
+      "routes": ["text", "whatsapp"],
+      "consentVersion": "2026-12",
+      "consentRetentionDays": 30,
+      "termsUrl": "https://example.com/terms",
+      "privacyUrl": "https://example.com/privacy",
+      "recoverySupported": true
+    },
     "oauthProviders": ["google", "apple"],
     "ldapEnabled": false,
     "samlEnabled": false
@@ -135,7 +147,8 @@ GET /api/v1/server/capabilities
     "maxMembersPerServer": 500,
     "entitlementMode": "saas",
     "activityHistorySupported": true,
-    "chunkedAttachmentUpload": true
+    "chunkedAttachmentUpload": true,
+    "serverTagsSupported": true
   },
   "policyVersion": "2026-10-01"
 }
@@ -159,7 +172,8 @@ GET /api/v1/server/capabilities
     "e2eeEnforcedEverywhere": true,
     "maxMembersPerServer": 500,
     "entitlementMode": "self-hosted-unlocked",
-    "chunkedAttachmentUpload": false
+    "chunkedAttachmentUpload": false,
+    "serverTagsSupported": true
   },
   "policyVersion": "2026-10-01"
 }

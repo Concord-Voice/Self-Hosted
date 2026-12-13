@@ -90,16 +90,16 @@ type ssoLinkProof struct{ verifiedMethod string }
 // SSO as a flow that must not mint unfenced; this is that fix. The unlocked
 // `disabled` read had the identical shape and is closed by the same change.
 func (h *Handler) IssueAccessAndRefresh(ctx context.Context, userID string) (accessToken, refreshToken, sessionID string, err error) {
-	return h.issueAccessAndRefresh(ctx, userID, nil, nil, nil)
+	return h.issueAccessAndRefresh(ctx, userID, nil, nil, nil, nil)
 }
 
 // IssueAccessAndRefreshBound mints a session only when the credential epoch
 // remains the one under which the caller authorized the request.
 func (h *Handler) IssueAccessAndRefreshBound(ctx context.Context, userID, expectedEpoch string, identity SSOIdentityLink) (accessToken, refreshToken, sessionID string, err error) {
-	return h.issueAccessAndRefresh(ctx, userID, &expectedEpoch, &identity, nil)
+	return h.issueAccessAndRefresh(ctx, userID, &expectedEpoch, &identity, nil, nil)
 }
 
-func (h *Handler) issueAccessAndRefresh(ctx context.Context, userID string, expectedEpoch *string, identity *SSOIdentityLink, proof *ssoLinkProof) (accessToken, refreshToken, sessionID string, err error) {
+func (h *Handler) issueAccessAndRefresh(ctx context.Context, userID string, expectedEpoch *string, identity *SSOIdentityLink, proof *ssoLinkProof, validator LoginProofValidator) (accessToken, refreshToken, sessionID string, err error) {
 	// Resolve the tier BEFORE opening the transaction. GetTier is a Redis GET
 	// that reads through to the subscriptions table on a miss, so calling it
 	// under the row lock would acquire a second pool connection while this
@@ -122,9 +122,14 @@ func (h *Handler) issueAccessAndRefresh(ctx context.Context, userID string, expe
 	if err != nil {
 		return "", "", "", err
 	}
-	userState, err := h.lockSSOMintUser(ctx, tx, userID, expectedEpoch, identity != nil, proof)
+	userState, err := h.lockSSOMintUser(ctx, tx, userID, expectedEpoch, identity != nil, proof, validator != nil)
 	if err != nil {
 		return "", "", "", err
+	}
+	if validator != nil {
+		if err := validator(ctx, tx); err != nil {
+			return "", "", "", err
+		}
 	}
 	family, err := loginfamily.CreateFamilyTx(ctx, tx, userAuthority, userState.credentialEpoch.String)
 	if err != nil {
@@ -181,7 +186,7 @@ func (h *Handler) issueAccessAndRefresh(ctx context.Context, userID string, expe
 
 // lockSSOMintUser reads SSO state after lockMintUserTx has acquired authority.
 // Keeping this read separate gives it a fresh snapshot after the user-lock wait.
-func (h *Handler) lockSSOMintUser(ctx context.Context, tx *sql.Tx, userID string, expectedEpoch *string, linking bool, proof *ssoLinkProof) (ssoMintUserState, error) {
+func (h *Handler) lockSSOMintUser(ctx context.Context, tx *sql.Tx, userID string, expectedEpoch *string, linking bool, proof *ssoLinkProof, phoneProof bool) (ssoMintUserState, error) {
 	var state ssoMintUserState
 	var disabled, passwordDisabled bool
 	var methods, recoveryOnly []string
@@ -209,7 +214,15 @@ func (h *Handler) lockSSOMintUser(ctx context.Context, tx *sql.Tx, userID string
 		return ssoMintUserState{}, ErrSSOPasswordDisabled
 	}
 	loginMethods := ssoLoginMethods(methods, recoveryOnly)
-	if len(loginMethods) > 0 && proof == nil {
+	phoneRequired, err := h.phoneSignInRequiredTx(ctx, tx, userID)
+	if err != nil {
+		return ssoMintUserState{}, fmt.Errorf("read SSO phone MFA policy: %w", err)
+	}
+	// An explicitly recovery-only phone remains unavailable for sign-in. A
+	// durable sign-in phone, however, must force a proof even though raw SMS is
+	// intentionally excluded from the legacy users.mfa_methods mirror.
+	phoneRequired = phoneRequired && !ssoHasMethod(recoveryOnly, "sms")
+	if (len(loginMethods) > 0 || phoneRequired) && proof == nil {
 		return ssoMintUserState{}, ErrMFARequired
 	}
 	if proof == nil {
@@ -218,6 +231,12 @@ func (h *Handler) lockSSOMintUser(ctx context.Context, tx *sql.Tx, userID string
 	method := proof.verifiedMethod
 	if method == "backup_code" {
 		method = "totp"
+	}
+	// Raw users.mfa_methods SMS state is legacy metadata, never authority. A
+	// phone proof reaches here only with a transaction-bound validator; that
+	// validator verifies the durable factor, route, generation and policy.
+	if method == "sms" && phoneProof {
+		return state, nil
 	}
 	if !ssoHasMethod(loginMethods, method) {
 		return ssoMintUserState{}, ErrSSOLinkProofInvalid
@@ -228,6 +247,10 @@ func (h *Handler) lockSSOMintUser(ctx context.Context, tx *sql.Tx, userID string
 // Mirror mfa.GetLoginMethods on the already-locked users row. The recovery-only
 // restriction lapses when it would leave the user without a sign-in factor.
 func ssoLoginMethods(methods, recoveryOnly []string) []string {
+	// users.mfa_methods.sms is legacy metadata. It cannot authorize an SSO
+	// link; a verified durable factor reaches this path only through the
+	// transaction-bound phone proof validator.
+	methods = ssoWithoutMethod(methods, "sms")
 	hasOtherSignInFactor := false
 	for _, method := range methods {
 		if (method == "totp" || method == "webauthn" || method == "email") && !ssoHasMethod(recoveryOnly, method) {
@@ -245,6 +268,16 @@ func ssoLoginMethods(methods, recoveryOnly []string) []string {
 		}
 	}
 	return eligible
+}
+
+func ssoWithoutMethod(methods []string, excluded string) []string {
+	filtered := make([]string, 0, len(methods))
+	for _, method := range methods {
+		if method != excluded {
+			filtered = append(filtered, method)
+		}
+	}
+	return filtered
 }
 
 func ssoHasMethod(methods []string, candidate string) bool {
@@ -285,7 +318,7 @@ func (h *Handler) IssueMFAChallenge(ctx context.Context, userID string) (
 	// Use the error-returning login-method lookup as the enrollment gate.
 	// Recovery-only methods cannot satisfy an SSO challenge and must not turn
 	// an already-authorized SSO login into an unanswerable methods:[] response.
-	loginMethods, err = h.mfaChecker.GetLoginMethods(ctx, userID)
+	loginMethods, err = h.primaryLoginMethods(ctx, userID)
 	if err != nil {
 		return "", nil, nil, nil, false, fmt.Errorf("get login methods: %w", err)
 	}

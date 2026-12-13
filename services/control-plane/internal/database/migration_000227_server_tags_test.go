@@ -9,31 +9,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func migration000217UpSQL(t *testing.T) string {
+func migration000227UpSQL(t *testing.T) string {
 	t.Helper()
-	return migrationReadFile(t, "../../migrations/000217_server_tags.up.sql")
+	return migrationReadFile(t, "../../migrations/000227_server_tags.up.sql")
 }
 
-func migration000217DownSQL(t *testing.T) string {
+func migration000227DownSQL(t *testing.T) string {
 	t.Helper()
-	return migrationReadFile(t, "../../migrations/000217_server_tags.down.sql")
+	return migrationReadFile(t, "../../migrations/000227_server_tags.down.sql")
 }
 
-func migration000218UpSQL(t *testing.T) string {
+func migration000228UpSQL(t *testing.T) string {
 	t.Helper()
-	return migrationReadFile(t, "../../migrations/000218_users_badge_server_id_idx.up.sql")
+	return migrationReadFile(t, "../../migrations/000228_users_badge_server_id_idx.up.sql")
 }
 
-func migration000218DownSQL(t *testing.T) string {
+func migration000228DownSQL(t *testing.T) string {
 	t.Helper()
-	return migrationReadFile(t, "../../migrations/000218_users_badge_server_id_idx.down.sql")
+	return migrationReadFile(t, "../../migrations/000228_users_badge_server_id_idx.down.sql")
 }
 
-type migration217Queryer interface {
+type migration227Queryer interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-func migration000217ColumnsPresent(t *testing.T, q migration217Queryer) (hasBadge bool, serverTagCols int, hasConstraint bool) {
+func migration000227ColumnsPresent(t *testing.T, q migration227Queryer) (hasBadge bool, serverTagCols int, hasConstraint bool) {
 	t.Helper()
 	require.NoError(t, q.QueryRow(`
 		SELECT EXISTS (
@@ -55,7 +55,7 @@ func migration000217ColumnsPresent(t *testing.T, q migration217Queryer) (hasBadg
 	return hasBadge, serverTagCols, hasConstraint
 }
 
-func migration000218IndexValid(t *testing.T, q migration217Queryer) (present bool, valid bool) {
+func migration000228IndexValid(t *testing.T, q migration227Queryer) (present bool, valid bool) {
 	t.Helper()
 	err := q.QueryRow(`
 		SELECT i.indisvalid
@@ -71,7 +71,7 @@ func migration000218IndexValid(t *testing.T, q migration217Queryer) (present boo
 	return true, valid
 }
 
-func TestMigration000217_ServersTagTupleConsistencyConstraint(t *testing.T) {
+func TestMigration000227_ServersTagTupleConsistencyConstraint(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
@@ -126,11 +126,11 @@ func TestMigration000217_ServersTagTupleConsistencyConstraint(t *testing.T) {
 	}
 }
 
-func TestMigration000217_DownRefusesWhenTagOrBadgeDataExists(t *testing.T) {
+func TestMigration000227_DownRefusesWhenTagOrBadgeDataExists(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
-	down := migration000217DownSQL(t)
+	down := migration000227DownSQL(t)
 	owner := testhelpers.CreateUser(t, db)
 	serverID := testhelpers.CreateServer(t, db, owner)
 
@@ -196,75 +196,75 @@ func TestMigration000217_DownRefusesWhenTagOrBadgeDataExists(t *testing.T) {
 		_, err = tx.Exec(down)
 		require.NoError(t, err)
 
-		hasBadge, serverTagCols, hasConstraint := migration000217ColumnsPresent(t, tx)
+		hasBadge, serverTagCols, hasConstraint := migration000227ColumnsPresent(t, tx)
 		assert.False(t, hasBadge)
 		assert.Zero(t, serverTagCols)
 		assert.False(t, hasConstraint)
 	})
 
-	hasBadge, serverTagCols, hasConstraint := migration000217ColumnsPresent(t, db)
+	hasBadge, serverTagCols, hasConstraint := migration000227ColumnsPresent(t, db)
 	assert.True(t, hasBadge)
 	assert.Equal(t, 3, serverTagCols)
 	assert.True(t, hasConstraint)
 }
 
-func TestMigration000217And000218_UpDownUpRoundTrip(t *testing.T) {
-	up217 := migration000217UpSQL(t)
-	down217 := migration000217DownSQL(t)
-	up218 := migration000218UpSQL(t)
-	down218 := migration000218DownSQL(t)
+func TestMigration000227And000228_UpDownUpRoundTrip(t *testing.T) {
+	up227 := migration000227UpSQL(t)
+	down227 := migration000227DownSQL(t)
+	up228 := migration000228UpSQL(t)
+	down228 := migration000228DownSQL(t)
 
 	// SetupTestDB registers its cleanup first; our cleanup runs before it (LIFO)
-	// so the shared DB is always restored to 000217+000218 before truncation.
+	// so the shared DB is always restored to 000227+000228 before truncation.
 	db, _ := testhelpers.SetupTestDB(t)
 	t.Cleanup(func() {
-		hasBadge, serverTagCols, hasConstraint := migration000217ColumnsPresent(t, db)
+		hasBadge, serverTagCols, hasConstraint := migration000227ColumnsPresent(t, db)
 		if !hasBadge || serverTagCols != 3 || !hasConstraint {
-			if _, err := db.Exec(up217); err != nil {
-				t.Errorf("cleanup: restore 000217: %v", err)
+			if _, err := db.Exec(up227); err != nil {
+				t.Errorf("cleanup: restore 000227: %v", err)
 			}
 		}
-		if present, valid := migration000218IndexValid(t, db); !present || !valid {
-			if _, err := db.Exec(up218); err != nil {
-				t.Errorf("cleanup: restore 000218: %v", err)
+		if present, valid := migration000228IndexValid(t, db); !present || !valid {
+			if _, err := db.Exec(up228); err != nil {
+				t.Errorf("cleanup: restore 000228: %v", err)
 			}
 		}
 	})
 
-	hasBadge, serverTagCols, hasConstraint := migration000217ColumnsPresent(t, db)
+	hasBadge, serverTagCols, hasConstraint := migration000227ColumnsPresent(t, db)
 	require.True(t, hasBadge)
 	require.Equal(t, 3, serverTagCols)
 	require.True(t, hasConstraint)
-	present, valid := migration000218IndexValid(t, db)
+	present, valid := migration000228IndexValid(t, db)
 	require.True(t, present)
 	require.True(t, valid)
 
-	// 000218 down -> 000217 down (plus idempotent repeat) -> 000217 up -> 000218 up.
-	_, err := db.Exec(down218)
-	require.NoError(t, err, "000218 down must drop partial index concurrently")
-	present, _ = migration000218IndexValid(t, db)
-	assert.False(t, present, "idx_users_badge_server_id must be gone after 000218 down")
+	// 000228 down -> 000227 down (plus idempotent repeat) -> 000227 up -> 000228 up.
+	_, err := db.Exec(down228)
+	require.NoError(t, err, "000228 down must drop partial index concurrently")
+	present, _ = migration000228IndexValid(t, db)
+	assert.False(t, present, "idx_users_badge_server_id must be gone after 000228 down")
 
-	_, err = db.Exec(down217)
-	require.NoError(t, err, "000217 down must succeed when tag and badge data are empty")
-	hasBadge, serverTagCols, hasConstraint = migration000217ColumnsPresent(t, db)
+	_, err = db.Exec(down227)
+	require.NoError(t, err, "000227 down must succeed when tag and badge data are empty")
+	hasBadge, serverTagCols, hasConstraint = migration000227ColumnsPresent(t, db)
 	assert.False(t, hasBadge)
 	assert.Zero(t, serverTagCols)
 	assert.False(t, hasConstraint)
 
-	_, err = db.Exec(down217)
-	require.NoError(t, err, "000217 down must be idempotent")
+	_, err = db.Exec(down227)
+	require.NoError(t, err, "000227 down must be idempotent")
 
-	_, err = db.Exec(up217)
-	require.NoError(t, err, "000217 up must re-apply cleanly")
-	hasBadge, serverTagCols, hasConstraint = migration000217ColumnsPresent(t, db)
+	_, err = db.Exec(up227)
+	require.NoError(t, err, "000227 up must re-apply cleanly")
+	hasBadge, serverTagCols, hasConstraint = migration000227ColumnsPresent(t, db)
 	assert.True(t, hasBadge)
 	assert.Equal(t, 3, serverTagCols)
 	assert.True(t, hasConstraint)
 
-	_, err = db.Exec(up218)
-	require.NoError(t, err, "000218 up must recreate partial index concurrently")
-	present, valid = migration000218IndexValid(t, db)
+	_, err = db.Exec(up228)
+	require.NoError(t, err, "000228 up must recreate partial index concurrently")
+	present, valid = migration000228IndexValid(t, db)
 	assert.True(t, present)
 	assert.True(t, valid)
 }

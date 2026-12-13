@@ -33,6 +33,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/managedredis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/members"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/migrationrunner"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
@@ -1175,6 +1176,11 @@ const keptTimeoutSweepBudget = 5 * time.Second
 // retired by then waits for the next hour.
 const loginFamilySweepBudget = 10 * time.Second
 
+// phoneMFACleanupBudget bounds durable cleanup independently from the earlier
+// hourly jobs. A backlog waits for the next pass rather than extending startup
+// or starving the login-family sweep.
+const phoneMFACleanupBudget = 5 * time.Second
+
 func runCleanup(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context)) {
 	runCleanupWithLoginFamilySweep(ctx, db, redisClient, log, ownershipCleanup, loginfamily.SweepRetiredEvidence)
 }
@@ -1243,7 +1249,19 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 		ownershipCleanup(taskCtx)
 	}
 
-	// Task 7: Retire eligible login-family evidence on its own bounded budget.
+	// Task 7: Purge expired durable phone MFA artifacts. This remains active
+	// while phone MFA is disabled so stale enrollment data cannot accumulate;
+	// CleanupExpiredPhoneMFA retains active factors and any unexpired fence.
+	phoneCtx, phoneCancel := context.WithTimeout(taskCtx, phoneMFACleanupBudget)
+	phoneResult, phoneErr := mfa.CleanupExpiredPhoneMFA(phoneCtx, db, mfa.PhoneMFACleanupBatch)
+	phoneCancel()
+	if phoneErr != nil {
+		log.Error("Cleanup: failed to purge expired phone MFA artifacts", "error", phoneErr)
+	} else if phoneResult.Total() > 0 {
+		log.Info("Cleanup: purged expired phone MFA artifacts", logKeyCount, phoneResult.Total())
+	}
+
+	// Task 8: Retire eligible login-family evidence on its own bounded budget.
 	// The adapter owns bounded pages and complete-unit commits.
 	familyCtx, familyCancel := context.WithTimeout(ctx, loginFamilySweepBudget)
 	result, sweepErr := sweep(familyCtx, db, 100)
