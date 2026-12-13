@@ -491,9 +491,9 @@ func TestGetLoginMethodsNeverLeavesAnMFAAccountWithNoMethod(t *testing.T) {
 		{name: "restriction would leave nothing", methods: "{webauthn}", recoveryOnly: "{webauthn}", want: []string{"webauthn"}},
 		{name: "every method restricted", methods: "{webauthn,email}", recoveryOnly: "{email,webauthn}", want: []string{"webauthn", "email"}},
 		{name: "no restriction", methods: "{totp}", recoveryOnly: "{}", want: []string{"totp"}},
-		// Sign-in cannot answer SMS, so a remainder of SMS alone lapses the
-		// restriction like an empty one.
-		{name: "only SMS would remain", methods: "{totp,sms}", recoveryOnly: "{totp}", want: []string{"totp", "sms"}},
+		// Raw users.mfa_methods SMS is legacy metadata, never a generic sign-in
+		// method. The recovery-only restriction therefore lapses onto TOTP.
+		{name: "only SMS would remain", methods: "{totp,sms}", recoveryOnly: "{totp}", want: []string{"totp"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := NewHandler(fakeMFADB(t, &mfaEventDB{mfaMethods: tc.methods, recoveryOnly: tc.recoveryOnly}), nil, logger.New("test"), nil, "test", nil, "test")

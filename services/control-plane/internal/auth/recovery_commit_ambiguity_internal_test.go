@@ -100,7 +100,7 @@ func (*ambiguousRecoveryMFAChecker) IssueRecoveryTokenTx(context.Context, *sql.T
 func (*ambiguousRecoveryMFAChecker) GetRecoveryMethods(context.Context, string) ([]string, error) {
 	return nil, nil
 }
-func (*ambiguousRecoveryMFAChecker) GenerateRecoveryChallenge(context.Context, string) (string, string, error) {
+func (*ambiguousRecoveryMFAChecker) GenerateRecoveryChallenge(context.Context, string, string) (string, string, error) {
 	return "", "", nil
 }
 

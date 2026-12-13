@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000219)
+## Existing Migrations (000001–000226)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -332,6 +332,11 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000217 | account_erasure_jobs | Creates `account_erasure_jobs` (one row per queued account erasure: the request-time Custom Status audience as `UUID[]`, `requested_at`, a worker `lease_until`, `attempts`) and `account_erasure_fence_progress` (one row per channel to fence, `done` set in the fence batch transaction, partial pending index). Both cascade from the account; progress rows cascade from their channel. The down drops both tables; a pending job is lost and its account stays disabled. |
 | 000218 | account_erasure_job_enumeration | Adds `enumerated` (`BOOLEAN`, default false) and `enumerated_through` (`UUID` server cursor) to `account_erasure_jobs`. The job, not the request, records the channels to fence, in bounded chunks outside the users lock; the final step refuses until `enumerated` is set. The down drops both columns. |
 | 000219 | account_erasure_graph_presence_audience | Adds `graph_presence_audience` (`UUID[]`, default empty) to `account_erasure_jobs`: the Custom Status audience the erasure request read for the graph-presence capture (empty when the account shows no Custom Status). The final step hands it to the capture as its prior audience. The down drops the column. |
+| 000222 | phone_mfa_schema | Stores verified phone factors, consent receipts, account-bound challenges, provider generations and recovery proofs. The downgrade checks for live authority, retained receipts and destination quarantine before removing the schema. [Phone MFA rollback procedure](../../../docs/runbooks/phone-mfa.md#disable-and-rollback) |
+| 000223 | index_phone_operations_factor | Find operations when a verified factor is removed. Indexes non-null `phone_mfa_operations.factor_id` values concurrently. |
+| 000224 | index_phone_consent_factor | Find consent receipts when a verified factor is removed. Indexes non-null `phone_mfa_consent_events.factor_id` values concurrently. |
+| 000225 | index_phone_recovery_operation | Find recovery proofs when an expired operation is removed. Indexes non-null `mfa_recovery_phone_proofs.operation_id` values concurrently. |
+| 000226 | index_phone_recovery_factor | Find recovery proofs when a verified factor is removed. Indexes non-null `mfa_recovery_phone_proofs.factor_id` values concurrently. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

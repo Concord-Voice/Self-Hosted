@@ -64,6 +64,8 @@ The [deploy controller](../infrastructure/deploy/concord-ctl.sh) selects `contro
 
 The client can read `GET /api/v1/client/config` and `GET /api/v1/server/capabilities` before sign-in. These endpoints describe the instance and its advertised features. The self-hosted deployment accepts password authentication. It refuses Google and Apple sign-in. [Public routes](../services/control-plane/internal/api/router.go) · [Deployment policy](../services/control-plane/internal/api/oauth_wiring.go)
 
+An authenticated owner can enroll optional phone MFA only after recording consent for the current disclosure version. A verified phone on an account with hardened recovery requires email and phone proofs from the same recovery ceremony. A partial proof does not authorize recovery. [Phone MFA runbook](runbooks/phone-mfa.md) · [Authentication API](api/openapi.yaml)
+
 1. The client sends the password to the control plane over TLS.
 2. The control plane checks the password hash and any required MFA challenge.
 3. The control plane issues a short-lived access JWT and a separate opaque refresh token. It stores a hash of the refresh token.
@@ -140,6 +142,8 @@ The [installer](../infrastructure/deploy/install-selfhost.sh) writes a fresh pro
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM` | Operator's mail provider | Deliver account verification and other service mail. |
 | `STORAGE_ENDPOINT`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY` | Operator's object storage provider | Identify and access the external bucket in `byo-s3` mode. |
 | `TRUSTED_PROXY_CIDRS`, `TRUSTED_PROXIES` | Installer placeholders, then measured gateway | Identify the proxy the control and media planes can trust. |
+
+Optional phone MFA uses Twilio Verify and stays off until its provider, destination-protection, route and consent-disclosure configuration validates. [Phone MFA runbook](runbooks/phone-mfa.md) · [Authentication API](api/openapi.yaml)
 
 ## Administration, backup and recovery
 

@@ -30,6 +30,12 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+You can now offer optional phone MFA through Twilio Verify while keeping email delivery independent.
+
+### Added
+
+- **Phone MFA:** Self-hosted operators can enable Twilio Verify enrollment and sign-in by configuring a dedicated Verify Service. Text delivery can use Twilio's RCS upgrade where available, and WhatsApp is offered only when the operator enables it. Concord Voice keeps the account, challenge and recovery decisions on the server, records consent before delivery, and never exposes phone numbers or verification codes in ordinary responses or logs ([#616](https://github.com/Concord-Voice/Self-Hosted/issues/616)).
+
 ### Changed
 
 - **DM:** Only a group DM's creator or an admin can start a manual (unfenced) key rotation through either rotation route, and both routes share one per-conversation budget of 10 committed rotations per 24 hours, reserved atomically and refused with 503 when it cannot be reserved. A successor epoch that a revocation row already names can be completed by any participant holding the current epoch, with no budget, and successor completeness counts only participants that have an encryption key. `POST /e2ee/validate-epochs` accepts `dm_epochs` and answers `dm_revocations`, and a WebSocket DM send at a revoked epoch answers `epoch_revoked` with the successor epoch, including when the revocation lands while the send is in flight.
