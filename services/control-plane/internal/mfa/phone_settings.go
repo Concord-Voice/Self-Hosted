@@ -324,26 +324,16 @@ func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 		h.writePhoneEnrollmentEmailRequirementError(c, err)
 		return
 	}
-	var emailProof phoneEnrollmentEmailProof
-	var emailProofValue string
-	if requirement.required {
-		emailProof, emailProofValue, err = h.loadEnrollmentEmailProof(ctx, userID, sessionID, credentialEpoch, req.EnrollmentID, req.EmailCode)
-		if err != nil {
-			if errors.Is(err, ErrPhoneMFAInvalid) {
-				c.JSON(http.StatusForbidden, gin.H{"error": "Email verification could not be completed"})
-			} else {
-				h.log.Error("Failed to read phone enrollment email proof", "error", err)
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Email verification is temporarily unavailable"})
-			}
-			return
-		}
-	}
 	check := PhoneEnrollmentCheck{
 		UserID:          userID,
 		SessionID:       sessionID,
 		CredentialEpoch: credentialEpoch,
 		OperationID:     req.EnrollmentID,
 		Code:            req.Code,
+	}
+	emailProof, emailProofValue, ok := h.enrollmentEmailForActivation(c, check, req.EmailCode, requirement.required)
+	if !ok {
+		return
 	}
 	proof, err := phone.CheckEnrollment(ctx, check)
 	resume := errors.Is(err, errNoPendingEnrollment)
@@ -404,6 +394,23 @@ func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 	h.invalidatePermissionState(ctx, userID)
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorEnabled})
 	c.JSON(http.StatusOK, gin.H{"enabled": true})
+}
+
+func (h *Handler) enrollmentEmailForActivation(c *gin.Context, check PhoneEnrollmentCheck, code string, required bool) (phoneEnrollmentEmailProof, string, bool) {
+	if !required {
+		return phoneEnrollmentEmailProof{}, "", true
+	}
+	proof, value, err := h.loadEnrollmentEmailProof(c.Request.Context(), check.UserID, check.SessionID, check.CredentialEpoch, check.OperationID, code)
+	if err == nil {
+		return proof, value, true
+	}
+	if errors.Is(err, ErrPhoneMFAInvalid) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Email verification could not be completed"})
+	} else {
+		h.log.Error("Failed to read phone enrollment email proof", "error", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Email verification is temporarily unavailable"})
+	}
+	return phoneEnrollmentEmailProof{}, "", false
 }
 
 func (h *Handler) releaseEnrollmentEmailProof(ctx context.Context, userID, enrollmentID, value string) {
