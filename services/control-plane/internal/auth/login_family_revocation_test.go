@@ -187,13 +187,13 @@ func TestLoginFamilyTerminalTheftPrerequisiteFailureRollsBack(t *testing.T) {
 func TestLoginFamilyTerminalLogoutCommitFailureNeverBlacklists(t *testing.T) {
 	rig := newFamilyTestRig(t)
 	pair, family, _ := terminalMint(t, rig)
-	_, err := rig.db.Exec(`CREATE FUNCTION terminal_fixture_reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'terminal fixture rejects commit'; END $$`)
+	_, err := dbtest.AdminDB(t).Exec(`CREATE FUNCTION terminal_fixture_reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'terminal fixture rejects commit'; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := rig.db.Exec(`DROP FUNCTION terminal_fixture_reject_commit() CASCADE`)
+		_, err := dbtest.AdminDB(t).Exec(`DROP FUNCTION terminal_fixture_reject_commit() CASCADE`)
 		require.NoError(t, err)
 	})
-	_, err = rig.db.Exec(`CREATE CONSTRAINT TRIGGER terminal_fixture_reject_commit AFTER UPDATE ON login_families DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION terminal_fixture_reject_commit()`)
+	_, err = dbtest.AdminDB(t).Exec(`CREATE CONSTRAINT TRIGGER terminal_fixture_reject_commit AFTER UPDATE ON login_families DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION terminal_fixture_reject_commit()`)
 	require.NoError(t, err)
 	c, w := familyTestContext()
 	fences := &familyFenceRecorder{response: w}
@@ -296,10 +296,10 @@ func TestLoginFamilyTerminalTheftSQLFailureRetainsPendingAndLiveFamily(t *testin
 	rig := newFamilyTestRig(t)
 	_, family, _ := terminalMint(t, rig)
 	require.NoError(t, EnqueueTokenTheftRevocation(context.Background(), rig.db, rig.user))
-	_, err := rig.db.Exec(`ALTER TABLE login_family_revocations ADD CONSTRAINT terminal_theft_fixture_refuse CHECK(false) NOT VALID`)
+	_, err := dbtest.AdminDB(t).Exec(`ALTER TABLE login_family_revocations ADD CONSTRAINT terminal_theft_fixture_refuse CHECK(false) NOT VALID`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := rig.db.Exec(`ALTER TABLE login_family_revocations DROP CONSTRAINT terminal_theft_fixture_refuse`)
+		_, err := dbtest.AdminDB(t).Exec(`ALTER TABLE login_family_revocations DROP CONSTRAINT terminal_theft_fixture_refuse`)
 		require.NoError(t, err)
 	})
 	require.Error(t, ProcessTokenTheftRevocation(context.Background(), rig.db, rig.h.redis, rig.user))
@@ -383,17 +383,17 @@ func TestLoginFamilyTerminalUnknownCommitEmitsNoSuccess(t *testing.T) {
 // even if all normal SQL rows are later rolled back.
 func terminalDisplacementInsertProbe(t *testing.T, rig familyTestRig, oldFamily string) func() bool {
 	t.Helper()
-	_, err := rig.db.Exec(`CREATE SEQUENCE terminal_displacement_probe_seq`)
+	_, err := dbtest.AdminDB(t).Exec(`CREATE SEQUENCE terminal_displacement_probe_seq`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := rig.db.Exec(`DROP FUNCTION terminal_displacement_probe_guard() CASCADE; DROP TABLE terminal_displacement_probe_targets; DROP SEQUENCE terminal_displacement_probe_seq`)
+		_, err := dbtest.AdminDB(t).Exec(`DROP FUNCTION terminal_displacement_probe_guard() CASCADE; DROP TABLE terminal_displacement_probe_targets; DROP SEQUENCE terminal_displacement_probe_seq`)
 		require.NoError(t, err)
 	})
-	_, err = rig.db.Exec(`CREATE TABLE terminal_displacement_probe_targets(family_id UUID PRIMARY KEY)`)
+	_, err = dbtest.AdminDB(t).Exec(`CREATE TABLE terminal_displacement_probe_targets(family_id UUID PRIMARY KEY)`)
 	require.NoError(t, err)
-	_, err = rig.db.Exec(`INSERT INTO terminal_displacement_probe_targets VALUES($1)`, oldFamily)
+	_, err = dbtest.AdminDB(t).Exec(`INSERT INTO terminal_displacement_probe_targets VALUES($1)`, oldFamily)
 	require.NoError(t, err)
-	_, err = rig.db.Exec(`CREATE FUNCTION terminal_displacement_probe_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+	_, err = dbtest.AdminDB(t).Exec(`CREATE FUNCTION terminal_displacement_probe_guard() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
  BEGIN
  PERFORM nextval('terminal_displacement_probe_seq');
  IF EXISTS (SELECT 1 FROM terminal_displacement_probe_targets p LEFT JOIN login_families f USING(family_id) WHERE f.terminal_at IS NULL) THEN
@@ -402,11 +402,11 @@ func terminalDisplacementInsertProbe(t *testing.T, rig familyTestRig, oldFamily 
  RETURN NEW;
  END $$`)
 	require.NoError(t, err)
-	_, err = rig.db.Exec(`CREATE TRIGGER terminal_displacement_probe BEFORE INSERT ON login_families FOR EACH ROW EXECUTE FUNCTION terminal_displacement_probe_guard()`)
+	_, err = dbtest.AdminDB(t).Exec(`CREATE TRIGGER terminal_displacement_probe BEFORE INSERT ON login_families FOR EACH ROW EXECUTE FUNCTION terminal_displacement_probe_guard()`)
 	require.NoError(t, err)
 	return func() bool {
 		var called bool
-		require.NoError(t, rig.db.QueryRow(`SELECT is_called FROM terminal_displacement_probe_seq`).Scan(&called))
+		require.NoError(t, dbtest.AdminDB(t).QueryRow(`SELECT is_called FROM terminal_displacement_probe_seq`).Scan(&called))
 		return called
 	}
 }
@@ -453,10 +453,10 @@ func TestLoginFamilyTerminalDisplacementCaptureDependencyFailure503(t *testing.T
 	_, err := rig.db.Exec(`UPDATE refresh_tokens SET machine_id='terminal-displacement' WHERE id=$1`, sid)
 	require.NoError(t, err)
 	attempted := terminalDisplacementInsertProbe(t, rig, family)
-	_, err = rig.db.Exec(`ALTER TABLE login_family_sids RENAME TO terminal_displacement_hidden_sids`)
+	_, err = dbtest.AdminDB(t).Exec(`ALTER TABLE login_family_sids RENAME TO terminal_displacement_hidden_sids`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := rig.db.Exec(`ALTER TABLE terminal_displacement_hidden_sids RENAME TO login_family_sids`)
+		_, err := dbtest.AdminDB(t).Exec(`ALTER TABLE terminal_displacement_hidden_sids RENAME TO login_family_sids`)
 		require.NoError(t, err)
 	})
 	c, w := familyTestContext()
@@ -486,7 +486,7 @@ func TestLoginFamilyTerminalDisplacementTerminalBeforeFreshFamilyInsert(t *testi
 			_, err = rig.db.Exec(`UPDATE refresh_tokens SET machine_id='terminal-displacement',ip_address='192.0.2.10',user_agent='logical-family-fixture' WHERE id=$1`, secondSID)
 			require.NoError(t, err)
 			attempted := terminalDisplacementInsertProbe(t, rig, family)
-			_, err = rig.db.Exec(`INSERT INTO terminal_displacement_probe_targets VALUES($1)`, secondFamily)
+			_, err = dbtest.AdminDB(t).Exec(`INSERT INTO terminal_displacement_probe_targets VALUES($1)`, secondFamily)
 			require.NoError(t, err)
 			c, w := familyTestContext()
 			if mode == "machine" {
