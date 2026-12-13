@@ -140,6 +140,9 @@ existing login or SSO continuation. During hardened recovery it records only a
 phone proof: when another required proof remains, the response is `200
 {"verified":true,"purpose":"recovery_challenge","mfa_required":true}`;
 only the complete email-plus-phone ceremony can return recovery authority.
+If the recovery handler is unavailable after the final proof, the server returns
+HTTP 503 without a recovery token. Restore the recovery service and start
+a new recovery request.
 
 An enabled configuration with a missing, malformed, or unsafe value stops
 startup with the setting name. When phone MFA is disabled, startup ignores

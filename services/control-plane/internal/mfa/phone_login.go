@@ -200,11 +200,7 @@ func (h *Handler) completeVerifiedRecoveryPhone(ctx context.Context, c *gin.Cont
 		c.JSON(http.StatusOK, gin.H{"verified": true, "purpose": string(PurposeRecoveryChallenge), "mfa_required": true})
 		return
 	}
-	completer, ok := h.recoveryCompleter.(RecoveryChallengeCompleter)
-	if !ok || !completer.CompleteRecoveryChallenge(c, claims.UserID, "sms", claims.ID) {
-		return
-	}
-	h.emitHTTPEvent(c, mfaChallengeVerifiedEvent("sms"))
+	h.finishCompoundRecovery(c, claims, "sms")
 }
 
 func phoneProofValidationError(err error) error {

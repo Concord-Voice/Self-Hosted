@@ -2295,12 +2295,21 @@ func (h *Handler) finishRecoveryInlineProof(ctx context.Context, c *gin.Context,
 		c.JSON(http.StatusOK, gin.H{"verified": true, "purpose": string(PurposeRecoveryChallenge), "mfa_required": true})
 		return true
 	}
-	completer, ok := h.recoveryCompleter.(RecoveryChallengeCompleter)
-	if !ok || !completer.CompleteRecoveryChallenge(c, claims.UserID, recoveryFactor(matchedMethod), claims.ID) {
-		return true
-	}
-	h.emitHTTPEvent(c, mfaChallengeVerifiedEvent(matchedMethod))
+	h.finishCompoundRecovery(c, claims, matchedMethod)
 	return true
+}
+
+// Compound recovery must bind the final token to the signed challenge.
+// A legacy completer cannot do that. A capable completer owns its response.
+func (h *Handler) finishCompoundRecovery(c *gin.Context, claims *ChallengeClaims, method string) {
+	completer, ok := h.recoveryCompleter.(RecoveryChallengeCompleter)
+	if !ok {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationUnavailable})
+		return
+	}
+	if completer.CompleteRecoveryChallenge(c, claims.UserID, recoveryFactor(method), claims.ID) {
+		h.emitHTTPEvent(c, mfaChallengeVerifiedEvent(method))
+	}
 }
 
 // recoveryOnlyMethods returns the user's recovery-only methods, which may not

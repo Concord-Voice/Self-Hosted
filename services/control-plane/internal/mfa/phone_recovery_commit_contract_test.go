@@ -3,15 +3,75 @@ package mfa
 import (
 	"context"
 	"database/sql/driver"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// A legacy completer cannot bind a recovery challenge to the stored proofs.
+type refusingChallengeCompleter struct{ recoveryCompletionRecorder }
+
+func (*refusingChallengeCompleter) CompleteRecoveryChallenge(c *gin.Context, _, _, _ string) bool {
+	c.JSON(http.StatusForbidden, gin.H{"error": "recovery refused"})
+	return false
+}
+
+func TestPhoneRecoveryCompletionResponse(t *testing.T) {
+	for _, last := range []string{"phone", "totp"} {
+		for _, tc := range []struct {
+			name      string
+			completer RecoveryCompleter
+			status    int
+			message   string
+		}{
+			{"missing", nil, http.StatusServiceUnavailable, errMsgMFAVerificationUnavailable},
+			{"legacy", &recoveryCompletionRecorder{}, http.StatusServiceUnavailable, errMsgMFAVerificationUnavailable},
+			{"refused", &refusingChallengeCompleter{}, http.StatusForbidden, "recovery refused"},
+		} {
+			t.Run(last+"/"+tc.name, func(t *testing.T) {
+				db, h, ops, user := newPhoneLoginPolicyFixture(t)
+				h.redis = iuNewTestRedis(t)
+				h.SetRecoveryCompleter(tc.completer)
+				proof, _ := seedApprovedPhoneProof(t, db, ops, user, PhonePurposeRecovery)
+				claims := &ChallengeClaims{UserID: user, Purpose: PurposeRecoveryChallenge, CredentialEpoch: proof.CredentialEpoch}
+				claims.ID = proof.ChallengeJTI
+
+				inline := []string{}
+				if last == "totp" {
+					seedPendingTOTP(t, db, h.keyring, user)
+					_, err := db.Exec(`UPDATE user_mfa_totp SET enabled=true, confirmed=true WHERE user_id=$1`, user)
+					require.NoError(t, err)
+					_, err = db.Exec(`UPDATE users SET recovery_only_methods=ARRAY['totp'] WHERE id=$1`, user)
+					require.NoError(t, err)
+					inline = append(inline, "totp")
+				}
+				var email string
+				require.NoError(t, db.QueryRow(`SELECT email FROM users WHERE id=$1`, user).Scan(&email))
+				require.NoError(t, ops.BeginRecoveryPhoneProof(t.Context(), user, claims.ID, email, proof.CredentialEpoch, time.Now().Add(10*time.Minute), inline))
+				c, w := phoneCompletionContext(t)
+				h.completeVerifiedRecoveryPhone(t.Context(), c, claims, proof)
+				if last == "totp" {
+					require.Equal(t, http.StatusOK, w.Code)
+					require.Contains(t, w.Body.String(), "mfa_required")
+					c, w = phoneCompletionContext(t)
+					require.True(t, h.finishRecoveryInlineProof(t.Context(), c, claims, "totp"))
+				}
+				require.Equal(t, tc.status, w.Code)
+				require.JSONEq(t, `{"error":"`+tc.message+`"}`, w.Body.String())
+				var unused bool
+				require.NoError(t, db.QueryRow(`SELECT consumed_at IS NULL FROM mfa_recovery_phone_proofs WHERE recovery_jti=$1`, claims.ID).Scan(&unused))
+				require.True(t, unused)
+			})
+		}
+	}
+}
 
 func TestPhoneRecoveryProofTransactionsAreAtomic(t *testing.T) {
 	base, _, ops, user := newPhoneLoginPolicyFixture(t)

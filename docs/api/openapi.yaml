@@ -899,7 +899,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: Recovery completion could not confirm current policy or commit, or SSO-link pending state was unavailable after accepted MFA. The challenge is spent; restart the appropriate flow.
+          description: >-
+            Recovery completion is unavailable, could not confirm current policy
+            or could not commit. No recovery token was issued. This status also
+            applies when SSO-link pending state is unavailable after accepted MFA.
+            Restart the affected flow once the service is available.
           content:
             application/json:
               schema:
