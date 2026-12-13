@@ -161,7 +161,7 @@ func TestRingDMCall_FailedPlanCaptureKeepsTheStaleRow(t *testing.T) {
 	callee := ts.CreateTestUser(t, "ring_fail_callee")
 	convID := ts.CreateDMConversation(t, caller.ID, callee.ID)
 	insertStaleDMVoiceRow(t, ts, convID, callee.ID)
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_ring_plan_capture() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced plan capture failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -170,7 +170,7 @@ func TestRingDMCall_FailedPlanCaptureKeepsTheStaleRow(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_ring_plan_capture()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_ring_plan_capture ON presence_active_pending_plans;
 			DROP FUNCTION IF EXISTS test_reject_ring_plan_capture()`)
 		require.NoError(t, cleanupErr)

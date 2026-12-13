@@ -92,22 +92,22 @@ func TestStageMetadataFailureRollsBackBytesAndQuota(t *testing.T) {
 	db, userID := setup(t)
 	svc := New(db)
 	id := uuid.NewString()
-	_, err := db.Exec(`CREATE FUNCTION reject_feedback_screenshot_metadata_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+	_, err := ownerPool(t).Exec(`CREATE FUNCTION reject_feedback_screenshot_metadata_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN RAISE EXCEPTION 'forced screenshot metadata failure'; END $$`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TRIGGER reject_feedback_screenshot_metadata_insert BEFORE INSERT ON media_files
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER reject_feedback_screenshot_metadata_insert BEFORE INSERT ON media_files
 		FOR EACH ROW EXECUTE FUNCTION reject_feedback_screenshot_metadata_insert()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TRIGGER IF EXISTS reject_feedback_screenshot_metadata_insert ON media_files`)
-		_, _ = db.Exec(`DROP FUNCTION IF EXISTS reject_feedback_screenshot_metadata_insert()`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_feedback_screenshot_metadata_insert ON media_files`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_feedback_screenshot_metadata_insert()`)
 	})
 	_, err = svc.Stage(context.Background(), userID, storageKeyForTest(id), []byte("image"), "image/png", "")
 	require.Error(t, err)
 	var count int
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM feedback_screenshot_uploads WHERE object_key=$1`, id).Scan(&count))
 	require.Zero(t, count, "failed metadata cannot leave staged bytes or charged quota")
-	_, err = db.Exec(`DROP TRIGGER reject_feedback_screenshot_metadata_insert ON media_files`)
+	_, err = ownerPool(t).Exec(`DROP TRIGGER reject_feedback_screenshot_metadata_insert ON media_files`)
 	require.NoError(t, err)
 	stageForTest(t, svc, userID, id, []byte("image"))
 }
@@ -291,7 +291,7 @@ func TestPinUpdateFailureRollsBackAllPins(t *testing.T) {
 	const seq = "test_feedback_screenshot_pin_attempts"
 	_, err := db.Exec(`CREATE SEQUENCE ` + seq)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE FUNCTION test_fail_second_feedback_screenshot_pin() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+	_, err = ownerPool(t).Exec(`CREATE FUNCTION test_fail_second_feedback_screenshot_pin() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 		IF NEW.state = 'pinned' THEN
 			PERFORM nextval('` + seq + `');
 			IF NEW.object_key = '00000000-0000-4000-8000-000000000002'::uuid THEN
@@ -301,12 +301,12 @@ func TestPinUpdateFailureRollsBackAllPins(t *testing.T) {
 		RETURN NEW;
 	END $$`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TRIGGER test_fail_second_feedback_screenshot_pin BEFORE UPDATE ON feedback_screenshot_uploads
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER test_fail_second_feedback_screenshot_pin BEFORE UPDATE ON feedback_screenshot_uploads
 		FOR EACH ROW EXECUTE FUNCTION test_fail_second_feedback_screenshot_pin()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TRIGGER IF EXISTS test_fail_second_feedback_screenshot_pin ON feedback_screenshot_uploads`)
-		_, _ = db.Exec(`DROP FUNCTION IF EXISTS test_fail_second_feedback_screenshot_pin()`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_fail_second_feedback_screenshot_pin ON feedback_screenshot_uploads`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS test_fail_second_feedback_screenshot_pin()`)
 		_, _ = db.Exec(`DROP SEQUENCE IF EXISTS ` + seq)
 	})
 	_, err = svc.Pin(ctx, userID, []string{publicPathForTest(keys[1]), publicPathForTest(keys[0])})
@@ -435,11 +435,11 @@ func TestSweepDeleteFailureRollsBackLifecycleTransition(t *testing.T) {
 	stageForTest(t, svc, userID, otherID, []byte("other screenshot"))
 	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET expires_at=NOW()-INTERVAL '1 second' WHERE object_key IN ($1,$2)`, id, otherID)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TABLE test_feedback_screenshot_delete_failure (storage_key TEXT PRIMARY KEY)`)
+	_, err = ownerPool(t).Exec(`CREATE TABLE test_feedback_screenshot_delete_failure (storage_key TEXT PRIMARY KEY)`)
 	require.NoError(t, err)
 	_, err = db.Exec(`INSERT INTO test_feedback_screenshot_delete_failure (storage_key) VALUES ($1)`, storageKeyForTest(id))
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE FUNCTION fail_feedback_screenshot_metadata_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+	_, err = ownerPool(t).Exec(`CREATE FUNCTION fail_feedback_screenshot_metadata_delete() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			IF EXISTS (SELECT 1 FROM test_feedback_screenshot_delete_failure WHERE storage_key=OLD.storage_key) THEN
 				RAISE EXCEPTION 'forced metadata delete failure';
@@ -447,12 +447,12 @@ func TestSweepDeleteFailureRollsBackLifecycleTransition(t *testing.T) {
 			RETURN OLD;
 		END $$`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TRIGGER fail_feedback_screenshot_metadata_delete BEFORE DELETE ON media_files FOR EACH ROW EXECUTE FUNCTION fail_feedback_screenshot_metadata_delete()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER fail_feedback_screenshot_metadata_delete BEFORE DELETE ON media_files FOR EACH ROW EXECUTE FUNCTION fail_feedback_screenshot_metadata_delete()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TRIGGER IF EXISTS fail_feedback_screenshot_metadata_delete ON media_files`)
-		_, _ = db.Exec(`DROP FUNCTION IF EXISTS fail_feedback_screenshot_metadata_delete()`)
-		_, _ = db.Exec(`DROP TABLE IF EXISTS test_feedback_screenshot_delete_failure`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS fail_feedback_screenshot_metadata_delete ON media_files`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS fail_feedback_screenshot_metadata_delete()`)
+		_, _ = ownerPool(t).Exec(`DROP TABLE IF EXISTS test_feedback_screenshot_delete_failure`)
 	})
 	count, err := svc.Sweep(context.Background())
 	require.Error(t, err)
@@ -809,7 +809,7 @@ func TestOffloadConfirmationFailureKeepsSourceBytesAndAttemptCharge(t *testing.T
 	path := publicPathForTest(id)
 	receipt := pinForTest(t, svc, userID, []string{path})
 	require.NoError(t, svc.ConfirmPublished(context.Background(), receipt, []string{path}))
-	_, err := db.Exec(`CREATE FUNCTION reject_feedback_screenshot_offload_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$
+	_, err := ownerPool(t).Exec(`CREATE FUNCTION reject_feedback_screenshot_offload_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			IF NEW.put_completed AND NOT OLD.put_completed THEN
 				RAISE EXCEPTION 'forced offload confirmation failure';
@@ -817,12 +817,12 @@ func TestOffloadConfirmationFailureKeepsSourceBytesAndAttemptCharge(t *testing.T
 			RETURN NEW;
 		END $$`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TRIGGER reject_feedback_screenshot_offload_confirmation BEFORE UPDATE ON feedback_screenshot_uploads
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER reject_feedback_screenshot_offload_confirmation BEFORE UPDATE ON feedback_screenshot_uploads
 		FOR EACH ROW EXECUTE FUNCTION reject_feedback_screenshot_offload_confirmation()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TRIGGER IF EXISTS reject_feedback_screenshot_offload_confirmation ON feedback_screenshot_uploads`)
-		_, _ = db.Exec(`DROP FUNCTION IF EXISTS reject_feedback_screenshot_offload_confirmation()`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_feedback_screenshot_offload_confirmation ON feedback_screenshot_uploads`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_feedback_screenshot_offload_confirmation()`)
 	})
 	putter := &fakePutter{}
 	count, err := svc.Offload(context.Background(), resolveFakePutter(putter), &allowChecker{})
@@ -837,7 +837,7 @@ func TestOffloadConfirmationFailureKeepsSourceBytesAndAttemptCharge(t *testing.T
 	require.Equal(t, data, staged, "a remote success without durable confirmation must retain the source")
 	require.Equal(t, 1, attempts, "the uncertain remote write must remain charged")
 	require.False(t, completed)
-	_, err = db.Exec(`DROP TRIGGER reject_feedback_screenshot_offload_confirmation ON feedback_screenshot_uploads`)
+	_, err = ownerPool(t).Exec(`DROP TRIGGER reject_feedback_screenshot_offload_confirmation ON feedback_screenshot_uploads`)
 	require.NoError(t, err)
 	_, err = db.Exec(`UPDATE feedback_screenshot_uploads SET retry_at=NOW()-INTERVAL '1 second' WHERE object_key=$1`, id)
 	require.NoError(t, err)
@@ -885,7 +885,7 @@ func TestOffloadNeverWritesObjectWithoutDurableAttemptCharge(t *testing.T) {
 	path := publicPathForTest(id)
 	receipt := pinForTest(t, svc, userID, []string{path})
 	require.NoError(t, svc.ConfirmPublished(context.Background(), receipt, []string{path}))
-	_, err := db.Exec(`CREATE FUNCTION reject_feedback_screenshot_attempt_charge() RETURNS trigger LANGUAGE plpgsql AS $$
+	_, err := ownerPool(t).Exec(`CREATE FUNCTION reject_feedback_screenshot_attempt_charge() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			IF NEW.put_attempts > OLD.put_attempts THEN
 				RAISE EXCEPTION 'forced attempt charge failure';
@@ -893,12 +893,12 @@ func TestOffloadNeverWritesObjectWithoutDurableAttemptCharge(t *testing.T) {
 			RETURN NEW;
 		END $$`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TRIGGER reject_feedback_screenshot_attempt_charge BEFORE UPDATE ON feedback_screenshot_uploads
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER reject_feedback_screenshot_attempt_charge BEFORE UPDATE ON feedback_screenshot_uploads
 		FOR EACH ROW EXECUTE FUNCTION reject_feedback_screenshot_attempt_charge()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TRIGGER IF EXISTS reject_feedback_screenshot_attempt_charge ON feedback_screenshot_uploads`)
-		_, _ = db.Exec(`DROP FUNCTION IF EXISTS reject_feedback_screenshot_attempt_charge()`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_feedback_screenshot_attempt_charge ON feedback_screenshot_uploads`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_feedback_screenshot_attempt_charge()`)
 	})
 	putter := &fakePutter{}
 	count, err := svc.Offload(context.Background(), resolveFakePutter(putter), &allowChecker{})

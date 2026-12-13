@@ -41,7 +41,7 @@ func TestActivitySnapshot_PostgresCandidateSupersetAndFreshAuthorization(t *test
 	ctx := context.Background()
 
 	t.Run("server voice candidate is authorized against fresh policy", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		require.NoError(t, redistest.Reset(ctx, redisClient))
 		viewerID := testhelpers.CreateUser(t, db)
 		senderID, serverID, channelID := createServerVoiceBuilderFixture(t, db, "Concord", "General")
@@ -92,7 +92,7 @@ func TestActivitySnapshot_PostgresCandidateSupersetAndFreshAuthorization(t *test
 	})
 
 	t.Run("hidden exact voice channel is omitted", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		require.NoError(t, redistest.Reset(ctx, redisClient))
 		viewerID := testhelpers.CreateUser(t, db)
 		senderID, serverID, channelID := createServerVoiceBuilderFixture(t, db, "Hidden", "Secret")
@@ -133,7 +133,7 @@ func TestActivitySnapshot_PostgresCandidateSupersetAndFreshAuthorization(t *test
 	})
 
 	t.Run("stale viewer server membership is omitted", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		require.NoError(t, redistest.Reset(ctx, redisClient))
 		viewerID := testhelpers.CreateUser(t, db)
 		senderID, serverID, channelID := createServerVoiceBuilderFixture(t, db, "Former Viewer", "General")
@@ -171,7 +171,7 @@ func TestActivitySnapshot_PostgresCandidateSupersetAndFreshAuthorization(t *test
 	})
 
 	t.Run("stale server member row is omitted and cleaned", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		require.NoError(t, redistest.Reset(ctx, redisClient))
 		viewerID := testhelpers.CreateUser(t, db)
 		senderID, serverID, channelID := createServerVoiceBuilderFixture(t, db, "Former", "General")
@@ -209,7 +209,7 @@ func TestActivitySnapshot_PostgresCandidateSupersetAndFreshAuthorization(t *test
 	})
 
 	t.Run("private call candidate uses sender default FoF but excludes direct block", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		require.NoError(t, redistest.Reset(ctx, redisClient))
 		senderID := testhelpers.CreateUser(t, db)
 		peerID := testhelpers.CreateUser(t, db)
@@ -273,7 +273,7 @@ func TestActivitySnapshot_PostgresCandidateSupersetAndFreshAuthorization(t *test
 	})
 
 	t.Run("private tier off still includes current same-call stranger", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		require.NoError(t, redistest.Reset(ctx, redisClient))
 		senderID := testhelpers.CreateUser(t, db)
 		viewerID := testhelpers.CreateUser(t, db)
@@ -310,7 +310,7 @@ func TestActivitySnapshot_PostgresCandidateSupersetAndFreshAuthorization(t *test
 	})
 
 	t.Run("ended private call lease is omitted and cleaned", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		require.NoError(t, redistest.Reset(ctx, redisClient))
 		senderID := testhelpers.CreateUser(t, db)
 		viewerID := testhelpers.CreateUser(t, db)
@@ -349,7 +349,7 @@ func TestActivitySnapshot_PostgresCandidateSupersetAndFreshAuthorization(t *test
 	})
 
 	t.Run("terminal participant fence with lingering row is omitted and cleaned", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		require.NoError(t, redistest.Reset(ctx, redisClient))
 		senderID := testhelpers.CreateUser(t, db)
 		formerParticipantID := testhelpers.CreateUser(t, db)

@@ -21,7 +21,7 @@ func TestCallEventQuotaRefusalIsExplicitAndAtomic(t *testing.T) {
 	now := time.Now().UTC()
 	_, err := db.Exec(`UPDATE dm_participants SET hidden_at = $1 WHERE conversation_id = $2`, now.Add(-time.Minute), convID)
 	require.NoError(t, err)
-	_, err = db.Exec(`UPDATE message_id_reservation_quota SET max_issued = issued`)
+	_, err = ownerPool(t).Exec(`UPDATE message_id_reservation_quota SET max_issued = issued`)
 	require.NoError(t, err)
 
 	payload := CallEventPayload{

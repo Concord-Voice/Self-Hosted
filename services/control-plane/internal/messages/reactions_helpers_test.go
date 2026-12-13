@@ -374,7 +374,7 @@ func TestToggleDMReactionSerializesWithClear(t *testing.T) {
 		barrierLockClassID  = 2820
 		barrierLockObjectID = 1
 	)
-	_, err := h.db.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE OR REPLACE FUNCTION test_dm_reaction_aggregate_barrier() RETURNS trigger AS $$
 		BEGIN
 			PERFORM pg_advisory_xact_lock(2820, 1);
@@ -387,7 +387,7 @@ func TestToggleDMReactionSerializesWithClear(t *testing.T) {
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropErr := h.db.Exec(`
+		_, dropErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_dm_reaction_aggregate_barrier ON dm_message_reactions;
 			DROP FUNCTION IF EXISTS test_dm_reaction_aggregate_barrier();
 		`)

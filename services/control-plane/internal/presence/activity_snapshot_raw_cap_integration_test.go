@@ -14,7 +14,7 @@ import (
 func TestActivitySnapshotCandidateLimitCountsRawRowsBeforeDeduplication(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	defer cleanup()
-	require.NoError(t, testdb.TruncateAllTables(db))
+	require.NoError(t, testdb.TruncateAllTables(testdb.AdminDB(t)))
 	ctx := context.Background()
 	viewerID := testdb.CreateUser(t, db)
 	senderID := testdb.CreateUser(t, db)

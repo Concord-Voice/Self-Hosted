@@ -156,7 +156,7 @@ func TestChannelExpirationREST_CommitFailureResponseContract(t *testing.T) {
 func installChannelExpirationFailure(t *testing.T, db *sql.DB, channelID string) {
 	t.Helper()
 	t.Cleanup(func() { removeChannelExpirationFailure(t, db) })
-	_, err := db.Exec(`
+	_, err := ownerPool(t).Exec(`
 CREATE TABLE expiration_recovery_channel_control (channel_id UUID PRIMARY KEY, fail BOOLEAN NOT NULL);
 CREATE OR REPLACE FUNCTION expiration_recovery_channel_fail() RETURNS trigger AS $$
 BEGIN
@@ -175,7 +175,7 @@ FOR EACH ROW EXECUTE FUNCTION expiration_recovery_channel_fail()`)
 func installChannelExpirationCommitFailure(t *testing.T, db *sql.DB, channelID string) {
 	t.Helper()
 	t.Cleanup(func() { removeChannelExpirationCommitFailure(t, db) })
-	_, err := db.Exec(`
+	_, err := ownerPool(t).Exec(`
 CREATE TABLE expiration_recovery_channel_commit_control (scope_id UUID PRIMARY KEY, fail BOOLEAN NOT NULL);
 CREATE OR REPLACE FUNCTION expiration_recovery_channel_commit_fail() RETURNS trigger AS $$
 BEGIN

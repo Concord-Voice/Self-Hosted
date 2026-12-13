@@ -2511,7 +2511,7 @@ func TestDeleteMessage_RetirementFailureRollsBack(t *testing.T) {
 			break
 		}
 	}
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_dm_delete_media_retirement() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced media retirement failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -2520,7 +2520,7 @@ func TestDeleteMessage_RetirementFailureRollsBack(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_dm_delete_media_retirement()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_dm_delete_media_retirement ON media_files;
 			DROP FUNCTION IF EXISTS test_reject_dm_delete_media_retirement()`)
 		require.NoError(t, cleanupErr)
@@ -2537,7 +2537,7 @@ func TestDeleteMessage_RetirementFailureRollsBack(t *testing.T) {
 	require.NoError(t, ts.DB.QueryRow(`SELECT deleted_at FROM media_files WHERE id = $1`, fileID).Scan(&deletedAt))
 	assert.False(t, deletedAt.Valid, "retirement failure must not retire media")
 
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		DROP TRIGGER IF EXISTS test_reject_dm_delete_media_retirement ON media_files;
 		DROP FUNCTION IF EXISTS test_reject_dm_delete_media_retirement()`)
 	require.NoError(t, err)

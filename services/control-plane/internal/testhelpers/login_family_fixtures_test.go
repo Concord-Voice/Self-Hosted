@@ -154,7 +154,7 @@ func TestAccessOnlyFamilyFixtures_DisposableCleanupRestoresIsolation(t *testing.
 		var retained int
 		require.NoError(t, db.QueryRow(`SELECT count(*) FROM login_family_sids WHERE user_id=$1`, user.ID).Scan(&retained))
 		require.Equal(t, 1, retained, "user deletion deliberately retains family evidence")
-		require.NoError(t, testdb.TruncateAllTables(db))
+		require.NoError(t, testdb.TruncateAllTables(testdb.AdminDB(t)))
 		rows, err := db.Query(`
 			SELECT 'login_family_sids', count(*) FROM login_family_sids
 			UNION ALL SELECT 'login_families', count(*) FROM login_families

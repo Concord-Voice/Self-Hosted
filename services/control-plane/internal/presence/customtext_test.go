@@ -17,7 +17,7 @@ func TestComputeCustomTextAudience(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("no settings row returns empty (treated as Off)", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		friend := testhelpers.CreateUser(t, db)
 		testhelpers.AddFriendship(t, db, sender, friend)
@@ -27,7 +27,7 @@ func TestComputeCustomTextAudience(t *testing.T) {
 	})
 
 	t.Run("tier 0 (Off) returns empty even with friends", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		friend := testhelpers.CreateUser(t, db)
 		testhelpers.AddFriendship(t, db, sender, friend)
@@ -38,7 +38,7 @@ func TestComputeCustomTextAudience(t *testing.T) {
 	})
 
 	t.Run("tier 1 (Friends) includes friend, excludes server-only peer", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		friend := testhelpers.CreateUser(t, db)
 		peer := testhelpers.CreateUser(t, db)
@@ -54,7 +54,7 @@ func TestComputeCustomTextAudience(t *testing.T) {
 	})
 
 	t.Run("tier 1 (Friends) includes FoF only when dm_friends_of_friends is on", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		friend := testhelpers.CreateUser(t, db)
 		fof := testhelpers.CreateUser(t, db)
@@ -93,7 +93,7 @@ func TestComputeCustomTextAudience(t *testing.T) {
 	})
 
 	t.Run("tier 2 (Servers) includes shared-server peer", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		friend := testhelpers.CreateUser(t, db)
 		peer := testhelpers.CreateUser(t, db)
@@ -109,7 +109,7 @@ func TestComputeCustomTextAudience(t *testing.T) {
 	})
 
 	t.Run("sender is never in own audience", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		other := testhelpers.CreateUser(t, db)
 		testhelpers.AddFriendship(t, db, sender, other)

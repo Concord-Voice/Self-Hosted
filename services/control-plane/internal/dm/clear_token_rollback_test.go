@@ -27,7 +27,7 @@ import (
 func failClearRangeInsert(t *testing.T, ts *testhelpers.TestServer, actorID string) func() {
 	t.Helper()
 	name := "test_clear_rollback_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
-	_, err := ts.DB.Exec(fmt.Sprintf(`
+	_, err := ownerPool(t).Exec(fmt.Sprintf(`
 		CREATE FUNCTION %[1]s() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'injected clear-range fault'; END;
 		$$ LANGUAGE plpgsql;
@@ -35,11 +35,11 @@ func failClearRangeInsert(t *testing.T, ts *testhelpers.TestServer, actorID stri
 		FOR EACH ROW WHEN (NEW.user_id = '%[2]s') EXECUTE FUNCTION %[1]s()`, name, uuid.MustParse(actorID)))
 	require.NoError(t, err)
 	lift := func() {
-		_, dropErr := ts.DB.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %[1]s ON dm_message_hidden_ranges; DROP FUNCTION IF EXISTS %[1]s()`, name))
+		_, dropErr := ownerPool(t).Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %[1]s ON dm_message_hidden_ranges; DROP FUNCTION IF EXISTS %[1]s()`, name))
 		require.NoError(t, dropErr)
 	}
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %[1]s ON dm_message_hidden_ranges; DROP FUNCTION IF EXISTS %[1]s()`, name))
+		_, _ = ownerPool(t).Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %[1]s ON dm_message_hidden_ranges; DROP FUNCTION IF EXISTS %[1]s()`, name))
 	})
 	return lift
 }

@@ -475,7 +475,7 @@ func sleepOnDistributionWrite(t *testing.T, db *sql.DB, name, op, table, actorID
 	t.Helper()
 	fn := pq.QuoteIdentifier("test_keydist_sleep_" + name)
 	trigger := pq.QuoteIdentifier("test_keydist_sleep_" + name)
-	_, err := db.Exec(fmt.Sprintf(`
+	_, err := ownerPool(t).Exec(fmt.Sprintf(`
 		CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $fn$
 		BEGIN
 			IF current_setting('concord.rotation_distributor_id', true) = %s THEN
@@ -484,13 +484,13 @@ func sleepOnDistributionWrite(t *testing.T, db *sql.DB, name, op, table, actorID
 			RETURN NULL;
 		END $fn$`, fn, pq.QuoteLiteral(actorID), seconds))
 	require.NoError(t, err)
-	_, err = db.Exec(fmt.Sprintf(`CREATE TRIGGER %s AFTER %s ON %s FOR EACH STATEMENT EXECUTE FUNCTION %s()`,
+	_, err = ownerPool(t).Exec(fmt.Sprintf(`CREATE TRIGGER %s AFTER %s ON %s FOR EACH STATEMENT EXECUTE FUNCTION %s()`,
 		trigger, op, pq.QuoteIdentifier(table), fn))
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropErr := db.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON %s`, trigger, pq.QuoteIdentifier(table)))
+		_, dropErr := ownerPool(t).Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON %s`, trigger, pq.QuoteIdentifier(table)))
 		assert.NoError(t, dropErr)
-		_, dropErr = db.Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fn))
+		_, dropErr = ownerPool(t).Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fn))
 		assert.NoError(t, dropErr)
 	})
 }

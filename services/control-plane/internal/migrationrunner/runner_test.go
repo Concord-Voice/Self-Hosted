@@ -37,15 +37,15 @@ func freshSchemaDB(t *testing.T) *sql.DB {
 	t.Helper()
 
 	// SetupTestDB first: it takes the shared test-database lock for this test.
-	db, _ := testhelpers.SetupTestDB(t)
+	_, _ = testhelpers.SetupTestDB(t)
 
 	schema := "migrationrunner_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query -- fixed test schema is quoted with pq.QuoteIdentifier
-	_, err := db.Exec(`CREATE SCHEMA ` + pq.QuoteIdentifier(schema))
+	_, err := ownerPool(t).Exec(`CREATE SCHEMA ` + pq.QuoteIdentifier(schema))
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query -- fixed test schema is quoted with pq.QuoteIdentifier
-		_, dropErr := db.Exec(`DROP SCHEMA ` + pq.QuoteIdentifier(schema) + ` CASCADE`)
+		_, dropErr := ownerPool(t).Exec(`DROP SCHEMA ` + pq.QuoteIdentifier(schema) + ` CASCADE`)
 		require.NoError(t, dropErr)
 	})
 
@@ -147,7 +147,7 @@ func TestRun_UnreadableVersionFails(t *testing.T) {
 
 	// The driver's version read selects the dirty column, so dropping it makes
 	// m.Version() fail while the table itself still exists.
-	_, err := db.Exec(`ALTER TABLE schema_migrations DROP COLUMN dirty`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE schema_migrations DROP COLUMN dirty`)
 	require.NoError(t, err)
 
 	err = migrationrunner.Run(db, source)

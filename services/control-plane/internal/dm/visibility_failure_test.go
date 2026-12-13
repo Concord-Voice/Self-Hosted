@@ -154,7 +154,7 @@ func TestDMVisibility_HideMutationFailureRollsBackAndEmitsNoEvent(t *testing.T) 
 	peer := ts.CreateTestUser(t, "visibility_hide_trigger_peer")
 	convID := ts.CreateDMConversation(t, actor.ID, peer.ID)
 
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_dm_visibility_hide() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced visibility hide failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -163,7 +163,7 @@ func TestDMVisibility_HideMutationFailureRollsBackAndEmitsNoEvent(t *testing.T) 
 		FOR EACH ROW EXECUTE FUNCTION test_reject_dm_visibility_hide()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_dm_visibility_hide ON dm_participants;
 			DROP FUNCTION IF EXISTS test_reject_dm_visibility_hide()`)
 		if cleanupErr != nil {
@@ -187,7 +187,7 @@ func TestDMVisibility_ClearRangeFailureRollsBack(t *testing.T) {
 	_, err := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, false) ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = false`, actor.ID)
 	require.NoError(t, err)
 
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_dm_visibility_range() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced visibility range failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -196,7 +196,7 @@ func TestDMVisibility_ClearRangeFailureRollsBack(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_dm_visibility_range()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_dm_visibility_range ON dm_message_hidden_ranges;
 			DROP FUNCTION IF EXISTS test_reject_dm_visibility_range()`)
 		if cleanupErr != nil {
@@ -226,7 +226,7 @@ func TestDMVisibility_ClearBackupCodeSurvivesRangeRollback(t *testing.T) {
 		UPDATE user_mfa_totp SET backup_codes_hash = $1, backup_codes_used = $2 WHERE user_id = $3`,
 		pq.Array([]string{fmt.Sprintf("%x", hash)}), pq.Array([]bool{false}), actor.ID)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_dm_visibility_backup_range() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced visibility range failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -235,7 +235,7 @@ func TestDMVisibility_ClearBackupCodeSurvivesRangeRollback(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_dm_visibility_backup_range()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_dm_visibility_backup_range ON dm_message_hidden_ranges;
 			DROP FUNCTION IF EXISTS test_reject_dm_visibility_backup_range()`)
 		if cleanupErr != nil {
@@ -253,7 +253,7 @@ func TestDMVisibility_ClearBackupCodeSurvivesRangeRollback(t *testing.T) {
 	require.Len(t, used, 1)
 	assert.False(t, used[0], "rolled-back Clear must not consume the backup code")
 
-	_, err = ts.DB.Exec(`DROP TRIGGER test_reject_dm_visibility_backup_range ON dm_message_hidden_ranges; DROP FUNCTION test_reject_dm_visibility_backup_range()`)
+	_, err = ownerPool(t).Exec(`DROP TRIGGER test_reject_dm_visibility_backup_range ON dm_message_hidden_ranges; DROP FUNCTION test_reject_dm_visibility_backup_range()`)
 	require.NoError(t, err)
 	w = clearHistory()
 	assert.Equal(t, http.StatusOK, w.Code)

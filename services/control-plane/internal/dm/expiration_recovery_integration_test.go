@@ -129,7 +129,7 @@ func ptrInt(value int) *int { return &value }
 func installDMExpirationFailure(t *testing.T, db *sql.DB, conversationID string) {
 	t.Helper()
 	t.Cleanup(func() { removeDMExpirationFailure(t, db) })
-	_, err := db.Exec(`
+	_, err := ownerPool(t).Exec(`
 CREATE TABLE expiration_recovery_dm_control (conversation_id UUID PRIMARY KEY, fail BOOLEAN NOT NULL);
 CREATE OR REPLACE FUNCTION expiration_recovery_dm_fail() RETURNS trigger AS $$
 BEGIN
@@ -148,7 +148,7 @@ FOR EACH ROW EXECUTE FUNCTION expiration_recovery_dm_fail()`)
 func installDMExpirationCommitFailure(t *testing.T, db *sql.DB, conversationID string) {
 	t.Helper()
 	t.Cleanup(func() { removeDMExpirationCommitFailure(t, db) })
-	_, err := db.Exec(`
+	_, err := ownerPool(t).Exec(`
 CREATE TABLE expiration_recovery_dm_commit_control (scope_id UUID PRIMARY KEY, fail BOOLEAN NOT NULL);
 CREATE OR REPLACE FUNCTION expiration_recovery_dm_commit_fail() RETURNS trigger AS $$
 BEGIN
