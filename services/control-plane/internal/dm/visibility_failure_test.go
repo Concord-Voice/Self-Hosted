@@ -51,10 +51,10 @@ func TestDMVisibility_ClearPrivacySettingsFailureFailsClosed(t *testing.T) {
 	peer := ts.CreateTestUser(t, "visibility_settings_peer")
 	convID := ts.CreateDMConversation(t, actor.ID, peer.ID)
 
-	_, err := ts.DB.Exec("ALTER TABLE privacy_settings RENAME TO privacy_settings_visibility_error")
+	_, err := ownerPool(t).Exec("ALTER TABLE privacy_settings RENAME TO privacy_settings_visibility_error")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, restoreErr := ts.DB.Exec("ALTER TABLE privacy_settings_visibility_error RENAME TO privacy_settings")
+		_, restoreErr := ownerPool(t).Exec("ALTER TABLE privacy_settings_visibility_error RENAME TO privacy_settings")
 		if restoreErr != nil {
 			t.Errorf("restore privacy_settings: %v", restoreErr)
 		}
