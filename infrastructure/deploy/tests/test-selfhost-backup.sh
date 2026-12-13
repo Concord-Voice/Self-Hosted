@@ -501,5 +501,63 @@ else
 fi
 (( ${#redis_cleanup[@]} )) && "${redis_cleanup[@]}" >/dev/null 2>&1
 
+# --- #220: a pre-upgrade archive restored on the upgraded release ----------
+# The archive predates the database-roles back-fill: it holds the real owner
+# password and no POSTGRES_APP_PASSWORD. It is accepted only when that value
+# equals the owner-password secret and the current .env has the marker and one
+# canonical POSTGRES_APP_PASSWORD; the staged .env keeps the current lines.
+fixture bundled
+OWNER=archived-owner-value   # fixture, not a credential
+APPV="$(printf 'b%.0s' {1..64})"
+DBD="$WORK/dbroles"; mkdir -p "$DBD/secrets"
+printf '%s' "$OWNER" >"$DBD/secrets/owner-password"
+stage_case() { # ARCHIVED-ENV CURRENT-ENV — rc of the staging step; staged file in $WORK/staged
+  printf '%b' "$1" >"$WORK/archived.env"
+  printf '%b' "$2" >"$ROOT/.env"; chmod 0600 "$ROOT/.env"
+  : >"$WORK/staged"
+  CONCORD_DB_DIR="$DBD" run_fn _restore_stage_jwt_secret "$WORK/archived.env" "$ROOT/.env" "$WORK/staged" 2>/dev/null
+}
+PG=POSTGRES_PASSWORD; AP=POSTGRES_APP_PASSWORD; MK=owner-password-in-secret-file
+pre="DOMAIN=t.test\n$PG=$OWNER\nJWT_SECRET=old\n"
+cur="DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=new\n$AP=$APPV\n"
+stage_case "$pre" "$cur"; rc=$?
+if [[ $rc -eq 0 ]] && grep -qx "$PG=$MK" "$WORK/staged" && grep -qx "$AP=$APPV" "$WORK/staged" \
+  && ! grep -q "$OWNER" "$WORK/staged" && [[ "$(grep -c '' "$WORK/staged")" == 4 ]]; then
+  pass "a pre-upgrade archive whose owner password matches owner-password is accepted; the current lines stay"
+else
+  fail "a pre-upgrade archive was not accepted with the current lines rc=$rc"
+fi
+stage_case "DOMAIN=t.test\n$PG=other-value\nJWT_SECRET=old\n" "$cur"; rc=$?
+[[ $rc -ne 0 ]] && pass "a pre-upgrade archive whose owner password differs from owner-password is refused" \
+  || fail "a pre-upgrade archive with another owner password was accepted"
+stage_case "DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=old\n$AP=$(printf 'c%.0s' {1..64})\n" "$cur"; rc=$?
+[[ $rc -ne 0 ]] && pass "two POSTGRES_APP_PASSWORD values are refused" || fail "different POSTGRES_APP_PASSWORD values were accepted"
+stage_case "DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=old\n$AP=$APPV\n" "$pre"; rc=$?
+[[ $rc -ne 0 ]] && pass "an archive with POSTGRES_APP_PASSWORD on an install without it is refused" \
+  || fail "an archive with POSTGRES_APP_PASSWORD was accepted on an install without it"
+stage_case "$pre" "$cur$AP=$APPV\n"; rc=$?
+[[ $rc -ne 0 ]] && pass "a current .env with two POSTGRES_APP_PASSWORD lines is refused" || fail "two current POSTGRES_APP_PASSWORD lines were accepted"
+stage_case "$pre" "DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=new\nexport $AP=$APPV\n"; rc=$?
+[[ $rc -ne 0 ]] && pass "an export-form POSTGRES_APP_PASSWORD is refused" || fail "an export-form POSTGRES_APP_PASSWORD was accepted"
+stage_case "$pre" "DOMAIN=t.test\n$PG=$OWNER\nJWT_SECRET=new\n$AP=$APPV\n"; rc=$?
+[[ $rc -ne 0 ]] && pass "a current .env without the marker is refused" || fail "a current .env without the marker was accepted"
+stage_case "DOMAIN=t.test\nX=1\n$PG=$OWNER\nJWT_SECRET=old\n" "$cur"; rc=$?
+[[ $rc -ne 0 ]] && pass "a pre-upgrade archive that differs elsewhere is refused" || fail "a pre-upgrade archive differing elsewhere was accepted"
+# After `cp -p .env.pre-db-roles .env` the unmodified byte rule applies.
+stage_case "$pre" "DOMAIN=t.test\n$PG=$OWNER\nJWT_SECRET=new\n"; rc=$?
+[[ $rc -eq 0 ]] && grep -qx "$PG=$OWNER" "$WORK/staged" \
+  && pass "after the rollback copy the archive matches under the byte rule" \
+  || fail "the rolled-back .env did not match under the byte rule rc=$rc"
+if grep -qE 'selfhost_cp_migrate_and_ensure|ALTER ROLE|owner-pgpass' "$DEPLOY/selfhost-backup.sh" \
+  || ! grep -qE '^  main up \|\| return 1$' "$DEPLOY/selfhost-backup.sh"; then
+  fail "restore must leave migrate and ensure to main up and archive no owner secret"
+else
+  pass "restore ends with main up and makes no ensure call itself"
+fi
+rm -f "$DBD/secrets/owner-password"
+stage_case "$pre" "$cur"; rc=$?
+[[ $rc -ne 0 ]] && pass "a pre-upgrade archive is refused when owner-password is missing" \
+  || fail "a pre-upgrade archive was accepted without owner-password"
+
 echo
 [[ $fails -eq 0 ]] && { echo "ALL PASS"; exit 0; } || { echo "$fails FAILED"; exit 1; }
