@@ -306,6 +306,10 @@ runbook says to restore the directory from the host backup instead.
   combination is refused. Restore then runs `pg_restore` and `main up` (`:464`), which runs the
   migrate-and-ensure step: `schema_migrations` was rolled back, so 000220/000221 re-apply, and the
   ensure step sets the login from the current `.env`. Restore makes no ensure call of its own.
+- *Restore runs as root.* **Amended 2026-12-13:** `restore` reads the root-only `owner-password`
+  file itself (never on argv, never printed), so one path serves pre- and post-upgrade archives.
+  A non-root caller is refused after argument checks and before any other step, with the exact
+  `sudo .../concord-selfhost restore ARCHIVE --confirm` line, in the style of `init-secrets`.
 - *Rollback to the previous release.* The previous release's restore requires byte-identical
   environments and reads the owner password from `.env`, so the rollback is: (1) check out the
   previous release; (2) `cp -p .env.pre-db-roles .env`; (3) run that release's

@@ -1,6 +1,6 @@
 # Self-host backup and restore
 
-`concord-selfhost backup` and `concord-selfhost restore` save and recover one self-hosted instance. Run both from the repository root, as the user who runs `concord-selfhost up`.
+`concord-selfhost backup` and `concord-selfhost restore` save and recover one self-hosted instance. Run both from the repository root. Run `backup` as the user who runs `concord-selfhost up`. Run `restore` as root, for example `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`, for every archive, including one taken before an update. Restore reads the database owner password from its root-only secret file under `/etc/concord-db/secrets` itself; the password is never on the command line and never printed. A `restore` that does not run as root changes nothing and prints the exact `sudo` line to run.
 
 ## What a backup holds
 
@@ -64,7 +64,7 @@ restarts. A second request receives 429 `backup_rate_limited`.
 
 Run restore in an exclusive maintenance window. Wait for it to finish before running another lifecycle or restore command against this project.
 
-`concord-selfhost restore ARCHIVE --confirm [--json]` replaces the database objects in the backup and, in bundled mode, restores the stored files from the backup. Database objects created after the backup can remain. Before it stops anything, it refuses an archive if any of the following conditions apply.
+`sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm [--json]` replaces the database objects in the backup and, in bundled mode, restores the stored files from the backup. Database objects created after the backup can remain. Before it stops anything, it refuses an archive if any of the following conditions apply.
 
 - It contains anything other than the top-level directory and the four known parts (`manifest.json`, `postgres.dump`, `env`, `minio.tar`) as regular files. The archive is read once, and each part is written by its name, never by a path from the archive.
 - A part is missing, a part is not in the manifest, or a checksum does not match.

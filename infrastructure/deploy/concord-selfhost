@@ -264,6 +264,7 @@ Verbs:
                write a 0600 archive (database dump, bundled MinIO data, .env,
                checksummed manifest) to DIR (default ./backups, mode 0700)
   restore ARCHIVE --confirm [--json]
+               run as root (sudo); it reads the database owner secret itself.
                verify the archive matches this release, storage mode and .env,
                stop the stack, restore the database (and bundled MinIO data),
                then run up and health

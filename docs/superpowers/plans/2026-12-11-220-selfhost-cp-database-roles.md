@@ -362,6 +362,10 @@ Decision 2026-12-13: the installer and `concord-selfhost up` run as the operator
   - After `cp -p .env.pre-db-roles .env`, the archive matches under the unmodified byte rule.
   - Restore still ends with `main up`, whose stub runs migrate then ensure; restore makes no ensure
     call itself. Backup output is unchanged (no secret file archived).
+  - **Amended 2026-12-13:** restore runs as root for every archive. A non-root `restore` (with or
+    without `--json`) is refused before any call and prints `restore must be run as root (use
+    sudo):` and the exact `sudo .../concord-selfhost restore ARCHIVE --confirm` line; argument
+    refusals still come first. As root it reads `owner-password` itself, never on argv or output.
 - [ ] **Steps 2-4:** implement and run. Expected: PASS.
 - [ ] **Step 5: commit.**
 

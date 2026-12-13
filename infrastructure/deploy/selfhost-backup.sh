@@ -16,6 +16,7 @@ readonly BACKUP_MAX_ARCHIVES=24
 readonly BACKUP_RESERVE_BYTES=$((1024 * 1024 * 1024))
 
 _backup_fail() { printf 'selfhost-backup: %s\n' "$1" >&2; return 1; }
+_backup_is_root() { [[ "$(id -u)" == 0 ]]; }  # seam the tests replace
 
 # _backup_release — identity a restore must match. A git checkout uses its
 # commit, since one VERSION spans many commits and schemas; a packaged install
@@ -197,6 +198,16 @@ verb_restore() {
   done
   [[ -n "$archive" ]] || { _backup_fail 'restore needs an archive path'; return 1; }
   (( confirm )) || { _backup_fail 'restore replaces the database and stored files; re-run with --confirm'; return 1; }
+  # Restore runs as root (#220), for pre- and post-upgrade archives alike: it
+  # reads the root-only owner-password secret itself, never from argv or output.
+  if ! _backup_is_root; then
+    local json_flag=''
+    (( json )) && json_flag=' --json'
+    _backup_fail 'restore must be run as root (use sudo):'
+    printf '    sudo %q restore %q --confirm%s\n' "${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}/concord-selfhost" \
+      "$archive" "$json_flag" >&2
+    return 1
+  fi
   if (( json )); then
     _restore_run "$archive" >&2 || rc=$?
     if (( rc == 0 )); then _backup_json true; else _backup_json false; fi

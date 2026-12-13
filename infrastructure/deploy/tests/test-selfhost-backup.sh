@@ -31,6 +31,8 @@ run_fn() {
     dependency_containers=0
     # shellcheck source=../selfhost-backup.sh
     source "$DEPLOY/selfhost-backup.sh"
+    # The suite runs unprivileged; STUB_ROOT=0 exercises the non-root refusal.
+    _backup_is_root() { [[ "${STUB_ROOT:-1}" == 1 ]]; }
     selfhost_storage_resolve() {
       SELFHOST_STORAGE_MODE_RESOLVED="$STUB_MODE"
       SELFHOST_STORAGE_PROJECT_NAME=proj
@@ -93,6 +95,31 @@ run_fn verb_backup --bogus 2>/dev/null; rc=$?
 run_fn verb_restore "$WORK/x.tar.gz" 2>/dev/null; rc=$?
 [[ $rc -eq 1 && ! -s "$WORK/calls" ]] && pass "restore without --confirm refuses before any call" \
   || fail "restore without --confirm rc=$rc calls=$(cat "$WORK/calls")"
+
+# ── restore runs as root (#220) ───────────────────────────────────────
+# Restore reads the root-only owner-password secret itself, for pre- and
+# post-upgrade archives alike. A non-root caller is refused before any call,
+# with the exact sudo line, as `selfhost-db-roles.sh init-secrets` does.
+restore_cmd="$ROOT/infrastructure/deploy/concord-selfhost"
+for json_flag in '' --json; do
+  : >"$WORK/calls"
+  out="$(STUB_ROOT=0 run_fn verb_restore "$WORK/x.tar.gz" --confirm $json_flag 2>"$WORK/err")"; rc=$?
+  want="    sudo $(printf '%q' "$restore_cmd") restore $(printf '%q' "$WORK/x.tar.gz") --confirm${json_flag:+ $json_flag}"
+  if [[ $rc -eq 1 && ! -s "$WORK/calls" && -z "$out" ]] \
+    && grep -Fxq 'selfhost-backup: restore must be run as root (use sudo):' "$WORK/err" \
+    && grep -Fxq -- "$want" "$WORK/err" && [[ "$(grep -c '' "$WORK/err")" == 2 ]]; then
+    pass "a non-root restore${json_flag:+ $json_flag} is refused before any call and prints the exact sudo line"
+  else
+    fail "non-root restore${json_flag:+ $json_flag} rc=$rc out=$out err=$(cat "$WORK/err") calls=$(cat "$WORK/calls")"
+  fi
+done
+: >"$WORK/calls"
+STUB_ROOT=0 run_fn verb_restore "$WORK/x.tar.gz" 2>"$WORK/err"; rc=$?
+if [[ $rc -eq 1 && ! -s "$WORK/calls" ]] && grep -q 're-run with --confirm' "$WORK/err"; then
+  pass "argument refusals still come before the root check"
+else
+  fail "non-root restore without --confirm rc=$rc err=$(cat "$WORK/err")"
+fi
 
 # ── backup admission refuses before staging or copies ─────────────────
 fixture bundled
