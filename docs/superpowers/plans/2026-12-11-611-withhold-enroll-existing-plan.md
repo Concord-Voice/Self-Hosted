@@ -19,8 +19,7 @@ test harness in `infrastructure/deploy/tests/`, and Go `testing` with `testify`.
 
 **Spec:** `docs/superpowers/specs/2026-12-11-611-withhold-enroll-existing-design.md`
 
-**Branch:** `chore/611-withhold-enroll-existing` (replace 611 with the issue
-number once it is filed)
+**Branch:** `chore/611-withhold-enroll-existing`
 
 **Governing rules:** `.claude/rules/domains/tests.md` (Go `_test.go`),
 `.claude/rules/domains/backend.md` (control-plane Go),

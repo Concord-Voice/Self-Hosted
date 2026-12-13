@@ -1,10 +1,9 @@
 # Withhold `enroll_existing` from the self-host authority's delegation scope
 
-- **Issue:** #611 (not filed yet; proposed title and body under "Open questions for the lead")
+- **Issue:** #611
 - **Date:** 2026-12-11
 - **Repository:** Self-Hosted, at `origin/main` 1ade9fc1
-- **Intended path:** `docs/superpowers/specs/2026-12-11-611-authority-scope-enroll-existing-design.md`
-- **Status:** Draft for lead review (Phase 2)
+- **Status:** Approved (Phase 2)
 
 ## 1. Problem
 
@@ -65,10 +64,10 @@ renewal. This spec also changes `renew` (§3.2).
 
 | # | Decision | Effect here |
 |---|----------|-------------|
-| 1 | Lead decision of 2026-12-11: remove `enroll_existing` from the self-host authority scope now. Enable it only after legacy-key retention (D-102) and the own-pin check (D-183) ship. | §3.1, §3.2 |
+| 1 | Decision of 2026-12-11: remove `enroll_existing` from the self-host authority scope now. Enable it only after legacy-key retention (D-102) and the own-pin check (D-183) ship. | §3.1, §3.2 |
 | 2 | DoR D-168: the authority implements rows 2-4 and tests them under a test delegation that has the op in scope. A later change owns enablement. | Contract vectors and authority tests keep the op (§4) |
 | 3 | DoR D-17/D-102: launch scope is the published ops plus `status` and `add_device`, with `enroll_existing` gated on retention. | The 14-value scope in §3.1 |
-| 4 | Approval item S14-3 (this batch): the installer stops granting the op at init and upgrade. `scripts/authority-vectors` keeps it. Existing accounts enroll only after a later release. | Scope of this change |
+| 4 | Decision of 2026-12-11: the installer stops granting the op at init and upgrade. `scripts/authority-vectors` keeps it. Existing accounts enroll only after a later release. | Scope of this change |
 
 ## 3. Design
 
@@ -154,7 +153,7 @@ No migrations, lockfiles, compose files, workflows or contract code change.
 ## 4. Out of scope
 
 - **Enabling `enroll_existing`.** That is a later release, after legacy-key
-  retention (D-102) and the own-pin check (D-183) ship (DoR D-168; lead
+  retention (D-102) and the own-pin check (D-183) ship (DoR D-168;
   decision of 2026-12-11).
 - **Contract and vectors.** `scripts/authority-vectors/gen.mjs` (for example
   `:99-101`, `:3097-3151`), `internal/authoritycontract` (`OpEnrollExisting`,
@@ -190,10 +189,8 @@ added beyond it.
    tell 0.4.x operators who already set up an authority to run
    `authority renew` once.
 
-AC note for the lead: ACs 2 and 3 go beyond the approval item's text ("stop
-granting that op at init and upgrade"). I added them because, without them,
-the item would not reach realms that already exist (§1). If you want a
-line-38-only change, drop ACs 2, 3 and the second half of AC 6.
+ACs 2 and 3 go beyond "stop granting that op at init and upgrade". Without
+them, the change would not reach realms that already exist (§1).
 
 ## 6. Security considerations
 
@@ -264,7 +261,7 @@ Changes after the verified review of 2026-12-11. Each finding was checked
 against the code at `origin/main` 1ade9fc1 and accepted.
 
 - The proposed labels no longer include a security label (§9 question 1).
-- §4 now names only the enablement gates of the lead decision (D-102, D-183).
+- §4 now names only the enablement gates of the 2026-12-11 decision (D-102, D-183).
 - Renew reports a dropped value only after the swap succeeds (§3.2). Before,
   it reported the value before steps that can still fail and unstage.
 - The v0.4.0 date is the CHANGELOG release date (2026-12-01). The tagged
