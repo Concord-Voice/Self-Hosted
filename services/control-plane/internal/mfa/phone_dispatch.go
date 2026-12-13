@@ -235,7 +235,7 @@ func (p *PhoneOperations) reserveFirstSendTx(ctx context.Context, tx *sql.Tx, r 
 		return err
 	}
 	d.digest = f.digest
-	if err = p.reserveDestinationTx(ctx, tx, d.digest, d.id, r); err != nil {
+	if err = p.reserveDestinationTx(ctx, tx, f, d.id, r); err != nil {
 		if canCancel && errors.Is(err, ErrPhoneMFAConflict) {
 			return p.reserveCancellationTx(ctx, tx, d, f, r.jti)
 		}

@@ -11,6 +11,54 @@ import (
 	"github.com/lib/pq"
 )
 
+// replaceExpiredLoginTx is called with the destination locked after a claim
+// conflict. A provider approval is terminal, even if local session creation
+// rolled back. Retire that expired login and transfer its reservation in the
+// same transaction as the fresh send. Never resume the old login proof.
+func (p *PhoneOperations) replaceExpiredLoginTx(ctx context.Context, tx *sql.Tx, f phoneMaterial, operationID string, r phoneSendRequest) error {
+	res, err := tx.ExecContext(ctx, `
+		WITH prior AS (
+			SELECT o.operation_id
+			FROM phone_mfa_destination_claims d
+			JOIN phone_mfa_operations o ON o.operation_id=d.owner_operation_id
+				AND o.destination_digest=d.destination_digest AND o.provider_generation=d.owner_generation
+			WHERE d.service_namespace=$1 AND d.destination_digest=$2 AND d.owner_generation=$3
+				AND o.user_id=$4 AND o.factor_id=$5 AND o.factor_revision=$6
+				AND o.purpose='login' AND o.challenge_jti<>$7 AND o.credential_epoch=$8
+				AND o.expires_at<=clock_timestamp() AND o.state='approved' AND o.consumed_at IS NULL
+				AND o.dispatch_state='completed' AND o.quarantine_until IS NULL
+				AND EXISTS (
+					SELECT 1 FROM phone_mfa_challenges c WHERE c.operation_id=o.operation_id
+					HAVING COUNT(DISTINCT c.provider_verification_sid)=1
+						AND COUNT(c.provider_verification_sid)=COUNT(*)
+						AND bool_and(c.provider_generation=o.provider_generation AND c.provider_state='approved')
+				)
+			FOR UPDATE OF o SKIP LOCKED
+		), retired AS (
+			UPDATE phone_mfa_operations o SET state='expired',updated_at=clock_timestamp()
+			FROM prior WHERE o.operation_id=prior.operation_id
+			RETURNING o.operation_id
+		)
+		UPDATE phone_mfa_destination_claims d
+		SET owner_operation_id=$9,claimed_at=clock_timestamp(),updated_at=clock_timestamp(),
+			safe_reuse_after=clock_timestamp()+$10*interval '1 second'
+		FROM retired WHERE d.service_namespace=$1 AND d.destination_digest=$2
+			AND d.owner_generation=$3 AND d.owner_operation_id=retired.operation_id`,
+		phoneServiceNamespace, f.digest, p.generationID, r.userID, f.id, f.revision,
+		r.jti, r.epoch, operationID, int(phoneOperationFence.Seconds()))
+	if err != nil {
+		return fmt.Errorf("replace expired approved phone login: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrPhoneMFAConflict
+	}
+	return nil
+}
+
 // reserveCancellationTx runs only for a new signed challenge, after resolving
 // the current factor and consent. The failed claim upsert still holds the
 // destination lock. Skip a busy operation instead of waiting in reverse order.

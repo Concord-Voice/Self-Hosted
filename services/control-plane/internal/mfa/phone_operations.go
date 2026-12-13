@@ -160,7 +160,8 @@ func (p *PhoneOperations) beginTx(ctx context.Context) (*sql.Tx, error) {
 
 func rollbackPhone(tx *sql.Tx) { _ = tx.Rollback() }
 
-func (p *PhoneOperations) reserveDestinationTx(ctx context.Context, tx *sql.Tx, digest, operationID string, r phoneSendRequest) error {
+func (p *PhoneOperations) reserveDestinationTx(ctx context.Context, tx *sql.Tx, f phoneMaterial, operationID string, r phoneSendRequest) error {
+	digest := f.digest
 	// The unique namespace/digest key serializes inserts including a missing
 	// row. A claim has no account FK, so deletion cannot shorten its deadline.
 	res, err := tx.ExecContext(ctx, `INSERT INTO phone_mfa_destination_claims
@@ -179,6 +180,9 @@ func (p *PhoneOperations) reserveDestinationTx(ctx context.Context, tx *sql.Tx, 
 		return err
 	}
 	if n == 0 {
+		if r.purpose == PhonePurposeLogin {
+			return p.replaceExpiredLoginTx(ctx, tx, f, operationID, r)
+		}
 		return ErrPhoneMFAConflict
 	}
 	if r.purpose != PhonePurposeEnrollment {

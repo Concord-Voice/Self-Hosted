@@ -73,10 +73,12 @@ func cleanupExpiredPhoneOperations(ctx context.Context, db *sql.DB, limit int) (
 		SELECT operation_id::text, purpose
 		FROM phone_mfa_operations o
 		WHERE expires_at <= clock_timestamp()
-		  -- Retain the pinned SID for a verified owner's safe restart only
-		  -- until its claim ends. This never extends authorization.
-		  AND NOT (o.purpose IN ('login','recovery_challenge') AND o.factor_id IS NOT NULL
-		    AND o.state='pending' AND o.dispatch_state IN ('completed','in_flight')
+		  -- Retain the evidence for cancellation or a confirmed login
+		  -- approval only until its claim ends. This never extends authorization.
+		  AND NOT (o.factor_id IS NOT NULL
+		    AND ((o.purpose IN ('login','recovery_challenge') AND o.state='pending'
+		          AND o.dispatch_state IN ('completed','in_flight'))
+		      OR (o.purpose='login' AND o.state='approved' AND o.dispatch_state='completed'))
 		    AND EXISTS (SELECT 1 FROM phone_mfa_destination_claims d
 		      WHERE d.service_namespace=$2 AND d.destination_digest=o.destination_digest
 		        AND d.owner_operation_id=o.operation_id AND d.owner_generation=o.provider_generation

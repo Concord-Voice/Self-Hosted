@@ -190,12 +190,21 @@ cannot authorize a new account. It contains no routable number, account ID,
 consent record, or provider verification ID.
 
 An enabled verified number takes priority over another account's enrollment.
-After a sign-in or recovery challenge expires, the same verified owner can
-start a new challenge. The server first asks Verify to cancel the previous
-verification using its saved ID. Cleanup keeps that ID only while needed
-for cancellation, at most until the destination reservation expires. The
-old code cannot complete the new challenge. A confirmed cancellation or
-other confirmed terminal result releases the reservation.
+If a sign-in or recovery challenge expires while the verification is still
+pending, the same verified owner can start a new challenge. The server first
+asks Verify to cancel the previous verification using its saved ID. A
+confirmed cancellation or other confirmed terminal result releases the
+reservation. The old code cannot complete the new challenge.
+
+If Verify approved a sign-in code but the server could not finish signing
+you in, wait for the old phone operation to expire and start a fresh sign-in.
+The server can send a new code without canceling an already approved
+verification. All delivery attempts must identify the same approved
+verification. The account, credential epoch, factor revision and provider
+generation must still match. Current consent, sign-in policy and send limits
+still apply. The old approval cannot create a session or complete recovery.
+Cleanup keeps the evidence needed for either restart only until the
+reservation expires.
 
 When canceling the saved verification, the server treats a Twilio HTTP 404
 as confirmation only for [60431](https://www.twilio.com/docs/api/errors/60431)

@@ -674,7 +674,9 @@ paths:
         purpose. Text asks Twilio Verify for SMS and may arrive as RCS. This
         endpoint supports login, SSO-link, and verified-email recovery
         challenges. Refresh and session-upgrade challenges do not offer phone
-        delivery.
+        delivery. If sign-in fails locally after phone approval, start a fresh
+        sign-in after the old phone operation expires. A new challenge requires
+        a new code. Ambiguous delivery or approval keeps the number reserved.
       operationId: authMfaPhoneSend
       security: []
       requestBody:
@@ -715,7 +717,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: A destination is conservatively fenced by a live operation; the response does not identify the destination or its owner
+          description: The destination is reserved by a live operation or safety hold. The response does not identify the destination or its owner.
           content:
             application/json:
               schema:
