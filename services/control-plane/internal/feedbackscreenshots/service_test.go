@@ -289,9 +289,9 @@ func TestPinUpdateFailureRollsBackAllPins(t *testing.T) {
 		stageForTest(t, svc, userID, id, []byte("image"))
 	}
 	const seq = "test_feedback_screenshot_pin_attempts"
-	_, err := db.Exec(`CREATE SEQUENCE ` + seq)
+	_, err := ownerPool(t).Exec(`CREATE SEQUENCE ` + seq)
 	require.NoError(t, err)
-	_, err = ownerPool(t).Exec(`CREATE FUNCTION test_fail_second_feedback_screenshot_pin() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+	_, err = ownerPool(t).Exec(`CREATE FUNCTION test_fail_second_feedback_screenshot_pin() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN
 		IF NEW.state = 'pinned' THEN
 			PERFORM nextval('` + seq + `');
 			IF NEW.object_key = '00000000-0000-4000-8000-000000000002'::uuid THEN
@@ -307,12 +307,12 @@ func TestPinUpdateFailureRollsBackAllPins(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_fail_second_feedback_screenshot_pin ON feedback_screenshot_uploads`)
 		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS test_fail_second_feedback_screenshot_pin()`)
-		_, _ = db.Exec(`DROP SEQUENCE IF EXISTS ` + seq)
+		_, _ = ownerPool(t).Exec(`DROP SEQUENCE IF EXISTS ` + seq)
 	})
 	_, err = svc.Pin(ctx, userID, []string{publicPathForTest(keys[1]), publicPathForTest(keys[0])})
 	require.Error(t, err)
 	var attempts int64
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT last_value FROM `+seq).Scan(&attempts))
+	require.NoError(t, ownerPool(t).QueryRowContext(ctx, `SELECT last_value FROM `+seq).Scan(&attempts))
 	require.EqualValues(t, 2, attempts, "the second-row trigger proves both sorted updates were attempted")
 	for _, id := range keys {
 		var state string
