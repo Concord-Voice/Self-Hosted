@@ -30,6 +30,12 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+You can now offer optional phone MFA through Twilio Verify while keeping email delivery independent.
+
+### Added
+
+- **Phone MFA:** Self-hosted operators can enable Twilio Verify enrollment and sign-in by configuring a dedicated Verify Service. Text delivery can use Twilio's RCS upgrade where available, and WhatsApp is offered only when the operator enables it. Concord Voice keeps the account, challenge and recovery decisions on the server, records consent before delivery, and never exposes phone numbers or verification codes in ordinary responses or logs ([#616](https://github.com/Concord-Voice/Self-Hosted/issues/616)).
+
 ## [0.4.1] - 2026-12-12
 
 Channel management can now be delegated on a single channel, and Administrator now holds every permission when editing roles. A voice channel's chat now uses its voice channel's permissions, so a member who cannot see the voice channel can no longer read the chat or get its key. The media plane uses the patched tar 8, and the service images get patched busybox and OpenSSL. When failed payments end a subscription, invoices billed after the first unpaid one are voided, and a past-due subscriber who cancels within 7 days of the first failed payment owes nothing.

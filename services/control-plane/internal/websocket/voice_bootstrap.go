@@ -71,13 +71,13 @@ type selfSoftDisconnectDMCall struct {
 }
 
 type serverVoiceRosterRow struct {
-	serverID            string
-	serverName          string
-	channelID           string
-	channelName         string
-	participant         voiceRosterParticipant
-	disconnectedAtTime  time.Time
-	hasSelfSoftDisconn  bool
+	serverID           string
+	serverName         string
+	channelID          string
+	channelName        string
+	participant        voiceRosterParticipant
+	disconnectedAtTime time.Time
+	hasSelfSoftDisconn bool
 }
 
 type dmVoiceRosterRow struct {

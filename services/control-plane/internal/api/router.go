@@ -4,6 +4,7 @@ package api // revive:disable-line:var-naming
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -38,6 +39,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/notifications"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/ownership"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
@@ -352,8 +354,12 @@ func normalizeSecurityEvents(events securityevent.Emitter) securityevent.Emitter
 
 // RouterDependencies groups runtime services that are injected into NewRouter.
 type RouterDependencies struct {
-	RedisRuntime   *managedredis.Runtime
-	RedisTLSConfig *tls.Config
+	// PhoneVerificationProvider permits deterministic Verify responses in
+	// integration tests. A disabled deployment never uses this provider.
+	PhoneVerificationProvider phoneverify.Provider
+	SMTPRootCAs               *x509.CertPool
+	RedisRuntime              *managedredis.Runtime
+	RedisTLSConfig            *tls.Config
 	// WSEventAdmitter is process-owned; the Hub only borrows it.
 	WSEventAdmitter websocket.EventAdmitter
 	// RoomPlacementEnabled is an explicit rollout gate for ADR-0042 room
@@ -938,6 +944,25 @@ func configureManagedRedisRecovery(authHandler *auth.Handler, cfg *config.Config
 	return nil
 }
 
+func initPhoneOperations(ctx context.Context, db *sql.DB, limits *redis.Client, keyring *mfa.Keyring, cfg config.PhoneMFAConfig, provider phoneverify.Provider) (*mfa.PhoneOperations, error) {
+	if !cfg.Available() {
+		provider = nil
+	} else if provider == nil {
+		client, err := phoneverify.New(cfg, nil)
+		if err != nil {
+			return nil, err
+		}
+		provider = client
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	generation, err := mfa.InitializePhoneGeneration(ctx, db, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return mfa.NewPhoneOperations(db, keyring, cfg, provider, generation, limits)
+}
+
 // NewRouter creates a new API router and returns its background runtime dependencies.
 func NewRouter(
 	lifecycleCtx context.Context,
@@ -983,6 +1008,17 @@ func NewRouter(
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 	if err := bindPresenceHistoryRuntime(hub, presenceHistoryService); err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+
+	// Fence the phone generation after admission validation and before opening
+	// NATS connections or starting the readiness prober.
+	mfaKeyring, err := mfa.ParseKeyring(cfg.MFAEncryptionKey, cfg.MFAEncryptionKeyVersion, cfg.MFAEncryptionKeysRetired)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+	phoneOperations, err := initPhoneOperations(lifecycleCtx, db, redis, mfaKeyring, cfg.PhoneMFA, dependencies.PhoneVerificationProvider)
+	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 
@@ -1042,17 +1078,12 @@ func NewRouter(
 	router.GET("/readyz", readyzHandler)
 	router.HEAD("/readyz", readyzHandler)
 
-	// Initialize MFA handler — versioned keyring (#2307). ParseKeyring errors
-	// never contain key material, only version numbers.
-	mfaKeyring, err := mfa.ParseKeyring(cfg.MFAEncryptionKey, cfg.MFAEncryptionKeyVersion, cfg.MFAEncryptionKeysRetired)
-	if err != nil {
-		log.Fatal("Invalid MFA encryption keyring", "error", err)
-	}
 	webauthnSvc, err := mfa.NewWebAuthnService(cfg.WebAuthnRPID, "ConcordVoice", cfg.WebAuthnRPOrigins)
 	if err != nil {
 		log.Fatal("Failed to create WebAuthn service", "error", err)
 	}
 	mfaHandler := mfa.NewHandler(db, redis, log, mfaKeyring, cfg.JWTSecret, webauthnSvc, cfg.Environment)
+	mfaHandler.SetPhoneOperations(phoneOperations)
 	mfaHandler.SetSecurityEvents(securityEvents)
 
 	// Initialize RBAC components (before handlers that depend on resolver)
@@ -1123,6 +1154,7 @@ func NewRouter(
 
 	// Initialize email service
 	emailSvc := email.NewService(cfg, log)
+	emailSvc.SetTrustedRoots(dependencies.SMTPRootCAs)
 
 	// Credential-epoch fence (#2201): the single process-wide verifier/mutator
 	// for users.credential_epoch. Injected into AuthRequired, the WS surfaces,
@@ -1559,6 +1591,7 @@ func NewRouter(
 			// MFA verify (unauthenticated — uses challenge token from login)
 			authRoutes.POST("/mfa/verify",
 				middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
+				mfa.PhoneRequestSource,
 				mfaHandler.Verify,
 			)
 
@@ -1566,6 +1599,12 @@ func NewRouter(
 			authRoutes.POST("/mfa/email/send",
 				middleware.RateLimitByIPFailClosed(redis, 3, 15*time.Minute),
 				mfaHandler.SendEmailMFACode,
+			)
+
+			authRoutes.POST("/mfa/phone/send",
+				middleware.RateLimitByIPFailClosed(redis, 3, 15*time.Minute),
+				mfa.PhoneRequestSource,
+				mfaHandler.PhoneChallengeSend,
 			)
 
 			// Account recovery (unauthenticated — uses email verification + recovery tokens)
@@ -2087,8 +2126,13 @@ func NewRouter(
 					mfaHandler.SetRecoveryHardened,
 				)
 
-				// Email MFA setup; SMS is refused outside a development or test
-				// environment until provider integration
+				mfaRoutes.GET("/phone", middleware.RateLimitByUserFailClosed(redis, 10, time.Minute), mfaHandler.PhoneStatus)
+				mfaRoutes.POST("/phone/setup", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentStart)
+				mfaRoutes.POST("/phone/retry", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentRetry)
+				mfaRoutes.POST("/phone/verify", middleware.RateLimitByUserFailClosed(redis, 5, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentVerify)
+				mfaRoutes.POST("/phone/disable", middleware.RateLimitByUserFailClosed(redis, 3, time.Minute), mfaHandler.PhoneDisable)
+
+				// Keep the existing email enrollment and combined removal contract.
 				mfaRoutes.POST("/email-sms/setup",
 					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
 					mfaHandler.EmailSmsSetup,

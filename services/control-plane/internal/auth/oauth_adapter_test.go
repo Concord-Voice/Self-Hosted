@@ -492,7 +492,7 @@ func (s *stubMFAChecker) IssueRecoveryTokenTx(context.Context, *sql.Tx, string, 
 func (*stubMFAChecker) GetRecoveryMethods(context.Context, string) ([]string, error) {
 	return nil, nil
 }
-func (*stubMFAChecker) GenerateRecoveryChallenge(context.Context, string) (string, string, error) {
+func (*stubMFAChecker) GenerateRecoveryChallenge(context.Context, string, string) (string, string, error) {
 	return "", "", nil
 }
 func (s *stubMFAChecker) ValidateRecoveryToken(_ context.Context, _ string) (*auth.RecoveryClaims, error) {
