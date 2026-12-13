@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"strings"
 	"sync"
 	"testing"
@@ -269,10 +270,10 @@ func TestIssueAccessAndRefreshBound_RollsBackIdentityWhenRefreshInsertFails(t *t
 	rig := newAdapterRig(t)
 	userID := insertAdapterUser(t, rig, "bound-rollback@example.test", "boundrollback", "Password!1234") // pragma: allowlist secret
 
-	_, err := rig.DB.Exec(`ALTER TABLE refresh_tokens ADD CONSTRAINT oauth_adapter_reject_refresh CHECK (false) NOT VALID`)
+	_, err := dbtest.AdminDB(t).Exec(`ALTER TABLE refresh_tokens ADD CONSTRAINT oauth_adapter_reject_refresh CHECK (false) NOT VALID`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := rig.DB.Exec(`ALTER TABLE refresh_tokens DROP CONSTRAINT oauth_adapter_reject_refresh`)
+		_, cleanupErr := dbtest.AdminDB(t).Exec(`ALTER TABLE refresh_tokens DROP CONSTRAINT oauth_adapter_reject_refresh`)
 		require.NoError(t, cleanupErr)
 	})
 
