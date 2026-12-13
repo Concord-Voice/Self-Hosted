@@ -12409,11 +12409,15 @@ paths:
     post:
       tags:
       - MFA
-      summary: Verify a pending phone MFA enrollment
+      summary: Verify and activate a phone MFA enrollment
       description: >-
-        Consumes a code only for the authenticated owner's pending enrollment.
-        A successful replacement atomically revokes pending operations for the
-        former factor after the new factor is committed.
+        Checks the phone code for the authenticated owner's enrollment. If the
+        provider approves the code but local activation fails, the original
+        session can repeat this request before expiry. The server rechecks
+        the credential epoch, provider generation, consent, required email
+        proof and current factor policy. It consumes the saved approval once
+        without another provider check or delivery. A successful replacement
+        revokes pending operations for the former factor in the same transaction.
       operationId: mfaPhoneVerify
       security:
       - BearerAuth: []

@@ -115,6 +115,14 @@ POST /api/v1/mfa/phone/verify
 {"enabled":true}
 ```
 
+If the provider approved the phone code but local activation failed, repeat
+the same `POST /api/v1/mfa/phone/verify` request from the original account
+and session before `expires_at`. Include the email code when required.
+The server rechecks the current policy and consumes the saved approval
+once. It does not send another code, check the provider again or extend
+the deadline. Use `POST /api/v1/mfa/phone/retry` only to retry delivery
+for a pending enrollment after the cooldown.
+
 ```json
 POST /api/v1/auth/mfa/phone/send
 {"mfa_challenge_token":"<signed-challenge>","route":"text"}
