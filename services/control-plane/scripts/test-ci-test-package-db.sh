@@ -40,9 +40,13 @@ bash "$SCRIPT_DIR/ci-test-package-db.sh" "$task_tmp/bin/fixture.test"
 [[ "$(wc -l < "$PSQL_CALLS")" -eq 2 ]]
 created="$(sed -n '1p' "$PSQL_CALLS")"
 dropped="$(sed -n '2p' "$PSQL_CALLS")"
-[[ "$created" =~ CREATE\ DATABASE\ \"(concord_ci_[a-f0-9]{16}_test)\"\ TEMPLATE\ concord_test ]]
+# The database is created empty: a template clone has no runtime roles for its own name.
+[[ "$created" =~ CREATE\ DATABASE\ \"(concord_ci_[a-f0-9]{16}_test)\"([^T]|$) ]]
+[[ "$created" != *TEMPLATE* ]]
 database="${BASH_REMATCH[1]}"
 [[ "$dropped" == *"DROP DATABASE \"$database\" WITH (FORCE)"* ]]
+# The runtime roles named from the database are removed with it, in the same call.
+[[ "$dropped" == *"DROP ROLE"*"md5('$database')"* || "$dropped" == *"md5('$database')"*"DROP ROLE"* ]]
 [[ "$(cat "$TEST_URL_OUTPUT")" == "postgres://ci:${fixture_password}@localhost:5432/$database?sslmode=disable" ]]
 
 : > "$PSQL_CALLS"

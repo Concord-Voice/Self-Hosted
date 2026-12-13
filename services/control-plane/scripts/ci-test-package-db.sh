@@ -67,15 +67,21 @@ print(urlunsplit((url.scheme, url.netloc,
 PY
 )"
 
-# A template prepared once by the caller avoids repeating the entire migration
-# chain in every package. The test helper still checks schema version per binary.
+# The database starts empty and the test helper migrates it. A clone of the
+# concord_test template would carry grants to that database's runtime roles, and
+# those role names derive from the database name (migration 000220), so a clone
+# has no roles of its own and no grants for the roles it would get.
 psql --dbname=postgres --set=ON_ERROR_STOP=1 \
-  --command="CREATE DATABASE \"$database\" TEMPLATE concord_test" >/dev/null
+  --command="CREATE DATABASE \"$database\"" >/dev/null
 cleanup() {
   local status=$?
   trap - EXIT
+  # The migration creates cluster-wide roles named from the database name. Drop
+  # them with the database, in the same psql call, so a long-lived cluster does
+  # not collect them. The database goes first: it holds every grant they own.
   if ! psql --dbname=postgres --set=ON_ERROR_STOP=1 \
-      --command="DROP DATABASE \"$database\" WITH (FORCE)" >/dev/null; then
+      --command="DROP DATABASE \"$database\" WITH (FORCE)" \
+      --command="DO \$\$ DECLARE r text; BEGIN FOR r IN SELECT rolname FROM pg_roles WHERE rolname LIKE 'concord\\_%' AND rolname LIKE '%\\_' || md5('$database') LOOP EXECUTE format('DROP ROLE %I', r); END LOOP; END \$\$" >/dev/null; then
     echo 'ci-test-package-db: could not remove package test database' >&2
     status=1
   fi
