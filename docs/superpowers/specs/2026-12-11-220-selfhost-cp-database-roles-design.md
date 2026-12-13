@@ -310,6 +310,11 @@ runbook says to restore the directory from the host backup instead.
   file itself (never on argv, never printed), so one path serves pre- and post-upgrade archives.
   A non-root caller is refused after argument checks and before any other step, with the exact
   `sudo .../concord-selfhost restore ARCHIVE --confirm` line, in the style of `init-secrets`.
+  Its final `up` and `health` do not run as root: restore runs them with `runuser -u` as the
+  owner of the deploy directory (`stat`), with that user's home, so nothing they create (the
+  deploy lock included) becomes root-owned. If that owner is root or cannot be read or named,
+  restore refuses, before it writes anything, and says to give the directory to the user who
+  runs `up`.
 - *Rollback to the previous release.* The previous release's restore requires byte-identical
   environments and reads the owner password from `.env`, so the rollback is: (1) check out the
   previous release; (2) `cp -p .env.pre-db-roles .env`; (3) run that release's

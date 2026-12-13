@@ -17,6 +17,35 @@ readonly BACKUP_RESERVE_BYTES=$((1024 * 1024 * 1024))
 
 _backup_fail() { printf 'selfhost-backup: %s\n' "$1" >&2; return 1; }
 _backup_is_root() { [[ "$(id -u)" == 0 ]]; }  # seam the tests replace
+_backup_owner_uid() { stat -c %u -- "$1"; }   # seam the tests replace
+
+# _restore_owner — restore runs as root (#220), but its final up and health
+# must not: files they create (the deploy lock included) would become
+# root-owned. Resolve the deploy directory's owner, or refuse unless that owner
+# is a named non-root user. Sets RESTORE_OWNER and RESTORE_OWNER_HOME.
+_restore_owner() {
+  local dir="${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}" uid name='' home=''
+  RESTORE_OWNER='' RESTORE_OWNER_HOME=''
+  if uid="$(_backup_owner_uid "$dir" 2>/dev/null)" && [[ "$uid" =~ ^[0-9]+$ && "$uid" != 0 ]]; then
+    IFS=: read -r name _ _ _ _ home _ < <(getent passwd "$uid") || name=''
+  fi
+  if [[ -z "$name" || -z "$home" ]]; then
+    _backup_fail "restore starts the stack as the owner of $dir, and that owner is root or unknown"
+    printf '  Make %s owned by the user who runs concord-selfhost up (not root), then re-run restore.\n' "$dir" >&2
+    return 1
+  fi
+  RESTORE_OWNER="$name" RESTORE_OWNER_HOME="$home"
+}
+
+# _restore_as_owner VERB — run concord-selfhost VERB as RESTORE_OWNER, with
+# that user's groups (docker) and home, from the project root.
+_restore_as_owner() {
+  (
+    cd -- "$PROJECT_ROOT" || exit 1
+    runuser -u "$RESTORE_OWNER" -- env HOME="$RESTORE_OWNER_HOME" \
+      "${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}/concord-selfhost" "$1"
+  )
+}
 
 # _backup_release — identity a restore must match. A git checkout uses its
 # commit, since one VERSION spans many commits and schemas; a packaged install
@@ -208,6 +237,7 @@ verb_restore() {
       "$archive" "$json_flag" >&2
     return 1
   fi
+  _restore_owner || return 1
   if (( json )); then
     _restore_run "$archive" >&2 || rc=$?
     if (( rc == 0 )); then _backup_json true; else _backup_json false; fi
@@ -511,9 +541,9 @@ PY
   # Remove the project containers and networks while keeping the named volumes.
   compose down \
     || { _restore_incomplete 'cannot remove restore containers before guarded startup. Backing services may remain'; return 1; }
-  echo 'Starting the stack...'
-  main up || return 1
-  main health || return 1
+  echo "Starting the stack as $RESTORE_OWNER..."
+  _restore_as_owner up || return 1
+  _restore_as_owner health || return 1
   echo 'Restore complete. Every user must sign in again. Password, MFA, key, invite and ownership-transfer changes made after this backup were rolled back; re-apply them (see the restore runbook).'
 }
 
