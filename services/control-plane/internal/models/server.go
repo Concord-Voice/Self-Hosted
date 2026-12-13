@@ -6,6 +6,15 @@ import (
 	"time"
 )
 
+// ServerTag is the public/peer-safe display representation of a server's
+// configured tag. It intentionally omits server_id so peer-visible worn tags
+// never expose private server identifiers.
+type ServerTag struct {
+	Text  string `json:"text"`
+	Icon  string `json:"icon"`
+	Color string `json:"color"`
+}
+
 // Server represents a Concord server (a community with channels and roles)
 type Server struct {
 	ID        string  `json:"id" db:"id"`
@@ -18,10 +27,11 @@ type Server struct {
 	// RESOLVED (not a DB column) via entitlements.ResolveServerTier — db:"-" so
 	// struct scanners skip it. Client gates server-scoped UX (e.g. the #179
 	// channel audio slider ceiling, #1522 cosmetics) on it.
-	ServerTier           string    `json:"server_tier" db:"-"`
-	AllowEmbeddedContent bool      `json:"allow_embedded_content" db:"allow_embedded_content"`
-	CreatedAt            time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt            time.Time `json:"updated_at" db:"updated_at"`
+	ServerTier           string     `json:"server_tier" db:"-"`
+	ServerTag            *ServerTag `json:"server_tag" db:"-"`
+	AllowEmbeddedContent bool       `json:"allow_embedded_content" db:"allow_embedded_content"`
+	CreatedAt            time.Time  `json:"created_at" db:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at" db:"updated_at"`
 }
 
 // ServerMember represents a user's membership in a server

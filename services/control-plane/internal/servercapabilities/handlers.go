@@ -115,6 +115,9 @@ type FeaturesInfo struct {
 	// ChunkedAttachmentUpload gives: a server without the gates says false
 	// rather than leaving the client to infer it from a missing key.
 	MFAEnforcedDangerousActions bool `json:"mfaEnforcedDangerousActions"`
+	// Whether server tags (#2477) are supported on this build. Always true;
+	// NOT omitempty, matching sibling feature capability booleans.
+	ServerTagsSupported bool `json:"serverTagsSupported"`
 }
 
 // Response is the payload for GET /api/v1/server/capabilities. The schema is
@@ -187,6 +190,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			PurgeKeepsPinned:                true,
 			ExpirationPinnedPolicySupported: true,
 			MFAEnforcedDangerousActions:     h.mfaEnforcedDangerousActions,
+			ServerTagsSupported:             true,
 		},
 		PolicyVersion: policyVersion,
 	}

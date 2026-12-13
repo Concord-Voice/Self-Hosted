@@ -11,6 +11,7 @@ import (
 // live Redis — mirroring TierResolver on the user axis.
 type ServerTierResolver interface {
 	GetServerTier(ctx context.Context, serverID string) string
+	GetServerTiers(ctx context.Context, serverIDs []string) map[string]string
 }
 
 // ResolveServerTier returns the server's current tier. This is the SINGLE,
@@ -30,4 +31,26 @@ type ServerTierResolver interface {
 func ResolveServerTier(_ context.Context, _ *sql.DB, _ string) string {
 	// Inert hook — see doc comment. No server-subscription source exists yet.
 	return TierGroundspeed
+}
+
+// ResolveServerTiers returns the current tiers for a batch of server IDs.
+// This is the batched companion to ResolveServerTier and shares the same inert
+// seam until server subscriptions (#1556) ship: every unique non-empty ID
+// resolves to TierGroundspeed (least privilege). Returns nil when serverIDs
+// contains no non-empty IDs.
+func ResolveServerTiers(_ context.Context, _ *sql.DB, serverIDs []string) map[string]string {
+	if len(serverIDs) == 0 {
+		return nil
+	}
+	res := make(map[string]string, len(serverIDs))
+	for _, id := range serverIDs {
+		if id == "" {
+			continue
+		}
+		res[id] = TierGroundspeed
+	}
+	if len(res) == 0 {
+		return nil
+	}
+	return res
 }
