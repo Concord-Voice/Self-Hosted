@@ -1,10 +1,12 @@
 package entitlements_test
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Ladder values are the pricing ground truth (concordvoice-com teams.astro,
@@ -22,12 +24,13 @@ func TestForServer_LadderValues(t *testing.T) {
 		floorFps       int
 		audioUnlock    bool
 		animatedBanner bool
+		allowServerTag bool
 	}{
-		{entitlements.TierGroundspeed, 75, 10, 15, 33_554_432, 5_242_880, 0, 0, false, false},
-		{entitlements.TierMach1, 250, 75, 30, 134_217_728, 8_388_608, 1080, 60, true, true},
-		{entitlements.TierMach2, 350, 100, 40, 268_435_456, 8_388_608, 1440, 60, true, true},
-		{entitlements.TierMach3, 500, 150, 55, 536_870_912, 8_388_608, 2160, 60, true, true},
-		{entitlements.TierSelfHost, -1, -1, -1, -1, 8_388_608, 2160, 60, true, true},
+		{entitlements.TierGroundspeed, 75, 10, 15, 33_554_432, 5_242_880, 0, 0, false, false, false},
+		{entitlements.TierMach1, 250, 75, 30, 134_217_728, 8_388_608, 1080, 60, true, true, false},
+		{entitlements.TierMach2, 350, 100, 40, 268_435_456, 8_388_608, 1440, 60, true, true, true},
+		{entitlements.TierMach3, 500, 150, 55, 536_870_912, 8_388_608, 2160, 60, true, true, true},
+		{entitlements.TierSelfHost, -1, -1, -1, -1, 8_388_608, 2160, 60, true, true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.tier, func(t *testing.T) {
@@ -46,6 +49,8 @@ func TestForServer_LadderValues(t *testing.T) {
 			assert.Equal(t, tc.audioUnlock, e.UnlockServerAudioQualityCaps)
 			assert.Equal(t, tc.animatedBanner, e.AllowAnimatedServerBanner,
 				"animated GIF server banner is a Mach 1+ / selfhost perk (#1302)")
+			assert.Equal(t, tc.allowServerTag, e.AllowServerTag,
+				"server tag badge is a Mach 2+ / selfhost perk (#2477)")
 			// Storage pool stays the #1523 sentinel on every SaaS row; selfhost is unlimited.
 			if tc.tier == entitlements.TierSelfHost {
 				assert.Equal(t, int64(entitlements.ServerLimitUnlimited), e.MaxServerStoragePoolBytes)
@@ -95,4 +100,42 @@ func TestServerSentinels(t *testing.T) {
 	// Unlimited = "explicitly no limit" (selfhost). Both negative, semantically different.
 	assert.Equal(t, int64(-1), entitlements.ServerStoragePoolUnset)
 	assert.Equal(t, int64(-1), int64(entitlements.ServerLimitUnlimited))
+}
+
+func TestForServer_JSONSerializationIncludesAllowServerTag(t *testing.T) {
+	cases := []struct {
+		tier string
+		want bool
+	}{
+		{entitlements.TierGroundspeed, false},
+		{entitlements.TierMach1, false},
+		{entitlements.TierMach2, true},
+		{entitlements.TierMach3, true},
+		{entitlements.TierSelfHost, true},
+		{"unknown", false},
+	}
+
+	for _, tc := range cases {
+		t.Run("tier="+tc.tier, func(t *testing.T) {
+			raw, err := json.Marshal(entitlements.ForServer(tc.tier))
+			require.NoError(t, err)
+
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(raw, &decoded))
+
+			// Match sibling PascalCase keys emitted by ServerEntitlement.
+			_, hasTier := decoded["Tier"]
+			assert.True(t, hasTier, "expected PascalCase sibling key Tier")
+			_, hasAnimatedBanner := decoded["AllowAnimatedServerBanner"]
+			assert.True(t, hasAnimatedBanner, "expected PascalCase sibling key AllowAnimatedServerBanner")
+			_, hasCamel := decoded["allowServerTag"]
+			assert.False(t, hasCamel, "expected PascalCase AllowServerTag, not camelCase")
+
+			val, exists := decoded["AllowServerTag"]
+			require.True(t, exists, "expected PascalCase key AllowServerTag in serialized JSON")
+			got, ok := val.(bool)
+			require.True(t, ok, "AllowServerTag must serialize as a JSON boolean")
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }

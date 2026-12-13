@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000226)
+## Existing Migrations (000001–000228)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -334,6 +334,8 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000224 | index_phone_consent_factor | Find consent receipts when a verified factor is removed. Indexes non-null `phone_mfa_consent_events.factor_id` values concurrently. |
 | 000225 | index_phone_recovery_operation | Find recovery proofs when an expired operation is removed. Indexes non-null `mfa_recovery_phone_proofs.operation_id` values concurrently. |
 | 000226 | index_phone_recovery_factor | Find recovery proofs when a verified factor is removed. Indexes non-null `mfa_recovery_phone_proofs.factor_id` values concurrently. |
+| 000227 | server_tags | Adds nullable `users.badge_server_id` (no FK, preserving `users -> servers` lock order) and `servers.{tag_text,tag_icon,tag_color}` with a permanently `NOT VALID` tuple consistency CHECK (`servers_tag_tuple_consistency`). Alters `users` before `servers` under a 3 s `lock_timeout`; guarded down locks `users, servers` in `ACCESS EXCLUSIVE` mode and refuses rollback while any tag or badge pointer is non-null. |
+| 000228 | users_badge_server_id_idx | One-statement `CREATE INDEX CONCURRENTLY` partial index `idx_users_badge_server_id` on `users (badge_server_id) WHERE badge_server_id IS NOT NULL` for bounded post-commit wearer cleanup. Down drops the index concurrently. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

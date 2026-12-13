@@ -79,6 +79,9 @@ type ServerEntitlement struct {
 	ServerVideoFloorHeight    int
 	ServerVideoFloorFps       int
 	ServerVideoFloorPixelRate int64 // width(16:9) * height * fps
+
+	// Server tag badge (Mach 2+ / selfhost — #2477).
+	AllowServerTag bool
 }
 
 // The tier rows are the ONE definition of the server-axis limits.
@@ -98,6 +101,7 @@ var (
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset,
 		UnlockServerAudioQualityCaps: false,
 		AllowAnimatedServerBanner:    false, // animated GIF server banner is Mach 1+ (#1302)
+		AllowServerTag:               false,
 	}
 
 	mach1ServerEntitlement = ServerEntitlement{
@@ -114,6 +118,7 @@ var (
 		ServerVideoFloorHeight:       1080,
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    124_416_000, // 1920*1080*60
+		AllowServerTag:               false,
 	}
 
 	mach2ServerEntitlement = ServerEntitlement{
@@ -130,6 +135,7 @@ var (
 		ServerVideoFloorHeight:       1440,
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    221_184_000, // 2560*1440*60
+		AllowServerTag:               true,
 	}
 
 	mach3ServerEntitlement = ServerEntitlement{
@@ -146,6 +152,7 @@ var (
 		ServerVideoFloorHeight:       2160,
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    497_664_000, // 3840*2160*60
+		AllowServerTag:               true,
 	}
 
 	selfhostServerEntitlement = ServerEntitlement{
@@ -165,6 +172,7 @@ var (
 		ServerVideoFloorHeight:    2160,
 		ServerVideoFloorFps:       60,
 		ServerVideoFloorPixelRate: 497_664_000,
+		AllowServerTag:            true,
 	}
 )
 

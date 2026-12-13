@@ -5343,6 +5343,7 @@ paths:
                     - purgeKeepsPinned
                     - expirationPinnedPolicySupported
                     - mfaEnforcedDangerousActions
+                    - serverTagsSupported
                     properties:
                       voiceTiersSupported:
                         type: boolean
@@ -5398,6 +5399,11 @@ paths:
                           omitted. False means this server predates the gates or cannot run them, so
                           turning the setting on would protect nothing. Clients MUST read anything but an
                           explicit true as false, and must not offer to turn enforcement on.
+                      serverTagsSupported:
+                        type: boolean
+                        description: >-
+                          Whether this server supports Mach 2+ server tags (#2477). Always true on
+                          this build and never omitted.
                       activityHistorySupported:
                         type: boolean
                         description: >-
@@ -9201,6 +9207,11 @@ paths:
                   server_icon:
                     type: string
                     nullable: true
+                  server_tag:
+                    $ref: '#/components/schemas/ServerTag'
+                    description: >-
+                      Active server tag when the invite is valid, the server's tier allows server
+                      tags, and one is configured; omitted otherwise.
                   member_count:
                     type: integer
                   valid:
@@ -9306,6 +9317,11 @@ paths:
                   icon_url:
                     type: string
                     description: Present only when the valid invite's server has an icon
+                  server_tag:
+                    $ref: '#/components/schemas/ServerTag'
+                    description: >-
+                      Present only when the invite is valid, the server's tier allows server tags,
+                      and a tag is configured. Never exposes server_id.
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -15213,7 +15229,8 @@ paths:
       - Servers
       summary: Update a server
       description: >-
-        Update server name and icon. Requires owner or admin role.
+        Update server settings (`name`, `icon_url`, `banner_url`, `allow_embedded_content`, and
+        `server_tag`). Requires the Manage Server permission (`PermManageServer`).
 
         Rate limit: 10 requests per minute.
 
@@ -15264,19 +15281,28 @@ paths:
             The same status also refuses an inline `data:image/` icon or banner that animates (#3856):
             `animated_not_supported` for an icon at every tier, `animated_server_banner_mach` for a
             banner on a server whose tier lacks animated banners. Static inline images are accepted.
+
+
+            The same status also refuses setting or changing `server_tag` on a server whose tier
+            lacks `AllowServerTag` (`code: "server_tag_mach2"`, `required_tier: "mach2"`,
+            `current_tier`). Clearing `server_tag` to `null` or re-sending the already-stored tag is
+            still allowed on a downgraded server.
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/DangerousActionMFAForbiddenError'
                 - $ref: '#/components/schemas/AnimatedMediaRefusedError'
+                - $ref: '#/components/schemas/ServerTagTierForbiddenError'
                 - $ref: '#/components/schemas/Error'
         '400':
           description: >-
             Invalid server ID, an unreadable or invalid request body (including an `mfa_code` over
-            256 characters), an invalid `icon_url` or `banner_url`, or an inline `data:image/` icon
+            256 characters), an invalid `icon_url` or `banner_url`, an inline `data:image/` icon
             or banner that is over the size limit, is not a base64 URL declaring PNG, JPEG, GIF or
-            WebP, or whose bytes are not one of those formats (#3856). Animation is detected from
+            WebP, or whose bytes are not one of those formats (#3856), or an invalid `server_tag`
+            (`code`: `invalid_server_tag`, `invalid_server_tag_text`, `server_tag_reserved`,
+            `invalid_server_tag_icon`, or `invalid_server_tag_color`). Animation is detected from
             the decoded bytes, not the declared MIME type, and an image the server cannot classify
             is refused.
           content:
@@ -15401,9 +15427,9 @@ paths:
       tags:
       - Servers
       summary: Get a server's entitlement set
-      description: 'Get the server-axis entitlement set (Groundspeed free / Mach
-        boosted) for a server. Members only. Every server resolves to Groundspeed
-        today; the Mach tier ships with server subscriptions (v1.0).
+      description: 'Get the server-axis entitlement set (`groundspeed`, `mach1`,
+        `mach2`, `mach3`, or `selfhost` on self-hosted deployments) for a server.
+        Members only.
 
         Rate limit: 30 requests per minute.
 
@@ -15424,10 +15450,7 @@ paths:
                     type: object
                     properties:
                       Tier:
-                        type: string
-                        enum:
-                        - groundspeed
-                        - mach
+                        $ref: '#/components/schemas/ServerTier'
                       MaxServerCustomEmoji:
                         type: integer
                       MaxServerStickers:
@@ -15440,6 +15463,9 @@ paths:
                         type: boolean
                       UnlockServerVideoQualityCaps:
                         type: boolean
+                      AllowServerTag:
+                        type: boolean
+                        description: True for Mach 2, Mach 3, and self-hosted servers; false for Groundspeed and Mach 1.
         '400':
           description: Invalid server ID
           content:
@@ -21470,7 +21496,8 @@ paths:
         `ClearSenderActiveCategory` additionally require a previously delivered sender/category
         projection on this connection. |
 
-        | `server_updated` | `server_id`, `name`, `icon_url` | Server modified |
+        | `server_updated` | `server_id`, `name`, `icon_url`, `banner_url`, `allow_embedded_content`,
+        `server_tag` | Server modified |
 
         | `server_deleted` | `server_id` | Server deleted |
 
@@ -23769,6 +23796,30 @@ components:
       required:
       - error
       - code
+    ServerTagTierForbiddenError:
+      type: object
+      additionalProperties: false
+      description: >-
+        Returned when setting or changing `server_tag` on a server whose tier lacks
+        `AllowServerTag` (Groundspeed or Mach 1). Clearing to `null` or re-sending the
+        already-stored tag remains allowed.
+      properties:
+        error:
+          type: string
+          example: Server tags require Mach 2 or higher
+        code:
+          type: string
+          enum:
+          - server_tag_mach2
+        required_tier:
+          $ref: '#/components/schemas/ServerTier'
+        current_tier:
+          $ref: '#/components/schemas/ServerTier'
+      required:
+      - error
+      - code
+      - required_tier
+      - current_tier
     ActivityHistoryRequiredConsent:
       type: object
       additionalProperties: false
@@ -24691,6 +24742,14 @@ components:
             The server's uploaded banner URL, a `data:image/` URL, or null to remove. An animated
             inline banner is refused with a 403 unless the server's tier allows animated banners.
             Re-sending the inline value the server already stores is a no-op.
+        server_tag:
+          allOf:
+          - $ref: '#/components/schemas/ServerTag'
+          nullable: true
+          description: >-
+            Optional tri-state server tag update. Omit to leave unchanged, send `null` to clear
+            (allowed at any tier), or send `{text, icon, color}` to set/update (requires Mach 2+
+            or self-hosted; re-sending the stored normalized tag on a downgraded server is a no-op).
         mfa_code:
           $ref: '#/components/schemas/DangerousActionMFACode'
     ExpirationRequest:
@@ -25239,7 +25298,10 @@ components:
       type: string
       enum:
       - groundspeed
-      - mach
+      - mach1
+      - mach2
+      - mach3
+      - selfhost
     MediaEntitlements:
       type: object
       properties:
@@ -25262,6 +25324,56 @@ components:
         channel_audio_uplift:
           type: boolean
           description: True when a fixed channel audio standard widened allowed_audio_tiers/min_ptime_ms, bounded by server_tier.
+    ServerTag:
+      type: object
+      additionalProperties: false
+      required:
+      - text
+      - icon
+      - color
+      properties:
+        text:
+          type: string
+          minLength: 2
+          maxLength: 5
+          description: >-
+            NFC-normalized Unicode tag text (2-5 runes, <= 20 UTF-8 bytes, case preserved).
+            Whitespace, control/bidi/combining characters, markup delimiters, and reserved
+            staff/system impersonation strings are rejected.
+        icon:
+          type: string
+          enum:
+          - shield
+          - star
+          - flame
+          - zap
+          - crown
+          - swords
+          - compass
+          - rocket
+          - gem
+          - leaf
+          - heart
+          - music
+          - gamepad
+          - code
+          - globe
+          - sparkles
+        color:
+          type: string
+          enum:
+          - rose
+          - crimson
+          - ember
+          - amber
+          - lime
+          - emerald
+          - teal
+          - sky
+          - cobalt
+          - indigo
+          - violet
+          - slate
     Server:
       type: object
       properties:
@@ -25286,6 +25398,13 @@ components:
             server's channels.
         server_tier:
           $ref: '#/components/schemas/ServerTier'
+        server_tag:
+          allOf:
+          - $ref: '#/components/schemas/ServerTag'
+          nullable: true
+          description: >-
+            Active server tag when the server's tier allows server tags and a tag is configured;
+            null when unset or suppressed by downgrade.
         created_at:
           type: string
           format: date-time

@@ -58,6 +58,7 @@ before allocation; it does not change existing rows or reads.
 | `features.entitlementMode` | string | `"saas"` or `"self-hosted-unlocked"` (derived from `instanceType`). On self-hosted, the control-plane entitlement resolver returns the maximal current entitlement set for every user. |
 | `features.activityHistorySupported` | boolean, optional | Emitted as `true` only when the cluster gate is enabled and the replica count was explicitly set to one. Otherwise omitted; the backend does not emit `false`. |
 | `features.chunkedAttachmentUpload` | boolean | Whether the chunked upload session routes are reachable on this deployment (#2157). Always emitted — deliberately not `omitempty`, because an explicit `false` is the useful answer when object storage or the session Redis is absent. Mirrors the route-registration condition exactly (`internal/api/router.go:816`). A server that predates the field omits it; the client's zero value is `false`, so it fails closed to the single-shot path. |
+| `features.serverTagsSupported` | boolean | Whether this deployment supports server tags (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false` and hides server-tag controls. |
 | `policyVersion` | string | Bumped when the server policy set changes. Current value: `"2026-10-01"`, including the self-hosted SSO policy. |
 
 ### SSO deployment policy
@@ -102,9 +103,12 @@ rule covers additive fields only — the table above marks `auth.phoneMfa` and
 and the rest are always emitted. A client MUST NOT treat a missing
 `auth.mfaEnabled` or `features.e2eeEnforcedEverywhere` as a tolerable absence and
 degrade its posture; an absent non-optional field is a malformed response. The
-one exception is `features.chunkedAttachmentUpload`, which any server predating
-#2157 omits: a client reads that absence as `false` and keeps the single-shot
-upload path rather than calling the response malformed. Clients MUST validate
+exceptions for additive capability booleans introduced after initial launch are
+`features.chunkedAttachmentUpload` (any server predating #2157 omits it; a
+client reads absence as `false` and keeps the single-shot upload path) and
+`features.serverTagsSupported` (any older server omits it; a client reads
+absence as `false` and hides server-tag controls), rather than calling the
+response malformed. Clients MUST validate
 at the boundary (zod per `[internal]rules/frontend.md`) and degrade gracefully rather
 than erroring on an unexpected shape. This is the single handshake that the
 self-hosted epic's SSO-suppression (#1619) and entitlement-unlock (#1620) children
@@ -146,7 +150,8 @@ GET /api/v1/server/capabilities
     "maxMembersPerServer": 500,
     "entitlementMode": "saas",
     "activityHistorySupported": true,
-    "chunkedAttachmentUpload": true
+    "chunkedAttachmentUpload": true,
+    "serverTagsSupported": true
   },
   "policyVersion": "2026-10-01"
 }
@@ -170,7 +175,8 @@ GET /api/v1/server/capabilities
     "e2eeEnforcedEverywhere": true,
     "maxMembersPerServer": 500,
     "entitlementMode": "self-hosted-unlocked",
-    "chunkedAttachmentUpload": false
+    "chunkedAttachmentUpload": false,
+    "serverTagsSupported": true
   },
   "policyVersion": "2026-10-01"
 }
