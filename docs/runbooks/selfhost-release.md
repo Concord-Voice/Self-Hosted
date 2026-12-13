@@ -196,6 +196,23 @@ The beta evidence is retained in the private release-evidence directory under
 
 ## v0.4.1 publication decision
 
+### Reviewed replacement for the permissions patch
+
+Prepare the patched 0.4.1 from the protected main commit containing rank-aware
+voice enforcement, capability advertisement, VERSION and its matching changelog.
+The December 1 candidate remains on hold. Before changing its ref, preserve
+the annotated tag object `9cf1d70ae129d1e7128bd92ddd1d06b4e14a91f9`,
+its peeled commit, the archive and attestations, and the acceptance receipt
+identified below. Verify the preserved copies against the original digests.
+
+Use the reviewed, single-tag procedure from the
+[v0.4.0 replacement](#historical-v040-draft-hold). Confirm the live ref still
+matches the preserved object before the change. Restore and verify tag
+protection, then read back and verify the replacement signature and commit.
+Run fresh-host acceptance on the new attested archive and rehearse the update
+and recovery from the published v0.4.0. Record both receipts against the new
+archive digest before the separate publication decision.
+
 **2026-12-01 — HOLD.** Keep the stable v0.4.1 draft on hold. Each candidate
 requires its own protected acceptance and reviewed public evidence under
 [#74](https://github.com/Concord-Voice/Self-Hosted/issues/74).

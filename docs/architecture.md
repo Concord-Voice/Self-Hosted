@@ -126,7 +126,9 @@ When a voice transport drops unexpectedly, the media plane tears down the partic
 
 ### Voice moderation authority
 
-The control plane checks the moderator's permissions in the target's scope before requesting a change. Channel actions depend on channel access. Server-wide moderation uses server permissions. Move, Disconnect and Revoke Temporary Access check Move Members on the channel, so a channel override can grant them; Mute and Deafen still need the server permission, and a channel override can only refuse them. The media plane enforces the result on the active room and its transports. [Voice moderation](../services/control-plane/internal/voice) · [Media enforcement](../services/media-plane/src/lib/enforcePermissions.ts)
+The control plane checks the moderator’s rank and permissions in the transaction that commits the action. The base permission reaches members of equal or lower rank. Moderating a higher-ranked member also requires the action’s any-rank grant. A self-move requires ordinary destination access.
+
+Move, Disconnect and Revoke Temporary Access check Move Members at channel scope. Session mute and deafen also use channel permissions. Persistent server mute and deafen require server authority and respect denials in the affected visible channels. The media plane enforces the result on the active room and its transports. [Voice moderation](../services/control-plane/internal/voice) · [Media enforcement](../services/media-plane/src/lib/enforcePermissions.ts)
 
 ## Operator configuration and secrets
 
