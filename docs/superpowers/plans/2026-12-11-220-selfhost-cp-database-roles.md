@@ -259,9 +259,15 @@ self-host keeps the owner password in a secret file); create
 
 **Files:** create `infrastructure/deploy/selfhost-db-roles.sh` and
 `infrastructure/deploy/tests/test-selfhost-db-roles.sh`; modify `install-selfhost.sh` (factor the
-writer rules at `:846-950` into sourceable helpers, plus a 0400 owned-file writer modelled on
-`_authority_secret`, `selfhost-authority.sh:222-224`); modify `concord-selfhost` (source the
-helper, call the back-fill before `guarded_ctl rebuild` in `up`, update comments `:8`, `:77-80`).
+writer rules at `:846-950` into sourceable `selfhost_env_*` helpers in `selfhost-db-roles.sh`, plus
+a 0400 owned-file writer modelled on `_authority_secret`, `selfhost-authority.sh:222-224`); modify
+`concord-selfhost` (source the helper, call the check before `guarded_ctl rebuild` in `up`, update
+comments `:8`, `:77-80`).
+
+> **Amended 2026-12-13 (decision):** the installer and `up` run as the operator, not root. The
+> back-fill moves into the root-only subcommand `selfhost-db-roles.sh init-secrets` (Task 12), and
+> `up` calls `selfhost_db_roles_require`, which refuses with the exact `sudo … init-secrets` line
+> until the files exist. The back-fill tests below run against `selfhost_db_roles_init_secrets`.
 
 - [ ] **Step 1: write failing tests** with a stub `docker` recording argv and stdin (pattern of
   `test-selfhost-update.sh`) and a temp `CONCORD_DB_DIR`:
@@ -315,16 +321,30 @@ helper, call the back-fill before `guarded_ctl rebuild` in `up`, update comments
 - [ ] **Step 5:** run the new test plus `bash infrastructure/deploy/tests/test-control-plane-bluegreen.sh`. PASS.
 - [ ] **Step 6: commit.**
 
-### Task 12: installer writes the runtime password and the owner secret files
+### Task 12: installer writes the runtime password; root writes the owner secret files
 
-**Files:** modify `install-selfhost.sh:872-914`, `selfhost-storage.sh:502-515`
-(`selfhost_storage_assert_fresh`), `scripts/tests/test-install-selfhost.sh`.
+Decision 2026-12-13: the installer and `concord-selfhost up` run as the operator, not root.
 
-- [ ] **Step 1: failing test.** The generated `.env` has `POSTGRES_PASSWORD=owner-password-in-secret-file`
-  and a 64-hex `POSTGRES_APP_PASSWORD`; `owner-password` and `owner-pgpass` exist at 0400 with a
-  value different from the runtime password; the installer prints names only; no
-  `.env.pre-db-roles` exists; an existing `${CONCORD_DB_DIR}/secrets` makes the fresh-host check refuse.
-- [ ] **Steps 2-4:** run (FAIL), implement with `gen_secret` and the owned-file writer, run (PASS).
+**Files:** modify `install-selfhost.sh:846-950` (writer, fresh-host check, summary),
+`selfhost-db-roles.sh` (`init-secrets`, `selfhost_db_roles_require`),
+`scripts/tests/test-install-selfhost.sh`, `infrastructure/deploy/tests/test-selfhost-db-roles.sh`,
+`.gitignore` (`.env.pre-db-roles`).
+
+- [ ] **Step 1: failing tests.**
+  - Installer: the generated `.env` has `POSTGRES_PASSWORD=owner-password-in-secret-file` and a
+    64-hex `POSTGRES_APP_PASSWORD`; the installer prints names only, writes no secret file and no
+    `.env.pre-db-roles`; an existing `${CONCORD_DB_DIR}/secrets` makes the fresh-host check refuse
+    before any question; the summary prints `sudo <path>/selfhost-db-roles.sh init-secrets` as a
+    step before `up`. Both "rendered Compose UDP publications" checks pass with the overlay.
+  - `init-secrets` (as the operator uid and as root): refuses a non-root caller with the sudo line
+    and writes nothing; creates `secrets` 0700; fresh install: a new 64-hex owner password
+    (`owner-password` uid 70, `owner-pgpass` uid 10006, both 0400), `.env` byte-identical; existing
+    install: the back-fill (byte copy, marker, appended runtime password, the operator still owning
+    `.env`); re-runs change nothing, fix a wrong mode or owner, refuse other content, symlinks and
+    hard links; no password on any argument vector (PATH shims record argv).
+  - `up`: refuses before starting anything, with the same line, while the files or the marker are
+    missing; passes once prepared.
+- [ ] **Steps 2-4:** run (FAIL), implement, run (PASS) in the Linux runner.
 - [ ] **Step 5: commit.**
 
 ### Task 13: restore accepts pre-upgrade backups

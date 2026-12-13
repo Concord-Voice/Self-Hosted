@@ -250,27 +250,48 @@ connects as the runtime role. Every other CP-image site with `DATABASE_URL` (`co
 `:747`, `:759`; privacy defaults `:1917`; `mfa-rekey`; `migrate-media`) runs as the runtime role
 and is tested; one that needs DDL uses the migrate service.
 
-**The one-time back-fill.** `concord-selfhost up` calls `selfhost_db_roles_backfill` before
-`guarded_ctl rebuild`. When `.env` has no `POSTGRES_APP_PASSWORD` line, it:
+**Root prepares the secret files (DECIDED 2026-12-13).** The installer and `concord-selfhost up`
+run as the operator, not root, and the operator cannot create files owned by uid 70 or 10006. So
+one root-only subcommand writes them: `sudo infrastructure/deploy/selfhost-db-roles.sh
+init-secrets` (root check and refusal as in `selfhost-security-event-logging.sh`). It:
 
-1. refuses a symlinked, non-regular or group/other-readable `.env`, and a `POSTGRES_PASSWORD` line
-   that is missing, duplicated, in `export` form or already the marker;
-2. copies `.env` byte for byte to `.env.pre-db-roles` (0600, never overwritten);
-3. writes `owner-password` and `owner-pgpass` from the current `POSTGRES_PASSWORD` (0400, owned as
-   above, staged and renamed), refusing if either exists with other content;
-4. stages `.env` with the `POSTGRES_PASSWORD` value swapped for the marker and one appended
-   `POSTGRES_APP_PASSWORD=<64 hex>` line (0600) and publishes it by atomic rename. No other line
-   changes.
+1. refuses a symlinked, non-regular or group/other-readable `.env`, a `.env` directory that other
+   users can write, and a `POSTGRES_PASSWORD` or `POSTGRES_APP_PASSWORD` line that is missing (the
+   former), duplicated or in `export` form;
+2. creates `${CONCORD_DB_DIR:-/etc/concord-db}/secrets` (0700, root; a wrong mode is fixed, a
+   symlink or another owner is refused);
+3. takes the owner password: on a fresh install (`POSTGRES_PASSWORD` is the marker) a new CSPRNG
+   value, or the one already in `owner-password` on a re-run; on an existing install (the real
+   owner password in `.env`, no `POSTGRES_APP_PASSWORD`) the current value, after copying `.env`
+   byte for byte to `.env.pre-db-roles` (0600, the operator's owner, published without
+   replacement and never overwritten; it must be gitignored). That is the one-time back-fill;
+4. writes `owner-password` and `owner-pgpass` (0400, owned as above, staged and renamed). An
+   existing file is kept: a wrong mode or owner is fixed; other content, a symlink or a hard link
+   is refused;
+5. when `.env` lacks the marker or `POSTGRES_APP_PASSWORD`, stages `.env` with the marker and one
+   appended `POSTGRES_APP_PASSWORD=<64 hex, CSPRNG>` line (0600, the operator still owning it) and
+   publishes it by atomic rename, with the installer's writer rules. No other line changes.
 
-Files go before `.env`, so a crash between them leaves a state a re-run accepts. With the variable
-present it does nothing. It reuses the installer's writer helpers (`install-selfhost.sh:846-950`);
-the invariant comment at `concord-selfhost:77-80` names it as the only other writer. The cluster's
-`concord` password does not change. If `up` fails after a back-fill, it prints the rollback note.
+It never prints a password and never puts one on argv. Files go before `.env`, so a crash between
+them leaves a state a re-run completes; a finished run changes nothing. The invariant comment at
+`concord-selfhost:77-80` names it as the only other `.env` writer. The cluster's `concord`
+password does not change.
 
-**Fresh install.** `write_env_file` writes the marker and `POSTGRES_APP_PASSWORD`
-(`install-selfhost.sh:873,913`); the installer writes the secret files from a fresh `gen_secret`;
-`selfhost_storage_assert_fresh` also refuses an existing secrets directory. The first `up` runs
-the same step, so fresh and upgraded installs converge through one code path.
+**`up` fails closed.** `concord-selfhost up` calls `selfhost_db_roles_require` before
+`guarded_ctl rebuild`, so before it starts anything. Until `.env` holds the marker and one
+canonical `POSTGRES_APP_PASSWORD`, the secrets directory exists and (where the caller can search
+it) both files exist, it refuses and prints the exact `sudo … init-secrets` line. On a prepared
+host the directory is root-only, so the operator's check sees the directory, not the files; Docker
+refuses a missing secret file in any case.
+
+**Fresh install.** `write_env_file` writes the marker and `POSTGRES_APP_PASSWORD` from `gen_secret`
+(`install-selfhost.sh:873,913`) with the shared writer rules, and writes no secret file. The
+installer's fresh-host check also refuses an existing secrets directory, and its summary prints the
+same `sudo … init-secrets` line as a step before `up`. Fresh and upgraded installs then converge
+through one code path: `init-secrets`, then `up` with the migrate-and-ensure step. If the secrets
+directory is lost while the database volume stays, `init-secrets` would write a new owner
+password that the existing cluster does not know, and the migrate step would fail to log in; the
+runbook says to restore the directory from the host backup instead.
 
 **Backup and restore (R8).**
 
@@ -368,7 +389,10 @@ and `scripts/tests/test-install-selfhost.sh`, all run by `pr-ci.yml`. `main` has
   a pre-upgrade archive only when its `POSTGRES_PASSWORD` equals `owner-password`, refuses the
   other combinations, and the old byte rule accepts it after `cp .env.pre-db-roles .env`.
 - `selfhost-scram-verifier.py` reproduces the RFC 7677 vector. The installer test checks the
-  marker, `POSTGRES_APP_PASSWORD` and both secret files (0400, right owners).
+  marker and `POSTGRES_APP_PASSWORD`, that the installer writes no secret file, that an existing
+  secrets directory refuses a fresh install, and the printed `init-secrets` line. The
+  `init-secrets` tests run as the operator uid (refusal, modes) and as root (owners 70 and 10006,
+  the operator keeping `.env`), and check that no password reaches an argument vector.
 - Compose contract test: in the self-host render the CP has a `concord_app` URL, no owner secret
   and no `MIGRATIONS_MODE`; only `postgres` and `control-plane-migrate` mount an owner secret; the
   marker is in no rendered value; `postgres` has an empty `POSTGRES_PASSWORD` plus the `_FILE`
@@ -407,7 +431,9 @@ and `scripts/tests/test-install-selfhost.sh`, all run by `pr-ci.yml`. `main` has
   no `MIGRATIONS_MODE`; the existing `verify` stays for the blue/green standby only.
 - **Q4.** Owner credential in a 0400 secret file? **DECIDED 2026-12-11:** yes, in the authority
   layout (`selfhost-authority.sh:222-224`, `:341-347`; `docker-compose.authority.yml:18-24`), with
-  the installer, back-fill and restore changes in §3.2.
+  the installer, back-fill and restore changes in §3.2. **Amended 2026-12-13:** the installer and
+  `up` run as the operator, so the root-only `selfhost-db-roles.sh init-secrets` writes the files
+  and performs the back-fill; `up` refuses with that line until it has run (§3.2).
 - **Q5.** Upgrade lane in release acceptance? **DECIDED 2026-12-11:** yes, in addition to the
   PR-runnable Go upgrade test. `selfhost-release-acceptance.yml` gains a second job,
   `upgrade-host`, and an input `previous_build_run_id`. Both builds go through
