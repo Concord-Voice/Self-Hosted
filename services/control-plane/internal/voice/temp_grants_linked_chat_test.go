@@ -222,11 +222,15 @@ func tgReadAccessRevoked(t *testing.T, conn *gorillaWS.Conn, window time.Duratio
 	}
 }
 
-// tgConnectQuietObserver connects the user's socket and waits until it is
-// ready, so the window that follows holds only the cleanup's own frames.
+// tgConnectQuietObserver connects the user's socket and waits until both
+// registration bootstrap (including the initial server_voice_counts snapshot)
+// and the connection_ready barrier have completed, so the window that follows
+// holds only the cleanup's own frames and cannot race voice bootstrap against
+// mid-flight temporary-grant revocations.
 func tgConnectQuietObserver(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser) *gorillaWS.Conn {
 	t.Helper()
 	conn := connectVoiceWireClient(t, ts, user)
+	waitForVoiceWireType(t, conn, "server_voice_counts")
 	synchronizeVoiceWireClient(t, conn)
 	return conn
 }
