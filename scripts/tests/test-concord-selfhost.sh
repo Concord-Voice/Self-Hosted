@@ -1634,10 +1634,11 @@ mv "$SELFHOST_VOICE_STATE/association.media-plane.json" "$SELFHOST_VOICE_STATE/s
 run_selfhost stop
 if [[ $selfhost_rc -ne 0 ]] \
   && grep -qF 'lacks its exact retired association' <<<"$selfhost_output" \
+  && grep -qF "run 'concord-selfhost down' and then 'concord-selfhost up'" <<<"$selfhost_output" \
   && ! grep -qE 'compose .* (stop|down|run)( |$)' "$SELFHOST_DOCKER_LOG"; then
-  pass "stop refuses a stopped media container without its exact retirement association"
+  pass "stop refuses a stopped media container without its exact retirement association and names the recovery"
 else
-  fail "stop accepted a stopped media container without its retirement association (rc=$selfhost_rc): $selfhost_output"
+  fail "stop accepted a stopped media container without its retirement association, or did not name the recovery (rc=$selfhost_rc): $selfhost_output"
 fi
 mv "$SELFHOST_VOICE_STATE/saved-association" "$SELFHOST_VOICE_STATE/association.media-plane.json"
 
