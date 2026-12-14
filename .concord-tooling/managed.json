@@ -28,13 +28,13 @@
   ".codex/agents/frontend-reviewer.toml": "7efcb1a58fb65cf79f2b3be9d7b94cff9312e6f0676ae46adc5b0f921c51bcd2",
   ".codex/agents/migration-reviewer.toml": "da6b232f7abeed0a4b02375c098d318a034b093bd194739d7dec110da7d84985",
   ".codex/agents/researcher.toml": "c288f67cfd7b46fccef5754e62dd904b97e3a46e7df783ec2761de9e1f1294cd",
-  ".codex/agents/scope-reviewer.toml": "4f642248d291984d1dea9086026507399e98b737e66e02ecd77a55f922fabc02",
+  ".codex/agents/scope-reviewer.toml": "92393e2e2bc9ff7c59e03abbce474ece6fefc693e33592f044b2998bfd64e9c4",
   ".codex/agents/security-reviewer.toml": "97b1d0805b13c3e37c2fb2c90a4f2c41bcb0d35c05ae23eabea5d6345e7c5654",
   ".codex/agents/system-engineer.toml": "3f3f6d380fa8967fcc7a0e38a3292bcbd0479d5901bccfcc8bb2e224abbee5a9",
   ".codex/agents/test-writer.toml": "f27ab63df2b1e00dbc14079b8b066ea9ce22616f32e3dd26544177fccf53d111",
-  ".codex/agents/ui-designer.toml": "1fbaaedd414d08b3cba3aca1bea885e5c83d86a4187fa3d73ce35b70342e89c0",
-  ".codex/agents/ux-designer.toml": "e1758df8ec9f1c23cca2bb3c11c66d1ebe8d852382ab13b83568585db05ede9a",
+  ".codex/agents/ui-designer.toml": "5dd34ad858a5c5b1e40eb3a4698c1dce7d91cbf53461248b78f677591c3d94ac",
+  ".codex/agents/ux-designer.toml": "19480e32f7cc3f52e6e905b4412747e2fd2dfc69781ecfc7fec1fcd02f3321b8",
   ".concord-tooling/bootstrap.py": "9918a6d9da97e46a1e34208f5d8983b7265c5fbd43d82c177059da4b733e4356",
-  ".concord-tooling/sources.json": "45b4a1ad11cebffaad7bd32c1334e4935ea32e0d68dfce8ead353bed99affee0",
+  ".concord-tooling/sources.json": "40cc7a4cd76234ab060e108e807b9a98bdbb11608288d6e851e3eb53a92aed15",
   ".github/agents/code-reviewer.agent.md": "075b1ca1b8bd952db2368cc07df4b7a86fd9da664cf5767d21fd9516de60edce"
 }

@@ -15,8 +15,8 @@
   ".claude/agents/researcher.md": "2628665043 16",
   ".claude/agents/system-engineer.md": "1220739904 16",
   ".claude/agents/test-writer.md": "3277071555 16",
-  ".claude/agents/ui-designer.md": "3139521937 16",
-  ".claude/agents/ux-designer.md": "2498270857 16",
+  ".claude/agents/ui-designer.md": "2734125082 16",
+  ".claude/agents/ux-designer.md": "2684115509 16",
   ".claude/hooks/auto-format.sh": "3736066948 16",
   ".claude/hooks/destructive-commands.sh": "3866994684 16",
   ".claude/hooks/detect-secrets.sh": "2037546878 16",
@@ -50,7 +50,7 @@
   ".claude/agents/docs-reviewer.md": "1295326198 17",
   ".claude/agents/frontend-developer.md": "1999882102 16",
   ".claude/agents/frontend-reviewer.md": "4172436192 16",
-  ".claude/agents/scope-reviewer.md": "3850254839 16",
+  ".claude/agents/scope-reviewer.md": "806492704 16",
   ".claude/agents/security-reviewer.md": "4276289766 16",
   ".claude/agents/migration-reviewer.md": "4131673203 16"
 }
