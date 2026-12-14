@@ -43,5 +43,14 @@
   ".claude/rules/migrations.md": "258917506 15",
   ".claude/rules/release-tracking-epics.md": "2255763616 15",
   ".claude/rules/skill-authoring.md": "1896654315 16",
-  ".claude/hooks/default-branch-config.sh": "1403993300 16"
+  ".claude/hooks/default-branch-config.sh": "1403993300 16",
+  ".claude/agents/docs-writer.md": "3069525962 17",
+  ".claude/agents/backend-developer.md": "3879777149 16",
+  ".claude/agents/code-reviewer.md": "1278264171 16",
+  ".claude/agents/docs-reviewer.md": "1295326198 17",
+  ".claude/agents/frontend-developer.md": "1999882102 16",
+  ".claude/agents/frontend-reviewer.md": "4172436192 16",
+  ".claude/agents/scope-reviewer.md": "3850254839 16",
+  ".claude/agents/security-reviewer.md": "4276289766 16",
+  ".claude/agents/migration-reviewer.md": "4131673203 16"
 }

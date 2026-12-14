@@ -1,5 +1,5 @@
 ---
-name: fleet-frontend-reviewer
+name: frontend-reviewer
 description: Read-only Phase-8 specialist for the Electron/React renderer surface (src/frontend/** — adjust to your layout). Enforces the repo's own path-scoped rules files (see docs/rules/ pattern) — the reset-tier taxonomy, voice producer lifecycle, layering gates, WS dispatch-boundary validation, and media-URL resolution — that the generic code-reviewer does not carry. Use whenever a PR touches renderer code. Complements — does not replace — code-reviewer and security-reviewer.
 tools: Read, Grep, Glob
 model: opus

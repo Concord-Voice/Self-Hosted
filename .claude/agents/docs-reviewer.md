@@ -1,5 +1,5 @@
 ---
-name: fleet-docs-reviewer
+name: docs-reviewer
 description: Read-only documentation drift and redundancy detection for this repository. Detects when source changes land without corresponding doc updates, and when duplicated facts become inconsistent.
 tools: Read, Grep, Glob
 model: opus

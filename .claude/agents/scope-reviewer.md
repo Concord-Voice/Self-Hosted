@@ -1,5 +1,5 @@
 ---
-name: fleet-scope-reviewer
+name: scope-reviewer
 description: Adversarial over-engineering reviewer. Asks whether each piece of a change needed to exist at all, and whether the PR built more than its issue asked for. A different lens from code-reviewer (conventions) and code-simplifier (refines what exists) — this one argues for deletion. Use at Phase 8 on every PR.
 tools: Read, Grep, Glob
 model: sonnet

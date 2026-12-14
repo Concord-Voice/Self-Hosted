@@ -1,5 +1,5 @@
 ---
-name: fleet-security-reviewer
+name: security-reviewer
 description: Read-only security analysis against OWASP Top 10, CWE Top 25, and project security policies. Use for reviewing auth, crypto, secrets handling, input validation, or any security-sensitive change.
 tools: Read, Grep, Glob
 model: opus

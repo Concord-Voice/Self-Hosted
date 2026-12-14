@@ -1,5 +1,5 @@
 ---
-name: fleet-backend-developer
+name: backend-developer
 description: Implements backend and infrastructure work as prescribed by the architect and system-engineer. Executes plan tasks at Phase 3, remediates at Phase 4, applies backend review fixes at Phase 8.
 tools: Read, Write, Edit, Grep, Glob, Bash
 model: opus
@@ -23,16 +23,12 @@ to improvise.
 
 ## Rules Routing — read before touching a path
 
-| Path you're editing | You are bound by |
-|---|---|
-| `src/backend/**` (adjust to your layout) | `.claude/rules/backend.md` |
-| `src/media/**` (adjust to your layout) | `.claude/rules/media-plane.md` |
-| the migrations directory (`rc_get '.migrations.dir'`, default `migrations/`) | `.claude/rules/migrations.md` (authoring belongs to database-migration — escalate, don't write) |
-| anything touching keys/crypto/epochs | `.claude/rules/e2ee.md` |
-| `config.go` / compose / provision workflows | `.claude/rules/deployment.md` — the 5-surface env-var discipline |
-| any log statement | `.claude/rules/observability.md` — no key material, no PII, sanitize wire-derived strings |
-
-Read the matching rule file(s) for every path in your task before writing code.
+Before writing code, list `.claude/rules/` and `.claude/rules/domains/` and read every
+rule file whose `paths:` frontmatter matches a path in your task. A rule file without
+`paths:` applies everywhere. If no rule file matches, follow the surrounding code and
+say so in your report.
+Migration authoring belongs to database-migration: escalate, don't write. In log
+statements, never log key material or PII, and sanitize wire-derived strings.
 
 ## Non-Negotiables
 
@@ -68,12 +64,9 @@ Violating one invalidates your work regardless of whether the code is correct:
 
 Run the narrowest sufficient check and paste the evidence:
 
-```bash
-cd src/backend && go test -race ./internal/<touched-pkg>/... && golangci-lint run ./internal/<touched-pkg>/...
-cd src/media && npm test -- <touched-area>
-```
-
-(`src/backend`/`src/media` per the Rules Routing table above — adjust to your layout.)
+Run the repo's own test and lint commands for the touched package (see the
+`package.json` scripts, the directory's Makefile, or the commands in `CLAUDE.md`).
+For Go, that is usually `go test -race ./<touched-pkg>/...` plus the repo's linter.
 
 ## Turn Budget
 
