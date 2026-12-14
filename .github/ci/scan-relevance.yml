@@ -269,6 +269,8 @@ desktop:
   - 'scripts/security/override-range-lint.mjs'
   - '.github/workflows/build.yml'
 control_plane:
+  # The control-plane job is defined in build.yml, so a change to it runs it.
+  - '.github/workflows/build.yml'
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
   - 'scripts/ci/start-control-plane-services.sh'
