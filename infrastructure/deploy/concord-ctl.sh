@@ -6769,7 +6769,7 @@ case "${1:-help}" in
     selfhost_storage_start_guard || _storage_status_rc=1
     echo "=== Concord Service Status ==="
     # NOTE: Branch + commit info no longer surfaced — server has no .git/ post-#848.
-    # See `gh api repos/Concord-Voice/Concord-Voice-Alpha/deployments` for deploy history.
+    # Deploy history is in the deploy workflow's GitHub deployments.
     if [[ -f "${CONFIG_ROOT}/.deploy-meta" ]]; then
       echo "Last deploy:"
       cat "${CONFIG_ROOT}/.deploy-meta" | sed 's/^/  /'

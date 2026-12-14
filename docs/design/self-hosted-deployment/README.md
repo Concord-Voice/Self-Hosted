@@ -233,7 +233,7 @@ Epic #1615
   omits the providers and rejects the routes. Client hiding is UX only. Advertise
   only the `Enabled` booleans (the `gifsEnabled` = `cfg.KlipyAPIKey != ""` precedent)
   — never client IDs / keys. Do **not** re-introduce `GOOGLE_CLIENT_SECRET` (#975).
-- **Installer secrets bootstrapping** (`.claude/rules/deployment.md` (in Concord-Voice-Alpha)
+- **Installer secrets bootstrapping** (`.claude/rules/deployment.md` (not in this repository)
   Class-3 writer-conflict). The self-host installer owns a **separate** writer story
   for its `.env`. It must not re-create a server-side writer that conflicts with
   the org single-writer workflows.
