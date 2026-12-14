@@ -726,8 +726,11 @@ if [[ -n "$THREAD_ROWS" ]]; then
                         *)
                             # The PR under review is not a companion to itself: its own
                             # OPEN state would clear the finding with no separate fix.
-                            # `[ -eq ]` compares in decimal, so leading zeros never read as octal.
-                            if [[ "$PR" =~ ^[0-9]+$ ]] && [ "$pr_ref" -eq "$PR" ] 2>/dev/null; then
+                            # Both are digit strings: compare them with leading zeros stripped,
+                            # so no value reads as octal.
+                            ref_n=${pr_ref#"${pr_ref%%[!0]*}"}
+                            pr_n=${PR#"${PR%%[!0]*}"}
+                            if [[ "$PR" =~ ^[0-9]+$ && "${ref_n:-0}" == "${pr_n:-0}" ]]; then
                                 echo "BLOCKING: companion evidence names this PR (#${pr_ref}); a companion is a separate pull request — ${loc}"
                                 fail=1
                             elif [[ "${CV_SKIP_EXISTENCE_CHECKS:-0}" != "1" ]]; then
