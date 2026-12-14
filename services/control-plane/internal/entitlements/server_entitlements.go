@@ -111,7 +111,7 @@ var (
 		MaxServerSoundboards:         30,
 		MaxServerIconBytes:           8_388_608,
 		MaxServerBannerBytes:         8_388_608,
-		MaxServerUploadBytes:         134_217_728,            // 128 MiB
+		MaxServerUploadBytes:         268_435_456,            // 256 MiB (256 MB per ADR-0028)
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset, // 250 GB pending #1523
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,
@@ -128,7 +128,7 @@ var (
 		MaxServerSoundboards:         40,
 		MaxServerIconBytes:           8_388_608,
 		MaxServerBannerBytes:         8_388_608,
-		MaxServerUploadBytes:         268_435_456,            // 256 MiB
+		MaxServerUploadBytes:         536_870_912,            // 512 MiB (512 MB per ADR-0028)
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset, // 1 TB pending #1523
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,
@@ -145,7 +145,7 @@ var (
 		MaxServerSoundboards:         55,
 		MaxServerIconBytes:           8_388_608,
 		MaxServerBannerBytes:         8_388_608,
-		MaxServerUploadBytes:         536_870_912,            // 512 MiB
+		MaxServerUploadBytes:         1_073_741_824,          // 1 GiB (ADR-0028)
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset, // 2.5 TB pending #1523
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,

@@ -27,9 +27,9 @@ func TestForServer_LadderValues(t *testing.T) {
 		allowServerTag bool
 	}{
 		{entitlements.TierGroundspeed, 75, 10, 15, 33_554_432, 5_242_880, 0, 0, false, false, false},
-		{entitlements.TierMach1, 250, 75, 30, 134_217_728, 8_388_608, 1080, 60, true, true, false},
-		{entitlements.TierMach2, 350, 100, 40, 268_435_456, 8_388_608, 1440, 60, true, true, true},
-		{entitlements.TierMach3, 500, 150, 55, 536_870_912, 8_388_608, 2160, 60, true, true, true},
+		{entitlements.TierMach1, 250, 75, 30, 268_435_456, 8_388_608, 1080, 60, true, true, false},
+		{entitlements.TierMach2, 350, 100, 40, 536_870_912, 8_388_608, 1440, 60, true, true, true},
+		{entitlements.TierMach3, 500, 150, 55, 1_073_741_824, 8_388_608, 2160, 60, true, true, true},
 		{entitlements.TierSelfHost, -1, -1, -1, -1, 8_388_608, 2160, 60, true, true, true},
 	}
 	for _, tc := range cases {

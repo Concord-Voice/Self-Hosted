@@ -3,54 +3,118 @@ package entitlements
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"log"
+
+	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
-// ServerTierResolver resolves a server's current subscription tier. *ServerCache
-// satisfies it (Redis read-through, fail-closed to Groundspeed). Handlers depend
-// on this interface so enforcement logic can be tested with a stub, without a
-// live Redis — mirroring TierResolver on the user axis.
+// ServerTierResolver resolves a server's tier on the server axis (#1521).
+// Callers use this rather than querying a table directly so the read-through
+// cache and live resolver sit behind one mockable contract.
 type ServerTierResolver interface {
 	GetServerTier(ctx context.Context, serverID string) string
+	// GetServerTiers resolves a batch of server IDs in one pass and returns a
+	// map keyed by unique non-empty serverID. Any failure falls back to
+	// TierGroundspeed for affected IDs (fail-closed).
 	GetServerTiers(ctx context.Context, serverIDs []string) map[string]string
 }
 
-// ResolveServerTier returns the server's current tier. This is the SINGLE,
-// inert "Mach hook" seam: there is no server-subscription table yet (only the
-// user-scoped subscriptions table exists), so EVERY server resolves to
-// TierGroundspeed today.
-//
-// When server subscriptions ship (v1.0 / #211, group plans #1150), the real
-// query lands HERE and nowhere else — the cache, the endpoint, and downstream
-// gates already read through this function, so no caller changes. The query
-// MUST fail closed to TierGroundspeed on sql.ErrNoRows OR any error (least
-// privilege): a DB hiccup can never escalate a server to Mach. entitlements
-// ForServer() is the fail-closed validation chokepoint for the returned string.
-//
-// The db parameter is accepted now (mirroring ResolveTier) so the signature is
-// stable when the real query lands; it is intentionally unused today.
-func ResolveServerTier(_ context.Context, _ *sql.DB, _ string) string {
-	// Inert hook — see doc comment. No server-subscription source exists yet.
-	return TierGroundspeed
+func normalizeServerTier(tier string) string {
+	switch tier {
+	case TierMach1, TierMach2, TierMach3:
+		return tier
+	default:
+		return TierGroundspeed
+	}
 }
 
-// ResolveServerTiers returns the current tiers for a batch of server IDs.
-// This is the batched companion to ResolveServerTier and shares the same inert
-// seam until server subscriptions (#1556) ship: every unique non-empty ID
-// resolves to TierGroundspeed (least privilege). Returns nil when serverIDs
-// contains no non-empty IDs.
-func ResolveServerTiers(_ context.Context, _ *sql.DB, serverIDs []string) map[string]string {
-	if len(serverIDs) == 0 {
+// ResolveServerTier resolves a server's current tier from server_subscriptions.
+// Fails closed to TierGroundspeed when db is nil, serverID is empty or not a
+// valid UUID, no live subscription row exists, or a database error occurs.
+func ResolveServerTier(ctx context.Context, db *sql.DB, serverID string) string {
+	if db == nil || serverID == "" {
+		return TierGroundspeed
+	}
+	if _, err := uuid.Parse(serverID); err != nil {
+		return TierGroundspeed
+	}
+
+	var tier string
+	err := db.QueryRowContext(ctx, `
+		SELECT tier
+		FROM server_subscriptions
+		WHERE server_id = $1
+		  AND status IN ('active', 'trialing', 'past_due')
+		  AND (current_period_end IS NULL OR current_period_end > NOW())
+		ORDER BY CASE tier
+			WHEN 'mach3' THEN 3
+			WHEN 'mach2' THEN 2
+			WHEN 'mach1' THEN 1
+			ELSE 0
+		END DESC
+		LIMIT 1
+	`, serverID).Scan(&tier)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("entitlements: ResolveServerTier query failed for server %q: %v", serverID, err)
+		}
+		return TierGroundspeed
+	}
+	return normalizeServerTier(tier)
+}
+
+// ResolveServerTiers resolves a batch of server IDs against
+// server_subscriptions in a single query. Empty inputs return nil; duplicate
+// and empty IDs are collapsed. Non-UUID or missing IDs fail closed to
+// TierGroundspeed.
+func ResolveServerTiers(ctx context.Context, db *sql.DB, serverIDs []string) map[string]string {
+	unique := dedupeServerIDs(serverIDs)
+	if len(unique) == 0 {
 		return nil
 	}
-	res := make(map[string]string, len(serverIDs))
-	for _, id := range serverIDs {
-		if id == "" {
+	out := make(map[string]string, len(unique))
+	validIDs := make([]string, 0, len(unique))
+	for _, id := range unique {
+		out[id] = TierGroundspeed
+		if _, err := uuid.Parse(id); err == nil {
+			validIDs = append(validIDs, id)
+		}
+	}
+	if db == nil || len(validIDs) == 0 {
+		return out
+	}
+
+	rows, err := db.QueryContext(ctx, `
+		SELECT DISTINCT ON (server_id) server_id::text, tier
+		FROM server_subscriptions
+		WHERE server_id = ANY($1::uuid[])
+		  AND status IN ('active', 'trialing', 'past_due')
+		  AND (current_period_end IS NULL OR current_period_end > NOW())
+		ORDER BY server_id, CASE tier
+			WHEN 'mach3' THEN 3
+			WHEN 'mach2' THEN 2
+			WHEN 'mach1' THEN 1
+			ELSE 0
+		END DESC
+	`, pq.Array(validIDs))
+	if err != nil {
+		log.Printf("entitlements: ResolveServerTiers query failed: %v", err)
+		return out
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id, tier string
+		if scanErr := rows.Scan(&id, &tier); scanErr != nil {
+			log.Printf("entitlements: ResolveServerTiers scan failed: %v", scanErr)
 			continue
 		}
-		res[id] = TierGroundspeed
+		out[id] = normalizeServerTier(tier)
 	}
-	if len(res) == 0 {
-		return nil
+	if err := rows.Err(); err != nil {
+		log.Printf("entitlements: ResolveServerTiers rows error: %v", err)
 	}
-	return res
+	return out
 }

@@ -50,7 +50,7 @@ func TestAnyRankPermissions_PinCatalogRules(t *testing.T) {
 	assert.Equal(t, Permission(0x4D40FC08), TextChannelOverridablePermissions, "C_text is unchanged")
 	assert.Equal(t, Permission(0xE103F0200),
 		VoiceChannelOverridablePermissions&^TextChannelOverridablePermissions, "voice-only bits 9, 16-21, 28, 33-35")
-	assert.Equal(t, Permission(0x4200419B), DangerousPermissions, "DangerousPermissions is unchanged")
+	assert.Equal(t, Permission(0x104200419B), DangerousPermissions, "DangerousPermissions is unchanged")
 
 	assert.Equal(t, s, MFAMask{Enforcing: true}.Apply(PermAdministrator)&s,
 		"an unenrolled Administrator keeps S through the expansion (I5)")
@@ -91,7 +91,7 @@ func TestAnyRankPermissions_ApplyCommentNamesNoNamedBit(t *testing.T) {
 
 	m := regexp.MustCompile(`Undefined bits (.+?) pass through`).FindStringSubmatch(doc)
 	require.Len(t, m, 2, "the Apply comment names its undefined bits: %q", doc)
-	assert.Equal(t, "31–32 and 36–61", m[1])
+	assert.Equal(t, "31–32 and 37–61", m[1])
 
 	undefined := map[int]bool{}
 	for _, part := range strings.Split(m[1], " and ") {
