@@ -153,11 +153,11 @@ _dbroles_check_env() {
   [[ ! -L "$env" ]] || { _dbroles_fail ".env is a symlink"; return 1; }
   [[ -f "$env" ]] || { _dbroles_fail ".env is not a regular file"; return 1; }
   mode="$(_dbroles_mode "$env")" || { _dbroles_fail "cannot read the .env mode"; return 1; }
-  (( (8#$mode & 8#077) == 0 )) || { _dbroles_fail ".env is readable by group or others"; return 1; }
+  (( (8#${mode} & 8#077) == 0 )) || { _dbroles_fail ".env is readable by group or others"; return 1; }
   dir="$(cd -P -- "$(dirname -- "$env")" && pwd)" || return 1
   read -r uid _ _ < <(_dbroles_stat "$env")
   read -r parent_uid parent_mode _ < <(_dbroles_stat "$dir")
-  if [[ "$parent_uid" != 0 && "$parent_uid" != "$uid" ]] || (( (8#$parent_mode & 8#022) != 0 )); then
+  if [[ "$parent_uid" != 0 && "$parent_uid" != "$uid" ]] || (( (8#${parent_mode} & 8#022) != 0 )); then
     _dbroles_fail "the .env directory is writable by other users"; return 1
   fi
 }
@@ -179,7 +179,7 @@ _dbroles_prepare_dir() {
     [[ "$uid" == "$me" ]] || { _dbroles_fail "${d} is owned by uid ${uid}"; return 1; }
     if [[ "$d" == "$dir" && "$mode" != 700 ]]; then
       chmod 0700 -- "$d" || { _dbroles_fail "could not set the mode of ${d}"; return 1; }
-    elif [[ "$d" == "$base" ]] && (( (8#$mode & 8#022) != 0 )); then
+    elif [[ "$d" == "$base" ]] && (( (8#${mode} & 8#022) != 0 )); then
       _dbroles_fail "${d} is writable by other users"; return 1
     fi
   done
