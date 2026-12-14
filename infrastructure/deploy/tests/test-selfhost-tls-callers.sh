@@ -16,10 +16,20 @@ mkdir -p "$fixture/infrastructure/deploy" "$fixture/security-logs" "$stub"
 cp "$ROOT/infrastructure/deploy/concord-selfhost" "$fixture/infrastructure/deploy/concord-selfhost"
 cp "$ROOT/infrastructure/deploy/selfhost-storage.sh" "$fixture/infrastructure/deploy/selfhost-storage.sh"
 cp "$ROOT/infrastructure/deploy/selfhost-authority.sh" "$fixture/infrastructure/deploy/selfhost-authority.sh"
+cp "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$ROOT/infrastructure/deploy/selfhost-scram-verifier.py" \
+  "$fixture/infrastructure/deploy/"
 for file in docker-compose.yml docker-compose.production.yml docker-compose.selfhost.yml; do
   cp "$ROOT/$file" "$fixture/$file"
 done
-printf '%s\n' 'INSTANCE_TYPE=self-hosted' 'SELFHOST_STORAGE_MODE=bundled' >"$fixture/.env"
+# #220: `up` refuses until root's init-secrets has run, so the fixture is an
+# updated install: marker owner password, runtime password, secret files.
+export CONCORD_DB_DIR="$TMP/concord-db"
+mkdir -p "$CONCORD_DB_DIR" && mkdir -m 0700 "$CONCORD_DB_DIR/secrets"
+printf 'synthetic-owner' >"$CONCORD_DB_DIR/secrets/owner-password"
+printf 'postgres:5432:concord:concord:synthetic-owner\n' >"$CONCORD_DB_DIR/secrets/owner-pgpass"
+printf '%s\n' 'INSTANCE_TYPE=self-hosted' 'SELFHOST_STORAGE_MODE=bundled' \
+  'POSTGRES_PASSWORD=owner-password-in-secret-file' \
+  "POSTGRES_APP_PASSWORD=$(printf 'c%.0s' {1..64})" >"$fixture/.env"
 
 # The wrapper's storage resolver sees a complete bundled selected model. The
 # wrapper's separate controller port-check is an independent successful control;
