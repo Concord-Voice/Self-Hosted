@@ -36,7 +36,11 @@ CREATE TABLE IF NOT EXISTS server_subscriptions (
     CONSTRAINT server_subscriptions_stripe_ids_check
         CHECK (
             source <> 'stripe'
-            OR (stripe_subscription_id IS NOT NULL AND stripe_customer_id IS NOT NULL)
+            OR (
+                stripe_subscription_id IS NOT NULL
+                AND stripe_customer_id IS NOT NULL
+                AND current_period_end IS NOT NULL
+            )
         )
 );
 

@@ -38,6 +38,7 @@ func TestServerRankAndIsServerDowngrade(t *testing.T) {
 	assert.Equal(t, 1, entitlements.ServerRank(entitlements.TierMach1))
 	assert.Equal(t, 2, entitlements.ServerRank(entitlements.TierMach2))
 	assert.Equal(t, 3, entitlements.ServerRank(entitlements.TierMach3))
+	assert.Equal(t, 4, entitlements.ServerRank(entitlements.TierSelfHost))
 
 	assert.False(t, entitlements.IsServerDowngrade(entitlements.TierGroundspeed, entitlements.TierMach1))
 	assert.False(t, entitlements.IsServerDowngrade(entitlements.TierMach1, entitlements.TierMach2))
@@ -67,4 +68,13 @@ func TestOnServerTierChange_InvalidatesAndNotifies(t *testing.T) {
 	assert.Equal(t, sid, notifier.calls[0].serverID)
 	assert.Equal(t, entitlements.TierMach1, notifier.calls[0].oldTier)
 	assert.Equal(t, entitlements.TierMach2, notifier.calls[0].newTier)
+
+	// Nil cache and nil-redis cache do not panic.
+	require.NoError(t, entitlements.OnServerTierChange(ctx, nil, notifier, sid, entitlements.TierMach2, entitlements.TierMach3))
+	require.NoError(t, entitlements.OnServerTierChange(ctx, entitlements.NewServerCache(nil, nil), notifier, sid, entitlements.TierMach2, entitlements.TierMach3))
+
+	// Notifier failure returns an error.
+	failing := &recordingServerTierNotifier{fail: true}
+	err = entitlements.OnServerTierChange(ctx, cache, failing, sid, entitlements.TierMach2, entitlements.TierGroundspeed)
+	require.Error(t, err)
 }

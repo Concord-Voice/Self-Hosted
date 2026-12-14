@@ -30,15 +30,36 @@ func normalizeServerTier(tier string) string {
 	}
 }
 
+func canonicalServerUUID(serverID string) (string, bool) {
+	parsed, err := uuid.Parse(serverID)
+	if err != nil {
+		return "", false
+	}
+	return parsed.String(), true
+}
+
 // ResolveServerTier resolves a server's current tier from server_subscriptions.
 // Fails closed to TierGroundspeed when db is nil, serverID is empty or not a
 // valid UUID, no live subscription row exists, or a database error occurs.
 func ResolveServerTier(ctx context.Context, db *sql.DB, serverID string) string {
-	if db == nil || serverID == "" {
+	tier, err := ResolveServerTierChecked(ctx, db, serverID)
+	if err != nil {
 		return TierGroundspeed
 	}
-	if _, err := uuid.Parse(serverID); err != nil {
-		return TierGroundspeed
+	return tier
+}
+
+// ResolveServerTierChecked resolves a server's current tier from
+// server_subscriptions and returns any database error separately so callers
+// such as ServerCache can avoid caching a fail-closed fallback on transient DB
+// errors.
+func ResolveServerTierChecked(ctx context.Context, db *sql.DB, serverID string) (string, error) {
+	if db == nil || serverID == "" {
+		return TierGroundspeed, nil
+	}
+	canonicalID, ok := canonicalServerUUID(serverID)
+	if !ok {
+		return TierGroundspeed, nil
 	}
 
 	var tier string
@@ -47,7 +68,10 @@ func ResolveServerTier(ctx context.Context, db *sql.DB, serverID string) string 
 		FROM server_subscriptions
 		WHERE server_id = $1
 		  AND status IN ('active', 'trialing', 'past_due')
-		  AND (current_period_end IS NULL OR current_period_end > NOW())
+		  AND (
+			(source = 'stripe' AND current_period_end > NOW() - INTERVAL '6 hours')
+			OR (source <> 'stripe' AND (current_period_end IS NULL OR current_period_end > NOW()))
+		  )
 		ORDER BY CASE tier
 			WHEN 'mach3' THEN 3
 			WHEN 'mach2' THEN 2
@@ -55,14 +79,15 @@ func ResolveServerTier(ctx context.Context, db *sql.DB, serverID string) string 
 			ELSE 0
 		END DESC
 		LIMIT 1
-	`, serverID).Scan(&tier)
+	`, canonicalID).Scan(&tier)
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			log.Printf("entitlements: ResolveServerTier query failed for server %q: %v", serverID, err)
+		if errors.Is(err, sql.ErrNoRows) {
+			return TierGroundspeed, nil
 		}
-		return TierGroundspeed
+		log.Printf("entitlements: ResolveServerTier query failed for server %q: %v", canonicalID, err)
+		return TierGroundspeed, err
 	}
-	return normalizeServerTier(tier)
+	return normalizeServerTier(tier), nil
 }
 
 // ResolveServerTiers resolves a batch of server IDs against
@@ -70,20 +95,35 @@ func ResolveServerTier(ctx context.Context, db *sql.DB, serverID string) string 
 // and empty IDs are collapsed. Non-UUID or missing IDs fail closed to
 // TierGroundspeed.
 func ResolveServerTiers(ctx context.Context, db *sql.DB, serverIDs []string) map[string]string {
+	out, _ := ResolveServerTiersChecked(ctx, db, serverIDs)
+	return out
+}
+
+// ResolveServerTiersChecked resolves a batch of server IDs against
+// server_subscriptions and returns any database error separately so callers
+// such as ServerCache can avoid caching fail-closed fallbacks on transient DB
+// errors.
+func ResolveServerTiersChecked(ctx context.Context, db *sql.DB, serverIDs []string) (map[string]string, error) {
 	unique := dedupeServerIDs(serverIDs)
 	if len(unique) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make(map[string]string, len(unique))
+	// Map canonical lowercase UUID -> all caller-supplied keys (e.g. uppercase
+	// UUIDs) so DB results populate every matching entry in out.
+	byCanonical := make(map[string][]string, len(unique))
 	validIDs := make([]string, 0, len(unique))
 	for _, id := range unique {
 		out[id] = TierGroundspeed
-		if _, err := uuid.Parse(id); err == nil {
-			validIDs = append(validIDs, id)
+		if canonicalID, ok := canonicalServerUUID(id); ok {
+			if _, seen := byCanonical[canonicalID]; !seen {
+				validIDs = append(validIDs, canonicalID)
+			}
+			byCanonical[canonicalID] = append(byCanonical[canonicalID], id)
 		}
 	}
 	if db == nil || len(validIDs) == 0 {
-		return out
+		return out, nil
 	}
 
 	rows, err := db.QueryContext(ctx, `
@@ -91,7 +131,10 @@ func ResolveServerTiers(ctx context.Context, db *sql.DB, serverIDs []string) map
 		FROM server_subscriptions
 		WHERE server_id = ANY($1::uuid[])
 		  AND status IN ('active', 'trialing', 'past_due')
-		  AND (current_period_end IS NULL OR current_period_end > NOW())
+		  AND (
+			(source = 'stripe' AND current_period_end > NOW() - INTERVAL '6 hours')
+			OR (source <> 'stripe' AND (current_period_end IS NULL OR current_period_end > NOW()))
+		  )
 		ORDER BY server_id, CASE tier
 			WHEN 'mach3' THEN 3
 			WHEN 'mach2' THEN 2
@@ -101,20 +144,28 @@ func ResolveServerTiers(ctx context.Context, db *sql.DB, serverIDs []string) map
 	`, pq.Array(validIDs))
 	if err != nil {
 		log.Printf("entitlements: ResolveServerTiers query failed: %v", err)
-		return out
+		return out, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			log.Printf("entitlements: ResolveServerTiers rows close failed: %v", closeErr)
+		}
+	}()
 
 	for rows.Next() {
 		var id, tier string
 		if scanErr := rows.Scan(&id, &tier); scanErr != nil {
 			log.Printf("entitlements: ResolveServerTiers scan failed: %v", scanErr)
-			continue
+			return out, scanErr
 		}
-		out[id] = normalizeServerTier(tier)
+		normalized := normalizeServerTier(tier)
+		for _, callerID := range byCanonical[id] {
+			out[callerID] = normalized
+		}
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("entitlements: ResolveServerTiers rows error: %v", err)
+		return out, err
 	}
-	return out
+	return out, nil
 }

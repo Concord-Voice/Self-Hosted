@@ -2,6 +2,8 @@
 -- Guarded down for 000230 (matches 000182_billing_erasure_outbox.down.sql).
 -- Refuses while any pending cancellation obligation exists.
 
+SET LOCAL lock_timeout = '3s';
+
 DO $$
 DECLARE
     migration_schema TEXT := current_schema();

@@ -50,7 +50,7 @@ func TestAnyRankPermissions_PinCatalogRules(t *testing.T) {
 	assert.Equal(t, Permission(0x4D40FC08), TextChannelOverridablePermissions, "C_text is unchanged")
 	assert.Equal(t, Permission(0xE103F0200),
 		VoiceChannelOverridablePermissions&^TextChannelOverridablePermissions, "voice-only bits 9, 16-21, 28, 33-35")
-	assert.Equal(t, Permission(0x104200419B), DangerousPermissions, "DangerousPermissions is unchanged")
+	assert.Equal(t, Permission(0x104200419B), DangerousPermissions, "DangerousPermissions includes bit 36")
 
 	assert.Equal(t, s, MFAMask{Enforcing: true}.Apply(PermAdministrator)&s,
 		"an unenrolled Administrator keeps S through the expansion (I5)")

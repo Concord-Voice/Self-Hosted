@@ -78,7 +78,9 @@ const (
 	PermMuteMembersAnyRank   Permission = 1 << 33 // Server-mute a member of any rank
 	PermDeafenMembersAnyRank Permission = 1 << 34 // Server-deafen a member of any rank
 	PermMoveMembersAnyRank   Permission = 1 << 35 // Move a member of any rank
-	PermManageSubscription   Permission = 1 << 36 // Manage server Mach-tier subscription setup
+
+	// Server subscription management
+	PermManageSubscription Permission = 1 << 36 // Manage server Mach-tier subscription setup
 
 	// Administrator (superuser) - grants all permissions
 	// Use bit 62 instead of 63 to avoid int64 overflow (bit 63 is sign bit)
@@ -113,7 +115,7 @@ var OwnerPermissions = AdminPermissions | PermManageServer | PermManageCryptoRot
 	AnyRankPermissions | PermManageSubscription
 
 // DangerousPermissions is the set an enforcing server withholds from a member
-// with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14, 25 and 30.
+// with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14, 25, 30 and 36.
 // ManageRolesAssign is deliberately absent (D6), as are the reversible voice
 // moderation bits, Invite, ViewAuditLog and MentionEveryone (spec §4, Q6).
 const DangerousPermissions = PermManageServer | PermManageRoles | PermManageChannels |
@@ -170,7 +172,7 @@ const VoiceOnlyChannelPermissions = VoiceChannelOverridablePermissions &^ TextCh
 
 // ServerOnlyPermissions is every concrete permission that only means something
 // at server scope, so no override may carry it (#452): bits 0, 1, 2, 4-8, 23,
-// 25 and 29. With ChannelOverridablePermissions it partitions
+// 25, 29 and 36. With ChannelOverridablePermissions it partitions
 // ConcretePermissions.
 const ServerOnlyPermissions = PermManageServer | PermManageRoles | PermManageRolesAssign |
 	PermManageCryptoRotation | PermViewAuditLog | PermInvite | PermKick | PermBan |
@@ -309,10 +311,15 @@ var PermissionNames = map[Permission]string{
 	PermAdministrator:            "administrator",
 }
 
-// CanManageServerSubscriptionSetup reports whether a principal may set up or
-// pay for a new Mach subscription for a server. Server owners are always
-// allowed; non-owners require both the server's allow_role_subscription_management
-// toggle and PermManageSubscription (or PermAdministrator via Permission.Has).
+// CanManageServerSubscriptionSetup reports whether a principal has ownership
+// or delegated role authority to set up or pay for a new Mach subscription for
+// a server. Server owners are always allowed; non-owners require both the
+// server's allow_role_subscription_management toggle and PermManageSubscription
+// (or PermAdministrator via Permission.Has).
+//
+// This helper evaluates ownership/delegation authority only; mutating billing
+// routes must still enforce step-up MFA (mfaenforce.Require) when the server
+// enables dangerous-action MFA enforcement.
 func CanManageServerSubscriptionSetup(isOwner, allowRoleManagement bool, effectivePerms Permission) bool {
 	if isOwner {
 		return true

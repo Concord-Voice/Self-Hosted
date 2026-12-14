@@ -2,6 +2,7 @@ package entitlements_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,4 +74,20 @@ func TestResolveServerTier_LiveSubscriptions(t *testing.T) {
 		sExpired:  entitlements.TierGroundspeed,
 		sCanceled: entitlements.TierGroundspeed,
 	}, got)
+}
+
+func TestServerCache_CanonicalizesUUIDForInvalidation(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	cache := entitlements.NewServerCache(ts.Redis, ts.DB)
+	ctx := context.Background()
+
+	sid := uuid.New()
+	upper := strings.ToUpper(sid.String())
+
+	require.NoError(t, cache.SetServerTier(ctx, upper, entitlements.TierMach2))
+	assert.Equal(t, entitlements.TierMach2, cache.GetServerTier(ctx, sid.String()))
+	assert.Equal(t, entitlements.TierMach2, cache.GetServerTier(ctx, upper))
+
+	require.NoError(t, entitlements.OnServerTierChange(ctx, cache, nil, sid, entitlements.TierMach2, entitlements.TierGroundspeed))
+	assert.Equal(t, entitlements.TierGroundspeed, cache.GetServerTier(ctx, upper))
 }

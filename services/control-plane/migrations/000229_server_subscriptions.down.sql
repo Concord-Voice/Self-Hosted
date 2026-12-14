@@ -11,6 +11,15 @@ DECLARE
     migration_schema TEXT := current_schema();
     has_data         BOOLEAN;
 BEGIN
+    -- Preserve canonical users -> servers -> server_subscriptions lock order
+    -- because DROP TABLE server_subscriptions acquires ACCESS EXCLUSIVE on users
+    -- via the payer_user_id foreign key.
+    IF to_regclass(format('%I.users', migration_schema)) IS NOT NULL THEN
+        EXECUTE format(
+            'LOCK TABLE %I.users IN ACCESS EXCLUSIVE MODE',
+            migration_schema);
+    END IF;
+
     IF EXISTS (
         SELECT 1 FROM information_schema.columns c
          WHERE c.table_schema = migration_schema

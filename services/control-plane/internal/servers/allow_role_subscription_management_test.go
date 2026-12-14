@@ -22,8 +22,10 @@ func TestAllowRoleSubscriptionManagement_OwnerOnlyToggle(t *testing.T) {
 	require.Equal(t, http.StatusCreated, createW.Code)
 	var createBody map[string]interface{}
 	testhelpers.ParseJSON(t, createW, &createBody)
-	createdServer := createBody["server"].(map[string]interface{})
-	serverID := createdServer["id"].(string)
+	createdServer, ok := createBody["server"].(map[string]interface{})
+	require.True(t, ok, "create response should contain server object")
+	serverID, ok := createdServer["id"].(string)
+	require.True(t, ok, "created server should contain id")
 	assert.Equal(t, false, createdServer["allow_role_subscription_management"])
 
 	// GetServer and ListServers report false initially.
@@ -31,15 +33,20 @@ func TestAllowRoleSubscriptionManagement_OwnerOnlyToggle(t *testing.T) {
 	require.Equal(t, http.StatusOK, getW.Code)
 	var getBody map[string]interface{}
 	testhelpers.ParseJSON(t, getW, &getBody)
-	assert.Equal(t, false, getBody["server"].(map[string]interface{})["allow_role_subscription_management"])
+	getServer, ok := getBody["server"].(map[string]interface{})
+	require.True(t, ok, "get response should contain server object")
+	assert.Equal(t, false, getServer["allow_role_subscription_management"])
 
 	listW := ts.DoRequest("GET", "/api/v1/servers", nil, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, listW.Code)
 	var listBody map[string]interface{}
 	testhelpers.ParseJSON(t, listW, &listBody)
-	listServers := listBody["servers"].([]interface{})
+	listServers, ok := listBody["servers"].([]interface{})
+	require.True(t, ok, "list response should contain servers array")
 	require.Len(t, listServers, 1)
-	assert.Equal(t, false, listServers[0].(map[string]interface{})["allow_role_subscription_management"])
+	firstServer, ok := listServers[0].(map[string]interface{})
+	require.True(t, ok, "list item should be server object")
+	assert.Equal(t, false, firstServer["allow_role_subscription_management"])
 
 	// Grant non-owner member PermManageServer.
 	ts.AddMemberToServer(t, serverID, manager.ID, "member")
@@ -71,7 +78,9 @@ func TestAllowRoleSubscriptionManagement_OwnerOnlyToggle(t *testing.T) {
 	require.Equal(t, http.StatusOK, ownerEnableW.Code)
 	var ownerEnableBody map[string]interface{}
 	testhelpers.ParseJSON(t, ownerEnableW, &ownerEnableBody)
-	assert.Equal(t, true, ownerEnableBody["server"].(map[string]interface{})["allow_role_subscription_management"])
+	ownerEnableServer, ok := ownerEnableBody["server"].(map[string]interface{})
+	require.True(t, ok, "owner enable response should contain server object")
+	assert.Equal(t, true, ownerEnableServer["allow_role_subscription_management"])
 
 	// Non-owner trying to change true -> false receives 403 owner_only_setting.
 	nonOwnerDisableW := ts.DoRequest("PATCH", pathServersSlash+serverID, map[string]interface{}{
@@ -91,5 +100,7 @@ func TestAllowRoleSubscriptionManagement_OwnerOnlyToggle(t *testing.T) {
 	require.Equal(t, http.StatusOK, ownerDisableW.Code)
 	var ownerDisableBody map[string]interface{}
 	testhelpers.ParseJSON(t, ownerDisableW, &ownerDisableBody)
-	assert.Equal(t, false, ownerDisableBody["server"].(map[string]interface{})["allow_role_subscription_management"])
+	ownerDisableServer, ok := ownerDisableBody["server"].(map[string]interface{})
+	require.True(t, ok, "owner disable response should contain server object")
+	assert.Equal(t, false, ownerDisableServer["allow_role_subscription_management"])
 }
