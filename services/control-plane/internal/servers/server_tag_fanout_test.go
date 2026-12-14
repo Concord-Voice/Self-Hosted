@@ -15,6 +15,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
@@ -369,6 +370,27 @@ func TestClearAndFetchServerTagWearers_FencedAgainstReconfiguredTag(t *testing.T
 	kept := readUserBadgeServerID(t, h.ts.DB, wearer.ID)
 	require.True(t, kept.Valid, "fenced clear must preserve badge_server_id when server currently has a tag")
 	assert.Equal(t, serverID, kept.String)
+
+	// A stale post-commit edit fanout carrying an older tag tuple must return 0
+	// wearers once the server holds a newer tag, while the current tuple matches.
+	staleEdit, truncated, err := servers.FetchEditedServerTagWearersForTest(context.Background(), h.srvHandler, serverID, &models.ServerTag{
+		Text:  "OLD",
+		Icon:  "shield",
+		Color: "cobalt",
+	})
+	require.NoError(t, err)
+	assert.False(t, truncated)
+	assert.Empty(t, staleEdit)
+
+	currentEdit, truncated, err := servers.FetchEditedServerTagWearersForTest(context.Background(), h.srvHandler, serverID, &models.ServerTag{
+		Text:  "NEW",
+		Icon:  "star",
+		Color: "sky",
+	})
+	require.NoError(t, err)
+	assert.False(t, truncated)
+	require.Len(t, currentEdit, 1)
+	assert.Equal(t, wearer.ID, currentEdit[0].ID)
 
 	// Once the tag is actually cleared in DB (tag_text IS NULL), cleanup clears the wearer.
 	_, err = h.ts.DB.Exec(`UPDATE servers SET tag_text = NULL, tag_icon = NULL, tag_color = NULL WHERE id = $1`, serverID)

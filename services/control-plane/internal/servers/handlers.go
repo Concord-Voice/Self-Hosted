@@ -1693,13 +1693,20 @@ func (h *Handler) broadcastEditedServerTagWearersPostCommit(ctx context.Context,
 }
 
 func (h *Handler) fetchEditedServerTagWearers(ctx context.Context, serverID string, newTag *models.ServerTag) ([]models.User, bool, error) {
+	// Fence post-commit edit fanout against a newer UpdateServer that changed
+	// or cleared the tag while this request ran post-commit cleanup: only emit
+	// newTag if the server row still holds that exact tag tuple.
 	rows, err := h.db.QueryContext(ctx, `
 		SELECT u.id, u.username, u.display_name, u.avatar_url, u.header_image_url, u.color_scheme
 		FROM users u
 		JOIN server_members sm ON sm.user_id = u.id AND sm.server_id = u.badge_server_id
+		JOIN servers s ON s.id = sm.server_id
 		WHERE u.badge_server_id = $1
-		LIMIT $2
-	`, serverID, maxTagWearerFanout+1)
+		  AND s.tag_text = $2
+		  AND s.tag_icon = $3
+		  AND s.tag_color = $4
+		LIMIT $5
+	`, serverID, newTag.Text, newTag.Icon, newTag.Color, maxTagWearerFanout+1)
 	if err != nil {
 		return nil, false, err
 	}

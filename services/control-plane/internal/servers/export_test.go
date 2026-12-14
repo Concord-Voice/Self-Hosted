@@ -90,3 +90,11 @@ func ClearAndFetchServerTagWearersForTest(
 ) ([]models.User, bool, error) {
 	return h.clearAndFetchServerTagWearers(ctx, serverID)
 }
+
+// FetchEditedServerTagWearersForTest exposes the post-commit tag-edit wearer
+// query so tests can verify stale edit broadcasts are fenced off.
+func FetchEditedServerTagWearersForTest(
+	ctx context.Context, h *Handler, serverID string, newTag *models.ServerTag,
+) ([]models.User, bool, error) {
+	return h.fetchEditedServerTagWearers(ctx, serverID, newTag)
+}
