@@ -49,6 +49,27 @@ func ResolveMatchedSIDsTx(ctx context.Context, tx *sql.Tx, user UserAuthority, s
 	return captureTargets(ctx, tx, user, captureFilter{kind: "sids", sids: values})
 }
 
+// The displacement match validates all matched SIDs and returns their
+// deduplicated families from one statement snapshot. Refresh cleanup may remove
+// expired rows without the user lock, so later family pages read only this
+// frozen frontier, held in memory (the runtime role has no TEMPORARY privilege).
+// LEFT JOIN preserves missing/foreign membership as a uniform refusal. Both
+// variants are compile-time constants; every value is a bound parameter.
+const (
+	displacementMatchHead = `WITH matched AS MATERIALIZED (
+ SELECT f.family_id FROM refresh_tokens r
+ LEFT JOIN login_family_sids s ON s.sid=r.id AND s.user_id=r.user_id
+ LEFT JOIN login_families f ON f.family_id=s.family_id AND f.user_id=r.user_id
+ WHERE r.user_id=$1 AND r.revoked_at IS NULL`
+	displacementMatchTail = `
+)
+SELECT NOT EXISTS (SELECT 1 FROM matched WHERE family_id IS NULL),
+ COALESCE((SELECT array_agg(DISTINCT family_id ORDER BY family_id) FROM matched
+  WHERE family_id IS NOT NULL), '{}')`
+	displacementByMachineSQL  = displacementMatchHead + ` AND r.machine_id=$2` + displacementMatchTail
+	displacementByFallbackSQL = displacementMatchHead + ` AND r.ip_address=$2 AND r.user_agent=$3` + displacementMatchTail
+)
+
 // CaptureDisplacementTargetsTx captures the exact password-login refresh match,
 // including expired but unrevoked rows, before the caller creates a fresh family.
 func CaptureDisplacementTargetsTx(ctx context.Context, tx *sql.Tx, user UserAuthority, machineID, ipAddress, userAgent string) (Targets, error) {
@@ -57,30 +78,13 @@ func CaptureDisplacementTargetsTx(ctx context.Context, tx *sql.Tx, user UserAuth
 	}
 	// Keep unused fallback metadata out of the machine query entirely: binding
 	// an IP parameter would parse it as inet even in an unselected CASE arm.
-	predicate := ` AND r.machine_id=$2`
-	args := []any{user.userID, machineID}
+	query, args := displacementByMachineSQL, []any{user.userID, machineID}
 	if machineID == "" {
-		predicate = ` AND r.ip_address=$2 AND r.user_agent=$3`
-		args = []any{user.userID, ipAddress, userAgent}
+		query, args = displacementByFallbackSQL, []any{user.userID, ipAddress, userAgent}
 	}
-	// Validate all matched SIDs and return their deduplicated families from one
-	// statement snapshot. Refresh cleanup may remove expired rows without the
-	// user lock, so later family pages read only this frozen frontier, held in
-	// memory (the runtime role has no TEMPORARY privilege).
-	// LEFT JOIN preserves missing/foreign membership as a uniform refusal.
 	var valid bool
 	var staged pq.StringArray
-	query := `WITH matched AS MATERIALIZED (
- SELECT f.family_id FROM refresh_tokens r
- LEFT JOIN login_family_sids s ON s.sid=r.id AND s.user_id=r.user_id
- LEFT JOIN login_families f ON f.family_id=s.family_id AND f.user_id=r.user_id
- WHERE r.user_id=$1 AND r.revoked_at IS NULL` + predicate + `
-)
-SELECT NOT EXISTS (SELECT 1 FROM matched WHERE family_id IS NULL),
- COALESCE((SELECT array_agg(DISTINCT family_id ORDER BY family_id) FROM matched
-  WHERE family_id IS NOT NULL), '{}')`
-	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query -- predicate is one of two constant fragments; every value is a bound parameter
-	err := tx.QueryRowContext(ctx, query, args...).Scan(&valid, &staged) // NOSONAR -- predicate is one of two constant fragments; every value is a bound parameter
+	err := tx.QueryRowContext(ctx, query, args...).Scan(&valid, &staged)
 	if err != nil {
 		return Targets{}, sqlFailure(err)
 	}

@@ -22,42 +22,18 @@ func displacementStagingQuery(t *testing.T, fallback bool) string {
 	require.NoError(t, err)
 	tree, err := parser.ParseFile(token.NewFileSet(), "targets.go", raw, 0)
 	require.NoError(t, err)
-	var fn *ast.FuncDecl
+	consts := map[string]ast.Expr{}
 	for _, decl := range tree.Decls {
-		if f, ok := decl.(*ast.FuncDecl); ok && f.Name.Name == "CaptureDisplacementTargetsTx" {
-			require.Nil(t, fn)
-			fn = f
+		g, ok := decl.(*ast.GenDecl)
+		if !ok || g.Tok != token.CONST {
+			continue
 		}
-	}
-	require.NotNil(t, fn)
-	var predicate []string
-	var queries []ast.Expr
-	var queryExpr ast.Expr
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		if a, ok := n.(*ast.AssignStmt); ok && len(a.Lhs) == 1 && len(a.Rhs) == 1 {
-			if id, ok := a.Lhs[0].(*ast.Ident); ok && id.Name == "query" {
-				queryExpr = a.Rhs[0]
-			}
-			if id, ok := a.Lhs[0].(*ast.Ident); ok && id.Name == "predicate" {
-				lit, ok := a.Rhs[0].(*ast.BasicLit)
-				require.True(t, ok)
-				s, e := strconv.Unquote(lit.Value)
-				require.NoError(t, e)
-				predicate = append(predicate, s)
+		for _, spec := range g.Specs {
+			vs := spec.(*ast.ValueSpec)
+			for i, name := range vs.Names {
+				consts[name.Name] = vs.Values[i]
 			}
 		}
-		if c, ok := n.(*ast.CallExpr); ok {
-			if s, ok := c.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "QueryRowContext" {
-				queries = append(queries, c.Args[1])
-			}
-		}
-		return true
-	})
-	require.Len(t, predicate, 2)
-	require.Len(t, queries, 1)
-	branch := predicate[0]
-	if fallback {
-		branch = predicate[1]
 	}
 	var expand func(ast.Expr) string
 	expand = func(e ast.Expr) string {
@@ -67,11 +43,9 @@ func displacementStagingQuery(t *testing.T, fallback bool) string {
 			require.NoError(t, err)
 			return s
 		case *ast.Ident:
-			if v.Name == "query" && queryExpr != nil {
-				return expand(queryExpr)
-			}
-			require.Equal(t, "predicate", v.Name)
-			return branch
+			def, ok := consts[v.Name]
+			require.True(t, ok, "unknown const %s", v.Name)
+			return expand(def)
 		case *ast.BinaryExpr:
 			require.Equal(t, token.ADD, v.Op)
 			return expand(v.X) + expand(v.Y)
@@ -80,10 +54,14 @@ func displacementStagingQuery(t *testing.T, fallback bool) string {
 			return ""
 		}
 	}
-	query := expand(queries[0])
+	name := "displacementByMachineSQL"
+	if fallback {
+		name = "displacementByFallbackSQL"
+	}
+	query := expand(&ast.Ident{Name: name})
 	require.True(t, strings.Contains(query, "array_agg(DISTINCT family_id ORDER BY family_id)"))
 	require.False(t, strings.Contains(query, "pg_temp"))
-	t.Logf("task8-displacement-source sha256=%x function=CaptureDisplacementTargetsTx fallback=%t", sha256.Sum256(raw), fallback)
+	t.Logf("task8-displacement-source sha256=%x const=%s", sha256.Sum256(raw), name)
 	return query
 }
 func TestDisplacementQueryWorkloadActualStagingCTEs(t *testing.T) {

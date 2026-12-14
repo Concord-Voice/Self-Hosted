@@ -14,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lib/pq"
-
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dbroles"
 )
 
@@ -109,13 +107,13 @@ func ensureRuntimeLogin(ctx context.Context, owner *sql.DB, runtimeURL string) e
 	if runtimeLoginWorks(ctx, runtimeURL) {
 		return nil
 	}
-	// The statement carries the password, so an error is reported without
-	// its text.
-	// #nosec G202 -- identifier and literal are quoted with pq
-	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query -- ALTER ROLE takes no parameters; both parts are quoted
-	stmt := `ALTER ROLE ` + pq.QuoteIdentifier(login) + ` LOGIN PASSWORD ` + pq.QuoteLiteral(password) // NOSONAR -- ALTER ROLE takes no parameters; both parts are quoted
-
-	if _, err := tx.ExecContext(ctx, stmt); err != nil { // NOSONAR -- ALTER ROLE takes no parameters; both parts are quoted
+	// Only constant SQL is sent: the role and password travel as bound,
+	// transaction-local settings, and the server quotes them with format().
+	// Errors are reported without their text, which can echo the password.
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('concord.runtime_login', $1, true), set_config('concord.runtime_password', $2, true)`, login, password); err != nil {
+		return errors.New("testdb: stage the runtime login role LOGIN")
+	}
+	if _, err := tx.ExecContext(ctx, runtimeLoginGrantSQL); err != nil {
 		return errors.New("testdb: grant the runtime login role LOGIN")
 	}
 	if err := tx.Commit(); err != nil {
@@ -123,6 +121,13 @@ func ensureRuntimeLogin(ctx context.Context, owner *sql.DB, runtimeURL string) e
 	}
 	return nil
 }
+
+// runtimeLoginGrantSQL reads the role and password from the settings staged
+// in the same transaction, so the statement text holds neither.
+const runtimeLoginGrantSQL = `DO $$BEGIN
+ EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L',
+  current_setting('concord.runtime_login'), current_setting('concord.runtime_password'));
+END$$`
 
 func runtimeLoginWorks(ctx context.Context, runtimeURL string) bool {
 	db, err := sql.Open("postgres", runtimeURL)
