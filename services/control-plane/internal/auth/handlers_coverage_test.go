@@ -355,7 +355,7 @@ func installTokenTheftMintBarrier(t *testing.T, db *sql.DB) {
 	})
 }
 
-func installTokenTheftRevokeFailure(t *testing.T, db *sql.DB) {
+func installTokenTheftRevokeFailure(t *testing.T, _ *sql.DB) {
 	t.Helper()
 	_, err := dbtest.AdminDB(t).Exec(`
 		CREATE OR REPLACE FUNCTION token_theft_revoke_failure() RETURNS trigger AS $$
@@ -378,7 +378,7 @@ func installTokenTheftRevokeFailure(t *testing.T, db *sql.DB) {
 	})
 }
 
-func installTokenTheftKeyRevocationFailure(t *testing.T, db *sql.DB) {
+func installTokenTheftKeyRevocationFailure(t *testing.T, _ *sql.DB) {
 	t.Helper()
 	_, err := dbtest.AdminDB(t).Exec(`
 		CREATE OR REPLACE FUNCTION token_theft_key_revocation_failure() RETURNS trigger AS $$

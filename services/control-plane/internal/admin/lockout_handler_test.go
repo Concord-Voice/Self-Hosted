@@ -555,7 +555,7 @@ func enrollBeginOK(t *testing.T, engine *gin.Engine, username, token string) (st
 // failCredentialInserts makes every insert into admin_webauthn_credentials fail
 // with the given SQLSTATE, the way a database fault would, until the test ends.
 // P0001 is a generic fault; 23505 is a unique violation.
-func failCredentialInserts(t *testing.T, db *sql.DB, sqlstate string) {
+func failCredentialInserts(t *testing.T, _ *sql.DB, sqlstate string) {
 	t.Helper()
 	ctx := context.Background()
 	fn := "cv_test_fail_cred_insert_" + strings.ReplaceAll(uuid.NewString(), "-", "_")

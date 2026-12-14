@@ -24,7 +24,7 @@ import (
 
 // failClearRangeInsert makes the actor's next Clear fail AFTER its step-up,
 // at the range insert, and returns the function that lifts the fault.
-func failClearRangeInsert(t *testing.T, ts *testhelpers.TestServer, actorID string) func() {
+func failClearRangeInsert(t *testing.T, _ *testhelpers.TestServer, actorID string) func() {
 	t.Helper()
 	name := "test_clear_rollback_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 	_, err := ownerPool(t).Exec(fmt.Sprintf(`

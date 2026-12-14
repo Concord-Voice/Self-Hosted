@@ -40,7 +40,7 @@ func BrokenResolver(t *testing.T, rdb *redis.Client) *rbac.Resolver {
 // fail until the returned restore runs (it also runs at cleanup). With atCommit
 // the refusal is a deferred constraint trigger, so the INSERT succeeds and the
 // COMMIT fails, which reaches a handler's commit-error branch.
-func RefusePendingKeyRequestInserts(t *testing.T, db *sql.DB, atCommit bool) (restore func()) {
+func RefusePendingKeyRequestInserts(t *testing.T, _ *sql.DB, atCommit bool) (restore func()) {
 	t.Helper()
 	// REPLACE and DROP IF EXISTS let a run that was killed before cleanup be
 	// followed by a fresh one instead of wedging on the leftovers.

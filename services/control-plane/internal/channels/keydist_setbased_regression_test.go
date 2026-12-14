@@ -471,7 +471,7 @@ func rotationDuringCleanup(t *testing.T, ts *testhelpers.TestServer) {
 // sleepOnDistributionWrite makes every statement of kind op on table sleep for
 // seconds, but only inside actorID's distribution transaction: the trigger
 // keys on the distributor setting that transaction carries.
-func sleepOnDistributionWrite(t *testing.T, db *sql.DB, name, op, table, actorID string, seconds int) {
+func sleepOnDistributionWrite(t *testing.T, _ *sql.DB, name, op, table, actorID string, seconds int) {
 	t.Helper()
 	fn := pq.QuoteIdentifier("test_keydist_sleep_" + name)
 	trigger := pq.QuoteIdentifier("test_keydist_sleep_" + name)

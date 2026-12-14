@@ -36,7 +36,7 @@ func insertAuditRowDetail(t *testing.T, db *sql.DB, adminID *string, actor, even
 }
 
 // insertAuditRowJSON is insertAuditRow with any detail object (nil for none).
-func insertAuditRowJSON(t *testing.T, db *sql.DB, adminID *string, actor, event, result, offset string, detail map[string]any) {
+func insertAuditRowJSON(t *testing.T, _ *sql.DB, adminID *string, actor, event, result, offset string, detail map[string]any) {
 	t.Helper()
 	var raw any
 	if detail != nil {

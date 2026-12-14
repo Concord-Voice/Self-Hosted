@@ -84,7 +84,7 @@ func requireNoDMOutboxCommands(t *testing.T, db *sql.DB) {
 	assert.Zero(t, published)
 }
 
-func rejectDMOutboxInserts(t *testing.T, db *sql.DB) {
+func rejectDMOutboxInserts(t *testing.T, _ *sql.DB) {
 	t.Helper()
 	t.Cleanup(func() {
 		_, err := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_dm_outbox_insert_failure ON voice_command_outbox`)
