@@ -70,15 +70,17 @@ func CaptureDisplacementTargetsTx(ctx context.Context, tx *sql.Tx, user UserAuth
 	// LEFT JOIN preserves missing/foreign membership as a uniform refusal.
 	var valid bool
 	var staged pq.StringArray
-	err := tx.QueryRowContext(ctx, `WITH matched AS MATERIALIZED (
+	query := `WITH matched AS MATERIALIZED (
  SELECT f.family_id FROM refresh_tokens r
  LEFT JOIN login_family_sids s ON s.sid=r.id AND s.user_id=r.user_id
  LEFT JOIN login_families f ON f.family_id=s.family_id AND f.user_id=r.user_id
- WHERE r.user_id=$1 AND r.revoked_at IS NULL`+predicate+`
+ WHERE r.user_id=$1 AND r.revoked_at IS NULL` + predicate + `
 )
 SELECT NOT EXISTS (SELECT 1 FROM matched WHERE family_id IS NULL),
  COALESCE((SELECT array_agg(DISTINCT family_id ORDER BY family_id) FROM matched
-  WHERE family_id IS NOT NULL), '{}')`, args...).Scan(&valid, &staged)
+  WHERE family_id IS NOT NULL), '{}')`
+	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query -- predicate is one of two constant fragments; every value is a bound parameter
+	err := tx.QueryRowContext(ctx, query, args...).Scan(&valid, &staged) // NOSONAR -- predicate is one of two constant fragments; every value is a bound parameter
 	if err != nil {
 		return Targets{}, sqlFailure(err)
 	}

@@ -115,7 +115,7 @@ func ensureRuntimeLogin(ctx context.Context, owner *sql.DB, runtimeURL string) e
 	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query -- ALTER ROLE takes no parameters; both parts are quoted
 	stmt := `ALTER ROLE ` + pq.QuoteIdentifier(login) + ` LOGIN PASSWORD ` + pq.QuoteLiteral(password) // NOSONAR -- ALTER ROLE takes no parameters; both parts are quoted
 
-	if _, err := tx.ExecContext(ctx, stmt); err != nil {
+	if _, err := tx.ExecContext(ctx, stmt); err != nil { // NOSONAR -- ALTER ROLE takes no parameters; both parts are quoted
 		return errors.New("testdb: grant the runtime login role LOGIN")
 	}
 	if err := tx.Commit(); err != nil {

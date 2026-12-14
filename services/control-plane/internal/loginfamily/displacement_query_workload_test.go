@@ -32,8 +32,12 @@ func displacementStagingQuery(t *testing.T, fallback bool) string {
 	require.NotNil(t, fn)
 	var predicate []string
 	var queries []ast.Expr
+	var queryExpr ast.Expr
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if a, ok := n.(*ast.AssignStmt); ok && len(a.Lhs) == 1 && len(a.Rhs) == 1 {
+			if id, ok := a.Lhs[0].(*ast.Ident); ok && id.Name == "query" {
+				queryExpr = a.Rhs[0]
+			}
 			if id, ok := a.Lhs[0].(*ast.Ident); ok && id.Name == "predicate" {
 				lit, ok := a.Rhs[0].(*ast.BasicLit)
 				require.True(t, ok)
@@ -63,6 +67,9 @@ func displacementStagingQuery(t *testing.T, fallback bool) string {
 			require.NoError(t, err)
 			return s
 		case *ast.Ident:
+			if v.Name == "query" && queryExpr != nil {
+				return expand(queryExpr)
+			}
 			require.Equal(t, "predicate", v.Name)
 			return branch
 		case *ast.BinaryExpr:
