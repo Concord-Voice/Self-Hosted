@@ -395,7 +395,9 @@ func TestRekey_CommitFailureAbortsRun(t *testing.T) {
 	uid := seedSealedRow(t, ts, v1OnlyRing(t), "rekeycommit", "JBSWY3DPEHPK3PXP")
 
 	dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_commit_update", "rekey_fail_commit_update()")
-	t.Cleanup(func() { dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_commit_update", "rekey_fail_commit_update()") })
+	t.Cleanup(func() {
+		dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_commit_update", "rekey_fail_commit_update()")
+	})
 	_, err := testdb.AdminDB(t).Exec(rekeyFailCommitFunc)
 	require.NoError(t, err)
 	_, err = testdb.AdminDB(t).Exec(rekeyFailCommitTrigger)
@@ -439,7 +441,9 @@ func TestRekey_UpdateFailureAbortsRun(t *testing.T) {
 	require.Equal(t, 1, beforeVersion)
 
 	dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_update_stmt", "rekey_fail_update_stmt()")
-	t.Cleanup(func() { dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_update_stmt", "rekey_fail_update_stmt()") })
+	t.Cleanup(func() {
+		dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_update_stmt", "rekey_fail_update_stmt()")
+	})
 	_, err := testdb.AdminDB(t).Exec(rekeyFailUpdateFunc)
 	require.NoError(t, err)
 	_, err = testdb.AdminDB(t).Exec(rekeyFailUpdateTrigger)

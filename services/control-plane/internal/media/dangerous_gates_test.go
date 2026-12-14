@@ -736,7 +736,7 @@ func TestServerImageGate_PutObjectFailureRollsBack(t *testing.T) {
 // failMediaInsert installs a trigger that fails the media_files INSERT for
 // storageKey: immediately, or (deferred) at COMMIT, after the INSERT and the
 // object write have both succeeded. The trigger is dropped on cleanup.
-func failMediaInsert(t *testing.T, env *imgGateEnv, storageKey string, deferred bool) {
+func failMediaInsert(t *testing.T, _ *imgGateEnv, storageKey string, deferred bool) {
 	t.Helper()
 	_, err := ownerPool(t).Exec(`CREATE OR REPLACE FUNCTION imggate_fail_insert() RETURNS trigger
 		LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'imggate: forced failure'; END $$`)

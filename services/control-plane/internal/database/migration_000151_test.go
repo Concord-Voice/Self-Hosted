@@ -5,7 +5,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-
 )
 
 func TestMigration000151_CredentialEpochVoiceEjectionsContract(t *testing.T) {

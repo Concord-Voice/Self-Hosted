@@ -863,7 +863,7 @@ func TestProfileUploadWithLiveTombstonePerformsNoPut(t *testing.T) {
 	assert.Equal(t, 1, obligationCountForKey(t, ts.db, legacyKey))
 }
 
-func installTier1MetadataFailure(t *testing.T, db *sql.DB) func() {
+func installTier1MetadataFailure(t *testing.T, _ *sql.DB) func() {
 	t.Helper()
 	_, err := ownerPool(t).Exec(`CREATE OR REPLACE FUNCTION test_tier1_metadata_failure() RETURNS trigger AS $$
 	BEGIN RAISE EXCEPTION 'forced metadata failure'; END; $$ LANGUAGE plpgsql`)

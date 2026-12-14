@@ -127,13 +127,13 @@ const (
 // The PostgreSQL marker binds the private lock history to this transaction.
 // Callers must not roll back savepoints or reset that marker.
 type authorityState struct {
-	mu           sync.Mutex
-	tx           *sql.Tx
-	marker       uuid.UUID
-	users        []uuid.UUID
-	epochs       map[uuid.UUID]string
-	mode         UserLockMode
-	usersToken   uuid.UUID
+	mu         sync.Mutex
+	tx         *sql.Tx
+	marker     uuid.UUID
+	users      []uuid.UUID
+	epochs     map[uuid.UUID]string
+	mode       UserLockMode
+	usersToken uuid.UUID
 }
 
 // WriterBarrier carries private same-transaction rollout-lock provenance.

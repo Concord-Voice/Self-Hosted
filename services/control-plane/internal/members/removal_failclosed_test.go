@@ -11,7 +11,7 @@ import (
 // failServerMemberDeletes makes every DELETE on server_members error, so the
 // hooked revoking paths take their failure branch against a REAL transaction.
 // A fabricated error object could not exercise the handler's classification.
-func failServerMemberDeletes(t *testing.T, ts *testhelpers.TestServer) {
+func failServerMemberDeletes(t *testing.T, _ *testhelpers.TestServer) {
 	t.Helper()
 	_, err := ownerPool(t).Exec(`
 		CREATE OR REPLACE FUNCTION concord_test_fail_member_delete() RETURNS TRIGGER AS $$

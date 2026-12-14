@@ -2,6 +2,7 @@ package testdb
 
 import (
 	"context"
+	"crypto/pbkdf2"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -48,18 +49,30 @@ func runtimeURLFor(ownerURL string) (string, error) {
 		return "", errors.New("testdb: database URL names no database")
 	}
 	_, login := dbroles.RuntimeRoleNames(dbName)
-	u.User = url.UserPassword(login, runtimePassword(u, dbName))
+	password, err := runtimePassword(u, dbName)
+	if err != nil {
+		return "", err
+	}
+	u.User = url.UserPassword(login, password)
 	return u.String(), nil
 }
 
 // runtimePassword derives the runtime login password for a test database from
-// the owner credential. It exists only in test helpers; production generates a
-// random runtime password.
-func runtimePassword(owner *url.URL, dbName string) string {
+// the owner credential. It is deterministic, so every test process derives the
+// same value, and uses PBKDF2 because its input is a password. It exists only
+// in test helpers; production generates a random runtime password.
+func runtimePassword(owner *url.URL, dbName string) (string, error) {
 	ownerPassword, _ := owner.User.Password()
-	sum := sha256.Sum256([]byte("concord-test-runtime-login\x00" + ownerPassword + "\x00" + dbName))
-	return hex.EncodeToString(sum[:])
+	key, err := pbkdf2.Key(sha256.New, ownerPassword, []byte("concord-test-runtime-login\x00"+dbName), runtimePasswordIterations, 32)
+	if err != nil {
+		return "", errors.New("testdb: derive runtime password")
+	}
+	return hex.EncodeToString(key), nil
 }
+
+// runtimePasswordIterations keeps the derivation cheap enough to run on every
+// pool open.
+const runtimePasswordIterations = 4096
 
 // ensureRuntimeLogin gives the runtime login role LOGIN and the derived
 // password when it cannot already sign in with it. It runs on the owner pool

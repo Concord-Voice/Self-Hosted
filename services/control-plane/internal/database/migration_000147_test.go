@@ -5,7 +5,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-
 )
 
 func TestMigration000147_DurableVoiceEjectionConstraintsAndRollbackGuard(t *testing.T) {

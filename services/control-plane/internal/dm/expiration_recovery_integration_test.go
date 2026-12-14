@@ -165,10 +165,10 @@ FOR EACH ROW EXECUTE FUNCTION expiration_recovery_dm_commit_fail()`)
 	require.NoError(t, err)
 }
 
-func removeDMExpirationCommitFailure(t *testing.T, db *sql.DB) {
+func removeDMExpirationCommitFailure(t *testing.T, _ *sql.DB) {
 	t.Helper()
 	for _, q := range []string{`DROP TRIGGER IF EXISTS expiration_recovery_dm_commit_trigger ON dm_conversations`, `DROP FUNCTION IF EXISTS expiration_recovery_dm_commit_fail()`, `DROP TABLE IF EXISTS expiration_recovery_dm_commit_control`} {
-		if _, err := db.Exec(q); err != nil {
+		if _, err := ownerPool(t).Exec(q); err != nil {
 			t.Errorf("cleanup %q: %v", q, err)
 		}
 	}
@@ -191,10 +191,10 @@ func dmExpirationState(t *testing.T, db *sql.DB, conversationID string) dmExpira
 	return state
 }
 
-func removeDMExpirationFailure(t *testing.T, db *sql.DB) {
+func removeDMExpirationFailure(t *testing.T, _ *sql.DB) {
 	t.Helper()
 	for _, q := range []string{`DROP TRIGGER IF EXISTS expiration_recovery_dm_trigger ON dm_messages`, `DROP FUNCTION IF EXISTS expiration_recovery_dm_fail()`, `DROP TABLE IF EXISTS expiration_recovery_dm_control`} {
-		if _, err := db.Exec(q); err != nil {
+		if _, err := ownerPool(t).Exec(q); err != nil {
 			t.Errorf("cleanup %q: %v", q, err)
 		}
 	}

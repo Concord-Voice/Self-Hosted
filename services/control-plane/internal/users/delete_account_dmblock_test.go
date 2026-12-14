@@ -183,7 +183,7 @@ func countErasureParticipants(t *testing.T, db *sql.DB, conversationID, userID u
 	return count
 }
 
-func installErasureAuditFailure(t *testing.T, db *sql.DB) {
+func installErasureAuditFailure(t *testing.T, _ *sql.DB) {
 	t.Helper()
 	_, err := testdb.AdminDB(t).Exec(`
 		CREATE FUNCTION account_erasure_marker_rollback_test() RETURNS trigger AS $$

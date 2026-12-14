@@ -122,6 +122,7 @@ func CaptureEpochTargetsTx(ctx context.Context, tx *sql.Tx, user UserAuthority, 
 	}
 	return captureTargets(ctx, tx, user, captureFilter{kind: "epoch", epoch: epoch})
 }
+
 // captureTargets locks the frontier page by page in ascending family_id order
 // and keeps it in memory, so it needs no temporary relation.
 func captureTargets(ctx context.Context, tx *sql.Tx, user UserAuthority, filter captureFilter) (Targets, error) {

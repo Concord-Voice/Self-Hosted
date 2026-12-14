@@ -5,7 +5,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-
 )
 
 func TestMigration000148To150_GenerationRolloutPhases(t *testing.T) {

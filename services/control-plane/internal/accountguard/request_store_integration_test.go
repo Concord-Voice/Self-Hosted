@@ -346,9 +346,12 @@ func TestRequestStoreLoadWaitsAndSeesCommittedCancellation(t *testing.T) {
 			t.Error("request lock waiter leaked")
 		}
 	})
+	// The waiter connects as the owner; the runtime role cannot read another
+	// role's wait state, so observe it from the owner pool (#220).
+	observer := testdb.AdminDB(t)
 	require.Eventually(t, func() bool {
 		var waiting bool
-		e := f.db.QueryRowContext(t.Context(), `SELECT COALESCE(wait_event_type='Lock',false) FROM pg_stat_activity WHERE pid=$1`, pid).Scan(&waiting)
+		e := observer.QueryRowContext(t.Context(), `SELECT COALESCE(wait_event_type='Lock',false) FROM pg_stat_activity WHERE pid=$1`, pid).Scan(&waiting)
 		return e == nil && waiting
 	}, time.Second, time.Millisecond)
 	_, err = holder.ExecContext(t.Context(), `UPDATE account_pending_requests SET status='cancelled',cancelled_at=$2,cancel_reason='proof',canceller_class=1,pending_password_hash=NULL WHERE id=$1`, id, f.now)

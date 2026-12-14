@@ -381,7 +381,7 @@ func TestLoginFamilyTerminalUnknownCommitEmitsNoSuccess(t *testing.T) {
 
 // Sequence advancement survives rollback, proving fresh INSERT was attempted
 // even if all normal SQL rows are later rolled back.
-func terminalDisplacementInsertProbe(t *testing.T, rig familyTestRig, oldFamily string) func() bool {
+func terminalDisplacementInsertProbe(t *testing.T, _ familyTestRig, oldFamily string) func() bool {
 	t.Helper()
 	_, err := dbtest.AdminDB(t).Exec(`CREATE SEQUENCE terminal_displacement_probe_seq`)
 	require.NoError(t, err)

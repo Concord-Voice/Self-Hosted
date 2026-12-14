@@ -178,7 +178,7 @@ FOR EACH ROW EXECUTE FUNCTION expiration_test_audit_update();`)
 			`DROP TABLE IF EXISTS expiration_test_update_control`,
 			`DROP TABLE IF EXISTS expiration_test_update_audit`,
 		} {
-			if _, cleanupErr := f.db.Exec(statement); cleanupErr != nil {
+			if _, cleanupErr := ownerPool(t).Exec(statement); cleanupErr != nil {
 				t.Errorf("expiration test cleanup %q: %v", statement, cleanupErr)
 			}
 		}

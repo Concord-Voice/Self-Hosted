@@ -1496,7 +1496,7 @@ var renameTableStmts = map[string]struct {
 // Pattern reference: internal/privacy/handler_integration_test.go
 // #TestEraseAccount_DbFails_500 and the existing
 // TestGetUnifiedKeys_DM_DBError_* tests in this file.
-func withRenamedTable(t *testing.T, ts *testhelpers.TestServer, table string, fn func()) {
+func withRenamedTable(t *testing.T, _ *testhelpers.TestServer, table string, fn func()) {
 	t.Helper()
 	stmts, ok := renameTableStmts[table]
 	require.True(t, ok, "withRenamedTable: %q not in renameTableStmts allowlist", table)
