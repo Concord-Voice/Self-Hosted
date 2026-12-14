@@ -17,7 +17,7 @@
   ".claude/agents/test-writer.md": "3277071555 16",
   ".claude/agents/ui-designer.md": "2734125082 16",
   ".claude/agents/ux-designer.md": "2684115509 16",
-  ".claude/hooks/auto-format.sh": "3736066948 16",
+  ".claude/hooks/auto-format.sh": "1091511772 16",
   ".claude/hooks/destructive-commands.sh": "3866994684 16",
   ".claude/hooks/detect-secrets.sh": "2037546878 16",
   ".claude/hooks/issue-creation-nudge.sh": "2253882323 16",
