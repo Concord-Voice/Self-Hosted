@@ -1060,7 +1060,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         static = jobs["static-guards"]
         self.assertIn("needs.detect-changes.outputs.spa == 'true'", static["if"])
         self.assertIn("needs.detect-changes.outputs.services == 'true'", static["if"])
-        # Self-Hosted: the deploy-spa.sh / deploy.sh dry-run steps run in Hosted.
+        # Self-Hosted: the deploy-spa.sh / deploy.sh dry-run steps are not used in this repository.
         for token in ("inputs.enforcement-only", "inputs.trusted-source", "force-coverage",
                       "needs.ioc.result == 'success'", "coverage_required"):
             self.assertIn(token, serialized)

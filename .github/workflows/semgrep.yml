@@ -5,7 +5,7 @@
 # Code Scanning under two categories — `semgrep-custom` (in-repo .semgrep/
 # rules, blocking in-job on ERROR) and `semgrep-community` (p/security-audit +
 # p/owasp-top-ten). "Advisory" describes only the community STEP's exit code:
-# its findings DO block merges, via the Alpha Code Scanning Gate, which gates
+# its findings DO block merges, via the Code Scanning Gate, which gates
 # tool `Semgrep OSS` at errors_and_warnings. The ruleset blocks, the job does
 # not — see [internal]rules/electron.md § Supply-chain hardening.
 # Deliberately NOT the semgrep.dev SaaS model (no SEMGREP_APP_TOKEN);
@@ -523,7 +523,7 @@ jobs:
         # Ordinary PR runs scan but do not upload: the protected run owns these
         # categories on the PR merge ref, and the verifier requires its upload to
         # be the latest one there. A later ordinary upload would fail the verdict.
-        # first-party, SHA-pinned for Alpha Code Scanning Gate (#1431).
+        # first-party, SHA-pinned for the Code Scanning Gate (#1431).
         # Keep the trailing version comment bare: dependabot only rewrites that
         # exact shape, so an annotated one silently rots on every bump (#2309).
         id: upload-custom
@@ -536,7 +536,7 @@ jobs:
 
       - name: Upload community SARIF to Code Scanning
         if: inputs.run-community && (inputs.external-verdict || github.event_name != 'pull_request')
-        # first-party, SHA-pinned for Alpha Code Scanning Gate (#1431).
+        # first-party, SHA-pinned for the Code Scanning Gate (#1431).
         # Keep the trailing version comment bare: dependabot only rewrites that
         # exact shape, so an annotated one silently rots on every bump (#2309).
         id: upload-community
@@ -588,7 +588,7 @@ jobs:
         # gate with no repo-side signal. This step fails closed instead.
         #
         # Runs AFTER both SARIF uploads on purpose: a canary failure must not
-        # suppress the scan results, which would leave the Alpha Code Scanning
+        # suppress the scan results, which would leave the Code Scanning
         # Gate PENDING and block merges far less legibly than a named red step.
         #
         # The fixture is passed as an EXPLICIT path because .semgrepignore
@@ -684,7 +684,7 @@ jobs:
           # Inverse assertion: the fixture must stay OUT of the enforcing repo-wide
           # scan. `.semgrepignore` carrying `.semgrep/tests/` is what keeps the
           # deliberately-mutable refs above from entering semgrep-community.sarif and
-          # blocking every PR through the Alpha gate — the #2399 failure mode. That
+          # blocking every PR through the gate — the #2399 failure mode. That
           # exclusion is load-bearing in both directions and nothing else locks it.
           try:
               community = json.load(open('semgrep-community.json'))
@@ -734,7 +734,7 @@ jobs:
           severities = {r.get('extra', {}).get('severity', '').upper() for r in hits}
           if hits and not (severities & BLOCKING_SEVERITIES):
               failures.append(
-                  f'severity downgraded to {sorted(severities)}, below the Alpha '
+                  f'severity downgraded to {sorted(severities)}, below the '
                   'Code Scanning Gate errors_and_warnings threshold — findings '
                   'would no longer block a merge.'
               )

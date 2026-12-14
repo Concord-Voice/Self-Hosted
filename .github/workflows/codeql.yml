@@ -111,7 +111,7 @@ jobs:
             go-build-${{ runner.os }}-
 
       - name: Initialize CodeQL
-        # first-party, SHA-pinned for Alpha Code Scanning Gate (#1431).
+        # first-party, SHA-pinned for the Code Scanning Gate (#1431).
         # Keep the trailing version comment bare: dependabot only rewrites that
         # exact shape, so an annotated one silently rots on every bump (#2309).
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
@@ -152,7 +152,7 @@ jobs:
           done < <(find . -name go.mod -not -path '*/node_modules/*' -not -path './.git/*')
 
       - name: Perform CodeQL Analysis
-        # first-party, SHA-pinned for Alpha Code Scanning Gate (#1431).
+        # first-party, SHA-pinned for the Code Scanning Gate (#1431).
         # Keep the trailing version comment bare: dependabot only rewrites that
         # exact shape, so an annotated one silently rots on every bump (#2309).
         id: analyze
