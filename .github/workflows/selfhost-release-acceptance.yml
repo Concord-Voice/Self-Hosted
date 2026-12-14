@@ -7,6 +7,10 @@ on:
         description: Successful Self-Hosted Release build run ID for the candidate tag
         type: string
         required: true
+      previous_build_run_id:
+        description: Successful Self-Hosted Release build run ID for an earlier tag, the upgrade lane's starting release
+        type: string
+        required: true
       guest_accelerator:
         description: Virtualization accelerator for the protected Ubuntu guest
         type: choice
@@ -86,5 +90,86 @@ jobs:
         with:
           name: selfhost-release-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/selfhost-evidence/evidence.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # Upgrade lane (#220): install the previous admitted release, seed it, back
+  # it up, update it to the candidate by the archive procedure, then restore
+  # the pre-upgrade backup on the upgraded release.
+  upgrade-host:
+    if: >-
+      github.repository == 'Concord-Voice/Self-Hosted' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    steps:
+      - name: Checkout the protected acceptance workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify both release builds and artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          PREVIOUS_BUILD_RUN_ID: ${{ inputs.previous_build_run_id }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/release/admit-selfhost-acceptance.py \
+            --build-run-id "$BUILD_RUN_ID" --output "$RUNNER_TEMP/selfhost-admitted"
+          candidate_tag=$(jq -er '.tag' "$RUNNER_TEMP/selfhost-admitted/receipt.json")
+          python3 -I scripts/release/admit-selfhost-acceptance.py \
+            --build-run-id "$PREVIOUS_BUILD_RUN_ID" --previous-of "$candidate_tag" \
+            --output "$RUNNER_TEMP/selfhost-previous-admitted"
+      - name: Prepare the disposable Ubuntu guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            acl cloud-image-utils nftables openssh-client qemu-system-x86 qemu-utils ubuntu-keyring
+          image_dir="$RUNNER_TEMP/selfhost-image"
+          install -d -m 0700 "$image_dir"
+          cd "$image_dir"
+          base=https://cloud-images.ubuntu.com/releases/noble/release
+          image=ubuntu-24.04-server-cloudimg-amd64.img
+          for file in SHA256SUMS SHA256SUMS.gpg "$image"; do
+            curl --fail --silent --show-error --max-time 180 "$base/$file" --output "$file"
+          done
+          gpgv --keyring /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg SHA256SUMS.gpg SHA256SUMS
+          awk -v name="$image" '
+            $2 == "*" name || $2 == name {print; count++}
+            END {if (count != 1) exit 1}
+          ' SHA256SUMS > image.sha256
+          sha256sum --strict --check image.sha256
+      - name: Install, upgrade and restore inside the guest
+        shell: bash
+        env:
+          SELFHOST_ACCEPTANCE_ACCELERATOR: ${{ inputs.guest_accelerator }}
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/selfhost-upgrade-evidence"
+          install -d -m 0700 "$output"
+          admitted="$RUNNER_TEMP/selfhost-admitted"
+          previous="$RUNNER_TEMP/selfhost-previous-admitted"
+          bash scripts/release/run-selfhost-acceptance-guest.sh --upgrade \
+            "$previous/assets" "$previous/receipt.json" \
+            "$admitted/assets" "$admitted/receipt.json" \
+            "$GITHUB_WORKSPACE/infrastructure/deploy/tests/selfhost-acceptance.py" \
+            "$RUNNER_TEMP/selfhost-image/ubuntu-24.04-server-cloudimg-amd64.img" "$output"
+      # Retention always runs so a validated failure receipt survives a failed guest run.
+      - name: Retain only the upgrade evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: selfhost-release-upgrade-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/selfhost-upgrade-evidence/evidence.json
           if-no-files-found: ignore
           retention-days: 30

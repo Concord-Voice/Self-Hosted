@@ -767,6 +767,92 @@ _LEGACY_RELEASE_VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 _ATTESTED_RELEASE_VERSION_RE = re.compile(_LEGACY_RELEASE_VERSION + r"(?:-beta\.[1-9][0-9]*)?")
 _LEGACY_RELEASE_VERSION_RE = re.compile(_LEGACY_RELEASE_VERSION)
 
+# Control-plane database roles (#220). A release that ships the helper gates
+# `up` until root has prepared the owner secret files; its runtime login role
+# must hold no elevated attribute and no DDL right.
+_DB_ROLES_HELPER = "infrastructure/deploy/selfhost-db-roles.sh"
+_DB_ROLES_MARKER = "owner-password-in-secret-file"
+# database.RuntimeRoleNames("concord"): the self-host database's runtime login role.
+_RUNTIME_LOGIN_ROLE = "concord_app_5b0ffbd3218541ee7a1587fcc6de565a"
+_DB_SECRET_FILES = ("/etc/concord-db/secrets/owner-password", "/etc/concord-db/secrets/owner-pgpass")
+_DB_SECRET_OWNERS = ("70", "10006")
+# The `\du` attributes: Superuser, Create role, Create DB, Replication, Bypass RLS,
+# then LOGIN, which the runtime login role must keep.
+_RUNTIME_ROLE_ATTRIBUTES_SQL = (
+    "SELECT concat_ws('|', rolsuper, rolcreaterole, rolcreatedb, rolreplication, "
+    "rolbypassrls, rolcanlogin) FROM pg_roles WHERE rolname = '" + _RUNTIME_LOGIN_ROLE + "';")
+_RUNTIME_ROLE_ATTRIBUTES = "f|f|f|f|f|t"
+# The password arrives on stdin; neither it nor a verifier is ever an argument.
+_RUNTIME_DDL_PROBE = (
+    'IFS= read -r PGPASSWORD && export PGPASSWORD && exec psql -h 127.0.0.1 -U "$1" -d concord '
+    '-X -v ON_ERROR_STOP=1 -v VERBOSITY=verbose '
+    '-c "CREATE TABLE selfhost_acceptance_ddl_probe (id integer)"')
+_INSUFFICIENT_PRIVILEGE = re.compile(r"^ERROR:\s+42501:", re.MULTILINE)
+_ASSERTIONS |= {"db_role_secrets", "runtime_role_attributes", "runtime_role_ddl_refused"}
+_CODES |= {"DB_ROLES_INVALID", "UPGRADE_INVALID"}
+_ATTESTED_SUCCESS_CHECKS = _ATTESTED_SUCCESS_CHECKS + Counter({
+    ("render", "db_role_secrets"): 1,
+    ("observe", "runtime_role_attributes"): 1,
+    ("observe", "runtime_role_ddl_refused"): 1,
+})
+
+# Upgrade lane (#220): the previous release is installed, seeded and backed up,
+# then replaced by the candidate through the archive update procedure.
+_UPGRADE_EVIDENCE_SCHEMA = "selfhost-upgrade-acceptance/v1"
+_UPGRADE_PREVIOUS_KEYS = {"previous_tag", "previous_source_sha", "previous_bundle_sha256",
+                          "previous_build_run_id"}
+_UPGRADE_EVIDENCE_KEYS = _ATTESTED_EVIDENCE_KEYS | _UPGRADE_PREVIOUS_KEYS
+# The guest runner's outer limit (152 minutes) bounds both lanes alike.
+_UPGRADE_RUN_TIMEOUT = 150 * 60
+_UPGRADE_RESTORE_TIMEOUT = 30 * 60
+_STAGES = _STAGES | {"upgrade"}
+_UPGRADE_ASSERTIONS = ("previous_install", "previous_seeded", "pre_upgrade_backup", "archive_switch",
+                       "db_role_secrets", "candidate_started", "data_preserved", "runtime_role_attributes",
+                       "runtime_role_ddl_refused", "env_marker", "secret_files", "rerun_unchanged",
+                       "restore_pre_upgrade")
+_ASSERTIONS |= set(_UPGRADE_ASSERTIONS)
+_UPGRADE_SUCCESS_CHECKS = Counter({
+    ("host", "host_floors"): 2,
+    ("tools", "tool_versions"): 1,
+    ("render", "evidence_safety"): 1,
+    ("render", "port_posture"): 1,
+    ("render", "coturn_mount"): 2,
+    ("render", "host_capacity"): 1,
+    ("render", "local_only"): 2,
+    **{("upgrade", assertion): 1 for assertion in _UPGRADE_ASSERTIONS},
+    ("privacy", "evidence_safety"): 1,
+})
+# A previous release that already ships the helper prepares its secrets at install.
+_UPGRADE_SUCCESS_CHECKS_PREPARED = _UPGRADE_SUCCESS_CHECKS + Counter({("render", "db_role_secrets"): 1})
+_UPGRADE_SEED_SQL = (
+    "CREATE TABLE IF NOT EXISTS selfhost_upgrade_acceptance (id text PRIMARY KEY); "
+    "INSERT INTO selfhost_upgrade_acceptance (id) VALUES ('user-row'), ('server-row'), "
+    "('message-row') ON CONFLICT (id) DO NOTHING;")
+_UPGRADE_COUNTS_SQL = (
+    "SELECT concat_ws('|', (SELECT count(*) FROM users), (SELECT count(*) FROM servers), "
+    "(SELECT count(*) FROM messages), (SELECT count(*) FROM selfhost_upgrade_acceptance));")
+_UPGRADE_MIGRATIONS_SQL = "SELECT concat_ws('|', version, dirty) FROM schema_migrations;"
+_BACKUP_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def release_key(version: str) -> tuple[int, int, int, int, int]:
+    """Order release versions: a beta sorts below its release."""
+    match = re.fullmatch(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})"
+                         r"(?:-beta\.([1-9][0-9]{0,8}))?", version) if isinstance(version, str) else None
+    if match is None:
+        _fail("BUNDLE_IDENTITY_INVALID")
+    beta = match[4]
+    return (int(match[1]), int(match[2]), int(match[3]), 0 if beta else 1, int(beta or 0))
+
+
+def _env_values(path: Path, name: str) -> list[str]:
+    """Every `NAME=value` line of a private env file, values kept in memory only."""
+    try:
+        text = _regular_bytes(path).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        _fail("DB_ROLES_INVALID")
+    return [line.split("=", 1)[1] for line in text.splitlines() if line.startswith(name + "=")]
+
 
 def _canonical_hex(value: Any, length: int) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{%d}" % length, value) is not None
@@ -961,6 +1047,23 @@ def _validate_evidence(record: dict) -> dict:
         _mapping(record, "EVIDENCE_INVALID", _ATTESTED_EVIDENCE_KEYS, _ATTESTED_EVIDENCE_KEYS)
         _attested_bundle_claims(record, "EVIDENCE_INVALID")
         identity_keys = _ATTESTED_CLAIM_KEYS
+    elif schema == _UPGRADE_EVIDENCE_SCHEMA:
+        _mapping(record, "EVIDENCE_INVALID", _UPGRADE_EVIDENCE_KEYS, _UPGRADE_EVIDENCE_KEYS)
+        _attested_bundle_claims(record, "EVIDENCE_INVALID")
+        previous = record["previous_tag"]
+        if (not isinstance(previous, str) or not previous.startswith("v")
+                or not _canonical_hex(record["previous_source_sha"], 40)
+                or not _canonical_hex(record["previous_bundle_sha256"], 64)
+                or type(record["previous_build_run_id"]) is not int or record["previous_build_run_id"] <= 0
+                or record["previous_build_run_id"] == record["build_run_id"]):
+            _fail("EVIDENCE_INVALID")
+        try:
+            ordered = release_key(previous[1:]) < release_key(record["version"])
+        except AcceptanceError:
+            ordered = False
+        if not ordered:
+            _fail("EVIDENCE_INVALID")
+        identity_keys = _ATTESTED_CLAIM_KEYS | _UPGRADE_PREVIOUS_KEYS
     elif schema == "selfhost-bundle-acceptance/v2":
         _mapping(record, "EVIDENCE_INVALID", _BUNDLE_EVIDENCE_KEYS, _BUNDLE_EVIDENCE_KEYS)
         _bundle_claims(record, "EVIDENCE_INVALID")
@@ -993,8 +1096,17 @@ def _validate_evidence(record: dict) -> dict:
                 or check["stage"] not in _STAGES or check["assertion"] not in _ASSERTIONS
                 or check["status"] not in _STATUSES or check["code"] not in _CODES):
             _fail("EVIDENCE_INVALID")
+        # Upgrade rows exist only in upgrade evidence, and upgrade-only
+        # assertions only in the upgrade stage.
+        upgrade_only = set(_UPGRADE_ASSERTIONS) - {"db_role_secrets", "runtime_role_attributes",
+                                                   "runtime_role_ddl_refused"}
+        if ((check["stage"] == "upgrade"
+             and (schema != _UPGRADE_EVIDENCE_SCHEMA or check["assertion"] not in _UPGRADE_ASSERTIONS))
+                or (check["assertion"] in upgrade_only and check["stage"] != "upgrade")):
+            _fail("EVIDENCE_INVALID")
         if (check["assertion"] in _ATTESTED_RENDER_DIAGNOSTICS
-                and (schema != _ATTESTED_EVIDENCE_SCHEMA or check["stage"] != "render"
+                and (schema not in (_ATTESTED_EVIDENCE_SCHEMA, _UPGRADE_EVIDENCE_SCHEMA)
+                     or check["stage"] != "render"
                      or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
             _fail("EVIDENCE_INVALID")
         if (check["assertion"] in _ATTESTED_OBSERVE_DIAGNOSTICS
@@ -1016,6 +1128,20 @@ def validate_attested_success(record: dict) -> dict:
     if (report["schema"] != _ATTESTED_EVIDENCE_SCHEMA
             or any(row["status"] != "PASS" or row["code"] != "OK" for row in checks)
             or coverage != _ATTESTED_SUCCESS_CHECKS
+            or (final["stage"], final["assertion"]) != ("privacy", "evidence_safety")):
+        _fail("EVIDENCE_INVALID")
+    return report
+
+
+def validate_upgrade_success(record: dict) -> dict:
+    """Require a complete upgrade-lane success report from the isolated guest (#220)."""
+    report = _validate_evidence(record)
+    checks = report["checks"]
+    coverage = Counter((row["stage"], row["assertion"]) for row in checks)
+    final = checks[-1]
+    if (report["schema"] != _UPGRADE_EVIDENCE_SCHEMA
+            or any(row["status"] != "PASS" or row["code"] != "OK" for row in checks)
+            or coverage not in (_UPGRADE_SUCCESS_CHECKS, _UPGRADE_SUCCESS_CHECKS_PREPARED)
             or (final["stage"], final["assertion"]) != ("privacy", "evidence_safety")):
         _fail("EVIDENCE_INVALID")
     return report
@@ -1993,6 +2119,12 @@ class AcceptanceRunner:
         self._run(["sudo", "-n", "bash",
                    str(self.workspace / "infrastructure/deploy" / preparation[0]),
                    *preparation[1:]])
+        if self._ships_db_roles():
+            self._expect_refusal(
+                ["bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"), "up"],
+                "selfhost-db-roles: the database secret files are missing",
+                "DB_ROLES_INVALID", "render", "db_role_secrets")
+            self._prepare_db_secrets()
         self._expect_refusal(
             ["bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"), "up"],
             "self-host TLS material refused", "GUARD_TLS_INVALID", "render", "coturn_mount")
@@ -2299,6 +2431,48 @@ class AcceptanceRunner:
                 self._wrapper("down", timeout=_STOP_TIMEOUT)
         self._record("lifecycle", "plain_down_preserves_volumes", "PASS")
 
+    def _ships_db_roles(self) -> bool:
+        return (self.bundle_identity is not None
+                and self.bundle_identity["schema"] == _ATTESTED_IDENTITY_SCHEMA
+                and _DB_ROLES_HELPER in self.bundle_paths)
+
+    def _prepare_db_secrets(self) -> CommandResult:
+        # Root writes the owner secret files; the operator's `up` cannot.
+        return self._run(["sudo", "-n", "bash", str(self.workspace / _DB_ROLES_HELPER), "init-secrets"])
+
+    def _compose(self) -> list[str]:
+        compose = ["docker", "compose", "-p", self._project_name()]
+        for name in _SELECTED_FILES:
+            compose.extend(["-f", str(self.workspace / name)])
+        return compose
+
+    def _owner_query(self, sql: str) -> str:
+        """One tuples-only, unaligned query as the database owner."""
+        return self._run([*self._compose(), "exec", "-T", "postgres", "psql", "-U", "concord",
+                          "-d", "concord", "-X", "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", sql]).stdout
+
+    def _runtime_password(self) -> str:
+        values = _env_values(self.workspace / ".env", "POSTGRES_APP_PASSWORD")
+        if len(values) != 1 or not re.fullmatch(r"[0-9a-f]{64}", values[0]):
+            _fail("DB_ROLES_INVALID")
+        return values[0]
+
+    def _runtime_role_checks(self, stage: str) -> None:
+        """The `\\du` attributes of the runtime login role, then a refused CREATE TABLE."""
+        self.stage, self.assertion = stage, "runtime_role_attributes"
+        if self._owner_query(_RUNTIME_ROLE_ATTRIBUTES_SQL) != _RUNTIME_ROLE_ATTRIBUTES + "\n":
+            _fail("DB_ROLES_INVALID")
+        self._record(stage, "runtime_role_attributes", "PASS")
+        self.stage, self.assertion = stage, "runtime_role_ddl_refused"
+        password = self._runtime_password()
+        result = self._execute([*self._compose(), "exec", "-T", "postgres", "sh", "-c",
+                                _RUNTIME_DDL_PROBE, "sh", _RUNTIME_LOGIN_ROLE],
+                               timeout=_HOST_TIMEOUT, input_text=password + "\n")
+        if (result.returncode <= 0 or result.returncode == 124
+                or not _INSUFFICIENT_PRIVILEGE.search(result.stdout + result.stderr)):
+            _fail("DB_ROLES_INVALID", result.returncode)
+        self._record(stage, "runtime_role_ddl_refused", "PASS")
+
     def _lifecycle(self) -> None:
         self.stage, self.assertion = "lifecycle", "data_survives_restart"
         self._wrapper("health")
@@ -2344,6 +2518,8 @@ class AcceptanceRunner:
             self._wrapper("up", timeout=_START_TIMEOUT)
             self._observe_live(rendered)
             self._local_observations()
+            if self._ships_db_roles():
+                self._runtime_role_checks("observe")
             self._lifecycle()
             self._sources_unchanged()
             self._record("privacy", "evidence_safety", "PASS")
@@ -2360,14 +2536,261 @@ class AcceptanceRunner:
                 self.scratch.cleanup()
 
 
+class UpgradeRunner(AcceptanceRunner):
+    """Install the previous admitted release, then update it to the candidate (#220).
+
+    The update follows docs/runbooks/selfhost-archive-update.md: back up, copy
+    `.env` into the staged tree, stop, down, move the trees, prepare the
+    database secrets as root, then `up`, `status` and `health` from the
+    original installation path. The pre-upgrade backup is restored last.
+    """
+
+    def __init__(self, executor: Any, workspace: Path, evidence_directory: Path,
+                 bundle_identity: Path, previous_identity: Path, candidate_tree: Path):
+        super().__init__(executor, workspace, evidence_directory, previous_identity)
+        self.candidate_identity_path = bundle_identity
+        self.candidate_tree = candidate_tree
+        self.previous_identity: dict | None = None
+        self.backup_archive: Path | None = None
+
+    def _run_budget(self) -> int:
+        return _UPGRADE_RUN_TIMEOUT
+
+    def _admit_identity(self) -> None:
+        # The shared admission checks the protected context and binds the
+        # previous identity to the installed tree.
+        super()._admit_identity()
+        previous, previous_paths = self.bundle_identity, self.bundle_paths
+        self.bundle_identity = None
+        code = "BUNDLE_IDENTITY_INVALID"
+        tree = self.candidate_tree
+        if (not isinstance(tree, Path) or not tree.is_absolute() or tree.is_symlink() or not tree.is_dir()
+                or tree.parent == self.workspace.parent or (tree / ".env").exists() or (tree / ".env").is_symlink()):
+            _fail(code)
+        candidate, candidate_paths = verify_bundle_identity(self.candidate_identity_path, tree)
+        if (previous is None or previous["schema"] != _ATTESTED_IDENTITY_SCHEMA
+                or candidate["schema"] != _ATTESTED_IDENTITY_SCHEMA
+                or any(previous[key] != candidate[key]
+                       for key in ("acceptance_sha", "acceptance_run_id", "acceptance_run_attempt"))
+                or previous["build_run_id"] == candidate["build_run_id"]
+                or previous["artifact_id"] == candidate["artifact_id"]
+                or Path(previous["archive_path"]).parent == Path(candidate["archive_path"]).parent
+                or release_key(previous["version"]) >= release_key(candidate["version"])
+                or _DB_ROLES_HELPER not in candidate_paths):
+            _fail(code)
+        self.previous_identity = previous
+        self.bundle_identity, self.bundle_paths = candidate, previous_paths
+        self.candidate_paths = candidate_paths
+
+    def _ships_db_roles(self) -> bool:
+        # The install steps run the previous release, so its own payload decides.
+        return _DB_ROLES_HELPER in self.bundle_paths
+
+    def _evidence_record(self) -> dict:
+        record = super()._evidence_record()
+        if self.previous_identity is None:
+            return record
+        previous = self.previous_identity
+        record.update(schema=_UPGRADE_EVIDENCE_SCHEMA, previous_tag=previous["tag"],
+                      previous_source_sha=previous["source_sha"],
+                      previous_bundle_sha256=previous["bundle_sha256"],
+                      previous_build_run_id=previous["build_run_id"])
+        return record
+
+    def _step(self, assertion: str) -> None:
+        self.stage, self.assertion = "upgrade", assertion
+
+    def _counts(self) -> str:
+        counts = self._owner_query(_UPGRADE_COUNTS_SQL)
+        if not re.fullmatch(r"[0-9]{1,12}(\|[0-9]{1,12}){3}\n", counts):
+            _fail("UPGRADE_INVALID")
+        return counts
+
+    def _migrations(self) -> str:
+        rows = self._owner_query(_UPGRADE_MIGRATIONS_SQL)
+        if not re.fullmatch(r"[1-9][0-9]{0,11}\|f\n", rows):
+            _fail("UPGRADE_INVALID")
+        return rows
+
+    def _backup(self) -> None:
+        self._step("pre_upgrade_backup")
+        runner_temp = os.environ.get("RUNNER_TEMP", "")
+        if not runner_temp:
+            _fail("UPGRADE_INVALID")
+        backup_root = Path(runner_temp).absolute() / "upgrade-backup"
+        if backup_root.exists() or backup_root.is_symlink():
+            _fail("UPGRADE_INVALID")
+        result = self._wrapper("backup", "--out", str(backup_root), "--json", timeout=_UPGRADE_RESTORE_TIMEOUT)
+        try:
+            report = _unique_json(result.stdout.encode("utf-8"))
+        except (ValueError, json.JSONDecodeError):
+            _fail("UPGRADE_INVALID")
+        name = report.get("archive")
+        if (set(report) != {"schema", "ok", "archive"} or report.get("schema") != 1 or report.get("ok") is not True
+                or not isinstance(name, str) or not _BACKUP_NAME_RE.fullmatch(name)):
+            _fail("UPGRADE_INVALID")
+        archive = backup_root / name
+        if archive.is_symlink() or not archive.is_file():
+            _fail("UPGRADE_INVALID")
+        self.backup_archive = archive
+        self._record("upgrade", "pre_upgrade_backup", "PASS")
+
+    def _switch(self) -> None:
+        self._step("archive_switch")
+        install_root, target_root = self.workspace, self.candidate_tree
+        prior_root = target_root.parent / ("prior-" + install_root.name)
+        if prior_root.exists() or prior_root.is_symlink():
+            _fail("UPGRADE_INVALID")
+        self._run(["install", "-m", "0600", "--", str(install_root / ".env"), str(target_root / ".env")])
+        self._wrapper("stop", timeout=_STOP_TIMEOUT)
+        self._wrapper("down", timeout=_STOP_TIMEOUT)
+        self._wrapper("status", "--json")
+        try:
+            same_device = install_root.stat().st_dev == target_root.stat().st_dev == prior_root.parent.stat().st_dev
+        except OSError:
+            same_device = False
+        if not same_device:
+            _fail("UPGRADE_INVALID")
+        self._run(["mv", "-T", "--", str(install_root), str(prior_root)])
+        self._run(["mv", "-T", "--", str(target_root), str(install_root)])
+        self.bundle_paths = self.candidate_paths
+        self._record("upgrade", "archive_switch", "PASS")
+
+    def _start_candidate(self, previous_prepared: bool) -> None:
+        self._step("db_role_secrets")
+        wrapper = ["bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"), "up"]
+        if not previous_prepared:
+            # The moved `.env` still holds the owner password: `up` must refuse
+            # until root has run the back-fill.
+            refused = self._execute(wrapper, timeout=_HOST_TIMEOUT)
+            if (refused.returncode <= 0 or refused.returncode == 124
+                    or "selfhost-db-roles: the database owner password has not been moved to its secret files"
+                    not in refused.stdout + refused.stderr):
+                _fail("UPGRADE_INVALID", refused.returncode)
+        self._prepare_db_secrets()
+        self._record("upgrade", "db_role_secrets", "PASS")
+        self._step("candidate_started")
+        started = self._wrapper("up", timeout=_START_TIMEOUT)
+        expected = "login unchanged" if previous_prepared else "login updated"
+        if f"selfhost-db-roles: {expected}" not in started.stdout + started.stderr:
+            _fail("UPGRADE_INVALID")
+        self._wrapper("status", "--json")
+        self._wrapper("health")
+        self._record("upgrade", "candidate_started", "PASS")
+
+    def _env_marker(self) -> None:
+        self._step("env_marker")
+        owner = _env_values(self.workspace / ".env", "POSTGRES_PASSWORD")
+        preserved = self.workspace / ".env.pre-db-roles"
+        try:
+            info = preserved.lstat()
+            operator = (self.workspace / ".env").lstat().st_uid
+        except OSError:
+            _fail("UPGRADE_INVALID")
+        # The back-fill keeps the operator's original `.env` byte for byte, 0600.
+        if (owner != [_DB_ROLES_MARKER] or not stat.S_ISREG(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != operator):
+            _fail("UPGRADE_INVALID")
+        self._runtime_password()
+        self._record("upgrade", "env_marker", "PASS")
+
+    def _secret_files(self) -> None:
+        self._step("secret_files")
+        result = self._run(["sudo", "-n", "stat", "-c", "%n %a %u %h", "--", *_DB_SECRET_FILES])
+        expected = "".join(f"{path} 400 {uid} 1\n" for path, uid in zip(_DB_SECRET_FILES, _DB_SECRET_OWNERS))
+        if result.stdout != expected:
+            _fail("UPGRADE_INVALID")
+        self._record("upgrade", "secret_files", "PASS")
+
+    def _upgrade(self) -> None:
+        self._step("previous_install")
+        previous_prepared = self._ships_db_roles()
+        self._wrapper("up", timeout=_START_TIMEOUT)
+        self._wrapper("health")
+        self._record("upgrade", "previous_install", "PASS")
+        self._step("previous_seeded")
+        self._owner_query(_UPGRADE_SEED_SQL)
+        before = self._counts()
+        self._record("upgrade", "previous_seeded", "PASS")
+        self._backup()
+        self._switch()
+        self._start_candidate(previous_prepared)
+        self._step("data_preserved")
+        if self._counts() != before:
+            _fail("UPGRADE_INVALID")
+        self._record("upgrade", "data_preserved", "PASS")
+        self._runtime_role_checks("upgrade")
+        self._env_marker()
+        self._secret_files()
+        self._step("rerun_unchanged")
+        migrations = self._migrations()
+        rerun = self._wrapper("up", timeout=_START_TIMEOUT)
+        if ("selfhost-db-roles: login unchanged" not in rerun.stdout + rerun.stderr
+                or self._migrations() != migrations):
+            _fail("UPGRADE_INVALID")
+        self._record("upgrade", "rerun_unchanged", "PASS")
+        self._step("restore_pre_upgrade")
+        if self.backup_archive is None:
+            _fail("UPGRADE_INVALID")
+        # Restore runs as root for every archive and reads the owner secret itself.
+        self._run(["sudo", "-n", "bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"),
+                   "restore", str(self.backup_archive), "--confirm"], timeout=_UPGRADE_RESTORE_TIMEOUT)
+        self._wrapper("health")
+        if self._counts() != before:
+            _fail("UPGRADE_INVALID")
+        self._record("upgrade", "restore_pre_upgrade", "PASS")
+
+    def run(self) -> dict:
+        started_at = time.monotonic()
+        try:
+            self._admit_identity()
+            self.deadline = started_at + self._run_budget()
+            if isinstance(self.executor, _SUBPROCESS_EXECUTOR_TYPE):
+                self.scratch = tempfile.TemporaryDirectory(prefix="selfhost-acceptance-",
+                                                            dir=self.workspace.parent)
+                docker_config = Path(self.scratch.name) / "docker-config"
+                docker_config.mkdir(mode=0o700)
+                self.executor.docker_config = docker_config
+            self._host_facts()
+            self._project_identity()
+            self._project_is_empty()
+            self._installer()
+            self._compose_model()
+            self._guarded_preparation()
+            self._activate_nginx()
+            self._upgrade()
+            self._record("privacy", "evidence_safety", "PASS")
+            record = self._evidence_record()
+            self._flush_evidence()
+            self._bounded_timeout(_HOST_TIMEOUT)
+            return record
+        except AcceptanceError as exc:
+            self._record(self.stage, self.assertion, "FAIL", exc.code)
+            if self.bundle_identity is not None and self.previous_identity is not None:
+                self._flush_evidence()
+            raise
+        finally:
+            if self.scratch is not None:
+                self.scratch.cleanup()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run admitted local self-host acceptance checks")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--fresh-host", action="store_true")
     mode.add_argument("--blocked-prerequisite", choices=("host-packages",))
+    mode.add_argument("--upgrade-host", action="store_true")
     parser.add_argument("--evidence-dir", required=True)
     parser.add_argument("--bundle-identity")
+    parser.add_argument("--previous-identity")
+    parser.add_argument("--candidate-tree")
     args = parser.parse_args(argv)
+    # Upgrade mode takes both identities and the staged candidate tree; no other mode takes either.
+    upgrade_inputs = (args.bundle_identity, args.previous_identity, args.candidate_tree)
+    if ((args.upgrade_host and not all(upgrade_inputs))
+            or (not args.upgrade_host and (args.previous_identity or args.candidate_tree))):
+        print("selfhost-acceptance: FAIL BUNDLE_IDENTITY_INVALID")
+        return 1
     workspace = Path.cwd()
     runner_temp = os.environ.get("RUNNER_TEMP")
     evidence = Path(args.evidence_dir).absolute()
@@ -2378,6 +2801,13 @@ def main(argv: list[str] | None = None) -> int:
         relative_evidence = evidence.relative_to(temp_root)
         if not relative_evidence.parts:
             _fail("EVIDENCE_PATH_INVALID")
+        if args.upgrade_host:
+            if not evidence.exists():
+                evidence.mkdir(mode=0o700, parents=True)
+            UpgradeRunner(SubprocessExecutor(workspace), workspace, evidence, Path(args.bundle_identity),
+                          Path(args.previous_identity), Path(args.candidate_tree).absolute()).run()
+            print("selfhost-acceptance: PASS LOCAL_ONLY UPGRADE; public checks UNVERIFIED")
+            return 0
         if args.bundle_identity:
             if not evidence.exists():
                 evidence.mkdir(mode=0o700, parents=True)
