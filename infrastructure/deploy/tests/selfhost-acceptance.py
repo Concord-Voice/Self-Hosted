@@ -810,7 +810,7 @@ _STAGES = _STAGES | {"upgrade"}
 _UPGRADE_ASSERTIONS = ("previous_install", "previous_seeded", "pre_upgrade_backup", "archive_switch",
                        "db_role_secrets", "candidate_started", "data_preserved", "runtime_role_attributes",
                        "runtime_role_ddl_refused", "env_marker", "secret_files", "rerun_unchanged",
-                       "restore_pre_upgrade")
+                       "rollback")
 _ASSERTIONS |= set(_UPGRADE_ASSERTIONS)
 _UPGRADE_SUCCESS_CHECKS = Counter({
     ("host", "host_floors"): 2,
@@ -823,8 +823,11 @@ _UPGRADE_SUCCESS_CHECKS = Counter({
     **{("upgrade", assertion): 1 for assertion in _UPGRADE_ASSERTIONS},
     ("privacy", "evidence_safety"): 1,
 })
-# A previous release that already ships the helper prepares its secrets at install.
-_UPGRADE_SUCCESS_CHECKS_PREPARED = _UPGRADE_SUCCESS_CHECKS + Counter({("render", "db_role_secrets"): 1})
+# A previous release that already ships the helper prepares its secrets at
+# install. db-roles-rollback targets the release before the helper, so that
+# lane has no rollback row: the render row marks the rollback not applicable.
+_UPGRADE_SUCCESS_CHECKS_PREPARED = (_UPGRADE_SUCCESS_CHECKS - Counter({("upgrade", "rollback"): 1})
+                                    + Counter({("render", "db_role_secrets"): 1}))
 _UPGRADE_SEED_SQL = (
     "CREATE TABLE IF NOT EXISTS selfhost_upgrade_acceptance (id text PRIMARY KEY); "
     "INSERT INTO selfhost_upgrade_acceptance (id) VALUES ('user-row'), ('server-row'), "
@@ -834,6 +837,15 @@ _UPGRADE_COUNTS_SQL = (
     "(SELECT count(*) FROM messages), (SELECT count(*) FROM selfhost_upgrade_acceptance));")
 _UPGRADE_MIGRATIONS_SQL = "SELECT concat_ws('|', version, dirty) FROM schema_migrations;"
 _BACKUP_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# Rollback to the release before the database roles, as the backup and
+# restore runbook gives it: a NATS volume copy taken with the backup, then
+# db-roles-rollback, the earlier tree, the NATS copy and the earlier restore.
+_UPGRADE_IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}")
+_UPGRADE_NATS_COPY = "nats-data.tar"
+_UPGRADE_NATS_SAVE = f"tar -C /data -cpf /out/{_UPGRADE_NATS_COPY} . && chmod 600 /out/{_UPGRADE_NATS_COPY}"
+_UPGRADE_NATS_LOAD = f"find /data -mindepth 1 -delete && tar -C /data -xpf /in/{_UPGRADE_NATS_COPY}"
+_UPGRADE_ROLLBACK_LINE = "selfhost-db-roles: database emptied and .env restored from .env.pre-db-roles"
+_UPGRADE_RUNTIME_ROLES_SQL = "SELECT count(*) FROM pg_roles WHERE rolname ~ '^concord_(rt|app|admin_rt)_';"
 
 
 def release_key(version: str) -> tuple[int, int, int, int, int]:
@@ -2540,10 +2552,17 @@ class AcceptanceRunner:
 class UpgradeRunner(AcceptanceRunner):
     """Install the previous admitted release, then update it to the candidate (#220).
 
-    The update follows docs/runbooks/selfhost-archive-update.md: back up, copy
+    The update follows docs/runbooks/selfhost-archive-update.md: keep a
+    rollback point (stop, copy the NATS volume, start postgres, back up), copy
     `.env` into the staged tree, stop, down, move the trees, prepare the
     database secrets as root, then `up`, `status` and `health` from the
-    original installation path. The pre-upgrade backup is restored last.
+    original installation path. Restore accepts only same-release archives,
+    so the lane ends with the rollback in docs/runbooks/selfhost-backup-restore.md
+    when the previous release did not ship the database roles: `down`,
+    `db-roles-rollback --confirm`, the previous tree back at the original path,
+    the NATS copy back, the previous release's restore of the pre-upgrade
+    backup, then `health`, the seeded counts, the previous schema version and
+    no runtime roles.
     """
 
     def __init__(self, executor: Any, workspace: Path, evidence_directory: Path,
@@ -2552,7 +2571,12 @@ class UpgradeRunner(AcceptanceRunner):
         self.candidate_identity_path = bundle_identity
         self.candidate_tree = candidate_tree
         self.previous_identity: dict | None = None
+        self.previous_paths: set[str] = set()
         self.backup_archive: Path | None = None
+        self.rendered: dict | None = None
+        self.rollback_root: Path | None = None
+        # The NATS volume, the postgres image and the postgres container.
+        self.rollback_targets: tuple[str, str, str] | None = None
 
     def _run_budget(self) -> int:
         return _UPGRADE_RUN_TIMEOUT
@@ -2579,7 +2603,7 @@ class UpgradeRunner(AcceptanceRunner):
                 or release_key(previous["version"]) >= release_key(candidate["version"])
                 or _DB_ROLES_HELPER not in candidate_paths):
             _fail(code)
-        self.previous_identity = previous
+        self.previous_identity, self.previous_paths = previous, set(previous_paths)
         self.bundle_identity, self.bundle_paths = candidate, previous_paths
         self.candidate_paths = candidate_paths
 
@@ -2613,14 +2637,56 @@ class UpgradeRunner(AcceptanceRunner):
             _fail("UPGRADE_INVALID")
         return rows
 
+    def _rollback_targets(self) -> tuple[str, str, str]:
+        """The NATS volume, postgres image and postgres container of the rendered model.
+
+        Docker must list exactly one volume with this project's and service
+        volume's compose labels, and it must be the rendered name.
+        """
+        project = self._project_name()
+        rendered = self.rendered
+        try:
+            postgres = rendered["services"]["postgres"]
+            image = postgres["image"]
+            container = postgres.get("container_name") or f"{project}-postgres-1"
+            sources = [mount["source"] for mount in rendered["services"]["nats"]["volumes"]
+                       if mount.get("type") == "volume" and mount.get("target") == "/data"]
+            names = [rendered["volumes"][source]["name"] for source in sources]
+        except (AttributeError, KeyError, TypeError):
+            _fail("UPGRADE_INVALID")
+        if (len(sources) != 1 or not isinstance(sources[0], str) or not _VOLUME_RE.fullmatch(sources[0])
+                or not isinstance(names[0], str) or not _VOLUME_RE.fullmatch(names[0])
+                or not isinstance(image, str) or not _UPGRADE_IMAGE_RE.fullmatch(image)
+                or not isinstance(container, str) or not _VOLUME_RE.fullmatch(container)):
+            _fail("UPGRADE_INVALID")
+        listed = self._run(["docker", "volume", "ls", "--quiet",
+                            "--filter", f"label=com.docker.compose.project={project}",
+                            "--filter", f"label=com.docker.compose.volume={sources[0]}"]).stdout.split()
+        if listed != names:
+            _fail("UPGRADE_INVALID")
+        return names[0], image, container
+
     def _backup(self) -> None:
         self._step("pre_upgrade_backup")
         runner_temp = os.environ.get("RUNNER_TEMP", "")
         if not runner_temp:
             _fail("UPGRADE_INVALID")
         backup_root = Path(runner_temp).absolute() / "upgrade-backup"
-        if backup_root.exists() or backup_root.is_symlink():
+        rollback_root = Path(runner_temp).absolute() / "upgrade-rollback"
+        if any(path.exists() or path.is_symlink() for path in (backup_root, rollback_root)):
             _fail("UPGRADE_INVALID")
+        # The rollback point: the backup does not hold NATS, and the previous
+        # media plane does not start on NATS state the candidate wrote.
+        volume, image, container = self._rollback_targets()
+        self._run(["mkdir", "-m", "0700", "--", str(rollback_root)])
+        self._wrapper("stop", timeout=_STOP_TIMEOUT)
+        self._run(["docker", "run", "--rm", "--entrypoint", "sh", "-v", f"{volume}:/data:ro",
+                   "-v", f"{rollback_root}:/out", image, "-c", _UPGRADE_NATS_SAVE],
+                  timeout=_UPGRADE_RESTORE_TIMEOUT)
+        if self._run(["stat", "-c", "%a", "--", str(rollback_root / _UPGRADE_NATS_COPY)]).stdout != "600\n":
+            _fail("UPGRADE_INVALID")
+        self._run(["docker", "start", container])
+        self.rollback_root, self.rollback_targets = rollback_root, (volume, image, container)
         result = self._wrapper("backup", "--out", str(backup_root), "--json", timeout=_UPGRADE_RESTORE_TIMEOUT)
         try:
             report = _unique_json(result.stdout.encode("utf-8"))
@@ -2712,6 +2778,7 @@ class UpgradeRunner(AcceptanceRunner):
         self._step("previous_seeded")
         self._owner_query(_UPGRADE_SEED_SQL)
         before = self._counts()
+        previous_migrations = self._migrations()
         self._record("upgrade", "previous_seeded", "PASS")
         self._backup()
         self._switch()
@@ -2730,16 +2797,46 @@ class UpgradeRunner(AcceptanceRunner):
                 or self._migrations() != migrations):
             _fail("UPGRADE_INVALID")
         self._record("upgrade", "rerun_unchanged", "PASS")
-        self._step("restore_pre_upgrade")
-        if self.backup_archive is None:
+        # db-roles-rollback leads back to the release before the database
+        # roles. A previous release that shipped them has no such rollback,
+        # and its evidence carries no rollback row.
+        if not previous_prepared:
+            self._rollback(before, previous_migrations, migrations)
+
+    def _rollback(self, before: str, previous_migrations: str, candidate_migrations: str) -> None:
+        self._step("rollback")
+        if self.backup_archive is None or self.rollback_root is None or self.rollback_targets is None:
             _fail("UPGRADE_INVALID")
-        # Restore runs as root for every archive and reads the owner secret itself.
-        self._run(["sudo", "-n", "bash", str(self.workspace / "infrastructure/deploy/concord-selfhost"),
-                   "restore", str(self.backup_archive), "--confirm"], timeout=_UPGRADE_RESTORE_TIMEOUT)
+        volume, image, _ = self.rollback_targets
+        install_root, rolled_back = self.workspace, self.candidate_tree
+        prior_root = rolled_back.parent / ("prior-" + install_root.name)
+        self._wrapper("down", timeout=_STOP_TIMEOUT)
+        result = self._wrapper("db-roles-rollback", "--confirm", timeout=_UPGRADE_RESTORE_TIMEOUT)
+        if _UPGRADE_ROLLBACK_LINE not in result.stdout + result.stderr:
+            _fail("UPGRADE_INVALID")
+        if (rolled_back.exists() or rolled_back.is_symlink() or prior_root.is_symlink()
+                or not prior_root.is_dir()):
+            _fail("UPGRADE_INVALID")
+        try:
+            same_device = install_root.stat().st_dev == prior_root.stat().st_dev == rolled_back.parent.stat().st_dev
+        except OSError:
+            same_device = False
+        if not same_device:
+            _fail("UPGRADE_INVALID")
+        self._run(["mv", "-T", "--", str(install_root), str(rolled_back)])
+        self._run(["mv", "-T", "--", str(prior_root), str(install_root)])
+        self.bundle_paths = set(self.previous_paths)
+        self._run(["docker", "run", "--rm", "--entrypoint", "sh", "-v", f"{volume}:/data",
+                   "-v", f"{self.rollback_root}:/in:ro", image, "-c", _UPGRADE_NATS_LOAD],
+                  timeout=_UPGRADE_RESTORE_TIMEOUT)
+        # The previous release restores its own archive as the operator.
+        self._wrapper("restore", str(self.backup_archive), "--confirm", timeout=_UPGRADE_RESTORE_TIMEOUT)
         self._wrapper("health")
-        if self._counts() != before:
+        migrations = self._migrations()
+        if (self._counts() != before or migrations != previous_migrations or migrations == candidate_migrations
+                or self._owner_query(_UPGRADE_RUNTIME_ROLES_SQL) != "0\n"):
             _fail("UPGRADE_INVALID")
-        self._record("upgrade", "restore_pre_upgrade", "PASS")
+        self._record("upgrade", "rollback", "PASS")
 
     def run(self) -> dict:
         started_at = time.monotonic()
@@ -2756,7 +2853,7 @@ class UpgradeRunner(AcceptanceRunner):
             self._project_identity()
             self._project_is_empty()
             self._installer()
-            self._compose_model()
+            self.rendered = self._compose_model()
             self._guarded_preparation()
             self._activate_nginx()
             self._upgrade()

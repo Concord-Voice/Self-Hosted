@@ -4700,6 +4700,7 @@ class _UpgradeTranscriptExecutor:
         self.inputs: list[str | None] = []
         self.keys: list[tuple] = []
         self.switched = False
+        self.rolled_back = False
         self.secrets_ready = False
         self.ups_after_switch = 0
         self.migration_reads = 0
@@ -4725,7 +4726,18 @@ class _UpgradeTranscriptExecutor:
             return ("mv", Path(argv[3]).name, Path(argv[4]).name)
         if argv[:3] == ["sudo", "-n", "stat"]:
             return ("secret-stat",)
-        for marker, name in (("selfhost_acceptance_ddl_probe", "ddl-probe"), ("pg_roles", "role-attributes"),
+        if argv[0] == "mkdir":
+            return ("mkdir",)
+        if argv[0] == "stat":
+            return ("nats-stat",)
+        if argv[:3] == ["docker", "volume", "ls"]:
+            return ("volume-ls",)
+        if argv[:2] == ["docker", "start"]:
+            return ("docker-start", argv[2])
+        if argv[:2] == ["docker", "run"]:
+            return ("nats-save",) if argv[-1] == acceptance._UPGRADE_NATS_SAVE else ("nats-load",)
+        for marker, name in (("selfhost_acceptance_ddl_probe", "ddl-probe"), ("rolname ~", "runtime-roles"),
+                             ("pg_roles", "role-attributes"),
                              ("schema_migrations", "migrations"), ("count(*)", "counts"),
                              ("INSERT INTO selfhost_upgrade_acceptance", "seed")):
             if marker in text:
@@ -4764,8 +4776,26 @@ class _UpgradeTranscriptExecutor:
             if argv[1:3] != ["-T", "--"]:
                 raise AssertionError("tree moves must use mv -T --")
             os.rename(argv[3], argv[4])
-            self.switched = self.switched or argv[4] == str(install)
+            if argv[4] == str(install):
+                self.rolled_back = self.switched
+                self.switched = True
             return self._result()
+        if key == ("mkdir",):
+            if argv != ["mkdir", "-m", "0700", "--", str(self.test.rollback_root)]:
+                raise AssertionError("rollback directory is not created 0700")
+            self.test.rollback_root.mkdir(mode=0o700)
+            return self._result()
+        if key == ("volume-ls",):
+            listed = {"volume-none": "", "volume-two": "concord-selfhost-100_nats-data\nother_nats-data\n"}
+            return self._result(stdout=listed.get(self.variant, "concord-selfhost-100_nats-data\n"))
+        if key == ("nats-stat",):
+            return self._result(stdout="600\n")
+        if key == ("wrapper", "db-roles-rollback", "--confirm"):
+            line = "rollback refused" if self.variant == "rollback-refused" else acceptance._UPGRADE_ROLLBACK_LINE
+            (install / ".env").write_bytes((install / ".env.pre-db-roles").read_bytes())
+            return self._result(0, "", line + "\n")
+        if key == ("runtime-roles",):
+            return self._result(stdout=("1" if self.variant == "roles-left" else "0") + "\n")
         if key[0] == "init-secrets":
             env = install / ".env"
             original = env.read_bytes()
@@ -4781,6 +4811,8 @@ class _UpgradeTranscriptExecutor:
             drift = self.variant == "counts-drift" and self.switched
             return self._result(stdout=("2|1|4|3" if drift else self.COUNTS) + "\n")
         if key == ("migrations",):
+            if not self.switched or self.rolled_back:
+                return self._result(stdout="219|f\n")
             self.migration_reads += 1
             changed = self.variant == "migrations-change" and self.migration_reads > 1
             return self._result(stdout=("222|f" if changed else "221|f") + "\n")
@@ -4792,7 +4824,7 @@ class _UpgradeTranscriptExecutor:
             mode = "440" if self.variant == "secret-mode" else "400"
             return self._result(stdout=f"/etc/concord-db/secrets/owner-password {mode} 70 1\n"
                                        "/etc/concord-db/secrets/owner-pgpass 400 10006 1\n")
-        if key[0] == "sudo-wrapper" and self.variant == "restore-failed":
+        if key == ("wrapper", "restore", "<archive>", "--confirm") and self.variant == "restore-failed":
             return self._result(2, "", "restore refused\n")
         return self._result(stdout="ok\n")
 
@@ -4803,7 +4835,9 @@ class UpgradeAcceptanceTests(unittest.TestCase):
     ARCHIVE = "concord-backup-20261213T000000Z.tar.gz"
     PREVIOUS_ONLY = ("render", "local_only")
     TRANSCRIPT = [
-        ("wrapper", "up"), ("wrapper", "health"), ("seed",), ("counts",),
+        ("wrapper", "up"), ("wrapper", "health"), ("seed",), ("counts",), ("migrations",),
+        ("volume-ls",), ("mkdir",), ("wrapper", "stop"), ("nats-save",), ("nats-stat",),
+        ("docker-start", "concordvoice-postgres"),
         ("wrapper", "backup", "--out", "<backup>", "--json"), ("copy-env",),
         ("wrapper", "stop"), ("wrapper", "down"), ("wrapper", "status", "--json"),
         ("mv", "concord-selfhost-1.0.0", "prior-concord-selfhost-1.0.0"),
@@ -4811,8 +4845,18 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         ("wrapper", "up"), ("init-secrets", "sudo"), ("wrapper", "up"), ("wrapper", "status", "--json"),
         ("wrapper", "health"), ("counts",), ("role-attributes",), ("ddl-probe",), ("secret-stat",),
         ("migrations",), ("wrapper", "up"), ("migrations",),
-        ("sudo-wrapper", "restore", "<archive>", "--confirm"), ("wrapper", "health"), ("counts",),
+        ("wrapper", "down"), ("wrapper", "db-roles-rollback", "--confirm"),
+        ("mv", "concord-selfhost-1.0.0", "concord-selfhost-1.1.0"),
+        ("mv", "prior-concord-selfhost-1.0.0", "concord-selfhost-1.0.0"),
+        ("nats-load",), ("wrapper", "restore", "<archive>", "--confirm"), ("wrapper", "health"),
+        ("migrations",), ("counts",), ("runtime-roles",),
     ]
+    RENDERED = {
+        "services": {"postgres": {"image": "concordvoice-postgres:16-alpine",
+                                  "container_name": "concordvoice-postgres"},
+                     "nats": {"volumes": [{"type": "volume", "source": "nats-data", "target": "/data"}]}},
+        "volumes": {"nats-data": {"name": "concord-selfhost-100_nats-data"}},
+    }
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -4826,6 +4870,7 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         self.evidence = self.run_temp / "evidence"
         self.evidence.mkdir(parents=True, mode=0o700)
         self.backup_root = self.run_temp / "upgrade-backup"
+        self.rollback_root = self.run_temp / "upgrade-rollback"
         common = {"schema": "selfhost-bundle-identity/v2", "acceptance_sha": "e" * 40,
                   "acceptance_run_id": 702, "acceptance_run_attempt": 2, "build_run_attempt": 1,
                   "manifest_sha256": "1" * 64, "sums_sha256": "2" * 64, "sbom_sha256": "3" * 64,
@@ -4871,11 +4916,13 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         def compose_model(runner):
             for assertion in ("port_posture", "coturn_mount", "host_capacity"):
                 runner._record("render", assertion, "PASS")
-            return {}
+            return json.loads(json.dumps(self.RENDERED))
 
         def guarded(runner):
             runner._record("render", "local_only", "PASS")
             runner._record("render", "coturn_mount", "PASS")
+            if acceptance._DB_ROLES_HELPER in runner.bundle_paths:
+                runner._record("render", "db_role_secrets", "PASS")
 
         def nginx(runner):
             runner._record("render", "local_only", "PASS")
@@ -4920,11 +4967,13 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         self.assertEqual(report["previous_build_run_id"], 601)
         self.assertEqual(report["checks"][-1], {"stage": "privacy", "assertion": "evidence_safety",
                                                 "status": "PASS", "code": "OK"})
-        # The upgraded tree sits at the original path; the old one is kept for recovery.
-        self.assertTrue((self.root / "stage" / "prior-concord-selfhost-1.0.0").is_dir())
-        self.assertFalse(self.candidate_tree.exists())
-        restore = self.executor.calls[self.TRANSCRIPT.index(("sudo-wrapper", "restore", "<archive>", "--confirm"))]
-        self.assertEqual(restore[:3], ["sudo", "-n", "bash"])
+        # The rollback puts the previous tree back at the original path and
+        # keeps the candidate tree where it was staged.
+        self.assertFalse((self.root / "stage" / "prior-concord-selfhost-1.0.0").exists())
+        self.assertTrue(self.candidate_tree.is_dir())
+        self.assertTrue((self.install_root / "infrastructure/deploy").is_dir())
+        self.assertEqual(report["checks"][-2], {"stage": "upgrade", "assertion": "rollback",
+                                                "status": "PASS", "code": "OK"})
         init = self.executor.calls[self.TRANSCRIPT.index(("init-secrets", "sudo"))]
         self.assertEqual(init, ["sudo", "-n", "bash",
                                 str(self.install_root / "infrastructure/deploy/selfhost-db-roles.sh"), "init-secrets"])
@@ -4946,11 +4995,79 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         for variant, assertion, code in (("counts-drift", "data_preserved", "UPGRADE_INVALID"),
                                          ("env-no-marker", "env_marker", "UPGRADE_INVALID"),
                                          ("secret-mode", "secret_files", "UPGRADE_INVALID"),
-                                         ("restore-failed", "restore_pre_upgrade", "COMMAND_FAILED")):
+                                         ("restore-failed", "rollback", "COMMAND_FAILED"),
+                                         ("rollback-refused", "rollback", "UPGRADE_INVALID"),
+                                         ("roles-left", "rollback", "UPGRADE_INVALID")):
             with self.subTest(variant=variant):
                 self.setUp()
                 self.executor.variant = variant
                 self.assert_failed_at(assertion, code)
+
+    def test_rollback_point_and_rollback_follow_the_runbook(self):
+        self.run_upgrade()
+        calls = dict(zip(self.executor.keys, self.executor.calls))
+        rollback = str(self.rollback_root)
+        self.assertEqual(calls[("volume-ls",)],
+                         ["docker", "volume", "ls", "--quiet",
+                          "--filter", "label=com.docker.compose.project=concord-selfhost-100",
+                          "--filter", "label=com.docker.compose.volume=nats-data"])
+        self.assertEqual(calls[("nats-save",)],
+                         ["docker", "run", "--rm", "--entrypoint", "sh",
+                          "-v", "concord-selfhost-100_nats-data:/data:ro", "-v", f"{rollback}:/out",
+                          "concordvoice-postgres:16-alpine", "-c",
+                          "tar -C /data -cpf /out/nats-data.tar . && chmod 600 /out/nats-data.tar"])
+        self.assertEqual(calls[("nats-stat",)], ["stat", "-c", "%a", "--", f"{rollback}/nats-data.tar"])
+        self.assertEqual(calls[("docker-start", "concordvoice-postgres")],
+                         ["docker", "start", "concordvoice-postgres"])
+        self.assertEqual(calls[("nats-load",)],
+                         ["docker", "run", "--rm", "--entrypoint", "sh",
+                          "-v", "concord-selfhost-100_nats-data:/data", "-v", f"{rollback}:/in:ro",
+                          "concordvoice-postgres:16-alpine", "-c",
+                          "find /data -mindepth 1 -delete && tar -C /data -xpf /in/nats-data.tar"])
+        wrapper = str(self.install_root / "infrastructure/deploy/concord-selfhost")
+        # The operator runs both; the previous release's restore is not root.
+        self.assertEqual(calls[("wrapper", "db-roles-rollback", "--confirm")],
+                         ["bash", wrapper, "db-roles-rollback", "--confirm"])
+        self.assertEqual(calls[("wrapper", "restore", "<archive>", "--confirm")],
+                         ["bash", wrapper, "restore", str(self.backup_root / self.ARCHIVE), "--confirm"])
+        self.assertNotIn("sudo-wrapper", {key[0] for key in self.executor.keys})
+        # The previous release's tree and `.env` are back at the install path.
+        self.assertFalse((self.install_root / ".env.pre-db-roles").exists())
+        self.assertIn(f"POSTGRES_PASSWORD={self.executor.OWNER}",
+                      (self.install_root / ".env").read_text(encoding="utf-8"))
+
+    def test_rollback_point_fails_closed_without_exactly_one_nats_volume(self):
+        for variant in ("volume-none", "volume-two"):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                self.assert_failed_at("pre_upgrade_backup")
+                self.assertNotIn(("mkdir",), self.executor.keys)
+                self.assertNotIn(("wrapper", "stop"), self.executor.keys)
+        for change in (lambda m: m["volumes"]["nats-data"].update(name="other_nats-data"),
+                       lambda m: m["services"]["nats"].update(volumes=[]),
+                       lambda m: m["services"].pop("postgres")):
+            with self.subTest(change=change):
+                self.setUp()
+                self.RENDERED = json.loads(json.dumps(type(self).RENDERED))
+                change(self.RENDERED)
+                self.assert_failed_at("pre_upgrade_backup")
+                self.assertNotIn(("mkdir",), self.executor.keys)
+
+    def test_previous_release_with_db_roles_has_no_rollback_row(self):
+        self.previous_paths.add(acceptance._DB_ROLES_HELPER)
+        self.executor.secrets_ready = True
+        self.executor.ups_after_switch = 1
+        report = self.run_upgrade()
+        self.assertNotIn(("wrapper", "db-roles-rollback", "--confirm"), self.executor.keys)
+        self.assertEqual(self.executor.keys[-1], ("migrations",))
+        self.assertNotIn(("upgrade", "rollback"), {(r["stage"], r["assertion"]) for r in report["checks"]})
+        self.assertEqual(report, acceptance.validate_upgrade_success(self.record()))
+        # A rollback row in a prepared lane, or none in an unprepared one, is incomplete.
+        extra = json.loads(json.dumps(self.record()))
+        extra["checks"].insert(-1, {"stage": "upgrade", "assertion": "rollback", "status": "PASS", "code": "OK"})
+        with self.assertRaises(acceptance.AcceptanceError):
+            acceptance.validate_upgrade_success(extra)
 
     def test_upgrade_refuses_a_previous_release_that_does_not_sort_below_the_candidate(self):
         for tag in ("v1.1.0", "v1.2.0", "v1.1.1-beta.1", "v2.0.0-beta.1"):
@@ -4983,7 +5100,10 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         self.run_upgrade()
         record = self.record()
         acceptance.validate_upgrade_success(record)
-        for mutate in (lambda r: r["checks"].pop(3), lambda r: r.update(previous_tag="v1.1.0"),
+        for mutate in (lambda r: r["checks"].pop(3), lambda r: r["checks"].pop(-2),
+                       lambda r: r["checks"].insert(-1, {"stage": "render", "assertion": "db_role_secrets",
+                                                         "status": "PASS", "code": "OK"}),
+                       lambda r: r.update(previous_tag="v1.1.0"),
                        lambda r: r.update(previous_bundle_sha256="x"), lambda r: r.pop("previous_source_sha")):
             broken = json.loads(json.dumps(record))
             mutate(broken)
