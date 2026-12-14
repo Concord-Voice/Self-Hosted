@@ -2885,7 +2885,7 @@ voice_enforcement_rollout_retire_slot() (
 # fence keeps refusing it. Removing its container is the way out, so say so.
 voice_enforcement_rollout_unretired_hint() {
   [[ "${ACTIVITY_HISTORY_CONTRACT_MODE:-}" == selfhost ]] || return 0
-  echo "voice-enforcement-rollout: if $1 never finished starting, run 'concord-selfhost down' and then 'concord-selfhost up'; 'down' keeps the volumes" >&2
+  echo "voice-enforcement-rollout: if $1 never finished starting, run '$SCRIPT_DIR/concord-selfhost down' and then '$SCRIPT_DIR/concord-selfhost up'; 'down' keeps the volumes" >&2
 }
 
 # No-mutation retirement preflight (#2272). Stopping a running slot is safe only
