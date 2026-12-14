@@ -109,8 +109,14 @@ out=$(printf '%s' "$data" | jq -r --arg n "$PR" --arg sfx "$suffix" '
        and ($b | test("(?i)(wasn.t|was not|unable to|could not|couldn.t) (able to )?review any files")))
       or any(entries_for(.user.login // "")[] | (.decline_pattern?, .ack_pattern?) | strings; . as $p | $b | test($p; "i"));   # case-insensitive, as dev-lifecycle matches them
   [ .review_comments[]? | select(.in_reply_to_id == null) | .pull_request_review_id ] as $roots |
-  def substantive: .state != "COMMENTED" or ((.body // "") | test("\\S"))
-    or (.id as $i | $i != null and any($roots[]; . == $i));
+  # Copilot files its quota-limit and too-large notices as bodied COMMENTED reviews that
+  # reviewed nothing, so a Copilot COMMENTED review needs a top-level inline comment or its
+  # "reviewed N out of M changed files" body with N >= 1. A rewording reads ZERO, never covered.
+  def substantive: .state != "COMMENTED"
+    or (.id as $i | $i != null and any($roots[]; . == $i))
+    or (if (.user.login // "") == "copilot-pull-request-reviewer[bot]"
+        then (.body // "") | test("reviewed [1-9][0-9]* out of [0-9]+ changed files")
+        else (.body // "") | test("\\S") end);
   if ((.reviews | type) != "array" or (.comments | type) != "array"
       or ((.review_comments // []) | type) != "array" or ((.config.bots // []) | type) != "array") then "BADDATA"
   elif ($h | test("^[0-9a-f]{40}$") | not) then "BADSHA" else

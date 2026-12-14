@@ -35,6 +35,6 @@
   ".codex/agents/ui-designer.toml": "5dd34ad858a5c5b1e40eb3a4698c1dce7d91cbf53461248b78f677591c3d94ac",
   ".codex/agents/ux-designer.toml": "19480e32f7cc3f52e6e905b4412747e2fd2dfc69781ecfc7fec1fcd02f3321b8",
   ".concord-tooling/bootstrap.py": "9918a6d9da97e46a1e34208f5d8983b7265c5fbd43d82c177059da4b733e4356",
-  ".concord-tooling/sources.json": "a6732c69aadf1e567426c58948234d271b079e4375272eb232c22ce976b93236",
+  ".concord-tooling/sources.json": "f93ab3ce71a34371d96a546918b0fb62038e8aa590c90aad6e542a987dfb65a2",
   ".github/agents/code-reviewer.agent.md": "075b1ca1b8bd952db2368cc07df4b7a86fd9da664cf5767d21fd9516de60edce"
 }

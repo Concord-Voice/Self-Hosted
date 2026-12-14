@@ -9,6 +9,7 @@ H=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   # head SHA
 O=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb   # older SHA
 PRJ="{\"head\":{\"sha\":\"$H\"},\"base\":{\"ref\":\"main\",\"repo\":{\"default_branch\":\"main\"}},\"user\":{\"login\":\"dependabot[bot]\"}}"
 CP='copilot-pull-request-reviewer[bot]'
+CPOK='Copilot reviewed 3 out of 3 changed files in this pull request and generated no comments.'
 NOCFG='{}'   # a variable, not "${7:-{\}}": bash 3.2 keeps the backslash
 
 NORC='[]'
@@ -32,13 +33,13 @@ rec() { # rec <poster> <association> <sha> <reviewer> [prefix-before-marker] [ty
   printf '{"user":{"login":"%s","type":"%s"},"author_association":"%s","body":"First-party review\\n%s<!-- cv-review-coverage: sha=%s reviewer=%s suite=/review-pr -->"}' "$1" "${6:-User}" "$2" "${5:-}" "$3" "$4"
 }
 
-run "Copilot review at head counts"                0 "[$(rev "$CP" "$H" COMMENTED NONE Bot)]" '[]' "" "covered: $CP (COMMENTED) (fixture)"
+run "Copilot review at head counts"                0 "[$(rev "$CP" "$H" COMMENTED NONE Bot "$CPOK")]" '[]' "" "covered: $CP (COMMENTED) (fixture)"
 run "insider review at head counts"                0 "[$(rev alice "$H" APPROVED MEMBER)]" '[]' "" "alice (APPROVED)"
 run "changes-requested review at head counts"      0 "[$(rev alice "$H" CHANGES_REQUESTED OWNER)]" '[]' "" "alice (CHANGES_REQUESTED)"
 run "auto-approve workflow does not count"         1 "[$(rev 'github-actions[bot]' "$H" APPROVED NONE Bot)]" '[]'
 run "unlisted bot's review does not count"         1 "[$(rev 'github-advanced-security[bot]' "$H" COMMENTED NONE Bot)]" '[]'
 run "unlisted bot with insider association no"    1 "[$(rev 'auto-approver[bot]' "$H" APPROVED COLLABORATOR Bot)]" '[]'
-run "allowlisted bot with insider association ok"  0 "[$(rev "$CP" "$H" COMMENTED MEMBER Bot)]" '[]'
+run "allowlisted bot with insider association ok"  0 "[$(rev "$CP" "$H" COMMENTED MEMBER Bot "$CPOK")]" '[]'
 run "base-config allowlisted bot counts"           0 "[$(rev 'gitar-bot[bot]' "$H" COMMENTED NONE Bot)]" '[]' "" "gitar-bot[bot]" '{"review_coverage":{"reviewer_bots":["gitar-bot[bot]"]}}'
 run "drive-by user's review does not count"        1 "[$(rev stranger "$H" APPROVED NONE)]" '[]'
 run "past contributor's review does not count"     1 "[$(rev stranger "$H" COMMENTED CONTRIBUTOR)]" '[]'
@@ -68,6 +69,8 @@ run "array-form roster login is matched"           1 "[$(rev ci-alt "$H" APPROVE
 run "non-array .bots roster is UNKNOWN"            2 "[$(rev alice "$H" APPROVED MEMBER)]" '[]' "" "" '{"bots":"ci-machine"}'
 run "match-only roster entry is a bot"             1 "[$(rev scanbot-ci "$H" APPROVED MEMBER)]" '[]' "" "" '{"bots":[{"match":"ScanBot","name":"Scan"}]}'
 run "Copilot could-not-review body does not count" 1 "[$(rev "$CP" "$H" COMMENTED NONE Bot "Copilot wasn't able to review any files in this pull request.")]" '[]'
+run "Copilot quota notice does not count"        1 "[$(rev "$CP" "$H" COMMENTED NONE Bot "Copilot could not review this pull request because you have reached your quota.")]" '[]'
+run "Copilot reviewed 0 files does not count"       1 "[$(rev "$CP" "$H" COMMENTED NONE Bot "Copilot reviewed 0 out of 40 changed files in this pull request.")]" '[]'
 run "human quoting Copilot's refusal still counts" 0 "[$(rev alice "$H" APPROVED MEMBER User "Copilot was not able to review any files, so I reviewed this manually. LGTM.")]" '[]' "" "alice (APPROVED)"
 run "roster decline_pattern body does not count"   1 "[$(rev 'gitar-bot[bot]' "$H" COMMENTED NONE Bot 'Automatic reviews are paused')]" '[]' "" "" '{"bots":[{"login":"gitar-bot[bot]","decline_pattern":"(?i)reviews are paused"}],"review_coverage":{"reviewer_bots":["gitar-bot[bot]"]}}'
 run "roster pattern matches case-insensitively"   1 "[$(rev 'gitar-bot[bot]' "$H" COMMENTED NONE Bot 'Automatic reviews are paused')]" '[]' "" "" '{"bots":[{"login":"gitar-bot[bot]","decline_pattern":"automatic reviews are paused"}],"review_coverage":{"reviewer_bots":["gitar-bot[bot]"]}}'
@@ -93,7 +96,7 @@ fx() {
 fx "empty fixture is UNKNOWN" ''
 fx "fixture without reviews/comments is UNKNOWN" "{\"pr\":$PRJ}"
 fx "two JSON documents is UNKNOWN" "{\"pr\":$PRJ,\"reviews\":[],\"comments\":[]}{\"pr\":$PRJ,\"reviews\":[],\"comments\":[]}"
-fx "stray fixture variable on a real PR is UNKNOWN" "{\"pr\":$PRJ,\"reviews\":[$(rev "$CP" "$H" COMMENTED NONE Bot)],\"comments\":[]}" 7
+fx "stray fixture variable on a real PR is UNKNOWN" "{\"pr\":$PRJ,\"reviews\":[$(rev "$CP" "$H" COMMENTED NONE Bot "$CPOK")],\"comments\":[]}" 7
 out=$("$SCRIPT" 7 'o/r;rm' 2>&1); got=$?
 if [[ "$got" -eq 2 ]]; then echo "  ok   malformed repo argument is UNKNOWN (exit 2)"; pass=$((pass + 1)); else echo "  FAIL malformed repo argument: $got $out"; fail=$((fail + 1)); fi
 
@@ -112,7 +115,7 @@ case "\$*" in
   *"pulls/8/reviews"*) echo '[[$(rev 'evil-bot[bot]' "$H" APPROVED NONE Bot)]]' ;;
   *"issues/8/comments"*|*"pulls/8/comments"*) echo '[[]]' ;;
   *"contents/.claude/repo-config.json?ref=main"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
-  *"pulls/7/reviews"*) echo '[[{"user":{"login":"x","type":"User"},"author_association":"NONE","commit_id":"$O","state":"COMMENTED"}],[$(rev "$CP" "$H" COMMENTED NONE Bot)]]' ;;
+  *"pulls/7/reviews"*) echo '[[{"user":{"login":"x","type":"User"},"author_association":"NONE","commit_id":"$O","state":"COMMENTED"}],[$(rev "$CP" "$H" COMMENTED NONE Bot "$CPOK")]]' ;;
   *"issues/7/comments"*) echo '[[]]' ;;
   *"pulls/7/comments"*) echo '[[]]' ;;
   "api repos/o/r/pulls/7") echo '$PRJ' ;;
