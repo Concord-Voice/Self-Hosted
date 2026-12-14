@@ -1,7 +1,17 @@
 {
   "paths": [
+    ".claude/agents/backend-developer.md",
+    ".claude/agents/code-reviewer.md",
+    ".claude/agents/docs-reviewer.md",
+    ".claude/agents/docs-writer.md",
     ".claude/agents/feedback-analyst.md",
-    ".claude/skills/issue-creation/SKILL.md",
-    ".claude/skills/dev-lifecycle/SKILL.md"
+    ".claude/agents/frontend-developer.md",
+    ".claude/agents/frontend-reviewer.md",
+    ".claude/agents/migration-reviewer.md",
+    ".claude/agents/scope-reviewer.md",
+    ".claude/agents/security-reviewer.md",
+    ".claude/rules/plugin-cache-customization.md",
+    ".claude/skills/dev-lifecycle/SKILL.md",
+    ".claude/skills/issue-creation/SKILL.md"
   ]
 }
