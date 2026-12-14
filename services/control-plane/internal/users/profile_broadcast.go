@@ -2,6 +2,7 @@ package users
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -14,8 +15,8 @@ var errProfileBroadcastUnavailable = errors.New("profile audience: hub unavailab
 
 // profileUpdateRecipients resolves one current relationship snapshot; privacy
 // settings for discovery and presence do not grant a profile-update subscription.
-func (h *Handler) profileUpdateRecipients(ctx context.Context, userID string) (recipients []uuid.UUID, err error) {
-	rows, err := h.db.QueryContext(ctx, `
+func profileUpdateRecipients(ctx context.Context, db *sql.DB, userID string) (recipients []uuid.UUID, err error) {
+	rows, err := db.QueryContext(ctx, `
 		WITH profile_recipients AS (
 			SELECT $1::uuid AS user_id
 			UNION
@@ -62,8 +63,15 @@ func (h *Handler) profileUpdateRecipients(ctx context.Context, userID string) (r
 	return recipients, nil
 }
 
-func (h *Handler) broadcastProfileUpdate(ctx context.Context, user *models.User) error {
-	recipients, err := h.profileUpdateRecipients(ctx, user.ID)
+// BroadcastProfileUpdate emits a full, schema-valid profile_updated event to
+// the user's current blocked-pair-filtered relationship audience (including
+// explicit "server_tag": null when cleared or suppressed). Safe no-op when hub
+// or user is nil.
+func BroadcastProfileUpdate(ctx context.Context, db *sql.DB, hub *websocket.Hub, user *models.User) error {
+	if hub == nil || db == nil || user == nil {
+		return nil
+	}
+	recipients, err := profileUpdateRecipients(ctx, db, user.ID)
 	if err != nil {
 		return err
 	}
@@ -76,10 +84,11 @@ func (h *Handler) broadcastProfileUpdate(ctx context.Context, user *models.User)
 			"avatar_url":       user.AvatarURL,
 			"header_image_url": user.HeaderImageURL,
 			"color_scheme":     user.ColorScheme,
+			"server_tag":       user.ServerTag,
 		},
 	}
 	for _, recipient := range recipients {
-		if !h.hub.BroadcastToUserContext(ctx, recipient, message) {
+		if !hub.BroadcastToUserContext(ctx, recipient, message) {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("profile audience: enqueue recipient: %w", err)
 			}
@@ -87,4 +96,8 @@ func (h *Handler) broadcastProfileUpdate(ctx context.Context, user *models.User)
 		}
 	}
 	return nil
+}
+
+func (h *Handler) broadcastProfileUpdate(ctx context.Context, user *models.User) error {
+	return BroadcastProfileUpdate(ctx, h.db, h.hub, user)
 }

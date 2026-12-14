@@ -29,6 +29,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -814,7 +815,7 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 		return
 	}
 
-	server, returnedTag, mediaKeysToDelete, err := h.updateServerGated(c, serverUpdateInput{
+	res, err := h.updateServerGated(c, serverUpdateInput{
 		serverID:          serverID,
 		serverUUID:        serverUUID,
 		userID:            userID,
@@ -833,15 +834,16 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 	}
 
 	// Clean up orphaned media objects from storage after successful DB update
-	for _, key := range mediaKeysToDelete {
+	for _, key := range res.mediaKeysToDelete {
 		if err := media.CleanupObject(c.Request.Context(), h.db, h.store, key); err != nil {
 			h.log.Warn("Server media cleanup incomplete")
 		}
 	}
 
+	server := res.server
 	h.log.Info("Server updated", "server_id", serverID, "user_id", userID)
 	server.ServerTier = serverTier
-	server.ServerTag = servertag.FilterForTier(serverTier, returnedTag)
+	server.ServerTag = servertag.FilterForTier(serverTier, res.returnedTag)
 
 	// Broadcast update to server subscribers so members see changes in real time
 	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
@@ -855,6 +857,8 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 			"server_tag":             server.ServerTag,
 		},
 	})
+
+	h.fanoutServerTagUpdatePostCommit(c.Request.Context(), serverID, parsedTag.action, res.prevTag, server.ServerTag)
 
 	c.JSON(http.StatusOK, gin.H{
 		"server": server,
@@ -1113,6 +1117,7 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 	if outcome.committed {
 		mfaenforce.Settle(ctx, h.log, outcome.confirmation, budget, stepup.GraceStore{}, stepup.GraceRead{}, userID)
 		h.reconcileServerDeleteAudience(ctx, outcome.affected, outcome.oversized)
+		h.clearServerTagWearersPostCommit(ctx, serverID)
 		h.log.Info("Server deleted", "server_id", serverID, "user_id", userID)
 		h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
 			Type: "server_deleted",
@@ -1604,6 +1609,139 @@ func (h *Handler) disconnectServerAudience(ctx context.Context, members []uuid.U
 		h.log.Error("Server delete presence disconnect failed", "failure_class", "delivery")
 	}
 	h.log.Info("Server delete presence reconciled", "member_count", len(members))
+}
+
+const (
+	maxTagWearerFanout     = 500
+	tagWearerFanoutTimeout = 2 * time.Second
+)
+
+func (h *Handler) fanoutServerTagUpdatePostCommit(
+	ctx context.Context, serverID string, action serverTagAction, prevTag servertag.RawTag, newTag *models.ServerTag,
+) {
+	if !prevTag.HasCompleteTuple() {
+		return
+	}
+	if action == serverTagClear {
+		h.clearServerTagWearersPostCommit(ctx, serverID)
+		return
+	}
+	if action == serverTagSet && newTag != nil && !servertag.EqualNormalized(prevTag.Text, prevTag.Icon, prevTag.Color, *newTag) {
+		h.broadcastEditedServerTagWearersPostCommit(ctx, serverID, newTag)
+	}
+}
+
+func (h *Handler) clearServerTagWearersPostCommit(ctx context.Context, serverID string) {
+	fanoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tagWearerFanoutTimeout)
+	defer cancel()
+
+	wearers, truncated, err := h.clearAndFetchServerTagWearers(fanoutCtx, serverID)
+	if err != nil {
+		h.log.Warn("Server tag clear wearer cleanup failed", "failure_class", tagFanoutFailureClass(err))
+		return
+	}
+	if truncated {
+		h.log.Warn("Server tag clear wearer fanout truncated", "failure_class", "fanout_truncated")
+	}
+	h.emitWearerProfileUpdates(fanoutCtx, wearers)
+}
+
+func (h *Handler) clearAndFetchServerTagWearers(ctx context.Context, serverID string) ([]models.User, bool, error) {
+	rows, err := h.db.QueryContext(ctx, `
+		WITH cleared AS (
+			UPDATE users
+			SET badge_server_id = NULL
+			WHERE badge_server_id = $1
+			RETURNING id, username, display_name, avatar_url, header_image_url, color_scheme
+		)
+		SELECT id, username, display_name, avatar_url, header_image_url, color_scheme
+		FROM cleared
+		LIMIT $2
+	`, serverID, maxTagWearerFanout+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanBoundedWearers(rows, nil)
+}
+
+func (h *Handler) broadcastEditedServerTagWearersPostCommit(ctx context.Context, serverID string, newTag *models.ServerTag) {
+	if h.hub == nil || newTag == nil {
+		return
+	}
+	fanoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tagWearerFanoutTimeout)
+	defer cancel()
+
+	wearers, truncated, err := h.fetchEditedServerTagWearers(fanoutCtx, serverID, newTag)
+	if err != nil {
+		h.log.Warn("Server tag edit wearer query failed", "failure_class", tagFanoutFailureClass(err))
+		return
+	}
+	if truncated {
+		h.log.Warn("Server tag edit wearer fanout truncated", "failure_class", "fanout_truncated")
+	}
+	h.emitWearerProfileUpdates(fanoutCtx, wearers)
+}
+
+func (h *Handler) fetchEditedServerTagWearers(ctx context.Context, serverID string, newTag *models.ServerTag) ([]models.User, bool, error) {
+	rows, err := h.db.QueryContext(ctx, `
+		SELECT u.id, u.username, u.display_name, u.avatar_url, u.header_image_url, u.color_scheme
+		FROM users u
+		JOIN server_members sm ON sm.user_id = u.id AND sm.server_id = u.badge_server_id
+		WHERE u.badge_server_id = $1
+		LIMIT $2
+	`, serverID, maxTagWearerFanout+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanBoundedWearers(rows, newTag)
+}
+
+func scanBoundedWearers(rows *sql.Rows, tag *models.ServerTag) ([]models.User, bool, error) {
+	wearers := make([]models.User, 0, 16)
+	truncated := false
+	for rows.Next() {
+		if len(wearers) >= maxTagWearerFanout {
+			truncated = true
+			break
+		}
+		var u models.User
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.AvatarURL, &u.HeaderImageURL, &u.ColorScheme); err != nil {
+			return nil, false, err
+		}
+		u.ServerTag = tag
+		wearers = append(wearers, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return wearers, truncated, nil
+}
+
+func (h *Handler) emitWearerProfileUpdates(ctx context.Context, wearers []models.User) {
+	if h.hub == nil || len(wearers) == 0 {
+		return
+	}
+	for i := range wearers {
+		if ctx.Err() != nil {
+			h.log.Warn("Server tag wearer fanout timed out", "failure_class", "timeout")
+			return
+		}
+		if err := users.BroadcastProfileUpdate(ctx, h.db, h.hub, &wearers[i]); err != nil {
+			h.log.Warn("Server tag wearer profile broadcast failed", "failure_class", tagFanoutFailureClass(err))
+			if errors.Is(err, context.DeadlineExceeded) {
+				return
+			}
+		}
+	}
+}
+
+func tagFanoutFailureClass(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "database"
 }
 
 // GetMutualServers returns the servers the caller and the named user are BOTH
