@@ -26,14 +26,14 @@ import (
 )
 
 // The schema a self-host install ran before the runtime roles existed.
-const roleUpgradePreviousVersion = 216
+const roleUpgradePreviousVersion = 228
 
 // scramVerifierScript is resolved at package init, before any test changes
 // directory.
 var scramVerifierScript, _ = filepath.Abs(filepath.Join("..", "..", "..", "..", "infrastructure", "deploy", "selfhost-scram-verifier.py"))
 
 // upgradeDB creates a scratch database for the upgrade test and removes it,
-// and the roles 000220 creates for it, at cleanup.
+// and the roles 000229 creates for it, at cleanup.
 func upgradeDB(t *testing.T) (owner *sql.DB, ownerURL *url.URL, name string) {
 	t.Helper()
 	testdb.SetupTestDB(t)
@@ -142,7 +142,7 @@ func schemaMigrations(t *testing.T, db *sql.DB) (version int64, dirty bool) {
 }
 
 // TestRoleUpgrade_FromPreviousSchema upgrades a seeded database from the
-// schema before 000220, as the self-host update does: apply as the owner, run
+// schema before 000229, as the self-host update does: apply as the owner, run
 // the ensure step, then connect as the runtime login role.
 func TestRoleUpgrade_FromPreviousSchema(t *testing.T) {
 	owner, ownerURL, name := upgradeDB(t)

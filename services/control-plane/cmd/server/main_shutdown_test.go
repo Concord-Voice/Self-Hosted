@@ -320,7 +320,7 @@ func TestOpenAdminOpsMetricsReaderIntegration(t *testing.T) {
 		t.Fatalf("create operations metrics reader role: %v", err)
 	}
 	// The isolated reader database holds only 000086 and 000088: install the
-	// reader wrappers exactly as 000220 and 000221 write them.
+	// reader wrappers exactly as 000229 and 000230 write them.
 	if _, err := db.Exec(serverOpsMetricsReaderWrappers(t)); err != nil {
 		t.Fatalf("create operations metrics reader wrappers: %v", err)
 	}
@@ -373,7 +373,7 @@ func serverOpsMetricsMigration(t *testing.T, name string) string {
 }
 
 // serverOpsMetricsReaderWrappers returns the reader wrapper definitions as
-// 000220 and 000221 write them (000221 replaces enable and adds renew), with
+// 000229 and 000230 write them (000230 replaces enable and adds renew), with
 // EXECUTE taken from PUBLIC.
 func serverOpsMetricsReaderWrappers(t *testing.T) string {
 	t.Helper()
@@ -388,10 +388,10 @@ func serverOpsMetricsReaderWrappers(t *testing.T) string {
 		}
 		return text[start : start+end]
 	}
-	return cut(serverOpsMetricsMigration(t, "000220_cp_runtime_role.up.sql"),
+	return cut(serverOpsMetricsMigration(t, "000229_cp_runtime_role.up.sql"),
 		"CREATE OR REPLACE FUNCTION public.concord_rt_ops_reader_disable()",
 		"REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_disable()") +
-		cut(serverOpsMetricsMigration(t, "000221_cp_runtime_reach_hardening.up.sql"),
+		cut(serverOpsMetricsMigration(t, "000230_cp_runtime_reach_hardening.up.sql"),
 			"CREATE OR REPLACE FUNCTION public.concord_rt_ops_reader_enable()",
 			"REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_renew()") + `
 REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_disable(), public.concord_rt_ops_reader_enable(),

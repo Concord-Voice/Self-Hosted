@@ -86,6 +86,15 @@ func TestReport_PendingRowsExitNonZero(t *testing.T) {
 	assert.Contains(t, errOut.String(), "do not retire the old key until this is 0")
 }
 
+func TestReportPhone_LiveCandidateBlocksKeyRetirement(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := reportPhone(mfa.PhoneRekeyResult{SchemaAvailable: true, Pending: 1, CandidatePending: 1}, false, 2, &out, &errOut)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, errOut.String(), "0 active factor(s) and 1 live enrollment/replacement candidate(s)")
+	assert.Contains(t, errOut.String(), "Wait for candidates to complete or expire")
+	assert.Contains(t, errOut.String(), "Retain the old key until both counts are zero")
+}
+
 func TestReport_FailedRowsCountedInPending(t *testing.T) {
 	var out, errOut bytes.Buffer
 	res := mfa.RekeyResult{

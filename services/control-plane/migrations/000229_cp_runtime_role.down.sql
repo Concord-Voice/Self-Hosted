@@ -1,4 +1,4 @@
--- 000220 down: drop the wrappers and default privileges and revoke the runtime
+-- 000229 down: drop the wrappers and default privileges and revoke the runtime
 -- grants. The roles are per database (concord_rt_<md5>, concord_app_<md5>,
 -- concord_admin_rt_<md5>), and each is dropped only when runtime_role_registry
 -- records it with the same oid and no other database depends on it. The

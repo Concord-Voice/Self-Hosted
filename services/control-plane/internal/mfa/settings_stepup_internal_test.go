@@ -971,7 +971,7 @@ func TestSyncMFAFlags_FailsClosed(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = tx.Rollback() })
 
-		err = syncMFAFlagsTx(ctx, tx, "iu-fault-user-a", emailSmsState{known: true})
+		err = (&Handler{}).syncMFAFlagsTx(ctx, tx, "iu-fault-user-a", emailSmsState{known: true})
 
 		assert.Error(t, err, "an inline factor read error must be reported, not swallowed")
 		assert.Zero(t, atomic.LoadInt32(&execCalls), "a failed factor read must write nothing")
@@ -987,7 +987,7 @@ func TestSyncMFAFlags_FailsClosed(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = tx.Rollback() })
 
-		require.NoError(t, syncMFAFlagsTx(ctx, tx, "iu-fault-user-b", emailSmsState{known: true}))
+		require.NoError(t, (&Handler{}).syncMFAFlagsTx(ctx, tx, "iu-fault-user-b", emailSmsState{known: true}))
 		assert.Equal(t, int32(1), atomic.LoadInt32(&execCalls))
 	})
 

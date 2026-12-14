@@ -10,7 +10,7 @@ import (
 )
 
 // RuntimeRoleNames returns the NOLOGIN runtime group and the login role that
-// migration 000220 creates for the database dbName. Both end in the lowercase
+// migration 000229 creates for the database dbName. Both end in the lowercase
 // hex md5 of the database name, the value of PostgreSQL's
 // md5(current_database()).
 func RuntimeRoleNames(dbName string) (group, login string) {

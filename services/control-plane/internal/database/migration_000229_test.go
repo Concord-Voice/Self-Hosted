@@ -12,7 +12,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
-// Migration 000220: the control-plane runtime roles, named per database
+// Migration 000229: the control-plane runtime roles, named per database
 // (RuntimeRoleNames). The tests write the short names concord_rt (the NOLOGIN
 // group that holds every runtime grant) and concord_app (the login identity, a
 // member of it); the helpers replace them with the derived names. The migration never sets LOGIN or a password.
@@ -31,7 +31,7 @@ type m220Env struct {
 	rt    string // the runtime group for the test database
 	app   string // the login role for the test database
 	adm   string // the audit role for the test database
-	later string // 000221's down, run first so 000220's down sees its own state
+	later string // 000230's down, run first so 000229's down sees its own state
 }
 
 // m220RoleToken matches the short names the tests write, concord_rt and
@@ -81,10 +81,10 @@ func (e *m220Env) record(role string) {
 
 func m220Read(t *testing.T, direction string) string {
 	t.Helper()
-	return migrationReadFile(t, "../../migrations/000220_cp_runtime_role."+direction+".sql")
+	return migrationReadFile(t, "../../migrations/000229_cp_runtime_role."+direction+".sql")
 }
 
-// newM220 leaves the transaction on a freshly applied 000220.
+// newM220 leaves the transaction on a freshly applied 000229.
 func newM220(t *testing.T) *m220Env {
 	t.Helper()
 	e := newM220Raw(t)
@@ -103,7 +103,7 @@ func newM220Raw(t *testing.T) *m220Env {
 	var dbName string
 	require.NoError(t, tx.QueryRow(`SELECT current_database()`).Scan(&dbName))
 	rt, app := database.RuntimeRoleNames(dbName)
-	later := migrationReadFile(t, "../../migrations/000221_cp_runtime_reach_hardening.down.sql")
+	later := migrationReadFile(t, "../../migrations/000230_cp_runtime_reach_hardening.down.sql")
 	return &m220Env{t: t, db: db, tx: tx, upSQL: upSQL, dnSQL: dnSQL, rt: rt, app: app, later: later,
 		adm: "concord_admin_rt_" + rt[len("concord_rt_"):]}
 }
@@ -116,7 +116,7 @@ func (e *m220Env) exec(q string, args ...any) {
 
 func (e *m220Env) up() { e.t.Helper(); e.exec(e.upSQL) }
 
-// down undoes 000221 and then 000220: the database under test is migrated
+// down undoes 000230 and then 000229: the database under test is migrated
 // to the latest version.
 func (e *m220Env) down() { e.t.Helper(); e.exec(e.later); e.exec(e.dnSQL) }
 
@@ -181,7 +181,7 @@ func (e *m220Env) setTestLogin() {
 	END $$`)
 }
 
-func TestMigration000220_RoleAttributes(t *testing.T) {
+func TestMigration000229_RoleAttributes(t *testing.T) {
 	e := newM220(t)
 	// SetupTestDB gives the runtime login role LOGIN for the pool it hands out; the
 	// migration under test leaves it NOLOGIN, so reset it inside this rolled-back
@@ -200,7 +200,7 @@ func TestMigration000220_RoleAttributes(t *testing.T) {
 	}
 }
 
-func TestMigration000220_Memberships(t *testing.T) {
+func TestMigration000229_Memberships(t *testing.T) {
 	e := newM220(t)
 	type edge struct {
 		member, role         string
@@ -230,7 +230,7 @@ func TestMigration000220_Memberships(t *testing.T) {
 		"the cluster-wide 000077 role reaches every database's admin tables")
 }
 
-func TestMigration000220_RuntimeCannotCreateTable(t *testing.T) {
+func TestMigration000229_RuntimeCannotCreateTable(t *testing.T) {
 	e := newM220(t)
 	e.runtimeRefuses("42501", `CREATE TABLE m220_probe (x int)`)
 	e.runtimeRefuses("42501", `CREATE TABLE public.m220_probe (x int)`)
@@ -239,7 +239,7 @@ func TestMigration000220_RuntimeCannotCreateTable(t *testing.T) {
 	assert.False(t, e.boolOf(`SELECT has_database_privilege('concord_app', current_database(), 'CREATE')`))
 }
 
-func TestMigration000220_RuntimeOwnsNothing(t *testing.T) {
+func TestMigration000229_RuntimeOwnsNothing(t *testing.T) {
 	e := newM220(t)
 	assert.Zero(t, e.intOf(`SELECT count(*) FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
 		WHERE r.rolname IN ('concord_app', 'concord_rt')`))
@@ -247,7 +247,7 @@ func TestMigration000220_RuntimeOwnsNothing(t *testing.T) {
 		WHERE r.rolname IN ('concord_app', 'concord_rt')`))
 }
 
-func TestMigration000220_ReadWriteSample(t *testing.T) {
+func TestMigration000229_ReadWriteSample(t *testing.T) {
 	e := newM220Raw(t)
 	user := testhelpers.CreateUser(t, e.db)
 	e.down()
@@ -260,7 +260,7 @@ func TestMigration000220_ReadWriteSample(t *testing.T) {
 	})
 }
 
-func TestMigration000220_CarveOuts(t *testing.T) {
+func TestMigration000229_CarveOuts(t *testing.T) {
 	e := newM220(t)
 	e.runtimeRefuses("42501", `INSERT INTO schema_migrations (version, dirty) VALUES (1, false)`)
 	e.runtimeRefuses("42501", `UPDATE schema_migrations SET dirty = false`)
@@ -283,7 +283,7 @@ func TestMigration000220_CarveOuts(t *testing.T) {
 
 // Tables whose rules come from triggers need no carve-out: the runtime owns
 // nothing, so it can neither disable a trigger nor skip it by replica mode.
-func TestMigration000220_TriggerGuardedTables(t *testing.T) {
+func TestMigration000229_TriggerGuardedTables(t *testing.T) {
 	e := newM220(t)
 	rows, err := e.query(`SELECT c.relname, tg.tgname
 		FROM pg_trigger tg
@@ -312,14 +312,14 @@ func TestMigration000220_TriggerGuardedTables(t *testing.T) {
 	e.runtimeRefuses("42501", `SET session_replication_role = replica`)
 }
 
-func TestMigration000220_LargeObjects(t *testing.T) {
+func TestMigration000229_LargeObjects(t *testing.T) {
 	e := newM220(t)
 	e.runtimeRefuses("42501", `SELECT lo_creat(-1)`)
 	e.runtimeRefuses("42501", `SELECT lo_create(0)`)
 	e.runtimeRefuses("42501", `SELECT lo_from_bytea(0, '\x00'::bytea)`)
 }
 
-func TestMigration000220_Idempotent(t *testing.T) {
+func TestMigration000229_Idempotent(t *testing.T) {
 	e := newM220(t)
 	e.up()
 	e.down()
@@ -334,7 +334,7 @@ func TestMigration000220_Idempotent(t *testing.T) {
 	}
 }
 
-func TestMigration000220_RerunKeepsLogin(t *testing.T) {
+func TestMigration000229_RerunKeepsLogin(t *testing.T) {
 	e := newM220(t)
 	e.setTestLogin()
 	var before string
@@ -347,7 +347,7 @@ func TestMigration000220_RerunKeepsLogin(t *testing.T) {
 	assert.True(t, e.boolOf(`SELECT rolvaliduntil = '2100-01-01 00:00:00+00' FROM pg_roles WHERE rolname = 'concord_app'`))
 }
 
-func TestMigration000220_ReachRefusal(t *testing.T) {
+func TestMigration000229_ReachRefusal(t *testing.T) {
 	e := newM220(t)
 	e.exec(`GRANT pg_read_server_files TO concord_rt`)
 	e.refuse("55000", e.upSQL)
@@ -374,7 +374,7 @@ func TestMigration000220_ReachRefusal(t *testing.T) {
 	assert.False(t, e.boolOf(`SELECT rolcreatedb FROM pg_roles WHERE rolname = 'concord_adm'`))
 }
 
-func TestMigration000220_DownKeepsLoginRole(t *testing.T) {
+func TestMigration000229_DownKeepsLoginRole(t *testing.T) {
 	e := newM220(t)
 	e.setTestLogin()
 	e.down()
@@ -387,7 +387,7 @@ func TestMigration000220_DownKeepsLoginRole(t *testing.T) {
 	assert.False(t, e.boolOf(`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('concord_app', 'concord_rt'))`))
 }
 
-func TestMigration000220_Wrappers(t *testing.T) {
+func TestMigration000229_Wrappers(t *testing.T) {
 	e := newM220(t)
 	rows, err := e.query(`SELECT p.proname, p.prosecdef, r.rolname, COALESCE(p.proconfig, '{}')::text,
 			has_function_privilege('public', p.oid, 'EXECUTE'),
@@ -421,7 +421,7 @@ func quoteIdent(s string) string {
 // Only the two expected edges may name the runtime roles: no other member of
 // concord_rt or concord_app, and no member of concord_admin_rt beyond
 // concord_rt and the owner that 000077 granted it to.
-func TestMigration000220_MembershipGrantees(t *testing.T) {
+func TestMigration000229_MembershipGrantees(t *testing.T) {
 	for _, grant := range []string{"concord_rt", "concord_app", "concord_adm"} {
 		t.Run(grant, func(t *testing.T) {
 			e := newM220(t)
@@ -455,7 +455,7 @@ var m220OwnerOnlyTables = []string{
 	"schema_migrations",
 }
 
-func TestMigration000220_OwnerOnlyTables(t *testing.T) {
+func TestMigration000229_OwnerOnlyTables(t *testing.T) {
 	e := newM220(t)
 	for _, table := range m220OwnerOnlyTables {
 		t.Run(table, func(t *testing.T) {
@@ -477,7 +477,7 @@ func TestMigration000220_OwnerOnlyTables(t *testing.T) {
 
 // The runtime still sends messages: the quota charge trigger writes its
 // counters with the owner's rights.
-func TestMigration000220_RuntimeChargesQuota(t *testing.T) {
+func TestMigration000229_RuntimeChargesQuota(t *testing.T) {
 	e := newM220Raw(t)
 	_, _, channelID, userID, conversationID := migration000206Fixture(t, e.db)
 	e.down()
@@ -495,7 +495,7 @@ func TestMigration000220_RuntimeChargesQuota(t *testing.T) {
 
 // The roles are per database: their names come from the database name, and
 // RuntimeRoleNames gives the same names the migration created.
-func TestMigration000220_NamesArePerDatabase(t *testing.T) {
+func TestMigration000229_NamesArePerDatabase(t *testing.T) {
 	e := newM220(t)
 	assert.True(t, e.boolOf(`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, e.rt))
 	assert.True(t, e.boolOf(`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, e.app))
@@ -508,7 +508,7 @@ func TestMigration000220_NamesArePerDatabase(t *testing.T) {
 
 // A role with a derived name is adopted only when the owner-only registry
 // records it with the same oid. A comment proves nothing.
-func TestMigration000220_AdoptsOnlyRecordedRoles(t *testing.T) {
+func TestMigration000229_AdoptsOnlyRecordedRoles(t *testing.T) {
 	for _, role := range []string{"concord_rt", "concord_app", "concord_adm"} {
 		t.Run(role, func(t *testing.T) {
 			e := newM220(t)
@@ -526,7 +526,7 @@ func TestMigration000220_AdoptsOnlyRecordedRoles(t *testing.T) {
 }
 
 // The runtime roles hold no privilege on another database.
-func TestMigration000220_NoPeerDatabaseGrant(t *testing.T) {
+func TestMigration000229_NoPeerDatabaseGrant(t *testing.T) {
 	for _, role := range []string{"concord_rt", "concord_app"} {
 		t.Run(role, func(t *testing.T) {
 			e := newM220(t)
@@ -542,7 +542,7 @@ func TestMigration000220_NoPeerDatabaseGrant(t *testing.T) {
 // not even another database's correctly marked runtime group: a peer runtime
 // that could SET it, and connect here through PUBLIC's CONNECT, would write
 // this database's admin tables.
-func TestMigration000220_AuditRoleRefusesPeerMembers(t *testing.T) {
+func TestMigration000229_AuditRoleRefusesPeerMembers(t *testing.T) {
 	peer, peerApp := database.RuntimeRoleNames("m220_peer_db")
 	cases := []struct{ name, role string }{
 		{"peer runtime group", peer},
@@ -560,7 +560,7 @@ func TestMigration000220_AuditRoleRefusesPeerMembers(t *testing.T) {
 
 // Under the audit role the runtime appends to admin_audit_log and cannot
 // rewrite it, as under 000077's role.
-func TestMigration000220_AuditRoleIsAppendOnly(t *testing.T) {
+func TestMigration000229_AuditRoleIsAppendOnly(t *testing.T) {
 	e := newM220(t)
 	assert.True(t, e.boolOf(`SELECT has_table_privilege('concord_adm', 'admin_audit_log', 'INSERT')`))
 	assert.False(t, e.boolOf(`SELECT has_table_privilege('concord_adm', 'admin_audit_log', 'UPDATE')`))

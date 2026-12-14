@@ -107,6 +107,7 @@ var agInventory = map[string]map[string]agColumn{
 		"email_enrolled_at":          {Class: agNonMaterial, Change: agLaterTS},
 		"password_enrol_class":       {Class: agNonMaterial, Change: `3`},
 		"email_enrol_class":          {Class: agNonMaterial, Change: `3`},
+		"badge_server_id":            {Class: agNonMaterial, Change: `gen_random_uuid()`},
 	},
 	"user_mfa_totp": agMerge(agFactorCommon(), map[string]agColumn{
 		"user_id":           {Class: agMaterial, Change: `$2`},

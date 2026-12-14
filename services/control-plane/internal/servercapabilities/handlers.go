@@ -77,12 +77,25 @@ type ServerInfo struct {
 
 // AuthInfo advertises auth options so the client renders the right login form.
 type AuthInfo struct {
-	EmailVerificationRequired bool     `json:"emailVerificationRequired"`
-	MFAEnabled                bool     `json:"mfaEnabled"`
-	MFAMethods                []string `json:"mfaMethods"`
-	OAuthProviders            []string `json:"oauthProviders"`
-	LDAPEnabled               bool     `json:"ldapEnabled"`
-	SAMLEnabled               bool     `json:"samlEnabled"`
+	EmailVerificationRequired bool          `json:"emailVerificationRequired"`
+	MFAEnabled                bool          `json:"mfaEnabled"`
+	MFAMethods                []string      `json:"mfaMethods"`
+	OAuthProviders            []string      `json:"oauthProviders"`
+	LDAPEnabled               bool          `json:"ldapEnabled"`
+	SAMLEnabled               bool          `json:"samlEnabled"`
+	PhoneMFA                  *PhoneMFAInfo `json:"phoneMfa,omitempty"`
+}
+
+// PhoneMFAInfo exposes only delivery choices and legal disclosure material.
+// Provider identities and credentials remain server-only.
+type PhoneMFAInfo struct {
+	Enabled              bool     `json:"enabled"`
+	Routes               []string `json:"routes"`
+	ConsentVersion       string   `json:"consentVersion"`
+	ConsentRetentionDays int      `json:"consentRetentionDays"`
+	TermsURL             string   `json:"termsUrl"`
+	PrivacyURL           string   `json:"privacyUrl"`
+	RecoverySupported    bool     `json:"recoverySupported"`
 }
 
 // FeaturesInfo advertises the feature surface the client clamps to.
@@ -115,6 +128,9 @@ type FeaturesInfo struct {
 	// ChunkedAttachmentUpload gives: a server without the gates says false
 	// rather than leaving the client to infer it from a missing key.
 	MFAEnforcedDangerousActions bool `json:"mfaEnforcedDangerousActions"`
+	// Whether server tags (#2477) are supported on this build. Always true;
+	// NOT omitempty, matching sibling feature capability booleans.
+	ServerTagsSupported bool `json:"serverTagsSupported"`
 }
 
 // Response is the payload for GET /api/v1/server/capabilities. The schema is
@@ -187,8 +203,20 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			PurgeKeepsPinned:                true,
 			ExpirationPinnedPolicySupported: true,
 			MFAEnforcedDangerousActions:     h.mfaEnforcedDangerousActions,
+			ServerTagsSupported:             true,
 		},
 		PolicyVersion: policyVersion,
+	}
+	if h.cfg.PhoneMFA.Available() {
+		resp.Auth.PhoneMFA = &PhoneMFAInfo{
+			Enabled:              true,
+			Routes:               phoneMFARoutes(h.cfg.PhoneMFA.PublicRoutes()),
+			ConsentVersion:       h.cfg.PhoneMFA.ConsentVersion,
+			ConsentRetentionDays: h.cfg.PhoneMFA.ConsentRetentionDays,
+			TermsURL:             h.cfg.PhoneMFA.TermsURL,
+			PrivacyURL:           h.cfg.PhoneMFA.PrivacyURL,
+			RecoverySupported:    true,
+		}
 	}
 	if h.chunkedAttachmentUpload {
 		// Route reachability is the outer gate. v3 additionally requires the

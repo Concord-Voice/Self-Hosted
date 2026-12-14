@@ -356,9 +356,9 @@ selfhost_cp_migrate_and_ensure() {
   _dbroles_log "login updated"
 }
 
-# selfhost_db_roles_rollback ENV_FILE — prepare a database that 000220-000221
+# selfhost_db_roles_rollback ENV_FILE — prepare a database that 000229-000230
 # reached for the release before them. A pg_restore --clean cannot drop keys
-# that newer tables reference, and 000220 refuses to adopt runtime roles it
+# that newer tables reference, and 000229 refuses to adopt runtime roles it
 # did not record, so this empties the public schema, restores PostgreSQL's
 # default public, temporary and large-object grants, drops the three runtime
 # roles and puts .env.pre-db-roles back as ENV_FILE. The secret files stay, so

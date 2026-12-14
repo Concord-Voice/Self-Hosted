@@ -1,4 +1,4 @@
--- 000221: narrow what the control-plane runtime role can reach.
+-- 000230: narrow what the control-plane runtime role can reach.
 --
 -- * No TEMPORARY: a temporary relation or type can shadow a name that an
 --   owner-rights trigger resolves.
@@ -7,7 +7,7 @@
 -- * Every function in public runs with a pinned search_path.
 -- * The operations metrics reader credential lasts one day; the control plane
 --   renews it while the reader is enabled.
--- The runtime roles are the per-database names 000220 creates.
+-- The runtime roles are the per-database names 000229 creates.
 -- Every check fails closed with SQLSTATE 55000.
 
 DO $$

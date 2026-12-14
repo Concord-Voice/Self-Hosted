@@ -1,4 +1,4 @@
--- 000220: control-plane runtime roles.
+-- 000229: control-plane runtime roles.
 --
 -- Both roles are per database, named from md5(current_database()) like the
 -- operations metrics reader (000088): the runtime group
@@ -162,7 +162,7 @@ $$;
 -- No role but the owner creates objects in public.
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 
--- Grants. 000221 removes TEMPORARY again. Objects later migrations create
+-- Grants. 000230 removes TEMPORARY again. Objects later migrations create
 -- get the same grants through the default privileges, so they need no grant
 -- lines of their own.
 DO $$

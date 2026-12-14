@@ -635,7 +635,7 @@ func assertOpsMetricsReaderHasNoSessions(t *testing.T, adminDB *sql.DB, roleName
 }
 
 // opsMetricsReaderWrapperSQL returns the reader wrapper definitions exactly as
-// 000220 and 000221 write them (000221 replaces enable and adds renew). The
+// 000229 and 000230 write them (000230 replaces enable and adds renew). The
 // isolated reader database holds only 000086 and 000088, so the test installs
 // the wrappers without the runtime grants, and the owner calls them.
 func opsMetricsReaderWrapperSQL(t *testing.T) string {
@@ -647,10 +647,10 @@ func opsMetricsReaderWrapperSQL(t *testing.T) string {
 		require.GreaterOrEqual(t, end, 0, to)
 		return text[start : start+end]
 	}
-	return cut(opsMetricsReaderMigrationSQL(t, "000220_cp_runtime_role.up.sql"),
+	return cut(opsMetricsReaderMigrationSQL(t, "000229_cp_runtime_role.up.sql"),
 		"CREATE OR REPLACE FUNCTION public.concord_rt_ops_reader_disable()",
 		"REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_disable()") +
-		cut(opsMetricsReaderMigrationSQL(t, "000221_cp_runtime_reach_hardening.up.sql"),
+		cut(opsMetricsReaderMigrationSQL(t, "000230_cp_runtime_reach_hardening.up.sql"),
 			"CREATE OR REPLACE FUNCTION public.concord_rt_ops_reader_enable()",
 			"REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_renew()") + `
 REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_disable(), public.concord_rt_ops_reader_enable(),

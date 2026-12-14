@@ -483,3 +483,42 @@ func TestGetCapabilities_ExpirationPinnedPolicySupported(t *testing.T) {
 		})
 	}
 }
+
+func TestGetCapabilities_ServerTagsSupported(t *testing.T) {
+	for _, instance := range []string{"saas", "self-hosted"} {
+		t.Run(instance, func(t *testing.T) {
+			w, c := newTestContext()
+			servercapabilities.NewHandler(&config.Config{InstanceType: instance}).GetCapabilities(c)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			features, ok := body["features"].(map[string]any)
+			require.True(t, ok, "features object missing")
+
+			rawVal, present := features["serverTagsSupported"]
+			require.True(t, present, "serverTagsSupported key must be explicitly present (non-omitempty)")
+			supported, isBool := rawVal.(bool)
+			require.True(t, isBool, "serverTagsSupported must serialize as a JSON boolean")
+			assert.True(t, supported)
+		})
+	}
+}
+
+func TestServerCapabilitiesEndpoint_ServerTagsSupported(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+
+	w := ts.DoRequest("GET", "/api/v1/server/capabilities", nil, nil)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var body map[string]any
+	testhelpers.ParseJSON(t, w, &body)
+	features, ok := body["features"].(map[string]any)
+	require.True(t, ok, "features object missing")
+
+	rawVal, present := features["serverTagsSupported"]
+	require.True(t, present, "serverTagsSupported key must be explicitly present")
+	supported, isBool := rawVal.(bool)
+	require.True(t, isBool, "serverTagsSupported must serialize as a JSON boolean")
+	assert.True(t, supported)
+}

@@ -3365,6 +3365,19 @@ type serverTierStub struct{ tier string }
 
 func (s serverTierStub) GetServerTier(context.Context, string) string { return s.tier }
 
+func (s serverTierStub) GetServerTiers(_ context.Context, serverIDs []string) map[string]string {
+	if len(serverIDs) == 0 {
+		return nil
+	}
+	res := make(map[string]string, len(serverIDs))
+	for _, id := range serverIDs {
+		if id != "" {
+			res[id] = s.tier
+		}
+	}
+	return res
+}
+
 // =====================================================================
 // Animated GIF uploads (#1302) — entitlement-gated animation preservation
 // =====================================================================

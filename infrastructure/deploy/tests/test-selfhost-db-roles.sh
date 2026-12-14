@@ -263,7 +263,7 @@ printf 'DOMAIN=t.test\n' >"$WORK/noapp.env"; : >"$LOG"
 out="$(selfhost_cp_migrate_and_ensure "$WORK/noapp.env" 2>&1)"; rc=$?
 check "a missing POSTGRES_APP_PASSWORD refuses before any compose call" '[[ $rc != 0 && ! -s "$LOG" ]]'
 
-# --- rollback to the release before 000220 ---------------------------------
+# --- rollback to the release before 000229 ---------------------------------
 new_case rb
 selfhost_db_roles_init_secrets "$C/.env" >/dev/null 2>&1
 : >"$LOG"; RUNNING=""; PSQL_RC=0

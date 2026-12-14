@@ -64,6 +64,8 @@ The [deploy controller](../infrastructure/deploy/concord-ctl.sh) selects `contro
 
 The client can read `GET /api/v1/client/config` and `GET /api/v1/server/capabilities` before sign-in. These endpoints describe the instance and its advertised features. The self-hosted deployment accepts password authentication. It refuses Google and Apple sign-in. [Public routes](../services/control-plane/internal/api/router.go) · [Deployment policy](../services/control-plane/internal/api/oauth_wiring.go)
 
+An authenticated owner can enroll optional phone MFA only after recording consent for the current disclosure version. A verified phone on an account with hardened recovery requires email and phone proofs from the same recovery ceremony. A partial proof does not authorize recovery. [Phone MFA runbook](runbooks/phone-mfa.md) · [Authentication API](api/openapi.yaml)
+
 1. The client sends the password to the control plane over TLS.
 2. The control plane checks the password hash and any required MFA challenge.
 3. The control plane issues a short-lived access JWT and a separate opaque refresh token. It stores a hash of the refresh token.
@@ -89,7 +91,7 @@ erDiagram
     dm_conversations ||--o{ dm_channel_keys : uses
 ```
 
-Migrations 000220 and 000221 add per-database runtime roles: a login role with read and write access to application tables and no DDL, temporary tables, `TRUNCATE` or role changes. In the default migrations mode the control plane checks its own rights at start. A role that can run migrations applies them, as before; the runtime role only verifies that the schema is current and then serves. `control-plane migrations apply` runs pending migrations as the owner in a separate step.
+Migrations 000229 and 000230 add per-database runtime roles: a login role with read and write access to application tables and no DDL, temporary tables, `TRUNCATE` or role changes. In the default migrations mode the control plane checks its own rights at start. A role that can run migrations applies them, as before; the runtime role only verifies that the schema is current and then serves. `control-plane migrations apply` runs pending migrations as the owner in a separate step.
 
 The [SQL migrations](../services/control-plane/migrations) also define roles, channel overrides, attachment records, retention rules and indexes. Media records identify the storage backend for each object. Backups need both the database records and the referenced objects.
 
@@ -126,7 +128,9 @@ When a voice transport drops unexpectedly, the media plane tears down the partic
 
 ### Voice moderation authority
 
-The control plane checks the moderator's permissions in the target's scope before requesting a change. Channel actions depend on channel access. Server-wide moderation uses server permissions. Move, Disconnect and Revoke Temporary Access check Move Members on the channel, so a channel override can grant them; Mute and Deafen still need the server permission, and a channel override can only refuse them. The media plane enforces the result on the active room and its transports. [Voice moderation](../services/control-plane/internal/voice) · [Media enforcement](../services/media-plane/src/lib/enforcePermissions.ts)
+The control plane checks the moderator’s rank and permissions in the transaction that commits the action. The base permission reaches members of equal or lower rank. Moderating a higher-ranked member also requires the action’s any-rank grant. A self-move requires ordinary destination access.
+
+Move, Disconnect and Revoke Temporary Access check Move Members at channel scope. Session mute and deafen also use channel permissions. Persistent server mute and deafen require server authority and respect denials in the affected visible channels. The media plane enforces the result on the active room and its transports. [Voice moderation](../services/control-plane/internal/voice) · [Media enforcement](../services/media-plane/src/lib/enforcePermissions.ts)
 
 ## Operator configuration and secrets
 
@@ -140,6 +144,8 @@ The [installer](../infrastructure/deploy/install-selfhost.sh) writes a fresh pro
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM` | Operator's mail provider | Deliver account verification and other service mail. |
 | `STORAGE_ENDPOINT`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY` | Operator's object storage provider | Identify and access the external bucket in `byo-s3` mode. |
 | `TRUSTED_PROXY_CIDRS`, `TRUSTED_PROXIES` | Installer placeholders, then measured gateway | Identify the proxy the control and media planes can trust. |
+
+Optional phone MFA uses Twilio Verify and stays off until its provider, destination-protection, route and consent-disclosure configuration validates. [Phone MFA runbook](runbooks/phone-mfa.md) · [Authentication API](api/openapi.yaml)
 
 ## Administration, backup and recovery
 

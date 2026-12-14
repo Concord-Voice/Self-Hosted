@@ -8,13 +8,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000221: the runtime role's reach hardening. No TEMPORARY, no
+// Migration 000230: the runtime role's reach hardening. No TEMPORARY, no
 // sequence UPDATE, no TRIGGER, TRUNCATE or REFERENCES (default ACLs
 // included), a pinned search_path on every function in public, and a reader
 // credential that lasts one day and is renewed.
 //
-// Each test rolls back: it runs 000221 down, 000220 down, 000220 up and
-// 000221 up as FILE TEXT inside one transaction.
+// Each test rolls back: it runs 000230 down, 000229 down, 000229 up and
+// 000230 up as FILE TEXT inside one transaction.
 
 type m221Env struct {
 	*m220Env
@@ -24,8 +24,8 @@ type m221Env struct {
 
 func newM221(t *testing.T) *m221Env {
 	t.Helper()
-	up := migrationReadFile(t, "../../migrations/000221_cp_runtime_reach_hardening.up.sql")
-	dn := migrationReadFile(t, "../../migrations/000221_cp_runtime_reach_hardening.down.sql")
+	up := migrationReadFile(t, "../../migrations/000230_cp_runtime_reach_hardening.up.sql")
+	dn := migrationReadFile(t, "../../migrations/000230_cp_runtime_reach_hardening.down.sql")
 	e := &m221Env{m220Env: newM220Raw(t), up221: up, dn221: dn}
 	e.exec(e.dn221)
 	e.down()
@@ -34,7 +34,7 @@ func newM221(t *testing.T) *m221Env {
 	return e
 }
 
-func TestMigration000221_NoTemporary(t *testing.T) {
+func TestMigration000230_NoTemporary(t *testing.T) {
 	e := newM221(t)
 	e.runtimeRefuses("42501", `CREATE TEMP TABLE m221_probe (x int)`)
 	assert.False(t, e.boolOf(`SELECT has_database_privilege('concord_app', current_database(), 'TEMPORARY')`))
@@ -43,7 +43,7 @@ func TestMigration000221_NoTemporary(t *testing.T) {
 	e.refuse("55000", e.up221)
 }
 
-func TestMigration000221_NoSequenceUpdateOrTruncate(t *testing.T) {
+func TestMigration000230_NoSequenceUpdateOrTruncate(t *testing.T) {
 	e := newM221(t)
 	e.runtimeRefuses("42501", `SELECT setval('voice_authorization_revision_seq', 1)`)
 	e.runtimeRefuses("42501", `TRUNCATE users`)
@@ -58,7 +58,7 @@ func TestMigration000221_NoSequenceUpdateOrTruncate(t *testing.T) {
 	e.refuse("55000", e.up221)
 }
 
-func TestMigration000221_NoUnsafeDefaultACL(t *testing.T) {
+func TestMigration000230_NoUnsafeDefaultACL(t *testing.T) {
 	e := newM221(t)
 	assert.Zero(t, e.intOf(`SELECT count(*) FROM pg_default_acl d, aclexplode(d.defaclacl) a
 		WHERE a.privilege_type IN ('TRIGGER', 'TRUNCATE', 'REFERENCES')
@@ -68,7 +68,7 @@ func TestMigration000221_NoUnsafeDefaultACL(t *testing.T) {
 	e.refuse("55000", e.up221)
 }
 
-func TestMigration000221_FunctionSearchPathPinned(t *testing.T) {
+func TestMigration000230_FunctionSearchPathPinned(t *testing.T) {
 	e := newM221(t)
 	assert.Zero(t, e.intOf(`SELECT count(*) FROM pg_proc p
 		WHERE p.pronamespace = 'public'::regnamespace AND p.prokind IN ('f', 'p')
@@ -77,7 +77,7 @@ func TestMigration000221_FunctionSearchPathPinned(t *testing.T) {
 		  AND NOT (COALESCE(p.proconfig, '{}') @> ARRAY['search_path=pg_catalog, public, pg_temp'])`))
 }
 
-func TestMigration000221_ReaderCredentialIsBounded(t *testing.T) {
+func TestMigration000230_ReaderCredentialIsBounded(t *testing.T) {
 	e := newM221(t)
 	validUntil := func() time.Time {
 		var v time.Time

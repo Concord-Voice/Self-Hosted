@@ -2,12 +2,14 @@
 package servers
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -25,7 +27,9 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -110,6 +114,7 @@ type UpdateServerRequest struct {
 	Name                 string          `json:"name" binding:"required,min=3,max=100"`
 	IconURL              json.RawMessage `json:"icon_url"`
 	BannerURL            json.RawMessage `json:"banner_url"`
+	ServerTag            json.RawMessage `json:"server_tag"`
 	AllowEmbeddedContent *bool           `json:"allow_embedded_content,omitempty"` // Server-level embed policy
 	// MFACode confirms the edit on a server that enforces MFA on dangerous
 	// actions (#3454 A-6). A client sends it only on a retry after a 403
@@ -117,6 +122,41 @@ type UpdateServerRequest struct {
 	// own-rule route, so current_password is not refused here and
 	// step_up_token is never read.
 	MFACode string `json:"mfa_code" binding:"max=256"`
+}
+
+func (h *Handler) getServerTier(ctx context.Context, serverID string) string {
+	if h.serverTiers == nil {
+		return entitlements.TierGroundspeed
+	}
+	return h.serverTiers.GetServerTier(ctx, serverID)
+}
+
+func (h *Handler) getServerTiers(ctx context.Context, serverIDs []string) map[string]string {
+	if h.serverTiers == nil {
+		return nil
+	}
+	return h.serverTiers.GetServerTiers(ctx, serverIDs)
+}
+
+func (h *Handler) populateServerTiersAndTags(
+	ctx context.Context, servers []models.ServerWithRole, rawTags []servertag.RawTag,
+) {
+	if len(servers) == 0 {
+		return
+	}
+	ids := make([]string, len(servers))
+	for i := range servers {
+		ids[i] = servers[i].ID
+	}
+	tiers := h.getServerTiers(ctx, ids)
+	for i := range servers {
+		tier := tiers[servers[i].ID]
+		if tier == "" {
+			tier = entitlements.TierGroundspeed
+		}
+		servers[i].ServerTier = tier
+		servers[i].ServerTag = servertag.FilterForTier(tier, rawTags[i])
+	}
 }
 
 // readListServersMFAMask resolves the caller's MFA mask for ListServers'
@@ -193,7 +233,8 @@ func (h *Handler) ListServers(c *gin.Context) {
 					WHERE mr.server_id = s.id AND mr.user_id = $1
 				), 0)
 			END AS permissions,
-			s.enforce_mfa_dangerous_actions
+			s.enforce_mfa_dangerous_actions,
+			s.tag_text, s.tag_icon, s.tag_color
 		FROM servers s
 		INNER JOIN server_members sm ON s.id = sm.server_id
 		WHERE sm.user_id = $1
@@ -217,6 +258,7 @@ func (h *Handler) ListServers(c *gin.Context) {
 	// MFA on dangerous actions (#3453), so the mask pass below touches exactly
 	// those rows and nothing else.
 	var enforcingIdx []int
+	var rawTags []servertag.RawTag
 	for rows.Next() {
 		var server models.ServerWithRole
 		// sql.NullInt64 rather than int64, because the COST of being wrong here is
@@ -227,6 +269,7 @@ func (h *Handler) ListServers(c *gin.Context) {
 		// proportionate if it ever is not.
 		var permissions sql.NullInt64
 		var enforcing bool
+		var tagText, tagIcon, tagColor sql.NullString
 		err := scanListServersRow(rows,
 			&server.ID,
 			&server.Name,
@@ -241,6 +284,9 @@ func (h *Handler) ListServers(c *gin.Context) {
 			&server.OnlineCount,
 			&permissions,
 			&enforcing,
+			&tagText,
+			&tagIcon,
+			&tagColor,
 		)
 		if err != nil {
 			// Refuse the whole list rather than drop this one server. fetchServers
@@ -253,11 +299,16 @@ func (h *Handler) ListServers(c *gin.Context) {
 		}
 		// Fail closed on the permission, never on the server's visibility.
 		server.Permissions = strconv.FormatInt(permissions.Int64, 10)
-		server.ServerTier = h.serverTiers.GetServerTier(c.Request.Context(), server.ID)
 		if enforcing {
 			enforcingIdx = append(enforcingIdx, len(servers))
 		}
 		rawPerms = append(rawPerms, permissions.Int64)
+		rawTags = append(rawTags, servertag.RawTag{
+			ServerID: server.ID,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
 		servers = append(servers, server)
 	}
 	if err := rows.Err(); err != nil {
@@ -265,6 +316,8 @@ func (h *Handler) ListServers(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetch})
 		return
 	}
+
+	h.populateServerTiersAndTags(c.Request.Context(), servers, rawTags)
 
 	// The enrollment read runs on every request, enforcing rows or not, so its
 	// work cannot disclose that one of the caller's servers enforces (#1240).
@@ -612,8 +665,10 @@ func (h *Handler) GetServer(c *gin.Context) {
 
 	// Get server details
 	var server models.Server
+	var tagText, tagIcon, tagColor sql.NullString
 	serverQuery := `
-		SELECT id, name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at
+		SELECT id, name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at,
+		       tag_text, tag_icon, tag_color
 		FROM servers
 		WHERE id = $1
 	`
@@ -627,6 +682,9 @@ func (h *Handler) GetServer(c *gin.Context) {
 		&server.AllowEmbeddedContent,
 		&server.CreatedAt,
 		&server.UpdatedAt,
+		&tagText,
+		&tagIcon,
+		&tagColor,
 	)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgServerNotFound})
@@ -637,7 +695,11 @@ func (h *Handler) GetServer(c *gin.Context) {
 		return
 	}
 
-	server.ServerTier = h.serverTiers.GetServerTier(c.Request.Context(), serverID)
+	server.ServerTier = h.getServerTier(c.Request.Context(), serverID)
+	server.ServerTag = servertag.FilterForTier(
+		server.ServerTier,
+		servertag.RawTag{ServerID: serverID, Text: tagText, Icon: tagIcon, Color: tagColor},
+	)
 
 	c.JSON(http.StatusOK, gin.H{
 		"server": server,
@@ -718,6 +780,10 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 		h.log.Warn("Failed to fetch legacy role for UpdateServer response", "error", err, "server_id", serverID, "user_id", userID)
 	}
 
+	// Resolve server tier before opening the SQL transaction (no Redis I/O inside tx).
+	serverEnt := entitlements.ForServer(h.getServerTier(c.Request.Context(), serverID))
+	serverTier := serverEnt.Tier
+
 	// Parse and validate icon_url / banner_url. Inline data URLs are broadcast verbatim
 	// to server subscribers, so they stay pinned to the Groundspeed floor; the
 	// per-tier allowance applies on the uploaded-media path, which broadcasts keys.
@@ -737,37 +803,47 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid banner_url format"})
 		return
 	}
-	// The tier lookup runs only for an inline banner that passed the size cap.
-	bannerPolicy := func() animatedPolicy {
-		return bannerAnimatedPolicy(entitlements.ForServer(h.serverTiers.GetServerTier(c.Request.Context(), serverID)))
-	}
+	bannerPolicy := func() animatedPolicy { return bannerAnimatedPolicy(serverEnt) }
 	if refusal := validateMediaURL(bannerURL, fmt.Sprintf("/api/v1/media/server-banners/%s", serverID), maxDataURLLen(inlineEnt.MaxServerBannerBytes), "Banner", bannerPolicy); refusal != nil {
 		refusal.respond(c)
 		return
 	}
 
-	// Build dynamic UPDATE query
-	setClauses, args, argIdx, mediaKeysToDelete := buildUpdateClauses(serverID, req, iconURLProvided, iconURL, bannerURLProvided, bannerURL)
+	parsedTag, tagRefusal := parseServerTagRequest(req.ServerTag)
+	if tagRefusal != nil {
+		tagRefusal.respond(c)
+		return
+	}
 
-	args = append(args, serverID)
-	updateQuery := fmt.Sprintf("UPDATE servers SET %s WHERE id = $%d RETURNING name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at", //nolint:gosec // setClauses are hardcoded column names, argIdx is an integer — no injection risk // nosemgrep:concord-go-sql-sprintf
-		strings.Join(setClauses, ", "), argIdx)
-
-	server, err := h.updateServerGated(c, serverID, serverUUID, userID, req.MFACode, updateQuery, args)
+	res, err := h.updateServerGated(c, serverUpdateInput{
+		serverID:          serverID,
+		serverUUID:        serverUUID,
+		userID:            userID,
+		req:               req,
+		iconURLProvided:   iconURLProvided,
+		iconURL:           iconURL,
+		bannerURLProvided: bannerURLProvided,
+		bannerURL:         bannerURL,
+		parsedTag:         parsedTag,
+		serverTier:        serverTier,
+		allowServerTag:    serverEnt.AllowServerTag,
+	})
 	if err != nil {
 		h.respondUpdateServerError(c, err)
 		return
 	}
 
 	// Clean up orphaned media objects from storage after successful DB update
-	for _, key := range mediaKeysToDelete {
+	for _, key := range res.mediaKeysToDelete {
 		if err := media.CleanupObject(c.Request.Context(), h.db, h.store, key); err != nil {
 			h.log.Warn("Server media cleanup incomplete")
 		}
 	}
 
+	server := res.server
 	h.log.Info("Server updated", "server_id", serverID, "user_id", userID)
-	server.ServerTier = h.serverTiers.GetServerTier(c.Request.Context(), server.ID)
+	server.ServerTier = serverTier
+	server.ServerTag = servertag.FilterForTier(serverTier, res.returnedTag)
 
 	// Broadcast update to server subscribers so members see changes in real time
 	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
@@ -778,8 +854,11 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 			"icon_url":               server.IconURL,
 			"banner_url":             server.BannerURL,
 			"allow_embedded_content": server.AllowEmbeddedContent,
+			"server_tag":             server.ServerTag,
 		},
 	})
+
+	h.fanoutServerTagUpdatePostCommit(c.Request.Context(), serverID, parsedTag.action, res.prevTag, server.ServerTag)
 
 	c.JSON(http.StatusOK, gin.H{
 		"server": server,
@@ -865,40 +944,119 @@ func validateMediaURL(url *string, expectedPath string, maxDataLen int, label st
 	return checkInlineImage(*url, label, policy())
 }
 
-// buildUpdateClauses constructs the SET clauses, args, and media cleanup keys for UpdateServer.
-func buildUpdateClauses(
+type serverTagAction int
+
+const (
+	serverTagAbsent serverTagAction = iota
+	serverTagClear
+	serverTagSet
+)
+
+type parsedServerTag struct {
+	action serverTagAction
+	tag    models.ServerTag
+}
+
+type serverTagInput struct {
+	Text  *string `json:"text"`
+	Icon  *string `json:"icon"`
+	Color *string `json:"color"`
+}
+
+func badServerTagRequest(code, msg string) *mediaRefusal {
+	return &mediaRefusal{
+		status: http.StatusBadRequest,
+		body:   gin.H{"error": msg, "code": code},
+	}
+}
+
+// parseServerTagRequest parses UpdateServerRequest.ServerTag into a tri-state
+// action (absent / explicit null clear / validated non-null tuple).
+func parseServerTagRequest(raw json.RawMessage) (parsedServerTag, *mediaRefusal) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return parsedServerTag{action: serverTagAbsent}, nil
+	}
+	if string(trimmed) == "null" {
+		return parsedServerTag{action: serverTagClear}, nil
+	}
+
+	var in serverTagInput
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&in) != nil {
+		return parsedServerTag{}, badServerTagRequest("invalid_server_tag", "Invalid server_tag format")
+	}
+	var trailing any
+	if dec.Decode(&trailing) != io.EOF {
+		return parsedServerTag{}, badServerTagRequest("invalid_server_tag", "Invalid server_tag format")
+	}
+	if in.Text == nil || in.Icon == nil || in.Color == nil {
+		return parsedServerTag{}, badServerTagRequest("invalid_server_tag", "server_tag requires text, icon, and color")
+	}
+
+	validated, err := servertag.Validate(*in.Text, *in.Icon, *in.Color)
+	if err != nil {
+		var ve *servertag.ValidationError
+		if errors.As(err, &ve) {
+			return parsedServerTag{}, badServerTagRequest(ve.Code, ve.Message)
+		}
+		return parsedServerTag{}, badServerTagRequest("invalid_server_tag", "Invalid server_tag")
+	}
+	return parsedServerTag{action: serverTagSet, tag: validated}, nil
+}
+
+const updateServerSQL = `
+	UPDATE servers SET name = $1,
+		updated_at = NOW(),
+		icon_url = CASE WHEN $2 THEN $3::text ELSE icon_url END,
+		banner_url = CASE WHEN $4 THEN $5::text ELSE banner_url END,
+		allow_embedded_content = CASE WHEN $6 THEN $7::boolean ELSE allow_embedded_content END,
+		tag_text = CASE WHEN $8 THEN $9::text ELSE tag_text END,
+		tag_icon = CASE WHEN $8 THEN $10::text ELSE tag_icon END,
+		tag_color = CASE WHEN $8 THEN $11::text ELSE tag_color END
+	WHERE id = $12
+	RETURNING name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at, tag_text, tag_icon, tag_color
+`
+
+// buildUpdateArgs constructs the parameterized arguments and media cleanup keys for updateServerSQL.
+func buildUpdateArgs(
 	serverID string,
 	req UpdateServerRequest,
 	iconURLProvided bool, iconURL *string,
 	bannerURLProvided bool, bannerURL *string,
-) (setClauses []string, args []interface{}, argIdx int, mediaKeysToDelete []string) {
-	setClauses = []string{"name = $1", "updated_at = NOW()"}
-	args = []interface{}{req.Name}
-	argIdx = 2
-
-	if iconURLProvided {
-		setClauses = append(setClauses, fmt.Sprintf("icon_url = $%d", argIdx))
-		args = append(args, iconURL)
-		argIdx++
-		if iconURL == nil {
-			mediaKeysToDelete = append(mediaKeysToDelete, fmt.Sprintf("server-icons/%s", serverID))
-		}
+	tag parsedServerTag,
+) (args []interface{}, mediaKeysToDelete []string) {
+	if iconURLProvided && iconURL == nil {
+		mediaKeysToDelete = append(mediaKeysToDelete, fmt.Sprintf("server-icons/%s", serverID))
 	}
-	if bannerURLProvided {
-		setClauses = append(setClauses, fmt.Sprintf("banner_url = $%d", argIdx))
-		args = append(args, bannerURL)
-		argIdx++
-		if bannerURL == nil {
-			mediaKeysToDelete = append(mediaKeysToDelete, fmt.Sprintf("server-banners/%s", serverID))
-		}
-	}
-	if req.AllowEmbeddedContent != nil {
-		setClauses = append(setClauses, fmt.Sprintf("allow_embedded_content = $%d", argIdx))
-		args = append(args, *req.AllowEmbeddedContent)
-		argIdx++
+	if bannerURLProvided && bannerURL == nil {
+		mediaKeysToDelete = append(mediaKeysToDelete, fmt.Sprintf("server-banners/%s", serverID))
 	}
 
-	return setClauses, args, argIdx, mediaKeysToDelete
+	allowEmbeddedProvided := req.AllowEmbeddedContent != nil
+	allowEmbeddedVal := false
+	if allowEmbeddedProvided {
+		allowEmbeddedVal = *req.AllowEmbeddedContent
+	}
+
+	tagProvided := tag.action != serverTagAbsent
+	var tagText, tagIcon, tagColor sql.NullString
+	if tag.action == serverTagSet {
+		tagText = sql.NullString{String: tag.tag.Text, Valid: true}
+		tagIcon = sql.NullString{String: tag.tag.Icon, Valid: true}
+		tagColor = sql.NullString{String: tag.tag.Color, Valid: true}
+	}
+
+	args = []interface{}{
+		req.Name,
+		iconURLProvided, iconURL,
+		bannerURLProvided, bannerURL,
+		allowEmbeddedProvided, allowEmbeddedVal,
+		tagProvided, tagText, tagIcon, tagColor,
+		serverID,
+	}
+	return args, mediaKeysToDelete
 }
 
 // DeleteServer deletes a server (owner only)
@@ -959,6 +1117,7 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 	if outcome.committed {
 		mfaenforce.Settle(ctx, h.log, outcome.confirmation, budget, stepup.GraceStore{}, stepup.GraceRead{}, userID)
 		h.reconcileServerDeleteAudience(ctx, outcome.affected, outcome.oversized)
+		h.clearServerTagWearersPostCommit(ctx, serverID)
 		h.log.Info("Server deleted", "server_id", serverID, "user_id", userID)
 		h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
 			Type: "server_deleted",
@@ -1450,6 +1609,155 @@ func (h *Handler) disconnectServerAudience(ctx context.Context, members []uuid.U
 		h.log.Error("Server delete presence disconnect failed", "failure_class", "delivery")
 	}
 	h.log.Info("Server delete presence reconciled", "member_count", len(members))
+}
+
+const (
+	maxTagWearerFanout     = 500
+	tagWearerFanoutTimeout = 2 * time.Second
+)
+
+func (h *Handler) fanoutServerTagUpdatePostCommit(
+	ctx context.Context, serverID string, action serverTagAction, prevTag servertag.RawTag, newTag *models.ServerTag,
+) {
+	if !prevTag.HasCompleteTuple() {
+		return
+	}
+	if action == serverTagClear {
+		h.clearServerTagWearersPostCommit(ctx, serverID)
+		return
+	}
+	if action == serverTagSet && newTag != nil && !servertag.EqualNormalized(prevTag.Text, prevTag.Icon, prevTag.Color, *newTag) {
+		h.broadcastEditedServerTagWearersPostCommit(ctx, serverID, newTag)
+	}
+}
+
+func (h *Handler) clearServerTagWearersPostCommit(ctx context.Context, serverID string) {
+	fanoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tagWearerFanoutTimeout)
+	defer cancel()
+
+	wearers, truncated, err := h.clearAndFetchServerTagWearers(fanoutCtx, serverID)
+	if err != nil {
+		h.log.Warn("Server tag clear wearer cleanup failed", "failure_class", tagFanoutFailureClass(err))
+		return
+	}
+	if truncated {
+		h.log.Warn("Server tag clear wearer fanout truncated", "failure_class", "fanout_truncated")
+	}
+	h.emitWearerProfileUpdates(fanoutCtx, wearers)
+}
+
+func (h *Handler) clearAndFetchServerTagWearers(ctx context.Context, serverID string) ([]models.User, bool, error) {
+	// Fence post-commit badge cleanup against a concurrent UpdateServer that
+	// re-configured a new tag before this statement runs: if the server currently
+	// has a configured tag, do not clear newly valid wearer selections. When the
+	// server was deleted (DeleteServer), the row no longer exists so NOT EXISTS
+	// evaluates true and all wearers are cleared.
+	rows, err := h.db.QueryContext(ctx, `
+		WITH cleared AS (
+			UPDATE users
+			SET badge_server_id = NULL
+			WHERE badge_server_id = $1
+			  AND NOT EXISTS (
+				SELECT 1 FROM servers s
+				WHERE s.id = $1 AND s.tag_text IS NOT NULL
+			  )
+			RETURNING id, username, display_name, avatar_url, header_image_url, color_scheme
+		)
+		SELECT id, username, display_name, avatar_url, header_image_url, color_scheme
+		FROM cleared
+		LIMIT $2
+	`, serverID, maxTagWearerFanout+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanBoundedWearers(rows, nil)
+}
+
+func (h *Handler) broadcastEditedServerTagWearersPostCommit(ctx context.Context, serverID string, newTag *models.ServerTag) {
+	if h.hub == nil || newTag == nil {
+		return
+	}
+	fanoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tagWearerFanoutTimeout)
+	defer cancel()
+
+	wearers, truncated, err := h.fetchEditedServerTagWearers(fanoutCtx, serverID, newTag)
+	if err != nil {
+		h.log.Warn("Server tag edit wearer query failed", "failure_class", tagFanoutFailureClass(err))
+		return
+	}
+	if truncated {
+		h.log.Warn("Server tag edit wearer fanout truncated", "failure_class", "fanout_truncated")
+	}
+	h.emitWearerProfileUpdates(fanoutCtx, wearers)
+}
+
+func (h *Handler) fetchEditedServerTagWearers(ctx context.Context, serverID string, newTag *models.ServerTag) ([]models.User, bool, error) {
+	// Fence post-commit edit fanout against a newer UpdateServer that changed
+	// or cleared the tag while this request ran post-commit cleanup: only emit
+	// newTag if the server row still holds that exact tag tuple.
+	rows, err := h.db.QueryContext(ctx, `
+		SELECT u.id, u.username, u.display_name, u.avatar_url, u.header_image_url, u.color_scheme
+		FROM users u
+		JOIN server_members sm ON sm.user_id = u.id AND sm.server_id = u.badge_server_id
+		JOIN servers s ON s.id = sm.server_id
+		WHERE u.badge_server_id = $1
+		  AND s.tag_text = $2
+		  AND s.tag_icon = $3
+		  AND s.tag_color = $4
+		LIMIT $5
+	`, serverID, newTag.Text, newTag.Icon, newTag.Color, maxTagWearerFanout+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanBoundedWearers(rows, newTag)
+}
+
+func scanBoundedWearers(rows *sql.Rows, tag *models.ServerTag) ([]models.User, bool, error) {
+	wearers := make([]models.User, 0, 16)
+	truncated := false
+	for rows.Next() {
+		if len(wearers) >= maxTagWearerFanout {
+			truncated = true
+			break
+		}
+		var u models.User
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.AvatarURL, &u.HeaderImageURL, &u.ColorScheme); err != nil {
+			return nil, false, err
+		}
+		u.ServerTag = tag
+		wearers = append(wearers, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return wearers, truncated, nil
+}
+
+func (h *Handler) emitWearerProfileUpdates(ctx context.Context, wearers []models.User) {
+	if h.hub == nil || len(wearers) == 0 {
+		return
+	}
+	for i := range wearers {
+		if ctx.Err() != nil {
+			h.log.Warn("Server tag wearer fanout timed out", "failure_class", "timeout")
+			return
+		}
+		if err := users.BroadcastProfileUpdate(ctx, h.db, h.hub, &wearers[i]); err != nil {
+			h.log.Warn("Server tag wearer profile broadcast failed", "failure_class", tagFanoutFailureClass(err))
+			if errors.Is(err, context.DeadlineExceeded) {
+				return
+			}
+		}
+	}
+}
+
+func tagFanoutFailureClass(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "database"
 }
 
 // GetMutualServers returns the servers the caller and the named user are BOTH

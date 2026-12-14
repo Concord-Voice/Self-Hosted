@@ -1,4 +1,4 @@
--- 000221 down: restore only what 000220 granted. TEMPORARY returns to the
+-- 000230 down: restore only what 000229 granted. TEMPORARY returns to the
 -- runtime group (never to PUBLIC), the reader is minted without an expiry
 -- again and renew is dropped. Pinned search_path settings stay: their earlier
 -- values are not recorded, and a pinned path changes no resolution.

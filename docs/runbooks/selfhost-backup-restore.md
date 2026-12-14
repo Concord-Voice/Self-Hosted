@@ -70,7 +70,7 @@ Run restore in an exclusive maintenance window. Wait for it to finish before run
 - A part is missing, a part is not in the manifest, or a checksum does not match.
 - Its release differs from this install. The release is the git commit in a git checkout, or the content of `VERSION` in an install without git.
 - Its storage mode differs from this install.
-- Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry. A backup taken before the database-roles update is the one exception; see [Migrations 000220-000221](#migrations-000220-000221-database-roles).
+- Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry. A backup taken before the database-roles update is the one exception; see [Migrations 000229-000230](#migrations-000229-000230-database-roles).
 
 When every check passes, the command:
 
@@ -303,9 +303,9 @@ Rolling back 000213 with its down migration is supported, but the rollback disca
 
 The 000213 down returns the schema only to the previous migration. An older release cannot boot on a database at a version for which it has no migration file. To start an older release, run the down of every later migration, newest first, back to that release's last migration (`-steps=N`), and follow each migration's own rollback section: the 000210 section, for example, forbids a release before 000210 on a 000210 schema. Otherwise, recover the prior release in a fresh database.
 
-### Migrations 000220-000221 (database roles)
+### Migrations 000229-000230 (database roles)
 
-The control plane no longer connects as the database owner. Migration 000220 creates a runtime login role, `concord_app_5b0ffbd3218541ee7a1587fcc6de565a`, that can read and write application data but cannot change the schema. Migration 000221 removes temporary tables, `TRUNCATE`, triggers and sequence updates from its reach. The owner `concord` applies migrations; the runtime serves requests.
+The control plane no longer connects as the database owner. Migration 000229 creates a runtime login role, `concord_app_5b0ffbd3218541ee7a1587fcc6de565a`, that can read and write application data but cannot change the schema. Migration 000230 removes temporary tables, `TRUNCATE`, triggers and sequence updates from its reach. The owner `concord` applies migrations; the runtime serves requests.
 
 The update needs one root step. After you install the new release, `up` refuses and prints `sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets`. Run it once, then run `up` again. It does the following:
 
@@ -313,7 +313,7 @@ The update needs one root step. After you install the new release, `up` refuses 
 2. Creates `/etc/concord-db/secrets` (mode 0700, owned by root) with `owner-password` (mode 0400, uid 70, read by Postgres) and `owner-pgpass` (mode 0400, uid 10006, read by the one-shot migration container).
 3. Writes the fixed value `owner-password-in-secret-file` in place of `POSTGRES_PASSWORD` in `.env`, and adds one new random `POSTGRES_APP_PASSWORD`.
 
-The owner password does not change. `up` then applies 000220 and 000221 as the owner and sets the runtime role's password. A second `up` prints `login unchanged` and applies nothing.
+The owner password does not change. `up` then applies 000229 and 000230 as the owner and sets the runtime role's password. A second `up` prints `login unchanged` and applies nothing.
 
 Check the result:
 

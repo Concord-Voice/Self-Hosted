@@ -662,15 +662,93 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /auth/mfa/phone/send:
+    post:
+      tags:
+      - Auth
+      summary: Start phone delivery for an MFA challenge
+      description: >-
+        Starts delivery to the number already enrolled on the account named by
+        the signed MFA challenge. The caller supplies a supported route, not a
+        phone number, account ID, provider verification ID, or completion
+        purpose. Text asks Twilio Verify for SMS and may arrive as RCS. This
+        endpoint supports login, SSO-link, and verified-email recovery
+        challenges. Refresh and session-upgrade challenges do not offer phone
+        delivery. If sign-in fails locally after phone approval, start a fresh
+        sign-in after the old phone operation expires. A new challenge requires
+        a new code. Ambiguous delivery or approval keeps the number reserved.
+      operationId: authMfaPhoneSend
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mfa_challenge_token, route]
+              properties:
+                mfa_challenge_token:
+                  type: string
+                route:
+                  type: string
+                  enum: [text, whatsapp]
+      responses:
+        '202':
+          description: Delivery accepted. The server does not disclose an operation or provider identifier, destination, or proof material.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sent]
+                properties:
+                  sent:
+                    type: boolean
+                    enum: [true]
+        '400':
+          description: Malformed request, unsupported route, or a route refused by the current challenge binding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid, expired, or already-consumed MFA challenge
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The destination is reserved by a live operation or safety hold. The response does not identify the destination or its owner.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PhoneRequestTooLarge'
+        '429':
+          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable phone state or the provider is unavailable. No phone proof or session authority is granted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /auth/mfa/verify:
     post:
       tags:
       - Auth
       summary: Verify an MFA challenge
-      description: 'Validate a TOTP, backup code, WebAuthn assertion, or email code against an MFA challenge
+      description: 'Validate a TOTP, backup code, WebAuthn assertion, email code, or a phone verification code against an MFA challenge
         token issued at login or after recovery email verification.
 
-        Identity and completion kind come from the signed challenge token (single-use). A `sso_link`
+        Identity and completion kind come from the signed challenge. It can complete only once.
+        For compound recovery, keep the same unexpired token across proof steps. If a local failure
+        interrupts phone recovery after approval, repeat the original sms verification request.
+        A saved approval is usable only for that challenge. The server rechecks proof, expiry and
+        policy without a new provider check or delivery. A `sso_link`
         challenge consumes its pending provider identity before the locked final transaction; missing,
         expired, malformed and replayed pending records cannot complete ordinary login. Per-user lockout after 5 failed attempts
         (15 minutes).
@@ -692,9 +770,11 @@ paths:
             an SSO-link challenge returns access and refresh credentials only after the identity and
             session commit. Both successful session branches set the refresh cookie.
 
-            a recovery_challenge returns the recovery_token and recovery key metadata described
-            by /auth/recovery/verify-code after a currently reserved TOTP/backup code or WebAuthn
-            proof. Recovery challenges never issue login sessions. Other purposes return a
+            A partial recovery_challenge returns verified and mfa_required set to true. Provide the
+            remaining factor on the same challenge. No token or session is issued at this step.
+            A hardened recovery_challenge returns the recovery_token and recovery key metadata described
+            by /auth/recovery/verify-code only after the email proof and its required phone proof
+            (and any reserved TOTP/backup-code or WebAuthn proof) succeed. Recovery challenges never issue login sessions. Other purposes return a
             `{verified, purpose, user_id}` acknowledgement.
 
             '
@@ -740,6 +820,20 @@ paths:
                       type: string
                       format: uuid
                     remember_me:
+                      type: boolean
+                      enum: [true]
+                - type: object
+                  description: Partial recovery proof accepted. Another factor is required.
+                  additionalProperties: false
+                  required: [verified, purpose, mfa_required]
+                  properties:
+                    verified:
+                      type: boolean
+                      enum: [true]
+                    purpose:
+                      type: string
+                      enum: [recovery_challenge]
+                    mfa_required:
                       type: boolean
                       enum: [true]
                 - type: object
@@ -823,13 +917,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '500':
-          description: A dependency failed. Before the code is judged (reuse marker, lockout, remember-me state, recovery-only methods, attempt count) nothing is spent and a right code answers like a wrong one, so retry while the challenge is valid. After an accepted code (the challenge claim, session issuance, the MFA-upgrade bypass) the challenge and the code are spent; start again.
+          description: >-
+            A dependency failed. Before verification, retry while the challenge is valid.
+            For a saved recovery phone approval, repeat the original verification request
+            on the same unexpired challenge. For a spent login or upgrade challenge, start again.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: Recovery completion could not confirm current policy or commit, or SSO-link pending state was unavailable after accepted MFA. The challenge is spent; restart the appropriate flow.
+          description: >-
+            Recovery completion is unavailable, could not confirm current policy
+            or could not commit. No recovery token was issued. After service is restored,
+            an unconsumed phone approval can resume on the same unexpired recovery challenge.
+            Otherwise start recovery again. For unavailable SSO-link state after accepted MFA,
+            restart the SSO-link flow.
           content:
             application/json:
               schema:
@@ -1289,14 +1391,15 @@ paths:
         against the account. A code is single use with 5 attempts per code, and wrong codes also
         consume a separate per-normalized-email budget of 10 attempts per 24 hours; that budget is
         not reset by beginning recovery again and a completed recovery clears it. When the server
-        sets RECOVERY_LEGACY_CODE=false, a code submission gets 400. When a reserved
-        authenticator app or security key is enabled, return a five-minute recovery_challenge MFA
-        token and offered methods, without recovery authority or key material. Complete that challenge
-        through /auth/mfa/verify. Backup codes satisfy a reserved authenticator app. Email ownership
-        alone satisfies a reserved email factor; one additional reserved inline factor is required
-        when configured. Factor availability is read from actual enrollment state, and the policy is
-        rechecked at MFA verification. Unknown policy or an enrolled SMS requirement fails closed;
-        hardened mode remains dormant without enrolled SMS, which has no recovery verifier yet.
+        sets RECOVERY_LEGACY_CODE=false, a code submission gets 400. A verified email satisfies a
+        reserved email factor. If further proof is required, this endpoint returns a five-minute
+        recovery_challenge token and the offered methods. With hardened recovery and a verified phone,
+        the client must request phone delivery through /auth/mfa/phone/send and present the code to
+        /auth/mfa/verify with the same challenge and method sms. If the account also reserves an
+        authenticator app or security key, one of those proofs is required as well. Backup codes
+        satisfy a reserved authenticator app. A partial proof returns mfa_required until the required
+        proofs are complete. Hardened recovery adds no phone requirement to an email-only account.
+        An unknown policy or a legacy SMS requirement without a verified phone blocks recovery.
         Accounts needing no additional factor receive the existing recovery token and wrapped key data.
         Final tokens use purpose recovery_v3, live 15 minutes, carry signed recovery_factor provenance
         and name the credential epoch they were issued against; a password change, completed recovery
@@ -1335,7 +1438,7 @@ paths:
                   description: 6-digit recovery code
       responses:
         '200':
-          description: Email verified — reserved-factor challenge or final recovery token issued
+          description: Email verified. The response contains an MFA challenge or the final recovery token.
           content:
             application/json:
               schema:
@@ -1354,7 +1457,7 @@ paths:
                 properties:
                   mfa_required:
                     type: boolean
-                    description: True when an additional reserved-factor proof is required
+                    description: True when the account requires phone proof, a reserved inline factor, or both.
                   mfa_challenge_token:
                     type: string
                     description: recovery_challenge purpose; cannot authorize recovery operations
@@ -1363,7 +1466,7 @@ paths:
                     minItems: 1
                     items:
                       type: string
-                      enum: [totp, webauthn]
+                      enum: [totp, webauthn, sms]
                   webauthn_options:
                     type: object
                     description: Required when WebAuthn is the only offered method. The client also binds publicKey.rpId to the selected server.
@@ -5180,6 +5283,47 @@ paths:
                         type: array
                         items:
                           type: string
+                      phoneMfa:
+                        type: object
+                        description: >-
+                          Present only when the server has started with a complete,
+                          enabled phone-MFA configuration. Its absence means phone
+                          enrollment and delivery are unavailable. This public
+                          descriptor never exposes provider credentials,
+                          provider identifiers, an enrolled phone number, or
+                          account-specific state.
+                        required:
+                        - enabled
+                        - routes
+                        - consentVersion
+                        - consentRetentionDays
+                        - termsUrl
+                        - privacyUrl
+                        - recoverySupported
+                        properties:
+                          enabled:
+                            type: boolean
+                            enum: [true]
+                          routes:
+                            type: array
+                            minItems: 1
+                            items:
+                              type: string
+                              enum: [text, whatsapp]
+                          consentVersion:
+                            type: string
+                          consentRetentionDays:
+                            type: integer
+                            minimum: 1
+                            maximum: 3650
+                          termsUrl:
+                            type: string
+                            format: uri
+                          privacyUrl:
+                            type: string
+                            format: uri
+                          recoverySupported:
+                            type: boolean
                       oauthProviders:
                         type: array
                         items:
@@ -5199,6 +5343,7 @@ paths:
                     - purgeKeepsPinned
                     - expirationPinnedPolicySupported
                     - mfaEnforcedDangerousActions
+                    - serverTagsSupported
                     properties:
                       voiceTiersSupported:
                         type: boolean
@@ -5254,6 +5399,11 @@ paths:
                           omitted. False means this server predates the gates or cannot run them, so
                           turning the setting on would protect nothing. Clients MUST read anything but an
                           explicit true as false, and must not offer to turn enforcement on.
+                      serverTagsSupported:
+                        type: boolean
+                        description: >-
+                          Whether this server supports Mach 2+ server tags (#2477). Always true on
+                          this build and never omitted.
                       activityHistorySupported:
                         type: boolean
                         description: >-
@@ -9057,6 +9207,11 @@ paths:
                   server_icon:
                     type: string
                     nullable: true
+                  server_tag:
+                    $ref: '#/components/schemas/ServerTag'
+                    description: >-
+                      Active server tag when the invite is valid, the server's tier allows server
+                      tags, and one is configured; omitted otherwise.
                   member_count:
                     type: integer
                   valid:
@@ -9162,6 +9317,11 @@ paths:
                   icon_url:
                     type: string
                     description: Present only when the valid invite's server has an icon
+                  server_tag:
+                    $ref: '#/components/schemas/ServerTag'
+                    description: >-
+                      Present only when the invite is valid, the server's tier allows server tags,
+                      and a tag is configured. Never exposes server_id.
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -11255,7 +11415,7 @@ paths:
                 type: object
                 properties:
                   message:
-                    $ref: '#/components/schemas/Message'
+                    $ref: '#/components/schemas/SentMessage'
         '400':
           description: Validation error or E2EE enforcement failure.
             A key_version above the channel's newest issued epoch is refused with
@@ -12075,6 +12235,344 @@ paths:
                 $ref: '#/components/schemas/Error'
               example:
                 error: MFA service temporarily unavailable
+  /mfa/phone:
+    get:
+      tags:
+      - MFA
+      summary: Get phone MFA status
+      description: >-
+        Returns the authenticated caller's phone-MFA state. It returns only a
+        masked destination and never a provider verification ID, full phone
+        number, consent receipt, or another account's factor.
+      operationId: mfaPhoneStatus
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Phone MFA status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled, masked_destination, routes, consent_version, withdrawal_available]
+                properties:
+                  enabled:
+                    type: boolean
+                  masked_destination:
+                    type: string
+                    description: Empty when the account has no enabled phone factor.
+                  routes:
+                    type: array
+                    items:
+                      type: string
+                      enum: [text, whatsapp]
+                  consent_version:
+                    type: string
+                  withdrawal_available:
+                    type: boolean
+                    description: True when the authenticated owner may withdraw the factor through POST /mfa/phone/disable, including after operator delivery is disabled.
+        '401':
+          description: A valid account session is required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Account access was refused or the factor changed during the status read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Failed to read or decrypt the current phone factor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The phone settings service or a required dependency is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /mfa/phone/setup:
+    post:
+      tags:
+      - MFA
+      summary: Start phone MFA enrollment or replacement
+      description: >-
+        Requires the account's settings step-up. The submitted number is
+        normalized to E.164 before delivery. A prior verified phone remains
+        active until the new number is verified. The caller must affirm the
+        current route-specific disclosure before any delivery.
+      operationId: mfaPhoneSetup
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, route, consent_version, consented, password]
+              properties:
+                phone:
+                  type: string
+                  description: E.164 phone number
+                route:
+                  type: string
+                  enum: [text, whatsapp]
+                consent_version:
+                  type: string
+                  description: Exact consent revision advertised by auth.phoneMfa. The server rejects a stale or unknown revision and records only its current configured revision.
+                consented:
+                  type: boolean
+                  enum: [true]
+                  description: Explicit agreement to the server-advertised disclosure and requested route. Missing or false is refused before delivery.
+                password:
+                  type: string
+                mfa_code:
+                  type: string
+                  description: Required when the account's current settings step-up requires an inline factor.
+      responses:
+        '201':
+          description: Enrollment delivery started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneMFAOperation'
+        '400':
+          description: Malformed body, a missing required field or consent, or no eligible MFA method for enrollment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Session credential epoch is stale; no factor or delivery operation was changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Phone MFA is disabled, settings step-up was refused, or the destination, route, or consent revision is invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: A live delivery operation fences the destination; the response does not identify its owner
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PhoneRequestTooLarge'
+        '429':
+          description: Local settings, send, or route budget refused the request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneMFAEnrollmentUnavailable'
+  /mfa/phone/retry:
+    post:
+      tags:
+      - MFA
+      summary: Retry phone MFA enrollment delivery
+      description: >-
+        Retries the caller's current enrollment ceremony after its cooldown.
+        A retry keeps the original destination, account, consent record, and
+        cumulative send budget. It does not create a second enrollment.
+      operationId: mfaPhoneRetry
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enrollment_id, route]
+              properties:
+                enrollment_id:
+                  type: string
+                  format: uuid
+                route:
+                  type: string
+                  enum: [text, whatsapp]
+                consented:
+                  type: boolean
+                  enum: [true]
+                  description: Required with consent_version when switching to a route not already affirmed for this enrollment.
+                consent_version:
+                  type: string
+                  description: Required with consented for a route switch; must exactly match the active server disclosure revision.
+      responses:
+        '202':
+          description: Enrollment delivery accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneMFAOperation'
+        '400':
+          description: Malformed request, missing enrollment ID or route, or incomplete consent fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: A valid account session is required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Phone MFA is disabled or the enrollment, session, route, or consent is invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: A live operation prevents retry. The response does not disclose the destination or its owner.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PhoneRequestTooLarge'
+        '429':
+          description: The cooldown or cumulative send budget refused the retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneMFAEnrollmentUnavailable'
+  /mfa/phone/verify:
+    post:
+      tags:
+      - MFA
+      summary: Verify and activate a phone MFA enrollment
+      description: >-
+        Checks the phone code for the authenticated owner's enrollment. If the
+        provider approves the code but local activation fails, the original
+        session can repeat this request before expiry. The server rechecks
+        the credential epoch, provider generation, consent, required email
+        proof and current factor policy. It consumes the saved approval once
+        without another provider check or delivery. A successful replacement
+        revokes pending operations for the former factor in the same transaction.
+      operationId: mfaPhoneVerify
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enrollment_id, code]
+              properties:
+                enrollment_id:
+                  type: string
+                  format: uuid
+                code:
+                  type: string
+                  minLength: 4
+                  maxLength: 10
+                email_code:
+                  type: string
+                  description: Required when the current hardened enrollment policy requires the SMTP email proof bound to this enrollment, account, session, credential epoch, and primary email.
+      responses:
+        '200':
+          description: Phone factor enabled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled]
+                properties:
+                  enabled:
+                    type: boolean
+                    enum: [true]
+        '400':
+          description: Malformed request or code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Phone MFA is disabled, provider approval was absent, or current factor policy refuses activation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PhoneRequestTooLarge'
+        '429':
+          description: Local verification budget or lockout refused the request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Provider or durable-state failure. An uncertain or terminal provider result never enables a factor.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /mfa/phone/disable:
+    post:
+      tags:
+      - MFA
+      summary: Remove the authenticated caller's phone MFA factor
+      description: >-
+        Requires the ordinary factor-removal settings step-up. It revokes pending
+        phone operations and recovery proofs, removes the routable number, and
+        retains only the configured pseudonymous consent receipt. The endpoint
+        remains available when phone delivery is disabled.
+      operationId: mfaPhoneDisable
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MfaPasswordConfirmRequest'
+      responses:
+        '204':
+          description: Phone factor removed
+        '401':
+          description: Session credential epoch is stale; no factor was changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Settings step-up or last-factor policy refused removal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StepUpError'
+        '413':
+          $ref: '#/components/responses/PhoneRequestTooLarge'
+        '429':
+          $ref: '#/components/responses/StepUpAttemptsExhausted'
+        '503':
+          description: Phone-factor state is unavailable; no factor was changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /mfa/email-sms/setup:
     post:
       tags:
@@ -12084,7 +12582,8 @@ paths:
 
         10 minutes). Requires an already-active standard MFA method. Email codes
 
-        are delivered via the email service; SMS is dev-only (403 outside a development or test environment).
+        are delivered via the email service. This legacy route accepts SMS only in development
+        and test. Production phone enrollment uses /mfa/phone/setup on an opted-in instance.
 
         In a development or test environment, SMS codes are returned in the response (`dev_codes`).
 
@@ -12215,7 +12714,8 @@ paths:
       summary: Verify email/SMS codes and activate methods
       description: 'Verifies the pending code(s) and activates the corresponding method(s).
 
-        In hardened recovery mode, both email AND sms codes must be provided.
+        In development and test, the legacy hardened flow requires both local codes.
+        Production email enrollment accepts the email code. Phone enrollment uses /mfa/phone/verify.
 
         Once the change commits, every connected client of the account receives
         a `permissions_changed` WebSocket event (`data` is `{}`). It is the same
@@ -12525,9 +13025,9 @@ paths:
       tags:
       - MFA
       summary: Toggle hardened recovery mode
-      description: 'When enabled, account recovery requires BOTH an email code AND an SMS
-
-        code simultaneously (dual-channel).
+      description: 'With a verified phone enrolled, hardened recovery requires the recovery email
+        proof and a phone code for the same recovery challenge. Email-only accounts continue
+        to use the recovery email and any reserved inline factor.
 
         Rate limit: 5 requests per minute (user-based).
 
@@ -12808,19 +13308,13 @@ paths:
       tags:
       - MFA
       summary: Set recovery-only MFA methods
-      description: 'Marks MFA methods as recovery-only (not usable for sign-in). The list
-
-        governs sign-in only: a step-up still accepts every factor. A recovery-only
-
-        TOTP also restricts its backup codes. A restriction must leave at least one
-
-        enabled sign-in method (TOTP, WebAuthn or email; SMS cannot answer a sign-in
-
-        challenge), unless the account has none, in which case the list can still be
-
-        set or cleared. Listing email or SMS automatically enables hardened recovery
-
-        mode.
+      description: 'Mark selected MFA methods as recovery-only. A recovery-only TOTP also
+        restricts its backup codes for sign-in. Inline step-up keeps its existing factor rules.
+        If the account has an eligible non-phone sign-in method (TOTP, WebAuthn or email),
+        at least one must remain available even when a verified phone is enrolled.
+        Selecting sms requires an eligible verified phone and at least one other
+        method (TOTP, WebAuthn or email) that remains eligible for sign-in.
+        Selecting email or sms automatically enables hardened recovery.
 
         Rate limit: 5 requests per minute (user-based).
 
@@ -13936,6 +14430,8 @@ paths:
                   - mfa_settings.recovery_hardened_set
                   - mfa_settings.email_sms_setup
                   - mfa_settings.email_sms_disable
+                  - mfa_settings.phone_enrollment
+                  - mfa_settings.phone_disable
                   - mfa_settings.backup_email_set
                   - mfa_settings.recovery_key_replace
                   - mfa_settings.recovery_key_remove
@@ -14733,7 +15229,8 @@ paths:
       - Servers
       summary: Update a server
       description: >-
-        Update server name and icon. Requires owner or admin role.
+        Update server settings (`name`, `icon_url`, `banner_url`, `allow_embedded_content`, and
+        `server_tag`). Requires the Manage Server permission (`PermManageServer`).
 
         Rate limit: 10 requests per minute.
 
@@ -14784,19 +15281,28 @@ paths:
             The same status also refuses an inline `data:image/` icon or banner that animates (#3856):
             `animated_not_supported` for an icon at every tier, `animated_server_banner_mach` for a
             banner on a server whose tier lacks animated banners. Static inline images are accepted.
+
+
+            The same status also refuses setting or changing `server_tag` on a server whose tier
+            lacks `AllowServerTag` (`code: "server_tag_mach2"`, `required_tier: "mach2"`,
+            `current_tier`). Clearing `server_tag` to `null` or re-sending the already-stored tag is
+            still allowed on a downgraded server.
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/DangerousActionMFAForbiddenError'
                 - $ref: '#/components/schemas/AnimatedMediaRefusedError'
+                - $ref: '#/components/schemas/ServerTagTierForbiddenError'
                 - $ref: '#/components/schemas/Error'
         '400':
           description: >-
             Invalid server ID, an unreadable or invalid request body (including an `mfa_code` over
-            256 characters), an invalid `icon_url` or `banner_url`, or an inline `data:image/` icon
+            256 characters), an invalid `icon_url` or `banner_url`, an inline `data:image/` icon
             or banner that is over the size limit, is not a base64 URL declaring PNG, JPEG, GIF or
-            WebP, or whose bytes are not one of those formats (#3856). Animation is detected from
+            WebP, or whose bytes are not one of those formats (#3856), or an invalid `server_tag`
+            (`code`: `invalid_server_tag`, `invalid_server_tag_text`, `server_tag_reserved`,
+            `invalid_server_tag_icon`, or `invalid_server_tag_color`). Animation is detected from
             the decoded bytes, not the declared MIME type, and an image the server cannot classify
             is refused.
           content:
@@ -14921,9 +15427,9 @@ paths:
       tags:
       - Servers
       summary: Get a server's entitlement set
-      description: 'Get the server-axis entitlement set (Groundspeed free / Mach
-        boosted) for a server. Members only. Every server resolves to Groundspeed
-        today; the Mach tier ships with server subscriptions (v1.0).
+      description: 'Get the server-axis entitlement set (`groundspeed`, `mach1`,
+        `mach2`, `mach3`, or `selfhost` on self-hosted deployments) for a server.
+        Members only.
 
         Rate limit: 30 requests per minute.
 
@@ -14944,10 +15450,7 @@ paths:
                     type: object
                     properties:
                       Tier:
-                        type: string
-                        enum:
-                        - groundspeed
-                        - mach
+                        $ref: '#/components/schemas/ServerTier'
                       MaxServerCustomEmoji:
                         type: integer
                       MaxServerStickers:
@@ -14960,6 +15463,9 @@ paths:
                         type: boolean
                       UnlockServerVideoQualityCaps:
                         type: boolean
+                      AllowServerTag:
+                        type: boolean
+                        description: True for Mach 2, Mach 3, and self-hosted servers; false for Groundspeed and Mach 1.
         '400':
           description: Invalid server ID
           content:
@@ -17325,6 +17831,13 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/Role'
+                  capabilities:
+                    type: object
+                    properties:
+                      voice_any_rank:
+                        type: boolean
+                        description: Supports rank-aware Mute, Deafen and Move Members.
+                        example: true
                   viewer:
                     $ref: '#/components/schemas/RoleListViewer'
         '400':
@@ -17992,7 +18505,7 @@ paths:
         - Voice
       summary: Server-deafen a member
       description: >-
-        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. Existing moderation permission and role hierarchy checks apply. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
+        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. The caller needs Deafen Members (`deafen_members`) at server scope. A channel override that allows Deafen Members does not enable this route. Reach follows the voice rank. With Deafen Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Deafen any rank (`deafen_members_any_rank`) at server scope. The server owner reaches every member. An Administrator reaches every member, the owner included. A caller who is neither the owner nor an Administrator cannot target themselves. When the target is in voice, the caller must also hold Deafen Members on each voice channel the target is in, is joining or holds a voice session in, if the caller can see that channel. A channel deny of Deafen Members there refuses the request. Channels the caller cannot see are skipped. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
       operationId: voiceServerDeafen
       security:
         - BearerAuth: []
@@ -18028,7 +18541,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description: Not a member of this server, insufficient permissions, or hierarchy violation
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Deafen Members at server scope, or a visible voice channel the target is in, is joining or holds a voice session in denies it. `Cannot moderate a member with equal or higher role position`: the caller has Deafen Members, but the target is out of reach and the caller lacks Deafen any rank at server scope; or the caller targets themselves and is neither the owner nor an Administrator.
           content:
             application/json:
               schema:
@@ -18052,7 +18566,7 @@ paths:
         - Voice
       summary: Remove a server deafen from a member
       description: >-
-        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. Existing moderation permission and role hierarchy checks apply. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
+        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. The caller needs Deafen Members (`deafen_members`) at server scope. A channel override that allows Deafen Members does not enable this route. Reach follows the voice rank. With Deafen Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Deafen any rank (`deafen_members_any_rank`) at server scope. The server owner reaches every member. An Administrator reaches every member, the owner included. A caller who is neither the owner nor an Administrator cannot target themselves. When the target is in voice, the caller must also hold Deafen Members on each voice channel the target is in, is joining or holds a voice session in, if the caller can see that channel. A channel deny of Deafen Members there refuses the request. Channels the caller cannot see are skipped. Undeafen also clears the server mute. When the target is server-muted, the caller must also hold Mute Members at server scope, Mute any rank for a member above their position or the owner, and Mute Members on each visible voice channel above. Otherwise the request is refused and neither flag changes. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
       operationId: voiceServerUndeafen
       security:
         - BearerAuth: []
@@ -18088,7 +18602,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description: Not a member of this server, insufficient permissions, or hierarchy violation
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Deafen Members at server scope, or a visible voice channel the target is in, is joining or holds a voice session in denies it. `Cannot moderate a member with equal or higher role position`: the caller has Deafen Members, but the target is out of reach and the caller lacks Deafen any rank at server scope; or the caller targets themselves and is neither the owner nor an Administrator.
           content:
             application/json:
               schema:
@@ -18113,7 +18628,7 @@ paths:
         - Voice
       summary: Force-disconnect a member from voice
       description: >-
-        Durably queue disconnect commands for exact registered voice sessions in this server, including staged sessions. Requires Move Members and role hierarchy. Since #452 Move Members is decided at channel scope, with no server-scope step: before hierarchy is checked, a caller who could hold Move Members on no channel of this server gets the same 403 `Insufficient permissions` whatever else is wrong with the request. Move Members is checked on each channel holding a target session: sessions in channels the caller cannot see are not touched, and a visible channel where the caller lacks Move Members refuses the whole request with 403. No registered target in a channel the caller can see returns 409. HTTP 202 with enforcement_status queued confirms durable acceptance, not transport closure. Applied disconnects emit voice.left, which drives temporary SBAC grant cleanup. Rate limit: 10 requests per minute per user.
+        Durably queue disconnect commands for exact registered voice sessions in this server, including staged sessions. Move Members (`move_members`) is decided at channel scope, with no server-scope step: the caller needs it on each visible channel that holds a target session, so a channel allow grants it and a channel deny refuses it. Reach follows the voice rank. With Move Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Move any rank (`move_members_any_rank`) on that channel. The upgrade that added Move any rank set it on every role that held Move Members. The server owner reaches every member. An Administrator reaches every member, the owner included. A caller who is neither the owner nor an Administrator cannot disconnect themselves: 403 `Cannot moderate a member with equal or higher role position`. Before any voice state is read, that self check runs first; then a caller who can hold Move Members on no voice channel of this server gets 403 `Insufficient permissions`, and a caller who can hold Move Members but not Move any rank on any voice channel gets 403 `Cannot moderate a member with equal or higher role position` for a target out of reach. That text is kept for compatibility; a member at the same position is within reach. Sessions in channels the caller cannot see are not touched. A visible channel where the caller lacks Move Members refuses the whole request with 403 `Insufficient permissions`, and one where the caller has Move Members but the target is out of reach refuses it with the hierarchy 403. No registered target in a channel the caller can see returns 409. HTTP 202 with enforcement_status queued confirms durable acceptance, not transport closure. Applied disconnects emit voice.left, which drives temporary SBAC grant cleanup. Rate limit: 10 requests per minute per user.
       operationId: voiceServerDisconnect
       security:
         - BearerAuth: []
@@ -18149,10 +18664,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description:
-            Not a member of this server, insufficient permissions (Move Members required on
-            every visible channel holding a target session; a channel allow grants it, a channel
-            deny refuses it), or hierarchy violation (target has equal or higher role position)
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Move Members on a visible channel that holds a target session (a channel allow grants it, a channel deny refuses it), or can hold it on no voice channel. `Cannot moderate a member with equal or higher role position`: the caller has Move Members, but the target has a higher role position or owns the server and the caller lacks Move any rank; or the caller targets themselves and is neither the owner nor an Administrator.
           content:
             application/json:
               schema:
@@ -18190,10 +18703,18 @@ paths:
         caller who could hold Move Members on no channel of this server gets the same 403
         `Insufficient permissions` before the body is read), plus the caller''s own View
         and Join access to the destination; when a temporary grant is needed the caller must
-        also hold Speak there. By deliberate design (ADR-0023) move does NOT enforce role
-        hierarchy: a Move Members holder may move any member, including higher roles and the
-        server owner. Every non-self move that crosses hierarchy or writes a temporary grant is
-        recorded in the audit log.
+        also hold Speak there. Reach follows the voice rank (ADR-0023 Decision 5). With Move
+        Members alone, the caller reaches a member whose highest role position is at or below
+        their own, a member at the same position included. A member with a higher position, or
+        the server owner, also needs Move any rank (`move_members_any_rank`) on the destination
+        and on every source channel the caller can see. The server owner reaches every member.
+        An Administrator reaches every member, the owner included. A channel where the caller
+        has Move Members but the target is out of reach refuses the move with 403 `Cannot
+        moderate a member with equal or higher role position`. That text is kept for
+        compatibility; a member at the same position is within reach. Before the body is read,
+        a caller who can hold Move Members but not Move any rank on any voice channel gets that
+        403 for a target out of reach. Every non-self move that crosses hierarchy or writes a
+        temporary grant is recorded in the audit log.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -18240,7 +18761,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Not a member of this server, or insufficient permissions (see Authorization above). A missing, non-voice, foreign or inaccessible destination answers the same 403.
+          description: Not a member of this server, insufficient permissions, or a target out of the caller's reach (see Authorization above). A missing, non-voice, foreign or inaccessible destination answers the same 403 as insufficient permissions.
           content:
             application/json:
               schema:
@@ -18257,7 +18778,7 @@ paths:
         - Voice
       summary: Server-mute a member
       description: >-
-        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. Existing moderation permission and role hierarchy checks apply. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
+        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. The caller needs Mute Members (`mute_members`) at server scope. A channel override that allows Mute Members does not enable this route. Reach follows the voice rank. With Mute Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Mute any rank (`mute_members_any_rank`) at server scope. The server owner reaches every member. An Administrator reaches every member, the owner included. A caller who is neither the owner nor an Administrator cannot target themselves. When the target is in voice, the caller must also hold Mute Members on each voice channel the target is in, is joining or holds a voice session in, if the caller can see that channel. A channel deny of Mute Members there refuses the request. Channels the caller cannot see are skipped. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
       operationId: voiceServerMute
       security:
         - BearerAuth: []
@@ -18293,9 +18814,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description:
-            Not a member of this server, insufficient permissions, or hierarchy violation (target
-            has equal or higher role position)
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Mute Members at server scope, or a visible voice channel the target is in, is joining or holds a voice session in denies it. `Cannot moderate a member with equal or higher role position`: the caller has Mute Members, but the target is out of reach and the caller lacks Mute any rank at server scope; or the caller targets themselves and is neither the owner nor an Administrator.
           content:
             application/json:
               schema:
@@ -18319,7 +18839,7 @@ paths:
         - Voice
       summary: Remove a server mute from a member
       description: >-
-        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. Existing moderation permission and role hierarchy checks apply. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
+        Save the complete moderator-owned mute/deafen policy and exact-session enforcement commands in one transaction. The caller needs Mute Members (`mute_members`) at server scope. A channel override that allows Mute Members does not enable this route. Reach follows the voice rank. With Mute Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Mute any rank (`mute_members_any_rank`) at server scope. The server owner reaches every member. An Administrator reaches every member, the owner included. A caller who is neither the owner nor an Administrator cannot target themselves. When the target is in voice, the caller must also hold Mute Members on each voice channel the target is in, is joining or holds a voice session in, if the caller can see that channel. A channel deny of Mute Members there refuses the request. Channels the caller cannot see are skipped. Both flags and an authorization revision are frozen before commit; offline policy records a null-target marker. HTTP 200 with enforcement_status queued confirms saved policy and durable queue acceptance, not media application. Deafen implies mute; unmute requires undeafen first. Rate limit: 10 requests per minute per user.
       operationId: voiceServerUnmute
       security:
         - BearerAuth: []
@@ -18355,7 +18875,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description: Not a member of this server, insufficient permissions, or hierarchy violation
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Mute Members at server scope, or a visible voice channel the target is in, is joining or holds a voice session in denies it. `Cannot moderate a member with equal or higher role position`: the caller has Mute Members, but the target is out of reach and the caller lacks Mute any rank at server scope; or the caller targets themselves and is neither the owner nor an Administrator.
           content:
             application/json:
               schema:
@@ -18388,13 +18909,25 @@ paths:
         If no TEMPORARY grant exists for the (user, channel) pair the call is a no-op and returns
         `revoked: false`; a permanent override is never touched.
 
-        Requires the Move Members permission; the target must be strictly lower in role hierarchy
-        than the caller (this is a moderation action — it does NOT inherit the move endpoint''s
-        hierarchy exception). `channel_id` must be a voice channel of this server on which the
-        caller holds View and Move Members; a missing, foreign, non-voice or inaccessible channel
-        answers 403. Since #452 there is no server-scope Move step: Move Members on `channel_id`
-        decides, and a caller who could hold Move Members on no channel of this server gets the
-        same 403 `Insufficient permissions` before hierarchy or the body is checked.
+        `channel_id` must be a voice channel of this server on which the caller holds View and
+        Move Members; a missing, foreign, non-voice or inaccessible channel answers 403
+        `Insufficient permissions`. Since #452 there is no server-scope Move step: Move Members
+        on `channel_id` decides. Reach follows the voice rank
+        (ADR-0023 Decision 5). With Move Members alone, the caller reaches a member whose
+        highest role position is at or below their own, a member at the same position included.
+        A member with a higher position, or the server owner, also needs Move any rank
+        (`move_members_any_rank`) on `channel_id`. The server owner reaches every member. An
+        Administrator reaches every member, the owner included. A target out of reach answers 403
+        `Cannot moderate a member with equal or higher role position`. That text is kept for
+        compatibility; a member at the same position is within reach.
+
+        After the membership check, three checks run before the body is read, in this order. A
+        caller who is neither the owner nor an Administrator cannot target themselves: 403
+        `Cannot moderate a member with equal or higher role position`. A caller who can hold Move Members on no voice channel
+        of this server gets 403 `Insufficient permissions`. A caller who can hold Move Members
+        but not Move any rank on any voice channel gets 403 `Cannot moderate a member with
+        equal or higher role position` for a target out of reach. Each of these answers comes
+        before the 400 for a missing or invalid `channel_id`.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -18444,8 +18977,8 @@ paths:
         '403':
           description: Not a member of this server, insufficient permissions (Move Members required
             on channel_id, plus View on channel_id; a missing, foreign or
-            non-voice channel_id answers the same 403), or hierarchy violation (target has equal
-            or higher role position)
+            non-voice channel_id answers the same 403), a target out of the caller's reach,
+            or the caller themselves (see the description)
           content:
             application/json:
               schema:
@@ -18456,7 +18989,7 @@ paths:
         - Voice
       summary: Send a user-level deafen command
       description: >-
-        Durably queue user-level moderation for exact registered voice sessions in this scope. Cannot target yourself; existing membership, permission and hierarchy checks apply. The permission is also checked on each channel holding a target session: sessions in channels the caller cannot see are not touched, and a visible channel where the caller lacks the permission refuses the whole request with 403. The participant can undo this user-level action. HTTP 202 with enforcement_status queued confirms durable acceptance, not media application. Rate limit: 10 requests per minute per user.
+        Durably queue a user-level deafen for exact registered voice sessions in this scope. Cannot target yourself (400). The caller needs Deafen Members (`deafen_members`) on each visible channel that holds a target session. No server-scope permission is required, so a channel override that allows Deafen Members enables this session deafen in that channel. The persistent server deafen (`POST /servers/{id}/voice/{userId}/deafen`) still needs Deafen Members at server scope. Reach follows the voice rank. With Deafen Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Deafen any rank (`deafen_members_any_rank`) on that channel. The server owner reaches every member. An Administrator reaches every member, the owner included. Sessions in channels the caller cannot see are not touched; if no target session is in a channel the caller can see, the response is 400. A visible channel where the caller lacks Deafen Members refuses the whole request with 403 `Insufficient permissions`. A visible channel where the caller has Deafen Members but the target is out of reach refuses it with 403 `Cannot moderate a member with equal or higher role position`. That text is kept for compatibility; a member at the same position is within reach. Before any voice state is read, a caller who can hold Deafen Members on no voice channel gets the first 403, and a caller who can hold Deafen Members but not Deafen any rank on any voice channel gets the second 403 for a target out of reach. The participant can undo this user-level action. HTTP 202 with enforcement_status queued confirms durable acceptance, not media application. Rate limit: 10 requests per minute per user.
       operationId: voiceUserDeafen
       security:
         - BearerAuth: []
@@ -18491,7 +19024,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description: Not a member of this server, insufficient permissions at server scope or on a visible channel holding a target session, or hierarchy violation
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Deafen Members on a visible channel that holds a target session, or can hold it on no voice channel. `Cannot moderate a member with equal or higher role position`: the caller has Deafen Members, but the target has a higher role position or owns the server and the caller lacks Deafen any rank.
           content:
             application/json:
               schema:
@@ -18510,7 +19044,7 @@ paths:
         - Voice
       summary: Send a user-level mute command
       description: >-
-        Durably queue user-level moderation for exact registered voice sessions in this scope. Cannot target yourself; existing membership, permission and hierarchy checks apply. The permission is also checked on each channel holding a target session: sessions in channels the caller cannot see are not touched, and a visible channel where the caller lacks the permission refuses the whole request with 403. The participant can undo this user-level action. HTTP 202 with enforcement_status queued confirms durable acceptance, not media application. Rate limit: 10 requests per minute per user.
+        Durably queue a user-level mute for exact registered voice sessions in this scope. Cannot target yourself (400). The caller needs Mute Members (`mute_members`) on each visible channel that holds a target session. No server-scope permission is required, so a channel override that allows Mute Members enables this session mute in that channel. The persistent server mute (`POST /servers/{id}/voice/{userId}/mute`) still needs Mute Members at server scope. Reach follows the voice rank. With Mute Members alone, the caller reaches a member whose highest role position is at or below their own, a member at the same position included. A member with a higher position, or the server owner, also needs Mute any rank (`mute_members_any_rank`) on that channel. The server owner reaches every member. An Administrator reaches every member, the owner included. Sessions in channels the caller cannot see are not touched; if no target session is in a channel the caller can see, the response is 400. A visible channel where the caller lacks Mute Members refuses the whole request with 403 `Insufficient permissions`. A visible channel where the caller has Mute Members but the target is out of reach refuses it with 403 `Cannot moderate a member with equal or higher role position`. That text is kept for compatibility; a member at the same position is within reach. Before any voice state is read, a caller who can hold Mute Members on no voice channel gets the first 403, and a caller who can hold Mute Members but not Mute any rank on any voice channel gets the second 403 for a target out of reach. The participant can undo this user-level action. HTTP 202 with enforcement_status queued confirms durable acceptance, not media application. Rate limit: 10 requests per minute per user.
       operationId: voiceUserMute
       security:
         - BearerAuth: []
@@ -18545,7 +19079,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "403":
-          description: Not a member of this server, insufficient permissions at server scope or on a visible channel holding a target session, or hierarchy violation
+          description: >-
+            `Not a member of this server`: the caller is not a member. `Insufficient permissions`: the caller lacks Mute Members on a visible channel that holds a target session, or can hold it on no voice channel. `Cannot moderate a member with equal or higher role position`: the caller has Mute Members, but the target has a higher role position or owns the server and the caller lacks Mute any rank.
           content:
             application/json:
               schema:
@@ -19021,12 +19556,26 @@ paths:
           description: >-
             Validation error. A new inline `data:image/` avatar or banner returns
             `code: inline_profile_image_unsupported` with a message that names the upload route.
-            The refusal rolls back the whole request, so no other field in it is applied.
+            An invalid `badge_server_id` returns `code: invalid_badge_server_id`, and selecting a
+            server with no configured tag returns `code: server_has_no_tag`. The refusal rolls back
+            the whole request, so no other field in it is applied.
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/InlineProfileImageError'
+                - $ref: '#/components/schemas/UserBadgeBadRequestError'
+                - $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            Badge server not permitted: `code: not_server_member` when the caller is not a member of
+            `badge_server_id` (or the server does not exist — identical response to prevent server-ID
+            probing), or `code: server_tag_unavailable` when the server's tier lacks `AllowServerTag`.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/UserBadgeForbiddenError'
                 - $ref: '#/components/schemas/Error'
         '409':
           description: Username already taken
@@ -20914,8 +21463,13 @@ paths:
 
         | `subscribed` | `channel_id` | Channel subscription confirmed |
 
-        | `message` | `id`, `channel_id`, `user_id`, `username`, `display_name`, `avatar_url`, `content`,
-        `key_version`, `created_at` | New message |
+        | `message` | `id`, `channel_id`, `user_id`, `username`, `display_name`, `avatar_url`,
+        `server_tag` (optional), `content`, `key_version`, `created_at` | New channel message (includes
+        optional `server_tag` when the sender wears an entitled server tag) |
+
+        | `dm_message` | `id`, `conversation_id`, `user_id`, `username`, `display_name`, `avatar_url`,
+        `server_tag` (optional), `content`, `key_version`, `created_at` | New DM message (includes
+        optional `server_tag` when the sender wears an entitled server tag) |
 
         | `message_ack` | `nonce`, `id`, `channel_id`, `created_at` | Message persisted (sent to author)
         |
@@ -20940,7 +21494,7 @@ paths:
 
         | `unread_notify` | `channel_id`, `server_id` | Unread notification |
 
-        | `profile_updated` | `user_id`, `username`, `display_name`, `avatar_url`, `header_image_url`, `color_scheme` | Profile changed; delivered to the owner and accepted friends, shared-server peers and current DM co-participants unless either account blocked the other |
+        | `profile_updated` | `user_id`, `username`, `display_name`, `avatar_url`, `header_image_url`, `color_scheme`, `server_tag` | Profile changed (including server-tag badge updates, clears, revocations, or edits); delivered to the owner and accepted friends, shared-server peers and current DM co-participants unless either account blocked the other |
 
         | `preferences_updated` | `version` | Preferences sync trigger |
 
@@ -20961,7 +21515,8 @@ paths:
         `ClearSenderActiveCategory` additionally require a previously delivered sender/category
         projection on this connection. |
 
-        | `server_updated` | `server_id`, `name`, `icon_url` | Server modified |
+        | `server_updated` | `server_id`, `name`, `icon_url`, `banner_url`, `allow_embedded_content`,
+        `server_tag` | Server modified |
 
         | `server_deleted` | `server_id` | Server deleted |
 
@@ -20981,8 +21536,8 @@ paths:
 
         | `channel_deleted` | `channel_id`, `server_id` | Channel deleted |
 
-        | `member_joined` | `server_id`, `user_id`, `username`, `display_name`, `avatar_url`, `role` |
-        New member |
+        | `member_joined` | `server_id`, `user_id`, `username`, `display_name`, `avatar_url`, `role`,
+        `server_tag` (optional) | New member |
 
         | `member_removed` | `server_id`, `user_id` | Member left/kicked |
 
@@ -21344,6 +21899,12 @@ components:
               error_code:
                 type: string
                 enum: [voice_command_queue_full]
+    PhoneRequestTooLarge:
+      description: The request body exceeds 16 KiB.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
     BadRequest:
       description: Validation error
       content:
@@ -23015,7 +23576,7 @@ components:
       description: >-
         Server features advertised on the two override list GETs only. `GET
         /channels/{id}/permissions` carries `ChannelScopedManagementCapabilities` and never
-        `effective_permissions`. Each flag describes the server, not the caller.
+        `effective_permissions` or `voice_any_rank`. Each flag describes the server, not the caller.
       allOf:
       - $ref: '#/components/schemas/ChannelScopedManagementCapabilities'
       - type: object
@@ -23025,6 +23586,10 @@ components:
             description: >-
               The server serves `GET /channels/{id}/overrides/effective` and
               `GET /categories/{id}/overrides/effective`. A server without them omits the flag.
+            example: true
+          voice_any_rank:
+            type: boolean
+            description: Supports rank-aware Mute, Deafen and Move Members.
             example: true
     ChannelScopedManagementCapabilities:
       type: object
@@ -23247,6 +23812,66 @@ components:
           enum:
           - animated_not_supported
           - animated_server_banner_mach
+      required:
+      - error
+      - code
+    ServerTagTierForbiddenError:
+      type: object
+      additionalProperties: false
+      description: >-
+        Returned when setting or changing `server_tag` on a server whose tier lacks
+        `AllowServerTag` (Groundspeed or Mach 1). Clearing to `null` or re-sending the
+        already-stored tag remains allowed.
+      properties:
+        error:
+          type: string
+          example: Server tags require Mach 2 or higher
+        code:
+          type: string
+          enum:
+          - server_tag_mach2
+        required_tier:
+          $ref: '#/components/schemas/ServerTier'
+        current_tier:
+          $ref: '#/components/schemas/ServerTier'
+      required:
+      - error
+      - code
+      - required_tier
+      - current_tier
+    UserBadgeBadRequestError:
+      type: object
+      additionalProperties: false
+      description: >-
+        Returned by PATCH /users/me when `badge_server_id` is malformed or references a server
+        that does not currently have a configured server tag.
+      properties:
+        error:
+          type: string
+          example: Selected server has no configured tag
+        code:
+          type: string
+          enum:
+          - invalid_badge_server_id
+          - server_has_no_tag
+      required:
+      - error
+      - code
+    UserBadgeForbiddenError:
+      type: object
+      additionalProperties: false
+      description: >-
+        Returned by PATCH /users/me when the caller cannot wear `badge_server_id` because they are
+        not a member (or the server does not exist) or the server's tier lacks `AllowServerTag`.
+      properties:
+        error:
+          type: string
+          example: You are not a member of that server
+        code:
+          type: string
+          enum:
+          - not_server_member
+          - server_tag_unavailable
       required:
       - error
       - code
@@ -23905,6 +24530,14 @@ components:
             type: string
           maxItems: 5
           description: HTTP(S) URLs, max 500 chars each
+        badge_server_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >-
+            Tri-state opt-in server tag badge selector. Omit to leave unchanged, set to `null` to
+            clear the worn badge, or provide a server UUID the caller belongs to whose tier grants
+            `AllowServerTag` and has a configured tag.
     ChangePasswordRequest:
       type: object
       required:
@@ -24172,6 +24805,14 @@ components:
             The server's uploaded banner URL, a `data:image/` URL, or null to remove. An animated
             inline banner is refused with a 403 unless the server's tier allows animated banners.
             Re-sending the inline value the server already stores is a no-op.
+        server_tag:
+          allOf:
+          - $ref: '#/components/schemas/ServerTag'
+          nullable: true
+          description: >-
+            Optional tri-state server tag update. Omit to leave unchanged, send `null` to clear
+            (allowed at any tier), or send `{text, icon, color}` to set/update (requires Mach 2+
+            or self-hosted; re-sending the stored normalized tag on a downgraded server is a no-op).
         mfa_code:
           $ref: '#/components/schemas/DangerousActionMFACode'
     ExpirationRequest:
@@ -24685,6 +25326,23 @@ components:
           type: array
           items:
             type: string
+        badge_server_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >-
+            Self-only raw server ID whose tag the user opted to wear (`null` when none, and `null` on
+            `/auth/login` or `/auth/mfa/verify` responses until hydrated by `GET /users/me`). Preserved
+            while a server is downgraded below Mach 2 so clients can display a paused state and clear
+            option; never exposed on peer surfaces.
+        server_tag:
+          allOf:
+          - $ref: '#/components/schemas/ServerTag'
+          nullable: true
+          description: >-
+            Active server tag worn by the user (`null` when unset, not a member, the server's tier
+            lacks `AllowServerTag`, or on `/auth/login` and `/auth/mfa/verify` until hydrated by
+            `GET /users/me`).
         email_verified:
           type: boolean
         age_verified:
@@ -24720,7 +25378,10 @@ components:
       type: string
       enum:
       - groundspeed
-      - mach
+      - mach1
+      - mach2
+      - mach3
+      - selfhost
     MediaEntitlements:
       type: object
       properties:
@@ -24743,6 +25404,56 @@ components:
         channel_audio_uplift:
           type: boolean
           description: True when a fixed channel audio standard widened allowed_audio_tiers/min_ptime_ms, bounded by server_tier.
+    ServerTag:
+      type: object
+      additionalProperties: false
+      required:
+      - text
+      - icon
+      - color
+      properties:
+        text:
+          type: string
+          minLength: 2
+          maxLength: 5
+          description: >-
+            NFC-normalized Unicode tag text (2-5 runes, <= 20 UTF-8 bytes, case preserved).
+            Whitespace, control/bidi/combining characters, markup delimiters, and reserved
+            staff/system impersonation strings are rejected.
+        icon:
+          type: string
+          enum:
+          - shield
+          - star
+          - flame
+          - zap
+          - crown
+          - swords
+          - compass
+          - rocket
+          - gem
+          - leaf
+          - heart
+          - music
+          - gamepad
+          - code
+          - globe
+          - sparkles
+        color:
+          type: string
+          enum:
+          - rose
+          - crimson
+          - ember
+          - amber
+          - lime
+          - emerald
+          - teal
+          - sky
+          - cobalt
+          - indigo
+          - violet
+          - slate
     Server:
       type: object
       properties:
@@ -24767,6 +25478,13 @@ components:
             server's channels.
         server_tier:
           $ref: '#/components/schemas/ServerTier'
+        server_tag:
+          allOf:
+          - $ref: '#/components/schemas/ServerTag'
+          nullable: true
+          description: >-
+            Active server tag when the server's tier allows server tags and a tag is configured;
+            null when unset or suppressed by downgrade.
         created_at:
           type: string
           format: date-time
@@ -24893,6 +25611,14 @@ components:
           format: date-time
           nullable: true
           description: Server-stamped expiry time; eligible rows are removed by the bounded five-minute expiry worker after startup preflight.
+    SentMessage:
+      allOf:
+      - $ref: '#/components/schemas/Message'
+      - type: object
+        properties:
+          server_tag:
+            $ref: '#/components/schemas/ServerTag'
+            description: Active server tag worn by the author; omitted when unset or suppressed by tier/membership.
     MessageWithUser:
       allOf:
       - $ref: '#/components/schemas/Message'
@@ -24906,6 +25632,9 @@ components:
           avatar_url:
             type: string
             nullable: true
+          server_tag:
+            $ref: '#/components/schemas/ServerTag'
+            description: Active server tag worn by the author; omitted when unset, suppressed, or on bulk search backfill.
           attachments:
             type: array
             description: Present only when the message has file attachments.
@@ -24978,6 +25707,9 @@ components:
         avatar_url:
           type: string
           nullable: true
+        server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the member; omitted when unset or suppressed.
         role:
           type: string
           enum:
@@ -25366,6 +26098,9 @@ components:
               color_scheme:
                 type: string
                 nullable: true
+              server_tag:
+                $ref: '#/components/schemas/ServerTag'
+                description: Active server tag worn by the participant; omitted when unset or suppressed.
               role:
                 type: string
                 enum:
@@ -25530,6 +26265,9 @@ components:
         avatar_url:
           type: string
           nullable: true
+        server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the author; omitted when unset or suppressed.
         attachments:
           type: array
           description: Present only when the message has file attachments
@@ -25668,6 +26406,9 @@ components:
         avatar_url:
           type: string
           nullable: true
+        server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the friend; omitted when unset or suppressed.
         created_at:
           type: string
           format: date-time
@@ -25688,6 +26429,9 @@ components:
         from_avatar_url:
           type: string
           nullable: true
+        from_server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the sender; omitted when unset or suppressed.
         to_user_id:
           type: string
           format: uuid
@@ -25699,6 +26443,9 @@ components:
         to_avatar_url:
           type: string
           nullable: true
+        to_server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the recipient; omitted when unset or suppressed.
         direction:
           type: string
           enum:
@@ -26167,6 +26914,9 @@ components:
           type: array
           items:
             type: string
+        server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the user (omits `server_id` and `badge_server_id`); omitted when unset or suppressed.
         created_at:
           type: string
           format: date-time
@@ -26241,9 +26991,10 @@ components:
           - backup_code
           - webauthn
           - email
+          - sms
         code:
           type: string
-          description: Required for totp, backup_code, and email methods
+          description: Required for totp, backup_code, email, and sms methods. For sms, the server derives the current durable delivery operation from the signed challenge; callers do not supply a provider ID or operation ID.
         assertion:
           type: object
           description: WebAuthn assertion JSON — required for the webauthn method
@@ -26733,6 +27484,48 @@ components:
           - webauthn
           description: Advisory. The factor to preselect among methods (most recently used, then the strongest). Omitted
             when none applies or when the read fails; it never decides whether a challenge is issued.
+    PhoneMFAEnrollmentUnavailable:
+      allOf:
+      - $ref: '#/components/schemas/Error'
+      - type: object
+        description: After confirmed phone dispatch, an email delivery failure includes all three retry fields for the originating account and session.
+        properties:
+          enrollment_id:
+            type: string
+            format: uuid
+          retry_after:
+            type: string
+            format: date-time
+          expires_at:
+            type: string
+            format: date-time
+    PhoneMFAOperation:
+      type: object
+      required:
+      - enrollment_id
+      - masked_destination
+      - route
+      - expires_at
+      - retry_after
+      - requires_email_code
+      properties:
+        enrollment_id:
+          type: string
+          format: uuid
+        masked_destination:
+          type: string
+        route:
+          type: string
+          enum: [text, whatsapp]
+        expires_at:
+          type: string
+          format: date-time
+        retry_after:
+          type: string
+          format: date-time
+        requires_email_code:
+          type: boolean
+          description: True when activation requires the SMTP proof for this enrollment.
     MfaStatus:
       type: object
       properties:

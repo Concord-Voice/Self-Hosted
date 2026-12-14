@@ -32,7 +32,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 )
 
 // ipOtherPurpose is a purpose that is not p, for minting a foreign token.
@@ -52,11 +54,24 @@ func ipRequireStillValidFor(t *testing.T, h *Handler, userID string, purpose ste
 	require.True(t, ok, "a token refused by another consumer must survive for its own purpose %q", purpose)
 }
 
+type unavailablePhoneDelivery struct{}
+
+func (unavailablePhoneDelivery) Start(context.Context, phoneverify.StartRequest) (phoneverify.Verification, error) {
+	return phoneverify.Verification{}, phoneverify.ErrUnavailable
+}
+
+func (unavailablePhoneDelivery) Check(context.Context, phoneverify.CheckRequest) (phoneverify.CheckResult, error) {
+	return phoneverify.CheckResult{}, phoneverify.ErrUnavailable
+}
+
 func TestInlinePurpose_EveryMFASettingsConsumer(t *testing.T) {
 	db := iuNewTestDB(t)
 	kr := iuKeyring(t)
 	rdb := iuNewTestRedis(t)
 	h := sfWebAuthnHandler(t, db, rdb, kr)
+	phoneHandler := sfWebAuthnHandler(t, db, rdb, kr)
+	phoneHandler.SetPhoneOperations(&PhoneOperations{db: db, keyring: kr, limits: rdb,
+		phone: config.PhoneMFAConfig{Enabled: true}, provider: unavailablePhoneDelivery{}, generationID: "test"})
 
 	key := base64.StdEncoding.EncodeToString([]byte("ip-overwrite-recovery-key-32-byt"))
 	salt := base64.StdEncoding.EncodeToString([]byte("ip-overwrite-salt-16"))
@@ -82,6 +97,8 @@ func TestInlinePurpose_EveryMFASettingsConsumer(t *testing.T) {
 		{purpose: stepup.PurposeRecoveryHardenedSet, method: http.MethodPut, body: `{"password":%[1]q,"mfa_code":%[2]q,"enabled":true}`, handler: h.SetRecoveryHardened},
 		{purpose: stepup.PurposeEmailSmsSetup, method: http.MethodPost, body: `{"password":%[1]q,"mfa_code":%[2]q,"methods":["email"]}`, handler: h.EmailSmsSetup},
 		{purpose: stepup.PurposeEmailSmsDisable, method: http.MethodPost, body: `{"password":%[1]q,"mfa_code":%[2]q}`, handler: h.EmailSmsDisable},
+		{purpose: stepup.PurposePhoneEnrollment, method: http.MethodPost, body: `{"password":%[1]q,"mfa_code":%[2]q,"phone":"+12025550178","route":"text","consent_version":"test","consented":true}`, handler: phoneHandler.PhoneEnrollmentStart},
+		{purpose: stepup.PurposePhoneDisable, method: http.MethodPost, body: `{"password":%[1]q,"mfa_code":%[2]q}`, handler: phoneHandler.PhoneDisable},
 		{purpose: stepup.PurposeBackupEmailSet, method: http.MethodPut, body: `{"email":"ip@example.test","password":%[1]q,"mfa_code":%[2]q}`, handler: h.SetBackupEmail},
 		{purpose: stepup.PurposeRecoveryKeyReplace, method: http.MethodPut,
 			body:    `{"recovery_wrapped_private_key":"` + key + `","recovery_key_salt":"` + salt + `","password":%[1]q,"mfa_code":%[2]q}`,
@@ -95,7 +112,7 @@ func TestInlinePurpose_EveryMFASettingsConsumer(t *testing.T) {
 		{purpose: stepup.PurposeRecoveryCircleUpsert, method: http.MethodPut, body: `{"password":%[1]q,"mfa_code":%[2]q,"threshold_k":2,"total_shares_n":3,"shares":[]}`, handler: h.UpsertRecoveryCircle},
 		{purpose: stepup.PurposeRecoveryCircleDelete, method: http.MethodDelete, body: `{"password":%[1]q,"mfa_code":%[2]q}`, handler: h.DeleteRecoveryCircle},
 	}
-	require.Len(t, routes, 15, "every MFA-settings consumer, including factor removal")
+	require.Len(t, routes, 17, "every MFA-settings consumer, including factor removal")
 
 	for _, r := range routes {
 		t.Run(string(r.purpose), func(t *testing.T) {
@@ -114,6 +131,10 @@ func TestInlinePurpose_EveryMFASettingsConsumer(t *testing.T) {
 					c.Params = gin.Params{{Key: "id", Value: param}}
 				}
 				r.handler(c)
+				c.Writer.WriteHeaderNow()
+				if w.Code == http.StatusNoContent {
+					return w.Code, nil
+				}
 				return w.Code, iuBody(t, w)
 			}
 
@@ -249,7 +270,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 // route passing another route's purpose: that is pinned at the handler, as in
 // internal/users/key_reset_inline_purpose_test.go.
 func TestInlinePurpose_TablesCoverTheClosedSet(t *testing.T) {
-	require.Len(t, stepup.Purposes(), 14+33)
+	require.Len(t, stepup.Purposes(), 17+32)
 }
 
 // TestInlinePurpose_ProductionVerifierCallerCensus makes a new verifier caller

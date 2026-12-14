@@ -84,7 +84,7 @@ func (r *recoveryCompletionRecorder) CompleteRecovery(c *gin.Context, _, _ strin
 func TestRecoveryChallengeRefusesUnreservedFactorBeforeSpendingIt(t *testing.T) {
 	f := newVerifyFixture(t)
 	h, _ := scriptedHandlerFull(t, f.state, "test", f.h.keyring, []scriptedAnswer{{match: recoveryPolicyQuery, values: []driver.Value{[]byte("{webauthn}"), false, []byte("{totp,webauthn}"), true, true, ""}}}, nil)
-	token, _, err := h.GenerateRecoveryChallenge(context.Background(), enrollUser)
+	token, _, err := h.GenerateRecoveryChallenge(context.Background(), enrollUser, "verified@example.test")
 	require.NoError(t, err)
 	r := &recoveryCompletionRecorder{}
 	h.SetRecoveryCompleter(r)
@@ -99,7 +99,8 @@ func TestRecoveryChallengeRefusesUnreservedFactorBeforeSpendingIt(t *testing.T) 
 
 func TestRecoveryChallengeRechecksPolicyBeforeSpendingIt(t *testing.T) {
 	f := newVerifyFixture(t)
-	token, _, err := f.h.GenerateRecoveryChallenge(context.Background(), enrollUser)
+	issuer, _ := scriptedHandlerFull(t, f.state, "test", f.h.keyring, []scriptedAnswer{{match: recoveryPolicyQuery, values: []driver.Value{[]byte("{totp}"), false, []byte("{totp}"), true, false, ""}}}, nil)
+	token, _, err := issuer.GenerateRecoveryChallenge(context.Background(), enrollUser, "verified@example.test")
 	require.NoError(t, err)
 	// The current policy no longer offers the authenticator this challenge began with.
 	h, _ := scriptedHandlerFull(t, f.state, "test", f.h.keyring, []scriptedAnswer{{match: recoveryPolicyQuery, values: []driver.Value{[]byte("{}"), false, []byte("{totp}"), true, false, ""}}}, nil)
@@ -118,7 +119,7 @@ func TestRecoveryWebAuthnProofIsBoundToItsChallenge(t *testing.T) {
 	h := sfWebAuthnHandler(t, db, rdb, iuKeyring(t))
 	r := &recoveryCompletionRecorder{}
 	h.SetRecoveryCompleter(r)
-	token, jti, err := h.GenerateRecoveryChallenge(context.Background(), userID)
+	token, jti, err := h.GenerateRecoveryChallenge(context.Background(), userID, "verified@example.test")
 	require.NoError(t, err)
 	_, err = h.BeginWebAuthnLogin(context.Background(), userID, jti)
 	require.NoError(t, err)
@@ -127,7 +128,7 @@ func TestRecoveryWebAuthnProofIsBoundToItsChallenge(t *testing.T) {
 	var session webauthn.SessionData
 	require.NoError(t, json.Unmarshal(raw, &session))
 	assertion := authenticator.assertion(t, session.Challenge)
-	other, _, err := h.GenerateRecoveryChallenge(context.Background(), userID)
+	other, _, err := h.GenerateRecoveryChallenge(context.Background(), userID, "verified@example.test")
 	require.NoError(t, err)
 	w := verifyWith(h, fmt.Sprintf(`{"mfa_challenge_token":%q,"method":"webauthn","assertion":%s}`, other, assertion))
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
@@ -207,11 +208,12 @@ func TestFinalRecoveryAuthorityClassifiesRedisPolicyFailure(t *testing.T) {
 	require.ErrorIs(t, err, auth.ErrRecoveryPolicyUnavailable)
 }
 
-func TestRecoveryClaimsTransactionUsesLockedPolicyWithoutRedis(t *testing.T) {
+func TestRecoveryClaimsTransactionUsesLockedPolicyAndLegacySMSState(t *testing.T) {
 	for _, tc := range []struct {
 		name, factor, reserved, flags string
 		hardened, totp                bool
 		lockErr, policyErr, want      error
+		redisFault                    bool
 	}{
 		{name: "email without reservation", factor: "email", reserved: "{}", flags: "{}"},
 		{name: "reserved proof", factor: "totp", reserved: "{totp}", flags: "{totp}", totp: true},
@@ -220,6 +222,7 @@ func TestRecoveryClaimsTransactionUsesLockedPolicyWithoutRedis(t *testing.T) {
 		{name: "owner lock unavailable", factor: "email", lockErr: errReadFailed, want: auth.ErrRecoveryPolicyUnavailable},
 		{name: "unsupported reservation", factor: "email", reserved: "{unknown}", flags: "{}", want: auth.ErrRecoveryPolicyUnavailable},
 		{name: "durable hardened SMS", factor: "email", reserved: "{}", flags: "{sms}", hardened: true, want: auth.ErrRecoveryPolicyUnavailable},
+		{name: "legacy SMS state unavailable", factor: "email", reserved: "{}", flags: "{}", redisFault: true, want: auth.ErrRecoveryPolicyUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := &mfaEventDB{}
@@ -227,7 +230,9 @@ func TestRecoveryClaimsTransactionUsesLockedPolicyWithoutRedis(t *testing.T) {
 				scriptedAnswer{match: "FOR NO KEY UPDATE", values: []driver.Value{enrollUser}, err: tc.lockErr},
 				scriptedAnswer{match: recoveryPolicyQuery, values: []driver.Value{[]byte(tc.reserved), tc.hardened, []byte(tc.flags), tc.totp, false, "e1"}, err: tc.policyErr},
 			)
-			rdb.AddHook(failKeyHook{name: "exists", prefix: ""})
+			if tc.redisFault {
+				rdb.AddHook(failKeyHook{name: "exists", prefix: "mfa_emailsms_enabled:"})
+			}
 			tx, err := h.db.BeginTx(context.Background(), nil)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, tx.Rollback()) }()
@@ -242,6 +247,27 @@ func TestRecoveryClaimsTransactionUsesLockedPolicyWithoutRedis(t *testing.T) {
 	}
 }
 
+// TestRecoveryClaimsTransactionHonorsRedisOnlySMSMarker verifies the authority
+// path does not overwrite the unlocked policy with a hard-coded SMS=false.
+// A legacy marker without a verified phone factor must remain unavailable,
+// rather than allowing the email proof to mint or consume recovery authority.
+func TestRecoveryClaimsTransactionHonorsRedisOnlySMSMarker(t *testing.T) {
+	state := &mfaEventDB{}
+	h, rdb := scriptedHandler(t, state, "test",
+		scriptedAnswer{match: "FOR NO KEY UPDATE", values: []driver.Value{enrollUser}},
+		scriptedAnswer{match: recoveryPolicyQuery, values: []driver.Value{[]byte("{}"), false, []byte("{}"), false, false, "e1"}},
+	)
+	require.NoError(t, rdb.Set(context.Background(), fmt.Sprintf(redisKeyEmailSmsEnabled, enrollUser, "sms"), "1", 0).Err())
+	tx, err := h.db.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, tx.Rollback()) }()
+	err = h.ValidateRecoveryClaimsTx(context.Background(), tx, &auth.RecoveryClaims{
+		UserID: enrollUser, RecoveryFactor: "email", CredentialEpoch: "e1", EpochBound: true,
+	})
+	require.ErrorIs(t, err, auth.ErrRecoveryPolicyUnavailable)
+	require.Contains(t, state.statements[0], "FOR NO KEY UPDATE")
+}
+
 func TestRecoveryClaimsTransactionRejectsMissingProof(t *testing.T) {
 	h := &Handler{}
 	require.ErrorIs(t, h.ValidateRecoveryClaimsTx(context.Background(), nil, nil), auth.ErrRecoveryProofInvalid)
@@ -253,11 +279,10 @@ func TestRecoveryClaimsTransactionRejectsMissingProof(t *testing.T) {
 func lockedPolicyHandler(t *testing.T, reserved string, totp bool, storedEpoch string, policyErr error) (*Handler, *mfaEventDB) {
 	t.Helper()
 	state := &mfaEventDB{}
-	h, rdb := scriptedHandler(t, state, "test",
+	h, _ := scriptedHandler(t, state, "test",
 		scriptedAnswer{match: "FOR NO KEY UPDATE", values: []driver.Value{enrollUser}},
 		scriptedAnswer{match: recoveryPolicyQuery, values: []driver.Value{[]byte(reserved), false, []byte("{}"), totp, false, storedEpoch}, err: policyErr},
 	)
-	rdb.AddHook(failKeyHook{name: "exists", prefix: ""})
 	return h, state
 }
 
@@ -301,6 +326,22 @@ func TestIssueRecoveryTokenTxRefusesUnsatisfiedPolicy(t *testing.T) {
 	token, _, err = h.IssueRecoveryTokenTx(context.Background(), tx2, enrollUser, "email")
 	require.ErrorIs(t, err, auth.ErrRecoveryPolicyUnavailable)
 	require.Empty(t, token)
+}
+
+// TestIssueRecoveryTokenTxAcceptsEitherReservedInlineMethod preserves the
+// existing TOTP/WebAuthn alternative group on the legacy non-phone path.
+func TestIssueRecoveryTokenTxAcceptsEitherReservedInlineMethod(t *testing.T) {
+	state := &mfaEventDB{}
+	h, _ := scriptedHandler(t, state, "test",
+		scriptedAnswer{match: "FOR NO KEY UPDATE", values: []driver.Value{enrollUser}},
+		scriptedAnswer{match: recoveryPolicyQuery, values: []driver.Value{[]byte("{totp,webauthn}"), false, []byte("{totp,webauthn}"), true, true, "e1"}},
+	)
+	tx, err := h.db.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, tx.Rollback()) }()
+	token, _, err := h.IssueRecoveryTokenTx(context.Background(), tx, enrollUser, "totp")
+	require.NoError(t, err)
+	require.NotEmpty(t, token)
 }
 
 func TestRecoveryClaimsTxRejectsRotatedEpoch(t *testing.T) {

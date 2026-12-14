@@ -30,7 +30,7 @@ const (
 // audit INSERT runs append-only: the role holds INSERT/SELECT on
 // admin_audit_log but NOT UPDATE/DELETE (migration 000077). Adopting it via
 // SET LOCAL ROLE makes append-only an ENFORCED Postgres guarantee, not just
-// app-layer intent. Migration 000220 makes the role per database,
+// app-layer intent. Migration 000229 makes the role per database,
 // concord_admin_rt_<md5(database name)>, holding 000077's grants in this
 // database only, so the name is derived in SQL from current_database(). It
 // is never taken from input. set_config('role', ..., true) is SET LOCAL ROLE.

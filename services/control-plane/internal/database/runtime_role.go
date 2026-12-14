@@ -3,7 +3,7 @@ package database
 import "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dbroles"
 
 // RuntimeRoleNames returns the control-plane runtime roles that migration
-// 000220 creates for the database dbName: the NOLOGIN runtime group and the
+// 000229 creates for the database dbName: the NOLOGIN runtime group and the
 // login role. Both end in the lowercase hex md5 of the database name, the same
 // value as PostgreSQL's md5(current_database()), so the names are per
 // database and constant for a given name. For the self-host database

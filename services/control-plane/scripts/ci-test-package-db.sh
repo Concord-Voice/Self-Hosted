@@ -69,7 +69,7 @@ PY
 
 # The database starts empty and the test helper migrates it. A clone of the
 # concord_test template would carry grants to that database's runtime roles, and
-# those role names derive from the database name (migration 000220), so a clone
+# those role names derive from the database name (migration 000229), so a clone
 # has no roles of its own and no grants for the roles it would get.
 psql --dbname=postgres --set=ON_ERROR_STOP=1 \
   --command="CREATE DATABASE \"$database\"" >/dev/null
