@@ -723,7 +723,8 @@ if [[ -n "$THREAD_ROWS" ]]; then
                         *)
                             # The PR under review is not a companion to itself: its own
                             # OPEN state would clear the finding with no separate fix.
-                            if [[ "$PR" =~ ^[0-9]+$ ]] && (( 10#$pr_ref == 10#$PR )); then
+                            # `[ -eq ]` compares in decimal, so leading zeros never read as octal.
+                            if [[ "$PR" =~ ^[0-9]+$ ]] && [ "$pr_ref" -eq "$PR" ] 2>/dev/null; then
                                 echo "BLOCKING: companion evidence names this PR (#${pr_ref}); a companion is a separate pull request — ${loc}"
                                 fail=1
                             elif [[ "${CV_SKIP_EXISTENCE_CHECKS:-0}" != "1" ]]; then

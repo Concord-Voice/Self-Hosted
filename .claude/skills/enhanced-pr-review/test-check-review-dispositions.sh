@@ -1207,7 +1207,13 @@ installed_compatibility() (
     export REVIEW_SKILL_DIR="$installed" PR=999 TARGET_REPO="$target" REVIEWED_SHA="$oid"
     export CV_TEST_PAGES="$TMP/pages" TEST_MEMBER_PERMISSION=write PATH="$TMP:$PATH"
     manifest="$installed/../../../../config/fleet-workflows/sources.json"
-    REVIEW_GATE_SHA256=$(jq -er '."enhanced-pr-review/check-review-dispositions.sh".sha256' "$manifest")
+    if [[ -f "$manifest" ]]; then
+        REVIEW_GATE_SHA256=$(jq -er '."enhanced-pr-review/check-review-dispositions.sh".sha256' "$manifest")
+    else
+        # A consumer install has no source manifest: pin the installed gate itself.
+        REVIEW_GATE_SHA256=$(shasum -a 256 < "$installed/check-review-dispositions.sh")
+        REVIEW_GATE_SHA256=${REVIEW_GATE_SHA256%% *}
+    fi
     export REVIEW_GATE_SHA256
     # Deliberately set a conflicting override; the installed procedure clears it.
     echo '{}' > "$TMP/unrelated-config.json"
