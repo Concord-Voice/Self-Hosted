@@ -44,7 +44,7 @@
 
 SELFHOST_DB_ROLES_MARKER="owner-password-in-secret-file"
 # database.RuntimeRoleNames("concord"): the runtime login role of the self-host database.
-SELFHOST_DB_ROLES_APP_ROLE="concord_app_5b0ffbd3218541ee7a1587fcc6de565a"
+SELFHOST_DB_ROLES_APP_ROLE="concord_app_7a039460d488c46aab1a70265bf960d0"
 SELFHOST_DB_ROLES_POSTGRES_UID=70
 SELFHOST_DB_ROLES_CP_UID=10006
 SELFHOST_DB_ROLES_READY_TRIES="${SELFHOST_DB_ROLES_READY_TRIES:-60}"
@@ -391,7 +391,7 @@ DECLARE r text;
 BEGIN
     EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC', current_database());
     FOREACH r IN ARRAY ARRAY['concord_app_', 'concord_admin_rt_', 'concord_rt_'] LOOP
-        r := r || md5(current_database());
+        r := r || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
             EXECUTE format('DROP OWNED BY %I', r);
             EXECUTE format('DROP ROLE %I', r);

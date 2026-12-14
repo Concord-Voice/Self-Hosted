@@ -7,8 +7,8 @@ DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_renew();
 
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'concord_rt_' || md5(current_database())) THEN
-        EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO %I', current_database(), 'concord_rt_' || md5(current_database()));
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32)) THEN
+        EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO %I', current_database(), 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
     END IF;
 END
 $$;

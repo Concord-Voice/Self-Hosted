@@ -1157,8 +1157,9 @@ A linked chat is a `channels` row with `linked_voice_channel_id IS NOT NULL`. Af
 
 ## Control-plane runtime roles (migrations 000229–000230, #220)
 
-000229 creates, per database, the NOLOGIN runtime group `concord_rt_<md5(db)>`, the
-login identity `concord_app_<md5(db)>` and the audit role `concord_admin_rt_<md5(db)>`.
+000229 creates, per database, the NOLOGIN runtime group `concord_rt_<sha(db)>`, the
+login identity `concord_app_<sha(db)>` and the audit role `concord_admin_rt_<sha(db)>`, where
+`sha(db)` is the first 32 hex digits of SHA-256 of the database name (the reader keeps MD5).
 `database.RuntimeRoleNames` (which delegates to the leaf package `internal/dbroles`) is
 the only Go code that derives the names; never hard-code one. The migration records each
 role's oid in the owner-only `runtime_role_registry` and refuses (55000) a pre-existing

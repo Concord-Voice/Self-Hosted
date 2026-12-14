@@ -1,10 +1,10 @@
 -- 000229: control-plane runtime roles.
 --
--- Both roles are per database, named from md5(current_database()) like the
+-- Both roles are per database, named from left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32) like the
 -- operations metrics reader (000088): the runtime group
--- concord_rt_<md5> is a NOLOGIN role that holds every runtime grant (table
+-- concord_rt_<sha> is a NOLOGIN role that holds every runtime grant (table
 -- read/write, no DDL, no object ownership), and the login identity
--- concord_app_<md5> is a member of it. For the self-host database "concord"
+-- concord_app_<sha> is a member of it. For the self-host database "concord"
 -- the names are constant (internal/database.RuntimeRoleNames). The owner-only
 -- table runtime_role_registry records the oid of each role this migration
 -- created; a pre-existing role with a derived name that the registry does not
@@ -33,7 +33,7 @@ DECLARE
     found oid;
     recorded oid;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['concord_rt_' || md5(current_database()), 'concord_app_' || md5(current_database()), 'concord_admin_rt_' || md5(current_database())] LOOP
+    FOREACH r IN ARRAY ARRAY['concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), 'concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32)] LOOP
         SELECT oid INTO found FROM pg_roles WHERE rolname = r;
         SELECT role_oid INTO recorded FROM runtime_role_registry WHERE role_name = r;
         IF found IS NULL THEN
@@ -52,22 +52,22 @@ BEGIN
         END IF;
     END LOOP;
     -- The group and the audit role never log in.
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'concord_rt_' || md5(current_database()) AND rolcanlogin) THEN
-        EXECUTE format('ALTER ROLE %I NOLOGIN', 'concord_rt_' || md5(current_database()));
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32) AND rolcanlogin) THEN
+        EXECUTE format('ALTER ROLE %I NOLOGIN', 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
     END IF;
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'concord_admin_rt_' || md5(current_database()) AND rolcanlogin) THEN
-        EXECUTE format('ALTER ROLE %I NOLOGIN', 'concord_admin_rt_' || md5(current_database()));
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32) AND rolcanlogin) THEN
+        EXECUTE format('ALTER ROLE %I NOLOGIN', 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
     END IF;
 END
 $$;
 
 -- The audit role. 000077's concord_admin_rt is one role for the whole cluster,
 -- so a runtime that could SET it would reach every database's admin tables.
--- The audit role concord_admin_rt_<md5> holds 000077's grants in this database
+-- The audit role concord_admin_rt_<sha> holds 000077's grants in this database
 -- only, and the control plane adopts it with SET LOCAL ROLE (internal/admin).
 DO $$
 DECLARE
-    adm text := 'concord_admin_rt_' || md5(current_database());
+    adm text := 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
 BEGIN
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON admin_users TO %I', adm);
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON admin_webauthn_credentials TO %I', adm);
@@ -81,9 +81,9 @@ $$;
 -- a control plane that still runs as the owner can adopt it.
 DO $$
 DECLARE
-    rt text := 'concord_rt_' || md5(current_database());
-    app text := 'concord_app_' || md5(current_database());
-    adm text := 'concord_admin_rt_' || md5(current_database());
+    rt text := 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
+    app text := 'concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
+    adm text := 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
 BEGIN
     EXECUTE format('GRANT %I TO %I WITH INHERIT TRUE, SET TRUE', rt, app);
     EXECUTE format('GRANT %I TO %I WITH INHERIT FALSE, SET TRUE', adm, rt);
@@ -102,9 +102,9 @@ $$;
 -- privilege on any other database.
 DO $$
 DECLARE
-    app oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_app_' || md5(current_database()));
-    rt oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_rt_' || md5(current_database()));
-    adm oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_admin_rt_' || md5(current_database()));
+    app oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
+    rt oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
+    adm oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
     owner_role oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
 BEGIN
     IF EXISTS (
@@ -167,7 +167,7 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 -- lines of their own.
 DO $$
 DECLARE
-    rt text := 'concord_rt_' || md5(current_database());
+    rt text := 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
 BEGIN
     EXECUTE format('GRANT CONNECT, TEMPORARY ON DATABASE %I TO %I', current_database(), rt);
     EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', rt);
@@ -195,7 +195,7 @@ $$;
 --   cleanup step and account erasure write, keep their grants.
 DO $$
 DECLARE
-    rt text := 'concord_rt_' || md5(current_database());
+    rt text := 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
 BEGIN
     EXECUTE format($q$REVOKE INSERT, UPDATE, DELETE ON schema_migrations FROM %1$I$q$, rt);
     EXECUTE format($q$REVOKE INSERT, UPDATE, DELETE ON admin_audit_log FROM %1$I$q$, rt);
@@ -233,7 +233,7 @@ DECLARE
     r text;
     t text;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['concord_app_' || md5(current_database()), 'concord_rt_' || md5(current_database()), 'concord_admin_rt_' || md5(current_database())] LOOP
+    FOREACH r IN ARRAY ARRAY['concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32)] LOOP
         FOREACH t IN ARRAY ARRAY[
             'schema_migrations',
             'accountguard_state',
@@ -278,7 +278,7 @@ DO $$
 DECLARE
     r text;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['concord_app_' || md5(current_database()), 'concord_rt_' || md5(current_database()), 'concord_admin_rt_' || md5(current_database())] LOOP
+    FOREACH r IN ARRAY ARRAY['concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32)] LOOP
         IF has_function_privilege(r, 'pg_catalog.lo_creat(integer)', 'EXECUTE')
            OR has_function_privilege(r, 'pg_catalog.lo_create(oid)', 'EXECUTE')
            OR has_function_privilege(r, 'pg_catalog.lo_from_bytea(oid, bytea)', 'EXECUTE') THEN
@@ -293,7 +293,7 @@ $$;
 -- the runtime group by name too. The current_user grants stay.
 DO $$
 DECLARE
-    rt text := 'concord_rt_' || md5(current_database());
+    rt text := 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
 BEGIN
     EXECUTE format($q$GRANT USAGE, SELECT ON SEQUENCE public.voice_authorization_revision_seq TO %1$I$q$, rt);
     EXECUTE format($q$GRANT USAGE ON SEQUENCE public.accountguard_material_version_seq TO %1$I$q$, rt);
@@ -382,6 +382,6 @@ BEGIN
     EXECUTE format($q$GRANT EXECUTE ON FUNCTION public.concord_rt_ops_reader_disable(),
     public.concord_rt_ops_reader_enable(),
     public.concord_rt_ops_reader_terminate(),
-    public.concord_rt_ops_reader_password_is_null() TO %I$q$, 'concord_rt_' || md5(current_database()));
+    public.concord_rt_ops_reader_password_is_null() TO %I$q$, 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
 END
 $$;

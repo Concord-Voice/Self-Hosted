@@ -5,17 +5,18 @@
 package dbroles
 
 import (
-	"crypto/md5" // #nosec G501 -- names a role, as PostgreSQL md5() does; not a security hash
+	"crypto/sha256"
 	"encoding/hex"
 )
 
 // RuntimeRoleNames returns the NOLOGIN runtime group and the login role that
-// migration 000229 creates for the database dbName. Both end in the lowercase
-// hex md5 of the database name, the value of PostgreSQL's
-// md5(current_database()).
+// migration 000229 creates for the database dbName. Both end in the first 32
+// lowercase hex digits of the SHA-256 of the database name, the value of
+// PostgreSQL's left(encode(sha256(convert_to(current_database(), 'UTF8')),
+// 'hex'), 32). 32 digits keep concord_admin_rt_<suffix> inside the 63-byte
+// role-name limit.
 func RuntimeRoleNames(dbName string) (group, login string) {
-	// #nosec G401 -- a role name, as PostgreSQL md5() makes it; not a security hash
-	sum := md5.Sum([]byte(dbName)) // NOSONAR -- a role name that must equal PostgreSQL md5(current_database())
-	suffix := hex.EncodeToString(sum[:])
+	sum := sha256.Sum256([]byte(dbName))
+	suffix := hex.EncodeToString(sum[:16])
 	return "concord_rt_" + suffix, "concord_app_" + suffix
 }

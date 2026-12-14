@@ -24,7 +24,7 @@
 # before each control-plane start (selfhost-db-roles.sh); it is started with
 # `docker compose --profile cp-migrate run --rm --no-deps control-plane-migrate`.
 # The runtime role name is derived from the database name; for `concord` it is
-# concord_app_5b0ffbd3218541ee7a1587fcc6de565a (database.RuntimeRoleNames).
+# concord_app_7a039460d488c46aab1a70265bf960d0 (database.RuntimeRoleNames).
 services:
   postgres:
     ports: !reset []
@@ -67,7 +67,7 @@ services:
     ports: !reset []
   control-plane:
     environment:
-      DATABASE_URL: "postgres://concord_app_5b0ffbd3218541ee7a1587fcc6de565a:${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD must be set}@postgres:5432/concord?sslmode=disable"
+      DATABASE_URL: "postgres://concord_app_7a039460d488c46aab1a70265bf960d0:${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD must be set}@postgres:5432/concord?sslmode=disable"
       REDIS_CREDENTIAL_MODE: legacy
       INSTANCE_TYPE: self-hosted
       SITE_ID: ${SITE_ID:-}

@@ -46,7 +46,9 @@ dropped="$(sed -n '2p' "$PSQL_CALLS")"
 database="${BASH_REMATCH[1]}"
 [[ "$dropped" == *"DROP DATABASE \"$database\" WITH (FORCE)"* ]]
 # The runtime roles named from the database are removed with it, in the same call.
-[[ "$dropped" == *"DROP ROLE"*"md5('$database')"* || "$dropped" == *"md5('$database')"*"DROP ROLE"* ]]
+# The ops metrics reader ends in md5(db); the runtime roles end in sha256(db), first 32 hex digits.
+[[ "$dropped" == *"md5('$database')"*"DROP ROLE"* ]]
+[[ "$dropped" == *"left(encode(sha256(convert_to('$database', 'UTF8')), 'hex'), 32)"*"DROP ROLE"* ]]
 [[ "$(cat "$TEST_URL_OUTPUT")" == "postgres://ci:${fixture_password}@localhost:5432/$database?sslmode=disable" ]]
 
 : > "$PSQL_CALLS"

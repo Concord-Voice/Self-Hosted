@@ -1,6 +1,6 @@
 -- 000229 down: drop the wrappers and default privileges and revoke the runtime
--- grants. The roles are per database (concord_rt_<md5>, concord_app_<md5>,
--- concord_admin_rt_<md5>), and each is dropped only when runtime_role_registry
+-- grants. The roles are per database (concord_rt_<sha>, concord_app_<sha>,
+-- concord_admin_rt_<sha>), and each is dropped only when runtime_role_registry
 -- records it with the same oid and no other database depends on it. The
 -- registry keeps the row of a role that is kept, and is dropped once empty. The login role is kept while it has LOGIN
 -- (the deploy tooling set it; this file never touches it).
@@ -20,9 +20,9 @@ GRANT EXECUTE ON FUNCTION pg_catalog.lo_creat(integer),
 DO $$
 DECLARE
     this_db oid := (SELECT oid FROM pg_database WHERE datname = current_database());
-    rt text := 'concord_rt_' || md5(current_database());
-    app text := 'concord_app_' || md5(current_database());
-    adm text := 'concord_admin_rt_' || md5(current_database());
+    rt text := 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
+    app text := 'concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
+    adm text := 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles g JOIN runtime_role_registry x
                ON x.role_name = g.rolname AND x.role_oid = g.oid WHERE g.rolname = adm) THEN

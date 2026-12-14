@@ -499,7 +499,7 @@ func TestMigration000229_NamesArePerDatabase(t *testing.T) {
 	e := newM220(t)
 	assert.True(t, e.boolOf(`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, e.rt))
 	assert.True(t, e.boolOf(`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, e.app))
-	assert.True(t, e.boolOf(`SELECT $1 = 'concord_app_' || md5(current_database())`, e.app))
+	assert.True(t, e.boolOf(`SELECT $1 = 'concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32)`, e.app))
 	for _, role := range []string{e.rt, e.app, e.adm} {
 		assert.True(t, e.boolOf(`SELECT x.role_oid = g.oid FROM pg_roles g
 			JOIN runtime_role_registry x ON x.role_name = g.rolname WHERE g.rolname = $1`, role), role)
@@ -567,7 +567,7 @@ func TestMigration000229_AuditRoleIsAppendOnly(t *testing.T) {
 	assert.False(t, e.boolOf(`SELECT has_table_privilege('concord_adm', 'admin_audit_log', 'DELETE')`))
 	assert.True(t, e.boolOf(`SELECT has_table_privilege('concord_adm', 'admin_users', 'UPDATE')`))
 	e.asRuntime(func() {
-		e.exec(`SELECT set_config('role', 'concord_admin_rt_' || md5(current_database()), true)`)
+		e.exec(`SELECT set_config('role', 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), true)`)
 		e.runtimeAsIsRefuses("42501", `UPDATE admin_audit_log SET id = id`)
 	})
 }

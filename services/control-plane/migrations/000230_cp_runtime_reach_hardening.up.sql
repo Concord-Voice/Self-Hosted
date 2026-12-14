@@ -12,7 +12,7 @@
 
 DO $$
 DECLARE
-    rt text := 'concord_rt_' || md5(current_database());
+    rt text := 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
 BEGIN
     EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, %I', current_database(), rt);
     EXECUTE format('REVOKE UPDATE ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, %I', rt);
@@ -46,12 +46,12 @@ $$;
 -- role the runtime reaches, or a default ACL for another grantor's objects).
 DO $$
 DECLARE
-    app oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_app_' || md5(current_database()));
-    rt oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_rt_' || md5(current_database()));
-    adm oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_admin_rt_' || md5(current_database()));
+    app oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
+    rt oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
+    adm oid := (SELECT oid FROM pg_roles WHERE rolname = 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
     r text;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['concord_app_' || md5(current_database()), 'concord_rt_' || md5(current_database()), 'concord_admin_rt_' || md5(current_database())] LOOP
+    FOREACH r IN ARRAY ARRAY['concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32)] LOOP
         IF has_database_privilege(r, current_database(), 'TEMPORARY') THEN
             RAISE EXCEPTION 'runtime role set can create temporary objects'
                 USING ERRCODE = '55000';
@@ -130,6 +130,6 @@ REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_renew() FROM PUBLIC;
 DO $$
 BEGIN
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.concord_rt_ops_reader_renew() TO %I',
-                   'concord_rt_' || md5(current_database()));
+                   'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32));
 END
 $$;

@@ -773,7 +773,7 @@ _LEGACY_RELEASE_VERSION_RE = re.compile(_LEGACY_RELEASE_VERSION)
 _DB_ROLES_HELPER = "infrastructure/deploy/selfhost-db-roles.sh"
 _DB_ROLES_MARKER = "owner-password-in-secret-file"
 # database.RuntimeRoleNames("concord"): the self-host database's runtime login role.
-_RUNTIME_LOGIN_ROLE = "concord_app_5b0ffbd3218541ee7a1587fcc6de565a"
+_RUNTIME_LOGIN_ROLE = "concord_app_7a039460d488c46aab1a70265bf960d0"
 _DB_SECRET_FILES = ("/etc/concord-db/secrets/owner-password", "/etc/concord-db/secrets/owner-pgpass")
 _DB_SECRET_OWNERS = ("70", "10006")
 # The `\du` attributes: Superuser, Create role, Create DB, Replication, Bypass RLS,

@@ -31,10 +31,10 @@ const (
 // admin_audit_log but NOT UPDATE/DELETE (migration 000077). Adopting it via
 // SET LOCAL ROLE makes append-only an ENFORCED Postgres guarantee, not just
 // app-layer intent. Migration 000229 makes the role per database,
-// concord_admin_rt_<md5(database name)>, holding 000077's grants in this
+// concord_admin_rt_<sha(database name)>, holding 000077's grants in this
 // database only, so the name is derived in SQL from current_database(). It
 // is never taken from input. set_config('role', ..., true) is SET LOCAL ROLE.
-const auditRoleSQL = `SELECT set_config('role', 'concord_admin_rt_' || md5(current_database()), true)`
+const auditRoleSQL = `SELECT set_config('role', 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32), true)`
 
 // AuditEvent is one append-only admin_audit_log entry (#1688). It records the
 // OUTCOME of a security-relevant admin action — never secrets, assertion bytes,

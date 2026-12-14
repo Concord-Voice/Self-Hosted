@@ -305,7 +305,7 @@ The 000213 down returns the schema only to the previous migration. An older rele
 
 ### Migrations 000229-000230 (database roles)
 
-The control plane no longer connects as the database owner. Migration 000229 creates a runtime login role, `concord_app_5b0ffbd3218541ee7a1587fcc6de565a`, that can read and write application data but cannot change the schema. Migration 000230 removes temporary tables, `TRUNCATE`, triggers and sequence updates from its reach. The owner `concord` applies migrations; the runtime serves requests.
+The control plane no longer connects as the database owner. Migration 000229 creates a runtime login role, `concord_app_7a039460d488c46aab1a70265bf960d0`, that can read and write application data but cannot change the schema. Migration 000230 removes temporary tables, `TRUNCATE`, triggers and sequence updates from its reach. The owner `concord` applies migrations; the runtime serves requests.
 
 The update needs one root step. After you install the new release, `up` refuses and prints `sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets`. Run it once, then run `up` again. It does the following:
 

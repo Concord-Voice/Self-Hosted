@@ -81,7 +81,7 @@ cleanup() {
   # not collect them. The database goes first: it holds every grant they own.
   if ! psql --dbname=postgres --set=ON_ERROR_STOP=1 \
       --command="DROP DATABASE \"$database\" WITH (FORCE)" \
-      --command="DO \$\$ DECLARE r text; BEGIN FOR r IN SELECT rolname FROM pg_roles WHERE rolname LIKE 'concord\\_%' AND rolname LIKE '%\\_' || md5('$database') LOOP EXECUTE format('DROP ROLE %I', r); END LOOP; END \$\$" >/dev/null; then
+      --command="DO \$\$ DECLARE r text; BEGIN FOR r IN SELECT rolname FROM pg_roles WHERE rolname LIKE 'concord\\_%' AND (rolname LIKE '%\\_' || md5('$database') OR rolname LIKE '%\\_' || left(encode(sha256(convert_to('$database', 'UTF8')), 'hex'), 32)) LOOP EXECUTE format('DROP ROLE %I', r); END LOOP; END \$\$" >/dev/null; then
     echo 'ci-test-package-db: could not remove package test database' >&2
     status=1
   fi

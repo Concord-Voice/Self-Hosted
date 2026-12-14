@@ -24,8 +24,8 @@ fi
 
 MARKER="owner-password-in-secret-file"
 APP_VALUE="app-fixture-value"
-# md5("concord"): the runtime login role of the self-host database.
-APP_ROLE="concord_app_5b0ffbd3218541ee7a1587fcc6de565a"
+# First 32 hex digits of sha256("concord"): the runtime login role of the self-host database.
+APP_ROLE="concord_app_7a039460d488c46aab1a70265bf960d0"
 
 # Dummy env, keys joined with printf so no KEY=value literal sits in source.
 envline() { printf '%s=%s\n' "$1" "$2"; }

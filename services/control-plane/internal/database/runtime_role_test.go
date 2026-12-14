@@ -8,8 +8,8 @@ import (
 
 func TestRuntimeRoleNames_SelfHostDatabaseIsConstant(t *testing.T) {
 	group, login := RuntimeRoleNames("concord")
-	assert.Equal(t, "concord_rt_5b0ffbd3218541ee7a1587fcc6de565a", group)
-	assert.Equal(t, "concord_app_5b0ffbd3218541ee7a1587fcc6de565a", login)
+	assert.Equal(t, "concord_rt_7a039460d488c46aab1a70265bf960d0", group)
+	assert.Equal(t, "concord_app_7a039460d488c46aab1a70265bf960d0", login)
 }
 
 func TestRuntimeRoleNames_DifferPerDatabase(t *testing.T) {
