@@ -15735,6 +15735,101 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /billing/server-plans:
+    get:
+      tags:
+      - Platform
+      summary: List sellable server-boost (Mach 1–3) subscription plans
+      description: >-
+        Returns the six sellable server-boost plans (Mach 1, Mach 2, and Mach 3,
+        monthly and yearly) with their Stripe prices. Founders-50 (`founders_unit_amount`)
+        and the 30-day free trial (`trial_days: 30`) apply exclusively to Mach 1; Mach 2 and
+        Mach 3 always carry standard pricing (`trial_days: 0`). Registered only when Stripe keys
+        are configured on a non-self-hosted instance.
+      operationId: listServerBillingPlans
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: The server plan catalog
+        '503':
+          description: Catalog unavailable
+  /servers/{id}/billing/status:
+    get:
+      tags:
+      - Servers
+      summary: Get non-PII billing status for a server
+      description: >-
+        Returns the server's current Mach tier, `allow_role_subscription_management` toggle,
+        `can_setup_subscription` capability, and non-PII subscription metadata (`is_payer`,
+        `can_open_portal`, `can_cancel_at_period_end`) for the server owner, active payer, or
+        delegated subscription manager (`manage_subscription`).
+      operationId: getServerBillingStatus
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Non-PII server billing status
+        '403':
+          description: Forbidden
+        '404':
+          description: Server not found
+  /servers/{id}/billing/checkout-session:
+    post:
+      tags:
+      - Servers
+      summary: Create a Stripe Checkout session for a server Mach boost
+      description: >-
+        Creates a Stripe Checkout session for a new Mach 1–3 server subscription. Allowed for
+        the server owner or a member with `manage_subscription` when
+        `allow_role_subscription_management` is enabled. Rejects with `409 active_subscription_exists`
+        if a live subscription already exists. Mach 1 receives Founders-50 and a 30-day trial on
+        the server's first Stripe subscription; Mach 2 and Mach 3 use standard pricing only.
+      operationId: createServerCheckoutSession
+      security:
+      - BearerAuth: []
+      responses:
+        '201':
+          description: Checkout session URL and expiration
+        '403':
+          description: Forbidden or dangerous-action MFA required
+        '409':
+          description: Server already has an active subscription
+  /servers/{id}/billing/portal-session:
+    post:
+      tags:
+      - Servers
+      summary: Create a Stripe Customer Portal session for a server subscription
+      description: >-
+        Restricted strictly to the subscription payer (`403 payer_only` otherwise).
+      operationId: createServerPortalSession
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Customer Portal session URL
+        '403':
+          description: Only the subscription payer can open the billing portal
+        '404':
+          description: No live Stripe server subscription
+  /servers/{id}/billing/cancel:
+    post:
+      tags:
+      - Servers
+      summary: Cancel a server's Stripe subscription at period end
+      description: >-
+        Sets `cancel_at_period_end=true` on the server's live Stripe subscription. Allowed for
+        the subscription payer or the server owner.
+      operationId: cancelServerSubscription
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Updated non-PII subscription status
+        '403':
+          description: Forbidden or dangerous-action MFA required
+        '404':
+          description: No live Stripe server subscription
   /billing/plans:
     get:
       tags:

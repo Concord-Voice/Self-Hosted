@@ -7,10 +7,13 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/billing"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/subscriptions"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/redis/go-redis/v9"
 )
 
 // Stripe billing wiring (#2033 PR-2). Billing is dormant by default: with no
@@ -38,9 +41,12 @@ func billingState(cfg *config.Config) string {
 func wireBilling(
 	cfg *config.Config,
 	db *sql.DB,
+	rdb *redis.Client,
 	cache *entitlements.Cache,
-	notifier entitlements.SessionNotifier,
-	seats billing.SeatNotifier,
+	serverCache *entitlements.ServerCache,
+	notifier *EntitlementNotifier,
+	rbacResolver *rbac.Resolver,
+	mfaVerifier stepup.MFATxCodeVerifier,
 	counters *opsmetrics.Counters,
 	log *logger.Logger,
 ) *billing.Service {
@@ -48,14 +54,18 @@ func wireBilling(
 		return nil
 	}
 	return billing.NewService(billing.Deps{
-		DB:          db,
-		Stripe:      billing.NewClient(cfg.Billing.SecretKey, ""),
-		Billing:     cfg.Billing,
-		Environment: cfg.Environment,
-		Changer:     billing.NewTierChanger(cache, notifier),
-		Counters:    counters,
-		Seats:       seats,
-		Log:         log,
+		DB:            db,
+		Stripe:        billing.NewClient(cfg.Billing.SecretKey, ""),
+		Billing:       cfg.Billing,
+		Environment:   cfg.Environment,
+		Changer:       billing.NewTierChanger(cache, notifier),
+		ServerChanger: billing.NewServerTierChanger(serverCache, notifier),
+		RBAC:          rbacResolver,
+		Redis:         rdb,
+		MFAVerifier:   mfaVerifier,
+		Counters:      counters,
+		Seats:         notifier,
+		Log:           log,
 	})
 }
 

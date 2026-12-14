@@ -1472,7 +1472,7 @@ func NewRouter(
 	// billing route and runs no billing worker. The workers live as long as
 	// the router's lifecycle context. Built before redemption, which uses it
 	// for code credit (D1).
-	billingSvc := wireBilling(cfg, db, entCache, redemptionEntNotifier, redemptionEntNotifier, opsCounters, log)
+	billingSvc := wireBilling(cfg, db, redis, entCache, serverEntCache, redemptionEntNotifier, rbacResolver, mfaHandler, opsCounters, log)
 	startBillingWorkers(lifecycleCtx, billingSvc)
 	if billingSvc != nil {
 		accountService.SetErasedSeatNotifier(erasedSeatNotifier(billingSvc))
@@ -1885,6 +1885,10 @@ func NewRouter(
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					billingSvc.Plans,
 				)
+				authRequired.GET("/billing/server-plans",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					billingSvc.ServerPlans,
+				)
 			}
 
 			// Privacy endpoints — GDPR Article 17 erasure.
@@ -1955,6 +1959,22 @@ func NewRouter(
 				protected.POST("/billing/subscription-cancel",
 					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
 					billingSvc.CancelSubscription,
+				)
+				protected.GET("/servers/:id/billing/status",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					billingSvc.ServerBillingStatus,
+				)
+				protected.POST("/servers/:id/billing/checkout-session",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.ServerCheckoutSession,
+				)
+				protected.POST("/servers/:id/billing/portal-session",
+					middleware.RateLimitByUser(redis, 10, 10*time.Minute),
+					billingSvc.ServerPortalSession,
+				)
+				protected.POST("/servers/:id/billing/cancel",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.ServerCancelSubscription,
 				)
 			}
 			// WebSocket ticket (short-lived, single-use)
