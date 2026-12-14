@@ -30,7 +30,8 @@ and rules below are org-wide.
 - *(Each repo defines its own `release: <stage|version>`. No codename labels — codename↔version mapping, if any, lives in that repo's CLAUDE.md.)*
 
 ## `risk:` — additive when relevant (org-generic, all kept)
-- `risk: security` · `risk: privacy` · `risk: release-gate` · `risk: breaking-change` · `risk: data-loss`
+- `risk: security` · `risk: privacy` · `risk: release-gate` · `risk: breaking-change` · `risk: data-loss` · `risk: hotfix`
+- `risk: hotfix` marks a PR whose merge triggers a release (see the repo's release docs, for example `docs/release.md`).
 - *(OWASP category goes in the issue body's `## Security Considerations`, not a label.)*
 
 ## `routine:` — additive, marks auto-generated issues (namespace kept; values per-repo)

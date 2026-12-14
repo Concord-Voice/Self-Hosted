@@ -2,7 +2,8 @@
 # issue-creation-nudge.sh — UserPromptSubmit hook
 # Detects intent to create a GitHub issue and suggests /issue-creation
 # for consistent, dev-lifecycle-ready intake.
-# NON-BLOCKING: always exits 0; prints reminder to stderr only.
+# NON-BLOCKING: always exits 0. Prints a hookSpecificOutput.additionalContext
+# JSON object on stdout; Claude never sees stderr from a hook that exits 0.
 
 INPUT=$(cat)
 
@@ -35,19 +36,7 @@ elif [[ "$PROMPT_LC" =~ (track|capture)[[:space:]]+(this|that|it)[[:space:]]+(as
 fi
 
 if [ "$INTENT_DETECTED" -eq 1 ]; then
-    cat >&2 <<'EOF'
-Reminder: Detected intent to create a GitHub issue. Use `/issue-creation [topic]` for consistent, `/dev-lifecycle`-ready intake.
-
-The skill will:
-  1. Scan existing issues for duplicates / parent-epic fits / adjacent clusters
-  2. Assess scope (single issue vs parent + children)
-  3. Generate a pre-spec with Context7 docs, `.claude/rules/` citations, and 2–3 implementation options
-  4. Apply canonical labels + milestone + priority
-  5. Embed dependencies, related issues, and recent PRs
-  6. Preview before creating
-
-Skip nudge by running `/issue-creation` directly, or override with `gh issue create` if you're doing scripted creation (e.g. from `/dev-lifecycle`).
-EOF
+    jq -nc '{hookSpecificOutput:{hookEventName:"UserPromptSubmit",additionalContext:"Use /issue-creation <topic> for new GitHub issues; it checks for duplicates, scope and labels before creating."}}'
 fi
 
 exit 0
