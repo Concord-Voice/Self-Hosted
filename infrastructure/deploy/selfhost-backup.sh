@@ -227,12 +227,15 @@ verb_restore() {
   done
   [[ -n "$archive" ]] || { _backup_fail 'restore needs an archive path'; return 1; }
   (( confirm )) || { _backup_fail 'restore replaces the database and stored files; re-run with --confirm'; return 1; }
-  # Restore runs as root (#220), for pre- and post-upgrade archives alike: it
-  # reads the root-only owner-password secret itself, never from argv or output.
+  # Restore runs as root (#220): it reads the root-only owner-password secret
+  # itself, never from argv or output. It restores only an archive made by
+  # this same release; to undo an update, restore with the earlier release.
   if ! _backup_is_root; then
     local json_flag=''
     (( json )) && json_flag=' --json'
-    _backup_fail 'restore must be run as root (use sudo):'
+    # `|| true`: callers run under errexit, and _backup_fail returns 1, which
+    # would exit before the sudo line prints.
+    _backup_fail 'restore must be run as root (use sudo):' || true
     printf '    sudo %q restore %q --confirm%s\n' "${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}/concord-selfhost" \
       "$archive" "$json_flag" >&2
     return 1
@@ -301,48 +304,9 @@ _restore_stage_jwt_secret() {
     return 1
   }
   # Exit 2: the files differ outside JWT_SECRET. Exit 3: an I/O error.
-  # One one-way exception (#220): an archive from before the database-roles
-  # back-fill (no POSTGRES_APP_PASSWORD) matches an upgraded install when its
-  # POSTGRES_PASSWORD equals the owner-password secret, the install has the
-  # marker and one canonical POSTGRES_APP_PASSWORD, and nothing else differs.
-  python3 - "$archived_env" "$current_env" "$staged_env" \
-    "${CONCORD_DB_DIR:-/etc/concord-db}/secrets/owner-password" <<'PY' || rc=$?
+  python3 - "$archived_env" "$current_env" "$staged_env" <<'PY' || rc=$?
 import os, re, secrets, sys
-archived_path, current_path, staged_path, owner_path = sys.argv[1:]
-MARKER = b"owner-password-in-secret-file"
-ANY_APP = re.compile(rb"^[ \t]*(export[ \t]+)?POSTGRES_APP_PASSWORD[ \t]*=")
-ANY_OWNER = re.compile(rb"^[ \t]*(export[ \t]+)?POSTGRES_PASSWORD[ \t]*=")
-def owner_line(lines):
-    indexes = [index for index, line in enumerate(lines) if ANY_OWNER.match(line)]
-    if len(indexes) != 1 or not lines[indexes[0]].startswith(b"POSTGRES_PASSWORD="):
-        raise ValueError()
-    return indexes[0]
-def value_of(line, name):
-    return line[len(name) + 1:].rstrip(b"\r\n")
-def pre_upgrade_view(archived, current):
-    """The archive and install as they compare under the exception."""
-    a_lines = archived.splitlines(keepends=True)
-    c_lines = current.splitlines(keepends=True)
-    if any(ANY_APP.match(line) for line in a_lines):
-        return archived, current
-    app = [index for index, line in enumerate(c_lines) if ANY_APP.match(line)]
-    if not app:
-        return archived, current
-    if len(app) != 1 or not re.fullmatch(rb"POSTGRES_APP_PASSWORD=[0-9a-f]{64}\r?\n?", c_lines[app[0]]):
-        raise ValueError()
-    c_owner, a_owner = owner_line(c_lines), owner_line(a_lines)
-    if value_of(c_lines[c_owner], b"POSTGRES_PASSWORD") != MARKER:
-        raise ValueError()
-    try:
-        owner = open(owner_path, "rb").read()
-    except OSError:
-        raise ValueError()
-    if not owner or value_of(a_lines[a_owner], b"POSTGRES_PASSWORD") != owner:
-        raise ValueError()
-    ending = b"\r\n" if a_lines[a_owner].endswith(b"\r\n") else b"\n" if a_lines[a_owner].endswith(b"\n") else b""
-    a_lines[a_owner] = b"POSTGRES_PASSWORD=" + MARKER + ending
-    del c_lines[app[0]]
-    return b"".join(a_lines), b"".join(c_lines)
+archived_path, current_path, staged_path = sys.argv[1:]
 # Any assignment form Compose could read counts, so `export JWT_SECRET=` or an
 # indented copy cannot sit beside the canonical line and keep the old secret.
 ANY_JWT = re.compile(rb"^[ \t]*(export[ \t]+)?JWT_SECRET[ \t]*=")
@@ -361,8 +325,7 @@ try:
 except OSError:
     sys.exit(3)
 try:
-    archived_view, current_view = pre_upgrade_view(archived, current)
-    if replace(archived_view, b"<JWT_SECRET>") != replace(current_view, b"<JWT_SECRET>"):
+    if replace(archived, b"<JWT_SECRET>") != replace(current, b"<JWT_SECRET>"):
         sys.exit(2)
 except ValueError:
     sys.exit(2)

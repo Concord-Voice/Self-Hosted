@@ -27,6 +27,9 @@ fixture() {
 # shellcheck disable=SC2034,SC2329  # stubs and globals are read by the sourced helper
 run_fn() {
   (
+    # concord-selfhost runs every verb under `set -euo pipefail`; a case that
+    # depends on that sets RUN_ERREXIT=1.
+    if [[ "${RUN_ERREXIT:-0}" == 1 ]]; then set -euo pipefail; fi
     PROJECT_ROOT="$ROOT"
     dependency_containers=0
     # shellcheck source=../selfhost-backup.sh
@@ -103,13 +106,13 @@ run_fn verb_restore "$WORK/x.tar.gz" 2>/dev/null; rc=$?
   || fail "restore without --confirm rc=$rc calls=$(cat "$WORK/calls")"
 
 # ── restore runs as root (#220) ───────────────────────────────────────
-# Restore reads the root-only owner-password secret itself, for pre- and
-# post-upgrade archives alike. A non-root caller is refused before any call,
+# Restore reads the root-only owner-password secret itself. A non-root caller
+# is refused before any call,
 # with the exact sudo line, as `selfhost-db-roles.sh init-secrets` does.
 restore_cmd="$ROOT/infrastructure/deploy/concord-selfhost"
 for json_flag in '' --json; do
   : >"$WORK/calls"
-  out="$(STUB_ROOT=0 run_fn verb_restore "$WORK/x.tar.gz" --confirm $json_flag 2>"$WORK/err")"; rc=$?
+  out="$(RUN_ERREXIT=1 STUB_ROOT=0 run_fn verb_restore "$WORK/x.tar.gz" --confirm $json_flag 2>"$WORK/err")"; rc=$?
   want="    sudo $(printf '%q' "$restore_cmd") restore $(printf '%q' "$WORK/x.tar.gz") --confirm${json_flag:+ $json_flag}"
   if [[ $rc -eq 1 && ! -s "$WORK/calls" && -z "$out" ]] \
     && grep -Fxq 'selfhost-backup: restore must be run as root (use sudo):' "$WORK/err" \
@@ -560,49 +563,24 @@ else
 fi
 (( ${#redis_cleanup[@]} )) && "${redis_cleanup[@]}" >/dev/null 2>&1
 
-# --- #220: a pre-upgrade archive restored on the upgraded release ----------
-# The archive predates the database-roles back-fill: it holds the real owner
-# password and no POSTGRES_APP_PASSWORD. It is accepted only when that value
-# equals the owner-password secret and the current .env has the marker and one
-# canonical POSTGRES_APP_PASSWORD; the staged .env keeps the current lines.
+# --- #220: no cross-release environment exception ---------------------------
+# A pre-upgrade archive (real owner password, no POSTGRES_APP_PASSWORD) does
+# not match an upgraded .env: it is restored with the earlier release after
+# `cp -p .env.pre-db-roles .env`, where the plain byte rule applies.
 fixture bundled
 OWNER=archived-owner-value   # fixture, not a credential
 APPV="$(printf 'b%.0s' {1..64})"
-DBD="$WORK/dbroles"; mkdir -p "$DBD/secrets"
-printf '%s' "$OWNER" >"$DBD/secrets/owner-password"
 stage_case() { # ARCHIVED-ENV CURRENT-ENV — rc of the staging step; staged file in $WORK/staged
   printf '%b' "$1" >"$WORK/archived.env"
   printf '%b' "$2" >"$ROOT/.env"; chmod 0600 "$ROOT/.env"
   : >"$WORK/staged"
-  CONCORD_DB_DIR="$DBD" run_fn _restore_stage_jwt_secret "$WORK/archived.env" "$ROOT/.env" "$WORK/staged" 2>/dev/null
+  run_fn _restore_stage_jwt_secret "$WORK/archived.env" "$ROOT/.env" "$WORK/staged" 2>/dev/null
 }
 PG=POSTGRES_PASSWORD; AP=POSTGRES_APP_PASSWORD; MK=owner-password-in-secret-file
 pre="DOMAIN=t.test\n$PG=$OWNER\nJWT_SECRET=old\n"
-cur="DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=new\n$AP=$APPV\n"
-stage_case "$pre" "$cur"; rc=$?
-if [[ $rc -eq 0 ]] && grep -qx "$PG=$MK" "$WORK/staged" && grep -qx "$AP=$APPV" "$WORK/staged" \
-  && ! grep -q "$OWNER" "$WORK/staged" && [[ "$(grep -c '' "$WORK/staged")" == 4 ]]; then
-  pass "a pre-upgrade archive whose owner password matches owner-password is accepted; the current lines stay"
-else
-  fail "a pre-upgrade archive was not accepted with the current lines rc=$rc"
-fi
-stage_case "DOMAIN=t.test\n$PG=other-value\nJWT_SECRET=old\n" "$cur"; rc=$?
-[[ $rc -ne 0 ]] && pass "a pre-upgrade archive whose owner password differs from owner-password is refused" \
-  || fail "a pre-upgrade archive with another owner password was accepted"
-stage_case "DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=old\n$AP=$(printf 'c%.0s' {1..64})\n" "$cur"; rc=$?
-[[ $rc -ne 0 ]] && pass "two POSTGRES_APP_PASSWORD values are refused" || fail "different POSTGRES_APP_PASSWORD values were accepted"
-stage_case "DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=old\n$AP=$APPV\n" "$pre"; rc=$?
-[[ $rc -ne 0 ]] && pass "an archive with POSTGRES_APP_PASSWORD on an install without it is refused" \
-  || fail "an archive with POSTGRES_APP_PASSWORD was accepted on an install without it"
-stage_case "$pre" "$cur$AP=$APPV\n"; rc=$?
-[[ $rc -ne 0 ]] && pass "a current .env with two POSTGRES_APP_PASSWORD lines is refused" || fail "two current POSTGRES_APP_PASSWORD lines were accepted"
-stage_case "$pre" "DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=new\nexport $AP=$APPV\n"; rc=$?
-[[ $rc -ne 0 ]] && pass "an export-form POSTGRES_APP_PASSWORD is refused" || fail "an export-form POSTGRES_APP_PASSWORD was accepted"
-stage_case "$pre" "DOMAIN=t.test\n$PG=$OWNER\nJWT_SECRET=new\n$AP=$APPV\n"; rc=$?
-[[ $rc -ne 0 ]] && pass "a current .env without the marker is refused" || fail "a current .env without the marker was accepted"
-stage_case "DOMAIN=t.test\nX=1\n$PG=$OWNER\nJWT_SECRET=old\n" "$cur"; rc=$?
-[[ $rc -ne 0 ]] && pass "a pre-upgrade archive that differs elsewhere is refused" || fail "a pre-upgrade archive differing elsewhere was accepted"
-# After `cp -p .env.pre-db-roles .env` the unmodified byte rule applies.
+stage_case "$pre" "DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=new\n$AP=$APPV\n"; rc=$?
+[[ $rc -ne 0 ]] && pass "a pre-upgrade archive is refused on an upgraded .env" \
+  || fail "a pre-upgrade archive was accepted on an upgraded .env"
 stage_case "$pre" "DOMAIN=t.test\n$PG=$OWNER\nJWT_SECRET=new\n"; rc=$?
 [[ $rc -eq 0 ]] && grep -qx "$PG=$OWNER" "$WORK/staged" \
   && pass "after the rollback copy the archive matches under the byte rule" \
@@ -613,10 +591,6 @@ if grep -qE 'selfhost_cp_migrate_and_ensure|ALTER ROLE|owner-pgpass' "$DEPLOY/se
 else
   pass "restore ends with the owner's up and makes no ensure call itself"
 fi
-rm -f "$DBD/secrets/owner-password"
-stage_case "$pre" "$cur"; rc=$?
-[[ $rc -ne 0 ]] && pass "a pre-upgrade archive is refused when owner-password is missing" \
-  || fail "a pre-upgrade archive was accepted without owner-password"
 
 # --- #220: as real root, the owner's up leaves nothing root-owned ----------
 # A stand-in concord-selfhost creates the deploy lock and a file per verb.

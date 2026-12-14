@@ -323,13 +323,9 @@ docker compose … exec postgres psql -U concord -d concord -c '\du concord_app_
 
 The runtime role has no `Superuser`, `Create role`, `Create DB`, `Replication` or `Bypass RLS` attribute. A `CREATE TABLE` as that role fails with `42501`.
 
-Every restore runs as root, for a backup taken before or after the update: `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`. Restore reads `owner-password` itself. A backup taken before the update has no `POSTGRES_APP_PASSWORD`, so restore accepts it on the upgraded release as an exception to the environment rule in [Restore](#restore), when all of these hold:
+On the updated release, restore runs as root: `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`. Restore reads `owner-password` itself. A restore that does not run as root changes nothing and prints that line.
 
-- the archived `POSTGRES_PASSWORD` equals `owner-password`;
-- the current `.env` holds the marker and exactly one `POSTGRES_APP_PASSWORD=` line with 64 hex digits, not in an `export` form;
-- nothing else differs outside `JWT_SECRET`.
-
-Restore keeps the current `POSTGRES_PASSWORD` and `POSTGRES_APP_PASSWORD` lines. It refuses an archive whose owner password differs, and an archive that has `POSTGRES_APP_PASSWORD` when the current `.env` does not.
+Restore accepts only a backup taken by the same release. To restore a backup taken before the update, roll back first.
 
 To roll back to the previous release:
 
