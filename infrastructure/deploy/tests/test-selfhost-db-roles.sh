@@ -215,6 +215,7 @@ stub_compose() {
   [[ -n "$stdin" ]] && printf 'STDIN %s\n' "$stdin" >>"$LOG"
   case " $* " in
     *" run --rm --no-deps control-plane-migrate "*) return "$MIGRATE_RC" ;;
+    *" ps --status running --services "*) [[ -n "${RUNNING:-}" ]] && printf '%s\n' "$RUNNING"; return 0 ;;
     *" -At"*) [[ "$PSQL_RC" == 0 ]] || return "$PSQL_RC"; printf '%s\n' "$STORED" ;;
     *" psql "*) return "$PSQL_RC" ;;
   esac
@@ -261,6 +262,30 @@ PSQL_RC=0
 printf 'DOMAIN=t.test\n' >"$WORK/noapp.env"; : >"$LOG"
 out="$(selfhost_cp_migrate_and_ensure "$WORK/noapp.env" 2>&1)"; rc=$?
 check "a missing POSTGRES_APP_PASSWORD refuses before any compose call" '[[ $rc != 0 && ! -s "$LOG" ]]'
+
+# --- rollback to the release before 000220 ---------------------------------
+new_case rb
+selfhost_db_roles_init_secrets "$C/.env" >/dev/null 2>&1
+: >"$LOG"; RUNNING=""; PSQL_RC=0
+out="$(selfhost_db_roles_rollback "$C/.env" 2>&1)"; rc=$?
+order="$(grep '^ARGV' "$LOG" | sed -E 's/.*(ps --status|up --detach postgres|pg_isready|psql|stop postgres).*/\1/' | tr '\n' ' ')"
+check "rollback: list, postgres up, pg_isready, SQL, stop, in order" \
+  '[[ $rc == 0 && "$order" == "ps --status up --detach postgres pg_isready psql stop postgres " ]]'
+check "rollback: .env is the pre-update copy again" 'cmp -s "$C/.env" "$C/.env.pre-db-roles"'
+sql="$(grep -A40 '^STDIN' "$LOG")"
+check "rollback: one transaction empties public and drops the three runtime roles" \
+  '[[ "$sql" == *"BEGIN;"*"DROP SCHEMA public CASCADE;"*"concord_app_"*"concord_admin_rt_"*"concord_rt_"*"DROP ROLE"*"COMMIT;"* ]]'
+check "rollback: the secret files stay for a later update" '[[ -f "$(S owner-password)" && -f "$(S owner-pgpass)" ]]'
+printf 'X=1\n' >"$C/.env"; : >"$LOG"; RUNNING=$'postgres\ncontrol-plane'
+out="$(selfhost_db_roles_rollback "$C/.env" 2>&1)"; rc=$?
+check "rollback: a running stack is refused before postgres starts" \
+  '[[ $rc != 0 && "$out" == *"stop the stack"* ]] && ! grep -q "up --detach" "$LOG" && [[ "$(cat "$C/.env")" == X=1 ]]'
+: >"$LOG"; RUNNING=""; PSQL_RC=3
+out="$(selfhost_db_roles_rollback "$C/.env" 2>&1)"; rc=$?
+check "rollback: failed SQL leaves .env alone" '[[ $rc != 0 && "$(cat "$C/.env")" == X=1 ]]'
+PSQL_RC=0; new_case rbnone; : >"$LOG"
+out="$(selfhost_db_roles_rollback "$C/.env" 2>&1)"; rc=$?
+check "rollback: no .env.pre-db-roles refuses before any compose call" '[[ $rc != 0 && ! -s "$LOG" ]]'
 
 echo "passed: $PASS  failed: $FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -356,6 +356,55 @@ selfhost_cp_migrate_and_ensure() {
   _dbroles_log "login updated"
 }
 
+# selfhost_db_roles_rollback ENV_FILE — prepare a database that 000220-000221
+# reached for the release before them. A pg_restore --clean cannot drop keys
+# that newer tables reference, and 000220 refuses to adopt runtime roles it
+# did not record, so this empties the public schema, restores PostgreSQL's
+# default public, temporary and large-object grants, drops the three runtime
+# roles and puts .env.pre-db-roles back as ENV_FILE. The secret files stay, so
+# a later update reuses them. The caller has stopped every other service.
+selfhost_db_roles_rollback() {
+  local env="$1" pre="${1%/*}/.env.pre-db-roles" i running
+  [[ -f "$pre" && ! -L "$pre" ]] || { _dbroles_fail "no $pre to roll back to"; return 1; }
+  running="$(_dbroles_compose ps --status running --services)" \
+    || { _dbroles_fail "cannot list running services"; return 1; }
+  if [[ -n "$running" ]] && grep -qvx postgres <<<"$running"; then
+    _dbroles_fail "stop the stack before rollback (concord-selfhost down)"
+    return 1
+  fi
+  _dbroles_compose up --detach postgres || { _dbroles_fail "postgres did not start"; return 1; }
+  for ((i = 0; i < SELFHOST_DB_ROLES_READY_TRIES; i++)); do
+    _dbroles_compose exec -T postgres pg_isready -U concord -d concord >/dev/null 2>&1 && break
+    sleep 1
+  done
+  (( i < SELFHOST_DB_ROLES_READY_TRIES )) || { _dbroles_fail "postgres is not ready"; return 1; }
+  _dbroles_compose exec -T postgres psql -U concord -d concord -v ON_ERROR_STOP=1 -q >/dev/null <<'SQL' \
+    || { _dbroles_fail "rollback SQL failed; nothing was changed"; return 1; }
+BEGIN;
+DROP SCHEMA public CASCADE;
+CREATE SCHEMA public AUTHORIZATION pg_database_owner;
+GRANT USAGE ON SCHEMA public TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pg_catalog.lo_creat(integer), pg_catalog.lo_create(oid),
+    pg_catalog.lo_from_bytea(oid, bytea) TO PUBLIC;
+DO $$
+DECLARE r text;
+BEGIN
+    EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC', current_database());
+    FOREACH r IN ARRAY ARRAY['concord_app_', 'concord_admin_rt_', 'concord_rt_'] LOOP
+        r := r || md5(current_database());
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+            EXECUTE format('DROP OWNED BY %I', r);
+            EXECUTE format('DROP ROLE %I', r);
+        END IF;
+    END LOOP;
+END $$;
+COMMIT;
+SQL
+  _dbroles_compose stop postgres || { _dbroles_fail "cannot stop postgres"; return 1; }
+  cp -p -- "$pre" "$env" || { _dbroles_fail "cannot copy $pre to $env"; return 1; }
+  _dbroles_log "database emptied and .env restored from .env.pre-db-roles"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set -euo pipefail
   if [[ "${1:-}" != init-secrets || $# -ne 1 ]]; then

@@ -327,11 +327,36 @@ On the updated release, restore runs as root: `sudo ./infrastructure/deploy/conc
 
 Restore accepts only a backup taken by the same release. To restore a backup taken before the update, roll back first.
 
-To roll back to the previous release:
+#### Before the update: keep a rollback point
 
-1. Check out or install the previous release.
-2. Run `cp -p .env.pre-db-roles .env`.
-3. Restore a backup taken before the update with that release's restore.
-4. As the owner, run `ALTER ROLE concord_app_5b0ffbd3218541ee7a1587fcc6de565a NOLOGIN PASSWORD NULL;` through `docker compose … exec postgres psql -U concord -d concord`.
+A rollback needs two things taken together on the previous release: a backup and a copy of the NATS volume. The backup does not include NATS, and the previous release's media plane does not start on NATS state that the new release wrote. As the deploy user, in the install directory:
 
-Delete `.env.pre-db-roles` once you no longer need to roll back or to restore a backup taken before the update. Keep `/etc/concord-db/secrets` for as long as the install runs.
+```bash
+./infrastructure/deploy/concord-selfhost stop
+docker run --rm --entrypoint sh -v self-hosted_nats-data:/data:ro -v "$HOME/rollback":/out \
+  concordvoice-postgres:16-alpine -c 'tar -C /data -cpf /out/nats-data.tar . && chmod 600 /out/nats-data.tar'
+docker start concordvoice-postgres
+./infrastructure/deploy/concord-selfhost backup
+```
+
+`self-hosted_nats-data` is the volume name when the install directory is `self-hosted`; `docker volume ls` shows yours. Create `$HOME/rollback` with mode 0700 first.
+
+#### Roll back
+
+The rollback discards everything users did on the new release. As the deploy user, in the install directory, on the new release:
+
+1. `./infrastructure/deploy/concord-selfhost down`
+2. `./infrastructure/deploy/concord-selfhost db-roles-rollback --confirm`. This empties the database, drops the three runtime roles, restores PostgreSQL's default grants and copies `.env.pre-db-roles` back to `.env`. It changes nothing if its SQL fails. It keeps `/etc/concord-db/secrets`.
+3. Check out or install the previous release.
+4. Put the NATS copy back:
+
+   ```bash
+   docker run --rm --entrypoint sh -v self-hosted_nats-data:/data -v "$HOME/rollback":/in:ro \
+     concordvoice-postgres:16-alpine -c 'find /data -mindepth 1 -delete && tar -C /data -xpf /in/nats-data.tar'
+   ```
+
+5. Restore the backup taken before the update with the previous release: `./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`, then `health`.
+
+To update again later, run the update as before. `init-secrets` reuses the existing `.env.pre-db-roles` and secret files.
+
+Delete `.env.pre-db-roles` and the NATS copy once you no longer need to roll back. Keep `/etc/concord-db/secrets` for as long as the install runs.

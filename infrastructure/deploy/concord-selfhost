@@ -240,6 +240,10 @@ Verbs:
                explicitly activate from a fully drained control-plane set
   activity-history-rollback --confirm-drained --old-image <digest> [--downgrade-schema]
                guarded disable/checkpoint/immutable old-image rollback
+  db-roles-rollback --confirm
+               after down, empty the database, drop the runtime roles and
+               put .env.pre-db-roles back, ready to restore a backup with the
+               release before the database-roles update
   down         stop AND remove containers + network (docker compose down)
   stop         pause containers, leave them in place (docker compose stop)
                up, down and stop also manage the account-key authority once
@@ -578,6 +582,16 @@ main() {
     activity-history-rollback)
       shift
       guarded_ctl activity-history-rollback "$@"
+      ;;
+    db-roles-rollback)
+      [[ "${2:-}" == --confirm && $# -eq 2 ]] || {
+        echo 'db-roles-rollback empties the database for the earlier release; re-run with --confirm' >&2
+        return 1
+      }
+      # shellcheck source=selfhost-db-roles.sh
+      { declare -F selfhost_db_roles_rollback >/dev/null || source "$SCRIPT_DIR/selfhost-db-roles.sh"; } \
+        && COMPOSE_CMD=compose selfhost_db_roles_rollback "$PROJECT_ROOT/.env" \
+        && echo 'Next: check out the earlier release, put back its NATS volume copy, then run its restore with the backup taken before the update (see the backup and restore runbook).'
       ;;
     down)       compose down && authority_lifecycle down ;;
     stop)       guarded_ctl stop && authority_lifecycle stop ;;
