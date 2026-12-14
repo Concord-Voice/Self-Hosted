@@ -1671,7 +1671,7 @@ func (h *Handler) clearAndFetchServerTagWearers(ctx context.Context, serverID st
 		return nil, false, err
 	}
 	defer func() { _ = rows.Close() }()
-	return scanBoundedWearers(rows, nil)
+	return scanBoundedWearers(rows, nil, nil)
 }
 
 func (h *Handler) broadcastEditedServerTagWearersPostCommit(ctx context.Context, serverID string, newTag *models.ServerTag) {
@@ -1711,10 +1711,10 @@ func (h *Handler) fetchEditedServerTagWearers(ctx context.Context, serverID stri
 		return nil, false, err
 	}
 	defer func() { _ = rows.Close() }()
-	return scanBoundedWearers(rows, newTag)
+	return scanBoundedWearers(rows, newTag, &serverID)
 }
 
-func scanBoundedWearers(rows *sql.Rows, tag *models.ServerTag) ([]models.User, bool, error) {
+func scanBoundedWearers(rows *sql.Rows, tag *models.ServerTag, badgeServerID *string) ([]models.User, bool, error) {
 	wearers := make([]models.User, 0, 16)
 	truncated := false
 	for rows.Next() {
@@ -1727,6 +1727,10 @@ func scanBoundedWearers(rows *sql.Rows, tag *models.ServerTag) ([]models.User, b
 			return nil, false, err
 		}
 		u.ServerTag = tag
+		if badgeServerID != nil {
+			sid := *badgeServerID
+			u.BadgeServerID = &sid
+		}
 		wearers = append(wearers, u)
 	}
 	if err := rows.Err(); err != nil {

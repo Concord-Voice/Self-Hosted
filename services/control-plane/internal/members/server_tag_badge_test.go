@@ -321,6 +321,7 @@ func TestRemoveAndBanMember_ClearsWornBadgeAndBroadcastsProfileUpdate(t *testing
 			setBadgeServerIDDB(t, h.ts.DB, target.ID, serverID)
 			setBadgeServerIDDB(t, h.ts.DB, otherTarget.ID, otherServerID)
 
+			targetWS := dialUserWS(t, h.ts, target.AccessToken)
 			observerWS := dialUserWS(t, h.ts, friendObserver.AccessToken)
 
 			actorToken := owner.AccessToken
@@ -332,9 +333,17 @@ func TestRemoveAndBanMember_ClearsWornBadgeAndBroadcastsProfileUpdate(t *testing
 
 			assert.False(t, readBadgeServerIDDB(t, h.ts.DB, target.ID).Valid, "badge_server_id must be cleared to NULL")
 
+			selfData := readNextProfileUpdated(t, targetWS)
+			assert.Equal(t, target.ID, selfData["user_id"])
+			selfBadge, selfHasBadge := selfData["badge_server_id"]
+			require.True(t, selfHasBadge, "self frame must carry explicit badge_server_id: null")
+			assert.Nil(t, selfBadge)
+
 			wsData := readNextProfileUpdated(t, observerWS)
 			assert.Equal(t, target.ID, wsData["user_id"])
 			assert.Equal(t, target.Username, wsData["username"])
+			_, peerHasBadge := wsData["badge_server_id"]
+			assert.False(t, peerHasBadge, "peer frame must never include badge_server_id")
 			_, hasDisplay := wsData["display_name"]
 			_, hasAvatar := wsData["avatar_url"]
 			_, hasHeader := wsData["header_image_url"]
