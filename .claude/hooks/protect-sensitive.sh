@@ -190,15 +190,15 @@ PROTECTED_PATTERNS=$( { [[ -f "$RC_FILE" ]] && jq -r '.hooks.protected_patterns[
   [[ -n "$RC_DEFAULT" ]] && jq -r '.hooks.protected_patterns[]? // empty' <<<"$RC_DEFAULT"; } 2>/dev/null | awk 'NF && !seen[$0]++')
 # No patterns means nothing is protected, so the exit below skips the walk instead of paying
 # for it on every Bash call. The file-tool backstop for the marker folder runs before that
-# exit; shell commands are left to the settings' sandbox denyWrite, which applies once the
-# sandbox is enabled (hooks README, "protect-sensitive.sh -- marker file"; threat model 4).
+# exit; shell commands are not guarded (hooks README, "protect-sensitive.sh -- marker file";
+# threat model 4).
 # File tools: the settings' Edit(~/.claude/hook-bypass/**) deny rule is the guard for the
 # marker folder. This backstop catches what a literal rule can miss: another letter case on a
 # case-insensitive disk, "..", or symlinks. The last component's link chain is followed to its
 # end, and every hop's deepest existing folder is resolved; a path component named hook-bypass
 # anywhere along the way is refused. A dangling link on the way (which the walk cannot resolve)
 # or a chain past 40 hops is refused outright. It runs before the no-patterns exit. Shell
-# commands are not parsed for markers; the sandbox's denyWrite covers them once it is enabled.
+# commands are not parsed for markers.
 mk_block() {
   echo "BLOCKED: Editing the bypass-marker folder ~/.claude/hook-bypass ($1): $FILE_PATH. Write markers yourself, in your own terminal." >&2
   exit 2

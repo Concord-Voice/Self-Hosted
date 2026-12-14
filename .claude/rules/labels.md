@@ -38,7 +38,7 @@ and rules below are org-wide.
 ## `workflow-validation:` — automation control, NOT triage (namespace kept; values per-repo; auto-applied by a labeler)
 
 ## Maintenance
-A drift hook (`scripts/check-label-references.sh`, per-repo) greps that every
+A repo may add a drift check that greps that every
 `` `<namespace>: <value>` `` referenced in skills/rules exists in this file. The
 namespace set is `repo-config.json` `.labels.namespaces` (default:
 `type area domain release risk routine workflow-validation`).
