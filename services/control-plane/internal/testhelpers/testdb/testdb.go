@@ -43,6 +43,9 @@ const testDBAdvisoryLockID int64 = 0x434f4e434f5244 // "CONCORD"
 // failing well inside the default timeout, with a message naming the cause.
 const testDBLockTimeout = 120 * time.Second
 
+// closeDatabaseErrFormat reports a failed close of a test database pool.
+const closeDatabaseErrFormat = "testhelpers: failed to close database: %v"
+
 // defaultTestDatabaseURL is used when DATABASE_URL is not set.
 // Assembled from parts to satisfy static credential analysis (S6698/S2068).
 var defaultTestDatabaseURL = "postgres://concord:" + testDBVal + "@localhost:5432/concord?sslmode=disable" //nolint:gosec // Test-only default, not a production credential
@@ -88,7 +91,7 @@ func SetupTestDB(t *testing.T) (*sql.DB, func()) {
 	if err := ensureMigrations(owner); err != nil {
 		releaseLock()
 		if closeErr := owner.Close(); closeErr != nil {
-			t.Errorf("testhelpers: failed to close database: %v", closeErr)
+			t.Errorf(closeDatabaseErrFormat, closeErr)
 		}
 		t.Fatalf("testhelpers: migration failed: %v", err)
 	}
@@ -97,7 +100,7 @@ func SetupTestDB(t *testing.T) (*sql.DB, func()) {
 	if err != nil {
 		releaseLock()
 		if closeErr := owner.Close(); closeErr != nil {
-			t.Errorf("testhelpers: failed to close database: %v", closeErr)
+			t.Errorf(closeDatabaseErrFormat, closeErr)
 		}
 		t.Fatalf("testhelpers: runtime pool failed: %v", err)
 	}
@@ -113,7 +116,7 @@ func SetupTestDB(t *testing.T) (*sql.DB, func()) {
 				t.Errorf("testhelpers: failed to close runtime database: %v", err)
 			}
 			if err := owner.Close(); err != nil {
-				t.Errorf("testhelpers: failed to close database: %v", err)
+				t.Errorf(closeDatabaseErrFormat, err)
 			}
 		})
 	}

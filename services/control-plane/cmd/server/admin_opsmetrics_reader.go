@@ -214,7 +214,7 @@ func startAdminOpsMetricsReaderRenewal(
 	renew func(context.Context) error,
 	onError func(error),
 ) (stop func()) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background()) // NOSONAR -- the returned stop owns cancel
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

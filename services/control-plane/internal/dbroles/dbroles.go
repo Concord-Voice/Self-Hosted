@@ -14,7 +14,7 @@ import (
 // hex md5 of the database name, the value of PostgreSQL's
 // md5(current_database()).
 func RuntimeRoleNames(dbName string) (group, login string) {
-	sum := md5.Sum([]byte(dbName)) // #nosec G401 -- role name derivation only
+	sum := md5.Sum([]byte(dbName)) // #nosec G401 NOSONAR -- a role name that must equal PostgreSQL md5(current_database()); not a security hash
 	suffix := hex.EncodeToString(sum[:])
 	return "concord_rt_" + suffix, "concord_app_" + suffix
 }
