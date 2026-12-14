@@ -629,9 +629,11 @@ jobs:
       # GOCACHE is a superset of the CodeQL leg's.
       #
       # main-only: build.yml is reached by workflow_call, so github.event_name
-      # is the CALLER's event — 'push' on main-ci.yml, 'pull_request' on
-      # pr-ci.yml. PR-scoped entries are unreadable by other PRs, so writing
-      # them costs quota and buys nothing.
+      # is the CALLER's event — 'schedule' or 'workflow_dispatch' on
+      # nightly-ci.yml, 'pull_request' on pr-ci.yml. This repository has no
+      # push-to-main caller, so a 'push' condition never saved anything and
+      # every job compiled the module cold. PR-scoped entries are unreadable
+      # by other PRs, so writing them costs quota and buys nothing.
       #
       # The ${{ github.sha }} suffix is load-bearing, via key IMMUTABILITY: a
       # suffix-free key would be reserved once and every later save would fail
@@ -659,7 +661,7 @@ jobs:
       # nothing. Deliberate — a broken build's compile cache is valid, but not
       # worth the risk of pinning a bad baseline.
       - name: Save Go build cache (main only, shard 1 only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && matrix.shard == 1
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
@@ -741,6 +743,60 @@ jobs:
           name: control-plane-coverage
           path: coverage.out
           retention-days: 1
+
+  # ─── golangci-lint cache writer (main only) ──────────────────────────
+  # pr-ci.yml's golangci-lint job runs on a GitHub-hosted runner, and the
+  # GOCACHE the control-plane shards save lives in Blacksmith's cache store,
+  # which a GitHub-hosted runner cannot read. Without a warm cache that lint
+  # job compiled the whole module first and took about 10 minutes. This job
+  # runs the same lint on main, on the same runner type, and saves the Go
+  # build cache and golangci-lint's own cache to GitHub's store, where every
+  # PR can restore them. Skipped on pull requests: a PR-scoped entry is
+  # unreadable by other PRs. The ${{ github.sha }} suffix keeps each save a
+  # new key (a fixed key is reserved once and never updated).
+  golangci-lint-cache:
+    name: golangci-lint cache (main)
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: services/control-plane/go.mod
+          cache-dependency-path: services/control-plane/go.sum
+
+      - name: Install golangci-lint (rev from .pre-commit-config.yaml)
+        run: |
+          # Same version source as pr-ci.yml's golangci-lint job, so the
+          # cache matches the linter that reads it.
+          VERSION=$(grep -A1 -F 'repo: https://github.com/golangci/golangci-lint' .pre-commit-config.yaml | sed -n 's/^ *rev: *[0-9a-f]\{40\} *# frozen: *//p')
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::could not read the golangci-lint rev from .pre-commit-config.yaml (got '${VERSION}')"
+            exit 1
+          fi
+          go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${VERSION}"
+
+      # A finding on main still fills the cache, so the save below runs
+      # whatever the lint outcome, unless the job was cancelled.
+      - name: Lint (whole module)
+        id: lint
+        working-directory: services/control-plane
+        run: golangci-lint run ./...
+
+      - name: Save golangci-lint cache
+        if: ${{ !cancelled() && steps.lint.outcome != 'skipped' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-${{ hashFiles('services/control-plane/go.sum') }}-${{ github.sha }}
 
   # ─── Media Plane (Node/TypeScript) ───────────────────────────────────
   media-plane:
