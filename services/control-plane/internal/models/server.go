@@ -155,6 +155,7 @@ type MessageWithUser struct {
 	Username    string              `json:"username" db:"username"`
 	DisplayName *string             `json:"display_name,omitempty" db:"display_name"`
 	AvatarURL   *string             `json:"avatar_url,omitempty" db:"avatar_url"`
+	ServerTag   *ServerTag          `json:"server_tag,omitempty" db:"-"`
 	Reactions   []ReactionSummary   `json:"reactions,omitempty"`
 	RepliedTo   *RepliedToSummary   `json:"replied_to,omitempty"`
 	Attachments []AttachmentSummary `json:"attachments,omitempty"`

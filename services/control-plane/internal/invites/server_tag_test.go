@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/invites"
@@ -16,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -324,5 +326,107 @@ func TestJoinServer_PopulatesResolvedServerTierAndTag(t *testing.T) {
 		tagVal, hasTag := srv["server_tag"]
 		require.True(t, hasTag)
 		assert.Nil(t, tagVal)
+	})
+}
+
+func subscribeInviteServerWS(t *testing.T, ts *testhelpers.TestServer, token, serverID string) *websocket.Conn {
+	t.Helper()
+	wsServer := httptest.NewServer(ts.Router)
+	t.Cleanup(wsServer.Close)
+
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+token)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+wsServer.URL[len("http"):]+"/api/v1/ws", headers)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, conn.WriteJSON(map[string]any{
+		"type": "subscribe_server",
+		"data": map[string]any{"server_id": serverID},
+	}))
+	require.NoError(t, conn.WriteJSON(map[string]any{
+		"type": "subscribe_server",
+		"data": map[string]any{"server_id": "not-a-uuid"},
+	}))
+	for {
+		var frame map[string]any
+		require.NoError(t, conn.ReadJSON(&frame))
+		if frame["type"] == "error" {
+			break
+		}
+	}
+	return conn
+}
+
+func readNextMemberJoinedData(t *testing.T, conn *websocket.Conn, targetUserID string) map[string]any {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	for {
+		var frame map[string]any
+		require.NoError(t, conn.ReadJSON(&frame))
+		if frame["type"] == "member_joined" {
+			data := requireMapField(t, frame, "data")
+			if data["user_id"] == targetUserID {
+				return data
+			}
+		}
+	}
+}
+
+func TestJoinServer_MemberJoinedBroadcast_ServerTag(t *testing.T) {
+	h := setupInviteTagHarness(t)
+	owner := h.ts.CreateTestUser(t, "joinwsown")
+	targetServerID := h.ts.CreateTestServer(t, owner.ID, "Join WS Target")
+	code := createInvite(t, h.ts, targetServerID, owner.AccessToken)
+	ownerWS := subscribeInviteServerWS(t, h.ts, owner.AccessToken, targetServerID)
+
+	t.Run("includes worn server_tag when badge server is entitled", func(t *testing.T) {
+		joiner := h.ts.CreateTestUser(t, "joinwsentitled")
+		badgeServerID := h.ts.CreateTestServer(t, joiner.ID, "Joiner Badge Server")
+		seedServerTag(t, h.ts, badgeServerID, "APEX", "shield", "cobalt")
+		h.resolver.setTier(badgeServerID, entitlements.TierMach2)
+		_, err := h.ts.DB.Exec(`UPDATE users SET badge_server_id = $1 WHERE id = $2`, badgeServerID, joiner.ID)
+		require.NoError(t, err)
+
+		w := doInviteReq(t, h.router, http.MethodPost, "/api/v1/invites/join", map[string]any{
+			"code": code,
+		}, joiner.AccessToken)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		data := readNextMemberJoinedData(t, ownerWS, joiner.ID)
+		tag := requireMapField(t, data, "server_tag")
+		assert.Equal(t, "APEX", tag["text"])
+		assert.Equal(t, "shield", tag["icon"])
+		assert.Equal(t, "cobalt", tag["color"])
+	})
+
+	t.Run("omits server_tag when badge server is downgraded", func(t *testing.T) {
+		joiner := h.ts.CreateTestUser(t, "joinwsdown")
+		badgeServerID := h.ts.CreateTestServer(t, joiner.ID, "Joiner Downgraded Badge")
+		seedServerTag(t, h.ts, badgeServerID, "OLD", "gem", "sky")
+		h.resolver.setTier(badgeServerID, entitlements.TierGroundspeed)
+		_, err := h.ts.DB.Exec(`UPDATE users SET badge_server_id = $1 WHERE id = $2`, badgeServerID, joiner.ID)
+		require.NoError(t, err)
+
+		w := doInviteReq(t, h.router, http.MethodPost, "/api/v1/invites/join", map[string]any{
+			"code": code,
+		}, joiner.AccessToken)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		data := readNextMemberJoinedData(t, ownerWS, joiner.ID)
+		assert.NotContains(t, data, "server_tag")
+	})
+
+	t.Run("omits server_tag when user has no badge", func(t *testing.T) {
+		joiner := h.ts.CreateTestUser(t, "joinwsnone")
+
+		w := doInviteReq(t, h.router, http.MethodPost, "/api/v1/invites/join", map[string]any{
+			"code": code,
+		}, joiner.AccessToken)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		data := readNextMemberJoinedData(t, ownerWS, joiner.ID)
+		assert.NotContains(t, data, "server_tag")
 	})
 }

@@ -258,28 +258,50 @@ func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUs
 	return models.ServerInvite{}, false
 }
 
-func (h *Handler) broadcastMemberJoined(serverID, userID string) {
+func (h *Handler) broadcastMemberJoined(ctx context.Context, serverID, userID string) {
 	var username string
 	var displayName *string
 	var avatarURL *string
-	_ = h.db.QueryRow(
-		"SELECT username, display_name, avatar_url FROM users WHERE id = $1", userID,
-	).Scan(&username, &displayName, &avatarURL)
+	var badgeServerID, tagText, tagIcon, tagColor sql.NullString
+	if err := h.db.QueryRowContext(ctx, `
+		SELECT u.username, u.display_name, u.avatar_url,
+		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
+		FROM users u
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
+		WHERE u.id = $1
+	`, userID).Scan(&username, &displayName, &avatarURL, &badgeServerID, &tagText, &tagIcon, &tagColor); err != nil {
+		h.log.Warn("Member joined broadcast lookup failed", "error", err)
+		return
+	}
 
 	serverUUID, parseErr := uuid.Parse(serverID)
 	if parseErr != nil {
 		return
 	}
+	data := map[string]interface{}{
+		"server_id":    serverID,
+		"user_id":      userID,
+		"username":     username,
+		"display_name": displayName,
+		"avatar_url":   avatarURL,
+		"role":         "member",
+	}
+	if badgeServerID.Valid {
+		if serverTag := servertag.FilterForDisplay(ctx, h.serverTiers, servertag.RawTag{
+			ServerID: badgeServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		}); serverTag != nil {
+			data["server_tag"] = serverTag
+		}
+	}
 	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
 		Type: "member_joined",
-		Data: map[string]interface{}{
-			"server_id":    serverID,
-			"user_id":      userID,
-			"username":     username,
-			"display_name": displayName,
-			"avatar_url":   avatarURL,
-			"role":         "member",
-		},
+		Data: data,
 	})
 }
 
@@ -630,7 +652,7 @@ func (h *Handler) JoinServer(c *gin.Context) {
 	server.ServerTag = servertag.FilterForTier(server.ServerTier, joined.rawTag)
 
 	h.log.Info("User joined server", "user_id", userID, "server_id", serverID)
-	h.broadcastMemberJoined(serverID, userID)
+	h.broadcastMemberJoined(ctx, serverID, userID)
 	h.createPendingKeyRequests(c.Request.Context(), serverID, userID)
 
 	// Post-commit and fail-OPEN, exactly as members.AddMember: a missed hydrate

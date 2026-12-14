@@ -28,6 +28,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/purge"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/roomplacement"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voicecommand"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
@@ -133,9 +134,10 @@ type Handler struct {
 	redis         *redis.Client
 	roomPlacement *roomplacement.Selector
 	entCache      *entitlements.Cache
-	purgeEngine   *purge.Engine      // bulk message purge (#1352)
-	mfaVerifier   stepup.MFAVerifier // step-up auth for DM/group purge and history clear
-	activePlans   ActivePlanRail     // durable active-category reconciliation (#2448)
+	serverTiers   entitlements.ServerTierResolver // server-axis tier resolver for participant/sender server tags (#2477)
+	purgeEngine   *purge.Engine                   // bulk message purge (#1352)
+	mfaVerifier   stepup.MFAVerifier              // step-up auth for DM/group purge and history clear
+	activePlans   ActivePlanRail                  // durable active-category reconciliation (#2448)
 	// pinnedExpirer deletes already-due pinned messages when a conversation's
 	// policy stops keeping pins (#3459 §8). Wired via SetPinnedExpirer.
 	pinnedExpirer *expiration.ContextExpirer
@@ -227,6 +229,15 @@ func (h *Handler) SetActivePlanRail(rail ActivePlanRail) {
 	h.activePlans = rail
 }
 
+// SetServerTierResolver wires the server-axis tier resolver used to filter
+// worn server tags on DM participants and DM message history (#2477).
+func (h *Handler) SetServerTierResolver(r entitlements.ServerTierResolver) {
+	if h == nil {
+		return
+	}
+	h.serverTiers = r
+}
+
 // HasActivePlanRail reports whether the rail is wired. The boot guard asks the
 // HANDLER, never the constructed rail: activepresence.NewRail never returns
 // nil, so a nil check on the rail value is a tautology that still boots with
@@ -267,6 +278,7 @@ type dmMessageResponse struct {
 	Username    string                     `json:"username"`
 	DisplayName *string                    `json:"display_name,omitempty"`
 	AvatarURL   *string                    `json:"avatar_url,omitempty"`
+	ServerTag   *models.ServerTag          `json:"server_tag,omitempty"`
 	Attachments []models.AttachmentSummary `json:"attachments,omitempty"`
 	Reactions   []models.ReactionSummary   `json:"reactions,omitempty"`
 }
@@ -335,12 +347,13 @@ type conversationResponse struct {
 }
 
 type participantResponse struct {
-	UserID      string  `json:"user_id"`
-	Username    string  `json:"username"`
-	DisplayName *string `json:"display_name,omitempty"`
-	AvatarURL   *string `json:"avatar_url,omitempty"`
-	ColorScheme *string `json:"color_scheme,omitempty"`
-	Role        string  `json:"role"`
+	UserID      string            `json:"user_id"`
+	Username    string            `json:"username"`
+	DisplayName *string           `json:"display_name,omitempty"`
+	AvatarURL   *string           `json:"avatar_url,omitempty"`
+	ColorScheme *string           `json:"color_scheme,omitempty"`
+	ServerTag   *models.ServerTag `json:"server_tag,omitempty"`
+	Role        string            `json:"role"`
 }
 
 type lastMessageResponse struct {
@@ -378,7 +391,7 @@ func (h *Handler) ListConversations(c *gin.Context) {
 	}
 
 	if len(convIDs) > 0 {
-		h.attachParticipants(conversations, convIDs)
+		h.attachParticipants(c.Request.Context(), conversations, convIDs)
 	}
 
 	c.JSON(http.StatusOK, gin.H{"conversations": conversations})
@@ -514,12 +527,23 @@ func newLastMessageResponse(row lastMessageRow) *lastMessageResponse {
 	}
 }
 
-func (h *Handler) attachParticipants(conversations []conversationResponse, convIDs []string) {
+func (h *Handler) attachParticipants(ctx context.Context, conversations []conversationResponse, convIDs []string) {
+	type participantEntry struct {
+		convID string
+		idx    int
+	}
 	participantMap := make(map[string][]participantResponse)
+	var entries []participantEntry
+	var rawTags []servertag.RawTag
 	pQuery := `
-		SELECT dp.conversation_id, u.id, u.username, u.display_name, u.avatar_url, u.color_scheme, dp.role
+		SELECT dp.conversation_id, u.id, u.username, u.display_name, u.avatar_url, u.color_scheme, dp.role,
+		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		FROM dm_participants dp
 		INNER JOIN users u ON u.id = dp.user_id
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
 		WHERE dp.conversation_id = ANY($1::uuid[])
 	`
 	uuidArray := "{"
@@ -531,7 +555,7 @@ func (h *Handler) attachParticipants(conversations []conversationResponse, convI
 	}
 	uuidArray += "}"
 
-	pRows, err := h.db.Query(pQuery, uuidArray)
+	pRows, err := h.db.QueryContext(ctx, pQuery, uuidArray)
 	if err != nil {
 		h.log.Error("Failed to query DM participants", "error", err)
 	} else {
@@ -539,11 +563,31 @@ func (h *Handler) attachParticipants(conversations []conversationResponse, convI
 		for pRows.Next() {
 			var convID string
 			var p participantResponse
-			if err := pRows.Scan(&convID, &p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL, &p.ColorScheme, &p.Role); err != nil {
+			var badgeServerID, tagText, tagIcon, tagColor sql.NullString
+			if err := pRows.Scan(
+				&convID, &p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL, &p.ColorScheme, &p.Role,
+				&badgeServerID, &tagText, &tagIcon, &tagColor,
+			); err != nil {
 				continue
 			}
+			idx := len(participantMap[convID])
 			participantMap[convID] = append(participantMap[convID], p)
+			entries = append(entries, participantEntry{convID: convID, idx: idx})
+			rawTags = append(rawTags, servertag.RawTag{
+				ServerID: badgeServerID.String,
+				Text:     tagText,
+				Icon:     tagIcon,
+				Color:    tagColor,
+			})
 		}
+		if rowsErr := pRows.Err(); rowsErr != nil {
+			h.log.Error("Error iterating DM participants", "error", rowsErr)
+		}
+	}
+
+	filteredTags := servertag.BatchFilterForDisplay(ctx, h.serverTiers, rawTags)
+	for i, entry := range entries {
+		participantMap[entry.convID][entry.idx].ServerTag = filteredTags[i]
 	}
 
 	for i := range conversations {
@@ -2391,9 +2435,14 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		rows, err = h.db.Query(`
 			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version, m.e2ee_format,
 			       m.edited_at, m.expires_at, m.created_at,
-			       u.username, u.display_name, u.avatar_url
+			       u.username, u.display_name, u.avatar_url,
+			       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 			FROM dm_messages m
 			INNER JOIN users u ON u.id = m.user_id
+			LEFT JOIN server_members sm_badge
+			    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+			LEFT JOIN servers s_badge
+			    ON s_badge.id = sm_badge.server_id
 			WHERE m.conversation_id = $1
 			  AND EXISTS (SELECT 1 FROM dm_participants dp WHERE dp.conversation_id = m.conversation_id AND dp.user_id = $4)
 			  AND (m.created_at, m.id) < (SELECT cursor_m.created_at, cursor_m.id FROM dm_messages cursor_m WHERE cursor_m.id = $2 AND cursor_m.conversation_id = $1
@@ -2408,9 +2457,14 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		rows, err = h.db.Query(`
 			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version, m.e2ee_format,
 			       m.edited_at, m.expires_at, m.created_at,
-			       u.username, u.display_name, u.avatar_url
+			       u.username, u.display_name, u.avatar_url,
+			       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 			FROM dm_messages m
 			INNER JOIN users u ON u.id = m.user_id
+			LEFT JOIN server_members sm_badge
+			    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+			LEFT JOIN servers s_badge
+			    ON s_badge.id = sm_badge.server_id
 			WHERE m.conversation_id = $1
 			  AND EXISTS (SELECT 1 FROM dm_participants dp WHERE dp.conversation_id = m.conversation_id AND dp.user_id = $3)
 			`+hiddenRangeFilter(3)+`
@@ -2428,14 +2482,17 @@ func (h *Handler) GetMessages(c *gin.Context) {
 	type messageResponse = dmMessageResponse
 
 	messages := []messageResponse{}
+	var rawTags []servertag.RawTag
 	for rows.Next() {
 		var m messageResponse
 		var callEventRaw []byte
 		var expirationEventRaw []byte
+		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
 		if err := rows.Scan(
 			&m.ID, &m.ConversationID, &m.UserID, &m.Content, &m.Type, &callEventRaw, &expirationEventRaw, &m.KeyVersion, &m.E2EEFormat,
 			&m.EditedAt, &m.ExpiresAt, &m.CreatedAt,
 			&m.Username, &m.DisplayName, &m.AvatarURL,
+			&badgeServerID, &tagText, &tagIcon, &tagColor,
 		); err != nil {
 			h.log.Error("Failed to scan DM message", "error", err)
 			continue
@@ -2447,11 +2504,22 @@ func (h *Handler) GetMessages(c *gin.Context) {
 			m.ExpirationEventPayload = json.RawMessage(expirationEventRaw)
 		}
 		messages = append(messages, m)
+		rawTags = append(rawTags, servertag.RawTag{
+			ServerID: badgeServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		h.log.Error("Error iterating DM messages", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch messages"})
 		return
+	}
+
+	filteredTags := servertag.BatchFilterForDisplay(c.Request.Context(), h.serverTiers, rawTags)
+	for i := range messages {
+		messages[i].ServerTag = filteredTags[i]
 	}
 
 	// Enrich messages with reaction and attachment metadata (non-fatal on failure)
@@ -3444,9 +3512,14 @@ func (h *Handler) fetchConversationResponse(convID, viewerID string) *conversati
 
 	// Fetch participants
 	pRows, err := h.db.Query(`
-		SELECT u.id, u.username, u.display_name, u.avatar_url, u.color_scheme, dp.role
+		SELECT u.id, u.username, u.display_name, u.avatar_url, u.color_scheme, dp.role,
+		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		FROM dm_participants dp
 		INNER JOIN users u ON u.id = dp.user_id
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
 		WHERE dp.conversation_id = $1
 	`, convID)
 	if err != nil {
@@ -3455,12 +3528,32 @@ func (h *Handler) fetchConversationResponse(convID, viewerID string) *conversati
 	defer func() { _ = pRows.Close() }()
 
 	conv.Participants = []participantResponse{}
+	var rawTags []servertag.RawTag
 	for pRows.Next() {
 		var p participantResponse
-		if err := pRows.Scan(&p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL, &p.ColorScheme, &p.Role); err != nil {
+		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
+		if err := pRows.Scan(
+			&p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL, &p.ColorScheme, &p.Role,
+			&badgeServerID, &tagText, &tagIcon, &tagColor,
+		); err != nil {
 			continue
 		}
 		conv.Participants = append(conv.Participants, p)
+		rawTags = append(rawTags, servertag.RawTag{
+			ServerID: badgeServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
+	}
+	if err := pRows.Err(); err != nil {
+		return nil
+	}
+	tagCtx, cancelTag := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelTag()
+	filteredTags := servertag.BatchFilterForDisplay(tagCtx, h.serverTiers, rawTags)
+	for i := range conv.Participants {
+		conv.Participants[i].ServerTag = filteredTags[i]
 	}
 
 	return &conv

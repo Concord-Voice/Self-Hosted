@@ -2,6 +2,7 @@
 package users
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -24,6 +25,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -105,7 +107,8 @@ type Handler struct {
 	activityCleanupPhaseContextFactory activityCleanupPhaseContextFactory
 	sessionDisconnector                sessionDisconnector
 	mfaVerifier                        MFAVerifier
-	tiers                              entitlements.TierResolver // resolves the acting user's subscription tier (#1298)
+	tiers                              entitlements.TierResolver       // resolves the acting user's subscription tier (#1298)
+	serverTiers                        entitlements.ServerTierResolver // resolves server-axis tiers for worn server tags (#2477)
 	tier1ErasureWake                   func()
 	credFence                          *credepoch.Fence // per-user credential-epoch fence (#2201)
 	tokenPairs                         TokenPairIssuer  // continuation pair for ChangePassword/ReplaceMyKeys (#2201)
@@ -200,6 +203,41 @@ func (h *Handler) SetTier1ErasureWake(wake func()) {
 	h.tier1ErasureWake = wake
 }
 
+// SetServerTierResolver wires the server-axis tier resolver used to filter
+// user-worn server tags on profile reads and opt-in updates (#2477).
+func (h *Handler) SetServerTierResolver(r entitlements.ServerTierResolver) {
+	h.serverTiers = r
+}
+
+func (h *Handler) getServerTier(ctx context.Context, serverID string) string {
+	if h.serverTiers == nil {
+		return entitlements.TierGroundspeed
+	}
+	return h.serverTiers.GetServerTier(ctx, serverID)
+}
+
+func (h *Handler) loadUserWornServerTag(ctx context.Context, userID string) *models.ServerTag {
+	var badgeMemberServerID, tagText, tagIcon, tagColor sql.NullString
+	err := h.db.QueryRowContext(ctx, `
+		SELECT sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
+		FROM users u
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
+		WHERE u.id = $1
+	`, userID).Scan(&badgeMemberServerID, &tagText, &tagIcon, &tagColor)
+	if err != nil || !badgeMemberServerID.Valid {
+		return nil
+	}
+	return servertag.FilterForDisplay(ctx, h.serverTiers, servertag.RawTag{
+		ServerID: badgeMemberServerID.String,
+		Text:     tagText,
+		Icon:     tagIcon,
+		Color:    tagColor,
+	})
+}
+
 // GetMe returns the current user's profile
 func (h *Handler) GetMe(c *gin.Context) {
 	// Get user ID from auth middleware
@@ -211,12 +249,19 @@ func (h *Handler) GetMe(c *gin.Context) {
 
 	// Fetch user from database
 	var user models.User
-	err := h.db.QueryRow(
-		`SELECT id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
-		        COALESCE(links, '[]'::jsonb),
-		        email_verified, age_verified, created_at, updated_at,
-		        username_changed_at
-		 FROM users WHERE id = $1`,
+	var badgeMemberServerID, tagText, tagIcon, tagColor sql.NullString
+	err := h.db.QueryRowContext(c.Request.Context(),
+		`SELECT u.id, u.email, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
+		        COALESCE(u.links, '[]'::jsonb),
+		        u.email_verified, u.age_verified, u.created_at, u.updated_at,
+		        u.username_changed_at, u.badge_server_id,
+		        sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
+		 FROM users u
+		 LEFT JOIN server_members sm_badge
+		     ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		 LEFT JOIN servers s_badge
+		     ON s_badge.id = sm_badge.server_id
+		 WHERE u.id = $1`,
 		userID,
 	).Scan(
 		&user.ID,
@@ -233,6 +278,11 @@ func (h *Handler) GetMe(c *gin.Context) {
 		&user.CreatedAt,
 		&user.UpdatedAt,
 		&user.UsernameChangedAt,
+		&user.BadgeServerID,
+		&badgeMemberServerID,
+		&tagText,
+		&tagIcon,
+		&tagColor,
 	)
 
 	if err != nil {
@@ -243,6 +293,15 @@ func (h *Handler) GetMe(c *gin.Context) {
 		h.log.Error("Failed to fetch user", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch user"})
 		return
+	}
+
+	if badgeMemberServerID.Valid {
+		user.ServerTag = servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
+			ServerID: badgeMemberServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -266,12 +325,18 @@ func (h *Handler) GetPublicProfile(c *gin.Context) {
 	}
 
 	var user models.User
+	var badgeMemberServerID, tagText, tagIcon, tagColor sql.NullString
 	err = h.db.QueryRowContext(c.Request.Context(),
 		`SELECT u.id, u.email, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
 		        COALESCE(u.links, '[]'::jsonb),
-		        u.email_verified, u.age_verified, u.created_at, u.updated_at
+		        u.email_verified, u.age_verified, u.created_at, u.updated_at,
+		        sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		 FROM users u
 		 LEFT JOIN privacy_settings ps ON ps.user_id = u.id
+		 LEFT JOIN server_members sm_badge
+		     ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		 LEFT JOIN servers s_badge
+		     ON s_badge.id = sm_badge.server_id
 		 WHERE u.id = $1
 		   AND (
 		     u.id = $2
@@ -302,6 +367,10 @@ func (h *Handler) GetPublicProfile(c *gin.Context) {
 		&user.AgeVerified,
 		&user.CreatedAt,
 		&user.UpdatedAt,
+		&badgeMemberServerID,
+		&tagText,
+		&tagIcon,
+		&tagColor,
 	)
 
 	if err != nil {
@@ -312,6 +381,15 @@ func (h *Handler) GetPublicProfile(c *gin.Context) {
 		h.log.Error("Failed to fetch user profile", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch user profile"})
 		return
+	}
+
+	if badgeMemberServerID.Valid {
+		user.ServerTag = servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
+			ServerID: badgeMemberServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -777,14 +855,39 @@ type UpdateProfileRequest struct {
 	HeaderImageURL *string          `json:"header_image_url"`
 	ColorScheme    *string          `json:"color_scheme"`
 	Links          *json.RawMessage `json:"links"`
+	BadgeServerID  json.RawMessage  `json:"badge_server_id"`
 }
 
-// profileUpdateBuilder accumulates SET clauses, arguments, and media keys for
-// the dynamic UPDATE query in UpdateMe. Extracted to reduce cognitive complexity.
+type badgeServerAction int
+
+const (
+	badgeServerAbsent badgeServerAction = iota
+	badgeServerClear
+	badgeServerSet
+)
+
+// profileUpdateBuilder accumulates validated field updates and media keys for
+// the static parameterized UPDATE query in UpdateMe.
 type profileUpdateBuilder struct {
-	setClauses           []string
-	args                 []interface{}
-	argIdx               int
+	setUsername       bool
+	username          string
+	setDisplayName    bool
+	displayName       interface{}
+	setBio            bool
+	bio               interface{}
+	setAvatarURL      bool
+	avatarURL         interface{}
+	setHeaderImageURL bool
+	headerImageURL    interface{}
+	setColorScheme    bool
+	colorScheme       interface{}
+	setLinks          bool
+	links             interface{}
+
+	badgeAction     badgeServerAction
+	badgeServerID   string
+	badgeServerTier string
+
 	profileSlotsToDelete []string
 	usernameChanged      bool
 	// usernameChangeIntervalMonths is the tier-resolved cadence. Set in
@@ -814,14 +917,13 @@ type inlineProfileResend struct {
 }
 
 func newProfileUpdateBuilder() *profileUpdateBuilder {
-	return &profileUpdateBuilder{argIdx: 1}
+	return &profileUpdateBuilder{}
 }
 
-// addClause appends a parameterized SET clause and its argument.
-func (b *profileUpdateBuilder) addClause(column string, val interface{}) {
-	b.setClauses = append(b.setClauses, fmt.Sprintf("%s = $%d", column, b.argIdx))
-	b.args = append(b.args, val)
-	b.argIdx++
+func (b *profileUpdateBuilder) hasChanges() bool {
+	return b.setUsername || b.setDisplayName || b.setBio ||
+		b.setAvatarURL || b.setHeaderImageURL || b.setColorScheme ||
+		b.setLinks || b.badgeAction != badgeServerAbsent
 }
 
 // usernameCadenceMsg renders the tier-aware username cooldown message (#1298).
@@ -882,15 +984,15 @@ func (h *Handler) validateUsername(b *profileUpdateBuilder, username string, use
 		return http.StatusBadRequest, "Username is already taken"
 	}
 
-	b.addClause("username", normalized)
-	b.setClauses = append(b.setClauses, "username_changed_at = NOW()")
+	b.setUsername = true
+	b.username = normalized
 	b.previousUsername = currentUsername
 	b.usernameChangeIntervalMonths = ent.UsernameChangeIntervalMonths // SQL double-enforcement reuses this value
 	b.usernameChanged = true
 	return 0, ""
 }
 
-// validateDisplayName validates and appends the display_name clause.
+// validateDisplayName validates and records the display_name update.
 func validateDisplayName(b *profileUpdateBuilder, displayName string) (int, string) {
 	if len(displayName) > 100 {
 		return http.StatusBadRequest, "Display name must be at most 100 characters"
@@ -900,11 +1002,12 @@ func validateDisplayName(b *profileUpdateBuilder, displayName string) (int, stri
 	if trimmed == "" {
 		val = nil
 	}
-	b.addClause("display_name", val)
+	b.setDisplayName = true
+	b.displayName = val
 	return 0, ""
 }
 
-// validateBio validates and appends the bio clause.
+// validateBio validates and records the bio update.
 func validateBio(b *profileUpdateBuilder, bio string) (int, string) {
 	if len(bio) > 500 {
 		return http.StatusBadRequest, "Bio must be at most 500 characters"
@@ -914,7 +1017,8 @@ func validateBio(b *profileUpdateBuilder, bio string) (int, string) {
 	if trimmed == "" {
 		val = nil
 	}
-	b.addClause("bio", val)
+	b.setBio = true
+	b.bio = val
 	return 0, ""
 }
 
@@ -971,7 +1075,8 @@ func queueInlineResend(b *profileUpdateBuilder, matchQuery, value, uploadHint st
 // of the stored value, which executeProfileUpdateTransaction decides.
 func validateAvatarURL(b *profileUpdateBuilder, avatarURL string, userID interface{}) (int, string) {
 	if avatarURL == "" {
-		b.addClause("avatar_url", nil)
+		b.setAvatarURL = true
+		b.avatarURL = nil
 		b.profileSlotsToDelete = append(b.profileSlotsToDelete, media.ProfileSlotAvatar)
 		return 0, ""
 	}
@@ -981,15 +1086,17 @@ func validateAvatarURL(b *profileUpdateBuilder, avatarURL string, userID interfa
 	if avatarURL != fmt.Sprintf("/api/v1/media/avatars/%s", userID) {
 		return http.StatusBadRequest, errMsgAvatarURL
 	}
-	b.addClause("avatar_url", avatarURL)
+	b.setAvatarURL = true
+	b.avatarURL = avatarURL
 	return 0, ""
 }
 
-// validateHeaderImageURL validates and appends the header_image_url clause. An
+// validateHeaderImageURL validates and records the header_image_url update. An
 // inline data:image/ value is handled as in validateAvatarURL.
 func validateHeaderImageURL(b *profileUpdateBuilder, headerImageURL string, userID interface{}) (int, string) {
 	if headerImageURL == "" {
-		b.addClause("header_image_url", nil)
+		b.setHeaderImageURL = true
+		b.headerImageURL = nil
 		b.profileSlotsToDelete = append(b.profileSlotsToDelete, media.ProfileSlotBanner)
 		return 0, ""
 	}
@@ -999,7 +1106,8 @@ func validateHeaderImageURL(b *profileUpdateBuilder, headerImageURL string, user
 	if headerImageURL != fmt.Sprintf("/api/v1/media/banners/%s", userID) {
 		return http.StatusBadRequest, errMsgHeaderImageURL
 	}
-	b.addClause("header_image_url", headerImageURL)
+	b.setHeaderImageURL = true
+	b.headerImageURL = headerImageURL
 	return 0, ""
 }
 
@@ -1041,15 +1149,17 @@ func validateLinks(b *profileUpdateBuilder, raw json.RawMessage) (int, string) {
 			return http.StatusBadRequest, "Each link must be at most 500 characters"
 		}
 	}
-	b.addClause("links", string(raw))
+	b.setLinks = true
+	b.links = string(raw)
 	return 0, ""
 }
 
-// validateColorScheme validates and appends the color_scheme clause.
+// validateColorScheme validates and records the color_scheme update.
 func validateColorScheme(b *profileUpdateBuilder, colorScheme string) (int, string) {
 	trimmed := strings.TrimSpace(colorScheme)
 	if trimmed == "" {
-		b.addClause("color_scheme", nil)
+		b.setColorScheme = true
+		b.colorScheme = nil
 		return 0, ""
 	}
 	if len(trimmed) > 200 {
@@ -1059,7 +1169,51 @@ func validateColorScheme(b *profileUpdateBuilder, colorScheme string) (int, stri
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
 		return http.StatusBadRequest, "color_scheme must be valid JSON"
 	}
-	b.addClause("color_scheme", trimmed)
+	b.setColorScheme = true
+	b.colorScheme = trimmed
+	return 0, ""
+}
+
+// validateBadgeServerID parses tri-state badge_server_id, verifies membership
+// before touching the entitlement cache (preventing cache pollution and
+// server-existence timing oracles), and resolves the target server's tier
+// BEFORE opening the SQL transaction (no Redis inside tx).
+func (h *Handler) validateBadgeServerID(ctx context.Context, b *profileUpdateBuilder, raw json.RawMessage, userID interface{}) (int, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, ""
+	}
+	if string(trimmed) == "null" {
+		b.badgeAction = badgeServerClear
+		return 0, ""
+	}
+	var serverID string
+	if err := json.Unmarshal(trimmed, &serverID); err != nil || serverID == "" {
+		b.extraResponse = map[string]interface{}{"code": "invalid_badge_server_id"}
+		return http.StatusBadRequest, "Invalid badge_server_id"
+	}
+	parsed, err := uuid.Parse(serverID)
+	if err != nil {
+		b.extraResponse = map[string]interface{}{"code": "invalid_badge_server_id"}
+		return http.StatusBadRequest, "Invalid badge_server_id"
+	}
+	canonicalID := parsed.String()
+	var isMember bool
+	if err := h.db.QueryRowContext(
+		ctx,
+		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
+		canonicalID, userID,
+	).Scan(&isMember); err != nil {
+		h.log.Error("Failed to pre-check badge server membership", "error", err)
+		return http.StatusInternalServerError, errMsgFailedUpdateProfile
+	}
+	if !isMember {
+		b.extraResponse = map[string]interface{}{"code": "not_server_member"}
+		return http.StatusForbidden, "Not a member of this server"
+	}
+	b.badgeAction = badgeServerSet
+	b.badgeServerID = canonicalID
+	b.badgeServerTier = h.getServerTier(ctx, canonicalID)
 	return 0, ""
 }
 
@@ -1069,8 +1223,8 @@ type profileFieldValidator func(b *profileUpdateBuilder) (int, string)
 
 // buildProfileFields validates all provided profile fields and populates the builder.
 // Returns an HTTP status + error message on the first validation failure, or 0/"" on success.
-func (h *Handler) buildProfileFields(b *profileUpdateBuilder, req *UpdateProfileRequest, userID interface{}, ent entitlements.Entitlement) (int, string) {
-	validators := h.collectProfileValidators(req, userID, ent)
+func (h *Handler) buildProfileFields(ctx context.Context, b *profileUpdateBuilder, req *UpdateProfileRequest, userID interface{}, ent entitlements.Entitlement) (int, string) {
+	validators := h.collectProfileValidators(ctx, req, userID, ent)
 	for _, v := range validators {
 		if status, msg := v(b); status != 0 {
 			return status, msg
@@ -1080,7 +1234,7 @@ func (h *Handler) buildProfileFields(b *profileUpdateBuilder, req *UpdateProfile
 }
 
 // collectProfileValidators returns a validator for each non-nil field in the request.
-func (h *Handler) collectProfileValidators(req *UpdateProfileRequest, userID interface{}, ent entitlements.Entitlement) []profileFieldValidator {
+func (h *Handler) collectProfileValidators(ctx context.Context, req *UpdateProfileRequest, userID interface{}, ent entitlements.Entitlement) []profileFieldValidator {
 	var validators []profileFieldValidator
 	if req.Username != nil {
 		val := *req.Username
@@ -1124,44 +1278,130 @@ func (h *Handler) collectProfileValidators(req *UpdateProfileRequest, userID int
 			return validateColorScheme(b, val)
 		})
 	}
+	if len(bytes.TrimSpace(req.BadgeServerID)) > 0 {
+		raw := req.BadgeServerID
+		validators = append(validators, func(b *profileUpdateBuilder) (int, string) {
+			return h.validateBadgeServerID(ctx, b, raw, userID)
+		})
+	}
 	return validators
 }
 
-// executeProfileUpdate runs the UPDATE query and scans the result into a User model.
-func (h *Handler) executeProfileUpdate(ctx context.Context, db *sql.Tx, b *profileUpdateBuilder, userID string) (*models.User, int, string) {
-	b.setClauses = append(b.setClauses, "updated_at = NOW()")
+const (
+	updateProfileSQL = `
+		UPDATE users SET
+			username = CASE WHEN $1 THEN $2::text ELSE username END,
+			username_changed_at = CASE WHEN $1 THEN NOW() ELSE username_changed_at END,
+			display_name = CASE WHEN $3 THEN $4::text ELSE display_name END,
+			bio = CASE WHEN $5 THEN $6::text ELSE bio END,
+			avatar_url = CASE WHEN $7 THEN $8::text ELSE avatar_url END,
+			header_image_url = CASE WHEN $9 THEN $10::text ELSE header_image_url END,
+			color_scheme = CASE WHEN $11 THEN $12::text ELSE color_scheme END,
+			links = CASE WHEN $13 THEN $14::jsonb ELSE links END,
+			badge_server_id = CASE WHEN $15 THEN $16::uuid ELSE badge_server_id END,
+			updated_at = NOW()
+		WHERE id = $17
+		RETURNING id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
+		          COALESCE(links, '[]'::jsonb),
+		          email_verified, age_verified, created_at, updated_at,
+		          username_changed_at, badge_server_id`
 
-	whereClause := fmt.Sprintf("WHERE id = $%d", b.argIdx)
-	if b.usernameChanged {
-		// Tier double-enforcement: add calendar months to the stored UTC wall
-		// timestamp. PostgreSQL clamps month-end dates, matching
-		// models.UsernameChangeEligibleAt. Explicit UTC avoids session timezone
-		// and daylight-saving differences.
-		whereClause = fmt.Sprintf(
-			"WHERE id = $%d AND (((username_changed_at AT TIME ZONE 'UTC') + make_interval(months => $%d::int)) AT TIME ZONE 'UTC') <= NOW()",
-			b.argIdx, b.argIdx+1,
-		)
+	// Tier double-enforcement: add calendar months to the stored UTC wall
+	// timestamp. PostgreSQL clamps month-end dates, matching
+	// models.UsernameChangeEligibleAt. Explicit UTC avoids session timezone
+	// and daylight-saving differences.
+	updateProfileWithCooldownSQL = `
+		UPDATE users SET
+			username = CASE WHEN $1 THEN $2::text ELSE username END,
+			username_changed_at = CASE WHEN $1 THEN NOW() ELSE username_changed_at END,
+			display_name = CASE WHEN $3 THEN $4::text ELSE display_name END,
+			bio = CASE WHEN $5 THEN $6::text ELSE bio END,
+			avatar_url = CASE WHEN $7 THEN $8::text ELSE avatar_url END,
+			header_image_url = CASE WHEN $9 THEN $10::text ELSE header_image_url END,
+			color_scheme = CASE WHEN $11 THEN $12::text ELSE color_scheme END,
+			links = CASE WHEN $13 THEN $14::jsonb ELSE links END,
+			badge_server_id = CASE WHEN $15 THEN $16::uuid ELSE badge_server_id END,
+			updated_at = NOW()
+		WHERE id = $17
+		  AND (((username_changed_at AT TIME ZONE 'UTC') + make_interval(months => $18::int)) AT TIME ZONE 'UTC') <= NOW()
+		RETURNING id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
+		          COALESCE(links, '[]'::jsonb),
+		          email_verified, age_verified, created_at, updated_at,
+		          username_changed_at, badge_server_id`
+)
+
+// validateBadgeServerTx verifies membership, server entitlement, and configured
+// tag tuple under the canonical users -> servers lock order (users row is
+// already locked FOR NO KEY UPDATE by executeProfileUpdateTransaction).
+func (h *Handler) validateBadgeServerTx(ctx context.Context, tx *sql.Tx, b *profileUpdateBuilder, userID string) (servertag.RawTag, int, string) {
+	if b.badgeAction != badgeServerSet {
+		return servertag.RawTag{}, 0, ""
 	}
-	query := fmt.Sprintf( // #nosec G201 -- Safe: setClauses are parameterized, whereClause uses $N placeholders // nosemgrep:concord-go-sql-sprintf
-		`UPDATE users SET %s %s
-		 RETURNING id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
-		           COALESCE(links, '[]'::jsonb),
-		           email_verified, age_verified, created_at, updated_at,
-		           username_changed_at`,
-		strings.Join(b.setClauses, ", "), whereClause,
-	)
-	b.args = append(b.args, userID)
+	var tagText, tagIcon, tagColor sql.NullString
+	err := tx.QueryRowContext(ctx, `
+		SELECT s.tag_text, s.tag_icon, s.tag_color
+		FROM server_members sm
+		JOIN servers s ON s.id = sm.server_id
+		WHERE sm.server_id = $1 AND sm.user_id = $2
+		FOR SHARE OF s
+	`, b.badgeServerID, userID).Scan(&tagText, &tagIcon, &tagColor)
+	if errors.Is(err, sql.ErrNoRows) {
+		b.extraResponse = map[string]interface{}{"code": "not_server_member"}
+		return servertag.RawTag{}, http.StatusForbidden, "Not a member of this server"
+	}
+	if err != nil {
+		h.log.Error("Failed to verify badge server membership", "error", err)
+		return servertag.RawTag{}, http.StatusInternalServerError, errMsgFailedUpdateProfile
+	}
+	if !entitlements.ForServer(b.badgeServerTier).AllowServerTag {
+		b.extraResponse = map[string]interface{}{"code": "server_tag_unavailable"}
+		return servertag.RawTag{}, http.StatusForbidden, "This server does not have server tags enabled"
+	}
+	raw := servertag.RawTag{
+		ServerID: b.badgeServerID,
+		Text:     tagText,
+		Icon:     tagIcon,
+		Color:    tagColor,
+	}
+	if !raw.HasCompleteTuple() {
+		b.extraResponse = map[string]interface{}{"code": "server_has_no_tag"}
+		return servertag.RawTag{}, http.StatusBadRequest, "This server has not configured a server tag"
+	}
+	return raw, 0, ""
+}
+
+// executeProfileUpdate runs the static parameterized UPDATE query and scans the result into a User model.
+func (h *Handler) executeProfileUpdate(ctx context.Context, db *sql.Tx, b *profileUpdateBuilder, userID string) (*models.User, int, string) {
+	setBadge := b.badgeAction != badgeServerAbsent
+	var badgeVal interface{}
+	if b.badgeAction == badgeServerSet {
+		badgeVal = b.badgeServerID
+	}
+
+	args := []interface{}{
+		b.setUsername, b.username,
+		b.setDisplayName, b.displayName,
+		b.setBio, b.bio,
+		b.setAvatarURL, b.avatarURL,
+		b.setHeaderImageURL, b.headerImageURL,
+		b.setColorScheme, b.colorScheme,
+		b.setLinks, b.links,
+		setBadge, badgeVal,
+		userID,
+	}
+	query := updateProfileSQL
 	if b.usernameChanged {
-		// $argIdx+1: tier cadence in calendar months, matching the precheck.
-		b.args = append(b.args, b.usernameChangeIntervalMonths)
+		query = updateProfileWithCooldownSQL
+		args = append(args, b.usernameChangeIntervalMonths)
 	}
 
 	var user models.User
-	err := db.QueryRowContext(ctx, query, b.args...).Scan(
+	err := db.QueryRowContext(ctx, query, args...).Scan(
 		&user.ID, &user.Email, &user.Username, &user.DisplayName,
 		&user.Bio, &user.AvatarURL, &user.HeaderImageURL, &user.ColorScheme,
 		&user.Links, &user.EmailVerified, &user.AgeVerified,
 		&user.CreatedAt, &user.UpdatedAt, &user.UsernameChangedAt,
+		&user.BadgeServerID,
 	)
 	if err == nil {
 		return &user, 0, ""
@@ -1181,11 +1421,11 @@ func (h *Handler) executeProfileUpdate(ctx context.Context, db *sql.Tx, b *profi
 
 // executeProfileUpdateTransaction runs the authoritative profile update and
 // atomically records retry evidence for each retired profile-media object.
-func (h *Handler) executeProfileUpdateTransaction(ctx context.Context, req *UpdateProfileRequest, b *profileUpdateBuilder, userID string) (*models.User, int, string) {
+func (h *Handler) executeProfileUpdateTransaction(ctx context.Context, req *UpdateProfileRequest, b *profileUpdateBuilder, userID string) (*models.User, servertag.RawTag, int, string) {
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		h.log.Error("Failed to begin profile update transaction", "error", err)
-		return nil, http.StatusInternalServerError, errMsgFailedUpdateProfile
+		return nil, servertag.RawTag{}, http.StatusInternalServerError, errMsgFailedUpdateProfile
 	}
 	committed := false
 	defer func() {
@@ -1201,39 +1441,44 @@ func (h *Handler) executeProfileUpdateTransaction(ctx context.Context, req *Upda
 		`SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID,
 	).Scan(&lockedUserID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, http.StatusNotFound, errMsgUserNotFound
+		return nil, servertag.RawTag{}, http.StatusNotFound, errMsgUserNotFound
 	}
 	if err != nil {
 		h.log.Error("Failed to lock profile user", "error", err)
-		return nil, http.StatusInternalServerError, errMsgFailedUpdateProfile
+		return nil, servertag.RawTag{}, http.StatusInternalServerError, errMsgFailedUpdateProfile
 	}
 
 	if status, msg := h.resolveInlineProfileResends(ctx, tx, b, userID); status != 0 {
-		return nil, status, msg
+		return nil, servertag.RawTag{}, status, msg
 	}
 
 	if status, msg := h.validateCanonicalProfileMediaURLs(ctx, req, userID, tx); status != 0 {
-		return nil, status, msg
+		return nil, servertag.RawTag{}, status, msg
+	}
+
+	resolvedBadgeTag, status, msg := h.validateBadgeServerTx(ctx, tx, b, userID)
+	if status != 0 {
+		return nil, servertag.RawTag{}, status, msg
 	}
 
 	for _, profileSlot := range b.profileSlotsToDelete {
 		if err := media.TerminalizeProfileSlot(ctx, tx, userID, profileSlot); err != nil {
 			h.log.Warn("Profile media terminalization failed", "failure_class", "database")
-			return nil, http.StatusInternalServerError, errMsgFailedUpdateProfile
+			return nil, servertag.RawTag{}, http.StatusInternalServerError, errMsgFailedUpdateProfile
 		}
 	}
 
 	user, status, msg := h.executeProfileUpdate(ctx, tx, b, userID)
 	if status != 0 {
-		return nil, status, msg
+		return nil, servertag.RawTag{}, status, msg
 	}
 
 	if err := tx.Commit(); err != nil {
 		h.log.Error("Failed to commit profile update transaction", "error", err)
-		return nil, http.StatusInternalServerError, errMsgFailedUpdateProfile
+		return nil, servertag.RawTag{}, http.StatusInternalServerError, errMsgFailedUpdateProfile
 	}
 	committed = true
-	return user, 0, ""
+	return user, resolvedBadgeTag, 0, ""
 }
 
 // respondProfileError writes a failed profile update, merging the builder's extra
@@ -1267,7 +1512,7 @@ func (h *Handler) UpdateMe(c *gin.Context) {
 	// Resolve the acting user's entitlement set once (server-authoritative, fail-closed
 	// to free on any cache/DB error) and thread it through the field validators (#1298).
 	ent := entitlements.For(h.tiers.GetTier(c.Request.Context(), c.GetString("user_id")))
-	if status, msg := h.buildProfileFields(b, &req, userID, ent); status != 0 {
+	if status, msg := h.buildProfileFields(c.Request.Context(), b, &req, userID, ent); status != 0 {
 		respondProfileError(c, b, status, msg)
 		return
 	}
@@ -1279,18 +1524,19 @@ func (h *Handler) UpdateMe(c *gin.Context) {
 	}
 	// A pending inline re-send is not an empty update: it still has to be checked
 	// against the stored value, and a lone matching re-send is a 200 no-op.
-	if len(b.setClauses) == 0 && len(b.pendingInlineResends) == 0 {
+	if !b.hasChanges() && len(b.pendingInlineResends) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "No fields to update"})
 		return
 	}
 
-	// Captured before the transaction, which appends updated_at to setClauses.
-	changesProfile := len(b.setClauses) > 0
-	user, status, msg := h.executeProfileUpdateTransaction(c.Request.Context(), &req, b, userIDString)
+	changesProfile := b.hasChanges()
+	user, resolvedBadgeTag, status, msg := h.executeProfileUpdateTransaction(c.Request.Context(), &req, b, userIDString)
 	if status != 0 {
 		respondProfileError(c, b, status, msg)
 		return
 	}
+
+	user.ServerTag = h.resolveUpdatedServerTag(c.Request.Context(), user, b, resolvedBadgeTag)
 
 	if len(b.profileSlotsToDelete) != 0 && h.tier1ErasureWake != nil {
 		h.tier1ErasureWake()
@@ -1312,6 +1558,28 @@ func (h *Handler) UpdateMe(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"user": user.PublicUser(ent.UsernameChangeIntervalMonths),
 	})
+}
+
+// resolveUpdatedServerTag populates the current tier-filtered worn server tag
+// after commit so both the HTTP response and profile_updated preserve it even
+// when badge_server_id was omitted.
+func (h *Handler) resolveUpdatedServerTag(
+	ctx context.Context,
+	user *models.User,
+	b *profileUpdateBuilder,
+	resolvedBadgeTag servertag.RawTag,
+) *models.ServerTag {
+	switch b.badgeAction {
+	case badgeServerSet:
+		return servertag.FilterForTier(b.badgeServerTier, resolvedBadgeTag)
+	case badgeServerClear:
+		return nil
+	default:
+		if user.BadgeServerID != nil && *user.BadgeServerID != "" {
+			return h.loadUserWornServerTag(ctx, user.ID)
+		}
+		return nil
+	}
 }
 
 // recordUsernameHistory logs a username change for audit and abuse tracking.

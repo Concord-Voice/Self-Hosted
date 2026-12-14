@@ -18,6 +18,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmvisibility"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/klipy"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
@@ -27,6 +28,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/lib/pq"
@@ -201,6 +203,9 @@ type Hub struct {
 
 	// Redis client for presence persistence
 	redis *redis.Client
+
+	// Server-axis tier resolver for filtering senders' worn server tags (#2477).
+	serverTiers entitlements.ServerTierResolver
 
 	// Optional aggregate counter sink. Nil keeps metrics-disabled behavior inert.
 	opsCounter OpsCounter
@@ -925,6 +930,40 @@ func (h *Hub) SetMentionChecker(checker MentionPermissionChecker) {
 // SetChannelPermissionChecker injects the RBAC checker for channel WebSocket authorization.
 func (h *Hub) SetChannelPermissionChecker(checker ChannelPermissionChecker) {
 	h.channelPermissionChecker = checker
+}
+
+// SetServerTierResolver wires the server-axis tier resolver used to filter
+// senders' worn server tags on live channel and DM message broadcasts (#2477).
+func (h *Hub) SetServerTierResolver(r entitlements.ServerTierResolver) {
+	h.serverTiers = r
+}
+
+func (h *Hub) resolveUserServerTag(userID uuid.UUID) *models.ServerTag {
+	if h.db == nil || h.serverTiers == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), channelAuthCtxTimeout)
+	defer cancel()
+
+	var badgeServerID, tagText, tagIcon, tagColor sql.NullString
+	err := h.db.QueryRowContext(ctx, `
+		SELECT sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
+		FROM users u
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
+		WHERE u.id = $1
+	`, userID).Scan(&badgeServerID, &tagText, &tagIcon, &tagColor)
+	if err != nil || !badgeServerID.Valid {
+		return nil
+	}
+	return servertag.FilterForDisplay(ctx, h.serverTiers, servertag.RawTag{
+		ServerID: badgeServerID.String,
+		Text:     tagText,
+		Icon:     tagIcon,
+		Color:    tagColor,
+	})
 }
 
 // SetSecurityEvents injects bounded control-health telemetry without changing
@@ -4244,6 +4283,7 @@ type messageBroadcastCtx struct {
 	replyToID        *string
 	gifSlug          *string
 	attachments      []models.AttachmentSummary
+	serverTag        *models.ServerTag
 }
 
 // buildMessageBroadcast constructs the broadcast data map for a channel message.
@@ -4261,6 +4301,9 @@ func (h *Hub) buildMessageBroadcast(ctx messageBroadcastCtx) map[string]interfac
 		keyCreatedAt:        ctx.createdAt,
 		keyUpdatedAt:        ctx.updatedAt,
 		"expires_at":        ctx.expiresAt,
+	}
+	if ctx.serverTag != nil {
+		data["server_tag"] = ctx.serverTag
 	}
 	if ctx.replyToID != nil {
 		data["reply_to_id"] = *ctx.replyToID
@@ -4367,11 +4410,13 @@ func (h *Hub) handleMessage(msg IncomingMessage) {
 	})
 
 	// Broadcast to channel subscribers (excluding sender)
+	senderTag := h.resolveUserServerTag(msg.UserID)
 	broadcastData := h.buildMessageBroadcast(messageBroadcastCtx{
 		messageID: messageID, channelUUID: channelUUID, userID: msg.UserID,
 		client: client, input: input, embedsSuppressed: embedsSuppressed,
 		createdAt: createdAt, updatedAt: updatedAt, expiresAt: expiresAt,
 		replyToID: replyToID, gifSlug: input.gifSlug, attachments: attachmentSummaries,
+		serverTag: senderTag,
 	})
 	h.handleBroadcast(BroadcastMessage{
 		ChannelID:      channelUUID,
@@ -5992,6 +6037,7 @@ type dmBroadcastCtx struct {
 	expiresAt    *time.Time
 	attachments  []models.AttachmentSummary
 	convPersonal bool
+	serverTag    *models.ServerTag
 }
 
 func (h *Hub) broadcastDMMessage(ctx dmBroadcastCtx) {
@@ -6008,6 +6054,9 @@ func (h *Hub) broadcastDMMessage(ctx dmBroadcastCtx) {
 		keyCreatedAt:      ctx.createdAt,
 		keyUpdatedAt:      ctx.updatedAt,
 		"expires_at":      ctx.expiresAt,
+	}
+	if ctx.serverTag != nil {
+		dmBroadcastData["server_tag"] = ctx.serverTag
 	}
 	if ctx.input.gifSlug != nil {
 		dmBroadcastData["gif_slug"] = *ctx.input.gifSlug
@@ -6088,10 +6137,11 @@ func (h *Hub) handleDMMessage(msg IncomingMessage) {
 		client: client, nonce: nonce, messageID: messageID, convUUID: convUUID,
 		createdAt: createdAt, updatedAt: updatedAt, expiresAt: expiresAt, gifSlug: input.gifSlug, attachments: attachments,
 	})
+	senderTag := h.resolveUserServerTag(msg.UserID)
 	h.broadcastDMMessage(dmBroadcastCtx{
 		messageID: messageID, convUUID: convUUID, senderUserID: msg.UserID,
 		client: client, input: input, createdAt: createdAt, updatedAt: updatedAt, expiresAt: expiresAt,
-		attachments: attachments, convPersonal: convPersonal,
+		attachments: attachments, convPersonal: convPersonal, serverTag: senderTag,
 	})
 	lastMsg := dmUnreadLastMessage{
 		messageID:  messageID,
