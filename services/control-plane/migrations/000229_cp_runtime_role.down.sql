@@ -24,6 +24,9 @@ DECLARE
     app text := 'concord_app_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
     adm text := 'concord_admin_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
 BEGIN
+    -- Held to COMMIT, so no registry row can appear between the reads below
+    -- and the DROP TABLE that ends this block.
+    LOCK TABLE runtime_role_registry IN ACCESS EXCLUSIVE MODE;
     IF EXISTS (SELECT 1 FROM pg_roles g JOIN runtime_role_registry x
                ON x.role_name = g.rolname AND x.role_oid = g.oid WHERE g.rolname = adm) THEN
         EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', adm);

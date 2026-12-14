@@ -4689,7 +4689,7 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
 class _UpgradeTranscriptExecutor:
     """Answers the upgrade lane's commands and records one key per call (#220)."""
 
-    COUNTS = "2|1|5|3"
+    COUNTS = "2|1|5|1"
     MARKER = "owner-password-in-secret-file"
     OWNER = "9" * 64
     APP = "7" * 64
@@ -4739,7 +4739,7 @@ class _UpgradeTranscriptExecutor:
         for marker, name in (("selfhost_acceptance_ddl_probe", "ddl-probe"), ("rolname ~", "runtime-roles"),
                              ("pg_roles", "role-attributes"),
                              ("schema_migrations", "migrations"), ("count(*)", "counts"),
-                             ("INSERT INTO selfhost_upgrade_acceptance", "seed")):
+                             ("INSERT INTO users", "seed")):
             if marker in text:
                 return (name,)
         raise AssertionError(f"upgrade transcript sent an unmodeled command: {argv!r}")
@@ -4799,9 +4799,11 @@ class _UpgradeTranscriptExecutor:
         if key[0] == "init-secrets":
             env = install / ".env"
             original = env.read_bytes()
-            (install / ".env.pre-db-roles").write_bytes(original)
-            (install / ".env.pre-db-roles").chmod(0o600)
-            lines = [line for line in original.decode().splitlines() if not line.startswith("POSTGRES_PASSWORD=")]
+            # As the helper: only a `.env` that still holds the owner password is kept.
+            if f"POSTGRES_PASSWORD={acceptance._DB_ROLES_MARKER}\n" not in original.decode():
+                (install / ".env.pre-db-roles").write_bytes(original)
+                (install / ".env.pre-db-roles").chmod(0o600)
+            lines = [line for line in original.decode().splitlines() if not line.startswith(("POSTGRES_PASSWORD=", "POSTGRES_APP_PASSWORD="))]
             marker = "WRONG" if self.variant == "env-no-marker" else self.MARKER
             env.write_text("\n".join(lines + [f"POSTGRES_PASSWORD={marker}", f"POSTGRES_APP_PASSWORD={self.APP}"])
                            + "\n", encoding="utf-8")
@@ -4809,7 +4811,9 @@ class _UpgradeTranscriptExecutor:
             return self._result(0, "", "selfhost-db-roles: owner-password and owner-pgpass ready\n")
         if key == ("counts",):
             drift = self.variant == "counts-drift" and self.switched
-            return self._result(stdout=("2|1|4|3" if drift else self.COUNTS) + "\n")
+            if self.variant == "seed-missing" and not self.switched:
+                return self._result(stdout="2|1|5|0\n")
+            return self._result(stdout=("2|1|4|1" if drift else self.COUNTS) + "\n")
         if key == ("migrations",):
             if not self.switched or self.rolled_back:
                 return self._result(stdout="219|f\n")
@@ -4908,7 +4912,10 @@ class UpgradeAcceptanceTests(unittest.TestCase):
             runner._record("host", "host_floors", "PASS")
 
         def installer(runner):
-            (runner.workspace / ".env").write_text(f"DOMAIN=ci.example.test\nPOSTGRES_PASSWORD={self.executor.OWNER}\n",
+            # A release that ships the helper writes the marker at install.
+            owner = (f"{acceptance._DB_ROLES_MARKER}\nPOSTGRES_APP_PASSWORD={self.executor.APP}"
+                     if acceptance._DB_ROLES_HELPER in runner.bundle_paths else self.executor.OWNER)
+            (runner.workspace / ".env").write_text(f"DOMAIN=ci.example.test\nPOSTGRES_PASSWORD={owner}\n",
                                                    encoding="utf-8")
             (runner.workspace / ".env").chmod(0o600)
             runner._record("render", "evidence_safety", "PASS")
@@ -4983,6 +4990,26 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         for secret in (self.executor.OWNER, self.executor.APP):
             self.assertFalse(any(secret in part for call in self.executor.calls for part in call))
             self.assertNotIn(secret, evidence)
+
+    def test_upgrade_refuses_a_seed_that_left_no_application_records(self):
+        self.executor.variant = "seed-missing"
+        self.assert_failed_at("previous_seeded")
+
+    def test_env_marker_in_the_prepared_lane_expects_no_backfill_snapshot(self):
+        runner = acceptance.UpgradeRunner(self.executor, self.install_root, self.evidence,
+                                          self.candidate_path, self.previous_path, self.candidate_tree)
+        (self.install_root / ".env").write_text(f"POSTGRES_PASSWORD={acceptance._DB_ROLES_MARKER}\n",
+                                                encoding="utf-8")
+        with mock.patch.object(runner, "_runtime_password"), mock.patch.object(runner, "_record") as record:
+            runner._env_marker(True)
+            record.assert_called_once_with("upgrade", "env_marker", "PASS")
+            with self.assertRaises(acceptance.AcceptanceError) as caught:
+                runner._env_marker(False)
+            self.assertEqual(caught.exception.code, "UPGRADE_INVALID")
+            (self.install_root / ".env.pre-db-roles").write_text("old\n", encoding="utf-8")
+            with self.assertRaises(acceptance.AcceptanceError) as caught:
+                runner._env_marker(True)
+            self.assertEqual(caught.exception.code, "UPGRADE_INVALID")
 
     def test_upgrade_refuses_a_rerun_that_changes_the_login_or_the_schema(self):
         self.executor.variant = "rerun-updated"
@@ -5062,6 +5089,7 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         self.assertNotIn(("wrapper", "db-roles-rollback", "--confirm"), self.executor.keys)
         self.assertEqual(self.executor.keys[-1], ("migrations",))
         self.assertNotIn(("upgrade", "rollback"), {(r["stage"], r["assertion"]) for r in report["checks"]})
+        self.assertFalse((self.install_root / ".env.pre-db-roles").exists())
         self.assertEqual(report, acceptance.validate_upgrade_success(self.record()))
         # A rollback row in a prepared lane, or none in an unprepared one, is incomplete.
         extra = json.loads(json.dumps(self.record()))

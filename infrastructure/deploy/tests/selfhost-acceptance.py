@@ -828,13 +828,36 @@ _UPGRADE_SUCCESS_CHECKS = Counter({
 # lane has no rollback row: the render row marks the rollback not applicable.
 _UPGRADE_SUCCESS_CHECKS_PREPARED = (_UPGRADE_SUCCESS_CHECKS - Counter({("upgrade", "rollback"): 1})
                                     + Counter({("render", "db_role_secrets"): 1}))
+# Real related records, so the upgrade carries application data, not a sentinel
+# table. Fixed ids keep the seed idempotent.
+_UPGRADE_USER = "5e1f0000-0000-4000-8000-000000000001"
+_UPGRADE_SERVER = "5e1f0000-0000-4000-8000-000000000002"
+_UPGRADE_CHANNEL = "5e1f0000-0000-4000-8000-000000000003"
+_UPGRADE_MESSAGE = "5e1f0000-0000-4000-8000-000000000004"
 _UPGRADE_SEED_SQL = (
-    "CREATE TABLE IF NOT EXISTS selfhost_upgrade_acceptance (id text PRIMARY KEY); "
-    "INSERT INTO selfhost_upgrade_acceptance (id) VALUES ('user-row'), ('server-row'), "
-    "('message-row') ON CONFLICT (id) DO NOTHING;")
+    "INSERT INTO users (id, email, username, password_hash) VALUES "
+    f"('{_UPGRADE_USER}', 'upgrade-acceptance@example.invalid', 'upgrade_acceptance', "
+    "'not-a-password-hash') ON CONFLICT (id) DO NOTHING; "
+    f"INSERT INTO servers (id, name, owner_id) VALUES ('{_UPGRADE_SERVER}', "
+    f"'upgrade acceptance', '{_UPGRADE_USER}') ON CONFLICT (id) DO NOTHING; "
+    f"INSERT INTO server_members (server_id, user_id) VALUES ('{_UPGRADE_SERVER}', "
+    f"'{_UPGRADE_USER}') ON CONFLICT DO NOTHING; "
+    f"INSERT INTO channels (id, server_id, name) VALUES ('{_UPGRADE_CHANNEL}', "
+    f"'{_UPGRADE_SERVER}', 'upgrade-acceptance') ON CONFLICT (id) DO NOTHING; "
+    "INSERT INTO messages (id, channel_id, user_id, content, key_version) VALUES "
+    f"('{_UPGRADE_MESSAGE}', '{_UPGRADE_CHANNEL}', '{_UPGRADE_USER}', "
+    "'upgrade-acceptance-ciphertext', 1) ON CONFLICT (id) DO NOTHING;")
+# The fourth field is 1 only while the seeded records and their contents survive.
 _UPGRADE_COUNTS_SQL = (
     "SELECT concat_ws('|', (SELECT count(*) FROM users), (SELECT count(*) FROM servers), "
-    "(SELECT count(*) FROM messages), (SELECT count(*) FROM selfhost_upgrade_acceptance));")
+    "(SELECT count(*) FROM messages), (SELECT count(*) FROM messages m "
+    "JOIN channels c ON c.id = m.channel_id "
+    "JOIN servers s ON s.id = c.server_id AND s.owner_id = m.user_id "
+    "JOIN server_members sm ON sm.server_id = s.id AND sm.user_id = m.user_id "
+    "JOIN users u ON u.id = m.user_id "
+    f"WHERE m.id = '{_UPGRADE_MESSAGE}' AND m.content = 'upgrade-acceptance-ciphertext' "
+    "AND m.key_version = 1 AND u.username = 'upgrade_acceptance' "
+    "AND s.name = 'upgrade acceptance' AND c.name = 'upgrade-acceptance'));")
 _UPGRADE_MIGRATIONS_SQL = "SELECT concat_ws('|', version, dirty) FROM schema_migrations;"
 _BACKUP_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # Rollback to the release before the database roles, as the backup and
@@ -2745,19 +2768,26 @@ class UpgradeRunner(AcceptanceRunner):
         self._wrapper("health")
         self._record("upgrade", "candidate_started", "PASS")
 
-    def _env_marker(self) -> None:
+    def _env_marker(self, previous_prepared: bool) -> None:
         self._step("env_marker")
         owner = _env_values(self.workspace / ".env", "POSTGRES_PASSWORD")
+        if owner != [_DB_ROLES_MARKER]:
+            _fail("UPGRADE_INVALID")
         preserved = self.workspace / ".env.pre-db-roles"
-        try:
-            info = preserved.lstat()
-            operator = (self.workspace / ".env").lstat().st_uid
-        except OSError:
-            _fail("UPGRADE_INVALID")
-        # The back-fill keeps the operator's original `.env` byte for byte, 0600.
-        if (owner != [_DB_ROLES_MARKER] or not stat.S_ISREG(info.st_mode)
-                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != operator):
-            _fail("UPGRADE_INVALID")
+        if previous_prepared:
+            # A release that ships the helper prepares at install and never back-fills.
+            if preserved.exists() or preserved.is_symlink():
+                _fail("UPGRADE_INVALID")
+        else:
+            try:
+                info = preserved.lstat()
+                operator = (self.workspace / ".env").lstat().st_uid
+            except OSError:
+                _fail("UPGRADE_INVALID")
+            # The back-fill keeps the operator's original `.env` byte for byte, 0600.
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_uid != operator):
+                _fail("UPGRADE_INVALID")
         self._runtime_password()
         self._record("upgrade", "env_marker", "PASS")
 
@@ -2778,6 +2808,9 @@ class UpgradeRunner(AcceptanceRunner):
         self._step("previous_seeded")
         self._owner_query(_UPGRADE_SEED_SQL)
         before = self._counts()
+        users, servers, messages, seeded = (int(n) for n in before.split("|"))
+        if min(users, servers, messages) < 1 or seeded != 1:
+            _fail("UPGRADE_INVALID")
         previous_migrations = self._migrations()
         self._record("upgrade", "previous_seeded", "PASS")
         self._backup()
@@ -2788,7 +2821,7 @@ class UpgradeRunner(AcceptanceRunner):
             _fail("UPGRADE_INVALID")
         self._record("upgrade", "data_preserved", "PASS")
         self._runtime_role_checks("upgrade")
-        self._env_marker()
+        self._env_marker(previous_prepared)
         self._secret_files()
         self._step("rerun_unchanged")
         migrations = self._migrations()
