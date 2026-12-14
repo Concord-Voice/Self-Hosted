@@ -614,7 +614,11 @@ fi
 # Versions are restricted above, so every word below is shell-inert.
 # The working directory is relative to /home/qa/release-run.
 workdir=$bundle
+# Two minutes above the harness's own run budget: 150 minutes for a fresh
+# host, 240 for the upgrade lane (selfhost-acceptance.py).
+harness_timeout=152m
 if (( upgrade )); then
+    harness_timeout=242m
     # A blocked host records the candidate's identity from its staged tree.
     workdir="stage/$bundle"
     if (( ! guest_failed )); then
@@ -623,8 +627,7 @@ if (( upgrade )); then
         mode+=" --candidate-tree /home/qa/release-run/stage/$bundle"
     fi
 fi
-# Both modes share the harness's 150-minute run budget.
-if ! timeout 152m "${remote[@]}" \
+if ! timeout "$harness_timeout" "${remote[@]}" \
     "bash -se -- $workdir $acceptance_sha $acceptance_run_id $acceptance_run_attempt $mode" \
     > "$scratch/acceptance.log" 2>&1 <<'GUEST'; then
 set -euo pipefail

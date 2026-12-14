@@ -95,14 +95,15 @@ jobs:
 
   # Upgrade lane (#220): install the previous admitted release, seed it, back
   # it up, update it to the candidate by the archive procedure, then restore
-  # the pre-upgrade backup on the upgraded release.
+  # the pre-upgrade backup on the upgraded release. The guest runner allows
+  # this lane 242 minutes; the job limit adds setup and evidence upload.
   upgrade-host:
     if: >-
       github.repository == 'Concord-Voice/Self-Hosted' &&
       github.ref == 'refs/heads/main' &&
       github.ref_protected
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 270
     permissions:
       actions: read
       attestations: read

@@ -428,7 +428,7 @@ else:
 
     def test_guest_harness_prologue_normalizes_inherited_umask(self):
         launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
-        harness_block = launcher.split('if ! timeout 152m ', 1)[1].split("<<'GUEST'; then\n", 1)[1]
+        harness_block = launcher.split('if ! timeout "$harness_timeout" ', 1)[1].split("<<'GUEST'; then\n", 1)[1]
         prologue = harness_block.split('cd "/home/qa/release-run/$1"', 1)[0]
         self.assertIn("set -euo pipefail", prologue)
         for inherited_mask, mode in (("0002", 0o644), ("0077", 0o600)):

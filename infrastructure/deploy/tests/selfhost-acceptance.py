@@ -802,8 +802,9 @@ _UPGRADE_EVIDENCE_SCHEMA = "selfhost-upgrade-acceptance/v1"
 _UPGRADE_PREVIOUS_KEYS = {"previous_tag", "previous_source_sha", "previous_bundle_sha256",
                           "previous_build_run_id"}
 _UPGRADE_EVIDENCE_KEYS = _ATTESTED_EVIDENCE_KEYS | _UPGRADE_PREVIOUS_KEYS
-# The guest runner's outer limit (152 minutes) bounds both lanes alike.
-_UPGRADE_RUN_TIMEOUT = 150 * 60
+# The upgrade lane installs, updates and restores, so it gets its own budget.
+# The guest runner's outer limit for this lane is 242 minutes.
+_UPGRADE_RUN_TIMEOUT = 240 * 60
 _UPGRADE_RESTORE_TIMEOUT = 30 * 60
 _STAGES = _STAGES | {"upgrade"}
 _UPGRADE_ASSERTIONS = ("previous_install", "previous_seeded", "pre_upgrade_backup", "archive_switch",
