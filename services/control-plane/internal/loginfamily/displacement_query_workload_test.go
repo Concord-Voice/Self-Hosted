@@ -54,6 +54,39 @@ func displacementStagingQuery(t *testing.T, fallback bool) string {
 			return ""
 		}
 	}
+	// Tie the constants to the production call: the function must assign
+	// exactly these two constants to `query` and pass `query` to QueryRowContext.
+	var fn *ast.FuncDecl
+	for _, decl := range tree.Decls {
+		if f, ok := decl.(*ast.FuncDecl); ok && f.Name.Name == "CaptureDisplacementTargetsTx" {
+			require.Nil(t, fn)
+			fn = f
+		}
+	}
+	require.NotNil(t, fn)
+	var assigned []string
+	calls := 0
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range v.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && id.Name == "query" {
+					rhs, ok := v.Rhs[i].(*ast.Ident)
+					require.True(t, ok, "query must be assigned a named constant")
+					assigned = append(assigned, rhs.Name)
+				}
+			}
+		case *ast.CallExpr:
+			if sel, ok := v.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "QueryRowContext" {
+				calls++
+				arg, ok := v.Args[1].(*ast.Ident)
+				require.True(t, ok && arg.Name == "query", "QueryRowContext must run the selected constant")
+			}
+		}
+		return true
+	})
+	require.Equal(t, 1, calls)
+	require.ElementsMatch(t, []string{"displacementByMachineSQL", "displacementByFallbackSQL"}, assigned)
 	name := "displacementByMachineSQL"
 	if fallback {
 		name = "displacementByFallbackSQL"
