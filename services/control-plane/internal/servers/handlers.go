@@ -1647,11 +1647,20 @@ func (h *Handler) clearServerTagWearersPostCommit(ctx context.Context, serverID 
 }
 
 func (h *Handler) clearAndFetchServerTagWearers(ctx context.Context, serverID string) ([]models.User, bool, error) {
+	// Fence post-commit badge cleanup against a concurrent UpdateServer that
+	// re-configured a new tag before this statement runs: if the server currently
+	// has a configured tag, do not clear newly valid wearer selections. When the
+	// server was deleted (DeleteServer), the row no longer exists so NOT EXISTS
+	// evaluates true and all wearers are cleared.
 	rows, err := h.db.QueryContext(ctx, `
 		WITH cleared AS (
 			UPDATE users
 			SET badge_server_id = NULL
 			WHERE badge_server_id = $1
+			  AND NOT EXISTS (
+				SELECT 1 FROM servers s
+				WHERE s.id = $1 AND s.tag_text IS NOT NULL
+			  )
 			RETURNING id, username, display_name, avatar_url, header_image_url, color_scheme
 		)
 		SELECT id, username, display_name, avatar_url, header_image_url, color_scheme

@@ -263,7 +263,7 @@ func (h *Handler) broadcastMemberJoined(ctx context.Context, serverID, userID st
 	var displayName *string
 	var avatarURL *string
 	var badgeServerID, tagText, tagIcon, tagColor sql.NullString
-	_ = h.db.QueryRowContext(ctx, `
+	if err := h.db.QueryRowContext(ctx, `
 		SELECT u.username, u.display_name, u.avatar_url,
 		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		FROM users u
@@ -272,7 +272,10 @@ func (h *Handler) broadcastMemberJoined(ctx context.Context, serverID, userID st
 		LEFT JOIN servers s_badge
 			ON s_badge.id = sm_badge.server_id
 		WHERE u.id = $1
-	`, userID).Scan(&username, &displayName, &avatarURL, &badgeServerID, &tagText, &tagIcon, &tagColor)
+	`, userID).Scan(&username, &displayName, &avatarURL, &badgeServerID, &tagText, &tagIcon, &tagColor); err != nil {
+		h.log.Warn("Member joined broadcast lookup failed", "error", err)
+		return
+	}
 
 	serverUUID, parseErr := uuid.Parse(serverID)
 	if parseErr != nil {

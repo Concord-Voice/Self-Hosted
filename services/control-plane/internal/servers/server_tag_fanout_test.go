@@ -57,9 +57,10 @@ func (r *stubActivePlanRail) CompleteAlreadyGated(_ context.Context, _ *sql.Tx, 
 }
 
 type serverTagFanoutHarness struct {
-	ts       *testhelpers.TestServer
-	router   *gin.Engine
-	resolver *stubServerTierResolver
+	ts         *testhelpers.TestServer
+	router     *gin.Engine
+	resolver   *stubServerTierResolver
+	srvHandler *servers.Handler
 }
 
 func setupServerTagFanoutHarness(t *testing.T) *serverTagFanoutHarness {
@@ -93,9 +94,10 @@ func setupServerTagFanoutHarness(t *testing.T) *serverTagFanoutHarness {
 	}
 
 	return &serverTagFanoutHarness{
-		ts:       ts,
-		router:   r,
-		resolver: resolver,
+		ts:         ts,
+		router:     r,
+		resolver:   resolver,
+		srvHandler: srvHandler,
 	}
 }
 
@@ -334,4 +336,48 @@ func TestDeleteServer_ConcurrentUpdateMeOptIn_NoDeadlockAndConsistentState(t *te
 		assert.False(t, readUserBadgeServerID(t, h.ts.DB, wearer.ID).Valid,
 			"round %d final badge_server_id must be NULL after deleted server cleanup", i)
 	}
+}
+
+func TestClearAndFetchServerTagWearers_FencedAgainstReconfiguredTag(t *testing.T) {
+	h := setupServerTagFanoutHarness(t)
+	owner := h.ts.CreateTestUser(t, "fenceown")
+	wearer := h.ts.CreateTestUser(t, "fencewearer")
+
+	serverID := h.ts.CreateTestServer(t, owner.ID, "Fenced Tag Server")
+	h.ts.AddMemberToServer(t, serverID, wearer.ID, "member")
+	h.resolver.setTier(serverID, entitlements.TierMach2)
+
+	// Server has a newly configured tag and the member wears it.
+	wTag := doTagReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+serverID, map[string]any{
+		"name": "Fenced Tag Server",
+		"server_tag": map[string]any{
+			"text":  "NEW",
+			"icon":  "star",
+			"color": "sky",
+		},
+	}, owner.AccessToken)
+	require.Equal(t, http.StatusOK, wTag.Code, wTag.Body.String())
+	setUserBadgeServerID(t, h.ts.DB, wearer.ID, serverID)
+
+	// A stale post-commit clear running after a newer UpdateServer configured a tag
+	// must be fenced off and preserve the newly valid badge selection.
+	cleared, truncated, err := servers.ClearAndFetchServerTagWearersForTest(context.Background(), h.srvHandler, serverID)
+	require.NoError(t, err)
+	assert.False(t, truncated)
+	assert.Empty(t, cleared)
+
+	kept := readUserBadgeServerID(t, h.ts.DB, wearer.ID)
+	require.True(t, kept.Valid, "fenced clear must preserve badge_server_id when server currently has a tag")
+	assert.Equal(t, serverID, kept.String)
+
+	// Once the tag is actually cleared in DB (tag_text IS NULL), cleanup clears the wearer.
+	_, err = h.ts.DB.Exec(`UPDATE servers SET tag_text = NULL, tag_icon = NULL, tag_color = NULL WHERE id = $1`, serverID)
+	require.NoError(t, err)
+
+	cleared, truncated, err = servers.ClearAndFetchServerTagWearersForTest(context.Background(), h.srvHandler, serverID)
+	require.NoError(t, err)
+	assert.False(t, truncated)
+	require.Len(t, cleared, 1)
+	assert.Equal(t, wearer.ID, cleared[0].ID)
+	assert.False(t, readUserBadgeServerID(t, h.ts.DB, wearer.ID).Valid)
 }

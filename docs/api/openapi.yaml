@@ -11415,7 +11415,7 @@ paths:
                 type: object
                 properties:
                   message:
-                    $ref: '#/components/schemas/Message'
+                    $ref: '#/components/schemas/SentMessage'
         '400':
           description: Validation error or E2EE enforcement failure.
             A key_version above the channel's newest issued epoch is refused with
@@ -19564,6 +19564,7 @@ paths:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/InlineProfileImageError'
+                - $ref: '#/components/schemas/UserBadgeBadRequestError'
                 - $ref: '#/components/schemas/Error'
         '403':
           description: >-
@@ -19573,7 +19574,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                - $ref: '#/components/schemas/UserBadgeForbiddenError'
+                - $ref: '#/components/schemas/Error'
         '409':
           description: Username already taken
           content:
@@ -21461,8 +21464,12 @@ paths:
         | `subscribed` | `channel_id` | Channel subscription confirmed |
 
         | `message` | `id`, `channel_id`, `user_id`, `username`, `display_name`, `avatar_url`,
-        `server_tag` (optional), `content`, `key_version`, `created_at` | New message (DM messages
-        similarly include optional `server_tag` when the sender wears an entitled server tag) |
+        `server_tag` (optional), `content`, `key_version`, `created_at` | New channel message (includes
+        optional `server_tag` when the sender wears an entitled server tag) |
+
+        | `dm_message` | `id`, `conversation_id`, `user_id`, `username`, `display_name`, `avatar_url`,
+        `server_tag` (optional), `content`, `key_version`, `created_at` | New DM message (includes
+        optional `server_tag` when the sender wears an entitled server tag) |
 
         | `message_ack` | `nonce`, `id`, `channel_id`, `created_at` | Message persisted (sent to author)
         |
@@ -23832,6 +23839,42 @@ components:
       - code
       - required_tier
       - current_tier
+    UserBadgeBadRequestError:
+      type: object
+      additionalProperties: false
+      description: >-
+        Returned by PATCH /users/me when `badge_server_id` is malformed or references a server
+        that does not currently have a configured server tag.
+      properties:
+        error:
+          type: string
+          example: Selected server has no configured tag
+        code:
+          type: string
+          enum:
+          - invalid_badge_server_id
+          - server_has_no_tag
+      required:
+      - error
+      - code
+    UserBadgeForbiddenError:
+      type: object
+      additionalProperties: false
+      description: >-
+        Returned by PATCH /users/me when the caller cannot wear `badge_server_id` because they are
+        not a member (or the server does not exist) or the server's tier lacks `AllowServerTag`.
+      properties:
+        error:
+          type: string
+          example: You are not a member of that server
+        code:
+          type: string
+          enum:
+          - not_server_member
+          - server_tag_unavailable
+      required:
+      - error
+      - code
     ActivityHistoryRequiredConsent:
       type: object
       additionalProperties: false
@@ -25288,7 +25331,8 @@ components:
           format: uuid
           nullable: true
           description: >-
-            Self-only raw server ID whose tag the user opted to wear (`null` when none). Preserved
+            Self-only raw server ID whose tag the user opted to wear (`null` when none, and `null` on
+            `/auth/login` or `/auth/mfa/verify` responses until hydrated by `GET /users/me`). Preserved
             while a server is downgraded below Mach 2 so clients can display a paused state and clear
             option; never exposed on peer surfaces.
         server_tag:
@@ -25296,8 +25340,9 @@ components:
           - $ref: '#/components/schemas/ServerTag'
           nullable: true
           description: >-
-            Active server tag worn by the user (`null` when unset, not a member, or the server's tier
-            lacks `AllowServerTag`).
+            Active server tag worn by the user (`null` when unset, not a member, the server's tier
+            lacks `AllowServerTag`, or on `/auth/login` and `/auth/mfa/verify` until hydrated by
+            `GET /users/me`).
         email_verified:
           type: boolean
         age_verified:
@@ -25566,6 +25611,14 @@ components:
           format: date-time
           nullable: true
           description: Server-stamped expiry time; eligible rows are removed by the bounded five-minute expiry worker after startup preflight.
+    SentMessage:
+      allOf:
+      - $ref: '#/components/schemas/Message'
+      - type: object
+        properties:
+          server_tag:
+            $ref: '#/components/schemas/ServerTag'
+            description: Active server tag worn by the author; omitted when unset or suppressed by tier/membership.
     MessageWithUser:
       allOf:
       - $ref: '#/components/schemas/Message'

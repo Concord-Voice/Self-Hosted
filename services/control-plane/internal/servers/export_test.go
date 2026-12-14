@@ -8,6 +8,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 )
@@ -80,4 +81,12 @@ func SetMFAEnforcementCommitForTest(t testing.TB, f func(tx *sql.Tx) error) {
 	prev := commitMFAEnforcementTx
 	commitMFAEnforcementTx = f
 	t.Cleanup(func() { commitMFAEnforcementTx = prev })
+}
+
+// ClearAndFetchServerTagWearersForTest exposes the post-commit tag-clear
+// wearer cleanup helper so tests can verify the concurrent-reconfiguration fence.
+func ClearAndFetchServerTagWearersForTest(
+	ctx context.Context, h *Handler, serverID string,
+) ([]models.User, bool, error) {
+	return h.clearAndFetchServerTagWearers(ctx, serverID)
 }
