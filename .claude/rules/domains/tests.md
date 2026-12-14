@@ -8,7 +8,7 @@ paths:
   - "scripts/test-*.sh"
 ---
 
-> Paths under client/desktop/ in this file belong to the separate Desktop repo. The infrastructure/github/ and scripts/public-mirror/ paths, and some .github/scripts/ files, it cites are not in this repository. Treat them as background, not as files to open.
+> Paths under client/desktop/ in this file belong to the separate Desktop repo, which keeps them under desktop/ (for example desktop/tests/onceQueueLeak.setup.ts). The infrastructure/github/ and scripts/public-mirror/ paths, and some .github/scripts/ files, it cites are not in this repository. Treat them as background, not as files to open.
 
 ## Test the consumer, not the handshake
 
