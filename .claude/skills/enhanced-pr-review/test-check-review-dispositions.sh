@@ -826,7 +826,11 @@ case "$1 $2" in
     esac ;;
 esac
 q=""
-for a in "$@"; do case "$a" in query=*) q="$a" ;; esac; done
+for a in "$@"; do
+    case "$a" in
+        query=*) q="$a" ;;
+    esac
+done
 case "$q" in
   *"node(id:"*)        f=threadcomments ;;
   *latestOpinionatedReviews*) f=formal ;;

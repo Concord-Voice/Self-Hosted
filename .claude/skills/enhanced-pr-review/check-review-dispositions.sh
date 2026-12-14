@@ -86,7 +86,10 @@ if [[ -n "$MODE" ]]; then
     requested=${3:-}
     EXPECTED_HEAD=${4:-}
     [[ $# == 4 && "$PR" =~ ^[1-9][0-9]*$ && "$requested" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ && "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]] || exit 2
-    case "$MODE" in --maintainer-sources|--formal-state) ;; *) exit 2 ;; esac
+    case "$MODE" in
+        --maintainer-sources|--formal-state) ;;
+        *) exit 2 ;;
+    esac
     exec 2>/dev/null
     export GH_HOST=github.com GH_REPO="github.com/$requested"
     # GitHub repository identity is case-insensitive. Retain its canonical

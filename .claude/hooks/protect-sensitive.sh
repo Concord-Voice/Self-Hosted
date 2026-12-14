@@ -210,7 +210,11 @@ mk_lex() {
   while [[ -n "$rest" ]]; do
     c="${rest%%/*}"
     if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
-    case "$c" in "" | .) ;; ..) out="${out%/*}" ;; *) out+="/$c" ;; esac
+    case "$c" in
+      "" | .) ;;
+      ..) out="${out%/*}" ;;
+      *) out+="/$c" ;;
+    esac
   done
   printf '%s' "${out:-/}"
 }

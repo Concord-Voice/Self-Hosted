@@ -25,7 +25,10 @@ rc_default_ref() {
   esac
   name=$(git -C "$root" config --get init.defaultBranch 2>/dev/null) || name=""
   for name in ${name:+"$name"} main master; do
-    case "$name" in ''|HEAD|*[!A-Za-z0-9._/-]*|*..*) continue ;; *) ;; esac
+    case "$name" in
+      ''|HEAD|*[!A-Za-z0-9._/-]*|*..*) continue ;;
+      *) ;;
+    esac
     git -C "$root" show-ref --verify --quiet "refs/remotes/origin/$name" \
       && { printf '%s\n' "refs/remotes/origin/$name"; return 0; }
   done
