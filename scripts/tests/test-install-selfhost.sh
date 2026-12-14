@@ -1334,7 +1334,7 @@ chmod +x "$SECRET_STUB/openssl" "$SECRET_ERROR_STUB/openssl"
 # fixtures, including their trailing newline; do not use gen_secret's filters.
 if "$SECRET_STUB/openssl" rand -base64 48 >"$STUB/secret-base64.fixture" \
    && "$SECRET_STUB/openssl" rand -hex 32 >"$STUB/secret-hex.fixture" \
-   && python3 - "$STUB/secret-base64.fixture" "$STUB/secret-hex.fixture" <<'PY'; then
+   && python3 - "$STUB/secret-base64.fixture" "$STUB/secret-hex.fixture" <<'PY'
 import base64
 import pathlib
 import sys
@@ -1346,6 +1346,7 @@ assert base64.b64decode(base64_fixture[:-1], validate=True) == b"\xff" * 48
 assert hex_fixture == b"f" * 64 + b"\n"
 assert bytes.fromhex(hex_fixture[:-1].decode("ascii")) == b"\xff" * 32
 PY
+then
   pass "secret fixtures encode all-0xff bytes with exact lengths and newlines"
 else
   fail "secret fixture positive control failed"
@@ -1483,7 +1484,7 @@ grep -qxF 'ACTIVITY_HISTORY_PRIVACY_POLICY_URL="https://privacy.example.com/poli
 # This independent decoder checks the writer grammar only. Supported-version
 # Docker-boundary equality has its own saved acceptance gate; this suite never
 # reaches a daemon or claims this decoder establishes Compose behavior.
-if python3 - "$out_env" "$expected_operator" <<'PYDOT'; then
+if python3 - "$out_env" "$expected_operator" <<'PYDOT'
 import pathlib, sys
 line = next(x for x in pathlib.Path(sys.argv[1]).read_text().splitlines() if x.startswith('ACTIVITY_HISTORY_OPERATOR_NAME='))
 v = line.split('=', 1)[1]
@@ -1497,6 +1498,7 @@ while i < len(v)-1:
     else: out += v[i]; i += 1
 assert out == sys.argv[2]
 PYDOT
+then
 pass "operator literal round-trips through sanctioned writer grammar"
 else fail "operator literal writer grammar changed"; fi
 

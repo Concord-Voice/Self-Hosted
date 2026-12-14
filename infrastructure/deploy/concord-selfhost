@@ -148,7 +148,7 @@ stdin_is_terminal() { [[ -t 0 ]]; }
 verb_admin() {
   local uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
   if [[ ($# -ne 3 && $# -ne 5) || "$1" != reset-enrollment || "$2" != --username || -z "$3" ]] \
-    || [[ $# -eq 5 && ("$4" != --admin-id || ! "$5" =~ $uuid_re) ]]; then
+    || { [[ $# -eq 5 ]] && [[ "$4" != --admin-id || ! "$5" =~ $uuid_re ]]; }; then
     echo 'concord-selfhost: expected admin reset-enrollment --username <handle> [--admin-id <uuid>]' >&2
     return 1
   fi

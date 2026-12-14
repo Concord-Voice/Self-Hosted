@@ -609,7 +609,7 @@ else
   }
   expect_media_capacity() { # Actual Compose result, expected quota and workers.
     local rendered="$1" expected="$2" label="$3"
-    if python3 - "$rendered" "$expected" <<'PY'; then
+    if python3 - "$rendered" "$expected" <<'PY'
 import json
 import sys
 from decimal import Decimal, InvalidOperation
@@ -634,6 +634,7 @@ except (KeyError, TypeError, ValueError, InvalidOperation, OSError):
     valid = False
 sys.exit(0 if valid else 1)
 PY
+    then
       ok "$label"
     else
       bad "$label"
@@ -651,7 +652,7 @@ PY
     fi
   }
   if render "$WORK/real-with-overlay.json" -f docker-compose.selfhost.yml; then
-    if python3 - "$WORK/real-with-overlay.json" <<'PY'; then
+    if python3 - "$WORK/real-with-overlay.json" <<'PY'
 import json, sys
 model = json.load(open(sys.argv[1], encoding='utf-8'))
 for service, key in (('control-plane', 'TRUSTED_PROXY_CIDRS'), ('media-plane', 'TRUSTED_PROXIES')):
@@ -660,6 +661,7 @@ for service, key in (('control-plane', 'TRUSTED_PROXY_CIDRS'), ('media-plane', '
     assert settings['networks']['concordvoice-services']['gw_priority'] == 1
     assert settings['networks']['concordvoice-data'].get('gw_priority', 0) == 0
 PY
+    then
       ok "real selfhost render preserves exact trust and selected services gateway"
     else
       bad "real selfhost render lost exact trust or gateway priority"

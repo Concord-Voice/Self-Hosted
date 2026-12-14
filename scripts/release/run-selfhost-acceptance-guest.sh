@@ -532,7 +532,7 @@ fi
 # Pins are restricted above to package names and shell-inert version characters.
 mode=--fresh-host
 guest_failed=0
-if ! timeout 9m "${remote[@]}" "sudo -n bash -se -- ${docker_packages[*]}" > "$scratch/packages.log" 2>&1 <<'GUEST'; then
+if ! timeout 9m "${remote[@]}" "sudo -n bash -se -- ${docker_packages[*]}" > "$scratch/packages.log" 2>&1 <<'GUEST'
 set -euo pipefail
 umask 077
 export DEBIAN_FRONTEND=noninteractive
@@ -607,6 +607,7 @@ apt-get -o DPkg::Lock::Timeout=90 install -y -q --no-install-recommends --no-rem
 systemctl start docker
 usermod -aG docker qa
 GUEST
+then
     mode='--blocked-prerequisite host-packages'
     guest_failed=1
 fi
@@ -629,7 +630,7 @@ if (( upgrade )); then
 fi
 if ! timeout "$harness_timeout" "${remote[@]}" \
     "bash -se -- $workdir $acceptance_sha $acceptance_run_id $acceptance_run_attempt $mode" \
-    > "$scratch/acceptance.log" 2>&1 <<'GUEST'; then
+    > "$scratch/acceptance.log" 2>&1 <<'GUEST'
 set -euo pipefail
 # An Ubuntu user-private group can give the login shell umask 0002. The
 # packaged fallback deploy lock must not be group- or other-writable.
@@ -653,6 +654,7 @@ exec env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     --bundle-identity /home/qa/release-run/identity.json \
     --evidence-dir /home/qa/release-run/run-temp/evidence
 GUEST
+then
     guest_failed=1
 fi
 
@@ -662,7 +664,7 @@ timeout 20s "${remote[@]}" 'p=/home/qa/release-run/run-temp/evidence/evidence.js
     </dev/null 2> "$scratch/read-evidence.log" | head -c 16385 > "$scratch/evidence.json" \
     || fail 'guest acceptance evidence unavailable'
 if ! python3 -I - "$harness" "$receipt" "$scratch/evidence.json" "$evidence" "$guest_failed" \
-    "${previous_receipt:-}" <<'PY'; then
+    "${previous_receipt:-}" <<'PY'
 from pathlib import Path
 from runpy import run_path
 import sys
@@ -700,6 +702,7 @@ try:
 except (KeyError, OSError, TypeError, ValueError, trusted["AcceptanceError"]):
     raise SystemExit(1)
 PY
+then
     fail 'guest acceptance evidence failed validation'
 fi
 (( guest_failed == 0 )) || fail 'guest acceptance failed with validated evidence'
