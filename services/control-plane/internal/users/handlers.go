@@ -1536,18 +1536,7 @@ func (h *Handler) UpdateMe(c *gin.Context) {
 		return
 	}
 
-	// Populate the current tier-filtered worn server tag after commit so both the
-	// HTTP response and profile_updated preserve it even when badge_server_id was omitted.
-	switch b.badgeAction {
-	case badgeServerSet:
-		user.ServerTag = servertag.FilterForTier(b.badgeServerTier, resolvedBadgeTag)
-	case badgeServerClear:
-		user.ServerTag = nil
-	default:
-		if user.BadgeServerID != nil && *user.BadgeServerID != "" {
-			user.ServerTag = h.loadUserWornServerTag(c.Request.Context(), user.ID)
-		}
-	}
+	user.ServerTag = h.resolveUpdatedServerTag(c.Request.Context(), user, b, resolvedBadgeTag)
 
 	if len(b.profileSlotsToDelete) != 0 && h.tier1ErasureWake != nil {
 		h.tier1ErasureWake()
@@ -1569,6 +1558,28 @@ func (h *Handler) UpdateMe(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"user": user.PublicUser(ent.UsernameChangeIntervalMonths),
 	})
+}
+
+// resolveUpdatedServerTag populates the current tier-filtered worn server tag
+// after commit so both the HTTP response and profile_updated preserve it even
+// when badge_server_id was omitted.
+func (h *Handler) resolveUpdatedServerTag(
+	ctx context.Context,
+	user *models.User,
+	b *profileUpdateBuilder,
+	resolvedBadgeTag servertag.RawTag,
+) *models.ServerTag {
+	switch b.badgeAction {
+	case badgeServerSet:
+		return servertag.FilterForTier(b.badgeServerTier, resolvedBadgeTag)
+	case badgeServerClear:
+		return nil
+	default:
+		if user.BadgeServerID != nil && *user.BadgeServerID != "" {
+			return h.loadUserWornServerTag(ctx, user.ID)
+		}
+		return nil
+	}
 }
 
 // recordUsernameHistory logs a username change for audit and abuse tracking.
