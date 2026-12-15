@@ -2,6 +2,8 @@ package users_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -28,6 +30,8 @@ const (
 	gifsOldCiphertext     = "b2xkLWdpZnMtY2lwaGVydGV4dA=="         // pragma: allowlist secret
 	friendOldCiphertext   = "b2xkLWZyaWVuZC1vcmctY2lwaGVydGV4dA==" // pragma: allowlist secret
 	presenceCiphertextNew = "bmV3LXByZXNlbmNlLWNpcGhlcnRleHQ="     // pragma: allowlist secret
+	linkPreviewPolicyOld  = "b2xkLWxpbmstcHJldmlldy1wb2xpY3k="     // pragma: allowlist secret
+	linkPreviewPolicyNew  = "bmV3LWxpbmstcHJldmlldy1wb2xpY3k="     // pragma: allowlist secret
 )
 
 var syncDomainTables = []struct {
@@ -72,6 +76,29 @@ func readSyncDomainRow(t *testing.T, ts *testhelpers.TestServer, table, userID s
 	if err := ts.DB.QueryRow(query, userID).Scan(&ciphertext, &version); err != nil {
 		return "", 0, false
 	}
+	return ciphertext, version, true
+}
+
+func seedLinkPreviewPolicy(t *testing.T, ts *testhelpers.TestServer, userID, ciphertext string, version int) {
+	t.Helper()
+	_, err := ts.DB.Exec(
+		`INSERT INTO link_preview_policies (user_id, encrypted_data, version) VALUES ($1, $2, $3)`,
+		userID, ciphertext, version,
+	)
+	require.NoError(t, err)
+}
+
+func readLinkPreviewPolicy(t *testing.T, ts *testhelpers.TestServer, userID string) (string, int, bool) {
+	t.Helper()
+	var ciphertext string
+	var version int
+	err := ts.DB.QueryRow(
+		`SELECT encrypted_data, version FROM link_preview_policies WHERE user_id = $1`, userID,
+	).Scan(&ciphertext, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false
+	}
+	require.NoError(t, err)
 	return ciphertext, version, true
 }
 
@@ -483,4 +510,50 @@ func TestChangePasswordSyncDomainCASCatchesConcurrentPut(t *testing.T) {
 	require.True(t, found)
 	assert.Equal(t, gifsNewCiphertext, ciphertext, "the concurrent writer's value must win intact")
 	assert.Equal(t, 3, version)
+}
+
+func legacyLinkPreviewSyncDomains() map[string]interface{} {
+	return map[string]interface{}{
+		"preferences":         map[string]interface{}{"expected_version": 0},
+		"saved_gifs":          map[string]interface{}{"expected_version": 0},
+		"friend_organization": map[string]interface{}{"expected_version": 0},
+	}
+}
+
+func TestChangePasswordLinkPreviewPolicyRotation(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "linkpolicyrotate")
+	seedLinkPreviewPolicy(t, ts, user.ID, linkPreviewPolicyOld, 3)
+	domains := legacyLinkPreviewSyncDomains()
+	domains["link_preview_policy"] = map[string]interface{}{"encrypted_data": linkPreviewPolicyNew, "expected_version": 3}
+
+	w := ts.DoRequest("POST", urlUsersMePassword, changePasswordBody(user, domains), testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body struct {
+		SyncDomainVersions map[string]int `json:"sync_domain_versions"`
+	}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, 4, body.SyncDomainVersions["link_preview_policy"])
+	ciphertext, version, found := readLinkPreviewPolicy(t, ts, user.ID)
+	require.True(t, found)
+	assert.Equal(t, linkPreviewPolicyNew, ciphertext)
+
+	assert.Equal(t, 4, version)
+}
+
+func TestChangePasswordLegacyClientRequiresLinkPreviewPolicySupport(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "linkpolicylegacy")
+	seedLinkPreviewPolicy(t, ts, user.ID, linkPreviewPolicyOld, 2)
+
+	w := ts.DoRequest("POST", urlUsersMePassword, changePasswordBody(user, legacyLinkPreviewSyncDomains()), testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, "client_update_required", body["code"])
+	assertPasswordUnchanged(t, ts, user)
+	ciphertext, version, found := readLinkPreviewPolicy(t, ts, user.ID)
+	require.True(t, found)
+	assert.Equal(t, linkPreviewPolicyOld, ciphertext)
+	assert.Equal(t, 2, version)
 }

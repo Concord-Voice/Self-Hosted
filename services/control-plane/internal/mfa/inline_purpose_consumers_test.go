@@ -248,6 +248,8 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 		{stepup.PurposeRoleDelete, "mfaenforce.ConfirmTx (rbac.DeleteRole, via mfaenforce.Require)", confirm},
 		{stepup.PurposeChannelOverrideUpsert, "mfaenforce.ConfirmTx (rbac channel override upsert, via mfaenforce.Require)", confirm},
 		{stepup.PurposeCategoryOverrideUpsert, "mfaenforce.ConfirmTx (rbac category override upsert, via mfaenforce.Require)", confirm},
+		{stepup.PurposeServerBillingCheckout, "mfaenforce.ConfirmTx (billing.ServerCheckoutSession, via mfaenforce.Require)", confirm},
+		{stepup.PurposeServerBillingCancel, "mfaenforce.ConfirmTx (billing.ServerCancelSubscription, via mfaenforce.Require)", confirm},
 	} {
 		t.Run(string(c.purpose), func(t *testing.T) {
 			userID := iuCreateUser(t, db, iuPassword)
@@ -270,7 +272,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 // route passing another route's purpose: that is pinned at the handler, as in
 // internal/users/key_reset_inline_purpose_test.go.
 func TestInlinePurpose_TablesCoverTheClosedSet(t *testing.T) {
-	require.Len(t, stepup.Purposes(), 17+32)
+	require.Len(t, stepup.Purposes(), 17+34)
 }
 
 // TestInlinePurpose_ProductionVerifierCallerCensus makes a new verifier caller
@@ -305,6 +307,7 @@ func TestInlinePurpose_ProductionVerifierCallerCensus(t *testing.T) {
 		ownerDir string
 	}
 	want := map[string]entry{
+		"billing/server_handlers.go:enforceServerBillingMFA:Require":                 {owners: []string{"ServerCheckoutSession", "ServerCancelSubscription"}},
 		"dm/message_delete_softlock.go:confirmDMDeleteTx:VerifyOwnRuleTx":             {owners: []string{"confirmDMMessageDelete"}},
 		"dm/purge.go:verifyPurgeStepUpWithMFA:VerifyMFAFactor":                        {owners: []string{"verifyPurgeStepUpWithMFA"}},
 		"dm/visibility.go:verifyClearStepUp:VerifyOwnRuleTx":                          {owners: []string{"ClearConversation"}},

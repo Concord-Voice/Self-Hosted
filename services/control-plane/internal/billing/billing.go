@@ -25,9 +25,16 @@ const (
 	PlanMetadataKey = "concord_plan"
 	// ProductMetadataKey identifies a catalog product. Its value is the plan.
 	ProductMetadataKey = "concord_product"
-	// PlanSupersonic and PlanWing are the two sold plans.
+	// PlanSupersonic and PlanWing are the two personal sold plans.
 	PlanSupersonic = "supersonic"
 	PlanWing       = "wing"
+	// PlanMach1, PlanMach2, and PlanMach3 are the three server-boost plans.
+	PlanMach1 = "mach1"
+	PlanMach2 = "mach2"
+	PlanMach3 = "mach3"
+	// metadataKeyServerID stamps server-boost subscription metadata with the
+	// target server UUID.
+	metadataKeyServerID = "concord_server_id"
 )
 
 // Price lookup keys (spec §6). Checkout resolves the price to sell by these.
@@ -36,6 +43,12 @@ const (
 	LookupKeySupersonicYearly  = "supersonic_yearly"
 	LookupKeyWingMonthly       = "wing_monthly"
 	LookupKeyWingYearly        = "wing_yearly"
+	LookupKeyMach1Monthly      = "mach1_monthly"
+	LookupKeyMach1Yearly       = "mach1_yearly"
+	LookupKeyMach2Monthly      = "mach2_monthly"
+	LookupKeyMach2Yearly       = "mach2_yearly"
+	LookupKeyMach3Monthly      = "mach3_monthly"
+	LookupKeyMach3Yearly       = "mach3_yearly"
 )
 
 // ReturnURLPortal is where Stripe sends a customer leaving the Customer Portal.
