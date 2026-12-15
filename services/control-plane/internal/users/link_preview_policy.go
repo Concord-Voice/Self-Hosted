@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	errMsgUpdateLinkPreviewPolicy = "Failed to update link preview policy"
 	// linkPreviewPolicyMaxEncryptedDataBytes accommodates two complete 200-entry
 	// hostname lists after E2EE framing and base64 encoding. It is intentionally
 	// larger than the general encrypted-preferences limit.
@@ -203,11 +204,11 @@ func (h *Handler) UpdateLinkPreviewPolicy(c *gin.Context) {
 		}
 		var operationErr *linkPreviewPolicyOperationError
 		if errors.As(err, &operationErr) {
-			h.log.Error("Failed to update link preview policy", "error_class", operationErr.operation)
+			h.log.Error(errMsgUpdateLinkPreviewPolicy, "error_class", operationErr.operation)
 		} else {
-			h.log.Error("Failed to update link preview policy", "error_class", "unknown")
+			h.log.Error(errMsgUpdateLinkPreviewPolicy, "error_class", "unknown")
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update link preview policy"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgUpdateLinkPreviewPolicy})
 		return
 	}
 
