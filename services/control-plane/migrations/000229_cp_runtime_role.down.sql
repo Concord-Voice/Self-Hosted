@@ -12,6 +12,7 @@ DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_password_is_null();
 
 ALTER FUNCTION public.charge_message_id_reservation_quota()
     SECURITY INVOKER RESET search_path;
+GRANT EXECUTE ON FUNCTION public.charge_message_id_reservation_quota() TO PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pg_catalog.lo_creat(integer),
     pg_catalog.lo_create(oid),

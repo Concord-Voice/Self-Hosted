@@ -47,12 +47,28 @@ _restore_as_owner() {
   )
 }
 
+# _backup_git ARGS... — git on the deploy checkout. As root it runs as the
+# deploy owner: git refuses a repository another user owns unless SUDO_UID
+# names that owner, and root must not load the owner's git config anyway.
+_backup_git() {
+  if _backup_is_root; then
+    [[ -n "${RESTORE_OWNER:-}" ]] || _restore_owner >/dev/null 2>&1 || true
+    if [[ -n "${RESTORE_OWNER:-}" ]]; then
+      runuser -u "$RESTORE_OWNER" -- git -C "$PROJECT_ROOT" "$@"
+      return
+    fi
+  fi
+  git -C "$PROJECT_ROOT" "$@"
+}
+
 # _backup_release — identity a restore must match. A git checkout uses its
 # commit, since one VERSION spans many commits and schemas; a packaged install
-# without git uses VERSION. Unknown identity refuses restore.
+# without git uses VERSION. A checkout whose commit cannot be read prints
+# nothing, never VERSION, so restore refuses instead of comparing a version
+# with a commit.
 _backup_release() {
-  if git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git -C "$PROJECT_ROOT" rev-parse HEAD 2>/dev/null
+  if [[ -e "$PROJECT_ROOT/.git" ]]; then
+    _backup_git rev-parse HEAD 2>/dev/null
   elif [[ -f "$PROJECT_ROOT/VERSION" ]]; then
     tr -d '[:space:]' <"$PROJECT_ROOT/VERSION"
   fi

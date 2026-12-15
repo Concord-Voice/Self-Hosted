@@ -41,7 +41,15 @@ run_fn() {
       _backup_owner_uid() { [[ "$STUB_OWNER_UID" != fail ]] && printf '%s\n' "$STUB_OWNER_UID"; }
     fi
     # Record the user switch, then run the verb in-process like main.
-    runuser() { printf 'runuser %s\n' "$*" >>"$WORK/calls"; main "${@: -1}"; }
+    # A git call runs git itself (as the suite's user); a verb runs main.
+    runuser() {
+      printf 'runuser %s\n' "$*" >>"$WORK/calls"
+      local a=("$@") i
+      for ((i = 0; i < ${#a[@]}; i++)); do
+        if [[ "${a[i]}" == -- && "${a[i + 1]:-}" == git ]]; then "${a[@]:i+1}"; return; fi
+      done
+      main "${@: -1}"
+    }
     selfhost_storage_resolve() {
       SELFHOST_STORAGE_MODE_RESOLVED="$STUB_MODE"
       SELFHOST_STORAGE_PROJECT_NAME=proj
@@ -490,6 +498,27 @@ name="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive"])' 
 got="$(tar -xzOf "$WORK/bk4/$name" ./manifest.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["release"])' 2>/dev/null)"
 [[ -n "$commit" && "$got" == "$commit" ]] && pass "a git checkout records its commit even when VERSION exists" \
   || fail "release in git checkout: got=$got want=$commit"
+
+# ── as root, the commit is read as the deploy owner ───────────────────
+fixture bundled
+git -C "$ROOT" init -q && git -C "$ROOT" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
+commit="$(git -C "$ROOT" rev-parse HEAD)"
+: >"$WORK/calls"
+got="$(RESTORE_OWNER=deployer run_fn _backup_release 2>/dev/null)"
+if [[ -n "$commit" && "$got" == "$commit" ]] && grep -qxF "runuser -u deployer -- git -C $ROOT rev-parse HEAD" "$WORK/calls"; then
+  pass "as root, a git checkout's commit is read as the deploy owner"
+else
+  fail "root release: got=$got want=$commit calls=$(cat "$WORK/calls")"
+fi
+
+# ── an unreadable checkout refuses instead of falling back to VERSION ─
+fixture bundled
+printf 'gitdir: %s\n' "$WORK/no-such-gitdir" >"$ROOT/.git"
+echo 9.9.9 >"$ROOT/VERSION"
+got="$(STUB_ROOT=0 run_fn _backup_release 2>/dev/null)"
+[[ -z "$got" ]] && pass "a git checkout whose commit cannot be read gives no release, not VERSION" \
+  || fail "unreadable checkout release: got=$got"
+rm -f -- "$ROOT/.git"
 
 # ── failed dump writes no archive ─────────────────────────────────────
 fixture bundled

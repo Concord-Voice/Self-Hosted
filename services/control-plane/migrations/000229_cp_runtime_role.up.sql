@@ -222,9 +222,12 @@ $$;
 -- Every message insert charges the quota through this trigger. It writes only
 -- the issued counters and takes FOR SHARE on the bindings, so it runs with the
 -- owner's rights and the runtime holds no write on the quota tables. A trigger
--- function cannot be called directly.
+-- function cannot be called directly, and firing a trigger checks no EXECUTE
+-- privilege, so PUBLIC loses its default EXECUTE: the operations metrics
+-- reader refuses to start while it can execute any security-definer function.
 ALTER FUNCTION public.charge_message_id_reservation_quota()
     SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
+REVOKE ALL ON FUNCTION public.charge_message_id_reservation_quota() FROM PUBLIC;
 
 -- Check the carve-outs by effective privilege, whatever its source (direct,
 -- PUBLIC or a predefined role).

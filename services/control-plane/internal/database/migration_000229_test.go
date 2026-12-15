@@ -493,6 +493,25 @@ func TestMigration000229_RuntimeChargesQuota(t *testing.T) {
 	assert.True(t, e.boolOf(`SELECT prosecdef FROM pg_proc WHERE proname = 'charge_message_id_reservation_quota'`))
 }
 
+// The operations metrics reader refuses to start while it can execute any
+// security-definer function outside the system schemas. The quota trigger
+// becomes one in 000229, so PUBLIC must lose EXECUTE on it; the down gives it
+// back with SECURITY INVOKER.
+func TestMigration000229_NoSecurityDefinerOpenToPublic(t *testing.T) {
+	e := newM220Raw(t)
+	const publicDefiners = `SELECT count(*) FROM pg_proc AS p
+		JOIN pg_namespace AS n ON n.oid = p.pronamespace
+		WHERE p.prosecdef
+		  AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
+		  AND n.nspname <> 'information_schema'
+		  AND (p.proacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(p.proacl) AS a WHERE a.grantee = 0))`
+	e.down()
+	assert.True(t, e.boolOf(`SELECT EXISTS (SELECT 1 FROM pg_proc AS p, aclexplode(p.proacl) AS a
+		WHERE p.oid = 'charge_message_id_reservation_quota()'::regprocedure AND a.grantee = 0 AND a.privilege_type = 'EXECUTE')`))
+	e.up()
+	assert.Equal(t, 0, e.intOf(publicDefiners))
+}
+
 // The roles are per database: their names come from the database name, and
 // RuntimeRoleNames gives the same names the migration created.
 func TestMigration000229_NamesArePerDatabase(t *testing.T) {
