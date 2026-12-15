@@ -510,6 +510,15 @@ if [[ -n "$commit" && "$got" == "$commit" ]] && grep -qxF "runuser -u deployer -
 else
   fail "root release: got=$got want=$commit calls=$(cat "$WORK/calls")"
 fi
+# A root backup has no RESTORE_OWNER yet: _backup_git resolves the owner itself.
+: >"$WORK/calls"
+me="$(id -un)"
+got="$(STUB_OWNER_UID="$(id -u)" run_fn _backup_release 2>/dev/null)"
+if [[ -n "$commit" && "$got" == "$commit" ]] && grep -qxF "runuser -u $me -- git -C $ROOT rev-parse HEAD" "$WORK/calls"; then
+  pass "as root without a resolved owner, the commit is read as the deploy directory's owner"
+else
+  fail "root release, owner looked up: got=$got want=$commit calls=$(cat "$WORK/calls")"
+fi
 
 # ── an unreadable checkout refuses instead of falling back to VERSION ─
 fixture bundled
