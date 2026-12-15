@@ -222,8 +222,15 @@ func (p *PhoneOperations) RecordRecoveryInlineProofTx(ctx context.Context, tx *s
 // RecoveryProofReadyTx reports only whether all already-persisted proof legs
 // are present; it deliberately does not consume the proof or challenge.
 func (p *PhoneOperations) RecoveryProofReadyTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, credentialEpoch string) (bool, error) {
+	ready, _, err := p.recoveryProofProgressTx(ctx, tx, userID, recoveryJTI, credentialEpoch)
+	return ready, err
+}
+
+// recoveryProofProgressTx reads the outstanding inline alternatives under the
+// same lock used for deciding completion. A proved alternative clears the group.
+func (p *PhoneOperations) recoveryProofProgressTx(ctx context.Context, tx *sql.Tx, userID, recoveryJTI, credentialEpoch string) (bool, []string, error) {
 	if tx == nil {
-		return false, auth.ErrRecoveryProofInvalid
+		return false, nil, auth.ErrRecoveryProofInvalid
 	}
 	var storedEpoch string
 	var required, proved []string
@@ -234,14 +241,20 @@ func (p *PhoneOperations) RecoveryProofReadyTx(ctx context.Context, tx *sql.Tx, 
 		WHERE recovery_jti = $1 AND user_id = $2 AND consumed_at IS NULL AND expires_at > clock_timestamp()
 		FOR UPDATE`, recoveryJTI, userID).Scan(&storedEpoch, pq.Array(&required), pq.Array(&proved), &emailProved, &phoneProved); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return false, auth.ErrRecoveryProofInvalid
+			return false, nil, auth.ErrRecoveryProofInvalid
 		}
-		return false, fmt.Errorf("%w: read recovery proof readiness: %w", auth.ErrRecoveryPolicyUnavailable, err)
+		return false, nil, fmt.Errorf("%w: read recovery proof readiness: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
 	if !sameRecoveryEpoch(storedEpoch, credentialEpoch) {
-		return false, auth.ErrRecoveryProofInvalid
+		return false, nil, auth.ErrRecoveryProofInvalid
 	}
-	return emailProved && phoneProved && recoveryInlineAlternativeSatisfied(proved, required), nil
+	if !emailProved {
+		return false, nil, auth.ErrRecoveryProofInvalid
+	}
+	if !recoveryInlineAlternativeSatisfied(proved, required) {
+		return false, required, nil
+	}
+	return phoneProved, nil, nil
 }
 
 // recoveryInlineAlternativeSatisfied preserves the long-standing recovery

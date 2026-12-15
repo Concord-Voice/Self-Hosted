@@ -433,7 +433,7 @@ func TestChannelScopedMove_AdministratorRoleKeepsBypass(t *testing.T) {
 
 			// Each actor's Disconnect must queue its own command, so no earlier
 			// subtest's command can satisfy this one.
-			_, err := dbtest.ExecReplica(f.ts.DB, `DELETE FROM voice_command_outbox`)
+			_, err := dbtest.ExecReplica(dbtest.AdminDB(t), `DELETE FROM voice_command_outbox`)
 			require.NoError(t, err)
 			seedOutboxVoiceSession(t, f.ts, from, f.target.ID)
 			w := f.disconnect(t, actor.user, f.target.ID)
@@ -933,7 +933,7 @@ func TestMove_CrossServerMoveRoleFailsPoolCheck(t *testing.T) {
 	foreignRole := f.ts.CreateTestRole(t, serverB, "ForeignMove", 50, int64(rbac.PermMoveMembers))
 
 	ctx := context.Background()
-	tx, err := f.ts.DB.BeginTx(ctx, nil)
+	tx, err := testhelpers.AdminDB(t).BeginTx(ctx, nil) // replica mode needs the owner
 	require.NoError(t, err)
 	_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = 'replica'`)
 	if err == nil {

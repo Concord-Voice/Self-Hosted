@@ -22,6 +22,7 @@ import (
 type entitlementBroadcaster interface {
 	DisconnectUserContext(ctx context.Context, userID uuid.UUID) bool
 	BroadcastToUserContext(ctx context.Context, userID uuid.UUID, msg websocket.OutgoingMessage) bool
+	BroadcastToServerContext(ctx context.Context, serverID uuid.UUID, msg websocket.OutgoingMessage) bool
 }
 
 var _ entitlementBroadcaster = (*websocket.Hub)(nil)
@@ -36,6 +37,9 @@ var _ entitlements.SessionNotifier = (*EntitlementNotifier)(nil)
 
 // The same adapter carries billing's seat events.
 var _ billing.SeatNotifier = (*EntitlementNotifier)(nil)
+
+// Compile-time proof the adapter is a valid entitlements.ServerTierNotifier.
+var _ entitlements.ServerTierNotifier = (*EntitlementNotifier)(nil)
 
 // EntitlementNotifier adapts *websocket.Hub to entitlements.SessionNotifier so
 // entitlements.OnTierChange can push entitlements_changed + force-disconnect
@@ -81,6 +85,19 @@ func (n *EntitlementNotifier) BroadcastEntitlementsContext(ctx context.Context, 
 		return false
 	}
 	return n.hub.BroadcastToUserContext(ctx, userID, websocket.OutgoingMessage{Type: "entitlements_changed", Data: data})
+}
+
+// BroadcastServerTierChangedContext pushes a server_tier_changed event to all
+// clients subscribed to the server.
+func (n *EntitlementNotifier) BroadcastServerTierChangedContext(ctx context.Context, serverID uuid.UUID, oldTier, newTier string) bool {
+	return n.hub.BroadcastToServerContext(ctx, serverID, websocket.OutgoingMessage{
+		Type: "server_tier_changed",
+		Data: map[string]any{
+			"server_id":     serverID.String(),
+			"tier":          newTier,
+			"previous_tier": oldTier,
+		},
+	})
 }
 
 // newViolationRecorder builds #1308's misbehaviour recorder. Its threshold

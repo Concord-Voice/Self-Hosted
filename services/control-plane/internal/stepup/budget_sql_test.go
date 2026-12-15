@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -557,7 +558,7 @@ func TestSQLBudgetStoreRefusesCorruptedPresentReceipts(t *testing.T) {
 	require.Nil(t, failure)
 	// Corrupt only this owned disposable test relation after proving its CHECK.
 	// This exercises defensive reads; it is not a production schema operation.
-	_, err := f.db.ExecContext(t.Context(), `ALTER TABLE step_up_attempt_budgets DROP CONSTRAINT budget_test_receipts_valid`)
+	_, err := testdb.AdminDB(t).ExecContext(t.Context(), `ALTER TABLE step_up_attempt_budgets DROP CONSTRAINT budget_test_receipts_valid`)
 	require.NoError(t, err)
 	_, err = f.db.ExecContext(t.Context(), `UPDATE step_up_attempt_budgets SET charged_receipts=ARRAY[$1::uuid,$1::uuid]`, reservation.receiptID)
 	require.NoError(t, err)

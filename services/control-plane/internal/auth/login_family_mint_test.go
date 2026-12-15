@@ -14,6 +14,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -107,10 +108,10 @@ func TestLoginFamilyCanonicalMintOwnersPersistSignedExpiry(t *testing.T) {
 
 func TestLoginFamilyFailedMintRollsBackBothRefreshAndMembership(t *testing.T) {
 	rig := newFamilyTestRig(t)
-	_, err := rig.db.Exec(`ALTER TABLE login_family_sids ADD CONSTRAINT family_fixture_refuse_bind CHECK (false) NOT VALID`)
+	_, err := dbtest.AdminDB(t).Exec(`ALTER TABLE login_family_sids ADD CONSTRAINT family_fixture_refuse_bind CHECK (false) NOT VALID`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := rig.db.Exec(`ALTER TABLE login_family_sids DROP CONSTRAINT family_fixture_refuse_bind`)
+		_, err := dbtest.AdminDB(t).Exec(`ALTER TABLE login_family_sids DROP CONSTRAINT family_fixture_refuse_bind`)
 		require.NoError(t, err)
 	})
 	access, refresh, sid, err := rig.h.IssueAccessAndRefresh(context.Background(), rig.user)
@@ -129,13 +130,13 @@ func TestLoginFamilyFailedMintRollsBackBothRefreshAndMembership(t *testing.T) {
 // response/cookie write cannot hide behind an earlier statement failure.
 func TestLoginFamilyCommitFailurePublishesNoCredentials(t *testing.T) {
 	rig := newFamilyTestRig(t)
-	_, err := rig.db.Exec(`CREATE FUNCTION family_fixture_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture rejects commit'; END $$`)
+	_, err := dbtest.AdminDB(t).Exec(`CREATE FUNCTION family_fixture_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture rejects commit'; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := rig.db.Exec(`DROP FUNCTION family_fixture_fail_commit() CASCADE`)
+		_, err := dbtest.AdminDB(t).Exec(`DROP FUNCTION family_fixture_fail_commit() CASCADE`)
 		require.NoError(t, err)
 	})
-	_, err = rig.db.Exec(`CREATE CONSTRAINT TRIGGER family_fixture_commit_guard AFTER INSERT ON login_family_sids DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION family_fixture_fail_commit()`)
+	_, err = dbtest.AdminDB(t).Exec(`CREATE CONSTRAINT TRIGGER family_fixture_commit_guard AFTER INSERT ON login_family_sids DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION family_fixture_fail_commit()`)
 	require.NoError(t, err)
 	c, w := familyTestContext()
 	require.False(t, rig.h.CompleteLogin(c, rig.user, true, "", securityevent.AuthPassword))

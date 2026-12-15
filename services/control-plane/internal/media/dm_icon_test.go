@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -324,9 +325,12 @@ func assertDMIconFailureLogs(t *testing.T, f dmIconFixture, b *bytes.Buffer, cla
 
 func openDMIconDB(t *testing.T, app, searchPath string) *sql.DB {
 	t.Helper()
-	u, err := url.Parse(os.Getenv("DATABASE_URL"))
+	require.NotEmpty(t, os.Getenv("DATABASE_URL"), "explicit throwaway DATABASE_URL is required")
+	// The code under test connects as the runtime role, like the control plane.
+	runtimeURL, err := testdb.RuntimeDatabaseURL()
 	require.NoError(t, err)
-	require.NotEmpty(t, u.Host, "explicit throwaway DATABASE_URL is required")
+	u, err := url.Parse(runtimeURL)
+	require.NoError(t, err)
 	q := u.Query()
 	q.Set("application_name", app)
 	if searchPath != "" {

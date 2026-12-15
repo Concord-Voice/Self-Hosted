@@ -78,6 +78,7 @@ type PhoneOperation struct {
 	ID, MaskedPhone       string
 	ExpiresAt, RetryAfter time.Time
 	Route                 config.PhoneMFARoute
+	ResendExhausted       bool
 }
 
 // PhoneChallengeCheck resolves a code through its signed continuation.

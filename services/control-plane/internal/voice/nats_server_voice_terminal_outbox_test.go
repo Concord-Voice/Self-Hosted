@@ -43,7 +43,7 @@ func requireServerVoiceTerminalOutboxCount(t *testing.T, db *sql.DB, operationID
 
 func installServerVoiceTerminalAckFailureForOperation(t *testing.T, db *sql.DB, operationID uuid.UUID) {
 	t.Helper()
-	_, err := db.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE TABLE public.test_fail_server_voice_terminal_ack_operations (
 			operation_id UUID PRIMARY KEY
 		);
@@ -67,7 +67,7 @@ func installServerVoiceTerminalAckFailureForOperation(t *testing.T, db *sql.DB, 
 	_, err = db.Exec(`INSERT INTO public.test_fail_server_voice_terminal_ack_operations (operation_id) VALUES ($1)`, operationID)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := db.Exec(`
+		_, cleanupErr := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_server_voice_terminal_ack_for_operation ON server_voice_terminal_outbox;
 			DROP FUNCTION IF EXISTS test_fail_server_voice_terminal_ack_for_operation();
 			DROP TABLE IF EXISTS public.test_fail_server_voice_terminal_ack_operations;
@@ -275,7 +275,7 @@ func TestServerVoiceTerminalOutbox_CaptureFailureRollsBackStaleDelete(t *testing
 	`, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), channelID, user.ID)
 	require.NoError(t, err)
 
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_server_voice_terminal_capture() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'forced server voice terminal capture failure';
@@ -292,7 +292,7 @@ func TestServerVoiceTerminalOutbox_CaptureFailureRollsBackStaleDelete(t *testing
 		if !triggerInstalled {
 			return
 		}
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_server_voice_terminal_capture ON server_voice_terminal_outbox;
 			DROP FUNCTION IF EXISTS test_fail_server_voice_terminal_capture();
 		`)
@@ -312,7 +312,7 @@ func TestServerVoiceTerminalOutbox_CaptureFailureRollsBackStaleDelete(t *testing
 	`, channelID, user.ID).Scan(&outboxCount))
 	assert.Zero(t, outboxCount)
 
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		DROP TRIGGER test_fail_server_voice_terminal_capture ON server_voice_terminal_outbox;
 		DROP FUNCTION test_fail_server_voice_terminal_capture();
 	`)
@@ -341,7 +341,7 @@ func TestServerVoiceTerminalOutbox_AckFailureRetainsAndLaterSettles(t *testing.T
 		t, ts.DB, uuid.MustParse(channelID), uuid.MustParse(user.ID), uuid.MustParse(serverID), op,
 	)
 
-	_, err := ts.DB.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_server_voice_terminal_ack() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'forced server voice terminal acknowledgement failure';
@@ -358,7 +358,7 @@ func TestServerVoiceTerminalOutbox_AckFailureRetainsAndLaterSettles(t *testing.T
 		if !triggerInstalled {
 			return
 		}
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_server_voice_terminal_ack ON server_voice_terminal_outbox;
 			DROP FUNCTION IF EXISTS test_fail_server_voice_terminal_ack();
 		`)
@@ -379,7 +379,7 @@ func TestServerVoiceTerminalOutbox_AckFailureRetainsAndLaterSettles(t *testing.T
 		return err == nil && claimed == 1
 	}, 2*time.Second, 10*time.Millisecond)
 
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		DROP TRIGGER test_fail_server_voice_terminal_ack ON server_voice_terminal_outbox;
 		DROP FUNCTION test_fail_server_voice_terminal_ack();
 	`)

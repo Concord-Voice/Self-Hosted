@@ -6,6 +6,15 @@ import (
 	"time"
 )
 
+// ServerTag is the public/peer-safe display representation of a server's
+// configured tag. It intentionally omits server_id so peer-visible worn tags
+// never expose private server identifiers.
+type ServerTag struct {
+	Text  string `json:"text"`
+	Icon  string `json:"icon"`
+	Color string `json:"color"`
+}
+
 // Server represents a Concord server (a community with channels and roles)
 type Server struct {
 	ID        string  `json:"id" db:"id"`
@@ -18,10 +27,12 @@ type Server struct {
 	// RESOLVED (not a DB column) via entitlements.ResolveServerTier — db:"-" so
 	// struct scanners skip it. Client gates server-scoped UX (e.g. the #179
 	// channel audio slider ceiling, #1522 cosmetics) on it.
-	ServerTier           string    `json:"server_tier" db:"-"`
-	AllowEmbeddedContent bool      `json:"allow_embedded_content" db:"allow_embedded_content"`
-	CreatedAt            time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt            time.Time `json:"updated_at" db:"updated_at"`
+	ServerTier                      string     `json:"server_tier" db:"-"`
+	ServerTag                       *ServerTag `json:"server_tag" db:"-"`
+	AllowEmbeddedContent            bool       `json:"allow_embedded_content" db:"allow_embedded_content"`
+	AllowRoleSubscriptionManagement bool       `json:"allow_role_subscription_management" db:"allow_role_subscription_management"`
+	CreatedAt                       time.Time  `json:"created_at" db:"created_at"`
+	UpdatedAt                       time.Time  `json:"updated_at" db:"updated_at"`
 }
 
 // ServerMember represents a user's membership in a server
@@ -145,6 +156,7 @@ type MessageWithUser struct {
 	Username    string              `json:"username" db:"username"`
 	DisplayName *string             `json:"display_name,omitempty" db:"display_name"`
 	AvatarURL   *string             `json:"avatar_url,omitempty" db:"avatar_url"`
+	ServerTag   *ServerTag          `json:"server_tag,omitempty" db:"-"`
 	Reactions   []ReactionSummary   `json:"reactions,omitempty"`
 	RepliedTo   *RepliedToSummary   `json:"replied_to,omitempty"`
 	Attachments []AttachmentSummary `json:"attachments,omitempty"`

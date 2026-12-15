@@ -1,6 +1,6 @@
 # Evidence-based dependency tiers
 
-Apply this policy when the trusted default-branch `weekly_deps.risk_policy` is `evidence-v1`. Continue to use the normal discovery, Tier D, integrity, review, readiness, authorization and post-merge steps. Use this reference in place of the legacy tier and confidence decisions in Phases 2 and 3.5. Report **risk tier**, **policy eligibility**, and **merge readiness** in separate fields. A PR keeps its risk tier when a check fails, review is pending, the base moves, or its branch conflicts.
+Apply this policy when the trusted default-branch `weekly_deps.risk_policy` is `evidence-v1`. Continue to use the normal discovery, Tier D, integrity, review, readiness, authorization and post-merge steps. Use this reference in place of the tier-rule policy's tier and confidence decisions in Phases 2 and 3.5. Report **risk tier**, **policy eligibility**, and **merge readiness** in separate fields. A PR keeps its risk tier when a check fails, review is pending, the base moves, or its branch conflicts.
 
 ## Evaluate the exact diff
 

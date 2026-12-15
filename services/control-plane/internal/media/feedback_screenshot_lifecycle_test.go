@@ -39,15 +39,15 @@ func TestUploadFeedbackScreenshotPendingQuotaCapsAtEightWithoutObjectWrites(t *t
 func TestFeedbackScreenshotMetadataInsertFailureDoesNotWriteObjectOrLedger(t *testing.T) {
 	ts := setupMediaTest(t)
 	userID := ts.createTestUser(t, "feedback_screenshot_insert_failure")
-	_, err := ts.db.Exec(`CREATE OR REPLACE FUNCTION fail_feedback_screenshot_metadata_insert() RETURNS trigger
+	_, err := ownerPool(t).Exec(`CREATE OR REPLACE FUNCTION fail_feedback_screenshot_metadata_insert() RETURNS trigger
 		LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'forced metadata insert failure'; END $$`)
 	require.NoError(t, err)
-	_, err = ts.db.Exec(`CREATE TRIGGER fail_feedback_screenshot_metadata_insert BEFORE INSERT ON media_files
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER fail_feedback_screenshot_metadata_insert BEFORE INSERT ON media_files
 		FOR EACH ROW WHEN (NEW.storage_key LIKE 'feedback-screenshots/%') EXECUTE FUNCTION fail_feedback_screenshot_metadata_insert()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.db.Exec(`DROP TRIGGER IF EXISTS fail_feedback_screenshot_metadata_insert ON media_files`)
-		_, _ = ts.db.Exec(`DROP FUNCTION IF EXISTS fail_feedback_screenshot_metadata_insert()`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS fail_feedback_screenshot_metadata_insert ON media_files`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS fail_feedback_screenshot_metadata_insert()`)
 	})
 	body, ct := multipartBody(t, "file", "screenshot.png", makePNG(t, 100, 100), nil)
 	w := ts.doMultipart(ts.handler.UploadFeedbackScreenshot, http.MethodPost, pathUploadFeedbackScreenshot, userID, body, ct)

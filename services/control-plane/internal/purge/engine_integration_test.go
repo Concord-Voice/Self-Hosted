@@ -514,7 +514,7 @@ func TestEngineRunExpiryBatch_FinalizeErrorSalvagesAudit(t *testing.T) {
 	require.NoError(t, f.db.QueryRow(`
 		INSERT INTO messages (channel_id, user_id, content, expires_at, key_version)
 		VALUES ($1, $2, 'finalize-error', $3, 1) RETURNING id`, f.channelID, f.authorID, cutoff.Add(-time.Microsecond)).Scan(&messageID))
-	_, err := f.db.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_expiry_finalize() RETURNS trigger AS $$
 		BEGIN
 			IF NEW.status = 'completed' THEN RAISE EXCEPTION 'forced expiry finalize failure'; END IF;
@@ -526,7 +526,7 @@ func TestEngineRunExpiryBatch_FinalizeErrorSalvagesAudit(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_expiry_finalize()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, cleanupErr := f.db.Exec(`DROP TRIGGER IF EXISTS test_reject_expiry_finalize ON message_purges; DROP FUNCTION IF EXISTS test_reject_expiry_finalize()`); cleanupErr != nil {
+		if _, cleanupErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_reject_expiry_finalize ON message_purges; DROP FUNCTION IF EXISTS test_reject_expiry_finalize()`); cleanupErr != nil {
 			t.Errorf("cleanup expiry finalize trigger: %v", cleanupErr)
 		}
 	})
@@ -548,7 +548,7 @@ func TestEngineRunExpiryBatch_CommitFailureRollsBackAndDoesNotEnqueue(t *testing
 	cutoff := time.Date(2026, 9, 7, 12, 0, 0, 0, time.UTC)
 	_, err := f.db.Exec(`UPDATE messages SET expires_at = $2 WHERE id = $1`, messageID, cutoff.Add(-time.Microsecond))
 	require.NoError(t, err)
-	_, err = f.db.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_expiry_delete_commit() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced expiry delete commit failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -558,7 +558,7 @@ func TestEngineRunExpiryBatch_CommitFailureRollsBackAndDoesNotEnqueue(t *testing
 		FOR EACH ROW EXECUTE FUNCTION test_reject_expiry_delete_commit()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, cleanupErr := f.db.Exec(`DROP TRIGGER IF EXISTS test_reject_expiry_delete_commit ON messages; DROP FUNCTION IF EXISTS test_reject_expiry_delete_commit()`); cleanupErr != nil {
+		if _, cleanupErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_reject_expiry_delete_commit ON messages; DROP FUNCTION IF EXISTS test_reject_expiry_delete_commit()`); cleanupErr != nil {
 			t.Errorf("cleanup expiry commit failure trigger: %v", cleanupErr)
 		}
 	})
@@ -992,7 +992,7 @@ func TestEngineRun_RollsBackDeleteWhenBatchAuditUpdateFails(t *testing.T) {
 	f := seedEngineFixture(t)
 	f.seedMessages(t, f.authorID, 3, 0)
 
-	_, err := f.db.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_purge_batch_audit_update() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced purge audit update failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -1001,7 +1001,7 @@ func TestEngineRun_RollsBackDeleteWhenBatchAuditUpdateFails(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_purge_batch_audit_update()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := f.db.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_purge_batch_audit_update ON message_purges;
 			DROP FUNCTION IF EXISTS test_reject_purge_batch_audit_update()`)
 		if cleanupErr != nil {
@@ -1429,7 +1429,7 @@ func TestDeleteOne_RejectingGuardPreservesMessageAttachmentAndReaperState(t *tes
 func TestDeleteOne_RollsBackAndDoesNotEnqueueOnRetirementFailure(t *testing.T) {
 	f := seedEngineFixture(t)
 	messageID, fileID, _ := f.seedAttachedMessage(t, f.authorID, nil)
-	_, err := f.db.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_single_media_retirement() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced media retirement failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -1438,7 +1438,7 @@ func TestDeleteOne_RollsBackAndDoesNotEnqueueOnRetirementFailure(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_single_media_retirement()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := f.db.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_single_media_retirement ON media_files;
 			DROP FUNCTION IF EXISTS test_reject_single_media_retirement()`)
 		if cleanupErr != nil {
@@ -1461,7 +1461,7 @@ func TestDeleteOne_RollsBackAndDoesNotEnqueueOnRetirementFailure(t *testing.T) {
 func TestDeleteOne_CommitFailureRollsBackAndDoesNotEnqueue(t *testing.T) {
 	f := seedEngineFixture(t)
 	messageID, fileID, _ := f.seedAttachedMessage(t, f.authorID, nil)
-	_, err := f.db.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_single_delete_commit() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced single delete commit failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -1471,7 +1471,7 @@ func TestDeleteOne_CommitFailureRollsBackAndDoesNotEnqueue(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_single_delete_commit()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := f.db.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_single_delete_commit ON messages;
 			DROP FUNCTION IF EXISTS test_reject_single_delete_commit()`)
 		if cleanupErr != nil {

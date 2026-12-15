@@ -40,7 +40,7 @@ func TestTruncateAllTables_RemovesRetainedLegacyVoiceSessions(t *testing.T) {
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM voice_enforcement_sessions WHERE session_generation=$1`, generation).Scan(&count))
 	require.Equal(t, 1, count)
 
-	require.NoError(t, TruncateAllTables(db))
+	require.NoError(t, TruncateAllTables(AdminDB(t)))
 
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM voice_enforcement_sessions WHERE session_generation=$1`, generation).Scan(&count))
 	require.Zero(t, count)

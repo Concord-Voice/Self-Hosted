@@ -444,7 +444,7 @@ repos:
         name: squawk (PostgreSQL migration lint)
         entry: squawk
         language: python
-        additional_dependencies: ['squawk-cli==2.74.0']
+        additional_dependencies: ['squawk-cli==2.75.0']
         files: '^services/control-plane/(migrations|internal/authority/store/migrations)/[0-9]{6}_[^/]+\.up\.sql$'
 
   # ── TypeScript / React (Desktop Client) ───────────────────────────────────

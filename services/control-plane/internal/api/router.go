@@ -1292,6 +1292,16 @@ func NewRouter(
 	// HandleUserDisconnect to cancel any rings they initiated.
 	hub.SetDMRingCanceller(dmHandler.HandleUserDisconnect)
 	friendsHandler := friends.NewHandler(db, log, hub)
+	wireServerTierResolver(
+		serverEntCache,
+		usersHandler,
+		membersHandler,
+		messagesHandler,
+		dmHandler,
+		friendsHandler,
+		invitesHandler,
+		hub,
+	)
 
 	// Pre-mutation Rich Presence capture for graph-destroying writes (#2446). It
 	// imports presence; friends and users import neither, via the presencecapture
@@ -3711,5 +3721,15 @@ func newRichPresenceHiddenSuppressor(
 			// PII-safe: operation class only, never recipients or channel identity.
 			log.Warn("rich-presence hidden-sender suppression failed", "error", err)
 		}
+	}
+}
+
+type serverTierResolverConsumer interface {
+	SetServerTierResolver(entitlements.ServerTierResolver)
+}
+
+func wireServerTierResolver(resolver entitlements.ServerTierResolver, consumers ...serverTierResolverConsumer) {
+	for _, consumer := range consumers {
+		consumer.SetServerTierResolver(resolver)
 	}
 }

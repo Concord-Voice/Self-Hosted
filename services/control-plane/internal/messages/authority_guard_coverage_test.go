@@ -136,7 +136,7 @@ func TestPurgeChannel_EpochChangeAfterCommittedBatchRemainsPartialFailure(t *tes
 
 	// The default 5,000-row stride commits once before this trigger advances the
 	// actor's epoch. The second batch must then be rejected by GuardTx.
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE FUNCTION test_purge_epoch_after_first_batch() RETURNS trigger AS $$
 		BEGIN
 			IF OLD.deleted_count = 0 AND NEW.deleted_count > 0 THEN
@@ -150,7 +150,7 @@ func TestPurgeChannel_EpochChangeAfterCommittedBatchRemainsPartialFailure(t *tes
 		FOR EACH ROW EXECUTE FUNCTION test_purge_epoch_after_first_batch()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_purge_epoch_after_first_batch ON message_purges;
 			DROP FUNCTION IF EXISTS test_purge_epoch_after_first_batch()`)
 		require.NoError(t, cleanupErr)

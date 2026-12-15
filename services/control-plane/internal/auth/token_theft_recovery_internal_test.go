@@ -178,7 +178,7 @@ func TestQueueTokenTheftRevocation_ConcurrentEventsKeepNewestFallback(t *testing
 	require.NoError(t, redisClient.ConfigSet(t.Context(), "appendonly", "yes").Err())
 	userID := dbtest.CreateUser(t, db)
 	const barrierKey int64 = 0x544846424152
-	_, err := db.Exec(`
+	_, err := dbtest.AdminDB(t).Exec(`
 		CREATE FUNCTION token_theft_order_barrier() RETURNS trigger AS $$
 		BEGIN
 			PERFORM pg_advisory_xact_lock(92669393125714);
@@ -186,12 +186,12 @@ func TestQueueTokenTheftRevocation_ConcurrentEventsKeepNewestFallback(t *testing
 		END;
 		$$ LANGUAGE plpgsql`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TRIGGER token_theft_order_barrier BEFORE INSERT OR UPDATE ON token_theft_pending_revocations
+	_, err = dbtest.AdminDB(t).Exec(`CREATE TRIGGER token_theft_order_barrier BEFORE INSERT OR UPDATE ON token_theft_pending_revocations
 		FOR EACH ROW EXECUTE FUNCTION token_theft_order_barrier()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TRIGGER IF EXISTS token_theft_order_barrier ON token_theft_pending_revocations`)
-		_, _ = db.Exec(`DROP FUNCTION IF EXISTS token_theft_order_barrier()`)
+		_, _ = dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_order_barrier ON token_theft_pending_revocations`)
+		_, _ = dbtest.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS token_theft_order_barrier()`)
 	})
 	barrierConn, err := db.Conn(t.Context())
 	require.NoError(t, err)
@@ -410,10 +410,10 @@ func TestRetryTokenTheftRecovery_ReleasesLocalDenyAfterRedisFallback(t *testing.
 	redisClient := setupAuthAttemptRedis(t)
 	require.NoError(t, redisClient.ConfigSet(t.Context(), "appendonly", "yes").Err())
 	userID := dbtest.CreateUser(t, db)
-	require.NoError(t, installTokenTheftRetryEnqueueFailure(db))
+	require.NoError(t, installTokenTheftRetryEnqueueFailure(dbtest.AdminDB(t)))
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
-		_, _ = db.Exec(`DROP FUNCTION IF EXISTS token_theft_retry_enqueue_failure()`)
+		_, _ = dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
+		_, _ = dbtest.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS token_theft_retry_enqueue_failure()`)
 	})
 	release := middleware.HoldLocalTokenTheftPending(userID.String())
 	t.Cleanup(release)
@@ -429,10 +429,10 @@ func TestRetryTokenTheftRecovery_QueuesDistinctEventsForOneUser(t *testing.T) {
 	redisClient := setupAuthAttemptRedis(t)
 	require.NoError(t, redisClient.ConfigSet(t.Context(), "appendonly", "yes").Err())
 	userID := dbtest.CreateUser(t, db)
-	require.NoError(t, installTokenTheftRetryEnqueueFailure(db))
+	require.NoError(t, installTokenTheftRetryEnqueueFailure(dbtest.AdminDB(t)))
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
-		_, _ = db.Exec(`DROP FUNCTION IF EXISTS token_theft_retry_enqueue_failure()`)
+		_, _ = dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
+		_, _ = dbtest.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS token_theft_retry_enqueue_failure()`)
 	})
 	const forceFailureKey = "token_theft_recovery_test:force_failure"
 	require.NoError(t, redisClient.Set(t.Context(), forceFailureKey, "1", 0).Err())
@@ -458,7 +458,7 @@ return 1
 	h.theftRetryMu.Unlock()
 	assert.Equal(t, 2, queued)
 	require.NoError(t, redisClient.Del(t.Context(), forceFailureKey).Err())
-	_, err := db.Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
+	_, err := dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
 	require.NoError(t, err)
 	assert.Eventually(t, func() bool {
 		h.theftRetryMu.Lock()
@@ -653,10 +653,10 @@ func TestRecoverPendingTokenTheftRevocations_KeepsFallbackWhenPromotionFails(t *
 	operationID := uuid.NewString()
 	require.NoError(t, redisClient.HSet(t.Context(), tokenTheftFallbackHashKey, userID.String(), operationID).Err())
 	require.NoError(t, redisClient.Set(t.Context(), middleware.TokenTheftBlockedKey(userID.String()), operationID, 0).Err())
-	require.NoError(t, installTokenTheftRetryEnqueueFailure(db))
+	require.NoError(t, installTokenTheftRetryEnqueueFailure(dbtest.AdminDB(t)))
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
-		_, _ = db.Exec(`DROP FUNCTION IF EXISTS token_theft_retry_enqueue_failure()`)
+		_, _ = dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
+		_, _ = dbtest.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS token_theft_retry_enqueue_failure()`)
 	})
 
 	err := RecoverPendingTokenTheftRevocations(t.Context(), db, redisClient, logger.New("test"))
@@ -694,10 +694,10 @@ func TestHandleTokenTheft_RetriesWhenBothPersistenceStoresFail(t *testing.T) {
 	access, _, sid, err := rig.h.IssueAccessAndRefresh(t.Context(), rig.user)
 	require.NoError(t, err)
 	assertFamilyAccess(t, rig, access)
-	require.NoError(t, installTokenTheftRetryEnqueueFailure(db))
+	require.NoError(t, installTokenTheftRetryEnqueueFailure(dbtest.AdminDB(t)))
 	t.Cleanup(func() {
-		_, _ = db.Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
-		_, _ = db.Exec(`DROP FUNCTION IF EXISTS token_theft_retry_enqueue_failure()`)
+		_, _ = dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
+		_, _ = dbtest.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS token_theft_retry_enqueue_failure()`)
 	})
 
 	const forceFailureKey = "token_theft_recovery_test:force_failure"
@@ -725,7 +725,7 @@ return 1
 	assert.NotContains(t, rec.Body.String(), "Session terminated")
 	require.ErrorIs(t, middleware.CheckTokenTheftBlocked(t.Context(), redisClient, db, userID.String()), middleware.ErrTokenTheftRevocationPending)
 	assert.True(t, middleware.LocalTokenTheftPending(userID.String()))
-	_, err = db.Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
+	_, err = dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_retry_enqueue_failure ON token_theft_pending_revocations`)
 	require.NoError(t, err)
 	require.NoError(t, redisClient.Del(context.Background(), forceFailureKey).Err())
 

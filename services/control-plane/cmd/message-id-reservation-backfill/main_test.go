@@ -26,7 +26,7 @@ func TestReservationBackfillCompletesVerifiedBaseline(t *testing.T) {
 	messageID, dmMessageID := insertReservationFixture(t, db, uuid.New(), uuid.New())
 	// SetupTestDB is already at migration 000206, so remove these fixture
 	// reservations to model rows that existed before the schema migration.
-	_, err := testdb.ExecReplica(db, `DELETE FROM message_id_reservations WHERE message_id IN ($1, $2)`, messageID, dmMessageID)
+	_, err := testdb.ExecReplica(testdb.AdminDB(t), `DELETE FROM message_id_reservations WHERE message_id IN ($1, $2)`, messageID, dmMessageID)
 	require.NoError(t, err)
 	var issuedBefore int
 	require.NoError(t, db.QueryRow(`SELECT sum(issued) FROM message_id_reservation_quota`).Scan(&issuedBefore))
@@ -61,7 +61,7 @@ func TestReservationBackfillPreservesCommittedGateWhenDeleteCaptureCleanupTimesO
 	defer cleanup()
 
 	messageID, dmMessageID := insertReservationFixture(t, db, uuid.New(), uuid.New())
-	_, err := testdb.ExecReplica(db, `DELETE FROM message_id_reservations WHERE message_id IN ($1, $2)`, messageID, dmMessageID)
+	_, err := testdb.ExecReplica(testdb.AdminDB(t), `DELETE FROM message_id_reservations WHERE message_id IN ($1, $2)`, messageID, dmMessageID)
 	require.NoError(t, err)
 
 	locker, err := db.Conn(context.Background())
@@ -151,11 +151,11 @@ func TestReservationBackfillRejectsIncompleteOrMissingState(t *testing.T) {
 
 	backfill := &reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}
 	messageID, _ := insertReservationFixture(t, db, uuid.New(), uuid.New())
-	_, err := testdb.ExecReplica(db, `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
+	_, err := testdb.ExecReplica(testdb.AdminDB(t), `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
 	require.NoError(t, err)
 	require.ErrorContains(t, backfill.verifyBaseline(context.Background(), db), "anti-join is incomplete")
 
-	_, err = db.Exec(`DELETE FROM message_id_reservation_rollout WHERE singleton = TRUE`)
+	_, err = testdb.AdminDB(t).Exec(`DELETE FROM message_id_reservation_rollout WHERE singleton = TRUE`)
 	require.NoError(t, err)
 	err = backfill.run(context.Background())
 	require.ErrorContains(t, err, "rollout state is missing")
@@ -169,9 +169,9 @@ func TestReservationBackfillFailsClosedWhenCompletedBaselineIsIncomplete(t *test
 	defer cleanup()
 
 	messageID, _ := insertReservationFixture(t, db, uuid.New(), uuid.New())
-	_, err := testdb.ExecReplica(db, `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
+	_, err := testdb.ExecReplica(testdb.AdminDB(t), `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
 	require.NoError(t, err)
-	_, err = db.Exec(`UPDATE message_id_reservation_rollout SET backfill_complete = TRUE WHERE singleton = TRUE`)
+	_, err = testdb.AdminDB(t).Exec(`UPDATE message_id_reservation_rollout SET backfill_complete = TRUE WHERE singleton = TRUE`)
 	require.NoError(t, err)
 
 	err = (&reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}).run(context.Background())
@@ -179,7 +179,8 @@ func TestReservationBackfillFailsClosedWhenCompletedBaselineIsIncomplete(t *test
 }
 
 func TestReservationBackfillFailsClosedForMissingReservationTable(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	_, cleanup := testhelpers.SetupTestDB(t)
+	db := testdb.AdminDB(t)
 	defer cleanup()
 
 	_, err := db.Exec(`
@@ -203,7 +204,8 @@ func TestReservationBackfillFailsClosedForMissingReservationTable(t *testing.T) 
 }
 
 func TestReservationBackfillFailsClosedWhenCompletionCannotPersist(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	_, cleanup := testhelpers.SetupTestDB(t)
+	db := testdb.AdminDB(t)
 	defer cleanup()
 
 	_, err := db.Exec(`
@@ -392,7 +394,7 @@ func insertReservationFixture(t *testing.T, db *sql.DB, messageID, dmMessageID u
 		// A historical collision can predate the reservation migration. Remove
 		// the fixture's automatic insert reservation so the second legacy row
 		// models that state and the backfill command can detect it.
-		_, err = testdb.ExecReplica(db, `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
+		_, err = testdb.ExecReplica(testdb.AdminDB(t), `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
 		require.NoError(t, err)
 	}
 	insertDM := func() error {
@@ -404,7 +406,7 @@ func insertReservationFixture(t *testing.T, db *sql.DB, messageID, dmMessageID u
 	if messageID == dmMessageID {
 		// A scoped trigger bypass models a historical collision that predates
 		// 000206; it is immediately restored for the rest of this test DB.
-		tx, beginErr := db.Begin()
+		tx, beginErr := testdb.AdminDB(t).Begin()
 		require.NoError(t, beginErr)
 		defer func() {
 			rollbackErr := tx.Rollback()

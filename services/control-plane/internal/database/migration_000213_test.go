@@ -37,7 +37,7 @@ type migration212Fixture struct {
 
 func newMigration212Fixture(t *testing.T) *migration212Fixture {
 	t.Helper()
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	f := &migration212Fixture{
 		ts:   ts,
 		ctx:  context.Background(),

@@ -10,7 +10,7 @@ import (
 )
 
 func TestMigration000141_AddsServerVoiceTerminalOutboxUserIndex(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	up := migrationReadFile(t, "../../migrations/000141_add_server_voice_terminal_outbox_user_index.up.sql")
@@ -36,7 +36,7 @@ func TestMigration000141_AddsServerVoiceTerminalOutboxUserIndex(t *testing.T) {
 }
 
 func TestMigration000141_DownKeepsIndexForPendingOutbox(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	userID := testhelpers.CreateUser(t, db)
 	down := migrationReadFile(t, "../../migrations/000141_add_server_voice_terminal_outbox_user_index.down.sql")

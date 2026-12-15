@@ -14,7 +14,7 @@ Sentinel (first line, exact) lets the routine locate its comment among all comme
 <!-- $SP:status v1 -->
 ### 🛰️ Feedback triage status
 
-👥 **Reported by 3 user(s)** · 📌 Tracked as `example-repo-private#1234` · 🗓️ Tracked for **an upcoming Beta update**
+👥 **Reported by 3 user(s)** · 📌 Tracked as `example-repo-private#1234` · 🗓️ Tracked for **the v2.0 release**
 
 _Consolidated reports: #18, #27. Last updated by automated triage on 2026-06-20._
 
@@ -24,7 +24,7 @@ reports: 3
 consolidated: 18,27
 alpha: example-repo-private#1234
 state: tracked
-release: v0.2.0-Beta
+release: v2.0.0
 fixed_in:
 last_synced: 2026-06-20
 -->
@@ -35,12 +35,12 @@ last_synced: 2026-06-20
 | Field | Meaning | Example |
 |---|---|---|
 | `schema` | marker version, for future migration | `1` |
-| `reports` | total user reports folded into this survivor (Σ of members) | `3` |
+| `reports` | total user reports folded into this survivor (distinct reporter tokens across the survivor and every consolidated member) | `3` |
 | `consolidated` | comma-list of dupe issue numbers closed into this one | `18,27` |
-| `alpha` | tracker issue as `repo#N` (`.feedback_triage.disclosure: repo`) or opaque `internal#N` (`internal`, the default); never an `owner/` slug (legacy `owner/repo#N` / `#N` are still read); empty until Phase 4 | `internal#1234` |
+| `alpha` | (key name is a data contract on already-posted comments; it keeps this name) tracker issue as `repo#N` (`.feedback_triage.disclosure: repo`) or opaque `internal#N` (`internal`, the default); never an `owner/` slug (legacy `owner/repo#N` / `#N` are still read); empty until Phase 4 | `internal#1234` |
 | `state` | `untriaged \| tracked \| in-progress \| fixed \| declined` | `tracked` |
-| `release` | release window string, or `future` | `v0.2.0-Beta` |
-| `fixed_in` | version the fix shipped in (only when `state: fixed`) | `v0.2.1` |
+| `release` | release window string, or `future` | `v2.0.0` |
+| `fixed_in` | version the fix shipped in (only when `state: fixed`) | `v2.0.1` |
 | `last_synced` | UTC date of the last marker write | `2026-06-20` |
 
 ### Locate + parse (idempotency primitive)
@@ -124,17 +124,15 @@ Thanks for taking the time to report it — context like this still helps us pri
 
 ## Public release-window display (normalization)
 
-The marker's `release` field stores a stable internal token (`v0.2.0-Beta`, `v1.0.0`, `future`, …) — it is the idempotency comparator for "skip if `alpha`+`release` unchanged", so it MUST NOT be rewritten for cosmetic reasons. But that token is **not** the public-facing string: `v0.2.0-Beta` reads like a specific patch that should already have shipped (this project ships rolling Beta patches — e.g. v0.2.1 — so a fix lands in *a future Beta build*, not in a version called "v0.2.0-Beta"). Every render of `release` to a user therefore passes through this display normalization (`release_display`):
+The marker's `release` field stores a stable internal token (for example `v2.0.0-Beta`, `v2.0.0`, `future`) — it is the idempotency comparator for "skip if `alpha`+`release` unchanged", so it MUST NOT be rewritten for cosmetic reasons. But that token is **not** the public-facing string: a pre-release token can read like a specific patch that should already have shipped when the project ships rolling updates. Every render of `release` to a user therefore passes through this display normalization (`release_display`):
 
 | stored `release` | public `release_display` |
 |---|---|
-| `v0.2.0-Beta` (or `beta`) | `an upcoming Beta update` |
-| `v1.0.0` | `the v1.0 release` |
-| `v1.1.0` / `v1.2.0` / `v1.3.0` | verbatim (clearly a future major — not mistaken for shipped) |
+| a token from `.feedback_triage.release_windows` | that entry's `display` string |
 | `future` | `a future release` |
 | anything else | verbatim |
 
-Apply `release_display` at **every** user-facing render of `release`: the Known Issues list entry (`known-issues.md`), the status-comment visible line (below), and the Phase-5 tracking note. The stored marker value stays the token; only the displayed text is normalized — so the no-op-on-unchanged-inbox invariant holds (the comparator is the stored token, which doesn't move). Founding incident: the first auto run rendered the raw `v0.2.0-Beta` token on the public list, which reads as an overdue patch.
+Apply `release_display` at **every** user-facing render of `release`: the Known Issues list entry (`known-issues.md`), the status-comment visible line (below), and the Phase-5 tracking note. The stored marker value stays the token; only the displayed text is normalized — so the no-op-on-unchanged-inbox invariant holds (the comparator is the stored token, which doesn't move).
 
 ## Public tracker-ref display (`alpha_display`)
 
@@ -154,7 +152,7 @@ Always rebuild the visible line from the marker so they can't diverge (rendering
 ```
 👥 **Reported by {reports} user(s)**
   · 📌 Tracked as `{alpha_display}`          (omit the whole clause if alpha empty)
-  · 🗓️ Tracked for **{release_display}**     (e.g. "an upcoming Beta update"; "a future release" when release=future)
+  · 🗓️ Tracked for **{release_display}**     (e.g. "the v2.0 release"; "a future release" when release=future)
   · ✅ Fixed in **{fixed_in}**                (only when state=fixed)
 ```
 

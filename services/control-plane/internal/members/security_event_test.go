@@ -165,21 +165,21 @@ func forceMemberMutationFailure(t *testing.T, db *sql.DB, operation memberAuditO
 	const functionName = "nightwatch_member_mutation_fail"
 	const triggerName = "nightwatch_member_mutation_fail_trigger"
 	require.NoError(t, db.Ping())
-	_, err := db.Exec(`CREATE OR REPLACE FUNCTION nightwatch_member_mutation_fail() RETURNS trigger LANGUAGE plpgsql AS $$
+	_, err := ownerPool(t).Exec(`CREATE OR REPLACE FUNCTION nightwatch_member_mutation_fail() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   RAISE EXCEPTION 'nightwatch forced member mutation failure';
 END;
 $$`)
 	require.NoError(t, err)
 	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query -- identifiers are closed-set test literals; no external data reaches SQL
-	_, err = db.Exec(`CREATE TRIGGER nightwatch_member_mutation_fail_trigger BEFORE ` + operation.mutationEvent + ` ON ` + operation.mutationTable + ` FOR EACH ROW EXECUTE FUNCTION nightwatch_member_mutation_fail()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER nightwatch_member_mutation_fail_trigger BEFORE ` + operation.mutationEvent + ` ON ` + operation.mutationTable + ` FOR EACH ROW EXECUTE FUNCTION nightwatch_member_mutation_fail()`)
 	require.NoError(t, err)
 	remove := func() {
 		// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query -- identifiers are closed-set test literals; no external data reaches SQL
-		_, err := db.Exec(`DROP TRIGGER IF EXISTS ` + triggerName + ` ON ` + operation.mutationTable)
+		_, err := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS ` + triggerName + ` ON ` + operation.mutationTable)
 		require.NoError(t, err)
 		// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query -- identifiers are closed-set test literals; no external data reaches SQL
-		_, err = db.Exec(`DROP FUNCTION IF EXISTS ` + functionName + `()`)
+		_, err = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS ` + functionName + `()`)
 		require.NoError(t, err)
 	}
 	t.Cleanup(remove)

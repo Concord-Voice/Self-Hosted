@@ -17,7 +17,7 @@ func TestComputePresenceAudience(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("no relations returns empty audience", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		_ = testhelpers.CreateUser(t, db) // an unrelated user, must not appear
 		aud, err := presence.ComputePresenceAudience(ctx, db, sender)
@@ -26,7 +26,7 @@ func TestComputePresenceAudience(t *testing.T) {
 	})
 
 	t.Run("accepted friend is in audience", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		friend := testhelpers.CreateUser(t, db)
 		testhelpers.AddFriendship(t, db, sender, friend)
@@ -36,7 +36,7 @@ func TestComputePresenceAudience(t *testing.T) {
 	})
 
 	t.Run("pending friendship is excluded", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		other := testhelpers.CreateUser(t, db)
 		// Insert a non-accepted friendship directly (helper only inserts accepted).
@@ -51,7 +51,7 @@ func TestComputePresenceAudience(t *testing.T) {
 	})
 
 	t.Run("shared-server peer is in audience", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		peer := testhelpers.CreateUser(t, db)
 		srv := testhelpers.CreateServer(t, db, sender)
@@ -63,7 +63,7 @@ func TestComputePresenceAudience(t *testing.T) {
 	})
 
 	t.Run("non-shared-server user is excluded", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		stranger := testhelpers.CreateUser(t, db)
 		srvA := testhelpers.CreateServer(t, db, sender)
@@ -76,7 +76,7 @@ func TestComputePresenceAudience(t *testing.T) {
 	})
 
 	t.Run("friend-of-friend included by default and excluded when disabled", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		mutual := testhelpers.CreateUser(t, db)
 		fof := testhelpers.CreateUser(t, db)
@@ -95,7 +95,7 @@ func TestComputePresenceAudience(t *testing.T) {
 	})
 
 	t.Run("directly blocked friend-of-friend is excluded under the no-row default", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		mutual := testhelpers.CreateUser(t, db)
 		viewer := testhelpers.CreateUser(t, db)
@@ -126,7 +126,7 @@ func TestComputePresenceAudience(t *testing.T) {
 	})
 
 	t.Run("sender is never in own audience", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		friend := testhelpers.CreateUser(t, db)
 		testhelpers.AddFriendship(t, db, sender, friend)

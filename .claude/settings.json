@@ -6,7 +6,18 @@
       "Read(~/.ssh/**)",
       "Read(~/.aws/**)",
       "Read(~/.config/gcloud/**)",
-      "Read(~/.kube/**)"
+      "Read(~/.kube/**)",
+      "Edit(~/.claude/hook-bypass/**)",
+      "Read(./**/.env)",
+      "Read(./**/.env.local)",
+      "Read(./**/.env.production)",
+      "Read(./.env.*.local)",
+      "Read(./.env.development)",
+      "Read(./.env.local)",
+      "Read(./.env.prod)",
+      "Read(./.env.production)",
+      "Read(./.env.staging)",
+      "Read(./.env.test)"
     ]
   },
   "hooks": {
