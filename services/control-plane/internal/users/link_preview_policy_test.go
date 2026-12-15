@@ -151,3 +151,27 @@ func TestLinkPreviewPolicyRequiresAuthentication(t *testing.T) {
 	put := ts.DoRequest(http.MethodPut, linkPreviewPolicyURL, map[string]interface{}{"encrypted_data": "YQ==", "expected_version": 0}, nil)
 	assert.Equal(t, http.StatusUnauthorized, put.Code)
 }
+
+func TestLinkPreviewPolicyRevokedSessionCannotOverwriteAfterPasswordRotation(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "linkpolicyrotatedsession")
+	created := putLinkPreviewPolicy(t, ts, user.AccessToken, map[string]interface{}{
+		"encrypted_data": "b2xkLXBvbGljeQ==", "expected_version": 0,
+	})
+	require.Equal(t, http.StatusOK, created.Code, created.Body.String())
+
+	domains := legacyLinkPreviewSyncDomains()
+	domains["link_preview_policy"] = map[string]interface{}{"expected_version": 1}
+	rotated := ts.DoRequest(http.MethodPost, urlUsersMePassword, changePasswordBody(user, domains), testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, rotated.Code, rotated.Body.String())
+
+	staleWrite := putLinkPreviewPolicy(t, ts, user.AccessToken, map[string]interface{}{
+		"encrypted_data": "bmV3LXBvbGljeQ==", "expected_version": 1,
+	})
+	assert.Equal(t, http.StatusUnauthorized, staleWrite.Code)
+
+	ciphertext, version, found := readLinkPreviewPolicy(t, ts, user.ID)
+	require.True(t, found)
+	assert.Equal(t, "b2xkLXBvbGljeQ==", ciphertext)
+	assert.Equal(t, 1, version)
+}
