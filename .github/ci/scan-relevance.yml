@@ -571,6 +571,8 @@ workflow_lint:
   - 'scripts/tests/test-check-selfhost-sbom.py'
   - 'scripts/ci/require-docker-engine.sh'
   - 'scripts/ci/require-remote-buildkit.py'
+  - 'scripts/ci/require-local-buildkit.py'
+  - 'scripts/tests/test-require-local-buildkit.py'
   - 'scripts/test-check-*.sh'
   - '.github/base-images.json'
   # Lockfile registry guard (#271, runs in workflow-lint): every npm lockfile,

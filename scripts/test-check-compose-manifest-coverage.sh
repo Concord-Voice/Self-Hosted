@@ -460,8 +460,8 @@ infrastructure/docker" \
 
 echo ""
 echo "=== Case 24: older Compose CLI + controlled interpolation (PASS expected) ==="
-# Blacksmith's CI image does not support Compose's newer no-resolution flags,
-# and its older parser rejects uninterpolated short volume specs containing
+# The supported CI Compose version does not support newer no-resolution flags,
+# and its parser rejects uninterpolated short volume specs containing
 # ${VAR:-default}:container:mode. Model both constraints, require the guard's
 # fixed non-secret environment, and return default absolute path rendering.
 FAKE_BIN="$TMP/compose-compat-bin"

@@ -11,8 +11,8 @@
 # Unknown standalone provenance, metadata, policy, filter, or protected rule
 # state runs a full scan with findings blocking.
 # Runner note: the reusable workflows expose no runs-on input — these jobs run
-# GitHub-hosted ubuntu-latest (accepted deviation from Blacksmith parity; see
-# spec §Key-decisions 2). Complementary to Dependabot (audit report: no redundancy).
+# GitHub-hosted ubuntu-latest (the reusable workflow exposes no runs-on input).
+# Complementary to Dependabot (audit report: no redundancy).
 name: OSV-Scanner
 
 # The standalone PR trigger preserves the native Code Scanning configuration
