@@ -781,9 +781,10 @@ jobs:
           retention-days: 1
 
   # ─── golangci-lint cache writer (main only) ──────────────────────────
-  # pr-ci.yml's golangci-lint job runs on a GitHub-hosted runner, and the
-  # GOCACHE the control-plane shards save lives in Blacksmith's cache store,
-  # which a GitHub-hosted runner cannot read. Without a warm cache that lint
+  # pr-ci.yml's golangci-lint job needs a warm Go build cache and
+  # golangci-lint's own cache. The GOCACHE the control-plane shards save is
+  # built with -race and coverage flags, so the linter cannot reuse it, and
+  # it holds no golangci-lint cache at all. Without a warm cache that lint
   # job compiled the whole module first and took about 10 minutes. This job
   # runs the same lint on main, on the same runner type, and saves the Go
   # build cache and golangci-lint's own cache to GitHub's store, where every
