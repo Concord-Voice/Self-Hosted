@@ -168,11 +168,13 @@ func TestMigration000231_CodeRowsCarryNoStripeIDs(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
-	for name, cols := range map[string]string{
-		"subscription id": `stripe_subscription_id) VALUES ($1, 'mach1', 'active', 'code', 'sub_x')`,
-		"customer id":     `stripe_customer_id) VALUES ($1, 'mach1', 'active', 'code', 'cus_x')`,
+	for name, insert := range map[string]string{
+		"subscription id": `INSERT INTO server_subscriptions (server_id, tier, status, source, stripe_subscription_id)
+			VALUES ($1, 'mach1', 'active', 'code', 'sub_x')`,
+		"customer id": `INSERT INTO server_subscriptions (server_id, tier, status, source, stripe_customer_id)
+			VALUES ($1, 'mach1', 'active', 'code', 'cus_x')`,
 	} {
-		_, err := db.Exec(`INSERT INTO server_subscriptions (server_id, tier, status, source, `+cols, uuid.New())
+		_, err := db.Exec(insert, uuid.New())
 		require.Error(t, err, name)
 		assert.Contains(t, err.Error(), "server_subscriptions_code_no_stripe_ids_check", name)
 	}
