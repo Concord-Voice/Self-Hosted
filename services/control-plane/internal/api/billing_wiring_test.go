@@ -53,15 +53,15 @@ func TestWireBilling_NilWithoutKeysOrOnSelfHost(t *testing.T) {
 	log := logger.New("test")
 
 	t.Run("SaaS without keys wires nothing", func(t *testing.T) {
-		assert.Nil(t, wireBilling(billingCfg(config.InstanceTypeSaaS, false), nil, nil, nil, nil, nil, nil, nil, nil, log))
+		assert.Nil(t, wireBilling(billingWiringDeps{cfg: billingCfg(config.InstanceTypeSaaS, false), log: log}))
 	})
 	t.Run("self-hosted with keys wires nothing", func(t *testing.T) {
-		assert.Nil(t, wireBilling(billingCfg(config.InstanceTypeSelfHosted, true), nil, nil, nil, nil, nil, nil, nil, nil, log))
+		assert.Nil(t, wireBilling(billingWiringDeps{cfg: billingCfg(config.InstanceTypeSelfHosted, true), log: log}))
 	})
 	t.Run("self-hosted without keys wires nothing", func(t *testing.T) {
-		assert.Nil(t, wireBilling(billingCfg(config.InstanceTypeSelfHosted, false), nil, nil, nil, nil, nil, nil, nil, nil, log))
+		assert.Nil(t, wireBilling(billingWiringDeps{cfg: billingCfg(config.InstanceTypeSelfHosted, false), log: log}))
 	})
 	t.Run("SaaS with a test key builds the service", func(t *testing.T) {
-		assert.NotNil(t, wireBilling(billingCfg(config.InstanceTypeSaaS, true), nil, nil, nil, nil, nil, nil, nil, nil, log))
+		assert.NotNil(t, wireBilling(billingWiringDeps{cfg: billingCfg(config.InstanceTypeSaaS, true), log: log}))
 	})
 }

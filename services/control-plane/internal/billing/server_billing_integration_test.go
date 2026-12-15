@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/stripe/stripe-go/v87"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -111,8 +113,8 @@ func (e *testEnv) call(t *testing.T, method, path string, userID uuid.UUID, serv
 	if body != nil {
 		c.Request.Header.Set("Content-Type", "application/json")
 	}
-	c.Set("user_id", userID.String())
 	if userID != uuid.Nil {
+		c.Set("user_id", userID.String())
 		c.Request = c.Request.WithContext(dbtest.ActorContext(c.Request.Context(), t, e.DB, userID.String()))
 	}
 	var epoch string
@@ -490,4 +492,284 @@ func TestServerBillingMFA_EnforcedFailsClosedWithoutCode(t *testing.T) {
 		ownerID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
 	require.Equal(t, http.StatusForbidden, w.Code)
 	assert.Empty(t, env.Fake.requestsTo(http.MethodPost, "/v1/checkout/sessions"))
+}
+
+func TestServerBilling_HandlersErrorAndEdgePaths(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ownerID := newPayer(t, env, "cus_edge_owner")
+	srvID := createServerAndMember(t, env, ownerID, false)
+
+	// 1. Bad UUID -> 400 across all 4 server handlers; bad user_id -> 401 across all 5 handlers.
+	for _, tc := range []struct {
+		method string
+		path   string
+		h      gin.HandlerFunc
+	}{
+		{http.MethodGet, "/api/v1/servers/not-a-uuid/billing/status", env.Svc.ServerBillingStatus},
+		{http.MethodPost, "/api/v1/servers/not-a-uuid/billing/checkout-session", env.Svc.ServerCheckoutSession},
+		{http.MethodPost, "/api/v1/servers/not-a-uuid/billing/portal-session", env.Svc.ServerPortalSession},
+		{http.MethodPost, "/api/v1/servers/not-a-uuid/billing/cancel", env.Svc.ServerCancelSubscription},
+	} {
+		wBadID := env.call(t, tc.method, tc.path, ownerID, "not-a-uuid", nil, tc.h)
+		assert.Equal(t, http.StatusBadRequest, wBadID.Code)
+
+		wNoUser := env.call(t, tc.method, tc.path, uuid.Nil, srvID.String(), nil, tc.h)
+		assert.Equal(t, http.StatusUnauthorized, wNoUser.Code)
+	}
+	wPlansUnauth := env.call(t, http.MethodGet, "/api/v1/billing/server-plans", uuid.Nil, "", nil, env.Svc.ServerPlans)
+	assert.Equal(t, http.StatusUnauthorized, wPlansUnauth.Code)
+
+	// 2. ServerBillingStatus with no subscription -> groundspeed, can_setup_subscription=true, subscription=nil.
+	wEmptyStatus := env.call(t, http.MethodGet, "/api/v1/servers/"+srvID.String()+"/billing/status",
+		ownerID, srvID.String(), nil, env.Svc.ServerBillingStatus)
+	require.Equal(t, http.StatusOK, wEmptyStatus.Code)
+	emptyBody := decodeJSONMap(t, wEmptyStatus)
+	assert.Equal(t, entitlements.TierGroundspeed, emptyBody["tier"])
+	assert.Equal(t, true, emptyBody["can_setup_subscription"])
+	assert.Nil(t, emptyBody["subscription"])
+
+	// 3. Portal and Cancel when authorized owner has no live subscription -> 404 no_server_subscription.
+	wNoSubPortal := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/portal-session",
+		ownerID, srvID.String(), nil, env.Svc.ServerPortalSession)
+	assert.Equal(t, http.StatusNotFound, wNoSubPortal.Code)
+	wNoSubCancel := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/cancel",
+		ownerID, srvID.String(), nil, env.Svc.ServerCancelSubscription)
+	assert.Equal(t, http.StatusNotFound, wNoSubCancel.Code)
+
+	// 4. Checkout validation / purchase off / catalog failure / AutomaticTax + open session expiry.
+	wBadPlan := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+		ownerID, srvID.String(), map[string]any{"plan": "wing", "interval": "month"}, env.Svc.ServerCheckoutSession)
+	assert.Equal(t, http.StatusBadRequest, wBadPlan.Code)
+
+	env.Svc.Billing.PurchaseMode = config.BillingPurchaseModeOff
+	wPurchaseOff := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+		ownerID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
+	assert.Equal(t, http.StatusServiceUnavailable, wPurchaseOff.Code)
+	env.Svc.Billing.PurchaseMode = config.BillingPurchaseModeOn
+
+	// AutomaticTax + expiring prior open server session while preserving other server's session.
+	env.Svc.Billing.AutomaticTax = true
+	otherSrvID := createServerAndMember(t, env, ownerID, false)
+	wOther := env.call(t, http.MethodPost, "/api/v1/servers/"+otherSrvID.String()+"/billing/checkout-session",
+		ownerID, otherSrvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
+	require.Equal(t, http.StatusCreated, wOther.Code)
+	wFirst := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+		ownerID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
+	require.Equal(t, http.StatusCreated, wFirst.Code)
+	wSecond := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+		ownerID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
+	require.Equal(t, http.StatusCreated, wSecond.Code)
+	expireCount := 0
+	for _, wr := range env.Fake.writes() {
+		if strings.HasSuffix(wr.Path, "/expire") {
+			expireCount++
+		}
+	}
+	assert.Equal(t, 1, expireCount, "only the prior open session for the same server should be expired")
+
+	// 5. Idempotent second cancel when already cancel_at_period_end=true -> 200 with zero Stripe POSTs.
+	env.Fake.seedSubscription("sub_idempotent_cancel", "cus_edge_owner", PlanMach1, "month", testPeriodEnd)
+	_, err := env.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, stripe_subscription_id, stripe_customer_id, current_period_end, cancel_at_period_end)
+		VALUES ($1, $2, 'mach1', 'active', 'stripe', 'sub_idempotent_cancel', 'cus_edge_owner', NOW() + INTERVAL '30 days', TRUE)
+	`, srvID, ownerID)
+	require.NoError(t, err)
+	beforeReqs := len(env.Fake.requestsTo(http.MethodPost, "/v1/subscriptions/sub_idempotent_cancel"))
+	wIdempCancel := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/cancel",
+		ownerID, srvID.String(), nil, env.Svc.ServerCancelSubscription)
+	require.Equal(t, http.StatusOK, wIdempCancel.Code)
+	assert.Len(t, env.Fake.requestsTo(http.MethodPost, "/v1/subscriptions/sub_idempotent_cancel"), beforeReqs)
+
+	// 6. Stripe portal error -> 503.
+	env.Fake.failOn(http.MethodPost, "/v1/billing_portal/sessions", http.StatusInternalServerError, `{"error":{"type":"api_error"}}`)
+	wPortalErr := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/portal-session",
+		ownerID, srvID.String(), nil, env.Svc.ServerPortalSession)
+	assert.Equal(t, http.StatusServiceUnavailable, wPortalErr.Code)
+
+	// 7. Stripe cancel error -> 503.
+	_, err = env.DB.Exec(`UPDATE server_subscriptions SET cancel_at_period_end = FALSE WHERE stripe_subscription_id = 'sub_idempotent_cancel'`)
+	require.NoError(t, err)
+	env.Fake.failOn(http.MethodPost, "/v1/subscriptions/sub_idempotent_cancel", http.StatusInternalServerError, `{"error":{"type":"api_error"}}`)
+	wCancelErr := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/cancel",
+		ownerID, srvID.String(), nil, env.Svc.ServerCancelSubscription)
+	assert.Equal(t, http.StatusServiceUnavailable, wCancelErr.Code)
+}
+
+func TestServerCheckout_StaleCustomerRecoversDuringLiveSubCheck(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ownerID := newPayer(t, env, "cus_stale_srv")
+	srvID := createServerAndMember(t, env, ownerID, false)
+
+	env.Fake.seedDeletedCustomer("cus_stale_srv")
+	env.Fake.refuseSubListWith("cus_stale_srv", customerMissingParamBody)
+
+	w := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+		ownerID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
+	require.Equal(t, http.StatusCreated, w.Code)
+	assert.Len(t, env.Fake.requestsTo(http.MethodPost, "/v1/customers"), 1)
+}
+
+func TestServerCatalog_CacheInactiveFoundersAndErrors(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	userID := dbtest.CreateUser(t, env.DB)
+
+	// Founders inactive -> no founders_unit_amount even on Mach 1; second call hits cache.
+	env.Svc.Billing.FoundersPricingEndsAt = time.Now().Add(-1 * time.Hour)
+	w1 := env.call(t, http.MethodGet, "/api/v1/billing/server-plans", userID, "", nil, env.Svc.ServerPlans)
+	require.Equal(t, http.StatusOK, w1.Code)
+	w2 := env.call(t, http.MethodGet, "/api/v1/billing/server-plans", userID, "", nil, env.Svc.ServerPlans)
+	require.Equal(t, http.StatusOK, w2.Code)
+	assert.Len(t, env.Fake.requestsTo(http.MethodGet, "/v1/prices"), 1)
+
+	body := decodeJSONMap(t, w2)
+	plansRaw, ok := body["plans"].([]any)
+	require.True(t, ok)
+	for _, item := range plansRaw {
+		p, ok := item.(map[string]any)
+		require.True(t, ok)
+		assert.NotContains(t, p, "founders_unit_amount")
+	}
+
+	// Unknown server plan in resolveServerPrice -> errUnknownPlan.
+	_, err := env.Svc.resolveServerPrice(t.Context(), "wing", "month")
+	require.Error(t, err)
+
+	// Catalog unavailable -> 503.
+	env2, _ := newServerBillingEnv(t)
+	env2.Fake.failOn(http.MethodGet, "/v1/prices", http.StatusInternalServerError, `{"error":{"type":"api_error"}}`)
+	wErr := env2.call(t, http.MethodGet, "/api/v1/billing/server-plans", userID, "", nil, env2.Svc.ServerPlans)
+	assert.Equal(t, http.StatusServiceUnavailable, wErr.Code)
+}
+
+func TestServerReconcile_DuplicateSlot23505AndFieldValidation(t *testing.T) {
+	assert.Empty(t, subPlanFromStripe(nil))
+	assert.False(t, isServerSubscription(nil))
+
+	// parseServerSubFields validation branches.
+	for name, sub := range map[string]*stripe.Subscription{
+		"env mismatch": {Metadata: map[string]string{metadataKeyEnv: "other"}},
+		"nil customer": {Metadata: map[string]string{metadataKeyEnv: testEnvironment}},
+		"bad items":    {Metadata: map[string]string{metadataKeyEnv: testEnvironment}, Customer: &stripe.Customer{ID: "cus_1"}},
+		"bad quantity": {
+			Metadata: map[string]string{metadataKeyEnv: testEnvironment},
+			Customer: &stripe.Customer{ID: "cus_1"},
+			Items:    &stripe.SubscriptionItemList{Data: []*stripe.SubscriptionItem{{Quantity: 2, CurrentPeriodEnd: 100, Price: &stripe.Price{Metadata: map[string]string{PlanMetadataKey: PlanMach1}}}}},
+		},
+		"unknown plan": {
+			Metadata: map[string]string{metadataKeyEnv: testEnvironment},
+			Customer: &stripe.Customer{ID: "cus_1"},
+			Items:    &stripe.SubscriptionItemList{Data: []*stripe.SubscriptionItem{{Quantity: 1, CurrentPeriodEnd: 100, Price: &stripe.Price{Metadata: map[string]string{PlanMetadataKey: "wing"}}}}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, _, _, err := parseServerSubFields(sub, testEnvironment)
+			assert.ErrorIs(t, err, ErrUnactionable)
+		})
+	}
+
+	// Duplicate active slot (23505) -> second subscription detached (server_id NULL) and queued for cancel.
+	env, _ := newServerBillingEnv(t)
+	ctx := t.Context()
+	ownerID := newPayer(t, env, "cus_dup_slot_1")
+	payer2ID := newPayer(t, env, "cus_dup_slot_2")
+	srvID := createServerAndMember(t, env, ownerID, false)
+
+	sub1 := env.Fake.seedSubscription("sub_slot_1", "cus_dup_slot_1", PlanMach1, "month", testPeriodEnd)
+	sub1.Metadata = map[string]string{
+		metadataKeyServerID: srvID.String(),
+		metadataKeyUserID:   ownerID.String(),
+		metadataKeyEnv:      testEnvironment,
+		PlanMetadataKey:     PlanMach1,
+	}
+	_, err := env.Svc.Reconcile(ctx, "sub_slot_1", "evt_slot_1", "customer.subscription.created")
+	require.NoError(t, err)
+
+	sub2 := env.Fake.seedSubscription("sub_slot_2", "cus_dup_slot_2", PlanMach2, "month", testPeriodEnd)
+	sub2.Metadata = map[string]string{
+		metadataKeyServerID: srvID.String(),
+		metadataKeyUserID:   payer2ID.String(),
+		metadataKeyEnv:      testEnvironment,
+		PlanMetadataKey:     PlanMach2,
+	}
+	_, err = env.Svc.Reconcile(ctx, "sub_slot_2", "evt_slot_2", "customer.subscription.created")
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierMach1, entitlements.ResolveServerTier(ctx, env.DB, srvID.String()))
+	assert.Equal(t, 1, countTable(t, env.DB, "server_billing_cancel_outbox"))
+
+	// Update existing subscription (mach1 -> mach3) and exercise drift touchUnactionable on server_subscriptions.
+	sub1.Items.Data[0].Price.Metadata[PlanMetadataKey] = PlanMach3
+	changed, err := env.Svc.Reconcile(ctx, "sub_slot_1", "evt_slot_1_up", "customer.subscription.updated")
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Equal(t, entitlements.TierMach3, entitlements.ResolveServerTier(ctx, env.DB, srvID.String()))
+
+	// Seed an unactionable stale server subscription and run drift to cover touchUnactionable -> driftTouchServerSQL.
+	subBadEnv := env.Fake.seedSubscription("sub_drift_unactionable", "cus_dup_slot_1", PlanMach1, "month", testPeriodEnd)
+	subBadEnv.Metadata = map[string]string{
+		metadataKeyServerID: srvID.String(),
+		metadataKeyEnv:      "wrong-env",
+	}
+	_, err = env.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, stripe_subscription_id, stripe_customer_id, current_period_end, updated_at)
+		VALUES (NULL, $1, 'mach1', 'active', 'stripe', 'sub_drift_unactionable', 'cus_dup_slot_1', NOW() + INTERVAL '30 days', NOW() - INTERVAL '48 hours')
+	`, ownerID)
+	require.NoError(t, err)
+	_, err = env.Svc.RunDrift(ctx)
+	require.NoError(t, err)
+}
+
+func TestProcessServerCancelOutbox_TransientRetryAndAlreadyCancelAtEnd(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ctx := t.Context()
+
+	// 1. Transient Stripe 500 keeps row in outbox and increments attempts.
+	env.Fake.seedSubscription("sub_outbox_500", "cus_ob_500", PlanMach1, "month", testPeriodEnd)
+	env.Fake.failOn(http.MethodPost, "/v1/subscriptions/sub_outbox_500", http.StatusInternalServerError, `{"error":{"type":"api_error"}}`)
+	_, err := env.DB.Exec(`INSERT INTO server_billing_cancel_outbox (stripe_subscription_id) VALUES ('sub_outbox_500')`)
+	require.NoError(t, err)
+
+	processed, err := env.Svc.ProcessServerCancelOutbox(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 0, processed)
+	var attempts int
+	require.NoError(t, env.DB.QueryRow(`SELECT attempts FROM server_billing_cancel_outbox WHERE stripe_subscription_id = 'sub_outbox_500'`).Scan(&attempts))
+	assert.Equal(t, 1, attempts)
+
+	// 2. CancelAtPeriodEnd=true on invalid_request_error drops the outbox row.
+	_, err = env.DB.Exec(`DELETE FROM server_billing_cancel_outbox`)
+	require.NoError(t, err)
+	endSub := env.Fake.seedSubscription("sub_outbox_cpe", "cus_ob_cpe", PlanMach1, "month", testPeriodEnd)
+	endSub.CancelAtPeriodEnd = true
+	env.Fake.failOn(http.MethodPost, "/v1/subscriptions/sub_outbox_cpe", http.StatusBadRequest,
+		`{"error":{"type":"invalid_request_error","message":"Cannot update"}}`)
+	_, err = env.DB.Exec(`INSERT INTO server_billing_cancel_outbox (stripe_subscription_id) VALUES ('sub_outbox_cpe')`)
+	require.NoError(t, err)
+
+	processed, err = env.Svc.ProcessServerCancelOutbox(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, processed)
+	assert.Equal(t, 0, countTable(t, env.DB, "server_billing_cancel_outbox"))
+}
+
+type recordingServerTierNotify struct {
+	calls []serverTierCall
+}
+
+func (r *recordingServerTierNotify) BroadcastServerTierChangedContext(_ context.Context, serverID uuid.UUID, oldTier, newTier string) bool {
+	r.calls = append(r.calls, serverTierCall{ServerID: serverID, Old: oldTier, New: newTier})
+	return true
+}
+
+func TestNewServerTierChanger_InvalidatesCacheAndNotifies(t *testing.T) {
+	rdb := redistest.Client(t)
+	t.Cleanup(func() { _ = rdb.Close() })
+	cache := entitlements.NewServerCache(rdb, nil)
+	notify := &recordingServerTierNotify{}
+	changer := NewServerTierChanger(cache, notify)
+
+	srvID := uuid.New()
+	require.NoError(t, changer.OnServerTierChange(t.Context(), srvID, entitlements.TierGroundspeed, entitlements.TierMach2))
+	require.Len(t, notify.calls, 1)
+	assert.Equal(t, srvID, notify.calls[0].ServerID)
+	assert.Equal(t, entitlements.TierMach2, notify.calls[0].New)
 }

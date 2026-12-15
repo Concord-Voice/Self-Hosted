@@ -1472,7 +1472,18 @@ func NewRouter(
 	// billing route and runs no billing worker. The workers live as long as
 	// the router's lifecycle context. Built before redemption, which uses it
 	// for code credit (D1).
-	billingSvc := wireBilling(cfg, db, redis, entCache, serverEntCache, redemptionEntNotifier, rbacResolver, mfaHandler, opsCounters, log)
+	billingSvc := wireBilling(billingWiringDeps{
+		cfg:          cfg,
+		db:           db,
+		rdb:          redis,
+		cache:        entCache,
+		serverCache:  serverEntCache,
+		notifier:     redemptionEntNotifier,
+		rbacResolver: rbacResolver,
+		mfaVerifier:  mfaHandler,
+		counters:     opsCounters,
+		log:          log,
+	})
 	startBillingWorkers(lifecycleCtx, billingSvc)
 	if billingSvc != nil {
 		accountService.SetErasedSeatNotifier(erasedSeatNotifier(billingSvc))

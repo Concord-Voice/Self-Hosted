@@ -122,6 +122,133 @@ func resolveServerTierTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID) (s
 	return tier, nil
 }
 
+type storedServerSub struct {
+	id          string
+	serverID    uuid.NullUUID
+	payerID     uuid.NullUUID
+	tier        string
+	status      string
+	periodEnd   sql.NullTime
+	cancelAtEnd bool
+}
+
+func (s *Service) resolveAndLockPayerTx(ctx context.Context, tx *sql.Tx, cusID, metaUserID string) (uuid.NullUUID, error) {
+	var payerNullUUID uuid.NullUUID
+	var mappedUserID string
+	err := tx.QueryRowContext(ctx, payerByCustomerSQL, cusID).Scan(&mappedUserID)
+	if err == nil {
+		if parsed, pErr := uuid.Parse(mappedUserID); pErr == nil {
+			payerNullUUID = uuid.NullUUID{UUID: parsed, Valid: true}
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return uuid.NullUUID{}, withStage(stageReadMapping, fmt.Errorf("billing: server reconcile: read customer mapping: %w", err))
+	}
+	if !payerNullUUID.Valid && metaUserID != "" {
+		if parsed, pErr := uuid.Parse(metaUserID); pErr == nil {
+			payerNullUUID = uuid.NullUUID{UUID: parsed, Valid: true}
+		}
+	}
+	if !payerNullUUID.Valid {
+		return uuid.NullUUID{}, nil
+	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 FOR SHARE)`, payerNullUUID.UUID).Scan(&exists); err != nil {
+		return uuid.NullUUID{}, withStage(stageLockPayer, fmt.Errorf("billing: server reconcile: lock payer: %w", err))
+	}
+	if !exists {
+		return uuid.NullUUID{}, nil
+	}
+	return payerNullUUID, nil
+}
+
+func probeAndLockTargetServerTx(ctx context.Context, tx *sql.Tx, sub *stripe.Subscription) (candidateID, targetID uuid.NullUUID, serverDeleted bool, err error) {
+	err = tx.QueryRowContext(ctx, selectServerSubServerIDUnlockedSQL, sub.ID).Scan(&candidateID)
+	switch {
+	case err == nil:
+		if !candidateID.Valid {
+			serverDeleted = true
+		}
+	case errors.Is(err, sql.ErrNoRows):
+		parsedServer, pErr := uuid.Parse(sub.Metadata[metadataKeyServerID])
+		if pErr != nil {
+			return uuid.NullUUID{}, uuid.NullUUID{}, false, fmt.Errorf("%w: missing or invalid server metadata", ErrUnactionable)
+		}
+		candidateID = uuid.NullUUID{UUID: parsedServer, Valid: true}
+	default:
+		return uuid.NullUUID{}, uuid.NullUUID{}, false, withStage(stageReadStoredRow, fmt.Errorf("billing: server reconcile: probe stored row: %w", err))
+	}
+
+	targetID = candidateID
+	if !targetID.Valid {
+		return candidateID, targetID, serverDeleted, nil
+	}
+	var srvExists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1 FOR SHARE)`, targetID.UUID).Scan(&srvExists); err != nil {
+		return uuid.NullUUID{}, uuid.NullUUID{}, false, withStage(stageReadStoredRow, fmt.Errorf("billing: server reconcile: lock server: %w", err))
+	}
+	if !srvExists {
+		return candidateID, uuid.NullUUID{}, true, nil
+	}
+	return candidateID, targetID, serverDeleted, nil
+}
+
+func lockExistingServerSubTx(ctx context.Context, tx *sql.Tx, subID string) (storedServerSub, bool, error) {
+	var existing storedServerSub
+	err := tx.QueryRowContext(ctx, selectServerSubByStripeIDSQL, subID).Scan(
+		&existing.id, &existing.serverID, &existing.payerID, &existing.tier, &existing.status, &existing.periodEnd, &existing.cancelAtEnd,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storedServerSub{}, false, nil
+	}
+	if err != nil {
+		return storedServerSub{}, false, withStage(stageReadStoredRow, fmt.Errorf("billing: server reconcile: read stored row: %w", err))
+	}
+	return existing, true, nil
+}
+
+func (s *Service) upsertServerSubTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	targetServerID, payerID uuid.NullUUID,
+	tier, status, cusID string,
+	sub *stripe.Subscription,
+	periodStart, periodEnd time.Time,
+) (uuid.NullUUID, bool, error) {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT sp_server_sub_upsert`); err != nil {
+		return targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: savepoint: %w", err))
+	}
+	detached := false
+	_, err := tx.ExecContext(ctx, upsertServerSubSQL,
+		targetServerID, payerID, tier, status, cusID, sub.ID,
+		periodStart, periodEnd, sub.CancelAtPeriodEnd,
+	)
+	if err != nil {
+		var pqErr *pq.Error
+		if !targetServerID.Valid || !errors.As(err, &pqErr) || pqErr.Code != "23505" {
+			return targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert: %w", err))
+		}
+		// Another live subscription already owns this server's active slot:
+		// detach this duplicate row and enqueue cancellation so webhooks never loop.
+		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp_server_sub_upsert`); rbErr != nil {
+			return targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: rollback savepoint: %w", rbErr))
+		}
+		s.Log.Error("billing: duplicate live server subscription conflicted with active slot; detaching for cancel",
+			logKeySubID, sub.ID, "server_id", targetServerID.UUID.String())
+		targetServerID = uuid.NullUUID{}
+		detached = true
+		if _, retryErr := tx.ExecContext(ctx, upsertServerSubSQL,
+			targetServerID, payerID, tier, status, cusID, sub.ID,
+			periodStart, periodEnd, sub.CancelAtPeriodEnd,
+		); retryErr != nil {
+			return targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert detached: %w", retryErr))
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT sp_server_sub_upsert`); err != nil {
+		return targetServerID, detached, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: release savepoint: %w", err))
+	}
+	return targetServerID, detached, nil
+}
+
 func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, sub *stripe.Subscription, eventID, eventType string) (reconcileOutcome, error) {
 	tier, periodStart, periodEnd, cusID, err := parseServerSubFields(sub, s.Environment)
 	if err != nil {
@@ -137,104 +264,33 @@ func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, s
 		s.logRollback(tx.Rollback(), "billing: server reconcile rollback failed", logKeySubID, sub.ID)
 	}()
 
-	// Resolve payer (canonical users -> servers -> server_subscriptions order).
-	var payerNullUUID uuid.NullUUID
-	var mappedUserID string
-	err = tx.QueryRowContext(ctx, payerByCustomerSQL, cusID).Scan(&mappedUserID)
-	if err == nil {
-		if parsed, pErr := uuid.Parse(mappedUserID); pErr == nil {
-			payerNullUUID = uuid.NullUUID{UUID: parsed, Valid: true}
-		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return reconcileOutcome{}, withStage(stageReadMapping, fmt.Errorf("billing: server reconcile: read customer mapping: %w", err))
+	// Lock in canonical users -> servers -> server_subscriptions order.
+	payerNullUUID, err := s.resolveAndLockPayerTx(ctx, tx, cusID, sub.Metadata[metadataKeyUserID])
+	if err != nil {
+		return reconcileOutcome{}, err
 	}
-	if !payerNullUUID.Valid && sub.Metadata[metadataKeyUserID] != "" {
-		if parsed, pErr := uuid.Parse(sub.Metadata[metadataKeyUserID]); pErr == nil {
-			payerNullUUID = uuid.NullUUID{UUID: parsed, Valid: true}
-		}
+	candidateServerID, targetServerID, serverDeleted, err := probeAndLockTargetServerTx(ctx, tx, sub)
+	if err != nil {
+		return reconcileOutcome{}, err
 	}
-	if payerNullUUID.Valid {
-		var exists bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 FOR SHARE)`, payerNullUUID.UUID).Scan(&exists); err != nil {
-			return reconcileOutcome{}, withStage(stageLockPayer, fmt.Errorf("billing: server reconcile: lock payer: %w", err))
-		}
-		if !exists {
-			payerNullUUID = uuid.NullUUID{}
-		}
+	existing, foundExisting, err := lockExistingServerSubTx(ctx, tx, sub.ID)
+	if err != nil {
+		return reconcileOutcome{}, err
 	}
-
-	// Read candidate server_id WITHOUT locking server_subscriptions first, so
-	// we always lock in canonical users -> servers -> server_subscriptions order.
-	var candidateServerID uuid.NullUUID
-	serverDeleted := false
-	err = tx.QueryRowContext(ctx, selectServerSubServerIDUnlockedSQL, sub.ID).Scan(&candidateServerID)
-	switch {
-	case err == nil:
-		if !candidateServerID.Valid {
-			serverDeleted = true
-		}
-	case errors.Is(err, sql.ErrNoRows):
-		parsedServer, pErr := uuid.Parse(sub.Metadata[metadataKeyServerID])
-		if pErr != nil {
-			return reconcileOutcome{}, fmt.Errorf("%w: missing or invalid server metadata", ErrUnactionable)
-		}
-		candidateServerID = uuid.NullUUID{UUID: parsedServer, Valid: true}
-	default:
-		return reconcileOutcome{}, withStage(stageReadStoredRow, fmt.Errorf("billing: server reconcile: probe stored row: %w", err))
-	}
-
-	// Lock servers BEFORE server_subscriptions (matches DeleteServer lock order).
-	targetServerID := candidateServerID
-	if targetServerID.Valid {
-		var srvExists bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1 FOR SHARE)`, targetServerID.UUID).Scan(&srvExists); err != nil {
-			return reconcileOutcome{}, withStage(stageReadStoredRow, fmt.Errorf("billing: server reconcile: lock server: %w", err))
-		}
-		if !srvExists {
-			targetServerID = uuid.NullUUID{}
-			serverDeleted = true
-		}
-	}
-
-	// Now lock server_subscriptions (FOR UPDATE) and re-check stored state.
-	var existingID string
-	var existingServerID uuid.NullUUID
-	var existingPayerID uuid.NullUUID
-	var existingTier, existingStatus string
-	var existingPeriodEnd sql.NullTime
-	var existingCancelAtEnd bool
-	foundExisting := false
-	err = tx.QueryRowContext(ctx, selectServerSubByStripeIDSQL, sub.ID).Scan(
-		&existingID, &existingServerID, &existingPayerID, &existingTier, &existingStatus, &existingPeriodEnd, &existingCancelAtEnd,
-	)
-	switch {
-	case err == nil:
-		foundExisting = true
-	case errors.Is(err, sql.ErrNoRows):
-	default:
-		return reconcileOutcome{}, withStage(stageReadStoredRow, fmt.Errorf("billing: server reconcile: read stored row: %w", err))
-	}
-
 	if foundExisting {
-		if !existingServerID.Valid {
-			// Concurrent DeleteServer detached the row before we locked it.
+		if !existing.serverID.Valid {
 			targetServerID = uuid.NullUUID{}
 			serverDeleted = true
 		} else if !candidateServerID.Valid {
-			targetServerID = existingServerID
+			targetServerID = existing.serverID
 			serverDeleted = false
 		}
-		if existingPayerID.Valid {
-			payerNullUUID = existingPayerID
+		if existing.payerID.Valid {
+			payerNullUUID = existing.payerID
 		}
 	}
 
-	out := reconcileOutcome{
-		isServer:     true,
-		statusBefore: existingStatus,
-		statusAfter:  status,
-	}
-
+	out := reconcileOutcome{isServer: true, statusBefore: existing.status, statusAfter: status}
 	if targetServerID.Valid {
 		out.serverID = targetServerID.UUID
 		out.serverBefore, err = resolveServerTierTx(ctx, tx, targetServerID.UUID)
@@ -243,52 +299,24 @@ func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, s
 		}
 	}
 
-	if _, err := tx.ExecContext(ctx, `SAVEPOINT sp_server_sub_upsert`); err != nil {
-		return reconcileOutcome{}, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: savepoint: %w", err))
+	targetServerID, detached, err := s.upsertServerSubTx(ctx, tx, targetServerID, payerNullUUID, tier, status, cusID, sub, periodStart, periodEnd)
+	if err != nil {
+		return reconcileOutcome{}, err
 	}
-	if _, err := tx.ExecContext(ctx, upsertServerSubSQL,
-		targetServerID, payerNullUUID, tier, status, cusID, sub.ID,
-		periodStart, periodEnd, sub.CancelAtPeriodEnd,
-	); err != nil {
-		var pqErr *pq.Error
-		if targetServerID.Valid && errors.As(err, &pqErr) && pqErr.Code == "23505" {
-			// Another live subscription already owns this server's active slot:
-			// detach this duplicate row and enqueue cancellation so webhooks never loop.
-			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp_server_sub_upsert`); rbErr != nil {
-				return reconcileOutcome{}, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: rollback savepoint: %w", rbErr))
-			}
-			s.Log.Error("billing: duplicate live server subscription conflicted with active slot; detaching for cancel",
-				logKeySubID, sub.ID, "server_id", targetServerID.UUID.String())
-			targetServerID = uuid.NullUUID{}
-			serverDeleted = true
-			out.serverID = uuid.Nil
-			out.serverBefore = ""
-			if _, retryErr := tx.ExecContext(ctx, upsertServerSubSQL,
-				targetServerID, payerNullUUID, tier, status, cusID, sub.ID,
-				periodStart, periodEnd, sub.CancelAtPeriodEnd,
-			); retryErr != nil {
-				return reconcileOutcome{}, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert detached: %w", retryErr))
-			}
-		} else {
-			return reconcileOutcome{}, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert: %w", err))
-		}
+	if detached {
+		serverDeleted = true
+		out.serverID = uuid.Nil
 	}
-	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT sp_server_sub_upsert`); err != nil {
-		return reconcileOutcome{}, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: release savepoint: %w", err))
-	}
-
 	if serverDeleted && isLiveServerSubStatus(status) && !sub.CancelAtPeriodEnd {
 		if _, err := tx.ExecContext(ctx, enqueueServerCancelOutboxSQL, sub.ID); err != nil {
 			return reconcileOutcome{}, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: enqueue cancel outbox: %w", err))
 		}
 	}
-
 	if eventID != "" {
 		if err := insertDedupe(ctx, tx, eventID, eventType); err != nil {
 			return reconcileOutcome{}, withStage(stageDedupeInsert, fmt.Errorf("billing: server reconcile: dedupe: %w", err))
 		}
 	}
-
 	if targetServerID.Valid {
 		out.serverAfter, err = resolveServerTierTx(ctx, tx, targetServerID.UUID)
 		if err != nil {
@@ -300,11 +328,11 @@ func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, s
 	}
 
 	out.changed = !foundExisting ||
-		existingTier != tier ||
-		existingStatus != status ||
-		existingCancelAtEnd != sub.CancelAtPeriodEnd ||
-		!existingPeriodEnd.Valid ||
-		!existingPeriodEnd.Time.Equal(periodEnd)
+		existing.tier != tier ||
+		existing.status != status ||
+		existing.cancelAtEnd != sub.CancelAtPeriodEnd ||
+		!existing.periodEnd.Valid ||
+		!existing.periodEnd.Time.Equal(periodEnd)
 
 	if err := tx.Commit(); err != nil {
 		return reconcileOutcome{}, withStage(stageCommit, fmt.Errorf("billing: server reconcile: commit: %w", err))

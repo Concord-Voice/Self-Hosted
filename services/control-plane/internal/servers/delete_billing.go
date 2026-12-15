@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-func clearDeletedServerSubscriptionsTx(ctx context.Context, tx *sql.Tx, serverID string) error {
+func clearDeletedServerSubscriptionsTx(ctx context.Context, tx *sql.Tx, serverID string) (retErr error) {
 	rows, err := tx.QueryContext(ctx, `
 		UPDATE server_subscriptions
 		SET server_id = NULL,
@@ -17,8 +17,13 @@ func clearDeletedServerSubscriptionsTx(ctx context.Context, tx *sql.Tx, serverID
 	if err != nil {
 		return fmt.Errorf("clear deleted server subscriptions: %w", err)
 	}
+	rowsClosed := false
 	defer func() {
-		_ = rows.Close()
+		if !rowsClosed {
+			if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+				retErr = fmt.Errorf("close cleared server subscriptions: %w", closeErr)
+			}
+		}
 	}()
 
 	var toCancel []string
@@ -36,6 +41,7 @@ func clearDeletedServerSubscriptionsTx(ctx context.Context, tx *sql.Tx, serverID
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("iterate cleared server subscriptions: %w", err)
 	}
+	rowsClosed = true
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("close cleared server subscriptions: %w", err)
 	}
