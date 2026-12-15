@@ -799,12 +799,7 @@ func (h *Handler) respondExistingSSO(c *gin.Context, info *UserInfo) {
 		if len(recoveryOnly) > 0 {
 			resp["recovery_only_methods"] = recoveryOnly
 		}
-		if webauthnOptions != nil {
-			resp["webauthn_options"] = webauthnOptions
-		}
-		if phoneOffer != nil {
-			resp["phone_mfa"] = phoneOffer
-		}
+		addMFAChallengeOptions(resp, webauthnOptions, phoneOffer)
 		if method := h.deps.AuthHandler.ChallengeDefaultMethod(ctx, userID, methods); method != "" {
 			resp["default_method"] = method
 		}
@@ -1179,12 +1174,7 @@ func (h *Handler) CompleteLink(c *gin.Context) {
 		if method := h.deps.AuthHandler.ChallengeDefaultMethod(ctx, info.TargetUserID, challenge.Methods); method != "" {
 			body["default_method"] = method
 		}
-		if challenge.WebAuthnOptions != nil {
-			body["webauthn_options"] = challenge.WebAuthnOptions
-		}
-		if challenge.Phone != nil {
-			body["phone_mfa"] = challenge.Phone
-		}
+		addMFAChallengeOptions(body, challenge.WebAuthnOptions, challenge.Phone)
 		c.JSON(http.StatusOK, body)
 		return
 	}
@@ -1205,4 +1195,13 @@ func (h *Handler) CompleteLink(c *gin.Context) {
 		"session_id":    sessionID,
 		"remember_me":   true,
 	})
+}
+
+func addMFAChallengeOptions(body gin.H, webauthnOptions any, phone *auth.PhoneMFAOffer) {
+	if webauthnOptions != nil {
+		body["webauthn_options"] = webauthnOptions
+	}
+	if phone != nil {
+		body["phone_mfa"] = phone
+	}
 }

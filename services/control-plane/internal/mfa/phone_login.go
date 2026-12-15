@@ -63,6 +63,10 @@ func (h *Handler) PhoneChallengeSend(c *gin.Context) {
 		h.writePhoneChallengeStartError(c, err)
 		return
 	}
+	writePhoneChallengeReceipt(c, claims, operation)
+}
+
+func writePhoneChallengeReceipt(c *gin.Context, claims *ChallengeClaims, operation PhoneOperation) {
 	expiresAt := operation.ExpiresAt
 	if claims.ExpiresAt != nil && claims.ExpiresAt.Before(expiresAt) {
 		expiresAt = claims.ExpiresAt.Time

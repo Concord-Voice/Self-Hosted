@@ -3378,6 +3378,29 @@ func hasEmailOrSms(methods []string) bool {
 	return false
 }
 
+// syncRecoveryOnlyPhoneTx runs under the account lock before reserving the
+// phone for recovery. It writes the failure response if the update must stop.
+func (h *Handler) syncRecoveryOnlyPhoneTx(c *gin.Context, tx *sql.Tx, userID string, delivery emailSmsState) bool {
+	ctx := c.Request.Context()
+	eligible, err := h.phone.FactorEligibleTx(ctx, tx, userID)
+	if err != nil {
+		h.log.Error("Failed to read phone MFA eligibility for recovery-only update", "error", err, "user_id", userID)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationUnavailable})
+		return false
+	}
+	if !eligible {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "A verified phone MFA method is required"})
+		return false
+	}
+	// Rebuild from the locked account before checking the last sign-in
+	// method. A stale listing can both hide and invent an authenticator.
+	if err := h.syncMFAFlagsTx(ctx, tx, userID, delivery); err != nil {
+		h.failMFAFactorWrite(c, "Failed to sync MFA flags for phone recovery policy", errMsgFailedUpdateSettings, err)
+		return false
+	}
+	return true
+}
+
 // SetRecoveryOnly updates which MFA methods are restricted to account recovery only.
 // Recovery-only methods can verify identity for recovery flows but are excluded from
 // sign-in MFA challenges — like a spare key that unlocks the door but doesn't start
@@ -3425,23 +3448,8 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch MFA status"})
 		return
 	}
-	if restrictPhone {
-		eligible, err := h.phone.FactorEligibleTx(ctx, tx, userID)
-		if err != nil {
-			h.log.Error("Failed to read phone MFA eligibility for recovery-only update", "error", err, "user_id", userID)
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationUnavailable})
-			return
-		}
-		if !eligible {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "A verified phone MFA method is required"})
-			return
-		}
-		// Rebuild from the locked account before checking the last sign-in
-		// method. A stale listing can both hide and invent an authenticator.
-		if err := h.syncMFAFlagsTx(ctx, tx, userID, delivery); err != nil {
-			h.failMFAFactorWrite(c, "Failed to sync MFA flags for phone recovery policy", errMsgFailedUpdateSettings, err)
-			return
-		}
+	if restrictPhone && !h.syncRecoveryOnlyPhoneTx(c, tx, userID, delivery) {
+		return
 	}
 	var enabledMethods []string
 	err = tx.QueryRowContext(ctx, `SELECT mfa_methods FROM users WHERE id=$1`, userID).Scan(pq.Array(&enabledMethods))
