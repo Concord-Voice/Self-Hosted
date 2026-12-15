@@ -32,6 +32,7 @@ case "$FILE_PATH" in
       [ -n "$REPO_ROOT" ] && [ "$d" != "$REPO_ROOT" ] && [ "$d" != "/" ] || break
       d="$(dirname "$d")"
     done ;;
+  *) ;;
 esac
 if [[ "$FILE_PATH" =~ \.go$ ]]; then
   command -v goimports >/dev/null 2>&1 && goimports -w "$FILE_PATH" 2>/dev/null

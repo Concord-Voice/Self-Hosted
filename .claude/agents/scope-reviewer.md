@@ -33,7 +33,8 @@ direction.
   package does. (Check `package.json` / `go.mod` before claiming it's new.)
 - A helper/wrapper with one call site that adds indirection, not meaning.
 - Defensive code for a state the type system or a schema already guarantees —
-  the exact class `.claude/rules/tests.md` calls structurally unreachable.
+  the class the repo's test rule file, if it has one, calls structurally
+  unreachable.
 - A new file where an existing one had an obvious home.
 
 **2. Did this PR build more than its issue asked for?** Read the linked issue

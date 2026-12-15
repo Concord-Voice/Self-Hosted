@@ -40,7 +40,7 @@ Use one only when its own preflight passes. When it is missing or fails (for exa
 
 Every agent file pins `model:` and `effort:`. That pinning is a **cost and
 capability contract**, not a default to be overridden at dispatch. **Do NOT pass
-a `model` override to `Agent`/`agent()` — there is no longer any exception.** The
+a `model` override to `Agent`/`agent()` — there is no exception.** The
 orchestrator's own model is the dynamic piece; the fleet is fixed.
 Passing a role file's own pinned model to the general-purpose fallback in
 § Native dispatch is not an override: it restores the pin the host failed to load.
@@ -50,11 +50,8 @@ Cross-vendor mirrors preserve those source pins and translate them through
 role override: `@red-team` uses `gpt-6-sol`. This is profile generation, not a
 dispatch-time model choice.
 
-The former exception ("a producer working an auth/crypto/RBAC path may be
-escalated when the task prompt says so") is **retired**. It was the last surviving
-path by which an orchestrator could choose a subagent's model. Where a repo needs
-an escalation path, it selects a **different agent**, not a different model for
-the same agent — see § Escalation (E1-E4) below.
+Where a repo needs an escalation path, it selects a **different agent**, not a
+different model for the same agent — see § Escalation (E1-E4) below.
 
 That distinction matters against per-agent `model` / `effort` pinning: choosing an escalation agent over
 `@backend-developer` is *agent selection*, which the dispatch tables have always
@@ -93,14 +90,6 @@ finished in 5 tool calls. Effort tier compounds this — an `xhigh` agent explor
 harder per turn, so it exhausts a budget faster than a `high` agent on identical
 work. Size the pin against the agent's effort, not just its role.
 
-Founding incident: five runs across four agents (`architect` ×2,
-`docs-reviewer`, `security-reviewer`, `code-reviewer`) terminated on exactly
-their pinned cap and returned only narration; three were Phase-8 reviewers on
-live PRs whose findings were silently discarded. A follow-up re-review confirmed
-the sizing empirically: `security-reviewer` used 11/25 and `docs-reviewer` 10/25,
-while `code-reviewer` — then the only `xhigh` agent pinned below 30 — exhausted 20/20
-on the same diff and was raised to 30. Its effort was later lowered to `high`.
-
 ---
 
 ## Escalation (E1-E4)
@@ -111,9 +100,10 @@ defines a repo-local escalation agent: a higher-pinned agent that owns both the
 backend and frontend producer surfaces. A repo names it in `.claude/repo-config.json`
 as `.agents.escalation` (read it with `rc_get '.agents.escalation' ''`): a bare
 agent name, no `@`, resolving to `.claude/agents/<name>.md`. If that file does not
-exist, treat the key as unset and say so in the dispatch line. The producers shipped here pin Opus and no
-escalation agent ships, so with the key unset these criteria select no agent: when
-one fires, record it and surface the task to the developer instead (an E4 bounce is
+exist, treat the key as unset and say so in the dispatch line. Producer pins and the
+escalation agent are repo-configurable: read the producer agent files and `.agents.escalation`
+rather than assuming either. With `.agents.escalation` unset, these criteria select no agent:
+when one fires, record it and surface the task to the developer instead (an E4 bounce is
 the common case). Where a repo does define one, it is the escalation target
 wherever a producer agent is dispatched — Phase 3 (execute), Phase 4
 (validate/remediate), Phase 6 (CI-failure remediation), and Phase 8 (review-fix
@@ -192,7 +182,7 @@ Phase-8 findings into Phase-2 planning. Feed it into the spec, not just the log.
 
 Phase 2 is the **design panel**. Dispatch is fan-out-then-synthesize, and its
 trusted project-only implementation is the `design-panel` Workflow with `inputTrust: "trusted-project"` (see § Workflow
-realization). Each seat follows [Native dispatch](#native-dispatch).
+realization). Each seat follows [Native dispatch](#native-dispatch). Paths below are placeholders; the repo's `.claude/repo-config.json` rows are authoritative. (`.agents.design_rows[]`)
 
 | Condition (any match) | Agent | Stage |
 |---|---|---|
@@ -225,6 +215,8 @@ Dispatch is per plan-task, decided by the `/dev-lifecycle` D1–D6 criteria. Thi
 table answers *which agent* once D1–D5 have answered *whether to dispatch*.
 Above the D6 breadth threshold (>~15 units or >~10 files), author a Workflow that
 fans these agents out instead of hand-dispatching a handful.
+
+Paths below are placeholders; the repo's `.claude/repo-config.json` rows are authoritative. (`.agents.producer_rows[]`, `.migrations.dir`)
 
 **Rows are evaluated MOST-SPECIFIC FIRST, and the first match wins.** The paths
 overlap by construction — a migration lives under `src/backend/**` (adjust to your

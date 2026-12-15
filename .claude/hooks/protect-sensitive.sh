@@ -1,6 +1,7 @@
 #!/bin/bash
 # protect-sensitive.sh — PreToolUse hook for Edit|Write AND Bash. Blocks (exit 2)
-# edits to security-critical files unless authorized via the per-branch marker file.
+# edits to security-critical files unless authorized via the per-branch marker file, which
+# lives under ~/.claude/hook-bypass/ (see bypass_marker_path), never in the repository.
 # Protected regexes come from .claude/repo-config.json (.hooks.protected_patterns[]);
 # absent/empty => nothing blocked (the global deny-list still covers .env/.ssh).
 #
@@ -30,11 +31,12 @@
 # subject a second time with a leading `/` attached; see the comment there for
 # why BOTH forms are tested and never the rooted one alone.
 #
-# KNOWN LIMITATION, deliberately not "fixed": a branch whose NAME matches a
-# protected pattern cannot write its own bypass marker, because the marker's
-# filename contains the branch name. Exempting the marker directory would let an
-# agent self-authorize, which is worse than the inconvenience. It fails closed;
-# the developer creates the marker, or the branch is renamed.
+# MARKERS LIVE OUTSIDE THE REPOSITORY. A marker in the checkout could arrive in a
+# pull request (committed, symlinked, or in another letter or Unicode form of the
+# name), so the hook reads only ~/.claude/hook-bypass/<repo-key>/<branch-key>.txt.
+# When protected_patterns lists `(^|/)\.claude/hook-bypass/`, the agent cannot write
+# a marker either: the developer creates it in their own terminal. Exempting the
+# marker directory would let an agent self-authorize.
 #
 # KNOWN GAPS, recognised and deliberately NOT closed. Coverage was frozen after
 # 43 review rounds because each widening of this denylist created new adjacent
@@ -72,6 +74,57 @@
 # Widening any of these is fine. Doing it WITHOUT a regression test that fails
 # with only that change reverted is what this file has repeatedly punished.
 set -o pipefail
+
+# bypass_marker_path <canonical project root> — prints this branch's marker path:
+#   $HOME/.claude/hook-bypass/<repo-key>/<branch-key>.txt
+# <repo-key> is the root without its leading "/", with "_" written as "_u", a space as "_w"
+# and "/" as "__". The encoding is one-to-one, so two roots never share a key; a root with any
+# other character gets no marker. <branch-key> is the current branch encoded the same way
+# ("_" as "_u", then "/" as "__"); a branch with a character outside [A-Za-z0-9._/-] gets none.
+bypass_marker_path() {
+  local root="$1" branch branch_key repo_key root_ok='^[A-Za-z0-9._ /-]+$'
+  [[ "$root" == /?* && "${HOME%/}" == /?* ]] || return 1
+  branch=$(git branch --show-current 2>/dev/null) || return 1
+  [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+  branch_key="${branch//_/_u}"; branch_key="${branch_key//\//__}"
+  repo_key="${root#/}"
+  [[ "$repo_key" =~ $root_ok ]] || return 1
+  repo_key="${repo_key//_/_u}"; repo_key="${repo_key// /_w}"; repo_key="${repo_key//\//__}"
+  printf '%s/.claude/hook-bypass/%s/%s.txt\n' "${HOME%/}" "$repo_key" "$branch_key"
+}
+
+# marker_trusted <path> — the marker and every directory from ~/.claude down to it must be
+# real (no symlink) and owned by this user.
+marker_trusted() {
+  local p="$1" home="${HOME%/}" d f exact=""
+  [[ -f "$p" && ! -L "$p" && -O "$p" ]] || return 1
+  # A second hard link elsewhere is another name for the marker that no folder check sees.
+  [[ -n "$(find "$p" -maxdepth 0 -links 1 2>/dev/null)" ]] || return 1
+  # On-disk names must be exactly the expected ones. A case-insensitive filesystem opens
+  # ~/.claude/Hook-Bypass (or a name that case-folds to it) as ~/.claude/hook-bypass, and the
+  # agent may have created that folder under a spelling the write guard did not recognise.
+  d=$(cd -P -- "${p%/*}" 2>/dev/null && /bin/pwd -P) || return 1
+  f=$(cd -P -- "$home" 2>/dev/null && /bin/pwd -P) || return 1
+  f="$f${p#"$home"}"
+  [[ "$d" == "${f%/*}" ]] || return 1
+  for f in "$d"/*; do [[ "${f##*/}" == "${p##*/}" ]] && exact=1; done
+  [[ -n "$exact" ]] || return 1
+  p=$(dirname "$p")
+  while [[ "$p" == "$home"/?* ]]; do
+    [[ -d "$p" && ! -L "$p" && -O "$p" ]] || return 1
+    p=$(dirname "$p")
+  done
+  [[ "$p" == "$home" ]]
+}
+
+# `protect-sensitive.sh --marker-path [project-dir]` prints the marker path for the current
+# branch. Pass the directory Claude Code was opened in when it is not the checkout root.
+if [[ "${1:-}" == --marker-path ]]; then
+  MP_ROOT="${2:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null)}}"
+  MP_ROOT=$(cd "$MP_ROOT" 2>/dev/null && pwd -P) && bypass_marker_path "$MP_ROOT" && exit 0
+  echo "No marker path: no project directory, a project path with characters outside [A-Za-z0-9._ /-], no named branch, or a branch name with characters outside [A-Za-z0-9._/-]." >&2
+  exit 1
+fi
 # A hook that outlives the harness timeout is skipped, which fails OPEN, and the
 # Bash walk below grows with the number of segments. So the work runs under its own
 # 20s deadline (the hook timeout is 30s) and running out of time blocks.
@@ -126,9 +179,73 @@ REPO_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || 
 REPO_REAL=""
 [ -n "$REPO_ROOT" ] && REPO_REAL=$(cd "$REPO_ROOT" 2>/dev/null && pwd -P)
 RC_FILE="${REPO_ROOT:+$REPO_ROOT/}.claude/repo-config.json"; [ -f "$RC_FILE" ] || RC_FILE=".claude/repo-config.json"
-# No patterns means nothing is protected, so skip the walk instead of paying for it
-# on every Bash call. A marker can only widen what is allowed, so it does not matter here.
-[[ -n "$(jq -r '.hooks.protected_patterns[]? // empty' "$RC_FILE" 2>/dev/null)" ]] || exit 0
+# Protected patterns are the UNION of the working-tree and default-branch configs: a pull
+# request can add protection in its own checkout but cannot remove what the default branch
+# protects. Without the helper or a default branch, the working tree alone applies.
+# shellcheck source=default-branch-config.sh
+. "$(dirname "$0")/default-branch-config.sh" 2>/dev/null
+RC_DEFAULT=""
+declare -F rc_default_config >/dev/null && RC_DEFAULT=$(rc_default_config "$REPO_ROOT") || RC_DEFAULT=""
+PROTECTED_PATTERNS=$( { [[ -f "$RC_FILE" ]] && jq -r '.hooks.protected_patterns[]? // empty' "$RC_FILE"
+  [[ -n "$RC_DEFAULT" ]] && jq -r '.hooks.protected_patterns[]? // empty' <<<"$RC_DEFAULT"; } 2>/dev/null | awk 'NF && !seen[$0]++')
+# No patterns means nothing is protected, so the exit below skips the walk instead of paying
+# for it on every Bash call. The file-tool backstop for the marker folder runs before that
+# exit; shell commands are not guarded (hooks README, "protect-sensitive.sh -- marker file";
+# threat model 4).
+# File tools: the settings' Edit(~/.claude/hook-bypass/**) deny rule is the guard for the
+# marker folder. This backstop catches what a literal rule can miss: another letter case on a
+# case-insensitive disk, "..", or symlinks. The last component's link chain is followed to its
+# end, and every hop's deepest existing folder is resolved; a path component named hook-bypass
+# anywhere along the way is refused. A dangling link on the way (which the walk cannot resolve)
+# or a chain past 40 hops is refused outright. It runs before the no-patterns exit. Shell
+# commands are not parsed for markers.
+mk_block() {
+  echo "BLOCKED: Editing the bypass-marker folder ~/.claude/hook-bypass ($1): $FILE_PATH. Write markers yourself, in your own terminal." >&2
+  exit 2
+}
+# mk_lex <absolute path> -- the path with "." and ".." removed as text, the way a tool that
+# tidies a path before opening it reads it.
+mk_lex() {
+  local rest="${1#/}" out="" c
+  while [[ -n "$rest" ]]; do
+    c="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+    case "$c" in
+      "" | .) ;;
+      ..) out="${out%/*}" ;;
+      *) out+="/$c" ;;
+    esac
+  done
+  printf '%s' "${out:-/}"
+}
+if [[ -n "$FILE_PATH" ]]; then
+  mk_abs="$FILE_PATH"; [[ "$mk_abs" == /* ]] || mk_abs="${REPO_ROOT:-$PWD}/$mk_abs"
+  mk_seen=""
+  # Both readings: ".." applied by the kernel after any link, and ".." tidied as text first.
+  for mk_p in "$mk_abs" "$(mk_lex "$mk_abs")"; do
+    mk_hops=0
+    while :; do
+      mk_d="${mk_p%/*}"
+      while [[ -n "$mk_d" && ! -d "$mk_d" ]]; do
+        [[ -L "$mk_d" ]] && mk_block "dangling link on the path"
+        mk_d="${mk_d%/*}"
+      done
+      mk_seen+="$mk_p"$'\n'"$(cd -P -- "${mk_d:-/}" 2>/dev/null && /bin/pwd -P)"$'\n'
+      if [[ ! -L "$mk_p" ]]; then
+        # A file with a second hard link may be a marker under another name: no path check
+        # sees where its other name lives, so writes to any hard-linked file are refused.
+        [[ -f "$mk_p" && -z "$(find "$mk_p" -maxdepth 0 -links 1 2>/dev/null)" ]] && mk_block "hard-linked file, which may be a marker"
+        break
+      fi
+      mk_hops=$((mk_hops + 1)); (( mk_hops <= 40 )) || mk_block "link chain too long"
+      mk_t=$(readlink -- "$mk_p") || mk_block "unreadable link"
+      [[ "$mk_t" == /* ]] || mk_t="${mk_p%/*}/$mk_t"
+      mk_p="$mk_t"
+    done
+  done
+  printf '%s' "$mk_seen" | tr '[:upper:]' '[:lower:]' | grep -qE '(^|/)hook-bypass(/|$)' && mk_block "or a path into it"
+fi
+[[ -n "$PROTECTED_PATTERNS" ]] || exit 0
 
 # list_descendants <repo-relative-dir> — what a recursive delete of it would take.
 #
@@ -158,8 +275,8 @@ list_descendants() {
   # The walk is skipped when git positively reports IGNORED. This is a DELIBERATE
   # fail-open, kept after being removed and measured, not an oversight:
   #
-  #   rm -rf client/desktop/node_modules  ->  @types/node/crypto.d.ts   (/crypto)
-  #   rm -rf client/desktop/dist          ->  dist/preload/preload.js.map (/preload/)
+  #   rm -rf app/node_modules            ->  @types/node/crypto.d.ts   (/crypto)
+  #   rm -rf app/dist                    ->  dist/preload/preload.js.map (/preload/)
   #
   # Under patterns that name a component rather than a full path -- which is what the
   # consuming repo actually configures -- VENDORED and GENERATED files match the same
@@ -354,21 +471,16 @@ norm_path() {
 # marker_allows <path> — 0 if the per-branch marker lists it. Shared by both
 # modes, so an authorization granted for a path holds however the write is spelled.
 marker_allows() {
-  local target="$1" branch branch_safe marker rel ap
-  branch=$(git branch --show-current 2>/dev/null || true)
-  [ -n "$branch" ] || return 1
-  branch_safe="${branch//\//__}"
-  [[ "$branch_safe" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
-  marker="${REPO_ROOT:+$REPO_ROOT/}.claude/state/hook-bypass/${branch_safe}.txt"
-  [ -f "$marker" ] && [ ! -L "$marker" ] \
-    && [ "$(wc -c < "$marker" 2>/dev/null || echo 0)" -le 16384 ] || return 1
+  local target="$1" marker rel ap
+  marker=$(bypass_marker_path "$REPO_REAL") || return 1
+  marker_trusted "$marker" && [[ "$(wc -c < "$marker" 2>/dev/null || echo 0)" -le 16384 ]] || return 1
   rel="$target"
   [ -n "$REPO_ROOT" ] && [[ "$target" = "$REPO_ROOT"/* ]] && rel="${target#"$REPO_ROOT"/}"
   while IFS= read -r ap || [ -n "$ap" ]; do
     [[ "$ap" =~ ^[[:space:]]*# ]] && continue; [ -z "$ap" ] && continue
     [[ "$ap" == /* ]] && continue; [[ "$ap" =~ (^|/)\.\.(/|$) ]] && continue
     if [ "$rel" = "$ap" ]; then
-      echo "ALLOWED: $target (marker ${branch_safe}.txt, branch $branch)" >&2; return 0
+      echo "ALLOWED: $target (marker $marker)" >&2; return 0
     fi
   done < "$marker"
   return 1
@@ -401,7 +513,7 @@ MATCHED_PATTERN=""
 matches_protected() {
   local subject="$1" pattern rc rooted
   MATCHED_PATTERN=""
-  [ -f "$RC_FILE" ] || return 1
+  [[ -n "$PROTECTED_PATTERNS" ]] || return 1
   # Empty when the subject is already absolute, which is the flag the loop reads.
   case "$subject" in
       /*) rooted="" ;; *) rooted="/$subject" ;;
@@ -419,7 +531,7 @@ matches_protected() {
     elif [ "$rc" -eq 0 ]; then
       MATCHED_PATTERN="$pattern"; return 0
     fi
-  done < <(jq -r '.hooks.protected_patterns[]? // empty' "$RC_FILE" 2>/dev/null)
+  done <<< "$PROTECTED_PATTERNS"
   return 1
 }
 
@@ -934,7 +1046,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     | grep -vE "^[[:space:]]*${GIT_GLOBAL}clean([[:space:]]+-[^[:space:]]*)*[[:space:]]+-[a-zA-Z]*n" \
     | grep -vE '^[[:space:]]*unzip[^;&|]*[[:space:]]-[a-zA-Z]*[ltvzpc]' \
     | grep -vE '^[[:space:]]*(tar|bsdtar|gtar)[^;&|]*([[:space:]]-[a-zA-Z]*O|[[:space:]]--to-stdout)' || true)
-  if [ -n "$(jq -r '.hooks.protected_patterns[]? // empty' "$RC_FILE" 2>/dev/null)" ] \
+  if [[ -n "$PROTECTED_PATTERNS" ]] \
      && { printf '%s' "$OPAQUE" | grep -qE "^[[:space:]]*${GIT_GLOBAL}(apply|am)([[:space:]]|$)|^[[:space:]]*${GIT_GLOBAL}stash[[:space:]]+(apply|pop)([[:space:]]|$)|^[[:space:]]*patch([[:space:]]|$)|^[[:space:]]*${GIT_GLOBAL}clean([[:space:]]+-[^[:space:]]+)*[[:space:]]+(-[^[:space:]-]*f[^[:space:]]*|--force)([[:space:]]+-[^[:space:]]+)*[[:space:]]*\$" \
      || printf '%s' "$OPAQUE" | grep -qE "^[[:space:]]*(tar|bsdtar|gtar)([[:space:]]+-[^[:space:]]*)*[[:space:]]+(-[a-zA-Z]*x|--extract|--get)|^[[:space:]]*(tar|bsdtar|gtar)[[:space:]]+-?[a-zA-Z]*x[a-zA-Z]*([[:space:]]|\$)|^[[:space:]]*unzip([[:space:]]|\$)" \
      || printf '%s' "$OPAQUE" | grep -qE "^[[:space:]]*${GIT_GLOBAL}(restore|checkout)([[:space:]][^;&|]*)?(stash@\{|refs/stash([^/A-Za-z0-9_-]|\$))" \
@@ -1948,7 +2060,20 @@ fi
 # ── Edit|Write mode (the complete path) ──────────────────────────────────────
 [ -z "$FILE_PATH" ] && exit 0
 marker_allows "$FILE_PATH" && exit 0
-# Skip non-executable Claude metadata (names may contain security terms).
-if [[ "$FILE_PATH" =~ /\.claude/(agents|skills|rules)/ ]] || [[ "$FILE_PATH" =~ ^\.claude/(agents|skills|rules)/ ]]; then exit 0; fi
+# Skip non-executable Claude metadata (names may contain security terms) -- judged on where
+# the write lands, so neither ".." nor a symlink under .claude/skills reaches a protected
+# file through it. Only the project's own folders and the user's count. The deepest folder
+# that exists is resolved; the rest (a new skill folder) may not hold "..".
+meta_abs="$FILE_PATH"; [[ "$meta_abs" == /* ]] || meta_abs="${REPO_ROOT:-$PWD}/$meta_abs"
+meta_d="${meta_abs%/*}"; meta_tail="${meta_abs##*/}"
+while [[ -n "$meta_d" && ! -d "$meta_d" && ! -L "$meta_d" ]]; do
+  meta_tail="${meta_d##*/}/$meta_tail"; meta_d="${meta_d%/*}"
+done
+if [[ ! -L "$meta_abs" && "/$meta_tail/" != */../* ]] \
+   && meta_d=$(cd -P -- "${meta_d:-/}" 2>/dev/null && /bin/pwd -P); then
+  for meta_root in "${REPO_REAL:-}" "$(cd -P -- "${HOME%/}" 2>/dev/null && /bin/pwd -P)"; do
+    [[ -n "$meta_root" && "${meta_d%/}/$meta_tail" =~ ^"$meta_root"/\.claude/(agents|skills|rules)/ ]] && exit 0
+  done
+fi
 check_or_die "$FILE_PATH" "Editing security-critical file: $FILE_PATH"
 exit 0

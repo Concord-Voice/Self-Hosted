@@ -30,14 +30,15 @@ and rules below are org-wide.
 - *(Each repo defines its own `release: <stage|version>`. No codename labels — codename↔version mapping, if any, lives in that repo's CLAUDE.md.)*
 
 ## `risk:` — additive when relevant (org-generic, all kept)
-- `risk: security` · `risk: privacy` · `risk: release-gate` · `risk: breaking-change` · `risk: data-loss`
+- `risk: security` · `risk: privacy` · `risk: release-gate` · `risk: breaking-change` · `risk: data-loss` · `risk: hotfix`
+- `risk: hotfix` marks a PR whose merge triggers a release (see the repo's release docs, for example `docs/release.md`).
 - *(OWASP category goes in the issue body's `## Security Considerations`, not a label.)*
 
 ## `routine:` — additive, marks auto-generated issues (namespace kept; values per-repo)
 ## `workflow-validation:` — automation control, NOT triage (namespace kept; values per-repo; auto-applied by a labeler)
 
 ## Maintenance
-A drift hook (`scripts/check-label-references.sh`, per-repo) greps that every
+A repo may add a drift check that greps that every
 `` `<namespace>: <value>` `` referenced in skills/rules exists in this file. The
 namespace set is `repo-config.json` `.labels.namespaces` (default:
 `type area domain release risk routine workflow-validation`).

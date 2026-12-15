@@ -1,6 +1,6 @@
 # SonarQube False Positive Register
 
-> **Split from the Concord-Voice-Alpha register at the repo split (Alpha @771eb3c).** The Legacy section keeps the 26 entries that concern code now in this repo, as decided in Alpha. New decisions for this repo go under Post-migration.
+> **Split from the pre-split repository's register at the repo split (@771eb3c).** The Legacy section keeps the 26 entries that concern code now in this repo, as decided in Alpha. New decisions for this repo go under Post-migration.
 
 | Field          | Value      |
 |----------------|------------|
@@ -62,7 +62,7 @@ across a few hundred PRs rather than audited as a batch. Treat the pre-2026-04-1
 markings as resolved by that incremental work — this register simply does not carry
 their reasoning.
 
-## Legacy (Concord-Voice-Alpha, before the repo split)
+## Legacy (before the repo split)
 
 ### Section 1 — Rule-Calibration Notes
 

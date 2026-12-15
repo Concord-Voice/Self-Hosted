@@ -1,3 +1,14 @@
+---
+description: Version-epic tracking rules; loads when release or issue-tracking files are read
+paths:
+  - ".github/**"
+  - "**/CHANGELOG.md"
+  - "docs/release*.md"
+  - ".claude/skills/issue-creation/**"
+  - ".claude/skills/phase-status/**"
+  - ".claude/skills/dev-lifecycle/**"
+---
+
 # Release-Tracking Epic Rules
 
 Path-scoped discipline for version-epic issues. This file is the load-bearing summary of the org-wide release tracking method.
