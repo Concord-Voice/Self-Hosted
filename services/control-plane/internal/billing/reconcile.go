@@ -168,6 +168,12 @@ type reconcileOutcome struct {
 
 	// seats is what the seat transitions owe after the commit (PR-5).
 	seats seatOutcome
+
+	// Server-axis fields when Reconcile handled a server_subscriptions row.
+	isServer     bool
+	serverID     uuid.UUID
+	serverBefore string
+	serverAfter  string
 }
 
 // Reconcile fetches subID from Stripe under its advisory lock and writes the
@@ -188,6 +194,20 @@ func (s *Service) Reconcile(ctx context.Context, subID, eventID, eventType strin
 	out, err := s.reconcileLocked(ctx, conn, subID, eventID, eventType)
 	if err != nil {
 		return false, err
+	}
+	if out.isServer {
+		s.Log.Info("billing: server subscription reconciled",
+			logKeySubID, subID,
+			"server_id", out.serverID.String(),
+			"status_before", out.statusBefore,
+			"status_after", out.statusAfter,
+			"tier_before", out.serverBefore,
+			"tier_after", out.serverAfter,
+			"changed", out.changed)
+		if out.serverID != uuid.Nil && (out.changed || out.serverBefore != out.serverAfter) {
+			s.pushServerTier(ctx, subID, out.serverID, out.serverBefore, out.serverAfter)
+		}
+		return out.changed, nil
 	}
 	s.Log.Info("billing: subscription reconciled",
 		logKeySubID, subID,
@@ -220,7 +240,21 @@ func (s *Service) pushTier(ctx context.Context, subID string, userID uuid.UUID, 
 // reconcileLocked fetches and commits under the advisory key Reconcile holds
 // through the subsequent tier notifications.
 func (s *Service) reconcileLocked(ctx context.Context, conn *sql.Conn, subID, eventID, eventType string) (reconcileOutcome, error) {
-	fields, metadata, err := s.fetchSubscription(ctx, subID)
+	params := &stripe.SubscriptionRetrieveParams{}
+	params.AddExpand("items.data.price")
+	params.AddExpand("discounts")
+	sub, err := s.Stripe.V1Subscriptions.Retrieve(ctx, subID, params)
+	if err != nil {
+		if isResourceMissing(err) {
+			s.Log.Error("billing: subscription is missing in Stripe; nothing written", logKeySubID, subID)
+			return reconcileOutcome{}, fmt.Errorf("%w: subscription missing in Stripe", ErrUnactionable)
+		}
+		return reconcileOutcome{}, withStage(stageFetchSub, fmt.Errorf("billing: reconcile: retrieve subscription: %w", err))
+	}
+	if isServerSubscription(sub) {
+		return s.writeServerSubscription(ctx, conn, sub, eventID, eventType)
+	}
+	fields, metadata, err := s.classifyFetchedSubscription(ctx, subID, params, sub)
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
@@ -308,6 +342,10 @@ func (s *Service) fetchSubscription(ctx context.Context, subID string) (rowField
 		}
 		return rowFields{}, nil, withStage(stageFetchSub, fmt.Errorf("billing: reconcile: retrieve subscription: %w", err))
 	}
+	return s.classifyFetchedSubscription(ctx, subID, params, sub)
+}
+
+func (s *Service) classifyFetchedSubscription(ctx context.Context, subID string, params *stripe.SubscriptionRetrieveParams, sub *stripe.Subscription) (rowFields, map[string]string, error) {
 	fields, err := classify(sub)
 	if err != nil {
 		s.Log.Error("billing: subscription has no current period end; nothing written", logKeySubID, subID)

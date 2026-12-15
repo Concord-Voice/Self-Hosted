@@ -39,10 +39,9 @@ var errPriceUnavailable = errors.New("billing: catalog price unavailable")
 // errUnknownPlan means the plan and interval name nothing Concord sells.
 var errUnknownPlan = errors.New("billing: unknown plan or interval")
 
-// findOffer returns the catalog entry (bootstrap's catalogPrices, the one
-// table of what Concord sells) for plan and interval.
+// findOffer returns the personal catalog entry (personalCatalogPrices) for plan and interval.
 func findOffer(plan, interval string) (catalogPrice, bool) {
-	for _, o := range catalogPrices {
+	for _, o := range personalCatalogPrices {
 		if o.plan == plan && string(o.interval) == interval {
 			return o, true
 		}
@@ -141,23 +140,23 @@ func (s *Service) resolvePrice(ctx context.Context, plan, interval string) (*str
 	return p, nil
 }
 
-// catalog returns all four verified prices, from the cache when fresh. Any
+// catalog returns all four verified personal prices, from the cache when fresh. Any
 // price missing or mismatched fails the whole catalog: /plans never shows a
-// partial one. Entries keep catalogPrices' order.
+// partial one. Entries keep personalCatalogPrices' order.
 func (s *Service) catalog(ctx context.Context) ([]sellablePrice, error) {
 	if prices, ok := s.catalogCache.get(s.now()); ok {
 		return prices, nil
 	}
-	keys := make([]string, 0, len(catalogPrices))
-	for _, o := range catalogPrices {
+	keys := make([]string, 0, len(personalCatalogPrices))
+	for _, o := range personalCatalogPrices {
 		keys = append(keys, o.lookupKey)
 	}
 	found, err := s.listActivePrices(ctx, keys)
 	if err != nil {
 		return nil, err
 	}
-	prices := make([]sellablePrice, 0, len(catalogPrices))
-	for _, o := range catalogPrices {
+	prices := make([]sellablePrice, 0, len(personalCatalogPrices))
+	for _, o := range personalCatalogPrices {
 		p := found[o.lookupKey]
 		if err := verifyPrice(o, p); err != nil {
 			return nil, err

@@ -131,6 +131,9 @@ type FeaturesInfo struct {
 	// Whether server tags (#2477) are supported on this build. Always true;
 	// NOT omitempty, matching sibling feature capability booleans.
 	ServerTagsSupported bool `json:"serverTagsSupported"`
+	// LinkPreviewPolicySync means this server supports the independent policy
+	// record and password-rotation guard as one complete contract.
+	LinkPreviewPolicySync bool `json:"linkPreviewPolicySync"`
 }
 
 // Response is the payload for GET /api/v1/server/capabilities. The schema is
@@ -204,6 +207,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			ExpirationPinnedPolicySupported: true,
 			MFAEnforcedDangerousActions:     h.mfaEnforcedDangerousActions,
 			ServerTagsSupported:             true,
+			LinkPreviewPolicySync:           true,
 		},
 		PolicyVersion: policyVersion,
 	}

@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000232)
+## Existing Migrations (000001–000233)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -340,6 +340,7 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000230 | cp_runtime_reach_hardening | Narrows the runtime roles 000229 created: revokes `TEMPORARY` on the database from `PUBLIC` and the runtime group, sequence `UPDATE`, and `TRIGGER`, `TRUNCATE` and `REFERENCES` on every table, default privileges included, and checks each by effective privilege. Pins `search_path` on every function in `public` that no extension owns. The operations metrics reader credential now expires one day after it is minted; adds `concord_rt_ops_reader_renew()`, which refuses a reader that cannot log in. Every check fails closed with `55000`. The down returns `TEMPORARY` to the runtime group only and restores the 000229 reader function. |
 | 000231 | server_subscriptions | Adds `server_subscriptions` table (no FK from `server_id` to `servers`, preserving `users -> servers` lock order and server deletion cleanup) and `servers.allow_role_subscription_management BOOLEAN NOT NULL DEFAULT FALSE` under a 3 s `lock_timeout`. A `code` row may carry no Stripe ids. Strips every bit that was undefined before it, bit 36 (`manage_subscription`) included, from `roles.permissions`. Guarded down refuses rollback while any subscription row exists or any server enables role subscription management. |
 | 000232 | server_billing_cancel_outbox | Durable outbox for setting `cancel_at_period_end` on Stripe server subscriptions when a server is deleted. Guarded down locks the table and refuses while any cancellation obligation is pending. |
+| 000233 | create_link_preview_policies | Adds `link_preview_policies`: one opaque encrypted policy row per user, cascaded on account deletion, with a positive version and update timestamp. General preferences never own this record. Apply the server contract before enabling clients that advertise cross-device policy sync. Rollback locks the table and refuses to remove it while any policy remains. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
