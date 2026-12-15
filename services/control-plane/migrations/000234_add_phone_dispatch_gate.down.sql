@@ -1,39 +1,38 @@
+SET LOCAL lock_timeout = '3s';
+
 DO $$
 DECLARE
+    migration_schema TEXT := current_schema();
     gate_open BOOLEAN;
     permit_count BIGINT;
 BEGIN
-    IF to_regclass('public.phone_mfa_dispatch_gate') IS NULL
-       OR to_regclass('public.phone_mfa_dispatch_permits') IS NULL THEN
+    IF to_regclass(format('%I.phone_mfa_dispatch_gate', migration_schema)) IS NULL
+       OR to_regclass(format('%I.phone_mfa_dispatch_permits', migration_schema)) IS NULL THEN
         RAISE EXCEPTION 'cannot roll back phone dispatch gate: migration objects are missing';
     END IF;
-
-    -- Keep teardown lock order identical to the runtime order: gate first,
-    -- then permits. A closed gate or unresolved permit is unsafe to remove.
-    LOCK TABLE phone_mfa_dispatch_gate, phone_mfa_dispatch_permits
-        IN ACCESS EXCLUSIVE MODE;
-
-    SELECT admission_open
-      INTO gate_open
-      FROM phone_mfa_dispatch_gate
-     WHERE singleton = TRUE;
+    EXECUTE format(
+        'LOCK TABLE %I.phone_mfa_dispatch_gate, %I.phone_mfa_dispatch_permits IN ACCESS EXCLUSIVE MODE',
+        migration_schema, migration_schema);
+    EXECUTE format(
+        'SELECT admission_open FROM %I.phone_mfa_dispatch_gate WHERE singleton = TRUE',
+        migration_schema)
+        INTO gate_open;
     IF gate_open IS NULL THEN
         RAISE EXCEPTION 'cannot roll back phone dispatch gate: singleton row is missing';
     END IF;
     IF NOT gate_open THEN
         RAISE EXCEPTION 'cannot roll back phone dispatch gate: admission is closed';
     END IF;
-
-    SELECT count(*)
-      INTO permit_count
-      FROM phone_mfa_dispatch_permits;
+    EXECUTE format(
+        'SELECT count(*) FROM %I.phone_mfa_dispatch_permits',
+        migration_schema)
+        INTO permit_count;
     IF permit_count <> 0 THEN
         RAISE EXCEPTION
             'cannot roll back phone dispatch gate: % unresolved permit(s)',
             permit_count;
     END IF;
-
-    DROP TABLE phone_mfa_dispatch_permits;
-    DROP TABLE phone_mfa_dispatch_gate;
+    EXECUTE format('DROP TABLE %I.phone_mfa_dispatch_permits', migration_schema);
+    EXECUTE format('DROP TABLE %I.phone_mfa_dispatch_gate', migration_schema);
 END
 $$;

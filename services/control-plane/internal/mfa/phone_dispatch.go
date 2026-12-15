@@ -20,6 +20,7 @@ import (
 // dispatch ID distinguishes retries even when Verify returns the same SID.
 type phoneDispatch struct {
 	revision                                      int64
+	priorReuse                                    *time.Time
 	cancel                                        *phoneverify.CancelRequest
 	id, nonce, userID, phone, digest, expectedSID string
 	route                                         config.PhoneMFARoute
@@ -97,18 +98,30 @@ func (p *PhoneOperations) send(ctx context.Context, r phoneSendRequest) (PhoneOp
 	if err != nil {
 		return PhoneOperation{}, err
 	}
-	// Even a suspended worker loses dispatch authority at this absolute time.
+	return p.dispatchReserved(ctx, d, channel)
+}
+
+// dispatchReserved owns one committed permit. Only this worker knows whether
+// Start was invoked. Once invoked, even a context error can mean delivery.
+func (p *PhoneOperations) dispatchReserved(ctx context.Context, d phoneDispatch, channel phoneverify.Channel) (PhoneOperation, error) {
 	netCtx, cancel := context.WithDeadline(ctx, d.deadline)
+	started := netCtx.Err() == nil
 	var result phoneverify.Verification
-	sendErr := netCtx.Err()
-	if sendErr == nil {
+	var sendErr error
+	if started {
 		result, sendErr = p.provider.Start(netCtx, phoneverify.StartRequest{To: d.phone, Channel: channel})
 	}
 	cancel()
-	// Keep the two writes independent. Losing the permit cleanup must not
-	// consume the time available to persist the provider response, or vice versa.
+
+	// Give result persistence and permit cleanup independent time limits.
 	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	op, err := p.recordSend(recordCtx, d, channel, result, sendErr)
+	var op PhoneOperation
+	var err error
+	if started {
+		op, err = p.recordSend(recordCtx, d, channel, result, sendErr)
+	} else {
+		err = p.cancelUnstartedSend(recordCtx, d)
+	}
 	stop()
 	finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer finish()
@@ -349,19 +362,24 @@ func (p *PhoneOperations) reserveRetryTx(ctx context.Context, tx *sql.Tx, r phon
 	if err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE phone_mfa_destination_claims SET
-		safe_reuse_after=clock_timestamp()+$1*interval '1 second',updated_at=clock_timestamp()
+	// Remember the exact fence for the earlier delivery under the claim lock.
+	// A skipped retry must neither extend it nor expose that code to reuse.
+	err = tx.QueryRowContext(ctx, `WITH prior AS (
+		SELECT service_namespace, destination_digest, safe_reuse_after
+		FROM phone_mfa_destination_claims
 		WHERE service_namespace=$2 AND destination_digest=$3 AND owner_operation_id=$4 AND owner_generation=$5
-			AND safe_reuse_after>clock_timestamp()`, int(phoneOperationFence.Seconds()), phoneServiceNamespace, d.digest, d.id, p.generationID)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
+			AND safe_reuse_after>clock_timestamp() FOR UPDATE
+	)
+	UPDATE phone_mfa_destination_claims c SET
+		safe_reuse_after=clock_timestamp()+$1*interval '1 second',updated_at=clock_timestamp()
+	FROM prior WHERE c.service_namespace=prior.service_namespace AND c.destination_digest=prior.destination_digest
+	RETURNING prior.safe_reuse_after`, int(phoneOperationFence.Seconds()), phoneServiceNamespace,
+		d.digest, d.id, p.generationID).Scan(&d.priorReuse)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrPhoneMFAConflict
+	}
+	if err != nil {
+		return err
 	}
 	err = tx.QueryRowContext(ctx, `UPDATE phone_mfa_operations SET state='issuing',dispatch_generation=$2,
 		dispatch_state='in_flight',send_attempts=send_attempts+1,updated_at=clock_timestamp()
@@ -426,4 +444,44 @@ func (p *PhoneOperations) recordSend(ctx context.Context, d phoneDispatch, chann
 		Route:           d.route,
 		ResendExhausted: sends >= phoneOperationMaxSends || !retry.Before(d.expires),
 	}, nil
+}
+
+// cancelUnstartedSend reconciles only our reservation. Keep the attempt budget
+// charged, but restore any prior verification and its original reuse deadline.
+// A canceled first attempt releases the signed challenge for a fresh request.
+func (p *PhoneOperations) cancelUnstartedSend(ctx context.Context, d phoneDispatch) error {
+	tx, err := p.beginTx(ctx)
+	if err != nil {
+		return ErrPhoneMFAUncertain
+	}
+	defer rollbackPhone(tx)
+	retry := d.priorReuse != nil
+	result, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET
+		state=CASE WHEN $4 THEN 'pending' ELSE 'canceled' END,
+		dispatch_state='completed', send_attempts=send_attempts-1,
+		challenge_jti=CASE WHEN $4 THEN challenge_jti END,
+		phone_ciphertext=CASE WHEN $4 THEN phone_ciphertext END,
+		phone_nonce=CASE WHEN $4 THEN phone_nonce END,
+		encryption_key_version=CASE WHEN $4 THEN encryption_key_version END,
+		updated_at=clock_timestamp()
+		WHERE operation_id=$1 AND dispatch_generation=$2 AND provider_generation=$3
+			AND state='issuing' AND dispatch_state='in_flight'`, d.id, d.nonce, p.generationID, retry)
+	if err != nil {
+		return ErrPhoneMFAUncertain
+	}
+	matched, err := result.RowsAffected()
+	if err != nil {
+		return ErrPhoneMFAUncertain
+	}
+	// Cleanup can remove an expired operation while its worker is asleep.
+	// An unmatched live operation or a transferred claim must remain untouched.
+	_, err = tx.ExecContext(ctx, `UPDATE phone_mfa_destination_claims SET
+		safe_reuse_after=COALESCE($5::timestamptz,clock_timestamp()),updated_at=clock_timestamp()
+		WHERE service_namespace=$1 AND destination_digest=$2 AND owner_operation_id=$3 AND owner_generation=$4
+			AND ($6 OR NOT EXISTS (SELECT 1 FROM phone_mfa_operations WHERE operation_id=$3))`,
+		phoneServiceNamespace, d.digest, d.id, p.generationID, d.priorReuse, matched == 1)
+	if err != nil || tx.Commit() != nil {
+		return ErrPhoneMFAUncertain
+	}
+	return ErrPhoneMFAUnavailable
 }

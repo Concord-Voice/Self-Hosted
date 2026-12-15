@@ -5361,6 +5361,7 @@ paths:
                         - termsUrl
                         - privacyUrl
                         - recoverySupported
+                        - enrollmentPolicyVersion
                         properties:
                           enabled:
                             type: boolean
@@ -5385,6 +5386,14 @@ paths:
                             format: uri
                           recoverySupported:
                             type: boolean
+                          enrollmentPolicyVersion:
+                            type: integer
+                            enum: [1]
+                            description: >-
+                              Version of the authenticated enrollment-decision
+                              contract. When the server advertises version 1,
+                              clients must read GET /mfa/phone before offering
+                              setup or replacement.
                       oauthProviders:
                         type: array
                         items:
@@ -12324,10 +12333,18 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [enabled, masked_destination, routes, consent_version, withdrawal_available]
+                required: [enabled, enrollment_allowed, masked_destination, routes, consent_version, withdrawal_available]
                 properties:
                   enabled:
                     type: boolean
+                  enrollment_allowed:
+                    type: boolean
+                    description: >-
+                      Whether the authenticated owner may begin phone-factor
+                      enrollment or replacement under the current deployment
+                      policy. This is independent of enabled routes and
+                      withdrawal availability. Clients must suppress setup and
+                      replacement controls when false.
                   masked_destination:
                     type: string
                     description: Empty when the account has no enabled phone factor.

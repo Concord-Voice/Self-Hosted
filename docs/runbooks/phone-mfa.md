@@ -312,6 +312,9 @@ revision. A timeout leaves confirmation pending. Check status again. A lost
 sender can leave a durable permit. Keep dispatch closed and escalate for
 verified isolation and reconciliation. Never clear a permit based on age alone.
 A provider timeout may leave delivery unknown after the sender has finished.
+If the sender confirms it never called the provider, it releases a first
+reservation or restores the previous verification and its original destination
+deadline on retry. Rate limits still apply.
 
 Reopen only after approval and reconciliation. Supply the observed closed
 revision. Stale revisions and outstanding permits prevent reopening.
@@ -319,6 +322,11 @@ revision. Stale revisions and outstanding permits prevent reopening.
 ```text
 control-plane phone-mfa reopen --revision <closed-revision>
 ```
+
+Migration 234 operates on the connection's current schema. Its rollback uses
+a three-second local lock timeout before taking exclusive table locks. A lock
+timeout leaves the gate tables in place. Let active work complete, confirm the
+gate is open with no permits, then retry the rollback with the same schema.
 
 Use `control-plane phone-mfa validate --require-enabled` before enabling a
 candidate. It checks the supplied phone-MFA configuration without starting the
@@ -350,10 +358,18 @@ are still serving.
 
 Deploy the additive dispatch-gate schema before the release that uses it. Run
 the policy-aware binary on every sending replica while admission remains
-closed. Verify the public capability, the authenticated enrollment decision,
-and the local validation command on every replica before allowing any phone
-send. A mixed fleet cannot provide a confirmed closure because an older replica
-does not enforce permits.
+closed. While closed, every authenticated account reports
+`enrollment_allowed=false`, including accounts otherwise allowed by policy.
+This verifies the closed state only. Keep rollout replicas closed while
+testing policy decisions separately in an isolated environment with stubbed
+delivery. Open the gate only in that test environment. Read authenticated
+status for two test accounts and confirm `enrollment_allowed=true` for the
+allowed account and `false` for the excluded account. No delivery request is
+needed. Close the test gate again and confirm zero pending permits.
+
+Verify the public capability and local validation command on every replica. A
+mixed fleet cannot provide a confirmed closure because an older replica does
+not enforce permits.
 
 Integrators may supply `api.RouterDependencies.PhonePolicy`. The default
 leaves account eligibility unrestricted. Set `Required` independently of adapter
