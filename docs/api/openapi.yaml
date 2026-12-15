@@ -21494,7 +21494,7 @@ paths:
 
         | `unread_notify` | `channel_id`, `server_id` | Unread notification |
 
-        | `profile_updated` | `user_id`, `username`, `display_name`, `avatar_url`, `header_image_url`, `color_scheme`, `server_tag` | Profile changed (including server-tag badge updates, clears, revocations, or edits); delivered to the owner and accepted friends, shared-server peers and current DM co-participants unless either account blocked the other |
+        | `profile_updated` | `user_id`, `username`, `display_name`, `avatar_url`, `header_image_url`, `color_scheme`, `server_tag`, `badge_server_id` (self-only) | Profile changed (including server-tag badge updates, clears, revocations, or edits); delivered to the owner and accepted friends, shared-server peers and current DM co-participants unless either account blocked the other. `badge_server_id` (UUID or `null`) is included only on self-targeted frames and is never emitted to peers |
 
         | `preferences_updated` | `version` | Preferences sync trigger |
 
