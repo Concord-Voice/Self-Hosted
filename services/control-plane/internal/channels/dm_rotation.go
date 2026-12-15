@@ -319,7 +319,8 @@ elseif armed then
   redis.call('PEXPIRE', KEYS[2], pttl)
 end
 if n > tonumber(ARGV[1]) then
-  redis.call('DECR', KEYS[1])
+  -- DECRBY, not DECR: the managed Redis ACL grants only DECRBY.
+  redis.call('DECRBY', KEYS[1], 1)
   return {ttl, ''}
 end
 return {-1, redis.call('GET', KEYS[2])}
@@ -335,7 +336,8 @@ if redis.call('GET', KEYS[2]) ~= ARGV[1] then
 end
 local n = tonumber(redis.call('GET', KEYS[1]) or '0')
 if n > 0 then
-  return redis.call('DECR', KEYS[1])
+  -- DECRBY, not DECR: the managed Redis ACL grants only DECRBY.
+  return redis.call('DECRBY', KEYS[1], 1)
 end
 return 0
 `)
