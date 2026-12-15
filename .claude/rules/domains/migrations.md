@@ -1179,7 +1179,7 @@ TRUNCATE and REFERENCES from the runtime's reach and pins every function's
 ## Migration linting (squawk)
 
 SonarCloud has no PostgreSQL analyzer, so every `.sql` file is excluded from
-it. [squawk](https://squawkhq.com) (`squawk-cli` 2.74.0) lints migrations
+it. [squawk](https://squawkhq.com) (`squawk-cli` 2.75.0) lints migrations
 instead, in two places that share `.squawk.toml` at the repo root. Both cover
 the two golang-migrate directories: `services/control-plane/migrations/` and
 the account authority's `services/control-plane/internal/authority/store/migrations/`.
