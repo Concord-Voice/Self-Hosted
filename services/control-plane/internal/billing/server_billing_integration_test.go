@@ -773,3 +773,168 @@ func TestNewServerTierChanger_InvalidatesCacheAndNotifies(t *testing.T) {
 	assert.Equal(t, srvID, notify.calls[0].ServerID)
 	assert.Equal(t, entitlements.TierMach2, notify.calls[0].New)
 }
+
+func TestServerCancel_PayerAndErrorPaths(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ownerID := dbtest.CreateUser(t, env.DB)
+	payerID := newPayer(t, env, "cus_payer_cancel")
+	srvID := createServerAndMember(t, env, ownerID, false)
+
+	sub := env.Fake.seedSubscription("sub_payer_cancel", "cus_payer_cancel", PlanMach1, "month", testPeriodEnd)
+	_, err := env.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, stripe_subscription_id, stripe_customer_id, current_period_end)
+		VALUES ($1, $2, 'mach1', 'active', 'stripe', 'sub_payer_cancel', 'cus_payer_cancel', NOW() + INTERVAL '30 days')
+	`, srvID, payerID)
+	require.NoError(t, err)
+
+	// Invalid step-up JSON payload -> 400.
+	wBadStepUp := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/cancel",
+		payerID, srvID.String(), map[string]any{"mfa_code": 12345}, env.Svc.ServerCancelSubscription)
+	assert.Equal(t, http.StatusBadRequest, wBadStepUp.Code)
+
+	// Non-owner payer cancels -> 200 OK (covers canCancelServerBillingTx payer SQL path).
+	wPayerCancel := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/cancel",
+		payerID, srvID.String(), nil, env.Svc.ServerCancelSubscription)
+	require.Equal(t, http.StatusOK, wPayerCancel.Code)
+	assert.True(t, sub.CancelAtPeriodEnd)
+
+	// Portal config error -> 503.
+	env.Fake.failOn(http.MethodGet, "/v1/billing_portal/configurations", http.StatusInternalServerError, `{"error":{"type":"api_error"}}`)
+	wPortalCfgErr := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/portal-session",
+		payerID, srvID.String(), nil, env.Svc.ServerPortalSession)
+	assert.Equal(t, http.StatusServiceUnavailable, wPortalCfgErr.Code)
+}
+
+func TestServerCheckout_OpenSessionStaleCustomerAndStripeErrors(t *testing.T) {
+	// 1. Stale deleted customer caught inside openServerSession -> replaceStaleCustomer -> 201 Created.
+	env, _ := newServerBillingEnv(t)
+	ownerID := newPayer(t, env, "cus_open_stale")
+	srvID := createServerAndMember(t, env, ownerID, false)
+	env.Fake.seedDeletedCustomer("cus_open_stale")
+	env.Fake.refuseSessionWith("cus_open_stale", customerMissingParamBody)
+
+	wStale := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+		ownerID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
+	require.Equal(t, http.StatusCreated, wStale.Code)
+	assert.Len(t, env.Fake.requestsTo(http.MethodPost, "/v1/customers"), 1)
+
+	// 2. mappingHeld returns false inside createServerSession -> expires session and returns 503.
+	env2, _ := newServerBillingEnv(t)
+	owner2 := newPayer(t, env2, "cus_unheld_srv")
+	srv2 := createServerAndMember(t, env2, owner2, false)
+	env2.Fake.setOnSessionCreate(func() {
+		_, delErr := env2.DB.Exec(`DELETE FROM stripe_customers WHERE user_id = $1`, owner2)
+		assert.NoError(t, delErr)
+	})
+	wUnheld := env2.call(t, http.MethodPost, "/api/v1/servers/"+srv2.String()+"/billing/checkout-session",
+		owner2, srv2.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env2.Svc.ServerCheckoutSession)
+	assert.Equal(t, http.StatusServiceUnavailable, wUnheld.Code)
+	expireFound := false
+	for _, wr := range env2.Fake.writes() {
+		if strings.HasSuffix(wr.Path, "/expire") {
+			expireFound = true
+			break
+		}
+	}
+	assert.True(t, expireFound, "unheld checkout session should be expired")
+
+	// 3. resolveCheckoutPriceAndCoupon error branches: /v1/prices 500 and /v1/coupons 500.
+	envPrices, _ := newServerBillingEnv(t)
+	uPrices := newPayer(t, envPrices, "cus_err_prices")
+	sPrices := createServerAndMember(t, envPrices, uPrices, false)
+	envPrices.Fake.failOn(http.MethodGet, "/v1/prices", http.StatusInternalServerError, `{"error":{"type":"api_error"}}`)
+	wPrices := envPrices.call(t, http.MethodPost, "/api/v1/servers/"+sPrices.String()+"/billing/checkout-session",
+		uPrices, sPrices.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, envPrices.Svc.ServerCheckoutSession)
+	assert.Equal(t, http.StatusServiceUnavailable, wPrices.Code)
+
+	envCoupon, _ := newServerBillingEnv(t)
+	uCoupon := newPayer(t, envCoupon, "cus_err_coupon")
+	sCoupon := createServerAndMember(t, envCoupon, uCoupon, false)
+	envCoupon.Fake.failOn(http.MethodGet, "/v1/coupons/"+CouponFoundersID, http.StatusInternalServerError, `{"error":{"type":"api_error"}}`)
+	wCoupon := envCoupon.call(t, http.MethodPost, "/api/v1/servers/"+sCoupon.String()+"/billing/checkout-session",
+		uCoupon, sCoupon.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, envCoupon.Svc.ServerCheckoutSession)
+	assert.Equal(t, http.StatusServiceUnavailable, wCoupon.Code)
+
+	// 4. runLockedServerCheckout error branches: /v1/subscriptions 500, /v1/checkout/sessions 500, POST /v1/checkout/sessions 500.
+	for _, failCfg := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/subscriptions"},
+		{http.MethodGet, "/v1/checkout/sessions"},
+		{http.MethodPost, "/v1/checkout/sessions"},
+	} {
+		envErr, _ := newServerBillingEnv(t)
+		uErr := newPayer(t, envErr, "cus_err_locked_"+failCfg.method+"_"+failCfg.path)
+		sErr := createServerAndMember(t, envErr, uErr, false)
+		envErr.Fake.failOn(failCfg.method, failCfg.path, http.StatusInternalServerError, `{"error":{"type":"api_error"}}`)
+		wErr := envErr.call(t, http.MethodPost, "/api/v1/servers/"+sErr.String()+"/billing/checkout-session",
+			uErr, sErr.String(), map[string]any{"plan": PlanMach2, "interval": "month"}, envErr.Svc.ServerCheckoutSession)
+		assert.Equal(t, http.StatusServiceUnavailable, wErr.Code)
+	}
+}
+
+func TestServerReconcile_PayerFallbackDetachedRowAndDowngrade(t *testing.T) {
+	assert.True(t, isLiveServerSubStatus("active"))
+	assert.True(t, isLiveServerSubStatus("trialing"))
+	assert.True(t, isLiveServerSubStatus("past_due"))
+	assert.False(t, isLiveServerSubStatus("canceled"))
+
+	env, srvChanger := newServerBillingEnv(t)
+	ctx := t.Context()
+	ownerID := dbtest.CreateUser(t, env.DB)
+	srvID := createServerAndMember(t, env, ownerID, false)
+
+	// 1. Missing metadata[concord_server_id] -> ErrUnactionable.
+	badSub := env.Fake.seedSubscription("sub_missing_srv_md", "cus_no_map", PlanMach1, "month", testPeriodEnd)
+	badSub.Metadata = map[string]string{
+		metadataKeyEnv:  testEnvironment,
+		PlanMetadataKey: PlanMach1,
+	}
+	_, err := env.Svc.Reconcile(ctx, "sub_missing_srv_md", "evt_bad_srv", "customer.subscription.created")
+	assert.ErrorIs(t, err, ErrUnactionable)
+
+	// 2. Missing stripe_customers row -> falls back to metadata[concord_user_id].
+	subFallback := env.Fake.seedSubscription("sub_payer_fb", "cus_unmapped_payer", PlanMach2, "month", testPeriodEnd)
+	subFallback.Metadata = map[string]string{
+		metadataKeyServerID: srvID.String(),
+		metadataKeyUserID:   ownerID.String(),
+		metadataKeyEnv:      testEnvironment,
+		PlanMetadataKey:     PlanMach2,
+	}
+	changed, err := env.Svc.Reconcile(ctx, "sub_payer_fb", "evt_fb_1", "customer.subscription.created")
+	require.NoError(t, err)
+	assert.True(t, changed)
+	var storedPayer string
+	require.NoError(t, env.DB.QueryRow(`SELECT payer_user_id FROM server_subscriptions WHERE stripe_subscription_id = 'sub_payer_fb'`).Scan(&storedPayer))
+	assert.Equal(t, ownerID.String(), storedPayer)
+
+	// 3. Downgrade to canceled -> updates row and notifies mach2 -> groundspeed.
+	subFallback.Status = "canceled"
+	changed, err = env.Svc.Reconcile(ctx, "sub_payer_fb", "evt_fb_cancel", "customer.subscription.deleted")
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Equal(t, entitlements.TierGroundspeed, entitlements.ResolveServerTier(ctx, env.DB, srvID.String()))
+	calls := srvChanger.Calls()
+	require.GreaterOrEqual(t, len(calls), 2)
+	assert.Equal(t, entitlements.TierMach2, calls[len(calls)-1].Old)
+	assert.Equal(t, entitlements.TierGroundspeed, calls[len(calls)-1].New)
+
+	// 4. Nonexistent payer user in metadata + already-detached stored row (server_id IS NULL).
+	ghostUserID := uuid.New()
+	subDetached := env.Fake.seedSubscription("sub_already_detached", "cus_ghost_payer", PlanMach1, "month", testPeriodEnd)
+	subDetached.Metadata = map[string]string{
+		metadataKeyServerID: srvID.String(),
+		metadataKeyUserID:   ghostUserID.String(),
+		metadataKeyEnv:      testEnvironment,
+		PlanMetadataKey:     PlanMach1,
+	}
+	_, err = env.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, stripe_subscription_id, stripe_customer_id, current_period_end)
+		VALUES (NULL, NULL, 'mach1', 'active', 'stripe', 'sub_already_detached', 'cus_ghost_payer', NOW() + INTERVAL '30 days')
+	`)
+	require.NoError(t, err)
+	_, err = env.Svc.Reconcile(ctx, "sub_already_detached", "evt_det_1", "customer.subscription.updated")
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, countTable(t, env.DB, "server_billing_cancel_outbox"), 1)
+}

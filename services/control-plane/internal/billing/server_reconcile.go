@@ -206,47 +206,51 @@ func lockExistingServerSubTx(ctx context.Context, tx *sql.Tx, subID string) (sto
 	return existing, true, nil
 }
 
-func (s *Service) upsertServerSubTx(
-	ctx context.Context,
-	tx *sql.Tx,
-	targetServerID, payerID uuid.NullUUID,
-	tier, status, cusID string,
-	sub *stripe.Subscription,
-	periodStart, periodEnd time.Time,
-) (uuid.NullUUID, bool, error) {
+type serverSubUpsert struct {
+	targetServerID uuid.NullUUID
+	payerID        uuid.NullUUID
+	tier           string
+	status         string
+	cusID          string
+	sub            *stripe.Subscription
+	periodStart    time.Time
+	periodEnd      time.Time
+}
+
+func (s *Service) upsertServerSubTx(ctx context.Context, tx *sql.Tx, u serverSubUpsert) (uuid.NullUUID, bool, error) {
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT sp_server_sub_upsert`); err != nil {
-		return targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: savepoint: %w", err))
+		return u.targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: savepoint: %w", err))
 	}
 	detached := false
 	_, err := tx.ExecContext(ctx, upsertServerSubSQL,
-		targetServerID, payerID, tier, status, cusID, sub.ID,
-		periodStart, periodEnd, sub.CancelAtPeriodEnd,
+		u.targetServerID, u.payerID, u.tier, u.status, u.cusID, u.sub.ID,
+		u.periodStart, u.periodEnd, u.sub.CancelAtPeriodEnd,
 	)
 	if err != nil {
 		var pqErr *pq.Error
-		if !targetServerID.Valid || !errors.As(err, &pqErr) || pqErr.Code != "23505" {
-			return targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert: %w", err))
+		if !u.targetServerID.Valid || !errors.As(err, &pqErr) || pqErr.Code != "23505" {
+			return u.targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert: %w", err))
 		}
 		// Another live subscription already owns this server's active slot:
 		// detach this duplicate row and enqueue cancellation so webhooks never loop.
 		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp_server_sub_upsert`); rbErr != nil {
-			return targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: rollback savepoint: %w", rbErr))
+			return u.targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: rollback savepoint: %w", rbErr))
 		}
 		s.Log.Error("billing: duplicate live server subscription conflicted with active slot; detaching for cancel",
-			logKeySubID, sub.ID, "server_id", targetServerID.UUID.String())
-		targetServerID = uuid.NullUUID{}
+			logKeySubID, u.sub.ID, "server_id", u.targetServerID.UUID.String())
+		u.targetServerID = uuid.NullUUID{}
 		detached = true
 		if _, retryErr := tx.ExecContext(ctx, upsertServerSubSQL,
-			targetServerID, payerID, tier, status, cusID, sub.ID,
-			periodStart, periodEnd, sub.CancelAtPeriodEnd,
+			u.targetServerID, u.payerID, u.tier, u.status, u.cusID, u.sub.ID,
+			u.periodStart, u.periodEnd, u.sub.CancelAtPeriodEnd,
 		); retryErr != nil {
-			return targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert detached: %w", retryErr))
+			return u.targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert detached: %w", retryErr))
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT sp_server_sub_upsert`); err != nil {
-		return targetServerID, detached, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: release savepoint: %w", err))
+		return u.targetServerID, detached, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: release savepoint: %w", err))
 	}
-	return targetServerID, detached, nil
+	return u.targetServerID, detached, nil
 }
 
 func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, sub *stripe.Subscription, eventID, eventType string) (reconcileOutcome, error) {
@@ -299,7 +303,16 @@ func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, s
 		}
 	}
 
-	targetServerID, detached, err := s.upsertServerSubTx(ctx, tx, targetServerID, payerNullUUID, tier, status, cusID, sub, periodStart, periodEnd)
+	targetServerID, detached, err := s.upsertServerSubTx(ctx, tx, serverSubUpsert{
+		targetServerID: targetServerID,
+		payerID:        payerNullUUID,
+		tier:           tier,
+		status:         status,
+		cusID:          cusID,
+		sub:            sub,
+		periodStart:    periodStart,
+		periodEnd:      periodEnd,
+	})
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
