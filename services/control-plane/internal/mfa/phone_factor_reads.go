@@ -29,8 +29,9 @@ func (p *PhoneOperations) PhoneStatus(ctx context.Context, userID string) (Phone
 	if err != nil {
 		return PhoneStatus{}, err
 	}
+	enrollmentAllowed := p.PhoneAvailable() && p.allowsPhoneOffer(ctx, userID, PhonePurposeEnrollment, "", "")
 	if !factor.Enabled {
-		return PhoneStatus{Routes: []config.PhoneMFARoute{}}, nil
+		return PhoneStatus{EnrollmentAllowed: enrollmentAllowed, Routes: []config.PhoneMFARoute{}}, nil
 	}
 	var ciphertext, nonce []byte
 	var version int
@@ -47,10 +48,11 @@ func (p *PhoneOperations) PhoneStatus(ctx context.Context, userID string) (Phone
 		return PhoneStatus{}, fmt.Errorf("open phone MFA status contact: %w", err)
 	}
 	return PhoneStatus{
-		Enabled:        true,
-		MaskedPhone:    phoneMaskE164(phone),
-		ConsentVersion: factor.ConsentVersion,
-		Routes:         append([]config.PhoneMFARoute{}, factor.Routes...),
+		Enabled:           true,
+		EnrollmentAllowed: enrollmentAllowed,
+		MaskedPhone:       phoneMaskE164(phone),
+		ConsentVersion:    factor.ConsentVersion,
+		Routes:            append([]config.PhoneMFARoute{}, factor.Routes...),
 	}, nil
 }
 

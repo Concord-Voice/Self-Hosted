@@ -10,6 +10,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phonedispatch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/google/uuid"
@@ -18,6 +19,7 @@ import (
 // A dispatch is reserved in PostgreSQL before a single network request. The
 // dispatch ID distinguishes retries even when Verify returns the same SID.
 type phoneDispatch struct {
+	revision                                      int64
 	cancel                                        *phoneverify.CancelRequest
 	id, nonce, userID, phone, digest, expectedSID string
 	route                                         config.PhoneMFARoute
@@ -25,6 +27,7 @@ type phoneDispatch struct {
 }
 
 type phoneSendRequest struct {
+	revision                                                       int64
 	userID, sessionID, jti, epoch, operationID, candidate, consent string
 	route                                                          config.PhoneMFARoute
 	purpose                                                        PhoneOperationPurpose
@@ -88,6 +91,7 @@ func (p *PhoneOperations) send(ctx context.Context, r phoneSendRequest) (PhoneOp
 			return PhoneOperation{}, err
 		}
 		// Revalidate the challenge, current consent, policy and budget after I/O.
+		r.revision = d.revision
 		d, err = p.reserveSend(ctx, r, false)
 	}
 	if err != nil {
@@ -95,11 +99,23 @@ func (p *PhoneOperations) send(ctx context.Context, r phoneSendRequest) (PhoneOp
 	}
 	// Even a suspended worker loses dispatch authority at this absolute time.
 	netCtx, cancel := context.WithDeadline(ctx, d.deadline)
-	result, sendErr := p.provider.Start(netCtx, phoneverify.StartRequest{To: d.phone, Channel: channel})
+	var result phoneverify.Verification
+	sendErr := netCtx.Err()
+	if sendErr == nil {
+		result, sendErr = p.provider.Start(netCtx, phoneverify.StartRequest{To: d.phone, Channel: channel})
+	}
 	cancel()
+	// Keep the two writes independent. Losing the permit cleanup must not
+	// consume the time available to persist the provider response, or vice versa.
 	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer stop()
-	return p.recordSend(recordCtx, d, channel, result, sendErr)
+	op, err := p.recordSend(recordCtx, d, channel, result, sendErr)
+	stop()
+	finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer finish()
+	if phonedispatch.Finish(finishCtx, p.db, d.nonce, d.revision) != nil {
+		return PhoneOperation{}, ErrPhoneMFAUncertain
+	}
+	return op, err
 }
 
 func (p *PhoneOperations) reserveSend(ctx context.Context, r phoneSendRequest, canCancel bool) (phoneDispatch, error) {
@@ -118,6 +134,10 @@ func (p *PhoneOperations) reserveSend(ctx context.Context, r phoneSendRequest, c
 	}
 	if err = p.generationActiveTx(ctx, tx); err != nil {
 		return d, err
+	}
+	d.revision, err = phonedispatch.OpenRevision(ctx, tx)
+	if err != nil || (r.revision != 0 && r.revision != d.revision) {
+		return d, ErrPhoneMFAUnavailable
 	}
 	d.userID, d.route, d.nonce = r.userID, r.route, uuid.NewString()
 	// For signed challenges the server resolves the existing operation, including
@@ -139,7 +159,7 @@ func (p *PhoneOperations) reserveSend(ctx context.Context, r phoneSendRequest, c
 	if d.cancel != nil {
 		return d, tx.Commit()
 	}
-	if err = p.charge(ctx, "send", r.userID, d.digest); err != nil {
+	if err = p.admitSend(ctx, tx, d, r.purpose); err != nil {
 		return d, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -235,6 +255,9 @@ func (p *PhoneOperations) reserveFirstSendTx(ctx context.Context, tx *sql.Tx, r 
 		return err
 	}
 	d.digest = f.digest
+	if err = p.authorizeSend(ctx, tx, *d, r.purpose, PhonePolicyReserve); err != nil {
+		return err
+	}
 	if err = p.reserveDestinationTx(ctx, tx, f, d.id, r); err != nil {
 		if canCancel && errors.Is(err, ErrPhoneMFAConflict) {
 			return p.reserveCancellationTx(ctx, tx, d, f, r.jti)
@@ -287,6 +310,9 @@ func (p *PhoneOperations) reserveRetryTx(ctx context.Context, tx *sql.Tx, r phon
 		Scan(&state, &cooldownSeconds, &sends, &d.expires, &f.id, &f.revision, &d.digest, &f.ciphertext, &f.nonce, &f.version, &d.expectedSID)
 	if err != nil {
 		return phoneLookupErr(err)
+	}
+	if err = p.authorizeSend(ctx, tx, *d, r.purpose, PhonePolicyReserve); err != nil {
+		return err
 	}
 	if state != "pending" || d.expectedSID == "" {
 		return ErrPhoneMFAConflict

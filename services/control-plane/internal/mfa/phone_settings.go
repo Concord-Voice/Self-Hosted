@@ -474,6 +474,7 @@ func (h *Handler) PhoneStatus(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"enabled":              status.Enabled,
+		"enrollment_allowed":   status.EnrollmentAllowed,
 		"masked_destination":   status.MaskedPhone,
 		"routes":               status.Routes,
 		"consent_version":      status.ConsentVersion,

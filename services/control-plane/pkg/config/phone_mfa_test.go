@@ -139,3 +139,32 @@ func TestConfigValidatePhoneMFADestinationKeyIndependence(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadPhoneMFAValidationConfig(t *testing.T) {
+	active := strings.Repeat("ab", 32)
+	t.Run("disabled remains inert unless required", func(t *testing.T) {
+		phone, err := LoadPhoneMFAValidationConfig(phoneMFALookup(map[string]string{"PHONE_MFA_ENABLED": "false"}), false)
+		require.NoError(t, err)
+		assert.False(t, phone.Enabled)
+
+		_, err = LoadPhoneMFAValidationConfig(phoneMFALookup(map[string]string{"PHONE_MFA_ENABLED": "false"}), true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "PHONE_MFA_ENABLED")
+	})
+	t.Run("rejects the active encryption key", func(t *testing.T) {
+		values := phoneMFAEnvironment()
+		values["MFA_ENCRYPTION_KEY"] = active
+		values["PHONE_MFA_DESTINATION_HMAC_KEY"] = strings.ToUpper(active)
+		_, err := LoadPhoneMFAValidationConfig(phoneMFALookup(values), true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "PHONE_MFA_DESTINATION_HMAC_KEY")
+		assert.NotContains(t, err.Error(), active)
+	})
+	t.Run("validates without unrelated configuration", func(t *testing.T) {
+		values := phoneMFAEnvironment()
+		values["MFA_ENCRYPTION_KEY"] = active
+		phone, err := LoadPhoneMFAValidationConfig(phoneMFALookup(values), true)
+		require.NoError(t, err)
+		assert.True(t, phone.Enabled)
+	})
+}

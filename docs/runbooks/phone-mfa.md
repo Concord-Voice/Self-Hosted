@@ -78,6 +78,16 @@ These are representative redacted payloads for a compatible deployment. Do not
 copy a real access token, password, telephone number, code, enrollment ID, or
 challenge into a shell history or a ticket.
 
+When the public `auth.phoneMfa` capability has `enrollmentPolicyVersion: 1`,
+the authenticated status response also has `enrollment_allowed`. A client must
+read that field before offering setup or replacement. It is independent of
+`enabled`, `routes`, and `withdrawal_available`: a first-time owner can be
+allowed with no enrolled routes, while an owner with an existing factor can be
+denied new enrollment and still remove that factor through the normal step-up.
+Treat a missing, malformed, or unavailable policy-aware status response as no
+permission to start a new enrollment. The server remains authoritative for all
+offers and sends.
+
 ```json
 POST /api/v1/mfa/phone/setup
 {
@@ -286,11 +296,42 @@ advertise a new phone enrollment or delivery route.
 
 ## Disable and rollback
 
-For an immediate operational stop, set PHONE_MFA_ENABLED=false on every
-compatible replica and roll out the configuration. Drain in-flight requests,
-fence pending phone operations, then confirm that new phone routes no longer
-send and that SMTP email continues to work. Messages already accepted by Twilio
-can still arrive.
+Use the local operator commands with an explicit `DATABASE_URL` for the
+intended deployment. The gate starts open after migration 234 for compatibility.
+Close it before activating a restricted policy. Only rely on a confirmed stop
+once every sending replica enforces the gate.
+
+```text
+control-plane phone-mfa close
+control-plane phone-mfa status
+```
+
+Closure commits before waiting for previously admitted senders. Require a
+successful command with `admission_open=false` and `pending=0` at the closed
+revision. A timeout leaves confirmation pending. Check status again. A lost
+sender can leave a durable permit. Keep dispatch closed and escalate for
+verified isolation and reconciliation. Never clear a permit based on age alone.
+A provider timeout may leave delivery unknown after the sender has finished.
+
+Reopen only after approval and reconciliation. Supply the observed closed
+revision. Stale revisions and outstanding permits prevent reopening.
+
+```text
+control-plane phone-mfa reopen --revision <closed-revision>
+```
+
+Use `control-plane phone-mfa validate --require-enabled` before enabling a
+candidate. It checks the supplied phone-MFA configuration without starting the
+server, opening the database, constructing a provider client, or modifying
+phone generation state. It cannot prove provider availability or deployment
+policy readiness.
+
+To disable the feature itself, close dispatch, drain every compatible replica,
+and then set `PHONE_MFA_ENABLED=false` on every compatible replica through the
+normal rollout path. Confirm new phone routes no longer send and SMTP email
+continues to work. Messages accepted before closure can still arrive. A
+disabled candidate can fence pending phone operations before it receives
+traffic, so validate configuration before starting either rollout slot.
 
 Do not treat a feature disable as a binary downgrade. Older binaries can only
 read the legacy Redis SMS state and can conflict with durable phone-factor state.
@@ -304,6 +345,29 @@ to discard live factors, pending phone or recovery-proof authority, retained
 consent receipts, or an unexpired destination-fence quarantine; drain those
 states before retrying it. Keep the additive schema while compatible readers
 are still serving.
+
+## Policy-aware rollout
+
+Deploy the additive dispatch-gate schema before the release that uses it. Run
+the policy-aware binary on every sending replica while admission remains
+closed. Verify the public capability, the authenticated enrollment decision,
+and the local validation command on every replica before allowing any phone
+send. A mixed fleet cannot provide a confirmed closure because an older replica
+does not enforce permits.
+
+Integrators may supply `api.RouterDependencies.PhonePolicy`. The default
+leaves account eligibility unrestricted. Set `Required` independently of adapter
+initialization so an unavailable adapter cannot disable enforcement. The
+adapter evaluates offers, reservations, dispatch and enrollment activation
+within the caller's transaction. Lock mutable policy rows through commit at
+dispatch and activation. An approval cannot replace a factor after eligibility
+is revoked. Reserve any deployment-specific usage only at dispatch, keyed by
+the dispatch ID. An authorized attempt can consume a rate-limit slot if a
+concurrent stop prevents the send. Keep provider calls outside the transaction. When a
+policy is required but cannot be read, the server denies new phone offers and
+sends. It does not expose account eligibility or policy revisions through the
+public capability. Keep membership, budget, and operator authorization in the
+deployment-owned policy implementation.
 
 ## Operator checks
 
