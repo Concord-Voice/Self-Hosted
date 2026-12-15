@@ -15348,6 +15348,11 @@ paths:
             lacks `AllowServerTag` (`code: "server_tag_mach2"`, `required_tier: "mach2"`,
             `current_tier`). Clearing `server_tag` to `null` or re-sending the already-stored tag is
             still allowed on a downgraded server.
+
+
+            The same status also refuses changing `allow_role_subscription_management` when the
+            caller is not the server owner (`code: "owner_only_setting"`). Re-sending the already-stored
+            boolean value is allowed.
           content:
             application/json:
               schema:
@@ -21577,7 +21582,10 @@ paths:
         projection on this connection. |
 
         | `server_updated` | `server_id`, `name`, `icon_url`, `banner_url`, `allow_embedded_content`,
-        `server_tag` | Server modified |
+        `allow_role_subscription_management`, `server_tag` | Server modified |
+
+        | `server_tier_changed` | `server_id`, `tier`, `previous_tier` | Sent to clients subscribed to the
+        server when its Mach subscription tier changes |
 
         | `server_deleted` | `server_id` | Server deleted |
 
@@ -24874,6 +24882,15 @@ components:
             Optional tri-state server tag update. Omit to leave unchanged, send `null` to clear
             (allowed at any tier), or send `{text, icon, color}` to set/update (requires Mach 2+
             or self-hosted; re-sending the stored normalized tag on a downgraded server is a no-op).
+        allow_embedded_content:
+          type: boolean
+          description: Optional update to whether link previews and embedded media may render.
+        allow_role_subscription_management:
+          type: boolean
+          description: >-
+            Optional owner-only toggle controlling whether members with `manage_subscription`
+            may set up a server subscription. Non-owners receive `403 owner_only_setting` when
+            changing the stored value.
         mfa_code:
           $ref: '#/components/schemas/DangerousActionMFACode'
     ExpirationRequest:
@@ -25537,6 +25554,11 @@ components:
           description: >-
             Whether link previews and embedded media may render in this
             server's channels.
+        allow_role_subscription_management:
+          type: boolean
+          description: >-
+            Whether members with `manage_subscription` may set up a server
+            subscription (owner-only toggle, defaults to false).
         server_tier:
           $ref: '#/components/schemas/ServerTier'
         server_tag:
