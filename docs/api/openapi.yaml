@@ -14577,6 +14577,8 @@ paths:
                   - servers.delete
                   - overrides.channel_upsert
                   - overrides.category_upsert
+                  - servers.billing_checkout
+                  - servers.billing_cancel
       responses:
         '200':
           description: WebAuthn assertion options (CredentialAssertion)
@@ -15799,6 +15801,407 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '503':
           description: Stripe or the billing configuration is unavailable, or Stripe reports the mapped Customer missing but cannot confirm it was deleted (`billing_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /billing/server-plans:
+    get:
+      tags:
+      - Platform
+      summary: List sellable server-boost (Mach 1–3) subscription plans
+      description: >-
+        Returns the six sellable server-boost plans (Mach 1, Mach 2, and Mach 3,
+        monthly and yearly) with their Stripe prices. Founders-50 (`founders_unit_amount`)
+        is included only while founders pricing is active and applies exclusively to Mach 1
+        (along with the 30-day free trial, `trial_days: 30`); Mach 2 and Mach 3 always carry
+        standard pricing (`trial_days: 0`). Registered only when Stripe keys are configured on a
+        non-self-hosted instance. Rate limited to 30 requests per minute per user.
+      operationId: listServerBillingPlans
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: The server plan catalog
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - purchase_available
+                - founders
+                - plans
+                properties:
+                  purchase_available:
+                    type: boolean
+                  founders:
+                    type: object
+                    required:
+                    - active
+                    properties:
+                      active:
+                        type: boolean
+                      ends_at:
+                        type: string
+                        format: date-time
+                  plans:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                      - plan
+                      - interval
+                      - currency
+                      - unit_amount
+                      - trial_days
+                      properties:
+                        plan:
+                          type: string
+                          enum: [mach1, mach2, mach3]
+                        interval:
+                          type: string
+                          enum: [month, year]
+                        currency:
+                          type: string
+                        unit_amount:
+                          type: integer
+                        founders_unit_amount:
+                          type: integer
+                        trial_days:
+                          type: integer
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Catalog unavailable (`catalog_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /servers/{id}/billing/status:
+    get:
+      tags:
+      - Servers
+      summary: Get non-PII billing status for a server
+      description: >-
+        Returns the server's current Mach tier, `allow_role_subscription_management` toggle,
+        `can_setup_subscription` capability, and non-PII subscription metadata (`is_payer`,
+        `can_open_portal`, `can_cancel_at_period_end`) for the server owner, active payer (even
+        if no longer a member), or delegated subscription manager (`manage_subscription`).
+        Non-members and missing servers receive a uniform `403`. Rate limited to 30 requests
+        per minute per user.
+      operationId: getServerBillingStatus
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Non-PII server billing status
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - server_id
+                - tier
+                - allow_role_subscription_management
+                - can_setup_subscription
+                properties:
+                  server_id:
+                    type: string
+                    format: uuid
+                  tier:
+                    type: string
+                    enum: [groundspeed, mach1, mach2, mach3, selfhost]
+                  allow_role_subscription_management:
+                    type: boolean
+                  can_setup_subscription:
+                    type: boolean
+                  subscription:
+                    type: object
+                    nullable: true
+                    properties:
+                      tier:
+                        type: string
+                      status:
+                        type: string
+                      source:
+                        type: string
+                      current_period_start:
+                        type: string
+                        format: date-time
+                      current_period_end:
+                        type: string
+                        format: date-time
+                      cancel_at_period_end:
+                        type: boolean
+                      is_payer:
+                        type: boolean
+                      can_open_portal:
+                        type: boolean
+                      can_cancel_at_period_end:
+                        type: boolean
+        '400':
+          description: Invalid server ID (`invalid_server_id`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden (`insufficient_permissions`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /servers/{id}/billing/checkout-session:
+    post:
+      tags:
+      - Servers
+      summary: Create a Stripe Checkout session for a server Mach boost
+      description: >-
+        Creates a Stripe Checkout session for a new Mach 1–3 server subscription. Allowed for
+        the server owner or a member with `manage_subscription` when
+        `allow_role_subscription_management` is enabled (always-fresh dangerous-action MFA
+        required when enforced). Rejects with `409 active_subscription_exists` if a live
+        subscription already exists. Mach 1 receives Founders-50 and a 30-day trial on the
+        server's first Stripe subscription; Mach 2 and Mach 3 use standard pricing only.
+        Rate limited to 5 requests per 10 minutes per user.
+      operationId: createServerCheckoutSession
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - plan
+              - interval
+              properties:
+                plan:
+                  type: string
+                  enum: [mach1, mach2, mach3]
+                interval:
+                  type: string
+                  enum: [month, year]
+                mfa_code:
+                  type: string
+                  maxLength: 256
+      responses:
+        '201':
+          description: Checkout session URL and expiration
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - url
+                - expires_at
+                properties:
+                  url:
+                    type: string
+                    format: uri
+                  expires_at:
+                    type: string
+                    format: date-time
+        '400':
+          description: Invalid server ID or request body (`invalid_server_id`, `invalid_request`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden or dangerous-action MFA required (`insufficient_permissions`, `mfa_required`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Server already has an active subscription (`active_subscription_exists`) or unpaid invoice
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Purchase unavailable (`purchase_unavailable`) or billing service unavailable (`billing_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /servers/{id}/billing/portal-session:
+    post:
+      tags:
+      - Servers
+      summary: Create a Stripe Customer Portal session for a server subscription
+      description: >-
+        Restricted strictly to the subscription payer (`403 payer_only` otherwise, including
+        missing servers to prevent UUID enumeration). Rate limited to 10 requests per 10 minutes
+        per user.
+      operationId: createServerPortalSession
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Customer Portal session URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - url
+                properties:
+                  url:
+                    type: string
+                    format: uri
+        '400':
+          description: Invalid server ID (`invalid_server_id`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Only the subscription payer can open the billing portal (`payer_only`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No live Stripe server subscription (for authorized server principals) or no matching billing account (`no_server_subscription`, `no_billing_account`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Billing service unavailable (`billing_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /servers/{id}/billing/cancel:
+    post:
+      tags:
+      - Servers
+      summary: Cancel a server's Stripe subscription at period end
+      description: >-
+        Sets `cancel_at_period_end=true` on the server's live Stripe subscription and returns
+        `{ server_id, subscription }`. Allowed for the subscription payer or the server owner
+        (always-fresh dangerous-action MFA required when enforced). Rate limited to 5 requests
+        per 10 minutes per user.
+      operationId: cancelServerSubscription
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
+                  maxLength: 256
+      responses:
+        '200':
+          description: Updated server subscription summary (`{ server_id, subscription }`)
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - server_id
+                - subscription
+                properties:
+                  server_id:
+                    type: string
+                    format: uuid
+                  subscription:
+                    type: object
+                    properties:
+                      tier:
+                        type: string
+                      status:
+                        type: string
+                      source:
+                        type: string
+                      current_period_start:
+                        type: string
+                        format: date-time
+                      current_period_end:
+                        type: string
+                        format: date-time
+                      cancel_at_period_end:
+                        type: boolean
+                      is_payer:
+                        type: boolean
+                      can_open_portal:
+                        type: boolean
+                      can_cancel_at_period_end:
+                        type: boolean
+        '400':
+          description: Invalid server ID or step-up payload (`invalid_server_id`, `invalid_request`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden or dangerous-action MFA required (`insufficient_permissions`, `mfa_required`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No live Stripe server subscription (for authorized owner or payer) (`no_server_subscription`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Billing service unavailable (`billing_unavailable`)
           content:
             application/json:
               schema:
