@@ -716,7 +716,7 @@ if [[ -n "$THREAD_ROWS" ]]; then
                     # "nobody decided and nobody noticed"; undecided is "we know this
                     # is open and here is what it waits on". Distinguishing them is
                     # what stops an open question being mis-filed as rejected or
-                    # rejected just to clear the gate.
+                    # accepted just to clear the gate.
                     echo "BLOCKING (open): awaiting ${evidence} — ${loc} (${bot})"
                     fail=1
                     continue

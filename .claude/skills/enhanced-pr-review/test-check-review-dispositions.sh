@@ -765,6 +765,37 @@ OPEN_OK=1 run_shim "Assertion 2: merged companion, review in progress -> pass" 0
 run_shim "Assertion 2: companion PR is merged -> pass" 0 "$COMPANION_DOC" \
     'echo "https://github.com/example-org/example-repo/pull/1234 MERGED"; exit 0'
 
+# Every merge-gate call site in the skills must pin CV_COMPANION_OPEN_OK=0, so a
+# shell that exported 1 cannot relax the merged-companion requirement. Run each
+# site's own command line with an exported 1: it must still block.
+merge_sites=0
+for skill in "$(dirname "$SCRIPT")/SKILL.md" "$(dirname "$SCRIPT")/../dev-lifecycle/SKILL.md"; do
+    [[ -f "$skill" ]] || continue
+    # Each skill has at most one review-time run (=1). A second =1 site means a
+    # merge-gate run was flipped to the relaxed value, which the loop below would skip.
+    review_sites=$(grep -cE 'CV_COMPANION_OPEN_OK=1 bash -c "\$GATE_SH" check-review-dispositions' "$skill" || true)
+    if [[ "$review_sites" -le 1 ]]; then
+        printf '  ok   %-52s\n' "at most one review-time site (${skill##*/skills/})"; pass=$((pass+1))
+    else
+        printf '  FAIL %-52s (found %d)\n' "at most one review-time site (${skill##*/skills/})" "$review_sites"; fail=$((fail+1))
+    fi
+    while IFS= read -r site; do
+        merge_sites=$((merge_sites+1))
+        gh_shim 'echo "https://github.com/example-org/example-repo/pull/1234 OPEN"; exit 0'
+        printf '%s' "$COMPANION_DOC" > "$TMP/f.json"
+        out=$(GATE_SH=$(<"$SCRIPT") PR_NUMBER=999 CV_COMPANION_OPEN_OK=1 CV_REVIEW_FIXTURE="$TMP/f.json" \
+            PATH="$TMP:$PATH" bash -c "$site" 999 2>&1); got=$?
+        if [[ "$got" -eq 1 && "$out" == *"companion PR #1234 is still open"* ]]; then
+            printf '  ok   %-52s (exit %d)\n' "merge gate ignores exported OPEN_OK (${skill##*/skills/})" "$got"; pass=$((pass+1))
+        else
+            printf '  FAIL %-52s (want 1, got %d)\n' "merge gate ignores exported OPEN_OK (${skill##*/skills/})" "$got"
+            printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1))
+        fi
+    done < <(grep -E 'bash -c "\$GATE_SH" check-review-dispositions' "$skill" | grep -v 'CV_COMPANION_OPEN_OK=1')
+done
+if [[ "$merge_sites" -ge 1 ]]; then printf '  ok   %-52s\n' "merge-gate call sites found ($merge_sites)"; pass=$((pass+1))
+else printf '  FAIL %-52s\n' "no merge-gate call site found in SKILL.md"; fail=$((fail+1)); fi
+
 run_shim "Assertion 2: companion PR closed unmerged -> block" 1 "$COMPANION_DOC" \
     'echo "https://github.com/example-org/example-repo/pull/1234 CLOSED"; exit 0' \
     "closed without merging"
