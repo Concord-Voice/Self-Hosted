@@ -25,8 +25,6 @@ assignees: ''
 
 ## MCP Server Re-vetting
 
-Reference: `docs/policies/mcp-server-policy.md`
-
 - [ ] Review each approved MCP server for new versions or security advisories
 - [ ] Re-assess pending MCP servers for approval/rejection
 - [ ] Verify credential scoping — no production secrets in MCP server configs
@@ -37,13 +35,10 @@ Reference: `docs/policies/mcp-server-policy.md`
 
 - [ ] Review `[internal]` security constraints — still accurate and complete?
 - [ ] Review `.github/copilot-instructions.md` — synced with [internal]?
-- [ ] Review `.github/instructions/codex-instructions.md` — still relevant?
-- [ ] Review domain-specific instructions (go-backend, react-frontend, media-plane, database-migrations)
+- [ ] Review .claude/rules/domains/*.md and .gitar/review/server.md — still accurate?
 - [ ] Check for documentation drift between instruction files and actual codebase
 
 ## CVE Watchlist Update
-
-Reference: `docs/policies/cve-watchlist.md`
 
 - [ ] Check for new CVEs in Claude Code
 - [ ] Check for new CVEs in GitHub Copilot

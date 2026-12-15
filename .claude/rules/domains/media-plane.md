@@ -5,7 +5,7 @@ paths:
   - "services/media-plane/Dockerfile"
 ---
 
-> **Imported from Concord-Voice-Alpha (@771eb3c) at the repo split.** References to `client/desktop/**`, `docs/runbooks/deploys.md`, `docs/reference/as-built-ledger.md`, `docs/superpowers/**`, managed (hosted) deploy workflows and Alpha's org rulesets point at Alpha, Desktop or the private ops repos. Use them for context; they are not files or CI in this repo.
+> The docs/superpowers/ files, docker-compose.staging.yml, docker-compose.failover.yml and ADRs 0006, 0016, 0029 and 0042 that this file cites are not in this repository. Treat them as background, not as files to open.
 
 # Media Plane Rules
 
@@ -14,7 +14,7 @@ paths:
 - Stack: mediasoup, Socket.IO 4.x, Redis, NATS (versions: `services/media-plane/package.json` — do not duplicate them here)
 - Key components: `RoomManager` (authoritative), `MediasoupService` (workers/routers only)
 
-## Logical login connection ownership and protocol 4 (#2272)
+## Logical login connection ownership and protocol 4
 
 - `lib/voiceAuthConnection.ts` installs a provisional exact connection-generation
   owner before registration awaits, including idle sockets. CP derives user/family
@@ -90,10 +90,10 @@ and protocol/control/lifecycle contract
 before changing proofs, receipts, ownership or health. See [API contracts](../../../docs/api/README.md),
 the as-built record and
 cutover/rollback procedure.
-Existing Redis auth fences still apply; #2271's separate budget and stronger
+Existing Redis auth fences still apply; a separate auth budget and stronger
 Redis-outage availability are not implemented by this contract.
 
-## Voice lifecycle publisher clock (post-#2231)
+## Voice lifecycle publisher clock
 
 All `voice.joined`, `voice.left`, `voice.room_empty`, and `voice.heartbeat`
 events use the shared `NatsService.nextVoiceLifecycleTimestamp()` helper. It
@@ -108,7 +108,7 @@ processes remain unordered. Cross-process qualification belongs to the control
 plane's exact lifecycle fences, PostgreSQL advisory locks and persisted
 watermarks, post-commit mutation replay, and authoritative heartbeat repair.
 
-## Participant identity is server-authoritative (post-#2109 / CV-CAN-017)
+## Participant identity is server-authoritative (CV-CAN-017)
 
 Voice participant display identity (`username` / `displayName` / `avatarUrl`) is
 **server-authoritative**, not client-supplied. The control-plane resolves it from the
@@ -140,11 +140,11 @@ therefore **cannot spoof its display identity to peers** (CWE-345).
   and drains once the control-plane rollout completes.
 - `socket.handshake.auth` still carries the display fields onto `socket.data` at the
   connection layer (they seed the fallback and the pre-join connection log), but they are
-  no longer trusted for the participant record or any peer/roster sink. `room_kind` remains
+  not trusted for the participant record or any peer/roster sink. `room_kind` remains
   a client-supplied routing hint that only selects which control-plane endpoint is consulted
   and grants no privilege.
 
-### The session id must be enforcement-addressable (post-#3362)
+### The session id must be enforcement-addressable
 
 `createAuthMiddleware` REFUSES a `user_id` claim that `isCanonicalEnforcementUUID` rejects,
 before `socket.data.userId` is ever assigned. A participant is keyed in the room by that exact
@@ -168,11 +168,10 @@ Accepted asymmetry: a token the control plane would admit by normalizing is refu
 mint path emits such a spelling, so producing one requires the signing secret.
 
 The refusal carries its **own** error message, not the `missing user_id` one directly above it.
-Sharing that string let the pre-existing missing-claim test pass off this branch once the
-presence check was deleted — proven by mutation, and the reason
-`.claude/rules/domains/tests.md` § Vacuity calls a shared observable a shadowed assertion.
+A shared string lets the missing-claim test pass with the presence check deleted, which is
+why `.claude/rules/domains/tests.md` § Vacuity calls a shared observable a shadowed assertion.
 
-## Channel admission convergence (post-#3140)
+## Channel admission convergence
 
 Channel admission is also two-phase: A1 stores an exact-socket candidate only in
 `Room.pendingChannelParticipants`; A2 reauthorizes after registration and before
@@ -196,7 +195,7 @@ reservations are swept independently from participant cleanup. `KeyedJoinFence`
 serializes each room/user's A1→A2/promotion-or-rollback path; distributed room
 ownership would require owner routing or distributed fencing.
 
-## DM admission and moderation convergence (post-#2231)
+## DM admission and moderation convergence
 
 DM admission is two-phase: authorize once (A1), register an exact-socket candidate, then
 authorize again (A2) with the exact `call_id` returned by A1 before `socket.join` or
@@ -238,7 +237,7 @@ room silently but emits normal terminal lifecycle when admitted history exists.
 Successful DM heartbeats retry disconnects for media-reported users who are no longer
 authoritative members; later hard-mute/deafen changes remain active-row-gated.
 
-### Durable exact-session enforcement (post-#3140)
+### Durable exact-session enforcement
 
 Before A2 promotion, the media plane registers an immutable exact-session record
 with the control plane: `session_generation`, process-local `node_boot_id`, room
@@ -270,7 +269,7 @@ rooms and disconnects sockets, but never releases registry rows or settles a
 parent obligation on timer inference. `/readyz` reports protocol 3 only while
 the lease, exact subscriber, durable command consumer and command owner are healthy.
 
-### Durable voice command consumer (#2551 / #2624)
+### Durable voice command consumer
 
 `VOICE_COMMANDS_V1` owns the exact `voice.commands.v1` subject. Its fixed contract
 is file storage, one replica, Limits retention, DiscardNew, MaxAge zero,
@@ -393,11 +392,11 @@ cutover and reaper can verify the selected instance. Fixed
 aggregate command counters may appear on local health with no ID dimensions;
 the closed operations-metrics catalog and Admin API remain unchanged.
 
-The #2623 transactional publisher sends accepted commands through the durable
+The control plane's transactional publisher sends accepted commands through the durable
 subject. Keep all compatibility handlers; removing them requires a separate
 reviewed change and is not necessary for durable delivery.
 
-### Required subscription availability (#2611)
+### Required subscription availability
 
 Initial NATS failure propagates. Before HTTP listen, register every core and
 request/reply enforcement subscriber as required, confirm the complete nonempty
@@ -417,8 +416,8 @@ Readiness, new Engine.IO/namespace connections and room admission fail immediate
 when the required set is unavailable. The approved maximum existing-socket grace
 is 30 seconds, measured from the first loss with a monotonic deadline. Repeated
 loss does not extend it. Recovery may cancel only after complete confirmation;
-late callbacks cannot bypass an elapsed deadline. Preserve #2624's earlier
-immediate quarantine on durable-authority loss.
+late callbacks cannot bypass an elapsed deadline. Preserve the earlier immediate
+quarantine on durable-authority loss (§ Native enforcement termination proof).
 
 At the deadline, force-close every remaining socket even if native proof is
 still pending. Capture/hold exact registry releases before clearing local release
@@ -428,7 +427,7 @@ renewing authority. Stop recovery timers/new installs at shutdown but retain liv
 exact request/reply handlers through registry release, native exit and owner
 release. Logs contain fixed classifications, never NATS subjects or raw errors.
 
-### Native enforcement termination proof (#2624)
+### Native enforcement termination proof
 
 Pinned mediasoup `Router.close`, transport close and `Worker.close` can return
 before native forwarding stops. `.closed`, cleared maps, observer close and
@@ -484,22 +483,22 @@ deadline. Clear ownership records only after proof; do not add a timeout release
 fallback, new grace period or environment variable.
 
 ## Socket.IO
-- Every client-invokable Socket.IO event is registered through `withRateLimit(socket, event, handler)` (`services/media-plane/src/lib/rateLimit.ts`, #2032) — the wrapper IS the registration (it calls `socket.on` internally), so a handler cannot exist without a declared budget. Budgets live in `EVENT_BUDGETS`, an exhaustive `Record<RoomEventName, RateBudget>` (`disconnect` is a lifecycle event and is excluded), so adding a union member without a budget is a compile error; a type-erased lookup miss degrades to the RESTRICTIVE `FALLBACK_BUDGET`, never to unlimited. On overflow the wrapper acks `{ error: 'rate_limited' }` — or emits `error` when the call supplied no ack — and **never invokes the handler**, so nothing partial is created. Token buckets live on `socket.data` and are freed with the socket; refill is lazy (computed on read), so there is no registry to prune and no timer to clear. Do NOT move the buckets to a module-level map, and do NOT register a handler with a bare `socket.on` — `tests/rateLimitRegistry.test.ts` fails on both. Budgets bound how FAST a socket may act; they do not bound accumulation — the per-participant structural caps below do that, and the two compose.
-- Attestation relay (#4206): the handshake's `attestation_token` / `machine_id` are relayed as `X-Attestation-Token` / `X-Machine-Id` ONLY on hops that carry the user's bearer (`attestationRelayHeaders` in `middleware/auth.ts`; `voiceAuthConnection.request` adds them only `if (token)`), never on a service-signed hop. `X-Session-ID` is NEVER taken from the client: `bearerAttestationHeaders` sets it from the verified `sid` of the bearer sent on that hop, so a client cannot point the lookup at another of its sessions. Values are UUID-only. `refresh-attestation` is a budgeted, no-ack event that replaces `handshake.auth.attestation_token` (`null` deletes it); it never touches an identity field. The control plane, not the media plane, decides whether the triple belongs to the bearer (CV-CAN-013).
-- Per-participant structural bounds (#2032) are a different axis from the #1542 per-room tier caps, which cannot express them (a 1000-participant room legitimately carries 1000 live mics). At most `MAX_RECV_TRANSPORTS_PER_PARTICIPANT` (4) live receive transports (VULN-009), and at most one live `mic`, one live `screen-audio`, and one live `screen` producer (`PARTICIPANT_PRODUCER_LIMITS`). On the send side, a participant holds at most one live send transport: a second `create-transport(send)` is refused while the first is open (D1, #2153) rather than replacing it in place. `camera` is REPLACE-IN-PLACE: a second camera produce supersedes the participant's older cameras once the replacement is fully registered (`supersedeOlderCameraProducers`), so the steady state is one camera per participant. `MAX_PARTICIPANT_CAMERA_PRODUCERS` (2) remains as the backstop that bounds the transient device-switch overlap and holds the ceiling under a concurrent burst, where several produces clear the synchronous reservation gate before any reaches the post-await eviction. A per-participant camera bound was deliberately absent at first, on the reasoning that the #1542 per-room cap already bounded it; an adversarial pass disproved that — the per-room cap is a SHARED resource counted with no per-owner term, so one participant could take every free-tier camera slot and deny camera to the rest of the room. The eviction routes through `closeProducer`, never a bare `producer.close()`, so it emits `producer-removed` and the room is told the superseded track is gone. It is invoked by the `produce` HANDLER in `index.ts`, not from inside `RoomManager.produce` — and that split is load-bearing, not incidental. `closeProducer` puts `producer-closed` on the wire immediately, while the replacement reaches the room as `new-producer` only after `produce()` returns (nothing subscribes to the internal `producer-added` event), so evicting inside `produce` sends the removal BEFORE the addition and every remote observes the publisher at zero cameras for a round trip. The announcement cannot move earlier instead: the handler auto-pauses audio for server-muted participants between `produce()` and the announcement, and announcing first would let a remote briefly consume a server-muted user. `tests/producerSupersession.test.ts` scans the real source to enforce both halves — every `roomManager.produce(` call site is paired with a supersede call, and the supersede call sits after the `new-producer` emit. Note this forecloses a genuine multi-camera client — supporting one means changing the eviction rule, not raising the number. `consume` is idempotent per `(participant, producerId, recvTransportId)` (VULN-010); the three-part key is required because a PiP window legitimately consumes one producer on a *second* recv transport of the same socket, and its transport component must come from the RESOLVED transport, never the caller's optional `transportId`. `RoomManager` owns every one of these checks: the committed count is always DERIVED from the authoritative map, so only the one-await-wide pending delta (`pendingRecvTransports`, `pendingProducerSources`, `pendingConsumeKeys`) has a release path, and check-and-reserve is synchronous — the #1539 TOCTOU discipline. The recv-transport check prunes already-closed transports in the same pass: an ICE/DTLS teardown emits no `routerclose`, so its map entry would otherwise hold the cap for the rest of the session.
-- Consumer allocation has four participant-wide bounds in addition to transport-scoped deduplication. `MAX_CONSUMERS_PER_PRODUCER_PER_PARTICIPANT` permits three copies of any one producer. `MAX_DUPLICATE_CONSUMERS_PER_PARTICIPANT` is 1,026: one Frames PiP copy of every mic and camera plus one screen PiP copy. `MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT` (3, `MAX_RECV_TRANSPORTS_PER_PARTICIPANT - 1`) separately caps duplicates whose server-recorded source is not `mic` or `camera`, so screen and screen-audio copies cannot spend the Frames PiP budget (#551). `MAX_CONSUMERS_PER_PARTICIPANT` is 2,083. `reserveConsumerSlot` synchronously checks live and pending reservations through `producerCopies`, `pendingDuplicateKeys`, `nonFramesDuplicateConsumers` and `pendingNonFramesDuplicateKeys` before native allocation, and every close path releases capacity through `releaseConsumerEntry`. Repeated consumption of the same producer on the same transport stays idempotent.
-- Connection admission (#2032) bounds what per-socket budgets structurally cannot — `socket.data` exists only AFTER a socket is established, so buckets keyed there cannot limit establishment. `allowRequest` (`lib/admissionGate.ts`) caps handshakes per source IP at `HANDSHAKE_BURST` (60) per `HANDSHAKE_WINDOW_MS` (10 s) over alternating fixed windows, in a store bounded by `MAX_TRACKED_IPS` (10 000) with oldest-insertion eviction. The client IP is resolved from the trusted proxy's `X-Real-IP` (falling back to the LAST `X-Forwarded-For` hop) and only when the immediate peer matches `TRUSTED_PROXIES` — nginx fronts this service, so `remoteAddress` is the proxy's address for every client, and an untrusted peer presenting the header is spoofing. Production accepts only non-empty exact IPv4 `/32` or IPv6 `/128` `TRUSTED_PROXIES` entries and exits on a broad or malformed value; development may use CIDRs for local topologies. It fails OPEN when no address can be resolved, and the gate is INERT when no trusted-proxy entry parses: with nothing trusted every client attributes to the nginx peer, and one shared bucket would deny voice deployment-wide on the first reconnect storm. `maxHttpBufferSize` is set explicitly to 256 KB (exceeding it CLOSES THE SESSION rather than rejecting one message, so it is sized ~58x over the largest inbound frame measured against production on 2026-08-19 — `update-rtp-capabilities` at 4,505 B; note `join-room` carries NO `rtpCapabilities`, it sends `undefined` and the client emits them after `device.load`, so join-room itself measures 94 B), `connectTimeout` is 10 s (the window a client holds a socket with zero authentication), and `perMessageDeflate` is left at its `false` default DELIBERATELY — compression on attacker-controlled inbound payloads is a decompression-amplification vector. Do not enable it for "performance".
+- Every client-invokable Socket.IO event is registered through `withRateLimit(socket, event, handler)` (`services/media-plane/src/lib/rateLimit.ts`) — the wrapper IS the registration (it calls `socket.on` internally), so a handler cannot exist without a declared budget. Budgets live in `EVENT_BUDGETS`, an exhaustive `Record<RoomEventName, RateBudget>` (`disconnect` is a lifecycle event and is excluded), so adding a union member without a budget is a compile error; a type-erased lookup miss degrades to the RESTRICTIVE `FALLBACK_BUDGET`, never to unlimited. On overflow the wrapper acks `{ error: 'rate_limited' }` — or emits `error` when the call supplied no ack — and **never invokes the handler**, so nothing partial is created. Token buckets live on `socket.data` and are freed with the socket; refill is lazy (computed on read), so there is no registry to prune and no timer to clear. Do NOT move the buckets to a module-level map, and do NOT register a handler with a bare `socket.on` — `tests/rateLimitRegistry.test.ts` fails on both. Budgets bound how FAST a socket may act; they do not bound accumulation — the per-participant structural caps below do that, and the two compose.
+- Attestation relay: the handshake's `attestation_token` / `machine_id` are relayed as `X-Attestation-Token` / `X-Machine-Id` ONLY on hops that carry the user's bearer (`attestationRelayHeaders` in `middleware/auth.ts`; `voiceAuthConnection.request` adds them only `if (token)`), never on a service-signed hop. `X-Session-ID` is NEVER taken from the client: `bearerAttestationHeaders` sets it from the verified `sid` of the bearer sent on that hop, so a client cannot point the lookup at another of its sessions. Values are UUID-only. `refresh-attestation` is a budgeted, no-ack event that replaces `handshake.auth.attestation_token` (`null` deletes it); it never touches an identity field. The control plane, not the media plane, decides whether the triple belongs to the bearer (CV-CAN-013).
+- Per-participant structural bounds are a different axis from the per-room tier caps (§ Per-room media limits), which cannot express them (a 1000-participant room legitimately carries 1000 live mics). At most `MAX_RECV_TRANSPORTS_PER_PARTICIPANT` (4) live receive transports (VULN-009), and at most one live `mic`, one live `screen-audio`, and one live `screen` producer (`PARTICIPANT_PRODUCER_LIMITS`). On the send side, a participant holds at most one live send transport: a second `create-transport(send)` is refused while the first is open (media-rate policer D1) rather than replacing it in place. `camera` is REPLACE-IN-PLACE: a second camera produce supersedes the participant's older cameras once the replacement is fully registered (`supersedeOlderCameraProducers`), so the steady state is one camera per participant. `MAX_PARTICIPANT_CAMERA_PRODUCERS` (2) remains as the backstop that bounds the transient device-switch overlap and holds the ceiling under a concurrent burst, where several produces clear the synchronous reservation gate before any reaches the post-await eviction. The per-room cap does not bound this: it is a SHARED resource counted with no per-owner term, so one participant could take every free-tier camera slot and deny camera to the rest of the room. The eviction routes through `closeProducer`, never a bare `producer.close()`, so it emits `producer-removed` and the room is told the superseded track is gone. It is invoked by the `produce` HANDLER in `index.ts`, not from inside `RoomManager.produce` — and that split is load-bearing, not incidental. `closeProducer` puts `producer-closed` on the wire immediately, while the replacement reaches the room as `new-producer` only after `produce()` returns (nothing subscribes to the internal `producer-added` event), so evicting inside `produce` sends the removal BEFORE the addition and every remote observes the publisher at zero cameras for a round trip. The announcement cannot move earlier instead: the handler auto-pauses audio for server-muted participants between `produce()` and the announcement, and announcing first would let a remote briefly consume a server-muted user. `tests/producerSupersession.test.ts` scans the real source to enforce both halves — every `roomManager.produce(` call site is paired with a supersede call, and the supersede call sits after the `new-producer` emit. Note this forecloses a genuine multi-camera client — supporting one means changing the eviction rule, not raising the number. `consume` is idempotent per `(participant, producerId, recvTransportId)` (VULN-010); the three-part key is required because a PiP window legitimately consumes one producer on a *second* recv transport of the same socket, and its transport component must come from the RESOLVED transport, never the caller's optional `transportId`. `RoomManager` owns every one of these checks: the committed count is always DERIVED from the authoritative map, so only the one-await-wide pending delta (`pendingRecvTransports`, `pendingProducerSources`, `pendingConsumeKeys`) has a release path, and check-and-reserve is synchronous — the TOCTOU discipline of § Per-room media limits. The recv-transport check prunes already-closed transports in the same pass: an ICE/DTLS teardown emits no `routerclose`, so its map entry would otherwise hold the cap for the rest of the session.
+- Consumer allocation has four participant-wide bounds in addition to transport-scoped deduplication. `MAX_CONSUMERS_PER_PRODUCER_PER_PARTICIPANT` permits three copies of any one producer. `MAX_DUPLICATE_CONSUMERS_PER_PARTICIPANT` is 1,026: one Frames PiP copy of every mic and camera plus one screen PiP copy. `MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT` (3, `MAX_RECV_TRANSPORTS_PER_PARTICIPANT - 1`) separately caps duplicates whose server-recorded source is not `mic` or `camera`, so screen and screen-audio copies cannot spend the Frames PiP budget. `MAX_CONSUMERS_PER_PARTICIPANT` is 2,083. `reserveConsumerSlot` synchronously checks live and pending reservations through `producerCopies`, `pendingDuplicateKeys`, `nonFramesDuplicateConsumers` and `pendingNonFramesDuplicateKeys` before native allocation, and every close path releases capacity through `releaseConsumerEntry`. Repeated consumption of the same producer on the same transport stays idempotent.
+- Connection admission bounds what per-socket budgets structurally cannot — `socket.data` exists only AFTER a socket is established, so buckets keyed there cannot limit establishment. `allowRequest` (`lib/admissionGate.ts`) caps handshakes per source IP at `HANDSHAKE_BURST` (60) per `HANDSHAKE_WINDOW_MS` (10 s) over alternating fixed windows, in a store bounded by `MAX_TRACKED_IPS` (10 000) with oldest-insertion eviction. The client IP is resolved from the trusted proxy's `X-Real-IP` (falling back to the LAST `X-Forwarded-For` hop) and only when the immediate peer matches `TRUSTED_PROXIES` — nginx fronts this service, so `remoteAddress` is the proxy's address for every client, and an untrusted peer presenting the header is spoofing. Production accepts only non-empty exact IPv4 `/32` or IPv6 `/128` `TRUSTED_PROXIES` entries and exits on a broad or malformed value; development may use CIDRs for local topologies. It fails OPEN when no address can be resolved, and the gate is INERT when no trusted-proxy entry parses: with nothing trusted every client attributes to the nginx peer, and one shared bucket would deny voice deployment-wide on the first reconnect storm. `maxHttpBufferSize` is set explicitly to 256 KB (exceeding it CLOSES THE SESSION rather than rejecting one message, so it is sized ~58x over the largest inbound frame measured in production — `update-rtp-capabilities` at 4,505 B; note `join-room` carries NO `rtpCapabilities`, it sends `undefined` and the client emits them after `device.load`, so join-room itself measures 94 B), `connectTimeout` is 10 s (the window a client holds a socket with zero authentication), and `perMessageDeflate` is left at its `false` default DELIBERATELY — compression on attacker-controlled inbound payloads is a decompression-amplification vector. Do not enable it for "performance".
 - Validate all incoming event data types and structure
 - Events should be idempotent (e.g., join room when already in room = no-op)
 - Consider abuse scenarios for new event handlers
 - `close-recv-transport` accepts only a non-empty `{ transportId }`; room/user identity comes exclusively from authenticated socket state. Resolve the ID only in that participant's `recvTransports` map, never through the send transport or another participant. Owned closes delete the map entry before `close()`; retries, unknown IDs, foreign IDs, and send-transport IDs receive the same idempotent success acknowledgement so the event cannot enumerate resources. Mediasoup's existing consumer `transportclose` handlers remain authoritative for consumer, layer-demand, and last-N cleanup.
 - `join-room.mediaFrameCryptoVersion` is the media E2EE frame-format admission boundary. Reject missing or unaccepted values before authoritative participant storage, reconnect cleanup, or `e2eeEpoch` mutation. This is a compatibility gate for AES-256 media frames, not proof that a modified client honestly encrypted. **v6 is current:** Opus/VP8/VP9 use a 23-byte whole-frame trailer; H.264 uses a 22-byte Annex-B/NAL-aware mini-header; AV1 uses that 22-byte mini-header per protected OBU. All carry version `6` and the codec scheme (Opus `1`, VP8 `2`, VP9 `3`, AV1 `4`, H.264 `5`); their AAD binds the codec-defined retained clear bytes. The accepted rollout set is exactly `{3, 4, 5, 6}`. An empty channel room seeds from its first accepted joiner; an empty DM room seeds only when an A2-approved candidate is promoted. Every later authoritative join must equal that occupied room's version. Current v6-capable servers return the typed `CryptoVersionMismatchError` (`code: 'crypto_version_mismatch'`, `{roomVersion, joinVersion}`) for either mismatch direction. A v5 server instead rejects v6 with its generic unsupported-version acknowledgement; do not claim actionable older-server UX until that server behavior is upgraded. Never ratchet an occupied room to a joining client's version: doing so leaves existing peers on mutually undecryptable formats. The active room's version changes only after the room empties/closes and is seeded again.
-- `request-keyframe` is receiver-triggered video recovery after E2EE decrypt catch-up. Payload is `{ senderUserId }`; the handler validates the requester is in the room, the sender is in the room, and only calls `consumer.requestKeyFrame()` on requester-side video consumers attached to that sender's active `camera` / `screen` producers. It is idempotent and cooldown-limited **per (requester, sender) pair** (`KEYFRAME_REQUEST_COOLDOWN_MS`, currently 5s), the cooldown map living on the REQUESTER's `Participant` (keyed by `senderUserId`) so cleanup rides the participant lifecycle. It was previously one room-level map keyed by the sender alone, which gave every viewer of a sender a single shared 5s slot: one viewer could hold it and deny keyframe recovery to all the others (#2032 / VULN-011). Do NOT fix that by re-keying the room-level map instead — its prune is `delete(participant.userId)`, and a pair key would silently turn that prune into a no-op and leak the map. This semantic cooldown composes with — and is tighter than — the general per-socket `request-keyframe` budget.
-- `update-test-status` (#1163 device-testing indicator) is rate-limited per participant with a sliding window (`TESTING_STATUS_WINDOW_MS` / `TESTING_STATUS_MAX_CHANGES` in `setTestingStatus.ts`, #2030): only STATE-CHANGING calls count (same-state calls are an idempotent no-op), and beyond the in-window budget the handler acks `rate_limited` without mutating state or broadcasting `participant-testing-changed`. This is the #1163 spec §7.5 mitigation, composed ABOVE the general per-socket limiter (#2032): the coarse `update-test-status` budget is a ceiling on arrival rate, this window is the authoritative semantic limit. Limiter timestamps live on the `Participant` so cleanup rides the participant lifecycle — do NOT move them to a module-level map.
+- `request-keyframe` is receiver-triggered video recovery after E2EE decrypt catch-up. Payload is `{ senderUserId }`; the handler validates the requester is in the room, the sender is in the room, and only calls `consumer.requestKeyFrame()` on requester-side video consumers attached to that sender's active `camera` / `screen` producers. It is idempotent and cooldown-limited **per (requester, sender) pair** (`KEYFRAME_REQUEST_COOLDOWN_MS`, currently 5s), the cooldown map living on the REQUESTER's `Participant` (keyed by `senderUserId`) so cleanup rides the participant lifecycle. A room-level map keyed by the sender alone would give every viewer of a sender a single shared 5s slot: one viewer could hold it and deny keyframe recovery to all the others (VULN-011). Do NOT re-key a room-level map by the pair instead — its prune is `delete(participant.userId)`, and a pair key would silently turn that prune into a no-op and leak the map. This semantic cooldown composes with — and is tighter than — the general per-socket `request-keyframe` budget.
+- `update-test-status` (device-testing indicator) is rate-limited per participant with a sliding window (`TESTING_STATUS_WINDOW_MS` / `TESTING_STATUS_MAX_CHANGES` in `setTestingStatus.ts`): only STATE-CHANGING calls count (same-state calls are an idempotent no-op), and beyond the in-window budget the handler acks `rate_limited` without mutating state or broadcasting `participant-testing-changed`. It is composed ABOVE the general per-socket limiter: the coarse `update-test-status` budget is a ceiling on arrival rate, this window is the authoritative semantic limit. Limiter timestamps live on the `Participant` so cleanup rides the participant lifecycle — do NOT move them to a module-level map.
 - `set-preferred-layers` is receiver-triggered layer demand for owned camera or screen video consumers. Payload must be parsed and bounded at the Socket.IO boundary: non-empty owned `consumerId`, layer values 0–2, boolean visibility/focus/pressure flags, finite non-negative CSS dimensions, finite positive `devicePixelRatio`, and role in `thumbnail|grid|focus`. `RoomManager` must then verify ownership, video kind, and server-set `appData.source`. Camera demand is entitlement-clamped and stored for the room camera gate; non-SVC screen demand is stored for the per-sharer screen gate; SVC screen demand is validated and applied immediately but never stored as gate state. Call `consumer.setPreferredLayers()` only when mediasoup reports `consumer.type` as `simulcast` or `svc`.
-- `resume-consumer` refuses to resume an **audio** consumer while the participant is `serverDeafened` (moderation deafen, #2162). `serverDeafenUser` pauses all audio consumers; without this audio-only guard a client `resume-consumer` — e.g. the per-stream screenshare **unmute** — would re-forward audio and bypass moderation. **Video** consumers still resume (deafen silences incoming audio, it does not blind the viewer). Mirrors the `lastNPausedConsumers` resume-guard shape and is regression-locked by the "moderation (serverDeafened) guard (#2162)" suite in `roomManager.test.ts`. Per-stream screenshare **mute reuses the existing `pause-consumer`/`resume-consumer` primitives** (no new socket event); the desktop renderer's `ConsumerPauseCoordinator` `'stream-mute'` reason drives the server pause and **re-applies** the viewer's intent whenever a `screen-audio` consumer is recreated (reconnect / stream restart), keyed on the sharer's userId. `screen-audio` consumers are never in `lastNPausedConsumers`, so per-stream mute never fights the audio last-N cap.
+- `resume-consumer` refuses to resume an **audio** consumer while the participant is `serverDeafened` (moderation deafen). `serverDeafenUser` pauses all audio consumers; without this audio-only guard a client `resume-consumer` — e.g. the per-stream screenshare **unmute** — would re-forward audio and bypass moderation. **Video** consumers still resume (deafen silences incoming audio, it does not blind the viewer). Mirrors the `lastNPausedConsumers` resume-guard shape and is regression-locked by the "moderation (serverDeafened) guard (#2162)" suite in `roomManager.test.ts`. Per-stream screenshare **mute reuses the existing `pause-consumer`/`resume-consumer` primitives** (no new socket event); the desktop renderer's `ConsumerPauseCoordinator` `'stream-mute'` reason drives the server pause and **re-applies** the viewer's intent whenever a `screen-audio` consumer is recreated (reconnect / stream restart), keyed on the sharer's userId. `screen-audio` consumers are never in `lastNPausedConsumers`, so per-stream mute never fights the audio last-N cap.
 
-- **Media-rate policer wire additions (#2153), all additive — no IPC contract change.**
+- **Media-rate policer wire additions, all additive — no IPC contract change.**
   `producer-paused` / `producer-resumed` gain `kind: 'audio'|'video'` and `source` at **all three**
   existing emit sites; the policer's own pause emits to peers only (`except(ownerSocketId)`).
   `media-policy-notice` (new, server → owner socket only) is `{producerId, kind, source,
@@ -509,7 +508,7 @@ fallback, new grace period or environment variable.
   `{error:'Media policy cooldown', code:'media_policy_cooldown', retryAfterSec}` while the caller is
   in cooldown, and `resume-producer` returns `{error:'media_policy_paused', message:'Paused by media
   policy'}` while the target producer is latched — this last ack is not authoritative for the UI
-  (F6: the client's own `resume-producer` emit carries no ack callback today), so the client-side
+  (the client's own `resume-producer` emit carries no ack callback today), so the client-side
   lock is the actual enforcement-visible mechanism; the ack exists for callers that do listen.
 - **Displaced-socket eviction (VULN-159).** `lib/roomAdmissionCommit.ts` is the only home of
   `commitChannelAdmission` and `commitDMAdmission`. Both capture the same-user socket that the
@@ -541,22 +540,22 @@ fallback, new grace period or environment variable.
 - **Handshake `username` (VULN-147).** `middleware/auth.ts` refuses a `username` longer than
   `HANDSHAKE_USERNAME_MAX_CHARS` (64) with `Username too long`, in its own `deny()` branch.
 
-## Socket.IO Origin Gate Parity (post-#830, codified by #894)
+## Socket.IO Origin Gate Parity
 
 The Socket.IO `cors.origin` callback lives at `services/media-plane/src/lib/originGate.ts` (extracted from `index.ts` for testability) and MUST maintain semantic parity with the control-plane CORS middleware at `services/control-plane/internal/middleware/cors.go:17`:
 
 - `!origin` (no Origin header — curl, native test harnesses) → ALLOW. Browser clients always carry an Origin.
 - `'null'` (sandboxed iframes, `data:` URLs) → REJECT. Never reflect to a credentialed Socket.IO connection. The reject is case-insensitive and whitespace-tolerant (`'NULL'`, `' null '`, etc. all reject) to defend against non-browser-client casing variants.
-- `'file://'` (legacy Electron pre-#830) → REJECT. After #830 the bundled desktop renderer runs at `app://concord`, which must be in `config.allowedOrigins` — NOT exempt-allowed at the gate.
+- `'file://'` (legacy Electron renderer origin) → REJECT. The bundled desktop renderer runs at `app://concord`, which must be in `config.allowedOrigins` — NOT exempt-allowed at the gate.
 - Origin in `config.allowedOrigins` (or wildcard `'*'`) → ALLOW. Exact-match semantics, mirroring `cors.go:32`.
-- `spa-cache://concord` (signed LKG SPA cache renderer, #1880) → ALLOW *only when in `config.allowedOrigins`*, exactly like `app://concord`. The cached renderer connects to media-plane for voice with `Origin: spa-cache://concord`, so it is allowlisted in the media-plane production `ALLOWED_ORIGINS` literal (`docker-compose.production.yml`) alongside `app://concord` and the Pages origin — added by #1889 before cache activation. NOT exempt-allowed at the gate.
+- `spa-cache://concord` (signed LKG SPA cache renderer) → ALLOW *only when in `config.allowedOrigins`*, exactly like `app://concord`. The cached renderer connects to media-plane for voice with `Origin: spa-cache://concord`, so it is allowlisted in the media-plane production `ALLOWED_ORIGINS` literal (`docker-compose.production.yml`) alongside `app://concord` and the Pages origin. NOT exempt-allowed at the gate.
 - Everything else → REJECT.
 
-**Production guard (codified by #894 reconcile):** the config loader at `services/media-plane/src/config/index.ts` fatal-exits at startup if `ALLOWED_ORIGINS` contains `'*'` while `NODE_ENV=production`. Socket.IO is configured with `credentials: true`; a wildcard credentialed origin is CWE-942 cross-origin hijack. The runtime gate keeps the `'*'` branch for parity (dev/staging operators may legitimately set it); the prod guard is the foot-gun-prevention layer.
+**Production guard:** the config loader at `services/media-plane/src/config/index.ts` fatal-exits at startup if `ALLOWED_ORIGINS` contains `'*'` while `NODE_ENV=production`. Socket.IO is configured with `credentials: true`; a wildcard credentialed origin is CWE-942 cross-origin hijack. The runtime gate keeps the `'*'` branch for parity (dev/staging operators may legitimately set it); the prod guard is the foot-gun-prevention layer.
 
-**Worker-count guard (#2178):** the same config loader fatal-exits when `NUM_WORKERS` is not an integer in `[1, MAX_MEDIASOUP_WORKERS]` (`parseWorkerCountEnv`; the ceiling is `32`). Both bounds are load-bearing and they fail differently. A zero or unparseable count builds an EMPTY worker pool, `init()` still resolves, `/health` answers 200 — and then worker placement throws a typed `NoWorkersAvailableError` (`lib/workerSelection.ts`, #3149) which the join handler returns as an ordinary join-error ack via `emitJoinError`. That last hop is verified by inspection, not by test: `src/index.ts` is in `vitest.config.ts`'s coverage `exclude`, so no test reaches the socket-ack seam. The typed error's `code` never crosses the wire — `emitJoinError` special-cases only `CryptoVersionMismatchError` — so do not describe it as a client-visible code. The process **does not crash**: it serves `/health` 200 indefinitely while failing every voice join, so nothing restarts it. An oversized count is the likelier typo, and absent the ceiling it would fork more subprocesses than the container cgroup can hold — `init()` would never resolve, `/health` would never answer, and a scoped deploy's `--wait --wait-timeout 180` would fail with the old container already gone. Both descriptions are of what the guard PREVENTS: since #2178 neither value reaches the worker loop, because the loader exits first. `NUM_WORKERS` is a **per-file compose literal**, never an interpolation: `"4"` in `docker-compose.yml` (which declares no `cpus` limit, so it matches the code default) and `"3"` in `docker-compose.production.yml`, sized to that file's `deploy.resources.limits.cpus: '3'`. A mediasoup worker is a single-threaded C++ subprocess pinned to one core, so N > cpus oversubscribes the CFS quota and surfaces as RTP jitter rather than as a failure. Nothing enforces agreement between the two — the compose comment is the coupling; change them together.
+**Worker-count guard:** the same config loader fatal-exits when `NUM_WORKERS` is not an integer in `[1, MAX_MEDIASOUP_WORKERS]` (`parseWorkerCountEnv`; the ceiling is `32`). Both bounds are load-bearing and they fail differently. A zero or unparseable count builds an EMPTY worker pool, `init()` still resolves, `/health` answers 200 — and then worker placement throws a typed `NoWorkersAvailableError` (`lib/workerSelection.ts`) which the join handler returns as an ordinary join-error ack via `emitJoinError`. That last hop is verified by inspection, not by test: `src/index.ts` is in `vitest.config.ts`'s coverage `exclude`, so no test reaches the socket-ack seam. The typed error's `code` never crosses the wire — `emitJoinError` special-cases only `CryptoVersionMismatchError` — so do not describe it as a client-visible code. The process **does not crash**: it serves `/health` 200 indefinitely while failing every voice join, so nothing restarts it. An oversized count is the likelier typo, and absent the ceiling it would fork more subprocesses than the container cgroup can hold — `init()` would never resolve, `/health` would never answer, and a scoped deploy's `--wait --wait-timeout 180` would fail with the old container already gone. Both descriptions are of what the guard PREVENTS: neither value reaches the worker loop, because the loader exits first. `NUM_WORKERS` is a **per-file compose literal**, never an interpolation: `"4"` in `docker-compose.yml` (which declares no `cpus` limit, so it matches the code default) and `"3"` in `docker-compose.production.yml`, sized to that file's `deploy.resources.limits.cpus: '3'`. A mediasoup worker is a single-threaded C++ subprocess pinned to one core, so N > cpus oversubscribes the CFS quota and surfaces as RTP jitter rather than as a failure. Nothing enforces agreement between the two — the compose comment is the coupling; change them together.
 
-**Do NOT re-introduce** an unconditional allow for `'null'` or `'file://'` — these were the pre-#830 mental model that #894 retired. If a future Electron change needs a new privileged scheme, register it (see `app://concord` in `.claude/rules/electron.md` (in Desktop)) and add it to `ALLOWED_ORIGINS`, do not carve a gate exemption.
+**Do NOT re-introduce** an unconditional allow for `'null'` or `'file://'` — both are untrusted origins. If a future Electron change needs a new privileged scheme, register it (see `app://concord` in the Desktop repo's electron rules) and add it to `ALLOWED_ORIGINS`, do not carve a gate exemption.
 
 ## Log bounds (VULN-157)
 
@@ -564,15 +563,15 @@ The Socket.IO `cors.origin` callback lives at `services/media-plane/src/lib/orig
 
 ## mediasoup Patterns
 - One router per room via `MediasoupService.getOrCreateRouter()`
-- Routers are placed on the **least-loaded worker by live consumer count**, not round-robin
-  (#3149). `RoomManager` supplies per-room counts through a provider installed at wiring time;
+- Routers are placed on the **least-loaded worker by live consumer count**, not round-robin.
+  `RoomManager` supplies per-room counts through a provider installed at wiring time;
   `MediasoupService` owns the room→worker assignment and sums per worker. Do NOT add a shadow
   tally — the count is enumerated from authoritative room state at selection time.
 - **Ties break on the fewest assigned routers, NOT the lowest index**, and that is load-bearing
   rather than a refinement. A room reports 0 consumers until a second participant joins AND
   completes a client-driven `consume` — seconds. Under a lowest-index tie-break every room
-  created in that fill window took worker 0 and stayed there for life, making a burst strictly
-  worse than the round-robin it replaced. Breaking on room count restores round-robin's one
+  created in that fill window would take worker 0 and stay there for life, making a burst strictly
+  worse than round-robin. Breaking on room count restores round-robin's one
   virtue — correctness under zero information — while load still dominates whenever it is known.
   Do not "simplify" this back to a lowest-index tie-break.
 - The surviving residual is **same-tick creation only**: `this.routers.set` runs after
@@ -582,7 +581,7 @@ The Socket.IO `cors.origin` callback lives at `services/media-plane/src/lib/orig
 - One send transport plus multiple receive transports per participant (main window + PiP); receive transports are keyed by ID and closed only through owner-scoped `RoomManager` operations
 - `RoomManager` handles produce/consume/connectTransport/closeRecvTransport — do NOT recreate these on MediasoupService
 - Always clean up transports and consumers on participant leave
-- **Media-policy latch (#2153).** `policed` lives on the `ProducerEntry` and is set exactly once,
+- **Media-policy latch.** `policed` lives on the `ProducerEntry` and is set exactly once,
   **synchronously, before** `await pause()` — never after, so a resume racing the pause cannot slip
   through the gap between latching and the await settling. Nothing ever sets it back to `false`; it
   is removed only together with the entry, on both close paths (`closeProducer` and
@@ -617,9 +616,9 @@ The Socket.IO `cors.origin` callback lives at `services/media-plane/src/lib/orig
   stalls, or a slow teardown extend wall time. This is a bound in completed failed samples,
   not per-packet ingress shaping.
 
-## Per-room media limits (post-#1539, tier-aware post-#1542)
+## Per-room media limits (tier-aware)
 
-### Server Voice participant admission (#2231)
+### Server Voice participant admission
 
 Channel rooms have one hard, non-tier-tunable participant ceiling:
 `MAX_SERVER_VOICE_PARTICIPANTS = 1000` in `roomManager.ts`. The 1,000th unique
@@ -673,35 +672,33 @@ deleting it. Those heartbeats were already outside the former 255-participant
 control-plane bound; the rollout must not depend on them becoming newly accepted.
 
 Camera and screenshare producers are capped **per room** at the `produce` boundary
-(`roomManager.ts`), and since #1542 both caps are **tier-aware** (ADR-0029):
+(`roomManager.ts`), and both caps are **tier-aware** (ADR-0029):
 
 - **Cap-tier resolution** is `resolveRoomCapTier(room)` — a pure, synchronous helper.
   **Channel rooms follow the SERVER's Mach tier** (`room.ownerTier`, from the
-  `room_owner_tier` field on the channel join-authorize response). Since 2026-07-10
-  (ADR-0029 amendment) the control-plane fills that field from the server SUBSCRIPTION
+  `room_owner_tier` field on the channel join-authorize response). Per the
+  ADR-0029 amendment, the control-plane fills that field from the server SUBSCRIPTION
   axis — `entitlements.RoomCapTierForServer(h.serverTier(serverID))` — NOT the channel
   owner's personal plan: the server subscription provisions the channel's egress, so
   **neither a premium *member* NOR a premium *owner* on a free server raises a
   large/public channel's cap** (the abuse vector the asymmetry closes; Groundspeed →
   free, any Mach/selfhost → premium, collapsed to the SAME binary `'free'|'premium'`
   wire — the media-plane parse at `auth.ts` and this helper are unchanged). The
-  `room_owner_tier` field name is retained for wire stability though it no longer keys
+  `room_owner_tier` field name is retained for wire stability though it does not key
   off the owner. **DM rooms follow the MAX tier among present participants**
-  (`Participant.tier`, the #1300 server-authoritative per-user datum — no new wire
+  (`Participant.tier`, the server-authoritative per-user datum of § Per-user tier media gating — no new wire
   field; for DM rooms it arrives via the `media_entitlements` object on
-  `POST /dm/conversations/:id/voice/authorize`, added to that endpoint by the #1542
-  review reconciliation). Anything unknown/absent/empty fails closed to `'free'`. Both
+  `POST /dm/conversations/:id/voice/authorize`). Anything unknown/absent/empty fails closed to `'free'`. Both
   inputs are server-authoritative join-authorize values — never `socket.handshake.auth`.
 - **Camera:** `resolveVideoPublisherCap(room)` = free `config.freeVideoPublisherCap`
   (default **8**, env `FREE_VIDEO_PUBLISHER_CAP`) / premium `PREMIUM_VIDEO_PUBLISHER_CAP`
   (**25**), clamped `[1, ABSOLUTE_VIDEO_PUBLISHER_CEILING = 25]`.
 - **Screenshare:** `resolveScreenProducerCap(room)` = free `config.freeScreenProducerCap`
   (default **8**, env `FREE_SCREEN_PRODUCER_CAP`) / premium `PREMIUM_SCREEN_PRODUCER_CAP`
-  (**16**), clamped `[1, ABSOLUTE_SCREEN_PRODUCER_CEILING = 16]`. This replaces the flat
-  pre-#1542 `SCREEN_PRODUCER_CAP = 5` constant. Raised from the #1542 free 1 / premium 3
-  for competitive parity (2026-07): major comms platforms cap stream *quality*, not concurrency —
+  (**16**), clamped `[1, ABSOLUTE_SCREEN_PRODUCER_CEILING = 16]`. Reason for these
+  values: comparable platforms cap stream *quality*, not concurrency —
   every voice-channel participant can Go Live simultaneously — so a 1-stream free room
-  was a visible product gap (founder decision; see the ADR-0029 addendum). Free 8
+  is a visible product gap (see the ADR-0029 addendum). Free 8
   matches the free camera cap; premium 16 = 2× free.
 - Both resolvers clamp **both** ends: the upper bound stops a tier value raising the
   global ceiling; the lower bound (1) stops a 0/negative tier value — which bypasses
@@ -737,14 +734,14 @@ With both in place the server-side reject of the (cap+1)th camera `produce` genu
 cannot be bypassed by the client — a producer only exists if the SFU creates it, and the
 cap holds under concurrency and mislabeling.
 
-**Tier-seam (#1294 — realized by #1542):** the per-room seam is now live:
+**Tier-seam:** the per-room seam is live:
 `resolveVideoPublisherCap` / `resolveScreenProducerCap` read `resolveRoomCapTier(room)` and
 return the paid value for premium rooms (camera paid = the ceiling, 25 — raising paid above
 25 means touching `ABSOLUTE_VIDEO_PUBLISHER_CEILING`, not just the resolver). Do NOT hardcode
-a per-tier branch elsewhere; the resolvers remain the single seam. Rationale:
-`docs/design/media-egress/cost-scale-model.md` §7 (P0 capacity guardrail) + ADR-0029.
+a per-tier branch elsewhere; the resolvers remain the single seam. Rationale: the
+media-egress cost-scale model §7 (P0 capacity guardrail; not in this repository) + ADR-0029.
 
-**Consumer priority (#1542):** at consume-time the SFU sets `consumer.setPriority()` from
+**Consumer priority:** at consume-time the SFU sets `consumer.setPriority()` from
 the *producer's* source via `consumerPriorityForSource` — **audio (`mic`, 255) >
 screenshare (`screen`/`screen-audio`, 128) > webcam (`camera`, 1)** — so under BWE
 congestion the transport sheds webcam before screenshare before audio. It is a BWE hint at
@@ -779,15 +776,15 @@ notifications are still pending; the existing OFF debounce bridges a normal repl
 - The **HEVC family is hardware-gated and never enters a floor** per
   [ADR-0044](../../../docs/adr/0044-codec-admission-policy.md). There is no `video/H265` entry in the
   router `mediaCodecs` list and no mediasoup worker codec class for it, so it cannot be intersected
-  today. When #3241 adds one behind a router flag, HEVC is admitted only where both ends report
+  today. When one is added behind a router flag, HEVC is admitted only where both ends report
   hardware — it is a capability-gated tier, not a floor candidate, and it has no software fallback.
   **Concretely: `canonicalVideoCodecKey` must not gain an H265 branch until a hardware-provenance
   signal exists and is checked at that branch.** `RtpCapabilities` carries no hardware/software
   distinction for ANY codec — the floor already cannot tell AV1-HW from AV1-SW — so adding H265 the
   way AV1, VP8, VP9 and H.264 were added would silently admit software-only peers into the floor.
-  #3241 lands the provenance signal in the same change that adds the branch, never after.
+  The provenance signal lands in the same change that adds the branch, never after.
 
-## Camera layer-selection gate (post-#1545)
+## Camera layer-selection gate
 
 `RoomManager` owns receiver camera layer demand state (`room.cameraLayerDemands`) and the room-level `cameraLayeringGateEnabled` flag. Clients can request preferred receive layers, but the SFU is authoritative for whether layered camera publishing is enabled:
 
@@ -797,10 +794,10 @@ notifications are still pending; the existing OFF debounce bridges a normal repl
 - Demand cleanup is part of the consumer/producer/participant lifecycle. Closing a consumer or losing the associated camera producer must remove its demand and recompute the gate.
 - **Distinct viewers (VULN-158).** Stored demand is a `ViewerCameraLayerDemand` carrying the viewer's `userId`. `computeCameraLayeringGate` applies its threshold (2 to enable, 1 to stay enabled) to distinct `userId`s among visible demands, so one viewer's many consumers count once.
 - **Per-member flip budget (VULN-158).** A member may cause at most `CAMERA_GATE_MEMBER_FLIP_LIMIT` (2) applied gate transitions per `CAMERA_GATE_MEMBER_FLIP_WINDOW_MS` (30 s); the `set-preferred-layers` event budget does not bound flips. The state is `room.cameraGateBudget`, created lazily beside `cameraGateOffTimer`: flip times per member, the last computed gate value, the member whose change last moved it, and one defer timer. A transition is charged to the member whose change moved the computed value, not to whichever recompute applies it, so another member's later recompute never applies or pays for a pending transition. Every recompute call site passes the member whose state it changed; only the OFF and defer timers pass none. A consumer's `producerclose` demand removal passes the producer's owner, not the viewer whose demand it was. A camera's arrival is its owner's change too: the first move to ON that its own produce, or a demand on one of its consumers, triggers is charged to the camera's owner, once per producer (`ProducerEntry.cameraArrivalAttributed`), so a publisher toggling its camera spends its own two flips and never its viewers'. The cost of that rule is bounded: a viewer can spend at most one of a publisher's flips per camera the publisher creates. An over-budget transition is deferred, not refused: the demand is still stored and applied, and the ack is unchanged, because Desktop does not resend an unchanged payload. A change the OFF debounce absorbs costs nothing. The gate lags by at most 30 s (31.5 s for OFF). Charging prunes every member's times to the window. The budget and its timer are cleared when the room is torn down, and a defer timer recomputes only if its room is still the current room for that id.
-- **The join-room ack carries `cameraSpatialCap` — the cap the participant was ADMITTED under (#3279).** The desktop predicts, client-side, how many IGNIS pressure steps remain, and a prediction made against a different cap than the one `validateAndClampLayerDemand` clamps to spends a step moving the forwarded layer to where it already was. Every client-side derivation of this number disagreed somewhere: a live subscription-store read is wrong after a mid-call upgrade (`Participant.tier` is written once at join and `tierchange.go` deliberately leaves the SFU session alone); a store snapshot taken at join is wrong on a recovery rejoin, where `recoveryReset()` preserves the previous subscription by design (#2199); and even the renderer's own REST `media_entitlements` is wrong when a tier changes between that call and the media plane's **separate** `validateChannelAccess` re-authorization at join-room. Sending the admitted value is what ends the sequence — it is resolved by the party that clamps against it, at the moment it clamps. `cameraSpatialCapForParticipant` is module-level precisely so the advertised value and `maxCameraSpatialLayerForParticipant` are one expression rather than two copies of a rule; a test asserts the ack value equals the layer the clamp actually applies, at 1080p so the premium half cannot agree for a reason unrelated to entitlement. The field is **optional**: a participant that cannot be resolved omits it, and the client keeps its own fallback chain (ack → REST `media_entitlements` → subscription store, in `resolveSessionCameraCap`) rather than being handed a guess. Do NOT reintroduce a client-side derivation as the primary source.
+- **The join-room ack carries `cameraSpatialCap` — the cap the participant was ADMITTED under.** The desktop predicts, client-side, how many IGNIS pressure steps remain, and a prediction made against a different cap than the one `validateAndClampLayerDemand` clamps to spends a step moving the forwarded layer to where it already was. Every client-side derivation of this number disagrees somewhere: a live subscription-store read is wrong after a mid-call upgrade (`Participant.tier` is written once at join and `tierchange.go` deliberately leaves the SFU session alone); a store snapshot taken at join is wrong on a recovery rejoin, where `recoveryReset()` preserves the previous subscription by design; and even the renderer's own REST `media_entitlements` is wrong when a tier changes between that call and the media plane's **separate** `validateChannelAccess` re-authorization at join-room. Sending the admitted value is what ends the sequence — it is resolved by the party that clamps against it, at the moment it clamps. `cameraSpatialCapForParticipant` is module-level precisely so the advertised value and `maxCameraSpatialLayerForParticipant` are one expression rather than two copies of a rule; a test asserts the ack value equals the layer the clamp actually applies, at 1080p so the premium half cannot agree for a reason unrelated to entitlement. The field is **optional**: a participant that cannot be resolved omits it, and the client keeps its own fallback chain (ack → REST `media_entitlements` → subscription store, in `resolveSessionCameraCap`) rather than being handed a guess. Do NOT reintroduce a client-side derivation as the primary source.
 - Do not let a failed or invalid mediasoup `setPreferredLayers()` call prevent gate recomputation for simple single-layer consumers. The API is only valid for simulcast/SVC consumers; single-layer consumers still provide useful demand for deciding when layered production should turn on.
 
-**Client layering-mode gates (#1921, corrected by #2242) — SFU unchanged.** The desktop client's
+**Client layering-mode gates — SFU unchanged.** The desktop client's
 `supportSvc`/`supportSimulcast` toggles gate only the encoding plan after codec selection:
 AV1/VP9 use SVC when `supportSvc` is on, H264/VP8 use simulcast when `supportSimulcast` and the
 server gate allow it, and otherwise the selected codec stays single-stream. The toggles never
@@ -811,29 +808,29 @@ SFU-authoritative, and there is **no new wire field, join-handshake change, or
 `media_entitlements` field**. **Screenshare SVC stays client-published and encode-gate-ungated when enabled**
 (SVC is one stream, cost-neutral); the SFU still validates and applies receiver preferred-layer
 thinning but excludes SVC screen demand from persistent screen-gate state.
-**Screenshare _simulcast_ is now server-gated (post-#1924)** — H264/VP8 3-layer simulcast screen is
+**Screenshare _simulcast_ is server-gated** — H264/VP8 3-layer simulcast screen is
 authorized by the SFU's `screen-layering-gate`, mirroring the camera gate above. See the
-"Screen layer-selection gate (post-#1924)" section below; SVC remains outside the producer
+"Screen layer-selection gate" section below; SVC remains outside the producer
 encode gate, while receiver preferred-layer thinning still runs through the SFU.
 
-## Screen layer-selection gate (post-#1924)
+## Screen layer-selection gate
 
 `RoomManager` owns receiver **screen** layer demand state (`room.screenLayerDemands`) and a
 **per-sharer** gate map (`room.screenLayeringGateBySharer`, keyed by the screen producer's owner
 userId) — a server-authoritative gate that authorizes the client's H264/VP8 3-layer **simulcast**
-screenshare, mirroring the camera gate (#1545) but with a different threshold model. The
+screenshare, mirroring the camera gate but with a different threshold model. The
 `risk: security` concern is capacity/DoS: unbounded 3× simulcast screen egress from every sharer.
 The gate holds against a misbehaving client.
 
-- **Per-SHARER, not room-global (#1924 review fix B).** The gate is keyed by the screen's owner
+- **Per-SHARER, not room-global.** The gate is keyed by the screen's owner
   (`sharerUserId` = `consumer.appData.producerUserId`, server-set), so a producer simulcasts only
-  when its OWN viewers are heterogeneous — two viewers watching *different* screens no longer flip a
+  when its OWN viewers are heterogeneous — two viewers watching *different* screens do not flip a
   room-wide gate and force *every* publisher into simulcast. `recomputeScreenLayeringGate(room,
   sharerUserId)` pre-filters `screenLayerDemands` to that sharer and emits **targeted to the
   sharer's socket** (`io.to(targetSocketId)`), never a room broadcast. Keyed per SHARER (not per
   producerId) so it is **stable across the sharer's reproduce**, which mints a new producerId. This
   also subsumes the late-joiner case: a sharer's gate is driven by its own viewers, so there is no
-  room-wide state a joiner can miss (the earlier per-join gate-state emit was removed).
+  room-wide state a joiner can miss (no per-join gate-state emit is needed).
 - **Demand-driven, NO producer-count arm.** The pure `computeScreenLayeringGate(input)`
   (`screenLayerGovernor.ts`, sharer-agnostic — the caller pre-filters by `sharerUserId`) is simpler
   than `computeCameraLayeringGate`: it drops the SVC short-circuit (SVC screen is client-published &
@@ -845,7 +842,7 @@ The gate holds against a misbehaving client.
   **A single client cannot trip it** — the stored demand carries `userId` and the gate counts
   distinct `userId`s, so one client consuming a victim's screen multiple times still contributes
   only 1 toward the ≥2 threshold (`consume()` does not dedup per `(userId, producerId)`, so counting
-  raw entries was the bypass). AV1/VP9 screen never simulcasts — it stays SVC (`castingKindForCodec`),
+  raw entries would be a bypass). AV1/VP9 screen never simulcasts — it stays SVC (`castingKindForCodec`),
   so this gate governs H264/VP8 only, and AV1+simulcast is structurally unreachable.
 - **Produce-time enforcement — the gate is HARD (server-authoritative vs a patched client).** The
   gate is not merely a signal the client may honor: `produce()` runs `validateScreenVideoSource`
@@ -857,8 +854,8 @@ The gate holds against a misbehaving client.
   (TOCTOU-safe). It also rejects a second concurrent `screen` producer per participant
   (`'Participant already has an active screen producer'`). This is what makes "holds against a
   misbehaving client" literally true for screen (stronger than the camera gate, which is advisory) —
-  do NOT weaken it back to a signal-only gate. (#1924 review hardening.)
-- **Gate state excludes SVC screen demand (#2204).** `setPreferredLayers` validates AV1/VP9
+  do NOT weaken it to a signal-only gate.
+- **Gate state excludes SVC screen demand.** `setPreferredLayers` validates AV1/VP9
   (`type === 'svc'`) screen demand and immediately applies it through
   `consumer.setPreferredLayers` for per-layer thinning, but does **not store** that demand in
   `room.screenLayerDemands`; SVC therefore cannot participate in either an immediate gate
@@ -867,7 +864,7 @@ The gate holds against a misbehaving client.
 - **Screen demand is NOT camera-entitlement-clamped.** `validateAndClampLayerDemand` is source-aware:
   camera keeps `maxCameraSpatialLayerForParticipant` (free → layer 1), but a `screen` demand uses the
   full simulcast spatial range (layer 2) — a free viewer on a full-stage simulcast screen is not
-  wrongly clamped to half-res (screen resolution entitlement is the separate #2163 concern).
+  wrongly clamped to half-res (screen resolution entitlement is a separate concern).
 - **Gate-OFF debounce (reproduce-flap guard).** A gate flip triggers the sharer's `fastReproduceScreen`,
   which momentarily drops ALL that sharer's viewers' demands (their consumers close, then re-consume
   the reproduced producer via the client re-tune path). Gate-ON is immediate; gate-OFF is **debounced**
@@ -875,13 +872,13 @@ The gate holds against a misbehaving client.
   cancels a pending OFF — so the reproduce gap does not flap the gate (which would trigger a spurious
   re-reproduce). Timers live on `room.screenGateOffTimers` and are cleared on `leaveRoom` /
   `closeRoom` (`cleanupSharerScreenGate`).
-- **Client re-consume across reproduce (#1924 review fix A).** Because a screen reproduce replaces the
+- **Client re-consume across reproduce.** Because a screen reproduce replaces the
   producer (new producerId) and the desktop screen model is opt-in, a manually-tuned-in remote viewer
   would otherwise LOSE the share on every reproduce. The client (`voiceService.ts`) stashes a
   short-lived (3s) per-sharer "reproduce-pending" marker on `producer-closed` (only if it was tuned
   in, capturing dominance) and, on the sharer's next `new-producer` announce, auto-re-tunes-in to the
   new producer **regardless of `autoTuneInScreenShares`**, restoring dominance. The 3s window bounds
-  it so a genuine stop-then-restart is not force-re-consumed. This also fixes the pre-existing
+  it so a genuine stop-then-restart is not force-re-consumed. The same marker covers the
   codec-floor reproduce drop.
 - **Reuse `set-preferred-layers`, route by source.** There is no new socket event. The existing
   `set-preferred-layers` handler routes to `setPreferredLayers`, which runs the shared
@@ -900,19 +897,19 @@ The gate holds against a misbehaving client.
   `screenLayeringEnabled`, and the edge-triggered emit + 2-on/1-off band prevents re-encode flap.
 - **Demand cleanup is lifecycle-bound.** `screenLayerDemands` is cleared at all four camera-parallel
   sites — consumer `transportclose`, consumer `producerclose`, explicit `closeConsumer`, and
-  participant `leaveRoom` — each recomputing the gate. Orthogonal to the #1542 screen producer cap
+  participant `leaveRoom` — each recomputing the gate. Orthogonal to the per-room screen producer cap
   (cap = concurrency; gate = quality).
 - **E2EE:** H.264 uses one NAL-aware v6 AEAD per access unit and VP8 uses whole-frame v6; each
   simulcast frame gets a fresh random IV. AV1 screen never simulcasts (see e2ee rules). Never bind
   RID/SSRC into an IV or H.264 AAD. This is an invariant, not rollout evidence: screen delivery,
   layer switching, and loss/reordering remain STOP conditions pending validation.
 
-## Per-room audio last-N (post-#1544)
+## Per-room audio last-N
 
 Audio forwarding is capped **per room** at the top-N active speakers (free default
 **8**, env `FREE_AUDIO_LAST_N`; absolute ceiling **16** = `ABSOLUTE_AUDIO_LAST_N_CEILING`,
 a code constant). The cap is `resolveAudioLastN(room)` — same clamp-both-ends discipline
-and same `#1294` tier-seam as `resolveVideoPublisherCap` (free now; paid 16 deferred to #2288). The
+and same tier-seam as `resolveVideoPublisherCap` (every tier gets the free value today; a paid value of 16 is not wired). The
 mediasoup `AudioLevelObserver` is sized to N; a pure `ActiveSpeakerSet` (`activeSpeakerSet.ts`,
 N-slot + ~2.5 s leave-hysteresis, `AUDIO_LAST_N_HOLD_MS`) owns the top-N decision.
 
@@ -935,13 +932,13 @@ client**:
   when their speaker enters the top-N (moderation bypass). Regression-locked by the
   "does NOT resume a SERVER-DEAFENED subscriber …" tests. **Do NOT** drop the
   `if (participant.serverDeafened) continue` guard in **either** `setAudioForwarding`
-  (over-cap resume path) **or** `drainLastNPaused` (the #1742 small-room/shrink resume path).
+  (over-cap resume path) **or** `drainLastNPaused` (the small-room/shrink resume path).
 - **Mic-only; producer never paused.** Only `mic` producers are last-N-managed
   (`micProducerIds`); `screen-audio` is audio-kind but **never** last-N-paused. The
   **producer is never paused** (active-speaker detection must stay live). Cleanup of
   `lastNPausedConsumers` runs on **every** teardown: the consume `transportclose`/`producerclose`
   handlers AND the explicit `closeConsumer` path (the latter does not fire those handlers).
-- **Small-room no-op (post-#1742) — the cap only ENGAGES above N.** When
+- **Small-room no-op — the cap only ENGAGES above N.** When
   `room.micProducerIds.size <= resolveAudioLastN(room)` (every call smaller than the cap — the
   overwhelming-majority case), last-N is a structural **no-op**: `applyLastNDelta` pauses
   nothing and instead **drains** `lastNPausedConsumers` (resume-on-shrink via `drainLastNPaused`,
@@ -955,8 +952,7 @@ client**:
   `removeMicProducer`.
   Applying the cap to a room that already fits under N is pure regression: the evict-on-silence
   pause/resume churn loses the leading frames of each new utterance during the resume gap → Opus
-  PLC crackle (the user-reported symptom; founding incident #1742, regression introduced by the
-  last-N rollout PR #1632). The guard keys on the server-authoritative `micProducerIds.size`,
+  PLC crackle that users hear. The guard keys on the server-authoritative `micProducerIds.size`,
   never client data, so it adds no trust surface and does **not** weaken the over-cap enforcement
   above — those invariants hold unchanged when the room genuinely exceeds N. Regression-locked by
   the `audio last-N small-room no-op (#1742)` suite in `roomManager.test.ts` (zero consumer
@@ -964,16 +960,16 @@ client**:
   caps). **Do NOT** remove the `micProducerIds.size <= resolveAudioLastN(room)` short-circuit in
   `applyLastNDelta`, or the matching `> resolveAudioLastN(room)` guard on the consume-time seed.
 
-**Desktop UI deferred:** a multi-speaker "currently audible" indicator is a follow-up; the
-core feature is correct server-only (the client needs no change — the guard is authoritative).
+**Server-only:** the feature needs no client change — the guard is authoritative. A
+multi-speaker "currently audible" indicator is not part of it.
 Design: `docs/superpowers/specs/2026-06-18-1544-audio-last-n-design.md`.
 
-## Per-user tier media gating (post-#1300)
+## Per-user tier media gating
 
 The per-USER A/V quality lever (distinct from the per-ROOM caps above) is plumbed through a
 **server-authoritative** `media_entitlements` object the control-plane adds to BOTH
 join-authorize responses (`POST /channels/:id/voice/join` and `POST
-/dm/conversations/:id/voice/join`). Shape (control-plane half, #1300):
+/dm/conversations/:id/voice/join`). Shape (control-plane half):
 
 ```jsonc
 "media_entitlements": {
@@ -987,13 +983,13 @@ join-authorize responses (`POST /channels/:id/voice/join` and `POST
 ```
 
 - **Tier is never client-supplied.** The control-plane resolves it from the authenticated
-  `user_id` via the shared entitlement cache (`entCache.GetTier`, #1296) and emits the caps
+  `user_id` via the shared entitlement cache (`entCache.GetTier`) and emits the caps
   straight from `entitlements.MediaFor(tier)` → `entitlements.For(tier)` (Go source of truth,
   `internal/entitlements/entitlements.go`). `For("")` fails closed to the free set, so a
   tier-resolution failure degrades to the free floor and never grants premium. A patched
   client cannot raise its own caps — the value is computed server-side. These are per-USER
   caps (the joining user's own transport/producers); the room-scoped caps
-  (`MaxWebcamPublishers`/`MaxScreensharePublishers`) landed with #1542 and are intentionally
+  (`MaxWebcamPublishers`/`MaxScreensharePublishers`) are intentionally
   NOT carried here — the channel room cap tier rides the separate `room_owner_tier`
   join-authorize field and DM rooms derive it from `Participant.tier` (see § "Per-room media
   limits" + ADR-0029); `MaxAudioLastN` remains a future seam. Tier is resolved once, at
@@ -1010,7 +1006,7 @@ join-authorize responses (`POST /channels/:id/voice/join` and `POST
   still use the old server-side premium caps after a downgrade until it rejoins or
   a future server entitlement re-authorization disconnects it.** Do not describe
   mid-call downgrades as fully server-enforced.
-- **What the SFU enforces — and its honest limits (media-plane half, landed).**
+- **What the SFU enforces — and its honest limits (media-plane half).**
   Browser encoder settings and REMB steer **cooperative/stock clients**. The
   sampled observed-rate policer can stop forwarding from a patched client after its video
   window or audio debt trips,
@@ -1024,14 +1020,14 @@ join-authorize responses (`POST /channels/:id/voice/join` and `POST
     above it and the SFU forwards what arrives. Bounds **cooperative** cost, not an adversarial
     sender. The separate sampled media policer pauses sustained violators after
     it observes them. A `setMaxIncomingBitrate` worker error on a SEND transport
-    now closes that transport and refuses its creation; a receive-transport error
+    closes that transport and refuses its creation; a receive-transport error
     remains best-effort.
-  - **Send-transport structural bound (D1, #2153).** `createTransport` refuses a second
+  - **Send-transport structural bound (media-rate policer D1).** `createTransport` refuses a second
     `create-transport(send)` while a participant's existing send transport is open, rather than
-    replacing it. Before this, a second create-transport(send) replaced the first in place, which
+    replacing it. Replacing in place would
     let a client reset the policer's aggregate debt and drop unmetered audio bytes on each swap.
     The stock client creates exactly one send transport per session, so no stock flow is affected.
-  - **Keyframe-request pacing (D3, #2153).** Video producers are created with mediasoup's
+  - **Keyframe-request pacing (media-rate policer D3).** Video producers are created with mediasoup's
     `keyFrameRequestDelay` ≈ 1000 ms, bounding how often viewers' PLI (keyframe) requests force a
     sender to emit keyframes. Without this bound, a viewer flooding PLI requests could push a
     stock sender's encoder over the aggregate rate limit through keyframe volume alone and get it
@@ -1047,7 +1043,7 @@ join-authorize responses (`POST /channels/:id/voice/join` and `POST
     - no bitrate is declared (`bitrate_undeclared`), or a declared bitrate exceeds the ceiling
       for the highest entry in `allowedAudioTiers` (`opus_bitrate_above_tier_ceiling`;
       `AUDIO_TIER_OPUS_BITRATE_CEILING_BPS`, mirroring the canonical client map
-      `AUDIO_QUALITY_TIERS` in `client/desktop/src/renderer/stores/voice/audioQualityTiers.ts`
+      `AUDIO_QUALITY_TIERS` in the Desktop repo's `stores/voice/audioQualityTiers.ts`
       (re-exported by `voiceStore.ts`) — free `standard` ceiling **96 000 bps**). The two sources
       are the highest `encodings[].maxBitrate` and the fmtp `maxaveragebitrate`: either one
       satisfies "declared", and when both are present both are checked. A value that is neither a
@@ -1058,11 +1054,11 @@ join-authorize responses (`POST /channels/:id/voice/join` and `POST
     `media_schema_rejected`, "Invalid codec for producer kind"), opus is the router's only audio
     codec (`mediaCodecs` in `src/config/index.ts`), and mediasoup refuses an audio codec the
     router lacks. The `audio/*` check is load-bearing: mediasoup does not compare a producer's
-    `kind` with its codecs, so before it a `kind: 'audio'` mic carrying `video/VP8` (alone, or
-    ahead of an opus entry) became a live producer that skipped this gate and sent video down
-    the Speak-only mic path (red-team PoC, #3858; pinned against a real worker by
+    `kind` with its codecs, so without it a `kind: 'audio'` mic carrying `video/VP8` (alone, or
+    ahead of an opus entry) becomes a live producer that skips this gate and sends video down
+    the Speak-only mic path (pinned against a real worker by
     `tests/roomManager.codecKind.realWorker.test.ts`). Adding a second audio codec to the router
-    means adding its own checks here. The check is SYMMETRIC (#1308): every codec on a video
+    means adding its own checks here. The check is SYMMETRIC: every codec on a video
     producer must be `video/*` (`codecsAreVideo`, same reason code and message), because without
     it a member with Video but no Speak could publish `kind: 'video'`, `source: 'camera'`
     carrying `audio/opus` -- mic audio past the Speak check and this gate. `video/rtx` is a
@@ -1071,11 +1067,11 @@ join-authorize responses (`POST /channels/:id/voice/join` and `POST
     The stock client sends `ptime` and `encodings[].maxBitrate` on every tier; mediasoup-client
     passes both through to the `produce` event. It never sends `maxaveragebitrate`
     (mediasoup-client writes it into the SDP answer only), which is why `maxBitrate` is the
-    primary source. The gate used to admit on absence on the premise that a stock client omits
-    these; that premise was wrong (#3858), so absence is now refused. The four `reason` strings
-    are a fixed, closed set so that #1308 can count them: keep them short and stable.
+    primary source. Because a stock client always declares both,
+    absence is refused. The four `reason` strings
+    are a fixed, closed set so that the control plane can count them: keep them short and stable.
 
-    **Every refusal is reported (#1308).** `rejectAudioTier` emits a `tier-violation` room
+    **Every refusal is reported.** `rejectAudioTier` emits a `tier-violation` room
     event before it throws, and the NATS bridge publishes it as `voice.tier_violation` (see
     § NATS & Redis). The four reasons fold onto the control plane's two counted ones through
     `AUDIO_TIER_VIOLATION_REASON`: `ptime_undeclared` and `ptime_below_tier_minimum` become
@@ -1086,30 +1082,29 @@ join-authorize responses (`POST /channels/:id/voice/join` and `POST
 
     Honest limit: every value is a declaration and does not bind the encoder. A client that
     declares in-tier values and sends more is not stopped by this gate; the observed-rate
-    policer (#2153) is what bounds bitrate. `enforceAudioTierGate` itself still only runs for
+    policer is what bounds bitrate. `enforceAudioTierGate` itself still only runs for
     `source === 'mic'`, so a mic relabelled as `screen-audio` still escapes THIS gate — but it
-    no longer escapes enforcement: the media-rate policer below (#2153) meters every audio
+    does not escape enforcement: the media-rate policer below meters every audio
     producer's observed RTP bytes regardless of its declared `source`, so a relabelled mic is
     metered in the `screen-audio` slot against the same audio limit a mic gets. The reject path
     logs a **PII-safe** violation (`{ userId, kind, source, reason }` ONLY — never the
-    rtpParameters payload / codec params / media, per `observability.md` #4).
+    rtpParameters payload / codec params / media).
   - **Video resolution/fps are NOT enforced by the SFU** — pixel dims/fps are not reliably in
-    signaling; they stay **client-enforced (#1301) with bitrate advisory and observed-rate
+    signaling; they stay **client-enforced with bitrate advisory and observed-rate
     policing as backstops**. Do NOT claim the SFU enforces pixel dimensions/fps.
-    Post-#2163 the **client** enforces a **tiered pixel-rate** res/fps model for the screen-share
+    The **client** enforces a **tiered pixel-rate** res/fps model for the screen-share
     (stream) axis (free `StreamMaxPixelRate = 62_208_000` px/s → 1080p30 and 720p60 admit, 1080p60
     rejected) at three client seams (launch-reset clamp, `voiceService.produceScreen` boundary,
     resolution-tiered Settings fps options); the **SFU stance on resolution/fps is unchanged** —
-    still no pixel-dim/fps enforcement, and that stays client-enforced (residual 5 below). #2153
-    does not touch this axis; it bounds wire *rate*, not resolution or fps.
-  - **Hard enforcement against a non-cooperative client** (the #1539/#1544 "actually hold against a
-    misbehaving client" bar) **has landed as the media-rate policer (#2153)**, documented in
-    full below. What #1300 delivered *hard* was the **unforgeable tier resolution** that #2153's
-    enforcement keys on; #2153 adds the server-side measurement that narrows what CV-CAN-018 and
-    CV-CAN-020 left open (see `docs/reference/security-findings-2026-07-06-codex-deep-scan.md` —
-    both are narrowed, not closed, by this design).
+    still no pixel-dim/fps enforcement, and that stays client-enforced (residual 5 below). The media-rate
+    policer does not touch this axis; it bounds wire *rate*, not resolution or fps.
+  - **Hard enforcement against a non-cooperative client** (the "actually hold against a
+    misbehaving client" bar of the per-room caps and audio last-N) **is the media-rate policer**,
+    documented in full below. It keys on the **unforgeable tier resolution** above and adds the
+    server-side measurement that narrows what CV-CAN-018 and CV-CAN-020 left open (both are
+    narrowed, not closed, by this design).
 
-### Media-rate policer (#2153)
+### Media-rate policer
 
 Design: `docs/superpowers/specs/2026-09-23-2153-media-rate-policer-design.md`.
 
@@ -1136,7 +1131,7 @@ applies them (latch, pause, evict, emit, log).
    send transport during a voice eviction rejects those packets earlier, but also ends that user's
    audio. Packets still arrive at the network layer until the sender stops; dropping them before
    they reach the worker is a separate edge-control concern.
-3. A send transport can no longer be replaced in place (D1): `createTransport` refuses a second
+3. A send transport cannot be replaced in place (D1): `createTransport` refuses a second
    `create-transport(send)` while a participant's existing send transport is open. The unmetered
    tail on a `transportclose` is therefore only leave/rejoin churn, bounded by `join-room` at 0.5/s
    and the ICE/DTLS setup cost — not a swap a client can trigger at will.
@@ -1152,12 +1147,12 @@ applies them (latch, pause, evict, emit, log).
    stream, and mediasoup cannot prove which physical capture device supplied encrypted video.
    Resolution and fps remain client-enforced.
 6. On an audio pause-failure fallback (a worker error), the producer is closed, and the owner's
-   client closes its matching local capture too (F6), but the owner still gets no explanation.
+   client closes its matching local capture too, but the owner still gets no explanation.
 7. The video policy closes video producers, so its violations do not leave paused video tiles.
    Other pause paths and older media-plane versions can still leave the PiP window on a frozen
    frame or a late joiner on a black tile: the consume response carries no `producerPaused`.
    The popped-out PiP controls window does not show the audio policy owner notice strip;
-   `voiceService.toggleMute` still guards the microphone there. See `.claude/rules/frontend.md` (in Desktop).
+   `voiceService.toggleMute` still guards the microphone there. See the Desktop repo's frontend rules.
 8. Bundled renderers get no explanation until the next desktop release. A join refused during a
    cooldown on the automatic reconnect path (`resumeAfterReconnect`) tears down through
    `emergencyCleanup()` with no dialog; only `handleJoinFailure` opens it.
@@ -1174,7 +1169,7 @@ applies them (latch, pause, evict, emit, log).
    media quota. The free aggregate threshold is 16,687,392 RTP/RTX bps with two 5 Mbps video
    guards. The source buckets enforce those guards; the aggregate is a coarse guard for
    unattributed ingress, not a user-facing bitrate promise.
-10. **A send transport whose `setMaxIncomingBitrate` call fails is now refused and closed.**
+10. **A send transport whose `setMaxIncomingBitrate` call fails is refused and closed.**
     The advisory still cannot make a modified sender obey REMB, so observed-rate buckets
     remain necessary. Video buckets charge observed bytes against the source-agnostic server
     video guard after crediting observed RTP headers (28 bytes per packet, capped by a
@@ -1215,15 +1210,14 @@ consistency question today. If a second node is ever added, the ledger must move
 **fails closed** — Redis does not (the media plane is designed to keep serving voice when Redis is
 down), so it is not a substitute without a different failure posture.
 
-**Boy-scout: four existing media-plane env vars reach no container.** `FREE_VIDEO_PUBLISHER_CAP`,
+**Four media-plane env vars reach no container.** `FREE_VIDEO_PUBLISHER_CAP`,
 `FREE_SCREEN_PRODUCER_CAP`, `FREE_AUDIO_LAST_N` and `AUDIO_LAST_N_HOLD_MS` are parsed in
 `services/media-plane/src/config/index.ts` with hardcoded fallback defaults, but none of the four
 appears in any compose file's media-plane `environment:` map (`docker-compose.yml`,
-`docker-compose.production.yml`, `docker-compose.staging.yml`) — verified by inspection of all
-three. Every deployment therefore runs on the parser's built-in defaults regardless of what an
-operator might set in `.env`; this was true before #2153 and #2153 did not change it. #2153's own
-policer constants deliberately do **not** repeat this mistake — they carry zero env vars by design
-(R6 in the spec's reconciliation record): every constant is a named literal in `mediaPolicer.ts`,
+`docker-compose.production.yml`, `docker-compose.staging.yml`). Every deployment therefore runs on
+the parser's built-in defaults regardless of what an operator might set in `.env`. The media-rate
+policer constants deliberately do **not** repeat this mistake — they carry zero env vars by design:
+every constant is a named literal in `mediaPolicer.ts`,
 changed only by a PR.
 - The media-plane parses `media_entitlements` from the join-authorize response it already
   fetches: `validateChannelAccess` (`middleware/auth.ts`) reads it into `ChannelAccessResult`
@@ -1237,15 +1231,15 @@ changed only by a PR.
   independently, AND an **atomic-free clamp** ties the caps to the tier: only the explicit
   `premium` tier may carry premium values, so a `free`/unknown tier cannot carry a premium cap
   from a cross-field-inconsistent response (a control-plane bug or downgrade race). The narrow
-  #179 exception is `channel_audio_uplift: true`, emitted only by the control-plane after it has
+  per-channel audio standard exception (below) is `channel_audio_uplift: true`, emitted only by the control-plane after it has
   bounded a fixed channel audio standard by the server tier; in that case, and only that case,
   `allowedAudioTiers` and `minPtimeMs` may widen for a free member. `maxManualBitrateBps` always
   stays clamped to the per-user free floor unless `tier === "premium"`. Cross-references the
-  #1294 tier-seam documented above.
+  tier-seam documented above.
 
 Design: `docs/superpowers/specs/2026-06-21-1300-media-tier-gating-design.md`.
 
-### Per-channel audio standard — channel-aware `media_entitlements` (post-#179)
+### Per-channel audio standard — channel-aware `media_entitlements`
 
 The control-plane voice join-authorize (`AuthorizeJoin`, `internal/voice/handlers.go`)
 computes `media_entitlements` via `entitlements.MediaForChannel(userTier, serverTier,
@@ -1266,15 +1260,15 @@ This is the per-channel audio **standard** mechanism (matrix §2.3 / §6):
   independently exceed 96 kbps; matrix §2.3). An unknown channel tier fails closed to Personal.
 
 **The media-plane remains the enforcement point, with a narrow parser exception.**
-`enforceAudioTierGate` still enforces from the joining user's `media_entitlements`; #179 feeds it
+`enforceAudioTierGate` enforces from the joining user's `media_entitlements`; the control plane feeds it
 a channel-aware entitlement plus `channel_audio_uplift: true`. That flag is required for a
 non-premium member to carry channel-standard `allowedAudioTiers` / `minPtimeMs`; without it, the
-atomic-free clamp floors those fields to free as under #1300. `ResolveServerTier` is the
-inert #1521 seam (every server → Groundspeed today; real Mach values arrive with #1556 — ladder-shaped
+atomic-free clamp floors those fields to free. `ResolveServerTier` is an
+inert seam (every server → Groundspeed today; real Mach values are ladder-shaped
 `mach1`/`mach2`/`mach3` + `selfhost` per ADR-0028), so this logic
 is a structural no-op at Groundspeed and live the instant Mach ships — and `UpdateChannel`'s
 server-ceiling guard means an admin cannot set a channel above `standard` on a free server
-(closing the pre-#179 bug where a Studio channel rejected every free member's mic).
+(without that guard, a Studio channel on a free server would reject every free member's mic).
 `MaxManualBitrateBps` (≥5 Mbps) already exceeds the 510 kbps audio ceiling, so the uplift never
 touches it and the media-plane still clamps it to the per-user free floor unless the user tier is
 premium. Design: `docs/superpowers/specs/2026-06-28-179-per-channel-audio-standard-design.md`.
@@ -1283,39 +1277,33 @@ premium. Design: `docs/superpowers/specs/2026-06-28-179-per-channel-audio-standa
 
 mediasoup transports use DTLS-SRTP by default and the media-plane never instantiates a non-encrypted RTP transport. There is no per-room encryption flag and no runtime branch on encryption — every voice room is encrypted at the transport layer.
 
-**Architectural rule:** do NOT re-introduce a runtime branch on any per-room, per-channel, or per-message encryption-status field (e.g., `room.isEncrypted`, `channel.isEncrypted`, `message.is_encrypted`, `access.isEncrypted`). Under the E2EE-everywhere posture (#201), encryption is a structural invariant, not a runtime property to be tested; every channel is encrypted by construction, and a conditional on encryption status is dead code at best and an opt-out path at worst. If you find yourself writing `if (room.isEncrypted)` or any similar gate, you are wrong — the answer is unconditional.
+**Architectural rule:** do NOT re-introduce a runtime branch on any per-room, per-channel, or per-message encryption-status field (e.g., `room.isEncrypted`, `channel.isEncrypted`, `message.is_encrypted`, `access.isEncrypted`). Under the E2EE-everywhere posture, encryption is a structural invariant, not a runtime property to be tested; every channel is encrypted by construction, and a conditional on encryption status is dead code at best and an opt-out path at worst. If you find yourself writing `if (room.isEncrypted)` or any similar gate, you are wrong — the answer is unconditional.
 
-**Reference:** The field and its conditional gates were removed by the E2EE-everywhere epic — see #201 for the architectural rationale, #1024 (frontend) + #1027 (media-plane) for file-by-file changes.
-
-## Docker Build Context Invariant (post-#1083 / #1097)
+## Docker Build Context Invariant
 
 Any file referenced by `services/media-plane/package.json` that must be present at `npm ci` time MUST be copied into the Docker layer **before** `RUN npm ci` in `services/media-plane/Dockerfile`. This applies independently to **every** Docker stage that runs `npm ci` (currently only the builder stage — the production stage uses `COPY --from=builder` per the runtime-stage discipline below). Categories of references that require this:
 
-- **`file:` override targets** (e.g., `"overrides": { "node-domexception": "file:./stubs/node-domexception" }`). The stub directory must exist in the build context, and must persist in the final runtime image because npm creates a relative symlink (`node_modules/<pkg>` → `../<override-target>`) that is resolved at runtime by consuming packages, not just at install time. *(Only category in active use as of #1097.)*
+- **`file:` override targets** (e.g., `"overrides": { "node-domexception": "file:./stubs/node-domexception" }`). The stub directory must exist in the build context, and must persist in the final runtime image because npm creates a relative symlink (`node_modules/<pkg>` → `../<override-target>`) that is resolved at runtime by consuming packages, not just at install time. *(Only category in active use.)*
 - **Local workspace dependencies** (e.g., `"dep": "file:../other-workspace"`). *(Preventative — no current use sites.)*
 - **Patch files** for `patch-package` (typically `patches/<package>.patch`). *(Preventative — no current use sites.)*
 
 The recurring failure mode is a cache-cold Docker build where `npm ci` runs in a layer that has only seen `COPY package*.json ./`, with the override / workspace / patch target invisible at install time. mediasoup's postinstall script then fails with `ERR_MODULE_NOT_FOUND`.
 
-The local CI signal (`npm test` in the `media-plane` job of `.github/workflows/build.yml`) does **not** catch this — it installs against the workspace filesystem where all paths are present. Catching this class of bug structurally requires a cache-cold `--no-cache` Docker build (the `production-compose-docker` job in `build.yml`, which builds the full production-active compose stack — consolidated from the former media-plane-only `media-plane-docker` job and the retired `cache-cold-defense.yml` workflow by #1439).
+The local CI signal (`npm test` in the `media-plane` job of `.github/workflows/build.yml`) does **not** catch this — it installs against the workspace filesystem where all paths are present. Catching this class of bug structurally requires a cache-cold `--no-cache` Docker build (the `production-compose-docker` job in `build.yml`, which builds the full production-active compose stack).
 
-**Founding incident:** PR #1083 (commit `29beb18`) added an `overrides` block for `node-domexception` to silence the upstream deprecation warning, but didn't update the Dockerfile to copy `stubs/` before `npm ci`. The local `npm ci` test verified by the author passed because the stub was on disk in the dev workspace; the production deploy of SHA `0764ff33` failed with `ERR_MODULE_NOT_FOUND` from mediasoup's postinstall. Resolved by PR #1097.
+**Runtime stage discipline:** the production stage in `services/media-plane/Dockerfile` MUST NOT install compilation toolchain packages (`python3`, `py3-pip`, `make`, `g++`, `linux-headers`, etc.). These are needed only at install time for mediasoup's `postinstall` native worker compile, which happens in the builder stage. The production stage uses `COPY --from=builder /app/node_modules ./node_modules` to bring the pre-compiled `mediasoup-worker` ELF + pruned production deps (after `npm prune --omit=dev`) + the `node-domexception` override symlink. The runtime image carries only what `node:26-alpine` ships by default, minus its bundled npm/npx/corepack (removed: unused at runtime, and their vendored deps fail `container-image-scan.yml`), with `zlib` upgraded from the Alpine repository when the pinned base predates a fix (as the control-plane runtime does), plus the compiled artifacts.
 
-**Runtime stage discipline (post-#1098):** the production stage in `services/media-plane/Dockerfile` MUST NOT install compilation toolchain packages (`python3`, `py3-pip`, `make`, `g++`, `linux-headers`, etc.). These are needed only at install time for mediasoup's `postinstall` native worker compile, which happens in the builder stage. The production stage uses `COPY --from=builder /app/node_modules ./node_modules` to bring the pre-compiled `mediasoup-worker` ELF + pruned production deps (after `npm prune --omit=dev`) + the `node-domexception` override symlink. The runtime image carries only what `node:26-alpine` ships by default, minus its bundled npm/npx/corepack (removed: unused at runtime, and their vendored deps fail `container-image-scan.yml`), with `zlib` upgraded from the Alpine repository when the pinned base predates a fix (as the control-plane runtime does), plus the compiled artifacts.
+**BusyBox `wget` is load-bearing in the runtime image.** The runtime stage is not purely subtractive: one thing the base image ships is a hard dependency. The media-plane compose healthcheck probes `/health` with `wget --spider`, and no `apk` line in the Dockerfile installs it, so a future base-image bump that dropped `wget` would make the healthcheck fail silently and every SCOPED media deploy would then fail `--wait` — a deploy-time failure with no PR-time signal. Do not remove the assertion below, and do not switch the runtime base image without re-verifying that `wget` is present.
 
-**BusyBox `wget` is load-bearing in the runtime image (post-#2178).** The invariant is no longer "the runtime stage carries only what `node:26-alpine` ships plus the compiled artifacts" in a purely subtractive sense — one thing the base image ships is now a hard dependency. The media-plane compose healthcheck probes `/health` with `wget --spider`, and no `apk` line in the Dockerfile installs it, so a future base-image bump that dropped `wget` would make the healthcheck fail silently and every SCOPED media deploy would then fail `--wait` — a deploy-time failure with no PR-time signal. Do not remove the assertion below, and do not switch the runtime base image without re-verifying that `wget` is present.
-
-**Verification of record for the media runtime pin (2026-10-07).** Against the exact digest `node:26-alpine@sha256:0b36e8c136b94cd4fcf02188228e76c31ad5872eef3fec8cbd2eee500cfd9e80` pinned by the final stage of `services/media-plane/Dockerfile`, the Node 26.10.0 / Alpine 3.24.2 image was verified on **both** `linux/amd64` and `linux/arm64`: BusyBox provides `/usr/bin/wget`, its `--help` lists `--spider`, and the media-plane healthcheck command run verbatim inside each image — `wget --spider -q http://127.0.0.1:3000/health`, against a local listener on that port — exits 0. That is the command at [`docker-compose.production.yml:550`](../../../docker-compose.production.yml) and [`docker-compose.yml:406`](../../../docker-compose.yml). The runtime index children are `sha256:b341ca66519d9a1c25d4e41f254ffb6fe403fc0f9054c62b863f0660dcc1c199` (amd64) and `sha256:f78d6d4ca1b1463e66837575f9ac0035aaad30d9497dc9f3bc611b544be2ab15` (arm64/v8). Re-run this at the next runtime-base move rather than trusting this line; it records one pin, not a property of the `node:*-alpine` family.
+**Verify the runtime pin at every runtime-base move.** Against the exact digest pinned by the final stage of `services/media-plane/Dockerfile`, on **both** `linux/amd64` and `linux/arm64`, confirm that BusyBox provides `/usr/bin/wget`, that its `--help` lists `--spider`, and that the media-plane healthcheck command run verbatim inside each image — `wget --spider -q http://127.0.0.1:3000/health`, against a local listener on that port — exits 0. That is the healthcheck command in [`docker-compose.production.yml`](../../../docker-compose.production.yml) and [`docker-compose.yml`](../../../docker-compose.yml). A past verification covers one pin, not a property of the `node:*-alpine` family.
 
 **Enforced by:** the `production-compose-docker` CI job (`.github/workflows/build.yml`) runs `docker run --rm concord-media-plane sh -c '! command -v g++ && ! command -v python3 && ! command -v make'` against the cache-cold compose build, runs `docker run --rm concord-media-plane sh -c 'command -v wget'` to assert the healthcheck probe binary is present, and runs a worker-spawn smoke (`docker run --rm concord-media-plane node -e "require('mediasoup').createWorker()..."`) to verify the runtime image is genuinely functional, not just toolchain-free. The `concord-media-plane` image name is deterministic because the compose build step pins the project name via `-p concord`.
 
-**Founding incident (no-toolchain rule):** the production-stage toolchain was present since the media-plane service was introduced. Identified during `/reconcile-copilot` on PR #1097 (finding #7, `@security-reviewer` LOW); resolved by issue #1098.
+**Full-stack compose defense:** the `production-compose-docker` job in `build.yml` IS the compose-layer defense — it builds the full production-active 4-Dockerfile stack (postgres + control-plane + media-plane + ops-agent) via `docker compose --profile services build --no-cache` at PR-time, path-gated on `services/**`, `infrastructure/docker/**`, both compose files, and `build.yml` itself. Full-stack signal belongs at PR time, not post-merge, and bare-metal runners make the cache-cold cost affordable (ADR-0016). See ADR-0006 §"Tier 2" for the authoritative tier framework.
 
-**Full-stack consolidation (post-#1439, supersedes the post-#1248 two-surface structure):** the `production-compose-docker` job in `build.yml` IS the compose-layer defense — it builds the full production-active 4-Dockerfile stack (postgres + control-plane + media-plane + ops-agent) via `docker compose --profile services build --no-cache` at PR-time, path-gated on `services/**`, `infrastructure/docker/**`, both compose files, and `build.yml` itself. The former two-surface split (media-plane-only PR-time job + push-to-main `cache-cold-defense.yml`) validated media-plane twice while full-stack signal arrived only post-merge; PR-time full-stack became affordable once Blacksmith bare-metal collapsed the cache-cold cost (ADR-0016 measured −83%). See ADR-0006 §"Tier 2" (incl. the #1439 addendum) for the authoritative tier framework and investigation report 2026-05-28-1124 §5.B for the original two-surface design rationale.
+## Custom base image discipline
 
-## Custom base image discipline (post-#1166)
-
-The `services/media-plane/Dockerfile` builder stage uses `ghcr.io/concord-voice/node-buildtools:<node-tag>-<DATE>@sha256:<digest>` as its FROM base, pre-baking the `python3 py3-pip make g++ linux-headers` toolchain consumed by mediasoup's native compile. The Dockerfile and publish workflow source live at `infrastructure/docker/buildtools/Dockerfile` and `.github/workflows/publish-buildtools-base.yml` respectively. (Historical: published as `ghcr.io/markdrogersjr/node-buildtools` from PR #1166 through PR #1348's namespace migration; both namespaces remain readable, publisher target moved to the org in #1348.)
+The `services/media-plane/Dockerfile` builder stage uses `ghcr.io/concord-voice/node-buildtools:<node-tag>-<DATE>@sha256:<digest>` as its FROM base, pre-baking the `python3 py3-pip make g++ linux-headers` toolchain consumed by mediasoup's native compile. The Dockerfile and publish workflow source live at `infrastructure/docker/buildtools/Dockerfile` and `.github/workflows/publish-buildtools-base.yml` respectively. The older `ghcr.io/markdrogersjr/node-buildtools` namespace remains readable; the publisher targets the org namespace.
 
 **Refresh procedure:** see `docs/runbooks/refresh-buildtools-base.md`. Quarterly cadence OR alpine/python3/g++/linux-headers CVE event; 7-day SLO for critical CVEs.
 
@@ -1325,15 +1313,13 @@ The `services/media-plane/Dockerfile` builder stage uses `ghcr.io/concord-voice/
 
 **SHA-pin requirement:** the builder stage MUST reference the GHCR image by manifest digest (`@sha256:...`), not by floating tag. The date-stamped tag (`<node-tag>-<DATE>`) is for human readability only; the digest is the authoritative supply-chain handle.
 
-**`<node-tag>` is DERIVED, never hardcoded (post-#3172).** The publish workflow's `Compute date tag` step reads it from the `FROM node:<tag>` line in `infrastructure/docker/buildtools/Dockerfile` and refuses to publish under an empty prefix. It was the literal string `24-alpine` until dependabot bumped that parent to `node:26-alpine` on 2026-09-08, at which point every subsequent refresh would have stamped a Node 26 image with a tag naming Node 24. **Nothing would have broken** — consumers pin by digest and the tag is decorative at build time — which is exactly why the drift was invisible and survived. The class of defect is an operator reading a truthful-looking tag; deriving the prefix closes it at the source rather than by remembering to update a second place. Aligns with `.claude/rules/electron.md` (in Desktop) §"Supply-chain hardening".
+**`<node-tag>` is DERIVED, never hardcoded.** The publish workflow's `Compute date tag` step reads it from the `FROM node:<tag>` line in `infrastructure/docker/buildtools/Dockerfile` and refuses to publish under an empty prefix. A hardcoded prefix goes stale when the parent image's Node major moves, and **nothing breaks** — consumers pin by digest and the tag is decorative at build time — so the drift stays invisible. The class of defect is an operator reading a truthful-looking tag; deriving the prefix closes it at the source rather than by remembering to update a second place. Aligns with the Desktop repo's electron rules §"Supply-chain hardening".
 
-**Runtime base pin (post-#1922):** the final-stage `node:26-alpine` base is independently pinned to its top-level multi-platform digest. Re-resolve it during every buildtools refresh and update it when the reviewed upstream digest changes; a rebuild alone cannot advance a digest-pinned runtime. Node/Alpine CVE responses MUST verify and update this runtime pin in the same consumer PR as the builder pin. Confirm the publisher used that upstream digest, verify amd64 and arm64 coverage, and build/smoke the full final image before merge. A floating runtime tag is prohibited because a deploy rebuild may otherwise reuse a cached pre-security base after the builder pin has moved. The general upstream-image rule in `.claude/rules/electron.md` (in Desktop) now requires the same tag-plus-digest pin for every deploy-path base; what stays media-plane-specific is the lockstep with the builder pin above. The paired procedure is canonical in the buildtools refresh runbook.
+**Runtime base pin:** the final-stage `node:26-alpine` base is independently pinned to its top-level multi-platform digest. Re-resolve it during every buildtools refresh and update it when the reviewed upstream digest changes; a rebuild alone cannot advance a digest-pinned runtime. Node/Alpine CVE responses MUST verify and update this runtime pin in the same consumer PR as the builder pin. Confirm the publisher used that upstream digest, verify amd64 and arm64 coverage, and build/smoke the full final image before merge. A floating runtime tag is prohibited because a deploy rebuild may otherwise reuse a cached pre-security base after the builder pin has moved. The general upstream-image rule in the Desktop repo's electron rules requires the same tag-plus-digest pin for every deploy-path base; what stays media-plane-specific is the lockstep with the builder pin above. The paired procedure is canonical in the buildtools refresh runbook.
 
-**CI age-guard:** the buildtools age-check step in the `dev-checks` job in `.github/workflows/unit-smoke.yml` (moved from build.yml by #1475; consolidated into `dev-checks` by #2065) emits a `::warning::` annotation when the pinned tag's date is >100 days old. The staleness annotation is informational only — it does NOT fail the build — but an *unparseable* tag is a hard `exit 1`, deliberately, so a tag-format change cannot turn the guard into a silent no-op. Its parser keys on the tag's trailing `YYYY-MM-DD` and is agnostic to the leading `<node-tag>`, so a Node-major bump moves the prefix without tripping it. Operator should respond by dispatching the publish workflow per the runbook. The 100-day threshold gives a 10-day grace past the 90-day quarterly cadence.
+**CI age-guard:** the buildtools age-check step in the `dev-checks` job in `.github/workflows/unit-smoke.yml` emits a `::warning::` annotation when the pinned tag's date is >100 days old. The staleness annotation is informational only — it does NOT fail the build — but an *unparseable* tag is a hard `exit 1`, deliberately, so a tag-format change cannot turn the guard into a silent no-op. Its parser keys on the tag's trailing `YYYY-MM-DD` and is agnostic to the leading `<node-tag>`, so a Node-major bump moves the prefix without tripping it. Operator should respond by dispatching the publish workflow per the runbook. The 100-day threshold gives a 10-day grace past the 90-day quarterly cadence.
 
 **Publish workflow:** `.github/workflows/publish-buildtools-base.yml` is `workflow_dispatch` only (multi-arch amd64+arm64). The workflow smoke-tests the published image and surfaces the manifest digest in the workflow summary for capture into consumer PR bodies.
-
-**Founding incident:** #1166 — Phase 2 implementation child of CI speedup epic #1109, per investigation report `docs/superpowers/reports/2026-05-22-1111-media-plane-docker-investigation.md` §5.
 
 ## Production Guards
 - JWT secret must have a production guard (fatal exit if default in production)
@@ -1348,21 +1334,21 @@ The `services/media-plane/Dockerfile` builder stage uses `ghcr.io/concord-voice/
 
 The control-plane publishes voice-enforcement commands the media-plane consumes:
 
-- `voice.enforce.mute` / `voice.enforce.deafen` — server-mute/deafen a participant (#488).
-- `voice.enforce.permissions` — **mid-session permission push** (CV-CAN-007 review P1). Payload `{channelId, userId, permissions}` where `permissions` is the decimal-string effective bitfield (same wire format as the join-authorize `permissions` field, parsed by the same strict fail-closed parser exported from `middleware/auth.ts`). Published by `voice.PermissionEnforcer` (`services/control-plane/internal/voice/permission_enforcer.go`), which the RBAC mutation handlers invoke — right after their `PermissionCache` invalidation, so the re-resolve computes post-mutation state — via the narrow `rbac.VoiceEnforcer` interface (role edit/delete → server scope; role assign/unassign → user scope; channel/category override changes → channel scope). A recheck that resolves `rbac.ErrNotMember` publishes `voice.enforce.disconnect` instead (membership loss ⇒ eviction, ADR-0023 rail); any other resolution failure also disconnects fail closed unless the enforcer context was canceled during shutdown. The consumer (`services/media-plane/src/lib/enforcePermissions.ts` → `handlePermissionsUpdate`) replaces `Participant.permissions` via `RoomManager.updateParticipantPermissions` (a structural no-op for DM rooms — never bolt a permission model onto a room that has none), closes now-forbidden producers via `RoomManager.closeForbiddenProducers` (each close rides the normal `producer-removed` → `producer-closed` fan-out), and emits `permissions-changed` to the affected peer so its UI can stop local capture. Grants propagate too — the snapshot is replaced, not intersected, so a newly granted member publishes without rejoining. Four hardening invariants (adversarial-review confirmed, do NOT remove): (1) the enforcer serializes resolve+publish under `publishMu` so publish order equals resolve order — without it a recheck that resolved before a later mutation could publish after it, re-raising a just-revoked bitfield (single-instance guarantee; multi-instance needs a cross-instance sequence); (2) the resolve is `ResolveEffectivePermissionsFresh` (cache-READ-bypassing) — a concurrently in-flight pre-mutation compute can repopulate the cache after the mutation's invalidation, and publishing that stale entry would be sticky fail-open; (3) `produce()` re-checks `publishPermitted` AFTER the mediasoup await registers the producer — a push landing mid-await cannot see an unregistered producer, and the client controls produce() timing (TOCTOU); (4) the `voice.joined` bridge re-pushes via `RecheckParticipant` after recording presence, closing the join-vs-mutation sweep race. Ownership transfer/reversal (the largest single permission delta — owner short-circuit) also rechecks both parties via the same enforcer.
-- **`media_policy` is not one of these subjects.** The #2153 media-rate policer's
+- `voice.enforce.mute` / `voice.enforce.deafen` — server-mute/deafen a participant.
+- `voice.enforce.permissions` — **mid-session permission push** (CV-CAN-007). Payload `{channelId, userId, permissions}` where `permissions` is the decimal-string effective bitfield (same wire format as the join-authorize `permissions` field, parsed by the same strict fail-closed parser exported from `middleware/auth.ts`). Published by `voice.PermissionEnforcer` (`services/control-plane/internal/voice/permission_enforcer.go`), which the RBAC mutation handlers invoke — right after their `PermissionCache` invalidation, so the re-resolve computes post-mutation state — via the narrow `rbac.VoiceEnforcer` interface (role edit/delete → server scope; role assign/unassign → user scope; channel/category override changes → channel scope). A recheck that resolves `rbac.ErrNotMember` publishes `voice.enforce.disconnect` instead (membership loss ⇒ eviction, ADR-0023 rail); any other resolution failure also disconnects fail closed unless the enforcer context was canceled during shutdown. The consumer (`services/media-plane/src/lib/enforcePermissions.ts` → `handlePermissionsUpdate`) replaces `Participant.permissions` via `RoomManager.updateParticipantPermissions` (a structural no-op for DM rooms — never bolt a permission model onto a room that has none), closes now-forbidden producers via `RoomManager.closeForbiddenProducers` (each close rides the normal `producer-removed` → `producer-closed` fan-out), and emits `permissions-changed` to the affected peer so its UI can stop local capture. Grants propagate too — the snapshot is replaced, not intersected, so a newly granted member publishes without rejoining. Four hardening invariants (do NOT remove): (1) the enforcer serializes resolve+publish under `publishMu` so publish order equals resolve order — without it a recheck that resolved before a later mutation could publish after it, re-raising a just-revoked bitfield (single-instance guarantee; multi-instance needs a cross-instance sequence); (2) the resolve is `ResolveEffectivePermissionsFresh` (cache-READ-bypassing) — a concurrently in-flight pre-mutation compute can repopulate the cache after the mutation's invalidation, and publishing that stale entry would be sticky fail-open; (3) `produce()` re-checks `publishPermitted` AFTER the mediasoup await registers the producer — a push landing mid-await cannot see an unregistered producer, and the client controls produce() timing (TOCTOU); (4) the `voice.joined` bridge re-pushes via `RecheckParticipant` after recording presence, closing the join-vs-mutation sweep race. Ownership transfer/reversal (the largest single permission delta — owner short-circuit) also rechecks both parties via the same enforcer.
+- **`media_policy` is not one of these subjects.** The media-rate policer's
   repeat-offender eviction is decided and enforced **entirely locally** to the media plane (a
   latch, then a close plus in-process `handleForceDisconnect`, then a userId-keyed TTL cooldown) —
   it publishes no NATS subject and the control plane is not involved in the decision. Its call into
   `handleForceDisconnect` passes `{reason:'media_policy', retryAfterSec}`, a **local, in-process**
   call, not a NATS-triggered one. The NATS-triggered force-disconnect below keeps its existing
   `{reason:'access_revoked'}` payload unchanged — `media_policy` never crosses the NATS boundary.
-- `voice.enforce.disconnect` — **force-disconnect** a participant from a room (#487 P3). Payload `{channelId, userId, callId?}`. The consumer (`services/media-plane/src/lib/forceDisconnect.ts` → `handleForceDisconnect`) resolves both admitted and provisional DM socket IDs for the user, removes the exact provisional candidate, runs exact admitted teardown for the captured admitted socket, and then force-closes each captured live socket. Do NOT recreate transport teardown or provisional lifecycle: RoomManager remains authoritative, admitted removal auto-publishes `voice.left`, and candidate removal emits no `user-left`. Its enforcement-specific seam closes a newly provisional-only room silently, but emits the normal terminal `room-empty` when admitted history exists and the old admitted socket already left. This dual lookup is required for committed DM membership removal during A1→A2; disconnecting only the admitted reconnect socket would leave its pending successor promotable by an already-issued A2 response. The provisional-removal-first and admitted-teardown-before-force-close ordering is required because Socket.IO disconnect cleanup can run synchronously: force-closing first would erase exact ownership and suppress terminal closure or telemetry. Other disconnect sources include temporary-SBAC revocation, rejected users reported by DM heartbeats, and mutation-triggered permission-resolution failures. See [ADR-0023](../../../docs/adr/0023-temporary-sbac-and-move-hierarchy-exception.md) and the convergence point `revokeTemporaryChannelAccess` in `services/control-plane/internal/voice/temp_grants.go`.
+- `voice.enforce.disconnect` — **force-disconnect** a participant from a room. Payload `{channelId, userId, callId?}`. The consumer (`services/media-plane/src/lib/forceDisconnect.ts` → `handleForceDisconnect`) resolves both admitted and provisional DM socket IDs for the user, removes the exact provisional candidate, runs exact admitted teardown for the captured admitted socket, and then force-closes each captured live socket. Do NOT recreate transport teardown or provisional lifecycle: RoomManager remains authoritative, admitted removal auto-publishes `voice.left`, and candidate removal emits no `user-left`. Its enforcement-specific seam closes a newly provisional-only room silently, but emits the normal terminal `room-empty` when admitted history exists and the old admitted socket already left. This dual lookup is required for committed DM membership removal during A1→A2; disconnecting only the admitted reconnect socket would leave its pending successor promotable by an already-issued A2 response. The provisional-removal-first and admitted-teardown-before-force-close ordering is required because Socket.IO disconnect cleanup can run synchronously: force-closing first would erase exact ownership and suppress terminal closure or telemetry. Other disconnect sources include temporary-SBAC revocation, rejected users reported by DM heartbeats, and mutation-triggered permission-resolution failures. See [ADR-0023](../../../docs/adr/0023-temporary-sbac-and-move-hierarchy-exception.md) and the convergence point `revokeTemporaryChannelAccess` in `services/control-plane/internal/voice/temp_grants.go`.
 
   A present `callId` must be a canonical UUID and limits this command to the matching DM call: compare admitted `Room.callId` and the provisional candidate's stored call ID before teardown. A stale call's command is a no-op. An absent `callId` retains broad membership and permission revocation. Deploy this consumer before any control-plane publisher adds `callId`; an older media consumer discards the unknown field and would evict a successor call.
 - `voice.enforce.disconnect.ack` and `voice.enforce.credential_epoch.ack` — authenticated request/reply variants used by durable reconciliation. Requests and acknowledgements are versioned and carry domain-separated HMAC proofs; invalid, stale, or replayed messages fail closed without teardown. Credential-epoch enforcement targets only sessions whose JWT-carried epoch exactly matches the superseded epoch, so a newer login is never disconnected by an older obligation. The control plane may remove durable evidence only after verifying the signed success reply.
 
-### Tier-violation subject (media-plane → control-plane, #1308)
+### Tier-violation subject (media-plane → control-plane)
 
 `voice.tier_violation` reports one mic the audio tier gate refused. Payload `{userId, reason,
 timestamp}` and nothing else: `reason` is one of `audio_ptime_below_tier` or
@@ -1373,7 +1359,7 @@ event: the control plane takes it on its own queue-group subscription, so one re
 each report, and drops the copy its `voice.*` wildcard also receives. Its door (per-user and
 global budgets) leads to the entitlement violation recorder, which escalates on the fifth report in a fixed hour with a resync push and
 one security event, never a disconnect. Like every `voice.*` publish it is unsigned on an
-unauthenticated bus (#2857); the forge ceiling is that resync and event once per user-window.
+unauthenticated bus; the forge ceiling is that resync and event once per user-window.
 
 ### DM call completion subject (media-plane → control-plane)
 

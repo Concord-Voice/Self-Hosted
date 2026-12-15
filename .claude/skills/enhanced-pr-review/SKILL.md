@@ -7,7 +7,6 @@ allowed-tools:
   - Bash(gh api *)
   - Bash(gh issue view *)
   - Bash(.claude/skills/enhanced-pr-review/check-review-dispositions.sh *)
-  - Bash(.claude/skills/enhanced-pr-review/review-coverage.sh *)
   - Read
   - Grep
   - Glob
@@ -161,22 +160,30 @@ Why a third fetch — this is where verdict-only reviewers and CI-poster workflo
 
 > **Drift / config-schema review is delegated.** Reviewing config-drift or config-schema changes is the job of whatever reviewer the repo wires up for those paths in `.review_agents` (`.patterns[]`); this skill does not own that check, and any review fixtures for it live alongside that agent, not here. The only fixtures this skill ships are for its two check scripts (`test-check-review-dispositions.sh`, `test-review-coverage.sh`); the rest of its surface is exercised against live PRs.
 
-**Step 6 — Bot-author caveat: review coverage on HEAD.** Applies only when the PR author is a bot (`gh pr view $0 --json author --jq '.author.is_bot'` prints `true`: Dependabot, github-actions, Renovate and the like). Anything other than exactly `true` or `false`, or a non-zero exit, means the author type is UNKNOWN: treat it as a bot PR whose coverage is UNKNOWN, which fails §6.0 precondition 10, never as "not a bot". A bot-authored PR gets no automatic review — Copilot does not review a bot-authored PR unless a maintainer requests it — and an org admin exempt from the default-branch ruleset can merge it with no review at all. So check, and do not count this skill's own pass yet:
+**Step 6 — Bot-author caveat: review coverage on HEAD.** Applies only when the PR author is a bot (`gh pr view $0 --json author --jq '.author.is_bot'` prints `true`: Dependabot, github-actions, Renovate and the like). A `false` author still counts as a bot when its login is on the default-branch `.bots[]` roster (a machine-user account, such as a self-hosted Renovate). Anything other than exactly `true` or `false`, or a non-zero exit, means the author type is UNKNOWN: treat it as a bot PR whose coverage is UNKNOWN, which fails §6.0 precondition 10, never as "not a bot". A bot-authored PR gets no automatic review — Copilot does not review a bot-authored PR unless a maintainer requests it — and an org admin exempt from the default-branch ruleset can merge it with no review at all. So check, and do not count this skill's own pass yet:
 
 ```bash
-.claude/skills/enhanced-pr-review/review-coverage.sh $0   # exit 0 covered · 1 zero · 2 UNKNOWN
+COV_REF="$(git symbolic-ref --quiet refs/remotes/origin/HEAD)"   # full refname, no fallback: unset → UNKNOWN (fix with `git remote set-head origin --auto`)
+COV_PATH=.claude/skills/enhanced-pr-review/review-coverage.sh; COV_SH=
+case "$COV_REF" in refs/remotes/origin/?*)
+  case "$(git ls-tree "$COV_REF" -- "$COV_PATH" | cut -d' ' -f1)" in 100644|100755) COV_SH="$(git show "$COV_REF:$COV_PATH")" ;; esac ;;   # a regular file only: a symlink blob would run its target
+esac
+cov() { if [ -n "$COV_SH" ]; then bash -c "$COV_SH" review-coverage "$@"; else echo "UNKNOWN: no regular review-coverage.sh on $COV_REF" >&2; return 2; fi; }
+cov "$0"   # exit 0 covered · 1 zero · 2 UNKNOWN
 ```
 
-Coverage is SHA-bound and comes from a trusted reviewer. It is either a submitted review whose `commit_id` is the head SHA, by someone other than the PR author who is a human repo insider (`author_association` `OWNER` / `MEMBER`; `COLLABORATOR` is left out because GitHub returns it for read and triage access too) or an allowlisted review bot, or a **first-party coverage record**. A `COMMENTED` review counts only when it has a body or a top-level inline comment: GitHub files every thread reply, including this skill's own `cv-disposition` replies, as an empty `COMMENTED` review at the head of that moment, and a reply is not a review. A bot review whose body says it could not review the PR as a whole (Copilot's "wasn't able to review any files in this pull request") and that has no top-level inline comment is a status notice and does not count either. A partial notice ("unable to review the binary asset") on a real review still counts. A bot must be on the allowlist even when it carries an insider association. The allowlist is Copilot plus the logins in the base branch's `.claude/repo-config.json` `.review_coverage.reviewer_bots`; other bots, such as a code-scanning bot, do not count. A first-party record is a conversation comment with `<!-- cv-review-coverage: sha=<head SHA> reviewer=<login> suite=<skill> -->` on a line of its own, posted by `<login>`, a human insider who is not the PR author (a bot, even an allowlisted one, counts only through a submitted review). A review or record on an older SHA is stale and does not count — a push or an `@dependabot rebase` moves the head and resets coverage. Comments and check runs that name no SHA do not count either. Put the printed line in the Phase 3 table as its own row (Thread `—`, Source `review-coverage.sh`, Category PR-level verdict, Action `Note`, or `Block` when it fails §6.0 precondition 10), and feed the exit code to §6.0 precondition 10.
+**The check runs from the default branch, never from this checkout**, the same rule as the disposition gate (§3.5.3): a bot-authored PR can edit the checkout's copy, and a check the PR controls verifies nothing. A plugin install whose copy lives outside the working tree may run that copy directly instead. Any exit other than 0 or 1 is UNKNOWN.
 
-This skill's Step 5 specialist-suite pass is not coverage until it is recorded, because the record is what puts a reviewer's identity against the SHA. Before Step 5 dispatches, capture the head SHA (`gh pr view $0 --json headRefOid --jq .headRefOid`) and review that commit. To record it, after the Phase 3 triage and with the developer's go-ahead, re-read the head: if it moved since the capture (a push or `@dependabot rebase` landed), post nothing, because the suite reviewed an older commit. Otherwise post from a body file, with the captured SHA:
+Coverage is SHA-bound and comes from a trusted reviewer. It is either a submitted review whose `commit_id` is the head SHA, by someone other than the PR author who is a human repo insider (`author_association` `OWNER` / `MEMBER`; `COLLABORATOR` is left out because GitHub returns it for read and triage access too) or an allowlisted review bot, or a **first-party coverage record**. A `COMMENTED` review counts only when it has a body or a top-level inline comment: GitHub files every thread reply, including this skill's own `cv-disposition` replies, as an empty `COMMENTED` review at the head of that moment, and a reply is not a review. A bot must be on the allowlist even when it carries an insider association, and a login on the default branch's `.bots[]` roster counts as a bot even when GitHub types it `User` (a machine-user account). The allowlist is Copilot plus the logins in the default branch's `.claude/repo-config.json` `.review_coverage.reviewer_bots`; other bots, such as a code-scanning bot, do not count. A review whose body is a refusal (Copilot's "wasn't able to review any files", or the roster entry's `decline_pattern` / `ack_pattern`) does not count. A first-party record is a conversation comment with `<!-- cv-review-coverage: sha=<head SHA> reviewer=<login> suite=<skill> -->` on a line of its own, posted by `<login>` under the same trust rule as a review: not the PR author, and a human insider or an allowlisted bot. An edited record does not count, because an edit keeps the original poster's identity. A review or record on an older SHA is stale and does not count — a push or an `@dependabot rebase` moves the head and resets coverage. Comments and check runs that name no SHA do not count either. Put the printed line in the Phase 3 table as its own row, and feed the exit code to §6.0 precondition 10.
+
+This skill's Step 5 specialist pass is not coverage until it is recorded, because the record is what puts a reviewer's identity against the SHA. **Pin the SHA:** capture `REVIEWED_SHA="$(gh pr view $0 --json headRefOid -q .headRefOid)"` before Step 5 dispatches, and give every specialist that SHA (`git diff <base>...$REVIEWED_SHA`, not an unpinned `gh pr diff`). Before posting, re-read the head; if it is no longer `$REVIEWED_SHA`, post nothing, because the pass did not review the new head. To record it, after the Phase 3 triage and with the developer's go-ahead, post from a body file:
 
 ```markdown
-<!-- cv-review-coverage: sha=<captured head SHA> reviewer=<gh user login> suite=/enhanced-pr-review -->
-**First-party review** at `<sha7>` by <login> via `/enhanced-pr-review` (<agents that ran>): <N findings | clean>.
+<!-- cv-review-coverage: sha=<$REVIEWED_SHA> reviewer=<gh user login> suite=/enhanced-pr-review -->
+**First-party review** at `<sha7>` by <login> via `/enhanced-pr-review` (Step 5 suite: <agents that ran>): <N findings | clean>.
 ```
 
-Post one record per head SHA. If your own record for this SHA already exists (filter on `user.login` equal to the gh user), edit it in place; never edit anyone else's comment. Then re-run the check. If it still does not exit 0, the record did not land, so say that and do not claim coverage. `/weekly-deps` Phase 3.7 writes the same record when it runs the first-party suite itself.
+Post one record per reviewed SHA. If your own unedited record for this SHA already exists (filter on `user.login` equal to the gh user), post nothing. Never edit a record, yours or anyone else's: an edited record no longer counts. A new SHA gets a new comment. Then re-run the check. If it still does not exit 0, the record did not land, so say that and do not claim coverage. `/weekly-deps` Phase 3.7 writes the same record when it runs the first-party suite itself.
 
 ### Phase 1.5 — Catalog dispatch for Phase-8 candidate skills
 
@@ -984,7 +991,7 @@ No approval posted. After the blockers clear, re-run the merge-approval gate —
 (Reminder: a new push dismisses any prior approval — land all fixes before the approval step.)
 ```
 
-For a bot-authored PR that fails precondition 10, the blocker line reads: `- Review coverage — #<n> @<sha7> ZERO coverage; stale: <login>@<sha7> — record the first-party review (Phase 1 Step 6) or get an external review at this SHA, then re-run Phase 6`.
+For a bot-authored PR that fails precondition 10, the blocker line reads: `- Review coverage — #<n> @<sha7> ZERO coverage; stale: <login>@<sha7> — re-run Step 5 at <sha7> and record it (Phase 1 Step 6), or get an external review at this SHA, then re-run Phase 6`. A record names only the SHA its pass reviewed: never record an earlier pass against a newer head.
 
 You MAY post this as a comment (it is a truthful status, not an approval), or surface it in chat only — developer's preference. Never convert a NOT-READY into an approval by softening the language.
 

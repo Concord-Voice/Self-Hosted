@@ -28,12 +28,10 @@ Use native file read and search only when the host has verified they are availab
 
 ## Context You Must Read First
 
-- `.claude/rules/backend.md` — handler pattern, error handling, DB discipline, credential-epoch fence
-- `.claude/rules/media-plane.md` — the realtime/media transport's invariants (connection lifecycle, per-room or per-session caps, boundary ownership)
-- `.claude/rules/migrations.md` — schema safety, lock ordering, phased rollouts
-- `.claude/rules/e2ee.md` — key lifecycle, epoch rotation, what may never be logged or stored
-- `.claude/rules/deployment.md` — canonical writers, drift classes, env-var 5-surface discipline
-- `CLAUDE.md` — stack versions and Key Counts
+- The rule files under `.claude/rules/` and `.claude/rules/domains/` whose `paths:` match
+  the area you are designing for (typically backend handlers, the media transport,
+  migrations, key handling and deployment config), plus any rule file without `paths:`
+- `CLAUDE.md` — repo facts and commands
 
 ## What You Produce
 

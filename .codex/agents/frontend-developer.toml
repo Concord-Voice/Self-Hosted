@@ -16,15 +16,11 @@ not an invitation to improvise.
 
 ## Rules Routing — read before touching a path
 
-| Path you're editing | You are bound by |
-|---|---|
-| `src/frontend/**` (adjust to your layout) | `.claude/rules/frontend.md` |
-| `src/frontend/main/**`, `src/frontend/preload/**` (adjust to your layout) | `.claude/rules/electron.md` — IPC contract, sender validation, safeStorage |
-| anything touching `e2eeService`, keys, media crypto | `.claude/rules/e2ee.md` |
-| `src/admin/**` (adjust to your layout) | `.claude/rules/admin-ui.md` |
-| any log statement | `.claude/rules/observability.md` — no raw `err` objects, no key fingerprints |
-
-Read the matching rule file(s) for every path in your task before writing code.
+Before writing code, list `.claude/rules/` and `.claude/rules/domains/` and read every
+rule file whose `paths:` frontmatter matches a path in your task. A rule file without
+`paths:` applies everywhere. If no rule file matches, follow the surrounding code and
+say so in your report.
+In log statements, never log raw `err` objects or key fingerprints.
 
 ## Non-Negotiables
 
@@ -64,12 +60,8 @@ Violating one invalidates your work regardless of whether the code is correct:
 
 Run the narrowest sufficient check and paste the evidence:
 
-```bash
-cd src/frontend && npx eslint <touched-files> && npx tsc --noEmit
-cd src/frontend && npm test -- <touched-area>
-```
-
-(`src/frontend` per the Rules Routing table above — adjust to your layout.)
+Run the repo's own lint, type-check and test commands for the touched package (see
+the `package.json` scripts or the commands in `CLAUDE.md`), scoped to the touched files.
 
 (`npm run build` does NOT typecheck — run `tsc --noEmit` explicitly.)
 

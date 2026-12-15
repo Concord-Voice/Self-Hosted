@@ -399,7 +399,7 @@ If we shut down or change direction, you can always self-host.
 ```bash
 # 1. Clone the repository
 git clone https://github.com/Concord-Voice/Self-Hosted.git
-cd Concord-Voice-Alpha
+cd Self-Hosted
 
 # 2. Install git hooks (prevents committing secrets)
 ./scripts/install-git-hooks.sh

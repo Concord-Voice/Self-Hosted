@@ -5,12 +5,12 @@ third-party dependency" rule. Referenced by [`/issue-creation`](../issue-creatio
 (Pre-Spec) and [`/dev-lifecycle`](../dev-lifecycle/SKILL.md) (PLAN + EXECUTE). Aligns
 with the org-wide Context7 convention.
 
-## The rule (MANDATORY)
+## The rule
 
-**When you design or implement work that engages a third-party dependency, you MUST
-fetch that dependency's current documentation from Context7 BEFORE writing the design
-or the code. Do not rely on training data or a single in-repo call site. Do not
-silently fall back to memory.**
+**When you design or implement work that engages a third-party dependency, fetch that
+dependency's current documentation from Context7 before writing the design or the code.
+Training data and a single in-repo call site go stale; if Context7 is unavailable, say
+what you could not check rather than falling back to memory silently.**
 
 This is not box-ticking. Any project that pins recent majors — e.g. a UI framework,
 a state library, a desktop runtime, or a web framework on its latest major — is pinning
@@ -40,21 +40,11 @@ purely signature-shaped:
 not a library. Use **MDN or the relevant W3C/WHATWG spec** from a cited public source supplied by the caller, and quote the
 sentence that carries the guarantee into the plan, the PR body, or the rules file.
 
-> **Founding incident — a late-attached WebRTC frame transform.** A receive-side frame
-> transform was attached to `receiver.transform` *after* the receiver had been set up.
-> MDN states the first-frame guarantee only for the creation-time path — *"If the
-> transform is set in the peer connection `track` event handler, the transform stream
-> will receive the first full incoming frame for the track"* — and documents the
-> late-attachment case **nowhere**. Chromium tolerated it for many releases until a later
-> line stopped routing frames to a late-attached transform, at which point untransformed
-> frames went straight to the decoder and the feature broke for every user. The fix was to
-> attach at receiver creation — i.e. to do what the documentation had said all along.
->
-> The load-bearing lesson: **we were not relying on a guarantee the engine broke, we were
-> relying on tolerance it never promised.** That was checkable on any day for months, with
-> no staging environment, no engine, and no release notes — by reading one spec page. Feature
-> detection could not catch it: `'transform' in receiver` still passed and the assignment
-> still did not throw. **API presence stopped predicting API behavior.**
+> **Rely on what the spec states, not on what an engine tolerates.** An engine can stop
+> tolerating undocumented behavior in any release, and feature detection will not notice:
+> an attribute can still exist and an assignment still not throw while the behavior is
+> gone. For example, MDN gives a WebRTC receiver transform its first-frame guarantee only
+> when it is attached at receiver creation; attaching it later relies on tolerance.
 
 When a platform contract you depend on is *not* expressible as a signature, record it in
 a platform-behavior register in the repo's frontend rules file (e.g. under

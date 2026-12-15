@@ -2677,6 +2677,7 @@ voice_enforcement_rollout_guard_mutation() {
     fi
     record="$(voice_enforcement_rollout_read_retired "$project" "$slot" "$id" "${allow_dead[@]}")" || {
       echo "voice-enforcement-rollout: $slot lacks its exact retired association; refusing $command" >&2
+      voice_enforcement_rollout_unretired_hint "$slot"
       return 1
     }
     records+=("$record"); record_slots+=("$slot"); record_ids+=("$id")
@@ -2892,6 +2893,13 @@ voice_enforcement_rollout_retire_slot() (
   trap - EXIT
 )
 
+# A slot that never finished starting has no association and never will: the
+# fence keeps refusing it. Removing its container is the way out, so say so.
+voice_enforcement_rollout_unretired_hint() {
+  [[ "${ACTIVITY_HISTORY_CONTRACT_MODE:-}" == selfhost ]] || return 0
+  echo "voice-enforcement-rollout: if $1 never finished starting, run '$SCRIPT_DIR/concord-selfhost down' and then '$SCRIPT_DIR/concord-selfhost up'; 'down' keeps the volumes" >&2
+}
+
 # No-mutation retirement preflight (#2272). Stopping a running slot is safe only
 # when the stop can end in a published association: the boot commits its own
 # protocol-4 fence during shutdown, or this controller holds the host-root
@@ -2906,6 +2914,7 @@ voice_enforcement_rollout_preflight_slot() {
   if [[ "$state" != running ]]; then
     voice_enforcement_rollout_read_retired "$project" "$slot" "$id" --allow-dead >/dev/null || {
       echo "voice-enforcement-rollout: $slot lacks its exact retired association; refusing before any media stop" >&2
+      voice_enforcement_rollout_unretired_hint "$slot"
       return 1
     }
     return 0
@@ -6784,7 +6793,7 @@ case "${1:-help}" in
     selfhost_storage_start_guard || _storage_status_rc=1
     echo "=== Concord Service Status ==="
     # NOTE: Branch + commit info no longer surfaced — server has no .git/ post-#848.
-    # See `gh api repos/Concord-Voice/Concord-Voice-Alpha/deployments` for deploy history.
+    # Deploy history is in the deploy workflow's GitHub deployments.
     if [[ -f "${CONFIG_ROOT}/.deploy-meta" ]]; then
       echo "Last deploy:"
       cat "${CONFIG_ROOT}/.deploy-meta" | sed 's/^/  /'

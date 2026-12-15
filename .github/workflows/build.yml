@@ -11,7 +11,7 @@ on:
   # this workflow is invoked via workflow_call from BOTH orchestrators:
   # pr-ci.yml (pull_request) and main-ci.yml (push: main, restored in #1510).
   # NOTE: no required_status_checks rule exists since #1373 — these job
-  # contexts are advisory until the #1380 Alpha repo-ruleset lands (see
+  # contexts are advisory until the #1380 repo ruleset lands (see
   # docs/policies/branch-protection.md "Required Status Checks").
   # The post-merge run was reinstated by repo-admin decision (2026-06-14,
   # #1510): #919 had dropped it as "wasted compute," but SonarCloud's
@@ -210,7 +210,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: 'npm'
@@ -306,7 +306,7 @@ jobs:
           name: desktop-coverage-shard-2
           path: coverage/shard-2
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -772,7 +772,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: 'npm'
@@ -835,7 +835,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: 'npm'

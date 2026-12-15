@@ -77,7 +77,7 @@ config_ref = init["with"]["config-file"]
 assert re.fullmatch(
     r"remote=Concord-Voice/Self-Hosted@main:.github/codeql/codeql-config.yml",
     config_ref,
-), "CodeQL config must come from protected main, as in Alpha"
+), "CodeQL config must come from protected main"
 config = yaml.safe_load((root / ".github/codeql/codeql-config.yml").read_text())
 assert config["queries"][0]["uses"] == "./.github/codeql/queries/go/LogInjectionUnstructured.ql"
 assert ".github/codeql/**" in (root / "CODEOWNERS").read_text()

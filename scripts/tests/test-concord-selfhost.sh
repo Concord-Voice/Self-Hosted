@@ -1663,10 +1663,12 @@ mv "$SELFHOST_VOICE_STATE/association.media-plane.json" "$SELFHOST_VOICE_STATE/s
 run_selfhost stop
 if [[ $selfhost_rc -ne 0 ]] \
   && grep -qF 'lacks its exact retired association' <<<"$selfhost_output" \
+  && grep -qF "/concord-selfhost down' and then '" <<<"$selfhost_output" \
+  && grep -qF "/concord-selfhost up'" <<<"$selfhost_output" \
   && ! grep -qE 'compose .* (stop|down|run)( |$)' "$SELFHOST_DOCKER_LOG"; then
-  pass "stop refuses a stopped media container without its exact retirement association"
+  pass "stop refuses a stopped media container without its exact retirement association and names the recovery"
 else
-  fail "stop accepted a stopped media container without its retirement association (rc=$selfhost_rc): $selfhost_output"
+  fail "stop accepted a stopped media container without its retirement association, or did not name the recovery (rc=$selfhost_rc): $selfhost_output"
 fi
 mv "$SELFHOST_VOICE_STATE/saved-association" "$SELFHOST_VOICE_STATE/association.media-plane.json"
 
@@ -3614,6 +3616,36 @@ if (( BASE_ONLY )); then
 else
   run_byo_integration_matrix
   run_installer_authority_matrix byo-s3
+fi
+
+
+# ── Unretired-slot recovery hint (preflight path, managed no-op) ──────
+# The stop-guard refusal is driven end to end above. This drives the
+# preflight refusal directly, and checks the hint is self-host only.
+hint_fns="$(awk '/^voice_enforcement_rollout_(unretired_hint|preflight_slot)\(\) \{/{p=1} p{print} p && /^}/{p=0}' \
+  "$ROOT/infrastructure/deploy/concord-ctl.sh")"
+run_preflight_refusal() {
+  ( SCRIPT_DIR=/opt/concord/infrastructure/deploy
+    ACTIVITY_HISTORY_CONTRACT_MODE="$1"
+    docker() { echo exited; }
+    voice_enforcement_rollout_read_retired() { return 1; }
+    eval "$hint_fns"
+    voice_enforcement_rollout_preflight_slot proj media-plane "$(printf '%064d' 0)" ) 2>&1
+}
+hint_out="$(run_preflight_refusal selfhost)"; hint_rc=$?
+if [[ $hint_rc -ne 0 ]] \
+  && grep -qF 'refusing before any media stop' <<<"$hint_out" \
+  && grep -qF "run '/opt/concord/infrastructure/deploy/concord-selfhost down' and then '/opt/concord/infrastructure/deploy/concord-selfhost up'" <<<"$hint_out"; then
+  pass "preflight refusal of an unretired slot names the wrapper's own path for recovery"
+else
+  fail "preflight refusal did not name the recovery by path (rc=$hint_rc): $hint_out"
+fi
+hint_out="$(run_preflight_refusal managed)"; hint_rc=$?
+if [[ $hint_rc -ne 0 ]] && grep -qF 'refusing before any media stop' <<<"$hint_out" \
+  && ! grep -qF 'concord-selfhost' <<<"$hint_out"; then
+  pass "a managed host refuses the unretired slot without any concord-selfhost hint"
+else
+  fail "managed refusal printed a concord-selfhost hint or did not refuse (rc=$hint_rc): $hint_out"
 fi
 
 # ── Summary ───────────────────────────────────────────────────────────

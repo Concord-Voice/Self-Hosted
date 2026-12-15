@@ -46,6 +46,10 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 
 - **Admin:** The operations-metrics reader's login is now enabled, renewed hourly, ended and disabled through owner-defined database functions, so the control plane needs no role-change rights. The reader's login now expires after one day unless renewed ([#220](https://github.com/Concord-Voice/Self-Hosted/issues/220)).
 
+### Changed
+
+- **Self-host:** `concord-selfhost authority init` and `upgrade` no longer grant `enroll_existing` in the authority's delegation scope, which moves accounts made before the authority onto an account root. A later release grants it once the client-side safeguards it needs ship. `authority renew` now drops any scope value that the release no longer grants and never adds one. If you set up an authority on 0.4.x, run `concord-selfhost authority renew` once to remove the op.
+
 ### Fixed
 
 - **Link previews:** Migration 000233 stores encrypted link preview rules separately so older clients can save other preferences without erasing those rules. Once a policy is saved, users need a compatible app to change their password.
