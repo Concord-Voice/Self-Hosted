@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/gin-gonic/gin"
@@ -233,6 +234,30 @@ func authenticatedLinkPreviewPolicyUser(c *gin.Context) (uuid.UUID, error) {
 	return uuid.Parse(uid)
 }
 
+// Take the rotation-compatible user lock up front. Guarding the signed family
+// under that lock checks both its current epoch and live status before either
+// version read. A share lock followed by a lock upgrade would break lock order.
+func guardLinkPreviewPolicyWriter(ctx context.Context, tx *sql.Tx, userID uuid.UUID, tokenEpoch string) error {
+	identity, ok := loginfamily.AccessIdentityFromContext(ctx)
+	if !ok || identity.UserID != userID || identity.CredentialEpoch != tokenEpoch {
+		return credepoch.ErrEpochMismatch
+	}
+	barrier, err := loginfamily.AcquireWriterBarrierTx(ctx, tx)
+	if err != nil {
+		return linkPreviewPolicyOperation("writer_barrier", err)
+	}
+	if _, err = loginfamily.LockUsersTx(ctx, tx, barrier, []uuid.UUID{userID}, loginfamily.UserNoKeyUpdate); err != nil {
+		return linkPreviewPolicyOperation("lock_user", err)
+	}
+	if err = loginfamily.GuardLockedActorFamilyTx(ctx, tx, identity); err != nil {
+		if errors.Is(err, loginfamily.ErrDenied) {
+			return credepoch.ErrEpochMismatch
+		}
+		return linkPreviewPolicyOperation("guard_family", err)
+	}
+	return nil
+}
+
 func (h *Handler) writeLinkPreviewPolicy(
 	ctx context.Context,
 	userID uuid.UUID,
@@ -249,13 +274,7 @@ func (h *Handler) writeLinkPreviewPolicy(
 		}
 	}()
 
-	var epoch sql.NullString
-	if err := tx.QueryRowContext(ctx,
-		`SELECT credential_epoch FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID,
-	).Scan(&epoch); err != nil {
-		return 0, linkPreviewPolicyOperation("lock_user", err)
-	}
-	if err := credepoch.MatchEpoch(epoch, tokenEpoch); err != nil {
+	if err := guardLinkPreviewPolicyWriter(ctx, tx, userID, tokenEpoch); err != nil {
 		return 0, err
 	}
 
