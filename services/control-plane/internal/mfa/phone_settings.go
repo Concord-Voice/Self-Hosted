@@ -364,13 +364,7 @@ func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 	if !h.authorizePhoneActivationTx(c, tx, phone, check, requirement.required, emailProof) {
 		return
 	}
-	if resume {
-		proof, err = phone.approvedEnrollmentTx(ctx, tx, check)
-		if h.writePhoneOperationError(c, err) {
-			return
-		}
-	}
-	if h.writePhoneOperationError(c, phone.CompleteEnrollmentTx(ctx, tx, proof, sessionID)) {
+	if h.writePhoneOperationError(c, phone.activateCheckedEnrollmentTx(ctx, tx, check, proof, resume)) {
 		return
 	}
 	if err := h.syncMFAFlagsTx(ctx, tx, userID, emailSmsState{known: true, email: emailEnabled, sms: true}); err != nil {
@@ -388,6 +382,20 @@ func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 	h.invalidatePermissionState(ctx, userID)
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorEnabled})
 	c.JSON(http.StatusOK, gin.H{"enabled": true})
+}
+
+// Resume only an approval bound to this same enrollment and session. Both
+// paths consume the proof under the owner lock in the activation transaction.
+func (p *PhoneOperations) activateCheckedEnrollmentTx(ctx context.Context, tx *sql.Tx,
+	check PhoneEnrollmentCheck, proof PhoneProof, resume bool) error {
+	if resume {
+		var err error
+		proof, err = p.approvedEnrollmentTx(ctx, tx, check)
+		if err != nil {
+			return err
+		}
+	}
+	return p.CompleteEnrollmentTx(ctx, tx, proof, check.SessionID)
 }
 
 // Lock the original enrollment owner and verify the current email requirement
