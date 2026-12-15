@@ -1482,7 +1482,7 @@ func NewRouter(
 		accountService.SetErasedSeatNotifier(erasedSeatNotifier(billingSvc))
 		friendsHandler.SetSeatPairNotifier(billingSvc.OnPairChanged)
 	}
-	// Account erasure jobs the request could not finish (migration 000217).
+	// Account erasure jobs the request could not finish (migration 000234).
 	// Started after the last erasure setter above, so a resumed job runs with
 	// the same wiring as the request's own run.
 	go accountService.RunErasureWorker(lifecycleCtx, users.ErasureWorkerInterval)

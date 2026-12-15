@@ -1,4 +1,4 @@
--- 000217_account_erasure_jobs.up.sql
+-- 000234_account_erasure_jobs.up.sql
 -- Account erasure runs as a job. The request disables the account, leaves its
 -- non-owned servers, records every channel of those servers here, and stores
 -- the custom-text audience it captured. A worker fences the recorded channels

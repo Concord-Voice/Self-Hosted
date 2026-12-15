@@ -15,7 +15,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 )
 
-// Account erasure runs as a job (migrations 000217 and 000218, spec OQ-8).
+// Account erasure runs as a job (migrations 000234 and 000235, spec OQ-8).
 //
 //  1. The request, in ONE transaction, checks the actor and the fresh proof,
 //     disables the account (reason account_erasure, so login and refresh

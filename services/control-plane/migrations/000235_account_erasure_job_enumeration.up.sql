@@ -1,4 +1,4 @@
--- 000218_account_erasure_job_enumeration.up.sql
+-- 000235_account_erasure_job_enumeration.up.sql
 -- The erasure request no longer records the channels to fence under the
 -- account's users lock. The job enumerates them into
 -- account_erasure_fence_progress in bounded chunks, server by server in
