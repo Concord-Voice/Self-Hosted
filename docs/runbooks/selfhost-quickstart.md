@@ -76,6 +76,18 @@ Review the port list printed by the packaged installer against the host firewall
 
 The installer prints UFW commands for the nginx host ports and the selected TURN and media ports. On IPv4, Docker's published-port rules run before UFW. Check the Docker publication and provider rules as well as UFW.
 
+### Reserve the media and TURN ports
+
+The media plane publishes UDP 40000-41999, and TURN relays use UDP 49152-49252. Both ranges are inside the default Linux range for automatic local ports (32768-60999). If an outgoing connection on the host takes one of these ports first, the media plane or TURN cannot bind it and fails to start. Reserve the two ranges before the first `up`:
+
+```bash
+echo 'net.ipv4.ip_local_reserved_ports = 40000-41999,49152-49252' | sudo tee /etc/sysctl.d/90-concord-ports.conf
+sudo sysctl --system
+cat /proc/sys/net/ipv4/ip_local_reserved_ports
+```
+
+The last command must show both ranges. If the host already reserves other ports, add them to the same line, because this setting replaces the whole list.
+
 ## Verify your exposure
 
 Before public use, check the intended DNS records and permitted and forbidden listeners from a separate network. Use the [manual public-host checklist](selfhost-public-acceptance.md#manual-public-host-lane) for the external checks.
@@ -83,6 +95,17 @@ Before public use, check the intended DNS records and permitted and forbidden li
 ## Object storage (bundled or BYO S3)
 
 The acceptance run used bundled storage. If you choose your own S3-compatible storage, verify connectivity and your storage backup and recovery separately.
+
+## If a start fails partway
+
+If `up` fails before the media plane finishes starting, the media plane can be left stopped or restarting. Then `stop` and a second `up` refuse with "media-plane lacks its exact retired association" or "media-plane has no retirement route". This guard protects voice enforcement, so do not work around it. Remove the containers, fix the cause (often the [port reservation](#reserve-the-media-and-turn-ports)), then start again:
+
+```bash
+./infrastructure/deploy/concord-selfhost down
+./infrastructure/deploy/concord-selfhost up
+```
+
+`down` keeps your volumes, so no data is lost.
 
 ## Updating
 
