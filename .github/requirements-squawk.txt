@@ -1,5 +1,6 @@
 # squawk PostgreSQL migration linter for the PR CI migration-lint job (#4175).
 # Must match the `squawk-cli==` pin on the squawk hook in .pre-commit-config.yaml.
+# scripts/sonar/tests/test_ci_pip_sbom.py fails when they differ.
 # Linux x86_64 wheel only: the job runs on ubuntu x86_64 runners.
 squawk-cli==2.75.0 \
     --hash=sha256:0353e73fa6290ae9dc73ac42819b9204035e57d0bc9edcefbb8e15e03225bd55 \

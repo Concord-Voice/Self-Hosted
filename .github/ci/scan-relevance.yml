@@ -512,6 +512,15 @@ workflow_lint:
   - 'scripts/security/audit-dependabot-coverage.sh'
   - 'scripts/security/test-audit-dependabot-coverage.sh'
   - 'scripts/security/check-pin-exceptions.mjs'
+  # CI Pip pin guard (runs in workflow-lint through sonar-required-gate.test.sh):
+  # the SBOM export, its tests and the requirement files whose pins they compare
+  # with the pre-commit hooks and SEMGREP_VERSION. Dependabot changes only these
+  # files, so without them its bumps skip the check. workflow-lint is advisory,
+  # so a failure is a red check to clear before merge, not a merge gate.
+  - '.github/requirements-pyyaml.txt'
+  - '.github/requirements-squawk.txt'
+  - '.github/semgrep/requirements.txt'
+  - 'scripts/sonar/**'
   # vitest pair guard (#270, runs in workflow-lint): the three npm roots whose
   # lockfiles it reads, the check, its regression test and fixtures.
   - 'package.json'
