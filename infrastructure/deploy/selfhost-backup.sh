@@ -16,13 +16,59 @@ readonly BACKUP_MAX_ARCHIVES=24
 readonly BACKUP_RESERVE_BYTES=$((1024 * 1024 * 1024))
 
 _backup_fail() { printf 'selfhost-backup: %s\n' "$1" >&2; return 1; }
+_backup_is_root() { [[ "$(id -u)" == 0 ]]; }  # seam the tests replace
+_backup_owner_uid() { stat -c %u -- "$1"; }   # seam the tests replace
+
+# _restore_owner — restore runs as root (#220), but its final up and health
+# must not: files they create (the deploy lock included) would become
+# root-owned. Resolve the deploy directory's owner, or refuse unless that owner
+# is a named non-root user. Sets RESTORE_OWNER and RESTORE_OWNER_HOME.
+_restore_owner() {
+  local dir="${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}" uid name='' home=''
+  RESTORE_OWNER='' RESTORE_OWNER_HOME=''
+  if uid="$(_backup_owner_uid "$dir" 2>/dev/null)" && [[ "$uid" =~ ^[0-9]+$ && "$uid" != 0 ]]; then
+    IFS=: read -r name _ _ _ _ home _ < <(getent passwd "$uid") || name=''
+  fi
+  if [[ -z "$name" || -z "$home" ]]; then
+    _backup_fail "restore starts the stack as the owner of $dir, and that owner is root or unknown"
+    printf '  Make %s owned by the user who runs concord-selfhost up (not root), then re-run restore.\n' "$dir" >&2
+    return 1
+  fi
+  RESTORE_OWNER="$name" RESTORE_OWNER_HOME="$home"
+}
+
+# _restore_as_owner VERB — run concord-selfhost VERB as RESTORE_OWNER, with
+# that user's groups (docker) and home, from the project root.
+_restore_as_owner() {
+  (
+    cd -- "$PROJECT_ROOT" || exit 1
+    runuser -u "$RESTORE_OWNER" -- env HOME="$RESTORE_OWNER_HOME" \
+      "${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}/concord-selfhost" "$1"
+  )
+}
+
+# _backup_git ARGS... — git on the deploy checkout. As root it runs as the
+# deploy owner: git refuses a repository another user owns unless SUDO_UID
+# names that owner, and root must not load the owner's git config anyway.
+_backup_git() {
+  if _backup_is_root; then
+    [[ -n "${RESTORE_OWNER:-}" ]] || _restore_owner >/dev/null 2>&1 || true
+    if [[ -n "${RESTORE_OWNER:-}" ]]; then
+      runuser -u "$RESTORE_OWNER" -- git -C "$PROJECT_ROOT" "$@"
+      return
+    fi
+  fi
+  git -C "$PROJECT_ROOT" "$@"
+}
 
 # _backup_release — identity a restore must match. A git checkout uses its
 # commit, since one VERSION spans many commits and schemas; a packaged install
-# without git uses VERSION. Unknown identity refuses restore.
+# without git uses VERSION. A checkout whose commit cannot be read prints
+# nothing, never VERSION, so restore refuses instead of comparing a version
+# with a commit.
 _backup_release() {
-  if git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git -C "$PROJECT_ROOT" rev-parse HEAD 2>/dev/null
+  if [[ -e "$PROJECT_ROOT/.git" ]]; then
+    _backup_git rev-parse HEAD 2>/dev/null
   elif [[ -f "$PROJECT_ROOT/VERSION" ]]; then
     tr -d '[:space:]' <"$PROJECT_ROOT/VERSION"
   fi
@@ -197,6 +243,20 @@ verb_restore() {
   done
   [[ -n "$archive" ]] || { _backup_fail 'restore needs an archive path'; return 1; }
   (( confirm )) || { _backup_fail 'restore replaces the database and stored files; re-run with --confirm'; return 1; }
+  # Restore runs as root (#220): it reads the root-only owner-password secret
+  # itself, never from argv or output. It restores only an archive made by
+  # this same release; to undo an update, restore with the earlier release.
+  if ! _backup_is_root; then
+    local json_flag=''
+    (( json )) && json_flag=' --json'
+    # `|| true`: callers run under errexit, and _backup_fail returns 1, which
+    # would exit before the sudo line prints.
+    _backup_fail 'restore must be run as root (use sudo):' || true
+    printf '    sudo %q restore %q --confirm%s\n' "${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}/concord-selfhost" \
+      "$archive" "$json_flag" >&2
+    return 1
+  fi
+  _restore_owner || return 1
   if (( json )); then
     _restore_run "$archive" >&2 || rc=$?
     if (( rc == 0 )); then _backup_json true; else _backup_json false; fi
@@ -460,9 +520,9 @@ PY
   # Remove the project containers and networks while keeping the named volumes.
   compose down \
     || { _restore_incomplete 'cannot remove restore containers before guarded startup. Backing services may remain'; return 1; }
-  echo 'Starting the stack...'
-  main up || return 1
-  main health || return 1
+  echo "Starting the stack as $RESTORE_OWNER..."
+  _restore_as_owner up || return 1
+  _restore_as_owner health || return 1
   echo 'Restore complete. Every user must sign in again. Password, MFA, key, invite and ownership-transfer changes made after this backup were rolled back; re-apply them (see the restore runbook).'
 }
 

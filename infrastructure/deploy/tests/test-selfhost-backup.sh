@@ -16,7 +16,7 @@ fail() { echo "FAIL: $1"; fails=$((fails + 1)); }
 # fixture MODE — fresh project root plus stubs; every call lands in $WORK/calls.
 fixture() {
   ROOT="$WORK/root-$RANDOM$RANDOM"
-  mkdir -p "$ROOT"
+  mkdir -p "$ROOT/infrastructure/deploy"
   printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
   printf 'v9.9.9\n' >"$ROOT/VERSION"
   : >"$WORK/calls"
@@ -27,10 +27,29 @@ fixture() {
 # shellcheck disable=SC2034,SC2329  # stubs and globals are read by the sourced helper
 run_fn() {
   (
+    # concord-selfhost runs every verb under `set -euo pipefail`; a case that
+    # depends on that sets RUN_ERREXIT=1.
+    if [[ "${RUN_ERREXIT:-0}" == 1 ]]; then set -euo pipefail; fi
     PROJECT_ROOT="$ROOT"
     dependency_containers=0
     # shellcheck source=../selfhost-backup.sh
     source "$DEPLOY/selfhost-backup.sh"
+    # The suite runs unprivileged; STUB_ROOT=0 exercises the non-root refusal.
+    _backup_is_root() { [[ "${STUB_ROOT:-1}" == 1 ]]; }
+    # The deploy directory owner is read for real unless a case forces it.
+    if [[ -n "${STUB_OWNER_UID+x}" ]]; then
+      _backup_owner_uid() { [[ "$STUB_OWNER_UID" != fail ]] && printf '%s\n' "$STUB_OWNER_UID"; }
+    fi
+    # Record the user switch, then run the verb in-process like main.
+    # A git call runs git itself (as the suite's user); a verb runs main.
+    runuser() {
+      printf 'runuser %s\n' "$*" >>"$WORK/calls"
+      local a=("$@") i
+      for ((i = 0; i < ${#a[@]}; i++)); do
+        if [[ "${a[i]}" == -- && "${a[i + 1]:-}" == git ]]; then "${a[@]:i+1}"; return; fi
+      done
+      main "${@: -1}"
+    }
     selfhost_storage_resolve() {
       SELFHOST_STORAGE_MODE_RESOLVED="$STUB_MODE"
       SELFHOST_STORAGE_PROJECT_NAME=proj
@@ -93,6 +112,48 @@ run_fn verb_backup --bogus 2>/dev/null; rc=$?
 run_fn verb_restore "$WORK/x.tar.gz" 2>/dev/null; rc=$?
 [[ $rc -eq 1 && ! -s "$WORK/calls" ]] && pass "restore without --confirm refuses before any call" \
   || fail "restore without --confirm rc=$rc calls=$(cat "$WORK/calls")"
+
+# ── restore runs as root (#220) ───────────────────────────────────────
+# Restore reads the root-only owner-password secret itself. A non-root caller
+# is refused before any call,
+# with the exact sudo line, as `selfhost-db-roles.sh init-secrets` does.
+restore_cmd="$ROOT/infrastructure/deploy/concord-selfhost"
+for json_flag in '' --json; do
+  : >"$WORK/calls"
+  out="$(RUN_ERREXIT=1 STUB_ROOT=0 run_fn verb_restore "$WORK/x.tar.gz" --confirm $json_flag 2>"$WORK/err")"; rc=$?
+  want="    sudo $(printf '%q' "$restore_cmd") restore $(printf '%q' "$WORK/x.tar.gz") --confirm${json_flag:+ $json_flag}"
+  if [[ $rc -eq 1 && ! -s "$WORK/calls" && -z "$out" ]] \
+    && grep -Fxq 'selfhost-backup: restore must be run as root (use sudo):' "$WORK/err" \
+    && grep -Fxq -- "$want" "$WORK/err" && [[ "$(grep -c '' "$WORK/err")" == 2 ]]; then
+    pass "a non-root restore${json_flag:+ $json_flag} is refused before any call and prints the exact sudo line"
+  else
+    fail "non-root restore${json_flag:+ $json_flag} rc=$rc out=$out err=$(cat "$WORK/err") calls=$(cat "$WORK/calls")"
+  fi
+done
+: >"$WORK/calls"
+STUB_ROOT=0 run_fn verb_restore "$WORK/x.tar.gz" 2>"$WORK/err"; rc=$?
+if [[ $rc -eq 1 && ! -s "$WORK/calls" ]] && grep -q 're-run with --confirm' "$WORK/err"; then
+  pass "argument refusals still come before the root check"
+else
+  fail "non-root restore without --confirm rc=$rc err=$(cat "$WORK/err")"
+fi
+
+# The final up and health run as the deploy directory's owner, never as root.
+# A root-owned, unreadable or nameless owner is refused before any call.
+owner_refusal_case() { # LABEL STUB_OWNER_UID
+  : >"$WORK/calls"
+  STUB_OWNER_UID="$2" run_fn verb_restore "$WORK/x.tar.gz" --confirm >/dev/null 2>"$WORK/err"; rc=$?
+  if [[ $rc -eq 1 && ! -s "$WORK/calls" ]] \
+    && grep -Fxq "selfhost-backup: restore starts the stack as the owner of $ROOT/infrastructure/deploy, and that owner is root or unknown" "$WORK/err" \
+    && grep -Fq 'owned by the user who runs concord-selfhost up' "$WORK/err"; then
+    pass "restore refuses $1 before any call and says how to fix it"
+  else
+    fail "restore with $1 rc=$rc err=$(cat "$WORK/err") calls=$(cat "$WORK/calls")"
+  fi
+}
+owner_refusal_case 'a root-owned deploy directory' 0
+owner_refusal_case 'an unreadable deploy directory owner' fail
+owner_refusal_case 'a deploy directory owner without a passwd entry' 4242424
 
 # ── backup admission refuses before staging or copies ─────────────────
 fixture bundled
@@ -187,6 +248,15 @@ if [[ $rc -eq 0 && "$order_ok" == true ]]; then
   pass "restore stops, restores Postgres and MinIO, removes containers without volume flags, then runs up and health"
 else
   fail "restore rc=$rc calls=$(cat "$WORK/calls")"
+fi
+IFS=: read -r owner_name _ _ _ _ owner_home _ < <(getent passwd "$(id -u)")
+owner_cmd="-u $owner_name -- env HOME=$owner_home $ROOT/infrastructure/deploy/concord-selfhost"
+if [[ $rc -eq 0 && "$(grep -c '^runuser ' "$WORK/calls")" == 2 ]] \
+  && [[ "$(grep -A1 -xF "runuser $owner_cmd up" "$WORK/calls" | tail -1)" == 'main up' ]] \
+  && [[ "$(grep -A1 -xF "runuser $owner_cmd health" "$WORK/calls" | tail -1)" == 'main health' ]]; then
+  pass "restore runs up and health as the deploy directory owner"
+else
+  fail "restore did not switch to the deploy owner calls=$(cat "$WORK/calls")"
 fi
 [[ "$(cat "$WORK/restored.dump")" == PGDUMP-DATA && "$(cat "$WORK/restored.minio")" == MINIO-DATA ]] \
   && pass "restore feeds the archived dump and MinIO data back" || fail "restored data differs"
@@ -429,6 +499,36 @@ got="$(tar -xzOf "$WORK/bk4/$name" ./manifest.json 2>/dev/null | python3 -c 'imp
 [[ -n "$commit" && "$got" == "$commit" ]] && pass "a git checkout records its commit even when VERSION exists" \
   || fail "release in git checkout: got=$got want=$commit"
 
+# ── as root, the commit is read as the deploy owner ───────────────────
+fixture bundled
+git -C "$ROOT" init -q && git -C "$ROOT" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
+commit="$(git -C "$ROOT" rev-parse HEAD)"
+: >"$WORK/calls"
+got="$(RESTORE_OWNER=deployer run_fn _backup_release 2>/dev/null)"
+if [[ -n "$commit" && "$got" == "$commit" ]] && grep -qxF "runuser -u deployer -- git -C $ROOT rev-parse HEAD" "$WORK/calls"; then
+  pass "as root, a git checkout's commit is read as the deploy owner"
+else
+  fail "root release: got=$got want=$commit calls=$(cat "$WORK/calls")"
+fi
+# A root backup has no RESTORE_OWNER yet: _backup_git resolves the owner itself.
+: >"$WORK/calls"
+me="$(id -un)"
+got="$(STUB_OWNER_UID="$(id -u)" run_fn _backup_release 2>/dev/null)"
+if [[ -n "$commit" && "$got" == "$commit" ]] && grep -qxF "runuser -u $me -- git -C $ROOT rev-parse HEAD" "$WORK/calls"; then
+  pass "as root without a resolved owner, the commit is read as the deploy directory's owner"
+else
+  fail "root release, owner looked up: got=$got want=$commit calls=$(cat "$WORK/calls")"
+fi
+
+# ── an unreadable checkout refuses instead of falling back to VERSION ─
+fixture bundled
+printf 'gitdir: %s\n' "$WORK/no-such-gitdir" >"$ROOT/.git"
+echo 9.9.9 >"$ROOT/VERSION"
+got="$(STUB_ROOT=0 run_fn _backup_release 2>/dev/null)"
+[[ -z "$got" ]] && pass "a git checkout whose commit cannot be read gives no release, not VERSION" \
+  || fail "unreadable checkout release: got=$got"
+rm -f -- "$ROOT/.git"
+
 # ── failed dump writes no archive ─────────────────────────────────────
 fixture bundled
 STUB_COMPOSE_RC=1 run_fn verb_backup --out "$WORK/bk3" >/dev/null 2>&1; rc=$?
@@ -500,6 +600,90 @@ else
   echo "SKIP: isolated Redis Lua probe (no redis-server or Docker)"
 fi
 (( ${#redis_cleanup[@]} )) && "${redis_cleanup[@]}" >/dev/null 2>&1
+
+# --- #220: no cross-release environment exception ---------------------------
+# A pre-upgrade archive (real owner password, no POSTGRES_APP_PASSWORD) does
+# not match an upgraded .env: it is restored with the earlier release after
+# `cp -p .env.pre-db-roles .env`, where the plain byte rule applies.
+fixture bundled
+OWNER=archived-owner-value   # fixture, not a credential
+APPV="$(printf 'b%.0s' {1..64})"
+stage_case() { # ARCHIVED-ENV CURRENT-ENV — rc of the staging step; staged file in $WORK/staged
+  printf '%b' "$1" >"$WORK/archived.env"
+  printf '%b' "$2" >"$ROOT/.env"; chmod 0600 "$ROOT/.env"
+  : >"$WORK/staged"
+  run_fn _restore_stage_jwt_secret "$WORK/archived.env" "$ROOT/.env" "$WORK/staged" 2>/dev/null
+}
+PG=POSTGRES_PASSWORD; AP=POSTGRES_APP_PASSWORD; MK=owner-password-in-secret-file
+pre="DOMAIN=t.test\n$PG=$OWNER\nJWT_SECRET=old\n"
+stage_case "$pre" "DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=new\n$AP=$APPV\n"; rc=$?
+[[ $rc -ne 0 ]] && pass "a pre-upgrade archive is refused on an upgraded .env" \
+  || fail "a pre-upgrade archive was accepted on an upgraded .env"
+stage_case "$pre" "DOMAIN=t.test\n$PG=$OWNER\nJWT_SECRET=new\n"; rc=$?
+[[ $rc -eq 0 ]] && grep -qx "$PG=$OWNER" "$WORK/staged" \
+  && pass "after the rollback copy the archive matches under the byte rule" \
+  || fail "the rolled-back .env did not match under the byte rule rc=$rc"
+if grep -qE 'selfhost_cp_migrate_and_ensure|ALTER ROLE|owner-pgpass' "$DEPLOY/selfhost-backup.sh" \
+  || ! grep -qE '^  _restore_as_owner up \|\| return 1$' "$DEPLOY/selfhost-backup.sh"; then
+  fail "restore must leave migrate and ensure to the owner's up and archive no owner secret"
+else
+  pass "restore ends with the owner's up and makes no ensure call itself"
+fi
+
+# --- #220: as real root, the owner's up leaves nothing root-owned ----------
+# A stand-in concord-selfhost creates the deploy lock and a file per verb.
+# The proof runs the real user switch as root: directly, through passwordless
+# sudo, or in a root container of this suite's own image.
+cat >"$WORK/root-proof.sh" <<'PROOF'
+#!/usr/bin/env bash
+set -u
+# shellcheck source=../selfhost-backup.sh
+source "$1/selfhost-backup.sh" || exit 1
+fix="$(mktemp -d /tmp/restore-owner.XXXXXX)" || exit 1
+trap 'rm -rf -- "$fix"' EXIT
+chmod 755 "$fix"
+PROJECT_ROOT="$fix" SCRIPT_DIR="$fix/infrastructure/deploy"
+mkdir -p "$SCRIPT_DIR"
+cat >"$SCRIPT_DIR/concord-selfhost" <<'FAKE'
+#!/usr/bin/env bash
+d="$(cd "$(dirname "$0")" && pwd)"
+: >"$d/.deploy-transaction.lock" && : >"$d/../../$1.created"
+FAKE
+chmod 755 "$SCRIPT_DIR/concord-selfhost"
+chown -R nobody: "$fix" || exit 1
+cd / || exit 1
+{ _restore_owner && _restore_as_owner up && _restore_as_owner health; } || { echo SWITCH-FAILED; exit 1; }
+[[ -e "$SCRIPT_DIR/.deploy-transaction.lock" && -e "$fix/up.created" && -e "$fix/health.created" ]] \
+  || { echo NOT-CREATED; exit 1; }
+[[ -z "$(find "$fix" -user root)" ]] || { echo ROOT-OWNED; exit 1; }
+chown root "$SCRIPT_DIR"
+if _restore_owner 2>/dev/null; then echo ROOT-OWNER-ACCEPTED; exit 1; fi
+echo ROOT-PROOF-OK
+PROOF
+root_proof_run() {
+  local self_image
+  if [[ "$(id -u)" == 0 ]]; then
+    bash "$WORK/root-proof.sh" "$DEPLOY"
+  elif command -v sudo >/dev/null && sudo -n true 2>/dev/null; then
+    sudo -n bash "$WORK/root-proof.sh" "$DEPLOY"
+  elif self_image="$(command docker inspect --format '{{.Config.Image}}' "$HOSTNAME" 2>/dev/null)" \
+    && [[ -n "$self_image" ]]; then
+    command docker run --rm --network none --user 0 \
+      --mount "type=bind,source=$DEPLOY,target=$DEPLOY,readonly" \
+      --mount "type=bind,source=$WORK,target=$WORK,readonly" \
+      --entrypoint bash "$self_image" "$WORK/root-proof.sh" "$DEPLOY"
+  else
+    return 2
+  fi
+}
+proof_out="$(root_proof_run 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$proof_out" == *ROOT-PROOF-OK* ]]; then
+  pass "as root, the owner's up and health leave no root-owned file (deploy lock included)"
+elif [[ $rc -eq 2 && "${CI:-}" != true ]]; then
+  echo "SKIP: root ownership proof (no root, passwordless sudo or Docker self image)"
+else
+  fail "root ownership proof rc=$rc out=$proof_out"
+fi
 
 echo
 [[ $fails -eq 0 ]] && { echo "ALL PASS"; exit 0; } || { echo "$fails FAILED"; exit 1; }

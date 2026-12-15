@@ -121,6 +121,7 @@ SYNTHETIC = {
     "TRUSTED_PROXY_CIDRS": "10.0.0.0/8",
     "TRUSTED_PROXIES": "10.0.0.0/8",
     "POSTGRES_PASSWORD": "-".join(('synthetic', 'postgres', 'password')),
+    "POSTGRES_APP_PASSWORD": "-".join(('synthetic', 'app', 'password')),
     "REDIS_PASSWORD": "-".join(('synthetic', 'redis', 'password')),
     "JWT_SECRET": "-".join(('synthetic', 'jwt', 'secret')),
     "TURN_SECRET": "-".join(('synthetic', 'turn', 'secret')),

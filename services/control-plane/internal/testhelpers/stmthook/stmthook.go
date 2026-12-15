@@ -363,7 +363,11 @@ func (c *hookConn) ExecContext(ctx context.Context, query string, args []driver.
 func Open(t *testing.T) (*Hook, *sql.DB) {
 	t.Helper()
 	hook := &Hook{}
-	connector, err := pq.NewConnector(testdb.DatabaseURL())
+	// The hooked pool connects as the runtime role, like the control plane. Its
+	// login is bootstrapped by SetupTestDB before the first connection opens.
+	runtimeURL, err := testdb.RuntimeDatabaseURL()
+	require.NoError(t, err)
+	connector, err := pq.NewConnector(runtimeURL)
 	require.NoError(t, err)
 	db := sql.OpenDB(hookConnector{inner: connector, hook: hook})
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })

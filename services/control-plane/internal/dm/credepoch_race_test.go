@@ -252,10 +252,10 @@ func TestDMKeyDistribution_KeyVersionResolveErrorFailsClosed(t *testing.T) {
 	convID := ts.CreateDMConversation(t, alice.ID, bob.ID)
 
 	// Break only the key table; family auth still uses the intact users table.
-	_, err := ts.DB.Exec("ALTER TABLE dm_channel_keys RENAME TO dm_channel_keys_dberrtest")
+	_, err := ownerPool(t).Exec("ALTER TABLE dm_channel_keys RENAME TO dm_channel_keys_dberrtest")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec("ALTER TABLE dm_channel_keys_dberrtest RENAME TO dm_channel_keys"); err != nil {
+		if _, err := ownerPool(t).Exec("ALTER TABLE dm_channel_keys_dberrtest RENAME TO dm_channel_keys"); err != nil {
 			t.Errorf("cleanup: failed to rename dm_channel_keys back: %v", err)
 		}
 	})
@@ -276,10 +276,10 @@ func TestDMKeyDistribution_InsertErrorFailsBatch(t *testing.T) {
 	bob := ts.CreateTestUser(t, "dminserrbob")
 	convID := ts.CreateDMConversation(t, alice.ID, bob.ID)
 
-	_, err := ts.DB.Exec("ALTER TABLE dm_channel_keys RENAME TO dm_channel_keys_inserrtest")
+	_, err := ownerPool(t).Exec("ALTER TABLE dm_channel_keys RENAME TO dm_channel_keys_inserrtest")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec("ALTER TABLE dm_channel_keys_inserrtest RENAME TO dm_channel_keys"); err != nil {
+		if _, err := ownerPool(t).Exec("ALTER TABLE dm_channel_keys_inserrtest RENAME TO dm_channel_keys"); err != nil {
 			t.Errorf("cleanup: failed to rename dm_channel_keys back: %v", err)
 		}
 	})

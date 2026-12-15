@@ -22,7 +22,7 @@ import (
 // with sql.ErrNoRows — the test cannot pass against a database missing the
 // migration.
 func TestMigration000114_ColumnIsNullableTextNoDefault(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	var dataType, isNullable string
@@ -55,7 +55,7 @@ func TestMigration000114_ColumnIsNullableTextNoDefault(t *testing.T) {
 // one query that earned its place. Widening this list requires naming the query,
 // same as before.
 func TestMigration000114_StorageBackendIndexesAreNamed(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	rows, err := db.Query(`
@@ -84,7 +84,7 @@ func TestMigration000114_StorageBackendIndexesAreNamed(t *testing.T) {
 // with "column does not exist" if the migration is missing, so a passing
 // result is direct evidence the column exists AND defaults to NULL.
 func TestMigration000114_InsertWithoutStorageBackendReadsBackNull(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	uploaderID := testhelpers.CreateUser(t, db)
 
@@ -105,7 +105,7 @@ func TestMigration000114_InsertWithoutStorageBackendReadsBackNull(t *testing.T) 
 // added later to "tidy this up" would fail this test on the very first
 // identifier it does not yet know about.
 func TestMigration000114_AcceptsArbitraryBackendIdentifier(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	uploaderID := testhelpers.CreateUser(t, db)
 
@@ -126,7 +126,7 @@ func TestMigration000114_AcceptsArbitraryBackendIdentifier(t *testing.T) {
 // TestMigration000114_UpdateChangesPlacementPerObject exercises the column's
 // actual purpose: placement is set per object, independent of every other row.
 func TestMigration000114_UpdateChangesPlacementPerObject(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	uploaderID := testhelpers.CreateUser(t, db)
 
@@ -152,7 +152,7 @@ func TestMigration000114_UpdateChangesPlacementPerObject(t *testing.T) {
 // it never leaves the shared test schema downgraded for the rest of the
 // package.
 func TestMigration000114_DownDropsColumnUpRestoresIt(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	downSQL := migrationReadFile(t, "../../migrations/000114_media_files_storage_backend.down.sql")

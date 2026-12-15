@@ -13,7 +13,7 @@ import (
 
 func TestAuthorizeAndMinimize_RealResolverEnforcesFreshVoiceVisibility(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
-	require.NoError(t, testhelpers.TruncateAllTables(ts.DB))
+	require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 	ctx := context.Background()
 
 	owner := ts.CreateTestUser(t, "presence_rbac_owner")

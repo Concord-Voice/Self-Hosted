@@ -2156,10 +2156,11 @@ func (h *Handler) deleteWebAuthnTx(c *gin.Context, tx *sql.Tx, userID, credentia
 
 // verifyRequest holds the parsed MFA verify request body.
 type verifyRequest struct {
-	ChallengeToken string          `json:"mfa_challenge_token" binding:"required"`
-	Method         string          `json:"method" binding:"required"` // "totp", "backup_code", "webauthn"
-	Code           string          `json:"code"`                      // for totp/backup_code
-	Assertion      json.RawMessage `json:"assertion"`                 // for webauthn
+	IncludeRemainingMethods bool            `json:"include_remaining_methods"`
+	ChallengeToken          string          `json:"mfa_challenge_token" binding:"required"`
+	Method                  string          `json:"method" binding:"required"` // "totp", "backup_code", "webauthn"
+	Code                    string          `json:"code"`                      // for totp/backup_code
+	Assertion               json.RawMessage `json:"assertion"`                 // for webauthn
 }
 
 // Verify validates an MFA challenge (TOTP, backup code, or WebAuthn).
@@ -2196,7 +2197,7 @@ func (h *Handler) Verify(c *gin.Context) {
 		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, state.lockoutKey, state.attempt)
 		return
 	}
-	if purpose == PurposeRecoveryChallenge && h.finishRecoveryInlineProof(ctx, c, claims, matchedMethod) {
+	if purpose == PurposeRecoveryChallenge && h.finishRecoveryInlineProof(ctx, c, claims, matchedMethod, req.IncludeRemainingMethods) {
 		return
 	}
 
@@ -2282,7 +2283,7 @@ func (s verifyChallengeState) rejectsSignInMethod(requested, matched string) boo
 	return s.purpose != PurposeRecoveryChallenge && containsStr(s.restricted, answeredFactor(requested, matched))
 }
 
-func (h *Handler) finishRecoveryInlineProof(ctx context.Context, c *gin.Context, claims *ChallengeClaims, matchedMethod string) bool {
+func (h *Handler) finishRecoveryInlineProof(ctx context.Context, c *gin.Context, claims *ChallengeClaims, matchedMethod string, includeRemaining bool) bool {
 	staged, ready, err := h.stageRecoveryInlineProof(ctx, claims.UserID, claims.ID, recoveryFactor(matchedMethod))
 	if err != nil {
 		h.verifyDependencyFailed(c, claims.UserID, err)
@@ -2292,7 +2293,8 @@ func (h *Handler) finishRecoveryInlineProof(ctx context.Context, c *gin.Context,
 		return false
 	}
 	if !ready {
-		c.JSON(http.StatusOK, gin.H{"verified": true, "purpose": string(PurposeRecoveryChallenge), "mfa_required": true})
+		// Staging an inline alternative satisfies that entire group.
+		h.writePartialRecovery(ctx, c, claims, includeRemaining, []string{"sms"})
 		return true
 	}
 	h.finishCompoundRecovery(c, claims, matchedMethod)
@@ -3376,6 +3378,29 @@ func hasEmailOrSms(methods []string) bool {
 	return false
 }
 
+// syncRecoveryOnlyPhoneTx runs under the account lock before reserving the
+// phone for recovery. It writes the failure response if the update must stop.
+func (h *Handler) syncRecoveryOnlyPhoneTx(c *gin.Context, tx *sql.Tx, userID string, delivery emailSmsState) bool {
+	ctx := c.Request.Context()
+	eligible, err := h.phone.FactorEligibleTx(ctx, tx, userID)
+	if err != nil {
+		h.log.Error("Failed to read phone MFA eligibility for recovery-only update", "error", err, "user_id", userID)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationUnavailable})
+		return false
+	}
+	if !eligible {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "A verified phone MFA method is required"})
+		return false
+	}
+	// Rebuild from the locked account before checking the last sign-in
+	// method. A stale listing can both hide and invent an authenticator.
+	if err := h.syncMFAFlagsTx(ctx, tx, userID, delivery); err != nil {
+		h.failMFAFactorWrite(c, "Failed to sync MFA flags for phone recovery policy", errMsgFailedUpdateSettings, err)
+		return false
+	}
+	return true
+}
+
 // SetRecoveryOnly updates which MFA methods are restricted to account recovery only.
 // Recovery-only methods can verify identity for recovery flows but are excluded from
 // sign-in MFA challenges — like a spare key that unlocks the door but doesn't start
@@ -3423,23 +3448,8 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch MFA status"})
 		return
 	}
-	if restrictPhone {
-		eligible, err := h.phone.FactorEligibleTx(ctx, tx, userID)
-		if err != nil {
-			h.log.Error("Failed to read phone MFA eligibility for recovery-only update", "error", err, "user_id", userID)
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationUnavailable})
-			return
-		}
-		if !eligible {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "A verified phone MFA method is required"})
-			return
-		}
-		// Rebuild from the locked account before checking the last sign-in
-		// method. A stale listing can both hide and invent an authenticator.
-		if err := h.syncMFAFlagsTx(ctx, tx, userID, delivery); err != nil {
-			h.failMFAFactorWrite(c, "Failed to sync MFA flags for phone recovery policy", errMsgFailedUpdateSettings, err)
-			return
-		}
+	if restrictPhone && !h.syncRecoveryOnlyPhoneTx(c, tx, userID, delivery) {
+		return
 	}
 	var enabledMethods []string
 	err = tx.QueryRowContext(ctx, `SELECT mfa_methods FROM users WHERE id=$1`, userID).Scan(pq.Array(&enabledMethods))

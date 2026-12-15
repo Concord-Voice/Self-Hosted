@@ -165,7 +165,7 @@ func migration000178InsertCode(q migrationExecer, userID uuid.UUID, status strin
 }
 
 func TestMigration000178_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -211,7 +211,7 @@ func TestMigration000178_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000178_DownRefusesUnderLock(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000178DownSQL(t)
 	user := testhelpers.CreateUser(t, db)
@@ -284,7 +284,7 @@ func TestMigration000178_DownRefusesUnderLock(t *testing.T) {
 }
 
 func TestMigration000178_Checks(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	// Each insert uses its own user, so the live-row unique index (000070's,

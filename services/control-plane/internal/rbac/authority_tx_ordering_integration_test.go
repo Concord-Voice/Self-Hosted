@@ -3,6 +3,7 @@ package rbac
 import (
 	"context"
 	"database/sql"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,33 +14,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// openOrderingProbeDB opens a connection pool for the ordering lock. It runs no
-// migrations and touches no fixture table: withAuthorityCapture's transaction
-// half only needs BeginTx, pg_advisory_xact_lock, a trivial write, and Commit,
-// and the presence seam is stubbed. Keeping it schema-free is what lets this
-// lock live in Task 3 instead of waiting on the Task 6 harness.
+// openOrderingProbeDB opens a connection pool for the ordering lock. The first
+// call in a test runs SetupTestDB, which migrates and takes the shared test
+// lock; later calls open their own runtime pool, so each probe still observes
+// the handler's locks from a separate session (#220).
 func openOrderingProbeDB(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("postgres", dbtest.DatabaseURL())
-	if err != nil {
-		t.Skipf("ordering lock needs PostgreSQL: %v", err)
+	if _, loaded := orderingProbeSetup.LoadOrStore(t, struct{}{}); !loaded {
+		t.Cleanup(func() { orderingProbeSetup.Delete(t) })
+		db, _ := dbtest.SetupTestDB(t)
+		return db
 	}
-	if pingErr := db.Ping(); pingErr != nil {
-		_ = db.Close()
-		t.Skipf("ordering lock needs PostgreSQL: %v", pingErr)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	return db
+	return dbtest.RuntimeDB(t)
 }
+
+var orderingProbeSetup sync.Map
 
 func seedOrderingServer(t *testing.T, db *sql.DB, serverID string) uuid.UUID {
 	t.Helper()
-	// The #2272 writer barrier needs the rollout singleton; this raw pool skips
-	// the testdb reset that reseeds it after a truncating test.
-	_, err := db.Exec(`INSERT INTO login_family_rollout (id) VALUES (TRUE) ON CONFLICT DO NOTHING`)
-	require.NoError(t, err)
 	owner := dbtest.CreateUser(t, db)
-	_, err = db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'ordering-server', $2)`, serverID, owner)
+	_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'ordering-server', $2)`, serverID, owner)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM servers WHERE id = $1`, serverID) })
 	return owner

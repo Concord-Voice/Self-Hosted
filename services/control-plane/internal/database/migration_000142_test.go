@@ -5,12 +5,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigration000142_AdmitsAndRollsBackTerminalOutboxMetrics(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	up := migrationReadFile(t, "../../migrations/000142_server_voice_terminal_outbox_ops_metrics.up.sql")

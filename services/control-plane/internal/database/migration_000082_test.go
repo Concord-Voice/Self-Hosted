@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -29,7 +28,7 @@ import (
 // structural guarantee those cleanups clear the way for: the composite FK
 // rejects a cross-server binding continuously, not just at migrate time.
 func TestMigration000082_CrossServerCategoryBinding(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 
 	t.Run("the composite unique and FK constraints exist", func(t *testing.T) {

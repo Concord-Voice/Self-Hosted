@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -30,10 +31,7 @@ func sweepTestDB(t *testing.T) *sql.DB {
 	if dbURL == "" {
 		t.Skip("DATABASE_URL required for straggler-sweep coverage")
 	}
-	db, err := sql.Open("postgres", dbURL)
-	require.NoError(t, err)
-	require.NoError(t, db.Ping())
-	t.Cleanup(func() { _ = db.Close() })
+	db, _ := testdb.SetupTestDB(t) // migrated, runtime role; cleanup is registered
 	return db
 }
 

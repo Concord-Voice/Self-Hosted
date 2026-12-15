@@ -2,32 +2,92 @@ package entitlements_test
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// insertServer creates a minimal servers row owned by a fresh user so the
-// resolver has a real server_id to resolve against (proving it still returns
-// Groundspeed today — the Mach hook is inert).
 func insertServer(t *testing.T, ts *testhelpers.TestServer) string {
 	t.Helper()
 	owner := insertUser(t, ts)
 	return ts.CreateTestServer(t, owner, "Resolver Test Server")
 }
 
-func TestResolveServerTier_AllServersGroundspeed(t *testing.T) {
+func insertServerSub(t *testing.T, ts *testhelpers.TestServer, serverID *string, tier, status string, periodEnd *time.Time) {
+	t.Helper()
+	_, err := ts.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, tier, status, source, current_period_end)
+		VALUES ($1, $2, $3, 'code', $4)
+	`, serverID, tier, status, periodEnd)
+	require.NoError(t, err)
+}
+
+func TestResolveServerTier_LiveSubscriptions(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	ctx := context.Background()
 
-	// A real, existing server still resolves Groundspeed — server subscriptions
-	// do not exist yet; the Mach hook is present but inert.
-	serverID := insertServer(t, ts)
-	assert.Equal(t, entitlements.TierGroundspeed, entitlements.ResolveServerTier(ctx, ts.DB, serverID))
+	// No subscription -> Groundspeed.
+	sNone := insertServer(t, ts)
+	assert.Equal(t, entitlements.TierGroundspeed, entitlements.ResolveServerTier(ctx, ts.DB, sNone))
 
-	// An arbitrary (non-existent) server id also resolves Groundspeed.
+	// Non-existent / invalid server IDs -> Groundspeed.
 	assert.Equal(t, entitlements.TierGroundspeed, entitlements.ResolveServerTier(ctx, ts.DB, uuid.New().String()))
+	assert.Equal(t, entitlements.TierGroundspeed, entitlements.ResolveServerTier(ctx, ts.DB, "not-a-uuid"))
+
+	// Active, trialing, past_due with future period end resolve to their Mach tier.
+	future := time.Now().Add(24 * time.Hour)
+	sMach1 := insertServer(t, ts)
+	insertServerSub(t, ts, &sMach1, entitlements.TierMach1, "active", &future)
+	assert.Equal(t, entitlements.TierMach1, entitlements.ResolveServerTier(ctx, ts.DB, sMach1))
+
+	sMach2 := insertServer(t, ts)
+	insertServerSub(t, ts, &sMach2, entitlements.TierMach2, "trialing", &future)
+	assert.Equal(t, entitlements.TierMach2, entitlements.ResolveServerTier(ctx, ts.DB, sMach2))
+
+	sMach3 := insertServer(t, ts)
+	insertServerSub(t, ts, &sMach3, entitlements.TierMach3, "past_due", nil)
+	assert.Equal(t, entitlements.TierMach3, entitlements.ResolveServerTier(ctx, ts.DB, sMach3))
+
+	// Expired period end or canceled status -> Groundspeed.
+	past := time.Now().Add(-1 * time.Hour)
+	sExpired := insertServer(t, ts)
+	insertServerSub(t, ts, &sExpired, entitlements.TierMach2, "active", &past)
+	assert.Equal(t, entitlements.TierGroundspeed, entitlements.ResolveServerTier(ctx, ts.DB, sExpired))
+
+	sCanceled := insertServer(t, ts)
+	insertServerSub(t, ts, &sCanceled, entitlements.TierMach3, "canceled", &future)
+	assert.Equal(t, entitlements.TierGroundspeed, entitlements.ResolveServerTier(ctx, ts.DB, sCanceled))
+
+	// Batch resolution returns all live tiers and fails closed for the rest.
+	got := entitlements.ResolveServerTiers(ctx, ts.DB, []string{sNone, sMach1, sMach2, sMach3, sExpired, sCanceled, sMach2})
+	assert.Equal(t, map[string]string{
+		sNone:     entitlements.TierGroundspeed,
+		sMach1:    entitlements.TierMach1,
+		sMach2:    entitlements.TierMach2,
+		sMach3:    entitlements.TierMach3,
+		sExpired:  entitlements.TierGroundspeed,
+		sCanceled: entitlements.TierGroundspeed,
+	}, got)
+}
+
+func TestServerCache_CanonicalizesUUIDForInvalidation(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	cache := entitlements.NewServerCache(ts.Redis, ts.DB)
+	ctx := context.Background()
+
+	sid := uuid.New()
+	upper := strings.ToUpper(sid.String())
+
+	require.NoError(t, cache.SetServerTier(ctx, upper, entitlements.TierMach2))
+	assert.Equal(t, entitlements.TierMach2, cache.GetServerTier(ctx, sid.String()))
+	assert.Equal(t, entitlements.TierMach2, cache.GetServerTier(ctx, upper))
+
+	require.NoError(t, entitlements.OnServerTierChange(ctx, cache, nil, sid, entitlements.TierMach2, entitlements.TierGroundspeed))
+	assert.Equal(t, entitlements.TierGroundspeed, cache.GetServerTier(ctx, upper))
 }

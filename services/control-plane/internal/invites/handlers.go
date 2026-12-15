@@ -14,6 +14,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -32,10 +33,11 @@ const PublicInviteIconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 
 // Handler handles invite-related requests.
 type Handler struct {
-	db       *sql.DB
-	log      *logger.Logger
-	hub      *websocket.Hub
-	resolver *rbac.Resolver
+	db          *sql.DB
+	log         *logger.Logger
+	hub         *websocket.Hub
+	resolver    *rbac.Resolver
+	serverTiers entitlements.ServerTierResolver
 
 	// graphPresence is the #2447 membership presence capture. nil means unwired.
 	graphPresence presencecapture.GraphPresenceCapture
@@ -47,6 +49,19 @@ type Handler struct {
 // NewHandler creates a new invite handler.
 func NewHandler(db *sql.DB, log *logger.Logger, hub *websocket.Hub, resolver *rbac.Resolver) *Handler {
 	return &Handler{db: db, log: log, hub: hub, resolver: resolver}
+}
+
+// SetServerTierResolver wires the server-axis tier resolver so invite
+// endpoints resolve server tiers and filter server tags consistently.
+func (h *Handler) SetServerTierResolver(r entitlements.ServerTierResolver) {
+	h.serverTiers = r
+}
+
+func (h *Handler) getServerTier(ctx context.Context, serverID string) string {
+	if h.serverTiers != nil {
+		return h.serverTiers.GetServerTier(ctx, serverID)
+	}
+	return entitlements.ResolveServerTier(ctx, h.db, serverID)
 }
 
 // createInviteRequest is the JSON body for creating an invite.
@@ -124,8 +139,12 @@ func validateInvite(invite models.ServerInvite) (int, string) {
 }
 
 type publicInvitePreview struct {
+	serverID   string
 	serverName string
 	serverIcon *string
+	tagText    sql.NullString
+	tagIcon    sql.NullString
+	tagColor   sql.NullString
 	expiresAt  *time.Time
 	isRevoked  bool
 	maxUses    *int
@@ -239,28 +258,50 @@ func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUs
 	return models.ServerInvite{}, false
 }
 
-func (h *Handler) broadcastMemberJoined(serverID, userID string) {
+func (h *Handler) broadcastMemberJoined(ctx context.Context, serverID, userID string) {
 	var username string
 	var displayName *string
 	var avatarURL *string
-	_ = h.db.QueryRow(
-		"SELECT username, display_name, avatar_url FROM users WHERE id = $1", userID,
-	).Scan(&username, &displayName, &avatarURL)
+	var badgeServerID, tagText, tagIcon, tagColor sql.NullString
+	if err := h.db.QueryRowContext(ctx, `
+		SELECT u.username, u.display_name, u.avatar_url,
+		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
+		FROM users u
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
+		WHERE u.id = $1
+	`, userID).Scan(&username, &displayName, &avatarURL, &badgeServerID, &tagText, &tagIcon, &tagColor); err != nil {
+		h.log.Warn("Member joined broadcast lookup failed", "error", err)
+		return
+	}
 
 	serverUUID, parseErr := uuid.Parse(serverID)
 	if parseErr != nil {
 		return
 	}
+	data := map[string]interface{}{
+		"server_id":    serverID,
+		"user_id":      userID,
+		"username":     username,
+		"display_name": displayName,
+		"avatar_url":   avatarURL,
+		"role":         "member",
+	}
+	if badgeServerID.Valid {
+		if serverTag := servertag.FilterForDisplay(ctx, h.serverTiers, servertag.RawTag{
+			ServerID: badgeServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		}); serverTag != nil {
+			data["server_tag"] = serverTag
+		}
+	}
 	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
 		Type: "member_joined",
-		Data: map[string]interface{}{
-			"server_id":    serverID,
-			"user_id":      userID,
-			"username":     username,
-			"display_name": displayName,
-			"avatar_url":   avatarURL,
-			"role":         "member",
-		},
+		Data: data,
 	})
 }
 
@@ -607,10 +648,11 @@ func (h *Handler) JoinServer(c *gin.Context) {
 	}
 
 	server, serverID := joined.server, joined.serverID
-	server.ServerTier = entitlements.ResolveServerTier(ctx, h.db, server.ID)
+	server.ServerTier = h.getServerTier(ctx, server.ID)
+	server.ServerTag = servertag.FilterForTier(server.ServerTier, joined.rawTag)
 
 	h.log.Info("User joined server", "user_id", userID, "server_id", serverID)
-	h.broadcastMemberJoined(serverID, userID)
+	h.broadcastMemberJoined(ctx, serverID, userID)
 	h.createPendingKeyRequests(c.Request.Context(), serverID, userID)
 
 	// Post-commit and fail-OPEN, exactly as members.AddMember: a missed hydrate
@@ -633,6 +675,7 @@ func (h *Handler) JoinServer(c *gin.Context) {
 type joinResult struct {
 	server   models.Server
 	serverID string
+	rawTag   servertag.RawTag
 }
 
 // joinServerTx is JoinServer's WithGatedTx body.
@@ -682,13 +725,13 @@ func (h *Handler) joinServerTx(
 		return joinResult{}, fmt.Errorf("add member to server: %w", addErr)
 	}
 
-	server, fetchErr := h.fetchServer(tx, invite.ServerID)
+	server, rawTag, fetchErr := h.fetchServer(tx, invite.ServerID)
 	if fetchErr != nil {
 		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
 		return joinResult{}, fmt.Errorf("fetch server: %w", fetchErr)
 	}
 
-	return joinResult{server: server, serverID: invite.ServerID},
+	return joinResult{server: server, serverID: invite.ServerID, rawTag: rawTag},
 		presencehook.Complete(ctx, h.graphPresence, tx, plan)
 }
 
@@ -745,29 +788,33 @@ func (h *Handler) lookupInvite(tx *sql.Tx, code string) (models.ServerInvite, er
 	return invite, err
 }
 
-func (h *Handler) fetchServer(tx *sql.Tx, serverID string) (models.Server, error) {
+func (h *Handler) fetchServer(tx *sql.Tx, serverID string) (models.Server, servertag.RawTag, error) {
 	var server models.Server
+	var tagText, tagIcon, tagColor sql.NullString
 	err := tx.QueryRow(`
-		SELECT id, name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at
+		SELECT id, name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at,
+		       tag_text, tag_icon, tag_color, allow_role_subscription_management
 		FROM servers WHERE id = $1
 	`, serverID).Scan(
 		&server.ID, &server.Name, &server.IconURL, &server.BannerURL, &server.OwnerID,
 		&server.AllowEmbeddedContent, &server.CreatedAt, &server.UpdatedAt,
+		&tagText, &tagIcon, &tagColor, &server.AllowRoleSubscriptionManagement,
 	)
-	return server, err
+	return server, servertag.RawTag{ServerID: server.ID, Text: tagText, Icon: tagIcon, Color: tagColor}, err
 }
 
 func (h *Handler) lookupPublicInvitePreview(code string) (publicInvitePreview, error) {
 	var preview publicInvitePreview
 	err := h.db.QueryRow(`
 		SELECT si.expires_at, si.is_revoked, si.max_uses, si.use_count,
-		       s.name, s.icon_url
+		       s.id, s.name, s.icon_url, s.tag_text, s.tag_icon, s.tag_color
 		FROM server_invites si
 		INNER JOIN servers s ON si.server_id = s.id
 		WHERE si.code = $1
 	`, code).Scan(
 		&preview.expiresAt, &preview.isRevoked, &preview.maxUses, &preview.useCount,
-		&preview.serverName, &preview.serverIcon,
+		&preview.serverID, &preview.serverName, &preview.serverIcon,
+		&preview.tagText, &preview.tagIcon, &preview.tagColor,
 	)
 	return preview, err
 }
@@ -809,12 +856,22 @@ func (h *Handler) GetPublicInvitePreview(c *gin.Context) {
 		return
 	}
 
+	serverTag := servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
+		ServerID: preview.serverID,
+		Text:     preview.tagText,
+		Icon:     preview.tagIcon,
+		Color:    preview.tagColor,
+	})
+
 	body := gin.H{
 		"valid":       true,
 		"server_name": preview.serverName,
 	}
 	if preview.serverIcon != nil {
 		body["icon_url"] = "/api/v1/invites/" + code + "/icon"
+	}
+	if serverTag != nil {
+		body["server_tag"] = serverTag
 	}
 	c.JSON(http.StatusOK, body)
 }
@@ -845,18 +902,23 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		serverIcon   *string
 		serverBanner *string
 		memberCount  int
+		tagText      sql.NullString
+		tagIcon      sql.NullString
+		tagColor     sql.NullString
 	)
 
 	err := h.db.QueryRow(`
 		SELECT si.server_id, si.expires_at, si.is_revoked, si.max_uses, si.use_count,
 		       s.name, s.icon_url, s.banner_url,
-		       (SELECT COUNT(*) FROM server_members WHERE server_id = s.id)
+		       (SELECT COUNT(*) FROM server_members WHERE server_id = s.id),
+		       s.tag_text, s.tag_icon, s.tag_color
 		FROM server_invites si
 		INNER JOIN servers s ON si.server_id = s.id
 		WHERE si.code = $1
 	`, code).Scan(
 		&serverID, &expiresAt, &isRevoked, &maxUses, &useCount,
 		&serverName, &serverIcon, &serverBanner, &memberCount,
+		&tagText, &tagIcon, &tagColor,
 	)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgInvalidInviteCode})
@@ -872,6 +934,16 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		(expiresAt == nil || expiresAt.After(time.Now().UTC())) &&
 		(maxUses == nil || *maxUses == 0 || useCount < *maxUses)
 
+	var serverTag *models.ServerTag
+	if valid {
+		serverTag = servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
+			ServerID: serverID,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
+	}
+
 	// server_id lets the client recognise an invite to a server the user is
 	// already in and offer "Joined" instead of a Join button that can only 409
 	// (#2372). It is deliberately NOT a membership boolean: the renderer already
@@ -884,14 +956,18 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 	// (GetPublicInvitePreview) must NOT gain this field — it is privacy-trimmed
 	// by design and an opaque server identifier there is a correlation handle
 	// for an unauthenticated caller holding only a code.
-	c.JSON(http.StatusOK, gin.H{
+	body := gin.H{
 		"server_id":     serverID,
 		"server_name":   serverName,
 		"server_icon":   serverIcon,
 		"server_banner": serverBanner,
 		"member_count":  memberCount,
 		"valid":         valid,
-	})
+	}
+	if serverTag != nil {
+		body["server_tag"] = serverTag
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 // SetGraphPresenceCapture wires the #2447 membership presence capture. A nil

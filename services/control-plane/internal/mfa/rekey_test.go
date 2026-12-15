@@ -223,23 +223,23 @@ func TestRekey_SkippedRowStillUnderRetiredKeyIsPending(t *testing.T) {
 			`DROP FUNCTION IF EXISTS rekey_cancel_update()`,
 			`DROP TABLE IF EXISTS rekey_cancel_target`,
 		} {
-			_, dropErr := ts.DB.Exec(stmt)
+			_, dropErr := testdb.AdminDB(t).Exec(stmt)
 			assert.NoError(t, dropErr)
 		}
 	}
 	dropAll()
 	t.Cleanup(dropAll)
-	_, err := ts.DB.Exec(`CREATE TABLE rekey_cancel_target (user_id uuid PRIMARY KEY)`)
+	_, err := testdb.AdminDB(t).Exec(`CREATE TABLE rekey_cancel_target (user_id uuid PRIMARY KEY)`)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`INSERT INTO rekey_cancel_target (user_id) VALUES ($1)`, uid)
+	_, err = testdb.AdminDB(t).Exec(`INSERT INTO rekey_cancel_target (user_id) VALUES ($1)`, uid)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`CREATE FUNCTION rekey_cancel_update() RETURNS trigger
-		LANGUAGE plpgsql AS $$ BEGIN
+	_, err = testdb.AdminDB(t).Exec(`CREATE FUNCTION rekey_cancel_update() RETURNS trigger
+		LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN
 			IF EXISTS (SELECT 1 FROM rekey_cancel_target WHERE user_id = OLD.user_id) THEN RETURN NULL; END IF;
 			RETURN NEW;
 		END $$`)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`CREATE TRIGGER zz_rekey_cancel_update BEFORE UPDATE ON user_mfa_totp
+	_, err = testdb.AdminDB(t).Exec(`CREATE TRIGGER zz_rekey_cancel_update BEFORE UPDATE ON user_mfa_totp
 		FOR EACH ROW EXECUTE FUNCTION rekey_cancel_update()`)
 	require.NoError(t, err)
 
@@ -394,11 +394,13 @@ func TestRekey_CommitFailureAbortsRun(t *testing.T) {
 	// Seed first: the trigger would otherwise fire on the fixture's own writes.
 	uid := seedSealedRow(t, ts, v1OnlyRing(t), "rekeycommit", "JBSWY3DPEHPK3PXP")
 
-	dropRekeyTestTrigger(t, ts.DB, "rekey_fail_commit_update", "rekey_fail_commit_update()")
-	t.Cleanup(func() { dropRekeyTestTrigger(t, ts.DB, "rekey_fail_commit_update", "rekey_fail_commit_update()") })
-	_, err := ts.DB.Exec(rekeyFailCommitFunc)
+	dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_commit_update", "rekey_fail_commit_update()")
+	t.Cleanup(func() {
+		dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_commit_update", "rekey_fail_commit_update()")
+	})
+	_, err := testdb.AdminDB(t).Exec(rekeyFailCommitFunc)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(rekeyFailCommitTrigger)
+	_, err = testdb.AdminDB(t).Exec(rekeyFailCommitTrigger)
 	require.NoError(t, err)
 
 	_, err = mfa.Rekey(context.Background(), ts.DB, ring, 100, false)
@@ -438,11 +440,13 @@ func TestRekey_UpdateFailureAbortsRun(t *testing.T) {
 	).Scan(&beforeEnc, &beforeVersion))
 	require.Equal(t, 1, beforeVersion)
 
-	dropRekeyTestTrigger(t, ts.DB, "rekey_fail_update_stmt", "rekey_fail_update_stmt()")
-	t.Cleanup(func() { dropRekeyTestTrigger(t, ts.DB, "rekey_fail_update_stmt", "rekey_fail_update_stmt()") })
-	_, err := ts.DB.Exec(rekeyFailUpdateFunc)
+	dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_update_stmt", "rekey_fail_update_stmt()")
+	t.Cleanup(func() {
+		dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_update_stmt", "rekey_fail_update_stmt()")
+	})
+	_, err := testdb.AdminDB(t).Exec(rekeyFailUpdateFunc)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(rekeyFailUpdateTrigger)
+	_, err = testdb.AdminDB(t).Exec(rekeyFailUpdateTrigger)
 	require.NoError(t, err)
 
 	_, err = mfa.Rekey(context.Background(), ts.DB, ring, 100, false)
@@ -490,13 +494,13 @@ func TestRekey_ExemptionNotAppliedAbortsWithPartialResult(t *testing.T) {
 	var abortVersionBefore int64
 	require.NoError(t, ts.DB.QueryRow(`SELECT material_version FROM user_mfa_totp WHERE user_id = $1`, abortID).Scan(&abortVersionBefore))
 
-	dropRekeyTestTrigger(t, ts.DB, "zz_rekey_force_version_change", "rekey_force_version_change()")
+	dropRekeyTestTrigger(t, testdb.AdminDB(t), "zz_rekey_force_version_change", "rekey_force_version_change()")
 	t.Cleanup(func() {
-		dropRekeyTestTrigger(t, ts.DB, "zz_rekey_force_version_change", "rekey_force_version_change()")
+		dropRekeyTestTrigger(t, testdb.AdminDB(t), "zz_rekey_force_version_change", "rekey_force_version_change()")
 	})
-	_, err = ts.DB.Exec(rekeyForceVersionFunc)
+	_, err = testdb.AdminDB(t).Exec(rekeyForceVersionFunc)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(rekeyForceVersionTrigger)
+	_, err = testdb.AdminDB(t).Exec(rekeyForceVersionTrigger)
 	require.NoError(t, err)
 
 	res, err := mfa.Rekey(context.Background(), ts.DB, ring, 100, false)

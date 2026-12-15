@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -63,7 +62,7 @@ func m191IsRewrap(t *testing.T, tx *sql.Tx, query, value string) bool {
 const m191SetBare = `SELECT set_config($1, $2, true)`
 
 func TestMigration000191_UpBindsRewrapToTheTransaction(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000191Tx(t, db)
 	_, err := tx.Exec(migration000191DownSQL(t))
 	require.NoError(t, err, "the down must run on the migrated schema")
@@ -82,7 +81,7 @@ func TestMigration000191_UpBindsRewrapToTheTransaction(t *testing.T) {
 }
 
 func TestMigration000191_DownRestoresTheBareValueAndUpReapplies(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000191Tx(t, db)
 
 	_, err := tx.Exec(migration000191DownSQL(t))
@@ -99,7 +98,7 @@ func TestMigration000191_DownRestoresTheBareValueAndUpReapplies(t *testing.T) {
 // F1: a missing accountguard_state row makes the activation state unknown, so
 // the down refuses (000189's down alone would read it as "not activated").
 func TestMigration000191_DownRefusesWithoutAnActivationRow(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000191Tx(t, db)
 
 	_, err := tx.Exec(`DELETE FROM accountguard_state`)
@@ -115,7 +114,7 @@ func TestMigration000191_DownRefusesWithoutAnActivationRow(t *testing.T) {
 // arm shows the same swap is exempt when the flag is bound in its own
 // transaction, so the material arms are not vacuous.
 func TestMigration000191_SessionLevelFlagDoesNotExemptALaterTransaction(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	ctx := context.Background()
 
 	pool, err := sql.Open("postgres", testdb.DatabaseURL())

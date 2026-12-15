@@ -240,7 +240,8 @@ func TestAuthorizeMediaVoiceAdmissionPendingLookupErrors(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			db, _ := dbtest.SetupTestDB(t)
-			conn, err := db.Conn(context.Background())
+			// CREATE TEMP needs the owner role; the handler still runs on the runtime pool.
+			conn, err := dbtest.AdminDB(t).Conn(context.Background())
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = conn.Close() })
 			_, err = conn.ExecContext(context.Background(), test.table)

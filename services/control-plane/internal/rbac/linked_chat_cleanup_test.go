@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 )
 
@@ -403,12 +404,13 @@ func TestLinkedChatCleanup_FailedChatLogsStepAndRetries(t *testing.T) {
 	f.holdKey(t, chatID, f.member.ID)
 	row := f.legacyRow(t, chatID, "user", f.member.ID, cleanupBit62, cleanupViewText)
 	r := newCleanupRunner(t, f.ts, f.ts.DB)
-	_, err := f.ts.DB.Exec(`
+	admin := testhelpers.AdminDB(t) // DDL needs the owner (#220)
+	_, err := admin.Exec(`
 		CREATE FUNCTION concord_test_452_refuse_key_revocation() RETURNS trigger
 		LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected key revocation failure'; END $$`)
 	require.NoError(t, err)
-	t.Cleanup(func() { dropCleanupFaultTrigger(f.ts.DB) })
-	_, err = f.ts.DB.Exec(`
+	t.Cleanup(func() { dropCleanupFaultTrigger(admin) })
+	_, err = admin.Exec(`
 		CREATE TRIGGER concord_test_452_refuse_key_revocation BEFORE INSERT ON key_revocations
 		FOR EACH ROW EXECUTE FUNCTION concord_test_452_refuse_key_revocation()`)
 	require.NoError(t, err)
@@ -425,7 +427,7 @@ func TestLinkedChatCleanup_FailedChatLogsStepAndRetries(t *testing.T) {
 	assert.ElementsMatch(t, []string{hidden.ID, f.member.ID}, keyHolders(t, f.ts.DB, chatID), "no key purged")
 	assert.Empty(t, adminAuditRows(t, f.ts.DB, f.serverID))
 
-	dropCleanupFaultTrigger(f.ts.DB)
+	dropCleanupFaultTrigger(admin)
 	retry := r.runPass(t)
 	assert.EqualValues(t, 1, retry["linked_chats_cleaned"], "the next pass retries the chat")
 	assert.EqualValues(t, 0, retry["linked_chats_failed"])

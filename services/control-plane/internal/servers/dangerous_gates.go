@@ -10,10 +10,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 )
 
@@ -25,6 +27,8 @@ import (
 
 // errMsgUpdateServerForbidden is UpdateServer's generic 403 body, unchanged.
 const errMsgUpdateServerForbidden = "insufficient permissions"
+
+var errOwnerOnlySetting = errors.New("owner only setting")
 
 // errUpdateServerForbidden is UpdateServer's ManageServer denial that no
 // inline factor would lift.
@@ -41,49 +45,136 @@ func manageServerDenial(ctx context.Context, q stepup.RowQuerier, serverID, user
 	return errUpdateServerForbidden
 }
 
+type serverUpdateInput struct {
+	serverID          string
+	serverUUID        uuid.UUID
+	userID            string
+	req               UpdateServerRequest
+	iconURLProvided   bool
+	iconURL           *string
+	bannerURLProvided bool
+	bannerURL         *string
+	parsedTag         parsedServerTag
+	serverTier        string
+	allowServerTag    bool
+}
+
+type serverTagTierError struct {
+	currentTier string
+}
+
+func (e *serverTagTierError) Error() string {
+	return "servers: server tags require Mach 2 or higher"
+}
+
+type serverUpdateResult struct {
+	server            models.Server
+	prevTag           servertag.RawTag
+	returnedTag       servertag.RawTag
+	mediaKeysToDelete []string
+}
+
+func resolveEffectiveServerTagTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID string,
+	parsed parsedServerTag,
+	serverTier string,
+	allowServerTag bool,
+) (parsedServerTag, servertag.RawTag, error) {
+	if parsed.action == serverTagAbsent {
+		return parsed, servertag.RawTag{}, nil
+	}
+	var existingText, existingIcon, existingColor sql.NullString
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT tag_text, tag_icon, tag_color FROM servers WHERE id = $1`,
+		serverID,
+	).Scan(&existingText, &existingIcon, &existingColor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return parsedServerTag{}, servertag.RawTag{}, mfaenforce.ErrServerNotFound
+	}
+	if err != nil {
+		return parsedServerTag{}, servertag.RawTag{}, fmt.Errorf("read existing server tag: %w", err)
+	}
+	prevTag := servertag.RawTag{
+		ServerID: serverID,
+		Text:     existingText,
+		Icon:     existingIcon,
+		Color:    existingColor,
+	}
+	if parsed.action != serverTagSet || allowServerTag {
+		return parsed, prevTag, nil
+	}
+	if servertag.EqualNormalized(existingText, existingIcon, existingColor, parsed.tag) {
+		return parsedServerTag{action: serverTagAbsent}, prevTag, nil
+	}
+	return parsedServerTag{}, servertag.RawTag{}, &serverTagTierError{currentTier: serverTier}
+}
+
 // updateServerGated runs UpdateServer's write in a gate transaction (#3454 §4):
 // the budget charge and the grace pre-read before it (A-9); in it, LockGateTx
 // (users FOR SHARE, then servers FOR NO KEY UPDATE, the lock the UPDATE takes
 // anyway), the ManageServer check under those locks, Require on every edit,
-// then the UPDATE; after the commit, Settle. The UPDATE is updateQuery, built
-// by the caller from buildUpdateClauses. serverID is the path parameter as
-// sent, which the response echoes; serverUUID is its parsed form.
+// the server-tag tier/re-send check, then the UPDATE; after the commit, Settle.
 func (h *Handler) updateServerGated(
-	c *gin.Context, serverID string, serverUUID uuid.UUID, userID, code, updateQuery string, args []any,
-) (models.Server, error) {
+	c *gin.Context, in serverUpdateInput,
+) (serverUpdateResult, error) {
 	ctx := c.Request.Context()
 	budget := stepup.DangerousActionBudget(h.redis)
-	charged, e := stepup.ChargeAttempt(ctx, budget, userID, code)
+	charged, e := stepup.ChargeAttempt(ctx, budget, in.userID, in.req.MFACode)
 	if e != nil {
-		return models.Server{}, e
+		return serverUpdateResult{}, e
 	}
 	store := stepup.NewGraceStore(h.redis)
 	var grace stepup.GraceRead
-	if actor, err := uuid.Parse(userID); err == nil { // a zero read covers nothing: the actor is prompted
+	if actor, err := uuid.Parse(in.userID); err == nil { // a zero read covers nothing: the actor is prompted
 		grace = store.Read(ctx, stepup.GraceActorFromContext(c, actor),
-			stepup.DangerousActionGraceScope(serverUUID, int64(rbac.PermManageServer)))
+			stepup.DangerousActionGraceScope(in.serverUUID, int64(rbac.PermManageServer)))
 	}
 
-	server := models.Server{ID: serverID}
+	result := serverUpdateResult{server: models.Server{ID: in.serverID}}
 	var outcome mfaenforce.Outcome
 	err := mfaenforce.WithGateTx(ctx, h.db, mfaenforce.GateSpec{
-		ServerID: serverID, ActorID: userID,
+		ServerID: in.serverID, ActorID: in.userID,
 		UserLock: stepup.LockForShare, ServerLock: mfaenforce.ServerForNoKeyUpdate,
 		TokenEpoch: middleware.TokenCredentialEpoch(c),
 	}, func(tx *sql.Tx, g mfaenforce.Gate) error {
-		if err := h.authorizeManageServerTx(ctx, tx, serverID, userID); err != nil {
+		if err := h.authorizeManageServerTx(ctx, tx, in.serverID, in.userID); err != nil {
 			return err
+		}
+		if in.req.AllowRoleSubscriptionManagement != nil && g.OwnerID != in.userID {
+			var current bool
+			if err := tx.QueryRowContext(ctx,
+				`SELECT allow_role_subscription_management FROM servers WHERE id = $1`,
+				in.serverID,
+			).Scan(&current); err != nil {
+				return fmt.Errorf("read allow_role_subscription_management: %w", err)
+			}
+			if *in.req.AllowRoleSubscriptionManagement != current {
+				return errOwnerOnlySetting
+			}
 		}
 		var e *stepup.Error
 		outcome, e = mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
-			Verifier: h.mfaVerifier, ActorID: userID, Purpose: stepup.PurposeServerUpdate, Code: code, Grace: grace,
+			Verifier: h.mfaVerifier, ActorID: in.userID, Purpose: stepup.PurposeServerUpdate, Code: in.req.MFACode, Grace: grace,
 		}, true)
 		if e != nil {
 			return e
 		}
-		// nosemgrep: go.net.sql.go-vanillasql-format-string-sqli-taint-med-conf.go-vanillasql-format-string-sqli-taint-med-conf,go.net.sql.go-vanillasql-format-string-sqli-taint.go-vanillasql-format-string-sqli-taint
-		err := tx.QueryRowContext(ctx, updateQuery, args...).Scan( //nolint:gosec // updateQuery composed by buildUpdateClauses: hardcoded column names + integer argIdx via fmt.Sprintf; user values flow only through args... as parameterized $N placeholders. See matching nosemgrep on the fmt.Sprintf in UpdateServer.
-			&server.Name, &server.IconURL, &server.BannerURL, &server.OwnerID, &server.AllowEmbeddedContent, &server.CreatedAt, &server.UpdatedAt,
+		effectiveTag, prevTag, err := resolveEffectiveServerTagTx(ctx, tx, in.serverID, in.parsedTag, in.serverTier, in.allowServerTag)
+		if err != nil {
+			return err
+		}
+		args, mediaKeys := buildUpdateArgs(
+			in.serverID, in.req, in.iconURLProvided, in.iconURL, in.bannerURLProvided, in.bannerURL, effectiveTag,
+		)
+
+		var tagText, tagIcon, tagColor sql.NullString
+		err = tx.QueryRowContext(ctx, updateServerSQL, args...).Scan(
+			&result.server.Name, &result.server.IconURL, &result.server.BannerURL, &result.server.OwnerID,
+			&result.server.AllowEmbeddedContent, &result.server.CreatedAt, &result.server.UpdatedAt,
+			&tagText, &tagIcon, &tagColor, &result.server.AllowRoleSubscriptionManagement,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return mfaenforce.ErrServerNotFound // unreachable under the gate's lock; answered as a vanished server
@@ -91,14 +182,22 @@ func (h *Handler) updateServerGated(
 		if err != nil {
 			return fmt.Errorf("update server: %w", err)
 		}
+		result.prevTag = prevTag
+		result.mediaKeysToDelete = mediaKeys
+		result.returnedTag = servertag.RawTag{
+			ServerID: in.serverID,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		}
 		return nil
 	})
 	if err != nil {
 		h.refundBusyCharge(ctx, err, charged) // the transaction has rolled back
-		return models.Server{}, err
+		return serverUpdateResult{}, err
 	}
-	mfaenforce.Settle(ctx, h.log, outcome, budget, store, grace, userID)
-	return server, nil
+	mfaenforce.Settle(ctx, h.log, outcome, budget, store, grace, in.userID)
+	return result, nil
 }
 
 // authorizeManageServerTx is UpdateServer's ManageServer check under the gate's
@@ -121,6 +220,23 @@ func (h *Handler) authorizeManageServerTx(ctx context.Context, tx *sql.Tx, serve
 func (h *Handler) respondUpdateServerError(c *gin.Context, err error) {
 	if errors.Is(err, errUpdateServerForbidden) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgUpdateServerForbidden})
+		return
+	}
+	if errors.Is(err, errOwnerOnlySetting) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Only the server owner can change this setting",
+			"code":  "owner_only_setting",
+		})
+		return
+	}
+	var tierErr *serverTagTierError
+	if errors.As(err, &tierErr) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error":         "Server tags require Mach 2 or higher",
+			"code":          "server_tag_mach2",
+			"required_tier": entitlements.TierMach2,
+			"current_tier":  tierErr.currentTier,
+		})
 		return
 	}
 	if h.respondGateError(c, err) {

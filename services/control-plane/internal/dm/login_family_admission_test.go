@@ -42,7 +42,7 @@ func newFamilyDMFixture(t *testing.T) familyDMFixture {
 	t.Helper()
 	db, _ := dbtest.SetupTestDB(t)
 	t.Cleanup(func() {
-		_, err := dbtest.ExecReplica(db, `TRUNCATE login_family_revocation_targets,login_family_sids,login_families,login_family_revocations,login_family_rollout CASCADE`)
+		_, err := dbtest.ExecReplica(dbtest.AdminDB(t), `TRUNCATE login_family_revocation_targets,login_family_sids,login_families,login_family_revocations,login_family_rollout CASCADE`)
 		require.NoError(t, err)
 		_, err = db.Exec(`INSERT INTO login_family_rollout(id) VALUES(true)`)
 		require.NoError(t, err)

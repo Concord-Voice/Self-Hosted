@@ -84,7 +84,7 @@ func newM211Raw(t *testing.T) *m211Env {
 	t.Helper()
 	// Read the files first so a missing migration fails before any setup.
 	upSQL, dnSQL := m211Read(t, "up"), m211Read(t, "down")
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	e := &m211Env{t: t, db: db, upSQL: upSQL, dnSQL: dnSQL, pos: 100}
 	owner := testhelpers.CreateUser(t, db)
 	e.server = testhelpers.CreateServer(t, db, owner)
@@ -837,7 +837,7 @@ func gapX4LockArmChannelBlocked(t *testing.T, db *sql.DB, up string) {
 
 func TestMigration000211_LockOrderAndNoChannelsLock(t *testing.T) {
 	up, down := m211Read(t, "up"), m211Read(t, "down")
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	_, err := db.Exec(down)
 	require.NoError(t, err)
 	_, err = db.Exec(`DROP TABLE any_rank_rollback_state`)
@@ -1025,7 +1025,7 @@ func m211DownLockArm(t *testing.T, db *sql.DB, down, blockTable string, held, un
 // deadlock against a writer that follows the documented order.
 func TestMigration000211_DownLockOrderThroughPgLocks(t *testing.T) {
 	down := m211Read(t, "down")
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	m211DownLockArm(t, db, down, "channel_permission_overrides",
 		[]string{"roles"}, []string{"category_permission_overrides"})
 	m211DownLockArm(t, db, down, "category_permission_overrides",
@@ -1040,7 +1040,7 @@ func TestMigration000211_DownLockOrderThroughPgLocks(t *testing.T) {
 // migration reads "pending", the rail takes the drained path, and green refuses
 // to start. Nothing in the deploy scripts names 000211.
 func TestMigration000211_CutoverGateSeesMigration(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	var latest int64
 	require.NoError(t, db.QueryRow(`SELECT version FROM schema_migrations`).Scan(&latest))
 	t.Cleanup(func() { setRecordedVersions(t, db, recordedVersion{version: latest}) })

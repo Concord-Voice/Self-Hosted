@@ -7,11 +7,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 func TestRunMigrations_DirtyDatabaseFailsClosed(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 
 	var version int
 	require.NoError(t, db.QueryRow(`SELECT version FROM schema_migrations`).Scan(&version))
