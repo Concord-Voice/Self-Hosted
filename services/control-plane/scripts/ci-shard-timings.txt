@@ -12,8 +12,9 @@
 # shards passed): jobs 152777066974, 152777066994, 152777066997, 152777067029 and
 # 152777067104. Every package with tests completed there, so all 115 entries come
 # from that one run. The previous weights predated the runtime-role test change and
-# the billing additions, so one shard carried about 1960 s of package time while
-# another carried 970 s; these weights spread it to about 1620 s each.
+# the billing additions, so under the old five-shard matrix one shard carried about
+# 1960 s of package time while another carried 970 s. On the current ten-shard
+# matrix these weights give each shard about 810 s.
 # A measured package runtime is a balancing weight, not a wall-time guarantee;
 # compilation and job setup add overhead. No test, tag, race/coverage flag,
 # serialization, runner, timeout or quality gate is changed by these weights.
