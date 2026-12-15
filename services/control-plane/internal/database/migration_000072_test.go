@@ -4,13 +4,12 @@ import (
 	"context"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigration000072_CodeRedemptions(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 
 	t.Run("up creates code_redemptions table", func(t *testing.T) {

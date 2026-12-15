@@ -205,8 +205,8 @@ func newCleanupFixture(t *testing.T) *cleanupFixture {
 	// The shared database is truncated only on cleanup, so a run killed
 	// mid-test leaves its rows (and this file's fault trigger) for the next
 	// one. Every pass here is global, so start each test from empty.
-	require.NoError(t, testhelpers.TruncateAllTables(ts.DB))
-	dropCleanupFaultTrigger(ts.DB)
+	require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
+	dropCleanupFaultTrigger(testhelpers.AdminDB(t))
 	owner := ts.CreateTestUser(t, "cleanupowner")
 	member := ts.CreateTestUser(t, "cleanupmember")
 	serverID := ts.CreateTestServer(t, owner.ID, "Cleanup Server")
@@ -1015,13 +1015,13 @@ func TestCleanup_CancelMidTxCommitsNothing(t *testing.T) {
 		overrideID := f.legacyRow(t, f.channelID, "user", f.member.ID, cleanupBit62, cleanupViewText)
 		r := newCleanupRunner(t, f.ts, f.ts.DB)
 		// The fence inserts key_revocations after the strip's UPDATE.
-		_, err := f.ts.DB.Exec(`
+		_, err := testhelpers.AdminDB(t).Exec(`
 			CREATE FUNCTION concord_test_452_refuse_key_revocation() RETURNS trigger
 			LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected key revocation failure'; END $$`)
 		require.NoError(t, err)
-		dropTrigger := func() { dropCleanupFaultTrigger(f.ts.DB) }
+		dropTrigger := func() { dropCleanupFaultTrigger(testhelpers.AdminDB(t)) }
 		t.Cleanup(dropTrigger)
-		_, err = f.ts.DB.Exec(`
+		_, err = testhelpers.AdminDB(t).Exec(`
 			CREATE TRIGGER concord_test_452_refuse_key_revocation BEFORE INSERT ON key_revocations
 			FOR EACH ROW EXECUTE FUNCTION concord_test_452_refuse_key_revocation()`)
 		require.NoError(t, err)

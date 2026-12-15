@@ -217,6 +217,7 @@ func TestRunMain_AbortedRunPrintsPartialResultAndExitsOne(t *testing.T) {
 		abortID  = "22222222-2222-2222-2222-222222222222"
 	)
 	db, _ := testdb.SetupTestDB(t)
+	admin := testdb.AdminDB(t)
 
 	t.Setenv("MFA_ENCRYPTION_KEY", activeKey)
 	t.Setenv("MFA_ENCRYPTION_KEY_VERSION", "2")
@@ -249,17 +250,17 @@ func TestRunMain_AbortedRunPrintsPartialResultAndExitsOne(t *testing.T) {
 		dropFunc    = `DROP FUNCTION IF EXISTS rekey_force_version_change()`
 	)
 	dropAll := func() {
-		_, dropErr := db.Exec(dropTrigger)
+		_, dropErr := admin.Exec(dropTrigger)
 		assert.NoError(t, dropErr)
-		_, dropErr = db.Exec(dropFunc)
+		_, dropErr = admin.Exec(dropFunc)
 		assert.NoError(t, dropErr)
 	}
 	dropAll()
 	t.Cleanup(dropAll)
-	_, err = db.Exec(`CREATE FUNCTION rekey_force_version_change() RETURNS trigger
+	_, err = admin.Exec(`CREATE FUNCTION rekey_force_version_change() RETURNS trigger
 		LANGUAGE plpgsql AS $$ BEGIN NEW.material_version := NEW.material_version + 1; RETURN NEW; END $$`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TRIGGER zz_rekey_force_version_change BEFORE UPDATE ON user_mfa_totp
+	_, err = admin.Exec(`CREATE TRIGGER zz_rekey_force_version_change BEFORE UPDATE ON user_mfa_totp
 		FOR EACH ROW EXECUTE FUNCTION rekey_force_version_change()`)
 	require.NoError(t, err)
 

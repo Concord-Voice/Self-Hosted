@@ -804,7 +804,7 @@ func (ts *TestServer) CreateLegacyChannelOverride(t *testing.T, channelID, targe
 func (ts *TestServer) WithNoAdminChecksDropped(t *testing.T, insert func(tx *sql.Tx) error) {
 	t.Helper()
 
-	tx, err := ts.DB.Begin()
+	tx, err := AdminDB(t).Begin()
 	if err != nil {
 		t.Fatalf("testhelpers: failed to begin legacy override tx: %v", err)
 	}

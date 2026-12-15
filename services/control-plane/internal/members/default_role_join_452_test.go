@@ -136,7 +136,7 @@ func TestDefaultRoleWriterCensus(t *testing.T) {
 // cleanup runner pass, all three lose bit 62, and still resolve the same.
 func TestJoinerHoldsWhatExistingAllMemberHolds(t *testing.T) {
 	ts := setupTS(t)
-	require.NoError(t, testhelpers.TruncateAllTables(ts.DB), "the runner pass is global; start from empty")
+	require.NoError(t, testhelpers.TruncateAllTables(ownerPool(t)), "the runner pass is global; start from empty")
 	owner := ts.CreateTestUser(t, "joinparityowner")
 	serverID := ts.CreateTestServer(t, owner.ID, "Join Parity Server")
 	channelID := ts.CreateTestChannel(t, serverID, "join-parity")

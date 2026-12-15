@@ -15,7 +15,7 @@ func TestChannelExpirationQuotaRefusalKeepsPolicy(t *testing.T) {
 	var revisionBefore, reservationsBefore int
 	require.NoError(t, ts.DB.QueryRow(`SELECT expiration_revision FROM channels WHERE id = $1`, channelID).Scan(&revisionBefore))
 	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservationsBefore))
-	_, err := ts.DB.Exec(`UPDATE message_id_reservation_quota SET max_issued = issued`)
+	_, err := ownerPool(t).Exec(`UPDATE message_id_reservation_quota SET max_issued = issued`)
 	require.NoError(t, err)
 
 	w := ts.DoRequest(http.MethodPatch, pathChannelsPrefix+channelID+"/expiration",

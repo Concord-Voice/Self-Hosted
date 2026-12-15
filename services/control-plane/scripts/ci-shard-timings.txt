@@ -8,106 +8,124 @@
 # missing here get CI_SHARD_DEFAULT_WEIGHT; stale entries are ignored.
 # Refresh from real race+integration+coverage runs when balance drifts.
 #
-# Refreshed 2026-10-01 from PR #3546 run 36924183427, head 829a2640:
-# shard 1 job 110577617713 (completed packages before the job timeout) and
-# shard 2 job 110577617810 (successful). The 65 completed measurements are
-# used directly. Four uncompleted packages retain run 36918189886, head
-# b6fcb8db, job 110558032414 measurements: internal/users,
-# internal/voicepresence, pkg/clientversion and pkg/e2eekeys. pkg/nats retains
-# the passing run 36866185765, head 80bde124, job 110382387697 measurement.
+# Refreshed 2026-12-14 from Required PR build run 49357606070, head 5b86e320 (all four
+# shards passed): jobs 151896462147, 151896462199, 151896462220 and 151896462473. Every
+# package with tests completed there, so all 115 entries come from that one run.
 # A measured package runtime is a balancing weight, not a wall-time guarantee;
 # compilation and job setup add overhead. No test, tag, race/coverage flag,
 # serialization, runner, timeout or quality gate is changed by these weights.
-# internal/migrationrunner, internal/authority/* and internal/testhelpers/authoritydb were refreshed 2026-10-15
-# from Required PR build run 38779965936, head 6aa893d55 (#3587 PR-B1): shard 1 job 116584857773,
-# shard 2 job 116584857642 (internal/authority/store).
-# cmd/account-authority, internal/authority/server, internal/authority/store and internal/authority/tlspin
-# were refreshed 2026-10-21 from Required PR build run 39691551449, head 94a9041cb (#3587 PR-B2):
-# shard 2 job 119539093788 (all four ran there; shard 1 job 119539093592).
-# internal/authoritycontract was added 2026-10-15 from nightly run 38526580881, head a19c54a3a,
-# shard 1 job 115728676196. Without an entry it weighed CI_SHARD_DEFAULT_WEIGHT (5 s).
-# internal/accountguard/decide was added 2026-10-30 from Required PR build run 41004033007, head 5e6021236
-# (#3680 PR2): shard 2 job 123895091368. Without an entry it weighed CI_SHARD_DEFAULT_WEIGHT (5 s).
-#
-# Packages without test files remain absent and use the default weight.
-cmd/account-authority             4.742
-cmd/issue-codes                   1.030
-cmd/mfa-rekey                     2.563
-cmd/migrate-media                 7.709
-cmd/server                        4.817
-internal/accountguard/decide      15.838
-internal/activepresence           16.729
-internal/admin                    30.598
-internal/age                      9.444
-internal/api                      16.740
-internal/attestation              25.129
-internal/auth                     186.080
-internal/authority/authoritytest  1.983
-internal/authority/policy         1.244
-internal/authority/server         28.873
-internal/authority/signer         1.249
-internal/authority/store          81.134
-internal/authority/tlspin         2.596
-internal/authoritycontract        297.396
-internal/cfkv                     1.031
-internal/channels                 103.708
-internal/clientconfig             3.178
-internal/credepoch                21.952
-internal/database                 22.916
-internal/dm                       225.258
-internal/dmblock                  11.012
-internal/dmvisibility             1.294
-internal/email                    1.056
-internal/entitlements             7.991
-internal/expiration               9.294
-internal/feedback                 1.152
-internal/friends                  38.266
-internal/graphpresence            9.409
-internal/health                   4.339
-internal/ingressbudget            1.162
-internal/invites                  8.746
-internal/keyrotation              3.403
-internal/klipy                    1.889
-internal/media                    71.334
-internal/members                  48.290
-internal/messages                 105.020
-internal/mfa                      173.508
-internal/mfaenforce               4.076
-internal/middleware               29.316
-internal/migrationrunner          4.898
-internal/models                   1.019
-internal/notifications            8.169
-internal/oauth                    18.939
-internal/opsmetrics               3.213
-internal/ownership                58.845
-internal/presence                 20.805
-internal/presencecapture          1.012
-internal/presencehistory          20.848
-internal/presencehook             1.813
-internal/privacy                  3.546
-internal/purge                    9.694
-internal/rbac                     89.785
-internal/redemption               8.384
-internal/securityevent            1.454
-internal/servercapabilities       1.306
-internal/servers                  32.991
-internal/sessions                 20.098
-internal/stepup                   22.874
-internal/storage                  1.015
-internal/storage/probe            4.228
-internal/subscriptions            5.229
-internal/testhelpers              2.497
-internal/testhelpers/authoritydb  1.265
-internal/testhelpers/redistest    2.761
-internal/testhelpers/stmthook     1.289
-internal/updates                  1.014
-internal/users                    99.852
-internal/voice                    113.805
-internal/voicepresence            1.054
-internal/websocket                81.845
-pkg/clientversion                 1.011
-pkg/config                        2.115
-pkg/e2eekeys                      1.010
-pkg/logger                        1.011
-pkg/mediaproof                    1.010
-pkg/nats                          1.032
+cmd/account-authority             12.832
+cmd/authority-ceremony            20.454
+cmd/concord-agent                 3.220
+cmd/credential-authority-vectors  1.157
+cmd/issue-codes                   1.092
+cmd/message-id-reservation-backfill5.269
+cmd/mfa-rekey                     10.851
+cmd/migrate-media                 5.563
+cmd/nonmedia-vectors              3.036
+cmd/redis-auth-controller         8.589
+cmd/server                        53.545
+cmd/stripe-bootstrap              1.449
+cmd/stripe-soak                   1.265
+cmd/verify-sonar-caller-proof     1.571
+internal/accountguard             18.333
+internal/accountguard/decide      20.656
+internal/activepresence           14.032
+internal/admin                    108.746
+internal/age                      10.578
+internal/api                      146.977
+internal/attestation              30.061
+internal/attestation/appattest    1.321
+internal/auth                     212.621
+internal/authority/authoritytest  2.360
+internal/authority/policy         1.183
+internal/authority/server         24.613
+internal/authority/signer         1.101
+internal/authority/store          163.770
+internal/authority/tlspin         2.055
+internal/authoritycontract        272.741
+internal/authoritycredential      1.298
+internal/backuphash               1.270
+internal/billing                  97.002
+internal/cfkv                     1.187
+internal/channels                 157.695
+internal/clientconfig             3.417
+internal/credepoch                10.568
+internal/database                 88.755
+internal/dbroles                  1.074
+internal/devicerecovery           6.695
+internal/dm                       250.370
+internal/dmblock                  13.109
+internal/dmvisibility             2.314
+internal/email                    1.137
+internal/entitlements             17.774
+internal/erasureclear             1.242
+internal/expiration               23.578
+internal/feedback                 1.537
+internal/feedbackscreenshots      20.024
+internal/friends                  46.601
+internal/graphpresence            10.520
+internal/health                   4.385
+internal/hostagent                3.449
+internal/ingressbudget            1.204
+internal/invites                  22.860
+internal/joinpause                1.082
+internal/keyrotation              4.062
+internal/klipy                    1.883
+internal/loginfamily              26.714
+internal/managedredis             4.423
+internal/managedturn              8.915
+internal/media                    94.831
+internal/members                  57.453
+internal/messagecreate            1.135
+internal/messages                 190.585
+internal/mfa                      365.631
+internal/mfaenforce               7.601
+internal/middleware               29.965
+internal/migrationrunner          15.412
+internal/models                   1.132
+internal/notifications            8.271
+internal/oauth                    13.557
+internal/opsmetrics               3.242
+internal/ownership                86.086
+internal/permgen                  1.177
+internal/phoneverify              1.131
+internal/presence                 38.347
+internal/presencecapture          1.158
+internal/presencehistory          61.349
+internal/presencehook             8.420
+internal/privacy                  8.339
+internal/purge                    54.234
+internal/rbac                     391.402
+internal/redemption               11.281
+internal/requestid                1.113
+internal/reservationquota         1.126
+internal/roomplacement            2.813
+internal/securityevent            1.678
+internal/servercapabilities       2.512
+internal/servers                  84.704
+internal/servertag                1.156
+internal/sessions                 48.987
+internal/stepup                   109.031
+internal/storage                  1.125
+internal/storage/probe            3.156
+internal/subscriptions            42.727
+internal/testhelpers              21.278
+internal/testhelpers/authoritydb  1.183
+internal/testhelpers/redistest    1.540
+internal/testhelpers/stmthook     6.684
+internal/testhelpers/testdb       3.760
+internal/updates                  1.135
+internal/users                    252.452
+internal/voice                    392.210
+internal/voiceauthprotocol        1.787
+internal/voicecommand             92.648
+internal/voicepresence            1.242
+internal/websocket                139.537
+pkg/clientversion                 1.158
+pkg/config                        2.643
+pkg/e2eekeys                      1.200
+pkg/logger                        1.174
+pkg/mediaproof                    1.111
+pkg/nats                          10.492
+pkg/nats/natstest                 1.121

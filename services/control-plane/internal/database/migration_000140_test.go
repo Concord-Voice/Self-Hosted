@@ -17,7 +17,7 @@ import (
 const migration000140Table = "server_voice_terminal_outbox"
 
 func TestMigration000140_ServerVoiceTerminalOutboxContract(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	var exists bool
@@ -115,7 +115,7 @@ func TestMigration000140_ServerVoiceTerminalOutboxContract(t *testing.T) {
 }
 
 func TestMigration000140_DownGuardAndUpDownUp(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	userID := testhelpers.CreateUser(t, db)
 	down := migrationReadFile(t, "../../migrations/000140_add_server_voice_terminal_outbox.down.sql")

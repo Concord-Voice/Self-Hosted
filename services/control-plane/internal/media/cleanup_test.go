@@ -150,7 +150,7 @@ func TestCleanupObjectZeroRowsPreservesLiveMetadata(t *testing.T) {
 		userID, storageKey,
 	)
 	require.NoError(t, err)
-	_, err = db.ExecContext(ctx, `
+	_, err = ownerPool(t).ExecContext(ctx, `
 		CREATE FUNCTION test_cleanup_skip_update() RETURNS trigger AS $$
 		BEGIN
 			RETURN NULL;
@@ -162,7 +162,7 @@ func TestCleanupObjectZeroRowsPreservesLiveMetadata(t *testing.T) {
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := db.ExecContext(ctx, `
+		_, cleanupErr := ownerPool(t).ExecContext(ctx, `
 			DROP TRIGGER IF EXISTS test_cleanup_skip_update ON media_files;
 			DROP FUNCTION IF EXISTS test_cleanup_skip_update();
 		`)

@@ -100,12 +100,12 @@ func HideTable(t *testing.T, db *sql.DB, table string) (restore func()) {
 	require.NoError(t, db.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, stmts.hidden).Scan(&leftover))
 	require.False(t, leftover,
 		"leftover table %s from an earlier killed run; rename it back to %s before rerunning", stmts.hidden, table)
-	_, err := db.Exec(stmts.hide)
+	_, err := AdminDB(t).Exec(stmts.hide)
 	require.NoError(t, err)
 	var once sync.Once
 	restore = func() {
 		once.Do(func() {
-			if _, err := db.Exec(stmts.restore); err != nil {
+			if _, err := AdminDB(t).Exec(stmts.restore); err != nil {
 				t.Errorf("restore %s: %v", table, err)
 			}
 		})

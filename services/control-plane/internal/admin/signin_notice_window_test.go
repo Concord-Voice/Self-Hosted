@@ -137,7 +137,7 @@ func TestRecordSignIn_WaitsForInFlightCreation(t *testing.T) {
 	require.Equal(t, 0, requireCounted(t, audit, viewerID), "first sign-in")
 
 	createdID := pendingAdminNamed(t, db, uniqueAdminUsername("in-flight"))
-	tx, err := db.BeginTx(t.Context(), nil)
+	tx, err := ownerPool(t).BeginTx(t.Context(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`SELECT pg_advisory_xact_lock_shared($1)`, admin.SignInNoticeLockKeyForTest)
@@ -179,7 +179,7 @@ func TestWriteWith_AdminCreatedSuccessWaitsForSignIn(t *testing.T) {
 	t.Cleanup(dbCleanup)
 	audit := admin.NewAuditLog(db)
 
-	tx, err := db.BeginTx(t.Context(), nil)
+	tx, err := ownerPool(t).BeginTx(t.Context(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`SELECT pg_advisory_xact_lock($1)`, admin.SignInNoticeLockKeyForTest)
@@ -275,7 +275,7 @@ func TestRecordSignIn_UncountedFirstSignIn_CountsFromViewerCreation(t *testing.T
 	createdRow(t, db, actingID, pendingAdminNamed(t, db, between), between, "0 seconds")
 
 	// Another connection holds the notice lock past the 5 s lock timeout.
-	tx, err := db.BeginTx(t.Context(), nil)
+	tx, err := ownerPool(t).BeginTx(t.Context(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`SELECT pg_advisory_xact_lock($1)`, admin.SignInNoticeLockKeyForTest)
@@ -309,7 +309,7 @@ func TestRecordSignIn_UncountedFirstSignIn_NoCreationRow_CountsFromThatSignIn(t 
 	createdRow(t, db, actingID, pendingAdminNamed(t, db, before), before, "0 seconds")
 
 	// Another connection holds the notice lock past the 5 s lock timeout.
-	tx, err := db.BeginTx(t.Context(), nil)
+	tx, err := ownerPool(t).BeginTx(t.Context(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`SELECT pg_advisory_xact_lock($1)`, admin.SignInNoticeLockKeyForTest)

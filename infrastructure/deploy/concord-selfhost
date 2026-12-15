@@ -5,7 +5,11 @@
 # Actions-pipeline verbs (sync-releases, verify-registration, sudoers-sync, nginx-reload).
 #
 # Usage: ./infrastructure/deploy/concord-selfhost <verb> [args]
-#   Run from the repo root (compose auto-loads ./.env). Migrations auto-run at startup.
+#   Run from the repo root (compose auto-loads ./.env). Before each control-plane
+#   start, `up` runs the migrations as the database owner in a one-shot
+#   control-plane-migrate container; the control plane itself has no DDL (#220).
+#   The owner password lives in root-prepared secret files: `up` refuses, with
+#   the `sudo .../selfhost-db-roles.sh init-secrets` line, until they exist.
 #
 # Exit codes: 0 ok | 1 runtime / unknown verb
 set -euo pipefail
@@ -75,8 +79,10 @@ compose() {
 }
 
 # guarded_ctl ARGS... — reuse the canonical rollout/rollback state machine in
-# a strictly-attested self-host mode. The root installer .env is the sole
-# canonical writer; concord-ctl still compares it with rendered production
+# a strictly-attested self-host mode. The root installer .env is the canonical
+# writer; the only other writer is `selfhost-db-roles.sh init-secrets` (#220),
+# which moves the owner password out and adds POSTGRES_APP_PASSWORD with the
+# installer's writer rules. concord-ctl still compares it with rendered production
 # Compose and refuses a managed-style deploy.env.local rollout writer.
 guarded_ctl() {
   if [[ ! -x "$CONCORD_CTL" ]]; then
@@ -142,7 +148,7 @@ stdin_is_terminal() { [[ -t 0 ]]; }
 verb_admin() {
   local uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
   if [[ ($# -ne 3 && $# -ne 5) || "$1" != reset-enrollment || "$2" != --username || -z "$3" ]] \
-    || [[ $# -eq 5 && ("$4" != --admin-id || ! "$5" =~ $uuid_re) ]]; then
+    || { [[ $# -eq 5 ]] && [[ "$4" != --admin-id || ! "$5" =~ $uuid_re ]]; }; then
     echo 'concord-selfhost: expected admin reset-enrollment --username <handle> [--admin-id <uuid>]' >&2
     return 1
   fi
@@ -228,11 +234,16 @@ Usage: ./infrastructure/deploy/concord-selfhost <verb> [args]
 Verbs:
   up           guarded build + start; refuses implicit first activation
                (a previously activated stack restarts via its durable receipt)
-               and refuses until the security-event log boundary is prepared
+               and refuses until the security-event log boundary and the
+               database secrets (selfhost-db-roles.sh init-secrets) are prepared
   activity-history-activate --confirm-drained
                explicitly activate from a fully drained control-plane set
   activity-history-rollback --confirm-drained --old-image <digest> [--downgrade-schema]
                guarded disable/checkpoint/immutable old-image rollback
+  db-roles-rollback --confirm
+               after down, empty the database, drop the runtime roles and
+               put .env.pre-db-roles back, ready to restore a backup with the
+               release before the database-roles update
   down         stop AND remove containers + network (docker compose down)
   stop         pause containers, leave them in place (docker compose stop)
                up, down and stop also manage the account-key authority once
@@ -257,6 +268,7 @@ Verbs:
                write a 0600 archive (database dump, bundled MinIO data, .env,
                checksummed manifest) to DIR (default ./backups, mode 0700)
   restore ARCHIVE --confirm [--json]
+               run as root (sudo); it reads the database owner secret itself.
                verify the archive matches this release, storage mode and .env,
                stop the stack, restore the database (and bundled MinIO data),
                then run up and health
@@ -548,11 +560,21 @@ authority_lifecycle() {
   echo "WARNING: the stack's $1 finished, but the account-key authority's did not (see above)" >&2
 }
 
+# require_db_roles_secrets — refuse `up`, before anything starts, until root has
+# run `selfhost-db-roles.sh init-secrets` (#220): the owner password is in its
+# 0400 secret files and .env holds the marker and POSTGRES_APP_PASSWORD. The
+# refusal prints the exact sudo line. The operator cannot write those files.
+require_db_roles_secrets() {
+  # shellcheck source=selfhost-db-roles.sh
+  { declare -F selfhost_db_roles_require >/dev/null || source "$SCRIPT_DIR/selfhost-db-roles.sh"; } \
+    && selfhost_db_roles_require "$PROJECT_ROOT/.env"
+}
+
 # ── Verb dispatch ──────────────────────────────────────────────────────
 
 main() {
   case "${1:-}" in
-    up)         require_security_log_boundary && guarded_ctl rebuild && authority_lifecycle up ;;
+    up)         require_security_log_boundary && require_db_roles_secrets && guarded_ctl rebuild && authority_lifecycle up ;;
     activity-history-activate)
       shift
       guarded_ctl activity-history-activate "$@"
@@ -560,6 +582,16 @@ main() {
     activity-history-rollback)
       shift
       guarded_ctl activity-history-rollback "$@"
+      ;;
+    db-roles-rollback)
+      [[ "${2:-}" == --confirm && $# -eq 2 ]] || {
+        echo 'db-roles-rollback empties the database for the earlier release; re-run with --confirm' >&2
+        return 1
+      }
+      # shellcheck source=selfhost-db-roles.sh
+      { declare -F selfhost_db_roles_rollback >/dev/null || source "$SCRIPT_DIR/selfhost-db-roles.sh"; } \
+        && COMPOSE_CMD=compose selfhost_db_roles_rollback "$PROJECT_ROOT/.env" \
+        && echo 'Next: check out the earlier release, put back its NATS volume copy, then run its restore with the backup taken before the update (see the backup and restore runbook).'
       ;;
     down)       compose down && authority_lifecycle down ;;
     stop)       guarded_ctl stop && authority_lifecycle stop ;;

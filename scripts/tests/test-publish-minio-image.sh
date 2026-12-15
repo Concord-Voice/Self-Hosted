@@ -264,6 +264,7 @@ compose_minio_contract() {
     "MEDIASOUP_WEBRTC_SERVER_PORTS=40000-40003"
     "MINIO_ROOT_PASSWORD=$placeholder"
     "MINIO_ROOT_USER=contract-check"
+    "POSTGRES_APP_PASSWORD=$placeholder"
     "POSTGRES_PASSWORD=$placeholder"
     "PUBLIC_IP=127.0.0.1"
     "REDIS_PASSWORD=$placeholder"
