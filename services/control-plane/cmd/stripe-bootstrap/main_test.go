@@ -200,12 +200,14 @@ func TestRunMain_DryRunAgainstStub(t *testing.T) {
 	stub.mu.Unlock()
 
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
-	require.Len(t, lines, 9)
+	require.Len(t, lines, 18)
 	assert.Equal(t, []string{"would-create", "product", "supersonic"}, strings.Fields(lines[0]))
-	assert.Equal(t, []string{"would-create", "price", "wing_yearly"}, strings.Fields(lines[5]))
-	assert.Equal(t, []string{"would-create", "coupon", "founders-50"}, strings.Fields(lines[6]))
-	assert.Equal(t, []string{"would-create", "portal_configuration", "v1"}, strings.Fields(lines[7]))
-	assert.Equal(t, "mode=test dry_run=true create=8 update=0 unchanged=0", lines[8])
+	assert.Equal(t, []string{"would-create", "product", "mach3"}, strings.Fields(lines[4]))
+	assert.Equal(t, []string{"would-create", "price", "wing_yearly"}, strings.Fields(lines[8]))
+	assert.Equal(t, []string{"would-create", "price", "mach3_yearly"}, strings.Fields(lines[14]))
+	assert.Equal(t, []string{"would-create", "coupon", "founders-50"}, strings.Fields(lines[15]))
+	assert.Equal(t, []string{"would-create", "portal_configuration", "v1"}, strings.Fields(lines[16]))
+	assert.Equal(t, "mode=test dry_run=true create=17 update=0 unchanged=0", lines[17])
 	assert.Empty(t, stderr)
 	assert.NotContains(t, stdout+stderr, fakeTestKey)
 }
@@ -227,7 +229,7 @@ func (w *failOnceWriter) Write(p []byte) (int, error) {
 func TestRunMain_ReportWriteFailureExitsOne(t *testing.T) {
 	t.Setenv(catalogKeyEnv, fakeTestKey)
 	useStub(t, &stripeStub{})
-	for _, failAt := range []int{0, 8} { // the first object line; the summary line
+	for _, failAt := range []int{0, 17} { // the first object line; the summary line
 		t.Run(fmt.Sprintf("write %d fails", failAt), func(t *testing.T) {
 			out := &failOnceWriter{failAt: failAt}
 			var errOut bytes.Buffer
