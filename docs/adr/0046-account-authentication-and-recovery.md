@@ -14,6 +14,17 @@ Concord treats every credential as interchangeable, and the weakest can rebuild 
 
 **Implementation note (2026-11-25):** decision 7's recovery token is now implemented, superseding the 2026-10-15 note for those two items. Final recovery authority is a `recovery_v3` token that names the credential epoch it was issued against and lives 15 minutes. Reset-password, reset-account and the trusted-device requester routes compare that epoch with `users.credential_epoch` under the users lock, so a password change, completed recovery or account-key replacement revokes every earlier and sibling token, and a `recovery_v2` token is refused everywhere. The requester device routes also refuse a token a reset already spent. Only a session on a designated trusted device can list or answer a device-recovery request. That check is interim hardening ahead of the device-held recovery key, not device authentication: `machine_id` is client-asserted. Any future primary-email change path must rotate the credential epoch in its own transaction. Universal MFA accounts, recovery-key authority and the seniority/hold model remain proposed.
 
+**Implementation note (2026-12-14, independent link-preview policy):** the
+password-derived link-preview-policy ciphertext is a fourth sync domain, separate
+from general preferences. A password change rotates it atomically with the other
+submitted domains. Once a row exists, a client that omits
+`sync_domains.link_preview_policy` receives `409 client_update_required`; it
+must update rather than change the password while leaving that ciphertext under
+the old key. Recovery and rollback do not reconstruct policy contents: the
+control plane stores opaque ciphertext, and if every decryptable copy is gone,
+the owner must make a new policy choice. Keep the migration and a compatible
+server binary during rollback until the stored rows are safely preserved.
+
 **Recovery attempt policy (revised 2026-11-18, #344):** email recovery now
 sends a single-use recovery key with 256 random bits. Guessing one is
 infeasible, so the key path has no attempt limit and wrong keys never count

@@ -122,23 +122,23 @@
     {
       "architecture": "x86_64",
       "name": "libseccomp",
-      "sha256": "sha256:b22ccfe8cb072e4c8d3bc17222eeda132e270ce6258c27622acb193bf27b48e1",
-      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libseccomp-2.6.1-r0.apk",
-      "version": "2.6.1-r0"
+      "sha256": "sha256:b88b940963e93a47efbb5c2fde0f9f00892f9e00707e68143738784b9f027476",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libseccomp-2.6.2-r0.apk",
+      "version": "2.6.2-r0"
     },
     {
       "architecture": "x86_64",
       "name": "libseccomp-dev",
-      "sha256": "sha256:487f4f1754b0921ce13ff706b4754cacafa0d1b66c0b28ef2a806dde1735c10e",
-      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libseccomp-dev-2.6.1-r0.apk",
-      "version": "2.6.1-r0"
+      "sha256": "sha256:970d724ea5fcb3ba2ddcd2708ad81fdfdaa6110dc05c819fe1563813c1b57dd9",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libseccomp-dev-2.6.2-r0.apk",
+      "version": "2.6.2-r0"
     },
     {
       "architecture": "x86_64",
       "name": "libseccomp-static",
-      "sha256": "sha256:0225cb9997a5c2bf8e43c0ea248cc077cc075d070f41b1593acff7ee3107515a",
-      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libseccomp-static-2.6.1-r0.apk",
-      "version": "2.6.1-r0"
+      "sha256": "sha256:478c8123e91fb65616984414ce04d527c609d1a4fd3138747da596881a5be531",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libseccomp-static-2.6.2-r0.apk",
+      "version": "2.6.2-r0"
     },
     {
       "architecture": "x86_64",
@@ -334,23 +334,23 @@
     {
       "architecture": "aarch64",
       "name": "libseccomp",
-      "sha256": "sha256:9a2a2a5ff3b17ca394a484a5905bceaa57c7d4d392079f07d68a03e44cdcdcd6",
-      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libseccomp-2.6.1-r0.apk",
-      "version": "2.6.1-r0"
+      "sha256": "sha256:767decea988a5946595473934c5568145a41741008205bf1b4952860dfc7a9c3",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libseccomp-2.6.2-r0.apk",
+      "version": "2.6.2-r0"
     },
     {
       "architecture": "aarch64",
       "name": "libseccomp-dev",
-      "sha256": "sha256:72e899fe57fe563a5ad821b6bf5974a6a0dda8006a43f4e225a13d249d60c123",
-      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libseccomp-dev-2.6.1-r0.apk",
-      "version": "2.6.1-r0"
+      "sha256": "sha256:06741c8dee2722ab7d4df5f670746bd79a79f9cc6ae7b0c7fcf25fc327de63f5",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libseccomp-dev-2.6.2-r0.apk",
+      "version": "2.6.2-r0"
     },
     {
       "architecture": "aarch64",
       "name": "libseccomp-static",
-      "sha256": "sha256:3586d73cfb5384e20e411b5e9b4aa31fb284c505fdc406536646806f0c90796e",
-      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libseccomp-static-2.6.1-r0.apk",
-      "version": "2.6.1-r0"
+      "sha256": "sha256:0fcfa5551d21c4b94d3a0092993f35c6fdc89ca96204153a81c27767b762443a",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libseccomp-static-2.6.2-r0.apk",
+      "version": "2.6.2-r0"
     },
     {
       "architecture": "aarch64",

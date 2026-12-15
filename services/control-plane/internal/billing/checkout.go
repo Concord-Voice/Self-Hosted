@@ -214,6 +214,9 @@ func (s *Service) customerHasLiveSubscription(ctx context.Context, cus string) (
 		if err != nil {
 			return false, withStage("list_subscriptions", fmt.Errorf("billing: checkout: list subscriptions: %w", err))
 		}
+		if isServerSubscription(sub) {
+			continue
+		}
 		if sub.Status != stripe.SubscriptionStatusIncompleteExpired && sub.Status != stripe.SubscriptionStatusCanceled {
 			return true, nil
 		}

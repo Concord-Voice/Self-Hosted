@@ -97,14 +97,22 @@ type catalogPrice struct {
 var catalogProducts = []catalogProduct{
 	{plan: PlanSupersonic, name: "Supersonic"},
 	{plan: PlanWing, name: "Wing"},
+	{plan: PlanMach1, name: "Mach 1"},
+	{plan: PlanMach2, name: "Mach 2"},
+	{plan: PlanMach3, name: "Mach 3"},
 }
 
-var catalogPrices = []catalogPrice{
+// personalCatalogPrices are the 4 personal SKUs sold on GET /billing/plans
+// and POST /billing/checkout-session.
+var personalCatalogPrices = []catalogPrice{
 	{lookupKey: LookupKeySupersonicMonthly, plan: PlanSupersonic, unitAmount: 899, interval: stripe.PriceRecurringIntervalMonth},
 	{lookupKey: LookupKeySupersonicYearly, plan: PlanSupersonic, unitAmount: 9889, interval: stripe.PriceRecurringIntervalYear},
 	{lookupKey: LookupKeyWingMonthly, plan: PlanWing, unitAmount: 1499, interval: stripe.PriceRecurringIntervalMonth},
 	{lookupKey: LookupKeyWingYearly, plan: PlanWing, unitAmount: 16489, interval: stripe.PriceRecurringIntervalYear},
 }
+
+// catalogPrices combines personal and server-boost SKUs for Bootstrap.
+var catalogPrices = append(append([]catalogPrice(nil), personalCatalogPrices...), serverCatalogPrices...)
 
 // Portal values shared by create and update. stripe-go has distinct create
 // and update param types, so the shared values are plain strings.
@@ -132,7 +140,7 @@ type bootstrapRun struct {
 }
 
 // Bootstrap provisions the Stripe catalog of spec §6 idempotently: products
-// Supersonic and Wing, the four prices, the founders-50 coupon and the
+// Supersonic, Wing, and Mach 1–3, the ten prices, the founders-50 coupon and the
 // Customer Portal configuration marked concord_portal=v1.
 //
 // It reads everything first and checks every existing object against the
@@ -208,7 +216,7 @@ func findProducts(ctx context.Context, c *stripe.Client) (map[string]*stripe.Pro
 	return found, nil
 }
 
-// findPrices looks the four prices up by lookup_key. Stripe lists active prices
+// findPrices looks the ten catalog prices up by lookup_key. Stripe lists active prices
 // only unless active is set (products and Portal configurations list both
 // states), so it lists twice, once with active=true and once with active=false,
 // and merges: an archived price must reach validate, or the bootstrap would

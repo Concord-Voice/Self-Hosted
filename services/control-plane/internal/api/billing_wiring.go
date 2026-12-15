@@ -7,10 +7,13 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/billing"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/subscriptions"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/redis/go-redis/v9"
 )
 
 // Stripe billing wiring (#2033 PR-2). Billing is dormant by default: with no
@@ -30,32 +33,41 @@ func billingState(cfg *config.Config) string {
 	}
 }
 
+type billingWiringDeps struct {
+	cfg          *config.Config
+	db           *sql.DB
+	rdb          *redis.Client
+	cache        *entitlements.Cache
+	serverCache  *entitlements.ServerCache
+	notifier     *EntitlementNotifier
+	rbacResolver *rbac.Resolver
+	mfaVerifier  stepup.MFATxCodeVerifier
+	counters     *opsmetrics.Counters
+	log          *logger.Logger
+}
+
 // wireBilling builds the billing Service, or returns nil when billing is not
 // configured or the instance is self-hosted. It starts nothing: the caller
 // starts the workers with startBillingWorkers once the dependencies are live,
 // so constructing a Service never spawns a goroutine against a database it
 // was not given.
-func wireBilling(
-	cfg *config.Config,
-	db *sql.DB,
-	cache *entitlements.Cache,
-	notifier entitlements.SessionNotifier,
-	seats billing.SeatNotifier,
-	counters *opsmetrics.Counters,
-	log *logger.Logger,
-) *billing.Service {
-	if billingState(cfg) != subscriptions.BillingAvailable {
+func wireBilling(d billingWiringDeps) *billing.Service {
+	if billingState(d.cfg) != subscriptions.BillingAvailable {
 		return nil
 	}
 	return billing.NewService(billing.Deps{
-		DB:          db,
-		Stripe:      billing.NewClient(cfg.Billing.SecretKey, ""),
-		Billing:     cfg.Billing,
-		Environment: cfg.Environment,
-		Changer:     billing.NewTierChanger(cache, notifier),
-		Counters:    counters,
-		Seats:       seats,
-		Log:         log,
+		DB:            d.db,
+		Stripe:        billing.NewClient(d.cfg.Billing.SecretKey, ""),
+		Billing:       d.cfg.Billing,
+		Environment:   d.cfg.Environment,
+		Changer:       billing.NewTierChanger(d.cache, d.notifier),
+		ServerChanger: billing.NewServerTierChanger(d.serverCache, d.notifier),
+		RBAC:          d.rbacResolver,
+		Redis:         d.rdb,
+		MFAVerifier:   d.mfaVerifier,
+		Counters:      d.counters,
+		Seats:         d.notifier,
+		Log:           d.log,
 	})
 }
 
