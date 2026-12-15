@@ -312,3 +312,11 @@ func TestReconcile_ServerSubscriptionAndDeletedServerOutbox(t *testing.T) {
 	assert.True(t, subGone.CancelAtPeriodEnd)
 	assert.Equal(t, 0, countTable(t, env.DB, "server_billing_cancel_outbox"))
 }
+
+func TestOfferScopeIsolation(t *testing.T) {
+	t.Parallel()
+	_, ok := findOffer(PlanMach1, "month")
+	assert.False(t, ok, "personal checkout must reject Mach plans")
+	_, ok = findServerOffer(PlanMach1, "month")
+	assert.True(t, ok, "server checkout must accept Mach plans")
+}

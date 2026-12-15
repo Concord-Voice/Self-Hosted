@@ -102,18 +102,17 @@ var catalogProducts = []catalogProduct{
 	{plan: PlanMach3, name: "Mach 3"},
 }
 
-var catalogPrices = []catalogPrice{
+// personalCatalogPrices are the 4 personal SKUs sold on GET /billing/plans
+// and POST /billing/checkout-session.
+var personalCatalogPrices = []catalogPrice{
 	{lookupKey: LookupKeySupersonicMonthly, plan: PlanSupersonic, unitAmount: 899, interval: stripe.PriceRecurringIntervalMonth},
 	{lookupKey: LookupKeySupersonicYearly, plan: PlanSupersonic, unitAmount: 9889, interval: stripe.PriceRecurringIntervalYear},
 	{lookupKey: LookupKeyWingMonthly, plan: PlanWing, unitAmount: 1499, interval: stripe.PriceRecurringIntervalMonth},
 	{lookupKey: LookupKeyWingYearly, plan: PlanWing, unitAmount: 16489, interval: stripe.PriceRecurringIntervalYear},
-	{lookupKey: LookupKeyMach1Monthly, plan: PlanMach1, unitAmount: 499, interval: stripe.PriceRecurringIntervalMonth},
-	{lookupKey: LookupKeyMach1Yearly, plan: PlanMach1, unitAmount: 5489, interval: stripe.PriceRecurringIntervalYear},
-	{lookupKey: LookupKeyMach2Monthly, plan: PlanMach2, unitAmount: 1499, interval: stripe.PriceRecurringIntervalMonth},
-	{lookupKey: LookupKeyMach2Yearly, plan: PlanMach2, unitAmount: 16489, interval: stripe.PriceRecurringIntervalYear},
-	{lookupKey: LookupKeyMach3Monthly, plan: PlanMach3, unitAmount: 3499, interval: stripe.PriceRecurringIntervalMonth},
-	{lookupKey: LookupKeyMach3Yearly, plan: PlanMach3, unitAmount: 38489, interval: stripe.PriceRecurringIntervalYear},
 }
+
+// catalogPrices combines personal and server-boost SKUs for Bootstrap.
+var catalogPrices = append(append([]catalogPrice(nil), personalCatalogPrices...), serverCatalogPrices...)
 
 // Portal values shared by create and update. stripe-go has distinct create
 // and update param types, so the shared values are plain strings.
