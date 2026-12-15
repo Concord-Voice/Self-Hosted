@@ -58,3 +58,21 @@ CREATE INDEX IF NOT EXISTS idx_server_subscriptions_payer_user
 
 ALTER TABLE servers
     ADD COLUMN IF NOT EXISTS allow_role_subscription_management BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- Bit 36 (manage_subscription, rbac.PermManageSubscription) gains its meaning
+-- with this migration. roles.permissions is bound only gte=0, so a role can
+-- already hold bit 36 as meaningless garbage written while the bit was
+-- undefined (an Administrator's or the owner's role write). Strip it before
+-- any reader exists, as 000213 step 1 did for bits 33-35. Override rows need
+-- no strip: 000213's catalog CHECKs keep bit 36 out of every override row.
+LOCK TABLE roles IN SHARE ROW EXCLUSIVE MODE;
+DO $$
+DECLARE
+    stripped BIGINT;
+BEGIN
+    UPDATE roles
+       SET permissions = permissions & ~68719476736::bigint
+     WHERE permissions & 68719476736::bigint <> 0;
+    GET DIAGNOSTICS stripped = ROW_COUNT;
+    RAISE NOTICE '000231 strip: % role(s) held a stored bit 36', stripped;
+END $$;

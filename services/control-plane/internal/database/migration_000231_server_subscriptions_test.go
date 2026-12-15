@@ -117,3 +117,43 @@ func TestMigration000232_UpDownUpRoundTripAndGuard(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, applied, migrationSchemaSnapshot(t, tx, "server_billing_cancel_outbox"))
 }
+
+// Bit 36 (manage_subscription) gains its meaning in 000231. A role that
+// already stored it as meaningless garbage must not wake up holding the new
+// authority: the up migration strips it and leaves every other bit alone.
+func TestMigration000231_StripsStoredBit36(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	defer migrationRollback(t, tx)
+
+	upSQL := migrationReadFile(t, "../../migrations/000231_server_subscriptions.up.sql")
+	downSQL := migrationReadFile(t, "../../migrations/000231_server_subscriptions.down.sql")
+	_, err = tx.Exec(downSQL)
+	require.NoError(t, err)
+
+	const bit36 = int64(1) << 36
+	const kept = int64(1)<<3 | int64(1)<<12
+	ownerID, serverID := uuid.New(), uuid.New()
+	_, err = tx.Exec(`INSERT INTO users (id, username, email, password_hash)
+		VALUES ($1, 'mig231strip', 'mig231strip@example.com', 'h')`, ownerID)
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Mig231 Strip', $2)`, serverID, ownerID)
+	require.NoError(t, err)
+	var planted, clean uuid.UUID
+	require.NoError(t, tx.QueryRow(`INSERT INTO roles (server_id, name, position, permissions)
+		VALUES ($1, 'Planted', 1, $2) RETURNING id`, serverID, kept|bit36).Scan(&planted))
+	require.NoError(t, tx.QueryRow(`INSERT INTO roles (server_id, name, position, permissions)
+		VALUES ($1, 'Clean', 2, $2) RETURNING id`, serverID, kept).Scan(&clean))
+
+	_, err = tx.Exec(upSQL)
+	require.NoError(t, err)
+
+	for _, id := range []uuid.UUID{planted, clean} {
+		var perms int64
+		require.NoError(t, tx.QueryRow(`SELECT permissions FROM roles WHERE id = $1`, id).Scan(&perms))
+		assert.Equal(t, kept, perms)
+	}
+}
