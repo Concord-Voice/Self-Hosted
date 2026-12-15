@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"log"
 	"log/slog"
 	"testing"
@@ -179,4 +180,21 @@ func TestResolveServerTier_DBFailureLogsFixedClassWithoutServerID(t *testing.T) 
 	assert.Contains(t, out, "failure_class=server_tier_query")
 	assert.Contains(t, out, "failure_class=server_tiers_query")
 	assert.NotContains(t, out, sid)
+}
+
+// A failed generation must not leave the old tier cached: Invalidate still
+// drops it and reports the error.
+func TestServerCache_InvalidateGenerationFailureStillDropsCachedTier(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	cache := entitlements.NewServerCache(client, nil)
+	sid := uuid.New().String()
+	require.NoError(t, mr.Set("ent:server:"+sid, entitlements.TierMach3))
+
+	restore := entitlements.SetServerTierGenerationForTest(func() (string, error) { return "", errors.New("entropy unavailable") })
+	t.Cleanup(restore)
+
+	require.Error(t, cache.Invalidate(context.Background(), sid))
+	assert.False(t, mr.Exists("ent:server:"+sid), "the cached tier is dropped even without a new generation")
 }

@@ -305,6 +305,9 @@ func cachedStringAt(vals []any, idx int) (string, bool) {
 	return s, ok
 }
 
+// newServerTierGeneration is a variable so a test can make it fail.
+var newServerTierGeneration = permgen.New
+
 // Invalidate removes the cached tier (called on any server-subscription change)
 // and replaces the server's fill generation in the same MULTI, so a fill that
 // resolved the database before the change can no longer write its tier back.
@@ -312,9 +315,11 @@ func (c *ServerCache) Invalidate(ctx context.Context, serverID string) error {
 	if c == nil || c.redis == nil {
 		return nil
 	}
-	gen, err := permgen.New()
+	gen, err := newServerTierGeneration()
 	if err != nil {
-		return fmt.Errorf("new server tier generation: %w", err)
+		// Without a new generation a fill in flight could still land, but the
+		// cached tier must not outlive the change: drop it anyway.
+		return errors.Join(fmt.Errorf("new server tier generation: %w", err), c.redis.Unlink(ctx, c.key(serverID)).Err())
 	}
 	_, err = c.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.Set(ctx, c.genKey(serverID), gen, serverTierGenTTL)
