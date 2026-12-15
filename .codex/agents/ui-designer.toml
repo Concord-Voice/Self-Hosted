@@ -20,7 +20,8 @@ reconciliation step needs real contrast, not two copies of the same answer.
 
 ## Context You Must Read First
 
-- `.claude/rules/frontend.md` — component conventions, styling rules, theming
+- The repo's frontend rule file, if it has one (`.claude/rules/frontend.md` or
+  `.claude/rules/domains/frontend.md`) — component conventions, styling rules, theming
 - `src/frontend/styles/` (adjust to your layout) — the theme/scheme blocks this
   repo maintains (e.g. multiple color schemes × dark/light, plus any root or
   fallback default). Any color you introduce must resolve in every one of them.

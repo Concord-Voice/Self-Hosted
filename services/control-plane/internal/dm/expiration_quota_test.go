@@ -18,7 +18,7 @@ func TestDMExpirationQuotaRefusalKeepsPolicy(t *testing.T) {
 	var revisionBefore, reservationsBefore int
 	require.NoError(t, ts.DB.QueryRow(`SELECT expiration_revision FROM dm_conversations WHERE id = $1`, conversationID).Scan(&revisionBefore))
 	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservationsBefore))
-	_, err := ts.DB.Exec(`UPDATE message_id_reservation_quota SET max_issued = issued`)
+	_, err := ownerPool(t).Exec(`UPDATE message_id_reservation_quota SET max_issued = issued`)
 	require.NoError(t, err)
 
 	w := ts.DoRequest(http.MethodPatch, dmExpirationPath+conversationID+"/expiration",

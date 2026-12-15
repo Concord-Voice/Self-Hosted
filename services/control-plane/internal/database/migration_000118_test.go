@@ -5,12 +5,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 func TestMigration000118_PreservesExistingObligationsAndAddsTimestamp(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	up := migrationReadFile(t, "../../migrations/000118_tier1_erasure_key_tombstones.up.sql")
@@ -47,7 +45,7 @@ func TestMigration000118_PreservesExistingObligationsAndAddsTimestamp(t *testing
 }
 
 func TestMigration000118_DownGuardRequiresEmptyTombstones(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	down := migrationReadFile(t, "../../migrations/000118_tier1_erasure_key_tombstones.down.sql")

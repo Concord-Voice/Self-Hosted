@@ -210,7 +210,7 @@ func TestSignInNotice_CountsAdminctlBootstrap(t *testing.T) {
 
 	username := uniqueAdminUsername("notice-boot")
 	t.Cleanup(func() { removeAdminNamed(t, db, username) })
-	tx, err := db.BeginTx(t.Context(), nil)
+	tx, err := ownerPool(t).BeginTx(t.Context(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`SELECT pg_advisory_xact_lock($1)`, admin.SignInNoticeLockKeyForTest)
@@ -336,7 +336,7 @@ func TestNoticeTransactions_ReadCommittedUnderRepeatableReadDefault(t *testing.T
 		require.Equal(t, 0, requireCounted(t, audit, viewerID))
 
 		createdID := pendingAdminNamed(t, db, uniqueAdminUsername("rr-in-flight"))
-		tx, err := db.BeginTx(t.Context(), nil)
+		tx, err := ownerPool(t).BeginTx(t.Context(), nil)
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback() }()
 		_, err = tx.Exec(`SELECT pg_advisory_xact_lock_shared($1)`, admin.SignInNoticeLockKeyForTest)
@@ -402,7 +402,7 @@ func TestWebAuthnLogin_NoticeFailureLogsItsStage(t *testing.T) {
 		stage, not string
 	}{
 		"count fails":   {dbFault{statement: admin.AdminsAddedQueryMarkerForTest}, "notice_read", "audit_write"},
-		"row not saved": {dbFault{statement: "SET LOCAL ROLE"}, "audit_write", "notice_read"},
+		"row not saved": {dbFault{statement: "set_config('role'"}, "audit_write", "notice_read"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var logs bytes.Buffer

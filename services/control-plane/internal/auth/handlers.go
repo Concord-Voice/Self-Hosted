@@ -136,6 +136,15 @@ type MFAChecker interface {
 	ValidateRecoveryClaimsTx(ctx context.Context, tx *sql.Tx, claims *RecoveryClaims) error
 }
 
+// PhoneMFAOffer is the account-specific, non-secret phone delivery choice for
+// a single MFA challenge. The MFA service derives it from the durable factor
+// and current route consent. It never contains a phone number or provider
+// state.
+type PhoneMFAOffer struct {
+	MaskedDestination string   `json:"masked_destination"`
+	Routes            []string `json:"routes"`
+}
+
 // primaryLoginMethodsReader is intentionally optional so existing MFAChecker
 // implementations and test doubles retain the conservative legacy surface.
 // The production MFA handler uses it to offer a durable, provider-enabled SMS
@@ -157,6 +166,41 @@ type nonPrimaryLoginMethodsReader interface {
 // valid; the production MFA handler provides it.
 type phoneSignInPolicyReader interface {
 	PhoneSignInRequiredTx(ctx context.Context, tx *sql.Tx, userID string) (bool, error)
+}
+
+// phoneChallengeOfferReader is optional so existing MFAChecker implementations
+// and test doubles retain their conservative legacy behavior. The production
+// MFA handler supplies an offer only for an already-offered SMS factor.
+type phoneChallengeOfferReader interface {
+	PhoneChallengeOffer(ctx context.Context, userID, jti string, recovery bool) (*PhoneMFAOffer, error)
+}
+
+func (h *Handler) phoneChallengeOffer(ctx context.Context, userID, jti string, offered []string, recovery bool) (*PhoneMFAOffer, []string, error) {
+	if !containsMethod(offered, "sms") {
+		return nil, offered, nil
+	}
+	reader, ok := h.mfaChecker.(phoneChallengeOfferReader)
+	if !ok {
+		return nil, offered, nil
+	}
+	offer, err := reader.PhoneChallengeOffer(ctx, userID, jti, recovery)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read phone MFA challenge offer: %w", err)
+	}
+	if offer != nil && offer.MaskedDestination != "" && len(offer.Routes) > 0 {
+		return offer, offered, nil
+	}
+
+	withoutPhone := make([]string, 0, len(offered)-1)
+	for _, method := range offered {
+		if method != "sms" {
+			withoutPhone = append(withoutPhone, method)
+		}
+	}
+	if recovery || len(withoutPhone) == 0 {
+		return nil, nil, errors.New("phone MFA offer unavailable")
+	}
+	return nil, withoutPhone, nil
 }
 
 func (h *Handler) primaryLoginMethods(ctx context.Context, userID string) ([]string, error) {
@@ -1836,6 +1880,13 @@ func (h *Handler) handleMFAChallenge(ctx context.Context, c *gin.Context, userID
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAUnavailable})
 		return true
 	}
+	phoneOffer, offered, err := h.phoneChallengeOffer(ctx, userID, jti, offered, false)
+	if err != nil {
+		h.discardLoginChallenge(ctx, userID, jti)
+		h.log.Error("Failed to read phone MFA challenge offer", "error", err, "user_id", userID)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAUnavailable})
+		return true
+	}
 	// Recorded only once the challenge can be answered and is being sent.
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeRequired, AuthMethod: primaryAuthMethod, RouteTemplate: securityevent.RouteAuthLogin})
 
@@ -1850,6 +1901,9 @@ func (h *Handler) handleMFAChallenge(ctx context.Context, c *gin.Context, userID
 	}
 	if webauthnOptions != nil {
 		resp["webauthn_options"] = webauthnOptions
+	}
+	if phoneOffer != nil {
+		resp["phone_mfa"] = phoneOffer
 	}
 	if method := h.ChallengeDefaultMethod(ctx, userID, offered); method != "" {
 		resp["default_method"] = method
@@ -4504,9 +4558,18 @@ func (h *Handler) issueRecoveryChallenge(ctx context.Context, c *gin.Context, us
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAUnavailable})
 		return
 	}
+	phoneOffer, offered, err := h.phoneChallengeOffer(ctx, userID, jti, offered, true)
+	if err != nil {
+		h.log.Error("Failed to read recovery phone MFA challenge offer", "error", err, "user_id", userID)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAUnavailable})
+		return
+	}
 	resp := gin.H{"mfa_required": true, "mfa_challenge_token": token, "methods": offered}
 	if options != nil {
 		resp["webauthn_options"] = options
+	}
+	if phoneOffer != nil {
+		resp["phone_mfa"] = phoneOffer
 	}
 	c.JSON(http.StatusOK, resp)
 }

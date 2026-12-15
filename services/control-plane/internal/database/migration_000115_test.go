@@ -5,8 +5,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 // Migration 000115 adds idx_media_files_storage_key_all, the lookup index the
@@ -28,7 +26,7 @@ import (
 // key). A key-only index would answer a different question and spare a genuine
 // orphan whose key happens to exist on another backend.
 func TestMigration000115_IndexIsNonPartialAndPairKeyed(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	// Scan fails with sql.ErrNoRows if 000115 never ran, so this test cannot

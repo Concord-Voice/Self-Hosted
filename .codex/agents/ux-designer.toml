@@ -20,7 +20,8 @@ reconciliation step needs real contrast, not two copies of the same answer.
 
 ## Context You Must Read First
 
-- `.claude/rules/frontend.md` — state management and component conventions (what
+- The repo's frontend rule file, if it has one (`.claude/rules/frontend.md` or
+  `.claude/rules/domains/frontend.md`) — state management and component conventions (what
   flows are cheap vs expensive to build shapes your recommendations)
 - The existing flows adjacent to the change — Settings panes, modals
   (`<dialog>` + body-portal + `#root`-inert pattern), the connection-recovery UX

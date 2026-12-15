@@ -372,10 +372,11 @@ func (r securityEventFamilyRig) request(method, path, body string) *httptest.Res
 
 // A deferred trigger runs at COMMIT after the refresh and family mutations.
 // Sequence advancement survives rollback and proves this exact fault was reached.
-func installSecurityEventCommitFault(t *testing.T, db *sql.DB) func() {
+func installSecurityEventCommitFault(t *testing.T, _ *sql.DB) func() {
 	t.Helper()
+	db := dbtest.AdminDB(t)
 	_, err := db.Exec(`CREATE SEQUENCE security_event_commit_fault_seq;
- CREATE FUNCTION security_event_commit_fault() RETURNS trigger AS $$
+ CREATE FUNCTION security_event_commit_fault() RETURNS trigger SECURITY DEFINER AS $$
  BEGIN
   IF NOT EXISTS (SELECT 1 FROM login_families f JOIN login_family_revocations o ON o.operation_id=f.auth_operation_id
     JOIN refresh_tokens r ON r.user_id=f.user_id JOIN login_family_sids s ON s.sid=r.id AND s.family_id=f.family_id
@@ -404,7 +405,7 @@ func installSecurityEventCommitFault(t *testing.T, db *sql.DB) func() {
 func (r securityEventFamilyRig) requireFailedCommit(t *testing.T, response *httptest.ResponseRecorder, localFamily uuid.UUID) {
 	t.Helper()
 	var called bool
-	require.NoError(t, r.db.QueryRow(`SELECT is_called FROM security_event_commit_fault_seq`).Scan(&called))
+	require.NoError(t, dbtest.AdminDB(t).QueryRow(`SELECT is_called FROM security_event_commit_fault_seq`).Scan(&called))
 	require.True(t, called, "must reach deferred commit fault after family and refresh mutations")
 	require.Empty(t, r.recorder.events)
 	require.Empty(t, r.disconnector.users)

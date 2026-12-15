@@ -145,10 +145,10 @@ func TestChangePassword_GenericTxFailureRollsBackFence(t *testing.T) {
 	var beforeHash string
 	require.NoError(t, ts.DB.QueryRow(`SELECT password_hash FROM users WHERE id = $1`, user.ID).Scan(&beforeHash))
 
-	_, err := ts.DB.Exec("ALTER TABLE user_keys RENAME TO user_keys_txfailtest")
+	_, err := testhelpers.AdminDB(t).Exec("ALTER TABLE user_keys RENAME TO user_keys_txfailtest")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec("ALTER TABLE user_keys_txfailtest RENAME TO user_keys"); err != nil {
+		if _, err := testhelpers.AdminDB(t).Exec("ALTER TABLE user_keys_txfailtest RENAME TO user_keys"); err != nil {
 			t.Errorf("cleanup: failed to rename user_keys back: %v", err)
 		}
 	})

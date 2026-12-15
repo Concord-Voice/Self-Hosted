@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
@@ -22,7 +23,9 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -93,6 +96,13 @@ type Handler struct {
 	// mfaVerifier confirms #3454's dangerous-action gates. Wired via
 	// SetMFAVerifier (mfa_wiring.go); nil fails every gate closed with a 500.
 	mfaVerifier stepup.MFATxCodeVerifier
+	// serverTiers resolves server-axis tiers for filtering members' worn server tags (#2477).
+	serverTiers entitlements.ServerTierResolver
+}
+
+// SetServerTierResolver wires the server-axis tier resolver for member tag filtering (#2477).
+func (h *Handler) SetServerTierResolver(r entitlements.ServerTierResolver) {
+	h.serverTiers = r
 }
 
 type memberAuthorityCoordinator interface {
@@ -176,20 +186,21 @@ type MemberRoleInfo struct {
 
 // MemberWithUser represents a member with user details
 type MemberWithUser struct {
-	UserID         string           `json:"user_id"`
-	Username       string           `json:"username"`
-	DisplayName    *string          `json:"display_name,omitempty"`
-	Bio            *string          `json:"bio,omitempty"`
-	AvatarURL      *string          `json:"avatar_url,omitempty"`
-	HeaderImageURL *string          `json:"header_image_url,omitempty"`
-	ColorScheme    *string          `json:"color_scheme,omitempty"`
-	Role           string           `json:"role"`
-	JoinedAt       string           `json:"joined_at"`
-	LastSeen       *int64           `json:"last_seen,omitempty"`
-	Roles          []MemberRoleInfo `json:"roles"`
-	ServerMuted    bool             `json:"server_muted"`
-	ServerDeafened bool             `json:"server_deafened"`
-	TimedOutUntil  *time.Time       `json:"timed_out_until,omitempty"`
+	UserID         string            `json:"user_id"`
+	Username       string            `json:"username"`
+	DisplayName    *string           `json:"display_name,omitempty"`
+	Bio            *string           `json:"bio,omitempty"`
+	AvatarURL      *string           `json:"avatar_url,omitempty"`
+	HeaderImageURL *string           `json:"header_image_url,omitempty"`
+	ColorScheme    *string           `json:"color_scheme,omitempty"`
+	ServerTag      *models.ServerTag `json:"server_tag,omitempty"`
+	Role           string            `json:"role"`
+	JoinedAt       string            `json:"joined_at"`
+	LastSeen       *int64            `json:"last_seen,omitempty"`
+	Roles          []MemberRoleInfo  `json:"roles"`
+	ServerMuted    bool              `json:"server_muted"`
+	ServerDeafened bool              `json:"server_deafened"`
+	TimedOutUntil  *time.Time        `json:"timed_out_until,omitempty"`
 }
 
 // MemberPublicKey is a server member's current public key for E2EE wrapping.
@@ -232,7 +243,7 @@ func (h *Handler) ListMembers(c *gin.Context) {
 	}
 
 	// Get all members of the server with user details
-	members, err := h.queryServerMembers(serverID)
+	members, err := h.queryServerMembers(c.Request.Context(), serverID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchMembers})
 		return
@@ -330,17 +341,22 @@ func (h *Handler) ListMemberPublicKeys(c *gin.Context) {
 }
 
 // queryServerMembers fetches all members of a server with user details.
-func (h *Handler) queryServerMembers(serverID string) ([]MemberWithUser, error) {
+func (h *Handler) queryServerMembers(ctx context.Context, serverID string) ([]MemberWithUser, error) {
 	query := `
 		SELECT sm.user_id, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
-		       sm.role, sm.joined_at, sm.server_muted, sm.server_deafened, sm.timed_out_until
+		       sm.role, sm.joined_at, sm.server_muted, sm.server_deafened, sm.timed_out_until,
+		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		FROM server_members sm
 		INNER JOIN users u ON sm.user_id = u.id
+		LEFT JOIN server_members sm_badge
+		    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+		    ON s_badge.id = sm_badge.server_id
 		WHERE sm.server_id = $1
 		ORDER BY sm.joined_at ASC
 	`
 
-	rows, err := h.db.Query(query, serverID)
+	rows, err := h.db.QueryContext(ctx, query, serverID)
 	if err != nil {
 		h.log.Error("Failed to query members", "error", err)
 		return nil, err
@@ -348,9 +364,11 @@ func (h *Handler) queryServerMembers(serverID string) ([]MemberWithUser, error) 
 	defer func() { _ = rows.Close() }()
 
 	members := []MemberWithUser{}
+	var rawTags []servertag.RawTag
 	for rows.Next() {
 		var member MemberWithUser
 		var timedOutUntil sql.NullTime
+		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
 		err := rows.Scan(
 			&member.UserID,
 			&member.Username,
@@ -364,6 +382,10 @@ func (h *Handler) queryServerMembers(serverID string) ([]MemberWithUser, error) 
 			&member.ServerMuted,
 			&member.ServerDeafened,
 			&timedOutUntil,
+			&badgeServerID,
+			&tagText,
+			&tagIcon,
+			&tagColor,
 		)
 		if err != nil {
 			h.log.Error("Failed to scan member", "error", err)
@@ -374,10 +396,20 @@ func (h *Handler) queryServerMembers(serverID string) ([]MemberWithUser, error) 
 			member.TimedOutUntil = &t
 		}
 		members = append(members, member)
+		rawTags = append(rawTags, servertag.RawTag{
+			ServerID: badgeServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		h.log.Error("Error iterating members", "error", err)
 		return nil, err
+	}
+	filteredTags := servertag.BatchFilterForDisplay(ctx, h.serverTiers, rawTags)
+	for i := range members {
+		members[i].ServerTag = filteredTags[i]
 	}
 	return members, nil
 }
@@ -1330,6 +1362,46 @@ type memberAuthorityFence struct {
 	// something only once the transaction has COMMITTED: settle the gate and
 	// derive a purge's provenance from it then, never on an error.
 	gateOutcome mfaenforce.Outcome
+	// clearedBadgeUser is non-nil when the removal/ban transaction cleared
+	// users.badge_server_id for this server, triggering a post-commit
+	// profile_updated broadcast with server_tag: null (#2477).
+	clearedBadgeUser *models.User
+}
+
+const badgeRevocationBroadcastTimeout = 2 * time.Second
+
+func clearRemovedMemberBadgeTx(ctx context.Context, tx *sql.Tx, targetUserID, serverID string) (*models.User, error) {
+	var u models.User
+	err := tx.QueryRowContext(ctx, `
+		UPDATE users
+		SET badge_server_id = NULL
+		WHERE id = $1 AND badge_server_id = $2
+		RETURNING id, username, display_name, avatar_url, header_image_url, color_scheme
+	`, targetUserID, serverID).Scan(
+		&u.ID, &u.Username, &u.DisplayName, &u.AvatarURL, &u.HeaderImageURL, &u.ColorScheme,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (h *Handler) broadcastClearedMemberBadge(ctx context.Context, user *models.User) {
+	if user == nil || h.hub == nil {
+		return
+	}
+	broadcastCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), badgeRevocationBroadcastTimeout)
+	defer cancel()
+	if err := users.BroadcastProfileUpdate(broadcastCtx, h.db, h.hub, user); err != nil {
+		failureClass := "broadcast"
+		if errors.Is(err, context.DeadlineExceeded) {
+			failureClass = "timeout"
+		}
+		h.log.Warn("Cleared member badge profile broadcast failed", "failure_class", failureClass)
+	}
 }
 
 // removalFenceRequest is execRemovalFenceTx's input, mirroring banFenceRequest.
@@ -1378,6 +1450,11 @@ func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceReques
 				return abandon(execErr, "remove member rows")
 			}
 		}
+		clearedBadgeUser, badgeErr := clearRemovedMemberBadgeTx(ctx, tx, targetUserID, serverID)
+		if badgeErr != nil {
+			return abandon(badgeErr, "clear removed member badge")
+		}
+		fence.clearedBadgeUser = clearedBadgeUser
 		var fenceErr error
 		fence.rotations, fence.deniedByChannel, fenceErr = h.authority.FenceKnownLossTx(ctx, tx, serverID, actorID, targetUserID, fence.channelIDs)
 		if fenceErr != nil {
@@ -1602,6 +1679,9 @@ func (h *Handler) reconcileAmbiguousMemberDeauthorization(serverID, targetUserID
 	if h.resolver != nil {
 		h.invalidateMemberPermissions(serverID, targetUserID, "ambiguous_"+reason)
 	}
+	if fence.clearedBadgeUser != nil {
+		h.broadcastClearedMemberBadge(ctx, fence.clearedBadgeUser)
+	}
 }
 
 // moderationTarget validates the member-moderation path ids and returns both
@@ -1780,6 +1860,7 @@ func (h *Handler) RemoveMember(c *gin.Context) {
 	// publish on the stale join-time snapshot until they voluntarily leave.
 	h.recheckVoiceUser(serverID, targetUserID)
 	h.invalidateMemberPermissions(serverID, targetUserID, "removed")
+	h.broadcastClearedMemberBadge(c.Request.Context(), fence.clearedBadgeUser)
 	h.log.Info("Member "+action, "server_id", serverID, "target_user", targetUserID, "by_user", userID)
 
 	resp := gin.H{"message": "Member " + action + " successfully"}
@@ -2108,6 +2189,11 @@ func (h *Handler) writeBanTx(
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channel_read_states WHERE user_id = $1 AND channel_id IN (SELECT id FROM channels WHERE server_id = $2)`, req.targetUserID, req.serverID); err != nil {
 		return abandon(err, "delete channel read states")
 	}
+	clearedBadgeUser, badgeErr := clearRemovedMemberBadgeTx(ctx, tx, req.targetUserID, req.serverID)
+	if badgeErr != nil {
+		return abandon(badgeErr, "clear banned member badge")
+	}
+	fence.clearedBadgeUser = clearedBadgeUser
 	if !isMember {
 		return nil
 	}
@@ -2284,6 +2370,7 @@ func (h *Handler) BanMember(c *gin.Context) {
 	// publish on the stale join-time snapshot until they voluntarily leave.
 	h.recheckVoiceUser(serverID, targetUserID)
 	h.invalidateMemberPermissions(serverID, targetUserID, "banned")
+	h.broadcastClearedMemberBadge(c.Request.Context(), fence.clearedBadgeUser)
 
 	resp := gin.H{"message": "Member banned"}
 	// #1353: additive purge — runs AFTER the ban has committed; a denied/failed purge

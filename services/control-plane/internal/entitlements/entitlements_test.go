@@ -123,9 +123,9 @@ func TestEffectiveAttachmentBytes(t *testing.T) {
 		want   int64
 	}{
 		{"free in groundspeed = server baseline", free, entitlements.ForServer(entitlements.TierGroundspeed), 33_554_432},
-		{"free in mach3 = server-wide grant", free, entitlements.ForServer(entitlements.TierMach3), 536_870_912},
+		{"free in mach3 = server-wide grant", free, entitlements.ForServer(entitlements.TierMach3), 1_073_741_824},
 		{"premium in groundspeed = personal cap travels", premium, entitlements.ForServer(entitlements.TierGroundspeed), 268_435_456},
-		{"premium in mach3 = server grant wins", premium, entitlements.ForServer(entitlements.TierMach3), 536_870_912},
+		{"premium in mach3 = server grant wins", premium, entitlements.ForServer(entitlements.TierMach3), 1_073_741_824},
 		{"selfhost unlimited", free, entitlements.ForServer(entitlements.TierSelfHost), entitlements.ServerLimitUnlimited},
 	}
 	for _, tc := range cases {

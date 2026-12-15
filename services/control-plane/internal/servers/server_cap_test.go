@@ -162,7 +162,7 @@ func TestCreateServerAuditFailureRollsBack(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "servercapaudit")
 	exec := func(query string) {
-		_, err := ts.DB.Exec(query)
+		_, err := ownerPool(t).Exec(query)
 		require.NoError(t, err)
 	}
 	exec(`CREATE OR REPLACE FUNCTION test_refuse_server_created() RETURNS trigger
@@ -171,8 +171,8 @@ func TestCreateServerAuditFailureRollsBack(t *testing.T) {
 	exec(`CREATE TRIGGER test_refuse_server_created BEFORE INSERT ON audit_log
 		FOR EACH ROW WHEN (NEW.action = 'server_created') EXECUTE FUNCTION test_refuse_server_created()`)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`DROP TRIGGER IF EXISTS test_refuse_server_created ON audit_log`)
-		_, _ = ts.DB.Exec(`DROP FUNCTION IF EXISTS test_refuse_server_created()`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_refuse_server_created ON audit_log`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS test_refuse_server_created()`)
 	})
 
 	w := ts.DoRequest("POST", "/api/v1/servers", map[string]interface{}{"name": "Unaudited Server"},

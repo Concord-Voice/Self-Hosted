@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/klipy"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -22,6 +23,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -91,8 +93,9 @@ type Handler struct {
 	resolver    *rbac.Resolver
 	purgeEngine *purge.Engine // bulk message purge (#1352)
 	ops         OpsCounter
-	redis       *redis.Client            // delete-rate soft-lock counter + its MFA confirmation's attempt budget (#3455)
-	mfaVerifier stepup.MFATxCodeVerifier // step-up auth for the delete-rate soft-lock's MFA confirmation (#3455)
+	redis       *redis.Client                   // delete-rate soft-lock counter + its MFA confirmation's attempt budget (#3455)
+	mfaVerifier stepup.MFATxCodeVerifier        // step-up auth for the delete-rate soft-lock's MFA confirmation (#3455)
+	serverTiers entitlements.ServerTierResolver // server-axis tier resolver for sender server tags (#2477)
 
 	// beforeSoftLockConfirmHook is a test-only ordering seam (the dm
 	// afterCandidateReadHook precedent): it runs after the soft-lock's
@@ -157,6 +160,12 @@ func (h *Handler) SetRedis(client *redis.Client) { h.redis = client }
 
 // HasRedis reports whether SetRedis was called with a non-nil client.
 func (h *Handler) HasRedis() bool { return h.redis != nil }
+
+// SetServerTierResolver wires the server-axis tier resolver used to filter
+// sender-worn server tags on channel messages (#2477).
+func (h *Handler) SetServerTierResolver(r entitlements.ServerTierResolver) {
+	h.serverTiers = r
+}
 
 // SendMessageRequest represents a request to send a message.
 // Max content length is 65536 bytes (64 KiB) of ciphertext — sized for a future
@@ -297,7 +306,7 @@ func (h *Handler) GetMessagesBulk(c *gin.Context) {
 		return
 	}
 
-	messages, err := h.queryMessages(channelID, before, since, limit)
+	messages, err := h.queryMessages(c.Request.Context(), channelID, before, since, limit, false)
 	if err != nil {
 		h.log.Error("Failed to query messages (bulk)", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchMessages})
@@ -387,7 +396,7 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		return
 	}
 
-	messages, err := h.queryMessages(channelID, before, time.Time{}, limit)
+	messages, err := h.queryMessages(c.Request.Context(), channelID, before, time.Time{}, limit, true)
 	if err != nil {
 		h.log.Error("Failed to query messages", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchMessages})
@@ -418,14 +427,19 @@ func (h *Handler) GetMessages(c *gin.Context) {
 // `created_at <=` bound from the leading column of that comparison, so the
 // (channel_id, created_at) index range scan is kept without repeating the bound
 // by hand.
-func (h *Handler) queryMessages(channelID, before string, since time.Time, limit int) ([]models.MessageWithUser, error) {
+func (h *Handler) queryMessages(ctx context.Context, channelID, before string, since time.Time, limit int, includeServerTags bool) ([]models.MessageWithUser, error) {
 	query := `
 		SELECT m.id, m.channel_id, m.user_id, m.content, m.key_version, m.e2ee_format,
 		       m.embeds_suppressed, m.reply_to_id, m.pinned_at, m.pinned_by, m.edited_at, m.expires_at, m.created_at, m.updated_at,
 		       m.type, m.expiration_event_payload,
-		       u.username, u.display_name, u.avatar_url
+		       u.username, u.display_name, u.avatar_url,
+		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		FROM messages m
 		INNER JOIN users u ON m.user_id = u.id
+		LEFT JOIN server_members sm_badge
+		    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+		    ON s_badge.id = sm_badge.server_id
 		WHERE m.channel_id = $1`
 	args := []interface{}{channelID, limit}
 
@@ -453,18 +467,20 @@ func (h *Handler) queryMessages(channelID, before string, since time.Time, limit
 		ORDER BY m.created_at DESC, m.id DESC
 		LIMIT $2`
 
-	rows, err := h.db.Query(query, args...)
+	rows, err := h.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
 	messages := []models.MessageWithUser{}
+	var rawTags []servertag.RawTag
 	for rows.Next() {
 		var msg models.MessageWithUser
 		// Scan through []byte so a NULL payload from ordinary messages remains
 		// nil rather than failing conversion to json.RawMessage.
 		var expirationEventRaw []byte
+		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
 		scanErr := rows.Scan(
 			&msg.ID,
 			&msg.ChannelID,
@@ -485,6 +501,10 @@ func (h *Handler) queryMessages(channelID, before string, since time.Time, limit
 			&msg.Username,
 			&msg.DisplayName,
 			&msg.AvatarURL,
+			&badgeServerID,
+			&tagText,
+			&tagIcon,
+			&tagColor,
 		)
 		// A skipped row would answer 200 with a gap the cursor then steps
 		// over for good, and the search backfill would never index it.
@@ -495,9 +515,23 @@ func (h *Handler) queryMessages(channelID, before string, since time.Time, limit
 			msg.ExpirationEventPayload = json.RawMessage(expirationEventRaw)
 		}
 		messages = append(messages, msg)
+		if includeServerTags {
+			rawTags = append(rawTags, servertag.RawTag{
+				ServerID: badgeServerID.String,
+				Text:     tagText,
+				Icon:     tagIcon,
+				Color:    tagColor,
+			})
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if includeServerTags {
+		filteredTags := servertag.BatchFilterForDisplay(ctx, h.serverTiers, rawTags)
+		for i := range messages {
+			messages[i].ServerTag = filteredTags[i]
+		}
 	}
 	return messages, nil
 }
@@ -950,7 +984,41 @@ func (h *Handler) persistMessage(c *gin.Context, serverID string, membershipInca
 	}
 
 	h.log.Info("Message sent", "message_id", message.ID, "channel_id", message.ChannelID, "user_id", message.UserID)
-	c.JSON(http.StatusCreated, gin.H{"message": message})
+	senderTag := h.loadSenderServerTag(c.Request.Context(), message.UserID)
+	c.JSON(http.StatusCreated, gin.H{"message": sentMessageResponse{
+		Message:   message,
+		ServerTag: senderTag,
+	}})
+}
+
+type sentMessageResponse struct {
+	models.Message
+	ServerTag *models.ServerTag `json:"server_tag,omitempty"`
+}
+
+func (h *Handler) loadSenderServerTag(ctx context.Context, userID string) *models.ServerTag {
+	if h.serverTiers == nil {
+		return nil
+	}
+	var badgeServerID, tagText, tagIcon, tagColor sql.NullString
+	err := h.db.QueryRowContext(ctx, `
+		SELECT sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
+		FROM users u
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
+		WHERE u.id = $1
+	`, userID).Scan(&badgeServerID, &tagText, &tagIcon, &tagColor)
+	if err != nil || !badgeServerID.Valid {
+		return nil
+	}
+	return servertag.FilterForDisplay(ctx, h.serverTiers, servertag.RawTag{
+		ServerID: badgeServerID.String,
+		Text:     tagText,
+		Icon:     tagIcon,
+		Color:    tagColor,
+	})
 }
 
 // authorizeMessageUpdate resolves the message's channel and verifies that the

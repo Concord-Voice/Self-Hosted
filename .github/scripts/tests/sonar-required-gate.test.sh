@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 if [[ ! -f "$ROOT/infrastructure/github/apply-alpha-scan-relevance.sh" ]]; then
-  # The cases below drive Alpha's ruleset appliers under infrastructure/github,
-  # which stay with Alpha. Run the suites this split checkout owns, including
+  # The cases below drive the ruleset appliers under infrastructure/github,
+  # which this checkout does not carry. Run the suites this split checkout owns, including
   # the protected Sonar bridge (F7, #36).
   python3 -m unittest discover -s "$ROOT/.github/scripts/tests" -p test_protected_sonar_workflows.py
   python3 -m unittest discover -s "$ROOT/scripts/sonar/tests"
@@ -19,8 +19,8 @@ if [[ ! -f "$ROOT/infrastructure/github/apply-alpha-scan-relevance.sh" ]]; then
 fi
 python3 "$ROOT/.github/scripts/tests/test_sonar_ioc_conditions.py"
 python3 "$ROOT/.github/scripts/tests/test_codeql_required_workflow.py"
-# Self-Hosted: test_ruleset_hardening.py covers Alpha's ruleset files under
-# infrastructure/github, which stay with Alpha.
+# Self-Hosted: test_ruleset_hardening.py covers the ruleset files under
+# infrastructure/github, which this checkout does not carry.
 python3 -m unittest discover -s "$ROOT/.github/scripts/tests" -p test_ci_scan_verdict.py
 python3 "$ROOT/.github/scripts/tests/test_scan_revision_binding.py"
 python3 "$ROOT/.github/scripts/tests/test_scan_revision_preflight.py"

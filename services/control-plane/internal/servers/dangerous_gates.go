@@ -28,6 +28,8 @@ import (
 // errMsgUpdateServerForbidden is UpdateServer's generic 403 body, unchanged.
 const errMsgUpdateServerForbidden = "insufficient permissions"
 
+var errOwnerOnlySetting = errors.New("owner only setting")
+
 // errUpdateServerForbidden is UpdateServer's ManageServer denial that no
 // inline factor would lift.
 var errUpdateServerForbidden = errors.New("servers: not permitted to update the server")
@@ -65,6 +67,13 @@ func (e *serverTagTierError) Error() string {
 	return "servers: server tags require Mach 2 or higher"
 }
 
+type serverUpdateResult struct {
+	server            models.Server
+	prevTag           servertag.RawTag
+	returnedTag       servertag.RawTag
+	mediaKeysToDelete []string
+}
+
 func resolveEffectiveServerTagTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -72,9 +81,9 @@ func resolveEffectiveServerTagTx(
 	parsed parsedServerTag,
 	serverTier string,
 	allowServerTag bool,
-) (parsedServerTag, error) {
-	if parsed.action != serverTagSet || allowServerTag {
-		return parsed, nil
+) (parsedServerTag, servertag.RawTag, error) {
+	if parsed.action == serverTagAbsent {
+		return parsed, servertag.RawTag{}, nil
 	}
 	var existingText, existingIcon, existingColor sql.NullString
 	err := tx.QueryRowContext(
@@ -83,15 +92,24 @@ func resolveEffectiveServerTagTx(
 		serverID,
 	).Scan(&existingText, &existingIcon, &existingColor)
 	if errors.Is(err, sql.ErrNoRows) {
-		return parsedServerTag{}, mfaenforce.ErrServerNotFound
+		return parsedServerTag{}, servertag.RawTag{}, mfaenforce.ErrServerNotFound
 	}
 	if err != nil {
-		return parsedServerTag{}, fmt.Errorf("read existing server tag: %w", err)
+		return parsedServerTag{}, servertag.RawTag{}, fmt.Errorf("read existing server tag: %w", err)
+	}
+	prevTag := servertag.RawTag{
+		ServerID: serverID,
+		Text:     existingText,
+		Icon:     existingIcon,
+		Color:    existingColor,
+	}
+	if parsed.action != serverTagSet || allowServerTag {
+		return parsed, prevTag, nil
 	}
 	if servertag.EqualNormalized(existingText, existingIcon, existingColor, parsed.tag) {
-		return parsedServerTag{action: serverTagAbsent}, nil
+		return parsedServerTag{action: serverTagAbsent}, prevTag, nil
 	}
-	return parsedServerTag{}, &serverTagTierError{currentTier: serverTier}
+	return parsedServerTag{}, servertag.RawTag{}, &serverTagTierError{currentTier: serverTier}
 }
 
 // updateServerGated runs UpdateServer's write in a gate transaction (#3454 §4):
@@ -101,12 +119,12 @@ func resolveEffectiveServerTagTx(
 // the server-tag tier/re-send check, then the UPDATE; after the commit, Settle.
 func (h *Handler) updateServerGated(
 	c *gin.Context, in serverUpdateInput,
-) (models.Server, servertag.RawTag, []string, error) {
+) (serverUpdateResult, error) {
 	ctx := c.Request.Context()
 	budget := stepup.DangerousActionBudget(h.redis)
 	charged, e := stepup.ChargeAttempt(ctx, budget, in.userID, in.req.MFACode)
 	if e != nil {
-		return models.Server{}, servertag.RawTag{}, nil, e
+		return serverUpdateResult{}, e
 	}
 	store := stepup.NewGraceStore(h.redis)
 	var grace stepup.GraceRead
@@ -115,9 +133,7 @@ func (h *Handler) updateServerGated(
 			stepup.DangerousActionGraceScope(in.serverUUID, int64(rbac.PermManageServer)))
 	}
 
-	server := models.Server{ID: in.serverID}
-	var returnedTag servertag.RawTag
-	var mediaKeysToDelete []string
+	result := serverUpdateResult{server: models.Server{ID: in.serverID}}
 	var outcome mfaenforce.Outcome
 	err := mfaenforce.WithGateTx(ctx, h.db, mfaenforce.GateSpec{
 		ServerID: in.serverID, ActorID: in.userID,
@@ -127,6 +143,18 @@ func (h *Handler) updateServerGated(
 		if err := h.authorizeManageServerTx(ctx, tx, in.serverID, in.userID); err != nil {
 			return err
 		}
+		if in.req.AllowRoleSubscriptionManagement != nil && g.OwnerID != in.userID {
+			var current bool
+			if err := tx.QueryRowContext(ctx,
+				`SELECT allow_role_subscription_management FROM servers WHERE id = $1`,
+				in.serverID,
+			).Scan(&current); err != nil {
+				return fmt.Errorf("read allow_role_subscription_management: %w", err)
+			}
+			if *in.req.AllowRoleSubscriptionManagement != current {
+				return errOwnerOnlySetting
+			}
+		}
 		var e *stepup.Error
 		outcome, e = mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
 			Verifier: h.mfaVerifier, ActorID: in.userID, Purpose: stepup.PurposeServerUpdate, Code: in.req.MFACode, Grace: grace,
@@ -134,7 +162,7 @@ func (h *Handler) updateServerGated(
 		if e != nil {
 			return e
 		}
-		effectiveTag, err := resolveEffectiveServerTagTx(ctx, tx, in.serverID, in.parsedTag, in.serverTier, in.allowServerTag)
+		effectiveTag, prevTag, err := resolveEffectiveServerTagTx(ctx, tx, in.serverID, in.parsedTag, in.serverTier, in.allowServerTag)
 		if err != nil {
 			return err
 		}
@@ -144,9 +172,9 @@ func (h *Handler) updateServerGated(
 
 		var tagText, tagIcon, tagColor sql.NullString
 		err = tx.QueryRowContext(ctx, updateServerSQL, args...).Scan(
-			&server.Name, &server.IconURL, &server.BannerURL, &server.OwnerID,
-			&server.AllowEmbeddedContent, &server.CreatedAt, &server.UpdatedAt,
-			&tagText, &tagIcon, &tagColor,
+			&result.server.Name, &result.server.IconURL, &result.server.BannerURL, &result.server.OwnerID,
+			&result.server.AllowEmbeddedContent, &result.server.CreatedAt, &result.server.UpdatedAt,
+			&tagText, &tagIcon, &tagColor, &result.server.AllowRoleSubscriptionManagement,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return mfaenforce.ErrServerNotFound // unreachable under the gate's lock; answered as a vanished server
@@ -154,8 +182,9 @@ func (h *Handler) updateServerGated(
 		if err != nil {
 			return fmt.Errorf("update server: %w", err)
 		}
-		mediaKeysToDelete = mediaKeys
-		returnedTag = servertag.RawTag{
+		result.prevTag = prevTag
+		result.mediaKeysToDelete = mediaKeys
+		result.returnedTag = servertag.RawTag{
 			ServerID: in.serverID,
 			Text:     tagText,
 			Icon:     tagIcon,
@@ -165,10 +194,10 @@ func (h *Handler) updateServerGated(
 	})
 	if err != nil {
 		h.refundBusyCharge(ctx, err, charged) // the transaction has rolled back
-		return models.Server{}, servertag.RawTag{}, nil, err
+		return serverUpdateResult{}, err
 	}
 	mfaenforce.Settle(ctx, h.log, outcome, budget, store, grace, in.userID)
-	return server, returnedTag, mediaKeysToDelete, nil
+	return result, nil
 }
 
 // authorizeManageServerTx is UpdateServer's ManageServer check under the gate's
@@ -191,6 +220,13 @@ func (h *Handler) authorizeManageServerTx(ctx context.Context, tx *sql.Tx, serve
 func (h *Handler) respondUpdateServerError(c *gin.Context, err error) {
 	if errors.Is(err, errUpdateServerForbidden) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgUpdateServerForbidden})
+		return
+	}
+	if errors.Is(err, errOwnerOnlySetting) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Only the server owner can change this setting",
+			"code":  "owner_only_setting",
+		})
 		return
 	}
 	var tierErr *serverTagTierError

@@ -97,7 +97,7 @@ jobs:
     name: SonarCloud
     if: ${{ github.ref == 'refs/heads/main' && (inputs.reusable-analysis || github.event_name == 'workflow_dispatch') }}
     environment: protected-sonar
-    # GitHub's standard public-repo runner has 4 vCPU, the size Alpha pins
+    # GitHub's standard public-repo runner has 4 vCPU, the size this project pins
     # (ADR-0013 §2: analysis is server-bound, so fewer cores buy nothing and
     # risk the cold-cache timeout).
     runs-on: ubuntu-24.04

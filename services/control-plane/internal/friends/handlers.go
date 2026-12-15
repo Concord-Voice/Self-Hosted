@@ -12,10 +12,13 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/invites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehook"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -47,6 +50,13 @@ type Handler struct {
 	// seatPair ends Wing seats a committed unfriend or block no longer
 	// supports. Nil when billing is not configured.
 	seatPair SeatPairNotifier
+	// serverTiers resolves server-axis tiers for filtering friends' worn server tags (#2477).
+	serverTiers entitlements.ServerTierResolver
+}
+
+// SetServerTierResolver wires the server-axis tier resolver for friend tag filtering (#2477).
+func (h *Handler) SetServerTierResolver(r entitlements.ServerTierResolver) {
+	h.serverTiers = r
 }
 
 // SeatPairNotifier is billing's post-commit seat hook, a func so friends does
@@ -195,28 +205,31 @@ func (h *Handler) respondPresenceTerminal(c *gin.Context, message string, err er
 
 // friendResponse represents a friend in API responses.
 type friendResponse struct {
-	ID          string  `json:"id"`
-	UserID      string  `json:"user_id"`
-	Username    string  `json:"username"`
-	DisplayName *string `json:"display_name,omitempty"`
-	AvatarURL   *string `json:"avatar_url,omitempty"`
-	ColorScheme *string `json:"color_scheme,omitempty"`
-	CreatedAt   string  `json:"created_at"`
+	ID          string            `json:"id"`
+	UserID      string            `json:"user_id"`
+	Username    string            `json:"username"`
+	DisplayName *string           `json:"display_name,omitempty"`
+	AvatarURL   *string           `json:"avatar_url,omitempty"`
+	ColorScheme *string           `json:"color_scheme,omitempty"`
+	ServerTag   *models.ServerTag `json:"server_tag,omitempty"`
+	CreatedAt   string            `json:"created_at"`
 }
 
 // friendRequestResponse represents a friend request in API responses.
 type friendRequestResponse struct {
-	ID              string  `json:"id"`
-	FromUserID      string  `json:"from_user_id"`
-	FromUsername    string  `json:"from_username"`
-	FromDisplayName *string `json:"from_display_name,omitempty"`
-	FromAvatarURL   *string `json:"from_avatar_url,omitempty"`
-	ToUserID        string  `json:"to_user_id"`
-	ToUsername      string  `json:"to_username"`
-	ToDisplayName   *string `json:"to_display_name,omitempty"`
-	ToAvatarURL     *string `json:"to_avatar_url,omitempty"`
-	Direction       string  `json:"direction"`
-	CreatedAt       string  `json:"created_at"`
+	ID              string            `json:"id"`
+	FromUserID      string            `json:"from_user_id"`
+	FromUsername    string            `json:"from_username"`
+	FromDisplayName *string           `json:"from_display_name,omitempty"`
+	FromAvatarURL   *string           `json:"from_avatar_url,omitempty"`
+	FromServerTag   *models.ServerTag `json:"from_server_tag,omitempty"`
+	ToUserID        string            `json:"to_user_id"`
+	ToUsername      string            `json:"to_username"`
+	ToDisplayName   *string           `json:"to_display_name,omitempty"`
+	ToAvatarURL     *string           `json:"to_avatar_url,omitempty"`
+	ToServerTag     *models.ServerTag `json:"to_server_tag,omitempty"`
+	Direction       string            `json:"direction"`
+	CreatedAt       string            `json:"created_at"`
 }
 
 // ListFriends returns the caller's accepted friendships with user details.
@@ -225,18 +238,23 @@ func (h *Handler) ListFriends(c *gin.Context) {
 	userID := c.GetString("user_id")
 
 	query := `
-		SELECT f.id, u.id, u.username, u.display_name, u.avatar_url, u.color_scheme, f.created_at
+		SELECT f.id, u.id, u.username, u.display_name, u.avatar_url, u.color_scheme, f.created_at,
+		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		FROM friendships f
 		INNER JOIN users u ON u.id = CASE
 			WHEN f.requester_id = $1 THEN f.addressee_id
 			ELSE f.requester_id
 		END
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
 		WHERE (f.requester_id = $1 OR f.addressee_id = $1)
 		  AND f.status = 'accepted'
 		ORDER BY u.username ASC
 	`
 
-	rows, err := h.db.Query(query, userID)
+	rows, err := h.db.QueryContext(c.Request.Context(), query, userID)
 	if err != nil {
 		h.log.Error("Failed to query friends", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch friends"})
@@ -245,18 +263,34 @@ func (h *Handler) ListFriends(c *gin.Context) {
 	defer func() { _ = rows.Close() }()
 
 	friends := []friendResponse{}
+	var rawTags []servertag.RawTag
 	for rows.Next() {
 		var f friendResponse
-		if err := rows.Scan(&f.ID, &f.UserID, &f.Username, &f.DisplayName, &f.AvatarURL, &f.ColorScheme, &f.CreatedAt); err != nil {
+		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
+		if err := rows.Scan(
+			&f.ID, &f.UserID, &f.Username, &f.DisplayName, &f.AvatarURL, &f.ColorScheme, &f.CreatedAt,
+			&badgeServerID, &tagText, &tagIcon, &tagColor,
+		); err != nil {
 			h.log.Error("Failed to scan friend", "error", err)
 			continue
 		}
 		friends = append(friends, f)
+		rawTags = append(rawTags, servertag.RawTag{
+			ServerID: badgeServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		h.log.Error("Error iterating friends", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch friends"})
 		return
+	}
+
+	filteredTags := servertag.BatchFilterForDisplay(c.Request.Context(), h.serverTiers, rawTags)
+	for i := range friends {
+		friends[i].ServerTag = filteredTags[i]
 	}
 
 	c.JSON(http.StatusOK, gin.H{"friends": friends})
@@ -272,16 +306,26 @@ func (h *Handler) ListRequests(c *gin.Context) {
 		       req.id, req.username, req.display_name, req.avatar_url,
 		       addr.id, addr.username, addr.display_name, addr.avatar_url,
 		       CASE WHEN f.requester_id = $1 THEN 'sent' ELSE 'received' END AS direction,
-		       f.created_at
+		       f.created_at,
+		       sm_req.server_id, s_req.tag_text, s_req.tag_icon, s_req.tag_color,
+		       sm_addr.server_id, s_addr.tag_text, s_addr.tag_icon, s_addr.tag_color
 		FROM friendships f
 		INNER JOIN users req ON req.id = f.requester_id
 		INNER JOIN users addr ON addr.id = f.addressee_id
+		LEFT JOIN server_members sm_req
+			ON sm_req.server_id = req.badge_server_id AND sm_req.user_id = req.id
+		LEFT JOIN servers s_req
+			ON s_req.id = sm_req.server_id
+		LEFT JOIN server_members sm_addr
+			ON sm_addr.server_id = addr.badge_server_id AND sm_addr.user_id = addr.id
+		LEFT JOIN servers s_addr
+			ON s_addr.id = sm_addr.server_id
 		WHERE (f.requester_id = $1 OR f.addressee_id = $1)
 		  AND f.status = 'pending'
 		ORDER BY f.created_at DESC
 	`
 
-	rows, err := h.db.Query(query, userID)
+	rows, err := h.db.QueryContext(c.Request.Context(), query, userID)
 	if err != nil {
 		h.log.Error("Failed to query friend requests", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch friend requests"})
@@ -290,23 +334,38 @@ func (h *Handler) ListRequests(c *gin.Context) {
 	defer func() { _ = rows.Close() }()
 
 	requests := []friendRequestResponse{}
+	var rawTags []servertag.RawTag
 	for rows.Next() {
 		var r friendRequestResponse
+		var fromBadgeServerID, fromTagText, fromTagIcon, fromTagColor sql.NullString
+		var toBadgeServerID, toTagText, toTagIcon, toTagColor sql.NullString
 		if err := rows.Scan(
 			&r.ID,
 			&r.FromUserID, &r.FromUsername, &r.FromDisplayName, &r.FromAvatarURL,
 			&r.ToUserID, &r.ToUsername, &r.ToDisplayName, &r.ToAvatarURL,
 			&r.Direction, &r.CreatedAt,
+			&fromBadgeServerID, &fromTagText, &fromTagIcon, &fromTagColor,
+			&toBadgeServerID, &toTagText, &toTagIcon, &toTagColor,
 		); err != nil {
 			h.log.Error("Failed to scan friend request", "error", err)
 			continue
 		}
 		requests = append(requests, r)
+		rawTags = append(rawTags,
+			servertag.RawTag{ServerID: fromBadgeServerID.String, Text: fromTagText, Icon: fromTagIcon, Color: fromTagColor},
+			servertag.RawTag{ServerID: toBadgeServerID.String, Text: toTagText, Icon: toTagIcon, Color: toTagColor},
+		)
 	}
 	if err := rows.Err(); err != nil {
 		h.log.Error("Error iterating friend requests", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch friend requests"})
 		return
+	}
+
+	filteredTags := servertag.BatchFilterForDisplay(c.Request.Context(), h.serverTiers, rawTags)
+	for i := range requests {
+		requests[i].FromServerTag = filteredTags[i*2]
+		requests[i].ToServerTag = filteredTags[i*2+1]
 	}
 
 	c.JSON(http.StatusOK, gin.H{"requests": requests})

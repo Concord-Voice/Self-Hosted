@@ -694,16 +694,28 @@ paths:
                   enum: [text, whatsapp]
       responses:
         '202':
-          description: Delivery accepted. The server does not disclose an operation or provider identifier, destination, or proof material.
+          description: Delivery accepted. The server does not disclose an operation or provider identifier, destination, or proof material. `resend_exhausted` takes precedence over `retry_after`; an already delivered code remains eligible for verification until `expires_at`.
           content:
             application/json:
               schema:
                 type: object
-                required: [sent]
+                additionalProperties: false
+                required: [sent, retry_after, expires_at, resend_exhausted]
                 properties:
                   sent:
                     type: boolean
                     enum: [true]
+                  retry_after:
+                    type: string
+                    format: date-time
+                    description: UTC deadline for another send. When resend_exhausted is true, this equals expires_at.
+                  expires_at:
+                    type: string
+                    format: date-time
+                    description: UTC deadline for verification under this challenge-bound delivery operation.
+                  resend_exhausted:
+                    type: boolean
+                    description: True when no further sends are available. It does not invalidate a delivered code.
         '400':
           description: Malformed request, unsupported route, or a route refused by the current challenge binding
           content:
@@ -725,7 +737,13 @@ paths:
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
         '429':
-          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After.
+          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After. A rate-limit response never extends the accepted delivery operation or authorizes an immediate retry.
+          headers:
+            Retry-After:
+              description: Seconds from receipt. Wait until the later of this delay and the retry_after deadline from the last accepted send.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
@@ -836,6 +854,43 @@ paths:
                     mfa_required:
                       type: boolean
                       enum: [true]
+                - type: object
+                  description: Partial recovery proof accepted with the remaining methods requested by `include_remaining_methods`.
+                  additionalProperties: false
+                  required: [verified, purpose, mfa_required, methods]
+                  oneOf:
+                  - required: [phone_mfa]
+                    properties:
+                      methods:
+                        maxItems: 1
+                        items:
+                          enum: [sms]
+                  - not:
+                      required: [phone_mfa]
+                    properties:
+                      methods:
+                        items:
+                          enum: [totp, webauthn]
+                  properties:
+                    verified:
+                      type: boolean
+                      enum: [true]
+                    purpose:
+                      type: string
+                      enum: [recovery_challenge]
+                    mfa_required:
+                      type: boolean
+                      enum: [true]
+                    methods:
+                      type: array
+                      minItems: 1
+                      uniqueItems: true
+                      description: Remaining proof choices. For WebAuthn reuse the options on the original challenge.
+                      items:
+                        type: string
+                        enum: [totp, webauthn, sms]
+                    phone_mfa:
+                      $ref: '#/components/schemas/PhoneMFAChallengeOffer'
                 - type: object
                   description: Recovery completion (purpose = recovery_challenge)
                   required:
@@ -1484,6 +1539,8 @@ paths:
                             type: string
                             minLength: 1
                             maxLength: 253
+                  phone_mfa:
+                    $ref: '#/components/schemas/PhoneMFAChallengeOffer'
                   recovery_token:
                     type: string
                   has_recovery_key:
@@ -2104,6 +2161,8 @@ paths:
                       type: string
                     webauthn_options:
                       type: object
+                    phone_mfa:
+                      $ref: '#/components/schemas/PhoneMFAChallengeOffer'
           headers:
             Set-Cookie:
               description: HttpOnly refresh token cookie, session branch only
@@ -2362,6 +2421,8 @@ paths:
                       - webauthn
                       description: Advisory. The factor to preselect among methods (most recently used, then the
                         strongest). Omitted when none applies or when the read fails.
+                    phone_mfa:
+                      $ref: '#/components/schemas/PhoneMFAChallengeOffer'
                 - type: object
                   description: Verified email matches an existing account
                   properties:
@@ -11415,7 +11476,7 @@ paths:
                 type: object
                 properties:
                   message:
-                    $ref: '#/components/schemas/Message'
+                    $ref: '#/components/schemas/SentMessage'
         '400':
           description: Validation error or E2EE enforcement failure.
             A key_version above the channel's newest issued epoch is refused with
@@ -15287,6 +15348,11 @@ paths:
             lacks `AllowServerTag` (`code: "server_tag_mach2"`, `required_tier: "mach2"`,
             `current_tier`). Clearing `server_tag` to `null` or re-sending the already-stored tag is
             still allowed on a downgraded server.
+
+
+            The same status also refuses changing `allow_role_subscription_management` when the
+            caller is not the server owner (`code: "owner_only_setting"`). Re-sending the already-stored
+            boolean value is allowed.
           content:
             application/json:
               schema:
@@ -19556,12 +19622,26 @@ paths:
           description: >-
             Validation error. A new inline `data:image/` avatar or banner returns
             `code: inline_profile_image_unsupported` with a message that names the upload route.
-            The refusal rolls back the whole request, so no other field in it is applied.
+            An invalid `badge_server_id` returns `code: invalid_badge_server_id`, and selecting a
+            server with no configured tag returns `code: server_has_no_tag`. The refusal rolls back
+            the whole request, so no other field in it is applied.
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/InlineProfileImageError'
+                - $ref: '#/components/schemas/UserBadgeBadRequestError'
+                - $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            Badge server not permitted: `code: not_server_member` when the caller is not a member of
+            `badge_server_id` (or the server does not exist — identical response to prevent server-ID
+            probing), or `code: server_tag_unavailable` when the server's tier lacks `AllowServerTag`.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/UserBadgeForbiddenError'
                 - $ref: '#/components/schemas/Error'
         '409':
           description: Username already taken
@@ -21449,8 +21529,13 @@ paths:
 
         | `subscribed` | `channel_id` | Channel subscription confirmed |
 
-        | `message` | `id`, `channel_id`, `user_id`, `username`, `display_name`, `avatar_url`, `content`,
-        `key_version`, `created_at` | New message |
+        | `message` | `id`, `channel_id`, `user_id`, `username`, `display_name`, `avatar_url`,
+        `server_tag` (optional), `content`, `key_version`, `created_at` | New channel message (includes
+        optional `server_tag` when the sender wears an entitled server tag) |
+
+        | `dm_message` | `id`, `conversation_id`, `user_id`, `username`, `display_name`, `avatar_url`,
+        `server_tag` (optional), `content`, `key_version`, `created_at` | New DM message (includes
+        optional `server_tag` when the sender wears an entitled server tag) |
 
         | `message_ack` | `nonce`, `id`, `channel_id`, `created_at` | Message persisted (sent to author)
         |
@@ -21475,7 +21560,7 @@ paths:
 
         | `unread_notify` | `channel_id`, `server_id` | Unread notification |
 
-        | `profile_updated` | `user_id`, `username`, `display_name`, `avatar_url`, `header_image_url`, `color_scheme` | Profile changed; delivered to the owner and accepted friends, shared-server peers and current DM co-participants unless either account blocked the other |
+        | `profile_updated` | `user_id`, `username`, `display_name`, `avatar_url`, `header_image_url`, `color_scheme`, `server_tag`, `badge_server_id` (self-only) | Profile changed (including server-tag badge updates, clears, revocations, or edits); delivered to the owner and accepted friends, shared-server peers and current DM co-participants unless either account blocked the other. `badge_server_id` (UUID or `null`) is included only on self-targeted frames and is never emitted to peers |
 
         | `preferences_updated` | `version` | Preferences sync trigger |
 
@@ -21497,7 +21582,10 @@ paths:
         projection on this connection. |
 
         | `server_updated` | `server_id`, `name`, `icon_url`, `banner_url`, `allow_embedded_content`,
-        `server_tag` | Server modified |
+        `allow_role_subscription_management`, `server_tag` | Server modified |
+
+        | `server_tier_changed` | `server_id`, `tier`, `previous_tier` | Sent to clients subscribed to the
+        server when its Mach subscription tier changes |
 
         | `server_deleted` | `server_id` | Server deleted |
 
@@ -21517,8 +21605,8 @@ paths:
 
         | `channel_deleted` | `channel_id`, `server_id` | Channel deleted |
 
-        | `member_joined` | `server_id`, `user_id`, `username`, `display_name`, `avatar_url`, `role` |
-        New member |
+        | `member_joined` | `server_id`, `user_id`, `username`, `display_name`, `avatar_url`, `role`,
+        `server_tag` (optional) | New member |
 
         | `member_removed` | `server_id`, `user_id` | Member left/kicked |
 
@@ -23820,6 +23908,42 @@ components:
       - code
       - required_tier
       - current_tier
+    UserBadgeBadRequestError:
+      type: object
+      additionalProperties: false
+      description: >-
+        Returned by PATCH /users/me when `badge_server_id` is malformed or references a server
+        that does not currently have a configured server tag.
+      properties:
+        error:
+          type: string
+          example: Selected server has no configured tag
+        code:
+          type: string
+          enum:
+          - invalid_badge_server_id
+          - server_has_no_tag
+      required:
+      - error
+      - code
+    UserBadgeForbiddenError:
+      type: object
+      additionalProperties: false
+      description: >-
+        Returned by PATCH /users/me when the caller cannot wear `badge_server_id` because they are
+        not a member (or the server does not exist) or the server's tier lacks `AllowServerTag`.
+      properties:
+        error:
+          type: string
+          example: You are not a member of that server
+        code:
+          type: string
+          enum:
+          - not_server_member
+          - server_tag_unavailable
+      required:
+      - error
+      - code
     ActivityHistoryRequiredConsent:
       type: object
       additionalProperties: false
@@ -24475,6 +24599,14 @@ components:
             type: string
           maxItems: 5
           description: HTTP(S) URLs, max 500 chars each
+        badge_server_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >-
+            Tri-state opt-in server tag badge selector. Omit to leave unchanged, set to `null` to
+            clear the worn badge, or provide a server UUID the caller belongs to whose tier grants
+            `AllowServerTag` and has a configured tag.
     ChangePasswordRequest:
       type: object
       required:
@@ -24750,6 +24882,15 @@ components:
             Optional tri-state server tag update. Omit to leave unchanged, send `null` to clear
             (allowed at any tier), or send `{text, icon, color}` to set/update (requires Mach 2+
             or self-hosted; re-sending the stored normalized tag on a downgraded server is a no-op).
+        allow_embedded_content:
+          type: boolean
+          description: Optional update to whether link previews and embedded media may render.
+        allow_role_subscription_management:
+          type: boolean
+          description: >-
+            Optional owner-only toggle controlling whether members with `manage_subscription`
+            may set up a server subscription. Non-owners receive `403 owner_only_setting` when
+            changing the stored value.
         mfa_code:
           $ref: '#/components/schemas/DangerousActionMFACode'
     ExpirationRequest:
@@ -25263,6 +25404,23 @@ components:
           type: array
           items:
             type: string
+        badge_server_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >-
+            Self-only raw server ID whose tag the user opted to wear (`null` when none, and `null` on
+            `/auth/login` or `/auth/mfa/verify` responses until hydrated by `GET /users/me`). Preserved
+            while a server is downgraded below Mach 2 so clients can display a paused state and clear
+            option; never exposed on peer surfaces.
+        server_tag:
+          allOf:
+          - $ref: '#/components/schemas/ServerTag'
+          nullable: true
+          description: >-
+            Active server tag worn by the user (`null` when unset, not a member, the server's tier
+            lacks `AllowServerTag`, or on `/auth/login` and `/auth/mfa/verify` until hydrated by
+            `GET /users/me`).
         email_verified:
           type: boolean
         age_verified:
@@ -25396,6 +25554,11 @@ components:
           description: >-
             Whether link previews and embedded media may render in this
             server's channels.
+        allow_role_subscription_management:
+          type: boolean
+          description: >-
+            Whether members with `manage_subscription` may set up a server
+            subscription (owner-only toggle, defaults to false).
         server_tier:
           $ref: '#/components/schemas/ServerTier'
         server_tag:
@@ -25531,6 +25694,14 @@ components:
           format: date-time
           nullable: true
           description: Server-stamped expiry time; eligible rows are removed by the bounded five-minute expiry worker after startup preflight.
+    SentMessage:
+      allOf:
+      - $ref: '#/components/schemas/Message'
+      - type: object
+        properties:
+          server_tag:
+            $ref: '#/components/schemas/ServerTag'
+            description: Active server tag worn by the author; omitted when unset or suppressed by tier/membership.
     MessageWithUser:
       allOf:
       - $ref: '#/components/schemas/Message'
@@ -25544,6 +25715,9 @@ components:
           avatar_url:
             type: string
             nullable: true
+          server_tag:
+            $ref: '#/components/schemas/ServerTag'
+            description: Active server tag worn by the author; omitted when unset, suppressed, or on bulk search backfill.
           attachments:
             type: array
             description: Present only when the message has file attachments.
@@ -25616,6 +25790,9 @@ components:
         avatar_url:
           type: string
           nullable: true
+        server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the member; omitted when unset or suppressed.
         role:
           type: string
           enum:
@@ -26004,6 +26181,9 @@ components:
               color_scheme:
                 type: string
                 nullable: true
+              server_tag:
+                $ref: '#/components/schemas/ServerTag'
+                description: Active server tag worn by the participant; omitted when unset or suppressed.
               role:
                 type: string
                 enum:
@@ -26168,6 +26348,9 @@ components:
         avatar_url:
           type: string
           nullable: true
+        server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the author; omitted when unset or suppressed.
         attachments:
           type: array
           description: Present only when the message has file attachments
@@ -26306,6 +26489,9 @@ components:
         avatar_url:
           type: string
           nullable: true
+        server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the friend; omitted when unset or suppressed.
         created_at:
           type: string
           format: date-time
@@ -26326,6 +26512,9 @@ components:
         from_avatar_url:
           type: string
           nullable: true
+        from_server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the sender; omitted when unset or suppressed.
         to_user_id:
           type: string
           format: uuid
@@ -26337,6 +26526,9 @@ components:
         to_avatar_url:
           type: string
           nullable: true
+        to_server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the recipient; omitted when unset or suppressed.
         direction:
           type: string
           enum:
@@ -26805,6 +26997,9 @@ components:
           type: array
           items:
             type: string
+        server_tag:
+          $ref: '#/components/schemas/ServerTag'
+          description: Active server tag worn by the user (omits `server_id` and `badge_server_id`); omitted when unset or suppressed.
         created_at:
           type: string
           format: date-time
@@ -26886,6 +27081,9 @@ components:
         assertion:
           type: object
           description: WebAuthn assertion JSON — required for the webauthn method
+        include_remaining_methods:
+          type: boolean
+          description: Optional for recovery_challenge only. When true, a partial recovery response includes the remaining answerable methods. It does not alter recovery authority or the challenge lifetime.
     RecoveryResetPasswordRequest:
       type: object
       required:
@@ -27365,6 +27563,8 @@ components:
         webauthn_options:
           type: object
           description: PublicKeyCredentialRequestOptions, present when webauthn is in methods.
+        phone_mfa:
+          $ref: '#/components/schemas/PhoneMFAChallengeOffer'
         default_method:
           type: string
           enum:
@@ -27372,6 +27572,24 @@ components:
           - webauthn
           description: Advisory. The factor to preselect among methods (most recently used, then the strongest). Omitted
             when none applies or when the read fails; it never decides whether a challenge is issued.
+    PhoneMFAChallengeOffer:
+      type: object
+      additionalProperties: false
+      required: [masked_destination, routes]
+      description: Challenge-specific phone delivery choices. Omitted when phone cannot answer this challenge.
+      properties:
+        masked_destination:
+          type: string
+          pattern: '^\+\*{4,11}\d{4}$'
+          description: Server-masked E.164 destination for the currently eligible phone factor.
+        routes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+            enum: [text, whatsapp]
+          description: Current consented routes that the server will recheck before delivery.
     PhoneMFAEnrollmentUnavailable:
       allOf:
       - $ref: '#/components/schemas/Error'

@@ -260,10 +260,10 @@ func TestOldestOpenInvoice_EqualFinalizedAtPicksLowerID(t *testing.T) {
 
 func TestCheckout_PendingSettlementReadFailsAnswers503(t *testing.T) {
 	env, user := invoiceDueEnv(t, "cus_rf")
-	_, err := env.DB.Exec(`ALTER TABLE billing_grace_settlements RENAME TO billing_grace_settlements_hidden`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE billing_grace_settlements RENAME TO billing_grace_settlements_hidden`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := env.DB.Exec(`ALTER TABLE billing_grace_settlements_hidden RENAME TO billing_grace_settlements`)
+		_, err := ownerPool(t).Exec(`ALTER TABLE billing_grace_settlements_hidden RENAME TO billing_grace_settlements`)
 		require.NoError(t, err)
 	})
 
@@ -280,14 +280,14 @@ func TestErasureOutbox_GraceDeleteFailureKeepsErasureRow(t *testing.T) {
 	fake.seedCustomer("cus_ed")
 	enqueueOutbox(t, env.DB, "cus_ed")
 	enqueueGrace(t, env.DB, "sub_ed", "cus_ed")
-	_, err := env.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_refuse_grace_delete() RETURNS trigger LANGUAGE plpgsql AS
 		$$ BEGIN RAISE EXCEPTION 'refused'; END $$;
 		CREATE TRIGGER test_refuse_grace_delete BEFORE DELETE ON billing_grace_settlements
 		FOR EACH ROW EXECUTE FUNCTION test_refuse_grace_delete();`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := env.DB.Exec(`DROP TRIGGER test_refuse_grace_delete ON billing_grace_settlements;
+		_, err := ownerPool(t).Exec(`DROP TRIGGER test_refuse_grace_delete ON billing_grace_settlements;
 			DROP FUNCTION test_refuse_grace_delete();`)
 		require.NoError(t, err)
 	})

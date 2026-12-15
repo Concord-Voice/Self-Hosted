@@ -26,6 +26,12 @@ source "$SCRIPT_DIR/selfhost-storage.sh" || {
   printf '%s\n' 'installer: storage helper unavailable' >&2
   return 1 2>/dev/null || exit 1
 }
+# The environment-file writer rules and the database-secrets helpers (#220).
+# shellcheck source=infrastructure/deploy/selfhost-db-roles.sh disable=SC2317 # exit is reached when executed
+source "$SCRIPT_DIR/selfhost-db-roles.sh" || {
+  printf '%s\n' 'installer: database roles helper unavailable' >&2
+  return 1 2>/dev/null || exit 1
+}
 readonly INSTALLER_ANSWER_KEYS=(
   CFG_DOMAIN CFG_TLS_MODE CFG_TURN_REALM CFG_PUBLIC_IP CFG_CLIENT_IP_MODE CFG_CLOUDFLARE_AOP_CA
   CFG_SMTP_HOST CFG_SMTP_PORT CFG_SMTP_USER CFG_SMTP_PASS CFG_SMTP_FROM
@@ -843,8 +849,11 @@ except (UnicodeError, ValueError):
   printf '"%s"' "$encoded"
 }
 
-# write_env_file — stage checked values at 0600, publish without replacement.
+# write_env_file — stage checked values at 0600, publish without replacement,
+# with the writer rules selfhost-db-roles.sh init-secrets shares (selfhost_env_*).
 # Logs var NAMES only, never values (observability rule — no secret values to stdout/log).
+# The owner password is not written here (#220): .env holds the fixed marker,
+# and root's init-secrets puts the real one in the 0400 secret files.
 write_env_file() (
   # A subshell scopes cleanup traps and umask to this writer.
   validate_collected_config || return 1
@@ -853,14 +862,10 @@ write_env_file() (
     printf '%s\n' 'installer: environment publication refused' >&2
     return 1
   fi
-  local env_dir env_in_git=no
-  env_dir="$(dirname "$ENV_OUT")" || return 1
-  if git -C "$env_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    env_in_git=yes
-    if ! git -C "$env_dir" check-ignore -q "$ENV_OUT"; then
-      printf '%s\n' 'installer: environment destination is not gitignored' >&2
-      return 1
-    fi
+  # Checked before any secret is generated; selfhost_env_stage checks it again.
+  if ! selfhost_env_ignored "$ENV_OUT"; then
+    printf '%s\n' 'installer: environment destination is not gitignored' >&2
+    return 1
   fi
   local feedback_repo feedback_pat disabled_token
   if [[ "${CFG_FEEDBACK_ENABLED:-no}" == yes ]]; then
@@ -871,8 +876,8 @@ write_env_file() (
     disabled_token="$(gen_secret)" || return 1
     feedback_pat="disabled-$disabled_token"
   fi
-  local postgres_password redis_password jwt_secret mfa_key turn_secret minio_password
-  postgres_password="$(gen_secret)" || return 1
+  local postgres_app_password redis_password jwt_secret mfa_key turn_secret minio_password
+  postgres_app_password="$(gen_secret)" || return 1
   redis_password="$(gen_secret)" || return 1
   jwt_secret="$(gen_secret)" || return 1
   mfa_key="$(gen_hex_key)" || return 1
@@ -912,7 +917,8 @@ write_env_file() (
     ENVIRONMENT=production INSTANCE_TYPE=self-hosted
     "SELFHOST_STORAGE_MODE=$CFG_STORAGE_MODE" "DOMAIN=$domain" "PUBLIC_IP=$public_ip"
     "COTURN_CERTS_DIR=$coturn_certs"
-    "POSTGRES_PASSWORD=$postgres_password" "REDIS_PASSWORD=$redis_password"
+    "POSTGRES_PASSWORD=$SELFHOST_DB_ROLES_MARKER" "POSTGRES_APP_PASSWORD=$postgres_app_password"
+    "REDIS_PASSWORD=$redis_password"
     "JWT_SECRET=$jwt_secret" "MFA_ENCRYPTION_KEY=$mfa_key" "TURN_SECRET=$turn_secret"
     "TURN_REALM=$realm" MINIO_ROOT_USER=concord "MINIO_ROOT_PASSWORD=$minio_password"
     MINIO_BUCKET=concord-media "TRUSTED_PROXY_CIDRS=$cidrs" "TRUSTED_PROXIES=$cidrs"
@@ -932,22 +938,12 @@ write_env_file() (
   local staged_env=''
   trap 'if [[ -n "$staged_env" ]] && ! rm -f -- "$staged_env" 2>/dev/null; then printf "%s\n" "installer: staging cleanup failed" >&2; exit 1; fi' EXIT
   trap 'exit 1' HUP INT TERM
-  staged_env="$(umask 077; mktemp "${ENV_OUT}.new.XXXXXX.env")" || return 1
-  if [[ "$env_in_git" == yes ]] && ! git -C "$env_dir" check-ignore -q "$staged_env"; then
-    printf '%s\n' 'installer: environment staging is not gitignored' >&2
-    return 1
-  fi
-  chmod 600 "$staged_env" || return 1
+  staged_env="$(selfhost_env_stage "$ENV_OUT")" || return 1
   if ! printf '%s\n' "${lines[@]}" >"$staged_env"; then
     printf '%s\n' 'installer: environment staging failed' >&2
     return 1
   fi
-  # -T refuses existing directories and symlinks to directories as well.
-  if ! ln -T -- "$staged_env" "$ENV_OUT" 2>/dev/null; then
-    printf '%s\n' 'installer: environment publication refused' >&2
-    return 1
-  fi
-  rm -f -- "$staged_env" || return 1
+  selfhost_env_publish_new "$staged_env" "$ENV_OUT" || return 1
   staged_env=''
   printf '%s\n' 'installer: wrote environment (mode 0600)'
 )
@@ -1062,9 +1058,10 @@ print_summary() {
   # Paste-safe paths (#3561): shq output reaches the terminal byte-for-byte
   # through a heredoc. echo -e re-read it, so a backslash in the checkout path
   # vanished and the pasted command named a different file.
-  local nginx_q boundary_q
+  local nginx_q boundary_q db_secrets_cmd
   nginx_q="$(shq "$NGINX_OUT")"
   boundary_q="$(shq "$SCRIPT_DIR/selfhost-security-event-logging.sh")"
+  db_secrets_cmd="$(selfhost_db_roles_init_cmd)" || return 1
   if [[ "${CFG_STORAGE_MODE:-bundled}" == byo-s3 ]]; then
     printf '%s\n' 'Install configured. External storage has not been checked. The control-plane checks it when the stack starts.' || return 1
   fi
@@ -1091,8 +1088,12 @@ print_summary() {
   4. Prepare the security-event log boundary (root, once per host; safe to re-run):
        sudo $boundary_q security-event-logging
      'up' refuses until it exists: the control-plane cannot start without its log stream.
-  5. Start the stack:  ./infrastructure/deploy/concord-selfhost up
-  6. Check health:     ./infrastructure/deploy/concord-selfhost health
+  5. Prepare the database secrets (root, once per host; safe to re-run):
+       $db_secrets_cmd
+     It writes the database owner password to 0400 files under /etc/concord-db/secrets.
+     'up' refuses until they exist. .env holds only a marker for that password.
+  6. Start the stack:  ./infrastructure/deploy/concord-selfhost up
+  7. Check health:     ./infrastructure/deploy/concord-selfhost health
 EOF
 }
 
@@ -1115,6 +1116,7 @@ main() {
     *) printf '%s\n' 'installer: unknown argument' >&2; usage >&2; return 2 ;;
   esac
   selfhost_storage_assert_fresh "$PROJECT_ROOT" early || return 1
+  selfhost_db_roles_assert_fresh || return 1
   if [[ "${1:-}" == --env-file ]]; then
     load_answers "$2" || return $?
   else
@@ -1123,6 +1125,7 @@ main() {
   validate_collected_config || return $?
   run_preflight || return $?
   selfhost_storage_assert_fresh "$PROJECT_ROOT" final || return 1
+  selfhost_db_roles_assert_fresh || return 1
   print_storage_review || return $?
   render_nginx || return $?
   write_env_file || return $?

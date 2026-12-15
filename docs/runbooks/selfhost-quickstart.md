@@ -38,6 +38,14 @@ cd concord-selfhost-0.4.0
 
 After preflight passes, run `./infrastructure/deploy/install-selfhost.sh` for the interactive setup. The protected run used `./infrastructure/deploy/install-selfhost.sh --env-file /path/to/answers.env` with a mode-0600 answer file, local TLS and bundled storage. Use your own values for the hostname, network and configuration. The installer prints certificate, nginx and security-event logging setup. Complete those steps before startup and keep the self-signed TLS mode on a trusted local network.
 
+The control plane connects to the database as a runtime role that cannot change the schema. A one-shot container runs the migrations as the database owner before each control-plane start. The owner password is not in `.env`: it is kept in two 0400 files under `/etc/concord-db/secrets`, owned by the postgres and control-plane container users. The installer runs as your user and cannot create those files, so it prints one root command for them. Run it once before the first `up`. It is safe to run again: a second run keeps the existing files and changes nothing.
+
+```sh
+sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets
+```
+
+`up` refuses to start anything until the files exist, and prints the same command. Keep `/etc/concord-db/secrets` in your host backup. If it is lost while the database volume is kept, the command writes a new owner password that the existing database does not accept, and the migration step fails to log in.
+
 ```sh
 ./infrastructure/deploy/concord-selfhost up
 ./infrastructure/deploy/concord-selfhost health
@@ -68,6 +76,18 @@ Review the port list printed by the packaged installer against the host firewall
 
 The installer prints UFW commands for the nginx host ports and the selected TURN and media ports. On IPv4, Docker's published-port rules run before UFW. Check the Docker publication and provider rules as well as UFW.
 
+### Reserve the media and TURN ports
+
+The media plane publishes UDP 40000-41999, and TURN relays use UDP 49152-49252. Both ranges are inside the default Linux range for automatic local ports (32768-60999). If an outgoing connection on the host takes one of these ports first, the media plane or TURN cannot bind it and fails to start. Reserve the two ranges before the first `up`:
+
+```bash
+echo 'net.ipv4.ip_local_reserved_ports = 40000-41999,49152-49252' | sudo tee /etc/sysctl.d/90-concord-ports.conf
+sudo sysctl --system
+cat /proc/sys/net/ipv4/ip_local_reserved_ports
+```
+
+The last command must show both ranges. If the host already reserves other ports, add them to the same line, because this setting replaces the whole list.
+
 ## Verify your exposure
 
 Before public use, check the intended DNS records and permitted and forbidden listeners from a separate network. Use the [manual public-host checklist](selfhost-public-acceptance.md#manual-public-host-lane) for the external checks.
@@ -76,9 +96,22 @@ Before public use, check the intended DNS records and permitted and forbidden li
 
 The acceptance run used bundled storage. If you choose your own S3-compatible storage, verify connectivity and your storage backup and recovery separately.
 
+## If a start fails partway
+
+If `up` fails before the media plane finishes starting, the media plane can be left stopped or restarting. Then `stop` and a second `up` refuse with "media-plane lacks its exact retired association" or "media-plane has no retirement route". This guard protects voice enforcement, so do not work around it. Remove the containers, fix the cause (often the [port reservation](#reserve-the-media-and-turn-ports)), then start again:
+
+```bash
+./infrastructure/deploy/concord-selfhost down
+./infrastructure/deploy/concord-selfhost up
+```
+
+`down` keeps your volumes, so no data is lost.
+
 ## Updating
 
 The migration-bearing update from v0.3.0 and its paired backup and restore are unverified. Keep the existing deployment in place while you rehearse the exact version pair on a disposable host. See [self-host archive update and recovery](selfhost-archive-update.md) for the rehearsal procedure. The `concord-selfhost update --to` command applies to Git checkouts.
+
+The update that adds the split database roles (migrations 000229-000230) needs one root step. Before it, keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After you install the new release, `up` refuses and prints `sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets`. That command copies `.env` byte for byte to `.env.pre-db-roles`, moves the current owner password into the secret files, writes the fixed value `owner-password-in-secret-file` in its place and adds a new `POSTGRES_APP_PASSWORD`. The database owner password does not change. Then run `up` again. Keep `.env.pre-db-roles` (mode 0600) while you might roll back or restore a backup taken before the update, and delete it after that. On the updated release, run restore as root: `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`. Restore reads the owner password from the secret file itself. A restore that does not run as root changes nothing and prints that line. Restore accepts only a backup taken by the same release; to restore a backup taken before the update, roll back first. For the checks and the rollback steps, see [Migrations 000229-000230](selfhost-backup-restore.md#migrations-000229-000230-database-roles).
 
 ### Trusted proxy gateway provenance
 

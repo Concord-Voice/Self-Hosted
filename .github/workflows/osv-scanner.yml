@@ -16,7 +16,7 @@
 name: OSV-Scanner
 
 # The standalone PR trigger preserves the native Code Scanning configuration
-# expected by the Alpha scanner rule. The protected workflow_call independently
+# expected by the scanner rule. The protected workflow_call independently
 # supplies the trusted required-workflow verdict (ADR-0018).
 on:
   workflow_call:

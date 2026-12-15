@@ -314,5 +314,5 @@ TURNS (`5349/tcp`). Legacy TLS 1.2-only probes and clients are intentionally rej
   govern it on IPv4. See the quickstart's
   [Firewall (UFW)](selfhost-quickstart.md#firewall-ufw) section.
 
-See `.claude/rules/deployment.md` (in Concord-Voice-Alpha) (cert-writer surface) and the design spec
+See `.claude/rules/deployment.md` (not in this repository) (cert-writer surface) and the design spec
 `docs/superpowers/specs/2026-06-27-1617-selfhost-tls-cert-provisioning-design.md`.

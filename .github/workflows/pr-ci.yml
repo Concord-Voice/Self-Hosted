@@ -2,10 +2,10 @@ name: PR CI
 
 # PR-time CI orchestrator (#919 §5.2). Calls build.yml via workflow_call to
 # run the PR-time suite. The live org baseline ruleset (17153062) requires
-# Gitar and SonarCloud Code Analysis; the live Alpha ruleset (17541948)
+# Gitar and SonarCloud Code Analysis; the default-branch ruleset
 # requires per-tool code-scanning analyses. The trusted required build
-# workflow is sourced from protected main by an Alpha-only organization
-# ruleset (24957423), which also requires `Required PR build result` to be
+# workflow is sourced from protected main by an organization
+# ruleset, which also requires `Required PR build result` to be
 # current once [internal]alpha-ruleset-hardening.md has been applied.
 # The Go lint, static-guards, and workflow-lint jobs remain advisory; the West
 # deployment-access lab is required when deployment inputs change. It also
@@ -346,10 +346,10 @@ jobs:
   # paying a 2 vCPU x 1-min minimum ~1,000x/month. Most steps are hermetic
   # static checks; deploy regression loops also include Docker-backed fixtures
   # that install tools from public Ubuntu packages and run checkout code. None
-  # is a required status check: the org baseline ruleset (17153062) requires
-  # Gitar and SonarCloud Code Analysis. The Alpha-only required build workflow
+  # is a required status check: the default-branch ruleset requires
+  # Gitar and SonarCloud Code Analysis. The required build workflow
   # and its `Required PR build result` check belong to a separate organization
-  # ruleset (24957423).
+  # ruleset.
   # So consolidating job names is merge-safe. A single fetch-depth: 0 checkout
   # serves the steps that need full history.
   static-guards:
@@ -453,9 +453,9 @@ jobs:
       # `pre-commit`, so a hook alone is invisible to a --no-verify commit, an
       # uninstalled hook, or a fork PR.
       #
-      # Reach: `static-guards` is not a required status check. The org baseline
-      # ruleset (17153062) requires Gitar and SonarCloud Code Analysis, and the
-      # Alpha-only 24957423 adds Required PR build result.
+      # Reach: `static-guards` is not a required status check. The default-branch
+      # ruleset requires Gitar and SonarCloud Code Analysis, and an organization
+      # ruleset adds Required PR build result.
       # A red run here is visible, not merge-blocking.
       #
       # Whole-tree, not changed-files: pre-commit's `files:` filter cannot see a

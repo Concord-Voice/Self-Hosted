@@ -34,8 +34,21 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 
 ### Added
 
+- **Billing & Entitlements:** Added `server_subscriptions` and `server_billing_cancel_outbox` tables (migrations `000231` and `000232`), `PermManageSubscription` (`1 << 36`, `"manage_subscription"`), live `ResolveServerTier` / `ResolveServerTiers` resolution, `OnServerTierChange` cache invalidation and `server_tier_changed` WebSocket broadcasts, ADR-0028 server upload limit parity (`256 MiB` / `512 MiB` / `1 GiB` for Mach 1–3), and the owner-only `allow_role_subscription_management` server setting (`403 owner_only_setting` for non-owners).
+
+- **Servers:** Added opt-in user-worn server tag badges via `PATCH /api/v1/users/me` (`badge_server_id`), keeping `badge_server_id` self-only (including on self-targeted `profile_updated` WebSocket frames, never emitted to peers) while surfacing `{text, icon, color}` on profiles, member lists, channel messages, DMs, friends, `member_joined`, live WebSocket messages, and `profile_updated` events. Leaving, kicking, banning, clearing a server tag, or deleting a server revokes affected wearers' badges and broadcasts `profile_updated` updates, and every peer read path enforces membership and `AllowServerTag` fail-closed.
 - **Servers:** Added Mach 2+ and self-hosted server tag storage, validation, and server-scoped display (migrations `000227` and `000228`). Servers with `AllowServerTag` can set, edit, or clear a 2–5 character Unicode tag with an allowlisted preset icon and accent color via `PATCH /api/v1/servers/{id}` (preserving `PermManageServer` and dangerous-action MFA enforcement). Tags surface on server lists, server details, `server_updated` WebSocket events, and invite previews, fail closed on tier downgrade while preserving stored values and allowing clear-to-null, and advertise `features.serverTagsSupported` on `GET /api/v1/server/capabilities`.
+- **Phone MFA:** MFA challenges now name only the enrolled phone routes that the account has consented to and show a masked destination. Phone delivery responses report when another code can be requested, when the current code expires, and when the send budget is spent. Recovery clients can request the remaining verification methods without receiving a new recovery credential ([#636](https://github.com/Concord-Voice/Self-Hosted/issues/636)).
 - **Phone MFA:** Self-hosted operators can enable Twilio Verify enrollment and sign-in by configuring a dedicated Verify Service. Text delivery can use Twilio's RCS upgrade where available, and WhatsApp is offered only when the operator enables it. Concord Voice keeps the account, challenge and recovery decisions on the server, records consent before delivery, and never exposes phone numbers or verification codes in ordinary responses or logs ([#616](https://github.com/Concord-Voice/Self-Hosted/issues/616)).
+- **Database:** Migrations 000229 and 000230 add per-database control-plane runtime roles: a login role that can read and write application tables but cannot change the schema, create temporary tables, truncate or change roles. `control-plane migrations apply` runs pending migrations as the database owner and refuses a schema newer than the image. In the default migrations mode the control plane now checks its role's rights at start: a role that can run migrations applies them as before, and the runtime role only verifies the schema and serves ([#220](https://github.com/Concord-Voice/Self-Hosted/issues/220)).
+
+### Changed
+
+- **Admin:** The operations-metrics reader's login is now enabled, renewed hourly, ended and disabled through owner-defined database functions, so the control plane needs no role-change rights. The reader's login now expires after one day unless renewed ([#220](https://github.com/Concord-Voice/Self-Hosted/issues/220)).
+
+### Changed
+
+- **Self-host:** `concord-selfhost authority init` and `upgrade` no longer grant `enroll_existing` in the authority's delegation scope, which moves accounts made before the authority onto an account root. A later release grants it once the client-side safeguards it needs ship. `authority renew` now drops any scope value that the release no longer grants and never adds one. If you set up an authority on 0.4.x, run `concord-selfhost authority renew` once to remove the op.
 
 ## [0.4.1] - 2026-12-12
 

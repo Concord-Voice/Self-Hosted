@@ -1,7 +1,7 @@
 ---
 description: Database migration conventions and safety rules
 paths:
-  - "migrations/**/*.sql"
+  - "**/migrations/**/*.sql"
 ---
 
 # Migration Rules
