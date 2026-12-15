@@ -494,7 +494,7 @@ func TestDangerousGate_ToggleWaitsOnTheGate(t *testing.T) {
 				_, err := probe.ExecContext(ctx, `UPDATE servers SET enforce_mfa_dangerous_actions = TRUE WHERE id = $1`, f.serverID)
 				flipped <- err
 			}()
-			requireBackendWaitsOnALock(t, env.ts.DB, pid, flipped)
+			requireBackendWaitsOnALock(t, ownerPool(t), pid, flipped)
 			pause.Release()
 
 			r.requireOKBody(t, req.await(t, r.name), "the route read the setting before the flip")
@@ -551,7 +551,7 @@ func TestDangerousGate_DeleteServerCrossOwnerPairDoesNotDeadlock(t *testing.T) {
 	// in Go instead, outside the SQL-only lock-wait observer below.
 	a := newCrossOwnerGateFixture(t, env, "10000000-0000-4000-8000-000000000001", "pair-owner-a")
 	b := newCrossOwnerGateFixture(t, env, "10000000-0000-4000-8000-000000000002", "pair-owner-b")
-	requireSpyCountsADeadlock(t, spy, routerDB, ts.DB, a.owner.ID, b.owner.ID)
+	requireSpyCountsADeadlock(t, spy, routerDB, ownerPool(t), a.owner.ID, b.owner.ID)
 	baseline := spy.count(sqlStateDeadlock)
 
 	joinVoice := func(serverID, userID string) {
@@ -575,7 +575,7 @@ func TestDangerousGate_DeleteServerCrossOwnerPairDoesNotDeadlock(t *testing.T) {
 	second := startRequest(func() *httptest.ResponseRecorder {
 		return del.call(env, b.owner.AccessToken, b.serverID, "")
 	})
-	assert.True(t, waitForCrossOwnerUsersLock(t, ts.DB, second.done),
+	assert.True(t, waitForCrossOwnerUsersLock(t, ownerPool(t), second.done),
 		"the second deletion must queue behind the first's users locks, or this interleaving proved nothing")
 	pause.Release()
 

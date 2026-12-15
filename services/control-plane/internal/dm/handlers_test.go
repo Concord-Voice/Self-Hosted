@@ -839,7 +839,7 @@ func TestOpenConversation_FriendshipsQueryError_FailsClosed(t *testing.T) {
 
 	// Rename the friendships table so the EXISTS query returns
 	// "relation \"friendships\" does not exist" — a non-nil error from Scan.
-	_, err := ts.DB.Exec("ALTER TABLE friendships RENAME TO friendships_dberrtest")
+	_, err := ownerPool(t).Exec("ALTER TABLE friendships RENAME TO friendships_dberrtest")
 	require.NoError(t, err, "failed to rename friendships table for fault injection")
 	t.Cleanup(func() {
 		// Surface rename-back failures explicitly — silently swallowing them
@@ -847,7 +847,7 @@ func TestOpenConversation_FriendshipsQueryError_FailsClosed(t *testing.T) {
 		// every subsequent test would fail with confusing "relation does not
 		// exist" errors that don't point at this cleanup. t.Errorf (not
 		// t.Fatalf) marks the test failed but allows other cleanups to run.
-		if _, err := ts.DB.Exec("ALTER TABLE friendships_dberrtest RENAME TO friendships"); err != nil {
+		if _, err := ownerPool(t).Exec("ALTER TABLE friendships_dberrtest RENAME TO friendships"); err != nil {
 			t.Errorf("cleanup: failed to rename friendships back to original: %v", err)
 		}
 	})
@@ -878,12 +878,12 @@ func TestOpenConversation_ServerMembersQueryError_FailsClosed(t *testing.T) {
 	// the shared-server fallback path inside isDMAllowedByRelationship.
 	setDMPrivacy(t, ts, target.ID, 2, false)
 
-	_, err := ts.DB.Exec("ALTER TABLE server_members RENAME TO server_members_dberrtest")
+	_, err := ownerPool(t).Exec("ALTER TABLE server_members RENAME TO server_members_dberrtest")
 	require.NoError(t, err, "failed to rename server_members table for fault injection")
 	t.Cleanup(func() {
 		// See TestOpenConversation_FriendshipsQueryError_FailsClosed cleanup
 		// comment: surface rename-back failures rather than silently swallow.
-		if _, err := ts.DB.Exec("ALTER TABLE server_members_dberrtest RENAME TO server_members"); err != nil {
+		if _, err := ownerPool(t).Exec("ALTER TABLE server_members_dberrtest RENAME TO server_members"); err != nil {
 			t.Errorf("cleanup: failed to rename server_members back to original: %v", err)
 		}
 	})
@@ -2511,7 +2511,7 @@ func TestDeleteMessage_RetirementFailureRollsBack(t *testing.T) {
 			break
 		}
 	}
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_dm_delete_media_retirement() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced media retirement failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -2520,7 +2520,7 @@ func TestDeleteMessage_RetirementFailureRollsBack(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_dm_delete_media_retirement()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_dm_delete_media_retirement ON media_files;
 			DROP FUNCTION IF EXISTS test_reject_dm_delete_media_retirement()`)
 		require.NoError(t, cleanupErr)
@@ -2537,7 +2537,7 @@ func TestDeleteMessage_RetirementFailureRollsBack(t *testing.T) {
 	require.NoError(t, ts.DB.QueryRow(`SELECT deleted_at FROM media_files WHERE id = $1`, fileID).Scan(&deletedAt))
 	assert.False(t, deletedAt.Valid, "retirement failure must not retire media")
 
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		DROP TRIGGER IF EXISTS test_reject_dm_delete_media_retirement ON media_files;
 		DROP FUNCTION IF EXISTS test_reject_dm_delete_media_retirement()`)
 	require.NoError(t, err)

@@ -90,7 +90,7 @@ fi
 fixture
 prev="$(g -C "$ROOT" rev-parse HEAD)"
 err="$(run_update "$WORK/signers" 1 --to v1.1.0 --confirm 2>&1 >/dev/null)"; rc=$?
-[[ $rc -eq 1 && "$err" == *"checkout --detach $prev"* && "$err" == *'restore backups/b.tar.gz --confirm'* ]] \
+[[ $rc -eq 1 && "$err" == *"checkout --detach $prev"* && "$err" == *$'\n  sudo ./infrastructure/deploy/concord-selfhost restore backups/b.tar.gz --confirm'* ]] \
   && pass "a failed health check prints the rollback commit and backup" \
   || fail "unhealthy update rc=$rc err=$err"
 

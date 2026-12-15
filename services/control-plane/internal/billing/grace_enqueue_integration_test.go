@@ -97,14 +97,14 @@ func TestReconcile_EnqueueFailureRollsBackReconcile(t *testing.T) {
 	newPayer(t, env, "cus_ge4")
 	seedCanceledFakeSub(t, fake, "sub_ge4", "cus_ge4", "payment_failed")
 	block := uniqueSQLName("test_block_grace_insert")
-	_, err := env.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION ` + block + `() RETURNS trigger LANGUAGE plpgsql AS
 		$$ BEGIN RAISE EXCEPTION 'insert blocked by test'; END $$;
 		CREATE TRIGGER ` + block + ` BEFORE INSERT ON billing_grace_settlements
 			FOR EACH ROW EXECUTE FUNCTION ` + block + `();`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, derr := env.DB.Exec(`DROP TRIGGER ` + block + ` ON billing_grace_settlements; DROP FUNCTION ` + block + `()`)
+		_, derr := ownerPool(t).Exec(`DROP TRIGGER ` + block + ` ON billing_grace_settlements; DROP FUNCTION ` + block + `()`)
 		require.NoError(t, derr)
 	})
 

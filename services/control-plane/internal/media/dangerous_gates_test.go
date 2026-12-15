@@ -736,9 +736,9 @@ func TestServerImageGate_PutObjectFailureRollsBack(t *testing.T) {
 // failMediaInsert installs a trigger that fails the media_files INSERT for
 // storageKey: immediately, or (deferred) at COMMIT, after the INSERT and the
 // object write have both succeeded. The trigger is dropped on cleanup.
-func failMediaInsert(t *testing.T, env *imgGateEnv, storageKey string, deferred bool) {
+func failMediaInsert(t *testing.T, _ *imgGateEnv, storageKey string, deferred bool) {
 	t.Helper()
-	_, err := env.ts.DB.Exec(`CREATE OR REPLACE FUNCTION imggate_fail_insert() RETURNS trigger
+	_, err := ownerPool(t).Exec(`CREATE OR REPLACE FUNCTION imggate_fail_insert() RETURNS trigger
 		LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'imggate: forced failure'; END $$`)
 	require.NoError(t, err)
 	var ddl string
@@ -751,11 +751,11 @@ func failMediaInsert(t *testing.T, env *imgGateEnv, storageKey string, deferred 
 			FOR EACH ROW WHEN (NEW.storage_key = '%s') EXECUTE FUNCTION imggate_fail_insert()`
 	}
 	// DDL cannot take a bind parameter; the key is built from a uuid this test generated.
-	_, err = env.ts.DB.Exec(fmt.Sprintf(ddl, storageKey)) //nolint:gosec // see above
+	_, err = ownerPool(t).Exec(fmt.Sprintf(ddl, storageKey)) //nolint:gosec // see above
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = env.ts.DB.Exec(`DROP TRIGGER IF EXISTS imggate_fail_insert ON media_files`)
-		_, _ = env.ts.DB.Exec(`DROP FUNCTION IF EXISTS imggate_fail_insert()`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS imggate_fail_insert ON media_files`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS imggate_fail_insert()`)
 	})
 }
 

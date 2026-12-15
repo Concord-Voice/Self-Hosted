@@ -34,7 +34,8 @@ func TestVoiceAnyRankRollback_RespectsCurrentSchema(t *testing.T) {
 			up := voiceAnyRankMigrationSQL(t, "up")
 			var db *sql.DB
 			if schema == "public" {
-				db, _ = testhelpers.SetupTestDB(t)
+				_, _ = testhelpers.SetupTestDB(t)
+				db = ownerPool(t) // rollback DDL needs the table owner
 			} else {
 				db = freshSchemaDB(t)
 			}

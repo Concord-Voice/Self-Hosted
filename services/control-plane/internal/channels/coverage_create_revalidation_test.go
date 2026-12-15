@@ -139,10 +139,10 @@ func TestGetPendingKeyRequests_DMPendingAvailabilityErrorFailsRequest(t *testing
 	_, err := ts.DB.Exec(`INSERT INTO dm_pending_key_requests (conversation_id, user_id) VALUES ($1, $2)`, conversationID, requester.ID)
 	require.NoError(t, err)
 
-	_, err = ts.DB.Exec(`ALTER TABLE dm_conversations RENAME TO dm_conversations_hidden_for_pending_availability_test`)
+	_, err = ownerPool(t).Exec(`ALTER TABLE dm_conversations RENAME TO dm_conversations_hidden_for_pending_availability_test`)
 	require.NoError(t, err)
 	defer func() {
-		if _, revertErr := ts.DB.Exec(`ALTER TABLE dm_conversations_hidden_for_pending_availability_test RENAME TO dm_conversations`); revertErr != nil {
+		if _, revertErr := ownerPool(t).Exec(`ALTER TABLE dm_conversations_hidden_for_pending_availability_test RENAME TO dm_conversations`); revertErr != nil {
 			t.Logf("testhelpers: failed to revert dm_conversations rename: %v", revertErr)
 		}
 	}()

@@ -5,8 +5,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 // Migration 000212 indexes tier1_erasure_delete_obligations by byte order for
@@ -24,7 +22,7 @@ func TestMigration000212_IsSingleConcurrentStatement(t *testing.T) {
 }
 
 func TestMigration000212_IndexIsValid(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	t.Cleanup(cleanup)
 
 	var valid bool

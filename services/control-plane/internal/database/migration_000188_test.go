@@ -53,7 +53,7 @@ func migration000188Seat(q migrationExecer, f migration000188Fixture, state stri
 }
 
 func TestMigration000188_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -86,7 +86,7 @@ func TestMigration000188_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000188_DownRefusesUnderLock(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000188DownSQL(t)
 
@@ -119,7 +119,7 @@ func TestMigration000188_DownRefusesUnderLock(t *testing.T) {
 }
 
 func TestMigration000188_Constraints(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	t.Run("one open seat per subscription", func(t *testing.T) {

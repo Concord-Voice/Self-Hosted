@@ -397,6 +397,7 @@ PY
 scrub_case() {
   ambient
   SELFHOST_UNRELATED_SETTING=kept; export SELFHOST_UNRELATED_SETTING
+  POSTGRES_PASSWORD=stale POSTGRES_APP_PASSWORD=stale; export POSTGRES_PASSWORD POSTGRES_APP_PASSWORD
   selfhost_storage_scrub_environment || return $?
   local key
   for key in SELFHOST_STORAGE_MODE STORAGE_BACKEND STORAGE_ENDPOINT STORAGE_REGION STORAGE_ACCESS_KEY \
@@ -405,7 +406,7 @@ scrub_case() {
     COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE INSTANCE_TYPE \
     ACTIVITY_HISTORY_CLUSTER_ENABLED CONTROL_PLANE_REPLICA_COUNT ACTIVITY_HISTORY_OPERATOR_NAME \
     ACTIVITY_HISTORY_PRIVACY_POLICY_URL ATTACHMENT_WRITE_BACKEND CONTROL_PLANE_IMAGE COMPOSE_OVERRIDE \
-    CONCORD_AGENT_GID; do
+    CONCORD_AGENT_GID POSTGRES_PASSWORD POSTGRES_APP_PASSWORD; do
     [[ ! -v "$key" ]] || fail 'caller control survived scrub'
   done
   [[ $SELFHOST_UNRELATED_SETTING == kept ]]
@@ -575,6 +576,8 @@ FIX="$WORK/concordfixture"; STATE="$WORK/state"; mkdir -p "$FIX/infrastructure/d
 mkdir -p "$FIX/infrastructure/deploy/nginx"
 cp -- "$ROOT/infrastructure/deploy/install-selfhost.sh" "$FIX/infrastructure/deploy/install-selfhost.sh"
 cp -- "$HELPER" "$FIX/infrastructure/deploy/selfhost-storage.sh"
+cp -- "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$FIX/infrastructure/deploy/"
+export CONCORD_DB_DIR="$WORK/concord-db"
 cp -- "$ROOT/infrastructure/deploy/nginx/concordvoice.conf" "$FIX/infrastructure/deploy/nginx/concordvoice.conf"
 # Whitelist only model source files; never copy a checkout directory or real environment.
 for model in docker-compose.yml docker-compose.production.yml docker-compose.selfhost.yml docker-compose.host-agent.yml; do cp -- "$ROOT/$model" "$FIX/$model"; done

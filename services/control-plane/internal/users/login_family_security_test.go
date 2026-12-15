@@ -59,7 +59,7 @@ func TestLoginFamilySecurityCredentialWriters(t *testing.T) {
 				var oldWrapped []byte
 				require.NoError(t, ts.DB.QueryRow(`SELECT wrapped_private_key FROM user_keys WHERE user_id=$1`, user.ID).Scan(&oldWrapped))
 				// Domain writes may start only after the old frontier is epoch-owned.
-				_, err = ts.DB.Exec(`CREATE FUNCTION family_security_key_probe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+				_, err = testhelpers.AdminDB(t).Exec(`CREATE FUNCTION family_security_key_probe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
      IF EXISTS(SELECT 1 FROM login_families WHERE user_id=NEW.user_id AND terminal_at IS NULL)
       OR NOT EXISTS(SELECT 1 FROM login_families f JOIN credential_epoch_voice_ejections e ON e.generation=f.epoch_generation AND e.user_id=f.user_id WHERE f.user_id=NEW.user_id)
      THEN RAISE EXCEPTION 'family capture missing before key write'; END IF;
@@ -67,14 +67,14 @@ func TestLoginFamilySecurityCredentialWriters(t *testing.T) {
      CREATE TRIGGER family_security_key_probe BEFORE UPDATE ON user_keys FOR EACH ROW EXECUTE FUNCTION family_security_key_probe()`)
 				require.NoError(t, err)
 				t.Cleanup(func() {
-					_, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS family_security_key_probe ON user_keys; DROP FUNCTION IF EXISTS family_security_key_probe()`)
+					_, err := testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS family_security_key_probe ON user_keys; DROP FUNCTION IF EXISTS family_security_key_probe()`)
 					require.NoError(t, err)
 				})
 				if rollback {
-					_, err = ts.DB.Exec(`ALTER TABLE user_keys ADD CONSTRAINT family_security_rollback CHECK(false) NOT VALID`)
+					_, err = testhelpers.AdminDB(t).Exec(`ALTER TABLE user_keys ADD CONSTRAINT family_security_rollback CHECK(false) NOT VALID`)
 					require.NoError(t, err)
 					t.Cleanup(func() {
-						_, err := ts.DB.Exec(`ALTER TABLE user_keys DROP CONSTRAINT family_security_rollback`)
+						_, err := testhelpers.AdminDB(t).Exec(`ALTER TABLE user_keys DROP CONSTRAINT family_security_rollback`)
 						require.NoError(t, err)
 					})
 				}

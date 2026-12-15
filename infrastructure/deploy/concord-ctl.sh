@@ -453,7 +453,18 @@ if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]]; then
   # either; the captured attestation above remains the contract authority.
   selfhost_storage_scrub_environment || exit 1
   COMPOSE_CMD=selfhost_storage_compose
+  # shellcheck source=selfhost-db-roles.sh
+  source "${SCRIPT_DIR}/selfhost-db-roles.sh"
 fi
+
+# selfhost_cp_db_step: before a self-host control-plane start on a new image,
+# run `migrations apply` as the owner (control-plane-migrate) and ensure the
+# runtime login role (#220). A failure must stop the start. No-op otherwise.
+selfhost_cp_db_step() {
+  [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]] || return 0
+  (cd "$DEPLOY_DIR" && ACTIVITY_HISTORY_CONTRACT_MODE=selfhost \
+    selfhost_cp_migrate_and_ensure "${CONFIG_ROOT}/.env")
+}
 
 # A merged caller stays direct until a root operator has completed the separate
 # commissioning ceremony. The receipt is public metadata, never policy input.
@@ -1920,6 +1931,7 @@ activity_history_run_admin() {
 }
 
 activity_history_start_control_plane() {
+  selfhost_cp_db_step || return 1
   (cd "$DEPLOY_DIR" && managed_compose_mutate up -d --no-deps --no-build --pull never control-plane)
 }
 
@@ -2983,6 +2995,7 @@ voice_enforcement_rollout_deploy() {
   privacy_defaults_refuse_foreign_control_plane || return 1
   activity_history_stop_control_plane || return 1
   privacy_defaults_require_local_control_plane_drained || return 1
+  selfhost_cp_db_step || return 1
   echo "voice-enforcement-rollout: starting the current control-plane with its durable family floor"
   (cd "$DEPLOY_DIR" && managed_compose_mutate up -d --no-deps --no-build "${restore_pull[@]}" --wait \
     --wait-timeout 180 control-plane) || return 1
@@ -5930,6 +5943,8 @@ control_plane_bluegreen_flip_home() {
 # the drained path's `up` line, gate its /readyz, then
 # control_plane_bluegreen_flip_home. A failure keeps the marker.
 control_plane_bluegreen_home_back() {
+  selfhost_cp_db_step \
+    || control_plane_bluegreen_fail home-not-ready "$1, home is not serving and the cutover marker was kept"
   (cd "$DEPLOY_DIR" && managed_compose_mutate up -d --no-build --no-deps --wait --wait-timeout 180 control-plane) \
     || control_plane_bluegreen_fail home-not-ready "$1, home is not serving and the cutover marker was kept"
   activity_history_wait_control_plane 'http://127.0.0.1:8080/readyz' \
@@ -7311,6 +7326,7 @@ else:
       privacy_defaults_refuse_foreign_control_plane || exit 1
       activity_history_stop_control_plane || exit 1
       privacy_defaults_require_local_control_plane_drained || exit 1
+      selfhost_cp_db_step || exit 1
       cd "$DEPLOY_DIR" && managed_compose_mutate up -d --no-build --no-deps --wait --wait-timeout 180 "${REBUILD_SCOPE[@]}"
     elif [[ $_has_control_plane -eq 0 ]]; then
       managed_compose_build up -d --build --no-deps --wait --wait-timeout 180 "${REBUILD_SCOPE[@]}"

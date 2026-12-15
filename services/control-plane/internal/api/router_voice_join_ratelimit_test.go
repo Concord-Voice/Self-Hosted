@@ -28,7 +28,7 @@ import (
 // state before any users or families are minted; it is not rollout evidence.
 func initializeServiceJoinRollout(t *testing.T, ts *testhelpers.TestServer) {
 	t.Helper()
-	_, err := testdb.ExecReplica(ts.DB, `TRUNCATE login_family_rollout`)
+	_, err := testdb.ExecReplica(testdb.AdminDB(t), `TRUNCATE login_family_rollout`)
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(`INSERT INTO login_family_rollout(id,activated_at,receipt) VALUES(TRUE,clock_timestamp(),'{}')`)
 	require.NoError(t, err)

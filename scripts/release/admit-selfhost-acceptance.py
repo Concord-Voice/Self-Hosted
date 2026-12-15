@@ -21,6 +21,8 @@ REPO_URL = f"https://github.com/{REPO}"
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
 ACCEPTANCE_WORKFLOW = ".github/workflows/selfhost-release-acceptance.yml"
 GUEST_ASSETS = Path("/home/qa/release-assets")
+# The upgrade lane's previous release travels beside the candidate, never over it.
+PREVIOUS_GUEST_ASSETS = Path("/home/qa/previous-assets")
 SIZE_LIMIT = 256 * 1024 * 1024
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE_TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-beta\.[1-9][0-9]*)?")
@@ -29,6 +31,19 @@ RELEASE_TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def release_key(tag):
+    """Order release tags: a beta sorts below its release."""
+    match = re.fullmatch(r"v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})"
+                         r"(?:-beta\.([1-9][0-9]{0,8}))?", tag) if isinstance(tag, str) else None
+    require(match is not None, "invalid release tag")
+    beta = match[4]
+    return (int(match[1]), int(match[2]), int(match[3]), 0 if beta else 1, int(beta or 0))
+
+
+def guest_assets(previous_of):
+    return GUEST_ASSETS if previous_of is None else PREVIOUS_GUEST_ASSETS
 
 
 def positive(value):
@@ -137,10 +152,14 @@ def verify_statement(results, path, digest, tag, run_id, attempt):
     raise ValueError("verified attestation did not bind the release asset and build attempt")
 
 
-def admit(run_id, assets):
+def admit(run_id, assets, previous_of=None):
     run = github(f"actions/runs/{run_id}")
     workflow = github("actions/workflows/release.yml")
     tag, source, attempt = build_identity(run_id, run, workflow)
+    if previous_of is not None:
+        # The upgrade lane starts from an earlier release, before any download.
+        require(release_key(tag) < release_key(previous_of),
+                "previous release does not sort below the candidate")
     verify_source(tag, source)
     artifacts = github(f"actions/runs/{run_id}/artifacts?per_page=100")
     artifact = select_artifact(artifacts, run_id, tag, source)
@@ -190,10 +209,10 @@ def admit(run_id, assets):
         "schema": "selfhost-bundle-identity/v2", "tag": tag, "version": version,
         "source_sha": source, **digests,
         "build_run_id": run_id, "build_run_attempt": attempt, "artifact_id": artifact["id"],
-        "archive_path": str(GUEST_ASSETS / names["bundle"]),
-        "manifest_path": str(GUEST_ASSETS / names["manifest"]),
-        "sums_path": str(GUEST_ASSETS / names["sums"]),
-        "sbom_path": str(GUEST_ASSETS / names["sbom"]),
+        "archive_path": str(guest_assets(previous_of) / names["bundle"]),
+        "manifest_path": str(guest_assets(previous_of) / names["manifest"]),
+        "sums_path": str(guest_assets(previous_of) / names["sums"]),
+        "sbom_path": str(guest_assets(previous_of) / names["sbom"]),
     }
 
 
@@ -220,14 +239,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-run-id", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--previous-of", help="candidate tag; admit this build as the earlier upgrade source")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         require(re.fullmatch(r"[1-9][0-9]{0,19}", args.build_run_id), "invalid build run ID")
+        if args.previous_of is not None:
+            require(isinstance(args.previous_of, str) and len(args.previous_of) <= 33
+                    and RELEASE_TAG.fullmatch(args.previous_of)
+                    and re.fullmatch(r"v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-beta\.[0-9]{1,9})?",
+                                     args.previous_of), "invalid candidate tag")
         acceptance = acceptance_identity(os.environ)
         output = args.output.absolute()
         output.mkdir(mode=0o700)
-        receipt = admit(int(args.build_run_id), output / "assets")
+        receipt = admit(int(args.build_run_id), output / "assets", args.previous_of)
         with (output / "receipt.json").open("x") as stream:
             json.dump({**receipt, **acceptance}, stream, sort_keys=True)
             stream.write("\n")

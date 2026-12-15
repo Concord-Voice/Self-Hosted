@@ -13,7 +13,7 @@ import (
 )
 
 func TestMigration000208_BoundsNewMessagesWithoutReopeningIDs(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	channelMessageID, dmMessageID, channelID, userID, conversationID := migration000206Fixture(t, db)
@@ -86,11 +86,11 @@ func TestMigration000208_BoundsNewMessagesWithoutReopeningIDs(t *testing.T) {
 }
 
 func TestMigration000208_HistoricalBackfillDoesNotSpendProspectiveQuota(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	messageID, _, _, userID, _ := migration000206Fixture(t, db)
-	_, err := testdb.ExecReplica(db, `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
+	_, err := testdb.ExecReplica(testdb.AdminDB(t), `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
 	require.NoError(t, err)
 	_, err = db.Exec(`INSERT INTO message_id_reservations (message_id) VALUES ($1)`, messageID)
 	require.NoError(t, err)
@@ -98,7 +98,7 @@ func TestMigration000208_HistoricalBackfillDoesNotSpendProspectiveQuota(t *testi
 }
 
 func TestMigration000208_ConcurrentGlobalCeiling(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	_, _, channelID, userID, _ := migration000206Fixture(t, db)
@@ -140,7 +140,7 @@ func TestMigration000208_ConcurrentGlobalCeiling(t *testing.T) {
 }
 
 func TestMigration000208_DownGuardAndUnusedRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	down := migrationReadFile(t, "../../migrations/000208_bound_message_id_reservation_growth.down.sql")
