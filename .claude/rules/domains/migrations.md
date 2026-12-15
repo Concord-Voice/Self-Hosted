@@ -1179,7 +1179,7 @@ TRUNCATE and REFERENCES from the runtime's reach and pins every function's
 ## Migration linting (squawk)
 
 SonarCloud has no PostgreSQL analyzer, so every `.sql` file is excluded from
-it. [squawk](https://squawkhq.com) (`squawk-cli` 2.75.0) lints migrations
+it. [squawk](https://squawkhq.com) (`squawk-cli`, pinned as described below) lints migrations
 instead, in two places that share `.squawk.toml` at the repo root. Both cover
 the two golang-migrate directories: `services/control-plane/migrations/` and
 the account authority's `services/control-plane/internal/authority/store/migrations/`.
@@ -1193,7 +1193,10 @@ the account authority's `services/control-plane/internal/authority/store/migrati
 Neither one lints the applied history. Those files are immutable and already
 applied in prod, so they are baselined, not rewritten. The version is pinned in
 the hook's `additional_dependencies` and in `.github/requirements-squawk.txt`
-(hashed, for CI). Bump both together.
+(hashed, for CI). Bump both together:
+`scripts/sonar/tests/test_ci_pip_sbom.py` fails when they differ. It runs in
+the advisory `workflow-lint` job, so it is a red check to clear before merge,
+not a merge gate.
 
 CI reads `.squawk.toml` and `.github/requirements-squawk.txt` from the PR's
 base commit (`github.event.pull_request.base.sha`, fetched by SHA), not from the

@@ -438,6 +438,7 @@ repos:
   # run). Only files being committed are linted, so the applied history is
   # baselined rather than rewritten. The version is pinned in TWO places that
   # must move together: here and .github/requirements-squawk.txt (CI).
+  # scripts/sonar/tests/test_ci_pip_sbom.py fails when they differ.
   - repo: local
     hooks:
       - id: squawk
