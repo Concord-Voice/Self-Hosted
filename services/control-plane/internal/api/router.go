@@ -2334,6 +2334,16 @@ func NewRouter(
 					usersHandler.UpdatePreferences,
 				)
 
+				// Encrypted link-preview policy (independent cross-device sync)
+				userRoutes.GET("/me/link-preview-policy",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					usersHandler.GetLinkPreviewPolicy,
+				)
+				userRoutes.PUT("/me/link-preview-policy",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					usersHandler.UpdateLinkPreviewPolicy,
+				)
+
 				// Encrypted saved GIFs (cross-device sync)
 				userRoutes.GET("/me/saved-gifs",
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
