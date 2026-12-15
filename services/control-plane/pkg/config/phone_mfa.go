@@ -40,14 +40,18 @@ type PhoneMFAConfig struct {
 // only to an enabled phone-MFA deployment; disabled installations retain their
 // inert configuration behavior.
 func (c *Config) validatePhoneMFADestinationKeyIndependence() error {
-	if !c.PhoneMFA.Enabled {
+	return validatePhoneMFADestinationKeyIndependence(c.PhoneMFA, c.MFAEncryptionKey, c.MFAEncryptionKeysRetired)
+}
+
+func validatePhoneMFADestinationKeyIndependence(phone PhoneMFAConfig, active, retired string) error {
+	if !phone.Enabled {
 		return nil
 	}
-	candidates := [][]byte{[]byte(c.PhoneMFA.DestinationHMACKey)}
-	if decoded, err := hex.DecodeString(c.PhoneMFA.DestinationHMACKey); err == nil && len(decoded) == 32 {
+	candidates := [][]byte{[]byte(phone.DestinationHMACKey)}
+	if decoded, err := hex.DecodeString(phone.DestinationHMACKey); err == nil && len(decoded) == 32 {
 		candidates = append(candidates, decoded)
 	}
-	for _, encoded := range append([]string{c.MFAEncryptionKey}, retiredMFAEncryptionKeys(c.MFAEncryptionKeysRetired)...) {
+	for _, encoded := range append([]string{active}, retiredMFAEncryptionKeys(retired)...) {
 		root, err := hex.DecodeString(encoded)
 		if err != nil || len(root) != 32 {
 			continue
@@ -59,6 +63,29 @@ func (c *Config) validatePhoneMFADestinationKeyIndependence() error {
 		}
 	}
 	return nil
+}
+
+// LoadPhoneMFAValidationConfig validates only the environment inputs that
+// control phone MFA. It deliberately avoids dotenv files, unrelated server
+// configuration, storage, and network initialization so deployment admission
+// can reject an invalid candidate before it touches durable phone state.
+func LoadPhoneMFAValidationConfig(lookup func(string) (string, bool), requireEnabled bool) (PhoneMFAConfig, error) {
+	phone, err := LoadPhoneMFAConfig(lookup)
+	if err != nil {
+		return PhoneMFAConfig{}, err
+	}
+	if !phone.Enabled {
+		if requireEnabled {
+			return PhoneMFAConfig{}, fmt.Errorf("PHONE_MFA_ENABLED must be true")
+		}
+		return phone, nil
+	}
+	active, _ := lookup("MFA_ENCRYPTION_KEY")
+	retired, _ := lookup("MFA_ENCRYPTION_KEYS_RETIRED")
+	if err := validatePhoneMFADestinationKeyIndependence(phone, active, retired); err != nil {
+		return PhoneMFAConfig{}, err
+	}
+	return phone, nil
 }
 
 // retiredMFAEncryptionKeys extracts only key material from the established

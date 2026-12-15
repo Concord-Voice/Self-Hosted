@@ -357,6 +357,7 @@ type RouterDependencies struct {
 	// PhoneVerificationProvider permits deterministic Verify responses in
 	// integration tests. A disabled deployment never uses this provider.
 	PhoneVerificationProvider phoneverify.Provider
+	PhonePolicy               mfa.PhonePolicy
 	SMTPRootCAs               *x509.CertPool
 	RedisRuntime              *managedredis.Runtime
 	RedisTLSConfig            *tls.Config
@@ -944,7 +945,7 @@ func configureManagedRedisRecovery(authHandler *auth.Handler, cfg *config.Config
 	return nil
 }
 
-func initPhoneOperations(ctx context.Context, db *sql.DB, limits *redis.Client, keyring *mfa.Keyring, cfg config.PhoneMFAConfig, provider phoneverify.Provider) (*mfa.PhoneOperations, error) {
+func initPhoneOperations(ctx context.Context, db *sql.DB, limits *redis.Client, keyring *mfa.Keyring, cfg config.PhoneMFAConfig, provider phoneverify.Provider, policy mfa.PhonePolicy) (*mfa.PhoneOperations, error) {
 	if !cfg.Available() {
 		provider = nil
 	} else if provider == nil {
@@ -960,7 +961,7 @@ func initPhoneOperations(ctx context.Context, db *sql.DB, limits *redis.Client, 
 	if err != nil {
 		return nil, err
 	}
-	return mfa.NewPhoneOperations(db, keyring, cfg, provider, generation, limits)
+	return mfa.NewPhoneOperationsWithPolicy(db, keyring, cfg, provider, generation, limits, policy)
 }
 
 // NewRouter creates a new API router and returns its background runtime dependencies.
@@ -1017,7 +1018,7 @@ func NewRouter(
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
-	phoneOperations, err := initPhoneOperations(lifecycleCtx, db, redis, mfaKeyring, cfg.PhoneMFA, dependencies.PhoneVerificationProvider)
+	phoneOperations, err := initPhoneOperations(lifecycleCtx, db, redis, mfaKeyring, cfg.PhoneMFA, dependencies.PhoneVerificationProvider, dependencies.PhonePolicy)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}

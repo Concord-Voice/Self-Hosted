@@ -24,10 +24,11 @@ func (h *Handler) PhoneChallengeOffer(ctx context.Context, userID, jti string, r
 	// Read the ciphertext and grants in one snapshot. A replacement must never
 	// pair the new number with consent for its predecessor.
 	var factorID string
+	var destinationDigest string
 	var ciphertext, nonce []byte
 	var version int
 	var grants []string
-	err := p.db.QueryRowContext(ctx, `SELECT f.factor_id::text, f.phone_ciphertext,
+	err := p.db.QueryRowContext(ctx, `SELECT f.factor_id::text, f.destination_digest, f.phone_ciphertext,
   f.phone_nonce, f.encryption_key_version, ARRAY(
    SELECT DISTINCT c.route FROM phone_mfa_consent_events c
    WHERE c.factor_id=f.factor_id AND c.user_id=f.user_id
@@ -44,7 +45,7 @@ func (h *Handler) PhoneChallengeOffer(ctx context.Context, userID, jti string, r
       AND e.credential_epoch=COALESCE(u.credential_epoch,'') AND e.expires_at>clock_timestamp()
       AND e.consumed_at IS NULL AND e.phone_proved_at IS NULL)))`,
 		userID, p.phone.ConsentVersion, p.generationID, p.phone.ServiceSID, recovery, jti).
-		Scan(&factorID, &ciphertext, &nonce, &version, pq.Array(&grants))
+		Scan(&factorID, &destinationDigest, &ciphertext, &nonce, &version, pq.Array(&grants))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -53,9 +54,14 @@ func (h *Handler) PhoneChallengeOffer(ctx context.Context, userID, jti string, r
 	}
 
 	var routes []string
+	purpose := PhonePurposeLogin
+	if recovery {
+		purpose = PhonePurposeRecovery
+	}
 	for _, route := range p.phone.Routes {
 		name := string(route)
-		if slices.Contains(grants, name) && !slices.Contains(routes, name) {
+		if slices.Contains(grants, name) && !slices.Contains(routes, name) &&
+			p.allowsPhoneOffer(ctx, userID, purpose, destinationDigest, route) {
 			routes = append(routes, name)
 		}
 	}
