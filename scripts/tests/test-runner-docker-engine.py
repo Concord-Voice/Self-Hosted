@@ -331,5 +331,35 @@ class JobOrdering(unittest.TestCase):
         self.assertEqual(job["permissions"], {"contents": "read"})
 
 
+class UnusedAptSources(unittest.TestCase):
+    """The runner image's packages.microsoft.com source must go before apt-get update."""
+
+    def test_removes_only_microsoft_sources_and_installers_call_it_before_update(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            p = Path(temporary)
+            bin_dir, sources = p / "bin", p / "sources.list.d"
+            bin_dir.mkdir()
+            sources.mkdir()
+            sudo = bin_dir / "sudo"
+            sudo.write_text('#!/bin/sh\nexec "$@"\n')
+            sudo.chmod(0o755)
+            (sources / "microsoft-prod.list").write_text(
+                "deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n")
+            (sources / "docker.sources").write_text("URIs: https://download.docker.com/linux/ubuntu\n")
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            helper = ROOT / "scripts/ci/drop-unused-apt-sources.sh"
+            result = subprocess.run(["bash", str(helper), str(sources)], env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(sorted(x.name for x in sources.iterdir()), ["docker.sources"])
+            again = subprocess.run(["bash", str(helper), str(sources)], env=env, capture_output=True)
+            self.assertEqual(again.returncode, 0, again.stderr.decode())
+        call = 'bash "$root/scripts/ci/drop-unused-apt-sources.sh"'
+        for script in ("install-docker-engine.sh", "install-buildkit-engine.sh"):
+            text = (ROOT / "scripts/ci" / script).read_text()
+            with self.subTest(script=script):
+                self.assertIn(call, text)
+                self.assertLess(text.index(call), text.index("sudo apt-get update"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

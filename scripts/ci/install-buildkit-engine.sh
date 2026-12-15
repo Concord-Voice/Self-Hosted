@@ -27,6 +27,7 @@ else
   if (( ${#conflicts[@]} )); then
     sudo apt-get remove -y "${conflicts[@]}"
   fi
+  bash "$root/scripts/ci/drop-unused-apt-sources.sh"
   sudo apt-get update -q
   sudo apt-get install -y -q --no-install-recommends --no-remove ca-certificates curl gnupg
   key=$(mktemp -d)

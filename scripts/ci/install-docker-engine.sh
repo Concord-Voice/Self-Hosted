@@ -22,6 +22,7 @@ for i in "${!names[@]}"; do
     refuse 'invalid Docker package lock'
 done
 
+bash "$root/scripts/ci/drop-unused-apt-sources.sh"
 sudo apt-get update -q
 sudo apt-get install -y -q --no-install-recommends --no-remove ca-certificates curl gnupg
 sudo install -m 0755 -d /etc/apt/keyrings
