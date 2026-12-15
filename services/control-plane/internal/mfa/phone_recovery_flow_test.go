@@ -53,7 +53,7 @@ func interruptedPhoneRecovery(t *testing.T, fragment string, reserveTOTP bool) (
 	}
 	_, err := ts.DB.Exec(`UPDATE users SET recovery_hardened = TRUE, recovery_only_methods = $1 WHERE id = $2`, pqTextArray(reserved), user.ID)
 	require.NoError(t, err)
-	challenge := phoneRecoveryChallenge(t, ts, user)
+	challenge := phoneRecoveryChallenge(t, ts, user, "+*******0188")
 	sent := ts.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath, map[string]string{
 		"mfa_challenge_token": challenge, "route": "text",
 	}, nil)
@@ -104,7 +104,7 @@ func TestPhoneRecoveryResumeAfterLocalFailure(t *testing.T) {
 
 func TestPhoneRecoveryResumeRejectsDifferentChallengeAndMalformedCode(t *testing.T) {
 	ts, provider, user, _, challenge := interruptedPhoneRecovery(t, "SET state = 'consumed', consumed_at", false)
-	other := phoneRecoveryChallenge(t, ts, user)
+	other := phoneRecoveryChallenge(t, ts, user, "+*******0188")
 	require.NotEqual(t, challenge, other)
 	for _, req := range []struct{ token, code string }{{other, phoneRecoveryTestCode}, {challenge, "!"}} {
 		resp := verifyRecoveryPhone(ts, req.token, req.code)
@@ -278,6 +278,191 @@ func TestPhoneRecoveryReservedInlineAlternativesAcceptTOTP(t *testing.T) {
 	require.NotEmpty(t, response["recovery_token"])
 }
 
+// TestPhoneRecoveryOptInContinuationAfterPhoneProof preserves the strict
+// legacy shape by default and exposes only an outstanding inline factor when
+// the new presentation flag is requested.
+func TestPhoneRecoveryOptInContinuationAfterPhoneProof(t *testing.T) {
+	server, _, _, secret, challenge := phoneRecoveryFixture(t, []string{"totp"})
+	sent := server.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath, map[string]any{
+		"mfa_challenge_token": challenge, "route": "text",
+	}, nil)
+	require.Equal(t, http.StatusAccepted, sent.Code, sent.Body.String())
+	partial := server.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]any{
+		"mfa_challenge_token": challenge, "method": "sms", "code": phoneRecoveryTestCode,
+		"include_remaining_methods": true,
+	}, nil)
+	require.Equal(t, http.StatusOK, partial.Code, partial.Body.String())
+	var body map[string]any
+	testhelpers.ParseJSON(t, partial, &body)
+	require.Equal(t, true, body["verified"])
+	require.Equal(t, true, body["mfa_required"])
+	require.Equal(t, "recovery_challenge", body["purpose"])
+	require.Equal(t, []any{"totp"}, body["methods"])
+	assert.NotContains(t, body, "phone_mfa")
+	assert.NotContains(t, body, "mfa_challenge_token")
+	assert.NotContains(t, body, "recovery_token")
+
+	code, err := totp.GenerateCodeCustom(secret, time.Now().Add(30*time.Second), totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	require.NoError(t, err)
+	complete := server.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]any{
+		"mfa_challenge_token": challenge, "method": "totp", "code": code,
+	}, nil)
+	require.Equal(t, http.StatusOK, complete.Code, complete.Body.String())
+	assert.Contains(t, complete.Body.String(), "recovery_token")
+}
+
+// TestPhoneRecoveryOptInContinuationAfterInlineProof proves the reverse order
+// presents a masked, route-scoped phone offer without granting recovery authority.
+func TestPhoneRecoveryOptInContinuationAfterInlineProof(t *testing.T) {
+	server, _, _, secret, challenge := phoneRecoveryFixture(t, []string{"totp"})
+	code, err := totp.GenerateCodeCustom(secret, time.Now().Add(30*time.Second), totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	require.NoError(t, err)
+	partial := server.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]any{
+		"mfa_challenge_token": challenge, "method": "totp", "code": code,
+		"include_remaining_methods": true,
+	}, nil)
+	require.Equal(t, http.StatusOK, partial.Code, partial.Body.String())
+	var body map[string]any
+	testhelpers.ParseJSON(t, partial, &body)
+	require.Equal(t, []any{"sms"}, body["methods"])
+	offer, ok := body["phone_mfa"].(map[string]any)
+	require.True(t, ok, partial.Body.String())
+	require.Equal(t, "+*******0123", offer["masked_destination"])
+	require.Equal(t, []any{"text"}, offer["routes"])
+	assert.Len(t, offer, 2)
+	assert.NotContains(t, body, "mfa_challenge_token")
+	assert.NotContains(t, body, "recovery_token")
+}
+
+// TestPhoneChallengeReceiptExhaustionKeepsTheLastDeliveryVerifiable proves the
+// accepted third send is truthfully final for resends, while its code remains
+// usable to finish the same recovery ceremony.
+func TestPhoneChallengeReceiptExhaustionKeepsTheLastDeliveryVerifiable(t *testing.T) {
+	ts, provider, user, _, challenge := phoneRecoveryFixture(t, nil)
+	resetPhoneRecoverySendBudget(t, ts, user)
+	claims, err := mfa.ValidateChallengeToken(challenge, testhelpers.TestJWTSecret, mfa.PurposeRecoveryChallenge)
+	require.NoError(t, err)
+	baselineStarts, baselineChecks := provider.callCounts()
+	send := func() *httptest.ResponseRecorder {
+		t.Helper()
+		return ts.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath, map[string]string{
+			"mfa_challenge_token": challenge, "route": "text",
+		}, nil)
+	}
+
+	first := send()
+	require.Equal(t, http.StatusAccepted, first.Code, first.Body.String())
+	var firstReceipt map[string]any
+	testhelpers.ParseJSON(t, first, &firstReceipt)
+	require.Equal(t, false, firstReceipt["resend_exhausted"])
+
+	for attempt := 2; attempt <= 3; attempt++ {
+		_, err = ts.DB.Exec(`UPDATE phone_mfa_operations SET next_send_at=clock_timestamp()-interval '1 second'
+			WHERE challenge_jti=$1`, claims.ID)
+		require.NoError(t, err)
+		receipt := send()
+		require.Equal(t, http.StatusAccepted, receipt.Code, receipt.Body.String())
+		var body map[string]any
+		testhelpers.ParseJSON(t, receipt, &body)
+		if attempt == 2 {
+			assert.Equal(t, false, body["resend_exhausted"])
+			continue
+		}
+		require.Equal(t, true, body["resend_exhausted"])
+		retryAfter, ok := body["retry_after"].(string)
+		require.True(t, ok)
+		expiresAt, ok := body["expires_at"].(string)
+		require.True(t, ok)
+		retry, err := time.Parse(time.RFC3339Nano, retryAfter)
+		require.NoError(t, err)
+		expires, err := time.Parse(time.RFC3339Nano, expiresAt)
+		require.NoError(t, err)
+		var operationExpiry time.Time
+		require.NoError(t, ts.DB.QueryRow("SELECT expires_at FROM phone_mfa_operations WHERE challenge_jti=$1", claims.ID).Scan(&operationExpiry))
+		require.True(t, claims.ExpiresAt.Before(operationExpiry))
+		assert.True(t, expires.Equal(claims.ExpiresAt.Time), "a receipt cannot outlive the signed challenge")
+		assert.True(t, retry.Equal(expires), "the final accepted receipt must cap retry_after at expiry")
+	}
+
+	exhausted := send()
+	require.Equal(t, http.StatusTooManyRequests, exhausted.Code, exhausted.Body.String())
+	assert.NotEmpty(t, exhausted.Header().Get("Retry-After"))
+	assert.NotContains(t, exhausted.Body.String(), "retry_after", "429 uses only Retry-After, not an operation receipt")
+	assert.NotContains(t, exhausted.Body.String(), "expires_at")
+
+	verified := ts.DoRequest(http.MethodPost, phoneRecoveryMFAVerifyPath, map[string]string{
+		"mfa_challenge_token": challenge, "method": "sms", "code": phoneRecoveryTestCode,
+	}, nil)
+	require.Equal(t, http.StatusOK, verified.Code, verified.Body.String())
+	assert.Contains(t, verified.Body.String(), "recovery_token", "exhausting resends must not invalidate the final accepted delivery")
+	starts, checks := provider.callCounts()
+	starts -= baselineStarts
+	checks -= baselineChecks
+	assert.Equal(t, 3, starts)
+	assert.Equal(t, 1, checks)
+}
+
+// TestPhoneChallengeReceiptCapsCooldownAtShortRemainingLifetime ensures a
+// pending ceremony with less than the send cooldown remaining advertises its
+// expiry, never a retry instant that lies beyond its authority.
+func TestPhoneChallengeReceiptCapsCooldownAtShortRemainingLifetime(t *testing.T) {
+	ts, _, _, _, challenge := phoneRecoveryFixture(t, nil)
+	claims, err := mfa.ValidateChallengeToken(challenge, testhelpers.TestJWTSecret, mfa.PurposeRecoveryChallenge)
+	require.NoError(t, err)
+	first := ts.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath, map[string]string{
+		"mfa_challenge_token": challenge, "route": "text",
+	}, nil)
+	require.Equal(t, http.StatusAccepted, first.Code, first.Body.String())
+	_, err = ts.DB.Exec(`UPDATE phone_mfa_operations
+		SET next_send_at=clock_timestamp()-interval '1 second', expires_at=clock_timestamp()+interval '10 seconds'
+		WHERE challenge_jti=$1`, claims.ID)
+	require.NoError(t, err)
+
+	short := ts.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath, map[string]string{
+		"mfa_challenge_token": challenge, "route": "text",
+	}, nil)
+	require.Equal(t, http.StatusAccepted, short.Code, short.Body.String())
+	var receipt map[string]any
+	testhelpers.ParseJSON(t, short, &receipt)
+	require.Equal(t, true, receipt["resend_exhausted"])
+	retryAfter, ok := receipt["retry_after"].(string)
+	require.True(t, ok)
+	expiresAt, ok := receipt["expires_at"].(string)
+	require.True(t, ok)
+	retry, err := time.Parse(time.RFC3339Nano, retryAfter)
+	require.NoError(t, err)
+	expires, err := time.Parse(time.RFC3339Nano, expiresAt)
+	require.NoError(t, err)
+	assert.True(t, retry.Equal(expires))
+}
+
+// TestPhoneChallengeOfferUsesCurrentRecoveryConsent proves the display offer
+// comes from the same durable factor and unwithdrawn route grant that the
+// recovery send path will later recheck.
+func TestPhoneChallengeOfferUsesCurrentRecoveryConsent(t *testing.T) {
+	server, provider, user, _, challenge := phoneRecoveryFixture(t, nil)
+	claims, err := mfa.ValidateChallengeToken(challenge, testhelpers.TestJWTSecret, mfa.PurposeRecoveryChallenge)
+	require.NoError(t, err)
+	handler := phoneRecoveryHandler(t, server, provider)
+
+	offer, err := handler.PhoneChallengeOffer(t.Context(), user.ID, claims.ID, true)
+	require.NoError(t, err)
+	require.NotNil(t, offer)
+	require.Equal(t, "+*******0123", offer.MaskedDestination)
+	require.Equal(t, []string{"text"}, offer.Routes)
+
+	_, err = server.DB.Exec(`UPDATE phone_mfa_consent_events SET retained_until=clock_timestamp()
+		WHERE user_id=$1 AND route='text' AND action='grant'`, user.ID)
+	require.NoError(t, err)
+	withdrawn, err := handler.PhoneChallengeOffer(t.Context(), user.ID, claims.ID, true)
+	require.NoError(t, err)
+	assert.Nil(t, withdrawn, "withdrawn consent must remove the advisory offer before a route can be shown")
+}
+
 // TestPhoneRecoveryStalePhoneFactorCannotFinish verifies that changing the
 // factor incarnation after the email proof and phone send invalidates the
 // final composite proof rather than falling back to email recovery.
@@ -307,7 +492,7 @@ func TestPhoneRecoveryChallengeBindsCurrentEpoch(t *testing.T) {
 	_, err := ts.DB.Exec(`UPDATE users SET credential_epoch = $1 WHERE id = $2`, epoch, user.ID)
 	require.NoError(t, err)
 
-	challenge := phoneRecoveryChallenge(t, ts, user)
+	challenge := phoneRecoveryChallenge(t, ts, user, "+*******0123")
 	challengeClaims, err := mfa.ValidateChallengeToken(challenge, testhelpers.TestJWTSecret, mfa.PurposeRecoveryChallenge)
 	require.NoError(t, err)
 	require.Equal(t, epoch, challengeClaims.CredentialEpoch)
@@ -465,7 +650,7 @@ func TestPhoneRecoveryTokenGuardsEveryRecoveryConsumer(t *testing.T) {
 	device := ts.DoRequest(http.MethodPost, phoneRecoveryDevicePath, phoneRecoveryDeviceBody(t, user.ID, deviceToken), nil)
 	require.Equal(t, http.StatusOK, device.Code, device.Body.String())
 
-	socialToken := completePhoneRecovery(t, ts, phoneRecoveryChallenge(t, ts, user))
+	socialToken := completePhoneRecovery(t, ts, phoneRecoveryChallenge(t, ts, user, "+*******0123"))
 	_, err := ts.DB.Exec(`INSERT INTO recovery_circles (id, user_id, threshold_k, total_shares_n, created_at)
 		VALUES ($1, $2, 2, 3, clock_timestamp())`, uuid.NewString(), user.ID)
 	require.NoError(t, err)
@@ -479,7 +664,7 @@ func TestPhoneRecoveryTokenGuardsEveryRecoveryConsumer(t *testing.T) {
 	// destination and source budgets so that the terminal consumer assertion is
 	// not obscured by the enrollment and earlier fixture ceremonies.
 	resetPhoneRecoverySendBudget(t, ts, user)
-	passwordToken := completePhoneRecovery(t, ts, phoneRecoveryChallenge(t, ts, user))
+	passwordToken := completePhoneRecovery(t, ts, phoneRecoveryChallenge(t, ts, user, "+*******0123"))
 	_, wrappedKey, salt := testhelpers.E2EETestKeys()
 	reset := ts.DoRequest(http.MethodPost, phoneRecoveryResetPath, map[string]string{
 		"recovery_token": passwordToken, "new_password": "Phone616RecoveryPassword!", "wrapped_private_key": wrappedKey,
@@ -534,7 +719,7 @@ func phoneRecoveryFixture(t *testing.T, reserved []string) (*testhelpers.TestSer
 	}
 	_, err = ts.DB.Exec(`UPDATE users SET recovery_hardened = TRUE, recovery_only_methods = $1 WHERE id = $2`, pqTextArray(reserved), user.ID)
 	require.NoError(t, err)
-	return ts, provider, user, secret, phoneRecoveryChallenge(t, ts, user)
+	return ts, provider, user, secret, phoneRecoveryChallenge(t, ts, user, "+*******0123")
 }
 
 func containsString(values []string, want string) bool {
@@ -546,7 +731,7 @@ func containsString(values []string, want string) bool {
 	return false
 }
 
-func phoneRecoveryChallenge(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser) string {
+func phoneRecoveryChallenge(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser, wantMask string) string {
 	t.Helper()
 	seedPhoneRecoveryCode(t, ts, user.Email, phoneRecoveryTestCode, user.ID)
 	verified := ts.DoRequest(http.MethodPost, phoneRecoveryVerifyCodePath, map[string]string{
@@ -562,6 +747,10 @@ func phoneRecoveryChallenge(t *testing.T, ts *testhelpers.TestServer, user testh
 	methods, ok := response["methods"].([]any)
 	require.True(t, ok)
 	require.Contains(t, methods, "sms")
+	offer, ok := response["phone_mfa"].(map[string]any)
+	require.True(t, ok, verified.Body.String())
+	require.Equal(t, wantMask, offer["masked_destination"])
+	require.Equal(t, []any{"text"}, offer["routes"])
 	return challenge
 }
 

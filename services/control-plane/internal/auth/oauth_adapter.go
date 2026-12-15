@@ -309,25 +309,26 @@ func (h *Handler) IssueMFAChallenge(ctx context.Context, userID string) (
 	loginMethods []string,
 	recoveryOnlyMethods []string,
 	webauthnOptions interface{},
+	phoneOffer *PhoneMFAOffer,
 	mfaEnabled bool,
 	err error,
 ) {
 	if h.mfaChecker == nil {
-		return "", nil, nil, nil, false, errors.New("mfa checker not wired")
+		return "", nil, nil, nil, nil, false, errors.New("mfa checker not wired")
 	}
 	// Use the error-returning login-method lookup as the enrollment gate.
 	// Recovery-only methods cannot satisfy an SSO challenge and must not turn
 	// an already-authorized SSO login into an unanswerable methods:[] response.
 	loginMethods, err = h.primaryLoginMethods(ctx, userID)
 	if err != nil {
-		return "", nil, nil, nil, false, fmt.Errorf("get login methods: %w", err)
+		return "", nil, nil, nil, nil, false, fmt.Errorf("get login methods: %w", err)
 	}
 	if len(loginMethods) == 0 {
-		return "", nil, nil, nil, false, nil
+		return "", nil, nil, nil, nil, false, nil
 	}
 	allMethods, err := h.mfaChecker.GetEnabledMethods(ctx, userID)
 	if err != nil {
-		return "", nil, nil, nil, false, fmt.Errorf("get enabled methods: %w", err)
+		return "", nil, nil, nil, nil, false, fmt.Errorf("get enabled methods: %w", err)
 	}
 	recoveryOnlyMethods = computeRecoveryOnlyMethods(allMethods, loginMethods)
 
@@ -337,12 +338,12 @@ func (h *Handler) IssueMFAChallenge(ctx context.Context, userID string) (
 	// user, which would surface as a 401 at the end of the MFA flow instead of here.
 	ssoEpoch, epochErr := h.readCredentialEpoch(ctx, userID)
 	if epochErr != nil {
-		return "", nil, nil, nil, false, fmt.Errorf("read credential epoch for SSO MFA challenge: %w", epochErr)
+		return "", nil, nil, nil, nil, false, fmt.Errorf("read credential epoch for SSO MFA challenge: %w", epochErr)
 	}
 
 	token, jti, err := h.mfaChecker.GenerateLoginChallenge(ctx, userID, true, ssoEpoch, securityevent.AuthSSO)
 	if err != nil {
-		return "", nil, nil, nil, false, fmt.Errorf("generate login challenge: %w", err)
+		return "", nil, nil, nil, nil, false, fmt.Errorf("generate login challenge: %w", err)
 	}
 
 	// Same posture as the password login: WebAuthn is offered only with the
@@ -350,11 +351,16 @@ func (h *Handler) IssueMFAChallenge(ctx context.Context, userID string) (
 	offered, webauthnOptions, err := h.webAuthnLoginOffer(ctx, userID, jti, loginMethods)
 	if err != nil {
 		h.discardLoginChallenge(ctx, userID, jti)
-		return "", nil, nil, nil, false, fmt.Errorf("offer SSO MFA methods: %w", err)
+		return "", nil, nil, nil, nil, false, fmt.Errorf("offer SSO MFA methods: %w", err)
+	}
+	phoneOffer, offered, err = h.phoneChallengeOffer(ctx, userID, jti, offered, false)
+	if err != nil {
+		h.discardLoginChallenge(ctx, userID, jti)
+		return "", nil, nil, nil, nil, false, fmt.Errorf("offer SSO phone MFA: %w", err)
 	}
 	h.emitSecurityEvent(ctx, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeRequired, AuthMethod: securityevent.AuthSSO})
 
-	return token, offered, recoveryOnlyMethods, webauthnOptions, true, nil
+	return token, offered, recoveryOnlyMethods, webauthnOptions, phoneOffer, true, nil
 }
 
 // VerifyPassword is the production binding for oauth.AuthAdapter.VerifyPassword.
