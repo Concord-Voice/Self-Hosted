@@ -12,7 +12,7 @@
 #     Cooldown cannot vary by advisory severity.
 #   - Each npm entry bundles its security updates into one pull request.
 #
-# This repository is mirrored into Hosted, so Hosted's dependabot.yml must not
+# This repository is mirrored downstream, so the mirror's dependabot.yml must not
 # watch any directory listed here.
 #
 # Any merged edit here makes Dependabot re-check every entry.

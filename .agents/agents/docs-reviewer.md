@@ -1,7 +1,7 @@
 ---
 name: docs-reviewer
-description: "Read-only documentation drift and redundancy detection for this repository. Detects when source changes land without corresponding doc updates, and when duplicated facts become inconsistent."
-tools: ["view_file", "grep_search", "find_by_name"]
+description: "Read-only docs drift and redundancy check."
+tools: ["read_file"]
 mainAgent: true
 subagent: true
 model: flash

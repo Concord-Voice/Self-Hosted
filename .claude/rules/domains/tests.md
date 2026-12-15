@@ -8,18 +8,18 @@ paths:
   - "scripts/test-*.sh"
 ---
 
-> **Imported from Concord-Voice-Alpha (@771eb3c) at the repo split.** References to `client/desktop/**`, `docs/runbooks/deploys.md`, `docs/reference/as-built-ledger.md`, `docs/superpowers/**`, managed (hosted) deploy workflows and Alpha's org rulesets point at Alpha, Desktop or the private ops repos. Use them for context; they are not files or CI in this repo.
+> Paths under client/desktop/ in this file belong to the separate Desktop repo, which keeps them under desktop/ (for example desktop/tests/onceQueueLeak.setup.ts). The infrastructure/github/ and scripts/public-mirror/ paths, and some .github/scripts/ files, it cites are not in this repository. Treat them as background, not as files to open.
 
 ## Test the consumer, not the handshake
 
 **A test that asserts a value is PASSED must be paired with one asserting it is OBEYED.**
 
-Founding incident (PR #3145): `ScreenShareOptions.streamAudio` shipped to a green suite with
-**zero readers**. The picker set it, the service forwarded it, and the capture path never
-looked at it — so turning "Stream Audio" off still published the user's whole desktop mix to
-the channel. Thirty-five picker tests passed throughout.
+Example: a `ScreenShareOptions.streamAudio` field with **zero readers** passes a green suite.
+The picker sets it, the service forwards it, and the capture path never looks at it — so
+turning "Stream Audio" off still publishes the user's whole desktop mix to the channel, and
+every picker test passes.
 
-Every test written for that field asserted one of two things:
+Tests of that shape assert one of two things:
 
 ```ts
 expect(onSelect).toHaveBeenCalledWith('screen:0', expect.objectContaining({ streamAudio: false }));
@@ -42,27 +42,23 @@ expect(getUserMedia.mock.calls[0][0].audio).toBe(false);
 ```
 
 **How to spot the gap in review:** a field with more write sites than read sites is the smell.
-`grep` the identifier across `client/desktop/src/`; if every hit is an assignment, a prop-drill,
-or a test, nothing consumes it. See
-`client/desktop/tests/unit/services/voiceService.captureSeam.test.ts` for the shape. Paths in
-this section are repository-relative — the example is desktop-renderer code, so a reviewer
-running from the repository root needs the `client/desktop/` prefix to resolve any of it.
+`grep` the identifier across the source tree; if every hit is an assignment, a prop-drill,
+or a test, nothing consumes it. The example is desktop-renderer code, which lives in the
+separate Desktop repo; see its `voiceService.captureSeam.test.ts` for the shape.
 
 ## The converse: a branch that is OBEYED must be proven REACHED
 
 The section above pairs *a value is PASSED* with *a value is OBEYED*. This is its mirror,
 and it is a different defect: a branch that obeys its input perfectly, reached by nobody.
 
-Founding incident (#3198 PR 2, Phase-8 review): `screenAudioRefusalMessage` gained a
-`platform` parameter to fix a real bug — a Linux user sharing a window was told to *"share a
-whole screen to include sound"*, which on Linux is equally silent. The parameter landed. The
-branch landed. Its tests landed and passed. **The sole production call site was never
-updated**, so `platform` defaulted to `null` and the branch was dead outside the tests that
-passed it by hand. The as-built entry (then in `CLAUDE.md`, now
-`docs/reference/as-built-ledger.md`) and the commit message both recorded the defect as fixed, and
-the value the call needed (`this.cachedPlatform`) was already read 34 lines above it.
+Example (desktop renderer, in the Desktop repo): `screenAudioRefusalMessage` gains a
+`platform` parameter to fix a real bug — a Linux user sharing a window is told to *"share a
+whole screen to include sound"*, which on Linux is equally silent. The parameter, the branch
+and its tests all pass, but **the sole production call site is not updated**, so `platform`
+defaults to `null` and the branch is dead outside the tests that pass it by hand, while the
+value the call needs (`this.cachedPlatform`) is already read a few lines above it.
 
-Three layers of test surrounded that code, and every one was blind by construction:
+Three layers of test surround that code, and every one is blind by construction:
 
 | Test | Asserts | Why it cannot see a broken caller |
 |---|---|---|
@@ -70,8 +66,8 @@ Three layers of test surrounded that code, and every one was blind by constructi
 | `screenAudioVerdictAgreement.test.ts` | a table MIRRORING the verdict switch | a mirror of a switch cannot see that switch's body |
 | `voiceService.screenAudioToggle.test.ts` | the real caller — but 3 of its 5 refusal cells | no row varied `platform` for a window target |
 
-The third is the painful one: the right test already existed, at the right layer, and simply
-did not vary the input whose absence was the defect.
+The third is the painful one: the right test already exists, at the right layer, and simply
+does not vary the input whose absence is the defect.
 
 **The rule:** when a pure helper gains a parameter, the regression test goes at the CALLER and
 must VARY the new parameter there. A helper-level test proves a branch EXISTS; only a
@@ -125,8 +121,7 @@ the signal), and `pipefail` turns that into a non-zero pipeline. A positive asse
 then fails on a MATCH; a negated one (`! printf … | grep -q X`) passes while `X` is
 present. It is timing-dependent — measured at 2 in 18,000 runs on a 365-byte value —
 so it surfaces as a flake. Use `grep -q X <<<"$OUT"`, or `grep -q X < <(cmd)` for a
-command's output. Founding incident: `scripts/test-check-mirror-pairing.sh` in CI run
-35924955957, after `check-mirror-pairing.sh` had already been fixed for the same shape.
+command's output.
 
 **Prove it by mutation, not by inspection.** Revert the fix the case exists for and
 confirm the case goes red. A surviving mutant means the assertion is not attached to
@@ -138,17 +133,11 @@ way to reach the same failure, and the older case silently stops pinning its own
 Mutating only the branches you added cannot see this: the new cases all go red on cue
 while the shadowed one stays green.
 
-Founding incident: PR
-#3146 — three
-instances of one shape in a single file. Cases asserting `exit 1` on a wiring lint
-passed off an *implementation-path* branch while claiming to pin the *suite-path*
-branch, because the fixture happened to contain both. Two were found by mutation
-testing during authoring and fixed; the third shipped and was caught in review. A
-fourth mutant survived on the crash-vs-diagnosis shape above. A fifth appeared the other
-way round: a preamble gate added to the changelog promoter ran *before* its
-duplicate-version guard, so the duplicate case — untouched, and green since long before
-that PR — could no longer fail for its own reason, and deleting the guard it named left
-every one of the 28 cases passing.
+Example: cases asserting `exit 1` on a wiring lint pass off an *implementation-path*
+branch while claiming to pin the *suite-path* branch, because the fixture happens to
+contain both. The other way round: a preamble gate added to a changelog promoter runs
+*before* its duplicate-version guard, so the untouched, long-green duplicate case can no
+longer fail for its own reason, and deleting the guard it names leaves every case passing.
 
 **The mirror shape — a new branch DOWNSTREAM of an existing one, sharing its
 observable — hides until the old guard is deleted.** A refusal added *after* an
@@ -177,12 +166,10 @@ Prove it with three arms, because two cannot tell you whether the vacuity was re
 
 Without the third arm you have fixed something you never demonstrated was broken.
 
-Second occurrence of the class, PR
-#3363 — a new
-non-canonical-`user_id` refusal in the media-plane socket middleware reused the
-`'Invalid token: missing user_id'` string of the presence check directly above it. Delete
-the presence check and `rejects token missing user_id claim` passed off the new branch.
-Measured at all three arms above; the third confirmed it.
+Example: a non-canonical-`user_id` refusal in the media-plane socket middleware that reuses
+the `'Invalid token: missing user_id'` string of the presence check directly above it. Delete
+the presence check and `rejects token missing user_id claim` passes off the new branch; the
+third arm above confirms it.
 
 ## Go Tests
 - stdlib `testing` + `stretchr/testify` (assert, require)
@@ -201,9 +188,7 @@ Measured at all three arms above; the third confirmed it.
   Enforced by `scripts/check-no-single-return-json-assertion.sh` at pre-commit **and**
   whole-tree in `pr-ci.yml`'s `static-guards` job; `scripts/json-assertion-allowlist.txt` holds
   the shrinking set of not-yet-swept files and errors on a stale entry, which is what forces
-  each sweep PR to delete its own entries. Founding sweep:
-  #2811; helpers proven in
-  PR #2804.
+  each sweep PR to delete its own entries.
 - **A negative WebSocket window needs a quiet channel and a live observer.** "Read for N ms and
   fail on frame X" proves nothing unless both hold. (1) Every OTHER producer of X is drained
   before the stimulus, by construction: a client gets `server_voice_counts` from the
@@ -220,18 +205,16 @@ Measured at all three arms above; the third confirmed it.
   arrives as a per-user `left` OR a channel-wide `room_empty`, and a reader that knows only one
   form lets the other through.
   Go counterpart of § Async assertions' "never wrap a negative assertion in `waitFor`".
-  Founding incident: `TestHandleHeartbeat_AmbiguousCommitEmitsNoRosterOrCountRemoval` flaked on
-  (1) in CI run 36530282352 and was vacuous on (2) underneath — three emitting mutants
-  survived it 20/20. A `@red-team` pass on the first fix then found a `room_empty` emission
-  the reader could not see.
+  `TestHandleHeartbeat_AmbiguousCommitEmitsNoRosterOrCountRemoval` is a test that must hold
+  both (1) and (2), and match both wire forms.
 - **A P-384 point in an account-authority fixture must be a real point on the curve.** The
   `authoritycontract` codec checks every 97-byte point position (`kP97`, `checkPoint` in
   `crypto.go`), so a fixture made of `0x04` plus filler bytes makes `Encode()` return nil. The
   test then fails for a reason that has nothing to do with its assertion, or a refusal it
   expects comes from the codec instead of the rule it names. Derive a fixture point as `b·G`
   through `crypto/ecdh` (`P384().NewPrivateKey` over a fixed scalar), or use
-  `authoritytest.Point(key)`. It happened three times in #3587 PR-B1, in `trPoint`
-  (`authoritycontract`), `pt` (`authority/policy`) and `p97` (`authority/store`).
+  `authoritytest.Point(key)`. The point helpers `trPoint` (`authoritycontract`), `pt`
+  (`authority/policy`) and `p97` (`authority/store`) are where this goes wrong.
 - **Find files relative to the package directory, never with `runtime.Caller`.** `go test`
   starts each test binary in its package's source directory, so `os.ReadFile("handlers.go")`
   and `filepath.Join("..", "..", "migrations")` work everywhere. `runtime.Caller` returns a
@@ -246,7 +229,7 @@ Measured at all three arms above; the third confirmed it.
 
 Two backends, two different mechanisms, and neither is obvious from reading a test.
 
-### Redis — one private logical database per process (#2680)
+### Redis — one private logical database per process
 
 `internal/testhelpers/redistest` allocates a Redis logical DB index **once per
 OS process**, by `INCR` on `concord:testredis:seq` in a reserved DB 0. Because
@@ -254,10 +237,8 @@ OS process**, by `INCR` on `concord:testredis:seq` in a reserved DB 0. Because
 per-package within a run and per-session across worktrees — one mechanism, both
 collisions.
 
-- **It is on by default and there is nothing to opt into.** Note the polarity,
-  which is the reverse of what people assume: before #2680, leaving `REDIS_URL`
-  unset was the *broken* configuration, because unset is what pinned DB 1 for
-  everyone.
+- **It is on by default and there is nothing to opt into**, with `REDIS_URL` set
+  or unset.
 - **Get a client from `redistest`**, never by hand:
   `redistest.Client(t)`, or `redistest.Options(t)` when you need to mutate
   options before dialling. `redistest.URL(t)` and `redistest.DB(t)` are there
@@ -271,9 +252,9 @@ collisions.
   `redis:6379` does not. Both parse, and both name the same server — but an opaque
   URL puts the authority in `url.URL.Opaque` and leaves `Path` empty, and
   `URL.String()` emits `Opaque` *instead of* `Path`, so the per-process index
-  cannot be written into it. Left unchecked this failed silently in the worst
-  possible direction: allocation reported success, its probe PINGed fine (having
-  selected DB 0), and every client in the process shared DB 0. `rewriteURL` now
+  cannot be written into it. Unchecked, this fails silently in the worst
+  possible direction: allocation reports success, its probe PINGs fine (having
+  selected DB 0), and every client in the process shares DB 0. `rewriteURL`
   asserts the returned URL actually resolves to the index it was asked for, so
   this fails loudly at allocation instead.
 - **DB 0 is reserved** for the ticket counter and the dev app's own data, and is
@@ -282,9 +263,8 @@ collisions.
   pre-commit **and** as two explicit steps in `pr-ci.yml`'s `static-guards` job
   (the guard whole-tree, plus its own self-test) — nothing invokes `pre-commit`
   in CI, so the hook alone would be invisible to a `--no-verify` commit, an
-  uninstalled hook, or a fork PR. Thirteen packages had independently hand-rolled
-  their own client before #2680, which is why this is enforcement and not a
-  convention.
+  uninstalled hook, or a fork PR. Packages tend to hand-roll their own client,
+  which is why this is enforcement and not a convention.
 
 > **What `Reset` guarantees, and what it does not.** It is a **mis-wiring check,
 > not a mutual-exclusion primitive.** Ownership is *computed*, never *registered*:
@@ -325,7 +305,7 @@ ordinary runner concurrency keep well out of reach.
 production — it does **not** set `ContextTimeoutEnabled`, which
 `internal/database/redis.go` sets on every production client.
 
-### Redis — frozen clock and dead clients for counter tests (#3455)
+### Redis — frozen clock and dead clients for counter tests
 
 Counter and window logic (`stepup.DeleteSoftLock`, the message and DM delete
 handlers, the router composition test) runs on an in-process `miniredis`
@@ -365,8 +345,7 @@ only in `internal/testhelpers/`; production generates a random one.
 Unlike Redis, Postgres is **not** isolated per process. `testhelpers/testdb`
 takes a single global `pg_advisory_lock(0x434f4e434f5244)` for every
 `SetupTestDB` caller, refcounted per call, with a 120 s timeout. Every test
-process on the machine queues on that one lock. This is tribal knowledge that was
-previously visible only by running `psql -l`.
+process on the machine queues on that one lock.
 
 **Consequence for running two worktrees concurrently: don't, unless you give one
 its own database.** Both default to the same `DATABASE_URL`, and there are two
@@ -391,8 +370,7 @@ independent hazards — only one of which migration parity touches.
 **The remedy for (1) is separation, not synchronization:** point the second
 worktree at its own database (`DATABASE_URL=…/concord_test_wt2` — migrations run
 automatically on first `SetupTestDB`), or run the two serially. Matching
-migration counts addresses (2) only. Fixing this properly is tracked in
-#2790.
+migration counts addresses (2) only.
 
 **Concurrent transaction teardown:** unblock or cancel the loader as needed, then join
 any competing transaction operation with a bounded wait. Check its explicit `Rollback`
@@ -405,21 +383,21 @@ cleanup paths.
 ### What `-p 1` is actually for
 
 It is **not** about coverage: `-coverprofile` merges across packages regardless
-of `-p`. Since #2680 it is also **not** about Redis. Two reasons remain, and both
-are still live:
+of `-p`. It is also **not** about Redis (each process has its own logical
+database). Two reasons apply:
 
 1. The single global `pg_advisory_lock` above — N concurrent package binaries
    queue on it and the tail can exceed the 120 s timeout.
 2. `internal/voice` and `internal/rbac` share the `voice.enforce.*` NATS subject
    space and cross-talk when run concurrently.
 
-Measured after the Redis fix landed: seven packages run concurrently **without**
+Measured: seven packages run concurrently **without**
 `-p 1` fail widely — including `TestMigration000072_CodeRedemptions`, a pure
 Postgres test — and pass cleanly with it. Dropping the flag for wall clock is a
 separate, measured change.
 
 ## TypeScript/React Tests
-- Vitest + @testing-library/react
+- Vitest + `@testing-library/react`
 - **Always call `resetAllStores()` in `beforeEach`** — state leakage causes flaky tests
 - Set up auth context: `useAuthStore.getState().setAccessToken('mock-token')`
 - MSW for API mocking — NOT direct fetch mocks (a `vi.spyOn(globalThis, 'fetch')` that calls through only records the init; MSW still answers)
@@ -490,35 +468,26 @@ the `mockClear`-does-not-drain / `mockReset`-does asymmetry, and the
 red rather than quietly removing the protection.
 
 **A green suite is not evidence either way, and this is the part to internalise.**
-The suite was green BEFORE the drains landed, which constrains every crossing to
-one of two cases: the consuming assertion never read the value, or the leaked
-value happened to equal the intended one. There is no third case — a
-value-dependent consumer handed something different would already have been red.
-So a green run after the fix is what you get whether or not a vacuity exists. It
-is a non-regression check. **What the drain actually earns is that each fixture
-becomes live**: mutating it now turns the test red, where before the mutation was
-a no-op. Only a post-fix mutation of the specific fixture settles the question.
+A suite that is green before a drain constrains every crossing to one of two
+cases: the consuming assertion never read the value, or the leaked value happened
+to equal the intended one. There is no third case — a value-dependent consumer
+handed something different would already be red. So a green run after the drain
+is what you get whether or not a vacuity exists. It is a non-regression check.
+**What the drain actually earns is that each fixture becomes live**: mutating it
+then turns the test red, where before the mutation was a no-op. Only a post-fix mutation of the specific fixture settles the question.
 
-Founding audit: 2026-09-17, after PR
-#2364 hit it
-in `ConversationList.test.tsx`. Of 137 files using a `*Once`, 101 also call
-`clearAllMocks` and 5 had a later test consume the leaked value. (A sixth figure
-— 15 files leaving a queue undrained at a boundary — came from a one-time
-instrumented run and cannot be reproduced by the shipped guard, which reports
-crossings only.) **Two** tests were proven vacuous by mutation, both in
-`permissionManager.test.ts` and both fed by the same leaked `'denied'`: "falls
-through to macOS check in packaged mode" asserted `'denied'` while its own
+Example: in `permissionManager.test.ts` one leaked `'denied'` fed two tests.
+"falls through to macOS check in packaged mode" asserted `'denied'` while its own
 fixture said `'authorized'` and still passed, and "returns all permission types"
 read `'denied'` for notifications while its fixture said `'authorized'` —
 surviving only because it asserted `toHaveProperty` and never a value.
 
-**The prior art was much larger than it looked, which is the real argument for
-the rule.** `useMessageFetch.test.ts` carried a hand-rolled local drain naming
-this exact mechanism, and `PrivacySecuritySection.test.tsx` carried **46** more
-as a chained `mockApiFetch.mockReset().mockResolvedValueOnce(…)` in individual
-tests — authors draining a queue their own `beforeEach` had filled, one test at a
-time, for as long as the file has existed. The mechanism was understood in
-practice and never written down, so every new test re-derived it or leaked.
+**Hand-rolled drains are the argument for the rule.** A local drain naming this
+mechanism (`useMessageFetch.test.ts`), or a chained
+`mockApiFetch.mockReset().mockResolvedValueOnce(…)` repeated test by test
+(`PrivacySecuritySection.test.tsx`), means authors are draining a queue their own
+`beforeEach` filled, one test at a time. Without the written rule every new test
+re-derives it or leaks.
 
 ### A new unconditional call in `main.ts` owes every mock of its module
 
@@ -533,9 +502,9 @@ beside an all-green count; before it, the window is never built and unrelated
 assertions (zero `close` listeners) fail. Grep before adding the call:
 `grep -rlE "vi\.mock\(['\"][./]*.*main/<module>['\"]" client/desktop/tests`.
 
-Founding pair: `setAudiocapPortSink` (#3198 PR 3, green count plus unhandled error)
-and `setAudiocapInterruptListener` (#3394 PR 2, five quit-lifecycle failures once
-the call moved above `registerAudiocapIpc`).
+Examples: `setAudiocapPortSink` (after `createWindow`: green count plus an unhandled
+error) and `setAudiocapInterruptListener` (above `registerAudiocapIpc`: quit-lifecycle
+failures).
 
 ### Async assertions — wait on the thing you are asserting about
 
@@ -590,11 +559,8 @@ there is no act-exit flush of passive effects. Resolution then depends on the
 ordering between React's Scheduler macrotask and RTL's own `setTimeout(0)` — a
 race with no guaranteed winner.
 
-Second incident: PR
-#2817 — a bare
-`toHaveFocus()` after `findByRole` reddened `main`; focus is applied by a
-`useEffect` keyed on the error state, and the identical pattern sat latent in a
-sibling screen's test.
+Example: a bare `toHaveFocus()` after `findByRole`, where focus is applied by a
+`useEffect` keyed on the error state.
 
 **Never wrap a negative assertion in `waitFor`.** It retries until its callback
 stops throwing, so an emptiness or absence check passes on the *first* poll whether
@@ -613,14 +579,12 @@ missing gate — do not reach for `waitFor` on the negative itself, and do not
 "finish the job" by wrapping the remaining bare assertions in a file whose
 positive ones were just fixed.
 
-Founding incident: PR
-#2806 — one
-live-region assertion failed during a full-suite run while passing 19/19 in
-isolation; four more sites in the same file carried the identical latent race.
+Example: a live-region assertion that fails in a full-suite run while passing every
+time in isolation.
 
 ### MSW 3 answers at the socket, not at `fetch`
 
-Since msw 3 (`@mswjs/interceptors` 0.45), `setupServer` lets the real undici `fetch`
+Under msw 3 (`@mswjs/interceptors` 0.45), `setupServer` lets the real undici `fetch`
 run and intercepts the HTTP request it writes. Four consequences:
 
 - **A handler's `request` is rebuilt from the wire.** Its `signal`, `cache`,
@@ -632,7 +596,7 @@ run and intercepts the HTTP request it writes. Four consequences:
   A client abort does reach the handler's `signal` once the socket closes, but
   late, so `aborted === false` on it proves nothing; read the caller's.
 - **A request reaches MSW several event-loop turns after `fetch()`.** `await act(…)`
-  no longer covers a round-trip, and an element that renders before the answer
+  does not cover a round-trip, and an element that renders before the answer
   (a default-state switch, a stop button, the first of two cards) is not a gate.
   Gate on the DOM change the answer causes. A test that ends with a request in
   flight hands it to the next test's handlers, so a "nothing happened" test needs
@@ -650,20 +614,15 @@ run and intercepts the HTTP request it writes. Four consequences:
   dispatcher slots so Node 24 (undici 7) and Node 26 (undici 8) are covered. Keep it. `vi.getTimerCount()` still
   counts undici's timers, so a test about its own timers tracks its handles.
 
-Founding migration: PR
-#3809 — 114
-failures in fourteen test files, fixed there and in the shared `tests/setup.ts`;
-none a production defect.
-
 ### `server.listen` takes `onUnhandledFrame`; the old name is ignored without a sound
 
-msw 3 renamed `onUnhandledRequest` to `onUnhandledFrame`, because the option now
+msw 3 renamed `onUnhandledRequest` to `onUnhandledFrame`, because the option
 covers any network frame, a WebSocket connection as well as a request. It accepts
 `'bypass' | 'warn' | 'error'`, or a callback
 `({ frame, defaults: { warn, error } }) => void | Promise<void>`, and defaults to
 `'warn'`. The old name is not an error: test files are not type-checked by the
-pre-commit or CI typecheck, so `server.listen({ onUnhandledRequest: 'error' })` compiled, ran
-and let every unmocked request through. 106 files carried it until the rename.
+pre-commit or CI typecheck, so `server.listen({ onUnhandledRequest: 'error' })` compiles, runs
+and lets every unmocked request through.
 
 - **Write `onUnhandledFrame: 'error'` in a new file.** An unmocked request then rejects
   with `fetch failed` (cause: `Cannot bypass a request when using the "error" strategy`),
@@ -704,13 +663,12 @@ nothing: React's dev double-invoke pass treats the first placed fiber of a commi
 unit and only replays it when StrictMode is that fiber or an ancestor of it. Components
 still render twice either way, which is why a nested StrictMode looks like it works.
 
-**The suite stays green while reproducing nothing.** Measured 2026-10-06 (#2365) with a
-probe component: topmost StrictMode logged setup → cleanup → setup, nested StrictMode
-logged setup only. The defect it hid was a cleanup that cleared a store on unmount and
-therefore also cleared it during the replay (`SettingsPage.tsx`'s focus-request clear),
-which `SettingsPage.focus-request-strict-mode.test.tsx` pins. `MessageList.test.tsx`'s
-StrictMode case had already found the same trap and recorded it in a comment; this is
-the second occurrence.
+**The suite stays green while reproducing nothing.** Measured with a probe component:
+topmost StrictMode logs setup → cleanup → setup, nested StrictMode logs setup only. The
+defect it hides is a cleanup that clears a store on unmount and therefore also clears it
+during the replay (`SettingsPage.tsx`'s focus-request clear, which
+`SettingsPage.focus-request-strict-mode.test.tsx` pins; `MessageList.test.tsx`'s
+StrictMode case records the same trap in a comment).
 
 ### A test under `client/` reads only what the public mirror publishes
 
@@ -718,10 +676,7 @@ the second occurrence.
 other paths: a few `docs/` and `infrastructure/` files, one `scripts/` file, and no
 `.github/workflows/*` (the mirror gets its own workflows from the overlay). The public CI
 runs the mirrored tests, so a test that reads an unpublished file at collection fails with
-ENOENT there and loses EVERY test in its file, while the private suite stays green. The
-manifest already records the first occurrence (the #2022 parity test, fixed by allowing the
-one file it read); the packaged-app wiring tests in `verify-packaged-app.test.ts` (#3821)
-were the second.
+ENOENT there and loses EVERY test in its file, while the private suite stays green.
 
 Pick one: read a published path; add a file-level `allow` to the manifest for the single
 file the test needs; or skip behind a marker only the mirror has (the overlay's
@@ -732,21 +687,21 @@ files it reads are the signing-pipeline workflows. To reproduce, run the test in
 
 ## Schema-validated handler tests
 
-WebSocket handlers in `client/desktop/src/renderer/hooks/messaging/useWebSocketMessages.ts` operate on payloads already narrowed by `WebSocketEventSchema` (zod 4 discriminated union, see `.claude/rules/frontend.md` (in Desktop) § WebSocket payload validation). Consequence for the test suite:
+WebSocket handlers in `client/desktop/src/renderer/hooks/messaging/useWebSocketMessages.ts` operate on payloads already narrowed by `WebSocketEventSchema` (zod 4 discriminated union, see the Desktop repo's frontend rules § WebSocket payload validation). Consequence for the test suite:
 
-- **DO NOT** test in-handler bail paths for fields the schema guarantees (e.g., "ignores message when `channel_id` missing"). After PR #1184 these branches are structurally unreachable — Istanbul will report them as uncovered forever, and they encode behavior that can never fire in production.
+- **DO NOT** test in-handler bail paths for fields the schema guarantees (e.g., "ignores message when `channel_id` missing"). These branches are structurally unreachable — Istanbul will report them as uncovered forever, and they encode behavior that can never fire in production.
 - **DO** test the schema-rejection boundary itself once, in the flat dedicated suite (`client/desktop/tests/unit/services/websocketService.dispatch.test.ts`), which exercises production `client/desktop/src/renderer/services/messaging/websocketService.ts`. Cover: malformed envelope, unknown event type, missing required field per schema. Assert `wireViolationCount` increments and the handler is NOT invoked.
 - **DO** test the in-handler `.optional()` field branches that the schema legitimately permits (e.g., `VoiceStateUpdateSchema.username` may be undefined; a handler that supplies a fallback `'Unknown'` should have a test asserting the fallback fires).
 
 When removing a defensive in-handler check that the schema now guarantees, leave a removal comment matching the pattern in `useWebSocketMessages.coverage.test.ts` so future readers don't reintroduce the check:
 
 ```ts
-// Removed in #709: `<event> handler — edge cases` tested in-handler bail
+// Removed in #<issue>: `<event> handler — edge cases` tested in-handler bail
 // when <field> was missing. Now structurally guaranteed by zod at
 // dispatch boundary; equivalent coverage in websocketService.dispatch.test.ts.
 ```
 
-## Desktop release trust tests (#2274)
+## Desktop release trust tests
 
 Changes to `build-desktop.yml`, `main-ci.yml`, the desktop release trust
 checker, or its policy inputs MUST run both the live-tree check and its
@@ -774,7 +729,7 @@ network call, or live secret/environment mutation for this harness.
 - Every new source file needs a corresponding test file
 - Every new function: at least one happy-path and one error-path test
 
-## Drag-and-drop tests under jsdom (post-#2359)
+## Drag-and-drop tests under jsdom
 
 jsdom implements neither `DragEvent` nor `DataTransfer`. Testing Library's
 `createEvent` resolves `window[EventType] || window.Event`, so

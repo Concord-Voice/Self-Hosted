@@ -70,7 +70,10 @@ command). For a genuine user-facing command suggestion where the slash IS correc
 "Run `/verify-quality-gate` to check locally" row shown to the human), add an inline
 `<!-- dispatch-lint:ok — <reason> -->` marker on that line to exempt it.
 
-## How the lint works (`scripts/check-skill-dispatch-targets.sh`)
+## What the lint checks
+
+ADT does not ship this lint; your repo supplies it (for example a
+`scripts/check-skill-dispatch-targets.sh` run from pre-commit). It should:
 
 1. Builds the DISABLED set from every `.claude/skills/*/SKILL.md` frontmatter
    (`disable-model-invocation: true`).
@@ -80,12 +83,21 @@ command). For a genuine user-facing command suggestion where the slash IS correc
 4. **Catalog check** — in `_shared/dispatchable-skills.md`, fails any `### ` candidate-entry header naming a disabled skill that lacks the `user-invoked` marker (see "Catalog entries for disabled skills" above).
 5. Does not attempt plugin-command detection (see the false-positive note above).
 
-Regression test: `scripts/test-check-skill-dispatch-targets.sh`.
+Give the lint its own regression test.
 
-## Background
+**Why.** A rejected dispatch surfaces only mid-run, after the calling skill has committed to
+it; the lint moves that failure to commit time.
 
-Founding incident: an orchestrator skill instructed the model to dispatch another skill
-that had `disable-model-invocation: true` set. The harness rejected the model-invocation
-with `Skill <name> cannot be used with Skill tool due to disable-model-invocation`, and the
-failure only surfaced mid-run — well after the calling skill had already committed to the
-dispatch. This rule exists to catch that class of bug at commit time instead.
+## Mirrored skills
+
+A skill such as `dev-lifecycle` may be mirrored into other harnesses' skill directories (for
+example `.codex/skills/` and `.github/skills/`), so it can be read by harnesses that do not all
+expose the same tools. **The mirrors are not byte-identical:** the generator applies mechanical
+substitutions on the way through, so write every sentence to stay true under them. A primitive
+that is native to one harness is absent from the others; give it a fallback in the skill's
+primitive-availability table.
+
+**Do not reintroduce a bare harness name into a primitive-availability block.** The generator
+rewrites one vendor name into another, so a sentence that names the owning harness inverts its own
+meaning in the mirror: it tells a Codex reader that these are *its* natives, which is exactly
+backwards.

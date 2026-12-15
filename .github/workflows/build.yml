@@ -11,7 +11,7 @@ on:
   # this workflow is invoked via workflow_call from BOTH orchestrators:
   # pr-ci.yml (pull_request) and main-ci.yml (push: main, restored in #1510).
   # NOTE: no required_status_checks rule exists since #1373 — these job
-  # contexts are advisory until the #1380 Alpha repo-ruleset lands (see
+  # contexts are advisory until the #1380 repo ruleset lands (see
   # docs/policies/branch-protection.md "Required Status Checks").
   # The post-merge run was reinstated by repo-admin decision (2026-06-14,
   # #1510): #919 had dropped it as "wasted compute," but SonarCloud's
