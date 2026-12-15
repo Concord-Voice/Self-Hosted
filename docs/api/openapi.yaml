@@ -5414,6 +5414,15 @@ paths:
                           supported and missing/false as confirmed unsupported.
                           Fetch, non-2xx, or schema failures are errors and must
                           preserve the last confirmed support state.
+                      linkPreviewPolicySync:
+                        type: boolean
+                        description: >-
+                          Optional capability for the independent encrypted
+                          link-preview-policy record. True means the GET/PUT
+                          policy contract and password-rotation domain are both
+                          available. Missing or false confirms unsupported;
+                          request, status, or schema failures are not an
+                          unsupported answer and clients must fail closed.
                   policyVersion:
                     type: string
                     description: Bumped when the server policy set changes.
@@ -19847,6 +19856,7 @@ paths:
                 oneOf:
                 - $ref: '#/components/schemas/PresenceOverrideConflict'
                 - $ref: '#/components/schemas/SyncDomainVersionConflict'
+                - $ref: '#/components/schemas/LinkPreviewPolicyClientUpdateRequired'
         '429':
           $ref: '#/components/responses/RateOrStepUpBudgetLimited'
         '503':
@@ -19988,6 +19998,91 @@ paths:
                 properties:
                   version:
                     type: integer
+  /users/me/link-preview-policy:
+    get:
+      tags:
+      - Users
+      summary: Get link-preview policy
+      operationId: getLinkPreviewPolicy
+      description: >-
+        Retrieve the caller's independent client-encrypted link-preview policy.
+        The server stores and returns opaque ciphertext only; it never receives
+        domains, policy mode, or tracking choices. A null value confirms that no
+        dedicated record exists. Rate limit: 30 requests per minute (user-based).
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Link-preview policy, or null when no record exists
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [link_preview_policy]
+                properties:
+                  link_preview_policy:
+                    nullable: true
+                    allOf:
+                    - $ref: '#/components/schemas/LinkPreviewPolicyRecord'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    put:
+      tags:
+      - Users
+      summary: Update link-preview policy
+      operationId: updateLinkPreviewPolicy
+      description: >-
+        Conditionally create or update the caller's opaque encrypted policy.
+        expected_version zero creates only when absent; a positive value updates
+        only that version. A first-write import from legacy preferences also
+        supplies expected_preferences_version, which is checked in the same
+        transaction. The server broadcasts link_preview_policy_updated with the
+        resulting version only after an ordinary write commits. Rate limit: 10
+        requests per minute (user-based).
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateLinkPreviewPolicyRequest'
+      responses:
+        '200':
+          description: Link-preview policy stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version]
+                properties:
+                  version:
+                    type: integer
+                    minimum: 1
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: The expected policy or import-source version did not match
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkPreviewPolicyVersionConflict'
+        '413':
+          description: Request body exceeds 256 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Policy write failed; no policy fields are returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /users/me/privacy:
     get:
       tags:
@@ -21497,6 +21592,8 @@ paths:
         | `profile_updated` | `user_id`, `username`, `display_name`, `avatar_url`, `header_image_url`, `color_scheme`, `server_tag`, `badge_server_id` (self-only) | Profile changed (including server-tag badge updates, clears, revocations, or edits); delivered to the owner and accepted friends, shared-server peers and current DM co-participants unless either account blocked the other. `badge_server_id` (UUID or `null`) is included only on self-targeted frames and is never emitted to peers |
 
         | `preferences_updated` | `version` | Preferences sync trigger |
+
+        | `link_preview_policy_updated` | `version` | Owner-only metadata trigger after an ordinary policy write; clients refetch and decrypt the dedicated record. No policy fields or domains appear in the event. |
 
         | `presence_overrides_updated` | `category`, `version` | Metadata-only sync trigger sent
         to the sender''s connected clients after a successful exception write. Clients refetch and
@@ -24574,13 +24671,14 @@ components:
           allOf:
           - $ref: '#/components/schemas/ChangePasswordPresenceOverride'
         sync_domains:
-          description: 'Atomic compare-and-swap rotation of the three non-presence
-            password-derived sync domains (#2200). When present, all three
-            sub-fields are required (all-or-nothing accounting) and each domain''s
-            populated/absent state is verified and rotated in the same transaction
-            as the password, key material, presence-exception ciphertext, and
-            refresh-token revocation. Omitted entirely by pre-#2200 clients; the
-            legacy path leaves the three domains untouched.'
+          description: 'Atomic compare-and-swap rotation of the password-derived
+            sync domains. The original three sub-fields are required when this
+            object is present. link_preview_policy is optional only while its row
+            is absent; once present, an older client that omits it receives 409
+            client_update_required rather than changing the password and leaving
+            policy ciphertext under the old key. Every submitted domain is
+            verified and rotated in the same transaction as the password, key
+            material, presence-exception ciphertext, and refresh-token revocation.'
           allOf:
           - $ref: '#/components/schemas/ChangePasswordSyncDomains'
     ChangePasswordSyncDomains:
@@ -24590,6 +24688,8 @@ components:
       - saved_gifs
       - friend_organization
       properties:
+        link_preview_policy:
+          $ref: '#/components/schemas/LinkPreviewPolicyDomainRotation'
         preferences:
           $ref: '#/components/schemas/ChangePasswordDomainRotation'
         saved_gifs:
@@ -24612,6 +24712,68 @@ components:
           type: integer
           minimum: 0
           description: Authoritative server row version; zero requires that no row exists
+    LinkPreviewPolicyDomainRotation:
+      type: object
+      required:
+      - expected_version
+      properties:
+        encrypted_data:
+          type: string
+          maxLength: 196608
+          description: >-
+            Base64 policy ciphertext encrypted with the new preferences key.
+            Omit only with expected_version greater than zero to verify and
+            preserve an existing unreadable record.
+        expected_version:
+          type: integer
+          minimum: 0
+          description: Zero asserts absence; a positive value is the authoritative record version
+    UpdateLinkPreviewPolicyRequest:
+      type: object
+      required:
+      - encrypted_data
+      - expected_version
+      additionalProperties: false
+      properties:
+        encrypted_data:
+          type: string
+          minLength: 1
+          maxLength: 196608
+          description: Base64-encoded opaque encrypted policy document
+        expected_version:
+          type: integer
+          minimum: 0
+          description: Zero creates only if the dedicated record is absent
+        expected_preferences_version:
+          type: integer
+          minimum: 1
+          description: >-
+            Allowed only with expected_version zero for an atomic first-write
+            import from the encrypted general-preferences version.
+    LinkPreviewPolicyRecord:
+      type: object
+      required: [encrypted_data, version, updated_at]
+      properties:
+        encrypted_data:
+          type: string
+          description: Base64-encoded opaque encrypted policy document
+        version:
+          type: integer
+          minimum: 1
+        updated_at:
+          type: string
+          format: date-time
+    LinkPreviewPolicyVersionConflict:
+      type: object
+      required: [code, current_version]
+      properties:
+        code:
+          type: string
+          enum: [version_conflict]
+        current_version:
+          type: integer
+          minimum: 0
+          description: Current policy version; zero means the record is absent
     ChangePasswordPresenceOverride:
       type: object
       required:
@@ -24669,6 +24831,9 @@ components:
           - saved_gifs
           - friend_organization
           properties:
+            link_preview_policy:
+              type: integer
+              minimum: 0
             preferences:
               type: integer
               minimum: 0
@@ -24708,11 +24873,22 @@ components:
           - preferences
           - saved_gifs
           - friend_organization
+          - link_preview_policy
           description: First conflicting domain in server lock order
         current_version:
           type: integer
           minimum: 0
           description: Authoritative server version; zero means the row is absent
+    LinkPreviewPolicyClientUpdateRequired:
+      type: object
+      required: [code, error]
+      properties:
+        code:
+          type: string
+          enum: [client_update_required]
+        error:
+          type: string
+          description: Instructs the client to update before changing the password
     ReplaceKeysRequest:
       type: object
       required:
