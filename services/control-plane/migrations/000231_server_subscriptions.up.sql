@@ -41,6 +41,13 @@ CREATE TABLE IF NOT EXISTS server_subscriptions (
                 AND stripe_customer_id IS NOT NULL
                 AND current_period_end IS NOT NULL
             )
+        ),
+    -- A code row carries no Stripe ids, so it can never take a slot in
+    -- idx_server_subscriptions_stripe_sub_id that a real Stripe row needs.
+    CONSTRAINT server_subscriptions_code_no_stripe_ids_check
+        CHECK (
+            source <> 'code'
+            OR (stripe_subscription_id IS NULL AND stripe_customer_id IS NULL)
         )
 );
 

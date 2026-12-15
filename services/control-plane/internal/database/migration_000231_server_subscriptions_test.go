@@ -1,6 +1,7 @@
 package database_test
 
 import (
+	"database/sql"
 	"testing"
 
 	"github.com/google/uuid"
@@ -156,4 +157,55 @@ func TestMigration000231_StripsStoredBit36(t *testing.T) {
 		require.NoError(t, tx.QueryRow(`SELECT permissions FROM roles WHERE id = $1`, id).Scan(&perms))
 		assert.Equal(t, kept, perms)
 	}
+}
+
+func TestMigration000231_CodeRowsCarryNoStripeIDs(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+
+	for name, cols := range map[string]string{
+		"subscription id": `stripe_subscription_id) VALUES ($1, 'mach1', 'active', 'code', 'sub_x')`,
+		"customer id":     `stripe_customer_id) VALUES ($1, 'mach1', 'active', 'code', 'cus_x')`,
+	} {
+		_, err := db.Exec(`INSERT INTO server_subscriptions (server_id, tier, status, source, `+cols, uuid.New())
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "server_subscriptions_code_no_stripe_ids_check", name)
+	}
+}
+
+// The guarded down must take its locks before it looks for blocking state.
+func TestMigration000231_DownChecksOnlyAfterItHoldsTheLock(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	down := migrationReadFile(t, "../../migrations/000231_server_subscriptions.down.sql")
+
+	t.Run("server_subscriptions row", func(t *testing.T) {
+		migrationRequireGuardRunsUnderLock(t, db, down, "server_subscriptions",
+			"server_subscriptions contains rows",
+			func(tx *sql.Tx) error {
+				_, err := tx.Exec(`INSERT INTO server_subscriptions (server_id, tier, status, source)
+					VALUES ($1, 'mach1', 'active', 'code')`, uuid.New())
+				return err
+			})
+	})
+
+	t.Run("allow_role_subscription_management toggle", func(t *testing.T) {
+		// The case above committed a row the down refuses first; clear it so
+		// only the toggle check can answer.
+		_, err := db.Exec(`TRUNCATE server_subscriptions`)
+		require.NoError(t, err)
+		owner, server := uuid.New(), uuid.New()
+		_, err = db.Exec(`INSERT INTO users (id, username, email, password_hash)
+			VALUES ($1, 'mig231lock', 'mig231lock@example.com', 'h')`, owner)
+		require.NoError(t, err)
+		_, err = db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Mig231 Lock', $2)`, server, owner)
+		require.NoError(t, err)
+		// The blocker's UPDATE holds servers, so the down parks on servers.
+		migrationRequireGuardRunsUnderLock(t, db, down, "servers",
+			"allow_role_subscription_management is enabled",
+			func(tx *sql.Tx) error {
+				_, err := tx.Exec(`UPDATE servers SET allow_role_subscription_management = TRUE WHERE id = $1`, server)
+				return err
+			})
+	})
 }

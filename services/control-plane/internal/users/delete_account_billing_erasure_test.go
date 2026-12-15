@@ -215,3 +215,34 @@ func TestDeleteAccountBillingErasure_SubscriptionEnqueueFaultFailsErasure(t *tes
 	assert.Equal(t, 1, countUsers(t, db, erased), "a failed enqueue rolls the whole erasure back")
 	assert.Zero(t, outboxRows(t, db, customer))
 }
+
+func TestDeleteAccountBillingErasure_EnqueuesServerSubscriptionCustomers(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	erased := testdb.CreateUser(t, db)
+	customerID := "cus_test_" + uuid.NewString()
+	_, err := db.Exec(`INSERT INTO server_subscriptions
+		(server_id, payer_user_id, tier, status, source, stripe_subscription_id, stripe_customer_id, current_period_end)
+		VALUES ($1, $2, 'mach1', 'active', 'stripe', $3, $4, NOW() + INTERVAL '30 days')`,
+		uuid.New(), erased, "sub_test_"+uuid.NewString(), customerID)
+	require.NoError(t, err)
+
+	require.NoError(t, NewAccountService(db, logger.New("test")).DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String()))
+
+	assert.Equal(t, 1, outboxRows(t, db, customerID), "the erased payer's server-subscription Customer is queued")
+}
+
+func TestDeleteAccountBillingErasure_ServerSubscriptionEnqueueFaultFailsErasure(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	erased := testdb.CreateUser(t, db)
+
+	hook, wrapped := stmthook.Open(t)
+	hook.Arm([]string{"SELECT DISTINCT stripe_customer_id FROM server_subscriptions"}, nil, stmthook.ErrInjected)
+
+	err := NewAccountService(wrapped, logger.New("test")).DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String())
+
+	require.ErrorIs(t, err, stmthook.ErrInjected)
+	assert.Contains(t, err.Error(), "enqueue billing erasure of server subscription customers")
+	assert.Equal(t, 1, countUsers(t, db, erased), "a failed enqueue rolls the whole erasure back")
+}

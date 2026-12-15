@@ -975,6 +975,19 @@ func (s *AccountService) deleteAccountTx(
 		return nil, nil, plan, drainedObligation{}, erasedMedia{},
 			fmt.Errorf("delete account: enqueue billing erasure of subscription customers: %w", err)
 	}
+	// A server subscription (000231) names its payer's Customer too. Its
+	// payer_user_id is SET NULL by the cascade, so queue the Customer now or the
+	// erased payer's billing would outlive them on a row nobody owns. The row
+	// keeps the Customer ID (the 000231 CHECK requires it on Stripe rows); it
+	// identifies nothing once the worker deletes that Customer.
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO billing_erasure_outbox (stripe_customer_id)
+		SELECT DISTINCT stripe_customer_id FROM server_subscriptions
+		WHERE payer_user_id = $1 AND source = 'stripe' AND stripe_customer_id IS NOT NULL
+		ON CONFLICT (stripe_customer_id) DO NOTHING`, lockedUserID); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{},
+			fmt.Errorf("delete account: enqueue billing erasure of server subscription customers: %w", err)
+	}
 
 	// A linked chat override receipt (000210) copies the override row, so a
 	// user target keeps this user's ID with no foreign key. Delete them here;
