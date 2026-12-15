@@ -708,7 +708,7 @@ func TestMayHoldVoicePermSomewhere(t *testing.T) {
 		u, _ := member(t, "foreign", 0)
 		otherServer := f.ts.CreateTestServer(t, f.owner.ID, "Authority mhv foreign")
 		foreignRole := f.ts.CreateTestRole(t, otherServer, "mhv-foreign", 900, int64(pair))
-		tx, err := f.ts.DB.BeginTx(ctx, nil)
+		tx, err := testhelpers.AdminDB(t).BeginTx(ctx, nil)
 		require.NoError(t, err)
 		_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = 'replica'`)
 		if err == nil {
@@ -748,7 +748,7 @@ func TestMayHoldVoicePermSomewhere(t *testing.T) {
 		foreignRole := f.ts.CreateTestRole(t, otherServer, "mhv-foreign-ovr-role", 901, 0)
 		ch := f.ts.CreateVoiceChannel(t, f.serverID, "mhv-voice-foreign-role")
 		f.ts.CreateChannelOverride(t, ch, "role", foreignRole, int64(pair), 0)
-		tx, err := f.ts.DB.BeginTx(ctx, nil)
+		tx, err := testhelpers.AdminDB(t).BeginTx(ctx, nil)
 		require.NoError(t, err)
 		_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = 'replica'`)
 		if err == nil {

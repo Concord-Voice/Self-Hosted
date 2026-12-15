@@ -292,23 +292,23 @@ func TestPurgeConversationHideAuditFailureIsAtomic(t *testing.T) {
 	convID := ts.CreateDMConversation(t, alice.ID, bob.ID)
 	insertDMMsg(t, ts, convID, alice.ID, "delete me")
 	insertDMMsg(t, ts, convID, bob.ID, "keep me")
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE OR REPLACE FUNCTION test_reject_dm_hide_audit() RETURNS trigger AS $$
 		BEGIN
 			IF NEW.hidden_count > 0 THEN RAISE EXCEPTION 'forced receiver-hide audit failure'; END IF;
 			RETURN NEW;
 		END $$ LANGUAGE plpgsql`)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE TRIGGER test_reject_dm_hide_audit
 		BEFORE UPDATE OF hidden_count ON message_purges
 		FOR EACH ROW EXECUTE FUNCTION test_reject_dm_hide_audit()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS test_reject_dm_hide_audit ON message_purges`); err != nil {
+		if _, err := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_reject_dm_hide_audit ON message_purges`); err != nil {
 			t.Errorf("drop purge audit test trigger: %v", err)
 		}
-		if _, err := ts.DB.Exec(`DROP FUNCTION IF EXISTS test_reject_dm_hide_audit()`); err != nil {
+		if _, err := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS test_reject_dm_hide_audit()`); err != nil {
 			t.Errorf("drop purge audit test function: %v", err)
 		}
 	})

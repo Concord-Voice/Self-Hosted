@@ -158,10 +158,10 @@ func TestLoginFamilyTerminalSessionUnknownPreserve400(t *testing.T) {
 func TestLoginFamilyTerminalSessionAuthorityUnavailable503(t *testing.T) {
 	r := newTerminalSessionRig(t)
 	// Leave users/password policy available; only the family authority read fails.
-	_, err := r.db.Exec(`ALTER TABLE login_families RENAME TO terminal_fixture_hidden_families`)
+	_, err := dbtest.AdminDB(t).Exec(`ALTER TABLE login_families RENAME TO terminal_fixture_hidden_families`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := r.db.Exec(`ALTER TABLE terminal_fixture_hidden_families RENAME TO login_families`)
+		_, err := dbtest.AdminDB(t).Exec(`ALTER TABLE terminal_fixture_hidden_families RENAME TO login_families`)
 		require.NoError(t, err)
 	})
 	w := r.request(t, "", true, r.claims)

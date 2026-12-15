@@ -325,7 +325,7 @@ jobs:
   # Packages observing fixed NATS subjects are serialized against each other.
   # The former shared-DB run used -p 1 and was the
   # slowest PR job (p50 ~434s test step). It is split across matrix shards
-  # (2026-07 CI deep-dive; four since 2026-10, on Blacksmith 8 vCPU), each on its OWN isolated Postgres+Redis (matrix
+  # (2026-07 CI deep-dive; four since 2026-10, five since 2026-12, on Blacksmith 8 vCPU), each on its OWN isolated Postgres+Redis (matrix
   # creates independent job instances with their own service containers), to
   # roughly halve wall time / PR feedback latency. Within each shard, the
   # wrapper clones a migrated template for every test binary, so the fixture's
@@ -356,13 +356,16 @@ jobs:
     # 37674608534), and run 37676463077 was cancelled at 20 min while still
     # testing. The headroom absorbs runner variance; it is not room for a slower
     # suite, and a shard routinely past 20 min means re-sharding (ADR-0016 note).
+    # Re-sharded to five on 2026-12-14: with refreshed ci-shard-timings.txt the
+    # package time was 78 min, 19.5 min per shard on four, and four runs in a row
+    # cancelled one shard at 25 min. Five gives about 15.6 min per shard.
     timeout-minutes: 25
     strategy:
       # No fail-fast: let every shard report so a failure in one does not mask
       # results (and coverage) from the other. Mirrors the desktop shard matrix.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -541,7 +544,7 @@ jobs:
           docker run --rm --network host redis:8-alpine redis-cli CONFIG SET appendonly yes
           test "$(docker run --rm --network host redis:8-alpine redis-cli CONFIG GET appendonly | tail -n 1)" = yes
 
-      - name: Run tests with coverage (shard ${{ matrix.shard }}/4)
+      - name: Run tests with coverage (shard ${{ matrix.shard }}/5)
         working-directory: services/control-plane
         # matrix.shard is lifted into env (not interpolated in the run block) to
         # keep the run block free of ${{ }} expansion (workflow-injection
@@ -562,7 +565,7 @@ jobs:
           JWT_SECRET: test_secret_key_for_ci
           CONCORD_ENV: test
           SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_TOTAL: '4'
+          SHARD_TOTAL: '5'
           CI_PACKAGE_DB_ISOLATION: '1'
           PGHOST: localhost
           PGUSER: concord
@@ -714,6 +717,11 @@ jobs:
         with:
           name: control-plane-coverage-shard-4
           path: coverage/shard-4
+      - name: Download shard 5 coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: control-plane-coverage-shard-5
+          path: coverage/shard-5
 
       - name: Merge Go coverage profiles
         # A Go coverprofile is a single `mode:` header line followed by
@@ -725,12 +733,12 @@ jobs:
         # output that SonarCloud (sonar.go.coverage.reportPaths) consumes.
         run: |
           set -euo pipefail
-          for n in 1 2 3 4; do test -s "coverage/shard-$n/coverage.out"; done
+          for n in 1 2 3 4 5; do test -s "coverage/shard-$n/coverage.out"; done
           {
             head -n 1 coverage/shard-1/coverage.out          # single mode: line
-            for n in 1 2 3 4; do tail -n +2 "coverage/shard-$n/coverage.out"; done
+            for n in 1 2 3 4 5; do tail -n +2 "coverage/shard-$n/coverage.out"; done
           } > coverage.out
-          echo "Merged $(($(wc -l < coverage.out) - 1)) coverage blocks from 4 shards."
+          echo "Merged $(($(wc -l < coverage.out) - 1)) coverage blocks from 5 shards."
 
       - name: Upload merged coverage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

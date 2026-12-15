@@ -137,7 +137,7 @@ func TestDMVisibility_RolledBackMessagePublishesNoRespawn(t *testing.T) {
 	fileID := insertDMMediaFile(t, ts, peer.ID, convID, "file", "application/octet-stream", 1)
 
 	// Fails linkDMAttachments, which runs after Respawn inside the same transaction.
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE OR REPLACE FUNCTION test_reject_dm_respawn_attachment() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced attachment link failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -146,7 +146,7 @@ func TestDMVisibility_RolledBackMessagePublishesNoRespawn(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_dm_respawn_attachment()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_dm_respawn_attachment ON dm_message_attachments;
 			DROP FUNCTION IF EXISTS test_reject_dm_respawn_attachment()`)
 		if cleanupErr != nil {

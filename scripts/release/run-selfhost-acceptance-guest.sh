@@ -26,7 +26,66 @@ select_guest_accelerator() {
     kvm_gid=$device_gid
 }
 
-[[ $# == 5 ]] || fail 'expected assets, receipt, harness, cloud image, and evidence paths'
+release_key() {
+    # Prints a sortable key; a beta sorts below its release.
+    [[ $1 =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-beta\.([1-9][0-9]{0,8}))?$ ]] \
+        || return 1
+    if [[ -n ${BASH_REMATCH[4]} ]]; then
+        printf '%s %s %s 0 %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[5]}"
+    else
+        printf '%s %s %s 1 0\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+    fi
+}
+
+version_sorts_below() {
+    local left right i
+    left=$(release_key "$1") || return 1
+    right=$(release_key "$2") || return 1
+    read -ra left <<< "$left"
+    read -ra right <<< "$right"
+    for i in 0 1 2 3 4; do
+        (( left[i] == right[i] )) && continue
+        (( left[i] < right[i] ))
+        return
+    done
+    return 1
+}
+
+parse_runner_arguments() {
+    upgrade=0
+    if [[ ${1-} == --upgrade ]]; then
+        [[ $# == 8 ]] || fail 'upgrade mode expects previous assets, previous receipt, assets, receipt, harness, cloud image, and evidence paths'
+        upgrade=1
+        previous_assets_arg=$2
+        previous_receipt_arg=$3
+        shift 3
+    fi
+    [[ $# == 5 ]] || fail 'expected assets, receipt, harness, cloud image, and evidence paths'
+    assets_arg=$1
+    receipt_arg=$2
+    harness_arg=$3
+    image_arg=$4
+    evidence_arg=$5
+}
+
+check_upgrade_receipts() {
+    local query previous candidate
+    # shellcheck disable=SC2016 # jq program, not shell expansion.
+    query='select(.schema == "selfhost-bundle-identity/v2")
+        | [.version, .acceptance_sha, .acceptance_run_id, .acceptance_run_attempt, .build_run_id] | @tsv'
+    previous=$(jq -er "$query" "$1" 2>/dev/null) || fail 'invalid upgrade receipts'
+    candidate=$(jq -er "$query" "$2" 2>/dev/null) || fail 'invalid upgrade receipts'
+    IFS=$'\t' read -ra previous <<< "$previous"
+    IFS=$'\t' read -ra candidate <<< "$candidate"
+    [[ ${#previous[@]} == 5 && ${#candidate[@]} == 5 ]] || fail 'invalid upgrade receipts'
+    version_sorts_below "${previous[0]}" "${candidate[0]}" \
+        || fail 'previous release does not sort below the candidate'
+    [[ ${previous[*]:1:3} == "${candidate[*]:1:3}" ]] \
+        || fail 'previous and candidate receipts disagree on the acceptance run'
+    [[ ${previous[4]} != "${candidate[4]}" ]] || fail 'previous and candidate receipts name the same build'
+}
+
+parse_runner_arguments "$@"
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail 'Linux x86_64 runner required'
 for tool in qemu-system-x86_64 qemu-img cloud-localds ssh ssh-keygen scp jq python3 timeout \
     nft setfacl sudo useradd userdel pgrep pkill; do
@@ -37,13 +96,20 @@ if [[ $guest_accelerator == kvm && ! -x /usr/bin/setpriv ]]; then
     fail 'KVM credential tooling unavailable'
 fi
 
-assets=$(realpath -e -- "$1") || fail 'invalid assets directory'
-receipt=$(realpath -e -- "$2") || fail 'invalid receipt'
-harness=$(realpath -e -- "$3") || fail 'invalid acceptance harness'
-image=$(realpath -e -- "$4") || fail 'invalid cloud image'
-evidence=$(realpath -e -- "$5") || fail 'invalid evidence directory'
-[[ -d $assets && -f $receipt && -f $harness && -f $image && -d $evidence && ! -L $5 ]] \
+assets=$(realpath -e -- "$assets_arg") || fail 'invalid assets directory'
+receipt=$(realpath -e -- "$receipt_arg") || fail 'invalid receipt'
+harness=$(realpath -e -- "$harness_arg") || fail 'invalid acceptance harness'
+image=$(realpath -e -- "$image_arg") || fail 'invalid cloud image'
+evidence=$(realpath -e -- "$evidence_arg") || fail 'invalid evidence directory'
+[[ -d $assets && -f $receipt && -f $harness && -f $image && -d $evidence && ! -L $evidence_arg ]] \
     || fail 'invalid runner inputs'
+if (( upgrade )); then
+    previous_assets=$(realpath -e -- "$previous_assets_arg") || fail 'invalid previous assets directory'
+    previous_receipt=$(realpath -e -- "$previous_receipt_arg") || fail 'invalid previous receipt'
+    [[ -d $previous_assets && -f $previous_receipt && $previous_assets != "$assets" &&
+        $previous_receipt != "$receipt" ]] || fail 'invalid runner inputs'
+    check_upgrade_receipts "$previous_receipt" "$receipt"
+fi
 [[ -z $(find "$evidence" -mindepth 1 -maxdepth 1 -print -quit) ]] || fail 'evidence directory is not empty'
 
 profile=$(jq -er '
@@ -67,6 +133,18 @@ for file in "${files[@]}"; do
     [[ -f $assets/$file && ! -L $assets/$file ]] || fail 'verified asset unavailable'
     release_files+=("$assets/$file")
 done
+previous_bundle=''
+previous_files=()
+if (( upgrade )); then
+    previous_version=$(jq -er '.version' "$previous_receipt" 2>/dev/null) || fail 'invalid previous receipt'
+    release_key "$previous_version" > /dev/null || fail 'invalid previous receipt'
+    previous_bundle="concord-selfhost-$previous_version"
+    for file in "$previous_bundle.tar.gz" selfhost-manifest.json SHA256SUMS \
+        "concord-selfhost-v$previous_version.cdx.json"; do
+        [[ -f $previous_assets/$file && ! -L $previous_assets/$file ]] || fail 'verified previous asset unavailable'
+        previous_files+=("$previous_assets/$file")
+    done
+fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 mapfile -t docker_packages < "$repo/.github/ci/docker-engine-packages.lock"
@@ -385,27 +463,36 @@ while (( SECONDS - boot_started < 180 )); do
     sleep 3
 done
 (( ready )) || fail 'disposable guest did not boot'
-timeout 2m "${remote[@]}" 'cloud-init status --wait && install -m 0700 -d /home/qa/release-assets /home/qa/release-run /home/qa/release-run/run-temp/evidence' \
+timeout 2m "${remote[@]}" 'cloud-init status --wait && install -m 0700 -d /home/qa/release-assets /home/qa/previous-assets /home/qa/release-run /home/qa/release-run/stage /home/qa/release-run/run-temp/evidence' \
     < /dev/null > "$scratch/cloud-init-wait.log" 2>&1 || fail 'guest initialization failed'
 timeout 2m "${transfer[@]}" "${release_files[@]}" "$guest:/home/qa/release-assets/" > "$scratch/copy.log" 2>&1 \
     || fail 'verified asset transfer failed'
 timeout 30s "${transfer[@]}" "$receipt" "$guest:/home/qa/release-run/identity.json" >> "$scratch/copy.log" 2>&1 \
     || fail 'receipt transfer failed'
+if (( upgrade )); then
+    timeout 2m "${transfer[@]}" "${previous_files[@]}" "$guest:/home/qa/previous-assets/" >> "$scratch/copy.log" 2>&1 \
+        || fail 'verified previous asset transfer failed'
+    timeout 30s "${transfer[@]}" "$previous_receipt" "$guest:/home/qa/release-run/previous-identity.json" \
+        >> "$scratch/copy.log" 2>&1 || fail 'previous receipt transfer failed'
+fi
 timeout 30s "${transfer[@]}" "$harness" "$guest:/home/qa/release-run/selfhost-acceptance.py" >> "$scratch/copy.log" 2>&1 \
     || fail 'trusted harness transfer failed'
 
-if ! timeout 2m "${remote[@]}" "bash -se -- $bundle" > "$scratch/unpack.log" 2>&1 <<'GUEST'; then
+# Arguments: bundle root, receipt file, transferred asset directory, extraction directory.
+unpack_bundle() {
+    timeout 2m "${remote[@]}" "bash -se -- $1 $2 $3 $4" >> "$scratch/unpack.log" 2>&1 <<'GUEST'
 set -euo pipefail
 umask 077
 cd /home/qa/release-run
 # Recheck all four verified byte identities after transfer and before extraction.
-python3 -I - <<'PY'
+python3 -I - "$2" "$3" <<'PY'
 from pathlib import Path
 import hashlib
 import json
+import sys
 
-identity = json.loads(Path("identity.json").read_bytes())
-root = Path("/home/qa/release-assets")
+identity = json.loads(Path(sys.argv[1]).read_bytes())
+root = Path(sys.argv[2])
 names = {
     "archive": (f"concord-selfhost-{identity['version']}.tar.gz", "bundle_sha256"),
     "manifest": ("selfhost-manifest.json", "manifest_sha256"),
@@ -420,20 +507,32 @@ for kind, (name, digest) in names.items():
         if hashlib.file_digest(stream, "sha256").hexdigest() != identity[digest]:
             raise SystemExit(1)
 PY
+cd "$4"
 [[ ! -e $1 && ! -L $1 ]]
 # The trusted outer verifier checked the archive inventory and permitted modes.
 # Implicit archive directories need normal traversal modes for runtime bind mounts.
-(umask 022; tar --extract --gzip --same-permissions --no-same-owner --file "/home/qa/release-assets/$1.tar.gz")
+(umask 022; tar --extract --gzip --same-permissions --no-same-owner --file "$3/$1.tar.gz")
 [[ -d $1 && ! -L $1 && ! -e $1/.env && ! -L $1/.env ]]
 [[ $(stat -c %a -- "$1/infrastructure/deploy") == 755 ]]
 GUEST
-    fail 'verified guest bundle extraction failed'
+}
+
+# Fresh mode installs the candidate in place. Upgrade mode installs the
+# previous release in place and stages the candidate for the archive update.
+if (( upgrade )); then
+    unpack_bundle "$previous_bundle" previous-identity.json /home/qa/previous-assets /home/qa/release-run \
+        || fail 'verified guest previous bundle extraction failed'
+    unpack_bundle "$bundle" identity.json /home/qa/release-assets /home/qa/release-run/stage \
+        || fail 'verified guest bundle extraction failed'
+else
+    unpack_bundle "$bundle" identity.json /home/qa/release-assets /home/qa/release-run \
+        || fail 'verified guest bundle extraction failed'
 fi
 
 # Pins are restricted above to package names and shell-inert version characters.
 mode=--fresh-host
 guest_failed=0
-if ! timeout 9m "${remote[@]}" "sudo -n bash -se -- ${docker_packages[*]}" > "$scratch/packages.log" 2>&1 <<'GUEST'; then
+if ! timeout 9m "${remote[@]}" "sudo -n bash -se -- ${docker_packages[*]}" > "$scratch/packages.log" 2>&1 <<'GUEST'
 set -euo pipefail
 umask 077
 export DEBIAN_FRONTEND=noninteractive
@@ -508,13 +607,30 @@ apt-get -o DPkg::Lock::Timeout=90 install -y -q --no-install-recommends --no-rem
 systemctl start docker
 usermod -aG docker qa
 GUEST
+then
     mode='--blocked-prerequisite host-packages'
     guest_failed=1
 fi
 
-if ! timeout 152m "${remote[@]}" \
-    "bash -se -- $bundle $acceptance_sha $acceptance_run_id $acceptance_run_attempt $mode" \
-    > "$scratch/acceptance.log" 2>&1 <<'GUEST'; then
+# Versions are restricted above, so every word below is shell-inert.
+# The working directory is relative to /home/qa/release-run.
+workdir=$bundle
+# Two minutes above the harness's own run budget: 150 minutes for a fresh
+# host, 240 for the upgrade lane (selfhost-acceptance.py).
+harness_timeout=152m
+if (( upgrade )); then
+    harness_timeout=242m
+    # A blocked host records the candidate's identity from its staged tree.
+    workdir="stage/$bundle"
+    if (( ! guest_failed )); then
+        workdir=$previous_bundle
+        mode="--upgrade-host --previous-identity /home/qa/release-run/previous-identity.json"
+        mode+=" --candidate-tree /home/qa/release-run/stage/$bundle"
+    fi
+fi
+if ! timeout "$harness_timeout" "${remote[@]}" \
+    "bash -se -- $workdir $acceptance_sha $acceptance_run_id $acceptance_run_attempt $mode" \
+    > "$scratch/acceptance.log" 2>&1 <<'GUEST'
 set -euo pipefail
 # An Ubuntu user-private group can give the login shell umask 0002. The
 # packaged fallback deploy lock must not be group- or other-writable.
@@ -522,7 +638,7 @@ umask go-w
 cd "/home/qa/release-run/$1"
 sha=$2 run_id=$3 attempt=$4
 shift 4
-if [[ $1 == --fresh-host ]]; then
+if [[ $1 == --fresh-host || $1 == --upgrade-host ]]; then
     containers=$(docker container ls -aq)
     volumes=$(docker volume ls -q)
     images=$(docker image ls -aq)
@@ -538,6 +654,7 @@ exec env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     --bundle-identity /home/qa/release-run/identity.json \
     --evidence-dir /home/qa/release-run/run-temp/evidence
 GUEST
+then
     guest_failed=1
 fi
 
@@ -546,29 +663,46 @@ fi
 timeout 20s "${remote[@]}" 'p=/home/qa/release-run/run-temp/evidence/evidence.json; test -f "$p" && test ! -L "$p" && exec cat -- "$p"' \
     </dev/null 2> "$scratch/read-evidence.log" | head -c 16385 > "$scratch/evidence.json" \
     || fail 'guest acceptance evidence unavailable'
-if ! python3 -I - "$harness" "$receipt" "$scratch/evidence.json" "$evidence" "$guest_failed" <<'PY'; then
+if ! python3 -I - "$harness" "$receipt" "$scratch/evidence.json" "$evidence" "$guest_failed" \
+    "${previous_receipt:-}" <<'PY'
 from pathlib import Path
 from runpy import run_path
 import sys
 
-harness, receipt_path, reported_path, destination, guest_failed = sys.argv[1:]
+harness, receipt_path, reported_path, destination, guest_failed, previous_path = sys.argv[1:]
 trusted = run_path(harness)
 try:
     encoded = Path(reported_path).read_bytes()
     if not 0 < len(encoded) <= 16384:
         raise ValueError
     identity = trusted["_unique_json"](Path(receipt_path).read_bytes())
-    validator = "validate_attested_success" if guest_failed == "0" else "_validate_evidence"
+    upgrade_schema = trusted["_UPGRADE_EVIDENCE_SCHEMA"]
+    if not previous_path:
+        validator = "validate_attested_success" if guest_failed == "0" else "_validate_evidence"
+        schemas = {trusted["_ATTESTED_EVIDENCE_SCHEMA"]}
+    elif guest_failed == "0":
+        validator, schemas = "validate_upgrade_success", {upgrade_schema}
+    else:
+        # A blocked host or an early refusal leaves candidate-only evidence.
+        validator, schemas = "_validate_evidence", {trusted["_ATTESTED_EVIDENCE_SCHEMA"], upgrade_schema}
     report = trusted[validator](trusted["_unique_json"](encoded))
-    if report["schema"] != trusted["_ATTESTED_EVIDENCE_SCHEMA"]:
+    if report["schema"] not in schemas:
         raise ValueError
     for field in trusted["_ATTESTED_CLAIM_KEYS"]:
         if report[field] != identity[field]:
             raise ValueError
+    if report["schema"] == upgrade_schema:
+        previous = trusted["_unique_json"](Path(previous_path).read_bytes())
+        for field, source in (("previous_tag", "tag"), ("previous_source_sha", "source_sha"),
+                              ("previous_bundle_sha256", "bundle_sha256"),
+                              ("previous_build_run_id", "build_run_id")):
+            if report[field] != previous[source]:
+                raise ValueError
     trusted["write_evidence"](Path(destination), report)
 except (KeyError, OSError, TypeError, ValueError, trusted["AcceptanceError"]):
     raise SystemExit(1)
 PY
+then
     fail 'guest acceptance evidence failed validation'
 fi
 (( guest_failed == 0 )) || fail 'guest acceptance failed with validated evidence'

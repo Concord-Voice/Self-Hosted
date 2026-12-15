@@ -84,15 +84,15 @@ func requireNoServerOutboxCommands(t *testing.T, db *sql.DB) {
 	assert.Zero(t, published)
 }
 
-func rejectServerOutboxInserts(t *testing.T, db *sql.DB) {
+func rejectServerOutboxInserts(t *testing.T, _ *sql.DB) {
 	t.Helper()
 	t.Cleanup(func() {
-		_, err := db.Exec(`DROP TRIGGER IF EXISTS test_server_outbox_insert_failure ON voice_command_outbox`)
+		_, err := testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_server_outbox_insert_failure ON voice_command_outbox`)
 		assert.NoError(t, err)
-		_, err = db.Exec(`DROP FUNCTION IF EXISTS test_server_outbox_insert_failure()`)
+		_, err = testhelpers.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS test_server_outbox_insert_failure()`)
 		assert.NoError(t, err)
 	})
-	_, err := db.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_server_outbox_insert_failure() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			RAISE EXCEPTION 'injected outbox insert failure' USING ERRCODE = 'check_violation';

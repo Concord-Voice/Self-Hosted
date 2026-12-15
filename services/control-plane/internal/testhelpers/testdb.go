@@ -19,3 +19,10 @@ func SetupTestDB(t *testing.T) (*sql.DB, func()) {
 func TruncateAllTables(db *sql.DB) error {
 	return dbtest.TruncateAllTables(db)
 }
+
+// AdminDB opens a pool as the database owner for fixtures that need more than
+// the runtime role may do.
+func AdminDB(t testing.TB) *sql.DB {
+	t.Helper()
+	return dbtest.AdminDB(t)
+}

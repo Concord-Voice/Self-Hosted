@@ -2728,7 +2728,7 @@ func TestUpsertServerVoiceParticipant_DoesNotPublishReplayBeforeCommit(t *testin
 		VALUES ($1, $2, $3, $3)
 	`, oldRoom, sender.ID, joinedAt)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_voice_move_commit() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'simulated deferred voice move commit failure';
@@ -2741,7 +2741,7 @@ func TestUpsertServerVoiceParticipant_DoesNotPublishReplayBeforeCommit(t *testin
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`
+		_, _ = testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_voice_move_commit ON voice_participants;
 			DROP FUNCTION IF EXISTS test_fail_voice_move_commit();
 		`)
@@ -3494,7 +3494,7 @@ func TestHandleJoined_LegacyServerCommitFailureDoesNotBroadcast(t *testing.T) {
 		sender.ID, presence.TierServers,
 	)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_legacy_voice_join_commit() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'simulated legacy voice join commit failure';
@@ -3507,7 +3507,7 @@ func TestHandleJoined_LegacyServerCommitFailureDoesNotBroadcast(t *testing.T) {
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`
+		_, _ = testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_legacy_voice_join_commit ON voice_participants;
 			DROP FUNCTION IF EXISTS test_fail_legacy_voice_join_commit();
 		`)
@@ -3639,7 +3639,7 @@ func TestHandleHeartbeat_ReconciliationErrorDisconnectsAllClients(t *testing.T) 
 	)
 	require.NoError(t, err)
 	require.True(t, claimed)
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_server_voice_delete() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'simulated server voice participant delete failure';
@@ -3652,7 +3652,7 @@ func TestHandleHeartbeat_ReconciliationErrorDisconnectsAllClients(t *testing.T) 
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`
+		_, _ = testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_server_voice_delete ON voice_participants;
 			DROP FUNCTION IF EXISTS test_fail_server_voice_delete();
 		`)

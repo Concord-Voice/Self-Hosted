@@ -194,13 +194,13 @@ func TestChannelExpirationGate_503RoutingStaysDistinct(t *testing.T) {
 func installChannelExpirationCommitLockConflict(t *testing.T, db *sql.DB, channelID, sqlstate string) {
 	t.Helper()
 	t.Cleanup(func() {
-		_, err := db.Exec(`
+		_, err := ownerPool(t).Exec(`
 DROP TRIGGER IF EXISTS expiration_commit_lock_trigger ON channels;
 DROP FUNCTION IF EXISTS expiration_commit_lock_fail();
 DROP TABLE IF EXISTS expiration_commit_lock_control;`)
 		assert.NoError(t, err)
 	})
-	_, err := db.Exec(`
+	_, err := ownerPool(t).Exec(`
 CREATE TABLE expiration_commit_lock_control (scope_id UUID PRIMARY KEY, sqlstate TEXT NOT NULL);
 CREATE OR REPLACE FUNCTION expiration_commit_lock_fail() RETURNS trigger AS $$
 DECLARE code TEXT;

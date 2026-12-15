@@ -330,6 +330,16 @@ process already owns a private logical database, but the frozen clock.
   `scripts/check-no-unscoped-redis-flush.sh` still rejects a bare `FlushDB` or
   `FlushAll`.
 
+### PostgreSQL — runtime pool and owner pool (#220)
+
+`SetupTestDB` still returns an owner pool. A test that must act as the self-host
+control plane does uses `testdb.RuntimeDB(t, owner)`, a pool as the runtime login role
+(`dbroles.RuntimeRoleNames`); it bootstraps that role's LOGIN on the owner pool under its
+own advisory lock and fails closed, naming no credential, when the lock times out.
+`testdb.AdminDB(t)` opens an owner pool for fixtures that need more than the runtime
+may do (TRUNCATE, replica mode, DDL, role changes). The runtime password is derived
+only in `internal/testhelpers/`; production generates a random one.
+
 ### PostgreSQL — one shared database behind a global advisory lock
 
 Unlike Redis, Postgres is **not** isolated per process. `testhelpers/testdb`

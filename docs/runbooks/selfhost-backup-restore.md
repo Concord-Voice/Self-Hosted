@@ -1,6 +1,6 @@
 # Self-host backup and restore
 
-`concord-selfhost backup` and `concord-selfhost restore` save and recover one self-hosted instance. Run both from the repository root, as the user who runs `concord-selfhost up`.
+`concord-selfhost backup` and `concord-selfhost restore` save and recover one self-hosted instance. Run both from the repository root. Run `backup` as the user who runs `concord-selfhost up`. Run `restore` as root, for example `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`, for every archive, including one taken before an update. Restore reads the database owner password from its root-only secret file under `/etc/concord-db/secrets` itself; the password is never on the command line and never printed. A `restore` that does not run as root changes nothing and prints the exact `sudo` line to run. Restore starts the stack again with `up` and `health` as the owner of `infrastructure/deploy`, not as root, so files they create stay owned by that user. That owner must be the user who runs `concord-selfhost up`. If the directory is owned by root, or its owner has no user account, restore refuses before it changes anything; give the directory to that user and run restore again.
 
 ## What a backup holds
 
@@ -64,13 +64,13 @@ restarts. A second request receives 429 `backup_rate_limited`.
 
 Run restore in an exclusive maintenance window. Wait for it to finish before running another lifecycle or restore command against this project.
 
-`concord-selfhost restore ARCHIVE --confirm [--json]` replaces the database objects in the backup and, in bundled mode, restores the stored files from the backup. Database objects created after the backup can remain. Before it stops anything, it refuses an archive if any of the following conditions apply.
+`sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm [--json]` replaces the database objects in the backup and, in bundled mode, restores the stored files from the backup. Database objects created after the backup can remain. Before it stops anything, it refuses an archive if any of the following conditions apply.
 
 - It contains anything other than the top-level directory and the four known parts (`manifest.json`, `postgres.dump`, `env`, `minio.tar`) as regular files. The archive is read once, and each part is written by its name, never by a path from the archive.
 - A part is missing, a part is not in the manifest, or a checksum does not match.
 - Its release differs from this install. The release is the git commit in a git checkout, or the content of `VERSION` in an install without git.
 - Its storage mode differs from this install.
-- Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry.
+- Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry. A backup taken before the database-roles update is the one exception; see [Migrations 000229-000230](#migrations-000229-000230-database-roles).
 
 When every check passes, the command:
 
@@ -82,7 +82,7 @@ When every check passes, the command:
 6. Deletes old opaque admin sessions, enrollment and login challenges, step-up grants, WebSocket tickets, recovery-code markers, email verification tokens, and SSO continuation tokens from Redis, plus the cached credential epochs, then verifies none remain. Other Redis state is preserved.
 7. In bundled mode, unpacks the archived MinIO copy into the volume, then replaces the old objects with it.
 8. Removes the selected Compose project's containers and networks while preserving its named volumes.
-9. Runs `concord-selfhost up`, then `concord-selfhost health`.
+9. Runs `concord-selfhost up`, then `concord-selfhost health`, as the owner of `infrastructure/deploy` (not as root).
 
 The new signing secret invalidates every pre-restore signed access, challenge, and recovery token; restored refresh tokens are revoked and old opaque Redis authorization state is cleared too. Sign in again after a successful restore. This prevents a recovery token consumed after the backup was made from becoming valid when the restored system has no Redis replay marker, and prevents an old refresh token or admin session from regaining access. Both application planes start together with the same new secret.
 
@@ -302,3 +302,61 @@ The triggers act on every writer. If you delete a membership row by hand, first 
 Rolling back 000213 with its down migration is supported, but the rollback discards every kept mute, deafen and timeout. There is no in-place down on a self-host install, because the self-host image ships no `migrate` binary and publishes no Postgres port. Operators who run `cmd/migrate` from the source tree can run the 000213 down. Otherwise, recover the prior release in a fresh database using the matched pre-update database and broker captures above. Stop the control plane before you run the down. The down takes an ACCESS EXCLUSIVE lock on the same five tables, with a 3 s lock timeout, and that lock conflicts with every read. The down drops the four triggers and both tables. If it fails, it leaves the version below 213 recorded dirty with the schema still at 213: force version 213, never the lower version, then run the down again (see the migrations section named above). The roll-back loses every kept mute, deafen and timeout. A member who left while sanctioned rejoins without that sanction, as before 000213. A member who is still in the server or group keeps the flags and the timeout on the membership row.
 
 The 000213 down returns the schema only to the previous migration. An older release cannot boot on a database at a version for which it has no migration file. To start an older release, run the down of every later migration, newest first, back to that release's last migration (`-steps=N`), and follow each migration's own rollback section: the 000210 section, for example, forbids a release before 000210 on a 000210 schema. Otherwise, recover the prior release in a fresh database.
+
+### Migrations 000229-000230 (database roles)
+
+The control plane no longer connects as the database owner. Migration 000229 creates a runtime login role, `concord_app_7a039460d488c46aab1a70265bf960d0`, that can read and write application data but cannot change the schema. Migration 000230 removes temporary tables, `TRUNCATE`, triggers and sequence updates from its reach. The owner `concord` applies migrations; the runtime serves requests.
+
+The update needs one root step. After you install the new release, `up` refuses and prints `sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets`. Run it once, then run `up` again. It does the following:
+
+1. Copies `.env` byte for byte to `.env.pre-db-roles` (mode 0600). It never overwrites that copy.
+2. Creates `/etc/concord-db/secrets` (mode 0700, owned by root) with `owner-password` (mode 0400, uid 70, read by Postgres) and `owner-pgpass` (mode 0400, uid 10006, read by the one-shot migration container).
+3. Writes the fixed value `owner-password-in-secret-file` in place of `POSTGRES_PASSWORD` in `.env`, and adds one new random `POSTGRES_APP_PASSWORD`.
+
+The owner password does not change. `up` then applies 000229 and 000230 as the owner and sets the runtime role's password. A second `up` prints `login unchanged` and applies nothing.
+
+Check the result:
+
+```bash
+docker compose … exec postgres psql -U concord -d concord -c '\du concord_app_*'
+```
+
+The runtime role has no `Superuser`, `Create role`, `Create DB`, `Replication` or `Bypass RLS` attribute. A `CREATE TABLE` as that role fails with `42501`.
+
+On the updated release, restore runs as root: `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`. Restore reads `owner-password` itself. A restore that does not run as root changes nothing and prints that line.
+
+Restore accepts only a backup taken by the same release. To restore a backup taken before the update, roll back first.
+
+#### Before the update: keep a rollback point
+
+A rollback needs two things taken together on the previous release: a backup and a copy of the NATS volume. The backup does not include NATS, and the previous release's media plane does not start on NATS state that the new release wrote. As the deploy user, in the install directory:
+
+```bash
+./infrastructure/deploy/concord-selfhost stop
+docker run --rm --entrypoint sh -v self-hosted_nats-data:/data:ro -v "$HOME/rollback":/out \
+  concordvoice-postgres:16-alpine -c 'tar -C /data -cpf /out/nats-data.tar . && chmod 600 /out/nats-data.tar'
+docker start concordvoice-postgres
+./infrastructure/deploy/concord-selfhost backup
+```
+
+`self-hosted_nats-data` is the volume name when the install directory is `self-hosted`; `docker volume ls` shows yours. Create `$HOME/rollback` with mode 0700 first.
+
+#### Roll back
+
+The rollback discards everything users did on the new release. As the deploy user, in the install directory, on the new release:
+
+1. `./infrastructure/deploy/concord-selfhost down`
+2. `./infrastructure/deploy/concord-selfhost db-roles-rollback --confirm`. This empties the database, drops the three runtime roles, restores PostgreSQL's default grants and copies `.env.pre-db-roles` back to `.env`. It changes nothing if its SQL fails. It keeps `/etc/concord-db/secrets`.
+3. Check out or install the previous release.
+4. Put the NATS copy back:
+
+   ```bash
+   docker run --rm --entrypoint sh -v self-hosted_nats-data:/data -v "$HOME/rollback":/in:ro \
+     concordvoice-postgres:16-alpine -c 'find /data -mindepth 1 -delete && tar -C /data -xpf /in/nats-data.tar'
+   ```
+
+5. Restore the backup taken before the update with the previous release: `./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`, then `health`.
+
+To update again later, run the update as before. `init-secrets` reuses the existing `.env.pre-db-roles` and secret files.
+
+Delete `.env.pre-db-roles` and the NATS copy once you no longer need to roll back. Keep `/etc/concord-db/secrets` for as long as the install runs.

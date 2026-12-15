@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,7 +33,7 @@ func migration000193EndedSeat(q migrationExecer, f migration000188Fixture, reaso
 }
 
 func TestMigration000193_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -56,7 +55,7 @@ func TestMigration000193_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000193_AdmitsOnlyTheNewReason(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	require.NoError(t, migration000193EndedSeat(db, migration000188Parties(t, db), "pair_ineligible"))
@@ -65,7 +64,7 @@ func TestMigration000193_AdmitsOnlyTheNewReason(t *testing.T) {
 }
 
 func TestMigration000193_DownRefusesUnderLock(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000193DownSQL(t)
 

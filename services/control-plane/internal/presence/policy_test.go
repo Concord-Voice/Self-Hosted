@@ -166,7 +166,7 @@ func setupPolicyDB(t *testing.T) (*sql.DB, context.Context) {
 	t.Helper()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	t.Cleanup(cleanup)
-	require.NoError(t, testhelpers.TruncateAllTables(db))
+	require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 	return db, context.Background()
 }
 
@@ -738,7 +738,7 @@ func TestAuthorizeAndMinimize_PrivateCallTierOffReturnsCurrentParticipantsOnly(t
 	require.NotContains(t, string(decision.Payload), senderID.String())
 
 	t.Run("sender only has no audience or payload", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		onlySender := testhelpers.CreateUser(t, db)
 		onlySenderInput := createPrivateCallPolicyFixture(t, db, false, onlySender)
 		decision, err := presence.AuthorizeAndMinimize(ctx, db, nil, permitAllPresence{}, onlySenderInput)

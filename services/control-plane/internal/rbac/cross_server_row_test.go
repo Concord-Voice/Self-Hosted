@@ -58,7 +58,7 @@ func TestCrossServerMemberRoleRowGrantsNothing(t *testing.T) {
 	// Planted past the FK the way a pre-000144 replica, a restore or direct SQL
 	// would. SET LOCAL confines replica mode to this transaction, so it cannot
 	// leak into a pooled connection the rest of the test reuses.
-	tx, err := ts.DB.BeginTx(ctx, nil)
+	tx, err := testhelpers.AdminDB(t).BeginTx(ctx, nil) // replica mode needs the owner
 	require.NoError(t, err)
 	_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = 'replica'`)
 	if err == nil {

@@ -62,7 +62,7 @@ func TestMigration000110_TightensSubscriptionSource(t *testing.T) {
 	})
 
 	t.Run("permitted sources are accepted", func(t *testing.T) {
-		db, cleanup := testhelpers.SetupTestDB(t)
+		db, cleanup := setupOwnerDB(t)
 		defer cleanup()
 		for _, source := range []string{"code", "stripe"} {
 			require.NoError(t, migration000110InsertSource(t, db, source))
@@ -73,7 +73,7 @@ func TestMigration000110_TightensSubscriptionSource(t *testing.T) {
 	// other rejected value (e.g. 'legacy') passes identically against the 000070
 	// constraint, so it would prove nothing about the narrowing.
 	t.Run("kickstarter is rejected after the narrowing", func(t *testing.T) {
-		db, cleanup := testhelpers.SetupTestDB(t)
+		db, cleanup := setupOwnerDB(t)
 		defer cleanup()
 		require.Error(t, migration000110InsertSource(t, db, "kickstarter"))
 	})
@@ -85,7 +85,7 @@ func TestMigration000110_TightensSubscriptionSource(t *testing.T) {
 		// No defer: SetupTestDB registers its own t.Cleanup (truncate, then
 		// close db). The restore below is registered later, so it runs first,
 		// while db is still open.
-		db, _ := testhelpers.SetupTestDB(t)
+		db, _ := setupOwnerDB(t)
 
 		// Always leave the shared test database on the narrowed constraint, even if
 		// an assertion below fails partway through.

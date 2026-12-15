@@ -2206,10 +2206,10 @@ func TestRequestRewrapChannelCheckDBError(t *testing.T) {
 	user := ts.CreateTestUser(t, "rwchkerr1")
 	ctxID := uuid.NewString()
 
-	_, err := ts.DB.Exec(`ALTER TABLE channels RENAME TO channels_hidden_for_test`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE channels RENAME TO channels_hidden_for_test`)
 	require.NoError(t, err)
 	defer func() {
-		if _, revertErr := ts.DB.Exec(`ALTER TABLE channels_hidden_for_test RENAME TO channels`); revertErr != nil {
+		if _, revertErr := ownerPool(t).Exec(`ALTER TABLE channels_hidden_for_test RENAME TO channels`); revertErr != nil {
 			t.Logf("testhelpers: failed to revert channels rename: %v", revertErr)
 		}
 	}()
@@ -2234,10 +2234,10 @@ func TestRequestRewrapDMCheckDBError(t *testing.T) {
 	user := ts.CreateTestUser(t, "rwdmchkerr1")
 	ctxID := uuid.NewString()
 
-	_, err := ts.DB.Exec(`ALTER TABLE dm_conversations RENAME TO dm_conversations_hidden_for_test`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE dm_conversations RENAME TO dm_conversations_hidden_for_test`)
 	require.NoError(t, err)
 	defer func() {
-		if _, revertErr := ts.DB.Exec(`ALTER TABLE dm_conversations_hidden_for_test RENAME TO dm_conversations`); revertErr != nil {
+		if _, revertErr := ownerPool(t).Exec(`ALTER TABLE dm_conversations_hidden_for_test RENAME TO dm_conversations`); revertErr != nil {
 			t.Logf("testhelpers: failed to revert dm_conversations rename: %v", revertErr)
 		}
 	}()
@@ -2258,10 +2258,10 @@ func TestRequestRewrapDMCheckDBError(t *testing.T) {
 func TestRequestRewrapChannelInsertFailure(t *testing.T) {
 	ts, user, _, channelID := setupEncryptedChannel(t)
 
-	_, err := ts.DB.Exec(`ALTER TABLE pending_key_requests RENAME TO pending_key_requests_hidden_for_test`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE pending_key_requests RENAME TO pending_key_requests_hidden_for_test`)
 	require.NoError(t, err)
 	defer func() {
-		if _, revertErr := ts.DB.Exec(`ALTER TABLE pending_key_requests_hidden_for_test RENAME TO pending_key_requests`); revertErr != nil {
+		if _, revertErr := ownerPool(t).Exec(`ALTER TABLE pending_key_requests_hidden_for_test RENAME TO pending_key_requests`); revertErr != nil {
 			t.Logf("testhelpers: failed to revert pending_key_requests rename: %v", revertErr)
 		}
 	}()
@@ -2284,10 +2284,10 @@ func TestRequestRewrapDMInsertFailure(t *testing.T) {
 	userB := ts.CreateTestUser(t, "rwdmierrB")
 	conversationID := ts.CreateDMConversation(t, userA.ID, userB.ID)
 
-	_, err := ts.DB.Exec(`ALTER TABLE dm_pending_key_requests RENAME TO dm_pending_key_requests_hidden_for_test`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE dm_pending_key_requests RENAME TO dm_pending_key_requests_hidden_for_test`)
 	require.NoError(t, err)
 	defer func() {
-		if _, revertErr := ts.DB.Exec(`ALTER TABLE dm_pending_key_requests_hidden_for_test RENAME TO dm_pending_key_requests`); revertErr != nil {
+		if _, revertErr := ownerPool(t).Exec(`ALTER TABLE dm_pending_key_requests_hidden_for_test RENAME TO dm_pending_key_requests`); revertErr != nil {
 			t.Logf("testhelpers: failed to revert dm_pending_key_requests rename: %v", revertErr)
 		}
 	}()

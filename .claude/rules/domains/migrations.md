@@ -974,7 +974,8 @@ through `search_path`: a relation lookup searches `pg_temp` first, so a session'
 `TEMP SEQUENCE` of the same name would otherwise choose the version. The sequence
 `USAGE` grant assumes the runtime role is the role that runs the migration (as in
 000159); a separate runtime role would fail every material write, password and email
-changes included, until granted `USAGE`. `accountguard_is_rewrap()` and
+changes included, until granted `USAGE`. 000229 grants that `USAGE` to the runtime
+group by name. `accountguard_is_rewrap()` and
 `accountguard_maturity_stamp()` resolve through `search_path` by design (`pg_temp` is
 never searched for functions); shadowing one needs arbitrary SQL as the table owner,
 who can already `DISABLE TRIGGER`.
@@ -1143,6 +1144,37 @@ A linked chat is a `channels` row with `linked_voice_channel_id IS NOT NULL`. It
 - **Clearing.** A kept flag or timeout can be cleared only after the member returns. A moderator or group admin then clears it through the existing unmute, undeafen and remove-timeout routes. That clear is final, because deleting a row with no flag set and no running timeout keeps nothing and deletes that member's kept row for the same server or group. The four group-DM hard mute and deafen routes refuse an actor who targets themselves (400), so an admin cannot clear their own hard mute or deafen, and a sanctioned member whom succession promotes stays sanctioned.
 - **Locks and down.** The up sets `lock_timeout = '3s'` and takes SHARE ROW EXCLUSIVE on `users, servers, dm_conversations, server_members, dm_participants`, in that order. The down takes ACCESS EXCLUSIVE on the same tables, which conflicts even with reads, so stop the control plane before you run it. The down is not guarded, on purpose. It drops the kept rows, so a departed member rejoins unsanctioned, as before 000213. A guard would refuse after the first kick of a muted member.
 - **Recovery.** Below, V is the version just below 000213 in the release you run. A failed up (usually `55P03` from the 3 s lock timeout) rolls back whole and leaves version 213 recorded dirty. Fix the cause, run `migrate -command=force -force-version=V`, then migrate again. Do not force a version that has no migration file in that release: the next up fails with `no migration found for version N`. A failed down (usually `55P03` from the 3 s lock timeout) leaves **V dirty** with the schema still at 213 (golang-migrate stamps the down's target). Confirm `departed_server_member_sanctions` exists, then `migrate -command=force -force-version=213`, never V (forcing V marks the down done on a schema that still has both tables and the four triggers, so a later up fails on `CREATE TABLE`). Fix the cause and run the down again. Run the down with the in-repo `cmd/migrate` (`-command=down -steps=1`) from the source tree of the new tag, with `DATABASE_URL` pointing at a database it can reach, as for 000209. A migration merges after every lower-numbered one: golang-migrate never applies a version below the one recorded, so a database already at 213 would never get 212.
+
+## Control-plane runtime roles (migrations 000229–000230, #220)
+
+000229 creates, per database, the NOLOGIN runtime group `concord_rt_<sha(db)>`, the
+login identity `concord_app_<sha(db)>` and the audit role `concord_admin_rt_<sha(db)>`, where
+`sha(db)` is the first 32 hex digits of SHA-256 of the database name (the reader keeps MD5).
+`database.RuntimeRoleNames` (which delegates to the leaf package `internal/dbroles`) is
+the only Go code that derives the names; never hard-code one. The migration records each
+role's oid in the owner-only `runtime_role_registry` and refuses (55000) a pre-existing
+role with a derived name that the registry does not record, and any membership other
+than the exact expected set. 000230 removes TEMPORARY, sequence UPDATE, TRIGGER,
+TRUNCATE and REFERENCES from the runtime's reach and pins every function's
+`search_path`.
+
+- **Runtime grants come from default privileges.** A new table gets the runtime's
+  rights from `ALTER DEFAULT PRIVILEGES`; a migration adds a grant only for a carve-out
+  (`schema_migrations`, `admin_audit_log`) or a narrower right.
+- **Grant by role name, never `current_user`.** A grant to `current_user` reaches the
+  owner, not the runtime. 000229 re-grants 000077, 000159 and 000189's
+  `current_user` grants by name.
+- **Privileged calls go through owner wrappers.** The runtime cannot `ALTER ROLE`; the
+  operations-metrics reader is enabled, renewed, terminated and disabled only through
+  the `SECURITY DEFINER` `concord_rt_ops_reader_*` functions.
+- **No runtime temporary tables.** Hold a working set in memory or pass an array
+  parameter (`= ANY($n)`), as `internal/loginfamily` does.
+- **The migrations mode follows the role's rights.** In the default mode the control
+  plane runs `database.CanRunMigrations` (CREATE on `public` and, once
+  `schema_migrations` exists, its owner's rights). A role that passes applies; the
+  runtime verifies and serves. `MIGRATIONS_MODE` still accepts only `""`, `apply` and
+  `verify`. `control-plane migrations apply` applies as the owner, refuses a schema
+  ahead of the image and prints the status line.
 
 ## Migration linting (squawk)
 

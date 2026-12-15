@@ -12,7 +12,7 @@ import (
 )
 
 func TestMigration000206_ReservationNamespaceAndGuards(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	var columnCount int
@@ -27,13 +27,13 @@ func TestMigration000206_ReservationNamespaceAndGuards(t *testing.T) {
 	migrationRequirePQError(t, err, "23000", "message_id_reservations_immutable")
 	_, err = db.Exec(`TRUNCATE message_id_reservations`)
 	migrationRequirePQError(t, err, "23000", "message_id_reservations_immutable")
-	_, err = testdb.ExecReplica(db, `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
+	_, err = testdb.ExecReplica(testdb.AdminDB(t), `DELETE FROM message_id_reservations WHERE message_id = $1`, messageID)
 	require.NoError(t, err)
 	_, err = db.Exec(`
 		INSERT INTO dm_messages (id, conversation_id, user_id, content, key_version)
 		VALUES ($1, $2, $3, 'collision', 1)`, messageID, conversationID, userID)
 	migrationRequirePQError(t, err, "23505", "message_id_reservations_pkey")
-	_, err = testdb.ExecReplica(db, `DELETE FROM message_id_reservations WHERE message_id = $1`, dmMessageID)
+	_, err = testdb.ExecReplica(testdb.AdminDB(t), `DELETE FROM message_id_reservations WHERE message_id = $1`, dmMessageID)
 	require.NoError(t, err)
 	_, err = db.Exec(`
 		INSERT INTO messages (id, channel_id, user_id, content, key_version)
@@ -64,7 +64,7 @@ func TestMigration000206_ReservationNamespaceAndGuards(t *testing.T) {
 }
 
 func TestMigration000206_DownFailsClosedAndRoundTripsWhenUnused(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	down := migrationReadFile(t, "../../migrations/000206_message_id_reservations.down.sql")

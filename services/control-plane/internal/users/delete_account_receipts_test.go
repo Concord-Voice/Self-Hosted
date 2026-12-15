@@ -52,7 +52,7 @@ func TestDeleteAccountRollsBackWhenReceiptDeleteFails(t *testing.T) {
 	_, err := db.Exec(`INSERT INTO linked_chat_override_receipts (id, channel_id, target_type, target_id, allow, deny)
 		VALUES ($1, $2, 'user', $3, 0, 0)`, receipt, uuid.New(), erased)
 	require.NoError(t, err)
-	_, err = db.Exec(`
+	_, err = testdb.AdminDB(t).Exec(`
 		CREATE FUNCTION account_erasure_receipt_failure_test() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'receipt delete sentinel';
@@ -64,7 +64,7 @@ func TestDeleteAccountRollsBackWhenReceiptDeleteFails(t *testing.T) {
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropErr := db.Exec(`
+		_, dropErr := testdb.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS account_erasure_receipt_failure_test ON linked_chat_override_receipts;
 			DROP FUNCTION IF EXISTS account_erasure_receipt_failure_test();
 		`)

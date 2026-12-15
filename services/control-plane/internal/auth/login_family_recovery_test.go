@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"io"
 	"net/http"
 	"strings"
@@ -36,14 +37,14 @@ func TestLoginFamilyRecoveryEpochOwnership(t *testing.T) {
 				var oldWrapped []byte
 				require.NoError(t, ts.DB.QueryRow(`SELECT wrapped_private_key FROM user_keys WHERE user_id=$1`, user.ID).Scan(&oldWrapped))
 				// A SQL observer at the actual forced-clear boundary rejects late capture.
-				_, err = ts.DB.Exec(`CREATE FUNCTION family_recovery_order_probe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+				_, err = dbtest.AdminDB(t).Exec(`CREATE FUNCTION family_recovery_order_probe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
       IF EXISTS (SELECT 1 FROM login_families WHERE user_id=NEW.user_id AND terminal_at IS NULL)
        OR NOT EXISTS (SELECT 1 FROM login_families f JOIN credential_epoch_voice_ejections e ON e.generation=f.epoch_generation AND e.user_id=f.user_id WHERE f.user_id=NEW.user_id)
       THEN RAISE EXCEPTION 'family capture missing before forced clear'; END IF; RETURN NEW; END $$;
       CREATE TRIGGER family_recovery_order_probe BEFORE INSERT OR UPDATE ON presence_settings_pending_operations FOR EACH ROW EXECUTE FUNCTION family_recovery_order_probe()`)
 				require.NoError(t, err)
 				t.Cleanup(func() {
-					_, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS family_recovery_order_probe ON presence_settings_pending_operations; DROP FUNCTION IF EXISTS family_recovery_order_probe()`)
+					_, err := dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS family_recovery_order_probe ON presence_settings_pending_operations; DROP FUNCTION IF EXISTS family_recovery_order_probe()`)
 					require.NoError(t, err)
 				})
 				token := recoveryTokenFor(t, ts, user)
