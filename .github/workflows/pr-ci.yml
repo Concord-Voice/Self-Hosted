@@ -996,6 +996,9 @@ jobs:
           bash scripts/tests/test-check-oci-tag.sh
           bash scripts/tests/test-publish-minio-image.sh --require-compose
 
+      - name: Test local BuildKit admission
+        run: python3 scripts/tests/test-require-local-buildkit.py
+
       - name: Image publisher Docker Engine pins
         run: python3 scripts/tests/test-publish-minio-engine-pins.py
 

@@ -330,7 +330,7 @@ run_policy_case guard-workflow-lint codeql_actions,codeql_go,codeql_js,eslint,go
   .github/ci/scan-relevance.yml
 run_policy_case workflow-lint-source-suite advisory-only .github/scripts/tests/ci-scan-relevance.test.sh
 run_policy_case workflow-lint-source-helper advisory-only .github/scripts/ci-scan-relevance.mjs
-run_policy_case workflow-lint-source-remote-builder advisory-only scripts/ci/require-remote-buildkit.py
+run_policy_case workflow-lint-source-local-builder advisory-only scripts/ci/require-local-buildkit.py
 run_policy_case workflow-lint-source-map advisory-only .github/ci/scan-relevance.yml
 # Dependabot coverage can change when the config, the audit, its regression
 # suite, the helper it imports, or any Dockerfile changes. Each must start
