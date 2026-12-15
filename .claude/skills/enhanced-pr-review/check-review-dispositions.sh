@@ -25,8 +25,11 @@
 #   Assertion 2 — no deferrals: the final dispositions are `accepted` (fixed
 #     here), `rejected` (with a reason) and `companion` (fixed now in a
 #     companion PR). A `companion` disposition must name a pull request that is
-#     open or merged; a promised PR that does not exist is an accepted finding
-#     with no fix. `deferred` always blocks.
+#     MERGED; a promised PR that does not exist is an accepted finding with no
+#     fix, and an open one can still change or never land. While review is in
+#     progress, CV_COMPANION_OPEN_OK=1 also accepts an OPEN companion (Phase
+#     3.5.3); the pre-merge, approval and merge runs leave it unset. `deferred`
+#     always blocks.
 #
 #   Assertion 3 — reconciliation post: exactly one `<!-- cv-review-reconciliation -->`
 #     comment exists, authored by a repo member (not a bot — Assertion 1 fences
@@ -46,8 +49,8 @@
 #
 # WHAT THIS PROVES, AND WHAT IT DOES NOT.
 #   Proves: a decision is recorded on each qualifying inline thread; that no
-#   thread is deferred; that companion dispositions name an open or merged pull
-#   request; and that a repo member — not a drive-by account — recorded them.
+#   thread is deferred; that companion dispositions name a merged pull request
+#   (or an open one, while review is in progress); and that a repo member — not a drive-by account — recorded them.
 #   It does NOT parse the reconciliation post's Decisions table or cross-check
 #   its Thread handles; the table is house format, the coverage clause is teeth.
 #   Does NOT prove a human made the decision. `gh` authenticates as the repo
@@ -66,6 +69,9 @@
 #   CV_REVIEW_FIXTURE   path to a JSON file matching the GraphQL response shape,
 #                       used instead of calling the API.
 #   CV_SKIP_EXISTENCE_CHECKS 1 = skip the `gh issue view` existence probe (offline).
+#   CV_COMPANION_OPEN_OK 1 = accept an OPEN companion PR while review is in
+#                       progress. Never set it for the pre-merge, approval or
+#                       merge run: there a companion must already be merged.
 #
 # Reviewer naming is encoded ONLY in the repo roster `.bots[]` (read from the
 # merge base). Registering a reviewer, or disambiguating two personas that share
@@ -99,7 +105,7 @@ if [[ -n "$MODE" ]]; then
           select(type == "string" and ascii_downcase == ($requested | ascii_downcase))') || exit 2
     export GH_REPO="github.com/$TARGET"
     # These operations always obtain live state. Fixture tests supply an offline gh.
-    unset CV_REVIEW_FIXTURE CV_SKIP_EXISTENCE_CHECKS
+    unset CV_REVIEW_FIXTURE CV_SKIP_EXISTENCE_CHECKS CV_COMPANION_OPEN_OK
 elif [[ $# != 1 ]]; then
     exit 2
 fi
@@ -738,7 +744,8 @@ if [[ -n "$THREAD_ROWS" ]]; then
                                 # cwd, which in a fork is the PARENT, so a companion
                                 # could name an upstream PR and pass. The URL check
                                 # confirms a pull request; the state check rejects a
-                                # PR closed without merging.
+                                # PR closed without merging. An open companion
+                                # passes only while review is in progress.
                                 PR_RC=0
                                 if [[ -n "$OWNER" ]] && [[ -n "$REPO" ]]; then
                                     PR_OUT=$(gh pr view "$pr_ref" -R "${OWNER}/${REPO}" --json url,state --jq '.url + " " + .state' 2>&1) || PR_RC=$?
@@ -746,7 +753,14 @@ if [[ -n "$THREAD_ROWS" ]]; then
                                     PR_OUT=$(gh pr view "$pr_ref" --json url,state --jq '.url + " " + .state' 2>&1) || PR_RC=$?
                                 fi
                                 case "${PR_RC}:${PR_OUT}" in
-                                    0:*/pull/*" OPEN"|0:*/pull/*" MERGED") ;;
+                                    0:*/pull/*" MERGED") ;;
+                                    0:*/pull/*" OPEN")
+                                        if [[ "${CV_COMPANION_OPEN_OK:-0}" == "1" ]]; then
+                                            echo "NOTE: companion PR #${pr_ref} is open; it must merge before this PR is approved or merged — ${loc}" >&2
+                                        else
+                                            echo "BLOCKING: companion PR #${pr_ref} is still open; merge it before this PR is approved or merged — ${loc}" >&2
+                                            fail=1
+                                        fi ;;
                                     0:*/pull/*" CLOSED")
                                         echo "BLOCKING: companion PR #${pr_ref} was closed without merging — ${loc}" >&2
                                         fail=1 ;;
