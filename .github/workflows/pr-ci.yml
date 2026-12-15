@@ -273,10 +273,10 @@ jobs:
     name: golangci-lint
     needs: [ioc, detect-changes]
     if: ${{ !inputs.enforcement-only && needs.detect-changes.outputs.go-lint == 'true' }}
-    # Codesmith measured a CPU-bound whole-module lint: 4 vCPU improves p50
-    # feedback from 1m53s to 1m04s. GitHub's public-repo runner has 4 vCPU.
+    # Two recent 4-vCPU jobs hit the ten-minute limit while loading packages.
+    # Keep the whole-module lint and leave time for tool installation.
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -321,7 +321,7 @@ jobs:
 
       - name: Lint (whole module)
         working-directory: services/control-plane
-        run: golangci-lint run ./...
+        run: golangci-lint run --timeout=15m ./...
 
   # Trivy CVE scan of the built service images (container-image-scan.yml).
   # `needs: ioc` is load-bearing for the same reason as native-audiocap: the
@@ -1010,6 +1010,9 @@ jobs:
         run: |
           bash scripts/tests/test-check-oci-tag.sh
           bash scripts/tests/test-publish-minio-image.sh --require-compose
+
+      - name: Test local BuildKit admission
+        run: python3 scripts/tests/test-require-local-buildkit.py
 
       - name: Image publisher Docker Engine pins
         run: python3 scripts/tests/test-publish-minio-engine-pins.py
