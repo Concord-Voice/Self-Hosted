@@ -1,11 +1,11 @@
--- 000229_server_subscriptions.up.sql
+-- 000231_server_subscriptions.up.sql
 -- Mach server-boost subscriptions (issue #1556, Slice 1).
 --
 -- server_subscriptions stores per-server Mach tier subscriptions.
 -- server_id intentionally has NO foreign key to servers(id), matching
 -- users.badge_server_id (000227) so canonical users -> servers lock order is
 -- preserved and DeleteServer can null out server_id without 40P01 deadlocks
--- while enqueueing cancellation in server_billing_cancel_outbox (000230).
+-- while enqueueing cancellation in server_billing_cancel_outbox (000232).
 
 SET LOCAL lock_timeout = '3s';
 

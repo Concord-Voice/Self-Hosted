@@ -3,22 +3,21 @@ package database_test
 import (
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestMigration000229_UpDownUpRoundTripAndGuards(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+func TestMigration000231_UpDownUpRoundTripAndGuards(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
 
-	upSQL := migrationReadFile(t, "../../migrations/000229_server_subscriptions.up.sql")
-	downSQL := migrationReadFile(t, "../../migrations/000229_server_subscriptions.down.sql")
+	upSQL := migrationReadFile(t, "../../migrations/000231_server_subscriptions.up.sql")
+	downSQL := migrationReadFile(t, "../../migrations/000231_server_subscriptions.down.sql")
 
 	applied := migrationSchemaSnapshot(t, tx, "server_subscriptions")
 	assert.NotEmpty(t, applied)
@@ -76,16 +75,16 @@ func TestMigration000229_UpDownUpRoundTripAndGuards(t *testing.T) {
 	assert.Equal(t, applied, migrationSchemaSnapshot(t, tx, "server_subscriptions"))
 }
 
-func TestMigration000230_UpDownUpRoundTripAndGuard(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+func TestMigration000232_UpDownUpRoundTripAndGuard(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
 
-	upSQL := migrationReadFile(t, "../../migrations/000230_server_billing_cancel_outbox.up.sql")
-	downSQL := migrationReadFile(t, "../../migrations/000230_server_billing_cancel_outbox.down.sql")
+	upSQL := migrationReadFile(t, "../../migrations/000232_server_billing_cancel_outbox.up.sql")
+	downSQL := migrationReadFile(t, "../../migrations/000232_server_billing_cancel_outbox.down.sql")
 
 	applied := migrationSchemaSnapshot(t, tx, "server_billing_cancel_outbox")
 	assert.NotEmpty(t, applied)

@@ -1,4 +1,4 @@
--- 000230_server_billing_cancel_outbox.up.sql
+-- 000232_server_billing_cancel_outbox.up.sql
 -- Durable obligations to set cancel_at_period_end on Stripe server
 -- subscriptions when their server is deleted (issue #1556, Slice 1).
 --

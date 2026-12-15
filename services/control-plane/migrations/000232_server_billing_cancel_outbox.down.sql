@@ -1,5 +1,5 @@
--- 000230_server_billing_cancel_outbox.down.sql
--- Guarded down for 000230 (matches 000182_billing_erasure_outbox.down.sql).
+-- 000232_server_billing_cancel_outbox.down.sql
+-- Guarded down for 000232 (matches 000182_billing_erasure_outbox.down.sql).
 -- Refuses while any pending cancellation obligation exists.
 
 SET LOCAL lock_timeout = '3s';
