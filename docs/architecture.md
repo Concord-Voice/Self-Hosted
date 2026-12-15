@@ -93,7 +93,7 @@ erDiagram
 
 Migrations 000229 and 000230 add per-database runtime roles: a login role with read and write access to application tables and no DDL, temporary tables, `TRUNCATE` or role changes. In the default migrations mode the control plane checks its own rights at start. A role that can run migrations applies them, as before; the runtime role only verifies that the schema is current and then serves. `control-plane migrations apply` runs pending migrations as the owner in a separate step.
 
-The [SQL migrations](../services/control-plane/migrations) also define roles, channel overrides, attachment records, retention rules and indexes. Media records identify the storage backend for each object. Backups need both the database records and the referenced objects.
+The [SQL migrations](../services/control-plane/migrations) also define roles, channel overrides, attachment records, retention rules and indexes. The `link_preview_policies` table stores each account’s encrypted link preview policy separately from general preferences. Media records identify the storage backend for each object. Backups need both the database records and the referenced objects.
 
 ## Message delivery and key rotation
 
