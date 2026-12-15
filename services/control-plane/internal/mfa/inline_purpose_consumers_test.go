@@ -307,7 +307,7 @@ func TestInlinePurpose_ProductionVerifierCallerCensus(t *testing.T) {
 		ownerDir string
 	}
 	want := map[string]entry{
-		"billing/server_handlers.go:enforceServerBillingMFA:Require":                 {owners: []string{"ServerCheckoutSession", "ServerCancelSubscription"}},
+		"billing/server_handlers.go:enforceServerBillingMFA:Require":                  {owners: []string{"ServerCheckoutSession", "ServerCancelSubscription"}},
 		"dm/message_delete_softlock.go:confirmDMDeleteTx:VerifyOwnRuleTx":             {owners: []string{"confirmDMMessageDelete"}},
 		"dm/purge.go:verifyPurgeStepUpWithMFA:VerifyMFAFactor":                        {owners: []string{"verifyPurgeStepUpWithMFA"}},
 		"dm/visibility.go:verifyClearStepUp:VerifyOwnRuleTx":                          {owners: []string{"ClearConversation"}},

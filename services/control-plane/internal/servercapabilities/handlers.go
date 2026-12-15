@@ -89,13 +89,14 @@ type AuthInfo struct {
 // PhoneMFAInfo exposes only delivery choices and legal disclosure material.
 // Provider identities and credentials remain server-only.
 type PhoneMFAInfo struct {
-	Enabled              bool     `json:"enabled"`
-	Routes               []string `json:"routes"`
-	ConsentVersion       string   `json:"consentVersion"`
-	ConsentRetentionDays int      `json:"consentRetentionDays"`
-	TermsURL             string   `json:"termsUrl"`
-	PrivacyURL           string   `json:"privacyUrl"`
-	RecoverySupported    bool     `json:"recoverySupported"`
+	Enabled                 bool     `json:"enabled"`
+	Routes                  []string `json:"routes"`
+	ConsentVersion          string   `json:"consentVersion"`
+	ConsentRetentionDays    int      `json:"consentRetentionDays"`
+	TermsURL                string   `json:"termsUrl"`
+	PrivacyURL              string   `json:"privacyUrl"`
+	RecoverySupported       bool     `json:"recoverySupported"`
+	EnrollmentPolicyVersion int      `json:"enrollmentPolicyVersion"`
 }
 
 // FeaturesInfo advertises the feature surface the client clamps to.
@@ -213,13 +214,14 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 	}
 	if h.cfg.PhoneMFA.Available() {
 		resp.Auth.PhoneMFA = &PhoneMFAInfo{
-			Enabled:              true,
-			Routes:               phoneMFARoutes(h.cfg.PhoneMFA.PublicRoutes()),
-			ConsentVersion:       h.cfg.PhoneMFA.ConsentVersion,
-			ConsentRetentionDays: h.cfg.PhoneMFA.ConsentRetentionDays,
-			TermsURL:             h.cfg.PhoneMFA.TermsURL,
-			PrivacyURL:           h.cfg.PhoneMFA.PrivacyURL,
-			RecoverySupported:    true,
+			Enabled:                 true,
+			Routes:                  phoneMFARoutes(h.cfg.PhoneMFA.PublicRoutes()),
+			ConsentVersion:          h.cfg.PhoneMFA.ConsentVersion,
+			ConsentRetentionDays:    h.cfg.PhoneMFA.ConsentRetentionDays,
+			TermsURL:                h.cfg.PhoneMFA.TermsURL,
+			PrivacyURL:              h.cfg.PhoneMFA.PrivacyURL,
+			RecoverySupported:       true,
+			EnrollmentPolicyVersion: 1,
 		}
 	}
 	if h.chunkedAttachmentUpload {
