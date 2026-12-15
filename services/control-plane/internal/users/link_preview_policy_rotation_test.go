@@ -23,6 +23,7 @@ func TestChangePasswordLinkPreviewPolicyAbsentAssertionDoesNotCreateRow(t *testi
 		SyncDomainVersions map[string]int `json:"sync_domain_versions"`
 	}
 	testhelpers.ParseJSON(t, w, &body)
+	require.Contains(t, body.SyncDomainVersions, "link_preview_policy")
 	assert.Equal(t, 0, body.SyncDomainVersions["link_preview_policy"])
 	_, _, found := readLinkPreviewPolicy(t, ts, user.ID)
 	assert.False(t, found, "a version-zero rotation must only verify absence")

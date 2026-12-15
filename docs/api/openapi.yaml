@@ -20087,9 +20087,7 @@ paths:
                 required: [link_preview_policy]
                 properties:
                   link_preview_policy:
-                    nullable: true
-                    allOf:
-                    - $ref: '#/components/schemas/LinkPreviewPolicyRecord'
+                    $ref: '#/components/schemas/LinkPreviewPolicyRecord'
         '429':
           $ref: '#/components/responses/RateLimited'
     put:
@@ -24821,6 +24819,7 @@ components:
             import from the encrypted general-preferences version.
     LinkPreviewPolicyRecord:
       type: object
+      nullable: true
       required: [encrypted_data, version, updated_at]
       properties:
         encrypted_data:

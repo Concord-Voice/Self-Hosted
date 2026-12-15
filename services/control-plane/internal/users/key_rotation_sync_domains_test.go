@@ -2,6 +2,8 @@ package users_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -90,13 +92,16 @@ func readLinkPreviewPolicy(t *testing.T, ts *testhelpers.TestServer, userID stri
 	t.Helper()
 	var ciphertext string
 	var version int
-	if err := ts.DB.QueryRow(
+	err := ts.DB.QueryRow(
 		`SELECT encrypted_data, version FROM link_preview_policies WHERE user_id = $1`, userID,
-	).Scan(&ciphertext, &version); err != nil {
+	).Scan(&ciphertext, &version)
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", 0, false
 	}
+	require.NoError(t, err)
 	return ciphertext, version, true
 }
+
 func changePasswordBody(user testhelpers.TestUser, syncDomains map[string]interface{}) map[string]interface{} {
 	_, wrappedKey, salt := testhelpers.E2EETestKeys()
 	body := map[string]interface{}{

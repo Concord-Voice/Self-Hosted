@@ -27,11 +27,7 @@ func TestLinkPreviewPolicyLifecycleAndGeneralPreferencesIsolation(t *testing.T) 
 
 	absent := ts.DoRequest(http.MethodGet, linkPreviewPolicyURL, nil, testhelpers.AuthHeaders(user.AccessToken))
 	require.Equal(t, http.StatusOK, absent.Code, absent.Body.String())
-	var absentBody struct {
-		Policy *struct{} `json:"link_preview_policy"`
-	}
-	testhelpers.ParseJSON(t, absent, &absentBody)
-	assert.Nil(t, absentBody.Policy)
+	assert.JSONEq(t, `{"link_preview_policy":null}`, absent.Body.String())
 
 	created := putLinkPreviewPolicy(t, ts, user.AccessToken, map[string]interface{}{
 		"encrypted_data": "b2xkLXBvbGljeQ==", "expected_version": 0,
@@ -92,11 +88,7 @@ func TestLinkPreviewPolicyVersionConstraintsAndAccountIsolation(t *testing.T) {
 
 	otherRead := ts.DoRequest(http.MethodGet, linkPreviewPolicyURL, nil, testhelpers.AuthHeaders(other.AccessToken))
 	require.Equal(t, http.StatusOK, otherRead.Code, otherRead.Body.String())
-	var otherBody struct {
-		Policy *struct{} `json:"link_preview_policy"`
-	}
-	testhelpers.ParseJSON(t, otherRead, &otherBody)
-	assert.Nil(t, otherBody.Policy)
+	assert.JSONEq(t, `{"link_preview_policy":null}`, otherRead.Body.String())
 	otherWrite := putLinkPreviewPolicy(t, ts, other.AccessToken, map[string]interface{}{"encrypted_data": "bmV3", "expected_version": 1})
 	require.Equal(t, http.StatusConflict, otherWrite.Code, otherWrite.Body.String())
 }
