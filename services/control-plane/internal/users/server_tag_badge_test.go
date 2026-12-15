@@ -509,15 +509,16 @@ func TestUpdateMe_ProfileUpdatedEvent_FieldsAndBlockedAudience(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 	for _, tc := range []struct {
-		name string
-		conn *websocket.Conn
+		name   string
+		conn   *websocket.Conn
+		isSelf bool
 	}{
-		{name: "self", conn: selfWS},
+		{name: "self", conn: selfWS, isSelf: true},
 		{name: "accepted friend", conn: friendWS},
 		{name: "shared server peer", conn: peerWS},
 		{name: "DM co-participant", conn: dmWS},
 	} {
-		t.Run("delivers 7-field profile_updated to "+tc.name, func(t *testing.T) {
+		t.Run("delivers profile_updated to "+tc.name, func(t *testing.T) {
 			data := readNextProfileUpdated(t, tc.conn)
 			assert.Equal(t, wearer.ID, data["user_id"])
 			assert.Equal(t, wearer.Username, data["username"])
@@ -533,9 +534,52 @@ func TestUpdateMe_ProfileUpdatedEvent_FieldsAndBlockedAudience(t *testing.T) {
 			assert.Equal(t, "STAR", tag["text"])
 			assert.Equal(t, "star", tag["icon"])
 			assert.Equal(t, "emerald", tag["color"])
+			badgeVal, hasBadge := data["badge_server_id"]
+			if tc.isSelf {
+				require.True(t, hasBadge, "self frame must include badge_server_id")
+				assert.Equal(t, serverID, badgeVal)
+			} else {
+				assert.False(t, hasBadge, "peer frames must never leak badge_server_id")
+			}
 		})
 	}
 
 	assertNoProfileUpdated(t, blockedWS)
 	assertNoProfileUpdated(t, strangerWS)
+
+	t.Run("self receives updated badge_server_id when switching between identical-tag servers and explicit null on paused clear", func(t *testing.T) {
+		secondServerID := h.ts.CreateTestServer(t, wearer.ID, "Twin Tag Server")
+		seedServerTagDB(t, h.ts.DB, secondServerID, "STAR", "star", "emerald")
+		h.resolver.setTier(secondServerID, entitlements.TierMach2)
+
+		wSwitch := doBadgeReq(t, h.router, http.MethodPatch, "/api/v1/users/me", map[string]any{
+			"badge_server_id": secondServerID,
+		}, wearer.AccessToken)
+		require.Equal(t, http.StatusOK, wSwitch.Code, wSwitch.Body.String())
+
+		selfData := readNextProfileUpdated(t, selfWS)
+		assert.Equal(t, secondServerID, selfData["badge_server_id"])
+		friendData := readNextProfileUpdated(t, friendWS)
+		_, friendHasBadge := friendData["badge_server_id"]
+		assert.False(t, friendHasBadge, "peer frame must omit badge_server_id on switch")
+		_ = readNextProfileUpdated(t, peerWS)
+		_ = readNextProfileUpdated(t, dmWS)
+
+		// Downgrade secondServerID so badge is paused (server_tag already null), then clear
+		h.resolver.setTier(secondServerID, entitlements.TierGroundspeed)
+		wClear := doBadgeReq(t, h.router, http.MethodPatch, "/api/v1/users/me", `{"badge_server_id":null}`, wearer.AccessToken)
+		require.Equal(t, http.StatusOK, wClear.Code, wClear.Body.String())
+
+		selfCleared := readNextProfileUpdated(t, selfWS)
+		clearedBadge, selfHasBadge := selfCleared["badge_server_id"]
+		require.True(t, selfHasBadge, "self frame must explicitly carry badge_server_id: null on clear")
+		assert.Nil(t, clearedBadge)
+		clearedTag, selfHasTag := selfCleared["server_tag"]
+		require.True(t, selfHasTag)
+		assert.Nil(t, clearedTag)
+
+		friendCleared := readNextProfileUpdated(t, friendWS)
+		_, friendHasClearedBadge := friendCleared["badge_server_id"]
+		assert.False(t, friendHasClearedBadge, "peer frame must omit badge_server_id on clear")
+	})
 }

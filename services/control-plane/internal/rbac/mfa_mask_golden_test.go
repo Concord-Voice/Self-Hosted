@@ -57,6 +57,11 @@ const pr452OwnerManageChannelPermissions = rbac.PermManageChannelPermissions
 // 0xE7FFFFFFF. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
 const s71OwnerAnyRank = rbac.AnyRankPermissions
 
+// mach1556OwnerManageSubscription is the fourth intended delta (#1556 Slice 1):
+// OwnerPermissions gains bit 36 (manage_subscription), so the owner golden is
+// 0x1E7FFFFFFF. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
+const mach1556OwnerManageSubscription = rbac.PermManageSubscription
+
 // goldenPersonaOrder is the fixed persona iteration order asserted below.
 var goldenPersonaOrder = []string{"owner", "admin", "adminDeny", "moderator", "member", "memberAllow", "memberDeny"}
 
@@ -242,15 +247,15 @@ var goldenPerms = map[string]map[string]rbac.Permission{
 		// short-circuit in resolveServerPermissions returns it before SBAC is
 		// ever consulted, so server and channel scope agree. The value is the
 		// baseline recorded at 3421022 plus the one named RS9 delta.
-		"GetEffectivePermissions/server":              goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank,
-		"GetEffectivePermissions/channel":             goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank,
-		"ResolveEffectivePermissionsFresh/server":     goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank,
-		"ResolveEffectivePermissionsFresh/channel":    goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank,
-		"ResolveEffectivePermissionsUncached/server":  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank,
-		"ResolveEffectivePermissionsUncached/channel": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank,
-		"ResolveServerPermissionsTx":                  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank,
-		"ResolveChannelPermissionsTx":                 goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank,
-		"ResolveEffectivePermissionsForChannelsFresh": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank,
+		"GetEffectivePermissions/server":              goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription,
+		"GetEffectivePermissions/channel":             goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription,
+		"ResolveEffectivePermissionsFresh/server":     goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription,
+		"ResolveEffectivePermissionsFresh/channel":    goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription,
+		"ResolveEffectivePermissionsUncached/server":  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription,
+		"ResolveEffectivePermissionsUncached/channel": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription,
+		"ResolveServerPermissionsTx":                  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription,
+		"ResolveChannelPermissionsTx":                 goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription,
+		"ResolveEffectivePermissionsForChannelsFresh": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription,
 	},
 	"admin": { // BasePermissions|PermAdministrator (0x400000001ce3be00): the
 		// RAW role bitfield (default @all role OR'd with the Admin role,
@@ -536,7 +541,11 @@ func TestMFAMaskGolden_RS9DeltaIsOneNewBit(t *testing.T) {
 		"the any-rank delta must be bits no earlier baseline had")
 	require.Equal(t, 3, bits.OnesCount64(uint64(s71OwnerAnyRank)),
 		"the any-rank delta must be exactly bits 33-35")
+	require.Equal(t, rbac.Permission(0), (goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions|s71OwnerAnyRank)&mach1556OwnerManageSubscription,
+		"the #1556 delta must be a bit no earlier baseline had")
+	require.Equal(t, 1, bits.OnesCount64(uint64(mach1556OwnerManageSubscription)),
+		"the #1556 delta must be exactly bit 36")
 	require.Equal(t, rbac.OwnerPermissions,
-		goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions|s71OwnerAnyRank,
-		"OwnerPermissions must be the 3421022 baseline plus the RS9, #452 and any-rank deltas, and nothing else")
+		goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions|s71OwnerAnyRank|mach1556OwnerManageSubscription,
+		"OwnerPermissions must be the 3421022 baseline plus the RS9, #452, any-rank and #1556 deltas, and nothing else")
 }

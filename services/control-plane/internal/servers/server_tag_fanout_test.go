@@ -197,6 +197,7 @@ func TestUpdateServer_ServerTagWearerFanout_EditAndClear(t *testing.T) {
 	setUserBadgeServerID(t, h.ts.DB, wearer.ID, serverID)
 	setUserBadgeServerID(t, h.ts.DB, otherServerWearer.ID, otherServerID)
 
+	wearerWS := dialFanoutWS(t, h.ts, wearer.AccessToken)
 	observerWS := dialFanoutWS(t, h.ts, friendObserver.AccessToken)
 
 	t.Run("editing tag preserves badge_server_id and emits profile_updated with updated server_tag", func(t *testing.T) {
@@ -214,8 +215,15 @@ func TestUpdateServer_ServerTagWearerFanout_EditAndClear(t *testing.T) {
 		require.True(t, kept.Valid)
 		assert.Equal(t, serverID, kept.String)
 
+		selfData := readNextProfileUpdatedFor(t, wearerWS, wearer.ID)
+		assert.Equal(t, serverID, selfData["badge_server_id"])
+		selfTag := mustMapField(t, selfData, "server_tag")
+		assert.Equal(t, "CORE", selfTag["text"])
+
 		wsData := readNextProfileUpdatedFor(t, observerWS, wearer.ID)
 		assert.Equal(t, wearer.Username, wsData["username"])
+		_, peerHasBadge := wsData["badge_server_id"]
+		assert.False(t, peerHasBadge, "peer fanout frame must never include badge_server_id")
 		tag := mustMapField(t, wsData, "server_tag")
 		assert.Equal(t, "CORE", tag["text"])
 		assert.Equal(t, "crown", tag["icon"])
@@ -232,7 +240,14 @@ func TestUpdateServer_ServerTagWearerFanout_EditAndClear(t *testing.T) {
 		require.True(t, otherBadge.Valid)
 		assert.Equal(t, otherServerID, otherBadge.String, "wearers of other servers must stay untouched")
 
+		selfData := readNextProfileUpdatedFor(t, wearerWS, wearer.ID)
+		selfBadge, selfHasBadge := selfData["badge_server_id"]
+		require.True(t, selfHasBadge, "self frame must explicitly carry badge_server_id: null")
+		assert.Nil(t, selfBadge)
+
 		wsData := readNextProfileUpdatedFor(t, observerWS, wearer.ID)
+		_, peerHasBadge := wsData["badge_server_id"]
+		assert.False(t, peerHasBadge, "peer frame must omit badge_server_id on clear")
 		rawTag, hasTag := wsData["server_tag"]
 		require.True(t, hasTag, "profile_updated must explicitly carry server_tag: null")
 		assert.Nil(t, rawTag)
@@ -270,6 +285,8 @@ func TestDeleteServer_ClearsWearersAndEmitsProfileUpdated(t *testing.T) {
 
 	wsData := readNextProfileUpdatedFor(t, observerWS, wearer.ID)
 	assert.Equal(t, wearer.Username, wsData["username"])
+	_, peerHasBadge := wsData["badge_server_id"]
+	assert.False(t, peerHasBadge, "peer frame must omit badge_server_id on server deletion")
 	rawTag, hasTag := wsData["server_tag"]
 	require.True(t, hasTag, "profile_updated must explicitly carry server_tag: null on server deletion")
 	assert.Nil(t, rawTag)

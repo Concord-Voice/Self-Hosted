@@ -28,7 +28,7 @@ func familyReconcileDB(t *testing.T) *sql.DB {
 	require.NotEqual(t, "/concord", configured.Path)
 	db, _ := dbtest.SetupTestDB(t)
 	t.Cleanup(func() {
-		_, err := dbtest.ExecReplica(db, `TRUNCATE voice_auth_room_closures, voice_auth_connection_closures, voice_auth_room_bindings, voice_auth_connections, voice_auth_boot_fences, login_family_revocation_targets, login_family_sids, login_families, login_family_revocations CASCADE`)
+		_, err := dbtest.ExecReplica(dbtest.AdminDB(t), `TRUNCATE voice_auth_room_closures, voice_auth_connection_closures, voice_auth_room_bindings, voice_auth_connections, voice_auth_boot_fences, login_family_revocation_targets, login_family_sids, login_families, login_family_revocations CASCADE`)
 		require.NoError(t, err)
 	})
 	return db

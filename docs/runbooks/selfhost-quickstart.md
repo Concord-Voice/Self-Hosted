@@ -38,6 +38,14 @@ cd concord-selfhost-0.4.0
 
 After preflight passes, run `./infrastructure/deploy/install-selfhost.sh` for the interactive setup. The protected run used `./infrastructure/deploy/install-selfhost.sh --env-file /path/to/answers.env` with a mode-0600 answer file, local TLS and bundled storage. Use your own values for the hostname, network and configuration. The installer prints certificate, nginx and security-event logging setup. Complete those steps before startup and keep the self-signed TLS mode on a trusted local network.
 
+The control plane connects to the database as a runtime role that cannot change the schema. A one-shot container runs the migrations as the database owner before each control-plane start. The owner password is not in `.env`: it is kept in two 0400 files under `/etc/concord-db/secrets`, owned by the postgres and control-plane container users. The installer runs as your user and cannot create those files, so it prints one root command for them. Run it once before the first `up`. It is safe to run again: a second run keeps the existing files and changes nothing.
+
+```sh
+sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets
+```
+
+`up` refuses to start anything until the files exist, and prints the same command. Keep `/etc/concord-db/secrets` in your host backup. If it is lost while the database volume is kept, the command writes a new owner password that the existing database does not accept, and the migration step fails to log in.
+
 ```sh
 ./infrastructure/deploy/concord-selfhost up
 ./infrastructure/deploy/concord-selfhost health
@@ -102,6 +110,8 @@ If `up` fails before the media plane finishes starting, the media plane can be l
 ## Updating
 
 The migration-bearing update from v0.3.0 and its paired backup and restore are unverified. Keep the existing deployment in place while you rehearse the exact version pair on a disposable host. See [self-host archive update and recovery](selfhost-archive-update.md) for the rehearsal procedure. The `concord-selfhost update --to` command applies to Git checkouts.
+
+The update that adds the split database roles (migrations 000229-000230) needs one root step. Before it, keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After you install the new release, `up` refuses and prints `sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets`. That command copies `.env` byte for byte to `.env.pre-db-roles`, moves the current owner password into the secret files, writes the fixed value `owner-password-in-secret-file` in its place and adds a new `POSTGRES_APP_PASSWORD`. The database owner password does not change. Then run `up` again. Keep `.env.pre-db-roles` (mode 0600) while you might roll back or restore a backup taken before the update, and delete it after that. On the updated release, run restore as root: `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`. Restore reads the owner password from the secret file itself. A restore that does not run as root changes nothing and prints that line. Restore accepts only a backup taken by the same release; to restore a backup taken before the update, roll back first. For the checks and the rollback steps, see [Migrations 000229-000230](selfhost-backup-restore.md#migrations-000229-000230-database-roles).
 
 ### Trusted proxy gateway provenance
 

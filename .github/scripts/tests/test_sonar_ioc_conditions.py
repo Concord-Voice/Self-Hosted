@@ -970,7 +970,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         jobs = self.wrapper["jobs"]
         call = jobs["pr-ci"]
         self.assertEqual(call["uses"],
-                         "Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@0a7aec184ba4c1c61759df1ed08a806e95f45494")
+                         "Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@0ce0ee97229e96b7a0dc8eac693ede622eeb5f9a")
         self.assertEqual(call["with"], {"trusted-source": "true", "enforcement-only": "true"})
         self.assertNotIn("secrets", call)
         self.assertNotIn("ioc", jobs)

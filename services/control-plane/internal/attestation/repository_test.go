@@ -14,7 +14,7 @@ func TestRepository_InsertBinaryThenGet(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -39,7 +39,7 @@ func TestRepository_InsertSpaThenGet(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -61,7 +61,7 @@ func TestRepository_InsertBinary_Idempotent_SameHash(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -80,7 +80,7 @@ func TestRepository_InsertBinary_Conflict_DifferentHash(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -103,7 +103,7 @@ func TestRepository_RevokeBinary_Marks(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -128,7 +128,7 @@ func TestRepository_RevokeBinary_NotFound(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -141,7 +141,7 @@ func TestRepository_ListActiveBinaries_ExcludesRevoked(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -164,7 +164,7 @@ func TestRepository_RevokeSPA_Marks(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -187,7 +187,7 @@ func TestRepository_RevokeSPA_NotFound(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -200,7 +200,7 @@ func TestRepository_ListActiveSPAs_ExcludesRevoked(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -223,7 +223,7 @@ func TestRepository_GetBinary_ReturnsNilWhenAbsent(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -237,7 +237,7 @@ func TestRepository_GetSPA_ReturnsNilWhenAbsent(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -251,7 +251,7 @@ func TestRepository_PruneRetention_KeepsCurrentAndPriorMinor(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -301,7 +301,7 @@ func TestRepository_PruneRetention_RespectsManualPin(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -341,7 +341,7 @@ func TestRepository_PruneRetention_MinorZero_PriorMajorPruned(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -393,7 +393,7 @@ func TestRepository_PruneRetention_MinorZero_DoesNotCrash(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -416,7 +416,7 @@ func TestRepository_PruneRetention_SPAWindow(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	// Insert an old SPA entry (70 days ago) and a recent one (10 days ago).
@@ -451,7 +451,7 @@ func TestRepository_InsertBinary_CompositePK_PerPlatformIsolation(t *testing.T) 
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -510,7 +510,7 @@ func TestRepository_InsertBinary_CompositePK_ConflictPerPlatform(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)
@@ -543,7 +543,7 @@ func TestRepository_RevokeBinary_RevokesAllPlatforms(t *testing.T) {
 	ctx := context.Background()
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	_, err := db.Exec("TRUNCATE release_binaries, release_spas CASCADE")
+	_, err := testhelpers.AdminDB(t).Exec("TRUNCATE release_binaries, release_spas CASCADE")
 	require.NoError(t, err)
 
 	repo := attestation.NewRepository(db)

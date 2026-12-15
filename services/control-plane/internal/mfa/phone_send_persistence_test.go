@@ -38,6 +38,7 @@ func (p *sendPersistenceProvider) count() int { p.mu.Lock(); defer p.mu.Unlock()
 func TestPhoneSendPersistenceContractPostDeliveryWritesFailClosed(t *testing.T) {
 	for _, fragment := range []string{
 		"UPDATE phone_mfa_operations SET state='pending'",
+		"RETURNING next_send_at, send_attempts",
 		"INSERT INTO phone_mfa_challenges",
 	} {
 		t.Run(fragment, func(t *testing.T) {

@@ -392,6 +392,11 @@ before running restore at the original install root.
    so also use the recorded prior archive digest to establish that this
    is the exact prior bundle. Restore rotates `JWT_SECRET`, requires all
    other environment bytes to match, and performs its own restart and health check.
+   If the update you are recovering from added the database roles (migrations
+   000229-000230), first follow
+   [Roll back](selfhost-backup-restore.md#roll-back): run
+   `db-roles-rollback --confirm` with the new release and put the NATS copy
+   back before this restore.
 
    ```bash
    "$install_root/infrastructure/deploy/concord-selfhost" restore "$prior_backup" --confirm &&

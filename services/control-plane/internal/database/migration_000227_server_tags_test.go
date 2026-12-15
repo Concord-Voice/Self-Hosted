@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -133,9 +134,10 @@ func TestMigration000227_DownRefusesWhenTagOrBadgeDataExists(t *testing.T) {
 	down := migration000227DownSQL(t)
 	owner := testhelpers.CreateUser(t, db)
 	serverID := testhelpers.CreateServer(t, db, owner)
+	admin := testdb.AdminDB(t) // DDL needs the owner (#220)
 
 	t.Run("refuses when servers.tag_text is non-null", func(t *testing.T) {
-		tx, err := db.Begin()
+		tx, err := admin.Begin()
 		require.NoError(t, err)
 		defer migrationRollback(t, tx)
 
@@ -151,7 +153,7 @@ func TestMigration000227_DownRefusesWhenTagOrBadgeDataExists(t *testing.T) {
 	})
 
 	t.Run("refuses when users.badge_server_id is non-null", func(t *testing.T) {
-		tx, err := db.Begin()
+		tx, err := admin.Begin()
 		require.NoError(t, err)
 		defer migrationRollback(t, tx)
 
@@ -167,7 +169,7 @@ func TestMigration000227_DownRefusesWhenTagOrBadgeDataExists(t *testing.T) {
 		t.Cleanup(func() {
 			_, _ = db.Exec(`UPDATE servers SET tag_text = NULL, tag_icon = NULL, tag_color = NULL WHERE id = $1`, serverID)
 		})
-		migrationRequireGuardRunsUnderLock(t, db, down, "servers", "servers tag columns contain non-null data",
+		migrationRequireGuardRunsUnderLock(t, admin, down, "servers", "servers tag columns contain non-null data",
 			func(tx *sql.Tx) error {
 				_, err := tx.Exec(
 					`UPDATE servers SET tag_text = 'APEX', tag_icon = 'shield', tag_color = 'cobalt' WHERE id = $1`,
@@ -181,7 +183,7 @@ func TestMigration000227_DownRefusesWhenTagOrBadgeDataExists(t *testing.T) {
 		t.Cleanup(func() {
 			_, _ = db.Exec(`UPDATE users SET badge_server_id = NULL WHERE id = $1`, owner)
 		})
-		migrationRequireGuardRunsUnderLock(t, db, down, "users", "users.badge_server_id contains non-null data",
+		migrationRequireGuardRunsUnderLock(t, admin, down, "users", "users.badge_server_id contains non-null data",
 			func(tx *sql.Tx) error {
 				_, err := tx.Exec(`UPDATE users SET badge_server_id = $2 WHERE id = $1`, owner, serverID)
 				return err
@@ -189,7 +191,7 @@ func TestMigration000227_DownRefusesWhenTagOrBadgeDataExists(t *testing.T) {
 	})
 
 	t.Run("succeeds in rolled-back tx when tag and badge data are empty", func(t *testing.T) {
-		tx, err := db.Begin()
+		tx, err := admin.Begin()
 		require.NoError(t, err)
 		defer migrationRollback(t, tx)
 
@@ -216,7 +218,8 @@ func TestMigration000227And000228_UpDownUpRoundTrip(t *testing.T) {
 
 	// SetupTestDB registers its cleanup first; our cleanup runs before it (LIFO)
 	// so the shared DB is always restored to 000227+000228 before truncation.
-	db, _ := testhelpers.SetupTestDB(t)
+	_, _ = testhelpers.SetupTestDB(t)
+	db := testdb.AdminDB(t) // DDL needs the owner (#220)
 	t.Cleanup(func() {
 		hasBadge, serverTagCols, hasConstraint := migration000227ColumnsPresent(t, db)
 		if !hasBadge || serverTagCols != 3 || !hasConstraint {

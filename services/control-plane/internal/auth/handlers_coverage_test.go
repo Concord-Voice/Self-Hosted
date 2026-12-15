@@ -222,7 +222,7 @@ func TestRefreshMachineIDTheft_ConcurrentMintDoesNotSurvive(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	installTokenTheftMintBarrier(t, ts.DB)
+	installTokenTheftMintBarrier(t, dbtest.AdminDB(t))
 	releaseMint := holdTokenTheftMintBarrier(t)
 	mintHandler := auth.NewHandler(ts.DB, ts.Redis, logger.New("test"), testhelpers.TestJWTSecret, noopDisconnector{})
 	mintDone := make(chan tokenTheftMintResult, 1)
@@ -284,7 +284,7 @@ func TestRefreshMachineIDTheft_RevokeFailureLogsAndRejects(t *testing.T) {
 		originalMachineID, auth.HashRefreshToken(refreshToken),
 	)
 	require.NoError(t, err)
-	installTokenTheftRevokeFailure(t, ts.DB)
+	installTokenTheftRevokeFailure(t, dbtest.AdminDB(t))
 
 	differentMachineID := uuid.New().String()
 	logs := ts.CaptureLogs(t)
@@ -314,7 +314,7 @@ func TestRefreshMachineIDTheft_RevokeFailureLogsAndRejects(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, blockedAccess.Code)
 	assert.Contains(t, blockedAccess.Body.String(), "session_revocation_pending")
 
-	_, err = ts.DB.Exec(`DROP TRIGGER IF EXISTS token_theft_revoke_failure ON refresh_tokens`)
+	_, err = dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_revoke_failure ON refresh_tokens`)
 	require.NoError(t, err)
 	require.NoError(t, auth.RecoverPendingTokenTheftRevocations(context.Background(), ts.DB, ts.Redis, logger.New("test")))
 	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM token_theft_pending_revocations WHERE user_id = $1`, userID).Scan(&pending))
@@ -341,61 +341,61 @@ func installTokenTheftMintBarrier(t *testing.T, db *sql.DB) {
 	t.Helper()
 	_, err := db.Exec(tokenTheftMintBarrierFunction)
 	require.NoError(t, err)
-	_, err = db.Exec(`
+	_, err = dbtest.AdminDB(t).Exec(`
 		CREATE TRIGGER token_theft_mint_barrier AFTER INSERT ON refresh_tokens
 		FOR EACH ROW EXECUTE FUNCTION token_theft_mint_barrier()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, dropErr := db.Exec(`DROP TRIGGER IF EXISTS token_theft_mint_barrier ON refresh_tokens`); dropErr != nil {
+		if _, dropErr := dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_mint_barrier ON refresh_tokens`); dropErr != nil {
 			t.Errorf("drop token-theft mint barrier trigger: %v", dropErr)
 		}
-		if _, dropErr := db.Exec(`DROP FUNCTION IF EXISTS token_theft_mint_barrier()`); dropErr != nil {
+		if _, dropErr := dbtest.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS token_theft_mint_barrier()`); dropErr != nil {
 			t.Errorf("drop token-theft mint barrier function: %v", dropErr)
 		}
 	})
 }
 
-func installTokenTheftRevokeFailure(t *testing.T, db *sql.DB) {
+func installTokenTheftRevokeFailure(t *testing.T, _ *sql.DB) {
 	t.Helper()
-	_, err := db.Exec(`
+	_, err := dbtest.AdminDB(t).Exec(`
 		CREATE OR REPLACE FUNCTION token_theft_revoke_failure() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'token theft revoke failure';
 		END;
 		$$ LANGUAGE plpgsql`)
 	require.NoError(t, err)
-	_, err = db.Exec(`
+	_, err = dbtest.AdminDB(t).Exec(`
 		CREATE TRIGGER token_theft_revoke_failure BEFORE UPDATE ON refresh_tokens
 		FOR EACH ROW EXECUTE FUNCTION token_theft_revoke_failure()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, dropErr := db.Exec(`DROP TRIGGER IF EXISTS token_theft_revoke_failure ON refresh_tokens`); dropErr != nil {
+		if _, dropErr := dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_revoke_failure ON refresh_tokens`); dropErr != nil {
 			t.Errorf("drop token-theft revoke failure trigger: %v", dropErr)
 		}
-		if _, dropErr := db.Exec(`DROP FUNCTION IF EXISTS token_theft_revoke_failure()`); dropErr != nil {
+		if _, dropErr := dbtest.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS token_theft_revoke_failure()`); dropErr != nil {
 			t.Errorf("drop token-theft revoke failure function: %v", dropErr)
 		}
 	})
 }
 
-func installTokenTheftKeyRevocationFailure(t *testing.T, db *sql.DB) {
+func installTokenTheftKeyRevocationFailure(t *testing.T, _ *sql.DB) {
 	t.Helper()
-	_, err := db.Exec(`
+	_, err := dbtest.AdminDB(t).Exec(`
 		CREATE OR REPLACE FUNCTION token_theft_key_revocation_failure() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'token theft key revocation failure';
 		END;
 		$$ LANGUAGE plpgsql`)
 	require.NoError(t, err)
-	_, err = db.Exec(`
+	_, err = dbtest.AdminDB(t).Exec(`
 		CREATE TRIGGER token_theft_key_revocation_failure BEFORE INSERT ON key_revocations
 		FOR EACH ROW EXECUTE FUNCTION token_theft_key_revocation_failure()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, dropErr := db.Exec(`DROP TRIGGER IF EXISTS token_theft_key_revocation_failure ON key_revocations`); dropErr != nil {
+		if _, dropErr := dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS token_theft_key_revocation_failure ON key_revocations`); dropErr != nil {
 			t.Errorf("drop token-theft key-revocation failure trigger: %v", dropErr)
 		}
-		if _, dropErr := db.Exec(`DROP FUNCTION IF EXISTS token_theft_key_revocation_failure()`); dropErr != nil {
+		if _, dropErr := dbtest.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS token_theft_key_revocation_failure()`); dropErr != nil {
 			t.Errorf("drop token-theft key-revocation failure function: %v", dropErr)
 		}
 	})
@@ -621,7 +621,7 @@ func TestTheftKeyRevocationFailureStillRejectsRefresh(t *testing.T) {
 		originalMachineID, auth.HashRefreshToken(refreshToken),
 	)
 	require.NoError(t, err)
-	installTokenTheftKeyRevocationFailure(t, ts.DB)
+	installTokenTheftKeyRevocationFailure(t, dbtest.AdminDB(t))
 
 	logs := ts.CaptureLogs(t)
 	w := doRefreshWithMachineID(ts, refreshToken, uuid.New().String(), "10.0.0.99:5678")

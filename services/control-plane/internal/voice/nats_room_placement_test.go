@@ -199,20 +199,20 @@ func TestRefreshOnlyJoinSpendsIntentAfterDatabaseRollback(t *testing.T) {
 	_, err := db.Exec(`INSERT INTO voice_pending_admissions (channel_id, user_id, admission_id, socket_id, expires_at) VALUES ($1, $2, $3, 'socket-test', clock_timestamp() + INTERVAL '1 minute')`, target, userID, admissionID)
 	require.NoError(t, err)
 	require.NoError(t, subscriber.roomPlacement.MintJoinIntent(t.Context(), target.String(), userID.String()))
-	_, err = db.Exec(`
+	_, err = testdb.AdminDB(t).Exec(`
 		CREATE FUNCTION test_reject_refresh_only_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN RAISE EXCEPTION 'injected_refresh_only_failure'; END; $$
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, cleanupErr := db.Exec(`DROP TRIGGER IF EXISTS test_reject_refresh_only_insert ON voice_participants`); cleanupErr != nil {
+		if _, cleanupErr := testdb.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_reject_refresh_only_insert ON voice_participants`); cleanupErr != nil {
 			t.Errorf("drop refresh-only test trigger: %v", cleanupErr)
 		}
-		if _, cleanupErr := db.Exec(`DROP FUNCTION IF EXISTS test_reject_refresh_only_insert()`); cleanupErr != nil {
+		if _, cleanupErr := testdb.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS test_reject_refresh_only_insert()`); cleanupErr != nil {
 			t.Errorf("drop refresh-only test function: %v", cleanupErr)
 		}
 	})
-	_, err = db.Exec(`
+	_, err = testdb.AdminDB(t).Exec(`
 		CREATE TRIGGER test_reject_refresh_only_insert BEFORE INSERT ON voice_participants
 		FOR EACH ROW EXECUTE FUNCTION test_reject_refresh_only_insert()
 	`)
@@ -267,7 +267,7 @@ func TestRefreshOnlyJoinSpendsIntentAfterDatabaseRollback(t *testing.T) {
 		t.Fatal("post-consumption write failure did not eject exact media socket")
 	}
 	require.False(t, server.Exists(intentKey))
-	_, err = db.Exec(`DROP TRIGGER test_reject_refresh_only_insert ON voice_participants`)
+	_, err = testdb.AdminDB(t).Exec(`DROP TRIGGER test_reject_refresh_only_insert ON voice_participants`)
 	require.NoError(t, err)
 	require.NoError(t, subscriber.roomPlacement.MintJoinIntent(t.Context(), target.String(), userID.String()),
 		"a fresh client authorization may mint a new intent")

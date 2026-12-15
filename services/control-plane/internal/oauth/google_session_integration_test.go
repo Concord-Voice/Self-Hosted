@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/oauth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
@@ -251,6 +252,10 @@ func TestGoogleSession_ExistingSSO_IssuesTokens(t *testing.T) {
 
 func TestGoogleSession_ExistingSSO_RequiresMFA(t *testing.T) {
 	rig := newGoogleSessionRig(t)
+	rig.Adapter.PhoneOffer = &auth.PhoneMFAOffer{
+		MaskedDestination: "+*******0123",
+		Routes:            []string{"text"},
+	}
 	userID := insertSSOTestUser(t, rig.DB, "googlesession-mfa@example.com", "googlemfa")
 	// trust_sso_security stays FALSE → MFA challenge path.
 	_, err := rig.DB.Exec(
@@ -270,6 +275,35 @@ func TestGoogleSession_ExistingSSO_RequiresMFA(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.NotEmpty(t, resp["mfa_challenge_token"], "untrusted existing-SSO must surface MFA challenge")
 	assert.NotEmpty(t, resp["methods"])
+	phone, ok := resp["phone_mfa"].(map[string]any)
+	require.True(t, ok, "the SSO session MFA challenge must carry the phone display offer")
+	assert.Equal(t, "+*******0123", phone["masked_destination"])
+	assert.Equal(t, []any{"text"}, phone["routes"])
+	assert.Len(t, phone, 2, "the SSO session response must not disclose an operation or provider ID")
+}
+
+func TestGoogleSession_ExistingSSO_PhoneOfferFailureDoesNotMintSession(t *testing.T) {
+	rig := newGoogleSessionRig(t)
+	rig.Adapter.PhoneOfferErr = fmt.Errorf("phone factor projection failed")
+	userID := insertSSOTestUser(t, rig.DB, "googlesession-phone-error@example.com", "googlephoneerror")
+	_, err := rig.DB.Exec(
+		"INSERT INTO user_sso_identities (user_id, provider, provider_user_id, provider_email) VALUES ($1, 'google', 'google-sub-phone-error', $2)", userID, "googlesession-phone-error@example.com")
+	require.NoError(t, err)
+
+	nonce := "nonce-google-phone-error"
+	state := seedAppleSessionState(t, rig.Redis, "google", nonce)
+	idToken := rig.JWKS.sign(t, googleSessionClaims(time.Now(), nonce,
+		map[string]any{"email": "googlesession-phone-error@example.com", "sub": "google-sub-phone-error"}))
+	w := postGoogleSession(rig, "google", map[string]any{"id_token": idToken, "state": state})
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	var response map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, "mfa_challenge_failed", response["error_code"])
+	assert.Empty(t, response["access_token"])
+	assert.Empty(t, response["refresh_token"])
+	assert.Empty(t, response["session_id"])
+	assert.Empty(t, w.Header().Get(middleware.SessionIDHeader))
+	assert.Empty(t, w.Header().Values("Set-Cookie"))
 }
 
 func TestGoogleSession_RealEmail_OffersAccountLink(t *testing.T) {

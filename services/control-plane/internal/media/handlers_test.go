@@ -863,18 +863,18 @@ func TestProfileUploadWithLiveTombstonePerformsNoPut(t *testing.T) {
 	assert.Equal(t, 1, obligationCountForKey(t, ts.db, legacyKey))
 }
 
-func installTier1MetadataFailure(t *testing.T, db *sql.DB) func() {
+func installTier1MetadataFailure(t *testing.T, _ *sql.DB) func() {
 	t.Helper()
-	_, err := db.Exec(`CREATE OR REPLACE FUNCTION test_tier1_metadata_failure() RETURNS trigger AS $$
+	_, err := ownerPool(t).Exec(`CREATE OR REPLACE FUNCTION test_tier1_metadata_failure() RETURNS trigger AS $$
 	BEGIN RAISE EXCEPTION 'forced metadata failure'; END; $$ LANGUAGE plpgsql`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TRIGGER test_tier1_metadata_failure_trigger BEFORE INSERT OR UPDATE ON media_files FOR EACH ROW EXECUTE FUNCTION test_tier1_metadata_failure()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER test_tier1_metadata_failure_trigger BEFORE INSERT OR UPDATE ON media_files FOR EACH ROW EXECUTE FUNCTION test_tier1_metadata_failure()`)
 	require.NoError(t, err)
 	return func() {
-		if _, dropErr := db.Exec(`DROP TRIGGER IF EXISTS test_tier1_metadata_failure_trigger ON media_files`); dropErr != nil {
+		if _, dropErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_tier1_metadata_failure_trigger ON media_files`); dropErr != nil {
 			t.Errorf("drop test trigger: %v", dropErr)
 		}
-		if _, dropErr := db.Exec(`DROP FUNCTION IF EXISTS test_tier1_metadata_failure()`); dropErr != nil {
+		if _, dropErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS test_tier1_metadata_failure()`); dropErr != nil {
 			t.Errorf("drop test function: %v", dropErr)
 		}
 	}
@@ -2367,15 +2367,15 @@ func TestDeleteMediaSkippedUpdateKeepsRowAndObject(t *testing.T) {
 	_, err := ts.db.Exec(`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, channel_id)
 		VALUES ($1, $2, 'file', 2, 'application/octet-stream', 4, $3, 1, $4)`, fileID, uploader, storageKey, channelID)
 	require.NoError(t, err)
-	_, err = ts.db.Exec(`CREATE FUNCTION skip_media_soft_delete_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`)
+	_, err = ownerPool(t).Exec(`CREATE FUNCTION skip_media_soft_delete_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropTriggerErr := ts.db.Exec(`DROP TRIGGER IF EXISTS skip_media_soft_delete_test ON media_files`)
+		_, dropTriggerErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS skip_media_soft_delete_test ON media_files`)
 		assert.NoError(t, dropTriggerErr)
-		_, dropFunctionErr := ts.db.Exec(`DROP FUNCTION IF EXISTS skip_media_soft_delete_test()`)
+		_, dropFunctionErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS skip_media_soft_delete_test()`)
 		assert.NoError(t, dropFunctionErr)
 	})
-	_, err = ts.db.Exec(`CREATE TRIGGER skip_media_soft_delete_test BEFORE UPDATE OF deleted_at ON media_files FOR EACH ROW EXECUTE FUNCTION skip_media_soft_delete_test()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER skip_media_soft_delete_test BEFORE UPDATE OF deleted_at ON media_files FOR EACH ROW EXECUTE FUNCTION skip_media_soft_delete_test()`)
 	require.NoError(t, err)
 
 	w := ts.doJSON(ts.handler.DeleteMedia, http.MethodDelete, pathMediaPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}})
@@ -2397,15 +2397,15 @@ func TestDeleteMediaUpdateFailureKeepsRowAndObject(t *testing.T) {
 	_, err := ts.db.Exec(`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, channel_id)
 		VALUES ($1, $2, 'file', 2, 'application/octet-stream', 4, $3, 1, $4)`, fileID, uploader, storageKey, channelID)
 	require.NoError(t, err)
-	_, err = ts.db.Exec(`CREATE FUNCTION reject_media_soft_delete_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic media update refusal'; END $$`)
+	_, err = ownerPool(t).Exec(`CREATE FUNCTION reject_media_soft_delete_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic media update refusal'; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropTriggerErr := ts.db.Exec(`DROP TRIGGER IF EXISTS reject_media_soft_delete_test ON media_files`)
+		_, dropTriggerErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_media_soft_delete_test ON media_files`)
 		assert.NoError(t, dropTriggerErr)
-		_, dropFunctionErr := ts.db.Exec(`DROP FUNCTION IF EXISTS reject_media_soft_delete_test()`)
+		_, dropFunctionErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_media_soft_delete_test()`)
 		assert.NoError(t, dropFunctionErr)
 	})
-	_, err = ts.db.Exec(`CREATE TRIGGER reject_media_soft_delete_test BEFORE UPDATE OF deleted_at ON media_files FOR EACH ROW EXECUTE FUNCTION reject_media_soft_delete_test()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER reject_media_soft_delete_test BEFORE UPDATE OF deleted_at ON media_files FOR EACH ROW EXECUTE FUNCTION reject_media_soft_delete_test()`)
 	require.NoError(t, err)
 
 	w := ts.doJSON(ts.handler.DeleteMedia, http.MethodDelete, pathMediaPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}})
@@ -3062,15 +3062,15 @@ func TestStoreDMIconURLUpdateFailureRollsBackMetadata(t *testing.T) {
 	admin := ts.createTestUser(t, "dmiconurlfailure")
 	peer := ts.createTestUser(t, "dmiconurlfailurepeer")
 	convID := ts.createTestGroupDM(t, admin, peer)
-	_, err := ts.db.Exec(`CREATE FUNCTION reject_dm_icon_url_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon URL refusal'; END $$`)
+	_, err := ownerPool(t).Exec(`CREATE FUNCTION reject_dm_icon_url_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon URL refusal'; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropTriggerErr := ts.db.Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_url_test ON dm_conversations`)
+		_, dropTriggerErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_url_test ON dm_conversations`)
 		assert.NoError(t, dropTriggerErr)
-		_, dropFunctionErr := ts.db.Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_url_test()`)
+		_, dropFunctionErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_url_test()`)
 		assert.NoError(t, dropFunctionErr)
 	})
-	_, err = ts.db.Exec(`CREATE TRIGGER reject_dm_icon_url_test BEFORE UPDATE OF icon_url ON dm_conversations FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_url_test()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER reject_dm_icon_url_test BEFORE UPDATE OF icon_url ON dm_conversations FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_url_test()`)
 	require.NoError(t, err)
 
 	w := callStoreDMIcon(t, ts, admin, convID)
@@ -3086,15 +3086,15 @@ func TestStoreDMIconMetadataInsertFailureKeepsFixedKeyObject(t *testing.T) {
 	admin := ts.createTestUser(t, "dmiconinsertfailure")
 	peer := ts.createTestUser(t, "dmiconinsertfailurepeer")
 	convID := ts.createTestGroupDM(t, admin, peer)
-	_, err := ts.db.Exec(`CREATE FUNCTION reject_dm_icon_insert_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon insert refusal'; END $$`)
+	_, err := ownerPool(t).Exec(`CREATE FUNCTION reject_dm_icon_insert_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon insert refusal'; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropTriggerErr := ts.db.Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_insert_test ON media_files`)
+		_, dropTriggerErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_insert_test ON media_files`)
 		assert.NoError(t, dropTriggerErr)
-		_, dropFunctionErr := ts.db.Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_insert_test()`)
+		_, dropFunctionErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_insert_test()`)
 		assert.NoError(t, dropFunctionErr)
 	})
-	_, err = ts.db.Exec(`CREATE TRIGGER reject_dm_icon_insert_test BEFORE INSERT ON media_files FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_insert_test()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER reject_dm_icon_insert_test BEFORE INSERT ON media_files FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_insert_test()`)
 	require.NoError(t, err)
 
 	w := callStoreDMIcon(t, ts, admin, convID)
@@ -3110,15 +3110,15 @@ func TestStoreDMIconCommitFailureKeepsFixedKeyObject(t *testing.T) {
 	admin := ts.createTestUser(t, "dmiconcommitfailure")
 	peer := ts.createTestUser(t, "dmiconcommitfailurepeer")
 	convID := ts.createTestGroupDM(t, admin, peer)
-	_, err := ts.db.Exec(`CREATE FUNCTION reject_dm_icon_commit_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon commit refusal'; END $$`)
+	_, err := ownerPool(t).Exec(`CREATE FUNCTION reject_dm_icon_commit_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon commit refusal'; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropTriggerErr := ts.db.Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_commit_test ON media_files`)
+		_, dropTriggerErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_commit_test ON media_files`)
 		assert.NoError(t, dropTriggerErr)
-		_, dropFunctionErr := ts.db.Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_commit_test()`)
+		_, dropFunctionErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_commit_test()`)
 		assert.NoError(t, dropFunctionErr)
 	})
-	_, err = ts.db.Exec(`CREATE CONSTRAINT TRIGGER reject_dm_icon_commit_test AFTER INSERT ON media_files DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_commit_test()`)
+	_, err = ownerPool(t).Exec(`CREATE CONSTRAINT TRIGGER reject_dm_icon_commit_test AFTER INSERT ON media_files DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_commit_test()`)
 	require.NoError(t, err)
 
 	w := callStoreDMIcon(t, ts, admin, convID)

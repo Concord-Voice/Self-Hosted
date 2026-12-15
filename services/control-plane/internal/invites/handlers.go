@@ -793,12 +793,12 @@ func (h *Handler) fetchServer(tx *sql.Tx, serverID string) (models.Server, serve
 	var tagText, tagIcon, tagColor sql.NullString
 	err := tx.QueryRow(`
 		SELECT id, name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at,
-		       tag_text, tag_icon, tag_color
+		       tag_text, tag_icon, tag_color, allow_role_subscription_management
 		FROM servers WHERE id = $1
 	`, serverID).Scan(
 		&server.ID, &server.Name, &server.IconURL, &server.BannerURL, &server.OwnerID,
 		&server.AllowEmbeddedContent, &server.CreatedAt, &server.UpdatedAt,
-		&tagText, &tagIcon, &tagColor,
+		&tagText, &tagIcon, &tagColor, &server.AllowRoleSubscriptionManagement,
 	)
 	return server, servertag.RawTag{ServerID: server.ID, Text: tagText, Icon: tagIcon, Color: tagColor}, err
 }

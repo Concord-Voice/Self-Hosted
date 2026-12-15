@@ -346,7 +346,7 @@ cleanup
 class ReleaseAdmissionTests(unittest.TestCase):
     def test_guest_preparation_reserves_service_udp_ports(self):
         launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
-        guest = launcher.split('if ! timeout 9m ', 1)[1].split("<<'GUEST'; then\n", 1)[1].split("\nGUEST\n", 1)[0]
+        guest = launcher.split('if ! timeout 9m ', 1)[1].split("<<'GUEST'\n", 1)[1].split("\nGUEST\n", 1)[0]
         marker = "python3 -I - <<'PORT_RESERVATIONS'\n"
         self.assertIn(marker, guest, "guest preparation must reserve service UDP ports before apt")
         self.assertLess(guest.index('$(dpkg --print-architecture) == amd64'), guest.index(marker))
@@ -428,7 +428,7 @@ else:
 
     def test_guest_harness_prologue_normalizes_inherited_umask(self):
         launcher = (VERIFIER.parent / "run-selfhost-acceptance-guest.sh").read_text()
-        harness_block = launcher.split('if ! timeout 152m ', 1)[1].split("<<'GUEST'; then\n", 1)[1]
+        harness_block = launcher.split('if ! timeout "$harness_timeout" ', 1)[1].split("<<'GUEST'\n", 1)[1]
         prologue = harness_block.split('cd "/home/qa/release-run/$1"', 1)[0]
         self.assertIn("set -euo pipefail", prologue)
         for inherited_mask, mode in (("0002", 0o644), ("0077", 0o600)):

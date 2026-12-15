@@ -111,11 +111,12 @@ type CreateServerRequest struct {
 // IconURL uses json.RawMessage so we can distinguish between
 // "field absent" (nil → don't touch icon) and "field set to null" (remove icon).
 type UpdateServerRequest struct {
-	Name                 string          `json:"name" binding:"required,min=3,max=100"`
-	IconURL              json.RawMessage `json:"icon_url"`
-	BannerURL            json.RawMessage `json:"banner_url"`
-	ServerTag            json.RawMessage `json:"server_tag"`
-	AllowEmbeddedContent *bool           `json:"allow_embedded_content,omitempty"` // Server-level embed policy
+	Name                            string          `json:"name" binding:"required,min=3,max=100"`
+	IconURL                         json.RawMessage `json:"icon_url"`
+	BannerURL                       json.RawMessage `json:"banner_url"`
+	ServerTag                       json.RawMessage `json:"server_tag"`
+	AllowEmbeddedContent            *bool           `json:"allow_embedded_content,omitempty"`             // Server-level embed policy
+	AllowRoleSubscriptionManagement *bool           `json:"allow_role_subscription_management,omitempty"` // Owner-only delegation for Mach boost setup
 	// MFACode confirms the edit on a server that enforces MFA on dangerous
 	// actions (#3454 A-6). A client sends it only on a retry after a 403
 	// carrying mfa_required. A plain field, not stepup.Fields: this is not an
@@ -234,7 +235,8 @@ func (h *Handler) ListServers(c *gin.Context) {
 				), 0)
 			END AS permissions,
 			s.enforce_mfa_dangerous_actions,
-			s.tag_text, s.tag_icon, s.tag_color
+			s.tag_text, s.tag_icon, s.tag_color,
+			s.allow_role_subscription_management
 		FROM servers s
 		INNER JOIN server_members sm ON s.id = sm.server_id
 		WHERE sm.user_id = $1
@@ -287,6 +289,7 @@ func (h *Handler) ListServers(c *gin.Context) {
 			&tagText,
 			&tagIcon,
 			&tagColor,
+			&server.AllowRoleSubscriptionManagement,
 		)
 		if err != nil {
 			// Refuse the whole list rather than drop this one server. fetchServers
@@ -592,12 +595,13 @@ func (h *Handler) CreateServer(c *gin.Context) {
 	}
 
 	server := models.Server{
-		ID:                   serverID,
-		Name:                 req.Name,
-		IconURL:              req.IconURL,
-		BannerURL:            req.BannerURL,
-		OwnerID:              userID,
-		AllowEmbeddedContent: false,
+		ID:                              serverID,
+		Name:                            req.Name,
+		IconURL:                         req.IconURL,
+		BannerURL:                       req.BannerURL,
+		OwnerID:                         userID,
+		AllowEmbeddedContent:            false,
+		AllowRoleSubscriptionManagement: false,
 	}
 
 	if err := insertServerRow(tx, &server); err != nil {
@@ -668,7 +672,7 @@ func (h *Handler) GetServer(c *gin.Context) {
 	var tagText, tagIcon, tagColor sql.NullString
 	serverQuery := `
 		SELECT id, name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at,
-		       tag_text, tag_icon, tag_color
+		       tag_text, tag_icon, tag_color, allow_role_subscription_management
 		FROM servers
 		WHERE id = $1
 	`
@@ -685,6 +689,7 @@ func (h *Handler) GetServer(c *gin.Context) {
 		&tagText,
 		&tagIcon,
 		&tagColor,
+		&server.AllowRoleSubscriptionManagement,
 	)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgServerNotFound})
@@ -849,12 +854,13 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
 		Type: "server_updated",
 		Data: map[string]interface{}{
-			"server_id":              serverID,
-			"name":                   server.Name,
-			"icon_url":               server.IconURL,
-			"banner_url":             server.BannerURL,
-			"allow_embedded_content": server.AllowEmbeddedContent,
-			"server_tag":             server.ServerTag,
+			"server_id":                          serverID,
+			"name":                               server.Name,
+			"icon_url":                           server.IconURL,
+			"banner_url":                         server.BannerURL,
+			"allow_embedded_content":             server.AllowEmbeddedContent,
+			"allow_role_subscription_management": server.AllowRoleSubscriptionManagement,
+			"server_tag":                         server.ServerTag,
 		},
 	})
 
@@ -1014,9 +1020,10 @@ const updateServerSQL = `
 		allow_embedded_content = CASE WHEN $6 THEN $7::boolean ELSE allow_embedded_content END,
 		tag_text = CASE WHEN $8 THEN $9::text ELSE tag_text END,
 		tag_icon = CASE WHEN $8 THEN $10::text ELSE tag_icon END,
-		tag_color = CASE WHEN $8 THEN $11::text ELSE tag_color END
-	WHERE id = $12
-	RETURNING name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at, tag_text, tag_icon, tag_color
+		tag_color = CASE WHEN $8 THEN $11::text ELSE tag_color END,
+		allow_role_subscription_management = CASE WHEN $12 THEN $13::boolean ELSE allow_role_subscription_management END
+	WHERE id = $14
+	RETURNING name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at, tag_text, tag_icon, tag_color, allow_role_subscription_management
 `
 
 // buildUpdateArgs constructs the parameterized arguments and media cleanup keys for updateServerSQL.
@@ -1048,12 +1055,19 @@ func buildUpdateArgs(
 		tagColor = sql.NullString{String: tag.tag.Color, Valid: true}
 	}
 
+	allowRoleSubMgmtProvided := req.AllowRoleSubscriptionManagement != nil
+	allowRoleSubMgmtVal := false
+	if allowRoleSubMgmtProvided {
+		allowRoleSubMgmtVal = *req.AllowRoleSubscriptionManagement
+	}
+
 	args = []interface{}{
 		req.Name,
 		iconURLProvided, iconURL,
 		bannerURLProvided, bannerURL,
 		allowEmbeddedProvided, allowEmbeddedVal,
 		tagProvided, tagText, tagIcon, tagColor,
+		allowRoleSubMgmtProvided, allowRoleSubMgmtVal,
 		serverID,
 	}
 	return args, mediaKeysToDelete
@@ -1671,7 +1685,7 @@ func (h *Handler) clearAndFetchServerTagWearers(ctx context.Context, serverID st
 		return nil, false, err
 	}
 	defer func() { _ = rows.Close() }()
-	return scanBoundedWearers(rows, nil)
+	return scanBoundedWearers(rows, nil, nil)
 }
 
 func (h *Handler) broadcastEditedServerTagWearersPostCommit(ctx context.Context, serverID string, newTag *models.ServerTag) {
@@ -1711,10 +1725,10 @@ func (h *Handler) fetchEditedServerTagWearers(ctx context.Context, serverID stri
 		return nil, false, err
 	}
 	defer func() { _ = rows.Close() }()
-	return scanBoundedWearers(rows, newTag)
+	return scanBoundedWearers(rows, newTag, &serverID)
 }
 
-func scanBoundedWearers(rows *sql.Rows, tag *models.ServerTag) ([]models.User, bool, error) {
+func scanBoundedWearers(rows *sql.Rows, tag *models.ServerTag, badgeServerID *string) ([]models.User, bool, error) {
 	wearers := make([]models.User, 0, 16)
 	truncated := false
 	for rows.Next() {
@@ -1727,6 +1741,10 @@ func scanBoundedWearers(rows *sql.Rows, tag *models.ServerTag) ([]models.User, b
 			return nil, false, err
 		}
 		u.ServerTag = tag
+		if badgeServerID != nil {
+			sid := *badgeServerID
+			u.BadgeServerID = &sid
+		}
 		wearers = append(wearers, u)
 	}
 	if err := rows.Err(); err != nil {

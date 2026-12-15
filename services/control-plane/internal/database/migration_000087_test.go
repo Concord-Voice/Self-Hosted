@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
@@ -18,7 +17,7 @@ import (
 )
 
 func TestMigration000087_UpDownReUp(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 
 	historyExists := migration000087TableExists(t, ts.DB, "presence_history")
@@ -56,7 +55,7 @@ func TestMigration000087_UpDownReUp(t *testing.T) {
 }
 
 func TestMigration000087_ConstraintsIndexesDefaultsAndCascades(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 
 	t.Run("settings defaults", func(t *testing.T) {

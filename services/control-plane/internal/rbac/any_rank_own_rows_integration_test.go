@@ -538,20 +538,21 @@ func gapB6Unsplit(t *testing.T, ts *testhelpers.TestServer, table, liveColumn, k
 	t.Helper()
 	require.NoError(t, uuid.Validate(key))
 	name := "gapb6_unsplit_" + arTag()
-	_, err := ts.DB.Exec(fmt.Sprintf(`CREATE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql AS $$
+	admin := testhelpers.AdminDB(t) // DDL needs the owner (#220)
+	_, err := admin.Exec(fmt.Sprintf(`CREATE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			NEW.%[2]s := NEW.%[2]s | NEW.inactive_any_rank;
 			NEW.inactive_any_rank := 0;
 			RETURN NEW;
 		END $$`, name, liveColumn))
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(fmt.Sprintf(`CREATE TRIGGER %[1]s BEFORE INSERT OR UPDATE ON %[2]s
+	_, err = admin.Exec(fmt.Sprintf(`CREATE TRIGGER %[1]s BEFORE INSERT OR UPDATE ON %[2]s
 		FOR EACH ROW WHEN (NEW.%[3]s = '%[4]s'::uuid) EXECUTE FUNCTION %[1]s()`, name, table, keyColumn, key))
 	require.NoError(t, err)
 	drop := func() {
-		_, err := ts.DB.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON %s`, name, table))
+		_, err := admin.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON %s`, name, table))
 		require.NoError(t, err)
-		_, err = ts.DB.Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, name))
+		_, err = admin.Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, name))
 		require.NoError(t, err)
 	}
 	t.Cleanup(drop)
