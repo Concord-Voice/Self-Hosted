@@ -104,7 +104,7 @@
     "libcrypto3": {
       "license": "Apache-2.0",
       "origin": "openssl",
-      "version": "3.5.9-r1"
+      "version": "3.5.10-r0"
     },
     "libcurl": {
       "license": "curl",
@@ -174,7 +174,7 @@
     "libssl3": {
       "license": "Apache-2.0",
       "origin": "openssl",
-      "version": "3.5.9-r1"
+      "version": "3.5.10-r0"
     },
     "libunistring": {
       "license": "GPL-2.0-or-later OR LGPL-3.0-or-later",
@@ -254,7 +254,7 @@
     "openssl": {
       "license": "Apache-2.0",
       "origin": "openssl",
-      "version": "3.5.9-r1"
+      "version": "3.5.10-r0"
     },
     "pcre2": {
       "license": "BSD-3-Clause",
@@ -309,12 +309,12 @@
     "xz": {
       "license": "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later",
       "origin": "xz",
-      "version": "5.8.4-r0"
+      "version": "5.8.5-r0"
     },
     "xz-libs": {
       "license": "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later",
       "origin": "xz",
-      "version": "5.8.4-r0"
+      "version": "5.8.5-r0"
     },
     "zlib": {
       "license": "Zlib",
@@ -543,13 +543,13 @@
       "version": "0.21.5-r3"
     },
     "libseccomp": {
-      "archive": "alpine/aports/libseccomp-2.6.1-r0-3e05bdc04e1c.tar.gz",
-      "commit": "git:3e05bdc04e1cd023978e0671150ac6190076169b",
+      "archive": "alpine/aports/libseccomp-2.6.2-r0-a5e691a7a99d.tar.gz",
+      "commit": "git:a5e691a7a99db6e621b1e45e37021167eca028ed",
       "distfiles": [
-        "alpine/distfiles/libseccomp-2.6.1.tar.gz"
+        "alpine/distfiles/libseccomp-2.6.2.tar.gz"
       ],
       "repository": "main",
-      "version": "2.6.1-r0"
+      "version": "2.6.2-r0"
     },
     "libunistring": {
       "archive": "alpine/aports/libunistring-1.4.2-r0-30d9f1934038.tar.gz",
@@ -615,13 +615,13 @@
       "version": "10.3_p1-r2"
     },
     "openssl": {
-      "archive": "alpine/aports/openssl-3.5.9-r1-0f4c7e8d0f5f.tar.gz",
-      "commit": "git:0f4c7e8d0f5f7cebbdc2156eca4391080b732bf2",
+      "archive": "alpine/aports/openssl-3.5.10-r0-cfb6d6707229.tar.gz",
+      "commit": "git:cfb6d6707229d0229667025f983ba271d3c02bec",
       "distfiles": [
-        "alpine/distfiles/openssl-3.5.9.tar.gz"
+        "alpine/distfiles/openssl-3.5.10.tar.gz"
       ],
       "repository": "main",
-      "version": "3.5.9-r1"
+      "version": "3.5.10-r0"
     },
     "pax-utils": {
       "archive": "alpine/aports/pax-utils-1.3.9-r1-c61801eeacb3.tar.gz",
@@ -687,13 +687,13 @@
       "version": "0.1.3.3-r0"
     },
     "xz": {
-      "archive": "alpine/aports/xz-5.8.4-r0-0c088d609f9f.tar.gz",
-      "commit": "git:0c088d609f9fe69eedd6b4c7f4b99cdad847c20a",
+      "archive": "alpine/aports/xz-5.8.5-r0-5504df8c8b31.tar.gz",
+      "commit": "git:5504df8c8b316d71b6c1aa4eae2d6f9665326536",
       "distfiles": [
-        "alpine/distfiles/xz-5.8.4.tar.gz"
+        "alpine/distfiles/xz-5.8.5.tar.gz"
       ],
       "repository": "main",
-      "version": "5.8.4-r0"
+      "version": "5.8.5-r0"
     },
     "zlib": {
       "archive": "alpine/aports/zlib-1.3.2-r1-0afa2da0e8c8.tar.gz",
@@ -807,9 +807,9 @@
       "sha256": "sha256:e6b793559c7682b5ff28b2220004e6d172e1bfe924ac88e39284831d6fe97265",
       "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=6bd45b53fb316dc01bda59f5feaf1e127eb64f22&path=main%2Flibpsl"
     },
-    "alpine/aports/libseccomp-2.6.1-r0-3e05bdc04e1c.tar.gz": {
-      "sha256": "sha256:a184cfc3a553f9ff63825e3cb2b698bc62f894418291fba7880c294bb0a22aa2",
-      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=3e05bdc04e1cd023978e0671150ac6190076169b&path=main%2Flibseccomp"
+    "alpine/aports/libseccomp-2.6.2-r0-a5e691a7a99d.tar.gz": {
+      "sha256": "sha256:96d93d13de43781f57578adf03f60f54ba4da490aff3b0b6f7084e6955af67ff",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=a5e691a7a99db6e621b1e45e37021167eca028ed&path=main%2Flibseccomp"
     },
     "alpine/aports/libunistring-1.4.2-r0-30d9f1934038.tar.gz": {
       "sha256": "sha256:5ca318612177f34f7f6fe635c3a65cefafd0339bfb85682a00a232a2e736faf8",
@@ -839,9 +839,9 @@
       "sha256": "sha256:ccda5a6a030f4fdd663aefb9d90d902c22421e7cf07a43537884ea0bddba91f2",
       "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=384e25e6bd1f2e7b30095900e48b570d46953510&path=main%2Fopenssh"
     },
-    "alpine/aports/openssl-3.5.9-r1-0f4c7e8d0f5f.tar.gz": {
-      "sha256": "sha256:78538cda026728843de348de24346eaf71de607368b582d6815f5fb2ed516f1f",
-      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=0f4c7e8d0f5f7cebbdc2156eca4391080b732bf2&path=main%2Fopenssl"
+    "alpine/aports/openssl-3.5.10-r0-cfb6d6707229.tar.gz": {
+      "sha256": "sha256:8a1ee32433bbd7a73a6dc40060f0668107d04680edc7fe69374d1cbf9934fbb8",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=cfb6d6707229d0229667025f983ba271d3c02bec&path=main%2Fopenssl"
     },
     "alpine/aports/pax-utils-1.3.9-r1-c61801eeacb3.tar.gz": {
       "sha256": "sha256:b2a748e27924d73beffb93de74210e577196381d34aaee6ec3c5216bc0789ff2",
@@ -871,9 +871,9 @@
       "sha256": "sha256:8145c37dee43b5f92df286645137ac9ad171517e32d372e1d8fd15c72b6d9a5c",
       "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=900a4ecef77ae677eab8243b99f2c40cbf8ea35b&path=main%2Futmps"
     },
-    "alpine/aports/xz-5.8.4-r0-0c088d609f9f.tar.gz": {
-      "sha256": "sha256:c1bc2a315fa3d1be28e222fde947244444ad8e2f09c89dcb2c9dd2b366b0bb4a",
-      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=0c088d609f9fe69eedd6b4c7f4b99cdad847c20a&path=main%2Fxz"
+    "alpine/aports/xz-5.8.5-r0-5504df8c8b31.tar.gz": {
+      "sha256": "sha256:e0475f7364cc43c81aa3e4a0b0263dc60bde6999f65d47298a83287184b6d4bc",
+      "url": "https://gitlab.alpinelinux.org/api/v4/projects/alpine%2Faports/repository/archive.tar.gz?sha=5504df8c8b316d71b6c1aa4eae2d6f9665326536&path=main%2Fxz"
     },
     "alpine/aports/zlib-1.3.2-r1-0afa2da0e8c8.tar.gz": {
       "sha256": "sha256:eceb91cbe924db51401f9c5ccf6f3ae11d95bbc85d7a6ef7cf31987ac513d6e2",
@@ -988,10 +988,10 @@
       "sha512": "sha512:c14d575cecc0f1693894dd79565b6b9220084ddfa43b908a1cefe16d147cdd5ec47796eb0c2135e2f829a951abaf39d8a371ab5c1352f57b36e610e25adf91f5",
       "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libpsl-0.21.5.tar.gz"
     },
-    "alpine/distfiles/libseccomp-2.6.1.tar.gz": {
-      "sha256": "sha256:501f66c667225d53791b97e1d7cf85ab764c297d04881f60f38f451c4b0ee1be",
-      "sha512": "sha512:468404874ee013177f048611a4fefef87f4ee01b83d991f8bf9026c8fdb8506badd613e0355ad8222c5a7f51162b6829de6d72fc53222a56e0e123d5e85f73c4",
-      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libseccomp-2.6.1.tar.gz"
+    "alpine/distfiles/libseccomp-2.6.2.tar.gz": {
+      "sha256": "sha256:6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42",
+      "sha512": "sha512:fffad60003ba2e098d0a3e7df6bf194eaf38fd597b0711c02c9c52e5263f680a1effbc34e11d9b200691b60784e911fc08c21f0b478f964cc185e8a1c86f9bd8",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/libseccomp-2.6.2.tar.gz"
     },
     "alpine/distfiles/libunistring-1.4.2.tar.xz": {
       "sha256": "sha256:5b46e74377ed7409c5b75e7a96f95377b095623b689d8522620927964a41499c",
@@ -1023,10 +1023,10 @@
       "sha512": "sha512:cb2bd67086491c25e305879b924c3dfa8236502a60c7f250b2fd17d2d9a79ebfc2e40b2f43e42dcf598cc510996e00cc03df9b8e38f34bc2dc71a3d4ff3788fa",
       "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/openssh-10.3p1.tar.gz"
     },
-    "alpine/distfiles/openssl-3.5.9.tar.gz": {
-      "sha256": "sha256:603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a",
-      "sha512": "sha512:c4c8136fd2c98d13bb85a57bfb0def25c906f47f1fe97675cd114594944eab957b5b81a3e0f48826e1a0f093afff5e83766b539d49768f6db68310fd678d7de6",
-      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/openssl-3.5.9.tar.gz"
+    "alpine/distfiles/openssl-3.5.10.tar.gz": {
+      "sha256": "sha256:809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+      "sha512": "sha512:49493c3a39e46275140dba404d6f0130a5c9a55523284ac2982954fb4797eeb04ae5bccd01efc86f97444cff2416b3a1f684a664be8d7ca098455d9a741987dd",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/openssl-3.5.10.tar.gz"
     },
     "alpine/distfiles/pax-utils-1.3.9.tar.xz": {
       "sha256": "sha256:7409f246b3c59b3e2d459d2232a6f7374469637ae6cf616c115b8d5830cab840",
@@ -1073,10 +1073,10 @@
       "sha512": "sha512:950ccd0588ff066fbf9f862835ec03468da45a2e99a12b45ea6b5d222b19e1ead47d540ba7193f6b8a5bf69749e1351c4bbf09e22f19c3fb35fcb5bf9b8bec54",
       "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/utmps-0.1.3.3.tar.gz"
     },
-    "alpine/distfiles/xz-5.8.4.tar.gz": {
-      "sha256": "sha256:b6b34c52e672e810d339db14e0c10b5b6f5f67a30d8d05cdac5d8cb4d82f78d5",
-      "sha512": "sha512:6a0e9c3b05f9c20255c5e35c06fdcd44b9e201f4ed566d1dec052b6cfda6cdfb42f73ffd258eaad2d8b7737c66b78ae353aebd44502e24a3d89d8765d698dcae",
-      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/xz-5.8.4.tar.gz"
+    "alpine/distfiles/xz-5.8.5.tar.gz": {
+      "sha256": "sha256:bb8cd43164df8cc54ed3359a66a78e8805a1fed0d40c7bac04ba89fac837c4f1",
+      "sha512": "sha512:7b1f6439cf69fac45cc5a70e038a6794eb0cbcbe00717e33da93ba20d01d01339d237dd3a8a6d683ffe111566a4d3d977ba2099ca4c76e7e861651b860252481",
+      "url": "https://distfiles.alpinelinux.org/distfiles/v3.24/xz-5.8.5.tar.gz"
     },
     "alpine/distfiles/zlib-1.3.2.tar.gz": {
       "sha256": "sha256:bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16",
@@ -1250,7 +1250,7 @@
     "libseccomp-static": {
       "license": "LGPL-2.1-or-later",
       "origin": "libseccomp",
-      "version": "2.6.1-r0"
+      "version": "2.6.2-r0"
     },
     "linux-headers": {
       "license": "GPL-2.0-only",
@@ -1263,7 +1263,7 @@
       "version": "1.2.6-r3"
     }
   },
-  "release": "v0.35.1+concord.1",
+  "release": "v0.35.1+concord.2",
   "rootlesskit_modules": {
     "modules": {
       "github.com/Masterminds/semver/v3": {

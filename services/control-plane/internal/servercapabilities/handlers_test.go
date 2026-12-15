@@ -522,3 +522,13 @@ func TestServerCapabilitiesEndpoint_ServerTagsSupported(t *testing.T) {
 	require.True(t, isBool, "serverTagsSupported must serialize as a JSON boolean")
 	assert.True(t, supported)
 }
+
+func TestGetCapabilities_AdvertisesLinkPreviewPolicySync(t *testing.T) {
+	w, c := newTestContext()
+	servercapabilities.NewHandler(&config.Config{InstanceType: "self-hosted"}).GetCapabilities(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var response servercapabilities.Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.True(t, response.Features.LinkPreviewPolicySync)
+}

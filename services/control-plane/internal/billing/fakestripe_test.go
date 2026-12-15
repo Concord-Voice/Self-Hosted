@@ -59,6 +59,7 @@ type fakeStripe struct {
 	// after a customer create is stored and before it is answered.
 	customerKeys     map[string]string
 	missingOnSession map[string]string
+	missingOnSubList map[string]string
 	onCustomerCreate func()
 	// onSessionCreate, when set, runs after a session create is stored.
 	onSessionCreate func()
@@ -201,12 +202,13 @@ type fakeDiscountSource struct {
 }
 
 type fakeSession struct {
-	ID        string `json:"id"`
-	Object    string `json:"object"`
-	Customer  string `json:"customer"`
-	Status    string `json:"status"`
-	URL       string `json:"url"`
-	ExpiresAt int64  `json:"expires_at,omitempty"`
+	ID        string            `json:"id"`
+	Object    string            `json:"object"`
+	Customer  string            `json:"customer"`
+	Status    string            `json:"status"`
+	URL       string            `json:"url"`
+	ExpiresAt int64             `json:"expires_at,omitempty"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
 }
 
 type fakePortalSession struct {
@@ -259,6 +261,7 @@ func newFakeStripe(t *testing.T) *fakeStripe {
 		deletedCustomers: map[string]bool{},
 		customerKeys:     map[string]string{},
 		missingOnSession: map[string]string{},
+		missingOnSubList: map[string]string{},
 	}
 }
 
@@ -842,8 +845,19 @@ func (f *fakeStripe) renderSubscription(sub *fakeSubscription, expandDiscounts b
 
 // listSubscriptions filters by customer. Like Stripe it omits canceled
 // subscriptions unless status=all (or status=canceled) is asked for.
+func (f *fakeStripe) refuseSubListWith(customer, body string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.missingOnSubList[customer] = body
+}
+
 func (f *fakeStripe) listSubscriptions(w http.ResponseWriter, r *http.Request) {
 	customer := r.Form.Get("customer")
+	if body, ok := f.missingOnSubList[customer]; ok {
+		delete(f.missingOnSubList, customer)
+		f.writeRaw(w, http.StatusNotFound, body)
+		return
+	}
 	status := r.Form.Get("status")
 	out := make([]fakeSubscription, 0, len(f.subscriptions))
 	for _, sub := range f.subscriptions {

@@ -97,6 +97,8 @@ const (
 	PurposeServerDelete             Purpose = "servers.delete"
 	PurposeChannelOverrideUpsert    Purpose = "overrides.channel_upsert"
 	PurposeCategoryOverrideUpsert   Purpose = "overrides.category_upsert"
+	PurposeServerBillingCheckout    Purpose = "servers.billing_checkout"
+	PurposeServerBillingCancel      Purpose = "servers.billing_cancel"
 )
 
 // allPurposes is the closed set Valid checks. A constant missing from it can
@@ -152,6 +154,8 @@ var allPurposes = [...]Purpose{
 	PurposeServerDelete,
 	PurposeChannelOverrideUpsert,
 	PurposeCategoryOverrideUpsert,
+	PurposeServerBillingCheckout,
+	PurposeServerBillingCancel,
 }
 
 // ownRulePurposes are the routes stepup.VerifyOwnRuleTx guards: the only
