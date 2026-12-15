@@ -244,6 +244,9 @@ updates:
       - "area: deps"
       - "area: ci-cd"
     open-pull-requests-limit: 5
+    # A PyYAML or squawk-cli bump also needs the matching additional_dependencies
+    # pins in .pre-commit-config.yaml moved by hand; scripts/sonar/tests/
+    # test_ci_pip_sbom.py (advisory workflow-lint) fails until they match.
     groups:
       python-tooling:
         patterns:
@@ -251,10 +254,11 @@ updates:
 
   # .github/semgrep/requirements.txt is semgrep.yml's hash lock, installed with
   # --no-deps because it overrides some of semgrep's own exact pins (see its
-  # header). One grouped PR keeps the set together; the advisory semgrep run
-  # installs and scans with the PR's copy (the protected run uses main's copy
-  # until the PR merges). A semgrep bump also needs SEMGREP_VERSION in
-  # semgrep.yml, and the install step fails with that hint until it matches.
+  # header). One grouped PR keeps the set together. The semgrep scan installs
+  # the base commit's copy, and semgrep-lock-compatibility installs and tests
+  # the PR's copy. A semgrep bump also needs SEMGREP_VERSION in semgrep.yml;
+  # scripts/sonar/tests/test_ci_pip_sbom.py (advisory workflow-lint) fails
+  # until it matches.
   - package-ecosystem: "pip"
     directory: "/.github/semgrep"
     schedule:
