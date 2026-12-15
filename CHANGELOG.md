@@ -34,6 +34,7 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 
 ### Added
 
+- **Billing & Entitlements:** Added Stripe server-boost billing routes (`GET /api/v1/billing/server-plans`, `GET /api/v1/servers/{id}/billing/status`, `POST /api/v1/servers/{id}/billing/checkout-session`, `POST /api/v1/servers/{id}/billing/portal-session`, `POST /api/v1/servers/{id}/billing/cancel`), webhook reconciliation into `server_subscriptions`, `server_billing_cancel_outbox` processing on `DeleteServer`, and Mach 1-exclusive Founders-50 + 30-day free trial eligibility.
 - **Billing & Entitlements:** Added `server_subscriptions` and `server_billing_cancel_outbox` tables (migrations `000231` and `000232`), `PermManageSubscription` (`1 << 36`, `"manage_subscription"`), live `ResolveServerTier` / `ResolveServerTiers` resolution, `OnServerTierChange` cache invalidation and `server_tier_changed` WebSocket broadcasts, ADR-0028 server upload limit parity (`256 MiB` / `512 MiB` / `1 GiB` for Mach 1–3), and the owner-only `allow_role_subscription_management` server setting (`403 owner_only_setting` for non-owners).
 
 - **Servers:** Added opt-in user-worn server tag badges via `PATCH /api/v1/users/me` (`badge_server_id`), keeping `badge_server_id` self-only (including on self-targeted `profile_updated` WebSocket frames, never emitted to peers) while surfacing `{text, icon, color}` on profiles, member lists, channel messages, DMs, friends, `member_joined`, live WebSocket messages, and `profile_updated` events. Leaving, kicking, banning, clearing a server tag, or deleting a server revokes affected wearers' badges and broadcasts `profile_updated` updates, and every peer read path enforces membership and `AllowServerTag` fail-closed.
@@ -49,6 +50,10 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 ### Changed
 
 - **Self-host:** `concord-selfhost authority init` and `upgrade` no longer grant `enroll_existing` in the authority's delegation scope, which moves accounts made before the authority onto an account root. A later release grants it once the client-side safeguards it needs ship. `authority renew` now drops any scope value that the release no longer grants and never adds one. If you set up an authority on 0.4.x, run `concord-selfhost authority renew` once to remove the op.
+
+### Fixed
+
+- **Link previews:** Migration 000233 stores encrypted link preview rules separately so older clients can save other preferences without erasing those rules. Once a policy is saved, users need a compatible app to change their password.
 
 ## [0.4.1] - 2026-12-12
 

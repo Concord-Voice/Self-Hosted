@@ -277,9 +277,13 @@ updates:
     # semgrep's own metadata pins these (~=X.Y allows only X.*; ~=X.Y.Z allows
     # only X.Y.*). The lock does not override them, so a bump past the pin is an
     # incompatible proposal. Re-check this list when SEMGREP_VERSION moves. The
-    # overridden packages (mcp, wcmatch, opentelemetry-*) stay unignored so
-    # security fixes still arrive.
+    # overridden packages (mcp, wcmatch, opentelemetry-*) are not ignored, except
+    # for mcp majors: mcp 2.x imports mcp_types, which the lock does not carry,
+    # so Semgrep fails at import. update-types never filters security updates,
+    # so security fixes still arrive.
     ignore:
+      - dependency-name: "mcp" # lock overrides to 1.30.0; 2.x breaks Semgrep
+        update-types: ["version-update:semver-major"]
       - dependency-name: "boltons" # ~=21.0
         update-types: ["version-update:semver-major"]
       - dependency-name: "peewee" # ~=3.14

@@ -6,7 +6,7 @@ mode=${1:?supply stage or promote}
 plan=${2:?supply verified index directory}
 registry=ghcr.io/concord-voice/buildkit
 source_registry=ghcr.io/concord-voice/buildkit-source
-release=v0.35.1-concord.1
+release=v0.35.1-concord.2
 [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REPOSITORY:-} == Concord-Voice/Self-Hosted ]]
 [[ ${GITHUB_REF:-} == refs/heads/main && ${GITHUB_REF_PROTECTED:-} == true ]]
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]]
