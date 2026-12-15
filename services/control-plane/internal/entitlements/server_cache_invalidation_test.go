@@ -182,8 +182,9 @@ func TestResolveServerTier_DBFailureLogsFixedClassWithoutServerID(t *testing.T) 
 	assert.NotContains(t, out, sid)
 }
 
-// A failed generation must not leave the old tier cached: Invalidate still
-// drops it and reports the error.
+// A failed generation must not leave the old tier cached, nor let a fill that
+// read the old generation write it back: Invalidate drops the value and still
+// replaces the generation, with a sentinel.
 func TestServerCache_InvalidateGenerationFailureStillDropsCachedTier(t *testing.T) {
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -191,10 +192,19 @@ func TestServerCache_InvalidateGenerationFailureStillDropsCachedTier(t *testing.
 	cache := entitlements.NewServerCache(client, nil)
 	sid := uuid.New().String()
 	require.NoError(t, mr.Set("ent:server:"+sid, entitlements.TierMach3))
+	require.NoError(t, mr.Set("ent:server-gen:"+sid, "seeded-before-the-change"))
 
 	restore := entitlements.SetServerTierGenerationForTest(func() (string, error) { return "", errors.New("entropy unavailable") })
 	t.Cleanup(restore)
 
-	require.Error(t, cache.Invalidate(context.Background(), sid))
+	require.NoError(t, cache.Invalidate(context.Background(), sid))
 	assert.False(t, mr.Exists("ent:server:"+sid), "the cached tier is dropped even without a new generation")
+	first, err := mr.Get("ent:server-gen:" + sid)
+	require.NoError(t, err)
+	assert.NotEqual(t, "seeded-before-the-change", first, "an in-flight fill's generation no longer matches")
+
+	require.NoError(t, cache.Invalidate(context.Background(), sid))
+	second, err := mr.Get("ent:server-gen:" + sid)
+	require.NoError(t, err)
+	assert.NotEqual(t, first, second, "a second failure still changes the generation")
 }

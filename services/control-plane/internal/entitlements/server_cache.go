@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/permgen"
@@ -317,9 +318,12 @@ func (c *ServerCache) Invalidate(ctx context.Context, serverID string) error {
 	}
 	gen, err := newServerTierGeneration()
 	if err != nil {
-		// Without a new generation a fill in flight could still land, but the
-		// cached tier must not outlive the change: drop it anyway.
-		return errors.Join(fmt.Errorf("new server tier generation: %w", err), c.redis.Unlink(ctx, c.key(serverID)).Err())
+		// Without entropy, still replace the generation: a timestamped sentinel
+		// differs from every permgen value and from any earlier sentinel, so a
+		// fill that read the old generation is rejected all the same.
+		gen = "invalidated:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		slog.Warn("entitlements: server tier generation failed, using sentinel",
+			"failure_class", "server_tier_generation", "error", err)
 	}
 	_, err = c.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.Set(ctx, c.genKey(serverID), gen, serverTierGenTTL)
