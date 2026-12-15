@@ -213,7 +213,7 @@ class MinioEnginePins(unittest.TestCase):
                         ["install", "-m", "0755", "-d", "/etc/apt/keyrings"],
                         ["tee", "/etc/apt/sources.list.d/docker.sources"],
                         # Drops the runner image's packages.microsoft.com source, which can 403 apt-get update.
-                        ["rm", "-f", "/etc/apt/sources.list.d/*microsoft*"])
+                        ["rm", "-f", "/etc/apt/sources.list.d/microsoft-prod.list"])
                     for kind, args in calls:  # every privileged call in the step must be a reviewed one
                         if kind != "sudo":
                             continue

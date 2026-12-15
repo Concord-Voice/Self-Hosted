@@ -28,7 +28,7 @@ else
     sudo apt-get remove -y "${conflicts[@]}"
   fi
   # The runner image's packages.microsoft.com source can 403 and fail apt; nothing here needs it.
-  sudo rm -f /etc/apt/sources.list.d/*microsoft*
+  sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
   sudo apt-get update -q
   sudo apt-get install -y -q --no-install-recommends --no-remove ca-certificates curl gnupg
   key=$(mktemp -d)
