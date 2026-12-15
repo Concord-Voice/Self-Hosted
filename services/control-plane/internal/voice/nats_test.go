@@ -700,7 +700,7 @@ func TestHandleRoomEmpty_DMParticipantDeleteRetriesTransientFailure(t *testing.T
 	))
 	insertDMVoiceParticipant(t, ts.DB, convID, caller.ID)
 
-	_, err := ts.DB.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE SEQUENCE test_dm_voice_delete_attempt;
 		CREATE FUNCTION test_fail_first_dm_voice_delete() RETURNS trigger AS $$
 		BEGIN
@@ -716,7 +716,7 @@ func TestHandleRoomEmpty_DMParticipantDeleteRetriesTransientFailure(t *testing.T
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec(`
+		if _, err := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_first_dm_voice_delete ON dm_voice_participants;
 			DROP FUNCTION IF EXISTS test_fail_first_dm_voice_delete();
 			DROP SEQUENCE IF EXISTS test_dm_voice_delete_attempt;

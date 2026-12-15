@@ -28,7 +28,7 @@ func outboxDatabase(t *testing.T) (*sql.DB, uuid.UUID) {
 	require.NotEmpty(t, os.Getenv("DATABASE_URL"), "outbox tests require an explicitly isolated DATABASE_URL")
 	db, _ := testdb.SetupTestDB(t)
 	reset := func() {
-		_, err := db.Exec(`TRUNCATE voice_command_admission, voice_command_retirement,
+		_, err := testdb.AdminDB(t).Exec(`TRUNCATE voice_command_admission, voice_command_retirement,
 			voice_command_outbox, voice_command_sequence`)
 		require.NoError(t, err)
 		_, err = db.Exec(`INSERT INTO voice_command_sequence (id) VALUES (TRUE)`)
@@ -43,7 +43,7 @@ func outboxDatabase(t *testing.T) (*sql.DB, uuid.UUID) {
 	_, err = db.Exec(`INSERT INTO voice_command_transport (id, generation) VALUES (TRUE, $1)`, generation)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := db.Exec(`TRUNCATE voice_command_admission, voice_command_retirement,
+		_, err := testdb.AdminDB(t).Exec(`TRUNCATE voice_command_admission, voice_command_retirement,
 			voice_command_outbox, voice_command_sequence`)
 		assert.NoError(t, err)
 		_, err = db.Exec(`INSERT INTO voice_command_sequence (id) VALUES (TRUE)`)

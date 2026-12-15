@@ -83,7 +83,7 @@ func TestTruncateAllTablesClearsData(t *testing.T) {
 	assert.GreaterOrEqual(t, before, 1)
 
 	// Truncate and verify.
-	require.NoError(t, TruncateAllTables(db))
+	require.NoError(t, TruncateAllTables(AdminDB(t)))
 
 	var after int
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&after))

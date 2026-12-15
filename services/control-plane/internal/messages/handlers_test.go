@@ -98,7 +98,7 @@ func TestOpsMessageCounterRESTSkipsValidationAndInsertFailures(t *testing.T) {
 	})
 	require.Equal(t, http.StatusBadRequest, invalidResponse.Code)
 
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_fail_ops_message_insert() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced message insert failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -107,7 +107,7 @@ func TestOpsMessageCounterRESTSkipsValidationAndInsertFailures(t *testing.T) {
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_ops_message_insert ON messages;
 			DROP FUNCTION IF EXISTS test_fail_ops_message_insert();
 		`)
@@ -176,7 +176,7 @@ func TestSendMessageReservationQuotaReturnsStorageCapacity(t *testing.T) {
 	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM messages`).Scan(&messagesBefore))
 	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservationsBefore))
 
-	_, err := ts.DB.Exec(`UPDATE message_id_reservation_quota
+	_, err := ownerPool(t).Exec(`UPDATE message_id_reservation_quota
 		SET max_issued = issued`)
 	require.NoError(t, err)
 	w := ts.DoRequest("POST", "/api/v1/messages", map[string]interface{}{
@@ -468,7 +468,7 @@ func TestDeleteMessage_CommitFailureRollsBackWithoutBroadcast(t *testing.T) {
 	ts, user, serverID, channelID, msgID := setupWithMessage(t)
 	fileID := insertChannelAttachmentForDeleteTest(t, ts, user.ID, channelID, msgID)
 	conn := dialPurgeObserver(t, ts, user, serverID, channelID)
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_message_delete_commit() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced message delete commit failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -478,7 +478,7 @@ func TestDeleteMessage_CommitFailureRollsBackWithoutBroadcast(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_message_delete_commit()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_message_delete_commit ON messages;
 			DROP FUNCTION IF EXISTS test_reject_message_delete_commit()`)
 		require.NoError(t, cleanupErr)
@@ -495,7 +495,7 @@ func TestDeleteMessage_CommitFailureRollsBackWithoutBroadcast(t *testing.T) {
 	require.NoError(t, ts.DB.QueryRow(`SELECT deleted_at FROM media_files WHERE id = $1`, fileID).Scan(&deletedAt))
 	assert.False(t, deletedAt.Valid, "commit failure must not retire media")
 
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		DROP TRIGGER IF EXISTS test_reject_message_delete_commit ON messages;
 		DROP FUNCTION IF EXISTS test_reject_message_delete_commit()`)
 	require.NoError(t, err)

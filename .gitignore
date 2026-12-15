@@ -50,6 +50,8 @@ Thumbs.db
 .env.production
 .env.development
 .env.test
+# The self-host database-roles back-fill's copy of the pre-upgrade .env (#220).
+.env.pre-db-roles
 *.env
 !.env.example
 !spa.env

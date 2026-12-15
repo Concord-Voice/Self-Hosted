@@ -44,7 +44,7 @@ func (db overrideQueryErrorDB) QueryContext(ctx context.Context, query string, a
 func TestComputeCustomTextAudience_AcceptsTransaction(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	require.NoError(t, testhelpers.TruncateAllTables(db))
+	require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 	ctx := context.Background()
 
 	sender := testhelpers.CreateUser(t, db)
@@ -71,7 +71,7 @@ func TestComputeCustomTextAudience_OverrideFilter(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("no exclusions preserves the tier audience", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		friend := testhelpers.CreateUser(t, db)
 		testhelpers.AddFriendship(t, db, sender, friend)
@@ -83,7 +83,7 @@ func TestComputeCustomTextAudience_OverrideFilter(t *testing.T) {
 	})
 
 	t.Run("one exclusion removes only that viewer", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		excluded := testhelpers.CreateUser(t, db)
 		permitted := testhelpers.CreateUser(t, db)
@@ -99,7 +99,7 @@ func TestComputeCustomTextAudience_OverrideFilter(t *testing.T) {
 	})
 
 	t.Run("many exclusions remove every selected viewer", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		excludedA := testhelpers.CreateUser(t, db)
 		excludedB := testhelpers.CreateUser(t, db)
@@ -118,7 +118,7 @@ func TestComputeCustomTextAudience_OverrideFilter(t *testing.T) {
 	})
 
 	t.Run("Off remains empty with an exclusion", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		friend := testhelpers.CreateUser(t, db)
 		testhelpers.AddFriendship(t, db, sender, friend)
@@ -131,7 +131,7 @@ func TestComputeCustomTextAudience_OverrideFilter(t *testing.T) {
 	})
 
 	t.Run("friend-of-friend can be excluded", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		friend := testhelpers.CreateUser(t, db)
 		friendOfFriend := testhelpers.CreateUser(t, db)
@@ -148,7 +148,7 @@ func TestComputeCustomTextAudience_OverrideFilter(t *testing.T) {
 	})
 
 	t.Run("shared-server peer can be excluded", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		sender := testhelpers.CreateUser(t, db)
 		peer := testhelpers.CreateUser(t, db)
 		server := testhelpers.CreateServer(t, db, sender)
@@ -166,7 +166,7 @@ func TestComputeCustomTextAudience_OverrideFilter(t *testing.T) {
 func TestComputeCustomTextAudience_OverrideQueryFailureFailsClosed(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
-	require.NoError(t, testhelpers.TruncateAllTables(db))
+	require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 	ctx := context.Background()
 
 	sender := testhelpers.CreateUser(t, db)

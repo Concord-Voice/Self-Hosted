@@ -20,7 +20,7 @@ func seedLegacyBlockedPair(t *testing.T, ts *testhelpers.TestServer, owner, memb
 	// This fixture intentionally represents data written before migration 000137.
 	// Disable only the reconciliation guard while seeding, then restore it before
 	// exercising the resolver.
-	tx, err := ts.DB.Begin()
+	tx, err := ownerPool(t).Begin() // DISABLE TRIGGER needs the table owner
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`ALTER TABLE friendships DISABLE TRIGGER require_blocked_friendship_reconciliation`)

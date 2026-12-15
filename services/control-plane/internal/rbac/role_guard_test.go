@@ -232,7 +232,7 @@ func TestAuthorizeRoleMutationTx_NullOwnerID_FailsClosed(t *testing.T) {
 	require.NoError(t, err, "control: the owner is normally allowed above their ceiling")
 
 	ctx := context.Background()
-	tx, err := f.db.BeginTx(ctx, nil)
+	tx, err := dbtest.AdminDB(t).BeginTx(ctx, nil) // CREATE TEMP needs the owner; the runtime role has no TEMP
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	// enforce_mfa_dangerous_actions must be present so roleGuardSelect's
@@ -327,7 +327,7 @@ func TestPreCheckRoleMutation_IgnoresCrossServerActorRole(t *testing.T) {
 	foreignRole := uuid.New().String()
 	guardExec(t, f.db, `INSERT INTO roles (id, server_id, name, position, permissions, is_default, is_managed)
 		VALUES ($1, $2, 'foreign', 1, $3, FALSE, FALSE)`, foreignRole, otherServer, int64(PermBan))
-	tx, err := f.db.BeginTx(ctx, nil)
+	tx, err := dbtest.AdminDB(t).BeginTx(ctx, nil) // replica mode needs the owner
 	require.NoError(t, err)
 	_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = 'replica'`)
 	if err == nil {
@@ -410,7 +410,7 @@ func TestAuthorizeRoleMutationTx_ActorNotAMember_PropagatesErrNotMemberUnwrapped
 	require.NoError(t, err, "control: the actor is a member and the requested bits are a subset")
 
 	ctx := context.Background()
-	tx, err := f.db.BeginTx(ctx, nil)
+	tx, err := dbtest.AdminDB(t).BeginTx(ctx, nil) // CREATE TEMP needs the owner; the runtime role has no TEMP
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	shadowWithEmptyTemp(t, tx,

@@ -2455,21 +2455,21 @@ func TestUpsertChannelOverride_SupersededTemporaryGrantPurgeFailureRollsBack(t *
 	)
 	require.NoError(t, err)
 
-	_, err = ts.DB.Exec(`DROP TRIGGER IF EXISTS supersede_pending_purge ON pending_key_requests`)
+	_, err = testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS supersede_pending_purge ON pending_key_requests`)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE OR REPLACE FUNCTION supersede_pending_purge_fn() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN RAISE EXCEPTION 'forced pending-key purge failure'; END;
 		$$`)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE TRIGGER supersede_pending_purge BEFORE DELETE ON pending_key_requests
 		FOR EACH ROW EXECUTE FUNCTION supersede_pending_purge_fn()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`DROP TRIGGER IF EXISTS supersede_pending_purge ON pending_key_requests`)
+		_, cleanupErr := testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS supersede_pending_purge ON pending_key_requests`)
 		require.NoError(t, cleanupErr)
-		_, cleanupErr = ts.DB.Exec(`DROP FUNCTION IF EXISTS supersede_pending_purge_fn()`)
+		_, cleanupErr = testhelpers.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS supersede_pending_purge_fn()`)
 		require.NoError(t, cleanupErr)
 	})
 

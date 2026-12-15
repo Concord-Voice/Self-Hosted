@@ -43,6 +43,9 @@ const testDBAdvisoryLockID int64 = 0x434f4e434f5244 // "CONCORD"
 // failing well inside the default timeout, with a message naming the cause.
 const testDBLockTimeout = 120 * time.Second
 
+// closeDatabaseErrFormat reports a failed close of a test database pool.
+const closeDatabaseErrFormat = "testhelpers: failed to close database: %v"
+
 // defaultTestDatabaseURL is used when DATABASE_URL is not set.
 // Assembled from parts to satisfy static credential analysis (S6698/S2068).
 var defaultTestDatabaseURL = "postgres://concord:" + testDBVal + "@localhost:5432/concord?sslmode=disable" //nolint:gosec // Test-only default, not a production credential
@@ -59,51 +62,110 @@ func DatabaseURL() string {
 }
 
 // SetupTestDB creates a database connection, runs migrations, and returns a cleanup function.
+// The returned pool connects as the runtime login role, as the self-host
+// control plane does. Migrations and the between-test truncation run on an
+// owner pool private to this helper; fixtures that need owner rights call
+// AdminDB.
 func SetupTestDB(t *testing.T) (*sql.DB, func()) {
 	t.Helper()
 
 	dbURL := DatabaseURL()
 
-	db, err := sql.Open("postgres", dbURL)
+	owner, err := sql.Open("postgres", dbURL)
 	if err != nil {
 		t.Fatalf("testhelpers: failed to open database: %v", err)
 	}
 
-	if err := db.Ping(); err != nil {
+	if err := owner.Ping(); err != nil {
 		t.Fatalf("testhelpers: failed to ping database: %v", err)
 	}
 
-	db.SetMaxOpenConns(5)
-	db.SetMaxIdleConns(2)
-	db.SetConnMaxLifetime(30 * time.Second)
-	db.SetConnMaxIdleTime(10 * time.Second)
+	owner.SetMaxOpenConns(5)
+	owner.SetMaxIdleConns(2)
+	owner.SetConnMaxLifetime(30 * time.Second)
+	owner.SetConnMaxIdleTime(10 * time.Second)
 
 	releaseLock := acquireTestDatabaseLock(t, dbURL)
 
 	// Migrate once per package binary; cleanup truncation between tests ensures isolation.
-	if err := ensureMigrations(db); err != nil {
+	if err := ensureMigrations(owner); err != nil {
 		releaseLock()
-		if closeErr := db.Close(); closeErr != nil {
-			t.Errorf("testhelpers: failed to close database: %v", closeErr)
+		if closeErr := owner.Close(); closeErr != nil {
+			t.Errorf(closeDatabaseErrFormat, closeErr)
 		}
 		t.Fatalf("testhelpers: migration failed: %v", err)
+	}
+
+	db, err := openRuntimeDB(owner)
+	if err != nil {
+		releaseLock()
+		if closeErr := owner.Close(); closeErr != nil {
+			t.Errorf(closeDatabaseErrFormat, closeErr)
+		}
+		t.Fatalf("testhelpers: runtime pool failed: %v", err)
 	}
 
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
-			if err := TruncateAllTables(db); err != nil {
+			if err := TruncateAllTables(owner); err != nil {
 				t.Errorf("testhelpers: failed to truncate tables: %v", err)
 			}
 			releaseLock()
 			if err := db.Close(); err != nil {
-				t.Errorf("testhelpers: failed to close database: %v", err)
+				t.Errorf("testhelpers: failed to close runtime database: %v", err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Errorf(closeDatabaseErrFormat, err)
 			}
 		})
 	}
 	t.Cleanup(cleanup)
 
 	return db, cleanup
+}
+
+// RuntimeDB returns a pool connected as the runtime login role, as the
+// self-host control plane connects, for a test that already holds
+// SetupTestDB's lock. It bootstraps the role's LOGIN through AdminDB. The
+// pool closes when the test ends.
+func RuntimeDB(t testing.TB) *sql.DB {
+	t.Helper()
+	db, err := openRuntimeDB(AdminDB(t))
+	if err != nil {
+		t.Fatalf("testdb: runtime pool failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("testdb: failed to close runtime database: %v", err)
+		}
+	})
+	return db
+}
+
+// openRuntimeDB bootstraps the runtime login on the owner pool and opens a
+// pool as that role, sized like the owner pool.
+func openRuntimeDB(owner *sql.DB) (*sql.DB, error) {
+	runtimeURL, err := RuntimeDatabaseURL()
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureRuntimeLogin(context.Background(), owner, runtimeURL); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("postgres", runtimeURL)
+	if err != nil {
+		return nil, errors.New("testdb: open runtime database")
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, errors.New("testdb: ping runtime database")
+	}
+	db.SetMaxOpenConns(5)
+	db.SetMaxIdleConns(2)
+	db.SetConnMaxLifetime(30 * time.Second)
+	db.SetConnMaxIdleTime(10 * time.Second)
+	return db, nil
 }
 
 // CreateUser inserts the smallest user row required by database-focused tests.

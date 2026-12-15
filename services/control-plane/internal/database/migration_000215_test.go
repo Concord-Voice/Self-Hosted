@@ -15,7 +15,7 @@ import (
 )
 
 func TestMigration000215_ProtectedCapacityAndErasure(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	_, _, channelID, authorID, conversationID := migration000206Fixture(t, db)
@@ -108,13 +108,13 @@ func TestMigration000215_ProtectedCapacityAndErasure(t *testing.T) {
 }
 
 func TestMigration000215_ConcurrentGrantsCannotOverfund(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	// Concurrent calls need committed configuration on separate connections.
 	// Reset this one-way state only in the disposable database before its
 	// ordinary fixture cleanup runs.
 	defer func() {
-		_, err := testdb.ExecReplica(db, `
+		_, err := testdb.ExecReplica(testdb.AdminDB(t), `
 			TRUNCATE message_id_quota_author_bindings, message_id_quota_server_bindings,
 				message_id_quota_pool_shards, message_id_quota_pools, message_id_quota_capacity;
 			INSERT INTO message_id_quota_capacity (singleton) VALUES (TRUE)`)
@@ -157,10 +157,10 @@ func TestMigration000215_ConcurrentGrantsCannotOverfund(t *testing.T) {
 }
 
 func TestMigration000215_ConcurrentSpendHonorsPoolCeiling(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	defer func() {
-		_, err := testdb.ExecReplica(db, `
+		_, err := testdb.ExecReplica(testdb.AdminDB(t), `
 			TRUNCATE message_id_quota_author_bindings, message_id_quota_server_bindings,
 				message_id_quota_pool_shards, message_id_quota_pools, message_id_quota_capacity;
 			INSERT INTO message_id_quota_capacity (singleton) VALUES (TRUE)`)
@@ -215,7 +215,7 @@ func TestMigration000215_ConcurrentSpendHonorsPoolCeiling(t *testing.T) {
 }
 
 func TestMigration000215_RejectsOverfundingAndUnsafeDown(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	_, _, _, _, _ = migration000206Fixture(t, db)
 
@@ -255,7 +255,7 @@ func TestMigration000215_RejectsOverfundingAndUnsafeDown(t *testing.T) {
 }
 
 func TestMigration000215_PostActivationPoolFundingIsBounded(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	tx, err := db.Begin()
 	require.NoError(t, err)
@@ -288,7 +288,7 @@ func TestMigration000215_PostActivationPoolFundingIsBounded(t *testing.T) {
 }
 
 func TestMigration000215_ResizeStagedPoolAfterLegacySpend(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	_, _, channelID, authorID, _ := migration000206Fixture(t, db)
 	tx, err := db.Begin()
@@ -320,10 +320,10 @@ func TestMigration000215_ResizeStagedPoolAfterLegacySpend(t *testing.T) {
 }
 
 func TestMigration000215_ActivationPreservesConcurrentCeilingRaise(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	defer func() {
-		_, err := testdb.ExecReplica(db, `
+		_, err := testdb.ExecReplica(testdb.AdminDB(t), `
 			TRUNCATE message_id_quota_author_bindings, message_id_quota_server_bindings,
 				message_id_quota_pool_shards, message_id_quota_pools, message_id_quota_capacity;
 			INSERT INTO message_id_quota_capacity (singleton) VALUES (TRUE)`)

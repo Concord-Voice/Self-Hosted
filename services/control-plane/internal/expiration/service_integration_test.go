@@ -142,7 +142,7 @@ func expirationAtOrNil(t *testing.T, db *sql.DB, table, id string) *time.Time {
 
 func installBatchFailureAudit(t *testing.T, f expirationFixture) {
 	t.Helper()
-	_, err := f.db.Exec(`
+	_, err := ownerPool(t).Exec(`
 CREATE TABLE expiration_test_update_audit (
 	channel_id UUID NOT NULL,
 	message_id UUID NOT NULL,
@@ -178,7 +178,7 @@ FOR EACH ROW EXECUTE FUNCTION expiration_test_audit_update();`)
 			`DROP TABLE IF EXISTS expiration_test_update_control`,
 			`DROP TABLE IF EXISTS expiration_test_update_audit`,
 		} {
-			if _, cleanupErr := f.db.Exec(statement); cleanupErr != nil {
+			if _, cleanupErr := ownerPool(t).Exec(statement); cleanupErr != nil {
 				t.Errorf("expiration test cleanup %q: %v", statement, cleanupErr)
 			}
 		}

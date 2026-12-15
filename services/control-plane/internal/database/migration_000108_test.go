@@ -6,12 +6,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigration000108_RejectsUnissuedRotationEpochs(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	owner := ts.CreateTestUser(t, "migration108owner")
 	target := ts.CreateTestUser(t, "migration108target")
