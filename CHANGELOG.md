@@ -55,6 +55,7 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 
 ### Fixed
 
+- **Link previews:** The server now rejects a pending change to preview rules if the user’s session was revoked before the save. The previous rules stay in place.
 - **Link previews:** Migration 000233 stores encrypted link preview rules separately so older clients can save other preferences without erasing those rules. Once a policy is saved, users need a compatible app to change their password.
 
 ## [0.4.1] - 2026-12-12

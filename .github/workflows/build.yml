@@ -198,13 +198,13 @@ jobs:
     if: >-
       !failure() && !cancelled() &&
       (inputs.force-coverage || format('{0}', inputs.desktop-changed) == 'true' || needs.changes.outputs.desktop == 'true' || github.event_name != 'pull_request')
-    # Codesmith's CPU profile projects p50 shard times of 4m17s/3m17s to
-    # 2m39s/2m08s on 8 vCPU, at about +$28/month combined (ADR-0005/0016).
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    # Public Ubuntu runners provide 4 vCPU. Four shards keep wall time bounded
+    # without spending on a provider-specific runner.
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -226,11 +226,11 @@ jobs:
       - name: Verify installed Undici floors
         run: node scripts/security/override-range-lint.mjs --dir . --verify-installed-versions --minimum-version undici=6.29.2 --minimum-version undici=7.30.4 --minimum-version undici=8.14.1
 
-      - name: Run tests with coverage (shard ${{ matrix.shard }}/2)
+      - name: Run tests with coverage (shard ${{ matrix.shard }}/4)
         env:
           NODE_OPTIONS: '--max-old-space-size=4096'
           SHARD_INDEX: ${{ matrix.shard }}
-        run: npm run test:coverage -- "--shard=${SHARD_INDEX}/2"
+        run: npm run test:coverage -- "--shard=${SHARD_INDEX}/4"
 
       - name: Format check
         # Shard-guarded because formatting is tree-wide: `npm run format:check`
@@ -306,12 +306,28 @@ jobs:
           name: desktop-coverage-shard-2
           path: coverage/shard-2
 
+      - name: Download shard 3 coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-coverage-shard-3
+          path: coverage/shard-3
+
+      - name: Download shard 4 coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-coverage-shard-4
+          path: coverage/shard-4
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
       - name: Merge coverage reports
-        run: npx --yes lcov-result-merger@5.0.1 'coverage/shard-*/lcov.info' coverage/lcov.info
+        run: |
+          set -euo pipefail
+          for n in 1 2 3 4; do test -s "coverage/shard-$n/lcov.info"; done
+          npx --yes lcov-result-merger@5.0.1 'coverage/shard-*/lcov.info' coverage/lcov.info
+          test -s coverage/lcov.info
 
       - name: Upload merged coverage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -320,12 +336,13 @@ jobs:
           path: coverage/lcov.info
           retention-days: 1
 
-  # ─── Control Plane (Go) — sharded across 4 runners ───────────────────
+  # ─── Control Plane (Go) — sharded across 10 runners ──────────────────
   # The Go suite runs `go test -race -p 2` with one cloned database per package.
   # Packages observing fixed NATS subjects are serialized against each other.
   # The former shared-DB run used -p 1 and was the
   # slowest PR job (p50 ~434s test step). It is split across matrix shards
-  # (2026-07 CI deep-dive; four since 2026-10, five since 2026-12, on Blacksmith 8 vCPU), each on its OWN isolated Postgres+Redis (matrix
+  # (2026-07 CI deep-dive; four since 2026-10, five since 2026-12, ten on
+  # public 4-vCPU runners), each on its OWN isolated Postgres+Redis (matrix
   # creates independent job instances with their own service containers), to
   # roughly halve wall time / PR feedback latency. Within each shard, the
   # wrapper clones a migrated template for every test binary, so the fixture's
@@ -343,29 +360,17 @@ jobs:
     if: >-
       !failure() && !cancelled() &&
       (inputs.force-coverage || format('{0}', inputs.control-plane-changed) == 'true' || needs.changes.outputs.control-plane == 'true' || github.event_name != 'pull_request')
-    # Back on Blacksmith, as this note planned if shards approached the cliff
-    # (8 vCPU: the smallest Blacksmith size .actionlint.yaml allows).
-    # The GitHub public-repo runner (4 vCPU, 4 shards) still hit the 25-min
-    # timeout: on 2026-10-31 shards 3 and 4 were cancelled at 25 min with every
-    # finished package passing (Nightly run 41194906389, PR #130 run
-    # 41194904093), and other shards took 16-24 min. Earlier: on 2 shards a
-    # GitHub runner hit it too (PR #38, run 41174159469). Rationale: ADR-0013
-    # §2, ADR-0016, [internal]reports/2026-06-17-pr1583-ci-deepdive-design.md (T2).
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    # 25, not 20: by 2026-10 a shard runs 15-20 min (shard 1: 19m53s on run
-    # 37674608534), and run 37676463077 was cancelled at 20 min while still
-    # testing. The headroom absorbs runner variance; it is not room for a slower
-    # suite, and a shard routinely past 20 min means re-sharding (ADR-0016 note).
-    # Re-sharded to five on 2026-12-14: with refreshed ci-shard-timings.txt the
-    # package time was 78 min, 19.5 min per shard on four, and four runs in a row
-    # cancelled one shard at 25 min. Five gives about 15.6 min per shard.
+    # The public runner is 4 vCPU. Ten deterministic shards replace the former
+    # five 8-vCPU shards, keeping the observed 78-minute package budget well
+    # within the 25-minute limit while preserving complete coverage.
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       # No fail-fast: let every shard report so a failure in one does not mask
       # results (and coverage) from the other. Mirrors the desktop shard matrix.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -390,11 +395,10 @@ jobs:
       # GOCACHE (compiler output). Split restore/save — was a combined
       # actions/cache whose key ended in hashFiles('**/*.go'). That hash covers
       # 753 files, so EVERY commit touching any Go source minted a fresh ~528 MB
-      # entry. Measured 2026-08-22 via `blacksmith cache list`: 36 such entries
-      # held 18.55 GB of the 25 GB Blacksmith quota (74.6%), nearly all scoped
-      # to refs/pull/N/merge and therefore unreadable by any other PR — quota
-      # spent on entries that could never be hit. Saving only on main collapses
-      # that to one entry per main merge, and PRs still restore it because
+      # entry. A prior cache audit found that PR-scoped entries were unreadable
+      # by any other PR — quota spent on entries that could never be hit.
+      # Saving only on main collapses that to one entry per main merge, and PRs
+      # still restore it because
       # default-branch caches are readable from every branch (actions/cache
       # README, "Cache scopes"). Go's build cache is content-addressed
       # internally, so the source hash never bought correctness — only misses.
@@ -544,7 +548,7 @@ jobs:
           docker run --rm --network host redis:8-alpine redis-cli CONFIG SET appendonly yes
           test "$(docker run --rm --network host redis:8-alpine redis-cli CONFIG GET appendonly | tail -n 1)" = yes
 
-      - name: Run tests with coverage (shard ${{ matrix.shard }}/5)
+      - name: Run tests with coverage (shard ${{ matrix.shard }}/10)
         working-directory: services/control-plane
         # matrix.shard is lifted into env (not interpolated in the run block) to
         # keep the run block free of ${{ }} expansion (workflow-injection
@@ -565,7 +569,7 @@ jobs:
           JWT_SECRET: test_secret_key_for_ci
           CONCORD_ENV: test
           SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_TOTAL: '5'
+          SHARD_TOTAL: '10'
           CI_PACKAGE_DB_ISOLATION: '1'
           PGHOST: localhost
           PGUSER: concord
@@ -643,9 +647,8 @@ jobs:
       # skip — that belongs to the COMBINED actions/cache post-step. This is
       # actions/cache/save, which runs under a NullStateProvider, reads no
       # restore state, and therefore always attempts the save.)
-      # Per-merge entries accumulate instead, bounded by the 7-day LRU eviction
-      # both Blacksmith and GitHub apply (~11 main merges/week x ~528 MB ~=
-      # 6 GB steady state).
+      # Per-merge entries accumulate instead, bounded by GitHub Actions cache
+      # eviction (~11 main merges/week x ~528 MB ~= 6 GB steady state).
       #
       # `matrix.shard == 1` is load-bearing too: this is a sharded matrix, and
       # every shard would otherwise race an identical key on every main push —
@@ -722,6 +725,31 @@ jobs:
         with:
           name: control-plane-coverage-shard-5
           path: coverage/shard-5
+      - name: Download shard 6 coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: control-plane-coverage-shard-6
+          path: coverage/shard-6
+      - name: Download shard 7 coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: control-plane-coverage-shard-7
+          path: coverage/shard-7
+      - name: Download shard 8 coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: control-plane-coverage-shard-8
+          path: coverage/shard-8
+      - name: Download shard 9 coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: control-plane-coverage-shard-9
+          path: coverage/shard-9
+      - name: Download shard 10 coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: control-plane-coverage-shard-10
+          path: coverage/shard-10
 
       - name: Merge Go coverage profiles
         # A Go coverprofile is a single `mode:` header line followed by
@@ -733,12 +761,12 @@ jobs:
         # output that SonarCloud (sonar.go.coverage.reportPaths) consumes.
         run: |
           set -euo pipefail
-          for n in 1 2 3 4 5; do test -s "coverage/shard-$n/coverage.out"; done
+          for n in {1..10}; do test -s "coverage/shard-$n/coverage.out"; done
           {
             head -n 1 coverage/shard-1/coverage.out          # single mode: line
-            for n in 1 2 3 4 5; do tail -n +2 "coverage/shard-$n/coverage.out"; done
+            for n in {1..10}; do tail -n +2 "coverage/shard-$n/coverage.out"; done
           } > coverage.out
-          echo "Merged $(($(wc -l < coverage.out) - 1)) coverage blocks from 5 shards."
+          echo "Merged $(($(wc -l < coverage.out) - 1)) coverage blocks from 10 shards."
 
       - name: Upload merged coverage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -939,9 +967,9 @@ jobs:
     if: >-
       !failure() && !cancelled() &&
       (format('{0}', inputs.media-plane-changed) == 'true' || needs.changes.outputs.media-plane == 'true')
-    # Codesmith projects p50 3m09s -> 2m01s on 8 vCPU for about +$3/month.
-    # The persistent builder remains cache-warm (ADR-0005/0006/0016).
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    # Public Ubuntu runners are free at 4 vCPU. A local BuildKit container
+    # writes to cache only on trusted main runs. PRs can restore the cache.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -954,29 +982,29 @@ jobs:
       - name: Require supported Docker Engine server
         run: bash scripts/ci/require-docker-engine.sh
 
-      # SHA-pinned per supply-chain hardening (#847, [internal]rules/electron.md
-      # §"Supply-chain hardening (third-party GitHub Actions)"). Upgrade
-      # procedure: resolve `gh api repos/useblacksmith/setup-docker-builder/git/refs/tags/vX.Y.Z`,
-      # replace SHA + comment. Blacksmith's persistent builder is for this
-      # Tier-1 cache-WARM job ONLY - never add it to the cache-cold sibling
-      # job below, whose value depends on a genuinely cold builder (ADR-0016).
-      - name: Setup Blacksmith Builder
-        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
+      - name: Set up digest-pinned local BuildKit
+        id: buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
         with:
-          cache-key: services/media-plane/Dockerfile
-          nofallback: true
+          driver: docker-container
+          driver-opts: image=ghcr.io/concord-voice/buildkit:v0.35.1-concord.1@sha256:cb7314c09eb36f3d0ad18e8a264e49f2c0b6a9d9d8b9fc2cbca8f452ee3df664
+          buildkitd-flags: --debug
 
-      - name: Require selected remote BuildKit
-        run: python3 scripts/ci/require-remote-buildkit.py
+      - name: Require selected local BuildKit
+        env:
+          BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+        run: python3 scripts/ci/require-local-buildkit.py
 
-      # SHA-pinned per supply-chain hardening (#847).
-      - uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
+      - name: Build warm media-plane image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: services/media-plane
           file: services/media-plane/Dockerfile
           push: false
           load: true
           tags: media-plane:built-warm
+          cache-from: type=gha,scope=media-plane-warm
+          cache-to: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'push') && 'type=gha,mode=max,scope=media-plane-warm' || '' }}
 
       - name: Assert toolchain absent in runtime image
         run: |
@@ -1028,10 +1056,8 @@ jobs:
   #   (The old #1167 "push gate silently zeroes coverage" footgun applied
   #   only when build.yml was pull_request-only, and never to this
   #   coverage-free job.)
-  #   Full-stack cache-cold is affordable post-ADR-0016: Blacksmith
-  #   bare-metal measured the single-service cache-cold build at ~2.5 min
-  #   (vs ~14 min GitHub-hosted), collapsing the cost argument that kept
-  #   full-stack coverage post-merge-only.
+  #   The cache-cold build remains provider-neutral and uses no remote or GHA
+  #   BuildKit cache, so it revalidates every production image layer.
   #
   # Profile + build-set mechanics: postgres has NO `profiles:` key in
   #   base docker-compose.yml so it is included in EVERY compose
@@ -1051,9 +1077,9 @@ jobs:
   # prior successful build (e.g., a Dockerfile-only change), BuildKit would
   # replay the cached `RUN npm ci` layer and skip re-validating the COPY
   # layer dependencies — masking any new build-context ordering bug.
-  # Cache-cold builds re-run `npm ci` every time. NEVER attach the
-  # Blacksmith persistent builder here (Tier-1 warm sibling only) —
-  # this job's value depends on a genuinely cold builder (ADR-0016 §4).
+  # Cache-cold builds re-run `npm ci` every time. NEVER attach the warm
+  # builder or any cache here — this job's value depends on a genuinely
+  # cold builder (ADR-0016 §4).
   #
   # Founding incident: PR #1083 added an npm `overrides` entry for
   # `node-domexception` (`file:./stubs/node-domexception`) but didn't
@@ -1073,10 +1099,9 @@ jobs:
     if: >-
       !failure() && !cancelled() &&
       (format('{0}', inputs.production-docker-changed) == 'true' || needs.changes.outputs.production-docker == 'true')
-    # Codesmith measured 86% average CPU at the 95th percentile on 8 vCPU;
-    # 16 vCPU projects p50 2m42s -> 1m38s for about +$15/month. The build
-    # remains cache-cold, with no persistent builder (ADR-0005/0006/0016).
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    # Free public Ubuntu runners trade throughput for parallel capacity. This
+    # independent cache-cold job intentionally has no persistent builder.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     # CI-stub env vars (ported from the retired cache-cold-defense.yml;
     # Copilot finding on #1254, validated empirically): docker compose

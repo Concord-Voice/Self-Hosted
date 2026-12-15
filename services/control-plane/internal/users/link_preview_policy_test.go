@@ -169,11 +169,32 @@ func TestLinkPreviewPolicyRevokedSessionCannotOverwriteAfterPasswordRotation(t *
 	assert.Equal(t, 1, version)
 }
 
+const policyUserLock = `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1 FOR NO KEY UPDATE`
+
+func TestLinkPreviewPolicyRequiresCurrentFamilyAtWrite(t *testing.T) {
+	ts, boundary := testhelpers.SetupStaleBoundaryServer(t)
+	user := ts.CreateTestUser(t, "policyfamily")
+	seedLinkPreviewPolicy(t, ts, user.ID, "b2xk", 1)
+	require.NoError(t, boundary.ArmRevocation(user.AccessToken))
+	boundary.Hook.ArmArg([]string{policyUserLock}, user.ID, nil, nil)
+
+	response := putLinkPreviewPolicy(t, ts, user.AccessToken, map[string]interface{}{
+		"encrypted_data": "bmV3", "expected_version": 1,
+	})
+	require.Equal(t, http.StatusUnauthorized, response.Code)
+	boundary.RequireRevoked(t)
+	requireUsersEpochGuard(t, boundary, 1)
+	data, version, found := readLinkPreviewPolicy(t, ts, user.ID)
+	require.True(t, found)
+	assert.Equal(t, "b2xk", data)
+	assert.Equal(t, 1, version)
+}
+
 func TestCredEpochRaceLinkPreviewPolicyCreateRejected(t *testing.T) {
 	ts, boundary := testhelpers.SetupStaleBoundaryServer(t)
 	user := ts.CreateTestUser(t, "racepolicy")
 	require.NoError(t, boundary.Arm(user.AccessToken))
-	boundary.Hook.ArmArg([]string{`SELECT credential_epoch FROM users WHERE id = $1 FOR NO KEY UPDATE`}, user.ID, nil, nil)
+	boundary.Hook.ArmArg([]string{policyUserLock}, user.ID, nil, nil)
 
 	response := putLinkPreviewPolicy(t, ts, user.AccessToken, map[string]interface{}{
 		"encrypted_data": "c3RhbGUtcG9saWN5", "expected_version": 0,
@@ -219,7 +240,7 @@ func TestLinkPreviewPolicyImportRequiresCurrentSource(t *testing.T) {
 }
 
 func TestLinkPreviewPolicyWriteFailurePreservesStoredChoice(t *testing.T) {
-	const lock = "SELECT credential_epoch FROM users WHERE id = $1 FOR NO KEY UPDATE"
+	const lock = policyUserLock
 	for _, tc := range []struct {
 		name         string
 		statements   []string
@@ -227,6 +248,7 @@ func TestLinkPreviewPolicyWriteFailurePreservesStoredChoice(t *testing.T) {
 		existing     bool
 	}{
 		{"lock_user", []string{lock}, false, false},
+		{"guard_family", []string{lock, "SELECT family_id, access_expires_at FROM login_family_sids"}, false, true},
 		{"read_preferences_version", []string{lock, "SELECT version FROM user_preferences"}, true, false},
 		{"read_policy_version", []string{lock, "SELECT version FROM link_preview_policies"}, false, false},
 		{"insert", []string{lock, "INSERT INTO link_preview_policies"}, false, false},
