@@ -251,6 +251,9 @@ type dmRotationBudgetReservation struct {
 	status     dmRotationBudgetStatus
 	retryAfter time.Duration
 	key        string
+	// window names the budget window the slot came from. A refund applies
+	// only while that window is still the current one.
+	window string
 }
 
 var (
@@ -293,31 +296,54 @@ func (r dmRotationBudgetReservation) unfencedRotationErr() error {
 	}
 }
 
-// reserveDMRotateBudgetScript takes one slot atomically. It returns -1 for a
-// reserved slot, or the window's remaining seconds when the budget is spent.
-// A key without an expiry is re-armed, so a lost EXPIRE cannot block forever.
+// reserveDMRotateBudgetScript takes one slot atomically. It returns
+// {-1, window} for a reserved slot, or {seconds left, ""} when the budget is
+// spent. A key without an expiry is re-armed, so a lost EXPIRE cannot block
+// forever. KEYS[2] holds the window's id and expires with the counter: a new
+// window (n == 1) takes the caller's ARGV[3], so a refund from a reservation
+// of the previous window can be told apart and dropped.
 var reserveDMRotateBudgetScript = redis.NewScript(`
 local n = redis.call('INCR', KEYS[1])
 local ttl = redis.call('TTL', KEYS[1])
+local armed = false
 if n == 1 or ttl < 0 then
   redis.call('EXPIRE', KEYS[1], ARGV[2])
   ttl = tonumber(ARGV[2])
+  armed = true
+end
+-- PTTL reads 0 in the key's last millisecond, which PX refuses.
+local pttl = math.max(redis.call('PTTL', KEYS[1]), 1)
+if n == 1 or redis.call('EXISTS', KEYS[2]) == 0 then
+  redis.call('SET', KEYS[2], ARGV[3], 'PX', pttl)
+elseif armed then
+  redis.call('PEXPIRE', KEYS[2], pttl)
 end
 if n > tonumber(ARGV[1]) then
   redis.call('DECR', KEYS[1])
-  return ttl
+  return {ttl, ''}
 end
-return -1
+return {-1, redis.call('GET', KEYS[2])}
 `)
 
-// releaseDMRotateBudgetScript returns one slot, never below zero.
+// releaseDMRotateBudgetScript returns one slot, never below zero, and only
+// while ARGV[1] is still the current window. A slot from an earlier window
+// expired with it; taking one from the new window would drop the charge of a
+// rotation that committed there.
 var releaseDMRotateBudgetScript = redis.NewScript(`
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then
+  return 0
+end
 local n = tonumber(redis.call('GET', KEYS[1]) or '0')
 if n > 0 then
   return redis.call('DECR', KEYS[1])
 end
 return 0
 `)
+
+// dmRotateBudgetWindowKey holds the id of the counter's current window.
+func dmRotateBudgetWindowKey(key string) string {
+	return key + ":window"
+}
 
 // reserveDMRotateBudget takes one slot of the per-conversation rotation
 // budget before the rotation transaction opens, so no Redis call runs
@@ -329,8 +355,13 @@ func (h *Handler) reserveDMRotateBudget(ctx context.Context, key string) dmRotat
 	}
 	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
-	ttl, err := reserveDMRotateBudgetScript.Run(ctx, h.redis, []string{key},
-		dmRotateLimit, int(dmRotateWindow/time.Second)).Int64()
+	res, err := reserveDMRotateBudgetScript.Run(ctx, h.redis, []string{key, dmRotateBudgetWindowKey(key)},
+		dmRotateLimit, int(dmRotateWindow/time.Second), uuid.NewString()).Slice()
+	var ttl int64
+	var window string
+	if err == nil {
+		ttl, window, err = parseDMRotateBudgetReply(res)
+	}
 	if err != nil {
 		h.log.Warn("dm rotation budget unavailable", "error", err)
 		return dmRotationBudgetReservation{status: dmRotationBudgetUnavailable, key: key}
@@ -342,7 +373,23 @@ func (h *Handler) reserveDMRotateBudget(ctx context.Context, key string) dmRotat
 		}
 		return dmRotationBudgetReservation{status: dmRotationBudgetExhausted, retryAfter: retry, key: key}
 	}
-	return dmRotationBudgetReservation{status: dmRotationBudgetReserved, key: key}
+	return dmRotationBudgetReservation{status: dmRotationBudgetReserved, key: key, window: window}
+}
+
+// parseDMRotateBudgetReply reads the reserve script's {ttl, window} reply.
+func parseDMRotateBudgetReply(res []interface{}) (int64, string, error) {
+	if len(res) != 2 {
+		return 0, "", fmt.Errorf("dm rotation budget reply has %d fields", len(res))
+	}
+	ttl, ok := res[0].(int64)
+	if !ok {
+		return 0, "", fmt.Errorf("dm rotation budget reply ttl is %T", res[0])
+	}
+	window, ok := res[1].(string)
+	if !ok {
+		return 0, "", fmt.Errorf("dm rotation budget reply window is %T", res[1])
+	}
+	return ttl, window, nil
 }
 
 // releaseDMRotateBudget returns a reserved slot that no committed unfenced
@@ -354,7 +401,7 @@ func (h *Handler) releaseDMRotateBudget(r dmRotationBudgetReservation) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	if err := releaseDMRotateBudgetScript.Run(ctx, h.redis, []string{r.key}).Err(); err != nil {
+	if err := releaseDMRotateBudgetScript.Run(ctx, h.redis, []string{r.key, dmRotateBudgetWindowKey(r.key)}, r.window).Err(); err != nil {
 		h.log.Warn("dm rotation budget release failed", "error", err)
 	}
 }

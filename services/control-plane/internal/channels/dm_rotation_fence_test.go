@@ -117,6 +117,29 @@ func TestReserveDMRotateBudget_ReleaseRestoresAndNeverGoesNegative(t *testing.T)
 	assert.Equal(t, 3, budgetCount(t, client, key))
 }
 
+// A reservation taken just before its window ends must not refund the next
+// window's counter, or a committed rotation there loses its charge.
+func TestReleaseDMRotateBudget_StaleWindowRefundsNothing(t *testing.T) {
+	h, client, key := budgetTestHandler(t)
+	ctx := context.Background()
+	stale := h.reserveDMRotateBudget(ctx, key)
+	require.Equal(t, dmRotationBudgetReserved, stale.status)
+
+	// The window ends (the counter key expires) and a new request opens the
+	// next window and keeps its slot.
+	require.NoError(t, client.Del(ctx, key).Err())
+	current := h.reserveDMRotateBudget(ctx, key)
+	require.Equal(t, dmRotationBudgetReserved, current.status)
+	require.Equal(t, 1, budgetCount(t, client, key))
+
+	h.releaseDMRotateBudget(stale)
+	assert.Equal(t, 1, budgetCount(t, client, key), "a stale reservation must not refund the next window")
+
+	// Positive control: the current window's own reservation still refunds.
+	h.releaseDMRotateBudget(current)
+	assert.Equal(t, 0, budgetCount(t, client, key))
+}
+
 func TestReserveDMRotateBudget_UnavailableRedis(t *testing.T) {
 	closed := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, DialTimeout: 50 * time.Millisecond})
 	t.Cleanup(func() { assert.NoError(t, closed.Close()) })

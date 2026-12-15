@@ -763,6 +763,17 @@ func (h *Handler) insertTransferRecord(ctx context.Context, c *gin.Context, rec 
 		c.JSON(http.StatusConflict, gin.H{"error": "Target user is no longer a member of this server"})
 		return errToUserNotMember
 	}
+	// An account with a queued erasure is leaving every server, so it gets the
+	// same answer as a non-member. Completion checks this again.
+	targetErasing, err := recipientErasureQueuedTx(ctx, tx, rec.toUserID)
+	if err != nil {
+		h.internalError(c, "Failed to read transfer target erasure state", errMsgFailedInitiateTransfer, err)
+		return err
+	}
+	if targetErasing {
+		c.JSON(http.StatusConflict, gin.H{"error": "Target user is no longer a member of this server"})
+		return errToUserNotMember
+	}
 
 	var pending bool
 	if err := tx.QueryRowContext(ctx, `
@@ -1459,7 +1470,32 @@ func (h *Handler) preparePendingOwnershipTransferTx(
 		outcome, err := h.cancelStaleTransfer(ctx, tx, pendingTransferID, transfer.serverID, transfer.fromUserID)
 		return "", outcome, err
 	}
+	// Erasure deletes every server its account owns when it finishes. A
+	// recipient whose erasure is queued never confirmed deleting this server,
+	// so the transfer is cancelled and the server stays with its owner.
+	erasing, err := recipientErasureQueuedTx(ctx, tx, transfer.toUserID)
+	if err != nil {
+		return "", ownershipWriteUnchanged, err
+	}
+	if erasing {
+		outcome, err := h.cancelStaleTransfer(ctx, tx, pendingTransferID, transfer.serverID, transfer.fromUserID)
+		return "", outcome, err
+	}
 	return pendingTransferID, ownershipWriteChanged, nil
+}
+
+// recipientErasureQueuedTx reports whether the user has a queued account
+// erasure job. The caller holds the user's row lock, which the erasure
+// request also takes, so a job committed before the lock is seen here and
+// one committed after it waits for this transaction.
+func recipientErasureQueuedTx(ctx context.Context, tx *sql.Tx, userID string) (bool, error) {
+	var queued bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM account_erasure_jobs WHERE user_id = $1)`, userID,
+	).Scan(&queued); err != nil {
+		return false, fmt.Errorf("read recipient erasure state: %w", err)
+	}
+	return queued, nil
 }
 
 func completePendingOwnershipTransferTx(
