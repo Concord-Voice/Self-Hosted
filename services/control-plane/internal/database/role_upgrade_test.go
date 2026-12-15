@@ -162,6 +162,10 @@ func TestRoleUpgrade_FromPreviousSchema(t *testing.T) {
 
 	t.Chdir(filepath.Join("..", ".."))
 	require.NoError(t, database.RunMigrations(owner))
+	afterOwner := tableCounts(t, owner)
+	for tbl, want := range before {
+		assert.Equal(t, want, afterOwner[tbl], "upgrade kept rows in %s", tbl)
+	}
 	raw := make([]byte, 32)
 	_, err = rand.Read(raw)
 	require.NoError(t, err)
@@ -176,7 +180,7 @@ func TestRoleUpgrade_FromPreviousSchema(t *testing.T) {
 	var current string
 	require.NoError(t, runtime.QueryRow(`SELECT current_user`).Scan(&current))
 	require.Equal(t, app, current)
-	assert.Equal(t, before, tableCounts(t, runtime), "the runtime role reads every row the upgrade kept")
+	assert.Equal(t, afterOwner, tableCounts(t, runtime), "the runtime role reads every row the upgrade kept")
 
 	_, err = runtime.Exec(`CREATE TABLE role_upgrade_probe (x int)`)
 	var pqErr *pq.Error
