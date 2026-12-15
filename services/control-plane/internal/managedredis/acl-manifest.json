@@ -128,6 +128,7 @@
         "admin_server_stepup:*",
         "age_claim_nonce:*",
         "ent:*",
+        "ent-gen:*",
         "entviol:*",
         "attestation:*",
         "stepup:mfa_settings:*",
