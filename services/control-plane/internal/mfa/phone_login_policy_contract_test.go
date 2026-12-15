@@ -80,6 +80,7 @@ func TestPhoneLoginPolicyContractVisibilityAndFactorReads(t *testing.T) {
 		assert.False(t, enabled)
 		_, err = operations.HasEnabledRecoveryPhone(ctx, "")
 		require.ErrorIs(t, err, ErrPhoneMFAUnavailable)
+
 	})
 
 	factor := seedPolicyPhoneFactor(t, db, operations, userID, true)
@@ -158,4 +159,98 @@ func TestPhoneLoginPolicyContractVisibilityAndFactorReads(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, nonPrimary)
 	})
+}
+
+func TestPhoneChallengeOfferIntersectsCurrentConsentAndDeduplicatesConfiguredRoutes(t *testing.T) {
+	db, handler, operations, userID := newPhoneLoginPolicyFixture(t)
+	factor := seedPolicyPhoneFactor(t, db, operations, userID, true)
+	operations.phone.Routes = []config.PhoneMFARoute{config.PhoneMFARouteText, config.PhoneMFARouteText}
+
+	offer, err := handler.PhoneChallengeOffer(t.Context(), userID, "phone-offer-contract", false)
+	require.NoError(t, err)
+	require.NotNil(t, offer)
+	assert.Equal(t, "+*******0191", offer.MaskedDestination)
+	assert.Equal(t, []string{"text"}, offer.Routes, "the configured route list must not duplicate a current consented route")
+
+	_, err = db.Exec(`INSERT INTO phone_mfa_consent_events
+		(user_id,factor_id,destination_digest,action,route,consent_version,terms_url,privacy_url)
+		VALUES ($1,$2,$3,'grant','whatsapp',$4,'https://terms.test','https://privacy.test')`,
+		userID, factor.ID, factor.DestinationDigest, operations.phone.ConsentVersion)
+	require.NoError(t, err)
+	operations.phone.Routes = []config.PhoneMFARoute{config.PhoneMFARouteWhatsApp}
+	whatsAppOnly, err := handler.PhoneChallengeOffer(t.Context(), userID, "phone-offer-contract", false)
+	require.NoError(t, err)
+	require.NotNil(t, whatsAppOnly)
+	assert.Equal(t, []string{"whatsapp"}, whatsAppOnly.Routes)
+
+	operations.phone.Routes = []config.PhoneMFARoute{config.PhoneMFARouteText, config.PhoneMFARouteWhatsApp, config.PhoneMFARouteText}
+	both, err := handler.PhoneChallengeOffer(t.Context(), userID, "phone-offer-contract", false)
+	require.NoError(t, err)
+	require.NotNil(t, both)
+	assert.Equal(t, []string{"text", "whatsapp"}, both.Routes)
+
+	_, err = db.Exec(`UPDATE phone_mfa_consent_events SET retained_until=clock_timestamp()
+		WHERE factor_id=$1 AND action='grant'`, factor.ID)
+	require.NoError(t, err)
+	withdrawn, err := handler.PhoneChallengeOffer(t.Context(), userID, "phone-offer-contract", false)
+	require.NoError(t, err)
+	assert.Nil(t, withdrawn, "a no-longer-allowed route must not remain in the challenge offer")
+}
+
+func TestPhoneChallengeOfferRequiresActiveOperations(t *testing.T) {
+	db, handler, operations, userID := newPhoneLoginPolicyFixture(t)
+	seedPolicyPhoneFactor(t, db, operations, userID, true)
+	checkOmitted := func() {
+		t.Helper()
+		offer, err := handler.PhoneChallengeOffer(t.Context(), userID, "inactive-phone", false)
+		require.NoError(t, err)
+		require.Nil(t, offer)
+	}
+	handler.SetPhoneOperations(nil)
+	checkOmitted()
+	handler.SetPhoneOperations(operations)
+	_, err := db.Exec("UPDATE phone_mfa_provider_generations SET state='disabled' WHERE generation_id=$1", operations.generationID)
+	require.NoError(t, err)
+	checkOmitted()
+}
+
+func TestPhoneRecoveryOptInRequiresLiveWebAuthnCeremony(t *testing.T) {
+	ctx := t.Context()
+	db, rdb := iuNewTestDB(t), iuNewTestRedis(t)
+	userID := iuCreateUser(t, db, iuPassword)
+	sfNewAuthenticator(t, db, userID)
+	_, err := db.Exec("UPDATE users SET recovery_only_methods='{webauthn}' WHERE id=$1", userID)
+	require.NoError(t, err)
+	h := sfWebAuthnHandler(t, db, rdb, iuKeyring(t))
+	token, jti, err := h.GenerateRecoveryChallenge(ctx, userID, "verified@example.test")
+	require.NoError(t, err)
+	claims, err := ValidateChallengeToken(token, h.jwtSecret, PurposeRecoveryChallenge)
+	require.NoError(t, err)
+	_, err = h.BeginWebAuthnLogin(ctx, userID, jti)
+	require.NoError(t, err)
+	outstanding := []string{"webauthn"}
+	methods, err := h.remainingRecoveryMethods(ctx, claims, outstanding)
+	require.NoError(t, err)
+	require.Equal(t, outstanding, methods)
+
+	require.NoError(t, rdb.Del(ctx, "mfa_webauthn_session:"+jti).Err())
+	methods, err = h.remainingRecoveryMethods(ctx, claims, outstanding)
+	require.ErrorIs(t, err, auth.ErrRecoveryPolicyUnavailable)
+	require.Empty(t, methods)
+}
+
+func TestPhoneChallengeRejectsStalePolicyAtContinuation(t *testing.T) {
+	db, handler, operations, userID := newPhoneLoginPolicyFixture(t)
+	handler.redis = iuNewTestRedis(t)
+	seedPolicyPhoneFactor(t, db, operations, userID, true)
+	_, err := db.Exec("UPDATE users SET recovery_hardened=true, credential_epoch='current' WHERE id=$1", userID)
+	require.NoError(t, err)
+	claims := &ChallengeClaims{UserID: userID, CredentialEpoch: "previous"}
+	methods, err := handler.remainingRecoveryMethods(t.Context(), claims, []string{"sms"})
+	require.ErrorIs(t, err, auth.ErrRecoveryProofInvalid)
+	require.Empty(t, methods)
+	claims.CredentialEpoch = "current"
+	methods, err = handler.remainingRecoveryMethods(t.Context(), claims, []string{"totp"})
+	require.ErrorIs(t, err, auth.ErrRecoveryPolicyUnavailable)
+	require.Empty(t, methods)
 }

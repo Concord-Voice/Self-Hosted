@@ -56,12 +56,12 @@ func TestPhoneRecoveryCompletionResponse(t *testing.T) {
 				require.NoError(t, db.QueryRow(`SELECT email FROM users WHERE id=$1`, user).Scan(&email))
 				require.NoError(t, ops.BeginRecoveryPhoneProof(t.Context(), user, claims.ID, email, proof.CredentialEpoch, time.Now().Add(10*time.Minute), inline))
 				c, w := phoneCompletionContext(t)
-				h.completeVerifiedRecoveryPhone(t.Context(), c, claims, proof)
+				h.completeVerifiedRecoveryPhone(t.Context(), c, claims, proof, false)
 				if last == "totp" {
 					require.Equal(t, http.StatusOK, w.Code)
 					require.Contains(t, w.Body.String(), "mfa_required")
 					c, w = phoneCompletionContext(t)
-					require.True(t, h.finishRecoveryInlineProof(t.Context(), c, claims, "totp"))
+					require.True(t, h.finishRecoveryInlineProof(t.Context(), c, claims, "totp", false))
 				}
 				require.Equal(t, tc.status, w.Code)
 				require.JSONEq(t, `{"error":"`+tc.message+`"}`, w.Body.String())

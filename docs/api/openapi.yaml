@@ -694,16 +694,28 @@ paths:
                   enum: [text, whatsapp]
       responses:
         '202':
-          description: Delivery accepted. The server does not disclose an operation or provider identifier, destination, or proof material.
+          description: Delivery accepted. The server does not disclose an operation or provider identifier, destination, or proof material. `resend_exhausted` takes precedence over `retry_after`; an already delivered code remains eligible for verification until `expires_at`.
           content:
             application/json:
               schema:
                 type: object
-                required: [sent]
+                additionalProperties: false
+                required: [sent, retry_after, expires_at, resend_exhausted]
                 properties:
                   sent:
                     type: boolean
                     enum: [true]
+                  retry_after:
+                    type: string
+                    format: date-time
+                    description: UTC deadline for another send. When resend_exhausted is true, this equals expires_at.
+                  expires_at:
+                    type: string
+                    format: date-time
+                    description: UTC deadline for verification under this challenge-bound delivery operation.
+                  resend_exhausted:
+                    type: boolean
+                    description: True when no further sends are available. It does not invalidate a delivered code.
         '400':
           description: Malformed request, unsupported route, or a route refused by the current challenge binding
           content:
@@ -725,7 +737,13 @@ paths:
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
         '429':
-          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After.
+          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After. A rate-limit response never extends the accepted delivery operation or authorizes an immediate retry.
+          headers:
+            Retry-After:
+              description: Seconds from receipt. Wait until the later of this delay and the retry_after deadline from the last accepted send.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
@@ -836,6 +854,43 @@ paths:
                     mfa_required:
                       type: boolean
                       enum: [true]
+                - type: object
+                  description: Partial recovery proof accepted with the remaining methods requested by `include_remaining_methods`.
+                  additionalProperties: false
+                  required: [verified, purpose, mfa_required, methods]
+                  oneOf:
+                  - required: [phone_mfa]
+                    properties:
+                      methods:
+                        maxItems: 1
+                        items:
+                          enum: [sms]
+                  - not:
+                      required: [phone_mfa]
+                    properties:
+                      methods:
+                        items:
+                          enum: [totp, webauthn]
+                  properties:
+                    verified:
+                      type: boolean
+                      enum: [true]
+                    purpose:
+                      type: string
+                      enum: [recovery_challenge]
+                    mfa_required:
+                      type: boolean
+                      enum: [true]
+                    methods:
+                      type: array
+                      minItems: 1
+                      uniqueItems: true
+                      description: Remaining proof choices. For WebAuthn reuse the options on the original challenge.
+                      items:
+                        type: string
+                        enum: [totp, webauthn, sms]
+                    phone_mfa:
+                      $ref: '#/components/schemas/PhoneMFAChallengeOffer'
                 - type: object
                   description: Recovery completion (purpose = recovery_challenge)
                   required:
@@ -1484,6 +1539,8 @@ paths:
                             type: string
                             minLength: 1
                             maxLength: 253
+                  phone_mfa:
+                    $ref: '#/components/schemas/PhoneMFAChallengeOffer'
                   recovery_token:
                     type: string
                   has_recovery_key:
@@ -2104,6 +2161,8 @@ paths:
                       type: string
                     webauthn_options:
                       type: object
+                    phone_mfa:
+                      $ref: '#/components/schemas/PhoneMFAChallengeOffer'
           headers:
             Set-Cookie:
               description: HttpOnly refresh token cookie, session branch only
@@ -2362,6 +2421,8 @@ paths:
                       - webauthn
                       description: Advisory. The factor to preselect among methods (most recently used, then the
                         strongest). Omitted when none applies or when the read fails.
+                    phone_mfa:
+                      $ref: '#/components/schemas/PhoneMFAChallengeOffer'
                 - type: object
                   description: Verified email matches an existing account
                   properties:
@@ -26998,6 +27059,9 @@ components:
         assertion:
           type: object
           description: WebAuthn assertion JSON — required for the webauthn method
+        include_remaining_methods:
+          type: boolean
+          description: Optional for recovery_challenge only. When true, a partial recovery response includes the remaining answerable methods. It does not alter recovery authority or the challenge lifetime.
     RecoveryResetPasswordRequest:
       type: object
       required:
@@ -27477,6 +27541,8 @@ components:
         webauthn_options:
           type: object
           description: PublicKeyCredentialRequestOptions, present when webauthn is in methods.
+        phone_mfa:
+          $ref: '#/components/schemas/PhoneMFAChallengeOffer'
         default_method:
           type: string
           enum:
@@ -27484,6 +27550,24 @@ components:
           - webauthn
           description: Advisory. The factor to preselect among methods (most recently used, then the strongest). Omitted
             when none applies or when the read fails; it never decides whether a challenge is issued.
+    PhoneMFAChallengeOffer:
+      type: object
+      additionalProperties: false
+      required: [masked_destination, routes]
+      description: Challenge-specific phone delivery choices. Omitted when phone cannot answer this challenge.
+      properties:
+        masked_destination:
+          type: string
+          pattern: '^\+\*{4,11}\d{4}$'
+          description: Server-masked E.164 destination for the currently eligible phone factor.
+        routes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+            enum: [text, whatsapp]
+          description: Current consented routes that the server will recheck before delivery.
     PhoneMFAEnrollmentUnavailable:
       allOf:
       - $ref: '#/components/schemas/Error'

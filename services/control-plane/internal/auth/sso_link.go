@@ -26,6 +26,7 @@ type SSOLinkChallenge struct {
 	Methods             []string
 	RecoveryOnlyMethods []string
 	WebAuthnOptions     interface{}
+	Phone               *PhoneMFAOffer
 }
 
 type ssoLinkPending struct {
@@ -81,6 +82,11 @@ func (h *Handler) PrepareSSOLink(ctx context.Context, userID, expectedEpoch stri
 		clean()
 		return nil, fmt.Errorf("offer SSO link MFA: %w", err)
 	}
+	phoneOffer, offered, err := h.phoneChallengeOffer(ctx, userID, jti, offered, false)
+	if err != nil {
+		clean()
+		return nil, fmt.Errorf("offer SSO link phone MFA: %w", err)
+	}
 	payload, err := json.Marshal(ssoLinkPending{UserID: userID, CredentialEpoch: expectedEpoch, Identity: identity})
 	if err != nil {
 		clean()
@@ -95,7 +101,7 @@ func (h *Handler) PrepareSSOLink(ctx context.Context, userID, expectedEpoch stri
 		clean()
 		return nil, errors.New("SSO link challenge JTI collision")
 	}
-	return &SSOLinkChallenge{Token: token, Methods: offered, RecoveryOnlyMethods: computeRecoveryOnlyMethods(allMethods, methods), WebAuthnOptions: options}, nil
+	return &SSOLinkChallenge{Token: token, Methods: offered, RecoveryOnlyMethods: computeRecoveryOnlyMethods(allMethods, methods), WebAuthnOptions: options, Phone: phoneOffer}, nil
 }
 
 // CompleteSSOLink is called only by MFA.Verify after factor proof and the
