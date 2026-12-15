@@ -330,6 +330,7 @@ run_policy_case guard-workflow-lint codeql_actions,codeql_go,codeql_js,eslint,go
   .github/ci/scan-relevance.yml
 run_policy_case workflow-lint-source-suite advisory-only .github/scripts/tests/ci-scan-relevance.test.sh
 run_policy_case workflow-lint-source-helper advisory-only .github/scripts/ci-scan-relevance.mjs
+run_policy_case workflow-lint-source-local-builder advisory-only scripts/ci/require-local-buildkit.py
 run_policy_case workflow-lint-source-remote-builder advisory-only scripts/ci/require-remote-buildkit.py
 run_policy_case workflow-lint-source-map advisory-only .github/ci/scan-relevance.yml
 # Dependabot coverage can change when the config, the audit, its regression
@@ -352,6 +353,12 @@ run_policy_case workflow-lint-source-dockerfile-dir advisory-only tools/example/
 run_policy_case workflow-lint-source-lowercase-dockerfile advisory-only services/example/dockerfile
 run_policy_case workflow-lint-source-mixed-case-dockerfile-dir advisory-only tools/example/DOCKERFILE.d/conf
 run_policy_case workflow-lint-source-base-images advisory-only .github/base-images.json
+# CI Pip pin guard: Dependabot changes only the requirement files, and each must
+# start workflow-lint, which compares their pins with the other copies.
+run_policy_case workflow-lint-source-pyyaml-requirements advisory-only .github/requirements-pyyaml.txt
+run_policy_case workflow-lint-source-squawk-requirements advisory-only .github/requirements-squawk.txt
+run_policy_case workflow-lint-source-semgrep-requirements advisory-only .github/semgrep/requirements.txt
+run_policy_case workflow-lint-source-sonar-sbom advisory-only scripts/sonar/ci-pip-sbom.py
 run_policy_case workflow-lint-only advisory-only .github/scripts/workflow-lint-only.txt
 run_policy_case workflow-lint-legacy-changelog advisory-only CHANGELOG.md
 run_policy_case guard-go-toolchain semgrep_community scripts/check-go-toolchain.py scripts/test-check-go-toolchain.py
