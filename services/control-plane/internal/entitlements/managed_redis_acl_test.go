@@ -44,11 +44,14 @@ func TestUserTierCacheIsCoveredByTheManagedRedisACL(t *testing.T) {
 		assert.True(t, listed, "%q is not covered by a control-plane key pattern in acl-manifest.json", key)
 	}
 
-	cmds := []string{"GET", "SET", "UNLINK", "MULTI", "EXEC", "EVAL", "EVALSHA"}
 	call := regexp.MustCompile(`redis\.call\(["']([A-Za-z]+)["']`)
 	src, err := os.ReadFile("cache.go")
 	require.NoError(t, err)
-	for _, sub := range call.FindAllStringSubmatch(string(src), -1) {
+	scriptCalls := call.FindAllStringSubmatch(string(src), -1)
+	direct := []string{"GET", "SET", "UNLINK", "MULTI", "EXEC", "EVAL", "EVALSHA"}
+	cmds := make([]string, 0, len(direct)+len(scriptCalls))
+	cmds = append(cmds, direct...)
+	for _, sub := range scriptCalls {
 		cmds = append(cmds, strings.ToUpper(sub[1]))
 	}
 	for _, cmd := range cmds {
