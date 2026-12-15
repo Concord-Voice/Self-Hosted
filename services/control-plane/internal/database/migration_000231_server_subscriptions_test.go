@@ -2,11 +2,15 @@ package database_test
 
 import (
 	"database/sql"
+	"regexp"
+	"strconv"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 )
 
 func TestMigration000231_UpDownUpRoundTripAndGuards(t *testing.T) {
@@ -120,8 +124,9 @@ func TestMigration000232_UpDownUpRoundTripAndGuard(t *testing.T) {
 }
 
 // Bit 36 (manage_subscription) gains its meaning in 000231. A role that
-// already stored it as meaningless garbage must not wake up holding the new
-// authority: the up migration strips it and leaves every other bit alone.
+// already stored it, or any other undefined bit, as meaningless garbage must
+// not wake up holding authority: the up migration strips every undefined bit
+// and leaves every defined bit alone.
 func TestMigration000231_StripsStoredBit36(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
@@ -135,7 +140,7 @@ func TestMigration000231_StripsStoredBit36(t *testing.T) {
 	_, err = tx.Exec(downSQL)
 	require.NoError(t, err)
 
-	const bit36 = int64(1) << 36
+	const bit36 = int64(1)<<36 | int64(1)<<31 | int64(1)<<40
 	const kept = int64(1)<<3 | int64(1)<<12
 	ownerID, serverID := uuid.New(), uuid.New()
 	_, err = tx.Exec(`INSERT INTO users (id, username, email, password_hash)
@@ -208,4 +213,17 @@ func TestMigration000231_DownChecksOnlyAfterItHoldsTheLock(t *testing.T) {
 				return err
 			})
 	})
+}
+
+// The 000231 strip keeps exactly the bits that were defined before 000231
+// named bit 36.
+func TestMigration000231_StripMaskIsDefinedPermissions(t *testing.T) {
+	upSQL := migrationReadFile(t, "../../migrations/000231_server_subscriptions.up.sql")
+	masks := regexp.MustCompile(`permissions & ~?(\d+)::bigint`).FindAllStringSubmatch(upSQL, -1)
+	require.Len(t, masks, 2)
+	for _, m := range masks {
+		v, err := strconv.ParseInt(m[1], 10, 64)
+		require.NoError(t, err)
+		assert.Equal(t, int64(rbac.DefinedPermissions&^rbac.PermManageSubscription), v)
+	}
 }

@@ -67,19 +67,23 @@ ALTER TABLE servers
     ADD COLUMN IF NOT EXISTS allow_role_subscription_management BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- Bit 36 (manage_subscription, rbac.PermManageSubscription) gains its meaning
--- with this migration. roles.permissions is bound only gte=0, so a role can
--- already hold bit 36 as meaningless garbage written while the bit was
--- undefined (an Administrator's or the owner's role write). Strip it before
--- any reader exists, as 000213 step 1 did for bits 33-35. Override rows need
--- no strip: 000213's catalog CHECKs keep bit 36 out of every override row.
+-- with this migration. Until now roles.permissions was bound only gte=0, so a
+-- role can hold bit 36, or any other undefined bit (31-32, 37-61), as
+-- meaningless garbage from an Administrator's or the owner's role write. Keep
+-- only the bits that were defined before this migration, rbac.DefinedPermissions
+-- without bit 36 (4611686080704413695, pinned by
+-- TestMigration000231_StripMaskIsDefinedPermissions), before any reader exists,
+-- as 000213 step 1 did for bits 33-35. Role writes now refuse undefined bits,
+-- so a role can never again hold a bit before it is named. Override rows are
+-- not touched here: their catalog CHECKs (000213) bound them separately.
 LOCK TABLE roles IN SHARE ROW EXCLUSIVE MODE;
 DO $$
 DECLARE
     stripped BIGINT;
 BEGIN
     UPDATE roles
-       SET permissions = permissions & ~68719476736::bigint
-     WHERE permissions & 68719476736::bigint <> 0;
+       SET permissions = permissions & 4611686080704413695::bigint
+     WHERE permissions & ~4611686080704413695::bigint <> 0;
     GET DIAGNOSTICS stripped = ROW_COUNT;
-    RAISE NOTICE '000231 strip: % role(s) held a stored bit 36', stripped;
+    RAISE NOTICE '000231 strip: % role(s) held undefined permission bits', stripped;
 END $$;
