@@ -95,7 +95,7 @@ func concreteBits() []rbac.Permission {
 // concrete bit.
 func TestMFAMaskApplyPreservesEveryNonDangerousBit(t *testing.T) {
 	bits := concreteBits()
-	require.Len(t, bits, 34)
+	require.Len(t, bits, 35)
 	for i := 0; i < 2000; i++ {
 		raw := derivedRaw("I1", i)
 		if i%2 == 0 {
@@ -129,15 +129,15 @@ func TestMFAMaskApplyIsIdempotent(t *testing.T) {
 
 // U3. Pins both constants and their bit lists.
 func TestMFAMaskConstantsArePinned(t *testing.T) {
-	assert.Equal(t, rbac.Permission(0x4200419B), rbac.DangerousPermissions)
-	assert.Equal(t, rbac.Permission(0xE7FFFFFFF), rbac.ConcretePermissions)
+	assert.Equal(t, rbac.Permission(0x104200419B), rbac.DangerousPermissions)
+	assert.Equal(t, rbac.Permission(0x1E7FFFFFFF), rbac.ConcretePermissions)
 	var dangerousBits []int
 	for i := 0; i < 64; i++ {
 		if rbac.DangerousPermissions&(rbac.Permission(1)<<i) != 0 {
 			dangerousBits = append(dangerousBits, i)
 		}
 	}
-	assert.Equal(t, []int{0, 1, 3, 4, 7, 8, 14, 25, 30}, dangerousBits)
+	assert.Equal(t, []int{0, 1, 3, 4, 7, 8, 14, 25, 30, 36}, dangerousBits)
 	assert.Zero(t, rbac.ConcretePermissions&rbac.PermAdministrator, "bit 62 is never concrete")
 	assert.Equal(t, rbac.DangerousPermissions, rbac.DangerousPermissions&rbac.ConcretePermissions)
 	assert.Zero(t, rbac.DangerousPermissions&rbac.PermManageRolesAssign, "D6 keeps ManageRolesAssign out")

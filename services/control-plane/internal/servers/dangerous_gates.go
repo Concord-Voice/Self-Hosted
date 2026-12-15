@@ -28,6 +28,8 @@ import (
 // errMsgUpdateServerForbidden is UpdateServer's generic 403 body, unchanged.
 const errMsgUpdateServerForbidden = "insufficient permissions"
 
+var errOwnerOnlySetting = errors.New("owner only setting")
+
 // errUpdateServerForbidden is UpdateServer's ManageServer denial that no
 // inline factor would lift.
 var errUpdateServerForbidden = errors.New("servers: not permitted to update the server")
@@ -141,6 +143,18 @@ func (h *Handler) updateServerGated(
 		if err := h.authorizeManageServerTx(ctx, tx, in.serverID, in.userID); err != nil {
 			return err
 		}
+		if in.req.AllowRoleSubscriptionManagement != nil && g.OwnerID != in.userID {
+			var current bool
+			if err := tx.QueryRowContext(ctx,
+				`SELECT allow_role_subscription_management FROM servers WHERE id = $1`,
+				in.serverID,
+			).Scan(&current); err != nil {
+				return fmt.Errorf("read allow_role_subscription_management: %w", err)
+			}
+			if *in.req.AllowRoleSubscriptionManagement != current {
+				return errOwnerOnlySetting
+			}
+		}
 		var e *stepup.Error
 		outcome, e = mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
 			Verifier: h.mfaVerifier, ActorID: in.userID, Purpose: stepup.PurposeServerUpdate, Code: in.req.MFACode, Grace: grace,
@@ -160,7 +174,7 @@ func (h *Handler) updateServerGated(
 		err = tx.QueryRowContext(ctx, updateServerSQL, args...).Scan(
 			&result.server.Name, &result.server.IconURL, &result.server.BannerURL, &result.server.OwnerID,
 			&result.server.AllowEmbeddedContent, &result.server.CreatedAt, &result.server.UpdatedAt,
-			&tagText, &tagIcon, &tagColor,
+			&tagText, &tagIcon, &tagColor, &result.server.AllowRoleSubscriptionManagement,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return mfaenforce.ErrServerNotFound // unreachable under the gate's lock; answered as a vanished server
@@ -206,6 +220,13 @@ func (h *Handler) authorizeManageServerTx(ctx context.Context, tx *sql.Tx, serve
 func (h *Handler) respondUpdateServerError(c *gin.Context, err error) {
 	if errors.Is(err, errUpdateServerForbidden) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgUpdateServerForbidden})
+		return
+	}
+	if errors.Is(err, errOwnerOnlySetting) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Only the server owner can change this setting",
+			"code":  "owner_only_setting",
+		})
 		return
 	}
 	var tierErr *serverTagTierError

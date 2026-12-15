@@ -35,7 +35,12 @@ func NewServerCacheForInstance(redisClient *redis.Client, db *sql.DB, instanceTy
 	return &ServerCache{redis: redisClient, db: db, ttl: cacheTTL, instanceType: instanceType}
 }
 
-func (c *ServerCache) key(serverID string) string { return "ent:server:" + serverID }
+func (c *ServerCache) key(serverID string) string {
+	if canonicalID, ok := canonicalServerUUID(serverID); ok {
+		serverID = canonicalID
+	}
+	return "ent:server:" + serverID
+}
 
 // GetServerTier returns the server's tier, reading through to ResolveServerTier
 // on a cache miss and populating the cache. On a Redis error (other than a miss)
@@ -60,7 +65,10 @@ func (c *ServerCache) GetServerTier(ctx context.Context, serverID string) string
 		return ResolveServerTier(ctx, c.db, serverID)
 	}
 
-	tier := ResolveServerTier(ctx, c.db, serverID)
+	tier, dbErr := ResolveServerTierChecked(ctx, c.db, serverID)
+	if dbErr != nil {
+		return TierGroundspeed
+	}
 	if setErr := c.SetServerTier(ctx, serverID, tier); setErr != nil {
 		log.Printf("entitlements: server cache SetServerTier failed for server %q: %v", serverID, setErr)
 	}
@@ -69,6 +77,9 @@ func (c *ServerCache) GetServerTier(ctx context.Context, serverID string) string
 
 // SetServerTier stores the tier string with the cache TTL.
 func (c *ServerCache) SetServerTier(ctx context.Context, serverID, tier string) error {
+	if c == nil || c.redis == nil {
+		return nil
+	}
 	return c.redis.Set(ctx, c.key(serverID), tier, c.ttl).Err()
 }
 
@@ -134,18 +145,25 @@ func (c *ServerCache) resolveServerTiersFailClosed(ctx context.Context, ids []st
 }
 
 func (c *ServerCache) populateMisses(ctx context.Context, misses []string, res map[string]string) {
-	resolved := ResolveServerTiers(ctx, c.db, misses)
-	pipe := c.redis.Pipeline()
+	resolved, dbErr := ResolveServerTiersChecked(ctx, c.db, misses)
+	var pipe redis.Pipeliner
+	if dbErr == nil {
+		pipe = c.redis.Pipeline()
+	}
 	for _, id := range misses {
 		tier := resolved[id]
 		if tier == "" {
 			tier = TierGroundspeed
 		}
 		res[id] = tier
-		pipe.Set(ctx, c.key(id), tier, c.ttl)
+		if pipe != nil {
+			pipe.Set(ctx, c.key(id), tier, c.ttl)
+		}
 	}
-	if _, err := pipe.Exec(ctx); err != nil {
-		log.Printf("entitlements: server cache GetServerTiers pipeline Set failed (count=%d): %v", len(misses), err)
+	if pipe != nil {
+		if _, err := pipe.Exec(ctx); err != nil {
+			log.Printf("entitlements: server cache GetServerTiers pipeline Set failed (count=%d): %v", len(misses), err)
+		}
 	}
 }
 
@@ -178,5 +196,8 @@ func cachedStringAt(vals []any, idx int) (string, bool) {
 
 // Invalidate removes the cached tier (called on any server-subscription change).
 func (c *ServerCache) Invalidate(ctx context.Context, serverID string) error {
+	if c == nil || c.redis == nil {
+		return nil
+	}
 	return c.redis.Unlink(ctx, c.key(serverID)).Err()
 }

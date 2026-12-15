@@ -153,7 +153,7 @@ func TestPermissionNoBitOverlap(t *testing.T) {
 // its own expectation (#452).
 func TestChannelOverridablePermissions_PinsCatalog(t *testing.T) {
 	assert.Equal(t, Permission(0xE5D7FFE08), ChannelOverridablePermissions, "C")
-	assert.Equal(t, Permission(0x228001F7), ServerOnlyPermissions, "S")
+	assert.Equal(t, Permission(0x10228001F7), ServerOnlyPermissions, "S")
 	assert.Zero(t, ChannelOverridablePermissions&ServerOnlyPermissions, "C and S are disjoint")
 
 	// Every named permission except bit 62 is in exactly one of C and S, so a new
@@ -190,12 +190,22 @@ func TestChannelTypeCatalogs_PinLiterals(t *testing.T) {
 
 	assert.Equal(t, Permission(1<<30), PermManageChannelPermissions)
 	assert.Equal(t, "manage_channel_permissions", PermissionNames[PermManageChannelPermissions])
-	assert.Equal(t, Permission(0x4200419B), DangerousPermissions)
-	assert.Equal(t, Permission(0xE7FFFFFFF), ConcretePermissions)
-	assert.Equal(t, Permission(0xE7FFFFFFF), OwnerPermissions)
+	assert.Equal(t, Permission(0x104200419B), DangerousPermissions)
+	assert.Equal(t, Permission(0x1E7FFFFFFF), ConcretePermissions)
+	assert.Equal(t, Permission(0x1E7FFFFFFF), OwnerPermissions)
 
 	assert.Equal(t, VoiceChannelOverridablePermissions, OverridablePermissionsForChannelType("voice"))
 	for _, ct := range []string{"text", "bulletin", "", "unknown"} {
 		assert.Equal(t, TextChannelOverridablePermissions, OverridablePermissionsForChannelType(ct), "type %q fails closed to C_text", ct)
 	}
+}
+
+func TestCanManageServerSubscriptionSetup(t *testing.T) {
+	assert.True(t, CanManageServerSubscriptionSetup(true, false, 0))
+	assert.True(t, CanManageServerSubscriptionSetup(true, true, 0))
+	assert.False(t, CanManageServerSubscriptionSetup(false, false, PermManageSubscription))
+	assert.False(t, CanManageServerSubscriptionSetup(false, false, PermAdministrator))
+	assert.False(t, CanManageServerSubscriptionSetup(false, true, 0))
+	assert.True(t, CanManageServerSubscriptionSetup(false, true, PermManageSubscription))
+	assert.True(t, CanManageServerSubscriptionSetup(false, true, PermAdministrator))
 }
