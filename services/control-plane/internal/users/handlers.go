@@ -2261,7 +2261,7 @@ func rotateCredentialFamiliesTx(ctx context.Context, tx *sql.Tx, userID uuid.UUI
 // Lock order is users first (step-up lock + epoch rotation), then the domain
 // tables by migration age (user_preferences 000016 → saved_gifs 000055 →
 // friend_organization 000075 → presence_override_preferences 000084
-// → link_preview_policies 000231). Future writers follow this order (#2200 §5).
+// → link_preview_policies 000233). Future writers follow this order (#2200 §5).
 func (h *Handler) executePasswordChange(ctx context.Context, change passwordChangeExecution, fenceOp *credepoch.Op) (passwordChangeOutcome, error) {
 	var outcome passwordChangeOutcome
 	tx, err := h.db.BeginTx(ctx, nil)

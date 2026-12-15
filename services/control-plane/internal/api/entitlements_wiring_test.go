@@ -22,11 +22,17 @@ type recordedBroadcast struct {
 	msg    websocket.OutgoingMessage
 }
 
+type recordedServerBroadcast struct {
+	serverID uuid.UUID
+	msg      websocket.OutgoingMessage
+}
+
 // recordingBroadcaster satisfies entitlementBroadcaster and records calls so the
 // adapter's wire output can be asserted without a real WebSocket hub.
 type recordingBroadcaster struct {
-	disconnected []uuid.UUID
-	broadcasts   []recordedBroadcast
+	disconnected     []uuid.UUID
+	broadcasts       []recordedBroadcast
+	serverBroadcasts []recordedServerBroadcast
 }
 
 func (r *recordingBroadcaster) DisconnectUserContext(ctx context.Context, id uuid.UUID) bool {
@@ -43,6 +49,31 @@ func (r *recordingBroadcaster) BroadcastToUserContext(ctx context.Context, id uu
 	}
 	r.broadcasts = append(r.broadcasts, recordedBroadcast{userID: id, msg: msg})
 	return true
+}
+
+func (r *recordingBroadcaster) BroadcastToServerContext(ctx context.Context, serverID uuid.UUID, msg websocket.OutgoingMessage) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	r.serverBroadcasts = append(r.serverBroadcasts, recordedServerBroadcast{serverID: serverID, msg: msg})
+	return true
+}
+
+func TestEntitlementNotifier_BroadcastServerTierChangedContext(t *testing.T) {
+	rb := &recordingBroadcaster{}
+	n := NewEntitlementNotifier(rb, logger.New("test"))
+	sid := uuid.New()
+
+	ok := n.BroadcastServerTierChangedContext(context.Background(), sid, entitlements.TierGroundspeed, entitlements.TierMach2)
+	require.True(t, ok)
+	require.Len(t, rb.serverBroadcasts, 1)
+	assert.Equal(t, sid, rb.serverBroadcasts[0].serverID)
+	assert.Equal(t, "server_tier_changed", rb.serverBroadcasts[0].msg.Type)
+	assert.Equal(t, map[string]any{
+		"server_id":     sid.String(),
+		"tier":          entitlements.TierMach2,
+		"previous_tier": entitlements.TierGroundspeed,
+	}, rb.serverBroadcasts[0].msg.Data)
 }
 
 // TestEntitlementNotifier_BroadcastEntitlements locks the live-update wire
@@ -105,6 +136,12 @@ func (h *blockingEntitlementHub) wait(ctx context.Context) bool {
 	}
 }
 func (h *blockingEntitlementHub) BroadcastToUserContext(ctx context.Context, _ uuid.UUID, _ websocket.OutgoingMessage) bool {
+	if h.blockBroadcast {
+		return h.wait(ctx)
+	}
+	return ctx.Err() == nil
+}
+func (h *blockingEntitlementHub) BroadcastToServerContext(ctx context.Context, _ uuid.UUID, _ websocket.OutgoingMessage) bool {
 	if h.blockBroadcast {
 		return h.wait(ctx)
 	}

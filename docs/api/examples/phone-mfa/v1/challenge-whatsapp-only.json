@@ -1,0 +1,14 @@
+{
+  "mfa_required": true,
+  "mfa_challenge_token": "<signed-challenge>",
+  "methods": [
+    "totp",
+    "sms"
+  ],
+  "phone_mfa": {
+    "masked_destination": "+*******0123",
+    "routes": [
+      "whatsapp"
+    ]
+  }
+}
