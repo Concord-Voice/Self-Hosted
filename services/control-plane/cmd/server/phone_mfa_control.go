@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +17,10 @@ import (
 	_ "github.com/lib/pq" // registers the PostgreSQL driver for this local operator command
 )
 
-const phoneMFAControlTimeout = 10 * time.Second
+const (
+	phoneMFAControlTimeout    = 10 * time.Second
+	phoneMFAValidationFailure = "phone MFA validation failed"
+)
 
 func runPhoneMFAControl(args []string) int {
 	if len(args) == 0 {
@@ -45,15 +49,13 @@ func runPhoneMFAControl(args []string) int {
 }
 
 func runPhoneMFAValidation(args []string, lookup func(string) (string, bool)) int {
-	requireEnabled := false
-	if len(args) == 1 && args[0] == "--require-enabled" {
-		requireEnabled = true
-	} else if len(args) != 0 {
+	requireEnabled := slices.Equal(args, []string{"--require-enabled"})
+	if len(args) != 0 && !requireEnabled {
 		return phoneMFAControlUsage()
 	}
 	phone, err := config.LoadPhoneMFAValidationConfig(lookup, requireEnabled)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "phone MFA validation failed")
+		fmt.Fprintln(os.Stderr, phoneMFAValidationFailure)
 		return 1
 	}
 	if !phone.Enabled {
@@ -62,13 +64,13 @@ func runPhoneMFAValidation(args []string, lookup func(string) (string, bool)) in
 	}
 	version, err := phoneMFAKeyVersion(lookup)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "phone MFA validation failed")
+		fmt.Fprintln(os.Stderr, phoneMFAValidationFailure)
 		return 1
 	}
 	active, _ := lookup("MFA_ENCRYPTION_KEY")
 	retired, _ := lookup("MFA_ENCRYPTION_KEYS_RETIRED")
 	if _, err := mfa.ParseKeyring(active, version, retired); err != nil {
-		fmt.Fprintln(os.Stderr, "phone MFA validation failed")
+		fmt.Fprintln(os.Stderr, phoneMFAValidationFailure)
 		return 1
 	}
 	fmt.Println("phone MFA configuration valid")
@@ -114,22 +116,17 @@ func runPhoneMFAControlVerb(ctx context.Context, db *sql.DB, args []string) int 
 	default:
 		return phoneMFAControlUsage()
 	}
-	if err != nil {
-		if args[0] == "close" {
-			fmt.Fprintln(os.Stderr, "phone MFA dispatch closure unconfirmed")
-			if printPhoneMFAControlState(os.Stderr, state) != nil {
-				return 1
-			}
-			return 1
-		}
+	return reportPhoneMFAControl(args[0], state, err)
+}
+
+func reportPhoneMFAControl(verb string, state phonedispatch.State, err error) int {
+	if err != nil && verb != "close" {
 		fmt.Fprintln(os.Stderr, "phone MFA dispatch control refused")
 		return 1
 	}
-	if !state.Open && state.Pending != 0 {
+	if err != nil || (!state.Open && state.Pending != 0) {
 		fmt.Fprintln(os.Stderr, "phone MFA dispatch closure unconfirmed")
-		if printPhoneMFAControlState(os.Stderr, state) != nil {
-			return 1
-		}
+		_ = printPhoneMFAControlState(os.Stderr, state)
 		return 1
 	}
 	if printPhoneMFAControlState(os.Stdout, state) != nil {

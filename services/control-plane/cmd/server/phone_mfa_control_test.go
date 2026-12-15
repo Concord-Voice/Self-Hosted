@@ -95,3 +95,57 @@ func TestRunPhoneMFAControlVerbRejectsMalformedArguments(t *testing.T) {
 		})
 	}
 }
+
+func TestRunPhoneMFAControlOfflineValidationAndUsage(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("PHONE_MFA_ENABLED", "false")
+	for _, tc := range []struct {
+		args    []string
+		code    int
+		message string
+	}{
+		{nil, 64, "usage:"},
+		{[]string{"unknown"}, 64, "usage:"},
+		{[]string{"validate"}, 0, "phone MFA disabled"},
+		{[]string{"validate", "--require-enabled"}, 1, "phone MFA validation failed"},
+		{[]string{"status"}, 1, "database URL is required"},
+	} {
+		t.Run(strings.Join(tc.args, "-"), func(t *testing.T) {
+			code, out, diag := capturePhoneMFAControlOutput(t, func() int { return runPhoneMFAControl(tc.args) })
+			require.Equal(t, tc.code, code)
+			assert.Contains(t, out+diag, tc.message)
+		})
+	}
+}
+
+func TestRunPhoneMFAControlUnconfirmedStop(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	defer cleanup()
+	t.Setenv("DATABASE_URL", testdb.DatabaseURL())
+	code, out, diag := capturePhoneMFAControlOutput(t, func() int {
+		return runPhoneMFAControl([]string{"close"})
+	})
+	require.Equal(t, 0, code, diag)
+	require.Contains(t, out, "admission_open=false pending=0")
+
+	// Model a closed deployment with an unresolved sender from revision one.
+	_, err := db.ExecContext(t.Context(), "INSERT INTO phone_mfa_dispatch_permits(dispatch_id, revision) VALUES (gen_random_uuid(),1)")
+	require.NoError(t, err)
+	code, out, diag = capturePhoneMFAControlOutput(t, func() int {
+		return runPhoneMFAControl([]string{"status"})
+	})
+	assert.Equal(t, 1, code)
+	assert.Empty(t, out)
+	assert.Contains(t, diag, "closure unconfirmed")
+	assert.Contains(t, diag, "pending=1")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	code, out, diag = capturePhoneMFAControlOutput(t, func() int {
+		return runPhoneMFAControlVerb(ctx, db, []string{"close"})
+	})
+	assert.Equal(t, 1, code)
+	assert.Empty(t, out)
+	assert.Contains(t, diag, "closure unconfirmed")
+	assert.NotContains(t, diag, "pending=")
+}
