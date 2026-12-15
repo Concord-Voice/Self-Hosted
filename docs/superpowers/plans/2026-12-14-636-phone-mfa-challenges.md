@@ -2,7 +2,7 @@
 
 [Design](../specs/2026-12-14-636-phone-mfa-challenges-design.md) · [Self-Hosted #636](https://github.com/Concord-Voice/Self-Hosted/issues/636) · [Desktop #390](https://github.com/Concord-Voice/Desktop/issues/390)
 
-December 14, 2026 · Base `874dc19f` · Dynamic on-the-loop · Awaiting design approval.
+December 14, 2026 · Base `874dc19f` · Dynamic on-the-loop · Design approved on December 14, 2026.
 
 ## Work sequence
 
@@ -38,7 +38,7 @@ Run formatting, normal repository lint, build, integration and coverage checks, 
 
 ## Review and delivery
 
-- [ ] Approve the field names, exhaustion semantics and opt-in partial response before implementation.
+- [x] Approve the field names, exhaustion semantics and opt-in partial response before implementation.
 - [ ] Verify each design criterion on the tested revision. Obtain independent security review locally and on the PR head. Include code, scope, documentation and applicable specialist review. Hold any unmet review requirement.
 - [ ] Check CI and bot reviews. Present the review outcome and obtain a separate merge decision.
 - [ ] Record the merged server revision and fixtures on the Desktop handoff. Exercise the paired client and server in isolation before accepting Desktop #390. Record the Hosted import and pilot independently. No deployment is part of this branch.

@@ -525,7 +525,7 @@ func TestIssueMFAChallenge_NotEnrolled_ReturnsMFAEnabledFalse(t *testing.T) {
 	recorder := &adapterSecurityEventRecorder{}
 	h.SetSecurityEvents(recorder)
 
-	tok, methods, recoveryOnly, webauthn, mfaEnabled, err := h.IssueMFAChallenge(
+	tok, methods, recoveryOnly, webauthn, phone, mfaEnabled, err := h.IssueMFAChallenge(
 		context.Background(), uuid.New().String(),
 	)
 	require.NoError(t, err)
@@ -534,6 +534,7 @@ func TestIssueMFAChallenge_NotEnrolled_ReturnsMFAEnabledFalse(t *testing.T) {
 	assert.Empty(t, methods)
 	assert.Empty(t, recoveryOnly)
 	assert.Nil(t, webauthn)
+	assert.Nil(t, phone)
 	assert.Empty(t, recorder.events, "a no-MFA SSO path must not emit challenge_required")
 }
 
@@ -544,7 +545,7 @@ func TestIssueMFAChallenge_RecoveryOnlyMethodsFallThrough(t *testing.T) {
 	recorder := &adapterSecurityEventRecorder{}
 	h.SetSecurityEvents(recorder)
 
-	token, methods, recoveryOnly, webauthn, mfaEnabled, err := h.IssueMFAChallenge(context.Background(), uuid.NewString())
+	token, methods, recoveryOnly, webauthn, phone, mfaEnabled, err := h.IssueMFAChallenge(context.Background(), uuid.NewString())
 
 	require.NoError(t, err)
 	assert.False(t, mfaEnabled, "recovery-only factors must not produce an unanswerable SSO MFA challenge")
@@ -552,6 +553,7 @@ func TestIssueMFAChallenge_RecoveryOnlyMethodsFallThrough(t *testing.T) {
 	assert.Empty(t, methods)
 	assert.Empty(t, recoveryOnly)
 	assert.Nil(t, webauthn)
+	assert.Nil(t, phone)
 	assert.Equal(t, 1, checker.LoginMethodsCalls)
 	assert.Zero(t, checker.EnabledMethodsCalls, "recovery-only factors must stop before optional enabled-method lookup")
 	assert.Zero(t, checker.GenerateChallengeCalls)
@@ -566,7 +568,7 @@ func TestIssueMFAChallenge_LoginMethodsLookupErrorFailsClosed(t *testing.T) {
 	}
 	h.SetMFAChecker(checker)
 
-	_, _, _, _, mfaEnabled, err := h.IssueMFAChallenge(context.Background(), uuid.NewString())
+	_, _, _, _, _, mfaEnabled, err := h.IssueMFAChallenge(context.Background(), uuid.NewString())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "get login methods")
@@ -584,7 +586,7 @@ func TestIssueMFAChallenge_EnabledMethodsLookupErrorFailsClosed(t *testing.T) {
 	recorder := &adapterSecurityEventRecorder{}
 	h.SetSecurityEvents(recorder)
 
-	token, methods, recoveryOnly, webauthn, mfaEnabled, err := h.IssueMFAChallenge(
+	token, methods, recoveryOnly, webauthn, phone, mfaEnabled, err := h.IssueMFAChallenge(
 		context.Background(), uuid.NewString(),
 	)
 
@@ -594,6 +596,7 @@ func TestIssueMFAChallenge_EnabledMethodsLookupErrorFailsClosed(t *testing.T) {
 	assert.Empty(t, methods)
 	assert.Empty(t, recoveryOnly)
 	assert.Nil(t, webauthn)
+	assert.Nil(t, phone)
 	assert.False(t, mfaEnabled, "a lookup error must not be reported as a direct-mint no-MFA outcome")
 	assert.Empty(t, recorder.events)
 }
@@ -617,7 +620,7 @@ func TestIssueMFAChallenge_TOTPEnrolled_HydratesMethods(t *testing.T) {
 	// credential epoch to stamp into the challenge, and fails closed if absent.
 	userID := insertAdapterUser(t, rig, "mfachallenge@test.concord.chat", "mfachallengeuser", "Test-Password-1!")
 
-	tok, methods, recoveryOnly, webauthn, mfaEnabled, err := rig.Handler.IssueMFAChallenge(
+	tok, methods, recoveryOnly, webauthn, phone, mfaEnabled, err := rig.Handler.IssueMFAChallenge(
 		context.Background(), userID,
 	)
 	require.NoError(t, err)
@@ -627,6 +630,7 @@ func TestIssueMFAChallenge_TOTPEnrolled_HydratesMethods(t *testing.T) {
 	assert.Equal(t, []string{"backup_code"}, recoveryOnly,
 		"backup_code is enrolled but excluded from login methods → recovery-only")
 	assert.Nil(t, webauthn, "no webauthn in loginMethods ⇒ options not populated")
+	assert.Nil(t, phone, "a non-phone challenge omits the phone offer")
 	assert.Equal(t, securityevent.AuthSSO, checker.GenerateChallengeMethod)
 	assert.Equal(t, []securityevent.Event{{
 		EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess,
@@ -653,7 +657,7 @@ func TestIssueMFAChallenge_GenerateError_PropagatesError(t *testing.T) {
 	// test would assert on the wrong error.
 	userID := insertAdapterUser(t, rig, "mfachallengeerr@test.concord.chat", "mfachallengeerruser", "Test-Password-1!")
 
-	_, _, _, _, _, err := rig.Handler.IssueMFAChallenge(
+	_, _, _, _, _, _, err := rig.Handler.IssueMFAChallenge(
 		context.Background(), userID,
 	)
 	require.Error(t, err)
@@ -677,7 +681,7 @@ func TestIssueMFAChallenge_EpochReadFailure_PropagatesError(t *testing.T) {
 	// No users row seeded — readCredentialEpoch's SELECT returns no rows.
 	missing := uuid.New().String()
 
-	_, _, _, _, _, err := rig.Handler.IssueMFAChallenge(context.Background(), missing)
+	_, _, _, _, _, _, err := rig.Handler.IssueMFAChallenge(context.Background(), missing)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "read credential epoch",
 		"an epoch-read failure must fail closed, never stamp an empty epoch")

@@ -370,11 +370,15 @@ func (p *PhoneOperations) recordSend(ctx context.Context, d phoneDispatch, chann
 		}
 		return PhoneOperation{}, ErrPhoneMFAUncertain
 	}
-	var retry time.Time
+	var (
+		retry time.Time
+		sends int
+	)
 	err = tx.QueryRowContext(ctx, `UPDATE phone_mfa_operations SET state='pending',dispatch_state='completed',
 		next_send_at=clock_timestamp()+$4*interval '1 second',updated_at=clock_timestamp()
 		WHERE operation_id=$1 AND dispatch_generation=$2 AND provider_generation=$3 AND state='issuing'
-			AND dispatch_state='in_flight' AND expires_at>clock_timestamp() RETURNING next_send_at`, d.id, d.nonce, p.generationID, int(phoneOperationCooldown.Seconds())).Scan(&retry)
+			AND dispatch_state='in_flight' AND expires_at>clock_timestamp()
+		RETURNING next_send_at, send_attempts`, d.id, d.nonce, p.generationID, int(phoneOperationCooldown.Seconds())).Scan(&retry, &sends)
 	if err != nil {
 		return PhoneOperation{}, phoneLookupErr(err)
 	}
@@ -388,5 +392,12 @@ func (p *PhoneOperations) recordSend(ctx context.Context, d phoneDispatch, chann
 	if err = tx.Commit(); err != nil {
 		return PhoneOperation{}, err
 	}
-	return PhoneOperation{ID: d.id, ExpiresAt: d.expires, RetryAfter: retry, MaskedPhone: phoneMaskE164(d.phone), Route: d.route}, nil
+	return PhoneOperation{
+		ID:              d.id,
+		ExpiresAt:       d.expires,
+		RetryAfter:      retry,
+		MaskedPhone:     phoneMaskE164(d.phone),
+		Route:           d.route,
+		ResendExhausted: sends >= phoneOperationMaxSends || !retry.Before(d.expires),
+	}, nil
 }

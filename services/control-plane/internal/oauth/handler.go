@@ -76,11 +76,12 @@ type AuthAdapter interface {
 	//   - methods: login-eligible methods (e.g. ["totp","webauthn"]) — drives modal layout
 	//   - recoveryOnlyMethods: methods present but disqualified for login (e.g. backup_code)
 	//   - webauthnOptions: PublicKeyCredentialRequestOptions when "webauthn" is in methods, else nil
+	//   - phoneOffer: account-specific masked delivery choices when "sms" is in methods, else nil
 	//   - mfaEnabled: false when the user has no MFA enrolled — caller must skip the
 	//     challenge step and issue tokens directly. The password path checks IsEnabled
 	//     before calling handleMFAChallenge; the SSO path's only entry point is here, so
 	//     surfacing it on this method keeps behavior parallel.
-	IssueMFAChallenge(ctx context.Context, userID string) (challengeToken string, methods []string, recoveryOnlyMethods []string, webauthnOptions interface{}, mfaEnabled bool, err error)
+	IssueMFAChallenge(ctx context.Context, userID string) (challengeToken string, methods []string, recoveryOnlyMethods []string, webauthnOptions interface{}, phoneOffer *auth.PhoneMFAOffer, mfaEnabled bool, err error)
 	// ChallengeDefaultMethod is the advisory default_method for an MFA
 	// challenge offering these methods, or "" to omit the field (MFA picker
 	// spec §2). It never fails a challenge; the adapter logs a failed read.
@@ -770,7 +771,7 @@ func (h *Handler) respondExistingSSO(c *gin.Context, info *UserInfo) {
 		// case — the SSO link itself is the second factor, the trust flag
 		// merely signals "MFA when available", and falling through here would
 		// deadlock the user with a challenge they cannot complete.
-		challenge, methods, recoveryOnly, webauthnOptions, mfaEnabled, err := h.deps.AuthHandler.IssueMFAChallenge(ctx, userID)
+		challenge, methods, recoveryOnly, webauthnOptions, phoneOffer, mfaEnabled, err := h.deps.AuthHandler.IssueMFAChallenge(ctx, userID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error_code": "mfa_challenge_failed"})
 			return
@@ -800,6 +801,9 @@ func (h *Handler) respondExistingSSO(c *gin.Context, info *UserInfo) {
 		}
 		if webauthnOptions != nil {
 			resp["webauthn_options"] = webauthnOptions
+		}
+		if phoneOffer != nil {
+			resp["phone_mfa"] = phoneOffer
 		}
 		if method := h.deps.AuthHandler.ChallengeDefaultMethod(ctx, userID, methods); method != "" {
 			resp["default_method"] = method
@@ -1177,6 +1181,9 @@ func (h *Handler) CompleteLink(c *gin.Context) {
 		}
 		if challenge.WebAuthnOptions != nil {
 			body["webauthn_options"] = challenge.WebAuthnOptions
+		}
+		if challenge.Phone != nil {
+			body["phone_mfa"] = challenge.Phone
 		}
 		c.JSON(http.StatusOK, body)
 		return

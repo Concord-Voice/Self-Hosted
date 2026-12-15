@@ -2156,10 +2156,11 @@ func (h *Handler) deleteWebAuthnTx(c *gin.Context, tx *sql.Tx, userID, credentia
 
 // verifyRequest holds the parsed MFA verify request body.
 type verifyRequest struct {
-	ChallengeToken string          `json:"mfa_challenge_token" binding:"required"`
-	Method         string          `json:"method" binding:"required"` // "totp", "backup_code", "webauthn"
-	Code           string          `json:"code"`                      // for totp/backup_code
-	Assertion      json.RawMessage `json:"assertion"`                 // for webauthn
+	IncludeRemainingMethods bool            `json:"include_remaining_methods"`
+	ChallengeToken          string          `json:"mfa_challenge_token" binding:"required"`
+	Method                  string          `json:"method" binding:"required"` // "totp", "backup_code", "webauthn"
+	Code                    string          `json:"code"`                      // for totp/backup_code
+	Assertion               json.RawMessage `json:"assertion"`                 // for webauthn
 }
 
 // Verify validates an MFA challenge (TOTP, backup code, or WebAuthn).
@@ -2196,7 +2197,7 @@ func (h *Handler) Verify(c *gin.Context) {
 		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, state.lockoutKey, state.attempt)
 		return
 	}
-	if purpose == PurposeRecoveryChallenge && h.finishRecoveryInlineProof(ctx, c, claims, matchedMethod) {
+	if purpose == PurposeRecoveryChallenge && h.finishRecoveryInlineProof(ctx, c, claims, matchedMethod, req.IncludeRemainingMethods) {
 		return
 	}
 
@@ -2282,7 +2283,7 @@ func (s verifyChallengeState) rejectsSignInMethod(requested, matched string) boo
 	return s.purpose != PurposeRecoveryChallenge && containsStr(s.restricted, answeredFactor(requested, matched))
 }
 
-func (h *Handler) finishRecoveryInlineProof(ctx context.Context, c *gin.Context, claims *ChallengeClaims, matchedMethod string) bool {
+func (h *Handler) finishRecoveryInlineProof(ctx context.Context, c *gin.Context, claims *ChallengeClaims, matchedMethod string, includeRemaining bool) bool {
 	staged, ready, err := h.stageRecoveryInlineProof(ctx, claims.UserID, claims.ID, recoveryFactor(matchedMethod))
 	if err != nil {
 		h.verifyDependencyFailed(c, claims.UserID, err)
@@ -2292,7 +2293,8 @@ func (h *Handler) finishRecoveryInlineProof(ctx context.Context, c *gin.Context,
 		return false
 	}
 	if !ready {
-		c.JSON(http.StatusOK, gin.H{"verified": true, "purpose": string(PurposeRecoveryChallenge), "mfa_required": true})
+		// Staging an inline alternative satisfies that entire group.
+		h.writePartialRecovery(ctx, c, claims, includeRemaining, []string{"sms"})
 		return true
 	}
 	h.finishCompoundRecovery(c, claims, matchedMethod)
