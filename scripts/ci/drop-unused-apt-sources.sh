@@ -6,7 +6,6 @@
 set -euo pipefail
 
 dir=${1:-/etc/apt/sources.list.d}
-[[ -d $dir ]] || exit 0
 mapfile -t unused < <(grep -lsF 'packages.microsoft.com' -- "$dir"/* || true)
 (( ${#unused[@]} == 0 )) && exit 0
 printf 'removing unused apt source: %s\n' "${unused[@]}"
