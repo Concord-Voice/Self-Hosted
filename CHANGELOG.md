@@ -46,6 +46,10 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 
 - **Admin:** The operations-metrics reader's login is now enabled, renewed hourly, ended and disabled through owner-defined database functions, so the control plane needs no role-change rights. The reader's login now expires after one day unless renewed ([#220](https://github.com/Concord-Voice/Self-Hosted/issues/220)).
 
+### Changed
+
+- **Self-host:** `concord-selfhost authority init` and `upgrade` no longer grant `enroll_existing` in the authority's delegation scope, which moves accounts made before the authority onto an account root. A later release grants it once the client-side safeguards it needs ship. `authority renew` now drops any scope value that the release no longer grants and never adds one. If you set up an authority on 0.4.x, run `concord-selfhost authority renew` once to remove the op.
+
 ## [0.4.1] - 2026-12-12
 
 Channel management can now be delegated on a single channel, and Administrator now holds every permission when editing roles. A voice channel's chat now uses its voice channel's permissions, so a member who cannot see the voice channel can no longer read the chat or get its key. The media plane uses the patched tar 8, and the service images get patched busybox and OpenSSL. When failed payments end a subscription, invoices billed after the first unpaid one are voided, and a past-due subscriber who cancels within 7 days of the first failed payment owes nothing.
