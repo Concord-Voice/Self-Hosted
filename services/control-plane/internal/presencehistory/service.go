@@ -209,8 +209,7 @@ func (s *Service) RecordCustomTextTransition(
 	ctx context.Context,
 	tx *sql.Tx,
 	userID uuid.UUID,
-	before CustomTextState,
-	after CustomTextState,
+	before, after CustomTextState,
 ) error {
 	if s == nil || s.repository == nil {
 		return errors.New("activity history recorder unavailable")
@@ -501,8 +500,7 @@ func updateRetention(
 	ctx context.Context,
 	tx *sql.Tx,
 	userID uuid.UUID,
-	current int16,
-	next int16,
+	current, next int16,
 	reconsentRequired bool,
 ) error {
 	if reconsentRequired && next > current {

@@ -725,8 +725,7 @@ func hasExactOpsMetricsReaderSettings(settings []string) bool {
 func verifyOpsMetricsReaderDatabaseIsolation(
 	ctx context.Context,
 	adminDB *sql.DB,
-	readerURL string,
-	targetDatabase string,
+	readerURL, targetDatabase string,
 ) error {
 	parsed, err := url.Parse(readerURL)
 	if err != nil {
