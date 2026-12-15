@@ -2,9 +2,7 @@ package database
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
@@ -78,16 +76,19 @@ func OpenOpsMetricsReaderConnection(ctx context.Context, adminDB *sql.DB, databa
 		return nil, err
 	}
 
-	password, err := generateOpsMetricsReaderPassword()
+	// Check the URL with a fixed placeholder before any credential exists, so
+	// a malformed URL never leaves an enabled reader behind.
+	if _, err := buildOpsMetricsReaderURL(databaseURL, opsMetricsReaderURLPlaceholder, roleState.name); err != nil {
+		return nil, errors.New("build operations metrics reader connection")
+	}
+	password, err := activateOpsMetricsReaderLogin(ctx, adminDB, roleState.name)
 	if err != nil {
-		return nil, errors.New("generate operations metrics reader credential")
+		return nil, err
 	}
 	readerURL, err := buildOpsMetricsReaderURL(databaseURL, password, roleState.name)
 	if err != nil {
-		return nil, errors.New("build operations metrics reader connection")
-	}
-	if err := activateOpsMetricsReaderLogin(ctx, adminDB, roleState.name, password); err != nil {
-		return nil, err
+		return nil, reconcileOpsMetricsReaderLoginAfterFailure(adminDB, roleState.name,
+			errors.New("build operations metrics reader connection"))
 	}
 	if err := verifyOpsMetricsReaderDatabaseIsolation(ctx, adminDB, readerURL, roleState.databaseName); err != nil {
 		return nil, reconcileOpsMetricsReaderLoginAfterFailure(adminDB, roleState.name, err)
@@ -254,12 +255,14 @@ func disableOpsMetricsReaderLogin(ctx context.Context, adminDB *sql.DB, roleName
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// PostgreSQL utility statements do not accept identifier parameters. The role
-	// name is database-derived, pattern-validated above, and identifier-quoted.
-	//nolint:gosec // The only dynamic value is a validated, quoted role identifier.
-	disableSQL := `ALTER ROLE ` + pq.QuoteIdentifier(roleName) + ` NOLOGIN PASSWORD NULL`
-	if _, err := tx.ExecContext(ctx, disableSQL); err != nil {
-		return rollbackOpsMetricsReaderTransaction(tx, fmt.Errorf("disable operations metrics reader login: %w", err))
+	// The runtime role cannot alter roles: an owner-owned wrapper that takes no
+	// input sets NOLOGIN PASSWORD NULL on this database's reader and names it.
+	var disabled string
+	if err := tx.QueryRowContext(ctx, `SELECT public.concord_rt_ops_reader_disable()`).Scan(&disabled); err != nil {
+		return rollbackOpsMetricsReaderTransaction(tx, opsMetricsWrapperError("disable operations metrics reader login", err))
+	}
+	if disabled != roleName {
+		return rollbackOpsMetricsReaderTransaction(tx, errors.New("operations metrics reader disable named another role"))
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit operations metrics reader disable transaction: %w", err)
@@ -270,12 +273,53 @@ func disableOpsMetricsReaderLogin(ctx context.Context, adminDB *sql.DB, roleName
 	return nil
 }
 
-func generateOpsMetricsReaderPassword() (string, error) {
-	credential := make([]byte, 32)
-	if _, err := rand.Read(credential); err != nil {
-		return "", err
+// opsMetricsReaderURLPlaceholder stands in for the reader credential while
+// the URL is checked, before the credential exists.
+const opsMetricsReaderURLPlaceholder = "reader-credential-placeholder"
+
+// opsMetricsReaderSecretPattern is the shape concord_rt_ops_reader_enable()
+// returns: 96 lower-case hex characters.
+var opsMetricsReaderSecretPattern = regexp.MustCompile(`^[0-9a-f]{96}$`)
+
+func validOpsMetricsReaderSecret(secret string) bool {
+	return opsMetricsReaderSecretPattern.MatchString(secret)
+}
+
+// ErrOpsMetricsReaderRenew is the only error RenewOpsMetricsReaderLogin
+// returns. It never wraps the driver error.
+var ErrOpsMetricsReaderRenew = errors.New("renew operations metrics reader login")
+
+// RenewOpsMetricsReaderLogin moves the reader credential's expiry to one day
+// from now through the owner wrapper. The wrapper refuses a reader that
+// cannot log in, so a renewal never revives a disabled credential.
+func RenewOpsMetricsReaderLogin(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return ErrOpsMetricsReaderRenew
 	}
-	return base64.RawURLEncoding.EncodeToString(credential), nil
+	if _, err := db.ExecContext(ctx, `SELECT public.concord_rt_ops_reader_renew()`); err != nil {
+		return ErrOpsMetricsReaderRenew
+	}
+	return nil
+}
+
+// opsMetricsReaderPasswordIsNull reports through the owner wrapper whether
+// the reader has no password. The runtime role cannot read pg_authid.
+func opsMetricsReaderPasswordIsNull(ctx context.Context, db *sql.DB) (bool, error) {
+	var isNull bool
+	if err := db.QueryRowContext(ctx, `SELECT public.concord_rt_ops_reader_password_is_null()`).Scan(&isNull); err != nil {
+		return false, opsMetricsWrapperError("read operations metrics reader password state", err)
+	}
+	return isNull, nil
+}
+
+// opsMetricsWrapperError maps a wrapper failure to a fixed reason. It never
+// wraps the driver error, whose context can carry the statement.
+func opsMetricsWrapperError(operation string, err error) error {
+	var postgresErr *pq.Error
+	if errors.As(err, &postgresErr) && (postgresErr.Code == "55000" || postgresErr.Code == "42501") {
+		return errors.New(operation + ": wrapper_refused")
+	}
+	return errors.New(operation + ": database_unavailable")
 }
 
 func buildOpsMetricsReaderURL(databaseURL, password, roleName string) (string, error) {
@@ -362,15 +406,17 @@ func isAllowedOpsMetricsReaderChannelBinding(value string) bool {
 	}
 }
 
-func activateOpsMetricsReaderLogin(ctx context.Context, adminDB *sql.DB, roleName, password string) error {
-	if adminDB == nil || !opsMetricsReaderRoleNamePattern.MatchString(roleName) || password == "" {
-		return errors.New("operations metrics reader activation configuration is invalid")
+// activateOpsMetricsReaderLogin mints the reader credential through the owner
+// wrapper and returns it. The credential expires one day after it is minted.
+func activateOpsMetricsReaderLogin(ctx context.Context, adminDB *sql.DB, roleName string) (string, error) {
+	if adminDB == nil || !opsMetricsReaderRoleNamePattern.MatchString(roleName) {
+		return "", errors.New("operations metrics reader activation configuration is invalid")
 	}
 	// Rotation is two-phase. First revoke the old credential and drain every
 	// cluster-wide session; only then publish the replacement credential. A
 	// failed rotation therefore leaves the role NOLOGIN.
 	if err := disableOpsMetricsReaderLogin(ctx, adminDB, roleName); err != nil {
-		return reconcileOpsMetricsReaderLoginAfterFailure(
+		return "", reconcileOpsMetricsReaderLoginAfterFailure(
 			adminDB,
 			roleName,
 			fmt.Errorf("prepare operations metrics reader activation: %w", err),
@@ -378,7 +424,7 @@ func activateOpsMetricsReaderLogin(ctx context.Context, adminDB *sql.DB, roleNam
 	}
 	tx, err := adminDB.BeginTx(ctx, nil)
 	if err != nil {
-		return reconcileOpsMetricsReaderLoginAfterFailure(
+		return "", reconcileOpsMetricsReaderLoginAfterFailure(
 			adminDB,
 			roleName,
 			fmt.Errorf("begin operations metrics reader activation transaction: %w", err),
@@ -389,32 +435,25 @@ func activateOpsMetricsReaderLogin(ctx context.Context, adminDB *sql.DB, roleNam
 		return reconcileOpsMetricsReaderLoginAfterFailure(adminDB, roleName, operationErr)
 	}
 
-	for _, statement := range []string{
-		`SET LOCAL log_statement = 'none'`,
-		`SET LOCAL log_min_error_statement = 'panic'`,
-		`SET LOCAL log_min_duration_statement = -1`,
-		`SET LOCAL log_parameter_max_length = 0`,
-	} {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			return failActivation(rollbackOpsMetricsReaderTransaction(
-				tx,
-				fmt.Errorf("suppress operations metrics reader credential logging: %w", err),
-			))
-		}
-	}
-
-	// PostgreSQL utility statements do not accept bind parameters. The password
-	// is Base64URL generated above and quoted as a SQL literal; the database-
-	// derived role name is pattern-validated and identifier-quoted.
-	//nolint:gosec // Both dynamic values are constrained and encoded for their SQL positions.
-	activationSQL := `ALTER ROLE ` + pq.QuoteIdentifier(roleName) + ` LOGIN PASSWORD ` + pq.QuoteLiteral(password) + ` VALID UNTIL 'infinity'`
-	if _, err := tx.ExecContext(ctx, activationSQL); err != nil {
-		return failActivation(rollbackOpsMetricsReaderTransaction(
+	// The wrapper generates the credential inside the database, so no statement
+	// carries it and no log setting needs to change.
+	var secret string
+	if err := tx.QueryRowContext(ctx, `SELECT public.concord_rt_ops_reader_enable()`).Scan(&secret); err != nil {
+		return "", failActivation(rollbackOpsMetricsReaderTransaction(
 			tx,
 			errors.New("activate operations metrics reader login"),
 		))
 	}
-	return finishOpsMetricsReaderActivation(tx.Commit, failActivation)
+	if !validOpsMetricsReaderSecret(secret) {
+		return "", failActivation(rollbackOpsMetricsReaderTransaction(
+			tx,
+			errors.New("operations metrics reader credential is malformed"),
+		))
+	}
+	if err := finishOpsMetricsReaderActivation(tx.Commit, failActivation); err != nil {
+		return "", err
+	}
+	return secret, nil
 }
 
 func finishOpsMetricsReaderActivation(commit func() error, cleanup func(error) error) error {
@@ -445,19 +484,8 @@ func terminateOpsMetricsReaderSessions(ctx context.Context, adminDB *sql.DB, rol
 
 	zeroObservations := 0
 	for {
-		var attempted int
-		if err := adminDB.QueryRowContext(ctx, `
-			SELECT count(*)
-			FROM (
-				SELECT pg_terminate_backend(pid)
-				FROM pg_stat_activity
-				WHERE usename = $1
-				  AND pid <> pg_backend_pid()
-			) AS termination_attempts
-		`, roleName).Scan(&attempted); err != nil {
-			return fmt.Errorf("terminate stale operations metrics reader sessions: %w", err)
-		}
-
+		// Count first: with no reader session there is nothing to end, and a
+		// caller without EXECUTE on the wrapper can still confirm the drain.
 		var remaining int
 		if err := adminDB.QueryRowContext(ctx, `
 			SELECT count(*)
@@ -474,6 +502,12 @@ func terminateOpsMetricsReaderSessions(ctx context.Context, adminDB *sql.DB, rol
 			}
 		} else {
 			zeroObservations = 0
+			var attempted int
+			if err := adminDB.QueryRowContext(ctx,
+				`SELECT public.concord_rt_ops_reader_terminate()`,
+			).Scan(&attempted); err != nil {
+				return opsMetricsWrapperError("terminate stale operations metrics reader sessions", err)
+			}
 		}
 
 		timer := time.NewTimer(opsMetricsReaderDrainPollInterval)
@@ -525,12 +559,7 @@ func verifyOpsMetricsReaderProvisioning(
 				WHERE setrole = $2::oid
 				  AND setdatabase <> 0
 			),
-			EXISTS (
-				SELECT 1
-				FROM pg_authid
-				WHERE oid = $2::oid
-				  AND rolpassword IS NULL
-			),
+			public.concord_rt_ops_reader_password_is_null(),
 			has_database_privilege($1, current_database(), 'CONNECT'),
 			NOT has_database_privilege($1, current_database(), 'CREATE')
 				AND NOT has_database_privilege($1, current_database(), 'TEMPORARY'),

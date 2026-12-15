@@ -7,8 +7,8 @@
 #
 # Scoped bypass: the `commit-commands:clean_gone` skill needs to issue
 # `git branch -D` to clean up [gone] branches. A per-invocation env-var prefix
-# opts out of the block for `git branch -D` ONLY. See .claude/hooks/README.md
-# "Scoped bypass channels" for the discipline.
+# opts out of the block for `git branch -D` ONLY. See plugins/guardrails/hooks/README.md
+# in Agentic-Dev-Tooling, "Scoped bypass channels", for the discipline.
 
 set -o pipefail
 
@@ -119,11 +119,9 @@ fi
 
 if echo "$COMMAND" | grep -qE '(DROP\s+(TABLE|DATABASE|INDEX)|TRUNCATE\s|DELETE\s+FROM|git\s+branch\s+-D|git\s+stash\s+drop|git\s+reflog\s+expire|pkill|killall)'; then
     echo "BLOCKED: Potentially destructive command detected: $COMMAND" >&2
-    # If the command matches the bare `git branch -D` pattern, hint at the
-    # scoped-bypass channel for users running bulk cleanup intentionally.
+    # The model reads this text, so it names the safe path and never the bypass.
     if echo "$COMMAND" | grep -qE 'git\s+branch\s+-D'; then
-        echo "HINT: For bulk cleanup of [gone] branches, use commit-commands:clean_gone" >&2
-        echo "      or prepend 'env CLAUDE_HOOK_ALLOW_BRANCH_DELETE=1 ' per .claude/hooks/README.md" >&2
+        echo "HINT: for bulk cleanup of [gone] branches use commit-commands:clean_gone; a deliberate delete needs the user's approval." >&2
     fi
     exit 2
 fi

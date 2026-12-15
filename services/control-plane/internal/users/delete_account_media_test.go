@@ -162,20 +162,20 @@ func TestDeleteAccountTier1ObligationsAreAtomicWithErasure(t *testing.T) {
 			RAISE EXCEPTION 'tier1 obligation atomicity sentinel';
 		END;
 		$fn$ LANGUAGE plpgsql`
-	_, err := ts.DB.Exec(createFunction)
+	_, err := testhelpers.AdminDB(t).Exec(createFunction)
 	require.NoError(t, err)
 	createTrigger := `
 		CREATE TRIGGER tier1_obligation_atomicity_trg
 		BEFORE DELETE ON users
 		FOR EACH ROW
 		EXECUTE FUNCTION tier1_obligation_atomicity_fn()`
-	_, err = ts.DB.Exec(createTrigger)
+	_, err = testhelpers.AdminDB(t).Exec(createTrigger)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS tier1_obligation_atomicity_trg ON users`); err != nil {
+		if _, err := testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS tier1_obligation_atomicity_trg ON users`); err != nil {
 			t.Errorf("drop target-scoped trigger: %v", err)
 		}
-		if _, err := ts.DB.Exec(`DROP FUNCTION IF EXISTS tier1_obligation_atomicity_fn()`); err != nil {
+		if _, err := testhelpers.AdminDB(t).Exec(`DROP FUNCTION IF EXISTS tier1_obligation_atomicity_fn()`); err != nil {
 			t.Errorf("drop target-scoped trigger function: %v", err)
 		}
 	})

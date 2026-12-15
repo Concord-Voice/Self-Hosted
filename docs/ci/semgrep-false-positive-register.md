@@ -1,6 +1,6 @@
 # Semgrep False Positive Register
 
-> **Split from the Concord-Voice-Alpha register at the repo split (Alpha @771eb3c).** The Legacy section keeps the 10 entries that concern code now in this repo, as decided in Alpha. New decisions for this repo go under Post-migration.
+> **Split from the pre-split repository's register at the repo split (@771eb3c).** The Legacy section keeps the 10 entries that concern code now in this repo, as decided in Alpha. New decisions for this repo go under Post-migration.
 
 | Field          | Value      |
 |----------------|------------|
@@ -34,7 +34,7 @@ Bare `# nosemgrep` (no rule ID) is too broad — it suppresses ALL rules at that
 
 The annotation must appear on the line **immediately above** the finding, or as an inline suffix on the same line. Intervening comment lines break the proximity heuristic.
 
-## Legacy (Concord-Voice-Alpha, before the repo split)
+## Legacy (before the repo split)
 
 ### Section 1 — Rule-Calibration Notes
 

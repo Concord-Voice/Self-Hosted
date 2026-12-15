@@ -129,19 +129,41 @@ POST /api/v1/auth/mfa/phone/send
 {"mfa_challenge_token":"<signed-challenge>","route":"text"}
 
 202 Accepted
-{"sent":true}
+{"sent":true,"retry_after":"2026-12-14T12:00:30Z","expires_at":"2026-12-14T12:05:00Z","resend_exhausted":false}
 
 POST /api/v1/auth/mfa/verify
 {"mfa_challenge_token":"<signed-challenge>","method":"sms","code":"<code>"}
 ```
 
-The send response deliberately does not disclose a destination, enrollment ID,
-provider verification ID, or proof. A successful `sms` verification follows the
-existing login or SSO continuation. During hardened recovery it records only a
-phone proof: when another required proof remains, the response is `200
-{"verified":true,"purpose":"recovery_challenge","mfa_required":true}`;
-only the complete email-plus-phone ceremony can return recovery authority.
-Keep the original challenge token for the remaining proof. If a local error
+For password login, SSO sign-in, SSO linking and recovery after email verification,
+look for `sms` in `methods` and a valid `phone_mfa` object. Show its masked destination
+and only the routes it lists. The server rechecks consent before sending. Older servers
+may omit the offer. Keep other available methods usable and never infer consent from
+public server capabilities.
+
+The send response omits the destination, internal IDs and proof data.
+`retry_after` and `expires_at` are UTC deadlines. On HTTP 429, wait until the later of
+the last accepted retry deadline and the `Retry-After` delay in seconds from receipt.
+Changing routes does not reset the budget. When `resend_exhausted` is true,
+`retry_after` equals `expires_at`. A delivered code remains eligible for verification
+until expiry, subject to the normal check limits.
+
+A successful `sms` verification follows the original login or SSO continuation.
+During recovery, email comes first. If policy requires both phone and one of the
+reserved inline methods, either remaining proof may come next. The default partial
+response is HTTP 200 with exactly these fields.
+
+```json
+{"verified":true,"purpose":"recovery_challenge","mfa_required":true}
+```
+
+With `include_remaining_methods: true` in the verification body, a partial response
+also lists the remaining `methods`. It includes `phone_mfa` only while phone proof
+is outstanding. Keep the original challenge token and its WebAuthn options.
+`mfa_required: true` means another proof is required even if `verified` is true.
+See the [version 1 response examples](../api/examples/phone-mfa/v1/).
+
+If a local error
 interrupts recovery after phone approval, repeat the original `sms` verification
 request on that same unexpired challenge. A missing recovery handler returns
 HTTP 503 without a recovery token. Restore it before retrying. The server

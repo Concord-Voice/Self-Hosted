@@ -3,12 +3,11 @@ package database_test
 import (
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigrations000165And000166DefaultsNewRows(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	user := ts.CreateTestUser(t, "newpresenceprivacydefaults")
 	_, err := ts.DB.Exec(`INSERT INTO user_presence_settings (user_id) VALUES ($1)`, user.ID)
 	require.NoError(t, err)

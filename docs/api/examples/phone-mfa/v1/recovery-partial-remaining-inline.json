@@ -1,0 +1,9 @@
+{
+  "verified": true,
+  "purpose": "recovery_challenge",
+  "mfa_required": true,
+  "methods": [
+    "totp",
+    "webauthn"
+  ]
+}

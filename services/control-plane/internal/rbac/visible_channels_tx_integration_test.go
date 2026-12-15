@@ -41,10 +41,10 @@ func createLinkedTextChannel(t *testing.T, ts *testhelpers.TestServer, serverID,
 // names a role of another server. Migration 000144's composite foreign key
 // refuses the row, so it is written the way a pre-000144 replica, a restore or
 // direct SQL would: with replica mode confined to this transaction.
-func plantCrossServerMemberRole(t *testing.T, ts *testhelpers.TestServer, serverID, userID, roleID string) {
+func plantCrossServerMemberRole(t *testing.T, _ *testhelpers.TestServer, serverID, userID, roleID string) {
 	t.Helper()
 	ctx := context.Background()
-	tx, err := ts.DB.BeginTx(ctx, nil)
+	tx, err := testhelpers.AdminDB(t).BeginTx(ctx, nil) // replica mode needs the owner
 	require.NoError(t, err)
 	_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = 'replica'`)
 	if err == nil {

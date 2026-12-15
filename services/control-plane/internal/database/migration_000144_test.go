@@ -28,7 +28,7 @@ import (
 // rejected everything would satisfy the refusal assertions alone, so the
 // controls are what make a pass meaningful rather than vacuous.
 func TestMigration000144_CrossServerRoleAssignment(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 
 	t.Run("the composite unique and FK constraints exist", func(t *testing.T) {
@@ -141,7 +141,7 @@ func TestMigration000144_CrossServerRoleAssignment(t *testing.T) {
 // sign bit on all five bitfield columns: constraining some would leave exactly
 // the asymmetry #2869 exists to remove.
 func TestMigration000144_PermissionBitfieldsRejectNegatives(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	migration144Without209(t, ts)
 	ctx := context.Background()
 
@@ -222,7 +222,7 @@ func TestMigration000144_UpGuardsAndDenyNormalisation(t *testing.T) {
 	up := migrationReadFile(t, "../../migrations/000144_member_roles_server_composite_fk.up.sql")
 	down := migrationReadFile(t, "../../migrations/000144_member_roles_server_composite_fk.down.sql")
 
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	migration144Without209(t, ts)
 	ctx := context.Background()
 

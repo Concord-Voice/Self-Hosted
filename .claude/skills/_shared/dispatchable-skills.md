@@ -5,10 +5,10 @@ This file is the single source of truth for skills that `/issue-creation`, `/pr-
 **Dispatch authorization is mode-dependent** (modes are defined by the autonomy-framework design, Component D; that spec lives in the repo that owns autonomy policy and may not be present in every consumer repo):
 
 - **In-the-Loop mode:** dispatches at gated phases (2, 5, 7, 9) require approval; auto-dispatch elsewhere (1, 3, 4, 6, 8). Gates the *shared-state visibility* boundaries.
-- **On-the-Loop mode:** dispatches at gated phases (2, 8, 9) require approval; auto-dispatch elsewhere (1, 3, 4, 5, 6, 7). Gates the *judgment* boundaries — the design going in and the review outcome coming out (re-anchored 2026-07-24).
+- **On-the-Loop mode:** dispatches at gated phases (2, 8, 9) require approval; auto-dispatch elsewhere (1, 3, 4, 5, 6, 7). Gates the *judgment* boundaries — the design going in and the review outcome coming out.
 - **Automated End-to-End mode:** full dispatch authority per the mode's gate matrix (only the Phase 9 merge gate remains)
 
-> The five-mode framework (Hand-Held / Careful / Trusted / Weekly Deps / Overnight) was consolidated to these three on 2026-06-20. See [`/dev-lifecycle` SKILL.md](../dev-lifecycle/SKILL.md) Phase 1.5 for the canonical matrix and the deprecated-alias mapping.
+> See [`/dev-lifecycle` SKILL.md](../dev-lifecycle/SKILL.md) Phase 1.5 for the canonical matrix and the alias mapping for older mode names.
 
 > **Content status:** Each entry follows a 4-axis structure: Trigger / Use case / Example / Mode interaction. Always-dispatch entries omit the Trigger axis (they fire unconditionally subject to mode authorization). New entries require Repo Admin approval — see "Adding a new skill to the catalog" at the bottom of this file.
 
@@ -347,7 +347,7 @@ Catalog entries tagged **`design-class`** build out a design or plan (architectu
 
 **Example:** A docs-only issue's execution went inline via `/superpowers:executing-plans` because Phase 1.5 selected `Inline` for that lift.
 
-**Mode interaction:** Always-dispatch at Phase 3 once a plan exists. All modes auto-progress through plan completion — Phase 3 is ungated in every mode under the consolidated matrix (the former `Hand-Held` per-task gate was retired on 2026-06-20). The Phase 1.5 Implementation Approach (default: Dynamic at nontrivial scope, Inline for trivial — see `/dev-lifecycle` § No model gate) determines which skill(s) fire and at what granularity.
+**Mode interaction:** Always-dispatch at Phase 3 once a plan exists. All modes auto-progress through plan completion — Phase 3 is ungated in every mode. The Phase 1.5 Implementation Approach (default: Dynamic at nontrivial scope, Inline for trivial — see `/dev-lifecycle` § No model gate) determines which skill(s) fire and at what granularity.
 
 ### `/reproduce-then-fix` (candidate, per-task — defect repair)
 
@@ -573,7 +573,7 @@ No skills dispatched — `gh pr ready` is a single command.
 
 **Example:** Every Phase 8 invocation. See [`enhanced-pr-review` SKILL.md](../enhanced-pr-review/SKILL.md) for the full reconciliation logic.
 
-**Non-deferrable findings (per enhanced-pr-review §2.5.0):** documentation findings the PR makes stale, and any finding in a file the PR modifies (the no-rot rule), are categorically non-deferrable — Fix-in-PR. The only escape for a disproportionately large preexisting fix is a lockstep companion PR with explicit developer approval (§2.5.6), never a follow-up issue.
+**No deferrals (per enhanced-pr-review §2.5):** every finding is Fixed in this PR, Rejected-with-reason, or fixed now in a companion PR with explicit developer approval (§2.5.2). Never a follow-up issue.
 
 **Mode interaction:** Always-dispatch at Phase 8. The triage table presentation is read-only; the "apply fixes" sub-checkpoint auto-applies non-conflict findings in all modes (Phase 8 is ungated under the consolidated matrix). Conflicts (findings needing a human judgment call) always surface for an explicit decision regardless of mode, and the Phase 9 merge gate is the universal floor.
 
@@ -703,7 +703,7 @@ No skills dispatched — `gh pr ready` is a single command.
 
 ### `/reproduce-then-fix`
 
-**No longer a rival entry point (changed 2026-08-26).** It is a **sub-skill of `/dev-lifecycle` Phase 3**, dispatched per defect-repair task — see the Phase 3 entry, which is canonical. `/dev-lifecycle` is now the entry point for every shape of work, and it never asks mid-run whether you would rather have started elsewhere.
+**A Phase-3 sub-skill of `/dev-lifecycle`.** It is a **sub-skill of `/dev-lifecycle` Phase 3**, dispatched per defect-repair task — see the Phase 3 entry, which is canonical. `/dev-lifecycle` is now the entry point for every shape of work, and it never asks mid-run whether you would rather have started elsewhere.
 
 **Use case:** Test-first ordering — a failing reproduction test, proven non-vacuous, committed before any production-code change; then a bounded hypothesis → fix → green cycle.
 
@@ -719,7 +719,7 @@ Replaces `/dev-lifecycle` for batch dependabot PR handling.
 
 **Example:** Tuesday's batch of dependabot PRs, including periodic security-data refresh PRs from GitHub Actions bots.
 
-**Mode interaction:** Maps to `Automated End-to-End` mode (the former `Weekly Deps` mode folded into it on 2026-06-20). Auto end-to-end except for content flags (major-version bumps, framework changes, or unexpected surface-area expansion), which surface for developer review through `/weekly-deps`'s own risk-tier triage rather than a mode-matrix special case.
+**Mode interaction:** Maps to `Automated End-to-End` mode. Auto end-to-end except for content flags (major-version bumps, framework changes, or unexpected surface-area expansion), which surface for developer review through `/weekly-deps`'s own risk-tier triage rather than a mode-matrix special case.
 
 ### `/issue-creation`
 

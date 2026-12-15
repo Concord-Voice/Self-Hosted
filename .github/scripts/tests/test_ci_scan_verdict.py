@@ -1991,8 +1991,8 @@ class StandaloneScanCollectionTests(unittest.TestCase):
                 self.assertTrue(any("Sonar" in reason for reason in reasons), reasons)
 
 
-# Self-Hosted: CutoverCanaryContractTests and NativeCodeQLCheckTests read Alpha's
-# ruleset applier under infrastructure/github, which stays with Alpha.
+# Self-Hosted: CutoverCanaryContractTests and NativeCodeQLCheckTests read the
+# ruleset applier under infrastructure/github, which this checkout does not carry.
 
 
 if __name__ == "__main__":

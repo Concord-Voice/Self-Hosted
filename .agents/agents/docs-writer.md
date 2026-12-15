@@ -1,7 +1,7 @@
 ---
 name: docs-writer
-description: "Generates documentation fix proposals with tiered voice calibration. Processes docs-reviewer findings in batch and returns changed paths to the parent for review. Five modes — Fix, Create, Consolidate, Propose Removal, Refresh."
-tools: ["view_file", "write_to_file", "replace_file_content", "grep_search", "find_by_name"]
+description: "Drafts docs fixes from reviewer findings."
+tools: ["read_file", "write_file", "edit_file"]
 mainAgent: true
 subagent: true
 model: flash

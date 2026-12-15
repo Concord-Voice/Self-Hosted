@@ -14,6 +14,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/e2eekeys"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -1495,14 +1496,16 @@ var renameTableStmts = map[string]struct {
 // Pattern reference: internal/privacy/handler_integration_test.go
 // #TestEraseAccount_DbFails_500 and the existing
 // TestGetUnifiedKeys_DM_DBError_* tests in this file.
-func withRenamedTable(t *testing.T, ts *testhelpers.TestServer, table string, fn func()) {
+func withRenamedTable(t *testing.T, _ *testhelpers.TestServer, table string, fn func()) {
 	t.Helper()
 	stmts, ok := renameTableStmts[table]
 	require.True(t, ok, "withRenamedTable: %q not in renameTableStmts allowlist", table)
-	_, err := ts.DB.Exec(stmts.rename)
+	// The rename is DDL, which only the owner may run.
+	owner := dbtest.AdminDB(t)
+	_, err := owner.Exec(stmts.rename)
 	require.NoError(t, err, "rename %s", table)
 	defer func() {
-		if _, revertErr := ts.DB.Exec(stmts.revert); revertErr != nil {
+		if _, revertErr := owner.Exec(stmts.revert); revertErr != nil {
 			t.Logf("testhelpers: failed to revert %s rename: %v", table, revertErr)
 		}
 	}()
@@ -1724,10 +1727,10 @@ func TestGetUnifiedKeys_DM_DBError_Check(t *testing.T) {
 	// found error, not ErrNoRows.
 	ctxID := uuid.NewString()
 
-	_, err := ts.DB.Exec(`ALTER TABLE dm_conversations RENAME TO dm_conversations_hidden_for_test`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE dm_conversations RENAME TO dm_conversations_hidden_for_test`)
 	require.NoError(t, err)
 	defer func() {
-		if _, revertErr := ts.DB.Exec(`ALTER TABLE dm_conversations_hidden_for_test RENAME TO dm_conversations`); revertErr != nil {
+		if _, revertErr := ownerPool(t).Exec(`ALTER TABLE dm_conversations_hidden_for_test RENAME TO dm_conversations`); revertErr != nil {
 			t.Logf("testhelpers: failed to revert dm_conversations rename: %v", revertErr)
 		}
 	}()
@@ -1779,10 +1782,10 @@ func TestGetUnifiedKeys_DM_DBError_KeyFetch(t *testing.T) {
 	ts.CreateFriendship(t, user1.ID, user2.ID, "accepted")
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
-	_, err := ts.DB.Exec(`ALTER TABLE dm_channel_keys RENAME TO dm_channel_keys_hidden_for_test`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE dm_channel_keys RENAME TO dm_channel_keys_hidden_for_test`)
 	require.NoError(t, err)
 	defer func() {
-		if _, revertErr := ts.DB.Exec(`ALTER TABLE dm_channel_keys_hidden_for_test RENAME TO dm_channel_keys`); revertErr != nil {
+		if _, revertErr := ownerPool(t).Exec(`ALTER TABLE dm_channel_keys_hidden_for_test RENAME TO dm_channel_keys`); revertErr != nil {
 			t.Logf("testhelpers: failed to revert dm_channel_keys rename: %v", revertErr)
 		}
 	}()
@@ -1811,10 +1814,10 @@ func TestGetUnifiedKeys_DM_DBError_RevocationCheck(t *testing.T) {
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 	ts.SeedDMKey(t, convID, user1.ID, 1)
 
-	_, err := ts.DB.Exec(`ALTER TABLE dm_key_revocations RENAME TO dm_key_revocations_hidden_for_test`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE dm_key_revocations RENAME TO dm_key_revocations_hidden_for_test`)
 	require.NoError(t, err)
 	defer func() {
-		if _, revertErr := ts.DB.Exec(`ALTER TABLE dm_key_revocations_hidden_for_test RENAME TO dm_key_revocations`); revertErr != nil {
+		if _, revertErr := ownerPool(t).Exec(`ALTER TABLE dm_key_revocations_hidden_for_test RENAME TO dm_key_revocations`); revertErr != nil {
 			t.Logf("testhelpers: failed to revert dm_key_revocations rename: %v", revertErr)
 		}
 	}()

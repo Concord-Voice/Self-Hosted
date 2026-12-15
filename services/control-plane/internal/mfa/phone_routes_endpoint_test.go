@@ -260,9 +260,16 @@ func TestPhoneMFAEnrollmentWithInjectedProviderPersistsOnlyVerifiedFactor(t *tes
 	require.Equal(t, http.StatusOK, login.Code)
 	var challenge struct {
 		Token string `json:"mfa_challenge_token"`
+		Phone *struct {
+			MaskedDestination string   `json:"masked_destination"`
+			Routes            []string `json:"routes"`
+		} `json:"phone_mfa"`
 	}
 	testhelpers.ParseJSON(t, login, &challenge)
 	require.NotEmpty(t, challenge.Token)
+	require.NotNil(t, challenge.Phone, login.Body.String())
+	require.Equal(t, "+*******0123", challenge.Phone.MaskedDestination)
+	require.Equal(t, []string{"text"}, challenge.Phone.Routes)
 	rejected := ts.DoRequest(http.MethodPost, "/api/v1/auth/mfa/phone/send", map[string]any{
 		"mfa_challenge_token": challenge.Token, "route": "text", "phone": "+12025550111",
 	}, nil)
@@ -273,10 +280,26 @@ func TestPhoneMFAEnrollmentWithInjectedProviderPersistsOnlyVerifiedFactor(t *tes
 		"mfa_challenge_token": challenge.Token, "route": "text",
 	}, nil)
 	require.Equal(t, http.StatusAccepted, send.Code, send.Body.String())
+	var receipt map[string]any
+	testhelpers.ParseJSON(t, send, &receipt)
+	require.Equal(t, true, receipt["sent"])
+	require.Equal(t, false, receipt["resend_exhausted"])
+	require.Len(t, receipt, 4, "password login receipt must not disclose phone or provider state")
+	retryAfter, ok := receipt["retry_after"].(string)
+	require.True(t, ok)
+	expiresAt, ok := receipt["expires_at"].(string)
+	require.True(t, ok)
+	retry, err := time.Parse(time.RFC3339Nano, retryAfter)
+	require.NoError(t, err)
+	expires, err := time.Parse(time.RFC3339Nano, expiresAt)
+	require.NoError(t, err)
+	assert.True(t, retry.Before(expires))
 	earlyRetry := ts.DoRequest(http.MethodPost, "/api/v1/auth/mfa/phone/send", map[string]any{
 		"mfa_challenge_token": challenge.Token, "route": "text",
 	}, nil)
 	require.Equal(t, http.StatusTooManyRequests, earlyRetry.Code)
+	assert.NotContains(t, earlyRetry.Body.String(), "retry_after", "429 returns only Retry-After, not an operation receipt")
+	assert.NotContains(t, earlyRetry.Body.String(), "expires_at")
 	delay, err := strconv.Atoi(earlyRetry.Header().Get("Retry-After"))
 	require.NoError(t, err)
 	assert.Positive(t, delay)

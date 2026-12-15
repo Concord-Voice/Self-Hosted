@@ -52,17 +52,36 @@ func (h *Handler) PhoneChallengeSend(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgMFAChallengeAlreadyUsed})
 		return
 	}
-	if _, err := h.phone.StartChallenge(c.Request.Context(), PhoneChallengeStart{
+	operation, err := h.phone.StartChallenge(c.Request.Context(), PhoneChallengeStart{
 		UserID:          claims.UserID,
 		ChallengeJTI:    claims.ID,
 		CredentialEpoch: claims.CredentialEpoch,
 		Purpose:         phonePurpose(purpose),
 		Route:           config.PhoneMFARoute(strings.TrimSpace(req.Route)),
-	}); err != nil {
+	})
+	if err != nil {
 		h.writePhoneChallengeStartError(c, err)
 		return
 	}
-	c.JSON(http.StatusAccepted, gin.H{"sent": true})
+	writePhoneChallengeReceipt(c, claims, operation)
+}
+
+func writePhoneChallengeReceipt(c *gin.Context, claims *ChallengeClaims, operation PhoneOperation) {
+	expiresAt := operation.ExpiresAt
+	if claims.ExpiresAt != nil && claims.ExpiresAt.Before(expiresAt) {
+		expiresAt = claims.ExpiresAt.Time
+	}
+	resendExhausted := operation.ResendExhausted || !operation.RetryAfter.Before(expiresAt)
+	retryAfter := operation.RetryAfter
+	if resendExhausted {
+		retryAfter = expiresAt
+	}
+	c.JSON(http.StatusAccepted, gin.H{
+		"sent":             true,
+		"retry_after":      retryAfter.UTC(),
+		"expires_at":       expiresAt.UTC(),
+		"resend_exhausted": resendExhausted,
+	})
 }
 
 func phonePurpose(purpose ChallengePurpose) PhoneOperationPurpose {
@@ -120,7 +139,7 @@ func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req 
 		return
 	}
 	if state.purpose == PurposeRecoveryChallenge {
-		h.completeVerifiedRecoveryPhone(ctx, c, claims, proof)
+		h.completeVerifiedRecoveryPhone(ctx, c, claims, proof, req.IncludeRemainingMethods)
 		return
 	}
 	h.completeVerifiedPhoneLogin(ctx, c, claims, proof, state.rememberMe)
@@ -176,7 +195,7 @@ func (h *Handler) completeVerifiedPhoneLogin(ctx context.Context, c *gin.Context
 	}
 }
 
-func (h *Handler) completeVerifiedRecoveryPhone(ctx context.Context, c *gin.Context, claims *ChallengeClaims, proof PhoneProof) {
+func (h *Handler) completeVerifiedRecoveryPhone(ctx context.Context, c *gin.Context, claims *ChallengeClaims, proof PhoneProof, includeRemaining bool) {
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		h.verifyDependencyFailed(c, claims.UserID, fmt.Errorf("begin phone recovery proof: %w", err))
@@ -187,7 +206,7 @@ func (h *Handler) completeVerifiedRecoveryPhone(ctx context.Context, c *gin.Cont
 		h.verifyDependencyFailed(c, claims.UserID, err)
 		return
 	}
-	ready, err := h.phone.RecoveryProofReadyTx(ctx, tx, claims.UserID, claims.ID, claims.CredentialEpoch)
+	ready, outstanding, err := h.phone.recoveryProofProgressTx(ctx, tx, claims.UserID, claims.ID, claims.CredentialEpoch)
 	if err != nil {
 		h.verifyDependencyFailed(c, claims.UserID, err)
 		return
@@ -197,7 +216,7 @@ func (h *Handler) completeVerifiedRecoveryPhone(ctx context.Context, c *gin.Cont
 		return
 	}
 	if !ready {
-		c.JSON(http.StatusOK, gin.H{"verified": true, "purpose": string(PurposeRecoveryChallenge), "mfa_required": true})
+		h.writePartialRecovery(ctx, c, claims, includeRemaining, outstanding)
 		return
 	}
 	h.finishCompoundRecovery(c, claims, "sms")

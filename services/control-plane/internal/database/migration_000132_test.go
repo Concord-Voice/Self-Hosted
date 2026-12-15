@@ -8,13 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigration000132_ServerVoiceObservedLeaseContract(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	down := migrationReadFile(t, "../../migrations/000132_add_voice_lifecycle_observed_at.down.sql")
 	up := migrationReadFile(t, "../../migrations/000132_add_voice_lifecycle_observed_at.up.sql")

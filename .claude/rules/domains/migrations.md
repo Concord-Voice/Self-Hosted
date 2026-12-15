@@ -5,13 +5,13 @@ paths:
   - "services/control-plane/internal/authority/store/migrations/**/*.sql"
 ---
 
-> **Imported from Concord-Voice-Alpha (@771eb3c) at the repo split.** References to `client/desktop/**`, `docs/runbooks/deploys.md`, `docs/reference/as-built-ledger.md`, `docs/superpowers/**`, managed (hosted) deploy workflows and Alpha's org rulesets point at Alpha, Desktop or the private ops repos. Use them for context; they are not files or CI in this repo.
+> Some docs/superpowers/ and docs/runbooks/ files this file cites (such as docs/runbooks/deploys.md) are not in this repository. Treat a missing one as background, not as a file to open.
 
 # Migration Rules
 
 ## Naming & Structure
 - Format: `NNNNNN_descriptive_name.up.sql` / `NNNNNN_descriptive_name.down.sql`
-- Sequential numbering, zero-padded to 6 digits (see CLAUDE.md "Key Counts" section for current latest migration; do not duplicate the count here)
+- Sequential numbering, zero-padded to 6 digits (highest existing: last *.up.sql under services/control-plane/migrations/; do not copy the number here)
 - Every up migration MUST have a corresponding down migration
 - PostgreSQL 16 syntax
 
@@ -25,7 +25,7 @@ paths:
 ## Transaction shape
 
 golang-migrate itself opens no transaction. `migrationrunner.Run`, which the
-control plane's `database.RunMigrations` calls (#3587 PR-0), builds the driver
+control plane's `database.RunMigrations` calls, builds the driver
 with the default `postgres.Config{}`, which leaves multi-statement mode off,
 so each migration file is sent to PostgreSQL as a single simple-query `Exec`
 call carrying the whole file. PostgreSQL runs a multi-statement simple query
@@ -57,7 +57,7 @@ Code that mutates this state must preserve the canonical lock order:
 migration trigger or maintenance query that acquires these rows in a conflicting
 order.
 
-**Domain parents come AFTER `users`, never before (#2447).** `servers`,
+**Domain parents come AFTER `users`, never before.** `servers`,
 `dm_conversations`, and any other domain parent are acquired *after* the `users`
 row, extending the chain to
 `users -> domain parent -> settings -> pending -> recipient exceptions -> history`
@@ -155,8 +155,8 @@ empty audience sends nothing. A stored invisible status is deliberately NOT a
 reason to skip this: the hide handler clears nothing when the generation is
 already gone, so the status cannot prove what viewers hold. An ambiguous scope
 (rows in two rooms), a failed lookup, and all other resolver uncertainty still
-fail closed and retain evidence. The participation clause narrows #2408, whose unconditional
-prior-eligible fail-closed made every idle sender's second sharing change
+fail closed and retain evidence. The participation clause exists because an unconditional
+prior-eligible fail-closed would make every idle sender's second sharing change
 disconnect every local client and leave a marker no retry could clear.
 
 Account erasure must enter the same sender gate, finish any marker, exact-delete
@@ -206,11 +206,11 @@ generation. Resolution is monotone `exact -> conservative`, never the reverse.
 
 **A delete that sends no clear must capture a plan.** The settings writer reads
 the absence of participant rows, terminal outbox rows and plans as "no badge was
-published" (#3444). So a path that deletes a `voice_participants` or
+published". So a path that deletes a `voice_participants` or
 `dm_voice_participants` row without sending its own Rich Presence clear must
 insert a conservative plan in the same transaction, or that absence becomes a
 lie while a viewer still holds the badge. The Server Voice lease reaper and the
-DM ring path's stale-row expiry do this (#3446), and record the plan even when
+DM ring path's stale-row expiry do this, and record the plan even when
 the user still has another participant row: a viewer who could see only the
 deleted room must still lose the badge, and the cost -- the live badge cleared
 until the next heartbeat republishes it -- is the privacy-safe direction.
@@ -221,12 +221,11 @@ outside the reaper must lock the `users` row `FOR KEY SHARE` before the
 participant row, because the plan's foreign key takes that lock anyway and
 account erasure takes `users FOR UPDATE` first.
 
-**An absent generation always owes a clear.** The resolver once acknowledged a
-plan older than `ActivityStateTTL` with no delivery (B1), on the premise that
-every viewer's copy had expired by then. The desktop client never expires a
-badge on its own -- only a `rich_presence_clear` or a reconnect snapshot removes
-one -- so a plan retried from quarantine or after downtime left the badge in
-place. #3446 removed that arm: absent state resolves to a clear at any age.
+**An absent generation always owes a clear, at any age.** Do not acknowledge a
+plan older than `ActivityStateTTL` without delivery on the premise that every
+viewer's copy has expired: the desktop client never expires a badge on its own
+-- only a `rich_presence_clear` or a reconnect snapshot removes one -- so a plan
+retried from quarantine or after downtime would leave the badge in place.
 
 **`_exact_evidence_check` is a falsifiability rule, not a null guard.**
 `CHECK (resolution = 'conservative' OR scope_lifecycle_id IS NOT NULL)`: an exact
@@ -277,9 +276,7 @@ When partitioning by hash, mind two caveats:
 - **The modulus is fixed at creation.** Changing the partition count later requires a new partitioned set plus a row migration — there is no online re-hash. Choose it deliberately up front.
 - **Single-channel reads stay prunable (the hot path); cross-channel/global queries fan out** to every partition. That is the right trade-off for Concord's per-channel access pattern — don't expect global-scan speedups.
 
-**Out of scope until triggered:** adding the trigger criteria here (criteria only, no code) is the v1.0.0-scoped work (§4.1). Actually partitioning the table is deferred until a trigger condition is met — earliest **v1.2.0** if the criteria cross during GA traffic (§4.3), otherwise a **v1.3.0** sketch candidate (§4.4). Do not add partitioning migrations speculatively.
-
-Refs: release-tracking spec §4.1/§4.3/§4.4; competitive brief §3.1 — message storage & hot-partition mitigation at a major comms platform.
+**Out of scope until triggered:** this section holds criteria only, no code. Partitioning the table waits until a trigger condition is met. Do not add partitioning migrations speculatively.
 
 ## Data Integrity
 - Primary keys: prefer UUID or BIGSERIAL
@@ -295,7 +292,7 @@ on an exact `lifecycle_event_at` replay while inserts and distinct lifecycle
 updates renew it. The migration runner wraps each file in a transaction, so
 the plain index is intentional; do not use `CONCURRENTLY`.
 
-**The trigger is not the only renewer (#3187).** The conditional upsert keeps a
+**The trigger is not the only renewer.** The conditional upsert keeps a
 row only when `participant.lifecycle_event_at <= EXCLUDED.lifecycle_event_at`.
 A row stamped AHEAD of the database clock loses that comparison on every later
 heartbeat, so the upsert is a no-op, the 000132/000133 trigger never fires, and
@@ -312,7 +309,7 @@ and each is easy to undo:
   "renew whenever the upsert was refused" (`lifecycle_event_at > eventAt`) is
   strictly wrong: once a newer heartbeat advances the row to t2, a publisher
   replaying an older payload at t1 satisfies t2 > t1 on every delivery, so a
-  stale row whose terminal event was lost is renewed forever and #2907's
+  stale row whose terminal event was lost is renewed forever and the
   room-empty reconciliation is defeated.
 - **It must not name `lifecycle_event_at` in the `SET` list.** The trigger is
   `BEFORE INSERT OR UPDATE **OF lifecycle_event_at**`, so it fires on the
@@ -336,17 +333,17 @@ self-expiring. Serialising the renewal under the lifecycle lock would close the
 first but serialise every heartbeat against the reconciler — a concurrency
 change, not a bug fix.
 
-### The ingress clamp and migration 000134 (#3205)
+### The ingress clamp and migration 000134
 
-`parseVoiceEventTime` now bounds every arriving producer stamp by the consuming
-replica's NATS receipt time. **For every value written at ingress from #3205
-onward, `lifecycle_event_at` on BOTH tables means "producer clock,
+`parseVoiceEventTime` bounds every arriving producer stamp by the consuming
+replica's NATS receipt time. **For every value written at ingress by a clamping
+replica, `lifecycle_event_at` on BOTH tables means "producer clock,
 upper-bounded by the consuming replica's receipt clock"** — not "producer
 clock". Nothing in the schema expresses that; this paragraph is the record. Do
 not spend a migration on a `COMMENT ON COLUMN` for it.
 
 **Two classes of row do not carry that meaning, and reading them as if they did
-will mislead a later investigation.** Rows written by a pre-#3205 replica hold
+will mislead a later investigation.** Rows written by a pre-clamp replica hold
 an unbounded producer stamp — that is the whole reason 000134 exists, and a
 straggler can still create one for the length of a rolling deploy. And the DM
 rows 000134 itself repaired hold `CURRENT_TIMESTAMP` at *migration* time, which
@@ -367,17 +364,17 @@ supposed to be in.
 — once in `SET`, twice to bound the predicate — and PostgreSQL 16 documents
 `clock_timestamp()` as returning the time at the moment of the call, so its value
 can change *within* a single statement. It uses `statement_timestamp()` for that
-reason. The divergence it removed was the statement's own execution time, which
-is microseconds against a 180 s window, so this is a coherence fix rather than a
-bug fix — but do not describe the old form as self-consistent, and do not revert
-it for symmetry with 000133's trigger, which reads the clock once and is
+reason. The divergence `clock_timestamp()` allows is the statement's own execution
+time, microseconds against a 180 s window, so this is coherence rather than a
+bug fix — but do not describe a `clock_timestamp()` form as self-consistent, and do
+not revert it for symmetry with 000133's trigger, which reads the clock once and is
 unaffected.
 
 **Migration 000134 is data repair, and the rail asymmetry is why it exists.** The
 clamp bounds arriving stamps; it cannot reach rows a wrong-clocked producer
 already wrote. A far-future `voice_participants` row self-heals — within the skew
 ceiling the observed lease holds it, and beyond the ceiling the renewal declines,
-the lease ages out, and #2907's reconciler reaps. `dm_voice_participants` has
+the lease ages out, and the room-empty reconciler reaps. `dm_voice_participants` has
 neither the column nor a sweeper (`staleServerVoiceDiscoverySQL` reads only
 `voice_participants`), so a far-future row there is refused by the
 `lifecycle_event_at <= $3` delete fence, refused by the `<=` conditional upsert,
@@ -391,14 +388,14 @@ re-wedge the room the repair unwedged.
 so the first new replica runs the repair while straggler old replicas may still
 publish unclamped stamps. The same statement appears in
 `docs/runbooks/deploys.md` as a post-drain
-verification step; that is what closes it. A full-drain deploy gate was considered
-and rejected as disproportionate for a P3 robustness fix — the honest position is
+verification step; that is what closes it. A full-drain deploy gate is
+disproportionate for this robustness fix — the honest position is
 a bounded re-poisoning window plus an operator step, not a pretence that the
 migration alone is sufficient.
 
 ## Cross-server role assignment and permission-bitfield sign (migration 000144)
 
-Migration 000144 (#2869) closes the `member_roles` half of the same-server family
+Migration 000144 closes the `member_roles` half of the same-server family
 that 000082 opened for `channel_groups`. It adds `roles UNIQUE (id, server_id)`
 and replaces 000035's existence-only `member_roles_role_id_fkey` with
 `member_roles_role_server_fkey FOREIGN KEY (role_id, server_id) REFERENCES
@@ -462,7 +459,7 @@ guards ARE runtime-exercised, and each was mutation-proven to fail its own case.
 Every constraint refusal elsewhere is paired with a CONTROL that must succeed,
 because a constraint rejecting everything would satisfy the refusals alone.
 
-## DM clear-reap purge reason (migrations 000155–000156, #3462)
+## DM clear-reap purge reason (migrations 000155–000156)
 
 Migrations 000155 and 000156 are literal copies of the 000130/000131 shape
 that admitted the `expiry` purge reason, this time widening
@@ -483,15 +480,15 @@ down returns to, that constraint **was already validated** (by 000131), so
 skipping the extra validate would leave an up → down → up round trip with a
 `pg_constraint` diff in `convalidated` — a state golang-migrate's own version
 number cannot see and this repository's up/down parity tests are written to
-catch. See the #3462 design's D7 for the full reasoning and
+catch. See
 `docs/runbooks/deploys.md` § Rollback for
 the operational consequence: once real `clear` evidence exists, rollback is
 forward-fix only.
 
 ## Server MFA-enforcement toggle (migration 000157)
 
-Migration 000157 (written as 000155; renumbered when #3462 took 000155–000156 first) adds `servers.enforce_mfa_dangerous_actions BOOLEAN NOT NULL
-DEFAULT FALSE` (#3453). Metadata-only on PG16 (the 000039 precedent), no
+Migration 000157 adds `servers.enforce_mfa_dangerous_actions BOOLEAN NOT NULL
+DEFAULT FALSE`. Metadata-only on PG16 (the 000039 precedent), no
 index, no backfill — the flag is always read by primary key. See
 [`backend.md`](backend.md) § "MFA-enforcement permission mask" for what the
 column drives.
@@ -505,19 +502,19 @@ column while any server enforces would silently turn enforcement off for that
 server with no trace — the guard trades an operator interrupt for that
 silent loss.
 
-**Recovery after a refused down (L10): `force 157`, never `force 156`.**
+**Recovery after a refused down: `force 157`, never `force 156`.**
 golang-migrate stamps the down's *target* version (156) dirty before it runs
 the file. The refused file rolls back in its own transaction, so the column
 still exists and the schema is still at 157. Forcing 156 and running `migrate
 down` again would execute **000156's own down**, which puts the
-`message_purges_reason_check` it validated back to `NOT VALID` (#3462).
+`message_purges_reason_check` it validated back to `NOT VALID`.
 Confirm the column still exists, then `force 157`, then boot normally. If the down is genuinely
 wanted, reset every enforcing row to FALSE first and run it again.
 
 **A binary rollback needs no down and gets none of this guard's protection.**
 No non-test code path does `SELECT *` on `servers`, so an old binary
 tolerates the extra column fine — but it also does not know to mask
-anything, so rolling back to a pre-#3453 binary **silently stops
+anything, so rolling back to a binary that predates the column **silently stops
 enforcement** for every server that had turned it on, for as long as the
 rollback lasts. See the deploy runbook's 000157 section for the operator-facing
 version of both of these.
@@ -539,10 +536,10 @@ column never describes a secret other than the stored one. That is hygiene, not
 a guard: every reader only reaches a row that is `enabled AND confirmed`, and
 `TOTPVerifySetup` overwrites the value before a pending enrolment can become one.
 The two guard readers are `acceptTOTPStep` and `RegenerateBackupCodes`. **A third
-reader is presentation only (MFA picker PR 1):** `stepup.InlineMFAFactors` reads
+reader is presentation only:** `stepup.InlineMFAFactors` reads
 the step to rank TOTP's recency for the advisory `default_method`. It never
-writes the column and never decides acceptance. That is why the column is no
-longer "only read by primary key inside the guarded UPDATE"; see
+writes the column and never decides acceptance. So the column is not
+"only read by primary key inside the guarded UPDATE"; see
 [`backend.md`](backend.md) § "Policy P1" for its step-precision band. `TOTPVerifySetup` writes it under
 `enabled = FALSE` rather than the step guard — that predicate is its
 compare-and-set against a concurrent double submit. Every other writer advances
@@ -577,10 +574,10 @@ transaction behavior does not make `CREATE INDEX CONCURRENTLY` safe.
 
 ## Step-up tokens (migration 000162)
 
-Migration 000162 creates `step_up_tokens` (#3455, PR #3509): single-use,
+Migration 000162 creates `step_up_tokens`: single-use,
 purpose-bound tokens for the password step-up mint
 (`POST /api/v1/auth/step-up/password`, `factor = 'password'`) and for WebAuthn
-inline verification (`factor = 'webauthn'`, which lived in Redis before). Only
+inline verification (`factor = 'webauthn'`; older binaries kept these in Redis). Only
 `SHA-256(token)` is stored, as the `BYTEA` primary key; `credential_epoch` is
 `users.credential_epoch` at mint (NULL = never rotated); `user_id` cascades on
 account deletion. A consumer spends a token with ONE `DELETE … RETURNING`
@@ -589,7 +586,7 @@ inside its own transaction, so a rollback restores it — see
 invariants. The table is new and empty, so both indexes,
 `(user_id, expires_at)` and `(expires_at)`, are plain `CREATE INDEX` in the
 same file; do not generalize that to a populated table. (golang-migrate sends
-each file as one implicit transaction, so `CONCURRENTLY` was not available
+each file as one implicit transaction, so `CONCURRENTLY` is not available
 here anyway.) CHECKs pin what the writer guarantees: `token_hash` is 32 bytes,
 `purpose` is non-empty, and `credential_epoch` is NULL or
 `credepoch.NewEpoch`'s 32 lowercase hex (000151's format check), so a test or
@@ -619,7 +616,7 @@ one side fails closed on the other and the user repeats it.
 
 ## Pin-aware message expiry (migration 000168)
 
-Migration 000168 (#3459, epic #1351) adds a per-context "Include pinned
+Migration 000168 adds a per-context "Include pinned
 messages" switch and a parked stamp for kept pins: `channels` and
 `dm_conversations` gain `expiration_include_pinned BOOLEAN NOT NULL DEFAULT TRUE`,
 and `messages` and `dm_messages` gain `held_expires_at TIMESTAMPTZ NULL`. The
@@ -680,7 +677,7 @@ row has `held_expires_at NULL` and satisfies the CHECK by construction; `NOT
 VALID` already enforces every new and updated row, which is all a CHECK on a new
 column can be asked to do. A `VALIDATE CONSTRAINT` would be a sequential scan of
 two of the hottest tables, at boot, inside the health budget, to prove a
-tautology. (The design considered a follow-up validating migration and rejected it.)
+tautology.
 
 **C-DDL: the migration is metadata-only.** Nullable columns with no default, a
 constant `DEFAULT` on the two parents (stored as `attmissingval` on PostgreSQL 11+,
@@ -725,25 +722,23 @@ every expiry batch against a dropped column, and on restart it re-applies the
 up), run the 000168 down with `cmd/migrate` from the new tag's tree, then start
 the old image. An image-only rollback is impossible: golang-migrate refuses a
 database version the image has no file for. See
-`deploys.md` § "Pin-aware expiry (migration
-000168, #3459)".
+`docs/runbooks/deploys.md` § "Pin-aware expiry".
 
-**The expiry audit row changed with it.** See the `message_purges` entry under Key
-Tables Reference: an expiry row is now written inside the batch transaction with
+**The expiry audit row.** See the `message_purges` entry under Key
+Tables Reference: an expiry row is written inside the batch transaction with
 `include_pinned = E OR any pinned victim`.
 
-## Account authority database (separate directory, PR-B1)
+## Account authority database (separate directory)
 
 The account-key authority has its **own** PostgreSQL 16 database and its own migrations
 directory, `services/control-plane/internal/authority/store/migrations/`. This file's
 numbering, count and "next number" rules do not apply to it, and its rules do not apply to
 `services/control-plane/migrations/`.
 
-- **Its own numbering.** It starts at `000001_authority`. CLAUDE.md's Key Counts count the
-  control-plane directory only; `./scripts/update-claude-md-counts.sh` does not read this one.
+- **Its own numbering.** It starts at `000001_authority`.
 - **The schema exists before the first migration.** golang-migrate keeps `schema_migrations`
   in `current_schema()`, so schema `authority` (owner `authority_owner`) and the database
-  `search_path = authority` are created by the operator's bootstrap, never by 000001 (B1-D2).
+  `search_path = authority` are created by the operator's bootstrap, never by 000001.
   The test form is `services/control-plane/scripts/authority-test-bootstrap.sql`.
 - **The owner migrates; the app runs.** Migrations run as `authority_owner`; the service runs
   as `authority_app`. `meta` is updatable only column by column. A grant change is a schema
@@ -770,12 +765,10 @@ numbering, count and "next number" rules do not apply to it, and its rules do no
 - **Applied means immutable**, exactly as for the control plane:
   `.claude/hooks/protect-applied-migrations.sh` guards both directories.
 
-Design of record §3.2.1–§3.2.2; plan `docs/superpowers/plans/2026-10-14-3587-pr-b1-commit-core.md`.
 
 ## Stripe billing (migrations 000178–000182)
 
-Epic #2033 PR-1 (Refs #1305) claims 000178–000182; PR-5's seats migration
-is 000188. Spec:
+Spec:
 `docs/superpowers/specs/2026-10-15-2033-stripe-billing-design.md` §5.
 
 | Migration | Change | Down |
@@ -791,7 +784,7 @@ checks `to_regclass(format('%I.<table>', current_schema()))`, takes
 `LOCK TABLE … IN ACCESS EXCLUSIVE MODE`, runs its `EXISTS` test, and
 `RAISE`s with `ERRCODE = 'restrict_violation'`; every statement inside the
 `DO` block is qualified with `format('%I.…', current_schema())`, as in 000170.
-Never write `public.` in a down (#2624). The lock comes **before** the test:
+Never write `public.` in a down. The lock comes **before** the test:
 `migrationRequireGuardRunsUnderLock` (`internal/database/migration_000178_test.go`)
 holds a blocking row in an open transaction, parks the down on its lock with
 `testdb.WaitForRelationLockWaiter`, commits the row, and requires the refusal.
@@ -824,7 +817,7 @@ shape"), and `subscriptions` holds only code grants before GA, so the
 `ACCESS EXCLUSIVE` build is brief. 000181's index is on a new, empty table.
 Do not generalize this to a populated table.
 
-**Billing ops metrics (000183, PR-2, Closes #1306).** Admits
+**Billing ops metrics (000183).** Admits
 `billing_erasure_outbox_pending` (control-source gauge) and
 `billing_drift_corrections_total` (control-source counter) to both
 `ops_metric_*_metric_key_check` CHECKs (72 → 74 keys). It follows the 000142
@@ -835,33 +828,32 @@ before code emits either key. Its test pins a literal 74-key list and asserts th
 list equals `opsmetrics.Catalog()`, so a metric added to the Go catalog without a
 migration fails it; 000142's test is frozen to its own literal 72.
 
-**Wing seats (000188, PR-5, Refs #2470).** `subscription_seats`: one row per
+**Wing seats (000188).** `subscription_seats`: one row per
 invite, cascading from the parent `subscriptions` row and from both users
 (an erased holder or payer takes the seat with them; the erasure tells the
 survivor after the commit). CHECKs: payer ≠ holder; the six states; pending
 has no `activated_at`; active has `activated_at` and no `ended_at`; terminal
 has `ended_at` and `end_reason`. UNIQUE partial indexes: one open seat per
-subscription and one active seat per holder. 000187 is #4097's, so this PR
-merges after it. The down is the guarded shape above: it refuses while any
+subscription and one active seat per holder. The down is the guarded shape above: it refuses while any
 seat is pending or active. A refused 000188 down leaves **187 dirty**; confirm
 `subscription_seats` exists, then force **188** (never 187, whose down would
-run against a schema still at 188). **000193 (#4133 follow-up)** widens `subscription_seats_end_reason_check` to
+run against a schema still at 188). **000193** widens `subscription_seats_end_reason_check` to
 admit `pair_ineligible` (an unfriend or block ended a pending invite; a block
 ended an active seat). Its down refuses while any row carries that reason; a
 refused down leaves **191 dirty** (no 000192 exists), so force **193**.
-#4135 took 000194 rather than 000192, because golang-migrate never applies
-a version below the one recorded.
+000192 stays unused: a new migration never takes a number below the recorded
+version, because golang-migrate never applies a version below the one recorded.
 
-**Rollback floor: PR-1, after the 000183 down.** An image built before 000178
+**Rollback floor: the image that embeds 000178–000182, after the 000183 down.** An image built before 000178
 cannot boot once 000178 is applied: `migrationrunner.Run` calls `m.Up()`, and
 golang-migrate's `readUp` (checked on v4.20.1 and on the current pin) fails `versionExists` for a recorded version
 the image does not embed (pinned by `TestRun_UpFailureIsReported`). The same
-mechanism stops a PR-1 image (000178–000182) from booting once 000183 is
-recorded. To roll the binary back from PR-2 to PR-1, first run the 000183 down
-from the PR-2 source (`migrate … down 1`, back to 182; it never refuses and drops
-only the two billing metric series), then deploy the PR-1 image. PR-1 ships the
-per-source reader set beside 000179 (spec R37), so it reads every row PR-2
-wrote. Going below PR-1 means running the 000178–000182 downs, which refuse once
+mechanism stops that image from booting once 000183 is
+recorded. To roll the binary back to it, first run the 000183 down
+from the newer source (`migrate … down 1`, back to 182; it never refuses and drops
+only the two billing metric series), then deploy the older image. That image ships the
+per-source reader set beside 000179, so it reads every row the newer image
+wrote. Going below it means running the 000178–000182 downs, which refuse once
 a Stripe row, a Customer mapping or an erasure obligation exists.
 
 **Shape rules writers keep.**
@@ -890,7 +882,7 @@ credit note or an exit, or any decided row is uncompleted. A refused 000214 down
 leaves the previous version dirty; confirm `billing_grace_settlements` exists,
 then force **214**, never the previous version.
 
-## Account-guard maturity (migration 000189, #3680)
+## Account-guard maturity (migration 000189)
 
 Migration 000189 (C4 PR1; spec `docs/superpowers/specs/2026-10-23-3680-accountguard-core-design.md`
 §6.1) ships **dark**: nothing reads any column or table it adds until PR3's runner.
@@ -936,15 +928,14 @@ provenance. Non-test writes of any of the six columns live in `internal/accountg
 alone (H3-b's `EnrolAtRegistrationTx` included). A source-scan test enforces both
 directions per slot prefix (`""`, `password_`, `email_`) and the confinement.
 
-**Maturity writers are confined the same way, now rather than in PR6.** The
+**Maturity writers are confined the same way.** The
 provenance scan also flags any non-test literal outside `internal/accountguard` that
 names `enrolled_at` or `enrol_class` under any prefix, or `matures_at`,
 `password_matures_at` or `email_matures_at`. It checks `migrations/*.sql` too, where
 only 000189 may name them, and forbids exported consts and vars in
 `internal/accountguard` that hold such a literal, so a package-level name cannot hand
 a column to another package. The scan reads source literals. It does not see SQL
-assembled at runtime, and it does not replace PR6's guard triggers, which still land
-as planned.
+assembled at runtime, and it does not replace PR6's guard triggers.
 
 **The material trigger.** Each table has one trigger named `accountguard_material`:
 `BEFORE INSERT OR UPDATE OF …` on `users` and the four factor tables (a column list
@@ -962,7 +953,7 @@ stamp relies on. On a `users` `INSERT` it sets only the two versions. On a mater
 resets provenance. A writer-supplied `matures_at` in the same `UPDATE` is kept; a
 direct write to a version column is discarded, on `INSERT` and `UPDATE` alike, so
 versions move only through the trigger. "Material" means exactly "the trigger moved
-a version on an `UPDATE`", which is #2627's record key.
+a version on an `UPDATE`", which is the credential change record's key.
 
 **Every credential version comes from one global sequence (amendment A-16, red-team
 F1 and RT-4).** `accountguard_material_version_seq` (`AS bigint START WITH 2 NO CYCLE`,
@@ -972,19 +963,19 @@ F1 and RT-4).** `accountguard_material_version_seq` (`AS bigint START WITH 2 NO 
 value (`users` included, both slots), and on every material `UPDATE`. A non-material
 `UPDATE`, the `mfa-rekey` rewrap included, keeps `OLD`. The reason is identity reuse: `user_mfa_totp` and
 `user_recovery_keys` are keyed by `user_id`, so with `INSERT` at the default 1 and a
-bump of `OLD + 1`, a remove-then-re-enrol handed the new credential a
+bump of `OLD + 1`, a remove-then-re-enrol hands the new credential a
 `(kind, id, version)` its predecessor held. A material `UPDATE` must draw from the
 sequence too, never take `OLD + 1`: mixing the two collides, because `OLD + 1` can
 equal the value the sequence next hands a re-inserted slot. START 2 keeps every
 drawn value apart from the legacy fast default 1, which stays the column default.
-`users` is on the sequence too: its first form used `OLD + 1`, which hands a
-rolled-back write's version to the next material change (red-team RT-4), so it never
-takes `OLD + 1`. The trigger names the sequence through `TG_TABLE_SCHEMA`, never
+`users` is on the sequence too and never takes `OLD + 1`, which would hand a
+rolled-back write's version to the next material change (red-team RT-4). The trigger names the sequence through `TG_TABLE_SCHEMA`, never
 through `search_path`: a relation lookup searches `pg_temp` first, so a session's
 `TEMP SEQUENCE` of the same name would otherwise choose the version. The sequence
 `USAGE` grant assumes the runtime role is the role that runs the migration (as in
 000159); a separate runtime role would fail every material write, password and email
-changes included, until granted `USAGE`. `accountguard_is_rewrap()` and
+changes included, until granted `USAGE`. 000229 grants that `USAGE` to the runtime
+group by name. `accountguard_is_rewrap()` and
 `accountguard_maturity_stamp()` resolve through `search_path` by design (`pg_temp` is
 never searched for functions); shadowing one needs arbitrary SQL as the table owner,
 who can already `DISABLE TRIGGER`.
@@ -1049,7 +1040,7 @@ treat a missing row as an error, never as "not activated"; PR7b sets `activated_
 **The down** refuses while `accountguard_state.activated_at` is set or while any
 `users.email_contested_at` or factor `maturity_contested_at` is set. It does **not**
 refuse on an immature credential: before activation nothing reads maturity, so a stamp
-carries no state (spec §6.1, D-2; amendment A-14 in the #3662 design §14). It takes
+carries no state (spec §6.1, D-2; amendment A-14). It takes
 `ACCESS EXCLUSIVE` on `users`, the four factor tables, then `accountguard_state`
 before checking (000178 shape), and drops `accountguard_material_version_seq` last,
 after every function that draws from it. The file opens with
@@ -1065,16 +1056,16 @@ migration crash-loops instead of downgrading quietly. Pinned by
 `TestRun_OlderSourceRefusesNewerSchema` and
 `TestRun_ControlPlaneTreeWithoutNewestRefuses` (`internal/migrationrunner/runner_test.go`).
 
-## Account-guard rewrap binding (migration 000191, #3680 follow-up)
+## Account-guard rewrap binding (migration 000191)
 
-Migration 000191 lands the red-team-critical F1 and F2 findings on #4129 without
-editing 000189, which shipped.
+Migration 000191 fixes red-team findings F1 and F2 without editing 000189, because
+an applied migration is immutable.
 
 **The flag's value is bound to its transaction (F2).** 000191 replaces
 `accountguard_is_rewrap()` with `CREATE OR REPLACE` (same OID, so the five triggers
-need no change). It now accepts only `'mfa-rekey:' || pg_current_xact_id()`, and
+need no change). It accepts only `'mfa-rekey:' || pg_current_xact_id()`, and
 `internal/mfa/rekey.go` writes that value in the same change. A writer that leaves the
-flag at session level (`set_config(…, false)`) no longer exempts a later transaction's
+flag at session level (`set_config(…, false)`) does not exempt a later transaction's
 write, whether the value is the bare `'mfa-rekey'` or one bound to the setting
 transaction. `pg_current_xact_id()` returns the top-level id inside a savepoint, and
 every caller is a material trigger on a write, which already holds an id. The binding
@@ -1093,33 +1084,33 @@ deleted after it ran and before 000189's down; a `BEFORE DELETE OR TRUNCATE` ref
 on the table is deferred to PR7b. After a refusal, restore the row and `force 191`.
 Pinned by `internal/database/migration_000191_test.go`.
 
-## Channel override catalog (migration 000209, #452)
+## Channel override catalog (migration 000209)
 
 000209 closes the permission catalog on `channel_permission_overrides` and `category_permission_overrides`. Its header documents the literals; each is pinned by a Go test against the `rbac` constants.
 
 - **Locks.** `SET LOCAL lock_timeout = '3s'`, then one `LOCK TABLE roles, channel_permission_overrides, category_permission_overrides IN ACCESS EXCLUSIVE MODE` (the 000144 order). `channels` is read through a join and is deliberately NOT locked: an app transaction can hold a `channels` row lock while it waits on the override tables, which would deadlock until the timeout. The four CHECK validation scans run while the transaction holds ACCESS EXCLUSIVE on `roles`, and every permission resolution reads `roles`. So the server's requests wait for full scans of both override tables. `lock_timeout` bounds only lock acquisition, not the scans.
 - **Strip, per channel type.** Voice channels keep `allow & (494926336 | bit 62)` and `deny & (494926344 | bit 62)`; every other type (text, bulletin, unknown, NULL, because `c.type = 'voice'` is NULL for a NULL type) keeps the `222362624` / `222362632` masks. Category rows keep `494927360` / `494927368`. Roles lose bit 30. Bit 62 is kept on channel rows on purpose: the Go cleanup runner removes a bit-62 allow and its deny together. `updated_at` is untouched (the 000144 precedent).
-- **View bits.** The strip keeps each channel row's current type's view bit (9 on voice, 10 on every other type) and drops the other one, which was inert there. That is safe only because a channel's type no longer changes: the new binary refuses any type change with a 400 (D-P25, Mark 2026-11-29), so a row never has to follow its channel across the voice boundary. Only the down reads the receipts; nothing else restores a stripped bit.
+- **View bits.** The strip keeps each channel row's current type's view bit (9 on voice, 10 on every other type) and drops the other one, which was inert there. That is safe only because a channel's type never changes: the binary refuses any type change with a 400 (D-P25), so a row never has to follow its channel across the voice boundary. Only the down reads the receipts; nothing else restores a stripped bit.
 - **Bit-3 allows are removed (D-M4).** The strip drops every Manage Channels allow (bit 3) from channel and category rows; bit-3 denies stay. Those allows are not all inert today: the channel expiration route checks Manage Channels per channel (`internal/channels/expiration.go`, `ResolveChannelPermissionsTx`), so a member whose only expiration right was a channel bit-3 allow loses it at 000209. The receipts record each removed allow, and the down restores it.
 - **Receipts.** `permission_override_strip_receipts` (no FK, evidence-table pattern) records the prior value of every changed row, `channel`, `category` and `role`. The channel receipts and the channel UPDATE are one statement over one snapshot of `channels.type` (a CTE feeds both), so a receipt always holds the value the UPDATE stripped.
 - **Constraints, six.** Four `*_catalog` CHECKs are VALID (channel: C or bit 62; category: C only). The pair `channel_permission_overrides_{allow,deny}_no_admin` is `NOT VALID`, so legacy bit-62 rows can wait for the cleanup runner while every new row version is rejected. NOT VALID checks run on every new row version, including an UPDATE of an unrelated column: a writer that touches only metadata on a surviving bit-62 row fails. Do not add a VALIDATE migration until the cleanup has run everywhere.
 - **Squawk.** Each VALID `ADD CONSTRAINT` carries the whole-line `-- squawk-ignore constraint-missing-not-valid` directly above the clause, after the `ALTER TABLE` line, with a comment above the statement saying the strip ran under the lock already held. No file-wide or trailing ignore.
-- **Down is type-independent.** It drops the six constraints, ORs the stripped bits back by receipt row id, and drops the receipt table. It never reads `channels`. Channel allow restores use one union keep mask, so an allow bit the up stripped and that either type keeps is never re-added: a voice-only allow stripped from a text channel, and a bit-10 allow stripped from a voice channel, are not restored (both were inert); channel deny uses the intersection mask, so a stripped deny comes back on every type. **It never restores bit 30 on any table, and never restores bit 62 on any row, and never gives a category bit 62.** Bit-62 values the Go runner removed after the up are not in any receipt; only the `channel_override_administrator_revoked` audit rows record them. A down run after a later migration drops the receipt table restores nothing. Down restores a stripped view deny with no `key_revocations` row and no key purge. That deny is bit 9 on a row that is now text, or bit 10 on a row that is now voice, and it arises only when the channel's type changed after the up, which only an older process in a blue-green overlap can do (the new binary refuses type changes). A member it hides keeps the wrapped keys they already hold until the channel's next rotation. Down is a rollback tool: run it only through the runbook.
+- **Down is type-independent.** It drops the six constraints, ORs the stripped bits back by receipt row id, and drops the receipt table. It never reads `channels`. Channel allow restores use one union keep mask, so an allow bit the up stripped and that either type keeps is never re-added: a voice-only allow stripped from a text channel, and a bit-10 allow stripped from a voice channel, are not restored (both were inert); channel deny uses the intersection mask, so a stripped deny comes back on every type. **It never restores bit 30 on any table, and never restores bit 62 on any row, and never gives a category bit 62.** Bit-62 values the Go runner removed after the up are not in any receipt; only the `channel_override_administrator_revoked` audit rows record them. A down run after a later migration drops the receipt table restores nothing. Down restores a stripped view deny with no `key_revocations` row and no key purge. That deny is bit 9 on a row that is now text, or bit 10 on a row that is now voice, and it arises only when the channel's type changed after the up, which only an older process in a blue-green overlap can do (the binary refuses type changes). A member it hides keeps the wrapped keys they already hold until the channel's next rotation. Down is a rollback tool: run it only through the runbook.
 - **Recovery.** A failed up rolls back whole but leaves version 209 recorded dirty, and the control plane refuses to boot on it. Fix the cause (usually `55P03` from the 3 s lock timeout), run `migrate -command=force -force-version=208` (208, not 209: nothing of 000209 committed), then migrate again. A refused or failed down leaves **208 dirty** with the schema still at 209 (golang-migrate stamps the down's target). Confirm `permission_override_strip_receipts` exists, then `migrate -command=force -force-version=209`, never 208 (forcing 208 marks the down done on a schema that still has the six constraints and the receipt table, so a retried down never runs and a later up fails on `CREATE TABLE`). Fix the cause and run the down again. Run the down with the in-repo `cmd/migrate` (`-command=down -steps=1`) from the source tree of the new tag, with `DATABASE_URL` pointing at a database it can reach; the self-host image ships no `migrate` binary and publishes no Postgres port.
 
-## Linked voice chat authority (migration 000210, #467)
+## Linked voice chat authority (migration 000210)
 
-A linked chat is a `channels` row with `linked_voice_channel_id IS NOT NULL`. After #467 its permissions come from its voice channel (`rbac.LinkedChatPermissions`), so its own `channel_permission_overrides` rows and its `sync_permissions` flag are dead state. 000210 removes that state, reversibly. Its header documents each statement.
+A linked chat is a `channels` row with `linked_voice_channel_id IS NOT NULL`. Its permissions come from its voice channel (`rbac.LinkedChatPermissions`), so its own `channel_permission_overrides` rows and its `sync_permissions` flag are dead state. 000210 removes that state, reversibly. Its header documents each statement.
 
 - **Locks.** `SET LOCAL lock_timeout = '3s'` and no `LOCK TABLE`. The statements take row locks only, so `channels` never sees ACCESS EXCLUSIVE. The synced chat rows are locked first, by id, which is the D16 channel lock order because every row in the set is a chat. Channels first, then overrides, the application's channel-then-override order. `updated_at` is untouched (the 000209 and 000144 precedent).
 - **Receipts.** Two tables, created by the up. `linked_chat_sync_receipts (channel_id UUID PRIMARY KEY)` holds every chat whose flag the up cleared. `linked_chat_override_receipts` is `LIKE channel_permission_overrides INCLUDING DEFAULTS`: the same columns, with no FK, no CHECK and no key (the evidence-table pattern, so a receipt outlives its channel). Each receipt is written in the same statement as the change it records (a CTE feeds both), so it holds exactly what that statement changed. Receipts hold IDs and bitfields only. A partial index on `target_id` for user targets keeps erasure's delete and the scrub off a full scan. They are kept until the down drops them. A user target's receipt keeps that user's ID with no FK, so it must not outlive the user: account erasure deletes the erased user's receipts in its transaction, and the Go cleanup step ends each pass by deleting every user receipt whose user is gone, and every receipt whose channel is gone, which the down could not restore (it can copy an erased user's override row, which erasure leaves, during or after the erasure; such a copy belongs to a pass that found a chat, so a later pass always runs). The down skips such rows anyway. No one drops the tables by hand: the cleanup step and account erasure write to `linked_chat_override_receipts`, so without it every cleanup pass fails before it purges a denied holder's key, and every account erasure fails.
 - **Sync.** `sync_permissions` is cleared on every linked chat where it is TRUE. The API then refuses to enable it again (400 `linked_voice_chat`); disabling stays allowed.
 - **Overrides.** Every override row on a linked chat whose allow and deny both lack bit 62 is deleted into `linked_chat_override_receipts`. **Rows that carry bit 62 are not touched here.** A bit-62 allow and its paired deny must go together per channel, and the chat keys the upgrade took away must be purged with them, so the Go linked-chat cleanup step removes them later, through the authority-capture path. It writes each row it deletes into the same receipt table with bit 62 cleared from allow and deny. 000209's NOT VALID `*_no_admin` checks already stop any new bit-62 row.
-- **Notice.** The up raises one NOTICE: `000210: cleared sync_permissions on N linked chat(s), deleted M linked chat override row(s), K linked chat(s) under a parent that is not a voice channel of the same server`. K counts chats whose parent is missing, is not a voice channel, or is in another server. Those chats stay in place, and the resolvers refuse and hide them for everyone, the owner included (#467 D15). The query that lists them is in `docs/runbooks/selfhost-backup-restore.md` § "Migration 000210".
+- **Notice.** The up raises one NOTICE: `000210: cleared sync_permissions on N linked chat(s), deleted M linked chat override row(s), K linked chat(s) under a parent that is not a voice channel of the same server`. K counts chats whose parent is missing, is not a voice channel, or is in another server. Those chats stay in place, and the resolvers refuse and hide them for everyone, the owner included (D15). The query that lists them is in `docs/runbooks/selfhost-backup-restore.md` § "Migration 000210".
 - **Down.** Same `lock_timeout`; it locks each receipt table ACCESS EXCLUSIVE before reading it (the DROP takes that lock anyway), so a receipt written during the down cannot be lost to the DROP. Channels then overrides. When one target has more than one receipt (an old process wrote the chat override again during a blue-green overlap and the cleanup step deleted it), only the newest (`updated_at`, then `created_at`) is restored. It sets `sync_permissions = TRUE` on every channel in `linked_chat_sync_receipts`, re-inserts every receipt row whose channel still exists (skipping a `target_type = 'user'` row whose user no longer exists, because `target_id` has no FK, and skipping a temporary `move_granted` row, whose voice session ended long ago and which would otherwise grant the chat until the old binary's sweeper found it), with `ON CONFLICT DO NOTHING` so a row written since is kept, then drops both receipt tables. The receipt table holds both the up's rows and the cleanup step's rows, so the down restores both. Each step is guarded by `to_regclass`, so a partial earlier run does not fail the file. The down never refuses.
 - **Down masks bit 62.** It clears bit 62 from allow and deny on every row it re-inserts. Up receipts have no bit 62 by construction and the cleanup step clears it before writing, so the mask only makes sure a receipt can never fail 000209's `*_no_admin` checks. A restored row also passes the catalog and `>= 0` checks, because it was copied from a row that already passed them. The down runs before the 000209 down, while those checks exist.
-- **What the down cannot restore.** Bit 62 on the rows the cleanup step deleted: they come back without it, which only narrows access (#452 D-P1), and the `channel_override_administrator_revoked` audit rows keep the old values. Rows whose channel was deleted since the up, user rows whose user was erased, and temporary move grants. The chat keys the cleanup step purged and the rotations it triggered: the down restores permission rows only.
-- **No old binary on 210.** A pre-#467 binary decides a chat's access from the chat's own overrides, which the up deleted, so on schema 210 it opens every chat a chat-level deny kept private, key included. A binary-only rollback is therefore unsafe: run the down first (or restore the pre-update database). 000210 is not safe for a blue-green overlap for the same reason; keep any overlap short (the runbook § "Migration 000210").
+- **What the down cannot restore.** Bit 62 on the rows the cleanup step deleted: they come back without it, which only narrows access (D-P1), and the `channel_override_administrator_revoked` audit rows keep the old values. Rows whose channel was deleted since the up, user rows whose user was erased, and temporary move grants. The chat keys the cleanup step purged and the rotations it triggered: the down restores permission rows only.
+- **No old binary on 210.** An older binary that predates linked-chat authority decides a chat's access from the chat's own overrides, which the up deleted, so on schema 210 it opens every chat a chat-level deny kept private, key included. A binary-only rollback is therefore unsafe: run the down first (or restore the pre-update database). 000210 is not safe for a blue-green overlap for the same reason; keep any overlap short (the runbook § "Migration 000210").
 - **Recovery.** A failed up (usually `55P03` from the 3 s lock timeout) rolls back whole and leaves version 210 recorded dirty. Fix the cause, run `migrate -command=force -force-version=209`, then migrate again. A failed down leaves **209 dirty** with the schema still at 210 (golang-migrate stamps the down's target). Confirm `linked_chat_sync_receipts` exists, then `migrate -command=force -force-version=210`, never 209 (forcing 209 marks the down done on a schema that still has the receipt tables, so a later up fails on `CREATE TABLE`). Run the down with the in-repo `cmd/migrate` from the source tree of the new tag, as for 000209.
 
 ## Voice any-rank permission bits (migration 000211)
@@ -1127,20 +1118,20 @@ A linked chat is a `channels` row with `linked_voice_channel_id IS NOT NULL`. Af
 000211 adds the three "any rank" flags, bits 33, 34 and 35 (S = `60129542144`), beside Mute (18), Deafen (19) and Move (20). Its header documents the literals; Go tests pin each against the `rbac` constants (`C_new` = `61698211336` = `rbac.ChannelOverridablePermissions`).
 
 - **Locks.** `SET LOCAL lock_timeout = '3s'`, then one `LOCK TABLE roles, channel_permission_overrides, category_permission_overrides IN ACCESS EXCLUSIVE MODE` (the 000144 order). `channels` is never locked: step 7 reads its `type`, `sync_permissions` and `group_id` without a lock, and an app transaction can hold a `channels` row lock while it waits on the override tables.
-- **Strip, then backfill.** The up strips stored bits 33-35 from `roles.permissions` first (the column is bound only `gte=0`, so garbage can sit there and has no reader yet), then sets bit 35 on every role holding bit 20, so Move keeps its reach. Each runs in a `DO` block that `RAISE NOTICE`s its row count. Override rows get no strip (000209's catalog CHECKs, added VALID, already keep S out) and no backfill: on a release without #477, a channel allow of Move does nothing, and #477 ships in the same release.
+- **Strip, then backfill.** The up strips stored bits 33-35 from `roles.permissions` first (the column is bound only `gte=0`, so garbage can sit there and has no reader yet), then sets bit 35 on every role holding bit 20, so Move keeps its reach. Each runs in a `DO` block that `RAISE NOTICE`s its row count. Override rows get no strip (000209's catalog CHECKs, added VALID, already keep S out) and no backfill: a channel allow of Move does nothing until the binary that reads channel-level any-rank Move, which ships in the same release.
 - **CHECK swap.** The four `*_catalog` CHECKs from 000209 are dropped and re-added VALID with `61698211336` (channel tables `| 4611686018427387904`). Five live VALID CHECKs follow: `roles_permissions_any_rank_parent`, `{channel,category}_permission_overrides_allow_any_rank_parent` (each sub-bit implies its parent in the same value) and `{channel,category}_permission_overrides_deny_no_any_rank` (no sub-bit in a deny). 000209's `*_no_admin` and 000144's `*_non_negative` are not touched.
 - **Inactive column and six CHECKs.** `inactive_any_rank BIGINT NOT NULL DEFAULT 0` on the three tables (metadata-only, constant default). A flag whose base permission is off lives there, never in the live value. `*_inactive_any_rank_subset` keeps it inside S; `*_inactive_any_rank_parent_off` keeps each inactive bit's base permission absent from the row's live value. All six are VALID because every row is 0 when they are added. Each VALID `ADD CONSTRAINT` carries the whole-line `-- squawk-ignore constraint-missing-not-valid` above its clause.
 - **The down saves every flag and leaves the table.** First, before any strip, it creates `any_rank_rollback_state (kind, parent_id, row_id, merged_any_rank, held_move)` in `current_schema()` and fills it: one `'role'` row for every role, with `held_move` set when the role held Move (bit 20), and one `'channel'` or `'category'` row, with the override row's `id` as `row_id`, for each override whose merged `(live | inactive) & S` is not 0. Then it drops the six inactive CHECKs and the column, the five live CHECKs and the four widened catalog CHECKs, strips S from `roles.permissions` and both override `allow` columns, and re-adds the catalog CHECKs with `1568669192` (channel tables `| bit 62`). It loses no flag; it loses only the up's step-1 garbage. It has no target column, so it holds no user id: account erasure under the older binary leaves nothing of the user in it. An older binary ignores the table.
 - **The up puts the flags back.** When the table exists in `current_schema()`, the backfill skips every listed role that held Move when the down ran and step 7 restores each saved `merged_any_rank` by saved row id, split by the row's current base bits (live where the base permission is on, inactive where it is off). A channel row is masked by the channel's current type (a non-voice channel gets 0). A row deleted, or deleted and recreated, while rolled back has no matching id and is skipped. A synced channel restores nothing of its own: it takes its category row's merged S for the same `(target_type, target_id)`, split by its own base bits, as the sync copy does. Roles created while rolled back, and roles given Move while rolled back, get the backfill, as a new role would. That includes a role whose Move any rank was cleared, whose Move was then removed and given back under the older binary, where its Move reached every rank. A table an older down left has no `held_move` column. The up then skips every role it lists, as before, rather than fail on the column and leave 211 dirty. Then the table is dropped. Step 7 never rewrites a legacy bit-62 channel row (bit 62 in allow or deny): 000209's NOT VALID `*_no_admin` CHECKs refuse every new version of such a row, even one that changes nothing. No such row can hold a saved flag, so only a synced child loses anything: it keeps fewer flags than its category (the fail-closed direction) until the Administrator override cleanup strips bit 62 and the next category write copies the flags again. Step 7 also leaves alone any role or channel row whose `(live, inactive_any_rank)` would not change.
-- **Schema-aware naming.** Both files name `any_rank_rollback_state` only through `current_schema()` (`to_regclass(format('%I.any_rank_rollback_state', current_schema()))` and `%1$I` in `EXECUTE`, the 000170 shape; § Down guards; never `public.`, #2624). A copy in another schema is never read. `TestVoiceAnyRankRollback_RespectsCurrentSchema` pins this across `public`, a non-public schema, and a non-public schema beside a stale `public` copy. So the down and the next up must run against the same schema, with the control plane's own `DATABASE_URL`: an up that finds no table in `current_schema()` takes the first-upgrade path and gives bit 35 to every role holding bit 20, including roles whose Move any rank was cleared before the rollback. The up does not look in other schemas for a copy, by the same rule.
+- **Schema-aware naming.** Both files name `any_rank_rollback_state` only through `current_schema()` (`to_regclass(format('%I.any_rank_rollback_state', current_schema()))` and `%1$I` in `EXECUTE`, the 000170 shape; § Down guards; never `public.`). A copy in another schema is never read. `TestVoiceAnyRankRollback_RespectsCurrentSchema` pins this across `public`, a non-public schema, and a non-public schema beside a stale `public` copy. So the down and the next up must run against the same schema, with the control plane's own `DATABASE_URL`: an up that finds no table in `current_schema()` takes the first-upgrade path and gives bit 35 to every role holding bit 20, including roles whose Move any rank was cleared before the rollback. The up does not look in other schemas for a copy, by the same rule.
 - **Cutover is stop-start.** The deploy script does not run old and new binaries together across this migration. Never apply it by hand while the old control plane serves: the old binary has no `inactive_any_rank` column to read and no catalog room for S.
 - **Rollback past this release, four steps, loses no flag (source tree).** A self-host install has no `migrate` binary or Postgres port, so it recovers the prior release in a fresh database from its pre-update captures and loses every change made after them, every flag included (runbook § Migration 000211). (1) Stop the control plane. (2) From a checkout of this release, in `services/control-plane`, run `go build ./cmd/migrate`, then `./migrate -command=down -steps=<k>`, with the control plane's environment (`cmd/migrate` loads the full config, so with `ENVIRONMENT` unset or `production` `DATABASE_URL` alone is not enough, and its dotenv autoload fills any unset variable from a `.env` in `services/control-plane`); the checkout must hold `<db>`'s `.up.sql`, and `k` is the number of `.up.sql` files in the checkout's `migrations` above the older image's latest and at most `<db>`, both of which the older image's `./main migrations status` prints as `ahead <db> <latest>` (`-steps=0` runs one down, so never pass 0), and each migration that `k` counts brings its own rollback notes, which apply as well. Only a target whose latest is 000209 or higher can be reached in place: 000208's down refuses while any message exists or once its reservation counters moved (a message stored or deleted after 000206), so an older release is recovered in a fresh database (runbook § Migration 000211). (3) Confirm the older image's `migrations status` reads `current <latest>`. (4) Start the older image.
-- **Recovery.** A failed up rolls back whole but leaves 211 recorded dirty, and the control plane refuses to boot. A self-host install recovers the prior release from its pre-update captures. From a source tree, fix the cause (usually `55P03` from the 3 s lock timeout), confirm `migrations status` reads `dirty 211` (another dirty version means another migration failed) and `roles` has no `inactive_any_rank` (if it has, the up committed: force 211), run `migrate -command=force -force-version=<p>`, where `<p>` is the highest migration below 000211 in the checkout (210, #467's migration; not 211: nothing of 000211 committed), then migrate again. A session that blocks `cmd/migrate` makes it wait without printing a result or error: another migration run holding the advisory lock, or a backup or open transaction blocking the version table's `TRUNCATE` (find it with `pg_blocking_pids`, as a superuser, while `./migrate` waits, and read `application_name`, since a socket client has no `client_addr`). Stop the command, end that session (wait for a backup or migration run), and re-read `migrations status` once it has ended: a wait on the clean version write after a down body leaves that down's target dirty, handled below. A down that never started or stopped between two migrations (a wait stopped before a body ran; a failed version read; a checkout that lacks `<db>`'s `.up.sql`) leaves status at `ahead`: fix the cause, recount `k` in the checkout you now use, and rerun the down. A failed 000211 down (usually `55P03` from the lock timeout) leaves **`<p>` dirty**, the migration below 000211 (210 in this release). If `inactive_any_rank` exists and `any_rank_rollback_state` is absent, the schema is still at 211: `force 211`. If the column is gone and the table exists, the down body committed and only the version write failed: `force <p>`. Then re-read `migrations status`. If it reads `current <latest>`, go to step (3). Otherwise recount `k`, because an earlier down of a multi-step run can have completed. The 000206 down also refuses once the message ID reservation backfill has run.
+- **Recovery.** A failed up rolls back whole but leaves 211 recorded dirty, and the control plane refuses to boot. A self-host install recovers the prior release from its pre-update captures. From a source tree, fix the cause (usually `55P03` from the 3 s lock timeout), confirm `migrations status` reads `dirty 211` (another dirty version means another migration failed) and `roles` has no `inactive_any_rank` (if it has, the up committed: force 211), run `migrate -command=force -force-version=<p>`, where `<p>` is the highest migration below 000211 in the checkout (210 in this release; not 211: nothing of 000211 committed), then migrate again. A session that blocks `cmd/migrate` makes it wait without printing a result or error: another migration run holding the advisory lock, or a backup or open transaction blocking the version table's `TRUNCATE` (find it with `pg_blocking_pids`, as a superuser, while `./migrate` waits, and read `application_name`, since a socket client has no `client_addr`). Stop the command, end that session (wait for a backup or migration run), and re-read `migrations status` once it has ended: a wait on the clean version write after a down body leaves that down's target dirty, handled below. A down that never started or stopped between two migrations (a wait stopped before a body ran; a failed version read; a checkout that lacks `<db>`'s `.up.sql`) leaves status at `ahead`: fix the cause, recount `k` in the checkout you now use, and rerun the down. A failed 000211 down (usually `55P03` from the lock timeout) leaves **`<p>` dirty**, the migration below 000211 (210 in this release). If `inactive_any_rank` exists and `any_rank_rollback_state` is absent, the schema is still at 211: `force 211`. If the column is gone and the table exists, the down body committed and only the version write failed: `force <p>`. Then re-read `migrations status`. If it reads `current <latest>`, go to step (3). Otherwise recount `k`, because an earlier down of a multi-step run can have completed. The 000206 down also refuses once the message ID reservation backfill has run.
 - **Catalog literals.** The migration's `1568669192` is the value in 000209's up file, and `61698211336` is that plus S; a later migration that changes the catalog must recompute both.
 
 ## Departed-member voice sanctions (migration 000213)
 
-000213 keeps a server mute, a server deafen and a running server timeout when a member leaves and comes back. Before 000213 they lived only on the membership row. Kick, self-leave, ban, group-DM removal and DM block reconciliation deleted that row. Invite join, direct add and group-DM re-add inserted a new row with both flags false and no timeout, so a timed-out member could end their own timeout by leaving and joining again. 000213 makes the 000054 header true. Do not edit the applied 000054 file. Only departures after 000213 commits keep anything: nothing recorded the earlier ones.
+000213 keeps a server mute, a server deafen and a running server timeout when a member leaves and comes back. Without it they live only on the membership row: kick, self-leave, ban, group-DM removal and DM block reconciliation delete that row, and invite join, direct add and group-DM re-add insert a new row with both flags false and no timeout, so a timed-out member could end their own timeout by leaving and joining again. 000213 makes the 000054 header true. Do not edit the applied 000054 file. Only departures after 000213 commits keep anything: nothing recorded the earlier ones.
 
 - **Tables.** `departed_server_member_sanctions` has the key `(server_id, user_id)` and holds `server_muted`, `server_deafened` and `timed_out_until`. `departed_dm_participant_sanctions` has the key `(conversation_id, user_id)` and holds the two flags only, because group DMs have no timeout. A CHECK admits a server row only when a flag or a timeout is set, and a DM row only when a flag is set. No departure time is stored, because nothing reads it. Every FK cascades: `users`, `servers` and `dm_conversations`. Each table has a `user_id` index for the users cascade. A kept row is moderation state, like `server_bans`. It holds IDs, two flags and, for a server, the end of a running timeout, and goes with the account, the server or the conversation.
 - **Triggers.** An AFTER DELETE row trigger on `server_members` and on `dm_participants` copies a set flag into the kept table, and on `server_members` also a `timed_out_until` later than `now()`. An expired timeout is stored as NULL. A BEFORE INSERT row trigger ORs the kept flags into the new row, sets `timed_out_until` to the later of the new value and a kept timeout that has not passed, and deletes the kept row. Both compare against `now()`, the transaction start, so the retain trigger's test and the stored value agree and the CHECK cannot fail inside a delete. Like 000146's `reject_blocked_dm_participant`, these triggers are the backstop for every writer that takes the removal lock in the writer rule, old binaries included. Direct SQL is covered only when it takes that lock first. Go code must not copy or reset the flags or the timeout on a leave or a join.
@@ -1152,9 +1143,40 @@ A linked chat is a `channels` row with `linked_voice_channel_id IS NOT NULL`. Af
 - **DM trigger order.** `restore_dm_participant_sanctions` sorts after `reject_blocked_dm_participant`, so the block guard runs first. Keep that name order if you rename either trigger.
 - **Clearing.** A kept flag or timeout can be cleared only after the member returns. A moderator or group admin then clears it through the existing unmute, undeafen and remove-timeout routes. That clear is final, because deleting a row with no flag set and no running timeout keeps nothing and deletes that member's kept row for the same server or group. The four group-DM hard mute and deafen routes refuse an actor who targets themselves (400), so an admin cannot clear their own hard mute or deafen, and a sanctioned member whom succession promotes stays sanctioned.
 - **Locks and down.** The up sets `lock_timeout = '3s'` and takes SHARE ROW EXCLUSIVE on `users, servers, dm_conversations, server_members, dm_participants`, in that order. The down takes ACCESS EXCLUSIVE on the same tables, which conflicts even with reads, so stop the control plane before you run it. The down is not guarded, on purpose. It drops the kept rows, so a departed member rejoins unsanctioned, as before 000213. A guard would refuse after the first kick of a muted member.
-- **Recovery.** Below, V is the version just below 000213 in the release you run. A failed up (usually `55P03` from the 3 s lock timeout) rolls back whole and leaves version 213 recorded dirty. Fix the cause, run `migrate -command=force -force-version=V`, then migrate again. Do not force a version that has no migration file in that release: the next up fails with `no migration found for version N`. A failed down (usually `55P03` from the 3 s lock timeout) leaves **V dirty** with the schema still at 213 (golang-migrate stamps the down's target). Confirm `departed_server_member_sanctions` exists, then `migrate -command=force -force-version=213`, never V (forcing V marks the down done on a schema that still has both tables and the four triggers, so a later up fails on `CREATE TABLE`). Fix the cause and run the down again. Run the down with the in-repo `cmd/migrate` (`-command=down -steps=1`) from the source tree of the new tag, with `DATABASE_URL` pointing at a database it can reach, as for 000209. Merge 000213 only after the change that holds 000212: golang-migrate never applies a version below the one recorded, so a database already at 213 would never get 212.
+- **Recovery.** Below, V is the version just below 000213 in the release you run. A failed up (usually `55P03` from the 3 s lock timeout) rolls back whole and leaves version 213 recorded dirty. Fix the cause, run `migrate -command=force -force-version=V`, then migrate again. Do not force a version that has no migration file in that release: the next up fails with `no migration found for version N`. A failed down (usually `55P03` from the 3 s lock timeout) leaves **V dirty** with the schema still at 213 (golang-migrate stamps the down's target). Confirm `departed_server_member_sanctions` exists, then `migrate -command=force -force-version=213`, never V (forcing V marks the down done on a schema that still has both tables and the four triggers, so a later up fails on `CREATE TABLE`). Fix the cause and run the down again. Run the down with the in-repo `cmd/migrate` (`-command=down -steps=1`) from the source tree of the new tag, with `DATABASE_URL` pointing at a database it can reach, as for 000209. A migration merges after every lower-numbered one: golang-migrate never applies a version below the one recorded, so a database already at 213 would never get 212.
 
-## Migration linting (squawk, #4175)
+## Control-plane runtime roles (migrations 000229–000230, #220)
+
+000229 creates, per database, the NOLOGIN runtime group `concord_rt_<sha(db)>`, the
+login identity `concord_app_<sha(db)>` and the audit role `concord_admin_rt_<sha(db)>`, where
+`sha(db)` is the first 32 hex digits of SHA-256 of the database name (the reader keeps MD5).
+`database.RuntimeRoleNames` (which delegates to the leaf package `internal/dbroles`) is
+the only Go code that derives the names; never hard-code one. The migration records each
+role's oid in the owner-only `runtime_role_registry` and refuses (55000) a pre-existing
+role with a derived name that the registry does not record, and any membership other
+than the exact expected set. 000230 removes TEMPORARY, sequence UPDATE, TRIGGER,
+TRUNCATE and REFERENCES from the runtime's reach and pins every function's
+`search_path`.
+
+- **Runtime grants come from default privileges.** A new table gets the runtime's
+  rights from `ALTER DEFAULT PRIVILEGES`; a migration adds a grant only for a carve-out
+  (`schema_migrations`, `admin_audit_log`) or a narrower right.
+- **Grant by role name, never `current_user`.** A grant to `current_user` reaches the
+  owner, not the runtime. 000229 re-grants 000077, 000159 and 000189's
+  `current_user` grants by name.
+- **Privileged calls go through owner wrappers.** The runtime cannot `ALTER ROLE`; the
+  operations-metrics reader is enabled, renewed, terminated and disabled only through
+  the `SECURITY DEFINER` `concord_rt_ops_reader_*` functions.
+- **No runtime temporary tables.** Hold a working set in memory or pass an array
+  parameter (`= ANY($n)`), as `internal/loginfamily` does.
+- **The migrations mode follows the role's rights.** In the default mode the control
+  plane runs `database.CanRunMigrations` (CREATE on `public` and, once
+  `schema_migrations` exists, its owner's rights). A role that passes applies; the
+  runtime verifies and serves. `MIGRATIONS_MODE` still accepts only `""`, `apply` and
+  `verify`. `control-plane migrations apply` applies as the owner, refuses a schema
+  ahead of the image and prints the status line.
+
+## Migration linting (squawk)
 
 SonarCloud has no PostgreSQL analyzer, so every `.sql` file is excluded from
 it. [squawk](https://squawkhq.com) (`squawk-cli` 2.74.0) lints migrations
@@ -1250,18 +1272,18 @@ Never add a rule to `excluded_rules` to quiet one migration.
 - `channel_keys`, `dm_channel_keys` — E2EE key material with epoch tracking
 - `refresh_tokens`, `sessions` — auth state
 - `server_members`, `member_roles`, `role_permissions` — RBAC
-- `user_presence_settings`, `presence_history`, `presence_settings_pending_operations` (migration 000087, #1235) — opt-in history settings/version marker, self-owned interval ledger, and durable pending-delivery quarantine; use the lock/downgrade rules above
-- `activity_settings_pending_cleanups` (migration 000098, #2231) — one durable, versioned Rich Presence before/after policy bracket or completed-suppression receipt per user; use the advisory-lock and guarded-downgrade rules above
-- `presence_active_pending_plans` (migration 000111, #2448) — durable per-subject reconciliation obligations for the two active Rich Presence categories: PK `(user_id, category)`, FK `ON DELETE RESTRICT`, subjects and generations only — never an audience, a conversation, or a social-graph edge. Use the ratchet, evidence-check and guarded-downgrade rules above
-- `age_verification_records` (migration 000069, #1623) — identity-blind age claim, one row per user (`UNIQUE(user_id)`), booleans + a `jurisdiction_obligation` integer + client RSA-PSS signature metadata only. **No DOB / age value / jurisdiction name / IP / location column** — the schema is the privacy guarantee (ADR-0025). `users.disabled` / `disabled_reason` / `disabled_at` (same migration) are the terminal soft-disable set by the `valid_age=false` enforcement path; distinct from the legacy never-enforced `users.age_verified`.
-- `message_purges` (migration 000090, #1352) — privacy-safe bulk-purge audit, mirrors the `account_deletions` pattern: `actor_id`/`target_user_id` FK `ON DELETE SET NULL`, counts + context + range only — **never message content or usernames**. `status` (`in_progress`→`completed`) makes a crashed batched purge traceable/resumable and keeps the schema async-ready. `include_pinned BOOLEAN NOT NULL DEFAULT TRUE` (migration 000164, #3458) records whether a purge deleted pinned messages. TRUE is the honest default, not a placeholder: every purge before 000164 deleted pins, and the writers that omit the column still do — historical rows (a clear-reap row written before 000164 included) and an older binary during a rolling deploy. The expiry writer was on this list until 000168 (#3459) and is not any more: `purge.deleteExpiryBatch` inserts its `reason = 'expiry'` row INSIDE the batch transaction, after locking the parent context `FOR SHARE` and then its victims, with a client-generated id and `include_pinned = E OR any pinned victim` (E is the parent's effective include-pinned value, read under that lock). FALSE therefore needs E false AND no pinned victim. The parent lock comes first so a keep-pins PATCH, which holds the parent `FOR NO KEY UPDATE` while it parks pins, is ordered wholly before or after the batch: locking victims first let a batch delete a pin the PATCH was about to park (#3459 Codex review). Parent then message is every writer's order, so it adds no lock edge. A due-before-keep or late-pinned victim records TRUE, as #3458 I5 requires, and an expiry in a keep-pins context that deletes only unpinned rows records FALSE. The old pool write that preceded the batch (and recorded TRUE) is gone, so a failure before COMMIT leaves neither a row nor a deletion and the result carries no `PurgeID`; a COMMIT error is settled by reading the known id back (`reconcileExpiryCommit`). Migration 000164's header statement that the expiry writer records TRUE is superseded by this rule; the applied file is not edited. A user-requested channel, server, DM, kick or ban purge writes the request's value, and the clear reap writes it explicitly (#3458 §18.2): FALSE for a batch bounded by the Clear watermark, which keeps every pin, TRUE for the zero-participant batch, which deletes them. The down is deliberately unguarded: unlike the 000098/000130/000155 guards it drops an attribute of retention, not evidence of a deletion, and a guard would refuse after the first default purge. It still keeps the evidence (#3552 review): an `AFTER INSERT` trigger records each purge that keeps pins in `message_purges_kept_pins` in that purge's own transaction, the down drops the trigger and the column without copying anything, and the next up restores FALSE from the table, so a down→up round trip no longer relabels a keep-purge TRUE. The down copies nothing on purpose: a copy under its ACCESS EXCLUSIVE lock would hold every reader and writer for a scan of the whole append-only table. The evidence table has no foreign key, because 000090's down drops `message_purges` without CASCADE.
-- `dm_message_hidden_ranges` (migration 000090, #1352) — per-user persistent receiver-hide for DM/group purges: `[hidden_from, hidden_to)` rows, merged on insert. A range never hides a pinned message (#3458): `purge.HiddenRangeFilter` (`dmvisibility.HiddenRangeFilterForViewerExpr`) carries `AND pinned_at IS NULL`, so each hide stores one row and a pinned message is visible to everyone until it is unpinned. Unpinning a message inside a range hides it again. `hidden_count` counts only unpinned peer messages. Clear leaves pinned messages in place: the reap's below-watermark select and the sweeper's candidate query skip them, and the zero-participant select still deletes them because nobody can see them. Two consequences follow from every reader inheriting the filter: the conversation-list unread count and last-message preview include a pinned message under a Clear range, and an author can still edit or delete their own pinned message inside their own cleared range. Every `dm_messages` content read (scroll fetch, list preview, unread count, pins) must apply the `purge.HiddenRangeFilter` anti-join or the hide is silently defeated. `privacy_settings.require_auth_before_purge` (same migration) is the DM/group step-up toggle — reads fail CLOSED (missing row/error ⇒ step-up required), and flipping it OFF must itself require step-up (constraint on #1354).
-- `media_files.blob_reaped_at` (migration 000090, #1352) — the purge reaper's confirmed-delete marker, and the only thing that retires a row from the straggler sweep. `deleted_at` cannot serve: it records that the METADATA row was soft-deleted, not that the object was removed. The sweep remains bounded to **`media_tier = 2`**; current Tier-1 profile media uses stable `profile_slot` rows and immutable generation-suffixed keys, while legacy exact `avatars/<userID>`/`banners/<userID>` rows are compatibility evidence handled by the Tier-1 obligation rail. Do NOT widen the sweep to Tier 1. Only `deleted_at IS NOT NULL` rows may carry the marker, and `purge.reapSweptBlob`'s live-key guard stays as defense-in-depth behind the tier bound.
-- `refresh_tokens.predecessor_id` (migration 000100, #2428) — nullable lineage column set at rotation time to the revoked source token's id. **Two writers** stamp it: `rotateAndRespond` (the successor's `predecessor_id` = the revoked source id) and the grace-recovery re-mint (`predecessor_id` = the revoked successor's id, keeping the chain strictly linear — decision D1). Grace-period refresh recovery selects the exact live successor by `predecessor_id = <replayed id> AND revoked_at IS NULL AND expires_at > NOW()` (not a time window; the `expires_at` filter mirrors the normal-refresh expiry gate so an already-expired lineage fails closed to 401 — CWE-613), inside the users `FOR NO KEY UPDATE` transaction so it composes with the #2201 credential-epoch fence. Plain partial `CREATE INDEX ... WHERE predecessor_id IS NOT NULL` (this migration file carries more than one statement, and `CONCURRENTLY` cannot run inside a multi-statement file — see "Transaction shape" above — so no `CONCURRENTLY` here). No self-FK — a dangling id is harmless behind the `revoked_at IS NULL` filter, avoiding an `ON DELETE` dance with the 90-day revoked-token purge. No backfill: existing rows read NULL as "no recorded successor" → fail-closed 401 — a pre-migration token can still be grace-recovered if it rotates *after* the migration, because that rotation stamps the lineage edge on the new successor.
-- `users.username` case-insensitive uniqueness — `users_username_lower_key` UNIQUE index on `LOWER(username)` (migration 000079, #1931). Usernames are stored lowercase regardless of registration path (password AND SSO normalize at the boundary); identity is case-insensitive everywhere (login / existence / search / uniqueness / friend-add all key on `LOWER(username)`). The original raw `users_username_key` is retained but redundant once rows are folded. The migration is transactional: a pre-existing duplicate-by-case pair aborts it (fail-closed `DO`-block `RAISE`); the case-fold `UPDATE` is irreversible (down only drops the index).
-- `subscriptions` (migrations 000070, 000083, 000110, 000178, 000179; epic #2033) — one entitlement row per grant, `source` ∈ {`code`, `stripe`}. The status CHECK admits every Stripe status; live = `active, trialing, past_due`. At most one live code row per user (`idx_subscriptions_user_live_code`) beside any number of live Stripe rows; `stripe_subscription_id` is unique where set (the Reconcile upsert key). See "Stripe billing" above.
-- `stripe_customers` (migration 000180, #2033) — user ↔ Stripe Customer, one each way; `last_checkout_at` feeds the drift worker's discovery pass; cascades with the user; guarded down.
-- `stripe_webhook_events` (migration 000181, #2033) — webhook dedupe by `evt_` id; no payload column; 30-day retention by `processed_at`; plain down.
-- `billing_erasure_outbox` (migration 000182, #2033) — pending Stripe Customer erasures, written with `ON CONFLICT (stripe_customer_id) DO NOTHING`; no user id and no FK, so an obligation outlives its user; guarded down.
+- `user_presence_settings`, `presence_history`, `presence_settings_pending_operations` (migration 000087) — opt-in history settings/version marker, self-owned interval ledger, and durable pending-delivery quarantine; use the lock/downgrade rules above
+- `activity_settings_pending_cleanups` (migration 000098) — one durable, versioned Rich Presence before/after policy bracket or completed-suppression receipt per user; use the advisory-lock and guarded-downgrade rules above
+- `presence_active_pending_plans` (migration 000111) — durable per-subject reconciliation obligations for the two active Rich Presence categories: PK `(user_id, category)`, FK `ON DELETE RESTRICT`, subjects and generations only — never an audience, a conversation, or a social-graph edge. Use the ratchet, evidence-check and guarded-downgrade rules above
+- `age_verification_records` (migration 000069) — identity-blind age claim, one row per user (`UNIQUE(user_id)`), booleans + a `jurisdiction_obligation` integer + client RSA-PSS signature metadata only. **No DOB / age value / jurisdiction name / IP / location column** — the schema is the privacy guarantee (ADR-0025). `users.disabled` / `disabled_reason` / `disabled_at` (same migration) are the terminal soft-disable set by the `valid_age=false` enforcement path; distinct from the legacy never-enforced `users.age_verified`.
+- `message_purges` (migration 000090) — privacy-safe bulk-purge audit, mirrors the `account_deletions` pattern: `actor_id`/`target_user_id` FK `ON DELETE SET NULL`, counts + context + range only — **never message content or usernames**. `status` (`in_progress`→`completed`) makes a crashed batched purge traceable/resumable and keeps the schema async-ready. `include_pinned BOOLEAN NOT NULL DEFAULT TRUE` (migration 000164) records whether a purge deleted pinned messages. TRUE is the honest default, not a placeholder: every purge before 000164 deleted pins, and the writers that omit the column still do — historical rows (a clear-reap row written before 000164 included) and an older binary during a rolling deploy. The expiry writer is not on this list: `purge.deleteExpiryBatch` inserts its `reason = 'expiry'` row INSIDE the batch transaction, after locking the parent context `FOR SHARE` and then its victims, with a client-generated id and `include_pinned = E OR any pinned victim` (E is the parent's effective include-pinned value, read under that lock). FALSE therefore needs E false AND no pinned victim. The parent lock comes first so a keep-pins PATCH, which holds the parent `FOR NO KEY UPDATE` while it parks pins, is ordered wholly before or after the batch: locking victims first would let a batch delete a pin the PATCH was about to park. Parent then message is every writer's order, so it adds no lock edge. A due-before-keep or late-pinned victim records TRUE, as the pin-aware expiry invariant I5 requires, and an expiry in a keep-pins context that deletes only unpinned rows records FALSE. No pool write precedes the batch, so a failure before COMMIT leaves neither a row nor a deletion and the result carries no `PurgeID`; a COMMIT error is settled by reading the known id back (`reconcileExpiryCommit`). Migration 000164's header statement that the expiry writer records TRUE is superseded by this rule; the applied file is not edited. A user-requested channel, server, DM, kick or ban purge writes the request's value, and the clear reap writes it explicitly: FALSE for a batch bounded by the Clear watermark, which keeps every pin, TRUE for the zero-participant batch, which deletes them. The down is deliberately unguarded: unlike the 000098/000130/000155 guards it drops an attribute of retention, not evidence of a deletion, and a guard would refuse after the first default purge. It still keeps the evidence: an `AFTER INSERT` trigger records each purge that keeps pins in `message_purges_kept_pins` in that purge's own transaction, the down drops the trigger and the column without copying anything, and the next up restores FALSE from the table, so a down→up round trip does not relabel a keep-purge TRUE. The down copies nothing on purpose: a copy under its ACCESS EXCLUSIVE lock would hold every reader and writer for a scan of the whole append-only table. The evidence table has no foreign key, because 000090's down drops `message_purges` without CASCADE.
+- `dm_message_hidden_ranges` (migration 000090) — per-user persistent receiver-hide for DM/group purges: `[hidden_from, hidden_to)` rows, merged on insert. A range never hides a pinned message: `purge.HiddenRangeFilter` (`dmvisibility.HiddenRangeFilterForViewerExpr`) carries `AND pinned_at IS NULL`, so each hide stores one row and a pinned message is visible to everyone until it is unpinned. Unpinning a message inside a range hides it again. `hidden_count` counts only unpinned peer messages. Clear leaves pinned messages in place: the reap's below-watermark select and the sweeper's candidate query skip them, and the zero-participant select still deletes them because nobody can see them. Two consequences follow from every reader inheriting the filter: the conversation-list unread count and last-message preview include a pinned message under a Clear range, and an author can still edit or delete their own pinned message inside their own cleared range. Every `dm_messages` content read (scroll fetch, list preview, unread count, pins) must apply the `purge.HiddenRangeFilter` anti-join or the hide is silently defeated. `privacy_settings.require_auth_before_purge` (same migration) is the DM/group step-up toggle — reads fail CLOSED (missing row/error ⇒ step-up required), and flipping it OFF must itself require step-up.
+- `media_files.blob_reaped_at` (migration 000090) — the purge reaper's confirmed-delete marker, and the only thing that retires a row from the straggler sweep. `deleted_at` cannot serve: it records that the METADATA row was soft-deleted, not that the object was removed. The sweep remains bounded to **`media_tier = 2`**; current Tier-1 profile media uses stable `profile_slot` rows and immutable generation-suffixed keys, while legacy exact `avatars/<userID>`/`banners/<userID>` rows are compatibility evidence handled by the Tier-1 obligation rail. Do NOT widen the sweep to Tier 1. Only `deleted_at IS NOT NULL` rows may carry the marker, and `purge.reapSweptBlob`'s live-key guard stays as defense-in-depth behind the tier bound.
+- `refresh_tokens.predecessor_id` (migration 000100) — nullable lineage column set at rotation time to the revoked source token's id. **Two writers** stamp it: `rotateAndRespond` (the successor's `predecessor_id` = the revoked source id) and the grace-recovery re-mint (`predecessor_id` = the revoked successor's id, keeping the chain strictly linear — decision D1). Grace-period refresh recovery selects the exact live successor by `predecessor_id = <replayed id> AND revoked_at IS NULL AND expires_at > NOW()` (not a time window; the `expires_at` filter mirrors the normal-refresh expiry gate so an already-expired lineage fails closed to 401 — CWE-613), inside the users `FOR NO KEY UPDATE` transaction so it composes with the credential-epoch fence. Plain partial `CREATE INDEX ... WHERE predecessor_id IS NOT NULL` (this migration file carries more than one statement, and `CONCURRENTLY` cannot run inside a multi-statement file — see "Transaction shape" above — so no `CONCURRENTLY` here). No self-FK — a dangling id is harmless behind the `revoked_at IS NULL` filter, avoiding an `ON DELETE` dance with the 90-day revoked-token purge. No backfill: existing rows read NULL as "no recorded successor" → fail-closed 401 — a pre-migration token can still be grace-recovered if it rotates *after* the migration, because that rotation stamps the lineage edge on the new successor.
+- `users.username` case-insensitive uniqueness — `users_username_lower_key` UNIQUE index on `LOWER(username)` (migration 000079). Usernames are stored lowercase regardless of registration path (password AND SSO normalize at the boundary); identity is case-insensitive everywhere (login / existence / search / uniqueness / friend-add all key on `LOWER(username)`). The original raw `users_username_key` is retained but redundant once rows are folded. The migration is transactional: a pre-existing duplicate-by-case pair aborts it (fail-closed `DO`-block `RAISE`); the case-fold `UPDATE` is irreversible (down only drops the index).
+- `subscriptions` (migrations 000070, 000083, 000110, 000178, 000179) — one entitlement row per grant, `source` ∈ {`code`, `stripe`}. The status CHECK admits every Stripe status; live = `active, trialing, past_due`. At most one live code row per user (`idx_subscriptions_user_live_code`) beside any number of live Stripe rows; `stripe_subscription_id` is unique where set (the Reconcile upsert key). See "Stripe billing" above.
+- `stripe_customers` (migration 000180) — user ↔ Stripe Customer, one each way; `last_checkout_at` feeds the drift worker's discovery pass; cascades with the user; guarded down.
+- `stripe_webhook_events` (migration 000181) — webhook dedupe by `evt_` id; no payload column; 30-day retention by `processed_at`; plain down.
+- `billing_erasure_outbox` (migration 000182) — pending Stripe Customer erasures, written with `ON CONFLICT (stripe_customer_id) DO NOTHING`; no user id and no FK, so an obligation outlives its user; guarded down.
 - `billing_grace_settlements` (migration 000214) — one settlement per Stripe subscription that ended with an unpaid invoice; Stripe ids only, no FK; guarded down. See "Stripe billing" above.
-- `accountguard_state` (migration 000189, #3680) — singleton activation marker for the account guard: one row, `activated_at` NULL until PR7b sets it; first reader is PR3's runner, which treats a missing row as an error. Guarded down; see "Account-guard maturity" above.
+- `accountguard_state` (migration 000189) — singleton activation marker for the account guard: one row, `activated_at` NULL until PR7b sets it; first reader is PR3's runner, which treats a missing row as an error. Guarded down; see "Account-guard maturity" above.

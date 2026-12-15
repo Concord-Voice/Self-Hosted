@@ -79,6 +79,9 @@ const (
 	PermDeafenMembersAnyRank Permission = 1 << 34 // Server-deafen a member of any rank
 	PermMoveMembersAnyRank   Permission = 1 << 35 // Move a member of any rank
 
+	// Server subscription management
+	PermManageSubscription Permission = 1 << 36 // Manage server Mach-tier subscription setup
+
 	// Administrator (superuser) - grants all permissions
 	// Use bit 62 instead of 63 to avoid int64 overflow (bit 63 is sign bit)
 	PermAdministrator Permission = 1 << 62
@@ -109,15 +112,15 @@ var AdminPermissions = ModeratorPermissions | PermManageChannels | PermManageRol
 // Owner does NOT get PermAdministrator by default (explicit security decision).
 // It holds the voice any-rank sub-permissions, which no preset does.
 var OwnerPermissions = AdminPermissions | PermManageServer | PermManageCryptoRotation | PermMentionEveryone |
-	AnyRankPermissions
+	AnyRankPermissions | PermManageSubscription
 
 // DangerousPermissions is the set an enforcing server withholds from a member
-// with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14, 25 and 30.
+// with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14, 25, 30 and 36.
 // ManageRolesAssign is deliberately absent (D6), as are the reversible voice
 // moderation bits, Invite, ViewAuditLog and MentionEveryone (spec §4, Q6).
 const DangerousPermissions = PermManageServer | PermManageRoles | PermManageChannels |
 	PermManageCryptoRotation | PermKick | PermBan | PermManageAllMessages | PermManageDevResources |
-	PermManageChannelPermissions
+	PermManageChannelPermissions | PermManageSubscription
 
 // ConcretePermissions is every NAMED permission except PermAdministrator: what
 // bit 62 means once it is expanded into real bits. It is a const rather than a
@@ -130,7 +133,8 @@ const ConcretePermissions = PermManageServer | PermManageRoles | PermManageRoles
 	PermJoinVoice | PermSpeak | PermMuteMembers | PermDeafenMembers | PermMoveMembers |
 	PermScreenShare | PermAttachFiles | PermUseExternalEmoji | PermMentionEveryone |
 	PermManageDevResources | PermMentionRoles | PermMentionUsers | PermVideo | PermTimeoutMembers |
-	PermManageChannelPermissions | PermMuteMembersAnyRank | PermDeafenMembersAnyRank | PermMoveMembersAnyRank
+	PermManageChannelPermissions | PermMuteMembersAnyRank | PermDeafenMembersAnyRank | PermMoveMembersAnyRank |
+	PermManageSubscription
 
 // TextChannelOverridablePermissions (C_text) is the set a permission override
 // on a text or bulletin channel may carry (#452, D-M11): bits 3, 10-15, 22,
@@ -168,11 +172,11 @@ const VoiceOnlyChannelPermissions = VoiceChannelOverridablePermissions &^ TextCh
 
 // ServerOnlyPermissions is every concrete permission that only means something
 // at server scope, so no override may carry it (#452): bits 0, 1, 2, 4-8, 23,
-// 25 and 29. With ChannelOverridablePermissions it partitions
+// 25, 29 and 36. With ChannelOverridablePermissions it partitions
 // ConcretePermissions.
 const ServerOnlyPermissions = PermManageServer | PermManageRoles | PermManageRolesAssign |
 	PermManageCryptoRotation | PermViewAuditLog | PermInvite | PermKick | PermBan |
-	PermUseExternalEmoji | PermManageDevResources | PermTimeoutMembers
+	PermUseExternalEmoji | PermManageDevResources | PermTimeoutMembers | PermManageSubscription
 
 // OverridablePermissionsForChannelType returns the catalog set for a channel of
 // the given type (#452, D-M11): C_voice for "voice" and C_text for every other
@@ -207,7 +211,7 @@ type MFAMask struct {
 // unchanged. Otherwise bit 62 is EXPANDED into ConcretePermissions — an
 // Administrator keeps every non-dangerous concrete bit, because Permission.Has
 // stops short-circuiting once bit 62 is cleared — and the dangerous bits are
-// removed. Undefined bits 31–32 and 36–61 pass through untouched; bit 63 is
+// removed. Undefined bits 31–32 and 37–61 pass through untouched; bit 63 is
 // never set. Apply is idempotent.
 func (m MFAMask) Apply(p Permission) Permission {
 	if !m.Enforcing || m.Enrolled {
@@ -303,5 +307,25 @@ var PermissionNames = map[Permission]string{
 	PermMuteMembersAnyRank:       "mute_members_any_rank",
 	PermDeafenMembersAnyRank:     "deafen_members_any_rank",
 	PermMoveMembersAnyRank:       "move_members_any_rank",
+	PermManageSubscription:       "manage_subscription",
 	PermAdministrator:            "administrator",
+}
+
+// CanManageServerSubscriptionSetup reports whether a principal has ownership
+// or delegated role authority to set up or pay for a new Mach subscription for
+// a server. Server owners are always allowed; non-owners require both the
+// server's allow_role_subscription_management toggle and PermManageSubscription
+// (or PermAdministrator via Permission.Has).
+//
+// This helper evaluates ownership/delegation authority only; mutating billing
+// routes must still enforce step-up MFA (mfaenforce.Require) when the server
+// enables dangerous-action MFA enforcement.
+func CanManageServerSubscriptionSetup(isOwner, allowRoleManagement bool, effectivePerms Permission) bool {
+	if isOwner {
+		return true
+	}
+	if !allowRoleManagement {
+		return false
+	}
+	return effectivePerms.Has(PermManageSubscription)
 }

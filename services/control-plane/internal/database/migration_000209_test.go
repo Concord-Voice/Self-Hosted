@@ -54,7 +54,7 @@ type migration209Fixture struct {
 
 func newMigration209Fixture(t *testing.T, label string) *migration209Fixture {
 	t.Helper()
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	f := &migration209Fixture{
 		ts:   ts,
 		ctx:  context.Background(),

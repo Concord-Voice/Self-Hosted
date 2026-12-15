@@ -173,7 +173,7 @@ func seedIncompleteVoiceChat(t *testing.T, db *sql.DB, owner, member, voiceID, c
 	// take the channel lock this test pins to the final transaction.
 	_, err = db.Exec(`INSERT INTO server_members (server_id, user_id) VALUES ($1, $2)`, serverID, owner)
 	require.NoError(t, err)
-	_, err = testdb.ExecReplica(db, `
+	_, err = testdb.ExecReplica(testdb.AdminDB(t), `
 		INSERT INTO channels (id, server_id, name, type, linked_voice_channel_id)
 		VALUES ($1, $2, 'incomplete-chat', 'text', $3)`, chatID, serverID, voiceID)
 	require.NoError(t, err)

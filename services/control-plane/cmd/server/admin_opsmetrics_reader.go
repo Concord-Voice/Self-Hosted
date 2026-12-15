@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -184,5 +185,53 @@ func openAdminOpsMetricsReader(
 	if err != nil {
 		return nil, nil, errors.Join(err, connection.Close(ctx))
 	}
-	return reader, connection.Close, nil
+	// The reader credential lasts one day. Renew it hourly while the reader is
+	// enabled; Close stops the loop before it disables the login.
+	ticker := time.NewTicker(adminOpsMetricsReaderRenewInterval)
+	stopRenewal := startAdminOpsMetricsReaderRenewal(ticker.C, func(renewCtx context.Context) error {
+		return database.RenewOpsMetricsReaderLogin(renewCtx, adminDB)
+	}, func(error) {
+		slog.Default().Warn("admin operations metrics reader renewal failed; retrying next interval",
+			"reason", "renew_refused")
+	})
+	closeFn := func(closeCtx context.Context) error {
+		stopRenewal()
+		ticker.Stop()
+		return connection.Close(closeCtx)
+	}
+	return reader, closeFn, nil
+}
+
+// adminOpsMetricsReaderRenewInterval is how often the control plane renews the
+// one-day reader credential.
+const adminOpsMetricsReaderRenewInterval = time.Hour
+
+// startAdminOpsMetricsReaderRenewal calls renew once per tick until the
+// returned stop function runs. A failed renewal is reported and retried on the
+// next tick. stop is idempotent and waits for the loop to exit.
+func startAdminOpsMetricsReaderRenewal(
+	ticks <-chan time.Time,
+	renew func(context.Context) error,
+	onError func(error),
+) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background()) // NOSONAR -- the returned stop owns cancel
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticks:
+				if err := renew(ctx); err != nil && ctx.Err() == nil && onError != nil {
+					onError(err)
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(cancel)
+		<-done
+	}
 }

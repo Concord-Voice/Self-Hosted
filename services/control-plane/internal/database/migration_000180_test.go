@@ -34,7 +34,7 @@ func migration000180InsertCustomer(q migrationExecer, userID uuid.UUID, customer
 }
 
 func TestMigration000180_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -67,7 +67,7 @@ func TestMigration000180_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000180_DownRefusesUnderLock(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000180DownSQL(t)
 
@@ -95,7 +95,7 @@ func TestMigration000180_DownRefusesUnderLock(t *testing.T) {
 }
 
 func TestMigration000180_Constraints(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	t.Run("one Customer per user and one user per Customer", func(t *testing.T) {

@@ -40,11 +40,11 @@ func BrokenResolver(t *testing.T, rdb *redis.Client) *rbac.Resolver {
 // fail until the returned restore runs (it also runs at cleanup). With atCommit
 // the refusal is a deferred constraint trigger, so the INSERT succeeds and the
 // COMMIT fails, which reaches a handler's commit-error branch.
-func RefusePendingKeyRequestInserts(t *testing.T, db *sql.DB, atCommit bool) (restore func()) {
+func RefusePendingKeyRequestInserts(t *testing.T, _ *sql.DB, atCommit bool) (restore func()) {
 	t.Helper()
 	// REPLACE and DROP IF EXISTS let a run that was killed before cleanup be
 	// followed by a fresh one instead of wedging on the leftovers.
-	_, err := db.Exec(`CREATE OR REPLACE FUNCTION test_refuse_insert() RETURNS trigger LANGUAGE plpgsql AS
+	_, err := AdminDB(t).Exec(`CREATE OR REPLACE FUNCTION test_refuse_insert() RETURNS trigger LANGUAGE plpgsql AS
 		$$ BEGIN RAISE EXCEPTION 'insert refused by test'; END $$`)
 	require.NoError(t, err)
 	done := false
@@ -53,10 +53,10 @@ func RefusePendingKeyRequestInserts(t *testing.T, db *sql.DB, atCommit bool) (re
 			return
 		}
 		done = true
-		if _, err := db.Exec(`DROP TRIGGER IF EXISTS test_refuse_insert ON pending_key_requests`); err != nil {
+		if _, err := AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_refuse_insert ON pending_key_requests`); err != nil {
 			t.Errorf("drop refuse-insert trigger: %v", err)
 		}
-		if _, err := db.Exec(`DROP FUNCTION IF EXISTS test_refuse_insert()`); err != nil {
+		if _, err := AdminDB(t).Exec(`DROP FUNCTION IF EXISTS test_refuse_insert()`); err != nil {
 			t.Errorf("drop refuse-insert function: %v", err)
 		}
 	}
@@ -67,9 +67,9 @@ func RefusePendingKeyRequestInserts(t *testing.T, db *sql.DB, atCommit bool) (re
 		create = `CREATE CONSTRAINT TRIGGER test_refuse_insert AFTER INSERT ON pending_key_requests
 			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_refuse_insert()`
 	}
-	_, err = db.Exec(`DROP TRIGGER IF EXISTS test_refuse_insert ON pending_key_requests`)
+	_, err = AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_refuse_insert ON pending_key_requests`)
 	require.NoError(t, err)
-	_, err = db.Exec(create)
+	_, err = AdminDB(t).Exec(create)
 	require.NoError(t, err)
 	return restore
 }

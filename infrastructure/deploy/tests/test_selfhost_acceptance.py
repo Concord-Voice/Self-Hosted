@@ -138,6 +138,14 @@ class _OwnedExecutor:
         self.capacity_model_mutation = None
         self.route_variant: str | None = None
         self.attested = False
+        # Database-role fixtures (#220): the shipped helper gates `up` until
+        # root has prepared the owner secret files.
+        self.db_secrets_ready = False
+        self.env_db_lines = (f"POSTGRES_PASSWORD=owner-password-in-secret-file\n"
+                             f"POSTGRES_APP_PASSWORD={self.APP_PASSWORD}\n")
+        self.role_attributes = "f|f|f|f|f|t"
+        self.ddl_probe_result = self._result(1, "", "ERROR:  42501: permission denied for schema public\n")
+        self.ddl_probes: list[tuple[list[str], str | None]] = []
         self.attested_media_ready = dict(self.ATTESTED_MEDIA_READY)
         self.local_cert_pem = self.LOCAL_CERT_PEM
         self.trust_copy: Path | None = None
@@ -168,6 +176,11 @@ class _OwnedExecutor:
         self.source_mutation = None
         self.log_sample_result = None
         self.invalid_logs_diagnostic = "selfhost-storage: unknown log service"
+
+    APP_PASSWORD = "5" * 64
+
+    def ships_db_roles(self) -> bool:
+        return self.attested and (self.workspace / "infrastructure/deploy/selfhost-db-roles.sh").is_file()
 
     @staticmethod
     def _result(returncode: int = 0, stdout: str = "", stderr: str = ""):
@@ -361,7 +374,8 @@ class _OwnedExecutor:
                 self.source_mutation(self)
             (self.workspace / ".env").write_text(
                 "DOMAIN=ci-selfhost.example.test\nPUBLIC_IP=127.0.0.1\n"
-                "SELFHOST_STORAGE_MODE=bundled\n",
+                "SELFHOST_STORAGE_MODE=bundled\n"
+                + (self.env_db_lines if self.ships_db_roles() else ""),
                 encoding="utf-8",
             )
             (self.workspace / ".env").chmod(0o600)
@@ -378,6 +392,12 @@ class _OwnedExecutor:
             published_mode = (self.workspace / ".env").stat().st_mode & 0o777
             self.events.append(("installer-valid", published_bytes, published_mode))
             return finish(self._result(stdout="installer: configuration written"))
+        if "selfhost-db-roles.sh" in command and "init-secrets" in argv:
+            if argv[:2] != ["sudo", "-n"] or not self.ships_db_roles():
+                raise AssertionError("database secrets must be prepared as root from the shipped helper")
+            self.db_secrets_ready = True
+            self.events.append(("db-secrets", "init-secrets"))
+            return finish(self._result(stderr="selfhost-db-roles: owner-password and owner-pgpass ready\n"))
         if "provision-cert.sh" in command:
             self.tls_ready = True
             self.events.append(("provision-tls", "local"))
@@ -561,6 +581,10 @@ class _OwnedExecutor:
                         self.stack = "running"
                     self.events.append(("guard-log", str(code), reason, before, self.stack))
                     return finish(self._result(code, "", reason))
+                if self.ships_db_roles() and not self.db_secrets_ready:
+                    reason = "selfhost-db-roles: the database secret files are missing"
+                    self.events.append(("guard-db-roles", "1", reason, self.stack, self.stack))
+                    return finish(self._result(1, "", reason + "\n"))
                 if not self.tls_ready:
                     self.guard_count["tls"] += 1
                     before = self.stack
@@ -632,6 +656,13 @@ class _OwnedExecutor:
                 raise AssertionError(f"fixture sent an unmodeled wrapper action: {argv!r}")
             self.events.append(("wrapper", verb))
             return finish(self._result(stdout=f"{verb} completed"))
+        if "psql" in command and "pg_roles" in operation:
+            self.events.append(("role-attributes", self.role_attributes))
+            return finish(self._result(stdout=self.role_attributes + "\n"))
+        if "selfhost_acceptance_ddl_probe" in operation:
+            self.ddl_probes.append((captured_argv, input_text))
+            self.events.append(("ddl-probe", self.ddl_probe_result.returncode))
+            return finish(self.ddl_probe_result)
         if "psql" in command and "INSERT" in operation.upper():
             self.row_present = True
             self.events.append(("db", "insert"))
@@ -3287,6 +3318,9 @@ class _PublicBundleAcceptanceFixture:
     """
 
     attested = False
+    # Attested bundles ship the database-role helper unless a test models an
+    # earlier release without it.
+    ships_db_roles = True
     assert_no_mutations = AcceptanceRunnerTests.assert_no_mutations
     REQUIRED = Counter({
         ("host", "host_floors"): 2, ("tools", "tool_versions"): 1,
@@ -3316,6 +3350,9 @@ class _PublicBundleAcceptanceFixture:
             (self.workspace / "infrastructure/deploy/provision-production.sh").unlink()
         helper = "infrastructure/deploy/selfhost-security-event-logging.sh"
         (self.workspace / helper).write_bytes((ROOT / helper).read_bytes())
+        if attested and self.ships_db_roles:
+            roles = "infrastructure/deploy/selfhost-db-roles.sh"
+            (self.workspace / roles).write_bytes((ROOT / roles).read_bytes())
         files = {str(path.relative_to(self.workspace)): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in sorted(self.workspace.rglob("*")) if path.is_file()}
         manifest = {"version": version, "root": self.workspace.name, "profile": "services", "files": files}
@@ -3731,6 +3768,108 @@ class PublicBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.TestC
 
 class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.TestCase):
     attested = True
+    REQUIRED = _PublicBundleAcceptanceFixture.REQUIRED + Counter({
+        ("render", "db_role_secrets"): 1,
+        ("observe", "runtime_role_attributes"): 1,
+        ("observe", "runtime_role_ddl_refused"): 1,
+    })
+
+    def fresh_bundle(self):
+        # Each case gets its own owned workspace; make_bundle renames it.
+        _PublicBundleAcceptanceFixture.setUp(self)
+        self.make_bundle()
+
+    def test_fresh_install_prepares_database_secrets_before_the_tls_guard(self):
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(), 0)
+        names = [event[0] for event in self.executor.events]
+        guard = names.index("guard-db-roles")
+        prepared = names.index("db-secrets")
+        self.assertLess(names.index("provision-log"), guard)
+        self.assertLess(guard, prepared)
+        self.assertLess(prepared, names.index("provision-tls"))
+        self.assertEqual(names.count("guard-db-roles"), 1)
+        self.assertEqual(self.executor.events[guard][2],
+                         "selfhost-db-roles: the database secret files are missing")
+        init, = [call for call in self.executor.calls if "init-secrets" in call]
+        self.assertEqual(init[:2], ["sudo", "-n"])
+        self.assertEqual(init[-2:], [str(self.workspace / "infrastructure/deploy/selfhost-db-roles.sh"),
+                                     "init-secrets"])
+        self.assertEqual(Counter((row["stage"], row["assertion"]) for row in self.record()["checks"]),
+                         self.REQUIRED)
+
+    def test_fresh_install_runtime_role_has_no_elevated_attribute_and_no_ddl(self):
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(), 0)
+        query, = [call for call in self.executor.calls if any("pg_roles" in part for part in call)]
+        sql = query[-1]
+        for attribute in ("rolsuper", "rolcreaterole", "rolcreatedb", "rolreplication",
+                          "rolbypassrls", "rolcanlogin"):
+            self.assertIn(attribute, sql)
+        self.assertIn(acceptance._RUNTIME_LOGIN_ROLE, sql)
+        self.assertEqual(query[query.index("-U") + 1], "concord")
+        (argv, stdin), = self.executor.ddl_probes
+        self.assertEqual(stdin, _OwnedExecutor.APP_PASSWORD + "\n")
+        self.assertFalse(any(_OwnedExecutor.APP_PASSWORD in part for part in argv))
+        self.assertEqual(argv[argv.index("exec"):argv.index("exec") + 3], ["exec", "-T", "postgres"])
+        self.assertEqual(argv[-1], acceptance._RUNTIME_LOGIN_ROLE)
+        self.assertIn("VERBOSITY=verbose", " ".join(argv))
+        receipt = (self.evidence / "evidence.json").read_text(encoding="utf-8")
+        self.assertNotIn(_OwnedExecutor.APP_PASSWORD, receipt)
+
+    def test_fresh_install_refuses_an_elevated_runtime_role(self):
+        for attributes in ("t|f|f|f|f|t", "f|t|f|f|f|t", "f|f|t|f|f|t", "f|f|f|t|f|t",
+                           "f|f|f|f|t|t", "f|f|f|f|f|f", "", "f|f|f|f|f|t\nf|f|f|f|f|t"):
+            with self.subTest(attributes=attributes):
+                self.fresh_bundle()
+                self.executor.role_attributes = attributes
+                self.assertEqual(self.invoke_bundle(), 1)
+                self.assertEqual(self.record()["checks"][-1],
+                                 {"stage": "observe", "assertion": "runtime_role_attributes",
+                                  "status": "FAIL", "code": "DB_ROLES_INVALID"})
+                self.assertEqual(self.executor.ddl_probes, [])
+
+    def test_fresh_install_refuses_ddl_that_is_not_an_insufficient_privilege_error(self):
+        cases = (
+            _OwnedExecutor._result(0, "CREATE TABLE\n", ""),
+            _OwnedExecutor._result(1, "", "ERROR:  42P07: relation already exists\n"),
+            _OwnedExecutor._result(124, "", "ERROR:  42501: permission denied\n"),
+            _OwnedExecutor._result(2, "", "psql: error: connection refused\n"),
+        )
+        for result in cases:
+            with self.subTest(result=result):
+                self.fresh_bundle()
+                self.executor.ddl_probe_result = result
+                self.assertEqual(self.invoke_bundle(), 1)
+                self.assertEqual(self.record()["checks"][-1],
+                                 {"stage": "observe", "assertion": "runtime_role_ddl_refused",
+                                  "status": "FAIL", "code": "DB_ROLES_INVALID"})
+
+    def test_fresh_install_refuses_a_missing_or_malformed_runtime_password(self):
+        for lines in ("POSTGRES_PASSWORD=owner-password-in-secret-file\nPOSTGRES_APP_PASSWORD=short\n",
+                      "POSTGRES_PASSWORD=owner-password-in-secret-file\n",
+                      "POSTGRES_PASSWORD=owner-password-in-secret-file\n"
+                      f"POSTGRES_APP_PASSWORD={'5' * 64}\nPOSTGRES_APP_PASSWORD={'6' * 64}\n",
+                      f"POSTGRES_PASSWORD=owner-password-in-secret-file\nexport POSTGRES_APP_PASSWORD={'5' * 64}\n"):
+            with self.subTest(lines=lines):
+                self.fresh_bundle()
+                self.executor.env_db_lines = lines
+                self.assertEqual(self.invoke_bundle(), 1)
+                self.assertEqual(self.record()["checks"][-1],
+                                 {"stage": "observe", "assertion": "runtime_role_ddl_refused",
+                                  "status": "FAIL", "code": "DB_ROLES_INVALID"})
+                self.assertEqual(self.executor.ddl_probes, [])
+
+    def test_release_without_the_database_role_helper_skips_the_role_checks(self):
+        self.ships_db_roles = False
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(), 0)
+        names = [event[0] for event in self.executor.events]
+        for name in ("guard-db-roles", "db-secrets", "role-attributes"):
+            self.assertNotIn(name, names)
+        self.assertEqual(self.executor.ddl_probes, [])
+        self.assertEqual(Counter((row["stage"], row["assertion"]) for row in self.record()["checks"]),
+                         _PublicBundleAcceptanceFixture.REQUIRED)
     DEPENDENCY_MARKER = "rebuild: starting the voice services' dependencies: postgres redis nats"
 
     def test_media_build_progress_accepts_only_complete_owned_build_lines(self):
@@ -4545,6 +4684,625 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
         self.assertEqual(self.executor.calls, [])
         self.assert_before_preparation()
 
+
+
+class _UpgradeTranscriptExecutor:
+    """Answers the upgrade lane's commands and records one key per call (#220)."""
+
+    COUNTS = "2|1|5|1"
+    MARKER = "owner-password-in-secret-file"
+    OWNER = "9" * 64
+    APP = "7" * 64
+
+    def __init__(self, test):
+        self.test = test
+        self.calls: list[list[str]] = []
+        self.inputs: list[str | None] = []
+        self.keys: list[tuple] = []
+        self.switched = False
+        self.rolled_back = False
+        self.secrets_ready = False
+        self.ups_after_switch = 0
+        self.migration_reads = 0
+        self.variant: str | None = None
+
+    @staticmethod
+    def _result(returncode=0, stdout="", stderr=""):
+        return acceptance.CommandResult(returncode, stdout, stderr)
+
+    def key(self, argv, input_text):
+        text = " ".join(argv) + " " + (input_text or "")
+        wrapper = [i for i, part in enumerate(argv) if part.endswith("/infrastructure/deploy/concord-selfhost")]
+        if wrapper:
+            rest = ["<backup>" if part == str(self.test.backup_root)
+                    else "<archive>" if part == str(self.test.backup_root / self.test.ARCHIVE) else part
+                    for part in argv[wrapper[0] + 1:]]
+            return ("sudo-wrapper" if argv[0] == "sudo" else "wrapper", *rest)
+        if "init-secrets" in argv:
+            return ("init-secrets", argv[0])
+        if argv[0] == "install":
+            return ("copy-env",)
+        if argv[0] == "mv":
+            return ("mv", Path(argv[3]).name, Path(argv[4]).name)
+        if argv[:3] == ["sudo", "-n", "stat"]:
+            return ("secret-stat",)
+        if argv[0] == "mkdir":
+            return ("mkdir",)
+        if argv[0] == "stat":
+            return ("nats-stat",)
+        if argv[:3] == ["docker", "volume", "ls"]:
+            return ("volume-ls",)
+        if argv[:2] == ["docker", "start"]:
+            return ("docker-start", argv[2])
+        if argv[:2] == ["docker", "run"]:
+            return ("nats-save",) if argv[-1] == acceptance._UPGRADE_NATS_SAVE else ("nats-load",)
+        for marker, name in (("selfhost_acceptance_ddl_probe", "ddl-probe"), ("rolname ~", "runtime-roles"),
+                             ("pg_roles", "role-attributes"),
+                             ("schema_migrations", "migrations"), ("count(*)", "counts"),
+                             ("INSERT INTO users", "seed")):
+            if marker in text:
+                return (name,)
+        raise AssertionError(f"upgrade transcript sent an unmodeled command: {argv!r}")
+
+    def run(self, argv, timeout, input_text=None):
+        argv = list(argv)
+        if argv[:3] == ["sudo", "-n", "/usr/bin/python3"]:
+            argv = ["sudo", "-n", *argv[7:]]
+        self.calls.append(argv)
+        self.inputs.append(input_text)
+        key = self.key(argv, input_text)
+        self.keys.append(key)
+        install = self.test.install_root
+        if key == ("wrapper", "up"):
+            if not self.switched:
+                return self._result(stdout="up completed")
+            if not self.secrets_ready:
+                return self._result(1, "", "selfhost-db-roles: the database owner password has not been "
+                                           "moved to its secret files\n")
+            self.ups_after_switch += 1
+            state = "updated" if self.ups_after_switch == 1 or self.variant == "rerun-updated" else "unchanged"
+            return self._result(0, "up completed\n", f"selfhost-db-roles: login {state}\n")
+        if key == ("wrapper", "backup", "--out", "<backup>", "--json"):
+            self.test.backup_root.mkdir(mode=0o700)
+            (self.test.backup_root / self.test.ARCHIVE).write_bytes(b"owned backup fixture")
+            return self._result(stdout=json.dumps({"schema": 1, "ok": True, "archive": self.test.ARCHIVE}) + "\n")
+        if key == ("copy-env",):
+            if argv != ["install", "-m", "0600", "--", str(install / ".env"), str(self.test.candidate_tree / ".env")]:
+                raise AssertionError("environment copy is not the runbook form")
+            (self.test.candidate_tree / ".env").write_bytes((install / ".env").read_bytes())
+            (self.test.candidate_tree / ".env").chmod(0o600)
+            return self._result()
+        if key[0] == "mv":
+            if argv[1:3] != ["-T", "--"]:
+                raise AssertionError("tree moves must use mv -T --")
+            os.rename(argv[3], argv[4])
+            if argv[4] == str(install):
+                self.rolled_back = self.switched
+                self.switched = True
+            return self._result()
+        if key == ("mkdir",):
+            if argv != ["mkdir", "-m", "0700", "--", str(self.test.rollback_root)]:
+                raise AssertionError("rollback directory is not created 0700")
+            self.test.rollback_root.mkdir(mode=0o700)
+            return self._result()
+        if key == ("volume-ls",):
+            listed = {"volume-none": "", "volume-two": "concord-selfhost-100_nats-data\nother_nats-data\n"}
+            return self._result(stdout=listed.get(self.variant, "concord-selfhost-100_nats-data\n"))
+        if key == ("nats-stat",):
+            return self._result(stdout="600\n")
+        if key == ("wrapper", "db-roles-rollback", "--confirm"):
+            line = "rollback refused" if self.variant == "rollback-refused" else acceptance._UPGRADE_ROLLBACK_LINE
+            (install / ".env").write_bytes((install / ".env.pre-db-roles").read_bytes())
+            return self._result(0, "", line + "\n")
+        if key == ("runtime-roles",):
+            return self._result(stdout=("1" if self.variant == "roles-left" else "0") + "\n")
+        if key[0] == "init-secrets":
+            env = install / ".env"
+            original = env.read_bytes()
+            # As the helper: only a `.env` that still holds the owner password is kept.
+            if f"POSTGRES_PASSWORD={acceptance._DB_ROLES_MARKER}\n" not in original.decode():
+                (install / ".env.pre-db-roles").write_bytes(original)
+                (install / ".env.pre-db-roles").chmod(0o600)
+            lines = [line for line in original.decode().splitlines() if not line.startswith(("POSTGRES_PASSWORD=", "POSTGRES_APP_PASSWORD="))]
+            marker = "WRONG" if self.variant == "env-no-marker" else self.MARKER
+            env.write_text("\n".join(lines + [f"POSTGRES_PASSWORD={marker}", f"POSTGRES_APP_PASSWORD={self.APP}"])
+                           + "\n", encoding="utf-8")
+            self.secrets_ready = True
+            return self._result(0, "", "selfhost-db-roles: owner-password and owner-pgpass ready\n")
+        if key == ("counts",):
+            drift = self.variant == "counts-drift" and self.switched
+            if self.variant == "seed-missing" and not self.switched:
+                return self._result(stdout="2|1|5|0\n")
+            return self._result(stdout=("2|1|4|1" if drift else self.COUNTS) + "\n")
+        if key == ("migrations",):
+            if not self.switched or self.rolled_back:
+                return self._result(stdout="219|f\n")
+            self.migration_reads += 1
+            changed = self.variant == "migrations-change" and self.migration_reads > 1
+            return self._result(stdout=("222|f" if changed else "221|f") + "\n")
+        if key == ("role-attributes",):
+            return self._result(stdout="f|f|f|f|f|t\n")
+        if key == ("ddl-probe",):
+            return self._result(1, "", "ERROR:  42501: permission denied for schema public\n")
+        if key == ("secret-stat",):
+            mode = "440" if self.variant == "secret-mode" else "400"
+            return self._result(stdout=f"/etc/concord-db/secrets/owner-password {mode} 70 1\n"
+                                       "/etc/concord-db/secrets/owner-pgpass 400 10006 1\n")
+        if key == ("wrapper", "restore", "<archive>", "--confirm") and self.variant == "restore-failed":
+            return self._result(2, "", "restore refused\n")
+        return self._result(stdout="ok\n")
+
+
+class UpgradeAcceptanceTests(unittest.TestCase):
+    """The upgrade lane, step by step, against a recorded transcript (#220)."""
+
+    ARCHIVE = "concord-backup-20261213T000000Z.tar.gz"
+    PREVIOUS_ONLY = ("render", "local_only")
+    TRANSCRIPT = [
+        ("wrapper", "up"), ("wrapper", "health"), ("seed",), ("counts",), ("migrations",),
+        ("volume-ls",), ("mkdir",), ("wrapper", "stop"), ("nats-save",), ("nats-stat",),
+        ("docker-start", "concordvoice-postgres"),
+        ("wrapper", "backup", "--out", "<backup>", "--json"), ("copy-env",),
+        ("wrapper", "stop"), ("wrapper", "down"), ("wrapper", "status", "--json"),
+        ("mv", "concord-selfhost-1.0.0", "prior-concord-selfhost-1.0.0"),
+        ("mv", "concord-selfhost-1.1.0", "concord-selfhost-1.0.0"),
+        ("wrapper", "up"), ("init-secrets", "sudo"), ("wrapper", "up"), ("wrapper", "status", "--json"),
+        ("wrapper", "health"), ("counts",), ("role-attributes",), ("ddl-probe",), ("secret-stat",),
+        ("migrations",), ("wrapper", "up"), ("migrations",),
+        ("wrapper", "down"), ("wrapper", "db-roles-rollback", "--confirm"),
+        ("mv", "concord-selfhost-1.0.0", "concord-selfhost-1.1.0"),
+        ("mv", "prior-concord-selfhost-1.0.0", "concord-selfhost-1.0.0"),
+        ("nats-load",), ("wrapper", "restore", "<archive>", "--confirm"), ("wrapper", "health"),
+        ("migrations",), ("counts",), ("runtime-roles",),
+    ]
+    RENDERED = {
+        "services": {"postgres": {"image": "concordvoice-postgres:16-alpine",
+                                  "container_name": "concordvoice-postgres"},
+                     "nats": {"volumes": [{"type": "volume", "source": "nats-data", "target": "/data"}]}},
+        "volumes": {"nats-data": {"name": "concord-selfhost-100_nats-data"}},
+    }
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.install_root = self.root / "concord-selfhost-1.0.0"
+        (self.install_root / "infrastructure/deploy").mkdir(parents=True)
+        self.candidate_tree = self.root / "stage" / "concord-selfhost-1.1.0"
+        (self.candidate_tree / "infrastructure/deploy").mkdir(parents=True)
+        self.run_temp = self.root / "run-temp"
+        self.evidence = self.run_temp / "evidence"
+        self.evidence.mkdir(parents=True, mode=0o700)
+        self.backup_root = self.run_temp / "upgrade-backup"
+        self.rollback_root = self.run_temp / "upgrade-rollback"
+        common = {"schema": "selfhost-bundle-identity/v2", "acceptance_sha": "e" * 40,
+                  "acceptance_run_id": 702, "acceptance_run_attempt": 2, "build_run_attempt": 1,
+                  "manifest_sha256": "1" * 64, "sums_sha256": "2" * 64, "sbom_sha256": "3" * 64,
+                  "manifest_path": "/home/qa/x/selfhost-manifest.json", "sums_path": "/home/qa/x/SHA256SUMS"}
+        self.previous = dict(common, tag="v1.0.0", version="1.0.0", source_sha="a" * 40, bundle_sha256="4" * 64,
+                             build_run_id=601, artifact_id=603,
+                             archive_path="/home/qa/previous-assets/concord-selfhost-1.0.0.tar.gz",
+                             sbom_path="/home/qa/previous-assets/concord-selfhost-v1.0.0.cdx.json")
+        self.candidate = dict(common, tag="v1.1.0", version="1.1.0", source_sha="b" * 40, bundle_sha256="5" * 64,
+                              build_run_id=701, artifact_id=703,
+                              archive_path="/home/qa/release-assets/concord-selfhost-1.1.0.tar.gz",
+                              sbom_path="/home/qa/release-assets/concord-selfhost-v1.1.0.cdx.json")
+        self.previous_path = self.root / "previous-identity.json"
+        self.candidate_path = self.root / "identity.json"
+        self.previous_paths = {"docker-compose.yml", "infrastructure/deploy/concord-selfhost"}
+        self.executor = _UpgradeTranscriptExecutor(self)
+
+    def verified(self, path, workspace):
+        if path == self.previous_path and workspace == self.install_root:
+            return dict(self.previous), set(self.previous_paths)
+        if path == self.candidate_path and workspace == self.candidate_tree:
+            return dict(self.candidate), {"docker-compose.yml", acceptance._DB_ROLES_HELPER}
+        raise AcceptanceErrorForTest
+
+    def previous_install(self):
+        """Stand-ins for the shared fresh-install steps, which their own tests cover."""
+        def host_facts(runner):
+            runner._record("host", "host_floors", "PASS")
+            runner._record("tools", "tool_versions", "PASS")
+
+        def project_identity(runner):
+            runner.project = "concord-selfhost-100"
+
+        def project_is_empty(runner):
+            runner._record("host", "host_floors", "PASS")
+
+        def installer(runner):
+            # A release that ships the helper writes the marker at install.
+            owner = (f"{acceptance._DB_ROLES_MARKER}\nPOSTGRES_APP_PASSWORD={self.executor.APP}"
+                     if acceptance._DB_ROLES_HELPER in runner.bundle_paths else self.executor.OWNER)
+            (runner.workspace / ".env").write_text(f"DOMAIN=ci.example.test\nPOSTGRES_PASSWORD={owner}\n",
+                                                   encoding="utf-8")
+            (runner.workspace / ".env").chmod(0o600)
+            runner._record("render", "evidence_safety", "PASS")
+
+        def compose_model(runner):
+            for assertion in ("port_posture", "coturn_mount", "host_capacity"):
+                runner._record("render", assertion, "PASS")
+            return json.loads(json.dumps(self.RENDERED))
+
+        def guarded(runner):
+            runner._record("render", "local_only", "PASS")
+            runner._record("render", "coturn_mount", "PASS")
+            if acceptance._DB_ROLES_HELPER in runner.bundle_paths:
+                runner._record("render", "db_role_secrets", "PASS")
+
+        def nginx(runner):
+            runner._record("render", "local_only", "PASS")
+
+        return mock.patch.multiple(acceptance.AcceptanceRunner, _host_facts=host_facts,
+                                   _project_identity=project_identity, _project_is_empty=project_is_empty,
+                                   _installer=installer, _compose_model=compose_model,
+                                   _guarded_preparation=guarded, _activate_nginx=nginx)
+
+    def environment(self):
+        return dict(AcceptanceRunnerTests.HOSTED, GITHUB_EVENT_NAME="workflow_dispatch",
+                    GITHUB_REF="refs/heads/main", GITHUB_REF_NAME="main", GITHUB_SHA="e" * 40,
+                    GITHUB_RUN_ID="702", GITHUB_RUN_ATTEMPT="2", GITHUB_REPOSITORY="Concord-Voice/Self-Hosted",
+                    GITHUB_REF_PROTECTED="true", RUNNER_TEMP=str(self.run_temp))
+
+    def run_upgrade(self):
+        runner = acceptance.UpgradeRunner(self.executor, self.install_root, self.evidence,
+                                          self.candidate_path, self.previous_path, self.candidate_tree)
+        with mock.patch.dict(os.environ, self.environment(), clear=True), \
+             mock.patch.object(acceptance.platform, "system", return_value="Linux"), \
+             mock.patch.object(acceptance.os, "getuid", return_value=1000), \
+             mock.patch.object(acceptance, "verify_bundle_identity", side_effect=self.verified), \
+             self.previous_install():
+            return runner.run()
+
+    def record(self):
+        return json.loads((self.evidence / "evidence.json").read_text(encoding="utf-8"))
+
+    def assert_failed_at(self, assertion, code="UPGRADE_INVALID"):
+        with self.assertRaises(acceptance.AcceptanceError) as caught:
+            self.run_upgrade()
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual(self.record()["checks"][-1],
+                         {"stage": "upgrade", "assertion": assertion, "status": "FAIL", "code": code})
+
+    def test_upgrade_follows_the_archive_procedure_and_proves_the_runtime_role(self):
+        report = self.run_upgrade()
+        self.assertEqual(self.executor.keys, self.TRANSCRIPT)
+        self.assertEqual(report, acceptance.validate_upgrade_success(self.record()))
+        self.assertEqual(report["schema"], "selfhost-upgrade-acceptance/v1")
+        self.assertEqual((report["tag"], report["previous_tag"]), ("v1.1.0", "v1.0.0"))
+        self.assertEqual(report["previous_build_run_id"], 601)
+        self.assertEqual(report["checks"][-1], {"stage": "privacy", "assertion": "evidence_safety",
+                                                "status": "PASS", "code": "OK"})
+        # The rollback puts the previous tree back at the original path and
+        # keeps the candidate tree where it was staged.
+        self.assertFalse((self.root / "stage" / "prior-concord-selfhost-1.0.0").exists())
+        self.assertTrue(self.candidate_tree.is_dir())
+        self.assertTrue((self.install_root / "infrastructure/deploy").is_dir())
+        self.assertEqual(report["checks"][-2], {"stage": "upgrade", "assertion": "rollback",
+                                                "status": "PASS", "code": "OK"})
+        init = self.executor.calls[self.TRANSCRIPT.index(("init-secrets", "sudo"))]
+        self.assertEqual(init, ["sudo", "-n", "bash",
+                                str(self.install_root / "infrastructure/deploy/selfhost-db-roles.sh"), "init-secrets"])
+        probe = self.TRANSCRIPT.index(("ddl-probe",))
+        self.assertEqual(self.executor.inputs[probe], self.executor.APP + "\n")
+        evidence = (self.evidence / "evidence.json").read_text(encoding="utf-8")
+        for secret in (self.executor.OWNER, self.executor.APP):
+            self.assertFalse(any(secret in part for call in self.executor.calls for part in call))
+            self.assertNotIn(secret, evidence)
+
+    def test_upgrade_refuses_a_seed_that_left_no_application_records(self):
+        self.executor.variant = "seed-missing"
+        self.assert_failed_at("previous_seeded")
+
+    def test_env_marker_in_the_prepared_lane_expects_no_backfill_snapshot(self):
+        runner = acceptance.UpgradeRunner(self.executor, self.install_root, self.evidence,
+                                          self.candidate_path, self.previous_path, self.candidate_tree)
+        (self.install_root / ".env").write_text(f"POSTGRES_PASSWORD={acceptance._DB_ROLES_MARKER}\n",
+                                                encoding="utf-8")
+        with mock.patch.object(runner, "_runtime_password"), mock.patch.object(runner, "_record") as record:
+            runner._env_marker(True)
+            record.assert_called_once_with("upgrade", "env_marker", "PASS")
+            with self.assertRaises(acceptance.AcceptanceError) as caught:
+                runner._env_marker(False)
+            self.assertEqual(caught.exception.code, "UPGRADE_INVALID")
+            (self.install_root / ".env.pre-db-roles").write_text("old\n", encoding="utf-8")
+            with self.assertRaises(acceptance.AcceptanceError) as caught:
+                runner._env_marker(True)
+            self.assertEqual(caught.exception.code, "UPGRADE_INVALID")
+
+    def test_upgrade_refuses_a_rerun_that_changes_the_login_or_the_schema(self):
+        self.executor.variant = "rerun-updated"
+        self.assert_failed_at("rerun_unchanged")
+        self.setUp()
+        self.executor.variant = "migrations-change"
+        self.assert_failed_at("rerun_unchanged")
+
+    def test_upgrade_refuses_lost_rows_a_missing_marker_and_loose_secret_files(self):
+        for variant, assertion, code in (("counts-drift", "data_preserved", "UPGRADE_INVALID"),
+                                         ("env-no-marker", "env_marker", "UPGRADE_INVALID"),
+                                         ("secret-mode", "secret_files", "UPGRADE_INVALID"),
+                                         ("restore-failed", "rollback", "COMMAND_FAILED"),
+                                         ("rollback-refused", "rollback", "UPGRADE_INVALID"),
+                                         ("roles-left", "rollback", "UPGRADE_INVALID")):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                self.assert_failed_at(assertion, code)
+
+    def test_rollback_point_and_rollback_follow_the_runbook(self):
+        self.run_upgrade()
+        calls = dict(zip(self.executor.keys, self.executor.calls))
+        rollback = str(self.rollback_root)
+        self.assertEqual(calls[("volume-ls",)],
+                         ["docker", "volume", "ls", "--quiet",
+                          "--filter", "label=com.docker.compose.project=concord-selfhost-100",
+                          "--filter", "label=com.docker.compose.volume=nats-data"])
+        self.assertEqual(calls[("nats-save",)],
+                         ["docker", "run", "--rm", "--entrypoint", "sh",
+                          "-v", "concord-selfhost-100_nats-data:/data:ro", "-v", f"{rollback}:/out",
+                          "concordvoice-postgres:16-alpine", "-c",
+                          "tar -C /data -cpf /out/nats-data.tar . && chmod 600 /out/nats-data.tar"])
+        self.assertEqual(calls[("nats-stat",)], ["stat", "-c", "%a", "--", f"{rollback}/nats-data.tar"])
+        self.assertEqual(calls[("docker-start", "concordvoice-postgres")],
+                         ["docker", "start", "concordvoice-postgres"])
+        self.assertEqual(calls[("nats-load",)],
+                         ["docker", "run", "--rm", "--entrypoint", "sh",
+                          "-v", "concord-selfhost-100_nats-data:/data", "-v", f"{rollback}:/in:ro",
+                          "concordvoice-postgres:16-alpine", "-c",
+                          "find /data -mindepth 1 -delete && tar -C /data -xpf /in/nats-data.tar"])
+        wrapper = str(self.install_root / "infrastructure/deploy/concord-selfhost")
+        # The operator runs both; the previous release's restore is not root.
+        self.assertEqual(calls[("wrapper", "db-roles-rollback", "--confirm")],
+                         ["bash", wrapper, "db-roles-rollback", "--confirm"])
+        self.assertEqual(calls[("wrapper", "restore", "<archive>", "--confirm")],
+                         ["bash", wrapper, "restore", str(self.backup_root / self.ARCHIVE), "--confirm"])
+        self.assertNotIn("sudo-wrapper", {key[0] for key in self.executor.keys})
+        # The previous release's tree and `.env` are back at the install path.
+        self.assertFalse((self.install_root / ".env.pre-db-roles").exists())
+        self.assertIn(f"POSTGRES_PASSWORD={self.executor.OWNER}",
+                      (self.install_root / ".env").read_text(encoding="utf-8"))
+
+    def test_rollback_point_fails_closed_without_exactly_one_nats_volume(self):
+        for variant in ("volume-none", "volume-two"):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                self.assert_failed_at("pre_upgrade_backup")
+                self.assertNotIn(("mkdir",), self.executor.keys)
+                self.assertNotIn(("wrapper", "stop"), self.executor.keys)
+        for change in (lambda m: m["volumes"]["nats-data"].update(name="other_nats-data"),
+                       lambda m: m["services"]["nats"].update(volumes=[]),
+                       lambda m: m["services"].pop("postgres")):
+            with self.subTest(change=change):
+                self.setUp()
+                self.RENDERED = json.loads(json.dumps(type(self).RENDERED))
+                change(self.RENDERED)
+                self.assert_failed_at("pre_upgrade_backup")
+                self.assertNotIn(("mkdir",), self.executor.keys)
+
+    def test_previous_release_with_db_roles_has_no_rollback_row(self):
+        self.previous_paths.add(acceptance._DB_ROLES_HELPER)
+        self.executor.secrets_ready = True
+        self.executor.ups_after_switch = 1
+        report = self.run_upgrade()
+        self.assertNotIn(("wrapper", "db-roles-rollback", "--confirm"), self.executor.keys)
+        self.assertEqual(self.executor.keys[-1], ("migrations",))
+        self.assertNotIn(("upgrade", "rollback"), {(r["stage"], r["assertion"]) for r in report["checks"]})
+        self.assertFalse((self.install_root / ".env.pre-db-roles").exists())
+        self.assertEqual(report, acceptance.validate_upgrade_success(self.record()))
+        # A rollback row in a prepared lane, or none in an unprepared one, is incomplete.
+        extra = json.loads(json.dumps(self.record()))
+        extra["checks"].insert(-1, {"stage": "upgrade", "assertion": "rollback", "status": "PASS", "code": "OK"})
+        with self.assertRaises(acceptance.AcceptanceError):
+            acceptance.validate_upgrade_success(extra)
+
+    def test_upgrade_refuses_a_previous_release_that_does_not_sort_below_the_candidate(self):
+        for tag in ("v1.1.0", "v1.2.0", "v1.1.1-beta.1", "v2.0.0-beta.1"):
+            with self.subTest(tag=tag):
+                self.setUp()
+                self.previous.update(tag=tag, version=tag[1:])
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual(caught.exception.code, "BUNDLE_IDENTITY_INVALID")
+                self.assertEqual(self.executor.calls, [])
+        self.setUp()
+        self.previous.update(tag="v1.1.0-beta.3", version="1.1.0-beta.3")
+        self.run_upgrade()
+
+    def test_upgrade_refuses_mismatched_acceptance_identities_and_reused_builds(self):
+        # The previous identity is bound to the protected run first; the
+        # candidate must then name the same run and a different build.
+        for change in ({"acceptance_run_id": 9}, {"acceptance_sha": "f" * 40}, {"build_run_id": 601},
+                       {"artifact_id": 603},
+                       {"archive_path": "/home/qa/previous-assets/concord-selfhost-1.1.0.tar.gz"}):
+            with self.subTest(change=change):
+                self.setUp()
+                self.candidate.update(change)
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual(caught.exception.code, "BUNDLE_IDENTITY_INVALID")
+                self.assertEqual(self.executor.calls, [])
+
+    def test_upgrade_evidence_validation_requires_the_complete_lane(self):
+        self.run_upgrade()
+        record = self.record()
+        acceptance.validate_upgrade_success(record)
+        for mutate in (lambda r: r["checks"].pop(3), lambda r: r["checks"].pop(-2),
+                       lambda r: r["checks"].insert(-1, {"stage": "render", "assertion": "db_role_secrets",
+                                                         "status": "PASS", "code": "OK"}),
+                       lambda r: r.update(previous_tag="v1.1.0"),
+                       lambda r: r.update(previous_bundle_sha256="x"), lambda r: r.pop("previous_source_sha")):
+            broken = json.loads(json.dumps(record))
+            mutate(broken)
+            with self.assertRaises(acceptance.AcceptanceError):
+                acceptance.validate_upgrade_success(broken)
+
+    def test_cli_requires_both_identities_and_the_candidate_tree_for_upgrade_mode(self):
+        env = self.environment()
+        cases = (
+            ["--upgrade-host", "--evidence-dir", str(self.evidence), "--bundle-identity", str(self.candidate_path)],
+            ["--upgrade-host", "--evidence-dir", str(self.evidence), "--bundle-identity", str(self.candidate_path),
+             "--previous-identity", str(self.previous_path)],
+            ["--fresh-host", "--evidence-dir", str(self.evidence), "--bundle-identity", str(self.candidate_path),
+             "--previous-identity", str(self.previous_path), "--candidate-tree", str(self.candidate_tree)],
+        )
+        for argv in cases:
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(acceptance, "SubprocessExecutor", side_effect=AssertionError("ran")), \
+                 io.StringIO() as out, mock.patch("sys.stdout", out):
+                self.assertEqual(acceptance.main(argv), 1)
+                self.assertEqual(out.getvalue(), "selfhost-acceptance: FAIL BUNDLE_IDENTITY_INVALID\n")
+
+
+class AcceptanceErrorForTest(Exception):
+    pass
+
+
+class ReleaseUpgradeLaneTests(unittest.TestCase):
+    """Admission of the previous build and the guest runner's upgrade arguments (#220)."""
+
+    ADMITTER = ROOT / "scripts/release/admit-selfhost-acceptance.py"
+    LAUNCHER = ROOT / "scripts/release/run-selfhost-acceptance-guest.sh"
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("upgrade_lane_admission", cls.ADMITTER)
+        cls.admission = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.admission)
+
+    def launcher_functions(self, *names):
+        text = self.LAUNCHER.read_text(encoding="utf-8")
+        bodies = []
+        for name in names:
+            match = re.search(rf"(?ms)^{re.escape(name)}\(\) \{{\n.*?^\}}", text)
+            if match is None:
+                raise AssertionError(f"launcher function missing: {name}")
+            bodies.append(match.group())
+        return "\n".join(bodies)
+
+    def shell(self, body, *args):
+        script = ("set -euo pipefail\nfail() { printf 'acceptance guest refused: %s\\n' \"$1\" >&2; exit 1; }\n"
+                  + self.launcher_functions("release_key", "version_sorts_below", "parse_runner_arguments",
+                                            "check_upgrade_receipts") + "\n" + body)
+        return subprocess.run(["bash", "-c", script, "launcher", *args], text=True, capture_output=True,
+                              timeout=10, check=False)
+
+    def test_release_order_puts_betas_below_their_release(self):
+        ordered = ["v0.9.9", "v1.0.0-beta.1", "v1.0.0-beta.2", "v1.0.0-beta.10", "v1.0.0", "v1.0.1", "v1.10.0"]
+        keys = [self.admission.release_key(tag) for tag in ordered]
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(len(set(keys)), len(keys))
+        for previous, candidate in zip(ordered, ordered[1:]):
+            result = self.shell('version_sorts_below "$1" "$2" && echo below', previous[1:], candidate[1:])
+            self.assertEqual(result.stdout, "below\n", (previous, candidate, result.stderr))
+            result = self.shell('version_sorts_below "$1" "$2" || echo not-below', candidate[1:], previous[1:])
+            self.assertEqual(result.stdout, "not-below\n")
+        result = self.shell('version_sorts_below "$1" "$1" || echo not-below', "1.0.0")
+        self.assertEqual(result.stdout, "not-below\n")
+        for bad in ("1.0", "01.0.0", "1.0.0-rc.1", "1.0.0-beta.0", "1234567890.0.0"):
+            result = self.shell('release_key "$1" || echo refused', bad)
+            self.assertEqual(result.stdout, "refused\n", bad)
+
+    def test_admitter_refuses_a_previous_build_that_does_not_sort_below_the_candidate(self):
+        identity = ("v1.1.0", "a" * 40, 1)
+        for candidate in ("v1.1.0", "v1.0.0", "v1.1.0-beta.2"):
+            with self.subTest(candidate=candidate), \
+                 mock.patch.object(self.admission, "github", return_value={}), \
+                 mock.patch.object(self.admission, "build_identity", return_value=identity), \
+                 mock.patch.object(self.admission, "verify_source", side_effect=AssertionError("fetched")):
+                with self.assertRaisesRegex(ValueError, "^previous release does not sort below the candidate$"):
+                    self.admission.admit(45, Path("/nonexistent"), previous_of=candidate)
+
+    def test_admitter_places_the_previous_build_in_its_own_guest_directory(self):
+        self.assertEqual(self.admission.guest_assets(None), Path("/home/qa/release-assets"))
+        self.assertEqual(self.admission.guest_assets("v1.2.0"), Path("/home/qa/previous-assets"))
+
+    def test_admitter_refuses_an_invalid_candidate_tag_before_any_lookup(self):
+        for value in ("1.2.0", "v1.2", "v1.2.0-rc.1", "v1.2.0\n"):
+            stderr = io.StringIO()
+            with self.subTest(value=value), \
+                 mock.patch.object(sys, "argv", ["admit", "--build-run-id", "45", "--output", "/nonexistent/x",
+                                                 "--previous-of", value]), \
+                 mock.patch.object(self.admission, "acceptance_identity", side_effect=AssertionError("looked up")), \
+                 mock.patch("sys.stderr", stderr):
+                self.assertEqual(self.admission.main(), 1)
+                self.assertEqual(stderr.getvalue(), "selfhost release admission refused: invalid candidate tag\n")
+
+    def test_runner_arguments_select_fresh_or_upgrade_mode(self):
+        result = self.shell('parse_runner_arguments "$@"; printf "%s|%s|%s|%s\\n" "$upgrade" "$assets_arg" '
+                            '"${previous_assets_arg-}" "$evidence_arg"', "a", "r", "h", "i", "e")
+        self.assertEqual(result.stdout, "0|a||e\n")
+        result = self.shell('parse_runner_arguments "$@"; printf "%s|%s|%s|%s|%s\\n" "$upgrade" '
+                            '"$previous_assets_arg" "$previous_receipt_arg" "$assets_arg" "$evidence_arg"',
+                            "--upgrade", "pa", "pr", "a", "r", "h", "i", "e")
+        self.assertEqual(result.stdout, "1|pa|pr|a|e\n")
+
+    def test_runner_refuses_a_missing_bundle_in_either_mode(self):
+        cases = ((("a", "r", "h", "i"), "expected assets, receipt, harness, cloud image, and evidence paths"),
+                 (("--upgrade", "pa", "pr", "a", "r", "h", "i"),
+                  "upgrade mode expects previous assets, previous receipt, assets, receipt, harness, "
+                  "cloud image, and evidence paths"),
+                 (("--upgrade", "a", "r", "h", "i", "e"),
+                  "upgrade mode expects previous assets, previous receipt, assets, receipt, harness, "
+                  "cloud image, and evidence paths"))
+        for args, message in cases:
+            with self.subTest(args=args):
+                result = self.shell('parse_runner_arguments "$@"; echo accepted', *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, f"acceptance guest refused: {message}\n")
+
+    def receipt(self, directory, version, **changes):
+        value = {"schema": "selfhost-bundle-identity/v2", "version": version, "tag": f"v{version}",
+                 "acceptance_sha": "e" * 40, "acceptance_run_id": 702, "acceptance_run_attempt": 2,
+                 "build_run_id": 601 if version == "1.0.0" else 701}
+        value.update(changes)
+        path = Path(directory) / f"receipt-{len(list(Path(directory).iterdir()))}.json"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return str(path)
+
+    def test_runner_refuses_swapped_or_unrelated_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            previous = self.receipt(directory, "1.0.0")
+            candidate = self.receipt(directory, "1.1.0")
+            ok = self.shell('check_upgrade_receipts "$1" "$2"; echo accepted', previous, candidate)
+            self.assertEqual((ok.returncode, ok.stdout, ok.stderr), (0, "accepted\n", ""))
+            cases = (
+                ((candidate, previous), "previous release does not sort below the candidate"),
+                ((previous, previous), "previous release does not sort below the candidate"),
+                ((previous, self.receipt(directory, "1.1.0", acceptance_run_id=9)),
+                 "previous and candidate receipts disagree on the acceptance run"),
+                ((previous, self.receipt(directory, "1.1.0", build_run_id=601)),
+                 "previous and candidate receipts name the same build"),
+                ((previous, self.receipt(directory, "1.1.0", schema="v1")), "invalid upgrade receipts"),
+            )
+            for args, message in cases:
+                with self.subTest(message=message, args=args):
+                    result = self.shell('check_upgrade_receipts "$1" "$2"; echo accepted', *args)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stderr, f"acceptance guest refused: {message}\n")
+
+    def test_workflow_adds_an_upgrade_job_and_keeps_fresh_host(self):
+        workflow = (ROOT / ".github/workflows/selfhost-release-acceptance.yml").read_text(encoding="utf-8")
+        head, _, upgrade = workflow.partition("\n  upgrade-host:\n")
+        self.assertTrue(upgrade, "upgrade-host job missing")
+        self.assertIn("      previous_build_run_id:\n", head)
+        self.assertRegex(head, r"previous_build_run_id:\n(?:        .*\n)*?        required: true\n")
+        self.assertNotIn("pull_request", workflow.split("\njobs:\n")[0])
+        fresh = head.split("\n  fresh-host:\n", 1)[1]
+        self.assertNotIn("PREVIOUS", fresh)
+        for line in ("    if: >-\n      github.repository == 'Concord-Voice/Self-Hosted' &&\n"
+                     "      github.ref == 'refs/heads/main' &&\n      github.ref_protected\n",
+                     "    permissions:\n      actions: read\n      attestations: read\n      contents: read\n"):
+            self.assertIn(line, fresh)
+            self.assertIn(line, upgrade)
+        self.assertIn("--previous-of", upgrade)
+        self.assertIn("run-selfhost-acceptance-guest.sh --upgrade", upgrade)
+        self.assertIn("name: selfhost-release-upgrade-acceptance-${{ github.run_id }}", upgrade)
+        prepare = fresh.split("- name: Prepare the disposable Ubuntu guest\n", 1)[1].split("      - name:", 1)[0]
+        self.assertIn(prepare, upgrade)
 
 
 if __name__ == "__main__":

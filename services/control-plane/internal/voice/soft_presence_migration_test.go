@@ -176,7 +176,7 @@ func TestVoiceSoftPresenceColumnsAndConstraints(t *testing.T) {
 		downBytes, err := os.ReadFile("../../migrations/000216_voice_soft_presence.down.sql")
 		require.NoError(t, err)
 
-		tx, err := ts.DB.Begin()
+		tx, err := testhelpers.AdminDB(t).Begin() // migration DDL needs the owner
 		require.NoError(t, err)
 		defer func() {
 			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
