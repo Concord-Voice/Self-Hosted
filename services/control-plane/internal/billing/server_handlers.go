@@ -21,7 +21,6 @@ import (
 
 const (
 	serverBillingErrForbidden      = "insufficient_permissions"
-	serverBillingErrNotMember      = "not_a_member"
 	serverBillingErrActiveSub      = "active_subscription_exists"
 	serverBillingErrNoSubscription = "no_server_subscription"
 	serverBillingErrPayerOnly      = "payer_only"

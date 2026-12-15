@@ -15748,7 +15748,7 @@ paths:
         is included only while founders pricing is active and applies exclusively to Mach 1
         (along with the 30-day free trial, `trial_days: 30`); Mach 2 and Mach 3 always carry
         standard pricing (`trial_days: 0`). Registered only when Stripe keys are configured on a
-        non-self-hosted instance. Rate limited to 30 requests per minute per IP.
+        non-self-hosted instance. Rate limited to 30 requests per minute per user.
       operationId: listServerBillingPlans
       security:
       - BearerAuth: []
@@ -15826,7 +15826,7 @@ paths:
         `can_open_portal`, `can_cancel_at_period_end`) for the server owner, active payer (even
         if no longer a member), or delegated subscription manager (`manage_subscription`).
         Non-members and missing servers receive a uniform `403`. Rate limited to 30 requests
-        per minute per IP.
+        per minute per user.
       operationId: getServerBillingStatus
       security:
       - BearerAuth: []
@@ -16052,7 +16052,7 @@ paths:
       description: >-
         Sets `cancel_at_period_end=true` on the server's live Stripe subscription and returns
         `{ server_id, subscription }`. Allowed for the subscription payer or the server owner
-        (always-fresh dangerous-action MFA required when enforced). Rate limited to 10 requests
+        (always-fresh dangerous-action MFA required when enforced). Rate limited to 5 requests
         per 10 minutes per user.
       operationId: cancelServerSubscription
       security:
@@ -16125,7 +16125,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: No live Stripe server subscription (for authorized owner) (`no_server_subscription`)
+          description: No live Stripe server subscription (for authorized owner or payer) (`no_server_subscription`)
           content:
             application/json:
               schema:
