@@ -238,21 +238,26 @@ func (s *Service) enforceServerBillingMFA(
 		if rErr := stepup.RefundIfBusy(ctx, err, charged); rErr != nil {
 			s.Log.Warn("billing: refund busy step-up failed", "error", rErr)
 		}
-		if errors.Is(err, errServerBillingForbidden) || errors.Is(err, mfaenforce.ErrServerNotFound) {
-			abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
-			return false
-		}
-		if mfaenforce.IsGateError(err) {
-			mfaenforce.WriteError(c, s.Log, err, func(c *gin.Context) {
-				abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
-			})
-			return false
-		}
-		abortWebhook(c, http.StatusInternalServerError, webhookErrInternal)
+		s.writeServerBillingMFAError(c, err)
 		return false
 	}
 	mfaenforce.Settle(ctx, s.Log, outcome, budget, stepup.GraceStore{}, stepup.GraceRead{}, userUUID.String())
 	return true
+}
+
+// writeServerBillingMFAError answers a failed billing step-up gate: an authorization
+// refusal or missing server is 403, a gate error keeps its own status, anything else is 500.
+func (s *Service) writeServerBillingMFAError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, errServerBillingForbidden) || errors.Is(err, mfaenforce.ErrServerNotFound):
+		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
+	case mfaenforce.IsGateError(err):
+		mfaenforce.WriteError(c, s.Log, err, func(c *gin.Context) {
+			abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
+		})
+	default:
+		abortWebhook(c, http.StatusInternalServerError, webhookErrInternal)
+	}
 }
 
 type serverSubscriptionDTO struct {
