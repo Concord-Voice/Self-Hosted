@@ -175,3 +175,23 @@ func TestLinkPreviewPolicyRevokedSessionCannotOverwriteAfterPasswordRotation(t *
 	assert.Equal(t, "b2xkLXBvbGljeQ==", ciphertext)
 	assert.Equal(t, 1, version)
 }
+
+func TestCredEpochRaceLinkPreviewPolicyCreateRejected(t *testing.T) {
+	ts, boundary := testhelpers.SetupStaleBoundaryServer(t)
+	user := ts.CreateTestUser(t, "racepolicy")
+	require.NoError(t, boundary.Arm(user.AccessToken))
+	boundary.Hook.ArmArg([]string{`SELECT credential_epoch FROM users WHERE id = $1 FOR NO KEY UPDATE`}, user.ID, nil, nil)
+
+	response := putLinkPreviewPolicy(t, ts, user.AccessToken, map[string]interface{}{
+		"encrypted_data": "c3RhbGUtcG9saWN5", "expected_version": 0,
+	})
+	assert.Equal(t, http.StatusUnauthorized, response.Code, "locked epoch comparison must reject the admitted stale policy write")
+	boundary.RequireRotated(t)
+	requireUsersEpochGuard(t, boundary, 1)
+
+	var count int
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT count(*) FROM link_preview_policies WHERE user_id = $1`, user.ID,
+	).Scan(&count))
+	assert.Zero(t, count, "rejected stale request must not create a policy row")
+}
