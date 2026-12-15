@@ -23,7 +23,7 @@ import (
 // event when condition holds. A deferred trigger raises at COMMIT, which drives
 // the commit-error branch of a job step; an immediate one raises on the
 // statement itself.
-func failErasureStatement(t *testing.T, db *sql.DB, name, table, events, condition string, deferred bool) {
+func failErasureStatement(t *testing.T, name, table, events, condition string, deferred bool) {
 	t.Helper()
 	timing := fmt.Sprintf("BEFORE %s ON %s FOR EACH ROW", events, table)
 	if deferred {
@@ -34,7 +34,10 @@ func failErasureStatement(t *testing.T, db *sql.DB, name, table, events, conditi
 	if deferred {
 		create = "CREATE " + timing
 	}
-	_, err := db.Exec(fmt.Sprintf(`
+	// The runtime role cannot run DDL, so the fixture installs the trigger
+	// as the owner; it still fires for the runtime role's statements.
+	admin := testdb.AdminDB(t)
+	_, err := admin.Exec(fmt.Sprintf(`
 		CREATE OR REPLACE FUNCTION %[1]s_f() RETURNS trigger AS $$
 		BEGIN
 			IF %[2]s THEN RAISE EXCEPTION 'erasure coverage failure %[1]s'; END IF;
@@ -44,7 +47,7 @@ func failErasureStatement(t *testing.T, db *sql.DB, name, table, events, conditi
 		%[3]s EXECUTE FUNCTION %[1]s_f();`, name, condition, create))
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := db.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %[1]s_t ON %[2]s; DROP FUNCTION IF EXISTS %[1]s_f()`, name, table))
+		_, err := admin.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %[1]s_t ON %[2]s; DROP FUNCTION IF EXISTS %[1]s_f()`, name, table))
 		require.NoError(t, err)
 	})
 }
@@ -77,7 +80,7 @@ func TestErasureEnqueueFailureRollsBackTheRequest(t *testing.T) {
 			t.Cleanup(cleanup)
 			erased := testdb.CreateUser(t, db)
 			service := newFencedAccountService(t, db)
-			failErasureStatement(t, db, "enqueue_fail", tc.table, tc.events, tc.condition, tc.deferred)
+			failErasureStatement(t, "enqueue_fail", tc.table, tc.events, tc.condition, tc.deferred)
 			ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
 
 			err := enqueueForTest(ctx, service, erased)
@@ -161,7 +164,7 @@ func TestErasureEnumerationFailuresLeaveTheJobUnfinished(t *testing.T) {
 			service := newFencedAccountService(t, db)
 			ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
 			require.NoError(t, enqueueForTest(ctx, service, erased))
-			failErasureStatement(t, db, "enumerate_fail", "account_erasure_jobs", "UPDATE", tc.condition, tc.deferred)
+			failErasureStatement(t, "enumerate_fail", "account_erasure_jobs", "UPDATE", tc.condition, tc.deferred)
 
 			_, err := service.runErasureEnumeration(context.Background(), erased)
 
@@ -219,7 +222,7 @@ func TestErasureFenceBatchFailuresRollBackTheBatch(t *testing.T) {
 			require.NoError(t, enqueueForTest(ctx, service, erased))
 			_, err := service.runErasureEnumeration(context.Background(), erased)
 			require.NoError(t, err)
-			failErasureStatement(t, db, "batch_fail", tc.table, tc.events, tc.condition, tc.deferred)
+			failErasureStatement(t, "batch_fail", tc.table, tc.events, tc.condition, tc.deferred)
 
 			_, err = service.runErasureFenceBatch(context.Background(), erased)
 
@@ -352,7 +355,7 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 		require.NoError(t, enqueueForTest(ctx, service, erased))
 		_, err := db.Exec(`UPDATE account_erasure_jobs SET lease_until = NOW() - INTERVAL '1 second' WHERE user_id = $1`, erased)
 		require.NoError(t, err)
-		failErasureStatement(t, db, "worker_fail", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
+		failErasureStatement(t, "worker_fail", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
 
 		assert.False(t, service.resumeOneErasureJob(context.Background()))
 
@@ -375,7 +378,7 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 		require.NoError(t, enqueueForTest(ctx, service, erased))
 		_, err := db.Exec(`UPDATE account_erasure_jobs SET lease_until = NOW() - INTERVAL '1 second' WHERE user_id = $1`, erased)
 		require.NoError(t, err)
-		failErasureStatement(t, db, "worker_nolog_fail", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
+		failErasureStatement(t, "worker_nolog_fail", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
 
 		assert.NotPanics(t, func() { assert.False(t, service.resumeOneErasureJob(context.Background())) })
 	})

@@ -138,14 +138,14 @@ func TestEraseRollbackDiscardsFences(t *testing.T) {
 	ts.SeedDMKey(t, convID, owner.ID, 1)
 	ts.SeedDMKey(t, convID, erased.ID, 1)
 	service := erasureService(ts)
-	_, err := ts.DB.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE OR REPLACE FUNCTION test_refuse_account_deletion_audit() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'test: refuse erasure audit'; END $$ LANGUAGE plpgsql;
 		CREATE TRIGGER test_refuse_account_deletion_audit BEFORE INSERT ON account_deletions
 		FOR EACH ROW EXECUTE FUNCTION test_refuse_account_deletion_audit();`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS test_refuse_account_deletion_audit ON account_deletions;
+		_, err := testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_refuse_account_deletion_audit ON account_deletions;
 			DROP FUNCTION IF EXISTS test_refuse_account_deletion_audit();`)
 		require.NoError(t, err)
 	})

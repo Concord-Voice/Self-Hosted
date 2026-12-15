@@ -30,14 +30,14 @@ func TestErasureJobDisabledAccountCannotLogInOrRefresh(t *testing.T) {
 	refreshToken, _ := loginBody["refresh_token"].(string)
 	require.NotEmpty(t, refreshToken)
 
-	_, err := ts.DB.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE OR REPLACE FUNCTION fail_erasure_job_auth_test() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'erasure job test failure'; END $$ LANGUAGE plpgsql;
 		CREATE TRIGGER fail_erasure_job_auth_test BEFORE INSERT ON account_deletions
 			FOR EACH ROW EXECUTE FUNCTION fail_erasure_job_auth_test();`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`DROP TRIGGER IF EXISTS fail_erasure_job_auth_test ON account_deletions;
+		_, _ = testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS fail_erasure_job_auth_test ON account_deletions;
 			DROP FUNCTION IF EXISTS fail_erasure_job_auth_test()`)
 	})
 

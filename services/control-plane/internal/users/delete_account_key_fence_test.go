@@ -172,10 +172,10 @@ func TestEraseFailedFinalStepKeepsCommittedFences(t *testing.T) {
 
 	// The account_deletions insert runs after the users delete, so renaming
 	// its table fails the erasure after every fence was written.
-	_, err := db.Exec(`ALTER TABLE account_deletions RENAME TO account_deletions_fence_rollback_test`)
+	_, err := testdb.AdminDB(t).Exec(`ALTER TABLE account_deletions RENAME TO account_deletions_fence_rollback_test`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, restoreErr := db.Exec(`ALTER TABLE account_deletions_fence_rollback_test RENAME TO account_deletions`)
+		_, restoreErr := testdb.AdminDB(t).Exec(`ALTER TABLE account_deletions_fence_rollback_test RENAME TO account_deletions`)
 		require.NoError(t, restoreErr)
 	})
 

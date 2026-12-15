@@ -66,7 +66,8 @@ func managedControlPlaneACLRule(t *testing.T) []string {
 		rule = append(rule, "%R~"+key)
 	}
 	if len(cp.EvalKeyPatterns) != 0 {
-		eval := []string{"+eval"}
+		eval := make([]string, 0, 1+len(cp.EvalKeyPatterns))
+		eval = append(eval, "+eval")
 		for _, key := range cp.EvalKeyPatterns {
 			eval = append(eval, "~"+key)
 		}
@@ -86,8 +87,10 @@ func TestDMRotateBudgetScriptsRunUnderManagedACL(t *testing.T) {
 	admin := redistest.Client(t)
 	user := "cv_cp_dm_rotate_acl_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	password := rand.Text()
-	args := []any{"ACL", "SETUSER", user, "reset", "on", ">" + password, "-@all"}
-	for _, token := range managedControlPlaneACLRule(t) {
+	rule := managedControlPlaneACLRule(t)
+	args := make([]any, 0, 8+len(rule))
+	args = append(args, "ACL", "SETUSER", user, "reset", "on", ">"+password, "-@all")
+	for _, token := range rule {
 		args = append(args, token)
 	}
 	// SELECT only lets the fixture reach redistest's private database index;

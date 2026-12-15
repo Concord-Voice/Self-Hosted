@@ -109,7 +109,7 @@ func TestEraseDirectServerFenceFailuresRollBack(t *testing.T) {
 			service.channelKeyFencer = faultingFencer{ChannelKeyFencer: service.channelKeyFencer, failFence: true}
 		}, "fence server channel keys"},
 		{"leave server", func(t *testing.T, db *sql.DB, _ *AccountService) {
-			failErasureStatement(t, db, "erase_leave_fail", "server_members", "DELETE", "TRUE", false)
+			failErasureStatement(t, "erase_leave_fail", "server_members", "DELETE", "TRUE", false)
 		}, "leave server"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -195,7 +195,7 @@ func TestEraseConversationFenceFailuresRollBack(t *testing.T) {
 		creator, erased := testdb.CreateUser(t, db), testdb.CreateUser(t, db)
 		conversation := seedKeyedGroupDM(t, db, creator, erased)
 		service := newFencedAccountService(t, db)
-		failErasureStatement(t, db, "erase_dm_fence_fail", "dm_key_revocations", "INSERT", "TRUE", false)
+		failErasureStatement(t, "erase_dm_fence_fail", "dm_key_revocations", "INSERT", "TRUE", false)
 
 		err := eraseForTest(t, db, service, erased)
 

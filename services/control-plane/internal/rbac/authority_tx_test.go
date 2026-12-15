@@ -606,11 +606,19 @@ func TestFenceKnownLossTx_ReportsStatementFailures(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
+			// The rename is DDL, which only the owner may run. It commits on
+			// the owner pool and is reverted before the next case; the code
+			// under test stays on the runtime-role handle.
+			admin := dbtest.AdminDB(t)
+			_, err := admin.Exec(`ALTER TABLE ` + tc.rename + ` RENAME TO authority_tx_gone`)
+			require.NoError(t, err)
+			defer func() {
+				_, revertErr := admin.Exec(`ALTER TABLE authority_tx_gone RENAME TO ` + tc.rename)
+				require.NoError(t, revertErr)
+			}()
 			tx, err := db.BeginTx(ctx, nil)
 			require.NoError(t, err)
 			defer func() { _ = tx.Rollback() }()
-			_, err = tx.Exec(`ALTER TABLE ` + tc.rename + ` RENAME TO authority_tx_gone`)
-			require.NoError(t, err)
 			rotations, denied, err := h.FenceKnownLossTx(ctx, tx, serverID, departed, departed, channelIDs)
 			require.ErrorContains(t, err, tc.want)
 			assert.Nil(t, rotations)

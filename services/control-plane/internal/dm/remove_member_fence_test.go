@@ -11,6 +11,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
 type dmFenceRow struct {
@@ -105,14 +107,15 @@ func TestRemoveMemberRollbackLeavesNoFence(t *testing.T) {
 	t.Run("commit failure after the fence", func(t *testing.T) {
 		db, convID, creator, target, h, _ := seedMemberRemovalFixture(t, false)
 		seedEpochOneKeys(t, db, convID)
-		_, err := db.Exec(`
+		admin := dbtest.AdminDB(t) // DDL needs the owner
+		_, err := admin.Exec(`
 			CREATE FUNCTION fail_dm_fence_commit_test() RETURNS trigger AS $$
 			BEGIN RAISE EXCEPTION 'dm fence commit test failure'; END $$ LANGUAGE plpgsql;
 			CREATE CONSTRAINT TRIGGER fail_dm_fence_commit_test AFTER INSERT ON dm_key_revocations
 				DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_dm_fence_commit_test();`)
 		require.NoError(t, err)
 		t.Cleanup(func() {
-			_, err := db.Exec(`DROP TRIGGER IF EXISTS fail_dm_fence_commit_test ON dm_key_revocations;
+			_, err := admin.Exec(`DROP TRIGGER IF EXISTS fail_dm_fence_commit_test ON dm_key_revocations;
 				DROP FUNCTION IF EXISTS fail_dm_fence_commit_test()`)
 			require.NoError(t, err)
 		})

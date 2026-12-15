@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000232)
+## Existing Migrations (000001–000236)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |

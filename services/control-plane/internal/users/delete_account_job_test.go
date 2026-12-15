@@ -18,9 +18,12 @@ import (
 
 // failErasureAt installs a trigger that raises on the named statement until
 // the returned function drops it.
-func failErasureAt(t *testing.T, db *sql.DB, table, condition string) func() {
+func failErasureAt(t *testing.T, table, condition string) func() {
 	t.Helper()
-	_, err := db.Exec(fmt.Sprintf(`
+	// The runtime role cannot run DDL, so the fixture installs the trigger
+	// as the owner; it still fires for the runtime role's statements.
+	admin := testdb.AdminDB(t)
+	_, err := admin.Exec(fmt.Sprintf(`
 		CREATE OR REPLACE FUNCTION fail_erasure_job_test() RETURNS trigger AS $$
 		BEGIN
 			IF %s THEN RAISE EXCEPTION 'erasure job test failure'; END IF;
@@ -30,7 +33,7 @@ func failErasureAt(t *testing.T, db *sql.DB, table, condition string) func() {
 			FOR EACH ROW EXECUTE FUNCTION fail_erasure_job_test();`, condition, table))
 	require.NoError(t, err)
 	drop := func() {
-		_, err := db.Exec(`DROP TRIGGER IF EXISTS fail_erasure_job_test ON ` + table + `;
+		_, err := admin.Exec(`DROP TRIGGER IF EXISTS fail_erasure_job_test ON ` + table + `;
 			DROP FUNCTION IF EXISTS fail_erasure_job_test()`)
 		require.NoError(t, err)
 	}
@@ -122,7 +125,7 @@ func TestErasureJobResumesAfterMidJobFailure(t *testing.T) {
 	service := newFencedAccountService(t, db)
 
 	// Fail once 50 revocations (the first batch) exist.
-	drop := failErasureAt(t, db, "key_revocations", "(SELECT COUNT(*) FROM key_revocations) >= 50")
+	drop := failErasureAt(t, "key_revocations", "(SELECT COUNT(*) FROM key_revocations) >= 50")
 	err := eraseForTest(t, db, service, erased)
 	require.ErrorIs(t, err, ErrErasureQueued, "a job that fails after the request commits is queued, not lost")
 	require.Equal(t, 1, countUsers(t, db, erased))
@@ -184,7 +187,7 @@ func TestErasureWorkerResumesALapsedJob(t *testing.T) {
 	seedKeyedServer(t, db, owner, []uuid.UUID{erased}, 2)
 	service := newFencedAccountService(t, db)
 
-	drop := failErasureAt(t, db, "account_deletions", "TRUE")
+	drop := failErasureAt(t, "account_deletions", "TRUE")
 	require.ErrorIs(t, eraseForTest(t, db, service, erased), ErrErasureQueued)
 	drop()
 	assert.False(t, service.resumeOneErasureJob(context.Background()), "the request's lease still holds")
@@ -267,7 +270,7 @@ func TestErasureEnumerationResumesAfterMidEnumerationFailure(t *testing.T) {
 	service := newFencedAccountService(t, db)
 	service.channelKeyFencer = undeliveredFencer{service.channelKeyFencer}
 
-	drop := failErasureAt(t, db, "account_erasure_fence_progress", fmt.Sprintf("NEW.server_id = '%s'", servers[2]))
+	drop := failErasureAt(t, "account_erasure_fence_progress", fmt.Sprintf("NEW.server_id = '%s'", servers[2]))
 	err = eraseForTest(t, db, service, erased)
 	require.ErrorIs(t, err, ErrErasureQueued, "a job that fails while enumerating is queued, not lost")
 	done, pending := erasureProgress(t, db, erased)
