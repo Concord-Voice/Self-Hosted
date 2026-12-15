@@ -55,9 +55,10 @@ Report exactly these four things:
    label, AND content-token triggers against the predicted diff. For a fleet invocation, require the verified fleet edition; if the host cannot bind this exact reference, report the missing coverage. Content triggers
    matter most: a change can trip `@e2ee-reviewer` from a file whose name matches
    no crypto glob. Name each reviewer and the trigger that fires it.
-4. **Count-bearing surfaces** — whether the change touches migrations, API routes,
-   Zustand stores, test files, Go packages, or CSS theme blocks, which obliges the
-   `.docs.counts_script` probe (`.claude/repo-config.json`) at Phase 4, when the repo sets one.
+4. **Count-bearing surfaces** — when the repo sets `.docs.counts_script` in
+   `.claude/repo-config.json`, whether the predicted diff touches one of its `.docs.count_globs[]`
+   (unset or empty means every change). Each repo names its own surfaces there. A match obliges the
+   count probe at Phase 4.
 
 Keep this short. It is a routing artifact, not a design.
 
