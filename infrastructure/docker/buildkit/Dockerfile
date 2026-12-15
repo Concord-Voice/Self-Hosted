@@ -10,7 +10,7 @@ RUN --network=none --mount=type=bind,source=source/buildkit,target=/src \
     && test "$(go env GOVERSION)" = go1.27.4 \
     && revision=git:412cc86ad3c4252b82e929f9b1b1ad167376ded8 \
     && test "$(git rev-parse HEAD)" = "${revision#git:}" \
-    && ldflags="-X github.com/moby/buildkit/version.Package=github.com/moby/buildkit -X github.com/moby/buildkit/version.Version=v0.35.1+concord.1 -X github.com/moby/buildkit/version.Revision=${revision#git:}" \
+    && ldflags="-X github.com/moby/buildkit/version.Package=github.com/moby/buildkit -X github.com/moby/buildkit/version.Version=v0.35.1+concord.2 -X github.com/moby/buildkit/version.Revision=${revision#git:}" \
     && go build -p 2 -mod=vendor -trimpath -buildvcs=true -tags 'osusergo netgo static_build seccomp grpcnotrace' \
     -ldflags "$ldflags -extldflags '-static'" -o /out/buildkitd ./cmd/buildkitd \
     && go build -p 2 -mod=vendor -trimpath -buildvcs=true -tags grpcnotrace \
@@ -25,7 +25,7 @@ RUN --network=none --mount=type=bind,source=apk,target=/lock \
     test "$BUILDPLATFORM" = "$TARGETPLATFORM" \
     && test "$(go env GOVERSION)" = go1.27.4 \
     && sh /lock/install-apks.sh build "$TARGETARCH" \
-    && test "$(pkg-config --modversion libseccomp)" = 2.6.1
+    && test "$(pkg-config --modversion libseccomp)" = 2.6.2
 
 WORKDIR /src
 RUN --network=none --mount=type=bind,source=source/runc,target=/src \
@@ -50,7 +50,7 @@ RUN --network=none --mount=type=bind,source=apk,target=/lock \
     test "$BUILDPLATFORM" = "$TARGETPLATFORM" \
     && test "$(go env GOVERSION)" = go1.27.4 \
     && sh /lock/install-apks.sh build "$TARGETARCH" \
-    && test "$(pkg-config --modversion libseccomp)" = 2.6.1
+    && test "$(pkg-config --modversion libseccomp)" = 2.6.2
 WORKDIR /src
 COPY source/rootlesskit/ ./
 # Upstream RootlessKit does not vendor modules. Only the locked module

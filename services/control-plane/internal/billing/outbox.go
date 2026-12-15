@@ -126,6 +126,14 @@ func (s *Service) RunOutboxWorker(ctx context.Context) {
 		case settled > 0:
 			s.Log.Info("billing: settled grace invoices", "settled", settled)
 		}
+		srvCanceled, err := s.ProcessServerCancelOutbox(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			s.Log.Warn("billing: server cancel outbox pass failed",
+				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
+		case srvCanceled > 0:
+			s.Log.Info("billing: canceled deleted-server Stripe subscriptions", "canceled", srvCanceled)
+		}
 	})
 }
 

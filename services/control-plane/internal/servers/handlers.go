@@ -1132,6 +1132,15 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 		mfaenforce.Settle(ctx, h.log, outcome.confirmation, budget, stepup.GraceStore{}, stepup.GraceRead{}, userID)
 		h.reconcileServerDeleteAudience(ctx, outcome.affected, outcome.oversized)
 		h.clearServerTagWearersPostCommit(ctx, serverID)
+		if inv, ok := h.serverTiers.(interface {
+			Invalidate(context.Context, string) error
+		}); ok {
+			invCtx, invCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if invErr := inv.Invalidate(invCtx, serverID); invErr != nil {
+				h.log.Warn("Failed to invalidate server tier cache after delete", "error", invErr, "server_id", serverID)
+			}
+			invCancel()
+		}
 		h.log.Info("Server deleted", "server_id", serverID, "user_id", userID)
 		h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
 			Type: "server_deleted",
@@ -1327,6 +1336,9 @@ func (h *Handler) deleteServerWithActivePlans(
 		return captureErr
 	}
 	outcome.affected = capturedAudience
+	if err := clearDeletedServerSubscriptionsTx(ctx, tx, serverID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM servers WHERE id = $1`, serverID); err != nil {
 		return fmt.Errorf("delete server: %w", err)
 	}

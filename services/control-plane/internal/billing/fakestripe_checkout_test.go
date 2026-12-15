@@ -47,9 +47,13 @@ func (f *fakeStripe) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 	expiresAt, _ := strconv.ParseInt(r.PostForm.Get("expires_at"), 10, 64)
 	id := f.nextID("cs")
+	var md map[string]string
+	if srvID := r.PostForm.Get("metadata[concord_server_id]"); srvID != "" {
+		md = map[string]string{"concord_server_id": srvID}
+	}
 	cs := &fakeSession{
 		ID: id, Object: "checkout.session", Customer: customer, Status: "open",
-		URL: "https://checkout.stripe.test/c/pay/" + id, ExpiresAt: expiresAt,
+		URL: "https://checkout.stripe.test/c/pay/" + id, ExpiresAt: expiresAt, Metadata: md,
 	}
 	f.sessions = append(f.sessions, cs)
 	if f.onSessionCreate != nil {

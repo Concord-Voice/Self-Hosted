@@ -64,10 +64,19 @@ const (
 					AND updated_at < NOW() - INTERVAL '15 minutes' THEN 3
 				WHEN updated_at < NOW() - INTERVAL '24 hours' THEN 4
 			END AS bucket
-		FROM subscriptions
-		WHERE source = 'stripe'
-			AND stripe_subscription_id IS NOT NULL
-			AND status IN ('active', 'trialing', 'past_due', 'unpaid', 'incomplete', 'paused')
+		FROM (
+			SELECT stripe_subscription_id, status, current_period_end, updated_at
+			FROM subscriptions
+			WHERE source = 'stripe'
+				AND stripe_subscription_id IS NOT NULL
+				AND status IN ('active', 'trialing', 'past_due', 'unpaid', 'incomplete', 'paused')
+			UNION ALL
+			SELECT stripe_subscription_id, status, current_period_end, updated_at
+			FROM server_subscriptions
+			WHERE source = 'stripe'
+				AND stripe_subscription_id IS NOT NULL
+				AND status IN ('active', 'trialing', 'past_due', 'unpaid', 'incomplete', 'paused')
+		) AS scoped_subs
 	) AS candidates
 	WHERE bucket IS NOT NULL
 	ORDER BY bucket, updated_at
@@ -77,6 +86,8 @@ const (
 	// so the row leaves buckets 3 and 4 for a day instead of heading the
 	// batch on every tick. Only drift reads subscriptions.updated_at.
 	driftTouchSQL = `UPDATE subscriptions SET updated_at = NOW()
+		WHERE stripe_subscription_id = $1 AND source = 'stripe'`
+	driftTouchServerSQL = `UPDATE server_subscriptions SET updated_at = NOW()
 		WHERE stripe_subscription_id = $1 AND source = 'stripe'`
 
 	// discoveryCandidatesSQL lists mappings that reached Checkout in the last
@@ -204,9 +215,17 @@ func (s *Service) driftRows(ctx context.Context, report *DriftReport) error {
 // it comes back through bucket 4 once a day instead of on every tick. Nothing
 // else about the row changes, and a failure only costs an early revisit.
 func (s *Service) touchUnactionable(ctx context.Context, subID string) {
-	if _, err := s.DB.ExecContext(ctx, driftTouchSQL, subID); err != nil {
+	res, err := s.DB.ExecContext(ctx, driftTouchSQL, subID)
+	if err != nil {
 		s.Log.Warn("billing: drift could not defer an unactionable subscription",
 			logKeySubID, subID, logKeyErrorClass, errorClass(err), logKeyStage, "drift_touch")
+		return
+	}
+	if n, rErr := res.RowsAffected(); rErr == nil && n == 0 {
+		if _, sErr := s.DB.ExecContext(ctx, driftTouchServerSQL, subID); sErr != nil {
+			s.Log.Warn("billing: drift could not defer an unactionable server subscription",
+				logKeySubID, subID, logKeyErrorClass, errorClass(sErr), logKeyStage, "drift_touch")
+		}
 	}
 }
 
