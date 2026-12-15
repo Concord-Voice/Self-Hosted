@@ -108,7 +108,7 @@ func TestEraseDirectServerFenceFailuresRollBack(t *testing.T) {
 		{"fence channel keys", func(_ *testing.T, _ *sql.DB, service *AccountService) {
 			service.channelKeyFencer = faultingFencer{ChannelKeyFencer: service.channelKeyFencer, failFence: true}
 		}, "fence server channel keys"},
-		{"leave server", func(t *testing.T, db *sql.DB, _ *AccountService) {
+		{"leave server", func(t *testing.T, _ *sql.DB, _ *AccountService) {
 			failErasureStatement(t, "erase_leave_fail", "server_members", "DELETE", "TRUE", false)
 		}, "leave server"},
 	} {
