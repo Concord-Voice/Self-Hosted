@@ -664,12 +664,10 @@ func (h *Handler) requireServerOwner(ctx context.Context, c *gin.Context, server
 	return nil
 }
 
+// requireMembership treats an account with a queued erasure as a non-member,
+// so the owner cannot learn that a member asked to be erased.
 func (h *Handler) requireMembership(ctx context.Context, c *gin.Context, serverID, targetUserID string) error {
-	var exists bool
-	err := h.db.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
-		serverID, targetUserID,
-	).Scan(&exists)
+	exists, err := transferRecipientEligible(ctx, h.db, serverID, targetUserID)
 	if err != nil {
 		h.internalError(c, "Failed to check target membership", "Failed to verify target user", err)
 		return err
@@ -751,26 +749,14 @@ func (h *Handler) insertTransferRecord(ctx context.Context, c *gin.Context, rec 
 	if ownerID != rec.fromUserID {
 		return h.transferOwnershipChanged(c)
 	}
-	var targetIsMember bool
-	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
-		rec.serverID, rec.toUserID,
-	).Scan(&targetIsMember); err != nil {
-		h.internalError(c, "Failed to revalidate transfer target membership", errMsgFailedInitiateTransfer, err)
-		return fmt.Errorf("revalidate transfer target membership: %w", err)
-	}
-	if !targetIsMember {
-		c.JSON(http.StatusConflict, gin.H{"error": "Target user is no longer a member of this server"})
-		return errToUserNotMember
-	}
-	// An account with a queued erasure is leaving every server, so it gets the
-	// same answer as a non-member. Completion checks this again.
-	targetErasing, err := recipientErasureQueuedTx(ctx, tx, rec.toUserID)
+	// An erasure queued since the check before this transaction gets the
+	// answer for a member who left in that window. Completion checks again.
+	targetEligible, err := transferRecipientEligible(ctx, tx, rec.serverID, rec.toUserID)
 	if err != nil {
-		h.internalError(c, "Failed to read transfer target erasure state", errMsgFailedInitiateTransfer, err)
+		h.internalError(c, "Failed to revalidate transfer target membership", errMsgFailedInitiateTransfer, err)
 		return err
 	}
-	if targetErasing {
+	if !targetEligible {
 		c.JSON(http.StatusConflict, gin.H{"error": "Target user is no longer a member of this server"})
 		return errToUserNotMember
 	}
@@ -1470,32 +1456,37 @@ func (h *Handler) preparePendingOwnershipTransferTx(
 		outcome, err := h.cancelStaleTransfer(ctx, tx, pendingTransferID, transfer.serverID, transfer.fromUserID)
 		return "", outcome, err
 	}
-	// Erasure deletes every server its account owns when it finishes. A
-	// recipient whose erasure is queued never confirmed deleting this server,
-	// so the transfer is cancelled and the server stays with its owner.
-	erasing, err := recipientErasureQueuedTx(ctx, tx, transfer.toUserID)
-	if err != nil {
-		return "", ownershipWriteUnchanged, err
-	}
-	if erasing {
-		outcome, err := h.cancelStaleTransfer(ctx, tx, pendingTransferID, transfer.serverID, transfer.fromUserID)
-		return "", outcome, err
-	}
 	return pendingTransferID, ownershipWriteChanged, nil
 }
 
-// recipientErasureQueuedTx reports whether the user has a queued account
-// erasure job. The caller holds the user's row lock, which the erasure
-// request also takes, so a job committed before the lock is seen here and
-// one committed after it waits for this transaction.
-func recipientErasureQueuedTx(ctx context.Context, tx *sql.Tx, userID string) (bool, error) {
-	var queued bool
-	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM account_erasure_jobs WHERE user_id = $1)`, userID,
-	).Scan(&queued); err != nil {
-		return false, fmt.Errorf("read recipient erasure state: %w", err)
+type ownershipRowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// transferRecipientEligibleQuery reports whether $2 is a member of server $1
+// with no queued account erasure. The two lookups are separate arms of one
+// UNION ALL, so both always run: a queued erasure costs the same work as a
+// missing membership and cannot be told apart by timing.
+const transferRecipientEligibleQuery = `
+	SELECT COUNT(*) FILTER (WHERE source = 'member') > 0
+	   AND COUNT(*) FILTER (WHERE source = 'erasure') = 0
+	FROM (
+		SELECT 'member' AS source FROM server_members WHERE server_id = $1 AND user_id = $2
+		UNION ALL
+		SELECT 'erasure' AS source FROM account_erasure_jobs WHERE user_id = $2
+	) lookups`
+
+// transferRecipientEligible reports whether the user can still receive the
+// server. An account with a queued erasure is leaving every server, so it
+// counts as a member who left. Inside an ownership transaction the caller
+// holds the user's row lock, which the erasure request also takes, so a job
+// committed before the lock is seen and one committed after it waits.
+func transferRecipientEligible(ctx context.Context, q ownershipRowQuerier, serverID, userID string) (bool, error) {
+	var eligible bool
+	if err := q.QueryRowContext(ctx, transferRecipientEligibleQuery, serverID, userID).Scan(&eligible); err != nil {
+		return false, fmt.Errorf("read transfer recipient eligibility: %w", err)
 	}
-	return queued, nil
+	return eligible, nil
 }
 
 func completePendingOwnershipTransferTx(
@@ -1525,6 +1516,18 @@ func completePendingOwnershipTransferTx(
 	}
 	if rows == 0 {
 		return false, errTransferOwnershipChanged
+	}
+	// Erasure deletes every server its account owns when it finishes, and a
+	// recipient whose erasure is queued never agreed to that. It fails here
+	// exactly as a recipient who left does: same error, same rollback, the
+	// transfer stays pending. This runs after the owner's proof on confirm,
+	// so a wrong password is answered first in both cases.
+	eligible, err := transferRecipientEligible(ctx, tx, transfer.serverID, transfer.toUserID)
+	if err != nil {
+		return false, err
+	}
+	if !eligible {
+		return false, errToUserNotMember
 	}
 	if err := swapOwnershipMemberRoles(ctx, tx, transfer.serverID, transfer.fromUserID, transfer.toUserID); err != nil {
 		return false, err

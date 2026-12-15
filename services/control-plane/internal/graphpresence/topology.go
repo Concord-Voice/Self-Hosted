@@ -242,6 +242,14 @@ func carryTopology(source, target *Plan) {
 	target.hasTopology = true
 	target.topologySenders = source.topologySenders
 	target.topologyBefore = source.topologyBefore
+	target.topologyErasureQueued = source.topologyErasureQueued
+}
+
+// topologyActivity is what readTopologyActivity reads for one sender.
+type topologyActivity struct {
+	active        bool
+	tier          int
+	erasureQueued bool
 }
 
 // readTopologyActivity re-derives BeginTopologyBatch's activity predicate from
@@ -275,21 +283,31 @@ func carryTopology(source, target *Plan) {
 // smart quotes — breaking a grep for the SQL and a paste into psql alike.
 // Code blocks are printed verbatim, so the equivalence claim survives a
 // reformat.
+//
+// It also reports whether the sender's account erasure is queued. That flag
+// does NOT change activity: the erasure's own final step captures while the job
+// row still exists, and an inactive sender would lose the clears it owes.
+// topologyAudiences uses the flag instead. The read is consistent with the
+// enqueue because BeginTopologyBatch holds the sender's users row locked
+// (FOR NO KEY UPDATE, via lockUser), which the enqueue's UPDATE of that row
+// conflicts with before it writes the job.
 func readTopologyActivity(
 	ctx context.Context, tx *sql.Tx, senderID uuid.UUID,
-) (bool, int, error) {
+) (topologyActivity, error) {
 	var (
 		masterEnabled bool
 		tier          int
 		hasText       bool
+		erasureQueued bool
 	)
 	err := tx.QueryRowContext(ctx, `
 		SELECT master_enabled,
 		       custom_text_tier,
-		       COALESCE(custom_text, '') <> ''
+		       COALESCE(custom_text, '') <> '',
+		       EXISTS (SELECT 1 FROM account_erasure_jobs WHERE user_id = $1)
 		FROM user_presence_settings
 		WHERE user_id = $1
-	`, senderID).Scan(&masterEnabled, &tier, &hasText)
+	`, senderID).Scan(&masterEnabled, &tier, &hasText, &erasureQueued)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Unreachable through BeginTopologyBatch, whose
 		// lockAudienceOperationPrior INSERTs the row ON CONFLICT DO NOTHING
@@ -297,12 +315,16 @@ func readTopologyActivity(
 		// future caller that skips that guarantee still fails safe: an inactive
 		// sender gets a nil audience, which is the only value
 		// prepareTopologyPlan accepts for one.
-		return false, 0, nil
+		return topologyActivity{}, nil
 	}
 	if err != nil {
-		return false, 0, fmt.Errorf("read topology activity predicate: %w", err)
+		return topologyActivity{}, fmt.Errorf("read topology activity predicate: %w", err)
 	}
-	return masterEnabled && tier > 0 && hasText, tier, nil
+	return topologyActivity{
+		active:        masterEnabled && tier > 0 && hasText,
+		tier:          tier,
+		erasureQueued: erasureQueued,
+	}, nil
 }
 
 // captureTopologyBefore resolves each sender's PRE-mutation authorized Custom
@@ -325,28 +347,52 @@ func readTopologyActivity(
 // settings rail, and copying it here would be rejected:
 // presencehistory.cloneTopologyRecipients returns "invalid topology audience
 // recipient" for recipientID == senderID.
+//
+// The second map names the senders whose account erasure is queued, and is nil
+// when there are none.
 func (r *Reconciler) captureTopologyBefore(
 	ctx context.Context, tx *sql.Tx, senders []uuid.UUID,
-) (map[uuid.UUID]map[uuid.UUID]bool, error) {
+) (map[uuid.UUID]map[uuid.UUID]bool, map[uuid.UUID]bool, error) {
 	before := make(map[uuid.UUID]map[uuid.UUID]bool, len(senders))
+	var erasureQueued map[uuid.UUID]bool
 	for _, senderID := range senders {
-		active, tier, err := readTopologyActivity(ctx, tx, senderID)
+		activity, err := readTopologyActivity(ctx, tx, senderID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if !active {
+		if activity.erasureQueued {
+			if erasureQueued == nil {
+				erasureQueued = make(map[uuid.UUID]bool, len(senders))
+			}
+			erasureQueued[senderID] = true
+		}
+		if !activity.active {
 			// prepareTopologyPlan rejects a non-empty audience on an inactive
 			// operation, so nil is the only correct value here.
 			before[senderID] = nil
 			continue
 		}
-		audience, err := presence.ComputeCustomTextAudienceForTier(ctx, tx, senderID, tier)
+		audience, err := presence.ComputeCustomTextAudienceForTier(ctx, tx, senderID, activity.tier)
 		if err != nil {
-			return nil, fmt.Errorf("compute topology before audience: %w", err)
+			return nil, nil, fmt.Errorf("compute topology before audience: %w", err)
 		}
 		before[senderID] = audience
 	}
-	return before, nil
+	return before, erasureQueued, nil
+}
+
+// keepPriorViewers drops every viewer of after that before does not hold. It is
+// applied to a sender whose erasure is queued: the erasure clears only the
+// audience it stored, so a viewer added now would keep the text. Clears are
+// unaffected, since a viewer of before missing from after is still missing.
+func keepPriorViewers(before, after map[uuid.UUID]bool) map[uuid.UUID]bool {
+	kept := make(map[uuid.UUID]bool, len(after))
+	for viewer := range after {
+		if before[viewer] {
+			kept[viewer] = true
+		}
+	}
+	return kept
 }
 
 // buildTopologyAudiences pairs each sender's Before and After sets into the
@@ -492,6 +538,11 @@ func (r *Reconciler) topologyAudiences(
 		audience, err := presence.ComputeCustomTextAudience(ctx, tx, senderID)
 		if err != nil {
 			return nil, fmt.Errorf("compute topology after audience: %w", err)
+		}
+		if plan.topologyErasureQueued[senderID] {
+			// Before already holds any PriorAudience, so the erasure's stored
+			// viewers are never turned into adds or dropped from the clears.
+			audience = keepPriorViewers(plan.topologyBefore[senderID], audience)
 		}
 		after[senderID] = audience
 	}

@@ -36,5 +36,6 @@ func (r *Reconciler) BeginGateSavepointForTest(
 func (r *Reconciler) CaptureTopologyBeforeForTest(
 	ctx context.Context, tx *sql.Tx, senders []uuid.UUID,
 ) (map[uuid.UUID]map[uuid.UUID]bool, error) {
-	return r.captureTopologyBefore(ctx, tx, senders)
+	before, _, err := r.captureTopologyBefore(ctx, tx, senders)
+	return before, err
 }

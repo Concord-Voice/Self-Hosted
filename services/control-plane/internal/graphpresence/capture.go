@@ -329,11 +329,12 @@ func (r *Reconciler) captureTopologyMarkers(
 	// STEP 6. The pre-mutation Custom Status audiences, read BEFORE the write
 	// mutates the graph they derive from. Fail CLOSED under any posture: C2 has
 	// no staleness horizon.
-	before, audienceErr := r.captureTopologyBefore(ctx, tx, focal)
+	before, erasureQueued, audienceErr := r.captureTopologyBefore(ctx, tx, focal)
 	if audienceErr != nil {
 		return audienceErr
 	}
 	plan.topologyBefore = before
+	plan.topologyErasureQueued = erasureQueued
 	return nil
 }
 
