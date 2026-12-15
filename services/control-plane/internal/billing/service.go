@@ -68,8 +68,8 @@ func NewServerTierChanger(cache *entitlements.ServerCache, notifier entitlements
 	return serverTierChangeAdapter{cache: cache, notifier: notifier}
 }
 
-// Deps is what NewService needs; a struct because the list would otherwise be
-// eight parameters.
+// Deps groups the billing service's database, Stripe, RBAC, MFA, and
+// notification dependencies.
 type Deps struct {
 	DB            *sql.DB
 	Stripe        *stripe.Client

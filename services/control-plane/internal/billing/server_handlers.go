@@ -28,6 +28,51 @@ const (
 	serverBillingErrInvalidServer  = "invalid_server_id"
 )
 
+var errServerBillingForbidden = errors.New("billing: server billing forbidden")
+
+func (s *Service) canSetupServerBillingTx(ctx context.Context, tx *sql.Tx, serverUUID, userUUID uuid.UUID, ownerID string) (bool, error) {
+	if ownerID == userUUID.String() {
+		return true, nil
+	}
+	var allowRole bool
+	var isMember bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT s.allow_role_subscription_management,
+		       EXISTS (SELECT 1 FROM server_members sm WHERE sm.server_id = s.id AND sm.user_id = $2)
+		FROM servers s
+		WHERE s.id = $1
+	`, serverUUID.String(), userUUID.String()).Scan(&allowRole, &isMember); err != nil {
+		return false, err
+	}
+	if !isMember || !allowRole || s.RBAC == nil {
+		return false, nil
+	}
+	perms, err := s.RBAC.ResolveServerPermissionsTx(ctx, tx, serverUUID.String(), userUUID.String())
+	if err != nil {
+		return false, err
+	}
+	return rbac.CanManageServerSubscriptionSetup(false, allowRole, perms), nil
+}
+
+func (s *Service) canCancelServerBillingTx(ctx context.Context, tx *sql.Tx, serverUUID, userUUID uuid.UUID, ownerID string) (bool, error) {
+	if ownerID == userUUID.String() {
+		return true, nil
+	}
+	var isPayer bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM server_subscriptions
+			WHERE server_id = $1
+			  AND source = 'stripe'
+			  AND payer_user_id = $2
+			  AND status IN ('active', 'trialing', 'past_due')
+		)
+	`, serverUUID.String(), userUUID.String()).Scan(&isPayer); err != nil {
+		return false, err
+	}
+	return isPayer, nil
+}
+
 type serverBillingMeta struct {
 	ownerID                   string
 	allowRoleSubscriptionMgmt bool
@@ -111,10 +156,13 @@ func (s *Service) loadServerBillingMeta(ctx context.Context, serverID, userID st
 	return meta, nil
 }
 
-func (s *Service) enforceServerBillingMFA(c *gin.Context, serverUUID, userUUID uuid.UUID, mfaCode string) bool {
-	if s.MFAVerifier == nil {
-		return true
-	}
+func (s *Service) enforceServerBillingMFA(
+	c *gin.Context,
+	serverUUID, userUUID uuid.UUID,
+	purpose stepup.Purpose,
+	mfaCode string,
+	authorizeTx func(tx *sql.Tx, g mfaenforce.Gate) error,
+) bool {
 	ctx := c.Request.Context()
 	budget := stepup.DangerousActionBudget(s.Redis)
 	charged, e := stepup.ChargeAttempt(ctx, budget, userUUID.String(), mfaCode)
@@ -122,25 +170,27 @@ func (s *Service) enforceServerBillingMFA(c *gin.Context, serverUUID, userUUID u
 		mfaenforce.WriteError(c, s.Log, e, nil)
 		return false
 	}
-	store := stepup.NewGraceStore(s.Redis)
-	grace := store.Read(ctx, stepup.GraceActorFromContext(c, userUUID),
-		stepup.DangerousActionGraceScope(serverUUID, int64(rbac.PermManageServer)))
 
 	var outcome mfaenforce.Outcome
 	err := mfaenforce.WithGateTx(ctx, s.DB, mfaenforce.GateSpec{
 		ServerID:   serverUUID.String(),
 		ActorID:    userUUID.String(),
 		UserLock:   stepup.LockForShare,
-		ServerLock: mfaenforce.ServerForNoKeyUpdate,
+		ServerLock: mfaenforce.ServerForShare,
 		TokenEpoch: middleware.TokenCredentialEpoch(c),
 	}, func(tx *sql.Tx, g mfaenforce.Gate) error {
+		if authorizeTx != nil {
+			if authErr := authorizeTx(tx, g); authErr != nil {
+				return authErr
+			}
+		}
 		var reqErr *stepup.Error
 		outcome, reqErr = mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
 			Verifier: s.MFAVerifier,
 			ActorID:  userUUID.String(),
-			Purpose:  stepup.PurposeServerUpdate,
+			Purpose:  purpose,
 			Code:     mfaCode,
-			Grace:    grace,
+			Grace:    stepup.GraceRead{},
 		}, true)
 		if reqErr != nil {
 			return reqErr
@@ -151,16 +201,20 @@ func (s *Service) enforceServerBillingMFA(c *gin.Context, serverUUID, userUUID u
 		if rErr := stepup.RefundIfBusy(ctx, err, charged); rErr != nil {
 			s.Log.Warn("billing: refund busy step-up failed", "error", rErr)
 		}
+		if errors.Is(err, errServerBillingForbidden) || errors.Is(err, mfaenforce.ErrServerNotFound) {
+			abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
+			return false
+		}
 		if mfaenforce.IsGateError(err) {
 			mfaenforce.WriteError(c, s.Log, err, func(c *gin.Context) {
-				c.JSON(http.StatusNotFound, gin.H{"error": "Server not found"})
+				abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 			})
 			return false
 		}
 		abortWebhook(c, http.StatusInternalServerError, webhookErrInternal)
 		return false
 	}
-	mfaenforce.Settle(ctx, s.Log, outcome, budget, store, grace, userUUID.String())
+	mfaenforce.Settle(ctx, s.Log, outcome, budget, stepup.GraceStore{}, stepup.GraceRead{}, userUUID.String())
 	return true
 }
 
@@ -219,7 +273,7 @@ func (s *Service) ServerBillingStatus(c *gin.Context) {
 	ctx := c.Request.Context()
 	meta, err := s.loadServerBillingMeta(ctx, serverUUID.String(), userUUID.String())
 	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Server not found"})
+		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 		return
 	}
 	if err != nil {
@@ -227,15 +281,11 @@ func (s *Service) ServerBillingStatus(c *gin.Context) {
 		abortWebhook(c, http.StatusInternalServerError, webhookErrInternal)
 		return
 	}
-	if !meta.isMember {
-		abortWebhook(c, http.StatusForbidden, serverBillingErrNotMember)
-		return
-	}
 
 	isOwner := meta.ownerID == userUUID.String()
 	isPayer := meta.hasLiveSubscription && meta.subPayerID.Valid && meta.subPayerID.String == userUUID.String()
 	canSetup := rbac.CanManageServerSubscriptionSetup(isOwner, meta.allowRoleSubscriptionMgmt, meta.effectivePerms)
-	if !isOwner && !isPayer && !canSetup {
+	if !isOwner && !isPayer && (!meta.isMember || !canSetup) {
 		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 		return
 	}
@@ -288,7 +338,7 @@ func (s *Service) ServerCheckoutSession(c *gin.Context) {
 	ctx := c.Request.Context()
 	meta, err := s.loadServerBillingMeta(ctx, serverUUID.String(), userUUID.String())
 	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Server not found"})
+		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 		return
 	}
 	if err != nil {
@@ -296,13 +346,9 @@ func (s *Service) ServerCheckoutSession(c *gin.Context) {
 		abortWebhook(c, http.StatusInternalServerError, webhookErrInternal)
 		return
 	}
-	if !meta.isMember {
-		abortWebhook(c, http.StatusForbidden, serverBillingErrNotMember)
-		return
-	}
 
 	isOwner := meta.ownerID == userUUID.String()
-	if !rbac.CanManageServerSubscriptionSetup(isOwner, meta.allowRoleSubscriptionMgmt, meta.effectivePerms) {
+	if !isOwner && (!meta.isMember || !rbac.CanManageServerSubscriptionSetup(false, meta.allowRoleSubscriptionMgmt, meta.effectivePerms)) {
 		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 		return
 	}
@@ -313,7 +359,16 @@ func (s *Service) ServerCheckoutSession(c *gin.Context) {
 		})
 		return
 	}
-	if !s.enforceServerBillingMFA(c, serverUUID, userUUID, req.MFACode) {
+	if !s.enforceServerBillingMFA(c, serverUUID, userUUID, stepup.PurposeServerBillingCheckout, req.MFACode, func(tx *sql.Tx, g mfaenforce.Gate) error {
+		allowed, authErr := s.canSetupServerBillingTx(ctx, tx, serverUUID, userUUID, g.OwnerID)
+		if authErr != nil {
+			return authErr
+		}
+		if !allowed {
+			return errServerBillingForbidden
+		}
+		return nil
+	}) {
 		return
 	}
 
@@ -353,10 +408,19 @@ func (s *Service) ServerCheckoutSession(c *gin.Context) {
 	}
 	defer s.unlockSubscription(ctx, conn, lockKey)
 
-	// Re-check live server subscription under the server checkout lock.
+	// Re-verify authorization and live server subscription under the server checkout lock.
 	recheck, err := s.loadServerBillingMeta(ctx, serverUUID.String(), userUUID.String())
+	if errors.Is(err, sql.ErrNoRows) {
+		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
+		return
+	}
 	if err != nil {
 		abortWebhook(c, http.StatusInternalServerError, webhookErrInternal)
+		return
+	}
+	recheckOwner := recheck.ownerID == userUUID.String()
+	if !recheckOwner && (!recheck.isMember || !rbac.CanManageServerSubscriptionSetup(false, recheck.allowRoleSubscriptionMgmt, recheck.effectivePerms)) {
+		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 		return
 	}
 	if recheck.hasLiveSubscription {
@@ -367,16 +431,29 @@ func (s *Service) ServerCheckoutSession(c *gin.Context) {
 		return
 	}
 
-	trialEligible := req.Plan == PlanMach1 && !recheck.hasAnyStripeHistory
-	params := s.serverSessionParams(serverUUID, userUUID, cus, price, req.Plan, trialEligible)
-	session, err := s.Stripe.V1CheckoutSessions.Create(ctx, params)
+	// Stripe is the authority: a completed server Checkout whose webhook has not
+	// landed yet is not in server_subscriptions.
+	liveInStripe, err := s.customerHasLiveServerSubscription(ctx, cus, serverUUID.String())
 	if err != nil {
 		s.logCheckoutFailure(err, cus)
 		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
 		return
 	}
-	if !s.mappingHeld(ctx, userUUID, cus) {
-		s.expireUnheldSession(ctx, session.ID, cus)
+	if liveInStripe {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "Server already has an active subscription",
+			"code":  serverBillingErrActiveSub,
+		})
+		return
+	}
+	if !s.invoiceSettled(c, cus) {
+		return
+	}
+
+	trialEligible := req.Plan == PlanMach1 && !recheck.hasAnyStripeHistory
+	session, err := s.openServerSession(ctx, serverUUID, userUUID, cus, price, req.Plan, trialEligible)
+	if err != nil {
+		s.logCheckoutFailure(err, cus)
 		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
 		return
 	}
@@ -385,6 +462,71 @@ func (s *Service) ServerCheckoutSession(c *gin.Context) {
 		"url":        session.URL,
 		"expires_at": time.Unix(session.ExpiresAt, 0).UTC().Format(time.RFC3339),
 	})
+}
+
+func (s *Service) customerHasLiveServerSubscription(ctx context.Context, cus, serverID string) (bool, error) {
+	params := &stripe.SubscriptionListParams{Customer: stripe.String(cus)}
+	for sub, err := range s.Stripe.V1Subscriptions.List(ctx, params).All(ctx) {
+		if err != nil {
+			return false, withStage("list_subscriptions", fmt.Errorf("billing: server checkout: list subscriptions: %w", err))
+		}
+		if sub.Metadata[metadataKeyServerID] != serverID {
+			continue
+		}
+		if sub.Status != stripe.SubscriptionStatusIncompleteExpired && sub.Status != stripe.SubscriptionStatusCanceled {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Service) expireOpenServerSessions(ctx context.Context, cus, serverID string) error {
+	params := &stripe.CheckoutSessionListParams{
+		Customer: stripe.String(cus),
+		Status:   stripe.String(string(stripe.CheckoutSessionStatusOpen)),
+	}
+	for sess, err := range s.Stripe.V1CheckoutSessions.List(ctx, params).All(ctx) {
+		if err != nil {
+			return withStage("list_checkout_sessions", fmt.Errorf("billing: server checkout: list open sessions: %w", err))
+		}
+		if sess.Metadata[metadataKeyServerID] != serverID {
+			continue
+		}
+		if _, err := s.Stripe.V1CheckoutSessions.Expire(ctx, sess.ID, nil); err != nil {
+			return withStage("expire_checkout_session", fmt.Errorf("billing: server checkout: expire open session %s: %w", sess.ID, err))
+		}
+	}
+	return nil
+}
+
+func (s *Service) openServerSession(ctx context.Context, serverID, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialEligible bool) (*stripe.CheckoutSession, error) {
+	session, err := s.createServerSession(ctx, serverID, userID, cus, price, plan, trialEligible)
+	if err == nil || !isCustomerMissing(err) {
+		return session, err
+	}
+	if err := s.confirmCustomerDeleted(ctx, cus); err != nil {
+		return nil, fmt.Errorf("billing: server checkout: customer %s missing: %w", cus, err)
+	}
+	fresh, err := s.replaceStaleCustomer(ctx, userID, cus)
+	if err != nil {
+		return nil, err
+	}
+	return s.createServerSession(ctx, serverID, userID, fresh, price, plan, trialEligible)
+}
+
+func (s *Service) createServerSession(ctx context.Context, serverID, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialEligible bool) (*stripe.CheckoutSession, error) {
+	if err := s.expireOpenServerSessions(ctx, cus, serverID.String()); err != nil {
+		return nil, err
+	}
+	session, err := s.Stripe.V1CheckoutSessions.Create(ctx, s.serverSessionParams(serverID, userID, cus, price, plan, trialEligible))
+	if err != nil {
+		return nil, withStage("create_checkout_session", fmt.Errorf("billing: server checkout: create session: %w", err))
+	}
+	if !s.mappingHeld(ctx, userID, cus) {
+		s.expireUnheldSession(ctx, session.ID, cus)
+		return nil, withStage(stageEnsureCustomer, errMappingChanged)
+	}
+	return session, nil
 }
 
 func (s *Service) serverSessionParams(serverID, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialEligible bool) *stripe.CheckoutSessionCreateParams {
@@ -396,6 +538,7 @@ func (s *Service) serverSessionParams(serverID, userID uuid.UUID, cus string, pr
 		AllowedPaymentMethodTypes: stripe.StringSlice([]string{"card"}),
 		PaymentMethodCollection:   stripe.String("always"),
 		AdaptivePricing:           &stripe.CheckoutSessionCreateAdaptivePricingParams{Enabled: stripe.Bool(false)},
+		Metadata:                  map[string]string{metadataKeyServerID: serverID.String()},
 		SubscriptionData: &stripe.CheckoutSessionCreateSubscriptionDataParams{
 			Metadata: map[string]string{
 				metadataKeyServerID: serverID.String(),
@@ -439,15 +582,27 @@ func (s *Service) ServerPortalSession(c *gin.Context) {
 	ctx := c.Request.Context()
 	meta, err := s.loadServerBillingMeta(ctx, serverUUID.String(), userUUID.String())
 	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Server not found"})
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Only the subscription payer can open the billing portal",
+			"code":  serverBillingErrPayerOnly,
+		})
 		return
 	}
 	if err != nil {
 		abortWebhook(c, http.StatusInternalServerError, webhookErrInternal)
 		return
 	}
+	isOwner := meta.ownerID == userUUID.String()
+	canSetup := rbac.CanManageServerSubscriptionSetup(isOwner, meta.allowRoleSubscriptionMgmt, meta.effectivePerms)
 	if !meta.hasLiveSubscription || meta.subSource != "stripe" || !meta.subCustomerID.Valid {
-		abortWebhook(c, http.StatusNotFound, serverBillingErrNoSubscription)
+		if isOwner || (meta.isMember && canSetup) {
+			abortWebhook(c, http.StatusNotFound, serverBillingErrNoSubscription)
+			return
+		}
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Only the subscription payer can open the billing portal",
+			"code":  serverBillingErrPayerOnly,
+		})
 		return
 	}
 	if !meta.subPayerID.Valid || meta.subPayerID.String != userUUID.String() {
@@ -455,6 +610,17 @@ func (s *Service) ServerPortalSession(c *gin.Context) {
 			"error": "Only the subscription payer can open the billing portal",
 			"code":  serverBillingErrPayerOnly,
 		})
+		return
+	}
+
+	var ownedCus string
+	cusErr := s.DB.QueryRowContext(ctx, `SELECT stripe_customer_id FROM stripe_customers WHERE user_id = $1`, userUUID.String()).Scan(&ownedCus)
+	if errors.Is(cusErr, sql.ErrNoRows) || (cusErr == nil && ownedCus != meta.subCustomerID.String) {
+		abortWebhook(c, http.StatusNotFound, portalErrNoAccount)
+		return
+	}
+	if cusErr != nil {
+		abortWebhook(c, http.StatusInternalServerError, webhookErrInternal)
 		return
 	}
 
@@ -501,15 +667,11 @@ func (s *Service) ServerCancelSubscription(c *gin.Context) {
 	ctx := c.Request.Context()
 	meta, err := s.loadServerBillingMeta(ctx, serverUUID.String(), userUUID.String())
 	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Server not found"})
+		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 		return
 	}
 	if err != nil {
 		abortWebhook(c, http.StatusInternalServerError, webhookErrInternal)
-		return
-	}
-	if !meta.hasLiveSubscription || meta.subSource != "stripe" || !meta.subStripeID.Valid {
-		abortWebhook(c, http.StatusNotFound, serverBillingErrNoSubscription)
 		return
 	}
 
@@ -519,11 +681,33 @@ func (s *Service) ServerCancelSubscription(c *gin.Context) {
 		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 		return
 	}
-	if !s.enforceServerBillingMFA(c, serverUUID, userUUID, stepUp.MFACode) {
+	if !meta.hasLiveSubscription || meta.subSource != "stripe" || !meta.subStripeID.Valid {
+		abortWebhook(c, http.StatusNotFound, serverBillingErrNoSubscription)
+		return
+	}
+	if !s.enforceServerBillingMFA(c, serverUUID, userUUID, stepup.PurposeServerBillingCancel, stepUp.MFACode, func(tx *sql.Tx, g mfaenforce.Gate) error {
+		allowed, authErr := s.canCancelServerBillingTx(ctx, tx, serverUUID, userUUID, g.OwnerID)
+		if authErr != nil {
+			return authErr
+		}
+		if !allowed {
+			return errServerBillingForbidden
+		}
+		return nil
+	}) {
 		return
 	}
 
 	if !meta.subCancelAtPeriodEnd {
+		conn, lockErr := s.lockSubscription(ctx, meta.subStripeID.String)
+		if lockErr != nil {
+			s.Log.Error("billing: lock server subscription for cancel failed",
+				logKeySubID, meta.subStripeID.String, logKeyErrorClass, errorClass(lockErr))
+			abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+			return
+		}
+		defer s.unlockSubscription(ctx, conn, meta.subStripeID.String)
+
 		params := &stripe.SubscriptionUpdateParams{
 			CancelAtPeriodEnd: stripe.Bool(true),
 		}
@@ -534,8 +718,8 @@ func (s *Service) ServerCancelSubscription(c *gin.Context) {
 			return
 		}
 		if _, err := s.DB.ExecContext(ctx,
-			`UPDATE server_subscriptions SET cancel_at_period_end = TRUE, updated_at = NOW() WHERE id = $1`,
-			meta.subID,
+			`UPDATE server_subscriptions SET cancel_at_period_end = TRUE, updated_at = NOW() WHERE stripe_subscription_id = $1`,
+			meta.subStripeID.String,
 		); err != nil {
 			s.Log.Error("billing: mark server subscription cancel_at_period_end failed",
 				logKeySubID, meta.subStripeID.String, logKeyErrorClass, errorClass(err))

@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -83,6 +84,15 @@ func (s *Service) processServerCancelRow(ctx context.Context, r serverCancelOutb
 		CancelAtPeriodEnd: stripe.Bool(true),
 	}
 	_, err := s.Stripe.V1Subscriptions.Update(ctx, r.subID, params)
+	if err != nil && !isResourceMissing(err) {
+		var se *stripe.Error
+		if errors.As(err, &se) && se.Type == stripe.ErrorTypeInvalidRequest {
+			sub, retErr := s.Stripe.V1Subscriptions.Retrieve(ctx, r.subID, nil)
+			if isResourceMissing(retErr) || (retErr == nil && sub != nil && (sub.Status == stripe.SubscriptionStatusCanceled || sub.CancelAtPeriodEnd)) {
+				err = nil
+			}
+		}
+	}
 	if err != nil && !isResourceMissing(err) {
 		cls := boundString(errorClass(err), 32)
 		delay := int(outboxBackoff(r.attempts) / time.Second)

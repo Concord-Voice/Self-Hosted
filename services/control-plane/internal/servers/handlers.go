@@ -1135,9 +1135,11 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 		if inv, ok := h.serverTiers.(interface {
 			Invalidate(context.Context, string) error
 		}); ok {
-			if invErr := inv.Invalidate(ctx, serverID); invErr != nil {
+			invCtx, invCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if invErr := inv.Invalidate(invCtx, serverID); invErr != nil {
 				h.log.Warn("Failed to invalidate server tier cache after delete", "error", invErr, "server_id", serverID)
 			}
+			invCancel()
 		}
 		h.log.Info("Server deleted", "server_id", serverID, "user_id", userID)
 		h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{

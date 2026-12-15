@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -96,7 +98,7 @@ func addMemberWithManageSub(t *testing.T, env *testEnv, srvID, userID uuid.UUID,
 	}
 }
 
-func callBillingHandler(t *testing.T, method, path string, userID uuid.UUID, serverID string, body any, h gin.HandlerFunc) *httptest.ResponseRecorder {
+func (e *testEnv) call(t *testing.T, method, path string, userID uuid.UUID, serverID string, body any, h gin.HandlerFunc) *httptest.ResponseRecorder {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	var buf bytes.Buffer
@@ -110,6 +112,12 @@ func callBillingHandler(t *testing.T, method, path string, userID uuid.UUID, ser
 		c.Request.Header.Set("Content-Type", "application/json")
 	}
 	c.Set("user_id", userID.String())
+	if userID != uuid.Nil {
+		c.Request = c.Request.WithContext(dbtest.ActorContext(c.Request.Context(), t, e.DB, userID.String()))
+	}
+	var epoch string
+	_ = e.DB.QueryRow(`SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&epoch)
+	c.Set(middleware.JWTClaimsContextKey, jwt.MapClaims{"cred_epoch": epoch})
 	if serverID != "" {
 		c.Params = gin.Params{{Key: "id", Value: serverID}}
 	}
@@ -128,7 +136,7 @@ func TestServerPlans_FoundersAndTrialOnlyOnMach1(t *testing.T) {
 	env, _ := newServerBillingEnv(t)
 	userID := dbtest.CreateUser(t, env.DB)
 
-	w := callBillingHandler(t, http.MethodGet, "/api/v1/billing/server-plans", userID, "", nil, env.Svc.ServerPlans)
+	w := env.call(t, http.MethodGet, "/api/v1/billing/server-plans", userID, "", nil, env.Svc.ServerPlans)
 	require.Equal(t, http.StatusOK, w.Code)
 	body := decodeJSONMap(t, w)
 	plansRaw, ok := body["plans"].([]any)
@@ -161,7 +169,7 @@ func TestServerCheckoutSession_RBACFoundersTrialAndConflict(t *testing.T) {
 	addMemberWithManageSub(t, env, srvID, managerID, true)
 	addMemberWithManageSub(t, env, srvID, plainMemberID, false)
 
-	w := callBillingHandler(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+	w := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
 		managerID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
 	require.Equal(t, http.StatusForbidden, w.Code)
 
@@ -169,11 +177,11 @@ func TestServerCheckoutSession_RBACFoundersTrialAndConflict(t *testing.T) {
 	_, err := env.DB.Exec(`UPDATE servers SET allow_role_subscription_management = TRUE WHERE id = $1`, srvID)
 	require.NoError(t, err)
 
-	w = callBillingHandler(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+	w = env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
 		plainMemberID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
 	require.Equal(t, http.StatusForbidden, w.Code)
 
-	w = callBillingHandler(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+	w = env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
 		managerID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
 	require.Equal(t, http.StatusCreated, w.Code)
 	res := decodeJSONMap(t, w)
@@ -189,7 +197,7 @@ func TestServerCheckoutSession_RBACFoundersTrialAndConflict(t *testing.T) {
 
 	// Mach 2 Checkout session on another server gets NO Founders-50 and NO trial.
 	srv2ID := createServerAndMember(t, env, ownerID, false)
-	w2 := callBillingHandler(t, http.MethodPost, "/api/v1/servers/"+srv2ID.String()+"/billing/checkout-session",
+	w2 := env.call(t, http.MethodPost, "/api/v1/servers/"+srv2ID.String()+"/billing/checkout-session",
 		ownerID, srv2ID.String(), map[string]any{"plan": PlanMach2, "interval": "month"}, env.Svc.ServerCheckoutSession)
 	require.Equal(t, http.StatusCreated, w2.Code)
 	reqs = env.Fake.requestsTo(http.MethodPost, "/v1/checkout/sessions")
@@ -204,7 +212,7 @@ func TestServerCheckoutSession_RBACFoundersTrialAndConflict(t *testing.T) {
 		VALUES ($1, $2, 'mach1', 'active', 'stripe', 'sub_live_conflict', 'cus_srv_mgr', NOW() + INTERVAL '30 days')
 	`, srvID, managerID)
 	require.NoError(t, err)
-	wConflict := callBillingHandler(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+	wConflict := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
 		ownerID, srvID.String(), map[string]any{"plan": PlanMach2, "interval": "month"}, env.Svc.ServerCheckoutSession)
 	require.Equal(t, http.StatusConflict, wConflict.Code)
 	errBody := decodeJSONMap(t, wConflict)
@@ -229,7 +237,7 @@ func TestServerBillingStatusPortalAndCancel(t *testing.T) {
 	require.NoError(t, err)
 
 	// Status for non-payer owner: allowed, non-PII, can_open_portal=false, can_cancel_at_period_end=true.
-	wOwner := callBillingHandler(t, http.MethodGet, "/api/v1/servers/"+srvID.String()+"/billing/status",
+	wOwner := env.call(t, http.MethodGet, "/api/v1/servers/"+srvID.String()+"/billing/status",
 		ownerID, srvID.String(), nil, env.Svc.ServerBillingStatus)
 	require.Equal(t, http.StatusOK, wOwner.Code)
 	ownerStatus := decodeJSONMap(t, wOwner)
@@ -243,23 +251,23 @@ func TestServerBillingStatusPortalAndCancel(t *testing.T) {
 	assert.NotContains(t, subMap, "stripe_subscription_id")
 
 	// Portal: non-payer owner -> 403 payer_only; payer -> 200.
-	wOwnerPortal := callBillingHandler(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/portal-session",
+	wOwnerPortal := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/portal-session",
 		ownerID, srvID.String(), nil, env.Svc.ServerPortalSession)
 	require.Equal(t, http.StatusForbidden, wOwnerPortal.Code)
 	assert.Equal(t, serverBillingErrPayerOnly, decodeJSONMap(t, wOwnerPortal)["code"])
 
-	wPayerPortal := callBillingHandler(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/portal-session",
+	wPayerPortal := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/portal-session",
 		payerID, srvID.String(), nil, env.Svc.ServerPortalSession)
 	require.Equal(t, http.StatusOK, wPayerPortal.Code)
 	_, hasPortalURL := decodeJSONMap(t, wPayerPortal)["url"].(string)
 	require.True(t, hasPortalURL)
 
 	// Cancel: non-owner non-payer manager -> 403; non-payer owner -> 200 & cancel_at_period_end=true.
-	wMgrCancel := callBillingHandler(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/cancel",
+	wMgrCancel := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/cancel",
 		managerID, srvID.String(), nil, env.Svc.ServerCancelSubscription)
 	require.Equal(t, http.StatusForbidden, wMgrCancel.Code)
 
-	wOwnerCancel := callBillingHandler(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/cancel",
+	wOwnerCancel := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/cancel",
 		ownerID, srvID.String(), nil, env.Svc.ServerCancelSubscription)
 	require.Equal(t, http.StatusOK, wOwnerCancel.Code)
 	assert.True(t, sub.CancelAtPeriodEnd)
@@ -319,4 +327,167 @@ func TestOfferScopeIsolation(t *testing.T) {
 	assert.False(t, ok, "personal checkout must reject Mach plans")
 	_, ok = findServerOffer(PlanMach1, "month")
 	assert.True(t, ok, "server checkout must accept Mach plans")
+}
+
+func TestPersonalCheckoutAllowedWithActiveServerBoost(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	payerID := newPayer(t, env, "cus_cross_axis")
+	srvID := createServerAndMember(t, env, payerID, false)
+
+	sub := env.Fake.seedSubscription("sub_cross_srv", "cus_cross_axis", PlanMach1, "month", testPeriodEnd)
+	sub.Metadata = map[string]string{
+		metadataKeyServerID: srvID.String(),
+		metadataKeyUserID:   payerID.String(),
+		metadataKeyEnv:      testEnvironment,
+		PlanMetadataKey:     PlanMach1,
+	}
+	live, err := env.Svc.customerHasLiveSubscription(t.Context(), "cus_cross_axis")
+	require.NoError(t, err)
+	assert.False(t, live, "server subscription on same Stripe customer must not block personal checkout")
+}
+
+func TestServerCheckoutRejectsStripeSideLiveSubAndCustomerMismatch(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ownerID := newPayer(t, env, "cus_stripe_dup")
+	srvID := createServerAndMember(t, env, ownerID, false)
+
+	// Stripe already holds a live server subscription whose webhook has not landed in DB yet.
+	sub := env.Fake.seedSubscription("sub_unreconciled", "cus_stripe_dup", PlanMach1, "month", testPeriodEnd)
+	sub.Metadata = map[string]string{
+		metadataKeyServerID: srvID.String(),
+		metadataKeyUserID:   ownerID.String(),
+		metadataKeyEnv:      testEnvironment,
+		PlanMetadataKey:     PlanMach1,
+	}
+	w := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+		ownerID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
+	require.Equal(t, http.StatusConflict, w.Code)
+	assert.Equal(t, serverBillingErrActiveSub, decodeJSONMap(t, w)["code"])
+}
+
+func TestDepartedPayerAccessAndUniformNonMember403(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ownerID := dbtest.CreateUser(t, env.DB)
+	payerID := newPayer(t, env, "cus_departed_payer")
+	strangerID := dbtest.CreateUser(t, env.DB)
+
+	srvID := createServerAndMember(t, env, ownerID, false)
+	// Do NOT add payerID to server_members (departed/kicked payer).
+	env.Fake.seedSubscription("sub_departed", "cus_departed_payer", PlanMach1, "month", testPeriodEnd)
+	_, err := env.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, stripe_subscription_id, stripe_customer_id, current_period_end)
+		VALUES ($1, $2, 'mach1', 'active', 'stripe', 'sub_departed', 'cus_departed_payer', NOW() + INTERVAL '30 days')
+	`, srvID, payerID)
+	require.NoError(t, err)
+
+	// Departed payer can still read status, open portal (customer matches), and cancel.
+	wStatus := env.call(t, http.MethodGet, "/api/v1/servers/"+srvID.String()+"/billing/status",
+		payerID, srvID.String(), nil, env.Svc.ServerBillingStatus)
+	require.Equal(t, http.StatusOK, wStatus.Code)
+
+	wPortal := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/portal-session",
+		payerID, srvID.String(), nil, env.Svc.ServerPortalSession)
+	require.Equal(t, http.StatusOK, wPortal.Code)
+
+	// Portal fails closed if stripe_customers mapping was dropped or points elsewhere.
+	_, err = env.DB.Exec(`DELETE FROM stripe_customers WHERE user_id = $1`, payerID)
+	require.NoError(t, err)
+	wPortalMismatch := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/portal-session",
+		payerID, srvID.String(), nil, env.Svc.ServerPortalSession)
+	require.Equal(t, http.StatusNotFound, wPortalMismatch.Code)
+	assert.Equal(t, portalErrNoAccount, decodeJSONMap(t, wPortalMismatch)["error"])
+
+	// Non-member probing both existing and nonexistent server UUIDs receives uniform 403 (no 404 oracle).
+	missingSrvID := uuid.New()
+	for _, target := range []string{srvID.String(), missingSrvID.String()} {
+		wS := env.call(t, http.MethodGet, "/api/v1/servers/"+target+"/billing/status",
+			strangerID, target, nil, env.Svc.ServerBillingStatus)
+		assert.Equal(t, http.StatusForbidden, wS.Code)
+
+		wC := env.call(t, http.MethodPost, "/api/v1/servers/"+target+"/billing/checkout-session",
+			strangerID, target, map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
+		assert.Equal(t, http.StatusForbidden, wC.Code)
+
+		wP := env.call(t, http.MethodPost, "/api/v1/servers/"+target+"/billing/portal-session",
+			strangerID, target, nil, env.Svc.ServerPortalSession)
+		assert.Equal(t, http.StatusForbidden, wP.Code)
+
+		wX := env.call(t, http.MethodPost, "/api/v1/servers/"+target+"/billing/cancel",
+			strangerID, target, nil, env.Svc.ServerCancelSubscription)
+		assert.Equal(t, http.StatusForbidden, wX.Code)
+	}
+}
+
+func TestCustomerDeletedAndDriftReconcileServerSubscriptions(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ctx := t.Context()
+	ownerID := newPayer(t, env, "cus_srv_lifecycle")
+	srvID := createServerAndMember(t, env, ownerID, false)
+
+	sub := env.Fake.seedSubscription("sub_srv_drift", "cus_srv_lifecycle", PlanMach2, "month", testPeriodEnd)
+	sub.Metadata = map[string]string{
+		metadataKeyServerID: srvID.String(),
+		metadataKeyUserID:   ownerID.String(),
+		metadataKeyEnv:      testEnvironment,
+		PlanMetadataKey:     PlanMach2,
+	}
+	_, err := env.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, stripe_subscription_id, stripe_customer_id, current_period_end, updated_at)
+		VALUES ($1, $2, 'mach1', 'active', 'stripe', 'sub_srv_drift', 'cus_srv_lifecycle', NOW() + INTERVAL '30 days', NOW() - INTERVAL '48 hours')
+	`, srvID, ownerID)
+	require.NoError(t, err)
+
+	// Drift heals stale mach1 -> mach2.
+	report, err := env.Svc.RunDrift(ctx)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, report.Corrections, 1)
+	assert.Equal(t, entitlements.TierMach2, entitlements.ResolveServerTier(ctx, env.DB, srvID.String()))
+
+	// customer.deleted reconciles server_subscriptions -> canceled.
+	sub.Status = "canceled"
+	require.NoError(t, env.Svc.reconcileCustomerDeleted(ctx, "cus_srv_lifecycle", "evt_cus_del_srv", "customer.deleted"))
+	assert.Equal(t, entitlements.TierGroundspeed, entitlements.ResolveServerTier(ctx, env.DB, srvID.String()))
+}
+
+func TestProcessServerCancelOutbox_DropsAlreadyCanceledAndMissing(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ctx := t.Context()
+
+	// 1. Missing subscription at Stripe (never seeded -> resource_missing) drops the outbox row.
+	_, err := env.DB.Exec(`
+		INSERT INTO server_billing_cancel_outbox (stripe_subscription_id)
+		VALUES ('sub_outbox_missing')
+	`)
+	require.NoError(t, err)
+
+	// 2. Already-canceled subscription whose update returns invalid_request_error -> retrieves canceled sub and drops row.
+	canceledSub := env.Fake.seedSubscription("sub_outbox_canceled", "cus_outbox_canceled", PlanMach1, "month", testPeriodEnd)
+	canceledSub.Status = "canceled"
+	env.Fake.failOn(http.MethodPost, "/v1/subscriptions/sub_outbox_canceled", http.StatusBadRequest,
+		`{"error":{"type":"invalid_request_error","message":"Cannot update a canceled subscription"}}`)
+	_, err = env.DB.Exec(`
+		INSERT INTO server_billing_cancel_outbox (stripe_subscription_id)
+		VALUES ('sub_outbox_canceled')
+	`)
+	require.NoError(t, err)
+
+	processed, err := env.Svc.ProcessServerCancelOutbox(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, processed)
+	assert.Equal(t, 0, countTable(t, env.DB, "server_billing_cancel_outbox"))
+}
+
+func TestServerBillingMFA_EnforcedFailsClosedWithoutCode(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ownerID := newPayer(t, env, "cus_mfa_enforced")
+	srvID := createServerAndMember(t, env, ownerID, false)
+
+	// Enable enforce_mfa_dangerous_actions on the server; MFAVerifier is nil and actor has no MFA enrolled.
+	_, err := env.DB.Exec(`UPDATE servers SET enforce_mfa_dangerous_actions = TRUE WHERE id = $1`, srvID)
+	require.NoError(t, err)
+
+	w := env.call(t, http.MethodPost, "/api/v1/servers/"+srvID.String()+"/billing/checkout-session",
+		ownerID, srvID.String(), map[string]any{"plan": PlanMach1, "interval": "month"}, env.Svc.ServerCheckoutSession)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	assert.Empty(t, env.Fake.requestsTo(http.MethodPost, "/v1/checkout/sessions"))
 }
