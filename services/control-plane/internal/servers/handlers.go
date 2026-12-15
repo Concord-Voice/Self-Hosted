@@ -781,7 +781,7 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 
 	// Legacy role for backwards-compat response (dropped in migration 000036)
 	var role string
-	if err := h.db.QueryRow(`SELECT role FROM server_members WHERE server_id = $1 AND user_id = $2`, serverID, userID).Scan(&role); err != nil {
+	if err := h.db.QueryRowContext(c.Request.Context(), `SELECT role FROM server_members WHERE server_id = $1 AND user_id = $2`, serverID, userID).Scan(&role); err != nil {
 		h.log.Warn("Failed to fetch legacy role for UpdateServer response", "error", err, "server_id", serverID, "user_id", userID)
 	}
 

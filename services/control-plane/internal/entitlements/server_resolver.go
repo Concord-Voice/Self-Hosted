@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"log"
+	"log/slog"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -20,6 +20,11 @@ type ServerTierResolver interface {
 	// TierGroundspeed for affected IDs (fail-closed).
 	GetServerTiers(ctx context.Context, serverIDs []string) map[string]string
 }
+
+// serverTierResolveFailedMsg is the one message every server-tier resolve
+// failure logs. The failure_class attribute says which step failed; no server
+// id or other request-derived string goes in the message.
+const serverTierResolveFailedMsg = "entitlements: server tier resolve failed"
 
 func normalizeServerTier(tier string) string {
 	switch tier {
@@ -84,7 +89,7 @@ func ResolveServerTierChecked(ctx context.Context, db *sql.DB, serverID string) 
 		if errors.Is(err, sql.ErrNoRows) {
 			return TierGroundspeed, nil
 		}
-		log.Printf("entitlements: ResolveServerTier query failed for server %q: %v", canonicalID, err)
+		slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tier_query", "error", err)
 		return TierGroundspeed, err
 	}
 	return normalizeServerTier(tier), nil
@@ -143,19 +148,19 @@ func ResolveServerTiersChecked(ctx context.Context, db *sql.DB, serverIDs []stri
 		END DESC
 	`, pq.Array(validIDs))
 	if err != nil {
-		log.Printf("entitlements: ResolveServerTiers query failed: %v", err)
+		slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tiers_query", "count", len(validIDs), "error", err)
 		return out, err
 	}
 	defer func() {
 		if closeErr := rows.Close(); closeErr != nil {
-			log.Printf("entitlements: ResolveServerTiers rows close failed: %v", closeErr)
+			slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tiers_rows_close", "error", closeErr)
 		}
 	}()
 
 	for rows.Next() {
 		var id, tier string
 		if scanErr := rows.Scan(&id, &tier); scanErr != nil {
-			log.Printf("entitlements: ResolveServerTiers scan failed: %v", scanErr)
+			slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tiers_scan", "error", scanErr)
 			return out, scanErr
 		}
 		normalized := normalizeServerTier(tier)
@@ -164,7 +169,7 @@ func ResolveServerTiersChecked(ctx context.Context, db *sql.DB, serverIDs []stri
 		}
 	}
 	if err := rows.Err(); err != nil {
-		log.Printf("entitlements: ResolveServerTiers rows error: %v", err)
+		slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tiers_rows", "error", err)
 		return out, err
 	}
 	return out, nil
