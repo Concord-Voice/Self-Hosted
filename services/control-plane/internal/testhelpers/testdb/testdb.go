@@ -412,6 +412,8 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		billing_erasure_outbox,
 		billing_credit_outbox,
 		billing_grace_settlements,
+		server_subscriptions,
+		server_billing_cancel_outbox,
 		user_presence_settings
 	CASCADE`)
 	if err != nil {

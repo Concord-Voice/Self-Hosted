@@ -45,12 +45,12 @@ func TestMigration000231_UpDownUpRoundTripAndGuards(t *testing.T) {
 	serverID := uuid.New()
 	_, err = tx.Exec(`
 		INSERT INTO users (id, username, email, password_hash)
-		VALUES ($1, 'mig229owner', 'mig229owner@example.com', 'h')
+		VALUES ($1, 'mig231owner', 'mig231owner@example.com', 'h')
 	`, ownerID)
 	require.NoError(t, err)
 	_, err = tx.Exec(`
 		INSERT INTO servers (id, name, owner_id, allow_role_subscription_management)
-		VALUES ($1, 'Mig229 Server', $2, TRUE)
+		VALUES ($1, 'Mig231 Server', $2, TRUE)
 	`, serverID, ownerID)
 	require.NoError(t, err)
 	_, err = tx.Exec(downSQL)
@@ -94,7 +94,7 @@ func TestMigration000232_UpDownUpRoundTripAndGuard(t *testing.T) {
 	}
 
 	// Guard: pending row refuses rollback.
-	_, err = tx.Exec(`INSERT INTO server_billing_cancel_outbox (stripe_subscription_id) VALUES ('sub_mig230')`)
+	_, err = tx.Exec(`INSERT INTO server_billing_cancel_outbox (stripe_subscription_id) VALUES ('sub_mig232')`)
 	require.NoError(t, err)
 	_, err = tx.Exec(downSQL)
 	require.Error(t, err)
