@@ -17,8 +17,7 @@ const maxPrivateCallParticipants = 255
 type ChannelVisibilityResolver interface {
 	FilterVisibleUserIDsForChannelFresh(
 		ctx context.Context,
-		serverID string,
-		channelID string,
+		serverID, channelID string,
 		candidateUserIDs []string,
 	) ([]string, error)
 }

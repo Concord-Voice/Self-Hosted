@@ -27,8 +27,7 @@ func NewHandler(service *Service) *Handler { return &Handler{service: service} }
 // authenticated /users group, with distinct read and mutation limits.
 func (h *Handler) RegisterRoutes(
 	users *gin.RouterGroup,
-	readLimiter gin.HandlerFunc,
-	mutationLimiter gin.HandlerFunc,
+	readLimiter, mutationLimiter gin.HandlerFunc,
 ) {
 	history := users.Group("/me/presence-history")
 	history.GET("/settings", readLimiter, h.getSettings)
