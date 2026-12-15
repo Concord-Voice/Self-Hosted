@@ -200,15 +200,27 @@ func (c *Cache) SetTier(ctx context.Context, userID, tier string) error {
 	return c.redis.Set(ctx, c.key(userID), tier, c.ttl).Err()
 }
 
+// newUserTierGeneration makes a fill generation. Tests replace it to reach
+// the failure path.
+var newUserTierGeneration = permgen.New
+
 // Invalidate removes the cached tier (called on any subscription change) and
 // replaces the user's fill generation in the same MULTI, so a fill that
 // resolved the database before the change can no longer write its tier back.
 func (c *Cache) Invalidate(ctx context.Context, userID string) error {
-	gen, err := permgen.New()
-	if err != nil {
-		return fmt.Errorf("new user tier generation: %w", err)
+	gen, genErr := newUserTierGeneration()
+	if genErr != nil {
+		// Drop the cached tier even when no new generation can be made, so a
+		// stale tier never outlives the invalidation. A fill already in flight
+		// can still write it back; the error tells the caller to treat the
+		// invalidation as failed.
+		genErr = fmt.Errorf("new user tier generation: %w", genErr)
+		if err := c.redis.Unlink(ctx, c.key(userID)).Err(); err != nil {
+			return errors.Join(genErr, err)
+		}
+		return genErr
 	}
-	_, err = c.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+	_, err := c.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.Set(ctx, c.genKey(userID), gen, userTierGenTTL)
 		pipe.Unlink(ctx, c.key(userID))
 		return nil
