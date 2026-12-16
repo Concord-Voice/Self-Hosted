@@ -3451,6 +3451,35 @@ func assertServerJoinedBroadcast(
 	return true
 }
 
+// requireVoiceWireClosedWithoutBroadcast reads conn until the fail-closed
+// disconnect ends it, and fails on any frame that is not another user's base
+// presence status. The hub computes a new client's presence audience
+// asynchronously, so the viewer's own "online" frame can arrive after
+// subscribeVoiceWireServer returns and before the disconnect. That frame says
+// nothing about the voice join and is skipped. Every other frame, including a
+// voice_state_update or server_voice_counts for the join, fails the test. The
+// window ends only on the abnormal close: a read timeout or any other error
+// fails.
+func requireVoiceWireClosedWithoutBroadcast(t *testing.T, conn *gorillaWS.Conn, senderID string) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for {
+		var envelope voiceWireEnvelope
+		err := conn.ReadJSON(&envelope)
+		if err != nil {
+			var closeErr *gorillaWS.CloseError
+			require.ErrorAs(t, err, &closeErr)
+			require.Equal(t, gorillaWS.CloseAbnormalClosure, closeErr.Code)
+			return
+		}
+		if envelope.Type == "presence" && envelope.Data["user_id"] != senderID {
+			continue
+		}
+		require.Failf(t, "unexpected frame before fail-closed disconnect",
+			"type=%s data=%v", envelope.Type, envelope.Data)
+	}
+}
+
 func TestHandleJoined_LegacyServerMetadataFailureRollsBackWithoutBroadcast(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	hook, db := stmthook.Open(t)
@@ -3472,11 +3501,7 @@ func TestHandleJoined_LegacyServerMetadataFailureRollsBackWithoutBroadcast(t *te
 	seen, _ := hook.Report()
 	require.Equal(t, 2, seen, "expected the move query followed by the metadata query")
 	require.False(t, voiceParticipantExists(t, ts.DB, channelID, user.ID))
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
-	_, _, err := conn.ReadMessage()
-	var closeErr *gorillaWS.CloseError
-	require.ErrorAs(t, err, &closeErr)
-	require.Equal(t, gorillaWS.CloseAbnormalClosure, closeErr.Code)
+	requireVoiceWireClosedWithoutBroadcast(t, conn, user.ID)
 }
 
 func TestHandleJoined_LegacyServerCommitFailureDoesNotBroadcast(t *testing.T) {
@@ -3523,11 +3548,7 @@ func TestHandleJoined_LegacyServerCommitFailureDoesNotBroadcast(t *testing.T) {
 	}))
 
 	require.False(t, voiceParticipantExists(t, ts.DB, channelID, sender.ID))
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
-	_, _, err = conn.ReadMessage()
-	var closeErr *gorillaWS.CloseError
-	require.ErrorAs(t, err, &closeErr)
-	require.Equal(t, gorillaWS.CloseAbnormalClosure, closeErr.Code)
+	requireVoiceWireClosedWithoutBroadcast(t, conn, sender.ID)
 }
 
 func TestHandleHeartbeat_PrivateCallRestorationBroadcastsAuthoritativeBase(t *testing.T) {
