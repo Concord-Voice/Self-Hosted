@@ -837,6 +837,16 @@ jobs:
         working-directory: services/control-plane
         run: golangci-lint run ./...
 
+      # continue-on-error keeps the job green, so a finding on main would
+      # otherwise show only in the Lint step's log. Raise it as a warning
+      # annotation on the run and a line in its summary.
+      - name: Report lint findings on main
+        if: ${{ steps.lint.outcome == 'failure' }}
+        run: |
+          echo "::warning title=golangci-lint on main::golangci-lint reported findings on ${GITHUB_SHA}. The cache was still saved; see the Lint (whole module) step."
+          echo "### golangci-lint reported findings on main" >> "$GITHUB_STEP_SUMMARY"
+          echo "Commit ${GITHUB_SHA}: see the Lint (whole module) step log. The cache was still saved." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Save golangci-lint cache
         if: ${{ !cancelled() && steps.lint.outcome != 'skipped' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
