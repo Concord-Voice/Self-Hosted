@@ -253,7 +253,7 @@ Notes: AC1's client half needs a Desktop holder (D9). Mobile mints after Mobile 
 ## 8. Open questions: decisions
 
 - **OQ-1: Block reconciler.** DECIDED 2026-12-11: the block reconciler also fences (Task 8), on the condition that an unblock never hard-locks a chat over an epoch disagreement. Design: §4.1 call site 2 and §4.7. Tests: §9 "Block".
-- **OQ-2: `member_added` cue.** DECIDED 2026-12-11: accepted. It stays an unfenced successor: a new viewer, no forward-secrecy change. Only an admin completes it (every adder is one, `dm/handlers.go:1463-1466`), and it draws on the budget. The new member does not depend on it (§4.7 path (a)).
+- **OQ-2: `member_added` cue.** DECIDED 2026-12-11: accepted. It stays an unfenced successor: a new viewer, no forward-secrecy change. Only an admin completes it (every adder is one, `dm/handlers.go:1463-1466`), and it draws on the budget. The new member does not depend on it (§4.7 path (a)). A member who departed and is re-added is treated as a new viewer: they receive the current epoch, including messages sent at it while they were away, the same as any new member; this is intended.
 - **OQ-3: AC3 reading.** DECIDED 2026-12-11: fenced successors are budget-exempt. The transient over-reservation 429 stays, as fail-closed (§4.5).
 - **OQ-4: Ship order.** DECIDED 2026-12-11: ship now. An all-Mobile group DM waiting on Mobile rotation is accepted.
 - **OQ-5: Participants without a public key.** DECIDED 2026-12-11: successor completeness counts participants that have a public key, on the server and in Desktop (Tasks 9, 14).
