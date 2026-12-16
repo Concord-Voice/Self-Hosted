@@ -211,9 +211,7 @@ class MinioEnginePins(unittest.TestCase):
                         ["apt-get", "update", "-q"], prereq,
                         ["apt-get", "install", "-y", "-q", "--no-install-recommends", "--no-remove", *PACKAGES],
                         ["install", "-m", "0755", "-d", "/etc/apt/keyrings"],
-                        ["tee", "/etc/apt/sources.list.d/docker.sources"],
-                        # Drops the runner image's packages.microsoft.com source, which can 403 apt-get update.
-                        ["rm", "-f", "/etc/apt/sources.list.d/microsoft-prod.list"])
+                        ["tee", "/etc/apt/sources.list.d/docker.sources"])
                     for kind, args in calls:  # every privileged call in the step must be a reviewed one
                         if kind != "sudo":
                             continue
@@ -222,7 +220,11 @@ class MinioEnginePins(unittest.TestCase):
                                         and args[4] == "/etc/apt/keyrings/docker.asc")
                                     or (len(args) == 3 and args[0] == "systemctl"
                                         and args[1] in ("start", "restart", "is-active") and args[2] == "docker")
-                                    or args == ["systemctl", "is-active", "--quiet", "docker"])
+                                    or args == ["systemctl", "is-active", "--quiet", "docker"]
+                                    # drop-unused-apt-sources.sh removing the runner's packages.microsoft.com source
+                                    or (len(args) > 3 and args[:3] == ["rm", "-f", "--"]
+                                        and all(a.startswith("/etc/apt/sources.list.d/") and "/.." not in a
+                                                for a in args[3:])))
                         self.assertTrue(reviewed, f"unreviewed privileged call: {args}")
                     self.assertLessEqual(len(package_calls), 1)
                     self.assertLessEqual(len(sources), 1)
