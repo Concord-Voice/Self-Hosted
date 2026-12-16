@@ -125,6 +125,69 @@ func TestMigration000235AccountErasureJobsDownGuardRunsUnderLock(t *testing.T) {
 		func(tx *sql.Tx) error { return migration000235InsertJob(tx, userID) })
 }
 
+func TestMigration000235AccountErasureJobsDownUsesCurrentSchema(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	userID := testhelpers.CreateUser(t, db)
+
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	defer migrationRollback(t, tx)
+
+	// Hide the public twins while the fixture is exercised. A hard-coded
+	// public guard must refuse this migration; the current-schema guard must
+	// operate only on the fixture and leave the public sentinels intact. The
+	// public sentinel holds a pending job, so a guard that read it would refuse
+	// the fixture's empty down.
+	_, err = tx.Exec(`ALTER TABLE public.account_erasure_jobs RENAME TO account_erasure_jobs_public_sentinel`)
+	require.NoError(t, err)
+	_, err = tx.Exec(`ALTER TABLE public.account_erasure_fence_progress RENAME TO account_erasure_fence_progress_public_sentinel`)
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO public.account_erasure_jobs_public_sentinel (user_id) VALUES ($1)`, userID)
+	require.NoError(t, err)
+	_, err = tx.Exec(`CREATE SCHEMA account_erasure_jobs_fixture`)
+	require.NoError(t, err)
+	_, err = tx.Exec(`SET LOCAL search_path = account_erasure_jobs_fixture, public`)
+	require.NoError(t, err)
+
+	upSQL, downSQL := migration000235SQL(t)
+	_, err = tx.Exec(upSQL)
+	require.NoError(t, err)
+
+	// A pending job in the fixture refuses the down.
+	require.NoError(t, migration000235InsertJob(tx, userID))
+	_, err = tx.Exec(`SAVEPOINT account_erasure_jobs_fixture_down`)
+	require.NoError(t, err)
+	_, err = tx.Exec(downSQL)
+	migrationRequirePQError(t, err, "23001", "")
+	assert.Contains(t, err.Error(), migration000235Refusal)
+	_, err = tx.Exec(`ROLLBACK TO SAVEPOINT account_erasure_jobs_fixture_down`)
+	require.NoError(t, err)
+
+	// Once the fixture job finishes, the down drops only the fixture tables.
+	_, err = tx.Exec(`DELETE FROM account_erasure_jobs_fixture.account_erasure_jobs WHERE user_id = $1`, userID)
+	require.NoError(t, err)
+	_, err = tx.Exec(downSQL)
+	require.NoError(t, err)
+
+	var exists bool
+	require.NoError(t, tx.QueryRow(`SELECT to_regclass('account_erasure_jobs_fixture.account_erasure_jobs') IS NOT NULL
+		OR to_regclass('account_erasure_jobs_fixture.account_erasure_fence_progress') IS NOT NULL`).Scan(&exists))
+	assert.False(t, exists)
+	require.NoError(t, tx.QueryRow(`SELECT to_regclass('public.account_erasure_jobs_public_sentinel') IS NOT NULL
+		AND to_regclass('public.account_erasure_fence_progress_public_sentinel') IS NOT NULL`).Scan(&exists))
+	assert.True(t, exists)
+	var jobs int
+	require.NoError(t, tx.QueryRow(`SELECT count(*) FROM public.account_erasure_jobs_public_sentinel WHERE user_id = $1`, userID).Scan(&jobs))
+	assert.Equal(t, 1, jobs)
+
+	_, err = tx.Exec(upSQL)
+	require.NoError(t, err)
+	require.NoError(t, tx.QueryRow(`SELECT to_regclass('account_erasure_jobs_fixture.account_erasure_jobs') IS NOT NULL
+		AND to_regclass('account_erasure_jobs_fixture.account_erasure_fence_progress') IS NOT NULL`).Scan(&exists))
+	assert.True(t, exists)
+}
+
 func TestMigration000235AccountErasureJobsDownHonorsLockTimeout(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
