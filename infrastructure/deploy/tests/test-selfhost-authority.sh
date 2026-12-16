@@ -38,15 +38,19 @@ while (( $# )); do
   esac
 done
 [[ "$verb" == "${TOOL_FAIL:-}" ]] && exit 1
+# version is the contract the tool writes; TOOL_CONTRACT plays an older tool.
+[[ "$verb" == version ]] && { printf 'contract=%s\n' "${TOOL_CONTRACT:-v1r2}"; exit 0; }
+# NO_PRIMARY=a or b: show-trust prints that primary empty.
 if [[ "$verb" == show-trust ]]; then
   prim="${CALLS%/*}/primaries"; [[ -f "$prim" ]] || prim="$anchors"
-  exec python3 -c 'import json, sys
+  exec python3 -c 'import json, os, sys
 d = json.load(open(sys.argv[1]))
 for k in ("realm_id", "serial", "min_valid_serial", "not_before_ms", "not_after_ms"):
     print("%s=%s" % (k, d[k]))
 print("generation=%s" % d.get("product_root_gen", 0))
 p = json.load(open(sys.argv[2]))
-print("primary_a=%s\nprimary_b=%s" % (p["primary_a"], p["primary_b"]))' "$trust" "$prim"
+for k in "ab":
+    print("primary_%s=%s" % (k, "" if os.environ.get("NO_PRIMARY") == k else p["primary_" + k]))' "$trust" "$prim"
 fi
 cp -- "$in" "$out" || exit 1
 [[ "$verb" == make-anchors ]] && printf 'wrote %s\nsha384=%s\n' "$out" "$(openssl dgst -sha384 -r "$out" | cut -c1-96)"
@@ -80,7 +84,7 @@ for a in "$@"; do
   [[ "$a" == /out/* ]] && name="${a#/out/}"
 done
 if [[ " $* " == *" go build "* ]]; then
-  cp "$TOOL" "$vol/authority-ceremony"
+  cp "$TOOL" "$vol/$name"
 else
   if [[ "${LINK%%:*}" == "$name" ]]; then ln -s "${LINK#*:}" "$vol/$name"
   elif [[ "$name" == tls-key ]]; then
@@ -228,6 +232,8 @@ na="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['not_after
   && pass "init records the delegation's expiry for health" || fail "no delegation-not-after-ms record"
 [[ "$(cat "$AUTH/public/realm-id")" == "$realm" && "$(mode "$AUTH/public/realm-id")" == 644 ]] \
   && pass "init records the realm for up" || fail "no realm-id record"
+[[ "$(cat "$AUTH/public/contract-rev")" == 2 && "$(mode "$AUTH/public/contract-rev")" == 644 ]] \
+  && pass "init records contract v1 rev 2 for up and renew" || fail "no contract-rev record"
 grep -q "not sealed" "$ROOT/out" && fail "init reports an unsealed authority" || pass "init seals the empty population"
 
 # ── up, stop and down, on the authority init just made ─────────────────
@@ -254,6 +260,16 @@ if FN=_authority_lifecycle VERB=up run_init ''; then fail "up ran without a real
 else grep -qF 'realm-id is missing, so the authority is left alone' "$ROOT/out" && ! grep -q compose "$CALLS" && pass "up refuses, untouched, without the realm record" || fail "no realm: $(cat "$ROOT/out") calls: $(cat "$CALLS")"
 fi
 mv "$AUTH/public/realm-id.saved" "$AUTH/public/realm-id"
+# An authority set up on 0.4.x has no contract record: up leaves it alone
+# (no build, stop or migrate) and names upgrade-contract.
+mv "$AUTH/public/contract-rev" "$AUTH/public/contract-rev.saved"; : >"$CALLS"
+if FN=_authority_lifecycle VERB=up run_init ''; then fail "up ran an authority without the contract record"
+else grep -qF 'contract-rev is missing, so the authority is left alone' "$ROOT/out" \
+       && grep -qF 'run concord-selfhost authority upgrade-contract, then concord-selfhost authority renew' "$ROOT/out" \
+       && ! grep -q compose "$CALLS" && pass "up leaves a 0.4.x authority alone and names upgrade-contract" \
+       || fail "no contract record: $(cat "$ROOT/out") calls: $(cat "$CALLS")"
+fi
+mv "$AUTH/public/contract-rev.saved" "$AUTH/public/contract-rev"
 cp "$ROOT/.env" "$ROOT/.env.saved"; printf 'AUTHORITY_DIR=%s\n' rel >>"$ROOT/.env"; : >"$CALLS"
 if FN=_authority_lifecycle VERB=stop run_init ''; then fail "stop accepted a relative AUTHORITY_DIR"
 else grep -qF 'must be an absolute path' "$ROOT/out" && [[ ! -s "$CALLS" ]] && pass "the lifecycle refuses a relative AUTHORITY_DIR" || fail "relative: $(cat "$ROOT/out")"
@@ -418,6 +434,27 @@ VERB=renew run_init '' && fail "renew ran over a .prev left behind" \
   || { grep -qF 'rsk.prev exists' "$ROOT/out" && [[ "$(cat "$AUTH/secrets/rsk.prev")" == x ]] \
        && pass "renew refuses over a FILE.prev left behind and keeps it" || fail "prev refusal: $(cat "$ROOT/out")"; }
 rm -f "$AUTH/secrets/rsk.prev"
+# Renew refuses an authority not yet on contract v1 rev 2, a ceremony tool
+# older than this release, and a show-trust with no primary. Each prints its
+# own reason, stages nothing and never signs.
+renew_refused() {  # NAME MESSAGE: after a renew that must have failed
+  if grep -qF -- "$2" "$ROOT/out" && [[ ! -e "$AUTH/stage" && ! -e "$AUTH/public/trust.next" ]] \
+     && ! grep -q sign-delegation "$CALLS"; then pass "$1"; else fail "$1: $(cat "$ROOT/out")"; fi
+}
+mv "$AUTH/public/contract-rev" "$ROOT/contract-rev.saved"; : >"$CALLS"
+VERB=renew run_init '' && fail "renew ran without the contract record" \
+  || renew_refused "renew refuses an authority without the contract record, naming upgrade-contract" \
+       'contract-rev is missing: the authority was set up on 0.4.x and its files are contract v1 revision 1. Run concord-selfhost authority upgrade-contract first'
+mv "$ROOT/contract-rev.saved" "$AUTH/public/contract-rev"
+: >"$CALLS"
+TOOL_CONTRACT=v1r1 VERB=renew run_init '' && fail "renew ran with a ceremony tool older than this release" \
+  || renew_refused "renew refuses a ceremony tool older than this release" \
+       "the ceremony tool at $AUTH/tools/authority-ceremony predates this release: run concord-selfhost authority upgrade-contract to rebuild it"
+for k in a b; do
+  : >"$CALLS"
+  NO_PRIMARY=$k VERB=renew run_init '' && fail "renew ran with no primary_$k from show-trust" \
+    || { ! grep -qF 'is not primary' "$ROOT/out" && renew_refused "renew names an empty primary_$k from show-trust" "show-trust printed no primary_$k"; }
+done
 VERB=renew run_init '' '' && fail "renew took an empty argument" \
   || { grep -qF 'usage: concord-selfhost authority renew [--rotate-tls]' "$ROOT/out" && pass "renew refuses an empty argument" || fail "empty argument: $(cat "$ROOT/out")"; }
 VERB=renew run_init '' --now && fail "renew took an argument" \
