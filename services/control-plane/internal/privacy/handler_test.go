@@ -1,6 +1,7 @@
 package privacy_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -435,7 +436,8 @@ func TestEraseAccount_QueuedJobRevokesTokensAndAnswersAccepted(t *testing.T) {
 	rdb := redistest.Client(t)
 	userID, jti := "queued-user-uuid", "queued-current-token"
 	stub := &stubAccountDeleter{err: errors.Join(users.ErrErasureQueued, errors.New("batch failed"))}
-	h := privacy.NewHandler(stub, rdb, logger.New("test"))
+	var logs bytes.Buffer
+	h := privacy.NewHandler(stub, rdb, logger.NewWithWriter(&logs))
 	c, w := newTestContext(t, `{}`, userID)
 	c.Set(middleware.JWTClaimsContextKey, jwt.MapClaims{
 		"jti": jti,
@@ -447,6 +449,8 @@ func TestEraseAccount_QueuedJobRevokesTokensAndAnswersAccepted(t *testing.T) {
 	require.True(t, stub.called)
 	assert.Equal(t, http.StatusAccepted, c.Writer.Status())
 	assert.JSONEq(t, `{"status":"erasure_in_progress"}`, w.Body.String())
+	assert.Contains(t, logs.String(), "erase-account: erasure job queued")
+	assert.NotContains(t, logs.String(), userID, "the queued log names no account")
 	ctx := context.Background()
 	blacklisted, err := rdb.Exists(ctx, "blacklist:"+jti).Result()
 	require.NoError(t, err)

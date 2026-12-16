@@ -247,7 +247,7 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 	var queued bool
 	if err = h.account.DeleteAccount(c.Request.Context(), erasure); errors.Is(err, users.ErrErasureQueued) {
 		queued = true
-		h.logErasureQueued(userID)
+		h.logErasureQueued()
 	} else if err != nil {
 		if h.writeDeleteAccountFailure(c, userID, err) {
 			return
@@ -273,9 +273,11 @@ func erasureActor(c *gin.Context, userID string) (loginfamily.AccessIdentity, bo
 	return identity, ok && identity.UserID.String() == userID
 }
 
-func (h *Handler) logErasureQueued(userID string) {
+// logErasureQueued reports a queued erasure job. Like every erase-account log
+// line it names no account.
+func (h *Handler) logErasureQueued() {
 	if h.log != nil {
-		h.log.Warn("erase-account: erasure job queued", "user_id", userID, "failure_class", "erasure_job")
+		h.log.Warn("erase-account: erasure job queued", "failure_class", "erasure_job")
 	}
 }
 
@@ -285,7 +287,6 @@ func (h *Handler) finishErasureResponse(c *gin.Context, userID string, queued, d
 	if err := h.revokeAccessTokens(c, userID); err != nil {
 		if h.log != nil {
 			h.log.Error("erase-account: access token revocation failed",
-				"user_id", userID,
 				"error", err,
 			)
 		}
@@ -454,7 +455,6 @@ func (h *Handler) writeDeleteAccountFailure(c *gin.Context, userID string, err e
 	case !errors.Is(err, presencecapture.ErrPostCommitDelivery):
 		if h.log != nil {
 			h.log.Error("erase-account: account deletion failed",
-				"user_id", userID,
 				"error", err,
 			)
 		}
@@ -463,7 +463,6 @@ func (h *Handler) writeDeleteAccountFailure(c *gin.Context, userID string, err e
 	}
 	if h.log != nil {
 		h.log.Error("erase-account: presence delivery did not settle",
-			"user_id", userID,
 			"failure_class", "delivery",
 			"error", err,
 		)
