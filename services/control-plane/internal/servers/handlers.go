@@ -553,7 +553,7 @@ func (h *Handler) CreateServer(c *gin.Context) {
 	// The animated-banner allowance is the new server's own starting tier:
 	// Groundspeed on a managed instance, the self-host tier on a self-hosted one.
 	bannerPolicy := func() animatedPolicy {
-		return bannerAnimatedPolicy(entitlements.ForServer(h.serverTiers.GetServerTier(c.Request.Context(), serverID)))
+		return bannerAnimatedPolicy(entitlements.ForServer(h.getServerTier(c.Request.Context(), serverID)))
 	}
 	if refusal := validateCreateDataURL(req.BannerURL, maxDataURLLen(groundspeed.MaxServerBannerBytes), "Banner", "5MB", bannerPolicy); refusal != nil {
 		refusal.respond(c)
@@ -631,7 +631,7 @@ func (h *Handler) CreateServer(c *gin.Context) {
 	}
 
 	h.log.Info("Server created", "server_id", serverID, "user_id", userID)
-	server.ServerTier = h.serverTiers.GetServerTier(c.Request.Context(), server.ID)
+	server.ServerTier = h.getServerTier(c.Request.Context(), server.ID)
 
 	c.JSON(http.StatusCreated, gin.H{
 		"server": server,
@@ -743,7 +743,7 @@ func (h *Handler) GetServerEntitlements(c *gin.Context) {
 		return
 	}
 
-	ent := entitlements.ForServer(h.serverTiers.GetServerTier(c.Request.Context(), serverID))
+	ent := entitlements.ForServer(h.getServerTier(c.Request.Context(), serverID))
 	c.JSON(http.StatusOK, gin.H{"entitlement": ent})
 }
 
@@ -781,7 +781,7 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 
 	// Legacy role for backwards-compat response (dropped in migration 000036)
 	var role string
-	if err := h.db.QueryRow(`SELECT role FROM server_members WHERE server_id = $1 AND user_id = $2`, serverID, userID).Scan(&role); err != nil {
+	if err := h.db.QueryRowContext(c.Request.Context(), `SELECT role FROM server_members WHERE server_id = $1 AND user_id = $2`, serverID, userID).Scan(&role); err != nil {
 		h.log.Warn("Failed to fetch legacy role for UpdateServer response", "error", err, "server_id", serverID, "user_id", userID)
 	}
 

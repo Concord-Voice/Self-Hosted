@@ -1,18 +1,21 @@
 ---
 name: enhanced-pr-review
-description: "Consolidate bot and project-side PR review feedback into one triage table. Collects every GitHub-app reviewer's comments/reviews via a type-aware `user.type==\"Bot\"` filter (display names and CI checks come from `.claude/repo-config.json` `.bots[]`), dispatches the specialist subagents the shared dispatch table and the repo's `.review_agents` declare, auto-triages known patterns, and surfaces only conflicts that need human judgment. Use when reconciling AI review feedback before merge, or when you need a consolidated merge-approval sign-off posted to the PR to satisfy a required-review rule. Also use when an autonomous autofix agent may have committed fixes to, replied to, or resolved reviewer-bot threads on the PR — Phase 1.7 re-verifies that unreviewed work before merge. Also use when review threads are closed but it is unclear what was decided on each one, when a bot posted a summary comment nobody answered, or when a finding was deferred to a follow-up issue that may never have been filed."
+description: "Consolidate bot and project-side PR review feedback into one triage table. Collects every GitHub-app reviewer's comments/reviews via a type-aware `user.type==\"Bot\"` filter (display names and CI checks come from `.claude/repo-config.json` `.bots[]`), dispatches the specialist subagents the shared dispatch table and the repo's `.review_agents` declare, auto-triages known patterns, and surfaces only conflicts that need human judgment. Use when reconciling AI review feedback before merge, or when you need a consolidated merge-approval sign-off posted to the PR to satisfy a required-review rule. Also use when an autonomous autofix agent may have committed fixes to, replied to, or resolved reviewer-bot threads on the PR — Phase 1.7 re-verifies that unreviewed work before merge. Also use when review threads are closed but it is unclear what was decided on each one, when a bot posted a summary comment nobody answered, or when a finding was routed to a companion PR that may never have been opened."
 argument-hint: [pr-number]
 allowed-tools:
   - Bash(gh pr *)
   - Bash(gh api *)
   - Bash(gh issue view *)
-  - Bash(.claude/skills/enhanced-pr-review/check-review-dispositions.sh *)
+  - Bash(gh repo view *)
+  - Bash(git show *)
   - Read
   - Grep
   - Glob
 ---
 
 # Enhanced PR Review
+
+Dispatch every reviewer per [Native dispatch](../_shared/lifecycle-agent-dispatch.md#native-dispatch). On Codex, the [isolated review worker](../_shared/pr-review-agent-dispatch.md#codex-review-of-untrusted-prs) is optional hardening and never holds a reviewer.
 
 > **Bot roster is config-driven.** This skill discovers reviewers structurally via the `user.type == "Bot"` filter (Phase 1), not from a hard-coded list — so any GitHub-app reviewer is picked up automatically with the fallback display name `Bot: {login}`. Pretty display names, CI-check names, and PR-body markers come from the OPTIONAL per-repo `.claude/repo-config.json` `.bots[]` array (read as data with `jq`, never by sourcing a script from the checkout). To register a bot for a nicer display name, add an entry to `.bots[]` — see the "Adding support for a new bot" section at the end. With `.bots == []` the generic fallback still works for every reviewer.
 >
@@ -27,8 +30,8 @@ allowed-tools:
 > - **Codex** (`chatgpt-codex-connector[bot]`) posts inline comments (P1/P2-badged) and a formal `COMMENTED` review for its suggestions pass, AND a top-level conversation comment — a clean "didn't find any major issues" pass may land ONLY at `/issues/{n}/comments`, with no review-endpoint signal at all. No CI check. Summonable with an `@codex` conversation comment; latency varies from minutes (summoned) to many hours (unsummoned). It re-reviews every push and can surface new findings on a previously-clean PR. Its summary comment's per-review-type rows drive the Codex-conditional reviewers in the dispatch table.
 > - **Quality-gate and CI posters** (e.g. SonarCloud, a release classifier, Semgrep SAST) post conversation comments — under a dedicated login, or under the shared `github-actions[bot]` login disambiguated by a body marker. Not reviewers in the prose-finding sense, but their verdicts are load-bearing signals; a release-classifier recommendation is the single most-missed signal in PR triage (see Phase 2.6).
 > - **Subagent suite** — dispatched directly via the Agent tool per [`_shared/pr-review-agent-dispatch.md`](../_shared/pr-review-agent-dispatch.md) plus the repo's `.review_agents`: security-reviewer always (or the repo's `.review_agents.mandatory` floor, read from the merge base); red-team by the risk tiers (mandatory unless Codex's SECURITY review covered the head and no risk signal fired), plus the repo's `.red_team.critical_agent` at T3 when one is set; code-reviewer mandatory unless Codex's CODE review covered the head, and optional when it did — both rules are in § Codex-conditional reviewers of the dispatch table; docs-reviewer and scope-reviewer on their table triggers; plus file-pattern specialists (migration-reviewer, frontend-reviewer, and any repo-local domain reviewers). Each agent pins its own `model`/`effort` as a cost contract — **never pass a `model` override at dispatch.**
->   - **`@red-team` is not another reviewer.** It constructs executable proof-of-concept exploits in an isolated worktree rather than checking a list. Its findings arrive with a PoC and a validated fix; a `@red-team` claim WITHOUT a passing PoC is a hypothesis and is triaged as `Defer-with-issue`, never as a `Fix` row. Its tier and the inputs behind it go in the dispatch line, for example `red-team: T2, mandatory (Codex Security Review not covered; RS2)`.
->   - **`@architect` (Mode 4)** may be dispatched from Phase 2.5 when a finding implies the *design* is wrong rather than the code — its verdict decides whether the finding is an in-PR fix or a spec amendment.
+>   - **`@red-team` is not another reviewer.** It constructs executable proof-of-concept exploits in an isolated worktree rather than checking a list. Its findings arrive with a PoC and a validated fix; a `@red-team` claim WITHOUT a passing PoC is a hypothesis: record it as `undecided` (waiting on a PoC) until a PoC passes (then `Fix`) or the claim is shown false (then `rejected` with that evidence). Its tier and the inputs behind it go in the dispatch line, for example `red-team: T2, mandatory (Codex Security Review not covered; RS2)`.
+>   - **`@architect` (Mode 4)** follows [Native dispatch](../_shared/lifecycle-agent-dispatch.md#native-dispatch) and may be dispatched from Phase 2.5 when a finding implies the *design* is wrong rather than the code — its verdict decides whether the finding is an in-PR fix or a spec amendment.
 >
 > **Autonomous autofix agents are a DIFFERENT class from reviewers — see Phase 1.7.** Some platforms offer an autofix PR assistant (for example Blacksmith **Codesmith**'s "Autofix for your PRs") that, once a PR is `ready_for_review`, automatically pushes commits to fix failing tests, reviewer-bot comments, and red CI — **without any of this skill's discipline** (no `.claude/rules/` cross-check, no causality-radius test, no false-positive gate). By the time `/enhanced-pr-review` runs, such an agent may have already committed "fixes," posted replies, **resolved review threads**, and caused a reviewer bot to flip its verdict. **A commit, reply, or thread-resolution from an autofix agent is unreviewed work, not a verified resolution** — every green it produces is suspect (a resolved thread, a re-approved verdict, and a green CI check can all be *manufactured*, e.g. by resolving a thread it never fixed or deleting the test that was failing). Phase 1.7 detects an autofix footprint **behaviorally** — the one thing no reviewer bot does is author commits or resolve threads, so detection needs no config; its thread-resolution and reply signals are identity-independent, while commit detection is identity-heuristic (see Phase 1.7.1's limitation note) — re-verifies each action against the *original* finding, and routes every unverified action back through the normal Fix path. It NEVER auto-reverts; corrections are Fix rows the developer confirms. If no autofix agent has acted, Phase 1.7 detects no footprint and is a zero-cost no-op.
 
@@ -83,7 +86,7 @@ A few properties of this resolution:
 - Fields are bound to vars (`$b`, `$m`, `$bl`, `$mk`) **before** the predicate so the inner `contains`/`ascii_downcase` pipes don't rebind `.` away from the roster entry. The marker test uses `contains` (literal substring) rather than `test` (regex) — markers are HTML comments and must not be interpreted as regex.
 - Entries are evaluated in roster order; put the more specific (`.login`+`.marker`) entries before any broad `.match` that could also catch the shared login.
 
-**Step 2** — Fetch bot-authored inline comments:
+**Step 2** — Collect [linked maintainer decisions](references/maintainer-decisions.md) for top-level comments and formal reviews in the trusted read-only collector even if there are no inline threads. Then fetch bot-authored inline comments:
 
 ```bash
 gh api --paginate repos/${REPO}/pulls/$0/comments \
@@ -282,18 +285,18 @@ There is **no dedicated autofix-reviewer persona** — the specialists already j
 
 Every disposition other than `Verified-correct` and `No-finding` becomes a Fix row that flows through the **existing Post-Report fix path** (which applies fixes with developer confirmation). `Verified-correct` keeps the change and `No-finding` is a benign non-autofix commit — both are Note rows with nothing to fix. Per the skill's invariant, **Phase 1.7 never autonomously reverts or rewrites** the agent's commits — the correction/revert is a Fix row the developer confirms, exactly like any other Fix. A `Revert-needed` / `Incorrect-fix` / `False-dismissal` on a security or otherwise **BLOCK-severity** finding is a BLOCK row (top of the Phase 3 table).
 
-Autofix-commit changes are HEAD — they are in-radius by construction (radius-test Q1 = YES) and therefore **non-deferrable** under §2.5.0(ii). "Correcting the autofix agent's commit is out of scope" is never a valid defer.
+Autofix-commit changes are HEAD, so they are in scope by construction (§2.5.0). "Correcting the autofix agent's commit is out of scope" is never a valid rejection.
 
 ### 1.7.4 — Rationalizations that are STRUCTURALLY INVALID
 
-Same posture as §2.5.5: if the reasoning matches any of these, it routes to re-verify / Fix regardless of how reasonable the framing sounds.
+Same posture as §2.5.1: if the reasoning matches any of these, it routes to re-verify / Fix regardless of how reasonable the framing sounds.
 
 | Rationalization | Reality |
 |---|---|
 | "The autofix agent already fixed it — the thread is resolved." | A resolution is a *claim*, and the resolver is the thing under review. Re-verify against the diff. Reject. |
 | "A reviewer bot re-reviewed the autofix commit and approved." | A reviewer bot re-approves shallow/cosmetic changes. Its verdict is a third-party signal, not proof the finding closed. Read the diff. Reject. |
 | "CI is green, so the fix worked." | CI green can be *manufactured* — the agent skips or deletes the failing test. Green CI over a deleted test proves nothing. Verify the test still exists and still asserts what it did. Reject. |
-| "Reverting/correcting the autofix commit is out of scope for this PR." | The autofix commit IS this PR's HEAD — in-radius (Q1), non-deferrable (§2.5.0(ii)). Reject. |
+| "Reverting/correcting the autofix commit is out of scope for this PR." | The autofix commit IS this PR's HEAD, so it is in scope (§2.5.0). Reject. |
 | "There's no open finding, so there's nothing to re-check." | The finding may have been closed by the action under review. Reconstruct it (§1.7.2) first. Reject. |
 
 ### 1.7.5 — Emit into the triage
@@ -322,112 +325,60 @@ Only a project agent flagged it. These are project-specific checks (RBAC coverag
 ### Conflict
 A bot and a project agent both flagged the same file area but recommend different fixes or have contradictory assessments. Present both sides with context. **Action: Developer decision.**
 
-### Deferral
-Deferral is NOT a parallel category to Agreed / Bot-only / Subagent-only / Conflict. It is a route OUT of the default action (Fix in this PR), gated by Phase 2.5 below. The default action for every finding is **Fix in this PR**. See Phase 2.5 for the gate.
+### Out of the default action
+Every finding is **Fixed in this PR** by default. The only other final dispositions are **Rejected-with-reason** and **Companion-PR-now**, gated by Phase 2.5 below. There is no deferral and no follow-up issue.
 
 ---
 
-## Phase 2.5 — Deferral Gate
+## Phase 2.5 — Disposition Gate
 
-The default action for every finding is **Fix in this PR**. Defer is the exception, gated by the mechanisms in this section. A finding may ONLY be deferred if its rationale passes ALL of: §2.5.1 closed allowlist, §2.5.2 causality-radius test, §2.5.3 show-the-fix-first, §2.5.4 format-level gate. Anti-patterns enumerated in §2.5.5 are categorically rejected.
+Every finding ends in exactly one of three dispositions:
 
-### 2.5.0 — Non-deferrable findings
+| Disposition | When | Thread marker |
+|---|---|---|
+| **Fixed** | The default. The fix lands in this PR. | `accepted evidence: <sha>` |
+| **Rejected-with-reason** | The finding is wrong for this code: a false positive, intentional behavior, a duplicate, or code that no longer exists. The reason cites evidence (a rule path, a test, a measurement, a code excerpt). | `rejected evidence: <reason>` |
+| **Companion-PR-now** | The fix is disproportionately large or carries independent risk (§2.5.2). It is opened now and merges before this PR. | `companion evidence: #<PR>` |
 
-Two classes of finding are **categorically non-deferrable** — they route to Fix-in-PR regardless of the §2.5.1 categories and the §2.5.2 radius test. The only escape is the §2.5.6 lockstep valve.
+A finding that cannot be fixed yet (it waits on a vendor, an upstream release, a design decision or another open PR) stays `undecided` with what it waits on. `undecided` blocks merge. It is never converted into a rejection to clear the gate.
 
-**(i) Documentation findings the PR makes stale.** A finding is a *documentation finding* if its fix is an edit to a doc surface (`*.md`, `docs/**`, `.claude/rules/**`, `CLAUDE.md`, `README*`, ADRs, runbooks, or doc comments tracked by `docs-reviewer`) AND the doc describes behavior or structure this PR changes. The §2.5.2 radius test does NOT apply — it is code-structural (imports, packages, directories) and blind to a Markdown file that *describes* code without importing it. Replace it with one semantic test: **"Does this PR make this doc stale?"** If yes → **Fix in this PR**, regardless of the doc's filesystem distance from the diff. Preexisting doc debt in an *untouched* doc file follows the normal gate; in a *touched* doc file it is non-deferrable via rule (ii).
+### 2.5.0 — Everything in front of the reviewer is in scope
 
-> **Named case — metric-count drift (Key Counts drift).** When the repo sets `.docs.counts_script` in `.claude/repo-config.json`, a numeric or metadata count that this PR makes stale (for example a "Key Counts" block in `CLAUDE.md`) is a documentation finding under (i): it is **non-deferrable and refreshed in THIS PR**. The count is metadata, and the PR may touch no `.md` file (so `docs-reviewer` is never dispatched), so raise the finding by probing: run the script with no arguments (dry-run), resolved the same way as `/dev-lifecycle` Phase 4: the keys come from the default-branch tip, and the script must be a tracked regular file that matches the tip, as must every path in `.docs.counts_script_deps[]` and the script's directory (the repo files it sources or calls; it must call no others), because a PR must not choose the code its reviewer runs. A non-empty diff IS the finding; remediate with its `--apply` mode. `/dev-lifecycle` Phase 4 front-loads this probe; this section is the merge-time backstop.
+- **Documentation the PR makes stale.** A finding whose fix is an edit to a doc surface (`*.md`, `docs/**`, `.claude/rules/**`, `CLAUDE.md`, `README*`, ADRs, runbooks, or doc comments tracked by `docs-reviewer`) is fixed in this PR when the doc describes behavior or structure this PR changes, regardless of the doc's distance from the diff.
 
-**(ii) No-rot rule — findings in files the PR modifies.** Any finding whose file appears in `gh pr diff $0 --name-only` (radius-test **Q1 = YES**) is **non-deferrable, whether or not this PR introduced it.** Touching a file makes its preexisting issues yours to fix — a chore/bug-style fix that stops rot from lingering. "Preexisting" / "out of scope" / "follow-up issue" are not defer reasons here. Bounded to files actually in the diff.
+  > **Named case — metric-count drift (Key Counts drift).** When the repo sets `.docs.counts_script` in `.claude/repo-config.json`, a numeric or metadata count that this PR makes stale (for example a "Key Counts" block in `CLAUDE.md`) is a documentation finding: refresh it in THIS PR. The count is metadata, and the PR may touch no `.md` file (so `docs-reviewer` is never dispatched), so raise the finding by probing: run the script with no arguments (dry-run), resolved the same way as `/dev-lifecycle` Phase 4: the keys come from the default-branch tip, and the script must be a tracked regular file that matches the tip, as must every path in `.docs.counts_script_deps[]` and the script's directory (the repo files it sources or calls; it must call no others), because a PR must not choose the code its reviewer runs. A non-empty diff IS the finding; remediate with its `--apply` mode. `/dev-lifecycle` Phase 4 front-loads this probe; this section is the merge-time backstop.
 
-### 2.5.1 — Closed allowlist of defer categories
+- **Findings in files the PR modifies,** whether or not this PR introduced them. Touching a file makes its existing issues yours to fix.
+- **Findings outside the diff** that a reviewer tied to this change. Fix them here, or through §2.5.2 when the fix is disproportionate.
 
-A finding can ONLY be deferred if its rationale matches one of these categories EXACTLY:
+### 2.5.1 — What is not a rejection
 
-- **A. SCHEMA_MIGRATION_REQUIRED** — fix requires a DB migration not in the PR's migration set, AND the migration is sequenced behind another in-flight migration. (Valid in OR out of radius.)
-- **B. EXTERNAL_BLOCKER** — fix depends on a third-party API change, vendor response, or upstream library version that isn't yet available. (Valid in OR out of radius.)
-- **C. EXPLICITLY_OUT_OF_SCOPE_AND_OUT_OF_RADIUS** — BOTH conditions required: (a) the linked issue body explicitly names this finding as "out of scope" or "follow-up" (verbatim phrase must be quoted in the defer rationale), AND (b) the finding is outside the PR's causality radius per the 5-question test in §2.5.2. (NOT valid for in-radius findings.)
-- **D. CROSS_PR_COORDINATION** — fixing this requires changes coordinated across 2+ open PRs from different authors that haven't merged yet. (Valid in OR out of radius.)
+These look like reasons but are not. If the reasoning matches one of them, the finding routes to **Fixed**:
 
-Any rationale that doesn't fit A–D verbatim → the gate REJECTS the defer and routes the finding to "Fix in this PR." If a genuinely-new category is needed, propose it in a separate skill update PR — not via in-the-moment rationalization on this PR.
+1. "This is slightly out of scope" / "unrelated to this PR's goal."
+2. "We didn't touch this file."
+3. "We can address this in a follow-up issue."
+4. "Fixing this would touch files outside the current diff."
+5. "The doc update can come later."
+6. "This predates our PR."
 
-### 2.5.2 — Causality-radius test
+A rejection says why the finding is **wrong**, never why fixing it is inconvenient.
 
-Before any defer is considered, you MUST answer all 5 yes/no questions in writing in the report. The finding is INSIDE the causality radius if ANY answer is YES; OUTSIDE only if ALL answers are NO.
+### 2.5.2 — Companion PR now
 
-```
-1. Is the finding's file in `gh pr diff $0 --name-only`?
-2. Does the finding's file import / require / use any file from #1?
-3. Is the finding's file imported by / required by / used by any file from #1?
-4. Is the finding's file in the same package / directory as any file from #1?
-5. Does the PR add or modify a symbol that's referenced in the finding's surrounding code (within ±20 lines or in the same function/struct/component)?
-```
+A companion PR is for a fix that is disproportionately large or risky for this PR (for example, a large refactor that deserves its own review). It is not a deferral: the fix exists as code in review, not as backlog. Requirements:
 
-Implementation guidance:
-- Q1 — use `gh pr diff $0 --name-only` and check exact path match.
-- Q2/Q3 — for Go, grep imports in the finding's file vs. the diff files. For TypeScript, grep `import .* from` / `require(`. For Python, grep `from .* import` / `import`.
-- Q4 — match by directory prefix; "same package" means same nearest containing module (Go package, npm workspace, Python module).
-- Q5 — grep the finding's file for symbols added/modified in the diff (function names, struct names, type names, exported constants).
+1. Before the row is proposed, write what the fix is in one or two concrete sentences in the Notes column.
+2. Explicit developer sign-off in writing, naming the finding(s) and the companion PR.
+3. The companion PR is open while this PR is reviewed, and it merges before this PR is approved or merged. An open companion can still change or never land, so it does not clear the finding at the merge gate. While review is in progress (§3.5.3) the disposition gate accepts an open or merged `#<PR>`; at the pre-merge, approval and merge runs (Phase 4, Phase 6, `/dev-lifecycle` Step 9.1) it accepts only a merged one.
 
-In-radius findings cannot be deferred via category C. Out-of-radius findings can be deferred via any of A–D.
-
-### 2.5.3 — Show-the-fix-first requirement
-
-Before any finding is presented as a defer candidate, you MUST write out what the fix would look like in this PR as a concrete 1–2 sentence description in the Notes column of the triage row:
+Row format in the triage table:
 
 ```
-Proposed fix in this PR: <concrete description of the edit that would close the finding, e.g.,
-"Replace the bare TIMESTAMP column type with TIMESTAMPTZ at migration 000062 line 14
- and update the down migration's reverse statement on line 27.">
+Companion-PR (pr: #NNN, approver: <dev>, reason: <why not in this PR>)
 ```
 
-Without that text the defer marker is malformed and §2.5.4 fails the row. This requirement inverts the reasoning frame: consider the fix first, defer as the exception. Often, articulating the fix reveals it's trivial and there was never a real defer case.
-
-### 2.5.4 — Format-level gate (mechanical)
-
-Defer-row format:
-
-```
-Defer (category: A|B|C|D, radius: in|out, issue: #NNN, fix-size: <N lines>)
-```
-
-All four fields are mandatory. Mechanical rejection rules:
-
-- `radius: in, category: C` → category C is disallowed in-radius. Reject with: `ERROR: invalid defer — category C requires radius: out`.
-- Missing any of `category` / `radius` / `issue` / `fix-size` → Reject with: `ERROR: malformed defer row — line N, missing <field>`.
-- `issue: #` with no integer → Reject with: `ERROR: defer requires existing tracked issue number. Opening a new issue solely to satisfy this gate is not a valid defer reason; the issue must pre-exist with milestone assignment.`
-- `fix-size:` containing non-numeric text → Reject with: `ERROR: fix-size must be a numeric line count.`
-
-This is mechanical validation, not reasoning-dependent. The format is enforceable by a regex.
-
-### 2.5.5 — Defer arguments that are STRUCTURALLY INVALID
-
-These rationalizations look reasonable but are categorically rejected. If the defer reasoning matches any of these patterns verbatim or paraphrastically, the gate REJECTS the defer and routes the finding to Fix-in-PR.
-
-1. **"This is just ever so slightly out of scope"** — scope is the causality radius (§2.5.2), not the original intent. Slightness is not a defer reason. Reject.
-2. **"We didn't touch this file"** — Q1 of the radius test, evaluated in isolation. The reviewer flagged the finding precisely because of Q2–Q5. The fact that the file is not in `pr diff --name-only` is what triggered the adjacency check, not a defense against it. Reject.
-3. **"The reviewer's finding is technically correct but unrelated to this PR's goal"** — if the finding is in-radius, "unrelated to original goal" is intent, not causality. Reject. If out-of-radius AND the issue body explicitly says "out of scope," appeal to category C instead.
-4. **"We can address this in a follow-up issue"** — opening a follow-up issue is a defer MECHANISM, not a defer JUSTIFICATION. The justification must appeal to A, B, C, or D. Reject.
-5. **"Fixing this would require touching files outside the current diff"** — that's exactly the causality-radius point. If those adjacent files are in the radius (Q2/Q3/Q4 yes), touching them is in scope. Reject.
-6. **"The doc update can be a follow-up"** — documentation that describes behavior this PR changes is in scope by construction; the radius test does not apply to it (see §2.5.0(i)). Merging the code without the doc leaves `main` self-inconsistent. Reject.
-7. **"This issue predates our PR — it's preexisting, not something we introduced"** — touching the file makes the finding in-radius (Q1) and yours to fix under the no-rot rule (§2.5.0(ii)). Age is not a defer reason. Reject.
-
-### 2.5.6 — Lockstep valve
-
-The ONLY escape for a *disproportionately large or risky* preexisting fix surfaced by the no-rot rule (§2.5.0(ii)) is a **lockstep companion PR**: opened immediately, reviewed, and landing in lockstep with this PR (before it, or together), gated on **explicit developer approval in writing.** This is categorically NOT a deferral — there is no someday-issue; the fix is tracked as live code in review, not backlog. Requirements:
-
-1. Explicit developer sign-off naming the finding(s) and the companion PR.
-2. The companion PR exists before this PR merges.
-3. "Disproportionate" is a reviewer judgment (e.g., the preexisting fix is a large refactor or carries independent risk warranting its own review surface), confirmed by the developer.
-
-Valve-row format (in the triage table):
-
-```
-Lockstep-companion (companion-PR: #NNN, approver: <dev>, reason: disproportionate-preexisting)
-```
-
-`companion-PR: #` with no integer, or a missing approver, → reject as malformed (same mechanical posture as §2.5.4).
+A row with no PR number or no approver is malformed and routes back to **Fixed**.
 
 ---
 
@@ -460,6 +411,8 @@ case "${RC_ENT%% *}" in
   *) echo "FATAL: the default-branch .claude/repo-config.json is not a regular file" >&2; return 1 2>/dev/null || exit 1 ;;
 esac
 DEFAULT_BRANCH="${RC_REF#refs/remotes/origin/}"
+if [ -n "${RC_OWN:-}" ]; then rm -f "$RC_OWN"; fi; RC_FILE="$(mktemp)"; RC_OWN="$RC_FILE"; trap 'rm -f "$RC_OWN"' EXIT   # rc_get reads the default branch's config; the copy is removed when this shell exits
+if [ -n "$RC_TRUSTED_CFG" ]; then printf '%s' "$RC_TRUSTED_CFG" > "$RC_FILE"; else rm -f "$RC_FILE"; fi   # absent config: rc_get's [ -f ] guard returns the defaults
 if ! rc_has '.release_signal'; then
   : # no release signal configured — skip Phase 2.6 entirely; release classification is not a gate for this repo
 else
@@ -500,13 +453,13 @@ The BLOCKING case is the one that gets missed. It MUST appear as a top-row in th
 
 What routinely rides the review-loop fix-commit batch is the changelog entry, not a version bump — almost no PR bumps. A bump is a decision about whether this PR finishes something worth shipping, not a step in a review. When that decision is yes it *may* ride the batch, alongside the other reconciliation fixes, so it piggybacks on a CI cycle that is already going to happen; if the repo's changelog gate requires the bump to arrive with the promotion that produced its version section, both land together. The Release-signal BLOCK row surfaces the requirement; the actual commit lands when Phase 3 Post-Report fixes are applied.
 
-### 2.6.4 — Deferring a BLOCK recommendation
+### 2.6.4 — Clearing a BLOCK recommendation without the change in this PR
 
-A `Release-signal: BLOCKING` row can ONLY be deferred if BOTH conditions hold:
-1. The developer explicitly approves the defer in writing on the PR (not just an in-chat ack)
-2. The defer reason matches one of: the PR will be closed/abandoned; the version bump is being handled in a sibling PR that will land first (valid only for a bump — a changelog note describes *this* PR's change, so no sibling can supply it); the change is genuinely not user-observable, in which case the correct artifact is the repo's changelog-exemption mechanism (e.g. a `Changelog-Exempt: <reason>` commit trailer) rather than a defer at all; or the release-signal check itself is misconfigured for this PR shape (rare — investigate the classifier rather than ignore it).
+A `Release-signal: BLOCKING` row can ONLY be cleared without the change landing in this PR if BOTH conditions hold:
+1. The developer explicitly approves it in writing on the PR (not just an in-chat ack)
+2. The reason matches one of: the PR will be closed/abandoned; the version bump is being handled in a sibling PR that will land first (valid only for a bump — a changelog note describes *this* PR's change, so no sibling can supply it); the change is genuinely not user-observable, in which case the correct artifact is the repo's changelog-exemption mechanism (e.g. a `Changelog-Exempt: <reason>` commit trailer) rather than an exception at all; or the release-signal check itself is misconfigured for this PR shape (rare — investigate the classifier rather than ignore it).
 
-There is no `Defer (category: ...)` row format for the release signal — the §2.5 deferral gate categories (A/B/C/D) are about code-finding defers, not release-engineering signals.
+This is a release-engineering exception, not a finding disposition; §2.5 does not apply to it.
 
 ---
 
@@ -545,8 +498,8 @@ Autofix footprint: <agent display name> — N commits, N thread-resolutions (N v
 Recommended next steps:
 1. Fix all Agreed + valid Bot-only + Subagent-only findings
 2. Review Conflicts and decide
-3. Record each disposition at its applicable thread or linked written decision (Post-Report)
-4. Post or update the Phase 3.5 reconciliation when required, verify linked maintainer decisions and run the disposition gate from the default branch (§3.5.3)
+3. Record each qualifying inline decision in its thread and link the written decision for each actionable top-level maintainer finding.
+4. Post or update the Phase 3.5 reconciliation when required, then run the disposition gate (§3.5.3).
 ```
 
 If NO bots posted findings (the filter returned an empty array in Phase 1), the report should explicitly call that out — an empty bot-findings section is itself a signal (bots either agree the PR is clean, or they haven't reviewed yet).
@@ -557,24 +510,22 @@ If NO bots posted findings (the filter returned an empty array in Phase 1), the 
 
 After the developer reviews the table, every row is carried to a **disposition** — a recorded decision, linked to its source. Use the marker procedure below for qualifying inline threads and the verified maintainer procedure for top-level feedback. Completion requires linked decisions and a successful default-branch disposition gate (§3.5.3), and Phase 4 will not pass until it does.
 
-### The four dispositions (closed set)
+### The dispositions (closed set)
 
 | Disposition | Means | `evidence:` field |
 |---|---|---|
 | `accepted` | The finding is valid and the fix has landed. | the commit SHA that landed it (7–40 hex) |
 | `rejected` | The finding is declined — false positive, intentional behavior, or the finding stopped existing (duplicate, code removed). | the `.claude/rules/*` path or convention the rejection rests on, or the reason (`duplicate of row 1`) |
-| `deferred` | Tracked as follow-up work. | `#NNN` — **the issue must already exist**; the gate calls `gh issue view` and fails closed if it does not, and rejects a PR number in an issue's place |
+| `companion` | Companion-PR-now (§2.5.2): the fix is in a companion PR that merges before this one. | `#NNN` — **the PR must already exist: open or merged while review is in progress, merged at the merge gate**; the gate calls `gh pr view` and fails closed if it cannot verify it |
 | `undecided` | The question is genuinely open and you know it — it needs someone else's call, or a design decision first. | what it waits on (`@<dev> — retry policy`) |
 
-A finding that stopped existing — a duplicate, or code that was deleted — is `rejected` with the reason as its evidence (`rejected evidence: duplicate of row 1`). A separate `superseded` verb was tried and removed: nothing branched on it, so it was vocabulary wearing a disposition's ceremony.
+A finding that stopped existing — a duplicate, or code that was deleted — is `rejected` with the reason as its evidence (`rejected evidence: duplicate of row 1`).
 
-`undecided` **blocks the gate**, exactly like a thread with no marker at all. It is not an escape hatch and it will not let a PR merge. What it buys is the difference between *"we know this is open and here is what it waits on"* and *"nobody decided and nobody noticed"* — two states that look identical in a silent thread. Recording an open question truthfully is always available, which is what makes mis-filing it as `rejected` or `deferred` to clear the gate indefensible rather than merely discouraged.
+`undecided` **blocks the gate**, exactly like a thread with no marker at all. It is not an escape hatch and it will not let a PR merge. What it buys is the difference between *"we know this is open and here is what it waits on"* and *"nobody decided and nobody noticed"* — two states that look identical in a silent thread. Recording an open question truthfully is always available, which is what makes mis-filing it as `rejected` to clear the gate indefensible rather than merely discouraged.
 
-Nothing else is a disposition. "Acknowledged", "will look at it", a 👍 reaction, and a bot's own thread-resolve are not decisions on record.
+Nothing else is a disposition. "Acknowledged", "will look at it", a 👍 reaction, and a bot's own thread-resolve are not decisions on record. A `deferred` marker always blocks the gate: fix the finding here, reject it with a reason, or open the companion PR now.
 
-`deferred` records the *outcome*; it does not by itself justify one. The justification still passes §2.5.1's closed allowlist and the §2.5.2 radius test, and §2.5.4 already requires the issue to pre-exist rather than be opened to satisfy a gate. This table adds only that the promised issue must be *verifiable* at merge time — a follow-up that was never filed is an accepted finding wearing a deferral's clothes.
-
-**What §2.5.4's pre-existence rule is aimed at.** It targets an issue minted to *manufacture a justification* — filing something so a defer rationale has a number to point at. It does not forbid repairing a deferral you genuinely intended and forgot to file: filing it properly (adjacency scan, labels, milestone — not a stub), then saying in the thread and the reconciliation row that it was filed late, is the honest repair and is preferable to forcing an unrelated change into a long-green PR at the merge gate. Disclose the late filing; never let clean sequencing be implied by silence.
+`companion` records the *outcome*; §2.5.2 is what justifies it. The gate adds only that the companion PR must be *verifiable*, and *merged* at merge time — a companion PR that was never opened is an accepted finding with no fix, and an open one is a fix that has not landed.
 
 ### The reply shape
 
@@ -609,7 +560,7 @@ gh api repos/${REPO}/pulls/$0/comments/{comment_id}/replies \
 
 The `/replies` endpoint works for any bot's comment regardless of which GitHub app posted it — the thread-reply contract is endpoint-level, not author-specific. Stage the body to a file: marker text contains `<`/`>` and shell-quoting a multi-line body with backticks is where this breaks.
 
-**Write the marker yourself.** The gate reads markers only from non-bot authors whose `authorAssociation` is `OWNER` or `MEMBER` — so a marker a bot posts, or one from a read-only collaborator or drive-by account, does not count. `COLLABORATOR` is deliberately excluded: GitHub returns it for read and triage access, so it is a *relationship*, not an authorization level.
+**Write the marker yourself.** The gate reads markers only from non-bot authors who own the repository or are organization members with verified write, maintain or admin access — so a marker a bot posts, or one from a read-only collaborator or drive-by account, does not count. `COLLABORATOR` is deliberately excluded: GitHub returns it for read and triage access, so it is a *relationship*, not an authorization level.
 
 ### Applying the fixes
 
@@ -619,19 +570,17 @@ The `/replies` endpoint works for any bot's comment regardless of which GitHub a
 
 ---
 
-## Phase 3.5 — The reconciliation post (one per PR when a bot, rostered reviewer or specialist reported)
+## Phase 3.5 — Reconcile bot feedback and link maintainer decisions
 
-When bot or specialist reconciliation is required, this skill posts a comment to the PR that reconciles their signals — each bot's findings, each specialist subagent's findings, and the decision on each — into one record that lives with the PR rather than in terminal scrollback.
+Record a linked written decision for each actionable maintainer finding per [linked maintainer decisions](references/maintainer-decisions.md). Link the source finding and the written decision together, wherever that decision was recorded. A PR with only human findings needs no separate reconciliation post. When a bot or rostered machine reviewer spoke, publish exactly one Phase 3.5 post covering its feedback and the specialist review results.
 
-**When required, it posts regardless of merge-readiness.** A review whose outcome is "three findings deferred and one still under discussion" needs this record more than a clean one does, not less. This is why the reconciliation post is here and not folded into Phase 6: Phase 6's artifact is gated behind the §6.0 honesty gate and only ever appears on a PR that is *ready*, so a PR that stalls would carry no record of what was decided at all.
+**Record decisions as review progresses.** Publish the required bot reconciliation even when findings are undecided or routed to a companion PR. Keep specialist decisions in the PR record. Phase 6 publishes the approval artifact only after §6.0 passes.
 
 **Why the summary comments make this mandatory rather than nice-to-have.** Bots post a master comment enumerating their findings and then one inline comment per finding. Top-level conversation comments have no thread and no Resolve affordance — GitHub offers nowhere to record a decision against them — so no per-thread gate can ever reach that surface. PRs are routinely observed with **zero** review threads and several top-level bot comments, where a thread-only gate reports "all threads resolved" over a review surface it never read. The reconciliation post is where those bots get answered.
 
-For each actionable maintainer top-level PR comment or submitted review body, link its native URL to a written decision with rationale and supporting evidence. A link to an existing written decision covering that finding suffices. Human-only feedback needs no separate reconciliation post. Ordinary conversation needs no decision. Follow the verified maintainer procedure for new or edited feedback.
-
 ### 3.5.1 — Shape
 
-The first line is the marker; the gate keys on it and on the reviewer names in the body.
+The first line of a bot reconciliation post is the marker. Before merging, compare new or edited bot feedback with its entries, and update the existing post. Review new or edited top-level human findings against their own linked decisions.
 
 ```markdown
 <!-- cv-review-reconciliation -->
@@ -655,25 +604,25 @@ The first line is the marker; the gate keys on it and on the reviewer names in t
 | 1 | <finding> | <reviewer> | `PRRT_…` | ✅ Accepted | fixed in `<sha>` |
 | 2 | <finding> | <reviewer> | `PRRT_…` | ❌ Rejected | <rule path or measurement> |
 | 3 | <finding> | red-team | `PRRT_…` | ✅ Accepted | fixed in `<sha>` |
-| 4 | <finding> | code-reviewer | `PRRT_…` | ⏭ Deferred | #NNN — category A, out-of-radius |
+| 4 | <finding> | code-reviewer | `PRRT_…` | 🔗 Companion PR | #NNN — approved by <dev>; lands before this PR |
 | 5 | Duplicate of row 1 | <reviewer> | `PRRT_…` | ❌ Rejected | duplicate of row 1 |
 
-**Ledger:** N findings · N accepted · N rejected · N deferred · 0 undecided
+**Ledger:** N findings · N accepted · N rejected · N companion · 0 undecided
 ```
 
 **Reviewer names come from `.claude/repo-config.json` `.bots[]`, not from the script.** Names must match the roster: either the literal login, or the `name` your `.bots[]` entry declares for it — registering a bot for a nicer display name is the same config edit that gives it a display name in the Phase 3 table, so the two cannot drift. The gate resolves a *persona* per comment — marker first, so two workflows sharing the `github-actions[bot]` login (e.g. `<!-- semgrep-results -->` and `<!-- classify-release -->`) are required separately rather than one satisfying the other. The script holds no alias list. The roster is read from the base branch (`origin/HEAD`), never the working tree — this gate judges a PR, so a working-tree roster would let the branch under review declare the aliases that clear its own review. **That is correct and it has a cost worth naming: the gate structurally cannot catch a roster the PR itself breaks.** It judges against the base branch's good copy, passes, merges — and every SUBSEQUENT PR then fails at exit 2. A pre-commit check that runs this same gate against the WORKING-TREE roster closes that, and is safe there precisely because a pre-commit hook is not the thing deciding whether the PR's reviews are covered.
 
 **Agent names are written bare in this post, never `@`-prefixed** (`red-team`, not `@red-team`): GitHub turns an `@`-prefixed word into a mention of whoever owns that login. The same holds for every disposition reply, review body and issue this skill writes. See § Agent names in GitHub posts in the dispatch table.
 
-In a required reconciliation post, every participating reviewer gets a row in **Reviewers consulted**, including summary-only bots with no findings — that row is what records they were read rather than skipped. Every triage-table row gets a row in **Decisions**, carrying the same `Thread` handle so a reader can walk from the decision to the conversation it answers.
+Give each bot or rostered machine reviewer that posted a row in **Reviewers consulted**, including summary-only bots with no findings. Carry bot and specialist triage decisions into **Decisions** with the applicable thread handle. For an actionable human source, link its written decision wherever it was recorded.
 
-**Required vs. example — what the gate verifies, and what is convention.** Be precise about this, because the two are not the same size. `check-review-dispositions.sh` verifies exactly three things about this post: that a bot reconciliation post exists when required, that any such post is unique and member-authored, and that every bot or rostered reviewer which spoke on any of the three surfaces — review threads, top-level comments, and PR reviews — is named in it by login or by a roster display-name alias. It does **not** parse the Decisions table, cross-check `Thread` handles, or count rows. The table shape above is the house format a reader relies on; the reviewer-coverage clause is the part with teeth. Do not read "REQUIRED" as "machine-verified in full".
+For a PR with bot feedback, `check-review-dispositions.sh` verifies the presence of exactly one reconciliation post by an authorized non-bot author, covering each bot or rostered reviewer that spoke across threads, comments and PR reviews. The reviewer login or roster display name establishes coverage. Maintainers manually verify the individual decisions and source links.
 
 The `Decision` values are the same four verbs as the thread markers. A row still under discussion is `undecided` and keeps the ledger open; Phase 4 will not pass while the count is non-zero.
 
 ### 3.5.2 — Post once, then edit in place
 
-When bot or rostered feedback requires a reconciliation post, the gate requires **exactly one**. For human-only feedback, use the linked decisions and skip the posting command. Re-running the skill after a fix commit updates the existing comment; it never adds a second, so the PR carries one current record rather than a pile of superseded ones.
+When a bot or rostered machine reviewer spoke, the gate requires **exactly one** reconciliation post. Update the existing comment on re-runs. Skip the posting command for human-only findings when their linked written decisions are available.
 
 ```bash
 # --paginate + jq -s: a long PR spreads comments over several pages, and a first-page-only
@@ -693,32 +642,34 @@ Stage the body to a file — the marker and the tables contain characters that m
 ### 3.5.3 — Verify
 
 ```bash
-GATE_REF="$(git symbolic-ref --quiet refs/remotes/origin/HEAD || echo refs/remotes/origin/main)"   # full refname: a branch or tag named origin/main cannot shadow it
+RC_REF="refs/remotes/origin/$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name' 2>/dev/null)"   # the API is the authority; origin/HEAD goes stale after a rename
+GATE_REF="$RC_REF"   # full refname: a branch or tag named origin/<branch> cannot shadow it
 case "$GATE_REF" in refs/remotes/origin/?*) GATE_SH="$(git show "$GATE_REF:.claude/skills/enhanced-pr-review/check-review-dispositions.sh")" ;; *) GATE_SH= ;; esac
-if [ -n "$GATE_SH" ]; then bash -c "$GATE_SH" check-review-dispositions "$0"; else echo "UNKNOWN: no gate script on $GATE_REF" >&2; (exit 3); fi
+if [ -n "$GATE_SH" ]; then CV_COMPANION_OPEN_OK=1 bash -c "$GATE_SH" check-review-dispositions "$0"; else echo "UNKNOWN: no gate script on $GATE_REF" >&2; (exit 3); fi
 ```
 
-Exit 0 means every in-scope thread carries a decision, every deferral names an issue that exists, and the post covers the bots and rostered reviewers that spoke. Manually verify linked maintainer decisions. Exit 1 → the blocking list is printed. Exit 2 means the check could not be made — treat that as UNKNOWN, never as clean. Any other exit (3 when no gate script could be read from the default branch, or a crash) → UNKNOWN, never clean.
+Exit 0 means every in-scope thread carries a decision, every companion disposition names an open or merged PR, and the reconciliation post accounts for every bot or rostered machine reviewer that spoke. `CV_COMPANION_OPEN_OK=1` marks this as a run while review is in progress; the Phase 4 run omits it, so there an open companion blocks until it merges. Exit 1 → the blocking list is printed. Exit 2 means the check could not be made — treat that as UNKNOWN, never as clean. Any other exit (3 when no gate script could be read from the default branch, or a crash) → UNKNOWN, never clean.
 
-**The gate runs from the default branch, never from this checkout.** A PR can edit the checkout's copy, for example by adding `exit 0` at the top, and a gate the PR controls verifies nothing. So every invocation reads the script from `refs/remotes/origin/HEAD` with `git show` and runs that copy. The full refname matters: a short `origin/main` resolves to a local branch or a fetched tag of that name before the remote-tracking ref, and a PR can supply either, the same trust rule the gate already applies to the roster. A PR that changes the gate is therefore judged by the previous gate, and its own version takes effect after it merges.
+**The gate runs from the default branch, never from this checkout.** A PR can edit the checkout's copy, for example by adding `exit 0` at the top, and a gate the PR controls verifies nothing. So every invocation resolves the default branch through the GitHub API (the same loader Phase 2.6 uses), reads the script from that remote-tracking ref with `git show`, and runs that copy. The full refname matters: a short `origin/main` resolves to a local branch or a fetched tag of that name before the remote-tracking ref, and a PR can supply either, the same trust rule the gate already applies to the roster. A PR that changes the gate is therefore judged by the previous gate, and its own version takes effect after it merges.
 
-**What a green run proves, and what it does not.** It verifies qualifying inline dispositions and bot reconciliation. Check linked maintainer decisions separately. It does **not** prove a human made them: `gh` authenticates as the repo owner, so an agent's reply is authored by a `User` and clears the non-bot filter exactly as the developer's would. The gate cannot distinguish them and does not try. What changes is that the reasoning is now written down in one reviewable place instead of living in a terminal scrollback — a developer can read the reconciliation post and audit five decisions in one pass. Human judgment enters at the Phase 8 mode gate (`On-the-Loop` pauses on the triage outcome), not at this check. Never cite a green run as evidence that a person reviewed anything.
+The one-argument gate verifies inline dispositions and bot reconciliation. An account authenticated as a repository writer can post on behalf of an agent, so the recorded author alone cannot establish human review. Verify linked maintainer decisions separately before approval.
 
 ---
 
 ## Phase 4 — Pre-merge thread resolution check
 
-This phase runs **after** all fix commits land and CI is green. It gates `/dev-lifecycle` Phase 9 (MERGE-READY) on qualifying inline dispositions, bot reconciliation and the linked maintainer decisions in Phase 3.5.
+After fix commits and green CI, verify qualifying inline thread dispositions and bot reconciliation, then separately check the [linked written decisions for actionable maintainer findings](references/maintainer-decisions.md).
 
 Run the inline and bot disposition check, and the rest of this phase is how to read and clear its output:
 
 ```bash
-GATE_REF="$(git symbolic-ref --quiet refs/remotes/origin/HEAD || echo refs/remotes/origin/main)"   # full refname: a branch or tag named origin/main cannot shadow it
+RC_REF="refs/remotes/origin/$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name' 2>/dev/null)"   # the API is the authority; origin/HEAD goes stale after a rename
+GATE_REF="$RC_REF"   # full refname: a branch or tag named origin/<branch> cannot shadow it
 case "$GATE_REF" in refs/remotes/origin/?*) GATE_SH="$(git show "$GATE_REF:.claude/skills/enhanced-pr-review/check-review-dispositions.sh")" ;; *) GATE_SH= ;; esac
-if [ -n "$GATE_SH" ]; then bash -c "$GATE_SH" check-review-dispositions "$0"; else echo "UNKNOWN: no gate script on $GATE_REF" >&2; (exit 3); fi
+if [ -n "$GATE_SH" ]; then CV_COMPANION_OPEN_OK=0 bash -c "$GATE_SH" check-review-dispositions "$0"; else echo "UNKNOWN: no gate script on $GATE_REF" >&2; (exit 3); fi
 ```
 
-Exit 0 clears the inline and bot checks. Verify the linked maintainer decisions before proceeding. Exit 1 → the blocking list is printed; clear it. Exit 2 → the lookup failed; treat as UNKNOWN and re-run, never as clean. Any other exit (3 when no gate script could be read from the default branch, or a crash) → UNKNOWN, never clean.
+Exit 0 clears the inline and bot checks. Verify the linked maintainer decisions before proceeding. Exit 1 → the blocking list is printed; clear it. This run requires every companion PR to be merged: an open one blocks, so merge it first. `CV_COMPANION_OPEN_OK=0` keeps an exported value from relaxing it. Exit 2 → the lookup failed; treat as UNKNOWN and re-run, never as clean. Any other exit (3 when no gate script could be read from the default branch, or a crash) → UNKNOWN, never clean.
 
 **Why the invariant is "carries a decision", not "was resolved by a human".** The obvious alternative — *a thread resolved by a `[bot]` actor is blocking unless an autofix re-review cleared it* — misfires in both directions when measured. Reviewer bots resolve their own threads as routine housekeeping once a developer has replied (on one measured PR, a reviewer bot resolved 13 of 17 threads, 11 of them after substantial developer replies), so that rule blocks a large majority of well-handled threads; a gate that blocks the common good case gets overridden as routine, and an overridden gate stops catching the real hole — on that same PR, two threads that received no human reply at all and were closed by the bot with no decision on record. Keying on the presence of a human disposition clears the housekeeping and catches the silence. Phase 1.7 is unaffected: an autofix agent's *code change* still needs its `Verified-correct` disposition under §6.0 precondition 9. What changed is that a reviewer bot tidying up its own thread is no longer conflated with an autofix agent manufacturing a green.
 
@@ -796,20 +747,22 @@ Categorize on **the disposition**, then on the resolve flag — in that order.
 | `has_disposition: true` AND `is_resolved: true` | **Clear.** A decision is on record and the thread is closed. The resolver's identity does not matter — a reviewer bot tidying its own thread after a developer answered it is normal housekeeping. |
 | `has_disposition: true` AND `is_resolved: false` | **Auto-resolvable** — the decision is recorded, only the resolve flag is missing. Surface for batch-resolve. |
 | `has_disposition: false` | **Blocking** — no decision on record, whatever the resolve flag says and whoever set it. This is the whole gate. A reply without a marker, a 👍, and a bot's self-resolve are all this row. |
-| Any row where the disposition is `deferred` | **Blocking until the issue is verified** to exist (`gh issue view`) and to be an issue rather than a PR. §2.5.4 already requires it to pre-exist; this confirms it actually does. |
+| Any row where the disposition is `deferred` | **Blocking.** `deferred` is not a disposition. |
+| Any row where the disposition is `companion` | **Blocking until the PR is verified** (`gh pr view`) to be a merged pull request. |
 | **Additionally:** a Phase 1.7 footprint action whose disposition ≠ `Verified-correct` | **Blocking** — independent of this table. An autofix agent's *code change* needs re-review on its own merits; §6.0 precondition 9 owns that. A `cv-disposition` marker on the thread does not discharge it. |
 
-**A marker is only a marker when an authorized human wrote it.** The check reads markers from non-bot authors with an `OWNER`/`MEMBER` association only, so a bot quoting a reply back into the thread, an autofix agent emitting the format itself, or a drive-by account leaves the thread reading as undecided. That is deliberate: the artifact being verified is a *human decision*, and an agent that can mint its own dispositions verifies nothing.
+**A marker is only a marker when an authorized human wrote it.** The check reads markers from repository owners and organization members with verified write, maintain or admin access, so a bot quoting a reply back into the thread, an autofix agent emitting the format itself, or a drive-by account leaves the thread reading as undecided. That is deliberate: the artifact being verified is a *human decision*, and an agent that can mint its own dispositions verifies nothing.
 
 ### Step 4.3 — Report and gate
 
-**Defer to the script's exit code.** Step 4.1's query is shown above so a reader can see what the gate reads; it is not a second, hand-run procedure with its own criteria. Everything below branches on the exit code and nothing else. **A bot-resolved row is not automatically safe and not automatically blocking** — the marker decides, per Step 4.2.
+**Rely on the script's exit code.** Step 4.1's query is shown above so a reader can see what the gate reads; it is not a second, hand-run procedure with its own criteria. Everything below branches on the exit code and nothing else. **A bot-resolved row is not automatically safe and not automatically blocking** — the marker decides, per Step 4.2.
 
 - **Exit 0** → print `✅ All review conversations carry a decision. Safe to proceed to merge.`
 - **Exit 1** → the blocking list is printed, one line per gap. **Refuse to greenlight merge** and clear them:
   - *no disposition* → reply with reasoning plus a `cv-disposition` marker (Post-Report).
   - *replied but no marker* → append the marker; the reasoning is already there.
-  - *unfiled deferral* → file the issue, or fix in-PR. A promise is not a deferral.
+  - *deferred marker* → fix in this PR, reject with a reason, or open the companion PR now.
+  - *missing, closed or still-open companion PR* → open it, or fix in this PR; an open one must merge first, then re-run the gate. A promise is not a fix.
   - *reconciliation gaps* → update the Phase 3.5 post in place; never add a second.
   - *autofix action still UNVERIFIED* → land the Phase 1.7 Fix. A `cv-disposition` marker does NOT discharge §6.0 precondition 9.
 
@@ -851,21 +804,21 @@ Read the bot's MOST RECENT review carefully. Distinguish three cases:
 
 | Case | Default action |
 |---|---|
-| Real bug, in-radius | Fix it. Make another commit. Push. Wait for re-review. The 2-commit soft guideline (see Step 5.3) does NOT apply to merge-blocking findings. |
+| Real bug | Fix it. Make another commit. Push. Wait for re-review. The 2-commit soft guideline (see Step 5.3) does NOT apply to merge-blocking findings. |
 | False positive, can demonstrate empirically | Reply with evidence (test output, demonstration, doc citation, code excerpt). Request dismissal from developer. |
-| Out-of-scope (passes §2.5 deferral gate) — EXCLUDES documentation findings (§2.5.0(i)) and any finding in a touched file (§2.5.0(ii)), which are non-deferrable | File a tracked follow-up issue. Request defer + dismissal with explicit developer approval. |
+| Real, but disproportionate for this PR (§2.5.2) | Open the companion PR now, with explicit developer approval. |
 | Unclear / ambiguous | Surface to developer. Do NOT default to bypass. |
 
 ### Step 5.3 — The 2-commit "soft guideline" — what it is and isn't
 
-`/dev-lifecycle` Phase 8 historically said "Maximum: 2 fix commits per review cycle." That is a soft guideline for **noise prevention** — preventing ping-pong on low-severity polish loops, not a hard rule that justifies bypassing legitimate findings.
+The two-fix-commit guideline is a soft guideline for **noise prevention** — preventing ping-pong on low-severity polish loops, not a hard rule that justifies bypassing legitimate findings.
 
 | Finding shape | 2-commit guideline applies? |
 |---|---|
 | Cosmetic / single-bot polish (e.g., comment-style nits, naming preference) | YES — surface remaining items to developer after 2 cycles |
 | Merge-blocking via branch protection (CHANGES_REQUESTED, BLOCKING) | **NO** — keep iterating until block resolves properly |
 | Critical / high-severity / security-relevant | **NO** — keep iterating until resolved properly |
-| In-radius and structurally correct | **NO** — fix it |
+| Real and structurally correct | **NO** — fix it |
 
 A 3rd, 4th, or Nth fix commit on a legitimate merge-blocking finding is exactly the right behavior. Do not surface "I've hit the 2-commit limit" as a reason to bypass.
 
@@ -897,14 +850,14 @@ That artifact serves the repo's **required-review rule**. When the repo declares
 
 ### 6.0 — The honesty gate (preconditions)
 
-The approval artifact may be emitted ONLY if ALL of the following hold. If ANY fails, emit the **NOT-READY** summary (§6.4) naming the blocker(s) and STOP. There is no pressure — time, exhaustion, sunk-cost, "I already read it myself", a chat thumbs-up — that lowers this bar. A consolidated approval is a factual claim about the PR's state; emitting one while a blocker is live is a false statement in a durable, auditable record.
+Before approving, refresh the linked human decisions and require a clear current formal review state using [linked maintainer decisions](references/maintainer-decisions.md). The approval artifact may be emitted ONLY if ALL of the following hold. If ANY fails, emit the **NOT-READY** summary (§6.4) naming the blocker(s) and STOP. There is no pressure — time, exhaustion, sunk-cost, "I already read it myself", a chat thumbs-up — that lowers this bar. A consolidated approval is a factual claim about the PR's state; emitting one while a blocker is live is a false statement in a durable, auditable record.
 
 1. **No open `BLOCK`-severity rows** in the Phase 3 table (a subagent BLOCK such as a security-reviewer BLOCK or a PROVEN red-team finding, release-signal BLOCKING per §2.6 when `.release_signal` is configured, any other subagent blocking-merge finding).
 2. **No blocking bot's most-recent verdict is `⚠ Changes Suggested` / `❌ Blocked` / `CHANGES_REQUESTED`** — for every bot marked `"blocking": true` in `.bots[]`, its latest verdict must be `✅ Approved` / passing, OR the finding was fixed AND the bot re-reviewed the fix commit (re-fetch Phase 1 Step 4; do not trust a stale verdict).
 3. **Every blocking Quality-Gate / SAST check = passed.** A `PENDING` / queued / not-yet-reported check is **NOT** a pass. Wait for the result; never approve ahead of a gate that has not reported.
 4. **All required CI checks green** — `gh pr checks $0` shows zero `fail` and zero `pending` in the required set. **Pending ≠ green.** Report the actual state, never the assumed-imminent one.
-5. **(Only when `.release_signal` is configured)** the release signal = ALL CLEAR or SATISFIED, or an explicitly-approved defer per §2.6.4. When `.release_signal` is absent, this precondition does not exist — skip it.
-6. **The disposition ledger is complete** — the disposition gate, run from the default branch per §3.5.3, exits 0 at the current HEAD: qualifying inline threads carry decisions, their deferrals name existing issues and the gate's bot reconciliation requirements are met. Before approval, including direct Phase 6 invocation, refresh the verified maintainer sources, reconcile new or edited findings and require the verified collector's clear formal-state receipt to match the GitHub owner/repo case-insensitively and the exact PR and reviewed head. A current request for changes, an undecided actionable finding or unavailable evidence holds approval. Keep all existing repository approval and merge requirements. Re-run it here if the Phase 4 result isn't fresh; when Phase 6 is invoked directly rather than via `/dev-lifecycle` Step 9.1.5 there is no prior run to consume, so run it. **Exit 2 fails this precondition** — an unverifiable ledger is not a clean one.
+5. **(Only when `.release_signal` is configured)** the release signal = ALL CLEAR or SATISFIED, or an explicitly-approved exception per §2.6.4. When `.release_signal` is absent, this precondition does not exist — skip it.
+6. **The disposition ledger is complete** — the disposition gate, run from the default branch as in Phase 4 (with `CV_COMPANION_OPEN_OK=0`), exits 0 at the current HEAD: qualifying inline threads carry dispositions, their companion dispositions cite merged PRs, and bot speakers are covered by the Phase 3.5 reconciliation post. Before approval, including direct Phase 6 invocation, refresh the verified maintainer sources, reconcile new or edited findings and require the verified collector's clear formal-state receipt to match the GitHub owner/repo case-insensitively and the exact PR and reviewed head. A current request for changes, an undecided actionable finding or unavailable evidence holds approval. Keep all existing repository approval and merge requirements. Re-run it here if the Phase 4 result isn't fresh; when Phase 6 is invoked directly rather than via `/dev-lifecycle` Step 9.1.5 there is no prior run to consume, so run it. **Exit 2 fails this precondition** — an unverifiable ledger is not a clean one.
 7. **Every `Fix`-marked finding is actually resolved** — verify by reading `gh pr diff $0` / the fix-commit SHAs, not by asserting it. A finding you intended to fix but didn't push is still open.
 8. **HEAD is the commit being approved** — no unpushed local fixes. The artifact references the current HEAD SHA. If the active ruleset dismisses stale reviews on push (the common configuration), **any later push dismisses the approval** — so Phase 6 is genuinely the last step before merge. If a fix still needs to land, you are not in Phase 6 yet.
 9. **No UNVERIFIED autonomous-agent (autofix) action remains** (Phase 1.7). Every footprint action carries a disposition; every non-`Verified-correct`, non-`No-finding` disposition has a landed Fix commit (verify by diff per precondition 7). This precondition is about the autofix agent's **change**, and precondition 6 is about the **decision record**; they are independent and both must hold. A `cv-disposition` marker on a thread does not discharge this one — an agent's unreviewed commit needs re-review on its merits no matter how well the thread was answered. A manufactured green — the agent resolved a thread it did not fix, a reviewer bot re-approved a cosmetic change, or a failing test was deleted/skipped to green CI — does NOT satisfy this gate. If any footprint action is still `UNVERIFIED`, this precondition FAILS. A **`No-finding`** disposition (a benign non-autofix commit that §1.7.2 tied to no finding and no thread) is informational and does NOT block. When Phase 1.7 reported `Autofix footprint: none detected`, this precondition is trivially satisfied.
@@ -946,13 +899,13 @@ Use this exact shape every time, so the approval record is uniform and greppable
 | Specialist subagents (per shared dispatch table + `.review_agents`) | ✅ clean / ⚠ N | <agents that ran; finding summary> |
 | <one row per bot from `.bots[]` that posted — use its `bot` display name> | ✅ / ⚠ / ❌ / N comments | <verdict or finding count> |
 | CI checks | ✅ N/N required green | |
-| Release signal *(only if `.release_signal` configured)* | ALL CLEAR / SATISFIED / deferred (#NNN) | |
+| Release signal *(only if `.release_signal` configured)* | ALL CLEAR / SATISFIED / exception (§2.6.4) | |
 | Bot review threads | ✅ 0 unresolved | |
-| Disposition ledger | ✅ N/N decided | N accepted · N rejected · N deferred · 0 undecided |
+| Disposition ledger | ✅ N/N decided | N accepted · N rejected · N companion · 0 undecided |
 
-**Decisions:** <link to the Phase 3.5 post when required and the applicable written decisions; for human-only feedback, link the existing decisions directly> — N findings, 0 undecided.
+**Decisions:** <link to the Phase 3.5 post when present and to each actionable maintainer finding’s written decision and source> · N findings · 0 undecided.
 
-Link the current decision records for each finding. Reuse a link when it already covers that finding. When there are no findings, report zero and omit the links.
+For human-only findings, link the existing written decisions directly. When there are no findings, report zero and omit the links.
 
 **Verdict: APPROVED FOR MERGE.** Every merge-gate signal is green and every finding is resolved or properly dispositioned.
 
@@ -1029,9 +982,9 @@ gh pr merge $0 --squash --admin
 - Does not trust an autonomous autofix agent's commits, thread replies, or thread resolutions as verified. Phase 1.7 re-reviews each action against the original finding — reconstructing the finding if the agent erased it by re-approving itself — and routes every non-`Verified-correct` disposition to the Fix path. It does NOT autonomously revert or rewrite the agent's commits; corrections and reverts are Fix rows the developer confirms (preserving the no-auto-fix invariant above)
 - Does not count any review thread toward the Phase 4 or Phase 6 gate on the strength of the `isResolved` flag — the flag records that a conversation was closed, never what was decided. A **human-authored `cv-disposition` marker** is what clears a thread, and it clears it regardless of who set the flag. Two consequences, both deliberate: a reviewer bot self-resolving a thread the developer answered is fine, and a *human* clicking Resolve without replying is not. A green CI check, a re-approval, and a resolved flag can all be manufactured; a marker written by a non-bot member cannot be manufactured by a bot
 - Does not treat a disposition marker as discharging Phase 1.7. An autofix agent's code change still needs its own `Verified-correct` re-review under §6.0 precondition 9 — the two gates ask different questions ("was a decision recorded?" vs "was the unreviewed change actually correct?") and neither answers the other
-- Does not let a `deferred` decision stand on a promise — the named issue must exist at merge time (`gh issue view`) and be an issue, not a PR, or the finding routes back to Fix-in-PR
-- Does not defer findings unless the rationale matches one of the closed allowlist categories (A–D in §2.5.1) AND passes the format-level gate (§2.5.4) AND has explicit developer approval after the categorical match is established
-- Does not accept the rationalizations enumerated in §2.5.5 ("STRUCTURALLY INVALID" arguments) — those route to Fix-in-PR regardless of how compelling the framing appears
+- Does not defer findings or file follow-up issues for them — every finding is Fixed, Rejected-with-reason, or fixed now in a companion PR (§2.5)
+- Does not let a `companion` decision stand on a promise — the named PR must exist and be merged at merge time (`gh pr view`), or the finding routes back to Fixed
+- Does not accept the non-reasons in §2.5.1 as rejections — those route to Fixed regardless of how compelling the framing appears
 - Does not perform the merge — Phase 6 emits the approval artifact and prints the merge command; the merge stays with the developer / `/dev-lifecycle` Phase 9. The skill never runs `gh pr merge` (admin or otherwise).
 - Does not self-approve — for a PR the gh user authored, the Phase 6 artifact is a comment, never `gh pr review --approve` (GitHub rejects self-approval with `422`). The comment is the audit record for a §6.3 documented bypass, not a substitute for an approving review.
 - Does not emit an approval while any §6.0 blocker is live — a pending (≠ passed) check, an unresolved thread, a `BLOCK` row, or an unaddressed `Fix` finding routes to the NOT-READY output (§6.4), regardless of time/exhaustion/authority pressure. Faithful reporting of each signal's actual state is non-negotiable.

@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000233)
+## Existing Migrations (000001–000234)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -338,9 +338,10 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000228 | users_badge_server_id_idx | One-statement `CREATE INDEX CONCURRENTLY` partial index `idx_users_badge_server_id` on `users (badge_server_id) WHERE badge_server_id IS NOT NULL` for bounded post-commit wearer cleanup. Down drops the index concurrently. |
 | 000229 | cp_runtime_role | Creates, per database, the NOLOGIN runtime group `concord_rt_<sha(db)>` and the login identity `concord_app_<sha(db)>` (`database.RuntimeRoleNames`), and the audit role `concord_admin_rt_<sha(db)>` (000077's grants in this database only; the runtime adopts it instead of the cluster-wide `concord_admin_rt`), and records each role's oid in the owner-only `runtime_role_registry`; a pre-existing role it does not record is refused. No LOGIN or password: the deploy tooling sets them. Grants table read/write and sequence use to the runtime group, by default privileges for later objects, with writes carved out of `schema_migrations`, `admin_audit_log`, the message ID quota and reservation settings, the account-guard marker and the migration-only evidence tables; makes the quota charge trigger `SECURITY DEFINER`; revokes `CREATE` on `public` and the large-object creators from `PUBLIC`; adds four owner-owned `SECURITY DEFINER` wrappers for the operations metrics reader. Every check fails closed with `55000`. The down keeps the login role while it has LOGIN, and drops only a role the registry records. |
 | 000230 | cp_runtime_reach_hardening | Narrows the runtime roles 000229 created: revokes `TEMPORARY` on the database from `PUBLIC` and the runtime group, sequence `UPDATE`, and `TRIGGER`, `TRUNCATE` and `REFERENCES` on every table, default privileges included, and checks each by effective privilege. Pins `search_path` on every function in `public` that no extension owns. The operations metrics reader credential now expires one day after it is minted; adds `concord_rt_ops_reader_renew()`, which refuses a reader that cannot log in. Every check fails closed with `55000`. The down returns `TEMPORARY` to the runtime group only and restores the 000229 reader function. |
-| 000231 | server_subscriptions | Adds `server_subscriptions` table (no FK from `server_id` to `servers`, preserving `users -> servers` lock order and server deletion cleanup) and `servers.allow_role_subscription_management BOOLEAN NOT NULL DEFAULT FALSE` under a 3 s `lock_timeout`. Guarded down refuses rollback while any subscription row exists or any server enables role subscription management. |
+| 000231 | server_subscriptions | Adds `server_subscriptions` table (no FK from `server_id` to `servers`, preserving `users -> servers` lock order and server deletion cleanup) and `servers.allow_role_subscription_management BOOLEAN NOT NULL DEFAULT FALSE` under a 3 s `lock_timeout`. A `code` row may carry no Stripe ids. Strips every bit that was undefined before it, bit 36 (`manage_subscription`) included, from `roles.permissions`. Guarded down refuses rollback while any subscription row exists or any server enables role subscription management. |
 | 000232 | server_billing_cancel_outbox | Durable outbox for setting `cancel_at_period_end` on Stripe server subscriptions when a server is deleted. Guarded down locks the table and refuses while any cancellation obligation is pending. |
 | 000233 | create_link_preview_policies | Adds `link_preview_policies`: one opaque encrypted policy row per user, cascaded on account deletion, with a positive version and update timestamp. General preferences never own this record. Apply the server contract before enabling clients that advertise cross-device policy sync. Rollback locks the table and refuses to remove it while any policy remains. |
+| 000234 | add_phone_dispatch_gate | Adds the shared phone MFA dispatch gate and opaque per-send permits. Admission starts open for compatibility. Rollback refuses a closed gate, a missing singleton or unresolved permits. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
@@ -608,6 +609,18 @@ migration requires a connection-local `concord.token_theft_redis_clearance=verif
 setting after the rollback operator stops all recovery writers and confirms both
 Redis fallback namespaces are empty. It also refuses while any database recovery
 row remains. See the deployment runbook for the verification and down sequence.
+
+Migration 000231 creates `server_subscriptions` with an inline
+`REFERENCES users(id)`, which briefly takes `SHARE ROW EXCLUSIVE` on `users`
+(bounded by its 3 s `lock_timeout`). Apply it before the binary that reads
+the table. It also strips every bit that was undefined before it, bit 36 included,
+from `roles.permissions`: bit 36 becomes `manage_subscription` here and a role
+could already hold it as meaningless garbage (000213 did the same for bits
+33-35). Role writes refuse undefined bits from now on. A refused 000231 down leaves golang-migrate recording **230** as dirty
+while the schema is still at 231: confirm the table and column still exist, then
+force **231**. Never force 230, because a following down would run 000230's
+down. A refused 000232 down is the same one step higher: force **232**, never
+231.
 
 ## Troubleshooting
 

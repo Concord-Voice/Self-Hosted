@@ -251,8 +251,7 @@ func uuidArrayParam(ids []string) string {
 // a "mentioned: true" flag on the notification so clients can differentiate mentions
 // from regular unreads.
 func (h *Hub) routeMentionNotifications(
-	serverID, channelID uuid.UUID,
-	senderUserID uuid.UUID,
+	serverID, channelID, senderUserID uuid.UUID,
 	addendum *MentionAddendum,
 	viewPerm int64,
 ) {
