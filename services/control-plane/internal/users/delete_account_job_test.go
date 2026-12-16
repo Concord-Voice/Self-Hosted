@@ -236,8 +236,9 @@ func TestErasureJobAudienceCoversServersLeftInEarlierBatches(t *testing.T) {
 	requireErasureClear(t, clears, erased, owner, peer)
 }
 
-// TestErasureWorkerResumesALapsedJob: the worker leaves a job alone while its
-// lease runs, then leases and finishes it.
+// TestErasureWorkerResumesALapsedJob: a request that fails releases its lease;
+// the worker leaves a job alone while a lease runs, then leases and finishes
+// it once the lease lapses.
 func TestErasureWorkerResumesALapsedJob(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	t.Cleanup(cleanup)
@@ -248,10 +249,18 @@ func TestErasureWorkerResumesALapsedJob(t *testing.T) {
 	drop := failErasureAt(t, "account_deletions", "TRUE")
 	require.ErrorIs(t, eraseForTest(t, db, service, erased), ErrErasureQueued)
 	drop()
-	assert.False(t, service.resumeOneErasureJob(context.Background()), "the request's lease still holds")
+	var released bool
+	require.NoError(t, db.QueryRow(`SELECT lease_until <= NOW() FROM account_erasure_jobs WHERE user_id = $1`,
+		erased).Scan(&released))
+	assert.True(t, released, "the failed request releases its lease")
+
+	// A run in progress (the worker's or a repeated request's) holds a lease.
+	_, err := db.Exec(`UPDATE account_erasure_jobs SET lease_until = NOW() + INTERVAL '5 minutes' WHERE user_id = $1`, erased)
+	require.NoError(t, err)
+	assert.False(t, service.resumeOneErasureJob(context.Background()), "a held lease keeps the worker off the job")
 	require.Equal(t, 1, countUsers(t, db, erased))
 
-	_, err := db.Exec(`UPDATE account_erasure_jobs SET lease_until = NOW() - INTERVAL '1 second' WHERE user_id = $1`, erased)
+	_, err = db.Exec(`UPDATE account_erasure_jobs SET lease_until = NOW() - INTERVAL '1 second' WHERE user_id = $1`, erased)
 	require.NoError(t, err)
 	assert.True(t, service.resumeOneErasureJob(context.Background()))
 	assert.Equal(t, 0, countUsers(t, db, erased))
