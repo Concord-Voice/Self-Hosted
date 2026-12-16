@@ -4,9 +4,11 @@
 // keys (T2), and an operator intent with an operator YubiKey (LD-4). A realm
 // whose operator signs with hardware keys on a workstation uses YubiKeys; a
 // self-host install signs with software keys in files (--key-file, D-218). It also
-// writes a realm's anchors file (make-anchors) and prints a trust file's
-// current delegation for scripts (show-trust). It is never built into a
-// server image (D-43).
+// writes a realm's anchors file (make-anchors), prints a trust file's
+// current delegation for scripts (show-trust), converts a 0.4.x self-host
+// realm's stored anchors and trust to contract v1r2 (convert-rev1) and prints
+// the contract revision it writes (version). It is never built into a server
+// image (D-43).
 package main
 
 import (
@@ -37,9 +39,11 @@ const usage = "usage: authority-ceremony sign-delegation --anchors <file> (--tru
 	"       authority-ceremony add-trust --anchors <file> (--trust <file> | --first) --signed <file> --out <file>\n" +
 	"       authority-ceremony operator-sign --intent <file> --key <hex point> [--slot <slot>] [--piv-tool <path>]\n" +
 	"       authority-ceremony make-anchors --spec <file> --out <file>\n" +
-	"       authority-ceremony show-trust --anchors <file> --trust <file>"
+	"       authority-ceremony show-trust --anchors <file> --trust <file>\n" +
+	"       authority-ceremony convert-rev1 --in <dir> --out <dir> [--slot <slot>] [--piv-tool <path> | --key-file <file>... [--yes]]\n" +
+	"       authority-ceremony version"
 
-// errUsage is exit 2; every other error is exit 1.
+// errUsage is exit 2; errNothingToDo is exit 3; every other error is exit 1.
 var errUsage = errors.New("usage")
 
 func main() {
@@ -58,7 +62,7 @@ type env struct {
 }
 
 // run dispatches a verb and returns the exit code: 0 done, 1 refused or
-// failed, 2 usage.
+// failed, 2 usage, 3 nothing to do (convert-rev1 on revision-2 input).
 func run(args []string, e env) int {
 	verb, rest := "", []string(nil)
 	if len(args) > 0 {
@@ -78,6 +82,10 @@ func run(args []string, e env) int {
 		err = makeAnchors(rest, e)
 	case "show-trust":
 		err = showTrust(rest, e)
+	case "convert-rev1":
+		err = convertRev1(rest, e)
+	case "version":
+		err = version(rest, e)
 	default:
 		err = errUsage
 	}
@@ -87,6 +95,9 @@ func run(args []string, e env) int {
 	case errors.Is(err, errUsage):
 		_, _ = fmt.Fprintln(e.errw, usage) // stderr is the only place to report to
 		return 2
+	case errors.Is(err, errNothingToDo):
+		_, _ = fmt.Fprintln(e.errw, err)
+		return 3
 	default:
 		_, _ = fmt.Fprintln(e.errw, "refused:", err)
 		return 1
