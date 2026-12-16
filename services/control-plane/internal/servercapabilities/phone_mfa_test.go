@@ -46,13 +46,14 @@ func TestGetCapabilities_PhoneMFAIsAdvertisedOnlyWhenAvailable(t *testing.T) {
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 		require.NotNil(t, resp.Auth.PhoneMFA)
 		assert.Equal(t, &servercapabilities.PhoneMFAInfo{
-			Enabled:              true,
-			Routes:               []string{"text", "whatsapp"},
-			ConsentVersion:       "2026-12-12",
-			ConsentRetentionDays: 730,
-			TermsURL:             "https://example.test/terms",
-			PrivacyURL:           "https://example.test/privacy",
-			RecoverySupported:    true,
+			Enabled:                 true,
+			EnrollmentPolicyVersion: 1,
+			Routes:                  []string{"text", "whatsapp"},
+			ConsentVersion:          "2026-12-12",
+			ConsentRetentionDays:    730,
+			TermsURL:                "https://example.test/terms",
+			PrivacyURL:              "https://example.test/privacy",
+			RecoverySupported:       true,
 		}, resp.Auth.PhoneMFA)
 
 		assert.NotContains(t, w.Body.String(), "provider-secret")

@@ -1,0 +1,96 @@
+package phonedispatch_test
+
+import (
+	"context"
+	"database/sql"
+	"testing"
+	"time"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phonedispatch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGateDrainsOnlyMatchingPermitsBeforeReopen(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	rev, err := phonedispatch.OpenRevision(ctx, tx)
+	require.NoError(t, err)
+	first, second := uuid.NewString(), uuid.NewString()
+	require.NoError(t, phonedispatch.Admit(ctx, tx, rev, first))
+	require.NoError(t, phonedispatch.Admit(ctx, tx, rev, second))
+	require.NoError(t, tx.Commit())
+
+	type result struct {
+		state phonedispatch.State
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		s, err := phonedispatch.Close(ctx, db)
+		done <- result{s, err}
+	}()
+	// Close must commit before waiting, so another replica can observe it.
+	require.Eventually(t, func() bool {
+		s, err := phonedispatch.Status(ctx, db)
+		return err == nil && !s.Open && s.Revision == rev+1 && s.Pending == 2
+	}, 3*time.Second, 10*time.Millisecond)
+	require.NoError(t, phonedispatch.Finish(ctx, db, first, rev))
+	require.NoError(t, phonedispatch.Finish(ctx, db, first, rev))
+	require.NoError(t, phonedispatch.Finish(ctx, db, second, rev+1))
+	state, err := phonedispatch.Status(ctx, db)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, state.Pending)
+	_, err = phonedispatch.Reopen(ctx, db, state.Revision)
+	require.Error(t, err)
+	select {
+	case <-done:
+		t.Fatal("closure completed while a permit was outstanding")
+	default:
+	}
+	require.NoError(t, phonedispatch.Finish(ctx, db, second, rev))
+	closed := <-done
+	require.NoError(t, closed.err)
+	require.Equal(t, phonedispatch.State{Revision: rev + 1}, closed.state)
+	again, err := phonedispatch.Close(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, closed.state, again)
+	_, err = phonedispatch.Reopen(ctx, db, rev)
+	require.Error(t, err)
+	open, err := phonedispatch.Reopen(ctx, db, closed.state.Revision)
+	require.NoError(t, err)
+	require.Equal(t, phonedispatch.State{Revision: rev + 2, Open: true}, open)
+}
+
+func TestGateRolledBackAdmissionAndCanceledControl(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	rev, err := phonedispatch.OpenRevision(ctx, tx)
+	require.NoError(t, err)
+	require.NoError(t, phonedispatch.Admit(ctx, tx, rev, uuid.NewString()))
+	require.NoError(t, tx.Rollback())
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = phonedispatch.Close(canceled, db)
+	require.Error(t, err)
+	closed, err := phonedispatch.Close(ctx, db)
+	require.NoError(t, err)
+	require.Zero(t, closed.Pending)
+	_, err = phonedispatch.Reopen(canceled, db, closed.Revision)
+	require.Error(t, err)
+	check, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = check.Rollback() }()
+	_, err = phonedispatch.OpenRevision(ctx, check)
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	require.ErrorIs(t, phonedispatch.Admit(ctx, check, rev, uuid.NewString()), sql.ErrNoRows)
+}

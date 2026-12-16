@@ -122,6 +122,17 @@ const DangerousPermissions = PermManageServer | PermManageRoles | PermManageChan
 	PermManageCryptoRotation | PermKick | PermBan | PermManageAllMessages | PermManageDevResources |
 	PermManageChannelPermissions | PermManageSubscription
 
+// DefinedPermissions is every bit a role may store. A role write carrying any
+// other bit is refused, so no role can hold a bit before it gains a meaning;
+// migration 000231 stripped every other bit from existing roles. A migration
+// that names a new bit needs no strip while this holds.
+const DefinedPermissions = ConcretePermissions | PermAdministrator
+
+// hasUndefinedPermissionBits reports whether p sets a bit outside DefinedPermissions.
+func hasUndefinedPermissionBits(p int64) bool {
+	return Permission(p)&^DefinedPermissions != 0
+}
+
 // ConcretePermissions is every NAMED permission except PermAdministrator: what
 // bit 62 means once it is expanded into real bits. It is a const rather than a
 // value derived from PermissionNames because that map is a mutable var, and a
@@ -316,6 +327,11 @@ var PermissionNames = map[Permission]string{
 // a server. Server owners are always allowed; non-owners require both the
 // server's allow_role_subscription_management toggle and PermManageSubscription
 // (or PermAdministrator via Permission.Has).
+//
+// effectivePerms must be the member's effective server permissions after the
+// dangerous-action MFA mask, never a raw role bitfield: Has passes any holder of
+// PermAdministrator, and only the mask withholds PermManageSubscription from an
+// unenrolled member on a server that enforces MFA.
 //
 // This helper evaluates ownership/delegation authority only; mutating billing
 // routes must still enforce step-up MFA (mfaenforce.Require) when the server

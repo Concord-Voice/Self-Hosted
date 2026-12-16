@@ -67,8 +67,7 @@ func (s *ActivityService) SuppressAllActivityAlreadyGated(
 func (s *ActivityService) ApplySettingsSuppressionAlreadyGated(
 	ctx context.Context,
 	userID uuid.UUID,
-	before ActivityPolicySettings,
-	after ActivityPolicySettings,
+	before, after ActivityPolicySettings,
 ) error {
 	if err := validateActivitySettingsCleanup(ctx, s, userID, before, after); err != nil {
 		return err
@@ -105,8 +104,7 @@ func validateActivitySettingsCleanup(
 	ctx context.Context,
 	service *ActivityService,
 	userID uuid.UUID,
-	before ActivityPolicySettings,
-	after ActivityPolicySettings,
+	before, after ActivityPolicySettings,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -128,11 +126,9 @@ func validateActivitySettingsCleanup(
 // viewer's DOM state immediately; reconnect remains the conservative recovery
 // path for every recipient, including viewers whose policy still permits it.
 func (s *ActivityService) clearAndDisconnectActivitySettingsRecipients(
-	workCtx context.Context,
-	suppressionCtx context.Context,
+	workCtx, suppressionCtx context.Context,
 	userID uuid.UUID,
-	before ActivityPolicySettings,
-	after ActivityPolicySettings,
+	before, after ActivityPolicySettings,
 ) []error {
 	var cleanupErrors []error
 	recipients, err := s.settingsRecipients(workCtx, userID, before, after)
@@ -324,8 +320,7 @@ func computeActivitySettingsRecipients(
 	ctx context.Context,
 	dependencies activitySettingsRecipientDependencies,
 	userID uuid.UUID,
-	before ActivityPolicySettings,
-	after ActivityPolicySettings,
+	before, after ActivityPolicySettings,
 	allowAbsentCategory bool,
 ) (activitySettingsRecipients, error) {
 	if dependencies.db == nil || dependencies.builder == nil || dependencies.store == nil {
@@ -360,8 +355,7 @@ func changedServerSettingsRecipients(
 	ctx context.Context,
 	dependencies activitySettingsRecipientDependencies,
 	userID uuid.UUID,
-	before ActivityPolicySettings,
-	after ActivityPolicySettings,
+	before, after ActivityPolicySettings,
 	allowAbsentCategory bool,
 ) (map[uuid.UUID]bool, bool, error) {
 	if !serverActivityPolicyChanged(before, after) {
@@ -381,8 +375,7 @@ func changedPrivateSettingsRecipients(
 	ctx context.Context,
 	dependencies activitySettingsRecipientDependencies,
 	userID uuid.UUID,
-	before ActivityPolicySettings,
-	after ActivityPolicySettings,
+	before, after ActivityPolicySettings,
 	allowAbsentCategory bool,
 ) (map[uuid.UUID]bool, bool, error) {
 	if !privateActivityPolicyChanged(before, after) {
@@ -437,8 +430,7 @@ func currentServerSettingsRecipients(
 	dependencies activitySettingsRecipientDependencies,
 	userID uuid.UUID,
 	tier Tier,
-	priorEligible bool,
-	allowAbsentCategory bool,
+	priorEligible, allowAbsentCategory bool,
 ) (map[uuid.UUID]bool, bool, error) {
 	state, found, err := dependencies.store.Get(ctx, userID, CategoryServerVoice)
 	if err != nil {
@@ -634,8 +626,7 @@ func currentPrivateSettingsRecipients(
 	dependencies activitySettingsRecipientDependencies,
 	userID uuid.UUID,
 	tier Tier,
-	priorEligible bool,
-	allowAbsentCategory bool,
+	priorEligible, allowAbsentCategory bool,
 ) (map[uuid.UUID]bool, bool, error) {
 	state, found, err := dependencies.store.Get(ctx, userID, CategoryPrivateCall)
 	if err != nil {
@@ -794,8 +785,7 @@ func settingsRecipientsWithoutState(
 	db DBTX,
 	userID uuid.UUID,
 	category Category,
-	priorEligible bool,
-	allowAbsentCategory bool,
+	priorEligible, allowAbsentCategory bool,
 	priorRecipients func() (map[uuid.UUID]bool, error),
 ) (map[uuid.UUID]bool, bool, error) {
 	evidenceQuery, err := settingsEvidenceQuery(category)

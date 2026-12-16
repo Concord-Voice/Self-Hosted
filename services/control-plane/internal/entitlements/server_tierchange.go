@@ -39,27 +39,29 @@ func IsServerDowngrade(oldTier, newTier string) bool {
 	return ServerRank(newTier) < ServerRank(oldTier)
 }
 
-// OnServerTierChange invalidates the server's cached tier and broadcasts a
-// server_tier_changed event via notifier. Cache invalidation errors are captured
-// and returned alongside any notification error without short-circuiting the
-// live broadcast.
+// OnServerTierChange invalidates the server's cached tier and then broadcasts a
+// server_tier_changed event via notifier.
+//
+// The subscription change has already committed when this runs, so the
+// invalidation must not die with the caller's request: it runs on
+// context.WithoutCancel(ctx), bounded by tierCacheInvalidationTimeout. When it
+// fails, nothing is broadcast and the error is returned. The event tells
+// clients the new tier is in effect, which is untrue while enforcement still
+// reads the old tier from the cache, and the server axis has no revocation
+// riding on the event (unlike OnTierChange's downgrade disconnect), so holding
+// it back costs nothing a retry by the caller does not restore.
 func OnServerTierChange(ctx context.Context, cache *ServerCache, notifier ServerTierNotifier, serverID uuid.UUID, oldTier, newTier string) error {
-	var invalidateErr error
 	if cache != nil {
-		invalidateCtx, cancel := context.WithTimeout(ctx, tierCacheInvalidationTimeout)
-		invalidateErr = cache.Invalidate(invalidateCtx, serverID.String())
+		invalidateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tierCacheInvalidationTimeout)
+		err := cache.Invalidate(invalidateCtx, serverID.String())
 		cancel()
-	}
-
-	var notifyErr error
-	if notifier != nil {
-		if !notifier.BroadcastServerTierChangedContext(ctx, serverID, oldTier, newTier) {
-			notifyErr = errors.Join(notifyErr, errors.New("enqueue server tier change"), ctx.Err())
+		if err != nil {
+			return fmt.Errorf("invalidate server tier cache: %w", err)
 		}
 	}
 
-	if invalidateErr != nil {
-		return errors.Join(fmt.Errorf("invalidate server tier cache: %w", invalidateErr), notifyErr)
+	if notifier != nil && !notifier.BroadcastServerTierChangedContext(ctx, serverID, oldTier, newTier) {
+		return errors.Join(errors.New("enqueue server tier change"), ctx.Err())
 	}
-	return notifyErr
+	return nil
 }

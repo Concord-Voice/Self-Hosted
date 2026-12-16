@@ -8,7 +8,7 @@ import (
 // eventAdmissionObserver receives only closed, aggregate final outcomes. The
 // event owner calls it outside engine, client and Hub locks; D owns publication.
 type eventAdmissionObserver interface {
-	recordFinal(class EventClass, allowed bool, degraded bool)
+	recordFinal(class EventClass, allowed, degraded bool)
 }
 
 // eventAdmissionState belongs to one event owner, never a shared map or worker.

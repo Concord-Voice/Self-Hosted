@@ -185,13 +185,14 @@ func NormalizeE164(raw string) (string, error) {
 }
 
 // MaskE164 returns a non-routable display value for an already validated number.
+// The mask has a fixed width, so it shows the last four digits and never the
+// number's length: a challenge offer returns it before any code is sent.
 func MaskE164(value string) string {
 	normalized, err := NormalizeE164(value)
 	if err != nil {
 		return ""
 	}
-	digits := normalized[1:]
-	return "+" + strings.Repeat("*", len(digits)-4) + digits[len(digits)-4:]
+	return "+*******" + normalized[len(normalized)-4:]
 }
 
 // Start creates one Verify verification using the caller's canonical destination.

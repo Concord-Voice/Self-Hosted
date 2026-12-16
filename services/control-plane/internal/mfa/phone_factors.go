@@ -58,6 +58,14 @@ func (p *PhoneOperations) CompleteEnrollmentTx(ctx context.Context, tx *sql.Tx, 
 	if err != nil {
 		return phoneLookupErr(err)
 	}
+	// A saved provider approval can outlive enrollment eligibility. Recheck
+	// the approved contact before changing the existing factor.
+	if !p.policy.allows(ctx, tx, PhonePolicyRequest{
+		UserID: proof.UserID, Purpose: PhonePurposeEnrollment, DestinationDigest: f.digest,
+		Route: route, Phase: PhonePolicyActivate,
+	}) {
+		return ErrPhoneMFAUnavailable
+	}
 	inline, err := stepup.InlineMFAMethods(ctx, tx, proof.UserID)
 	if err != nil {
 		return err

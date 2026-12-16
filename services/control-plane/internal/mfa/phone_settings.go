@@ -361,29 +361,10 @@ func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 		return
 	}
 	defer h.rollbackQuietly(tx)
-	epoch, err := lockPhoneOwner(ctx, tx, userID, PhonePurposeEnrollment, sessionID)
-	if h.writePhoneOperationError(c, err) {
+	if !h.authorizePhoneActivationTx(c, tx, phone, check, requirement.required, emailProof) {
 		return
 	}
-	if epoch != credentialEpoch {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": stepup.ErrMsgSessionNoLongerValid})
-		return
-	}
-	if err := h.verifyEnrollmentEmailProofTx(ctx, tx, phone, userID, credentialEpoch, requirement.required, emailProof); err != nil {
-		if errors.Is(err, ErrPhoneMFAInvalid) {
-			c.JSON(http.StatusForbidden, gin.H{"error": "Email verification could not be completed"})
-		} else {
-			h.failMFAFactorWrite(c, "Failed to verify phone enrollment email proof", errMsgFailedActivateMFA, err)
-		}
-		return
-	}
-	if resume {
-		proof, err = phone.approvedEnrollmentTx(ctx, tx, check)
-		if h.writePhoneOperationError(c, err) {
-			return
-		}
-	}
-	if h.writePhoneOperationError(c, phone.CompleteEnrollmentTx(ctx, tx, proof, sessionID)) {
+	if h.writePhoneOperationError(c, phone.activateCheckedEnrollmentTx(ctx, tx, check, proof, resume)) {
 		return
 	}
 	if err := h.syncMFAFlagsTx(ctx, tx, userID, emailSmsState{known: true, email: emailEnabled, sms: true}); err != nil {
@@ -401,6 +382,44 @@ func (h *Handler) PhoneEnrollmentVerify(c *gin.Context) {
 	h.invalidatePermissionState(ctx, userID)
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorEnabled})
 	c.JSON(http.StatusOK, gin.H{"enabled": true})
+}
+
+// Resume only an approval bound to this same enrollment and session. Both
+// paths consume the proof under the owner lock in the activation transaction.
+func (p *PhoneOperations) activateCheckedEnrollmentTx(ctx context.Context, tx *sql.Tx,
+	check PhoneEnrollmentCheck, proof PhoneProof, resume bool) error {
+	if resume {
+		var err error
+		proof, err = p.approvedEnrollmentTx(ctx, tx, check)
+		if err != nil {
+			return err
+		}
+	}
+	return p.CompleteEnrollmentTx(ctx, tx, proof, check.SessionID)
+}
+
+// Lock the original enrollment owner and verify the current email requirement
+// before accepting either a new approval or a saved one.
+func (h *Handler) authorizePhoneActivationTx(c *gin.Context, tx *sql.Tx, phone *PhoneOperations,
+	check PhoneEnrollmentCheck, required bool, emailProof phoneEnrollmentEmailProof) bool {
+	ctx := c.Request.Context()
+	epoch, err := lockPhoneOwner(ctx, tx, check.UserID, PhonePurposeEnrollment, check.SessionID)
+	if h.writePhoneOperationError(c, err) {
+		return false
+	}
+	if epoch != check.CredentialEpoch {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": stepup.ErrMsgSessionNoLongerValid})
+		return false
+	}
+	if err := h.verifyEnrollmentEmailProofTx(ctx, tx, phone, check.UserID, check.CredentialEpoch, required, emailProof); err != nil {
+		if errors.Is(err, ErrPhoneMFAInvalid) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Email verification could not be completed"})
+		} else {
+			h.failMFAFactorWrite(c, "Failed to verify phone enrollment email proof", errMsgFailedActivateMFA, err)
+		}
+		return false
+	}
+	return true
 }
 
 func (h *Handler) enrollmentEmailForActivation(c *gin.Context, check PhoneEnrollmentCheck, code string, required bool) (phoneEnrollmentEmailProof, string, bool) {
@@ -474,6 +493,7 @@ func (h *Handler) PhoneStatus(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"enabled":              status.Enabled,
+		"enrollment_allowed":   status.EnrollmentAllowed,
 		"masked_destination":   status.MaskedPhone,
 		"routes":               status.Routes,
 		"consent_version":      status.ConsentVersion,

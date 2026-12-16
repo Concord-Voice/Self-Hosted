@@ -937,7 +937,9 @@ func applyReversalTx(ctx context.Context, tx *sql.Tx, rec *reversalRecord, trans
 	`, rec.serverID); err != nil {
 		return fmt.Errorf("cancel pending transfers for reversal: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE servers SET owner_id = $1 WHERE id = $2`, rec.fromUserID, rec.serverID); err != nil {
+	// The Mach-boost delegation is an owner's grant, so it never survives an
+	// owner change, including a reversal: the restored owner re-enables it.
+	if _, err := tx.ExecContext(ctx, `UPDATE servers SET owner_id = $1, allow_role_subscription_management = FALSE WHERE id = $2`, rec.fromUserID, rec.serverID); err != nil {
 		return fmt.Errorf("update server owner for reversal: %w", err)
 	}
 	if err := setReversalMemberRolesTx(ctx, tx, rec); err != nil {
@@ -1479,7 +1481,9 @@ func completePendingOwnershipTransferTx(
 	if rows == 0 {
 		return false, nil
 	}
-	res, err = tx.ExecContext(ctx, `UPDATE servers SET owner_id = $1 WHERE id = $2 AND owner_id = $3`, transfer.toUserID, transfer.serverID, transfer.fromUserID)
+	// The Mach-boost delegation is the previous owner's grant; the new owner
+	// starts without it and enables it explicitly.
+	res, err = tx.ExecContext(ctx, `UPDATE servers SET owner_id = $1, allow_role_subscription_management = FALSE WHERE id = $2 AND owner_id = $3`, transfer.toUserID, transfer.serverID, transfer.fromUserID)
 	if err != nil {
 		return false, fmt.Errorf("update server owner: %w", err)
 	}

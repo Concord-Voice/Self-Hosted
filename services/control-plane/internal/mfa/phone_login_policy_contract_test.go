@@ -94,7 +94,7 @@ func TestPhoneLoginPolicyContractVisibilityAndFactorReads(t *testing.T) {
 
 		status, err := operations.PhoneStatus(ctx, userID)
 		require.NoError(t, err)
-		assert.Equal(t, PhoneStatus{Enabled: true, MaskedPhone: "+*******0191", ConsentVersion: operations.phone.ConsentVersion, Routes: factor.Routes}, status)
+		assert.Equal(t, PhoneStatus{Enabled: true, EnrollmentAllowed: true, MaskedPhone: "+*******0191", ConsentVersion: operations.phone.ConsentVersion, Routes: factor.Routes}, status)
 		enabled, err := operations.HasEnabledRecoveryPhone(ctx, userID)
 		require.NoError(t, err)
 		assert.True(t, enabled)
