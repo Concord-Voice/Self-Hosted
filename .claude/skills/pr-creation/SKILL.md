@@ -66,6 +66,8 @@ case "${RC_ENT%% *}" in
   *) echo "FATAL: the default-branch .claude/repo-config.json is not a regular file" >&2; return 1 2>/dev/null || exit 1 ;;
 esac
 DEFAULT_BRANCH="${RC_REF#refs/remotes/origin/}"
+if [ -n "${RC_OWN:-}" ]; then rm -f "$RC_OWN"; fi; RC_FILE="$(mktemp)"; RC_OWN="$RC_FILE"; trap 'rm -f "$RC_OWN"' EXIT   # rc_get reads the default branch's config; the copy is removed when this shell exits
+if [ -n "$RC_TRUSTED_CFG" ]; then printf '%s' "$RC_TRUSTED_CFG" > "$RC_FILE"; else rm -f "$RC_FILE"; fi   # absent config: rc_get's [ -f ] guard returns the defaults
 case "$(git ls-tree "$RC_OID" -- .claude/skills/pr-creation/lib.sh | cut -d' ' -f1)" in
   100644|100755) eval "$(git show "$RC_OID:.claude/skills/pr-creation/lib.sh")" ;;   # rc_get is already defined, so lib.sh skips its own helper load
   *) echo "FATAL: $RC_REF has no regular .claude/skills/pr-creation/lib.sh" >&2; return 1 2>/dev/null || exit 1 ;;
