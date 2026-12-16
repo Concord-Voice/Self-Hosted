@@ -491,29 +491,29 @@ func (s *AccountService) AudienceFenceWired() bool {
 	return s != nil && s.audienceFence != nil
 }
 
-// DeleteAccount first resumes any durable activity-policy cleanup while holding
-// the sender gate, then performs the database erasure inside one transaction:
-//  1. Lock the user and delete any incomplete E2EE channels they created, so
-//     the post-commit caller can notify their server members.
-//  2. DELETE FROM users WHERE id = $1 — cascades through every remaining
-//     user_id-FK table configured with ON DELETE CASCADE.
-//  3. INSERT an audit row into account_deletions with user_id = NULL. We
-//     cannot reference the just-deleted user_id at this point — the FK
-//     check would fire on insert and fail — but a NULL is the intended
-//     post-commit state anyway (the schema's ON DELETE SET NULL would have
-//     nulled it automatically had we ordered INSERT before DELETE). The
-//     audit row captures the deletion event and timestamp.
-//  4. COMMIT.
+// DeleteAccount erases the requesting account through the erasure job
+// (delete_account_job.go). It refuses, before any write, an erasure the job
+// could not finish, then commits the request transaction
+// (enqueueAccountErasure): it checks the fresh proof, disables the account
+// and enqueues the job. A failure up to that commit rolls the request back,
+// so the account stays enabled and the caller may retry.
 //
-// The DELETE-then-INSERT ordering makes the retry-after-success path behave
-// correctly: a second call gets RowsAffected = 0, returns ErrUserNotFound,
-// and leaves no audit side effect. Ordering INSERT-first would make the
-// FK reject the retry's audit INSERT with 23503 even though semantically
-// nothing needs to happen.
-//
-// On failure at any stage the deferred rollback restores the pre-call
-// state; callers may retry safely (idempotent).
+// The request then runs the job for at most erasureRequestBudget. The job's
+// final step resumes any durable activity-policy cleanup while holding the
+// sender gate, then in one transaction deletes the account row (cascading
+// through every user_id-FK table configured with ON DELETE CASCADE, the job
+// included) and writes the account_deletions audit row with user_id = NULL. When the job does not finish, through a
+// failure or the budget, the account stays disabled with the fences already
+// committed, the request releases the job's lease, and DeleteAccount returns
+// ErrErasureQueued; the worker resumes the job. A request for an account
+// already erased returns ErrUserNotFound.
 func (s *AccountService) DeleteAccount(ctx context.Context, request AccountErasureRequest) error {
+	return s.deleteAccountWithin(ctx, request, erasureBudgetUntil(time.Now().Add(erasureRequestBudget)))
+}
+
+// deleteAccountWithin is DeleteAccount with the request's job run bounded by
+// budget.
+func (s *AccountService) deleteAccountWithin(ctx context.Context, request AccountErasureRequest, budget erasureBudget) error {
 	if !requestIsErasureActor(ctx, request) {
 		return errErasureActorMismatch()
 	}
@@ -533,7 +533,9 @@ func (s *AccountService) DeleteAccount(ctx context.Context, request AccountErasu
 	if enqueueErr != nil {
 		return enqueueErr
 	}
-	_, err = s.runErasureJob(ctx, creatorID, request.MFACode)
+	if _, err = s.runErasureJob(ctx, creatorID, request.MFACode, budget); err != nil {
+		s.releaseErasureJobLease(ctx, creatorID)
+	}
 	return err
 }
 
@@ -783,12 +785,17 @@ func (s *AccountService) deleteAccount(
 	return committed, nil
 }
 
-// fenceErasedServerChannelsTx removes the account from every server it belongs
-// to but does not own and fences each such server's channel keys in tx, as
-// member removal does. Servers are visited in ID order; each channel set is
-// locked FOR UPDATE in the D16 order before the membership row is deleted. No
-// server visibility lock is taken: it must be a transaction's first
-// statement, and the erasure already orders users before channels without it.
+// fenceErasedServerChannelsTx is the final transaction's OQ-8 fallback for a
+// non-owned membership the job recorded no channel for, so no fence batch left
+// that server; its work is bounded by such servers. The job's fence batches do
+// the normal fencing before the final transaction runs.
+//
+// It removes the account from every server it belongs to but does not own and
+// fences each such server's channel keys in tx, as member removal does.
+// Servers are visited in ID order; each channel set is locked FOR UPDATE in the
+// D16 order before the membership row is deleted. No server visibility lock is
+// taken: it must be a transaction's first statement, and the erasure already
+// orders users before channels without it.
 func (s *AccountService) fenceErasedServerChannelsTx(ctx context.Context, tx *sql.Tx, userID string) ([]erasureServerFence, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT sm.server_id FROM server_members sm

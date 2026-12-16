@@ -38,23 +38,28 @@ func TestErasureJobStepsFailWhenTheTransactionCannotBegin(t *testing.T) {
 
 	assert.ErrorContains(t, service.enqueueAccountErasure(ctx,
 		AccountErasureRequest{Actor: loginfamilyIdentityForTest(ctx, erased), testBypassProof: true}, nil), "begin tx")
-	_, err = service.runErasureEnumeration(ctx, erased)
+	_, err = service.runErasureEnumeration(ctx, erased, nil)
 	assert.ErrorContains(t, err, "begin tx")
 	_, err = service.runErasureFenceBatch(ctx, erased)
 	assert.ErrorContains(t, err, "begin tx")
 }
 
-// An enumeration or fence batch for a user with no job row reports the job
-// missing instead of silently finishing.
+// An enumeration for an account with no job row reports the job missing
+// instead of silently finishing; with the account gone too, it reports the
+// account not found, which the job treats as finished by another run.
 func TestErasureJobStepsReportAMissingJob(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	t.Cleanup(cleanup)
 	missing := uuid.New()
+	unqueued := testdb.CreateUser(t, db)
 	service := newFencedAccountService(t, db)
 	ctx := context.Background()
 
-	_, err := service.runErasureEnumeration(ctx, missing)
+	_, err := service.runErasureEnumeration(ctx, unqueued, nil)
 	assert.ErrorContains(t, err, "job missing")
+	assert.NotErrorIs(t, err, ErrUserNotFound)
+	_, err = service.runErasureEnumeration(ctx, missing, nil)
+	assert.ErrorIs(t, err, ErrUserNotFound)
 
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)

@@ -2,13 +2,26 @@ package users_test
 
 import (
 	"database/sql"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 )
+
+// erasureAccountState reads whether userID's account is disabled for erasure
+// and whether its erasure job row exists.
+func erasureAccountState(t *testing.T, db *sql.DB, userID string) (disabledForErasure, jobQueued bool) {
+	t.Helper()
+	require.NoError(t, db.QueryRow(`
+		SELECT COALESCE((SELECT disabled AND disabled_reason = 'account_erasure' FROM users WHERE id = $1), FALSE),
+			EXISTS(SELECT 1 FROM account_erasure_jobs WHERE user_id = $1)`, userID).Scan(&disabledForErasure, &jobQueued))
+	return disabledForErasure, jobQueued
+}
 
 type erasureDMFence struct {
 	revoked, successor int
@@ -110,7 +123,8 @@ func TestEraseLeavesCreatedConversationsToTheCascade(t *testing.T) {
 }
 
 // TestEraseWithStepUpFailureWritesNoFence: a wrong password refuses the
-// erasure before any fence.
+// request transaction before any fence: the account stays enabled and no job
+// is queued.
 func TestEraseWithStepUpFailureWritesNoFence(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	owner := ts.CreateTestUser(t, "erase-dmf-so")
@@ -121,15 +135,24 @@ func TestEraseWithStepUpFailureWritesNoFence(t *testing.T) {
 	service := erasureService(ts)
 
 	ctx, request := erasureRequest(t, ts, service, erased, "not-the-password", "")
-	require.Error(t, service.DeleteAccount(ctx, request))
+	err := service.DeleteAccount(ctx, request)
+	var stepUpErr *stepup.Error
+	require.ErrorAs(t, err, &stepUpErr, "the wrong password is refused by the step-up check")
+	assert.Equal(t, http.StatusForbidden, stepUpErr.Status)
+	assert.NotErrorIs(t, err, users.ErrErasureQueued)
 
 	assert.Empty(t, erasureDMFences(t, ts.DB, convID))
 	assert.Equal(t, 1, participantCount(t, ts.DB, convID, erased.ID))
 	requireUserExists(t, ts, erased.ID, true)
+	disabled, queued := erasureAccountState(t, ts.DB, erased.ID)
+	assert.False(t, disabled, "the refused request does not disable the account")
+	assert.False(t, queued, "the refused request queues no job")
 }
 
-// TestEraseRollbackDiscardsFences: a failure after the fence step (the
-// erasure audit insert) rolls the fence back with the erasure.
+// TestEraseRollbackDiscardsFences: a failure after the DM fence step of the
+// final transaction (the erasure audit insert) rolls the fence back with that
+// transaction. The request answers queued: the account stays disabled and the
+// job row survives for the worker.
 func TestEraseRollbackDiscardsFences(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	owner := ts.CreateTestUser(t, "erase-dmf-ro")
@@ -151,9 +174,14 @@ func TestEraseRollbackDiscardsFences(t *testing.T) {
 	})
 
 	ctx, request := erasureRequest(t, ts, service, erased, erased.Password, "")
-	require.Error(t, service.DeleteAccount(ctx, request))
+	err = service.DeleteAccount(ctx, request)
+	require.ErrorIs(t, err, users.ErrErasureQueued)
+	assert.ErrorContains(t, err, "test: refuse erasure audit", "the final transaction is what failed")
 
 	assert.Empty(t, erasureDMFences(t, ts.DB, convID))
 	assert.Equal(t, 1, participantCount(t, ts.DB, convID, erased.ID))
 	requireUserExists(t, ts, erased.ID, true)
+	disabled, queued := erasureAccountState(t, ts.DB, erased.ID)
+	assert.True(t, disabled, "the committed request keeps the account disabled")
+	assert.True(t, queued, "the job row survives for the worker")
 }

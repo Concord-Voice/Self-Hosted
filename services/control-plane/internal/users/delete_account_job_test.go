@@ -79,7 +79,7 @@ func TestErasureJobFencesInBatchesAndDeletesAccountLast(t *testing.T) {
 	err := service.finishErasureJob(context.Background(), erased, "")
 	require.ErrorIs(t, err, ErrErasureFencePending, "the account row is deleted only after the enumeration")
 
-	chunks, err := service.runErasureEnumeration(context.Background(), erased)
+	chunks, err := service.runErasureEnumeration(context.Background(), erased, nil)
 	require.NoError(t, err)
 	require.Len(t, chunks, 1)
 	_, pending = erasureProgress(t, db, erased)
@@ -146,6 +146,64 @@ func TestErasureJobResumesAfterMidJobFailure(t *testing.T) {
 	}
 }
 
+// budgetAfterChecks is a budget spent from its (checks+1)th check on, so a run
+// starts exactly checks transactions.
+func budgetAfterChecks(checks int) erasureBudget {
+	return func() bool {
+		checks--
+		return checks < 0
+	}
+}
+
+// TestErasureRequestBudgetQueuesTheJobForTheWorker: a request whose budget is
+// spent starts no further job transaction, answers ErrErasureQueued without
+// the final transaction and releases the job's lease, so the worker resumes
+// the multi-batch job at once and finishes it.
+func TestErasureRequestBudgetQueuesTheJobForTheWorker(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	owner, erased := testdb.CreateUser(t, db), testdb.CreateUser(t, db)
+	_, first := seedKeyedServer(t, db, owner, []uuid.UUID{erased}, 60)
+	_, second := seedKeyedServer(t, db, owner, []uuid.UUID{erased}, 30)
+	channels := append(first, second...)
+	service := newFencedAccountService(t, db)
+	ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
+
+	err := service.deleteAccountWithin(ctx,
+		AccountErasureRequest{Actor: loginfamilyIdentityForTest(ctx, erased), testBypassProof: true},
+		erasureBudgetUntil(time.Now().Add(-time.Second)))
+	require.ErrorIs(t, err, ErrErasureQueued)
+	require.ErrorIs(t, err, errErasureBudgetSpent)
+	require.Equal(t, 1, countUsers(t, db, erased), "the final transaction does not start")
+	disabled, reason := disabledFor(t, db, erased)
+	assert.True(t, disabled, "the request committed the job")
+	assert.Equal(t, "account_erasure", reason)
+	var released bool
+	require.NoError(t, db.QueryRow(`SELECT lease_until <= NOW() FROM account_erasure_jobs WHERE user_id = $1`,
+		erased).Scan(&released))
+	assert.True(t, released, "the request releases the job's lease")
+
+	// Checked between fence batches: the enumeration chunk, the enumeration's
+	// completion and one batch run, then the budget stops the run before the
+	// next batch and the final transaction.
+	_, err = service.runErasureJob(context.Background(), erased, "", budgetAfterChecks(3))
+	require.ErrorIs(t, err, ErrErasureQueued)
+	require.ErrorIs(t, err, errErasureBudgetSpent)
+	done, pending := erasureProgress(t, db, erased)
+	assert.Equal(t, erasureFenceBatchSize, done, "exactly one batch committed")
+	assert.Equal(t, len(channels)-erasureFenceBatchSize, pending)
+	require.Equal(t, 1, countUsers(t, db, erased), "the final transaction does not start")
+
+	assert.True(t, service.resumeOneErasureJob(context.Background()), "the worker resumes the released job at once")
+	assert.Equal(t, 0, countUsers(t, db, erased))
+	for _, channelID := range channels {
+		revoked, successor, found := channelRevocations(t, db, channelID)
+		require.True(t, found)
+		assert.Equal(t, 1, revoked)
+		assert.Equal(t, 2, successor)
+	}
+}
+
 // TestErasureJobAudienceCoversServersLeftInEarlierBatches: the final step's
 // Custom Status clear reaches the co-members of servers the job already left,
 // from the audience the request stored.
@@ -165,7 +223,7 @@ func TestErasureJobAudienceCoversServersLeftInEarlierBatches(t *testing.T) {
 	ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
 	require.NoError(t, service.enqueueAccountErasure(ctx,
 		AccountErasureRequest{Actor: loginfamilyIdentityForTest(ctx, erased), testBypassProof: true}, nil))
-	_, err = service.runErasureEnumeration(context.Background(), erased)
+	_, err = service.runErasureEnumeration(context.Background(), erased, nil)
 	require.NoError(t, err)
 	stat, err := service.runErasureFenceBatch(context.Background(), erased)
 	require.NoError(t, err)
@@ -229,7 +287,7 @@ func TestErasureEnumerationReadsMembershipsAfterTheRequest(t *testing.T) {
 	require.NoError(t, err)
 	enumerateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err = service.runErasureEnumeration(enumerateCtx, erased)
+	_, err = service.runErasureEnumeration(enumerateCtx, erased, nil)
 	require.NoError(t, err, "the enumeration runs outside the users lock")
 	require.NoError(t, holder.Rollback())
 

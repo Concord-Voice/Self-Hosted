@@ -61,7 +61,7 @@ func TestErasureJobGraphPresenceReachesServersLeftInEarlierBatches(t *testing.T)
 			ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
 			require.NoError(t, service.enqueueAccountErasure(ctx,
 				AccountErasureRequest{Actor: loginfamilyIdentityForTest(ctx, erased), testBypassProof: true}, nil))
-			_, err = service.runErasureEnumeration(context.Background(), erased)
+			_, err = service.runErasureEnumeration(context.Background(), erased, nil)
 			require.NoError(t, err)
 			stat, err := service.runErasureFenceBatch(context.Background(), erased)
 			require.NoError(t, err)

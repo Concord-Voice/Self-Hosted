@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,7 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 )
 
-// Account erasure runs as a job (migrations 000235 and 000236, spec OQ-8).
+// Account erasure runs as a job (migration 000235, spec OQ-8).
 //
 //  1. The request, in ONE transaction, checks the actor and the fresh proof,
 //     disables the account (reason account_erasure, so login and refresh
@@ -41,13 +43,18 @@ import (
 //     the stored one as its prior audience), and deletes the account row last;
 //     the delete cascades the job.
 //
-// The request runs the job before it answers. When the job has not finished,
-// the request returns ErrErasureQueued and the background worker resumes it.
+// The request runs the job for at most erasureRequestBudget before it answers.
+// When the job has not finished, the request releases the job's lease and
+// returns ErrErasureQueued, and the background worker resumes it.
 
 // ErrErasureQueued reports that the request committed the erasure job and
 // disabled the account, but the job did not finish before the request
 // returned. The worker resumes it.
 var ErrErasureQueued = errors.New("account erasure queued")
+
+// errErasureBudgetSpent stops a request's job run that spent
+// erasureRequestBudget before the job finished.
+var errErasureBudgetSpent = errors.New("erasure job: request time budget spent")
 
 // ErrErasureFencePending refuses the final erasure transaction while the job
 // has not enumerated every server or a recorded channel is not fenced.
@@ -67,19 +74,41 @@ const (
 	erasureJobLease = 5 * time.Minute
 	// ErasureWorkerInterval is how often the worker looks for a job to resume.
 	ErasureWorkerInterval = 30 * time.Second
+	// erasureRequestBudget bounds the job run an erasure request performs
+	// before it answers, below the server's 15 s write timeout (as
+	// keyDistributionDeadline bounds a key distribution request). It is
+	// checked between the job's committed transactions, never inside one.
+	erasureRequestBudget = 10 * time.Second
+	// erasureLeaseReleaseTimeout bounds the request's lease release.
+	erasureLeaseReleaseTimeout = 2 * time.Second
+	// erasureJobAlertAttempts is the worker attempt from which a job that does
+	// not finish is logged at Error: 12 leases of erasureJobLease, about an
+	// hour of retries.
+	erasureJobAlertAttempts = 12
 )
 
-// ErasureBatchStat is one committed job transaction (an enumeration chunk or a
+// erasureBudget reports whether a job run has spent its time and must start
+// no further transaction. A nil budget is unbounded (the worker).
+type erasureBudget func() bool
+
+// erasureBudgetUntil is the budget of a run that must stop at deadline.
+func erasureBudgetUntil(deadline time.Time) erasureBudget {
+	return func() bool { return !time.Now().Before(deadline) }
+}
+
+func (b erasureBudget) spent() bool { return b != nil && b() }
+
+// erasureBatchStat is one committed job transaction (an enumeration chunk or a
 // fence batch): its channel count and how long it held its locks.
-type ErasureBatchStat struct {
+type erasureBatchStat struct {
 	Channels int
 	Hold     time.Duration
 }
 
 // erasureJobStats are the committed transactions of one job run.
 type erasureJobStats struct {
-	enumerations []ErasureBatchStat
-	batches      []ErasureBatchStat
+	enumerations []erasureBatchStat
+	batches      []erasureBatchStat
 }
 
 // enqueueAccountErasure is the request-time transaction. It records no
@@ -189,16 +218,20 @@ func (s *AccountService) authorizeErasureTx(ctx context.Context, tx *sql.Tx, cre
 // RunAccountErasureJob resumes a queued erasure job: the pending fence
 // batches, then the final transaction.
 func (s *AccountService) RunAccountErasureJob(ctx context.Context, userID uuid.UUID) error {
-	_, err := s.runErasureJob(ctx, userID, "")
+	_, err := s.runErasureJob(ctx, userID, "", nil)
 	return err
 }
 
 // runErasureEnumeration records the channels of the next chunk of non-owned
-// servers until every server is recorded. A failure leaves the committed
-// chunks and the cursor in place, so a retry resumes after them.
-func (s *AccountService) runErasureEnumeration(ctx context.Context, userID uuid.UUID) ([]ErasureBatchStat, error) {
-	var stats []ErasureBatchStat
+// servers until every server is recorded, or until the budget is spent before
+// a chunk (errErasureBudgetSpent). A failure leaves the committed chunks and
+// the cursor in place, so a retry resumes after them.
+func (s *AccountService) runErasureEnumeration(ctx context.Context, userID uuid.UUID, budget erasureBudget) ([]erasureBatchStat, error) {
+	var stats []erasureBatchStat
 	for {
+		if budget.spent() {
+			return stats, errErasureBudgetSpent
+		}
 		stat, finished, err := s.enumerateErasureChunk(ctx, userID)
 		if err != nil {
 			return stats, err
@@ -214,7 +247,7 @@ func (s *AccountService) runErasureEnumeration(ctx context.Context, userID uuid.
 // in server order (at least one server). It does not take the users lock; the
 // job row lock serializes two runs of the same job. It reports finished once
 // no server is left.
-func (s *AccountService) enumerateErasureChunk(ctx context.Context, userID uuid.UUID) (stat ErasureBatchStat, finished bool, returnErr error) {
+func (s *AccountService) enumerateErasureChunk(ctx context.Context, userID uuid.UUID) (stat erasureBatchStat, finished bool, returnErr error) {
 	start := time.Now()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -231,7 +264,7 @@ func (s *AccountService) enumerateErasureChunk(ctx context.Context, userID uuid.
 		SELECT enumerated, enumerated_through FROM account_erasure_jobs
 		WHERE user_id = $1 FOR UPDATE`, userID).Scan(&enumerated, &cursor)
 	if errors.Is(err, sql.ErrNoRows) {
-		return stat, false, errors.New("erasure enumeration: job missing")
+		return stat, false, erasureJobMissingTx(ctx, tx, userID)
 	}
 	if err != nil {
 		return stat, false, fmt.Errorf("erasure enumeration: lock job: %w", err)
@@ -265,7 +298,21 @@ func (s *AccountService) enumerateErasureChunk(ctx context.Context, userID uuid.
 	if err := tx.Commit(); err != nil {
 		return stat, false, fmt.Errorf("erasure enumeration: commit: %w", err)
 	}
-	return ErasureBatchStat{Channels: recorded, Hold: time.Since(start)}, false, nil
+	return erasureBatchStat{Channels: recorded, Hold: time.Since(start)}, false, nil
+}
+
+// erasureJobMissingTx explains a missing job row. When the account row is gone
+// too, another run finished the erasure (the account delete cascades the job)
+// and it returns ErrUserNotFound; an account with no job was never queued.
+func erasureJobMissingTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID) error {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`, userID).Scan(&exists); err != nil {
+		return fmt.Errorf("erasure enumeration: check account: %w", err)
+	}
+	if !exists {
+		return ErrUserNotFound
+	}
+	return errors.New("erasure enumeration: job missing")
 }
 
 // recordErasureServerChannelsTx records a progress row for every channel of
@@ -351,6 +398,7 @@ func (s *AccountService) RunErasureWorker(ctx context.Context, interval time.Dur
 // job finished, so the worker can take the next one at once.
 func (s *AccountService) resumeOneErasureJob(ctx context.Context) bool {
 	var userID uuid.UUID
+	var attempts int
 	err := s.db.QueryRowContext(ctx, `
 		UPDATE account_erasure_jobs
 		SET lease_until = NOW() + $1 * INTERVAL '1 second', attempts = attempts + 1
@@ -361,57 +409,124 @@ func (s *AccountService) resumeOneErasureJob(ctx context.Context) bool {
 		  -- Re-checked on the newest row version, so two workers that pick
 		  -- the same job lease it once: the second updates no row.
 		  AND (lease_until IS NULL OR lease_until < NOW())
-		RETURNING user_id`, int(erasureJobLease/time.Second)).Scan(&userID)
+		RETURNING user_id, attempts`, int(erasureJobLease/time.Second)).Scan(&userID, &attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false
 	}
 	if err != nil {
 		if s.log != nil {
-			s.log.Warn("Account erasure worker could not lease a job", "failure_class", "erasure_job_lease")
+			s.log.Warn("Account erasure worker could not lease a job",
+				"failure_class", "erasure_job_lease", "error", erasureLogError(err))
 		}
 		return false
 	}
 	if err := s.RunAccountErasureJob(ctx, userID); err != nil {
-		if s.log != nil {
-			s.log.Warn("Account erasure job did not finish", "failure_class", "erasure_job")
-		}
+		s.logErasureJobFailure(err, attempts)
 		return false
 	}
 	return true
+}
+
+// logErasureJobFailure reports a job the worker could not finish. Like every
+// erasure job log it names no account. From erasureJobAlertAttempts attempts
+// it logs at Error with a stable message an operator can alert on.
+func (s *AccountService) logErasureJobFailure(err error, attempts int) {
+	if s.log == nil {
+		return
+	}
+	if attempts >= erasureJobAlertAttempts {
+		s.log.Error("Account erasure job keeps failing",
+			"failure_class", "erasure_job_stuck", "attempts", attempts, "error", erasureLogError(err))
+		return
+	}
+	s.log.Warn("Account erasure job did not finish",
+		"failure_class", "erasure_job", "attempts", attempts, "error", erasureLogError(err))
+}
+
+// erasureLogUUID matches an identifier in an error's text.
+var erasureLogUUID = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+
+// erasureLogError renders a job error for the log. It redacts every UUID, so
+// the line names no account, server or channel, joins the lines of a joined
+// error and drops control characters, so database text cannot forge a line.
+// Database errors carry their message only, never the row values.
+func erasureLogError(err error) string {
+	text := erasureLogUUID.ReplaceAllString(err.Error(), "<id>")
+	text = strings.ReplaceAll(text, "\r", "")
+	text = strings.ReplaceAll(text, "\n", "; ")
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, text)
+}
+
+// releaseErasureJobLease ends the request's lease on a job it did not finish,
+// so the worker resumes it on its next pass rather than after erasureJobLease.
+// It runs even when the request's context has ended. A failed release only
+// delays the job until the lease lapses.
+func (s *AccountService) releaseErasureJobLease(ctx context.Context, userID uuid.UUID) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), erasureLeaseReleaseTimeout)
+	defer cancel()
+	if _, err := s.db.ExecContext(releaseCtx,
+		`UPDATE account_erasure_jobs SET lease_until = NOW() WHERE user_id = $1`, userID); err != nil && s.log != nil {
+		s.log.Warn("Account erasure job lease not released",
+			"failure_class", "erasure_job_release", "error", erasureLogError(err))
+	}
 }
 
 // runErasureJob enumerates the remaining servers, runs every pending batch and
 // then the final transaction. It returns the committed transactions' stats. A
 // failure before the final commit wraps ErrErasureQueued; the final
 // transaction's own outcomes are returned as the single-transaction erasure
-// returned them.
-func (s *AccountService) runErasureJob(ctx context.Context, userID uuid.UUID, mfaCode string) (erasureJobStats, error) {
+// returned them. A step that finds the account gone found the job finished by
+// another run, and the run returns nil.
+//
+// A non-nil budget bounds the request's run. It is checked before each
+// enumeration chunk, each fence batch and the final transaction, never inside
+// one. Once it is spent, the run starts no further transaction and returns
+// ErrErasureQueued.
+func (s *AccountService) runErasureJob(ctx context.Context, userID uuid.UUID, mfaCode string, budget erasureBudget) (erasureJobStats, error) {
 	var stats erasureJobStats
-	enumerations, err := s.runErasureEnumeration(ctx, userID)
+	enumerations, err := s.runErasureEnumeration(ctx, userID, budget)
 	stats.enumerations = enumerations
 	if err != nil {
-		return stats, errors.Join(ErrErasureQueued, err)
+		return stats, queuedUnlessErased(err)
 	}
 	for {
+		if budget.spent() {
+			return stats, errors.Join(ErrErasureQueued, errErasureBudgetSpent)
+		}
 		stat, err := s.runErasureFenceBatch(ctx, userID)
 		if err != nil {
-			return stats, errors.Join(ErrErasureQueued, err)
+			return stats, queuedUnlessErased(err)
 		}
 		if stat.Channels == 0 {
 			break
 		}
 		stats.batches = append(stats.batches, stat)
 	}
+	if budget.spent() {
+		return stats, errors.Join(ErrErasureQueued, errErasureBudgetSpent)
+	}
 	err = s.finishErasureJob(ctx, userID, mfaCode)
 	switch {
 	case err == nil, errors.Is(err, presencecapture.ErrCommitUnresolved), errors.Is(err, presencecapture.ErrPostCommitDelivery):
 		return stats, err
-	case errors.Is(err, ErrUserNotFound):
-		// Another run finished the job.
-		return stats, nil
 	default:
-		return stats, errors.Join(ErrErasureQueued, err)
+		return stats, queuedUnlessErased(err)
 	}
+}
+
+// queuedUnlessErased maps a job step's failure. ErrUserNotFound means another
+// run deleted the account, so the job is finished; any other failure leaves
+// the job queued.
+func queuedUnlessErased(err error) error {
+	if errors.Is(err, ErrUserNotFound) {
+		return nil
+	}
+	return errors.Join(ErrErasureQueued, err)
 }
 
 // finishErasureJob runs the final erasure transaction with its activity and
@@ -476,7 +591,7 @@ func erasureJobStateTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID) (erasu
 // runErasureFenceBatch fences up to erasureFenceBatchSize pending channels in
 // one committed transaction and marks their rows done in it. It returns a
 // zero stat when nothing is pending.
-func (s *AccountService) runErasureFenceBatch(ctx context.Context, userID uuid.UUID) (stat ErasureBatchStat, returnErr error) {
+func (s *AccountService) runErasureFenceBatch(ctx context.Context, userID uuid.UUID) (stat erasureBatchStat, returnErr error) {
 	start := time.Now()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -515,7 +630,7 @@ func (s *AccountService) runErasureFenceBatch(ctx context.Context, userID uuid.U
 	if err := tx.Commit(); err != nil {
 		return stat, fmt.Errorf("erasure batch: commit: %w", err)
 	}
-	stat = ErasureBatchStat{Channels: len(channelIDs), Hold: time.Since(start)}
+	stat = erasureBatchStat{Channels: len(channelIDs), Hold: time.Since(start)}
 	s.deliverErasureServerFences(ctx, fences)
 	if s.channelDeleted != nil {
 		deleted, servers := appendFenceDeletedChannels(nil, nil, fences)

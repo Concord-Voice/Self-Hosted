@@ -213,7 +213,7 @@ func TestEraseConversationFenceFailuresRollBack(t *testing.T) {
 		ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
 		prepared := newFencedAccountService(t, db)
 		require.NoError(t, enqueueForTest(ctx, prepared, erased))
-		_, err := prepared.runErasureEnumeration(context.Background(), erased)
+		_, err := prepared.runErasureEnumeration(context.Background(), erased, nil)
 		require.NoError(t, err)
 
 		faulty := newFencedAccountService(t, testdb.OpenFaulty(t, failOnStatement("created_by = $1 FROM dm_conversations")))

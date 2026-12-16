@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -166,7 +167,7 @@ func TestErasureEnumerationFailuresLeaveTheJobUnfinished(t *testing.T) {
 			require.NoError(t, enqueueForTest(ctx, service, erased))
 			failErasureStatement(t, "enumerate_fail", "account_erasure_jobs", "UPDATE", tc.condition, tc.deferred)
 
-			_, err := service.runErasureEnumeration(context.Background(), erased)
+			_, err := service.runErasureEnumeration(context.Background(), erased, nil)
 
 			require.ErrorContains(t, err, tc.want)
 			var enumerated bool
@@ -189,11 +190,11 @@ func TestErasureEnumerationIsIdempotentOnceComplete(t *testing.T) {
 	ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
 	require.NoError(t, enqueueForTest(ctx, service, erased))
 
-	first, err := service.runErasureEnumeration(context.Background(), erased)
+	first, err := service.runErasureEnumeration(context.Background(), erased, nil)
 	require.NoError(t, err)
 	require.Len(t, first, 1)
 	assert.Equal(t, len(channels), first[0].Channels)
-	again, err := service.runErasureEnumeration(context.Background(), erased)
+	again, err := service.runErasureEnumeration(context.Background(), erased, nil)
 	require.NoError(t, err)
 	assert.Empty(t, again, "a completed enumeration records no further chunk")
 	_, pending := erasureProgress(t, db, erased)
@@ -220,7 +221,7 @@ func TestErasureFenceBatchFailuresRollBackTheBatch(t *testing.T) {
 			service := newFencedAccountService(t, db)
 			ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
 			require.NoError(t, enqueueForTest(ctx, service, erased))
-			_, err := service.runErasureEnumeration(context.Background(), erased)
+			_, err := service.runErasureEnumeration(context.Background(), erased, nil)
 			require.NoError(t, err)
 			failErasureStatement(t, "batch_fail", tc.table, tc.events, tc.condition, tc.deferred)
 
@@ -248,7 +249,7 @@ func TestErasureFenceBatchRefusesWithoutAFencer(t *testing.T) {
 	seedKeyedServer(t, db, owner, []uuid.UUID{erased}, 2)
 	ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
 	require.NoError(t, enqueueForTest(ctx, newFencedAccountService(t, db), erased))
-	_, err := newFencedAccountService(t, db).runErasureEnumeration(context.Background(), erased)
+	_, err := newFencedAccountService(t, db).runErasureEnumeration(context.Background(), erased, nil)
 	require.NoError(t, err)
 	unwired := NewAccountService(db, logger.New("test"))
 
@@ -295,7 +296,7 @@ func TestErasureFenceBatchAnnouncesDeletedChannelsOnce(t *testing.T) {
 	})
 	ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
 	require.NoError(t, enqueueForTest(ctx, service, erased))
-	_, err := service.runErasureEnumeration(context.Background(), erased)
+	_, err := service.runErasureEnumeration(context.Background(), erased, nil)
 	require.NoError(t, err)
 
 	stat, err := service.runErasureFenceBatch(context.Background(), erased)
@@ -339,9 +340,11 @@ func TestErasureWorkerRunsLapsedJobsUntilCancelled(t *testing.T) {
 	}
 }
 
-// A job the worker cannot finish keeps its lease and is reported by failure
-// class only; an unreachable database is reported as a lease failure. Neither
-// is fatal to a service without a logger.
+// A job the worker cannot finish keeps its lease and is reported with its
+// failure class, attempt count and redacted error, never the account; from
+// erasureJobAlertAttempts attempts it is reported at Error. An unreachable
+// database is reported as a lease failure with its error. Neither is fatal to
+// a service without a logger.
 func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 	t.Run("job did not finish", func(t *testing.T) {
 		db, cleanup := testdb.SetupTestDB(t)
@@ -359,12 +362,41 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 
 		assert.False(t, service.resumeOneErasureJob(context.Background()))
 
-		assert.Contains(t, out.String(), "erasure_job")
+		assert.Contains(t, out.String(), "level=WARN")
+		assert.Contains(t, out.String(), "Account erasure job did not finish")
+		assert.Contains(t, out.String(), "failure_class=erasure_job ")
+		assert.Contains(t, out.String(), "attempts=1")
+		assert.Contains(t, out.String(), "erasure coverage failure worker_fail", "the log carries the error")
 		assert.NotContains(t, out.String(), erased.String(), "the log names no account")
 		assert.Equal(t, 1, countUsers(t, db, erased), "the unfinished job leaves the account")
 		var leased bool
 		require.NoError(t, db.QueryRow(`SELECT lease_until > NOW() FROM account_erasure_jobs WHERE user_id = $1`, erased).Scan(&leased))
 		assert.True(t, leased, "the failed job keeps its lease so it retries after the lease")
+	})
+
+	t.Run("job keeps failing", func(t *testing.T) {
+		db, cleanup := testdb.SetupTestDB(t)
+		t.Cleanup(cleanup)
+		owner, erased := testdb.CreateUser(t, db), testdb.CreateUser(t, db)
+		seedKeyedServer(t, db, owner, []uuid.UUID{erased}, 2)
+		service := newFencedAccountService(t, db)
+		var out bytes.Buffer
+		service.log = logger.NewWithWriter(&out)
+		ctx := testdb.ActorContext(context.Background(), t, db, erased.String())
+		require.NoError(t, enqueueForTest(ctx, service, erased))
+		_, err := db.Exec(`UPDATE account_erasure_jobs SET lease_until = NOW() - INTERVAL '1 second', attempts = $2
+			WHERE user_id = $1`, erased, erasureJobAlertAttempts-1)
+		require.NoError(t, err)
+		failErasureStatement(t, "worker_stuck", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
+
+		assert.False(t, service.resumeOneErasureJob(context.Background()))
+
+		assert.Contains(t, out.String(), "level=ERROR")
+		assert.Contains(t, out.String(), "Account erasure job keeps failing")
+		assert.Contains(t, out.String(), "failure_class=erasure_job_stuck")
+		assert.Contains(t, out.String(), fmt.Sprintf("attempts=%d", erasureJobAlertAttempts))
+		assert.Contains(t, out.String(), "erasure coverage failure worker_stuck")
+		assert.NotContains(t, out.String(), erased.String(), "the log names no account")
 	})
 
 	t.Run("job did not finish without a logger", func(t *testing.T) {
@@ -393,16 +425,17 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 
 		assert.False(t, withLog.resumeOneErasureJob(context.Background()))
 		assert.Contains(t, out.String(), "erasure_job_lease")
+		assert.Contains(t, out.String(), "database is closed", "the log carries the lease error")
 
 		withoutLog := NewAccountService(closed, nil)
 		assert.NotPanics(t, func() { assert.False(t, withoutLog.resumeOneErasureJob(context.Background())) })
 	})
 }
 
-// Running the job again after the erasure committed finds no job row (the
-// account delete cascaded it), which is a queued failure the worker drops,
-// never a silent success.
-func TestErasureJobRerunAfterErasureReportsAMissingJob(t *testing.T) {
+// Running the job again after the erasure committed (a run racing the one
+// that finished it) finds the account gone and reports the job finished: the
+// enumeration finds no job and no account, and a fence batch no account.
+func TestErasureJobRerunAfterErasureFindsItFinished(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	t.Cleanup(cleanup)
 	erased := testdb.CreateUser(t, db)
@@ -412,7 +445,21 @@ func TestErasureJobRerunAfterErasureReportsAMissingJob(t *testing.T) {
 	require.NoError(t, service.RunAccountErasureJob(context.Background(), erased))
 	require.Zero(t, countUsers(t, db, erased))
 
-	err := service.RunAccountErasureJob(context.Background(), erased)
-	require.ErrorIs(t, err, ErrErasureQueued)
-	assert.ErrorContains(t, err, "job missing")
+	require.NoError(t, service.RunAccountErasureJob(context.Background(), erased))
+
+	_, err := service.runErasureFenceBatch(context.Background(), erased)
+	require.ErrorIs(t, err, ErrUserNotFound, "the batch step finds the account gone")
+	assert.NoError(t, queuedUnlessErased(err), "the job treats a gone account as finished")
+	assert.ErrorIs(t, queuedUnlessErased(errors.New("batch failed")), ErrErasureQueued)
+}
+
+// The worker's error text names no identifier and cannot break the log line.
+func TestErasureLogErrorRedactsIdentifiersAndLineBreaks(t *testing.T) {
+	id := uuid.New()
+	err := errors.Join(fmt.Errorf("erasure batch: server %s", id), errors.New("pq: failed\r\nforged=line\x1b"))
+
+	text := erasureLogError(err)
+
+	assert.Equal(t, "erasure batch: server <id>; pq: failed; forged=line", text)
+	assert.NotContains(t, text, id.String())
 }
