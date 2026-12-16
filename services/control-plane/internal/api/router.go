@@ -491,7 +491,8 @@ func graphPresenceWiringComplete(c graphPresenceConsumers) bool {
 		c.dm.HasActivePlanRail() &&
 		c.servers.HasActivePlanRail() &&
 		c.erasure.HasActivePlanDrain() &&
-		c.erasure.AudienceFenceWired()
+		c.erasure.AudienceFenceWired() &&
+		c.erasure.HasChannelKeyFencer()
 }
 
 // graphPresenceConsumers groups the seven consumers the boot guard interrogates.
@@ -1417,6 +1418,9 @@ func NewRouter(
 	// the same reason the guard below runs here: accountService does not exist
 	// until buildPrivacyHandler returns on the line above.
 	accountService.SetActivePlanRail(activePlanRail)
+	// Account erasure fences every non-owned server's channel keys through the
+	// same authority coordinator member removal uses; the boot guard asserts it.
+	accountService.SetChannelKeyFencer(rbacHandler)
 
 	// Durable erasure wiring: Tier-1 wakes its worker and Tier-2 goes only to
 	// the existing purge queue.
@@ -1490,6 +1494,10 @@ func NewRouter(
 		accountService.SetErasedSeatNotifier(erasedSeatNotifier(billingSvc))
 		friendsHandler.SetSeatPairNotifier(billingSvc.OnPairChanged)
 	}
+	// Account erasure jobs the request could not finish (migration 000235).
+	// Started after the last erasure setter above, so a resumed job runs with
+	// the same wiring as the request's own run.
+	go accountService.RunErasureWorker(lifecycleCtx, users.ErasureWorkerInterval)
 	redemptionHandler := buildRedemptionHandler(db, entCache, redemptionEntNotifier, billingSvc, cfg, log)
 
 	// DM-block convergence is pure SQL and must run on every Block-serving

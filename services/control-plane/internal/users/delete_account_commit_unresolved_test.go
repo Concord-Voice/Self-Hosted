@@ -167,6 +167,9 @@ func TestDeleteAccountCommitUnresolvedPreservesPrivacyOutputButGatesMedia(t *tes
 
 			drain := &stubActivePlanDrain{drainedCategories: []presence.Category{presence.CategoryPrivateCall}}
 			service := newAccountServiceWithDrain(t, db, drain)
+			// The erased account is a member of a server it does not own, so
+			// the erasure needs the channel key fencer.
+			service.SetChannelKeyFencer(newFencedAccountService(t, db).channelKeyFencer)
 			service.SetGraphPresenceCapture(&commitUnresolvedCapture{commit: tc.commit})
 			publisher, erasureClears := observeErasureClear(t, erased)
 			service.SetNATS(publisher)

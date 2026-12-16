@@ -124,7 +124,10 @@ func seedIncompleteChatsOfCompleteVoice(t *testing.T, db *sql.DB, owner, member 
 	serverID := uuid.New()
 	_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'erasure-lock-parents', $2)`, serverID, owner)
 	require.NoError(t, err)
-	_, err = db.Exec(`INSERT INTO server_members (server_id, user_id) VALUES ($1, $2), ($1, $3)`, serverID, owner, member)
+	// The member holds the incomplete channels but is not a server member: a
+	// member of a server it does not own is fenced first, and the fence would
+	// take the channel lock this test pins to the final transaction.
+	_, err = db.Exec(`INSERT INTO server_members (server_id, user_id) VALUES ($1, $2)`, serverID, owner)
 	require.NoError(t, err)
 	for i := range voices {
 		_, err = db.Exec(`
@@ -165,7 +168,10 @@ func seedIncompleteVoiceChat(t *testing.T, db *sql.DB, owner, member, voiceID, c
 	serverID := uuid.New()
 	_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'erasure-lock-order', $2)`, serverID, owner)
 	require.NoError(t, err)
-	_, err = db.Exec(`INSERT INTO server_members (server_id, user_id) VALUES ($1, $2), ($1, $3)`, serverID, owner, member)
+	// The member holds the incomplete channels but is not a server member: a
+	// member of a server it does not own is fenced first, and the fence would
+	// take the channel lock this test pins to the final transaction.
+	_, err = db.Exec(`INSERT INTO server_members (server_id, user_id) VALUES ($1, $2)`, serverID, owner)
 	require.NoError(t, err)
 	_, err = testdb.ExecReplica(testdb.AdminDB(t), `
 		INSERT INTO channels (id, server_id, name, type, linked_voice_channel_id)
