@@ -3,6 +3,7 @@ package entitlements_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -169,30 +170,35 @@ func TestServerCache_GetServerTiers_RedisErrorFailsClosedToGroundspeed(t *testin
 	}, got)
 }
 
-type failServerPipelineHook struct{ err error }
+// failServerFillHook fails the generation-checked fill script (the only
+// command that names a value key alongside its generation key).
+type failServerFillHook struct{ err error }
 
-func (failServerPipelineHook) DialHook(next redis.DialHook) redis.DialHook { return next }
-func (failServerPipelineHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
-	return next
-}
-func (h failServerPipelineHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return func(ctx context.Context, cmds []redis.Cmder) error {
-		for _, cmd := range cmds {
-			if cmd.Name() == "set" {
-				return h.err
+func (failServerFillHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h failServerFillHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if name := cmd.Name(); name == "eval" || name == "evalsha" {
+			for _, arg := range cmd.Args() {
+				if s, ok := arg.(string); ok && strings.HasPrefix(s, "ent:server:") {
+					cmd.SetErr(h.err)
+					return h.err
+				}
 			}
 		}
-		return next(ctx, cmds)
+		return next(ctx, cmd)
 	}
 }
+func (failServerFillHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
 
-func TestServerCache_GetServerTiers_PipelineSetFailureStillReturnsResolvedTiers(t *testing.T) {
+func TestServerCache_GetServerTiers_FillFailureStillReturnsResolvedTiers(t *testing.T) {
 	mr := miniredis.RunT(t)
 	require.NoError(t, mr.Set("ent:server:srv-hit", entitlements.TierMach2))
 
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
-	client.AddHook(failServerPipelineHook{err: errors.New("injected pipeline failure")})
+	client.AddHook(failServerFillHook{err: errors.New("injected fill failure")})
 
 	cache := entitlements.NewServerCache(client, nil)
 	ctx := context.Background()

@@ -28175,8 +28175,8 @@ components:
       properties:
         masked_destination:
           type: string
-          pattern: '^\+\*{4,11}\d{4}$'
-          description: Server-masked E.164 destination for the currently eligible phone factor.
+          pattern: '^\+\*{7}\d{4}$'
+          description: Server-masked E.164 destination for the currently eligible phone factor. Fixed width, so only the last four digits show and never the number's length.
         routes:
           type: array
           minItems: 1
