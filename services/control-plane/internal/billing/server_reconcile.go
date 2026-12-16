@@ -368,22 +368,34 @@ func (s *Service) pushServerTier(ctx context.Context, subID string, serverID uui
 	// so a retry is what delivers the event a failed invalidation held back.
 	// ponytail: fixed attempts inside the notify budget; a durable outbox is the
 	// upgrade if a whole budget of failures ever matters.
-	var err error
-	for attempt := range serverTierPushAttempts {
-		if attempt > 0 {
-			select {
-			case <-notifyCtx.Done():
-			case <-time.After(time.Duration(attempt) * serverTierPushBackoff):
-			}
-		}
-		if err = s.ServerChanger.OnServerTierChange(notifyCtx, serverID, before, after); err == nil || notifyCtx.Err() != nil {
-			break
-		}
-	}
+	err := retryTierPush(notifyCtx, func(ctx context.Context) error {
+		return s.ServerChanger.OnServerTierChange(ctx, serverID, before, after)
+	})
 	if err != nil {
 		s.Log.Error("billing: server tier change push failed after reconcile",
 			logKeySubID, subID, "server_id", serverID.String(), logKeyErrorClass, errorClass(err), logKeyStage, stageTierPush)
 	}
+}
+
+// retryTierPush calls push up to serverTierPushAttempts times with a growing
+// backoff. It starts no attempt once ctx is done, even mid-backoff: the push
+// detaches its own cancellation, so a late attempt would overrun the budget
+// while Reconcile still holds its connection and lock.
+func retryTierPush(ctx context.Context, push func(context.Context) error) error {
+	var err error
+	for attempt := range serverTierPushAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(time.Duration(attempt) * serverTierPushBackoff):
+			}
+		}
+		if err = push(ctx); err == nil || ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
 }
 
 const (
