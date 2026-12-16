@@ -83,6 +83,7 @@ govulncheck:
 osv:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'scripts/ci/verify-osv-inventory.py'
   - 'scripts/ci/test_verify_osv_inventory.py'
   - '.github/scripts/verify-pr-scan-results.py'
@@ -186,6 +187,7 @@ sonar_desktop:
 sonar_control_plane:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'scripts/ci/start-control-plane-services.sh'
   - 'services/control-plane/**'
   - 'scripts/test-tools/nats-server.sh'
@@ -198,6 +200,7 @@ sonar_control_plane:
 sonar_media_plane:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'services/media-plane/**'
   - 'scripts/test-tools/nats-server.sh'
   - 'services/control-plane/internal/voicecommand/testdata/**'
@@ -220,6 +223,7 @@ sonar_admin:
 selfhost_guard:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - '.github/ci/scan-relevance.yml'
   - '.github/scripts/ci-scan-relevance.mjs'
   # Shared application paths run in their SaaS build/test lanes. Keep this
@@ -245,6 +249,7 @@ selfhost_guard:
 services:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'scripts/ci/start-control-plane-services.sh'
   - 'services/**'
   - 'client/admin/**'
@@ -271,6 +276,7 @@ desktop:
 control_plane:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'scripts/ci/start-control-plane-services.sh'
   - 'services/control-plane/**'
   - 'scripts/authority-vectors/**'
@@ -280,6 +286,7 @@ control_plane:
 media_plane:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'services/media-plane/**'
 media_plane_tests:
   - 'services/media-plane/**'
@@ -295,6 +302,7 @@ admin:
 production_docker:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'services/**'
   - 'client/admin/**'
   - 'infrastructure/docker/**'
@@ -315,6 +323,7 @@ go_lint:
 dev_stack:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'services/**'
   - 'docker-compose.yml'
   - 'docker-compose.dev.yml'
@@ -377,6 +386,7 @@ deployment:
 selfhost:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - '.github/ci/scan-relevance.yml'
   - '.github/scripts/ci-scan-relevance.mjs'
   # Application code is exercised by the shared SaaS build/test lanes. Reserve
@@ -536,6 +546,7 @@ workflow_lint:
   - '**/*[Dd][Oo][Cc][Kk][Ee][Rr][Ff][Ii][Ll][Ee]*/**'
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'scripts/ci/start-control-plane-services.sh'
   - 'scripts/tests/test-runner-docker-engine.py'
   - 'scripts/test-tools/nats-server.sh'
