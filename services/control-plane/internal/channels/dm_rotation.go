@@ -212,12 +212,6 @@ func (h *Handler) dmRotationAuthority(convID, userID string) (bool, error) {
 	return dmRotationAuthorityQuery(context.Background(), h.db, convID, userID)
 }
 
-// dmRotationAuthorityTx is dmRotationAuthority read on tx, against the rows
-// the distribution transaction holds locked.
-func dmRotationAuthorityTx(ctx context.Context, tx *sql.Tx, convID, userID string) (bool, error) {
-	return dmRotationAuthorityQuery(ctx, tx, convID, userID)
-}
-
 func dmRotationAuthorityQuery(ctx context.Context, q dmKeyVersionQueryRower, convID, userID string) (bool, error) {
 	var isGroup, isCreator bool
 	var role sql.NullString
@@ -275,11 +269,6 @@ type dmRotationBudgetExhaustedError struct{ retryAfter time.Duration }
 func (e *dmRotationBudgetExhaustedError) Error() string { return errDMRotationBudgetExhausted.Error() }
 func (e *dmRotationBudgetExhaustedError) Is(target error) bool {
 	return target == errDMRotationBudgetExhausted
-}
-
-// allowsUnfencedRotation reports whether the reservation holds a slot.
-func (r dmRotationBudgetReservation) allowsUnfencedRotation() bool {
-	return r.status == dmRotationBudgetReserved
 }
 
 // unfencedRotationErr is nil for a held slot, the exhausted error for a spent

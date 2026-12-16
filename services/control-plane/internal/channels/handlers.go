@@ -5347,7 +5347,8 @@ func admitDMUnfencedRotationTx(ctx context.Context, tx *sql.Tx, batch dmDistribu
 	if fenced {
 		return false, nil
 	}
-	allowed, err := dmRotationAuthorityTx(ctx, tx, batch.conversationID, batch.actorID)
+	// Read on tx, against the rows the distribution transaction holds locked.
+	allowed, err := dmRotationAuthorityQuery(ctx, tx, batch.conversationID, batch.actorID)
 	if err != nil {
 		return false, err
 	}

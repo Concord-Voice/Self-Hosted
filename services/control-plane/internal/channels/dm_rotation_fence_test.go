@@ -39,7 +39,7 @@ func TestReserveDMRotateBudget_MissingKeyReservesAndArmsWindow(t *testing.T) {
 	h, client, key := budgetTestHandler(t)
 	r := h.reserveDMRotateBudget(context.Background(), key)
 	assert.Equal(t, dmRotationBudgetReserved, r.status)
-	assert.True(t, r.allowsUnfencedRotation())
+	assert.NoError(t, r.unfencedRotationErr())
 	assert.Equal(t, 1, budgetCount(t, client, key))
 	ttl, err := client.TTL(context.Background(), key).Result()
 	require.NoError(t, err)
@@ -59,7 +59,7 @@ func TestReserveDMRotateBudget_ExhaustedLeavesCount(t *testing.T) {
 	require.NoError(t, client.Set(context.Background(), key, dmRotateLimit, time.Hour).Err())
 	r := h.reserveDMRotateBudget(context.Background(), key)
 	assert.Equal(t, dmRotationBudgetExhausted, r.status)
-	assert.False(t, r.allowsUnfencedRotation())
+	assert.ErrorIs(t, r.unfencedRotationErr(), errDMRotationBudgetExhausted)
 	assert.Greater(t, r.retryAfter, time.Duration(0))
 	assert.Equal(t, dmRotateLimit, budgetCount(t, client, key))
 }
@@ -146,7 +146,7 @@ func TestReserveDMRotateBudget_UnavailableRedis(t *testing.T) {
 	h := &Handler{redis: closed, log: logger.New("test")}
 	r := h.reserveDMRotateBudget(context.Background(), "ratelimit:dm_rotate:"+uuid.NewString())
 	assert.Equal(t, dmRotationBudgetUnavailable, r.status)
-	assert.False(t, r.allowsUnfencedRotation())
+	assert.ErrorIs(t, r.unfencedRotationErr(), errDMRotationBudgetUnavailable)
 
 	nilClient := &Handler{log: logger.New("test")}
 	r = nilClient.reserveDMRotateBudget(context.Background(), "ratelimit:dm_rotate:"+uuid.NewString())
@@ -262,6 +262,5 @@ func TestDMRotationErrorsMapToStatus(t *testing.T) {
 func TestReserveDMRotateBudget_ZeroValueFailsClosed(t *testing.T) {
 	var r dmRotationBudgetReservation
 	assert.Equal(t, dmRotationBudgetNotReserved, r.status)
-	assert.False(t, r.allowsUnfencedRotation())
 	assert.ErrorIs(t, r.unfencedRotationErr(), errDMRotationBudgetUnavailable)
 }
