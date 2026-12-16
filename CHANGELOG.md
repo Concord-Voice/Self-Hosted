@@ -51,6 +51,7 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 - **Roles:** Creating or updating a role now refuses permission bits that have no meaning yet (`400`), and migration `000231` clears any such bit already stored, so a role can never hold a permission before it exists.
 - **Phone MFA:** The masked phone number always shows seven masking characters and the last four digits, so it no longer reveals how long the number is.
 - **Self-host:** `concord-selfhost authority init` and `upgrade` no longer grant `enroll_existing` in the authority's delegation scope, which moves accounts made before the authority onto an account root. A later release grants it once the client-side safeguards it needs ship. `authority renew` now drops any scope value that the release no longer grants and never adds one. If you set up an authority on 0.4.x, run `concord-selfhost authority renew` once to remove the op.
+- **Self-host:** **BREAKING** The account-key authority's TLS link now requires the hybrid `SecP384r1MLKEM1024` key exchange group, with no classical fallback, so an authority peer that cannot negotiate it is refused.
 
 ### Fixed
 
