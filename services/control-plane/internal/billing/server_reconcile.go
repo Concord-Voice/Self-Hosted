@@ -192,6 +192,20 @@ func probeAndLockTargetServerTx(ctx context.Context, tx *sql.Tx, sub *stripe.Sub
 	return candidateID, targetID, serverDeleted, nil
 }
 
+// mergeInto lets the stored row win: a detached row stays detached, a stored
+// server stands when the event names none, and a stored payer is kept.
+func (e storedServerSub) mergeInto(candidate, target uuid.NullUUID, deleted bool, payer uuid.NullUUID) (uuid.NullUUID, bool, uuid.NullUUID) {
+	if !e.serverID.Valid {
+		target, deleted = uuid.NullUUID{}, true
+	} else if !candidate.Valid {
+		target, deleted = e.serverID, false
+	}
+	if e.payerID.Valid {
+		payer = e.payerID
+	}
+	return target, deleted, payer
+}
+
 func lockExistingServerSubTx(ctx context.Context, tx *sql.Tx, subID string) (storedServerSub, bool, error) {
 	var existing storedServerSub
 	err := tx.QueryRowContext(ctx, selectServerSubByStripeIDSQL, subID).Scan(
@@ -282,16 +296,7 @@ func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, s
 		return reconcileOutcome{}, err
 	}
 	if foundExisting {
-		if !existing.serverID.Valid {
-			targetServerID = uuid.NullUUID{}
-			serverDeleted = true
-		} else if !candidateServerID.Valid {
-			targetServerID = existing.serverID
-			serverDeleted = false
-		}
-		if existing.payerID.Valid {
-			payerNullUUID = existing.payerID
-		}
+		targetServerID, serverDeleted, payerNullUUID = existing.mergeInto(candidateServerID, targetServerID, serverDeleted, payerNullUUID)
 	}
 
 	out := reconcileOutcome{isServer: true, statusBefore: existing.status, statusAfter: status}
