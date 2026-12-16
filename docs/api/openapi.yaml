@@ -6812,8 +6812,12 @@ paths:
         conversation only the creator or an admin-role participant may rotate. key_fingerprint is
         accepted and ignored for DM contexts.
 
-        Rate limit: 10 committed rotations per 24 hours per conversation (a refused request does
-        not spend the budget) and 5 requests per minute per user.
+        Rate limit: 10 committed unfenced rotations per 24 hours per conversation, shared with
+        successor claims through `POST /e2ee/keys/{context_id}` (a refused request does not spend
+        the budget), and 5 requests per minute per user. A fenced successor (one a
+        `dm_key_revocations` row already names, such as after a member departure) is exempt and
+        never spends it. When the budget cannot be reserved, an unfenced rotation is refused with
+        503 (`Key rotation is temporarily unavailable`).
 
         '
       operationId: rotateDMKey
@@ -7858,6 +7862,17 @@ paths:
         carries 40 requests per minute per conversation, so several participants
         cannot sum their individual budgets against one conversation.
 
+        DM successor claims: a `key_version` one above the conversation''s current
+        epoch claims its successor. A fenced successor (one a `dm_key_revocations`
+        row already names, such as after a member departure) may be completed by any
+        participant holding the current epoch, with no rotation budget. Any other
+        successor of an established epoch is an unfenced rotation: in a group only
+        the creator or an admin may claim it (403 otherwise), and it spends the
+        per-conversation rotation budget shared with
+        `POST /dm/conversations/{id}/rotate-key` (429 with `Retry-After` when spent,
+        503 when the budget cannot be reserved). Completeness counts only participants
+        that have an encryption key.
+
         '
       security:
       - BearerAuth: []
@@ -8098,9 +8113,10 @@ paths:
       tags:
       - E2EE
       summary: Validate key epochs
-      description: 'Validate the client''s cached channel key versions (epochs). Returns
-        matching channel revocations and submitted IDs whose local access should be purged.
-        `epochs` accepts at most 500 entries, and the
+      description: 'Validate the client''s cached channel and DM conversation key versions
+        (epochs). Returns matching channel revocations, submitted channel IDs whose local
+        access should be purged, and matching DM revocations. At least one of `epochs`
+        and `dm_epochs` must be sent. Each map accepts at most 500 entries, and the
         request body must not exceed 32 KiB.
 
         Rate limit: 60 requests per minute (user-based).
@@ -8114,8 +8130,7 @@ paths:
           application/json:
             schema:
               type: object
-              required:
-              - epochs
+              minProperties: 1
               properties:
                 epochs:
                   type: object
@@ -8123,6 +8138,12 @@ paths:
                   additionalProperties:
                     type: integer
                   description: Map of channel_id → key_version. Malformed cached IDs and nonpositive epochs are skipped; UUID aliases are validated once at the oldest positive cached epoch and returned canonically.
+                dm_epochs:
+                  type: object
+                  maxProperties: 500
+                  additionalProperties:
+                    type: integer
+                  description: Map of DM conversation_id → key_version, with the same canonicalization as `epochs`. A conversation the caller does not participate in, or an unknown ID, is omitted from the response and never reported in `access_lost`.
       responses:
         '200':
           description: Epoch validation results
@@ -8151,9 +8172,24 @@ paths:
                     items:
                       type: string
                       format: uuid
+                  dm_revocations:
+                    type: array
+                    description: Revoked DM epochs for conversations the caller participates in. Same item shape as `revocations`, with `channel_id` holding the conversation ID. `successor_epoch` is the conversation's newest issued epoch, so a fence whose successor is not minted yet names it.
+                    items:
+                      type: object
+                      properties:
+                        channel_id:
+                          type: string
+                          format: uuid
+                        revoked_epoch:
+                          type: integer
+                        successor_epoch:
+                          type: integer
+                        reason:
+                          type: string
         '400':
-          description: Invalid request body. If `epochs` exceeds 500 entries, the error is `Too many
-            epochs`.
+          description: Invalid request body, including a body with neither `epochs` nor `dm_epochs`.
+            If either map exceeds 500 entries, the error is `Too many epochs`.
           content:
             application/json:
               schema:
@@ -14891,7 +14927,11 @@ paths:
         link valid for 15 minutes and returns 202; retry with its request ID
         and token to erase.
         The confirmation is bound to the login family, credential epoch, and
-        owned-server set. Rate limit: 3 requests per 24 hours (user-based).
+        owned-server set. In the same transaction the account leaves every
+        server it belongs to but does not own, and each such server's channel
+        key epochs advance; the request is refused with 500, and nothing is
+        erased, when the server cannot fence those keys.
+        Rate limit: 3 requests per 24 hours (user-based).
       security:
       - BearerAuth: []
       requestBody:
@@ -14941,23 +14981,38 @@ paths:
         '204':
           description: Account erased
         '202':
-          description: Email confirmation sent; account remains present
+          description: >-
+            Accepted, not finished. Either an email confirmation was sent and
+            the account remains present (email_confirmation_required), or the
+            erasure job is queued (erasure_in_progress): the account is
+            disabled and its access tokens revoked now, and a background
+            worker deletes it when the remaining channel key fences and the
+            final step complete. Completion is observed when the account no
+            longer exists.
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: false
-                required: [status, request_id, expires_in]
-                properties:
-                  status:
-                    type: string
-                    enum: [email_confirmation_required]
-                  request_id:
-                    type: string
-                    format: uuid
-                  expires_in:
-                    type: integer
-                    description: Confirmation lifetime in seconds.
+                oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [status, request_id, expires_in]
+                    properties:
+                      status:
+                        type: string
+                        enum: [email_confirmation_required]
+                      request_id:
+                        type: string
+                        format: uuid
+                      expires_in:
+                        type: integer
+                        description: Confirmation lifetime in seconds.
+                  - type: object
+                    additionalProperties: false
+                    required: [status]
+                    properties:
+                      status:
+                        type: string
+                        enum: [erasure_in_progress]
         '400':
           description: Malformed body, unsupported field, or invalid owned-server acknowledgement
           content:
@@ -14996,7 +15051,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '500':
-          description: Account erasure failed or its commit outcome could not be confirmed; do not assume the account remains present
+          description: >-
+            Account erasure failed or its commit outcome could not be confirmed;
+            do not assume the account remains present. Also returned, with the
+            account unchanged, when the account belongs to a server it does not
+            own and the server channel key fence is unavailable.
           content:
             application/json:
               schema:

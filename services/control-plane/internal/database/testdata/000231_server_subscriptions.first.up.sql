@@ -1,6 +1,6 @@
 -- Test fixture: the first version of migration 000231 as merged, before it
 -- gained the code-row CHECK and the roles strip. A database that applied it
--- relies on 000235 for both. Never edit; never run outside tests.
+-- relies on 000236 for both. Never edit; never run outside tests.
 
 -- 000231_server_subscriptions.up.sql
 -- Mach server-boost subscriptions (issue #1556, Slice 1).

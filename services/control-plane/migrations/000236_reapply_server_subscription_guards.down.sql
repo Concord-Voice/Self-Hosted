@@ -1,4 +1,4 @@
--- 000235_reapply_server_subscription_guards.down.sql
+-- 000236_reapply_server_subscription_guards.down.sql
 -- Drops the code-row CHECK. Where the edited 000231 created it, 000231's own
 -- down drops the whole table next anyway.
 --

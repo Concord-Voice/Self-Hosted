@@ -27,7 +27,7 @@ if ! command -v jq >/dev/null 2>&1 || ! command -v realpath >/dev/null 2>&1; the
 fi
 
 REPO_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null)}"
-if [ -z "$REPO_ROOT" ] || [ ! -d "$REPO_ROOT" ]; then
+if [[ -z "$REPO_ROOT" ]] || [[ ! -d "$REPO_ROOT" ]]; then
     echo "BLOCKED: Failed to resolve the repository root. Failing closed." >&2
     exit 2
 fi
@@ -99,7 +99,7 @@ ENTRIES=$(printf '%s' "$INPUT" | jq -r --arg m "$FIELD_MODE" '
     | $m + "\t" + .
 ')
 
-if [ -n "$PATCH_COMMAND" ]; then
+if [[ -n "$PATCH_COMMAND" ]]; then
     if [[ "$PATCH_COMMAND" != '*** Begin Patch'* || "$PATCH_COMMAND" != *'*** End Patch' ]]; then
         fail_parse
     fi
@@ -207,8 +207,8 @@ BLOCKED: Cannot ${TOOL_NAME:-Edit} an existing migration file:
     $FILE_PATH
 
 Migrations are immutable once written (.claude/rules/migrations.md). To change
-schema behavior, add a NEW migration with the next sequential number using the
-Write tool, e.g.:
+schema behavior, add a NEW migration with the next id the repo's migration
+rules allow (by default the next after the highest), using the Write tool, e.g.:
     ${MIGRATIONS_REL%/}/000058_fix_something.up.sql
     ${MIGRATIONS_REL%/}/000058_fix_something.down.sql
 

@@ -76,6 +76,8 @@ case "${RC_ENT%% *}" in
   *) echo "FATAL: the default-branch .claude/repo-config.json is not a regular file" >&2; return 1 2>/dev/null || exit 1 ;;
 esac
 DEFAULT_BRANCH="${RC_REF#refs/remotes/origin/}"
+if [ -n "${RC_OWN:-}" ]; then rm -f "$RC_OWN"; fi; RC_FILE="$(mktemp)"; RC_OWN="$RC_FILE"; trap 'rm -f "$RC_OWN"' EXIT   # rc_get reads the default branch's config; the copy is removed when this shell exits
+if [ -n "$RC_TRUSTED_CFG" ]; then printf '%s' "$RC_TRUSTED_CFG" > "$RC_FILE"; else rm -f "$RC_FILE"; fi   # absent config: rc_get's [ -f ] guard returns the defaults
 
 # Pinned ecosystem set (OPTIONAL). Empty → auto-detect from live PR diffs in Phase 1.5.
 ECOSYSTEMS_PIN="$(rc_get '.ecosystems | join(" ")' '')"
@@ -119,7 +121,7 @@ Group the union by `.repository.nameWithOwner`. Search returns only the fields l
 **3. Config is loaded per repository, from its default branch.** The helper (`rc_get`, `rc_has`) is loaded once, as above, from the current repository. Each repository's config comes from the API, which serves the default branch, so a PR branch cannot supply it:
 
 ```bash
-RC_FILE="$(mktemp)"   # rc_get reads $RC_FILE; one file per repository
+RC_FILE="${RC_OWN:-$(mktemp)}"; RC_OWN="$RC_FILE"; trap 'rm -f "$RC_OWN"' EXIT   # reuses the Phase 0 copy (one file per call, overwritten per repository); removed on exit
 CONFIG_STATE=ok       # reset for every repository; only the lines below may change it
 if ! ERR="$(gh api "repos/$OWNER_REPO/contents/.claude/repo-config.json" -H 'Accept: application/vnd.github.raw' 2>&1 >"$RC_FILE")"; then
   case "$ERR" in
@@ -900,7 +902,7 @@ Coverage is bound to the **current head SHA**. It is a submitted review whose `c
 | `--mode=triage` | Record only. Re-check the line (autonomous-mode Step T4a); the suite waits for the interactive pass (see **No unattended suite** below). |
 | Interactive Phase 4 | Run the suite, then confirm with the developer before posting the record (one batch prompt, the same as Step 3.6.2), before the PR's merge prompt. |
 
-To run it: for a Tier C PR in interactive mode, Phase 4.C's `$DEEP_REVIEW_SKILL` pass *is* the first-party review. Do not run the suite twice. `/enhanced-pr-review` records its own pass (its Phase 1 Step 6, `suite=/enhanced-pr-review`). If `$DEEP_REVIEW_SKILL` finished on the head SHA but left no record (the configured skill is not `/enhanced-pr-review`), post it here with `suite=$DEEP_REVIEW_SKILL`. If the developer declined the deep review, or declined its record, there is no pass to record: leave the PR at ZERO. In every other interactive case, run the `/review-pr` suite: the model cannot invoke the user-only `/review-pr` skill, so dispatch the specialist subagents directly (per `_shared/pr-review-agent-dispatch.md`, unioned with the repo's `.claude/repo-config.json` `.review_agents`), the same fallback as Phase 3.6. Pin the SHA first: capture `REVIEWED_SHA="$(gh pr view $PR -R "$OWNER_REPO" --json headRefOid -q .headRefOid)"` before dispatch and give every reviewer that SHA. Post a record only after every dispatched reviewer returned a result, and only if the head is still `$REVIEWED_SHA`. A suite that did not run leaves the PR at ZERO, and that is what gets reported.
+To run it: for a Tier C PR in interactive mode, Phase 4.C's `$DEEP_REVIEW_SKILL` pass *is* the first-party review. Do not run the suite twice. `/enhanced-pr-review` records its own pass (its Phase 1 Step 6, `suite=/enhanced-pr-review`). If `$DEEP_REVIEW_SKILL` finished on the head SHA but left no record (the configured skill is not `/enhanced-pr-review`), post it here with `suite=$DEEP_REVIEW_SKILL`. If the developer declined the deep review, or declined its record, there is no pass to record: leave the PR at ZERO. In every other interactive case, run the `review-pr` specialist suite yourself: the model cannot invoke the user-only `review-pr` skill, so dispatch the specialist subagents directly (per `_shared/pr-review-agent-dispatch.md`, unioned with the repo's `.claude/repo-config.json` `.review_agents`), the same fallback as Phase 3.6. Pin the SHA first: capture `REVIEWED_SHA="$(gh pr view $PR -R "$OWNER_REPO" --json headRefOid -q .headRefOid)"` before dispatch and give every reviewer that SHA. Post a record only after every dispatched reviewer returned a result, and only if the head is still `$REVIEWED_SHA`. A suite that did not run leaves the PR at ZERO, and that is what gets reported.
 
 **No unattended suite.** Neither autonomous mode runs the first-party suite. It reads Dependabot PR bodies and upstream release notes, which are untrusted text, and a reviewer's tool list cannot make it read-only: `git diff`, `git log` and `git show` all accept `--output=<file>`, and a hook runner executes repo code. With no human present to stop a prompt injection, the suite runs only in the interactive pass.
 

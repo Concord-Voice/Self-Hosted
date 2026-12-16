@@ -1,4 +1,4 @@
--- 000235_reapply_server_subscription_guards.up.sql
+-- 000236_reapply_server_subscription_guards.up.sql
 -- 000231 gained two statements after its first version merged: the CHECK
 -- server_subscriptions_code_no_stripe_ids_check and the roles.permissions
 -- strip. golang-migrate records only a version number, so a database that
@@ -30,7 +30,7 @@ BEGIN
        AND (stripe_subscription_id IS NOT NULL OR stripe_customer_id IS NOT NULL);
     IF offending <> 0 THEN
         RAISE EXCEPTION
-            '000235: % code server_subscriptions row(s) carry a Stripe id', offending
+            '000236: % code server_subscriptions row(s) carry a Stripe id', offending
             USING ERRCODE = 'check_violation';
     END IF;
     ALTER TABLE server_subscriptions
@@ -47,7 +47,7 @@ END $$;
 -- and 62) and clear bits 31-32 and 37-61. Bit 36 (manage_subscription) is
 -- kept: it is live once 000231 ran, and this strip cannot tell a real grant
 -- from a stray bit. The mask is pinned by
--- TestMigration000235_StripMaskIsDefinedPermissions.
+-- TestMigration000236_StripMaskIsDefinedPermissions.
 LOCK TABLE roles IN SHARE ROW EXCLUSIVE MODE;
 DO $$
 DECLARE
@@ -57,5 +57,5 @@ BEGIN
        SET permissions = permissions & 4611686149423890431::bigint
      WHERE permissions & ~4611686149423890431::bigint <> 0;
     GET DIAGNOSTICS stripped = ROW_COUNT;
-    RAISE NOTICE '000235 strip: % role(s) held undefined permission bits', stripped;
+    RAISE NOTICE '000236 strip: % role(s) held undefined permission bits', stripped;
 END $$;

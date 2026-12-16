@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000235)
+## Existing Migrations (000001–000236)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -342,7 +342,8 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000232 | server_billing_cancel_outbox | Durable outbox for setting `cancel_at_period_end` on Stripe server subscriptions when a server is deleted. Guarded down locks the table and refuses while any cancellation obligation is pending. |
 | 000233 | create_link_preview_policies | Adds `link_preview_policies`: one opaque encrypted policy row per user, cascaded on account deletion, with a positive version and update timestamp. General preferences never own this record. Apply the server contract before enabling clients that advertise cross-device policy sync. Rollback locks the table and refuses to remove it while any policy remains. |
 | 000234 | add_phone_dispatch_gate | Adds the shared phone MFA dispatch gate and opaque per-send permits. Admission starts open for compatibility. Rollback refuses a closed gate, a missing singleton or unresolved permits with `restrict_violation`; after a refusal force **234**, never 233. |
-| 000235 | reapply_server_subscription_guards | Runs again the two statements 000231 gained after its first version merged, for a database that applied that first version: the code-row CHECK `server_subscriptions_code_no_stripe_ids_check` (skipped when present; refuses, naming the count, while a code row carries a Stripe id) and the strip of undefined bits 31-32 and 37-61 from `roles.permissions`. Bit 36 is kept. A no-op where the edited 000231 ran. The down drops the CHECK; the strip is irreversible. |
+| 000235 | account_erasure_jobs | Creates `account_erasure_jobs` (one row per queued account erasure: the request-time Custom Status audience and graph-presence audience as `UUID[]`, the latter empty when the account shows no Custom Status; `requested_at`; a worker `lease_until`; `attempts`; the enumeration cursor `enumerated_through` (`UUID`) and `enumerated` (`BOOLEAN`, default false)) and `account_erasure_fence_progress` (one row per channel to fence, `done` set in the fence batch transaction, partial pending index, `channel_id` index for the channel cascade). The request records no channel: the job enumerates them in bounded chunks outside the users lock, fences them in batches, and the final step refuses until `enumerated` is set and no row is pending, then hands the graph-presence audience to the capture as its prior audience. Both tables cascade from the account; progress rows cascade from their channel. Guarded down (schema-qualified through `current_schema()`): locks `users`, `channels`, then both tables, and refuses (`restrict_violation`) while any job row exists, since a pending erasure must finish first; when empty it drops both tables. |
+| 000236 | reapply_server_subscription_guards | Runs again the two statements 000231 gained after its first version merged, for a database that applied that first version: the code-row CHECK `server_subscriptions_code_no_stripe_ids_check` (skipped when present; refuses, naming the count, while a code row carries a Stripe id) and the strip of undefined bits 31-32 and 37-61 from `roles.permissions`. Bit 36 is kept. A no-op where the edited 000231 ran. The down drops the CHECK; the strip is irreversible. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
@@ -625,12 +626,12 @@ down. A refused 000232 down is the same one step higher: force **232**, never
 
 The CHECK and the strip were added to 000231 after its first version had merged.
 golang-migrate records only the version number, so a database that applied the
-first version never ran them. Migration 000235 runs both again. Its strip keeps
+first version never ran them. Migration 000236 runs both again. Its strip keeps
 bit 36: on such a database bit 36 is live `manage_subscription` authority that
 the first 000231 left in place, so only bits 31-32 and 37-61 are cleared. A
-code row that already carries a Stripe id stops 000235 with `check_violation`
+code row that already carries a Stripe id stops 000236 with `check_violation`
 and the row count; clear the Stripe ids on that row by hand, force **234**, and
-migrate again. 000235's down drops the CHECK only, since the cleared bits are
+migrate again. 000236's down drops the CHECK only, since the cleared bits are
 not recorded.
 
 A refused 000234 down (`restrict_violation`: the gate is closed, the singleton

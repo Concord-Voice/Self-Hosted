@@ -12,6 +12,7 @@ your own schema's invariants to your repo's copy rather than to this file.
 ## Naming & Structure
 - Format: `NNNNNN_descriptive_name.up.sql` / `NNNNNN_descriptive_name.down.sql`
 - Sequential numbering, zero-padded to 6 digits (if your `CLAUDE.md` tracks a "latest migration" count, cite it there rather than duplicating it here)
+- The next id is the one after the highest existing file. List any reserved or skipped ids here, and say if numbers are agreed with another repository; the migration agents follow this list.
 - Every up migration MUST have a corresponding down migration
 - One migration file is one transaction under most runners (e.g. golang-migrate wraps each file in a tx) — this is why `CREATE INDEX CONCURRENTLY` and other non-transactional statements need their own file or an explicitly non-transactional runner mode
 
