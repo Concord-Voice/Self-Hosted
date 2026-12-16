@@ -249,7 +249,7 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 		queued = true
 		h.logErasureQueued()
 	} else if err != nil {
-		if h.writeDeleteAccountFailure(c, userID, err) {
+		if h.writeDeleteAccountFailure(c, err) {
 			return
 		}
 		// Returning here would be two separate failures. First it would answer
@@ -423,7 +423,7 @@ func (h *Handler) writeEmailConfirmationError(c *gin.Context, err error) {
 //
 // The arms are checked in this exact order; an error wrapping several
 // sentinels takes the first matching arm.
-func (h *Handler) writeDeleteAccountFailure(c *gin.Context, userID string, err error) bool {
+func (h *Handler) writeDeleteAccountFailure(c *gin.Context, err error) bool {
 	var verificationErr *stepup.Error
 	if errors.As(err, &verificationErr) {
 		verificationErr.Write(c)
