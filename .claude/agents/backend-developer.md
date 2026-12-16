@@ -27,6 +27,10 @@ Before writing code, list `.claude/rules/` and `.claude/rules/domains/` and read
 rule file whose `paths:` frontmatter matches a path in your task. A rule file without
 `paths:` applies everywhere. If no rule file matches, follow the surrounding code and
 say so in your report.
+Two domain rules also bind by subject, wherever the code lives. If the repo has an
+`e2ee.md` rule file (in `.claude/rules/` or `.claude/rules/domains/`), read it before
+touching keys, crypto or key epochs. If it has an `observability.md` rule file, read it before adding or
+changing a log statement. When the repo has neither file, this step does not apply.
 Migration authoring belongs to database-migration: escalate, don't write. In log
 statements, never log key material or PII, and sanitize wire-derived strings.
 

@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
+	"log/slog"
 )
 
 // LiveRowPredicate is the one definition of "this subscriptions row entitles
@@ -74,12 +74,12 @@ const resolveTierQuery = `SELECT tier FROM subscriptions WHERE user_id = $1 AND 
 // an incomplete read never escalates a user. Only a tier that outranks TierFree
 // can be returned, so an unknown tier string resolves to TierFree.
 //
-// Errors are logged with the userID %q-quoted (observability.md: %q-escaped
-// values need no further sanitization) and no row values.
+// A failure is logged with a fixed message and failure_class, never the userID
+// or row values.
 func ResolveTierQ(ctx context.Context, q Querier, userID string) string {
 	tier, err := ResolveTierChecked(ctx, q, userID)
 	if err != nil {
-		log.Printf("entitlements: ResolveTierQ failed for user %q: %v", userID, err)
+		slog.Warn("entitlements: user tier resolve failed", "failure_class", "user_tier_query", "error", err)
 		return TierFree
 	}
 	return tier

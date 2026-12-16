@@ -29,7 +29,7 @@ pair of eyes before merge.
 
 ### 1. File Hygiene
 - Filename format: `NNNNNN_descriptive_name.up.sql` and `.down.sql`, zero-padded to 6 digits.
-- Sequential numbering — no gaps, no duplicates, next-after-highest-existing.
+- Numbering — no duplicates, and follow the migration rules file's numbering rules. Ids those rules reserve or skip are expected gaps, not defects. A new migration must not take one. When the rules say nothing about numbering, numbers run in sequence with no gaps.
 - Every `.up.sql` has a corresponding `.down.sql`. If down is missing, CRITICAL.
 - Descriptive name in snake_case, verb-first where possible (`add_foo`, `drop_bar`, `rename_baz`).
 

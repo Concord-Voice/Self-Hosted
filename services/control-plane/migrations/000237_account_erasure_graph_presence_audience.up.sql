@@ -1,4 +1,4 @@
--- 000236_account_erasure_graph_presence_audience.up.sql
+-- 000237_account_erasure_graph_presence_audience.up.sql
 -- The Custom Status audience the erasure request read for the graph-presence
 -- capture: the stored custom-text audience when the account shows a Custom
 -- Status, otherwise empty. The final step hands it to the capture as its prior

@@ -70,7 +70,8 @@ func TestNormalizeE164(t *testing.T) {
 
 func TestMaskE164(t *testing.T) {
 	assert.Equal(t, "+*******0123", MaskE164(testNumber))
-	assert.Equal(t, "+****5678", MaskE164("+12345678"))
+	assert.Equal(t, "+*******5678", MaskE164("+12345678"), "the mask hides the number's length")
+	assert.Equal(t, "+*******5678", MaskE164("+123456789015678"))
 	assert.Empty(t, MaskE164("+12"))
 	assert.Empty(t, MaskE164("+1234"))
 	assert.Empty(t, MaskE164("not-a-number"))

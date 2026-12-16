@@ -831,7 +831,7 @@ func (h *Handler) CreateRole(c *gin.Context) {
 	}
 
 	var req CreateRoleRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindJSON(&req); err != nil || hasUndefinedPermissionBits(req.Permissions) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return
 	}
@@ -1091,7 +1091,7 @@ func (h *Handler) UpdateRole(c *gin.Context) {
 	}
 
 	var req UpdateRoleRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindJSON(&req); err != nil || (req.Permissions != nil && hasUndefinedPermissionBits(*req.Permissions)) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return
 	}
