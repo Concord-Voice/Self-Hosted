@@ -1695,11 +1695,10 @@ func (h *Handler) addMemberTx(ctx context.Context, convID, targetUserID, callerU
 	}
 
 	// The current epoch is read for the key_revocation CUE broadcast after
-	// commit; the ledger row itself is written by the successor claim that
-	// cue produces (channels.distributeDMKeysTx), in the same transaction as
-	// the successor wraps. Writing it here — as this path did until the
-	// 2026-09-17 lockout — revoked the only epoch anyone held before any
-	// successor existed, and left the conversation unreadable until one did.
+	// commit. An add only cues: its ledger row is written by the successor
+	// claim that cue produces (channels.distributeDMKeysTx), together with the
+	// successor wraps. A departure is different and writes the ledger row in
+	// its own transaction (removeMemberRowsTx), ahead of the successor.
 	var maxVersion int
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(key_version), 0) FROM dm_channel_keys WHERE conversation_id = $1`, convID).Scan(&maxVersion); err != nil {
 		return 0, err
@@ -1753,11 +1752,11 @@ func (h *Handler) broadcastMemberAdded(convID, targetUserID, callerUserID string
 
 // dmKeyRevocationEvent is the DM shape of the server-channel rotator's
 // key_revocation broadcast: the conversation id rides in channel_id, which is
-// the field the client's handler reads for either kind. It is a CUE, not a
-// ledger fact: at the time it is sent no dm_key_revocations row exists for
-// revoked_epoch. The rotation coordinator it wakes claims new_epoch through the
-// unified route, and that claim writes the row together with the successor
-// wraps — so the epoch is never revoked ahead of its replacement.
+// the field the client's handler reads for either kind. After an add it is a
+// CUE: no dm_key_revocations row exists yet, and the claim of new_epoch writes
+// it with the successor wraps. After a departure the row was committed with
+// the departure, so the cue follows a fence the old epoch is already refused
+// by; the claim of new_epoch completes that fenced successor.
 func dmKeyRevocationEvent(convID string, revokedEpoch int, reason string) websocket.OutgoingMessage {
 	return websocket.OutgoingMessage{
 		Type: "key_revocation",
@@ -2163,6 +2162,15 @@ func (h *Handler) removeMemberRowsTx(
 	if err != nil {
 		return "", 0, nil, err
 	}
+	// A departure revokes the current epoch in this transaction, ahead of its
+	// successor, so a send at the old epoch is refused from the commit on.
+	reason := "member_removed"
+	if targetID.String() == callerUserID {
+		reason = "member_left"
+	}
+	if _, _, err := keyrotation.RecordDMFenceTx(ctx, tx, convID, []string{targetID.String()}, reason, callerUserID); err != nil {
+		return "", 0, nil, err
+	}
 	if err := dmblock.ValidateConversationResolvedTx(ctx, tx, convID); err != nil {
 		return "", 0, nil, err
 	}
@@ -2231,8 +2239,8 @@ func (h *Handler) transferMemberRemovalCreator(
 }
 
 // removeMemberRows deletes the member's participant and voice rows and returns
-// the conversation's current epoch for the key_revocation cue. It records no
-// ledger row: see addMemberTx for why the successor claim writes it.
+// the conversation's current epoch for the key_revocation cue. Its caller
+// records the departure's ledger row in the same transaction.
 func removeMemberRows(
 	ctx context.Context,
 	tx *sql.Tx,

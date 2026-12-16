@@ -837,7 +837,74 @@ func (h *Handler) FenceKnownLossTx(
 	for _, channelID := range channelIDs {
 		candidates[channelID] = []string{deniedUserID}
 	}
-	return h.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, actorID, channelIDs, candidates)
+	serverID, actorID, err := canonicalRevocationScope(serverID, revocationActor{id: actorID})
+	if err != nil {
+		return nil, nil, err
+	}
+	canonicalChannelIDs, canonicalCandidates, err := canonicalChannelKeyCandidates(channelIDs, candidates)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(canonicalChannelIDs) == 0 {
+		return []keyrotation.Rotation{}, map[string][]string{}, nil
+	}
+	canonicalDeniedUserID := canonicalCandidates[canonicalChannelIDs[0]][0]
+	member, err := serverMemberTx(ctx, tx, serverID, canonicalDeniedUserID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if member {
+		return h.revokeDeniedChannelKeyCandidatesTx(
+			ctx, tx, serverID, revocationActor{id: actorID}, canonicalChannelIDs, canonicalCandidates,
+		)
+	}
+	return h.fenceDepartedNonMemberTx(ctx, tx, actorID, canonicalDeniedUserID, canonicalChannelIDs)
+}
+
+// serverMemberTx reports whether userID holds a server_members row of
+// serverID as tx sees it.
+func serverMemberTx(ctx context.Context, tx *sql.Tx, serverID, userID string) (bool, error) {
+	var member bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
+		serverID, userID,
+	).Scan(&member); err != nil {
+		return false, fmt.Errorf("check departed user membership: %w", err)
+	}
+	return member, nil
+}
+
+// fenceDepartedNonMemberTx is FenceKnownLossTx for a departed user who no
+// longer holds a server_members row. The channel visibility filter admits only
+// server members (every arm of filterVisibleUserIDsForChannel joins
+// server_members), so the user is denied on every channel: the answer is
+// decided once for the whole set instead of once per channel. The rotation is
+// set-based (keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx) and writes
+// the same rows, epochs and purges as the per-channel walk, including the D13
+// skip of a chat deleted with its voice channel.
+func (h *Handler) fenceDepartedNonMemberTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	actorID, deniedUserID string,
+	channelIDs []string,
+) ([]keyrotation.Rotation, map[string][]string, error) {
+	revocations := make([]keyrotation.BatchRevocation, len(channelIDs))
+	for i, channelID := range channelIDs {
+		revocations[i] = keyrotation.BatchRevocation{ChannelID: channelID, PurgeUserIDs: []string{deniedUserID}}
+	}
+	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(
+		ctx, tx, h.resolver.CanDistributeChannelKeyTx, revocations, "permission_revocation", actorID,
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("revoke topology channel key candidates: %w", err)
+	}
+	deniedByChannel := make(map[string][]string, len(channelIDs))
+	for _, channelID := range channelIDs {
+		if _, skipped := result.Skipped[channelID]; !skipped {
+			deniedByChannel[channelID] = []string{deniedUserID}
+		}
+	}
+	return result.Rotations, deniedByChannel, nil
 }
 
 // ChannelKeyCandidates is the bounded durable-recipient set captured after

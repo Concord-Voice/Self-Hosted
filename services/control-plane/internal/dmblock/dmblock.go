@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
@@ -1165,6 +1166,13 @@ func (r *Reconciler) reconcileConversationTx(ctx context.Context, tx *sql.Tx, co
 		return fmt.Errorf("dm block select successor: %w", err)
 	}
 	creatorChanged := containsString(removed, creator)
+	// A block removal is a departure: revoke the current epoch in this
+	// transaction, so the key_revocation cue after commit follows a fence. It
+	// runs before the removal purges the departing wraps, which may hold the
+	// newest epoch; removed users do not count as remaining participants.
+	if _, _, err := keyrotation.RecordDMFenceTx(ctx, tx, conversationID, removed, "user_blocked", ""); err != nil {
+		return err
+	}
 	if err := reconcileNonEmptyConversationTx(ctx, tx, conversationID, survivor, creatorChanged, removeIDs); err != nil {
 		return err
 	}

@@ -99,6 +99,7 @@ const (
 	// middleware's own rejection (#2201).
 	errMsgAuthRequired            = "Authentication required"
 	errMsgInvalidContextID        = "Invalid context ID"
+	errMsgValidateEpochsFailed    = "Failed to validate epochs"
 	errMsgFailedProcessRewrap     = "Failed to process rewrap request"
 	errMsgFailedEnrollRewrap      = "Failed to enroll rewrap request"
 	errMsgContextNotFound         = "Context not found"
@@ -149,6 +150,9 @@ type Handler struct {
 	responseBudget time.Duration
 	// pendingCursors seals the pending-keys next_cursor (pending_keys_page.go).
 	pendingCursors pendingCursorCodec
+	// afterDMSuccessorAdmitHook runs inside the DM distribution transaction
+	// right after a successor claim is admitted. Nil in production.
+	afterDMSuccessorAdmitHook func(*sql.Tx)
 }
 
 // SetAuthorityHandler wires the RBAC authority coordinator used only for
@@ -3527,6 +3531,12 @@ func keyDistributionErrorResponse(distErr error) (int, interface{}, bool) {
 	if errors.Is(distErr, errDMEpochClaimNotHolder) {
 		return http.StatusForbidden, gin.H{"error": errMsgRotationNotHolder}, true
 	}
+	if errors.Is(distErr, errDMRotationNotAuthorized) {
+		return http.StatusForbidden, gin.H{"error": errMsgRotationGroupAdminOnly}, true
+	}
+	if errors.Is(distErr, errDMRotationBudgetUnavailable) {
+		return http.StatusServiceUnavailable, gin.H{"error": errMsgRotationTemporarilyUnavailable}, true
+	}
 	if errors.Is(distErr, errDuplicateWrappedRecipient) {
 		return http.StatusBadRequest, gin.H{"error": "Duplicate wrapped-key recipient"}, true
 	}
@@ -4903,6 +4913,14 @@ func (h *Handler) DistributeUnifiedKeys(c *gin.Context) {
 		return
 	}
 
+	h.distributeDMKeysFromRequest(c, userID, contextID)
+}
+
+// distributeDMKeysFromRequest binds the DM distribution body, reserves the
+// rotation budget slot an explicit key_version needs, runs the distribution
+// and writes the response. The caller has already admitted the participant
+// and the per-conversation rate limit.
+func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID string) {
 	var req DistributeChannelKeysRequest
 	if !bindStrictJSONBody(c, &req, maxDMWrappedKeysRequestBytes) {
 		return
@@ -4916,12 +4934,30 @@ func (h *Handler) DistributeUnifiedKeys(c *gin.Context) {
 		return
 	}
 
-	distributed, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, req.WrappedKeys, req.WrappedKeyVersions, req.KeyVersion)
+	// Only an explicit key_version can claim a successor, so only such a
+	// request reserves a rotation budget slot. The reservation is made before
+	// the transaction (no Redis call runs inside it) and is consulted only if
+	// the claim turns out to be an unfenced rotation; any other outcome
+	// returns the slot. Without key_version the zero value is passed, which
+	// fails an unfenced claim closed.
+	var budget dmRotationBudgetReservation
+	if req.KeyVersion != nil {
+		budget = h.reserveDMRotateBudget(c.Request.Context(), dmRotateBudgetKey(contextID))
+	}
+	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, req.WrappedKeys, req.WrappedKeyVersions, dmRotationRequest{explicitVersion: req.KeyVersion, budget: budget})
+	if distErr != nil || !outcome.unfencedRotation {
+		h.releaseDMRotateBudget(budget)
+	}
 	if distErr != nil {
+		var exhausted *dmRotationBudgetExhaustedError
+		if errors.As(distErr, &exhausted) {
+			middleware.RespondRateLimited(c, exhausted.retryAfter, dmRotateLimit)
+			return
+		}
 		h.respondKeyDistributionError(c, distErr, contextID)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"distributed": distributed, "context_type": "dm"})
+	c.JSON(http.StatusOK, gin.H{"distributed": len(outcome.delivered), "context_type": "dm"})
 }
 
 type dmKeyVersionQueryRower interface {
@@ -5088,26 +5124,39 @@ func lockDMKeyDistributionUsers(ctx context.Context, tx *sql.Tx, conversationID,
 	return subjects, nil
 }
 
-func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, conversationID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, explicitVersion *int) (int, error) {
+// dmRotationRequest carries the explicit key_version a caller claims and the
+// rotation budget reservation made for it.
+type dmRotationRequest struct {
+	explicitVersion *int
+	budget          dmRotationBudgetReservation
+}
+
+// distributeDMKeys runs one DM distribution transaction. budget is the
+// rotation budget reservation the caller made before it; the zero value
+// refuses an unfenced rotation. The caller releases the reservation unless
+// the outcome is a committed unfenced rotation.
+func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, conversationID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, rotation dmRotationRequest) (dmDistributionOutcome, error) {
 	batch := dmDistributionBatch{
-		actorID:            actorID,
-		tokenEpoch:         tokenEpoch,
-		conversationID:     conversationID,
-		wrappedKeys:        wrappedKeys,
-		wrappedKeyVersions: wrappedKeyVersions,
-		explicitVersion:    explicitVersion,
+		actorID:             actorID,
+		tokenEpoch:          tokenEpoch,
+		conversationID:      conversationID,
+		wrappedKeys:         wrappedKeys,
+		wrappedKeyVersions:  wrappedKeyVersions,
+		explicitVersion:     rotation.explicitVersion,
+		budget:              rotation.budget,
+		afterSuccessorAdmit: h.afterDMSuccessorAdmitHook,
 	}
 	for attempt := 0; attempt < dmDistributionTopologyAttempts; attempt++ {
 		// #2201 review: request context, same rationale as distributeChannelKeysToMembers.
 		tx, err := h.db.BeginTx(ctx, nil)
 		if err != nil {
-			return 0, fmt.Errorf("begin dm distribution tx: %w", err)
+			return dmDistributionOutcome{}, fmt.Errorf("begin dm distribution tx: %w", err)
 		}
 		if err := setDistributionTimeouts(ctx, tx); err != nil {
 			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 				h.log.Error(msgDMDistributionRollbackFailed, "error", rbErr)
 			}
-			return 0, err
+			return dmDistributionOutcome{}, err
 		}
 		outcome, err := distributeDMKeysTx(ctx, tx, batch)
 		if err != nil {
@@ -5117,18 +5166,18 @@ func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, con
 			if errors.Is(err, dmblock.ErrMembershipChanged) && attempt+1 < dmDistributionTopologyAttempts {
 				continue
 			}
-			return 0, err
+			return dmDistributionOutcome{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 				h.log.Error(msgDMDistributionRollbackFailed, "error", rbErr)
 			}
-			return 0, fmt.Errorf("commit dm distribution tx: %w", err)
+			return dmDistributionOutcome{}, fmt.Errorf("commit dm distribution tx: %w", err)
 		}
 		h.notifyDMKeyDistribution(conversationID, outcome.delivered)
-		return len(outcome.delivered), nil
+		return outcome, nil
 	}
-	return 0, fmt.Errorf("retry dm distribution topology: %w", dmblock.ErrMembershipChanged)
+	return dmDistributionOutcome{}, fmt.Errorf("retry dm distribution topology: %w", dmblock.ErrMembershipChanged)
 }
 
 // dmDistributionOutcome is what one DM distribution transaction body wrote:
@@ -5138,6 +5187,9 @@ type dmDistributionOutcome struct {
 	keyVersion      int
 	previousVersion int
 	delivered       []string
+	// unfencedRotation is true when the batch established a successor that
+	// no fence named: a discretionary rotation that spent a budget slot.
+	unfencedRotation bool
 }
 
 // dmDistributionBatch is one caller's distribution request: who is posting
@@ -5154,6 +5206,12 @@ type dmDistributionBatch struct {
 	// reason is recorded in dm_key_revocations when this batch establishes a
 	// successor epoch; empty means dmSuccessorClaimReason.
 	reason string
+	// budget is the rotation budget reservation made before the transaction.
+	// Only an unfenced successor claim reads it; its zero value refuses one.
+	budget dmRotationBudgetReservation
+	// afterSuccessorAdmit is a test seam run right after a successor claim is
+	// admitted. Nil in production.
+	afterSuccessorAdmit func(*sql.Tx)
 }
 
 // dmSuccessorClaimReason is the ledger reason for a successor epoch that a
@@ -5230,10 +5288,21 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 		return dmDistributionOutcome{}, err
 	}
 	successorClaim := keyVersion > previousVersion
+	unfencedRotation := false
 	switch {
 	case successorClaim:
 		if err := admitDMSuccessorClaimTx(ctx, tx, conversationID, actorID, previousVersion, keyVersion, wrappedKeys); err != nil {
 			return dmDistributionOutcome{}, err
+		}
+		if batch.afterSuccessorAdmit != nil {
+			batch.afterSuccessorAdmit(tx)
+		}
+		if previousVersion > 0 {
+			unfenced, err := admitDMUnfencedRotationTx(ctx, tx, batch, previousVersion, keyVersion)
+			if err != nil {
+				return dmDistributionOutcome{}, err
+			}
+			unfencedRotation = unfenced
 		}
 	case previousVersion > 0:
 		if err := admitDMCurrentEpochWriteTx(ctx, tx, conversationID, actorID, previousVersion, keyVersion); err != nil {
@@ -5241,7 +5310,7 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 		}
 	}
 
-	outcome := dmDistributionOutcome{keyVersion: keyVersion, previousVersion: previousVersion}
+	outcome := dmDistributionOutcome{keyVersion: keyVersion, previousVersion: previousVersion, unfencedRotation: unfencedRotation}
 	delivered, alreadyHeld, stale, err := applyDMKeyBatchTx(ctx, tx, batch, keyVersion)
 	if err != nil {
 		return dmDistributionOutcome{}, err
@@ -5255,6 +5324,41 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 		return dmDistributionOutcome{}, err
 	}
 	return outcome, nil
+}
+
+// admitDMUnfencedRotationTx classifies an admitted successor claim of an
+// established epoch. A fenced successor is one a dm_key_revocations row
+// already names (revoked_epoch = previous, successor_epoch = claimed): a
+// departure or any other fence wrote it ahead of the mint, so any holder of
+// the previous epoch may complete it and no budget is read or spent,
+// whatever the row's reason. Any other successor is an unfenced, manual
+// rotation: in a group it needs the creator or an admin, and it needs the
+// budget slot reserved before the transaction. It reports whether the claim
+// is unfenced.
+func admitDMUnfencedRotationTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBatch, previousVersion, keyVersion int) (bool, error) {
+	var fenced bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM dm_key_revocations
+			WHERE conversation_id = $1 AND revoked_epoch = $2 AND successor_epoch = $3
+		)`, batch.conversationID, previousVersion, keyVersion).Scan(&fenced); err != nil {
+		return false, fmt.Errorf("classify dm successor claim: %w", err)
+	}
+	if fenced {
+		return false, nil
+	}
+	// Read on tx, against the rows the distribution transaction holds locked.
+	allowed, err := dmRotationAuthorityQuery(ctx, tx, batch.conversationID, batch.actorID)
+	if err != nil {
+		return false, err
+	}
+	if !allowed {
+		return false, errDMRotationNotAuthorized
+	}
+	if err := batch.budget.unfencedRotationErr(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Pending rows are per recipient rather than per epoch. Clear one only while
@@ -5317,10 +5421,11 @@ func applyDMKeyBatchTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBatc
 // pending queue heals — but here the epoch it would have joined is about to be
 // revoked, and a participant holding only the revoked one cannot claim its way
 // out (they are not a holder). A stale recipient therefore refuses the whole
-// claim; the client refetches public keys and posts again. The ledger row
-// commits WITH the successor wraps, never ahead of them: membership changes
-// only cue a rotation (key_revocation), and the epoch is revoked here once its
-// successor exists for every participant.
+// claim; the client refetches public keys and posts again. For an unfenced
+// rotation the ledger row commits WITH the successor wraps. A fence may have
+// written the row ahead of the successor (a departure, for example); the claim
+// was then admitted as fenced (admitDMUnfencedRotationTx) and ON CONFLICT
+// keeps that earlier row.
 func recordDMSuccessorRevocationTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBatch, previousVersion, keyVersion, stale int) error {
 	if previousVersion == 0 || keyVersion <= previousVersion {
 		return nil
@@ -5412,8 +5517,13 @@ func admitDMSuccessorClaimTx(ctx context.Context, tx *sql.Tx, conversationID, ac
 	if !holder {
 		return errDMEpochClaimNotHolder
 	}
-	rows, err := tx.QueryContext(ctx,
-		`SELECT user_id FROM dm_participants WHERE conversation_id = $1`, conversationID)
+	// Only participants with an encryption key can receive a wrap, so only
+	// they count toward completeness, as for the initial epoch. A keyless
+	// participant reaches the successor later through the pending queue.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT dp.user_id FROM dm_participants dp
+		WHERE dp.conversation_id = $1
+		  AND EXISTS (SELECT 1 FROM public_keys pk WHERE pk.user_id = dp.user_id)`, conversationID)
 	if err != nil {
 		return fmt.Errorf("read dm epoch claim participants: %w", err)
 	}
@@ -5634,33 +5744,29 @@ func (h *Handler) RotateKey(c *gin.Context) {
 }
 
 // ValidateEpochs checks if any of the client's cached key epochs have been revoked.
-// Called on reconnect to catch missed key_revocation WebSocket events. It reads
-// key_revocations only, so it covers server channels, not DM conversations.
+// Called on reconnect to catch missed key_revocation WebSocket events. epochs
+// holds server channels (key_revocations) and dm_epochs holds DM
+// conversations (dm_key_revocations); at least one of the two must be sent.
 // POST /api/v1/e2ee/validate-epochs
 func (h *Handler) ValidateEpochs(c *gin.Context) {
 	userID := c.GetString("user_id")
 
 	var req struct {
-		Epochs map[string]int `json:"epochs" binding:"required"` // channel_id → current cached epoch
+		Epochs   map[string]int `json:"epochs"`    // channel_id → current cached epoch
+		DMEpochs map[string]int `json:"dm_epochs"` // conversation_id → current cached epoch
 	}
 	if !bindStrictJSONBody(c, &req, maxEpochValidationRequestBytes) {
 		return
 	}
-	if len(req.Epochs) > maxEpochValidationEntries {
+	if req.Epochs == nil && req.DMEpochs == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		return
+	}
+	if len(req.Epochs) > maxEpochValidationEntries || len(req.DMEpochs) > maxEpochValidationEntries {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyEpochs})
 		return
 	}
-	canonicalEpochs := make(map[string]int, len(req.Epochs))
-	for channelID, clientEpoch := range req.Epochs {
-		canonicalChannelID, err := requestid.Canonical(channelID)
-		if err != nil || clientEpoch <= 0 {
-			continue // A stale cache key must not block validation of valid channels.
-		}
-		// Check the oldest positive epoch so an alias cannot hide a missed revocation.
-		if previous, exists := canonicalEpochs[canonicalChannelID]; !exists || clientEpoch < previous {
-			canonicalEpochs[canonicalChannelID] = clientEpoch
-		}
-	}
+	canonicalEpochs := canonicalValidationEpochs(req.Epochs)
 
 	var revocations []epochRevocationInfo
 	accessLost := []string{}
@@ -5671,7 +5777,7 @@ func (h *Handler) ValidateEpochs(c *gin.Context) {
 		isMember, canView, accessErr := h.channelKeyAccess(c.Request.Context(), canonicalChannelID, userID)
 		if accessErr != nil {
 			h.log.Error("Failed to check channel access for epoch validation", "error", accessErr)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to validate epochs"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgValidateEpochsFailed})
 			return
 		}
 		if !isMember || !canView {
@@ -5684,7 +5790,7 @@ func (h *Handler) ValidateEpochs(c *gin.Context) {
 
 		if err := h.appendEpochRevocation(&revocations, canonicalChannelID, clientEpoch); err != nil {
 			h.log.Error("Failed to check epoch revocation", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to validate epochs"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgValidateEpochsFailed})
 			return
 		}
 	}
@@ -5693,7 +5799,71 @@ func (h *Handler) ValidateEpochs(c *gin.Context) {
 		revocations = []epochRevocationInfo{}
 	}
 
-	c.JSON(http.StatusOK, gin.H{"revocations": revocations, "access_lost": accessLost})
+	dmRevocations := []epochRevocationInfo{}
+	for conversationID, clientEpoch := range canonicalValidationEpochs(req.DMEpochs) {
+		if err := h.appendDMEpochRevocation(c.Request.Context(), &dmRevocations, conversationID, userID, clientEpoch); err != nil {
+			h.log.Error("Failed to check DM epoch revocation", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgValidateEpochsFailed})
+			return
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"revocations": revocations, "access_lost": accessLost, "dm_revocations": dmRevocations})
+}
+
+// canonicalValidationEpochs canonicalizes the IDs of one epochs map. A
+// malformed ID or a non-positive epoch is skipped, so a stale cache key cannot
+// block validation of valid entries. Aliases keep their oldest positive
+// epoch, so an alias cannot hide a missed revocation.
+func canonicalValidationEpochs(epochs map[string]int) map[string]int {
+	canonical := make(map[string]int, len(epochs))
+	for id, clientEpoch := range epochs {
+		canonicalID, err := requestid.Canonical(id)
+		if err != nil || clientEpoch <= 0 {
+			continue
+		}
+		if previous, exists := canonical[canonicalID]; !exists || clientEpoch < previous {
+			canonical[canonicalID] = clientEpoch
+		}
+	}
+	return canonical
+}
+
+// appendDMEpochRevocation reports a revoked DM epoch to a participant. A
+// non-participant or unknown conversation is omitted silently: it is never
+// reported as access_lost, which purges server channels on the client, and
+// its existence is not revealed. The successor named is the newest issued
+// epoch, so a fence whose successor is not minted yet still names it.
+func (h *Handler) appendDMEpochRevocation(ctx context.Context, revocations *[]epochRevocationInfo, conversationID, userID string, clientEpoch int) error {
+	var participant bool
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM dm_participants WHERE conversation_id = $1 AND user_id = $2)`,
+		conversationID, userID).Scan(&participant); err != nil {
+		return err
+	}
+	if !participant {
+		return nil
+	}
+	revocation := epochRevocationInfo{ChannelID: conversationID}
+	err := h.db.QueryRowContext(ctx, `
+		SELECT revoked_epoch, successor_epoch, reason
+		FROM dm_key_revocations
+		WHERE conversation_id = $1 AND revoked_epoch = $2`,
+		conversationID, clientEpoch,
+	).Scan(&revocation.RevokedEpoch, &revocation.SuccessorEpoch, &revocation.Reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	issued, err := keyrotation.IssuedDMEpoch(ctx, h.db, conversationID)
+	if err != nil {
+		return err
+	}
+	revocation.SuccessorEpoch = max(revocation.SuccessorEpoch, issued)
+	*revocations = append(*revocations, revocation)
+	return nil
 }
 
 type epochRevocationInfo struct {
