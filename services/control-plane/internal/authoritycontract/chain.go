@@ -391,7 +391,7 @@ type stepOut struct {
 // AccountMemory; nil from VerifyBundle); it is read only when prev is the
 // genesis head. prevIdx is prev's index length when prev is canonical
 // (indexLen), else -1; it decides how E3-08 is judged (headMove.fits).
-func verifyBundleStep(t *Trust, hw HighWater, prev ChainHead, prevIdx int, raw []byte, seq0Pin []byte) (stepOut, bool, Reason) {
+func verifyBundleStep(t *Trust, hw HighWater, prev ChainHead, prevIdx int, raw, seq0Pin []byte) (stepOut, bool, Reason) {
 	pb, r := parseBundle(raw)
 	if r != ReasonOK {
 		return stepOut{}, false, r

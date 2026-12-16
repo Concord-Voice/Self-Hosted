@@ -54,6 +54,7 @@ type PhoneOperations struct {
 	db           *sql.DB
 	keyring      *Keyring
 	phone        config.PhoneMFAConfig
+	policy       PhonePolicy
 	provider     phoneverify.Provider
 	generationID string
 	limits       *redis.Client
@@ -100,7 +101,7 @@ type PhoneProof struct {
 
 // PhoneStatus is the masked contact projection for the authenticated owner.
 type PhoneStatus struct {
-	Enabled                     bool
+	Enabled, EnrollmentAllowed  bool
 	MaskedPhone, ConsentVersion string
 	Routes                      []config.PhoneMFARoute
 }
@@ -114,10 +115,24 @@ type PhoneFactor struct {
 
 // NewPhoneOperations connects a process to its verified deployment generation.
 func NewPhoneOperations(db *sql.DB, keyring *Keyring, phone config.PhoneMFAConfig, provider phoneverify.Provider, generationID string, limits *redis.Client) (*PhoneOperations, error) {
+	return NewPhoneOperationsWithPolicy(db, keyring, phone, provider, generationID, limits, PhonePolicy{})
+}
+
+// NewPhoneOperationsWithPolicy connects a process to its verified deployment
+// generation and optional account policy.
+func NewPhoneOperationsWithPolicy(
+	db *sql.DB,
+	keyring *Keyring,
+	phone config.PhoneMFAConfig,
+	provider phoneverify.Provider,
+	generationID string,
+	limits *redis.Client,
+	policy PhonePolicy,
+) (*PhoneOperations, error) {
 	if db == nil || keyring == nil || (phone.Available() && (provider == nil || generationID == "" || limits == nil)) {
 		return nil, ErrPhoneMFAUnavailable
 	}
-	return &PhoneOperations{db: db, keyring: keyring, phone: phone, provider: provider, generationID: generationID, limits: limits}, nil
+	return &PhoneOperations{db: db, keyring: keyring, phone: phone, policy: policy, provider: provider, generationID: generationID, limits: limits}, nil
 }
 
 // PhoneAvailable reports whether this process can attempt phone verification.

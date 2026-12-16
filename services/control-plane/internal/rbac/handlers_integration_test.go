@@ -614,6 +614,31 @@ func TestUpdateRole_UpdatePermissions(t *testing.T) {
 	assert.Equal(t, fmt.Sprintf("%d", newPerms), permStr)
 }
 
+// A role write may not store a bit that has no meaning yet: it would become
+// live authority the day a migration names it. The owner is refused too.
+func TestRoleWrites_RefuseUndefinedPermissionBits(t *testing.T) {
+	ts, owner, _, serverID := setupOwnerAndMember(t)
+	roleID := createRoleViaAPI(t, ts, serverID, owner.AccessToken, "UndefinedBits", 0)
+
+	for _, bit := range []uint{31, 32, 37, 61} {
+		perms := fmt.Sprintf("%d", int64(rbac.PermKick)|int64(1)<<bit)
+
+		w := ts.DoRequest("POST", rolesPath(serverID), map[string]interface{}{
+			"name": fmt.Sprintf("Bit%d", bit), "permissions": perms,
+		}, testhelpers.AuthHeaders(owner.AccessToken))
+		assert.Equal(t, http.StatusBadRequest, w.Code, "create with bit %d", bit)
+
+		w = ts.DoRequest("PATCH", rolePath(serverID, roleID), map[string]interface{}{
+			"permissions": perms,
+		}, testhelpers.AuthHeaders(owner.AccessToken))
+		assert.Equal(t, http.StatusBadRequest, w.Code, "update with bit %d", bit)
+	}
+
+	var stored int64
+	require.NoError(t, ts.DB.QueryRow(`SELECT permissions FROM roles WHERE id = $1`, roleID).Scan(&stored))
+	assert.Zero(t, stored, "a refused update writes nothing")
+}
+
 func TestUpdateRole_UpdateColor(t *testing.T) {
 	ts, owner, _, serverID := setupOwnerAndMember(t)
 

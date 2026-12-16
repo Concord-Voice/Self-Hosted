@@ -79,10 +79,21 @@ func TestReservationBackfillPreservesCommittedGateWhenDeleteCaptureCleanupTimesO
 	log.SetOutput(&diagnostics)
 	t.Cleanup(func() { log.SetOutput(previousWriter) })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	err = (&reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}).run(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- (&reservationBackfill{databaseURL: testdb.DatabaseURL(), batchSize: 1}).run(ctx)
+	}()
+	// Cancel only once the cleanup's DROP TRIGGER is parked on the test's
+	// messages lock, so the context ends inside the cleanup on any runner speed.
+	testdb.WaitForRelationLockWaiter(t, db, "messages", "AccessExclusiveLock")
+	cancel()
+	err = <-done
 	require.ErrorContains(t, err, "remove temporary message ID delete capture")
+	// 57014 is query_canceled: the DROP was parked on the lock when the
+	// context ended, not refused for some other reason.
+	require.ErrorContains(t, err, "(57014)")
 	assert.NotContains(t, diagnostics.String(), "release message ID reservation lock:")
 	assert.NotContains(t, diagnostics.String(), "close dedicated database connection:")
 
@@ -295,7 +306,10 @@ func TestRemoveDeleteCaptureFailsClosedWhenTriggerLockCannotBeAcquired(t *testin
 	_, err = locker.ExecContext(context.Background(), `BEGIN; LOCK TABLE messages IN SHARE ROW EXCLUSIVE MODE`)
 	require.NoError(t, err)
 
-	conn, err := db.Conn(context.Background())
+	// The cleanup runs as the owner, as the backfill does: the runtime role
+	// cannot drop a trigger on messages, so its DROP would fail at once with
+	// 42501 and never reach the lock this test is about.
+	conn, err := testdb.AdminDB(t).Conn(context.Background())
 	require.NoError(t, err)
 	defer func() {
 		closeErr := conn.Close()
@@ -304,10 +318,19 @@ func TestRemoveDeleteCaptureFailsClosedWhenTriggerLockCannotBeAcquired(t *testin
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	err = (&reservationBackfill{}).removeDeleteCapture(ctx, conn)
+	done := make(chan error, 1)
+	go func() { done <- (&reservationBackfill{}).removeDeleteCapture(ctx, conn) }()
+	// Cancel only once the cleanup's DROP TRIGGER is parked on the test's
+	// messages lock, so the context ends inside the cleanup on any runner speed.
+	testdb.WaitForRelationLockWaiter(t, db, "messages", "AccessExclusiveLock")
+	cancel()
+	err = <-done
 	require.ErrorContains(t, err, "remove temporary message ID delete capture")
+	// 57014 is query_canceled: the DROP was parked on the lock when the
+	// context ended, not refused for some other reason.
+	require.ErrorContains(t, err, "(57014)")
 }
 
 func TestDropDeleteCaptureExecutesBothStatementsAndStopsOnFailure(t *testing.T) {

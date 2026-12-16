@@ -53,7 +53,9 @@ func OnTierChange(ctx context.Context, cache *Cache, notifier SessionNotifier, u
 	// and MUST run even when Redis is unavailable. Returning early on an invalidate
 	// error would skip the disconnect, leaving a downgraded user on a stale premium
 	// session during a Redis hiccup (fail-open). The error is still surfaced below.
-	invalidateCtx, cancel := context.WithTimeout(ctx, tierCacheInvalidationTimeout)
+	// The subscription change has already committed, so the invalidation must not
+	// die with the caller's request.
+	invalidateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tierCacheInvalidationTimeout)
 	invalidateErr := cache.Invalidate(invalidateCtx, userID.String())
 	cancel()
 	var notifyErr error
