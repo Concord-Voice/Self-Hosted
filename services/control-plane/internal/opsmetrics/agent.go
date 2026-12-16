@@ -75,8 +75,7 @@ func NewAgent(config AgentConfig, hostReader, dockerReader SnapshotReader, publi
 
 func newAgent(
 	config AgentConfig,
-	hostReader SnapshotReader,
-	dockerReader SnapshotReader,
+	hostReader, dockerReader SnapshotReader,
 	publisher AgentPublisher,
 	logger AgentLogger,
 	now func() time.Time,

@@ -139,7 +139,7 @@ func (r *Repository) ListActiveBinaries(ctx context.Context) ([]ReleaseBinary, e
 //
 // revokedBy is the admin identity recorded for forensic audit (typically the
 // admin user from the request context).
-func (r *Repository) RevokeBinary(ctx context.Context, version string, reason string, revokedBy string) error {
+func (r *Repository) RevokeBinary(ctx context.Context, version, reason, revokedBy string) error {
 	const q = `
 		UPDATE release_binaries
 		SET revoked_at = NOW(), revoked_reason = $2, revoked_by = $3
@@ -262,7 +262,7 @@ func (r *Repository) ListActiveSPAs(ctx context.Context) ([]ReleaseSPA, error) {
 //
 // revokedBy is the admin identity recorded for forensic audit (typically the
 // admin user from the request context).
-func (r *Repository) RevokeSPA(ctx context.Context, spaVersion string, reason string, revokedBy string) error {
+func (r *Repository) RevokeSPA(ctx context.Context, spaVersion, reason, revokedBy string) error {
 	const q = `
 		UPDATE release_spas
 		SET revoked_at = NOW(), revoked_reason = $2, revoked_by = $3

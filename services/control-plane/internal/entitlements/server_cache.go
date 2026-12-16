@@ -4,12 +4,54 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"log"
+	"fmt"
+	"log/slog"
+	"strconv"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/permgen"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/redis/go-redis/v9"
 )
+
+// serverTierGenPrefix keys each server's fill generation. It differs from the
+// value prefix "ent:server:" at byte 10, so no spelling of a server id can make
+// a value key collide with a generation key.
+const serverTierGenPrefix = "ent:server-gen:"
+
+// serverTierGenTTL bounds an idle server's generation. A fill that outlives it
+// finds the generation gone or reseeded and skips its write, so the bound costs
+// at most one uncached read, never a stale value.
+const serverTierGenTTL = 2 * cacheTTL
+
+// serverTierGenerationsScript returns each server's fill generation, seeding an
+// absent one with the caller's fresh random value. KEYS are generation keys;
+// ARGV[1] is the generation TTL in ms and ARGV[i+1] the seed for KEYS[i].
+var serverTierGenerationsScript = redis.NewScript(`
+local out = {}
+for i = 1, #KEYS do
+	local gen = redis.call('GET', KEYS[i])
+	if not gen then
+		gen = ARGV[i + 1]
+		redis.call('SET', KEYS[i], gen, 'PX', ARGV[1])
+	end
+	out[i] = gen
+end
+return out
+`)
+
+// serverTierFillScript caches resolved tiers, each only while its server's
+// generation still equals the one read before the database resolve. KEYS
+// alternate value key, generation key; ARGV[1] is the value TTL in ms, then
+// ARGV alternates generation, tier.
+var serverTierFillScript = redis.NewScript(`
+for i = 1, #KEYS, 2 do
+	if redis.call('GET', KEYS[i + 1]) == ARGV[i + 1] then
+		redis.call('SET', KEYS[i], ARGV[i + 2], 'PX', ARGV[1])
+	end
+end
+return 0
+`)
 
 // ServerCache is a Redis-backed, read-through cache of a server's entitlement
 // tier. It mirrors Cache (the user axis): one key per server
@@ -18,6 +60,14 @@ import (
 // TierGroundspeed (least privilege), so a Redis/DB hiccup can never escalate a
 // server to a Mach tier; self-hosted instances short-circuit to TierSelfHost
 // (uncapped) by deployment mode.
+//
+// A read-through fill races Invalidate: a fill that read the database before a
+// tier change committed would otherwise write the old tier back after the
+// change's invalidation and serve it for the TTL. Each server therefore has a
+// random fill generation (ent:server-gen:{serverID}), random rather than a
+// counter for the reason permgen gives. A fill reads it before the database
+// resolve and writes only while it is unchanged; Invalidate replaces it in the
+// same MULTI as the Unlink, so an invalidation always wins.
 type ServerCache struct {
 	redis        *redis.Client
 	db           *sql.DB
@@ -35,11 +85,32 @@ func NewServerCacheForInstance(redisClient *redis.Client, db *sql.DB, instanceTy
 	return &ServerCache{redis: redisClient, db: db, ttl: cacheTTL, instanceType: instanceType}
 }
 
-func (c *ServerCache) key(serverID string) string {
+func canonicalServerKeyID(serverID string) string {
 	if canonicalID, ok := canonicalServerUUID(serverID); ok {
-		serverID = canonicalID
+		return canonicalID
 	}
-	return "ent:server:" + serverID
+	return serverID
+}
+
+func (c *ServerCache) key(serverID string) string {
+	return "ent:server:" + canonicalServerKeyID(serverID)
+}
+
+func (c *ServerCache) genKey(serverID string) string {
+	return serverTierGenPrefix + canonicalServerKeyID(serverID)
+}
+
+// isCachedServerTier reports whether a value read back from Redis is a tier
+// this cache writes. Anything else, including TierSelfHost (a deployment mode
+// the SaaS cache never stores) and any unknown string, is a miss, so a stray
+// value can never grant a tier the database does not hold.
+func isCachedServerTier(tier string) bool {
+	switch tier {
+	case TierGroundspeed, TierMach1, TierMach2, TierMach3:
+		return true
+	default:
+		return false
+	}
 }
 
 // GetServerTier returns the server's tier, reading through to ResolveServerTier
@@ -57,25 +128,29 @@ func (c *ServerCache) GetServerTier(ctx context.Context, serverID string) string
 	val, err := c.redis.Get(ctx, c.key(serverID)).Result()
 	switch {
 	case err == nil:
-		return val
+		if isCachedServerTier(val) {
+			return val
+		}
+		// an unrecognized cached value is a miss — the read-through overwrites it
 	case errors.Is(err, redis.Nil):
 		// genuine cache miss — continue past the switch to the read-through below
 	default:
-		log.Printf("entitlements: server cache GetServerTier redis error for server %q: %v", serverID, err)
+		slog.Warn("entitlements: server tier cache read failed", "failure_class", "server_tier_cache_read", "error", err)
 		return ResolveServerTier(ctx, c.db, serverID)
 	}
 
+	ids := []string{serverID}
+	gens, genErr := c.fillGenerations(ctx, ids)
 	tier, dbErr := ResolveServerTierChecked(ctx, c.db, serverID)
 	if dbErr != nil {
 		return TierGroundspeed
 	}
-	if setErr := c.SetServerTier(ctx, serverID, tier); setErr != nil {
-		log.Printf("entitlements: server cache SetServerTier failed for server %q: %v", serverID, setErr)
-	}
+	c.fill(ctx, ids, gens, genErr, map[string]string{serverID: tier})
 	return tier
 }
 
-// SetServerTier stores the tier string with the cache TTL.
+// SetServerTier stores the tier string with the cache TTL, unconditionally. The
+// read-through paths do not use it: they fill through the generation check.
 func (c *ServerCache) SetServerTier(ctx context.Context, serverID, tier string) error {
 	if c == nil || c.redis == nil {
 		return nil
@@ -88,8 +163,8 @@ func (c *ServerCache) SetServerTier(ctx context.Context, serverID, tier string) 
 // provided. On self-hosted instances every unique ID resolves to TierSelfHost
 // without touching Redis or the database. On SaaS instances it issues a single
 // Redis MGET, reads through misses via ResolveServerTiers, populates misses in
-// one pipeline with the cache TTL, and fails closed to TierGroundspeed on any
-// error or missing entry.
+// one generation-checked write with the cache TTL, and fails closed to
+// TierGroundspeed on any error or missing entry.
 func (c *ServerCache) GetServerTiers(ctx context.Context, serverIDs []string) map[string]string {
 	unique := dedupeServerIDs(serverIDs)
 	if len(unique) == 0 {
@@ -112,14 +187,14 @@ func (c *ServerCache) GetServerTiers(ctx context.Context, serverIDs []string) ma
 	}
 	vals, err := c.redis.MGet(ctx, keys...).Result()
 	if err != nil {
-		log.Printf("entitlements: server cache GetServerTiers redis MGet error (count=%d): %v", len(unique), err)
+		slog.Warn("entitlements: server tier cache read failed", "failure_class", "server_tier_cache_read", "count", len(unique), "error", err)
 		return c.resolveServerTiersFailClosed(ctx, unique)
 	}
 
 	res := make(map[string]string, len(unique))
 	var misses []string
 	for i, id := range unique {
-		if s, ok := cachedStringAt(vals, i); ok {
+		if s, ok := cachedStringAt(vals, i); ok && isCachedServerTier(s) {
 			res[id] = s
 			continue
 		}
@@ -145,25 +220,62 @@ func (c *ServerCache) resolveServerTiersFailClosed(ctx context.Context, ids []st
 }
 
 func (c *ServerCache) populateMisses(ctx context.Context, misses []string, res map[string]string) {
+	gens, genErr := c.fillGenerations(ctx, misses)
 	resolved, dbErr := ResolveServerTiersChecked(ctx, c.db, misses)
-	var pipe redis.Pipeliner
-	if dbErr == nil {
-		pipe = c.redis.Pipeline()
-	}
 	for _, id := range misses {
 		tier := resolved[id]
 		if tier == "" {
 			tier = TierGroundspeed
 		}
 		res[id] = tier
-		if pipe != nil {
-			pipe.Set(ctx, c.key(id), tier, c.ttl)
-		}
 	}
-	if pipe != nil {
-		if _, err := pipe.Exec(ctx); err != nil {
-			log.Printf("entitlements: server cache GetServerTiers pipeline Set failed (count=%d): %v", len(misses), err)
+	if dbErr != nil {
+		return
+	}
+	c.fill(ctx, misses, gens, genErr, res)
+}
+
+// fillGenerations reads each server's fill generation, seeding any absent one.
+// It must run before the database resolve whose result fill writes.
+func (c *ServerCache) fillGenerations(ctx context.Context, ids []string) ([]string, error) {
+	keys := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, serverTierGenTTL.Milliseconds())
+	for i, id := range ids {
+		keys[i] = c.genKey(id)
+		seed, err := permgen.New()
+		if err != nil {
+			return nil, fmt.Errorf("seed server tier generation: %w", err)
 		}
+		args = append(args, seed)
+	}
+	gens, err := serverTierGenerationsScript.Run(ctx, c.redis, keys, args...).StringSlice()
+	if err != nil {
+		return nil, fmt.Errorf("read server tier generations: %w", err)
+	}
+	if len(gens) != len(ids) {
+		return nil, fmt.Errorf("read server tier generations: got %d for %d servers", len(gens), len(ids))
+	}
+	return gens, nil
+}
+
+// fill caches tiers[id] for each id whose generation is still gens[i]. A
+// failure is logged, not returned: the caller already holds the resolved tiers,
+// and an unwritten fill is only a later miss.
+func (c *ServerCache) fill(ctx context.Context, ids, gens []string, genErr error, tiers map[string]string) {
+	err := genErr
+	if err == nil {
+		keys := make([]string, 0, 2*len(ids))
+		args := make([]any, 0, 2*len(ids)+1)
+		args = append(args, c.ttl.Milliseconds())
+		for i, id := range ids {
+			keys = append(keys, c.key(id), c.genKey(id))
+			args = append(args, gens[i], tiers[id])
+		}
+		err = serverTierFillScript.Run(ctx, c.redis, keys, args...).Err()
+	}
+	if err != nil {
+		slog.Warn("entitlements: server tier cache fill failed", "failure_class", "server_tier_cache_fill", "count", len(ids), "error", err)
 	}
 }
 
@@ -194,10 +306,29 @@ func cachedStringAt(vals []any, idx int) (string, bool) {
 	return s, ok
 }
 
-// Invalidate removes the cached tier (called on any server-subscription change).
+// newServerTierGeneration is a variable so a test can make it fail.
+var newServerTierGeneration = permgen.New
+
+// Invalidate removes the cached tier (called on any server-subscription change)
+// and replaces the server's fill generation in the same MULTI, so a fill that
+// resolved the database before the change can no longer write its tier back.
 func (c *ServerCache) Invalidate(ctx context.Context, serverID string) error {
 	if c == nil || c.redis == nil {
 		return nil
 	}
-	return c.redis.Unlink(ctx, c.key(serverID)).Err()
+	gen, err := newServerTierGeneration()
+	if err != nil {
+		// Without entropy, still replace the generation: a timestamped sentinel
+		// differs from every permgen value and from any earlier sentinel, so a
+		// fill that read the old generation is rejected all the same.
+		gen = "invalidated:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		slog.Warn("entitlements: server tier generation failed, using sentinel",
+			"failure_class", "server_tier_generation", "error", err)
+	}
+	_, err = c.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.Set(ctx, c.genKey(serverID), gen, serverTierGenTTL)
+		pipe.Unlink(ctx, c.key(serverID))
+		return nil
+	})
+	return err
 }

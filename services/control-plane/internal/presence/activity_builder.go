@@ -363,8 +363,7 @@ func (c *activityBuildCache) loadPrivateCall(
 func (b *ActivityBuilder) loadPrivateCallBuildSnapshot(
 	ctx context.Context,
 	key privateCallBuildCacheKey,
-	queryLimit int,
-	participantBudget int,
+	queryLimit, participantBudget int,
 ) (*privateCallBuildSnapshot, int, error) {
 	if queryLimit < 1 || queryLimit > maxPrivateCallParticipants+1 {
 		return nil, 0, ErrActivityBuildWorkLimit

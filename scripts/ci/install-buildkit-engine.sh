@@ -27,6 +27,7 @@ else
   if (( ${#conflicts[@]} )); then
     sudo apt-get remove -y "${conflicts[@]}"
   fi
+  bash "$root/scripts/ci/drop-unused-apt-sources.sh"
   sudo apt-get update -q
   sudo apt-get install -y -q --no-install-recommends --no-remove ca-certificates curl gnupg
   key=$(mktemp -d)
@@ -50,7 +51,8 @@ Architectures: arm64
 Signed-By: /etc/apt/keyrings/docker.asc 9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 APT
   sudo apt-get update -q
-  sudo apt-get install -y -q --no-install-recommends --no-remove "${packages[@]}"
+  # The runner image can ship a newer containerd.io than the lock; the pin must win.
+  sudo apt-get install -y -q --no-install-recommends --no-remove --allow-downgrades "${packages[@]}"
   sudo systemctl restart docker
 fi
 

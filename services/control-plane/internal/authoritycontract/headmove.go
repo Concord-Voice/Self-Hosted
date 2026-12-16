@@ -105,7 +105,7 @@ type headMove struct {
 
 // itemLen is the encoded length of one record of position name as the
 // codec's own writer emits it (`"…"`), or ok false if the codec refuses it.
-func itemLen(name string, s string, b []byte) (int, bool) {
+func itemLen(name, s string, b []byte) (int, bool) {
 	var buf bytes.Buffer
 	var err error
 	if b != nil {
