@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -415,4 +416,213 @@ func TestSecurity166_DeniedChannelKeyCandidatesRejectMalformedIDs(t *testing.T) 
 func advisoryKeyForTest(domain string) int64 {
 	digest := sha256.Sum256([]byte(domain))
 	return int64(binary.BigEndian.Uint64(digest[:8])) //nolint:gosec // test-local mirror of the production derivation
+}
+
+// departedFenceFixture is a server whose departed user is no longer a member,
+// with a complete text channel, a voice channel whose initial distribution is
+// incomplete but still distributable, its complete chat, and a voice channel
+// whose creator is the departed user (deleted with its chat).
+func departedFenceFixture(t *testing.T, db *sql.DB) (serverID, departed string, channelIDs []string) {
+	t.Helper()
+	owner := dbtest.CreateUser(t, db).String()
+	departed = dbtest.CreateUser(t, db).String()
+	serverID = uuid.NewString()
+	_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'departed-fence', $2)`, serverID, owner)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM servers WHERE id = $1`, serverID) })
+	_, err = db.Exec(`INSERT INTO server_members (server_id, user_id) VALUES ($1, $2)`, serverID, owner)
+	require.NoError(t, err)
+	channel := func(kind, linked string) string {
+		id := uuid.NewString()
+		_, err := db.Exec(`INSERT INTO channels (id, server_id, name, type, linked_voice_channel_id)
+			VALUES ($1, $2, $3, $4, NULLIF($5, '')::uuid)`, id, serverID, "df-"+id[:8], kind, linked)
+		require.NoError(t, err)
+		return id
+	}
+	key := func(channelID, userID string) {
+		_, err := db.Exec(`INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version) VALUES ($1, $2, 'a2V5', 1)`, channelID, userID)
+		require.NoError(t, err)
+	}
+	marker := func(channelID, creatorID string) {
+		_, err := db.Exec(`INSERT INTO channel_initial_key_distributions (channel_id, creator_id) VALUES ($1, $2)`, channelID, creatorID)
+		require.NoError(t, err)
+	}
+	text := channel("text", "")
+	key(text, owner)
+	key(text, departed)
+	_, err = db.Exec(`INSERT INTO pending_key_requests (channel_id, user_id) VALUES ($1, $2)`, text, departed)
+	require.NoError(t, err)
+	voice := channel("voice", "")
+	key(voice, departed)
+	marker(voice, owner)
+	chat := channel("text", voice)
+	key(chat, departed)
+	orphanVoice := channel("voice", "")
+	marker(orphanVoice, departed)
+	orphanChat := channel("text", orphanVoice)
+	key(orphanChat, departed)
+
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	h := &Handler{db: db, resolver: NewResolver(db, nil, nil)}
+	channelIDs, err = h.LockServerAuthorityChannelsTx(context.Background(), tx, serverID)
+	require.NoError(t, err)
+	return serverID, departed, channelIDs
+}
+
+func fenceStateForTest(t *testing.T, tx *sql.Tx, serverID string) string {
+	t.Helper()
+	var state string
+	require.NoError(t, tx.QueryRow(`
+		SELECT concat_ws(E'\n',
+			(SELECT string_agg(r.channel_id || ':' || r.revoked_epoch || '->' || r.successor_epoch || ':' || r.reason || ':' || COALESCE(r.revoked_by::text, ''), ',' ORDER BY r.channel_id, r.revoked_epoch)
+			   FROM key_revocations r),
+			(SELECT string_agg(k.channel_id || ':' || k.user_id || ':' || k.key_version, ',' ORDER BY k.channel_id, k.user_id) FROM channel_keys k),
+			(SELECT string_agg(p.channel_id || ':' || p.user_id, ',' ORDER BY p.channel_id, p.user_id) FROM pending_key_requests p),
+			(SELECT string_agg(c.id::text, ',' ORDER BY c.id) FROM channels c WHERE c.server_id = $1),
+			(SELECT string_agg(d.channel_id || ':' || d.key_version, ',' ORDER BY d.channel_id) FROM channel_initial_key_distributions d))`,
+		serverID).Scan(&state))
+	return state
+}
+
+// TestFenceKnownLossTx_DepartedNonMemberMatchesPerChannelPath: for a departed
+// user who is no longer a member, FenceKnownLossTx (set-based) writes the same
+// ledger rows, epochs, purges and channel deletions, and returns the same
+// rotations and denied users, as the per-channel visibility walk.
+func TestFenceKnownLossTx_DepartedNonMemberMatchesPerChannelPath(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	ctx := context.Background()
+	serverID, departed, channelIDs := departedFenceFixture(t, db)
+	require.Len(t, channelIDs, 5)
+	h := &Handler{db: db, resolver: NewResolver(db, nil, nil)}
+
+	run := func(fence func(*sql.Tx) ([]keyrotation.Rotation, map[string][]string, error)) (string, []keyrotation.Rotation, map[string][]string) {
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		rotations, denied, err := fence(tx)
+		require.NoError(t, err)
+		return fenceStateForTest(t, tx, serverID), rotations, denied
+	}
+	candidates := make(ChannelKeyCandidates, len(channelIDs))
+	for _, channelID := range channelIDs {
+		candidates[channelID] = []string{departed}
+	}
+	wantState, wantRotations, wantDenied := run(func(tx *sql.Tx) ([]keyrotation.Rotation, map[string][]string, error) {
+		return h.revokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, revocationActor{id: departed}, channelIDs, candidates)
+	})
+	gotState, gotRotations, gotDenied := run(func(tx *sql.Tx) ([]keyrotation.Rotation, map[string][]string, error) {
+		return h.FenceKnownLossTx(ctx, tx, serverID, departed, departed, channelIDs)
+	})
+	assert.Equal(t, wantState, gotState)
+	assert.Equal(t, wantRotations, gotRotations)
+	assert.Equal(t, wantDenied, gotDenied)
+	assert.Len(t, wantRotations, 4, "the deleted orphan chat is skipped")
+}
+
+// TestFenceKnownLossTx_RemainingMemberKeepsVisibilityWalk: a user who still
+// holds a membership row keeps the per-channel visibility filter, so a channel
+// they still see is rotated without purging their key.
+func TestFenceKnownLossTx_RemainingMemberKeepsVisibilityWalk(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	ctx := context.Background()
+	serverID, departed, channelIDs := departedFenceFixture(t, db)
+	_, err := db.Exec(`INSERT INTO server_members (server_id, user_id) VALUES ($1, $2)`, serverID, departed)
+	require.NoError(t, err)
+	roleID := uuid.NewString()
+	_, err = db.Exec(`INSERT INTO roles (id, server_id, name, permissions, position) VALUES ($1, $2, 'viewer', $3, 1)`,
+		roleID, serverID, int64(PermViewTextChannels|PermViewVoiceChannels))
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO member_roles (server_id, user_id, role_id) VALUES ($1, $2, $3)`, serverID, departed, roleID)
+	require.NoError(t, err)
+	h := &Handler{db: db, resolver: NewResolver(db, nil, nil)}
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	rotations, denied, err := h.FenceKnownLossTx(ctx, tx, serverID, departed, departed, channelIDs)
+	require.NoError(t, err)
+	assert.NotEmpty(t, rotations)
+	for channelID, users := range denied {
+		assert.NotContains(t, users, departed, "a member who still sees %s keeps it", channelID)
+	}
+}
+
+// TestFenceKnownLossTx_RefusesNonCanonicalInputBeforeAnyStatement: a malformed
+// server, actor, channel or denied-user ID is refused with no transaction
+// statement (the tx is nil, so any statement would panic).
+func TestFenceKnownLossTx_RefusesNonCanonicalInputBeforeAnyStatement(t *testing.T) {
+	h := &Handler{}
+	valid := uuid.NewString()
+	cases := []struct {
+		name                     string
+		serverID, actorID, users string
+		channelIDs               []string
+		want                     string
+	}{
+		{"server", "not-a-uuid", valid, valid, []string{valid}, "server"},
+		{"actor", valid, "not-a-uuid", valid, []string{valid}, "invalid user ID"},
+		{"channel", valid, valid, valid, []string{"not-a-uuid"}, "channel ID"},
+		{"denied user", valid, valid, "not-a-uuid", []string{valid}, "candidate user ID"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rotations, denied, err := h.FenceKnownLossTx(context.Background(), nil, tc.serverID, tc.actorID, tc.users, tc.channelIDs)
+			require.Error(t, err)
+			assert.Contains(t, strings.ToLower(err.Error()), strings.ToLower(tc.want))
+			assert.Nil(t, rotations)
+			assert.Nil(t, denied)
+		})
+	}
+}
+
+// TestFenceKnownLossTx_NoChannelsIsNoop: an empty channel set issues no
+// statement and returns empty, non-nil results.
+func TestFenceKnownLossTx_NoChannelsIsNoop(t *testing.T) {
+	h := &Handler{}
+	rotations, denied, err := h.FenceKnownLossTx(context.Background(), nil, uuid.NewString(), uuid.NewString(), uuid.NewString(), nil)
+	require.NoError(t, err)
+	assert.NotNil(t, rotations)
+	assert.Empty(t, rotations)
+	assert.NotNil(t, denied)
+	assert.Empty(t, denied)
+}
+
+// TestFenceKnownLossTx_ReportsStatementFailures: a failed membership read and
+// a failed set-based rotation each return their error and no partial result.
+func TestFenceKnownLossTx_ReportsStatementFailures(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	serverID, departed, channelIDs := departedFenceFixture(t, db)
+	h := &Handler{db: db, resolver: NewResolver(db, nil, nil)}
+	cases := []struct {
+		name, rename, want string
+	}{
+		{"membership read", "server_members", "check departed user membership"},
+		{"set-based rotation", "channel_initial_key_distributions", "revoke topology channel key candidates"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			// The rename is DDL, which only the owner may run. It commits on
+			// the owner pool and is reverted before the next case; the code
+			// under test stays on the runtime-role handle.
+			admin := dbtest.AdminDB(t)
+			_, err := admin.Exec(`ALTER TABLE ` + tc.rename + ` RENAME TO authority_tx_gone`)
+			require.NoError(t, err)
+			defer func() {
+				_, revertErr := admin.Exec(`ALTER TABLE authority_tx_gone RENAME TO ` + tc.rename)
+				require.NoError(t, revertErr)
+			}()
+			tx, err := db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			rotations, denied, err := h.FenceKnownLossTx(ctx, tx, serverID, departed, departed, channelIDs)
+			require.ErrorContains(t, err, tc.want)
+			assert.Nil(t, rotations)
+			assert.Nil(t, denied)
+		})
+	}
 }

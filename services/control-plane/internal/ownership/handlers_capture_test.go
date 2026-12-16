@@ -308,6 +308,11 @@ func (c ambiguousConn) QueryContext(_ context.Context, query string, args []driv
 		}
 		return &ambiguousRows{values: values}, nil
 	}
+	// The transfer recipient is a member with no queued erasure in these
+	// fixtures, so the eligibility check passes.
+	if strings.Contains(lowerQuery, "from account_erasure_jobs") {
+		return &ambiguousRows{values: []string{"true"}}, nil
+	}
 	if strings.Contains(lowerQuery, "select owner_id") && c.ownerID != "" {
 		value = c.ownerID
 	}

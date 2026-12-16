@@ -4,19 +4,19 @@
 # tooling, and NO-OPS when none apply. Never blocks (always exit 0).
 INPUT=$(cat)
 FILE_PATH=$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // .tool_input.path // empty' 2>/dev/null)
-[ -z "$FILE_PATH" ] && exit 0
-[ ! -f "$FILE_PATH" ] && exit 0
+[[ -z "$FILE_PATH" ]] && exit 0
+[[ ! -f "$FILE_PATH" ]] && exit 0
 REPO_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null)}"
 
 find_prettier_dir() { # nearest ancestor (file dir → REPO_ROOT) with prettier config/dep
   local dir; dir="$(cd "$(dirname "$FILE_PATH")" 2>/dev/null && pwd)" || return 0
-  while [ -n "$dir" ]; do
+  while [[ -n "$dir" ]]; do
     if ls "$dir"/.prettierrc* >/dev/null 2>&1 || ls "$dir"/prettier.config.* >/dev/null 2>&1 \
-       || { [ -f "$dir/package.json" ] && grep -q '"prettier"' "$dir/package.json" 2>/dev/null; }; then
+       || { [[ -f "$dir/package.json" ]] && grep -q '"prettier"' "$dir/package.json" 2>/dev/null; }; then
       printf '%s\n' "$dir"; return 0
     fi
-    [ -n "$REPO_ROOT" ] && [ "$dir" = "$REPO_ROOT" ] && break
-    [ "$dir" = "/" ] && break
+    [[ -n "$REPO_ROOT" ]] && [[ "$dir" = "$REPO_ROOT" ]] && break
+    [[ "$dir" = "/" ]] && break
     dir="$(dirname "$dir")"
   done
 }
@@ -27,9 +27,9 @@ case "$FILE_PATH" in
     # release from the registry when none is installed.
     # Walk up from the config dir to REPO_ROOT so a hoisted workspace install is found.
     d="$(find_prettier_dir)"
-    while [ -n "$d" ]; do
-      [ -x "$d/node_modules/.bin/prettier" ] && { "$d/node_modules/.bin/prettier" --write "$FILE_PATH" 2>/dev/null; break; }
-      [ -n "$REPO_ROOT" ] && [ "$d" != "$REPO_ROOT" ] && [ "$d" != "/" ] || break
+    while [[ -n "$d" ]]; do
+      [[ -x "$d/node_modules/.bin/prettier" ]] && { "$d/node_modules/.bin/prettier" --write "$FILE_PATH" 2>/dev/null; break; }
+      [[ -n "$REPO_ROOT" ]] && [[ "$d" != "$REPO_ROOT" ]] && [[ "$d" != "/" ]] || break
       d="$(dirname "$d")"
     done ;;
   *) ;;

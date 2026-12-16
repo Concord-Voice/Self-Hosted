@@ -387,6 +387,7 @@ func TestDeleteAccountCapturesAttachmentsInItsOwnIncompleteChannels(t *testing.T
 
 	rec := &recordingReclaimer{}
 	svc := users.NewAccountService(ts.DB, logger.New("test"))
+	wireChannelKeyFencer(ts, svc)
 	svc.SetErasedMediaReclaimer(rec.reclaim)
 
 	require.NoError(t, svc.DeleteAccountForTest(testhelpers.ActorContextForDB(context.Background(), t, ts.DB, creator.ID), creator.ID))

@@ -5,10 +5,8 @@
 # guard, not a parser: it covers common forms, not every shell construct, so keep
 # the .claude/settings.json deny list too. Without perl it blocks every Bash command.
 #
-# Scoped bypass: the `commit-commands:clean_gone` skill needs to issue
-# `git branch -D` to clean up [gone] branches. A per-invocation env-var prefix
-# opts out of the block for `git branch -D` ONLY. See plugins/guardrails/hooks/README.md
-# in Agentic-Dev-Tooling, "Scoped bypass channels", for the discipline.
+# No bypass: a deliberate `git branch -D` (including the delete step of
+# `commit-commands:clean_gone`) is blocked; the user runs or approves it.
 
 set -o pipefail
 
@@ -26,38 +24,7 @@ COMMAND=$(printf '%s' "$INPUT" | jq -er '.tool_input.command // ""' 2>/dev/null)
     exit 2
 }
 
-[ -z "$COMMAND" ] && exit 0
-
-# Scoped bypass for `git branch -D` invoked through the env-var prefix.
-# The detection is STRING-BASED: we inspect the command text for the literal
-# prefix, then validate the remainder is exactly `git branch -D <branch>`
-# with no shell metacharacters (no chaining, no command substitution).
-# Env-based detection is unsafe — the hook process doesn't inherit the
-# subprocess env, and an exported var would silently grant blanket bypass.
-#
-# Branch token is matched in three accepted shapes (in priority order):
-#   1. Bare:           git branch -D feature/foo
-#   2. Double-quoted:  git branch -D "feature/foo"      (clean_gone.md form)
-#   3. Single-quoted:  git branch -D 'feature/foo'
-# In ALL shapes the branch token must START with an alphanumeric character to
-# prevent flag-injection patterns like `-r` being interpreted as git flags
-# (defense-in-depth — `git branch -D` itself doesn't honor flags after `-D`
-# but the strict-validation contract should hold uniformly).
-BYPASS_PREFIX_RE='^[[:space:]]*env[[:space:]]+CLAUDE_HOOK_ALLOW_BRANCH_DELETE=1[[:space:]]+(.+)$'
-# Three alternatives in the branch-token group, each anchored to alphanumeric
-# start: bare, double-quoted, single-quoted.
-BRANCH_DELETE_RE='^git[[:space:]]+branch[[:space:]]+-D[[:space:]]+([A-Za-z0-9][A-Za-z0-9._/-]*|"[A-Za-z0-9][A-Za-z0-9._/-]*"|'"'"'[A-Za-z0-9][A-Za-z0-9._/-]*'"'"')[[:space:]]*$'
-if [[ "$COMMAND" =~ $BYPASS_PREFIX_RE ]]; then
-    REMAINDER="${BASH_REMATCH[1]}"
-    if [[ "$REMAINDER" =~ $BRANCH_DELETE_RE ]]; then
-        echo "BYPASS: branch delete authorized (CLAUDE_HOOK_ALLOW_BRANCH_DELETE=1): $REMAINDER" >&2
-        exit 0
-    fi
-    # Prefix present but remainder doesn't match strict pattern — fall through
-    # to the standard block. The bypass is scoped to `git branch -D <branch>`
-    # ONLY; chained commands, other destructive ops, or branch names with
-    # shell metacharacters are not allowed.
-fi
+[[ -z "$COMMAND" ]] && exit 0
 
 # Work-discarding and history-rewriting git/rm operations, best effort: a regex
 # over the command text, not a parser. Git patterns only match in command
@@ -84,7 +51,7 @@ INNER=$(printf '%s' "$COMMAND" | perl -0777 -ne 'while (/(?:\b(?:sh|bash|zsh)(?:
     echo "BLOCKED: perl failed — destructive-commands hook cannot evaluate command" >&2
     exit 2
 }
-[ -n "$INNER" ] && SCAN="$SCAN; $(printf '%s' "$INNER" | tr '\n' ';')"
+[[ -n "$INNER" ]] && SCAN="$SCAN; $(printf '%s' "$INNER" | tr '\n' ';')"
 # Command position: start, after ; & | ( { ! or a backtick, then any VAR=value
 # assignments and wrapper words (then/do/else, sudo, env, time, nohup, command,
 # exec, xargs and their flags) that run the next word as the command.
@@ -121,7 +88,7 @@ if echo "$COMMAND" | grep -qE '(DROP\s+(TABLE|DATABASE|INDEX)|TRUNCATE\s|DELETE\
     echo "BLOCKED: Potentially destructive command detected: $COMMAND" >&2
     # The model reads this text, so it names the safe path and never the bypass.
     if echo "$COMMAND" | grep -qE 'git\s+branch\s+-D'; then
-        echo "HINT: for bulk cleanup of [gone] branches use commit-commands:clean_gone; a deliberate delete needs the user's approval." >&2
+        echo "HINT: deleting a branch needs the user: ask them to run it or approve it (clean_gone included)." >&2
     fi
     exit 2
 fi
