@@ -630,8 +630,9 @@ first version never ran them. Migration 000236 runs both again. Its strip keeps
 bit 36: on such a database bit 36 is live `manage_subscription` authority that
 the first 000231 left in place, so only bits 31-32 and 37-61 are cleared. A
 code row that already carries a Stripe id stops 000236 with `check_violation`
-and the row count; clear the Stripe ids on that row by hand, force **234**, and
-migrate again. 000236's down drops the CHECK only, since the cleared bits are
+and the row count; clear the Stripe ids on that row by hand, force **235**, and
+migrate again. Never force 234: 000235 has committed, and replaying it fails on
+its `CREATE TABLE`. 000236's down drops the CHECK only, since the cleared bits are
 not recorded.
 
 A refused 000234 down (`restrict_violation`: the gate is closed, the singleton
