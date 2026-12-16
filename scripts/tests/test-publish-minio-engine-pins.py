@@ -222,8 +222,10 @@ class MinioEnginePins(unittest.TestCase):
                                         and args[1] in ("start", "restart", "is-active") and args[2] == "docker")
                                     or args == ["systemctl", "is-active", "--quiet", "docker"]
                                     # drop-unused-apt-sources.sh removing the runner's packages.microsoft.com source
+                                    # (the fake sudo removes nothing, so each named file can still be read here)
                                     or (len(args) > 3 and args[:3] == ["rm", "-f", "--"]
-                                        and all(a.startswith("/etc/apt/sources.list.d/") and "/.." not in a
+                                        and all(Path(a).parent == Path("/etc/apt/sources.list.d")
+                                                and "packages.microsoft.com" in Path(a).read_text(errors="replace")
                                                 for a in args[3:])))
                         self.assertTrue(reviewed, f"unreviewed privileged call: {args}")
                     self.assertLessEqual(len(package_calls), 1)

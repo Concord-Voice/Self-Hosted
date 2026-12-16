@@ -346,13 +346,20 @@ class UnusedAptSources(unittest.TestCase):
             (sources / "microsoft-prod.list").write_text(
                 "deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n")
             (sources / "docker.sources").write_text("URIs: https://download.docker.com/linux/ubuntu\n")
+            (sources / "notes.txt").write_text("unrelated\n")
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
             helper = ROOT / "scripts/ci/drop-unused-apt-sources.sh"
             result = subprocess.run(["bash", str(helper), str(sources)], env=env, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
-            self.assertEqual(sorted(x.name for x in sources.iterdir()), ["docker.sources"])
+            self.assertEqual(sorted(x.name for x in sources.iterdir()), ["docker.sources", "notes.txt"])
             again = subprocess.run(["bash", str(helper), str(sources)], env=env, capture_output=True)
             self.assertEqual(again.returncode, 0, again.stderr.decode())
+            self.assertEqual(again.stdout, b"")
+            self.assertEqual(sorted(x.name for x in sources.iterdir()), ["docker.sources", "notes.txt"])
+            empty = p / "empty"
+            empty.mkdir()
+            none = subprocess.run(["bash", str(helper), str(empty)], env=env, capture_output=True)
+            self.assertEqual((none.returncode, none.stdout), (0, b""), none.stderr.decode())
         call = 'bash "$root/scripts/ci/drop-unused-apt-sources.sh"'
         for script in ("install-docker-engine.sh", "install-buildkit-engine.sh"):
             text = (ROOT / "scripts/ci" / script).read_text()
