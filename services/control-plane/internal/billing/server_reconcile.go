@@ -359,8 +359,29 @@ func (s *Service) pushServerTier(ctx context.Context, subID string, serverID uui
 	}
 	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tierNotificationTimeout)
 	defer cancel()
-	if err := s.ServerChanger.OnServerTierChange(notifyCtx, serverID, before, after); err != nil {
+	// OnServerTierChange broadcasts only after the cache invalidation succeeds,
+	// so a retry is what delivers the event a failed invalidation held back.
+	// ponytail: fixed attempts inside the notify budget; a durable outbox is the
+	// upgrade if a whole budget of failures ever matters.
+	var err error
+	for attempt := range serverTierPushAttempts {
+		if attempt > 0 {
+			select {
+			case <-notifyCtx.Done():
+			case <-time.After(time.Duration(attempt) * serverTierPushBackoff):
+			}
+		}
+		if err = s.ServerChanger.OnServerTierChange(notifyCtx, serverID, before, after); err == nil || notifyCtx.Err() != nil {
+			break
+		}
+	}
+	if err != nil {
 		s.Log.Error("billing: server tier change push failed after reconcile",
 			logKeySubID, subID, "server_id", serverID.String(), logKeyErrorClass, errorClass(err), logKeyStage, stageTierPush)
 	}
 }
+
+const (
+	serverTierPushAttempts = 3
+	serverTierPushBackoff  = 200 * time.Millisecond
+)

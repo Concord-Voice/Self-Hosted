@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phonedispatch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -146,6 +148,52 @@ func TestRunPhoneMFAControlUnconfirmedStop(t *testing.T) {
 	})
 	assert.Equal(t, 1, code)
 	assert.Empty(t, out)
-	assert.Contains(t, diag, "closure unconfirmed")
+	assert.Contains(t, diag, "closure not committed error_class=canceled")
 	assert.NotContains(t, diag, "pending=")
+
+	// Committed, then out of time while the permit is outstanding.
+	short, stop := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer stop()
+	code, out, diag = capturePhoneMFAControlOutput(t, func() int {
+		return runPhoneMFAControlVerb(short, db, []string{"close"})
+	})
+	assert.Equal(t, 1, code)
+	assert.Empty(t, out)
+	assert.Contains(t, diag, "closure unconfirmed: committed, waiting on 1 unresolved permit(s) error_class=timeout")
+}
+
+func TestRunPhoneMFAControlResolve(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	resolve := func(rev string) (int, string, string) {
+		return capturePhoneMFAControlOutput(t, func() int {
+			return runPhoneMFAControlVerb(ctx, db, []string{"resolve", "--revision", rev})
+		})
+	}
+
+	// Refused while admission is open.
+	code, out, diag := resolve("1")
+	assert.Equal(t, 1, code)
+	assert.Empty(t, out)
+	assert.Contains(t, diag, "control refused error_class=gate_changed")
+
+	const stuck = "11111111-1111-4111-8111-111111111111"
+	young := uuid.NewString()
+	_, err := db.ExecContext(ctx, `INSERT INTO phone_mfa_dispatch_permits(dispatch_id, revision, created_at)
+ VALUES ($1, 1, clock_timestamp() - interval '5 minutes'), ($2, 1, clock_timestamp())`, stuck, young)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "UPDATE phone_mfa_dispatch_gate SET admission_open=false, revision=2 WHERE singleton")
+	require.NoError(t, err)
+
+	code, out, diag = resolve("2")
+	assert.Equal(t, 1, code, "the young permit is still outstanding")
+	assert.Contains(t, out, "permit resolved dispatch_id="+stuck+" revision=1 created_at=")
+	assert.Contains(t, diag, "waiting on 1 unresolved permit(s)")
+
+	require.NoError(t, phonedispatch.Finish(ctx, db, young, 1))
+	code, out, diag = resolve("2")
+	require.Equal(t, 0, code, diag)
+	assert.Contains(t, out, "admission_open=false pending=0")
+	assert.NotContains(t, out, "permit resolved")
 }

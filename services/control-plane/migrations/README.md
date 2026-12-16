@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000234)
+## Existing Migrations (000001–000235)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -341,7 +341,8 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000231 | server_subscriptions | Adds `server_subscriptions` table (no FK from `server_id` to `servers`, preserving `users -> servers` lock order and server deletion cleanup) and `servers.allow_role_subscription_management BOOLEAN NOT NULL DEFAULT FALSE` under a 3 s `lock_timeout`. A `code` row may carry no Stripe ids. Strips every bit that was undefined before it, bit 36 (`manage_subscription`) included, from `roles.permissions`. Guarded down refuses rollback while any subscription row exists or any server enables role subscription management. |
 | 000232 | server_billing_cancel_outbox | Durable outbox for setting `cancel_at_period_end` on Stripe server subscriptions when a server is deleted. Guarded down locks the table and refuses while any cancellation obligation is pending. |
 | 000233 | create_link_preview_policies | Adds `link_preview_policies`: one opaque encrypted policy row per user, cascaded on account deletion, with a positive version and update timestamp. General preferences never own this record. Apply the server contract before enabling clients that advertise cross-device policy sync. Rollback locks the table and refuses to remove it while any policy remains. |
-| 000234 | add_phone_dispatch_gate | Adds the shared phone MFA dispatch gate and opaque per-send permits. Admission starts open for compatibility. Rollback refuses a closed gate, a missing singleton or unresolved permits. |
+| 000234 | add_phone_dispatch_gate | Adds the shared phone MFA dispatch gate and opaque per-send permits. Admission starts open for compatibility. Rollback refuses a closed gate, a missing singleton or unresolved permits with `restrict_violation`; after a refusal force **234**, never 233. |
+| 000235 | reapply_server_subscription_guards | Runs again the two statements 000231 gained after its first version merged, for a database that applied that first version: the code-row CHECK `server_subscriptions_code_no_stripe_ids_check` (skipped when present; refuses, naming the count, while a code row carries a Stripe id) and the strip of undefined bits 31-32 and 37-61 from `roles.permissions`. Bit 36 is kept. A no-op where the edited 000231 ran. The down drops the CHECK; the strip is irreversible. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
@@ -621,6 +622,22 @@ while the schema is still at 231: confirm the table and column still exist, then
 force **231**. Never force 230, because a following down would run 000230's
 down. A refused 000232 down is the same one step higher: force **232**, never
 231.
+
+The CHECK and the strip were added to 000231 after its first version had merged.
+golang-migrate records only the version number, so a database that applied the
+first version never ran them. Migration 000235 runs both again. Its strip keeps
+bit 36: on such a database bit 36 is live `manage_subscription` authority that
+the first 000231 left in place, so only bits 31-32 and 37-61 are cleared. A
+code row that already carries a Stripe id stops 000235 with `check_violation`
+and the row count; clear the Stripe ids on that row by hand, force **234**, and
+migrate again. 000235's down drops the CHECK only, since the cleared bits are
+not recorded.
+
+A refused 000234 down (`restrict_violation`: the gate is closed, the singleton
+is missing, or a permit remains) leaves **233** recorded dirty while the schema
+is still at 234. Confirm `phone_mfa_dispatch_gate` exists, then force **234**,
+never 233, because a following down would run 000233's down. Reopen the gate or
+drain the permits (`docs/runbooks/phone-mfa.md`), then run the down again.
 
 ## Troubleshooting
 

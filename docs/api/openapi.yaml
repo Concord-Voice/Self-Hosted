@@ -28664,7 +28664,9 @@ components:
             canonical form is decimal digits only. A JSON number or a
             negative value is refused with 400. `null`, `"null"`, `"-0"` or an omitted field is
             read as 0, and leading zeros are accepted, so this request field carries no
-            digits-only pattern.
+            digits-only pattern. A value with any bit outside the defined set (bits 0-30,
+            33-36 and 62; that is, any of bits 31, 32 or 37-61) is refused with 400
+            `{"error":"Invalid request body"}`.
           example: '2048'
         mentionable:
           type: boolean
@@ -28693,7 +28695,9 @@ components:
             `"-0"` is read as 0 and leading zeros are accepted, so this request field carries
             no digits-only pattern. The merged value: an "any rank" bit (33-35)
             is a flag on its base permission, a lone flag means "flag set, base permission
-            off", and only the owner or an Administrator may change one.
+            off", and only the owner or an Administrator may change one. A value with any
+            bit outside the defined set (bits 0-30, 33-36 and 62; that is, any of bits 31,
+            32 or 37-61) is refused with 400 `{"error":"Invalid request body"}`.
         mentionable:
           type: boolean
         display_separately:

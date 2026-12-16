@@ -967,10 +967,13 @@ func (s *AccountService) deleteAccountTx(
 	// mapped Customer is already queued, so ON CONFLICT skips it here. A row
 	// can also sit on a Customer another user is mapped to; the billing worker
 	// skips any Customer still mapped when it runs, so that one is not deleted.
+	// FOR UPDATE holds each row's Customer until the cascade, as for the mapping
+	// above. It rules out DISTINCT; ON CONFLICT DO NOTHING drops the repeats.
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO billing_erasure_outbox (stripe_customer_id)
-		SELECT DISTINCT stripe_customer_id FROM subscriptions
+		SELECT stripe_customer_id FROM subscriptions
 		WHERE user_id = $1 AND source = 'stripe' AND stripe_customer_id IS NOT NULL
+		FOR UPDATE
 		ON CONFLICT (stripe_customer_id) DO NOTHING`, lockedUserID); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{},
 			fmt.Errorf("delete account: enqueue billing erasure of subscription customers: %w", err)
@@ -979,11 +982,13 @@ func (s *AccountService) deleteAccountTx(
 	// payer_user_id is SET NULL by the cascade, so queue the Customer now or the
 	// erased payer's billing would outlive them on a row nobody owns. The row
 	// keeps the Customer ID (the 000231 CHECK requires it on Stripe rows); it
-	// identifies nothing once the worker deletes that Customer.
+	// identifies nothing once the worker deletes that Customer. Locked and
+	// deduplicated as above.
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO billing_erasure_outbox (stripe_customer_id)
-		SELECT DISTINCT stripe_customer_id FROM server_subscriptions
+		SELECT stripe_customer_id FROM server_subscriptions
 		WHERE payer_user_id = $1 AND source = 'stripe' AND stripe_customer_id IS NOT NULL
+		FOR UPDATE
 		ON CONFLICT (stripe_customer_id) DO NOTHING`, lockedUserID); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{},
 			fmt.Errorf("delete account: enqueue billing erasure of server subscription customers: %w", err)

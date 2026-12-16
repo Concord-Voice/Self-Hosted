@@ -306,11 +306,61 @@ control-plane phone-mfa close
 control-plane phone-mfa status
 ```
 
+On a compose deployment, run each command inside the running control-plane
+container, which already has `DATABASE_URL` and the database network:
+
+```text
+docker compose … exec control-plane ./main phone-mfa status
+```
+
+Use `exec`, not `run`. `run` starts a new container, and where egress
+filtering applies that container may not reach the database or may carry a
+different environment.
+
+The verbs:
+
+| Command | Does | Exit |
+|---|---|---|
+| `validate [--require-enabled]` | Checks the phone-MFA settings offline. A failure names the setting, never its value. | 0 valid or disabled, 1 invalid |
+| `status` | Prints `revision`, `admission_open` and `pending`. | 0, or 1 while closed with permits |
+| `close` | Commits the closure, then waits up to 10 seconds for `pending=0`. | 0 confirmed, 1 otherwise |
+| `reopen --revision N` | Opens admission at the exact closed revision when no permit remains. | 0, or 1 refused |
+| `resolve --revision N` | While closed at revision N, removes every permit older than one minute and prints each one. | 0 when none remain, 1 otherwise |
+
+Read `close` failures by their first line:
+
+- `closure not committed error_class=…`: nothing changed and admission may
+  still be open. Fix the cause and run `close` again.
+- `closure unconfirmed: committed, waiting on N unresolved permit(s)`: the
+  closure is durable; N earlier senders have not finished. Check `status`
+  again.
+- `closure unconfirmed: committed, permit count unknown`: the closure is
+  durable but the count could not be read. Check `status` again.
+
+`error_class` is one of `timeout`, `canceled`, `gate_changed` or `database`.
+The commands never print database errors, which can carry connection details.
+
 Closure commits before waiting for previously admitted senders. Require a
 successful command with `admission_open=false` and `pending=0` at the closed
-revision. A timeout leaves confirmation pending. Check status again. A lost
-sender can leave a durable permit. Keep dispatch closed and escalate for
-verified isolation and reconciliation. Never clear a permit based on age alone.
+revision. A timeout leaves confirmation pending. Check status again.
+
+A sender's permit is normally removed within ten seconds of its admission.
+The server retries a failed removal briefly, then logs
+`failure_class=phone_dispatch_permit_finish` with the dispatch ID and revision
+and leaves the permit in place, which keeps the gate fail-closed. To recover a
+stuck permit:
+
+1. Keep dispatch closed. Confirm from that log line, or from the provider's
+   records for the dispatch ID, that the sender is gone: its replica stopped or
+   its request finished.
+2. Run `control-plane phone-mfa resolve --revision <closed-revision>`. It only
+   removes permits older than one minute, and only while the gate is closed at
+   that revision, so a sender still inside its ten-second window is never
+   removed. Keep its output: each `permit resolved dispatch_id=… revision=…
+   created_at=…` line is the record of a permit removed by hand.
+3. Run `status` and require `pending=0` before `reopen`.
+
+Never resolve a permit on age alone while its replica may still be running.
 A provider timeout may leave delivery unknown after the sender has finished.
 If the sender confirms it never called the provider, it releases a first
 reservation or restores the previous verification and its original destination
@@ -327,6 +377,10 @@ Migration 234 operates on the connection's current schema. Its rollback uses
 a three-second local lock timeout before taking exclusive table locks. A lock
 timeout leaves the gate tables in place. Let active work complete, confirm the
 gate is open with no permits, then retry the rollback with the same schema.
+The rollback also refuses, with SQLSTATE `23001` (`restrict_violation`), while
+the gate is closed or any permit remains. A refused or timed-out rollback leaves
+version 233 recorded dirty with the schema still at 234: force **234**, never
+233, then reopen the gate or drain the permits and retry.
 
 Use `control-plane phone-mfa validate --require-enabled` before enabling a
 candidate. It checks the supplied phone-MFA configuration without starting the
