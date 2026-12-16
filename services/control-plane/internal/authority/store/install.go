@@ -302,7 +302,9 @@ func (m *merge) addInstalled(ctx context.Context, q queryer, typ, query string) 
 }
 
 // noteInstalled records an installed row: offer skips its msg, and differs
-// refuses another delegation at its (gen, serial).
+// refuses another delegation at its (gen, serial). An installed delegation
+// that does not decode is ErrLegacyLayout: 0.4.x installed revision-1 rows,
+// which legacy-trust-reset removes (legacyreset.go).
 func (m *merge) noteInstalled(sg ac.Signed) error {
 	dg := ac.Digest(sg.Msg)
 	m.installed[string(dg)] = true
@@ -311,7 +313,7 @@ func (m *merge) noteInstalled(sg ac.Signed) error {
 	}
 	d, err := ac.DecodeDelegation(sg.Msg)
 	if err != nil {
-		return errors.Join(ErrTrustUnusable, err)
+		return installedLayoutError(err)
 	}
 	m.installedDel[[2]uint64{d.ProductRootGen, d.Serial}] = dg
 	return nil
