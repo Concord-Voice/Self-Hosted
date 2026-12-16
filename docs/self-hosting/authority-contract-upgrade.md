@@ -23,7 +23,7 @@ concord-selfhost health
 2. It archives the original `public/anchors`, `public/trust` and `ceremony/delegation-N.signed` files to `ceremony/rev1/`. It never changes or deletes this archive.
 3. It converts the archive into a staging directory with `authority-ceremony convert-rev1` (below). If the conversion refuses, it removes what this run made and changes nothing else.
 4. It stops the authority and swaps the converted anchors, trust and delegation records into `public/` and `ceremony/`.
-5. It starts the authority's database and runs the authority owner's `migrate` and `legacy-trust-reset` steps. `legacy-trust-reset` deletes the delegation rows that 0.4.x installed, which this release cannot read. It refuses if the realm has served any account.
+5. It starts the authority's database and runs the authority owner's `migrate` and `legacy-trust-reset` steps. `legacy-trust-reset` deletes the delegation rows that 0.4.x installed, which this release cannot read. It refuses, and deletes nothing, if the authority has recorded anything beyond its trust rows: an account, a device or account event, a key binding, a request, an imported population, a revoked key or a succession.
 6. It moves the new ceremony tool to `tools/authority-ceremony`, then starts the authority and checks that it stays up.
 7. Last, it writes `public/contract-rev`, the mark of a finished upgrade.
 8. It prints the new anchors SHA-384. Record it where you recorded the digest that `authority init` printed. The anchors file gained a field, so its digest changed even though its keys did not.
