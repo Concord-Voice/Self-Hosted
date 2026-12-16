@@ -14,6 +14,8 @@ A succession always goes from the current generation N to generation N+1. The ce
 
 ## Before you start
 
+If the authority was set up on 0.4.0 or 0.4.1, run `concord-selfhost authority upgrade-contract` first ([Authority contract upgrade](authority-contract-upgrade.md)). The ceremony tool reads only contract `v1r2` anchors and trust.
+
 You need:
 
 - The anchors file and the current trust file (`public/anchors` and `public/trust` under the authority directory).
