@@ -224,9 +224,9 @@ type MFAMask struct {
 // unchanged. Otherwise bit 62 is EXPANDED into ConcretePermissions — an
 // Administrator keeps every non-dangerous concrete bit, because Permission.Has
 // stops short-circuiting once bit 62 is cleared — and the dangerous bits are
-// removed. Apply never touches bits 31–32 and 37–61; no stored role holds
-// them, because role writes refuse them and 000231/000235 cleared them. Bit 63
-// is never set. Apply is idempotent.
+// removed. Undefined bits 31–32 and 37–61 pass through untouched, though no
+// stored role holds them: role writes refuse them and 000231/000235 cleared
+// them. Bit 63 is never set. Apply is idempotent.
 func (m MFAMask) Apply(p Permission) Permission {
 	if !m.Enforcing || m.Enrolled {
 		return p
