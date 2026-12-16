@@ -649,8 +649,14 @@ jobs:
       # skip — that belongs to the COMBINED actions/cache post-step. This is
       # actions/cache/save, which runs under a NullStateProvider, reads no
       # restore state, and therefore always attempts the save.)
-      # Per-merge entries accumulate instead, bounded by GitHub Actions cache
-      # eviction (~11 main merges/week x ~528 MB ~= 6 GB steady state).
+      # One entry per nightly or manual main run accumulates instead, bounded
+      # by GitHub Actions cache eviction (~7 nightly runs/week x ~528 MB ~= 4 GB
+      # steady state, plus any manual runs).
+      #
+      # The event check is an ALLOWLIST of the two caller events that may
+      # write: a new caller of build.yml (merge_group, push, a reusable
+      # workflow fired by a bot) saves nothing until it is added here, so a
+      # trigger that runs untrusted code can never seed the shared cache.
       #
       # `matrix.shard == 1` is load-bearing too: this is a sharded matrix, and
       # every shard would otherwise race an identical key on every main push —
@@ -667,7 +673,7 @@ jobs:
       # nothing. Deliberate — a broken build's compile cache is valid, but not
       # worth the risk of pinning a bad baseline.
       - name: Save Go build cache (main only, shard 1 only)
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && matrix.shard == 1
+        if: contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && github.ref == 'refs/heads/main' && matrix.shard == 1
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
@@ -788,12 +794,13 @@ jobs:
   # job compiled the whole module first and took about 10 minutes. This job
   # runs the same lint on main, on the same runner type, and saves the Go
   # build cache and golangci-lint's own cache to GitHub's store, where every
-  # PR can restore them. Skipped on pull requests: a PR-scoped entry is
-  # unreadable by other PRs. The ${{ github.sha }} suffix keeps each save a
+  # PR can restore them. It runs only for the nightly and manual callers (an
+  # allowlist, for the reason given at the GOCACHE save above); a PR-scoped
+  # entry would be unreadable by other PRs. The ${{ github.sha }} suffix keeps each save a
   # new key (a fixed key is reserved once and never updated).
   golangci-lint-cache:
     name: golangci-lint cache (main)
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
