@@ -24,8 +24,15 @@ func TestUnresolvedProfileUploadEvidenceQuery_UsesCollateCIndex(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tx.Rollback() })
 	// Planner choice only: no data is needed, so forbid the alternatives.
+	// Plain and index-only scans are off too. Under the LIMIT the planner may
+	// otherwise walk the whole COLLATE "C" index with the ranges as a Filter,
+	// depending on the table's visibility map, so the plan flipped between
+	// runs. A bitmap scan needs an index condition, so the only plan left
+	// that uses the index is the one this test asserts.
 	for _, stmt := range []string{
 		`SET LOCAL enable_seqscan = off`,
+		`SET LOCAL enable_indexscan = off`,
+		`SET LOCAL enable_indexonlyscan = off`,
 		`SET LOCAL plan_cache_mode = force_generic_plan`,
 		`PREPARE evidence_plan AS ` + unresolvedProfileUploadEvidenceQuery,
 	} {
