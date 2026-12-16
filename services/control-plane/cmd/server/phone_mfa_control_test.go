@@ -191,7 +191,8 @@ func TestRunPhoneMFAControlResolve(t *testing.T) {
 	code, out, diag = resolve("2")
 	assert.Equal(t, 1, code, "the young permit is still outstanding")
 	assert.Contains(t, out, "permit resolved dispatch_id="+stuck+" revision=1 created_at=")
-	assert.Contains(t, diag, "waiting on 1 unresolved permit(s)")
+	assert.Contains(t, diag, "phone MFA dispatch permits still outstanding: 1")
+	assert.NotContains(t, diag, "closure unconfirmed")
 
 	require.NoError(t, phonedispatch.Finish(ctx, db, young, 1))
 	code, out, diag = resolve("2")

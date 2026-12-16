@@ -176,6 +176,12 @@ func reportPhoneMFAControl(verb string, state phonedispatch.State, err error) in
 		fmt.Fprintf(os.Stderr, "phone MFA dispatch control refused error_class=%s\n", phoneMFAControlErrorClass(err))
 		return 1
 	}
+	if verb == "resolve" && err == nil && state.Pending != 0 {
+		// resolve closed nothing: these permits are too young to remove.
+		fmt.Fprintf(os.Stderr, "phone MFA dispatch permits still outstanding: %d\n", state.Pending)
+		_ = printPhoneMFAControlState(os.Stderr, state)
+		return 1
+	}
 	if err != nil || (!state.Open && state.Pending != 0) {
 		// The closure committed; earlier senders may still start until
 		// pending reaches 0 at the closed revision.

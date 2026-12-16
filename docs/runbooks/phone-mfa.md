@@ -357,7 +357,9 @@ stuck permit:
    removes permits older than one minute, and only while the gate is closed at
    that revision, so a sender still inside its ten-second window is never
    removed. Keep its output: each `permit resolved dispatch_id=… revision=…
-   created_at=…` line is the record of a permit removed by hand.
+   created_at=…` line is the record of a permit removed by hand. If it ends
+   with `permits still outstanding: N`, those permits are younger than one
+   minute: wait and run it again.
 3. Run `status` and require `pending=0` before `reopen`.
 
 Never resolve a permit on age alone while its replica may still be running.

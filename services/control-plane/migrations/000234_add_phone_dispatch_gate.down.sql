@@ -14,10 +14,11 @@ BEGIN
         RAISE EXCEPTION 'cannot roll back phone dispatch gate: migration objects are missing'
             USING ERRCODE = 'restrict_violation';
     END IF;
-    -- Permits first, then the gate: the order Admit's INSERT ... SELECT ...
-    -- FOR SHARE takes them, so a down and a live admission cannot deadlock.
+    -- Gate first, then permits: the order every gate transaction takes them.
+    -- An admission reads the gate (OpenRevision) before Admit inserts its
+    -- permit, so taking permits first could deadlock against a live one.
     EXECUTE format(
-        'LOCK TABLE %I.phone_mfa_dispatch_permits, %I.phone_mfa_dispatch_gate IN ACCESS EXCLUSIVE MODE',
+        'LOCK TABLE %I.phone_mfa_dispatch_gate, %I.phone_mfa_dispatch_permits IN ACCESS EXCLUSIVE MODE',
         migration_schema, migration_schema);
     EXECUTE format(
         'SELECT admission_open FROM %I.phone_mfa_dispatch_gate WHERE singleton = TRUE',
