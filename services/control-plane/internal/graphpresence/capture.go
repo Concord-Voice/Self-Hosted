@@ -99,6 +99,7 @@ func (r *Reconciler) CaptureInTx(
 	if err := r.captureTopologyMarkers(ctx, tx, policy, focal, plan); err != nil {
 		return nil, err
 	}
+	addPriorTopologyAudience(plan, subject)
 
 	// STEP 7. The CAPTURE savepoint. It is opened AFTER the markers, so the
 	// step-8 degrade cannot reach them.
@@ -328,12 +329,33 @@ func (r *Reconciler) captureTopologyMarkers(
 	// STEP 6. The pre-mutation Custom Status audiences, read BEFORE the write
 	// mutates the graph they derive from. Fail CLOSED under any posture: C2 has
 	// no staleness horizon.
-	before, audienceErr := r.captureTopologyBefore(ctx, tx, focal)
+	before, erasureQueued, audienceErr := r.captureTopologyBefore(ctx, tx, focal)
 	if audienceErr != nil {
 		return audienceErr
 	}
 	plan.topologyBefore = before
+	plan.topologyErasureQueued = erasureQueued
 	return nil
+}
+
+// addPriorTopologyAudience adds the subject's PriorAudience to the Principal's
+// pre-mutation Custom Status audience. Only when the in-transaction read found
+// the Principal active: prepareTopologyPlan rejects an audience on an inactive
+// operation, and an inactive Principal has no Custom Status to clear. The
+// Principal is never its own viewer.
+func addPriorTopologyAudience(plan *Plan, subject presencecapture.Subject) {
+	if len(subject.PriorAudience) == 0 || !plan.hasTopology {
+		return
+	}
+	before := plan.topologyBefore[subject.Principal]
+	if before == nil {
+		return
+	}
+	for _, viewer := range subject.PriorAudience {
+		if viewer != subject.Principal && viewer != uuid.Nil {
+			before[viewer] = true
+		}
+	}
 }
 
 // planForBoundExceeded decides what an over-large capture resolves to.

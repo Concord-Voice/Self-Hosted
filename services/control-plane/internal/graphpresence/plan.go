@@ -124,6 +124,11 @@ type Plan struct {
 	// row and never an edge. A nil entry means the sender was inactive, which
 	// is the only value prepareTopologyPlan accepts for one.
 	topologyBefore map[uuid.UUID]map[uuid.UUID]bool
+
+	// topologyErasureQueued names the senders whose account erasure is queued.
+	// The erasure stored their audience when it was queued and clears only that
+	// set, so this mutation may clear their viewers but must add none.
+	topologyErasureQueued map[uuid.UUID]bool
 }
 
 var _ presencecapture.Plan = (*Plan)(nil)

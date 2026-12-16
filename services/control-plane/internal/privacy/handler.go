@@ -201,8 +201,8 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 	if !ok {
 		return
 	}
-	identity, ok := loginfamily.AccessIdentityFromContext(c.Request.Context())
-	if !ok || identity.UserID.String() != userID {
+	identity, ok := erasureActor(c, userID)
+	if !ok {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthenticationRequired})
 		return
 	}
@@ -242,8 +242,14 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 	// deliveryFailed marks a DURABLE erasure whose presence delivery did not
 	// settle. The account is gone; only the fan-out failed.
 	var deliveryFailed bool
-	if err = h.account.DeleteAccount(c.Request.Context(), erasure); err != nil {
-		if h.writeDeleteAccountFailure(c, userID, err) {
+	// queued marks an erasure whose job committed and disabled the account but
+	// had not finished when DeleteAccount returned; the worker resumes it.
+	var queued bool
+	if err = h.account.DeleteAccount(c.Request.Context(), erasure); errors.Is(err, users.ErrErasureQueued) {
+		queued = true
+		h.logErasureQueued()
+	} else if err != nil {
+		if h.writeDeleteAccountFailure(c, err) {
 			return
 		}
 		// Returning here would be two separate failures. First it would answer
@@ -257,14 +263,42 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 		deliveryFailed = true
 	}
 
+	h.finishErasureResponse(c, userID, queued, deliveryFailed)
+}
+
+// erasureActor returns the request's access identity when it belongs to
+// userID; any other identity, or none, is refused.
+func erasureActor(c *gin.Context, userID string) (loginfamily.AccessIdentity, bool) {
+	identity, ok := loginfamily.AccessIdentityFromContext(c.Request.Context())
+	return identity, ok && identity.UserID.String() == userID
+}
+
+// logErasureQueued reports a queued erasure job. Like every erase-account log
+// line it names no account.
+func (h *Handler) logErasureQueued() {
+	if h.log != nil {
+		h.log.Warn("erase-account: erasure job queued", "failure_class", "erasure_job")
+	}
+}
+
+// finishErasureResponse de-authorizes the erased account's access tokens and
+// writes the response that matches how far the erasure got.
+func (h *Handler) finishErasureResponse(c *gin.Context, userID string, queued, deliveryFailed bool) {
 	if err := h.revokeAccessTokens(c, userID); err != nil {
 		if h.log != nil {
 			h.log.Error("erase-account: access token revocation failed",
-				"user_id", userID,
 				"error", err,
 			)
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "access token revocation failed"})
+		return
+	}
+
+	// Disabled and de-authorized; the job deletes the account when it finishes.
+	// The client observes completion when the account no longer exists (any
+	// further request with its credentials answers as for an unknown account).
+	if queued {
+		c.JSON(http.StatusAccepted, gin.H{"status": "erasure_in_progress"})
 		return
 	}
 
@@ -389,7 +423,7 @@ func (h *Handler) writeEmailConfirmationError(c *gin.Context, err error) {
 //
 // The arms are checked in this exact order; an error wrapping several
 // sentinels takes the first matching arm.
-func (h *Handler) writeDeleteAccountFailure(c *gin.Context, userID string, err error) bool {
+func (h *Handler) writeDeleteAccountFailure(c *gin.Context, err error) bool {
 	var verificationErr *stepup.Error
 	if errors.As(err, &verificationErr) {
 		verificationErr.Write(c)
@@ -421,7 +455,6 @@ func (h *Handler) writeDeleteAccountFailure(c *gin.Context, userID string, err e
 	case !errors.Is(err, presencecapture.ErrPostCommitDelivery):
 		if h.log != nil {
 			h.log.Error("erase-account: account deletion failed",
-				"user_id", userID,
 				"error", err,
 			)
 		}
@@ -430,7 +463,6 @@ func (h *Handler) writeDeleteAccountFailure(c *gin.Context, userID string, err e
 	}
 	if h.log != nil {
 		h.log.Error("erase-account: presence delivery did not settle",
-			"user_id", userID,
 			"failure_class", "delivery",
 			"error", err,
 		)
