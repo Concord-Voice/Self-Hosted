@@ -363,3 +363,20 @@ func TestRev1InsertsAreTheRevision2Positions(t *testing.T) {
 	require.Equal(t, `["x"]`, string(positions(t, d.Encode())[rev1Inserts["delegation"].at]))
 	require.True(t, bytes.HasPrefix(up, msgs[0][:len(msgs[0])-1]))
 }
+
+// checkConverted compares the whole high water, min_valid_serial included:
+// output whose floor differs from the input's is refused.
+func TestCheckConvertedComparesMinValid(t *testing.T) {
+	in := archive(t, nil)
+	out := filepath.Join(t.TempDir(), "staging")
+	code, _, stderr := convert(t, in, out, keyFiles(t, "primary-a", "primary-b")...)
+	require.Equal(t, 0, code, stderr)
+	a, _, items, err := readRev1(in)
+	require.NoError(t, err)
+	require.NoError(t, checkConverted(out, a, items), "the control")
+	last := len(items) - 1
+	require.Equal(t, uint64(2), items[last].d.MinValidSerial)
+	items[last].d.MinValidSerial = 1
+	err = checkConverted(out, a, items)
+	require.ErrorContains(t, err, "min_valid 2, not generation 0 serial 2 min_valid 1")
+}

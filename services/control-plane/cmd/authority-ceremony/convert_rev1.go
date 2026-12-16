@@ -332,13 +332,17 @@ func checkConverted(dir string, a ac.Anchors, items []rev1Delegation) error {
 		!bytes.Equal(pb, a.PrimaryB) || !bytes.Equal(ra, a.RecoveryA) || !bytes.Equal(rb, a.RecoveryB) {
 		return errors.New("the converted trust does not hold the input's realm and four keys")
 	}
-	var want uint64
+	// The input's high water: its highest serial, all of generation 0, and
+	// that delegation's min_valid_serial, which a client's T11 floor reads.
+	var want ac.Delegation
 	for _, it := range items {
-		want = max(want, it.d.Serial)
+		if it.d.Serial >= want.Serial {
+			want = it.d
+		}
 	}
-	if hw := tr.HighWater(); hw.Gen != 0 || hw.Serial != want {
-		return fmt.Errorf("the converted trust's high water is generation %d serial %d, not generation 0 serial %d",
-			hw.Gen, hw.Serial, want)
+	if hw := tr.HighWater(); hw.Gen != 0 || hw.Serial != want.Serial || hw.MinValid != want.MinValidSerial {
+		return fmt.Errorf("the converted trust's high water is generation %d serial %d min_valid %d, not generation 0 serial %d min_valid %d",
+			hw.Gen, hw.Serial, hw.MinValid, want.Serial, want.MinValidSerial)
 	}
 	return nil
 }
