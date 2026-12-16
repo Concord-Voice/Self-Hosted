@@ -15,8 +15,7 @@ import (
 // role/user SBAC overrides in one fresh database query.
 func (r *Resolver) FilterVisibleUserIDsForChannelFresh(
 	ctx context.Context,
-	serverID string,
-	channelID string,
+	serverID, channelID string,
 	candidateUserIDs []string,
 ) (viewerIDs []string, returnErr error) {
 	return filterVisibleUserIDsForChannel(ctx, r.db, serverID, channelID, candidateUserIDs)
@@ -27,8 +26,7 @@ func (r *Resolver) FilterVisibleUserIDsForChannelFresh(
 func (r *Resolver) FilterVisibleUserIDsForChannelTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	serverID string,
-	channelID string,
+	serverID, channelID string,
 	candidateUserIDs []string,
 ) (viewerIDs []string, returnErr error) {
 	return filterVisibleUserIDsForChannel(ctx, tx, serverID, channelID, candidateUserIDs)
@@ -48,8 +46,7 @@ type channelViewerQueryer interface {
 func filterVisibleUserIDsForChannel(
 	ctx context.Context,
 	queryer channelViewerQueryer,
-	serverID string,
-	channelID string,
+	serverID, channelID string,
 	candidateUserIDs []string,
 ) (viewerIDs []string, returnErr error) {
 	if len(candidateUserIDs) == 0 {

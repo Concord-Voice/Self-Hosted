@@ -70,6 +70,7 @@ type controlPlaneSubcommandRunners struct {
 	voiceEnforcementRollout func([]string) int
 	voiceCommandOwner       func([]string) int
 	migrations              func([]string) int
+	phoneMFA                func([]string) int
 }
 
 func dispatchControlPlaneSubcommand(args []string) (int, bool) {
@@ -82,6 +83,7 @@ func dispatchControlPlaneSubcommand(args []string) (int, bool) {
 		migrations: func(a []string) int {
 			return runMigrationsCtl(a, os.Getenv, os.Stdout, os.Stderr)
 		},
+		phoneMFA: runPhoneMFAControl,
 	})
 }
 
@@ -105,13 +107,15 @@ func dispatchControlPlaneSubcommandWithRunners(
 		return runners.voiceCommandOwner(args[2:]), true
 	case "migrations":
 		return runners.migrations(args[2:]), true
+	case "phone-mfa":
+		return runners.phoneMFA(args[2:]), true
 	case "serve":
 		return 0, false
 	default:
 		if args[1] == "" {
 			return 0, false
 		}
-		fmt.Fprintln(os.Stderr, "usage: control-plane [admin|activity-history|storage-probe|voice-enforcement-rollout|voice-command-owner|migrations] ...")
+		fmt.Fprintln(os.Stderr, "usage: control-plane [admin|activity-history|storage-probe|voice-enforcement-rollout|voice-command-owner|migrations|phone-mfa] ...")
 		return 64, true
 	}
 }

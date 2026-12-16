@@ -41,7 +41,7 @@ run() {
     local out
     out=$(CV_REVIEW_FIXTURE="$TMP/f.json" CV_SKIP_EXISTENCE_CHECKS=1 "$SCRIPT" 999 2>&1)
     local got=$?
-    if [ "$got" -eq "$want" ]; then
+    if [[ "$got" -eq "$want" ]]; then
         printf '  ok   %-52s (exit %d)\n' "$name" "$got"
         pass=$((pass + 1))
     else
@@ -389,11 +389,12 @@ run "ok: a human reconciliation still counts beside a machine one" 0 \
 
 # --- Roster validation: an alias is a key, so it is validated before trust ---
 badroster() { # badroster <name> <expected-exit> <roster-json>
-    printf '%s' "$3" > "$TMP/bad.json"
+    local name="$1" want="$2" roster="$3"
+    printf '%s' "$roster" > "$TMP/bad.json"
     printf '%s' "$(doc "" "$(botsay gitar-bot 'verdict'),$(human '<!-- cv-review-reconciliation -->\nNothing to see here.')")" > "$TMP/f.json"
     local out; out=$(CV_REVIEW_FIXTURE="$TMP/f.json" CV_REPO_CONFIG="$TMP/bad.json" CV_SKIP_EXISTENCE_CHECKS=1 "$SCRIPT" 999 2>&1); local got=$?
-    if [ "$got" -eq "$2" ]; then printf '  ok   %-52s (exit %d)\n' "$1" "$got"; pass=$((pass+1))
-    else printf '  FAIL %-52s (want %d, got %d)\n' "$1" "$2" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
+    if [[ "$got" -eq "$want" ]]; then printf '  ok   %-52s (exit %d)\n' "$name" "$got"; pass=$((pass+1))
+    else printf '  FAIL %-52s (want %d, got %d)\n' "$name" "$want" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
 }
 
 badroster "STOP: single-space name is a universal alias" 2 \
@@ -662,10 +663,11 @@ badroster "ok: a login-only entry needs no match at all" 1 \
 # accept, so requiring its literal login is the honest bar. This must not
 # silently pass on a display name the roster never declared.
 noroster() { # noroster <name> <expected-exit> <fixture>
-    printf '%s' "$3" > "$TMP/f.json"
+    local name="$1" want="$2" fixture="$3"
+    printf '%s' "$fixture" > "$TMP/f.json"
     local out; out=$(CV_REVIEW_FIXTURE="$TMP/f.json" CV_SKIP_EXISTENCE_CHECKS=1 CV_REPO_CONFIG="$TMP/absent.json" "$SCRIPT" 999 2>&1); local got=$?
-    if [ "$got" -eq "$2" ]; then printf '  ok   %-52s (exit %d)\n' "$1" "$got"; pass=$((pass+1))
-    else printf '  FAIL %-52s (want %d, got %d)\n' "$1" "$2" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
+    if [[ "$got" -eq "$want" ]]; then printf '  ok   %-52s (exit %d)\n' "$name" "$got"; pass=$((pass+1))
+    else printf '  FAIL %-52s (want %d, got %d)\n' "$name" "$want" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
 }
 
 noroster "no roster: display name alone does NOT satisfy coverage" 1 \
@@ -686,7 +688,7 @@ run "FAIL-CLOSED: null pullRequest is exit 2, not a pass" 2 \
 printf '#!/bin/sh\necho "error connecting to api.github.com" >&2\nexit 1\n' > "$TMP/gh"
 chmod +x "$TMP/gh"
 out=$(PATH="$TMP:$PATH" "$SCRIPT" 999 2>&1); got=$?
-if [ "$got" -eq 2 ]; then
+if [[ "$got" -eq 2 ]]; then
     printf '  ok   %-52s (exit 2)\n' "FAIL-CLOSED: gh failure on live path is exit 2"
     pass=$((pass + 1))
 else
@@ -731,21 +733,68 @@ SHIM
     chmod +x "$TMP/gh"
 }
 run_shim() { # run_shim <name> <expected-exit> <fixture> <pr-view-behavior> [output-substring]
-    local name="$1" want="$2" json="$3"
-    gh_shim "$4"
+    # OPEN_OK (default 0) sets CV_COMPANION_OPEN_OK: 1 = review in progress, 0 = merge gate.
+    local name="$1" want="$2" json="$3" behavior="$4" expect="${5:-}"
+    gh_shim "$behavior"
     printf '%s' "$json" > "$TMP/f.json"
-    local out; out=$(CV_REVIEW_FIXTURE="$TMP/f.json" PATH="$TMP:$PATH" "$SCRIPT" 999 2>&1); local got=$?
-    if [[ "$got" -eq "$want" && "$out" == *"${5:-}"* ]]; then printf '  ok   %-52s (exit %d)\n' "$name" "$got"; pass=$((pass+1))
+    local out; out=$(CV_COMPANION_OPEN_OK="${OPEN_OK:-0}" CV_REVIEW_FIXTURE="$TMP/f.json" PATH="$TMP:$PATH" "$SCRIPT" 999 2>&1); local got=$?
+    if [[ "$got" -eq "$want" && "$out" == *"$expect"* ]]; then printf '  ok   %-52s (exit %d)\n' "$name" "$got"; pass=$((pass+1))
     else printf '  FAIL %-52s (want %d, got %d)\n' "$name" "$want" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
 }
 
 COMPANION_DOC="$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: companion evidence: #1234 -->')")" "$BOT_TOP,$RECON")"
 
-run_shim "Assertion 2: companion PR is open -> pass" 0 "$COMPANION_DOC" \
-    'echo "https://github.com/example-org/example-repo/pull/1234 OPEN"; exit 0'
+OPEN_OK=1 run_shim "Assertion 2: open companion, review in progress -> pass" 0 "$COMPANION_DOC" \
+    'echo "https://github.com/example-org/example-repo/pull/1234 OPEN"; exit 0' \
+    "companion PR #1234 is open; it must merge"
+
+# The merge gate: an open companion can still change or never land, so the PR
+# it fixes is not approved or merged until the companion has merged.
+run_shim "Assertion 2: open companion at the merge gate -> block" 1 "$COMPANION_DOC" \
+    'echo "https://github.com/example-org/example-repo/pull/1234 OPEN"; exit 0' \
+    "companion PR #1234 is still open"
+
+# Only the exact value 1 relaxes the gate.
+OPEN_OK=true run_shim "Assertion 2: OPEN_OK other than 1 -> block" 1 "$COMPANION_DOC" \
+    'echo "https://github.com/example-org/example-repo/pull/1234 OPEN"; exit 0' \
+    "companion PR #1234 is still open"
+
+OPEN_OK=1 run_shim "Assertion 2: merged companion, review in progress -> pass" 0 "$COMPANION_DOC" \
+    'echo "https://github.com/example-org/example-repo/pull/1234 MERGED"; exit 0'
 
 run_shim "Assertion 2: companion PR is merged -> pass" 0 "$COMPANION_DOC" \
     'echo "https://github.com/example-org/example-repo/pull/1234 MERGED"; exit 0'
+
+# Every merge-gate call site in the skills must pin CV_COMPANION_OPEN_OK=0, so a
+# shell that exported 1 cannot relax the merged-companion requirement. Run each
+# site's own command line with an exported 1: it must still block.
+merge_sites=0
+for skill in "$(dirname "$SCRIPT")/SKILL.md" "$(dirname "$SCRIPT")/../dev-lifecycle/SKILL.md"; do
+    [[ -f "$skill" ]] || continue
+    # Each skill has at most one review-time run (=1). A second =1 site means a
+    # merge-gate run was flipped to the relaxed value, which the loop below would skip.
+    review_sites=$(grep -cE 'CV_COMPANION_OPEN_OK=1 bash -c "\$GATE_SH" check-review-dispositions' "$skill" || true)
+    if [[ "$review_sites" -le 1 ]]; then
+        printf '  ok   %-52s\n' "at most one review-time site (${skill##*/skills/})"; pass=$((pass+1))
+    else
+        printf '  FAIL %-52s (found %d)\n' "at most one review-time site (${skill##*/skills/})" "$review_sites"; fail=$((fail+1))
+    fi
+    while IFS= read -r site; do
+        merge_sites=$((merge_sites+1))
+        gh_shim 'echo "https://github.com/example-org/example-repo/pull/1234 OPEN"; exit 0'
+        printf '%s' "$COMPANION_DOC" > "$TMP/f.json"
+        out=$(GATE_SH=$(<"$SCRIPT") PR_NUMBER=999 CV_COMPANION_OPEN_OK=1 CV_REVIEW_FIXTURE="$TMP/f.json" \
+            PATH="$TMP:$PATH" bash -c "$site" 999 2>&1); got=$?
+        if [[ "$got" -eq 1 && "$out" == *"companion PR #1234 is still open"* ]]; then
+            printf '  ok   %-52s (exit %d)\n' "merge gate ignores exported OPEN_OK (${skill##*/skills/})" "$got"; pass=$((pass+1))
+        else
+            printf '  FAIL %-52s (want 1, got %d)\n' "merge gate ignores exported OPEN_OK (${skill##*/skills/})" "$got"
+            printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1))
+        fi
+    done < <(grep -E 'bash -c "\$GATE_SH" check-review-dispositions' "$skill" | grep -v 'CV_COMPANION_OPEN_OK=1')
+done
+if [[ "$merge_sites" -ge 1 ]]; then printf '  ok   %-52s\n' "merge-gate call sites found ($merge_sites)"; pass=$((pass+1))
+else printf '  FAIL %-52s\n' "no merge-gate call site found in SKILL.md"; fail=$((fail+1)); fi
 
 run_shim "Assertion 2: companion PR closed unmerged -> block" 1 "$COMPANION_DOC" \
     'echo "https://github.com/example-org/example-repo/pull/1234 CLOSED"; exit 0' \
@@ -775,12 +824,12 @@ esac
 SHIM
 chmod +x "$TMP/gh"
 out=$(PATH="$TMP:$PATH" "$SCRIPT" 999 2>&1); got=$?
-if [ "$got" -eq 2 ]; then printf '  ok   %-52s (exit 2)\n' "FAIL-CLOSED: graphql failure is exit 2"; pass=$((pass+1))
+if [[ "$got" -eq 2 ]]; then printf '  ok   %-52s (exit 2)\n' "FAIL-CLOSED: graphql failure is exit 2"; pass=$((pass+1))
 else printf '  FAIL %-52s (want 2, got %d)\n' "FAIL-CLOSED: graphql failure is exit 2" "$got"; fail=$((fail+1)); fi
 
 # A missing fixture file exited 1 ("blocking violations") instead of 2.
 out=$(CV_REVIEW_FIXTURE="$TMP/does-not-exist.json" "$SCRIPT" 999 2>&1); got=$?
-if [ "$got" -eq 2 ]; then printf '  ok   %-52s (exit 2)\n' "FAIL-CLOSED: unreadable fixture is exit 2"; pass=$((pass+1))
+if [[ "$got" -eq 2 ]]; then printf '  ok   %-52s (exit 2)\n' "FAIL-CLOSED: unreadable fixture is exit 2"; pass=$((pass+1))
 else printf '  FAIL %-52s (want 2, got %d)\n' "FAIL-CLOSED: unreadable fixture is exit 2" "$got"; fail=$((fail+1)); fi
 
 # --- Live-path pagination ----------------------------------------------------
@@ -1288,4 +1337,4 @@ echo 'PASS: linked maintainer source and current formal decision fixtures'
 
 echo ""
 echo "passed: $pass   failed: $fail"
-[ "$fail" -eq 0 ] || exit 1
+[[ "$fail" -eq 0 ]] || exit 1

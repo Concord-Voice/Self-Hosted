@@ -48,7 +48,7 @@ before allocation; it does not change existing rows or reads.
 | `auth.emailVerificationRequired` | boolean | Always `true` — password registration always requires email verification; SMTP only changes delivery (real email vs the dev stdout/Redis code path). |
 | `auth.mfaEnabled` | boolean | Always `true` (MFA is structurally available). |
 | `auth.mfaMethods` | string[] | `["totp"]`, plus `"webauthn"` when a WebAuthn RP is configured. Always present (never `null`). |
-| `auth.phoneMfa` | object, optional | Present only after a complete, enabled phone-MFA configuration has passed startup validation. Its `enabled` value is `true`; `routes` lists the available `text` and/or `whatsapp` choices; `consentVersion`, `consentRetentionDays`, `termsUrl`, and `privacyUrl` are the operator's delivery disclosure; `recoverySupported` says the server supports the phone leg of hardened recovery. It never includes a Twilio identifier, credential, enrolled number, or account-specific state. A missing object means the client must not render phone enrollment or delivery controls. |
+| `auth.phoneMfa` | object, optional | Present only after a complete, enabled phone-MFA configuration has passed startup validation. Its `enabled` value is `true`; `routes` lists the available `text` and/or `whatsapp` choices; `consentVersion`, `consentRetentionDays`, `termsUrl`, and `privacyUrl` are the operator's delivery disclosure; `recoverySupported` says the server supports the phone leg of hardened recovery. `enrollmentPolicyVersion: 1` means clients must read the authenticated enrollment decision before offering setup or replacement. It never includes a provider identifier, credential, enrolled number, or account-specific state. A missing object means the client must not render phone enrollment or delivery controls. |
 | `auth.oauthProviders` | string[] | Subset of `["google","apple"]` per server SSO config on SaaS. Always `[]` on self-hosted, even when provider enable flags are true. Empty array (not `null`) suppresses the primary SSO options. |
 | `auth.ldapEnabled` | boolean | Currently always `false` (no backend yet; additive). |
 | `auth.samlEnabled` | boolean | Currently always `false` (no backend yet; additive). |
@@ -140,7 +140,8 @@ GET /api/v1/server/capabilities
       "consentRetentionDays": 30,
       "termsUrl": "https://example.com/terms",
       "privacyUrl": "https://example.com/privacy",
-      "recoverySupported": true
+      "recoverySupported": true,
+      "enrollmentPolicyVersion": 1
     },
     "oauthProviders": ["google", "apple"],
     "ldapEnabled": false,

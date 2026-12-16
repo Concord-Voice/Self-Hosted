@@ -395,6 +395,8 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		user_mfa_phone_factors,
 		phone_mfa_consent_events,
 		phone_mfa_deployment_state,
+		phone_mfa_dispatch_gate,
+		phone_mfa_dispatch_permits,
 		phone_mfa_provider_generations,
 		phone_mfa_destination_claims,
 		phone_mfa_operations,
@@ -417,6 +419,9 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		user_presence_settings
 	CASCADE`)
 	if err != nil {
+		return err
+	}
+	if _, err := db.Exec(`INSERT INTO phone_mfa_dispatch_gate (singleton) VALUES (TRUE)`); err != nil {
 		return err
 	}
 	// Only this disposable-test reset replaces the rollout singleton. Production's

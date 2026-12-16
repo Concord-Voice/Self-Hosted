@@ -72,7 +72,7 @@ func TestPhoneRetryPersistenceContractReservationFailuresDoNotSend(t *testing.T)
 		needsConsent   bool
 	}{
 		{"switched-route consent insert", "INSERT INTO phone_mfa_consent_events", config.PhoneMFARouteWhatsApp, true},
-		{"destination fence refresh", "UPDATE phone_mfa_destination_claims SET", config.PhoneMFARouteText, false},
+		{"destination fence refresh", "UPDATE phone_mfa_destination_claims", config.PhoneMFARouteText, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			provider := &scriptedPhoneDelivery{}
