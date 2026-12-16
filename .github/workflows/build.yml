@@ -827,9 +827,13 @@ jobs:
           go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${VERSION}"
 
       # A finding on main still fills the cache, so the save below runs
-      # whatever the lint outcome, unless the job was cancelled.
+      # whatever the lint outcome, unless the job was cancelled. The step is
+      # continue-on-error because this job only warms caches: PR lint is the
+      # gate, and a red cache warmer would fail build.yml and skip the jobs
+      # that need it (nightly-ci.yml's sonar).
       - name: Lint (whole module)
         id: lint
+        continue-on-error: true
         working-directory: services/control-plane
         run: golangci-lint run ./...
 
