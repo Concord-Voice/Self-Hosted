@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
 const migration000235Refusal = "an account erasure is pending"
@@ -75,7 +74,7 @@ func TestMigration000235AccountErasureJobsDownRefusesPendingJob(t *testing.T) {
 	_, err = tx.Exec(`SAVEPOINT account_erasure_jobs_down`)
 	require.NoError(t, err)
 	_, err = tx.Exec(downSQL)
-	migrationRequirePQError(t, err, "55000", "")
+	migrationRequirePQError(t, err, "23001", "")
 	assert.Contains(t, err.Error(), migration000235Refusal)
 	_, err = tx.Exec(`ROLLBACK TO SAVEPOINT account_erasure_jobs_down`)
 	require.NoError(t, err)
@@ -122,31 +121,8 @@ func TestMigration000235AccountErasureJobsDownGuardRunsUnderLock(t *testing.T) {
 	userID := testhelpers.CreateUser(t, db)
 	_, downSQL := migration000235SQL(t)
 
-	probe, err := sql.Open("postgres", testdb.DatabaseURL())
-	require.NoError(t, err)
-	defer func() { assert.NoError(t, probe.Close()) }()
-
-	// downTx's rollback is deferred first so it runs last: if the test fails
-	// while the down is parked, the blocker's rollback releases the down first.
-	downTx, err := db.Begin()
-	require.NoError(t, err)
-	defer migrationRollback(t, downTx)
-	blocker, err := db.Begin()
-	require.NoError(t, err)
-	defer migrationRollback(t, blocker)
-	require.NoError(t, migration000235InsertJob(blocker, userID))
-
-	result := make(chan error, 1)
-	go func() {
-		_, execErr := downTx.Exec(downSQL)
-		result <- execErr
-	}()
-	testdb.WaitForRelationLockWaiter(t, probe, "users", "AccessExclusiveLock")
-	require.NoError(t, blocker.Commit())
-
-	err = <-result
-	migrationRequirePQError(t, err, "55000", "")
-	assert.Contains(t, err.Error(), migration000235Refusal)
+	migrationRequireGuardRunsUnderLock(t, db, downSQL, "users", migration000235Refusal,
+		func(tx *sql.Tx) error { return migration000235InsertJob(tx, userID) })
 }
 
 func TestMigration000235AccountErasureJobsDownHonorsLockTimeout(t *testing.T) {
