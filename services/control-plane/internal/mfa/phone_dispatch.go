@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
@@ -125,10 +126,42 @@ func (p *PhoneOperations) dispatchReserved(ctx context.Context, d phoneDispatch,
 	stop()
 	finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer finish()
-	if phonedispatch.Finish(finishCtx, p.db, d.nonce, d.revision) != nil {
+	if p.finishPermit(finishCtx, d) != nil {
 		return PhoneOperation{}, ErrPhoneMFAUncertain
 	}
 	return op, err
+}
+
+const (
+	phoneFinishAttempts = 3
+	phoneFinishBackoff  = 100 * time.Millisecond
+)
+
+// finishPermit removes the send's permit, retrying briefly. A permit that
+// stays keeps a closed gate from confirming or reopening (fail closed) until
+// an operator runs `phone-mfa resolve`, so the failure names what that needs.
+func (p *PhoneOperations) finishPermit(ctx context.Context, d phoneDispatch) error {
+	var err error
+	for attempt := 1; ; attempt++ {
+		if err = phonedispatch.Finish(ctx, p.db, d.nonce, d.revision); err == nil {
+			return nil
+		}
+		if attempt == phoneFinishAttempts {
+			break
+		}
+		wait := time.NewTimer(time.Duration(attempt) * phoneFinishBackoff)
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+		case <-wait.C:
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	slog.Default().Error("Phone dispatch permit not finished; it holds the gate until resolved",
+		"failure_class", "phone_dispatch_permit_finish", "dispatch_id", d.nonce, "revision", d.revision, "error", err)
+	return err
 }
 
 func (p *PhoneOperations) reserveSend(ctx context.Context, r phoneSendRequest, canCancel bool) (phoneDispatch, error) {
@@ -149,7 +182,10 @@ func (p *PhoneOperations) reserveSend(ctx context.Context, r phoneSendRequest, c
 		return d, err
 	}
 	d.revision, err = phonedispatch.OpenRevision(ctx, tx)
-	if err != nil || (r.revision != 0 && r.revision != d.revision) {
+	if err != nil {
+		return d, phoneGateError(err, "phone_dispatch_open_revision")
+	}
+	if r.revision != 0 && r.revision != d.revision {
 		return d, ErrPhoneMFAUnavailable
 	}
 	d.userID, d.route, d.nonce = r.userID, r.route, uuid.NewString()
@@ -480,8 +516,23 @@ func (p *PhoneOperations) cancelUnstartedSend(ctx context.Context, d phoneDispat
 		WHERE service_namespace=$1 AND destination_digest=$2 AND owner_operation_id=$3 AND owner_generation=$4
 			AND ($6 OR NOT EXISTS (SELECT 1 FROM phone_mfa_operations WHERE operation_id=$3))`,
 		phoneServiceNamespace, d.digest, d.id, p.generationID, d.priorReuse, matched == 1)
-	if err != nil || tx.Commit() != nil {
+	if err != nil {
+		return ErrPhoneMFAUncertain
+	}
+	if err = tx.Commit(); err != nil {
+		slog.Default().Error("Phone dispatch cancellation not committed",
+			"failure_class", "phone_dispatch_cancel_commit", "dispatch_id", d.nonce, "revision", d.revision, "error", err)
 		return ErrPhoneMFAUncertain
 	}
 	return ErrPhoneMFAUnavailable
+}
+
+// phoneGateError maps a dispatch gate read to ErrPhoneMFAUnavailable. A closed
+// gate (sql.ErrNoRows) is policy and stays quiet; anything else is logged.
+func phoneGateError(err error, failureClass string) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrPhoneMFAUnavailable
+	}
+	slog.Default().Error("Phone dispatch gate read failed", "failure_class", failureClass, "error", err)
+	return fmt.Errorf("%w: %w", ErrPhoneMFAUnavailable, err)
 }
