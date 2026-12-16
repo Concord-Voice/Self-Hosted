@@ -450,7 +450,9 @@ func TestMFAEnforcement_LockTimeoutIs503WithinTheBound(t *testing.T) {
 //     REFERENCE users and never locks a users row. Its preflight transaction
 //     locks S alone and commits first. No edge from S back to users.
 //   - Erasure of the actor: [advisory scopes] -> users(actor, …) FOR UPDATE
-//     -> … -> DELETE users(actor). Both transactions start at users(actor);
+//     -> … -> UPDATE users(actor) SET disabled in the request transaction,
+//     and the same prefix again before DELETE users(actor) in the job's
+//     final transaction. Both transactions start at users(actor);
 //     whichever gets it runs to commit while the other waits holding nothing.
 //   - Erasure of the owner: users(owner) FOR UPDATE -> … -> DELETE
 //     users(owner), whose cascade deletes S (FOR UPDATE). The PUT never locks
@@ -630,8 +632,11 @@ func lockCounterparts() []lockCounterpart {
 			putQueuesBehind: true,
 		},
 		{
-			name:     "erasure of the actor",
-			fragment: `DELETE FROM users WHERE id = $1`,
+			name: "erasure of the actor",
+			// The request transaction disables the actor while it holds
+			// users(actor) FOR UPDATE; once it commits, authentication
+			// refuses the PUT, so the pause must sit inside it.
+			fragment: `UPDATE users SET disabled = TRUE`,
 			do: func(t *testing.T, env *mfaEnv, f lockFixture) *httptest.ResponseRecorder {
 				// An odd run's PUT spends the actor's one backup code, so the
 				// actor's erasure proves with a live TOTP code of its own.

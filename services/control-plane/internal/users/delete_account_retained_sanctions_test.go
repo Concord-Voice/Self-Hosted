@@ -88,7 +88,7 @@ func TestMigration000213_ErasureOfMutedMemberSucceeds(t *testing.T) {
 	keptGroup := sanctionSeedGroup(t, db, owner, other)
 	sanctionSeedKeptParticipant(t, db, keptGroup, erased)
 
-	service := NewAccountService(db, logger.New("test"))
+	service := newFencedAccountService(t, db)
 	require.NoError(t, service.DeleteAccountForTest(
 		testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String()))
 

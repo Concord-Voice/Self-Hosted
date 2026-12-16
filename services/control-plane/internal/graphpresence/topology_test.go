@@ -688,11 +688,18 @@ func savepointAnswers() map[string]captureAnswer {
 }
 
 // topologyActivityAnswer is the settings row shape readTopologyActivity reads:
-// master_enabled, custom_text_tier, and custom_text projected to a BOOLEAN.
+// master_enabled, custom_text_tier, custom_text projected to a BOOLEAN, and
+// whether an account erasure is queued. No erasure is queued here.
 func topologyActivityAnswer(masterEnabled bool, tier int64, hasText bool) captureAnswer {
+	return topologyActivityAnswerWithErasure(masterEnabled, tier, hasText, false)
+}
+
+func topologyActivityAnswerWithErasure(
+	masterEnabled bool, tier int64, hasText, erasureQueued bool,
+) captureAnswer {
 	return captureAnswer{
-		columns: []string{"master_enabled", "custom_text_tier", "has_custom_text"},
-		rows:    [][]driver.Value{{masterEnabled, tier, hasText}},
+		columns: []string{"master_enabled", "custom_text_tier", "has_custom_text", "erasure_queued"},
+		rows:    [][]driver.Value{{masterEnabled, tier, hasText, erasureQueued}},
 	}
 }
 
@@ -1259,25 +1266,49 @@ func TestReadTopologyActivityMirrorsPrepareTopologyPlansPredicate(t *testing.T) 
 			answers[stmtTopologyActivity] = topologyActivityAnswer(tc.master, tc.tier, tc.hasText)
 			_, _, tx, _ := scriptedCapture(t, answers)
 
-			active, tier, err := readTopologyActivity(context.Background(), tx, uuid.New())
+			activity, err := readTopologyActivity(context.Background(), tx, uuid.New())
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantActive, active)
-			assert.Equal(t, tc.wantTier, tier)
+			assert.Equal(t, tc.wantActive, activity.active)
+			assert.Equal(t, tc.wantTier, activity.tier)
+			assert.False(t, activity.erasureQueued)
 		})
 	}
+}
+
+// A queued erasure is reported, but the sender stays active: the erasure's own
+// final step captures while the job row exists and still owes its clears.
+func TestReadTopologyActivityReportsAQueuedErasureAndStaysActive(t *testing.T) {
+	answers := savepointAnswers()
+	answers[stmtTopologyActivity] = topologyActivityAnswerWithErasure(true, 2, true, true)
+	_, _, tx, _ := scriptedCapture(t, answers)
+
+	activity, err := readTopologyActivity(context.Background(), tx, uuid.New())
+	require.NoError(t, err)
+	assert.True(t, activity.active, "a queued erasure must not change the activity predicate")
+	assert.True(t, activity.erasureQueued)
+}
+
+// A sender with a queued erasure keeps only viewers it already had, so clears
+// go out and no viewer gains the status.
+func TestKeepPriorViewersAddsNoViewerAndKeepsEveryClear(t *testing.T) {
+	kept, cleared, added := uuid.New(), uuid.New(), uuid.New()
+	before := map[uuid.UUID]bool{kept: true, cleared: true}
+	after := map[uuid.UUID]bool{kept: true, added: true}
+
+	assert.Equal(t, map[uuid.UUID]bool{kept: true}, keepPriorViewers(before, after))
+	assert.Empty(t, keepPriorViewers(nil, after), "an empty prior audience admits no one")
 }
 
 func TestReadTopologyActivityTreatsAMissingRowAsInactive(t *testing.T) {
 	answers := savepointAnswers()
 	answers[stmtTopologyActivity] = captureAnswer{
-		columns: []string{"master_enabled", "custom_text_tier", "has_custom_text"},
+		columns: []string{"master_enabled", "custom_text_tier", "has_custom_text", "erasure_queued"},
 	}
 	_, _, tx, _ := scriptedCapture(t, answers)
 
-	active, tier, err := readTopologyActivity(context.Background(), tx, uuid.New())
+	activity, err := readTopologyActivity(context.Background(), tx, uuid.New())
 	require.NoError(t, err, "a missing row is inactive, not an error")
-	assert.False(t, active)
-	assert.Zero(t, tier)
+	assert.Equal(t, topologyActivity{}, activity)
 }
 
 func TestReadTopologyActivityFailsClosedOnAReadError(t *testing.T) {
@@ -1285,11 +1316,10 @@ func TestReadTopologyActivityFailsClosedOnAReadError(t *testing.T) {
 	answers[stmtTopologyActivity] = captureAnswer{err: errors.New("poisoned")}
 	_, _, tx, _ := scriptedCapture(t, answers)
 
-	active, tier, err := readTopologyActivity(context.Background(), tx, uuid.New())
+	activity, err := readTopologyActivity(context.Background(), tx, uuid.New())
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "read topology activity predicate")
-	assert.False(t, active)
-	assert.Zero(t, tier)
+	assert.Equal(t, topologyActivity{}, activity)
 }
 
 func TestCaptureTopologyBeforeLeavesAnInactiveSenderWithNoAudience(t *testing.T) {
@@ -1298,11 +1328,12 @@ func TestCaptureTopologyBeforeLeavesAnInactiveSenderWithNoAudience(t *testing.T)
 	r, _, tx, _ := scriptedCapture(t, answers)
 	sender := uuid.New()
 
-	before, err := r.captureTopologyBefore(context.Background(), tx, []uuid.UUID{sender})
+	before, erasureQueued, err := r.captureTopologyBefore(context.Background(), tx, []uuid.UUID{sender})
 	require.NoError(t, err)
 	require.Contains(t, before, sender)
 	assert.Nil(t, before[sender],
 		"prepareTopologyPlan rejects a non-empty audience on an inactive operation")
+	assert.Nil(t, erasureQueued)
 }
 
 // ─── TB-1, at the helper ────────────────────────────────────────────────────
@@ -1321,6 +1352,8 @@ func TestDegradedPlanCarriesTheTopologyBatch(t *testing.T) {
 		hasTopology:     true,
 		topologySenders: []uuid.UUID{sender},
 		topologyBefore:  map[uuid.UUID]map[uuid.UUID]bool{sender: {viewer: true}},
+
+		topologyErasureQueued: map[uuid.UUID]bool{sender: true},
 	}
 
 	degraded := reconciler.degradePlan(subject, causeActiveScopeRead)
@@ -1330,6 +1363,8 @@ func TestDegradedPlanCarriesTheTopologyBatch(t *testing.T) {
 	assert.True(t, degraded.hasTopology)
 	assert.Equal(t, []uuid.UUID{sender}, degraded.topologySenders)
 	assert.Equal(t, map[uuid.UUID]bool{viewer: true}, degraded.topologyBefore[sender])
+	assert.True(t, degraded.topologyErasureQueued[sender],
+		"a degraded plan must still keep a queued erasure from adding viewers")
 }
 
 func TestCarryTopologyIsANoOpWhenNoBatchWasWritten(t *testing.T) {
@@ -1347,7 +1382,7 @@ func TestCarryTopologyIsANoOpWhenNoBatchWasWritten(t *testing.T) {
 // ─── the After audience and the C2 terminal ─────────────────────────────────
 
 // customTextSettingsAnswer is ComputeCustomTextAudience's OWN settings read:
-// two columns, where readTopologyActivity's is three.
+// two columns, where readTopologyActivity's is four.
 func customTextSettingsAnswer(masterEnabled bool, tier int64) captureAnswer {
 	return captureAnswer{
 		columns: []string{"master_enabled", "custom_text_tier"},

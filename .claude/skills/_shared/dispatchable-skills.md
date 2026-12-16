@@ -569,7 +569,7 @@ No skills dispatched — `gh pr ready` is a single command.
 
 ### `/enhanced-pr-review` (always-dispatch)
 
-**Use case:** Reconcile findings from whichever AI reviewers the repo has configured (e.g. Copilot, a static-analysis gate, Semgrep SAST, a release classifier) with project-specific subagent reviews (security-reviewer, red-team by its risk tier, code-reviewer by its Codex-conditional rule, docs-reviewer, file-pattern specialists) into a unified triage table. Surfaces version-bump recommendations from a release classifier when present (high miss rate otherwise). Internally dispatches `/review-pr` for the subagent suite.
+**Use case:** Reconcile findings from whichever AI reviewers the repo has configured (e.g. Copilot, a static-analysis gate, Semgrep SAST, a release classifier) with project-specific subagent reviews (security-reviewer, red-team by its risk tier, code-reviewer by its Codex-conditional rule, docs-reviewer, file-pattern specialists) into a unified triage table. Surfaces version-bump recommendations from a release classifier when present (high miss rate otherwise). Dispatches the specialist agents directly per `_shared/pr-review-agent-dispatch.md`; `review-pr` is user-invoked only and is never a model dispatch target.
 
 **Example:** Every Phase 8 invocation. See [`enhanced-pr-review` SKILL.md](../enhanced-pr-review/SKILL.md) for the full reconciliation logic.
 

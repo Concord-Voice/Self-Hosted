@@ -3,6 +3,7 @@ package channels_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/e2eekeys"
 	"github.com/google/uuid"
 	gorillaWS "github.com/gorilla/websocket"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -52,6 +54,16 @@ func dmKeyVersions(t *testing.T, ts *testhelpers.TestServer, convID, userID stri
 	}
 	require.NoError(t, rows.Err())
 	return versions
+}
+
+func dmBudgetCount(t *testing.T, ts *testhelpers.TestServer, key string) int {
+	t.Helper()
+	n, err := ts.Redis.Get(context.Background(), key).Int()
+	if errors.Is(err, redis.Nil) {
+		return 0
+	}
+	require.NoError(t, err)
+	return n
 }
 
 func dmRevocationCount(t *testing.T, ts *testhelpers.TestServer, convID string) int {
@@ -734,12 +746,10 @@ func TestRotateDMKey_RefusalsDoNotSpendTheConversationBudget(t *testing.T) {
 	ts.SeedDMKey(t, conv2, user2.ID, 1)
 	require.Equal(t, http.StatusForbidden, ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+conv2+pathRotateKey,
 		dmRotationBody(2, stranded.ID, user2.ID), testhelpers.AuthHeaders(stranded.AccessToken)).Code)
-	spent, err := ts.Redis.Exists(context.Background(), budgetKey).Result()
-	require.NoError(t, err)
-	assert.Zero(t, spent, "a refused request must not spend the conversation's rotation budget")
-	conv2Spent, err := ts.Redis.Exists(context.Background(), fmt.Sprintf(fmtRateLimitDMRotateKey, conv2)).Result()
-	require.NoError(t, err)
-	assert.Zero(t, conv2Spent, "a 403 non-holder refusal must not spend the target conversation's rotation budget")
+	// A refusal reserves a slot and returns it, so the counter may exist at 0.
+	assert.Zero(t, dmBudgetCount(t, ts, budgetKey), "a refused request must not spend the conversation's rotation budget")
+	assert.Zero(t, dmBudgetCount(t, ts, fmt.Sprintf(fmtRateLimitDMRotateKey, conv2)),
+		"a 403 non-holder refusal must not spend the target conversation's rotation budget")
 
 	// A committed rotation spends exactly one.
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))

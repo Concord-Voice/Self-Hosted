@@ -10,7 +10,7 @@ INPUT=$(cat)
 command -v jq >/dev/null 2>&1 || exit 0
 
 PROMPT=$(echo "$INPUT" | jq -r '.prompt // .user_prompt // empty' 2>/dev/null || printf '')
-[ -z "$PROMPT" ] && exit 0
+[[ -z "$PROMPT" ]] && exit 0
 
 # Lowercase for matching (case-insensitive)
 PROMPT_LC=$(echo "$PROMPT" | tr '[:upper:]' '[:lower:]')
@@ -35,7 +35,7 @@ elif [[ "$PROMPT_LC" =~ (track|capture)[[:space:]]+(this|that|it)[[:space:]]+(as
     INTENT_DETECTED=1
 fi
 
-if [ "$INTENT_DETECTED" -eq 1 ]; then
+if [[ "$INTENT_DETECTED" -eq 1 ]]; then
     jq -nc '{hookSpecificOutput:{hookEventName:"UserPromptSubmit",additionalContext:"Use /issue-creation <topic> for new GitHub issues; it checks for duplicates, scope and labels before creating."}}'
 fi
 

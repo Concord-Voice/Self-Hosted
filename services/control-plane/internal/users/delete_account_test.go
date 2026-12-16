@@ -8,9 +8,11 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -156,6 +158,14 @@ func TestDeleteAccount_AuditRowInsertWithoutSentryColumn(t *testing.T) {
 	require.NoError(t, err, "INSERT must succeed without sentry_delete_attempted column")
 }
 
+// wireChannelKeyFencer gives the erasure the authority coordinator the router
+// wires, so an account in a non-owned server can be erased.
+func wireChannelKeyFencer(ts *testhelpers.TestServer, svc *users.AccountService) {
+	log := logger.New("test")
+	cache := rbac.NewPermissionCache(ts.Redis)
+	svc.SetChannelKeyFencer(rbac.NewHandler(ts.DB, log, ts.Redis, websocket.NewHub(ts.DB, ts.Redis), rbac.NewResolver(ts.DB, cache, log), cache, nil))
+}
+
 func TestDeleteAccount_BroadcastsIncompleteChannelDeletion(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	owner := ts.CreateTestUser(t, "erasechannelowner")
@@ -170,6 +180,7 @@ func TestDeleteAccount_BroadcastsIncompleteChannelDeletion(t *testing.T) {
 
 	var broadcasts [][2]string
 	svc := users.NewAccountService(ts.DB, logger.New("test"))
+	wireChannelKeyFencer(ts, svc)
 	svc.SetChannelDeletedBroadcaster(func(serverID, channelID string) {
 		broadcasts = append(broadcasts, [2]string{serverID, channelID})
 	})
@@ -200,6 +211,7 @@ func TestDeleteAccount_BroadcastsCascadedIncompleteLinkedChannelDeletion(t *test
 
 	var broadcasts [][2]string
 	svc := users.NewAccountService(ts.DB, logger.New("test"))
+	wireChannelKeyFencer(ts, svc)
 	svc.SetChannelDeletedBroadcaster(func(serverID, channelID string) {
 		broadcasts = append(broadcasts, [2]string{serverID, channelID})
 	})
