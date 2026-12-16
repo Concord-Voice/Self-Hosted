@@ -53,6 +53,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The runner image's packages.microsoft.com source can 403 and fail apt; nothing here needs it.
+          bash scripts/ci/drop-unused-apt-sources.sh
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             acl cloud-image-utils nftables openssh-client qemu-system-x86 qemu-utils ubuntu-keyring
@@ -133,6 +135,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The runner image's packages.microsoft.com source can 403 and fail apt; nothing here needs it.
+          bash scripts/ci/drop-unused-apt-sources.sh
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             acl cloud-image-utils nftables openssh-client qemu-system-x86 qemu-utils ubuntu-keyring
