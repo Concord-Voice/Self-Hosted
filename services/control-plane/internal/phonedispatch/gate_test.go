@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phonedispatch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -146,4 +147,37 @@ func TestGateCloseNotCommittedAndResolve(t *testing.T) {
 	require.NoError(t, phonedispatch.Finish(ctx, db, young, rev))
 	_, err = phonedispatch.Reopen(ctx, db, rev+1)
 	require.NoError(t, err)
+}
+
+// Resolve removes nothing and reports the error when any of its statements fails.
+func TestGateResolveFailsClosedOnDatabaseErrors(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	closed, err := phonedispatch.Close(ctx, db)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO phone_mfa_dispatch_permits(dispatch_id, revision, created_at)
+ VALUES ($1, $2, clock_timestamp() - interval '5 minutes')`, uuid.NewString(), closed.Revision-1)
+	require.NoError(t, err)
+
+	hook, wrapped := stmthook.Open(t)
+	for _, fragment := range []string{
+		"FROM phone_mfa_dispatch_gate",
+		"DELETE FROM phone_mfa_dispatch_permits",
+		"SELECT count(*) FROM phone_mfa_dispatch_permits",
+	} {
+		hook.Arm([]string{fragment}, nil, stmthook.ErrInjected)
+		_, resolved, err := phonedispatch.Resolve(ctx, wrapped, closed.Revision)
+		require.ErrorIs(t, err, stmthook.ErrInjected, fragment)
+		require.Empty(t, resolved, fragment)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, err = phonedispatch.Resolve(canceled, db, closed.Revision)
+	require.ErrorIs(t, err, context.Canceled)
+
+	state, resolved, err := phonedispatch.Resolve(ctx, db, closed.Revision)
+	require.NoError(t, err)
+	require.Len(t, resolved, 1, "every failed attempt rolled back")
+	require.Zero(t, state.Pending)
 }

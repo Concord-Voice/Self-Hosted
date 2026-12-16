@@ -53,6 +53,8 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 
 ### Fixed
 
+- **Billing & Entitlements:** Migration 000235 adds the server-subscription check and the role-permission cleanup to databases that ran an early build of migration 000231, which did not have them. Account deletion now locks the subscription rows it reads, and a server tier change is retried before it is reported as failed.
+- **Phone MFA:** `phone-mfa close` now says whether the pause was saved and how many sends are still in flight. A new `phone-mfa resolve --revision N` command clears a send that never finished. Configuration errors name the setting without showing its value.
 - **Billing & Entitlements:** A user's tier change can no longer be undone by a cache refill that read the old tier just before it, and an unrecognized cached tier is now re-read from the database. Tier-change cache invalidation now survives a cancelled request, entitlement cache failures no longer log the user ID, and creating a server no longer crashes when no server-tier resolver is configured.
 - **Link previews:** The server now rejects a pending change to preview rules if the user’s session was revoked before the save. The previous rules stay in place.
 - **Link previews:** Migration 000233 stores encrypted link preview rules separately so older clients can save other preferences without erasing those rules. Once a policy is saved, users need a compatible app to change their password.

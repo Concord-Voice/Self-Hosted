@@ -86,6 +86,8 @@ func TestRunPhoneMFAControlVerbRejectsMalformedArguments(t *testing.T) {
 		{"reopen", "--revision", "zero"},
 		{"reopen", "--revision", "0"},
 		{"reopen", "--unexpected", "1"},
+		{"resolve"},
+		{"resolve", "--revision", "-1"},
 	} {
 		t.Run(strings.Join(args, "-"), func(t *testing.T) {
 			code, stdout, stderr := capturePhoneMFAControlOutput(t, func() int {
