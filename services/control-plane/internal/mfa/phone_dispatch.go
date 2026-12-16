@@ -189,32 +189,31 @@ func (p *PhoneOperations) reserveSend(ctx context.Context, r phoneSendRequest, c
 		return d, ErrPhoneMFAUnavailable
 	}
 	d.userID, d.route, d.nonce = r.userID, r.route, uuid.NewString()
-	// For signed challenges the server resolves the existing operation, including
-	// on a resend. Only an authenticated settings owner can supply an ID.
-	if r.jti != "" {
-		err = tx.QueryRowContext(ctx, `SELECT operation_id FROM phone_mfa_operations WHERE user_id=$1 AND challenge_jti=$2 AND purpose=$3`, r.userID, r.jti, r.purpose).Scan(&r.operationID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err = p.reserveOperationTx(ctx, tx, r, epoch, &d, canCancel); err != nil {
+		return d, err
+	}
+	if d.cancel == nil {
+		if err = p.admitSend(ctx, tx, d, r.purpose); err != nil {
 			return d, err
 		}
 	}
+	return d, tx.Commit()
+}
+
+// reserveOperationTx reserves a retry of an existing operation or a first send.
+func (p *PhoneOperations) reserveOperationTx(ctx context.Context, tx *sql.Tx, r phoneSendRequest, epoch string, d *phoneDispatch, canCancel bool) error {
+	// For signed challenges the server resolves the existing operation, including
+	// on a resend. Only an authenticated settings owner can supply an ID.
+	if r.jti != "" {
+		err := tx.QueryRowContext(ctx, `SELECT operation_id FROM phone_mfa_operations WHERE user_id=$1 AND challenge_jti=$2 AND purpose=$3`, r.userID, r.jti, r.purpose).Scan(&r.operationID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
 	if r.operationID != "" {
-		err = p.reserveRetryTx(ctx, tx, r, epoch, &d)
-	} else {
-		err = p.reserveFirstSendTx(ctx, tx, r, epoch, &d, canCancel)
+		return p.reserveRetryTx(ctx, tx, r, epoch, d)
 	}
-	if err != nil {
-		return d, err
-	}
-	if d.cancel != nil {
-		return d, tx.Commit()
-	}
-	if err = p.admitSend(ctx, tx, d, r.purpose); err != nil {
-		return d, err
-	}
-	if err = tx.Commit(); err != nil {
-		return d, err
-	}
-	return d, nil
+	return p.reserveFirstSendTx(ctx, tx, r, epoch, d, canCancel)
 }
 
 func phoneLookupErr(err error) error {
@@ -369,33 +368,7 @@ func (p *PhoneOperations) reserveRetryTx(ctx context.Context, tx *sql.Tx, r phon
 	if cooldownSeconds > 0 || sends >= phoneOperationMaxSends {
 		return phoneRetryDelay(max(1, cooldownSeconds))
 	}
-	if r.purpose == PhonePurposeEnrollment {
-		var consented bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM phone_mfa_consent_events WHERE consent_id=$1 AND user_id=$2
-			AND action='grant' AND route=$3 AND consent_version=$4)`, phoneConsentID(d.id, r.route), r.userID, r.route, p.phone.ConsentVersion).Scan(&consented)
-		if err != nil {
-			return err
-		}
-		if !consented {
-			if r.consent != p.phone.ConsentVersion {
-				return ErrPhoneMFAInvalid
-			}
-			if err = p.recordEnrollmentConsentTx(ctx, tx, d); err != nil {
-				return err
-			}
-		}
-		d.phone, err = p.keyring.openPhone(r.userID, d.id, true, f.ciphertext, f.nonce, f.version)
-	} else {
-		current, readErr := p.challengeContactTx(ctx, tx, r)
-		if readErr != nil {
-			return readErr
-		}
-		if current.id != f.id || current.revision != f.revision {
-			return ErrPhoneMFAInvalid
-		}
-		d.phone, err = p.keyring.openPhone(r.userID, f.id, false, current.ciphertext, current.nonce, current.version)
-	}
-	if err != nil {
+	if d.phone, err = p.openRetryPhoneTx(ctx, tx, r, d, f); err != nil {
 		return err
 	}
 	// Remember the exact fence for the earlier delivery under the claim lock.
@@ -422,6 +395,36 @@ func (p *PhoneOperations) reserveRetryTx(ctx context.Context, tx *sql.Tx, r phon
 		WHERE operation_id=$1 AND dispatch_state='completed'
 		RETURNING LEAST(expires_at,clock_timestamp()+interval '10 seconds')`, d.id, d.nonce).Scan(&d.deadline)
 	return phoneLookupErr(err)
+}
+
+// openRetryPhoneTx opens the destination for a retry. Enrollment records the
+// consent the earlier send lacked; a challenge requires the factor unchanged.
+func (p *PhoneOperations) openRetryPhoneTx(ctx context.Context, tx *sql.Tx, r phoneSendRequest, d *phoneDispatch, f phoneMaterial) (string, error) {
+	if r.purpose != PhonePurposeEnrollment {
+		current, err := p.challengeContactTx(ctx, tx, r)
+		if err != nil {
+			return "", err
+		}
+		if current.id != f.id || current.revision != f.revision {
+			return "", ErrPhoneMFAInvalid
+		}
+		return p.keyring.openPhone(r.userID, f.id, false, current.ciphertext, current.nonce, current.version)
+	}
+	var consented bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM phone_mfa_consent_events WHERE consent_id=$1 AND user_id=$2
+		AND action='grant' AND route=$3 AND consent_version=$4)`, phoneConsentID(d.id, r.route), r.userID, r.route, p.phone.ConsentVersion).Scan(&consented)
+	if err != nil {
+		return "", err
+	}
+	if !consented {
+		if r.consent != p.phone.ConsentVersion {
+			return "", ErrPhoneMFAInvalid
+		}
+		if err = p.recordEnrollmentConsentTx(ctx, tx, d); err != nil {
+			return "", err
+		}
+	}
+	return p.keyring.openPhone(r.userID, d.id, true, f.ciphertext, f.nonce, f.version)
 }
 
 func (p *PhoneOperations) recordSend(ctx context.Context, d phoneDispatch, channel phoneverify.Channel, v phoneverify.Verification, sendErr error) (PhoneOperation, error) {
