@@ -6,7 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # update and install retry together, up to 3 times.
 RUN ok=0 && for attempt in 1 2 3; do \
       apt-get -o Acquire::Retries=5 update \
-      && apt-get -o Acquire::Retries=5 install -y --fix-missing --no-install-recommends \
+      && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
         acl bash coreutils curl docker.io docker-compose-v2 findutils gawk git grep \
         iproute2 jq logrotate lsof openssh-client openssl python3 python3-yaml sed socat systemd \
         util-linux \

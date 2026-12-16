@@ -22,7 +22,7 @@ FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN ok=0 && for attempt in 1 2 3; do \
       apt-get -o Acquire::Retries=5 update \
-      && apt-get -o Acquire::Retries=5 install -y --fix-missing --no-install-recommends bash coreutils openssl util-linux findutils gawk grep sed python3 logrotate systemd \
+      && apt-get -o Acquire::Retries=5 install -y --no-install-recommends bash coreutils openssl util-linux findutils gawk grep sed python3 logrotate systemd \
       && { ok=1; break; }; \
       echo "apt attempt ${attempt}/3 failed; retrying after a fresh update" >&2; sleep 20; \
     done \
