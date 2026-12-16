@@ -217,6 +217,13 @@ func (v *VerifiedStatus) seal(use Use) {
 		served: v.continuity || v.Status.State == StateAbsent}
 }
 
+// Verified reports whether verifyStatus judged v's state verdict and sealed
+// it: false for a struct literal and for every refusal before the verdict,
+// a chain step's included. A Reason in stateReasons with !Verified() is a
+// refused chain (a chain pin mismatch is pin_changed): persist nothing,
+// store no pin, offer no acceptance.
+func (v VerifiedStatus) Verified() bool { return v.use != 0 }
+
 // capsReason is required_caps on the delegation T6 selected (§4.7): a v1
 // verifier knows no capability, so a delegation that lists any refuses a new
 // secret (upgrade_required). History does not seal, so it still reads.

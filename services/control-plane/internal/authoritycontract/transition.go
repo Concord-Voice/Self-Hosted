@@ -90,7 +90,7 @@ func ExpectedPost(row Row, h PublishedHead, in Intent, outcomeP bool) Post {
 // signing. The pin is compared first, as the chain check compares it before R3:
 // the pin never changes, "" included (V3-05), so a mismatch is pin_changed.
 func CheckPost(row Row, h PublishedHead, in Intent, res Result, outcomeP bool, segment, bindingSegment Assurance) Reason {
-	if !bytes.Equal(res.LegacyEKDigest, h.Pin) {
+	if !bytes.Equal(res.LegacyEKDigest, h.Pin) { // chain.go underSigningDelegation compares the same: keep them in step
 		return ReasonPinChanged
 	}
 	return checkPost(row, h.pub(), rowCtx{in: in, res: res, outcomeP: outcomeP, segment: segment, bindingSegment: bindingSegment})

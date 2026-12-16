@@ -403,6 +403,11 @@ func verifyBundleStep(t *Trust, hw HighWater, prev ChainHead, prevIdx int, raw, 
 	if pp.Seq == 0 {
 		// The admitted seq-0 pin: the first-sight pin, or the pin the user
 		// accepted for this account (LD-28), whichever the result carries.
+		// The accepted pin is admitted under every Use, by design: under
+		// UseHistory the chain persists its head and the status verdict is
+		// pin_changed (stateVerdict accepts only for UseNewSecret), which
+		// never seals a wrap, and a later NewSecret status still compares
+		// Pin and AcceptedPin (vector pin/accepted-history-is-pin-changed).
 		pp.Pin = slices.Clone(seq0Pin)
 		if len(acceptedPin) > 0 && bytes.Equal(pb.res.LegacyEKDigest, acceptedPin) {
 			pp.Pin = slices.Clone(acceptedPin)
@@ -469,7 +474,8 @@ func underSigningDelegation(t *Trust, prev ChainHead, prevIdx int, pp pub, pb pa
 		r := pre(t, pb, pp, d)
 		if r == ReasonOK && !bytes.Equal(pb.res.LegacyEKDigest, pp.Pin) {
 			// Every chain pin mismatch is pin_changed, compared once before
-			// R3: the pin never changes, "" included (V3-05).
+			// R3: the pin never changes, "" included (V3-05). CheckPost
+			// (transition.go) makes the same comparison: keep them in step.
 			r = ReasonPinChanged
 		}
 		var st stepOut
@@ -708,7 +714,10 @@ func ReplayAuthorityBundle(t *Trust, hw HighWater, prev ChainHead, bundle, pin [
 }
 
 // stateReasons are the verdicts of a status that verified: the chain they
-// describe may be persisted.
+// describe may be persisted, but only when VerifiedStatus.Verified() is also
+// true. A chain step refuses a pin mismatch as pin_changed, a member of this
+// set, with no status judged: a state reason with !Verified() means the chain
+// was refused, so persist nothing, store no pin and offer no acceptance.
 var stateReasons = map[Reason]bool{ReasonOK: true, ReasonOKAcceptedPin: true, ReasonSuspended: true,
 	ReasonDisputed: true, ReasonHeld: true, ReasonErased: true, ReasonPendingErase: true, ReasonRootRevoked: true,
 	ReasonPendingFromActive: true, ReasonPendingFromSuspended: true, ReasonPendingFromAbsent: true,
@@ -725,7 +734,9 @@ type ChainInput struct {
 
 // VerifyChain verifies in.Bundles from `from`, then in.Status, the status
 // naming the resulting head (§2.12). On any Reason outside stateReasons it returns
-// `from` unchanged. `from` must come from ParseChainHead or an earlier
+// `from` unchanged. A state reason with !vs.Verified() (pin_changed from a
+// chain step) is a refused chain, also with `from` unchanged: persist nothing,
+// store no pin, offer no acceptance. `from` must come from ParseChainHead or an earlier
 // verification: a head that is not canonical (indexLen) is malformed, and no
 // record of it is read. A now that reads as 0 ms is malformed (Sec-N4; see
 // VerifyStatus).

@@ -1088,7 +1088,7 @@ func VerifyDeviceLedger(t *Trust, hw HighWater, from DeviceHead, in DeviceLedger
 	}
 	nowMs := msOf(now)
 	head, steps, vs, hw2, verdict := t.verifyChainSteps(hw, from.Chain, in.ChainBundles, in.Status, mem, nowMs, use)
-	if !stateReasons[verdict] {
+	if !stateReasons[verdict] || !vs.Verified() { // a refused chain can carry a state reason (pin_changed)
 		return fail(verdict)
 	}
 	ds, r := verifyDeviceStatus(t, in.DeviceStatus, vs.Status)

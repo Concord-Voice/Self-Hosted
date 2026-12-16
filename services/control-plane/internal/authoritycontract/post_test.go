@@ -385,31 +385,34 @@ func TestCheckPostEveryToRule(t *testing.T) {
 		"the zero Row admits nothing")
 }
 
-// TestCheckPostRefusesAPinInjectedAtSeqZero walks the path the seq-0 exemption
-// opened: A0 -> a row-18 erase whose result carries a pin -> Pe(absent) "with a
-// live pin" -> a row-14 PoP cancel -> Ap -> a row-2 enrolment labelled
-// continuity under the injector's legacy key. Its first step is refused, and
-// so is every step that would introduce a pin the seq-0 hypothesis lacks: the
-// pin is compared once before R3 (pin_changed, the pin/seq0 vectors), so
-// checkPost itself admits each of these steps.
-func TestCheckPostRefusesAPinInjectedAtSeqZero(t *testing.T) {
+// TestCheckPostLeavesTheSeqZeroPinToTheChain walks the path the seq-0
+// exemption opened: A0 -> a row-18 erase whose result carries a pin ->
+// Pe(absent) "with a live pin" -> a row-14 PoP cancel -> Ap -> a row-2
+// enrolment labelled continuity under the injector's legacy key. checkPost
+// itself admits each of these steps: the pin is compared once, before R3, by
+// the chain step (underSigningDelegation) and by CheckPost, never by
+// checkPost. The refusals through the verifiers are pinned elsewhere:
+// TestChainRefusesEachSeqZeroPinInjection (pinchanged_refused_test.go) and
+// the pin/seq0 vectors.
+func TestCheckPostLeavesTheSeqZeroPinToTheChain(t *testing.T) {
 	injected := d48("injected")
 	none := []string{}
 	row18, _ := RowByN(18)
 	erase := rowCtx{res: Result{State: StatePending, PriorState: StateAbsent, SuspendedBy: none, RecoveryGen: 1}}
 	require.Equal(t, ReasonOK, checkPost(row18, genesisPub(), erase), "control: the erase from A0 without a pin")
 	erase.res.LegacyEKDigest = injected
-	require.Equal(t, ReasonOK, checkPost(row18, genesisPub(), erase), "an erase from A0 cannot introduce a pin")
+	require.Equal(t, ReasonOK, checkPost(row18, genesisPub(), erase), "checkPost admits an erase from A0 carrying a pin; the chain step refuses it")
 
-	// From a Pe(absent) head whose pin is "", the row-14 cancel's To (Ap)
-	// carries "", so it cannot introduce one either.
+	// From a Pe(absent) head whose pin is "", checkPost admits a row-14
+	// cancel whose result carries a pin; the chain step refuses it.
 	row14, _ := RowByN(14)
 	pe := pub{Seq: 1, State: StatePending, Prior: StateAbsent, RG: 1, Op: OpErase}
 	cancel := rowCtx{res: Result{State: StateAbsent, SuspendedBy: none, LegacyEKDigest: injected, RecoveryGen: 2}}
-	require.Equal(t, ReasonOK, checkPost(row14, pe, cancel), "a cancel cannot introduce a pin")
+	require.Equal(t, ReasonOK, checkPost(row14, pe, cancel), "checkPost admits a cancel carrying a pin the head lacks")
 
-	// A seq-0 hypothesis that carries the first-sight pin accepts that pin and
-	// refuses any other, the row-2 enrolment included.
+	// From an Ap head carrying the first-sight pin, checkPost admits the row-2
+	// enrolment under that pin and under any other; the chain step refuses
+	// the other.
 	row2, _ := RowByN(2)
 	pin := d48("first-sight")
 	ap := pub{State: StateAbsent, Pin: pin}
@@ -419,7 +422,7 @@ func TestCheckPostRefusesAPinInjectedAtSeqZero(t *testing.T) {
 		Assurance: AssuranceContinuity}}
 	require.Equal(t, ReasonOK, checkPost(row2, ap, enrol), "control: the enrolment under the first-sight pin")
 	enrol.res.LegacyEKDigest = injected
-	require.Equal(t, ReasonOK, checkPost(row2, ap, enrol), "an enrolment under another pin")
+	require.Equal(t, ReasonOK, checkPost(row2, ap, enrol), "checkPost admits an enrolment under another pin")
 }
 
 // Fail-closed defaults: an op §2.7 does not list, a PoP digest with no pin to

@@ -354,7 +354,8 @@ func TestVectorsCoverEveryLayout(t *testing.T) {
 	}
 }
 
-// The registry holds exactly the 30 Class F, 14 Class I and 2 persisted layouts.
+// The registry holds exactly 47 layouts: the 30 Class F, 14 Class I and 2
+// persisted layouts, and grant-manifest.
 func TestRegistryIsComplete(t *testing.T) {
 	require.Equal(t, []string{"anchors", "bundle", "chain-head", "committed", "cp-authz", "cp-evidence", "delegation",
 		"device-bundle", "device-committed", "device-head", "device-history", "device-intent", "device-result",
