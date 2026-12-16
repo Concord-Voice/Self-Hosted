@@ -132,7 +132,7 @@ Inside `distributeDMKeysTx`, in the `successorClaim` branch (`channels/handlers.
 1. Classify the claim. `fenced := EXISTS(SELECT 1 FROM dm_key_revocations WHERE conversation_id=$1 AND revoked_epoch=$prev AND successor_epoch=$claimed)`, read on `tx`.
 2. **Fenced:** any participant who holds `N` may complete it. No rotation budget is checked or spent. Classification ignores `reason`: a fenced successor is open to any holder of N and budget-exempt for every ledger reason.
 3. **Unfenced and `previousVersion > 0`** (a rotation, not the initial epoch). This includes the `member_added` successor (D7):
-   - The authority is read on `tx`: `dmRotationAuthorityTx` is the existing `dmRotationAuthority` (`dm_rotation.go:199-214`) moved onto the transaction, so 1:1 conversations are still allowed for either party.
+   - The authority is read on `tx`: the existing `dmRotationAuthority` query (`dm_rotation.go:199-214`) becomes `dmRotationAuthorityQuery`, which the claim calls with `tx`, so 1:1 conversations are still allowed for either party.
    - Refuse with `errDMRotationNotAuthorized` (403, existing message `errMsgRotationGroupAdminOnly`) unless the actor is the creator or `admin`, or the conversation is not a group.
    - Then apply the budget reservation that the handler made before the transaction (§4.5): `reserved` → proceed; `exhausted` → `errDMRotationBudgetExhausted` (429 with `Retry-After`); `unavailable` **or the zero value** → `errDMRotationBudgetUnavailable` (503).
 4. `dmDistributionOutcome` gains `unfencedRotation bool`. The batch gains `budget dmRotationBudgetReservation`, whose zero value means "not reserved" and fails closed (§4.5).
@@ -179,10 +179,10 @@ No step depends on two clients agreeing locally. Every send at an old epoch is r
 
 ### 4.8 Account erasure advances every readable epoch (D11)
 
-All of the following runs inside the existing erasure transaction, before `DELETE FROM users` (`delete_account.go:994-1007`). The transaction already holds the user row `FOR UPDATE`. That blocks any new `dm_participants` or `server_members` row for the account through its foreign key, so the conversation and server sets read below cannot change before commit.
+Erasure is a resumable job (OQ-8, `internal/users/delete_account_job.go`), not one transaction. The request transaction disables the account and enqueues the job. The job fences the channels of every non-owned server in committed batches (step 4). Its final transaction, the existing erasure transaction, runs steps 1-3, fences any non-owned membership the job recorded no channel for (`fenceErasedServerChannelsTx`), and then runs `DELETE FROM users` (`delete_account.go:994-1007`). The final transaction holds the user row `FOR UPDATE`. That blocks any new `dm_participants` or `server_members` row for the account through its foreign key, so the sets it reads cannot change before commit. While the batches run, the account is disabled and cannot join a server.
 
 1. **Lock.** `lockErasureConversations` (`delete_account.go:1217-1238`) also locks, `FOR UPDATE` and in the same `ORDER BY id`, every conversation the account participates in. It returns each ID with a "created by the account" flag. DM paths lock participant user rows before the conversation (`dmblock.go:474-533`). They therefore wait on the account's row before they reach a conversation the erasure wants, and no cycle forms.
-2. **Placement.** The new step `fenceErasedAccountKeysTx` runs after the media capture and the staged-screenshot clear, and **before** `deleteIncompleteChannelsTx` (`delete_account.go:917-933`). This order has three reasons:
+2. **Placement.** In the final transaction, `fenceErasedDMConversationsTx` and then the `fenceErasedServerChannelsTx` fallback run after the media capture and the staged-screenshot clear, and **before** `deleteIncompleteChannelsTx` (`delete_account.go:917-933`). This order has three reasons:
    - the presence capture (`:854`) has already read the audience that the explicit `server_members` delete below removes, exactly as the cascade would remove it;
    - the media capture precedes any channel the fence deletes;
    - each server's full channel set is locked in the D16 order before `deleteIncompleteChannelsTx` locks a subset of it.
@@ -203,7 +203,7 @@ All of the following runs inside the existing erasure transaction, before `DELET
    - No server visibility lock is taken. It must be a transaction's first statement (`authority_tx.go:70-77`). The erasure already orders users before channels without it, and documents why taking it here would form a cycle (`delete_account.go:1360-1364`).
    - `revoked_by` is the account; the users delete sets it to NULL (`migrations/000059_account_deletions_and_cascade_fix.up.sql:11`).
    - Owned servers are not fenced: the cascade deletes them with every channel and key (`000003:5`).
-5. **Fail closed.** Any error in the step returns the error, and the deferred rollback discards every fence together with the erasure. The erasure needs a channel fencer, a narrow interface over the `rbac.Handler` methods that `members` already declares (`members/handlers.go:98-103`). With no fencer wired:
+5. **Fail closed.** An error in the final transaction rolls back its fences together with the account delete. A failed batch leaves the account disabled and the job queued, with earlier batches committed; the worker retries it and, from the 12th attempt, logs `Account erasure job keeps failing` at Error. Rolling back the job migration refuses while a job is pending. The erasure needs a channel fencer, a narrow interface over the `rbac.Handler` methods that `members` already declares (`members/handlers.go:98-103`). With no fencer wired:
    - an account with a non-owned server membership is refused (500), with nothing written;
    - the router boot guard (`internal/api/router.go:476-488`) asserts the fencer, as it does for the other erasure collaborators.
 6. **After commit** (best effort; the ledger is authoritative):
@@ -233,7 +233,7 @@ From the issue:
 Added by the 2026-12-11 decisions:
 
 6. **Block (D6).** A block that removes a participant fences the epoch. After the block, an unblock and a re-add, the re-added user and a remaining member both send at the same epoch and each reads the other's message. This holds with the rotation budget exhausted and with no admin online.
-7. **Erasure (D11).** After an erasure commits, every surviving group DM, 1:1 and non-owned server channel the account could read has its newest epoch revoked. Each was revoked in the erasure transaction, and an erasure that fails leaves none revoked. A remaining member's send at the old epoch is refused, and the remaining members can mint and use the successor.
+7. **Erasure (D11).** After an erasure commits, every surviving group DM, 1:1 and non-owned server channel the account could read has its newest epoch revoked before the account row is deleted. Server channels are revoked in the erasure job's committed batches, and conversations in its final transaction with the account delete. A failed final transaction leaves no conversation revoked; a failed batch leaves the account disabled and the job queued for retry. A remaining member's send at the old epoch is refused, and the remaining members can mint and use the successor.
 
 Notes: AC1's client half needs a Desktop holder (D9). Mobile mints after Mobile rotation ships.
 
@@ -246,7 +246,7 @@ Notes: AC1's client half needs a Desktop holder (D9). Mobile mints after Mobile 
 - **Liveness.** A ledger row written ahead of its successor previously left conversations unusable, because no client could mint a DM successor (`dm_rotation.go:85-97`; `useWebSocket.ts:215-221`). Desktop now mints DM successors through the unified route. Every remaining holder can complete a fenced successor without admin rights or budget, keyless participants no longer block it (D10), a re-entering user always has the current-epoch rewrap path (§4.7), and history stays readable. The remaining gap is a conversation with no Desktop holder, until Mobile mints (D9).
 - **Authorization.** The unfenced-claim check runs inside the claim transaction, on locked rows. `UpdateMemberRole` takes the conversation lock before writing `dm_participants` (`internal/dm/group_handlers.go:304-353`, lock at `:314`), so a role change cannot pass between check and write.
 - **Fail-closed, atomic budget** for discretionary rotations only (§4.5). Fenced completion and rewraps keep today's fail-open availability posture (`channels/handlers.go:4878-4902`).
-- **Erasure ordering.** The fences commit atomically with the account delete or not at all. No new lock precedes the users lock, and channels and conversations are locked in the orders that the erasure and the DM paths already use (§4.8).
+- **Erasure ordering.** Every fence commits before the account delete or with it: the job's channel batches commit first, and the final transaction's DM and fallback channel fences commit or roll back with the delete. No new lock precedes the users lock, and channels and conversations are locked in the orders that the erasure and the DM paths already use (§4.8).
 - **No new oracle.** `dm_epochs` answers only for participants, and a non-participant ID is omitted silently. The unified route still returns the same 404 for non-participants (`channels/handlers.go:4852-4876`).
 - **Abuse.** A fenced successor can be claimed only by a holder of `N`, and only as `N+1`. Two departures before a mint collapse into one fence. A departure after a mint fences the new epoch.
 
@@ -257,7 +257,7 @@ Notes: AC1's client half needs a Desktop holder (D9). Mobile mints after Mobile 
 - **OQ-3: AC3 reading.** DECIDED 2026-12-11: fenced successors are budget-exempt. The transient over-reservation 429 stays, as fail-closed (§4.5).
 - **OQ-4: Ship order.** DECIDED 2026-12-11: ship now. An all-Mobile group DM waiting on Mobile rotation is accepted.
 - **OQ-5: Participants without a public key.** DECIDED 2026-12-11: successor completeness counts participants that have a public key, on the server and in Desktop (Tasks 9, 14).
-- **OQ-6: Account erasure.** DECIDED 2026-12-11 (reversed): erasure is a voluntary global revocation. It fences every surviving conversation and non-owned server channel the account could read, in the erasure transaction, before the account row is deleted. Owned servers and conversations the account created are deleted by the cascade and need no fence. 1:1 conversations are fenced (§4.8 step 3). Tasks 10, 11.
+- **OQ-6: Account erasure.** DECIDED 2026-12-11 (reversed): erasure is a voluntary global revocation. It fences every surviving conversation and non-owned server channel the account could read before the account row is deleted: channels in the erasure job's committed batches, conversations in its final transaction (OQ-8). Owned servers and conversations the account created are deleted by the cascade and need no fence. 1:1 conversations are fenced (§4.8 step 3). Tasks 10, 11.
 
 - **OQ-7 (N1): Desktop block dialog copy.** DECIDED 2026-12-11: the Desktop PR corrects the block confirmation. `ConversationList.tsx:1371` says "You can unblock them later from Settings." The friends routes expose only `POST /:user_id/block` (`internal/api/router.go:3213`) and Desktop has no unblock call, so the promise is false. The copy promises nothing that does not exist (Task 18). A real unblock path is out of scope.
 - **OQ-8 (N2): Erasure fence cost.** DECIDED 2026-12-11: measure the worst case first (Task 19), then batch if it exceeds the threshold below.
@@ -301,7 +301,8 @@ Go tests are integration tests against the test Postgres and Redis (`testhelpers
   - fences for a participated group DM and a peer-created 1:1, and none for created conversations, which are deleted;
   - one `key_revocations` row per channel of a non-owned server, with the membership gone;
   - remaining members' sends at the old epoch refused, and the successor minted and used;
-  - a failure injected after the fences (and a wrong step-up factor) leaves no ledger row, the memberships intact and the account present;
+  - a wrong step-up factor writes nothing: no ledger row, the memberships intact and the account enabled;
+  - a failure injected in the final transaction after the fences rolls back its DM fences and the account delete: the account stays present and disabled and the job stays queued, while the server memberships and channel fences that earlier batches committed stay;
   - refused when no fencer is wired and a non-owned membership exists;
   - worst-case duration and locks (N2, Task 19);
   - lock-order runs against a concurrent DM claim and a concurrent server member removal (extend `delete_account_lock_order_integration_test.go`).

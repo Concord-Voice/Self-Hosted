@@ -5,11 +5,11 @@
 - **Intended path:** `docs/superpowers/plans/2026-12-11-group-dm-epoch-fence-plan.md`
 - **Spec:** `docs/superpowers/specs/2026-12-11-group-dm-epoch-fence-design.md`
 
-**Goal:** When a member leaves, is removed from, or is removed by a block from a group DM, the old key epoch is revoked in the same transaction, so sends at it are refused and the departed member never gets a later wrap. Account erasure revokes the newest epoch of every surviving conversation and non-owned server channel the account could read, in the erasure transaction. Only an owner or admin can start a manual (unfenced) group DM rotation, and both rotation routes share one fail-closed budget.
+**Goal:** When a member leaves, is removed from, or is removed by a block from a group DM, the old key epoch is revoked in the same transaction, so sends at it are refused and the departed member never gets a later wrap. Account erasure revokes the newest epoch of every surviving conversation and non-owned server channel the account could read before the account row is deleted: channels in committed batches of a resumable erasure job, conversations in its final transaction. Only an owner or admin can start a manual (unfenced) group DM rotation, and both rotation routes share one fail-closed budget.
 
 **Architecture:**
 - A new `keyrotation.RecordDMFenceTx` writes the `dm_key_revocations` row inside the removal, block-reconcile and erasure transactions.
-- The erasure transaction also calls the existing channel fence (`FenceKnownLossTx`) for each non-owned server before the users delete.
+- Account erasure is a resumable job (`internal/users/delete_account_job.go`). The request disables the account and enqueues the job. The job calls the existing channel fence (`FenceKnownLossTx`) for each non-owned server's channels in committed batches; its final transaction fences the DM conversations and deletes the account.
 - The unified DM distribution transaction classifies each successor claim as fenced or unfenced. It applies authority and budget only to unfenced claims, using an atomic budget reservation made before the transaction and released after it unless an unfenced rotation committed.
 - `ValidateEpochs` gains a `dm_epochs` map.
 - Desktop shows the rotate action to admins and sends DM epochs on reconnect.
@@ -40,7 +40,7 @@
 | `internal/dm/remove_member_fence_test.go` (new) | fence-on-removal tests, races |
 | `internal/websocket/hub.go` | `enforceDMEpoch` reports `IssuedDMEpoch` (`:5823-5838`); the persist caller maps `errDMKeyEpochRevoked` to `epoch_revoked` (`:6058-6077`) |
 | `internal/websocket/hub_epoch_test.go` | WS `current_epoch` assertions, pre-check and under-lock |
-| `internal/channels/dm_rotation.go` | `reserveDMRotateBudget` / `releaseDMRotateBudget` (atomic Lua); `dmRotationAuthorityTx`; new errors; `RotateDMKey` drops its pre-check and post-commit spend |
+| `internal/channels/dm_rotation.go` | `reserveDMRotateBudget` / `releaseDMRotateBudget` (atomic Lua); `dmRotationAuthorityQuery` (the authority read, callable with `tx`); new errors; `RotateDMKey` drops its pre-check and post-commit spend |
 | `internal/channels/handlers.go` | batch `budget`, outcome `unfencedRotation`, classification in `distributeDMKeysTx`, unified-route reserve and release, `distributeDMKeys` signature (reservation in, outcome out), test seam `afterDMSuccessorAdmitHook`, error mapping in `keyDistributionErrorResponse` (`:3506`), `ValidateEpochs` `dm_epochs` |
 | `internal/channels/dm_rotation_fence_test.go` (new) | AC2, AC3, AC4, AC1 server half |
 | `internal/channels/dm_rotation_integration_test.go` | adjust budget tests whose expectations change |
@@ -50,7 +50,7 @@
 | `internal/dmblock/reconciler_notifications_test.go` | fence assertions; rewrite `TestReconcileDue_EmitsCommittedKeyRevocationCueWithoutPrematureLedger` (`:35-59`) |
 | `internal/api/dmblock_wiring.go` | doc comment `:109-111` |
 | `internal/dm/block_reentry_test.go` (new, package `dm_test`) | block → fence → unblock → re-entry (AC6) |
-| `internal/users/delete_account.go` | `lockErasureConversations` (`:1217-1238`) returns the participated set; new `fenceErasedAccountKeysTx` before `deleteIncompleteChannelsTx` (`:933`); fencer and broadcaster setters; post-commit delivery in `runPostCommitObligations` (`:711-732`) |
+| `internal/users/delete_account.go` | `lockErasureConversations` (`:1217-1238`) returns the participated set; new `fenceErasedDMConversationsTx` and the `fenceErasedServerChannelsTx` fallback before `deleteIncompleteChannelsTx` (`:933`), with server channels fenced by the job's batches (`delete_account_job.go`); fencer and broadcaster setters; post-commit delivery in `runPostCommitObligations` (`:711-732`) |
 | `internal/users/delete_account_key_fence_test.go` (new) | erasure fence tests (AC7) |
 | `internal/users/delete_account_lock_order_integration_test.go` | erasure vs DM claim, erasure vs member removal |
 | `internal/api/privacy_wiring.go`, `internal/api/router.go` (`:476-488`) | wire the fencer and the DM cue; boot guard |
@@ -160,7 +160,7 @@ export DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/conco
   - at count 9, 20 concurrent reservations give exactly one `reserved` and end at count 10;
   - `releaseDMRotateBudget` after a reservation returns the count to its start, and never takes it below 0;
   - a closed-port client gives `unavailable`; a nil client gives `unavailable`;
-  - the zero value `dmRotationBudgetReservation{}` reports `unavailable` from its `allowsUnfencedRotation()` check.
+  - the zero value `dmRotationBudgetReservation{}` returns `errDMRotationBudgetUnavailable` from `unfencedRotationErr()` (nil means allowed).
 - [ ] **Step 2: Run** `go test -p 1 ./internal/channels/ -run TestReserveDMRotateBudget -v`. Expected: `undefined: reserveDMRotateBudget`.
 - [ ] **Step 3: Implement**:
   - `type dmRotationBudgetStatus int` with `dmRotationBudgetNotReserved` as the zero value (`iota`), then `reserved`, `exhausted`, `unavailable`. `type dmRotationBudgetReservation struct{ status dmRotationBudgetStatus; retryAfter time.Duration; key string }`.
@@ -194,7 +194,7 @@ export DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/conco
 - [ ] **Step 3: Implement.**
   - `dmDistributionBatch` gains `budget dmRotationBudgetReservation`. `dmDistributionOutcome` gains `unfencedRotation bool`. Both batch builders (`handlers.go:5092`, `dm_rotation.go:265`) must set `budget` from a caller argument; there is no default.
   - In `distributeDMKeysTx` `case successorClaim:` (`:5234`), after `admitDMSuccessorClaimTx`, when `previousVersion > 0`, read `fenced` on `tx` (spec §4.4 query). If unfenced:
-    1. check `dmRotationAuthorityTx(ctx, tx, conversationID, actorID)` (the moved query from `dm_rotation.go:199-214`, run on `tx`);
+    1. check `dmRotationAuthorityQuery(ctx, tx, conversationID, actorID)` (the query from `dm_rotation.go:199-214`, run on `tx`);
     2. map `budget.status`: `reserved` proceeds; `exhausted` gives the exhausted error; `unavailable` and the zero value give the unavailable error;
     3. set `outcome.unfencedRotation = true`.
   - `distributeDMKeys` (`:5091`) takes the reservation as a parameter and returns the outcome. Update its callers: the handler (`:4919`) and the 5 direct calls in `dm_key_distribution_race_test.go` (`:53`, `:116`, `:170`, `:215`, `:279`). Those tests exercise rewraps and initial epochs, so they pass the zero value and keep their assertions; if one of them reaches an unfenced successor claim, give it an explicit `reserved` value and say so in the test.
@@ -308,7 +308,7 @@ export DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/conco
 - [ ] **Step 2: Run** `go test -p 1 ./internal/users/ -run 'TestErase(Fences|Leaves|WithStepUp|Rollback)' -v`. Expected: FAIL (0 rows).
 - [ ] **Step 3: Implement.**
   - `lockErasureConversations` (`:1217-1238`): query `SELECT id, created_by = $1 FROM dm_conversations WHERE created_by = $1 OR id IN (SELECT conversation_id FROM dm_participants WHERE user_id = $1) ORDER BY id FOR UPDATE`. Return the IDs not created by the account. Thread them to the fence step through `deleteAccountTx`.
-  - New `fenceErasedAccountKeysTx(ctx, tx, userID, conversations)`, called between the staged-screenshot clear and `deleteIncompleteChannelsTx` (`:933`). Per conversation: `keyrotation.RecordDMFenceTx(ctx, tx, conv, []string{userID}, "account_erased", "")`. Collect `(conv, revoked)` where `revoked > 0`.
+  - New `fenceErasedDMConversationsTx(ctx, tx, userID, conversations)`, called between the staged-screenshot clear and `deleteIncompleteChannelsTx` (`:933`). Per conversation: `keyrotation.RecordDMFenceTx(ctx, tx, conv, []string{userID}, "account_erased", "")`. Collect `(conv, revoked)` where `revoked > 0`.
   - Add the collected cues to `committedAccountDeletion`. In `runPostCommitObligations` (`:711-732`) call a new `dmKeyRevoked func(conversationID string, revokedEpoch int, reason string)`, set by `SetDMKeyRevocationBroadcaster`. Skip it when the commit is unresolved.
   - `privacy_wiring.go`: wire it to `hub.BroadcastToDMParticipantsExceptContext` with the `key_revocation` shape that `dmblock_wiring.go:117-125` uses.
 - [ ] **Step 4: Run** the Step 2 command, then `go test -p 1 ./internal/users/ ./internal/privacy/`. Expected: PASS.
@@ -335,7 +335,7 @@ export DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/conco
 - [ ] **Step 3: Run** `go test -p 1 ./internal/users/ -run 'TestErase.*Server|TestEraseRefused|TestEraseChannel|TestDeleteAccount_Concurrent' -v`. Expected: FAIL.
 - [ ] **Step 4: Implement.**
   - Interface `erasureChannelFencer` with `LockServerAuthorityChannelsTx`, `FenceKnownLossTx` and `CompleteChannelAuthorityMutationWithRotations`: the subset of `members/handlers.go:98-103`. Add `SetChannelKeyFencer` and `HasChannelKeyFencer`.
-  - In `fenceErasedAccountKeysTx`, after the DM part:
+  - New `fenceErasedServerChannelsTx(ctx, tx, userID)`, called right after `fenceErasedDMConversationsTx` (as built, the final transaction's fallback; the job's batches fence the recorded channels first):
     1. read `SELECT server_id FROM server_members sm JOIN servers s ON s.id = sm.server_id WHERE sm.user_id = $1 AND s.owner_id <> $1 ORDER BY server_id` on `tx`;
     2. if the set is non-empty and the fencer is nil, return an error;
     3. per server: `LockServerAuthorityChannelsTx`, then delete the account's `server_members` row, then `FenceKnownLossTx(ctx, tx, server, userID, userID, channels)`.
@@ -370,10 +370,10 @@ export DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/conco
 
 **Files:** `internal/users/delete_account_fence_scale_integration_test.go` (new).
 
-- [ ] **Step 1: Write the measuring test** `TestEraseFenceWorstCase`, skipped under `-short`. Two fixtures: realistic (N=20 servers, M=50 channels each) and stress (N=100, M=500, the per-server maximum, `channels/handlers.go:207`). The account is a non-owner member of every server, each channel at epoch 1. Run the erasure and record wall time of the fence step, and sample `pg_locks` and `pg_stat_activity` from a second connection while it runs (peak lock count, longest wait).
-- [ ] **Step 2: Assert** the spec OQ-8 thresholds: realistic under 500 ms, stress under 2 s. Log the measured figures in the PR body.
-- [ ] **Step 3: Decide.** If both pass, no code change and the single transaction stays. If either fails, implement the spec OQ-8 batching in `fenceErasedAccountKeysTx`: batches of 10 servers, each its own committed transaction, then a final transaction that re-fences leftovers and deletes the account. Add `TestEraseBatchFailureKeepsAccount` (a fault injected in batch 2 leaves the account row present, batch 1 committed, a retry completes) and `TestEraseBatchEveryFenceCommitsBeforeAccountDelete`.
-- [ ] **Step 4: Run** `go test -race -p 1 ./internal/users/ -run 'TestEraseFenceWorstCase|TestEraseBatch' -v`. Expected: PASS.
+- [ ] **Step 1: Write the measuring test**, skipped under `-short`. Two fixtures: realistic (N=20 servers, M=50 channels each) and stress (N=100, M=500, the per-server maximum, `channels/handlers.go:207`). The account is a non-owner member of every server, each channel at epoch 1. The first version, `TestEraseFenceWorstCase`, timed the single-transaction fence step and sampled `pg_locks` from a second connection; it was deleted when the job landed. `TestEraseJobScale` replaces it: it runs the whole job and reports the request transaction, each enumeration chunk and fence batch, and the total job time.
+- [ ] **Step 2: Assert** the spec OQ-8 limits on the job path: the request transaction under 500 ms realistic and 2 s stress, and every enumeration chunk and fence batch under 2 s. Log the measured figures in the PR body.
+- [ ] **Step 3: Decide.** If both pass, no code change and the single transaction stays. If either fails, implement the spec OQ-8 batching for the server-channel fence (`fenceErasedServerChannelsTx`): batches of 10 servers, each its own committed transaction, then a final transaction that re-fences leftovers and deletes the account. Add `TestEraseBatchFailureKeepsAccount` (a fault injected in batch 2 leaves the account row present, batch 1 committed, a retry completes) and `TestEraseBatchEveryFenceCommitsBeforeAccountDelete`.
+- [ ] **Step 4: Run** `go test -race -p 1 ./internal/users/ -run 'TestEraseJobScale|TestErasureJob|TestErasureWorker' -v`. Expected: PASS.
 - [ ] **Step 5: Commit.** `test: measure erasure fence cost and batch past the threshold`
 - **Status 2026-12-11.** Step 1 measured both cases over the threshold (spec OQ-8, Measured). The lead chose 50-channel batches run by a background job with the request returning 202; that replaces Step 3's 10-server batches. It waits on the set-based fence in the RBAC authority coordinator and on the open design points listed in spec OQ-8.
 - **Status 2026-12-11, decided and built.** The set-based fence landed (`fenceDepartedNonMemberTx`, `RecordKeyRevocationsAndPurgeUsersBatchTx`). The erasure job landed as spec OQ-8 "Decided" records: migration 000235, `internal/users/delete_account_job.go`, the worker started in `router.go`, and the 202 `erasure_in_progress` response. Tests: `TestErasureJobFencesInBatchesAndDeletesAccountLast`, `TestErasureJobResumesAfterMidJobFailure`, `TestErasureJobAudienceCoversServersLeftInEarlierBatches`, `TestErasureWorkerResumesALapsedJob`, `TestErasureJobDisabledAccountCannotLogInOrRefresh`; `TestEraseJobScale` reports per-batch lock hold and total job time.
@@ -466,4 +466,4 @@ export DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/conco
 5. **Liveness.**
    - After a departure, a group with at least one Desktop holder always reaches a usable successor (Tasks 9, 14).
    - A re-entering user always reaches the server's current epoch through a current-epoch rewrap, with no admin or budget (Task 8).
-6. **Erasure atomicity.** Every DM and channel fence commits with the users delete or rolls back with it. A nil fencer refuses an erasure that has a non-owned server membership. Post-commit cues are best effort; the ledger is authoritative.
+6. **Erasure fence order.** Every fence commits before the users delete or with it: the job's channel batches commit first, and the final transaction's DM fences and fallback channel fences (`fenceErasedServerChannelsTx`) roll back with the delete. A failed batch leaves the account disabled and the job queued for the worker, which logs `Account erasure job keeps failing` at Error from the 12th attempt. A nil fencer refuses an erasure that has a non-owned server membership. Post-commit cues are best effort; the ledger is authoritative.
