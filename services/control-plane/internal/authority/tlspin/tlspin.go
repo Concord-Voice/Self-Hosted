@@ -15,6 +15,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
 	"slices"
 	"time"
@@ -143,6 +144,9 @@ func ServerConfig(cert tls.Certificate) *tls.Config {
 	c.ClientAuth = tls.RequireAnyClientCert // no chain building on this side; CertificateVerify proves possession
 	c.SessionTicketsDisabled = true
 	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := hybridGroup(cs); err != nil {
+			return err
+		}
 		_, err := shape(cs, x509.ExtKeyUsageClientAuth)
 		return err
 	}
@@ -161,6 +165,9 @@ func ClientConfig(cert tls.Certificate, authorityPoints [][]byte) (*tls.Config, 
 	c := base(cert)
 	c.RootCAs, c.ServerName = roots, ServerName
 	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := hybridGroup(cs); err != nil {
+			return err
+		}
 		leaf, err := shape(cs, x509.ExtKeyUsageServerAuth)
 		if err != nil {
 			return err
@@ -177,6 +184,20 @@ func ClientConfig(cert tls.Certificate, authorityPoints [][]byte) (*tls.Config, 
 		return ReasonUnpinned
 	}
 	return c, nil
+}
+
+// hybridGroup refuses a handshake whose key exchange did not use the one
+// group both configs offer. CurvePreferences already leaves no other group to
+// agree on; this re-checks what was negotiated, so a library default or a
+// config edited after it was built cannot complete classically. It runs first
+// in both VerifyConnection closures. Its error is deliberately not a Reason:
+// the listener logs it under its handshake code, as any other handshake
+// failure.
+func hybridGroup(cs tls.ConnectionState) error {
+	if cs.CurveID != tls.SecP384r1MLKEM1024 {
+		return fmt.Errorf("tlspin: negotiated key exchange group %v, want %v", cs.CurveID, tls.SecP384r1MLKEM1024)
+	}
+	return nil
 }
 
 // shape is the checks both ends share: one certificate, P-384, exactly the

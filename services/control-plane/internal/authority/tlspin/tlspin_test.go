@@ -597,3 +597,41 @@ func TestAnchorsRefuseABadPoint(t *testing.T) {
 		t.Fatal("accepted a malformed point")
 	}
 }
+
+// Both VerifyConnection closures re-check the negotiated group before any
+// certificate check: a state that names a peer every other check accepts is
+// refused unless its group is the hybrid one, and the error names the group.
+// It is not a Reason, so the listener logs it under its handshake code.
+func TestVerifyConnectionRefusesANonHybridGroup(t *testing.T) {
+	p := newPair(t)
+	for _, end := range []struct {
+		name   string
+		verify func(tls.ConnectionState) error
+		peer   *x509.Certificate
+	}{
+		{"server", p.srv.VerifyConnection, mint(t, p.cp, x509.ExtKeyUsageClientAuth).Leaf},
+		{"client", p.cli.VerifyConnection, mint(t, p.authority, x509.ExtKeyUsageServerAuth).Leaf},
+	} {
+		state := func(g tls.CurveID) tls.ConnectionState {
+			return tls.ConnectionState{Version: tls.VersionTLS13, CurveID: g, PeerCertificates: []*x509.Certificate{end.peer}}
+		}
+		t.Run(end.name, func(t *testing.T) {
+			if err := end.verify(state(tls.SecP384r1MLKEM1024)); err != nil {
+				t.Fatalf("the hybrid control was refused: %v", err)
+			}
+			for _, g := range []tls.CurveID{tls.CurveP384, tls.X25519, tls.X25519MLKEM768, 0} {
+				err := end.verify(state(g))
+				if err == nil {
+					t.Fatalf("group %v was accepted", g)
+				}
+				var r Reason
+				if errors.As(err, &r) {
+					t.Fatalf("group %v refused as Reason %q, want a handshake error", g, r)
+				}
+				if want := "negotiated key exchange group " + g.String() + ","; !strings.Contains(err.Error(), want) {
+					t.Fatalf("group %v: %q does not name the group", g, err)
+				}
+			}
+		})
+	}
+}
