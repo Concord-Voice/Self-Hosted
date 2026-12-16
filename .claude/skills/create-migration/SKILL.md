@@ -26,15 +26,17 @@ commits.
 
 ### 1. Determine the Next Version (DO NOT GUESS)
 
-List existing migrations and compute the next sequential number:
+Read the repo's migration rules file (`.claude/rules/migrations.md` or `.claude/rules/domains/migrations.md`). If it says how the next id is chosen, follow it. Otherwise
+find the highest existing migration:
 
 ```bash
 ls migrations/*.up.sql | sort | tail -1
 ```
 
 Parse the leading 6-digit number, increment by 1, and zero-pad to 6 digits.
+Never take an id the rules reserve or skip; take the next free id after it.
 Never assume a number based on memory or CLAUDE.md counts — those can be
-stale. The filesystem is authoritative.
+stale.
 
 Verify no sibling file already exists at the chosen number. If one does,
 STOP and report the collision rather than overwriting.
@@ -118,7 +120,7 @@ Rules:
 ### 5. Self-Verify the Pair
 
 Before considering yourself done:
-- [ ] Both files exist at the correct sequential number
+- [ ] Both files exist at the id chosen in step 1
 - [ ] Filenames use `snake_case` and match the argument
 - [ ] Every up statement has a reversing statement in down
 - [ ] No bare `TIMESTAMP` (must be `TIMESTAMPTZ`)
