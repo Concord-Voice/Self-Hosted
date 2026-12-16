@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -225,7 +226,8 @@ class MinioEnginePins(unittest.TestCase):
                                     # (the fake sudo removes nothing, so each named file can still be read here)
                                     or (len(args) > 3 and args[:3] == ["rm", "-f", "--"]
                                         and all(Path(a).parent == Path("/etc/apt/sources.list.d")
-                                                and "packages.microsoft.com" in Path(a).read_text(errors="replace")
+                                                and any(urlsplit(word.strip("[]")).hostname == "packages.microsoft.com"
+                                                        for word in Path(a).read_text(errors="replace").split())
                                                 for a in args[3:])))
                         self.assertTrue(reviewed, f"unreviewed privileged call: {args}")
                     self.assertLessEqual(len(package_calls), 1)
