@@ -858,7 +858,7 @@ func (h *Handler) FenceKnownLossTx(
 			ctx, tx, serverID, revocationActor{id: actorID}, canonicalChannelIDs, canonicalCandidates,
 		)
 	}
-	return h.fenceDepartedNonMemberTx(ctx, tx, actorID, canonicalDeniedUserID, canonicalChannelIDs)
+	return h.fenceDepartedNonMemberTx(ctx, tx, serverID, actorID, canonicalDeniedUserID, canonicalChannelIDs)
 }
 
 // serverMemberTx reports whether userID holds a server_members row of
@@ -882,10 +882,15 @@ func serverMemberTx(ctx context.Context, tx *sql.Tx, serverID, userID string) (b
 // set-based (keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx) and writes
 // the same rows, epochs and purges as the per-channel walk, including the D13
 // skip of a chat deleted with its voice channel.
+//
+// This path skips the per-channel visibility filter, so it passes serverID,
+// the canonical server FenceKnownLossTx fences for, to the batch: a channel of
+// another server refuses the whole fence (keyrotation.ErrChannelServerMismatch)
+// before any write.
 func (h *Handler) fenceDepartedNonMemberTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	actorID, deniedUserID string,
+	serverID, actorID, deniedUserID string,
 	channelIDs []string,
 ) ([]keyrotation.Rotation, map[string][]string, error) {
 	revocations := make([]keyrotation.BatchRevocation, len(channelIDs))
@@ -893,7 +898,7 @@ func (h *Handler) fenceDepartedNonMemberTx(
 		revocations[i] = keyrotation.BatchRevocation{ChannelID: channelID, PurgeUserIDs: []string{deniedUserID}}
 	}
 	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(
-		ctx, tx, h.resolver.CanDistributeChannelKeyTx, revocations, "permission_revocation", actorID,
+		ctx, tx, h.resolver.CanDistributeChannelKeyTx, serverID, revocations, "permission_revocation", actorID,
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("revoke topology channel key candidates: %w", err)

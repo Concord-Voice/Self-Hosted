@@ -559,7 +559,7 @@ func TestBodyCaps(t *testing.T) {
 		{"/v1/status", store.BodyCapTx},
 		{"/v1/legacy-population", bodyCapBatch},
 		{"/v1/reconcile/required", bodyCapBatch},
-		{"/v1/reconcile/import", bodyCapBatch},
+		{"/v1/reconcile/import", bodyCapImport},
 		{"/v1/reconcile/hold", bodyCapBatch},
 	} {
 		f := &fake{}
@@ -1055,5 +1055,63 @@ func TestOperatorRoutesKeepStoreCodes(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// largestItem is the largest item, in bytes, that ok admits, found by binary
+// search over [0, hi].
+func largestItem(ok func(n int) bool, hi int) int {
+	lo := 0
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if ok(mid) {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo
+}
+
+// The batch routes' caps hold their layouts' largest encodings: a hold-req or
+// import-batch at its layout maximum is reached, and one byte over the route
+// cap is 413.
+func TestBatchRouteCapsHoldTheLayoutMaximum(t *testing.T) {
+	holdItem := largestItem(func(n int) bool { return ac.HoldReq{Bundles: [][]byte{make([]byte, n)}}.Encode() != nil }, 1<<20)
+	importItem := largestItem(func(n int) bool { return ac.ImportBatch{Items: [][]byte{make([]byte, n)}}.Encode() != nil }, 1<<20)
+	if holdItem != 40960 || importItem != 67584 {
+		t.Fatalf("item caps: hold-req %d, import-batch %d", holdItem, importItem)
+	}
+	hold := ac.HoldReq{Bundles: make([][]byte, 16)}
+	for i := range hold.Bundles {
+		hold.Bundles[i] = make([]byte, holdItem)
+	}
+	imp := ac.ImportBatch{Items: make([][]byte, 64)}
+	for i := range imp.Items {
+		imp.Items[i] = make([]byte, importItem)
+	}
+	for _, c := range []struct {
+		target string
+		body   []byte
+		limit  int
+	}{
+		{"/v1/reconcile/hold", hold.Encode(), bodyCapBatch},
+		{"/v1/reconcile/import", imp.Encode(), bodyCapImport},
+	} {
+		if c.body == nil || len(c.body) > c.limit {
+			t.Fatalf("%s: the layout maximum (%d bytes) does not fit the route cap %d", c.target, len(c.body), c.limit)
+		}
+		f := &fake{}
+		s, leaf := testServer(t, f)
+		if w := do(s, leaf, "POST", c.target, c.body); len(f.calls) != 1 {
+			t.Errorf("%s at the layout maximum: %d, not reached", c.target, w.Code)
+		}
+		f.calls = nil
+		if w := do(s, leaf, "POST", c.target, make([]byte, c.limit+1)); w.Code != 413 || len(f.calls) != 0 {
+			t.Errorf("%s one byte over the cap: %d, reached %v", c.target, w.Code, f.calls)
+		}
+	}
+	if bodyCapImport != 6<<20 {
+		t.Fatalf("bodyCapImport = %d", bodyCapImport)
 	}
 }

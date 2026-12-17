@@ -139,18 +139,19 @@ func checkSecretsRecord(s string) error {
 	return checkEKSPKI(spki)
 }
 
-// ChainHead is the persisted `chain-head` (16, D-269). Callers store and
-// compare it only as bytes.
+// ChainHead is the persisted `chain-head` (17, D-269). Callers store and
+// compare it only as bytes. Fix holds R4's earliest activation fix and
+// FixPending its latest pending fix (held or not).
 type ChainHead struct {
-	RealmID, AccountID            string
-	HeadResult, Fix, ActiveEKSPKI []byte
-	ActiveEKGeneration            uint64
-	PendingEKSPKI                 []byte
-	PendingEKGeneration           uint64
-	PendingRecoveryKey            []byte
-	SeqIndex, RootIndex           []string
-	EKIndex                       [][]byte
-	RecoverIndex                  []string
+	RealmID, AccountID                        string
+	HeadResult, Fix, FixPending, ActiveEKSPKI []byte
+	ActiveEKGeneration                        uint64
+	PendingEKSPKI                             []byte
+	PendingEKGeneration                       uint64
+	PendingRecoveryKey                        []byte
+	SeqIndex, RootIndex                       []string
+	EKIndex                                   [][]byte
+	RecoverIndex                              []string
 }
 
 func (h *ChainHead) spec() (string, []field) {
@@ -159,15 +160,16 @@ func (h *ChainHead) spec() (string, []field) {
 		{"account_id", kS36, &h.AccountID},                                                  // 4
 		{"head_result", kBUpTo(4096).OrEmpty(), &h.HeadResult},                              // 5
 		{"fix", kBUpTo(6144).OrEmpty(), &h.Fix},                                             // 6
-		{"active_ek_spki", kEKSPKI.OrEmpty(), &h.ActiveEKSPKI},                              // 7
-		{"active_ek_generation", kU, &h.ActiveEKGeneration},                                 // 8
-		{"pending_ek_spki", kEKSPKI.OrEmpty(), &h.PendingEKSPKI},                            // 9
-		{"pending_ek_generation", kU, &h.PendingEKGeneration},                               // 10
-		{"pending_recovery_key", kP97.OrEmpty(), &h.PendingRecoveryKey},                     // 11
-		{"seq_index", kL(kStr(129).withStr(checkSeqRecord), 0, -1), &h.SeqIndex},            // 12
-		{"root_index", kA(kStr(208).withStr(checkRootRecord), 0, -1), &h.RootIndex},         // 13
-		{"ek_index", kA(kB(48), 0, -1), &h.EKIndex},                                         // 14
-		{"recover_index", kA(kStr(81).withStr(checkRecoverRecord), 0, -1), &h.RecoverIndex}, // 15
+		{"fix_pending", kBUpTo(6144).OrEmpty(), &h.FixPending},                              // 7
+		{"active_ek_spki", kEKSPKI.OrEmpty(), &h.ActiveEKSPKI},                              // 8
+		{"active_ek_generation", kU, &h.ActiveEKGeneration},                                 // 9
+		{"pending_ek_spki", kEKSPKI.OrEmpty(), &h.PendingEKSPKI},                            // 10
+		{"pending_ek_generation", kU, &h.PendingEKGeneration},                               // 11
+		{"pending_recovery_key", kP97.OrEmpty(), &h.PendingRecoveryKey},                     // 12
+		{"seq_index", kL(kStr(129).withStr(checkSeqRecord), 0, -1), &h.SeqIndex},            // 13
+		{"root_index", kA(kStr(208).withStr(checkRootRecord), 0, -1), &h.RootIndex},         // 14
+		{"ek_index", kA(kB(48), 0, -1), &h.EKIndex},                                         // 15
+		{"recover_index", kA(kStr(81).withStr(checkRecoverRecord), 0, -1), &h.RecoverIndex}, // 16
 	}
 }
 
@@ -188,10 +190,14 @@ func GenesisHead(realm, account string) ChainHead {
 }
 
 // DeviceHead is the persisted `device-head` (11) paired with its ChainHead.
+// StatusAsOfMs is the ledger floor: the highest as_of_ms of a
+// device-status a VerifyDeviceLedger call verified against, 0 for none. A
+// later private entry issued more than ε before it is issued_bounds.
 type DeviceHead struct {
 	RealmID, AccountID, SelfDeviceID string
 	LastDeviceResult, DeviceSet      []byte
 	AdmittedBy, Secrets              []string
+	StatusAsOfMs                     uint64
 	Chain                            ChainHead
 }
 
@@ -200,6 +206,7 @@ type deviceHeadWire struct {
 	RealmID, AccountID, SelfDeviceID             string
 	LastDeviceResult, DeviceSet, ChainHeadDigest []byte
 	AdmittedBy, Secrets                          []string
+	StatusAsOfMs                                 uint64
 }
 
 func (w *deviceHeadWire) spec() (string, []field) {
@@ -212,6 +219,7 @@ func (w *deviceHeadWire) spec() (string, []field) {
 		{"chain_head_digest", kB(48), &w.ChainHeadDigest},                                // 8
 		{"admitted_by", kA(kStr(73).withStr(checkAdmittedRecord), 0, 11), &w.AdmittedBy}, // 9
 		{"secrets", kL(kStr(946).withStr(checkSecretsRecord), 0, -1), &w.Secrets},        // 10
+		{"status_as_of_ms", kU, &w.StatusAsOfMs},                                         // 11
 	}
 }
 func (w deviceHeadWire) Encode() []byte { return encode(&w) }
@@ -223,7 +231,7 @@ func (h DeviceHead) Bytes() (deviceHead, chainHead []byte) {
 		return nil, nil
 	}
 	w := deviceHeadWire{h.RealmID, h.AccountID, h.SelfDeviceID, h.LastDeviceResult, h.DeviceSet,
-		Digest(chainHead), h.AdmittedBy, h.Secrets}
+		Digest(chainHead), h.AdmittedBy, h.Secrets, h.StatusAsOfMs}
 	if deviceHead = w.Encode(); deviceHead == nil {
 		return nil, nil
 	}
@@ -245,7 +253,7 @@ func ParseDeviceHead(deviceHead, chainHead []byte) (DeviceHead, error) {
 	}
 	return DeviceHead{RealmID: w.RealmID, AccountID: w.AccountID, SelfDeviceID: w.SelfDeviceID,
 		LastDeviceResult: w.LastDeviceResult, DeviceSet: w.DeviceSet, AdmittedBy: w.AdmittedBy,
-		Secrets: w.Secrets, Chain: chain}, nil
+		Secrets: w.Secrets, StatusAsOfMs: w.StatusAsOfMs, Chain: chain}, nil
 }
 
 // GenesisDeviceHead is the empty private head; self is "" for the CP monitor.

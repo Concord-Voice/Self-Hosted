@@ -1212,7 +1212,8 @@ func refused(reason string, err error) error { return server.RefuseAt("", reason
 
 const ownerUsage = "usage: account-authority serve | migrate --realm <uuid> | keygen --out <path> | restore-begin | " +
 	"reconcile-complete | clear-held [--dry-run] <account>... | seal-legacy --cp-digest <hex> | " +
-	"end-drain <gen>:<serial> | revoke-key <cak|operator|cp_tls> <hex> | replication-gate <on|off>"
+	"end-drain <gen>:<serial> | revoke-key <cak|operator|cp_tls> <hex> | replication-gate <on|off> | " +
+	"legacy-trust-reset --realm <uuid> [--drop <hex>]..."
 
 // ownerEnv is a complete owner-verb environment: the owner URL (a checked
 // socket directory), absolute trust and anchors paths, no credentials
@@ -1285,6 +1286,15 @@ func TestOwnerVerbUsage(t *testing.T) {
 		"replication-gate true":          {"replication-gate", "true"},
 		"replication-gate two args":      {"replication-gate", "on", "off"},
 		"replication-gate empty":         {"replication-gate", ""},
+		"legacy-trust-reset none":        {"legacy-trust-reset"},
+		"legacy-trust-reset drop only":   {"legacy-trust-reset", "--drop", h96},
+		"legacy-trust-reset two realms":  {"legacy-trust-reset", "--realm", u, "--realm", u},
+		"legacy-trust-reset upper realm": {"legacy-trust-reset", "--realm", strings.ToUpper(u)},
+		"legacy-trust-reset no value":    {"legacy-trust-reset", "--realm", u, "--drop"},
+		"legacy-trust-reset short drop":  {"legacy-trust-reset", "--realm", u, "--drop", h96[:94]},
+		"legacy-trust-reset same drop":   {"legacy-trust-reset", "--realm", u, "--drop", h96, "--drop", strings.ToUpper(h96)},
+		"legacy-trust-reset positional":  {"legacy-trust-reset", "--realm", u, "x"},
+		"legacy-trust-reset unknown":     {"legacy-trust-reset", "--realm", u, "--bogus", h96},
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1310,6 +1320,8 @@ func TestOwnerVerbWellFormedIsNotUsage(t *testing.T) {
 		{"end-drain", "0:1"}, {"end-drain", "18446744073709551615:7"},
 		{"revoke-key", "cak", h96}, {"revoke-key", "operator", h96}, {"revoke-key", "cp_tls", h96},
 		{"replication-gate", "on"}, {"replication-gate", "off"},
+		{"legacy-trust-reset", "--realm", uuid.NewString()},
+		{"legacy-trust-reset", "--drop", h96, "--realm", uuid.NewString(), "--drop", strings.Repeat("ef", 48)},
 	}
 	for _, args := range forms {
 		clearEnv(t)

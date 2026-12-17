@@ -6,8 +6,13 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/lib/pq"
 )
+
+// ErrChannelServerMismatch refuses a batch fence that names a channel of a
+// server other than the one the caller fences for.
+var ErrChannelServerMismatch = errors.New("channel belongs to another server")
 
 // BatchRevocation names one channel of a batch fence and the users whose
 // wrapped key and pending request the fence purges from it.
@@ -37,22 +42,31 @@ type BatchFenceResult struct {
 // a deletion only ever removes a channel later in the order, as in the
 // per-channel walk.
 //
-// Channel IDs must be canonical and distinct. The caller holds every channel
-// row already; the lock here keeps the per-channel contract (a missing channel
-// is an error) and takes the rows in the D16 order.
+// Channel IDs must be canonical and distinct, and every channel must belong to
+// serverID, the server the caller fences for. A serverID that is not a UUID is
+// refused before any statement. The caller holds every channel row already;
+// the lock here keeps the per-channel contract (a missing channel is an
+// error), takes the rows in the D16 order and refuses the whole batch with
+// ErrChannelServerMismatch, before any write, when a locked channel belongs to
+// another server.
 func RecordKeyRevocationsAndPurgeUsersBatchTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	canDistribute InitialDistributorChecker,
+	serverID string,
 	revocations []BatchRevocation,
 	reason, actorID string,
 ) (BatchFenceResult, error) {
 	result := BatchFenceResult{Skipped: make(map[string]struct{})}
+	parsedServerID, err := uuid.Parse(serverID)
+	if err != nil {
+		return result, fmt.Errorf("batch key revocation server ID: %w", err)
+	}
 	if len(revocations) == 0 {
 		return result, nil
 	}
 	channelIDs := batchChannelIDs(revocations)
-	serverByChannel, err := lockBatchChannelsTx(ctx, tx, channelIDs)
+	serverByChannel, err := lockBatchChannelsTx(ctx, tx, parsedServerID.String(), channelIDs)
 	if err != nil {
 		return result, err
 	}
@@ -151,7 +165,11 @@ func orderedBatchRotations(revocations []BatchRevocation, byChannel map[string]R
 	return rotations
 }
 
-func lockBatchChannelsTx(ctx context.Context, tx *sql.Tx, channelIDs []string) (map[string]string, error) {
+// lockBatchChannelsTx locks the batch's channel rows in the D16 order and
+// returns each channel's server. It refuses a missing channel (sql.ErrNoRows)
+// and a channel whose server is not serverID (ErrChannelServerMismatch);
+// serverID must be canonical UUID text.
+func lockBatchChannelsTx(ctx context.Context, tx *sql.Tx, serverID string, channelIDs []string) (map[string]string, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id::text, server_id::text FROM channels
 		WHERE id = ANY($1::uuid[])
@@ -172,8 +190,12 @@ func lockBatchChannelsTx(ctx context.Context, tx *sql.Tx, channelIDs []string) (
 		return nil, fmt.Errorf("lock channels for key revocation: %w", err)
 	}
 	for _, channelID := range channelIDs {
-		if _, ok := serverByChannel[channelID]; !ok {
+		channelServerID, ok := serverByChannel[channelID]
+		if !ok {
 			return nil, fmt.Errorf("lock channel for key revocation: %w", sql.ErrNoRows)
+		}
+		if channelServerID != serverID {
+			return nil, fmt.Errorf("lock channel %s for key revocation: %w", channelID, ErrChannelServerMismatch)
 		}
 	}
 	return serverByChannel, nil

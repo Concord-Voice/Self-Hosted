@@ -126,3 +126,32 @@ func TestCheckPostAcceptsTheExpectedResultAndRefusesAnother(t *testing.T) {
 		t.Fatalf("CheckPost(wrong state) = %s, want transition_invalid", r)
 	}
 }
+
+// The exported pre-signing self-check compares the pin as the chain check
+// does: a result whose pin differs from the head's is pin_changed, "" included.
+func TestCheckPostRefusesAChangedPin(t *testing.T) {
+	cand := trPoint(7)
+	in := Intent{RealmID: trRealm(), AccountID: trAccount(), RequestID: trReq(), Op: OpEnrollNew,
+		ExpiresAtMs: 100, CandidateRoot: cand, EKBindingDigest: Digest([]byte("ek")),
+		DeviceIntentDigest: Digest([]byte("di"))}
+	sig := bytes.Repeat([]byte{1}, 96)
+	b := trBundle(t, in, ActorUser, Bundle{SigCandidate: sig, EKBinding: []byte("x"), EKBindingSig: sig})
+	row, _ := SelectRow(GenesisPublishedHead(), b)
+	post := ExpectedPost(row, GenesisPublishedHead(), in, false)
+	res := Result{State: post.State, PriorState: post.Prior, SuspendedBy: post.Susp, ActiveRoot: post.Root,
+		EKBindingDigest: post.EK, RecoveryGen: row.DeltaRG, Assurance: AssuranceInitial,
+		LegacyEKDigest: Digest([]byte("pin"))}
+	if r := CheckPost(row, GenesisPublishedHead(), in, res, false, "", ""); r != ReasonPinChanged {
+		t.Fatalf("CheckPost(pin set on an unpinned head) = %s, want pin_changed", r)
+	}
+	h := GenesisPublishedHead()
+	h.Pin = Digest([]byte("pin"))
+	res.LegacyEKDigest = nil
+	if r := CheckPost(row, h, in, res, false, "", ""); r != ReasonPinChanged {
+		t.Fatalf("CheckPost(pin dropped) = %s, want pin_changed", r)
+	}
+	res.LegacyEKDigest = Digest([]byte("other"))
+	if r := CheckPost(row, h, in, res, false, "", ""); r != ReasonPinChanged {
+		t.Fatalf("CheckPost(pin replaced) = %s, want pin_changed", r)
+	}
+}
