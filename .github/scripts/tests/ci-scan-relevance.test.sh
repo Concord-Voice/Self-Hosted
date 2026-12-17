@@ -26,10 +26,10 @@ import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 const { resolveScanMode } = await import(pathToFileURL(process.argv[2]));
 const now = 1_800_000_000_000;
+assert.equal(resolveScanMode('required-relevant', '123', '2', now), 'required-relevant');
 const lease = 'required-relevant:123:2:1800000300';
 assert.equal(resolveScanMode(lease, '123', '2', now), 'required-relevant');
 for (const [value, id, attempt, time] of [
-  ['required-relevant', '123', '2', now],
   [lease, '124', '2', now],
   [lease, '123', '3', now],
   [lease, '123', '2', now + 300_000],
@@ -581,6 +581,51 @@ assert.equal(selected({ ...outputs, codeql_go: 'yes' }).known, false,
 assert.equal(selected(outputs, meta, 'future-mode').known, false, 'invalid mode is unknown');
 assert.equal(selected(outputs, { ...meta, head_sha: 'bad' }).known, false,
   'invalid PR SHA is unknown');
+
+// Native scan rules and Sonar still require current evidence on every PR,
+// even when no coverage component changed. A scoped rollout trial is distinct.
+const required = flags => composeSelection({ ...outputs, ...flags }, meta,
+  { mode: 'required-relevant', policySha, requiredChecks: true });
+const noneRequired = { desktop: false, control_plane: false, media_plane: false, admin: false };
+const docs = required({ semgrep_community: 'true' });
+for (const key of ['eslint','govulncheck','osv','semgrep_custom','semgrep_community','semgrep_canary','sonar'])
+  assert.equal(docs.selected[key], true, `required PR keeps ${key} evidence`);
+assert.deepEqual(docs.coverage_required, noneRequired);
+assert.deepEqual(required({ admin: 'true' }).coverage_required, { ...noneRequired, admin: true });
+assert.deepEqual(required({ control_plane: 'true', media_plane_tests: 'true' }).coverage_required,
+  { ...noneRequired, control_plane: true, media_plane: true }, 'shared fixtures require both suites');
+assert.deepEqual(required({ sonar_force_all: 'true' }).coverage_required,
+  { desktop: true, control_plane: true, media_plane: true, admin: true }, 'CI policy changes run all components');
+
+// Exercise the exact CLI the protected pr-ci.yml runs. The durable org value
+// keeps the required verdicts, even if no product suite is selected.
+const { execFileSync } = await import('node:child_process');
+const { writeFile } = await import('node:fs/promises');
+const cliInput = resolve(selectionDir, 'required-input.json');
+const cliOutput = resolve(selectionDir, 'required-output.txt');
+async function runCli(mode, flags = {}, metadata = meta) {
+  await writeFile(cliInput, JSON.stringify({
+    mode, metadata, policy_sha: policySha, filters: { ...outputs, ...flags },
+  }));
+  await writeFile(cliOutput, '');
+  execFileSync(process.execPath, [resolve(root, '.github/scripts/ci-scan-relevance.mjs'), cliInput], {
+    env: { ...process.env, GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '2', GITHUB_OUTPUT: cliOutput },
+  });
+  const lines = (await readFile(cliOutput, 'utf8')).split('\n');
+  const idx = lines.findIndex(line => line.startsWith('selection<<'));
+  assert.ok(idx >= 0);
+  return JSON.parse(lines[idx + 1]);
+}
+const durable = 'required-relevant';
+assert.deepEqual(await runCli(durable, { semgrep_community: 'true' }), docs);
+assert.deepEqual((await runCli(durable, { control_plane: 'true' })).coverage_required,
+  { ...noneRequired, control_plane: true });
+const trial = await runCli(`required-relevant:42:2:${Math.floor(Date.now() / 1000) + 60}`);
+assert.equal(trial.selected.eslint, false, 'a timed trial keeps its narrower selection');
+assert.equal((await runCli('required-relevant:invalid')).mode, 'required-full');
+assert.equal((await runCli(durable, { admin: 'maybe' })).known, false);
+assert.deepEqual((await runCli(durable, {}, { ...meta, hotfix: true })).coverage_required,
+  { desktop: true, control_plane: true, media_plane: true, admin: true });
 
 const legacy = selected(outputs, meta, 'legacy');
 assert.equal(legacy.known, true, 'legacy metadata remains accepted');
