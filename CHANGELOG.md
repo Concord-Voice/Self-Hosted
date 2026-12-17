@@ -61,6 +61,10 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 - **Link previews:** The server now rejects a pending change to preview rules if the user’s session was revoked before the save. The previous rules stay in place.
 - **Link previews:** Migration 000233 stores encrypted link preview rules separately so older clients can save other preferences without erasing those rules. Once a policy is saved, users need a compatible app to change their password.
 
+### Security
+
+- **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
+
 ## [0.4.1] - 2026-12-12
 
 Channel management can now be delegated on a single channel, and Administrator now holds every permission when editing roles. A voice channel's chat now uses its voice channel's permissions, so a member who cannot see the voice channel can no longer read the chat or get its key. The media plane uses the patched tar 8, and the service images get patched busybox and OpenSSL. When failed payments end a subscription, invoices billed after the first unpaid one are voided, and a past-due subscriber who cancels within 7 days of the first failed payment owes nothing.
@@ -95,7 +99,6 @@ Channel management can now be delegated on a single channel, and Administrator n
 
 ### Security
 
-- **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
 - **Voice moderation:** Mute, Deafen and Move Members apply to members of equal or lower rank. Moderating someone above the actor requires the corresponding any-rank grant. Supported clients can display these controls in the role, voice-channel and category editors.
 
 - **Media Plane:** The development tooling now resolves `minimatch` to patched version 11.0.10 and no longer needs the stale override-range exceptions. This does not change server runtime dependencies or behavior.
