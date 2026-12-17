@@ -951,12 +951,14 @@ test_runner_linter_indexed_private_key_fails() {
 
 test_runner_linter_private_key_reach_cases() {
   # fixture|expected exit: indirect secret access, workflow-level env, a two-expression runs-on
-  # (reads the route output outside the resolvable form), and an expression-valued route label
-  # (the route spec must be literal).
+  # (reads the route output outside the resolvable form), an expression-valued route label
+  # (the route spec must be literal), a }} inside a literal before a key reference (fails), and
+  # the word secrets inside a literal (passes).
   local row fixture want tmpdir output exit_code failed=0
   for row in "superci-tojson-secrets.yml|1" "superci-inherit.yml|1" \
              "superci-workflow-env-key.yml|1" "superci-two-expr.yml|1" \
-             "superci-route-expr-label.yml|1"; do
+             "superci-route-expr-label.yml|1" "superci-secrets-literal-close.yml|1" \
+             "superci-literal-secrets-word.yml|0"; do
     fixture=${row%%|*}; want=${row##*|}
     tmpdir=$(setup_workflow_test_repo "$fixture")
     exit_code=0

@@ -21,7 +21,8 @@
 # A job that can reach a private-key secret fails unless every runs-on label
 # is GitHub-hosted (an unresolved expression counts as not hosted). Secret
 # references are read from the parsed ${{ }} bodies (and bare `if:` values)
-# of the job and of the workflow's top-level env and defaults. A job can reach
+# of the job and of the workflow's top-level env and defaults. A body ends at
+# the first }} outside a '...' literal, and literal text is never a reference. A job can reach
 # a private key through a secret whose name contains PRIVATE_KEY, any secrets
 # access other than secrets.<NAME> (secrets[...], toJSON(secrets),
 # secrets || x, secrets.*), or secrets: inherit. A reusable-workflow call that
@@ -72,7 +73,6 @@ if not isinstance(doc, dict):
     sys.exit(0)
 jobs = doc.get("jobs") or {}
 expr_re = re.compile(r"\$\{\{.*?\}\}", re.S)
-body_re = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 route_uses = re.compile(r"supercorp-ai/superci/\.github/workflows/route\.yml@[0-9a-f]{40}")
 cond_tok = r"(?:[A-Za-z0-9_.\s!=<>()-]|'[^']*')"
 routed_re = re.compile(
@@ -108,10 +108,45 @@ def strings(node, key=None):
             yield from strings(v, key)
 
 
+def scan_expr(s, i, closing):
+    """Expression text from s[i] with each '...' literal emptied, and the index after it.
+
+    With closing, it ends at the first }} outside a literal. '' inside a literal is an
+    escaped quote. An unterminated literal is kept as text, so it hides nothing.
+    """
+    out, n = [], len(s)
+    while i < n:
+        if s[i] == "'":
+            j = i + 1
+            while j < n and (s[j] != "'" or s[j + 1:j + 2] == "'"):
+                j += 2 if s[j] == "'" else 1
+            if j >= n:
+                out.append(s[i:])
+                break
+            out.append("''")
+            i = j + 1
+        elif closing and s.startswith("}}", i):
+            return "".join(out), i + 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out), n
+
+
+def expr_bodies(key, value):
+    """The expressions in value, literals emptied; a bare if: value is one whole."""
+    if key == "if":
+        yield scan_expr(value, 0, False)[0]
+    i = value.find("${{")
+    while i >= 0:
+        body, i = scan_expr(value, i + 3, True)
+        yield body
+        i = value.find("${{", i)
+
+
 def reaches_private_key(node):
     for key, value in strings(node):
-        bodies = body_re.findall(value) + ([value] if key == "if" else [])
-        for body in bodies:
+        for body in expr_bodies(key, value):
             for m in secret_ref.finditer(body):
                 named = named_ref.match(body, m.end())
                 if not named or "PRIVATE_KEY" in named.group(1).upper():
