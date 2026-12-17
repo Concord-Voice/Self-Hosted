@@ -103,7 +103,9 @@ jobs:
       media-plane-tests-changed: ${{ needs.detect-changes.outputs.media-plane-tests }}
       admin-changed: ${{ needs.detect-changes.outputs.admin }}
       production-docker-changed: ${{ needs.detect-changes.outputs.production-docker }}
-      force-coverage: ${{ inputs.trusted-source == true && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.scan-known == 'true' && (fromJSON(needs.detect-changes.outputs.scan-selection).selected.sonar_force_all || (fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.desktop && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.control_plane && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.media_plane && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.admin)) }}
+      # Unknown or failed change detection forces every coverage suite; the
+      # `||` short-circuits before fromJSON reads a missing selection.
+      force-coverage: ${{ inputs.trusted-source == true && (needs.detect-changes.result != 'success' || needs.detect-changes.outputs.scan-known != 'true' || fromJSON(needs.detect-changes.outputs.scan-selection).selected.sonar_force_all || (fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.desktop && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.control_plane && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.media_plane && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.admin)) }}
 
   # ─── concord-dev unit/smoke suite + buildtools age (#1475) ───────────
   # Orchestrated (not standalone): the native smoke installs repo

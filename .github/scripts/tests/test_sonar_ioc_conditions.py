@@ -608,8 +608,16 @@ PY
                      "media-plane-tests-changed", "admin-changed", "production-docker-changed"):
             self.assertIn("needs.detect-changes.outputs", with_args.get(name, ""),
                           f"{name} must continue using the raw component matcher")
-        self.assertIn("force-coverage", with_args,
-                      "full/Hotfix/global-Sonar coverage needs a dedicated test-only input")
+        selection = "fromJSON(needs.detect-changes.outputs.scan-selection)"
+        all_suites = " && ".join(f"{selection}.coverage_required.{suite}"
+                                 for suite in ("desktop", "control_plane", "media_plane", "admin"))
+        # The trust check encloses every fallback. Unknown selection forces all
+        # suites and short-circuits before fromJSON reads the selection.
+        expected = ("${{ inputs.trusted-source == true && "
+                    "(needs.detect-changes.result != 'success' || "
+                    "needs.detect-changes.outputs.scan-known != 'true' || "
+                    f"{selection}.selected.sonar_force_all || ({all_suites}))" + " }}")
+        self.assertEqual(with_args.get("force-coverage"), expected)
 
     def test_actual_semgrep_custom_step_distinguishes_findings_engine_and_parse_failure(self):
         root = CHECKER.parents[3]

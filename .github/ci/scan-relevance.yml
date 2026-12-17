@@ -289,6 +289,8 @@ media_plane:
   - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'services/media-plane/**'
 media_plane_tests:
+  - '.github/ci/docker-engine-packages.lock'
+  - 'scripts/ci/install-docker-engine.sh'
   - 'services/media-plane/**'
   - 'scripts/test-tools/nats-server.sh'
   - 'services/control-plane/internal/voicecommand/testdata/**'
