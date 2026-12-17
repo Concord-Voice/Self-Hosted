@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurefence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
@@ -724,6 +725,15 @@ func (h *Handler) joinServerTx(
 		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
 		return joinResult{}, fmt.Errorf("add member to server: %w", addErr)
 	}
+	// A server whose owner is being erased is deleted with the account, so
+	// its invites stop working once the erasure is queued.
+	if queued, fenceErr := erasurefence.OwnerErasureQueuedTx(ctx, tx, invite.ServerID); fenceErr != nil || queued {
+		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
+		if fenceErr != nil {
+			return joinResult{}, fmt.Errorf("check owner erasure: %w", fenceErr)
+		}
+		return joinResult{}, &joinRejection{status: http.StatusNotFound, msg: errMsgInvalidInviteCode}
+	}
 
 	server, rawTag, fetchErr := h.fetchServer(tx, invite.ServerID)
 	if fetchErr != nil {
@@ -811,6 +821,7 @@ func (h *Handler) lookupPublicInvitePreview(code string) (publicInvitePreview, e
 		FROM server_invites si
 		INNER JOIN servers s ON si.server_id = s.id
 		WHERE si.code = $1
+		  AND `+erasurefence.OwnerNotErasing+`
 	`, code).Scan(
 		&preview.expiresAt, &preview.isRevoked, &preview.maxUses, &preview.useCount,
 		&preview.serverID, &preview.serverName, &preview.serverIcon,
@@ -915,6 +926,7 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		FROM server_invites si
 		INNER JOIN servers s ON si.server_id = s.id
 		WHERE si.code = $1
+		  AND `+erasurefence.OwnerNotErasing+`
 	`, code).Scan(
 		&serverID, &expiresAt, &isRevoked, &maxUses, &useCount,
 		&serverName, &serverIcon, &serverBanner, &memberCount,

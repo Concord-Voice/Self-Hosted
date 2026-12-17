@@ -378,8 +378,9 @@ func nextErasureEnumerationServersTx(ctx context.Context, tx *sql.Tx, userID uui
 }
 
 // RunErasureWorker resumes queued erasure jobs until ctx ends. Each pass takes
-// the lease of one job whose lease has lapsed and runs it; a job that fails
-// keeps its lease, so it is retried after erasureJobLease.
+// the lease of each job whose lease has lapsed, oldest first, and runs it; a
+// job that fails keeps its lease, so it is retried after erasureJobLease and
+// the pass moves on to the next job rather than waiting behind it.
 func (s *AccountService) RunErasureWorker(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -389,13 +390,15 @@ func (s *AccountService) RunErasureWorker(ctx context.Context, interval time.Dur
 			return
 		case <-ticker.C:
 		}
-		for s.resumeOneErasureJob(ctx) {
+		for ctx.Err() == nil && s.resumeOneErasureJob(ctx) {
 		}
 	}
 }
 
-// resumeOneErasureJob leases and runs one queued job. It reports whether a
-// job finished, so the worker can take the next one at once.
+// resumeOneErasureJob leases and runs one queued job. It reports whether it
+// leased a job, finished or not, so the worker takes the next one at once: a
+// failed job keeps its lease, and older jobs that keep failing cannot hold
+// back a newer one.
 func (s *AccountService) resumeOneErasureJob(ctx context.Context) bool {
 	var userID uuid.UUID
 	var attempts int
@@ -422,7 +425,6 @@ func (s *AccountService) resumeOneErasureJob(ctx context.Context) bool {
 	}
 	if err := s.RunAccountErasureJob(ctx, userID); err != nil {
 		s.logErasureJobFailure(err, attempts)
-		return false
 	}
 	return true
 }
