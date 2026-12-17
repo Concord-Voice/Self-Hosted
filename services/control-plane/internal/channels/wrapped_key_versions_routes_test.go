@@ -8,6 +8,7 @@ import (
 
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -240,9 +241,27 @@ func TestWrapRoutes_LiteralDuplicateVersionKeyKeepsTheLastValue(t *testing.T) {
 	assert.Equal(t, 1, route.written(t))
 }
 
+// A recipient with no public key cannot match any claimed version, so the
+// guard skips it as stale instead of storing a wrap nobody can verify.
+func TestDistributeChannelKeys_KeylessRecipientIsStale(t *testing.T) {
+	route := newDistributeChannelRoute(t)
+	member := route.recipients[0]
+	_, err := route.ts.DB.Exec(`DELETE FROM public_keys WHERE user_id = $1`, member)
+	require.NoError(t, err)
+
+	w := route.post(t, route.body(route.wraps(), map[string]int{member: 1}), nil)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, float64(0), body["distributed"], w.Body.String())
+	assert.Equal(t, float64(1), body["skipped_stale"], w.Body.String())
+	assert.Zero(t, rowCount(t, route.ts, `SELECT COUNT(*) FROM channel_keys WHERE user_id = $1`, member))
+}
+
 // A refused map is answered before the DM rotation budget is reserved: eleven
-// refusals in a row (more than the ten-per-day budget) leave it untouched, and
-// a valid unfenced rotation still goes through.
+// refusals in a row (more than the ten-per-day budget) leave it untouched, a
+// refusal against a spent budget still gets its own 400 rather than the 429,
+// and a valid unfenced rotation still goes through.
 func TestWrapRoutes_RefusedMapSpendsNoRotationBudget(t *testing.T) {
 	for _, setup := range allWrapRoutes[2:] {
 		t.Run(setup.name, func(t *testing.T) {
@@ -260,6 +279,16 @@ func TestWrapRoutes_RefusedMapSpendsNoRotationBudget(t *testing.T) {
 			}
 			assert.Zero(t, dmBudgetCount(t, route.ts, budgetKey), "a refused map reserves nothing")
 
+			// With the budget spent, a refused map still answers its own 400
+			// rather than the budget's 429: the map is judged before any
+			// reservation is attempted.
+			require.NoError(t, route.ts.Redis.Set(context.Background(), budgetKey, 10, 24*time.Hour).Err())
+			w := route.post(t, body, nil)
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			assert.JSONEq(t, fmt.Sprintf(wrappedKeyVersionsInvalid, "missing"), w.Body.String())
+			assert.Equal(t, 10, dmBudgetCount(t, route.ts, budgetKey))
+			require.NoError(t, route.ts.Redis.Del(context.Background(), budgetKey).Err())
+
 			if !strings.HasPrefix(route.path, pathDMConversationsPrefix) {
 				// The unified route's successor claim needs an epoch to succeed.
 				route.ts.SeedDMKey(t, convID, route.actor.ID, 1)
@@ -267,7 +296,7 @@ func TestWrapRoutes_RefusedMapSpendsNoRotationBudget(t *testing.T) {
 			}
 			body = route.body(route.wraps(), route.ts.WrappedKeyVersions(t, route.wraps()))
 			body["key_version"] = 2
-			w := route.post(t, body, nil)
+			w = route.post(t, body, nil)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			assert.Equal(t, 1, dmBudgetCount(t, route.ts, budgetKey), "the valid rotation spent one slot")
 		})
