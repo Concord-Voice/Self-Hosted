@@ -858,6 +858,74 @@ echo ""
 
 # Auto-discover every function named test_*
 # shellcheck disable=SC2046  # word splitting is intentional
+superci_label='superci/cpu=8/ram=16/queue=docker'
+
+test_runner_linter_superci_route_allowlisted_passes() {
+  local tmpdir; tmpdir=$(setup_workflow_test_repo "superci-routed.yml")
+  trap "rm -rf $tmpdir" RETURN
+  cd "$tmpdir"
+  printf '%s\n' "$superci_label" > scripts/security/self-hosted-runner-allowlist.txt
+
+  local output exit_code=0
+  output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
+  [[ $exit_code -eq 0 ]] || { echo "expected exit 0 for an allowlisted route label, got $exit_code: $output" >&2; return 1; }
+}
+
+test_runner_linter_superci_route_not_allowlisted_fails() {
+  local tmpdir; tmpdir=$(setup_workflow_test_repo "superci-routed.yml")
+  trap "rm -rf $tmpdir" RETURN
+  cd "$tmpdir"
+
+  local output exit_code=0
+  output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
+  [[ $exit_code -eq 1 ]] || { echo "expected exit 1 for an unlisted route label, got $exit_code: $output" >&2; return 1; }
+  echo "$output" | grep -qF "$superci_label" || { echo "expected the route label in the FAIL line, got: $output" >&2; return 1; }
+}
+
+test_runner_linter_superci_unpinned_route_warns() {
+  local tmpdir; tmpdir=$(setup_workflow_test_repo "superci-unpinned.yml")
+  trap "rm -rf $tmpdir" RETURN
+  cd "$tmpdir"
+  printf '%s\n' "$superci_label" > scripts/security/self-hosted-runner-allowlist.txt
+
+  local output exit_code=0
+  output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
+  [[ $exit_code -eq 2 ]] || { echo "expected exit 2 for a mutable route ref, got $exit_code: $output" >&2; return 1; }
+}
+
+test_runner_linter_superci_or_condition_warns() {
+  local tmpdir; tmpdir=$(setup_workflow_test_repo "superci-or-cond.yml")
+  trap "rm -rf $tmpdir" RETURN
+  cd "$tmpdir"
+  printf '%s\n' "$superci_label" > scripts/security/self-hosted-runner-allowlist.txt
+
+  local output exit_code=0
+  output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
+  [[ $exit_code -eq 2 ]] || { echo "expected exit 2 when the condition holds ||, got $exit_code: $output" >&2; return 1; }
+}
+
+test_runner_linter_superci_route_with_private_key_fails() {
+  local tmpdir; tmpdir=$(setup_workflow_test_repo "superci-private-key.yml")
+  trap "rm -rf $tmpdir" RETURN
+  cd "$tmpdir"
+  printf '%s\n' "$superci_label" > scripts/security/self-hosted-runner-allowlist.txt
+
+  local output exit_code=0
+  output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
+  [[ $exit_code -eq 1 ]] || { echo "expected exit 1 for a routed job holding a private key, got $exit_code: $output" >&2; return 1; }
+  echo "$output" | grep -q 'PRIVATE_KEY' || { echo "expected the private-key FAIL line, got: $output" >&2; return 1; }
+}
+
+test_runner_linter_non_hosted_label_without_self_hosted_fails() {
+  local tmpdir; tmpdir=$(setup_workflow_test_repo "superci-plain-label.yml")
+  trap "rm -rf $tmpdir" RETURN
+  cd "$tmpdir"
+
+  local output exit_code=0
+  output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
+  [[ $exit_code -eq 1 ]] || { echo "expected exit 1 for an unlisted non-GitHub label, got $exit_code: $output" >&2; return 1; }
+}
+
 for fn in $(declare -F | awk '/^declare -f test_/ {print $3}'); do
   run_test "$fn"
 done
