@@ -20,19 +20,21 @@ concord-selfhost health
 ## What upgrade-contract does
 
 1. It builds the new ceremony tool, as `tools/authority-ceremony.next`, and the new authority image. The conversion needs the new tool, and the owner steps below run in the new image.
-2. It archives the original `public/anchors`, `public/trust` and `ceremony/delegation-N.signed` files to `ceremony/rev1/`. It never changes or deletes this archive.
-3. It converts the archive into a staging directory with `authority-ceremony convert-rev1` (below). If the conversion refuses, it removes what this run made and changes nothing else.
+2. It archives the original `public/anchors`, `public/trust` and `ceremony/delegation-N.signed` files to `ceremony/rev1/`, once. It never changes the archive, and deletes it only when this run made it and the conversion then refused (step 3).
+3. It converts the archive into a staging directory with `authority-ceremony convert-rev1` (below). If the conversion refuses on the run that made the archive, it removes the archive and the new tool. The authority's files and the running container are unchanged; only the authority image rebuilt in step 1 keeps its new local tag. If the conversion fails on a later run, it keeps the archive: fix the cause it prints and run it again. If the archive this run made is already revision 2, an earlier run swapped the converted files in and the original archive has since been lost. It removes the archive it made and refuses until you restore `ceremony/rev1/` from a backup.
 4. It stops the authority and swaps the converted anchors, trust and delegation records into `public/` and `ceremony/`.
-5. It starts the authority's database and runs the authority owner's `migrate` and `legacy-trust-reset` steps. `legacy-trust-reset` deletes the delegation rows that 0.4.x installed, which this release cannot read. It refuses, and deletes nothing, if the authority has recorded anything beyond its trust rows: an account, a device or account event, a key binding, a request, an imported population, a revoked key or a succession.
+5. It starts the authority's database and runs the authority owner's `migrate` and `legacy-trust-reset` steps. `legacy-trust-reset` deletes the delegation rows that 0.4.x installed, which this release cannot read. While such rows remain, it refuses, and deletes nothing, if the authority has recorded anything beyond its trust rows: an account, a device or account event, a key binding, a request, an imported population, a revoked key or a succession. When they are already gone, as on a run after this step succeeded, it does nothing.
 6. It moves the new ceremony tool to `tools/authority-ceremony`, then starts the authority and checks that it stays up.
-7. Last, it writes `public/contract-rev`, the mark of a finished upgrade.
-8. It prints the new anchors SHA-384. Record it where you recorded the digest that `authority init` printed. The anchors file gained a field, so its digest changed even though its keys did not.
+7. It prints the new anchors SHA-384. Record it where you recorded the digest that `authority init` printed. The anchors file gained a field, so its digest changed even though its keys did not.
+8. Last, it writes `public/contract-rev`, the mark of a finished upgrade.
 
-It is safe to run again. If it stops part way, fix the cause it prints and run it again: it always converts from the archive in `ceremony/rev1/`, so a second run writes the same anchors and the same delegation bytes. Only the signatures differ, because ECDSA signing is randomized. On an authority that is already upgraded, it does nothing.
+It is safe to run again. If it stops part way, fix the cause it prints and run it again: it always converts from the archive in `ceremony/rev1/`, so a second run writes the same anchors and the same delegation bytes. Only the signatures differ, because ECDSA signing is randomized. On an authority that is already upgraded, it does nothing but print the anchors SHA-384 again.
+
+Do not remove `ceremony/rev1/` until the upgrade has finished, that is, until `public/contract-rev` exists. Every run converts from it, and once the converted files are swapped in it holds the only copy of the revision-1 files.
 
 ## A realm with a succession must be re-initialised
 
-0.4.x could not renew after a succession, so a realm whose trust holds a succession, or a delegation of generation 1 or later, cannot be converted. `upgrade-contract` refuses and changes nothing. Re-initialise the authority instead: remove the authority directory and the authority's volumes, then run `concord-selfhost authority init --export-dir DIR`. This makes a new realm with new root keys.
+0.4.x could not renew after a succession, so a realm whose trust holds a succession, or a delegation of generation 1 or later, cannot be converted. `upgrade-contract` refuses on its first run and removes what that run made. The authority's files and the running container are unchanged; only the rebuilt authority image keeps its new local tag. Re-initialise the authority instead: remove the authority directory and the authority's volumes, then run `concord-selfhost authority init --export-dir DIR`. This makes a new realm with new root keys.
 
 ## The converter
 
