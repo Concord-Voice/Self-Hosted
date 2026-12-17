@@ -40,13 +40,14 @@ const legacyUsedTables = `SELECT name FROM (VALUES
 // with serve stopped, in one owner transaction, it deletes every installed
 // delegation that does not decode as contract v1 rev 2, each of which drop
 // must list by its msg digest (SHA-384 of the row's bytes). It refuses, and
-// changes nothing, unless meta names realm, every table legacyUsedTables
-// reads is empty, every such row is listed, and no listed row decodes. A
-// listed digest that matches no row is not an error, so a re-run after the
-// rows are gone is a no-op that returns 0. The rows are deleted between
-// disabling delegations_guard and enabling it again, in the same
-// transaction: a failure anywhere rolls the guard back with the rows. It
-// returns how many rows it deleted.
+// changes nothing, unless meta names realm, every such row is listed, no
+// listed row decodes, and, when there is a row to delete, every table
+// legacyUsedTables reads is empty. A listed digest that matches no row is not
+// an error, and with no row to delete the tables are not read, so a re-run
+// after the rows are gone is a no-op that returns 0 even once serve has
+// written to them. The rows are deleted between disabling delegations_guard
+// and enabling it again, in the same transaction: a failure anywhere rolls
+// the guard back with the rows. It returns how many rows it deleted.
 func (o *Owner) LegacyTrustReset(ctx context.Context, realm string, drop [][]byte) (int, error) {
 	var n int
 	err := o.stopped(ctx, verbLegacyReset, nil, func(ctx context.Context, tx *sql.Tx) error {
@@ -76,6 +77,10 @@ func legacyReset(ctx context.Context, tx *sql.Tx, realm string, drop [][]byte) (
 	if metaRealm != realm {
 		return 0, refused(verbLegacyReset, "--realm is not this database's realm")
 	}
+	rows, err := legacyRows(ctx, tx, drop)
+	if err != nil || len(rows) == 0 {
+		return 0, err
+	}
 	used, err := legacyUsed(ctx, tx)
 	if err != nil {
 		return 0, err
@@ -83,15 +88,23 @@ func legacyReset(ctx context.Context, tx *sql.Tx, realm string, drop [][]byte) (
 	if len(used) > 0 {
 		return 0, refused(verbLegacyReset, "the realm has served: "+strings.Join(used, ", ")+" not empty")
 	}
-	rows, err := legacyRows(ctx, tx, drop)
-	if err != nil || len(rows) == 0 {
-		return 0, err
-	}
 	return len(rows), deleteLegacyRows(ctx, tx, rows)
 }
 
-// legacyUsed is the names of the tables that must be empty and are not.
+// legacyLockUsed locks every table legacyUsedTables reads in SHARE mode,
+// which conflicts with the ROW EXCLUSIVE an insert takes: ServeLock does not
+// exclude the owner's write verbs, so without it a row could commit between
+// the emptiness test and the delete. It is held to the end of the transaction.
+const legacyLockUsed = `LOCK TABLE authority.account_heads, authority.account_events, authority.device_events,
+	authority.key_bindings, authority.request_ledger, authority.legacy_population, authority.revoked_keys,
+	authority.successions IN SHARE MODE`
+
+// legacyUsed locks the tables that must be empty, then returns the names of
+// those that are not.
 func legacyUsed(ctx context.Context, tx *sql.Tx) ([]string, error) {
+	if _, err := tx.ExecContext(ctx, legacyLockUsed); err != nil {
+		return nil, fmt.Errorf("authority store: %s: lock the tables: %w", verbLegacyReset, err)
+	}
 	rs, err := tx.QueryContext(ctx, legacyUsedTables)
 	if err != nil {
 		return nil, fmt.Errorf("authority store: %s: tables: %w", verbLegacyReset, err)
@@ -161,8 +174,12 @@ func deleteLegacyRows(ctx context.Context, tx *sql.Tx, rows []legacyRow) error {
 		if err != nil {
 			return fmt.Errorf("authority store: %s: delete %d:%d: %w", verbLegacyReset, r.gen, r.serial, err)
 		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return fmt.Errorf("authority store: %s: delete %d:%d removed %d rows (%v)", verbLegacyReset, r.gen, r.serial, n, err)
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("authority store: %s: delete %d:%d: rows affected: %w", verbLegacyReset, r.gen, r.serial, err)
+		}
+		if n != 1 {
+			return fmt.Errorf("authority store: %s: delete %d:%d removed %d rows", verbLegacyReset, r.gen, r.serial, n)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE authority.delegations ENABLE TRIGGER delegations_guard`); err != nil {

@@ -2,10 +2,12 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -82,6 +84,57 @@ func TestLegacyTrustResetDeletesOnlyTheListedRows(t *testing.T) {
 	}
 }
 
+// A re-run after the rows are gone is a no-op even once serve has written:
+// with nothing to delete the reset does not read the tables, so the upgrade
+// that re-runs it can still finish.
+func TestLegacyTrustResetReRunAfterServeIsANoOp(t *testing.T) {
+	f, r, o, drop := resetEnv(t)
+	if n, err := o.LegacyTrustReset(liveCtx(t), r.ID, drop); err != nil || n != 2 {
+		t.Fatalf("LegacyTrustReset = %d, %v; want 2 rows", n, err)
+	}
+	r.Install(t, f.App, r.NextDelegation(t)) // serial 3, rev 2, as serve installs it
+	insertAbsentHead(t, f.Owner, uuid.NewString())
+	n, err := o.LegacyTrustReset(liveCtx(t), r.ID, drop)
+	if err != nil || n != 0 {
+		t.Fatalf("re-run after serve = %d, %v; want 0, nil", n, err)
+	}
+	if got := installedSerials(t, f); !slices.Equal(got, []int64{3}) {
+		t.Fatalf("installed serials %v, want [3]", got)
+	}
+	var heads int
+	if err := f.Owner.QueryRow(`SELECT count(*) FROM authority.account_heads`).Scan(&heads); err != nil || heads != 1 {
+		t.Fatalf("account_heads = %d, %v; want the row kept", heads, err)
+	}
+}
+
+// The reset locks the tables before it tests them: an insert that has not
+// committed holds ROW EXCLUSIVE, so the reset waits on it (here until its
+// deadline) instead of reading the table as empty and deleting.
+func TestLegacyTrustResetWaitsForAnUncommittedInsert(t *testing.T) {
+	f, r, o, drop := resetEnv(t)
+	blocker, err := f.Owner.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback() }()
+	if _, err := blocker.Exec(`INSERT INTO authority.account_heads (account_id, state, seq, recovery_gen, susp_operator,
+		susp_user, root_revoked, legacy_pin_revoked) VALUES ($1, 'absent', 0, 0, false, false, false, false)`, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	n, err := o.LegacyTrustReset(ctx, r.ID, drop)
+	if err == nil || n != 0 {
+		t.Fatalf("LegacyTrustReset beside an uncommitted insert = %d, %v; want it to wait and fail", n, err)
+	}
+	if err := blocker.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if got := installedSerials(t, f); !slices.Equal(got, []int64{1, 2}) {
+		t.Fatalf("installed serials %v, want [1 2]", got)
+	}
+}
+
 // Each refusal is ErrRefused with its own reason, and deletes nothing.
 func TestLegacyTrustResetRefusals(t *testing.T) {
 	digest := bytes.Repeat([]byte{7}, 48)
@@ -99,6 +152,12 @@ func TestLegacyTrustResetRefusals(t *testing.T) {
 			mustExec(t, f.Owner, `INSERT INTO authority.legacy_population (account_id, legacy_ek_digest) VALUES ($1, $2)`, uuid.NewString(), digest)
 			return r.ID, drop
 		}, "the realm has served: legacy_population not empty", []int64{1, 2}},
+		// account_heads has no foreign key to delegations, so only the
+		// emptiness check stops this delete.
+		{"account_heads", func(t *testing.T, f *authoritydb.Fixture, r *authoritytest.Realm, drop [][]byte) (string, [][]byte) {
+			insertAbsentHead(t, f.Owner, uuid.NewString())
+			return r.ID, drop
+		}, "the realm has served: account_heads not empty", []int64{1, 2}},
 		{"revoked_keys", func(t *testing.T, f *authoritydb.Fixture, r *authoritytest.Realm, drop [][]byte) (string, [][]byte) {
 			mustExec(t, f.Owner, `INSERT INTO authority.revoked_keys (key_digest, kind) VALUES ($1, 'cak')`, digest)
 			return r.ID, drop
