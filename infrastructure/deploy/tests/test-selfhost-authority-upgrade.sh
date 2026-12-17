@@ -245,8 +245,9 @@ fixture
 cp "$FIX/ceremony/delegation-2.signed" "$AUTH/ceremony/delegation-1.signed"
 if run upgrade-contract; then
   fail "upgrade-contract converted a realm convert-rev1 refuses"
-elif grep -qF 'delegation-1.signed differs from the trust' "$ROOT/out" && grep -qF 'the authority and its files were not changed' "$ROOT/out" \
+elif grep -qF 'delegation-1.signed differs from the trust' "$ROOT/out" && grep -qF 'this run did not change the authority or its files' "$ROOT/out" \
      && grep -qF 'must be re-initialised' "$ROOT/out" \
+     && grep -qF 'do not re-initialise: restore' "$ROOT/out" \
      && [[ ! -e "$AUTH/ceremony/rev1" && ! -e "$AUTH/tools/authority-ceremony.next" && ! -e "$AUTH/public/contract-rev" ]] \
      && ! grep -qE 'compose .* (stop|run|up) ' "$CALLS" && cmp -s "$AUTH/public/trust" "$FIX/public/trust"; then
   pass "a conversion refusal is shown and changes nothing"
