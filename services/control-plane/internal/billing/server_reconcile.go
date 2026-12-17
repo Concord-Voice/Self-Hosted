@@ -192,6 +192,20 @@ func probeAndLockTargetServerTx(ctx context.Context, tx *sql.Tx, sub *stripe.Sub
 	return candidateID, targetID, serverDeleted, nil
 }
 
+// mergeInto lets the stored row win: a detached row stays detached, a stored
+// server stands when the event names none, and a stored payer is kept.
+func (e storedServerSub) mergeInto(candidate, target uuid.NullUUID, deleted bool, payer uuid.NullUUID) (uuid.NullUUID, bool, uuid.NullUUID) {
+	if !e.serverID.Valid {
+		target, deleted = uuid.NullUUID{}, true
+	} else if !candidate.Valid {
+		target, deleted = e.serverID, false
+	}
+	if e.payerID.Valid {
+		payer = e.payerID
+	}
+	return target, deleted, payer
+}
+
 func lockExistingServerSubTx(ctx context.Context, tx *sql.Tx, subID string) (storedServerSub, bool, error) {
 	var existing storedServerSub
 	err := tx.QueryRowContext(ctx, selectServerSubByStripeIDSQL, subID).Scan(
@@ -282,16 +296,7 @@ func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, s
 		return reconcileOutcome{}, err
 	}
 	if foundExisting {
-		if !existing.serverID.Valid {
-			targetServerID = uuid.NullUUID{}
-			serverDeleted = true
-		} else if !candidateServerID.Valid {
-			targetServerID = existing.serverID
-			serverDeleted = false
-		}
-		if existing.payerID.Valid {
-			payerNullUUID = existing.payerID
-		}
+		targetServerID, serverDeleted, payerNullUUID = existing.mergeInto(candidateServerID, targetServerID, serverDeleted, payerNullUUID)
 	}
 
 	out := reconcileOutcome{isServer: true, statusBefore: existing.status, statusAfter: status}
@@ -359,8 +364,41 @@ func (s *Service) pushServerTier(ctx context.Context, subID string, serverID uui
 	}
 	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tierNotificationTimeout)
 	defer cancel()
-	if err := s.ServerChanger.OnServerTierChange(notifyCtx, serverID, before, after); err != nil {
+	// OnServerTierChange broadcasts only after the cache invalidation succeeds,
+	// so a retry is what delivers the event a failed invalidation held back.
+	// ponytail: fixed attempts inside the notify budget; a durable outbox is the
+	// upgrade if a whole budget of failures ever matters.
+	err := retryTierPush(notifyCtx, func(ctx context.Context) error {
+		return s.ServerChanger.OnServerTierChange(ctx, serverID, before, after)
+	})
+	if err != nil {
 		s.Log.Error("billing: server tier change push failed after reconcile",
 			logKeySubID, subID, "server_id", serverID.String(), logKeyErrorClass, errorClass(err), logKeyStage, stageTierPush)
 	}
 }
+
+// retryTierPush calls push up to serverTierPushAttempts times with a growing
+// backoff. It starts no attempt once ctx is done, even mid-backoff: the push
+// detaches its own cancellation, so a late attempt would overrun the budget
+// while Reconcile still holds its connection and lock.
+func retryTierPush(ctx context.Context, push func(context.Context) error) error {
+	var err error
+	for attempt := range serverTierPushAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(time.Duration(attempt) * serverTierPushBackoff):
+			}
+		}
+		if err = push(ctx); err == nil || ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
+}
+
+const (
+	serverTierPushAttempts = 3
+	serverTierPushBackoff  = 200 * time.Millisecond
+)

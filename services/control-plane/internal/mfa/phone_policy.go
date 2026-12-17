@@ -3,6 +3,8 @@ package mfa
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phonedispatch"
@@ -43,11 +45,29 @@ type PhonePolicy struct {
 }
 
 func (p PhonePolicy) allows(ctx context.Context, tx *sql.Tx, r PhonePolicyRequest) bool {
+	return p.check(ctx, tx, r) == nil
+}
+
+// check returns nil when the policy allows r and ErrPhoneMFAUnavailable when
+// it refuses. An adapter failure is logged and refuses with
+// ErrPhoneMFAUnavailable wrapping the adapter's error.
+func (p PhonePolicy) check(ctx context.Context, tx *sql.Tx, r PhonePolicyRequest) error {
 	if p.Allow == nil {
-		return !p.Required
+		if p.Required {
+			return ErrPhoneMFAUnavailable
+		}
+		return nil
 	}
 	allowed, err := p.Allow(ctx, tx, r)
-	return err == nil && allowed
+	if err != nil {
+		slog.Default().Error("Phone policy adapter failed",
+			"failure_class", "phone_policy_adapter", "phase", string(r.Phase), "error", err)
+		return fmt.Errorf("%w: %w", ErrPhoneMFAUnavailable, err)
+	}
+	if !allowed {
+		return ErrPhoneMFAUnavailable
+	}
+	return nil
 }
 
 func (p *PhoneOperations) allowsPhoneOffer(ctx context.Context, userID string, purpose PhoneOperationPurpose, digest string, route config.PhoneMFARoute) bool {
@@ -56,10 +76,12 @@ func (p *PhoneOperations) allowsPhoneOffer(ctx context.Context, userID string, p
 	}
 	tx, err := p.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
+		_ = phoneGateError(err, "phone_offer_begin")
 		return false
 	}
 	defer rollbackPhone(tx)
 	if _, err = phonedispatch.OpenRevision(ctx, tx); err != nil {
+		_ = phoneGateError(err, "phone_offer_open_revision")
 		return false
 	}
 	return p.policy.allows(ctx, tx, PhonePolicyRequest{
@@ -68,12 +90,9 @@ func (p *PhoneOperations) allowsPhoneOffer(ctx context.Context, userID string, p
 }
 
 func (p *PhoneOperations) authorizeSend(ctx context.Context, tx *sql.Tx, d phoneDispatch, purpose PhoneOperationPurpose, phase PhonePolicyPhase) error {
-	if !p.policy.allows(ctx, tx, PhonePolicyRequest{
+	return p.policy.check(ctx, tx, PhonePolicyRequest{
 		UserID: d.userID, Purpose: purpose, DestinationDigest: d.digest, DispatchID: d.nonce, Route: d.route, Phase: phase,
-	}) {
-		return ErrPhoneMFAUnavailable
-	}
-	return nil
+	})
 }
 
 // Finalize the reservation under the same account, generation, operation and
@@ -94,7 +113,7 @@ func (p *PhoneOperations) admitSend(ctx context.Context, tx *sql.Tx, d phoneDisp
 		return ErrPhoneMFAUnavailable
 	}
 	if err := phonedispatch.Admit(limitCtx, tx, d.revision, d.nonce); err != nil {
-		return ErrPhoneMFAUnavailable
+		return phoneGateError(err, "phone_dispatch_admit")
 	}
 	return nil
 }
