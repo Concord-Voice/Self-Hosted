@@ -72,7 +72,9 @@ THIS_REPO = "concord-voice/self-hosted"
 # disguise. A required build's actions, and the reusable workflows its pinned
 # graph calls from elsewhere, are therefore limited to these owners. main's copy
 # of this script judges every PR, so adding an owner takes its own PR first.
-THIRD_PARTY_OWNERS = {"actions", "google"}
+# supercorp-ai: the SuperCI route workflow (.github/workflows/route.yml), which picks
+# self-hosted or GitHub-hosted runners per job; it runs with `permissions: {}`.
+THIRD_PARTY_OWNERS = {"actions", "google", "supercorp-ai"}
 UPSTREAM = "https://github.com/"
 WORKFLOW_PATH = re.compile(r"^/\.github/workflows/[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml$", re.ASCII)
 LOCAL_WORKFLOW = re.compile(r"\./(\.github/workflows/[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml)", re.ASCII)

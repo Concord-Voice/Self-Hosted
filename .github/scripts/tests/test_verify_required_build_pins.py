@@ -151,6 +151,8 @@ class VerifyRequiredBuildPins(unittest.TestCase):
             "nest_mutable.yml": calls(f"{OURS}/pr-ci.yml@main"),
             "nest_stranger.yml": calls(f"someone/repo/.github/workflows/x.yml@{'0' * 40}"),
             "nest_google.yml": calls(f"google/osv-scanner-action/.github/workflows/x.yml@{'a' * 40}"),
+            "nest_superci.yml": calls(f"supercorp-ai/superci/.github/workflows/route.yml@{'b' * 40}"),
+            "nest_superci_mutable.yml": calls("supercorp-ai/superci/.github/workflows/route.yml@v0"),
             "nest_path.yml": calls(f"{OURS}/sub/leaf.yml@{cls.later}"),
             "nest_contract.yml": calls("./.github/workflows/contract.yml"),
             "nest_push.yml": calls("./.github/workflows/push.yml"),
@@ -432,6 +434,7 @@ class VerifyRequiredBuildPins(unittest.TestCase):
             ("nest_branch.yml", "is not a commit on main's first-parent history"),
             ("nest_mutable.yml", "neither a local workflow nor pinned"),
             ("nest_stranger.yml", "an owner this check does not allow"),
+            ("nest_superci_mutable.yml", "neither a local workflow nor pinned"),
             ("wide.yml", "51 unique reusable workflows"),
             ("wide_ext.yml", "51 unique reusable workflows"),
             ("nest_path.yml", "not a workflow file directly under .github/workflows"),
@@ -452,7 +455,8 @@ class VerifyRequiredBuildPins(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assert_blocked(self.run_check(self.graph_caller(name), base=""), needle)
-        for name in ("diamond_ok.yml", "nest_google.yml", "wide_ok.yml", "anchored.yml", "step_ok.yml"):
+        for name in ("diamond_ok.yml", "nest_google.yml", "nest_superci.yml", "wide_ok.yml", "anchored.yml",
+                     "step_ok.yml"):
             with self.subTest(name=name):
                 run = self.run_check(self.graph_caller(name), base="")
                 self.assertEqual(run.returncode, 0, run)
