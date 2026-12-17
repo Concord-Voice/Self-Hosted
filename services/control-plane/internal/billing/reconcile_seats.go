@@ -94,14 +94,26 @@ func lockPayerAndSeatParties(ctx context.Context, tx *sql.Tx, subID string, paye
 	if err != nil {
 		return false, nil, err
 	}
-	present, err := lockUsersAsc(ctx, tx, append(parties, payer))
+	var storedOwner uuid.UUID
+	ownerErr := tx.QueryRowContext(ctx, `SELECT user_id FROM subscriptions WHERE stripe_subscription_id = $1`, subID).Scan(&storedOwner)
+	if ownerErr != nil && !errors.Is(ownerErr, sql.ErrNoRows) {
+		return false, nil, withStage(stageReadStoredRow, fmt.Errorf("billing: reconcile: read stored owner: %w", ownerErr))
+	}
+	toLock := append(parties, payer)
+	if storedOwner != uuid.Nil && storedOwner != payer {
+		toLock = append(toLock, storedOwner)
+	}
+	present, err := lockUsersAsc(ctx, tx, toLock)
 	if err != nil {
 		return false, nil, withStage(stageLockPayer, err)
 	}
-	locked := make(map[uuid.UUID]bool, len(parties)+1)
+	locked := make(map[uuid.UUID]bool, len(toLock))
 	locked[payer] = true
 	for _, p := range parties {
 		locked[p] = true
+	}
+	if storedOwner != uuid.Nil {
+		locked[storedOwner] = true
 	}
 	return present[payer], locked, nil
 }
@@ -158,7 +170,14 @@ func (s *Service) reconcileSeats(ctx context.Context, tx *sql.Tx, in reconcileIn
 		}
 		// Pushed by the payer's rule: whenever the parent row changed, not
 		// only when the tier moved.
-		out.tiers = append(out.tiers, tierMove{user: holder.user, before: holder.before, after: after, force: rowChanged})
+		var version int64
+		if holder.before != after || rowChanged {
+			version, err = entitlements.BumpUserEntitlementVersionTx(ctx, tx, holder.user)
+			if err != nil {
+				return seatOutcome{}, withStage(stageSeatReconc, err)
+			}
+		}
+		out.tiers = append(out.tiers, tierMove{user: holder.user, before: holder.before, after: after, force: rowChanged, version: version})
 	}
 	return out, nil
 }

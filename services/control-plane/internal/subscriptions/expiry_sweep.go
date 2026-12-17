@@ -28,6 +28,12 @@ type TierChanger interface {
 	OnTierChange(ctx context.Context, userID uuid.UUID, oldTier, newTier string) error
 }
 
+// VersionedTierChanger is an optional extension of TierChanger that forwards
+// the committed monotonic entitlement version for cross-replica NATS fan-out.
+type VersionedTierChanger interface {
+	OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error
+}
+
 // tierChangeAdapter binds TierChanger to entitlements.OnTierChange over the
 // shared Cache + WS notifier — the production implementation.
 type tierChangeAdapter struct {
@@ -37,6 +43,10 @@ type tierChangeAdapter struct {
 
 func (a tierChangeAdapter) OnTierChange(ctx context.Context, userID uuid.UUID, oldTier, newTier string) error {
 	return entitlements.OnTierChange(ctx, a.cache, a.notifier, userID, oldTier, newTier)
+}
+
+func (a tierChangeAdapter) OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error {
+	return entitlements.OnTierChangeVersioned(ctx, a.cache, a.notifier, userID, oldTier, newTier, changeVersion)
 }
 
 // ExpirySweeper flips lapsed subscriptions to a terminal 'expired' status and
@@ -225,11 +235,23 @@ func (s *ExpirySweeper) expireOne(ctx context.Context, e expiredSubscription) er
 	if err != nil {
 		return fmt.Errorf("resolve tier after expiry: %w", err)
 	}
-	if err := s.changer.OnTierChange(ctx, e.userID, e.oldTier, newTier); err != nil {
-		return fmt.Errorf("notify tier change after expiry: %w", err)
+	changeVersion, err := entitlements.BumpUserEntitlementVersionTx(ctx, tx, e.userID)
+	if err != nil {
+		return fmt.Errorf("bump entitlement version: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit expiry: %w", err)
+	}
+
+	var notifyErr error
+	if vc, ok := s.changer.(VersionedTierChanger); ok && changeVersion > 0 {
+		notifyErr = vc.OnTierChangeVersioned(ctx, e.userID, e.oldTier, newTier, changeVersion)
+	} else {
+		notifyErr = s.changer.OnTierChange(ctx, e.userID, e.oldTier, newTier)
+	}
+	if notifyErr != nil {
+		// Commit already succeeded; log and continue so subsequent rows still sweep.
+		s.log.Warn("subscriptions: post-commit tier change notify failed", "error", notifyErr)
 	}
 	return nil
 }

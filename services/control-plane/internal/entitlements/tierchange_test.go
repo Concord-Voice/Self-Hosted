@@ -2,6 +2,7 @@ package entitlements_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -156,4 +157,67 @@ func TestOnTierChange_CacheTimeoutLeavesDowngradeQueueBudget(t *testing.T) {
 	require.NoError(t, ctx.Err(), "invalidation must leave time for downgrade enforcement")
 	assert.Len(t, notifier.disconnected, 1, "cache timeout must not consume the downgrade's queue budget")
 	assert.Len(t, notifier.broadcasts, 1)
+}
+
+type fakePublishingNotifier struct {
+	fakeNotifier
+	publishErr     error
+	published      []publishedTierEvent
+	recordedLocal  []int64
+}
+
+type publishedTierEvent struct {
+	userID        uuid.UUID
+	changeVersion int64
+	isDowngrade   bool
+}
+
+func (f *fakePublishingNotifier) PublishTierChange(_ context.Context, userID uuid.UUID, changeVersion int64, isDowngrade bool) error {
+	f.published = append(f.published, publishedTierEvent{userID: userID, changeVersion: changeVersion, isDowngrade: isDowngrade})
+	return f.publishErr
+}
+
+func (f *fakePublishingNotifier) RecordLocalTierChangeVersion(_ uuid.UUID, changeVersion int64) {
+	f.recordedLocal = append(f.recordedLocal, changeVersion)
+}
+
+func TestOnTierChangeVersioned_PublishesWithoutLocalDoubleAct(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	uid := uuid.MustParse(insertUser(t, ts))
+	cache := entitlements.NewCache(ts.Redis, ts.DB)
+	pub := &fakePublishingNotifier{}
+
+	require.NoError(t, entitlements.OnTierChangeVersioned(context.Background(), cache, pub, uid, "premium", "free", 9))
+	require.Len(t, pub.published, 1)
+	assert.Equal(t, uid, pub.published[0].userID)
+	assert.Equal(t, int64(9), pub.published[0].changeVersion)
+	assert.True(t, pub.published[0].isDowngrade)
+	assert.Empty(t, pub.disconnected, "published event must not double-act on local hub")
+	assert.Empty(t, pub.broadcasts, "published event must not double-broadcast on local hub")
+	assert.Empty(t, pub.recordedLocal)
+}
+
+func TestOnTierChangeVersioned_NATSUnavailableFallsBackCleanly(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	uid := uuid.MustParse(insertUser(t, ts))
+	cache := entitlements.NewCache(ts.Redis, ts.DB)
+	pub := &fakePublishingNotifier{publishErr: entitlements.ErrNATSUnavailable}
+
+	require.NoError(t, entitlements.OnTierChangeVersioned(context.Background(), cache, pub, uid, "premium", "free", 10))
+	assert.Len(t, pub.disconnected, 1)
+	assert.Len(t, pub.broadcasts, 1)
+	assert.Equal(t, []int64{10}, pub.recordedLocal)
+}
+
+func TestOnTierChangeVersioned_PublishFailureFallsBackAndSurfacesError(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	uid := uuid.MustParse(insertUser(t, ts))
+	cache := entitlements.NewCache(ts.Redis, ts.DB)
+	pub := &fakePublishingNotifier{publishErr: errors.New("nats write timeout")}
+
+	err := entitlements.OnTierChangeVersioned(context.Background(), cache, pub, uid, "premium", "free", 11)
+	require.ErrorContains(t, err, "nats write timeout")
+	assert.Len(t, pub.disconnected, 1)
+	assert.Len(t, pub.broadcasts, 1)
+	assert.Equal(t, []int64{11}, pub.recordedLocal)
 }

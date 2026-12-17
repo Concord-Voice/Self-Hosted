@@ -376,9 +376,10 @@ type RouterDependencies struct {
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
 	Store            media.ObjectStore
-	OpsMetricsReader opsmetrics.Reader
-	PresenceHistory  *presencehistory.Service
-	SecurityEvents   securityevent.Emitter
+	OpsMetricsReader     opsmetrics.Reader
+	PresenceHistory      *presencehistory.Service
+	SecurityEvents       securityevent.Emitter
+	EntitlementWatermark *EntitlementWatermark
 	// MediaDiskWatermark permits a deterministic filesystem reading in router
 	// integration tests. Production leaves it nil and constructs the real gate.
 	MediaDiskWatermark *media.DiskWatermark
@@ -1470,7 +1471,10 @@ func NewRouter(
 	// EntitlementNotifier (built here from the hub + the shared entCache). The
 	// admin generation endpoint is gated by REDEMPTION_ADMIN_TOKEN; empty
 	// disables it (503).
-	redemptionEntNotifier := NewEntitlementNotifier(hub, log)
+	redemptionEntNotifier, fanoutErr := wireEntitlementFanout(db, hub, natsClient, cfg, dependencies.EntitlementWatermark, voicePermEnforcer, log)
+	if fanoutErr != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fanoutErr
+	}
 
 	// Stripe billing (#2033 PR-2): nil unless keys are configured and the
 	// instance is not self-hosted, so production without keys registers no
@@ -1846,6 +1850,7 @@ func NewRouter(
 		v1.POST("/internal/voice/auth-connections/retire-boot", voiceEnforcementSessionHandler.RetireBoot)
 		v1.POST("/internal/voice/enforcement-sessions/release", voiceEnforcementSessionHandler.Release)
 		v1.POST("/internal/voice/enforcement/health", voiceEnforcementSessionHandler.HealthBootstrap)
+		v1.POST("/internal/voice/entitlements/resolve", newVoiceEntitlementsResolveHandler(db, cfg.JWTSecret, cfg.InstanceType).Resolve)
 
 		// Protected routes — split into two tiers:
 		// pendingOK: authenticated but email may be unverified (verification, logout, basic profile)

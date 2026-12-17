@@ -5062,6 +5062,65 @@ paths:
           description: Internal contract or persistence invariant failure. Empty body; no success proof.
         '503':
           description: Dependency unavailable or commit outcome unknown. Empty body; no success proof.
+  /internal/voice/entitlements/resolve:
+    post:
+      tags:
+      - Voice
+      summary: Resolve fresh user and channel voice entitlements
+      operationId: resolveVoiceEntitlements
+      description: >-
+        Internal HMAC-authenticated endpoint used by the media plane to resolve committed user tier, monotonic entitlement_version, base media entitlements, and per-channel audio uplift entitlements directly from PostgreSQL (bypassing the Redis user-tier cache).
+      parameters:
+      - name: X-Concord-Voice-Entitlements-Timestamp
+        in: header
+        required: true
+        description: Unix seconds within the verifier proof window.
+        schema:
+          type: string
+      - name: X-Concord-Voice-Entitlements-Proof
+        in: header
+        required: true
+        description: Domain-separated HMAC-SHA256 proof over method, URI, node boot ID, and body SHA-256.
+        schema:
+          type: string
+      - name: X-Concord-Voice-Enforcement-Node-Boot-ID
+        in: header
+        required: true
+        description: Canonical UUID of the calling media-plane boot instance.
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - user_id
+              properties:
+                user_id:
+                  type: string
+                  format: uuid
+                channel_ids:
+                  type: array
+                  maxItems: 16
+                  items:
+                    type: string
+                    format: uuid
+      responses:
+        '200':
+          description: Resolved fresh user and channel voice entitlements.
+        '400':
+          description: Malformed request body, unknown field, invalid UUID, or too many channel_ids.
+        '401':
+          description: Missing, expired, or invalid service HMAC proof or boot ID.
+        '404':
+          description: User not found.
+        '413':
+          description: Request body exceeds 4096 bytes.
+        '503':
+          description: Database unavailable.
   /internal/voice/enforcement-sessions/release:
     post:
       tags:

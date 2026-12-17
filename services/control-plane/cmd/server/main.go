@@ -346,6 +346,7 @@ func runControlPlane() (runErr error) {
 	// never starts, because a failed startup pass aborts before startWorkers.
 	var activePlanReconciler *activepresence.Reconciler
 	var voiceSub *voice.NATSSubscriber
+	entitlementWatermark := api.NewEntitlementWatermark()
 	runtime, startupErr := startActivityHistoryRuntime(activityHistoryRuntimeDependencies{
 		startupContext:      context.Background(),
 		workerContext:       cleanupCtx,
@@ -373,6 +374,7 @@ func runControlPlane() (runErr error) {
 					RedisRuntime:         redisRuntime,
 					RedisTLSConfig:       redisTLSConfig,
 					WSEventAdmitter:      wsEventAdmitter,
+					EntitlementWatermark: entitlementWatermark,
 					OnVoiceSubscriber: func(sub *voice.NATSSubscriber) {
 						voiceSub = sub
 					},
@@ -475,7 +477,7 @@ func runControlPlane() (runErr error) {
 	// entitlement Cache is Redis-backed and stateless, so a second instance is
 	// equivalent to the router's).
 	expiryEntCache := entitlements.NewCacheForInstance(redisClient, db, cfg.InstanceType)
-	expiryNotifier := api.NewEntitlementNotifier(hub, log)
+	expiryNotifier := api.NewEntitlementNotifierWithNATS(hub, natsClient, cfg.JWTSecret, entitlementWatermark, log)
 	subscriptions.StartExpirySweepWorker(cleanupCtx, db, log, expiryEntCache, expiryNotifier, subscriptions.DefaultExpirySweepInterval)
 
 	// Reclaims object-store bytes staged by chunked attachment upload sessions

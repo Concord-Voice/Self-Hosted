@@ -43,6 +43,12 @@ type Notifier interface {
 	OnTierChange(ctx context.Context, userID uuid.UUID, oldTier, newTier string) error
 }
 
+// VersionedNotifier is an optional extension of Notifier that forwards the
+// committed monotonic entitlement version for cross-replica NATS fan-out.
+type VersionedNotifier interface {
+	OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error
+}
+
 // Engine owns the atomic redeem flow. It holds the DB handle, the grant-effect
 // catalog, and an optional post-commit notifier.
 type Engine struct {
@@ -297,7 +303,13 @@ func linkSubscription(ctx context.Context, tx *sql.Tx, result GrantResult, redem
 // caller logs it PII-safe and the grant stands.
 func (e *Engine) notifyAfterCommit(ctx context.Context, userID uuid.UUID, result GrantResult) (RedeemOutcome, error) {
 	if result.TierChanged && e.notifier != nil {
-		if err := e.notifier.OnTierChange(ctx, userID, result.OldTier, result.NewTier); err != nil {
+		var err error
+		if vn, ok := e.notifier.(VersionedNotifier); ok && result.ChangeVersion > 0 {
+			err = vn.OnTierChangeVersioned(ctx, userID, result.OldTier, result.NewTier, result.ChangeVersion)
+		} else {
+			err = e.notifier.OnTierChange(ctx, userID, result.OldTier, result.NewTier)
+		}
+		if err != nil {
 			return RedeemOutcome{Description: result.Description},
 				fmt.Errorf("redemption: post-commit notify: %w", err)
 		}

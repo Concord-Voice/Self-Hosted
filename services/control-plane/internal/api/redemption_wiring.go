@@ -35,6 +35,10 @@ func (n *redemptionTierNotifier) OnTierChange(ctx context.Context, userID uuid.U
 	return entitlements.OnTierChange(ctx, n.cache, n.notifier, userID, oldTier, newTier)
 }
 
+func (n *redemptionTierNotifier) OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error {
+	return entitlements.OnTierChangeVersioned(ctx, n.cache, n.notifier, userID, oldTier, newTier, changeVersion)
+}
+
 // buildRedemptionHandler constructs the #1303 redemption HTTP handler: the
 // engine (atomic /redeem + grant catalog + post-commit tier notify), the issuer
 // (admin generation + DB audit sink), and the admin-token gate.
