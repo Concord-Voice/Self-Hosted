@@ -156,10 +156,9 @@ func (s *ExpirySweeper) selectExpiredSubscriptions(ctx context.Context) ([]expir
 }
 
 // expireOne flips a single row to 'expired' and, only if that flip actually took,
-// fires the tier-change notification. The flip and notify run in ONE transaction
-// under the redemption path's user lock: it is committed only after the notify
-// succeeds (at-least-once), and the lock (serialize) stops a concurrent
-// redemption from interleaving between them.
+// resolves the post-expiry tier, bumps users.entitlement_version, and commits the
+// transaction under the redemption path's user lock, then fires the tier-change
+// notification post-commit so peer replicas and media-plane see committed state.
 func (s *ExpirySweeper) expireOne(ctx context.Context, e expiredSubscription) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -172,10 +171,11 @@ func (s *ExpirySweeper) expireOne(ctx context.Context, e expiredSubscription) er
 	// Serialize with the redemption grant path (redemption/grants.go), which locks
 	// the users row FOR UPDATE before it reads/writes the subscription. Taking the
 	// SAME lock here means a concurrent code redemption that extends the period
-	// cannot interleave between our flip and our notification (it would otherwise
-	// let us expire — and notify a spurious premium→free downgrade for — a
-	// subscription the user just re-upped). The lock order is identical (users row
-	// only), so it cannot deadlock with the redemption path.
+	// cannot interleave between our flip, post-expiry tier resolution, and version
+	// bump prior to commit (it would otherwise let us expire — and emit a spurious
+	// premium→free downgrade for — a subscription the user just re-upped). The lock
+	// order is identical (users row only), so it cannot deadlock with the
+	// redemption path.
 	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, e.userID); err != nil {
 		return fmt.Errorf("lock user for expiry: %w", err)
 	}
