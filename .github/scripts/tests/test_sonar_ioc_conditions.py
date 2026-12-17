@@ -618,6 +618,12 @@ PY
                     "needs.detect-changes.outputs.scan-known != 'true' || "
                     f"{selection}.selected.sonar_force_all || ({all_suites}))" + " }}")
         self.assertEqual(with_args.get("force-coverage"), expected)
+        # Its producer runs on the test filter alone, so a required suite must start it.
+        self.assertEqual(with_args.get("media-plane-tests-changed"),
+                         "${{ (needs.detect-changes.result == 'success' && "
+                         "needs.detect-changes.outputs.scan-known == 'true' && "
+                         f"{selection}.coverage_required.media_plane) && 'true' || "
+                         "needs.detect-changes.outputs.media-plane-tests }}")
 
     def test_actual_semgrep_custom_step_distinguishes_findings_engine_and_parse_failure(self):
         root = CHECKER.parents[3]
