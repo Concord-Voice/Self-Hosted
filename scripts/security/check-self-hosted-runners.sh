@@ -101,8 +101,8 @@ def resolve_routed(ro):
     if not m:
         return None
     label = routes.get(m.group(1), {}).get(m.group(2))
-    if not isinstance(label, str):
-        return None
+    if not isinstance(label, str) or expr_re.search(label):
+        return None  # a missing or expression-valued route label stays on the expression path
     return [label] + ([m.group(3)] if m.group(3) else [])
 
 
