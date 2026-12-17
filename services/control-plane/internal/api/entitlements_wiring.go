@@ -53,12 +53,11 @@ func websocketOutgoingMessage(data map[string]any) websocket.OutgoingMessage {
 	return websocket.OutgoingMessage{Type: "entitlements_changed", Data: data}
 }
 
-// EntitlementNotifier adapts *websocket.Hub to entitlements.SessionNotifier so
-// entitlements.OnTierChange can push entitlements_changed + force-disconnect
-// without the entitlements package importing websocket. Exported + constructed
-// here so future live callers (#1303 redemption, #1306 Stripe webhook) inject it
-// into OnTierChange; it has no live caller in #1297 (matches OnTierChange's own
-// build-ahead pattern from PR #1681).
+// EntitlementNotifier adapts *websocket.Hub (plus optional NATS fan-out and
+// per-replica version watermark) to entitlements.SessionNotifier,
+// billing.SeatNotifier, entitlements.ServerTierNotifier,
+// entitlements.TierChangeEventPublisher, and entitlements.LocalVersionRecorder
+// without the entitlements package importing websocket.
 type EntitlementNotifier struct {
 	hub       entitlementBroadcaster
 	log       *logger.Logger

@@ -92,10 +92,14 @@ func TestVoiceEntitlementsResolve_EndToEnd(t *testing.T) {
 	_, err = ts.DB.Exec(`INSERT INTO channels (id, server_id, name, type, audio_quality_tier) VALUES ($1, $2, 'General', 'voice', NULL)`, chDefault, srvID)
 	require.NoError(t, err)
 
-	// 401 on wrong proof
+	// 401 on wrong proof or non-canonical boot ID
 	validBody := []byte(fmt.Sprintf(`{"user_id":"%s"}`, uid.String()))
 	w := httptest.NewRecorder()
 	ts.Router.ServeHTTP(w, signResolveReq(t, "wrong-secret", bootID, validBody, time.Now()))
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+
+	w = httptest.NewRecorder()
+	ts.Router.ServeHTTP(w, signResolveReq(t, secret, "not-a-uuid", validBody, time.Now()))
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 
 	// 413 on oversized
@@ -103,9 +107,19 @@ func TestVoiceEntitlementsResolve_EndToEnd(t *testing.T) {
 	ts.Router.ServeHTTP(w, signResolveReq(t, secret, bootID, bytes.Repeat([]byte("a"), 4097), time.Now()))
 	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 
-	// 400 on unknown field
+	// 400 on unknown field or > 16 channel_ids
 	w = httptest.NewRecorder()
 	ts.Router.ServeHTTP(w, signResolveReq(t, secret, bootID, []byte(fmt.Sprintf(`{"user_id":"%s","tier":"premium"}`, uid.String())), time.Now()))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	tooMany := make([]string, 17)
+	for i := range tooMany {
+		tooMany[i] = uuid.New().String()
+	}
+	tooManyBody, err := json.Marshal(map[string]any{"user_id": uid.String(), "channel_ids": tooMany})
+	require.NoError(t, err)
+	w = httptest.NewRecorder()
+	ts.Router.ServeHTTP(w, signResolveReq(t, secret, bootID, tooManyBody, time.Now()))
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 
 	// 404 on unknown user

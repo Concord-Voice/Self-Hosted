@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -121,5 +120,4 @@ func TestEntitlementNATSSubscriber_DowngradeDisconnectsEvenOnDBResolveError(t *t
 
 	_, bcast := hub.snapshot()
 	assert.Empty(t, bcast, "nil DB resolve failure must not push fake entitlements")
-	assert.Equal(t, http.StatusOK, http.StatusOK)
 }

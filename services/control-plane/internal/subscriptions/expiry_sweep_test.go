@@ -300,21 +300,34 @@ func (erroringTierChange) OnTierChange(_ context.Context, _ uuid.UUID, _, _ stri
 }
 
 type postCommitObserver struct {
-	db      *sql.DB
-	subID   uuid.UUID
-	userID  uuid.UUID
-	sawStatus string
+	db         *sql.DB
+	subID      uuid.UUID
+	userID     uuid.UUID
+	sawStatus  string
 	sawVersion int64
+	sawChangeV int64
+	scanErr    error
 }
 
 func (o *postCommitObserver) OnTierChange(_ context.Context, userID uuid.UUID, _, _ string) error {
-	_ = o.db.QueryRow(`SELECT status FROM subscriptions WHERE id = $1`, o.subID).Scan(&o.sawStatus)
-	_ = o.db.QueryRow(`SELECT entitlement_version FROM users WHERE id = $1`, userID).Scan(&o.sawVersion)
+	if err := o.db.QueryRow(`SELECT status FROM subscriptions WHERE id = $1`, o.subID).Scan(&o.sawStatus); err != nil {
+		o.scanErr = err
+		return err
+	}
+	if err := o.db.QueryRow(`SELECT entitlement_version FROM users WHERE id = $1`, userID).Scan(&o.sawVersion); err != nil {
+		o.scanErr = err
+		return err
+	}
 	return nil
 }
 
+func (o *postCommitObserver) OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error {
+	o.sawChangeV = changeVersion
+	return o.OnTierChange(ctx, userID, oldTier, newTier)
+}
+
 // TestSweep_NotifiesOnlyAfterCommit: ensures the DB flip and version bump
-// are already committed and visible to independent readers before OnTierChange
+// are already committed and visible to independent readers before OnTierChangeVersioned
 // (and NATS fan-out) fires.
 func TestSweep_NotifiesOnlyAfterCommit(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
@@ -327,9 +340,11 @@ func TestSweep_NotifiesOnlyAfterCommit(t *testing.T) {
 	sweeper := subscriptions.NewExpirySweeperWith(db, logger.New("test"), obs)
 	n, err := sweeper.SweepExpired(context.Background())
 	require.NoError(t, err)
+	require.NoError(t, obs.scanErr)
 	assert.Equal(t, 1, n)
 	assert.Equal(t, "expired", obs.sawStatus)
 	assert.GreaterOrEqual(t, obs.sawVersion, int64(1))
+	assert.Equal(t, obs.sawVersion, obs.sawChangeV)
 }
 
 // TestSweep_PostCommitNotifyErrorLogsAndContinues: when post-commit notify

@@ -51,21 +51,9 @@ func (a tierChangeAdapter) OnTierChangeVersioned(ctx context.Context, userID uui
 
 // ExpirySweeper flips lapsed subscriptions to a terminal 'expired' status and
 // fires the tier-change convergence point so a downgrade actually reaches the
-// client. Without it, passive time-based expiry (the only real downgrade path
-// until Stripe #1306) never invalidates the cache or disconnects the user, so a
-// client keeps premium UI affordances for the rest of an uninterrupted session
-// while the server rejects them (#2158).
-//
-// Multi-replica note (accepted, tracked in #2171): the tier-change notification
-// reaches the client through entitlements.OnTierChange's hub calls, which are
-// REPLICA-LOCAL — a pre-existing property of the shared convergence point (the
-// redemption engine reaches clients the identical way). This is correct for the
-// single-instance control-plane Beta ships; SERVER-side enforcement is
-// cross-replica-correct regardless (cache.Invalidate unlinks the shared Redis
-// key, so any replica re-resolves within the cache TTL). Only the EAGER client
-// disconnect/push is replica-local, and only once the control-plane runs
-// multi-replica (an HA milestone, #1504). Cross-replica NATS fan-out at the
-// OnTierChange layer is tracked in #2171; do NOT work around it here.
+// client. When wired with a NATS-backed SessionNotifier, OnTierChangeVersioned
+// fans out the versioned notification across every control-plane replica and
+// media-plane node after the DB transaction commits.
 type ExpirySweeper struct {
 	db      *sql.DB
 	log     *logger.Logger
@@ -218,19 +206,10 @@ func (s *ExpirySweeper) expireOne(ctx context.Context, e expiredSubscription) er
 	}
 
 	// Resolve the post-expiry tier (normally free; premium under the self-hosted
-	// short-circuit). oldTier is the expiring row's own tier, so a premium grant
-	// lapsing to free is a downgrade → OnTierChange invalidates + pushes +
-	// disconnects; a non-premium/self-hosted expiry degrades to invalidate + push.
-	//
-	// Notify BEFORE commit (at-least-once): the flip is committed only if the
-	// notification succeeds, so a failed or crashed notify rolls back the flip and
-	// the row stays live for the next sweep to retry — a crash between "marked
-	// expired" and "client told" can never permanently suppress the downgrade. The
-	// notify runs while we still hold the user lock, so no concurrent redemption
-	// can extend the period between the flip and the notify; OnTierChange's work is
-	// an in-memory hub push + a Redis Unlink (fast), so the lock is held only
-	// briefly. A re-run after a post-notify crash re-notifies — OnTierChange is
-	// idempotent, so at-least-once (never at-most-once) is the intended trade.
+	// short-circuit), bump users.entitlement_version, and commit BEFORE firing
+	// OnTierChangeVersioned so peer replicas and media-plane resolvers never
+	// observe an uncommitted status='active' row when handling the fan-out.
+	// Post-commit notify failures are logged and do not abort the sweep.
 	newTier, err := s.resolveNewTier(ctx, tx, e.userID)
 	if err != nil {
 		return fmt.Errorf("resolve tier after expiry: %w", err)

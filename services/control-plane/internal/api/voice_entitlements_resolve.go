@@ -18,6 +18,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/mediaproof"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 const (
@@ -110,8 +111,15 @@ func (h *voiceEntitlementsResolveHandler) Resolve(c *gin.Context) {
 		return
 	}
 
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		c.Status(http.StatusServiceUnavailable)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var entitlementVersion int64
-	if err := h.db.QueryRowContext(ctx, `SELECT entitlement_version FROM users WHERE id = $1`, userID).Scan(&entitlementVersion); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT entitlement_version FROM users WHERE id = $1`, userID).Scan(&entitlementVersion); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			c.Status(http.StatusNotFound)
 			return
@@ -120,14 +128,14 @@ func (h *voiceEntitlementsResolveHandler) Resolve(c *gin.Context) {
 		return
 	}
 
-	userTier, err := h.resolveFreshUserTier(ctx, userID)
+	userTier, err := h.resolveFreshUserTier(ctx, tx, userID)
 	if err != nil {
 		c.Status(http.StatusServiceUnavailable)
 		return
 	}
 
 	base := entitlements.MediaFor(userTier)
-	channelMap, err := h.resolveChannelEntitlements(ctx, userTier, channelIDs)
+	channelMap, err := h.resolveChannelEntitlements(ctx, tx, userTier, channelIDs)
 	if err != nil {
 		c.Status(http.StatusServiceUnavailable)
 		return
@@ -183,41 +191,82 @@ func parseCanonicalChannelIDs(rawIDs []string) ([]uuid.UUID, error) {
 	return out, nil
 }
 
-func (h *voiceEntitlementsResolveHandler) resolveFreshUserTier(ctx context.Context, userID uuid.UUID) (string, error) {
+func (h *voiceEntitlementsResolveHandler) resolveFreshUserTier(ctx context.Context, q entitlements.Querier, userID uuid.UUID) (string, error) {
 	if config.IsSelfHostedInstance(h.instanceType) {
 		return entitlements.TierPremium, nil
 	}
-	return entitlements.ResolveTierChecked(ctx, h.db, userID.String())
+	return entitlements.ResolveTierChecked(ctx, q, userID.String())
+}
+
+type channelResolveRow struct {
+	channelID        uuid.UUID
+	serverID         uuid.UUID
+	audioQualityTier string
 }
 
 func (h *voiceEntitlementsResolveHandler) resolveChannelEntitlements(
 	ctx context.Context,
+	q entitlements.Querier,
 	userTier string,
 	channelIDs []uuid.UUID,
 ) (map[string]entitlements.MediaEntitlements, error) {
 	out := make(map[string]entitlements.MediaEntitlements, len(channelIDs))
-	for _, chID := range channelIDs {
-		var serverID uuid.UUID
-		var audioQualityTier string
-		err := h.db.QueryRowContext(
-			ctx,
-			`SELECT server_id, COALESCE(audio_quality_tier, '') FROM channels WHERE id = $1`,
-			chID,
-		).Scan(&serverID, &audioQualityTier)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
+	if len(channelIDs) == 0 {
+		return out, nil
+	}
+	idStrings := make([]string, len(channelIDs))
+	for i, id := range channelIDs {
+		idStrings[i] = id.String()
+	}
+	rows, err := q.QueryContext(
+		ctx,
+		`SELECT id, server_id, COALESCE(audio_quality_tier, '') FROM channels WHERE id = ANY($1::uuid[])`,
+		pq.Array(idStrings),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	collected := make([]channelResolveRow, 0, len(channelIDs))
+	serverSet := make(map[string]struct{}, len(channelIDs))
+	serverIDs := make([]string, 0, len(channelIDs))
+	for rows.Next() {
+		var row channelResolveRow
+		if scanErr := rows.Scan(&row.channelID, &row.serverID, &row.audioQualityTier); scanErr != nil {
+			return nil, scanErr
 		}
+		collected = append(collected, row)
+		sID := row.serverID.String()
+		if _, seen := serverSet[sID]; !seen {
+			serverSet[sID] = struct{}{}
+			serverIDs = append(serverIDs, sID)
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, rowsErr
+	}
+	if len(collected) == 0 {
+		return out, nil
+	}
+
+	var serverTiers map[string]string
+	if !config.IsSelfHostedInstance(h.instanceType) {
+		serverTiers, err = entitlements.ResolveServerTiersChecked(ctx, h.db, serverIDs)
 		if err != nil {
 			return nil, err
 		}
+	}
+	for _, row := range collected {
 		serverTier := entitlements.TierSelfHost
-		if !config.IsSelfHostedInstance(h.instanceType) {
-			serverTier, err = entitlements.ResolveServerTierChecked(ctx, h.db, serverID.String())
-			if err != nil {
-				return nil, err
+		if serverTiers != nil {
+			if t, ok := serverTiers[row.serverID.String()]; ok {
+				serverTier = t
+			} else {
+				serverTier = entitlements.TierGroundspeed
 			}
 		}
-		out[chID.String()] = entitlements.MediaForChannel(userTier, serverTier, audioQualityTier)
+		out[row.channelID.String()] = entitlements.MediaForChannel(userTier, serverTier, row.audioQualityTier)
 	}
 	return out, nil
 }

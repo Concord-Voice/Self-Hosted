@@ -5080,7 +5080,7 @@ paths:
       - name: X-Concord-Voice-Entitlements-Proof
         in: header
         required: true
-        description: Domain-separated HMAC-SHA256 proof over method, URI, node boot ID, and body SHA-256.
+        description: Domain-separated HMAC-SHA256 proof (`concord/voice-entitlements-resolve/v1`) over prepended proof version `v1`, Unix-second timestamp (`±30s` skew window), method, URI, node boot ID, and body SHA-256.
         schema:
           type: string
       - name: X-Concord-Voice-Enforcement-Node-Boot-ID
@@ -5096,6 +5096,7 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               required:
               - user_id
               properties:
@@ -5111,6 +5112,27 @@ paths:
       responses:
         '200':
           description: Resolved fresh user and channel voice entitlements.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - user_tier
+                - entitlement_version
+                - base_entitlements
+                - channel_entitlements
+                properties:
+                  user_tier:
+                    type: string
+                  entitlement_version:
+                    type: string
+                    pattern: '^[0-9]+$'
+                  base_entitlements:
+                    $ref: '#/components/schemas/MediaEntitlements'
+                  channel_entitlements:
+                    type: object
+                    additionalProperties:
+                      $ref: '#/components/schemas/MediaEntitlements'
         '400':
           description: Malformed request body, unknown field, invalid UUID, or too many channel_ids.
         '401':

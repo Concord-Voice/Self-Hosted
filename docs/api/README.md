@@ -113,9 +113,9 @@ It prints the union of supported operations from both surfaces and the
 `verify-openapi-coverage` CI job checks it against the router in both drift
 directions, so it cannot fall behind the way this table can.
 
-As of 2026-12-14, `openapi.yaml` defines 317 operations across 27 tags
+As of 2026-12-17, `openapi.yaml` defines 318 operations across 27 tags
 (24 tags are declared in its top-level list). The 4 `Admin Metrics` operations
-in `admin-metrics.openapi.yaml` bring the total to 321 supported operations.
+in `admin-metrics.openapi.yaml` bring the total to 322 supported operations.
 
 | Tag | Ops | Representative paths | Auth |
 | --- | ---: | --- | --- |
@@ -132,7 +132,7 @@ in `admin-metrics.openapi.yaml` bring the total to 321 supported operations.
 | DM | 31 | `/dm/conversations`, `/dm/conversations/{personal,group}`, `/dm/conversations/{id}/{hide,clear}`, `/dm/conversations/{id}/{messages,members,keys,read}` | Bearer |
 | Direct Messages | 2 | `/dm/conversations/{id}/members/{userId}` | Bearer — a stray tag spelling of `DM` in the spec, listed so the row count reconciles |
 | E2EE | 9 | `/e2ee/pending-keys`, `/channels/{id}/keys`, `/channels/{id}/rotate-key`, `/dm/conversations/{id}/rotate-key` | Bearer |
-| Voice | 30 | `/channels/{id}/voice/{join,participants}`, `/servers/{id}/voice/{userId}/{mute,deafen,move,disconnect,temp-access}`, `/dm/conversations/{id}/voice/{join,ring,decline,cancel,participants}` | Bearer |
+| Voice | 31 | `/channels/{id}/voice/{join,participants}`, `/servers/{id}/voice/{userId}/{mute,deafen,move,disconnect,temp-access}`, `/dm/conversations/{id}/voice/{join,ring,decline,cancel,participants}`, `/internal/voice/entitlements/resolve` | Bearer (HMAC service proof for `/internal/voice/*`) |
 | Media | 19 | `/media/{file_id}`, `/media/{attachments,avatars,banners,server-icons,server-banners,dm-icons}/…`, `/media/upload/{avatar,banner,attachment,server-icon,server-banner,dm-icon}`, `/media/upload/attachment/session/*` (chunked upload, #2157) | Mixed — DM-icon reads Bearer + current membership; public image reads remain public, uploads Bearer |
 | Friends | 6 | `/friends`, `/friends/request`, `/friends/request/{id}` | Bearer |
 | FriendCodes | 7 | `/friends/codes`, `/friends/codes/{code}`, `/friends/codes/{code}/{avatar,preview,claim}` | Mixed — preview/avatar public, the rest Bearer |

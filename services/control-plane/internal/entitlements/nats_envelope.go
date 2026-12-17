@@ -43,7 +43,7 @@ const (
 var (
 	// ErrTierChangeEnvelopeTooLarge indicates a payload exceeding TierChangeEnvelopeMaxBytes.
 	ErrTierChangeEnvelopeTooLarge = errors.New("tier change envelope too large")
-	// ErrTierChangeEnvelopeInvalid indicates malformed JSON, bad schema/version/UUID/version, or invalid proof.
+	// ErrTierChangeEnvelopeInvalid indicates malformed JSON, bad schema, version, userId, changeVersion, or nonce, or invalid proof.
 	ErrTierChangeEnvelopeInvalid = errors.New("tier change envelope invalid")
 )
 
