@@ -171,7 +171,9 @@ describe('CI path filters cover this workspace real dependencies', () => {
     // trivially satisfied, and this guard would pass while guarding nothing —
     // the exact failure mode it was written in response to.
     expect(all.length).toBeGreaterThan(0);
-    expect(all).toContain('packages/protocol/src/renderer/services/voice/remoteVideoLayerPolicy.ts');
+    expect(all).toContain(
+      'packages/protocol/src/renderer/services/voice/remoteVideoLayerPolicy.ts'
+    );
   });
 
   it.each(WORKFLOWS)('%s gates the media-plane TEST job on every one of them', (workflow) => {
@@ -211,9 +213,14 @@ describe('CI path filters cover this workspace real dependencies', () => {
     expect(prCi).toContain('media-plane-tests: ${{ steps.filter.outputs.media_plane_tests }}');
     // Link 3: build.yml accepts it as a precomputed input.
     expect(build).toContain('media-plane-tests-changed:');
-    // Link 4: pr-ci.yml actually passes its own result into that input.
+    // Link 4: pr-ci.yml actually passes its own result into that input, and
+    // also forces it when the scan selection requires media-plane coverage
+    // (the Docker Engine lock and installer are outside the test filter).
     expect(prCi).toContain(
-      'media-plane-tests-changed: ${{ needs.detect-changes.outputs.media-plane-tests }}'
+      "media-plane-tests-changed: ${{ (needs.detect-changes.result == 'success' && " +
+        "needs.detect-changes.outputs.scan-known == 'true' && " +
+        'fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.media_plane) ' +
+        "&& 'true' || needs.detect-changes.outputs.media-plane-tests }}"
     );
 
     // Link 5: the TEST job gates on both forms — the precomputed input for the

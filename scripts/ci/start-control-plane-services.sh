@@ -8,7 +8,8 @@ docker run -d --name concord-ci-postgres \
   -e POSTGRES_USER=concord -e POSTGRES_PASSWORD=test_password -e POSTGRES_DB=concord_test \
   -p 127.0.0.1:5432:5432 \
   --health-cmd 'pg_isready -U concord -d concord_test' \
-  --health-interval 5s --health-timeout 5s --health-retries 5 postgres:16-alpine
+  --health-interval 5s --health-timeout 5s --health-retries 5 postgres:16-alpine \
+  -c max_connections=250
 docker run -d --name concord-ci-redis -p 127.0.0.1:6379:6379 \
   --health-cmd 'redis-cli ping' \
   --health-interval 5s --health-timeout 5s --health-retries 5 redis:8-alpine
