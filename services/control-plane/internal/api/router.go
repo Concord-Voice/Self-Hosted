@@ -1213,6 +1213,11 @@ func NewRouter(
 	channelsHandler := channels.NewHandler(db, log, hub, rbacResolver, redis, serverEntCache)
 	channelsHandler.SetAuthorityHandler(rbacHandler)
 	channelsHandler.SetMFAVerifier(mfaHandler)
+	// The four routes that bind wrapped keys require a complete
+	// wrapped_key_versions map. A Desktop older than the first release that
+	// sends one gets the client-version 403 (and its update prompt) there
+	// instead of a 400. It runs first on each route, so a 429 never hides it.
+	wrappedKeyVersionsFloor := channels.RequireDesktopWrappedKeyVersionsFloor()
 	voiceEnforcementSessionHandler := newVoiceEnforcementSessionHandler(db, cfg.JWTSecret, natsClient)
 	membersHandler := members.NewHandler(db, log, redis, hub, rbacResolver, auditWriter)
 	membersHandler.SetAuthorityHandler(rbacHandler)
@@ -2808,6 +2813,7 @@ func NewRouter(
 			{
 				// Create channel (10 requests per minute)
 				channelRoutes.POST("",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.CreateChannel,
 				)
@@ -2873,6 +2879,7 @@ func NewRouter(
 
 				// Distribute channel keys to new members (E2EE key distribution)
 				channelRoutes.POST(pathIDKeys,
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.DistributeChannelKeys,
 				)
@@ -2965,6 +2972,7 @@ func NewRouter(
 					channelsHandler.GetUnifiedKeys,
 				)
 				e2eeRoutes.POST("/keys/:context_id",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.DistributeUnifiedKeys,
 				)
@@ -3275,6 +3283,7 @@ func NewRouter(
 				// transaction). 10 per 24h per conversation, enforced in the
 				// handler; 5 requests/min per user, enforced here.
 				dmRoutes.POST("/:id/rotate-key",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
 					channelsHandler.RotateDMKey,
 				)
