@@ -141,17 +141,9 @@ func (p *PhoneOperations) BeginRecoveryPhoneProof(ctx context.Context, userID, r
 		}
 		return fmt.Errorf("%w: lock recovery phone factor: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
-	verifiedEmailFingerprint, err := p.RecoveryEmailFingerprint(verifiedEmail)
+	verifiedEmailFingerprint, err := p.matchRecoveryIdentity(verifiedEmail, email, credentialEpoch, currentEpoch)
 	if err != nil {
 		return err
-	}
-	currentEmailFingerprint, err := p.RecoveryEmailFingerprint(email)
-	if err != nil {
-		return err
-	}
-	if !sameRecoveryEpoch(credentialEpoch, currentEpoch) ||
-		subtle.ConstantTimeCompare([]byte(verifiedEmailFingerprint), []byte(currentEmailFingerprint)) != 1 {
-		return auth.ErrRecoveryProofInvalid
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO mfa_recovery_phone_proofs
 		(recovery_jti, user_id, factor_id, factor_revision, credential_epoch,
@@ -170,6 +162,22 @@ func (p *PhoneOperations) BeginRecoveryPhoneProof(ctx context.Context, userID, r
 		return fmt.Errorf("%w: commit phone recovery email proof: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
 	return nil
+}
+
+func (p *PhoneOperations) matchRecoveryIdentity(verifiedEmail, email, credentialEpoch, currentEpoch string) (string, error) {
+	verifiedEmailFingerprint, err := p.RecoveryEmailFingerprint(verifiedEmail)
+	if err != nil {
+		return "", err
+	}
+	currentEmailFingerprint, err := p.RecoveryEmailFingerprint(email)
+	if err != nil {
+		return "", err
+	}
+	if !sameRecoveryEpoch(credentialEpoch, currentEpoch) ||
+		subtle.ConstantTimeCompare([]byte(verifiedEmailFingerprint), []byte(currentEmailFingerprint)) != 1 {
+		return "", auth.ErrRecoveryProofInvalid
+	}
+	return verifiedEmailFingerprint, nil
 }
 
 func validRecoveryInlineMethods(methods []string) bool {

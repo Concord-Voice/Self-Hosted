@@ -89,14 +89,7 @@ func (p *PhoneOperations) check(ctx context.Context, request phoneCheckRequest) 
 		return PhoneProof{}, fmt.Errorf("begin phone verification: %w", err)
 	}
 	defer rollbackPhone(tx)
-	currentEpoch, err := lockPhoneOwner(ctx, tx, request.userID, request.purpose, request.sessionID)
-	if err != nil {
-		return PhoneProof{}, err
-	}
-	if currentEpoch != request.credentialEpoch {
-		return PhoneProof{}, ErrPhoneMFAInvalid
-	}
-	if err := RequirePhoneGenerationTx(ctx, tx, p.generationID, p.phone); err != nil {
+	if err := p.lockCheckOwnerTx(ctx, tx, request); err != nil {
 		return PhoneProof{}, err
 	}
 
@@ -134,30 +127,12 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 		}
 		return PhoneProof{}, fmt.Errorf("lock phone verification: %w", err)
 	}
-	if attempts >= phoneOperationMaxChecks {
-		return PhoneProof{}, ErrPhoneMFAInvalid
-	}
-	allowedChannels, err := p.dispatchedChannels(sentRoutes)
-	if err != nil {
-		return PhoneProof{}, err
-	}
-	if err := p.policy.checkRoutes(ctx, tx, PhonePolicyRequest{
+	dispatchID, allowedChannels, err := p.reserveCheckTx(ctx, tx, PhonePolicyRequest{
 		OperationID: id, UserID: request.userID, Purpose: request.purpose,
 		DestinationDigest: digest, Phase: PhonePolicyCheck,
-	}, sentRoutes); err != nil {
+	}, sentRoutes, attempts)
+	if err != nil {
 		return PhoneProof{}, err
-	}
-	dispatchID := uuid.NewString()
-	reservation, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET check_attempts=check_attempts+1,dispatch_generation=$2,dispatch_state='in_flight',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_state='completed'`, id, dispatchID)
-	if err != nil {
-		return PhoneProof{}, fmt.Errorf("record phone verification attempt: %w", err)
-	}
-	reserved, err := reservation.RowsAffected()
-	if err != nil {
-		return PhoneProof{}, fmt.Errorf("count phone verification reservation: %w", err)
-	}
-	if reserved != 1 {
-		return PhoneProof{}, ErrPhoneMFAInvalid
 	}
 	isEnrollment := request.purpose == PhonePurposeEnrollment
 	if isEnrollment {
@@ -173,23 +148,6 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 	if err := tx.Commit(); err != nil {
 		return PhoneProof{}, fmt.Errorf("commit phone verification reservation: %w", err)
 	}
-	netCtx, cancel := context.WithDeadline(ctx, deadline)
-	var result phoneverify.CheckResult
-	checkErr := netCtx.Err()
-	if checkErr == nil {
-		result, checkErr = p.provider.Check(netCtx, phoneverify.CheckRequest{
-			VerificationSID: providerSID, To: phone, Code: request.code, AllowedChannels: allowedChannels,
-		})
-		if checkErr == nil && result.Status == phoneverify.StatusApproved {
-			checkErr = netCtx.Err()
-		}
-	}
-	cancel()
-	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer stop()
-	if checkErr != nil {
-		return p.markUncertainCheck(recordCtx, id, dispatchID, checkErr)
-	}
 	candidate := pendingPhoneCheckResult{
 		PhoneProof: PhoneProof{
 			OperationID:     id,
@@ -202,6 +160,66 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 		},
 		dispatchID:  dispatchID,
 		providerSID: providerSID,
+	}
+	return p.runReservedCheck(ctx, deadline, candidate, phoneverify.CheckRequest{
+		VerificationSID: providerSID, To: phone, Code: request.code, AllowedChannels: allowedChannels,
+	})
+}
+
+func (p *PhoneOperations) reserveCheckTx(ctx context.Context, tx *sql.Tx, request PhonePolicyRequest, sentRoutes []string, attempts int) (string, []phoneverify.Channel, error) {
+	if attempts >= phoneOperationMaxChecks {
+		return "", nil, ErrPhoneMFAInvalid
+	}
+	allowedChannels, err := p.dispatchedChannels(sentRoutes)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := p.policy.checkRoutes(ctx, tx, request, sentRoutes); err != nil {
+		return "", nil, err
+	}
+	dispatchID := uuid.NewString()
+	reservation, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET check_attempts=check_attempts+1,dispatch_generation=$2,dispatch_state='in_flight',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_state='completed'`, request.OperationID, dispatchID)
+	if err != nil {
+		return "", nil, fmt.Errorf("record phone verification attempt: %w", err)
+	}
+	reserved, err := reservation.RowsAffected()
+	if err != nil {
+		return "", nil, fmt.Errorf("count phone verification reservation: %w", err)
+	}
+	if reserved != 1 {
+		return "", nil, ErrPhoneMFAInvalid
+	}
+	return dispatchID, allowedChannels, nil
+}
+
+func (p *PhoneOperations) lockCheckOwnerTx(ctx context.Context, tx *sql.Tx, request phoneCheckRequest) error {
+	currentEpoch, err := lockPhoneOwner(ctx, tx, request.userID, request.purpose, request.sessionID)
+	if err != nil {
+		return err
+	}
+	if currentEpoch != request.credentialEpoch {
+		return ErrPhoneMFAInvalid
+	}
+	return RequirePhoneGenerationTx(ctx, tx, p.generationID, p.phone)
+}
+
+// runReservedCheck starts after the reservation commits. No transaction
+// spans provider I/O. A late approval cannot establish a local proof.
+func (p *PhoneOperations) runReservedCheck(ctx context.Context, deadline time.Time, candidate pendingPhoneCheckResult, request phoneverify.CheckRequest) (PhoneProof, error) {
+	netCtx, cancel := context.WithDeadline(ctx, deadline)
+	var result phoneverify.CheckResult
+	checkErr := netCtx.Err()
+	if checkErr == nil {
+		result, checkErr = p.provider.Check(netCtx, request)
+		if checkErr == nil && result.Status == phoneverify.StatusApproved {
+			checkErr = netCtx.Err()
+		}
+	}
+	cancel()
+	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer stop()
+	if checkErr != nil {
+		return p.markUncertainCheck(recordCtx, candidate.OperationID, candidate.dispatchID, checkErr)
 	}
 	return p.recordCheckResult(recordCtx, candidate, result)
 }
@@ -249,29 +267,33 @@ func (p *PhoneOperations) recordCheckResult(ctx context.Context, candidate pendi
 		}
 		return PhoneProof{}, ErrPhoneMFAInvalid
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET state='approved',dispatch_state='completed',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_generation=$2 AND state='pending' AND provider_generation=$3 AND dispatch_state='in_flight' AND expires_at>clock_timestamp()`, candidate.OperationID, candidate.dispatchID, p.generationID)
-	if err != nil {
-		return PhoneProof{}, fmt.Errorf("approve phone operation: %w", err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return PhoneProof{}, fmt.Errorf("count phone approval: %w", err)
-	}
-	if n != 1 {
-		return PhoneProof{}, ErrPhoneMFAInvalid
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_challenges SET provider_state='approved',approved_at=clock_timestamp(),updated_at=clock_timestamp() WHERE operation_id=$1 AND provider_verification_sid=$2 AND provider_state='pending'`, candidate.OperationID, candidate.providerSID); err != nil {
-		return PhoneProof{}, fmt.Errorf("approve provider phone check: %w", err)
-	}
-	// Both updates are provisional. If the grant changed during provider I/O,
-	// roll them back together and retain the in-flight destination fence.
-	if err := p.authorizeProofTx(ctx, tx, candidate.PhoneProof, PhonePolicyApprove); err != nil {
+	if err := p.approveCheckTx(ctx, tx, candidate); err != nil {
 		return PhoneProof{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return PhoneProof{}, fmt.Errorf("commit approved phone check: %w", err)
 	}
 	return candidate.PhoneProof, nil
+}
+
+func (p *PhoneOperations) approveCheckTx(ctx context.Context, tx *sql.Tx, candidate pendingPhoneCheckResult) error {
+	res, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET state='approved',dispatch_state='completed',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_generation=$2 AND state='pending' AND provider_generation=$3 AND dispatch_state='in_flight' AND expires_at>clock_timestamp()`, candidate.OperationID, candidate.dispatchID, p.generationID)
+	if err != nil {
+		return fmt.Errorf("approve phone operation: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count phone approval: %w", err)
+	}
+	if n != 1 {
+		return ErrPhoneMFAInvalid
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_challenges SET provider_state='approved',approved_at=clock_timestamp(),updated_at=clock_timestamp() WHERE operation_id=$1 AND provider_verification_sid=$2 AND provider_state='pending'`, candidate.OperationID, candidate.providerSID); err != nil {
+		return fmt.Errorf("approve provider phone check: %w", err)
+	}
+	// Both updates are provisional. If the grant changed during provider I/O,
+	// roll them back together and retain the in-flight destination fence.
+	return p.authorizeProofTx(ctx, tx, candidate.PhoneProof, PhonePolicyApprove)
 }
 
 func (p *PhoneOperations) markUncertainCheck(ctx context.Context, operationID, dispatchID string, cause error) (PhoneProof, error) {
