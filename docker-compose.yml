@@ -35,7 +35,7 @@ services:
     # Exact version plus digest, refreshed by Dependabot's docker-compose block.
     # A floating tag never updates on a long-lived host: Compose pulls only a
     # missing image. Same for nats below.
-    image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    image: redis:8.12.1-alpine@sha256:87c61606a75b9881ae72965b6c1e3a6d676294877cad108035812c34b06b7434
     container_name: concordvoice-redis
     # Deliberately NOT raising `--databases` (#2680 review). Widening the pool was
     # proposed as test headroom, but it buys nothing measurable — collision needs
