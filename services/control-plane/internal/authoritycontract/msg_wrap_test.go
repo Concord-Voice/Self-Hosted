@@ -39,7 +39,8 @@ func TestRelayRecoverForms(t *testing.T) {
 
 func TestWrapFamilyWorstCases(t *testing.T) {
 	require.Equal(t, 3866, layoutMax(&DeviceSecrets{}), "DoR §2.3 device-secrets")
-	require.Equal(t, CapRelayRecover, layoutMax(&RelayRecover{}), "DoR §2.3: the cap is the sum of the position caps")
+	require.Equal(t, 23930, layoutMax(&RelayRecover{}), "DoR §2.3 relay-recover worst case")
+	require.LessOrEqual(t, layoutMax(&RelayRecover{}), CapRelayRecover)
 	require.LessOrEqual(t, layoutMax(&DeviceWrap{}), CapDeviceWrap)
 	w := DeviceWrap{RealmID: newID(), AccountID: newID(), RecipientDeviceID: newID(), DeviceEntryDigest: digestOf("e"),
 		EPK: hybridOf(testPoint(t)), Nonce: rnd(12), CT: rnd(16)}

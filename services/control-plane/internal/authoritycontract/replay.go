@@ -141,6 +141,24 @@ func fixAllows(fix *Status, prev pub, issued uint64, act bool) bool {
 	return true
 }
 
+// fixesAllow is R4 over both retained fixes: the activation fix (fix) and the
+// pending fix (fix_pending) each apply their own bound, so a hypothesis stands
+// only where both leave it.
+func fixesAllow(act, pend *Status, prev pub, issued uint64, isAct bool) bool {
+	return fixAllows(act, prev, issued, isAct) && fixAllows(pend, prev, issued, isAct)
+}
+
+// fixStatuses decodes both of h's retained fixes (nil for an empty slot).
+func fixStatuses(h ChainHead) (act, pend *Status, err error) {
+	if act, err = fixStatus(h.Fix); err != nil {
+		return nil, nil, err
+	}
+	if pend, err = fixStatus(h.FixPending); err != nil {
+		return nil, nil, err
+	}
+	return act, pend, nil
+}
+
 // derivedFields is Derive(H, s) over the R5-compared fields; s supplies the
 // exempt ones (as_of, valid_until, held, anb, gen, serial) and the realm and
 // account, which pub does not carry: the caller compares those with the head

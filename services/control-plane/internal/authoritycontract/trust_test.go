@@ -33,6 +33,24 @@ func TestNewTrustRefusesEqualAnchorKeys(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// root_gen is the anchors' generation seam: v1 admits only generation 0.
+// A later generation's suite is fixed by the succession that creates it.
+func TestAnchorsRootGenZeroOnly(t *testing.T) {
+	r := newTestRealm(t)
+	a := r.Anchors
+	require.Equal(t, uint64(0), a.RootGen)
+	_, err := NewTrust(a)
+	require.NoError(t, err)
+	a.RootGen = 1
+	b, err := DecodeAnchors(a.Encode())
+	require.NoError(t, err, "root_gen 1 is well-formed; NewTrust refuses it")
+	require.Equal(t, uint64(1), b.RootGen)
+	_, err = NewTrust(a)
+	require.ErrorIs(t, err, ErrMalformed)
+	require.ErrorContains(t, err, "root_gen")
+	require.LessOrEqual(t, layoutMax(&Anchors{}), CapAnchors)
+}
+
 // A verifier holding no Trust refuses through both halt readers instead of
 // panicking at its first check.
 func TestNilTrustIsHalted(t *testing.T) {

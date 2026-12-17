@@ -171,7 +171,7 @@ func TestVerifyChainChecksTheStatusSignatureFirst(t *testing.T) {
 	other := AccountMemory{Pin: d48("another first-sight pin")}
 
 	_, _, _, r := c.chain(c.tr, bundles, c.status, other)
-	require.Equal(t, ReasonTransitionInvalid, r, "control: under another first-sight pin the bundle fails")
+	require.Equal(t, ReasonPinChanged, r, "control: under another first-sight pin the bundle fails")
 	for name, tc := range map[string]struct {
 		status []byte
 		mem    AccountMemory

@@ -75,10 +75,11 @@ func TestClassIRuntimeBoundaries(t *testing.T) {
 }
 
 func TestClassIWorstCases(t *testing.T) {
-	require.Equal(t, 14963, layoutMax(&Submit{}), "DoR §2.6 submit")
+	require.Equal(t, 28615, layoutMax(&Submit{}), "DoR §2.6 submit")
+	require.LessOrEqual(t, layoutMax(&Submit{}), CapSubmit, "submit standalone cap")
 	require.Equal(t, 7681, layoutMax(&DeviceSubmit{}), "DoR §2.6 device-submit")
-	require.Equal(t, 56038, layoutMax(&ImportItem{}), "DoR §2.6 import-item")
-	require.LessOrEqual(t, layoutMax(&ImportItem{}), 56320, "import-batch item cap")
+	require.Equal(t, 66962, layoutMax(&ImportItem{}), "DoR §2.6 import-item")
+	require.LessOrEqual(t, layoutMax(&ImportItem{}), 67584, "import-batch item cap")
 	require.LessOrEqual(t, layoutMax(&Submit{}), 32*1024, "POST /v1/transactions body cap")
 	require.LessOrEqual(t, layoutMax(&DeviceSubmit{}), 16*1024, "POST /v1/device-transactions body cap")
 	// DoR §3.3 endpoint caps for the other bodies a Class I layout carries.
@@ -254,30 +255,30 @@ func TestClassIFieldsSitAtTheirDoRWirePositions(t *testing.T) {
 // The worst cases are reachable on the wire, not only in layoutMax's arithmetic.
 func TestClassIMaxedMessagesReachTheirWorstCase(t *testing.T) {
 	sub := Submit{Intent: rnd(2048), SigCandidate: rnd(96), SigCurrentRoot: rnd(96), SigOperator: rnd(96), SigRecovery: rnd(96),
-		LegacyPopSig: rnd(512), LegacySPKI: testEKSPKI(t), EKBinding: rnd(2048), EKBindingSig: rnd(96), RecoveryBind: rnd(1024),
+		LegacyPopSig: rnd(512), LegacySPKI: testEKSPKI(t), EKBinding: rnd(12288), EKBindingSig: rnd(96), RecoveryBind: rnd(1024),
 		RecoveryBindSig: rnd(96), CPAuthz: rnd(1024), CPAuthzSig: rnd(96), CPEvidence: rnd(1024), DeviceIntent: rnd(2048),
 		SigActor: rnd(96), SigNewDevice: rnd(96)}
-	require.Len(t, roundTrip(t, sub), 14963, "DoR §2.6 submit")
+	require.Len(t, roundTrip(t, sub), 28615, "DoR §2.6 submit")
 
 	ds := DeviceSubmit{DeviceIntent: rnd(2048), SigRoot: rnd(96), SigActor: rnd(96), SigNewDevice: rnd(96), RecoveryBind: rnd(1024),
 		SigRecovery: rnd(96), SigRecoveryPrior: rnd(96), CPAuthz: rnd(1024), CPAuthzSig: rnd(96), CPEvidence: rnd(1024)}
 	require.Len(t, roundTrip(t, ds), 7681, "DoR §2.6 device-submit")
 
-	ii := ImportItem{Bundle: rnd(32768), DeviceBundle: rnd(8192), CPEvidence: rnd(1024)}
-	require.Len(t, roundTrip(t, ii), 56038, "DoR §2.6 import-item")
+	ii := ImportItem{Bundle: rnd(40960), DeviceBundle: rnd(8192), CPEvidence: rnd(1024)}
+	require.Len(t, roundTrip(t, ii), 66962, "DoR §2.6 import-item")
 
 	require.Len(t, roundTrip(t, Committed{Result: rnd(4096), ResultSig: rnd(96), DeviceResult: rnd(1024), DeviceResultSig: rnd(96)}),
 		layoutMax(&Committed{}))
-	require.Len(t, roundTrip(t, Head{Status: rnd(6144), LatestBundle: rnd(32768), DeviceStatus: rnd(2048)}), layoutMax(&Head{}))
+	require.Len(t, roundTrip(t, Head{Status: rnd(6144), LatestBundle: rnd(40960), DeviceStatus: rnd(2048)}), layoutMax(&Head{}))
 	require.Len(t, roundTrip(t, DeviceCommitted{DeviceBundle: rnd(8192)}), layoutMax(&DeviceCommitted{}))
 
 	hold := make([][]byte, 16)
 	for i := range hold {
-		hold[i] = rnd(32768)
+		hold[i] = rnd(40960)
 	}
 	got := roundTrip(t, HoldReq{Bundles: hold})
 	require.Len(t, got, layoutMax(&HoldReq{}))
-	require.InDelta(t, 699_000, len(got), 500, "DoR §2.6 hold-req: about 699 KB")
+	require.InDelta(t, 874_000, len(got), 500, "DoR §2.6 hold-req: about 874 KB")
 }
 
 // Array and list bounds, both ends, on the encode path and with the item caps.
@@ -295,15 +296,15 @@ func TestClassIArrayAndListBounds(t *testing.T) {
 	roundTrip(t, ImportBatch{Items: classiBlobs(64)})
 	require.Nil(t, ImportBatch{}.Encode(), "import-batch needs at least one item")
 	require.Nil(t, ImportBatch{Items: classiBlobs(65)}.Encode())
-	roundTrip(t, ImportBatch{Items: [][]byte{rnd(56320)}})
-	require.Nil(t, ImportBatch{Items: [][]byte{rnd(56321)}}.Encode())
+	roundTrip(t, ImportBatch{Items: [][]byte{rnd(67584)}})
+	require.Nil(t, ImportBatch{Items: [][]byte{rnd(67585)}}.Encode())
 
 	roundTrip(t, HoldReq{Bundles: classiBlobs(1)})
 	roundTrip(t, HoldReq{Bundles: classiBlobs(16)})
 	require.Nil(t, HoldReq{}.Encode(), "hold-req needs at least one bundle")
 	require.Nil(t, HoldReq{Bundles: classiBlobs(17)}.Encode())
-	roundTrip(t, HoldReq{Bundles: [][]byte{rnd(32768)}})
-	require.Nil(t, HoldReq{Bundles: [][]byte{rnd(32769)}}.Encode())
+	roundTrip(t, HoldReq{Bundles: [][]byte{rnd(40960)}})
+	require.Nil(t, HoldReq{Bundles: [][]byte{rnd(40961)}}.Encode())
 
 	require.Nil(t, LegacyBatch{}.Encode(), "legacy-batch needs at least one row")
 
@@ -342,7 +343,7 @@ func TestClassIRefusesValuesOutsideTheTypeColumn(t *testing.T) {
 		"submit legacy_pop_sig 513":      sub(func(m *Submit) { m.LegacyPopSig = rnd(513) }),
 		"submit legacy_spki not an SPKI": sub(func(m *Submit) { m.LegacySPKI = rnd(550) }),
 		"submit legacy_spki 549":         sub(func(m *Submit) { m.LegacySPKI = spki[:549] }),
-		"submit ek_binding 2049":         sub(func(m *Submit) { m.EKBinding = rnd(2049) }),
+		"submit ek_binding 12289":        sub(func(m *Submit) { m.EKBinding = rnd(12289) }),
 		"submit ek_binding_sig 95":       sub(func(m *Submit) { m.EKBindingSig = rnd(95) }),
 		"submit recovery_bind 1025":      sub(func(m *Submit) { m.RecoveryBind = rnd(1025) }),
 		"submit recovery_bind_sig 97":    sub(func(m *Submit) { m.RecoveryBindSig = rnd(97) }),
@@ -394,7 +395,7 @@ func TestClassIRefusesValuesOutsideTheTypeColumn(t *testing.T) {
 		return m.Encode()
 	}
 	for name, got := range map[string][]byte{
-		"import-item bundle 32769":        ii(func(m *ImportItem) { m.Bundle = rnd(32769) }),
+		"import-item bundle 40961":        ii(func(m *ImportItem) { m.Bundle = rnd(40961) }),
 		"import-item device_bundle 8193":  ii(func(m *ImportItem) { m.DeviceBundle = rnd(8193) }),
 		"import-item cp_evidence 1025":    ii(func(m *ImportItem) { m.CPEvidence = rnd(1025) }),
 		"committed result empty":          cm(func(m *Committed) { m.Result = nil }),
@@ -405,7 +406,7 @@ func TestClassIRefusesValuesOutsideTheTypeColumn(t *testing.T) {
 		"committed device_result_sig 97":  cm(func(m *Committed) { m.DeviceResultSig = rnd(97) }),
 		"head status empty":               hd(func(m *Head) { m.Status = nil }),
 		"head status 6145":                hd(func(m *Head) { m.Status = rnd(6145) }),
-		"head latest_bundle 32769":        hd(func(m *Head) { m.LatestBundle = rnd(32769) }),
+		"head latest_bundle 40961":        hd(func(m *Head) { m.LatestBundle = rnd(40961) }),
 		"head device_status empty":        hd(func(m *Head) { m.DeviceStatus = nil }),
 		"head device_status 2049":         hd(func(m *Head) { m.DeviceStatus = rnd(2049) }),
 		"device-committed bundle empty":   DeviceCommitted{}.Encode(),
@@ -575,15 +576,15 @@ var classiDocLayouts = []struct {
 }{
 	{&Submit{}, 20, []classiDocRow{
 		{"intent", "b≤2048"}, {"sig_candidate", `b96|""`}, {"sig_current_root", `b96|""`}, {"sig_operator", `b96|""`},
-		{"sig_recovery", `b96|""`}, {"legacy_pop_sig", `b512|""`}, {"legacy_spki", `b550*|""`}, {"ek_binding", `b≤2048|""`},
+		{"sig_recovery", `b96|""`}, {"legacy_pop_sig", `b512|""`}, {"legacy_spki", `b550*|""`}, {"ek_binding", `b≤12288|""`},
 		{"ek_binding_sig", `b96|""`}, {"recovery_bind", `b≤1024|""`}, {"recovery_bind_sig", `b96|""`}, {"cp_authz", "b≤1024"},
 		{"cp_authz_sig", "b96"}, {"cp_evidence", "b≤1024"}, {"device_intent", `b≤2048|""`}, {"sig_actor", `b96|""`},
 		{"sig_new_device", `b96|""`},
 	}},
 	{&ImportItem{}, 6, []classiDocRow{
-		{"bundle", `b≤32768|""`}, {"device_bundle", `b≤8192|""`}, {"cp_evidence", `b≤1024|""`},
+		{"bundle", `b≤40960|""`}, {"device_bundle", `b≤8192|""`}, {"cp_evidence", `b≤1024|""`},
 	}},
-	{&ImportBatch{}, 4, []classiDocRow{{"items", "l<b≤56320>[1..64]"}}},
+	{&ImportBatch{}, 4, []classiDocRow{{"items", "l<b≤67584>[1..64]"}}},
 	{&LegacyBatch{}, 4, []classiDocRow{{"rows", "a<s≤101*>[1..8192]"}}},
 	{&Committed{}, 7, []classiDocRow{
 		{"result", "b≤4096"}, {"result_sig", "b96"}, {"device_result", `b≤1024|""`}, {"device_result_sig", `b96|""`},
@@ -591,10 +592,10 @@ var classiDocLayouts = []struct {
 	{&Refused{}, 5, []classiDocRow{{"request_id", "s36v4"}, {"code", classiEnum(classiDocRefusals...)}}},
 	{&ErrorEnvelope{}, 4, []classiDocRow{{"code", classiEnum(classiDocErrors...)}}},
 	{&Head{}, 6, []classiDocRow{
-		{"status", "b≤6144"}, {"latest_bundle", `b≤32768|""`}, {"device_status", "b≤2048"},
+		{"status", "b≤6144"}, {"latest_bundle", `b≤40960|""`}, {"device_status", "b≤2048"},
 	}},
 	{&StatusReq{}, 4, []classiDocRow{{"account_ids", "a<s36>[1..500]"}}},
-	{&HoldReq{}, 4, []classiDocRow{{"bundles", "l<b≤32768>[1..16]"}}},
+	{&HoldReq{}, 4, []classiDocRow{{"bundles", "l<b≤40960>[1..16]"}}},
 	{&PendingHeads{}, 5, []classiDocRow{{"account_ids", "a<s36>[0..500]"}, {"next", `s36|""`}}},
 	{&Signer{}, 26, []classiDocRow{
 		{"realm_id", "s36"}, {"product_root_gen", "u"}, {"delegation_serial", "u≥1"}, {"restore_epoch", "u"},

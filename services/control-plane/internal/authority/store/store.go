@@ -94,6 +94,37 @@ type Store struct {
 
 var _ Authority = (*Store)(nil)
 
+// legacyRemedy is what an operator does about anchors or an installed
+// delegation that do not decode as contract v1 rev 2.
+const legacyRemedy = "An authority set up on 0.4.x must be converted: run concord-selfhost authority upgrade-contract, " +
+	"then concord-selfhost authority renew (docs/self-hosting/authority-contract-upgrade.md)"
+
+// ErrLegacyLayout is anchors, or an installed delegation, that do not decode
+// as contract v1 rev 2. Open and OpenOwner refuse anchors with it, and
+// LoadTrust an installed delegation (installedLayoutError). It is
+// ErrTrustUnusable too, so serve's start refuses it as trust. It does not try
+// to tell revision 1 from any other bytes that do not decode: the remedy it
+// names is the same, and the converter judges revision 1 itself.
+var ErrLegacyLayout error = &layoutError{what: "the anchors do not decode as contract v1 rev 2"}
+
+// layoutError is ErrLegacyLayout and its installed-row variant: each text
+// names what did not decode, then the remedy.
+type layoutError struct{ what string }
+
+func (e *layoutError) Error() string { return "authority store: " + e.what + ". " + legacyRemedy }
+
+// Unwrap makes every layoutError ErrTrustUnusable.
+func (e *layoutError) Unwrap() error { return ErrTrustUnusable }
+
+// Is makes the installed-row variant ErrLegacyLayout.
+func (e *layoutError) Is(target error) bool { return target == ErrLegacyLayout }
+
+// installedLayoutError is ErrLegacyLayout for an installed delegation row
+// whose bytes do not decode, with the decoder's reason.
+func installedLayoutError(err error) error {
+	return &layoutError{what: "an installed delegation does not decode as contract v1 rev 2: " + err.Error()}
+}
+
 // Open validates cfg. It performs no I/O: B2 calls CheckSchema before serving.
 func Open(cfg Config) (*Store, error) {
 	switch {
@@ -106,7 +137,7 @@ func Open(cfg Config) (*Store, error) {
 	}
 	a, err := ac.DecodeAnchors(cfg.Anchors)
 	if err != nil {
-		return nil, errors.New("authority store: anchors do not decode")
+		return nil, ErrLegacyLayout
 	}
 	s := &Store{db: cfg.DB, sig: cfg.Signer, anchors: a, probe: cfg.Probe, adm: cfg.Admission, hooks: cfg.Hooks,
 		log: cfg.Logger, txDL: cfg.TxDeadline, readDL: cfg.ReadDeadline, purgeBudget: PurgeBudget}

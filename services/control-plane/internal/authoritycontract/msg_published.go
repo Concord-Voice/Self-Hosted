@@ -94,12 +94,26 @@ type EKBinding struct {
 
 func (m *EKBinding) spec() (string, []field) {
 	return "ek-binding", []field{
-		{"realm_id", kS36, &m.RealmID},             // 3
-		{"account_id", kS36, &m.AccountID},         // 4
-		{"root_digest", kB(48), &m.RootDigest},     // 5
-		{"ek_generation", kU1, &m.EKGeneration},    // 6
-		{"ek_alg", kE(ekAlgs...), &m.EKAlg},        // 7
-		{"ek_public_key", kEKSPKI, &m.EKPublicKey}, // 8
+		{"realm_id", kS36, &m.RealmID},                  // 3
+		{"account_id", kS36, &m.AccountID},              // 4
+		{"root_digest", kB(48), &m.RootDigest},          // 5
+		{"ek_generation", kU1, &m.EKGeneration},         // 6
+		{"ek_alg", kE(ekAlgs...), &m.EKAlg},             // 7
+		{"ek_public_key", kBUpTo(8192), &m.EKPublicKey}, // 8
+	}
+}
+
+// EKAlgRSAOAEP4096 is v1's one ek_alg.
+const EKAlgRSAOAEP4096 = "rsa-oaep-4096-sha256"
+
+// crossCheck validates ek_public_key by ek_alg: rsa-oaep-4096-sha256 is the
+// exact 550-byte SPKI (§2.4). The enum admits no other value in v1.
+func (m *EKBinding) crossCheck() error {
+	switch m.EKAlg {
+	case EKAlgRSAOAEP4096:
+		return checkEKSPKI(m.EKPublicKey)
+	default:
+		return malformed("ek_alg")
 	}
 }
 

@@ -80,7 +80,7 @@ func OpenOwner(cfg OwnerConfig) (*Owner, error) {
 	}
 	a, err := ac.DecodeAnchors(cfg.Anchors)
 	if err != nil {
-		return nil, errors.New("authority store: anchors do not decode")
+		return nil, ErrLegacyLayout
 	}
 	o := &Owner{db: cfg.DB, sig: cfg.Signer, anchors: a, probe: cfg.Probe, log: cfg.Logger, inRecovery: cfg.InRecovery,
 		anchorBytes: bytes.Clone(cfg.Anchors), trustFile: bytes.Clone(cfg.TrustFile)} // Clone keeps nil nil

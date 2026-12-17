@@ -23,7 +23,7 @@ func (m *Bundle) spec() (string, []field) {
 		{"sig_recovery", kB(96).OrEmpty(), &m.SigRecovery},          // 7
 		{"legacy_pop_sig", kB(512).OrEmpty(), &m.LegacyPopSig},      // 8
 		{"legacy_spki", kEKSPKI.OrEmpty(), &m.LegacySPKI},           // 9
-		{"ek_binding", kBUpTo(2048).OrEmpty(), &m.EKBinding},        // 10
+		{"ek_binding", kBUpTo(12288).OrEmpty(), &m.EKBinding},       // 10
 		{"ek_binding_sig", kB(96).OrEmpty(), &m.EKBindingSig},       // 11
 		{"recovery_bind", kBUpTo(1024).OrEmpty(), &m.RecoveryBind},  // 12
 		{"recovery_bind_sig", kB(96).OrEmpty(), &m.RecoveryBindSig}, // 13
@@ -50,7 +50,7 @@ type History struct {
 func (m *History) spec() (string, []field) {
 	return "history", []field{
 		{"account_id", kS36, &m.AccountID},                         // 3
-		{"bundles", kL(kBUpTo(32768), 0, HistoryPage), &m.Bundles}, // 4
+		{"bundles", kL(kBUpTo(40960), 0, HistoryPage), &m.Bundles}, // 4
 	}
 }
 
@@ -110,7 +110,7 @@ var QueryRespFailure = []byte(`["` + Prefix + `",1,"query-resp","",[],"",[]]`)
 func (m *QueryResp) spec() (string, []field) {
 	return "query-resp", []field{
 		{"status", kBUpTo(6144).OrEmpty(), &m.Status},                         // 3
-		{"bundles", kL(kBUpTo(32768), 0, QueryRespBundles), &m.Bundles},       // 4
+		{"bundles", kL(kBUpTo(40960), 0, QueryRespBundles), &m.Bundles},       // 4
 		{"device_status", kBUpTo(2048).OrEmpty(), &m.DeviceStatus},            // 5
 		{"device_bundles", kL(kBUpTo(8192), 0, DevicePage), &m.DeviceBundles}, // 6
 	}

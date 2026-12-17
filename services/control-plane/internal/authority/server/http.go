@@ -30,8 +30,15 @@ type backend interface {
 var _ backend = (*store.Store)(nil)
 
 const (
-	// bodyCapBatch is the cap of POST /v1/legacy-population and /v1/reconcile/* (DoR:1607, 1610–1611).
+	// bodyCapBatch is the cap of POST /v1/legacy-population, /v1/reconcile/required
+	// and /v1/reconcile/hold (DoR:1607, 1610–1611). A hold-req at its layout
+	// maximum (16 bundles of 40 960 bytes, base64 in JSON) is about 874 KB.
 	bodyCapBatch = 1 << 20
+	// bodyCapImport is the cap of POST /v1/reconcile/import. An import-batch at
+	// its layout maximum is 64 items of 67 584 bytes, each written as base64
+	// (90 112 characters) plus two quotes and a comma: about 5.50 MiB. 6 MiB
+	// holds any item cap up to 73 725 bytes.
+	bodyCapImport = 6 << 20
 	// readHeaderTimeout and readTimeout are serve's http.Server
 	// ReadHeaderTimeout and ReadTimeout (DoR:1624). The http.Server must set
 	// exactly these: bodyDeadline derives its bound from them (C3).
@@ -139,7 +146,7 @@ func (s *Server) routes() []route {
 		{"GET /v1/legacy-population", "legacy-read", false, false, after(s.b.LegacyPopulation)},
 		{"GET /v1/pending-heads", "pending-heads", false, false, after(s.b.PendingHeads)},
 		{"POST /v1/reconcile/required", "reconcile-required", true, false, s.body(bodyCapBatch, nil, s.noContent(s.b.ReconcileRequired))},
-		{"POST /v1/reconcile/import", "reconcile-import", true, false, s.body(bodyCapBatch, nil, s.operator(s.b.ReconcileImport))},
+		{"POST /v1/reconcile/import", "reconcile-import", true, false, s.body(bodyCapImport, nil, s.operator(s.b.ReconcileImport))},
 		{"POST /v1/reconcile/hold", "reconcile-hold", true, false, s.body(bodyCapBatch, nil, s.operator(s.b.ReconcileHold))},
 	}
 }
