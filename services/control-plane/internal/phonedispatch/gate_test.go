@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phonedispatch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -93,4 +94,90 @@ func TestGateRolledBackAdmissionAndCanceledControl(t *testing.T) {
 	_, err = phonedispatch.OpenRevision(ctx, check)
 	require.ErrorIs(t, err, sql.ErrNoRows)
 	require.ErrorIs(t, phonedispatch.Admit(ctx, check, rev, uuid.NewString()), sql.ErrNoRows)
+}
+
+func TestGateCloseNotCommittedAndResolve(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := phonedispatch.Close(canceled, db)
+	require.ErrorIs(t, err, phonedispatch.ErrCloseNotCommitted)
+
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	rev, err := phonedispatch.OpenRevision(ctx, tx)
+	require.NoError(t, err)
+	stuck, young := uuid.NewString(), uuid.NewString()
+	require.NoError(t, phonedispatch.Admit(ctx, tx, rev, stuck))
+	require.NoError(t, phonedispatch.Admit(ctx, tx, rev, young))
+	require.NoError(t, tx.Commit())
+
+	// Resolve refuses while admission is open.
+	_, _, err = phonedispatch.Resolve(ctx, db, rev)
+	require.ErrorIs(t, err, phonedispatch.ErrGateChanged)
+
+	// Close commits, then times out waiting on both permits.
+	short, stop := context.WithTimeout(ctx, time.Second)
+	_, err = phonedispatch.Close(short, db)
+	stop()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, phonedispatch.ErrCloseNotCommitted)
+
+	_, err = db.ExecContext(ctx, `UPDATE phone_mfa_dispatch_permits
+ SET created_at = clock_timestamp() - interval '2 minutes' WHERE dispatch_id = $1`, stuck)
+	require.NoError(t, err)
+
+	// A wrong revision changes nothing.
+	_, _, err = phonedispatch.Resolve(ctx, db, rev)
+	require.ErrorIs(t, err, phonedispatch.ErrGateChanged)
+
+	state, resolved, err := phonedispatch.Resolve(ctx, db, rev+1)
+	require.NoError(t, err)
+	require.Len(t, resolved, 1)
+	require.Equal(t, stuck, resolved[0].DispatchID)
+	require.Equal(t, rev, resolved[0].Revision)
+	require.Equal(t, phonedispatch.State{Revision: rev + 1, Pending: 1}, state)
+
+	// The young permit blocks reopen until its sender finishes.
+	_, err = phonedispatch.Reopen(ctx, db, rev+1)
+	require.ErrorIs(t, err, phonedispatch.ErrGateChanged)
+	require.NoError(t, phonedispatch.Finish(ctx, db, young, rev))
+	_, err = phonedispatch.Reopen(ctx, db, rev+1)
+	require.NoError(t, err)
+}
+
+// Resolve removes nothing and reports the error when any of its statements fails.
+func TestGateResolveFailsClosedOnDatabaseErrors(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	closed, err := phonedispatch.Close(ctx, db)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO phone_mfa_dispatch_permits(dispatch_id, revision, created_at)
+ VALUES ($1, $2, clock_timestamp() - interval '5 minutes')`, uuid.NewString(), closed.Revision-1)
+	require.NoError(t, err)
+
+	hook, wrapped := stmthook.Open(t)
+	for _, fragment := range []string{
+		"FROM phone_mfa_dispatch_gate",
+		"DELETE FROM phone_mfa_dispatch_permits",
+		"SELECT count(*) FROM phone_mfa_dispatch_permits",
+	} {
+		hook.Arm([]string{fragment}, nil, stmthook.ErrInjected)
+		_, resolved, err := phonedispatch.Resolve(ctx, wrapped, closed.Revision)
+		require.ErrorIs(t, err, stmthook.ErrInjected, fragment)
+		require.Empty(t, resolved, fragment)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, err = phonedispatch.Resolve(canceled, db, closed.Revision)
+	require.ErrorIs(t, err, context.Canceled)
+
+	state, resolved, err := phonedispatch.Resolve(ctx, db, closed.Revision)
+	require.NoError(t, err)
+	require.Len(t, resolved, 1, "every failed attempt rolled back")
+	require.Zero(t, state.Pending)
 }
