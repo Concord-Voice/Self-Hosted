@@ -188,10 +188,17 @@ type resetRaceResult struct {
 }
 
 // runResetDuringDistribution: the distribution sends V (who holds the key) and
-// W, and stalls on W's identity-key lock. While it is stalled, V resets its key
-// and its client asks for the channel key, which reports pending and enrolls V.
-// Whatever order the distribution handled V in, V must end with a key or a
-// pending request: never with neither after being told pending.
+// W, each with the identity-key version it was wrapped against, and stalls on
+// W's identity-key lock. While it is stalled, V resets its key and its client
+// asks for the channel key, which reports pending and enrolls V. V must end
+// with a key or a pending request: never with neither after being told pending.
+//
+// Every recipient is guarded now, and the guard locks the recipients' key rows
+// FOR SHARE in user_id order. If V sorted first, the distribution would already
+// hold V's row and V's reset would queue behind it, so the reset could never
+// land mid-distribution. W is therefore always the lower id: the distribution
+// stalls on W before it reaches V, V's reset commits during the stall, and the
+// guard then reads V's new version and skips V's stale wrap.
 func runResetDuringDistribution(t *testing.T, ts *testhelpers.TestServer, i int, seedRedundant bool) resetRaceResult {
 	t.Helper()
 	tag := fmt.Sprintf("%d%v", i, seedRedundant)
@@ -200,6 +207,9 @@ func runResetDuringDistribution(t *testing.T, ts *testhelpers.TestServer, i int,
 	channelID := createEncryptedChannel(t, ts, owner, serverID, "cr-"+tag)
 	v := ts.CreateTestUser(t, "crv"+tag)
 	w := ts.CreateTestUser(t, "crw"+tag)
+	if v.ID < w.ID { // canonical lowercase UUIDs sort as PostgreSQL orders uuid
+		v, w = w, v
+	}
 	ts.AddMemberToServer(t, serverID, v.ID, roleMember)
 	ts.AddMemberToServer(t, serverID, w.ID, roleMember)
 	seedChannelKey(t, ts, channelID, v.ID, 1)
@@ -220,7 +230,7 @@ func runResetDuringDistribution(t *testing.T, ts *testhelpers.TestServer, i int,
 		defer close(distDone)
 		distW = distributePost(t, ts, owner.AccessToken, channelID,
 			map[string]string{v.ID: testhelpers.ValidCiphertext(), w.ID: testhelpers.ValidCiphertext()},
-			map[string]int{w.ID: 3})
+			map[string]int{v.ID: 1, w.ID: 3})
 	}()
 	require.True(t, waitForLockWaiters(t, ts.DB, "%FROM public_keys%FOR SHARE%", 1, distDone), "the distribution never stalled on W")
 
@@ -264,11 +274,15 @@ func TestDistribution_CleanupKeepsNeededPendingRequest(t *testing.T) {
 				require.True(t, r.getPending, "V's fetch after its reset reports pending")
 				require.True(t, r.keys > 0 || r.pending > 0,
 					"run %d: V was told pending but ends with no key and no pending request", i)
+				require.Zero(t, r.keys, "run %d: V's wrap was made against the key V replaced", i)
 			}
 		})
 	}
 	t.Run("key reset commits during the cleanup DELETE", func(t *testing.T) {
-		resetDuringCleanup(t, ts)
+		resetDuringCleanup(t, ts, false)
+	})
+	t.Run("key purge commits during the cleanup DELETE", func(t *testing.T) {
+		resetDuringCleanup(t, ts, true)
 	})
 	t.Run("rotation commits around the distribution's cleanup", func(t *testing.T) {
 		rotationDuringCleanup(t, ts)
@@ -279,13 +293,21 @@ func TestDistribution_CleanupKeepsNeededPendingRequest(t *testing.T) {
 // cleanup DELETE is held on V's pending-row lock after it has checked V's key.
 // V's key reset then runs. If that check takes no lock, the reset commits, V's
 // fetch reports pending and finds the row already there, and the cleanup then
-// deletes it: V ends with no key and no request. With FOR SHARE on V's key row
-// the reset waits for the distribution, and V's fetch after it enrolls V.
-func resetDuringCleanup(t *testing.T, ts *testhelpers.TestServer) {
-	owner := ts.CreateTestUser(t, "crdelowner")
-	serverID := ts.CreateTestServer(t, owner.ID, "cr delete server")
-	channelID := createEncryptedChannel(t, ts, owner, serverID, "cr-delete")
-	v := ts.CreateTestUser(t, "crdelv")
+// deletes it: V ends with no key and no request. The distribution's locks on
+// V's rows (now the guard's FOR SHARE on V's identity key, taken first) make
+// the reset wait for the distribution, and V's fetch after it enrolls V.
+//
+// The guard's lock is taken before the key check, so a full reset never
+// reaches V's key row. purgeOnly removes V's wrapped key and leaves V's
+// identity key alone, so the guard does not stand in the way and the purge
+// queues on the key row itself: that variant keeps the key check's own lock
+// under test.
+func resetDuringCleanup(t *testing.T, ts *testhelpers.TestServer, purgeOnly bool) {
+	tag := fmt.Sprintf("%v", purgeOnly)
+	owner := ts.CreateTestUser(t, "crdelowner"+tag)
+	serverID := ts.CreateTestServer(t, owner.ID, "cr delete server "+tag)
+	channelID := createEncryptedChannel(t, ts, owner, serverID, "cr-delete-"+tag)
+	v := ts.CreateTestUser(t, "crdelv"+tag)
 	ts.AddMemberToServer(t, serverID, v.ID, roleMember)
 	seedChannelKey(t, ts, channelID, v.ID, 1)
 	seedPendingChannelRequest(t, ts, channelID, v.ID)
@@ -300,32 +322,35 @@ func resetDuringCleanup(t *testing.T, ts *testhelpers.TestServer) {
 	distDone, resetDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(distDone)
-		distW = distributePost(t, ts, owner.AccessToken, channelID, map[string]string{v.ID: testhelpers.ValidCiphertext()}, nil)
+		distW = distributePost(t, ts, owner.AccessToken, channelID, map[string]string{v.ID: testhelpers.ValidCiphertext()}, map[string]int{v.ID: 1})
 	}()
 	require.True(t, waitForLockWaiters(t, ts.DB, "%DELETE FROM pending_key_requests%", 1, distDone), "the cleanup never waited on V's row")
 
 	var resetErr error
 	go func() {
 		defer close(resetDone)
+		if purgeOnly {
+			_, resetErr = ts.DB.Exec(`DELETE FROM channel_keys WHERE channel_id = $1 AND user_id = $2`, channelID, v.ID)
+			return
+		}
 		resetErr = resetIdentityKeyTx(ts.DB, v.ID)
 	}()
-	fetch := func() *httptest.ResponseRecorder {
-		return ts.DoRequest("GET", pathE2EEKeys+channelID, nil, testhelpers.AuthHeaders(v.AccessToken))
+	waitsAt, waitsFor := "%UPDATE public_keys%", "the key reset waits for the distribution's freshness guard"
+	if purgeOnly {
+		waitsAt, waitsFor = "%DELETE FROM channel_keys%", "the key purge waits for the distribution's key check"
 	}
-	var getW *httptest.ResponseRecorder
-	if waitForLockWaiters(t, ts.DB, "%DELETE FROM channel_keys%", 1, resetDone) {
-		// The reset queues on V's key row until the distribution commits.
-		require.NoError(t, lockTx.Rollback())
-		<-distDone
-		<-resetDone
-		getW = fetch()
-	} else {
-		// The reset committed while the cleanup waited; V's client fetches now.
-		<-resetDone
-		getW = fetch()
-		require.NoError(t, lockTx.Rollback())
-		<-distDone
-	}
+	// The freshness guard holds V's public_keys row FOR SHARE until the
+	// distribution commits, so the reset queues at its first statement, ahead
+	// of the key-row lock this case was written for. (Before every recipient
+	// carried a version, V was unguarded and the reset could also commit while
+	// the cleanup waited; that order is no longer reachable.) Holding V's
+	// pending row any longer would only run the distribution into its own
+	// lock_timeout and a 503.
+	require.True(t, waitForLockWaiters(t, ts.DB, waitsAt, 1, resetDone), waitsFor)
+	require.NoError(t, lockTx.Rollback())
+	<-distDone
+	<-resetDone
+	getW := ts.DoRequest("GET", pathE2EEKeys+channelID, nil, testhelpers.AuthHeaders(v.AccessToken))
 
 	require.NoError(t, resetErr)
 	require.Equal(t, http.StatusOK, distW.Code, distW.Body.String())
@@ -362,7 +387,7 @@ func TestDistribution_DMCleanupKeepsNeededPendingRequest(t *testing.T) {
 	go func() {
 		defer close(distDone)
 		distW = distributePost(t, ts, actor.AccessToken, convID,
-			map[string]string{recipient: testhelpers.ValidCiphertext()}, nil)
+			map[string]string{recipient: testhelpers.ValidCiphertext()}, map[string]int{recipient: 1})
 	}()
 	require.True(t, waitForLockWaiters(t, ts.DB, "%DELETE FROM dm_pending_key_requests%", 1, distDone),
 		"distribution never reached pending cleanup")
@@ -383,18 +408,19 @@ func TestDistribution_DMCleanupKeepsNeededPendingRequest(t *testing.T) {
 	fetch := func() *httptest.ResponseRecorder {
 		return ts.DoRequest("GET", pathE2EEKeys+convID, nil, testhelpers.AuthHeaders(recipientUser.AccessToken))
 	}
-	var getW *httptest.ResponseRecorder
-	if waitForLockWaiters(t, ts.DB, "%DELETE FROM dm_channel_keys%", 1, resetDone) {
-		require.NoError(t, lockTx.Rollback())
-		waitDone(distDone, "distribution")
-		waitDone(resetDone, "key reset")
-		getW = fetch()
-	} else {
-		waitDone(resetDone, "key reset")
-		getW = fetch()
-		require.NoError(t, lockTx.Rollback())
-		waitDone(distDone, "distribution")
-	}
+	// The distribution's freshness guard holds the recipient's public_keys row
+	// FOR SHARE until it commits, so the reset always queues at its first
+	// statement and commits after the distribution. (Before every recipient
+	// carried a version, an unversioned recipient was not guarded and the reset
+	// could also commit first; that order is no longer reachable.) Holding the
+	// pending-row lock any longer would only run the distribution into its own
+	// lock_timeout and a 503.
+	require.True(t, waitForLockWaiters(t, ts.DB, "%UPDATE public_keys%", 1, resetDone),
+		"the key reset waits for the distribution's freshness guard")
+	require.NoError(t, lockTx.Rollback())
+	waitDone(distDone, "distribution")
+	waitDone(resetDone, "key reset")
+	getW := fetch()
 
 	require.NoError(t, resetErr)
 	require.Equal(t, http.StatusOK, distW.Code, distW.Body.String())
