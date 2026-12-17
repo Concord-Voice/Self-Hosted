@@ -75,6 +75,8 @@ THIS_REPO = "concord-voice/self-hosted"
 # supercorp-ai: the SuperCI route workflow (.github/workflows/route.yml), which picks
 # self-hosted or GitHub-hosted runners per job; it runs with `permissions: {}`.
 THIRD_PARTY_OWNERS = {"actions", "google", "supercorp-ai"}
+# The one reusable workflow allowed from supercorp-ai.
+SUPERCI_ROUTE = ("supercorp-ai/superci", "/.github/workflows/route.yml")
 UPSTREAM = "https://github.com/"
 WORKFLOW_PATH = re.compile(r"^/\.github/workflows/[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml$", re.ASCII)
 LOCAL_WORKFLOW = re.compile(r"\./(\.github/workflows/[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml)", re.ASCII)
@@ -354,9 +356,13 @@ def permission_problems(repo, sha, path, grant, walk, level=2, chain=()):
         elif pinned.group("repo").lower() != THIS_REPO:
             # Another repository's workflow cannot be read here, so its own
             # permissions and nesting are not checked.
-            if pinned.group("repo").split("/")[0].lower() not in THIRD_PARTY_OWNERS:
+            owner = pinned.group("repo").split("/")[0].lower()
+            if owner not in THIRD_PARTY_OWNERS:
                 found.append(f"calls `{nested}` from `{path}`, from an owner this check does not allow "
                              f"(THIRD_PARTY_OWNERS in verify-required-build-pins.py)")
+            elif owner == "supercorp-ai" and (pinned.group("repo").lower(), pinned.group("path")) != SUPERCI_ROUTE:
+                found.append(f"calls `{nested}` from `{path}`; the only supercorp-ai workflow allowed is "
+                             f"{''.join(SUPERCI_ROUTE)}")
             walk.external.add(nested)
         elif not WORKFLOW_PATH.match(pinned.group("path") or ""):
             found.append(f"calls `{nested}` from `{path}`, which is not a workflow file directly under .github/workflows")
@@ -533,6 +539,20 @@ def violations(text, repo, main_ref, base_text=""):
         previous = base.get(path, set())
         if previous and not any(is_ancestor(repo, older, sha) for older in previous):
             found.append(f"`{value}` moves back from the base's pin {', '.join(sorted(previous))}")
+    # A nested call into another repository is held to the rule a direct pin is: its
+    # commit must be on a branch or tag upstream, since GitHub resolves a fork's
+    # commits under the parent's name. Every one is fetched, changed or not.
+    for value in sorted(walk.external):
+        nested = PINNED.fullmatch(value)
+        if not nested or nested.group("repo").split("/")[0].lower() not in THIRD_PARTY_OWNERS:
+            continue
+        reached = upstream_has(nested.group("repo"), nested.group("sha"), upstream)
+        if reached is None:
+            found.append(f"nested call `{value}` cannot be checked, since github.com/{nested.group('repo')} "
+                         f"could not be fetched")
+        elif not reached:
+            found.append(f"nested call `{value}` is on no branch or tag of github.com/{nested.group('repo')} "
+                         f"(GitHub also resolves a fork's commits under that name)")
     if internal == 0:
         found.append("no pin to this repository was found")
     called = len({key[:2] for key in walk.memo}) + len(walk.external)

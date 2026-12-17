@@ -124,6 +124,18 @@ class VerifyRequiredBuildPins(unittest.TestCase):
         git(upstream, "commit", "-q", "--allow-empty", "-m", "fork")
         cls.fork = git(upstream, "rev-parse", "HEAD")
         git(upstream, "switch", "-q", "main")
+        # Reusable workflows from other repositories, likewise: `main` is on a branch,
+        # `fork` is held by the server but on no branch or tag.
+        cls.nested = {}
+        for name in ("google/osv-scanner-action", "supercorp-ai/superci"):
+            other = os.path.join(cls.tmp.name, "upstreams", *name.split("/"))
+            subprocess.run(["git", "init", "-q", "-b", "main", other], env=ENV, check=True)
+            git(other, "commit", "-q", "--allow-empty", "-m", "on main")
+            main_sha = git(other, "rev-parse", "HEAD")
+            git(other, "switch", "-q", "--detach")
+            git(other, "commit", "-q", "--allow-empty", "-m", "fork")
+            cls.nested[name] = (main_sha, git(other, "rev-parse", "HEAD"))
+            git(other, "switch", "-q", "main")
         cls.env = {**ENV, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_VALUE_0": "https://github.com/",
                    "GIT_CONFIG_KEY_0": f"url.file://{cls.tmp.name}/upstreams/.insteadOf"}
         git(cls.repo, "commit", "-q", "--allow-empty", "-m", "before the workflows existed")
@@ -150,8 +162,16 @@ class VerifyRequiredBuildPins(unittest.TestCase):
             "nest_branch.yml": calls(f"{OURS}/pr-ci.yml@{cls.branch_only}"),
             "nest_mutable.yml": calls(f"{OURS}/pr-ci.yml@main"),
             "nest_stranger.yml": calls(f"someone/repo/.github/workflows/x.yml@{'0' * 40}"),
-            "nest_google.yml": calls(f"google/osv-scanner-action/.github/workflows/x.yml@{'a' * 40}"),
-            "nest_superci.yml": calls(f"supercorp-ai/superci/.github/workflows/route.yml@{'b' * 40}"),
+            "nest_google.yml": calls(
+                f"google/osv-scanner-action/.github/workflows/x.yml@{cls.nested['google/osv-scanner-action'][0]}"),
+            "nest_superci.yml": calls(
+                f"supercorp-ai/superci/.github/workflows/route.yml@{cls.nested['supercorp-ai/superci'][0]}"),
+            # Codex security review: a fork-only commit under the parent's name, and
+            # any supercorp-ai workflow but the route.
+            "nest_superci_fork.yml": calls(
+                f"supercorp-ai/superci/.github/workflows/route.yml@{cls.nested['supercorp-ai/superci'][1]}"),
+            "nest_superci_other.yml": calls(
+                f"supercorp-ai/superci/.github/workflows/other.yml@{cls.nested['supercorp-ai/superci'][0]}"),
             "nest_superci_mutable.yml": calls("supercorp-ai/superci/.github/workflows/route.yml@v0"),
             "nest_path.yml": calls(f"{OURS}/sub/leaf.yml@{cls.later}"),
             "nest_contract.yml": calls("./.github/workflows/contract.yml"),
@@ -435,6 +455,8 @@ class VerifyRequiredBuildPins(unittest.TestCase):
             ("nest_mutable.yml", "neither a local workflow nor pinned"),
             ("nest_stranger.yml", "an owner this check does not allow"),
             ("nest_superci_mutable.yml", "neither a local workflow nor pinned"),
+            ("nest_superci_fork.yml", "is on no branch or tag of github.com/supercorp-ai/superci"),
+            ("nest_superci_other.yml", "the only supercorp-ai workflow allowed is"),
             ("wide.yml", "51 unique reusable workflows"),
             ("wide_ext.yml", "51 unique reusable workflows"),
             ("nest_path.yml", "not a workflow file directly under .github/workflows"),
