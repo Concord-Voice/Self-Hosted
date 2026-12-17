@@ -100,7 +100,7 @@ func TestDeleteAccount_ConcurrentDMClaim_NoDeadlock(t *testing.T) {
 					wrapped[u.ID] = "wrapped-" + u.ID + "-v2"
 				}
 				return ts.DoRequest(http.MethodPost, "/api/v1/e2ee/keys/"+convID,
-					map[string]interface{}{"wrapped_keys": wrapped, "key_version": 2},
+					ts.WithWrappedKeyVersions(t, map[string]interface{}{"wrapped_keys": wrapped, "key_version": 2}),
 					testhelpers.AuthHeaders(owner.AccessToken)).Code
 			}
 			var eraseCode, claimCode int

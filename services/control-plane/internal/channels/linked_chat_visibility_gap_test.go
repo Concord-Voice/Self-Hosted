@@ -30,12 +30,12 @@ func TestLinkedVoiceChat_FollowsVoiceVisibility(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, hidden.ID, roleMember)
 	ts.AddMemberToServer(t, serverID, control.ID, roleMember)
 
-	w := ts.DoRequest(http.MethodPost, pathChannels, map[string]interface{}{
+	w := ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID:    serverID,
 		"name":         "private-voice",
 		"type":         "voice",
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
 	var created struct {
 		Channel struct {

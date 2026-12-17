@@ -174,6 +174,7 @@ func newBudgetFixture(t *testing.T) budgetFixture {
 	_, err = db.Exec(`INSERT INTO dm_channel_keys (conversation_id, user_id, wrapped_key, key_version)
 		VALUES ($1, $2, 'w', 1), ($1, $3, 'w', 1)`, conv, owner, member)
 	require.NoError(t, err)
+	seedPublicKeys(t, db, owner, member)
 	return budgetFixture{h: &Handler{db: db, log: logger.New("test")}, db: db, conv: conv, owner: owner, member: member}
 }
 
@@ -204,7 +205,7 @@ func TestDistributeDMKeys_ZeroValueReservationFailsClosed(t *testing.T) {
 	f := newBudgetFixture(t)
 	two := 2
 	_, err := f.h.distributeDMKeys(context.Background(), f.owner, "", f.conv,
-		f.wraps(f.owner, f.member), nil, dmRotationRequest{explicitVersion: &two})
+		f.wraps(f.owner, f.member), versionsAt(1, f.owner, f.member), dmRotationRequest{explicitVersion: &two})
 	require.ErrorIs(t, err, errDMRotationBudgetUnavailable)
 	assert.Equal(t, []int{1}, f.versions(t, f.owner))
 	var ledger int
@@ -222,9 +223,9 @@ func TestDMRotationBudget_UnfencedFailsClosedOnRedisFault(t *testing.T) {
 	ctx := context.Background()
 	two, one := 2, 1
 
-	_, err := f.h.distributeDMKeys(ctx, f.owner, "", f.conv, f.wraps(f.owner, f.member), nil, dmRotationRequest{explicitVersion: &two, budget: unavailable})
+	_, err := f.h.distributeDMKeys(ctx, f.owner, "", f.conv, f.wraps(f.owner, f.member), versionsAt(1, f.owner, f.member), dmRotationRequest{explicitVersion: &two, budget: unavailable})
 	require.ErrorIs(t, err, errDMRotationBudgetUnavailable)
-	_, err = f.h.distributeDMKeys(ctx, f.owner, "", f.conv, f.wraps(f.owner, f.member), nil, dmRotationRequest{explicitVersion: &two, budget: exhausted})
+	_, err = f.h.distributeDMKeys(ctx, f.owner, "", f.conv, f.wraps(f.owner, f.member), versionsAt(1, f.owner, f.member), dmRotationRequest{explicitVersion: &two, budget: exhausted})
 	var exhaustedErr *dmRotationBudgetExhaustedError
 	require.ErrorAs(t, err, &exhaustedErr)
 	assert.Equal(t, time.Hour, exhaustedErr.retryAfter)
@@ -232,9 +233,10 @@ func TestDMRotationBudget_UnfencedFailsClosedOnRedisFault(t *testing.T) {
 
 	// A current-epoch rewrap for a participant without a wrap.
 	late := dbtest.CreateUser(t, f.db).String()
+	seedPublicKeys(t, f.db, late)
 	_, err = f.db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2)`, f.conv, late)
 	require.NoError(t, err)
-	outcome, err := f.h.distributeDMKeys(ctx, f.member, "", f.conv, f.wraps(late), nil, dmRotationRequest{explicitVersion: &one, budget: unavailable})
+	outcome, err := f.h.distributeDMKeys(ctx, f.member, "", f.conv, f.wraps(late), versionsAt(1, late), dmRotationRequest{explicitVersion: &one, budget: unavailable})
 	require.NoError(t, err)
 	assert.False(t, outcome.unfencedRotation)
 	assert.Equal(t, []int{1}, f.versions(t, late))
@@ -243,7 +245,7 @@ func TestDMRotationBudget_UnfencedFailsClosedOnRedisFault(t *testing.T) {
 	_, err = f.db.Exec(`INSERT INTO dm_key_revocations (conversation_id, revoked_epoch, successor_epoch, reason)
 		VALUES ($1, 1, 2, 'scheduled_rotation')`, f.conv)
 	require.NoError(t, err)
-	outcome, err = f.h.distributeDMKeys(ctx, f.member, "", f.conv, f.wraps(f.owner, f.member, late), nil, dmRotationRequest{explicitVersion: &two, budget: unavailable})
+	outcome, err = f.h.distributeDMKeys(ctx, f.member, "", f.conv, f.wraps(f.owner, f.member, late), versionsAt(1, f.owner, f.member, late), dmRotationRequest{explicitVersion: &two, budget: unavailable})
 	require.NoError(t, err)
 	assert.False(t, outcome.unfencedRotation)
 	assert.Equal(t, []int{1, 2}, f.versions(t, f.member))

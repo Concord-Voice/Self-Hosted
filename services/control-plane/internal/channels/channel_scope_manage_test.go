@@ -526,10 +526,10 @@ func TestServerScopeChannelRoutes_ChannelBit3AllowRefused(t *testing.T) {
 		name, method, path string
 		body               any
 	}{
-		{"create channel", http.MethodPost, pathChannels, map[string]any{
+		{"create channel", http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 			"server_id": f.serverID, "name": "scope-new", "type": "text",
 			"wrapped_keys": map[string]string{f.allowOnly.ID: testhelpers.ValidCiphertext()},
-		}},
+		})},
 		{"reorder channels", http.MethodPut, reorderPath(f.serverID), map[string]any{
 			"channels": []map[string]any{{"channel_id": f.channelID, "position": 99}},
 		}},

@@ -117,7 +117,7 @@ func TestDistribution_ConcurrentHonestDistributionsSucceed(t *testing.T) {
 			defer wg.Done()
 			<-start
 			s := time.Now()
-			results[i] = distributePost(ts, hs[i].AccessToken, channelID, wrapped, versions)
+			results[i] = distributePost(t, ts, hs[i].AccessToken, channelID, wrapped, versions)
 			took[i] = time.Since(s)
 		}()
 	}
@@ -142,10 +142,10 @@ func TestDistribution_ConcurrentHonestDistributionsSucceed(t *testing.T) {
 // createEncryptedChannel creates a text channel in serverID whose key owner holds.
 func createEncryptedChannel(t *testing.T, ts *testhelpers.TestServer, owner testhelpers.TestUser, serverID, name string) string {
 	t.Helper()
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID, "name": name, "type": "text",
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
@@ -218,7 +218,7 @@ func runResetDuringDistribution(t *testing.T, ts *testhelpers.TestServer, i int,
 	distDone, getDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(distDone)
-		distW = distributePost(ts, owner.AccessToken, channelID,
+		distW = distributePost(t, ts, owner.AccessToken, channelID,
 			map[string]string{v.ID: testhelpers.ValidCiphertext(), w.ID: testhelpers.ValidCiphertext()},
 			map[string]int{w.ID: 3})
 	}()
@@ -300,7 +300,7 @@ func resetDuringCleanup(t *testing.T, ts *testhelpers.TestServer) {
 	distDone, resetDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(distDone)
-		distW = distributePost(ts, owner.AccessToken, channelID, map[string]string{v.ID: testhelpers.ValidCiphertext()}, nil)
+		distW = distributePost(t, ts, owner.AccessToken, channelID, map[string]string{v.ID: testhelpers.ValidCiphertext()}, nil)
 	}()
 	require.True(t, waitForLockWaiters(t, ts.DB, "%DELETE FROM pending_key_requests%", 1, distDone), "the cleanup never waited on V's row")
 
@@ -361,7 +361,7 @@ func TestDistribution_DMCleanupKeepsNeededPendingRequest(t *testing.T) {
 	distDone, resetDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(distDone)
-		distW = distributePost(ts, actor.AccessToken, convID,
+		distW = distributePost(t, ts, actor.AccessToken, convID,
 			map[string]string{recipient: testhelpers.ValidCiphertext()}, nil)
 	}()
 	require.True(t, waitForLockWaiters(t, ts.DB, "%DELETE FROM dm_pending_key_requests%", 1, distDone),
@@ -432,7 +432,7 @@ func rotationDuringCleanup(t *testing.T, ts *testhelpers.TestServer) {
 	distDone, rotDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(distDone)
-		distW = distributePost(ts, owner.AccessToken, channelID, map[string]string{v.ID: testhelpers.ValidCiphertext()}, nil)
+		distW = distributePost(t, ts, owner.AccessToken, channelID, map[string]string{v.ID: testhelpers.ValidCiphertext()}, nil)
 	}()
 	require.True(t, waitForLockWaiters(t, ts.DB, "%DELETE FROM pending_key_requests%", 1, distDone), "the cleanup never waited on V's row")
 
@@ -445,11 +445,11 @@ func rotationDuringCleanup(t *testing.T, ts *testhelpers.TestServer) {
 			) VALUES ($1, 1, 2, 'member_removal', $2, FALSE)`, channelID, owner.ID); rotErr != nil {
 			return
 		}
-		rotW = ts.DoRequest("POST", pathE2EEKeys+channelID, map[string]interface{}{
+		rotW = ts.DoRequest("POST", pathE2EEKeys+channelID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
 			"key_version":  2,
 			keyFingerprint: rotationFingerprint,
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 	}()
 	// Old shape: the rotation commits while the cleanup waits. New shape: the
 	// rotation queues on the channel lock the distribution still holds.
@@ -525,7 +525,7 @@ func postOverServerWithWriteTimeout(t *testing.T, ts *testhelpers.TestServer, to
 	srv.Start()
 	defer srv.Close()
 
-	payload, err := json.Marshal(map[string]interface{}{keyWrappedKeys: wrapped})
+	payload, err := json.Marshal(ts.WithWrappedKeyVersions(t, map[string]interface{}{keyWrappedKeys: wrapped}))
 	require.NoError(t, err)
 	req, err := http.NewRequest(http.MethodPost, srv.URL+pathE2EEKeys+channelID, bytes.NewReader(payload))
 	require.NoError(t, err)

@@ -116,14 +116,14 @@ func TestCreateChannelEdgeCases(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, admin.ID, "admin")
 
 	t.Run("RejectsBodyOver512KiB", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyServerID: serverID,
 			"name":      "oversized-channel",
 			"type":      "text",
 			keyWrappedKeys: map[string]string{
 				user.ID: strings.Repeat("x", 512*1024),
 			},
-		}, testhelpers.AuthHeaders(user.AccessToken))
+		}), testhelpers.AuthHeaders(user.AccessToken))
 		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 		assert.Contains(t, w.Body.String(), "Request body too large")
 	})
@@ -172,12 +172,12 @@ func TestCreateChannelEdgeCases(t *testing.T) {
 		const channelName = "too-many-key-wraps"
 
 		withRenamedTable(t, ts, "server_members", func() {
-			w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+			w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 				keyServerID:    serverID,
 				"name":         channelName,
 				"type":         "text",
 				keyWrappedKeys: wrappedKeys,
-			}, testhelpers.AuthHeaders(admin.AccessToken))
+			}), testhelpers.AuthHeaders(admin.AccessToken))
 			assert.Equal(t, http.StatusBadRequest, w.Code)
 			assert.Contains(t, w.Body.String(), "Too many wrapped keys")
 		})
@@ -258,14 +258,14 @@ func TestCreateChannelEdgeCases(t *testing.T) {
 	require.EqualValues(t, 1, deleted, "rate-limit key format drifted; update this test's key")
 
 	t.Run("VoiceCreatesLinkedText", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyServerID: serverID,
 			"name":      "voice-room",
 			"type":      "voice",
 			keyWrappedKeys: map[string]string{
 				user.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(user.AccessToken))
+		}), testhelpers.AuthHeaders(user.AccessToken))
 		assert.Equal(t, http.StatusCreated, w.Code)
 
 		var body map[string]interface{}
@@ -289,7 +289,7 @@ func TestCreateChannelEdgeCases(t *testing.T) {
 		testhelpers.ParseJSON(t, w, &groupBody)
 		groupID := testhelpers.JSONField[string](t, testhelpers.JSONField[map[string]interface{}](t, groupBody, "channel_group"), "id")
 
-		w = ts.DoRequest("POST", pathChannels, map[string]interface{}{
+		w = ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyServerID: serverID,
 			"name":      "grouped-channel",
 			"type":      "text",
@@ -297,7 +297,7 @@ func TestCreateChannelEdgeCases(t *testing.T) {
 			keyWrappedKeys: map[string]string{
 				user.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(user.AccessToken))
+		}), testhelpers.AuthHeaders(user.AccessToken))
 		assert.Equal(t, http.StatusCreated, w.Code)
 
 		var body map[string]interface{}
@@ -307,14 +307,14 @@ func TestCreateChannelEdgeCases(t *testing.T) {
 	})
 
 	t.Run("BulletinType", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyServerID: serverID,
 			"name":      "announcements",
 			"type":      "bulletin",
 			keyWrappedKeys: map[string]string{
 				user.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(user.AccessToken))
+		}), testhelpers.AuthHeaders(user.AccessToken))
 		assert.Equal(t, http.StatusCreated, w.Code)
 
 		var body map[string]interface{}
@@ -324,7 +324,7 @@ func TestCreateChannelEdgeCases(t *testing.T) {
 	})
 
 	t.Run("WithEmoji", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyServerID: serverID,
 			"name":      "emoji-channel",
 			"type":      "text",
@@ -332,7 +332,7 @@ func TestCreateChannelEdgeCases(t *testing.T) {
 			keyWrappedKeys: map[string]string{
 				user.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(user.AccessToken))
+		}), testhelpers.AuthHeaders(user.AccessToken))
 		assert.Equal(t, http.StatusCreated, w.Code)
 
 		var body map[string]interface{}
@@ -352,14 +352,14 @@ func TestCreateChannelPermissions(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 
 	t.Run("AdminCanCreate", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyServerID: serverID,
 			"name":      "admin-channel",
 			"type":      "text",
 			keyWrappedKeys: map[string]string{
 				admin.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(admin.AccessToken))
+		}), testhelpers.AuthHeaders(admin.AccessToken))
 		assert.Equal(t, http.StatusCreated, w.Code)
 	})
 
@@ -451,14 +451,14 @@ func TestUpdateChannelEdgeCases(t *testing.T) {
 
 	t.Run("ValidAudioQualityTier", func(t *testing.T) {
 		// Create voice channel
-		w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyServerID: serverID,
 			"name":      "voice-aqt",
 			"type":      "voice",
 			keyWrappedKeys: map[string]string{
 				user.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(user.AccessToken))
+		}), testhelpers.AuthHeaders(user.AccessToken))
 		require.Equal(t, http.StatusCreated, w.Code)
 		var createBody map[string]interface{}
 		testhelpers.ParseJSON(t, w, &createBody)
@@ -756,11 +756,11 @@ func TestDistributeChannelKeysEdgeCases(t *testing.T) {
 	ts, owner, serverID, channelID := setupEncryptedChannel(t)
 
 	t.Run("RejectsBodyOver512KiB", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
 				owner.ID: strings.Repeat("x", 512*1024),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 		assert.Contains(t, w.Body.String(), "Request body too large")
 	})
@@ -824,20 +824,20 @@ func TestDistributeChannelKeysEdgeCases(t *testing.T) {
 		}
 
 		withRenamedTable(t, ts, "channels", func() {
-			w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+			w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 				keyWrappedKeys: wrappedKeys,
-			}, testhelpers.AuthHeaders(owner.AccessToken))
+			}), testhelpers.AuthHeaders(owner.AccessToken))
 			assert.Equal(t, http.StatusBadRequest, w.Code)
 			assert.Contains(t, w.Body.String(), "Too many wrapped keys")
 		})
 	})
 
 	t.Run("InvalidChannelID", func(t *testing.T) {
-		w := ts.DoRequest("POST", "/api/v1/channels/not-a-uuid/keys", map[string]interface{}{
+		w := ts.DoRequest("POST", "/api/v1/channels/not-a-uuid/keys", ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		assert.Equal(t, http.StatusBadRequest, w.Code)
 	})
 
@@ -851,11 +851,11 @@ func TestDistributeChannelKeysEdgeCases(t *testing.T) {
 		newMember := ts.CreateTestUser(t, "dknoown")
 		ts.AddMemberToServer(t, serverID, newMember.ID, roleMember)
 
-		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(newMember.AccessToken))
+		}), testhelpers.AuthHeaders(newMember.AccessToken))
 		assert.Equal(t, http.StatusForbidden, w.Code)
 	})
 
@@ -863,12 +863,12 @@ func TestDistributeChannelKeysEdgeCases(t *testing.T) {
 		newMember := ts.CreateTestUser(t, "dkexpver")
 		ts.AddMemberToServer(t, serverID, newMember.ID, roleMember)
 
-		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
 				newMember.ID: testhelpers.ValidCiphertext(),
 			},
 			"key_version": 1,
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		assert.Equal(t, http.StatusOK, w.Code)
 
 		var body map[string]interface{}
@@ -1843,11 +1843,11 @@ func TestDistributeUnifiedKeysAllPaths(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, newMember.ID, roleMember)
 
 	t.Run("ChannelSuccess", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathE2EEKeys+channelID, map[string]interface{}{
+		w := ts.DoRequest("POST", pathE2EEKeys+channelID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
 				newMember.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		assert.Equal(t, http.StatusOK, w.Code)
 
 		var body map[string]interface{}
@@ -1856,20 +1856,20 @@ func TestDistributeUnifiedKeysAllPaths(t *testing.T) {
 	})
 
 	t.Run("InvalidContextID", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathE2EEKeys+notAUUID, map[string]interface{}{
+		w := ts.DoRequest("POST", pathE2EEKeys+notAUUID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		assert.Equal(t, http.StatusBadRequest, w.Code)
 	})
 
 	t.Run("NotFound", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathE2EEKeysZero, map[string]interface{}{
+		w := ts.DoRequest("POST", pathE2EEKeysZero, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		assert.Equal(t, http.StatusNotFound, w.Code)
 	})
 }
@@ -1882,11 +1882,11 @@ func TestDistributeUnifiedKeysDM(t *testing.T) {
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
 	t.Run("Success", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+		w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
 				user2.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(user1.AccessToken))
+		}), testhelpers.AuthHeaders(user1.AccessToken))
 		assert.Equal(t, http.StatusOK, w.Code)
 
 		var body map[string]interface{}
@@ -1896,11 +1896,11 @@ func TestDistributeUnifiedKeysDM(t *testing.T) {
 	})
 
 	t.Run("RejectsBodyOver16KiB", func(t *testing.T) {
-		w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+		w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
 				user2.ID: strings.Repeat("x", 16*1024),
 			},
-		}, testhelpers.AuthHeaders(user1.AccessToken))
+		}), testhelpers.AuthHeaders(user1.AccessToken))
 		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 		assert.Contains(t, w.Body.String(), "Request body too large")
 	})
@@ -1964,9 +1964,9 @@ func TestDistributeUnifiedKeysDM(t *testing.T) {
 		}
 
 		withRenamedTable(t, ts, "dm_channel_keys", func() {
-			w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+			w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 				keyWrappedKeys: wrappedKeys,
-			}, testhelpers.AuthHeaders(user1.AccessToken))
+			}), testhelpers.AuthHeaders(user1.AccessToken))
 			assert.Equal(t, http.StatusBadRequest, w.Code)
 			assert.Contains(t, w.Body.String(), "Too many wrapped keys")
 		})
@@ -1996,11 +1996,11 @@ func TestDistributeUnifiedKeysDM_NewConversationStartsAtVersion1(t *testing.T) {
 	ts.CreateFriendship(t, user1.ID, user2.ID, "accepted")
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
-	w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			user2.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(user1.AccessToken))
+	}), testhelpers.AuthHeaders(user1.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
 	assert.Equal(t, 1, queryDMKeyVersion(t, ts, convID, user2.ID),
@@ -2027,11 +2027,11 @@ func TestDistributeUnifiedKeysDM_PeerFulfillmentPreservesVersion(t *testing.T) {
 	// participant). The client did NOT pass an explicit key_version in the
 	// body; the server must default to the EXISTING version (1), NOT MAX+1
 	// (which would be 2).
-	w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			user2.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(user1.AccessToken))
+	}), testhelpers.AuthHeaders(user1.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
 	assert.Equal(t, 1, queryDMKeyVersion(t, ts, convID, user2.ID),
@@ -2054,13 +2054,13 @@ func TestDistributeUnifiedKeysDM_ExplicitVersionRotation(t *testing.T) {
 
 	// Rotation: client passes key_version: 2 explicitly.
 	explicitVersion := 2
-	w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			user1.ID: testhelpers.ValidCiphertext(),
 			user2.ID: testhelpers.ValidCiphertext(),
 		},
 		"key_version": explicitVersion,
-	}, testhelpers.AuthHeaders(user1.AccessToken))
+	}), testhelpers.AuthHeaders(user1.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
 	var body map[string]interface{}
@@ -2100,11 +2100,11 @@ func TestDistributeUnifiedKeysDM_RecoveryAfterRotation(t *testing.T) {
 	// user1 peer-fulfills the recovery for user2 with no explicit version.
 	// MAX(key_version) is 2; the server must insert user2's wrap at version 2
 	// (the existing/current epoch), NOT at version 3.
-	w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			user2.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(user1.AccessToken))
+	}), testhelpers.AuthHeaders(user1.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
 	// user2 now has both v1 and v2 wraps.
@@ -2160,7 +2160,7 @@ func TestDistributeUnifiedKeysDM_AcceptsTrailingJSONWhitespace(t *testing.T) {
 	ts.CreateFriendship(t, user1.ID, user2.ID, "accepted")
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
-	document := fmt.Sprintf(`{"wrapped_keys":{%q:%q}}`, user2.ID, testhelpers.ValidCiphertext())
+	document := fmt.Sprintf(`{"wrapped_keys":{%q:%q},"wrapped_key_versions":{%q:1}}`, user2.ID, testhelpers.ValidCiphertext(), user2.ID)
 	req := httptest.NewRequest(http.MethodPost, pathE2EEKeys+convID, strings.NewReader(document+" \n\t"))
 	req.Header = testhelpers.AuthHeaders(user1.AccessToken)
 	req.Header.Set("Content-Type", "application/json")
@@ -2192,11 +2192,11 @@ func TestDistributeUnifiedKeysDM_NonParticipantGets404NoOracle(t *testing.T) {
 	ts.CreateFriendship(t, user1.ID, user2.ID, "accepted")
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
-	w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			user1.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(outsider.AccessToken))
+	}), testhelpers.AuthHeaders(outsider.AccessToken))
 	assert.Equal(t, http.StatusNotFound, w.Code,
 		"a non-participant must get the same not-found the DM branch yields for an unknown context, not a 403 that would disclose the conversation exists")
 }
@@ -2233,21 +2233,21 @@ func TestDistributeUnifiedKeysDM_DuplicateKeyVersionSkipped(t *testing.T) {
 
 	// The initial batch covers the distributor too: a second post at the
 	// CURRENT epoch is a rewrap, which only a holder of that epoch may make.
-	w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			user1.ID: testhelpers.ValidCiphertext(),
 			user2.ID: testhelpers.ValidCiphertext(),
 		},
 		"key_version": 1,
-	}, testhelpers.AuthHeaders(user1.AccessToken))
+	}), testhelpers.AuthHeaders(user1.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
-	w = ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	w = ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			user2.ID: testhelpers.ValidCiphertext(),
 		},
 		"key_version": 1,
-	}, testhelpers.AuthHeaders(user1.AccessToken))
+	}), testhelpers.AuthHeaders(user1.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	var body map[string]interface{}
@@ -2256,11 +2256,10 @@ func TestDistributeUnifiedKeysDM_DuplicateKeyVersionSkipped(t *testing.T) {
 }
 
 // TestDistributeUnifiedKeysDM_InvalidMemberUUID ports
-// TestDistributeKeys_InvalidMemberUUID (dm/handlers_test.go): a non-UUID
-// map key is silently skipped in distributeDMKeys' member loop
-// (handlers.go:3264-3267: "if _, parseErr := uuid.Parse(memberUserID);
-// parseErr != nil { continue }"). No unified-route DM test previously
-// posted a non-UUID wrapped_keys key.
+// TestDistributeKeys_InvalidMemberUUID (dm/handlers_test.go). A non-UUID
+// recipient used to be skipped silently; the route now refuses the request
+// before anything is written, as it refuses any wrap map it cannot match
+// recipient by recipient.
 func TestDistributeUnifiedKeysDM_InvalidMemberUUID(t *testing.T) {
 	ts := setupTS(t)
 	user1 := ts.CreateTestUser(t, "dmbaduuid1")
@@ -2268,16 +2267,19 @@ func TestDistributeUnifiedKeysDM_InvalidMemberUUID(t *testing.T) {
 	ts.CreateFriendship(t, user1.ID, user2.ID, "accepted")
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
-	w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			notAUUID: testhelpers.ValidCiphertext(),
+			user2.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(user1.AccessToken))
-	assert.Equal(t, http.StatusOK, w.Code)
+	}), testhelpers.AuthHeaders(user1.AccessToken))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.JSONEq(t, `{"error":"Wrapped key versions must match wrapped keys","code":"wrapped_key_versions_invalid","reason":"invalid_recipient"}`,
+		w.Body.String())
 
-	var body map[string]interface{}
-	testhelpers.ParseJSON(t, w, &body)
-	assert.Equal(t, float64(0), body["distributed"])
+	var keys int
+	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM dm_channel_keys WHERE conversation_id = $1`, convID).Scan(&keys))
+	assert.Zero(t, keys, "the valid recipient beside it is not written either")
 }
 
 // Pending cleanup is part of key distribution: a failed DELETE must roll back
@@ -2296,12 +2298,12 @@ func TestDistributeUnifiedKeysDM_PendingDeleteErrorRollsBackDistribution(t *test
 	require.NoError(t, err, "failed to seed dm_pending_key_requests row")
 
 	withRenamedTable(t, ts, "dm_pending_key_requests", func() {
-		w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+		w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
 				user2.ID: testhelpers.ValidCiphertext(),
 			},
 			"key_version": 1,
-		}, testhelpers.AuthHeaders(user1.AccessToken))
+		}), testhelpers.AuthHeaders(user1.AccessToken))
 		require.Equal(t, http.StatusInternalServerError, w.Code,
 			"cleanup failure must abort the distribution transaction")
 	})
@@ -2365,14 +2367,14 @@ func seedGroupDMWithKeysForRateLimitTest(t *testing.T, ts *testhelpers.TestServe
 // the wrapped-key recipient. Rotating the caller across five members keeps
 // every individual user's per-route counter at or below 9 across 41 calls
 // (41 = 5*8+1), strictly under the route's per-user budget of 10.
-func distributeAsRotatingMember(ts *testhelpers.TestServer, convID string, members []testhelpers.TestUser, i int) *httptest.ResponseRecorder {
+func distributeAsRotatingMember(t *testing.T, ts *testhelpers.TestServer, convID string, members []testhelpers.TestUser, i int) *httptest.ResponseRecorder {
 	caller := members[i%len(members)]
 	target := members[(i+1)%len(members)]
-	return ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	return ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			target.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(caller.AccessToken))
+	}), testhelpers.AuthHeaders(caller.AccessToken))
 }
 
 // driveDMDistributionToBudget spends the first 40 requests of the
@@ -2382,10 +2384,10 @@ func distributeAsRotatingMember(ts *testhelpers.TestServer, convID string, membe
 func driveDMDistributionToBudget(t *testing.T, ts *testhelpers.TestServer, convID string, members []testhelpers.TestUser) *httptest.ResponseRecorder {
 	t.Helper()
 	for i := 0; i < 40; i++ {
-		w := distributeAsRotatingMember(ts, convID, members, i)
+		w := distributeAsRotatingMember(t, ts, convID, members, i)
 		require.Equal(t, http.StatusOK, w.Code, "request %d (of 40 within budget) should succeed, body: %s", i+1, w.Body.String())
 	}
-	return distributeAsRotatingMember(ts, convID, members, 40)
+	return distributeAsRotatingMember(t, ts, convID, members, 40)
 }
 
 // TestDistributeUnifiedKeysDM_PerConversationLimit drives 41 requests against
@@ -2421,12 +2423,12 @@ func TestDistributeUnifiedKeysDM_LimitIsPerConversation(t *testing.T) {
 	for _, m := range members {
 		require.NoError(t, ts.Redis.Del(ctx, fmt.Sprintf(fmtUserRLKeyUnifiedDist, m.ID)).Err())
 	}
-	w = distributeAsRotatingMember(ts, convID, members, 41)
+	w = distributeAsRotatingMember(t, ts, convID, members, 41)
 	assert.Equal(t, http.StatusTooManyRequests, w.Code,
 		"clearing only the per-user keys must NOT un-block the conversation — the conversation limiter is what is blocking this request")
 
 	require.NoError(t, ts.Redis.Del(ctx, fmt.Sprintf(fmtRateLimitDMDistribute, convID)).Err())
-	w = distributeAsRotatingMember(ts, convID, members, 42)
+	w = distributeAsRotatingMember(t, ts, convID, members, 42)
 	assert.Equal(t, http.StatusOK, w.Code,
 		"clearing only the conversation key must un-block the request, proving the conversation limiter — not something else — was the blocker")
 }
@@ -2448,11 +2450,11 @@ func TestDistributeUnifiedKeysDM_NonParticipantMintsNoRateLimitKey(t *testing.T)
 	outsider := ts.CreateTestUser(t, "dmratelimitoutsider")
 	unknownID := uuid.New().String()
 
-	w := ts.DoRequest("POST", pathE2EEKeys+unknownID, map[string]interface{}{
+	w := ts.DoRequest("POST", pathE2EEKeys+unknownID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			outsider.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(outsider.AccessToken))
+	}), testhelpers.AuthHeaders(outsider.AccessToken))
 	require.Equal(t, http.StatusNotFound, w.Code, "a non-participant must get the same not-found an unknown context yields")
 
 	keys, err := ts.Redis.Keys(context.Background(), fmt.Sprintf(fmtRateLimitDMDistribute, unknownID)).Result()
@@ -2497,14 +2499,14 @@ func TestEncryptedChannelFullFlow(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 
 	// 1. Owner creates encrypted channel with their own key
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "encrypted-flow",
 		"type":      "text",
 		keyWrappedKeys: map[string]string{
 			owner.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusCreated, w.Code)
 	var createBody map[string]interface{}
 	testhelpers.ParseJSON(t, w, &createBody)
@@ -2522,11 +2524,11 @@ func TestEncryptedChannelFullFlow(t *testing.T) {
 	assert.Equal(t, true, pendingBody["pending"])
 
 	// 4. Owner distributes key to member
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			member.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	var distBody map[string]interface{}
 	testhelpers.ParseJSON(t, w, &distBody)
@@ -2557,14 +2559,14 @@ func TestCreateEncryptedVoiceChannelWithLinkedText(t *testing.T) {
 	user := ts.CreateTestUser(t, "encvoice")
 	serverID := ts.CreateTestServer(t, user.ID, "Enc Voice Server")
 
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "encrypted-voice",
 		"type":      "voice",
 		keyWrappedKeys: map[string]string{
 			user.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}), testhelpers.AuthHeaders(user.AccessToken))
 	assert.Equal(t, http.StatusCreated, w.Code)
 
 	var body map[string]interface{}
@@ -2680,7 +2682,7 @@ func TestChannelGroupsAdditional(t *testing.T) {
 		groupID := createGroup(t, ts, serverID, "Doomed Group", owner.AccessToken)
 
 		// Create a channel in this group
-		w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyServerID: serverID,
 			"name":      "survivor-channel",
 			"type":      "text",
@@ -2688,7 +2690,7 @@ func TestChannelGroupsAdditional(t *testing.T) {
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		require.Equal(t, http.StatusCreated, w.Code)
 		var createBody map[string]interface{}
 		testhelpers.ParseJSON(t, w, &createBody)
@@ -2721,14 +2723,14 @@ func TestMultipleChannelOperations(t *testing.T) {
 	t.Run("CreateMultiple", func(t *testing.T) {
 		channelNames := []string{"general", "random", "announcements", "dev-talk", "off-topic"}
 		for _, name := range channelNames {
-			w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+			w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 				keyServerID: serverID,
 				"name":      name,
 				"type":      "text",
 				keyWrappedKeys: map[string]string{
 					user.ID: testhelpers.ValidCiphertext(),
 				},
-			}, testhelpers.AuthHeaders(user.AccessToken))
+			}), testhelpers.AuthHeaders(user.AccessToken))
 			assert.Equal(t, http.StatusCreated, w.Code)
 		}
 
@@ -2899,9 +2901,9 @@ func TestDistributeUnifiedKeysDM_LimitSurvivesUUIDRespelling(t *testing.T) {
 			// per-user middleware makes the bypass look closed.
 			ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyUnifiedDist, caller.ID))
 
-			got := ts.DoRequest("POST", pathE2EEKeys+spelling, map[string]interface{}{
+			got := ts.DoRequest("POST", pathE2EEKeys+spelling, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 				keyWrappedKeys: map[string]string{members[1].ID: testhelpers.ValidCiphertext()},
-			}, testhelpers.AuthHeaders(caller.AccessToken))
+			}), testhelpers.AuthHeaders(caller.AccessToken))
 			assert.Equal(t, http.StatusTooManyRequests, got.Code,
 				"re-spelling the conversation id must not mint a second budget")
 			assert.Equal(t, "40", got.Header().Get("X-RateLimit-Limit"),
@@ -2935,9 +2937,9 @@ func TestDistributeUnifiedKeysDM_LimiterPrecedesBodyParse(t *testing.T) {
 		oversized[uuid.New().String()] = strings.Repeat("A", 512)
 	}
 
-	w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: oversized,
-	}, testhelpers.AuthHeaders(caller.AccessToken))
+	}), testhelpers.AuthHeaders(caller.AccessToken))
 
 	assert.Equal(t, http.StatusTooManyRequests, w.Code,
 		"a rate-limited request must be refused BEFORE its body is parsed — a 413 here means the limiter moved below bindStrictJSONBody")
@@ -2959,9 +2961,9 @@ func TestDistributeUnifiedKeysDM_OutsiderOnRealConversationMintsNoKey(t *testing
 	convID, members := seedGroupDMWithKeysForRateLimitTest(t, ts)
 	outsider := ts.CreateTestUser(t, "dmrealconvoutsider")
 
-	w := ts.DoRequest("POST", pathE2EEKeys+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{members[0].ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(outsider.AccessToken))
+	}), testhelpers.AuthHeaders(outsider.AccessToken))
 	require.Equal(t, http.StatusNotFound, w.Code,
 		"a real conversation must be indistinguishable from an unknown one to a non-participant")
 

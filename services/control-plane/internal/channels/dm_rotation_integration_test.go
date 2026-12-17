@@ -30,13 +30,15 @@ const (
 )
 
 // dmRotationBody builds a successor batch: one wrap per listed user at the
-// claimed epoch. Wrap bytes are opaque to the server, so a label suffices.
-func dmRotationBody(version int, userIDs ...string) map[string]interface{} {
+// claimed epoch, with the wrapped_key_versions a well-formed client sends
+// (each recipient's current public-key version). Wrap bytes are opaque to
+// the server, so a label suffices.
+func dmRotationBody(t *testing.T, ts *testhelpers.TestServer, version int, userIDs ...string) map[string]interface{} {
 	wrapped := make(map[string]string, len(userIDs))
 	for _, id := range userIDs {
 		wrapped[id] = fmt.Sprintf("wrapped-%s-v%d", id, version)
 	}
-	return map[string]interface{}{"wrapped_keys": wrapped, "key_version": version}
+	return ts.WithWrappedKeyVersions(t, map[string]interface{}{"wrapped_keys": wrapped, "key_version": version})
 }
 
 func dmKeyVersions(t *testing.T, ts *testhelpers.TestServer, convID, userID string) []int {
@@ -85,7 +87,7 @@ func TestRotateDMKey_AtomicSuccess(t *testing.T) {
 	ts.SeedDMKey(t, convID, user2.ID, 1)
 
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
+		dmRotationBody(t, ts, 2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
@@ -141,7 +143,7 @@ func TestRotateDMKey_RefusesIncompleteBatch(t *testing.T) {
 	ts.SeedDMKey(t, convID, user2.ID, 1)
 
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(2, user1.ID), testhelpers.AuthHeaders(user1.AccessToken))
+		dmRotationBody(t, ts, 2, user1.ID), testhelpers.AuthHeaders(user1.AccessToken))
 	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
@@ -164,7 +166,7 @@ func TestRotateDMKey_RefusesEpochOtherThanNext(t *testing.T) {
 
 	for _, claimed := range []int{1, 3} {
 		w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-			dmRotationBody(claimed, user1.ID, user2.ID), headers)
+			dmRotationBody(t, ts, claimed, user1.ID, user2.ID), headers)
 		assert.Equal(t, http.StatusConflict, w.Code, "claimed %d: %s", claimed, w.Body.String())
 		var body map[string]interface{}
 		testhelpers.ParseJSON(t, w, &body)
@@ -185,7 +187,7 @@ func TestRotateDMKey_RefusesClaimantWithoutCurrentKey(t *testing.T) {
 	ts.SeedDMKey(t, convID, user2.ID, 1) // user1 has no wrap at all
 
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
+		dmRotationBody(t, ts, 2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 	assert.Equal(t, 0, dmRevocationCount(t, ts, convID))
 	assert.Nil(t, dmKeyVersions(t, ts, convID, user1.ID))
@@ -202,12 +204,12 @@ func TestRotateDMKey_NotParticipantAndInvalidID(t *testing.T) {
 	ts.SeedDMKey(t, convID, user2.ID, 1)
 
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(2, user1.ID, user2.ID), testhelpers.AuthHeaders(outsider.AccessToken))
+		dmRotationBody(t, ts, 2, user1.ID, user2.ID), testhelpers.AuthHeaders(outsider.AccessToken))
 	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 	assert.Equal(t, 0, dmRevocationCount(t, ts, convID))
 
 	w = ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+"not-a-uuid"+pathRotateKey,
-		dmRotationBody(2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
+		dmRotationBody(t, ts, 2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
@@ -221,7 +223,7 @@ func TestRotateDMKey_InitialDistributionRevokesNothing(t *testing.T) {
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(1, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
+		dmRotationBody(t, ts, 1, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
@@ -243,24 +245,24 @@ func TestUnifiedDistributeDM_SuccessorClaimFences(t *testing.T) {
 	headers := testhelpers.AuthHeaders(user1.AccessToken)
 
 	// Incomplete successor batch → refused, nothing written.
-	w := ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(2, user1.ID), headers)
+	w := ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 2, user1.ID), headers)
 	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	assert.Equal(t, []int{1}, dmKeyVersions(t, ts, convID, user2.ID))
 
 	// A gap → refused with the epoch the conversation is at.
-	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(3, user1.ID, user2.ID), headers)
+	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 3, user1.ID, user2.ID), headers)
 	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 
 	// A rewrap at the CURRENT epoch is not a claim and stays allowed: a peer
 	// fulfilling a pending request posts exactly this shape.
-	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(1, user2.ID), headers)
+	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 1, user2.ID), headers)
 	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 	// The next epoch, every participant wrapped → the claim lands, and the
 	// ledger row commits WITH it: the successor claim is the only writer of
 	// dm_key_revocations, so an epoch is never revoked ahead of its
 	// replacement (membership changes only cue the claim).
-	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(2, user1.ID, user2.ID), headers)
+	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 2, user1.ID, user2.ID), headers)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, ts, convID, user1.ID))
 	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, ts, convID, user2.ID))
@@ -274,7 +276,7 @@ func TestUnifiedDistributeDM_SuccessorClaimFences(t *testing.T) {
 	assert.Equal(t, "successor_claim", reason)
 
 	// A wrap BELOW the current epoch is refused with the epoch to resync to.
-	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(1, user2.ID), headers)
+	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 1, user2.ID), headers)
 	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 	var below map[string]interface{}
 	testhelpers.ParseJSON(t, w, &below)
@@ -284,7 +286,7 @@ func TestUnifiedDistributeDM_SuccessorClaimFences(t *testing.T) {
 	outsiderKeyed := ts.CreateTestUser(t, "dmclaim-3")
 	conv2 := ts.CreateDMConversation(t, outsiderKeyed.ID, user2.ID)
 	ts.SeedDMKey(t, conv2, user2.ID, 1)
-	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+conv2, dmRotationBody(2, outsiderKeyed.ID, user2.ID),
+	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+conv2, dmRotationBody(t, ts, 2, outsiderKeyed.ID, user2.ID),
 		testhelpers.AuthHeaders(outsiderKeyed.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 	assert.Nil(t, dmKeyVersions(t, ts, conv2, outsiderKeyed.ID))
@@ -371,13 +373,13 @@ func TestDMRotateKeyRateLimitBlocks11th(t *testing.T) {
 		if i%4 == 0 {
 			ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 		}
-		w := ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(i+1, user1.ID, user2.ID), headers)
+		w := ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(t, ts, i+1, user1.ID, user2.ID), headers)
 		assert.Equal(t, http.StatusOK, w.Code, "request %d should succeed: %s", i, w.Body.String())
 	}
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 
 	// The 11th is refused by the per-conversation budget the ten commits spent.
-	w := ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(12, user1.ID, user2.ID), headers)
+	w := ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(t, ts, 12, user1.ID, user2.ID), headers)
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
@@ -405,17 +407,17 @@ func TestDMRotateKeyRateLimitIndependentConversations(t *testing.T) {
 			ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 		}
 		w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convA+pathRotateKey,
-			dmRotationBody(i+1, user1.ID, user2.ID), headers)
+			dmRotationBody(t, ts, i+1, user1.ID, user2.ID), headers)
 		assert.Equal(t, http.StatusOK, w.Code, "conv A request %d should succeed: %s", i, w.Body.String())
 	}
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convA+pathRotateKey,
-		dmRotationBody(12, user1.ID, user2.ID), headers)
+		dmRotationBody(t, ts, 12, user1.ID, user2.ID), headers)
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
 
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 	w = ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convB+pathRotateKey,
-		dmRotationBody(2, user1.ID, user3.ID), headers)
+		dmRotationBody(t, ts, 2, user1.ID, user3.ID), headers)
 	assert.Equal(t, http.StatusOK, w.Code, "conv B should still work: %s", w.Body.String())
 }
 
@@ -438,14 +440,14 @@ func TestRotateDMKey_LimitSurvivesUUIDRespelling(t *testing.T) {
 	// Spend the whole per-conversation rotation budget.
 	for i := 0; i < 10; i++ {
 		w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-			dmRotationBody(i+2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
+			dmRotationBody(t, ts, i+2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
 		require.Equal(t, http.StatusOK, w.Code, "rotation %d of 10 should be within budget: %s", i+1, w.Body.String())
 		// The route also caps 5/min per user; clear it so only the per-conversation
 		// limiter can answer, or this test proves the wrong limiter.
 		ts.Redis.Del(ctx, fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 	}
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(12, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
+		dmRotationBody(t, ts, 12, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
 	require.Equal(t, http.StatusTooManyRequests, w.Code, "the 11th rotation must be blocked")
 
 	upper := strings.ToUpper(convID)
@@ -462,7 +464,7 @@ func TestRotateDMKey_LimitSurvivesUUIDRespelling(t *testing.T) {
 			// spend it), so the request carries a valid successor batch: the
 			// only thing left to refuse it is the canonical conversation key.
 			got := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+spelling+pathRotateKey,
-				dmRotationBody(12, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
+				dmRotationBody(t, ts, 12, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
 			assert.Equal(t, http.StatusTooManyRequests, got.Code,
 				"re-spelling the conversation id must not mint a second rotation budget")
 			assert.Equal(t, "10", got.Header().Get("X-RateLimit-Limit"),
@@ -564,21 +566,21 @@ func TestUnifiedDistributeDM_NonHolderCannotWriteLiveEpoch(t *testing.T) {
 	convID := ts.CreateDMConversation(t, holder.ID, stranded.ID)
 	ts.SeedDMKey(t, convID, holder.ID, 1)
 
-	w := ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(1, stranded.ID),
+	w := ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 1, stranded.ID),
 		testhelpers.AuthHeaders(stranded.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 	assert.Nil(t, dmKeyVersions(t, ts, convID, stranded.ID))
 
 	// And they cannot claim the epoch after it either — the pending queue a
 	// holder serves is their only way back in.
-	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(2, holder.ID, stranded.ID),
+	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 2, holder.ID, stranded.ID),
 		testhelpers.AuthHeaders(stranded.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 	assert.Nil(t, dmKeyVersions(t, ts, convID, stranded.ID))
 
 	// The holder's rewrap at the live epoch for the stranded peer is what
 	// the equal-epoch path exists for.
-	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(1, stranded.ID),
+	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 1, stranded.ID),
 		testhelpers.AuthHeaders(holder.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, []int{1}, dmKeyVersions(t, ts, convID, stranded.ID))
@@ -600,8 +602,9 @@ func TestRotateDMKey_RefusesWhenARecipientWrapIsStale(t *testing.T) {
 	// The wrapped-key map and version map spell the same recipient differently.
 	// Without canonicalization, the stale version is missed and a revocation can
 	// commit ahead of a key the recipient can decrypt.
-	body := dmRotationBody(2, user1.ID, "{"+strings.ToUpper(user2.ID)+"}")
-	body["wrapped_key_versions"] = map[string]int{user2.ID: 0}
+	body := dmRotationBody(t, ts, 2, user1.ID, "{"+strings.ToUpper(user2.ID)+"}")
+	// user2's current key is version 1; the batch claims it wrapped against 2.
+	body["wrapped_key_versions"] = map[string]int{user1.ID: 1, user2.ID: 2}
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey, body,
 		testhelpers.AuthHeaders(user1.AccessToken))
 	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
@@ -627,8 +630,8 @@ func TestRotateDMKey_CanonicalizesRecipientVersionKeys(t *testing.T) {
 	ts.SeedDMKey(t, convID, user2.ID, 1)
 	setRecipientPublicKeyVersion(t, ts, user2.ID, 3)
 
-	body := dmRotationBody(2, user1.ID, "{"+strings.ToUpper(user2.ID)+"}")
-	body["wrapped_key_versions"] = map[string]int{user2.ID: 3}
+	body := dmRotationBody(t, ts, 2, user1.ID, "{"+strings.ToUpper(user2.ID)+"}")
+	body["wrapped_key_versions"] = map[string]int{user1.ID: 1, user2.ID: 3}
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey, body,
 		testhelpers.AuthHeaders(user1.AccessToken))
 
@@ -658,7 +661,7 @@ func TestGetDMKey_RevokedEpochNamesItsSuccessor(t *testing.T) {
 	assert.Equal(t, 2, errResp.SuccessorEpoch)
 
 	// The claim it cues lands, and heals the conversation for both.
-	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(2, user1.ID, user2.ID),
+	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 2, user1.ID, user2.ID),
 		testhelpers.AuthHeaders(user1.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	w = ts.DoRequest(http.MethodGet, pathE2EEKeys+convID, nil, testhelpers.AuthHeaders(user2.AccessToken))
@@ -684,7 +687,7 @@ func TestRotateDMKey_Unauthenticated(t *testing.T) {
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(2, user1.ID, user2.ID), nil)
+		dmRotationBody(t, ts, 2, user1.ID, user2.ID), nil)
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 }
 
@@ -705,17 +708,17 @@ func TestRotateDMKey_GroupRequiresCreatorOrAdmin(t *testing.T) {
 	all := []string{creator.ID, admin.ID, member.ID}
 
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(2, all...), testhelpers.AuthHeaders(member.AccessToken))
+		dmRotationBody(t, ts, 2, all...), testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 	assert.Equal(t, []int{1}, dmKeyVersions(t, ts, convID, member.ID))
 	assert.Equal(t, 0, dmRevocationCount(t, ts, convID))
 
 	w = ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(2, all...), testhelpers.AuthHeaders(admin.AccessToken))
+		dmRotationBody(t, ts, 2, all...), testhelpers.AuthHeaders(admin.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, creator.ID))
 	w = ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(3, all...), testhelpers.AuthHeaders(creator.AccessToken))
+		dmRotationBody(t, ts, 3, all...), testhelpers.AuthHeaders(creator.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, []int{1, 2, 3}, dmKeyVersions(t, ts, convID, member.ID))
 }
@@ -739,13 +742,13 @@ func TestRotateDMKey_RefusalsDoNotSpendTheConversationBudget(t *testing.T) {
 
 	// Refusals: bodyless, incomplete, wrong epoch, non-holder.
 	require.Equal(t, http.StatusBadRequest, ts.DoRequest(http.MethodPost, endpoint, nil, headers).Code)
-	require.Equal(t, http.StatusBadRequest, ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(2, user1.ID), headers).Code)
-	require.Equal(t, http.StatusConflict, ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(5, user1.ID, user2.ID), headers).Code)
+	require.Equal(t, http.StatusBadRequest, ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(t, ts, 2, user1.ID), headers).Code)
+	require.Equal(t, http.StatusConflict, ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(t, ts, 5, user1.ID, user2.ID), headers).Code)
 	stranded := ts.CreateTestUser(t, "dmbudget-3")
 	conv2 := ts.CreateDMConversation(t, stranded.ID, user2.ID)
 	ts.SeedDMKey(t, conv2, user2.ID, 1)
 	require.Equal(t, http.StatusForbidden, ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+conv2+pathRotateKey,
-		dmRotationBody(2, stranded.ID, user2.ID), testhelpers.AuthHeaders(stranded.AccessToken)).Code)
+		dmRotationBody(t, ts, 2, stranded.ID, user2.ID), testhelpers.AuthHeaders(stranded.AccessToken)).Code)
 	// A refusal reserves a slot and returns it, so the counter may exist at 0.
 	assert.Zero(t, dmBudgetCount(t, ts, budgetKey), "a refused request must not spend the conversation's rotation budget")
 	assert.Zero(t, dmBudgetCount(t, ts, fmt.Sprintf(fmtRateLimitDMRotateKey, conv2)),
@@ -753,7 +756,7 @@ func TestRotateDMKey_RefusalsDoNotSpendTheConversationBudget(t *testing.T) {
 
 	// A committed rotation spends exactly one.
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
-	require.Equal(t, http.StatusOK, ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(2, user1.ID, user2.ID), headers).Code)
+	require.Equal(t, http.StatusOK, ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(t, ts, 2, user1.ID, user2.ID), headers).Code)
 	count, err := ts.Redis.Get(context.Background(), budgetKey).Int()
 	require.NoError(t, err)
 	assert.Equal(t, 1, count)
@@ -761,7 +764,7 @@ func TestRotateDMKey_RefusalsDoNotSpendTheConversationBudget(t *testing.T) {
 	// An exhausted budget refuses before the transaction.
 	require.NoError(t, ts.Redis.Set(context.Background(), budgetKey, 10, 24*time.Hour).Err())
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
-	w := ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(3, user1.ID, user2.ID), headers)
+	w := ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(t, ts, 3, user1.ID, user2.ID), headers)
 	assert.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
 	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, ts, convID, user1.ID))
 }
@@ -780,7 +783,7 @@ func TestUnifiedDistributeDM_InitialSelfOnlyClaimIsRefused(t *testing.T) {
 
 	// user2 claims epoch 1 wrapping ONLY itself -> refused (user1 is keyed and omitted).
 	w := ts.DoRequest(http.MethodPost, pathE2EEKeys+convID,
-		map[string]interface{}{"wrapped_keys": map[string]string{user2.ID: testhelpers.ValidCiphertext()}},
+		ts.WithWrappedKeyVersions(t, map[string]interface{}{"wrapped_keys": map[string]string{user2.ID: testhelpers.ValidCiphertext()}}),
 		testhelpers.AuthHeaders(user2.AccessToken))
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	assert.Contains(t, w.Body.String(), "every participant")
@@ -789,7 +792,7 @@ func TestUnifiedDistributeDM_InitialSelfOnlyClaimIsRefused(t *testing.T) {
 
 	// The legitimate bootstrap -- wrap the PEER and omit self -- still works.
 	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID,
-		map[string]interface{}{"wrapped_keys": map[string]string{user2.ID: testhelpers.ValidCiphertext()}},
+		ts.WithWrappedKeyVersions(t, map[string]interface{}{"wrapped_keys": map[string]string{user2.ID: testhelpers.ValidCiphertext()}}),
 		testhelpers.AuthHeaders(user1.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, []int{1}, dmKeyVersions(t, ts, convID, user2.ID))
@@ -805,9 +808,9 @@ func TestUnifiedDistributeDM_InitialSelfOnlyClaimRejectsRespeltActorID(t *testin
 	convID := ts.CreateDMConversation(t, peer.ID, actor.ID)
 
 	w := ts.DoRequest(http.MethodPost, pathE2EEKeys+convID,
-		map[string]interface{}{"wrapped_keys": map[string]string{
+		ts.WithWrappedKeyVersions(t, map[string]interface{}{"wrapped_keys": map[string]string{
 			"{" + actor.ID + "}": testhelpers.ValidCiphertext(),
-		}},
+		}}),
 		testhelpers.AuthHeaders(actor.AccessToken))
 
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
@@ -831,7 +834,7 @@ func TestRotateDMKey_PeerParticipantMayRotateOneToOne(t *testing.T) {
 
 	// user2 is the NON-creator peer (CreateDMConversation sets created_by=user1).
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(2, user1.ID, user2.ID), testhelpers.AuthHeaders(user2.AccessToken))
+		dmRotationBody(t, ts, 2, user1.ID, user2.ID), testhelpers.AuthHeaders(user2.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, ts, convID, user1.ID))
 	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, ts, convID, user2.ID))
@@ -853,7 +856,7 @@ func TestRotateDMKey_RefusesMoreThanMaxWrappedKeys(t *testing.T) {
 		ids = append(ids, uuid.NewString())
 	}
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(2, ids...), testhelpers.AuthHeaders(user1.AccessToken))
+		dmRotationBody(t, ts, 2, ids...), testhelpers.AuthHeaders(user1.AccessToken))
 	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	assert.Contains(t, w.Body.String(), "Too many wrapped keys")
 	assert.Equal(t, 0, dmRevocationCount(t, ts, convID), "an oversized batch writes nothing")

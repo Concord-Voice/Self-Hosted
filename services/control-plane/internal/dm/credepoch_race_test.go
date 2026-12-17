@@ -30,12 +30,12 @@ func TestCredEpochRace_DMKeyDistributionRejected(t *testing.T) {
 	require.NoError(t, boundary.Arm(stale))
 	boundary.Hook.ArmArg(dmDistributionEpochGuardSQL, alice.ID, nil, nil)
 
-	w := ts.DoRequest("POST", "/api/v1/e2ee/keys/"+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", "/api/v1/e2ee/keys/"+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"wrapped_keys": map[string]string{
 			alice.ID: "d3JhcHBlZC1rZXktYWxpY2U=",
 			bob.ID:   "d3JhcHBlZC1rZXktYm9i",
 		},
-	}, testhelpers.AuthHeaders(stale))
+	}), testhelpers.AuthHeaders(stale))
 	assert.Equal(t, http.StatusUnauthorized, w.Code, "the distribution epoch comparison must reject the admitted stale distribution")
 	requireDMDistributionStaleBoundary(t, boundary)
 
@@ -125,13 +125,13 @@ func TestCredEpochRace_DMManualRotationRejected(t *testing.T) {
 	stale := alice.AccessToken
 	require.NoError(t, boundary.Arm(stale))
 	boundary.Hook.ArmArg(dmDistributionEpochGuardSQL, alice.ID, nil, nil)
-	w := ts.DoRequest("POST", "/api/v1/dm/conversations/"+convID+"/rotate-key", map[string]interface{}{
+	w := ts.DoRequest("POST", "/api/v1/dm/conversations/"+convID+"/rotate-key", ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"wrapped_keys": map[string]string{
 			alice.ID: "wrapped-racedmrotatealice-v2",
 			bob.ID:   "wrapped-racedmrotatebob-v2",
 		},
 		"key_version": 2,
-	}, testhelpers.AuthHeaders(stale))
+	}), testhelpers.AuthHeaders(stale))
 	assert.Equal(t, http.StatusUnauthorized, w.Code, "the distribution epoch comparison must reject a stale manual rotation")
 	requireDMDistributionStaleBoundary(t, boundary)
 
@@ -230,10 +230,10 @@ func TestDMKeyDistribution_GuardReadErrorFailsClosed(t *testing.T) {
 	convID := ts.CreateDMConversation(t, alice.ID, bob.ID)
 	boundary.Hook.ArmArg(dmDistributionEpochGuardSQL, alice.ID, nil, errors.New("injected handler guard read failure"))
 
-	w := ts.DoRequest("POST", "/api/v1/e2ee/keys/"+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", "/api/v1/e2ee/keys/"+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"wrapped_keys": map[string]string{bob.ID: "d3JhcHBlZC1rZXktYm9i"},
 		"key_version":  1,
-	}, testhelpers.AuthHeaders(alice.AccessToken))
+	}), testhelpers.AuthHeaders(alice.AccessToken))
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 	seen, hookErr := boundary.Hook.Report()
 	require.NoError(t, hookErr)
@@ -262,9 +262,9 @@ func TestDMKeyDistribution_KeyVersionResolveErrorFailsClosed(t *testing.T) {
 
 	// No explicit key_version → the handler must read MAX(...) from the
 	// renamed table and fail closed with the generic 500.
-	w := ts.DoRequest("POST", "/api/v1/e2ee/keys/"+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", "/api/v1/e2ee/keys/"+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"wrapped_keys": map[string]string{bob.ID: "d3JhcHBlZC1rZXktYm9i"},
-	}, testhelpers.AuthHeaders(alice.AccessToken))
+	}), testhelpers.AuthHeaders(alice.AccessToken))
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
@@ -286,10 +286,10 @@ func TestDMKeyDistribution_InsertErrorFailsBatch(t *testing.T) {
 
 	// Explicit key_version skips the resolve read; the guarded INSERT then
 	// hits the renamed table and the whole batch fails closed.
-	w := ts.DoRequest("POST", "/api/v1/e2ee/keys/"+convID, map[string]interface{}{
+	w := ts.DoRequest("POST", "/api/v1/e2ee/keys/"+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"wrapped_keys": map[string]string{bob.ID: "d3JhcHBlZC1rZXktYm9i"},
 		"key_version":  2,
-	}, testhelpers.AuthHeaders(alice.AccessToken))
+	}), testhelpers.AuthHeaders(alice.AccessToken))
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 

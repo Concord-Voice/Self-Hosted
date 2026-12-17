@@ -58,7 +58,7 @@ func TestDistribution_LockTimeoutReturns503(t *testing.T) {
 
 	w, elapsed := distributeWhileLocked(t, ts, `SELECT id FROM channels WHERE id = $1 FOR UPDATE`, channelID,
 		func() *httptest.ResponseRecorder {
-			return distributePost(ts, owner.AccessToken, channelID,
+			return distributePost(t, ts, owner.AccessToken, channelID,
 				map[string]string{member.ID: testhelpers.ValidCiphertext()}, nil)
 		})
 
@@ -79,7 +79,7 @@ func TestDistribution_DMLockTimeoutReturns503(t *testing.T) {
 
 	w, elapsed := distributeWhileLocked(t, ts, `SELECT id FROM dm_conversations WHERE id = $1 FOR UPDATE`, convID,
 		func() *httptest.ResponseRecorder {
-			return distributePost(ts, user1.AccessToken, convID,
+			return distributePost(t, ts, user1.AccessToken, convID,
 				map[string]string{user2.ID: testhelpers.ValidCiphertext()}, nil)
 		})
 
@@ -102,7 +102,7 @@ func TestRotateDMKey_LockTimeoutReturns503(t *testing.T) {
 	w, elapsed := distributeWhileLocked(t, ts, `SELECT id FROM dm_conversations WHERE id = $1 FOR UPDATE`, convID,
 		func() *httptest.ResponseRecorder {
 			return ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-				dmRotationBody(2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
+				dmRotationBody(t, ts, 2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
 		})
 
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)

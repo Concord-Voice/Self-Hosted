@@ -23,12 +23,12 @@ func TestUpdateChannel_TypeChangeRefused_DependsOn460(t *testing.T) {
 	owner := ts.CreateTestUser(t, "linked-type-owner")
 	serverID := ts.CreateTestServer(t, owner.ID, "linked-type-server")
 
-	w := ts.DoRequest(http.MethodPost, pathChannels, map[string]interface{}{
+	w := ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID:    serverID,
 		"name":         "linked-type-voice",
 		"type":         "voice",
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
 	var created struct {
 		Channel struct {

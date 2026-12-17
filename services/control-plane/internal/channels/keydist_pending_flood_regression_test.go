@@ -63,7 +63,7 @@ func TestStaleFlood_HeldTargetsWriteNoPendingRows(t *testing.T) {
 			SELECT $1, u, $3, 1 FROM unnest($2::uuid[]) AS u`, channelID, pq.Array(targets), testhelpers.ValidCiphertext())
 		require.NoError(t, err)
 
-		w := distributePost(ts, owner.AccessToken, channelID, wrapAll(targets), staleVersions(targets))
+		w := distributePost(t, ts, owner.AccessToken, channelID, wrapAll(targets), staleVersions(targets))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 		// The post-commit cleanup would hide a row written for a holder, so also
@@ -85,7 +85,7 @@ func TestStaleFlood_HeldTargetsWriteNoPendingRows(t *testing.T) {
 			ts.SeedDMKey(t, convID, id, 1)
 		}
 
-		w := distributePost(ts, sender.AccessToken, convID, wrapAll(targets), staleVersions(targets))
+		w := distributePost(t, ts, sender.AccessToken, convID, wrapAll(targets), staleVersions(targets))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 		assert.Equal(t, 0, rowCount(t, ts, `SELECT COUNT(*) FROM dm_pending_key_requests WHERE conversation_id = $1`, convID),

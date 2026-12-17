@@ -15,13 +15,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func createChannelRequest(ts *testhelpers.TestServer, user testhelpers.TestUser, serverID, name string, groupID ...string) *httptest.ResponseRecorder {
-	body := map[string]interface{}{
+func createChannelRequest(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser, serverID, name string, groupID ...string) *httptest.ResponseRecorder {
+	body := ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"server_id":    serverID,
 		"name":         name,
 		"type":         "text",
 		"wrapped_keys": map[string]string{user.ID: testhelpers.ValidCiphertext()},
-	}
+	})
 	if len(groupID) == 1 {
 		body["group_id"] = groupID[0]
 	}
@@ -57,7 +57,7 @@ func TestCreateChannel_RevalidatesServerStateAfterPreflight(t *testing.T) {
 	t.Run("server disappeared", func(t *testing.T) {
 		ts, owner, serverID := setupWithServer(t)
 		barrier, probe, response := holdServerForCreate(t, ts, serverID, func() *httptest.ResponseRecorder {
-			return createChannelRequest(ts, owner, serverID, "server-gone")
+			return createChannelRequest(t, ts, owner, serverID, "server-gone")
 		})
 		_, err := probe.Exec(`DELETE FROM servers WHERE id = $1`, serverID)
 		require.NoError(t, err)
@@ -70,7 +70,7 @@ func TestCreateChannel_RevalidatesServerStateAfterPreflight(t *testing.T) {
 		member := ts.CreateTestUser(t, "revalidationmember")
 		ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 		barrier, probe, response := holdServerForCreate(t, ts, serverID, func() *httptest.ResponseRecorder {
-			return createChannelRequest(ts, owner, serverID, "membership-changed")
+			return createChannelRequest(t, ts, owner, serverID, "membership-changed")
 		})
 		_, err := probe.Exec(`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, serverID, member.ID)
 		require.NoError(t, err)
@@ -85,7 +85,7 @@ func TestCreateChannel_RevalidatesServerStateAfterPreflight(t *testing.T) {
 		roleID := ts.CreateTestRole(t, serverID, "channel-creator", 1, int64(rbac.PermManageChannels))
 		ts.AssignRoleToUser(t, serverID, actor.ID, roleID)
 		barrier, probe, response := holdServerForCreate(t, ts, serverID, func() *httptest.ResponseRecorder {
-			return createChannelRequest(ts, actor, serverID, "authority-lost")
+			return createChannelRequest(t, ts, actor, serverID, "authority-lost")
 		})
 		_, err := probe.Exec(`DELETE FROM member_roles WHERE server_id = $1 AND user_id = $2 AND role_id = $3`, serverID, actor.ID, roleID)
 		require.NoError(t, err)
@@ -97,7 +97,7 @@ func TestCreateChannel_RevalidatesServerStateAfterPreflight(t *testing.T) {
 		ts, owner, serverID := setupWithServer(t)
 		groupID := createGroup(t, ts, serverID, "disappearing-group", owner.AccessToken)
 		barrier, probe, response := holdServerForCreate(t, ts, serverID, func() *httptest.ResponseRecorder {
-			return createChannelRequest(ts, owner, serverID, "group-gone", groupID)
+			return createChannelRequest(t, ts, owner, serverID, "group-gone", groupID)
 		})
 		_, err := probe.Exec(`DELETE FROM channel_groups WHERE id = $1`, groupID)
 		require.NoError(t, err)

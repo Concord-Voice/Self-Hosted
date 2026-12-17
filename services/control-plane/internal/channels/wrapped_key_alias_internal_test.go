@@ -32,6 +32,21 @@ func TestCanonicalizeWrappedKeyMaps(t *testing.T) {
 		assert.True(t, errors.Is(err, errDuplicateWrappedRecipient))
 	})
 
+	t.Run("rejects equal-valued wrapped-key aliases", func(t *testing.T) {
+		_, _, err := canonicalizeWrappedKeyMaps(
+			map[string]string{recipientID: "wrapped", alias: "wrapped"}, nil,
+		)
+		require.ErrorIs(t, err, errDuplicateWrappedRecipient)
+	})
+
+	t.Run("rejects equal-valued version aliases", func(t *testing.T) {
+		_, _, err := canonicalizeWrappedKeyMaps(
+			map[string]string{recipientID: "wrapped"},
+			map[string]int{recipientID: 2, alias: 2},
+		)
+		require.ErrorIs(t, err, errDuplicateWrappedRecipient)
+	})
+
 	t.Run("rejects conflicting version aliases", func(t *testing.T) {
 		_, _, err := canonicalizeWrappedKeyMaps(
 			map[string]string{recipientID: "wrapped"},
