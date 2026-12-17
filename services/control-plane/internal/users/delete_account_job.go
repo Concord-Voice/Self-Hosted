@@ -390,7 +390,10 @@ func (s *AccountService) RunErasureWorker(ctx context.Context, interval time.Dur
 			return
 		case <-ticker.C:
 		}
-		for ctx.Err() == nil && s.resumeOneErasureJob(ctx) {
+		for ctx.Err() == nil {
+			if !s.resumeOneErasureJob(ctx) {
+				break
+			}
 		}
 	}
 }
