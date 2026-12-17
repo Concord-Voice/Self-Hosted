@@ -3090,7 +3090,9 @@ paths:
       description: 'Create a channel in a server. Requires owner or admin role.
 
         All channels are E2EE and require a non-empty `wrapped_keys` map from user IDs
-        to wrapped CSKs.
+        to wrapped CSKs, and a `wrapped_key_versions` map naming exactly the same recipients
+        with the public-key version each CSK was wrapped against. A recipient whose key changed
+        since is skipped and queued for a re-wrap.
         `wrapped_keys` and `wrapped_key_versions` each accept at most 500 entries. Clients
         creating a larger channel must include the caller in this initial batch, then distribute
         subsequent batches of at most 500 eligible viewers through `POST /channels/{id}/keys` at
@@ -3127,19 +3129,29 @@ paths:
                     - $ref: '#/components/schemas/Channel'
         '400':
           description: Invalid request body, including a missing or empty `wrapped_keys` map. If either
-            wrapped-key map exceeds 500 entries, the error is `Too many wrapped keys`.
+            wrapped-key map exceeds 500 entries, the error is `Too many wrapped keys`; a `wrapped_key_versions` map that does not name exactly the
+            `wrapped_keys` recipients at version 1 or higher returns `wrapped_key_versions_invalid`
+            with a `reason` (`WrappedKeyVersionsError`); two spellings of one recipient inside one map
+            return `Duplicate wrapped-key recipient`. The map
+            check reads only the body and runs before the permission checks.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/WrappedKeyVersionsError'
               example:
                 error: Too many wrapped keys
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions (`Error`), or a Desktop client (no `X-Concord-Client-Platform`) whose
+            `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
+            gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/AttestationError'
         '409':
           description: Server membership changed during creation, the server channel limit was reached,
             the eligible key recipients exceeded 500, or the creator did not provide a current epoch-1 key
@@ -3540,8 +3552,11 @@ paths:
         CSK), and every batch or later rewrap for that epoch must present the same fingerprint.
         `Manage Crypto Rotation` is required only to initiate the rotation.
 
-        First-response-wins on duplicates. `wrapped_keys` and `wrapped_key_versions`
-        each accept at most 500 entries. The request body must not exceed 512 KiB.
+        First-response-wins on duplicates. `wrapped_key_versions` is required and must name
+        exactly the `wrapped_keys` recipients; a recipient whose public key changed since is
+        skipped, queued for a re-wrap and counted in `skipped_stale`. `wrapped_keys` and
+        `wrapped_key_versions` each accept at most 500 entries. The request body must not exceed
+        512 KiB.
 
         Rate limit: 10 requests per minute.
 
@@ -3576,11 +3591,16 @@ paths:
           description: Invalid channel UUID or request body. An invalid path identifier returns `Invalid
             channel ID`; if either wrapped-key map exceeds 500 entries, the error is `Too many wrapped
             keys`; a rotation batch with no eligible recipient returns `No eligible recipients supplied
-            for channel-key distribution`.
+            for channel-key distribution`; a `wrapped_key_versions` map that does not name exactly the
+            `wrapped_keys` recipients at version 1 or higher returns `wrapped_key_versions_invalid`
+            with a `reason` (`WrappedKeyVersionsError`); two spellings of one recipient inside one map
+            return `Duplicate wrapped-key recipient`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/WrappedKeyVersionsError'
               example:
                 error: Too many wrapped keys
         '413':
@@ -3592,11 +3612,16 @@ paths:
               example:
                 error: Request body too large
         '403':
-          description: Caller lacks a channel key or channel access, or an active initial distribution is restricted to its creator and marker epoch.
+          description: Caller lacks a channel key or channel access, or an active initial distribution
+            is restricted to its creator and marker epoch (`Error`); or a Desktop client (no `X-Concord-Client-Platform`) whose
+            `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
+            gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/AttestationError'
         '409':
           description: The active initial-distribution marker has no eligible creator, a requested successor epoch has not been issued, a rotation batch omitted or mismatched the established key fingerprint, or the requested epoch has been revoked.
           content:
@@ -6807,7 +6832,9 @@ paths:
         conversation that already has an epoch — the caller must also hold the current epoch,
         wrapped_keys must cover every participant, and every wrapped_key_versions entry must still
         match that participant''s identity key (a mismatch refuses the whole batch rather than
-        committing a successor that strands them). The first distribution (key_version 1 on a
+        committing a successor that strands them). On every request wrapped_key_versions is
+        required and must name exactly the wrapped_keys recipients at version 1 or higher; a map
+        that does not is refused with 400 before the rotation budget is reserved. The first distribution (key_version 1 on a
         conversation with no key) carries neither requirement and revokes nothing. On a group
         conversation only the creator or an admin-role participant may rotate. key_fingerprint is
         accepted and ignored for DM contexts.
@@ -6838,6 +6865,7 @@ paths:
               type: object
               required:
               - wrapped_keys
+              - wrapped_key_versions
               - key_version
               properties:
                 wrapped_keys:
@@ -6854,9 +6882,16 @@ paths:
                   description: base64 SHA-256 of the raw successor key.
                 wrapped_key_versions:
                   type: object
-                  description: Each recipient's identity-key version the wrap was made against (#2420 freshness guard).
+                  minProperties: 1
+                  maxProperties: 10
+                  description: Required. Map of user_id → the recipient public-key version the CSK was wrapped against.
+                    It must name exactly the `wrapped_keys` recipients, compared on canonical UUID spelling,
+                    each at version 1 or higher; otherwise the request is refused with 400
+                    `wrapped_key_versions_invalid` before anything is written. A value that is not a JSON
+                    integer is refused with the generic `Invalid request body`.
                   additionalProperties:
                     type: integer
+                    minimum: 1
       responses:
         '200':
           description: Key rotated; every participant holds the new epoch
@@ -6871,17 +6906,28 @@ paths:
                   new_key_version:
                     type: integer
         '400':
-          description: Invalid conversation ID, invalid or missing body, or a batch that does not cover every participant (`missing` counts them)
+          description: Invalid conversation ID, invalid or missing body, or a batch that does not cover
+            every participant (`missing` counts them); a `wrapped_key_versions` map that does not name exactly the
+            `wrapped_keys` recipients at version 1 or higher returns `wrapped_key_versions_invalid`
+            with a `reason` (`WrappedKeyVersionsError`); two spellings of one recipient inside one map
+            return `Duplicate wrapped-key recipient`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/WrappedKeyVersionsError'
         '403':
-          description: The caller does not hold the current epoch, or is a group member without creator or admin authority
+          description: The caller does not hold the current epoch, or is a group member without creator
+            or admin authority (`Error`); or a Desktop client (no `X-Concord-Client-Platform`) whose
+            `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
+            gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/AttestationError'
         '404':
           description: Conversation not found, or the caller is not a participant
           content:
@@ -7856,7 +7902,9 @@ paths:
         512 KiB request body. DM contexts accept at most 10 entries in each map and
         a 16 KiB request body. For an issued channel rotation, the client must provide
         the same `key_fingerprint` (base64 SHA-256 of its CSK) on every batch or later
-        rewrap; DM contexts ignore this field.
+        rewrap; DM contexts ignore this field. `wrapped_key_versions` is required on both
+        context types and must name exactly the `wrapped_keys` recipients; a map that does
+        not is refused with 400 before any rotation budget is reserved.
 
         Rate limit: 10 requests per minute per user. A DM context additionally
         carries 40 requests per minute per conversation, so several participants
@@ -7891,6 +7939,7 @@ paths:
               type: object
               required:
               - wrapped_keys
+              - wrapped_key_versions
               properties:
                 wrapped_keys:
                   type: object
@@ -7902,11 +7951,17 @@ paths:
                     for channels and 10 for DMs
                 wrapped_key_versions:
                   type: object
+                  minProperties: 1
                   maxProperties: 500
                   additionalProperties:
                     type: integer
-                  description: Map of user_id → recipient public-key version; limited to 500 entries
-                    for channels and 10 for DMs
+                    minimum: 1
+                  description: Required. Map of user_id → the recipient public-key version the CSK was wrapped against.
+                    It must name exactly the `wrapped_keys` recipients, compared on canonical UUID spelling,
+                    each at version 1 or higher; otherwise the request is refused with 400
+                    `wrapped_key_versions_invalid` before anything is written. A value that is not a JSON
+                    integer is refused with the generic `Invalid request body`. Limited to 500 entries
+                    for channels and 10 for DMs.
                 key_version:
                   type: integer
                   nullable: true
@@ -7929,13 +7984,29 @@ paths:
           description: Invalid context UUID or request body. An invalid path identifier returns `Invalid
             context ID`; if either wrapped-key map exceeds the context limit, the error is `Too many
             wrapped keys`; a channel rotation batch with no eligible recipient returns `No eligible
-            recipients supplied for channel-key distribution`.
+            recipients supplied for channel-key distribution`; a `wrapped_key_versions` map that does not name exactly the
+            `wrapped_keys` recipients at version 1 or higher returns `wrapped_key_versions_invalid`
+            with a `reason` (`WrappedKeyVersionsError`); two spellings of one recipient inside one map
+            return `Duplicate wrapped-key recipient`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/WrappedKeyVersionsError'
               example:
                 error: Too many wrapped keys
+        '403':
+          description: On a channel context, the caller lacks the channel key or an active initial
+            distribution is restricted to its creator (`Error`); on either context, a Desktop client (no `X-Concord-Client-Platform`) whose
+            `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
+            gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/AttestationError'
         '413':
           description: Request body exceeds 512 KiB for a channel context or 16 KiB for a DM context
           content:
@@ -22561,7 +22632,7 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     ClientVersionTooOld:
-      description: Client version is missing, malformed, or below the configured compatibility floor, or required client attestation is missing or invalid.
+      description: Client version is missing, malformed, or below the configured compatibility floor, or required client attestation is missing or invalid. On the wrapped-key routes a Desktop client below their built-in floor gets the same response.
       content:
         application/json:
           schema:
@@ -25711,6 +25782,7 @@ components:
       - name
       - type
       - wrapped_keys
+      - wrapped_key_versions
       properties:
         server_id:
           type: string
@@ -25738,10 +25810,16 @@ components:
             is E2EE under the E2EE-everywhere posture, #201)'
         wrapped_key_versions:
           type: object
+          minProperties: 1
           maxProperties: 500
           additionalProperties:
             type: integer
-          description: Map of user_id → recipient public-key version used to wrap the CSK
+            minimum: 1
+          description: Required. Map of user_id → the recipient public-key version the CSK was wrapped against.
+            It must name exactly the `wrapped_keys` recipients, compared on canonical UUID spelling,
+            each at version 1 or higher; otherwise the request is refused with 400
+            `wrapped_key_versions_invalid` before anything is written. A value that is not a JSON
+            integer is refused with the generic `Invalid request body`.
     PurgeMessagesRequest:
       type: object
       description: Bulk message-purge parameters for server-channel contexts (#1352).
@@ -25896,6 +25974,7 @@ components:
       type: object
       required:
       - wrapped_keys
+      - wrapped_key_versions
       properties:
         wrapped_keys:
           type: object
@@ -25906,10 +25985,16 @@ components:
           description: Map of user_id → base64 wrapped CSK
         wrapped_key_versions:
           type: object
+          minProperties: 1
           maxProperties: 500
           additionalProperties:
             type: integer
-          description: Map of user_id → recipient public-key version used to wrap the CSK
+            minimum: 1
+          description: Required. Map of user_id → the recipient public-key version the CSK was wrapped against.
+            It must name exactly the `wrapped_keys` recipients, compared on canonical UUID spelling,
+            each at version 1 or higher; otherwise the request is refused with 400
+            `wrapped_key_versions_invalid` before anything is written. A value that is not a JSON
+            integer is refused with the generic `Invalid request body`.
         key_version:
           type: integer
           nullable: true
@@ -28528,6 +28613,34 @@ components:
       - attestation_token
       - ttl_seconds
       - expires_at
+    WrappedKeyVersionsError:
+      type: object
+      description: A `wrapped_key_versions` map that does not name exactly the `wrapped_keys`
+        recipients, compared on canonical UUID spelling, each at version 1 or higher. Nothing was
+        written and no rotation budget was spent.
+      required:
+      - error
+      - code
+      - reason
+      properties:
+        error:
+          type: string
+          example: Wrapped key versions must match wrapped keys
+        code:
+          type: string
+          enum:
+          - wrapped_key_versions_invalid
+        reason:
+          type: string
+          enum:
+          - invalid_recipient
+          - nonpositive
+          - missing
+          - extra
+          description: '`invalid_recipient`: a recipient id in either map is not a UUID. `nonpositive`:
+            a version is below 1. `missing`: a `wrapped_keys` recipient has no version (this covers
+            an absent map). `extra`: a version names no `wrapped_keys` recipient. When several apply,
+            the first in this order is reported.'
     AttestationError:
       type: object
       properties:
