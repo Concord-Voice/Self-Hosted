@@ -101,13 +101,16 @@ repos:
         #     vectors_wrap_hygiene_test.go opens every wrap and refuses a
         #     recovered key that any other vector publishes or that a package test
         #     file or gen.mjs commits, so the openable keys stay single-use.
-        #   - services/control-plane/cmd/authority-ceremony/testdata/rev1/: the
+        #   - services/control-plane/cmd/authority-ceremony/testdata/rev1/
+        #     public/{anchors,trust} and ceremony/delegation-{1,2}.signed: the
         #     0.4.x (contract v1 revision 1) authority files that the v0.4.1
         #     ceremony tool wrote, for the convert-rev1 tests. They hold public
         #     P-384 points, a TLS pin, digests and signatures, in base64. No
         #     private key is committed: the product-root scalars are SHA-384 of
         #     public labels and the other keys were discarded (PROVENANCE.md).
-        exclude: '((^|/)package-lock\.json|^services/control-plane/internal/age/testdata/.*|^services/control-plane/internal/authoritycontract/testdata/vectors\.json|^services/control-plane/cmd/authority-ceremony/testdata/rev1/.*)$'
+        #     Only these four files are excluded; the rest of the directory,
+        #     and any file added to it, is still scanned.
+        exclude: '((^|/)package-lock\.json|^services/control-plane/internal/age/testdata/.*|^services/control-plane/internal/authoritycontract/testdata/vectors\.json|^services/control-plane/cmd/authority-ceremony/testdata/rev1/(public/(anchors|trust)|ceremony/delegation-[12]\.signed))$'
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b  # frozen: v5.0.0
