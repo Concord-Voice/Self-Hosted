@@ -948,6 +948,25 @@ test_runner_linter_indexed_private_key_fails() {
   echo "$output" | grep -q 'PRIVATE_KEY' || { echo "expected the private-key FAIL line, got: $output" >&2; return 1; }
 }
 
+test_runner_linter_private_key_reach_cases() {
+  # fixture|expected exit: indirect secret access, workflow-level env, and a two-expression runs-on.
+  local row fixture want tmpdir output exit_code failed=0
+  for row in "superci-tojson-secrets.yml|1" "superci-inherit.yml|1" \
+             "superci-workflow-env-key.yml|1" "superci-two-expr.yml|2"; do
+    fixture=${row%%|*}; want=${row##*|}
+    tmpdir=$(setup_workflow_test_repo "$fixture")
+    exit_code=0
+    output=$(cd "$tmpdir" && printf '%s\n' "$superci_label" > scripts/security/self-hosted-runner-allowlist.txt \
+      && "$RUNNER_LINTER" 2>&1) || exit_code=$?
+    rm -rf "$tmpdir"
+    if [[ $exit_code -ne $want ]]; then
+      echo "$fixture: expected exit $want, got $exit_code: $output" >&2
+      failed=1
+    fi
+  done
+  return $failed
+}
+
 for fn in $(declare -F | awk '/^declare -f test_/ {print $3}'); do
   run_test "$fn"
 done

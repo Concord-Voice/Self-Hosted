@@ -12,11 +12,15 @@
 # where R is a job in the same file that calls the SuperCI route workflow
 # pinned to a full commit SHA. The label R requests for J and the fallback are
 # each checked as a single-label spec. cond may not contain `||`, so it can
-# never be the expression's value.
+# never be the expression's value. A runs-on with more than one ${{ }} is never
+# resolved; it takes the expression path.
 #
-# A job that can run on a non-GitHub-hosted label fails outright if it, or the
-# workflow's top-level env, references a secrets.*PRIVATE_KEY: GitHub App and
-# SSH private keys stay on GitHub-hosted runners.
+# A job that can reach a private-key secret fails outright unless every runs-on
+# label is GitHub-hosted (an unresolved expression counts as not hosted). It can
+# reach one if the job, or the workflow's top-level env or defaults, has
+# secrets.*PRIVATE_KEY, indexed access secrets[...], or toJSON(secrets), or the
+# job passes secrets: inherit. For a reusable-workflow call, with.runs-on is the
+# runner checked. GitHub App and SSH private keys stay on GitHub-hosted runners.
 #
 # Exit codes:
 #   0  — all runners pass (no self-hosted, or fully allowlisted).
@@ -79,18 +83,20 @@ for job_name, job in jobs.items():
 
 
 hosted_re = re.compile(r"(ubuntu|windows|macos)-[A-Za-z0-9._-]+")
-# Dotted (secrets.X) and indexed (secrets['X'] / secrets["X"]) access; json.dumps escapes the double quote.
-private_key_re = re.compile(r"secrets(?:\.|\[\s*\\?['\"])[A-Za-z0-9_]*PRIVATE_KEY", re.IGNORECASE)
-workflow_env = json.dumps(doc.get("env") or {})
+# secrets.*PRIVATE_KEY, or any indirect access that can reach one: secrets[...] or toJSON(secrets).
+private_key_re = re.compile(r"secrets\.[A-Za-z0-9_]*PRIVATE_KEY|secrets\s*\[|toJSON\(\s*secrets\s*\)", re.IGNORECASE)
+workflow_env = json.dumps(doc.get("env") or {}) + json.dumps(doc.get("defaults") or {})
 
 
 def flag_private_key(job_name, job, labels):
-    if any(not hosted_re.fullmatch(str(lab)) for lab in labels) and \
-            private_key_re.search(json.dumps(job) + workflow_env):
+    if any(not hosted_re.fullmatch(str(lab)) for lab in labels) and (
+            job.get("secrets") == "inherit" or private_key_re.search(json.dumps(job) + workflow_env)):
         print(f"{path}\t{job_name}\t" + json.dumps({"private_key": True}))
 
 
 def resolve_routed(ro):
+    if ro.count("${{") != 1:
+        return None
     m = routed_re.fullmatch(ro.strip())
     if not m:
         return None
@@ -105,6 +111,10 @@ for job_name, job in jobs.items():
         continue
     ro = job.get("runs-on")
     if ro is None:
+        # ponytail: a reusable-workflow call is checked only for the private-key rule, through with.runs-on.
+        w = job.get("with")
+        if job.get("uses") and isinstance(w, dict) and w.get("runs-on") is not None:
+            flag_private_key(job_name, job, [str(w["runs-on"])])
         continue
     if isinstance(ro, str):
         candidates = resolve_routed(ro) if expr_re.search(ro) else None
@@ -123,7 +133,9 @@ for job_name, job in jobs.items():
         payload = list(ro)
     else:
         payload = {"expr": True, "raw": repr(ro)}
-    if not (isinstance(payload, dict) and payload.get("expr")):
+    if isinstance(payload, dict):
+        flag_private_key(job_name, job, [payload["raw"]])
+    else:
         flag_private_key(job_name, job, payload if isinstance(payload, list) else [payload])
     print(f"{path}\t{job_name}\t{json.dumps(payload)}")
 PY
@@ -156,7 +168,7 @@ main() {
     [[ -n "$file" ]] || continue
 
     if [[ "$runs_on_json" == '{"private_key": true}' ]]; then
-      echo "[FAIL] $file (job \"$job\"): references a secrets.*PRIVATE_KEY but can run on a non-GitHub-hosted runner; keep it on GitHub-hosted runners"
+      echo "[FAIL] $file (job \"$job\"): can reach a private-key secret (secrets.*PRIVATE_KEY, secrets[...], toJSON(secrets) or secrets: inherit) but may run on a non-GitHub-hosted runner; keep it on GitHub-hosted runners"
       had_fail=1
       continue
     fi
