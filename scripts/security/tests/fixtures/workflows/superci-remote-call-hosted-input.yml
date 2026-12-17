@@ -1,0 +1,10 @@
+name: Remote reusable call with a hosted-looking runs-on input
+on: push
+jobs:
+  call:
+    uses: example-org/example-repo/.github/workflows/build.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      runs-on: ubuntu-latest
+      runner: superci/cpu=8/ram=16/queue=docker
+    secrets:
+      KEY: ${{ secrets.DEPLOY_PRIVATE_KEY }}

@@ -893,7 +893,7 @@ test_runner_linter_superci_unpinned_route_warns() {
   [[ $exit_code -eq 2 ]] || { echo "expected exit 2 for a mutable route ref, got $exit_code: $output" >&2; return 1; }
 }
 
-test_runner_linter_superci_or_condition_warns() {
+test_runner_linter_superci_or_condition_fails() {
   local tmpdir; tmpdir=$(setup_workflow_test_repo "superci-or-cond.yml")
   trap "rm -rf $tmpdir" RETURN
   cd "$tmpdir"
@@ -901,7 +901,8 @@ test_runner_linter_superci_or_condition_warns() {
 
   local output exit_code=0
   output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
-  [[ $exit_code -eq 2 ]] || { echo "expected exit 2 when the condition holds ||, got $exit_code: $output" >&2; return 1; }
+  # The route output is read outside the one resolvable form.
+  [[ $exit_code -eq 1 ]] || { echo "expected exit 1 when the condition holds ||, got $exit_code: $output" >&2; return 1; }
 }
 
 test_runner_linter_superci_route_with_private_key_fails() {
@@ -949,12 +950,13 @@ test_runner_linter_indexed_private_key_fails() {
 }
 
 test_runner_linter_private_key_reach_cases() {
-  # fixture|expected exit: indirect secret access, workflow-level env, a two-expression runs-on,
-  # and an expression-valued route label (warns, like any unresolved expression).
+  # fixture|expected exit: indirect secret access, workflow-level env, a two-expression runs-on
+  # (reads the route output outside the resolvable form), and an expression-valued route label
+  # (the route spec must be literal).
   local row fixture want tmpdir output exit_code failed=0
   for row in "superci-tojson-secrets.yml|1" "superci-inherit.yml|1" \
-             "superci-workflow-env-key.yml|1" "superci-two-expr.yml|2" \
-             "superci-route-expr-label.yml|2"; do
+             "superci-workflow-env-key.yml|1" "superci-two-expr.yml|1" \
+             "superci-route-expr-label.yml|1"; do
     fixture=${row%%|*}; want=${row##*|}
     tmpdir=$(setup_workflow_test_repo "$fixture")
     exit_code=0
@@ -963,6 +965,75 @@ test_runner_linter_private_key_reach_cases() {
     rm -rf "$tmpdir"
     if [[ $exit_code -ne $want ]]; then
       echo "$fixture: expected exit $want, got $exit_code: $output" >&2
+      failed=1
+    fi
+  done
+  return $failed
+}
+
+test_runner_linter_bypass_cases() {
+  # fixture|expected exit|text the output must hold. The route label is allowlisted, so each
+  # case fails for its own reason: secrets reached without naming one, a call whose callee
+  # runners are unknown, a static runner group, or a route output or spec that is not literal.
+  local row fixture want needle tmpdir output exit_code failed=0
+  for row in \
+      "superci-secrets-grouped.yml|1|private-key" \
+      "superci-secrets-or.yml|1|private-key" \
+      "superci-secrets-filter.yml|1|private-key" \
+      "superci-secrets-newline.yml|1|private-key" \
+      "superci-secrets-tab.yml|1|private-key" \
+      "superci-remote-call-other-input.yml|1|calls a reusable workflow" \
+      "superci-remote-call-hosted-input.yml|1|calls a reusable workflow" \
+      "superci-plain-label.yml|1|statically" \
+      "superci-runs-on-group.yml|1|group:example-pool" \
+      "superci-quote-shift.yml|1|outside the one resolvable form" \
+      "superci-route-spec-expr.yml|1|literal string"; do
+    IFS='|' read -r fixture want needle <<< "$row"
+    tmpdir=$(setup_workflow_test_repo "$fixture")
+    exit_code=0
+    output=$(cd "$tmpdir" && printf '%s\n' "$superci_label" > scripts/security/self-hosted-runner-allowlist.txt \
+      && "$RUNNER_LINTER" 2>&1) || exit_code=$?
+    rm -rf "$tmpdir"
+    if [[ $exit_code -ne $want ]] || ! grep -qF -- "$needle" <<< "$output"; then
+      echo "$fixture: expected exit $want with \"$needle\", got $exit_code: $output" >&2
+      failed=1
+    fi
+  done
+  return $failed
+}
+
+test_runner_linter_local_callee_cases() {
+  # caller fixture|callee fixture|expected exit: a private key passed to a local callee
+  # under another name fails unless every callee job is GitHub-hosted.
+  local row caller callee want tmpdir output exit_code failed=0
+  for row in "superci-caller-renamed-key.yml|superci-callee-routed.yml|1" \
+             "superci-caller-renamed-key.yml|superci-callee-hosted.yml|0"; do
+    IFS='|' read -r caller callee want <<< "$row"
+    tmpdir=$(setup_workflow_test_repo "$caller")
+    cp "$FIXTURES/workflows/$callee" "$tmpdir/.github/workflows/callee.yml"
+    exit_code=0
+    output=$(cd "$tmpdir" && printf '%s\n' "$superci_label" > scripts/security/self-hosted-runner-allowlist.txt \
+      && "$RUNNER_LINTER" 2>&1) || exit_code=$?
+    rm -rf "$tmpdir"
+    if [[ $exit_code -ne $want ]]; then
+      echo "$caller -> $callee: expected exit $want, got $exit_code: $output" >&2
+      failed=1
+    fi
+  done
+  return $failed
+}
+
+test_runner_linter_checks_every_workflow_file_name() {
+  # A dot-prefixed name and an upper-case extension are workflow files too.
+  local name tmpdir output exit_code failed=0
+  for name in .hidden.yml UPPER.YML; do
+    tmpdir=$(setup_workflow_test_repo "self-hosted-scalar.yml")
+    mv "$tmpdir/.github/workflows/fixture.yml" "$tmpdir/.github/workflows/$name"
+    exit_code=0
+    output=$(cd "$tmpdir" && "$RUNNER_LINTER" 2>&1) || exit_code=$?
+    rm -rf "$tmpdir"
+    if [[ $exit_code -ne 1 ]] || ! grep -qF -- "$name" <<< "$output"; then
+      echo "$name: expected exit 1 naming the file, got $exit_code: $output" >&2
       failed=1
     fi
   done

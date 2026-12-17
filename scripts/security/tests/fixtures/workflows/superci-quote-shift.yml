@@ -1,0 +1,20 @@
+name: Route-shaped text inside a quoted index
+on: pull_request
+jobs:
+  superci:
+    uses: supercorp-ai/superci/.github/workflows/route.yml@db8dfcc3f94f4b702d5aed6d6d5e8d4ca4a7c663
+    with:
+      jobs: |
+        cp: { runs-on: superci/cpu=8/ram=16/queue=docker, count: 1 }
+  pick:
+    runs-on: ubuntu-24.04
+    outputs:
+      map: ${{ steps.s.outputs.map }}
+    steps:
+      - id: s
+        run: echo 'map={"k && fromJSON(needs.superci.outputs.runs-on).cp[":"self-hosted"}' >> "$GITHUB_OUTPUT"
+  build:
+    needs: [superci, pick]
+    runs-on: ${{ fromJSON(needs.pick.outputs.map)['k && fromJSON(needs.superci.outputs.runs-on).cp['] || 'ubuntu-24.04' }}
+    steps:
+      - run: echo ok
