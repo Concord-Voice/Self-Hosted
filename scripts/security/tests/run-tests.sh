@@ -926,6 +926,28 @@ test_runner_linter_non_hosted_label_without_self_hosted_fails() {
   [[ $exit_code -eq 1 ]] || { echo "expected exit 1 for an unlisted non-GitHub label, got $exit_code: $output" >&2; return 1; }
 }
 
+test_runner_linter_expression_in_runs_on_list_warns() {
+  local tmpdir; tmpdir=$(setup_workflow_test_repo "superci-expr-array.yml")
+  trap "rm -rf $tmpdir" RETURN
+  cd "$tmpdir"
+
+  local output exit_code=0
+  output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
+  [[ $exit_code -eq 2 ]] || { echo "expected exit 2 (warn) for an expression inside a runs-on list, got $exit_code: $output" >&2; return 1; }
+}
+
+test_runner_linter_indexed_private_key_fails() {
+  local tmpdir; tmpdir=$(setup_workflow_test_repo "superci-private-key-indexed.yml")
+  trap "rm -rf $tmpdir" RETURN
+  cd "$tmpdir"
+  printf '%s\n' "$superci_label" > scripts/security/self-hosted-runner-allowlist.txt
+
+  local output exit_code=0
+  output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
+  [[ $exit_code -eq 1 ]] || { echo "expected exit 1 for secrets['..._PRIVATE_KEY'] on a self-hosted runner, got $exit_code: $output" >&2; return 1; }
+  echo "$output" | grep -q 'PRIVATE_KEY' || { echo "expected the private-key FAIL line, got: $output" >&2; return 1; }
+}
+
 for fn in $(declare -F | awk '/^declare -f test_/ {print $3}'); do
   run_test "$fn"
 done

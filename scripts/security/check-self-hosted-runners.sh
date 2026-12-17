@@ -79,7 +79,8 @@ for job_name, job in jobs.items():
 
 
 hosted_re = re.compile(r"(ubuntu|windows|macos)-[A-Za-z0-9._-]+")
-private_key_re = re.compile(r"secrets\.[A-Za-z0-9_]*PRIVATE_KEY", re.IGNORECASE)
+# Dotted (secrets.X) and indexed (secrets['X'] / secrets["X"]) access; json.dumps escapes the double quote.
+private_key_re = re.compile(r"secrets(?:\.|\[\s*\\?['\"])[A-Za-z0-9_]*PRIVATE_KEY", re.IGNORECASE)
 workflow_env = json.dumps(doc.get("env") or {})
 
 
@@ -116,6 +117,8 @@ for job_name, job in jobs.items():
             payload = {"expr": True, "raw": ro}
         else:
             payload = ro
+    elif isinstance(ro, list) and any(expr_re.search(str(x)) for x in ro):
+        payload = {"expr": True, "raw": json.dumps(ro)}
     elif isinstance(ro, list):
         payload = list(ro)
     else:
