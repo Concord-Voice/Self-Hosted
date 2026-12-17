@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,7 +30,7 @@ func runPhoneMFAControl(args []string) int {
 	if args[0] == "validate" {
 		return runPhoneMFAValidation(args[1:], os.LookupEnv)
 	}
-	if args[0] != "close" && args[0] != "status" && args[0] != "reopen" {
+	if !slices.Contains([]string{"close", "status", "reopen", "resolve"}, args[0]) {
 		return phoneMFAControlUsage()
 	}
 	databaseURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
@@ -55,7 +56,8 @@ func runPhoneMFAValidation(args []string, lookup func(string) (string, bool)) in
 	}
 	phone, err := config.LoadPhoneMFAValidationConfig(lookup, requireEnabled)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, phoneMFAValidationFailure)
+		// The config package's validation errors name settings, never values.
+		fmt.Fprintf(os.Stderr, "%s: %v\n", phoneMFAValidationFailure, err)
 		return 1
 	}
 	if !phone.Enabled {
@@ -64,13 +66,14 @@ func runPhoneMFAValidation(args []string, lookup func(string) (string, bool)) in
 	}
 	version, err := phoneMFAKeyVersion(lookup)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, phoneMFAValidationFailure)
+		fmt.Fprintf(os.Stderr, "%s: MFA_ENCRYPTION_KEY_VERSION must be an integer\n", phoneMFAValidationFailure)
 		return 1
 	}
 	active, _ := lookup("MFA_ENCRYPTION_KEY")
 	retired, _ := lookup("MFA_ENCRYPTION_KEYS_RETIRED")
 	if _, err := mfa.ParseKeyring(active, version, retired); err != nil {
-		fmt.Fprintln(os.Stderr, phoneMFAValidationFailure)
+		// A keyring error can quote key material, so print only the setting it names.
+		fmt.Fprintf(os.Stderr, "%s: %s is invalid\n", phoneMFAValidationFailure, keyringErrorSetting(err))
 		return 1
 	}
 	fmt.Println("phone MFA configuration valid")
@@ -105,27 +108,91 @@ func runPhoneMFAControlVerb(ctx context.Context, db *sql.DB, args []string) int 
 		}
 		state, err = phonedispatch.Close(ctx, db)
 	case "reopen":
-		if len(args) != 3 || args[1] != "--revision" {
-			return phoneMFAControlUsage()
-		}
-		revision, parseErr := strconv.ParseInt(args[2], 10, 64)
-		if parseErr != nil || revision < 1 {
+		revision, ok := phoneMFARevisionArg(args)
+		if !ok {
 			return phoneMFAControlUsage()
 		}
 		state, err = phonedispatch.Reopen(ctx, db, revision)
+	case "resolve":
+		revision, ok := phoneMFARevisionArg(args)
+		if !ok {
+			return phoneMFAControlUsage()
+		}
+		var resolved []phonedispatch.Resolved
+		state, resolved, err = phonedispatch.Resolve(ctx, db, revision)
+		// The operator's record of every permit removed by hand.
+		for _, r := range resolved {
+			fmt.Printf("phone MFA dispatch permit resolved dispatch_id=%s revision=%d created_at=%s\n",
+				r.DispatchID, r.Revision, r.CreatedAt.UTC().Format(time.RFC3339))
+		}
 	default:
 		return phoneMFAControlUsage()
 	}
 	return reportPhoneMFAControl(args[0], state, err)
 }
 
+// phoneMFARevisionArg parses `<verb> --revision N`.
+func phoneMFARevisionArg(args []string) (int64, bool) {
+	if len(args) != 3 || args[1] != "--revision" {
+		return 0, false
+	}
+	revision, err := strconv.ParseInt(args[2], 10, 64)
+	return revision, err == nil && revision >= 1
+}
+
+// keyringErrorSetting names the setting a keyring error is about. Its message
+// can quote key material, so only the leading setting name is ever printed.
+func keyringErrorSetting(err error) string {
+	for _, name := range []string{"MFA_ENCRYPTION_KEYS_RETIRED", "MFA_ENCRYPTION_KEY_VERSION", "MFA_ENCRYPTION_KEY"} {
+		if strings.HasPrefix(err.Error(), name) {
+			return name
+		}
+	}
+	return "the MFA encryption keyring"
+}
+
+// phoneMFAControlErrorClass maps a control error to a fixed class. The error
+// text itself can carry connection details, so it is never printed.
+func phoneMFAControlErrorClass(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, phonedispatch.ErrGateChanged), errors.Is(err, sql.ErrNoRows):
+		return "gate_changed"
+	default:
+		return "database"
+	}
+}
+
 func reportPhoneMFAControl(verb string, state phonedispatch.State, err error) int {
+	if errors.Is(err, phonedispatch.ErrCloseNotCommitted) {
+		// Admission may still be open: nothing was closed.
+		fmt.Fprintf(os.Stderr, "phone MFA dispatch closure not committed error_class=%s\n", phoneMFAControlErrorClass(err))
+		return 1
+	}
 	if err != nil && verb != "close" {
-		fmt.Fprintln(os.Stderr, "phone MFA dispatch control refused")
+		fmt.Fprintf(os.Stderr, "phone MFA dispatch control refused error_class=%s\n", phoneMFAControlErrorClass(err))
+		return 1
+	}
+	if verb == "resolve" && err == nil && state.Pending != 0 {
+		// resolve closed nothing: these permits are too young to remove.
+		fmt.Fprintf(os.Stderr, "phone MFA dispatch permits still outstanding: %d\n", state.Pending)
+		_ = printPhoneMFAControlState(os.Stderr, state)
 		return 1
 	}
 	if err != nil || (!state.Open && state.Pending != 0) {
-		fmt.Fprintln(os.Stderr, "phone MFA dispatch closure unconfirmed")
+		// The closure committed; earlier senders may still start until
+		// pending reaches 0 at the closed revision.
+		msg := fmt.Sprintf("phone MFA dispatch closure unconfirmed: committed, waiting on %d unresolved permit(s)", state.Pending)
+		if state.Revision == 0 {
+			msg = "phone MFA dispatch closure unconfirmed: committed, permit count unknown"
+		}
+		if err != nil {
+			msg += " error_class=" + phoneMFAControlErrorClass(err)
+		}
+		fmt.Fprintln(os.Stderr, msg)
 		_ = printPhoneMFAControlState(os.Stderr, state)
 		return 1
 	}
@@ -144,6 +211,6 @@ func printPhoneMFAControlState(w io.Writer, state phonedispatch.State) error {
 }
 
 func phoneMFAControlUsage() int {
-	fmt.Fprintln(os.Stderr, "usage: control-plane phone-mfa validate [--require-enabled]|status|close|reopen --revision N")
+	fmt.Fprintln(os.Stderr, "usage: control-plane phone-mfa validate [--require-enabled]|status|close|reopen --revision N|resolve --revision N")
 	return 64
 }

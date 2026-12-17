@@ -1,0 +1,16 @@
+name: SuperCI unpinned
+on: pull_request
+jobs:
+  superci:
+    uses: supercorp-ai/superci/.github/workflows/route.yml@v0
+    with:
+      jobs: |
+        control-plane: { runs-on: superci/cpu=8/ram=16/queue=docker, count: 5 }
+  shard:
+    needs: superci
+    runs-on: ${{ vars.SUPERCI_ROUTING != 'off' && fromJSON(needs.superci.outputs.runs-on).control-plane[strategy.job-index] || 'ubuntu-24.04' }}
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - run: echo ok

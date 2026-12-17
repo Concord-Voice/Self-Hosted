@@ -206,7 +206,7 @@ func TestDeleteAccountBillingErasure_SubscriptionEnqueueFaultFailsErasure(t *tes
 	customer := seedStripeSubscription(t, db, erased, "cus_test_"+uuid.NewString())
 
 	hook, wrapped := stmthook.Open(t)
-	hook.Arm([]string{"SELECT DISTINCT stripe_customer_id FROM subscriptions"}, nil, stmthook.ErrInjected)
+	hook.Arm([]string{"SELECT stripe_customer_id FROM subscriptions"}, nil, stmthook.ErrInjected)
 
 	err := NewAccountService(wrapped, logger.New("test")).DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String())
 
@@ -238,7 +238,7 @@ func TestDeleteAccountBillingErasure_ServerSubscriptionEnqueueFaultFailsErasure(
 	erased := testdb.CreateUser(t, db)
 
 	hook, wrapped := stmthook.Open(t)
-	hook.Arm([]string{"SELECT DISTINCT stripe_customer_id FROM server_subscriptions"}, nil, stmthook.ErrInjected)
+	hook.Arm([]string{"SELECT stripe_customer_id FROM server_subscriptions"}, nil, stmthook.ErrInjected)
 
 	err := NewAccountService(wrapped, logger.New("test")).DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String())
 

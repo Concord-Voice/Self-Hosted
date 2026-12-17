@@ -1,0 +1,7 @@
+name: Caller passing a private key under another name
+on: push
+jobs:
+  sign:
+    uses: ./.github/workflows/callee.yml
+    secrets:
+      SIGNING_KEY: ${{ secrets.DEPLOY_PRIVATE_KEY }}
