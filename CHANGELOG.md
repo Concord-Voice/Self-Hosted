@@ -30,7 +30,9 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-You can now offer optional phone MFA through Twilio Verify while keeping email delivery independent. Servers on Mach 2+ and self-hosted deployments can also configure a short Unicode server tag with a curated badge icon and accent color.
+## [0.5.0] - 2026-12-17
+
+You can now offer optional phone MFA through Twilio Verify while keeping email delivery independent. Servers on Mach 2+ and self-hosted deployments can also configure a short Unicode server tag with a curated badge icon and accent color. Before you upgrade, read the breaking changes below: an account-key authority set up on 0.4.0 or 0.4.1 must run `concord-selfhost authority upgrade-contract`, then `concord-selfhost authority renew`, before it starts.
 
 ### Added
 
