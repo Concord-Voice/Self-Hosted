@@ -107,7 +107,30 @@ func TestRunPhoneMFAValidationUsesOnlyProvidedEnvironment(t *testing.T) {
 			})
 			assert.Equal(t, 1, code)
 			assert.Empty(t, stdout)
-			assert.Equal(t, "phone MFA validation failed\n", stderr)
+			assert.Equal(t, "phone MFA validation failed: MFA_ENCRYPTION_KEY_VERSION must be an integer\n", stderr)
+		})
+	}
+
+	// A bad setting is named; its value never reaches the output.
+	const badValue = "zz-not-a-valid-setting-zz"
+	for _, tc := range []struct{ key, name string }{
+		{"MFA_ENCRYPTION_KEY", "MFA_ENCRYPTION_KEY"},
+		{"PHONE_MFA_CONSENT_RETENTION_DAYS", "PHONE_MFA_CONSENT_RETENTION_DAYS"},
+	} {
+		t.Run("names "+tc.key, func(t *testing.T) {
+			bad := make(map[string]string, len(values))
+			for key, value := range values {
+				bad[key] = value
+			}
+			bad[tc.key] = badValue
+			code, stdout, stderr := capturePhoneMFAControlOutput(t, func() int {
+				return runPhoneMFAValidation([]string{"--require-enabled"}, func(key string) (string, bool) { value, ok := bad[key]; return value, ok })
+			})
+			assert.Equal(t, 1, code)
+			assert.Empty(t, stdout)
+			assert.Contains(t, stderr, "phone MFA validation failed: ")
+			assert.Contains(t, stderr, tc.name)
+			assert.NotContains(t, stderr, badValue)
 		})
 	}
 }

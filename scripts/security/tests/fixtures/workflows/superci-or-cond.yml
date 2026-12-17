@@ -1,0 +1,14 @@
+name: SuperCI condition with an or
+on: pull_request
+jobs:
+  superci:
+    uses: supercorp-ai/superci/.github/workflows/route.yml@db8dfcc3f94f4b702d5aed6d6d5e8d4ca4a7c663
+    with:
+      jobs: |
+        control-plane: { runs-on: superci/cpu=8/ram=16/queue=docker, count: 5 }
+  shard:
+    needs: superci
+    # `||` binds looser than `&&`, so vars.RUNNER itself could be the label.
+    runs-on: ${{ vars.RUNNER || true && fromJSON(needs.superci.outputs.runs-on).control-plane[strategy.job-index] || 'ubuntu-24.04' }}
+    steps:
+      - run: echo ok

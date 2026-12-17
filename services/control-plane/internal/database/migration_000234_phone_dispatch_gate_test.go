@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phonedispatch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -68,6 +70,7 @@ func TestMigration000234PhoneDispatchGateDownRefusesClosedOrOutstandingPermit(t 
 		require.NoError(t, err)
 		_, err = tx.Exec(downSQL)
 		require.Error(t, err)
+		migrationRequirePQError(t, err, "23001", "")
 		assert.Contains(t, err.Error(), "admission is closed")
 		_, err = tx.Exec(`ROLLBACK TO SAVEPOINT phone_dispatch_gate_closed`)
 		require.NoError(t, err)
@@ -88,6 +91,7 @@ func TestMigration000234PhoneDispatchGateDownRefusesClosedOrOutstandingPermit(t 
 		require.NoError(t, err)
 		_, err = tx.Exec(downSQL)
 		require.Error(t, err)
+		migrationRequirePQError(t, err, "23001", "")
 		assert.Contains(t, err.Error(), "unresolved permit")
 		_, err = tx.Exec(`ROLLBACK TO SAVEPOINT phone_dispatch_gate_permit`)
 		require.NoError(t, err)
@@ -143,6 +147,42 @@ func TestMigration000234PhoneDispatchGateDownUsesCurrentSchema(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tx.QueryRow(`SELECT admission_open FROM phone_mfa_dispatch_gate WHERE singleton`).Scan(&open))
 	assert.True(t, open)
+}
+
+// An admission reads the gate (OpenRevision) before Admit inserts its permit.
+// A down that starts in between must wait on the gate, let the admission
+// commit, then refuse the permit it left: locking permits first deadlocks.
+func TestMigration000234PhoneDispatchGateDownWaitsForLiveAdmission(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	admission, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer migrationRollback(t, admission)
+	rev, err := phonedispatch.OpenRevision(ctx, admission)
+	require.NoError(t, err)
+
+	downSQL := migrationReadFile(t, "../../migrations/000234_add_phone_dispatch_gate.down.sql")
+	downErr := make(chan error, 1)
+	go func() {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			downErr <- err
+			return
+		}
+		defer func() { _ = tx.Rollback() }()
+		_, err = tx.ExecContext(ctx, downSQL)
+		downErr <- err
+	}()
+	testdb.WaitForRelationLockWaiter(t, db, "phone_mfa_dispatch_gate", "AccessExclusiveLock")
+
+	require.NoError(t, phonedispatch.Admit(ctx, admission, rev, uuid.NewString()))
+	require.NoError(t, admission.Commit())
+	err = <-downErr
+	require.Error(t, err)
+	migrationRequirePQError(t, err, "23001", "")
 }
 
 func TestMigration000234PhoneDispatchGateDownHonorsLockTimeout(t *testing.T) {

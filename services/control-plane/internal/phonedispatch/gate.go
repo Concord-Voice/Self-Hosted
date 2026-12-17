@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -56,7 +57,13 @@ func Finish(ctx context.Context, db *sql.DB, dispatchID string, revision int64) 
 	return err
 }
 
-var errGateChanged = errors.New("phone dispatch gate changed or has unresolved sends")
+// ErrGateChanged reports a gate that moved, or permits that are still
+// unresolved, under a revision-bound operation.
+var ErrGateChanged = errors.New("phone dispatch gate changed or has unresolved sends")
+
+// ErrCloseNotCommitted means Close never committed the closure, so admission
+// may still be open. Any other Close error comes after the closure committed.
+var ErrCloseNotCommitted = errors.New("phone dispatch closure not committed")
 
 // Close commits closure before waiting. A canceled wait never reopens the gate.
 // Until confirmation the caller must assume previous senders can still start.
@@ -66,17 +73,19 @@ func Close(ctx context.Context, db *sql.DB) (State, error) {
  SET admission_open=false, revision=revision+CASE WHEN admission_open THEN 1 ELSE 0 END,
  updated_at=clock_timestamp() WHERE singleton RETURNING revision`).Scan(&rev)
 	if err != nil {
-		return State{}, err
+		return State{}, fmt.Errorf("%w: %w", ErrCloseNotCommitted, err)
 	}
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
+	var last State // the last count read; zero until one is
 	for {
 		s, err := Status(ctx, db)
 		if err != nil {
-			return State{}, err
+			return last, err
 		}
+		last = s
 		if s.Open || s.Revision != rev {
-			return s, errGateChanged
+			return s, ErrGateChanged
 		}
 		if s.Pending == 0 {
 			return s, nil
@@ -111,7 +120,7 @@ func Reopen(ctx context.Context, db *sql.DB, revision int64) (State, error) {
  AND NOT EXISTS(SELECT 1 FROM phone_mfa_dispatch_permits)
  RETURNING revision,admission_open`, current).Scan(&s.Revision, &s.Open)
 	if errors.Is(err, sql.ErrNoRows) {
-		return State{}, errGateChanged
+		return State{}, ErrGateChanged
 	}
 	if err != nil {
 		return State{}, err
@@ -120,4 +129,68 @@ func Reopen(ctx context.Context, db *sql.DB, revision int64) (State, error) {
 		return State{}, err
 	}
 	return s, nil
+}
+
+// ResolveMinAge is the youngest permit Resolve removes. A sender must start
+// its provider call by its dispatch deadline, at most 10 seconds after it
+// reserved the permit, and then has a few seconds to record and finish. A
+// permit this old has no live owner unless that owner's process is suspended,
+// which the operator rules out before calling Resolve.
+const ResolveMinAge = time.Minute
+
+// Resolved is one permit Resolve removed.
+type Resolved struct {
+	DispatchID string
+	Revision   int64
+	CreatedAt  time.Time
+}
+
+// Resolve removes permits whose sender was lost, after the operator has
+// verified that no replica can still start a provider call for them (every
+// sending process stopped or restarted since the permit was admitted). It
+// runs only while the gate is closed at the exact revision given, so it never
+// races an admission, and it never removes a permit younger than
+// ResolveMinAge. It never reopens the gate. The caller records what it removed.
+func Resolve(ctx context.Context, db *sql.DB, revision int64) (State, []Resolved, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return State{}, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// The gate row first, then the permits: the order Reopen takes them.
+	var current int64
+	err = tx.QueryRowContext(ctx, `SELECT revision FROM phone_mfa_dispatch_gate
+ WHERE singleton AND NOT admission_open AND revision=$1 FOR UPDATE`, revision).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return State{}, nil, ErrGateChanged
+	}
+	if err != nil {
+		return State{}, nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `DELETE FROM phone_mfa_dispatch_permits
+ WHERE created_at < clock_timestamp() - $1 * interval '1 second'
+ RETURNING dispatch_id, revision, created_at`, int64(ResolveMinAge/time.Second))
+	if err != nil {
+		return State{}, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var resolved []Resolved
+	for rows.Next() {
+		var r Resolved
+		if err = rows.Scan(&r.DispatchID, &r.Revision, &r.CreatedAt); err != nil {
+			return State{}, nil, err
+		}
+		resolved = append(resolved, r)
+	}
+	if err = rows.Err(); err != nil {
+		return State{}, nil, err
+	}
+	s := State{Revision: current}
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM phone_mfa_dispatch_permits`).Scan(&s.Pending); err != nil {
+		return State{}, nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return State{}, nil, err
+	}
+	return s, resolved, nil
 }

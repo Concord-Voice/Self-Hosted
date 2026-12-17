@@ -123,9 +123,11 @@ const DangerousPermissions = PermManageServer | PermManageRoles | PermManageChan
 	PermManageChannelPermissions | PermManageSubscription
 
 // DefinedPermissions is every bit a role may store. A role write carrying any
-// other bit is refused, so no role can hold a bit before it gains a meaning;
-// migration 000231 stripped every other bit from existing roles. A migration
-// that names a new bit needs no strip while this holds.
+// other bit is refused, so no role can hold a bit before it gains a meaning.
+// Migration 000231 stripped every other bit from existing roles, and 000236
+// repeats that strip for a database that ran 000231's first version, which had
+// none (keeping bit 36 there). A migration that names a new bit needs no strip
+// while this holds.
 const DefinedPermissions = ConcretePermissions | PermAdministrator
 
 // hasUndefinedPermissionBits reports whether p sets a bit outside DefinedPermissions.
@@ -222,8 +224,9 @@ type MFAMask struct {
 // unchanged. Otherwise bit 62 is EXPANDED into ConcretePermissions — an
 // Administrator keeps every non-dangerous concrete bit, because Permission.Has
 // stops short-circuiting once bit 62 is cleared — and the dangerous bits are
-// removed. Undefined bits 31–32 and 37–61 pass through untouched; bit 63 is
-// never set. Apply is idempotent.
+// removed. Undefined bits 31–32 and 37–61 pass through untouched, though no
+// stored role holds them: role writes refuse them and 000231/000236 cleared
+// them. Bit 63 is never set. Apply is idempotent.
 func (m MFAMask) Apply(p Permission) Permission {
 	if !m.Enforcing || m.Enrolled {
 		return p
