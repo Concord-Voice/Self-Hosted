@@ -33,6 +33,13 @@ updates:
     labels:
       - "area: deps"
       - "area: ci-cd"
+    # This repository's own reusable workflows (the Required PR build pins) move
+    # only through deliberate pin-bump PRs such as #702: each bump must also move
+    # the test copies and pass the pin verifier. Dependabot would otherwise open a
+    # new pair after every merge to main. Third-party actions still update.
+    # Recorded as kind=held-back in .github/dependency-pin-exceptions.json.
+    ignore:
+      - dependency-name: "Concord-Voice/Self-Hosted/.github/workflows/*"
     groups:
       actions-minor-patch:
         update-types: ["minor", "patch"]
