@@ -293,6 +293,21 @@ jobs:
           go-version-file: services/control-plane/go.mod
           cache-dependency-path: services/control-plane/go.sum
 
+      # The cache main's nightly saves for this job (build.yml,
+      # golangci-lint-cache), from the same runner type. Restore only.
+      # Without it golangci-lint compiles the whole module before it lints,
+      # which took about 10 minutes.
+      - name: Restore golangci-lint cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-${{ hashFiles('services/control-plane/go.sum') }}
+          restore-keys: |
+            golangci-lint-${{ runner.os }}-${{ hashFiles('services/control-plane/go.sum') }}-
+            golangci-lint-${{ runner.os }}-
+
       - name: Install golangci-lint (rev from .pre-commit-config.yaml)
         run: |
           # The rev is a frozen commit SHA; the release tag rides in its
