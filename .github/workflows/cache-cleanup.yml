@@ -1,0 +1,31 @@
+name: PR cache cleanup
+
+# Deletes a closed pull request's Actions caches. PR runs save caches on
+# refs/pull/<N>/merge and refs/pull/<N>/head that no later run can read, and
+# they push main's caches (the nightly Go build cache) out of the 10 GB limit.
+#
+# pull_request_target runs this base-branch file, never the PR's code: there is
+# no checkout, and the only input used is the PR number GitHub supplies. That
+# also covers fork PRs, whose pull_request token cannot delete caches.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  delete:
+    name: Delete PR caches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Delete caches for this PR's refs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          for ref in "refs/pull/$PR/merge" "refs/pull/$PR/head"; do
+            gh cache delete --all --ref "$ref" --succeed-on-no-caches
+          done
