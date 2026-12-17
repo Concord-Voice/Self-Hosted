@@ -179,7 +179,9 @@ grep -qF "sha384=$sha" "$ROOT/out" && grep -qF 'run concord-selfhost authority r
 before="$(cat "$AUTH/public/trust")"; : >"$CALLS"
 if run upgrade-contract; then
   [[ ! -s "$CALLS" && "$(cat "$AUTH/public/trust")" == "$before" ]] && grep -qF 'already on contract v1 rev 2' "$ROOT/out" \
-    && pass "a second upgrade-contract does nothing" || fail "second run: $(cat "$ROOT/out") calls: $(cat "$CALLS")"
+    && grep -qF "sha384=$sha" "$ROOT/out" \
+    && pass "a second upgrade-contract does nothing and prints the anchors digest again" \
+    || fail "second run: $(cat "$ROOT/out") calls: $(cat "$CALLS")"
 else
   fail "a second upgrade-contract failed: $(cat "$ROOT/out")"
 fi
@@ -243,12 +245,86 @@ fixture
 cp "$FIX/ceremony/delegation-2.signed" "$AUTH/ceremony/delegation-1.signed"
 if run upgrade-contract; then
   fail "upgrade-contract converted a realm convert-rev1 refuses"
-elif grep -qF 'delegation-1.signed differs from the trust' "$ROOT/out" && grep -qF 'nothing was changed' "$ROOT/out" \
+elif grep -qF 'delegation-1.signed differs from the trust' "$ROOT/out" && grep -qF 'the authority and its files were not changed' "$ROOT/out" \
+     && grep -qF 'must be re-initialised' "$ROOT/out" \
      && [[ ! -e "$AUTH/ceremony/rev1" && ! -e "$AUTH/tools/authority-ceremony.next" && ! -e "$AUTH/public/contract-rev" ]] \
      && ! grep -qE 'compose .* (stop|run|up) ' "$CALLS" && cmp -s "$AUTH/public/trust" "$FIX/public/trust"; then
   pass "a conversion refusal is shown and changes nothing"
 else
   fail "converter refusal: $(cat "$ROOT/out") calls: $(cat "$CALLS")"
+fi
+
+# stopped_after_swap — a fixture on which a run stopped at migrate: the
+# archive made, the converted files swapped in, no record.
+stopped_after_swap() {
+  fixture; docker_set COMPOSE_FAIL=migrate
+  run upgrade-contract && fail "upgrade-contract finished with migrate failing"
+  docker_reset; : >"$CALLS"
+}
+
+# A conversion failure on a later run keeps the archive and asks for a
+# re-run. It never advises re-initialising: the files were swapped in.
+stopped_after_swap
+mv "$AUTH/root-keys/primary-b.pem" "$WORK/primary-b.moved"
+if run upgrade-contract; then
+  fail "upgrade-contract converted without primary B"
+elif grep -qF 'fix the cause shown above and run concord-selfhost authority upgrade-contract again' "$ROOT/out" \
+     && ! grep -qE 're-initialis|not changed' "$ROOT/out" \
+     && cmp -s "$AUTH/ceremony/rev1/trust" "$FIX/public/trust" \
+     && [[ ! -e "$AUTH/tools/authority-ceremony.next" && ! -e "$AUTH/public/contract-rev" ]]; then
+  pass "a conversion failure on a re-run keeps the archive and asks for another run"
+else
+  fail "converter failure on a re-run: $(cat "$ROOT/out")"
+fi
+mv "$WORK/primary-b.moved" "$AUTH/root-keys/primary-b.pem"
+: >"$CALLS"
+run upgrade-contract && upgraded && pass "with the cause gone, the next run finishes" \
+  || fail "after a converter failure on a re-run: $(cat "$ROOT/out")"
+
+# The archive lost after the swap: this run would archive revision-2 files,
+# and the reset would have nothing to drop. It refuses, removes what it made,
+# and names the backup; with the archive restored, a re-run finishes.
+stopped_after_swap
+rm -rf -- "$AUTH/ceremony/rev1"
+if run upgrade-contract; then
+  fail "upgrade-contract ran on revision-2 files without the original archive"
+elif grep -qF "Restore $AUTH/ceremony/rev1 from a backup" "$ROOT/out" \
+     && [[ ! -e "$AUTH/ceremony/rev1" && ! -e "$AUTH/tools/authority-ceremony.next" && ! -e "$AUTH/public/contract-rev" ]] \
+     && ! grep -qE 'compose .* (stop|run|up) ' "$CALLS"; then
+  pass "a lost archive is refused, naming the backup to restore"
+else
+  fail "lost archive: $(cat "$ROOT/out") calls: $(cat "$CALLS")"
+fi
+mkdir -m 0700 "$AUTH/ceremony/rev1"
+cp "$FIX/public/anchors" "$FIX/public/trust" "$FIX/ceremony/delegation-1.signed" "$FIX/ceremony/delegation-2.signed" "$AUTH/ceremony/rev1/"
+: >"$CALLS"
+if run upgrade-contract && upgraded && grep -qF -- "legacy-trust-reset --realm $REALM --drop ${OLD[0]} --drop ${OLD[1]}" "$CALLS"; then
+  pass "with the archive restored, a re-run resets the revision-1 digests and finishes"
+else
+  fail "after restoring the archive: $(cat "$ROOT/out")"
+fi
+
+# The digest is printed before the record is written, so a run that cannot
+# write the record has still printed it.
+fixture; mkdir "$AUTH/public/contract-rev.next"
+if run upgrade-contract; then
+  fail "upgrade-contract wrote the record through a directory"
+elif grep -qF "cannot write $AUTH/public/contract-rev" "$ROOT/out" && [[ ! -e "$AUTH/public/contract-rev" ]] \
+     && grep -qF "sha384=$(openssl dgst -sha384 -r "$AUTH/public/anchors" | cut -c1-96)" "$ROOT/out"; then
+  pass "the anchors digest is printed before the record is written"
+else
+  fail "record write failure: $(cat "$ROOT/out")"
+fi
+
+# A FILE.next planted as a symlink is replaced, never written through.
+fixture
+printf 'victim\n' >"$WORK/victim"
+for l in public/trust.next ceremony/delegation-2.signed.next public/contract-rev.next; do ln -s "$WORK/victim" "$AUTH/$l"; done
+if run upgrade-contract && upgraded && [[ "$(cat "$WORK/victim")" == victim ]] \
+   && [[ ! -L "$AUTH/public/trust" && ! -L "$AUTH/ceremony/delegation-2.signed" && ! -L "$AUTH/public/contract-rev" ]]; then
+  pass "a symlink at FILE.next is not followed"
+else
+  fail "symlinked FILE.next: victim=$(cat "$WORK/victim") $(ls -l "$AUTH/public" "$AUTH/ceremony") $(cat "$ROOT/out")"
 fi
 
 # An authority without the realm record is refused before anything runs.

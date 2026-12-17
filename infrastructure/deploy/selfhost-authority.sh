@@ -239,9 +239,12 @@ _authority_trust_value() {
   printf '%s\n' "$v"
 }
 
-# _authority_public DIR NAME VALUE — VALUE in DIR/public/NAME, mode 0644, by a rename.
+# _authority_public DIR NAME VALUE — VALUE in DIR/public/NAME, mode 0644, by a
+# rename. A NAME.next already there, a symlink included, is removed first, so
+# the write never goes through it.
 _authority_public() {
-  printf '%s\n' "$3" >"$1/public/$2.next" && chmod 0644 "$1/public/$2.next" && mv -f -- "$1/public/$2.next" "$1/public/$2"
+  rm -f -- "$1/public/$2.next" && printf '%s\n' "$3" >"$1/public/$2.next" && chmod 0644 "$1/public/$2.next" \
+    && mv -f -- "$1/public/$2.next" "$1/public/$2"
 }
 
 # _authority_build_tool DIR NAME — the ceremony tool from this checkout, built
@@ -734,14 +737,16 @@ _authority_renew_swap() {
 #   2. the original anchors, trust and delegation records, archived once to
 #      ceremony/rev1/; every run converts from there, and none changes it;
 #   3. convert-rev1 from the archive into a fresh staging directory, with
-#      primaries A and B as renew signs; a refusal (a realm with a
-#      succession) removes what this run made and changes nothing else, and
-#      exit 3 means the archive is already revision 2;
+#      primaries A and B as renew signs. On the run that made the archive, a
+#      refusal (a realm with a succession) removes what this run made and
+#      changes nothing else; on a later run it keeps the archive. Exit 3
+#      means the archive is already revision 2, which is refused when this
+#      run made it: the originals were swapped out by an earlier run;
 #   4. the authority stopped, and the converted files swapped in;
 #   5. its database started, then migrate and legacy-trust-reset, which
 #      deletes the revision-1 delegation rows the archive's trust lists;
 #   6. the new tool swapped in, the authority started and checked;
-#   7. public/contract-rev, last.
+#   7. the new anchors digest printed, then public/contract-rev, last.
 _authority_upgrade_contract() {
   (( $# == 0 )) || { _authority_fail 'usage: concord-selfhost authority upgrade-contract'; return 1; }
   _authority_require_root || return 1
@@ -759,6 +764,7 @@ _authority_upgrade_contract() {
     || { _authority_fail "$dir/public/realm-id is missing: authority init or upgrade did not finish, or ran before this record existed. As root, write the realm_id from $dir/ceremony/anchors.json to $dir/public/realm-id, mode 0644, then run upgrade-contract again"; return 1; }
   if [[ "$(cat -- "$dir/public/contract-rev" 2>/dev/null)" == "$AUTHORITY_CONTRACT_REV" ]]; then
     echo "The account-key authority is already on contract v1 rev $AUTHORITY_CONTRACT_REV: nothing to do."
+    _authority_upgrade_digest "$dir" || _authority_warn "cannot read the digest of $dir/public/anchors"
     return 0
   fi
   selfhost_storage_project_identity "$PROJECT_ROOT" || return 1
@@ -767,7 +773,7 @@ _authority_upgrade_contract() {
 
 _authority_upgrade_steps() {
   local dir="$1" realm="$2" tool="$1/tools/authority-ceremony" next="$1/tools/authority-ceremony.next"
-  local archive="$1/ceremony/rev1" stage="$1/contract-stage" out rc=0 made=0 d sha
+  local archive="$1/ceremony/rev1" stage="$1/contract-stage" out rc=0 made=0 d
   local -a drop=()
   echo "Building the ceremony tool and the authority image..."
   _authority_build_tool "$dir" authority-ceremony.next || return 1
@@ -795,11 +801,27 @@ _authority_upgrade_steps() {
       fi
       mapfile -t drop <<<"$d"
       ;;
-    3) echo "The archive is already contract v1 rev 2: nothing to convert." ;;
+    3)
+      # An archive this run made from files already in rev 2: an earlier run
+      # swapped them in and the revision-1 originals are gone, so the reset
+      # would have nothing to drop.
+      if (( made )); then
+        rm -rf -- "$archive"
+        rm -f -- "$next"
+        _authority_fail "$archive is missing and the files in $dir are already contract v1 rev $AUTHORITY_CONTRACT_REV: an earlier run swapped them in, and the revision-1 originals it needs are gone. Restore $archive from a backup, then run concord-selfhost authority upgrade-contract again"
+        return 1
+      fi
+      echo "The archive is already contract v1 rev $AUTHORITY_CONTRACT_REV: nothing to convert."
+      ;;
     *)
-      (( made )) && rm -rf -- "$archive"
       rm -f -- "$next"
-      _authority_fail "convert-rev1 refused (above), and nothing was changed. A realm it cannot convert must be re-initialised (docs/self-hosting/authority-contract-upgrade.md)"
+      if (( made )); then
+        # The first run: no archive before it, so nothing has been swapped in.
+        rm -rf -- "$archive"
+        _authority_fail "convert-rev1 refused (above); the authority and its files were not changed. A realm it cannot convert must be re-initialised (docs/self-hosting/authority-contract-upgrade.md)"
+      else
+        _authority_fail "convert-rev1 failed (above): fix the cause shown above and run concord-selfhost authority upgrade-contract again"
+      fi
       return 1
       ;;
   esac
@@ -815,7 +837,7 @@ _authority_upgrade_steps() {
   _authority_compose --profile authority-owner run --rm authority-owner migrate --realm "$realm" \
     || { _authority_fail 'migrate failed; the authority is stopped'; return 1; }
   local -a args=(--realm "$realm")
-  for d in "${drop[@]}"; do args+=(--drop "$d"); done
+  for d in ${drop[@]+"${drop[@]}"}; do args+=(--drop "$d"); done
   _authority_compose --profile authority-owner run --rm authority-owner legacy-trust-reset "${args[@]}" \
     || { _authority_fail 'legacy-trust-reset failed; the authority is stopped'; return 1; }
 
@@ -825,17 +847,29 @@ _authority_upgrade_steps() {
   _authority_running \
     || { _authority_fail 'the authority did not stay up on the converted files: fix the cause from its logs, then run concord-selfhost authority upgrade-contract again'; return 1; }
   _authority_record_not_after "$tool" "$dir" || _authority_warn "health's expiry record was not updated"
+  echo "The account-key authority is running on the converted files (realm $realm)."
+  # Before the record, so a run that stops here has printed it; every later
+  # run prints it again.
+  _authority_upgrade_digest "$dir" || { _authority_fail "cannot read the digest of $dir/public/anchors"; return 1; }
   # Last, as the mark of a finished upgrade: renew and up require it.
   _authority_public "$dir" contract-rev "$AUTHORITY_CONTRACT_REV" || { _authority_fail "cannot write $dir/public/contract-rev"; return 1; }
   rm -rf -- "$stage"
-  sha="$(openssl dgst -sha384 -r "$dir/public/anchors" | cut -c1-96)"
   cat <<EOF
 The account-key authority is on contract v1 rev $AUTHORITY_CONTRACT_REV (realm $realm).
-  The anchors gained a field, so their digest changed. Record the new one
-  where you recorded the digest that authority init printed:
-    sha384=$sha
   The original files stay in $archive.
   Now run concord-selfhost authority renew.
+EOF
+}
+
+# _authority_upgrade_digest DIR — the SHA-384 of DIR/public/anchors, for the
+# operator to record where they recorded the digest authority init printed.
+_authority_upgrade_digest() {
+  local sha
+  sha="$(openssl dgst -sha384 -r "$1/public/anchors" | cut -c1-96)" && [[ "$sha" =~ ^[0-9a-f]{96}$ ]] || return 1
+  cat <<EOF
+  The anchors gained a field in contract v1 rev $AUTHORITY_CONTRACT_REV, so their digest changed. Record
+  the new one where you recorded the digest that authority init printed:
+    sha384=$sha
 EOF
 }
 
@@ -867,7 +901,7 @@ _authority_upgrade_swap() {
       *) _authority_fail "the conversion wrote an unexpected file $f"; return 1 ;;
     esac
     _authority_regular "$f" || return 1
-    if ! { cp -- "$f" "$dst.next" && chmod "$mode" "$dst.next" && mv -f -- "$dst.next" "$dst"; }; then
+    if ! { rm -f -- "$dst.next" && cp -- "$f" "$dst.next" && chmod "$mode" "$dst.next" && mv -f -- "$dst.next" "$dst"; }; then
       _authority_fail "cannot install $dst"
       return 1
     fi
