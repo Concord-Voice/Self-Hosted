@@ -51,10 +51,10 @@ var (
 	// be unusable; skipped it would strand them at the revoked epoch with no
 	// way to claim out. The batch is refused so the caller refetches.
 	errDMEpochClaimStaleRecipient = errors.New("dm epoch claim wrapped for a recipient whose key changed")
-	// errDuplicateWrappedRecipient rejects two textual UUID aliases carrying
-	// conflicting material for one recipient. Choosing either entry would make
-	// a key-distribution request nondeterministic.
-	errDuplicateWrappedRecipient = errors.New("wrapped-key request has conflicting recipient aliases")
+	// errDuplicateWrappedRecipient rejects two textual UUID aliases of one
+	// recipient inside one map, whatever their values. Choosing either entry
+	// would make a key-distribution request nondeterministic.
+	errDuplicateWrappedRecipient = errors.New("wrapped-key request has duplicate recipient aliases")
 )
 
 // dmEpochClaimStaleError carries the epoch the conversation is actually at so
@@ -155,6 +155,13 @@ func (h *Handler) RotateDMKey(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyWrappedKeys})
 		return
 	}
+	// Refused before the budget reservation below, so a malformed map spends
+	// no rotation budget.
+	wrappedKeys, wrappedKeyVersions, ok := h.admitWrappedKeyMaps(c, req.WrappedKeys, req.WrappedKeyVersions)
+	if !ok {
+		return
+	}
+	req.WrappedKeys, req.WrappedKeyVersions = wrappedKeys, wrappedKeyVersions
 
 	// The per-conversation budget (10 per 24 h) is shared with the unified
 	// route and counts committed unfenced rotations only. A slot is reserved

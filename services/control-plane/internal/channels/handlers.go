@@ -153,6 +153,10 @@ type Handler struct {
 	// afterDMSuccessorAdmitHook runs inside the DM distribution transaction
 	// right after a successor claim is admitted. Nil in production.
 	afterDMSuccessorAdmitHook func(*sql.Tx)
+	// afterWrappedKeyMapsAdmitted runs on a wrap route right after its request
+	// maps pass validateWrappedKeyVersions, before any transaction opens. Nil
+	// in production.
+	afterWrappedKeyMapsAdmitted func()
 }
 
 // SetAuthorityHandler wires the RBAC authority coordinator used only for
@@ -202,9 +206,10 @@ type CreateChannelRequest struct {
 	GroupID     *string           `json:"group_id,omitempty"`     // Channel group (category); nil = uncategorized
 	WrappedKeys map[string]string `json:"wrapped_keys,omitempty"` // user_id → wrapped CSK (required for all channels)
 	// WrappedKeyVersions carries the public_keys.key_version each initial-member
-	// CSK was wrapped against (#2420; optional, fail-open when absent). Guards the
-	// creator's initial wrap against a concurrent recipient key reset, same as the
-	// distribution path.
+	// CSK was wrapped against (#2420). Required: it must name exactly the
+	// WrappedKeys recipients, each at version 1 or higher
+	// (validateWrappedKeyVersions). Guards the creator's initial wrap against a
+	// concurrent recipient key reset, same as the distribution path.
 	WrappedKeyVersions map[string]int `json:"wrapped_key_versions,omitempty"`
 }
 
@@ -479,6 +484,10 @@ func (h *Handler) storeInitialChannelKeys(c *gin.Context, tx *sql.Tx, req Create
 	}
 	recipients[userID] = struct{}{}
 	if err := h.storeWrappedKeys(c.Request.Context(), tx, channelID, req.WrappedKeys, req.WrappedKeyVersions, recipients); err != nil {
+		if status, body, known := wrappedKeyVersionsResponse(err); known {
+			c.JSON(status, body)
+			return false
+		}
 		if linked {
 			h.log.Error("Failed to store linked text channel encryption keys", "error", err)
 		}
@@ -708,6 +717,13 @@ func (h *Handler) CreateChannel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyWrappedKeys})
 		return
 	}
+	// The map check reads only the body, so answering it ahead of the
+	// authorization checks discloses nothing about the server.
+	wrappedKeys, wrappedKeyVersions, ok := h.admitWrappedKeyMaps(c, req.WrappedKeys, req.WrappedKeyVersions)
+	if !ok {
+		return
+	}
+	req.WrappedKeys, req.WrappedKeyVersions = wrappedKeys, wrappedKeyVersions
 
 	if !h.admitCreateChannelRequest(c, req, userID) {
 		return
@@ -838,52 +854,34 @@ func (h *Handler) insertChannel(tx *sql.Tx, channelID string, req CreateChannelR
 	return channel, nil
 }
 
-// storeWrappedKeys inserts wrapped E2EE keys for a channel within a transaction.
-// wrappedKeyRecipientStale runs the #2420 recipient-freshness guard for one
-// initial-member wrap (channel creation). When the creator supplied the
-// wrapped-against public-key version, it verifies (FOR SHARE, serializing
-// against a concurrent ReplaceMyKeys/RecoveryResetAccount) that the recipient
-// has not rotated it; a stale recipient is skipped (stale=true) after an
-// idempotent self-heal enqueue so the servicer re-wraps to the new key. Absent
-// version → fail-open (stale=false), preserving old-client behavior.
-func wrappedKeyRecipientStale(ctx context.Context, tx *sql.Tx, channelID, memberUserID string, wrappedKeyVersions map[string]int) (bool, error) {
-	wrappedVersion, ok := wrappedKeyVersions[memberUserID]
-	if !ok {
-		return false, nil
-	}
-	fresh, err := recipientKeyFresh(ctx, tx, memberUserID, wrappedVersion)
-	if err != nil {
-		return false, err
-	}
-	if fresh {
-		return false, nil
-	}
-	if eErr := enqueueChannelKeyRequest(ctx, tx, channelID, memberUserID); eErr != nil {
-		return false, fmt.Errorf("enqueue self-heal: %w", eErr)
-	}
-	return true, nil
-}
-
+// storeWrappedKeys inserts a new channel's initial (version 1) wrapped keys for
+// the supplied recipients that are current viewers, inside the creation
+// transaction. It runs the #2420 recipient-freshness guard on the whole set in
+// one statement (splitStaleChannelKeyTargetsTx, FOR SHARE in user_id order,
+// serializing against a concurrent ReplaceMyKeys/RecoveryResetAccount): a
+// recipient wrapped against a public-key version that is no longer current,
+// or with no public key, is skipped and gets an idempotent self-heal request
+// so the servicer re-wraps to the new key. Every wrap carries a version; the
+// route has already refused a map without one.
 func (h *Handler) storeWrappedKeys(ctx context.Context, tx *sql.Tx, channelID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, recipients map[string]struct{}) error {
-	keyInsert := `
-		INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version)
-		VALUES ($1, $2, $3, 1)
-	`
-	for memberUserID, wrappedKey := range wrappedKeys {
-		if _, eligible := recipients[memberUserID]; !eligible {
-			continue
+	eligible := make([]string, 0, len(wrappedKeys))
+	for memberUserID := range wrappedKeys {
+		if _, ok := recipients[memberUserID]; ok {
+			eligible = append(eligible, memberUserID)
 		}
-		stale, sErr := wrappedKeyRecipientStale(ctx, tx, channelID, memberUserID, wrappedKeyVersions)
-		if sErr != nil {
-			return sErr
-		}
-		if stale {
-			continue // skip the stale wrap; the enqueued self-heal re-wraps it
-		}
-		if _, err := tx.ExecContext(ctx, keyInsert, channelID, memberUserID, wrappedKey); err != nil {
-			h.log.Error("Failed to store channel key", "error", err, "user_id", memberUserID)
-			return err
-		}
+	}
+	slices.Sort(eligible)
+	insert, stale, err := splitStaleChannelKeyTargetsTx(ctx, tx, eligible, wrappedKeyVersions)
+	if err != nil {
+		return err
+	}
+	if err := enqueueChannelKeyRequestsTx(ctx, tx, channelID, stale); err != nil {
+		return fmt.Errorf("enqueue self-heal: %w", err)
+	}
+	// The channel is new, so no row can conflict.
+	if _, err := insertWrappedChannelKeysTx(ctx, tx, channelID, 1, insert, wrappedKeys); err != nil {
+		h.log.Error("Failed to store channel keys", "error", err)
+		return err
 	}
 	return nil
 }
@@ -2760,9 +2758,10 @@ type DistributeChannelKeysRequest struct {
 	KeyVersion     *int              `json:"key_version,omitempty"`           // Explicit epoch for rotation (must be > current max)
 	KeyFingerprint string            `json:"key_fingerprint,omitempty"`       // SHA-256(CSK), required when claiming a rotation epoch
 	// WrappedKeyVersions carries the public_keys.key_version each CSK was wrapped
-	// against (#2420). Optional and fail-open: a recipient with no entry keeps the
-	// legacy bare insert. Shared by the channel and DM distribution paths (the DM
-	// handler binds this same struct). Serves the recipient-freshness guard.
+	// against (#2420). Required: it must name exactly the WrappedKeys
+	// recipients, each at version 1 or higher (validateWrappedKeyVersions).
+	// Shared by the channel and DM distribution paths (the DM handlers bind this
+	// same struct). Serves the recipient-freshness guard.
 	WrappedKeyVersions map[string]int `json:"wrapped_key_versions,omitempty"`
 }
 
@@ -2801,6 +2800,10 @@ func (h *Handler) distributeChannelKeysWithin(ctx context.Context, c *gin.Contex
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyWrappedKeys})
 		return
 	}
+	wrappedKeys, wrappedKeyVersions, ok := h.admitWrappedKeyMaps(c, req.WrappedKeys, req.WrappedKeyVersions)
+	if !ok {
+		return
+	}
 	if err := h.verifyChannelKeyDistributor(ctx, channelID, userID); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// A pre-check that ran out of time is not a denial.
@@ -2820,8 +2823,8 @@ func (h *Handler) distributeChannelKeysWithin(ctx context.Context, c *gin.Contex
 		actorID:                userID,
 		tokenEpoch:             middleware.TokenCredentialEpoch(c),
 		channelID:              channelID,
-		wrappedKeys:            req.WrappedKeys,
-		wrappedKeyVersions:     req.WrappedKeyVersions,
+		wrappedKeys:            wrappedKeys,
+		wrappedKeyVersions:     wrappedKeyVersions,
 		requestedKeyVersion:    req.KeyVersion,
 		rotationKeyFingerprint: rotationKeyFingerprint,
 	})
@@ -3247,8 +3250,10 @@ func userIDSet(ids []string) map[string]struct{} {
 	return set
 }
 
-// enqueueChannelKeyRequestsTx is enqueueChannelKeyRequest for a set: one
-// self-heal re-request per user (#2420), idempotent against the retry loop.
+// enqueueChannelKeyRequestsTx re-requests distribution for the recipients
+// skipped as stale: one self-heal request per user (#2420), in one statement.
+// Idempotent against the existing retry loop; ON CONFLICT DO NOTHING never
+// raises a statement error, so it cannot poison the batch transaction.
 func enqueueChannelKeyRequestsTx(ctx context.Context, tx *sql.Tx, channelID string, userIDs []string) error {
 	if len(userIDs) == 0 {
 		return nil
@@ -3258,18 +3263,6 @@ func enqueueChannelKeyRequestsTx(ctx context.Context, tx *sql.Tx, channelID stri
 		 SELECT $1, target.user_id FROM unnest($2::uuid[]) AS target(user_id)
 		 ON CONFLICT (channel_id, user_id) DO NOTHING`,
 		channelID, pq.Array(userIDs))
-	return err
-}
-
-// enqueueChannelKeyRequest re-requests distribution for a recipient skipped as
-// stale (#2420 self-heal). Idempotent against the existing retry loop; ON
-// CONFLICT DO NOTHING never raises a statement error, so it cannot poison the
-// batch transaction.
-func enqueueChannelKeyRequest(ctx context.Context, tx *sql.Tx, channelID, userID string) error {
-	_, err := tx.ExecContext(ctx,
-		`INSERT INTO pending_key_requests (channel_id, user_id)
-		 VALUES ($1, $2) ON CONFLICT (channel_id, user_id) DO NOTHING`,
-		channelID, userID)
 	return err
 }
 
@@ -3289,25 +3282,25 @@ func wellFormedChannelKeyTargets(wrappedKeys map[string]string) []string {
 
 // splitStaleChannelKeyTargetsTx separates the admitted targets the #2420
 // freshness guard refuses, because the distributor wrapped against a public-key
-// version that is no longer current, from the targets to insert. The guard
-// applies only to a target with a wrapped_key_versions entry; one without keeps
-// the legacy bare insert (fail-open for old clients).
+// version that is no longer current or the target has no public key, from the
+// targets to insert. Every target is guarded. A target with no
+// wrapped_key_versions entry fails the batch: the wrap routes refuse such a map
+// before they get here, so only a direct caller can reach this, and skipping
+// the guard for it would be the fail-open this check replaced.
 func splitStaleChannelKeyTargetsTx(ctx context.Context, tx *sql.Tx, admitted []string, wrappedKeyVersions map[string]int) (insert, stale []string, err error) {
-	versioned := make([]string, 0, len(admitted))
 	for _, memberUserID := range admitted {
-		if _, ok := wrappedKeyVersions[memberUserID]; ok {
-			versioned = append(versioned, memberUserID)
+		if _, ok := wrappedKeyVersions[memberUserID]; !ok {
+			return nil, nil, &wrappedKeyVersionsError{reason: wrappedKeyVersionsMissing}
 		}
 	}
-	current, err := currentPublicKeyVersionsTx(ctx, tx, versioned)
+	current, err := currentPublicKeyVersionsTx(ctx, tx, admitted)
 	if err != nil {
 		return nil, nil, err
 	}
 	insert = make([]string, 0, len(admitted))
 	for _, memberUserID := range admitted {
-		wrappedVersion, guarded := wrappedKeyVersions[memberUserID]
 		currentVersion, hasKey := current[memberUserID]
-		if guarded && (!hasKey || currentVersion != wrappedVersion) {
+		if !hasKey || currentVersion != wrappedKeyVersions[memberUserID] {
 			stale = append(stale, memberUserID)
 			continue
 		}
@@ -3537,8 +3530,8 @@ func keyDistributionErrorResponse(distErr error) (int, interface{}, bool) {
 	if errors.Is(distErr, errDMRotationBudgetUnavailable) {
 		return http.StatusServiceUnavailable, gin.H{"error": errMsgRotationTemporarilyUnavailable}, true
 	}
-	if errors.Is(distErr, errDuplicateWrappedRecipient) {
-		return http.StatusBadRequest, gin.H{"error": "Duplicate wrapped-key recipient"}, true
+	if status, body, known := wrappedKeyVersionsResponse(distErr); known {
+		return status, body, true
 	}
 	var incomplete *dmEpochClaimIncompleteError
 	if errors.As(distErr, &incomplete) {
@@ -4933,6 +4926,12 @@ func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID 
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyWrappedKeys})
 		return
 	}
+	// Refused before the budget reservation below, so a malformed map spends
+	// no rotation budget.
+	wrappedKeys, wrappedKeyVersions, ok := h.admitWrappedKeyMaps(c, req.WrappedKeys, req.WrappedKeyVersions)
+	if !ok {
+		return
+	}
 
 	// Only an explicit key_version can claim a successor, so only such a
 	// request reserves a rotation budget slot. The reservation is made before
@@ -4944,7 +4943,7 @@ func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID 
 	if req.KeyVersion != nil {
 		budget = h.reserveDMRotateBudget(c.Request.Context(), dmRotateBudgetKey(contextID))
 	}
-	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, req.WrappedKeys, req.WrappedKeyVersions, dmRotationRequest{explicitVersion: req.KeyVersion, budget: budget})
+	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, wrappedKeys, wrappedKeyVersions, dmRotationRequest{explicitVersion: req.KeyVersion, budget: budget})
 	if distErr != nil || !outcome.unfencedRotation {
 		h.releaseDMRotateBudget(budget)
 	}
@@ -5046,10 +5045,12 @@ func enqueueDMKeyRequest(ctx context.Context, tx *sql.Tx, conversationID, userID
 
 // distributeOneDMKey processes one DM distribution target inside the caller's
 // epoch-guarded transaction: the current-participant and #2420 recipient-
-// freshness guards (fail-open when the distributor supplied no version), then
-// the idempotent insert. A stale or removed recipient is skipped (inserted=false);
-// a stale recipient additionally gets a self-heal enqueue. Any statement error
-// fails the batch (25P02). Its sole caller holds the participant-set lock.
+// freshness guards, then the idempotent insert. A stale or removed recipient is
+// skipped (inserted=false); a stale recipient additionally gets a self-heal
+// enqueue. A target with no wrapped_key_versions entry fails the batch: the
+// wrap routes refuse such a map before they get here, so only a direct caller
+// can reach this. Any statement error fails the batch (25P02). Its sole caller
+// holds the participant-set lock.
 func distributeOneDMKey(ctx context.Context, tx *sql.Tx, conversationID, memberUserID, wrappedKey string, wrappedKeyVersions map[string]int, keyVersion int) (dmRecipientOutcome, error) {
 	var current bool
 	if err := tx.QueryRowContext(ctx, `
@@ -5063,26 +5064,28 @@ func distributeOneDMKey(ctx context.Context, tx *sql.Tx, conversationID, memberU
 	if !current {
 		return dmRecipientSkippedNotParticipant, nil
 	}
-	if wrappedVersion, ok := wrappedKeyVersions[memberUserID]; ok {
-		fresh, fErr := recipientKeyFresh(ctx, tx, memberUserID, wrappedVersion)
-		if fErr != nil {
-			return dmRecipientSkippedStaleKey, fErr
+	wrappedVersion, ok := wrappedKeyVersions[memberUserID]
+	if !ok {
+		return dmRecipientSkippedStaleKey, &wrappedKeyVersionsError{reason: wrappedKeyVersionsMissing}
+	}
+	fresh, fErr := recipientKeyFresh(ctx, tx, memberUserID, wrappedVersion)
+	if fErr != nil {
+		return dmRecipientSkippedStaleKey, fErr
+	}
+	if !fresh {
+		// keyVersion is the batch's epoch-validated version, never a
+		// caller-supplied one (VULN-207).
+		held, hErr := dmActorHoldsEpochTx(ctx, tx, conversationID, memberUserID, keyVersion)
+		if hErr != nil {
+			return dmRecipientSkippedStaleKey, hErr
 		}
-		if !fresh {
-			// keyVersion is the batch's epoch-validated version, never a
-			// caller-supplied one (VULN-207).
-			held, hErr := dmActorHoldsEpochTx(ctx, tx, conversationID, memberUserID, keyVersion)
-			if hErr != nil {
-				return dmRecipientSkippedStaleKey, hErr
-			}
-			if held {
-				return dmRecipientAlreadyHeld, nil
-			}
-			if eErr := enqueueDMKeyRequest(ctx, tx, conversationID, memberUserID); eErr != nil {
-				return dmRecipientSkippedStaleKey, fmt.Errorf("enqueue dm self-heal: %w", eErr)
-			}
-			return dmRecipientSkippedStaleKey, nil
+		if held {
+			return dmRecipientAlreadyHeld, nil
 		}
+		if eErr := enqueueDMKeyRequest(ctx, tx, conversationID, memberUserID); eErr != nil {
+			return dmRecipientSkippedStaleKey, fmt.Errorf("enqueue dm self-heal: %w", eErr)
+		}
+		return dmRecipientSkippedStaleKey, nil
 	}
 	inserted, err := insertWrappedDMKeyTx(ctx, tx, conversationID, memberUserID, wrappedKey, keyVersion)
 	if err != nil {
@@ -5612,9 +5615,13 @@ func wrappedKeysContainUser(wrappedKeys map[string]string, userID string) bool {
 }
 
 // canonicalizeWrappedKeyMaps gives every parseable recipient one UUID key
-// before completeness and public-key freshness checks. Invalid entries retain
-// the legacy skip behavior; aliases with conflicting values are refused rather
-// than choosing arbitrary key material for one recipient.
+// before completeness and public-key freshness checks. Two spellings of one
+// recipient inside one map are refused, equal values or not: choosing either
+// entry would make the request nondeterministic, and a well-formed client
+// names each recipient once. A recipient spelled differently in the two maps
+// is one recipient. Unparseable entries are kept as they are for direct
+// callers, which skip them; the wrap routes refuse them first
+// (validateWrappedKeyVersions).
 func canonicalizeWrappedKeyMaps(wrappedKeys map[string]string, wrappedKeyVersions map[string]int) (map[string]string, map[string]int, error) {
 	keys := make(map[string]string, len(wrappedKeys))
 	for recipientID, wrappedKey := range wrappedKeys {
@@ -5624,7 +5631,7 @@ func canonicalizeWrappedKeyMaps(wrappedKeys map[string]string, wrappedKeyVersion
 			continue
 		}
 		canonicalID := parsedID.String()
-		if existing, ok := keys[canonicalID]; ok && existing != wrappedKey {
+		if _, ok := keys[canonicalID]; ok {
 			return nil, nil, errDuplicateWrappedRecipient
 		}
 		keys[canonicalID] = wrappedKey
@@ -5637,7 +5644,7 @@ func canonicalizeWrappedKeyMaps(wrappedKeys map[string]string, wrappedKeyVersion
 			continue
 		}
 		canonicalID := parsedID.String()
-		if existing, ok := versions[canonicalID]; ok && existing != version {
+		if _, ok := versions[canonicalID]; ok {
 			return nil, nil, errDuplicateWrappedRecipient
 		}
 		versions[canonicalID] = version
