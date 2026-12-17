@@ -1,0 +1,19 @@
+name: Local callee on a routed runner
+on:
+  workflow_call:
+    secrets:
+      SIGNING_KEY:
+        required: true
+jobs:
+  superci:
+    uses: supercorp-ai/superci/.github/workflows/route.yml@db8dfcc3f94f4b702d5aed6d6d5e8d4ca4a7c663
+    with:
+      jobs: |
+        sign: { runs-on: superci/cpu=8/ram=16/queue=docker }
+  sign:
+    needs: superci
+    runs-on: ${{ fromJSON(needs.superci.outputs.runs-on).sign[0] }}
+    steps:
+      - run: echo "$KEY" | wc -c
+        env:
+          KEY: ${{ secrets.SIGNING_KEY }}

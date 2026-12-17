@@ -1,30 +1,39 @@
 #!/usr/bin/env bash
 # check-self-hosted-runners.sh — fail on non-allowlisted self-hosted runners.
 #
-# Walks .github/workflows/*.yml and checks every job's runs-on against
-# scripts/security/self-hosted-runner-allowlist.txt. A spec that has any label
-# other than a GitHub-hosted one (ubuntu-*, windows-*, macos-*) is allowed iff
-# every label in it appears in the allowlist.
+# Walks every .yml/.yaml file directly under .github/workflows (dot-prefixed
+# names and any extension case included) and checks every job's runs-on
+# against scripts/security/self-hosted-runner-allowlist.txt. A spec that has
+# any label other than a GitHub-hosted one (ubuntu-*, windows-*, macos-*) is
+# allowed iff every label in it appears in the allowlist. A runs-on mapping is
+# checked as its labels plus `group:<name>`.
 #
-# One runs-on expression shape is resolved instead of warned about: a SuperCI
-# route job's output, optionally behind a condition and with a quoted fallback,
-#   ${{ [cond &&] fromJSON(needs.R.outputs.runs-on).J[...] [|| 'label'] }}
+# A SuperCI `superci/...` label passes only through the pinned route job; a
+# static one fails. The one routed form resolved instead of warned about is
+#   ${{ [cond &&] fromJSON(needs.R.outputs.runs-on).J[index] [|| 'label'] }}
 # where R is a job in the same file that calls the SuperCI route workflow
-# pinned to a full commit SHA. The label R requests for J and the fallback are
-# each checked as a single-label spec. cond may not contain `||`, so it can
-# never be the expression's value. A runs-on with more than one ${{ }} is never
-# resolved; it takes the expression path.
+# pinned to a full commit SHA with a literal with.jobs (no ${{ }}). cond is
+# names, comparisons, parentheses and complete '...' literals only (no &&,
+# ||, brackets or braces); index has no quotes. The label R requests for J and
+# the fallback are each checked as a single-label spec. Any other expression
+# that reads a pinned route job's output fails.
 #
-# A job that can reach a private-key secret fails outright unless every runs-on
-# label is GitHub-hosted (an unresolved expression counts as not hosted). It can
-# reach one if the job, or the workflow's top-level env or defaults, has
-# secrets.*PRIVATE_KEY, indexed access secrets[...], or toJSON(secrets), or the
-# job passes secrets: inherit. For a reusable-workflow call, with.runs-on is the
-# runner checked. GitHub App and SSH private keys stay on GitHub-hosted runners.
+# A job that can reach a private-key secret fails unless every runs-on label
+# is GitHub-hosted (an unresolved expression counts as not hosted). Secret
+# references are read from the parsed ${{ }} bodies (and bare `if:` values)
+# of the job and of the workflow's top-level env and defaults. A body ends at
+# the first }} outside a '...' literal, and literal text is never a reference. A job can reach
+# a private key through a secret whose name contains PRIVATE_KEY, any secrets
+# access other than secrets.<NAME> (secrets[...], toJSON(secrets),
+# secrets || x, secrets.*), or secrets: inherit. A reusable-workflow call that
+# can reach one fails unless it calls a local workflow whose every job has a
+# static, GitHub-hosted runs-on. GitHub App and SSH private keys stay on
+# GitHub-hosted runners.
 #
 # Exit codes:
 #   0  — all runners pass (no self-hosted, or fully allowlisted).
-#   1  — one or more self-hosted jobs have labels not in the allowlist.
+#   1  — a label is not allowlisted, a SuperCI label is static, a route is
+#        misused, or a private-key job may leave GitHub-hosted runners.
 #   2  — one or more runs-on: values are expressions (e.g. ${{ matrix.x }})
 #        and cannot be statically verified. Always a warn-worthy case.
 #   10 — workflow enumeration/parsing failed (e.g. PyYAML missing); refuses
@@ -45,8 +54,8 @@ load_allowlist() {
 
 enumerate_runs_on() {
   local wf
-  for wf in "$WORKFLOWS_GLOB"/*.yml "$WORKFLOWS_GLOB"/*.yaml; do
-    [[ -f "$wf" ]] || continue
+  [[ -d "$WORKFLOWS_GLOB" ]] || return 0
+  while IFS= read -r wf; do
     # The caller's `||` disables set -e here and the loop returns its last
     # command's status, so a parser failure must leave the function itself.
     python3 - "$wf" <<'PY' || return
@@ -63,44 +72,168 @@ with open(path) as f:
 if not isinstance(doc, dict):
     sys.exit(0)
 jobs = doc.get("jobs") or {}
-expr_re = re.compile(r"\$\{\{.*?\}\}")
+expr_re = re.compile(r"\$\{\{.*?\}\}", re.S)
 route_uses = re.compile(r"supercorp-ai/superci/\.github/workflows/route\.yml@[0-9a-f]{40}")
+cond_tok = r"(?:[A-Za-z0-9_.\s!=<>()-]|'[^']*')"
 routed_re = re.compile(
-    r"\$\{\{\s*(?:[^|{}]+?\s*&&\s*)?"
-    r"fromJSON\(needs\.([A-Za-z0-9_-]+)\.outputs\.runs-on\)\.([A-Za-z0-9_-]+)\[[^\]]*\]"
+    r"\$\{\{\s*(?:" + cond_tok + r"+?\s*&&\s*)?"
+    r"fromJSON\(needs\.([A-Za-z0-9_-]+)\.outputs\.runs-on\)\.([A-Za-z0-9_-]+)\[[A-Za-z0-9_.-]*\]"
     r"(?:\s*\|\|\s*'([^']+)')?\s*\}\}")
+hosted_re = re.compile(r"(ubuntu|windows|macos)-[A-Za-z0-9._-]+")
+# A use of the secrets context: not a property of another object (x.secrets).
+secret_ref = re.compile(r"(?<![\w.-])secrets(?![\w-])", re.I)
+named_ref = re.compile(r"\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)(?![\w*])")
+KEY_MSG = ("can reach a private-key secret (a secret named *PRIVATE_KEY, any secrets access other "
+           "than secrets.<NAME>, or secrets: inherit) but may run on a non-GitHub-hosted runner; "
+           "keep it on GitHub-hosted runners")
+
+
+def emit(job_name, payload):
+    print(f"{path}\t{job_name}\t{json.dumps(payload)}")
+
+
+def fail(job_name, message):
+    emit(job_name, {"fail": message})
+
+
+def strings(node, key=None):
+    """(key, value) for every string under node."""
+    if isinstance(node, str):
+        yield key, node
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield from strings(v, k)
+    elif isinstance(node, list):
+        for v in node:
+            yield from strings(v, key)
+
+
+def scan_expr(s, i, closing):
+    """Expression text from s[i] with each '...' literal emptied, and the index after it.
+
+    With closing, it ends at the first }} outside a literal. '' inside a literal is an
+    escaped quote. An unterminated literal is kept as text, so it hides nothing.
+    """
+    out, n = [], len(s)
+    while i < n:
+        if s[i] == "'":
+            j = i + 1
+            while j < n and (s[j] != "'" or s[j + 1:j + 2] == "'"):
+                j += 2 if s[j] == "'" else 1
+            if j >= n:
+                out.append(s[i:])
+                break
+            out.append("''")
+            i = j + 1
+        elif closing and s.startswith("}}", i):
+            return "".join(out), i + 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out), n
+
+
+def expr_bodies(key, value):
+    """The expressions in value, literals emptied; a bare if: value is one whole."""
+    if key == "if":
+        yield scan_expr(value, 0, False)[0]
+    i = value.find("${{")
+    while i >= 0:
+        body, i = scan_expr(value, i + 3, True)
+        yield body
+        i = value.find("${{", i)
+
+
+def reaches_private_key(node):
+    for key, value in strings(node):
+        for body in expr_bodies(key, value):
+            for m in secret_ref.finditer(body):
+                named = named_ref.match(body, m.end())
+                if not named or "PRIVATE_KEY" in named.group(1).upper():
+                    return True
+    return False
+
+
+workflow_reach = reaches_private_key([doc.get("env"), doc.get("defaults")])
+
+
+def job_reach(job):
+    return workflow_reach or job.get("secrets") == "inherit" or reaches_private_key(job)
+
+
+def static_labels(ro):
+    """The labels of a static runs-on, or None if it holds an expression or is malformed."""
+    if isinstance(ro, str):
+        labels = [ro]
+    elif isinstance(ro, list):
+        labels = ro
+    elif isinstance(ro, dict) and set(ro) <= {"group", "labels"} and ro:
+        labels = ([] if ro.get("labels") is None else
+                  [ro["labels"]] if isinstance(ro["labels"], str) else ro["labels"])
+        if not isinstance(labels, list):
+            return None
+        labels = list(labels) + ([f"group:{ro['group']}"] if "group" in ro else [])
+    else:
+        return None
+    if not all(isinstance(x, str) and not expr_re.search(x) for x in labels):
+        return None
+    return labels
+
+
+def local_callee_hosted(uses):
+    """Whether every job of a local reusable workflow has a static, GitHub-hosted runs-on."""
+    if not uses.startswith("./.github/workflows/"):
+        return False
+    try:
+        with open(uses[2:]) as f:
+            callee = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError):
+        return False
+    callee_jobs = callee.get("jobs") if isinstance(callee, dict) else None
+    if not isinstance(callee_jobs, dict) or not callee_jobs:
+        return False
+    for job in callee_jobs.values():
+        labels = static_labels(job.get("runs-on")) if isinstance(job, dict) else None
+        if not labels or not all(hosted_re.fullmatch(x) for x in labels):
+            return False
+    return True
+
 
 # Labels each pinned route job requests, by routed job name.
 routes = {}
 for job_name, job in jobs.items():
     if not isinstance(job, dict) or not route_uses.fullmatch(str(job.get("uses", ""))):
         continue
-    spec = yaml.safe_load(str((job.get("with") or {}).get("jobs") or "")) or {}
-    if isinstance(spec, dict):
-        routes[job_name] = {
-            k: v if isinstance(v, str) else (v.get("runs-on") if isinstance(v, dict) else None)
-            for k, v in spec.items()}
+    spec_text = (job.get("with") or {}).get("jobs") if isinstance(job.get("with"), dict) else None
+    if not isinstance(spec_text, str) or "${{" in spec_text:
+        # GitHub expands ${{ }} before the route reads the spec, even inside a YAML comment.
+        fail(job_name, "the SuperCI route job's with.jobs must be a literal string with no ${{ }}")
+        routes[job_name] = {}
+        continue
+    try:
+        spec = yaml.safe_load(spec_text) or {}
+    except yaml.YAMLError:
+        spec = None
+    if not isinstance(spec, dict):
+        fail(job_name, "the SuperCI route job's with.jobs is not a YAML mapping")
+        routes[job_name] = {}
+        continue
+    routes[job_name] = {
+        k: v if isinstance(v, str) else (v.get("runs-on") if isinstance(v, dict) else None)
+        for k, v in spec.items()}
 
 
-hosted_re = re.compile(r"(ubuntu|windows|macos)-[A-Za-z0-9._-]+")
-# secrets.*PRIVATE_KEY, or any indirect access that can reach one: secrets[...] or toJSON(secrets).
-private_key_re = re.compile(r"secrets\.[A-Za-z0-9_]*PRIVATE_KEY|secrets\s*\[|toJSON\(\s*secrets\s*\)", re.IGNORECASE)
-workflow_env = json.dumps(doc.get("env") or {}) + json.dumps(doc.get("defaults") or {})
-
-
-def flag_private_key(job_name, job, labels):
-    if any(not hosted_re.fullmatch(str(lab)) for lab in labels) and (
-            job.get("secrets") == "inherit" or private_key_re.search(json.dumps(job) + workflow_env)):
-        print(f"{path}\t{job_name}\t" + json.dumps({"private_key": True}))
+def reads_route(ro):
+    flat = re.sub(r"\s+", "", ro).lower()
+    return any(f"needs.{r.lower()}." in flat or f"needs['{r.lower()}']" in flat for r in routes)
 
 
 def resolve_routed(ro):
-    if ro.count("${{") != 1:
-        return None
-    m = routed_re.fullmatch(ro.strip())
-    if not m:
-        return None
-    label = routes.get(m.group(1), {}).get(m.group(2))
+    """Labels of a canonical routed expression, [] if it misuses a route, None if unresolved."""
+    m = routed_re.fullmatch(ro.strip()) if ro.count("${{") == 1 else None
+    if not m or m.group(1) not in routes:
+        return [] if reads_route(ro) else None
+    label = routes[m.group(1)].get(m.group(2))
     if not isinstance(label, str) or expr_re.search(label):
         return None  # a missing or expression-valued route label stays on the expression path
     return [label] + ([m.group(3)] if m.group(3) else [])
@@ -111,35 +244,35 @@ for job_name, job in jobs.items():
         continue
     ro = job.get("runs-on")
     if ro is None:
-        # ponytail: a reusable-workflow call is checked only for the private-key rule, through with.runs-on.
-        w = job.get("with")
-        if job.get("uses") and isinstance(w, dict) and w.get("runs-on") is not None:
-            flag_private_key(job_name, job, [str(w["runs-on"])])
+        uses = job.get("uses")
+        if isinstance(uses, str) and job_reach(job) and not local_callee_hosted(uses):
+            # The callee picks its own runners; only a local callee can be read.
+            fail(job_name, "calls a reusable workflow whose runners are not all GitHub-hosted and " + KEY_MSG)
         continue
-    if isinstance(ro, str):
-        candidates = resolve_routed(ro) if expr_re.search(ro) else None
-        if candidates:
-            flag_private_key(job_name, job, candidates)
-            for label in candidates:
-                print(f"{path}\t{job_name}\t{json.dumps(label)}")
-            continue
-        if expr_re.search(ro):
-            payload = {"expr": True, "raw": ro}
-        else:
-            payload = ro
-    elif isinstance(ro, list) and any(expr_re.search(str(x)) for x in ro):
-        payload = {"expr": True, "raw": json.dumps(ro)}
-    elif isinstance(ro, list):
-        payload = list(ro)
-    else:
-        payload = {"expr": True, "raw": repr(ro)}
-    if isinstance(payload, dict):
-        flag_private_key(job_name, job, [payload["raw"]])
-    else:
-        flag_private_key(job_name, job, payload if isinstance(payload, list) else [payload])
-    print(f"{path}\t{job_name}\t{json.dumps(payload)}")
+    labels = static_labels(ro)
+    if labels is not None:
+        static = [x for x in labels if x.lower().startswith("superci/")]
+        if static:
+            fail(job_name, f"names SuperCI label {static[0]} statically; take it from the pinned route job")
+    elif isinstance(ro, str) and expr_re.search(ro):
+        labels = resolve_routed(ro)
+        if labels == []:
+            fail(job_name, f"reads the SuperCI route output outside the one resolvable form: {ro}")
+            labels = None  # and is still held to the private-key rule as unresolved
+        if labels and len(labels) > 1 and labels[1].lower().startswith("superci/"):
+            fail(job_name, f"names SuperCI label {labels[1]} statically; take it from the pinned route job")
+    if labels is None:
+        raw = ro if isinstance(ro, str) else json.dumps(ro)
+        if job_reach(job):
+            fail(job_name, KEY_MSG)
+        emit(job_name, {"expr": True, "raw": raw})
+        continue
+    if job_reach(job) and any(not hosted_re.fullmatch(x) for x in labels):
+        fail(job_name, KEY_MSG)
+    for label in labels:
+        emit(job_name, label)
 PY
-  done
+  done < <(find "$WORKFLOWS_GLOB" -maxdepth 1 -type f \( -iname '*.yml' -o -iname '*.yaml' \) | LC_ALL=C sort)
 }
 
 main() {
@@ -164,53 +297,30 @@ main() {
     exit 10
   fi
 
-  while IFS=$'\t' read -r file job runs_on_json; do
+  # Each line holds one label (a JSON string), a failure or an expression.
+  while IFS=$'\t' read -r file job payload; do
     [[ -n "$file" ]] || continue
-
-    if [[ "$runs_on_json" == '{"private_key": true}' ]]; then
-      echo "[FAIL] $file (job \"$job\"): can reach a private-key secret (secrets.*PRIVATE_KEY, secrets[...], toJSON(secrets) or secrets: inherit) but may run on a non-GitHub-hosted runner; keep it on GitHub-hosted runners"
-      had_fail=1
-      continue
-    fi
-
-    if python3 -c '
+    local kind value
+    kind=$(python3 -c '
 import json, sys
 v = json.loads(sys.argv[1])
-sys.exit(0 if isinstance(v, dict) and v.get("expr") else 1)
-' "$runs_on_json"; then
-      local raw
-      raw=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["raw"])' "$runs_on_json")
-      echo "[WARN] $file (job \"$job\"): runs-on is an expression, cannot statically verify: $raw"
-      had_expr=1
-      continue
-    fi
-
-    local labels
-    labels=$(python3 -c '
-import json, sys
-v = json.loads(sys.argv[1])
-if isinstance(v, str):
-    labels = [v]
-elif isinstance(v, list):
-    labels = [str(x) for x in v]
-else:
-    labels = []
-for lab in labels:
-    print(lab)
-' "$runs_on_json")
-
-    if ! grep -Evq '^(ubuntu|windows|macos)-[A-Za-z0-9._-]+$' <<< "$labels"; then
-      continue
-    fi
-
-    local missing
-    missing=$(comm -23 <(echo "$labels" | sort -u) <(echo "$allowlist" | sort -u))
-    if [[ -n "$missing" ]]; then
-      local labels_pretty
-      labels_pretty=$(echo "$labels" | tr '\n' ',' | sed 's/,$//')
-      echo "[FAIL] $file (job \"$job\"): runs-on includes non-allowlisted self-hosted labels [$labels_pretty]; missing from allowlist: $(echo "$missing" | tr '\n' ',' | sed 's/,$//')"
-      had_fail=1
-    fi
+print("fail\t" + v["fail"] if isinstance(v, dict) and "fail" in v else
+      "expr\t" + v["raw"] if isinstance(v, dict) else "label\t" + v)
+' "$payload")
+    value=${kind#*$'\t'}
+    case "${kind%%$'\t'*}" in
+      fail)
+        echo "[FAIL] $file (job \"$job\"): $value"
+        had_fail=1 ;;
+      expr)
+        echo "[WARN] $file (job \"$job\"): runs-on is an expression, cannot statically verify: $value"
+        had_expr=1 ;;
+      label)
+        if [[ ! "$value" =~ ^(ubuntu|windows|macos)-[A-Za-z0-9._-]+$ ]] && ! grep -qxF -- "$value" <<< "$allowlist"; then
+          echo "[FAIL] $file (job \"$job\"): runs-on includes non-allowlisted self-hosted label $value; missing from allowlist: $value"
+          had_fail=1
+        fi ;;
+    esac
   done < "$enum_output"
 
   if [[ $had_fail -eq 1 ]]; then
