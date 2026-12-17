@@ -218,6 +218,9 @@ func (p *PhoneOperations) ValidateProofTx(ctx context.Context, tx *sql.Tx, proof
 		!phoneStringsEqual(epoch, proof.CredentialEpoch) || !phoneStringsEqual(currentEpoch, proof.CredentialEpoch) {
 		return ErrPhoneMFAInvalid
 	}
+	if err := p.authorizeProofTx(ctx, tx, proof, PhonePolicyUse); err != nil {
+		return err
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations
 		SET state = 'consumed', consumed_at = clock_timestamp(), updated_at = clock_timestamp()
 		WHERE operation_id = $1::uuid AND state = 'approved'`, proof.OperationID)

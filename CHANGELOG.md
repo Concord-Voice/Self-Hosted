@@ -95,6 +95,7 @@ Channel management can now be delegated on a single channel, and Administrator n
 
 ### Security
 
+- **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
 - **Voice moderation:** Mute, Deafen and Move Members apply to members of equal or lower rank. Moderating someone above the actor requires the corresponding any-rank grant. Supported clients can display these controls in the role, voice-channel and category editors.
 
 - **Media Plane:** The development tooling now resolves `minimatch` to patched version 11.0.10 and no longer needs the stale override-range exceptions. This does not change server runtime dependencies or behavior.

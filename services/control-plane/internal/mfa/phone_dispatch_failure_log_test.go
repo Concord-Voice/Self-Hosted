@@ -124,6 +124,8 @@ func TestPhonePolicyCheckLogsAdapterErrorsOnly(t *testing.T) {
 	assert.False(t, failing.allows(t.Context(), nil, PhonePolicyRequest{}), "an adapter error refuses even with allowed=true")
 	assert.Contains(t, logged.String(), "failure_class=phone_policy_adapter")
 	assert.Contains(t, logged.String(), "phase=dispatch")
+	assert.NotContains(t, logged.String(), boom.Error())
+	assert.NotContains(t, err.Error(), boom.Error())
 
 	require.ErrorIs(t, PhonePolicy{Required: true}.check(t.Context(), nil, PhonePolicyRequest{}), ErrPhoneMFAUnavailable)
 	require.NoError(t, PhonePolicy{}.check(t.Context(), nil, PhonePolicyRequest{}))

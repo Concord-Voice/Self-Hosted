@@ -340,12 +340,11 @@ func (p *PhoneOperations) recordEnrollmentConsentTx(ctx context.Context, tx *sql
 }
 
 func (p *PhoneOperations) reserveRetryTx(ctx context.Context, tx *sql.Tx, r phoneSendRequest, epoch string, d *phoneDispatch) error {
-	d.id = r.operationID
 	var f phoneMaterial
 	var state string
 	var cooldownSeconds int
 	var sends int
-	err := tx.QueryRowContext(ctx, `SELECT o.state,COALESCE(CEIL(EXTRACT(EPOCH FROM (
+	err := tx.QueryRowContext(ctx, `SELECT o.operation_id,o.state,COALESCE(CEIL(EXTRACT(EPOCH FROM (
 		CASE WHEN o.send_attempts >= $9 THEN o.expires_at ELSE o.next_send_at END - clock_timestamp())))::int,0),o.send_attempts,o.expires_at,
 			COALESCE(o.factor_id::text,''),o.factor_revision,o.destination_digest,
 			o.phone_ciphertext,o.phone_nonce,COALESCE(o.encryption_key_version,0),
@@ -354,8 +353,8 @@ func (p *PhoneOperations) reserveRetryTx(ctx context.Context, tx *sql.Tx, r phon
 		FROM phone_mfa_operations o WHERE operation_id=$1 AND user_id=$2 AND purpose=$3
 			AND provider_generation=$4 AND credential_epoch=$5 AND expires_at>clock_timestamp()
 			AND COALESCE(auth_session_id,'')=$6 AND COALESCE(challenge_jti,'')=$7 AND consent_version=$8
-		FOR UPDATE OF o`, d.id, r.userID, r.purpose, p.generationID, epoch, r.sessionID, r.jti, p.phone.ConsentVersion, phoneOperationMaxSends).
-		Scan(&state, &cooldownSeconds, &sends, &d.expires, &f.id, &f.revision, &d.digest, &f.ciphertext, &f.nonce, &f.version, &d.expectedSID)
+		FOR UPDATE OF o`, r.operationID, r.userID, r.purpose, p.generationID, epoch, r.sessionID, r.jti, p.phone.ConsentVersion, phoneOperationMaxSends).
+		Scan(&d.id, &state, &cooldownSeconds, &sends, &d.expires, &f.id, &f.revision, &d.digest, &f.ciphertext, &f.nonce, &f.version, &d.expectedSID)
 	if err != nil {
 		return phoneLookupErr(err)
 	}

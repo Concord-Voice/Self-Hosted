@@ -290,6 +290,9 @@ func (p *PhoneOperations) approvedRecoveryTx(ctx context.Context, tx *sql.Tx, r 
 	if err != nil {
 		return PhoneProof{}, phoneLookupErr(err)
 	}
+	if err := p.authorizeProofTx(ctx, tx, proof, PhonePolicyUse); err != nil {
+		return PhoneProof{}, err
+	}
 	return proof, nil
 }
 
@@ -551,6 +554,9 @@ func (p *PhoneOperations) validateRecoveryOperationTx(ctx context.Context, tx *s
 		subtle.ConstantTimeCompare([]byte(challengeJTI), []byte(proof.ChallengeJTI)) != 1 ||
 		!sameRecoveryEpoch(epoch, proof.CredentialEpoch) {
 		return auth.ErrRecoveryProofInvalid
+	}
+	if err := p.authorizeProofTx(ctx, tx, proof, PhonePolicyUse); err != nil {
+		return fmt.Errorf("%w: authorize phone recovery proof: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
 	return nil
 }

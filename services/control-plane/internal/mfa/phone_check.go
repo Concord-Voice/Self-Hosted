@@ -141,6 +141,12 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 	if err != nil {
 		return PhoneProof{}, err
 	}
+	if err := p.policy.checkRoutes(ctx, tx, PhonePolicyRequest{
+		OperationID: id, UserID: request.userID, Purpose: request.purpose,
+		DestinationDigest: digest, Phase: PhonePolicyCheck,
+	}, sentRoutes); err != nil {
+		return PhoneProof{}, err
+	}
 	dispatchID := uuid.NewString()
 	reservation, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET check_attempts=check_attempts+1,dispatch_generation=$2,dispatch_state='in_flight',updated_at=clock_timestamp() WHERE operation_id=$1 AND dispatch_state='completed'`, id, dispatchID)
 	if err != nil {
@@ -168,7 +174,16 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 		return PhoneProof{}, fmt.Errorf("commit phone verification reservation: %w", err)
 	}
 	netCtx, cancel := context.WithDeadline(ctx, deadline)
-	result, checkErr := p.provider.Check(netCtx, phoneverify.CheckRequest{VerificationSID: providerSID, To: phone, Code: request.code, AllowedChannels: allowedChannels})
+	var result phoneverify.CheckResult
+	checkErr := netCtx.Err()
+	if checkErr == nil {
+		result, checkErr = p.provider.Check(netCtx, phoneverify.CheckRequest{
+			VerificationSID: providerSID, To: phone, Code: request.code, AllowedChannels: allowedChannels,
+		})
+		if checkErr == nil && result.Status == phoneverify.StatusApproved {
+			checkErr = netCtx.Err()
+		}
+	}
 	cancel()
 	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer stop()
@@ -247,6 +262,11 @@ func (p *PhoneOperations) recordCheckResult(ctx context.Context, candidate pendi
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_challenges SET provider_state='approved',approved_at=clock_timestamp(),updated_at=clock_timestamp() WHERE operation_id=$1 AND provider_verification_sid=$2 AND provider_state='pending'`, candidate.OperationID, candidate.providerSID); err != nil {
 		return PhoneProof{}, fmt.Errorf("approve provider phone check: %w", err)
+	}
+	// Both updates are provisional. If the grant changed during provider I/O,
+	// roll them back together and retain the in-flight destination fence.
+	if err := p.authorizeProofTx(ctx, tx, candidate.PhoneProof, PhonePolicyApprove); err != nil {
+		return PhoneProof{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return PhoneProof{}, fmt.Errorf("commit approved phone check: %w", err)
