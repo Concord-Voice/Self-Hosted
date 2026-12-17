@@ -821,7 +821,7 @@ func (h *Handler) lookupPublicInvitePreview(code string) (publicInvitePreview, e
 		FROM server_invites si
 		INNER JOIN servers s ON si.server_id = s.id
 		WHERE si.code = $1
-		  AND `+erasurefence.OwnerNotErasing+`
+		  AND NOT EXISTS (SELECT 1 FROM account_erasure_jobs j WHERE j.user_id = s.owner_id)
 	`, code).Scan(
 		&preview.expiresAt, &preview.isRevoked, &preview.maxUses, &preview.useCount,
 		&preview.serverID, &preview.serverName, &preview.serverIcon,
@@ -926,7 +926,7 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		FROM server_invites si
 		INNER JOIN servers s ON si.server_id = s.id
 		WHERE si.code = $1
-		  AND `+erasurefence.OwnerNotErasing+`
+		  AND NOT EXISTS (SELECT 1 FROM account_erasure_jobs j WHERE j.user_id = s.owner_id)
 	`, code).Scan(
 		&serverID, &expiresAt, &isRevoked, &maxUses, &useCount,
 		&serverName, &serverIcon, &serverBanner, &memberCount,

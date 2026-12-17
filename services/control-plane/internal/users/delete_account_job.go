@@ -277,12 +277,8 @@ func (s *AccountService) enumerateErasureChunk(ctx context.Context, userID uuid.
 		return stat, false, err
 	}
 	if len(serverIDs) == 0 {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE account_erasure_jobs SET enumerated = TRUE WHERE user_id = $1`, userID); err != nil {
-			return stat, false, fmt.Errorf("erasure enumeration: mark complete: %w", err)
-		}
-		if err := tx.Commit(); err != nil {
-			return stat, false, fmt.Errorf("erasure enumeration: commit: %w", err)
+		if err := finishErasureEnumerationTx(ctx, tx, userID); err != nil {
+			return stat, false, err
 		}
 		return stat, true, nil
 	}
@@ -299,6 +295,18 @@ func (s *AccountService) enumerateErasureChunk(ctx context.Context, userID uuid.
 		return stat, false, fmt.Errorf("erasure enumeration: commit: %w", err)
 	}
 	return erasureBatchStat{Channels: recorded, Hold: time.Since(start)}, false, nil
+}
+
+// finishErasureEnumerationTx marks the job's enumeration complete and commits.
+func finishErasureEnumerationTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID) error {
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE account_erasure_jobs SET enumerated = TRUE WHERE user_id = $1`, userID); err != nil {
+		return fmt.Errorf("erasure enumeration: mark complete: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("erasure enumeration: commit: %w", err)
+	}
+	return nil
 }
 
 // erasureJobMissingTx explains a missing job row. When the account row is gone
@@ -637,13 +645,19 @@ func (s *AccountService) runErasureFenceBatch(ctx context.Context, userID uuid.U
 	}
 	stat = erasureBatchStat{Channels: len(channelIDs), Hold: time.Since(start)}
 	s.deliverErasureServerFences(ctx, fences)
-	if s.channelDeleted != nil {
-		deleted, servers := appendFenceDeletedChannels(nil, nil, fences)
-		for index, channelID := range deleted {
-			s.channelDeleted(servers[index], channelID)
-		}
-	}
+	s.notifyErasureDeletedChannels(fences)
 	return stat, nil
+}
+
+// notifyErasureDeletedChannels reports each channel the fences deleted.
+func (s *AccountService) notifyErasureDeletedChannels(fences []erasureServerFence) {
+	if s.channelDeleted == nil {
+		return
+	}
+	deleted, servers := appendFenceDeletedChannels(nil, nil, fences)
+	for index, channelID := range deleted {
+		s.channelDeleted(servers[index], channelID)
+	}
 }
 
 type erasureBatchServer struct {
