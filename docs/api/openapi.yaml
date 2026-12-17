@@ -6835,7 +6835,8 @@ paths:
         committing a successor that strands them). On every request wrapped_key_versions is
         required and must name exactly the wrapped_keys recipients at version 1 or higher; a map
         that does not is refused with 400 before the rotation budget is reserved. The first distribution (key_version 1 on a
-        conversation with no key) carries neither requirement and revokes nothing. On a group
+        conversation with no key) carries neither the current-epoch holder requirement nor the
+        every-participant coverage requirement, and revokes nothing. On a group
         conversation only the creator or an admin-role participant may rotate. key_fingerprint is
         accepted and ignored for DM contexts.
 
@@ -6870,6 +6871,7 @@ paths:
               properties:
                 wrapped_keys:
                   type: object
+                  maxProperties: 10
                   description: Successor key wrapped for every participant, keyed by user id (RSA-OAEP, base64).
                   additionalProperties:
                     type: string

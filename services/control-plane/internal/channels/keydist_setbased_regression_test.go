@@ -365,7 +365,17 @@ func resetDuringCleanup(t *testing.T, ts *testhelpers.TestServer, purgeOnly bool
 
 // A DM key reset can commit after the distributor observes a fulfilled request.
 // The recipient's subsequent fetch must retain the pending row it reports.
+//
+// The freshness guard's lock is taken before the cleanup's key check, so a full
+// reset never reaches the recipient's key row. The purge variant removes only
+// the recipient's wrapped key and leaves its identity key alone, so it queues
+// on the key row itself: it keeps the cleanup's own FOR SHARE under test.
 func TestDistribution_DMCleanupKeepsNeededPendingRequest(t *testing.T) {
+	t.Run("key reset", func(t *testing.T) { dmResetDuringCleanup(t, false) })
+	t.Run("key purge", func(t *testing.T) { dmResetDuringCleanup(t, true) })
+}
+
+func dmResetDuringCleanup(t *testing.T, purgeOnly bool) {
 	ts := setupTS(t)
 	actor := ts.CreateTestUser(t, "dmcleanuprace-actor")
 	recipientUser := ts.CreateTestUser(t, "dmcleanuprace-recipient")
@@ -395,6 +405,10 @@ func TestDistribution_DMCleanupKeepsNeededPendingRequest(t *testing.T) {
 	var resetErr error
 	go func() {
 		defer close(resetDone)
+		if purgeOnly {
+			_, resetErr = ts.DB.Exec(`DELETE FROM dm_channel_keys WHERE conversation_id = $1 AND user_id = $2`, convID, recipient)
+			return
+		}
 		resetErr = resetIdentityKeyTx(ts.DB, recipient)
 	}()
 	waitDone := func(done <-chan struct{}, operation string) {
@@ -415,8 +429,11 @@ func TestDistribution_DMCleanupKeepsNeededPendingRequest(t *testing.T) {
 	// could also commit first; that order is no longer reachable.) Holding the
 	// pending-row lock any longer would only run the distribution into its own
 	// lock_timeout and a 503.
-	require.True(t, waitForLockWaiters(t, ts.DB, "%UPDATE public_keys%", 1, resetDone),
-		"the key reset waits for the distribution's freshness guard")
+	waitsAt, waitsFor := "%UPDATE public_keys%", "the key reset waits for the distribution's freshness guard"
+	if purgeOnly {
+		waitsAt, waitsFor = "%DELETE FROM dm_channel_keys%", "the key purge waits for the cleanup's key check"
+	}
+	require.True(t, waitForLockWaiters(t, ts.DB, waitsAt, 1, resetDone), waitsFor)
 	require.NoError(t, lockTx.Rollback())
 	waitDone(distDone, "distribution")
 	waitDone(resetDone, "key reset")

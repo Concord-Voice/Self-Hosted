@@ -488,9 +488,8 @@ func (h *Handler) storeInitialChannelKeys(c *gin.Context, tx *sql.Tx, req Create
 			c.JSON(status, body)
 			return false
 		}
-		if linked {
-			h.log.Error("Failed to store linked text channel encryption keys", "error", err)
-		}
+		h.log.Error("Failed to store initial channel encryption keys",
+			"failure_class", "initial_channel_key_store", "linked", linked, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStoreEncryptionKeys})
 		return false
 	}
@@ -3622,8 +3621,9 @@ func (h *Handler) resolveChannelKeyDistributionVersion(ctx context.Context, tx *
 }
 
 // distributeChannelKeyBatch classifies and writes a whole batch in a fixed
-// number of statements on tx: admission, the #2420 freshness read for targets
-// with a wrapped-against version, the held check for stale ones, the self-heal
+// number of statements on tx: admission, the #2420 freshness read for every
+// admitted target (each carries a wrapped-against version), the held check for
+// stale ones, the self-heal
 // enqueue, the key insert, and the pending cleanup. Each target's outcome is the
 // one the per-target loop gave for the same state: not admitted is skipped;
 // stale and already holding the key is a duplicate; stale otherwise is

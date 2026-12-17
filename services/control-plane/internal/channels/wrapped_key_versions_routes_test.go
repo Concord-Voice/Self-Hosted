@@ -365,7 +365,7 @@ func TestWrapRoutes_DesktopFloor(t *testing.T) {
 			w := route.post(t, incomplete, desktop(route.actor.AccessToken, "0.4.3"))
 			require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 			assert.Contains(t, w.Body.String(), `"code":"CLIENT_VERSION_TOO_OLD"`)
-			assert.Contains(t, w.Body.String(), `"requiredMinVersion":"0.4.4"`)
+			assert.Contains(t, w.Body.String(), fmt.Sprintf(`"requiredMinVersion":%q`, channels.DesktopWrappedKeyVersionsFloor))
 
 			mobile := testhelpers.AuthHeaders(route.actor.AccessToken)
 			mobile.Set(middleware.ClientPlatformHeader, "ios")

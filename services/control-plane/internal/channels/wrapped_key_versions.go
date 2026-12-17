@@ -17,6 +17,13 @@ import (
 // of the 400 every incomplete map gets. It is a constant, not configuration:
 // an operator cannot act on it, and CLIENT_MIN_VERSION already raises the
 // floor of every route.
+//
+// A bump also changes: the four 403 descriptions in docs/api/openapi.yaml that
+// name "the built-in floor of the wrapped-key routes" (POST /channels,
+// POST /channels/{id}/keys, POST /dm/conversations/{id}/rotate-key and
+// POST /e2ee/keys/{context_id}); the CHANGELOG.md entry that names the Desktop
+// release below it; and the below-floor versions in
+// TestRequireDesktopWrappedKeyVersionsFloor and TestWrapRoutes_DesktopFloor.
 const DesktopWrappedKeyVersionsFloor = "0.4.4"
 
 const (
