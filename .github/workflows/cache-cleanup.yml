@@ -23,9 +23,8 @@ jobs:
       - name: Delete caches for this PR's refs
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
         run: |
           for ref in "refs/pull/$PR/merge" "refs/pull/$PR/head"; do
-            gh cache delete --all --ref "$ref" --succeed-on-no-caches
+            gh cache delete --all --ref "$ref" --repo "$GITHUB_REPOSITORY" --succeed-on-no-caches
           done
