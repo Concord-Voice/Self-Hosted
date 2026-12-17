@@ -1018,6 +1018,9 @@ jobs:
       - name: Test local BuildKit admission
         run: python3 scripts/tests/test-require-local-buildkit.py
 
+      - name: Test runner Docker Engine installers
+        run: python3 scripts/tests/test-runner-docker-engine.py
+
       - name: Image publisher Docker Engine pins
         run: python3 scripts/tests/test-publish-minio-engine-pins.py
 
