@@ -82,7 +82,9 @@ func TestVoiceEntitlementsResolve_EndToEnd(t *testing.T) {
 	require.NoError(t, err)
 
 	srvID := uuid.New()
-	_, err = ts.DB.Exec(`INSERT INTO servers (id, name, owner_id, server_tier) VALUES ($1, 'Mach1Srv', $2, 'mach1')`, srvID, uid)
+	_, err = ts.DB.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Mach1Srv', $2)`, srvID, uid)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`INSERT INTO server_subscriptions (server_id, tier, status, source) VALUES ($1, 'mach1', 'active', 'code')`, srvID)
 	require.NoError(t, err)
 
 	chStudio := uuid.New()
