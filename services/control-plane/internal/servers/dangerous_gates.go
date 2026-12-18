@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/contentfilter"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -241,6 +242,14 @@ func (h *Handler) respondUpdateServerError(c *gin.Context, err error) {
 			"code":          "server_tag_mach2",
 			"required_tier": entitlements.TierMach2,
 			"current_tier":  tierErr.currentTier,
+		})
+		return
+	}
+	var cfErr *contentfilter.ViolationError
+	if errors.As(err, &cfErr) {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": cfErr.Message,
+			"code":  cfErr.Code,
 		})
 		return
 	}

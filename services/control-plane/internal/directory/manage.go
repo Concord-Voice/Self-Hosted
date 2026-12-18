@@ -165,9 +165,9 @@ func (h *Handler) UpsertServerDirectory(c *gin.Context) {
 
 	var out ServerDirectoryConfig
 	err = h.runManageGateTx(c, serverID, serverUUID, userID, stepup.PurposeServerDirectoryUpdate, req.MFACode,
-		func(ctx context.Context, tx *sql.Tx, serverName string) error {
+		func(ctx context.Context, tx *sql.Tx, meta serverListingMeta) error {
 			var txErr error
-			out, txErr = upsertDirectoryListingTx(ctx, tx, serverID, serverName, validated)
+			out, txErr = upsertDirectoryListingTx(ctx, tx, serverID, meta, validated)
 			return txErr
 		},
 	)
@@ -197,7 +197,7 @@ func (h *Handler) DeleteServerDirectory(c *gin.Context) {
 	}
 
 	err = h.runManageGateTx(c, serverID, serverUUID, userID, stepup.PurposeServerDirectoryDelete, stepUp.MFACode,
-		func(ctx context.Context, tx *sql.Tx, _ string) error {
+		func(ctx context.Context, tx *sql.Tx, _ serverListingMeta) error {
 			if _, txErr := tx.ExecContext(ctx, `
 				UPDATE server_directory_listings
 				SET is_listed = FALSE, listed_at = NULL, updated_at = NOW()
@@ -235,7 +235,7 @@ func (h *Handler) RotateDirectoryInvite(c *gin.Context) {
 
 	var newCode string
 	err = h.runManageGateTx(c, serverID, serverUUID, userID, stepup.PurposeServerDirectoryRotateInvite, stepUp.MFACode,
-		func(ctx context.Context, tx *sql.Tx, _ string) error {
+		func(ctx context.Context, tx *sql.Tx, _ serverListingMeta) error {
 			var isListed bool
 			var delistedAt *time.Time
 			scanErr := tx.QueryRowContext(ctx, `
@@ -298,6 +298,11 @@ func validateUpsertRequest(req UpsertDirectoryRequest) (validatedUpsert, error) 
 	}, nil
 }
 
+type serverListingMeta struct {
+	name    string
+	tagText string
+}
+
 func (h *Handler) runManageGateTx(
 	c *gin.Context,
 	serverID string,
@@ -305,7 +310,7 @@ func (h *Handler) runManageGateTx(
 	userID string,
 	purpose stepup.Purpose,
 	mfaCode string,
-	fn func(ctx context.Context, tx *sql.Tx, serverName string) error,
+	fn func(ctx context.Context, tx *sql.Tx, meta serverListingMeta) error,
 ) error {
 	ctx := c.Request.Context()
 	hasPerm, err := h.resolver.HasPermission(ctx, serverID, userID, "", rbac.PermManageServer)
@@ -345,11 +350,14 @@ func (h *Handler) runManageGateTx(
 		if stepErr != nil {
 			return stepErr
 		}
-		var serverName string
-		if nameErr := tx.QueryRowContext(ctx, `SELECT name FROM servers WHERE id = $1`, serverID).Scan(&serverName); nameErr != nil {
+		var meta serverListingMeta
+		if nameErr := tx.QueryRowContext(ctx,
+			`SELECT name, COALESCE(tag_text, '') FROM servers WHERE id = $1`,
+			serverID,
+		).Scan(&meta.name, &meta.tagText); nameErr != nil {
 			return fmt.Errorf("read server name: %w", nameErr)
 		}
-		return fn(ctx, tx, serverName)
+		return fn(ctx, tx, meta)
 	})
 	if err != nil {
 		if rErr := stepup.RefundIfBusy(ctx, err, charged); rErr != nil {
@@ -382,9 +390,18 @@ func manageDirectoryDenial(ctx context.Context, q stepup.RowQuerier, serverID, u
 func upsertDirectoryListingTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	serverID, serverName string,
+	serverID string,
+	meta serverListingMeta,
 	in validatedUpsert,
 ) (ServerDirectoryConfig, error) {
+	if in.isListed {
+		if err := ValidateListingServerName(meta.name); err != nil {
+			return ServerDirectoryConfig{}, err
+		}
+		if err := ValidateListingServerTag(meta.tagText); err != nil {
+			return ServerDirectoryConfig{}, err
+		}
+	}
 	if err := lockDirectoryNSFWRatioTx(ctx, tx, serverID); err != nil {
 		return ServerDirectoryConfig{}, err
 	}
@@ -424,7 +441,7 @@ func upsertDirectoryListingTx(
 	}
 
 	listedAt := resolveNextListedAt(in.isListed, existingListed, existingListedAt)
-	searchText := BuildSearchText(serverName, in.description, in.tags, in.keywords)
+	searchText := BuildSearchText(meta.name, in.description, in.tags, in.keywords)
 
 	var out ServerDirectoryConfig
 	var tagsOut, keywordsOut pq.StringArray
@@ -590,6 +607,11 @@ func (h *Handler) respondManageError(c *gin.Context, err error) {
 }
 
 func respondManageSentinel(c *gin.Context, err error) bool {
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": ve.Message, "code": ve.Code})
+		return true
+	}
 	switch {
 	case errors.Is(err, errDirectoryForbidden):
 		c.JSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})

@@ -1,0 +1,495 @@
+package contentfilter
+
+import (
+	"embed"
+	"strings"
+)
+
+// Machine-readable error codes returned inside ViolationError.
+const (
+	CodeDirectoryDisallowed = "directory_listing_disallowed"
+	CodeDirectoryReserved   = "directory_listing_reserved"
+)
+
+// ViolationError describes a directory content filter rejection with a stable
+// machine-readable API error code. Messages never echo candidate text.
+type ViolationError struct {
+	Code    string
+	Message string
+}
+
+// Error implements the error interface.
+func (e *ViolationError) Error() string {
+	return e.Message
+}
+
+func newDisallowedError() error {
+	return &ViolationError{
+		Code:    CodeDirectoryDisallowed,
+		Message: "Public directory listing contains disallowed language",
+	}
+}
+
+func newReservedError() error {
+	return &ViolationError{
+		Code:    CodeDirectoryReserved,
+		Message: "Public directory listing uses a reserved or impersonated term",
+	}
+}
+
+//go:embed wordlists/severe_roots.txt wordlists/profanity_exact.txt
+var wordlistFS embed.FS
+
+var brandRoots = []string{
+	"concord",
+	"concordvoice",
+}
+
+var authorityProximityRoots = []string{
+	"official",
+	"staff",
+	"admin",
+	"administrator",
+	"moderator",
+	"support",
+	"security",
+	"verified",
+	"system",
+	"billing",
+}
+
+var authorityExactWords = []string{
+	"mod", "mods", "owner", "root", "team", "dev", "devs", "bot", "bots",
+	"help", "trust", "safe", "safety", "sys", "corp", "sec", "cnrd", "cncrd", "conco",
+	"offcl", "supp", "supt", "verif", "guard", "admn", "staf", "ownr",
+}
+
+// benignMaskWords prevents Scunthorpe false positives during Tier-1 substring
+// scans without exempting real slurs elsewhere in the same string.
+var benignMaskWords = []string{
+	"scunthorpe", "therapist", "therapists", "assassin", "document", "analysis",
+	"cockpit", "peacock", "hancock", "babcock", "hitchcock", "cocktail",
+	"cockerel", "cockatoo", "classic", "dickens", "dickson", "helldivers",
+	"hellhound", "knight", "shiitake", "shitake", "mishit", "mishits",
+	"scrape", "scrapes", "scraping", "skyscraper", "skyscrapers",
+	"drape", "drapes", "draping", "trapeze", "trapezoid",
+	"grape", "grapes", "grapefruit", "parapet", "sussex", "essex",
+	"fickle", "flicker", "flick", "title", "class", "grass", "bass",
+	"pass", "hello", "shell", "night", "nightwatch", "invest",
+	"shuttlecock", "woodcock", "stopcock", "weathercock",
+	"raccoon", "raccoons", "cocoon", "tycoon",
+	"spice", "spices", "spicy", "spiced",
+	"auspicious", "suspicious", "conspicuous", "despicable", "hospice",
+	"torpedo", "torpedoes", "pedometer", "lollipop", "lollipops",
+	"wristwatch", "wristwatches", "saltwater", "sweetwater", "outwatch",
+	"swanky", "esophagus", "sarcophagus", "macrophage",
+	"rigger", "riggers", "bigger", "digger", "diggers",
+}
+
+var (
+	foldedBrandRoots      []string
+	foldedAuthProxRoots   []string
+	authExactSet          map[string]struct{}
+	foldedBenignMaskWords []string
+	benignMaskSet         map[string]struct{}
+	severeRoots           []string
+	severeProximityRoots  []string
+	collapsedSevereRoots  map[string]struct{}
+	profanityExactSet     map[string]struct{}
+	collapsedProfanitySet map[string]struct{}
+)
+
+func init() {
+	foldedBrandRoots = foldSlice(brandRoots)
+	foldedAuthProxRoots = foldSlice(authorityProximityRoots)
+	authExactSet = buildFoldedSet(authorityExactWords)
+	for _, r := range authorityProximityRoots {
+		authExactSet[r] = struct{}{}
+		authExactSet[foldLeet(r)] = struct{}{}
+	}
+	initBenignMasks()
+	initSevereWordlists()
+	initProfanityWordlists()
+}
+
+func foldSlice(items []string) []string {
+	out := make([]string, len(items))
+	for i, s := range items {
+		out[i] = foldLeet(s)
+	}
+	return out
+}
+
+func buildFoldedSet(items []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(items)*2)
+	for _, item := range items {
+		out[item] = struct{}{}
+		out[foldLeet(item)] = struct{}{}
+	}
+	return out
+}
+
+func initBenignMasks() {
+	benignMaskSet = make(map[string]struct{}, len(benignMaskWords))
+	foldedBenignMaskWords = make([]string, 0, len(benignMaskWords)*2)
+	for _, b := range benignMaskWords {
+		benignMaskSet[b] = struct{}{}
+		foldedBenignMaskWords = append(foldedBenignMaskWords, b)
+		if fb := foldLeet(b); fb != b {
+			foldedBenignMaskWords = append(foldedBenignMaskWords, fb)
+		}
+	}
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func initSevereWordlists() {
+	rawSevere := loadWordList("wordlists/severe_roots.txt")
+	severeSet := make(map[string]struct{}, len(rawSevere)*2)
+	collapsedSevereRoots = make(map[string]struct{}, len(rawSevere))
+	for _, r := range rawSevere {
+		severeSet[r] = struct{}{}
+		if isAllDigits(r) {
+			continue
+		}
+		fr := foldLeet(r)
+		severeSet[fr] = struct{}{}
+		if len(fr) >= 6 {
+			severeProximityRoots = append(severeProximityRoots, fr)
+		}
+		if c := collapseRepeats(fr); len(c) >= 4 {
+			collapsedSevereRoots[c] = struct{}{}
+		}
+	}
+	severeRoots = make([]string, 0, len(severeSet))
+	for r := range severeSet {
+		severeRoots = append(severeRoots, r)
+	}
+}
+
+func initProfanityWordlists() {
+	exactList := loadWordList("wordlists/profanity_exact.txt")
+	profanityExactSet = make(map[string]struct{}, len(exactList)*2)
+	collapsedProfanitySet = make(map[string]struct{}, len(exactList))
+	for _, w := range exactList {
+		profanityExactSet[w] = struct{}{}
+		if isAllDigits(w) {
+			continue
+		}
+		fw := foldLeet(w)
+		profanityExactSet[fw] = struct{}{}
+		if c := collapseRepeats(fw); len(c) >= 3 {
+			collapsedProfanitySet[c] = struct{}{}
+		}
+	}
+}
+
+func loadWordList(path string) []string {
+	raw, err := wordlistFS.ReadFile(path)
+	if err != nil {
+		panic("contentfilter: missing embedded wordlist " + path + ": " + err.Error())
+	}
+	lines := strings.Split(string(raw), "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		w := strings.TrimSpace(line)
+		if w == "" || strings.HasPrefix(w, "#") {
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+// CheckDirectoryName validates a listed server name against profanity, slurs,
+// Concord brand impersonation, and whole-name authority squatting.
+func CheckDirectoryName(name string) error {
+	groups := tokenizeNormalized(name)
+	runs := extractShortTokenRuns(groups)
+	if hasDisallowedGroups(groups, runs) {
+		return newDisallowedError()
+	}
+	if hasBrandSquatting(groups, runs) || hasWholePhraseAuthoritySquatting(groups) {
+		return newReservedError()
+	}
+	return nil
+}
+
+// CheckDirectoryKeyword validates a directory search keyword against profanity,
+// slurs, Concord brand impersonation, and whole-keyword authority squatting.
+func CheckDirectoryKeyword(keyword string) error {
+	groups := tokenizeNormalized(keyword)
+	runs := extractShortTokenRuns(groups)
+	if hasDisallowedGroups(groups, runs) {
+		return newDisallowedError()
+	}
+	if hasBrandSquatting(groups, runs) || hasWholePhraseAuthoritySquatting(groups) {
+		return newReservedError()
+	}
+	return nil
+}
+
+// CheckDirectoryDescription validates a directory description against profanity,
+// slurs, and combined Concord-authority impersonation without penalizing
+// unrelated adjacent prose words.
+func CheckDirectoryDescription(description string) error {
+	if strings.TrimSpace(description) == "" {
+		return nil
+	}
+	groups := tokenizeNormalized(description)
+	runs := extractShortTokenRuns(groups)
+	if hasDisallowedGroups(groups, runs) {
+		return newDisallowedError()
+	}
+	if hasDescriptionImpersonation(groups, runs) {
+		return newReservedError()
+	}
+	return nil
+}
+
+// CheckDirectoryServerTag validates an active server tag text for a listed
+// server against Tier-1 slurs and Tier-2 profanity.
+func CheckDirectoryServerTag(tagText string) error {
+	if strings.TrimSpace(tagText) == "" {
+		return nil
+	}
+	groups := tokenizeNormalized(tagText)
+	runs := extractShortTokenRuns(groups)
+	if hasDisallowedGroups(groups, runs) {
+		return newDisallowedError()
+	}
+	return nil
+}
+
+func hasDisallowedGroups(groups []tokenGroup, runs []string) bool {
+	for _, g := range groups {
+		if tokenMatchesDisallowed(g.compact) {
+			return true
+		}
+		for _, sub := range g.subtokens {
+			if tokenMatchesDisallowed(sub) {
+				return true
+			}
+		}
+	}
+	for _, run := range runs {
+		if tokenMatchesDisallowed(run) {
+			return true
+		}
+	}
+	return false
+}
+
+func tokenMatchesDisallowed(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if tokenInProfanity(tok) {
+		return true
+	}
+	return tokenMatchesSevere(tok)
+}
+
+func tokenInProfanity(tok string) bool {
+	if _, benign := benignMaskSet[tok]; benign {
+		return false
+	}
+	if _, ok := profanityExactSet[tok]; ok {
+		return true
+	}
+	leet := foldLeet(tok)
+	if _, ok := profanityExactSet[leet]; ok {
+		return true
+	}
+	_, ok := collapsedProfanitySet[collapseRepeats(leet)]
+	return ok
+}
+
+func tokenMatchesSevere(tok string) bool {
+	masked := maskBenignSubstrings(tok)
+	if scanSevereForm(masked) {
+		return true
+	}
+	leet := foldLeet(tok)
+	if scanSevereForm(maskBenignSubstrings(leet)) {
+		return true
+	}
+	if scanCollapsedSevereForm(maskBenignSubstrings(collapseRepeats(leet))) {
+		return true
+	}
+	return matchesSevereProximity(masked) || matchesSevereProximity(maskBenignSubstrings(leet))
+}
+
+func maskBenignSubstrings(s string) string {
+	for _, benign := range foldedBenignMaskWords {
+		if strings.Contains(s, benign) {
+			s = strings.ReplaceAll(s, benign, "-")
+		}
+	}
+	return s
+}
+
+func scanSevereForm(s string) bool {
+	for _, root := range severeRoots {
+		if strings.Contains(s, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanCollapsedSevereForm(s string) bool {
+	for root := range collapsedSevereRoots {
+		if strings.Contains(s, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesSevereProximity(seg string) bool {
+	if len(seg) < 4 {
+		return false
+	}
+	for _, root := range severeProximityRoots {
+		if damerauLevenshteinWithin1(seg, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBrandSquatting(groups []tokenGroup, runs []string) bool {
+	whole := joinCompactGroups(groups)
+	if whole != "" && matchesBrandString(whole) {
+		return true
+	}
+	for _, g := range groups {
+		if matchesBrandCandidate(g.compact) {
+			return true
+		}
+		for _, sub := range g.subtokens {
+			if matchesBrandCandidate(sub) {
+				return true
+			}
+		}
+	}
+	for _, run := range runs {
+		if matchesBrandCandidate(run) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesBrandCandidate(cand string) bool {
+	if matchesBrandString(cand) {
+		return true
+	}
+	folded := foldLeet(cand)
+	collapsed := collapseRepeats(folded)
+	for _, root := range foldedBrandRoots {
+		if damerauLevenshteinWithin1(folded, root) || damerauLevenshteinWithin1(collapsed, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesBrandString(s string) bool {
+	if strings.Contains(s, "concord") {
+		return true
+	}
+	leet := foldLeet(s)
+	return strings.Contains(leet, "concord") || strings.Contains(collapseRepeats(leet), "concord")
+}
+
+func hasWholePhraseAuthoritySquatting(groups []tokenGroup) bool {
+	whole := joinCompactGroups(groups)
+	if whole == "" {
+		return false
+	}
+	return matchesAuthorityToken(whole)
+}
+
+func hasDescriptionImpersonation(groups []tokenGroup, runs []string) bool {
+	if hasBrandVoiceAdjacent(groups) {
+		return true
+	}
+	hasBrand := false
+	hasAuth := false
+	for _, g := range groups {
+		b, a := scanGroupImpersonation(g)
+		hasBrand = hasBrand || b
+		hasAuth = hasAuth || a
+	}
+	for _, run := range runs {
+		hasBrand = hasBrand || matchesBrandCandidate(run)
+		hasAuth = hasAuth || matchesAuthorityToken(run)
+	}
+	return hasBrand && hasAuth
+}
+
+func scanGroupImpersonation(g tokenGroup) (hasBrand, hasAuth bool) {
+	hasBrand = matchesBrandCandidate(g.compact)
+	hasAuth = matchesAuthorityToken(g.compact)
+	for _, sub := range g.subtokens {
+		hasBrand = hasBrand || matchesBrandCandidate(sub)
+		hasAuth = hasAuth || matchesAuthorityToken(sub)
+	}
+	return hasBrand, hasAuth
+}
+
+func hasBrandVoiceAdjacent(groups []tokenGroup) bool {
+	for i, g := range groups {
+		cur := foldLeet(strings.Trim(g.compact, "!|@$"))
+		if strings.Contains(cur, "concordvoice") {
+			return true
+		}
+		if i+1 < len(groups) && cur == "concord" && foldLeet(strings.Trim(groups[i+1].compact, "!|@$")) == "voice" {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAuthorityToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if _, ok := authExactSet[tok]; ok {
+		return true
+	}
+	folded := foldLeet(tok)
+	collapsed := collapseRepeats(folded)
+	if _, ok := authExactSet[folded]; ok {
+		return true
+	}
+	if _, ok := authExactSet[collapsed]; ok {
+		return true
+	}
+	for _, root := range foldedAuthProxRoots {
+		if damerauLevenshteinWithin1(folded, root) || damerauLevenshteinWithin1(collapsed, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func joinCompactGroups(groups []tokenGroup) string {
+	var b strings.Builder
+	for _, g := range groups {
+		b.WriteString(g.compact)
+	}
+	return b.String()
+}

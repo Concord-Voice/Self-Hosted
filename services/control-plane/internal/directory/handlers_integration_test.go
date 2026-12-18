@@ -690,3 +690,85 @@ func TestDirectory_SettersAndAdminErrorBranches(t *testing.T) {
 		map[string]any{"reason": "no"}, "X-Admin-Token", adminSecret)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
+
+func TestDirectory_ContentFilterOnListAndRename(t *testing.T) {
+	h := setupDirectoryHarness(t, "")
+	owner := h.ts.CreateTestUser(t, "cf_owner")
+
+	// 1. Server with profane/slur or Concord-squatting name cannot be listed and mints no invite.
+	slurServer := h.ts.CreateTestServer(t, owner.ID, "N1gg3r Hub")
+	rec := doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+slurServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed": true,
+		"tags":      []string{"community", "social"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_disallowed")
+
+	var inviteCount int
+	require.NoError(t, h.ts.DB.QueryRow(`SELECT COUNT(*) FROM server_invites WHERE server_id = $1`, slurServer).Scan(&inviteCount))
+	assert.Equal(t, 0, inviteCount)
+
+	squatServer := h.ts.CreateTestServer(t, owner.ID, "Conc0rd Official")
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+squatServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed": true,
+		"tags":      []string{"community", "social"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_reserved")
+
+	// 2. Profane/slur description, keyword, and server_tag are refused when listing.
+	goodServer := h.ts.CreateTestServer(t, owner.ID, "Airspace Pilots")
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed":   true,
+		"description": "Best h1tl3r memes",
+		"tags":        []string{"gaming", "community"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_disallowed")
+
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed": true,
+		"keywords":  []string{"f4gg0t"},
+		"tags":      []string{"gaming", "community"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_disallowed")
+
+	_, err := h.ts.DB.Exec(`UPDATE servers SET tag_text = 'n4z1', tag_icon = 'shield', tag_color = 'cobalt' WHERE id = $1`, goodServer)
+	require.NoError(t, err)
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed": true,
+		"tags":      []string{"gaming", "community"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_disallowed")
+
+	// Clear tag_text, then list cleanly with benign Scunthorpe + dropped Tier-3 words.
+	_, err = h.ts.DB.Exec(`UPDATE servers SET tag_text = 'PILOT' WHERE id = $1`, goodServer)
+	require.NoError(t, err)
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed":   true,
+		"description": "No NSFW, welcome to our Helldivers 2 community!",
+		"keywords":    []string{"Nightwatch", "Helldivers 2"},
+		"tags":        []string{"gaming", "community"},
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// 3. PATCH /servers/:id refuses renaming a listed server to a slur or Conc0rd and rolls back.
+	rec = doJSONReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+goodServer, owner.AccessToken, map[string]any{
+		"name": "Conc0rd HQ",
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_reserved")
+
+	var persistedName string
+	require.NoError(t, h.ts.DB.QueryRow(`SELECT name FROM servers WHERE id = $1`, goodServer).Scan(&persistedName))
+	assert.Equal(t, "Airspace Pilots", persistedName)
+
+	// 4. Unlisted (private) server rename is not blocked by directory contentfilter.
+	privateServer := h.ts.CreateTestServer(t, owner.ID, "Private Club")
+	rec = doJSONReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+privateServer, owner.AccessToken, map[string]any{
+		"name": "Conc0rd Private",
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+}
