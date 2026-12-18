@@ -247,6 +247,16 @@ from the exception only: `launch_missing`, `launch_denied`, `launch_notdir` or
 when its output could not be decoded, `run_deadline` when the run deadline
 passed while it ran, and `unstarted_other` otherwise.
 
+**2026-12-18, third rerun — PASS; published.**
+[Run `50383033329`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/50383033329)
+repeated the test on build `50178313824` with the harness from
+[#733](https://github.com/Concord-Voice/Self-Hosted/pull/733). Both lanes passed:
+the fresh-host receipt holds 31 rows and the upgrade receipt 24, all `PASS`.
+The harness changes since the first failure only add diagnostic rows, so the
+two earlier `archive_switch` failures were not reproduced and their cause is
+unknown. If a later run fails there, its new row names the cause. Release-Ops
+Sign Self-Hosted published v0.5.0 from verify run `50178523362`.
+
 ## v0.4.1 publication decision
 
 ### Reviewed replacement for the permissions patch
