@@ -178,6 +178,10 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Bob's Burgers",
 		"Chiller Lounge",
 		"Hockey Club",
+		"Spades Club",
+		"Ski Slopes",
+		"Skeet Shooting",
+		"Pickleball Dinks",
 	}
 	for _, name := range allowedNames {
 		require.NoError(t, contentfilter.CheckDirectoryName(name), "benign name %q must not false-positive", name)
@@ -192,6 +196,7 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Classic Helldivers 2 cockpit pilots & Scunthorpe united!",
 		"Domination & Inferno CS2 Server with 3D Rigger Community.",
 		"Hanging out in the basement playing retro games!",
+		"Join us at Spades Club or on the Ski Slopes this weekend!",
 		"Community hosted on Concord where players share clips, art, music, and weekly tournament schedules for our team.",
 	}
 	for _, desc := range allowedDescriptions {
@@ -230,6 +235,8 @@ func TestCheckDirectoryKeyword(t *testing.T) {
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Nightwatch"))
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Helldivers 2"))
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Basement Gamers"))
+	require.NoError(t, contentfilter.CheckDirectoryKeyword("Spades Club"))
+	require.NoError(t, contentfilter.CheckDirectoryKeyword("Ski Slopes"))
 
 	assertCode(t, contentfilter.CheckDirectoryKeyword("f u c k us"), contentfilter.CodeDirectoryDisallowed, "f u c k us")
 
