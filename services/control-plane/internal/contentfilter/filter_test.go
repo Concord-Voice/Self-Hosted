@@ -25,9 +25,12 @@ func assertCode(t *testing.T, err error, wantCode string, input string) {
 func TestCheckDirectoryName_Tier1SlursLeetHomoglyphAndProximity(t *testing.T) {
 	blocked := []string{
 		"fuck",
+		"fuck!",
 		"FUUUUCK",
 		"f.u.c.k",
 		"f u c k",
+		"shit!",
+		"cunt!",
 		"nigger",
 		"N1gg3r",
 		"niggxr",

@@ -324,6 +324,14 @@ func hasDisallowedGroups(groups []tokenGroup, runs []string) bool {
 }
 
 func tokenMatchesDisallowed(tok string) bool {
+	if checkSingleTokenDisallowed(tok) {
+		return true
+	}
+	trimmed := strings.Trim(tok, "!|@$")
+	return trimmed != "" && trimmed != tok && checkSingleTokenDisallowed(trimmed)
+}
+
+func checkSingleTokenDisallowed(tok string) bool {
 	if tok == "" {
 		return false
 	}
