@@ -94,7 +94,7 @@ var benignMaskWords = []string{
 	"easement", "easements", "endorsement", "endorsements",
 	"advertisement", "advertisements",
 	"chiller", "chillers", "chilling", "staff",
-	"hockey",
+	"hockey", "pussycat", "pussycats",
 }
 
 // severeProximityAllowlist restricts Damerau-Levenshtein <= 1 fuzzy matching
@@ -194,6 +194,11 @@ func isAllDigits(s string) bool {
 	return true
 }
 
+var severeExactOnlyRoots = map[string]struct{}{
+	"semen": {},
+	"nonce": {},
+}
+
 func initSevereWordlists() {
 	rawSevere := loadWordList("wordlists/severe_roots.txt")
 	severeExactSet = make(map[string]struct{}, len(rawSevere)*2)
@@ -208,11 +213,11 @@ func initSevereWordlists() {
 		severeExactSet[fr] = struct{}{}
 		if c := collapseRepeats(fr); len(c) >= 4 {
 			severeExactSet[c] = struct{}{}
-			if len(fr) >= 5 {
+			if _, exactOnly := severeExactOnlyRoots[r]; !exactOnly && len(fr) >= 5 {
 				collapsedSevereRoots[c] = struct{}{}
 			}
 		}
-		if len(r) >= 5 && len(fr) >= 5 {
+		if _, exactOnly := severeExactOnlyRoots[r]; !exactOnly && len(r) >= 5 && len(fr) >= 5 {
 			subSet[r] = struct{}{}
 			subSet[fr] = struct{}{}
 		}
