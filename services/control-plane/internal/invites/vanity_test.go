@@ -468,7 +468,8 @@ func TestVanityInvite_ValidationErrorsAndEdgeCases(t *testing.T) {
 	oversized := `{"slug":"` + strings.Repeat("a", 1200) + `"}`
 	w = doVanityRawRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), oversized)
 	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
-	w = doVanityRawRequest(t, h, http.MethodDelete, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), oversized)
+	oversizedDelete := `{"mfa_code":"` + strings.Repeat("a", 20000) + `"}`
+	w = doVanityRawRequest(t, h, http.MethodDelete, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), oversizedDelete)
 	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 
 	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", member.String(), map[string]any{"slug": "valid-slug"})
