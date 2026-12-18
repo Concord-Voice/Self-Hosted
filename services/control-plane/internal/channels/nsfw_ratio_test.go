@@ -666,3 +666,83 @@ func TestUnreadMetadata_NSFWAccessGate(t *testing.T) {
 		assert.Contains(t, statusServers, server2)
 	})
 }
+
+func TestPendingKeys_NSFWAccessGate(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "pending_nsfw_owner")
+	ineligible := ts.CreateTestUser(t, "pending_nsfw_inelig")
+	eligible := ts.CreateTestUser(t, "pending_nsfw_elig")
+
+	_, err := ts.DB.Exec(
+		`INSERT INTO age_verification_records (
+			user_id, valid_age, nsfw_auth, jurisdiction_obligation,
+			client_signature, client_version, signature_key_version, canonical_version, last_change
+		) VALUES ($1, TRUE, TRUE, 1, 'test-sig', '0.2.0', 1, 1, NOW())`,
+		eligible.ID,
+	)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(
+		`INSERT INTO privacy_settings (user_id, nsfw_access_enabled) VALUES ($1, TRUE)
+		 ON CONFLICT (user_id) DO UPDATE SET nsfw_access_enabled = TRUE`,
+		eligible.ID,
+	)
+	require.NoError(t, err)
+
+	serverID := ts.CreateTestServer(t, owner.ID, "Pending Keys NSFW")
+	ts.AddMemberToServer(t, serverID, ineligible.ID, roleMember)
+	ts.AddMemberToServer(t, serverID, eligible.ID, roleMember)
+
+	nsfwChID := ts.CreateTestChannel(t, serverID, "pending-nsfw-ch")
+	_, err = ts.DB.Exec(`UPDATE channels SET is_nsfw = TRUE WHERE id = $1`, nsfwChID)
+	require.NoError(t, err)
+
+	// Seed a channel key for both members (so only NSFW gate differentiates them)
+	// and a pending key request for a third member on the NSFW channel.
+	for _, uid := range []string{ineligible.ID, eligible.ID} {
+		_, err = ts.DB.Exec(
+			`INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version) VALUES ($1, $2, $3, 1)`,
+			nsfwChID, uid, testhelpers.ValidCiphertext(),
+		)
+		require.NoError(t, err)
+	}
+	requester := ts.CreateTestUser(t, "pending_nsfw_req")
+	ts.AddMemberToServer(t, serverID, requester.ID, roleMember)
+	_, err = ts.DB.Exec(
+		`INSERT INTO age_verification_records (
+			user_id, valid_age, nsfw_auth, jurisdiction_obligation,
+			client_signature, client_version, signature_key_version, canonical_version, last_change
+		) VALUES ($1, TRUE, TRUE, 1, 'test-sig', '0.2.0', 1, 1, NOW())`,
+		requester.ID,
+	)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(
+		`INSERT INTO privacy_settings (user_id, nsfw_access_enabled) VALUES ($1, TRUE)
+		 ON CONFLICT (user_id) DO UPDATE SET nsfw_access_enabled = TRUE`,
+		requester.ID,
+	)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(
+		`INSERT INTO pending_key_requests (channel_id, user_id) VALUES ($1, $2)`,
+		nsfwChID, requester.ID,
+	)
+	require.NoError(t, err)
+
+	getPendingTargets := func(u testhelpers.TestUser) []string {
+		w := ts.DoRequest(http.MethodGet, "/api/v1/e2ee/pending-keys", nil, testhelpers.AuthHeaders(u.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body struct {
+			PendingRequests []struct {
+				ChannelID string `json:"channel_id"`
+			} `json:"pending_requests"`
+		}
+		testhelpers.ParseJSON(t, w, &body)
+		targets := make([]string, 0, len(body.PendingRequests))
+		for _, r := range body.PendingRequests {
+			targets = append(targets, r.ChannelID)
+		}
+		return targets
+	}
+
+	assert.NotContains(t, getPendingTargets(ineligible), nsfwChID)
+	assert.Contains(t, getPendingTargets(eligible), nsfwChID)
+}

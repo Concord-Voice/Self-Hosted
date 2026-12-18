@@ -2,7 +2,10 @@ package websocket
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
+	"errors"
 	"testing"
 	"time"
 
@@ -245,5 +248,95 @@ func TestWebSocket_NSFWAccessGate(t *testing.T) {
 		}
 		assert.False(t, setup.hub.channelSubscriptions[chUUID][ineligClient.ID], "ineligible subscriber must be pruned")
 		assert.False(t, ineligClient.Channels[chUUID], "ineligible client channel membership must be pruned")
+	})
+}
+
+type failingWSConnector struct{}
+
+func (failingWSConnector) Connect(context.Context) (driver.Conn, error) { return failingWSConn{}, nil }
+func (failingWSConnector) Driver() driver.Driver                        { return failingWSConnector{} }
+func (failingWSConnector) Open(string) (driver.Conn, error)             { return failingWSConn{}, nil }
+
+type failingWSConn struct{}
+
+func (failingWSConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not supported") }
+func (failingWSConn) Close() error                        { return nil }
+func (failingWSConn) Begin() (driver.Tx, error)           { return nil, errors.New("tx failed") }
+func (failingWSConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return nil, errors.New("injected ws db failure")
+}
+
+var _ driver.QueryerContext = failingWSConn{}
+
+func TestNSFWAccessHelpers_ErrorAndCacheBranches(t *testing.T) {
+	uid1 := uuid.New()
+	uid2 := uuid.New()
+
+	t.Run("canUserAccessNSFW returns error on nil db and failing db", func(t *testing.T) {
+		hNil := &Hub{}
+		allowed, err := hNil.canUserAccessNSFW(context.Background(), uid1)
+		assert.False(t, allowed)
+		assert.Error(t, err)
+
+		failDB := sql.OpenDB(failingWSConnector{})
+		defer func() { _ = failDB.Close() }()
+		hFail := &Hub{db: failDB}
+		allowed, err = hFail.canUserAccessNSFW(context.Background(), uid1)
+		assert.False(t, allowed)
+		assert.Error(t, err)
+	})
+
+	t.Run("authorizeChannelNSFWAccess sends generic error on DB failure", func(t *testing.T) {
+		failDB := sql.OpenDB(failingWSConnector{})
+		defer func() { _ = failDB.Close() }()
+		h := &Hub{
+			db:      failDB,
+			clients: make(map[uuid.UUID]*Client),
+		}
+		client := &Client{ID: uuid.New(), Send: make(chan []byte, 4)}
+		h.clients[client.ID] = client
+
+		ok := h.authorizeChannelNSFWAccess(IncomingMessage{ClientID: client.ID}, uid1, &channelContext{isNSFW: true})
+		assert.False(t, ok)
+		assert.Equal(t, "Failed to verify channel access", readWSErrorMessage(t, client))
+	})
+
+	t.Run("enforcePersistNSFWAccessTx returns errMsgFailedSaveMessage on rolled-back tx", func(t *testing.T) {
+		setup := setupMessageTest(t)
+		tx, err := setup.db.Begin()
+		require.NoError(t, err)
+		require.NoError(t, tx.Rollback())
+
+		msg := enforcePersistNSFWAccessTx(context.Background(), tx, uid1, true)
+		assert.Equal(t, errMsgFailedSaveMessage, msg)
+	})
+
+	t.Run("applyNSFWDeliveryFilter handles pre-denied, cached, canceled, and DB-error cases", func(t *testing.T) {
+		failDB := sql.OpenDB(failingWSConnector{})
+		defer func() { _ = failDB.Close() }()
+		h := &Hub{db: failDB}
+
+		decisions := []channelDeliveryDecision{
+			{userID: uid1, allowed: false},
+			{userID: uid2, allowed: true},
+			{userID: uid2, allowed: true}, // hits cache on second occurrence
+		}
+		out, hadFailure := h.applyNSFWDeliveryFilter(context.Background(), channelDeliveryRequest{isNSFW: true}, decisions)
+		assert.True(t, hadFailure)
+		assert.False(t, out[1].allowed)
+		assert.False(t, out[1].definitive)
+		assert.False(t, out[2].allowed)
+		assert.False(t, out[2].definitive)
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		decisionsCancel := []channelDeliveryDecision{{userID: uid1, allowed: true}}
+		outCancel, hadFailureCancel := h.applyNSFWDeliveryFilter(canceledCtx, channelDeliveryRequest{isNSFW: true}, decisionsCancel)
+		assert.False(t, hadFailureCancel)
+		assert.True(t, outCancel[0].allowed)
+
+		// Direct lookup with canceled context during failing DB returns ok=false.
+		_, ok := h.lookupNSFWDeliveryDecision(canceledCtx, uid1, map[uuid.UUID]nsfwDeliveryDecision{})
+		assert.False(t, ok)
 	})
 }

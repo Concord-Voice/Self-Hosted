@@ -266,3 +266,107 @@ func TestMessagesEndpoints_NSFWAccessGate(t *testing.T) {
 		requireRBACForbidden(wUnpin, "UnpinMessage")
 	})
 }
+
+func TestPurgeChannel_NSFWAccessGate(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "purge_nsfw_owner")
+	serverID := ts.CreateTestServer(t, owner.ID, "Purge NSFW Channel")
+
+	nsfwChannelID := ts.CreateTestChannel(t, serverID, "purge-nsfw")
+	_, err := ts.DB.Exec(`UPDATE channels SET is_nsfw = TRUE WHERE id = $1`, nsfwChannelID)
+	require.NoError(t, err)
+
+	seedMessagesNSFWAgeRecord(t, ts, owner.ID, true, true)
+	seedMessagesNSFWPrivacy(t, ts, owner.ID, true)
+	ts.CreateTestMessage(t, nsfwChannelID, owner, testhelpers.ValidCiphertext())
+
+	ineligibleMod := ts.CreateTestUser(t, "purge_nsfw_inelig_mod")
+	ts.AddMemberToServer(t, serverID, ineligibleMod.ID, "admin")
+
+	plainMember := ts.CreateTestUser(t, "purge_nsfw_plain_mem")
+	ts.AddMemberToServer(t, serverID, plainMember.ID, "member")
+	ts.CreateChannelOverride(t, nsfwChannelID, "user", plainMember.ID, 0, int64(rbac.PermViewTextChannels|rbac.PermManageOwnMessages|rbac.PermManageAllMessages))
+
+	eligibleMod := ts.CreateTestUser(t, "purge_nsfw_elig_mod")
+	ts.AddMemberToServer(t, serverID, eligibleMod.ID, "admin")
+	seedMessagesNSFWAgeRecord(t, ts, eligibleMod.ID, true, true)
+	seedMessagesNSFWPrivacy(t, ts, eligibleMod.ID, true)
+
+	// Member without ManageAllMessages gets generic RBAC 403 (no nsfw_access_required leak).
+	wRBAC := ts.DoRequest(http.MethodDelete, fmt.Sprintf("/api/v1/channels/%s/messages", nsfwChannelID), map[string]any{
+		"range": "all",
+	}, testhelpers.AuthHeaders(plainMember.AccessToken))
+	require.Equal(t, http.StatusForbidden, wRBAC.Code, wRBAC.Body.String())
+	var rbacPayload messageNSFWErrorPayload
+	testhelpers.ParseJSON(t, wRBAC, &rbacPayload)
+	assert.NotEqual(t, "nsfw_access_required", rbacPayload.Code)
+
+	// Ineligible moderator with ManageAllMessages is refused with 403 nsfw_access_required; 0 deleted.
+	requireNSFWAccessDenied(t, ts.DoRequest(
+		http.MethodDelete, fmt.Sprintf("/api/v1/channels/%s/messages", nsfwChannelID), map[string]any{
+			"range": "all",
+		}, testhelpers.AuthHeaders(ineligibleMod.AccessToken),
+	), "PurgeChannel")
+	assert.Equal(t, 1, countMessagesByChannelAndUser(t, ts, nsfwChannelID, owner.ID))
+
+	// Eligible 18+ opted-in moderator purges the NSFW channel.
+	wOK := ts.DoRequest(http.MethodDelete, fmt.Sprintf("/api/v1/channels/%s/messages", nsfwChannelID), map[string]any{
+		"range": "all",
+	}, testhelpers.AuthHeaders(eligibleMod.AccessToken))
+	require.Equal(t, http.StatusOK, wOK.Code, wOK.Body.String())
+	assert.Equal(t, 0, countMessagesByChannelAndUser(t, ts, nsfwChannelID, owner.ID))
+}
+
+func TestPurgeServer_NSFWAccessGate(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "srv_purge_nsfw_owner")
+	seedMessagesNSFWAgeRecord(t, ts, owner.ID, true, true)
+	seedMessagesNSFWPrivacy(t, ts, owner.ID, true)
+
+	// Server 1: mixed SFW + NSFW channels.
+	server1 := ts.CreateTestServer(t, owner.ID, "Mixed Purge Server")
+	sfw1 := ts.CreateTestChannel(t, server1, "mixed-sfw")
+	nsfw1 := ts.CreateTestChannel(t, server1, "mixed-nsfw")
+	_, err := ts.DB.Exec(`UPDATE channels SET is_nsfw = TRUE WHERE id = $1`, nsfw1)
+	require.NoError(t, err)
+	ts.CreateTestMessage(t, sfw1, owner, testhelpers.ValidCiphertext())
+	ts.CreateTestMessage(t, nsfw1, owner, testhelpers.ValidCiphertext())
+
+	// Server 2: NSFW-only channel.
+	server2 := ts.CreateTestServer(t, owner.ID, "NSFW Only Purge Server")
+	nsfw2 := ts.CreateTestChannel(t, server2, "only-nsfw")
+	_, err = ts.DB.Exec(`UPDATE channels SET is_nsfw = TRUE WHERE id = $1`, nsfw2)
+	require.NoError(t, err)
+	ts.CreateTestMessage(t, nsfw2, owner, testhelpers.ValidCiphertext())
+
+	ineligibleMod := ts.CreateTestUser(t, "srv_purge_inelig_mod")
+	ts.AddMemberToServer(t, server1, ineligibleMod.ID, "admin")
+	ts.AddMemberToServer(t, server2, ineligibleMod.ID, "admin")
+
+	eligibleMod := ts.CreateTestUser(t, "srv_purge_elig_mod")
+	ts.AddMemberToServer(t, server2, eligibleMod.ID, "admin")
+	seedMessagesNSFWAgeRecord(t, ts, eligibleMod.ID, true, true)
+	seedMessagesNSFWPrivacy(t, ts, eligibleMod.ID, true)
+
+	// Mixed server: ineligible mod purges SFW only, leaving NSFW message untouched.
+	wMixed := ts.DoRequest(http.MethodDelete, fmt.Sprintf("/api/v1/servers/%s/messages", server1), map[string]any{
+		"range": "all",
+	}, testhelpers.AuthHeaders(ineligibleMod.AccessToken))
+	require.Equal(t, http.StatusOK, wMixed.Code, wMixed.Body.String())
+	assert.Equal(t, 0, countMessagesByChannelAndUser(t, ts, sfw1, owner.ID))
+	assert.Equal(t, 1, countMessagesByChannelAndUser(t, ts, nsfw1, owner.ID))
+
+	// NSFW-only server: ineligible mod is refused with 403 and NSFW message remains intact.
+	wOnlyInelig := ts.DoRequest(http.MethodDelete, fmt.Sprintf("/api/v1/servers/%s/messages", server2), map[string]any{
+		"range": "all",
+	}, testhelpers.AuthHeaders(ineligibleMod.AccessToken))
+	require.Equal(t, http.StatusForbidden, wOnlyInelig.Code, wOnlyInelig.Body.String())
+	assert.Equal(t, 1, countMessagesByChannelAndUser(t, ts, nsfw2, owner.ID))
+
+	// Eligible 18+ opted-in mod can purge the NSFW-only server.
+	wOnlyElig := ts.DoRequest(http.MethodDelete, fmt.Sprintf("/api/v1/servers/%s/messages", server2), map[string]any{
+		"range": "all",
+	}, testhelpers.AuthHeaders(eligibleMod.AccessToken))
+	require.Equal(t, http.StatusOK, wOnlyElig.Code, wOnlyElig.Body.String())
+	assert.Equal(t, 0, countMessagesByChannelAndUser(t, ts, nsfw2, owner.ID))
+}
