@@ -1016,7 +1016,7 @@ export class NatsService {
   subscribe(
     subject: string,
     handler: (data: Record<string, unknown>) => void | Promise<void>,
-    options: { required?: boolean } = {}
+    options: { required?: boolean; maxBytes?: number } = {}
   ): void {
     if (options.required && (this.closing || !this.isConnected())) throw commandUnavailable();
     if (!this.nc) {
@@ -1042,6 +1042,16 @@ export class NatsService {
       void (async () => {
         for await (const msg of sub) {
           if (options.required && sub.isClosed()) break;
+          if (typeof options.maxBytes === 'number' && msg.data.byteLength > options.maxBytes) {
+            this.observe({
+              eventType: 'media_integrity',
+              outcome: 'denied',
+              severity: 'medium',
+              reasonCode: 'media_schema_rejected',
+            });
+            logger.warn('Rejected oversized NATS message');
+            continue;
+          }
           let decoded: Record<string, unknown>;
           try {
             const value = jsonCodec.decode(msg.data);
