@@ -5,6 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
+	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 var errLinkedChannelNSFWManaged = errors.New("linked voice text channel inherits is_nsfw from its voice channel")
@@ -120,8 +124,70 @@ func (h *Handler) broadcastLinkedChannelNSFWUpdates(serverID, voiceChannelID str
 			continue
 		}
 		h.broadcastChannelUpdated(ch)
+		if ch.IsNSFW {
+			h.revalidateNSFWChannelSubscriptions(ch.ServerID, ch.ID)
+		}
 	}
 	if err := rows.Err(); err != nil && h.log != nil {
 		h.log.Warn("Error iterating linked channels for NSFW broadcast", "error", err)
 	}
+}
+
+func (h *Handler) revalidateNSFWChannelSubscriptions(serverID, channelID string) {
+	if h.hub == nil {
+		return
+	}
+	serverUUID, err := uuid.Parse(serverID)
+	if err != nil {
+		return
+	}
+	channelUUID, err := uuid.Parse(channelID)
+	if err != nil {
+		return
+	}
+	h.hub.RevalidateChannelSubscriptions(serverUUID, channelUUID)
+}
+
+func canAccessChannelKeyNSFW(ctx context.Context, q age.QueryRower, channelID, userID string) (bool, error) {
+	var isNSFW bool
+	err := q.QueryRowContext(ctx, `SELECT is_nsfw FROM channels WHERE id = $1`, channelID).Scan(&isNSFW)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check channel key nsfw flag: %w", err)
+	}
+	if !isNSFW {
+		return true, nil
+	}
+	return age.CanAccessNSFW(ctx, q, userID)
+}
+
+func filterNSFWKeyRecipientsTx(ctx context.Context, tx *sql.Tx, channelID string, candidates []string) ([]string, error) {
+	if len(candidates) == 0 {
+		return candidates, nil
+	}
+	var isNSFW bool
+	if err := tx.QueryRowContext(ctx, `SELECT is_nsfw FROM channels WHERE id = $1`, channelID).Scan(&isNSFW); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return []string{}, nil
+		}
+		return nil, fmt.Errorf("check channel nsfw for key recipients: %w", err)
+	}
+	if !isNSFW {
+		return candidates, nil
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT u.user_id::text
+		FROM unnest($1::uuid[]) AS u(user_id)
+		INNER JOIN age_verification_records avr
+		  ON avr.user_id = u.user_id AND avr.valid_age = TRUE AND avr.nsfw_auth = TRUE
+		INNER JOIN privacy_settings ps
+		  ON ps.user_id = u.user_id AND ps.nsfw_access_enabled = TRUE
+		ORDER BY u.user_id
+	`, pq.Array(candidates))
+	if err != nil {
+		return nil, fmt.Errorf("filter nsfw key recipients: %w", err)
+	}
+	return scanKeyDistributionUserIDs(rows, "nsfw key recipients")
 }

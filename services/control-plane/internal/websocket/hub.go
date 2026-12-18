@@ -605,6 +605,7 @@ type channelDeliveryRequest struct {
 	serverID                         uuid.UUID
 	channelID                        uuid.UUID
 	viewPerm                         int64
+	isNSFW                           bool
 	data                             []byte
 	recipients                       []channelDeliveryRecipient
 	requireVoiceChannelAuth          bool
@@ -2325,6 +2326,9 @@ func (h *Hub) authorizeMessageSend(msg IncomingMessage, userID uuid.UUID, chCtx 
 	if !h.authorizeChannelPermissions(msg, userID, chCtx, channelUUID, []int64{viewPerm, permSendMessages}, denied, true) {
 		return false, time.Time{}
 	}
+	if !h.authorizeChannelNSFWAccess(msg, userID, chCtx) {
+		return false, time.Time{}
+	}
 	return true, membershipIncarnation
 }
 
@@ -2880,7 +2884,7 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 		// its query and no revocation begins before delivery on Run.
 		authzState = h.presenceAuthzState.Load()
 	}
-	viewPerm, allowed, failed := h.authorizeServerChannelDelivery(ctx, req)
+	viewPerm, channelNSFW, allowed, failed := h.authorizeServerChannelDelivery(ctx, req)
 	if !allowed {
 		result = denyAllChannelDelivery(req)
 		if failed {
@@ -2892,9 +2896,12 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 	if req.requireChannelViewAuth {
 		req.viewPerm = viewPerm
 	}
+	req.isNSFW = req.isNSFW || channelNSFW
 
 	result.authzState = authzState
 	decisions, hadFailure := h.checkChannelDeliveryRecipients(ctx, req, checker)
+	decisions, nsfwFailure := h.applyNSFWDeliveryFilter(ctx, req, decisions)
+	hadFailure = hadFailure || nsfwFailure
 	result.decisions = decisions
 	if hadFailure {
 		result.retryableDependency = true
@@ -2903,27 +2910,27 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 	return result
 }
 
-func (h *Hub) authorizeServerChannelDelivery(ctx context.Context, req channelDeliveryRequest) (viewPerm int64, allowed, failed bool) {
+func (h *Hub) authorizeServerChannelDelivery(ctx context.Context, req channelDeliveryRequest) (viewPerm int64, isNSFW, allowed, failed bool) {
 	if !req.requireVoiceChannelAuth && !req.requireChannelViewAuth {
-		return req.viewPerm, true, false
+		return req.viewPerm, req.isNSFW, true, false
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, channelAuthCtxTimeout)
 	channel, err := h.fetchChannelContextForAuthContext(queryCtx, req.channelID)
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, false, false
+			return 0, false, false, false
 		}
-		return 0, false, !errors.Is(err, sql.ErrNoRows)
+		return 0, false, false, !errors.Is(err, sql.ErrNoRows)
 	}
 	if channel.serverUUID != req.serverID {
-		return 0, false, false
+		return 0, false, false, false
 	}
 	if req.requireVoiceChannelAuth {
-		return permViewVoiceChannels, channel.channelType == "voice", false
+		return permViewVoiceChannels, channel.isNSFW, channel.channelType == "voice", false
 	}
 	viewPerm, ok := channel.viewPermission()
-	return viewPerm, ok, false
+	return viewPerm, channel.isNSFW, ok, false
 }
 
 func (h *Hub) checkChannelDeliveryRecipients(ctx context.Context, req channelDeliveryRequest, checker ChannelPermissionChecker) ([]channelDeliveryDecision, bool) {
@@ -3300,6 +3307,9 @@ func (h *Hub) handleSubscribe(msg IncomingMessage) {
 		return
 	}
 	if !h.authorizeChannelPermissions(msg, client.UserID, chCtx, channelUUID, []int64{viewPerm}, "Not authorized to subscribe to this channel", false) {
+		return
+	}
+	if !h.authorizeChannelNSFWAccess(msg, client.UserID, chCtx) {
 		return
 	}
 
@@ -3713,6 +3723,12 @@ type channelContext struct {
 	serverAllowEmbeds bool
 	serverUUID        uuid.UUID
 	channelType       string
+	isNSFW            bool
+}
+
+type channelDeliveryAuth struct {
+	viewPerm int64
+	isNSFW   bool
 }
 
 // fetchChannelContext queries server-side channel state.
@@ -3721,10 +3737,10 @@ type channelContext struct {
 func (h *Hub) fetchChannelContext(msg IncomingMessage, channelUUID uuid.UUID) *channelContext {
 	var ctx channelContext
 	err := h.db.QueryRow(
-		`SELECT s.allow_embedded_content, c.server_id, c.type
+		`SELECT s.allow_embedded_content, c.server_id, c.type, c.is_nsfw
 		 FROM channels c INNER JOIN servers s ON c.server_id = s.id
 		 WHERE c.id = $1`, channelUUID,
-	).Scan(&ctx.serverAllowEmbeds, &ctx.serverUUID, &ctx.channelType)
+	).Scan(&ctx.serverAllowEmbeds, &ctx.serverUUID, &ctx.channelType, &ctx.isNSFW)
 	if err != nil {
 		log.Printf("Failed to check channel status: %v", err)
 		h.sendError(msg.ClientID, "Failed to verify channel status")
@@ -3743,43 +3759,43 @@ func (h *Hub) fetchChannelContextForAuthContext(ctx context.Context, channelUUID
 	}
 	var channel channelContext
 	err := h.db.QueryRowContext(ctx,
-		`SELECT s.allow_embedded_content, c.server_id, c.type
+		`SELECT s.allow_embedded_content, c.server_id, c.type, c.is_nsfw
 		 FROM channels c INNER JOIN servers s ON c.server_id = s.id
 		 WHERE c.id = $1`, channelUUID,
-	).Scan(&channel.serverAllowEmbeds, &channel.serverUUID, &channel.channelType)
+	).Scan(&channel.serverAllowEmbeds, &channel.serverUUID, &channel.channelType, &channel.isNSFW)
 	if err != nil {
 		return nil, err
 	}
 	return &channel, nil
 }
 
-func (h *Hub) deliveryAuthForChannel(channelID uuid.UUID) (uuid.UUID, int64, bool) {
+func (h *Hub) deliveryAuthForChannel(channelID uuid.UUID) (uuid.UUID, int64, bool, bool) {
 	if h.db == nil {
-		return uuid.Nil, 0, true
+		return uuid.Nil, 0, false, true
 	}
 	chCtx, err := h.fetchChannelContextForAuth(channelID)
 	if err == sql.ErrNoRows {
 		h.removeAllChannelSubscriptions(channelID)
-		return uuid.Nil, 0, false
+		return uuid.Nil, 0, false, false
 	}
 	if err != nil {
 		log.Printf("Failed to fetch channel delivery auth: %v", err)
-		return uuid.Nil, 0, false
+		return uuid.Nil, 0, false, false
 	}
 	viewPerm, ok := chCtx.viewPermission()
 	if !ok {
 		h.removeAllChannelSubscriptions(channelID)
-		return uuid.Nil, 0, false
+		return uuid.Nil, 0, false, false
 	}
-	return chCtx.serverUUID, viewPerm, true
+	return chCtx.serverUUID, viewPerm, chCtx.isNSFW, true
 }
 
-func (h *Hub) fetchServerChannelDeliveryAuth(serverID uuid.UUID) (map[uuid.UUID]int64, []uuid.UUID, error) {
+func (h *Hub) fetchServerChannelDeliveryAuth(serverID uuid.UUID) (map[uuid.UUID]channelDeliveryAuth, []uuid.UUID, error) {
 	if h.db == nil {
 		return nil, nil, nil
 	}
 	rows, err := h.db.Query(
-		`SELECT id, type
+		`SELECT id, type, is_nsfw
 		 FROM channels
 		 WHERE server_id = $1`, serverID,
 	)
@@ -3792,12 +3808,13 @@ func (h *Hub) fetchServerChannelDeliveryAuth(serverID uuid.UUID) (map[uuid.UUID]
 		}
 	}()
 
-	authByChannel := make(map[uuid.UUID]int64)
+	authByChannel := make(map[uuid.UUID]channelDeliveryAuth)
 	var invalidChannels []uuid.UUID
 	for rows.Next() {
 		var channelID uuid.UUID
 		var channelType string
-		if err := rows.Scan(&channelID, &channelType); err != nil {
+		var isNSFW bool
+		if err := rows.Scan(&channelID, &channelType, &isNSFW); err != nil {
 			return nil, nil, err
 		}
 		viewPerm, ok := (&channelContext{channelType: channelType}).viewPermission()
@@ -3805,7 +3822,7 @@ func (h *Hub) fetchServerChannelDeliveryAuth(serverID uuid.UUID) (map[uuid.UUID]
 			invalidChannels = append(invalidChannels, channelID)
 			continue
 		}
-		authByChannel[channelID] = viewPerm
+		authByChannel[channelID] = channelDeliveryAuth{viewPerm: viewPerm, isNSFW: isNSFW}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
@@ -4066,6 +4083,7 @@ type persistMessageParams struct {
 	replyToID             *string
 	gifSlug               *string
 	attachmentIDs         []string
+	isNSFWOut             *bool
 }
 
 func lockMessageMembership(ctx context.Context, tx *sql.Tx, p persistMessageParams) (*time.Time, error) {
@@ -4132,11 +4150,15 @@ func (h *Hub) persistMessageWithExpiry(p persistMessageParams) (uuid.UUID, time.
 		return messageID, createdAt, updatedAt, expiresAt, nil, guardError, nil
 	}
 	var windowSeconds sql.NullInt64
+	var isNSFW bool
 	if err := tx.QueryRowContext(ctx,
-		`SELECT expiration_window_seconds FROM channels WHERE id = $1 FOR SHARE`, p.channelUUID,
-	).Scan(&windowSeconds); err != nil {
+		`SELECT expiration_window_seconds, is_nsfw FROM channels WHERE id = $1 FOR SHARE`, p.channelUUID,
+	).Scan(&windowSeconds, &isNSFW); err != nil {
 		log.Printf("Failed to lock message channel: %v", err)
 		return messageID, createdAt, updatedAt, expiresAt, nil, errMsgFailedSaveMessage, nil
+	}
+	if p.isNSFWOut != nil {
+		*p.isNSFWOut = isNSFW
 	}
 	// Lock the preflight membership row inside the write transaction. Its immutable
 	// joined_at value rejects a same-key rejoin after a kick/ban finishes purging,
@@ -4152,6 +4174,9 @@ func (h *Hub) persistMessageWithExpiry(p persistMessageParams) (uuid.UUID, time.
 	}
 	if timedOutUntil != nil {
 		return messageID, createdAt, updatedAt, expiresAt, nil, errMsgMemberTimedOut, timedOutUntil
+	}
+	if nsfwErr := enforcePersistNSFWAccessTx(ctx, tx, p.userID, isNSFW); nsfwErr != "" {
+		return messageID, createdAt, updatedAt, expiresAt, nil, nsfwErr, nil
 	}
 	// enforceWSEpoch ran before this transaction. A rotation holds the channel
 	// row FOR UPDATE until it commits its revocation, so under the FOR SHARE
@@ -4389,6 +4414,7 @@ func (h *Hub) handleMessage(msg IncomingMessage) {
 		membershipIncarnation: membershipIncarnation, content: input.content,
 		keyVersion: input.keyVersion, attachmentIDs: input.attachmentIDs,
 		embedsSuppressed: embedsSuppressed, replyToID: replyToID, gifSlug: input.gifSlug,
+		isNSFWOut: &chCtx.isNSFW,
 	})
 	if h.respondPersistMessageError(msg, channelUUID, persistErr, timedOutUntil) {
 		return
@@ -4425,12 +4451,13 @@ func (h *Hub) handleMessage(msg IncomingMessage) {
 		ChannelID:      channelUUID,
 		ServerID:       chCtx.serverUUID,
 		ViewPermission: viewPerm,
+		IsNSFW:         chCtx.isNSFW,
 		ExcludeUser:    &msg.UserID,
 		Data:           OutgoingMessage{Type: "message", Data: broadcastData},
 	})
 
 	// Send lightweight unread_notify to server subscribers NOT subscribed to this channel.
-	h.sendUnreadNotify(chCtx.serverUUID, channelUUID, msg.UserID, viewPerm)
+	h.sendUnreadNotify(chCtx.serverUUID, channelUUID, msg.UserID, viewPerm, chCtx.isNSFW)
 
 	// Mention routing: enforce RBAC, resolve targets, send enhanced notifications, wipe.
 	if input.mentionAddendum != nil {
@@ -4438,13 +4465,13 @@ func (h *Hub) handleMessage(msg IncomingMessage) {
 			chCtx.serverUUID.String(), msg.UserID.String(), channelUUID.String(),
 			input.mentionAddendum,
 		)
-		h.routeMentionNotifications(chCtx.serverUUID, channelUUID, msg.UserID, input.mentionAddendum, viewPerm)
+		h.routeMentionNotifications(chCtx.serverUUID, channelUUID, msg.UserID, input.mentionAddendum, viewPerm, chCtx.isNSFW)
 	}
 }
 
 // sendUnreadNotify sends a lightweight notification to server subscribers
 // who are not subscribed to the given channel (they already get the full message).
-func (h *Hub) sendUnreadNotify(serverID, channelID, senderUserID uuid.UUID, viewPerm int64) {
+func (h *Hub) sendUnreadNotify(serverID, channelID, senderUserID uuid.UUID, viewPerm int64, isNSFW bool) {
 	serverClients, ok := h.serverSubscriptions[serverID]
 	if !ok {
 		return
@@ -4487,6 +4514,7 @@ func (h *Hub) sendUnreadNotify(serverID, channelID, senderUserID uuid.UUID, view
 		serverID:   serverID,
 		channelID:  channelID,
 		viewPerm:   viewPerm,
+		isNSFW:     isNSFW,
 		data:       data,
 		recipients: recipients,
 	})
@@ -4510,7 +4538,7 @@ func (h *Hub) handleChannelRevalidation(req channelRevalidation) {
 		h.removeAllChannelSubscriptions(req.channelID)
 		return
 	}
-	h.pruneUnauthorizedChannelSubscribers(chCtx.serverUUID, req.channelID, viewPerm)
+	h.pruneUnauthorizedChannelSubscribers(chCtx.serverUUID, req.channelID, viewPerm, chCtx.isNSFW)
 }
 
 func (h *Hub) handleServerRevalidation(serverID uuid.UUID) {
@@ -4522,8 +4550,8 @@ func (h *Hub) handleServerRevalidation(serverID uuid.UUID) {
 	for _, channelID := range invalidChannels {
 		h.removeAllChannelSubscriptions(channelID)
 	}
-	for channelID, viewPerm := range authByChannel {
-		h.pruneUnauthorizedChannelSubscribers(serverID, channelID, viewPerm)
+	for channelID, auth := range authByChannel {
+		h.pruneUnauthorizedChannelSubscribers(serverID, channelID, auth.viewPerm, auth.isNSFW)
 	}
 }
 
@@ -4536,7 +4564,7 @@ func (h *Hub) handlePendingSubscriptionRevalidation() {
 	}
 }
 
-func (h *Hub) pruneUnauthorizedChannelSubscribers(serverID, channelID uuid.UUID, viewPerm int64) {
+func (h *Hub) pruneUnauthorizedChannelSubscribers(serverID, channelID uuid.UUID, viewPerm int64, isNSFW bool) {
 	subscribers := h.channelSubscriptions[channelID]
 	if len(subscribers) == 0 {
 		return
@@ -4555,6 +4583,7 @@ func (h *Hub) pruneUnauthorizedChannelSubscribers(serverID, channelID uuid.UUID,
 		serverID:   serverID,
 		channelID:  channelID,
 		viewPerm:   viewPerm,
+		isNSFW:     isNSFW,
 		recipients: recipients,
 	})
 }
@@ -4589,9 +4618,15 @@ func (h *Hub) handleTyping(msg IncomingMessage) {
 		return
 	}
 
-	serverID, viewPerm, ok := h.deliveryAuthForChannel(channelUUID)
+	serverID, viewPerm, isNSFW, ok := h.deliveryAuthForChannel(channelUUID)
 	if !ok {
 		return
+	}
+	if isNSFW {
+		allowed, err := h.canUserAccessNSFW(context.Background(), msg.UserID)
+		if err != nil || !allowed {
+			return
+		}
 	}
 
 	// Broadcast typing indicator to all subscribers except sender
@@ -4599,6 +4634,7 @@ func (h *Hub) handleTyping(msg IncomingMessage) {
 		ChannelID:      channelUUID,
 		ServerID:       serverID,
 		ViewPermission: viewPerm,
+		IsNSFW:         isNSFW,
 		ExcludeUser:    &msg.UserID,
 		Data: OutgoingMessage{
 			Type: "typing",
@@ -4875,12 +4911,13 @@ func (h *Hub) handleBroadcast(msg BroadcastMessage) {
 	// BroadcastToChannelAuthorized. A gone channel / unresolvable view perm prunes
 	// subscriptions and drops the broadcast.
 	if msg.RequireViewAuth {
-		serverID, viewPerm, authOK := h.deliveryAuthForChannel(msg.ChannelID)
+		serverID, viewPerm, isNSFW, authOK := h.deliveryAuthForChannel(msg.ChannelID)
 		if !authOK {
 			return
 		}
 		msg.ServerID = serverID
 		msg.ViewPermission = viewPerm
+		msg.IsNSFW = isNSFW
 	}
 
 	messageData, err := json.Marshal(msg.Data)
@@ -4906,6 +4943,7 @@ func (h *Hub) handleBroadcast(msg BroadcastMessage) {
 		serverID:   msg.ServerID,
 		channelID:  msg.ChannelID,
 		viewPerm:   msg.ViewPermission,
+		isNSFW:     msg.IsNSFW,
 		data:       messageData,
 		recipients: recipients,
 	})

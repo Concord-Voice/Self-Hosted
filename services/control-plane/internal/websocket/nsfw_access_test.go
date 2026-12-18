@@ -1,0 +1,249 @@
+package websocket
+
+import (
+	"context"
+	"encoding/base64"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func seedWSNSFWAgeRecord(t *testing.T, setup *hubTestSetup, userID uuid.UUID, validAge, nsfwAuth bool) {
+	t.Helper()
+	_, err := setup.db.Exec(
+		`INSERT INTO age_verification_records (
+			user_id, valid_age, nsfw_auth, jurisdiction_obligation,
+			client_signature, client_version, signature_key_version, canonical_version, last_change
+		) VALUES ($1, $2, $3, 1, 'test-sig', '0.2.0', 1, 1, NOW())`,
+		userID.String(), validAge, nsfwAuth,
+	)
+	require.NoError(t, err)
+}
+
+func seedWSNSFWPrivacy(t *testing.T, setup *hubTestSetup, userID uuid.UUID, enabled bool) {
+	t.Helper()
+	_, err := setup.db.Exec(
+		`INSERT INTO privacy_settings (user_id, nsfw_access_enabled) VALUES ($1, $2)
+		 ON CONFLICT (user_id) DO UPDATE SET nsfw_access_enabled = EXCLUDED.nsfw_access_enabled`,
+		userID.String(), enabled,
+	)
+	require.NoError(t, err)
+}
+
+func validWSCiphertext() string {
+	return base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+}
+
+func readWSErrorMessage(t *testing.T, client *Client) string {
+	t.Helper()
+	resp := readClientMsg(t, client)
+	require.Equal(t, "error", resp["type"], "expected error frame, got %+v", resp)
+	data, ok := resp["data"].(map[string]interface{})
+	require.True(t, ok, "expected data map in error frame, got %+v", resp)
+	msg, _ := data[keyMessage].(string)
+	return msg
+}
+
+func TestWebSocket_NSFWAccessGate(t *testing.T) {
+	setup := setupMessageTest(t)
+
+	_, err := setup.db.Exec(`UPDATE channels SET is_nsfw = TRUE WHERE id = $1`, setup.convID)
+	require.NoError(t, err)
+
+	sfwChannelID := uuid.New().String()
+	_, err = setup.db.Exec(
+		`INSERT INTO channels (id, server_id, name, type, is_nsfw) VALUES ($1, $2, 'sfw-ws', 'text', FALSE)`,
+		sfwChannelID, setup.user2.String(),
+	)
+	require.NoError(t, err)
+
+	t.Run("handleSubscribe rejects ineligible users with nsfw_access_required and preserves RBAC precedence", func(t *testing.T) {
+		noAgeClient := addHubMemberClient(t, setup, "ws_noage")
+		setup.hub.handleSubscribe(IncomingMessage{
+			Type: "subscribe", UserID: noAgeClient.UserID, ClientID: noAgeClient.ID,
+			Data: map[string]interface{}{keyChannelID: setup.convID},
+		})
+		assert.Equal(t, errMsgNSFWAccessRequired, readWSErrorMessage(t, noAgeClient))
+		assert.False(t, noAgeClient.Channels[uuid.MustParse(setup.convID)])
+
+		// 16yo user (valid_age=true, nsfw_auth=false) with opt-in enabled must still fail.
+		teenClient := addHubMemberClient(t, setup, "ws_teen16")
+		seedWSNSFWAgeRecord(t, setup, teenClient.UserID, true, false)
+		seedWSNSFWPrivacy(t, setup, teenClient.UserID, true)
+		setup.hub.handleSubscribe(IncomingMessage{
+			Type: "subscribe", UserID: teenClient.UserID, ClientID: teenClient.ID,
+			Data: map[string]interface{}{keyChannelID: setup.convID},
+		})
+		assert.Equal(t, errMsgNSFWAccessRequired, readWSErrorMessage(t, teenClient))
+
+		// 18+ adult with nsfw_access_enabled=false must fail.
+		optedOutClient := addHubMemberClient(t, setup, "ws_optedout")
+		seedWSNSFWAgeRecord(t, setup, optedOutClient.UserID, true, true)
+		seedWSNSFWPrivacy(t, setup, optedOutClient.UserID, false)
+		setup.hub.handleSubscribe(IncomingMessage{
+			Type: "subscribe", UserID: optedOutClient.UserID, ClientID: optedOutClient.ID,
+			Data: map[string]interface{}{keyChannelID: setup.convID},
+		})
+		assert.Equal(t, errMsgNSFWAccessRequired, readWSErrorMessage(t, optedOutClient))
+
+		// Member lacking PermViewTextChannels gets standard RBAC error, not nsfw_access_required.
+		noViewClient := addHubMemberClient(t, setup, "ws_noview")
+		_, err := setup.db.Exec(
+			`INSERT INTO channel_permission_overrides (channel_id, target_type, target_id, allow, deny)
+			 VALUES ($1, 'user', $2, 0, $3)`,
+			setup.convID, noViewClient.UserID.String(), testPermViewTextChannels,
+		)
+		require.NoError(t, err)
+		setup.hub.handleSubscribe(IncomingMessage{
+			Type: "subscribe", UserID: noViewClient.UserID, ClientID: noViewClient.ID,
+			Data: map[string]interface{}{keyChannelID: setup.convID},
+		})
+		assert.Equal(t, "Not authorized to subscribe to this channel", readWSErrorMessage(t, noViewClient))
+
+		// Unverified user can subscribe to SFW channel.
+		setup.hub.handleSubscribe(IncomingMessage{
+			Type: "subscribe", UserID: noAgeClient.UserID, ClientID: noAgeClient.ID,
+			Data: map[string]interface{}{keyChannelID: sfwChannelID},
+		})
+		respSFW := readClientMsg(t, noAgeClient)
+		assert.Equal(t, "subscribed", respSFW["type"])
+	})
+
+	t.Run("handleSubscribe and handleMessage allow eligible 18+ opted-in user and block ineligible send", func(t *testing.T) {
+		eligibleClient := addHubMemberClient(t, setup, "ws_eligible")
+		seedWSNSFWAgeRecord(t, setup, eligibleClient.UserID, true, true)
+		seedWSNSFWPrivacy(t, setup, eligibleClient.UserID, true)
+
+		setup.hub.handleSubscribe(IncomingMessage{
+			Type: "subscribe", UserID: eligibleClient.UserID, ClientID: eligibleClient.ID,
+			Data: map[string]interface{}{keyChannelID: setup.convID},
+		})
+		subResp := readClientMsg(t, eligibleClient)
+		assert.Equal(t, "subscribed", subResp["type"])
+
+		// Eligible user can send a message.
+		setup.hub.handleMessage(setup.live(t, IncomingMessage{
+			Type: "message", UserID: eligibleClient.UserID, ClientID: eligibleClient.ID,
+			Data: map[string]interface{}{
+				keyChannelID:  setup.convID,
+				"content":     validWSCiphertext(),
+				"key_version": float64(1),
+				keyNonce:      "nonce-ok",
+			},
+		}))
+		ackResp := readClientMsg(t, eligibleClient)
+		assert.Equal(t, "message_ack", ackResp["type"], "expected message_ack, got %+v", ackResp)
+
+		// Ineligible user (even if previously subscribed) cannot send a message and persists 0 rows.
+		ineligClient := addHubMemberClient(t, setup, "ws_send_denied")
+		seedWSNSFWAgeRecord(t, setup, ineligClient.UserID, true, true)
+		seedWSNSFWPrivacy(t, setup, ineligClient.UserID, false)
+		ineligClient.Channels[uuid.MustParse(setup.convID)] = true
+
+		var beforeCount int
+		require.NoError(t, setup.db.QueryRow(
+			`SELECT COUNT(*) FROM messages WHERE channel_id = $1 AND user_id = $2`,
+			setup.convID, ineligClient.UserID.String(),
+		).Scan(&beforeCount))
+
+		ineligLive := setup.live(t, IncomingMessage{
+			Type: "message", UserID: ineligClient.UserID, ClientID: ineligClient.ID,
+			Data: map[string]interface{}{
+				keyChannelID:  setup.convID,
+				"content":     validWSCiphertext(),
+				"key_version": float64(1),
+				keyNonce:      "nonce-deny",
+			},
+		})
+		setup.hub.handleMessage(ineligLive)
+		assert.Equal(t, errMsgNSFWAccessRequired, readWSErrorMessage(t, ineligClient))
+
+		var afterCount int
+		require.NoError(t, setup.db.QueryRow(
+			`SELECT COUNT(*) FROM messages WHERE channel_id = $1 AND user_id = $2`,
+			setup.convID, ineligClient.UserID.String(),
+		).Scan(&afterCount))
+		assert.Equal(t, beforeCount, afterCount)
+
+		// Transactional persistMessageWithExpiry also refuses ineligible user directly (closes TOCTOU).
+		var joinedAt time.Time
+		require.NoError(t, setup.db.QueryRow(
+			`SELECT joined_at FROM server_members WHERE server_id = $1 AND user_id = $2`,
+			setup.user2.String(), ineligClient.UserID.String(),
+		).Scan(&joinedAt))
+		_, _, _, _, _, persistErr, _ := setup.hub.persistMessageWithExpiry(persistMessageParams{
+			channelUUID:           uuid.MustParse(setup.convID),
+			userID:                ineligClient.UserID,
+			credEpoch:             ineligLive.CredEpoch,
+			identity:              ineligLive.accessIdentity(),
+			membershipIncarnation: joinedAt,
+			content:               validWSCiphertext(),
+			keyVersion:            1,
+		})
+		assert.Equal(t, errMsgNSFWAccessRequired, persistErr)
+	})
+
+	t.Run("delivery filter drops ineligible subscribers and prunes stale subscription, while typing refuses ineligible user", func(t *testing.T) {
+		chUUID := uuid.MustParse(setup.convID)
+		srvUUID := setup.user2
+
+		eligClient := addHubMemberClient(t, setup, "ws_dlv_elig")
+		seedWSNSFWAgeRecord(t, setup, eligClient.UserID, true, true)
+		seedWSNSFWPrivacy(t, setup, eligClient.UserID, true)
+
+		ineligClient := addHubMemberClient(t, setup, "ws_dlv_inelig")
+		seedWSNSFWAgeRecord(t, setup, ineligClient.UserID, true, true)
+		seedWSNSFWPrivacy(t, setup, ineligClient.UserID, false)
+
+		if setup.hub.channelSubscriptions[chUUID] == nil {
+			setup.hub.channelSubscriptions[chUUID] = make(map[uuid.UUID]bool)
+		}
+		setup.hub.channelSubscriptions[chUUID][eligClient.ID] = true
+		eligClient.Channels[chUUID] = true
+		setup.hub.channelSubscriptions[chUUID][ineligClient.ID] = true
+		ineligClient.Channels[chUUID] = true
+
+		// Ineligible client cannot emit typing into NSFW channel.
+		setup.hub.handleTyping(IncomingMessage{
+			Type: "typing", UserID: ineligClient.UserID, ClientID: ineligClient.ID,
+			Data: map[string]interface{}{keyChannelID: setup.convID, keyIsTyping: true},
+		})
+		select {
+		case raw := <-setup.hub.broadcast:
+			t.Fatalf("unexpected typing broadcast from ineligible user: %+v", raw)
+		default:
+		}
+
+		// Delivery check filters out ineligible subscriber and marks definitive=true for pruning.
+		res := setup.hub.checkChannelDeliveryPermissionsContext(context.Background(), channelDeliveryRequest{
+			kind:      channelDeliveryBroadcast,
+			serverID:  srvUUID,
+			channelID: chUUID,
+			viewPerm:  testPermViewTextChannels,
+			isNSFW:    true,
+			data:      []byte(`{"type":"message"}`),
+			recipients: []channelDeliveryRecipient{
+				{clientID: eligClient.ID, userID: eligClient.UserID},
+				{clientID: ineligClient.ID, userID: ineligClient.UserID},
+			},
+		}, setup.hub.channelPermissionChecker, securityEventProbe{})
+		setup.hub.applyBroadcastDeliveryResult(res)
+
+		// Eligible client receives the broadcast; ineligible client gets nothing and is pruned.
+		select {
+		case <-eligClient.Send:
+		case <-time.After(time.Second):
+			t.Fatal("expected eligible client to receive broadcast")
+		}
+		select {
+		case msg := <-ineligClient.Send:
+			t.Fatalf("ineligible client must not receive NSFW broadcast: %s", string(msg))
+		default:
+		}
+		assert.False(t, setup.hub.channelSubscriptions[chUUID][ineligClient.ID], "ineligible subscriber must be pruned")
+		assert.False(t, ineligClient.Channels[chUUID], "ineligible client channel membership must be pruned")
+	})
+}

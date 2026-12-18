@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
@@ -929,6 +930,10 @@ func (h *Handler) initialKeyRecipients(ctx context.Context, tx *sql.Tx, serverID
 		}
 		candidates = viewers
 	}
+	candidates, err = filterNSFWKeyRecipientsTx(ctx, tx, channelID, candidates)
+	if err != nil {
+		return nil, fmt.Errorf("filter initial nsfw key recipients: %w", err)
+	}
 	recipients := make(map[string]struct{}, len(candidates))
 	for _, userID := range candidates {
 		recipients[userID] = struct{}{}
@@ -1264,6 +1269,9 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	h.auditChannelChange(c.Request.Context(), serverID, userID, channelID, "channel_updated",
 		map[string]interface{}{"changed_fields": channelChangedFields(prior, channel)})
 	h.broadcastChannelUpdated(channel)
+	if channel.IsNSFW && !prior.IsNSFW {
+		h.revalidateNSFWChannelSubscriptions(serverID, channelID)
+	}
 	if prior.isVoice() && prior.IsNSFW != channel.IsNSFW {
 		h.broadcastLinkedChannelNSFWUpdates(serverID, channelID)
 	}
@@ -2680,14 +2688,23 @@ func (h *Handler) channelKeyAccess(ctx context.Context, channelID, userID string
 	if err != nil || !isMember {
 		return false, false, err
 	}
-	if h.resolver == nil {
-		return true, true, nil
+	if h.resolver != nil {
+		perms, permErr := h.resolver.ResolveEffectivePermissionsUncached(ctx, target.serverID, target.userID, target.channelID)
+		if permErr != nil {
+			return true, false, permErr
+		}
+		canView = perms.Has(target.viewPerm)
+	} else {
+		canView = true
 	}
-	perms, permErr := h.resolver.ResolveEffectivePermissionsUncached(ctx, target.serverID, target.userID, target.channelID)
-	if permErr != nil {
-		return true, false, permErr
+	if !canView || !target.isNSFW {
+		return true, canView, nil
 	}
-	return true, perms.Has(target.viewPerm), nil
+	nsfwOK, nsfwErr := age.CanAccessNSFW(ctx, h.db, target.userID)
+	if nsfwErr != nil {
+		return true, false, nsfwErr
+	}
+	return true, nsfwOK, nil
 }
 
 // channelKeyTarget is one (channel, user) pair after canonicalization, with the
@@ -2695,6 +2712,7 @@ func (h *Handler) channelKeyAccess(ctx context.Context, channelID, userID string
 type channelKeyTarget struct {
 	channelID, userID, serverID string
 	viewPerm                    rbac.Permission
+	isNSFW                      bool
 }
 
 // readChannelKeyTarget canonicalizes the pair and reads the channel's server and
@@ -2710,10 +2728,10 @@ func readChannelKeyTarget(ctx context.Context, q dmKeyVersionQueryRower, channel
 	}
 	var channelType string
 	qErr := q.QueryRowContext(ctx, `
-		SELECT c.server_id, c.type FROM channels c
+		SELECT c.server_id, c.type, c.is_nsfw FROM channels c
 		INNER JOIN server_members sm ON c.server_id = sm.server_id AND sm.user_id = $2
 		WHERE c.id = $1
-	`, target.channelID, target.userID).Scan(&target.serverID, &channelType)
+	`, target.channelID, target.userID).Scan(&target.serverID, &channelType, &target.isNSFW)
 	if qErr == sql.ErrNoRows {
 		return target, false, nil
 	}
@@ -2988,6 +3006,13 @@ func (h *Handler) verifyChannelKeyDistributorTx(ctx context.Context, tx *sql.Tx,
 			return errChannelKeyDistributorAccess
 		}
 	}
+	nsfwOK, nsfwErr := canAccessChannelKeyNSFW(ctx, tx, channelID, actorID)
+	if nsfwErr != nil {
+		return fmt.Errorf("recheck channel distributor nsfw access: %w", nsfwErr)
+	}
+	if !nsfwOK {
+		return errChannelKeyDistributorAccess
+	}
 
 	var keyHolderID string
 	err = tx.QueryRowContext(ctx,
@@ -3127,14 +3152,17 @@ func (h *Handler) admitChannelKeyTargetsTx(ctx context.Context, tx *sql.Tx, serv
 	if len(candidates) == 0 {
 		return []string{}, nil
 	}
+	var viewers []string
+	var err error
 	if h.resolver == nil {
-		return channelKeyMembersTx(ctx, tx, serverID, candidates)
+		viewers, err = channelKeyMembersTx(ctx, tx, serverID, candidates)
+	} else {
+		viewers, err = h.resolver.FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, channelID, candidates)
 	}
-	viewers, err := h.resolver.FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, channelID, candidates)
 	if err != nil {
 		return nil, fmt.Errorf("filter key distribution targets: %w", err)
 	}
-	return viewers, nil
+	return filterNSFWKeyRecipientsTx(ctx, tx, channelID, viewers)
 }
 
 // channelKeyMembersTx returns the candidates that are members of serverID.
@@ -4197,6 +4225,13 @@ func (h *Handler) enrollPendingChannel(ctx context.Context, channelID, userID st
 		return false, fmt.Errorf("enroll pending channel: check viewer: %w", err)
 	}
 	if len(viewers) != 1 {
+		return false, nil
+	}
+	eligible, err := filterNSFWKeyRecipientsTx(txCtx, tx, channelID, viewers)
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: check nsfw: %w", err)
+	}
+	if len(eligible) != 1 {
 		return false, nil
 	}
 	result, err := tx.ExecContext(txCtx, `INSERT INTO pending_key_requests (channel_id, user_id)

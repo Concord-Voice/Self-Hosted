@@ -425,3 +425,89 @@ func TestUpdateChannel_LinkedTextRejectsDirectNSFWChange(t *testing.T) {
 	require.Equal(t, http.StatusOK, sameValW.Code)
 	assert.False(t, queryNSFWChannelFlag(t, ts, linkedID))
 }
+
+func TestChannelKeys_NSFWAccessGate(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "ck_nsfw_owner")
+	_, err := ts.DB.Exec(
+		`INSERT INTO age_verification_records (
+			user_id, valid_age, nsfw_auth, jurisdiction_obligation,
+			client_signature, client_version, signature_key_version, canonical_version, last_change
+		) VALUES ($1, TRUE, TRUE, 1, 'sig', '0.2.0', 1, 1, NOW())`,
+		owner.ID,
+	)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(
+		`INSERT INTO privacy_settings (user_id, nsfw_access_enabled) VALUES ($1, TRUE)
+		 ON CONFLICT (user_id) DO UPDATE SET nsfw_access_enabled = TRUE`,
+		owner.ID,
+	)
+	require.NoError(t, err)
+
+	serverID := ts.CreateTestServer(t, owner.ID, "NSFW Keys Server")
+
+	eligible := ts.CreateTestUser(t, "ck_nsfw_elig")
+	ts.AddMemberToServer(t, serverID, eligible.ID, "admin")
+	_, err = ts.DB.Exec(
+		`INSERT INTO age_verification_records (
+			user_id, valid_age, nsfw_auth, jurisdiction_obligation,
+			client_signature, client_version, signature_key_version, canonical_version, last_change
+		) VALUES ($1, TRUE, TRUE, 1, 'sig', '0.2.0', 1, 1, NOW())`,
+		eligible.ID,
+	)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(
+		`INSERT INTO privacy_settings (user_id, nsfw_access_enabled) VALUES ($1, TRUE)
+		 ON CONFLICT (user_id) DO UPDATE SET nsfw_access_enabled = TRUE`,
+		eligible.ID,
+	)
+	require.NoError(t, err)
+
+	ineligible := ts.CreateTestUser(t, "ck_nsfw_inelig")
+	ts.AddMemberToServer(t, serverID, ineligible.ID, "admin")
+
+	createW := ts.DoRequest(http.MethodPost, pathChannels, map[string]any{
+		keyServerID: serverID,
+		"name":      "nsfw-keys-room",
+		"type":      "text",
+		"is_nsfw":   true,
+		keyWrappedKeys: map[string]string{
+			owner.ID:      testhelpers.ValidCiphertext(),
+			eligible.ID:   testhelpers.ValidCiphertext(),
+			ineligible.ID: testhelpers.ValidCiphertext(),
+		},
+	}, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusCreated, createW.Code, createW.Body.String())
+
+	var created nsfwCreateChannelResponse
+	testhelpers.ParseJSON(t, createW, &created)
+	chID := created.Channel.ID
+
+	// Initial key distribution must NOT store a wrapped key for an ineligible user.
+	var ineligKeyCount int
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`,
+		chID, ineligible.ID,
+	).Scan(&ineligKeyCount))
+	assert.Equal(t, 0, ineligKeyCount, "ineligible member must not receive initial wrapped key for NSFW channel")
+
+	// Even if a key row exists (e.g. channel was tagged NSFW later), GetChannelKeys and GetUnifiedKeys must refuse ineligible user.
+	_, err = ts.DB.Exec(
+		`INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version) VALUES ($1, $2, $3, 1)`,
+		chID, ineligible.ID, testhelpers.ValidCiphertext(),
+	)
+	require.NoError(t, err)
+
+	wGetInelig := ts.DoRequest(http.MethodGet, pathChannelsPrefix+chID+"/keys", nil, testhelpers.AuthHeaders(ineligible.AccessToken))
+	assert.Equal(t, http.StatusForbidden, wGetInelig.Code)
+
+	wUnifiedInelig := ts.DoRequest(http.MethodGet, "/api/v1/e2ee/keys/"+chID, nil, testhelpers.AuthHeaders(ineligible.AccessToken))
+	assert.Equal(t, http.StatusNotFound, wUnifiedInelig.Code)
+
+	// Eligible 18+ opted-in user can fetch keys on both endpoints.
+	wGetElig := ts.DoRequest(http.MethodGet, pathChannelsPrefix+chID+"/keys", nil, testhelpers.AuthHeaders(eligible.AccessToken))
+	assert.Equal(t, http.StatusOK, wGetElig.Code)
+
+	wUnifiedElig := ts.DoRequest(http.MethodGet, "/api/v1/e2ee/keys/"+chID, nil, testhelpers.AuthHeaders(eligible.AccessToken))
+	assert.Equal(t, http.StatusOK, wUnifiedElig.Code)
+}
