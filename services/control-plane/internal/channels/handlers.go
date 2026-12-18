@@ -1255,46 +1255,8 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	}
 
 	channel, prior, err := h.executeChannelUpdate(c.Request.Context(), serverID, userID, middleware.TokenCredentialEpoch(c), channelID, req, state)
-	if errors.Is(err, errChannelTypeChangeRefused) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Channel type cannot be changed"})
-		return
-	}
-	if errors.Is(err, errLinkedChannelNSFWManaged) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Linked voice text channel NSFW setting is managed by its voice channel"})
-		return
-	}
-	if errors.Is(err, errChannelDeletedDuringAuthorityRotation) {
-		c.JSON(http.StatusGone, gin.H{"error": "Channel was deleted during authority reconciliation"})
-		return
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
-		return
-	}
-	if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
-		return
-	}
-	if errors.Is(err, errManageChannelsDenied) || errors.Is(err, rbac.ErrNotMember) {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
-		return
-	}
-	if mfaenforce.IsGateError(err) {
-		// RS5 at channel scope, decided on the transaction.
-		mfaenforce.WriteError(c, h.log, err, writeChannelNotFound)
-		return
-	}
-	if errors.Is(err, rbac.ErrTemporaryChannelOverrideManaged) {
-		c.JSON(http.StatusConflict, gin.H{"error": "Temporary move access is system-managed"})
-		return
-	}
-	if errors.Is(err, errChannelAuthoritySetChanged) {
-		c.JSON(http.StatusConflict, gin.H{"error": "Channel authority changed; retry"})
-		return
-	}
 	if err != nil {
-		h.log.Error(errMsgFailedUpdateChannel, "failure_class", "channel_update_failed", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
+		h.writeUpdateChannelError(c, err)
 		return
 	}
 
@@ -1306,6 +1268,33 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 		h.broadcastLinkedChannelNSFWUpdates(serverID, channelID)
 	}
 	c.JSON(http.StatusOK, gin.H{"channel": channel})
+}
+
+func (h *Handler) writeUpdateChannelError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, errChannelTypeChangeRefused):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Channel type cannot be changed"})
+	case errors.Is(err, errLinkedChannelNSFWManaged):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Linked voice text channel NSFW setting is managed by its voice channel"})
+	case errors.Is(err, errChannelDeletedDuringAuthorityRotation):
+		c.JSON(http.StatusGone, gin.H{"error": "Channel was deleted during authority reconciliation"})
+	case errors.Is(err, sql.ErrNoRows):
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
+	case errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, credepoch.ErrBlocked):
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
+	case errors.Is(err, errManageChannelsDenied), errors.Is(err, rbac.ErrNotMember):
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+	case mfaenforce.IsGateError(err):
+		// RS5 at channel scope, decided on the transaction.
+		mfaenforce.WriteError(c, h.log, err, writeChannelNotFound)
+	case errors.Is(err, rbac.ErrTemporaryChannelOverrideManaged):
+		c.JSON(http.StatusConflict, gin.H{"error": "Temporary move access is system-managed"})
+	case errors.Is(err, errChannelAuthoritySetChanged):
+		c.JSON(http.StatusConflict, gin.H{"error": "Channel authority changed; retry"})
+	default:
+		h.log.Error(errMsgFailedUpdateChannel, "failure_class", "channel_update_failed", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
+	}
 }
 
 // channelChangedFields is the channel_updated audit's changed_fields: the

@@ -3454,6 +3454,20 @@ func (h *Handler) beginPurgeFenceStepUp(
 	return true, &purgeFenceAdmission{attempt: attempt, mfaCharged: mfaCharge.Made(), fenceCharge: fenceCharge, mfaCharge: mfaCharge}, ok
 }
 
+func gateNSFWAccessEnableTx(ctx context.Context, tx *sql.Tx, userID string, enabled *bool) error {
+	if enabled == nil || !*enabled {
+		return nil
+	}
+	eligible, err := age.HasNSFWEligibility(ctx, tx, userID)
+	if err != nil {
+		return fmt.Errorf("check nsfw eligibility: %w", err)
+	}
+	if !eligible {
+		return errNSFWAgeVerificationRequired
+	}
+	return nil
+}
+
 // UpdatePrivacySettings updates the current user's privacy settings.
 // Accepts a partial JSON body — only provided fields are updated.
 // PATCH /users/me/privacy
@@ -3566,14 +3580,8 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 
 		// Fail closed before ensuring privacy_settings so an ineligible user
 		// requesting nsfw_access_enabled=true receives 403 without writing a row.
-		if req.NSFWAccessEnabled != nil && *req.NSFWAccessEnabled {
-			eligible, eligErr := age.HasNSFWEligibility(ctx, tx, userID)
-			if eligErr != nil {
-				return fmt.Errorf("check nsfw eligibility: %w", eligErr)
-			}
-			if !eligible {
-				return errNSFWAgeVerificationRequired
-			}
+		if err := gateNSFWAccessEnableTx(ctx, tx, userID, req.NSFWAccessEnabled); err != nil {
+			return err
 		}
 
 		// The row-ensuring INSERT runs BEFORE the prior-value read, and that
