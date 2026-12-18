@@ -812,6 +812,37 @@ _UPGRADE_ASSERTIONS = ("previous_install", "previous_seeded", "pre_upgrade_backu
                        "runtime_role_ddl_refused", "env_marker", "secret_files", "rerun_unchanged",
                        "rollback")
 _ASSERTIONS |= set(_UPGRADE_ASSERTIONS)
+# A failed stop, down or status call in the lifecycle or upgrade stage gets one
+# diagnostic row ahead of the failing assertion: wrapper_<verb>_<cause>. The
+# cause is `timeout`, a known controller prefix of the last stderr line, or
+# `other`, so the receipt says where the command refused without its output.
+_WRAPPER_DIAGNOSTIC_VERBS = ("stop", "down", "status")
+_WRAPPER_REFUSAL_PREFIXES = (
+    "activity-history", "control-plane-bluegreen", "managed-core", "managed-egress", "media-bluegreen",
+    "media-legacy", "media-shared-listeners", "privacy-defaults", "redis-managed", "selfhost-db-roles",
+    "selfhost-posture", "selfhost-proxy", "selfhost-storage", "selfhost-tls", "stop", "turn-managed",
+    "voice-enforcement-rollout", "wait-healthy")
+_WRAPPER_REFUSAL_CAUSES = ({prefix.replace("-", "_") for prefix in _WRAPPER_REFUSAL_PREFIXES}
+                           | {"docker_daemon", "compose", "other", "timeout"})
+_WRAPPER_DIAGNOSTICS = {f"wrapper_{verb}_{cause}"
+                        for verb in _WRAPPER_DIAGNOSTIC_VERBS for cause in _WRAPPER_REFUSAL_CAUSES}
+_ASSERTIONS |= _WRAPPER_DIAGNOSTICS
+
+
+def _wrapper_refusal_class(stderr: str) -> str:
+    """Map the last non-empty stderr line to a fixed cause name."""
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    if not lines:
+        return "other"
+    last = lines[-1]
+    prefix = re.match(r"([a-z][a-z-]{0,39}):", last)
+    if prefix and prefix.group(1) in _WRAPPER_REFUSAL_PREFIXES:
+        return prefix.group(1).replace("-", "_")
+    if last.startswith("Error response from daemon"):
+        return "docker_daemon"
+    if last.startswith(("service ", "no such service", "Error: ")) or "compose" in last.lower():
+        return "compose"
+    return "other"
 _UPGRADE_SUCCESS_CHECKS = Counter({
     ("host", "host_floors"): 2,
     ("tools", "tool_versions"): 1,
@@ -1136,8 +1167,13 @@ def _validate_evidence(record: dict) -> dict:
         # assertions only in the upgrade stage.
         upgrade_only = set(_UPGRADE_ASSERTIONS) - {"db_role_secrets", "runtime_role_attributes",
                                                    "runtime_role_ddl_refused"}
+        if (check["assertion"] in _WRAPPER_DIAGNOSTICS
+                and (check["stage"] not in ("lifecycle", "upgrade")
+                     or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
+            _fail("EVIDENCE_INVALID")
         if ((check["stage"] == "upgrade"
-             and (schema != _UPGRADE_EVIDENCE_SCHEMA or check["assertion"] not in _UPGRADE_ASSERTIONS))
+             and (schema != _UPGRADE_EVIDENCE_SCHEMA
+                  or check["assertion"] not in set(_UPGRADE_ASSERTIONS) | _WRAPPER_DIAGNOSTICS))
                 or (check["assertion"] in upgrade_only and check["stage"] != "upgrade")):
             _fail("EVIDENCE_INVALID")
         if (check["assertion"] in _ATTESTED_RENDER_DIAGNOSTICS
@@ -1990,7 +2026,28 @@ class AcceptanceRunner:
                         self._record(self.stage, observation, "FAIL", "COMMAND_FAILED")
                 raise AcceptanceError("COMMAND_FAILED", result.returncode)
             return result
-        return self._run(command, timeout=timeout)
+        verb = args[0] if args else ""
+        try:
+            result = self._execute(command, timeout=timeout)
+        except AcceptanceError as exc:
+            if exc.code == "COMMAND_FAILED" and exc.returncode == 124:
+                self._record_wrapper_failure(verb, 124, "")
+            raise
+        if result.returncode != 0:
+            self._record_wrapper_failure(verb, result.returncode, result.stderr)
+            raise AcceptanceError("COMMAND_FAILED", result.returncode)
+        return result
+
+    def _record_wrapper_failure(self, verb: str, returncode: int, stderr: str) -> None:
+        """Record why a lifecycle or upgrade stop, down or status call failed.
+
+        The row names a timeout, or the allow-listed prefix of the last stderr
+        line. It never carries the text itself.
+        """
+        if self.stage not in ("lifecycle", "upgrade") or verb not in _WRAPPER_DIAGNOSTIC_VERBS:
+            return
+        cause = "timeout" if returncode == 124 else _wrapper_refusal_class(stderr)
+        self._record(self.stage, f"wrapper_{verb}_{cause}", "FAIL", "COMMAND_FAILED")
 
     def _record_startup_timeout(self, phase: str | None, *, observe_media: bool,
                                 build_progress: str | None = None) -> None:
