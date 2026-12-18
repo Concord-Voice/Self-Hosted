@@ -35,6 +35,7 @@ type notificationOrderStore struct {
 	user      string
 	status    string
 	tier      string
+	version   int64
 	end       time.Time
 	attempted chan bool
 }
@@ -118,6 +119,8 @@ func (c *notificationOrderConn) QueryContext(_ context.Context, q string, _ []dr
 		return notificationOrderResult(c.s.user), nil
 	case lockUsersAscSQL:
 		return notificationOrderResult(c.s.user), nil
+	case "SELECT user_id FROM subscriptions WHERE stripe_subscription_id = $1":
+		return notificationOrderResult(c.s.user), nil
 	case seatPartiesSQL, activeHolderSQL, ownOpenSeatSQL, heldActiveSeatSQL:
 		return &notificationOrderRows{cols: []string{"id"}}, nil
 	case selectStoredRowSQL:
@@ -128,6 +131,10 @@ func (c *notificationOrderConn) QueryContext(_ context.Context, q string, _ []dr
 			return notificationOrderResult(int64(1)), nil
 		}
 		return notificationOrderResult(int64(0)), nil
+	}
+	if strings.Contains(q, "UPDATE users") && strings.Contains(q, "entitlement_version") {
+		c.s.version++
+		return notificationOrderResult(c.s.version), nil
 	}
 	if strings.HasPrefix(q, "SELECT tier FROM") {
 		if c.s.status == "active" {
