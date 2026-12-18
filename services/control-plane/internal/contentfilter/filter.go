@@ -84,6 +84,15 @@ var benignMaskWords = []string{
 	"wristwatch", "wristwatches", "saltwater", "sweetwater", "outwatch",
 	"swanky", "esophagus", "sarcophagus", "macrophage",
 	"rigger", "riggers", "bigger", "digger", "diggers",
+	"regard", "regards", "hitter", "modest", "cooker", "booker",
+	"banker", "tanker", "ranker", "wander", "walker",
+	"monkey", "donkey", "piglet", "granny", "maggot", "beaver",
+	"racist", "antiracist", "jigger", "tigger", "nagger",
+	"whiskys", "blueskys",
+}
+
+var benignBrandWords = []string{
+	"concorde", "concordes", "concordia", "concordance",
 }
 
 var (
@@ -92,7 +101,8 @@ var (
 	authExactSet          map[string]struct{}
 	foldedBenignMaskWords []string
 	benignMaskSet         map[string]struct{}
-	severeRoots           []string
+	severeExactSet        map[string]struct{}
+	severeSubstringRoots  []string
 	severeProximityRoots  []string
 	collapsedSevereRoots  map[string]struct{}
 	profanityExactSet     map[string]struct{}
@@ -155,25 +165,33 @@ func isAllDigits(s string) bool {
 
 func initSevereWordlists() {
 	rawSevere := loadWordList("wordlists/severe_roots.txt")
-	severeSet := make(map[string]struct{}, len(rawSevere)*2)
+	severeExactSet = make(map[string]struct{}, len(rawSevere)*2)
+	subSet := make(map[string]struct{}, len(rawSevere)*2)
 	collapsedSevereRoots = make(map[string]struct{}, len(rawSevere))
 	for _, r := range rawSevere {
-		severeSet[r] = struct{}{}
+		severeExactSet[r] = struct{}{}
 		if isAllDigits(r) {
 			continue
 		}
 		fr := foldLeet(r)
-		severeSet[fr] = struct{}{}
+		severeExactSet[fr] = struct{}{}
+		if c := collapseRepeats(fr); len(c) >= 4 {
+			severeExactSet[c] = struct{}{}
+			if len(fr) >= 5 {
+				collapsedSevereRoots[c] = struct{}{}
+			}
+		}
+		if len(r) >= 5 && len(fr) >= 5 {
+			subSet[r] = struct{}{}
+			subSet[fr] = struct{}{}
+		}
 		if len(fr) >= 6 {
 			severeProximityRoots = append(severeProximityRoots, fr)
 		}
-		if c := collapseRepeats(fr); len(c) >= 4 {
-			collapsedSevereRoots[c] = struct{}{}
-		}
 	}
-	severeRoots = make([]string, 0, len(severeSet))
-	for r := range severeSet {
-		severeRoots = append(severeRoots, r)
+	severeSubstringRoots = make([]string, 0, len(subSet))
+	for r := range subSet {
+		severeSubstringRoots = append(severeSubstringRoots, r)
 	}
 }
 
@@ -294,6 +312,9 @@ func tokenMatchesDisallowed(tok string) bool {
 	if tok == "" {
 		return false
 	}
+	if _, benign := benignMaskSet[tok]; benign {
+		return false
+	}
 	if tokenInProfanity(tok) {
 		return true
 	}
@@ -308,6 +329,9 @@ func tokenInProfanity(tok string) bool {
 		return true
 	}
 	leet := foldLeet(tok)
+	if _, benign := benignMaskSet[leet]; benign {
+		return false
+	}
 	if _, ok := profanityExactSet[leet]; ok {
 		return true
 	}
@@ -316,6 +340,9 @@ func tokenInProfanity(tok string) bool {
 }
 
 func tokenMatchesSevere(tok string) bool {
+	if tokenMatchesSevereExact(tok) {
+		return true
+	}
 	masked := maskBenignSubstrings(tok)
 	if scanSevereForm(masked) {
 		return true
@@ -330,6 +357,18 @@ func tokenMatchesSevere(tok string) bool {
 	return matchesSevereProximity(masked) || matchesSevereProximity(maskBenignSubstrings(leet))
 }
 
+func tokenMatchesSevereExact(tok string) bool {
+	if _, ok := severeExactSet[tok]; ok {
+		return true
+	}
+	leet := foldLeet(tok)
+	if _, ok := severeExactSet[leet]; ok {
+		return true
+	}
+	_, ok := severeExactSet[collapseRepeats(leet)]
+	return ok
+}
+
 func maskBenignSubstrings(s string) string {
 	for _, benign := range foldedBenignMaskWords {
 		if strings.Contains(s, benign) {
@@ -340,7 +379,7 @@ func maskBenignSubstrings(s string) string {
 }
 
 func scanSevereForm(s string) bool {
-	for _, root := range severeRoots {
+	for _, root := range severeSubstringRoots {
 		if strings.Contains(s, root) {
 			return true
 		}
@@ -393,10 +432,14 @@ func hasBrandSquatting(groups []tokenGroup, runs []string) bool {
 }
 
 func matchesBrandCandidate(cand string) bool {
-	if matchesBrandString(cand) {
+	masked := maskBenignBrandWords(cand)
+	if masked == "-" {
+		return false
+	}
+	if matchesBrandString(masked) {
 		return true
 	}
-	folded := foldLeet(cand)
+	folded := foldLeet(masked)
 	collapsed := collapseRepeats(folded)
 	for _, root := range foldedBrandRoots {
 		if damerauLevenshteinWithin1(folded, root) || damerauLevenshteinWithin1(collapsed, root) {
@@ -406,12 +449,25 @@ func matchesBrandCandidate(cand string) bool {
 	return false
 }
 
+func maskBenignBrandWords(s string) string {
+	for _, b := range benignBrandWords {
+		if strings.Contains(s, b) {
+			s = strings.ReplaceAll(s, b, "-")
+		}
+		if fb := foldLeet(b); fb != b && strings.Contains(s, fb) {
+			s = strings.ReplaceAll(s, fb, "-")
+		}
+	}
+	return s
+}
+
 func matchesBrandString(s string) bool {
-	if strings.Contains(s, "concord") {
+	if strings.Contains(maskBenignBrandWords(s), "concord") {
 		return true
 	}
 	leet := foldLeet(s)
-	return strings.Contains(leet, "concord") || strings.Contains(collapseRepeats(leet), "concord")
+	maskedLeet := maskBenignBrandWords(leet)
+	return strings.Contains(maskedLeet, "concord") || strings.Contains(maskBenignBrandWords(collapseRepeats(leet)), "concord")
 }
 
 func hasWholePhraseAuthoritySquatting(groups []tokenGroup) bool {
@@ -423,21 +479,64 @@ func hasWholePhraseAuthoritySquatting(groups []tokenGroup) bool {
 }
 
 func hasDescriptionImpersonation(groups []tokenGroup, runs []string) bool {
-	if hasBrandVoiceAdjacent(groups) {
+	if hasBrandVoiceAdjacent(groups, runs) || hasCombinedBrandAuthorityRun(runs) {
 		return true
 	}
-	hasBrand := false
-	hasAuth := false
-	for _, g := range groups {
+	const maxTokenWindow = 4
+	lastBrand := -100
+	lastAuth := -100
+	for i, g := range groups {
+		if hasCombinedBrandAuthorityGroup(g) {
+			return true
+		}
 		b, a := scanGroupImpersonation(g)
-		hasBrand = hasBrand || b
-		hasAuth = hasAuth || a
+		if b {
+			lastBrand = i
+		}
+		if a {
+			lastAuth = i
+		}
+		if b && i-lastAuth <= maxTokenWindow {
+			return true
+		}
+		if a && i-lastBrand <= maxTokenWindow {
+			return true
+		}
 	}
+	return false
+}
+
+func hasCombinedBrandAuthorityGroup(g tokenGroup) bool {
+	if hasCombinedBrandAuthorityToken(g.compact) {
+		return true
+	}
+	for _, sub := range g.subtokens {
+		if hasCombinedBrandAuthorityToken(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCombinedBrandAuthorityRun(runs []string) bool {
 	for _, run := range runs {
-		hasBrand = hasBrand || matchesBrandCandidate(run)
-		hasAuth = hasAuth || matchesAuthorityToken(run)
+		if hasCombinedBrandAuthorityToken(run) {
+			return true
+		}
 	}
-	return hasBrand && hasAuth
+	return false
+}
+
+func hasCombinedBrandAuthorityToken(tok string) bool {
+	if !matchesBrandString(tok) {
+		return false
+	}
+	folded := foldLeet(tok)
+	stripped := strings.ReplaceAll(folded, "concord", "")
+	if stripped == "" {
+		return false
+	}
+	return matchesAuthorityToken(stripped)
 }
 
 func scanGroupImpersonation(g tokenGroup) (hasBrand, hasAuth bool) {
@@ -450,7 +549,12 @@ func scanGroupImpersonation(g tokenGroup) (hasBrand, hasAuth bool) {
 	return hasBrand, hasAuth
 }
 
-func hasBrandVoiceAdjacent(groups []tokenGroup) bool {
+func hasBrandVoiceAdjacent(groups []tokenGroup, runs []string) bool {
+	for _, run := range runs {
+		if strings.Contains(foldLeet(run), "concordvoice") {
+			return true
+		}
+	}
 	for i, g := range groups {
 		cur := foldLeet(strings.Trim(g.compact, "!|@$"))
 		if strings.Contains(cur, "concordvoice") {

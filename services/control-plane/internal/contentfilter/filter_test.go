@@ -149,6 +149,18 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Linux Support",
 		"Domination & Inferno CS2 Server",
 		"3D Rigger Community",
+		"Best Regards",
+		"Modest Bakers",
+		"Banker & Walker Guild",
+		"Monkey Business",
+		"Anti-Racist Allies",
+		"Burn & Build",
+		"Coke Zero Fans",
+		"Klondike Explorers",
+		"Violin & Aioli",
+		"AlphaGaming",
+		"Concordia University Study Group",
+		"Concorde Flight Sim Team",
 	}
 	for _, name := range allowedNames {
 		require.NoError(t, contentfilter.CheckDirectoryName(name), "benign name %q must not false-positive", name)
@@ -162,6 +174,7 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Welcome! We support new players and verify speedruns.",
 		"Classic Helldivers 2 cockpit pilots & Scunthorpe united!",
 		"Domination & Inferno CS2 Server with 3D Rigger Community.",
+		"Community hosted on Concord where players share clips, art, music, and weekly tournament schedules for our team.",
 	}
 	for _, desc := range allowedDescriptions {
 		require.NoError(t, contentfilter.CheckDirectoryDescription(desc), "benign description %q must not false-positive", desc)
@@ -183,6 +196,10 @@ func TestCheckDirectoryDescription_BlockedCases(t *testing.T) {
 		"Official Concord Support server",
 		"Conc0rd Staff announcements",
 		"Welcome to Concord Voice!",
+		"Welcome to C o n c o r d V o i c e",
+		"Welcome to ConcordStaff",
+		"ConcordOfficial announcements",
+		"C o n c o r d S t a f f",
 	}
 	for _, desc := range reserved {
 		assertCode(t, contentfilter.CheckDirectoryDescription(desc), contentfilter.CodeDirectoryReserved, desc)

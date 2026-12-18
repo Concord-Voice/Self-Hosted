@@ -387,6 +387,16 @@ func manageDirectoryDenial(ctx context.Context, q stepup.RowQuerier, serverID, u
 	return errDirectoryForbidden
 }
 
+func validateListedServerMetadata(in validatedUpsert, meta serverListingMeta) error {
+	if !in.isListed {
+		return nil
+	}
+	if err := ValidateListingServerName(meta.name); err != nil {
+		return err
+	}
+	return ValidateListingServerTag(meta.tagText)
+}
+
 func upsertDirectoryListingTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -394,13 +404,8 @@ func upsertDirectoryListingTx(
 	meta serverListingMeta,
 	in validatedUpsert,
 ) (ServerDirectoryConfig, error) {
-	if in.isListed {
-		if err := ValidateListingServerName(meta.name); err != nil {
-			return ServerDirectoryConfig{}, err
-		}
-		if err := ValidateListingServerTag(meta.tagText); err != nil {
-			return ServerDirectoryConfig{}, err
-		}
+	if err := validateListedServerMetadata(in, meta); err != nil {
+		return ServerDirectoryConfig{}, err
 	}
 	if err := lockDirectoryNSFWRatioTx(ctx, tx, serverID); err != nil {
 		return ServerDirectoryConfig{}, err

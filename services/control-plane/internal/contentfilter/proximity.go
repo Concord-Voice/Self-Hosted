@@ -231,8 +231,6 @@ func foldDigraph(a, b byte) (byte, bool) {
 		return 'f', true
 	case a == 'v' && b == 'v':
 		return 'w', true
-	case a == 'r' && b == 'n':
-		return 'm', true
 	case a == 'c' && b == 'k':
 		return 'k', true
 	default:

@@ -183,10 +183,8 @@ func (h *Handler) updateServerGated(
 		if err != nil {
 			return fmt.Errorf("update server: %w", err)
 		}
-		if h.directorySearchSyncHook != nil {
-			if syncErr := h.directorySearchSyncHook(ctx, tx, in.serverID, result.server.Name); syncErr != nil {
-				return fmt.Errorf("sync directory search document: %w", syncErr)
-			}
+		if err := h.syncDirectorySearch(ctx, tx, in.serverID, result.server.Name); err != nil {
+			return err
 		}
 		result.prevTag = prevTag
 		result.mediaKeysToDelete = mediaKeys
@@ -204,6 +202,16 @@ func (h *Handler) updateServerGated(
 	}
 	mfaenforce.Settle(ctx, h.log, outcome, budget, store, grace, in.userID)
 	return result, nil
+}
+
+func (h *Handler) syncDirectorySearch(ctx context.Context, tx *sql.Tx, serverID, serverName string) error {
+	if h.directorySearchSyncHook == nil {
+		return nil
+	}
+	if err := h.directorySearchSyncHook(ctx, tx, serverID, serverName); err != nil {
+		return fmt.Errorf("sync directory search document: %w", err)
+	}
+	return nil
 }
 
 // authorizeManageServerTx is UpdateServer's ManageServer check under the gate's
