@@ -89,6 +89,7 @@ var benignMaskWords = []string{
 	"monkey", "donkey", "piglet", "granny", "maggot", "beaver",
 	"racist", "antiracist", "jigger", "tigger", "nagger",
 	"whiskys", "blueskys",
+	"fishing", "hooked", "booked", "cooked", "looked",
 }
 
 var benignBrandWords = []string{
@@ -140,13 +141,27 @@ func buildFoldedSet(items []string) map[string]struct{} {
 }
 
 func initBenignMasks() {
-	benignMaskSet = make(map[string]struct{}, len(benignMaskWords))
-	foldedBenignMaskWords = make([]string, 0, len(benignMaskWords)*2)
+	benignMaskSet = make(map[string]struct{}, len(benignMaskWords)*2)
+	seen := make(map[string]struct{}, len(benignMaskWords)*3)
+	foldedBenignMaskWords = make([]string, 0, len(benignMaskWords)*3)
+	addMask := func(w string) {
+		if w == "" {
+			return
+		}
+		if _, ok := seen[w]; ok {
+			return
+		}
+		seen[w] = struct{}{}
+		foldedBenignMaskWords = append(foldedBenignMaskWords, w)
+	}
 	for _, b := range benignMaskWords {
 		benignMaskSet[b] = struct{}{}
-		foldedBenignMaskWords = append(foldedBenignMaskWords, b)
-		if fb := foldLeet(b); fb != b {
-			foldedBenignMaskWords = append(foldedBenignMaskWords, fb)
+		addMask(b)
+		fb := foldLeet(b)
+		addMask(fb)
+		if cb := collapseRepeats(fb); len(cb) >= 4 {
+			benignMaskSet[cb] = struct{}{}
+			addMask(cb)
 		}
 	}
 }

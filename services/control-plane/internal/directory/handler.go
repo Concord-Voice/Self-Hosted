@@ -116,10 +116,19 @@ func SyncAutoNSFWTx(ctx context.Context, tx *sql.Tx, serverID string, _ channels
 	return nil
 }
 
+// serverAllowsTag reports whether serverID currently holds the AllowServerTag
+// entitlement. Fails closed to false when no tier resolver is configured.
+func (h *Handler) serverAllowsTag(ctx context.Context, serverID string) bool {
+	if h.serverTiers == nil {
+		return false
+	}
+	return entitlements.ForServer(h.serverTiers.GetServerTier(ctx, serverID)).AllowServerTag
+}
+
 // SyncServerNameTx refreshes server_directory_listings.search_document inside
 // a server update transaction when the server has a directory listing row, and
 // enforces directory content filtering when the server is publicly listed.
-func SyncServerNameTx(ctx context.Context, tx *sql.Tx, serverID, serverName string) error {
+func SyncServerNameTx(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error {
 	var isListed bool
 	var desc, tagText string
 	var tags, keywords pq.StringArray
@@ -140,8 +149,10 @@ func SyncServerNameTx(ctx context.Context, tx *sql.Tx, serverID, serverName stri
 		if cfErr := contentfilter.CheckDirectoryName(serverName); cfErr != nil {
 			return cfErr
 		}
-		if cfErr := contentfilter.CheckDirectoryServerTag(tagText); cfErr != nil {
-			return cfErr
+		if allowServerTag {
+			if cfErr := contentfilter.CheckDirectoryServerTag(tagText); cfErr != nil {
+				return cfErr
+			}
 		}
 	}
 

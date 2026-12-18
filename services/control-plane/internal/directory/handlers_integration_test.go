@@ -734,8 +734,17 @@ func TestDirectory_ContentFilterOnListAndRename(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Contains(t, rec.Body.String(), "directory_listing_disallowed")
 
+	// Dormant tag_text on a downgraded (groundspeed) server does not block listing.
 	_, err := h.ts.DB.Exec(`UPDATE servers SET tag_text = 'n4z1', tag_icon = 'shield', tag_color = 'cobalt' WHERE id = $1`, goodServer)
 	require.NoError(t, err)
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed": true,
+		"tags":      []string{"gaming", "community"},
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Active displayable tag_text on a Mach 2+ server IS refused if disallowed.
+	h.tiers.tiers[goodServer] = entitlements.TierMach2
 	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
 		"is_listed": true,
 		"tags":      []string{"gaming", "community"},

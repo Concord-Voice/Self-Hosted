@@ -183,7 +183,7 @@ func (h *Handler) updateServerGated(
 		if err != nil {
 			return fmt.Errorf("update server: %w", err)
 		}
-		if err := h.syncDirectorySearch(ctx, tx, in.serverID, result.server.Name); err != nil {
+		if err := h.syncDirectorySearch(ctx, tx, in.serverID, result.server.Name, in.allowServerTag); err != nil {
 			return err
 		}
 		result.prevTag = prevTag
@@ -204,11 +204,11 @@ func (h *Handler) updateServerGated(
 	return result, nil
 }
 
-func (h *Handler) syncDirectorySearch(ctx context.Context, tx *sql.Tx, serverID, serverName string) error {
+func (h *Handler) syncDirectorySearch(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error {
 	if h.directorySearchSyncHook == nil {
 		return nil
 	}
-	if err := h.directorySearchSyncHook(ctx, tx, serverID, serverName); err != nil {
+	if err := h.directorySearchSyncHook(ctx, tx, serverID, serverName, allowServerTag); err != nil {
 		return fmt.Errorf("sync directory search document: %w", err)
 	}
 	return nil

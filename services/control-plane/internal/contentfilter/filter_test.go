@@ -46,7 +46,7 @@ func TestCheckDirectoryName_Tier1SlursLeetHomoglyphAndProximity(t *testing.T) {
 		"retad",
 		"cunt club",
 		"1488",
-		"f\u00e1ggot",            // NFKD diacritic
+		"f\u00e1ggot",           // NFKD diacritic
 		"\u043f\u0456gg\u0435r", // mixed homoglyph e/i
 		"h\u0456tl\u0435r",      // Cyrillic i/e homoglyphs
 		"k\u0430ke kike",        // Cyrillic a + slur
@@ -161,6 +161,9 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"AlphaGaming",
 		"Concordia University Study Group",
 		"Concorde Flight Sim Team",
+		"Sweetwater Musicians",
+		"Fishing Club",
+		"Hooked on Books",
 	}
 	for _, name := range allowedNames {
 		require.NoError(t, contentfilter.CheckDirectoryName(name), "benign name %q must not false-positive", name)

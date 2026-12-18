@@ -299,8 +299,9 @@ func validateUpsertRequest(req UpsertDirectoryRequest) (validatedUpsert, error) 
 }
 
 type serverListingMeta struct {
-	name    string
-	tagText string
+	name     string
+	tagText  string
+	allowTag bool
 }
 
 func (h *Handler) runManageGateTx(
@@ -320,6 +321,8 @@ func (h *Handler) runManageGateTx(
 	if !hasPerm {
 		return manageDirectoryDenial(ctx, h.db, serverID, userID)
 	}
+
+	allowTag := h.serverAllowsTag(ctx, serverID)
 
 	budget := stepup.DangerousActionBudget(h.redis)
 	charged, e := stepup.ChargeAttempt(ctx, budget, userID, mfaCode)
@@ -350,7 +353,7 @@ func (h *Handler) runManageGateTx(
 		if stepErr != nil {
 			return stepErr
 		}
-		var meta serverListingMeta
+		meta := serverListingMeta{allowTag: allowTag}
 		if nameErr := tx.QueryRowContext(ctx,
 			`SELECT name, COALESCE(tag_text, '') FROM servers WHERE id = $1`,
 			serverID,
@@ -393,6 +396,9 @@ func validateListedServerMetadata(in validatedUpsert, meta serverListingMeta) er
 	}
 	if err := ValidateListingServerName(meta.name); err != nil {
 		return err
+	}
+	if !meta.allowTag {
+		return nil
 	}
 	return ValidateListingServerTag(meta.tagText)
 }
