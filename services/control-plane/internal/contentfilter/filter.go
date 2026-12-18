@@ -519,7 +519,12 @@ func hasDescriptionImpersonation(groups []tokenGroup, runs []string) bool {
 	if hasBrandVoiceAdjacent(groups, runs) || hasCombinedBrandAuthorityRun(runs) {
 		return true
 	}
+	return hasWindowedImpersonation(groups, extractPositionedShortRuns(groups))
+}
+
+func hasWindowedImpersonation(groups []tokenGroup, posRuns []positionedRun) bool {
 	const maxTokenWindow = 4
+	runByEnd := indexRunsByEnd(posRuns)
 	lastBrand := -100
 	lastAuth := -100
 	for i, g := range groups {
@@ -536,8 +541,38 @@ func hasDescriptionImpersonation(groups []tokenGroup, runs []string) bool {
 		if (b && i-lastAuth <= maxTokenWindow) || (a && i-lastBrand <= maxTokenWindow) {
 			return true
 		}
+		if checkPositionedRunsAtIndex(runByEnd[i], &lastBrand, &lastAuth, maxTokenWindow) {
+			return true
+		}
 	}
 	return false
+}
+
+func checkPositionedRunsAtIndex(runs []positionedRun, lastBrand, lastAuth *int, maxWindow int) bool {
+	for _, pr := range runs {
+		rb, ra := matchesBrandCandidate(pr.text), matchesAuthorityToken(pr.text)
+		if (rb && pr.startIdx-*lastAuth <= maxWindow) || (ra && pr.startIdx-*lastBrand <= maxWindow) {
+			return true
+		}
+		if rb {
+			*lastBrand = max(*lastBrand, pr.endIdx)
+		}
+		if ra {
+			*lastAuth = max(*lastAuth, pr.endIdx)
+		}
+	}
+	return false
+}
+
+func indexRunsByEnd(posRuns []positionedRun) map[int][]positionedRun {
+	if len(posRuns) == 0 {
+		return nil
+	}
+	m := make(map[int][]positionedRun, len(posRuns))
+	for _, r := range posRuns {
+		m[r.endIdx] = append(m[r.endIdx], r)
+	}
+	return m
 }
 
 func hasCombinedBrandAuthorityGroup(g tokenGroup) bool {

@@ -183,6 +183,9 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Skeet Shooting",
 		"Pickleball Dinks",
 		"Sega Retro",
+		"Gays and Queers",
+		"Queers Who Game",
+		"Lesbians Who Code",
 	}
 	for _, name := range allowedNames {
 		require.NoError(t, contentfilter.CheckDirectoryName(name), "benign name %q must not false-positive", name)
@@ -225,6 +228,9 @@ func TestCheckDirectoryDescription_BlockedCases(t *testing.T) {
 		"Welcome to ConcordStaff",
 		"ConcordOfficial announcements",
 		"C o n c o r d S t a f f",
+		"C o n c o r d Staff",
+		"Official C o n c o r d",
+		"Concord S t a f f",
 	}
 	for _, desc := range reserved {
 		assertCode(t, contentfilter.CheckDirectoryDescription(desc), contentfilter.CodeDirectoryReserved, desc)

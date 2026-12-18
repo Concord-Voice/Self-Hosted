@@ -14,6 +14,12 @@ type tokenGroup struct {
 	subtokens []string
 }
 
+type positionedRun struct {
+	text     string
+	startIdx int
+	endIdx   int
+}
+
 // uppercaseConfusableMap folds uppercase Cyrillic and Greek homoglyphs to
 // ASCII lowercase before lowercasing so visually identical letters (e.g.
 // Cyrillic 'А', 'С', 'О') map identically to Latin ASCII.
@@ -184,24 +190,43 @@ func buildTokenGroup(word string) tokenGroup {
 // including bounded contiguous subranges so adjacent short words ("f u c k us")
 // do not mask a prohibited sequence.
 func extractShortTokenRuns(groups []tokenGroup) []string {
-	var runs []string
-	var buf []string
+	positioned := extractPositionedShortRuns(groups)
+	runs := make([]string, len(positioned))
+	for i, r := range positioned {
+		runs[i] = r.text
+	}
+	return runs
+}
 
-	flush := func() {
+func extractPositionedShortRuns(groups []tokenGroup) []positionedRun {
+	var runs []positionedRun
+	var buf []string
+	startIdx := 0
+
+	flush := func(endIdx int) {
 		if len(buf) >= 3 {
-			runs = append(runs, emitShortRunSubranges(buf)...)
+			for _, text := range emitShortRunSubranges(buf) {
+				runs = append(runs, positionedRun{
+					text:     text,
+					startIdx: startIdx,
+					endIdx:   endIdx,
+				})
+			}
 		}
 		buf = buf[:0]
 	}
 
-	for _, g := range groups {
+	for i, g := range groups {
 		if len(g.compact) >= 1 && len(g.compact) <= 2 {
+			if len(buf) == 0 {
+				startIdx = i
+			}
 			buf = append(buf, g.compact)
 			continue
 		}
-		flush()
+		flush(i - 1)
 	}
-	flush()
+	flush(len(groups) - 1)
 	return runs
 }
 
