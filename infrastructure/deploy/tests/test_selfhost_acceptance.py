@@ -4763,6 +4763,16 @@ class _UpgradeTranscriptExecutor:
             if self.variant == "switch-stop-timeout":
                 return self._result(124, "", "PRIVATE_SWITCH_SENTINEL\n")
             return self._result(1, "", "PRIVATE_SWITCH_SENTINEL\nvoice-enforcement-rollout: refused\n")
+        if self.variant == "switch-copy-denied" and key == ("copy-env",):
+            return self._result(1, "", "install: cannot open 'PRIVATE_SWITCH_SENTINEL/.env' for reading: "
+                                       "Permission denied\n")
+        if key[0] == "mv" and self.variant in ("switch-move-prior-busy", "switch-move-candidate-timeout"):
+            moves = sum(1 for seen in self.keys if seen[0] == "mv")
+            if self.variant == "switch-move-prior-busy" and moves == 1:
+                return self._result(1, "", "mv: cannot move 'PRIVATE_SWITCH_SENTINEL' to 'prior': "
+                                           "Device or resource busy\n")
+            if self.variant == "switch-move-candidate-timeout" and moves == 2:
+                return self._result(124, "", "PRIVATE_SWITCH_SENTINEL\n")
         if key == ("wrapper", "up"):
             if not self.switched:
                 return self._result(stdout="up completed")
@@ -4861,6 +4871,21 @@ class WrapperDiagnosticTests(unittest.TestCase):
                 cause = acceptance._wrapper_refusal_class(stderr)
                 self.assertEqual(cause, expected)
                 self.assertIn(cause, acceptance._WRAPPER_REFUSAL_CAUSES)
+
+    def test_switch_failure_class_uses_only_known_endings_of_the_last_line(self):
+        cases = (
+            ("", "other"),
+            ("install: cannot open '/home/x/.env' for reading: Permission denied\n", "permission_denied"),
+            ("mv: cannot move 'a' to 'b': Directory not empty", "exists"),
+            ("mv: cannot move 'a' to 'b': Invalid cross-device link\n", "cross_device"),
+            ("Permission denied\nmv: something else entirely", "other"),
+            ("mv: Permission denied here", "other"),
+        )
+        for stderr, expected in cases:
+            with self.subTest(stderr=stderr):
+                cause = acceptance._switch_failure_class(stderr)
+                self.assertEqual(cause, expected)
+                self.assertIn(cause, acceptance._SWITCH_FAILURE_CAUSES)
 
 
 class UpgradeAcceptanceTests(unittest.TestCase):
@@ -5117,6 +5142,35 @@ class UpgradeAcceptanceTests(unittest.TestCase):
             with self.subTest(stage=stage, status=status, code=code):
                 forged = json.loads(json.dumps(record))
                 forged["checks"].insert(0, {"stage": stage, "assertion": "wrapper_stop_other",
+                                            "status": status, "code": code})
+                with self.assertRaises(acceptance.AcceptanceError):
+                    acceptance._validate_evidence(forged)
+
+    def test_failed_switch_file_step_names_the_step_and_cause_without_paths(self):
+        for variant, row, returncode, last_key in (
+                ("switch-copy-denied", "switch_env_copy_permission_denied", 1, ("copy-env",)),
+                ("switch-move-prior-busy", "switch_move_prior_busy", 1, None),
+                ("switch-move-candidate-timeout", "switch_move_candidate_timeout", 124, None)):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual((caught.exception.code, caught.exception.returncode),
+                                 ("COMMAND_FAILED", returncode))
+                record = self.record()
+                self.assertEqual(record["checks"][-2:], [
+                    {"stage": "upgrade", "assertion": row, "status": "FAIL", "code": "COMMAND_FAILED"},
+                    {"stage": "upgrade", "assertion": "archive_switch", "status": "FAIL", "code": "COMMAND_FAILED"}])
+                self.assertNotIn("PRIVATE_SWITCH_SENTINEL", json.dumps(record))
+                acceptance._validate_evidence(record)
+                if last_key is not None:
+                    self.assertEqual(self.executor.keys[-1], last_key)
+        for stage, status, code in (("lifecycle", "FAIL", "COMMAND_FAILED"), ("upgrade", "PASS", "OK"),
+                                    ("upgrade", "FAIL", "UPGRADE_INVALID")):
+            with self.subTest(stage=stage, status=status, code=code):
+                forged = json.loads(json.dumps(record))
+                forged["checks"].insert(0, {"stage": stage, "assertion": "switch_env_copy_other",
                                             "status": status, "code": code})
                 with self.assertRaises(acceptance.AcceptanceError):
                     acceptance._validate_evidence(forged)
