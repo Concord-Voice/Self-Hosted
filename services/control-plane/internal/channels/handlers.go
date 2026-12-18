@@ -157,6 +157,8 @@ type Handler struct {
 	// nsfwRatioHook runs inside channel create/update/delete transactions when
 	// a server's top-level NSFW channel ratio may have changed (#718).
 	nsfwRatioHook NSFWRatioChangeHook
+	// voiceEnforcer rechecks live voice sessions when a voice channel becomes NSFW.
+	voiceEnforcer rbac.VoiceEnforcer
 }
 
 // SetAuthorityHandler wires the RBAC authority coordinator used only for
@@ -1271,6 +1273,7 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	h.broadcastChannelUpdated(channel)
 	if channel.IsNSFW && !prior.IsNSFW {
 		h.revalidateNSFWChannelSubscriptions(serverID, channelID)
+		h.recheckNSFWVoiceChannel(serverID, channelID, prior.isVoice())
 	}
 	if prior.isVoice() && prior.IsNSFW != channel.IsNSFW {
 		h.broadcastLinkedChannelNSFWUpdates(serverID, channelID)
@@ -2405,6 +2408,12 @@ func (h *Handler) GetUnreadCounts(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"unreads": unreads})
 		return
 	}
+	canNSFW, nsfwErr := age.CanAccessNSFW(c.Request.Context(), h.db, userID)
+	if nsfwErr != nil {
+		h.log.Error("Failed to verify NSFW access for unread counts", "error", nsfwErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchUnreadCounts})
+		return
+	}
 
 	// For each readable channel in the server, count messages newer than
 	// last_read_at. If no read state exists, fall back to the user's join date so
@@ -2428,10 +2437,11 @@ func (h *Handler) GetUnreadCounts(c *gin.Context) {
 			AND m.created_at > COALESCE(crs.last_read_at, sm.joined_at)
 		WHERE ch.server_id = $1
 		  AND ch.id = ANY($3::uuid[])
+		  AND ($4::boolean OR NOT ch.is_nsfw)
 		GROUP BY ch.id
 	`
 
-	rows, err := h.db.Query(query, serverID, userID, pq.Array(readableIDs))
+	rows, err := h.db.Query(query, serverID, userID, pq.Array(readableIDs), canNSFW)
 	if err != nil {
 		h.log.Error("Failed to query unread counts", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchUnreadCounts})
@@ -2483,6 +2493,12 @@ func (h *Handler) GetServerUnreadStatus(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"server_ids": []string{}, "channels": []channelUnread{}})
 		return
 	}
+	canNSFW, nsfwErr := age.CanAccessNSFW(c.Request.Context(), h.db, userID)
+	if nsfwErr != nil {
+		h.log.Error("Failed to verify NSFW access for server unread status", "error", nsfwErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchServerUnread})
+		return
+	}
 
 	// Group per channel so clients can apply their own mute resolution while the
 	// server_ids projection stays derived from exactly the same rows.
@@ -2498,10 +2514,11 @@ func (h *Handler) GetServerUnreadStatus(c *gin.Context) {
 			AND m.user_id != $1
 			AND m.created_at > COALESCE(crs.last_read_at, sm.joined_at)
 		WHERE ch.id = ANY($2::uuid[])
+		  AND ($3::boolean OR NOT ch.is_nsfw)
 		GROUP BY ch.id, ch.server_id
 	`
 
-	rows, err := h.db.Query(query, userID, pq.Array(readableIDs))
+	rows, err := h.db.Query(query, userID, pq.Array(readableIDs), canNSFW)
 	if err != nil {
 		h.log.Error("Failed to query server unread status", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchServerUnread})

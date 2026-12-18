@@ -1,10 +1,17 @@
 package users_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -178,4 +185,48 @@ func TestUpdatePrivacySettings_NSFWEnableAndDisableTransitions(t *testing.T) {
 		}, nil)
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 	})
+}
+
+type recordingVoiceNSFWEnforcer struct {
+	userIDs []string
+}
+
+func (r *recordingVoiceNSFWEnforcer) RecheckUserNSFW(userID string) {
+	r.userIDs = append(r.userIDs, userID)
+}
+
+func TestUpdatePrivacySettings_NSFWOptOutTriggersVoiceEnforcer(t *testing.T) {
+	ts := setupTS(t)
+	adult := ts.CreateTestUser(t, "nsfw_voice_optout")
+	seedPrivacyNSFWAgeRecord(t, ts, adult.ID, true, true)
+
+	h := users.NewHandler(ts.DB, logger.NewWithWriter(io.Discard), ts.Hub, nil, nil, testCredFence(t, ts.DB), nil)
+	h.SetRedis(ts.Redis)
+	rec := &recordingVoiceNSFWEnforcer{}
+	h.SetVoiceNSFWEnforcer(rec)
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("user_id", adult.ID)
+		c.Next()
+	})
+	router.PATCH("/api/v1/users/me/privacy", h.UpdatePrivacySettings)
+
+	sendPatch := func(enabled bool) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]bool{"nsfw_access_enabled": enabled})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/users/me/privacy", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	wEnable := sendPatch(true)
+	require.Equal(t, http.StatusOK, wEnable.Code, wEnable.Body.String())
+	assert.Empty(t, rec.userIDs, "enabling nsfw_access_enabled must not trigger eviction")
+
+	wDisable := sendPatch(false)
+	require.Equal(t, http.StatusOK, wDisable.Code, wDisable.Body.String())
+	assert.Equal(t, []string{adult.ID}, rec.userIDs, "disabling nsfw_access_enabled must trigger RecheckUserNSFW")
 }

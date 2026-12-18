@@ -1205,6 +1205,7 @@ func NewRouter(
 	requireStepUpBudgetWired(log, usersHandler)
 	usersHandler.SetPresenceHistory(presenceHistoryService)
 	usersHandler.SetActivitySettingsSuppressor(activityService)
+	usersHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 	presenceHistoryHandler := presencehistory.NewHandler(presenceHistoryService)
 	serversHandler := servers.NewHandler(db, log, hub, rbacResolver, serverEntCache)
 	serversHandler.SetMFAVerifier(mfaHandler)
@@ -1214,6 +1215,7 @@ func NewRouter(
 	channelsHandler := channels.NewHandler(db, log, hub, rbacResolver, redis, serverEntCache)
 	channelsHandler.SetAuthorityHandler(rbacHandler)
 	channelsHandler.SetMFAVerifier(mfaHandler)
+	channelsHandler.SetVoiceEnforcer(voicePermEnforcer)
 	voiceEnforcementSessionHandler := newVoiceEnforcementSessionHandler(db, cfg.JWTSecret, natsClient)
 	membersHandler := members.NewHandler(db, log, redis, hub, rbacResolver, auditWriter)
 	membersHandler.SetAuthorityHandler(rbacHandler)
@@ -1454,6 +1456,7 @@ func NewRouter(
 	// Age-verification claim handler (#1623). hub satisfies age.SessionDisconnector
 	// for the terminal-disable live-session kick on valid_age=false.
 	ageHandler := buildAgeHandler(db, redis, hub, log)
+	ageHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 
 	// Entitlement capability set handler (#1297). Owns its own read-through Cache
 	// (NOT borrowed from auth.Handler — internal/auth is a protected path).

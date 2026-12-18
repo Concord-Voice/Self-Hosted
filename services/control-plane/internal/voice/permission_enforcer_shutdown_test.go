@@ -114,8 +114,10 @@ func (c permissionEnforcerShutdownConn) QueryContext(
 	if c.scenario.blockMemberQuery && strings.Contains(query, "SELECT EXISTS(SELECT 1 FROM server_members") {
 		return c.scenario.block(ctx)
 	}
-	if strings.Contains(query, "FOR UPDATE OF c, sm") ||
-		strings.Contains(query, "SELECT id FROM users") ||
+	if strings.Contains(query, "FOR UPDATE OF c, sm") {
+		return &permissionEnforcerShutdownLockRows{withNSFW: true}, nil
+	}
+	if strings.Contains(query, "SELECT id FROM users") ||
 		strings.Contains(query, "SELECT id FROM servers") {
 		return &permissionEnforcerShutdownLockRows{}, nil
 	}
@@ -128,16 +130,27 @@ func (c permissionEnforcerShutdownConn) QueryContext(
 	return nil, errors.New("unexpected permission-enforcer shutdown query")
 }
 
-type permissionEnforcerShutdownLockRows struct{ returned bool }
+type permissionEnforcerShutdownLockRows struct {
+	withNSFW bool
+	returned bool
+}
 
-func (permissionEnforcerShutdownLockRows) Columns() []string { return []string{"id"} }
-func (permissionEnforcerShutdownLockRows) Close() error      { return nil }
+func (r permissionEnforcerShutdownLockRows) Columns() []string {
+	if r.withNSFW {
+		return []string{"id", "is_nsfw"}
+	}
+	return []string{"id"}
+}
+func (permissionEnforcerShutdownLockRows) Close() error { return nil }
 func (r *permissionEnforcerShutdownLockRows) Next(dest []driver.Value) error {
 	if r.returned {
 		return io.EOF
 	}
 	r.returned = true
 	dest[0] = "11111111-1111-1111-1111-111111111111"
+	if r.withNSFW {
+		dest[1] = false
+	}
 	return nil
 }
 

@@ -734,11 +734,12 @@ func (h *Handler) GetParticipants(c *gin.Context) {
 	// not a voice channel takes the same no-row branch as a missing one, so a
 	// text channel's ID (hidden or not) cannot be told apart from an unknown ID.
 	var serverID string
+	var isNSFW bool
 	err := h.db.QueryRow(`
-		SELECT c.server_id FROM channels c
+		SELECT c.server_id, c.is_nsfw FROM channels c
 		INNER JOIN server_members sm ON sm.server_id = c.server_id AND sm.user_id = $2
 		WHERE c.id = $1 AND c.type = 'voice'
-	`, channelID, userID).Scan(&serverID)
+	`, channelID, userID).Scan(&serverID, &isNSFW)
 
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMember})
@@ -766,6 +767,9 @@ func (h *Handler) GetParticipants(c *gin.Context) {
 	}
 	if !effectivePerms.Has(rbac.PermViewVoiceChannels) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMember})
+		return
+	}
+	if !h.enforceVoiceChannelNSFWAccess(c, isNSFW, userID) {
 		return
 	}
 
@@ -823,6 +827,26 @@ func (h *Handler) GetParticipants(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"participants": participants})
+}
+
+func (h *Handler) enforceVoiceChannelNSFWAccess(c *gin.Context, isNSFW bool, userID string) bool {
+	if !isNSFW {
+		return true
+	}
+	allowed, err := age.CanAccessNSFW(c.Request.Context(), h.db, userID)
+	if err != nil {
+		h.log.Error("Failed to verify voice NSFW access", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchParticipants})
+		return false
+	}
+	if !allowed {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "NSFW access is required for this channel",
+			"code":  "nsfw_access_required",
+		})
+		return false
+	}
+	return true
 }
 
 func (h *Handler) reapExpiredSoftPresenceBeforeJoin(c *gin.Context, userID string) bool {

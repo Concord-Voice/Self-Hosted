@@ -86,6 +86,12 @@ type ActivitySettingsSuppressor interface {
 	SuppressAllActivityAlreadyGated(context.Context, uuid.UUID) error
 }
 
+// VoiceNSFWEnforcer re-evaluates a user's live voice presence in NSFW channels
+// after their NSFW access preference changes (#718).
+type VoiceNSFWEnforcer interface {
+	RecheckUserNSFW(userID string)
+}
+
 type activityCleanupPhaseContextFactory func(
 	context.Context,
 ) (context.Context, context.CancelFunc)
@@ -117,7 +123,8 @@ type Handler struct {
 	// graphPresence reconciles already-delivered Rich Presence with the
 	// audience a settings write destroys (#2446). Nil leaves every handler at
 	// its pre-#2446 behaviour.
-	graphPresence presencecapture.GraphPresenceCapture
+	graphPresence     presencecapture.GraphPresenceCapture
+	voiceNSFWEnforcer VoiceNSFWEnforcer
 }
 
 // NewHandler creates a new user handler.
@@ -197,6 +204,19 @@ func (h *Handler) SetPresenceHistory(service *presencehistory.Service) {
 // SetActivitySettingsSuppressor injects the Rich Presence settings cleanup service.
 func (h *Handler) SetActivitySettingsSuppressor(suppressor ActivitySettingsSuppressor) {
 	h.activitySuppressor = suppressor
+}
+
+// SetVoiceNSFWEnforcer injects the enforcer used to evict ineligible live voice
+// sessions when a user disables NSFW access (#718).
+func (h *Handler) SetVoiceNSFWEnforcer(e VoiceNSFWEnforcer) {
+	h.voiceNSFWEnforcer = e
+}
+
+func (h *Handler) enforceNSFWOptOut(userID string, requested *bool) {
+	if requested == nil || *requested || h.voiceNSFWEnforcer == nil {
+		return
+	}
+	h.voiceNSFWEnforcer.RecheckUserNSFW(userID)
 }
 
 // SetTier1ErasureWake requests prompt processing of durable tier-1 cleanup work.
@@ -3683,6 +3703,7 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 	if disablingPurgeFence {
 		h.clearPurgeFenceStepUpAttempts(ctx, userID, fenceAdmission)
 	}
+	h.enforceNSFWOptOut(userID, req.NSFWAccessEnabled)
 
 	h.log.Info("Privacy settings updated", "user_id", userID)
 	c.JSON(http.StatusOK, gin.H{"privacy": ps})

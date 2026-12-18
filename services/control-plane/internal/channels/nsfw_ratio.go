@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 )
@@ -53,6 +54,19 @@ func ComputeServerNSFWRatioTx(ctx context.Context, tx *sql.Tx, serverID string) 
 // server's top-level channel NSFW ratio may have changed.
 func (h *Handler) SetNSFWRatioHook(hook NSFWRatioChangeHook) {
 	h.nsfwRatioHook = hook
+}
+
+// SetVoiceEnforcer registers the voice permission enforcer used to evict
+// ineligible live voice participants when a voice channel becomes NSFW (#718).
+func (h *Handler) SetVoiceEnforcer(e rbac.VoiceEnforcer) {
+	h.voiceEnforcer = e
+}
+
+func (h *Handler) recheckNSFWVoiceChannel(serverID, channelID string, isVoice bool) {
+	if !isVoice || h.voiceEnforcer == nil {
+		return
+	}
+	h.voiceEnforcer.RecheckChannel(serverID, channelID)
 }
 
 func (h *Handler) notifyNSFWRatioTx(ctx context.Context, tx *sql.Tx, serverID string) error {

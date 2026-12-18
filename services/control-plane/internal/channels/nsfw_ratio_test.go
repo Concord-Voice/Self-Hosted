@@ -511,3 +511,158 @@ func TestChannelKeys_NSFWAccessGate(t *testing.T) {
 	wUnifiedElig := ts.DoRequest(http.MethodGet, "/api/v1/e2ee/keys/"+chID, nil, testhelpers.AuthHeaders(eligible.AccessToken))
 	assert.Equal(t, http.StatusOK, wUnifiedElig.Code)
 }
+
+type recordingChannelsVoiceEnforcer struct {
+	recheckedChannels [][2]string
+}
+
+func (r *recordingChannelsVoiceEnforcer) RecheckUser(string, string) {}
+func (r *recordingChannelsVoiceEnforcer) RecheckChannel(serverID, channelID string) {
+	r.recheckedChannels = append(r.recheckedChannels, [2]string{serverID, channelID})
+}
+func (r *recordingChannelsVoiceEnforcer) RecheckServer(string)        {}
+func (r *recordingChannelsVoiceEnforcer) DisconnectUser(string, string) {}
+
+func TestUpdateChannel_SFWToNSFWVoiceTriggersVoiceEnforcer(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "chan_voice_enforcer_owner")
+	serverID := ts.CreateTestServer(t, owner.ID, "NSFW Voice Enforcer")
+
+	log := logger.New("test")
+	permCache := rbac.NewPermissionCache(ts.Redis)
+	resolver := rbac.NewResolver(ts.DB, permCache, log)
+	auditWriter := rbac.NewAuditWriter(ts.DB, log)
+	rbacHandler := rbac.NewHandler(ts.DB, log, ts.Redis, ts.Hub, resolver, permCache, auditWriter)
+	mfaHandler := mfa.NewHandler(ts.DB, ts.Redis, log, nil, ts.Config.JWTSecret, nil, ts.Config.Environment)
+	serverEntCache := entitlements.NewServerCacheForInstance(ts.Redis, ts.DB, ts.Config.InstanceType)
+
+	h := channels.NewHandler(ts.DB, log, ts.Hub, resolver, ts.Redis, serverEntCache)
+	h.SetAuthorityHandler(rbacHandler)
+	h.SetMFAVerifier(mfaHandler)
+	rec := &recordingChannelsVoiceEnforcer{}
+	h.SetVoiceEnforcer(rec)
+
+	router := gin.New()
+	authMW := middleware.AuthRequired(ts.Config.JWTSecret, ts.Redis, ts.DB, nil)
+	router.PATCH(pathChannelsPrefix+":id", authMW, h.UpdateChannel)
+
+	voiceID := ts.CreateVoiceChannel(t, serverID, "sfw-voice")
+	textID := ts.CreateTestChannel(t, serverID, "sfw-text")
+
+	// Text SFW -> NSFW does NOT trigger voice enforcer.
+	wText := doNSFWLocalRequest(t, router, http.MethodPatch, pathChannelsPrefix+textID, map[string]any{
+		"name":    "sfw-text",
+		"type":    "text",
+		"is_nsfw": true,
+	}, owner.AccessToken)
+	require.Equal(t, http.StatusOK, wText.Code, wText.Body.String())
+	assert.Empty(t, rec.recheckedChannels)
+
+	// Voice SFW -> NSFW triggers RecheckChannel once.
+	wVoice := doNSFWLocalRequest(t, router, http.MethodPatch, pathChannelsPrefix+voiceID, map[string]any{
+		"name":    "sfw-voice",
+		"type":    "voice",
+		"is_nsfw": true,
+	}, owner.AccessToken)
+	require.Equal(t, http.StatusOK, wVoice.Code, wVoice.Body.String())
+	assert.Equal(t, [][2]string{{serverID, voiceID}}, rec.recheckedChannels)
+
+	// Already-NSFW voice name rename does NOT re-trigger.
+	wRename := doNSFWLocalRequest(t, router, http.MethodPatch, pathChannelsPrefix+voiceID, map[string]any{
+		"name": "still-nsfw-voice",
+		"type": "voice",
+	}, owner.AccessToken)
+	require.Equal(t, http.StatusOK, wRename.Code, wRename.Body.String())
+	assert.Len(t, rec.recheckedChannels, 1)
+}
+
+func TestUnreadMetadata_NSFWAccessGate(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "unread_nsfw_owner")
+	ineligible := ts.CreateTestUser(t, "unread_nsfw_inelig")
+	eligible := ts.CreateTestUser(t, "unread_nsfw_elig")
+
+	_, err := ts.DB.Exec(
+		`INSERT INTO age_verification_records (
+			user_id, valid_age, nsfw_auth, jurisdiction_obligation,
+			client_signature, client_version, signature_key_version, canonical_version, last_change
+		) VALUES ($1, TRUE, TRUE, 1, 'test-sig', '0.2.0', 1, 1, NOW())`,
+		eligible.ID,
+	)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(
+		`INSERT INTO privacy_settings (user_id, nsfw_access_enabled) VALUES ($1, TRUE)
+		 ON CONFLICT (user_id) DO UPDATE SET nsfw_access_enabled = TRUE`,
+		eligible.ID,
+	)
+	require.NoError(t, err)
+
+	server1 := ts.CreateTestServer(t, owner.ID, "Mixed NSFW Server")
+	ts.AddMemberToServer(t, server1, ineligible.ID, roleMember)
+	ts.AddMemberToServer(t, server1, eligible.ID, roleMember)
+
+	sfw1 := ts.CreateTestChannel(t, server1, "mixed-sfw")
+	nsfw1 := ts.CreateTestChannel(t, server1, "mixed-nsfw")
+	_, err = ts.DB.Exec(`UPDATE channels SET is_nsfw = TRUE WHERE id = $1`, nsfw1)
+	require.NoError(t, err)
+
+	server2 := ts.CreateTestServer(t, owner.ID, "All NSFW Server")
+	ts.AddMemberToServer(t, server2, ineligible.ID, roleMember)
+	ts.AddMemberToServer(t, server2, eligible.ID, roleMember)
+
+	nsfw2 := ts.CreateTestChannel(t, server2, "only-nsfw")
+	_, err = ts.DB.Exec(`UPDATE channels SET is_nsfw = TRUE WHERE id = $1`, nsfw2)
+	require.NoError(t, err)
+
+	insertUnreadMessage(t, ts, sfw1, owner.ID)
+	insertUnreadMessage(t, ts, nsfw1, owner.ID)
+	insertUnreadMessage(t, ts, nsfw2, owner.ID)
+
+	getServerUnreadIDs := func(u testhelpers.TestUser, sid string) []string {
+		w := ts.DoRequest(http.MethodGet, pathServersPrefix+sid+"/unread", nil, testhelpers.AuthHeaders(u.AccessToken))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body struct {
+			Unreads []struct {
+				ChannelID string `json:"channel_id"`
+			} `json:"unreads"`
+		}
+		testhelpers.ParseJSON(t, w, &body)
+		ids := make([]string, 0, len(body.Unreads))
+		for _, entry := range body.Unreads {
+			ids = append(ids, entry.ChannelID)
+		}
+		return ids
+	}
+
+	t.Run("ineligible member excludes NSFW channels from both unread endpoints", func(t *testing.T) {
+		s1Unreads := getServerUnreadIDs(ineligible, server1)
+		assert.Contains(t, s1Unreads, sfw1)
+		assert.NotContains(t, s1Unreads, nsfw1)
+
+		s2Unreads := getServerUnreadIDs(ineligible, server2)
+		assert.NotContains(t, s2Unreads, nsfw2)
+
+		statusChannels, statusServers := serverUnreadStatus(t, ts, ineligible)
+		assert.Contains(t, statusChannels, sfw1)
+		assert.NotContains(t, statusChannels, nsfw1)
+		assert.NotContains(t, statusChannels, nsfw2)
+		assert.Contains(t, statusServers, server1)
+		assert.NotContains(t, statusServers, server2)
+	})
+
+	t.Run("eligible 18+ opted-in member includes NSFW channels in both unread endpoints", func(t *testing.T) {
+		s1Unreads := getServerUnreadIDs(eligible, server1)
+		assert.Contains(t, s1Unreads, sfw1)
+		assert.Contains(t, s1Unreads, nsfw1)
+
+		s2Unreads := getServerUnreadIDs(eligible, server2)
+		assert.Contains(t, s2Unreads, nsfw2)
+
+		statusChannels, statusServers := serverUnreadStatus(t, ts, eligible)
+		assert.Contains(t, statusChannels, sfw1)
+		assert.Contains(t, statusChannels, nsfw1)
+		assert.Contains(t, statusChannels, nsfw2)
+		assert.Contains(t, statusServers, server1)
+		assert.Contains(t, statusServers, server2)
+	})
+}
