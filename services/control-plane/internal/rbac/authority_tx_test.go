@@ -522,6 +522,32 @@ func TestFenceKnownLossTx_DepartedNonMemberMatchesPerChannelPath(t *testing.T) {
 	assert.Len(t, wantRotations, 4, "the deleted orphan chat is skipped")
 }
 
+// TestFenceKnownLossTx_DepartedNonMemberRefusesAChannelOfAnotherServer: the
+// set-based path skips the per-channel visibility filter, so a channel of
+// another server in the set refuses the whole fence with
+// keyrotation.ErrChannelServerMismatch and writes nothing on either server.
+func TestFenceKnownLossTx_DepartedNonMemberRefusesAChannelOfAnotherServer(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	ctx := context.Background()
+	serverID, departed, channelIDs := departedFenceFixture(t, db)
+	otherServerID, _, otherChannelIDs := departedFenceFixture(t, db)
+	h := &Handler{db: db, resolver: NewResolver(db, nil, nil)}
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	before := fenceStateForTest(t, tx, serverID)
+	otherBefore := fenceStateForTest(t, tx, otherServerID)
+
+	mixed := append(append([]string(nil), channelIDs...), otherChannelIDs[0])
+	rotations, denied, err := h.FenceKnownLossTx(ctx, tx, serverID, departed, departed, mixed)
+	require.ErrorIs(t, err, keyrotation.ErrChannelServerMismatch)
+	assert.Nil(t, rotations)
+	assert.Nil(t, denied)
+	assert.Equal(t, before, fenceStateForTest(t, tx, serverID), "the fenced server is unchanged")
+	assert.Equal(t, otherBefore, fenceStateForTest(t, tx, otherServerID), "the other server is unchanged")
+}
+
 // TestFenceKnownLossTx_RemainingMemberKeepsVisibilityWalk: a user who still
 // holds a membership row keeps the per-channel visibility filter, so a channel
 // they still see is rotated without purging their key.

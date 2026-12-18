@@ -24,6 +24,7 @@ import (
 // (it and its chat are deleted, so the chat is skipped), and a complete chat
 // of the first voice channel.
 type batchFenceFixture struct {
+	serverID string
 	departed string
 	order    []string // D16 order: non-chats, then chats, each by id
 }
@@ -97,7 +98,7 @@ func seedBatchFenceFixture(t *testing.T, db *sql.DB) batchFenceFixture {
 	nonChats = append(nonChats, textA, textB, voiceID, orphanVoice)
 	sort.Strings(nonChats)
 	sort.Strings(chats)
-	return batchFenceFixture{departed: departed, order: append(nonChats, chats...)}
+	return batchFenceFixture{serverID: serverID, departed: departed, order: append(nonChats, chats...)}
 }
 
 // krSnapshot renders the durable state a fence writes, so two runs can be
@@ -183,7 +184,7 @@ func TestBatchFenceMatchesPerChannelPath(t *testing.T) {
 			revocations[i] = keyrotation.BatchRevocation{ChannelID: channelID, PurgeUserIDs: []string{fixture.departed}}
 		}
 		result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(
-			ctx, tx, canDistribute, revocations, "permission_revocation", actor)
+			ctx, tx, canDistribute, fixture.serverID, revocations, "permission_revocation", actor)
 		require.NoError(t, err)
 		skipped := make(map[string]bool, len(result.Skipped))
 		for id := range result.Skipped {
@@ -205,20 +206,99 @@ func TestBatchFenceMatchesPerChannelPath(t *testing.T) {
 // that does not exist is an error and nothing is written.
 func TestBatchFenceRefusesMissingChannel(t *testing.T) {
 	db := krSetupDB(t)
-	_, _, channelID := krSeedServerChannel(t, db)
+	_, serverID, channelID := krSeedServerChannel(t, db)
 	ctx := context.Background()
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	_, err = keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil, []keyrotation.BatchRevocation{
+	_, err = keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil, serverID, []keyrotation.BatchRevocation{
 		{ChannelID: channelID}, {ChannelID: uuid.NewString()},
 	}, "permission_revocation", "")
 	require.ErrorIs(t, err, sql.ErrNoRows)
 }
 
+// TestBatchFenceRefusesAChannelOfAnotherServer: a batch that names a channel of
+// a server other than the one it fences for is refused with
+// ErrChannelServerMismatch before any write. The fenced server's channel is
+// incomplete and distributable, so a check that ran after the per-channel path
+// would already have rotated it.
+func TestBatchFenceRefusesAChannelOfAnotherServer(t *testing.T) {
+	db := krSetupDB(t)
+	owner, serverID, ownChannel := krSeedKeyedChannel(t, db)
+	_, err := db.Exec(`INSERT INTO channel_initial_key_distributions (channel_id, creator_id) VALUES ($1, $2)`, ownChannel, owner)
+	require.NoError(t, err)
+	otherOwner := krInsertUser(t, db, "bfo")
+	otherServer := uuid.NewString()
+	_, err = db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'KR Other Server', $2)`, otherServer, otherOwner)
+	require.NoError(t, err)
+	otherChannel := uuid.NewString()
+	_, err = db.Exec(`INSERT INTO channels (id, server_id, name, type) VALUES ($1, $2, 'bf-other', 'text')`, otherChannel, otherServer)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version) VALUES ($1, $2, 'wrapped', 1)`,
+		otherChannel, otherOwner)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO pending_key_requests (channel_id, user_id) VALUES ($1, $2)`, otherChannel, otherOwner)
+	require.NoError(t, err)
+
+	canDistribute := rbac.NewResolver(db, nil, logger.New("test")).CanDistributeChannelKeyTx
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	before := krSnapshot(t, tx)
+	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, canDistribute, serverID,
+		[]keyrotation.BatchRevocation{
+			{ChannelID: ownChannel, PurgeUserIDs: []string{owner}},
+			{ChannelID: otherChannel, PurgeUserIDs: []string{otherOwner}},
+		}, "permission_revocation", owner)
+	require.ErrorIs(t, err, keyrotation.ErrChannelServerMismatch)
+	assert.Empty(t, result.Rotations)
+
+	var ledgerRows, keys, pending int
+	require.NoError(t, tx.QueryRow(`SELECT COUNT(*) FROM key_revocations WHERE channel_id IN ($1, $2)`,
+		ownChannel, otherChannel).Scan(&ledgerRows))
+	assert.Zero(t, ledgerRows, "no ledger row, so no epoch advanced, on either server")
+	require.NoError(t, tx.QueryRow(`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1`, otherChannel).Scan(&keys))
+	assert.Equal(t, 1, keys, "the other server's wrapped key is not purged")
+	require.NoError(t, tx.QueryRow(`SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1`, otherChannel).Scan(&pending))
+	assert.Equal(t, 1, pending, "the other server's pending request is not purged")
+	assert.Equal(t, before, krSnapshot(t, tx), "the refused batch writes nothing")
+}
+
+// TestBatchFenceAcceptsANonCanonicalSpellingOfItsServer: the server ID is
+// compared in canonical form, so an uppercase spelling of the channel's own
+// server fences normally.
+func TestBatchFenceAcceptsANonCanonicalSpellingOfItsServer(t *testing.T) {
+	db := krSetupDB(t)
+	_, serverID, channelID := krSeedKeyedChannel(t, db)
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil, strings.ToUpper(serverID),
+		[]keyrotation.BatchRevocation{{ChannelID: channelID}}, "permission_revocation", "")
+	require.NoError(t, err)
+	require.Len(t, result.Rotations, 1)
+	assert.Equal(t, serverID, result.Rotations[0].ServerID)
+}
+
+// TestBatchFenceRefusesAMalformedServerID: a server ID that is not a UUID is
+// refused before any statement (the tx is nil, so any statement would panic).
+func TestBatchFenceRefusesAMalformedServerID(t *testing.T) {
+	for name, serverID := range map[string]string{"empty": "", "not a uuid": "not-a-uuid"} {
+		t.Run(name, func(t *testing.T) {
+			result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(context.Background(), nil, nil, serverID,
+				[]keyrotation.BatchRevocation{{ChannelID: uuid.NewString()}}, "permission_revocation", "")
+			require.ErrorContains(t, err, "batch key revocation server ID")
+			assert.Empty(t, result.Rotations)
+		})
+	}
+}
+
 // TestBatchFenceEmptyIsNoop writes nothing and issues no statement.
 func TestBatchFenceEmptyIsNoop(t *testing.T) {
-	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(context.Background(), nil, nil, nil, "permission_revocation", "")
+	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(
+		context.Background(), nil, nil, uuid.NewString(), nil, "permission_revocation", "")
 	require.NoError(t, err)
 	assert.Empty(t, result.Rotations)
 }
@@ -252,20 +332,20 @@ func krFailOn(table, event string) func(*testing.T, *sql.Tx) {
 }
 
 // krSeedKeyedChannel is a complete channel whose owner holds a wrap at epoch 1.
-func krSeedKeyedChannel(t *testing.T, db *sql.DB) (ownerID, channelID string) {
+func krSeedKeyedChannel(t *testing.T, db *sql.DB) (ownerID, serverID, channelID string) {
 	t.Helper()
-	ownerID, _, channelID = krSeedServerChannel(t, db)
+	ownerID, serverID, channelID = krSeedServerChannel(t, db)
 	_, err := db.Exec(`INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version)
 		VALUES ($1, $2, 'wrapped', 1)`, channelID, ownerID)
 	require.NoError(t, err)
-	return ownerID, channelID
+	return ownerID, serverID, channelID
 }
 
 // TestBatchFenceReportsEachStatementFailure: each statement of the batch fence
 // names its failure, and the caller gets the error and no rotations.
 func TestBatchFenceReportsEachStatementFailure(t *testing.T) {
 	db := krSetupDB(t)
-	owner, channelID := krSeedKeyedChannel(t, db)
+	owner, serverID, channelID := krSeedKeyedChannel(t, db)
 	revocations := []keyrotation.BatchRevocation{{ChannelID: channelID, PurgeUserIDs: []string{owner}}}
 	cases := []struct {
 		name    string
@@ -286,7 +366,7 @@ func TestBatchFenceReportsEachStatementFailure(t *testing.T) {
 			defer func() { _ = tx.Rollback() }()
 			tc.prepare(t, tx)
 			result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(
-				ctx, tx, nil, revocations, "permission_revocation", owner)
+				ctx, tx, nil, serverID, revocations, "permission_revocation", owner)
 			require.ErrorContains(t, err, tc.want)
 			assert.Empty(t, result.Rotations)
 		})
@@ -297,14 +377,14 @@ func TestBatchFenceReportsEachStatementFailure(t *testing.T) {
 // returns its error before any other statement.
 func TestBatchFenceReportsChannelLockFailure(t *testing.T) {
 	db := krSetupDB(t)
-	_, channelID := krSeedKeyedChannel(t, db)
+	_, serverID, channelID := krSeedKeyedChannel(t, db)
 	tx, err := db.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(
-		ctx, tx, nil, []keyrotation.BatchRevocation{{ChannelID: channelID}}, "permission_revocation", "")
+		ctx, tx, nil, serverID, []keyrotation.BatchRevocation{{ChannelID: channelID}}, "permission_revocation", "")
 	require.ErrorContains(t, err, "lock channels for key revocation")
 }
 
@@ -326,7 +406,7 @@ func TestBatchFenceIncompleteChannelErrorStopsTheBatch(t *testing.T) {
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`SAVEPOINT before_fence`)
 	require.NoError(t, err)
-	_, err = keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil, []keyrotation.BatchRevocation{
+	_, err = keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil, serverID, []keyrotation.BatchRevocation{
 		{ChannelID: voiceID}, {ChannelID: textID},
 	}, "permission_revocation", owner)
 	require.Error(t, err)
@@ -342,7 +422,7 @@ func TestBatchFenceIncompleteChannelErrorStopsTheBatch(t *testing.T) {
 // set-based statement.
 func TestBatchFenceAllIncompleteUsesOnlyThePerChannelPath(t *testing.T) {
 	db := krSetupDB(t)
-	owner, channelID := krSeedKeyedChannel(t, db)
+	owner, serverID, channelID := krSeedKeyedChannel(t, db)
 	_, err := db.Exec(`INSERT INTO channel_initial_key_distributions (channel_id, creator_id) VALUES ($1, $2)`, channelID, owner)
 	require.NoError(t, err)
 	canDistribute := rbac.NewResolver(db, nil, logger.New("test")).CanDistributeChannelKeyTx
@@ -350,7 +430,7 @@ func TestBatchFenceAllIncompleteUsesOnlyThePerChannelPath(t *testing.T) {
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, canDistribute,
+	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, canDistribute, serverID,
 		[]keyrotation.BatchRevocation{{ChannelID: channelID}}, "permission_revocation", owner)
 	require.NoError(t, err)
 	require.Len(t, result.Rotations, 1)
@@ -367,7 +447,7 @@ func TestBatchFenceAllIncompleteUsesOnlyThePerChannelPath(t *testing.T) {
 // and reason, exactly as the per-channel path does.
 func TestBatchFenceKeepsAnExistingLedgerRow(t *testing.T) {
 	db := krSetupDB(t)
-	owner, channelID := krSeedKeyedChannel(t, db)
+	owner, serverID, channelID := krSeedKeyedChannel(t, db)
 	// A legacy row whose successor does not pass its revoked epoch: the next
 	// revocation computes the same revoked epoch and conflicts with it.
 	_, err := db.Exec(`INSERT INTO key_revocations (channel_id, revoked_epoch, successor_epoch, reason)
@@ -387,7 +467,7 @@ func TestBatchFenceKeepsAnExistingLedgerRow(t *testing.T) {
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil,
+	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil, serverID,
 		[]keyrotation.BatchRevocation{{ChannelID: channelID}}, "permission_revocation", owner)
 	require.NoError(t, err)
 	require.Len(t, result.Rotations, 1)
@@ -400,7 +480,7 @@ func TestBatchFenceKeepsAnExistingLedgerRow(t *testing.T) {
 // and leaves no existing row to report is an error, not a silent rotation.
 func TestBatchFenceRefusesASuppressedLedgerInsert(t *testing.T) {
 	db := krSetupDB(t)
-	_, channelID := krSeedKeyedChannel(t, db)
+	_, serverID, channelID := krSeedKeyedChannel(t, db)
 	ctx := context.Background()
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
@@ -409,7 +489,7 @@ func TestBatchFenceRefusesASuppressedLedgerInsert(t *testing.T) {
 	_, err = tx.Exec(`CREATE TRIGGER kr_skip_row BEFORE INSERT ON key_revocations
 		FOR EACH ROW EXECUTE FUNCTION kr_skip_row()`)
 	require.NoError(t, err)
-	_, err = keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil,
+	_, err = keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil, serverID,
 		[]keyrotation.BatchRevocation{{ChannelID: channelID}}, "permission_revocation", "")
 	require.ErrorIs(t, err, sql.ErrNoRows)
 	require.ErrorContains(t, err, "read existing key revocation")
@@ -420,12 +500,12 @@ func TestBatchFenceRefusesASuppressedLedgerInsert(t *testing.T) {
 // revoked_by NULL.
 func TestBatchFenceWithoutPurgeUsersOnlyAdvancesEpochs(t *testing.T) {
 	db := krSetupDB(t)
-	_, channelID := krSeedKeyedChannel(t, db)
+	_, serverID, channelID := krSeedKeyedChannel(t, db)
 	ctx := context.Background()
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil,
+	result, err := keyrotation.RecordKeyRevocationsAndPurgeUsersBatchTx(ctx, tx, nil, serverID,
 		[]keyrotation.BatchRevocation{{ChannelID: channelID}}, "permission_revocation", "")
 	require.NoError(t, err)
 	require.Len(t, result.Rotations, 1)

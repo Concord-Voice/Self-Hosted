@@ -340,6 +340,35 @@ func TestErasureWorkerRunsLapsedJobsUntilCancelled(t *testing.T) {
 	}
 }
 
+// An older job that keeps failing does not hold back a newer one: one pass
+// moves past the failure, which keeps its lease, and finishes the newer job.
+func TestErasureWorkerPassMovesPastAFailingJob(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	owner, failing, runnable := testdb.CreateUser(t, db), testdb.CreateUser(t, db), testdb.CreateUser(t, db)
+	seedKeyedServer(t, db, owner, []uuid.UUID{failing, runnable}, 2)
+	service := newFencedAccountService(t, db)
+	for _, user := range []uuid.UUID{failing, runnable} {
+		ctx := testdb.ActorContext(context.Background(), t, db, user.String())
+		require.NoError(t, enqueueForTest(ctx, service, user))
+	}
+	_, err := db.Exec(`UPDATE account_erasure_jobs SET lease_until = NOW() - INTERVAL '1 second',
+		requested_at = CASE WHEN user_id = $1 THEN NOW() - INTERVAL '1 hour' ELSE NOW() END
+		WHERE user_id IN ($1, $2)`, failing, runnable)
+	require.NoError(t, err)
+	failErasureStatement(t, "worker_starve", "account_erasure_fence_progress", "UPDATE",
+		fmt.Sprintf("NEW.done AND NEW.user_id = '%s'", failing), false)
+
+	for service.resumeOneErasureJob(context.Background()) {
+	}
+
+	assert.Equal(t, 0, countUsers(t, db, runnable), "the newer job finishes in the same pass")
+	assert.Equal(t, 1, countUsers(t, db, failing), "the failing job leaves its account")
+	var leased bool
+	require.NoError(t, db.QueryRow(`SELECT lease_until > NOW() FROM account_erasure_jobs WHERE user_id = $1`, failing).Scan(&leased))
+	assert.True(t, leased, "the failing job keeps its lease")
+}
+
 // A job the worker cannot finish keeps its lease and is reported with its
 // failure class, attempt count and redacted error, never the account; from
 // erasureJobAlertAttempts attempts it is reported at Error. An unreachable
@@ -360,7 +389,7 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 		require.NoError(t, err)
 		failErasureStatement(t, "worker_fail", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
 
-		assert.False(t, service.resumeOneErasureJob(context.Background()))
+		assert.True(t, service.resumeOneErasureJob(context.Background()), "a leased job counts though it failed")
 
 		assert.Contains(t, out.String(), "level=WARN")
 		assert.Contains(t, out.String(), "Account erasure job did not finish")
@@ -389,7 +418,7 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 		require.NoError(t, err)
 		failErasureStatement(t, "worker_stuck", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
 
-		assert.False(t, service.resumeOneErasureJob(context.Background()))
+		assert.True(t, service.resumeOneErasureJob(context.Background()), "a leased job counts though it failed")
 
 		assert.Contains(t, out.String(), "level=ERROR")
 		assert.Contains(t, out.String(), "Account erasure job keeps failing")
@@ -412,7 +441,7 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 		require.NoError(t, err)
 		failErasureStatement(t, "worker_nolog_fail", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
 
-		assert.NotPanics(t, func() { assert.False(t, service.resumeOneErasureJob(context.Background())) })
+		assert.NotPanics(t, func() { assert.True(t, service.resumeOneErasureJob(context.Background())) })
 	})
 
 	t.Run("lease unavailable", func(t *testing.T) {

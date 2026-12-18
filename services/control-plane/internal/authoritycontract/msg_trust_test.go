@@ -193,6 +193,7 @@ func trustWorstDelegation(t testing.TB) Delegation {
 	d.AcceptedVersions = []string{"1000", "1001", "1002", "1003", "1004", "1005", "1006", "1007"}
 	d.Serial, d.MinValidSerial, d.ProductRootGen = MaxSafeInt, MaxSafeInt, MaxSafeInt
 	d.NotBeforeMs, d.NotAfterMs, d.TauMs, d.DeltaMs, d.GMs, d.CutoverAtMs = MaxSafeInt, MaxSafeInt, MaxSafeInt, MaxSafeInt, MaxSafeInt, MaxSafeInt
+	d.RequiredCaps = []string{strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32), strings.Repeat("d", 32)}
 	return d
 }
 
@@ -367,8 +368,10 @@ func TestDelegationArrayBounds(t *testing.T) {
 func TestDelegationWorstCase(t *testing.T) {
 	b := roundTrip(t, trustWorstDelegation(t))
 	t.Logf("delegation at every array maximum: %d bytes (layoutMax %d)", len(b), layoutMax(&Delegation{}))
+	require.Len(t, trustWorstDelegation(t).Scope, 16, "every scope value, the reserved op included")
 	require.LessOrEqual(t, len(b), 4096, "fits signed.msg")
 	require.LessOrEqual(t, len(b), layoutMax(&Delegation{}))
+	require.LessOrEqual(t, layoutMax(&Delegation{}), 4096, "the layout maximum fits signed.msg too")
 	signed := roundTrip(t, sampleSigned(t, "delegation", b, true))
 	require.LessOrEqual(t, len(signed), CapSigned, "and the signed envelope around it fits the standalone cap")
 }
