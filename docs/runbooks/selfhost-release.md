@@ -231,6 +231,22 @@ class of the error text at the end of the last stderr line
 (`permission_denied`, `not_permitted`, `missing`, `exists`, `cross_device`,
 `read_only` or `busy`), or `other`. The row never carries a path or the output.
 
+**2026-12-18, second rerun — still HOLD.**
+[Run `50367853482`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/50367853482)
+repeated the test on the same build with the switch rows. The fresh-host lane
+passed again. The upgrade lane again recorded `upgrade/archive_switch` with
+`COMMAND_FAILED` and no `switch_` or `wrapper_` row. A switch command that
+exits with a nonzero status always adds one of those rows, so the failing
+command produced no exit status at all: it could not be started, or its output
+was not valid UTF-8 and could not be read. The harness reports both as exit 127.
+
+Since this revision, a switch command that produced no exit status adds the
+same `wrapper_<verb>_<cause>` or `switch_<step>_<cause>` row, with a cause taken
+from the exception only: `launch_missing`, `launch_denied`, `launch_notdir` or
+`launch_oserror` when the command could not be started, `output_undecodable`
+when its output could not be decoded, `run_deadline` when the run deadline
+passed while it ran, and `unstarted_other` otherwise.
+
 ## v0.4.1 publication decision
 
 ### Reviewed replacement for the permissions patch

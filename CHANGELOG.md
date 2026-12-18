@@ -39,6 +39,10 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 - **Billing & Entitlements:** Added monotonic `users.entitlement_version` tracking (migration `000237`), HMAC-authenticated cross-replica `entitlements.tier_changed` NATS fan-out (`OnTierChangeVersioned` and control-plane subscriber with local fallback), post-commit expiry sweep notifications, and `POST /api/v1/internal/voice/entitlements/resolve` for fresh media-plane entitlement resolution.
 - **Voice:** Added active media-plane voice session entitlement enforcement over NATS (`entitlements.tier_changed` + `ControlPlaneEntitlementResolver`) with fail-closed `access_revoked` eviction on downgrades, in-place cap upgrades, `InFlightJoinFence` join-race protection, and NATS recovery reconciliation.
 
+### Changed
+
+- **Encryption:** **BREAKING** `POST /channels`, `POST /channels/{id}/keys`, `POST /e2ee/keys/{context_id}` and `POST /dm/conversations/{id}/rotate-key` now require `wrapped_key_versions` to name exactly the `wrapped_keys` recipients, each at version 1 or higher, and answer `400` (`wrapped_key_versions_invalid`) before writing anything or spending the rotation budget. Desktop older than 0.4.4 gets `403` `CLIENT_VERSION_TOO_OLD` on these routes and is prompted to update.
+
 ### Fixed
 
 - **Self-host:** When `concord-selfhost authority upgrade-contract` cannot convert the revision-1 files, it now says the conversion failed instead of calling every failure a refusal, and advises re-initialising only when the conversion reports that the realm cannot be converted. Any other error, such as an unreadable key file, is fixed and the command run again.

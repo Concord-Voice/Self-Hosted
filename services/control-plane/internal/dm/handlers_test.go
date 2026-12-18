@@ -542,13 +542,13 @@ func TestDMTopologyBlockRejectsNewConversationAndGroup(t *testing.T) {
 	ts.SeedDMKey(t, conversationID, caller.ID, 1)
 	ts.SeedDMKey(t, conversationID, target.ID, 1)
 	rotate := ts.DoRequest("POST", pathDMConversationsPrefix+conversationID+pathRotateKey,
-		map[string]interface{}{
+		ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			"wrapped_keys": map[string]string{
 				caller.ID: "wrapped-topoblockcaller-v2",
 				target.ID: "wrapped-topoblocktarget-v2",
 			},
 			"key_version": 2,
-		}, testhelpers.AuthHeaders(caller.AccessToken))
+		}), testhelpers.AuthHeaders(caller.AccessToken))
 	require.Equal(t, http.StatusNotFound, rotate.Code, rotate.Body.String())
 	body = nil
 	testhelpers.ParseJSON(t, rotate, &body)
@@ -1807,9 +1807,9 @@ func TestDistributeKeys_LegacyRouteRemoved(t *testing.T) {
 	ts.CreateFriendship(t, user1.ID, user2.ID, statusAccepted)
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
-	w := ts.DoRequest("POST", pathDMConversationsPrefix+convID+"/keys", map[string]interface{}{
+	w := ts.DoRequest("POST", pathDMConversationsPrefix+convID+"/keys", ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"wrapped_keys": map[string]string{user2.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(user1.AccessToken))
+	}), testhelpers.AuthHeaders(user1.AccessToken))
 
 	// Not an exact 404: this path still has a registered GET, so the POST
 	// returns 404 only because gin's HandleMethodNotAllowed is off. Flipping
