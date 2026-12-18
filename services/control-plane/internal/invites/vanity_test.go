@@ -103,6 +103,7 @@ func doVanityRequest(
 	authMW := func(c *gin.Context) {
 		if userID != "" {
 			c.Set("user_id", userID)
+			testdb.AttachRememberedActor(c, userID)
 		}
 		c.Next()
 	}
@@ -128,6 +129,10 @@ func TestVanityInvite_LifecycleCooldownHoldbackAndPermissions(t *testing.T) {
 	inviter := testhelpers.CreateUser(t, ts.DB)
 	member := testhelpers.CreateUser(t, ts.DB)
 	joiner := testhelpers.CreateUser(t, ts.DB)
+	testdb.RememberActor(t, ts.DB, owner.String())
+	testdb.RememberActor(t, ts.DB, inviter.String())
+	testdb.RememberActor(t, ts.DB, member.String())
+	testdb.RememberActor(t, ts.DB, joiner.String())
 
 	serverID := testhelpers.CreateServer(t, ts.DB, owner)
 	server2ID := testhelpers.CreateServer(t, ts.DB, owner)
@@ -226,6 +231,8 @@ func TestVanityInvite_DowngradeGraceAndMFAGate(t *testing.T) {
 	ts, h, tiers := newVanityTestEnv(t)
 	owner := testhelpers.CreateUser(t, ts.DB)
 	stranger := testhelpers.CreateUser(t, ts.DB)
+	testdb.RememberActor(t, ts.DB, owner.String())
+	testdb.RememberActor(t, ts.DB, stranger.String())
 	serverID := testhelpers.CreateServer(t, ts.DB, owner)
 	server2ID := testhelpers.CreateServer(t, ts.DB, owner)
 	testhelpers.AddServerMember(t, ts.DB, serverID, owner)
@@ -258,6 +265,7 @@ func TestVanityInvite_DowngradeGraceAndMFAGate(t *testing.T) {
 
 	// Downgraded GET: manager sees paused_reason; PermInvite-only sees slug:nil, active:false
 	inviter := testhelpers.CreateUser(t, ts.DB)
+	testdb.RememberActor(t, ts.DB, inviter.String())
 	testhelpers.AddServerMember(t, ts.DB, serverID, inviter)
 	grantRolePerm(t, ts.DB, serverID, inviter, int64(rbac.PermInvite))
 
@@ -283,6 +291,11 @@ func TestVanityInvite_DowngradeGraceAndMFAGate(t *testing.T) {
 	_, err = testdb.AdminDB(t).Exec(`UPDATE servers SET enforce_mfa_dangerous_actions = TRUE WHERE id = $1`, server2ID)
 	require.NoError(t, err)
 	_, err = testdb.AdminDB(t).Exec(`UPDATE users SET mfa_enabled = TRUE, mfa_methods = ARRAY['totp'] WHERE id = $1`, owner)
+	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`
+		INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed, backup_codes_hash, backup_codes_used)
+		VALUES ($1, '\x00', '\x00', 1, TRUE, TRUE, ARRAY['stub']::text[], ARRAY[false]::boolean[])
+	`, owner)
 	require.NoError(t, err)
 	_, err = testdb.AdminDB(t).Exec(`UPDATE server_vanity_invites SET cooldown_until = NOW() - INTERVAL '1 minute' WHERE server_id = $1`, server2ID)
 	require.NoError(t, err)
@@ -310,6 +323,7 @@ func TestVanityInvite_DowngradeGraceAndMFAGate(t *testing.T) {
 func TestVanityInvite_ConcurrentRace(t *testing.T) {
 	ts, h, tiers := newVanityTestEnv(t)
 	owner := testhelpers.CreateUser(t, ts.DB)
+	testdb.RememberActor(t, ts.DB, owner.String())
 	s1 := testhelpers.CreateServer(t, ts.DB, owner)
 	s2 := testhelpers.CreateServer(t, ts.DB, owner)
 	testhelpers.AddServerMember(t, ts.DB, s1, owner)
