@@ -231,10 +231,24 @@ func (s *EntitlementNATSSubscriber) handleRaw(data []byte) {
 			<-s.sem
 			s.wg.Done()
 		}()
-		ctx, cancel := s.eventContext()
-		defer cancel()
-		s.applyEvent(ctx, parsed)
+		s.applyEventWithBudget(parsed)
 	}()
+}
+
+func (s *EntitlementNATSSubscriber) applyEventWithBudget(ev entitlements.ParsedTierChangeEvent) {
+	if s.hub == nil {
+		return
+	}
+	unlock := s.lockUser(ev.UserID)
+	defer unlock()
+	select {
+	case <-s.stopCh:
+		return
+	default:
+	}
+	ctx, cancel := s.eventContext()
+	defer cancel()
+	s.applyEventLocked(ctx, ev)
 }
 
 func (s *EntitlementNATSSubscriber) applyEvent(ctx context.Context, ev entitlements.ParsedTierChangeEvent) {
@@ -243,6 +257,10 @@ func (s *EntitlementNATSSubscriber) applyEvent(ctx context.Context, ev entitleme
 	}
 	unlock := s.lockUser(ev.UserID)
 	defer unlock()
+	s.applyEventLocked(ctx, ev)
+}
+
+func (s *EntitlementNATSSubscriber) applyEventLocked(ctx context.Context, ev entitlements.ParsedTierChangeEvent) {
 	if ev.IsDowngrade {
 		if !s.hub.DisconnectUserContext(ctx, ev.UserID) {
 			s.log.Warn("entitlements: NATS fan-out disconnect enqueue failed", "failure_class", "hub_disconnect_failed")
