@@ -264,6 +264,7 @@ describe('TierChangeEnforcer', () => {
     h.userSocketIndex.add(USER_1, 'sock-1');
 
     await h.enforcer.handleEnvelope(signEnvelope(USER_1, '2', true, h.nowMs));
+    await h.enforcer.flush();
     expect(h.leaveOrder).toEqual(['removeProvisional', 'leave', 'awaitNative', 'awaitNative']);
     expect(h.emitted).toEqual([
       { event: 'force-disconnect', payload: { channelId: ROOM_1, reason: 'access_revoked' } },
@@ -282,12 +283,14 @@ describe('TierChangeEnforcer', () => {
     h.userSocketIndex.add(USER_1, 'sock-1');
 
     await h.enforcer.handleEnvelope(signEnvelope(USER_1, '3', true, h.nowMs));
+    await h.enforcer.flush();
     expect(h.disconnected).toEqual(['sock-1']);
 
     const hErr = createHarness(new Error('control plane down'));
     hErr.admitted.set(ROOM_1, PREMIUM_ENT);
     hErr.userSocketIndex.add(USER_1, 'sock-1');
     await hErr.enforcer.handleEnvelope(signEnvelope(USER_1, '4', false, hErr.nowMs));
+    await hErr.enforcer.flush();
     expect(hErr.disconnected).toEqual(['sock-1']);
 
     const hUpdateErr = createHarness({
@@ -300,6 +303,7 @@ describe('TierChangeEnforcer', () => {
     hUpdateErr.userSocketIndex.add(USER_1, 'sock-1');
     hUpdateErr.roomManager.updateParticipantEntitlement.mockRejectedValueOnce(new Error('worker dead'));
     await hUpdateErr.enforcer.handleEnvelope(signEnvelope(USER_1, '5', false, hUpdateErr.nowMs));
+    await hUpdateErr.enforcer.flush();
     expect(hUpdateErr.disconnected).toEqual(['sock-1']);
   });
 
@@ -314,6 +318,7 @@ describe('TierChangeEnforcer', () => {
     h.userSocketIndex.add(USER_1, 'sock-1');
 
     await h.enforcer.handleEnvelope(signEnvelope(USER_1, '4', false, h.nowMs));
+    await h.enforcer.flush();
     expect(h.disconnected).toEqual([]);
     expect(h.roomManager.updateParticipantEntitlement).toHaveBeenCalledWith(
       ROOM_1,

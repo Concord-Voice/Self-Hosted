@@ -109,6 +109,12 @@ function parseResolveResponse(raw: unknown): ResolvedVoiceEntitlements {
   };
 }
 
+function stripTrailingSlashes(url: string): string {
+  let end = url.length;
+  while (end > 0 && url[end - 1] === '/') end--;
+  return url.slice(0, end);
+}
+
 export class ControlPlaneEntitlementResolver implements EntitlementResolver {
   private readonly url: string;
   private readonly hmacKey: Buffer;
@@ -124,7 +130,7 @@ export class ControlPlaneEntitlementResolver implements EntitlementResolver {
     if (!isCanonicalEnforcementUUID(options.nodeBootId)) {
       throw new Error('ControlPlaneEntitlementResolver requires canonical UUID nodeBootId');
     }
-    const base = options.controlPlaneUrl.replace(/\/+$/, '');
+    const base = stripTrailingSlashes(options.controlPlaneUrl);
     this.url = `${base}${VOICE_ENTITLEMENTS_RESOLVE_PATH}`;
     this.hmacKey = createHmac('sha256', options.jwtSecret)
       .update(VOICE_ENTITLEMENTS_RESOLVE_CONTEXT)

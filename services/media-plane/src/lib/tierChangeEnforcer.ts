@@ -22,6 +22,7 @@ const MAX_CLOCK_SKEW_MS = 30_000;
 const DEFAULT_WATERMARK_MAX_ENTRIES = 100_000;
 const DEFAULT_WATERMARK_TTL_MS = 10 * 60_000;
 const DEFAULT_RECONCILE_CONCURRENCY = 4;
+const MAX_CONCURRENT_ENFORCEMENTS = 32;
 
 export interface ParsedTierChangeEvent {
   userId: string;
@@ -231,6 +232,18 @@ export class InFlightJoinFence {
       token.invalidated = true;
     }
   }
+
+  markInvalidatedAll(): void {
+    for (const tokens of this.active.values()) {
+      for (const token of tokens) {
+        token.invalidated = true;
+      }
+    }
+  }
+
+  getInFlightUserIds(): string[] {
+    return [...this.active.keys()];
+  }
 }
 
 /** Returns true if moving `current` -> `next` reduces any media entitlement cap. */
@@ -270,6 +283,8 @@ export class TierChangeEnforcer {
   private readonly joinFence: InFlightJoinFence;
   private reconcileAbort?: AbortController;
   private closed = false;
+  private inFlightSlots = 0;
+  private readonly slotWaiters: Array<() => void> = [];
 
   constructor(options: TierChangeEnforcerOptions) {
     this.hmacKey = deriveTierChangeHMACKey(options.jwtSecret);
@@ -326,9 +341,21 @@ export class TierChangeEnforcer {
       return;
     }
 
-    await this.enqueueUser(parsed.userId, (signal) =>
+    // Decouple NATS ingestion from slow HTTP resolution/teardown so buffered
+    // events do not exceed MaxClockSkew behind a single slow user.
+    void this.enqueueUser(parsed.userId, (signal) =>
       this.enforceUser(parsed.userId, parsed.isDowngrade, signal)
-    );
+    ).catch((error) => {
+      logger.error('Unhandled tier-change enforcement failure', {
+        userId: parsed.userId,
+        error,
+      });
+    });
+  }
+
+  /** Awaits all currently queued per-user enforcement tasks (useful in tests/shutdown). */
+  async flush(): Promise<void> {
+    await Promise.allSettled([...this.userQueues.values()]);
   }
 
   async reconcileActiveUsers(): Promise<void> {
@@ -337,9 +364,11 @@ export class TierChangeEnforcer {
     const controller = new AbortController();
     this.reconcileAbort = controller;
 
+    this.joinFence.markInvalidatedAll();
     const activeUsers = new Set<string>([
       ...this.roomManager.getAllActiveUserIds(),
       ...this.userSocketIndex.getActiveUserIds(),
+      ...this.joinFence.getInFlightUserIds(),
     ]);
     const queue = [...activeUsers];
     const workerCount = Math.min(this.reconcileConcurrency, queue.length);
@@ -359,6 +388,9 @@ export class TierChangeEnforcer {
   close(): void {
     this.closed = true;
     this.reconcileAbort?.abort();
+    while (this.slotWaiters.length > 0) {
+      this.slotWaiters.shift()?.();
+    }
   }
 
   private isUserRelevantToNode(userId: string): boolean {
@@ -368,6 +400,25 @@ export class TierChangeEnforcer {
       this.userSocketIndex.getSockets(userId).size > 0 ||
       this.joinFence.hasInFlightJoin(userId)
     );
+  }
+
+  private async acquireEnforcementSlot(): Promise<void> {
+    if (this.inFlightSlots < MAX_CONCURRENT_ENFORCEMENTS) {
+      this.inFlightSlots += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.slotWaiters.push(resolve);
+    });
+    this.inFlightSlots += 1;
+  }
+
+  private releaseEnforcementSlot(): void {
+    this.inFlightSlots = Math.max(0, this.inFlightSlots - 1);
+    const next = this.slotWaiters.shift();
+    if (next) {
+      next();
+    }
   }
 
   private enqueueUser(
@@ -380,14 +431,21 @@ export class TierChangeEnforcer {
       .catch(() => undefined)
       .then(async () => {
         if (this.closed || signal?.aborted) return;
-        await task(signal);
+        await this.acquireEnforcementSlot();
+        try {
+          if (this.closed || signal?.aborted) return;
+          await task(signal);
+        } finally {
+          this.releaseEnforcementSlot();
+        }
       });
     this.userQueues.set(userId, next);
-    void next.finally(() => {
+    const cleanup = () => {
       if (this.userQueues.get(userId) === next) {
         this.userQueues.delete(userId);
       }
-    });
+    };
+    next.then(cleanup, cleanup);
     return next;
   }
 

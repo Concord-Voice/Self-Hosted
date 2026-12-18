@@ -33,6 +33,7 @@ belongs in it, and write it if the section has none. Do not edit the
 ### Added
 
 - **Billing & Entitlements:** Added monotonic `users.entitlement_version` tracking (migration `000237`), HMAC-authenticated cross-replica `entitlements.tier_changed` NATS fan-out (`OnTierChangeVersioned` and control-plane subscriber with local fallback), post-commit expiry sweep notifications, and `POST /api/v1/internal/voice/entitlements/resolve` for fresh media-plane entitlement resolution.
+- **Voice:** Added active media-plane voice session entitlement enforcement over NATS (`entitlements.tier_changed` + `ControlPlaneEntitlementResolver`) with fail-closed `access_revoked` eviction on downgrades, in-place cap upgrades, `InFlightJoinFence` join-race protection, and NATS recovery reconciliation.
 
 ## [0.5.0] - 2026-12-17
 

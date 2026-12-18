@@ -1322,6 +1322,80 @@ function captureUserSocketsForEviction(
   return [...bySocketId.values()];
 }
 
+async function evictUserRoomSessions(
+  roomManager: UserSessionsEvictionRoomManager,
+  userId: string,
+  provisional: ReadonlyArray<{ roomId: string; socketId: string; sessionGeneration?: string }>,
+  admitted: ReadonlyArray<{ roomId: string; socketId: string; sessionGeneration?: string }>
+): Promise<number> {
+  let evictedRooms = 0;
+  for (const s of provisional) {
+    if (
+      await roomManager.removeProvisionalParticipantForEnforcement(
+        s.roomId,
+        userId,
+        s.socketId,
+        s.sessionGeneration
+      )
+    ) {
+      evictedRooms++;
+    }
+  }
+  for (const s of admitted) {
+    if (
+      await roomManager.leaveRoomIfSocketOwned(
+        s.roomId,
+        userId,
+        s.socketId,
+        s.sessionGeneration,
+        'forced'
+      )
+    ) {
+      evictedRooms++;
+    }
+  }
+  for (const s of [...provisional, ...admitted]) {
+    try {
+      await roomManager.awaitNativeTermination(s.roomId, userId, s.socketId, s.sessionGeneration);
+    } catch (error) {
+      logger.error('awaitNativeTermination failed during user session eviction', {
+        userId,
+        roomId: s.roomId,
+        socketId: s.socketId,
+        error,
+      });
+    }
+  }
+  return evictedRooms;
+}
+
+function disconnectCapturedUserSockets(
+  io: ForceDisconnectIO,
+  userId: string,
+  capturedSockets: ReadonlyArray<CapturedForceDisconnectSocket & { socketId: string }>
+): number {
+  let disconnectedSockets = 0;
+  for (const captured of capturedSockets) {
+    if (!matchesCapturedSocket(io, captured.socketId, captured)) continue;
+    const socket = captured.socket;
+    if (!socket) continue;
+    const roomId = typeof captured.roomId === 'string' ? captured.roomId : '';
+    try {
+      if (socket.data) socket.data.forcedDisconnect = true;
+      socket.emit('force-disconnect', { channelId: roomId, reason: 'access_revoked' });
+      socket.disconnect(true);
+      disconnectedSockets++;
+    } catch (error) {
+      logger.error('Failed to force-disconnect user socket', {
+        userId,
+        socketId: captured.socketId,
+        error,
+      });
+    }
+  }
+  return disconnectedSockets;
+}
+
 /**
  * Fail-closed eviction of all active/provisional room sessions and connected
  * sockets belonging to `userId` (used on mid-call entitlement downgrade or
@@ -1346,57 +1420,12 @@ export async function forceDisconnectUserSessions(
   );
   markCapturedSocketsForced(capturedSockets);
 
-  let evictedRooms = 0;
-  for (const s of provisional) {
-    const removed = await roomManager.removeProvisionalParticipantForEnforcement(
-      s.roomId,
-      userId,
-      s.socketId,
-      s.sessionGeneration
-    );
-    if (removed) evictedRooms++;
-  }
-  for (const s of admitted) {
-    const left = await roomManager.leaveRoomIfSocketOwned(
-      s.roomId,
-      userId,
-      s.socketId,
-      s.sessionGeneration,
-      'forced'
-    );
-    if (left) evictedRooms++;
-  }
-  for (const s of [...provisional, ...admitted]) {
-    try {
-      await roomManager.awaitNativeTermination(s.roomId, userId, s.socketId, s.sessionGeneration);
-    } catch (error) {
-      logger.error('awaitNativeTermination failed during user session eviction', {
-        userId,
-        roomId: s.roomId,
-        socketId: s.socketId,
-        error,
-      });
-    }
-  }
-
-  let disconnectedSockets = 0;
-  for (const captured of capturedSockets) {
-    if (!matchesCapturedSocket(io, captured.socketId, captured)) continue;
-    const socket = captured.socket;
-    if (!socket) continue;
-    const roomId = typeof captured.roomId === 'string' ? captured.roomId : '';
-    try {
-      if (socket.data) socket.data.forcedDisconnect = true;
-      socket.emit('force-disconnect', { channelId: roomId, reason: 'access_revoked' });
-      socket.disconnect(true);
-      disconnectedSockets++;
-    } catch (error) {
-      logger.error('Failed to force-disconnect user socket', {
-        userId,
-        socketId: captured.socketId,
-        error,
-      });
-    }
+  let evictedRooms: number;
+  let disconnectedSockets: number;
+  try {
+    evictedRooms = await evictUserRoomSessions(roomManager, userId, provisional, admitted);
+  } finally {
+    disconnectedSockets = disconnectCapturedUserSockets(io, userId, capturedSockets);
   }
 
   if (evictedRooms > 0 || disconnectedSockets > 0) {
