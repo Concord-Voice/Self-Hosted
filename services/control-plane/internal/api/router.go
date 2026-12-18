@@ -2117,16 +2117,13 @@ func NewRouter(
 				directoryHandler.SearchServers,
 			)
 			adminDirectory := protected.Group("/admin/directory")
-			adminDirectory.Use(directoryHandler.AdminGate())
+			adminDirectory.Use(
+				middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
+				directoryHandler.AdminGate(),
+			)
 			{
-				adminDirectory.POST("/servers/:id/delist",
-					middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
-					directoryHandler.AdminDelistServer,
-				)
-				adminDirectory.POST("/servers/:id/reinstate",
-					middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
-					directoryHandler.AdminReinstateServer,
-				)
+				adminDirectory.POST("/servers/:id/delist", directoryHandler.AdminDelistServer)
+				adminDirectory.POST("/servers/:id/reinstate", directoryHandler.AdminReinstateServer)
 			}
 
 			// MFA management routes (authenticated)
