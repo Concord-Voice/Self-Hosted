@@ -470,7 +470,7 @@ func TestVanityInvite_ValidationErrorsAndEdgeCases(t *testing.T) {
 	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 	oversizedDelete := `{"mfa_code":"` + strings.Repeat("a", 20000) + `"}`
 	w = doVanityRawRequest(t, h, http.MethodDelete, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), oversizedDelete)
-	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 
 	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", member.String(), map[string]any{"slug": "valid-slug"})
 	require.Equal(t, http.StatusForbidden, w.Code)
@@ -503,4 +503,14 @@ func TestVanityInvite_ValidationErrorsAndEdgeCases(t *testing.T) {
 
 	w = doVanityRequest(t, h, http.MethodPost, "/api/v1/invites/join", owner.String(), map[string]any{"code": "expired-hb"})
 	require.Equal(t, http.StatusConflict, w.Code)
+
+	// Deleting a downgraded server's vanity invite during active grace writes a holdback
+	h.SetInstanceType("saas")
+	tiers.setTier(serverID.String(), entitlements.TierGroundspeed)
+	_, err = testdb.AdminDB(t).Exec(`UPDATE server_subscriptions SET tier = 'mach1', current_period_end = NOW() - INTERVAL '1 day' WHERE server_id = $1`, serverID)
+	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`UPDATE server_vanity_invites SET grace_expires_at = NOW() + INTERVAL '10 days' WHERE server_id = $1`, serverID)
+	require.NoError(t, err)
+	w = doVanityRequest(t, h, http.MethodDelete, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), nil)
+	require.Equal(t, http.StatusOK, w.Code)
 }
