@@ -35,12 +35,12 @@ func TestGetUnifiedKeys_HiddenChannelMatchesUnknownContext(t *testing.T) {
 
 	// Both members hold a key while they still have VIEW, so the VIEW gate is the
 	// only thing that can explain a difference from an unknown context.
-	dist := ts.DoRequest("POST", pathE2EEKeys+channelID, map[string]interface{}{
+	dist := ts.DoRequest("POST", pathE2EEKeys+channelID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			denied.ID:  testhelpers.ValidCiphertext(),
 			allowed.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, dist.Code, dist.Body.String())
 	denyViewForUser(t, ts, serverID, channelID, denied.ID)
 
@@ -152,12 +152,12 @@ func TestDistributeChannelKeys_PlantedDeniedRequesterSkipped(t *testing.T) {
 	plantPendingRequest(t, ts, channelID, denied.ID)
 	plantPendingRequest(t, ts, channelID, allowed.ID)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			denied.ID:  testhelpers.ValidCiphertext(),
 			allowed.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 	assert.Equal(t, 0, rowCount(t, ts,

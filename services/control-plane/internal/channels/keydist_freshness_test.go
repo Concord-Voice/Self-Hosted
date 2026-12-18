@@ -20,12 +20,30 @@ import (
 
 const jsonWrappedKeyVersions = "wrapped_key_versions"
 
-func distributePost(ts *testhelpers.TestServer, token, contextID string, wrapped map[string]string, versions map[string]int) *httptest.ResponseRecorder {
-	body := map[string]interface{}{"wrapped_keys": wrapped}
-	if versions != nil {
-		body[jsonWrappedKeyVersions] = versions
+// distributePost posts wrapped to the unified distribution route. A nil
+// versions sends the map a well-formed client sends (each recipient's current
+// public-key version); a test that means to send an incomplete map builds its
+// own body.
+func distributePost(t *testing.T, ts *testhelpers.TestServer, token, contextID string, wrapped map[string]string, versions map[string]int) *httptest.ResponseRecorder {
+	t.Helper()
+	if versions == nil {
+		versions = ts.WrappedKeyVersions(t, wrapped)
 	}
+	body := map[string]interface{}{"wrapped_keys": wrapped, jsonWrappedKeyVersions: versions}
 	return ts.DoRequest("POST", pathE2EEKeys+contextID, body, testhelpers.AuthHeaders(token))
+}
+
+// waitUntilBlockedBy waits until some backend is waiting on a lock the
+// backend blockerPID holds, so a test proves a request reached its lock wait
+// instead of sleeping and hoping.
+func waitUntilBlockedBy(t *testing.T, ts *testhelpers.TestServer, blockerPID int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var n int
+		err := ts.DB.QueryRow(`SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))`, blockerPID).Scan(&n)
+		return err == nil && n > 0
+	}, 5*time.Second, 10*time.Millisecond, "the request must reach and wait on the held lock")
 }
 
 func setRecipientPublicKeyVersion(t *testing.T, ts *testhelpers.TestServer, userID string, version int) {
@@ -52,7 +70,7 @@ func TestDistributeChannelKeys_StaleRecipient_SkippedAndEnqueued(t *testing.T) {
 	// Recipient's current public key is v6 (rotated); distributor wrapped against v5.
 	setRecipientPublicKeyVersion(t, ts, member.ID, 6)
 
-	w := distributePost(ts, owner.AccessToken, channelID,
+	w := distributePost(t, ts, owner.AccessToken, channelID,
 		map[string]string{member.ID: testhelpers.ValidCiphertext()},
 		map[string]int{member.ID: 5})
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -75,7 +93,7 @@ func TestDistributeChannelKeys_CanonicalizesRecipientVersionKeys(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 	setRecipientPublicKeyVersion(t, ts, member.ID, 6)
 
-	w := distributePost(ts, owner.AccessToken, channelID,
+	w := distributePost(t, ts, owner.AccessToken, channelID,
 		map[string]string{strings.ToUpper(member.ID): testhelpers.ValidCiphertext()},
 		map[string]int{member.ID: 5})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -91,7 +109,7 @@ func TestDistributeChannelKeys_FreshRecipient_Delivered(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 	setRecipientPublicKeyVersion(t, ts, member.ID, 5)
 
-	w := distributePost(ts, owner.AccessToken, channelID,
+	w := distributePost(t, ts, owner.AccessToken, channelID,
 		map[string]string{member.ID: testhelpers.ValidCiphertext()},
 		map[string]int{member.ID: 5})
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -104,19 +122,28 @@ func TestDistributeChannelKeys_FreshRecipient_Delivered(t *testing.T) {
 		"no self-heal for a fresh recipient")
 }
 
-func TestDistributeChannelKeys_NoVersion_FailOpen(t *testing.T) {
+// A wrap without a version used to skip the freshness guard and be stored
+// whatever the recipient's current key. It is now refused before anything is
+// written.
+func TestDistributeChannelKeys_NoVersion_Refused(t *testing.T) {
 	ts, owner, serverID, channelID := setupEncryptedChannel(t)
 	member := ts.CreateTestUser(t, "failopenchan")
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
-	setRecipientPublicKeyVersion(t, ts, member.ID, 6) // rotated, but distributor omits versions
+	setRecipientPublicKeyVersion(t, ts, member.ID, 6) // rotated, and the distributor omits versions
 
-	w := distributePost(ts, owner.AccessToken, channelID,
-		map[string]string{member.ID: testhelpers.ValidCiphertext()}, nil)
-	assert.Equal(t, http.StatusOK, w.Code)
+	w := ts.DoRequest("POST", pathE2EEKeys+channelID, map[string]interface{}{
+		"wrapped_keys": map[string]string{member.ID: testhelpers.ValidCiphertext()},
+	}, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.JSONEq(t, `{"error":"Wrapped key versions must match wrapped keys","code":"wrapped_key_versions_invalid","reason":"missing"}`,
+		w.Body.String())
 
-	assert.Equal(t, 1, rowCount(t, ts,
+	assert.Equal(t, 0, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`, channelID, member.ID),
-		"old client (no version) falls open to the legacy insert")
+		"an unversioned wrap is not stored")
+	assert.Equal(t, 0, rowCount(t, ts,
+		`SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1 AND user_id = $2`, channelID, member.ID),
+		"a refused request enqueues nothing")
 }
 
 // --- DM path ---
@@ -129,7 +156,7 @@ func TestDistributeDMKeys_StaleRecipient_SkippedAndEnqueued(t *testing.T) {
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 	setRecipientPublicKeyVersion(t, ts, user2.ID, 6) // recipient rotated
 
-	w := distributePost(ts, user1.AccessToken, convID,
+	w := distributePost(t, ts, user1.AccessToken, convID,
 		map[string]string{user2.ID: testhelpers.ValidCiphertext()},
 		map[string]int{user2.ID: 5})
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -165,6 +192,8 @@ func TestDistributeChannelKeys_ConcurrentReset_ForShareSerializes(t *testing.T) 
 	resetTx, err := ts.DB.Begin()
 	require.NoError(t, err)
 	defer func() { _ = resetTx.Rollback() }()
+	var resetPID int
+	require.NoError(t, resetTx.QueryRow(`SELECT pg_backend_pid()`).Scan(&resetPID))
 	_, err = resetTx.Exec(
 		`SELECT key_version FROM public_keys WHERE user_id = $1 ORDER BY key_version DESC LIMIT 1 FOR NO KEY UPDATE`,
 		member.ID)
@@ -176,16 +205,17 @@ func TestDistributeChannelKeys_ConcurrentReset_ForShareSerializes(t *testing.T) 
 	// freshness read must block on the reset's lock.
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		done <- distributePost(ts, owner.AccessToken, channelID,
+		done <- distributePost(t, ts, owner.AccessToken, channelID,
 			map[string]string{member.ID: testhelpers.ValidCiphertext()},
 			map[string]int{member.ID: 5})
 	}()
 
+	// Expected: the distribution is blocked on the FOR SHARE read.
+	waitUntilBlockedBy(t, ts, resetPID)
 	select {
 	case <-done:
 		t.Fatal("distribution completed without blocking on the reset lock — FOR SHARE is not serializing")
-	case <-time.After(750 * time.Millisecond):
-		// Expected: the distribution is blocked on the FOR SHARE read.
+	default:
 	}
 
 	// Release the reset (v6 now committed, lock dropped).
@@ -211,8 +241,7 @@ func TestDistributeChannelKeys_ConcurrentReset_ForShareSerializes(t *testing.T) 
 // TestCreateChannel_StaleInitialMember_SkippedAndEnqueued proves CreateChannel's
 // initial-member key wrap (storeWrappedKeys) is guarded identically to the
 // distribution path: a member wrapped against a superseded public-key version is
-// skipped and self-heal-enqueued, while a member with no supplied version falls
-// open to the legacy insert.
+// skipped and self-heal-enqueued, while a fresh member is stored.
 func TestCreateChannel_StaleInitialMember_SkippedAndEnqueued(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	owner := ts.CreateTestUser(t, "createchanowner2")
@@ -229,7 +258,7 @@ func TestCreateChannel_StaleInitialMember_SkippedAndEnqueued(t *testing.T) {
 			owner.ID:  testhelpers.ValidCiphertext(),
 			member.ID: testhelpers.ValidCiphertext(),
 		},
-		"wrapped_key_versions": map[string]int{member.ID: 5}, // wrapped against the OLD v5
+		"wrapped_key_versions": map[string]int{owner.ID: 1, member.ID: 5}, // member wrapped against the OLD v5
 	}, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusCreated, w.Code)
 
@@ -245,8 +274,19 @@ func TestCreateChannel_StaleInitialMember_SkippedAndEnqueued(t *testing.T) {
 		"stale initial member must be self-heal-enqueued")
 	assert.Equal(t, 1, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`, channelID, owner.ID),
-		"creator (no version supplied) falls open to the legacy insert")
+		"the fresh creator wrap is stored")
 	assert.Equal(t, 1, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_initial_key_distributions WHERE channel_id = $1`, channelID),
 		"a stale persisted wrap must retain the creator fence")
+}
+
+// versionsAt maps every id to version, for a batch whose recipients need no
+// database read (strangers the route never admits, or users seeded at one
+// known version).
+func versionsAt(version int, ids ...string) map[string]int {
+	versions := make(map[string]int, len(ids))
+	for _, id := range ids {
+		versions[id] = version
+	}
+	return versions
 }
