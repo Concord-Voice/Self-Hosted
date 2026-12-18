@@ -26,7 +26,11 @@ func TestCheckDirectoryName_Tier1SlursLeetHomoglyphAndProximity(t *testing.T) {
 	blocked := []string{
 		"fuck",
 		"fuck!",
+		"f u c k us",
+		"to f a g us",
 		"FUUUUCK",
+		"nigggger",
+		"faggggot",
 		"f.u.c.k",
 		"f u c k",
 		"shit!",
@@ -167,6 +171,12 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Sweetwater Musicians",
 		"Fishing Club",
 		"Hooked on Books",
+		"Basement Gamers",
+		"Comic Con",
+		"Night City",
+		"K-Pop Music",
+		"Bob's Burgers",
+		"Chiller Lounge",
 	}
 	for _, name := range allowedNames {
 		require.NoError(t, contentfilter.CheckDirectoryName(name), "benign name %q must not false-positive", name)
@@ -180,6 +190,7 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Welcome! We support new players and verify speedruns.",
 		"Classic Helldivers 2 cockpit pilots & Scunthorpe united!",
 		"Domination & Inferno CS2 Server with 3D Rigger Community.",
+		"Hanging out in the basement playing retro games!",
 		"Community hosted on Concord where players share clips, art, music, and weekly tournament schedules for our team.",
 	}
 	for _, desc := range allowedDescriptions {
@@ -191,6 +202,7 @@ func TestCheckDirectoryDescription_BlockedCases(t *testing.T) {
 	disallowed := []string{
 		"Welcome to our n1gg3r hangout",
 		"Join f u c k club today",
+		"Join f u c k us today",
 		"Best h1tl3r memes",
 		"b1tch please join us",
 	}
@@ -216,6 +228,9 @@ func TestCheckDirectoryKeyword(t *testing.T) {
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Elden Ring"))
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Nightwatch"))
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Helldivers 2"))
+	require.NoError(t, contentfilter.CheckDirectoryKeyword("Basement Gamers"))
+
+	assertCode(t, contentfilter.CheckDirectoryKeyword("f u c k us"), contentfilter.CodeDirectoryDisallowed, "f u c k us")
 
 	assertCode(t, contentfilter.CheckDirectoryKeyword("STAFF"), contentfilter.CodeDirectoryReserved, "STAFF")
 	assertCode(t, contentfilter.CheckDirectoryKeyword("\u0391dmin"), contentfilter.CodeDirectoryReserved, "\u0391dmin")

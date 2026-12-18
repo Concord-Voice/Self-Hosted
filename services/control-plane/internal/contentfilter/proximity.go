@@ -180,31 +180,45 @@ func buildTokenGroup(word string) tokenGroup {
 }
 
 // extractShortTokenRuns joins contiguous runs of >= 3 whitespace-separated
-// tokens whose compact length is 1-2 chars (e.g. "f u c k" -> "fuck") without
-// joining unrelated multi-char prose words across spaces.
+// tokens whose compact length is 1-2 chars (e.g. "f u c k" -> "fuck"),
+// including bounded contiguous subranges so adjacent short words ("f u c k us")
+// do not mask a prohibited sequence.
 func extractShortTokenRuns(groups []tokenGroup) []string {
 	var runs []string
-	var b strings.Builder
-	runCount := 0
+	var buf []string
 
 	flush := func() {
-		if runCount >= 3 && b.Len() > 0 {
-			runs = append(runs, b.String())
+		if len(buf) >= 3 {
+			runs = append(runs, emitShortRunSubranges(buf)...)
 		}
-		b.Reset()
-		runCount = 0
+		buf = buf[:0]
 	}
 
 	for _, g := range groups {
 		if len(g.compact) >= 1 && len(g.compact) <= 2 {
-			b.WriteString(g.compact)
-			runCount++
+			buf = append(buf, g.compact)
 			continue
 		}
 		flush()
 	}
 	flush()
 	return runs
+}
+
+func emitShortRunSubranges(tokens []string) []string {
+	const maxWindowTokens = 12
+	var out []string
+	for start := 0; start <= len(tokens)-3; start++ {
+		var b strings.Builder
+		limit := min(len(tokens), start+maxWindowTokens)
+		for end := start; end < limit; end++ {
+			b.WriteString(tokens[end])
+			if end-start+1 >= 3 {
+				out = append(out, b.String())
+			}
+		}
+	}
+	return out
 }
 
 // foldLeet applies single-character leet/lookalike folding plus common
@@ -236,6 +250,55 @@ func foldDigraph(a, b byte) (byte, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// collapseStretched collapses runs of >= 3 consecutive identical bytes down
+// to maxRun (1 or 2), leaving 1- and 2-byte runs untouched (e.g. "fuuuuck" ->
+// "fuck" with maxRun=1; "nigggger" -> "nigger" with maxRun=2).
+func collapseStretched(s string, maxRun int) string {
+	if len(s) <= 2 || maxRun < 1 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	var prev byte
+	run := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i > 0 && c == prev {
+			run++
+		} else {
+			prev = c
+			run = 1
+		}
+		if run <= 2 || run <= maxRun {
+			b.WriteByte(c)
+			continue
+		}
+	}
+	// When collapsing a >=3 run to maxRun == 1, rewind the 2nd byte written above.
+	if maxRun == 1 {
+		return collapseThreePlusToOne(s)
+	}
+	return b.String()
+}
+
+func collapseThreePlusToOne(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for i < len(s) {
+		j := i + 1
+		for j < len(s) && s[j] == s[i] {
+			j++
+		}
+		b.WriteByte(s[i])
+		if j-i == 2 {
+			b.WriteByte(s[i])
+		}
+		i = j
+	}
+	return b.String()
 }
 
 // collapseRepeats collapses consecutive identical bytes (e.g. "fuuuuck" -> "fuck").

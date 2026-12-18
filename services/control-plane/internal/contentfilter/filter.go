@@ -90,6 +90,10 @@ var benignMaskWords = []string{
 	"racist", "antiracist", "jigger", "tigger", "nagger",
 	"whiskys", "blueskys",
 	"fishing", "hooked", "booked", "cooked", "looked",
+	"basement", "basements", "casement", "casements",
+	"easement", "easements", "endorsement", "endorsements",
+	"advertisement", "advertisements",
+	"chiller", "chillers", "chilling", "staff",
 }
 
 var benignBrandWords = []string{
@@ -107,7 +111,6 @@ var (
 	severeProximityRoots  []string
 	collapsedSevereRoots  map[string]struct{}
 	profanityExactSet     map[string]struct{}
-	collapsedProfanitySet map[string]struct{}
 )
 
 func init() {
@@ -213,17 +216,12 @@ func initSevereWordlists() {
 func initProfanityWordlists() {
 	exactList := loadWordList("wordlists/profanity_exact.txt")
 	profanityExactSet = make(map[string]struct{}, len(exactList)*2)
-	collapsedProfanitySet = make(map[string]struct{}, len(exactList))
 	for _, w := range exactList {
 		profanityExactSet[w] = struct{}{}
 		if isAllDigits(w) {
 			continue
 		}
-		fw := foldLeet(w)
-		profanityExactSet[fw] = struct{}{}
-		if c := collapseRepeats(fw); len(c) >= 3 {
-			collapsedProfanitySet[c] = struct{}{}
-		}
+		profanityExactSet[foldLeet(w)] = struct{}{}
 	}
 }
 
@@ -358,7 +356,10 @@ func tokenInProfanity(tok string) bool {
 	if _, ok := profanityExactSet[leet]; ok {
 		return true
 	}
-	_, ok := collapsedProfanitySet[collapseRepeats(leet)]
+	if _, ok := profanityExactSet[collapseStretched(leet, 1)]; ok {
+		return true
+	}
+	_, ok := profanityExactSet[collapseStretched(leet, 2)]
 	return ok
 }
 
