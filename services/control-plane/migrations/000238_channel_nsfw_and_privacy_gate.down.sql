@@ -9,7 +9,7 @@ BEGIN
         WHERE table_schema = current_schema() AND table_name = 'privacy_settings' AND column_name = 'nsfw_access_enabled'
     ) THEN
         IF EXISTS (SELECT 1 FROM privacy_settings WHERE nsfw_access_enabled = TRUE) THEN
-            RAISE EXCEPTION 'cannot roll back 000237_channel_nsfw_and_privacy_gate: privacy_settings.nsfw_access_enabled contains enabled rows'
+            RAISE EXCEPTION 'cannot roll back 000238_channel_nsfw_and_privacy_gate: privacy_settings.nsfw_access_enabled contains enabled rows'
                 USING ERRCODE = 'restrict_violation';
         END IF;
     END IF;
@@ -18,7 +18,7 @@ BEGIN
         WHERE table_schema = current_schema() AND table_name = 'channels' AND column_name = 'is_nsfw'
     ) THEN
         IF EXISTS (SELECT 1 FROM channels WHERE is_nsfw = TRUE) THEN
-            RAISE EXCEPTION 'cannot roll back 000237_channel_nsfw_and_privacy_gate: channels.is_nsfw contains enabled rows'
+            RAISE EXCEPTION 'cannot roll back 000238_channel_nsfw_and_privacy_gate: channels.is_nsfw contains enabled rows'
                 USING ERRCODE = 'restrict_violation';
         END IF;
     END IF;

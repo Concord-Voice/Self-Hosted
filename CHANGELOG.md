@@ -34,7 +34,8 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Added
 
-- **Channels & Safety:** Added per-channel `is_nsfw` flagging (synced to linked voice text channels), the account-level `nsfw_access_enabled` privacy opt-in gated fail-closed on 18+ age verification (`valid_age AND nsfw_auth`), server-enforced `403 nsfw_access_required` guards across NSFW channel messages, reactions, pins, attachments, and voice joins, and the 1/3 server NSFW channel ratio helper (`migrations 000237`–`000238`) ([#718](https://github.com/Concord-Voice/Self-Hosted/issues/718)).
+- **Channels & Safety:** Added per-channel `is_nsfw` flagging (synced to linked voice text channels), the account-level `nsfw_access_enabled` privacy opt-in gated fail-closed on 18+ age verification (`valid_age AND nsfw_auth`), server-enforced `403 nsfw_access_required` guards across NSFW channel messages, reactions, pins, attachments, and voice joins, and the 1/3 server NSFW channel ratio helper (`migrations 000238`–`000239`) ([#718](https://github.com/Concord-Voice/Self-Hosted/issues/718)).
+- **Billing & Entitlements:** Added monotonic `users.entitlement_version` tracking (migration `000237`), HMAC-authenticated cross-replica `entitlements.tier_changed` NATS fan-out (`OnTierChangeVersioned` and control-plane subscriber with local fallback), post-commit expiry sweep notifications, and `POST /api/v1/internal/voice/entitlements/resolve` for fresh media-plane entitlement resolution.
 
 ## [0.5.0] - 2026-12-17
 

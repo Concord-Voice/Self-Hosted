@@ -11,7 +11,7 @@
 Concord has cryptographic 18+ age verification (`age_verification_records.nsfw_auth`), but channels have no `is_nsfw` flag, the account-level NSFW Access toggle is not persisted or enforced server-side, and there is no transactional 1/3 NSFW channel ratio evaluator for Airspace directory listings (`#719`).
 
 This design adds:
-1. `channels.is_nsfw` and `privacy_settings.nsfw_access_enabled` (`000237` + `000238`).
+1. `channels.is_nsfw` and `privacy_settings.nsfw_access_enabled` (`000238` + `000239`).
 2. Fail-closed `age.HasNSFWEligibility` and `age.CanAccessNSFW` helpers.
 3. Server-side `PATCH /api/v1/users/me/privacy` enforcement (`403 nsfw_age_verification_required`).
 4. Channel CRUD + voice-linked text channel inheritance/sync + transactional 1/3 ratio evaluator (`ShouldAutoTagNSFW`) + `NSFWRatioChangeHook`.
@@ -21,12 +21,12 @@ This design adds:
 
 ## 2. Schema & Migration Design
 
-- **`000237_channel_nsfw_and_privacy_gate.up.sql`** (`SET LOCAL lock_timeout = '3s'`):
+- **`000238_channel_nsfw_and_privacy_gate.up.sql`** (`SET LOCAL lock_timeout = '3s'`):
   - `privacy_settings.nsfw_access_enabled BOOLEAN NOT NULL DEFAULT FALSE`
   - `channels.is_nsfw BOOLEAN NOT NULL DEFAULT FALSE`
-- **`000237_channel_nsfw_and_privacy_gate.down.sql`** (guarded down):
+- **`000238_channel_nsfw_and_privacy_gate.down.sql`** (guarded down):
   - `LOCK TABLE privacy_settings, channels IN ACCESS EXCLUSIVE MODE` before checking for any `TRUE` rows; raises `restrict_violation` if any exist.
-- **`000238_channels_top_level_idx.{up,down}.sql`** (single-statement `CONCURRENTLY`):
+- **`000239_channels_top_level_idx.{up,down}.sql`** (single-statement `CONCURRENTLY`):
   - `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_channels_server_top_level ON channels (server_id) WHERE linked_voice_channel_id IS NULL;`
 
 ---

@@ -11,21 +11,21 @@ import (
 )
 
 const (
-	migration000237PrivacyRefusal = "cannot roll back 000237_channel_nsfw_and_privacy_gate: privacy_settings.nsfw_access_enabled contains enabled rows"
-	migration000237ChannelRefusal = "cannot roll back 000237_channel_nsfw_and_privacy_gate: channels.is_nsfw contains enabled rows"
+	migration000238PrivacyRefusal = "cannot roll back 000238_channel_nsfw_and_privacy_gate: privacy_settings.nsfw_access_enabled contains enabled rows"
+	migration000238ChannelRefusal = "cannot roll back 000238_channel_nsfw_and_privacy_gate: channels.is_nsfw contains enabled rows"
 )
 
-func migration000237UpSQL(t *testing.T) string {
+func migration000238UpSQL(t *testing.T) string {
 	t.Helper()
-	return migrationReadFile(t, "../../migrations/000237_channel_nsfw_and_privacy_gate.up.sql")
+	return migrationReadFile(t, "../../migrations/000238_channel_nsfw_and_privacy_gate.up.sql")
 }
 
-func migration000237DownSQL(t *testing.T) string {
+func migration000238DownSQL(t *testing.T) string {
 	t.Helper()
-	return migrationReadFile(t, "../../migrations/000237_channel_nsfw_and_privacy_gate.down.sql")
+	return migrationReadFile(t, "../../migrations/000238_channel_nsfw_and_privacy_gate.down.sql")
 }
 
-func migration000237ColumnPresent(t *testing.T, tx *sql.Tx, table, column string) bool {
+func migration000238ColumnPresent(t *testing.T, tx *sql.Tx, table, column string) bool {
 	t.Helper()
 	var exists bool
 	err := tx.QueryRow(
@@ -42,18 +42,18 @@ func migration000237ColumnPresent(t *testing.T, tx *sql.Tx, table, column string
 	return exists
 }
 
-func TestMigration000237_UpDownSymmetry(t *testing.T) {
+func TestMigration000238_UpDownSymmetry(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
-	up := migration000237UpSQL(t)
-	down := migration000237DownSQL(t)
+	up := migration000238UpSQL(t)
+	down := migration000238DownSQL(t)
 
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
 
-	require.True(t, migration000237ColumnPresent(t, tx, "channels", "is_nsfw"))
-	require.True(t, migration000237ColumnPresent(t, tx, "privacy_settings", "nsfw_access_enabled"))
+	require.True(t, migration000238ColumnPresent(t, tx, "channels", "is_nsfw"))
+	require.True(t, migration000238ColumnPresent(t, tx, "privacy_settings", "nsfw_access_enabled"))
 
 	var dataType, isNullable, colDefault string
 	require.NoError(t, tx.QueryRow(
@@ -83,8 +83,8 @@ func TestMigration000237_UpDownSymmetry(t *testing.T) {
 
 	_, err = tx.Exec(down)
 	require.NoError(t, err, "down migration must succeed when no rows have enabled flags")
-	assert.False(t, migration000237ColumnPresent(t, tx, "channels", "is_nsfw"))
-	assert.False(t, migration000237ColumnPresent(t, tx, "privacy_settings", "nsfw_access_enabled"))
+	assert.False(t, migration000238ColumnPresent(t, tx, "channels", "is_nsfw"))
+	assert.False(t, migration000238ColumnPresent(t, tx, "privacy_settings", "nsfw_access_enabled"))
 
 	// Idempotent second down must succeed cleanly.
 	_, err = tx.Exec(down)
@@ -96,10 +96,10 @@ func TestMigration000237_UpDownSymmetry(t *testing.T) {
 	assert.Equal(t, beforePrivacy, migrationSchemaSnapshot(t, tx, "privacy_settings"))
 }
 
-func TestMigration000237_DownGuardsRestrictViolation(t *testing.T) {
+func TestMigration000238_DownGuardsRestrictViolation(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
-	down := migration000237DownSQL(t)
+	down := migration000238DownSQL(t)
 
 	owner := testhelpers.CreateUser(t, db)
 	serverID := testhelpers.CreateServer(t, db, owner)
@@ -117,7 +117,7 @@ func TestMigration000237_DownGuardsRestrictViolation(t *testing.T) {
 
 		_, err = tx.Exec(down)
 		migrationRequirePQError(t, err, "23001", "")
-		assert.Contains(t, err.Error(), migration000237PrivacyRefusal)
+		assert.Contains(t, err.Error(), migration000238PrivacyRefusal)
 	})
 
 	t.Run("refuses when channels.is_nsfw is TRUE", func(t *testing.T) {
@@ -134,7 +134,7 @@ func TestMigration000237_DownGuardsRestrictViolation(t *testing.T) {
 
 		_, err = tx.Exec(down)
 		migrationRequirePQError(t, err, "23001", "")
-		assert.Contains(t, err.Error(), migration000237ChannelRefusal)
+		assert.Contains(t, err.Error(), migration000238ChannelRefusal)
 	})
 
 	t.Run("succeeds when privacy_settings and channels rows have FALSE flags", func(t *testing.T) {
@@ -156,8 +156,8 @@ func TestMigration000237_DownGuardsRestrictViolation(t *testing.T) {
 
 		_, err = tx.Exec(down)
 		require.NoError(t, err)
-		assert.False(t, migration000237ColumnPresent(t, tx, "privacy_settings", "nsfw_access_enabled"))
-		assert.False(t, migration000237ColumnPresent(t, tx, "channels", "is_nsfw"))
+		assert.False(t, migration000238ColumnPresent(t, tx, "privacy_settings", "nsfw_access_enabled"))
+		assert.False(t, migration000238ColumnPresent(t, tx, "channels", "is_nsfw"))
 	})
 
 	t.Run("checks privacy_settings under ACCESS EXCLUSIVE lock", func(t *testing.T) {
@@ -165,7 +165,7 @@ func TestMigration000237_DownGuardsRestrictViolation(t *testing.T) {
 		t.Cleanup(func() {
 			_, _ = db.Exec(`DELETE FROM privacy_settings WHERE user_id = $1`, lockedUser)
 		})
-		migrationRequireGuardRunsUnderLock(t, db, down, "privacy_settings", migration000237PrivacyRefusal,
+		migrationRequireGuardRunsUnderLock(t, db, down, "privacy_settings", migration000238PrivacyRefusal,
 			func(tx *sql.Tx) error {
 				_, err := tx.Exec(
 					`INSERT INTO privacy_settings (user_id, nsfw_access_enabled) VALUES ($1, TRUE)`,
@@ -178,7 +178,7 @@ func TestMigration000237_DownGuardsRestrictViolation(t *testing.T) {
 	})
 
 	t.Run("checks channels under ACCESS EXCLUSIVE lock", func(t *testing.T) {
-		migrationRequireGuardRunsUnderLock(t, db, down, "channels", migration000237ChannelRefusal,
+		migrationRequireGuardRunsUnderLock(t, db, down, "channels", migration000238ChannelRefusal,
 			func(tx *sql.Tx) error {
 				_, err := tx.Exec(
 					`INSERT INTO channels (id, server_id, name, type, position, is_nsfw)
@@ -190,7 +190,7 @@ func TestMigration000237_DownGuardsRestrictViolation(t *testing.T) {
 	})
 }
 
-func TestMigration000238_ChannelsTopLevelPartialIndexExists(t *testing.T) {
+func TestMigration000239_ChannelsTopLevelPartialIndexExists(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
