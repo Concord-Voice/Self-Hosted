@@ -51,6 +51,11 @@ func (s *entitlementShedState) record(log *logger.Logger, failureClass string, n
 	}
 }
 
+type userSerializeEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // EntitlementNATSSubscriber listens for signed entitlements.tier_changed events
 // on core NATS and applies WebSocket disconnect + fresh capability pushes to
 // this replica's local hub.
@@ -63,13 +68,17 @@ type EntitlementNATSSubscriber struct {
 	watermark    *EntitlementWatermark
 	log          *logger.Logger
 
-	subMu    sync.Mutex
-	sub      *nats.Subscription
-	stopCh   chan struct{}
-	stopOnce sync.Once
-	sem      chan struct{}
-	wg       sync.WaitGroup
-	shed     entitlementShedState
+	subMu      sync.Mutex
+	sub        *nats.Subscription
+	lifeMu     sync.Mutex
+	closed     bool
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	sem        chan struct{}
+	wg         sync.WaitGroup
+	shed       entitlementShedState
+	userLocksM sync.Mutex
+	userLocks  map[uuid.UUID]*userSerializeEntry
 }
 
 // NewEntitlementNATSSubscriber constructs the cross-replica entitlement fan-out subscriber.
@@ -132,8 +141,36 @@ func (s *EntitlementNATSSubscriber) Close() {
 			s.log.Warn("entitlements: NATS unsubscribe error", "error", err)
 		}
 	}
+	s.lifeMu.Lock()
+	s.closed = true
 	s.stopOnce.Do(func() { close(s.stopCh) })
+	s.lifeMu.Unlock()
 	s.wg.Wait()
+}
+
+func (s *EntitlementNATSSubscriber) lockUser(userID uuid.UUID) func() {
+	s.userLocksM.Lock()
+	if s.userLocks == nil {
+		s.userLocks = make(map[uuid.UUID]*userSerializeEntry)
+	}
+	entry, ok := s.userLocks[userID]
+	if !ok {
+		entry = &userSerializeEntry{}
+		s.userLocks[userID] = entry
+	}
+	entry.refs++
+	s.userLocksM.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.userLocksM.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.userLocks[userID] == entry {
+			delete(s.userLocks, userID)
+		}
+		s.userLocksM.Unlock()
+	}
 }
 
 func (s *EntitlementNATSSubscriber) eventContext() (context.Context, context.CancelFunc) {
@@ -181,7 +218,14 @@ func (s *EntitlementNATSSubscriber) handleRaw(data []byte) {
 		<-s.sem
 		return
 	}
+	s.lifeMu.Lock()
+	if s.closed {
+		s.lifeMu.Unlock()
+		<-s.sem
+		return
+	}
 	s.wg.Add(1)
+	s.lifeMu.Unlock()
 	go func() {
 		defer func() {
 			<-s.sem
@@ -197,6 +241,8 @@ func (s *EntitlementNATSSubscriber) applyEvent(ctx context.Context, ev entitleme
 	if s.hub == nil {
 		return
 	}
+	unlock := s.lockUser(ev.UserID)
+	defer unlock()
 	if ev.IsDowngrade {
 		if !s.hub.DisconnectUserContext(ctx, ev.UserID) {
 			s.log.Warn("entitlements: NATS fan-out disconnect enqueue failed", "failure_class", "hub_disconnect_failed")
