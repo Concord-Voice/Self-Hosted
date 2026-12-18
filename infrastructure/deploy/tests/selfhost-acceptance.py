@@ -326,8 +326,11 @@ class SubprocessExecutor:
         # universal newline translation would admit a malformed real response.
         docker_server_query = argv == ["docker", "version", "--format", "{{.Server.Version}}"]
         child_input = input_text.encode("utf-8") if docker_server_query and input_text is not None else input_text
+        # The archive switch and the rollback rename the workspace itself, so a
+        # rename that starts inside it has no working directory left.
+        cwd = self.workspace.parent if argv[:3] == ["mv", "-T", "--"] else self.workspace
         try:
-            child = subprocess.Popen(argv, cwd=self.workspace, env=env,
+            child = subprocess.Popen(argv, cwd=cwd, env=env,
                                      stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=not docker_server_query, start_new_session=True)

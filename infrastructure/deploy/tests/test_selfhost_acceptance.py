@@ -889,6 +889,23 @@ class AcceptanceRunnerTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), {"input": "owned input", "compose": None,
                                                     "cwd": str(self.workspace)})
 
+    def test_subprocess_executor_renames_workspace_from_stable_parent(self):
+        # The archive switch and the rollback move the workspace away and
+        # another tree into its place: the second rename must still start.
+        executor = acceptance.SubprocessExecutor(self.workspace)
+        staged = self.workspace.parent / "staged-tree"
+        prior = self.workspace.parent / "prior-tree"
+        staged.mkdir()
+        (staged / "marker").write_text("candidate")
+        for argv in (["mv", "-T", "--", str(self.workspace), str(prior)],
+                     ["mv", "-T", "--", str(staged), str(self.workspace)],
+                     ["mv", "-T", "--", str(self.workspace), str(staged)],
+                     ["mv", "-T", "--", str(prior), str(self.workspace)]):
+            self.assertEqual(executor.run(argv, timeout=5).returncode, 0, argv)
+        self.assertEqual((staged / "marker").read_text(), "candidate")
+        self.assertFalse((self.workspace / "marker").exists())
+        self.assertFalse(prior.exists())
+
     def test_real_docker_version_subprocess_preserves_invalid_bytes_and_runner_refuses(self):
         stub_bin = self.root / "docker-version-bin"
         stub_bin.mkdir()
