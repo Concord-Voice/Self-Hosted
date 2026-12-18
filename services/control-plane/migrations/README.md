@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000236)
+## Existing Migrations (000001–000237)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -344,6 +344,7 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000234 | add_phone_dispatch_gate | Adds the shared phone MFA dispatch gate and opaque per-send permits. Admission starts open for compatibility. Rollback refuses a closed gate, a missing singleton or unresolved permits with `restrict_violation`; after a refusal force **234**, never 233. |
 | 000235 | account_erasure_jobs | Creates `account_erasure_jobs` (one row per queued account erasure: the request-time Custom Status audience and graph-presence audience as `UUID[]`, the latter empty when the account shows no Custom Status; `requested_at`; a worker `lease_until`; `attempts`; the enumeration cursor `enumerated_through` (`UUID`) and `enumerated` (`BOOLEAN`, default false)) and `account_erasure_fence_progress` (one row per channel to fence, `done` set in the fence batch transaction, partial pending index, `channel_id` index for the channel cascade). The request records no channel: the job enumerates them in bounded chunks outside the users lock, fences them in batches, and the final step refuses until `enumerated` is set and no row is pending, then hands the graph-presence audience to the capture as its prior audience. Both tables cascade from the account; progress rows cascade from their channel. Guarded down (schema-qualified through `current_schema()`): locks `users`, `channels`, then both tables, and refuses (`restrict_violation`) while any job row exists, since a pending erasure must finish first; when empty it drops both tables. |
 | 000236 | reapply_server_subscription_guards | Runs again the two statements 000231 gained after its first version merged, for a database that applied that first version: the code-row CHECK `server_subscriptions_code_no_stripe_ids_check` (skipped when present; refuses, naming the count, while a code row carries a Stripe id) and the strip of undefined bits 31-32 and 37-61 from `roles.permissions`. Bit 36 is kept. A no-op where the edited 000231 ran. The down drops the CHECK; the strip is irreversible. |
+| 000237 | add_users_entitlement_version | Adds `users.entitlement_version BIGINT NOT NULL DEFAULT 0 CHECK (entitlement_version >= 0)` (PostgreSQL 16 metadata-only DDL) as a monotonic counter column for cross-replica entitlement fan-out ordering and deduplication. Down drops the column. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
