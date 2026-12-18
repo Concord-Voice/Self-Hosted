@@ -380,6 +380,9 @@ func upsertDirectoryListingTx(
 	serverID, serverName string,
 	in validatedUpsert,
 ) (ServerDirectoryConfig, error) {
+	if err := lockDirectoryNSFWRatioTx(ctx, tx, serverID); err != nil {
+		return ServerDirectoryConfig{}, err
+	}
 	var existingListed bool
 	var existingNSFW bool
 	var existingListedAt, delistedAt *time.Time

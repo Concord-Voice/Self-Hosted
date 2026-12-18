@@ -81,10 +81,27 @@ func (h *Handler) HasRedis() bool {
 	return h.redis != nil
 }
 
+func lockDirectoryNSFWRatioTx(ctx context.Context, tx *sql.Tx, serverID string) error {
+	if _, err := tx.ExecContext(ctx,
+		`SELECT pg_advisory_xact_lock(hashtext('directory_nsfw_ratio:' || $1))`,
+		serverID,
+	); err != nil {
+		return fmt.Errorf("lock directory nsfw ratio: %w", err)
+	}
+	return nil
+}
+
 // SyncAutoNSFWTx updates server_directory_listings.auto_nsfw inside a channel
 // mutation transaction whenever the server has a directory listing row.
-func SyncAutoNSFWTx(ctx context.Context, tx *sql.Tx, serverID string, ratio channels.ServerNSFWRatio) error {
-	_, err := tx.ExecContext(ctx, `
+func SyncAutoNSFWTx(ctx context.Context, tx *sql.Tx, serverID string, _ channels.ServerNSFWRatio) error {
+	if err := lockDirectoryNSFWRatioTx(ctx, tx, serverID); err != nil {
+		return err
+	}
+	ratio, err := channels.ComputeServerNSFWRatioTx(ctx, tx, serverID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
 		UPDATE server_directory_listings
 		SET auto_nsfw = $2, updated_at = NOW()
 		WHERE server_id = $1 AND auto_nsfw IS DISTINCT FROM $2
