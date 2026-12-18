@@ -105,7 +105,16 @@ func setupDirectoryHarness(t *testing.T, adminToken string) *dirHarness {
 	tiers := newStubTierResolver()
 	mfaV := &stubMFAVerifier{allow: false}
 
-	h := directory.NewHandler(ts.DB, log, ts.Redis, rbacResolver, tiers, mfaV, admin.NewAuditLog(ts.DB), adminToken)
+	h := directory.NewHandler(directory.HandlerDeps{
+		DB:          ts.DB,
+		Log:         log,
+		Redis:       ts.Redis,
+		Resolver:    rbacResolver,
+		ServerTiers: tiers,
+		MFAVerifier: mfaV,
+		AdminAudit:  admin.NewAuditLog(ts.DB),
+		AdminToken:  adminToken,
+	})
 
 	chH := channels.NewHandler(ts.DB, log, ts.Hub, rbacResolver, ts.Redis, tiers)
 	auditWriter := rbac.NewAuditWriter(ts.DB, log)

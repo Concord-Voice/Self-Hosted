@@ -25,9 +25,11 @@ import (
 )
 
 const (
-	errMsgInvalidServerID   = "Invalid server ID"
-	errMsgInvalidInviteCode = "Invalid invite code"
-	errMsgFailedJoinServer  = "Failed to join server"
+	errMsgInvalidServerID       = "Invalid server ID"
+	errMsgInvalidInviteCode     = "Invalid invite code"
+	errMsgFailedJoinServer      = "Failed to join server"
+	errMsgFailedRevokeInvite    = "Failed to revoke invite"
+	errMsgFailedFetchInviteInfo = "Failed to fetch invite info"
 )
 
 // PublicInviteIconSVG is the shared anonymous fallback for invite icon routes.
@@ -579,7 +581,7 @@ func (h *Handler) RevokeInvite(c *gin.Context) {
 	}
 	if lookupErr != nil {
 		h.log.Error("Failed to look up invite for revoke", "error", lookupErr)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to revoke invite"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRevokeInvite})
 		return
 	}
 	if isDirectoryInvite {
@@ -595,8 +597,8 @@ func (h *Handler) RevokeInvite(c *gin.Context) {
 		WHERE id = $1 AND server_id = $2 AND is_revoked = FALSE
 	`, inviteID, serverID)
 	if err != nil {
-		h.log.Error("Failed to revoke invite", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to revoke invite"})
+		h.log.Error(errMsgFailedRevokeInvite, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRevokeInvite})
 		return
 	}
 
@@ -1013,8 +1015,8 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		h.log.Error("Failed to fetch invite info", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch invite info"})
+		h.log.Error(errMsgFailedFetchInviteInfo, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchInviteInfo})
 		return
 	}
 
@@ -1026,7 +1028,7 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		canAccess, nsfwErr := age.CanAccessNSFW(c.Request.Context(), h.db, c.GetString("user_id"))
 		if nsfwErr != nil {
 			h.log.Error("Failed to check NSFW access for invite info", "error", nsfwErr)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch invite info"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchInviteInfo})
 			return
 		}
 		if !canAccess {

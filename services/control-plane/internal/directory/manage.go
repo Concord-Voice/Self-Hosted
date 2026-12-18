@@ -27,6 +27,11 @@ var (
 	errDirectoryNotListed = errors.New("directory: server is not currently listed")
 )
 
+const (
+	errMsgInvalidServerID = "Invalid server ID"
+	errMsgServerNotFound  = "Server not found"
+)
+
 type validatedUpsert struct {
 	isListed        bool
 	description     string
@@ -42,7 +47,7 @@ func (h *Handler) GetServerDirectory(c *gin.Context) {
 	userID := c.GetString("user_id")
 	serverID := c.Param("id")
 	if _, err := uuid.Parse(serverID); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid server ID"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
 
@@ -60,7 +65,7 @@ func (h *Handler) GetServerDirectory(c *gin.Context) {
 
 	cfg, err := h.readServerDirectoryConfig(ctx, serverID)
 	if errors.Is(err, mfaenforce.ErrServerNotFound) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Server not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgServerNotFound})
 		return
 	}
 	if err != nil {
@@ -142,7 +147,7 @@ func (h *Handler) UpsertServerDirectory(c *gin.Context) {
 	serverID := c.Param("id")
 	serverUUID, err := uuid.Parse(serverID)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid server ID"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
 
@@ -181,7 +186,7 @@ func (h *Handler) DeleteServerDirectory(c *gin.Context) {
 	serverID := c.Param("id")
 	serverUUID, err := uuid.Parse(serverID)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid server ID"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
 
@@ -218,7 +223,7 @@ func (h *Handler) RotateDirectoryInvite(c *gin.Context) {
 	serverID := c.Param("id")
 	serverUUID, err := uuid.Parse(serverID)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid server ID"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
 
@@ -567,7 +572,7 @@ func (h *Handler) respondManageError(c *gin.Context, err error) {
 	}
 	if mfaenforce.IsGateError(err) {
 		mfaenforce.WriteError(c, h.log, err, func(ctx *gin.Context) {
-			ctx.JSON(http.StatusNotFound, gin.H{"error": "Server not found"})
+			ctx.JSON(http.StatusNotFound, gin.H{"error": errMsgServerNotFound})
 		})
 		return
 	}
@@ -595,7 +600,7 @@ func respondManageSentinel(c *gin.Context, err error) bool {
 			"code":  "not_listed",
 		})
 	case errors.Is(err, mfaenforce.ErrServerNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error": "Server not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgServerNotFound})
 	case errors.Is(err, rbac.ErrNotMember):
 		c.JSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})
 	case errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, credepoch.ErrBlocked):

@@ -1248,9 +1248,16 @@ func NewRouter(
 	// sharing the standalone purge endpoint's fail-closed rate-limit config (Codex P2 review).
 	membersHandler.SetServerMessagePurger(messagesHandler, purgeRateLimit, purgeRateWindow)
 	invitesHandler := invites.NewHandler(db, log, hub, rbacResolver)
-	directoryHandler := directory.NewHandler(
-		db, log, redis, rbacResolver, serverEntCache, mfaHandler, admin.NewAuditLog(db), cfg.DirectoryAdminToken,
-	)
+	directoryHandler := directory.NewHandler(directory.HandlerDeps{
+		DB:          db,
+		Log:         log,
+		Redis:       redis,
+		Resolver:    rbacResolver,
+		ServerTiers: serverEntCache,
+		MFAVerifier: mfaHandler,
+		AdminAudit:  admin.NewAuditLog(db),
+		AdminToken:  cfg.DirectoryAdminToken,
+	})
 	channelsHandler.SetNSFWRatioHook(directory.SyncAutoNSFWTx)
 	serversHandler.SetDirectorySearchSyncHook(directory.SyncServerNameTx)
 	voiceHandler := voice.NewHandler(voice.HandlerDeps{

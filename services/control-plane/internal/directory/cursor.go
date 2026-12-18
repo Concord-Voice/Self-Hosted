@@ -18,6 +18,7 @@ const (
 	SortMembersDesc = "members_desc"
 
 	maxEncodedCursorLen = 1024
+	errMsgInvalidCursor = "Invalid pagination cursor"
 )
 
 // Cursor encodes a deterministic keyset pagination position for Airspace search.
@@ -51,39 +52,39 @@ func EncodeCursor(c Cursor) (string, error) {
 // DecodeCursor parses and validates a base64url cursor against expectedSort.
 func DecodeCursor(encoded, expectedSort string) (Cursor, error) {
 	if len(encoded) == 0 || len(encoded) > maxEncodedCursorLen {
-		return Cursor{}, newValidationError("invalid_cursor", "Invalid pagination cursor")
+		return Cursor{}, newValidationError("invalid_cursor", errMsgInvalidCursor)
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
-		return Cursor{}, newValidationError("invalid_cursor", "Invalid pagination cursor")
+		return Cursor{}, newValidationError("invalid_cursor", errMsgInvalidCursor)
 	}
 	var c Cursor
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return Cursor{}, newValidationError("invalid_cursor", "Invalid pagination cursor")
+		return Cursor{}, newValidationError("invalid_cursor", errMsgInvalidCursor)
 	}
 	if c.Sort != expectedSort {
 		return Cursor{}, newValidationError("invalid_cursor", "Cursor sort does not match query sort")
 	}
 	if _, err := uuid.Parse(c.ServerID); err != nil {
-		return Cursor{}, newValidationError("invalid_cursor", "Invalid pagination cursor")
+		return Cursor{}, newValidationError("invalid_cursor", errMsgInvalidCursor)
 	}
 	switch expectedSort {
 	case SortNewest:
 		if c.ListedAt == nil {
-			return Cursor{}, newValidationError("invalid_cursor", "Invalid pagination cursor")
+			return Cursor{}, newValidationError("invalid_cursor", errMsgInvalidCursor)
 		}
 	case SortNameAsc:
 		if c.NameFold == nil {
-			return Cursor{}, newValidationError("invalid_cursor", "Invalid pagination cursor")
+			return Cursor{}, newValidationError("invalid_cursor", errMsgInvalidCursor)
 		}
 		folded := strings.ToLower(*c.NameFold)
 		c.NameFold = &folded
 	case SortMembersDesc:
 		if c.MemberCount == nil || *c.MemberCount < 0 {
-			return Cursor{}, newValidationError("invalid_cursor", "Invalid pagination cursor")
+			return Cursor{}, newValidationError("invalid_cursor", errMsgInvalidCursor)
 		}
 	default:
-		return Cursor{}, newValidationError("invalid_cursor", "Invalid pagination cursor")
+		return Cursor{}, newValidationError("invalid_cursor", errMsgInvalidCursor)
 	}
 	return c, nil
 }

@@ -28,26 +28,29 @@ type Handler struct {
 	adminToken  string
 }
 
+// HandlerDeps configures a directory Handler.
+type HandlerDeps struct {
+	DB          *sql.DB
+	Log         *logger.Logger
+	Redis       *redis.Client
+	Resolver    *rbac.Resolver
+	ServerTiers entitlements.ServerTierResolver
+	MFAVerifier mfa.Verifier
+	AdminAudit  *admin.AuditLog
+	AdminToken  string
+}
+
 // NewHandler constructs an Airspace directory handler.
-func NewHandler(
-	db *sql.DB,
-	log *logger.Logger,
-	rdb *redis.Client,
-	resolver *rbac.Resolver,
-	serverTiers entitlements.ServerTierResolver,
-	mfaVerifier mfa.Verifier,
-	adminAudit *admin.AuditLog,
-	adminToken string,
-) *Handler {
+func NewHandler(deps HandlerDeps) *Handler {
 	return &Handler{
-		db:          db,
-		log:         log,
-		redis:       rdb,
-		resolver:    resolver,
-		serverTiers: serverTiers,
-		mfaVerifier: mfaVerifier,
-		adminAudit:  adminAudit,
-		adminToken:  adminToken,
+		db:          deps.DB,
+		log:         deps.Log,
+		redis:       deps.Redis,
+		resolver:    deps.Resolver,
+		serverTiers: deps.ServerTiers,
+		mfaVerifier: deps.MFAVerifier,
+		adminAudit:  deps.AdminAudit,
+		adminToken:  deps.AdminToken,
 	}
 }
 
