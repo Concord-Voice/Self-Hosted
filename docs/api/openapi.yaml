@@ -5520,6 +5520,7 @@ paths:
                     - expirationPinnedPolicySupported
                     - mfaEnforcedDangerousActions
                     - serverTagsSupported
+                    - vanityInvitesSupported
                     properties:
                       voiceTiersSupported:
                         type: boolean
@@ -5580,6 +5581,11 @@ paths:
                         description: >-
                           Whether this server supports Mach 2+ server tags (#2477). Always true on
                           this build and never omitted.
+                      vanityInvitesSupported:
+                        type: boolean
+                        description: >-
+                          Whether this server supports Mach 2+ custom vanity invite links. Always true
+                          on this build and never omitted.
                       activityHistorySupported:
                         type: boolean
                         description: >-
@@ -9731,8 +9737,8 @@ paths:
     post:
       tags:
       - Invites
-      summary: Join a server via invite code
-      description: 'Join a server using an 8-character invite code.
+      summary: Join a server via invite code or vanity slug
+      description: 'Join a server using an 8-character invite code or a 3-32 character custom vanity slug.
 
         Creates a pending key request for each channel the joiner can view, and sends one
         `key_needed` per channel, naming only that channel, to that channel''s viewers.
@@ -9753,8 +9759,9 @@ paths:
               properties:
                 code:
                   type: string
-                  minLength: 1
-                  description: 8-character invite code
+                  minLength: 3
+                  maxLength: 32
+                  description: 8-character invite code or 3-32 character custom vanity slug
       responses:
         '200':
           description: Joined server
@@ -9774,6 +9781,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '404':
+          description: Invite code or active vanity slug not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: Already a member
           content:
@@ -9785,7 +9798,7 @@ paths:
       tags:
       - Invites
       summary: Preview an invite
-      description: 'Get server info for an invite code without joining.
+      description: 'Get server info for an invite code or vanity slug without joining.
 
         Rate limit: 30 requests per minute.
 
@@ -9857,10 +9870,10 @@ paths:
         required: true
         schema:
           type: string
-          minLength: 8
-          maxLength: 8
-          pattern: ^[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}$
-        description: 8-character invite code
+          minLength: 3
+          maxLength: 32
+          pattern: ^(?:[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}|[A-Za-z0-9](?:[A-Za-z0-9-]{1,30}[A-Za-z0-9]))$
+        description: 8-character invite code or 3-32 character custom vanity slug
       responses:
         '200':
           description: Invite icon image stream or anonymous fallback SVG
@@ -9909,10 +9922,10 @@ paths:
         required: true
         schema:
           type: string
-          minLength: 8
-          maxLength: 8
-          pattern: ^[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}$
-        description: 8-character invite code
+          minLength: 3
+          maxLength: 32
+          pattern: ^(?:[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}|[A-Za-z0-9](?:[A-Za-z0-9-]{1,30}[A-Za-z0-9]))$
+        description: 8-character invite code or 3-32 character custom vanity slug
       responses:
         '200':
           description: Public invite preview
@@ -15095,6 +15108,8 @@ paths:
                   - overrides.category_upsert
                   - servers.billing_checkout
                   - servers.billing_cancel
+                  - servers.vanity_invite_set
+                  - servers.vanity_invite_delete
                   - servers.directory_update
                   - servers.directory_delete
                   - servers.directory_rotate_invite
@@ -18043,6 +18058,163 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+  /servers/{id}/vanity-invite:
+    get:
+      tags:
+      - Invites
+      summary: Get server custom vanity invite status
+      description: 'Returns the server custom vanity invite slug and status. Managers receive full grace and cooldown metadata; invite-only members see only an active slug.
+
+        Rate limit: 30 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Vanity invite status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VanityInviteStatus'
+        '400':
+          description: Invalid server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      tags:
+      - Invites
+      summary: Set or update server custom vanity invite slug
+      description: 'Claim or update a Mach 2+ custom vanity invite slug for a server. Subject to 24-hour change cooldown, 7-day holdback on released slugs, and inline MFA confirmation when enabled on the server.
+
+        Rate limit: 5 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - slug
+              properties:
+                slug:
+                  type: string
+                  minLength: 3
+                  maxLength: 32
+                mfa_code:
+                  type: string
+      responses:
+        '200':
+          description: Updated vanity invite status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VanityInviteStatus'
+        '400':
+          description: Invalid, reserved, or disallowed vanity slug
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions, Mach 2 required, or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Custom invite link is not available
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 1 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit or 24-hour change cooldown active
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Lock conflict or step-up budget unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags:
+      - Invites
+      summary: Remove server custom vanity invite slug
+      description: 'Remove the active or in-grace custom vanity invite slug and place it into a 7-day holdback.
+
+        Rate limit: 5 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
+      responses:
+        '200':
+          description: Vanity invite removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VanityInviteStatus'
+        '400':
+          description: Invalid request body or server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit or step-up attempt budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Lock conflict or step-up budget unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /servers/{id}/members:
     get:
       tags:
@@ -25343,6 +25515,33 @@ components:
           type: string
       required:
       - message
+    VanityInviteStatus:
+      type: object
+      properties:
+        slug:
+          type: string
+          nullable: true
+        active:
+          type: boolean
+        paused_reason:
+          type: string
+          nullable: true
+        grace_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        use_count:
+          type: integer
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+        cooldown_until:
+          type: string
+          format: date-time
+          nullable: true
+        can_manage:
+          type: boolean
     SubscriptionStatus:
       type: object
       description: The current user's live subscription status (#1304). Read-only;

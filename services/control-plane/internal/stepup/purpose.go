@@ -99,6 +99,8 @@ const (
 	PurposeCategoryOverrideUpsert   Purpose = "overrides.category_upsert"
 	PurposeServerBillingCheckout       Purpose = "servers.billing_checkout"
 	PurposeServerBillingCancel         Purpose = "servers.billing_cancel"
+	PurposeServerVanityInviteSet       Purpose = "servers.vanity_invite_set"
+	PurposeServerVanityInviteDelete    Purpose = "servers.vanity_invite_delete"
 	PurposeServerDirectoryUpdate       Purpose = "servers.directory_update"
 	PurposeServerDirectoryDelete       Purpose = "servers.directory_delete"
 	PurposeServerDirectoryRotateInvite Purpose = "servers.directory_rotate_invite"
@@ -159,6 +161,8 @@ var allPurposes = [...]Purpose{
 	PurposeCategoryOverrideUpsert,
 	PurposeServerBillingCheckout,
 	PurposeServerBillingCancel,
+	PurposeServerVanityInviteSet,
+	PurposeServerVanityInviteDelete,
 	PurposeServerDirectoryUpdate,
 	PurposeServerDirectoryDelete,
 	PurposeServerDirectoryRotateInvite,
@@ -205,6 +209,8 @@ var graceEligiblePurposes = [...]Purpose{
 	PurposeMemberKickPurge,
 	PurposeRoleDelete,
 	PurposeChannelExpirationShorten,
+	PurposeServerVanityInviteSet,
+	PurposeServerVanityInviteDelete,
 	PurposeServerDirectoryUpdate,
 	PurposeServerDirectoryDelete,
 	PurposeServerDirectoryRotateInvite,

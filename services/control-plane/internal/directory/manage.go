@@ -539,10 +539,19 @@ func mintDirectoryInviteTx(ctx context.Context, tx *sql.Tx, serverID string) (st
 		if err != nil {
 			return "", fmt.Errorf("generate directory invite code: %w", err)
 		}
+		var locked bool
+		if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('concord.vanity_invite.slug:' || LOWER($1::text), 0))`, code).Scan(&locked); err != nil {
+			return "", fmt.Errorf("lock directory invite code: %w", err)
+		}
+		if !locked {
+			continue
+		}
 		var inserted string
 		err = tx.QueryRowContext(ctx, `
 			INSERT INTO server_invites (id, server_id, code, created_by, max_uses, expires_at, is_directory_invite, created_at)
-			VALUES ($1, $2, $3, NULL, NULL, NULL, TRUE, NOW())
+			SELECT $1, $2, $3::text, NULL, NULL, NULL, TRUE, NOW()
+			WHERE NOT EXISTS (SELECT 1 FROM server_vanity_invites WHERE slug = LOWER($3::text))
+			  AND NOT EXISTS (SELECT 1 FROM server_vanity_invite_holdbacks WHERE slug = LOWER($3::text) AND held_until > NOW())
 			ON CONFLICT (code) DO NOTHING
 			RETURNING code
 		`, uuid.NewString(), serverID, code).Scan(&inserted)
