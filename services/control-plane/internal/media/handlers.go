@@ -838,7 +838,7 @@ func (h *Handler) ProxyInviteServerIcon(c *gin.Context) {
 }
 
 func (h *Handler) resolveInviteIconTarget(c *gin.Context, code string) (string, *string, bool, error) {
-	if invitecodes.IsValidCode(code) {
+	if len(code) == 8 {
 		var (
 			serverID  string
 			expiresAt *time.Time

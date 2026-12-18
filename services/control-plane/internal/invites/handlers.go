@@ -723,7 +723,7 @@ func (h *Handler) joinServerTx(
 	if lockErr := rbac.LockAuthorityPrincipalsTx(ctx, tx, []string{userID}); lockErr != nil {
 		return joinResult{}, fmt.Errorf("lock joining member: %w", lockErr)
 	}
-	if IsValidCode(code) {
+	if len(code) == 8 {
 		invite, lookupErr := h.lookupInvite(tx, code)
 		if lookupErr == nil {
 			return h.completeInviteJoinTx(ctx, tx, spec, invite, userID)

@@ -132,6 +132,8 @@ func TestVanityInvite_LifecycleCooldownHoldbackAndPermissions(t *testing.T) {
 	serverID := testhelpers.CreateServer(t, ts.DB, owner)
 	server2ID := testhelpers.CreateServer(t, ts.DB, owner)
 
+	testhelpers.AddServerMember(t, ts.DB, serverID, owner)
+	testhelpers.AddServerMember(t, ts.DB, server2ID, owner)
 	testhelpers.AddServerMember(t, ts.DB, serverID, member)
 	testhelpers.AddServerMember(t, ts.DB, serverID, inviter)
 	grantRolePerm(t, ts.DB, serverID, inviter, int64(rbac.PermInvite))
@@ -226,6 +228,8 @@ func TestVanityInvite_DowngradeGraceAndMFAGate(t *testing.T) {
 	stranger := testhelpers.CreateUser(t, ts.DB)
 	serverID := testhelpers.CreateServer(t, ts.DB, owner)
 	server2ID := testhelpers.CreateServer(t, ts.DB, owner)
+	testhelpers.AddServerMember(t, ts.DB, serverID, owner)
+	testhelpers.AddServerMember(t, ts.DB, server2ID, owner)
 
 	tiers.setTier(serverID.String(), entitlements.TierMach2)
 	tiers.setTier(server2ID.String(), entitlements.TierMach2)
@@ -308,6 +312,8 @@ func TestVanityInvite_ConcurrentRace(t *testing.T) {
 	owner := testhelpers.CreateUser(t, ts.DB)
 	s1 := testhelpers.CreateServer(t, ts.DB, owner)
 	s2 := testhelpers.CreateServer(t, ts.DB, owner)
+	testhelpers.AddServerMember(t, ts.DB, s1, owner)
+	testhelpers.AddServerMember(t, ts.DB, s2, owner)
 	tiers.setTier(s1.String(), entitlements.TierMach2)
 	tiers.setTier(s2.String(), entitlements.TierMach2)
 	seedServerTierSub(t, s1, owner, entitlements.TierMach2, "active", time.Now().UTC().Add(30*24*time.Hour))

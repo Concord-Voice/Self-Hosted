@@ -946,7 +946,7 @@ func (h *Handler) joinVanityInviteTx(
 }
 
 func (h *Handler) resolvePublicPreview(ctx context.Context, code string) (publicInvitePreview, bool, error) {
-	if IsValidCode(code) {
+	if len(code) == 8 {
 		preview, err := h.lookupPublicInvitePreview(code)
 		if err == nil {
 			return preview, true, nil
@@ -994,7 +994,7 @@ type inviteInfoResult struct {
 }
 
 func (h *Handler) resolveInviteInfo(ctx context.Context, code string) (inviteInfoResult, bool, error) {
-	if IsValidCode(code) {
+	if len(code) == 8 {
 		info, found, err := h.lookupInviteInfoRandom(ctx, code)
 		if err != nil || found {
 			return info, found, err
