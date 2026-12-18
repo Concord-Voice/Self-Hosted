@@ -182,6 +182,11 @@ func (h *Handler) updateServerGated(
 		if err != nil {
 			return fmt.Errorf("update server: %w", err)
 		}
+		if h.directorySearchSyncHook != nil {
+			if syncErr := h.directorySearchSyncHook(ctx, tx, in.serverID, result.server.Name); syncErr != nil {
+				return fmt.Errorf("sync directory search document: %w", syncErr)
+			}
+		}
 		result.prevTag = prevTag
 		result.mediaKeysToDelete = mediaKeys
 		result.returnedTag = servertag.RawTag{

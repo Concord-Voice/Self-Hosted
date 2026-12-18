@@ -1,0 +1,125 @@
+package directory
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
+)
+
+// Handler serves Airspace directory search, server listing management, and
+// reactive TOS delisting endpoints.
+type Handler struct {
+	db          *sql.DB
+	log         *logger.Logger
+	redis       *redis.Client
+	resolver    *rbac.Resolver
+	serverTiers entitlements.ServerTierResolver
+	mfaVerifier mfa.Verifier
+	adminAudit  *admin.AuditLog
+	adminToken  string
+}
+
+// NewHandler constructs an Airspace directory handler.
+func NewHandler(
+	db *sql.DB,
+	log *logger.Logger,
+	rdb *redis.Client,
+	resolver *rbac.Resolver,
+	serverTiers entitlements.ServerTierResolver,
+	mfaVerifier mfa.Verifier,
+	adminAudit *admin.AuditLog,
+	adminToken string,
+) *Handler {
+	return &Handler{
+		db:          db,
+		log:         log,
+		redis:       rdb,
+		resolver:    resolver,
+		serverTiers: serverTiers,
+		mfaVerifier: mfaVerifier,
+		adminAudit:  adminAudit,
+		adminToken:  adminToken,
+	}
+}
+
+// SetServerTierResolver sets the server-axis tier resolver.
+func (h *Handler) SetServerTierResolver(r entitlements.ServerTierResolver) {
+	h.serverTiers = r
+}
+
+// SetMFAVerifier sets the MFA verifier for dangerous-action gates (#3454).
+func (h *Handler) SetMFAVerifier(v mfa.Verifier) {
+	h.mfaVerifier = v
+}
+
+// SetRedis sets the Redis client used for step-up attempt budgets and grace.
+func (h *Handler) SetRedis(r *redis.Client) {
+	h.redis = r
+}
+
+// SetAdminToken sets the shared secret guarding admin delist/reinstate routes.
+func (h *Handler) SetAdminToken(token string) {
+	h.adminToken = token
+}
+
+// HasMFAVerifier reports whether an MFA verifier is wired.
+func (h *Handler) HasMFAVerifier() bool {
+	return h.mfaVerifier != nil
+}
+
+// HasRedis reports whether a Redis client is wired.
+func (h *Handler) HasRedis() bool {
+	return h.redis != nil
+}
+
+// SyncAutoNSFWTx updates server_directory_listings.auto_nsfw inside a channel
+// mutation transaction whenever the server has a directory listing row.
+func SyncAutoNSFWTx(ctx context.Context, tx *sql.Tx, serverID string, ratio channels.ServerNSFWRatio) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE server_directory_listings
+		SET auto_nsfw = $2, updated_at = NOW()
+		WHERE server_id = $1 AND auto_nsfw IS DISTINCT FROM $2
+	`, serverID, ratio.AutoNSFW)
+	if err != nil {
+		return fmt.Errorf("sync directory auto_nsfw: %w", err)
+	}
+	return nil
+}
+
+// SyncServerNameTx refreshes server_directory_listings.search_document inside
+// a server update transaction when the server has a directory listing row.
+func SyncServerNameTx(ctx context.Context, tx *sql.Tx, serverID, serverName string) error {
+	var desc string
+	var tags, keywords pq.StringArray
+	err := tx.QueryRowContext(ctx, `
+		SELECT description, tags, keywords
+		FROM server_directory_listings
+		WHERE server_id = $1
+		FOR UPDATE
+	`, serverID).Scan(&desc, &tags, &keywords)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read directory listing for search sync: %w", err)
+	}
+
+	searchText := BuildSearchText(serverName, desc, tags, keywords)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE server_directory_listings
+		SET search_document = to_tsvector('simple', $2), updated_at = NOW()
+		WHERE server_id = $1
+	`, serverID, searchText); err != nil {
+		return fmt.Errorf("sync directory search_document: %w", err)
+	}
+	return nil
+}

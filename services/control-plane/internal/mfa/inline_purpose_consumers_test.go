@@ -250,6 +250,9 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 		{stepup.PurposeCategoryOverrideUpsert, "mfaenforce.ConfirmTx (rbac category override upsert, via mfaenforce.Require)", confirm},
 		{stepup.PurposeServerBillingCheckout, "mfaenforce.ConfirmTx (billing.ServerCheckoutSession, via mfaenforce.Require)", confirm},
 		{stepup.PurposeServerBillingCancel, "mfaenforce.ConfirmTx (billing.ServerCancelSubscription, via mfaenforce.Require)", confirm},
+		{stepup.PurposeServerDirectoryUpdate, "mfaenforce.ConfirmTx (directory.UpsertServerDirectory, via mfaenforce.Require)", confirm},
+		{stepup.PurposeServerDirectoryDelete, "mfaenforce.ConfirmTx (directory.DeleteServerDirectory, via mfaenforce.Require)", confirm},
+		{stepup.PurposeServerDirectoryRotateInvite, "mfaenforce.ConfirmTx (directory.RotateDirectoryInvite, via mfaenforce.Require)", confirm},
 	} {
 		t.Run(string(c.purpose), func(t *testing.T) {
 			userID := iuCreateUser(t, db, iuPassword)

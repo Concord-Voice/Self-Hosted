@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/clientconfig"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
@@ -1246,6 +1248,11 @@ func NewRouter(
 	// sharing the standalone purge endpoint's fail-closed rate-limit config (Codex P2 review).
 	membersHandler.SetServerMessagePurger(messagesHandler, purgeRateLimit, purgeRateWindow)
 	invitesHandler := invites.NewHandler(db, log, hub, rbacResolver)
+	directoryHandler := directory.NewHandler(
+		db, log, redis, rbacResolver, serverEntCache, mfaHandler, admin.NewAuditLog(db), cfg.DirectoryAdminToken,
+	)
+	channelsHandler.SetNSFWRatioHook(directory.SyncAutoNSFWTx)
+	serversHandler.SetDirectorySearchSyncHook(directory.SyncServerNameTx)
 	voiceHandler := voice.NewHandler(voice.HandlerDeps{
 		DB:                   db,
 		Log:                  log,
@@ -1305,6 +1312,7 @@ func NewRouter(
 		dmHandler,
 		friendsHandler,
 		invitesHandler,
+		directoryHandler,
 		hub,
 	)
 
@@ -2103,6 +2111,24 @@ func NewRouter(
 				)
 			}
 
+			// Airspace non-curated public directory (#719)
+			protected.GET("/directory/servers",
+				middleware.RateLimitByUser(redis, 60, 1*time.Minute),
+				directoryHandler.SearchServers,
+			)
+			adminDirectory := protected.Group("/admin/directory")
+			adminDirectory.Use(directoryHandler.AdminGate())
+			{
+				adminDirectory.POST("/servers/:id/delist",
+					middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
+					directoryHandler.AdminDelistServer,
+				)
+				adminDirectory.POST("/servers/:id/reinstate",
+					middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
+					directoryHandler.AdminReinstateServer,
+				)
+			}
+
 			// MFA management routes (authenticated)
 			mfaRoutes := protected.Group("/mfa")
 			{
@@ -2635,6 +2661,24 @@ func NewRouter(
 				serverRoutes.DELETE("/:id/invites/:invite_id",
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					invitesHandler.RevokeInvite,
+				)
+
+				// Airspace server directory listing management (#719)
+				serverRoutes.GET("/:id/directory",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					directoryHandler.GetServerDirectory,
+				)
+				serverRoutes.PUT("/:id/directory",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					directoryHandler.UpsertServerDirectory,
+				)
+				serverRoutes.DELETE("/:id/directory",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					directoryHandler.DeleteServerDirectory,
+				)
+				serverRoutes.POST("/:id/directory/rotate-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					directoryHandler.RotateDirectoryInvite,
 				)
 
 				// Channel group routes
