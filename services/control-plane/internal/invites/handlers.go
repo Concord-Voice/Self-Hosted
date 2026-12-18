@@ -264,8 +264,8 @@ func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUs
 		insertErr := h.db.QueryRow(`
 			INSERT INTO server_invites (id, server_id, code, created_by, max_uses, expires_at, created_at)
 			SELECT $1, $2, $3, $4, $5, $6, NOW()
-			WHERE NOT EXISTS (SELECT 1 FROM server_vanity_invites WHERE slug = LOWER($3))
-			  AND NOT EXISTS (SELECT 1 FROM server_vanity_invite_holdbacks WHERE slug = LOWER($3) AND held_until > NOW())
+			WHERE NOT EXISTS (SELECT 1 FROM server_vanity_invites WHERE slug = LOWER($3::text))
+			  AND NOT EXISTS (SELECT 1 FROM server_vanity_invite_holdbacks WHERE slug = LOWER($3::text) AND held_until > NOW())
 			RETURNING created_at
 		`, invite.ID, serverID, code, userID, maxUsesPtr, expiresAt).Scan(&invite.CreatedAt)
 

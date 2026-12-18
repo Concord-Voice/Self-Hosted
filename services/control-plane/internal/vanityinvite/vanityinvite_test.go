@@ -57,8 +57,8 @@ func TestValidateSlug_ReservedAndBrandSquatting(t *testing.T) {
 		"api", "download", "friends", "login", "well-known",
 		"concord", "concordvoice", "concord-voice", "concrod", "conc0rd",
 		"concord-hq", "con-cord-team", "c0nc0rd",
-		"official", "offical", "0ff1c1al",
-		"support", "suport", "5upp0rt",
+		"official", "offical", "0ff1c1al", //nolint:misspell
+		"support", "suport", "5upp0rt", //nolint:misspell
 		"security", "5ecur1ty",
 		"verified", "verifed", "ver1f1ed",
 		"admin", "admnin", "4dmin", "adm1n",
