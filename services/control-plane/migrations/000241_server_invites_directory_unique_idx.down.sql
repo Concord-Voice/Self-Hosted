@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS idx_server_invites_one_active_directory;

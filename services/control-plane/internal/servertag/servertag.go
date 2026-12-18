@@ -335,6 +335,12 @@ func isMarkupDelimiter(r rune) bool {
 	}
 }
 
+// IsReservedText reports whether text normalizes (NFKD + confusable folding)
+// to a reserved impersonation word.
+func IsReservedText(text string) bool {
+	return isReservedText(text)
+}
+
 func isReservedText(text string) bool {
 	decomposed := norm.NFKD.String(text)
 	_, ok := reservedTags[foldConfusables(decomposed)]

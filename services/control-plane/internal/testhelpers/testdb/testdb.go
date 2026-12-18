@@ -369,6 +369,7 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		channel_keys,
 		pending_key_requests,
 		messages,
+		server_directory_listings,
 		server_invites,
 		channel_read_states,
 		user_preferences,

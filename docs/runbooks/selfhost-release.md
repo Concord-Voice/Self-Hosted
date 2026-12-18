@@ -214,6 +214,23 @@ prefix of the last stderr line from a fixed list (for example
 or `other`. The row never carries the output itself. Rerun acceptance on the
 same build to read the cause before deciding on a fix.
 
+**2026-12-18 — still HOLD.**
+[Run `50222610790`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/50222610790)
+repeated the test on the same build with those rows. The fresh-host lane
+passed, including `lifecycle/stopped_health`, so the first fresh-host failure
+did not recur. The upgrade lane again recorded `upgrade/archive_switch` with
+`COMMAND_FAILED`, but with no `wrapper_` row: `stop`, `down` and `status` did
+not fail. The failing command is one of the switch's file steps: the `.env`
+copy into the new tree, or one of the two `mv -T` moves. The earlier reading of
+the first upgrade failure as a failed `stop` was not supported by its receipt.
+
+Since this revision, a failed file step of the switch adds one diagnostic row
+ahead of `archive_switch`: `switch_<step>_<cause>`. The step is `env_copy`,
+`move_prior` or `move_candidate`. The cause is `timeout` for exit 124, a fixed
+class of the error text at the end of the last stderr line
+(`permission_denied`, `not_permitted`, `missing`, `exists`, `cross_device`,
+`read_only` or `busy`), or `other`. The row never carries a path or the output.
+
 ## v0.4.1 publication decision
 
 ### Reviewed replacement for the permissions patch
