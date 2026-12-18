@@ -523,6 +523,27 @@ func (r *recordingChannelsVoiceEnforcer) RecheckChannel(serverID, channelID stri
 func (r *recordingChannelsVoiceEnforcer) RecheckServer(string)        {}
 func (r *recordingChannelsVoiceEnforcer) DisconnectUser(string, string) {}
 
+type recordingChannelsPresenceRecheck struct {
+	preparedChannels [][]string
+	captured         int
+	executed         int
+}
+
+type dummyPresenceRecheckPlan struct{}
+
+func (dummyPresenceRecheckPlan) HasWork() bool { return true }
+
+func (r *recordingChannelsPresenceRecheck) PrepareCapture(_ context.Context, _ string, channelIDs []string, _ *string) (rbac.PresenceRecheckPlan, error) {
+	r.preparedChannels = append(r.preparedChannels, channelIDs)
+	return dummyPresenceRecheckPlan{}, nil
+}
+func (r *recordingChannelsPresenceRecheck) CaptureVisibility(context.Context, *sql.Tx, rbac.PresenceRecheckPlan) error {
+	r.captured++
+	return nil
+}
+func (r *recordingChannelsPresenceRecheck) Execute(rbac.PresenceRecheckPlan)         { r.executed++ }
+func (r *recordingChannelsPresenceRecheck) Abandon(rbac.PresenceRecheckPlan, string) {}
+
 func TestUpdateChannel_SFWToNSFWVoiceTriggersVoiceEnforcer(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "chan_voice_enforcer_owner")
@@ -533,6 +554,8 @@ func TestUpdateChannel_SFWToNSFWVoiceTriggersVoiceEnforcer(t *testing.T) {
 	resolver := rbac.NewResolver(ts.DB, permCache, log)
 	auditWriter := rbac.NewAuditWriter(ts.DB, log)
 	rbacHandler := rbac.NewHandler(ts.DB, log, ts.Redis, ts.Hub, resolver, permCache, auditWriter)
+	presenceRec := &recordingChannelsPresenceRecheck{}
+	rbacHandler.SetPresenceRecheck(presenceRec)
 	mfaHandler := mfa.NewHandler(ts.DB, ts.Redis, log, nil, ts.Config.JWTSecret, nil, ts.Config.Environment)
 	serverEntCache := entitlements.NewServerCacheForInstance(ts.Redis, ts.DB, ts.Config.InstanceType)
 
@@ -557,8 +580,9 @@ func TestUpdateChannel_SFWToNSFWVoiceTriggersVoiceEnforcer(t *testing.T) {
 	}, owner.AccessToken)
 	require.Equal(t, http.StatusOK, wText.Code, wText.Body.String())
 	assert.Empty(t, rec.recheckedChannels)
+	assert.Empty(t, presenceRec.preparedChannels)
 
-	// Voice SFW -> NSFW triggers RecheckChannel once (including occupied-channel rich-presence clear path).
+	// Voice SFW -> NSFW triggers RecheckChannel once and runs scoped PresenceRecheck on voiceID.
 	_, err := ts.DB.Exec(`INSERT INTO voice_participants (channel_id, user_id) VALUES ($1, $2)`, voiceID, owner.ID)
 	require.NoError(t, err)
 	wVoice := doNSFWLocalRequest(t, router, http.MethodPatch, pathChannelsPrefix+voiceID, map[string]any{
@@ -568,6 +592,9 @@ func TestUpdateChannel_SFWToNSFWVoiceTriggersVoiceEnforcer(t *testing.T) {
 	}, owner.AccessToken)
 	require.Equal(t, http.StatusOK, wVoice.Code, wVoice.Body.String())
 	assert.Equal(t, [][2]string{{serverID, voiceID}}, rec.recheckedChannels)
+	assert.Equal(t, [][]string{{voiceID}}, presenceRec.preparedChannels)
+	assert.Equal(t, 1, presenceRec.captured)
+	assert.Equal(t, 1, presenceRec.executed)
 
 	// Already-NSFW voice name rename does NOT re-trigger.
 	wRename := doNSFWLocalRequest(t, router, http.MethodPatch, pathChannelsPrefix+voiceID, map[string]any{

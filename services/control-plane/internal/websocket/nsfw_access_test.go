@@ -340,3 +340,105 @@ func TestNSFWAccessHelpers_ErrorAndCacheBranches(t *testing.T) {
 		assert.False(t, ok)
 	})
 }
+
+type permitAllNSFWVoiceVis struct {
+	ChannelPermissionChecker
+}
+
+func (permitAllNSFWVoiceVis) FilterVisibleChannelIDsForUser(_ context.Context, _ string, channelIDs []string) ([]string, error) {
+	return channelIDs, nil
+}
+
+func (permitAllNSFWVoiceVis) FilterVisibleUsersForChannelsFresh(_ context.Context, _ string, channelIDs, candidateUserIDs []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(channelIDs))
+	for _, chID := range channelIDs {
+		out[chID] = candidateUserIDs
+	}
+	return out, nil
+}
+
+func TestVoiceBootstrapAndCounts_NSFWAccessGate(t *testing.T) {
+	setup := setupMessageTest(t)
+	ctx := context.Background()
+
+	ineligible := addHubMemberClient(t, setup, "vb_inelig")
+	eligible := addHubMemberClient(t, setup, "vb_elig")
+	seedWSNSFWAgeRecord(t, setup, eligible.UserID, true, true)
+	seedWSNSFWPrivacy(t, setup, eligible.UserID, true)
+
+	serverID := setup.user2
+	sfwVoiceID := uuid.New()
+	nsfwVoiceID := uuid.New()
+	_, err := setup.db.Exec(
+		`INSERT INTO channels (id, server_id, name, type, is_nsfw) VALUES
+		 ($1, $3, 'vb-sfw-voice', 'voice', FALSE),
+		 ($2, $3, 'vb-nsfw-voice', 'voice', TRUE)`,
+		sfwVoiceID.String(), nsfwVoiceID.String(), serverID.String(),
+	)
+	require.NoError(t, err)
+
+	_, err = setup.db.Exec(
+		`INSERT INTO voice_participants (channel_id, user_id) VALUES ($1, $3), ($2, $3)`,
+		sfwVoiceID.String(), nsfwVoiceID.String(), setup.user1.String(),
+	)
+	require.NoError(t, err)
+
+	setup.hub.channelPermissionChecker = permitAllNSFWVoiceVis{setup.hub.channelPermissionChecker}
+
+	t.Run("queryBootstrapServerVoiceRows excludes NSFW voice channels for ineligible viewers", func(t *testing.T) {
+		ineligRows, ineligChans, err := setup.hub.queryBootstrapServerVoiceRows(ctx, ineligible.UserID)
+		require.NoError(t, err)
+		assert.Contains(t, ineligChans, sfwVoiceID.String())
+		assert.NotContains(t, ineligChans, nsfwVoiceID.String())
+		for _, row := range ineligRows {
+			assert.NotEqual(t, nsfwVoiceID.String(), row.channelID)
+		}
+
+		eligRows, eligChans, err := setup.hub.queryBootstrapServerVoiceRows(ctx, eligible.UserID)
+		require.NoError(t, err)
+		assert.Contains(t, eligChans, sfwVoiceID.String())
+		assert.Contains(t, eligChans, nsfwVoiceID.String())
+		assert.GreaterOrEqual(t, len(eligRows), 2)
+	})
+
+	t.Run("computeVisibleCountsForServer and filterSubscribedVoiceCounts enforce NSFW gate", func(t *testing.T) {
+		occupancy, err := setup.hub.queryVoiceChannelOccupancy(ctx)
+		require.NoError(t, err)
+		serverOcc := occupancy[serverID]
+		require.Len(t, serverOcc, 2)
+
+		perUser, ok := setup.hub.computeVisibleCountsForServer(
+			ctx, permitAllNSFWVoiceVis{}, serverID, serverOcc, []uuid.UUID{ineligible.UserID, eligible.UserID},
+		)
+		require.True(t, ok)
+		assert.Equal(t, 1, perUser[ineligible.UserID], "ineligible member must only count SFW voice channel")
+		assert.Equal(t, 2, perUser[eligible.UserID], "eligible member counts both SFW and NSFW voice channels")
+
+		ineligCounts, failedInelig := setup.hub.filterSubscribedVoiceCounts(ctx, ineligible.UserID, []uuid.UUID{serverID}, occupancy)
+		assert.Empty(t, failedInelig)
+		assert.Equal(t, 1, ineligCounts[serverID.String()])
+
+		eligCounts, failedElig := setup.hub.filterSubscribedVoiceCounts(ctx, eligible.UserID, []uuid.UUID{serverID}, occupancy)
+		assert.Empty(t, failedElig)
+		assert.Equal(t, 2, eligCounts[serverID.String()])
+	})
+
+	t.Run("count NSFW filters fail closed on DB error", func(t *testing.T) {
+		failDB := sql.OpenDB(failingWSConnector{})
+		defer func() { _ = failDB.Close() }()
+		hFail := &Hub{db: failDB}
+
+		channels := []voiceChannelOccupancy{
+			{serverID: serverID, channelID: nsfwVoiceID, count: 1, isNSFW: true},
+		}
+		_, ok := hFail.filterNSFWVisibleCounts(ctx, channels, []string{eligible.UserID.String()}, map[string][]string{
+			nsfwVoiceID.String(): {eligible.UserID.String()},
+		})
+		assert.False(t, ok)
+
+		_, ok = hFail.filterNSFWSubscribedVoiceChannels(ctx, eligible.UserID, []string{nsfwVoiceID.String()}, map[string]voiceChannelOccupancy{
+			nsfwVoiceID.String(): channels[0],
+		})
+		assert.False(t, ok)
+	})
+}

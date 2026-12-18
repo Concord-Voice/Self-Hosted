@@ -1274,7 +1274,6 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	if channel.IsNSFW && !prior.IsNSFW {
 		h.revalidateNSFWChannelSubscriptions(serverID, channelID)
 		h.recheckNSFWVoiceChannel(serverID, channelID, prior.isVoice())
-		h.disconnectIneligibleNSFWVoicePresence(c.Request.Context(), serverID, channelID, prior.isVoice())
 	}
 	if prior.isVoice() && prior.IsNSFW != channel.IsNSFW {
 		h.broadcastLinkedChannelNSFWUpdates(serverID, channelID)
@@ -1543,15 +1542,29 @@ func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, to
 }
 
 func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, channelAuthorityState, error) {
-	var channel models.Channel
-	channel.ID = channelID
-	channel.Name = req.Name
-	channel.Type = req.Type
-	var none channelAuthorityState
+	if h.authority != nil && req.Type == "voice" && req.IsNSFW != nil && *req.IsNSFW {
+		var (
+			channel models.Channel
+			locked  channelAuthorityState
+		)
+		plan, err := h.authority.RunChannelAuthorityMutation(ctx, serverID, []string{channelID},
+			func(txCtx context.Context, tx *sql.Tx) error {
+				var txErr error
+				channel, locked, txErr = h.executeOrdinaryChannelUpdateTx(txCtx, tx, serverID, userID, tokenEpoch, channelID, req)
+				return txErr
+			}, userID,
+		)
+		if err != nil {
+			return models.Channel{}, channelAuthorityState{}, err
+		}
+		h.authority.CompleteChannelAuthorityMutation(ctx, serverID, []string{channelID}, plan)
+		return channel, locked, nil
+	}
 
+	var none channelAuthorityState
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
-		return channel, none, fmt.Errorf("begin channel update transaction: %w", err)
+		return models.Channel{}, none, fmt.Errorf("begin channel update transaction: %w", err)
 	}
 	defer func() {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
@@ -1559,8 +1572,25 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 		}
 	}()
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
+		return models.Channel{}, none, err
+	}
+	channel, locked, err := h.executeOrdinaryChannelUpdateTx(ctx, tx, serverID, userID, tokenEpoch, channelID, req)
+	if err != nil {
 		return channel, none, err
 	}
+	if err := tx.Commit(); err != nil {
+		return channel, none, fmt.Errorf("commit channel update transaction: %w", err)
+	}
+	return channel, locked, nil
+}
+
+func (h *Handler) executeOrdinaryChannelUpdateTx(ctx context.Context, tx *sql.Tx, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, channelAuthorityState, error) {
+	var channel models.Channel
+	channel.ID = channelID
+	channel.Name = req.Name
+	channel.Type = req.Type
+	var none channelAuthorityState
+
 	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
 		return channel, none, err
 	}
@@ -1605,9 +1635,6 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 	}
 	if err := h.syncChannelNSFWUpdateTx(ctx, tx, serverID, channelID, locked, channel.IsNSFW); err != nil {
 		return channel, none, err
-	}
-	if err := tx.Commit(); err != nil {
-		return channel, none, fmt.Errorf("commit channel update transaction: %w", err)
 	}
 	return channel, locked, nil
 }
