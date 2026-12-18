@@ -8649,6 +8649,351 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /directory/servers:
+    get:
+      tags:
+      - Directory
+      summary: Search the Airspace public server directory
+      description: 'Search and filter listed servers in the non-curated Airspace public
+        directory (#719). Results are ordered strictly deterministically (`newest`,
+        `name_asc`, or `members_desc`) with zero curated, recommended, or boost-weighted
+        ranking. NSFW listings (`effective_nsfw=true`) are gated fail-closed on
+        `age.CanAccessNSFW` (18+ verified and `nsfw_access_enabled=true`).
+
+
+        Rate limit: 60 requests per minute (per user).
+
+        '
+      operationId: searchDirectoryServers
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: q
+        in: query
+        schema:
+          type: string
+        description: Full-text prefix query matched against server name, description, tags, and keywords.
+      - name: tags
+        in: query
+        schema:
+          type: string
+        description: Comma-separated topic tag slugs (match-all).
+      - name: language
+        in: query
+        schema:
+          type: string
+        description: ISO 639-1 primary language code or `multi`.
+      - name: adults_only
+        in: query
+        schema:
+          type: boolean
+      - name: nsfw
+        in: query
+        schema:
+          type: string
+          enum:
+          - exclude
+          - include
+          - only
+          default: exclude
+        description: NSFW filter mode. Requests for `include` or `only` fail closed when the caller lacks NSFW access.
+      - name: has_tag
+        in: query
+        schema:
+          type: boolean
+        description: Filter by active Mach 2+ server tag presence.
+      - name: server_tag
+        in: query
+        schema:
+          type: string
+          maxLength: 16
+        description: Case-insensitive prefix match against active Mach 2+ server tags.
+      - name: sort
+        in: query
+        schema:
+          type: string
+          enum:
+          - newest
+          - name_asc
+          - members_desc
+          default: newest
+      - name: cursor
+        in: query
+        schema:
+          type: string
+        description: Opaque base64url keyset pagination cursor.
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 24
+      responses:
+        '200':
+          description: Matching directory listings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PublicServerListing'
+                  next_cursor:
+                    type: string
+                    nullable: true
+        '400':
+          description: Invalid query parameter or cursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /servers/{id}/directory:
+    get:
+      tags:
+      - Directory
+      summary: Get server directory configuration
+      description: 'Read Airspace directory listing configuration for a server. Requires
+        `manage_server` permission.
+
+
+        Rate limit: 30 requests per minute (per user).
+
+        '
+      operationId: getServerDirectory
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Server directory configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  directory:
+                    $ref: '#/components/schemas/ServerDirectoryConfig'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      tags:
+      - Directory
+      summary: Update server directory listing
+      description: 'Create or update a server''s Airspace directory listing and sync
+        its permanent system-owned directory invite. Requires `manage_server` permission
+        and inline MFA confirmation when MFA enforcement is enabled on the server.
+
+
+        Refuses `is_listed: true` if the server is TOS-delisted (`403 directory_delisted`)
+        and refuses clearing `is_nsfw` while 1/3 or more top-level channels are NSFW
+        (`409 auto_nsfw_locked`).
+
+
+        Rate limit: 10 requests per minute (per user).
+
+        '
+      operationId: upsertServerDirectory
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertDirectoryRequest'
+      responses:
+        '200':
+          description: Updated directory configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  directory:
+                    $ref: '#/components/schemas/ServerDirectoryConfig'
+        '400':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions or server delisted (`directory_delisted`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Auto-NSFW locked (`auto_nsfw_locked`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags:
+      - Directory
+      summary: Unlist server from Airspace directory
+      description: 'Unlist a server from the Airspace directory and immediately revoke
+        its active permanent directory invite. Requires `manage_server` permission.
+
+
+        Rate limit: 10 requests per minute (per user).
+
+        '
+      operationId: deleteServerDirectory
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Server unlisted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /servers/{id}/directory/rotate-invite:
+    post:
+      tags:
+      - Directory
+      summary: Rotate permanent directory invite code
+      description: 'Revoke the current permanent directory invite and mint a fresh
+        system-owned permanent code. Requires `manage_server` permission and an
+        active listing (`409 not_listed` otherwise).
+
+
+        Rate limit: 5 requests per minute (per user).
+
+        '
+      operationId: rotateDirectoryInvite
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
+      responses:
+        '200':
+          description: New permanent directory invite code
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invite_code:
+                    type: string
+        '409':
+          description: Server is not currently listed (`not_listed`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /admin/directory/servers/{id}/delist:
+    post:
+      tags:
+      - Directory
+      summary: Delist a server from Airspace (admin)
+      description: 'Reactive TOS/abuse delisting. Sets `is_listed=false`, records
+        `delisted_at` and `delisted_reason`, revokes active directory invites, and
+        writes an append-only `admin_audit_log` row. Gated by `X-Admin-Token`
+        (`DIRECTORY_ADMIN_TOKEN`).
+
+
+        Rate limit: 30 requests per minute (per user, fail-closed).
+
+        '
+      operationId: adminDelistDirectoryServer
+      security:
+      - BearerAuth: []
+        AdminTokenAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - reason
+              properties:
+                reason:
+                  type: string
+                  minLength: 3
+                  maxLength: 500
+      responses:
+        '200':
+          description: Server delisted
+        '403':
+          description: Invalid admin token
+        '404':
+          description: Server not found
+        '503':
+          description: Directory moderation disabled (`DIRECTORY_ADMIN_TOKEN` unset)
+  /admin/directory/servers/{id}/reinstate:
+    post:
+      tags:
+      - Directory
+      summary: Reinstate a delisted server in Airspace (admin)
+      description: 'Clears `delisted_at` and `delisted_reason` (leaving `is_listed=false`
+        until the server admin opts back in) and writes an append-only `admin_audit_log`
+        row. Gated by `X-Admin-Token` (`DIRECTORY_ADMIN_TOKEN`).
+
+
+        Rate limit: 30 requests per minute (per user, fail-closed).
+
+        '
+      operationId: adminReinstateDirectoryServer
+      security:
+      - BearerAuth: []
+        AdminTokenAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+                  maxLength: 500
+      responses:
+        '200':
+          description: Server reinstated
+        '403':
+          description: Invalid admin token
+        '404':
+          description: Server not found
+        '503':
+          description: Directory moderation disabled (`DIRECTORY_ADMIN_TOKEN` unset)
   /admin/redemption/codes:
     post:
       tags:
@@ -14692,6 +15037,9 @@ paths:
                   - servers.billing_cancel
                   - servers.vanity_invite_set
                   - servers.vanity_invite_delete
+                  - servers.directory_update
+                  - servers.directory_delete
+                  - servers.directory_rotate_invite
       responses:
         '200':
           description: WebAuthn assertion options (CredentialAssertion)
@@ -26482,6 +26830,10 @@ components:
           format: uuid
         name:
           type: string
+        description:
+          type: string
+          nullable: true
+          maxLength: 500
         icon_url:
           type: string
           nullable: true
@@ -26786,6 +27138,9 @@ components:
         created_by:
           type: string
           format: uuid
+          nullable: true
+        is_directory_invite:
+          type: boolean
         max_uses:
           type: integer
           nullable: true
@@ -26807,6 +27162,126 @@ components:
         properties:
           creator_username:
             type: string
+            nullable: true
+    PublicServerListing:
+      type: object
+      properties:
+        server_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        description:
+          type: string
+        icon_url:
+          type: string
+          nullable: true
+        banner_url:
+          type: string
+          nullable: true
+        primary_language:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        keywords:
+          type: array
+          items:
+            type: string
+        is_adults_only:
+          type: boolean
+        is_nsfw:
+          type: boolean
+        auto_nsfw:
+          type: boolean
+        effective_nsfw:
+          type: boolean
+        member_count:
+          type: integer
+        invite_code:
+          type: string
+        server_tier:
+          $ref: '#/components/schemas/ServerTier'
+        server_tag:
+          allOf:
+          - $ref: '#/components/schemas/ServerTag'
+          nullable: true
+        listed_at:
+          type: string
+          format: date-time
+    ServerDirectoryConfig:
+      type: object
+      properties:
+        server_id:
+          type: string
+          format: uuid
+        is_listed:
+          type: boolean
+        description:
+          type: string
+        primary_language:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        keywords:
+          type: array
+          items:
+            type: string
+        is_adults_only:
+          type: boolean
+        is_nsfw:
+          type: boolean
+        auto_nsfw:
+          type: boolean
+        effective_nsfw:
+          type: boolean
+        invite_code:
+          type: string
+          nullable: true
+        listed_at:
+          type: string
+          format: date-time
+          nullable: true
+        delisted_at:
+          type: string
+          format: date-time
+          nullable: true
+        delisted_reason:
+          type: string
+          nullable: true
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+    UpsertDirectoryRequest:
+      type: object
+      required:
+      - is_listed
+      properties:
+        is_listed:
+          type: boolean
+        description:
+          type: string
+          maxLength: 240
+        primary_language:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        keywords:
+          type: array
+          items:
+            type: string
+        is_adults_only:
+          type: boolean
+        is_nsfw:
+          type: boolean
+        mfa_code:
+          type: string
     ChannelKey:
       type: object
       properties:

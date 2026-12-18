@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurefence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
@@ -28,9 +29,11 @@ import (
 )
 
 const (
-	errMsgInvalidServerID   = "Invalid server ID"
-	errMsgInvalidInviteCode = "Invalid invite code"
-	errMsgFailedJoinServer  = "Failed to join server"
+	errMsgInvalidServerID       = "Invalid server ID"
+	errMsgInvalidInviteCode     = "Invalid invite code"
+	errMsgFailedJoinServer      = "Failed to join server"
+	errMsgFailedRevokeInvite    = "Failed to revoke invite"
+	errMsgFailedFetchInviteInfo = "Failed to fetch invite info"
 )
 
 // PublicInviteIconSVG is the shared anonymous fallback for invite icon routes.
@@ -151,16 +154,18 @@ func validateInvite(invite models.ServerInvite) (int, string) {
 }
 
 type publicInvitePreview struct {
-	serverID   string
-	serverName string
-	serverIcon *string
-	tagText    sql.NullString
-	tagIcon    sql.NullString
-	tagColor   sql.NullString
-	expiresAt  *time.Time
-	isRevoked  bool
-	maxUses    *int
-	useCount   int
+	serverID          string
+	serverName        string
+	serverIcon        *string
+	tagText           sql.NullString
+	tagIcon           sql.NullString
+	tagColor          sql.NullString
+	expiresAt         *time.Time
+	isRevoked         bool
+	maxUses           *int
+	useCount          int
+	isDirectoryInvite bool
+	effectiveNSFW     bool
 }
 
 func (p publicInvitePreview) valid(now time.Time) bool {
@@ -250,24 +255,19 @@ func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUs
 			return models.ServerInvite{}, false
 		}
 
+		createdByCopy := userID
 		invite := models.ServerInvite{
 			ID:        uuid.New().String(),
 			ServerID:  serverID,
 			Code:      code,
-			CreatedBy: userID,
+			CreatedBy: &createdByCopy,
 			MaxUses:   maxUsesPtr,
 			UseCount:  0,
 			ExpiresAt: &expiresAt,
 			IsRevoked: false,
 		}
 
-		insertErr := h.db.QueryRow(`
-			INSERT INTO server_invites (id, server_id, code, created_by, max_uses, expires_at, created_at)
-			SELECT $1, $2, $3::text, $4, $5, $6, NOW()
-			WHERE NOT EXISTS (SELECT 1 FROM server_vanity_invites WHERE slug = LOWER($3::text))
-			  AND NOT EXISTS (SELECT 1 FROM server_vanity_invite_holdbacks WHERE slug = LOWER($3::text) AND held_until > NOW())
-			RETURNING created_at
-		`, invite.ID, serverID, code, userID, maxUsesPtr, expiresAt).Scan(&invite.CreatedAt)
+		insertErr := h.tryInsertInviteAttemptTx(c.Request.Context(), &invite, maxUsesPtr, expiresAt)
 
 		if insertErr != nil {
 			if errors.Is(insertErr, sql.ErrNoRows) || isUniqueViolation(insertErr) {
@@ -283,6 +283,34 @@ func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUs
 	h.log.Error("Failed to create unique invite code after retries")
 	c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create invite"})
 	return models.ServerInvite{}, false
+}
+
+func (h *Handler) tryInsertInviteAttemptTx(
+	ctx context.Context, invite *models.ServerInvite, maxUsesPtr *int, expiresAt time.Time,
+) error {
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('concord.vanity_invite.slug:' || LOWER($1::text), 0))`, invite.Code); err != nil {
+		return err
+	}
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO server_invites (id, server_id, code, created_by, max_uses, expires_at, created_at)
+		SELECT $1, $2, $3::text, $4, $5, $6, NOW()
+		WHERE NOT EXISTS (SELECT 1 FROM server_vanity_invites WHERE slug = LOWER($3::text))
+		  AND NOT EXISTS (SELECT 1 FROM server_vanity_invite_holdbacks WHERE slug = LOWER($3::text) AND held_until > NOW())
+		RETURNING created_at
+	`, invite.ID, invite.ServerID, invite.Code, invite.CreatedBy, maxUsesPtr, expiresAt).Scan(&invite.CreatedAt)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (h *Handler) broadcastMemberJoined(ctx context.Context, serverID, userID string) {
@@ -533,11 +561,11 @@ func (h *Handler) ListInvites(c *gin.Context) {
 	}
 
 	rows, err := h.db.Query(`
-		SELECT si.id, si.server_id, si.code, si.created_by, si.max_uses,
-		       si.use_count, si.expires_at, si.is_revoked, si.created_at,
+		SELECT si.id, si.server_id, si.code, si.created_by, si.is_directory_invite,
+		       si.max_uses, si.use_count, si.expires_at, si.is_revoked, si.created_at,
 		       u.username AS creator_username
 		FROM server_invites si
-		INNER JOIN users u ON si.created_by = u.id
+		LEFT JOIN users u ON si.created_by = u.id
 		WHERE si.server_id = $1
 		ORDER BY si.created_at DESC
 	`, serverID)
@@ -552,7 +580,7 @@ func (h *Handler) ListInvites(c *gin.Context) {
 	for rows.Next() {
 		var inv models.ServerInviteWithCreator
 		if err := rows.Scan(
-			&inv.ID, &inv.ServerID, &inv.Code, &inv.CreatedBy,
+			&inv.ID, &inv.ServerID, &inv.Code, &inv.CreatedBy, &inv.IsDirectoryInvite,
 			&inv.MaxUses, &inv.UseCount, &inv.ExpiresAt,
 			&inv.IsRevoked, &inv.CreatedAt, &inv.CreatorUsername,
 		); err != nil {
@@ -589,13 +617,36 @@ func (h *Handler) RevokeInvite(c *gin.Context) {
 		return
 	}
 
+	var isDirectoryInvite, alreadyRevoked bool
+	lookupErr := h.db.QueryRow(`
+		SELECT is_directory_invite, is_revoked
+		FROM server_invites
+		WHERE id = $1 AND server_id = $2
+	`, inviteID, serverID).Scan(&isDirectoryInvite, &alreadyRevoked)
+	if errors.Is(lookupErr, sql.ErrNoRows) || (lookupErr == nil && alreadyRevoked) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Invite not found or already revoked"})
+		return
+	}
+	if lookupErr != nil {
+		h.log.Error("Failed to look up invite for revoke", "error", lookupErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRevokeInvite})
+		return
+	}
+	if isDirectoryInvite {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "Directory invites cannot be revoked directly; unlist the server or rotate the directory invite instead",
+			"code":  "directory_invite_protected",
+		})
+		return
+	}
+
 	result, err := h.db.Exec(`
 		UPDATE server_invites SET is_revoked = TRUE
 		WHERE id = $1 AND server_id = $2 AND is_revoked = FALSE
 	`, inviteID, serverID)
 	if err != nil {
-		h.log.Error("Failed to revoke invite", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to revoke invite"})
+		h.log.Error(errMsgFailedRevokeInvite, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRevokeInvite})
 		return
 	}
 
@@ -649,7 +700,11 @@ func (h *Handler) JoinServer(c *gin.Context) {
 
 	var rejection *joinRejection
 	if errors.As(err, &rejection) {
-		c.JSON(rejection.status, gin.H{"error": rejection.msg})
+		body := gin.H{"error": rejection.msg}
+		if rejection.code != "" {
+			body["code"] = rejection.code
+		}
+		c.JSON(rejection.status, body)
 		return
 	}
 	// A DURABLE join whose presence delivery failed must NOT return here. The
@@ -745,6 +800,12 @@ func (h *Handler) completeInviteJoinTx(
 		return joinResult{}, &joinRejection{status: status, msg: msg}
 	}
 
+	if rej, gateErr := checkDirectoryNSFWGateTx(ctx, tx, invite, userID); gateErr != nil {
+		return joinResult{}, gateErr
+	} else if rej != nil {
+		return joinResult{}, rej
+	}
+
 	if status, msg, checkErr := checkBanAndMembership(tx, invite.ServerID, userID); checkErr != nil {
 		return joinResult{}, fmt.Errorf("check ban/membership: %w", checkErr)
 	} else if status != 0 {
@@ -788,6 +849,7 @@ func (h *Handler) completeInviteJoinTx(
 type joinRejection struct {
 	status int
 	msg    string
+	code   string
 }
 
 func (e *joinRejection) Error() string { return e.msg }
@@ -819,15 +881,45 @@ func (h *Handler) hydrateJoinerPresence(ctx context.Context, viewerID string) {
 	}
 }
 
+func checkDirectoryNSFWGateTx(ctx context.Context, tx *sql.Tx, invite models.ServerInvite, userID string) (*joinRejection, error) {
+	if !invite.IsDirectoryInvite {
+		return nil, nil
+	}
+	var effectiveNSFW bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT effective_nsfw
+		FROM server_directory_listings
+		WHERE server_id = $1
+	`, invite.ServerID).Scan(&effectiveNSFW)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !effectiveNSFW) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("check directory invite nsfw status: %w", err)
+	}
+	canAccess, err := age.CanAccessNSFW(ctx, tx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("check user nsfw access: %w", err)
+	}
+	if !canAccess {
+		return &joinRejection{
+			status: http.StatusForbidden,
+			msg:    "NSFW access is required to join this server",
+			code:   "nsfw_access_required",
+		}, nil
+	}
+	return nil, nil
+}
+
 func (h *Handler) lookupInvite(tx *sql.Tx, code string) (models.ServerInvite, error) {
 	var invite models.ServerInvite
 	err := tx.QueryRow(`
-		SELECT id, server_id, code, created_by, max_uses, use_count, expires_at, is_revoked, created_at
+		SELECT id, server_id, code, created_by, is_directory_invite, max_uses, use_count, expires_at, is_revoked, created_at
 		FROM server_invites
 		WHERE code = $1
 		FOR UPDATE
 	`, code).Scan(
-		&invite.ID, &invite.ServerID, &invite.Code, &invite.CreatedBy,
+		&invite.ID, &invite.ServerID, &invite.Code, &invite.CreatedBy, &invite.IsDirectoryInvite,
 		&invite.MaxUses, &invite.UseCount, &invite.ExpiresAt,
 		&invite.IsRevoked, &invite.CreatedAt,
 	)
@@ -853,13 +945,16 @@ func (h *Handler) lookupPublicInvitePreview(code string) (publicInvitePreview, e
 	var preview publicInvitePreview
 	err := h.db.QueryRow(`
 		SELECT si.expires_at, si.is_revoked, si.max_uses, si.use_count,
+		       si.is_directory_invite, COALESCE(sdl.effective_nsfw, FALSE),
 		       s.id, s.name, s.icon_url, s.tag_text, s.tag_icon, s.tag_color
 		FROM server_invites si
 		INNER JOIN servers s ON si.server_id = s.id
+		LEFT JOIN server_directory_listings sdl ON sdl.server_id = s.id
 		WHERE si.code = $1
 		  AND NOT EXISTS (SELECT 1 FROM account_erasure_jobs j WHERE j.user_id = s.owner_id)
 	`, code).Scan(
 		&preview.expiresAt, &preview.isRevoked, &preview.maxUses, &preview.useCount,
+		&preview.isDirectoryInvite, &preview.effectiveNSFW,
 		&preview.serverID, &preview.serverName, &preview.serverIcon,
 		&preview.tagText, &preview.tagIcon, &preview.tagColor,
 	)
@@ -894,7 +989,7 @@ func (h *Handler) GetPublicInvitePreview(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch invite preview"})
 		return
 	}
-	if !found || !preview.valid(time.Now().UTC()) {
+	if !found || !preview.valid(time.Now().UTC()) || (preview.isDirectoryInvite && preview.effectiveNSFW) {
 		c.JSON(http.StatusOK, gin.H{"valid": false})
 		return
 	}
@@ -937,13 +1032,29 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 
 	info, found, err := h.resolveInviteInfo(c.Request.Context(), code)
 	if err != nil {
-		h.log.Error("Failed to fetch invite info", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch invite info"})
+		h.log.Error(errMsgFailedFetchInviteInfo, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchInviteInfo})
 		return
 	}
 	if !found {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgInvalidInviteCode})
 		return
+	}
+
+	if info.isDirectoryInvite && info.effectiveNSFW {
+		canAccess, nsfwErr := age.CanAccessNSFW(c.Request.Context(), h.db, c.GetString("user_id"))
+		if nsfwErr != nil {
+			h.log.Error("Failed to check NSFW access for invite info", "error", nsfwErr)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchInviteInfo})
+			return
+		}
+		if !canAccess {
+			c.JSON(http.StatusForbidden, gin.H{
+				"error": "NSFW access is required to join this server",
+				"code":  "nsfw_access_required",
+			})
+			return
+		}
 	}
 
 	var serverTag *models.ServerTag

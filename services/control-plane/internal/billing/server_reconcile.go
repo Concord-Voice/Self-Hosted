@@ -98,7 +98,7 @@ func resolveServerTierTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID) (s
 	return entitlements.ResolveServerTierCheckedTx(ctx, tx, serverID.String())
 }
 
-func syncVanityInviteGraceTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID, before, after string) error {
+func syncVanityInviteGraceTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID, _, after string) error {
 	if entitlements.ForServer(after).AllowVanityInvite {
 		_, err := tx.ExecContext(ctx, `
 			UPDATE server_vanity_invites
@@ -107,16 +107,13 @@ func syncVanityInviteGraceTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID
 		`, serverID)
 		return err
 	}
-	if entitlements.ForServer(before).AllowVanityInvite {
-		_, err := tx.ExecContext(ctx, `
-			UPDATE server_vanity_invites
-			SET grace_expires_at = COALESCE(grace_expires_at, NOW() + INTERVAL '30 days'),
-			    updated_at = NOW()
-			WHERE server_id = $1 AND slug IS NOT NULL
-		`, serverID)
-		return err
-	}
-	return nil
+	_, err := tx.ExecContext(ctx, `
+		UPDATE server_vanity_invites
+		SET grace_expires_at = NOW() + INTERVAL '30 days',
+		    updated_at = NOW()
+		WHERE server_id = $1 AND slug IS NOT NULL AND grace_expires_at IS NULL
+	`, serverID)
+	return err
 }
 
 type storedServerSub struct {

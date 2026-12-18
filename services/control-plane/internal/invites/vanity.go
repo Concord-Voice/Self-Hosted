@@ -54,6 +54,14 @@ func (e *vanityCooldownError) Error() string {
 	return "vanity invite cooldown active"
 }
 
+type vanityGraceAnchorError struct {
+	holderServerID string
+	graceEnd       time.Time
+}
+
+func (e *vanityGraceAnchorError) Error() string { return errVanitySlugTaken.Error() }
+func (e *vanityGraceAnchorError) Unwrap() error { return errVanitySlugTaken }
+
 // SetMFAVerifier wires the inline MFA verifier for vanity invite mutations.
 func (h *Handler) SetMFAVerifier(v stepup.MFATxCodeVerifier) { h.mfaVerifier = v }
 
@@ -321,6 +329,10 @@ func (h *Handler) PutVanityInvite(c *gin.Context) {
 
 	row, outcome, err := h.putVanityInviteTx(ctx, serverID, userID, middleware.TokenCredentialEpoch(c), targetSlug, confirm)
 	if err != nil {
+		var anchorErr *vanityGraceAnchorError
+		if errors.As(err, &anchorErr) {
+			h.persistFallbackGraceAnchor(ctx, anchorErr.holderServerID, anchorErr.graceEnd)
+		}
 		if rErr := stepup.RefundIfBusy(ctx, err, confirm.charged); rErr != nil {
 			h.log.Warn("Could not refund busy vanity gate attempt", "error", rErr)
 		}
@@ -342,6 +354,9 @@ func (h *Handler) putVanityInviteTx(
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
+		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('concord.vanity_invite.server:' || $1, 0))`, serverID); err != nil {
 		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('concord.vanity_invite.slug:' || $1, 0))`, targetSlug); err != nil {
@@ -533,6 +548,9 @@ func (h *Handler) deleteVanityInviteTx(
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
 		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
 	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('concord.vanity_invite.server:' || $1, 0))`, serverID); err != nil {
+		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
+	}
 	g, err := mfaenforce.LockGateTx(ctx, tx, serverID, userID, stepup.LockForShare, mfaenforce.ServerForShare, tokenEpoch)
 	if err != nil {
 		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
@@ -715,6 +733,9 @@ func (h *Handler) reclaimOrRejectHolderTx(ctx context.Context, tx *sql.Tx, holde
 		return err
 	}
 	if graceEnd.After(now) {
+		if !holder.graceExpires.Valid {
+			return &vanityGraceAnchorError{holderServerID: holder.serverID, graceEnd: graceEnd}
+		}
 		return errVanitySlugTaken
 	}
 	_, err = tx.ExecContext(ctx, `
@@ -723,6 +744,28 @@ func (h *Handler) reclaimOrRejectHolderTx(ctx context.Context, tx *sql.Tx, holde
 		WHERE server_id = $1
 	`, holder.serverID, now)
 	return err
+}
+
+func (h *Handler) persistFallbackGraceAnchor(ctx context.Context, serverID string, graceEnd time.Time) {
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		h.log.Warn("Failed to begin fallback grace anchor tx", "server_id", serverID, "error", err)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
+		return
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE server_vanity_invites
+		SET grace_expires_at = $2
+		WHERE server_id = $1 AND slug IS NOT NULL AND grace_expires_at IS NULL
+	`, serverID, graceEnd); err != nil {
+		h.log.Warn("Failed to persist fallback grace anchor", "server_id", serverID, "error", err)
+		return
+	}
+	_ = tx.Commit()
 }
 
 func (h *Handler) isVanityEligibleForHoldbackTx(ctx context.Context, tx *sql.Tx, row vanityInviteRow, now time.Time) (bool, error) {
@@ -982,15 +1025,17 @@ func (h *Handler) resolvePublicPreview(ctx context.Context, code string) (public
 }
 
 type inviteInfoResult struct {
-	serverID     string
-	serverName   string
-	serverIcon   *string
-	serverBanner *string
-	memberCount  int
-	tagText      sql.NullString
-	tagIcon      sql.NullString
-	tagColor     sql.NullString
-	valid        bool
+	serverID          string
+	serverName        string
+	serverIcon        *string
+	serverBanner      *string
+	memberCount       int
+	tagText           sql.NullString
+	tagIcon           sql.NullString
+	tagColor          sql.NullString
+	isDirectoryInvite bool
+	effectiveNSFW     bool
+	valid             bool
 }
 
 func (h *Handler) resolveInviteInfo(ctx context.Context, code string) (inviteInfoResult, bool, error) {
@@ -1039,15 +1084,18 @@ func (h *Handler) lookupInviteInfoRandom(ctx context.Context, code string) (invi
 	)
 	err := h.db.QueryRowContext(ctx, `
 		SELECT si.server_id, si.expires_at, si.is_revoked, si.max_uses, si.use_count,
+		       si.is_directory_invite, COALESCE(sdl.effective_nsfw, FALSE),
 		       s.name, s.icon_url, s.banner_url,
 		       (SELECT COUNT(*) FROM server_members WHERE server_id = s.id),
 		       s.tag_text, s.tag_icon, s.tag_color
 		FROM server_invites si
 		INNER JOIN servers s ON si.server_id = s.id
+		LEFT JOIN server_directory_listings sdl ON sdl.server_id = s.id
 		WHERE si.code = $1
 		  AND NOT EXISTS (SELECT 1 FROM account_erasure_jobs j WHERE j.user_id = s.owner_id)
 	`, code).Scan(
 		&info.serverID, &expiresAt, &isRevoked, &maxUses, &useCount,
+		&info.isDirectoryInvite, &info.effectiveNSFW,
 		&info.serverName, &info.serverIcon, &info.serverBanner, &info.memberCount,
 		&info.tagText, &info.tagIcon, &info.tagColor,
 	)

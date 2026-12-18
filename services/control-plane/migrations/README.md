@@ -89,9 +89,9 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000241)
+## Existing Migrations (000001–000244)
 
-Migrations 000240–000241 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000240 down migration refuses while any active/in-grace slug or unexpired holdback remains.
+Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -349,6 +349,11 @@ Migrations 000240–000241 add custom vanity invite links (`server_vanity_invite
 | 000237 | add_users_entitlement_version | Adds `users.entitlement_version BIGINT NOT NULL DEFAULT 0 CHECK (entitlement_version >= 0)` (PostgreSQL 16 metadata-only DDL) as a monotonic counter column for cross-replica entitlement fan-out ordering and deduplication. Down drops the column. |
 | 000238 | channel_nsfw_and_privacy_gate | Adds `privacy_settings.nsfw_access_enabled BOOLEAN NOT NULL DEFAULT FALSE` and `channels.is_nsfw BOOLEAN NOT NULL DEFAULT FALSE` under a 3 s `lock_timeout`. Guarded down locks `privacy_settings, channels` in `ACCESS EXCLUSIVE` mode and refuses rollback (`restrict_violation`) while any row has `nsfw_access_enabled = TRUE` or `is_nsfw = TRUE`. |
 | 000239 | channels_top_level_idx | One-statement `CREATE INDEX CONCURRENTLY` partial index `idx_channels_server_top_level` on `channels (server_id) WHERE linked_voice_channel_id IS NULL` for the 1/3 server NSFW channel ratio count. Down drops the index concurrently. |
+| 000240 | airspace_public_directory | Adds `servers.description VARCHAR(500)`, drops `NOT NULL` on `server_invites.created_by`, adds `server_invites.is_directory_invite` + `chk_server_invites_creator_or_directory`, and creates `server_directory_listings` (with `effective_nsfw` generated column, `search_document` `TSVECTOR`, GIN and partial keyset indexes) under a 3 s `lock_timeout`. Guarded down locks `server_directory_listings, server_invites, servers` in `ACCESS EXCLUSIVE` mode and refuses (`restrict_violation`) while active/delisted listings, directory/system invites, or server descriptions exist. |
+| 000241 | server_invites_directory_unique_idx | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` partial unique index `idx_server_invites_one_active_directory` on `server_invites (server_id) WHERE is_directory_invite AND NOT is_revoked`. Down drops the index concurrently. |
+| 000242 | server_invites_directory_constraint_validate | Validates `chk_server_invites_creator_or_directory` on `server_invites` in a separate transaction after `000240` (`NOT VALID`). Down is a no-op (`000240` down drops the constraint). |
+| 000243 | create_server_vanity_invites | Adds `server_vanity_invites`, `server_vanity_invite_holdbacks`, and the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`. Guarded down refuses while any active/in-grace slug or unexpired holdback remains. |
+| 000244 | index_server_invites_lower_code | One-statement `CREATE INDEX CONCURRENTLY` on `server_invites (LOWER(code))` (`idx_server_invites_lower_code`). Down drops the index concurrently. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
