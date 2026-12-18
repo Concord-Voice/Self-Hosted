@@ -30,13 +30,18 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+Servers can now mark individual channels as NSFW, enforcing an age-verified account opt-in gate across channel messages, reactions, pins, media attachments, and voice joins.
+
+### Added
+
+- **Channels & Safety:** Added per-channel `is_nsfw` flagging (synced to linked voice text channels), the account-level `nsfw_access_enabled` privacy opt-in gated fail-closed on 18+ age verification (`valid_age AND nsfw_auth`), server-enforced `403 nsfw_access_required` guards across NSFW channel messages, reactions, pins, attachments, and voice joins, and the 1/3 server NSFW channel ratio helper (`migrations 000237`–`000238`) ([#718](https://github.com/Concord-Voice/Self-Hosted/issues/718)).
+
 ## [0.5.0] - 2026-12-17
 
 You can now offer optional phone MFA through Twilio Verify while keeping email delivery independent. Servers on Mach 2+ and self-hosted deployments can also configure a short Unicode server tag with a curated badge icon and accent color. Before you upgrade, read the breaking changes below: an account-key authority set up on 0.4.0 or 0.4.1 must run `concord-selfhost authority upgrade-contract`, then `concord-selfhost authority renew`, before it starts.
 
 ### Added
 
-- **Channels & Safety:** Added per-channel `is_nsfw` flagging (synced to linked voice text channels), the account-level `nsfw_access_enabled` privacy opt-in gated fail-closed on 18+ age verification (`valid_age AND nsfw_auth`), server-enforced `403 nsfw_access_required` guards across NSFW channel messages, reactions, pins, attachments, and voice joins, and the 1/3 server NSFW channel ratio helper (`migrations 000237`–`000238`) ([#718](https://github.com/Concord-Voice/Self-Hosted/issues/718)).
 - **Billing & Entitlements:** Added Stripe server-boost billing routes (`GET /api/v1/billing/server-plans`, `GET /api/v1/servers/{id}/billing/status`, `POST /api/v1/servers/{id}/billing/checkout-session`, `POST /api/v1/servers/{id}/billing/portal-session`, `POST /api/v1/servers/{id}/billing/cancel`), webhook reconciliation into `server_subscriptions`, `server_billing_cancel_outbox` processing on `DeleteServer`, and Mach 1-exclusive Founders-50 + 30-day free trial eligibility.
 - **Billing & Entitlements:** Added `server_subscriptions` and `server_billing_cancel_outbox` tables (migrations `000231` and `000232`), `PermManageSubscription` (`1 << 36`, `"manage_subscription"`), live `ResolveServerTier` / `ResolveServerTiers` resolution, `OnServerTierChange` cache invalidation and `server_tier_changed` WebSocket broadcasts, ADR-0028 server upload limit parity (`256 MiB` / `512 MiB` / `1 GiB` for Mach 1–3), and the owner-only `allow_role_subscription_management` server setting (`403 owner_only_setting` for non-owners).
 
