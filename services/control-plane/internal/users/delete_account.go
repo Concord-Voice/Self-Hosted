@@ -1585,6 +1585,20 @@ func deleteIncompleteChannelsTx(
 	); err != nil {
 		return nil, nil, fmt.Errorf("delete account: delete incomplete channels: %w", err)
 	}
+	if len(serverIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE server_directory_listings sdl
+			SET auto_nsfw = COALESCE((
+				SELECT COUNT(*) > 0 AND (COUNT(*) FILTER (WHERE c.is_nsfw)) * 3 >= COUNT(*)
+				FROM channels c
+				WHERE c.server_id = sdl.server_id AND c.linked_voice_channel_id IS NULL
+			), FALSE),
+			updated_at = NOW()
+			WHERE sdl.server_id = ANY($1::uuid[])
+		`, pq.Array(serverIDs)); err != nil {
+			return nil, nil, fmt.Errorf("delete account: sync directory auto_nsfw: %w", err)
+		}
+	}
 	return channelIDs, serverIDs, nil
 }
 

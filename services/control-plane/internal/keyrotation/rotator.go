@@ -267,8 +267,24 @@ func deleteIncompleteChannelTx(ctx context.Context, tx *sql.Tx, channelID string
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("close incomplete channels to delete: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE id = $1`, channelID); err != nil {
+	var serverID string
+	err = tx.QueryRowContext(ctx, `DELETE FROM channels WHERE id = $1 RETURNING server_id`, channelID).Scan(&serverID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("fail closed incomplete channel: %w", err)
+	}
+	if err == nil {
+		if _, syncErr := tx.ExecContext(ctx, `
+			UPDATE server_directory_listings sdl
+			SET auto_nsfw = COALESCE((
+				SELECT COUNT(*) > 0 AND (COUNT(*) FILTER (WHERE c.is_nsfw)) * 3 >= COUNT(*)
+				FROM channels c
+				WHERE c.server_id = sdl.server_id AND c.linked_voice_channel_id IS NULL
+			), FALSE),
+			updated_at = NOW()
+			WHERE sdl.server_id = $1
+		`, serverID); syncErr != nil {
+			return nil, fmt.Errorf("sync directory auto_nsfw: %w", syncErr)
+		}
 	}
 	return deletedChannelIDs, nil
 }

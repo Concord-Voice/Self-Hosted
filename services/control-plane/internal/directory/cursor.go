@@ -17,7 +17,7 @@ const (
 	// SortMembersDesc orders listed servers by member count descending, then server_id DESC.
 	SortMembersDesc = "members_desc"
 
-	maxEncodedCursorLen = 512
+	maxEncodedCursorLen = 1024
 )
 
 // Cursor encodes a deterministic keyset pagination position for Airspace search.

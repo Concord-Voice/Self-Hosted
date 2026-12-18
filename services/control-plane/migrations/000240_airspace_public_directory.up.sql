@@ -4,20 +4,15 @@ ALTER TABLE servers
     ADD COLUMN IF NOT EXISTS description VARCHAR(500);
 
 ALTER TABLE server_invites
+    -- squawk-ignore ban-drop-not-null
     ALTER COLUMN created_by DROP NOT NULL;
 
 ALTER TABLE server_invites
     ADD COLUMN IF NOT EXISTS is_directory_invite BOOLEAN NOT NULL DEFAULT FALSE;
 
 ALTER TABLE server_invites
-    DROP CONSTRAINT IF EXISTS chk_server_invites_creator_or_directory;
-
-ALTER TABLE server_invites
     ADD CONSTRAINT chk_server_invites_creator_or_directory
         CHECK (is_directory_invite OR created_by IS NOT NULL) NOT VALID;
-
-ALTER TABLE server_invites
-    VALIDATE CONSTRAINT chk_server_invites_creator_or_directory;
 
 CREATE TABLE IF NOT EXISTS server_directory_listings (
     server_id UUID PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,

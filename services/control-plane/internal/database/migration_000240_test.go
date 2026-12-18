@@ -30,6 +30,16 @@ func migration000241DownSQL(t *testing.T) string {
 	return migrationReadFile(t, "../../migrations/000241_server_invites_directory_unique_idx.down.sql")
 }
 
+func migration000242UpSQL(t *testing.T) string {
+	t.Helper()
+	return migrationReadFile(t, "../../migrations/000242_server_invites_directory_constraint_validate.up.sql")
+}
+
+func migration000242DownSQL(t *testing.T) string {
+	t.Helper()
+	return migrationReadFile(t, "../../migrations/000242_server_invites_directory_constraint_validate.down.sql")
+}
+
 func TestMigration000240_SchemaAndConstraints(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
@@ -125,6 +135,8 @@ func TestMigration000240_GuardedDownAndReUp(t *testing.T) {
 	down240 := migration000240DownSQL(t)
 	up241 := migration000241UpSQL(t)
 	down241 := migration000241DownSQL(t)
+	up242 := migration000242UpSQL(t)
+	down242 := migration000242DownSQL(t)
 
 	ownerID := uuid.NewString()
 	serverID := uuid.NewString()
@@ -165,7 +177,9 @@ func TestMigration000240_GuardedDownAndReUp(t *testing.T) {
 	_, err = db.Exec(`UPDATE servers SET description = NULL WHERE id = $1`, serverID)
 	require.NoError(t, err)
 
-	// 4. Clean down (241 -> 240) and re-up (240 -> 241).
+	// 4. Clean down (242 -> 241 -> 240) and re-up (240 -> 241 -> 242).
+	_, err = db.Exec(down242)
+	require.NoError(t, err)
 	_, err = db.Exec(down241)
 	require.NoError(t, err)
 	_, err = db.Exec(down240)
@@ -173,6 +187,8 @@ func TestMigration000240_GuardedDownAndReUp(t *testing.T) {
 	_, err = db.Exec(up240)
 	require.NoError(t, err)
 	_, err = db.Exec(up241)
+	require.NoError(t, err)
+	_, err = db.Exec(up242)
 	require.NoError(t, err)
 }
 

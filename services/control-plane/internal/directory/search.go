@@ -144,7 +144,7 @@ func (h *Handler) executeDirectorySearch(ctx context.Context, params searchParam
 	}
 
 	var nextCursorStr *string
-	if hasMoreDB && lastFetchedCursor != nil && len(collected) > 0 {
+	if hasMoreDB && lastFetchedCursor != nil {
 		enc, err := EncodeCursor(*lastFetchedCursor)
 		if err != nil {
 			return nil, nil, err

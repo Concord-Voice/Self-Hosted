@@ -184,4 +184,12 @@ func TestCursorRoundTripAndValidation(t *testing.T) {
 	require.Error(t, err)
 	_, err = directory.DecodeCursor("", directory.SortNewest)
 	require.Error(t, err)
+
+	// 100-emoji server name cursor roundtrip (~623 bytes base64url) succeeds.
+	longEmojiName := strings.Repeat("🚀", 100)
+	encLong, err := directory.EncodeCursor(directory.Cursor{Sort: directory.SortNameAsc, NameFold: &longEmojiName, ServerID: id})
+	require.NoError(t, err)
+	decLong, err := directory.DecodeCursor(encLong, directory.SortNameAsc)
+	require.NoError(t, err)
+	assert.Equal(t, longEmojiName, *decLong.NameFold)
 }

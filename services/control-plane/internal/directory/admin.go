@@ -97,7 +97,7 @@ func (h *Handler) AdminDelistServer(c *gin.Context) {
 
 	err = h.adminAudit.WriteWith(ctx, ev, func(tx *sql.Tx, _ *admin.AuditEvent) error {
 		var one int
-		qErr := tx.QueryRowContext(ctx, `SELECT 1 FROM servers WHERE id = $1 FOR UPDATE`, serverID).Scan(&one)
+		qErr := tx.QueryRowContext(ctx, `SELECT 1 FROM servers WHERE id = $1 FOR NO KEY UPDATE`, serverID).Scan(&one)
 		if errors.Is(qErr, sql.ErrNoRows) {
 			return errAdminServerNotFound
 		}
@@ -184,7 +184,7 @@ func (h *Handler) AdminReinstateServer(c *gin.Context) {
 
 	err = h.adminAudit.WriteWith(ctx, ev, func(tx *sql.Tx, _ *admin.AuditEvent) error {
 		var one int
-		qErr := tx.QueryRowContext(ctx, `SELECT 1 FROM servers WHERE id = $1 FOR UPDATE`, serverID).Scan(&one)
+		qErr := tx.QueryRowContext(ctx, `SELECT 1 FROM servers WHERE id = $1 FOR NO KEY UPDATE`, serverID).Scan(&one)
 		if errors.Is(qErr, sql.ErrNoRows) {
 			return errAdminServerNotFound
 		}
