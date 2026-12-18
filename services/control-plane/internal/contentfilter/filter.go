@@ -95,6 +95,8 @@ var benignMaskWords = []string{
 	"advertisement", "advertisements",
 	"chiller", "chillers", "chilling", "staff",
 	"hockey", "pussycat", "pussycats",
+	"tyranny", "cranny", "reward", "rewards", "petard",
+	"setback", "setbacks", "hither", "hiller", "pitier", "titler", "snigger",
 }
 
 // severeProximityAllowlist restricts Damerau-Levenshtein <= 1 fuzzy matching
@@ -646,8 +648,17 @@ func hasBrandVoiceAdjacent(groups []tokenGroup, runs []string) bool {
 	return false
 }
 
+var benignAuthorityWords = map[string]struct{}{
+	"stuff": {}, "stiff": {}, "admit": {}, "willing": {}, "killing": {},
+	"filling": {}, "boiling": {}, "milling": {}, "belling": {}, "bulling": {},
+	"moderato": {}, "verifier": {},
+}
+
 func matchesAuthorityToken(tok string) bool {
 	if tok == "" {
+		return false
+	}
+	if _, benign := benignAuthorityWords[tok]; benign {
 		return false
 	}
 	if _, ok := authExactSet[tok]; ok {
