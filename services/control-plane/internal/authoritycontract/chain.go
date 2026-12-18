@@ -685,6 +685,11 @@ func AuthenticateBundle(t *Trust, hw HighWater, bundle []byte) (Result, bool, Re
 // (the authority keeps none). Supersession excuses T7's serial clause only,
 // never the link or the row.
 //
+// It never takes a user-accepted pin (LD-28): that is client memory the
+// authority does not hold, so a seq-0 result whose legacy EK digest differs
+// from pin is pin_changed here even where a client that accepted it would
+// admit it.
+//
 // The invariant: an OK next is the head a client holding pin as its first-sight
 // memory reaches through this bundle, with the T7 superseded clause the only
 // check relaxed. What breaks it: reading the pin off genesis (a later result
