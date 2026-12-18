@@ -246,12 +246,14 @@ func isUniqueViolation(err error) bool {
 	return errors.As(err, &pqErr) && pqErr.Code == "23505"
 }
 
+const errMsgFailedCreateInvite = "Failed to create invite"
+
 func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUsesPtr *int, expiresAt time.Time) (models.ServerInvite, bool) {
 	for attempts := 0; attempts < 5; attempts++ {
 		code, err := GenerateCode()
 		if err != nil {
 			h.log.Error("Failed to generate invite code", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create invite"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateInvite})
 			return models.ServerInvite{}, false
 		}
 
@@ -274,14 +276,14 @@ func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUs
 				continue
 			}
 			h.log.Error("Failed to insert invite code", "error", insertErr)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create invite"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateInvite})
 			return models.ServerInvite{}, false
 		}
 		return invite, true
 	}
 
 	h.log.Error("Failed to create unique invite code after retries")
-	c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create invite"})
+	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateInvite})
 	return models.ServerInvite{}, false
 }
 

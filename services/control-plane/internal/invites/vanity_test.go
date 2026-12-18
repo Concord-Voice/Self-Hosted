@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -347,4 +348,151 @@ func TestVanityInvite_ConcurrentRace(t *testing.T) {
 	wg.Wait()
 
 	assert.ElementsMatch(t, []int{http.StatusOK, http.StatusConflict}, codes)
+}
+
+func doVanityRawRequest(
+	t *testing.T, h *invites.Handler, method, path, userID, rawBody string,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	r := gin.New()
+	authMW := func(c *gin.Context) {
+		if userID != "" {
+			c.Set("user_id", userID)
+			testdb.AttachRememberedActor(c, userID)
+		}
+		c.Next()
+	}
+	r.GET("/api/v1/servers/:id/vanity-invite", authMW, h.GetVanityInvite)
+	r.PUT("/api/v1/servers/:id/vanity-invite", authMW, h.PutVanityInvite)
+	r.DELETE("/api/v1/servers/:id/vanity-invite", authMW, h.DeleteVanityInvite)
+	r.POST("/api/v1/invites/join", authMW, h.JoinServer)
+	r.GET("/api/v1/invites/:code", authMW, h.GetInviteInfo)
+	r.GET("/api/v1/invites/:code/preview", h.GetPublicInvitePreview)
+
+	req := httptest.NewRequest(method, path, strings.NewReader(rawBody))
+	if rawBody != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func TestVanityInvite_FallbackGraceAnchorAndReconcileGet(t *testing.T) {
+	ts, h, tiers := newVanityTestEnv(t)
+	owner := testhelpers.CreateUser(t, ts.DB)
+	testdb.RememberActor(t, ts.DB, owner.String())
+	s1 := testhelpers.CreateServer(t, ts.DB, owner)
+	s2 := testhelpers.CreateServer(t, ts.DB, owner)
+	testhelpers.AddServerMember(t, ts.DB, s1, owner)
+	testhelpers.AddServerMember(t, ts.DB, s2, owner)
+
+	tiers.setTier(s1.String(), entitlements.TierMach2)
+	tiers.setTier(s2.String(), entitlements.TierMach2)
+	seedServerTierSub(t, s1, owner, entitlements.TierMach2, "active", time.Now().UTC().Add(30*24*time.Hour))
+	seedServerTierSub(t, s2, owner, entitlements.TierMach2, "active", time.Now().UTC().Add(30*24*time.Hour))
+
+	w := doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+s1.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "anchor-slug"})
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// Downgrade s1 with NULL grace_expires_at and NO qualifying mach2/mach3 history (only mach1)
+	tiers.setTier(s1.String(), entitlements.TierGroundspeed)
+	_, err := testdb.AdminDB(t).Exec(`UPDATE server_subscriptions SET tier = 'mach1', current_period_end = NOW() - INTERVAL '1 day' WHERE server_id = $1`, s1)
+	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`UPDATE server_vanity_invites SET grace_expires_at = NULL WHERE server_id = $1`, s1)
+	require.NoError(t, err)
+
+	// Reclaim attempt from s2 returns 409 AND persists fallback grace_expires_at
+	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+s2.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "anchor-slug"})
+	require.Equal(t, http.StatusConflict, w.Code)
+
+	var persistedGrace sql.NullTime
+	require.NoError(t, testdb.AdminDB(t).QueryRow(`SELECT grace_expires_at FROM server_vanity_invites WHERE server_id = $1`, s1).Scan(&persistedGrace))
+	require.True(t, persistedGrace.Valid)
+	assert.True(t, persistedGrace.Time.After(time.Now().UTC().Add(25*24*time.Hour)))
+
+	// Reset grace_expires_at = NULL with expired mach2 row -> GET anchors grace_expires_at via reconcileDowngradedVanityGet
+	_, err = testdb.AdminDB(t).Exec(`UPDATE server_subscriptions SET tier = 'mach2', current_period_end = NOW() - INTERVAL '2 days' WHERE server_id = $1`, s1)
+	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`UPDATE server_vanity_invites SET grace_expires_at = NULL WHERE server_id = $1`, s1)
+	require.NoError(t, err)
+
+	w = doVanityRequest(t, h, http.MethodGet, "/api/v1/servers/"+s1.String()+"/vanity-invite", owner.String(), nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"paused_reason":"tier_downgraded"`)
+
+	// Expire grace -> GET clears slug
+	_, err = testdb.AdminDB(t).Exec(`UPDATE server_vanity_invites SET grace_expires_at = NOW() - INTERVAL '1 minute' WHERE server_id = $1`, s1)
+	require.NoError(t, err)
+	w = doVanityRequest(t, h, http.MethodGet, "/api/v1/servers/"+s1.String()+"/vanity-invite", owner.String(), nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"slug":null`)
+}
+
+func TestVanityInvite_ValidationErrorsAndEdgeCases(t *testing.T) {
+	ts, h, tiers := newVanityTestEnv(t)
+	owner := testhelpers.CreateUser(t, ts.DB)
+	member := testhelpers.CreateUser(t, ts.DB)
+	joiner := testhelpers.CreateUser(t, ts.DB)
+	testdb.RememberActor(t, ts.DB, owner.String())
+	testdb.RememberActor(t, ts.DB, member.String())
+	testdb.RememberActor(t, ts.DB, joiner.String())
+	serverID := testhelpers.CreateServer(t, ts.DB, owner)
+	testhelpers.AddServerMember(t, ts.DB, serverID, owner)
+	testhelpers.AddServerMember(t, ts.DB, serverID, member)
+
+	// Invalid server UUID across GET/PUT/DELETE
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		w := doVanityRequest(t, h, method, "/api/v1/servers/not-a-uuid/vanity-invite", owner.String(), map[string]any{"slug": "valid-slug"})
+		require.Equal(t, http.StatusBadRequest, w.Code)
+	}
+
+	// Empty vanity state on GET and DELETE
+	w := doVanityRequest(t, h, http.MethodGet, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"slug":null`)
+
+	w = doVanityRequest(t, h, http.MethodDelete, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), nil)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// Malformed JSON, trailing JSON, oversized body on PUT; non-manager PUT
+	for _, raw := range []string{"{", `{"slug":"valid-slug"} {}`, `{"unknown":1}`} {
+		w = doVanityRawRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), raw)
+		require.Equal(t, http.StatusBadRequest, w.Code)
+	}
+	oversized := `{"slug":"` + strings.Repeat("a", 1200) + `"}`
+	w = doVanityRawRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), oversized)
+	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+
+	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", member.String(), map[string]any{"slug": "valid-slug"})
+	require.Equal(t, http.StatusForbidden, w.Code)
+
+	// Colliding with existing random invite code in server_invites -> 409
+	tiers.setTier(serverID.String(), entitlements.TierMach2)
+	seedServerTierSub(t, serverID, owner, entitlements.TierMach2, "active", time.Now().UTC().Add(30*24*time.Hour))
+	_, err := testdb.AdminDB(t).Exec(`INSERT INTO server_invites (id, server_id, code, created_by) VALUES ($1, $2, 'abcd2345', $3)`, uuid.NewString(), serverID, owner)
+	require.NoError(t, err)
+	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "abcd2345"})
+	require.Equal(t, http.StatusConflict, w.Code)
+
+	// Expired holdback is cleaned up on reclaim; selfhost bypasses Mach 2 subscription check
+	_, err = testdb.AdminDB(t).Exec(`INSERT INTO server_vanity_invite_holdbacks (slug, previous_server_id, reason, held_until) VALUES ('expired-hb', $1, 'deleted', NOW() - INTERVAL '1 minute')`, serverID)
+	require.NoError(t, err)
+	h.SetInstanceType("selfhost")
+	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "expired-hb"})
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// Nonexistent slug lookups & already-member join
+	w = doVanityRequest(t, h, http.MethodGet, "/api/v1/invites/no-such-slug/preview", "", nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"valid":false`)
+
+	w = doVanityRequest(t, h, http.MethodGet, "/api/v1/invites/no-such-slug", joiner.String(), nil)
+	require.Equal(t, http.StatusNotFound, w.Code)
+
+	w = doVanityRequest(t, h, http.MethodPost, "/api/v1/invites/join", joiner.String(), map[string]any{"code": "no-such-slug"})
+	require.Equal(t, http.StatusNotFound, w.Code)
+
+	w = doVanityRequest(t, h, http.MethodPost, "/api/v1/invites/join", owner.String(), map[string]any{"code": "expired-hb"})
+	require.Equal(t, http.StatusConflict, w.Code)
 }
