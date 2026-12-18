@@ -52,8 +52,9 @@ func TestEnvelopeTypeColumn(t *testing.T) {
 }
 
 func TestEnvelopeWorstCases(t *testing.T) {
-	require.Equal(t, 24388, layoutMax(&Bundle{}), "DoR §2.6 bundle worst case")
-	require.LessOrEqual(t, layoutMax(&Bundle{}), 32768, "history/hold-req/head item cap")
+	require.Equal(t, 38040, layoutMax(&Bundle{}), "DoR §2.6 bundle worst case")
+	require.LessOrEqual(t, layoutMax(&Bundle{}), CapBundle, "bundle standalone cap")
+	require.LessOrEqual(t, layoutMax(&Bundle{}), 40960, "history/hold-req/head item cap")
 	_, fs := (&Bundle{}).spec()
 	for _, f := range fs {
 		require.NotContains(t, f.name, "device", "no device signature is published (D-242)")
@@ -227,12 +228,12 @@ func envelopeBoundCases() []envelopeBoundCase {
 	return []envelopeBoundCase{
 		envelopeBundleBound("held_status", 6144),
 		envelopeBundleBound("intent", 2048),
-		envelopeBundleBound("ek_binding", 2048),
+		envelopeBundleBound("ek_binding", 12288),
 		envelopeBundleBound("recovery_bind", 1024),
 		envelopeBundleBound("cp_authz", 1024),
 		envelopeBundleBound("result", 4096),
 		envelopeHistoryCase("history bundles count", HistoryPage, false),
-		envelopeHistoryCase("history bundle item", 32768, true),
+		envelopeHistoryCase("history bundle item", 40960, true),
 		{name: "relay intent", field: "intent", limit: 2048,
 			try: func(_ *testing.T, n int) ([]byte, []byte, error) {
 				m := Relay{Intent: rnd(n), SigCurrentRoot: rnd(96)}
@@ -255,7 +256,7 @@ func envelopeBoundCases() []envelopeBoundCase {
 			m := QueryResp{Bundles: envelopeItems(n)}
 			return m, []string{`""`, envelopeList(m.Bundles...), `""`, "[]"}
 		}),
-		envelopeQueryRespCase("query-resp bundle item", "bundles", 32768, func(n int) (QueryResp, []string) {
+		envelopeQueryRespCase("query-resp bundle item", "bundles", 40960, func(n int) (QueryResp, []string) {
 			m := QueryResp{Bundles: [][]byte{rnd(n)}}
 			return m, []string{`""`, envelopeList(m.Bundles...), `""`, "[]"}
 		}),
@@ -346,7 +347,7 @@ func TestQueryRespFailureDecodes(t *testing.T) {
 // written out here rather than read from the layout under test.
 var envelopeBundleCaps = map[string]int{
 	"intent": 2048, "sig_candidate": 96, "sig_current_root": 96, "sig_operator": 96, "sig_recovery": 96,
-	"legacy_pop_sig": 512, "legacy_spki": 550, "ek_binding": 2048, "ek_binding_sig": 96,
+	"legacy_pop_sig": 512, "legacy_spki": 550, "ek_binding": 12288, "ek_binding_sig": 96,
 	"recovery_bind": 1024, "recovery_bind_sig": 96, "cp_authz": 1024, "cp_authz_sig": 96,
 	"result": 4096, "result_sig": 96, "held_status": 6144,
 }
@@ -375,7 +376,7 @@ func TestEnvelopeMaximalBundle(t *testing.T) {
 		require.Len(t, *fs[name], limit, "%s is at its cap", name)
 	}
 	enc := b.Encode()
-	require.Len(t, enc, 24388, "DoR §2.6 bundle worst case")
+	require.Len(t, enc, 38040, "DoR §2.6 bundle worst case")
 	require.Equal(t, envelopeBundleWire(&b), enc, "the hand-built wire is the canonical encoding")
 
 	got, err := DecodeBundle(enc)

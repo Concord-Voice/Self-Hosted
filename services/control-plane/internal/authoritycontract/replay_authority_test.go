@@ -92,7 +92,7 @@ func TestReplayAuthorityBundleGenesisPin(t *testing.T) {
 
 	t.Run("control: VerifyBundle refuses the PoP enrolment, holding no pin", func(t *testing.T) {
 		head, r := VerifyBundle(c.tr, c.hw, c.prev, bundle, nil)
-		require.Equal(t, ReasonTransitionInvalid, r, "A0 admits no enroll_existing")
+		require.Equal(t, ReasonPinChanged, r, "A0 admits no enroll_existing")
 		require.Equal(t, c.prev.Bytes(), head.Bytes())
 	})
 
@@ -104,7 +104,7 @@ func TestReplayAuthorityBundleGenesisPin(t *testing.T) {
 		want, _, _, cr := VerifyChain(c.tr, c.hw, c.prev, ChainInput{Bundles: [][]byte{bundle}, Status: c.status},
 			AccountMemory{Pin: pin}, c.now, c.use)
 		require.Equal(t, ReasonOK, cr, "control: the honest chain verifies under the memory pin")
-		want.Fix = nil // VerifyChain retains the status it saw for a pending head (R4); a replay is offered none
+		want.Fix, want.FixPending = nil, nil // VerifyChain retains the status it saw for a pending head (R4); a replay is offered none
 		require.Equal(t, want.Bytes(), next.Bytes())
 
 		hp, r := headPub(next)

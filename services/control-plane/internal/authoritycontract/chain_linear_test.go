@@ -97,14 +97,14 @@ func stepBytes(t *testing.T, tr *Trust, hw HighWater, prev ChainHead, bundle []b
 	t.Helper()
 	idx := measured(t, prev)
 	const runs = 8
-	_, _, r := verifyBundleStep(tr, hw, prev, idx, bundle, nil) // warm every lazy path once
+	_, _, r := verifyBundleStep(tr, hw, prev, idx, bundle, nil, nil) // warm every lazy path once
 	require.Equal(t, ReasonOK, r)
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	fails := 0
 	for range runs {
-		if _, _, r := verifyBundleStep(tr, hw, prev, idx, bundle, nil); r != ReasonOK {
+		if _, _, r := verifyBundleStep(tr, hw, prev, idx, bundle, nil, nil); r != ReasonOK {
 			fails++
 		}
 	}
@@ -138,7 +138,7 @@ func BenchmarkVerifyChainStep(b *testing.B) {
 		b.Run(fmt.Sprintf("ek_index=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, _, r := verifyBundleStep(tr, hw, prev, idx, bundle, nil); r != ReasonOK {
+				if _, _, r := verifyBundleStep(tr, hw, prev, idx, bundle, nil, nil); r != ReasonOK {
 					b.Fatal(r)
 				}
 			}
@@ -165,12 +165,12 @@ func TestVerifyChainStepRefusesAHeadOverHeadBlobMax(t *testing.T) {
 	require.NotNil(t, over.Bytes(), "the previous head itself stays within HEAD_BLOB_MAX")
 	require.Greater(t, len(over.Bytes())+growth, HeadBlobMax)
 
-	st, _, got := verifyBundleStep(tr, hw, atCap, measured(t, atCap), bundle, nil)
+	st, _, got := verifyBundleStep(tr, hw, atCap, measured(t, atCap), bundle, nil, nil)
 	require.Equal(t, ReasonOK, got, "a head at the cap is accepted")
 	require.LessOrEqual(t, len(st.after.Bytes()), HeadBlobMax)
 	require.Equal(t, measured(t, st.after), st.afterIdx, "the carried index length is the after-head's")
 
-	_, _, got = verifyBundleStep(tr, hw, over, measured(t, over), bundle, nil)
+	_, _, got = verifyBundleStep(tr, hw, over, measured(t, over), bundle, nil, nil)
 	require.Equal(t, ReasonMalformed, got, "a head over the cap is refused as malformed")
 }
 
@@ -195,7 +195,7 @@ func TestVerifyChainIndexAccountingMatchesEveryChainVector(t *testing.T) {
 		head := clipIndexes(prevHeadOf(t, v))
 		idx := measured(t, head)
 		for i, b := range bundles {
-			st, _, r := verifyBundleStep(tr, hw, head, idx, b, pin)
+			st, _, r := verifyBundleStep(tr, hw, head, idx, b, pin, nil)
 			if r != ReasonOK {
 				break
 			}
@@ -221,8 +221,8 @@ func TestVerifyChainStepMeasuredAgreesWithEncodingOnEveryBundleVector(t *testing
 		tr, r := trustOf(t, v)
 		require.Equal(t, ReasonOK, r)
 		hw, bundle, prev := hwOf(v.HW), mustB64(t, v.BytesB64), clipIndexes(prevHeadOf(t, v))
-		stM, supM, rM := verifyBundleStep(tr, hw, prev, measured(t, prev), bundle, nil)
-		stE, supE, rE := verifyBundleStep(tr, hw, prev, -1, bundle, nil)
+		stM, supM, rM := verifyBundleStep(tr, hw, prev, measured(t, prev), bundle, nil, nil)
+		stE, supE, rE := verifyBundleStep(tr, hw, prev, -1, bundle, nil, nil)
 		require.Equal(t, rE, rM, v.Name)
 		require.Equal(t, supE, supM, v.Name)
 		if rM == ReasonOK {

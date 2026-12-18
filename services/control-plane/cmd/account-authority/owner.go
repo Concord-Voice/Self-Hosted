@@ -22,7 +22,8 @@ import (
 
 // The owner verbs (§3.4, B3-D3, B3-D9, B3-D12): restore-begin,
 // reconcile-complete, clear-held, seal-legacy, end-drain, revoke-key and
-// replication-gate. Each one parses its arguments strictly (a malformed form
+// replication-gate, and legacy-trust-reset, the 0.4.x upgrade's step
+// (docs/self-hosting/authority-contract-upgrade.md). Each one parses its arguments strictly (a malformed form
 // is usage, exit 2, before anything is read), loads the owner-CLI column,
 // opens the owner store through openOwner, and runs its store call under
 // ownerDeadline, finish's replication wait included (D-225: finish waits as
@@ -67,6 +68,8 @@ func parseOwner(verb string, args []string) (ownerCall, bool) {
 		return parseRevokeKey(args)
 	case "replication-gate":
 		return parseReplicationGate(args)
+	case "legacy-trust-reset":
+		return parseLegacyTrustReset(args)
 	}
 	return ownerCall{}, false
 }
@@ -215,6 +218,44 @@ func parseReplicationGate(args []string) (ownerCall, bool) {
 		_, err := fmt.Fprintf(out, "replication_required=%t\n", on)
 		return err
 	}}, true
+}
+
+// parseLegacyTrustReset is legacy-trust-reset --realm <uuid> [--drop <hex>]...:
+// the realm once, as a canonical lowercase UUID, and each digest at most once.
+// No --drop is valid: with no revision-1 row installed the verb is a no-op.
+func parseLegacyTrustReset(args []string) (ownerCall, bool) {
+	var realm string
+	var drop [][]byte
+	seen := map[string]bool{}
+	for ; len(args) > 0; args = args[2:] {
+		if len(args) < 2 {
+			return ownerCall{}, false
+		}
+		switch flag, v := args[0], args[1]; flag {
+		case "--realm":
+			if id, err := uuid.Parse(v); realm != "" || err != nil || id.String() != v {
+				return ownerCall{}, false
+			}
+			realm = v
+		case "--drop":
+			d, ok := parseDigest(v)
+			if !ok || seen[string(d)] {
+				return ownerCall{}, false
+			}
+			seen[string(d)] = true
+			drop = append(drop, d)
+		default:
+			return ownerCall{}, false
+		}
+	}
+	return ownerCall{run: func(ctx context.Context, _ server.Config, o *store.Owner, out io.Writer) error {
+		n, err := o.LegacyTrustReset(ctx, realm, drop)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "dropped=%d\n", n)
+		return err
+	}}, realm != ""
 }
 
 // restoreBegin reads AUTHORITY_TRUST_PATH itself, under S3's rule, and hands

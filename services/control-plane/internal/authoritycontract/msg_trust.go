@@ -23,7 +23,27 @@ func checkVersion(s string) error {
 	return nil
 }
 
-// Delegation is `delegation` (20), dual-signed by primaries A and B (LD-3).
+// checkCap is required_caps' item rule (§4.7): [a-z0-9][a-z0-9._-]{0,31}.
+// kStr(32) bounds the length.
+func checkCap(s string) error {
+	if len(s) == 0 || !capChar(s[0], false) {
+		return malformed("capability")
+	}
+	for i := 1; i < len(s); i++ {
+		if !capChar(s[i], true) {
+			return malformed("capability")
+		}
+	}
+	return nil
+}
+
+func capChar(c byte, inner bool) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (inner && (c == '.' || c == '_' || c == '-'))
+}
+
+// Delegation is `delegation` (21), dual-signed by primaries A and B (LD-3).
+// RequiredCaps (#20) names the capabilities a verifier must hold to seal a
+// new secret under it; a v1 verifier holds none, and a v1 writer sets [].
 type Delegation struct {
 	RealmID                                                                       string
 	Serial, MinValidSerial, ProductRootGen                                        uint64
@@ -31,6 +51,7 @@ type Delegation struct {
 	NotBeforeMs, NotAfterMs                                                       uint64
 	Scope, AcceptedVersions                                                       []string
 	TauMs, DeltaMs, GMs, CutoverAtMs                                              uint64
+	RequiredCaps                                                                  []string
 }
 
 func (m *Delegation) spec() (string, []field) {
@@ -46,12 +67,13 @@ func (m *Delegation) spec() (string, []field) {
 		{"cp_tls_pins", kA(kB(48), 1, MaxCPTLSPins), &m.CPTLSPins},                          // 11
 		{"not_before_ms", kU, &m.NotBeforeMs},                                               // 12
 		{"not_after_ms", kU, &m.NotAfterMs},                                                 // 13
-		{"scope", kA(kE(scopeValues...), 1, 15), &m.Scope},                                  // 14
+		{"scope", kA(kE(scopeValues...), 1, 16), &m.Scope},                                  // 14
 		{"accepted_versions", kA(kStr(4).withStr(checkVersion), 1, 8), &m.AcceptedVersions}, // 15
 		{"tau_ms", kU, &m.TauMs},                                                            // 16
 		{"delta_ms", kU, &m.DeltaMs},                                                        // 17
 		{"g_ms", kU, &m.GMs},                                                                // 18
 		{"cutover_at_ms", kU, &m.CutoverAtMs},                                               // 19
+		{"required_caps", kA(kStr(32).withStr(checkCap), 0, 4), &m.RequiredCaps},            // 20
 	}
 }
 
@@ -86,10 +108,14 @@ func (m Succession) Encode() []byte { return encode(&m) }
 // DecodeSuccession decodes b as the `succession` layout under EN5; any failure wraps ErrMalformed.
 func DecodeSuccession(b []byte) (Succession, error) { return decodeAs[Succession](b, 0) }
 
-// Anchors is `anchors` (8): unsigned, trusted by provenance (#3594).
+// Anchors is `anchors` (9): unsigned, trusted by provenance (#3594).
+// RootGen is the generation the anchors' keys belong to; v1 admits only 0
+// (NewTrust). A generation's signature suite is fixed by the succession that
+// creates it.
 type Anchors struct {
 	RealmID                                  string
 	PrimaryA, PrimaryB, RecoveryA, RecoveryB []byte
+	RootGen                                  uint64
 }
 
 func (m *Anchors) spec() (string, []field) {
@@ -99,6 +125,7 @@ func (m *Anchors) spec() (string, []field) {
 		{"primary_b", kP97, &m.PrimaryB},   // 5
 		{"recovery_a", kP97, &m.RecoveryA}, // 6
 		{"recovery_b", kP97, &m.RecoveryB}, // 7
+		{"root_gen", kU, &m.RootGen},       // 8
 	}
 }
 

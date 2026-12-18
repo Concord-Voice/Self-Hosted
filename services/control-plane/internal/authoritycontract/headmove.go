@@ -361,7 +361,7 @@ func (m *headMove) appendResult(h *ChainHead, pb parsedBundle, seg Assurance) {
 	if r.Op == OpRecover && r.State == StatePending && pb.bind != nil {
 		h.PendingRecoveryKey = pb.bind.RecoveryKey
 	}
-	h.HeadResult, h.Fix = pb.resBytes, nil
+	h.HeadResult, h.Fix, h.FixPending = pb.resBytes, nil, nil
 }
 
 // formHypothesis is the head hypothesis h reads: prev itself, or for H_act

@@ -10,7 +10,7 @@ import (
 func TestGenesisHeads(t *testing.T) {
 	realm, account := newID(), newID()
 	g := GenesisHead(realm, account)
-	want := `["concord-account-authority",1,"chain-head","` + realm + `","` + account + `","","","",0,"",0,"",[],[],[],[]]`
+	want := `["concord-account-authority",1,"chain-head","` + realm + `","` + account + `","","","","",0,"",0,"",[],[],[],[]]`
 	require.Equal(t, want, string(g.Bytes()))
 	got, err := ParseChainHead(g.Bytes())
 	require.NoError(t, err)

@@ -43,7 +43,8 @@ func capOfTag(tag string) int { return capOf(registry[tag]()) }
 // that the decoder used to materialise in full first. The first five are the
 // security review's (M1). The last three each isolate one prescan rule: the
 // depth rule (an unbounded head position, where no item count applies), the
-// top-level count rule, and the item count rule at a correctly placed array.
+// top-level count rule, and the item count rule at a correctly placed array;
+// the grant-manifest row applies that last rule to a standalone list.
 func floods() []flood {
 	at := func(tag string) string { return encodedPrefix + `"` + tag + `",` }
 	return []flood{
@@ -56,6 +57,8 @@ func floods() []flood {
 			fill(at("chain-head")+strings.Repeat(`"",`, 9)+`[[`, `""`, `]],[],[],[]]`, HeadBlobMax)},
 		{"trust top-level values", "trust", fill(at("trust")+`[],`, `""`, `]`, CapTrust)},
 		{"history bundles over HISTORY_PAGE", "history", fill(at("history")+`"",[`, `"A"`, `]]`, capOfTag("history"))},
+		{"grant-manifest eligible over its bound", "grant-manifest",
+			fill(at("grant-manifest")+`"","","",[`, `""`, `],[],[]]`, capOfTag("grant-manifest"))},
 	}
 }
 
