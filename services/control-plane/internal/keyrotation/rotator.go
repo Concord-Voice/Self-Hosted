@@ -273,6 +273,11 @@ func deleteIncompleteChannelTx(ctx context.Context, tx *sql.Tx, channelID string
 		return nil, fmt.Errorf("fail closed incomplete channel: %w", err)
 	}
 	if err == nil {
+		if _, lockErr := tx.ExecContext(ctx,
+			`SELECT pg_advisory_xact_lock(hashtext('directory_nsfw_ratio:' || $1))`, serverID,
+		); lockErr != nil {
+			return nil, fmt.Errorf("lock directory nsfw ratio: %w", lockErr)
+		}
 		if _, syncErr := tx.ExecContext(ctx, `
 			UPDATE server_directory_listings sdl
 			SET auto_nsfw = COALESCE((

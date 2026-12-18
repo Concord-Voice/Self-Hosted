@@ -1587,6 +1587,12 @@ func deleteIncompleteChannelsTx(
 	}
 	if len(serverIDs) > 0 {
 		if _, err := tx.ExecContext(ctx, `
+			SELECT pg_advisory_xact_lock(hashtext('directory_nsfw_ratio:' || s::text))
+			FROM (SELECT DISTINCT unnest($1::uuid[]) AS s ORDER BY s) locked
+		`, pq.Array(serverIDs)); err != nil {
+			return nil, nil, fmt.Errorf("delete account: lock directory nsfw ratio: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE server_directory_listings sdl
 			SET auto_nsfw = COALESCE((
 				SELECT COUNT(*) > 0 AND (COUNT(*) FILTER (WHERE c.is_nsfw)) * 3 >= COUNT(*)
