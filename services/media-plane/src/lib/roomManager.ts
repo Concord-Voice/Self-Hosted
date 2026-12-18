@@ -5688,11 +5688,21 @@ export class RoomManager {
     participant.screenMaxBitrateBps = next.screenMaxBitrateBps;
     if (participant.sendTransport && !participant.sendTransport.closed) {
       const cap = this.incomingBitrateCapForParticipant(participant, 'send');
-      await this.applyIncomingBitrateCap(participant.sendTransport, cap, {
-        roomId,
-        userId,
-        direction: 'send',
-      });
+      try {
+        await this.applyIncomingBitrateCap(participant.sendTransport, cap, {
+          roomId,
+          userId,
+          direction: 'send',
+        });
+      } catch (error) {
+        if (
+          this.rooms.get(roomId)?.participants.get(userId) !== participant ||
+          participant.sendTransport.closed
+        ) {
+          return false;
+        }
+        throw error;
+      }
     }
     return true;
   }

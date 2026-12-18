@@ -1042,13 +1042,22 @@ export class NatsService {
       void (async () => {
         for await (const msg of sub) {
           if (options.required && sub.isClosed()) break;
-          if (typeof options.maxBytes === 'number' && msg.data.byteLength > options.maxBytes) {
-            this.observe({
-              eventType: 'media_integrity',
-              outcome: 'denied',
-              severity: 'medium',
-              reasonCode: 'media_schema_rejected',
-            });
+          if (
+            typeof options.maxBytes === 'number' &&
+            Number.isFinite(options.maxBytes) &&
+            options.maxBytes >= 0 &&
+            msg.data.byteLength > options.maxBytes
+          ) {
+            try {
+              this.observe({
+                eventType: 'media_integrity',
+                outcome: 'denied',
+                severity: 'medium',
+                reasonCode: 'media_schema_rejected',
+              });
+            } catch {
+              // Telemetry failures never terminate a required subscription loop.
+            }
             logger.warn('Rejected oversized NATS message');
             continue;
           }

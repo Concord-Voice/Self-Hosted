@@ -458,5 +458,51 @@ describe('TierChangeEnforcer', () => {
     expect(rm.getAllActiveUserIds().sort()).toEqual([USER_1, USER_2]);
     expect(await rm.updateParticipantEntitlement(ROOM_1, USER_1, PREMIUM_ENT)).toBe(true);
     expect(setMaxIncomingBitrate).toHaveBeenCalledTimes(1);
+
+    // Transport closes mid-update -> returns false cleanly instead of throwing
+    const roomObj = roomsMap.get(ROOM_1) as { participants: Map<string, { sendTransport: { closed: boolean } }> };
+    setMaxIncomingBitrate.mockImplementationOnce(async () => {
+      roomObj.participants.get(USER_1)!.sendTransport.closed = true;
+      throw new Error('transport closed');
+    });
+    expect(await rm.updateParticipantEntitlement(ROOM_1, USER_1, FREE_ENT)).toBe(false);
+  });
+
+  it('forceDisconnectUserSessions isolates awaitNativeTermination, socket, and telemetry errors', async () => {
+    const h = createHarness({
+      userTier: 'free',
+      entitlementVersion: 1n,
+      baseEntitlements: FREE_ENT,
+      channelEntitlements: {},
+    });
+    h.admitted.set(ROOM_1, PREMIUM_ENT);
+    h.roomManager.awaitNativeTermination.mockRejectedValueOnce(new Error('native timeout'));
+    h.io.sockets.sockets.set('sock-2', {
+      emit: () => {
+        throw new Error('socket emit failed');
+      },
+      disconnect: vi.fn(),
+      data: { userId: USER_1, roomId: ROOM_1 },
+    });
+
+    const res = await forceDisconnectUserSessions(
+      h.roomManager,
+      h.io,
+      USER_1,
+      () => {
+        throw new Error('telemetry sink down');
+      }
+    );
+    expect(res.evictedRooms).toBe(1);
+    expect(res.disconnectedSockets).toBe(1);
+    expect(h.disconnected).toEqual(['sock-1']);
+  });
+
+  it('UserSocketIndex.getSockets returns an isolated snapshot', () => {
+    const idx = new UserSocketIndex();
+    idx.add(USER_1, 'sock-a');
+    const snap = idx.getSockets(USER_1);
+    idx.add(USER_1, 'sock-b');
+    expect([...snap]).toEqual(['sock-a']);
   });
 });

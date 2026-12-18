@@ -1300,12 +1300,12 @@ function captureUserSocketsForEviction(
   ): void => {
     const socket = io.sockets.sockets.get(socketId);
     if (!socket || bySocketId.has(socketId)) return;
-    if (socket.data?.userId !== undefined && socket.data.userId !== userId) return;
+    if (socket.data?.userId !== userId) return;
     bySocketId.set(socketId, {
       socketId,
       socket,
       session: socket.data?.voiceEnforcementSession,
-      userId: socket.data?.userId ?? userId,
+      userId,
       credentialEpoch: socket.data?.credentialEpoch,
       roomId: fallbackRoomId ?? socket.data?.voiceEnforcementSession?.roomId ?? socket.data?.roomId,
       sessionGeneration:
@@ -1367,7 +1367,16 @@ export async function forceDisconnectUserSessions(
     if (left) evictedRooms++;
   }
   for (const s of [...provisional, ...admitted]) {
-    await roomManager.awaitNativeTermination(s.roomId, userId, s.socketId, s.sessionGeneration);
+    try {
+      await roomManager.awaitNativeTermination(s.roomId, userId, s.socketId, s.sessionGeneration);
+    } catch (error) {
+      logger.error('awaitNativeTermination failed during user session eviction', {
+        userId,
+        roomId: s.roomId,
+        socketId: s.socketId,
+        error,
+      });
+    }
   }
 
   let disconnectedSockets = 0;
@@ -1376,20 +1385,32 @@ export async function forceDisconnectUserSessions(
     const socket = captured.socket;
     if (!socket) continue;
     const roomId = typeof captured.roomId === 'string' ? captured.roomId : '';
-    if (socket.data) socket.data.forcedDisconnect = true;
-    socket.emit('force-disconnect', { channelId: roomId, reason: 'access_revoked' });
-    socket.disconnect(true);
-    disconnectedSockets++;
+    try {
+      if (socket.data) socket.data.forcedDisconnect = true;
+      socket.emit('force-disconnect', { channelId: roomId, reason: 'access_revoked' });
+      socket.disconnect(true);
+      disconnectedSockets++;
+    } catch (error) {
+      logger.error('Failed to force-disconnect user socket', {
+        userId,
+        socketId: captured.socketId,
+        error,
+      });
+    }
   }
 
   if (evictedRooms > 0 || disconnectedSockets > 0) {
-    emit?.({
-      eventType: 'media_authorization',
-      outcome: 'success',
-      severity: 'high',
-      reasonCode: 'revocation_enforced',
-      routeTemplate: 'socket.force_disconnect',
-    });
+    try {
+      emit?.({
+        eventType: 'media_authorization',
+        outcome: 'success',
+        severity: 'high',
+        reasonCode: 'revocation_enforced',
+        routeTemplate: 'socket.force_disconnect',
+      });
+    } catch {
+      // Telemetry failures never abort session eviction.
+    }
   }
   return { evictedRooms, disconnectedSockets };
 }

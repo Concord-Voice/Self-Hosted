@@ -83,7 +83,7 @@ function parseResolveResponse(raw: unknown): ResolvedVoiceEntitlements {
     throw new TypeError('Invalid entitlement_version in voice entitlements resolve response');
   }
   const baseEntitlements = toMediaEntitlement(record.base_entitlements);
-  const channelEntitlements: Record<string, MediaEntitlement> = {};
+  const channelEntitlements = Object.create(null) as Record<string, MediaEntitlement>;
   if (record.channel_entitlements !== undefined) {
     if (
       typeof record.channel_entitlements !== 'object' ||
@@ -95,6 +95,9 @@ function parseResolveResponse(raw: unknown): ResolvedVoiceEntitlements {
     for (const [channelId, entRaw] of Object.entries(
       record.channel_entitlements as Record<string, unknown>
     )) {
+      if (!isCanonicalEnforcementUUID(channelId)) {
+        throw new TypeError('Invalid channelId in voice entitlements resolve response');
+      }
       channelEntitlements[channelId] = toMediaEntitlement(entRaw);
     }
   }
@@ -126,8 +129,12 @@ export class ControlPlaneEntitlementResolver implements EntitlementResolver {
     this.hmacKey = createHmac('sha256', options.jwtSecret)
       .update(VOICE_ENTITLEMENTS_RESOLVE_CONTEXT)
       .digest();
+    const timeoutMs = options.timeoutMs ?? DEFAULT_RESOLVE_TIMEOUT_MS;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new Error('ControlPlaneEntitlementResolver requires positive finite timeoutMs');
+    }
     this.nodeBootId = options.nodeBootId;
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_RESOLVE_TIMEOUT_MS;
+    this.timeoutMs = timeoutMs;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
@@ -141,6 +148,19 @@ export class ControlPlaneEntitlementResolver implements EntitlementResolver {
       throw new Error('Invalid canonical userId for entitlement resolve');
     }
     const batches = chunkChannelIds(dedupeCanonicalChannelIds(channelIds));
+    const maxAttempts = batches.length > 1 ? 2 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const merged = await this.resolveAllBatches(userId, batches, signal);
+      if (merged) return merged;
+    }
+    throw new Error('Entitlement version skewed across resolve batches');
+  }
+
+  private async resolveAllBatches(
+    userId: string,
+    batches: readonly (readonly string[])[],
+    signal?: AbortSignal
+  ): Promise<ResolvedVoiceEntitlements | undefined> {
     let merged: ResolvedVoiceEntitlements | undefined;
     for (const batch of batches) {
       const part = await this.resolveBatch(userId, batch, signal);
@@ -148,15 +168,10 @@ export class ControlPlaneEntitlementResolver implements EntitlementResolver {
         merged = part;
         continue;
       }
-      if (part.entitlementVersion > merged.entitlementVersion) {
-        merged.entitlementVersion = part.entitlementVersion;
-        merged.userTier = part.userTier;
-        merged.baseEntitlements = part.baseEntitlements;
+      if (part.entitlementVersion !== merged.entitlementVersion) {
+        return undefined;
       }
       Object.assign(merged.channelEntitlements, part.channelEntitlements);
-    }
-    if (!merged) {
-      throw new Error('Entitlement resolve produced no response');
     }
     return merged;
   }
@@ -200,6 +215,7 @@ export class ControlPlaneEntitlementResolver implements EntitlementResolver {
     });
 
     if (response.status !== 200) {
+      await response.body?.cancel().catch(() => undefined);
       throw new Error(`Control-plane entitlement resolve failed with HTTP ${response.status}`);
     }
     const decoded: unknown = await response.json();

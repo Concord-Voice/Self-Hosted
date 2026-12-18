@@ -28,7 +28,8 @@ export class UserSocketIndex {
   }
 
   getSockets(userId: string): ReadonlySet<string> {
-    return this.socketsByUser.get(userId) ?? EMPTY_SOCKET_SET;
+    const sockets = this.socketsByUser.get(userId);
+    return sockets ? new Set(sockets) : EMPTY_SOCKET_SET;
   }
 
   getActiveUserIds(): string[] {

@@ -279,10 +279,22 @@ export class TierChangeEnforcer {
     this.resolver = options.resolver;
     this.emitSecurityEvent = options.emitSecurityEvent;
     this.nowMs = options.nowMs ?? (() => Date.now());
-    this.reconcileConcurrency = options.reconcileConcurrency ?? DEFAULT_RECONCILE_CONCURRENCY;
+    const rawConcurrency = options.reconcileConcurrency ?? DEFAULT_RECONCILE_CONCURRENCY;
+    this.reconcileConcurrency =
+      Number.isFinite(rawConcurrency) && rawConcurrency >= 1
+        ? Math.floor(rawConcurrency)
+        : DEFAULT_RECONCILE_CONCURRENCY;
     this.joinFence = new InFlightJoinFence((userId) => {
       void this.enqueueUser(userId, (signal) => this.enforceUser(userId, true, signal));
     });
+  }
+
+  private observeSecurityEvent(event: Parameters<EmitSecurityEvent>[0]): void {
+    try {
+      this.emitSecurityEvent?.(event);
+    } catch {
+      // Telemetry failures never abort entitlement enforcement.
+    }
   }
 
   beginJoin(userId: string): { finish: (committed: boolean) => void } {
@@ -294,7 +306,7 @@ export class TierChangeEnforcer {
     const now = this.nowMs();
     const parsed = verifyTierChangeEnvelope(this.hmacKey, data, now);
     if (!parsed) {
-      this.emitSecurityEvent?.({
+      this.observeSecurityEvent({
         eventType: 'media_integrity',
         outcome: 'denied',
         severity: 'medium',

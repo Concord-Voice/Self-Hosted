@@ -119,7 +119,7 @@ describe('ControlPlaneEntitlementResolver', () => {
       return new Response(
         JSON.stringify({
           user_tier: 'premium',
-          entitlement_version: parsedBody.channel_ids.length === 16 ? '5' : '6',
+          entitlement_version: '6',
           base_entitlements: {
             tier: 'premium',
             allowed_audio_tiers: ['standard', 'studio'],
@@ -180,5 +180,83 @@ describe('ControlPlaneEntitlementResolver', () => {
     await expect(resolver.resolve(USER_ID, [])).rejects.toThrow('entitlement_version');
     await expect(resolver.resolve(USER_ID, [])).rejects.toThrow('Invalid entitlement');
     await expect(resolver.resolve(USER_ID, [])).rejects.toThrow('channel_entitlements');
+
+    // Non-canonical channelId key in channel_entitlements rejected
+    const badKeyResolver = new ControlPlaneEntitlementResolver({
+      controlPlaneUrl: 'http://control-plane:8080',
+      jwtSecret: TEST_SECRET,
+      nodeBootId: BOOT_ID,
+      timeoutMs: 1000,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            user_tier: 'free',
+            entitlement_version: '1',
+            base_entitlements: { tier: 'free' },
+            channel_entitlements: { 'not-a-uuid': { tier: 'free' } },
+          }),
+          { status: 200 }
+        )) as unknown as typeof fetch,
+    });
+    await expect(badKeyResolver.resolve(USER_ID, [])).rejects.toThrow('Invalid channelId');
+    expect(
+      () =>
+        new ControlPlaneEntitlementResolver({
+          controlPlaneUrl: 'http://control-plane:8080',
+          jwtSecret: TEST_SECRET,
+          nodeBootId: BOOT_ID,
+          timeoutMs: 0,
+        })
+    ).toThrow('timeoutMs');
+  });
+
+  it('retries multi-batch resolve once on version skew and fails closed if skew persists', async () => {
+    const channels = Array.from({ length: 17 }, (_, i) => {
+      const hex = (0x10 + i).toString(16).padStart(2, '0');
+      return `6ba7b8${hex}-9dad-11d1-80b4-00c04fd430c8`;
+    });
+    const versions = ['1', '2', '2', '2'];
+    let call = 0;
+    const fetchMock = vi.fn(async () => {
+      const v = versions[call++] ?? '2';
+      return new Response(
+        JSON.stringify({
+          user_tier: 'free',
+          entitlement_version: v,
+          base_entitlements: { tier: 'free' },
+          channel_entitlements: {},
+        }),
+        { status: 200 }
+      );
+    });
+    const resolver = new ControlPlaneEntitlementResolver({
+      controlPlaneUrl: 'http://control-plane:8080',
+      jwtSecret: TEST_SECRET,
+      nodeBootId: BOOT_ID,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const converged = await resolver.resolve(USER_ID, channels);
+    expect(converged.entitlementVersion).toBe(2n);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    // Persistent skew fails closed
+    let alt = 0;
+    const skewedResolver = new ControlPlaneEntitlementResolver({
+      controlPlaneUrl: 'http://control-plane:8080',
+      jwtSecret: TEST_SECRET,
+      nodeBootId: BOOT_ID,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            user_tier: 'free',
+            entitlement_version: String(++alt),
+            base_entitlements: { tier: 'free' },
+            channel_entitlements: {},
+          }),
+          { status: 200 }
+        )) as unknown as typeof fetch,
+    });
+    await expect(skewedResolver.resolve(USER_ID, channels)).rejects.toThrow('skewed');
   });
 });
