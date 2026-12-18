@@ -53,15 +53,39 @@ func enforcePersistNSFWAccessTx(ctx context.Context, tx *sql.Tx, userID uuid.UUI
 	return ""
 }
 
+type nsfwDeliveryDecision struct {
+	allowed bool
+	failed  bool
+}
+
+func (h *Hub) lookupNSFWDeliveryDecision(
+	ctx context.Context,
+	userID uuid.UUID,
+	cache map[uuid.UUID]nsfwDeliveryDecision,
+) (nsfwDeliveryDecision, bool) {
+	if entry, ok := cache[userID]; ok {
+		return entry, true
+	}
+	allowed, err := h.canUserAccessNSFW(ctx, userID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nsfwDeliveryDecision{}, false
+		}
+		log.Printf("Failed to verify NSFW delivery access: %v", err)
+		entry := nsfwDeliveryDecision{allowed: false, failed: true}
+		cache[userID] = entry
+		return entry, true
+	}
+	entry := nsfwDeliveryDecision{allowed: allowed}
+	cache[userID] = entry
+	return entry, true
+}
+
 func (h *Hub) applyNSFWDeliveryFilter(ctx context.Context, req channelDeliveryRequest, decisions []channelDeliveryDecision) ([]channelDeliveryDecision, bool) {
 	if !req.isNSFW {
 		return decisions, false
 	}
-	type nsfwDecision struct {
-		allowed bool
-		failed  bool
-	}
-	cache := make(map[uuid.UUID]nsfwDecision, len(decisions))
+	cache := make(map[uuid.UUID]nsfwDeliveryDecision, len(decisions))
 	hadFailure := false
 	for i := range decisions {
 		if !decisions[i].allowed {
@@ -70,19 +94,9 @@ func (h *Hub) applyNSFWDeliveryFilter(ctx context.Context, req channelDeliveryRe
 		if ctx.Err() != nil {
 			return decisions, hadFailure
 		}
-		entry, ok := cache[decisions[i].userID]
+		entry, ok := h.lookupNSFWDeliveryDecision(ctx, decisions[i].userID, cache)
 		if !ok {
-			allowed, err := h.canUserAccessNSFW(ctx, decisions[i].userID)
-			if err != nil {
-				if ctx.Err() != nil {
-					return decisions, hadFailure
-				}
-				log.Printf("Failed to verify NSFW delivery access: %v", err)
-				entry = nsfwDecision{allowed: false, failed: true}
-			} else {
-				entry = nsfwDecision{allowed: allowed}
-			}
-			cache[decisions[i].userID] = entry
+			return decisions, hadFailure
 		}
 		if entry.failed {
 			hadFailure = true
