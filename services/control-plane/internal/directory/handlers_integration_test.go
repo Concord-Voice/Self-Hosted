@@ -293,14 +293,14 @@ func TestDirectory_AutoNSFWHookAndLock(t *testing.T) {
 
 	// Start with 2 SFW channels (0/2 = 0%).
 	for i := 0; i < 2; i++ {
-		rec := doJSONReq(t, h.router, http.MethodPost, "/api/v1/channels", ownerToken, map[string]any{
+		rec := doJSONReq(t, h.router, http.MethodPost, "/api/v1/channels", ownerToken, h.ts.WithWrappedKeyVersions(t, map[string]any{
 			"server_id": serverID,
 			"name":      "general-" + uuid.NewString()[:4],
 			"type":      "text",
 			"wrapped_keys": map[string]string{
 				ownerID: testhelpers.ValidCiphertext(),
 			},
-		})
+		}))
 		require.Equal(t, http.StatusCreated, rec.Code)
 	}
 
@@ -312,7 +312,7 @@ func TestDirectory_AutoNSFWHookAndLock(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	// Create 1 NSFW channel -> 1/3 = 33.3% -> auto_nsfw flips TRUE!
-	rec = doJSONReq(t, h.router, http.MethodPost, "/api/v1/channels", ownerToken, map[string]any{
+	rec = doJSONReq(t, h.router, http.MethodPost, "/api/v1/channels", ownerToken, h.ts.WithWrappedKeyVersions(t, map[string]any{
 		"server_id": serverID,
 		"name":      "nsfw-room",
 		"type":      "text",
@@ -320,7 +320,7 @@ func TestDirectory_AutoNSFWHookAndLock(t *testing.T) {
 		"wrapped_keys": map[string]string{
 			ownerID: testhelpers.ValidCiphertext(),
 		},
-	})
+	}))
 	require.Equal(t, http.StatusCreated, rec.Code)
 	var chResp struct {
 		Channel struct {
