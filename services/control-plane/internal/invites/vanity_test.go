@@ -190,6 +190,7 @@ func TestVanityInvite_LifecycleCooldownHoldbackAndPermissions(t *testing.T) {
 	// Permission split on GET
 	w = doVanityRequest(t, h, http.MethodGet, "/api/v1/servers/"+serverID.String()+"/vanity-invite", inviter.String(), nil)
 	require.Equal(t, http.StatusOK, w.Code)
+	dto = nil
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &dto))
 	assert.Equal(t, "squadron", dto["slug"])
 	assert.Equal(t, false, dto["can_manage"])
