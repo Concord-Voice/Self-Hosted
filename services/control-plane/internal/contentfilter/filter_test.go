@@ -177,6 +177,7 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"K-Pop Music",
 		"Bob's Burgers",
 		"Chiller Lounge",
+		"Hockey Club",
 	}
 	for _, name := range allowedNames {
 		require.NoError(t, contentfilter.CheckDirectoryName(name), "benign name %q must not false-positive", name)

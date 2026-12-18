@@ -94,6 +94,19 @@ var benignMaskWords = []string{
 	"easement", "easements", "endorsement", "endorsements",
 	"advertisement", "advertisements",
 	"chiller", "chillers", "chilling", "staff",
+	"hockey",
+}
+
+// severeProximityAllowlist restricts Damerau-Levenshtein <= 1 fuzzy matching
+// to high-severity slurs/extremism roots so common 6-letter words (honkey/hockey,
+// hooker/hooked, fisting/fishing, wanker/banker, beaner/beaver, molest/modest)
+// do not cause false positives while still blocking exact/leet/substring forms.
+var severeProximityAllowlist = map[string]struct{}{
+	"nigger": {}, "faggot": {}, "hitler": {}, "retard": {}, "niglet": {},
+	"tranny": {}, "wetback": {}, "raghead": {}, "shemale": {}, "neonazi": {},
+	"holocaust": {}, "swastika": {}, "gestapo": {}, "heilhitler": {},
+	"whitepower": {}, "pedophile": {}, "paedophile": {}, "molester": {},
+	"rapist": {},
 }
 
 var benignBrandWords = []string{
@@ -203,7 +216,7 @@ func initSevereWordlists() {
 			subSet[r] = struct{}{}
 			subSet[fr] = struct{}{}
 		}
-		if len(fr) >= 6 {
+		if _, ok := severeProximityAllowlist[r]; ok {
 			severeProximityRoots = append(severeProximityRoots, fr)
 		}
 	}

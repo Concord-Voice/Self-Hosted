@@ -259,6 +259,9 @@ func collapseStretched(s string, maxRun int) string {
 	if len(s) <= 2 || maxRun < 1 {
 		return s
 	}
+	if maxRun == 1 {
+		return collapseThreePlusToOne(s)
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	var prev byte
@@ -273,12 +276,7 @@ func collapseStretched(s string, maxRun int) string {
 		}
 		if run <= 2 || run <= maxRun {
 			b.WriteByte(c)
-			continue
 		}
-	}
-	// When collapsing a >=3 run to maxRun == 1, rewind the 2nd byte written above.
-	if maxRun == 1 {
-		return collapseThreePlusToOne(s)
 	}
 	return b.String()
 }
