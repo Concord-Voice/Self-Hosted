@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-//go:embed data/severe_roots.txt data/profanity_exact.txt
+//go:embed wordlists/severe_roots.txt wordlists/profanity_exact.txt
 var wordlistFS embed.FS
 
 var reservedExactWords = []string{
@@ -71,7 +71,7 @@ func init() {
 			foldedBenignMaskWords = append(foldedBenignMaskWords, fb)
 		}
 	}
-	rawSevere := loadWordList("data/severe_roots.txt")
+	rawSevere := loadWordList("wordlists/severe_roots.txt")
 	severeSet := make(map[string]struct{}, len(rawSevere)*2)
 	collapsedSevereRoots = make(map[string]struct{}, len(rawSevere))
 	for _, r := range rawSevere {
@@ -89,7 +89,7 @@ func init() {
 	for r := range severeSet {
 		severeRoots = append(severeRoots, r)
 	}
-	exactList := loadWordList("data/profanity_exact.txt")
+	exactList := loadWordList("wordlists/profanity_exact.txt")
 	profanityExactSet = make(map[string]struct{}, len(exactList)*2)
 	collapsedProfanitySet = make(map[string]struct{}, len(exactList))
 	for _, w := range exactList {
