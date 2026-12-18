@@ -95,11 +95,25 @@ func ResolveServerTierChecked(ctx context.Context, db *sql.DB, serverID string) 
 	return normalizeServerTier(tier), nil
 }
 
+func isNilQuerier(q Querier) bool {
+	if q == nil {
+		return true
+	}
+	switch v := q.(type) {
+	case *sql.DB:
+		return v == nil
+	case *sql.Tx:
+		return v == nil
+	default:
+		return false
+	}
+}
+
 // ResolveServerTiers resolves a batch of server IDs against
 // server_subscriptions in a single query. Empty inputs return nil; duplicate
 // and empty IDs are collapsed. Non-UUID or missing IDs fail closed to
 // TierGroundspeed.
-func ResolveServerTiers(ctx context.Context, db *sql.DB, serverIDs []string) map[string]string {
+func ResolveServerTiers(ctx context.Context, db Querier, serverIDs []string) map[string]string {
 	out, _ := ResolveServerTiersChecked(ctx, db, serverIDs)
 	return out
 }
@@ -108,7 +122,7 @@ func ResolveServerTiers(ctx context.Context, db *sql.DB, serverIDs []string) map
 // server_subscriptions and returns any database error separately so callers
 // such as ServerCache can avoid caching fail-closed fallbacks on transient DB
 // errors.
-func ResolveServerTiersChecked(ctx context.Context, db *sql.DB, serverIDs []string) (map[string]string, error) {
+func ResolveServerTiersChecked(ctx context.Context, db Querier, serverIDs []string) (map[string]string, error) {
 	unique := dedupeServerIDs(serverIDs)
 	if len(unique) == 0 {
 		return nil, nil
@@ -127,7 +141,7 @@ func ResolveServerTiersChecked(ctx context.Context, db *sql.DB, serverIDs []stri
 			byCanonical[canonicalID] = append(byCanonical[canonicalID], id)
 		}
 	}
-	if db == nil || len(validIDs) == 0 {
+	if isNilQuerier(db) || len(validIDs) == 0 {
 		return out, nil
 	}
 

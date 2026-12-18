@@ -252,7 +252,7 @@ func (h *voiceEntitlementsResolveHandler) resolveChannelEntitlements(
 
 	var serverTiers map[string]string
 	if !config.IsSelfHostedInstance(h.instanceType) {
-		serverTiers, err = entitlements.ResolveServerTiersChecked(ctx, h.db, serverIDs)
+		serverTiers, err = entitlements.ResolveServerTiersChecked(ctx, q, serverIDs)
 		if err != nil {
 			return nil, err
 		}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -91,10 +92,15 @@ func NewEntitlementNotifierWithNATS(
 }
 
 // PublishTierChange publishes a signed entitlements.tier_changed NATS envelope.
-// Returns entitlements.ErrNATSUnavailable when NATS is not configured.
+// Returns entitlements.ErrNATSUnavailable when NATS is not configured, and an
+// error when the connection is currently disconnected/reconnecting so the caller
+// executes local synchronous delivery instead of relying on reconnect buffering.
 func (n *EntitlementNotifier) PublishTierChange(_ context.Context, userID uuid.UUID, changeVersion int64, isDowngrade bool) error {
 	if n == nil || n.nats == nil {
 		return entitlements.ErrNATSUnavailable
+	}
+	if !n.nats.IsConnected() {
+		return errors.New("entitlements: nats connection unavailable; falling back locally")
 	}
 	raw, err := entitlements.SignTierChangeEnvelope(n.hmacKey, userID, changeVersion, isDowngrade, time.Now().UTC())
 	if err != nil {
@@ -105,11 +111,11 @@ func (n *EntitlementNotifier) PublishTierChange(_ context.Context, userID uuid.U
 
 // RecordLocalTierChangeVersion records a locally fallen-back version in the
 // replica watermark so a delayed NATS echo does not double-act.
-func (n *EntitlementNotifier) RecordLocalTierChangeVersion(userID uuid.UUID, changeVersion int64) {
+func (n *EntitlementNotifier) RecordLocalTierChangeVersion(userID uuid.UUID, changeVersion int64, isDowngrade bool) {
 	if n == nil || n.watermark == nil {
 		return
 	}
-	n.watermark.Record(userID, changeVersion, time.Now().UTC())
+	n.watermark.Record(userID, changeVersion, isDowngrade, time.Now().UTC())
 }
 
 // DisconnectUserContext bounds the downgrade enqueue by the notification budget.

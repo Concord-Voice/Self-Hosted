@@ -63,13 +63,13 @@ type EntitlementNATSSubscriber struct {
 	watermark    *EntitlementWatermark
 	log          *logger.Logger
 
-	subMu  sync.Mutex
-	sub    *nats.Subscription
-	ctx    context.Context
-	cancel context.CancelFunc
-	sem    chan struct{}
-	wg     sync.WaitGroup
-	shed   entitlementShedState
+	subMu    sync.Mutex
+	sub      *nats.Subscription
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	sem      chan struct{}
+	wg       sync.WaitGroup
+	shed     entitlementShedState
 }
 
 // NewEntitlementNATSSubscriber constructs the cross-replica entitlement fan-out subscriber.
@@ -77,8 +77,7 @@ func NewEntitlementNATSSubscriber(
 	db *sql.DB,
 	hub entitlementBroadcaster,
 	natsClient *natsclient.Client,
-	jwtSecret string,
-	instanceType string,
+	jwtSecret, instanceType string,
 	watermark *EntitlementWatermark,
 	log *logger.Logger,
 ) *EntitlementNATSSubscriber {
@@ -88,7 +87,6 @@ func NewEntitlementNATSSubscriber(
 	if log == nil {
 		log = logger.New("production")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	return &EntitlementNATSSubscriber{
 		db:           db,
 		hub:          hub,
@@ -97,8 +95,7 @@ func NewEntitlementNATSSubscriber(
 		instanceType: instanceType,
 		watermark:    watermark,
 		log:          log,
-		ctx:          ctx,
-		cancel:       cancel,
+		stopCh:       make(chan struct{}),
 		sem:          make(chan struct{}, entitlementSubMaxInFlight),
 	}
 }
@@ -135,8 +132,24 @@ func (s *EntitlementNATSSubscriber) Close() {
 			s.log.Warn("entitlements: NATS unsubscribe error", "error", err)
 		}
 	}
-	s.cancel()
+	s.stopOnce.Do(func() { close(s.stopCh) })
 	s.wg.Wait()
+}
+
+func (s *EntitlementNATSSubscriber) eventContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), entitlementSubHandleTimeout)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-s.stopCh:
+			cancel()
+		case <-done:
+		}
+	}()
+	return ctx, func() {
+		close(done)
+		cancel()
+	}
 }
 
 func (s *EntitlementNATSSubscriber) handleRaw(data []byte) {
@@ -150,13 +163,22 @@ func (s *EntitlementNATSSubscriber) handleRaw(data []byte) {
 		s.shed.record(s.log, failureClass, now)
 		return
 	}
-	if !s.watermark.Accept(parsed.UserID, parsed.ChangeVersion, now) {
-		return
+	if parsed.IsDowngrade {
+		select {
+		case s.sem <- struct{}{}:
+		case <-s.stopCh:
+			return
+		}
+	} else {
+		select {
+		case s.sem <- struct{}{}:
+		default:
+			s.shed.record(s.log, "worker_saturated", now)
+			return
+		}
 	}
-	select {
-	case s.sem <- struct{}{}:
-	default:
-		s.shed.record(s.log, "worker_saturated", now)
+	if !s.watermark.Accept(parsed.UserID, parsed.ChangeVersion, parsed.IsDowngrade, now) {
+		<-s.sem
 		return
 	}
 	s.wg.Add(1)
@@ -165,7 +187,7 @@ func (s *EntitlementNATSSubscriber) handleRaw(data []byte) {
 			<-s.sem
 			s.wg.Done()
 		}()
-		ctx, cancel := context.WithTimeout(s.ctx, entitlementSubHandleTimeout)
+		ctx, cancel := s.eventContext()
 		defer cancel()
 		s.applyEvent(ctx, parsed)
 	}()

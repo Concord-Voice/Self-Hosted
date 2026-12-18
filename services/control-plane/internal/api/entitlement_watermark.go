@@ -15,9 +15,10 @@ const (
 )
 
 type entitlementWatermarkEntry struct {
-	userID    uuid.UUID
-	version   int64
-	updatedAt time.Time
+	userID           uuid.UUID
+	version          int64
+	downgradeVersion int64
+	updatedAt        time.Time
 }
 
 // EntitlementWatermark maintains a bounded per-replica monotonic version
@@ -53,8 +54,10 @@ func newEntitlementWatermarkWithBounds(maxEntries int, ttl time.Duration) *Entit
 
 // Accept records version if it is strictly newer than the last seen version
 // for userID within the retention TTL, returning false for stale or duplicate
-// versions.
-func (w *EntitlementWatermark) Accept(userID uuid.UUID, version int64, now time.Time) bool {
+// versions. An out-of-order downgrade event is still accepted once if its
+// version exceeds the last handled downgradeVersion, so a newer lateral update
+// cannot suppress a pending revocation.
+func (w *EntitlementWatermark) Accept(userID uuid.UUID, version int64, isDowngrade bool, now time.Time) bool {
 	if w == nil || userID == uuid.Nil || version <= 0 {
 		return false
 	}
@@ -64,22 +67,31 @@ func (w *EntitlementWatermark) Accept(userID uuid.UUID, version int64, now time.
 	w.evictExpiredLocked(now)
 	if elem, exists := w.entries[userID]; exists {
 		entry := elem.Value.(*entitlementWatermarkEntry)
-		if version <= entry.version {
-			return false
+		if version > entry.version {
+			entry.version = version
+			if isDowngrade && version > entry.downgradeVersion {
+				entry.downgradeVersion = version
+			}
+			entry.updatedAt = now
+			w.order.MoveToFront(elem)
+			return true
 		}
-		entry.version = version
-		entry.updatedAt = now
-		w.order.MoveToFront(elem)
-		return true
+		if isDowngrade && version > entry.downgradeVersion {
+			entry.downgradeVersion = version
+			entry.updatedAt = now
+			w.order.MoveToFront(elem)
+			return true
+		}
+		return false
 	}
 
-	w.insertLocked(userID, version, now)
+	w.insertLocked(userID, version, isDowngrade, now)
 	return true
 }
 
 // Record stores version monotonically when local fallback delivery runs on the
 // origin replica so a delayed NATS echo is deduplicated.
-func (w *EntitlementWatermark) Record(userID uuid.UUID, version int64, now time.Time) {
+func (w *EntitlementWatermark) Record(userID uuid.UUID, version int64, isDowngrade bool, now time.Time) {
 	if w == nil || userID == uuid.Nil || version <= 0 {
 		return
 	}
@@ -92,14 +104,17 @@ func (w *EntitlementWatermark) Record(userID uuid.UUID, version int64, now time.
 		if version > entry.version {
 			entry.version = version
 		}
+		if isDowngrade && version > entry.downgradeVersion {
+			entry.downgradeVersion = version
+		}
 		entry.updatedAt = now
 		w.order.MoveToFront(elem)
 		return
 	}
-	w.insertLocked(userID, version, now)
+	w.insertLocked(userID, version, isDowngrade, now)
 }
 
-func (w *EntitlementWatermark) insertLocked(userID uuid.UUID, version int64, now time.Time) {
+func (w *EntitlementWatermark) insertLocked(userID uuid.UUID, version int64, isDowngrade bool, now time.Time) {
 	for w.order.Len() >= w.maxEntries {
 		back := w.order.Back()
 		if back == nil {
@@ -109,10 +124,15 @@ func (w *EntitlementWatermark) insertLocked(userID uuid.UUID, version int64, now
 		delete(w.entries, evicted.userID)
 		w.order.Remove(back)
 	}
+	var downgradeVersion int64
+	if isDowngrade {
+		downgradeVersion = version
+	}
 	elem := w.order.PushFront(&entitlementWatermarkEntry{
-		userID:    userID,
-		version:   version,
-		updatedAt: now,
+		userID:           userID,
+		version:          version,
+		downgradeVersion: downgradeVersion,
+		updatedAt:        now,
 	})
 	w.entries[userID] = elem
 }

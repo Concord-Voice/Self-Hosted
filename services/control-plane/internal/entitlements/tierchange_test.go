@@ -177,7 +177,7 @@ func (f *fakePublishingNotifier) PublishTierChange(_ context.Context, userID uui
 	return f.publishErr
 }
 
-func (f *fakePublishingNotifier) RecordLocalTierChangeVersion(_ uuid.UUID, changeVersion int64) {
+func (f *fakePublishingNotifier) RecordLocalTierChangeVersion(_ uuid.UUID, changeVersion int64, _ bool) {
 	f.recordedLocal = append(f.recordedLocal, changeVersion)
 }
 

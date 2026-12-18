@@ -2,6 +2,7 @@ package entitlements_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -80,6 +81,16 @@ func TestResolveServerTiers_DeduplicatesAndFiltersEmpty(t *testing.T) {
 		"srv-2": entitlements.TierGroundspeed,
 		"srv-3": entitlements.TierGroundspeed,
 	}, got)
+
+	// Typed nil *sql.DB and *sql.Tx must not panic.
+	var nilDB *sql.DB
+	var nilTx *sql.Tx
+	gotDB, err := entitlements.ResolveServerTiersChecked(ctx, nilDB, []string{uuid.New().String()})
+	assert.NoError(t, err)
+	assert.Len(t, gotDB, 1)
+	gotTx, err := entitlements.ResolveServerTiersChecked(ctx, nilTx, []string{uuid.New().String()})
+	assert.NoError(t, err)
+	assert.Len(t, gotTx, 1)
 }
 
 func TestServerCache_GetServerTiers_EmptyOrOnlyEmptyIDsReturnsNil(t *testing.T) {

@@ -29,7 +29,7 @@ type TierChangeEventPublisher interface {
 // TierChangeEventPublisher so synchronous fallback delivery records the
 // handled version in the replica's local dedup watermark.
 type LocalVersionRecorder interface {
-	RecordLocalTierChangeVersion(userID uuid.UUID, changeVersion int64)
+	RecordLocalTierChangeVersion(userID uuid.UUID, changeVersion int64, isDowngrade bool)
 }
 
 // SessionNotifier is the subset of the WebSocket hub the tier-change path needs:
@@ -92,42 +92,61 @@ func OnTierChangeVersioned(
 
 	if notifier != nil {
 		downgrade := IsDowngrade(oldTier, newTier)
-		if changeVersion > 0 {
-			if pub, ok := notifier.(TierChangeEventPublisher); ok {
-				pubErr := pub.PublishTierChange(ctx, userID, changeVersion, downgrade)
-				if pubErr == nil {
-					if invalidateErr != nil {
-						return fmt.Errorf("invalidate tier cache: %w", invalidateErr)
-					}
-					return nil
-				}
-				if !errors.Is(pubErr, ErrNATSUnavailable) {
-					notifyErr = errors.Join(notifyErr, pubErr)
-				}
-				if rec, ok := notifier.(LocalVersionRecorder); ok {
-					rec.RecordLocalTierChangeVersion(userID, changeVersion)
-				}
-			}
-		}
-
-		// Local hub delivery (standalone mode, unversioned callers, or fail-closed
-		// fallback when NATS publish fails).
-		if downgrade {
-			if !notifier.DisconnectUserContext(ctx, userID) {
-				notifyErr = errors.Join(notifyErr, errors.New("enqueue tier downgrade disconnect"), ctx.Err())
-			}
-		}
-
-		// Push the NEW capability set to all of the user's connected clients so the
-		// UI live-updates without a re-fetch round-trip (works for upgrade, lateral,
-		// and downgrade alike).
-		if !notifier.BroadcastEntitlementsContext(ctx, userID, ToDTO(For(newTier))) {
-			notifyErr = errors.Join(notifyErr, errors.New("enqueue entitlement change"), ctx.Err())
+		handled, pubErr := tryPublishTierChange(ctx, notifier, userID, changeVersion, downgrade)
+		if !handled {
+			notifyErr = errors.Join(pubErr, deliverTierChangeLocally(ctx, notifier, userID, newTier, downgrade))
 		}
 	}
 
 	if invalidateErr != nil {
 		return errors.Join(fmt.Errorf("invalidate tier cache: %w", invalidateErr), notifyErr)
+	}
+	return notifyErr
+}
+
+func tryPublishTierChange(
+	ctx context.Context,
+	notifier SessionNotifier,
+	userID uuid.UUID,
+	changeVersion int64,
+	downgrade bool,
+) (handled bool, err error) {
+	if changeVersion <= 0 {
+		return false, nil
+	}
+	pub, ok := notifier.(TierChangeEventPublisher)
+	if !ok {
+		return false, nil
+	}
+	pubErr := pub.PublishTierChange(ctx, userID, changeVersion, downgrade)
+	if pubErr == nil {
+		return true, nil
+	}
+	if rec, ok := notifier.(LocalVersionRecorder); ok {
+		rec.RecordLocalTierChangeVersion(userID, changeVersion, downgrade)
+	}
+	if errors.Is(pubErr, ErrNATSUnavailable) {
+		return false, nil
+	}
+	return false, pubErr
+}
+
+func deliverTierChangeLocally(
+	ctx context.Context,
+	notifier SessionNotifier,
+	userID uuid.UUID,
+	newTier string,
+	downgrade bool,
+) error {
+	var notifyErr error
+	if downgrade && !notifier.DisconnectUserContext(ctx, userID) {
+		notifyErr = errors.Join(notifyErr, errors.New("enqueue tier downgrade disconnect"), ctx.Err())
+	}
+	// Push the NEW capability set to all of the user's connected clients so the
+	// UI live-updates without a re-fetch round-trip (works for upgrade, lateral,
+	// and downgrade alike).
+	if !notifier.BroadcastEntitlementsContext(ctx, userID, ToDTO(For(newTier))) {
+		notifyErr = errors.Join(notifyErr, errors.New("enqueue entitlement change"), ctx.Err())
 	}
 	return notifyErr
 }
