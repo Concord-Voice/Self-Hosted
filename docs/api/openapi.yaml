@@ -5495,6 +5495,7 @@ paths:
                     - expirationPinnedPolicySupported
                     - mfaEnforcedDangerousActions
                     - serverTagsSupported
+                    - vanityInvitesSupported
                     properties:
                       voiceTiersSupported:
                         type: boolean
@@ -5555,6 +5556,11 @@ paths:
                         description: >-
                           Whether this server supports Mach 2+ server tags (#2477). Always true on
                           this build and never omitted.
+                      vanityInvitesSupported:
+                        type: boolean
+                        description: >-
+                          Whether this server supports Mach 2+ custom vanity invite links. Always true
+                          on this build and never omitted.
                       activityHistorySupported:
                         type: boolean
                         description: >-
@@ -9313,8 +9319,8 @@ paths:
     post:
       tags:
       - Invites
-      summary: Join a server via invite code
-      description: 'Join a server using an 8-character invite code.
+      summary: Join a server via invite code or vanity slug
+      description: 'Join a server using an 8-character invite code or a 3-32 character custom vanity slug.
 
         Creates a pending key request for each channel the joiner can view, and sends one
         `key_needed` per channel, naming only that channel, to that channel''s viewers.
@@ -17622,6 +17628,143 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+  /servers/{id}/vanity-invite:
+    get:
+      tags:
+      - Invites
+      summary: Get server custom vanity invite status
+      description: 'Returns the server custom vanity invite slug and status. Managers receive full grace and cooldown metadata; invite-only members see only an active slug.
+
+        Rate limit: 30 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Vanity invite status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  slug:
+                    type: string
+                    nullable: true
+                  active:
+                    type: boolean
+                  paused_reason:
+                    type: string
+                    nullable: true
+                  grace_expires_at:
+                    type: string
+                    format: date-time
+                    nullable: true
+                  use_count:
+                    type: integer
+                  updated_at:
+                    type: string
+                    format: date-time
+                    nullable: true
+                  cooldown_until:
+                    type: string
+                    format: date-time
+                    nullable: true
+                  can_manage:
+                    type: boolean
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      tags:
+      - Invites
+      summary: Set or update server custom vanity invite slug
+      description: 'Claim or update a Mach 2+ custom vanity invite slug for a server. Subject to 24-hour change cooldown, 7-day holdback on released slugs, and inline MFA confirmation when enabled on the server.
+
+        Rate limit: 5 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - slug
+              properties:
+                slug:
+                  type: string
+                  minLength: 3
+                  maxLength: 32
+                mfa_code:
+                  type: string
+      responses:
+        '200':
+          description: Updated vanity invite status
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Invalid, reserved, or disallowed vanity slug
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions, Mach 2 required, or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Custom invite link is not available
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit or 24-hour change cooldown active
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags:
+      - Invites
+      summary: Remove server custom vanity invite slug
+      description: 'Remove the active or in-grace custom vanity invite slug and place it into a 7-day holdback.
+
+        Rate limit: 5 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Vanity invite removed
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: Insufficient permissions or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /servers/{id}/members:
     get:
       tags:

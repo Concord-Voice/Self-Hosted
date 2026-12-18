@@ -1388,7 +1388,10 @@ func NewRouter(
 		mediaHandler.SetViolationRecorder(violationRecorder)
 		serversHandler.SetMediaStore(store)
 	}
-	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler)
+	invitesHandler.SetMFAVerifier(mfaHandler)
+	invitesHandler.SetRedis(redis)
+	invitesHandler.SetInstanceType(cfg.InstanceType)
+	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler)
 	wsHandler := websocket.NewHandler(hub, db, redis, cfg.JWTSecret, cfg.AllowedOrigins,
 		credFence, middleware.SecurityHeaderSet(cfg.Environment, cfg.HSTSHeaderValue))
 	wsHandler.SetAttestation(cfg.RequireClientAttestation, log)
@@ -1410,7 +1413,7 @@ func NewRouter(
 	// #3454: the same predicate the boot guard above enforced, so the
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
-		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler) == "")
+		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler) == "")
 	updatesHandler := updates.NewHandler(cfg, log)
 	privacyHandler, accountService := buildPrivacyHandler(
 		db, redis, log, usersHandler, hub,
@@ -2635,6 +2638,20 @@ func NewRouter(
 				serverRoutes.DELETE("/:id/invites/:invite_id",
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					invitesHandler.RevokeInvite,
+				)
+
+				// Custom vanity invite link management (Mach 2+)
+				serverRoutes.GET("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					invitesHandler.GetVanityInvite,
+				)
+				serverRoutes.PUT("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					invitesHandler.PutVanityInvite,
+				)
+				serverRoutes.DELETE("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					invitesHandler.DeleteVanityInvite,
 				)
 
 				// Channel group routes

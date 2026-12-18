@@ -38,6 +38,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/vanityinvite"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
@@ -808,48 +809,89 @@ func (h *Handler) ProxyServerIcon(c *gin.Context) {
 }
 
 // ProxyInviteServerIcon serves a server icon through an invite-code-scoped URL.
-// Invalid, expired, revoked, maxed-out, missing, and iconless invites all return
-// the same fallback image so the route does not disclose server UUIDs.
+// Invalid, expired, revoked, maxed-out, downgraded-vanity, missing, and iconless
+// invites all return the same fallback image so the route does not disclose
+// server UUIDs or subscription tiers.
 func (h *Handler) ProxyInviteServerIcon(c *gin.Context) {
+	if c.Request.URL.RawPath != "" {
+		serveInviteIconFallback(c)
+		return
+	}
 	code := c.Param("code")
-	if !invitecodes.IsValidCode(code) {
+	if !invitecodes.IsValidServerInviteIdentifier(code) {
 		serveInviteIconFallback(c)
 		return
 	}
 
-	var (
-		serverID  string
-		expiresAt *time.Time
-		isRevoked bool
-		maxUses   *int
-		useCount  int
-		iconURL   *string
-	)
-	err := h.db.QueryRow(`
-		SELECT si.server_id, si.expires_at, si.is_revoked, si.max_uses, si.use_count,
-		       s.icon_url
-		FROM server_invites si
-		INNER JOIN servers s ON si.server_id = s.id
-		WHERE si.code = $1
-	`, code).Scan(&serverID, &expiresAt, &isRevoked, &maxUses, &useCount, &iconURL)
-	if err == sql.ErrNoRows {
-		serveInviteIconFallback(c)
-		return
-	}
+	serverID, iconURL, found, err := h.resolveInviteIconTarget(c, code)
 	if err != nil {
 		h.log.Error("Failed to fetch public invite icon", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalServer})
 		return
 	}
-	valid := !isRevoked &&
-		(expiresAt == nil || expiresAt.After(time.Now().UTC())) &&
-		(maxUses == nil || *maxUses == 0 || useCount < *maxUses)
-	if !valid || iconURL == nil {
+	if !found || iconURL == nil {
 		serveInviteIconFallback(c)
 		return
 	}
 
 	h.proxyInviteIcon(c, fmt.Sprintf("server-icons/%s", serverID))
+}
+
+func (h *Handler) resolveInviteIconTarget(c *gin.Context, code string) (string, *string, bool, error) {
+	if invitecodes.IsValidCode(code) {
+		var (
+			serverID  string
+			expiresAt *time.Time
+			isRevoked bool
+			maxUses   *int
+			useCount  int
+			iconURL   *string
+		)
+		err := h.db.QueryRowContext(c.Request.Context(), `
+			SELECT si.server_id, si.expires_at, si.is_revoked, si.max_uses, si.use_count,
+			       s.icon_url
+			FROM server_invites si
+			INNER JOIN servers s ON si.server_id = s.id
+			WHERE si.code = $1
+			  AND NOT EXISTS (SELECT 1 FROM account_erasure_jobs j WHERE j.user_id = s.owner_id)
+		`, code).Scan(&serverID, &expiresAt, &isRevoked, &maxUses, &useCount, &iconURL)
+		if err == nil {
+			valid := !isRevoked &&
+				(expiresAt == nil || expiresAt.After(time.Now().UTC())) &&
+				(maxUses == nil || *maxUses == 0 || useCount < *maxUses)
+			if !valid {
+				return "", nil, false, nil
+			}
+			return serverID, iconURL, true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", nil, false, err
+		}
+	}
+	if !vanityinvite.IsValidLookupSlug(code) {
+		return "", nil, false, nil
+	}
+	var (
+		serverID string
+		iconURL  *string
+	)
+	err := h.db.QueryRowContext(c.Request.Context(), `
+		SELECT svi.server_id, s.icon_url
+		FROM server_vanity_invites svi
+		INNER JOIN servers s ON svi.server_id = s.id
+		WHERE svi.slug = $1
+		  AND NOT EXISTS (SELECT 1 FROM account_erasure_jobs j WHERE j.user_id = s.owner_id)
+	`, vanityinvite.NormalizeLookup(code)).Scan(&serverID, &iconURL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, false, nil
+	}
+	if err != nil {
+		return "", nil, false, err
+	}
+	if !entitlements.ForServer(h.serverTier(c.Request.Context(), serverID)).AllowVanityInvite {
+		return "", nil, false, nil
+	}
+	return serverID, iconURL, true, nil
 }
 
 // ProxyFriendCodeAvatar serves a friend-code owner's avatar keyed by CODE.

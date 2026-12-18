@@ -99,6 +99,8 @@ const (
 	PurposeCategoryOverrideUpsert   Purpose = "overrides.category_upsert"
 	PurposeServerBillingCheckout    Purpose = "servers.billing_checkout"
 	PurposeServerBillingCancel      Purpose = "servers.billing_cancel"
+	PurposeServerVanityInviteSet    Purpose = "servers.vanity_invite_set"
+	PurposeServerVanityInviteDelete Purpose = "servers.vanity_invite_delete"
 )
 
 // allPurposes is the closed set Valid checks. A constant missing from it can
@@ -156,6 +158,8 @@ var allPurposes = [...]Purpose{
 	PurposeCategoryOverrideUpsert,
 	PurposeServerBillingCheckout,
 	PurposeServerBillingCancel,
+	PurposeServerVanityInviteSet,
+	PurposeServerVanityInviteDelete,
 }
 
 // ownRulePurposes are the routes stepup.VerifyOwnRuleTx guards: the only
@@ -199,6 +203,8 @@ var graceEligiblePurposes = [...]Purpose{
 	PurposeMemberKickPurge,
 	PurposeRoleDelete,
 	PurposeChannelExpirationShorten,
+	PurposeServerVanityInviteSet,
+	PurposeServerVanityInviteDelete,
 }
 
 // GraceEligible reports whether a step-up grace may cover p (see

@@ -3,7 +3,6 @@ package entitlements
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"log/slog"
 
 	"github.com/google/uuid"
@@ -59,7 +58,14 @@ func ResolveServerTier(ctx context.Context, db *sql.DB, serverID string) string 
 // such as ServerCache can avoid caching a fail-closed fallback on transient DB
 // errors.
 func ResolveServerTierChecked(ctx context.Context, db *sql.DB, serverID string) (string, error) {
-	if db == nil || serverID == "" {
+	return ResolveServerTierCheckedTx(ctx, db, serverID)
+}
+
+// ResolveServerTierCheckedTx resolves a server's current tier using an
+// existing Querier (*sql.DB or *sql.Tx) so transactional callers can verify
+// entitlements without Redis I/O or extra pool connections.
+func ResolveServerTierCheckedTx(ctx context.Context, q Querier, serverID string) (string, error) {
+	if isNilQuerier(q) || serverID == "" {
 		return TierGroundspeed, nil
 	}
 	canonicalID, ok := canonicalServerUUID(serverID)
@@ -67,8 +73,7 @@ func ResolveServerTierChecked(ctx context.Context, db *sql.DB, serverID string) 
 		return TierGroundspeed, nil
 	}
 
-	var tier string
-	err := db.QueryRowContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		SELECT tier
 		FROM server_subscriptions
 		WHERE server_id = $1
@@ -84,11 +89,31 @@ func ResolveServerTierChecked(ctx context.Context, db *sql.DB, serverID string) 
 			ELSE 0
 		END DESC
 		LIMIT 1
-	`, canonicalID).Scan(&tier)
+	`, canonicalID)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return TierGroundspeed, nil
+		slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tier_query", "error", err)
+		return TierGroundspeed, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			slog.Warn("failed to close server tier rows", "error", closeErr)
 		}
+	}()
+
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tier_query", "error", err)
+			return TierGroundspeed, err
+		}
+		return TierGroundspeed, nil
+	}
+
+	var tier string
+	if err := rows.Scan(&tier); err != nil {
+		slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tier_query", "error", err)
+		return TierGroundspeed, err
+	}
+	if err := rows.Err(); err != nil {
 		slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tier_query", "error", err)
 		return TierGroundspeed, err
 	}
