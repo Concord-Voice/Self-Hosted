@@ -13,7 +13,6 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/invites"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
@@ -250,6 +249,23 @@ func TestVanityInvite_DowngradeGraceAndMFAGate(t *testing.T) {
 	w = doVanityRequest(t, h, http.MethodGet, "/api/v1/invites/grace-guild", stranger.String(), nil)
 	require.Equal(t, http.StatusNotFound, w.Code)
 
+	w = doVanityRequest(t, h, http.MethodPost, "/api/v1/invites/join", stranger.String(), map[string]any{"code": "grace-guild"})
+	require.Equal(t, http.StatusNotFound, w.Code)
+
+	// Downgraded GET: manager sees paused_reason; PermInvite-only sees slug:nil, active:false
+	inviter := testhelpers.CreateUser(t, ts.DB)
+	testhelpers.AddServerMember(t, ts.DB, serverID, inviter)
+	grantRolePerm(t, ts.DB, serverID, inviter, int64(rbac.PermInvite))
+
+	w = doVanityRequest(t, h, http.MethodGet, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"paused_reason":"tier_downgraded"`)
+
+	w = doVanityRequest(t, h, http.MethodGet, "/api/v1/servers/"+serverID.String()+"/vanity-invite", inviter.String(), nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"slug":null`)
+	assert.Contains(t, w.Body.String(), `"active":false`)
+
 	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+server2ID.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "grace-guild"})
 	require.Equal(t, http.StatusConflict, w.Code)
 
@@ -259,11 +275,19 @@ func TestVanityInvite_DowngradeGraceAndMFAGate(t *testing.T) {
 	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+server2ID.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "grace-guild"})
 	require.Equal(t, http.StatusOK, w.Code)
 
-	// #3454 MFA dangerous-action gate check
+	// MFA dangerous-action gate check (PUT and DELETE)
 	_, err = testdb.AdminDB(t).Exec(`UPDATE servers SET enforce_mfa_dangerous_actions = TRUE WHERE id = $1`, server2ID)
 	require.NoError(t, err)
 	_, err = testdb.AdminDB(t).Exec(`UPDATE users SET mfa_enabled = TRUE, mfa_methods = ARRAY['totp'] WHERE id = $1`, owner)
 	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`UPDATE server_vanity_invites SET cooldown_until = NOW() - INTERVAL '1 minute' WHERE server_id = $1`, server2ID)
+	require.NoError(t, err)
+
+	// Missing mfa_code rejected on PUT; valid set code succeeds
+	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+server2ID.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "grace-guild-2"})
+	require.Equal(t, http.StatusForbidden, w.Code)
+	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+server2ID.String()+"/vanity-invite", owner.String(), map[string]any{"slug": "grace-guild-2", "mfa_code": "123456"})
+	require.Equal(t, http.StatusOK, w.Code)
 
 	// Missing mfa_code rejected on DELETE
 	w = doVanityRequest(t, h, http.MethodDelete, "/api/v1/servers/"+server2ID.String()+"/vanity-invite", owner.String(), nil)
@@ -303,5 +327,3 @@ func TestVanityInvite_ConcurrentRace(t *testing.T) {
 
 	assert.ElementsMatch(t, []int{http.StatusOK, http.StatusConflict}, codes)
 }
-
-var _ = middleware.TokenCredentialEpoch

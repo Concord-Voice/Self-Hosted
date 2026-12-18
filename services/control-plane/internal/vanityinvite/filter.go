@@ -38,7 +38,7 @@ var benignMaskWords = []string{
 	"cockerel", "cockatoo", "classic", "dickens", "helldivers", "hellhound",
 	"knight", "shiitake", "shitake", "scrape", "drape", "trapeze",
 	"grape", "sussex", "essex", "fickle", "flicker", "flick", "title",
-	"class", "grass", "bass", "pass", "hello", "shell", "night",
+	"class", "grass", "bass", "pass", "hello", "shell", "night", "invest",
 }
 
 var (
@@ -78,7 +78,7 @@ func init() {
 		fr := foldLeet(r)
 		severeSet[r] = struct{}{}
 		severeSet[fr] = struct{}{}
-		if len(fr) >= 5 {
+		if len(fr) >= 6 {
 			severeProximityRoots = append(severeProximityRoots, fr)
 		}
 		if c := collapseRepeats(fr); len(c) >= 4 {
@@ -208,7 +208,7 @@ func matchesSevereTier(segments []string, compact string) bool {
 			return true
 		}
 	}
-	return compactMatchesSevereWindow(maskedCompact) || compactMatchesSevereWindow(maskBenignSubstrings(foldLeet(compact)))
+	return false
 }
 
 func maskBenignSubstrings(s string) string {
@@ -245,23 +245,6 @@ func segmentMatchesSevereProximity(seg string) bool {
 	for _, root := range severeProximityRoots {
 		if damerauLevenshteinWithin1(seg, root) {
 			return true
-		}
-	}
-	return false
-}
-
-func compactMatchesSevereWindow(compact string) bool {
-	for _, root := range severeProximityRoots {
-		rLen := len(root)
-		for wLen := rLen - 1; wLen <= rLen+1; wLen++ {
-			if wLen < 4 || len(compact) < wLen {
-				continue
-			}
-			for start := 0; start <= len(compact)-wLen; start++ {
-				if damerauLevenshteinWithin1(compact[start:start+wLen], root) {
-					return true
-				}
-			}
 		}
 	}
 	return false

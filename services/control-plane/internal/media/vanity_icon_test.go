@@ -68,4 +68,16 @@ func TestProxyInviteServerIcon_VanitySlugAndFriendCodeRejection(t *testing.T) {
 	r.ServeHTTP(wFriend, reqFriend)
 	require.Equal(t, http.StatusOK, wFriend.Code)
 	assert.Equal(t, "no-store", wFriend.Header().Get("Cache-Control"))
+
+	// Non-nil icon_url on downgraded vanity slug still returns uniform fallback SVG
+	_, err = testdb.AdminDB(t).Exec(`UPDATE servers SET icon_url = 'server-icons/test.png' WHERE id = $1`, serverID)
+	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`UPDATE server_subscriptions SET tier = 'mach1' WHERE server_id = $1`, serverID)
+	require.NoError(t, err)
+	require.NoError(t, serverCache.Invalidate(t.Context(), serverID.String()))
+	reqDown := httptest.NewRequest(http.MethodGet, "/api/v1/invites/icon-guild/icon", nil)
+	wDown := httptest.NewRecorder()
+	r.ServeHTTP(wDown, reqDown)
+	require.Equal(t, http.StatusOK, wDown.Code)
+	assert.Equal(t, w.Body.String(), wDown.Body.String())
 }

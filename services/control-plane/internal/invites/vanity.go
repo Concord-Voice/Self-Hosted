@@ -124,34 +124,22 @@ func decodePutVanityRequest(c *gin.Context) (putVanityInviteRequest, bool) {
 // full status and grace/cooldown metadata; invite-only members see only an
 // active slug.
 func (h *Handler) GetVanityInvite(c *gin.Context) {
-	serverID := c.Param("id")
-	if _, err := uuid.Parse(serverID); err != nil {
+	parsed, err := uuid.Parse(c.Param("id"))
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
-	userID := c.GetString("user_id")
-	ctx := c.Request.Context()
-
-	canManage, err := h.resolver.HasPermission(ctx, serverID, userID, "", rbac.PermManageServer)
-	if err != nil {
-		h.log.Error("Failed to check manage server permission", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
+	serverID := parsed.String()
+	canManage, canRead, ok := h.authorizeVanityRead(c, serverID, c.GetString("user_id"))
+	if !ok {
 		return
 	}
-	canInvite := canManage
-	if !canManage {
-		canInvite, err = h.resolver.HasPermission(ctx, serverID, userID, "", rbac.PermInvite)
-		if err != nil {
-			h.log.Error("Failed to check invite permission", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
-			return
-		}
-	}
-	if !canInvite {
+	if !canRead {
 		c.JSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})
 		return
 	}
 
+	ctx := c.Request.Context()
 	row, found, err := h.loadVanityRow(ctx, h.db, serverID)
 	if err != nil {
 		h.log.Error("Failed to query vanity invite", "error", err)
@@ -159,31 +147,16 @@ func (h *Handler) GetVanityInvite(c *gin.Context) {
 		return
 	}
 
-	tier := h.getServerTier(ctx, serverID)
-	entitled := entitlements.ForServer(tier).AllowVanityInvite
-
+	entitled := entitlements.ForServer(h.getServerTier(ctx, serverID)).AllowVanityInvite
 	if !found || !row.slug.Valid {
 		c.JSON(http.StatusOK, buildVanityDTO(nil, entitled, canManage, row))
 		return
 	}
-
 	if !entitled {
-		now := time.Now().UTC()
-		graceEnd, stillDowngraded, gErr := h.reconcileDowngradedVanityGet(ctx, serverID, now)
-		if gErr != nil {
-			h.log.Error("Failed to reconcile downgraded vanity invite", "error", gErr)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
+		var okReconcile bool
+		row, entitled, okReconcile = h.resolveDowngradedGetRow(c, serverID, row)
+		if !okReconcile {
 			return
-		}
-		if !stillDowngraded {
-			entitled = true
-			row.graceExpires = sql.NullTime{}
-		} else if !graceEnd.After(now) {
-			row.slug = sql.NullString{}
-			row.useCount = 0
-			row.graceExpires = sql.NullTime{}
-		} else {
-			row.graceExpires = sql.NullTime{Time: graceEnd, Valid: true}
 		}
 	}
 
@@ -192,6 +165,48 @@ func (h *Handler) GetVanityInvite(c *gin.Context) {
 		slugPtr = &row.slug.String
 	}
 	c.JSON(http.StatusOK, buildVanityDTO(slugPtr, entitled, canManage, row))
+}
+
+func (h *Handler) authorizeVanityRead(c *gin.Context, serverID, userID string) (canManage, canRead, ok bool) {
+	ctx := c.Request.Context()
+	canManage, err := h.resolver.HasPermission(ctx, serverID, userID, "", rbac.PermManageServer)
+	if err != nil {
+		h.log.Error("Failed to check manage server permission", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
+		return false, false, false
+	}
+	if canManage {
+		return true, true, true
+	}
+	canInvite, err := h.resolver.HasPermission(ctx, serverID, userID, "", rbac.PermInvite)
+	if err != nil {
+		h.log.Error("Failed to check invite permission", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
+		return false, false, false
+	}
+	return false, canInvite, true
+}
+
+func (h *Handler) resolveDowngradedGetRow(c *gin.Context, serverID string, row vanityInviteRow) (vanityInviteRow, bool, bool) {
+	now := time.Now().UTC()
+	graceEnd, stillDowngraded, err := h.reconcileDowngradedVanityGet(c.Request.Context(), serverID, now)
+	if err != nil {
+		h.log.Error("Failed to reconcile downgraded vanity invite", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
+		return row, false, false
+	}
+	if !stillDowngraded {
+		row.graceExpires = sql.NullTime{}
+		return row, true, true
+	}
+	if !graceEnd.After(now) {
+		row.slug = sql.NullString{}
+		row.useCount = 0
+		row.graceExpires = sql.NullTime{}
+		return row, false, true
+	}
+	row.graceExpires = sql.NullTime{Time: graceEnd, Valid: true}
+	return row, false, true
 }
 
 func buildVanityDTO(slug *string, entitled, canManage bool, row vanityInviteRow) gin.H {
@@ -261,11 +276,12 @@ func (h *Handler) settleVanityGate(ctx context.Context, outcome mfaenforce.Outco
 
 // PutVanityInvite claims or updates a server's custom vanity invite slug.
 func (h *Handler) PutVanityInvite(c *gin.Context) {
-	serverID := c.Param("id")
-	if _, err := uuid.Parse(serverID); err != nil {
+	parsed, err := uuid.Parse(c.Param("id"))
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
+	serverID := parsed.String()
 	req, ok := decodePutVanityRequest(c)
 	if !ok {
 		return
@@ -336,12 +352,8 @@ func (h *Handler) putVanityInviteTx(
 	if err != nil {
 		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
 	}
-	hasPerm, permErr := h.resolver.HasPermission(ctx, serverID, userID, "", rbac.PermManageServer)
-	if permErr != nil {
-		return vanityInviteRow{}, mfaenforce.Unconfirmed, permErr
-	}
-	if !hasPerm {
-		return vanityInviteRow{}, mfaenforce.Unconfirmed, errVanityInsufficientPerm
+	if err := h.requireManageServerTx(ctx, tx, serverID, userID); err != nil {
+		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
 	}
 
 	tier, tierErr := h.effectiveServerTierTx(ctx, tx, serverID)
@@ -373,37 +385,28 @@ func (h *Handler) putVanityInviteTx(
 	return row, outcome, nil
 }
 
+func (h *Handler) requireManageServerTx(ctx context.Context, tx *sql.Tx, serverID, userID string) error {
+	perms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
+	if err != nil {
+		if errors.Is(err, rbac.ErrNotMember) {
+			return errVanityInsufficientPerm
+		}
+		return err
+	}
+	if !perms.Has(rbac.PermManageServer) {
+		return errVanityInsufficientPerm
+	}
+	return nil
+}
+
 func (h *Handler) applyPutVanityTx(ctx context.Context, tx *sql.Tx, serverID, userID, targetSlug string) (vanityInviteRow, error) {
 	now := time.Now().UTC()
-	ownRow, hasOwn, holderRow, hasHolder, err := lockVanityCandidatesTx(ctx, tx, serverID, targetSlug)
+	ownRow, noop, err := h.preparePutVanityTx(ctx, tx, serverID, targetSlug, now)
 	if err != nil {
 		return vanityInviteRow{}, err
 	}
-	if hasOwn && ownRow.slug.Valid && ownRow.slug.String == targetSlug {
+	if noop {
 		return ownRow, nil
-	}
-	if hasOwn && ownRow.cooldown.Valid && ownRow.cooldown.Time.After(now) {
-		return vanityInviteRow{}, &vanityCooldownError{until: ownRow.cooldown.Time}
-	}
-	if hasHolder {
-		if err := h.reclaimOrRejectHolderTx(ctx, tx, holderRow, now); err != nil {
-			return vanityInviteRow{}, err
-		}
-	}
-	var oldSlug string
-	if hasOwn && ownRow.slug.Valid {
-		oldSlug = ownRow.slug.String
-	}
-	if err := checkAndClearHoldbacksTx(ctx, tx, serverID, targetSlug, oldSlug, now); err != nil {
-		return vanityInviteRow{}, err
-	}
-	if err := checkRandomInviteDisjointTx(ctx, tx, targetSlug); err != nil {
-		return vanityInviteRow{}, err
-	}
-	if oldSlug != "" {
-		if err := upsertHoldbackTx(ctx, tx, oldSlug, serverID, "changed", now); err != nil {
-			return vanityInviteRow{}, err
-		}
 	}
 
 	cooldownUntil := now.Add(vanityCooldownDuration)
@@ -435,15 +438,52 @@ func (h *Handler) applyPutVanityTx(ctx context.Context, tx *sql.Tx, serverID, us
 	return out, nil
 }
 
+func (h *Handler) preparePutVanityTx(
+	ctx context.Context, tx *sql.Tx, serverID, targetSlug string, now time.Time,
+) (vanityInviteRow, bool, error) {
+	ownRow, hasOwn, holderRow, hasHolder, err := lockVanityCandidatesTx(ctx, tx, serverID, targetSlug)
+	if err != nil {
+		return vanityInviteRow{}, false, err
+	}
+	if hasOwn && ownRow.slug.Valid && ownRow.slug.String == targetSlug {
+		return ownRow, true, nil
+	}
+	if hasOwn && ownRow.cooldown.Valid && ownRow.cooldown.Time.After(now) {
+		return vanityInviteRow{}, false, &vanityCooldownError{until: ownRow.cooldown.Time}
+	}
+	if hasHolder {
+		if err := h.reclaimOrRejectHolderTx(ctx, tx, holderRow, now); err != nil {
+			return vanityInviteRow{}, false, err
+		}
+	}
+	oldSlug := ""
+	if hasOwn && ownRow.slug.Valid {
+		oldSlug = ownRow.slug.String
+	}
+	if err := checkAndClearHoldbacksTx(ctx, tx, serverID, targetSlug, oldSlug, now); err != nil {
+		return vanityInviteRow{}, false, err
+	}
+	if err := checkRandomInviteDisjointTx(ctx, tx, targetSlug); err != nil {
+		return vanityInviteRow{}, false, err
+	}
+	if oldSlug != "" {
+		if err := upsertHoldbackTx(ctx, tx, oldSlug, serverID, "changed", now); err != nil {
+			return vanityInviteRow{}, false, err
+		}
+	}
+	return ownRow, false, nil
+}
+
 // DeleteVanityInvite clears a server's vanity invite slug (always permitted
 // even while downgraded or within the 24h cooldown) and places it in a 7-day
 // holdback unless already past its 30-day downgrade grace window.
 func (h *Handler) DeleteVanityInvite(c *gin.Context) {
-	serverID := c.Param("id")
-	if _, err := uuid.Parse(serverID); err != nil {
+	parsed, err := uuid.Parse(c.Param("id"))
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
+	serverID := parsed.String()
 	stepIn, sErr := stepup.ReadOptionalStepUp(c)
 	if sErr != nil {
 		mfaenforce.WriteError(c, h.log, sErr, nil)
@@ -497,12 +537,8 @@ func (h *Handler) deleteVanityInviteTx(
 	if err != nil {
 		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
 	}
-	hasPerm, permErr := h.resolver.HasPermission(ctx, serverID, userID, "", rbac.PermManageServer)
-	if permErr != nil {
-		return vanityInviteRow{}, mfaenforce.Unconfirmed, permErr
-	}
-	if !hasPerm {
-		return vanityInviteRow{}, mfaenforce.Unconfirmed, errVanityInsufficientPerm
+	if err := h.requireManageServerTx(ctx, tx, serverID, userID); err != nil {
+		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
 	}
 
 	outcome, stepErr := mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
@@ -516,25 +552,30 @@ func (h *Handler) deleteVanityInviteTx(
 		return vanityInviteRow{}, mfaenforce.Unconfirmed, stepErr
 	}
 
-	now := time.Now().UTC()
-	row, found, err := loadVanityRowForUpdateTx(ctx, tx, serverID)
+	row, err := h.executeDeleteVanityTx(ctx, tx, serverID, userID)
 	if err != nil {
 		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
 	}
-	if !found || !row.slug.Valid {
-		if err := tx.Commit(); err != nil {
-			return vanityInviteRow{}, mfaenforce.Unconfirmed, err
-		}
-		return row, outcome, nil
+	if err := tx.Commit(); err != nil {
+		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
+	}
+	return row, outcome, nil
+}
+
+func (h *Handler) executeDeleteVanityTx(ctx context.Context, tx *sql.Tx, serverID, userID string) (vanityInviteRow, error) {
+	now := time.Now().UTC()
+	row, found, err := loadVanityRowForUpdateTx(ctx, tx, serverID)
+	if err != nil || !found || !row.slug.Valid {
+		return row, err
 	}
 
 	inGraceOrEntitled, err := h.isVanityEligibleForHoldbackTx(ctx, tx, row, now)
 	if err != nil {
-		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
+		return vanityInviteRow{}, err
 	}
 	if inGraceOrEntitled {
 		if err := upsertHoldbackTx(ctx, tx, row.slug.String, serverID, "deleted", now); err != nil {
-			return vanityInviteRow{}, mfaenforce.Unconfirmed, err
+			return vanityInviteRow{}, err
 		}
 	}
 
@@ -546,20 +587,14 @@ func (h *Handler) deleteVanityInviteTx(
 	`, serverID, now).Scan(
 		&row.serverID, &row.slug, &row.useCount, &row.updatedAt, &row.graceExpires, &row.cooldown,
 	); err != nil {
-		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
+		return vanityInviteRow{}, err
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO audit_log (id, server_id, actor_id, action, target_type, target_id, metadata, created_at)
 		VALUES ($1, $2, $3, 'server.vanity_invite_delete', 'server', $2, '{}'::jsonb, $4)
-	`, uuid.New().String(), serverID, userID, now); err != nil {
-		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return vanityInviteRow{}, mfaenforce.Unconfirmed, err
-	}
-	return row, outcome, nil
+	`, uuid.New().String(), serverID, userID, now)
+	return row, err
 }
 
 func (h *Handler) writeVanityMutationError(c *gin.Context, err error) {
@@ -711,6 +746,10 @@ func (h *Handler) reconcileDowngradedVanityGet(ctx context.Context, serverID str
 		return time.Time{}, true, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
+		return time.Time{}, true, err
+	}
 
 	locked, found, err := loadVanityRowForUpdateTx(ctx, tx, serverID)
 	if err != nil || !found || !locked.slug.Valid {

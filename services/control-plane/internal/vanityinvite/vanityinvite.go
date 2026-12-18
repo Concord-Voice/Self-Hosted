@@ -38,7 +38,7 @@ func NormalizeLookup(raw string) string {
 // slug grammar (case-insensitive ASCII alphanumeric and single internal hyphens,
 // 3..32 chars, no leading/trailing hyphen, no consecutive "--").
 func IsValidLookupSlug(raw string) bool {
-	if len(raw) < MinSlugLen || len(raw) > MaxSlugLen {
+	if len(raw) < MinSlugLen || len(raw) > MaxSlugLen || !isASCIIAlphaNumHyphen(raw) {
 		return false
 	}
 	return hasValidSlugChars(strings.ToLower(raw))
@@ -48,8 +48,14 @@ func IsValidLookupSlug(raw string) bool {
 // uppercase without silent whitespace trimming) and enforces grammar,
 // anti-squatting, and profanity/slur policies.
 func ValidateSlug(raw string) (string, error) {
+	if len(raw) < MinSlugLen || len(raw) > MaxSlugLen || !isASCIIAlphaNumHyphen(raw) {
+		return "", &ValidationError{
+			Code:    CodeInvalidSlug,
+			Message: "Custom invite link must be 3-32 characters using letters, numbers, and single hyphens",
+		}
+	}
 	slug := strings.ToLower(raw)
-	if len(slug) < MinSlugLen || len(slug) > MaxSlugLen || !hasValidSlugChars(slug) {
+	if !hasValidSlugChars(slug) {
 		return "", &ValidationError{
 			Code:    CodeInvalidSlug,
 			Message: "Custom invite link must be 3-32 characters using letters, numbers, and single hyphens",
@@ -68,6 +74,17 @@ func ValidateSlug(raw string) (string, error) {
 		}
 	}
 	return slug, nil
+}
+
+func isASCIIAlphaNumHyphen(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func hasValidSlugChars(slug string) bool {

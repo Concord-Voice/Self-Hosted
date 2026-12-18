@@ -9341,8 +9341,9 @@ paths:
               properties:
                 code:
                   type: string
-                  minLength: 1
-                  description: 8-character invite code
+                  minLength: 3
+                  maxLength: 32
+                  description: 8-character invite code or 3-32 character custom vanity slug
       responses:
         '200':
           description: Joined server
@@ -9362,6 +9363,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '404':
+          description: Invite code or active vanity slug not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: Already a member
           content:
@@ -9373,7 +9380,7 @@ paths:
       tags:
       - Invites
       summary: Preview an invite
-      description: 'Get server info for an invite code without joining.
+      description: 'Get server info for an invite code or vanity slug without joining.
 
         Rate limit: 30 requests per minute.
 
@@ -9445,10 +9452,10 @@ paths:
         required: true
         schema:
           type: string
-          minLength: 8
-          maxLength: 8
-          pattern: ^[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}$
-        description: 8-character invite code
+          minLength: 3
+          maxLength: 32
+          pattern: ^(?:[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}|[A-Za-z0-9](?:[A-Za-z0-9-]{1,30}[A-Za-z0-9]))$
+        description: 8-character invite code or 3-32 character custom vanity slug
       responses:
         '200':
           description: Invite icon image stream or anonymous fallback SVG
@@ -9497,10 +9504,10 @@ paths:
         required: true
         schema:
           type: string
-          minLength: 8
-          maxLength: 8
-          pattern: ^[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}$
-        description: 8-character invite code
+          minLength: 3
+          maxLength: 32
+          pattern: ^(?:[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}|[A-Za-z0-9](?:[A-Za-z0-9-]{1,30}[A-Za-z0-9]))$
+        description: 8-character invite code or 3-32 character custom vanity slug
       responses:
         '200':
           description: Public invite preview
@@ -14683,6 +14690,8 @@ paths:
                   - overrides.category_upsert
                   - servers.billing_checkout
                   - servers.billing_cancel
+                  - servers.vanity_invite_set
+                  - servers.vanity_invite_delete
       responses:
         '200':
           description: WebAuthn assertion options (CredentialAssertion)
@@ -17648,32 +17657,13 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  slug:
-                    type: string
-                    nullable: true
-                  active:
-                    type: boolean
-                  paused_reason:
-                    type: string
-                    nullable: true
-                  grace_expires_at:
-                    type: string
-                    format: date-time
-                    nullable: true
-                  use_count:
-                    type: integer
-                  updated_at:
-                    type: string
-                    format: date-time
-                    nullable: true
-                  cooldown_until:
-                    type: string
-                    format: date-time
-                    nullable: true
-                  can_manage:
-                    type: boolean
+                $ref: '#/components/schemas/VanityInviteStatus'
+        '400':
+          description: Invalid server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: Insufficient permissions
           content:
@@ -17714,7 +17704,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: '#/components/schemas/VanityInviteStatus'
         '400':
           description: Invalid, reserved, or disallowed vanity slug
           content:
@@ -17733,8 +17723,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 1 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
           description: Rate limit or 24-hour change cooldown active
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Lock conflict or step-up budget unavailable
           content:
             application/json:
               schema:
@@ -17752,15 +17754,42 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
       responses:
         '200':
           description: Vanity invite removed
           content:
             application/json:
               schema:
-                type: object
+                $ref: '#/components/schemas/VanityInviteStatus'
+        '400':
+          description: Invalid request body or server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: Insufficient permissions or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit or step-up attempt budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Lock conflict or step-up budget unavailable
           content:
             application/json:
               schema:
@@ -25065,6 +25094,33 @@ components:
           type: string
       required:
       - message
+    VanityInviteStatus:
+      type: object
+      properties:
+        slug:
+          type: string
+          nullable: true
+        active:
+          type: boolean
+        paused_reason:
+          type: string
+          nullable: true
+        grace_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        use_count:
+          type: integer
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+        cooldown_until:
+          type: string
+          format: date-time
+          nullable: true
+        can_manage:
+          type: boolean
     SubscriptionStatus:
       type: object
       description: The current user's live subscription status (#1304). Read-only;

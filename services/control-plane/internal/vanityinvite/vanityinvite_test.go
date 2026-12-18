@@ -41,6 +41,7 @@ func TestValidateSlug_Grammar(t *testing.T) {
 		"dot.slug",
 		"slash/slug",
 		"café",
+		"\u212abc", // Kelvin sign K
 	}
 	for _, raw := range invalid {
 		_, err := vanityinvite.ValidateSlug(raw)
@@ -164,6 +165,19 @@ func TestValidateSlug_BenignCommunityAndScunthorpeAllowed(t *testing.T) {
 		"lesbian-book-club",
 		"trans-writers",
 		"apex-guild",
+		"twitch-streamers",
+		"witcher-fans",
+		"think-tank",
+		"seven-seas",
+		"invest-club",
+		"kitchen-crew",
+		"concept-art",
+		"chrono-trigger",
+		"skywalker",
+		"you-got-this",
+		"play-with-words",
+		"chess-pawn",
+		"water-pistol",
 	}
 	for _, raw := range allowed {
 		got, err := vanityinvite.ValidateSlug(raw)

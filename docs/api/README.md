@@ -113,9 +113,9 @@ It prints the union of supported operations from both surfaces and the
 `verify-openapi-coverage` CI job checks it against the router in both drift
 directions, so it cannot fall behind the way this table can.
 
-As of 2026-12-17, `openapi.yaml` defines 318 operations across 27 tags
+As of 2026-12-18, `openapi.yaml` defines 321 operations across 27 tags
 (24 tags are declared in its top-level list). The 4 `Admin Metrics` operations
-in `admin-metrics.openapi.yaml` bring the total to 322 supported operations.
+in `admin-metrics.openapi.yaml` bring the total to 325 supported operations.
 
 | Tag | Ops | Representative paths | Auth |
 | --- | ---: | --- | --- |
@@ -125,7 +125,7 @@ in `admin-metrics.openapi.yaml` bring the total to 322 supported operations.
 | Sessions | 4 | `/sessions`, `/sessions/{id}`, `/sessions/{revoke-all,revocation-mode}` | Bearer |
 | Servers | 22 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
 | Members | 12 | `/servers/{id}/members`, `/servers/{id}/members/{userId}`, `/servers/{id}/bans`, `/servers/{id}/member-public-keys` | Bearer |
-| Invites | 7 | `/servers/{id}/invites`, `/invites/join`, `/invites/{code}`, `/invites/{code}/{icon,preview}` | Mixed — preview/icon public, the rest Bearer |
+| Invites | 10 | `/servers/{id}/invites`, `/servers/{id}/vanity-invite`, `/invites/join`, `/invites/{code}`, `/invites/{code}/{icon,preview}` | Mixed — preview/icon public, the rest Bearer |
 | Channels | 15 | `/channels`, `/channels/{id}`, `/channels/{id}/{read,overrides}`, `/channels/{id}/overrides/effective` | Bearer. Channel overrides, and their effective-permissions read: Manage Channels at server scope, or Manage Channel Permissions (bit 30) on the channel under the delegation rules (#452). PATCH and DELETE `/channels/{id}`: Manage Channels on the channel; a category move also needs it at server scope |
 | ChannelGroups | 9 | `/servers/{id}/channel-groups`, `/categories/{id}/overrides`, `/categories/{id}/overrides/{override_id}`, `/categories/{id}/overrides/effective` | Bearer. Category overrides, and their effective-permissions read, stay server-scope Manage Channels |
 | Messages | 13 | `/channels/{id}/messages`, `/channels/{id}/messages/bulk`, `/channels/{id}/pins`, `/messages/{id}` | Bearer |

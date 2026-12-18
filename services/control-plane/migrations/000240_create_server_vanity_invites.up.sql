@@ -57,6 +57,11 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 BEGIN
+    PERFORM 1
+    FROM public.server_vanity_invites svi
+    WHERE svi.server_id = OLD.id
+    FOR UPDATE;
+
     INSERT INTO public.server_vanity_invite_holdbacks (slug, previous_server_id, held_until, reason, created_at)
     SELECT svi.slug, NULL, NOW() + INTERVAL '7 days', 'server_deleted', NOW()
     FROM public.server_vanity_invites svi

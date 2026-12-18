@@ -39,4 +39,20 @@ func TestMigration000240And000241_SchemaTriggerAndGuardedDown(t *testing.T) {
 	_, err = admin.Exec(down240)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Refusing to drop vanity invite tables")
+
+	// Clear holdback -> 000240 and 000241 down succeed and re-up symmetrically
+	_, err = admin.Exec(`DELETE FROM server_vanity_invite_holdbacks WHERE slug = 'mig-240'`)
+	require.NoError(t, err)
+	down241 := migrationReadFile(t, "../../migrations/000241_index_server_invites_lower_code.down.sql")
+	_, err = admin.Exec(down241)
+	require.NoError(t, err)
+	_, err = admin.Exec(down240)
+	require.NoError(t, err)
+
+	up240 := migrationReadFile(t, "../../migrations/000240_create_server_vanity_invites.up.sql")
+	up241 := migrationReadFile(t, "../../migrations/000241_index_server_invites_lower_code.up.sql")
+	_, err = admin.Exec(up240)
+	require.NoError(t, err)
+	_, err = admin.Exec(up241)
+	require.NoError(t, err)
 }

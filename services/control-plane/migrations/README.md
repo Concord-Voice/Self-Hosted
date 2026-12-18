@@ -89,7 +89,9 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000239)
+## Existing Migrations (000001–000241)
+
+Migrations 000240–000241 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000240 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
