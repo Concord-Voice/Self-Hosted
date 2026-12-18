@@ -818,20 +818,24 @@ func (h *Handler) ProxyInviteServerIcon(c *gin.Context) {
 	}
 
 	var (
-		serverID  string
-		expiresAt *time.Time
-		isRevoked bool
-		maxUses   *int
-		useCount  int
-		iconURL   *string
+		serverID          string
+		expiresAt         *time.Time
+		isRevoked         bool
+		maxUses           *int
+		useCount          int
+		isDirectoryInvite bool
+		effectiveNSFW     bool
+		iconURL           *string
 	)
 	err := h.db.QueryRow(`
 		SELECT si.server_id, si.expires_at, si.is_revoked, si.max_uses, si.use_count,
+		       si.is_directory_invite, COALESCE(sdl.effective_nsfw, FALSE),
 		       s.icon_url
 		FROM server_invites si
 		INNER JOIN servers s ON si.server_id = s.id
+		LEFT JOIN server_directory_listings sdl ON sdl.server_id = s.id
 		WHERE si.code = $1
-	`, code).Scan(&serverID, &expiresAt, &isRevoked, &maxUses, &useCount, &iconURL)
+	`, code).Scan(&serverID, &expiresAt, &isRevoked, &maxUses, &useCount, &isDirectoryInvite, &effectiveNSFW, &iconURL)
 	if err == sql.ErrNoRows {
 		serveInviteIconFallback(c)
 		return
@@ -844,7 +848,7 @@ func (h *Handler) ProxyInviteServerIcon(c *gin.Context) {
 	valid := !isRevoked &&
 		(expiresAt == nil || expiresAt.After(time.Now().UTC())) &&
 		(maxUses == nil || *maxUses == 0 || useCount < *maxUses)
-	if !valid || iconURL == nil {
+	if !valid || iconURL == nil || (isDirectoryInvite && effectiveNSFW) {
 		serveInviteIconFallback(c)
 		return
 	}
