@@ -744,7 +744,7 @@ func TestDirectory_ContentFilterOnListAndRename(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 
 	// Active displayable tag_text on a Mach 2+ server IS refused if disallowed.
-	h.tiers.tiers[goodServer] = entitlements.TierMach2
+	h.tiers.setTier(goodServer, entitlements.TierMach2)
 	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
 		"is_listed": true,
 		"tags":      []string{"gaming", "community"},

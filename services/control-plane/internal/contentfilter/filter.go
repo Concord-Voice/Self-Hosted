@@ -511,10 +511,7 @@ func hasDescriptionImpersonation(groups []tokenGroup, runs []string) bool {
 		if a {
 			lastAuth = i
 		}
-		if b && i-lastAuth <= maxTokenWindow {
-			return true
-		}
-		if a && i-lastBrand <= maxTokenWindow {
+		if (b && i-lastAuth <= maxTokenWindow) || (a && i-lastBrand <= maxTokenWindow) {
 			return true
 		}
 	}
