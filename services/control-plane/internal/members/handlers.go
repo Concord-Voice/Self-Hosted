@@ -14,6 +14,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurefence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
@@ -755,6 +756,14 @@ func (h *Handler) addMemberTx(ctx context.Context, tx *sql.Tx, spec presencehook
 			return errServerGone
 		}
 		return fmt.Errorf("insert server member: %w", scanErr)
+	}
+	// A server whose owner is being erased is deleted with the account.
+	if queued, fenceErr := erasurefence.OwnerErasureQueuedTx(ctx, tx, serverID); fenceErr != nil || queued {
+		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
+		if fenceErr != nil {
+			return fmt.Errorf("check owner erasure: %w", fenceErr)
+		}
+		return errServerGone
 	}
 
 	// Assign all default roles (including @all) to the new member.

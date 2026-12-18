@@ -60,6 +60,7 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 
 ### Fixed
 
+- **Privacy:** The account-erasure worker moves on to the next queued erasure when one fails, so erasures that keep failing no longer hold back newer ones. Once an owner's erasure is queued, their servers refuse new members through invites (`404`) and member adds (`403`), so the final step never deletes a server that someone joined after the owner confirmed the erasure.
 - **Billing & Entitlements:** Migration 000236 adds the server-subscription check and the role-permission cleanup to databases that ran an early build of migration 000231, which did not have them. Account deletion now locks the subscription rows it reads, and a server tier change is retried before it is reported as failed.
 - **Phone MFA:** `phone-mfa close` now says whether the pause was saved and how many sends are still in flight. A new `phone-mfa resolve --revision N` command clears a send that never finished. Configuration errors name the setting without showing its value.
 - **Billing & Entitlements:** A user's tier change can no longer be undone by a cache refill that read the old tier just before it, and an unrecognized cached tier is now re-read from the database. Tier-change cache invalidation now survives a cancelled request, entitlement cache failures no longer log the user ID, and creating a server no longer crashes when no server-tier resolver is configured.
