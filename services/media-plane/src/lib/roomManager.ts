@@ -5600,6 +5600,113 @@ export class RoomManager {
     return sessions;
   }
 
+  /** Snapshots all admitted room memberships for userId with their current MediaEntitlement. */
+  getUserRooms(userId: string): Array<{
+    roomId: string;
+    socketId: string;
+    entitlement: MediaEntitlement;
+    sessionGeneration?: string;
+  }> {
+    const out: Array<{
+      roomId: string;
+      socketId: string;
+      entitlement: MediaEntitlement;
+      sessionGeneration?: string;
+    }> = [];
+    for (const [roomId, room] of this.rooms) {
+      const participant = room.participants.get(userId);
+      if (!participant) continue;
+      out.push({
+        roomId,
+        socketId: participant.socketId,
+        entitlement: {
+          tier: participant.tier,
+          allowedAudioTiers: [...participant.allowedAudioTiers],
+          minPtimeMs: participant.minPtimeMs,
+          maxManualBitrateBps: participant.maxManualBitrateBps,
+          cameraMaxBitrateBps: participant.cameraMaxBitrateBps,
+          screenMaxBitrateBps: participant.screenMaxBitrateBps,
+        },
+        sessionGeneration: participant.voiceEnforcementSessionGeneration,
+      });
+    }
+    return out;
+  }
+
+  /** Snapshots all provisional (DM or channel A1) memberships for userId. */
+  getUserProvisionalRooms(userId: string): Array<{
+    roomId: string;
+    socketId: string;
+    sessionGeneration?: string;
+  }> {
+    const out: Array<{ roomId: string; socketId: string; sessionGeneration?: string }> = [];
+    for (const [roomId, room] of this.rooms) {
+      const dm = room.pendingDMParticipants.get(userId)?.participant;
+      if (dm) {
+        out.push({
+          roomId,
+          socketId: dm.socketId,
+          sessionGeneration: dm.voiceEnforcementSessionGeneration,
+        });
+      }
+      const ch = room.pendingChannelParticipants.get(userId);
+      if (ch) {
+        out.push({
+          roomId,
+          socketId: ch.socketId,
+          sessionGeneration: ch.voiceEnforcementSessionGeneration,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Returns all unique userIds currently holding an admitted or provisional room slot. */
+  getAllActiveUserIds(): string[] {
+    const users = new Set<string>();
+    for (const room of this.rooms.values()) {
+      for (const userId of room.participants.keys()) users.add(userId);
+      for (const userId of room.pendingDMParticipants.keys()) users.add(userId);
+      for (const userId of room.pendingChannelParticipants.keys()) users.add(userId);
+    }
+    return [...users];
+  }
+
+  /** Updates an admitted participant's MediaEntitlement in-place (for upgrades) and reapplies send transport bitrate cap. */
+  async updateParticipantEntitlement(
+    roomId: string,
+    userId: string,
+    next: MediaEntitlement
+  ): Promise<boolean> {
+    const participant = this.rooms.get(roomId)?.participants.get(userId);
+    if (!participant) return false;
+    participant.tier = next.tier;
+    participant.allowedAudioTiers = [...next.allowedAudioTiers];
+    participant.minPtimeMs = next.minPtimeMs;
+    participant.maxManualBitrateBps = next.maxManualBitrateBps;
+    participant.cameraMaxBitrateBps = next.cameraMaxBitrateBps;
+    participant.screenMaxBitrateBps = next.screenMaxBitrateBps;
+    if (participant.sendTransport && !participant.sendTransport.closed) {
+      const cap = this.incomingBitrateCapForParticipant(participant, 'send');
+      try {
+        await this.applyIncomingBitrateCap(participant.sendTransport, cap, {
+          roomId,
+          userId,
+          direction: 'send',
+        });
+      } catch (error) {
+        if (
+          this.rooms.get(roomId)?.participants.get(userId) !== participant ||
+          participant.sendTransport.closed
+        ) {
+          return false;
+        }
+        throw error;
+      }
+    }
+    return true;
+  }
+
   /** Find which room a user is in (by socketId) */
   findRoomBySocketId(socketId: string): { roomId: string; userId: string } | null {
     for (const [roomId, room] of this.rooms) {
