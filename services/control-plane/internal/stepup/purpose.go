@@ -97,8 +97,11 @@ const (
 	PurposeServerDelete             Purpose = "servers.delete"
 	PurposeChannelOverrideUpsert    Purpose = "overrides.channel_upsert"
 	PurposeCategoryOverrideUpsert   Purpose = "overrides.category_upsert"
-	PurposeServerBillingCheckout    Purpose = "servers.billing_checkout"
-	PurposeServerBillingCancel      Purpose = "servers.billing_cancel"
+	PurposeServerBillingCheckout       Purpose = "servers.billing_checkout"
+	PurposeServerBillingCancel         Purpose = "servers.billing_cancel"
+	PurposeServerDirectoryUpdate       Purpose = "servers.directory_update"
+	PurposeServerDirectoryDelete       Purpose = "servers.directory_delete"
+	PurposeServerDirectoryRotateInvite Purpose = "servers.directory_rotate_invite"
 )
 
 // allPurposes is the closed set Valid checks. A constant missing from it can
@@ -156,6 +159,9 @@ var allPurposes = [...]Purpose{
 	PurposeCategoryOverrideUpsert,
 	PurposeServerBillingCheckout,
 	PurposeServerBillingCancel,
+	PurposeServerDirectoryUpdate,
+	PurposeServerDirectoryDelete,
+	PurposeServerDirectoryRotateInvite,
 }
 
 // ownRulePurposes are the routes stepup.VerifyOwnRuleTx guards: the only
@@ -199,6 +205,9 @@ var graceEligiblePurposes = [...]Purpose{
 	PurposeMemberKickPurge,
 	PurposeRoleDelete,
 	PurposeChannelExpirationShorten,
+	PurposeServerDirectoryUpdate,
+	PurposeServerDirectoryDelete,
+	PurposeServerDirectoryRotateInvite,
 }
 
 // GraceEligible reports whether a step-up grace may cover p (see

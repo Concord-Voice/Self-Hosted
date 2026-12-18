@@ -216,7 +216,8 @@ type tierMove struct {
 	// force pushes even when before == after: the parent row changed, so the
 	// holder's cached entitlement may be stale either way (a lapsed parent
 	// resolves free on both sides of its terminal reconcile).
-	force bool
+	force   bool
+	version int64
 }
 
 // seatOutcome is what a committed seat transaction owes its parties.
@@ -267,6 +268,16 @@ func (s *Service) runSeatTx(ctx context.Context, stripeSubID string, users []uui
 	out, err := fn(tx, present)
 	if err != nil {
 		return seatOutcome{}, err
+	}
+	for i := range out.tiers {
+		if out.tiers[i].before == out.tiers[i].after && !out.tiers[i].force {
+			continue
+		}
+		v, err := entitlements.BumpUserEntitlementVersionTx(ctx, tx, out.tiers[i].user)
+		if err != nil {
+			return seatOutcome{}, withStage(stageSeatWrite, err)
+		}
+		out.tiers[i].version = v
 	}
 	if err := tx.Commit(); err != nil {
 		return seatOutcome{}, withStage(stageSeatCommit, fmt.Errorf("billing: seat: commit: %w", err))
@@ -399,9 +410,15 @@ func (s *Service) afterSeatCommit(ctx context.Context, out seatOutcome) {
 			s.Log.Warn("billing: tier re-read before a seat push failed; pushing the committed tier",
 				logKeyErrorClass, errorClass(err))
 		}
-		if err := s.Changer.OnTierChange(notifyCtx, m.user, m.before, m.after); err != nil {
+		var pushErr error
+		if vc, ok := s.Changer.(VersionedTierChanger); ok && m.version > 0 {
+			pushErr = vc.OnTierChangeVersioned(notifyCtx, m.user, m.before, m.after, m.version)
+		} else {
+			pushErr = s.Changer.OnTierChange(notifyCtx, m.user, m.before, m.after)
+		}
+		if pushErr != nil {
 			s.Log.Error("billing: tier change push failed after a seat change",
-				logKeyErrorClass, errorClass(err), logKeyStage, stageTierPush)
+				logKeyErrorClass, errorClass(pushErr), logKeyStage, stageTierPush)
 		}
 		cancel()
 	}
@@ -463,8 +480,13 @@ func (s *Service) OnSeatsErased(ctx context.Context, seats []ErasedSeat) {
 				s.Log.Error("billing: could not read a seat holder's tier after an erasure",
 					logKeyErrorClass, errorClass(err), logKeyStage, stageSeatTier)
 			} else {
+				version, vErr := entitlements.BumpUserEntitlementVersionDB(ctx, s.DB, seat.Survivor)
+				if vErr != nil {
+					s.Log.Warn("billing: could not bump seat survivor entitlement version after erasure",
+						logKeyErrorClass, errorClass(vErr), logKeyStage, stageSeatTier)
+				}
 				s.afterSeatCommit(ctx, seatOutcome{tiers: []tierMove{
-					{user: seat.Survivor, before: entitlements.TierPremium, after: after},
+					{user: seat.Survivor, before: entitlements.TierPremium, after: after, version: version},
 				}})
 			}
 		}

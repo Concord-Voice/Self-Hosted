@@ -43,8 +43,8 @@ func (c voiceChannelStubConn) QueryContext(_ context.Context, query string, _ []
 		}, nil
 	}
 	return &voiceChannelStubRows{
-		cols: []string{"allow_embedded_content", "server_id", "type"},
-		vals: []driver.Value{true, c.serverID.String(), "voice"},
+		cols: []string{"allow_embedded_content", "server_id", "type", "is_nsfw"},
+		vals: []driver.Value{true, c.serverID.String(), "voice", false},
 	}, nil
 }
 

@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/clientconfig"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
@@ -376,9 +378,10 @@ type RouterDependencies struct {
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
 	Store            media.ObjectStore
-	OpsMetricsReader opsmetrics.Reader
-	PresenceHistory  *presencehistory.Service
-	SecurityEvents   securityevent.Emitter
+	OpsMetricsReader     opsmetrics.Reader
+	PresenceHistory      *presencehistory.Service
+	SecurityEvents       securityevent.Emitter
+	EntitlementWatermark *EntitlementWatermark
 	// MediaDiskWatermark permits a deterministic filesystem reading in router
 	// integration tests. Production leaves it nil and constructs the real gate.
 	MediaDiskWatermark *media.DiskWatermark
@@ -1204,6 +1207,7 @@ func NewRouter(
 	requireStepUpBudgetWired(log, usersHandler)
 	usersHandler.SetPresenceHistory(presenceHistoryService)
 	usersHandler.SetActivitySettingsSuppressor(activityService)
+	usersHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 	presenceHistoryHandler := presencehistory.NewHandler(presenceHistoryService)
 	serversHandler := servers.NewHandler(db, log, hub, rbacResolver, serverEntCache)
 	serversHandler.SetMFAVerifier(mfaHandler)
@@ -1213,6 +1217,7 @@ func NewRouter(
 	channelsHandler := channels.NewHandler(db, log, hub, rbacResolver, redis, serverEntCache)
 	channelsHandler.SetAuthorityHandler(rbacHandler)
 	channelsHandler.SetMFAVerifier(mfaHandler)
+	channelsHandler.SetVoiceEnforcer(voicePermEnforcer)
 	// The four routes that bind wrapped keys require a complete
 	// wrapped_key_versions map. A Desktop older than the first release that
 	// sends one gets the client-version 403 (and its update prompt) there
@@ -1248,6 +1253,18 @@ func NewRouter(
 	// sharing the standalone purge endpoint's fail-closed rate-limit config (Codex P2 review).
 	membersHandler.SetServerMessagePurger(messagesHandler, purgeRateLimit, purgeRateWindow)
 	invitesHandler := invites.NewHandler(db, log, hub, rbacResolver)
+	directoryHandler := directory.NewHandler(directory.HandlerDeps{
+		DB:          db,
+		Log:         log,
+		Redis:       redis,
+		Resolver:    rbacResolver,
+		ServerTiers: serverEntCache,
+		MFAVerifier: mfaHandler,
+		AdminAudit:  admin.NewAuditLog(db),
+		AdminToken:  cfg.DirectoryAdminToken,
+	})
+	channelsHandler.SetNSFWRatioHook(directory.SyncAutoNSFWTx)
+	serversHandler.SetDirectorySearchSyncHook(directory.SyncServerNameTx)
 	voiceHandler := voice.NewHandler(voice.HandlerDeps{
 		DB:                   db,
 		Log:                  log,
@@ -1307,6 +1324,7 @@ func NewRouter(
 		dmHandler,
 		friendsHandler,
 		invitesHandler,
+		directoryHandler,
 		hub,
 	)
 
@@ -1458,6 +1476,7 @@ func NewRouter(
 	// Age-verification claim handler (#1623). hub satisfies age.SessionDisconnector
 	// for the terminal-disable live-session kick on valid_age=false.
 	ageHandler := buildAgeHandler(db, redis, hub, log)
+	ageHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 
 	// Entitlement capability set handler (#1297). Owns its own read-through Cache
 	// (NOT borrowed from auth.Handler — internal/auth is a protected path).
@@ -1475,7 +1494,10 @@ func NewRouter(
 	// EntitlementNotifier (built here from the hub + the shared entCache). The
 	// admin generation endpoint is gated by REDEMPTION_ADMIN_TOKEN; empty
 	// disables it (503).
-	redemptionEntNotifier := NewEntitlementNotifier(hub, log)
+	redemptionEntNotifier, fanoutErr := wireEntitlementFanout(db, hub, natsClient, cfg, dependencies.EntitlementWatermark, voicePermEnforcer, log)
+	if fanoutErr != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fanoutErr
+	}
 
 	// Stripe billing (#2033 PR-2): nil unless keys are configured and the
 	// instance is not self-hosted, so production without keys registers no
@@ -1851,6 +1873,7 @@ func NewRouter(
 		v1.POST("/internal/voice/auth-connections/retire-boot", voiceEnforcementSessionHandler.RetireBoot)
 		v1.POST("/internal/voice/enforcement-sessions/release", voiceEnforcementSessionHandler.Release)
 		v1.POST("/internal/voice/enforcement/health", voiceEnforcementSessionHandler.HealthBootstrap)
+		v1.POST("/internal/voice/entitlements/resolve", newVoiceEntitlementsResolveHandler(db, cfg.JWTSecret, cfg.InstanceType).Resolve)
 
 		// Protected routes — split into two tiers:
 		// pendingOK: authenticated but email may be unverified (verification, logout, basic profile)
@@ -2098,6 +2121,21 @@ func NewRouter(
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					redemptionHandler.Generate,
 				)
+			}
+
+			// Airspace non-curated public directory (#719)
+			protected.GET("/directory/servers",
+				middleware.RateLimitByUser(redis, 60, 1*time.Minute),
+				directoryHandler.SearchServers,
+			)
+			adminDirectory := protected.Group("/admin/directory")
+			adminDirectory.Use(
+				middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
+				directoryHandler.AdminGate(),
+			)
+			{
+				adminDirectory.POST("/servers/:id/delist", directoryHandler.AdminDelistServer)
+				adminDirectory.POST("/servers/:id/reinstate", directoryHandler.AdminReinstateServer)
 			}
 
 			// MFA management routes (authenticated)
@@ -2632,6 +2670,24 @@ func NewRouter(
 				serverRoutes.DELETE("/:id/invites/:invite_id",
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					invitesHandler.RevokeInvite,
+				)
+
+				// Airspace server directory listing management (#719)
+				serverRoutes.GET("/:id/directory",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					directoryHandler.GetServerDirectory,
+				)
+				serverRoutes.PUT("/:id/directory",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					directoryHandler.UpsertServerDirectory,
+				)
+				serverRoutes.DELETE("/:id/directory",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					directoryHandler.DeleteServerDirectory,
+				)
+				serverRoutes.POST("/:id/directory/rotate-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					directoryHandler.RotateDirectoryInvite,
 				)
 
 				// Channel group routes

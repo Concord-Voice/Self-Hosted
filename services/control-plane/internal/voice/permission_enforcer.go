@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
@@ -439,6 +440,56 @@ func (e *PermissionEnforcer) timedOutParticipantIDs(
 	return timedOut, nil
 }
 
+// RecheckUserNSFW re-evaluates one user's live voice presence across all NSFW
+// channels in every server (used after nsfw_access_enabled opt-out or age claim
+// revocation). Fire-and-forget; safe with nil enforcer/NATS.
+func (e *PermissionEnforcer) RecheckUserNSFW(userID string) {
+	e.dispatch(func(ctx context.Context) { e.recheckUserNSFWSync(ctx, userID) })
+}
+
+func (e *PermissionEnforcer) recheckUserNSFWSync(ctx context.Context, userID string) {
+	queryCtx, cancel := context.WithTimeout(ctx, recheckTimeout)
+	rows, err := e.db.QueryContext(queryCtx, `
+		SELECT c.server_id, vp.channel_id
+		FROM voice_participants vp
+		JOIN channels c ON c.id = vp.channel_id
+		WHERE vp.user_id = $1 AND c.is_nsfw = TRUE
+		UNION
+		SELECT c.server_id, pending.channel_id
+		FROM voice_pending_admissions pending
+		JOIN channels c ON c.id = pending.channel_id
+		WHERE pending.user_id = $1 AND c.is_nsfw = TRUE
+		  AND pending.expires_at > clock_timestamp()`, userID)
+	if err != nil {
+		cancel()
+		e.log.Error("Failed to query NSFW voice presence for recheck", "error", err,
+			"user_id", sanitizeLogValue(userID))
+		return
+	}
+	type pair struct{ serverID, channelID string }
+	var pairs []pair
+	for rows.Next() {
+		var p pair
+		if scanErr := rows.Scan(&p.serverID, &p.channelID); scanErr != nil {
+			_ = rows.Close()
+			cancel()
+			e.log.Error("Failed to scan NSFW voice presence row", "error", scanErr)
+			return
+		}
+		pairs = append(pairs, p)
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	cancel()
+	if rowsErr != nil {
+		e.log.Error("Failed to iterate NSFW voice presence rows", "error", rowsErr)
+		return
+	}
+	for _, p := range pairs {
+		e.recheckOne(ctx, p.serverID, p.channelID, userID)
+	}
+}
+
 // RecheckChannel re-resolves and pushes permissions for every member currently
 // in the given voice channel. Scope match for PermissionCache.InvalidateChannel
 // (channel override upsert/delete, permission-sync rebuild).
@@ -573,21 +624,7 @@ func (e *PermissionEnforcer) recheckOneLocked(ctx context.Context, serverID, cha
 			e.log.Error("Voice permission recheck rollback failed", "error", rollbackErr, "server_id", sanitizeLogValue(serverID), "channel_id", sanitizeLogValue(channelID), "user_id", sanitizeLogValue(userID))
 		}
 	}()
-	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
-		e.failClosedRecheck("visibility_lock", err, serverID, channelID, userID)
-		return
-	}
-	var locked string
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=$1 FOR SHARE`, userID).Scan(&locked); err != nil {
-		e.failClosedRecheck("user_lock", err, serverID, channelID, userID)
-		return
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM servers WHERE id=$1 FOR UPDATE`, serverID).Scan(&locked); err != nil {
-		e.failClosedRecheck("server_lock", err, serverID, channelID, userID)
-		return
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT c.id FROM channels c JOIN server_members sm ON sm.server_id=c.server_id AND sm.user_id=$2 WHERE c.id=$1 AND c.server_id=$3 FOR UPDATE OF c, sm`, channelID, userID, serverID).Scan(&locked); err != nil {
-		e.failClosedRecheck("channel_member_lock", err, serverID, channelID, userID)
+	if !e.lockRecheckAuthorityTx(ctx, tx, serverID, channelID, userID) {
 		return
 	}
 	// Fresh transaction-scoped resolve bypasses stale cache reads.
@@ -633,6 +670,39 @@ func (e *PermissionEnforcer) recheckOneLocked(ctx context.Context, serverID, cha
 			"subject", natsSubjectEnforcePermissions,
 			"channel_id", sanitizeLogValue(channelID), "user_id", sanitizeLogValue(userID))
 	}
+}
+
+func (e *PermissionEnforcer) lockRecheckAuthorityTx(ctx context.Context, tx *sql.Tx, serverID, channelID, userID string) bool {
+	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
+		e.failClosedRecheck("visibility_lock", err, serverID, channelID, userID)
+		return false
+	}
+	var locked string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=$1 FOR SHARE`, userID).Scan(&locked); err != nil {
+		e.failClosedRecheck("user_lock", err, serverID, channelID, userID)
+		return false
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM servers WHERE id=$1 FOR UPDATE`, serverID).Scan(&locked); err != nil {
+		e.failClosedRecheck("server_lock", err, serverID, channelID, userID)
+		return false
+	}
+	var isNSFW bool
+	if err := tx.QueryRowContext(ctx, `SELECT c.id, c.is_nsfw FROM channels c JOIN server_members sm ON sm.server_id=c.server_id AND sm.user_id=$2 WHERE c.id=$1 AND c.server_id=$3 FOR UPDATE OF c, sm`, channelID, userID, serverID).Scan(&locked, &isNSFW); err != nil {
+		e.failClosedRecheck("channel_member_lock", err, serverID, channelID, userID)
+		return false
+	}
+	if isNSFW {
+		allowed, err := age.CanAccessNSFW(ctx, tx, userID)
+		if err != nil {
+			e.failClosedRecheck("nsfw_access", err, serverID, channelID, userID)
+			return false
+		}
+		if !allowed {
+			e.publishDisconnect(channelID, userID)
+			return false
+		}
+	}
+	return true
 }
 
 func (e *PermissionEnforcer) failClosedRecheck(step string, err error, serverID, channelID, userID string) {

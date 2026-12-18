@@ -176,6 +176,18 @@
       "authority": "#294; #441",
       "recorded": "2026-12-15",
       "review_by": "2027-03-15"
+    },
+    {
+      "kind": "held-back",
+      "ecosystem": "github-actions",
+      "workspace": ".",
+      "package": "Concord-Voice/Self-Hosted/.github/workflows/*",
+      "pinned": "the main commit chosen by the latest pin-bump PR",
+      "available": "every later main commit",
+      "reason": "required-pr-build.yml pins this repository's own reusable workflows to one reviewed main commit, and test_sonar_ioc_conditions.py asserts the same commit. A bump must move every pin and both test copies together and pass verify-required-build-pins.py, so it arrives as a deliberate pin-bump PR. Dependabot instead proposed one pin per PR after every merge to main, without the test copies, and those PRs failed workflow-lint. Third-party actions are not covered and still update.",
+      "authority": "#691; #702",
+      "recorded": "2026-12-17",
+      "review_by": "2027-06-30"
     }
   ]
 }

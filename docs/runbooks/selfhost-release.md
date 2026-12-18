@@ -194,6 +194,43 @@ decision remains HOLD under [#74](https://github.com/Concord-Voice/Self-Hosted/i
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
 
+## v0.5.0 acceptance
+
+**2026-12-17 — HOLD.** Protected acceptance
+[run `50180038471`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/50180038471/attempts/1)
+tested the attested v0.5.0 archive from build `50178313824` on KVM. Both lanes
+failed at a stop call. The fresh-host lane passed install, startup and
+observation, then recorded `lifecycle/stopped_health` with `COMMAND_FAILED`
+when `concord-selfhost stop` failed. The upgrade lane passed the v0.4.0 install,
+seed and backup, then recorded `upgrade/archive_switch` with `COMMAND_FAILED`
+when the installed v0.4.0 `stop` failed. The receipts carry no exit code or
+cause, so both causes remain unverified.
+
+Since this revision, a failed `stop`, `down` or `status` call in the lifecycle
+or upgrade stage adds one diagnostic row ahead of the failing assertion:
+`wrapper_<verb>_<cause>`. The cause is `timeout` for exit 124, the controller
+prefix of the last stderr line from a fixed list (for example
+`voice_enforcement_rollout` or `managed_egress`), `docker_daemon`, `compose`,
+or `other`. The row never carries the output itself. Rerun acceptance on the
+same build to read the cause before deciding on a fix.
+
+**2026-12-18 — still HOLD.**
+[Run `50222610790`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/50222610790)
+repeated the test on the same build with those rows. The fresh-host lane
+passed, including `lifecycle/stopped_health`, so the first fresh-host failure
+did not recur. The upgrade lane again recorded `upgrade/archive_switch` with
+`COMMAND_FAILED`, but with no `wrapper_` row: `stop`, `down` and `status` did
+not fail. The failing command is one of the switch's file steps: the `.env`
+copy into the new tree, or one of the two `mv -T` moves. The earlier reading of
+the first upgrade failure as a failed `stop` was not supported by its receipt.
+
+Since this revision, a failed file step of the switch adds one diagnostic row
+ahead of `archive_switch`: `switch_<step>_<cause>`. The step is `env_copy`,
+`move_prior` or `move_candidate`. The cause is `timeout` for exit 124, a fixed
+class of the error text at the end of the last stderr line
+(`permission_denied`, `not_permitted`, `missing`, `exists`, `cross_device`,
+`read_only` or `busy`), or `other`. The row never carries a path or the output.
+
 ## v0.4.1 publication decision
 
 ### Reviewed replacement for the permissions patch

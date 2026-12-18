@@ -560,7 +560,9 @@ class _OwnedExecutor:
             self.wrapper_timeouts.append((verb, timeout))
             if verb in {"stop", "down"}:
                 if self.shutdown_failure is not None and self.shutdown_failure[0] == verb:
-                    return finish(self._result(self.shutdown_failure[1], "", self.failure_sentinel))
+                    stderr = (self.shutdown_failure[2] if len(self.shutdown_failure) > 2
+                              else self.failure_sentinel)
+                    return finish(self._result(self.shutdown_failure[1], "", stderr))
                 if self.required_shutdown_seconds is not None and timeout < self.required_shutdown_seconds:
                     return finish(self._result(124, "", "owned shutdown exceeded caller budget"))
             successful_count = sum(event == ("wrapper", verb) for event in self.events)
@@ -886,6 +888,23 @@ class AcceptanceRunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout), {"input": "owned input", "compose": None,
                                                     "cwd": str(self.workspace)})
+
+    def test_subprocess_executor_renames_workspace_from_stable_parent(self):
+        # The archive switch and the rollback move the workspace away and
+        # another tree into its place: the second rename must still start.
+        executor = acceptance.SubprocessExecutor(self.workspace)
+        staged = self.workspace.parent / "staged-tree"
+        prior = self.workspace.parent / "prior-tree"
+        staged.mkdir()
+        (staged / "marker").write_text("candidate")
+        for argv in (["mv", "-T", "--", str(self.workspace), str(prior)],
+                     ["mv", "-T", "--", str(staged), str(self.workspace)],
+                     ["mv", "-T", "--", str(self.workspace), str(staged)],
+                     ["mv", "-T", "--", str(prior), str(self.workspace)]):
+            self.assertEqual(executor.run(argv, timeout=5).returncode, 0, argv)
+        self.assertEqual((staged / "marker").read_text(), "candidate")
+        self.assertFalse((self.workspace / "marker").exists())
+        self.assertFalse(prior.exists())
 
     def test_real_docker_version_subprocess_preserves_invalid_bytes_and_runner_refuses(self):
         stub_bin = self.root / "docker-version-bin"
@@ -2873,8 +2892,11 @@ verb_logs "$@"
                     self.assertEqual(caught.exception.returncode, code)
                     record = self.assert_failure_evidence("COMMAND_FAILED")
                     expected = "stopped_health" if verb == "stop" else "plain_down_preserves_volumes"
+                    cause = "timeout" if code == 124 else "other"
                     self.assertEqual([check for check in record["checks"] if check["status"] == "FAIL"],
-                                     [{"stage": "lifecycle", "assertion": expected,
+                                     [{"stage": "lifecycle", "assertion": f"wrapper_{verb}_{cause}",
+                                       "status": "FAIL", "code": "COMMAND_FAILED"},
+                                      {"stage": "lifecycle", "assertion": expected,
                                        "status": "FAIL", "code": "COMMAND_FAILED"}])
                     self.assertFalse(any(check["assertion"] == "plain_down_preserves_volumes" and
                                          check["status"] == "PASS" for check in record["checks"]))
@@ -4753,6 +4775,21 @@ class _UpgradeTranscriptExecutor:
         key = self.key(argv, input_text)
         self.keys.append(key)
         install = self.test.install_root
+        if (self.variant in ("switch-stop-refused", "switch-stop-timeout") and key == ("wrapper", "stop")
+                and self.keys.count(("wrapper", "stop")) == 2):
+            if self.variant == "switch-stop-timeout":
+                return self._result(124, "", "PRIVATE_SWITCH_SENTINEL\n")
+            return self._result(1, "", "PRIVATE_SWITCH_SENTINEL\nvoice-enforcement-rollout: refused\n")
+        if self.variant == "switch-copy-denied" and key == ("copy-env",):
+            return self._result(1, "", "install: cannot open 'PRIVATE_SWITCH_SENTINEL/.env' for reading: "
+                                       "Permission denied\n")
+        if key[0] == "mv" and self.variant in ("switch-move-prior-busy", "switch-move-candidate-timeout"):
+            moves = sum(1 for seen in self.keys if seen[0] == "mv")
+            if self.variant == "switch-move-prior-busy" and moves == 1:
+                return self._result(1, "", "mv: cannot move 'PRIVATE_SWITCH_SENTINEL' to 'prior': "
+                                           "Device or resource busy\n")
+            if self.variant == "switch-move-candidate-timeout" and moves == 2:
+                return self._result(124, "", "PRIVATE_SWITCH_SENTINEL\n")
         if key == ("wrapper", "up"):
             if not self.switched:
                 return self._result(stdout="up completed")
@@ -4831,6 +4868,41 @@ class _UpgradeTranscriptExecutor:
         if key == ("wrapper", "restore", "<archive>", "--confirm") and self.variant == "restore-failed":
             return self._result(2, "", "restore refused\n")
         return self._result(stdout="ok\n")
+
+
+class WrapperDiagnosticTests(unittest.TestCase):
+    def test_wrapper_refusal_class_uses_only_known_prefixes_of_the_last_line(self):
+        cases = (
+            ("", "other"),
+            ("\n  \n", "other"),
+            ("voice-enforcement-rollout: retire refused\n", "voice_enforcement_rollout"),
+            ("starting\nmanaged-egress: lock held", "managed_egress"),
+            ("selfhost-storage: stale MinIO refused\nPRIVATE_LAST_LINE", "other"),
+            ("Error response from daemon: conflict", "docker_daemon"),
+            ("Error: no such service: media-plane", "compose"),
+            ("unknown-tool: refused", "other"),
+            ("voice-enforcement-rollout refused without colon", "other"),
+        )
+        for stderr, expected in cases:
+            with self.subTest(stderr=stderr):
+                cause = acceptance._wrapper_refusal_class(stderr)
+                self.assertEqual(cause, expected)
+                self.assertIn(cause, acceptance._WRAPPER_REFUSAL_CAUSES)
+
+    def test_switch_failure_class_uses_only_known_endings_of_the_last_line(self):
+        cases = (
+            ("", "other"),
+            ("install: cannot open '/home/x/.env' for reading: Permission denied\n", "permission_denied"),
+            ("mv: cannot move 'a' to 'b': Directory not empty", "exists"),
+            ("mv: cannot move 'a' to 'b': Invalid cross-device link\n", "cross_device"),
+            ("Permission denied\nmv: something else entirely", "other"),
+            ("mv: Permission denied here", "other"),
+        )
+        for stderr, expected in cases:
+            with self.subTest(stderr=stderr):
+                cause = acceptance._switch_failure_class(stderr)
+                self.assertEqual(cause, expected)
+                self.assertIn(cause, acceptance._SWITCH_FAILURE_CAUSES)
 
 
 class UpgradeAcceptanceTests(unittest.TestCase):
@@ -5062,6 +5134,63 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         self.assertFalse((self.install_root / ".env.pre-db-roles").exists())
         self.assertIn(f"POSTGRES_PASSWORD={self.executor.OWNER}",
                       (self.install_root / ".env").read_text(encoding="utf-8"))
+
+    def test_failed_switch_stop_names_its_cause_without_its_output(self):
+        for variant, cause, returncode in (("switch-stop-refused", "voice_enforcement_rollout", 1),
+                                           ("switch-stop-timeout", "timeout", 124)):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual((caught.exception.code, caught.exception.returncode),
+                                 ("COMMAND_FAILED", returncode))
+                record = self.record()
+                self.assertEqual(record["checks"][-2:], [
+                    {"stage": "upgrade", "assertion": f"wrapper_stop_{cause}", "status": "FAIL",
+                     "code": "COMMAND_FAILED"},
+                    {"stage": "upgrade", "assertion": "archive_switch", "status": "FAIL", "code": "COMMAND_FAILED"}])
+                self.assertNotIn("PRIVATE_SWITCH_SENTINEL", json.dumps(record))
+                acceptance._validate_evidence(record)
+                self.assertNotIn(("wrapper", "down"), self.executor.keys)
+        # A diagnostic row is valid only as a lifecycle or upgrade COMMAND_FAILED row.
+        for stage, status, code in (("observe", "FAIL", "COMMAND_FAILED"), ("upgrade", "PASS", "OK"),
+                                    ("upgrade", "FAIL", "UPGRADE_INVALID")):
+            with self.subTest(stage=stage, status=status, code=code):
+                forged = json.loads(json.dumps(record))
+                forged["checks"].insert(0, {"stage": stage, "assertion": "wrapper_stop_other",
+                                            "status": status, "code": code})
+                with self.assertRaises(acceptance.AcceptanceError):
+                    acceptance._validate_evidence(forged)
+
+    def test_failed_switch_file_step_names_the_step_and_cause_without_paths(self):
+        for variant, row, returncode, last_key in (
+                ("switch-copy-denied", "switch_env_copy_permission_denied", 1, ("copy-env",)),
+                ("switch-move-prior-busy", "switch_move_prior_busy", 1, None),
+                ("switch-move-candidate-timeout", "switch_move_candidate_timeout", 124, None)):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual((caught.exception.code, caught.exception.returncode),
+                                 ("COMMAND_FAILED", returncode))
+                record = self.record()
+                self.assertEqual(record["checks"][-2:], [
+                    {"stage": "upgrade", "assertion": row, "status": "FAIL", "code": "COMMAND_FAILED"},
+                    {"stage": "upgrade", "assertion": "archive_switch", "status": "FAIL", "code": "COMMAND_FAILED"}])
+                self.assertNotIn("PRIVATE_SWITCH_SENTINEL", json.dumps(record))
+                acceptance._validate_evidence(record)
+                if last_key is not None:
+                    self.assertEqual(self.executor.keys[-1], last_key)
+        for stage, status, code in (("lifecycle", "FAIL", "COMMAND_FAILED"), ("upgrade", "PASS", "OK"),
+                                    ("upgrade", "FAIL", "UPGRADE_INVALID")):
+            with self.subTest(stage=stage, status=status, code=code):
+                forged = json.loads(json.dumps(record))
+                forged["checks"].insert(0, {"stage": stage, "assertion": "switch_env_copy_other",
+                                            "status": status, "code": code})
+                with self.assertRaises(acceptance.AcceptanceError):
+                    acceptance._validate_evidence(forged)
 
     def test_rollback_point_fails_closed_without_exactly_one_nats_volume(self):
         for variant in ("volume-none", "volume-two"):

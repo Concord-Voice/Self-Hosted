@@ -95,39 +95,79 @@ func ResolveServerTierChecked(ctx context.Context, db *sql.DB, serverID string) 
 	return normalizeServerTier(tier), nil
 }
 
+func isNilQuerier(q Querier) bool {
+	if q == nil {
+		return true
+	}
+	switch v := q.(type) {
+	case *sql.DB:
+		return v == nil
+	case *sql.Tx:
+		return v == nil
+	default:
+		return false
+	}
+}
+
 // ResolveServerTiers resolves a batch of server IDs against
 // server_subscriptions in a single query. Empty inputs return nil; duplicate
 // and empty IDs are collapsed. Non-UUID or missing IDs fail closed to
 // TierGroundspeed.
-func ResolveServerTiers(ctx context.Context, db *sql.DB, serverIDs []string) map[string]string {
+func ResolveServerTiers(ctx context.Context, db Querier, serverIDs []string) map[string]string {
 	out, _ := ResolveServerTiersChecked(ctx, db, serverIDs)
 	return out
+}
+
+func collectValidServerIDs(unique []string) (out map[string]string, byCanonical map[string][]string, validIDs []string) {
+	out = make(map[string]string, len(unique))
+	// Map canonical lowercase UUID -> all caller-supplied keys (e.g. uppercase
+	// UUIDs) so DB results populate every matching entry in out.
+	byCanonical = make(map[string][]string, len(unique))
+	validIDs = make([]string, 0, len(unique))
+	for _, id := range unique {
+		out[id] = TierGroundspeed
+		canonicalID, ok := canonicalServerUUID(id)
+		if !ok {
+			continue
+		}
+		if _, seen := byCanonical[canonicalID]; !seen {
+			validIDs = append(validIDs, canonicalID)
+		}
+		byCanonical[canonicalID] = append(byCanonical[canonicalID], id)
+	}
+	return out, byCanonical, validIDs
+}
+
+func scanServerTierRows(rows *sql.Rows, byCanonical map[string][]string, out map[string]string) error {
+	for rows.Next() {
+		var id, tier string
+		if scanErr := rows.Scan(&id, &tier); scanErr != nil {
+			slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tiers_scan", "error", scanErr)
+			return scanErr
+		}
+		normalized := normalizeServerTier(tier)
+		for _, callerID := range byCanonical[id] {
+			out[callerID] = normalized
+		}
+	}
+	if err := rows.Err(); err != nil {
+		slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tiers_rows", "error", err)
+		return err
+	}
+	return nil
 }
 
 // ResolveServerTiersChecked resolves a batch of server IDs against
 // server_subscriptions and returns any database error separately so callers
 // such as ServerCache can avoid caching fail-closed fallbacks on transient DB
 // errors.
-func ResolveServerTiersChecked(ctx context.Context, db *sql.DB, serverIDs []string) (map[string]string, error) {
+func ResolveServerTiersChecked(ctx context.Context, db Querier, serverIDs []string) (map[string]string, error) {
 	unique := dedupeServerIDs(serverIDs)
 	if len(unique) == 0 {
 		return nil, nil
 	}
-	out := make(map[string]string, len(unique))
-	// Map canonical lowercase UUID -> all caller-supplied keys (e.g. uppercase
-	// UUIDs) so DB results populate every matching entry in out.
-	byCanonical := make(map[string][]string, len(unique))
-	validIDs := make([]string, 0, len(unique))
-	for _, id := range unique {
-		out[id] = TierGroundspeed
-		if canonicalID, ok := canonicalServerUUID(id); ok {
-			if _, seen := byCanonical[canonicalID]; !seen {
-				validIDs = append(validIDs, canonicalID)
-			}
-			byCanonical[canonicalID] = append(byCanonical[canonicalID], id)
-		}
-	}
-	if db == nil || len(validIDs) == 0 {
+	out, byCanonical, validIDs := collectValidServerIDs(unique)
+	if isNilQuerier(db) || len(validIDs) == 0 {
 		return out, nil
 	}
 
@@ -157,19 +197,7 @@ func ResolveServerTiersChecked(ctx context.Context, db *sql.DB, serverIDs []stri
 		}
 	}()
 
-	for rows.Next() {
-		var id, tier string
-		if scanErr := rows.Scan(&id, &tier); scanErr != nil {
-			slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tiers_scan", "error", scanErr)
-			return out, scanErr
-		}
-		normalized := normalizeServerTier(tier)
-		for _, callerID := range byCanonical[id] {
-			out[callerID] = normalized
-		}
-	}
-	if err := rows.Err(); err != nil {
-		slog.Error(serverTierResolveFailedMsg, "failure_class", "server_tiers_rows", "error", err)
+	if err := scanServerTierRows(rows, byCanonical, out); err != nil {
 		return out, err
 	}
 	return out, nil

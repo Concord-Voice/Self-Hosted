@@ -93,6 +93,13 @@ import {
 } from './lib/enforcementCommand.js';
 import { getIdentityAuthorityReasonCode } from './lib/identityAuthority.js';
 import { enqueueServerEnforcement } from './lib/serverEnforcement.js';
+import { UserSocketIndex } from './lib/userSocketIndex.js';
+import { ControlPlaneEntitlementResolver } from './lib/entitlementResolver.js';
+import {
+  ENTITLEMENT_TIER_CHANGED_MAX_BYTES,
+  ENTITLEMENT_TIER_CHANGED_SUBJECT,
+  TierChangeEnforcer,
+} from './lib/tierChangeEnforcer.js';
 import { handleSetDeafen } from './lib/setDeafen.js';
 import {
   acknowledgeCloseRecvTransport,
@@ -458,6 +465,7 @@ function registerJoinRoomHandler(
     dmJoinFence,
     channelAdmissionFence,
     voiceAuthConnections,
+    tierChangeEnforcer,
     emitSecurityEvent,
     // Required: the per-connection wrapper carries this socket's security-event
     // reporter. A module-level default existed and was unreachable -- the sole
@@ -469,6 +477,7 @@ function registerJoinRoomHandler(
     dmJoinFence: KeyedJoinFence;
     channelAdmissionFence: KeyedJoinFence;
     voiceAuthConnections: VoiceAuthConnections;
+    tierChangeEnforcer?: TierChangeEnforcer;
     emitSecurityEvent: EmitSecurityEvent | undefined;
     withRateLimit: <H extends SocketListener>(
       socket: RateLimitedSocket,
@@ -907,6 +916,7 @@ function registerJoinRoomHandler(
         }
       };
 
+      const joinFence = tierChangeEnforcer?.beginJoin(data.userId);
       try {
         const exactSession: VoiceEnforcementSession = {
           connectionGeneration: voiceAuthConnections.snapshot(connection).target.connectionGeneration,
@@ -937,6 +947,7 @@ function registerJoinRoomHandler(
       } catch (error) {
         emitJoinError(socket, roomId, data.userId, error, callback);
       } finally {
+        joinFence?.finish(admissionCommitted);
         try {
           if (enforcementSession && !admissionCommitted) {
             await voiceAuthConnections.releaseRoom(enforcementSession);
@@ -1615,6 +1626,49 @@ async function main() {
     { required: true }
   );
 
+  const userSocketIndex = new UserSocketIndex();
+  const entitlementResolver = new ControlPlaneEntitlementResolver({
+    controlPlaneUrl: config.controlPlaneUrl,
+    jwtSecret: config.jwtSecret,
+    nodeBootId: voiceEnforcementNodeBootId,
+  });
+  const tierChangeEnforcer = new TierChangeEnforcer({
+    jwtSecret: config.jwtSecret,
+    roomManager,
+    io,
+    userSocketIndex,
+    resolver: entitlementResolver,
+    emitSecurityEvent: (event) => securityEvents.emit(event),
+  });
+
+  let sawInitialRequiredReady = false;
+  let wasRequiredReady = false;
+  natsService.observeRequiredSubscriptions((ready) => {
+    if (ready) {
+      if (sawInitialRequiredReady && !wasRequiredReady) {
+        void tierChangeEnforcer.reconcileActiveUsers().catch((err) => {
+          logger.error('Failed to reconcile active user entitlements after NATS recovery', {
+            error: err,
+          });
+        });
+      }
+      sawInitialRequiredReady = true;
+    }
+    wasRequiredReady = ready;
+  });
+
+  natsService.subscribe(
+    ENTITLEMENT_TIER_CHANGED_SUBJECT,
+    async (natsData) => {
+      try {
+        await tierChangeEnforcer.handleEnvelope(natsData);
+      } catch (err) {
+        logger.error('Failed to handle entitlements.tier_changed', { error: err });
+      }
+    },
+    { required: true, maxBytes: ENTITLEMENT_TIER_CHANGED_MAX_BYTES }
+  );
+
   // ─── Socket.IO connection handling ───────────────────────────────────
 
   // ponytail: process-local serialization matches single-node room ownership;
@@ -1624,6 +1678,7 @@ async function main() {
 
   io.on('connection', (socket) => {
     const data = socket.data as AuthenticatedSocketData;
+    userSocketIndex.add(data.userId, socket.id);
     let correlationRef = 'correlation_ref_missing';
     try {
       correlationRef = randomUUID().replaceAll('-', '');
@@ -1700,6 +1755,7 @@ async function main() {
       dmJoinFence,
       channelAdmissionFence,
       voiceAuthConnections,
+      tierChangeEnforcer,
       emitSecurityEvent: emitSocketSecurityEvent,
       withRateLimit,
       isShuttingDown: () =>
@@ -2222,6 +2278,7 @@ async function main() {
 
     // ── disconnect ───────────────────────────────────────────────────
     socket.on('disconnect', async (reason) => {
+      userSocketIndex.remove(data.userId, socket.id);
       const disconnectKind = classifySocketDisconnectReason(
         reason,
         isForcedDisconnectForSocketData(data)
@@ -2523,6 +2580,7 @@ async function main() {
     if (shutdownTerminalDeadline) clearTimeout(shutdownTerminalDeadline);
 
     // Close inter-service connections
+    if (typeof tierChangeEnforcer !== 'undefined') tierChangeEnforcer.close();
     await natsService.close();
     await redisService.close();
 

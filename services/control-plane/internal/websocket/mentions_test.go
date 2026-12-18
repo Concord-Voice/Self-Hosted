@@ -686,7 +686,7 @@ func TestSendMentionNotify_SendsToMentionedUsers(t *testing.T) {
 
 	mentionedUsers := map[uuid.UUID]bool{mentionedUserID: true}
 
-	hub.sendMentionNotify(serverID, channelID, mentionedUsers, true, false, 0)
+	hub.sendMentionNotify(serverID, channelID, mentionedUsers, true, false, 0, false)
 
 	require.Len(t, client.Send, 1)
 	data := <-client.Send
@@ -715,7 +715,7 @@ func TestSendMentionNotify_SkipsSubscribedClients(t *testing.T) {
 
 	mentionedUsers := map[uuid.UUID]bool{mentionedUserID: true}
 
-	hub.sendMentionNotify(serverID, channelID, mentionedUsers, false, false, 0)
+	hub.sendMentionNotify(serverID, channelID, mentionedUsers, false, false, 0, false)
 
 	assert.Len(t, client.Send, 0, "subscribed client should not receive mention notify")
 }
@@ -743,7 +743,7 @@ func TestSendMentionNotify_SkipsViewerDeniedClients(t *testing.T) {
 
 	mentionedUsers := map[uuid.UUID]bool{allowedUserID: true, deniedUserID: true}
 
-	hub.sendMentionNotify(serverID, channelID, mentionedUsers, false, false, permViewTextChannels)
+	hub.sendMentionNotify(serverID, channelID, mentionedUsers, false, false, permViewTextChannels, false)
 	applyAsyncChannelDelivery(t, hub)
 
 	assert.Len(t, allowedClient.Send, 1, "authorized mentioned user should receive mention notify")
@@ -766,7 +766,7 @@ func TestSendMentionNotify_ChecksPermissionOffRunGoroutine(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		hub.sendMentionNotify(serverID, channelID, map[uuid.UUID]bool{userID: true}, false, false, permViewTextChannels)
+		hub.sendMentionNotify(serverID, channelID, map[uuid.UUID]bool{userID: true}, false, false, permViewTextChannels, false)
 		close(done)
 	}()
 
@@ -815,14 +815,14 @@ func TestSendDMMentionNotify_SendsToMentionedUsers(t *testing.T) {
 func TestRouteMentionNotifications_NilAddendum(_ *testing.T) {
 	hub := newTestHubWithChecker(nil)
 	// Should not panic
-	hub.routeMentionNotifications(uuid.New(), uuid.New(), uuid.New(), nil, 0)
+	hub.routeMentionNotifications(uuid.New(), uuid.New(), uuid.New(), nil, 0, false)
 }
 
 func TestRouteMentionNotifications_EmptyAddendum(_ *testing.T) {
 	hub := newTestHubWithChecker(nil)
 	addendum := &MentionAddendum{}
 	// Should not panic
-	hub.routeMentionNotifications(uuid.New(), uuid.New(), uuid.New(), addendum, 0)
+	hub.routeMentionNotifications(uuid.New(), uuid.New(), uuid.New(), addendum, 0, false)
 }
 
 // --- routeDMMentionNotifications edge cases ---

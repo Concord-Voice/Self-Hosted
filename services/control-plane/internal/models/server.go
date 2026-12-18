@@ -19,6 +19,7 @@ type ServerTag struct {
 type Server struct {
 	ID        string  `json:"id" db:"id"`
 	Name      string  `json:"name" db:"name"`
+	Description *string `json:"description,omitempty" db:"description"`
 	IconURL   *string `json:"icon_url,omitempty" db:"icon_url"`
 	BannerURL *string `json:"banner_url,omitempty" db:"banner_url"`
 	OwnerID   string  `json:"owner_id" db:"owner_id"`
@@ -86,6 +87,7 @@ type Channel struct {
 	Name                      string     `json:"name" db:"name"`
 	Description               *string    `json:"description,omitempty" db:"description"`
 	Type                      string     `json:"type" db:"type"`                                                 // voice, text, bulletin
+	IsNSFW                    bool       `json:"is_nsfw" db:"is_nsfw"`                                           // #718: 18+ NSFW channel gate
 	Emoji                     *string    `json:"emoji,omitempty" db:"emoji"`                                     // Optional custom emoji
 	AudioQualityTier          *string    `json:"audio_quality_tier,omitempty" db:"audio_quality_tier"`           // voice/standard/high/hifi/studio or nil (personal)
 	GroupID                   *string    `json:"group_id,omitempty" db:"group_id"`                               // FK to channel_groups; nil = uncategorized
@@ -164,21 +166,22 @@ type MessageWithUser struct {
 
 // ServerInvite represents an invite code for joining a server
 type ServerInvite struct {
-	ID        string     `json:"id" db:"id"`
-	ServerID  string     `json:"server_id" db:"server_id"`
-	Code      string     `json:"code" db:"code"`
-	CreatedBy string     `json:"created_by" db:"created_by"`
-	MaxUses   *int       `json:"max_uses" db:"max_uses"`
-	UseCount  int        `json:"use_count" db:"use_count"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty" db:"expires_at"`
-	IsRevoked bool       `json:"is_revoked" db:"is_revoked"`
-	CreatedAt time.Time  `json:"created_at" db:"created_at"`
+	ID                string     `json:"id" db:"id"`
+	ServerID          string     `json:"server_id" db:"server_id"`
+	Code              string     `json:"code" db:"code"`
+	CreatedBy         *string    `json:"created_by" db:"created_by"`
+	IsDirectoryInvite bool       `json:"is_directory_invite" db:"is_directory_invite"`
+	MaxUses           *int       `json:"max_uses" db:"max_uses"`
+	UseCount          int        `json:"use_count" db:"use_count"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty" db:"expires_at"`
+	IsRevoked         bool       `json:"is_revoked" db:"is_revoked"`
+	CreatedAt         time.Time  `json:"created_at" db:"created_at"`
 }
 
 // ServerInviteWithCreator combines invite info with creator's username
 type ServerInviteWithCreator struct {
 	ServerInvite
-	CreatorUsername string `json:"creator_username" db:"creator_username"`
+	CreatorUsername *string `json:"creator_username" db:"creator_username"`
 }
 
 // ChannelUnreadCount represents the unread message count for a channel
