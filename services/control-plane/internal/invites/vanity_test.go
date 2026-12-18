@@ -441,19 +441,24 @@ func TestVanityInvite_ValidationErrorsAndEdgeCases(t *testing.T) {
 	testhelpers.AddServerMember(t, ts.DB, serverID, owner)
 	testhelpers.AddServerMember(t, ts.DB, serverID, member)
 
-	// Invalid server UUID across GET/PUT/DELETE
+	// Invalid server UUID across GET/PUT/DELETE and accessor sanity checks
+	assert.True(t, h.HasMFAVerifier())
+	assert.True(t, h.HasRedis())
 	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
 		w := doVanityRequest(t, h, method, "/api/v1/servers/not-a-uuid/vanity-invite", owner.String(), map[string]any{"slug": "valid-slug"})
 		require.Equal(t, http.StatusBadRequest, w.Code)
 	}
 
-	// Empty vanity state on GET and DELETE
+	// Empty vanity state on GET and DELETE + DELETE invalid/oversized JSON
 	w := doVanityRequest(t, h, http.MethodGet, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), nil)
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Body.String(), `"slug":null`)
 
 	w = doVanityRequest(t, h, http.MethodDelete, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), nil)
 	require.Equal(t, http.StatusOK, w.Code)
+
+	w = doVanityRawRequest(t, h, http.MethodDelete, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), "{")
+	require.Equal(t, http.StatusBadRequest, w.Code)
 
 	// Malformed JSON, trailing JSON, oversized body on PUT; non-manager PUT
 	for _, raw := range []string{"{", `{"slug":"valid-slug"} {}`, `{"unknown":1}`} {
@@ -462,6 +467,8 @@ func TestVanityInvite_ValidationErrorsAndEdgeCases(t *testing.T) {
 	}
 	oversized := `{"slug":"` + strings.Repeat("a", 1200) + `"}`
 	w = doVanityRawRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), oversized)
+	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	w = doVanityRawRequest(t, h, http.MethodDelete, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), oversized)
 	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 
 	w = doVanityRequest(t, h, http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", member.String(), map[string]any{"slug": "valid-slug"})
