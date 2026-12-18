@@ -54,6 +54,9 @@ jobs:
 
       - name: Fetch Datadog IOC CSV at path-pinned commit
         id: source
+        # Authenticated so the API call does not share the runner's anonymous rate limit.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 <<'PY'
@@ -69,7 +72,11 @@ jobs:
           )
           request = urllib.request.Request(
               commits_url,
-              headers={"Accept": "application/vnd.github+json", "User-Agent": "Concord-Voice-IOC-refresh"},
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                  "User-Agent": "Concord-Voice-IOC-refresh",
+              },
           )
           with urllib.request.urlopen(request, timeout=30) as response:
               commits = json.load(response)
