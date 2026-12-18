@@ -191,6 +191,11 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Reimbursement & Appeasement",
 		"Noncentral Hub",
 		"Pussycat Dolls",
+		"Blacks Who Code",
+		"Blackman Family",
+		"Cheeseheads United",
+		"Clansman Gaming",
+		"Bitte Lesen",
 	}
 	for _, name := range allowedNames {
 		require.NoError(t, contentfilter.CheckDirectoryName(name), "benign name %q must not false-positive", name)
@@ -207,6 +212,8 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Hanging out in the basement playing retro games!",
 		"Join us at Spades Club or on the Ski Slopes this weekend!",
 		"Community hosted on Concord where players share clips, art, music, and weekly tournament schedules for our team.",
+		"Blacks Who Code is a community for software engineers.",
+		"Blackman Family reunion and gaming server.",
 	}
 	for _, desc := range allowedDescriptions {
 		require.NoError(t, contentfilter.CheckDirectoryDescription(desc), "benign description %q must not false-positive", desc)
@@ -251,6 +258,8 @@ func TestCheckDirectoryKeyword(t *testing.T) {
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Ski Slopes"))
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Four Horsemen"))
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Norsemen Gaming"))
+	require.NoError(t, contentfilter.CheckDirectoryKeyword("Blacks Who Code"))
+	require.NoError(t, contentfilter.CheckDirectoryKeyword("Blackman Family"))
 
 	assertCode(t, contentfilter.CheckDirectoryKeyword("f u c k us"), contentfilter.CodeDirectoryDisallowed, "f u c k us")
 	assertCode(t, contentfilter.CheckDirectoryKeyword("semen"), contentfilter.CodeDirectoryDisallowed, "semen")

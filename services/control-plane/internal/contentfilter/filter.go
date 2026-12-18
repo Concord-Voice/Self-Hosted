@@ -205,29 +205,34 @@ func initSevereWordlists() {
 	subSet := make(map[string]struct{}, len(rawSevere)*2)
 	collapsedSevereRoots = make(map[string]struct{}, len(rawSevere))
 	for _, r := range rawSevere {
-		severeExactSet[r] = struct{}{}
-		if isAllDigits(r) {
-			continue
-		}
-		fr := foldLeet(r)
-		severeExactSet[fr] = struct{}{}
-		if c := collapseRepeats(fr); len(c) >= 4 {
-			severeExactSet[c] = struct{}{}
-			if _, exactOnly := severeExactOnlyRoots[r]; !exactOnly && len(fr) >= 5 {
-				collapsedSevereRoots[c] = struct{}{}
-			}
-		}
-		if _, exactOnly := severeExactOnlyRoots[r]; !exactOnly && len(r) >= 5 && len(fr) >= 5 {
-			subSet[r] = struct{}{}
-			subSet[fr] = struct{}{}
-		}
-		if _, ok := severeProximityAllowlist[r]; ok {
-			severeProximityRoots = append(severeProximityRoots, fr)
-		}
+		addSevereRoot(r, subSet)
 	}
 	severeSubstringRoots = make([]string, 0, len(subSet))
 	for r := range subSet {
 		severeSubstringRoots = append(severeSubstringRoots, r)
+	}
+}
+
+func addSevereRoot(r string, subSet map[string]struct{}) {
+	severeExactSet[r] = struct{}{}
+	if isAllDigits(r) {
+		return
+	}
+	fr := foldLeet(r)
+	severeExactSet[fr] = struct{}{}
+	_, exactOnly := severeExactOnlyRoots[r]
+	if c := collapseRepeats(fr); len(c) >= 4 {
+		severeExactSet[c] = struct{}{}
+		if !exactOnly && len(fr) >= 5 {
+			collapsedSevereRoots[c] = struct{}{}
+		}
+	}
+	if !exactOnly && len(r) >= 5 && len(fr) >= 5 {
+		subSet[r] = struct{}{}
+		subSet[fr] = struct{}{}
+	}
+	if _, ok := severeProximityAllowlist[r]; ok {
+		severeProximityRoots = append(severeProximityRoots, fr)
 	}
 }
 
