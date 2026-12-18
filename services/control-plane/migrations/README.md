@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000237)
+## Existing Migrations (000001–000239)
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -345,6 +345,8 @@ ALTER TABLE users DROP COLUMN IF EXISTS status;
 | 000235 | account_erasure_jobs | Creates `account_erasure_jobs` (one row per queued account erasure: the request-time Custom Status audience and graph-presence audience as `UUID[]`, the latter empty when the account shows no Custom Status; `requested_at`; a worker `lease_until`; `attempts`; the enumeration cursor `enumerated_through` (`UUID`) and `enumerated` (`BOOLEAN`, default false)) and `account_erasure_fence_progress` (one row per channel to fence, `done` set in the fence batch transaction, partial pending index, `channel_id` index for the channel cascade). The request records no channel: the job enumerates them in bounded chunks outside the users lock, fences them in batches, and the final step refuses until `enumerated` is set and no row is pending, then hands the graph-presence audience to the capture as its prior audience. Both tables cascade from the account; progress rows cascade from their channel. Guarded down (schema-qualified through `current_schema()`): locks `users`, `channels`, then both tables, and refuses (`restrict_violation`) while any job row exists, since a pending erasure must finish first; when empty it drops both tables. |
 | 000236 | reapply_server_subscription_guards | Runs again the two statements 000231 gained after its first version merged, for a database that applied that first version: the code-row CHECK `server_subscriptions_code_no_stripe_ids_check` (skipped when present; refuses, naming the count, while a code row carries a Stripe id) and the strip of undefined bits 31-32 and 37-61 from `roles.permissions`. Bit 36 is kept. A no-op where the edited 000231 ran. The down drops the CHECK; the strip is irreversible. |
 | 000237 | add_users_entitlement_version | Adds `users.entitlement_version BIGINT NOT NULL DEFAULT 0 CHECK (entitlement_version >= 0)` (PostgreSQL 16 metadata-only DDL) as a monotonic counter column for cross-replica entitlement fan-out ordering and deduplication. Down drops the column. |
+| 000238 | channel_nsfw_and_privacy_gate | Adds `privacy_settings.nsfw_access_enabled BOOLEAN NOT NULL DEFAULT FALSE` and `channels.is_nsfw BOOLEAN NOT NULL DEFAULT FALSE` under a 3 s `lock_timeout`. Guarded down locks `privacy_settings, channels` in `ACCESS EXCLUSIVE` mode and refuses rollback (`restrict_violation`) while any row has `nsfw_access_enabled = TRUE` or `is_nsfw = TRUE`. |
+| 000239 | channels_top_level_idx | One-statement `CREATE INDEX CONCURRENTLY` partial index `idx_channels_server_top_level` on `channels (server_id) WHERE linked_voice_channel_id IS NULL` for the 1/3 server NSFW channel ratio count. Down drops the index concurrently. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

@@ -25806,6 +25806,10 @@ components:
           - text
           - voice
           - bulletin
+        is_nsfw:
+          type: boolean
+          default: false
+          description: Whether the channel is marked 18+ NSFW (#718). Voice-linked text channels inherit this flag from their parent voice channel.
         emoji:
           type: string
           nullable: true
@@ -25962,6 +25966,10 @@ components:
           - text
           - voice
           - bulletin
+        is_nsfw:
+          type: boolean
+          nullable: true
+          description: Optional update to the channel's 18+ NSFW flag (#718). Updating a voice channel syncs its linked text channel.
         emoji:
           type: string
           nullable: true
@@ -26351,6 +26359,10 @@ components:
           - text
           - voice
           - bulletin
+        is_nsfw:
+          type: boolean
+          default: false
+          description: Whether the channel is marked 18+ NSFW (#718). Content and voice entry require verified 18+ age status and account `nsfw_access_enabled=true` (`403 nsfw_access_required`).
         description:
           type: string
           nullable: true
@@ -27351,6 +27363,14 @@ components:
             Require password (and MFA when enabled) before purging DM messages
             (default true). A user with no saved privacy settings reads as true —
             the DM purge endpoint fail-closes to the same value.
+        nsfw_access_enabled:
+          type: boolean
+          default: false
+          description: >-
+            Account-level opt-in to view or join NSFW channels (#718). Enabling (`true`)
+            requires verified 18+ age status (`age_verification_records.valid_age AND nsfw_auth`);
+            ineligible accounts are refused with `403 nsfw_age_verification_required`. Disabling
+            (`false`) is always permitted. Missing rows fail closed to `false`.
         allow_friend_requests_from:
           type: string
           enum: [everyone, mutual_servers, nobody]
