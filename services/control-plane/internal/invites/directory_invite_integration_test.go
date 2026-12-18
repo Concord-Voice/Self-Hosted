@@ -194,4 +194,14 @@ func TestDirectoryInvites_ListProtectAndJoinGates(t *testing.T) {
 	rec = httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusGone, rec.Code)
+
+	// Revoked NSFW directory invite must STILL enforce 403 nsfw_access_required on GetInviteInfo.
+	_, err = ts.DB.Exec(`UPDATE server_directory_listings SET is_nsfw = TRUE WHERE server_id = $1`, serverID)
+	require.NoError(t, err)
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+dirCode, nil)
+	req.Header.Set("Authorization", "Bearer "+otherToken)
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "nsfw_access_required")
 }

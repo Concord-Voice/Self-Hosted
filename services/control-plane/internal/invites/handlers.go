@@ -1022,7 +1022,7 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		(expiresAt == nil || expiresAt.After(time.Now().UTC())) &&
 		(maxUses == nil || *maxUses == 0 || useCount < *maxUses)
 
-	if valid && isDirectoryInvite && effectiveNSFW {
+	if isDirectoryInvite && effectiveNSFW {
 		canAccess, nsfwErr := age.CanAccessNSFW(c.Request.Context(), h.db, c.GetString("user_id"))
 		if nsfwErr != nil {
 			h.log.Error("Failed to check NSFW access for invite info", "error", nsfwErr)
