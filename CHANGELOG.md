@@ -39,6 +39,10 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 - **Billing & Entitlements:** Added monotonic `users.entitlement_version` tracking (migration `000237`), HMAC-authenticated cross-replica `entitlements.tier_changed` NATS fan-out (`OnTierChangeVersioned` and control-plane subscriber with local fallback), post-commit expiry sweep notifications, and `POST /api/v1/internal/voice/entitlements/resolve` for fresh media-plane entitlement resolution.
 - **Voice:** Added active media-plane voice session entitlement enforcement over NATS (`entitlements.tier_changed` + `ControlPlaneEntitlementResolver`) with fail-closed `access_revoked` eviction on downgrades, in-place cap upgrades, `InFlightJoinFence` join-race protection, and NATS recovery reconciliation.
 
+### Fixed
+
+- **Self-host:** When `concord-selfhost authority upgrade-contract` cannot convert the revision-1 files, it now says the conversion failed instead of calling every failure a refusal, and advises re-initialising only when the conversion reports that the realm cannot be converted. Any other error, such as an unreadable key file, is fixed and the command run again.
+
 ### Security
 
 - **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
