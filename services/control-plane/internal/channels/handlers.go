@@ -153,6 +153,9 @@ type Handler struct {
 	// afterDMSuccessorAdmitHook runs inside the DM distribution transaction
 	// right after a successor claim is admitted. Nil in production.
 	afterDMSuccessorAdmitHook func(*sql.Tx)
+	// nsfwRatioHook runs inside channel create/update/delete transactions when
+	// a server's top-level NSFW channel ratio may have changed (#718).
+	nsfwRatioHook NSFWRatioChangeHook
 }
 
 // SetAuthorityHandler wires the RBAC authority coordinator used only for
@@ -198,6 +201,7 @@ type CreateChannelRequest struct {
 	ServerID    string            `json:"server_id" binding:"required,uuid"`
 	Name        string            `json:"name" binding:"required,min=3,max=100"`
 	Type        string            `json:"type" binding:"required,oneof=text voice bulletin"`
+	IsNSFW      bool              `json:"is_nsfw"`
 	Emoji       *string           `json:"emoji,omitempty"`        // Optional custom emoji
 	GroupID     *string           `json:"group_id,omitempty"`     // Channel group (category); nil = uncategorized
 	WrappedKeys map[string]string `json:"wrapped_keys,omitempty"` // user_id → wrapped CSK (required for all channels)
@@ -214,6 +218,7 @@ const maxChannelsPerServer = 500
 type UpdateChannelRequest struct {
 	Name             string  `json:"name" binding:"required,min=3,max=100"`
 	Type             string  `json:"type" binding:"required,oneof=text voice bulletin"`
+	IsNSFW           *bool   `json:"is_nsfw,omitempty"`
 	Emoji            *string `json:"emoji,omitempty"`
 	AudioQualityTier *string `json:"audio_quality_tier,omitempty"`
 	GroupID          *string `json:"group_id"` // pointer: nil=unchanged, ""=uncategorized, "uuid"=set group
@@ -278,7 +283,7 @@ func (h *Handler) ListChannels(c *gin.Context) {
 
 func (h *Handler) queryVisibleChannels(serverID string, visibleSet map[string]bool) ([]models.Channel, error) {
 	rows, err := h.db.Query(
-		`SELECT id, server_id, name, type, description, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+		`SELECT id, server_id, name, type, is_nsfw, description, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 		        expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at
 		FROM channels
@@ -316,7 +321,7 @@ func (h *Handler) queryVisibleChannels(serverID string, visibleSet map[string]bo
 func scanChannel(rows *sql.Rows) (models.Channel, error) {
 	var ch models.Channel
 	err := rows.Scan(
-		&ch.ID, &ch.ServerID, &ch.Name, &ch.Type, &ch.Description,
+		&ch.ID, &ch.ServerID, &ch.Name, &ch.Type, &ch.IsNSFW, &ch.Description,
 		&ch.Emoji, &ch.AudioQualityTier, &ch.GroupID,
 		&ch.LinkedVoiceChannelID, &ch.SyncPermissions, &ch.Position,
 		&ch.ExpirationWindowSeconds, &ch.ExpirationUpdatedAt, &ch.ExpirationRevision, &ch.ExpirationBackfillPending, &ch.ExpirationIncludePinned,
@@ -592,6 +597,11 @@ func (h *Handler) createChannelTx(c *gin.Context, tx *sql.Tx, req CreateChannelR
 	if !ok {
 		return result, false
 	}
+	if err := h.notifyNSFWRatioTx(c.Request.Context(), tx, req.ServerID); err != nil {
+		h.log.Error("Failed to notify NSFW ratio on channel create", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateChannel})
+		return result, false
+	}
 	result.channel = channel
 	result.linkedTextChannel = linkedTextChannel
 	result.initialDistributionPending = initialPending
@@ -813,8 +823,8 @@ func (h *Handler) computeNextPosition(tx *sql.Tx, serverID string, groupID *stri
 // insertChannel creates the primary channel row within a transaction.
 func (h *Handler) insertChannel(tx *sql.Tx, channelID string, req CreateChannelRequest, position int) (models.Channel, error) {
 	insertQuery := `
-		INSERT INTO channels (id, server_id, name, type, emoji, group_id, position, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+		INSERT INTO channels (id, server_id, name, type, is_nsfw, emoji, group_id, position, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
 		RETURNING created_at, updated_at
 	`
 
@@ -823,11 +833,12 @@ func (h *Handler) insertChannel(tx *sql.Tx, channelID string, req CreateChannelR
 	channel.ServerID = req.ServerID
 	channel.Name = req.Name
 	channel.Type = req.Type
+	channel.IsNSFW = req.IsNSFW
 	channel.Emoji = req.Emoji
 	channel.GroupID = req.GroupID
 	channel.Position = position
 
-	err := tx.QueryRow(insertQuery, channelID, req.ServerID, req.Name, req.Type, req.Emoji, req.GroupID, position).Scan(
+	err := tx.QueryRow(insertQuery, channelID, req.ServerID, req.Name, req.Type, req.IsNSFW, req.Emoji, req.GroupID, position).Scan(
 		&channel.CreatedAt,
 		&channel.UpdatedAt,
 	)
@@ -1036,8 +1047,8 @@ func (h *Handler) maybeCreateLinkedTextChannel(ctx context.Context, tx *sql.Tx, 
 func (h *Handler) createLinkedTextChannel(_ context.Context, tx *sql.Tx, req CreateChannelRequest, voiceChannelID string, position int) (*models.Channel, error) {
 	linkedTextID := uuid.New().String()
 	linkedInsert := `
-		INSERT INTO channels (id, server_id, name, type, group_id, linked_voice_channel_id, position, created_at, updated_at)
-		VALUES ($1, $2, $3, 'text', $4, $5, $6, NOW(), NOW())
+		INSERT INTO channels (id, server_id, name, type, is_nsfw, group_id, linked_voice_channel_id, position, created_at, updated_at)
+		VALUES ($1, $2, $3, 'text', $4, $5, $6, $7, NOW(), NOW())
 		RETURNING created_at, updated_at
 	`
 	var ltc models.Channel
@@ -1045,11 +1056,12 @@ func (h *Handler) createLinkedTextChannel(_ context.Context, tx *sql.Tx, req Cre
 	ltc.ServerID = req.ServerID
 	ltc.Name = req.Name
 	ltc.Type = "text"
+	ltc.IsNSFW = req.IsNSFW
 	ltc.GroupID = req.GroupID
 	ltc.LinkedVoiceChannelID = &voiceChannelID
 	ltc.Position = position
 
-	err := tx.QueryRow(linkedInsert, linkedTextID, req.ServerID, req.Name, req.GroupID, voiceChannelID, position).Scan(
+	err := tx.QueryRow(linkedInsert, linkedTextID, req.ServerID, req.Name, req.IsNSFW, req.GroupID, voiceChannelID, position).Scan(
 		&ltc.CreatedAt,
 		&ltc.UpdatedAt,
 	)
@@ -1095,6 +1107,7 @@ func channelToMap(ch models.Channel) map[string]interface{} {
 		"server_id":                   ch.ServerID,
 		"name":                        ch.Name,
 		"type":                        ch.Type,
+		"is_nsfw":                     ch.IsNSFW,
 		"emoji":                       ch.Emoji,
 		"group_id":                    ch.GroupID,
 		"position":                    ch.Position,
@@ -1137,7 +1150,7 @@ func (h *Handler) GetChannel(c *gin.Context) {
 
 	// Get channel and check if user is a member of the server
 	query := `
-		SELECT c.id, c.server_id, c.name, c.type, c.description, c.emoji, c.audio_quality_tier, c.group_id, c.linked_voice_channel_id, c.sync_permissions, c.position,
+		SELECT c.id, c.server_id, c.name, c.type, c.is_nsfw, c.description, c.emoji, c.audio_quality_tier, c.group_id, c.linked_voice_channel_id, c.sync_permissions, c.position,
 		       c.expiration_window_seconds, c.expiration_updated_at, c.expiration_revision, c.expiration_backfill_mode IS NOT NULL,
 		       c.expiration_window_seconds IS NOT NULL AND c.expiration_include_pinned, c.created_at, c.updated_at
 		FROM channels c
@@ -1151,6 +1164,7 @@ func (h *Handler) GetChannel(c *gin.Context) {
 		&channel.ServerID,
 		&channel.Name,
 		&channel.Type,
+		&channel.IsNSFW,
 		&channel.Description,
 		&channel.Emoji,
 		&channel.AudioQualityTier,
@@ -1245,6 +1259,10 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Channel type cannot be changed"})
 		return
 	}
+	if errors.Is(err, errLinkedChannelNSFWManaged) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Linked voice text channel NSFW setting is managed by its voice channel"})
+		return
+	}
 	if errors.Is(err, errChannelDeletedDuringAuthorityRotation) {
 		c.JSON(http.StatusGone, gin.H{"error": "Channel was deleted during authority reconciliation"})
 		return
@@ -1284,6 +1302,9 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	h.auditChannelChange(c.Request.Context(), serverID, userID, channelID, "channel_updated",
 		map[string]interface{}{"changed_fields": channelChangedFields(prior, channel)})
 	h.broadcastChannelUpdated(channel)
+	if prior.isVoice() && prior.IsNSFW != channel.IsNSFW {
+		h.broadcastLinkedChannelNSFWUpdates(serverID, channelID)
+	}
 	c.JSON(http.StatusOK, gin.H{"channel": channel})
 }
 
@@ -1297,6 +1318,7 @@ func channelChangedFields(prior channelAuthorityState, channel models.Channel) [
 	changed := []string{}
 	for field, same := range map[string]bool{
 		"name":               prior.Name == channel.Name,
+		"is_nsfw":            prior.IsNSFW == channel.IsNSFW,
 		"emoji":              sameOptionalString(prior.Emoji, channel.Emoji),
 		"audio_quality_tier": sameOptionalString(prior.AudioQualityTier, channel.AudioQualityTier),
 		"group_id":           sameOptionalString(prior.GroupID, channel.GroupID),
@@ -1475,9 +1497,11 @@ type channelAuthorityState struct {
 	Type            string
 	// Name, Emoji and AudioQualityTier are read only by
 	// lockChannelAuthorityStateTx, for the channel_updated audit.
-	Name             string
-	Emoji            *string
-	AudioQualityTier *string
+	Name                 string
+	IsNSFW               bool
+	LinkedVoiceChannelID *string
+	Emoji                *string
+	AudioQualityTier     *string
 }
 
 // isVoice reports whether the stored channel type is voice.
@@ -1553,16 +1577,21 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 		return channel, none, errChannelTypeChangeRefused
 	}
 
+	nextNSFW, err := validateChannelNSFWUpdate(locked, req.IsNSFW)
+	if err != nil {
+		return channel, none, err
+	}
+
 	err = tx.QueryRowContext(ctx,
 		`UPDATE channels
-		SET name = $1, type = $2, emoji = $3, audio_quality_tier = $4, updated_at = NOW()
-		WHERE id = $5 AND server_id = $6
-		RETURNING server_id, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+		SET name = $1, type = $2, is_nsfw = $3, emoji = $4, audio_quality_tier = $5, updated_at = NOW()
+		WHERE id = $6 AND server_id = $7
+		RETURNING server_id, is_nsfw, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 		          expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at`,
-		req.Name, req.Type, req.Emoji, req.AudioQualityTier, channelID, serverID,
+		req.Name, req.Type, nextNSFW, req.Emoji, req.AudioQualityTier, channelID, serverID,
 	).Scan(
-		&channel.ServerID, &channel.Emoji, &channel.AudioQualityTier,
+		&channel.ServerID, &channel.IsNSFW, &channel.Emoji, &channel.AudioQualityTier,
 		&channel.GroupID, &channel.LinkedVoiceChannelID, &channel.SyncPermissions,
 		&channel.Position, &channel.ExpirationWindowSeconds, &channel.ExpirationUpdatedAt,
 		&channel.ExpirationRevision, &channel.ExpirationBackfillPending, &channel.ExpirationIncludePinned, &channel.CreatedAt, &channel.UpdatedAt,
@@ -1571,6 +1600,9 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 		if err != sql.ErrNoRows {
 			h.log.Error(errMsgFailedUpdateChannel, "error", err)
 		}
+		return channel, none, err
+	}
+	if err := h.syncChannelNSFWUpdateTx(ctx, tx, serverID, channelID, locked, channel.IsNSFW); err != nil {
 		return channel, none, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1715,7 +1747,13 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 		return err
 	}
 	out.prior = state.locked
-	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, &out.channel); err != nil {
+	if state.locked.LinkedVoiceChannelID != nil && request.update.IsNSFW != nil && *request.update.IsNSFW != state.locked.IsNSFW {
+		return errLinkedChannelNSFWManaged
+	}
+	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, state.locked.IsNSFW, &out.channel); err != nil {
+		return err
+	}
+	if err := h.syncChannelNSFWUpdateTx(ctx, tx, request.serverID, request.channelID, state.locked, out.channel.IsNSFW); err != nil {
 		return err
 	}
 	if !state.syncMove {
@@ -1812,9 +1850,9 @@ func moveChannelGroupIDs(current, target *string) []string {
 func lockChannelAuthorityStateTx(ctx context.Context, tx *sql.Tx, serverID, channelID string) (channelAuthorityState, error) {
 	var state channelAuthorityState
 	err := tx.QueryRowContext(ctx, `
-		SELECT group_id, sync_permissions, type, name, emoji, audio_quality_tier
+		SELECT group_id, sync_permissions, type, is_nsfw, linked_voice_channel_id, name, emoji, audio_quality_tier
 		FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type, &state.Name, &state.Emoji, &state.AudioQualityTier)
+	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type, &state.IsNSFW, &state.LinkedVoiceChannelID, &state.Name, &state.Emoji, &state.AudioQualityTier)
 	if err != nil {
 		return state, fmt.Errorf("lock channel authority state: %w", err)
 	}
@@ -2014,28 +2052,29 @@ func (h *Handler) enrollmentCouldGrantManageChannels(ctx context.Context, q perm
 	return base&rbac.PermAdministrator != 0, nil
 }
 
-func updateSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, syncMove bool, channel *models.Channel) error {
+func updateSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, syncMove, priorIsNSFW bool, channel *models.Channel) error {
+	nextNSFW := resolveNextNSFW(priorIsNSFW, request.update.IsNSFW)
 	if request.update.GroupID != nil && resolveGroupIDParam(request.target.groupID) == nil && syncMove {
 		return tx.QueryRowContext(ctx, `
-			UPDATE channels SET name = $1, type = $2, emoji = $3, audio_quality_tier = $4, group_id = NULL,
+			UPDATE channels SET name = $1, type = $2, is_nsfw = $3, emoji = $4, audio_quality_tier = $5, group_id = NULL,
 				sync_permissions = FALSE, updated_at = NOW()
-			WHERE id = $5 AND server_id = $6
-			RETURNING server_id, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+			WHERE id = $6 AND server_id = $7
+			RETURNING server_id, is_nsfw, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 			          expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at`,
-			request.update.Name, request.update.Type, request.update.Emoji, request.update.AudioQualityTier, request.channelID, request.serverID,
-		).Scan(&channel.ServerID, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
+			request.update.Name, request.update.Type, nextNSFW, request.update.Emoji, request.update.AudioQualityTier, request.channelID, request.serverID,
+		).Scan(&channel.ServerID, &channel.IsNSFW, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
 			&channel.LinkedVoiceChannelID, &channel.SyncPermissions, &channel.Position, &channel.ExpirationWindowSeconds,
 			&channel.ExpirationUpdatedAt, &channel.ExpirationRevision, &channel.ExpirationBackfillPending, &channel.ExpirationIncludePinned, &channel.CreatedAt, &channel.UpdatedAt)
 	}
 	return tx.QueryRowContext(ctx, `
-		UPDATE channels SET name = $1, type = $2, emoji = $3, audio_quality_tier = $4, group_id = $5, updated_at = NOW()
-		WHERE id = $6 AND server_id = $7
-		RETURNING server_id, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+		UPDATE channels SET name = $1, type = $2, is_nsfw = $3, emoji = $4, audio_quality_tier = $5, group_id = $6, updated_at = NOW()
+		WHERE id = $7 AND server_id = $8
+		RETURNING server_id, is_nsfw, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 		          expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at`,
-		request.update.Name, request.update.Type, request.update.Emoji, request.update.AudioQualityTier, resolveGroupIDParam(request.target.groupID), request.channelID, request.serverID,
-	).Scan(&channel.ServerID, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
+		request.update.Name, request.update.Type, nextNSFW, request.update.Emoji, request.update.AudioQualityTier, resolveGroupIDParam(request.target.groupID), request.channelID, request.serverID,
+	).Scan(&channel.ServerID, &channel.IsNSFW, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
 		&channel.LinkedVoiceChannelID, &channel.SyncPermissions, &channel.Position, &channel.ExpirationWindowSeconds,
 		&channel.ExpirationUpdatedAt, &channel.ExpirationRevision, &channel.ExpirationBackfillPending, &channel.ExpirationIncludePinned, &channel.CreatedAt, &channel.UpdatedAt)
 }
@@ -2055,6 +2094,7 @@ func (h *Handler) broadcastChannelUpdated(channel models.Channel) {
 			"server_id":          channel.ServerID,
 			"name":               channel.Name,
 			"type":               channel.Type,
+			"is_nsfw":            channel.IsNSFW,
 			"emoji":              channel.Emoji,
 			"audio_quality_tier": channel.AudioQualityTier,
 			"group_id":           channel.GroupID,
@@ -2257,6 +2297,9 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE id = $1 AND server_id = $2`, in.channelID, in.serverID); err != nil {
 		return mfaenforce.Unconfirmed, fmt.Errorf("delete channel: %w", err)
+	}
+	if err := h.notifyNSFWRatioTx(ctx, tx, in.serverID); err != nil {
+		return mfaenforce.Unconfirmed, err
 	}
 	*deleted = deletedChannel{cascadedChannelIDs: append([]string{}, linked...)}
 	return outcome, nil

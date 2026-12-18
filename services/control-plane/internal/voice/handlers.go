@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/joinpause"
@@ -329,6 +330,7 @@ type voiceJoinAuthorization struct {
 
 type voiceJoinAccessFailure struct {
 	status  int
+	code    string
 	message string
 	until   time.Time
 	cause   error
@@ -438,6 +440,8 @@ func (h *Handler) recheckActivatedVoiceJoin(c *gin.Context, tx *sql.Tx, prefligh
 			c.JSON(failure.status, gin.H{"error": errMsgFailedAuthorize})
 		} else if !failure.until.IsZero() {
 			c.JSON(http.StatusForbidden, gin.H{"error": "Member is timed out", "code": "member_timed_out", "timed_out_until": failure.until})
+		} else if failure.code != "" {
+			c.JSON(failure.status, gin.H{"error": failure.message, "code": failure.code})
 		} else {
 			c.JSON(failure.status, gin.H{"error": failure.message})
 		}
@@ -465,14 +469,15 @@ func checkChannelVoiceResourceAccessTx(ctx context.Context, tx *sql.Tx, resolver
 	}
 	var result voiceJoinAuthorization
 	var channelType string
+	var isNSFW bool
 	var timedOutUntil sql.NullTime
 	err := tx.QueryRowContext(ctx, `
-		SELECT c.id, c.name, c.type, c.server_id, c.audio_quality_tier, sm.timed_out_until
+		SELECT c.id, c.name, c.type, c.is_nsfw, c.server_id, c.audio_quality_tier, sm.timed_out_until
 		FROM channels c
 		INNER JOIN server_members sm ON sm.server_id = c.server_id AND sm.user_id = $2
 		WHERE c.id = $1 AND c.server_id = $3
 		FOR UPDATE OF c, sm
-	`, channelID, userID, lockedServerID).Scan(&result.channelID, &result.channelName, &channelType, &result.serverID, &result.audioQualityTier, &timedOutUntil)
+	`, channelID, userID, lockedServerID).Scan(&result.channelID, &result.channelName, &channelType, &isNSFW, &result.serverID, &result.audioQualityTier, &timedOutUntil)
 	if errors.Is(err, sql.ErrNoRows) {
 		return voiceJoinAuthorization{}, &voiceJoinAccessFailure{status: http.StatusForbidden, message: errMsgVoiceChannelAccessDenied}
 	}
@@ -491,6 +496,19 @@ func checkChannelVoiceResourceAccessTx(ctx context.Context, tx *sql.Tx, resolver
 	}
 	if timedOutUntil.Valid && timedOutUntil.Time.After(time.Now().UTC()) {
 		return voiceJoinAuthorization{}, &voiceJoinAccessFailure{status: http.StatusForbidden, message: "Member is timed out", until: timedOutUntil.Time}
+	}
+	if isNSFW {
+		allowed, nsfwErr := age.CanAccessNSFW(ctx, tx, userID)
+		if nsfwErr != nil {
+			return voiceJoinAuthorization{}, &voiceJoinAccessFailure{status: http.StatusInternalServerError, cause: fmt.Errorf("verify voice nsfw access: %w", nsfwErr)}
+		}
+		if !allowed {
+			return voiceJoinAuthorization{}, &voiceJoinAccessFailure{
+				status:  http.StatusForbidden,
+				code:    "nsfw_access_required",
+				message: "NSFW access is required for this channel",
+			}
+		}
 	}
 	return result, nil
 }

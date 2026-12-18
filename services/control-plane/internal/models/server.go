@@ -86,6 +86,7 @@ type Channel struct {
 	Name                      string     `json:"name" db:"name"`
 	Description               *string    `json:"description,omitempty" db:"description"`
 	Type                      string     `json:"type" db:"type"`                                                 // voice, text, bulletin
+	IsNSFW                    bool       `json:"is_nsfw" db:"is_nsfw"`                                           // #718: 18+ NSFW channel gate
 	Emoji                     *string    `json:"emoji,omitempty" db:"emoji"`                                     // Optional custom emoji
 	AudioQualityTier          *string    `json:"audio_quality_tier,omitempty" db:"audio_quality_tier"`           // voice/standard/high/hifi/studio or nil (personal)
 	GroupID                   *string    `json:"group_id,omitempty" db:"group_id"`                               // FK to channel_groups; nil = uncategorized

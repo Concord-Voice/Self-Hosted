@@ -166,6 +166,7 @@ func isValidEmoji(s string) bool {
 type messageContext struct {
 	channelID      string // server-channel messages
 	serverID       string // server-channel messages
+	isNSFW         bool   // server-channel messages
 	conversationID string // DM messages
 	isDM           bool
 }
@@ -181,11 +182,11 @@ func (h *Handler) lookupMessageContext(c *gin.Context, messageID, userID string)
 
 	// Try server-channel messages first.
 	err := h.db.QueryRow(`
-		SELECT m.channel_id, c.server_id
+		SELECT m.channel_id, c.server_id, c.is_nsfw
 		FROM messages m
 		INNER JOIN channels c ON m.channel_id = c.id
 		WHERE m.id = $1
-	`, messageID).Scan(&ctx.channelID, &ctx.serverID)
+	`, messageID).Scan(&ctx.channelID, &ctx.serverID, &ctx.isNSFW)
 	if err == nil {
 		// Check server membership.
 		var exists bool
@@ -291,6 +292,9 @@ func (h *Handler) ToggleReaction(c *gin.Context) {
 	}
 	if !hasPerm {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return
+	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, mctx.isNSFW, errMsgReactionFailed) {
 		return
 	}
 
@@ -600,6 +604,9 @@ func (h *Handler) GetReactions(c *gin.Context) {
 	}
 	if !hasPerm {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return
+	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, mctx.isNSFW, errMsgFetchReactions) {
 		return
 	}
 
