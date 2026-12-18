@@ -587,10 +587,12 @@ func TestAgeIT_NSFWRevocationTriggersVoiceEnforcer(t *testing.T) {
 	cAllowed.NSFWAuth = true
 	require.Equal(t, http.StatusOK, env.submit(t, env.signBody(t, cAllowed, nil)).Code)
 	assert.Empty(t, rec.userIDs)
+	assert.Empty(t, env.hub.disconnected)
 
 	cRevoked := env.freshClaim()
 	cRevoked.ValidAge = true
 	cRevoked.NSFWAuth = false
 	require.Equal(t, http.StatusOK, env.submit(t, env.signBody(t, cRevoked, nil)).Code)
 	assert.Equal(t, []string{env.userID}, rec.userIDs)
+	assert.Equal(t, []uuid.UUID{uuid.MustParse(env.userID)}, env.hub.disconnected)
 }

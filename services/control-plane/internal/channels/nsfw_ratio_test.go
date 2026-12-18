@@ -558,7 +558,9 @@ func TestUpdateChannel_SFWToNSFWVoiceTriggersVoiceEnforcer(t *testing.T) {
 	require.Equal(t, http.StatusOK, wText.Code, wText.Body.String())
 	assert.Empty(t, rec.recheckedChannels)
 
-	// Voice SFW -> NSFW triggers RecheckChannel once.
+	// Voice SFW -> NSFW triggers RecheckChannel once (including occupied-channel rich-presence clear path).
+	_, err := ts.DB.Exec(`INSERT INTO voice_participants (channel_id, user_id) VALUES ($1, $2)`, voiceID, owner.ID)
+	require.NoError(t, err)
 	wVoice := doNSFWLocalRequest(t, router, http.MethodPatch, pathChannelsPrefix+voiceID, map[string]any{
 		"name":    "sfw-voice",
 		"type":    "voice",

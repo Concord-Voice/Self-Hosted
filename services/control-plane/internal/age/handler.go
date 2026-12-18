@@ -325,6 +325,9 @@ func (h *Handler) persist(ctx context.Context, claim Claim, sigB64 string) (last
 	if !claim.ValidAge {
 		h.applyCommittedDisablement(ctx, claim.UserID, id, owners)
 	}
+	if claim.ValidAge && !claim.NSFWAuth && h.hub != nil {
+		h.hub.DisconnectUser(id)
+	}
 	if (!claim.ValidAge || !claim.NSFWAuth) && h.voiceNSFWEnforcer != nil {
 		h.voiceNSFWEnforcer.RecheckUserNSFW(claim.UserID)
 	}

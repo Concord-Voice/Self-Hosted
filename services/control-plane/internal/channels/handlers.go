@@ -1274,6 +1274,7 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	if channel.IsNSFW && !prior.IsNSFW {
 		h.revalidateNSFWChannelSubscriptions(serverID, channelID)
 		h.recheckNSFWVoiceChannel(serverID, channelID, prior.isVoice())
+		h.disconnectIneligibleNSFWVoicePresence(c.Request.Context(), serverID, channelID, prior.isVoice())
 	}
 	if prior.isVoice() && prior.IsNSFW != channel.IsNSFW {
 		h.broadcastLinkedChannelNSFWUpdates(serverID, channelID)

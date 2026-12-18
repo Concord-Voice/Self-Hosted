@@ -212,11 +212,25 @@ func (h *Handler) SetVoiceNSFWEnforcer(e VoiceNSFWEnforcer) {
 	h.voiceNSFWEnforcer = e
 }
 
-func (h *Handler) enforceNSFWOptOut(userID string, requested *bool) {
-	if requested == nil || *requested || h.voiceNSFWEnforcer == nil {
+func (h *Handler) enforceNSFWOptOut(ctx context.Context, userID string, requested *bool) {
+	if requested == nil || *requested {
 		return
 	}
-	h.voiceNSFWEnforcer.RecheckUserNSFW(userID)
+	if h.voiceNSFWEnforcer != nil {
+		h.voiceNSFWEnforcer.RecheckUserNSFW(userID)
+	}
+	if h.hub == nil {
+		return
+	}
+	uid, err := uuid.Parse(userID)
+	if err != nil {
+		return
+	}
+	disconnectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := h.hub.DisconnectRichPresenceClients(disconnectCtx, map[uuid.UUID]bool{uid: true}); err != nil {
+		h.log.Warn("Failed to clear rich-presence projections on NSFW opt-out", "error", err, "user_id", userID)
+	}
 }
 
 // SetTier1ErasureWake requests prompt processing of durable tier-1 cleanup work.
@@ -3703,7 +3717,7 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 	if disablingPurgeFence {
 		h.clearPurgeFenceStepUpAttempts(ctx, userID, fenceAdmission)
 	}
-	h.enforceNSFWOptOut(userID, req.NSFWAccessEnabled)
+	h.enforceNSFWOptOut(ctx, userID, req.NSFWAccessEnabled)
 
 	h.log.Info("Privacy settings updated", "user_id", userID)
 	c.JSON(http.StatusOK, gin.H{"privacy": ps})

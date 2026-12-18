@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
@@ -67,6 +68,64 @@ func (h *Handler) recheckNSFWVoiceChannel(serverID, channelID string, isVoice bo
 		return
 	}
 	h.voiceEnforcer.RecheckChannel(serverID, channelID)
+}
+
+func (h *Handler) disconnectIneligibleNSFWVoicePresence(ctx context.Context, serverID, channelID string, isVoice bool) {
+	if !isVoice || h.hub == nil || h.db == nil {
+		return
+	}
+	var occupied bool
+	if err := h.db.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM voice_participants
+			WHERE channel_id = $1 AND disconnected_at IS NULL
+		)
+	`, channelID).Scan(&occupied); err != nil {
+		if h.log != nil {
+			h.log.Warn("Failed to check voice occupancy for NSFW rich-presence clear", "error", err)
+		}
+		return
+	}
+	if !occupied {
+		return
+	}
+	rows, err := h.db.QueryContext(ctx, `
+		SELECT sm.user_id
+		FROM server_members sm
+		LEFT JOIN age_verification_records a ON a.user_id = sm.user_id
+		LEFT JOIN privacy_settings ps ON ps.user_id = sm.user_id
+		WHERE sm.server_id = $1
+		  AND NOT (
+			COALESCE(a.valid_age, FALSE)
+			AND COALESCE(a.nsfw_auth, FALSE)
+			AND COALESCE(ps.nsfw_access_enabled, FALSE)
+		  )
+	`, serverID)
+	if err != nil {
+		if h.log != nil {
+			h.log.Warn("Failed to query ineligible members for NSFW rich-presence clear", "error", err)
+		}
+		return
+	}
+	defer func() { _ = rows.Close() }()
+	recipients := make(map[uuid.UUID]bool)
+	for rows.Next() {
+		var uid uuid.UUID
+		if scanErr := rows.Scan(&uid); scanErr == nil {
+			recipients[uid] = true
+		}
+	}
+	if err := rows.Err(); err != nil && h.log != nil {
+		h.log.Warn("Error iterating ineligible members for NSFW rich-presence clear", "error", err)
+	}
+	if len(recipients) == 0 {
+		return
+	}
+	disconnectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := h.hub.DisconnectRichPresenceClients(disconnectCtx, recipients); err != nil && h.log != nil {
+		h.log.Warn("Failed to clear rich-presence projections on NSFW voice channel flip", "error", err)
+	}
 }
 
 func (h *Handler) notifyNSFWRatioTx(ctx context.Context, tx *sql.Tx, serverID string) error {
