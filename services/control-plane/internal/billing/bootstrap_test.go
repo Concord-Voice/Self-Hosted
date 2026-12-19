@@ -354,25 +354,6 @@ func TestBootstrap_RefusesConflictsWithoutWriting(t *testing.T) {
 	}
 }
 
-// wantPriceListForm is one price list request: the ten lookup keys plus the
-// active filter. Stripe lists active prices only unless active is set, so the
-// bootstrap must ask for both states to see an archived price.
-func wantPriceListForm(active string) url.Values {
-	return url.Values{
-		"active":         {active},
-		"lookup_keys[0]": {LookupKeySupersonicMonthly},
-		"lookup_keys[1]": {LookupKeySupersonicYearly},
-		"lookup_keys[2]": {LookupKeyWingMonthly},
-		"lookup_keys[3]": {LookupKeyWingYearly},
-		"lookup_keys[4]": {LookupKeyMach1Monthly},
-		"lookup_keys[5]": {LookupKeyMach1Yearly},
-		"lookup_keys[6]": {LookupKeyMach2Monthly},
-		"lookup_keys[7]": {LookupKeyMach2Yearly},
-		"lookup_keys[8]": {LookupKeyMach3Monthly},
-		"lookup_keys[9]": {LookupKeyMach3Yearly},
-	}
-}
-
 func TestBootstrap_ListsActiveAndArchivedPrices(t *testing.T) {
 	t.Parallel()
 	f := newFakeStripe(t)

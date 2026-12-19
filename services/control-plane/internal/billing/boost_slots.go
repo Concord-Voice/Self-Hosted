@@ -115,7 +115,7 @@ func lockBoostSlotServers(ctx context.Context, tx *sql.Tx, serverIDs ...uuid.UUI
 // server_subscriptions (source='bundle_slot') row synchronized with the parent
 // subscription inside Reconcile's transaction. Caller holds the subscription
 // advisory lock, payer users lock, and any existing assigned server FOR SHARE.
-func (s *Service) reconcileBoostSlot(ctx context.Context, tx *sql.Tx, in reconcileInput, payer uuid.UUID, out *reconcileOutcome) error {
+func (s *Service) reconcileBoostSlot(ctx context.Context, tx *sql.Tx, in reconcileInput, out *reconcileOutcome) error {
 	var subUUID uuid.UUID
 	var ownerID uuid.UUID
 	if err := tx.QueryRowContext(ctx, `SELECT id, user_id FROM subscriptions WHERE stripe_subscription_id = $1`, in.subID).

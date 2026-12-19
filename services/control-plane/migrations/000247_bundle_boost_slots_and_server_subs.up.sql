@@ -45,8 +45,14 @@ CREATE INDEX IF NOT EXISTS idx_bundle_boost_slot_requests_due
     WHERE state = 'pending';
 
 ALTER TABLE server_subscriptions
-    ADD COLUMN IF NOT EXISTS bundle_slot_id UUID NULL REFERENCES bundle_boost_slots(id) ON DELETE CASCADE;
+    ADD COLUMN IF NOT EXISTS bundle_slot_id UUID NULL;
 
+ALTER TABLE server_subscriptions
+    ADD CONSTRAINT server_subscriptions_bundle_slot_id_fkey
+        FOREIGN KEY (bundle_slot_id) REFERENCES bundle_boost_slots(id) ON DELETE CASCADE NOT VALID;
+
+-- Replaced in the next statement within the same transaction by the widened source allowlist.
+-- squawk-ignore ban-drop-constraint
 ALTER TABLE server_subscriptions
     DROP CONSTRAINT IF EXISTS server_subscriptions_source_check,
     DROP CONSTRAINT IF EXISTS server_subscriptions_bundle_slot_check;

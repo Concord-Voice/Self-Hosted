@@ -450,7 +450,7 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 	if out.seats, err = s.reconcileSeats(ctx, tx, in, payer, locked, holder, out.changed); err != nil {
 		return reconcileOutcome{}, err
 	}
-	if err := s.reconcileBoostSlot(ctx, tx, in, payer, &out); err != nil {
+	if err := s.reconcileBoostSlot(ctx, tx, in, &out); err != nil {
 		return reconcileOutcome{}, err
 	}
 	if in.fields.SettlementDue {
