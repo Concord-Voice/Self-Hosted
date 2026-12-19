@@ -109,28 +109,8 @@ func (s *Service) CheckoutSession(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	price, err := s.resolvePrice(ctx, req.Plan, req.Interval)
-	if err != nil {
-		s.logCatalogFailure(err)
-		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
-		return
-	}
-	// Uncached, like the price: the coupon is what the session applies.
-	if s.foundersActive() {
-		if err := s.verifyFoundersCoupon(ctx); err != nil {
-			s.logCatalogFailure(err)
-			abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
-			return
-		}
-	}
-	eligible, ok := s.checkoutPreconditions(c, userID)
+	price, trialDays, ok := s.resolveCheckoutInputs(c, ctx, userID, req)
 	if !ok {
-		return
-	}
-	trialDays, err := s.checkoutTrialDays(ctx, userID, req.Plan, eligible)
-	if err != nil {
-		s.logCheckoutFailure(err, "")
-		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
 		return
 	}
 	cus, err := s.ensureCustomer(ctx, userID)
@@ -182,6 +162,33 @@ func (s *Service) CheckoutSession(c *gin.Context) {
 		"url":        session.URL,
 		"expires_at": time.Unix(session.ExpiresAt, 0).UTC().Format(time.RFC3339),
 	})
+}
+
+func (s *Service) resolveCheckoutInputs(c *gin.Context, ctx context.Context, userID uuid.UUID, req checkoutRequest) (*stripe.Price, int64, bool) {
+	price, err := s.resolvePrice(ctx, req.Plan, req.Interval)
+	if err != nil {
+		s.logCatalogFailure(err)
+		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+		return nil, 0, false
+	}
+	if s.foundersActive() {
+		if err := s.verifyFoundersCoupon(ctx); err != nil {
+			s.logCatalogFailure(err)
+			abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+			return nil, 0, false
+		}
+	}
+	eligible, ok := s.checkoutPreconditions(c, userID)
+	if !ok {
+		return nil, 0, false
+	}
+	trialDays, err := s.checkoutTrialDays(ctx, userID, req.Plan, eligible)
+	if err != nil {
+		s.logCheckoutFailure(err, "")
+		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+		return nil, 0, false
+	}
+	return price, trialDays, true
 }
 
 // checkoutPreconditions writes the advisory 409s (spec §8 step 3): a caller

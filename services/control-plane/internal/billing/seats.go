@@ -110,23 +110,22 @@ const (
 
 	lockUsersAscSQL = `SELECT id FROM users WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`
 
-	seatBearingPlansSQL = `('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3',
-		'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3',
-		'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3',
-		'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')`
-
 	// payerWingSQL finds the caller's live premium seat-bearing subscription; with several, the
 	// most recent. It takes no lock: the op re-checks under its locks.
 	payerWingSQL = `SELECT id, stripe_subscription_id, plan FROM subscriptions
-		WHERE user_id = $1 AND source = 'stripe' AND plan IN ` + seatBearingPlansSQL + ` AND tier = 'premium'
+		WHERE user_id = $1 AND source = 'stripe'
+		  AND plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3', 'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3', 'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3', 'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')
+		  AND tier = 'premium'
 		  AND ` + entitlements.LiveRowPredicate + `
 		ORDER BY current_period_end DESC, created_at DESC, id
 		LIMIT 1`
 
 	// parentLiveSQL locks the parent FOR SHARE and reports whether it is
 	// still the payer's live premium seat-bearing subscription, along with its plan.
-	parentLiveSQL = `SELECT (user_id = $2 AND source = 'stripe' AND plan IN ` + seatBearingPlansSQL + ` AND tier = 'premium'
-		AND ` + entitlements.LiveRowPredicate + `), COALESCE(plan, '')
+	parentLiveSQL = `SELECT (user_id = $2 AND source = 'stripe'
+		  AND plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3', 'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3', 'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3', 'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')
+		  AND tier = 'premium'
+		  AND ` + entitlements.LiveRowPredicate + `), COALESCE(plan, '')
 		FROM subscriptions WHERE id = $1 FOR SHARE`
 
 	expireStaleInvitesSQL = `UPDATE subscription_seats

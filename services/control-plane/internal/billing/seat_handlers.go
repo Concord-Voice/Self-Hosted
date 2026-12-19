@@ -102,7 +102,7 @@ type seatInviteOp struct {
 // leaves the old seat intact.
 func (s *Service) inviteLocked(ctx context.Context, tx *sql.Tx, present map[uuid.UUID]bool, op seatInviteOp,
 ) (seatOutcome, error) {
-	subRowID, payer, invitee, displaced, replace := op.subRowID, op.payer, op.invitee, op.displaced, op.replace
+	subRowID, payer, invitee := op.subRowID, op.payer, op.invitee
 	if !present[payer] {
 		return seatOutcome{}, refuse(http.StatusConflict, seatErrNotPayer)
 	}
@@ -128,7 +128,7 @@ func (s *Service) inviteLocked(ctx context.Context, tx *sql.Tx, present map[uuid
 	if !eligible {
 		return seatOutcome{}, refuse(http.StatusNotFound, seatErrNotEligible)
 	}
-	if err := s.applyInviteCapacity(ctx, tx, &out, plan, payer, invitee, displaced, replace); err != nil {
+	if err := s.applyInviteCapacity(ctx, tx, &out, plan, op); err != nil {
 		return seatOutcome{}, err
 	}
 	inv := &seatInvite{holder: invitee}
@@ -143,23 +143,23 @@ func (s *Service) inviteLocked(ctx context.Context, tx *sql.Tx, present map[uuid
 }
 
 func (s *Service) applyInviteCapacity(ctx context.Context, tx *sql.Tx, out *seatOutcome,
-	plan string, payer, invitee, displaced uuid.UUID, replace bool,
+	plan string, op seatInviteOp,
 ) error {
 	openSeats, err := readOpenSeatsForUpdate(ctx, tx, out.subRowID)
 	if err != nil {
 		return err
 	}
 	if isSquadronPlan(plan) {
-		return s.checkSquadronInviteCapacity(openSeats, invitee, plan)
+		return s.checkSquadronInviteCapacity(openSeats, op.invitee, plan)
 	}
-	displacedSeat, err := s.checkWingInviteCapacity(ctx, tx, openSeats, payer, invitee, displaced, replace)
+	displacedSeat, err := s.checkWingInviteCapacity(ctx, tx, openSeats, op.payer, op.invitee, op.displaced, op.replace)
 	if err != nil {
 		return err
 	}
 	if displacedSeat == nil {
 		return nil
 	}
-	return s.replaceOpenSeat(ctx, tx, out, displacedSeat.id, payer, displacedSeat.holder, displacedSeat.state)
+	return s.replaceOpenSeat(ctx, tx, out, displacedSeat.id, op.payer, displacedSeat.holder, displacedSeat.state)
 }
 
 type openSeatRow struct {

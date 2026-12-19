@@ -115,9 +115,16 @@ func TestSquadron_RevokeByIDTenureGraceAndLeaving(t *testing.T) {
 	assert.Equal(t, entitlements.TierPremium, tier)
 	assert.Len(t, env.Seats.For(longHolder, EventGraceStarted), 1)
 
+	// Invalid, unknown, or non-payer SeatRevokeByID returns 404 no_seat.
+	assert.Equal(t, http.StatusNotFound, revokeByID(env.Svc, payer, "not-a-uuid").Code)
+	assert.Equal(t, http.StatusNotFound, revokeByID(env.Svc, payer, uuid.NewString()).Code)
+	assert.Equal(t, http.StatusNotFound, revokeByID(env.Svc, shortHolder, sLeave).Code)
+
 	// Squadron Leave enters 'leaving' state (200) and retains premium through period end.
 	leaveW := leave(env.Svc, leavingHolder)
 	require.Equal(t, http.StatusOK, leaveW.Code, leaveW.Body.String())
+	// Calling SeatLeave again while already 'leaving' returns 404 no_seat.
+	assert.Equal(t, http.StatusNotFound, leave(env.Svc, leavingHolder).Code)
 	var leaveResp struct{ Seat SeatDTO }
 	require.NoError(t, json.Unmarshal(leaveW.Body.Bytes(), &leaveResp))
 	assert.Equal(t, SeatStateLeaving, leaveResp.Seat.State)
@@ -227,6 +234,10 @@ func TestSquadron_PlanChangeGuardAndReconcileFILOAndPhantomGrace(t *testing.T) {
 		seatIDs = append(seatIDs, sid)
 	}
 
+	// Also add a pending invite so trimPendingSeats is exercised before FILO active trim.
+	pendingFriend := env.friend(t, payer)
+	sPending := invitedSeat(t, env.Svc, payer, pendingFriend)
+
 	// PlanChange downgrade to squadron4_mach1 must fail with 409 seats_exceed_target_capacity.
 	w := postPlanChange(env.Svc, payer, `{"plan":"squadron4_mach1","interval":"month"}`)
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
@@ -234,13 +245,18 @@ func TestSquadron_PlanChangeGuardAndReconcileFILOAndPhantomGrace(t *testing.T) {
 	assert.Contains(t, w.Body.String(), `"active_seats":4`)
 	assert.Contains(t, w.Body.String(), `"target_capacity":3`)
 
-	// Reconcile FILO trim when Stripe plan changes to squadron4_mach1: newest seat (seatIDs[3]) trimmed with capacity_reduced + 7d grace (tenure 17d >= 14d).
+	// Reconcile FILO trim when Stripe plan changes to squadron4_mach1: pending invite + newest seat (seatIDs[3]) trimmed with capacity_reduced + 7d grace (tenure 17d >= 14d).
 	env.Fake.mu.Lock()
 	sub.Items.Data[0].Price.Metadata[PlanMetadataKey] = PlanSquadron4Mach1
 	sub.Items.Data[0].Price.LookupKey = LookupKeySquadron4Mach1Monthly
 	env.Fake.mu.Unlock()
 	_, err := env.Svc.Reconcile(context.Background(), subID, "", "")
 	require.NoError(t, err)
+
+	var pendingState, pendingReason string
+	require.NoError(t, env.DB.QueryRow(`SELECT state, end_reason FROM subscription_seats WHERE id = $1`, sPending).Scan(&pendingState, &pendingReason))
+	assert.Equal(t, SeatStateRevoked, pendingState)
+	assert.Equal(t, seatEndCapacityReduced, pendingReason)
 
 	var trimmedState, trimmedReason string
 	require.NoError(t, env.DB.QueryRow(`SELECT state, end_reason FROM subscription_seats WHERE id = $1`, seatIDs[3]).Scan(&trimmedState, &trimmedReason))
@@ -305,4 +321,15 @@ func TestSquadron_SupersonicGraceCheckoutAndConsume(t *testing.T) {
 	var unconsumed int
 	require.NoError(t, env.DB.QueryRow(`SELECT COUNT(*) FROM user_conversion_graces WHERE user_id = $1 AND grace_consumed_at IS NULL`, user).Scan(&unconsumed))
 	assert.Equal(t, 0, unconsumed)
+
+	// OnSeatsErased emits EventGraceStarted when SourcePlan & GraceUntil are populated.
+	survivor := dbtest.CreateUser(t, env.DB)
+	env.Svc.OnSeatsErased(context.Background(), []ErasedSeat{{
+		SeatID:     uuid.New(),
+		Survivor:   survivor,
+		Holder:     true,
+		SourcePlan: PlanSquadron4Mach1,
+		GraceUntil: now.Add(7 * 24 * time.Hour),
+	}})
+	assert.Len(t, env.Seats.For(survivor, EventGraceStarted), 1)
 }

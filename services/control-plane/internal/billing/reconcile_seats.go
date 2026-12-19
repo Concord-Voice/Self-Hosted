@@ -163,29 +163,37 @@ type seatHolder struct {
 	before string
 }
 
+type reconcileSeatsParams struct {
+	in         reconcileInput
+	payer      uuid.UUID
+	locked     map[uuid.UUID]bool
+	old        storedRow
+	found      bool
+	holders    []seatHolder
+	rowChanged bool
+}
+
 // reconcileSeats is step 7, after the upsert and inside its transaction.
-func (s *Service) reconcileSeats(ctx context.Context, tx *sql.Tx, in reconcileInput, payer uuid.UUID,
-	locked map[uuid.UUID]bool, old storedRow, found bool, holders []seatHolder, rowChanged bool,
-) (seatOutcome, error) {
-	if err := verifySeatPartiesLocked(ctx, tx, in.subID, payer, locked); err != nil {
+func (s *Service) reconcileSeats(ctx context.Context, tx *sql.Tx, p reconcileSeatsParams) (seatOutcome, error) {
+	if err := verifySeatPartiesLocked(ctx, tx, p.in.subID, p.payer, p.locked); err != nil {
 		return seatOutcome{}, err
 	}
 	var out seatOutcome
 	oldPlan := ""
-	if found && old.fields.Plan.Valid {
-		oldPlan = old.fields.Plan.String
+	if p.found && p.old.fields.Plan.Valid {
+		oldPlan = p.old.fields.Plan.String
 	}
-	if reason := seatEndFor(in.fields); reason != "" {
-		if err := s.endOwnSeats(ctx, tx, &out, in.subID, payer, oldPlan, reason); err != nil {
+	if reason := seatEndFor(p.in.fields); reason != "" {
+		if err := s.endOwnSeats(ctx, tx, &out, p.in.subID, p.payer, oldPlan, reason); err != nil {
 			return seatOutcome{}, err
 		}
-	} else if err := s.reconcileLiveSeats(ctx, tx, &out, in, payer, old, found, oldPlan); err != nil {
+	} else if err := s.reconcileLiveSeats(ctx, tx, &out, p, oldPlan); err != nil {
 		return seatOutcome{}, err
 	}
-	if err := s.endHeldSeatIfSubscribed(ctx, tx, &out, payer); err != nil {
+	if err := s.endHeldSeatIfSubscribed(ctx, tx, &out, p.payer); err != nil {
 		return seatOutcome{}, err
 	}
-	if err := appendHolderTierMoves(ctx, tx, &out, holders, rowChanged); err != nil {
+	if err := appendHolderTierMoves(ctx, tx, &out, p.holders, p.rowChanged); err != nil {
 		return seatOutcome{}, err
 	}
 	return out, nil
@@ -291,26 +299,26 @@ func (s *Service) endOwnSeats(ctx context.Context, tx *sql.Tx, out *seatOutcome,
 	return nil
 }
 
-func (s *Service) reconcileLiveSeats(ctx context.Context, tx *sql.Tx, out *seatOutcome, in reconcileInput,
-	payer uuid.UUID, old storedRow, found bool, oldPlan string,
+func (s *Service) reconcileLiveSeats(ctx context.Context, tx *sql.Tx, out *seatOutcome,
+	p reconcileSeatsParams, oldPlan string,
 ) error {
-	if found && old.periodEnd.Valid && !in.fields.PeriodEnd.IsZero() && in.fields.PeriodEnd.After(old.periodEnd.Time) {
-		if err := rolloverLeavingSeats(ctx, tx, out, in.subID); err != nil {
+	if p.found && p.old.periodEnd.Valid && !p.in.fields.PeriodEnd.IsZero() && p.in.fields.PeriodEnd.After(p.old.periodEnd.Time) {
+		if err := rolloverLeavingSeats(ctx, tx, out, p.in.subID); err != nil {
 			return err
 		}
 	}
-	if !in.fields.Plan.Valid {
+	if !p.in.fields.Plan.Valid {
 		return nil
 	}
-	targetCap := planSeatCapacity(in.fields.Plan.String)
-	seats, err := readOwnOpenSeats(ctx, tx, in.subID)
+	targetCap := planSeatCapacity(p.in.fields.Plan.String)
+	seats, err := readOwnOpenSeats(ctx, tx, p.in.subID)
 	if err != nil {
 		return err
 	}
 	if len(seats) <= targetCap {
 		return nil
 	}
-	return s.trimExcessSeats(ctx, tx, out, seats, payer, oldPlan, targetCap)
+	return s.trimExcessSeats(ctx, tx, out, seats, p.payer, oldPlan, targetCap)
 }
 
 func rolloverLeavingSeats(ctx context.Context, tx *sql.Tx, out *seatOutcome, subID string) error {

@@ -452,7 +452,9 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 			return reconcileOutcome{}, withStage(stageUpsert, fmt.Errorf("billing: reconcile: consume conversion grace: %w", err))
 		}
 	}
-	if out.seats, err = s.reconcileSeats(ctx, tx, in, payer, locked, old, found, holders, out.changed); err != nil {
+	if out.seats, err = s.reconcileSeats(ctx, tx, reconcileSeatsParams{
+		in: in, payer: payer, locked: locked, old: old, found: found, holders: holders, rowChanged: out.changed,
+	}); err != nil {
 		return reconcileOutcome{}, err
 	}
 	if err := s.reconcileBoostSlot(ctx, tx, in, &out); err != nil {
