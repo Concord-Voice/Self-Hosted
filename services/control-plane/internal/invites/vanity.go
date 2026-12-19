@@ -105,17 +105,21 @@ type putVanityInviteRequest struct {
 
 func decodePutVanityRequest(c *gin.Context) (putVanityInviteRequest, bool) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, vanityMaxBodyBytes)
-	raw, err := io.ReadAll(c.Request.Body)
-	if err != nil {
+	// ShouldBindBodyWithJSON reads and caches the whole capped body; the strict
+	// decode below then rejects unknown fields and trailing documents.
+	var probe json.RawMessage
+	if err := c.ShouldBindBodyWithJSON(&probe); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Request body too large"})
 			return putVanityInviteRequest{}, false
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON body"})
 		return putVanityInviteRequest{}, false
 	}
-	if !json.Valid(raw) {
+	cached, _ := c.Get(gin.BodyBytesKey)
+	raw, ok := cached.([]byte)
+	if !ok || !json.Valid(raw) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON body"})
 		return putVanityInviteRequest{}, false
 	}

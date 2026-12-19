@@ -52,6 +52,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 - **Voice:** If bandwidth limits keep changing during connection setup, the server stops retrying and closes the pending transport. It also stops applying limits when the caller leaves.
 - **Voice:** Enabling NSFW on a channel during a category update now refreshes who can see existing voice activity. A plan upgrade during connection setup applies the new bandwidth limit to the pending transport.
 - **Directory:** Rolling back the directory migration now preserves unpublished settings by refusing to drop a nonempty listing table.
+- **Invites:** A vanity invite's 30-day grace period now starts or ends only when the server's plan actually gains or loses vanity invites. A repeated or replayed billing update no longer clears a grace period that is running.
 - **Accounts:** The account deletion worker gives newer requests a turn even when an older attempt fails after its lease expires.
 - **Self-host:** When `concord-selfhost authority upgrade-contract` cannot convert the revision-1 files, it now says the conversion failed instead of calling every failure a refusal, and advises re-initialising only when the conversion reports that the realm cannot be converted. Any other error, such as an unreadable key file, is fixed and the command run again.
 

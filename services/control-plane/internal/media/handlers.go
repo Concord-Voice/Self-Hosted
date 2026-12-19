@@ -695,6 +695,15 @@ func (h *Handler) userCanDownloadAttachment(c *gin.Context, userID, uploaderID, 
 	}
 }
 
+var errMediaNSFWAccessRequired = errors.New("nsfw access required")
+
+func writeMediaNSFWRequired(c *gin.Context) {
+	c.JSON(http.StatusForbidden, gin.H{
+		"error": "NSFW access is required for this channel",
+		"code":  "nsfw_access_required",
+	})
+}
+
 // channelAccessAllowed is the one channel-attachment access decision, shared by
 // download (required = PermReadMessageHistory) and upload (required = 0). It
 // allows userID iff they are a member of channelID's server and their effective
@@ -705,15 +714,6 @@ func (h *Handler) userCanDownloadAttachment(c *gin.Context, userID, uploaderID, 
 // nil); a lookup or resolver error is returned wrapped. With no resolver
 // configured (tests), membership alone allows. It writes no response and logs
 // nothing; callers own both. A later shared view predicate replaces it.
-var errMediaNSFWAccessRequired = errors.New("nsfw access required")
-
-func writeMediaNSFWRequired(c *gin.Context) {
-	c.JSON(http.StatusForbidden, gin.H{
-		"error": "NSFW access is required for this channel",
-		"code":  "nsfw_access_required",
-	})
-}
-
 func (h *Handler) channelAccessAllowed(ctx context.Context, userID, channelID string, required rbac.Permission) (bool, error) {
 	var serverID, channelType string
 	var isNSFW bool
@@ -729,23 +729,8 @@ func (h *Handler) channelAccessAllowed(ctx context.Context, userID, channelID st
 		return false, fmt.Errorf("look up attachment channel membership: %w", err)
 	}
 
-	if h.resolver != nil {
-		viewPerm, ok := channelViewPermission(channelType)
-		if !ok {
-			return false, nil
-		}
-		perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, userID, channelID)
-		if errors.Is(err, rbac.ErrNotMember) {
-			return false, nil
-		}
-		if err != nil {
-			return false, fmt.Errorf("resolve attachment channel permissions: %w", err)
-		}
-		// ponytail: required is 0 or one bit. Has(0) is false for a non-administrator,
-		// so 0 is tested here; a multi-bit required would need its own check.
-		if !perms.Has(viewPerm) || (required != 0 && !perms.Has(required)) {
-			return false, nil
-		}
+	if allowed, err := h.channelPermsAllow(ctx, serverID, userID, channelID, channelType, required); !allowed || err != nil {
+		return false, err
 	}
 	if isNSFW {
 		nsfwAllowed, nsfwErr := age.CanAccessNSFW(ctx, h.db, userID)
@@ -757,6 +742,28 @@ func (h *Handler) channelAccessAllowed(ctx context.Context, userID, channelID st
 		}
 	}
 	return true, nil
+}
+
+// channelPermsAllow applies the view-bit and required-bit half of
+// channelAccessAllowed. With no resolver configured (tests) it allows.
+func (h *Handler) channelPermsAllow(ctx context.Context, serverID, userID, channelID, channelType string, required rbac.Permission) (bool, error) {
+	if h.resolver == nil {
+		return true, nil
+	}
+	viewPerm, ok := channelViewPermission(channelType)
+	if !ok {
+		return false, nil
+	}
+	perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, userID, channelID)
+	if errors.Is(err, rbac.ErrNotMember) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("resolve attachment channel permissions: %w", err)
+	}
+	// ponytail: required is 0 or one bit. Has(0) is false for a non-administrator,
+	// so 0 is tested here; a multi-bit required would need its own check.
+	return perms.Has(viewPerm) && (required == 0 || perms.Has(required)), nil
 }
 
 // ProxyAvatar serves a user's avatar image through the control plane.
