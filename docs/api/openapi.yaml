@@ -8704,6 +8704,12 @@ paths:
                         enum:
                         - supersonic
                         - wing
+                        - hypersonic_mach1
+                        - hypersonic_mach2
+                        - hypersonic_mach3
+                        - wing_mach1
+                        - wing_mach2
+                        - wing_mach3
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':

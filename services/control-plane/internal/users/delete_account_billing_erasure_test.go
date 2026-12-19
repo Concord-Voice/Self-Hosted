@@ -429,3 +429,153 @@ func TestDeleteAccountBillingErasure_ConcurrentMemberBoostSlot_NoDeadlock(t *tes
 		require.NoError(t, billingErr, "iteration %d: concurrent billing lock order failed", iter)
 	}
 }
+
+func TestDeleteAccountBillingErasure_CrossOwnedBoostSlots_NoDeadlock(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	svc := newFencedAccountService(t, db)
+
+	for iter := 0; iter < 5; iter++ {
+		userA := testdb.CreateUser(t, db)
+		userB := testdb.CreateUser(t, db)
+
+		srv1, srv2 := uuid.New(), uuid.New()
+		if srv1.String() > srv2.String() {
+			srv1, srv2 = srv2, srv1
+		}
+		// User A owns srv2 (higher UUID) and boosts srv1; User B owns srv1 (lower UUID) and boosts srv2.
+		_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'S1', $2), ($3, 'S2', $4)`,
+			srv1, userB, srv2, userA)
+		require.NoError(t, err)
+		_, err = db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'owner'), ($1, $3, 'member'), ($4, $3, 'owner'), ($4, $2, 'member')`,
+			srv1, userB, userA, srv2)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			owner uuid.UUID
+			srv   uuid.UUID
+			tag   string
+		}{
+			{userA, srv1, "a"},
+			{userB, srv2, "b"},
+		} {
+			var subID, slotID uuid.UUID
+			require.NoError(t, db.QueryRow(`
+				INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end, stripe_customer_id, stripe_subscription_id)
+				VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'stripe', NOW() + INTERVAL '30 days', $2, $3)
+				RETURNING id
+			`, tc.owner, "cus_cross_"+tc.tag+"_"+uuid.NewString(), "sub_cross_"+tc.tag+"_"+uuid.NewString()).Scan(&subID))
+			require.NoError(t, db.QueryRow(`
+				INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+				VALUES ($1, $2, 'mach1', $3, NOW())
+				RETURNING id
+			`, subID, tc.owner, tc.srv).Scan(&slotID))
+			_, err = db.Exec(`
+				INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+				VALUES ($1, $2, 'mach1', 'active', 'bundle_slot', $3, NOW(), NOW() + INTERVAL '30 days')
+			`, tc.srv, tc.owner, slotID)
+			require.NoError(t, err)
+		}
+
+		ctxA := testdb.ActorContext(context.Background(), t, db, userA.String())
+		ctxB := testdb.ActorContext(context.Background(), t, db, userB.String())
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var errA, errB error
+		go func() {
+			defer wg.Done()
+			<-start
+			errA = svc.DeleteAccountForTest(ctxA, userA.String())
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			errB = svc.DeleteAccountForTest(ctxB, userB.String())
+		}()
+		close(start)
+		wg.Wait()
+		require.NoError(t, errA, "iteration %d: userA DeleteAccountForTest failed", iter)
+		require.NoError(t, errB, "iteration %d: userB DeleteAccountForTest failed", iter)
+	}
+}
+
+func TestDeleteAccountBillingErasure_ConcurrentServerDeleteLockOrder_NoDeadlock(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	svc := newFencedAccountService(t, db)
+
+	for iter := 0; iter < 5; iter++ {
+		owner := testdb.CreateUser(t, db)
+		member := testdb.CreateUser(t, db)
+
+		srvID := uuid.New()
+		_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'S1', $2)`, srvID, owner)
+		require.NoError(t, err)
+		_, err = db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'owner'), ($1, $3, 'member')`,
+			srvID, owner, member)
+		require.NoError(t, err)
+		chanID := uuid.New()
+		_, err = db.Exec(`INSERT INTO channels (id, server_id, name, type) VALUES ($1, $2, 'general', 'text')`, chanID, srvID)
+		require.NoError(t, err)
+
+		var subID, slotID uuid.UUID
+		require.NoError(t, db.QueryRow(`
+			INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end, stripe_customer_id, stripe_subscription_id)
+			VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'stripe', NOW() + INTERVAL '30 days', $2, $3)
+			RETURNING id
+		`, member, "cus_srvdel_"+uuid.NewString(), "sub_srvdel_"+uuid.NewString()).Scan(&subID))
+		require.NoError(t, db.QueryRow(`
+			INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+			VALUES ($1, $2, 'mach1', $3, NOW())
+			RETURNING id
+		`, subID, member, srvID).Scan(&slotID))
+		_, err = db.Exec(`
+			INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+			VALUES ($1, $2, 'mach1', 'active', 'bundle_slot', $3, NOW(), NOW() + INTERVAL '30 days')
+		`, srvID, member, slotID)
+		require.NoError(t, err)
+
+		actorCtx := testdb.ActorContext(context.Background(), t, db, member.String())
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var erasureErr, serverDelErr error
+		go func() {
+			defer wg.Done()
+			<-start
+			erasureErr = svc.DeleteAccountForTest(actorCtx, member.String())
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			tx, beginErr := db.BeginTx(context.Background(), nil)
+			if beginErr != nil {
+				serverDelErr = beginErr
+				return
+			}
+			defer func() { _ = tx.Rollback() }()
+			// DeleteServer lock order: users(owner) -> servers(srvID) FOR UPDATE -> channels(chanID) FOR UPDATE.
+			var uid uuid.UUID
+			if err := tx.QueryRow(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, owner).Scan(&uid); err != nil {
+				serverDelErr = err
+				return
+			}
+			var sid uuid.UUID
+			if err := tx.QueryRow(`SELECT id FROM servers WHERE id = $1 FOR UPDATE`, srvID).Scan(&sid); err != nil {
+				serverDelErr = err
+				return
+			}
+			var cid uuid.UUID
+			if err := tx.QueryRow(`SELECT id FROM channels WHERE id = $1 FOR UPDATE`, chanID).Scan(&cid); err != nil {
+				serverDelErr = err
+				return
+			}
+			serverDelErr = tx.Commit()
+		}()
+		close(start)
+		wg.Wait()
+		require.NoError(t, erasureErr, "iteration %d: member DeleteAccountForTest failed", iter)
+		require.NoError(t, serverDelErr, "iteration %d: DeleteServer lock order failed", iter)
+	}
+}
