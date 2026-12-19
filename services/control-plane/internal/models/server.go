@@ -17,12 +17,12 @@ type ServerTag struct {
 
 // Server represents a Concord server (a community with channels and roles)
 type Server struct {
-	ID        string  `json:"id" db:"id"`
-	Name      string  `json:"name" db:"name"`
+	ID          string  `json:"id" db:"id"`
+	Name        string  `json:"name" db:"name"`
 	Description *string `json:"description,omitempty" db:"description"`
-	IconURL   *string `json:"icon_url,omitempty" db:"icon_url"`
-	BannerURL *string `json:"banner_url,omitempty" db:"banner_url"`
-	OwnerID   string  `json:"owner_id" db:"owner_id"`
+	IconURL     *string `json:"icon_url,omitempty" db:"icon_url"`
+	BannerURL   *string `json:"banner_url,omitempty" db:"banner_url"`
+	OwnerID     string  `json:"owner_id" db:"owner_id"`
 	// ServerTier is the server-axis subscription tier — the ADR-0028 ladder
 	// ("groundspeed"|"mach1"|"mach2"|"mach3"|"selfhost"),
 	// RESOLVED (not a DB column) via entitlements.ResolveServerTier — db:"-" so

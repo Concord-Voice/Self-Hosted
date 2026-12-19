@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import './mocks/logger.js';
 vi.mock('mediasoup', () => ({ createWorker: vi.fn() }));
-import { RoomManager, SUPPORTED_MEDIA_FRAME_CRYPTO_VERSION } from '../src/lib/roomManager.js';
+import {
+  RoomManager,
+  SUPPORTED_MEDIA_FRAME_CRYPTO_VERSION,
+  type MediaEntitlement,
+} from '../src/lib/roomManager.js';
 import type { MediasoupService } from '../src/lib/mediasoup.js';
 import { createMockRouter, createMockTransport, createRtpCapabilities } from './mocks/mediasoup.js';
 import { VoiceAuthConnections } from '../src/lib/voiceAuthConnection.js';
@@ -16,6 +20,14 @@ const sessionGeneration = '55555555-5555-4555-8555-555555555555';
 const credentialEpoch = 'a'.repeat(32);
 const secret = ['native', 'renewal', 'test', 'only'].join('-');
 const now = 1_800_000_000_000;
+const premiumEntitlement: MediaEntitlement = {
+  tier: 'premium',
+  allowedAudioTiers: ['minimum', 'low', 'moderate', 'standard', 'high', 'hifi', 'studio'],
+  minPtimeMs: 10,
+  maxManualBitrateBps: 10_000_000,
+  cameraMaxBitrateBps: 6_000_000,
+  screenMaxBitrateBps: 10_000_000,
+};
 function deferred<T>() {
   let resolve: (value: T) => void = () => { throw new Error('uninitialized deferred'); };
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -199,6 +211,34 @@ describe('exact terminal generation across native transport awaits', () => {
     expect((await pending).id).toBe('live-send');
     expect(f.manager.getParticipant(roomId, userId)?.sendTransport?.id).toBe('live-send');
     expect(transport.setMaxIncomingBitrate).toHaveBeenCalledWith(expect.any(Number));
+    await f.owners.terminate(f.owner);
+  });
+
+  it('reapplies the current send cap when an upgrade arrives during initial cap setup', async () => {
+    const f = await nativeFixture();
+    const firstCap = deferred<void>();
+    const entered = deferred<void>();
+    const transport = createMockTransport({ id: 'upgraded-before-commit' });
+    transport.setMaxIncomingBitrate
+      .mockImplementationOnce(() => {
+        entered.resolve();
+        return firstCap.promise;
+      })
+      .mockResolvedValueOnce(undefined);
+    f.router.createWebRtcTransport.mockResolvedValue(transport);
+
+    const creating = f.manager.createTransport(roomId, userId, 'send');
+    await entered.promise;
+    expect(f.manager.getParticipant(roomId, userId)?.sendTransport).toBeNull();
+
+    expect(await f.manager.updateParticipantEntitlement(roomId, userId, premiumEntitlement)).toBe(true);
+    firstCap.resolve();
+
+    await expect(creating).resolves.toMatchObject({ id: 'upgraded-before-commit' });
+    const capCalls = transport.setMaxIncomingBitrate.mock.calls.map(([cap]) => cap);
+    expect(capCalls).toHaveLength(2);
+    expect(capCalls[1]).toBeGreaterThan(capCalls[0]);
+    expect(f.manager.getParticipant(roomId, userId)?.sendTransport).toBe(transport);
     await f.owners.terminate(f.owner);
   });
 

@@ -46,8 +46,8 @@ const (
 )
 
 var (
-	errVanitySlugTaken   = errors.New("vanity slug taken")
-	errVanityNotAllowed  = errors.New("vanity invite requires Mach 2")
+	errVanitySlugTaken        = errors.New("vanity slug taken")
+	errVanityNotAllowed       = errors.New("vanity invite requires Mach 2")
 	errVanityInsufficientPerm = errors.New("insufficient permissions")
 )
 
