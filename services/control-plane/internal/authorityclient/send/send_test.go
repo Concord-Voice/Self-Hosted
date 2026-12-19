@@ -1,0 +1,478 @@
+package send
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
+	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
+)
+
+func p384(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	return k
+}
+
+func point(t *testing.T, k *ecdsa.PrivateKey) []byte {
+	t.Helper()
+	e, err := k.PublicKey.ECDH()
+	require.NoError(t, err)
+	return e.Bytes()
+}
+
+// node is one authority node under test: a TLS server on tlspin's server
+// config, counting the requests and the connections it saw.
+type node struct {
+	srv   *httptest.Server
+	key   *ecdsa.PrivateKey
+	hits  atomic.Int64
+	conns atomic.Int64
+}
+
+func newNode(t *testing.T, h http.HandlerFunc) *node {
+	t.Helper()
+	n := &node{key: p384(t)}
+	cert, err := tlspin.Mint(n.key, x509.ExtKeyUsageServerAuth)
+	require.NoError(t, err)
+	n.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n.hits.Add(1)
+		h(w, r)
+	}))
+	n.srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			n.conns.Add(1)
+		}
+	}
+	n.srv.TLS = tlspin.ServerConfig(cert)
+	n.srv.StartTLS()
+	t.Cleanup(n.srv.Close)
+	return n
+}
+
+// deadURL is an https URL on a loopback port nothing listens on.
+func deadURL(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return "https://" + addr
+}
+
+// newClient pins every node's key, so only the node order differs between
+// tests.
+func newClient(t *testing.T, urls []string, nodes ...*node) *Client {
+	t.Helper()
+	points := make([][]byte, 0, len(nodes))
+	for _, n := range nodes {
+		points = append(points, point(t, n.key))
+	}
+	c, err := New(urls, p384(t), points)
+	require.NoError(t, err)
+	return c
+}
+
+func answer(status int, body []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+	}
+}
+
+// errorEnvelope is the authority's errOut body for code.
+func errorEnvelope(t *testing.T, code ac.ErrorCode) []byte {
+	t.Helper()
+	b := ac.ErrorEnvelope{Code: string(code)}.Encode()
+	require.NotNil(t, b)
+	return b
+}
+
+func ctx(t *testing.T) context.Context {
+	t.Helper()
+	c, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	return c
+}
+
+var okBody = []byte(`["concord-account-authority",1,"ok"]`)
+
+func TestTheLinkIsHybridPostQuantumTLS13OverHTTP11(t *testing.T) {
+	var seen struct {
+		sync.Mutex
+		curve      tls.CurveID
+		version    uint16
+		alpn       string
+		major, min int
+		peerCerts  int
+	}
+	n := newNode(t, func(w http.ResponseWriter, r *http.Request) {
+		seen.Lock()
+		seen.curve, seen.version, seen.alpn = r.TLS.CurveID, r.TLS.Version, r.TLS.NegotiatedProtocol
+		seen.major, seen.min, seen.peerCerts = r.ProtoMajor, r.ProtoMinor, len(r.TLS.PeerCertificates)
+		seen.Unlock()
+		_, _ = w.Write(okBody)
+	})
+	c := newClient(t, []string{n.srv.URL}, n)
+	status, body, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, okBody, body)
+
+	seen.Lock()
+	defer seen.Unlock()
+	assert.Equal(t, tls.SecP384r1MLKEM1024, seen.curve)
+	assert.Equal(t, uint16(tls.VersionTLS13), seen.version)
+	assert.Equal(t, "http/1.1", seen.alpn)
+	assert.Equal(t, [2]int{1, 1}, [2]int{seen.major, seen.min}, "HTTP/1.1 only")
+	assert.Equal(t, 1, seen.peerCerts, "the client presented its minted certificate")
+}
+
+// A node whose key the client did not pin is refused in the handshake, and
+// the request never reaches it.
+func TestAnUnpinnedNodeIsRefused(t *testing.T) {
+	n := newNode(t, answer(http.StatusOK, okBody))
+	c, err := New([]string{n.srv.URL}, p384(t), [][]byte{point(t, p384(t))})
+	require.NoError(t, err)
+	_, _, err = c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+	require.ErrorIs(t, err, ErrNoAuthority)
+	// Chain building against the pinned points' anchors refuses the leaf
+	// before VerifyConnection's own pin check runs.
+	var verify *tls.CertificateVerificationError
+	assert.ErrorAs(t, err, &verify)
+	assert.Zero(t, n.hits.Load())
+	assert.NotContains(t, err.Error(), strings.TrimPrefix(n.srv.URL, "https://"), "the error names the node's position, not its address")
+}
+
+func TestTheWalkMovesPastNotLeaderAndCachesTheLeader(t *testing.T) {
+	standby := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotLeader)))
+	leader := newNode(t, answer(http.StatusOK, okBody))
+	c := newClient(t, []string{standby.srv.URL, leader.srv.URL}, standby, leader)
+
+	status, body, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, okBody, body)
+	assert.Equal(t, [2]int64{1, 1}, [2]int64{standby.hits.Load(), leader.hits.Load()})
+
+	// The next call starts at the cached leader, on either lane.
+	_, _, err = c.Post(ctx(t), LaneRegistration, EndpointDeviceTransactions, []byte("y"))
+	require.NoError(t, err)
+	assert.Equal(t, [2]int64{1, 2}, [2]int64{standby.hits.Load(), leader.hits.Load()})
+}
+
+func TestTheWalkMovesPastANodeThatCannotBeReached(t *testing.T) {
+	leader := newNode(t, answer(http.StatusOK, okBody))
+	c := newClient(t, []string{deadURL(t), leader.srv.URL}, leader)
+	status, _, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, int64(1), leader.hits.Load())
+}
+
+func TestTheWalkIsOnePassOverTheList(t *testing.T) {
+	a := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotLeader)))
+	b := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotLeader)))
+	c := newClient(t, []string{a.srv.URL, deadURL(t), b.srv.URL}, a, b)
+	_, _, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+	require.ErrorIs(t, err, ErrNoAuthority)
+	assert.ErrorIs(t, err, ErrNotLeader, "the last node's answer is kept")
+	assert.Equal(t, [2]int64{1, 1}, [2]int64{a.hits.Load(), b.hits.Load()})
+}
+
+// Only 503 not_leader moves the walk. Any other answer, a 503 with another
+// code or a not_leader code under another status, is the caller's to judge.
+func TestOtherAnswersEndTheWalk(t *testing.T) {
+	for name, h := range map[string]http.HandlerFunc{
+		"503 store":            answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorStore)),
+		"503 replication":      answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorReplication)),
+		"503 with no envelope": answer(http.StatusServiceUnavailable, []byte("not_leader")),
+		"500 not_leader":       answer(http.StatusInternalServerError, errorEnvelope(t, ac.ErrorNotLeader)),
+		"400 malformed":        answer(http.StatusBadRequest, errorEnvelope(t, ac.ErrorMalformed)),
+		"307 redirect, not followed": func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/v1/elsewhere", http.StatusTemporaryRedirect)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			first := newNode(t, h)
+			second := newNode(t, answer(http.StatusOK, okBody))
+			c := newClient(t, []string{first.srv.URL, second.srv.URL}, first, second)
+			status, _, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+			require.NoError(t, err)
+			assert.NotEqual(t, http.StatusOK, status)
+			assert.Equal(t, [2]int64{1, 0}, [2]int64{first.hits.Load(), second.hits.Load()})
+		})
+	}
+}
+
+func TestAnOversizeRequestIsRefusedBeforeAnyIO(t *testing.T) {
+	n := newNode(t, answer(http.StatusOK, okBody))
+	c := newClient(t, []string{n.srv.URL}, n)
+	_, _, err := c.Post(ctx(t), LaneMain, EndpointTransactions, make([]byte, RequestCap+1))
+	require.ErrorIs(t, err, ErrRequestTooLarge)
+	assert.Zero(t, n.conns.Load(), "no connection was opened")
+	assert.Zero(t, n.hits.Load())
+
+	// Control: a body exactly at the cap is sent.
+	status, _, err := c.Post(ctx(t), LaneMain, EndpointTransactions, make([]byte, RequestCap))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, int64(1), n.hits.Load())
+}
+
+func TestAnOversizeResponseIsRefused(t *testing.T) {
+	// declared sends a Content-Length; the read stops at the cap either way.
+	declared := func(size int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(size))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("a"), size))
+		}
+	}
+	// chunked sends no Content-Length, so only the bounded read can catch it.
+	chunked := func(size int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			chunk := bytes.Repeat([]byte("a"), 1024)
+			for left := size; left > 0; left -= len(chunk) {
+				if _, err := w.Write(chunk[:min(left, len(chunk))]); err != nil {
+					return
+				}
+				w.(http.Flusher).Flush()
+			}
+		}
+	}
+	for name, c := range map[string]struct {
+		h  http.HandlerFunc
+		ok bool
+	}{
+		"declared, one byte over": {declared(ResponseCap + 1), false},
+		"chunked, one byte over":  {chunked(ResponseCap + 1), false},
+		"chunked, far over":       {chunked(64 * ResponseCap), false},
+		"declared, at the cap":    {declared(ResponseCap), true},
+		"chunked, at the cap":     {chunked(ResponseCap), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			first := newNode(t, c.h)
+			second := newNode(t, answer(http.StatusOK, okBody))
+			cl := newClient(t, []string{first.srv.URL, second.srv.URL}, first, second)
+			_, body, err := cl.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+			if c.ok {
+				require.NoError(t, err)
+				assert.Len(t, body, ResponseCap)
+				return
+			}
+			require.ErrorIs(t, err, ErrResponseTooLarge)
+			assert.Zero(t, second.hits.Load(), "an oversize answer ends the walk")
+		})
+	}
+}
+
+// ResponseCap must hold the largest answer either endpoint gives, or the
+// client would refuse a valid commit.
+func TestResponseCapHoldsEveryAnswer(t *testing.T) {
+	longest := ""
+	for _, code := range []ac.Refusal{ac.RefusalInsufficientAuthorization, ac.RefusalRecoveryKeyUnbound, ac.RefusalExpiryOutOfRange} {
+		if len(code) > len(longest) {
+			longest = string(code)
+		}
+	}
+	for name, b := range map[string][]byte{
+		"committed": ac.Committed{Result: make([]byte, 4096), ResultSig: make([]byte, 96),
+			DeviceResult: make([]byte, 1024), DeviceResultSig: make([]byte, 96)}.Encode(),
+		"device-committed": ac.DeviceCommitted{DeviceBundle: make([]byte, 8192)}.Encode(),
+		"refused":          ac.Refused{RequestID: uuid.NewString(), Code: longest}.Encode(),
+		"error":            ac.ErrorEnvelope{Code: string(ac.ErrorRequestConflict)}.Encode(),
+	} {
+		require.NotNil(t, b, "%s: the maximal message does not encode", name)
+		assert.LessOrEqual(t, len(b), ResponseCap, name)
+	}
+	// A field one byte over its maximum does not encode, so the messages
+	// above are the largest.
+	assert.Nil(t, ac.DeviceCommitted{DeviceBundle: make([]byte, 8193)}.Encode())
+}
+
+// maxSigner is a `signer` with every field at its largest.
+func maxSigner(t *testing.T, role string) ac.Signer {
+	t.Helper()
+	layouts := make([]string, 8)
+	for i := range layouts {
+		layouts[i] = fmt.Sprintf("layout/%09d", i)
+	}
+	return ac.Signer{RealmID: uuid.NewString(), ProductRootGen: ac.MaxSafeInt, DelegationSerial: ac.MaxSafeInt,
+		RestoreEpoch: ac.MaxSafeInt, Reconciled: 1, MaxCommitID: ac.MaxSafeInt, HeldCount: ac.MaxSafeInt, LegacySealed: 1,
+		PopulationDigest: make([]byte, 48), TickAgeS: ac.MaxSafeInt, CancelUnavailableMs: ac.MaxSafeInt,
+		ExtensionCapMs: ac.MaxSafeInt, NCancelMs: ac.MaxSafeInt, VMs: ac.MaxSafeInt, Role: role,
+		RSKDigest: make([]byte, 48), DiskReady: 1, ReplicationRequired: 1, ReplicationReady: 1, ArchiveOK: 1,
+		ClockSynced: 1, SubmitLayouts: layouts, Trust: make([]byte, ac.CapTrust)}
+}
+
+func TestSignerCapHoldsTheLargestSigner(t *testing.T) {
+	b := maxSigner(t, "standby").Encode()
+	require.NotNil(t, b, "the maximal signer does not encode")
+	assert.LessOrEqual(t, len(b), signerCap)
+	over := maxSigner(t, "standby")
+	over.Trust = make([]byte, ac.CapTrust+1)
+	assert.Nil(t, over.Encode(), "a trust field over CapTrust encodes, so the maximal signer above is not the largest")
+}
+
+func TestSignerReadsAnyNodeAndCachesOnlyALeader(t *testing.T) {
+	signer := func(role string) http.HandlerFunc {
+		s := maxSigner(t, role)
+		s.Trust = []byte("trust")
+		b := s.Encode()
+		require.NotNil(t, b)
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == signerPath {
+				_, _ = w.Write(b)
+				return
+			}
+			_, _ = w.Write(okBody)
+		}
+	}
+	t.Run("a standby answers and is not cached", func(t *testing.T) {
+		standby := newNode(t, signer("standby"))
+		other := newNode(t, signer("leader"))
+		c := newClient(t, []string{deadURL(t), standby.srv.URL, other.srv.URL}, standby, other)
+		s, err := c.Signer(ctx(t))
+		require.NoError(t, err)
+		assert.Equal(t, "standby", s.Role)
+		assert.Zero(t, c.leader.Load(), "a standby's answer does not move the leader cache")
+	})
+	t.Run("a leader answers and is cached", func(t *testing.T) {
+		leader := newNode(t, signer("leader"))
+		c := newClient(t, []string{deadURL(t), leader.srv.URL}, leader)
+		s, err := c.Signer(ctx(t))
+		require.NoError(t, err)
+		assert.Equal(t, "leader", s.Role)
+		assert.Equal(t, int64(1), c.leader.Load())
+		_, _, err = c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), leader.hits.Load())
+	})
+	t.Run("an error answer is an error naming its code", func(t *testing.T) {
+		n := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorStore)))
+		c := newClient(t, []string{n.srv.URL}, n)
+		_, err := c.Signer(ctx(t))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "answered 503 store")
+	})
+	t.Run("a body that is not a signer", func(t *testing.T) {
+		n := newNode(t, answer(http.StatusOK, okBody))
+		c := newClient(t, []string{n.srv.URL}, n)
+		_, err := c.Signer(ctx(t))
+		require.ErrorIs(t, err, ac.ErrMalformed)
+	})
+}
+
+// The registration lane has slots of its own: with every main slot held, a
+// registration still goes through, and a further main call waits for a slot
+// rather than opening a ninth connection.
+func TestTheRegistrationLaneIsNotStarvedByTheMainLane(t *testing.T) {
+	var inFlight atomic.Int64
+	held := make(chan struct{}, mainSlots)
+	release := make(chan struct{})
+	n := newNode(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == string(EndpointTransactions) {
+			inFlight.Add(1)
+			held <- struct{}{}
+			<-release
+		}
+		_, _ = w.Write(okBody)
+	})
+	// Unblock the handlers before the server's own cleanup waits on them,
+	// so a failure below fails the test instead of hanging it.
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	c := newClient(t, []string{n.srv.URL}, n)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, mainSlots)
+	for range mainSlots {
+		wg.Go(func() {
+			_, _, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+			errs <- err
+		})
+	}
+	for range mainSlots {
+		select {
+		case <-held:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the main lane did not fill")
+		}
+	}
+
+	// Every main slot is held: a registration still completes.
+	reg, cancelReg := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelReg()
+	status, _, err := c.Post(reg, LaneRegistration, EndpointDeviceTransactions, []byte("r"))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+
+	// A ninth main call waits for a slot and never reaches the node.
+	short, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, _, err = c.Post(short, LaneMain, EndpointTransactions, []byte("x"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, int64(mainSlots), inFlight.Load())
+
+	unblock()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+}
+
+func TestPostRefusesAnUnknownEndpointOrLane(t *testing.T) {
+	n := newNode(t, answer(http.StatusOK, okBody))
+	c := newClient(t, []string{n.srv.URL}, n)
+	_, _, err := c.Post(ctx(t), LaneMain, Endpoint("/v1/status"), []byte("x"))
+	require.ErrorIs(t, err, errEndpoint)
+	_, _, err = c.Post(ctx(t), Lane(0), EndpointTransactions, []byte("x"))
+	require.ErrorIs(t, err, errLane)
+	assert.Zero(t, n.conns.Load())
+}
+
+func TestNewRefusesWhatItCannotPin(t *testing.T) {
+	_, err := New(nil, p384(t), [][]byte{point(t, p384(t))})
+	require.Error(t, err)
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	_, err = New([]string{"https://a.test"}, p256, [][]byte{point(t, p384(t))})
+	require.Error(t, err, "a P-256 client key is minted")
+	_, err = New([]string{"https://a.test"}, p384(t), [][]byte{[]byte("not a point")})
+	require.Error(t, err)
+}
+
+// quiet keeps the cause and drops the address.
+func TestQuietDropsTheAddress(t *testing.T) {
+	addr := "127.0.0.1:" + strconv.Itoa(1)
+	err := quiet(fmt.Errorf("wrapped: %w", &net.OpError{Op: "dial", Net: "tcp",
+		Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}, Err: errors.New("connection refused")}))
+	assert.Equal(t, "dial: connection refused", err.Error())
+	assert.NotContains(t, err.Error(), addr)
+}

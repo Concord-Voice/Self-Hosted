@@ -377,7 +377,7 @@ type RouterDependencies struct {
 	DisableAdministratorOverrideCleanup bool
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
-	Store            media.ObjectStore
+	Store                media.ObjectStore
 	OpsMetricsReader     opsmetrics.Reader
 	PresenceHistory      *presencehistory.Service
 	SecurityEvents       securityevent.Emitter
