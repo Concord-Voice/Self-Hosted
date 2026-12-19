@@ -68,10 +68,27 @@ const (
 // holds the largest answer either Endpoint gives. signerCap holds the largest
 // `signer`: its trust field at CapTrust bytes, base64-encoded, plus CapAnchors
 // for the other fields, which together encode in well under 1 KiB.
+//
+// DeviceRequestCap is the device endpoint's smaller body cap: the authority
+// answers a larger `device-submit` with 413, which no retry can change, so
+// the client refuses one before it is stored or sent. The contract exports
+// no constant for it; a test pins it to the authority's own value.
 const (
-	RequestCap  = ac.CapSubmit
-	ResponseCap = ac.CapBundle
+	RequestCap       = ac.CapSubmit
+	DeviceRequestCap = 16 << 10
+	ResponseCap      = ac.CapBundle
 )
+
+// RequestCapFor is the largest body ep accepts, or 0 for an unknown endpoint.
+func RequestCapFor(ep Endpoint) int {
+	switch ep {
+	case EndpointTransactions:
+		return RequestCap
+	case EndpointDeviceTransactions:
+		return DeviceRequestCap
+	}
+	return 0
+}
 
 var signerCap = base64.StdEncoding.EncodedLen(ac.CapTrust) + ac.CapAnchors
 
@@ -166,7 +183,7 @@ func (c *Client) Post(ctx context.Context, ln Lane, ep Endpoint, body []byte) (s
 	if ep != EndpointTransactions && ep != EndpointDeviceTransactions {
 		return 0, nil, errEndpoint
 	}
-	if len(body) > RequestCap {
+	if len(body) > RequestCapFor(ep) {
 		return 0, nil, ErrRequestTooLarge
 	}
 	var l *lane

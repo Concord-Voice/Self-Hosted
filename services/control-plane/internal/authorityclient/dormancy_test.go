@@ -1,26 +1,37 @@
 package authorityclient
 
 import (
+	"bytes"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 const moduleInternal = "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/"
 
-// TestNothingInTheServerDependsOnTheClient pins that the client ships
-// dormant: neither the server binary nor the API layer reaches any
-// authorityclient package, directly or through another import. go list runs
-// from the module root, which `go env GOMOD` names.
-func TestNothingInTheServerDependsOnTheClient(t *testing.T) {
+// moduleRoot is the module's root directory, which `go env GOMOD` names.
+func moduleRoot(t *testing.T) string {
+	t.Helper()
 	gomod, err := exec.CommandContext(t.Context(), "go", "env", "GOMOD").Output()
 	require.NoError(t, err)
 	root := filepath.Dir(strings.TrimSpace(string(gomod)))
 	require.True(t, filepath.IsAbs(root), "go env GOMOD named no module")
+	return root
+}
+
+// TestNothingInTheServerDependsOnTheClient pins that the client ships
+// dormant: neither the server binary nor the API layer reaches any
+// authorityclient package, directly or through another import. go list runs
+// from the module root.
+func TestNothingInTheServerDependsOnTheClient(t *testing.T) {
+	root := moduleRoot(t)
 
 	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "./cmd/server", "./internal/api/...")
 	cmd.Dir = root
@@ -33,5 +44,45 @@ func TestNothingInTheServerDependsOnTheClient(t *testing.T) {
 	require.True(t, slices.Contains(deps, moduleInternal+"api"))
 	for _, dep := range deps {
 		require.False(t, strings.HasPrefix(dep, moduleInternal+"authorityclient"), "the server depends on %s", dep)
+	}
+}
+
+// outboxTable is the outbox's table, which migration 000245 creates.
+const outboxTable = "authority_outbox"
+
+// TestOnlyTheClientNamesTheOutboxTable pins that no Go source outside
+// internal/authorityclient names the outbox table, tests included: a reader
+// or writer anywhere else would bypass the outbox's write and delivery rules.
+// The migrations that create the table are SQL and are not walked. The walk
+// reads through an os.Root, so it cannot leave the module.
+func TestOnlyTheClientNamesTheOutboxTable(t *testing.T) {
+	root, err := os.OpenRoot(moduleRoot(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, root.Close()) })
+	fsys := root.FS()
+	var hits []string
+	err = fs.WalkDir(fsys, ".", func(path string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case d.IsDir() && path != "." && (strings.HasPrefix(d.Name(), ".") || d.Name() == "vendor"):
+			return fs.SkipDir
+		case d.IsDir() || !strings.HasSuffix(path, ".go"):
+			return nil
+		}
+		b, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return err
+		}
+		if bytes.Contains(b, []byte(outboxTable)) {
+			hits = append(hits, path)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	// Positive control: the walk read the outbox package itself.
+	require.Contains(t, hits, "internal/authorityclient/outbox/outbox.go", "the walk did not reach the outbox package")
+	for _, h := range hits {
+		assert.True(t, strings.HasPrefix(h, "internal/authorityclient/"), "%s names %s outside internal/authorityclient", h, outboxTable)
 	}
 }

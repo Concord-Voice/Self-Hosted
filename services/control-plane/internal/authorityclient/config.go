@@ -5,8 +5,9 @@
 // The client is off unless ACCOUNT_AUTHORITY_URLS is set. When it is set,
 // every other variable is required, and loading reads the realm's anchors and
 // trust file and the control plane's two keys, then refuses to start unless
-// the trust's current delegation lists the control plane's authorization key
-// (CAK) and pins its TLS key. A refusal names the variable, never its value.
+// the trust's current delegation is valid at load time, lists the control
+// plane's authorization key (CAK) and pins its TLS key. A refusal names the
+// variable, never its value.
 //
 // Nothing in the server imports this package yet; it ships dormant.
 package authorityclient
@@ -21,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/credfile"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
@@ -44,8 +46,8 @@ const (
 // maxURLs is how many authority nodes the list may name.
 const maxURLs = 3
 
-// Config is the loaded configuration. Its keys are unexported and are never
-// formatted: String and GoString print neither.
+// Config is the loaded configuration. It holds the TLS key unexported and
+// never formats it: String and GoString print no key.
 type Config struct {
 	// URLs are the authority nodes, each "https://host[:port]", in the
 	// order the client tries them.
@@ -62,12 +64,21 @@ type Config struct {
 	// signed, never filtered to what this build understands.
 	Delegation ac.Delegation
 
-	// cak signs the control plane's authorizations. It never leaves this
-	// package; the signing tree's internal cak package takes ownership of it
-	// when that tree lands.
-	cak *ecdsa.PrivateKey
+	// CredentialsDir is the directory that holds the control plane's keys.
+	// The CAK is not kept here: loading checks it against the current
+	// delegation, records its public point and clears it, and only the
+	// signing tree reads it again, under the same credential rules and only
+	// if it is still that key, so the private key is held nowhere outside
+	// that tree.
+	CredentialsDir string
+
 	// tlsKey is the control plane's TLS client key; only NewClient reads it.
 	tlsKey *ecdsa.PrivateKey
+	// cakPoint is the public point of the CAK the startup check found listed
+	// by the current delegation. loaded is set by LoadConfig alone, so a
+	// Config built field by field carries no verified CAK.
+	cakPoint []byte
+	loaded   bool
 }
 
 // String keeps the keys out of a formatted Config or *Config.
@@ -77,6 +88,18 @@ func (c Config) String() string {
 
 // GoString is String for %#v, which would otherwise print every field.
 func (c Config) GoString() string { return c.String() }
+
+// CAKPublicKey returns a copy of the 97-byte public point of the CAK that the
+// startup check verified against the then-current delegation, and true, for
+// a Config that LoadConfig returned. Any other Config returns nil and false.
+// The point is recorded at load, so a later change to Delegation does not
+// change which key the signing tree accepts.
+func (c *Config) CAKPublicKey() ([]byte, bool) {
+	if c == nil || !c.loaded || len(c.cakPoint) == 0 {
+		return nil, false
+	}
+	return slices.Clone(c.cakPoint), true
+}
 
 // NewClient builds the transport to the authority over the control plane's
 // TLS key and the current delegation's authority TLS points. It opens no
@@ -98,6 +121,12 @@ type env struct {
 // codec's own caps, the keys under its credential rule, and the result must
 // pass the startup checks. Credentials are read only on Linux.
 func LoadConfig(lookup func(string) (string, bool)) (*Config, error) {
+	return loadConfig(lookup, time.Now)
+}
+
+// loadConfig is LoadConfig with its clock injected; the delegation's window
+// is checked against now's reading when the inputs have been read.
+func loadConfig(lookup func(string) (string, bool), now func() time.Time) (*Config, error) {
 	e, enabled, err := readEnv(lookup)
 	if err != nil || !enabled {
 		return nil, err
@@ -114,11 +143,33 @@ func LoadConfig(lookup func(string) (string, bool)) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", EnvCredentialsDir, err)
 	}
+	// Loading needs the CAK only for its public point; on every way out its
+	// scalar is cleared and the key dropped.
+	defer dropKey(cak)
 	tlsKey, err := credfile.ReadKey(e.creds, credTLS)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", EnvCredentialsDir, err)
 	}
-	return build(e.urls, anchors, trust, cak, tlsKey)
+	cfg, err := build(e.urls, anchors, trust, cak, tlsKey, now())
+	if err != nil {
+		return nil, err
+	}
+	cfg.CredentialsDir = e.creds
+	cfg.loaded = true
+	return cfg, nil
+}
+
+// dropKey clears the private scalar of k, a key that loading needed only for
+// its public point. That is as far as Go allows: the words of k.D are zeroed
+// in place, but a copy the crypto packages made (a cached FIPS key, the
+// parse's intermediate buffers) stays until the collector reclaims it once
+// k is unreachable, and nothing here holds k after loading returns.
+func dropKey(k *ecdsa.PrivateKey) {
+	if k == nil || k.D == nil { //nolint:staticcheck // D is cleared, never read for its value
+		return
+	}
+	clear(k.D.Bits()) //nolint:staticcheck // D is cleared, never read for its value
+	k.D.SetInt64(0)   //nolint:staticcheck // D is cleared, never read for its value
 }
 
 // readEnv is LoadConfig's pure half: enabled is false when the URL list is
@@ -201,10 +252,10 @@ func parseURL(s string) (string, error) {
 
 // build is the startup checks over what LoadConfig read: the anchors start
 // the trust, the trust file must leave it unhalted with a current
-// delegation, and that delegation must list the CAK's public key and pin the
-// TLS key's SPKI (SHA-384, the form tlspin.Pin computes from a minted
-// certificate).
-func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey) (*Config, error) {
+// delegation, that delegation's window must hold now, and it must list the
+// CAK's public key and pin the TLS key's SPKI (SHA-384, the form tlspin.Pin
+// computes from a minted certificate).
+func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, now time.Time) (*Config, error) {
 	a, err := ac.DecodeAnchors(anchors)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", EnvAnchorsPath, err)
@@ -219,6 +270,9 @@ func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey) 
 	d, ok := tr.Current()
 	if !ok {
 		return nil, fmt.Errorf("%s: the trust holds no current delegation for the realm", EnvTrustPath)
+	}
+	if !validAt(d, now) {
+		return nil, fmt.Errorf("%s: the current delegation is not valid at load time", EnvTrustPath)
 	}
 	cakPoint, err := point(cak)
 	if err != nil {
@@ -239,7 +293,19 @@ func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey) 
 		return nil, fmt.Errorf("%s: credential %s is not pinned by the current delegation", EnvCredentialsDir, credTLS)
 	}
 	return &Config{URLs: slices.Clone(urls), RealmID: a.RealmID, Trust: tr, Delegation: cloneDelegation(d),
-		cak: cak, tlsKey: tlsKey}, nil
+		tlsKey: tlsKey, cakPoint: cakPoint}, nil
+}
+
+// validAt is the authority's own window rule: not_before_ms <= now <
+// not_after_ms, in Unix milliseconds. A time before 1970 is outside every
+// window.
+func validAt(d ac.Delegation, now time.Time) bool {
+	ms := now.UnixMilli()
+	if ms < 0 {
+		return false
+	}
+	n := uint64(ms)
+	return d.NotBeforeMs <= n && n < d.NotAfterMs
 }
 
 // point is k's 97-byte uncompressed public point.

@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/store"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 )
@@ -239,6 +240,22 @@ func TestAnOversizeRequestIsRefusedBeforeAnyIO(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, int64(1), n.hits.Load())
+}
+
+func TestAnOversizeDeviceRequestIsRefusedBeforeAnyIO(t *testing.T) {
+	require.Equal(t, store.BodyCapDevice, DeviceRequestCap, "the device cap must equal the authority's")
+	require.Less(t, DeviceRequestCap, RequestCap)
+	n := newNode(t, answer(http.StatusOK, okBody))
+	c := newClient(t, []string{n.srv.URL}, n)
+	_, _, err := c.Post(ctx(t), LaneMain, EndpointDeviceTransactions, make([]byte, DeviceRequestCap+1))
+	require.ErrorIs(t, err, ErrRequestTooLarge)
+	assert.Zero(t, n.conns.Load(), "no connection was opened")
+
+	// Control: a device body exactly at its cap is sent.
+	status, _, err := c.Post(ctx(t), LaneMain, EndpointDeviceTransactions, make([]byte, DeviceRequestCap))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Zero(t, RequestCapFor("/v1/signer"))
 }
 
 func TestAnOversizeResponseIsRefused(t *testing.T) {
