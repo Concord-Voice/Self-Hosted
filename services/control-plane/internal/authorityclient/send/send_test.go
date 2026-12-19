@@ -479,6 +479,12 @@ func TestPostRefusesAnUnknownEndpointOrLane(t *testing.T) {
 func TestNewRefusesWhatItCannotPin(t *testing.T) {
 	_, err := New(nil, p384(t), [][]byte{point(t, p384(t))})
 	require.Error(t, err)
+	// WalkTimeout assumes at most MaxNodes nodes.
+	four := []string{"https://a.test", "https://b.test", "https://c.test", "https://d.test"}
+	_, err = New(four, p384(t), [][]byte{point(t, p384(t))})
+	require.ErrorContains(t, err, "need 1 to 3 authority URLs")
+	_, err = New(four[:MaxNodes], p384(t), [][]byte{point(t, p384(t))})
+	require.NoError(t, err)
 	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	_, err = New([]string{"https://a.test"}, p256, [][]byte{point(t, p384(t))})

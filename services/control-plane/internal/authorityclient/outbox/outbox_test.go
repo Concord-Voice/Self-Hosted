@@ -245,6 +245,7 @@ func TestNewWorkerRefusesAMissingDependency(t *testing.T) {
 	w, err := NewWorker(db, p, sec, onErr)
 	require.NoError(t, err)
 	assert.Equal(t, requestTimeout, w.timeout)
+	assert.Greater(t, requestTimeout, send.WalkTimeout, "a send must outlast a walk past every hung node")
 	assert.Less(t, requestTimeout, leaseDuration, "a send must end before its lease does")
 }
 

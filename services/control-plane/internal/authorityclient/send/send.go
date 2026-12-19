@@ -69,6 +69,15 @@ const (
 	registrationSlot = 2
 )
 
+const (
+	// MaxNodes is how many authority URLs a Client takes.
+	MaxNodes = 3
+	// WalkTimeout is the longest one call's walk takes when every node uses
+	// its whole attempt. A caller deadline shorter than this can end the walk
+	// at a node that never answers, before it reaches a healthy one.
+	WalkTimeout = MaxNodes * attemptTimeout
+)
+
 // The body caps, all the contract's. RequestCap is a `submit`'s cap, the
 // largest body either Endpoint takes. ResponseCap is a `bundle`'s cap, which
 // holds the largest answer either Endpoint gives. signerCap holds the largest
@@ -138,8 +147,8 @@ type Client struct {
 // cpTLSKey with the ClientAuth EKU, and the authority must present a leaf
 // whose key is one of authorityPoints. New opens no connection.
 func New(urls []string, cpTLSKey *ecdsa.PrivateKey, authorityPoints [][]byte) (*Client, error) {
-	if len(urls) == 0 {
-		return nil, errors.New("send: no authority URL")
+	if len(urls) == 0 || len(urls) > MaxNodes {
+		return nil, fmt.Errorf("send: need 1 to %d authority URLs", MaxNodes)
 	}
 	cert, err := tlspin.Mint(cpTLSKey, x509.ExtKeyUsageClientAuth)
 	if err != nil {

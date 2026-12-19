@@ -2,10 +2,11 @@ package outbox
 
 import (
 	"context"
+	crand "crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"math/big"
 	"net/http"
 	"time"
 
@@ -14,15 +15,18 @@ import (
 )
 
 // requestTimeout is the deadline on one send, the whole leader walk
-// included. send sets none of its own. Ten seconds is twice the authority's
-// TLS handshake bound plus room for its store, and a third of the lease, so a
-// send ends well before another sender may claim the row.
-const requestTimeout = 10 * time.Second
+// included. It covers send.WalkTimeout, so a node that accepts a connection
+// and never answers costs one attempt and the walk still reaches every other
+// node, plus room for the wait on a lane slot.
+const requestTimeout = send.WalkTimeout + 2*time.Second
 
 const (
 	// leaseDuration is how long a claim keeps other senders off a row. It
 	// covers one send at requestTimeout and the record after it.
-	leaseDuration = 30 * time.Second
+	leaseDuration = 60 * time.Second
+	// claimTimeout bounds the claim statement. SKIP LOCKED passes over row
+	// locks, but not a wait on a table lock or a pool connection.
+	claimTimeout = 10 * time.Second
 	// backoffBase and backoffCap bound a pending row's retry delay: the
 	// ceiling doubles from backoffBase with each attempt up to backoffCap,
 	// and the delay is drawn uniformly from zero to the ceiling.
@@ -85,7 +89,7 @@ func NewWorker(db *sql.DB, p Poster, onSecurityEvent func(Key, State), onError f
 	return &Worker{
 		db: db, poster: p, onSecurityEvent: onSecurityEvent, onError: onError,
 		now:     time.Now,
-		randN:   rand.Int64N, //nolint:gosec // retry jitter, not a secret
+		randN:   cryptoInt64N,
 		timeout: requestTimeout,
 	}, nil
 }
@@ -157,10 +161,14 @@ type claim struct {
 
 // claimDue leases the earliest due pending row that no other sender holds,
 // or returns nil. It is one statement, so its transaction is as short as it
-// can be; SKIP LOCKED passes over a row another claim is taking.
+// can be; SKIP LOCKED passes over a row another claim is taking, and
+// claimTimeout bounds the waits it does not cover. presencehook's pooled-lock
+// guard pins this function's exact source: change it only with that guard.
 func (w *Worker) claimDue(ctx context.Context) (*claim, error) {
+	cctx, cancel := context.WithTimeout(ctx, claimTimeout)
+	defer cancel()
 	now := w.now()
-	return scanClaim(w.db.QueryRowContext(ctx, `UPDATE authority_outbox o
+	return scanClaim(w.db.QueryRowContext(cctx, `UPDATE authority_outbox o
 		SET claimed_until = $2, attempts = o.attempts + 1
 		FROM (SELECT account_id, request_id FROM authority_outbox
 			WHERE state = 'pending' AND next_attempt_at <= $1
@@ -404,4 +412,15 @@ func backoff(attempts int, randN func(n int64) int64) time.Duration {
 	}
 	ceiling = min(ceiling, backoffCap)
 	return time.Duration(randN(int64(ceiling) + 1))
+}
+
+// cryptoInt64N is uniform in [0, n). The jitter needs no secrecy; crypto/rand
+// keeps math/rand out of the package. crypto/rand.Reader does not fail on the
+// supported platforms; if it ever did, the longest delay is the safe answer.
+func cryptoInt64N(n int64) int64 {
+	v, err := crand.Int(crand.Reader, big.NewInt(n))
+	if err != nil {
+		return n - 1
+	}
+	return v.Int64()
 }

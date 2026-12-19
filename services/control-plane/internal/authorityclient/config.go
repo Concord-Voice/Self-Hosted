@@ -43,9 +43,6 @@ const (
 	credTLS = "tls-key"
 )
 
-// maxURLs is how many authority nodes the list may name.
-const maxURLs = 3
-
 // Config is the loaded configuration. It holds the TLS key unexported and
 // never formats it: String and GoString print no key.
 type Config struct {
@@ -199,13 +196,13 @@ func readEnv(lookup func(string) (string, bool)) (e env, enabled bool, err error
 	return e, true, nil
 }
 
-// parseURLs reads 1 to maxURLs comma-separated URLs. Each must be exactly
+// parseURLs reads 1 to send.MaxNodes comma-separated URLs. Each must be exactly
 // "https://host" or "https://host:port" with an optional "/", and no two may
 // be the same. A refusal names the element's position, never its text.
 func parseURLs(raw string) ([]string, error) {
 	parts := strings.Split(raw, ",")
-	if raw == "" || len(parts) > maxURLs {
-		return nil, fmt.Errorf("must list 1 to %d URLs", maxURLs)
+	if raw == "" || len(parts) > send.MaxNodes {
+		return nil, fmt.Errorf("must list 1 to %d URLs", send.MaxNodes)
 	}
 	out := make([]string, 0, len(parts))
 	for i, p := range parts {

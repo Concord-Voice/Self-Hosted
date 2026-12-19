@@ -56,7 +56,15 @@ const outboxTable = "authority_outbox"
 // or writer anywhere else would bypass the outbox's write and delivery rules.
 // The migrations that create the table are SQL and are not walked. The walk
 // reads through an os.Root, so it cannot leave the module.
+//
+// sourcePins are the one exception: files that hold a copy of the claim's
+// source text to pin it, and run no query.
 func TestOnlyTheClientNamesTheOutboxTable(t *testing.T) {
+	sourcePins := []string{
+		// The pooled-lock guard pins the worker's claim, which takes a row lock
+		// on the pool; it parses the copy and never executes it.
+		"internal/presencehook/invariant_guards_test.go",
+	}
 	root, err := os.OpenRoot(moduleRoot(t))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, root.Close()) })
@@ -83,7 +91,13 @@ func TestOnlyTheClientNamesTheOutboxTable(t *testing.T) {
 	require.NoError(t, err)
 	// Positive control: the walk read the outbox package itself.
 	require.Contains(t, hits, "internal/authorityclient/outbox/outbox.go", "the walk did not reach the outbox package")
+	for _, p := range sourcePins {
+		require.Contains(t, hits, p, "%s no longer pins the claim; drop it from sourcePins", p)
+	}
 	for _, h := range hits {
+		if slices.Contains(sourcePins, h) {
+			continue
+		}
 		assert.True(t, strings.HasPrefix(h, "internal/authorityclient/"), "%s names %s outside internal/authorityclient", h, outboxTable)
 	}
 }
