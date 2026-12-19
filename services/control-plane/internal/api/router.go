@@ -1522,6 +1522,7 @@ func NewRouter(
 	startBillingWorkers(lifecycleCtx, billingSvc)
 	if billingSvc != nil {
 		accountService.SetErasedSeatNotifier(erasedSeatNotifier(billingSvc))
+		accountService.SetErasedBoostSlotNotifier(erasedBoostSlotNotifier(billingSvc))
 		friendsHandler.SetSeatPairNotifier(billingSvc.OnPairChanged)
 	}
 	// Account erasure jobs the request could not finish (migration 000235).
@@ -1995,6 +1996,8 @@ func NewRouter(
 				protected.POST("/billing/seat/leave", seatLimit, billingSvc.SeatLeave)
 				protected.POST("/billing/seat-invites/:id/accept", seatLimit, billingSvc.SeatAccept)
 				protected.POST("/billing/seat-invites/:id/decline", seatLimit, billingSvc.SeatDecline)
+				protected.PUT("/billing/boost-slot/server", seatLimit, billingSvc.AssignBoostSlotServer)
+				protected.DELETE("/billing/boost-slot/server", seatLimit, billingSvc.RevokeBoostSlotServer)
 				protected.POST("/billing/plan-change",
 					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
 					billingSvc.PlanChange,

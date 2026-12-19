@@ -3,6 +3,8 @@ package vanityinvite
 import (
 	"embed"
 	"strings"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/contentfilter"
 )
 
 //go:embed wordlists/severe_roots.txt wordlists/profanity_exact.txt
@@ -107,16 +109,7 @@ func loadWordList(path string) []string {
 	if err != nil {
 		panic("vanityinvite: missing embedded wordlist " + path + ": " + err.Error())
 	}
-	lines := strings.Split(string(raw), "\n")
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		w := strings.TrimSpace(line)
-		if w == "" || strings.HasPrefix(w, "#") {
-			continue
-		}
-		out = append(out, w)
-	}
-	return out
+	return contentfilter.ParseWordList(raw)
 }
 
 func isReservedOrSquatting(slug string) bool {
@@ -212,40 +205,17 @@ func matchesSevereTier(segments []string, compact string) bool {
 }
 
 func maskBenignSubstrings(s string) string {
-	for _, benign := range foldedBenignMaskWords {
-		if strings.Contains(s, benign) {
-			s = strings.ReplaceAll(s, benign, "-")
-		}
-	}
-	return s
+	return contentfilter.MaskSubstrings(s, foldedBenignMaskWords)
 }
 
 func scanSevereForm(s string) bool {
-	for _, root := range severeRoots {
-		if strings.Contains(s, root) {
-			return true
-		}
-	}
-	return false
+	return contentfilter.ContainsAnySubstring(s, severeRoots)
 }
 
 func scanCollapsedSevereForm(s string) bool {
-	for root := range collapsedSevereRoots {
-		if strings.Contains(s, root) {
-			return true
-		}
-	}
-	return false
+	return contentfilter.ContainsAnyMapKey(s, collapsedSevereRoots)
 }
 
 func segmentMatchesSevereProximity(seg string) bool {
-	if len(seg) < 4 {
-		return false
-	}
-	for _, root := range severeProximityRoots {
-		if damerauLevenshteinWithin1(seg, root) {
-			return true
-		}
-	}
-	return false
+	return contentfilter.MatchesProximityWithin1(seg, severeProximityRoots, 4)
 }

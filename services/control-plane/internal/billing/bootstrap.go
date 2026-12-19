@@ -88,27 +88,47 @@ type catalogProduct struct {
 type catalogPrice struct {
 	lookupKey  string
 	plan       string
-	unitAmount int64 // USD cents
+	productKey string // defaults to plan when empty
+	unitAmount int64  // USD cents
 	interval   stripe.PriceRecurringInterval
 }
 
-// catalogProducts and catalogPrices are the catalog (spec §6), in
-// provisioning order. The Portal lists products and prices in this order.
+func (o catalogPrice) product() string {
+	if o.productKey != "" {
+		return o.productKey
+	}
+	return o.plan
+}
+
+// catalogProducts and catalogPrices are the catalog, in provisioning order.
 var catalogProducts = []catalogProduct{
 	{plan: PlanSupersonic, name: "Supersonic"},
+	{plan: ProductHypersonic, name: "Hypersonic"},
 	{plan: PlanWing, name: "Wing"},
 	{plan: PlanMach1, name: "Mach 1"},
 	{plan: PlanMach2, name: "Mach 2"},
 	{plan: PlanMach3, name: "Mach 3"},
 }
 
-// personalCatalogPrices are the 4 personal SKUs sold on GET /billing/plans
-// and POST /billing/checkout-session.
+// personalCatalogPrices are the personal and bundled SKUs sold on
+// GET /billing/plans and POST /billing/checkout-session.
 var personalCatalogPrices = []catalogPrice{
 	{lookupKey: LookupKeySupersonicMonthly, plan: PlanSupersonic, unitAmount: 899, interval: stripe.PriceRecurringIntervalMonth},
 	{lookupKey: LookupKeySupersonicYearly, plan: PlanSupersonic, unitAmount: 9889, interval: stripe.PriceRecurringIntervalYear},
 	{lookupKey: LookupKeyWingMonthly, plan: PlanWing, unitAmount: 1499, interval: stripe.PriceRecurringIntervalMonth},
 	{lookupKey: LookupKeyWingYearly, plan: PlanWing, unitAmount: 16489, interval: stripe.PriceRecurringIntervalYear},
+	{lookupKey: LookupKeyHypersonicMach1Monthly, plan: PlanHypersonicMach1, productKey: ProductHypersonic, unitAmount: 1199, interval: stripe.PriceRecurringIntervalMonth},
+	{lookupKey: LookupKeyHypersonicMach1Yearly, plan: PlanHypersonicMach1, productKey: ProductHypersonic, unitAmount: 13189, interval: stripe.PriceRecurringIntervalYear},
+	{lookupKey: LookupKeyHypersonicMach2Monthly, plan: PlanHypersonicMach2, productKey: ProductHypersonic, unitAmount: 2199, interval: stripe.PriceRecurringIntervalMonth},
+	{lookupKey: LookupKeyHypersonicMach2Yearly, plan: PlanHypersonicMach2, productKey: ProductHypersonic, unitAmount: 24189, interval: stripe.PriceRecurringIntervalYear},
+	{lookupKey: LookupKeyHypersonicMach3Monthly, plan: PlanHypersonicMach3, productKey: ProductHypersonic, unitAmount: 4199, interval: stripe.PriceRecurringIntervalMonth},
+	{lookupKey: LookupKeyHypersonicMach3Yearly, plan: PlanHypersonicMach3, productKey: ProductHypersonic, unitAmount: 46189, interval: stripe.PriceRecurringIntervalYear},
+	{lookupKey: LookupKeyWingMach1Monthly, plan: PlanWingMach1, productKey: PlanWing, unitAmount: 1998, interval: stripe.PriceRecurringIntervalMonth},
+	{lookupKey: LookupKeyWingMach1Yearly, plan: PlanWingMach1, productKey: PlanWing, unitAmount: 21978, interval: stripe.PriceRecurringIntervalYear},
+	{lookupKey: LookupKeyWingMach2Monthly, plan: PlanWingMach2, productKey: PlanWing, unitAmount: 2998, interval: stripe.PriceRecurringIntervalMonth},
+	{lookupKey: LookupKeyWingMach2Yearly, plan: PlanWingMach2, productKey: PlanWing, unitAmount: 32978, interval: stripe.PriceRecurringIntervalYear},
+	{lookupKey: LookupKeyWingMach3Monthly, plan: PlanWingMach3, productKey: PlanWing, unitAmount: 4998, interval: stripe.PriceRecurringIntervalMonth},
+	{lookupKey: LookupKeyWingMach3Yearly, plan: PlanWingMach3, productKey: PlanWing, unitAmount: 54978, interval: stripe.PriceRecurringIntervalYear},
 }
 
 // catalogPrices combines personal and server-boost SKUs for Bootstrap.
@@ -139,9 +159,9 @@ type bootstrapRun struct {
 	report *BootstrapReport
 }
 
-// Bootstrap provisions the Stripe catalog of spec §6 idempotently: products
-// Supersonic, Wing, and Mach 1–3, the ten prices, the founders-50 coupon and the
-// Customer Portal configuration marked concord_portal=v1.
+// Bootstrap provisions the Stripe catalog idempotently: products Supersonic,
+// Hypersonic, Wing, and Mach 1–3, the 22 catalog prices, the founders-50 coupon,
+// and the Customer Portal configuration marked concord_portal=v1.
 //
 // It reads everything first and checks every existing object against the
 // catalog. Any ErrCatalogConflict stops the run before its first write. It
@@ -216,12 +236,13 @@ func findProducts(ctx context.Context, c *stripe.Client) (map[string]*stripe.Pro
 	return found, nil
 }
 
-// findPrices looks the ten catalog prices up by lookup_key. Stripe lists active prices
-// only unless active is set (products and Portal configurations list both
-// states), so it lists twice, once with active=true and once with active=false,
-// and merges: an archived price must reach validate, or the bootstrap would
-// treat its lookup_key as free and try to create a second price. A lookup_key
-// that appears more than once across the two lists is a conflict.
+// stripeLookupKeyBatchLimit is Stripe's maximum lookup_keys count per
+// GET /v1/prices request.
+const stripeLookupKeyBatchLimit = 10
+
+// findPrices looks the catalog prices up by lookup_key, chunked into batches
+// of at most 10 keys. Stripe lists active prices only unless active is set, so
+// it lists twice (active=true and active=false) and merges.
 func findPrices(ctx context.Context, c *stripe.Client) (map[string]*stripe.Price, error) {
 	keys := make([]string, 0, len(catalogPrices))
 	for _, want := range catalogPrices {
@@ -229,16 +250,23 @@ func findPrices(ctx context.Context, c *stripe.Client) (map[string]*stripe.Price
 	}
 	found := make(map[string]*stripe.Price, len(catalogPrices))
 	for _, active := range []bool{true, false} {
-		params := &stripe.PriceListParams{Active: stripe.Bool(active), LookupKeys: stripe.StringSlice(keys)}
-		for p, err := range c.V1Prices.List(ctx, params).All(ctx) {
-			if err != nil {
-				return nil, fmt.Errorf("billing: bootstrap: list prices: %w", err)
+		for start := 0; start < len(keys); start += stripeLookupKeyBatchLimit {
+			end := min(start+stripeLookupKeyBatchLimit, len(keys))
+			params := &stripe.PriceListParams{
+				Active:     stripe.Bool(active),
+				LookupKeys: stripe.StringSlice(keys[start:end]),
 			}
-			if prev, dup := found[p.LookupKey]; dup {
-				return nil, fmt.Errorf("%w: prices %s and %s both carry lookup_key %s",
-					ErrCatalogConflict, prev.ID, p.ID, p.LookupKey)
+			params.Limit = stripe.Int64(100)
+			for p, err := range c.V1Prices.List(ctx, params).All(ctx) {
+				if err != nil {
+					return nil, fmt.Errorf("billing: bootstrap: list prices: %w", err)
+				}
+				if prev, dup := found[p.LookupKey]; dup {
+					return nil, fmt.Errorf("%w: prices %s and %s both carry lookup_key %s",
+						ErrCatalogConflict, prev.ID, p.ID, p.LookupKey)
+				}
+				found[p.LookupKey] = p
 			}
-			found[p.LookupKey] = p
 		}
 	}
 	return found, nil
@@ -296,7 +324,7 @@ func (s *catalogState) validate() error {
 		if p == nil {
 			continue
 		}
-		if field := priceMismatch(p, want, s.productID(want.plan)); field != "" {
+		if field := priceMismatch(p, want, s.productID(want.product())); field != "" {
 			return conflict(KindPrice, p.ID, field)
 		}
 	}
@@ -431,7 +459,7 @@ func (r *bootstrapRun) ensurePrices(ctx context.Context) error {
 			r.record(KindPrice, want.lookupKey, "", ActionCreate)
 			continue
 		}
-		p, err := r.c.V1Prices.Create(ctx, newPriceParams(want, r.state.productID(want.plan)))
+		p, err := r.c.V1Prices.Create(ctx, newPriceParams(want, r.state.productID(want.product())))
 		if err != nil {
 			return fmt.Errorf("billing: bootstrap: create price %s: %w", want.lookupKey, err)
 		}

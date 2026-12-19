@@ -1,4 +1,4 @@
--- 000245_authority_outbox.up.sql
+-- 000250_authority_outbox.up.sql
 -- Outbox of signed requests to the account authority. Each request is signed
 -- once, stored here, and then sent from the stored bytes, so every retry is
 -- byte-identical and the authority never receives bytes that are not already

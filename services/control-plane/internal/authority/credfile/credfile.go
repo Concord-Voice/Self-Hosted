@@ -106,6 +106,11 @@ var (
 // (O_NONBLOCK): a plain open(2) of a FIFO waits for a writer before any
 // check runs, and serve would hang before READY=1 (S4). O_NOCTTY keeps a
 // terminal from becoming serve's controlling one. Errors carry no path.
+//
+// OpenJudged applies only the opener's half of the rules: the caller must
+// still judge the open file (FileRule and ACLOnlyOwner for a private file).
+// Only the account authority's passfile check calls it from outside this
+// package, and a test keeps it that way; a key is read only by ReadKey.
 func OpenJudged(dir, name string, euid uint32) (*os.File, fs.FileInfo, error) {
 	root, err := openDir(dir, euid)
 	if err != nil {

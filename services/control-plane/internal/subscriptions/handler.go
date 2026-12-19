@@ -53,10 +53,11 @@ type StatusDTO struct {
 	CurrentPeriodEnd *string     `json:"current_period_end,omitempty"`
 	Billing          string      `json:"billing"`
 	TrialAvailable   bool        `json:"trial_available"`
-	Stripe           *StripeDTO  `json:"stripe,omitempty"`
-	Code             *CodeDTO    `json:"code,omitempty"`
-	Seat             *SeatDTO    `json:"seat,omitempty"`    // PR-5
-	Invites          []InviteDTO `json:"invites,omitempty"` // PR-5
+	Stripe           *StripeDTO    `json:"stripe,omitempty"`
+	Code             *CodeDTO      `json:"code,omitempty"`
+	Seat             *SeatDTO      `json:"seat,omitempty"`       // PR-5
+	Invites          []InviteDTO   `json:"invites,omitempty"`    // PR-5
+	BoostSlot        *BoostSlotDTO `json:"boost_slot,omitempty"` // bundled Mach boost slot
 }
 
 // StripeDTO describes the user's live Stripe-sourced row.
@@ -274,8 +275,12 @@ func (h *Handler) GetMe(c *gin.Context) {
 
 	live, err := h.readLiveRows(c.Request.Context(), userID)
 	var seats seatRead
+	var boostSlot *BoostSlotDTO
 	if err == nil {
 		seats, err = h.readSeats(c.Request.Context(), userID, hasStripeRow(live))
+	}
+	if err == nil {
+		boostSlot, err = h.readBoostSlot(c.Request.Context(), userID)
 	}
 	if err != nil {
 		// Report unavailability without confirming a tier. The user id passes
@@ -291,6 +296,7 @@ func (h *Handler) GetMe(c *gin.Context) {
 	}
 	status := h.buildStatus(live, seats)
 	status.TrialAvailable = trialAvailable
+	status.BoostSlot = boostSlot
 	c.JSON(http.StatusOK, status)
 }
 
