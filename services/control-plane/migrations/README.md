@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000249)
+## Existing Migrations (000001–000254)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -359,6 +359,11 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 | 000247 | bundle_boost_slots_and_server_subs | Creates `bundle_boost_slots` and `bundle_boost_slot_requests`, widens `server_subscriptions.source` (`stripe`, `code`, `bundle_slot`, `afterburner`), and adds `server_subscriptions.bundle_slot_id` (`ON DELETE CASCADE`) with `NOT VALID` `server_subscriptions_bundle_slot_check`. Guarded down refuses while boost-slot rows exist. |
 | 000248 | validate_server_subs_bundle_slot | Validates `server_subscriptions_source_check`, `server_subscriptions_bundle_slot_check`, and `server_subscriptions_bundle_slot_id_fkey` in a separate transaction. Down is a no-op (`000247` down drops the column and restores the original source CHECK constraint). |
 | 000249 | idx_server_subs_live_bundle_slot | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` partial unique index `idx_server_subscriptions_live_bundle_slot` on `server_subscriptions (bundle_slot_id)` where `bundle_slot_id IS NOT NULL` and status is live. Down drops the index concurrently. |
+| 000250 | squadron_seats_lifecycle | Adds `subscription_seats.leaving_at`, widens `subscription_seats` state (`leaving`) and `end_reason` (`capacity_reduced`) CHECK constraints (`NOT VALID`), and creates `user_conversion_graces` (with no Captain FK) plus `idx_user_conversion_graces_live`. Guarded down refuses while leaving/capacity_reduced seats or live grace rows exist. |
+| 000251 | validate_drop_wing_open_seat_idx | Validates `subscription_seats` constraints from `000250` and drops `idx_subscription_seats_open_per_subscription` and `idx_subscription_seats_active_holder`. Guarded down refuses while multi-seat subscriptions or leaving seats exist. |
+| 000252 | idx_subscription_seats_open_holder | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` on `subscription_seats (subscription_id, holder_user_id)` where `state IN ('pending', 'active', 'leaving')`. Down drops the index concurrently. |
+| 000253 | idx_subscription_seats_active_leaving | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` on `subscription_seats (holder_user_id)` where `state IN ('active', 'leaving')`. Down drops the index concurrently. |
+| 000254 | idx_subscription_seats_holder_activated | One-statement `CREATE INDEX CONCURRENTLY` on `subscription_seats (holder_user_id, activated_at DESC)` where `activated_at IS NOT NULL`. Down drops the index concurrently. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

@@ -193,26 +193,27 @@ func TestRunMain_DryRunAgainstStub(t *testing.T) {
 
 	require.Equal(t, 0, code, "stderr: %s", stderr)
 	requests, writes := stub.counts()
-	assert.Equal(t, 9, requests, "products, 3 active price batches, 3 archived price batches, coupon and portal configurations are read once each")
+	assert.Equal(t, 11, requests, "products, 4 active price batches, 4 archived price batches, coupon and portal configurations are read once each")
 	assert.Zero(t, writes, "a dry run must not write")
 	stub.mu.Lock()
 	assert.Equal(t, []string{
 		"Bearer sk_test_fake", "Bearer sk_test_fake", "Bearer sk_test_fake",
 		"Bearer sk_test_fake", "Bearer sk_test_fake", "Bearer sk_test_fake",
 		"Bearer sk_test_fake", "Bearer sk_test_fake", "Bearer sk_test_fake",
+		"Bearer sk_test_fake", "Bearer sk_test_fake",
 	}, stub.authHeaders)
 	stub.mu.Unlock()
 
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
-	require.Len(t, lines, 31)
+	require.Len(t, lines, 52)
 	assert.Equal(t, []string{"would-create", "product", "supersonic"}, strings.Fields(lines[0]))
 	assert.Equal(t, []string{"would-create", "product", "hypersonic"}, strings.Fields(lines[1]))
-	assert.Equal(t, []string{"would-create", "product", "mach3"}, strings.Fields(lines[5]))
-	assert.Equal(t, []string{"would-create", "price", "wing_yearly"}, strings.Fields(lines[9]))
-	assert.Equal(t, []string{"would-create", "price", "mach3_yearly"}, strings.Fields(lines[27]))
-	assert.Equal(t, []string{"would-create", "coupon", "founders-50"}, strings.Fields(lines[28]))
-	assert.Equal(t, []string{"would-create", "portal_configuration", "v1"}, strings.Fields(lines[29]))
-	assert.Equal(t, "mode=test dry_run=true create=30 update=0 unchanged=0", lines[30])
+	assert.Equal(t, []string{"would-create", "product", "mach3"}, strings.Fields(lines[8]))
+	assert.Equal(t, []string{"would-create", "price", "wing_yearly"}, strings.Fields(lines[12]))
+	assert.Equal(t, []string{"would-create", "price", "mach3_yearly"}, strings.Fields(lines[48]))
+	assert.Equal(t, []string{"would-create", "coupon", "founders-50"}, strings.Fields(lines[49]))
+	assert.Equal(t, []string{"would-create", "portal_configuration", "v1"}, strings.Fields(lines[50]))
+	assert.Equal(t, "mode=test dry_run=true create=51 update=0 unchanged=0", lines[51])
 	assert.Empty(t, stderr)
 	assert.NotContains(t, stdout+stderr, fakeTestKey)
 }

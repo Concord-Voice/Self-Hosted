@@ -13,6 +13,8 @@ package subscriptions
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -47,17 +49,25 @@ const sourceStripe = "stripe"
 // CurrentPeriodEnd describe the row that enforcement honors (see getMeQuery);
 // Stripe and Code describe the first live row of each source.
 type StatusDTO struct {
-	Tier             string      `json:"tier"`
-	Status           string      `json:"status"`
-	Source           string      `json:"source,omitempty"`
-	CurrentPeriodEnd *string     `json:"current_period_end,omitempty"`
-	Billing          string      `json:"billing"`
-	TrialAvailable   bool        `json:"trial_available"`
+	Tier             string        `json:"tier"`
+	Status           string        `json:"status"`
+	Source           string        `json:"source,omitempty"`
+	CurrentPeriodEnd *string       `json:"current_period_end,omitempty"`
+	Billing          string        `json:"billing"`
+	TrialAvailable   bool          `json:"trial_available"`
 	Stripe           *StripeDTO    `json:"stripe,omitempty"`
 	Code             *CodeDTO      `json:"code,omitempty"`
 	Seat             *SeatDTO      `json:"seat,omitempty"`       // PR-5
+	Seats            []SeatDTO     `json:"seats,omitempty"`      // Squadron multi-seat roster
 	Invites          []InviteDTO   `json:"invites,omitempty"`    // PR-5
 	BoostSlot        *BoostSlotDTO `json:"boost_slot,omitempty"` // bundled Mach boost slot
+	Grace            *GraceDTO     `json:"grace,omitempty"`
+}
+
+// GraceDTO describes an active post-Squadron conversion grace window.
+type GraceDTO struct {
+	SourcePlan string `json:"source_plan"`
+	GraceUntil string `json:"grace_until"`
 }
 
 // StripeDTO describes the user's live Stripe-sourced row.
@@ -206,11 +216,25 @@ func (r *liveRow) stripeDTO() *StripeDTO {
 // into the response: the first row fills the legacy fields, the first Stripe
 // row the stripe object and the first code row the code object. No rows and no
 // seat yields the free default; the seat and invites are attached either way.
-func (h *Handler) buildStatus(rows []liveRow, seats seatRead) StatusDTO {
+func (h *Handler) buildStatus(rows []liveRow, seats seatRead, grace *GraceDTO) StatusDTO {
 	live := withSeatRow(rows, seats.member)
 	if len(live) == 0 {
+		if grace != nil {
+			until := grace.GraceUntil
+			return StatusDTO{
+				Tier:             entitlements.TierPremium,
+				Status:           "grace",
+				Source:           "grace",
+				CurrentPeriodEnd: &until,
+				Billing:          h.billing,
+				Seat:             seats.seat,
+				Seats:            seats.seats,
+				Invites:          seats.invites,
+				Grace:            grace,
+			}
+		}
 		dto := h.freeDefault()
-		dto.Seat, dto.Invites = seats.seat, seats.invites
+		dto.Seat, dto.Seats, dto.Invites = seats.seat, seats.seats, seats.invites
 		return dto
 	}
 	first := live[0]
@@ -221,7 +245,9 @@ func (h *Handler) buildStatus(rows []liveRow, seats seatRead) StatusDTO {
 		CurrentPeriodEnd: nullTimeString(first.periodEnd),
 		Billing:          h.billing,
 		Seat:             seats.seat,
+		Seats:            seats.seats,
 		Invites:          seats.invites,
+		Grace:            grace,
 	}
 	for i := range live {
 		switch live[i].source {
@@ -276,11 +302,15 @@ func (h *Handler) GetMe(c *gin.Context) {
 	live, err := h.readLiveRows(c.Request.Context(), userID)
 	var seats seatRead
 	var boostSlot *BoostSlotDTO
+	var grace *GraceDTO
 	if err == nil {
 		seats, err = h.readSeats(c.Request.Context(), userID, hasStripeRow(live))
 	}
 	if err == nil {
 		boostSlot, err = h.readBoostSlot(c.Request.Context(), userID)
+	}
+	if err == nil {
+		grace, err = h.readGrace(c.Request.Context(), userID)
 	}
 	if err != nil {
 		// Report unavailability without confirming a tier. The user id passes
@@ -294,10 +324,26 @@ func (h *Handler) GetMe(c *gin.Context) {
 		h.log.Error("subscriptions: trial eligibility read failed", "user_id", sanitizeID(userID), "error", err.Error())
 		trialAvailable = false
 	}
-	status := h.buildStatus(live, seats)
+	status := h.buildStatus(live, seats, grace)
 	status.TrialAvailable = trialAvailable
 	status.BoostSlot = boostSlot
 	c.JSON(http.StatusOK, status)
+}
+
+func (h *Handler) readGrace(ctx context.Context, userID string) (*GraceDTO, error) {
+	var sourcePlan string
+	var graceUntil time.Time
+	err := h.db.QueryRowContext(ctx, `SELECT source_plan, grace_until
+		FROM user_conversion_graces
+		WHERE user_id = $1 AND grace_until > NOW() AND grace_consumed_at IS NULL
+		ORDER BY grace_until DESC LIMIT 1`, userID).Scan(&sourcePlan, &graceUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read conversion grace: %w", err)
+	}
+	return &GraceDTO{SourcePlan: sourcePlan, GraceUntil: rfc3339UTC(graceUntil)}, nil
 }
 
 // hasStripeRow reports whether any live row is the user's own Stripe row.
