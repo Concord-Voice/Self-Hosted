@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 )
 
 func putBoostSlot(svc *Service, userID, serverID uuid.UUID) *httptest.ResponseRecorder {
@@ -406,4 +407,51 @@ func TestBoostSlot_ErrorPathsNotificationsAndErasureHook(t *testing.T) {
 	assert.GreaterOrEqual(t, len(notifier.events), 3)
 	assert.Equal(t, EventBoostSlotUpdated, notifier.events[0])
 	notifier.mu.Unlock()
+}
+
+func TestBoostSlot_DBFaultsReturn503(t *testing.T) {
+	fake := newFakeStripe(t)
+	fake.seedCatalog()
+	env := newTestService(t, fake)
+	user, _ := seedBundleUser(t, fake, env, "sub_fault", "cus_fault", PlanHypersonicMach2)
+	srvA := createServerAndMember(t, env, user, false)
+	srvB := createServerAndMember(t, env, user, false)
+
+	// Assign srvA first so move & revoke paths are reachable under fault injection.
+	require.Equal(t, http.StatusOK, putBoostSlot(env.Svc, user, srvA).Code)
+
+	origDB := env.Svc.DB
+	t.Cleanup(func() { env.Svc.DB = origDB })
+
+	for _, tc := range []struct {
+		name  string
+		match string
+		op    func() int
+	}{
+		{"assign preflight slot lookup", "FROM bundle_boost_slots b", func() int { return putBoostSlot(env.Svc, user, srvB).Code }},
+		{"assign preflight membership", "FROM server_members", func() int { return putBoostSlot(env.Svc, user, srvB).Code }},
+		{"assign advisory lock", "pg_advisory_xact_lock", func() int { return putBoostSlot(env.Svc, user, srvB).Code }},
+		{"assign user lock", "FROM users WHERE id", func() int { return putBoostSlot(env.Svc, user, srvB).Code }},
+		{"assign slot assigned lookup", "SELECT assigned_server_id FROM bundle_boost_slots", func() int { return putBoostSlot(env.Svc, user, srvB).Code }},
+		{"assign server lock", "FROM servers WHERE id", func() int { return putBoostSlot(env.Svc, user, srvB).Code }},
+		{"assign locked slot read", "FOR UPDATE OF b", func() int { return putBoostSlot(env.Svc, user, srvB).Code }},
+		{"assign detach old sub", "UPDATE server_subscriptions", func() int { return putBoostSlot(env.Svc, user, srvB).Code }},
+		{"assign insert server sub", "INSERT INTO server_subscriptions", func() int { return putBoostSlot(env.Svc, user, srvB).Code }},
+		{"assign update slot", "UPDATE bundle_boost_slots", func() int { return putBoostSlot(env.Svc, user, srvB).Code }},
+		{"revoke preflight slot lookup", "FROM bundle_boost_slots b", func() int { return deleteBoostSlot(env.Svc, user).Code }},
+		{"revoke advisory lock", "pg_advisory_xact_lock", func() int { return deleteBoostSlot(env.Svc, user).Code }},
+		{"revoke user lock", "FROM users WHERE id", func() int { return deleteBoostSlot(env.Svc, user).Code }},
+		{"revoke slot assigned lookup", "SELECT assigned_server_id FROM bundle_boost_slots", func() int { return deleteBoostSlot(env.Svc, user).Code }},
+		{"revoke server lock", "FROM servers WHERE id", func() int { return deleteBoostSlot(env.Svc, user).Code }},
+		{"revoke locked slot read", "FOR UPDATE OF b", func() int { return deleteBoostSlot(env.Svc, user).Code }},
+		{"revoke update slot", "UPDATE bundle_boost_slots", func() int { return deleteBoostSlot(env.Svc, user).Code }},
+		{"revoke cancel server sub", "UPDATE server_subscriptions", func() int { return deleteBoostSlot(env.Svc, user).Code }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook, wrapped := stmthook.Open(t)
+			hook.Arm([]string{tc.match}, nil, stmthook.ErrInjected)
+			env.Svc.DB = wrapped
+			assert.Equal(t, http.StatusServiceUnavailable, tc.op())
+		})
+	}
 }
