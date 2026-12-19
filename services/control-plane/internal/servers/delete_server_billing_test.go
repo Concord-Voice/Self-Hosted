@@ -53,3 +53,43 @@ func TestDeleteServer_ClearsSubscriptionsEnqueuesStripeOutboxAndInvalidatesCache
 	// Cache key was invalidated and now resolves Groundspeed.
 	assert.Equal(t, entitlements.TierGroundspeed, cache.GetServerTier(ctx, serverID))
 }
+
+func TestDeleteServer_DetachesBundleBoostSlotWithoutCooldownPenalty(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "delbundleowner")
+	serverID := ts.CreateTestServer(t, owner.ID, "Delete Bundle Slot Server")
+
+	var subID, slotID string
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end, stripe_customer_id, stripe_subscription_id)
+		VALUES ($1, 'premium', 'hypersonic_mach2', 'active', 'stripe', NOW() + INTERVAL '30 days', 'cus_del_bundle', 'sub_del_bundle')
+		RETURNING id::text
+	`, owner.ID).Scan(&subID))
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+		VALUES ($1, $2, 'mach2', $3, NOW())
+		RETURNING id::text
+	`, subID, owner.ID, serverID).Scan(&slotID))
+	_, err := ts.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+		VALUES ($1, $2, 'mach2', 'active', 'bundle_slot', $3, NOW(), NOW() + INTERVAL '30 days')
+	`, serverID, owner.ID, slotID)
+	require.NoError(t, err)
+
+	delW := ts.DoRequest("DELETE", pathServersSlash+serverID, nil, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, delW.Code)
+
+	var assigned sql.NullString
+	var cooldown sql.NullTime
+	require.NoError(t, ts.DB.QueryRow(`SELECT assigned_server_id, cooldown_until FROM bundle_boost_slots WHERE id = $1`, slotID).Scan(&assigned, &cooldown))
+	assert.False(t, assigned.Valid, "slot must be detached")
+	assert.False(t, cooldown.Valid, "DeleteServer must NOT arm cooldown penalty")
+
+	var subStatus string
+	require.NoError(t, ts.DB.QueryRow(`SELECT status FROM subscriptions WHERE id = $1`, subID).Scan(&subStatus))
+	assert.Equal(t, "active", subStatus, "personal bundle subscription must stay active")
+
+	var srvSubStatus string
+	require.NoError(t, ts.DB.QueryRow(`SELECT status FROM server_subscriptions WHERE bundle_slot_id = $1`, slotID).Scan(&srvSubStatus))
+	assert.Equal(t, "canceled", srvSubStatus)
+}

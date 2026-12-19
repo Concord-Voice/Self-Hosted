@@ -4,15 +4,9 @@
 package server
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/x509"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -20,9 +14,10 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/lib/pq"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/credfile"
 )
 
 // Verb is the subcommand an environment is loaded for. keygen reads none.
@@ -226,7 +221,7 @@ func setDiskWatch(c *Config, v string) error {
 	}
 	fi, err := os.Stat(v)
 	if err != nil {
-		return fmt.Errorf("must name an existing directory: %w", pathless(err))
+		return fmt.Errorf("must name an existing directory: %w", credfile.Pathless(err))
 	}
 	if !fi.IsDir() {
 		return errors.New("must name an existing directory")
@@ -445,18 +440,18 @@ func checkSocketDir(dir string) error {
 	}
 	fi, err := os.Lstat(dir)
 	if err != nil {
-		return fmt.Errorf("the socket directory: %w", pathless(err))
+		return fmt.Errorf("the socket directory: %w", credfile.Pathless(err))
 	}
 	if err := socketDirRule(fi.Mode()); err != nil {
 		return fmt.Errorf("the socket directory is %w", err)
 	}
-	euid, err := geteuid()
+	euid, err := credfile.Geteuid()
 	if err != nil {
 		return err
 	}
 	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return fmt.Errorf("the socket directory: %w", pathless(err))
+		return fmt.Errorf("the socket directory: %w", credfile.Pathless(err))
 	}
 	if err := checkSocketAncestors(resolved, euid); err != nil {
 		return err
@@ -475,9 +470,9 @@ func checkSocketDir(dir string) error {
 var errSocketPathMoved = errors.New("the socket directory's path changed while it was judged")
 
 // ancestorOwner is the uid the socket directory's walks judge for the
-// directory or link at path. It is a test seam, as swapHook is: an ancestor
-// owned by another user cannot be made without root.
-var ancestorOwner = func(_ string, fi fs.FileInfo) uint32 { return ownerOf(fi) }
+// directory or link at path. It is a test seam, as credfile's swapHook is: an
+// ancestor owned by another user cannot be made without root.
+var ancestorOwner = func(_ string, fi fs.FileInfo) uint32 { return credfile.OwnerOf(fi) }
 
 // maxSocketLinks bounds the links walkSocketPath follows, as Linux's
 // MAXSYMLINKS (40) bounds one lookup.
@@ -509,7 +504,7 @@ func walkSocketPath(dir string, euid uint32) (string, error) {
 		next := filepath.Join(cur, c)
 		fi, err := os.Lstat(next)
 		if err != nil {
-			return "", fmt.Errorf("the socket directory's path: %w", pathless(err))
+			return "", fmt.Errorf("the socket directory's path: %w", credfile.Pathless(err))
 		}
 		if fi.Mode()&fs.ModeSymlink == 0 {
 			cur = next
@@ -537,7 +532,7 @@ func pathParts(p string) []string {
 func lookupDirRule(cur string, euid uint32) error {
 	di, err := os.Lstat(cur)
 	if err != nil {
-		return fmt.Errorf("an ancestor of the socket directory: %w", pathless(err))
+		return fmt.Errorf("an ancestor of the socket directory: %w", credfile.Pathless(err))
 	}
 	if err := ancestorRule(di.Mode(), ancestorOwner(cur, di), euid, false); err != nil {
 		return fmt.Errorf("an ancestor of the socket directory is %w", err)
@@ -556,7 +551,7 @@ func followLink(link string, fi fs.FileInfo, euid uint32, links *int) (string, e
 	}
 	target, err := os.Readlink(link)
 	if err != nil {
-		return "", fmt.Errorf("the socket directory's path: %w", pathless(err))
+		return "", fmt.Errorf("the socket directory's path: %w", credfile.Pathless(err))
 	}
 	return target, nil
 }
@@ -577,7 +572,7 @@ func checkSocketAncestors(resolved string, euid uint32) error {
 	for p := filepath.Dir(resolved); ; p = filepath.Dir(p) {
 		ai, err := os.Lstat(p)
 		if err != nil {
-			return fmt.Errorf("an ancestor of the socket directory: %w", pathless(err))
+			return fmt.Errorf("an ancestor of the socket directory: %w", credfile.Pathless(err))
 		}
 		if err := ancestorRule(ai.Mode(), ancestorOwner(p, ai), euid, parent); err != nil {
 			if parent {
@@ -628,10 +623,11 @@ func socketDirRule(mode fs.FileMode) error {
 }
 
 // checkPassfile is the passfile's rule at Load (Sec-M1): a clean absolute
-// path, opened as the credentials are, by openJudged, so its immediate parent
-// passes dirRule as opened and no writer but root or the euid can swap the
-// file; the open file passes fileRule (not a symlink) and the ACL rule,
-// aclOnlyOwner, on its descriptor (a named entry the mode bits do
+// path, opened as the credentials are, by credfile.OpenJudged, so its
+// immediate parent passes credfile's dirRule as opened and no writer but root
+// or the euid can swap the file; the open file passes credfile.FileRule (not
+// a symlink) and the ACL rule, credfile.ACLOnlyOwner, on its descriptor (a
+// named entry the mode bits do
 // not show could let another user read the password). The path must be clean
 // so that the parent judged is the one the kernel resolves. Off Linux the ACL
 // cannot be read, so a named passfile is refused there, as a credential is
@@ -641,243 +637,26 @@ func checkPassfile(p string) error {
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
 		return errors.New("the passfile must be a clean absolute path")
 	}
-	euid, err := geteuid()
+	euid, err := credfile.Geteuid()
 	if err != nil {
 		return err
 	}
-	f, fi, err := openJudged(filepath.Dir(p), filepath.Base(p), euid)
+	f, fi, err := credfile.OpenJudged(filepath.Dir(p), filepath.Base(p), euid)
 	if err != nil {
 		return fmt.Errorf("the passfile: %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	if err := fileRule(fi.Mode(), ownerOf(fi), euid, false); err != nil {
+	if err := credfile.FileRule(fi.Mode(), credfile.OwnerOf(fi), euid, false); err != nil {
 		return fmt.Errorf("the passfile is %w", err)
 	}
-	if err := aclOnlyOwner(f, euid); err != nil {
+	if err := credfile.ACLOnlyOwner(f, euid); err != nil {
 		return fmt.Errorf("the passfile: %w", err)
 	}
 	return nil
-}
-
-// fileRule is F2's file half (DoR:1649): a regular file owned by euid with no
-// group or other bit, and, for a credential, no write bit.
-func fileRule(mode fs.FileMode, uid, euid uint32, noWrite bool) error {
-	switch {
-	case !mode.IsRegular():
-		return errors.New("not a regular file")
-	case uid != euid:
-		return errors.New("not owned by the euid")
-	case mode.Perm()&0o077 != 0:
-		return errors.New("open to group or other")
-	case noWrite && mode.Perm()&0o222 != 0:
-		return errors.New("writable")
-	}
-	return nil
-}
-
-// dirRule is F2's parent half: only the immediate parent, owned by root or
-// euid, with no group or other write bit. systemd's credential directory,
-// compose's /run/secrets (0755, root) and a t.TempDir() all pass.
-func dirRule(mode fs.FileMode, uid, euid uint32) error {
-	switch {
-	case !mode.IsDir():
-		return errors.New("not a directory")
-	case uid != 0 && uid != euid:
-		return errors.New("not owned by root or the euid")
-	case mode.Perm()&0o022 != 0:
-		return errors.New("writable by group or other")
-	}
-	return nil
-}
-
-// geteuid is the effective uid as the kernel's uid_t. A value outside it,
-// which no Unix kernel reports, is an error, never an owner a rule compares.
-func geteuid() (uint32, error) {
-	id := os.Geteuid()
-	if id < 0 || id > math.MaxUint32 {
-		return 0, errors.New("the euid is outside uid_t")
-	}
-	return uint32(id), nil
-}
-
-// ownerOf is the file's uid; an OS that reports none yields an owner no rule
-// accepts.
-func ownerOf(fi fs.FileInfo) uint32 {
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		return st.Uid
-	}
-	return math.MaxUint32
 }
 
 // The credentials serve reads from $CREDENTIALS_DIRECTORY (F2, DoR:1649).
-// credMax caps a read: a P-384 PKCS#8 DER key is 185 bytes, and the cap
-// leaves room for any encoding of one without reading an unbounded file.
 const (
 	credRSK = "rsk"
 	credTLS = "tls-key"
-	credMax = 4096
 )
-
-// swapHook is a test seam between a check and the open it guards.
-var swapHook = func(string) {
-	// Production does nothing between the check and the open; tests swap the path here.
-}
-
-var (
-	errDirSwapped  = errors.New("the directory changed between its check and its open")
-	errFileSwapped = errors.New("the file changed between its check and its open")
-)
-
-// openJudged opens dir/name read-only for a reader that judges the open file
-// (F2, S3) and returns it with its fstat; the caller applies the file rule.
-// The parent must pass dirRule as Lstat sees it, so a symlinked parent is
-// refused. It is then opened as an os.Root that must be the same directory,
-// judged again on its own stat, so a parent swapped between the check and
-// the open is refused rather than read through (M4). name must not be a
-// symlink, and the open file must be the one Lstat saw: os.Root follows an
-// in-root symlink that O_NOFOLLOW alone would refuse. The open cannot block
-// (O_NONBLOCK): a plain open(2) of a FIFO waits for a writer before any
-// check runs, and serve would hang before READY=1 (S4). O_NOCTTY keeps a
-// terminal from becoming serve's controlling one. Errors carry no path.
-func openJudged(dir, name string, euid uint32) (*os.File, fs.FileInfo, error) {
-	root, err := openDir(dir, euid)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = root.Close() }() // a file opened through root outlives it
-	li, err := root.Lstat(name)
-	if err != nil {
-		return nil, nil, pathless(err)
-	}
-	if li.Mode()&fs.ModeSymlink != 0 {
-		return nil, nil, errors.New("a symlink")
-	}
-	swapHook("file")
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
-	if err != nil {
-		return nil, nil, pathless(err)
-	}
-	fi, err := f.Stat()
-	if err == nil && !os.SameFile(li, fi) {
-		err = errFileSwapped
-	}
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, pathless(err)
-	}
-	return f, fi, nil
-}
-
-// openDir is openJudged's parent half: Lstat and dirRule, then the open,
-// which must be the directory Lstat saw and pass dirRule on its own stat.
-func openDir(dir string, euid uint32) (*os.Root, error) {
-	di, err := os.Lstat(dir)
-	if err != nil {
-		return nil, fmt.Errorf("its directory: %w", pathless(err))
-	}
-	if err := dirRule(di.Mode(), ownerOf(di), euid); err != nil {
-		return nil, fmt.Errorf("its directory is %w", err)
-	}
-	swapHook("dir")
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, fmt.Errorf("its directory: %w", pathless(err))
-	}
-	ri, err := root.Stat(".")
-	switch {
-	case err != nil:
-		err = fmt.Errorf("its directory: %w", pathless(err))
-	case !os.SameFile(di, ri):
-		err = errDirSwapped
-	default:
-		if rerr := dirRule(ri.Mode(), ownerOf(ri), euid); rerr != nil {
-			err = fmt.Errorf("its directory is %w", rerr)
-		}
-	}
-	if err != nil {
-		_ = root.Close()
-		return nil, err
-	}
-	return root, nil
-}
-
-// readCredential reads dir/name under F2, opened by openJudged. The checks
-// judge the open file, and the read stops at credMax. Errors carry no path,
-// which is CREDENTIALS_DIRECTORY's value (§3.6).
-func readCredential(dir, name string) ([]byte, error) {
-	euid, err := geteuid()
-	if err != nil {
-		return nil, err
-	}
-	f, fi, err := openJudged(dir, name, euid)
-	if err != nil {
-		return nil, fmt.Errorf("credential %s: %w", name, err)
-	}
-	defer func() { _ = f.Close() }()
-	if err := fileRule(fi.Mode(), ownerOf(fi), euid, true); err != nil {
-		return nil, fmt.Errorf("credential %s: %w", name, err)
-	}
-	if err := aclOnlyOwner(f, euid); err != nil {
-		return nil, fmt.Errorf("credential %s: %w", name, err)
-	}
-	b, err := io.ReadAll(io.LimitReader(f, credMax+1))
-	if err != nil {
-		return nil, fmt.Errorf("credential %s: %w", name, pathless(err))
-	}
-	if len(b) > credMax {
-		return nil, fmt.Errorf("credential %s is larger than %d bytes", name, credMax)
-	}
-	return b, nil
-}
-
-// pathless reduces an *fs.PathError to its Op and Err. A loader error names
-// the variable, never its value (C1, §3.6), and a path is a value.
-func pathless(err error) error {
-	var pe *fs.PathError
-	if errors.As(err, &pe) {
-		return fmt.Errorf("%s: %w", pe.Op, pe.Err)
-	}
-	return err
-}
-
-// parseKey reads an unencrypted PKCS#8 DER ECDSA P-384 key (B2-D11).
-func parseKey(der []byte) (*ecdsa.PrivateKey, error) {
-	k, err := x509.ParsePKCS8PrivateKey(der)
-	if err != nil {
-		return nil, errors.New("not a PKCS#8 DER key")
-	}
-	ek, ok := k.(*ecdsa.PrivateKey)
-	if !ok || ek.Curve != elliptic.P384() {
-		return nil, errors.New("not an ECDSA P-384 key")
-	}
-	return ek, nil
-}
-
-// The POSIX ACL xattr layout (linux/posix_acl_xattr.h): a u32 version, then
-// entries of u16 tag, u16 perm, u32 id, little-endian.
-const (
-	aclXattr       = "system.posix_acl_access"
-	aclVersion     = 2
-	aclTagUser     = 0x02
-	aclTagGroupObj = 0x04
-	aclTagGroup    = 0x08
-)
-
-// checkACL is F2's ACL rule: no named user but euid, no named group, and not
-// the owning group (ACL_GROUP_OBJ) holds any permission. The mask is ignored,
-// because a later chmod can widen it: under an extended ACL the mode's group
-// bits are the mask, so group::r-- with mask::--- reads as no group access
-// and fileRule passes it, and a later chmod g+r grants the owning group the
-// read (CWE-732).
-func checkACL(b []byte, euid uint32) error {
-	if len(b) < 4 || (len(b)-4)%8 != 0 || binary.LittleEndian.Uint32(b) != aclVersion {
-		return errors.New("the ACL does not parse")
-	}
-	for e := b[4:]; len(e) > 0; e = e[8:] {
-		tag, perm, id := binary.LittleEndian.Uint16(e), binary.LittleEndian.Uint16(e[2:]), binary.LittleEndian.Uint32(e[4:])
-		if perm != 0 && (tag == aclTagGroup || tag == aclTagGroupObj || tag == aclTagUser && id != euid) {
-			return errors.New("an ACL entry grants another principal")
-		}
-	}
-	return nil
-}

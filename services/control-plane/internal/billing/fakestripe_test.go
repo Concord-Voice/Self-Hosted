@@ -495,14 +495,36 @@ func (f *fakeStripe) seedCatalog() seededCatalog {
 		supersonic: f.seedProduct("prod_S", PlanSupersonic),
 		wing:       f.seedProduct("prod_W", PlanWing),
 		prices: map[string]*fakePrice{
-			LookupKeySupersonicMonthly: f.seedPrice("price_SM", LookupKeySupersonicMonthly, PlanSupersonic, "prod_S", 899, "month"),
-			LookupKeySupersonicYearly:  f.seedPrice("price_SY", LookupKeySupersonicYearly, PlanSupersonic, "prod_S", 9889, "year"),
-			LookupKeyWingMonthly:       f.seedPrice("price_WM", LookupKeyWingMonthly, PlanWing, "prod_W", 1499, "month"),
-			LookupKeyWingYearly:        f.seedPrice("price_WY", LookupKeyWingYearly, PlanWing, "prod_W", 16489, "year"),
+			LookupKeySupersonicMonthly:      f.seedPrice("price_SM", LookupKeySupersonicMonthly, PlanSupersonic, "prod_S", 899, "month"),
+			LookupKeySupersonicYearly:       f.seedPrice("price_SY", LookupKeySupersonicYearly, PlanSupersonic, "prod_S", 9889, "year"),
+			LookupKeyWingMonthly:            f.seedPrice("price_WM", LookupKeyWingMonthly, PlanWing, "prod_W", 1499, "month"),
+			LookupKeyWingYearly:             f.seedPrice("price_WY", LookupKeyWingYearly, PlanWing, "prod_W", 16489, "year"),
+			LookupKeyMach1Monthly:           f.seedPrice("price_M1M", LookupKeyMach1Monthly, PlanMach1, "prod_M1", 499, "month"),
+			LookupKeyMach1Yearly:            f.seedPrice("price_M1Y", LookupKeyMach1Yearly, PlanMach1, "prod_M1", 5489, "year"),
+			LookupKeyMach2Monthly:           f.seedPrice("price_M2M", LookupKeyMach2Monthly, PlanMach2, "prod_M2", 1499, "month"),
+			LookupKeyMach2Yearly:            f.seedPrice("price_M2Y", LookupKeyMach2Yearly, PlanMach2, "prod_M2", 16489, "year"),
+			LookupKeyMach3Monthly:           f.seedPrice("price_M3M", LookupKeyMach3Monthly, PlanMach3, "prod_M3", 3499, "month"),
+			LookupKeyMach3Yearly:            f.seedPrice("price_M3Y", LookupKeyMach3Yearly, PlanMach3, "prod_M3", 38489, "year"),
+			LookupKeyHypersonicMach1Monthly: f.seedPrice("price_HM1M", LookupKeyHypersonicMach1Monthly, PlanHypersonicMach1, "prod_H", 1199, "month"),
+			LookupKeyHypersonicMach1Yearly:  f.seedPrice("price_HM1Y", LookupKeyHypersonicMach1Yearly, PlanHypersonicMach1, "prod_H", 13189, "year"),
+			LookupKeyHypersonicMach2Monthly: f.seedPrice("price_HM2M", LookupKeyHypersonicMach2Monthly, PlanHypersonicMach2, "prod_H", 2199, "month"),
+			LookupKeyHypersonicMach2Yearly:  f.seedPrice("price_HM2Y", LookupKeyHypersonicMach2Yearly, PlanHypersonicMach2, "prod_H", 24189, "year"),
+			LookupKeyHypersonicMach3Monthly: f.seedPrice("price_HM3M", LookupKeyHypersonicMach3Monthly, PlanHypersonicMach3, "prod_H", 4199, "month"),
+			LookupKeyHypersonicMach3Yearly:  f.seedPrice("price_HM3Y", LookupKeyHypersonicMach3Yearly, PlanHypersonicMach3, "prod_H", 46189, "year"),
+			LookupKeyWingMach1Monthly:       f.seedPrice("price_WM1M", LookupKeyWingMach1Monthly, PlanWingMach1, "prod_W", 1998, "month"),
+			LookupKeyWingMach1Yearly:        f.seedPrice("price_WM1Y", LookupKeyWingMach1Yearly, PlanWingMach1, "prod_W", 21978, "year"),
+			LookupKeyWingMach2Monthly:       f.seedPrice("price_WM2M", LookupKeyWingMach2Monthly, PlanWingMach2, "prod_W", 2998, "month"),
+			LookupKeyWingMach2Yearly:        f.seedPrice("price_WM2Y", LookupKeyWingMach2Yearly, PlanWingMach2, "prod_W", 32978, "year"),
+			LookupKeyWingMach3Monthly:       f.seedPrice("price_WM3M", LookupKeyWingMach3Monthly, PlanWingMach3, "prod_W", 4998, "month"),
+			LookupKeyWingMach3Yearly:        f.seedPrice("price_WM3Y", LookupKeyWingMach3Yearly, PlanWingMach3, "prod_W", 54978, "year"),
 		},
 		coupon: f.seedCoupon(),
 		portal: f.seedPortal("bpc_concord", map[string]string{PortalMetadataKey: PortalMetadataVersion}),
 	}
+	f.seedProduct("prod_H", ProductHypersonic)
+	f.seedProduct("prod_M1", PlanMach1)
+	f.seedProduct("prod_M2", PlanMach2)
+	f.seedProduct("prod_M3", PlanMach3)
 	return s
 }
 
@@ -540,6 +562,10 @@ func (f *fakeStripe) listPrices(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(k, "lookup_keys[") && len(v) > 0 {
 			keys[v[0]] = true
 		}
+	}
+	if len(keys) > 10 {
+		f.writeRaw(w, http.StatusBadRequest, `{"error":{"type":"invalid_request_error","param":"lookup_keys","message":"You can specify up to 10 lookup_keys"}}`)
+		return
 	}
 	wantActive := r.Form.Get("active") != "false"
 	out := make([]*fakePrice, 0, len(f.prices))
