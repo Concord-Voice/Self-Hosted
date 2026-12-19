@@ -528,10 +528,11 @@ func hasWholePhraseAuthoritySquatting(groups []tokenGroup) bool {
 }
 
 func hasDescriptionImpersonation(groups []tokenGroup, runs []string) bool {
-	if hasBrandVoiceAdjacent(groups, runs) || hasCombinedBrandAuthorityRun(runs) {
+	posRuns := extractPositionedShortRuns(groups)
+	if hasBrandVoiceAdjacent(groups, posRuns) || hasCombinedBrandAuthorityRun(runs) {
 		return true
 	}
-	return hasWindowedImpersonation(groups, extractPositionedShortRuns(groups))
+	return hasWindowedImpersonation(groups, posRuns)
 }
 
 func hasWindowedImpersonation(groups []tokenGroup, posRuns []positionedRun) bool {
@@ -630,9 +631,13 @@ func scanGroupImpersonation(g tokenGroup) (hasBrand, hasAuth bool) {
 	return hasBrand, hasAuth
 }
 
-func hasBrandVoiceAdjacent(groups []tokenGroup, runs []string) bool {
-	for _, run := range runs {
-		if strings.Contains(foldLeet(run), "concordvoice") {
+func hasBrandVoiceAdjacent(groups []tokenGroup, posRuns []positionedRun) bool {
+	for _, pr := range posRuns {
+		cur := foldLeet(strings.Trim(pr.text, "!|@$"))
+		if strings.Contains(cur, "concordvoice") {
+			return true
+		}
+		if cur == "concord" && hasVoiceAt(groups, posRuns, pr.endIdx+1) {
 			return true
 		}
 	}
@@ -641,7 +646,19 @@ func hasBrandVoiceAdjacent(groups []tokenGroup, runs []string) bool {
 		if strings.Contains(cur, "concordvoice") {
 			return true
 		}
-		if i+1 < len(groups) && cur == "concord" && foldLeet(strings.Trim(groups[i+1].compact, "!|@$")) == "voice" {
+		if cur == "concord" && hasVoiceAt(groups, posRuns, i+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasVoiceAt(groups []tokenGroup, posRuns []positionedRun, idx int) bool {
+	if idx < len(groups) && foldLeet(strings.Trim(groups[idx].compact, "!|@$")) == "voice" {
+		return true
+	}
+	for _, pr := range posRuns {
+		if pr.startIdx == idx && foldLeet(strings.Trim(pr.text, "!|@$")) == "voice" {
 			return true
 		}
 	}
