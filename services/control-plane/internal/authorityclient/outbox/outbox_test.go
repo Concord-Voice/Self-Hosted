@@ -24,16 +24,43 @@ import (
 )
 
 // The authority's answer bodies, built with the contract's own encoders.
-func committedBody(t *testing.T) []byte {
+
+// committedBody is a `committed` whose result names key.
+func committedBody(t *testing.T, key Key) []byte {
 	t.Helper()
-	b := ac.Committed{Result: []byte{0x01}, ResultSig: make([]byte, 96)}.Encode()
+	return committedWith(t, ac.Result{RealmID: uuid.NewString(), AccountID: key.AccountID.String(),
+		RequestID: key.RequestID.String(), IntentDigest: make([]byte, 48), CPAuthzDigest: make([]byte, 48),
+		Op: ac.OpSuspend, Seq: 1, State: ac.StateActive, SuspendedBy: []string{}, DelegationSerial: 1}.Encode())
+}
+
+func committedWith(t *testing.T, result []byte) []byte {
+	t.Helper()
+	require.NotNil(t, result, "the result fixture does not encode")
+	b := ac.Committed{Result: result, ResultSig: make([]byte, 96)}.Encode()
 	require.NotNil(t, b, "the committed fixture does not encode")
 	return b
 }
 
-func deviceCommittedBody(t *testing.T) []byte {
+// deviceCommittedBody is a `device-committed` whose device result names key.
+func deviceCommittedBody(t *testing.T, key Key) []byte {
 	t.Helper()
-	b := ac.DeviceCommitted{DeviceBundle: []byte{0x02}}.Encode()
+	r := ac.DeviceResult{RealmID: uuid.NewString(), AccountID: key.AccountID.String(),
+		RequestID: key.RequestID.String(), DeviceIntentDigest: make([]byte, 48), Op: ac.OpAddDevice, Dseq: 1,
+		ChainSeq: 1, ChainEntryDigest: make([]byte, 48), DeviceSetDigest: make([]byte, 48), DelegationSerial: 1}.Encode()
+	require.NotNil(t, r, "the device-result fixture does not encode")
+	return deviceCommittedWith(t, r)
+}
+
+func deviceCommittedWith(t *testing.T, deviceResult []byte) []byte {
+	t.Helper()
+	bundle := ac.DeviceBundle{DeviceResult: deviceResult, DeviceResultSig: make([]byte, 96)}.Encode()
+	require.NotNil(t, bundle, "the device-bundle fixture does not encode")
+	return deviceCommittedOf(t, bundle)
+}
+
+func deviceCommittedOf(t *testing.T, bundle []byte) []byte {
+	t.Helper()
+	b := ac.DeviceCommitted{DeviceBundle: bundle}.Encode()
 	require.NotNil(t, b, "the device-committed fixture does not encode")
 	return b
 }
@@ -56,7 +83,9 @@ func newKey() Key { return Key{AccountID: uuid.New(), RequestID: uuid.New()} }
 
 func TestClassifyMapsEachAnswerToAnOutcomeOrARetry(t *testing.T) {
 	key := newKey()
-	committed, deviceCommitted := committedBody(t), deviceCommittedBody(t)
+	committed, deviceCommitted := committedBody(t, key), deviceCommittedBody(t, key)
+	otherAccount := Key{AccountID: uuid.New(), RequestID: key.RequestID}
+	otherRequest := Key{AccountID: key.AccountID, RequestID: uuid.New()}
 	refused, foreignRefused := refusedBody(t, key.RequestID), refusedBody(t, uuid.New())
 	txs, dev := send.EndpointTransactions, send.EndpointDeviceTransactions
 	for _, c := range []struct {
@@ -72,6 +101,14 @@ func TestClassifyMapsEachAnswerToAnOutcomeOrARetry(t *testing.T) {
 		{"200 committed on the device endpoint", dev, http.StatusOK, committed, nil, StateCommitted, ""},
 		{"200 device-committed on the device endpoint", dev, http.StatusOK, deviceCommitted, nil, StateCommitted, ""},
 		{"200 device-committed on the transactions endpoint", txs, http.StatusOK, deviceCommitted, nil, StatePending, classMalformed},
+		{"200 committed naming another account", txs, http.StatusOK, committedBody(t, otherAccount), nil, StatePending, classMismatched},
+		{"200 committed naming another request", txs, http.StatusOK, committedBody(t, otherRequest), nil, StatePending, classMismatched},
+		{"200 committed naming another request on the device endpoint", dev, http.StatusOK, committedBody(t, otherRequest), nil, StatePending, classMismatched},
+		{"200 device-committed naming another account", dev, http.StatusOK, deviceCommittedBody(t, otherAccount), nil, StatePending, classMismatched},
+		{"200 device-committed naming another request", dev, http.StatusOK, deviceCommittedBody(t, otherRequest), nil, StatePending, classMismatched},
+		{"200 committed whose result does not decode", txs, http.StatusOK, committedWith(t, []byte{0x01}), nil, StatePending, classMalformed},
+		{"200 device-committed whose bundle does not decode", dev, http.StatusOK, deviceCommittedOf(t, []byte{0x02}), nil, StatePending, classMalformed},
+		{"200 device-committed whose device result does not decode", dev, http.StatusOK, deviceCommittedWith(t, []byte{0x03}), nil, StatePending, classMalformed},
 		{"200 refused naming this request", txs, http.StatusOK, refused, nil, StateRefused, ""},
 		{"200 refused on the device endpoint", dev, http.StatusOK, refused, nil, StateRefused, ""},
 		{"200 refused naming another request", txs, http.StatusOK, foreignRefused, nil, StatePending, classMismatched},

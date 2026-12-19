@@ -152,6 +152,17 @@ func TestAnotherAccountIsRefusedBeforeSigning(t *testing.T) {
 	assert.Zero(t, key.n)
 }
 
+func TestAPreconditionCannotMakeEvidenceOperatorAssisted(t *testing.T) {
+	key := useKey(t)
+	req := submitReq(t, testConfig(), ac.OpSuspend)
+	p, err := parse(&req)
+	require.NoError(t, err)
+	req.Evidence.OperatorAssisted = 1 // as a faulty precondition would leave it
+	_, err = signBody(&req, p)
+	require.ErrorIs(t, err, ErrOperatorAssisted)
+	assert.Zero(t, key.n, "nothing was signed")
+}
+
 func TestGenericRefusalsComeFirst(t *testing.T) {
 	cfg := testConfig()
 	key := useKey(t)
@@ -165,6 +176,19 @@ func TestGenericRefusalsComeFirst(t *testing.T) {
 			req.Actor = actor
 			_, err := TxSign(t.Context(), nil, req)
 			require.ErrorIs(t, err, ErrActor, "actor %q", actor)
+		}
+	})
+	t.Run("operator_assisted evidence", func(t *testing.T) {
+		for _, bit := range []uint64{1, 2} {
+			req := submitReq(t, cfg, ac.OpSuspend)
+			req.Evidence.OperatorAssisted = bit
+			_, err := TxSign(t.Context(), nil, req)
+			require.ErrorIs(t, err, ErrOperatorAssisted, "operator_assisted %d", bit)
+
+			req = deviceReq(t, cfg, uuid.NewString(), ac.OpCancelRecoveryBind)
+			req.Evidence.OperatorAssisted = bit
+			_, err = TxSign(t.Context(), nil, req)
+			require.ErrorIs(t, err, ErrOperatorAssisted, "operator_assisted %d on a device request", bit)
 		}
 	})
 	t.Run("recover", func(t *testing.T) {

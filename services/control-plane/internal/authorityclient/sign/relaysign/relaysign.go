@@ -28,7 +28,7 @@ import (
 
 var (
 	// ErrMalformed is relayed bytes that are not a `relay` carrying an
-	// `intent`.
+	// `intent` and exactly one canceller form.
 	ErrMalformed = errors.New("relaysign: the relayed request is malformed")
 	// ErrNotCancel is a relayed intent whose op is not cancel_pending.
 	ErrNotCancel = errors.New("relaysign: only cancel_pending may be relayed")
@@ -48,7 +48,8 @@ var keyFor = func(cfg *authorityclient.Config) (authz.Signer, error) {
 }
 
 // RelayCancelSign decodes the relayed `relay` bytes, refuses any op but
-// cancel_pending and any realm but cfg's, and returns the `submit` bytes for
+// cancel_pending, any relay without exactly one canceller form and any realm
+// but cfg's, and returns the `submit` bytes for
 // /v1/transactions: the relayed intent and signatures with a `cp-authz`
 // (actor user, asserted at receivedAt) over the constant evidence, signed
 // with the CAK.
@@ -56,16 +57,20 @@ func RelayCancelSign(cfg *authorityclient.Config, relayed []byte, receivedAt tim
 	if cfg == nil {
 		return nil, cak.ErrNoConfig
 	}
-	r, err := ac.DecodeRelay(relayed)
+	// CheckRelay is the contract's whole relay rule: a cancel_pending intent
+	// and exactly one canceller form, sig_current_root or the legacy PoP pair.
+	// It returns what it decoded with its refusal, so a readable intent for
+	// another op is named as that.
+	r, err := ac.CheckRelay(relayed)
 	if err != nil {
+		if in, ierr := ac.DecodeIntent(r.Intent); ierr == nil && in.Op != ac.OpCancelPending {
+			return nil, ErrNotCancel
+		}
 		return nil, fmt.Errorf("%w: %w", ErrMalformed, err)
 	}
 	in, err := ac.DecodeIntent(r.Intent)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrMalformed, err)
-	}
-	if in.Op != ac.OpCancelPending {
-		return nil, ErrNotCancel
 	}
 	if in.RealmID != cfg.RealmID {
 		return nil, ErrRealm

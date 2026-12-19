@@ -17,7 +17,9 @@
 // final and is reported as a security event; it is never retried.
 //
 // The runtime database role may not delete a row or change its key, its
-// request bytes or its intent digest; this package needs no such change.
+// request bytes or its intent digest, nor insert a row in any state but
+// pending, and the schema refuses every update of a resolved row; this
+// package needs no such change.
 // Nothing in the server starts a Worker or writes a row yet; it ships dormant.
 package outbox
 
@@ -70,6 +72,9 @@ var (
 	ErrNotFound = errors.New("outbox: no row for the request id")
 	// ErrPending is a Deliver whose attempt left the row pending.
 	ErrPending = errors.New("outbox: the request is still pending")
+	// ErrIsolation is a ClaimForWriteTx in a transaction that is not READ
+	// COMMITTED.
+	ErrIsolation = errors.New("outbox: the write transaction must be READ COMMITTED")
 
 	errInvalidRow     = errors.New("outbox: invalid row")
 	errInvalidOutcome = errors.New("outbox: invalid outcome")
@@ -167,10 +172,26 @@ const rowColumns = `account_id, request_id, endpoint, lane, op, body, intent_dig
 // The lock covers a key that has no row yet: a transaction-scoped advisory
 // lock on the key's hash comes first, so a second writer of the same new key
 // waits until the first commits or rolls back, then sees its row instead of
-// signing a second time. Two keys whose hashes collide only wait for each
-// other.
+// signing a second time. The hashed text starts with "authority_outbox:", so
+// the lock shares no key with another feature's advisory locks; two keys
+// whose hashes collide only wait for each other.
+//
+// tx must be READ COMMITTED; any other level is ErrIsolation, before the
+// lock. The read after the lock wait must see the row the first writer
+// committed during it. READ COMMITTED takes a snapshot per statement, so it
+// does. REPEATABLE READ and SERIALIZABLE take the snapshot at the
+// transaction's first statement, which can come before the wait, and the
+// first writer's row would stay hidden: the second writer would sign again.
 func ClaimForWriteTx(ctx context.Context, tx *sql.Tx, key Key) (*Row, error) {
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text || '/' || $2::text, 0))`,
+	var level string
+	if err := tx.QueryRowContext(ctx, `SHOW transaction_isolation`).Scan(&level); err != nil {
+		return nil, fmt.Errorf("outbox: read isolation: %w", err)
+	}
+	if level != "read committed" {
+		return nil, ErrIsolation
+	}
+	if _, err := tx.ExecContext(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended('authority_outbox:' || $1::text || '/' || $2::text, 0))`,
 		key.AccountID, key.RequestID); err != nil {
 		return nil, fmt.Errorf("outbox: lock key: %w", err)
 	}

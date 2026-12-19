@@ -4,9 +4,10 @@
 // already stored.
 //
 // TxSign checks, in order: the request's shape and realm; the refusals that
-// hold for every operation (only actor user; never `recover`; never a cancel
-// that carries a recovery-key signature, which only the recovery relay may
-// forward); that the operation is enabled here; the credential-epoch guard;
+// hold for every operation (only actor user; never evidence that claims an
+// operator's assistance; never `recover`; never a cancel that carries a
+// recovery-key signature, which only the recovery relay may forward); that
+// the operation is enabled here; the credential-epoch guard;
 // the outbox, where a stored request with the same intent is returned as it
 // is and one with another intent is refused; then the operation's own
 // preconditions. Only then does it sign and store.
@@ -47,6 +48,9 @@ var (
 	// ErrActor is any actor but user: an operator signs only through the
 	// operator entry point, and a restore is never signed.
 	ErrActor = errors.New("txsign: only actor user may be signed here")
+	// ErrOperatorAssisted is evidence with operator_assisted set: only the
+	// operator entry point signs an operator's assistance.
+	ErrOperatorAssisted = errors.New("txsign: operator-assisted evidence is signed only by the operator entry point")
 	// ErrRecover is the recover op, which only the recovery relay forwards.
 	ErrRecover = errors.New("txsign: recover is signed only by the recovery relay")
 	// ErrRecoveryCancel is a cancel carrying a recovery-key signature, which
@@ -142,6 +146,8 @@ func refuseAlways(req *Request, p parsed) error {
 	switch {
 	case req.Actor != ac.ActorUser:
 		return ErrActor
+	case req.Evidence.OperatorAssisted != 0:
+		return ErrOperatorAssisted
 	case p.op == ac.OpRecover:
 		return ErrRecover
 	case p.recoverySig && (p.op == ac.OpCancelPending || p.op == ac.OpCancelRecoveryBind):
@@ -153,8 +159,9 @@ func refuseAlways(req *Request, p parsed) error {
 // TxSign signs req inside tx and stores it as a pending outbox row, which it
 // returns. A request already stored with the same intent digest returns the
 // stored row without signing again; one stored with another digest is
-// outbox.ErrDigestMismatch. Any error leaves nothing written by TxSign, and
-// the caller must roll tx back.
+// outbox.ErrDigestMismatch. tx must be READ COMMITTED, or the outbox claim
+// refuses it with outbox.ErrIsolation before anything is signed. Any error
+// leaves nothing written by TxSign, and the caller must roll tx back.
 func TxSign(ctx context.Context, tx *sql.Tx, req Request) (outbox.Row, error) {
 	if req.Config == nil {
 		return outbox.Row{}, cak.ErrNoConfig
@@ -228,6 +235,11 @@ func outboxKey(p parsed) (outbox.Key, error) {
 
 // signBody signs the authorization and returns the body with it filled in.
 func signBody(req *Request, p parsed) ([]byte, error) {
+	// Checked again here, after the op's precondition: a precondition may
+	// narrow the evidence but must never make it operator-assisted.
+	if req.Evidence.OperatorAssisted != 0 {
+		return nil, ErrOperatorAssisted
+	}
 	k, err := keyFor(req.Config)
 	if err != nil {
 		return nil, fmt.Errorf("txsign: %w", err)

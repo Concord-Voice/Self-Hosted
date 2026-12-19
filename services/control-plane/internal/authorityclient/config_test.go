@@ -304,6 +304,37 @@ func TestConfigFormatsWithoutKeys(t *testing.T) {
 	assert.Contains(t, out, r.ID)
 }
 
+// Only LoadConfig marks a Config as loaded: build records the point it
+// verified, but a Config from build or from a literal hands out none.
+func TestCAKPublicKeyIsHandedOutOnlyForALoadedConfig(t *testing.T) {
+	r := authoritytest.NewRealm(t)
+	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS, time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, authoritytest.Point(r.CAK), cfg.cakPoint, "build records the verified point")
+	for name, c := range map[string]*Config{
+		"built":     cfg,
+		"a literal": {RealmID: r.ID, Delegation: cfg.Delegation, CredentialsDir: testCreds},
+		"nil":       nil,
+	} {
+		pt, ok := c.CAKPublicKey()
+		assert.False(t, ok, name)
+		assert.Nil(t, pt, name)
+	}
+}
+
+// dropKey zeroes the scalar's words in place, and survives a key without one.
+func TestDropKeyClearsTheScalar(t *testing.T) {
+	k := newKey(t)
+	words := k.D.Bits() //nolint:staticcheck // D is read only to prove it is cleared
+	require.NotEmpty(t, words)
+	dropKey(k)
+	for i, w := range words {
+		assert.Zero(t, w, "word %d of the scalar", i)
+	}
+	assert.Zero(t, k.D.Sign()) //nolint:staticcheck // D is read only to prove it is cleared
+	assert.NotPanics(t, func() { dropKey(nil); dropKey(&ecdsa.PrivateKey{}) })
+}
+
 func TestNewClientUsesTheConfigsKeysAndPoints(t *testing.T) {
 	r := authoritytest.NewRealm(t)
 	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS, time.Now())
@@ -389,6 +420,17 @@ func TestLoadConfigFromFilesOnLinux(t *testing.T) {
 		assert.Equal(t, r.Current.Msg, cfg.Delegation.Encode())
 		assert.True(t, cfg.tlsKey.Equal(r.CPTLS), "the TLS key read is the one written")
 		assert.Equal(t, env[EnvCredentialsDir], cfg.CredentialsDir, "the signing tree reads the CAK from here")
+
+		// The verified CAK point is recorded at load, handed out as a copy,
+		// and unaffected by a later change to the delegation.
+		pt, ok := cfg.CAKPublicKey()
+		require.True(t, ok, "a loaded Config carries its verified CAK")
+		assert.Equal(t, authoritytest.Point(r.CAK), pt)
+		pt[1] ^= 0xff
+		cfg.Delegation.CAKPublicKeys = [][]byte{authoritytest.Point(newKey(t))}
+		again, ok := cfg.CAKPublicKey()
+		require.True(t, ok)
+		assert.Equal(t, authoritytest.Point(r.CAK), again)
 	})
 	t.Run("CAK not in the trust", func(t *testing.T) {
 		env := realmFiles(t, r, newKey(t), r.CPTLS)

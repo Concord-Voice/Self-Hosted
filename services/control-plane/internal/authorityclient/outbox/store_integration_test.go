@@ -476,7 +476,7 @@ func TestDeliverReturnsTheRecordedOutcome(t *testing.T) {
 	t.Run("committed, then the stored row without a send", func(t *testing.T) {
 		r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
 		insert(t, db, r)
-		body := committedBody(t)
+		body := committedBody(t, r.Key)
 		p := &answer{t: t, status: http.StatusOK, body: body}
 		w, _, _ := testWorker(t, db, p)
 
@@ -503,7 +503,7 @@ func TestDeliverReturnsTheRecordedOutcome(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, applied)
 			require.NoError(t, tx.Commit())
-			return http.StatusOK, committedBody(t), nil
+			return http.StatusOK, committedBody(t, r.Key), nil
 		}))
 		o, err := w.Deliver(t.Context(), r.Key)
 		require.NoError(t, err)
@@ -531,7 +531,7 @@ func TestDeliverReturnsTheRecordedOutcome(t *testing.T) {
 		assert.Equal(t, []State{StateConflict}, ev.securityEvents())
 	})
 	t.Run("an absent row", func(t *testing.T) {
-		p := &answer{t: t, status: http.StatusOK, body: committedBody(t)}
+		p := &answer{t: t, status: http.StatusOK, body: committedBody(t, newKey())}
 		w, _, _ := testWorker(t, db, p)
 		_, err := w.Deliver(t.Context(), newKey())
 		assert.ErrorIs(t, err, ErrNotFound)
@@ -543,7 +543,7 @@ func TestRunSendsDueRowsUntilCancelled(t *testing.T) {
 	db := outboxDB(t)
 	r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
 	insert(t, db, r)
-	body := committedBody(t)
+	body := committedBody(t, r.Key)
 	var sent []byte
 	w, _, ev := testWorker(t, db, fakePoster(func(_ context.Context, ln send.Lane, ep send.Endpoint, b []byte) (int, []byte, error) {
 		assert.Equal(t, send.LaneMain, ln)
@@ -585,4 +585,121 @@ func TestADatabaseFailureReachesTheErrorHook(t *testing.T) {
 	assert.False(t, worked)
 	require.Error(t, err)
 	assert.Equal(t, []string{OpClaim}, ev.errs)
+}
+
+// A resolved row is final in the schema: the runtime role's column grants
+// would allow an update of its state, outcome or timing, and the table's
+// trigger refuses every one, while a pending row beside it still moves.
+func TestAResolvedRowRefusesEveryUpdate(t *testing.T) {
+	db := outboxDB(t)
+	resolved := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+	insert(t, db, resolved)
+	tx, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	applied, err := RecordOutcomeTx(t.Context(), tx, resolved.Key, Outcome{State: StateRefused, Body: []byte("refused")})
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.NoError(t, tx.Commit())
+	still := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+	insert(t, db, still)
+
+	const where = ` WHERE account_id = $1 AND request_id = $2`
+	for name, stmt := range map[string]string{
+		"rewrite the outcome": `UPDATE authority_outbox SET outcome = '\x6f74686572'::bytea` + where,
+		"change the state":    `UPDATE authority_outbox SET state = 'committed'` + where,
+		"reopen the row":      `UPDATE authority_outbox SET state = 'pending', outcome = NULL, resolved_at = NULL` + where,
+		"touch the attempts":  `UPDATE authority_outbox SET attempts = attempts + 1` + where,
+		"take a lease":        `UPDATE authority_outbox SET claimed_until = NOW()` + where,
+		"set a class":         `UPDATE authority_outbox SET last_error_class = 'timeout'` + where,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := db.ExecContext(t.Context(), stmt, resolved.AccountID, resolved.RequestID)
+			var pqErr *pq.Error
+			require.ErrorAs(t, err, &pqErr, "the update of a resolved row must fail")
+			assert.EqualValues(t, "55000", pqErr.Code)
+		})
+	}
+	got := read(t, db, resolved.Key)
+	assert.Equal(t, StateRefused, got.State)
+	assert.Equal(t, []byte("refused"), got.Outcome)
+	assert.Zero(t, got.Attempts)
+
+	// The trigger refuses only a resolved row: the same role still updates a
+	// pending one.
+	res, err := db.ExecContext(t.Context(), `UPDATE authority_outbox SET last_error_class = 'timeout'
+		WHERE account_id = $1 AND request_id = $2`, still.AccountID, still.RequestID)
+	require.NoError(t, err)
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, n)
+}
+
+// The runtime role inserts only the request columns: a row that names its
+// own state, outcome or timing is refused, so no row starts resolved.
+func TestTheRuntimeRoleCannotInsertARowWithItsState(t *testing.T) {
+	db := outboxDB(t)
+	r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+	const (
+		into   = `INSERT INTO authority_outbox (account_id, request_id, endpoint, lane, op, body, intent_digest`
+		values = `) VALUES ($1, $2, 'transactions', 'main', $3, $4, $5`
+	)
+	for name, stmt := range map[string]string{
+		"a state":        into + `, state` + values + `, 'pending')`,
+		"a resolved row": into + `, state, outcome, resolved_at` + values + `, 'committed', '\x01'::bytea, NOW())`,
+		"an attempt":     into + `, attempts` + values + `, 0)`,
+		"a due time":     into + `, next_attempt_at` + values + `, NOW())`,
+		"a creation":     into + `, created_at` + values + `, NOW())`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := db.ExecContext(t.Context(), stmt, r.AccountID, r.RequestID, r.Op, r.Body, r.IntentDigest)
+			var pqErr *pq.Error
+			require.ErrorAs(t, err, &pqErr, "the insert must fail")
+			assert.EqualValues(t, "42501", pqErr.Code, "insufficient_privilege")
+		})
+	}
+	assert.Nil(t, read(t, db, r.Key), "nothing was stored")
+}
+
+// ClaimForWriteTx refuses a transaction above READ COMMITTED before it takes
+// the key's lock: the transaction's snapshot could predate the lock wait.
+func TestClaimForWriteRefusesAnyIsolationButReadCommitted(t *testing.T) {
+	db := outboxDB(t)
+	r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+	for _, level := range []sql.IsolationLevel{sql.LevelRepeatableRead, sql.LevelSerializable} {
+		t.Run(level.String(), func(t *testing.T) {
+			tx, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: level})
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, tx.Rollback()) }()
+			got, err := ClaimForWriteTx(t.Context(), tx, r.Key)
+			require.ErrorIs(t, err, ErrIsolation)
+			assert.Nil(t, got)
+
+			// The refusal came before the lock: another transaction takes it
+			// at once.
+			other, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, other.Rollback()) }()
+			var locked bool
+			require.NoError(t, other.QueryRowContext(t.Context(),
+				`SELECT pg_try_advisory_xact_lock(hashtextextended('authority_outbox:' || $1::text || '/' || $2::text, 0))`,
+				r.AccountID, r.RequestID).Scan(&locked))
+			assert.True(t, locked, "the refused claim holds no lock on the key")
+		})
+	}
+	tx, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, tx.Rollback()) }()
+	got, err := ClaimForWriteTx(t.Context(), tx, r.Key)
+	require.NoError(t, err, "READ COMMITTED is accepted")
+	assert.Nil(t, got)
+
+	// The accepted claim holds the key's lock, under the prefixed text.
+	other, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, other.Rollback()) }()
+	var locked bool
+	require.NoError(t, other.QueryRowContext(t.Context(),
+		`SELECT pg_try_advisory_xact_lock(hashtextextended('authority_outbox:' || $1::text || '/' || $2::text, 0))`,
+		r.AccountID, r.RequestID).Scan(&locked))
+	assert.False(t, locked, "the claim holds the prefixed advisory lock")
 }

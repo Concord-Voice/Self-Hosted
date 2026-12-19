@@ -199,3 +199,29 @@ func TestAPreconditionRefusalWritesNothing(t *testing.T) {
 	assert.Zero(t, key.n)
 	assert.Zero(t, countRows(t, db))
 }
+
+// TxSign under REPEATABLE READ or SERIALIZABLE is refused before it signs:
+// the transaction's snapshot could predate the outbox lock's wait and hide a
+// first writer's row.
+func TestTxSignRefusesAnyIsolationButReadCommitted(t *testing.T) {
+	db, _ := signDB(t)
+	key := useKey(t)
+	runs := enableForTest(t, ac.OpSuspend, nil)
+	for _, level := range []sql.IsolationLevel{sql.LevelRepeatableRead, sql.LevelSerializable} {
+		t.Run(level.String(), func(t *testing.T) {
+			req := userReq(t, db, ac.OpSuspend)
+			tx, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: level})
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, tx.Rollback()) }()
+			_, err = TxSign(t.Context(), tx, req)
+			require.ErrorIs(t, err, outbox.ErrIsolation)
+		})
+	}
+	assert.Zero(t, key.n, "nothing is signed")
+	assert.Zero(t, *runs, "no precondition runs")
+	assert.Zero(t, countRows(t, db))
+
+	_, err := inTx(t, db, userReq(t, db, ac.OpSuspend))
+	require.NoError(t, err, "the default READ COMMITTED transaction is signed")
+	assert.Equal(t, 1, key.n)
+}

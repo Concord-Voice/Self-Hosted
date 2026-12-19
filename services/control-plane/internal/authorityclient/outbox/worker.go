@@ -306,13 +306,14 @@ type verdict struct {
 
 // classify maps one send's answer to a verdict. Only the authority's
 // documented answers are final, each checked against its layout: 200
-// `committed` on either endpoint, `device-committed` on the device endpoint,
-// or a `refused` that names this request; 400 with an `error` envelope; and
-// 409 with the request_conflict envelope. Everything else stays pending: 503,
-// a timeout, a lost connection, an unexpected status, and a body that does
-// not hold its status's layout. The pinned authority's answers are
-// deterministic for identical bytes, so an unreadable one is retried rather
-// than guessed at.
+// `committed` on either endpoint or `device-committed` on the device
+// endpoint, whose result names this row's account and request, or a
+// `refused` that names this request; 400 with an `error` envelope; and 409
+// with the request_conflict envelope. Everything else stays pending: 503, a
+// timeout, a lost connection, an unexpected status, a body that does not
+// hold its status's layout, and an answer for another request. The pinned
+// authority's answers are deterministic for identical bytes, so an
+// unreadable one is retried rather than guessed at.
 func classify(key Key, ep send.Endpoint, status int, body []byte, err error) verdict {
 	if err != nil {
 		return pending(errorClass(err))
@@ -320,13 +321,11 @@ func classify(key Key, ep send.Endpoint, status int, body []byte, err error) ver
 	final := func(s State) verdict { return verdict{state: s, body: body} }
 	switch status {
 	case http.StatusOK:
-		if _, derr := ac.DecodeCommitted(body); derr == nil {
-			return final(StateCommitted)
-		}
-		if ep == send.EndpointDeviceTransactions {
-			if _, derr := ac.DecodeDeviceCommitted(body); derr == nil {
-				return final(StateCommitted)
+		if account, request, ok := committedFor(ep, body); ok {
+			if account != key.AccountID.String() || request != key.RequestID.String() {
+				return pending(classMismatched)
 			}
+			return final(StateCommitted)
 		}
 		if r, derr := ac.DecodeRefused(body); derr == nil {
 			if r.RequestID != key.RequestID.String() {
@@ -352,6 +351,32 @@ func classify(key Key, ep send.Endpoint, status int, body []byte, err error) ver
 }
 
 func pending(class string) verdict { return verdict{state: StatePending, class: class} }
+
+// committedFor reports whether body is a 200 commit for ep, and returns the
+// account and request ids its result names: a `committed` on either endpoint
+// names them in its result, a `device-committed` on the device endpoint in
+// its bundle's device result. The ids are the contract's canonical lowercase
+// form, as uuid.UUID's String writes them. A commit whose nested result does
+// not decode is not one.
+func committedFor(ep send.Endpoint, body []byte) (account, request string, ok bool) {
+	if c, err := ac.DecodeCommitted(body); err == nil {
+		r, err := ac.DecodeResult(c.Result)
+		return r.AccountID, r.RequestID, err == nil
+	}
+	if ep != send.EndpointDeviceTransactions {
+		return "", "", false
+	}
+	dc, err := ac.DecodeDeviceCommitted(body)
+	if err != nil {
+		return "", "", false
+	}
+	b, err := ac.DecodeDeviceBundle(dc.DeviceBundle)
+	if err != nil {
+		return "", "", false
+	}
+	r, err := ac.DecodeDeviceResult(b.DeviceResult)
+	return r.AccountID, r.RequestID, err == nil
+}
 
 // errorClass names a failed send. A walk that found every node a standby is
 // not_leader; one that reached no node is unreachable.

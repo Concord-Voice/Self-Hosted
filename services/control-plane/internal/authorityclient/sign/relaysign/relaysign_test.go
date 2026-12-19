@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/sign/internal/authz"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/sign/internal/cak"
@@ -127,6 +128,58 @@ func TestRelayCancelSignRefusesEveryOtherOp(t *testing.T) {
 		})
 	}
 	assert.Zero(t, key.n, "nothing is signed for a refused op")
+}
+
+func randBytes(t *testing.T, n int) []byte {
+	t.Helper()
+	b := make([]byte, n)
+	_, err := rand.Read(b)
+	require.NoError(t, err)
+	return b
+}
+
+// A relay must carry exactly one canceller form: sig_current_root alone, or
+// the legacy PoP signature with its SPKI. No form, half the legacy pair, or
+// both forms is malformed, and nothing is signed.
+func TestRelayCancelSignRequiresExactlyOneCancellerForm(t *testing.T) {
+	cfg := testConfig()
+	key := useKey(t)
+	intent := intentFor(t, cfg, ac.OpCancelPending)
+	root, pop, spki := randBytes(t, 96), randBytes(t, 512), authoritytest.FakeEKSPKI(t)
+	for name, r := range map[string]ac.Relay{
+		"no signature":             {Intent: intent},
+		"legacy signature alone":   {Intent: intent, LegacyPopSig: pop},
+		"legacy SPKI alone":        {Intent: intent, LegacySPKI: spki},
+		"root and the legacy pair": {Intent: intent, SigCurrentRoot: root, LegacyPopSig: pop, LegacySPKI: spki},
+		"root and a legacy half":   {Intent: intent, SigCurrentRoot: root, LegacySPKI: spki},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := r.Encode()
+			require.NotNil(t, b, "the relay encodes; only the form rule refuses it")
+			_, err := RelayCancelSign(cfg, b, time.Now())
+			require.ErrorIs(t, err, ErrMalformed)
+		})
+	}
+	assert.Zero(t, key.n, "nothing is signed for a refused form")
+
+	for name, r := range map[string]ac.Relay{
+		"sig_current_root":    {Intent: intent, SigCurrentRoot: root},
+		"the legacy PoP pair": {Intent: intent, LegacyPopSig: pop, LegacySPKI: spki},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := r.Encode()
+			require.NotNil(t, b)
+			body, err := RelayCancelSign(cfg, b, time.Now())
+			require.NoError(t, err)
+			sub, err := ac.DecodeSubmit(body)
+			require.NoError(t, err)
+			assert.Equal(t, r.SigCurrentRoot, sub.SigCurrentRoot)
+			assert.Equal(t, r.LegacyPopSig, sub.LegacyPopSig)
+			assert.Equal(t, r.LegacySPKI, sub.LegacySPKI)
+			assert.True(t, ac.VerifyP384(key.k.PublicKey(), sub.CPAuthz, sub.CPAuthzSig))
+		})
+	}
+	assert.Equal(t, 2, key.n, "each valid form is signed once")
 }
 
 func TestRelayCancelSignRefusesBadInput(t *testing.T) {
