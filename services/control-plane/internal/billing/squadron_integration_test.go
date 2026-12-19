@@ -215,7 +215,7 @@ func TestSquadron_PlanChangeGuardAndReconcileFILOAndPhantomGrace(t *testing.T) {
 	payer, subID, sub := env.squadronPayer(t, PlanSquadron8Mach1, LookupKeySquadron8Mach1Monthly)
 
 	// Seat 4 friends (exceeds Squadron-4 capacity of 3).
-	var seatIDs []string
+	seatIDs := make([]string, 0, 4)
 	now := time.Now().UTC()
 	for i := range 4 {
 		f := env.friend(t, payer)

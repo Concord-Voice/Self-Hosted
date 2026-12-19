@@ -156,16 +156,16 @@ func (s *Service) planChangeAccountForPlan(c *gin.Context, targetPlan string) (*
 		return nil, "", "", false
 	}
 	ctx := c.Request.Context()
-	if !s.checkPlanChangeSeatCapacity(c, ctx, conn, subID, targetPlan) {
+	if !s.checkPlanChangeSeatCapacity(c, conn, subID, targetPlan) {
 		s.unlockSubscription(ctx, conn, subID)
 		return nil, "", "", false
 	}
 	return conn, subID, customer, true
 }
 
-func (s *Service) checkPlanChangeSeatCapacity(c *gin.Context, ctx context.Context, conn *sql.Conn, subID, targetPlan string) bool {
+func (s *Service) checkPlanChangeSeatCapacity(c *gin.Context, conn *sql.Conn, subID, targetPlan string) bool {
 	var activeSeats int
-	err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM subscription_seats s
+	err := conn.QueryRowContext(c.Request.Context(), `SELECT COUNT(*) FROM subscription_seats s
 		JOIN subscriptions p ON p.id = s.subscription_id
 		WHERE p.stripe_subscription_id = $1 AND s.state IN ('active', 'leaving')`, subID).Scan(&activeSeats)
 	if err != nil {
