@@ -86,3 +86,32 @@ func TestDeleteAccountGrantsPhantomSquadronGrace(t *testing.T) {
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM user_conversion_graces WHERE user_id = $1 AND source_plan = 'squadron4_mach1' AND grace_consumed_at IS NULL`, member).Scan(&graceCount))
 	assert.Equal(t, 1, graceCount, "Phantom Squadron grace must survive Captain erasure CASCADE")
 }
+
+func TestDeleteAccount_LeavingSeatGraceAndPrelockedDriftGuard(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	captain, leavingMember := testdb.CreateUser(t, db), testdb.CreateUser(t, db)
+	var subID uuid.UUID
+	require.NoError(t, db.QueryRow(`INSERT INTO subscriptions
+		(user_id, tier, status, source, current_period_end, stripe_customer_id, stripe_subscription_id, plan)
+		VALUES ($1, 'premium', 'active', 'stripe', $2, $3, $4, 'squadron8_mach2') RETURNING id`,
+		captain, time.Now().Add(24*time.Hour), "cus_"+uuid.NewString(), "sub_"+uuid.NewString()).Scan(&subID))
+	_, err := db.Exec(`INSERT INTO subscription_seats
+		(subscription_id, payer_user_id, holder_user_id, state, invite_expires_at, activated_at, leaving_at)
+		VALUES ($1, $2, $3, 'leaving', NOW() + INTERVAL '7 days', NOW(), NOW())`, subID, captain, leavingMember)
+	require.NoError(t, err)
+
+	// Passing nil prelockedSurvivors to captureErasedSeats must fail closed with ErrErasureCandidateSetDrifted.
+	tx, err := db.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = captureErasedSeats(context.Background(), tx, captain.String(), nil)
+	assert.ErrorIs(t, err, ErrErasureCandidateSetDrifted)
+	_ = tx.Rollback()
+
+	service, _ := newAccountServiceWithRail(t, db)
+	require.NoError(t, service.DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, captain.String()), captain.String()))
+	var graceCount int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM user_conversion_graces WHERE user_id = $1 AND source_plan = 'squadron8_mach2'`, leavingMember).Scan(&graceCount))
+	assert.Equal(t, 1, graceCount)
+}

@@ -109,7 +109,7 @@ func (s *Service) CheckoutSession(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	price, trialDays, ok := s.resolveCheckoutInputs(c, ctx, userID, req)
+	price, trialDays, ok := s.resolveCheckoutInputs(c, userID, req)
 	if !ok {
 		return
 	}
@@ -164,7 +164,8 @@ func (s *Service) CheckoutSession(c *gin.Context) {
 	})
 }
 
-func (s *Service) resolveCheckoutInputs(c *gin.Context, ctx context.Context, userID uuid.UUID, req checkoutRequest) (*stripe.Price, int64, bool) {
+func (s *Service) resolveCheckoutInputs(c *gin.Context, userID uuid.UUID, req checkoutRequest) (*stripe.Price, int64, bool) {
+	ctx := c.Request.Context()
 	price, err := s.resolvePrice(ctx, req.Plan, req.Interval)
 	if err != nil {
 		s.logCatalogFailure(err)
