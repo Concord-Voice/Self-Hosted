@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { EntitlementResolver, ResolvedVoiceEntitlements } from '../src/lib/entitlementResolver.js';
 import {
@@ -15,10 +15,11 @@ import {
 } from '../src/lib/tierChangeEnforcer.js';
 import { UserSocketIndex } from '../src/lib/userSocketIndex.js';
 
-const SECRET = 'test-shared-jwt-secret';
+const SECRET = randomBytes(32).toString('hex');
 const USER_1 = '6ba7b810-9dad-11d1-80b4-00c04fd430c8';
 const USER_2 = '6ba7b812-9dad-11d1-80b4-00c04fd430c8';
 const ROOM_1 = '6ba7b811-9dad-11d1-80b4-00c04fd430c8';
+const DM_ROOM = '6ba7b813-9dad-11d1-80b4-00c04fd430c8';
 
 const FREE_ENT: MediaEntitlement = {
   tier: 'free',
@@ -327,6 +328,43 @@ describe('TierChangeEnforcer', () => {
     );
     expect(h.admitted.get(ROOM_1)).toEqual(PREMIUM_ENT);
     expect(h.socketData.tier).toBe('premium');
+  });
+
+  it('uses the base entitlement for both a stale channel and a DM omitted by resolution', async () => {
+    const h = createHarness({
+      userTier: 'free',
+      entitlementVersion: 6n,
+      baseEntitlements: FREE_ENT,
+      channelEntitlements: {},
+    });
+    h.admitted.set(ROOM_1, FREE_ENT);
+    h.userSocketIndex.add(USER_1, 'sock-1');
+    h.roomManager.getUserRooms.mockReturnValue([
+      { roomId: ROOM_1, socketId: 'sock-1', entitlement: FREE_ENT },
+      { roomId: DM_ROOM, socketId: 'sock-1', entitlement: FREE_ENT },
+    ]);
+
+    await h.enforcer.handleEnvelope(signEnvelope(USER_1, '6', false, h.nowMs));
+    await h.enforcer.flush();
+
+    expect(h.resolver.resolve).toHaveBeenCalledWith(
+      USER_1,
+      [ROOM_1, DM_ROOM],
+      undefined
+    );
+    expect(h.roomManager.updateParticipantEntitlement).toHaveBeenNthCalledWith(
+      1,
+      ROOM_1,
+      USER_1,
+      FREE_ENT
+    );
+    expect(h.roomManager.updateParticipantEntitlement).toHaveBeenNthCalledWith(
+      2,
+      DM_ROOM,
+      USER_1,
+      FREE_ENT
+    );
+    expect(h.disconnected).toEqual([]);
   });
 
   it('closes A1->A2 join race via InFlightJoinFence', async () => {

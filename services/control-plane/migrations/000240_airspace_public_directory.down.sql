@@ -8,11 +8,8 @@ BEGIN
         SELECT 1 FROM information_schema.tables
         WHERE table_schema = current_schema() AND table_name = 'server_directory_listings'
     ) THEN
-        IF EXISTS (
-            SELECT 1 FROM server_directory_listings
-            WHERE is_listed = TRUE OR delisted_at IS NOT NULL
-        ) THEN
-            RAISE EXCEPTION 'cannot roll back 000240_airspace_public_directory: server_directory_listings contains active or delisted rows'
+        IF EXISTS (SELECT 1 FROM server_directory_listings) THEN
+            RAISE EXCEPTION 'cannot roll back 000240_airspace_public_directory: server_directory_listings contains persisted rows'
                 USING ERRCODE = 'restrict_violation';
         END IF;
     END IF;
