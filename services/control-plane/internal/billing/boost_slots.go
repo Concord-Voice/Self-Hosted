@@ -295,7 +295,7 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	slot, ok := s.preflightBoostSlotAssign(c, ctx, userID, targetServerID)
+	slot, ok := s.preflightBoostSlotAssign(ctx, c, userID, targetServerID)
 	if !ok {
 		return
 	}
@@ -308,7 +308,7 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	updated, ok := s.lockAndVerifyBoostSlotAssignTx(c, ctx, tx, slot, userID, targetServerID)
+	updated, ok := s.lockAndVerifyBoostSlotAssignTx(ctx, c, tx, slot, userID, targetServerID)
 	if !ok {
 		return
 	}
@@ -327,7 +327,7 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 		return
 	}
 
-	moveOut, ok := s.applyBoostSlotAssignTx(c, ctx, tx, userID, targetServerID, &updated, now)
+	moveOut, ok := s.applyBoostSlotAssignTx(ctx, c, tx, userID, targetServerID, &updated, now)
 	if !ok {
 		return
 	}
@@ -352,7 +352,7 @@ type boostSlotAssignOutcome struct {
 	newBefore, newAfter string
 }
 
-func (s *Service) preflightBoostSlotAssign(c *gin.Context, ctx context.Context, userID, targetServerID uuid.UUID) (boostSlotRow, bool) {
+func (s *Service) preflightBoostSlotAssign(ctx context.Context, c *gin.Context, userID, targetServerID uuid.UUID) (boostSlotRow, bool) {
 	slot, err := s.loadCallerBoostSlotUnlocked(ctx, userID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -378,7 +378,7 @@ func (s *Service) preflightBoostSlotAssign(c *gin.Context, ctx context.Context, 
 }
 
 func (s *Service) lockAndVerifyBoostSlotAssignTx(
-	c *gin.Context, ctx context.Context, tx *sql.Tx, slot boostSlotRow, userID, targetServerID uuid.UUID,
+	ctx context.Context, c *gin.Context, tx *sql.Tx, slot boostSlotRow, userID, targetServerID uuid.UUID,
 ) (boostSlotRow, bool) {
 	if _, err := tx.ExecContext(ctx, seatAdvisoryLockSQL, slot.stripeSubID); err != nil {
 		s.Log.Error("billing: boost slot advisory lock failed", logKeyUserID, userID.String(), logKeyErrorClass, errorClass(err))
@@ -428,7 +428,7 @@ func (s *Service) lockAndVerifyBoostSlotAssignTx(
 }
 
 func (s *Service) applyBoostSlotAssignTx(
-	c *gin.Context, ctx context.Context, tx *sql.Tx, userID, targetServerID uuid.UUID, updated *boostSlotRow, now time.Time,
+	ctx context.Context, c *gin.Context, tx *sql.Tx, userID, targetServerID uuid.UUID, updated *boostSlotRow, now time.Time,
 ) (boostSlotAssignOutcome, bool) {
 	var out boostSlotAssignOutcome
 	armCooldown := updated.assignedServerID.Valid
@@ -545,12 +545,12 @@ func (s *Service) RevokeBoostSlotServer(c *gin.Context) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	current, ok := s.lockBoostSlotForRevokeTx(c, ctx, tx, slot, userID)
+	current, ok := s.lockBoostSlotForRevokeTx(ctx, c, tx, slot, userID)
 	if !ok {
 		return
 	}
 	serverID := current.assignedServerID.UUID
-	before, after, cooldownUntil, ok := s.applyBoostSlotRevokeTx(c, ctx, tx, current.slotID, serverID, current.cooldownUntil)
+	before, after, cooldownUntil, ok := s.applyBoostSlotRevokeTx(ctx, c, tx, current.slotID, serverID, current.cooldownUntil)
 	if !ok {
 		return
 	}
@@ -569,7 +569,7 @@ func (s *Service) RevokeBoostSlotServer(c *gin.Context) {
 }
 
 func (s *Service) lockBoostSlotForRevokeTx(
-	c *gin.Context, ctx context.Context, tx *sql.Tx, slot boostSlotRow, userID uuid.UUID,
+	ctx context.Context, c *gin.Context, tx *sql.Tx, slot boostSlotRow, userID uuid.UUID,
 ) (boostSlotRow, bool) {
 	if _, err := tx.ExecContext(ctx, seatAdvisoryLockSQL, slot.stripeSubID); err != nil {
 		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
@@ -612,7 +612,7 @@ func (s *Service) lockBoostSlotForRevokeTx(
 }
 
 func (s *Service) applyBoostSlotRevokeTx(
-	c *gin.Context, ctx context.Context, tx *sql.Tx, slotID, serverID uuid.UUID, existingCooldown sql.NullTime,
+	ctx context.Context, c *gin.Context, tx *sql.Tx, slotID, serverID uuid.UUID, existingCooldown sql.NullTime,
 ) (before, after string, cooldownUntil time.Time, ok bool) {
 	var err error
 	if before, err = resolveServerTierTx(ctx, tx, serverID); err != nil {
