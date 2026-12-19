@@ -2,8 +2,10 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -125,6 +127,12 @@ func (s *Service) CheckoutSession(c *gin.Context) {
 	if !ok {
 		return
 	}
+	trialDays, err := s.checkoutTrialDays(ctx, userID, req.Plan, eligible)
+	if err != nil {
+		s.logCheckoutFailure(err, "")
+		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+		return
+	}
 	cus, err := s.ensureCustomer(ctx, userID)
 	if err != nil {
 		s.logCheckoutFailure(err, "")
@@ -164,7 +172,7 @@ func (s *Service) CheckoutSession(c *gin.Context) {
 	if !s.invoiceSettled(c, cus) {
 		return
 	}
-	session, err := s.openSession(ctx, userID, cus, price, req.Plan, eligible)
+	session, err := s.openSession(ctx, userID, cus, price, req.Plan, trialDays)
 	if err != nil {
 		s.logCheckoutFailure(err, cus)
 		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
@@ -227,8 +235,8 @@ func (s *Service) customerHasLiveSubscription(ctx context.Context, cus string) (
 // openSession expires the Customer's open sessions and creates the new one.
 // If Stripe says the Customer is missing and a retrieve confirms it was
 // deleted, the mapping is replaced and the create retried once (F18).
-func (s *Service) openSession(ctx context.Context, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialEligible bool) (*stripe.CheckoutSession, error) {
-	session, err := s.createSession(ctx, userID, cus, price, plan, trialEligible)
+func (s *Service) openSession(ctx context.Context, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialDays int64) (*stripe.CheckoutSession, error) {
+	session, err := s.createSession(ctx, userID, cus, price, plan, trialDays)
 	if err == nil || !isCustomerMissing(err) {
 		return session, err
 	}
@@ -239,16 +247,16 @@ func (s *Service) openSession(ctx context.Context, userID uuid.UUID, cus string,
 	if err != nil {
 		return nil, err
 	}
-	return s.createSession(ctx, userID, fresh, price, plan, trialEligible)
+	return s.createSession(ctx, userID, fresh, price, plan, trialDays)
 }
 
-func (s *Service) createSession(ctx context.Context, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialEligible bool) (*stripe.CheckoutSession, error) {
+func (s *Service) createSession(ctx context.Context, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialDays int64) (*stripe.CheckoutSession, error) {
 	// Kept: S9 (2026-10-24) showed Stripe's one-subscription limit does not
 	// block concurrent completions (spec §8 step 5, R43).
 	if err := s.expireOpenSessions(ctx, cus); err != nil {
 		return nil, err
 	}
-	session, err := s.Stripe.V1CheckoutSessions.Create(ctx, s.sessionParams(userID, cus, price, plan, trialEligible))
+	session, err := s.Stripe.V1CheckoutSessions.Create(ctx, s.sessionParams(userID, cus, price, plan, trialDays))
 	if err != nil {
 		return nil, withStage("create_checkout_session", fmt.Errorf("billing: checkout: create session: %w", err))
 	}
@@ -275,9 +283,38 @@ func (s *Service) expireUnheldSession(ctx context.Context, sessionID, cus string
 	}
 }
 
+// checkoutTrialDays resolves the trial_period_days for Checkout: Supersonic
+// grants 30 days if trial-eligible, or max(30, remaining grace days) if
+// trial-eligible with live grace, or remaining grace days if trial-ineligible.
+func (s *Service) checkoutTrialDays(ctx context.Context, userID uuid.UUID, plan string, trialEligible bool) (int64, error) {
+	if plan != PlanSupersonic {
+		return 0, nil
+	}
+	var trialDays int64
+	if trialEligible {
+		trialDays = checkoutTrialDays
+	}
+	var graceUntil time.Time
+	err := s.DB.QueryRowContext(ctx, liveConversionGraceSQL, userID).Scan(&graceUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return trialDays, nil
+	}
+	if err != nil {
+		return 0, withStage("checkout_grace_check", fmt.Errorf("billing: checkout: read conversion grace: %w", err))
+	}
+	rem := int64(math.Ceil(graceUntil.Sub(s.now()).Hours() / 24))
+	if rem < 1 {
+		rem = 1
+	}
+	if rem > trialDays {
+		trialDays = rem
+	}
+	return trialDays, nil
+}
+
 // sessionParams builds the session create (spec §8 step 6). It never sets
 // allow_promotion_codes.
-func (s *Service) sessionParams(userID uuid.UUID, cus string, price *stripe.Price, plan string, trialEligible bool) *stripe.CheckoutSessionCreateParams {
+func (s *Service) sessionParams(userID uuid.UUID, cus string, price *stripe.Price, plan string, trialDays int64) *stripe.CheckoutSessionCreateParams {
 	params := &stripe.CheckoutSessionCreateParams{
 		Mode:                      stripe.String(string(stripe.CheckoutSessionModeSubscription)),
 		Customer:                  stripe.String(cus),
@@ -295,8 +332,8 @@ func (s *Service) sessionParams(userID uuid.UUID, cus string, price *stripe.Pric
 		SuccessURL: stripe.String(ReturnURLCheckoutSuccess),
 		CancelURL:  stripe.String(ReturnURLCheckoutCancel),
 	}
-	if trialEligible && plan == PlanSupersonic {
-		params.SubscriptionData.TrialPeriodDays = stripe.Int64(checkoutTrialDays)
+	if trialDays > 0 && plan == PlanSupersonic {
+		params.SubscriptionData.TrialPeriodDays = stripe.Int64(trialDays)
 	}
 	if s.foundersActive() {
 		params.Discounts = []*stripe.CheckoutSessionCreateDiscountParams{{Coupon: stripe.String(CouponFoundersID)}}

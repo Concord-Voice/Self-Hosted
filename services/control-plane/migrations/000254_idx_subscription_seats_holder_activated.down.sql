@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS idx_subscription_seats_holder_activated;

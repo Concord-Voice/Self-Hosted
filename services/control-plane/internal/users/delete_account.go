@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -181,11 +182,11 @@ type drainedObligation struct {
 // ErasedSeat is one Wing seat (#2033 PR-5) the erasure's cascade removes,
 // with the surviving party the erasure owes a push.
 type ErasedSeat struct {
-	SeatID   uuid.UUID
-	Survivor uuid.UUID
-	// Holder is true when the survivor held an active seat the erased user
-	// paid for, so the survivor may have lost premium.
-	Holder bool
+	SeatID     uuid.UUID
+	Survivor   uuid.UUID
+	Holder     bool
+	SourcePlan string
+	GraceUntil time.Time
 }
 
 // ErasedSeatNotifier tells the survivors of erased Wing seats after the
@@ -205,11 +206,13 @@ type ErasedBoostSlotNotifier func(ctx context.Context, slots []ErasedBoostSlot)
 // erasedSeatsQuery reads, before the cascade, the active seats the user pays
 // for (their holders) and the open seats the user holds or was invited to
 // (their payers). Read-only: the cascade deletes the rows (spec §10 step 2).
-const erasedSeatsQuery = `SELECT id, holder_user_id, TRUE FROM subscription_seats
-	WHERE payer_user_id = $1 AND state = 'active'
+const erasedSeatsQuery = `SELECT s.id, s.holder_user_id, TRUE, COALESCE(p.plan, '')
+	FROM subscription_seats s
+	JOIN subscriptions p ON p.id = s.subscription_id
+	WHERE s.payer_user_id = $1 AND s.state IN ('active', 'leaving')
 	UNION ALL
-	SELECT id, payer_user_id, FALSE FROM subscription_seats
-	WHERE holder_user_id = $1 AND state IN ('pending', 'active')`
+	SELECT id, payer_user_id, FALSE, '' FROM subscription_seats
+	WHERE holder_user_id = $1 AND state IN ('pending', 'active', 'leaving')`
 
 type committedAccountDeletion struct {
 	seats            []ErasedSeat
@@ -1891,13 +1894,26 @@ func captureErasedSeats(ctx context.Context, tx *sql.Tx, userID string) (seats [
 	}()
 	for rows.Next() {
 		var seat ErasedSeat
-		if err := rows.Scan(&seat.SeatID, &seat.Survivor, &seat.Holder); err != nil {
+		if err := rows.Scan(&seat.SeatID, &seat.Survivor, &seat.Holder, &seat.SourcePlan); err != nil {
 			return nil, fmt.Errorf("delete account: scan wing seat: %w", err)
 		}
 		seats = append(seats, seat)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("delete account: capture wing seats: %w", err)
+	}
+	graceUntil := time.Now().UTC().Add(7 * 24 * time.Hour)
+	for i := range seats {
+		if !seats[i].Holder || !strings.HasPrefix(seats[i].SourcePlan, "squadron") {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO user_conversion_graces (user_id, source_plan, grace_until) VALUES ($1, $2, $3)`,
+			seats[i].Survivor, seats[i].SourcePlan, graceUntil,
+		); err != nil {
+			return nil, fmt.Errorf("delete account: grant squadron grace: %w", err)
+		}
+		seats[i].GraceUntil = graceUntil
 	}
 	return seats, nil
 }

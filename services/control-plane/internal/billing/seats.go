@@ -33,13 +33,14 @@ import (
 const (
 	SeatStatePending  = "pending"
 	SeatStateActive   = "active"
+	SeatStateLeaving  = "leaving"
 	SeatStateDeclined = "declined"
 	SeatStateExpired  = "expired"
 	SeatStateRevoked  = "revoked"
 	SeatStateLeft     = "left"
 )
 
-// Seat end reasons (migration 000188).
+// Seat end reasons (migrations 000188, 000250).
 const (
 	seatEndPayerWithdrew     = "payer_withdrew"
 	seatEndPayerRevoked      = "payer_revoked"
@@ -49,13 +50,15 @@ const (
 	seatEndPlanChanged       = "plan_changed"
 	seatEndSubscriptionEnded = "subscription_ended"
 	seatEndDeclined          = "declined"
+	seatEndCapacityReduced   = "capacity_reduced"
 )
 
-// Seat WebSocket events (spec §9). Payloads carry ids only; the renderer
+// Seat WebSocket events. Payloads carry ids only; the renderer
 // refetches /subscriptions/me and takes names from its friend list.
 const (
-	EventSeatInvite  = "subscription_seat_invite"
-	EventSeatUpdated = "subscription_seat_updated"
+	EventSeatInvite   = "subscription_seat_invite"
+	EventSeatUpdated  = "subscription_seat_updated"
+	EventGraceStarted = "subscription_grace_started"
 )
 
 // Seat error classes, the {"error": ...} values of spec §8.
@@ -63,13 +66,24 @@ const (
 	seatErrNotEligible    = "invitee_not_eligible"
 	seatErrNotPayer       = "not_wing_payer"
 	seatErrOccupied       = "seat_occupied"
+	seatErrCapacityFull   = "seat_capacity_full"
 	seatErrCooldown       = "seat_cooldown"
+	seatErrRejoinCooldown = "squadron_rejoin_cooldown"
+	seatErrJoinLimit      = "squadron_join_limit"
 	seatErrNoSeat         = "no_seat"
 	seatErrInviteNotFound = "invite_not_found"
 	seatErrInviteExpired  = "invite_expired"
 	seatErrOwnSub         = "own_subscription_active"
 	seatErrAlreadyMember  = "already_seat_member"
 	checkoutErrSeatMember = "seat_member"
+)
+
+const (
+	squadronGraceDuration    = 7 * 24 * time.Hour
+	squadronGraceMinTenure   = 14 * 24 * time.Hour
+	squadronRejoinCooldown   = 30 * 24 * time.Hour
+	squadronJoinWindow       = 30 * 24 * time.Hour
+	squadronMaxJoinsInWindow = 3
 )
 
 const (
@@ -96,18 +110,23 @@ const (
 
 	lockUsersAscSQL = `SELECT id FROM users WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`
 
-	// payerWingSQL finds the caller's live premium Wing; with several, the
+	seatBearingPlansSQL = `('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3',
+		'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3',
+		'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3',
+		'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')`
+
+	// payerWingSQL finds the caller's live premium seat-bearing subscription; with several, the
 	// most recent. It takes no lock: the op re-checks under its locks.
-	payerWingSQL = `SELECT id, stripe_subscription_id FROM subscriptions
-		WHERE user_id = $1 AND source = 'stripe' AND plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3') AND tier = 'premium'
+	payerWingSQL = `SELECT id, stripe_subscription_id, plan FROM subscriptions
+		WHERE user_id = $1 AND source = 'stripe' AND plan IN ` + seatBearingPlansSQL + ` AND tier = 'premium'
 		  AND ` + entitlements.LiveRowPredicate + `
 		ORDER BY current_period_end DESC, created_at DESC, id
 		LIMIT 1`
 
 	// parentLiveSQL locks the parent FOR SHARE and reports whether it is
-	// still the payer's live premium Wing.
-	parentLiveSQL = `SELECT (user_id = $2 AND source = 'stripe' AND plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3') AND tier = 'premium'
-		AND ` + entitlements.LiveRowPredicate + `)
+	// still the payer's live premium seat-bearing subscription, along with its plan.
+	parentLiveSQL = `SELECT (user_id = $2 AND source = 'stripe' AND plan IN ` + seatBearingPlansSQL + ` AND tier = 'premium'
+		AND ` + entitlements.LiveRowPredicate + `), COALESCE(plan, '')
 		FROM subscriptions WHERE id = $1 FOR SHARE`
 
 	expireStaleInvitesSQL = `UPDATE subscription_seats
@@ -129,10 +148,36 @@ const (
 		        WHERE user_a_id = LEAST($1::uuid, $2::uuid) AND user_b_id = GREATEST($1::uuid, $2::uuid))`
 
 	openSeatHolderSQL = `SELECT holder_user_id FROM subscription_seats
-		WHERE subscription_id = $1 AND state IN ('pending', 'active')`
+		WHERE subscription_id = $1 AND state IN ('pending', 'active', 'leaving')`
 
 	openSeatForUpdateSQL = `SELECT id, holder_user_id, state FROM subscription_seats
-		WHERE subscription_id = $1 AND state IN ('pending', 'active') FOR UPDATE`
+		WHERE subscription_id = $1 AND state IN ('pending', 'active', 'leaving') FOR UPDATE`
+
+	countActiveLeavingSeatsSQL = `SELECT COUNT(*) FROM subscription_seats
+		WHERE subscription_id = $1 AND state IN ('active', 'leaving')`
+
+	squadronRejoinCooldownSQL = `SELECT EXISTS (SELECT 1 FROM subscription_seats
+		WHERE subscription_id = $1 AND holder_user_id = $2
+		  AND state IN ('left', 'revoked')
+		  AND ended_at > $3)`
+
+	squadronJoinCountSQL = `SELECT COUNT(*) FROM subscription_seats s
+		JOIN subscriptions p ON p.id = s.subscription_id
+		WHERE s.holder_user_id = $1
+		  AND p.plan LIKE 'squadron%'
+		  AND s.activated_at IS NOT NULL
+		  AND s.activated_at > $2`
+
+	insertGraceSQL = `INSERT INTO user_conversion_graces (user_id, source_plan, grace_until)
+		VALUES ($1, $2, $3)`
+
+	consumeConversionGraceSQL = `UPDATE user_conversion_graces
+		SET grace_consumed_at = NOW()
+		WHERE user_id = $1 AND grace_consumed_at IS NULL AND grace_until > NOW()`
+
+	liveConversionGraceSQL = `SELECT grace_until FROM user_conversion_graces
+		WHERE user_id = $1 AND grace_until > NOW() AND grace_consumed_at IS NULL
+		ORDER BY grace_until DESC LIMIT 1`
 
 	// seatCooldownSQL returns when the payer may seat someone other than $2,
 	// or NULL when they may now (D5): any seat this payer activated for
@@ -153,9 +198,13 @@ const (
 
 	// seatByHolderSQL is the caller-scoped load of accept and decline (F1):
 	// a wrong caller, a nonexistent id and a non-pending seat all miss alike.
-	seatByHolderSQL = `SELECT s.payer_user_id, p.stripe_subscription_id
+	seatByHolderSQL = `SELECT s.payer_user_id, p.stripe_subscription_id, p.plan
 		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
 		WHERE s.id = $1 AND s.holder_user_id = $2 AND s.state = 'pending'`
+
+	seatByPayerIDSQL = `SELECT s.holder_user_id, p.stripe_subscription_id, p.plan
+		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
+		WHERE s.id = $1 AND s.payer_user_id = $2 AND s.state IN ('pending', 'active', 'leaving')`
 
 	relockPendingSQL = `SELECT subscription_id, invite_expires_at <= NOW() FROM subscription_seats
 		WHERE id = $1 AND holder_user_id = $2 AND state = 'pending' FOR UPDATE`
@@ -167,22 +216,26 @@ const (
 	activateSeatSQL = `UPDATE subscription_seats SET state = 'active', activated_at = NOW()
 		WHERE id = $1 RETURNING invite_expires_at`
 
-	payerOpenSeatSQL = `SELECT s.id, s.holder_user_id, p.stripe_subscription_id
+	leaveSeatSQL = `UPDATE subscription_seats SET state = 'leaving', leaving_at = NOW()
+		WHERE id = $1 RETURNING invite_expires_at`
+
+	payerOpenSeatSQL = `SELECT s.id, s.holder_user_id, p.stripe_subscription_id, p.plan
 		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
-		WHERE s.payer_user_id = $1 AND s.state IN ('pending', 'active')
+		WHERE s.payer_user_id = $1 AND s.state IN ('pending', 'active', 'leaving')
 		ORDER BY s.invited_at DESC, s.id LIMIT 1`
 
-	holderActiveSeatSQL = `SELECT s.id, s.payer_user_id, p.stripe_subscription_id
+	holderActiveSeatSQL = `SELECT s.id, s.payer_user_id, p.stripe_subscription_id, p.plan
 		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
 		WHERE s.holder_user_id = $1 AND s.state = 'active'`
 
-	relockSeatSQL = `SELECT state FROM subscription_seats WHERE id = $1 FOR UPDATE`
+	relockSeatSQL = `SELECT state, activated_at FROM subscription_seats WHERE id = $1 FOR UPDATE`
 
 	// heldSeatSQL reports whether the user holds an active seat whose parent
-	// entitles (Checkout's seat_member).
+	// entitles (Checkout's seat_member). Leaving holders may start their own
+	// Checkout immediately to convert.
 	heldSeatSQL = `SELECT EXISTS (SELECT 1 FROM subscription_seats s
 		JOIN subscriptions ON subscriptions.id = s.subscription_id
-		WHERE s.holder_user_id = $1 AND ` + entitlements.LiveSeatParentPredicate + `)`
+		WHERE s.holder_user_id = $1 AND s.state = 'active' AND ` + entitlements.LiveSeatParentPredicate + `)`
 )
 
 // errSeatRefused carries a refusal the handler writes as-is.
@@ -220,13 +273,23 @@ type tierMove struct {
 	version int64
 }
 
+// graceGrant records a 7-day conversion grace granted in a committed transaction.
+type graceGrant struct {
+	user       uuid.UUID
+	sourcePlan string
+	graceUntil time.Time
+}
+
 // seatOutcome is what a committed seat transaction owes its parties.
 type seatOutcome struct {
 	changes []seatChange
 	tiers   []tierMove
+	graces  []graceGrant
 	invite  *seatInvite
 	// expiresAt is the accepted seat's invite expiry, for the response only.
 	expiresAt time.Time
+	// leavingAt is set when a Squadron member enters the leaving state.
+	leavingAt *time.Time
 }
 
 // seatInvite is a new pending seat, pushed to its invitee.
@@ -237,11 +300,12 @@ type seatInvite struct {
 
 // SeatDTO is the seat a seat endpoint returns.
 type SeatDTO struct {
-	SeatID          string `json:"seat_id"`
-	State           string `json:"state"`
-	PayerUserID     string `json:"payer_user_id"`
-	HolderUserID    string `json:"holder_user_id"`
-	InviteExpiresAt string `json:"invite_expires_at"`
+	SeatID          string  `json:"seat_id"`
+	State           string  `json:"state"`
+	PayerUserID     string  `json:"payer_user_id"`
+	HolderUserID    string  `json:"holder_user_id"`
+	InviteExpiresAt string  `json:"invite_expires_at"`
+	LeavingAt       *string `json:"leaving_at,omitempty"`
 }
 
 // runSeatTx runs fn in one transaction under the seat lock order's first two
@@ -352,17 +416,18 @@ func cooldownRefusal(until time.Time) error {
 }
 
 // parentLive locks the parent row FOR SHARE and reports whether it is still
-// payer's live premium Wing. A missing row is not live.
-func parentLive(ctx context.Context, tx *sql.Tx, subRowID, payer uuid.UUID) (bool, error) {
+// payer's live premium seat-bearing subscription, along with its plan. A missing row is not live.
+func parentLive(ctx context.Context, tx *sql.Tx, subRowID, payer uuid.UUID) (bool, string, error) {
 	var live bool
-	err := tx.QueryRowContext(ctx, parentLiveSQL, subRowID, payer).Scan(&live)
+	var plan string
+	err := tx.QueryRowContext(ctx, parentLiveSQL, subRowID, payer).Scan(&live, &plan)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return false, "", nil
 	}
 	if err != nil {
-		return false, withStage(stageSeatRead, fmt.Errorf("billing: seat: lock parent: %w", err))
+		return false, "", withStage(stageSeatRead, fmt.Errorf("billing: seat: lock parent: %w", err))
 	}
-	return live, nil
+	return live, plan, nil
 }
 
 // expireStaleInvites materializes the parent's lapsed pending invite, if any.
@@ -433,6 +498,21 @@ func (s *Service) afterSeatCommit(ctx context.Context, out seatOutcome) {
 			"expires_at": out.invite.expiresAt.UTC().Format(time.RFC3339),
 		})
 	}
+	for _, g := range out.graces {
+		s.notifySeat(ctx, g.user, EventGraceStarted, map[string]any{
+			"source_plan": g.sourcePlan,
+			"grace_until": g.graceUntil.UTC().Format(time.RFC3339),
+		})
+	}
+}
+
+// grantConversionGraceTx inserts an unconsumed conversion grace row for userID
+// with no foreign key or reference to the Captain.
+func grantConversionGraceTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, sourcePlan string, graceUntil time.Time) error {
+	if _, err := tx.ExecContext(ctx, insertGraceSQL, userID, sourcePlan, graceUntil); err != nil {
+		return withStage(stageSeatWrite, fmt.Errorf("billing: seat: insert conversion grace: %w", err))
+	}
+	return nil
 }
 
 // notifySeat sends one seat event, if a notifier is wired.
@@ -459,17 +539,19 @@ func (s *Service) holdsLiveSeat(ctx context.Context, userID uuid.UUID) (bool, er
 
 // ErasedSeat is one seat an account erasure's cascade removed, with the
 // surviving party (spec §10 step 2). Holder is true when the survivor held an
-// active seat the erased user paid for.
+// active/leaving seat the erased user paid for. SourcePlan and GraceUntil are
+// populated when Phantom Squadron grace was granted to the survivor.
 type ErasedSeat struct {
 	SeatID, Survivor uuid.UUID
 	Holder           bool
+	SourcePlan       string
+	GraceUntil       time.Time
 }
 
 // OnSeatsErased tells the survivors of seats an erasure removed, after its
 // commit: a holder whose tier fell gets OnTierChange(premium, after), and
-// every survivor gets subscription_seat_updated. The seat rows are gone, so
-// the state sent is the one the survivor now sees: revoked for a holder, left
-// for a payer. Best effort; failures are logged.
+// every survivor gets subscription_seat_updated (plus subscription_grace_started
+// when Phantom Squadron grace was granted). Best effort; failures are logged.
 func (s *Service) OnSeatsErased(ctx context.Context, seats []ErasedSeat) {
 	for _, seat := range seats {
 		state := SeatStateLeft
@@ -489,6 +571,12 @@ func (s *Service) OnSeatsErased(ctx context.Context, seats []ErasedSeat) {
 					{user: seat.Survivor, before: entitlements.TierPremium, after: after, version: version},
 				}})
 			}
+		}
+		if !seat.GraceUntil.IsZero() && seat.SourcePlan != "" {
+			s.notifySeat(ctx, seat.Survivor, EventGraceStarted, map[string]any{
+				"source_plan": seat.SourcePlan,
+				"grace_until": seat.GraceUntil.UTC().Format(time.RFC3339),
+			})
 		}
 		s.notifySeat(ctx, seat.Survivor, EventSeatUpdated,
 			map[string]any{"seat_id": seat.SeatID.String(), "state": state})

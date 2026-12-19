@@ -115,18 +115,30 @@ const (
 			ORDER BY invite_expires_at LIMIT $1
 			FOR UPDATE SKIP LOCKED)
 		RETURNING id, payer_user_id, holder_user_id`
+
+	expireLeavingSeatsSQL = `UPDATE subscription_seats s
+		SET state = 'left', end_reason = 'holder_left', ended_at = NOW()
+		FROM subscriptions p
+		WHERE s.id IN (SELECT s2.id FROM subscription_seats s2
+			JOIN subscriptions p2 ON p2.id = s2.subscription_id
+			WHERE s2.state = 'leaving' AND p2.current_period_end <= NOW()
+			ORDER BY p2.current_period_end LIMIT $1
+			FOR UPDATE OF s2 SKIP LOCKED)
+		  AND p.id = s.subscription_id
+		RETURNING s.id, s.payer_user_id, s.holder_user_id`
 )
 
 // DriftReport is what one RunDrift pass did.
 type DriftReport struct {
-	Fetched     int // rows the bucket query selected
-	Reconciled  int // selected rows reconciled without error
-	Corrections int // of those, rows whose stored state differed from Stripe
-	Failed      int // selected rows whose reconcile returned an error
-	Discovered  int // subscriptions found in Stripe that changed a local row
-	Pruned      int // dedupe rows deleted
-	Expired     int // Wing invites that lapsed (PR-5)
-	PairEnded   int // seats ended because the pair unfriended or blocked
+	Fetched      int // rows the bucket query selected
+	Reconciled   int // selected rows reconciled without error
+	Corrections  int // of those, rows whose stored state differed from Stripe
+	Failed       int // selected rows whose reconcile returned an error
+	Discovered   int // subscriptions found in Stripe that changed a local row
+	Pruned       int // dedupe rows deleted
+	Expired      int // Wing invites that lapsed (PR-5)
+	LeavingEnded int // Squadron leaving seats ended after period end
+	PairEnded    int // seats ended because the pair unfriended or blocked
 }
 
 // RunDriftWorker runs a drift pass at startup and then every driftInterval
@@ -150,7 +162,7 @@ func (s *Service) logDriftSummary(report DriftReport) {
 	attrs := []any{
 		"fetched", report.Fetched, "corrected", report.Corrections, "failed", report.Failed,
 		"discovered", report.Discovered, "pruned", report.Pruned, "invites_expired", report.Expired,
-		"pair_ended", report.PairEnded,
+		"leaving_ended", report.LeavingEnded, "pair_ended", report.PairEnded,
 	}
 	if report.Failed > 0 {
 		s.Log.Warn("billing: drift pass finished", attrs...)
@@ -168,7 +180,7 @@ func (s *Service) logDriftSummary(report DriftReport) {
 func (s *Service) RunDrift(ctx context.Context) (report DriftReport, err error) {
 	defer func() { s.logDriftSummary(report) }()
 	var errs []error
-	stages := []func(context.Context, *DriftReport) error{s.driftRows, s.discover, s.pruneEvents, s.expireInvites, s.endUnsupportedSeats}
+	stages := []func(context.Context, *DriftReport) error{s.driftRows, s.discover, s.pruneEvents, s.expireInvites, s.expireLeavingSeats, s.endUnsupportedSeats}
 	for _, stage := range stages {
 		if err := ctx.Err(); err != nil {
 			return report, err
@@ -347,6 +359,38 @@ func (s *Service) expireInvites(ctx context.Context, report *DriftReport) (err e
 		return withStage("expire_invites", fmt.Errorf("billing: drift: expire invites: %w", err))
 	}
 	report.Expired = len(out.changes)
+	s.afterSeatCommit(ctx, out)
+	return nil
+}
+
+// expireLeavingSeats closes up to driftBatch Squadron seats whose leaving
+// period has elapsed, updating holder entitlements and notifying both sides.
+func (s *Service) expireLeavingSeats(ctx context.Context, report *DriftReport) (err error) {
+	rows, err := s.DB.QueryContext(ctx, expireLeavingSeatsSQL, driftBatch)
+	if err != nil {
+		return withStage("expire_leaving_seats", fmt.Errorf("billing: drift: expire leaving seats: %w", err))
+	}
+	var out seatOutcome
+	for rows.Next() {
+		c := seatChange{state: SeatStateLeft}
+		if err := rows.Scan(&c.seatID, &c.payer, &c.holder); err != nil {
+			_ = rows.Close()
+			return withStage("expire_leaving_seats", fmt.Errorf("billing: drift: scan leaving seat: %w", err))
+		}
+		out.changes = append(out.changes, c)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return withStage("expire_leaving_seats", fmt.Errorf("billing: drift: expire leaving seats: %w", err))
+	}
+	for _, c := range out.changes {
+		after, tierErr := entitlements.ResolveTierChecked(ctx, s.DB, c.holder.String())
+		if tierErr != nil {
+			continue
+		}
+		version, _ := entitlements.BumpUserEntitlementVersionDB(ctx, s.DB, c.holder)
+		out.tiers = append(out.tiers, tierMove{user: c.holder, before: entitlements.TierPremium, after: after, version: version})
+	}
+	report.LeavingEnded = len(out.changes)
 	s.afterSeatCommit(ctx, out)
 	return nil
 }

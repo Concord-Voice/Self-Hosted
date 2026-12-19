@@ -46,8 +46,8 @@ func (s *Service) SeatInvite(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	var subRowID uuid.UUID
-	var stripeSubID string
-	err = s.DB.QueryRowContext(ctx, payerWingSQL, caller).Scan(&subRowID, &stripeSubID)
+	var stripeSubID, plan string
+	err = s.DB.QueryRowContext(ctx, payerWingSQL, caller).Scan(&subRowID, &stripeSubID, &plan)
 	if errors.Is(err, sql.ErrNoRows) {
 		abortWebhook(c, http.StatusConflict, seatErrNotPayer)
 		return
@@ -56,11 +56,11 @@ func (s *Service) SeatInvite(c *gin.Context) {
 		s.seatFailed(c, "invite", withStage(stageSeatRead, err))
 		return
 	}
-	// A replace also moves the displaced holder's tier, so their row joins
+	// A Wing replace also moves the displaced holder's tier, so their row joins
 	// the lock set; inviteLocked refuses if the open seat changed hands since.
 	users := []uuid.UUID{caller, invitee}
 	var displaced uuid.UUID
-	if req.Replace {
+	if req.Replace && !isSquadronPlan(plan) {
 		err = s.DB.QueryRowContext(ctx, openSeatHolderSQL, subRowID).Scan(&displaced)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			s.seatFailed(c, "invite", withStage(stageSeatRead, err))
@@ -109,7 +109,7 @@ func (s *Service) inviteLocked(ctx context.Context, tx *sql.Tx, present map[uuid
 	if !present[invitee] {
 		return seatOutcome{}, refuse(http.StatusNotFound, seatErrNotEligible)
 	}
-	live, err := parentLive(ctx, tx, subRowID, payer)
+	live, plan, err := parentLive(ctx, tx, subRowID, payer)
 	if err != nil {
 		return seatOutcome{}, err
 	}
@@ -127,36 +127,92 @@ func (s *Service) inviteLocked(ctx context.Context, tx *sql.Tx, present map[uuid
 	if !eligible {
 		return seatOutcome{}, refuse(http.StatusNotFound, seatErrNotEligible)
 	}
-	var openID, openHolder uuid.UUID
-	var openState string
-	err = tx.QueryRowContext(ctx, openSeatForUpdateSQL, subRowID).Scan(&openID, &openHolder, &openState)
-	hasOpen := err == nil
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return seatOutcome{}, withStage(stageSeatRead, err)
-	}
-	// A holder that is not the locked one means the seat changed hands after
-	// the pre-read; the client re-reads and tries again.
-	if hasOpen && (!replace || openHolder == invitee || openHolder != displaced) {
-		return seatOutcome{}, refuse(http.StatusConflict, seatErrOccupied)
-	}
-	until, err := cooldownUntil(ctx, tx, payer, invitee)
+	openSeats, err := readOpenSeatsForUpdate(ctx, tx, subRowID)
 	if err != nil {
 		return seatOutcome{}, err
 	}
-	if !until.IsZero() {
-		return seatOutcome{}, cooldownRefusal(until)
-	}
-	if hasOpen {
-		if err := s.replaceOpenSeat(ctx, tx, &out, openID, payer, openHolder, openState); err != nil {
+	if isSquadronPlan(plan) {
+		if err := s.checkSquadronInviteCapacity(openSeats, invitee, plan); err != nil {
 			return seatOutcome{}, err
+		}
+	} else {
+		displacedSeat, err := s.checkWingInviteCapacity(ctx, tx, openSeats, payer, invitee, displaced, replace)
+		if err != nil {
+			return seatOutcome{}, err
+		}
+		if displacedSeat != nil {
+			if err := s.replaceOpenSeat(ctx, tx, &out, displacedSeat.id, payer, displacedSeat.holder, displacedSeat.state); err != nil {
+				return seatOutcome{}, err
+			}
 		}
 	}
 	inv := &seatInvite{holder: invitee}
 	if err := tx.QueryRowContext(ctx, insertSeatSQL, subRowID, payer, invitee).Scan(&inv.seatID, &inv.expiresAt); err != nil {
+		if isUniqueViolation(err) {
+			return seatOutcome{}, refuse(http.StatusConflict, seatErrOccupied)
+		}
 		return seatOutcome{}, withStage(stageSeatWrite, err)
 	}
 	out.invite = inv
 	return out, nil
+}
+
+type openSeatRow struct {
+	id, holder uuid.UUID
+	state      string
+}
+
+func readOpenSeatsForUpdate(ctx context.Context, tx *sql.Tx, subRowID uuid.UUID) (out []openSeatRow, err error) {
+	rows, err := tx.QueryContext(ctx, openSeatForUpdateSQL, subRowID)
+	if err != nil {
+		return nil, withStage(stageSeatRead, err)
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+	for rows.Next() {
+		var r openSeatRow
+		if err := rows.Scan(&r.id, &r.holder, &r.state); err != nil {
+			return nil, withStage(stageSeatRead, err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, withStage(stageSeatRead, err)
+	}
+	return out, nil
+}
+
+func (s *Service) checkSquadronInviteCapacity(openSeats []openSeatRow, invitee uuid.UUID, plan string) error {
+	for _, r := range openSeats {
+		if r.holder == invitee {
+			return refuse(http.StatusConflict, seatErrOccupied)
+		}
+	}
+	if len(openSeats) >= planSeatCapacity(plan) {
+		return refuse(http.StatusConflict, seatErrCapacityFull)
+	}
+	return nil
+}
+
+func (s *Service) checkWingInviteCapacity(ctx context.Context, tx *sql.Tx, openSeats []openSeatRow,
+	payer, invitee, displaced uuid.UUID, replace bool,
+) (*openSeatRow, error) {
+	var first *openSeatRow
+	if len(openSeats) > 0 {
+		first = &openSeats[0]
+		if !replace || first.holder == invitee || first.holder != displaced {
+			return nil, refuse(http.StatusConflict, seatErrOccupied)
+		}
+	}
+	until, err := cooldownUntil(ctx, tx, payer, invitee)
+	if err != nil {
+		return nil, err
+	}
+	if !until.IsZero() {
+		return nil, cooldownRefusal(until)
+	}
+	return first, nil
 }
 
 // replaceOpenSeat ends the seat a replace=true invite displaces: an active
@@ -172,16 +228,21 @@ func (s *Service) replaceOpenSeat(ctx context.Context, tx *sql.Tx, out *seatOutc
 	return s.endWithTier(ctx, tx, out, seat, state, SeatStateRevoked, reason)
 }
 
+func isEntitlingSeatState(state string) bool {
+	return state == SeatStateActive || state == SeatStateLeaving
+}
+
 // endWithTier ends one open seat (seat names it; its state is ignored) and
 // records the change, plus the holder's tier on both sides when the seat was
-// active.
+// entitling (active or leaving).
 func (s *Service) endWithTier(ctx context.Context, tx *sql.Tx, out *seatOutcome,
 	seat seatChange, fromState, toState, reason string,
 ) error {
 	seatID, payer, holder := seat.seatID, seat.payer, seat.holder
+	entitling := isEntitlingSeatState(fromState)
 	var before string
 	var err error
-	if fromState == SeatStateActive {
+	if entitling {
 		if before, err = seatTier(ctx, tx, holder); err != nil {
 			return err
 		}
@@ -190,7 +251,7 @@ func (s *Service) endWithTier(ctx context.Context, tx *sql.Tx, out *seatOutcome,
 		return err
 	}
 	out.changes = append(out.changes, seatChange{seatID: seatID, payer: payer, holder: holder, state: toState})
-	if fromState != SeatStateActive {
+	if !entitling {
 		return nil
 	}
 	after, err := seatTier(ctx, tx, holder)
@@ -210,8 +271,8 @@ func (s *Service) SeatRevoke(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	var seatID, holder uuid.UUID
-	var stripeSubID string
-	err := s.DB.QueryRowContext(ctx, payerOpenSeatSQL, caller).Scan(&seatID, &holder, &stripeSubID)
+	var stripeSubID, plan string
+	err := s.DB.QueryRowContext(ctx, payerOpenSeatSQL, caller).Scan(&seatID, &holder, &stripeSubID, &plan)
 	if errors.Is(err, sql.ErrNoRows) {
 		abortWebhook(c, http.StatusNotFound, seatErrNoSeat)
 		return
@@ -222,15 +283,7 @@ func (s *Service) SeatRevoke(c *gin.Context) {
 	}
 	out, err := s.runSeatTx(ctx, stripeSubID, []uuid.UUID{caller, holder},
 		func(tx *sql.Tx, _ map[uuid.UUID]bool) (seatOutcome, error) {
-			return s.endOpenSeatLocked(ctx, tx, seatID, caller, holder, func(state string) (string, string, bool) {
-				switch state {
-				case SeatStateActive:
-					return SeatStateRevoked, seatEndPayerRevoked, true
-				case SeatStatePending:
-					return SeatStateRevoked, seatEndPayerWithdrew, true
-				}
-				return "", "", false
-			})
+			return s.revokeSeatLocked(ctx, tx, seatID, caller, holder, plan)
 		})
 	if err != nil {
 		s.seatFailed(c, "revoke", err)
@@ -240,7 +293,83 @@ func (s *Service) SeatRevoke(c *gin.Context) {
 	c.AbortWithStatus(http.StatusNoContent)
 }
 
+// SeatRevokeByID is DELETE /api/v1/billing/seats/:seat_id: the payer revokes an
+// active/leaving seat (granting 7d conversion grace when Squadron tenure >= 14d)
+// or withdraws a pending invite by seat ID.
+func (s *Service) SeatRevokeByID(c *gin.Context) {
+	caller, ok := s.seatCaller(c)
+	if !ok {
+		return
+	}
+	seatID, err := uuid.Parse(c.Param("seat_id"))
+	if err != nil {
+		abortWebhook(c, http.StatusNotFound, seatErrNoSeat)
+		return
+	}
+	ctx := c.Request.Context()
+	var holder uuid.UUID
+	var stripeSubID, plan string
+	err = s.DB.QueryRowContext(ctx, seatByPayerIDSQL, seatID, caller).Scan(&holder, &stripeSubID, &plan)
+	if errors.Is(err, sql.ErrNoRows) {
+		abortWebhook(c, http.StatusNotFound, seatErrNoSeat)
+		return
+	}
+	if err != nil {
+		s.seatFailed(c, "revoke_by_id", withStage(stageSeatRead, err))
+		return
+	}
+	out, err := s.runSeatTx(ctx, stripeSubID, []uuid.UUID{caller, holder},
+		func(tx *sql.Tx, _ map[uuid.UUID]bool) (seatOutcome, error) {
+			return s.revokeSeatLocked(ctx, tx, seatID, caller, holder, plan)
+		})
+	if err != nil {
+		s.seatFailed(c, "revoke_by_id", err)
+		return
+	}
+	s.afterSeatCommit(ctx, out)
+	c.AbortWithStatus(http.StatusNoContent)
+}
+
+func (s *Service) revokeSeatLocked(ctx context.Context, tx *sql.Tx, seatID, payer, holder uuid.UUID, plan string) (seatOutcome, error) {
+	var state string
+	var activatedAt sql.NullTime
+	err := tx.QueryRowContext(ctx, relockSeatSQL, seatID).Scan(&state, &activatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return seatOutcome{}, refuse(http.StatusNotFound, seatErrNoSeat)
+	}
+	if err != nil {
+		return seatOutcome{}, withStage(stageSeatRead, err)
+	}
+	var reason string
+	switch state {
+	case SeatStateActive, SeatStateLeaving:
+		reason = seatEndPayerRevoked
+	case SeatStatePending:
+		reason = seatEndPayerWithdrew
+	default:
+		return seatOutcome{}, refuse(http.StatusNotFound, seatErrNoSeat)
+	}
+	var out seatOutcome
+	if isEntitlingSeatState(state) && isSquadronPlan(plan) && activatedAt.Valid {
+		now := s.now()
+		if now.Sub(activatedAt.Time) >= squadronGraceMinTenure {
+			graceUntil := now.Add(squadronGraceDuration)
+			if err := grantConversionGraceTx(ctx, tx, holder, plan, graceUntil); err != nil {
+				return seatOutcome{}, err
+			}
+			out.graces = append(out.graces, graceGrant{user: holder, sourcePlan: plan, graceUntil: graceUntil})
+		}
+	}
+	seat := seatChange{seatID: seatID, payer: payer, holder: holder}
+	if err := s.endWithTier(ctx, tx, &out, seat, state, SeatStateRevoked, reason); err != nil {
+		return seatOutcome{}, err
+	}
+	return out, nil
+}
+
 // SeatLeave is POST /api/v1/billing/seat/leave: the holder leaves an active seat.
+// Wing leaves take effect immediately (204); Squadron leaves enter the leaving
+// state through current_period_end (200 with updated seat).
 func (s *Service) SeatLeave(c *gin.Context) {
 	caller, ok := s.seatCaller(c)
 	if !ok {
@@ -248,8 +377,8 @@ func (s *Service) SeatLeave(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	var seatID, payer uuid.UUID
-	var stripeSubID string
-	err := s.DB.QueryRowContext(ctx, holderActiveSeatSQL, caller).Scan(&seatID, &payer, &stripeSubID)
+	var stripeSubID, plan string
+	err := s.DB.QueryRowContext(ctx, holderActiveSeatSQL, caller).Scan(&seatID, &payer, &stripeSubID, &plan)
 	if errors.Is(err, sql.ErrNoRows) {
 		abortWebhook(c, http.StatusNotFound, seatErrNoSeat)
 		return
@@ -260,6 +389,9 @@ func (s *Service) SeatLeave(c *gin.Context) {
 	}
 	out, err := s.runSeatTx(ctx, stripeSubID, []uuid.UUID{payer, caller},
 		func(tx *sql.Tx, _ map[uuid.UUID]bool) (seatOutcome, error) {
+			if isSquadronPlan(plan) {
+				return s.leaveSquadronLocked(ctx, tx, seatID, payer, caller)
+			}
 			return s.endOpenSeatLocked(ctx, tx, seatID, payer, caller, func(state string) (string, string, bool) {
 				return SeatStateLeft, seatEndHolderLeft, state == SeatStateActive
 			})
@@ -269,7 +401,41 @@ func (s *Service) SeatLeave(c *gin.Context) {
 		return
 	}
 	s.afterSeatCommit(ctx, out)
+	if isSquadronPlan(plan) {
+		leavingAt := out.leavingAt.UTC().Format(time.RFC3339)
+		c.JSON(http.StatusOK, gin.H{"seat": SeatDTO{
+			SeatID:          seatID.String(),
+			State:           SeatStateLeaving,
+			PayerUserID:     payer.String(),
+			HolderUserID:    caller.String(),
+			InviteExpiresAt: out.expiresAt.UTC().Format(time.RFC3339),
+			LeavingAt:       &leavingAt,
+		}})
+		return
+	}
 	c.AbortWithStatus(http.StatusNoContent)
+}
+
+func (s *Service) leaveSquadronLocked(ctx context.Context, tx *sql.Tx, seatID, payer, holder uuid.UUID) (seatOutcome, error) {
+	var state string
+	var activatedAt sql.NullTime
+	err := tx.QueryRowContext(ctx, relockSeatSQL, seatID).Scan(&state, &activatedAt)
+	if errors.Is(err, sql.ErrNoRows) || state != SeatStateActive {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return seatOutcome{}, withStage(stageSeatRead, err)
+		}
+		return seatOutcome{}, refuse(http.StatusNotFound, seatErrNoSeat)
+	}
+	var expiresAt time.Time
+	if err := tx.QueryRowContext(ctx, leaveSeatSQL, seatID).Scan(&expiresAt); err != nil {
+		return seatOutcome{}, withStage(stageSeatWrite, err)
+	}
+	now := s.now()
+	return seatOutcome{
+		changes:   []seatChange{{seatID: seatID, payer: payer, holder: holder, state: SeatStateLeaving}},
+		expiresAt: expiresAt,
+		leavingAt: &now,
+	}, nil
 }
 
 // endOpenSeatLocked re-reads the seat under its lock and ends it when next
@@ -279,7 +445,8 @@ func (s *Service) endOpenSeatLocked(ctx context.Context, tx *sql.Tx, seatID, pay
 	next func(state string) (toState, reason string, ok bool),
 ) (seatOutcome, error) {
 	var state string
-	err := tx.QueryRowContext(ctx, relockSeatSQL, seatID).Scan(&state)
+	var activatedAt sql.NullTime
+	err := tx.QueryRowContext(ctx, relockSeatSQL, seatID).Scan(&state, &activatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return seatOutcome{}, refuse(http.StatusNotFound, seatErrNoSeat)
 	}
@@ -365,7 +532,7 @@ func (s *Service) acceptLocked(ctx context.Context, tx *sql.Tx, present map[uuid
 	if !eligible {
 		return seatOutcome{}, refuse(http.StatusNotFound, seatErrInviteNotFound)
 	}
-	live, err := parentLive(ctx, tx, subRowID, payer)
+	live, plan, err := parentLive(ctx, tx, subRowID, payer)
 	if err != nil {
 		return seatOutcome{}, err
 	}
@@ -381,12 +548,18 @@ func (s *Service) acceptLocked(ctx context.Context, tx *sql.Tx, present map[uuid
 	if !errors.Is(err, sql.ErrNoRows) {
 		return seatOutcome{}, withStage(stageSeatRead, err)
 	}
-	until, err := cooldownUntil(ctx, tx, payer, holder)
-	if err != nil {
-		return seatOutcome{}, err
-	}
-	if !until.IsZero() {
-		return seatOutcome{}, cooldownRefusal(until)
+	if isSquadronPlan(plan) {
+		if err := s.checkSquadronAcceptRules(ctx, tx, subRowID, holder, plan); err != nil {
+			return seatOutcome{}, err
+		}
+	} else {
+		until, err := cooldownUntil(ctx, tx, payer, holder)
+		if err != nil {
+			return seatOutcome{}, err
+		}
+		if !until.IsZero() {
+			return seatOutcome{}, cooldownRefusal(until)
+		}
 	}
 	before, err := seatTier(ctx, tx, holder)
 	if err != nil {
@@ -410,6 +583,32 @@ func (s *Service) acceptLocked(ctx context.Context, tx *sql.Tx, present map[uuid
 		tiers:     []tierMove{{user: holder, before: before, after: after}},
 		expiresAt: expiresAt,
 	}, nil
+}
+
+func (s *Service) checkSquadronAcceptRules(ctx context.Context, tx *sql.Tx, subRowID, holder uuid.UUID, plan string) error {
+	now := s.now()
+	var rejoined bool
+	if err := tx.QueryRowContext(ctx, squadronRejoinCooldownSQL, subRowID, holder, now.Add(-squadronRejoinCooldown)).Scan(&rejoined); err != nil {
+		return withStage(stageSeatRead, err)
+	}
+	if rejoined {
+		return refuse(http.StatusConflict, seatErrRejoinCooldown)
+	}
+	var joins int
+	if err := tx.QueryRowContext(ctx, squadronJoinCountSQL, holder, now.Add(-squadronJoinWindow)).Scan(&joins); err != nil {
+		return withStage(stageSeatRead, err)
+	}
+	if joins >= squadronMaxJoinsInWindow {
+		return refuse(http.StatusConflict, seatErrJoinLimit)
+	}
+	var activeLeaving int
+	if err := tx.QueryRowContext(ctx, countActiveLeavingSeatsSQL, subRowID).Scan(&activeLeaving); err != nil {
+		return withStage(stageSeatRead, err)
+	}
+	if activeLeaving >= planSeatCapacity(plan) {
+		return refuse(http.StatusConflict, seatErrCapacityFull)
+	}
+	return nil
 }
 
 // SeatDecline is POST /api/v1/billing/seat-invites/:id/decline.
@@ -458,7 +657,8 @@ func (s *Service) loadOwnInvite(c *gin.Context, caller uuid.UUID) (seatID, payer
 		abortWebhook(c, http.StatusNotFound, seatErrInviteNotFound)
 		return uuid.Nil, uuid.Nil, "", false
 	}
-	err = s.DB.QueryRowContext(c.Request.Context(), seatByHolderSQL, seatID, caller).Scan(&payer, &stripeSubID)
+	var plan string
+	err = s.DB.QueryRowContext(c.Request.Context(), seatByHolderSQL, seatID, caller).Scan(&payer, &stripeSubID, &plan)
 	if errors.Is(err, sql.ErrNoRows) {
 		abortWebhook(c, http.StatusNotFound, seatErrInviteNotFound)
 		return uuid.Nil, uuid.Nil, "", false

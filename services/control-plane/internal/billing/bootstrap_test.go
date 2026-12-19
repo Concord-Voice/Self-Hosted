@@ -80,9 +80,12 @@ func TestBootstrap_FreshAccountCreatesEverything(t *testing.T) {
 		{Kind: KindProduct, Key: PlanSupersonic, ID: "prod_1", Action: ActionCreate},
 		{Kind: KindProduct, Key: ProductHypersonic, ID: "prod_2", Action: ActionCreate},
 		{Kind: KindProduct, Key: PlanWing, ID: "prod_3", Action: ActionCreate},
-		{Kind: KindProduct, Key: PlanMach1, ID: "prod_4", Action: ActionCreate},
-		{Kind: KindProduct, Key: PlanMach2, ID: "prod_5", Action: ActionCreate},
-		{Kind: KindProduct, Key: PlanMach3, ID: "prod_6", Action: ActionCreate},
+		{Kind: KindProduct, Key: ProductSquadron4, ID: "prod_4", Action: ActionCreate},
+		{Kind: KindProduct, Key: ProductSquadron8, ID: "prod_5", Action: ActionCreate},
+		{Kind: KindProduct, Key: ProductSquadron12, ID: "prod_6", Action: ActionCreate},
+		{Kind: KindProduct, Key: PlanMach1, ID: "prod_7", Action: ActionCreate},
+		{Kind: KindProduct, Key: PlanMach2, ID: "prod_8", Action: ActionCreate},
+		{Kind: KindProduct, Key: PlanMach3, ID: "prod_9", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeySupersonicMonthly, ID: "price_1", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeySupersonicYearly, ID: "price_2", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeyWingMonthly, ID: "price_3", Action: ActionCreate},
@@ -99,16 +102,34 @@ func TestBootstrap_FreshAccountCreatesEverything(t *testing.T) {
 		{Kind: KindPrice, Key: LookupKeyWingMach2Yearly, ID: "price_14", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeyWingMach3Monthly, ID: "price_15", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeyWingMach3Yearly, ID: "price_16", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach1Monthly, ID: "price_17", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach1Yearly, ID: "price_18", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach2Monthly, ID: "price_19", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach2Yearly, ID: "price_20", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach3Monthly, ID: "price_21", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach3Yearly, ID: "price_22", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach1Monthly, ID: "price_17", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach1Yearly, ID: "price_18", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach2Monthly, ID: "price_19", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach2Yearly, ID: "price_20", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach3Monthly, ID: "price_21", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach3Yearly, ID: "price_22", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach1Monthly, ID: "price_23", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach1Yearly, ID: "price_24", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach2Monthly, ID: "price_25", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach2Yearly, ID: "price_26", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach3Monthly, ID: "price_27", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach3Yearly, ID: "price_28", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach1Monthly, ID: "price_29", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach1Yearly, ID: "price_30", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach2Monthly, ID: "price_31", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach2Yearly, ID: "price_32", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach3Monthly, ID: "price_33", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach3Yearly, ID: "price_34", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach1Monthly, ID: "price_35", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach1Yearly, ID: "price_36", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach2Monthly, ID: "price_37", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach2Yearly, ID: "price_38", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach3Monthly, ID: "price_39", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach3Yearly, ID: "price_40", Action: ActionCreate},
 		{Kind: KindCoupon, Key: CouponFoundersID, ID: CouponFoundersID, Action: ActionCreate},
 		{Kind: KindPortalConfiguration, Key: PortalMetadataVersion, ID: "bpc_1", Action: ActionCreate},
 	}, report.Steps)
-	assert.Equal(t, 30, report.Count(ActionCreate))
+	assert.Equal(t, 51, report.Count(ActionCreate))
 
 	assert.Equal(t, []fakeRequest{
 		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:supersonic",
@@ -117,6 +138,12 @@ func TestBootstrap_FreshAccountCreatesEverything(t *testing.T) {
 			Form: wantProductForm("Hypersonic", "hypersonic")},
 		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:wing",
 			Form: wantProductForm("Wing", "wing")},
+		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:squadron4",
+			Form: wantProductForm("Squadron-4", "squadron4")},
+		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:squadron8",
+			Form: wantProductForm("Squadron-8", "squadron8")},
+		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:squadron12",
+			Form: wantProductForm("Squadron-12", "squadron12")},
 		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:mach1",
 			Form: wantProductForm("Mach 1", "mach1")},
 		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:mach2",
@@ -155,18 +182,54 @@ func TestBootstrap_FreshAccountCreatesEverything(t *testing.T) {
 			Form: wantPriceForm("wing_mach3_monthly", "wing_mach3", "prod_3", "4998", "month")},
 		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:wing_mach3_yearly",
 			Form: wantPriceForm("wing_mach3_yearly", "wing_mach3", "prod_3", "54978", "year")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron4_mach1_monthly",
+			Form: wantPriceForm("squadron4_mach1_monthly", "squadron4_mach1", "prod_4", "3299", "month")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron4_mach1_yearly",
+			Form: wantPriceForm("squadron4_mach1_yearly", "squadron4_mach1", "prod_4", "36289", "year")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron4_mach2_monthly",
+			Form: wantPriceForm("squadron4_mach2_monthly", "squadron4_mach2", "prod_4", "4299", "month")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron4_mach2_yearly",
+			Form: wantPriceForm("squadron4_mach2_yearly", "squadron4_mach2", "prod_4", "47289", "year")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron4_mach3_monthly",
+			Form: wantPriceForm("squadron4_mach3_monthly", "squadron4_mach3", "prod_4", "6299", "month")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron4_mach3_yearly",
+			Form: wantPriceForm("squadron4_mach3_yearly", "squadron4_mach3", "prod_4", "69289", "year")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron8_mach1_monthly",
+			Form: wantPriceForm("squadron8_mach1_monthly", "squadron8_mach1", "prod_5", "6299", "month")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron8_mach1_yearly",
+			Form: wantPriceForm("squadron8_mach1_yearly", "squadron8_mach1", "prod_5", "69289", "year")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron8_mach2_monthly",
+			Form: wantPriceForm("squadron8_mach2_monthly", "squadron8_mach2", "prod_5", "7299", "month")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron8_mach2_yearly",
+			Form: wantPriceForm("squadron8_mach2_yearly", "squadron8_mach2", "prod_5", "80289", "year")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron8_mach3_monthly",
+			Form: wantPriceForm("squadron8_mach3_monthly", "squadron8_mach3", "prod_5", "9299", "month")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron8_mach3_yearly",
+			Form: wantPriceForm("squadron8_mach3_yearly", "squadron8_mach3", "prod_5", "102289", "year")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron12_mach1_monthly",
+			Form: wantPriceForm("squadron12_mach1_monthly", "squadron12_mach1", "prod_6", "9499", "month")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron12_mach1_yearly",
+			Form: wantPriceForm("squadron12_mach1_yearly", "squadron12_mach1", "prod_6", "104489", "year")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron12_mach2_monthly",
+			Form: wantPriceForm("squadron12_mach2_monthly", "squadron12_mach2", "prod_6", "10499", "month")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron12_mach2_yearly",
+			Form: wantPriceForm("squadron12_mach2_yearly", "squadron12_mach2", "prod_6", "115489", "year")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron12_mach3_monthly",
+			Form: wantPriceForm("squadron12_mach3_monthly", "squadron12_mach3", "prod_6", "12499", "month")},
+		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:squadron12_mach3_yearly",
+			Form: wantPriceForm("squadron12_mach3_yearly", "squadron12_mach3", "prod_6", "137489", "year")},
 		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:mach1_monthly",
-			Form: wantPriceForm("mach1_monthly", "mach1", "prod_4", "499", "month")},
+			Form: wantPriceForm("mach1_monthly", "mach1", "prod_7", "499", "month")},
 		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:mach1_yearly",
-			Form: wantPriceForm("mach1_yearly", "mach1", "prod_4", "5489", "year")},
+			Form: wantPriceForm("mach1_yearly", "mach1", "prod_7", "5489", "year")},
 		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:mach2_monthly",
-			Form: wantPriceForm("mach2_monthly", "mach2", "prod_5", "1499", "month")},
+			Form: wantPriceForm("mach2_monthly", "mach2", "prod_8", "1499", "month")},
 		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:mach2_yearly",
-			Form: wantPriceForm("mach2_yearly", "mach2", "prod_5", "16489", "year")},
+			Form: wantPriceForm("mach2_yearly", "mach2", "prod_8", "16489", "year")},
 		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:mach3_monthly",
-			Form: wantPriceForm("mach3_monthly", "mach3", "prod_6", "3499", "month")},
+			Form: wantPriceForm("mach3_monthly", "mach3", "prod_9", "3499", "month")},
 		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:mach3_yearly",
-			Form: wantPriceForm("mach3_yearly", "mach3", "prod_6", "38489", "year")},
+			Form: wantPriceForm("mach3_yearly", "mach3", "prod_9", "38489", "year")},
 		{Method: http.MethodPost, Path: "/v1/coupons", IdempotencyKey: "concord-stripe-bootstrap-v1:coupon:founders-50",
 			Form: url.Values{"duration": {"forever"}, "id": {"founders-50"}, "percent_off": {"50.0000"}}},
 		{Method: http.MethodPost, Path: "/v1/billing_portal/configurations", IdempotencyKey: "concord-stripe-bootstrap-v1:portal_configuration:v1",
@@ -207,7 +270,7 @@ func TestBootstrap_SecondRunCreatesNothing(t *testing.T) {
 	assertNoForbiddenPortalKeys(t, second[0].Form)
 
 	assert.Equal(t, 0, report.Count(ActionCreate))
-	assert.Equal(t, 29, report.Count(ActionUnchanged))
+	assert.Equal(t, 50, report.Count(ActionUnchanged))
 	assert.Equal(t, 1, report.Count(ActionUpdate))
 }
 
@@ -233,9 +296,12 @@ func TestBootstrap_PartiallyProvisionedAccount(t *testing.T) {
 		{Kind: KindProduct, Key: PlanSupersonic, ID: "prod_S", Action: ActionUnchanged},
 		{Kind: KindProduct, Key: ProductHypersonic, ID: "prod_1", Action: ActionCreate},
 		{Kind: KindProduct, Key: PlanWing, ID: "prod_W", Action: ActionUnchanged},
-		{Kind: KindProduct, Key: PlanMach1, ID: "prod_2", Action: ActionCreate},
-		{Kind: KindProduct, Key: PlanMach2, ID: "prod_3", Action: ActionCreate},
-		{Kind: KindProduct, Key: PlanMach3, ID: "prod_4", Action: ActionCreate},
+		{Kind: KindProduct, Key: ProductSquadron4, ID: "prod_2", Action: ActionCreate},
+		{Kind: KindProduct, Key: ProductSquadron8, ID: "prod_3", Action: ActionCreate},
+		{Kind: KindProduct, Key: ProductSquadron12, ID: "prod_4", Action: ActionCreate},
+		{Kind: KindProduct, Key: PlanMach1, ID: "prod_5", Action: ActionCreate},
+		{Kind: KindProduct, Key: PlanMach2, ID: "prod_6", Action: ActionCreate},
+		{Kind: KindProduct, Key: PlanMach3, ID: "prod_7", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeySupersonicMonthly, ID: "price_SM", Action: ActionUnchanged},
 		{Kind: KindPrice, Key: LookupKeySupersonicYearly, ID: "price_1", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeyWingMonthly, ID: "price_2", Action: ActionCreate},
@@ -252,28 +318,49 @@ func TestBootstrap_PartiallyProvisionedAccount(t *testing.T) {
 		{Kind: KindPrice, Key: LookupKeyWingMach2Yearly, ID: "price_12", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeyWingMach3Monthly, ID: "price_13", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeyWingMach3Yearly, ID: "price_14", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach1Monthly, ID: "price_15", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach1Yearly, ID: "price_16", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach2Monthly, ID: "price_17", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach2Yearly, ID: "price_18", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach3Monthly, ID: "price_19", Action: ActionCreate},
-		{Kind: KindPrice, Key: LookupKeyMach3Yearly, ID: "price_20", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach1Monthly, ID: "price_15", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach1Yearly, ID: "price_16", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach2Monthly, ID: "price_17", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach2Yearly, ID: "price_18", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach3Monthly, ID: "price_19", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron4Mach3Yearly, ID: "price_20", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach1Monthly, ID: "price_21", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach1Yearly, ID: "price_22", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach2Monthly, ID: "price_23", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach2Yearly, ID: "price_24", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach3Monthly, ID: "price_25", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron8Mach3Yearly, ID: "price_26", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach1Monthly, ID: "price_27", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach1Yearly, ID: "price_28", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach2Monthly, ID: "price_29", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach2Yearly, ID: "price_30", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach3Monthly, ID: "price_31", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeySquadron12Mach3Yearly, ID: "price_32", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach1Monthly, ID: "price_33", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach1Yearly, ID: "price_34", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach2Monthly, ID: "price_35", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach2Yearly, ID: "price_36", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach3Monthly, ID: "price_37", Action: ActionCreate},
+		{Kind: KindPrice, Key: LookupKeyMach3Yearly, ID: "price_38", Action: ActionCreate},
 		{Kind: KindCoupon, Key: CouponFoundersID, ID: CouponFoundersID, Action: ActionUnchanged},
 		{Kind: KindPortalConfiguration, Key: PortalMetadataVersion, ID: "bpc_1", Action: ActionCreate},
 	}, report.Steps)
 
 	writes := f.writes()
-	require.Len(t, writes, 25)
+	require.Len(t, writes, 46)
 	assert.Equal(t, "/v1/products", writes[0].Path)
 	assert.Equal(t, "/v1/products", writes[1].Path)
 	assert.Equal(t, "/v1/products", writes[2].Path)
 	assert.Equal(t, "/v1/products", writes[3].Path)
-	assert.Equal(t, "/v1/prices", writes[4].Path)
-	assert.Equal(t, wantPriceForm("supersonic_yearly", "supersonic", "prod_S", "9889", "year"), writes[4].Form)
-	assert.Equal(t, "/v1/prices", writes[5].Path)
-	assert.Equal(t, wantPriceForm("wing_monthly", "wing", "prod_W", "1499", "month"), writes[5].Form)
-	assert.Equal(t, "/v1/billing_portal/configurations", writes[24].Path)
-	assert.Equal(t, wantPortalCreateForm(), writes[24].Form)
+	assert.Equal(t, "/v1/products", writes[4].Path)
+	assert.Equal(t, "/v1/products", writes[5].Path)
+	assert.Equal(t, "/v1/products", writes[6].Path)
+	assert.Equal(t, "/v1/prices", writes[7].Path)
+	assert.Equal(t, wantPriceForm("supersonic_yearly", "supersonic", "prod_S", "9889", "year"), writes[7].Form)
+	assert.Equal(t, "/v1/prices", writes[8].Path)
+	assert.Equal(t, wantPriceForm("wing_monthly", "wing", "prod_W", "1499", "month"), writes[8].Form)
+	assert.Equal(t, "/v1/billing_portal/configurations", writes[45].Path)
+	assert.Equal(t, wantPortalCreateForm(), writes[45].Form)
 	for _, w := range writes {
 		assert.NotEqual(t, "/v1/billing_portal/configurations/bpc_dashboard_default", w.Path,
 			"a configuration without concord_portal=v1 is never changed")
@@ -363,10 +450,10 @@ func TestBootstrap_ListsActiveAndArchivedPrices(t *testing.T) {
 	require.NoError(t, err)
 
 	lists := f.requestsTo(http.MethodGet, "/v1/prices")
-	require.Len(t, lists, 6, "3 batches of <=10 keys per active state")
+	require.Len(t, lists, 8, "4 batches of <=10 keys per active state")
 	for i, l := range lists {
 		wantActive := "true"
-		if i >= 3 {
+		if i >= 4 {
 			wantActive = "false"
 		}
 		assert.Equal(t, wantActive, l.Form.Get("active"))
@@ -385,7 +472,7 @@ func TestBootstrap_UnrestrictedCouponAppliesToIsNotAConflict(t *testing.T) {
 	report, err := Bootstrap(t.Context(), f.client(), BootstrapOptions{DryRun: true})
 
 	require.NoError(t, err)
-	assert.Equal(t, 29, report.Count(ActionUnchanged))
+	assert.Equal(t, 50, report.Count(ActionUnchanged))
 }
 
 // TestBootstrap_RetrievesCouponWithAppliesToExpanded pins the request: Stripe
@@ -467,6 +554,9 @@ func TestBootstrap_DryRunWritesNothing(t *testing.T) {
 			{Kind: KindProduct, Key: PlanSupersonic, Action: ActionCreate},
 			{Kind: KindProduct, Key: ProductHypersonic, Action: ActionCreate},
 			{Kind: KindProduct, Key: PlanWing, Action: ActionCreate},
+			{Kind: KindProduct, Key: ProductSquadron4, Action: ActionCreate},
+			{Kind: KindProduct, Key: ProductSquadron8, Action: ActionCreate},
+			{Kind: KindProduct, Key: ProductSquadron12, Action: ActionCreate},
 			{Kind: KindProduct, Key: PlanMach1, Action: ActionCreate},
 			{Kind: KindProduct, Key: PlanMach2, Action: ActionCreate},
 			{Kind: KindProduct, Key: PlanMach3, Action: ActionCreate},
@@ -486,6 +576,24 @@ func TestBootstrap_DryRunWritesNothing(t *testing.T) {
 			{Kind: KindPrice, Key: LookupKeyWingMach2Yearly, Action: ActionCreate},
 			{Kind: KindPrice, Key: LookupKeyWingMach3Monthly, Action: ActionCreate},
 			{Kind: KindPrice, Key: LookupKeyWingMach3Yearly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron4Mach1Monthly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron4Mach1Yearly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron4Mach2Monthly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron4Mach2Yearly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron4Mach3Monthly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron4Mach3Yearly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron8Mach1Monthly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron8Mach1Yearly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron8Mach2Monthly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron8Mach2Yearly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron8Mach3Monthly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron8Mach3Yearly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron12Mach1Monthly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron12Mach1Yearly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron12Mach2Monthly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron12Mach2Yearly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron12Mach3Monthly, Action: ActionCreate},
+			{Kind: KindPrice, Key: LookupKeySquadron12Mach3Yearly, Action: ActionCreate},
 			{Kind: KindPrice, Key: LookupKeyMach1Monthly, Action: ActionCreate},
 			{Kind: KindPrice, Key: LookupKeyMach1Yearly, Action: ActionCreate},
 			{Kind: KindPrice, Key: LookupKeyMach2Monthly, Action: ActionCreate},
@@ -505,10 +613,10 @@ func TestBootstrap_DryRunWritesNothing(t *testing.T) {
 		report, err := Bootstrap(t.Context(), f.client(), BootstrapOptions{DryRun: true})
 		require.NoError(t, err)
 
-		assert.Equal(t, 29, report.Count(ActionUnchanged))
+		assert.Equal(t, 50, report.Count(ActionUnchanged))
 		assert.Equal(t, []BootstrapStep{
 			{Kind: KindPortalConfiguration, Key: PortalMetadataVersion, ID: "bpc_concord", Action: ActionUpdate},
-		}, report.Steps[29:])
+		}, report.Steps[50:])
 		assert.Empty(t, f.writes())
 	})
 }

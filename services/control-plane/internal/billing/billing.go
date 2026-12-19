@@ -36,6 +36,18 @@ const (
 	PlanWingMach1       = "wing_mach1"
 	PlanWingMach2       = "wing_mach2"
 	PlanWingMach3       = "wing_mach3"
+	ProductSquadron4    = "squadron4"
+	PlanSquadron4Mach1  = "squadron4_mach1"
+	PlanSquadron4Mach2  = "squadron4_mach2"
+	PlanSquadron4Mach3  = "squadron4_mach3"
+	ProductSquadron8    = "squadron8"
+	PlanSquadron8Mach1  = "squadron8_mach1"
+	PlanSquadron8Mach2  = "squadron8_mach2"
+	PlanSquadron8Mach3  = "squadron8_mach3"
+	ProductSquadron12   = "squadron12"
+	PlanSquadron12Mach1 = "squadron12_mach1"
+	PlanSquadron12Mach2 = "squadron12_mach2"
+	PlanSquadron12Mach3 = "squadron12_mach3"
 	// PlanMach1, PlanMach2, and PlanMach3 are the three server-boost plans.
 	PlanMach1 = "mach1"
 	PlanMach2 = "mach2"
@@ -63,6 +75,24 @@ const (
 	LookupKeyWingMach2Yearly        = "wing_mach2_yearly"
 	LookupKeyWingMach3Monthly       = "wing_mach3_monthly"
 	LookupKeyWingMach3Yearly        = "wing_mach3_yearly"
+	LookupKeySquadron4Mach1Monthly  = "squadron4_mach1_monthly"
+	LookupKeySquadron4Mach1Yearly   = "squadron4_mach1_yearly"
+	LookupKeySquadron4Mach2Monthly  = "squadron4_mach2_monthly"
+	LookupKeySquadron4Mach2Yearly   = "squadron4_mach2_yearly"
+	LookupKeySquadron4Mach3Monthly  = "squadron4_mach3_monthly"
+	LookupKeySquadron4Mach3Yearly   = "squadron4_mach3_yearly"
+	LookupKeySquadron8Mach1Monthly  = "squadron8_mach1_monthly"
+	LookupKeySquadron8Mach1Yearly   = "squadron8_mach1_yearly"
+	LookupKeySquadron8Mach2Monthly  = "squadron8_mach2_monthly"
+	LookupKeySquadron8Mach2Yearly   = "squadron8_mach2_yearly"
+	LookupKeySquadron8Mach3Monthly  = "squadron8_mach3_monthly"
+	LookupKeySquadron8Mach3Yearly   = "squadron8_mach3_yearly"
+	LookupKeySquadron12Mach1Monthly = "squadron12_mach1_monthly"
+	LookupKeySquadron12Mach1Yearly  = "squadron12_mach1_yearly"
+	LookupKeySquadron12Mach2Monthly = "squadron12_mach2_monthly"
+	LookupKeySquadron12Mach2Yearly  = "squadron12_mach2_yearly"
+	LookupKeySquadron12Mach3Monthly = "squadron12_mach3_monthly"
+	LookupKeySquadron12Mach3Yearly  = "squadron12_mach3_yearly"
 	LookupKeyMach1Monthly           = "mach1_monthly"
 	LookupKeyMach1Yearly            = "mach1_yearly"
 	LookupKeyMach2Monthly           = "mach2_monthly"
@@ -80,11 +110,29 @@ func isWingPlan(plan string) bool {
 	}
 }
 
+func isSquadronPlan(plan string) bool {
+	switch plan {
+	case PlanSquadron4Mach1, PlanSquadron4Mach2, PlanSquadron4Mach3,
+		PlanSquadron8Mach1, PlanSquadron8Mach2, PlanSquadron8Mach3,
+		PlanSquadron12Mach1, PlanSquadron12Mach2, PlanSquadron12Mach3:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSeatBearingPlan(plan string) bool {
+	return isWingPlan(plan) || isSquadronPlan(plan)
+}
+
 func isUserPlan(plan string) bool {
 	switch plan {
 	case PlanSupersonic,
 		PlanWing, PlanWingMach1, PlanWingMach2, PlanWingMach3,
-		PlanHypersonicMach1, PlanHypersonicMach2, PlanHypersonicMach3:
+		PlanHypersonicMach1, PlanHypersonicMach2, PlanHypersonicMach3,
+		PlanSquadron4Mach1, PlanSquadron4Mach2, PlanSquadron4Mach3,
+		PlanSquadron8Mach1, PlanSquadron8Mach2, PlanSquadron8Mach3,
+		PlanSquadron12Mach1, PlanSquadron12Mach2, PlanSquadron12Mach3:
 		return true
 	default:
 		return false
@@ -93,11 +141,11 @@ func isUserPlan(plan string) bool {
 
 func includedMachTier(plan string) string {
 	switch plan {
-	case PlanHypersonicMach1, PlanWingMach1:
+	case PlanHypersonicMach1, PlanWingMach1, PlanSquadron4Mach1, PlanSquadron8Mach1, PlanSquadron12Mach1:
 		return PlanMach1
-	case PlanHypersonicMach2, PlanWingMach2:
+	case PlanHypersonicMach2, PlanWingMach2, PlanSquadron4Mach2, PlanSquadron8Mach2, PlanSquadron12Mach2:
 		return PlanMach2
-	case PlanHypersonicMach3, PlanWingMach3:
+	case PlanHypersonicMach3, PlanWingMach3, PlanSquadron4Mach3, PlanSquadron8Mach3, PlanSquadron12Mach3:
 		return PlanMach3
 	default:
 		return ""
@@ -105,10 +153,18 @@ func includedMachTier(plan string) string {
 }
 
 func planSeatCapacity(plan string) int {
-	if isWingPlan(plan) {
+	switch plan {
+	case PlanWing, PlanWingMach1, PlanWingMach2, PlanWingMach3:
 		return 1
+	case PlanSquadron4Mach1, PlanSquadron4Mach2, PlanSquadron4Mach3:
+		return 3
+	case PlanSquadron8Mach1, PlanSquadron8Mach2, PlanSquadron8Mach3:
+		return 7
+	case PlanSquadron12Mach1, PlanSquadron12Mach2, PlanSquadron12Mach3:
+		return 11
+	default:
+		return 0
 	}
-	return 0
 }
 
 // ReturnURLPortal is where Stripe sends a customer leaving the Customer Portal.

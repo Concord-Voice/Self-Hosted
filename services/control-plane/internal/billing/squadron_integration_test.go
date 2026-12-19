@@ -1,0 +1,304 @@
+package billing
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
+)
+
+func (e *seatEnv) squadronPayer(t *testing.T, plan, lookupKey string) (uuid.UUID, string, *fakeSubscription) {
+	t.Helper()
+	subID := "sub_sq_" + uuid.NewString()[:8]
+	cus := "cus_" + uuid.NewString()[:8]
+	payer := newPayer(t, e.testEnv, cus)
+	_, err := e.DB.Exec(`INSERT INTO subscriptions
+		(user_id, tier, status, source, current_period_end, stripe_customer_id, stripe_subscription_id, plan, billing_interval)
+		VALUES ($1, 'premium', 'active', 'stripe', $2, $3, $4, $5, 'month')`,
+		payer, time.Unix(testPeriodEnd, 0).UTC(), cus, subID, plan)
+	require.NoError(t, err)
+	sub := e.Fake.seedSubscription(subID, cus, plan, "month", testPeriodEnd)
+	sub.Metadata = map[string]string{metadataKeyUserID: payer.String(), metadataKeyEnv: testEnvironment, PlanMetadataKey: plan}
+	sub.Items.Data[0].Price.LookupKey = lookupKey
+	return payer, subID, sub
+}
+
+func revokeByID(svc *Service, payer uuid.UUID, seatID string) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodDelete, "/billing/seats/"+seatID, nil)
+	c.Params = gin.Params{{Key: "seat_id", Value: seatID}}
+	c.Set("user_id", payer.String())
+	svc.SeatRevokeByID(c)
+	return w
+}
+
+func TestSquadron_MultiSeatCapacityAndRace(t *testing.T) {
+	env := newSeatEnv(t)
+	payer, _, _ := env.squadronPayer(t, PlanSquadron4Mach1, LookupKeySquadron4Mach1Monthly)
+
+	f1, f2, f3, f4, f5 := env.friend(t, payer), env.friend(t, payer), env.friend(t, payer), env.friend(t, payer), env.friend(t, payer)
+	s1 := invitedSeat(t, env.Svc, payer, f1)
+	require.Equal(t, http.StatusOK, accept(env.Svc, f1, s1).Code)
+	s2 := invitedSeat(t, env.Svc, payer, f2)
+	require.Equal(t, http.StatusOK, accept(env.Svc, f2, s2).Code)
+
+	// Duplicate invite to already-active holder fails with 409 seat_occupied.
+	dup := invite(env.Svc, payer, f1, false)
+	assert.Equal(t, http.StatusConflict, dup.Code)
+	assert.Contains(t, dup.Body.String(), seatErrOccupied)
+
+	// Race f3 and f4 for the 3rd (last) seat on Squadron-4.
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	for i, u := range []uuid.UUID{f3, f4} {
+		wg.Add(1)
+		go func(idx int, invitee uuid.UUID) {
+			defer wg.Done()
+			codes[idx] = invite(env.Svc, payer, invitee, false).Code
+		}(i, u)
+	}
+	wg.Wait()
+	assert.ElementsMatch(t, []int{http.StatusCreated, http.StatusConflict}, codes)
+
+	// 4th open seat is always refused with 409 seat_capacity_full.
+	full := invite(env.Svc, payer, f5, false)
+	assert.Equal(t, http.StatusConflict, full.Code)
+	assert.Contains(t, full.Body.String(), seatErrCapacityFull)
+}
+
+func TestSquadron_RevokeByIDTenureGraceAndLeaving(t *testing.T) {
+	env := newSeatEnv(t)
+	payer, subID, sub := env.squadronPayer(t, PlanSquadron4Mach1, LookupKeySquadron4Mach1Monthly)
+	now := time.Now().UTC()
+	env.Svc.now = func() time.Time { return now }
+
+	shortHolder := env.friend(t, payer)
+	longHolder := env.friend(t, payer)
+	leavingHolder := env.friend(t, payer)
+
+	sShort := invitedSeat(t, env.Svc, payer, shortHolder)
+	require.Equal(t, http.StatusOK, accept(env.Svc, shortHolder, sShort).Code)
+	sLong := invitedSeat(t, env.Svc, payer, longHolder)
+	require.Equal(t, http.StatusOK, accept(env.Svc, longHolder, sLong).Code)
+	sLeave := invitedSeat(t, env.Svc, payer, leavingHolder)
+	require.Equal(t, http.StatusOK, accept(env.Svc, leavingHolder, sLeave).Code)
+
+	// Backdate sLong activated_at by 15 days (>= 14d tenure).
+	_, err := env.DB.Exec(`UPDATE subscription_seats SET activated_at = $2 WHERE id = $1`, sLong, now.Add(-15*24*time.Hour))
+	require.NoError(t, err)
+
+	// Revoke shortHolder (<14d): no grace, tier falls to free.
+	require.Equal(t, http.StatusNoContent, revokeByID(env.Svc, payer, sShort).Code)
+	tier, err := entitlements.ResolveTierChecked(context.Background(), env.DB, shortHolder.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierFree, tier)
+	assert.Empty(t, env.Seats.For(shortHolder, EventGraceStarted))
+
+	// Revoke longHolder (>=14d): 7d grace granted, stays premium, EventGraceStarted sent.
+	require.Equal(t, http.StatusNoContent, revokeByID(env.Svc, payer, sLong).Code)
+	tier, err = entitlements.ResolveTierChecked(context.Background(), env.DB, longHolder.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierPremium, tier)
+	assert.Len(t, env.Seats.For(longHolder, EventGraceStarted), 1)
+
+	// Squadron Leave enters 'leaving' state (200) and retains premium through period end.
+	leaveW := leave(env.Svc, leavingHolder)
+	require.Equal(t, http.StatusOK, leaveW.Code, leaveW.Body.String())
+	var leaveResp struct{ Seat SeatDTO }
+	require.NoError(t, json.Unmarshal(leaveW.Body.Bytes(), &leaveResp))
+	assert.Equal(t, SeatStateLeaving, leaveResp.Seat.State)
+	require.NotNil(t, leaveResp.Seat.LeavingAt)
+	tier, err = entitlements.ResolveTierChecked(context.Background(), env.DB, leavingHolder.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierPremium, tier)
+
+	// Period rollover via Reconcile moves 'leaving' -> 'left' ('holder_left') and drops tier to free.
+	newEnd := testPeriodEnd + 30*24*3600
+	env.Fake.mu.Lock()
+	sub.Items.Data[0].CurrentPeriodEnd = newEnd
+	env.Fake.mu.Unlock()
+	_, err = env.Svc.Reconcile(context.Background(), subID, "", "")
+	require.NoError(t, err)
+
+	var state, endReason string
+	require.NoError(t, env.DB.QueryRow(`SELECT state, end_reason FROM subscription_seats WHERE id = $1`, sLeave).Scan(&state, &endReason))
+	assert.Equal(t, SeatStateLeft, state)
+	assert.Equal(t, seatEndHolderLeft, endReason)
+	tier, err = entitlements.ResolveTierChecked(context.Background(), env.DB, leavingHolder.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierFree, tier)
+}
+
+func TestSquadron_DriftExpiresLeavingSeats(t *testing.T) {
+	env := newSeatEnv(t)
+	payer, _, _ := env.squadronPayer(t, PlanSquadron4Mach1, LookupKeySquadron4Mach1Monthly)
+	holder := env.friend(t, payer)
+	seatID := invitedSeat(t, env.Svc, payer, holder)
+	require.Equal(t, http.StatusOK, accept(env.Svc, holder, seatID).Code)
+	require.Equal(t, http.StatusOK, leave(env.Svc, holder).Code)
+
+	// Simulate parent current_period_end already lapsed.
+	_, err := env.DB.Exec(`UPDATE subscriptions SET current_period_end = $2 WHERE user_id = $1`, payer, time.Now().Add(-time.Hour))
+	require.NoError(t, err)
+
+	var report DriftReport
+	require.NoError(t, env.Svc.expireLeavingSeats(context.Background(), &report))
+	assert.Equal(t, 1, report.LeavingEnded)
+
+	var state string
+	require.NoError(t, env.DB.QueryRow(`SELECT state FROM subscription_seats WHERE id = $1`, seatID).Scan(&state))
+	assert.Equal(t, SeatStateLeft, state)
+}
+
+func TestSquadron_AntiAbuseRules(t *testing.T) {
+	env := newSeatEnv(t)
+	payer1, _, _ := env.squadronPayer(t, PlanSquadron4Mach1, LookupKeySquadron4Mach1Monthly)
+	payer2, _, _ := env.squadronPayer(t, PlanSquadron4Mach1, LookupKeySquadron4Mach1Monthly)
+	payer3, _, _ := env.squadronPayer(t, PlanSquadron4Mach1, LookupKeySquadron4Mach1Monthly)
+	payer4, _, _ := env.squadronPayer(t, PlanSquadron4Mach1, LookupKeySquadron4Mach1Monthly)
+
+	holder := env.friend(t, payer1)
+	befriend(t, env.DB, payer2, holder)
+	befriend(t, env.DB, payer3, holder)
+	befriend(t, env.DB, payer4, holder)
+
+	// Code-sourced subscription does NOT block seat accept ("code first, then seat").
+	_, err := env.DB.Exec(`INSERT INTO subscriptions (user_id, tier, status, source) VALUES ($1, 'premium', 'active', 'code')`, holder)
+	require.NoError(t, err)
+
+	// Join 1 on payer1, then revoked -> rejoin on payer1 blocked by 30d rejoin cooldown.
+	s1 := invitedSeat(t, env.Svc, payer1, holder)
+	require.Equal(t, http.StatusOK, accept(env.Svc, holder, s1).Code)
+	require.Equal(t, http.StatusNoContent, revokeByID(env.Svc, payer1, s1).Code)
+
+	s1Retry := invitedSeat(t, env.Svc, payer1, holder)
+	wRejoin := accept(env.Svc, holder, s1Retry)
+	assert.Equal(t, http.StatusConflict, wRejoin.Code)
+	assert.Contains(t, wRejoin.Body.String(), seatErrRejoinCooldown)
+
+	// Join 2 on payer2, Join 3 on payer3, then Join 4 on payer4 blocked by 3-joins / 30d limit.
+	s2 := invitedSeat(t, env.Svc, payer2, holder)
+	require.Equal(t, http.StatusOK, accept(env.Svc, holder, s2).Code)
+	require.Equal(t, http.StatusNoContent, revokeByID(env.Svc, payer2, s2).Code)
+
+	s3 := invitedSeat(t, env.Svc, payer3, holder)
+	require.Equal(t, http.StatusOK, accept(env.Svc, holder, s3).Code)
+	require.Equal(t, http.StatusNoContent, revokeByID(env.Svc, payer3, s3).Code)
+
+	s4 := invitedSeat(t, env.Svc, payer4, holder)
+	wLimit := accept(env.Svc, holder, s4)
+	assert.Equal(t, http.StatusConflict, wLimit.Code)
+	assert.Contains(t, wLimit.Body.String(), seatErrJoinLimit)
+}
+
+func TestSquadron_PlanChangeGuardAndReconcileFILOAndPhantomGrace(t *testing.T) {
+	env := newSeatEnv(t)
+	env.Fake.seedCatalog()
+	payer, subID, sub := env.squadronPayer(t, PlanSquadron8Mach1, LookupKeySquadron8Mach1Monthly)
+
+	// Seat 4 friends (exceeds Squadron-4 capacity of 3).
+	var seatIDs []string
+	now := time.Now().UTC()
+	for i := range 4 {
+		f := env.friend(t, payer)
+		sid := invitedSeat(t, env.Svc, payer, f)
+		require.Equal(t, http.StatusOK, accept(env.Svc, f, sid).Code)
+		// Stagger activated_at so FILO trim order is deterministic.
+		_, err := env.DB.Exec(`UPDATE subscription_seats SET activated_at = $2 WHERE id = $1`, sid, now.Add(-time.Duration(20-i)*24*time.Hour))
+		require.NoError(t, err)
+		seatIDs = append(seatIDs, sid)
+	}
+
+	// PlanChange downgrade to squadron4_mach1 must fail with 409 seats_exceed_target_capacity.
+	w := postPlanChange(env.Svc, payer, `{"plan":"squadron4_mach1","interval":"month"}`)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"seats_exceed_target_capacity"`)
+	assert.Contains(t, w.Body.String(), `"active_seats":4`)
+	assert.Contains(t, w.Body.String(), `"target_capacity":3`)
+
+	// Reconcile FILO trim when Stripe plan changes to squadron4_mach1: newest seat (seatIDs[3]) trimmed with capacity_reduced + 7d grace (tenure 17d >= 14d).
+	env.Fake.mu.Lock()
+	sub.Items.Data[0].Price.Metadata[PlanMetadataKey] = PlanSquadron4Mach1
+	sub.Items.Data[0].Price.LookupKey = LookupKeySquadron4Mach1Monthly
+	env.Fake.mu.Unlock()
+	_, err := env.Svc.Reconcile(context.Background(), subID, "", "")
+	require.NoError(t, err)
+
+	var trimmedState, trimmedReason string
+	require.NoError(t, env.DB.QueryRow(`SELECT state, end_reason FROM subscription_seats WHERE id = $1`, seatIDs[3]).Scan(&trimmedState, &trimmedReason))
+	assert.Equal(t, SeatStateRevoked, trimmedState)
+	assert.Equal(t, seatEndCapacityReduced, trimmedReason)
+	for _, keptID := range seatIDs[:3] {
+		var s string
+		require.NoError(t, env.DB.QueryRow(`SELECT state FROM subscription_seats WHERE id = $1`, keptID).Scan(&s))
+		assert.Equal(t, SeatStateActive, s)
+	}
+
+	// Terminal cancel grants Phantom Squadron 7d grace to remaining 3 holders.
+	env.Fake.mu.Lock()
+	sub.Status = "canceled"
+	env.Fake.mu.Unlock()
+	_, err = env.Svc.Reconcile(context.Background(), subID, "", "")
+	require.NoError(t, err)
+
+	var graces int
+	require.NoError(t, env.DB.QueryRow(`SELECT COUNT(*) FROM user_conversion_graces`).Scan(&graces))
+	assert.Equal(t, 4, graces, "1 from FILO >=14d trim + 3 from terminal Squadron cancel")
+}
+
+func TestSquadron_SupersonicGraceCheckoutAndConsume(t *testing.T) {
+	env := newSeatEnv(t)
+	env.Fake.seedCatalog()
+	env.Svc.Billing.PurchaseMode = config.BillingPurchaseModeOn
+
+	user := dbtest.CreateUser(t, env.DB)
+	now := time.Now().UTC()
+	env.Svc.now = func() time.Time { return now }
+
+	// Prior canceled Stripe row -> not trial-eligible, but has 5 days of grace left.
+	_, err := env.DB.Exec(`INSERT INTO subscriptions
+		(user_id, tier, status, source, current_period_end, stripe_customer_id, stripe_subscription_id, plan)
+		VALUES ($1, 'premium', 'canceled', 'stripe', $2, $3, $4, 'supersonic')`,
+		user, now.Add(-10*24*time.Hour), "cus_old_"+uuid.NewString()[:6], "sub_old_"+uuid.NewString()[:6])
+	require.NoError(t, err)
+	_, err = env.DB.Exec(`INSERT INTO user_conversion_graces (user_id, source_plan, grace_until) VALUES ($1, 'squadron4_mach1', $2)`,
+		user, now.Add(5*24*time.Hour))
+	require.NoError(t, err)
+
+	trialDays, err := env.Svc.checkoutTrialDays(context.Background(), user, PlanSupersonic, false)
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), trialDays)
+
+	trialDaysEligible, err := env.Svc.checkoutTrialDays(context.Background(), user, PlanSupersonic, true)
+	require.NoError(t, err)
+	assert.Equal(t, int64(30), trialDaysEligible)
+
+	// Reconcile consuming the user's new Supersonic subscription marks grace consumed.
+	cus := "cus_new_" + uuid.NewString()[:8]
+	_, err = env.DB.Exec(`INSERT INTO stripe_customers (user_id, stripe_customer_id) VALUES ($1, $2)`, user, cus)
+	require.NoError(t, err)
+	subID := "sub_conv_" + uuid.NewString()[:8]
+	convSub := env.Fake.seedSubscription(subID, cus, PlanSupersonic, "month", now.Add(5*24*time.Hour).Unix())
+	convSub.Status = "trialing"
+	convSub.Metadata = map[string]string{metadataKeyUserID: user.String(), metadataKeyEnv: testEnvironment, PlanMetadataKey: PlanSupersonic}
+	_, err = env.Svc.Reconcile(context.Background(), subID, "", "")
+	require.NoError(t, err)
+
+	var unconsumed int
+	require.NoError(t, env.DB.QueryRow(`SELECT COUNT(*) FROM user_conversion_graces WHERE user_id = $1 AND grace_consumed_at IS NULL`, user).Scan(&unconsumed))
+	assert.Equal(t, 0, unconsumed)
+}

@@ -8710,6 +8710,15 @@ paths:
                         - wing_mach1
                         - wing_mach2
                         - wing_mach3
+                        - squadron4_mach1
+                        - squadron4_mach2
+                        - squadron4_mach3
+                        - squadron8_mach1
+                        - squadron8_mach2
+                        - squadron8_mach3
+                        - squadron12_mach1
+                        - squadron12_mach2
+                        - squadron12_mach3
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
@@ -16820,6 +16829,15 @@ paths:
                             - wing_mach1
                             - wing_mach2
                             - wing_mach3
+                            - squadron4_mach1
+                            - squadron4_mach2
+                            - squadron4_mach3
+                            - squadron8_mach1
+                            - squadron8_mach2
+                            - squadron8_mach3
+                            - squadron12_mach1
+                            - squadron12_mach2
+                            - squadron12_mach3
                         interval:
                           type: string
                           enum: [month, year]
@@ -16898,7 +16916,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -16990,7 +17008,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -17057,7 +17075,7 @@ paths:
         '404':
           description: No mapped live subscription
         '409':
-          description: Same price, stale quote, pending cancellation, unmanaged schedule, `pending_plan_change` (withdraw the booked change first), or `payment_pending` (complete the previous invoice first)
+          description: Same price, stale quote, pending cancellation, unmanaged schedule, `seats_exceed_target_capacity` (`active_seats`, `target_capacity`), `pending_plan_change` (withdraw the booked change first), or `payment_pending` (complete the previous invoice first)
         '413':
           description: Request body too large
         '429':
@@ -17082,7 +17100,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -17268,7 +17286,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`not_wing_payer`: no live Wing. `seat_occupied`: a seat is open and `replace` is not set. `seat_cooldown` with `available_at`: the 30-day cooldown is running.'
+          description: '`not_wing_payer`: no live Wing or Squadron. `seat_occupied`: seat is open for this invitee or Wing seat is occupied without `replace`. `seat_capacity_full`: Squadron seat capacity reached. `seat_cooldown` with `available_at`: the 30-day Wing cooldown is running.'
           content:
             application/json:
               schema:
@@ -17351,6 +17369,62 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /billing/seats/{seat_id}:
+    delete:
+      tags:
+      - Platform
+      summary: Revoke a seat or withdraw a pending invite by seat ID
+      description: 'Revokes an active or leaving seat, or withdraws a pending
+        invite, owned by the caller''s live Wing or Squadron subscription. For
+        Squadron seats with at least 14 days of tenure, grants the former holder
+        a 7-day Supersonic conversion grace window and emits
+        `subscription_grace_started`. Both sides get `subscription_seat_updated`.
+
+        Registered only when Stripe keys are configured on a non-self-hosted
+        instance; otherwise the route does not exist (404). Requires a verified email.
+        Not gated by `BILLING_PURCHASE_MODE`.
+
+        Rate limit: 10 requests per hour per route.
+        '
+      operationId: revokeBillingSeatById
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: seat_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Seat ended
+        '404':
+          description: '`no_seat`: no matching open seat owned by the caller'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Email not verified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: '`billing_unavailable`: the database failed; nothing changed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /billing/seat/leave:
     post:
       tags:
@@ -17372,8 +17446,18 @@ paths:
       security:
       - BearerAuth: []
       responses:
+        '200':
+          description: Squadron seat entered the `leaving` state until `current_period_end`
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seat]
+                properties:
+                  seat:
+                    $ref: '#/components/schemas/SeatDTO'
         '204':
-          description: Left the Wing
+          description: Left the Wing immediately
         '404':
           description: '`no_seat`: the caller holds no active seat'
           content:
@@ -17453,7 +17537,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`own_subscription_active` with `current_period_end`: the caller pays for their own plan. `already_seat_member`: the caller already holds a seat. `seat_cooldown` with `available_at`: the payer''s cooldown is running.'
+          description: '`own_subscription_active` with `current_period_end`: the caller pays for their own Stripe plan. `already_seat_member`: the caller already holds a seat. `seat_cooldown` with `available_at`: the Wing payer''s cooldown is running. `squadron_rejoin_cooldown`: 30-day rejoin cooldown on this Squadron. `squadron_join_limit`: max 3 Squadron joins per 30 days. `seat_capacity_full`: Squadron capacity reached.'
           content:
             application/json:
               schema:
@@ -25734,9 +25818,11 @@ components:
         status:
           type: string
           description: The subscription status. `none` when there is no live row
-            (the free-default shape); otherwise the live DB status.
+            (the free-default shape); `grace` during a post-Squadron conversion
+            grace window; otherwise the live DB status.
           enum:
           - none
+          - grace
           - active
           - trialing
           - past_due
@@ -25748,6 +25834,7 @@ components:
           - code
           - stripe
           - seat
+          - grace
           example: code
         current_period_end:
           type: string
@@ -25778,6 +25865,19 @@ components:
           $ref: '#/components/schemas/SubscriptionCode'
         seat:
           $ref: '#/components/schemas/SubscriptionSeat'
+        seats:
+          type: array
+          description: Multi-seat roster for Squadron/Wing payers and active/leaving members.
+          items:
+            $ref: '#/components/schemas/SubscriptionSeat'
+        grace:
+          type: object
+          properties:
+            source_plan:
+              type: string
+            grace_until:
+              type: string
+              format: date-time
         invites:
           type: array
           description: Open Wing invites the caller may answer. Absent
@@ -25834,6 +25934,7 @@ components:
           enum:
           - pending
           - active
+          - leaving
           - expired
         counterpart_user_id:
           type: string
@@ -25843,6 +25944,10 @@ components:
           type: string
           format: date-time
           description: Present while the payer's invite is pending.
+        leaving_at:
+          type: string
+          format: date-time
+          description: Present when a Squadron member entered the `leaving` state.
         next_swap_at:
           type: string
           format: date-time
@@ -25893,6 +25998,7 @@ components:
           enum:
           - pending
           - active
+          - leaving
         payer_user_id:
           type: string
           format: uuid
@@ -25900,6 +26006,9 @@ components:
           type: string
           format: uuid
         invite_expires_at:
+          type: string
+          format: date-time
+        leaving_at:
           type: string
           format: date-time
     SubscriptionStripe:
