@@ -80,6 +80,9 @@ type ServerEntitlement struct {
 
 	// Server tag badge (Mach 2+ / selfhost — #2477).
 	AllowServerTag bool
+
+	// Custom vanity invite links (Mach 2+ / selfhost).
+	AllowVanityInvite bool
 }
 
 // The tier rows are the ONE definition of the server-axis limits.
@@ -100,6 +103,7 @@ var (
 		UnlockServerAudioQualityCaps: false,
 		AllowAnimatedServerBanner:    false, // animated GIF server banner is Mach 1+ (#1302)
 		AllowServerTag:               false,
+		AllowVanityInvite:            false,
 	}
 
 	mach1ServerEntitlement = ServerEntitlement{
@@ -117,6 +121,7 @@ var (
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    124_416_000, // 1920*1080*60
 		AllowServerTag:               false,
+		AllowVanityInvite:            false,
 	}
 
 	mach2ServerEntitlement = ServerEntitlement{
@@ -134,6 +139,7 @@ var (
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    221_184_000, // 2560*1440*60
 		AllowServerTag:               true,
+		AllowVanityInvite:            true,
 	}
 
 	mach3ServerEntitlement = ServerEntitlement{
@@ -151,6 +157,7 @@ var (
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    497_664_000, // 3840*2160*60
 		AllowServerTag:               true,
+		AllowVanityInvite:            true,
 	}
 
 	selfhostServerEntitlement = ServerEntitlement{
@@ -171,6 +178,7 @@ var (
 		ServerVideoFloorFps:       60,
 		ServerVideoFloorPixelRate: 497_664_000,
 		AllowServerTag:            true,
+		AllowVanityInvite:         true,
 	}
 )
 

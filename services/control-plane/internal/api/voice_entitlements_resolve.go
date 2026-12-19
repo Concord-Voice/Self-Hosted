@@ -13,8 +13,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/mediaproof"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -42,9 +42,9 @@ type voiceEntitlementsResolveRequest struct {
 }
 
 type voiceEntitlementsResolveResponse struct {
-	UserTier            string                                   `json:"user_tier"`
-	EntitlementVersion  string                                   `json:"entitlement_version"`
-	BaseEntitlements    entitlements.MediaEntitlements           `json:"base_entitlements"`
+	UserTier            string                                    `json:"user_tier"`
+	EntitlementVersion  string                                    `json:"entitlement_version"`
+	BaseEntitlements    entitlements.MediaEntitlements            `json:"base_entitlements"`
 	ChannelEntitlements map[string]entitlements.MediaEntitlements `json:"channel_entitlements"`
 }
 

@@ -4780,6 +4780,13 @@ class _UpgradeTranscriptExecutor:
             if self.variant == "switch-stop-timeout":
                 return self._result(124, "", "PRIVATE_SWITCH_SENTINEL\n")
             return self._result(1, "", "PRIVATE_SWITCH_SENTINEL\nvoice-enforcement-rollout: refused\n")
+        if self.variant == "switch-stop-undecodable" and key == ("wrapper", "stop") \
+                and self.keys.count(("wrapper", "stop")) == 2:
+            raise acceptance.AcceptanceError("COMMAND_FAILED", 127) from UnicodeDecodeError(
+                "utf-8", b"PRIVATE_SWITCH_SENTINEL\xff", 23, 24, "invalid start byte")
+        if self.variant == "switch-copy-launch-denied" and key == ("copy-env",):
+            raise acceptance.AcceptanceError("COMMAND_FAILED", 127) from PermissionError(
+                13, "Permission denied", "PRIVATE_SWITCH_SENTINEL")
         if self.variant == "switch-copy-denied" and key == ("copy-env",):
             return self._result(1, "", "install: cannot open 'PRIVATE_SWITCH_SENTINEL/.env' for reading: "
                                        "Permission denied\n")
@@ -4888,6 +4895,32 @@ class WrapperDiagnosticTests(unittest.TestCase):
                 cause = acceptance._wrapper_refusal_class(stderr)
                 self.assertEqual(cause, expected)
                 self.assertIn(cause, acceptance._WRAPPER_REFUSAL_CAUSES)
+
+    def test_unstarted_failure_class_reads_only_the_exception_chain(self):
+        def chained(cause):
+            try:
+                raise acceptance.AcceptanceError("COMMAND_FAILED", 127) from cause
+            except acceptance.AcceptanceError as exc:
+                return exc
+
+        cases = (
+            (acceptance.AcceptanceError("COMMAND_FAILED", 124), "timeout"),
+            (chained(FileNotFoundError(2, "PRIVATE", "/private/path")), "launch_missing"),
+            (chained(PermissionError(13, "PRIVATE")), "launch_denied"),
+            (chained(OSError(1, "PRIVATE")), "launch_denied"),
+            (chained(NotADirectoryError(20, "PRIVATE")), "launch_notdir"),
+            (chained(OSError(24, "PRIVATE")), "launch_oserror"),
+            (chained(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "PRIVATE")), "output_undecodable"),
+            (chained(ValueError("PRIVATE")), "unstarted_other"),
+            (acceptance.AcceptanceError("COMMAND_FAILED", 1), "run_deadline"),
+            (acceptance.AcceptanceError("COMMAND_FAILED", None), "unstarted_other"),
+        )
+        for exc, expected in cases:
+            with self.subTest(expected=expected):
+                cause = acceptance._unstarted_failure_class(exc)
+                self.assertEqual(cause, expected)
+                self.assertIn(cause, acceptance._WRAPPER_REFUSAL_CAUSES)
+                self.assertIn(cause, acceptance._SWITCH_FAILURE_CAUSES)
 
     def test_switch_failure_class_uses_only_known_endings_of_the_last_line(self):
         cases = (
@@ -5191,6 +5224,22 @@ class UpgradeAcceptanceTests(unittest.TestCase):
                                             "status": status, "code": code})
                 with self.assertRaises(acceptance.AcceptanceError):
                     acceptance._validate_evidence(forged)
+
+    def test_switch_command_that_never_exits_names_why_without_its_text(self):
+        for variant, row in (("switch-stop-undecodable", "wrapper_stop_output_undecodable"),
+                             ("switch-copy-launch-denied", "switch_env_copy_launch_denied")):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual((caught.exception.code, caught.exception.returncode), ("COMMAND_FAILED", 127))
+                record = self.record()
+                self.assertEqual(record["checks"][-2:], [
+                    {"stage": "upgrade", "assertion": row, "status": "FAIL", "code": "COMMAND_FAILED"},
+                    {"stage": "upgrade", "assertion": "archive_switch", "status": "FAIL", "code": "COMMAND_FAILED"}])
+                self.assertNotIn("PRIVATE_SWITCH_SENTINEL", json.dumps(record))
+                acceptance._validate_evidence(record)
 
     def test_rollback_point_fails_closed_without_exactly_one_nats_volume(self):
         for variant in ("volume-none", "volume-two"):

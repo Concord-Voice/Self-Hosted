@@ -97,9 +97,18 @@ type dirHarness struct {
 }
 
 func setupDirectoryHarness(t *testing.T, adminToken string) *dirHarness {
+	return setupDirectoryHarnessWithAudit(t, adminToken, nil, nil)
+}
+
+func setupDirectoryHarnessWithAudit(t *testing.T, adminToken string, adminAudit *admin.AuditLog, log *logger.Logger) *dirHarness {
 	t.Helper()
 	ts := testhelpers.SetupTestServer(t)
-	log := logger.New("test")
+	if log == nil {
+		log = logger.New("test")
+	}
+	if adminAudit == nil {
+		adminAudit = admin.NewAuditLog(ts.DB)
+	}
 	permCache := rbac.NewPermissionCache(ts.Redis)
 	rbacResolver := rbac.NewResolver(ts.DB, permCache, log)
 	tiers := newStubTierResolver()
@@ -112,7 +121,7 @@ func setupDirectoryHarness(t *testing.T, adminToken string) *dirHarness {
 		Resolver:    rbacResolver,
 		ServerTiers: tiers,
 		MFAVerifier: mfaV,
-		AdminAudit:  admin.NewAuditLog(ts.DB),
+		AdminAudit:  adminAudit,
 		AdminToken:  adminToken,
 	})
 
@@ -161,6 +170,28 @@ func setupDirectoryHarness(t *testing.T, adminToken string) *dirHarness {
 		mfa:          mfaV,
 		rbacResolver: rbacResolver,
 	}
+}
+
+func TestDirectory_AdminGateKeepsForbiddenWhenDeniedAuditWriteFails(t *testing.T) {
+	adminSecret := uuid.NewString()
+	suppliedToken := uuid.NewString()
+
+	auditDB, err := sql.Open("postgres", "postgres://localhost:1/unavailable?sslmode=disable")
+	require.NoError(t, err)
+	require.NoError(t, auditDB.Close())
+
+	var logs bytes.Buffer
+	h := setupDirectoryHarnessWithAudit(t, adminSecret, admin.NewAuditLog(auditDB), logger.NewWithWriter(&logs))
+	user := h.ts.CreateTestUser(t, "audit_failure_owner")
+	serverID := h.ts.CreateTestServer(t, user.ID, "Audit Failure Target")
+
+	rec := doJSONReq(t, h.router, http.MethodPost, "/api/v1/admin/directory/servers/"+serverID+"/delist", user.AccessToken,
+		map[string]any{"reason": "TOS violation"}, "X-Admin-Token", suppliedToken)
+
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, logs.String(), "directory admin denied audit write failed")
+	assert.NotContains(t, logs.String(), suppliedToken)
+	assert.NotContains(t, logs.String(), adminSecret)
 }
 
 func doJSONReq(t *testing.T, r *gin.Engine, method, path, token string, body any, headers ...string) *httptest.ResponseRecorder {
@@ -293,14 +324,14 @@ func TestDirectory_AutoNSFWHookAndLock(t *testing.T) {
 
 	// Start with 2 SFW channels (0/2 = 0%).
 	for i := 0; i < 2; i++ {
-		rec := doJSONReq(t, h.router, http.MethodPost, "/api/v1/channels", ownerToken, map[string]any{
+		rec := doJSONReq(t, h.router, http.MethodPost, "/api/v1/channels", ownerToken, h.ts.WithWrappedKeyVersions(t, map[string]any{
 			"server_id": serverID,
 			"name":      "general-" + uuid.NewString()[:4],
 			"type":      "text",
 			"wrapped_keys": map[string]string{
 				ownerID: testhelpers.ValidCiphertext(),
 			},
-		})
+		}))
 		require.Equal(t, http.StatusCreated, rec.Code)
 	}
 
@@ -312,7 +343,7 @@ func TestDirectory_AutoNSFWHookAndLock(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	// Create 1 NSFW channel -> 1/3 = 33.3% -> auto_nsfw flips TRUE!
-	rec = doJSONReq(t, h.router, http.MethodPost, "/api/v1/channels", ownerToken, map[string]any{
+	rec = doJSONReq(t, h.router, http.MethodPost, "/api/v1/channels", ownerToken, h.ts.WithWrappedKeyVersions(t, map[string]any{
 		"server_id": serverID,
 		"name":      "nsfw-room",
 		"type":      "text",
@@ -320,7 +351,7 @@ func TestDirectory_AutoNSFWHookAndLock(t *testing.T) {
 		"wrapped_keys": map[string]string{
 			ownerID: testhelpers.ValidCiphertext(),
 		},
-	})
+	}))
 	require.Equal(t, http.StatusCreated, rec.Code)
 	var chResp struct {
 		Channel struct {
@@ -689,4 +720,95 @@ func TestDirectory_SettersAndAdminErrorBranches(t *testing.T) {
 	rec = doJSONReq(t, h.router, http.MethodPost, "/api/v1/admin/directory/servers/"+missingID+"/delist", owner.AccessToken,
 		map[string]any{"reason": "no"}, "X-Admin-Token", adminSecret)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestDirectory_ContentFilterOnListAndRename(t *testing.T) {
+	h := setupDirectoryHarness(t, "")
+	owner := h.ts.CreateTestUser(t, "cf_owner")
+
+	// 1. Server with profane/slur or Concord-squatting name cannot be listed and mints no invite.
+	slurServer := h.ts.CreateTestServer(t, owner.ID, "N1gg3r Hub")
+	rec := doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+slurServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed": true,
+		"tags":      []string{"community", "social"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_disallowed")
+
+	var inviteCount int
+	require.NoError(t, h.ts.DB.QueryRow(`SELECT COUNT(*) FROM server_invites WHERE server_id = $1`, slurServer).Scan(&inviteCount))
+	assert.Equal(t, 0, inviteCount)
+
+	squatServer := h.ts.CreateTestServer(t, owner.ID, "Conc0rd Official")
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+squatServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed": true,
+		"tags":      []string{"community", "social"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_reserved")
+
+	// 2. Profane/slur description, keyword, and server_tag are refused when listing.
+	goodServer := h.ts.CreateTestServer(t, owner.ID, "Airspace Pilots")
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed":   true,
+		"description": "Best h1tl3r memes",
+		"tags":        []string{"gaming", "community"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_disallowed")
+
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed": true,
+		"keywords":  []string{"f4gg0t"},
+		"tags":      []string{"gaming", "community"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_disallowed")
+
+	// Dormant tag_text on a downgraded (groundspeed) server does not block listing.
+	_, err := h.ts.DB.Exec(`UPDATE servers SET tag_text = 'n4z1', tag_icon = 'shield', tag_color = 'cobalt' WHERE id = $1`, goodServer)
+	require.NoError(t, err)
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed": true,
+		"tags":      []string{"gaming", "community"},
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Active displayable tag_text on a Mach 2+ server IS refused if disallowed.
+	h.tiers.setTier(goodServer, entitlements.TierMach2)
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed": true,
+		"tags":      []string{"gaming", "community"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_disallowed")
+
+	// Clear tag_text, then list cleanly with benign Scunthorpe + dropped Tier-3 words.
+	_, err = h.ts.DB.Exec(`UPDATE servers SET tag_text = 'PILOT' WHERE id = $1`, goodServer)
+	require.NoError(t, err)
+	rec = doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+goodServer+"/directory", owner.AccessToken, map[string]any{
+		"is_listed":   true,
+		"description": "No NSFW, welcome to our Helldivers 2 community!",
+		"keywords":    []string{"Nightwatch", "Helldivers 2"},
+		"tags":        []string{"gaming", "community"},
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// 3. PATCH /servers/:id refuses renaming a listed server to a slur or Conc0rd and rolls back.
+	rec = doJSONReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+goodServer, owner.AccessToken, map[string]any{
+		"name": "Conc0rd HQ",
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "directory_listing_reserved")
+
+	var persistedName string
+	require.NoError(t, h.ts.DB.QueryRow(`SELECT name FROM servers WHERE id = $1`, goodServer).Scan(&persistedName))
+	assert.Equal(t, "Airspace Pilots", persistedName)
+
+	// 4. Unlisted (private) server rename is not blocked by directory contentfilter.
+	privateServer := h.ts.CreateTestServer(t, owner.ID, "Private Club")
+	rec = doJSONReq(t, h.router, http.MethodPatch, "/api/v1/servers/"+privateServer, owner.AccessToken, map[string]any{
+		"name": "Conc0rd Private",
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
 }

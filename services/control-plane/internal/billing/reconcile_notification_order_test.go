@@ -121,8 +121,15 @@ func (c *notificationOrderConn) QueryContext(_ context.Context, q string, _ []dr
 		return notificationOrderResult(c.s.user), nil
 	case "SELECT user_id FROM subscriptions WHERE stripe_subscription_id = $1":
 		return notificationOrderResult(c.s.user), nil
+	case "SELECT id, user_id FROM subscriptions WHERE stripe_subscription_id = $1":
+		return notificationOrderResult("00000000-0000-4000-8000-000000000001", c.s.user), nil
 	case seatPartiesSQL, activeHolderSQL, ownOpenSeatSQL, heldActiveSeatSQL:
 		return &notificationOrderRows{cols: []string{"id"}}, nil
+	}
+	if strings.Contains(q, "bundle_boost_slots") {
+		return &notificationOrderRows{cols: []string{"assigned_server_id"}}, nil
+	}
+	switch q {
 	case selectStoredRowSQL:
 		return notificationOrderResult(c.s.user, c.s.tier, c.s.status, "cus_scan", c.s.end, false, "wing", "year", false, nil,
 			int64(16489), nil, nil, nil, nil), nil

@@ -67,11 +67,14 @@ type plansBody struct {
 		EndsAt *string `json:"ends_at"`
 	} `json:"founders"`
 	Plans []struct {
-		Plan               string `json:"plan"`
-		Interval           string `json:"interval"`
-		Currency           string `json:"currency"`
-		UnitAmount         int64  `json:"unit_amount"`
-		FoundersUnitAmount *int64 `json:"founders_unit_amount"`
+		Plan               string  `json:"plan"`
+		Interval           string  `json:"interval"`
+		Currency           string  `json:"currency"`
+		UnitAmount         int64   `json:"unit_amount"`
+		FoundersUnitAmount *int64  `json:"founders_unit_amount"`
+		SeatCapacity       *int    `json:"seat_capacity"`
+		IncludedMachTier   *string `json:"included_mach_tier"`
+		TrialDays          *int    `json:"trial_days"`
 	} `json:"plans"`
 }
 
@@ -132,15 +135,30 @@ func TestPlans_FullCatalogInFixedOrder(t *testing.T) {
 	assert.True(t, b.Founders.Active)
 	require.NotNil(t, b.Founders.EndsAt)
 	assert.Equal(t, "2027-05-01T00:00:00Z", *b.Founders.EndsAt)
-	require.Len(t, b.Plans, 4)
+	require.Len(t, b.Plans, 16)
 	want := []struct {
 		plan, interval string
 		unit, founders int64
+		seats          int
+		mach           string
+		trial          int
 	}{
-		{PlanSupersonic, "month", 899, 449},
-		{PlanSupersonic, "year", 9889, 4944},
-		{PlanWing, "month", 1499, 749},
-		{PlanWing, "year", 16489, 8244},
+		{PlanSupersonic, "month", 899, 449, 0, "", 30},
+		{PlanSupersonic, "year", 9889, 4944, 0, "", 30},
+		{PlanWing, "month", 1499, 749, 1, "", 0},
+		{PlanWing, "year", 16489, 8244, 1, "", 0},
+		{PlanHypersonicMach1, "month", 1199, 599, 0, "mach1", 0},
+		{PlanHypersonicMach1, "year", 13189, 6594, 0, "mach1", 0},
+		{PlanHypersonicMach2, "month", 2199, 1099, 0, "mach2", 0},
+		{PlanHypersonicMach2, "year", 24189, 12094, 0, "mach2", 0},
+		{PlanHypersonicMach3, "month", 4199, 2099, 0, "mach3", 0},
+		{PlanHypersonicMach3, "year", 46189, 23094, 0, "mach3", 0},
+		{PlanWingMach1, "month", 1998, 999, 1, "mach1", 0},
+		{PlanWingMach1, "year", 21978, 10989, 1, "mach1", 0},
+		{PlanWingMach2, "month", 2998, 1499, 1, "mach2", 0},
+		{PlanWingMach2, "year", 32978, 16489, 1, "mach2", 0},
+		{PlanWingMach3, "month", 4998, 2499, 1, "mach3", 0},
+		{PlanWingMach3, "year", 54978, 27489, 1, "mach3", 0},
 	}
 	for i, w := range want {
 		p := b.Plans[i]
@@ -150,7 +168,19 @@ func TestPlans_FullCatalogInFixedOrder(t *testing.T) {
 		assert.Equal(t, w.unit, p.UnitAmount)
 		require.NotNil(t, p.FoundersUnitAmount)
 		assert.Equal(t, w.founders, *p.FoundersUnitAmount)
+		require.NotNil(t, p.SeatCapacity)
+		assert.Equal(t, w.seats, *p.SeatCapacity)
+		if w.mach != "" {
+			require.NotNil(t, p.IncludedMachTier)
+			assert.Equal(t, w.mach, *p.IncludedMachTier)
+		} else {
+			assert.Nil(t, p.IncludedMachTier)
+		}
+		require.NotNil(t, p.TrialDays)
+		assert.Equal(t, w.trial, *p.TrialDays)
 	}
+	// Verify lookup_keys batching (16 personal prices -> 2 GET /v1/prices requests of <= 10 keys).
+	assert.Len(t, env.Fake.requestsTo(http.MethodGet, pricesPath), 2)
 }
 
 func TestPlans_FoundersBoundary(t *testing.T) {
@@ -191,7 +221,7 @@ func TestPlans_PurchaseAvailableFollowsGate(t *testing.T) {
 			env := newPlanEnv(t, tt.cfg)
 			b := decodePlans(t, getPlans(env.Svc, user))
 			assert.Equal(t, tt.want, b.PurchaseAvailable)
-			assert.Len(t, b.Plans, 4, "the catalog is shown whatever the mode")
+			assert.Len(t, b.Plans, 16, "the catalog is shown whatever the mode")
 		})
 	}
 }

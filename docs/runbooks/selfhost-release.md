@@ -231,6 +231,32 @@ class of the error text at the end of the last stderr line
 (`permission_denied`, `not_permitted`, `missing`, `exists`, `cross_device`,
 `read_only` or `busy`), or `other`. The row never carries a path or the output.
 
+**2026-12-18, second rerun — still HOLD.**
+[Run `50367853482`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/50367853482)
+repeated the test on the same build with the switch rows. The fresh-host lane
+passed again. The upgrade lane again recorded `upgrade/archive_switch` with
+`COMMAND_FAILED` and no `switch_` or `wrapper_` row. A switch command that
+exits with a nonzero status always adds one of those rows, so the failing
+command produced no exit status at all: it could not be started, or its output
+was not valid UTF-8 and could not be read. The harness reports both as exit 127.
+
+Since this revision, a switch command that produced no exit status adds the
+same `wrapper_<verb>_<cause>` or `switch_<step>_<cause>` row, with a cause taken
+from the exception only: `launch_missing`, `launch_denied`, `launch_notdir` or
+`launch_oserror` when the command could not be started, `output_undecodable`
+when its output could not be decoded, `run_deadline` when the run deadline
+passed while it ran, and `unstarted_other` otherwise.
+
+**2026-12-18, third rerun — PASS; published.**
+[Run `50383033329`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/50383033329)
+repeated the test on build `50178313824` with the harness from
+[#733](https://github.com/Concord-Voice/Self-Hosted/pull/733). Both lanes passed:
+the fresh-host receipt holds 31 rows and the upgrade receipt 24, all `PASS`.
+The harness changes since the first failure only add diagnostic rows, so the
+two earlier `archive_switch` failures were not reproduced and their cause is
+unknown. If a later run fails there, its new row names the cause. Release-Ops
+Sign Self-Hosted published v0.5.0 from verify run `50178523362`.
+
 ## v0.4.1 publication decision
 
 ### Reviewed replacement for the permissions patch

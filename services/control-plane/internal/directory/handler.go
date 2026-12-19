@@ -7,6 +7,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/contentfilter"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
@@ -115,22 +116,44 @@ func SyncAutoNSFWTx(ctx context.Context, tx *sql.Tx, serverID string, _ channels
 	return nil
 }
 
+// serverAllowsTag reports whether serverID currently holds the AllowServerTag
+// entitlement. Fails closed to false when no tier resolver is configured.
+func (h *Handler) serverAllowsTag(ctx context.Context, serverID string) bool {
+	if h.serverTiers == nil {
+		return false
+	}
+	return entitlements.ForServer(h.serverTiers.GetServerTier(ctx, serverID)).AllowServerTag
+}
+
 // SyncServerNameTx refreshes server_directory_listings.search_document inside
-// a server update transaction when the server has a directory listing row.
-func SyncServerNameTx(ctx context.Context, tx *sql.Tx, serverID, serverName string) error {
-	var desc string
+// a server update transaction when the server has a directory listing row, and
+// enforces directory content filtering when the server is publicly listed.
+func SyncServerNameTx(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error {
+	var isListed bool
+	var desc, tagText string
 	var tags, keywords pq.StringArray
 	err := tx.QueryRowContext(ctx, `
-		SELECT description, tags, keywords
-		FROM server_directory_listings
-		WHERE server_id = $1
-		FOR UPDATE
-	`, serverID).Scan(&desc, &tags, &keywords)
+		SELECT sdl.is_listed, sdl.description, sdl.tags, sdl.keywords, COALESCE(s.tag_text, '')
+		FROM server_directory_listings sdl
+		JOIN servers s ON s.id = sdl.server_id
+		WHERE sdl.server_id = $1
+		FOR UPDATE OF sdl
+	`, serverID).Scan(&isListed, &desc, &tags, &keywords, &tagText)
 	if err == sql.ErrNoRows {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("read directory listing for search sync: %w", err)
+	}
+	if isListed {
+		if cfErr := contentfilter.CheckDirectoryName(serverName); cfErr != nil {
+			return cfErr
+		}
+		if allowServerTag {
+			if cfErr := contentfilter.CheckDirectoryServerTag(tagText); cfErr != nil {
+				return cfErr
+			}
+		}
 	}
 
 	searchText := BuildSearchText(serverName, desc, tags, keywords)

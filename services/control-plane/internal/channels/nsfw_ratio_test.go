@@ -119,14 +119,14 @@ func TestCreateChannel_NSFWPersistedAndLinkedTextInherits(t *testing.T) {
 	serverID := ts.CreateTestServer(t, owner.ID, "NSFW Create Server")
 
 	t.Run("text channel defaults is_nsfw false when omitted", func(t *testing.T) {
-		w := ts.DoRequest(http.MethodPost, pathChannels, map[string]any{
+		w := ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 			keyServerID: serverID,
 			"name":      "general-sfw",
 			"type":      "text",
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		require.Equal(t, http.StatusCreated, w.Code)
 
 		var resp nsfwCreateChannelResponse
@@ -136,7 +136,7 @@ func TestCreateChannel_NSFWPersistedAndLinkedTextInherits(t *testing.T) {
 	})
 
 	t.Run("text channel persists is_nsfw true", func(t *testing.T) {
-		w := ts.DoRequest(http.MethodPost, pathChannels, map[string]any{
+		w := ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 			keyServerID: serverID,
 			"name":      "after-dark-text",
 			"type":      "text",
@@ -144,7 +144,7 @@ func TestCreateChannel_NSFWPersistedAndLinkedTextInherits(t *testing.T) {
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		require.Equal(t, http.StatusCreated, w.Code)
 
 		var resp nsfwCreateChannelResponse
@@ -154,7 +154,7 @@ func TestCreateChannel_NSFWPersistedAndLinkedTextInherits(t *testing.T) {
 	})
 
 	t.Run("voice channel persists is_nsfw true and linked text inherits it", func(t *testing.T) {
-		w := ts.DoRequest(http.MethodPost, pathChannels, map[string]any{
+		w := ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 			keyServerID: serverID,
 			"name":      "after-dark-voice",
 			"type":      "voice",
@@ -162,7 +162,7 @@ func TestCreateChannel_NSFWPersistedAndLinkedTextInherits(t *testing.T) {
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		require.Equal(t, http.StatusCreated, w.Code)
 
 		var resp nsfwCreateChannelResponse
@@ -181,7 +181,7 @@ func TestUpdateChannel_NSFWSyncsLinkedTextAndAuditsChangedFields(t *testing.T) {
 	serverID := ts.CreateTestServer(t, owner.ID, "NSFW Update Server")
 
 	t.Run("ordinary update toggles is_nsfw, syncs linked text, and logs changed_fields", func(t *testing.T) {
-		createW := ts.DoRequest(http.MethodPost, pathChannels, map[string]any{
+		createW := ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 			keyServerID: serverID,
 			"name":      "lounge-voice",
 			"type":      "voice",
@@ -189,7 +189,7 @@ func TestUpdateChannel_NSFWSyncsLinkedTextAndAuditsChangedFields(t *testing.T) {
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		require.Equal(t, http.StatusCreated, createW.Code)
 
 		var created nsfwCreateChannelResponse
@@ -229,7 +229,7 @@ func TestUpdateChannel_NSFWSyncsLinkedTextAndAuditsChangedFields(t *testing.T) {
 	t.Run("category move updates is_nsfw, syncs linked text, and records changed_fields", func(t *testing.T) {
 		groupID := createGroup(t, ts, serverID, "Adult Category", owner.AccessToken)
 
-		createW := ts.DoRequest(http.MethodPost, pathChannels, map[string]any{
+		createW := ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 			keyServerID:        serverID,
 			"name":             "move-voice",
 			"type":             "voice",
@@ -238,7 +238,7 @@ func TestUpdateChannel_NSFWSyncsLinkedTextAndAuditsChangedFields(t *testing.T) {
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		require.Equal(t, http.StatusCreated, createW.Code)
 
 		var created nsfwCreateChannelResponse
@@ -305,7 +305,7 @@ func TestSetNSFWRatioHook_ExcludesLinkedTextAndFiresAcrossLifecycle(t *testing.T
 
 	// 1. Create an NSFW voice channel: creates 1 top-level voice channel + 1 linked text channel.
 	//    The linked text channel (linked_voice_channel_id IS NOT NULL) must be excluded from ratio.
-	vCreate := doNSFWLocalRequest(t, router, http.MethodPost, pathChannels, map[string]any{
+	vCreate := doNSFWLocalRequest(t, router, http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 		keyServerID: serverID,
 		"name":      "voice-nsfw",
 		"type":      "voice",
@@ -313,7 +313,7 @@ func TestSetNSFWRatioHook_ExcludesLinkedTextAndFiresAcrossLifecycle(t *testing.T
 		keyWrappedKeys: map[string]string{
 			owner.ID: testhelpers.ValidCiphertext(),
 		},
-	}, owner.AccessToken)
+	}), owner.AccessToken)
 	require.Equal(t, http.StatusCreated, vCreate.Code)
 	var voiceResp nsfwCreateChannelResponse
 	testhelpers.ParseJSON(t, vCreate, &voiceResp)
@@ -323,7 +323,7 @@ func TestSetNSFWRatioHook_ExcludesLinkedTextAndFiresAcrossLifecycle(t *testing.T
 
 	// 2. Add 2 non-NSFW text channels -> 1/3 NSFW (AutoNSFW stays true).
 	for _, name := range []string{"sfw-1", "sfw-2"} {
-		w := doNSFWLocalRequest(t, router, http.MethodPost, pathChannels, map[string]any{
+		w := doNSFWLocalRequest(t, router, http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 			keyServerID: serverID,
 			"name":      name,
 			"type":      "text",
@@ -331,7 +331,7 @@ func TestSetNSFWRatioHook_ExcludesLinkedTextAndFiresAcrossLifecycle(t *testing.T
 			keyWrappedKeys: map[string]string{
 				owner.ID: testhelpers.ValidCiphertext(),
 			},
-		}, owner.AccessToken)
+		}), owner.AccessToken)
 		require.Equal(t, http.StatusCreated, w.Code)
 	}
 	require.Len(t, events, 3)
@@ -339,7 +339,7 @@ func TestSetNSFWRatioHook_ExcludesLinkedTextAndFiresAcrossLifecycle(t *testing.T
 	assert.Equal(t, channels.ServerNSFWRatio{NSFWCount: 1, TotalCount: 3, AutoNSFW: true}, events[2].ratio)
 
 	// 3. Add a 3rd non-NSFW text channel -> 1/4 NSFW (AutoNSFW flips to false).
-	w4 := doNSFWLocalRequest(t, router, http.MethodPost, pathChannels, map[string]any{
+	w4 := doNSFWLocalRequest(t, router, http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 		keyServerID: serverID,
 		"name":      "sfw-3",
 		"type":      "text",
@@ -347,7 +347,7 @@ func TestSetNSFWRatioHook_ExcludesLinkedTextAndFiresAcrossLifecycle(t *testing.T
 		keyWrappedKeys: map[string]string{
 			owner.ID: testhelpers.ValidCiphertext(),
 		},
-	}, owner.AccessToken)
+	}), owner.AccessToken)
 	require.Equal(t, http.StatusCreated, w4.Code)
 	var resp4 nsfwCreateChannelResponse
 	testhelpers.ParseJSON(t, w4, &resp4)
@@ -391,7 +391,7 @@ func TestUpdateChannel_LinkedTextRejectsDirectNSFWChange(t *testing.T) {
 	owner := ts.CreateTestUser(t, "chan_linked_nsfw_owner")
 	serverID := ts.CreateTestServer(t, owner.ID, "Linked Text NSFW Guard Server")
 
-	createW := ts.DoRequest(http.MethodPost, pathChannels, map[string]any{
+	createW := ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 		keyServerID: serverID,
 		"name":      "voice-guard",
 		"type":      "voice",
@@ -399,7 +399,7 @@ func TestUpdateChannel_LinkedTextRejectsDirectNSFWChange(t *testing.T) {
 		keyWrappedKeys: map[string]string{
 			owner.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusCreated, createW.Code)
 
 	var created nsfwCreateChannelResponse
@@ -466,7 +466,7 @@ func TestChannelKeys_NSFWAccessGate(t *testing.T) {
 	ineligible := ts.CreateTestUser(t, "ck_nsfw_inelig")
 	ts.AddMemberToServer(t, serverID, ineligible.ID, "admin")
 
-	createW := ts.DoRequest(http.MethodPost, pathChannels, map[string]any{
+	createW := ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]any{
 		keyServerID: serverID,
 		"name":      "nsfw-keys-room",
 		"type":      "text",
@@ -476,7 +476,7 @@ func TestChannelKeys_NSFWAccessGate(t *testing.T) {
 			eligible.ID:   testhelpers.ValidCiphertext(),
 			ineligible.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusCreated, createW.Code, createW.Body.String())
 
 	var created nsfwCreateChannelResponse
@@ -520,7 +520,7 @@ func (r *recordingChannelsVoiceEnforcer) RecheckUser(string, string) {}
 func (r *recordingChannelsVoiceEnforcer) RecheckChannel(serverID, channelID string) {
 	r.recheckedChannels = append(r.recheckedChannels, [2]string{serverID, channelID})
 }
-func (r *recordingChannelsVoiceEnforcer) RecheckServer(string)        {}
+func (r *recordingChannelsVoiceEnforcer) RecheckServer(string)          {}
 func (r *recordingChannelsVoiceEnforcer) DisconnectUser(string, string) {}
 
 type recordingChannelsPresenceRecheck struct {
@@ -603,6 +603,64 @@ func TestUpdateChannel_SFWToNSFWVoiceTriggersVoiceEnforcer(t *testing.T) {
 	}, owner.AccessToken)
 	require.Equal(t, http.StatusOK, wRename.Code, wRename.Body.String())
 	assert.Len(t, rec.recheckedChannels, 1)
+}
+
+func TestUpdateChannel_SFWToNSFWVoiceWithGroupUpdateCapturesPresence(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "chan_voice_group_nsfw_owner")
+	serverID := ts.CreateTestServer(t, owner.ID, "NSFW Voice Group Capture")
+
+	log := logger.New("test")
+	permCache := rbac.NewPermissionCache(ts.Redis)
+	resolver := rbac.NewResolver(ts.DB, permCache, log)
+	auditWriter := rbac.NewAuditWriter(ts.DB, log)
+	rbacHandler := rbac.NewHandler(ts.DB, log, ts.Redis, ts.Hub, resolver, permCache, auditWriter)
+	presenceRec := &recordingChannelsPresenceRecheck{}
+	rbacHandler.SetPresenceRecheck(presenceRec)
+	mfaHandler := mfa.NewHandler(ts.DB, ts.Redis, log, nil, ts.Config.JWTSecret, nil, ts.Config.Environment)
+	serverEntCache := entitlements.NewServerCacheForInstance(ts.Redis, ts.DB, ts.Config.InstanceType)
+
+	h := channels.NewHandler(ts.DB, log, ts.Hub, resolver, ts.Redis, serverEntCache)
+	h.SetAuthorityHandler(rbacHandler)
+	h.SetMFAVerifier(mfaHandler)
+	rec := &recordingChannelsVoiceEnforcer{}
+	h.SetVoiceEnforcer(rec)
+
+	router := gin.New()
+	authMW := middleware.AuthRequired(ts.Config.JWTSecret, ts.Redis, ts.DB, nil)
+	router.PATCH(pathChannelsPrefix+":id", authMW, h.UpdateChannel)
+
+	groupID := createGroup(t, ts, serverID, "NSFW Capture Group", owner.AccessToken)
+	destinationGroupID := createGroup(t, ts, serverID, "NSFW Capture Destination", owner.AccessToken)
+	tests := []struct {
+		name        string
+		synced      bool
+		targetGroup string
+	}{
+		{name: "same synchronized group", synced: true, targetGroup: groupID},
+		{name: "unsynchronized group move", synced: false, targetGroup: destinationGroupID},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			voiceID := ts.CreateVoiceChannel(t, serverID, "sfw-group-voice")
+			assignChannelToCategory(t, ts, voiceID, groupID, tc.synced)
+
+			w := doNSFWLocalRequest(t, router, http.MethodPatch, pathChannelsPrefix+voiceID, map[string]any{
+				"name": "sfw-group-voice", "type": "voice", "group_id": tc.targetGroup, "is_nsfw": true,
+			}, owner.AccessToken)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.True(t, queryNSFWChannelFlag(t, ts, voiceID))
+			assert.Equal(t, [][]string{{voiceID}}, presenceRec.preparedChannels)
+			assert.Equal(t, 1, presenceRec.captured)
+			assert.Equal(t, 1, presenceRec.executed)
+			assert.Equal(t, [][2]string{{serverID, voiceID}}, rec.recheckedChannels)
+
+			presenceRec.preparedChannels = nil
+			presenceRec.captured = 0
+			presenceRec.executed = 0
+			rec.recheckedChannels = nil
+		})
+	}
 }
 
 func TestUnreadMetadata_NSFWAccessGate(t *testing.T) {

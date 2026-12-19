@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/contentfilter"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -182,10 +183,8 @@ func (h *Handler) updateServerGated(
 		if err != nil {
 			return fmt.Errorf("update server: %w", err)
 		}
-		if h.directorySearchSyncHook != nil {
-			if syncErr := h.directorySearchSyncHook(ctx, tx, in.serverID, result.server.Name); syncErr != nil {
-				return fmt.Errorf("sync directory search document: %w", syncErr)
-			}
+		if err := h.syncDirectorySearch(ctx, tx, in.serverID, result.server.Name, in.allowServerTag); err != nil {
+			return err
 		}
 		result.prevTag = prevTag
 		result.mediaKeysToDelete = mediaKeys
@@ -203,6 +202,16 @@ func (h *Handler) updateServerGated(
 	}
 	mfaenforce.Settle(ctx, h.log, outcome, budget, store, grace, in.userID)
 	return result, nil
+}
+
+func (h *Handler) syncDirectorySearch(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error {
+	if h.directorySearchSyncHook == nil {
+		return nil
+	}
+	if err := h.directorySearchSyncHook(ctx, tx, serverID, serverName, allowServerTag); err != nil {
+		return fmt.Errorf("sync directory search document: %w", err)
+	}
+	return nil
 }
 
 // authorizeManageServerTx is UpdateServer's ManageServer check under the gate's
@@ -241,6 +250,14 @@ func (h *Handler) respondUpdateServerError(c *gin.Context, err error) {
 			"code":          "server_tag_mach2",
 			"required_tier": entitlements.TierMach2,
 			"current_tier":  tierErr.currentTier,
+		})
+		return
+	}
+	var cfErr *contentfilter.ViolationError
+	if errors.As(err, &cfErr) {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": cfErr.Message,
+			"code":  cfErr.Code,
 		})
 		return
 	}

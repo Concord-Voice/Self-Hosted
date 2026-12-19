@@ -99,14 +99,14 @@ const (
 	// payerWingSQL finds the caller's live premium Wing; with several, the
 	// most recent. It takes no lock: the op re-checks under its locks.
 	payerWingSQL = `SELECT id, stripe_subscription_id FROM subscriptions
-		WHERE user_id = $1 AND source = 'stripe' AND plan = 'wing' AND tier = 'premium'
+		WHERE user_id = $1 AND source = 'stripe' AND plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3') AND tier = 'premium'
 		  AND ` + entitlements.LiveRowPredicate + `
 		ORDER BY current_period_end DESC, created_at DESC, id
 		LIMIT 1`
 
 	// parentLiveSQL locks the parent FOR SHARE and reports whether it is
 	// still the payer's live premium Wing.
-	parentLiveSQL = `SELECT (user_id = $2 AND source = 'stripe' AND plan = 'wing' AND tier = 'premium'
+	parentLiveSQL = `SELECT (user_id = $2 AND source = 'stripe' AND plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3') AND tier = 'premium'
 		AND ` + entitlements.LiveRowPredicate + `)
 		FROM subscriptions WHERE id = $1 FOR SHARE`
 

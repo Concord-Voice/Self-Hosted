@@ -377,7 +377,7 @@ type RouterDependencies struct {
 	DisableAdministratorOverrideCleanup bool
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
-	Store            media.ObjectStore
+	Store                media.ObjectStore
 	OpsMetricsReader     opsmetrics.Reader
 	PresenceHistory      *presencehistory.Service
 	SecurityEvents       securityevent.Emitter
@@ -1218,6 +1218,11 @@ func NewRouter(
 	channelsHandler.SetAuthorityHandler(rbacHandler)
 	channelsHandler.SetMFAVerifier(mfaHandler)
 	channelsHandler.SetVoiceEnforcer(voicePermEnforcer)
+	// The four routes that bind wrapped keys require a complete
+	// wrapped_key_versions map. A Desktop older than the first release that
+	// sends one gets the client-version 403 (and its update prompt) there
+	// instead of a 400. It runs first on each route, so a 429 never hides it.
+	wrappedKeyVersionsFloor := channels.RequireDesktopWrappedKeyVersionsFloor()
 	voiceEnforcementSessionHandler := newVoiceEnforcementSessionHandler(db, cfg.JWTSecret, natsClient)
 	membersHandler := members.NewHandler(db, log, redis, hub, rbacResolver, auditWriter)
 	membersHandler.SetAuthorityHandler(rbacHandler)
@@ -1403,7 +1408,10 @@ func NewRouter(
 		mediaHandler.SetViolationRecorder(violationRecorder)
 		serversHandler.SetMediaStore(store)
 	}
-	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler)
+	invitesHandler.SetMFAVerifier(mfaHandler)
+	invitesHandler.SetRedis(redis)
+	invitesHandler.SetInstanceType(cfg.InstanceType)
+	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler)
 	wsHandler := websocket.NewHandler(hub, db, redis, cfg.JWTSecret, cfg.AllowedOrigins,
 		credFence, middleware.SecurityHeaderSet(cfg.Environment, cfg.HSTSHeaderValue))
 	wsHandler.SetAttestation(cfg.RequireClientAttestation, log)
@@ -1425,7 +1433,7 @@ func NewRouter(
 	// #3454: the same predicate the boot guard above enforced, so the
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
-		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler) == "")
+		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler) == "")
 	updatesHandler := updates.NewHandler(cfg, log)
 	privacyHandler, accountService := buildPrivacyHandler(
 		db, redis, log, usersHandler, hub,
@@ -1514,6 +1522,7 @@ func NewRouter(
 	startBillingWorkers(lifecycleCtx, billingSvc)
 	if billingSvc != nil {
 		accountService.SetErasedSeatNotifier(erasedSeatNotifier(billingSvc))
+		accountService.SetErasedBoostSlotNotifier(erasedBoostSlotNotifier(billingSvc))
 		friendsHandler.SetSeatPairNotifier(billingSvc.OnPairChanged)
 	}
 	// Account erasure jobs the request could not finish (migration 000235).
@@ -1987,6 +1996,8 @@ func NewRouter(
 				protected.POST("/billing/seat/leave", seatLimit, billingSvc.SeatLeave)
 				protected.POST("/billing/seat-invites/:id/accept", seatLimit, billingSvc.SeatAccept)
 				protected.POST("/billing/seat-invites/:id/decline", seatLimit, billingSvc.SeatDecline)
+				protected.PUT("/billing/boost-slot/server", seatLimit, billingSvc.AssignBoostSlotServer)
+				protected.DELETE("/billing/boost-slot/server", seatLimit, billingSvc.RevokeBoostSlotServer)
 				protected.POST("/billing/plan-change",
 					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
 					billingSvc.PlanChange,
@@ -2667,6 +2678,20 @@ func NewRouter(
 					invitesHandler.RevokeInvite,
 				)
 
+				// Custom vanity invite link management (Mach 2+)
+				serverRoutes.GET("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					invitesHandler.GetVanityInvite,
+				)
+				serverRoutes.PUT("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					invitesHandler.PutVanityInvite,
+				)
+				serverRoutes.DELETE("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					invitesHandler.DeleteVanityInvite,
+				)
+
 				// Airspace server directory listing management (#719)
 				serverRoutes.GET("/:id/directory",
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
@@ -2864,6 +2889,7 @@ func NewRouter(
 			{
 				// Create channel (10 requests per minute)
 				channelRoutes.POST("",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.CreateChannel,
 				)
@@ -2929,6 +2955,7 @@ func NewRouter(
 
 				// Distribute channel keys to new members (E2EE key distribution)
 				channelRoutes.POST(pathIDKeys,
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.DistributeChannelKeys,
 				)
@@ -3021,6 +3048,7 @@ func NewRouter(
 					channelsHandler.GetUnifiedKeys,
 				)
 				e2eeRoutes.POST("/keys/:context_id",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.DistributeUnifiedKeys,
 				)
@@ -3331,6 +3359,7 @@ func NewRouter(
 				// transaction). 10 per 24h per conversation, enforced in the
 				// handler; 5 requests/min per user, enforced here.
 				dmRoutes.POST("/:id/rotate-key",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
 					channelsHandler.RotateDMKey,
 				)

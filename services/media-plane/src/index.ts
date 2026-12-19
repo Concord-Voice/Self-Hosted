@@ -2580,7 +2580,7 @@ async function main() {
     if (shutdownTerminalDeadline) clearTimeout(shutdownTerminalDeadline);
 
     // Close inter-service connections
-    if (typeof tierChangeEnforcer !== 'undefined') tierChangeEnforcer.close();
+    tierChangeEnforcer.close();
     await natsService.close();
     await redisService.close();
 

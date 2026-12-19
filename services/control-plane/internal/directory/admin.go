@@ -40,13 +40,16 @@ func (h *Handler) AdminGate() gin.HandlerFunc {
 				if strings.HasSuffix(c.FullPath(), "/reinstate") {
 					evType = eventDirectoryServerReinstated
 				}
-				_ = h.adminAudit.Write(c.Request.Context(), admin.AuditEvent{
+				if err := h.adminAudit.Write(c.Request.Context(), admin.AuditEvent{
 					Actor:     actor,
 					EventType: evType,
 					Result:    admin.AuditDenied,
 					SourceRef: "http_admin_token",
 					Detail:    map[string]any{"path": c.FullPath()},
-				})
+				}); err != nil {
+					// Do not include the error: a driver error can carry database or request details.
+					h.log.Warn("directory admin denied audit write failed", "event_type", evType)
+				}
 			}
 			h.log.Warn("directory admin denied", "user_id", actor)
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "forbidden"})
@@ -213,7 +216,7 @@ func (h *Handler) AdminReinstateServer(c *gin.Context) {
 
 	h.log.Info("Server reinstated in directory", "server_id", serverID, "actor", actor)
 	c.JSON(http.StatusOK, gin.H{
-		"server_id": serverID,
+		"server_id":  serverID,
 		"reinstated": true,
 	})
 }

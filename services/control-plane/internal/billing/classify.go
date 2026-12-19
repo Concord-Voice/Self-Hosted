@@ -102,8 +102,8 @@ func itemFields(item *stripe.SubscriptionItem) (plan, interval sql.NullString, m
 	if item.Price == nil {
 		return plan, interval, "item has no price"
 	}
-	switch p := item.Price.Metadata[PlanMetadataKey]; p {
-	case PlanSupersonic, PlanWing:
+	switch p := item.Price.Metadata[PlanMetadataKey]; {
+	case isUserPlan(p):
 		plan = sql.NullString{String: p, Valid: true}
 	default:
 		malformed = "price has no known " + PlanMetadataKey

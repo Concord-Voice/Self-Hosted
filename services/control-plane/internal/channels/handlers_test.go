@@ -86,14 +86,14 @@ func TestCreateChannelSuccess(t *testing.T) {
 	user := ts.CreateTestUser(t, "createchan")
 	serverID := ts.CreateTestServer(t, user.ID, "Chan Create Server")
 
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "new-channel",
 		"type":      "text",
 		keyWrappedKeys: map[string]string{
 			user.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}), testhelpers.AuthHeaders(user.AccessToken))
 
 	assert.Equal(t, http.StatusCreated, w.Code)
 	var body map[string]interface{}
@@ -118,14 +118,14 @@ func TestCreateChannelRejectsEmptyWrappedKey(t *testing.T) {
 	user := ts.CreateTestUser(t, "emptywrap")
 	serverID := ts.CreateTestServer(t, user.ID, "Empty Wrap Server")
 
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "empty-wrap-channel",
 		"type":      "text",
 		keyWrappedKeys: map[string]string{
 			user.ID: "",
 		},
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}), testhelpers.AuthHeaders(user.AccessToken))
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 
@@ -145,14 +145,14 @@ func TestCreateChannelRejectsWhitespaceWrappedKey(t *testing.T) {
 	user := ts.CreateTestUser(t, "wswrap")
 	serverID := ts.CreateTestServer(t, user.ID, "WS Wrap Server")
 
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "ws-wrap-channel",
 		"type":      "text",
 		keyWrappedKeys: map[string]string{
 			user.ID: "   ",
 		},
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}), testhelpers.AuthHeaders(user.AccessToken))
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
@@ -164,14 +164,14 @@ func TestCreateChannel_OverflowBindsInitialDistributionToCreator(t *testing.T) {
 	member := ts.CreateTestUser(t, "overflowmember")
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "overflow-channel",
 		"type":      "text",
 		keyWrappedKeys: map[string]string{
 			creator.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 	require.Equal(t, http.StatusCreated, w.Code)
 
 	var body map[string]interface{}
@@ -194,14 +194,14 @@ func TestCreateChannel_RequiresCreatorWrappedKey(t *testing.T) {
 	member := ts.CreateTestUser(t, "creator-key-member")
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "missing-creator-key",
 		"type":      "text",
 		keyWrappedKeys: map[string]string{
 			member.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 
 	assert.Equal(t, http.StatusConflict, w.Code)
 	assert.JSONEq(t, `{"error":"Creator must provide a current encryption key"}`, w.Body.String())
@@ -220,7 +220,7 @@ func TestCreateChannel_ForeignGroupRejected(t *testing.T) {
 	otherServerID := ts.CreateTestServer(t, user.ID, "CFG Server B")
 	foreignGroupID := createGroup(t, ts, otherServerID, "Foreign Group", user.AccessToken)
 
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "foreign-bound",
 		"type":      "text",
@@ -228,7 +228,7 @@ func TestCreateChannel_ForeignGroupRejected(t *testing.T) {
 		keyWrappedKeys: map[string]string{
 			user.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}), testhelpers.AuthHeaders(user.AccessToken))
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
@@ -283,14 +283,14 @@ func TestCreateChannelRequiresCreatorView(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
 
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "unviewable-channel",
 		"type":      "text",
 		keyWrappedKeys: map[string]string{
 			creator.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code)
 }
 
@@ -299,14 +299,14 @@ func TestCreateChannelEncrypted(t *testing.T) {
 	user := ts.CreateTestUser(t, "encrchan")
 	serverID := ts.CreateTestServer(t, user.ID, "Encrypted Server")
 
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "encrypted-channel",
 		"type":      "text",
 		keyWrappedKeys: map[string]string{
 			user.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}), testhelpers.AuthHeaders(user.AccessToken))
 
 	assert.Equal(t, http.StatusCreated, w.Code)
 	var body map[string]interface{}
@@ -593,14 +593,14 @@ func setupEncryptedChannel(t *testing.T, supplied ...*testhelpers.TestServer) (*
 	user := ts.CreateTestUser(t, "e2eeuser")
 	serverID := ts.CreateTestServer(t, user.ID, "E2EE Server")
 
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
 		"name":      "secret-channel",
 		"type":      "text",
 		keyWrappedKeys: map[string]string{
 			user.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(user.AccessToken))
+	}), testhelpers.AuthHeaders(user.AccessToken))
 	assert.Equal(t, http.StatusCreated, w.Code)
 
 	var body map[string]interface{}
@@ -639,9 +639,9 @@ func TestGetChannelKeys_HiddenChannelDeniedToMember(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 
 	// Owner distributes a key to the member while they still have view.
-	distRec := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	distRec := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{member.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, distRec.Code)
 
 	// Now deny view on the channel for the default role.
@@ -666,9 +666,9 @@ func TestGetChannelKeys_HiddenChannelDeniedWithUppercaseID(t *testing.T) {
 	member := ts.CreateTestUser(t, "keynoviewupper")
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 
-	distRec := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	distRec := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{member.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, distRec.Code)
 
 	var allRoleID string
@@ -729,9 +729,9 @@ func TestDistributeChannelKeys_SkipsNoViewTarget(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{member.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
@@ -752,9 +752,9 @@ func TestDistributeChannelKeys_CallerDeniedViewForbidden(t *testing.T) {
 
 	// Owner gives the member a key while they still have view, so callerHasChannelKey
 	// would pass — isolating the new VIEW gate as the reason for the 403.
-	distRec := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	distRec := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{member.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, distRec.Code)
 
 	// Deny view for the default role and invalidate the RBAC cache.
@@ -763,9 +763,9 @@ func TestDistributeChannelKeys_CallerDeniedViewForbidden(t *testing.T) {
 	ts.CreateChannelOverride(t, channelID, "role", allRoleID, 0, int64(rbac.PermViewTextChannels))
 	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+strings.ToUpper(channelID)+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+strings.ToUpper(channelID)+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(member.AccessToken))
+	}), testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code, "an alternate channel UUID spelling must not bypass the distributor VIEW gate")
 }
 
@@ -810,23 +810,23 @@ func TestDistributeUnifiedKeys_HiddenChannelNoViewNoOracle(t *testing.T) {
 	// Give the member a key while they still have view so callerHasChannelKey
 	// would pass — isolating the VIEW gate (not the has-key gate) as the reason
 	// the hidden channel stays indistinguishable from an unknown context.
-	distRec := ts.DoRequest("POST", pathE2EEKeys+channelID, map[string]interface{}{
+	distRec := ts.DoRequest("POST", pathE2EEKeys+channelID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{member.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, distRec.Code)
 
 	// Deny view for the member via a user override, then invalidate RBAC cache.
 	ts.CreateChannelOverride(t, channelID, "user", member.ID, 0, int64(rbac.PermViewTextChannels))
 	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
 
-	hidden := ts.DoRequest("POST", pathE2EEKeys+strings.ToUpper(channelID), map[string]interface{}{
+	hidden := ts.DoRequest("POST", pathE2EEKeys+strings.ToUpper(channelID), ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(member.AccessToken))
+	}), testhelpers.AuthHeaders(member.AccessToken))
 	require.Equal(t, http.StatusNotFound, hidden.Code, "hidden channel must not be distinguishable via 403; body: %s", hidden.Body.String())
 
-	unknown := ts.DoRequest("POST", pathE2EEKeys+"00000000-0000-0000-0000-000000000000", map[string]interface{}{
+	unknown := ts.DoRequest("POST", pathE2EEKeys+"00000000-0000-0000-0000-000000000000", ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(member.AccessToken))
+	}), testhelpers.AuthHeaders(member.AccessToken))
 	require.Equal(t, http.StatusNotFound, unknown.Code, "unknown context must yield the same 404")
 
 	assert.JSONEq(t, hidden.Body.String(), unknown.Body.String(), "no-view and unknown-context responses must be byte-identical (no oracle)")
@@ -842,9 +842,9 @@ func TestDistributeUnifiedKeys_ChannelCheckDBErrorFailsClosed(t *testing.T) {
 	channelID := uuid.NewString()
 
 	withRenamedTable(t, ts, "channels", func() {
-		w := ts.DoRequest("POST", pathE2EEKeys+channelID, map[string]interface{}{
+		w := ts.DoRequest("POST", pathE2EEKeys+channelID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{user.ID: testhelpers.ValidCiphertext()},
-		}, testhelpers.AuthHeaders(user.AccessToken))
+		}), testhelpers.AuthHeaders(user.AccessToken))
 		require.Equal(t, http.StatusInternalServerError, w.Code, "body: %s", w.Body.String())
 		var body map[string]interface{}
 		testhelpers.ParseJSON(t, w, &body)
@@ -864,9 +864,9 @@ func TestGetPendingKeyRequests_CallerDeniedViewHidesQueue(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, requester.ID, roleMember)
 
 	// Caller receives a key, so they appear as a servicer in the outer query.
-	distRec := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	distRec := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{caller.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, distRec.Code)
 
 	// Requester (still has view) enrolls a pending request for the channel.
@@ -914,9 +914,9 @@ func TestDistributeChannelKeys_VerifyDBError(t *testing.T) {
 	channelID := uuid.NewString()
 
 	withRenamedTable(t, ts, "channels", func() {
-		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{user.ID: testhelpers.ValidCiphertext()},
-		}, testhelpers.AuthHeaders(user.AccessToken))
+		}), testhelpers.AuthHeaders(user.AccessToken))
 		assert.Equal(t, http.StatusInternalServerError, w.Code, "body: %s", w.Body.String())
 		var body map[string]interface{}
 		testhelpers.ParseJSON(t, w, &body)
@@ -935,9 +935,9 @@ func TestDistributeChannelKeys_TransactionRecheckFailsClosedOnViewCheckError(t *
 	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
 
 	withRenamedTable(t, ts, "roles", func() {
-		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 
 		require.Equal(t, http.StatusInternalServerError, w.Code, "the post-lock recheck must fail closed; body: %s", w.Body.String())
 	})
@@ -957,9 +957,9 @@ func TestGetPendingKeyRequests_CallerViewDBErrorFailsClosed(t *testing.T) {
 	requester := ts.CreateTestUser(t, "pendrequesterdberr")
 	ts.AddMemberToServer(t, serverID, requester.ID, roleMember)
 
-	distRec := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	distRec := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{caller.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, distRec.Code)
 
 	enroll := ts.DoRequest("POST", "/api/v1/e2ee/keys/"+channelID+"/rewrap", nil, testhelpers.AuthHeaders(requester.AccessToken))
@@ -993,11 +993,11 @@ func TestDistributeChannelKeysSuccess(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, newMember.ID, roleMember)
 
 	// Owner distributes key to the new member
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			newMember.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	var body map[string]interface{}
@@ -1014,18 +1014,18 @@ func TestDistributeChannelKeysDuplicate(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, newMember.ID, roleMember)
 
 	// Distribute once
-	ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			newMember.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 
 	// Distribute again — should be duplicate
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			newMember.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	var body map[string]interface{}
@@ -1038,11 +1038,11 @@ func TestDistributeChannelKeysNotMember(t *testing.T) {
 	ts, _, _, channelID := setupEncryptedChannel(t)
 	outsider := ts.CreateTestUser(t, "distoutsider")
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			outsider.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(outsider.AccessToken))
+	}), testhelpers.AuthHeaders(outsider.AccessToken))
 
 	assert.Equal(t, http.StatusForbidden, w.Code)
 }
@@ -1056,9 +1056,9 @@ func TestDistributeChannelKeys_InitialOverflowAllowsOnlyCreator(t *testing.T) {
 
 	// Give the attacker a valid existing channel key so the test isolates the
 	// initial-distribution creator fence from the normal caller-has-key gate.
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{attacker.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	_, err := ts.DB.Exec(
 		`INSERT INTO channel_initial_key_distributions (channel_id, creator_id) VALUES ($1, $2)`,
@@ -1066,32 +1066,32 @@ func TestDistributeChannelKeys_InitialOverflowAllowsOnlyCreator(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(attacker.AccessToken))
+	}), testhelpers.AuthHeaders(attacker.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	assert.Equal(t, 0, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2`, channelID, target.ID))
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
-	}, testhelpers.AuthHeaders(attacker.AccessToken))
+	}), testhelpers.AuthHeaders(attacker.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	assert.Equal(t, 0, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2 AND key_version = 2`, channelID, target.ID))
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	assert.Equal(t, 0, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2 AND key_version = 2`, channelID, target.ID))
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 0, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_initial_key_distributions WHERE channel_id = $1`, channelID))
@@ -1104,15 +1104,15 @@ func TestDistributeChannelKeys_RequiresIssuedRotationEpoch(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{member.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2147483647,
-	}, testhelpers.AuthHeaders(member.AccessToken))
+	}), testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusConflict, w.Code)
 	assert.Equal(t, 0, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND key_version = 2147483647`, channelID))
@@ -1123,21 +1123,21 @@ func TestDistributeChannelKeys_RequiresIssuedRotationEpoch(t *testing.T) {
 		 ) VALUES ($1, 1, 2, 'member_removal', $2, FALSE)`, channelID, owner.ID,
 	)
 	require.NoError(t, err)
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(member.AccessToken))
+	}), testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code, "an ordinary member may answer an issued rotation")
 
 	_, err = ts.DB.Exec(
 		`DELETE FROM channel_keys WHERE channel_id = $1 AND user_id = $2 AND key_version = 2`, channelID, target.ID,
 	)
 	require.NoError(t, err)
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(member.AccessToken))
+	}), testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 1, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2 AND key_version = 2`, channelID, target.ID))
@@ -1154,11 +1154,11 @@ func TestDistributeChannelKeys_RequiresIssuedRotationEpoch(t *testing.T) {
 		 ) VALUES ($1, 2, 3, 'member_removal', $2, FALSE)`, channelID, owner.ID,
 	)
 	require.NoError(t, err)
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  3,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(member.AccessToken))
+	}), testhelpers.AuthHeaders(member.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, "a ledger-issued successor must distribute after its sole prior holder is removed")
 	assert.Equal(t, 1, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2 AND key_version = 3`, channelID, target.ID))
@@ -1171,9 +1171,9 @@ func TestDistributeChannelKeys_RejectsUnversionedLedgerOnlySuccessor(t *testing.
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{member.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
 	_, err := ts.DB.Exec(
@@ -1183,10 +1183,10 @@ func TestDistributeChannelKeys_RejectsUnversionedLedgerOnlySuccessor(t *testing.
 	)
 	require.NoError(t, err)
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(member.AccessToken))
+	}), testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusConflict, w.Code, "a ledger-only successor requires its explicit epoch")
 	assert.Equal(t, 0, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2 AND key_version = 2`, channelID, target.ID))
@@ -1204,9 +1204,9 @@ func TestDistributeChannelKeys_BindsIssuedRotationToFirstDistributor(t *testing.
 	ts.AddMemberToServer(t, serverID, distributor.ID, roleMember)
 	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{distributor.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	_, err := ts.DB.Exec(
 		`INSERT INTO key_revocations (
@@ -1215,62 +1215,62 @@ func TestDistributeChannelKeys_BindsIssuedRotationToFirstDistributor(t *testing.
 	)
 	require.NoError(t, err)
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{},
 		"key_version":  2,
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	assert.Equal(t, http.StatusBadRequest, w.Code, "an empty batch must not claim a rotation")
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
-	}, testhelpers.AuthHeaders(distributor.AccessToken))
+	}), testhelpers.AuthHeaders(distributor.AccessToken))
 	assert.Equal(t, http.StatusConflict, w.Code, "an issued rotation requires a CSK fingerprint")
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(distributor.AccessToken))
+	}), testhelpers.AuthHeaders(distributor.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
 	// Two clients on one account can generate different CSKs. The second must
 	// fail just like a different account, rather than interleave later batches.
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: otherFingerprint,
-	}, testhelpers.AuthHeaders(distributor.AccessToken))
+	}), testhelpers.AuthHeaders(distributor.AccessToken))
 	assert.Equal(t, http.StatusConflict, w.Code)
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: otherFingerprint,
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	assert.Equal(t, http.StatusConflict, w.Code)
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code, "a later holder of the established CSK may rewrap it")
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(distributor.AccessToken))
+	}), testhelpers.AuthHeaders(distributor.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	_, err = ts.DB.Exec(`DELETE FROM users WHERE id = $1`, distributor.ID)
 	require.NoError(t, err)
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	assert.Equal(t, http.StatusOK, w.Code, "erasing the first distributor must not block a holder of the established CSK")
 }
 
@@ -1281,9 +1281,9 @@ func TestDistributeChannelKeys_RechecksDistributorAfterChannelLock(t *testing.T)
 	ts.AddMemberToServer(t, serverID, distributor.ID, roleMember)
 	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{distributor.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	_, err := ts.DB.Exec(
 		`INSERT INTO key_revocations (
@@ -1300,11 +1300,11 @@ func TestDistributeChannelKeys_RechecksDistributorAfterChannelLock(t *testing.T)
 
 	response := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		response <- ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+		response <- ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 			"key_version":  2,
 			keyFingerprint: rotationFingerprint,
-		}, testhelpers.AuthHeaders(distributor.AccessToken))
+		}), testhelpers.AuthHeaders(distributor.AccessToken))
 	}()
 
 	require.Eventually(t, func() bool {
@@ -1336,9 +1336,9 @@ func TestDistributeChannelKeys_QueuesRemainingRotationRecipients(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, distributor.ID, roleMember)
 	ts.AddMemberToServer(t, serverID, remaining.ID, roleMember)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{distributor.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	_, err := ts.DB.Exec(
 		`INSERT INTO key_revocations (
@@ -1360,11 +1360,11 @@ func TestDistributeChannelKeys_QueuesRemainingRotationRecipients(t *testing.T) {
 	_, _, err = conn.ReadMessage() // connection bootstrap
 	require.NoError(t, err)
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{distributor.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(distributor.AccessToken))
+	}), testhelpers.AuthHeaders(distributor.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 1, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_keys WHERE channel_id = $1 AND user_id = $2 AND key_version = 2`, channelID, distributor.ID))
@@ -1387,11 +1387,11 @@ func TestDistributeChannelKeys_QueuesRemainingRotationRecipients(t *testing.T) {
 	}
 	assert.Equal(t, []string{"key_delivered", "key_needed"}, messageTypes)
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{remaining.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(distributor.AccessToken))
+	}), testhelpers.AuthHeaders(distributor.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 0, rowCount(t, ts,
 		`SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1 AND user_id = $2`, channelID, remaining.ID))
@@ -1464,11 +1464,11 @@ func TestDistributeChannelKeys_DuplicateRotationWakesHolderForExistingPendingRec
 	_, _, err = conn.ReadMessage() // connection bootstrap
 	require.NoError(t, err)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{holder.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(holder.AccessToken))
+	}), testhelpers.AuthHeaders(holder.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 0, rowCount(t, ts,
 		`SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1 AND user_id = $2`, channelID, holder.ID),
@@ -1506,12 +1506,15 @@ func TestDistributeChannelKeys_DoesNotClaimRotationWithoutRecipient(t *testing.T
 	)
 	require.NoError(t, err)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
-		keyWrappedKeys: map[string]string{"not-a-uuid": testhelpers.ValidCiphertext()},
+	// A recipient who is not a member of the server is never admitted, so the
+	// batch reaches its own "no eligible recipients" refusal.
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
+		keyWrappedKeys: map[string]string{uuid.NewString(): testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(owner.AccessToken))
-	assert.Equal(t, http.StatusBadRequest, w.Code)
+	}), testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.JSONEq(t, `{"error":"No eligible recipients supplied for channel-key distribution"}`, w.Body.String())
 	var claimed bool
 	var fingerprint sql.NullString
 	require.NoError(t, ts.DB.QueryRow(
@@ -1577,11 +1580,11 @@ func TestDistributeChannelKeys_WakesCreatorForIncompleteMarker(t *testing.T) {
 	_, _, err = conn.ReadMessage() // connection bootstrap
 	require.NoError(t, err)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{delivered.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 1, rowCount(t, ts,
 		`SELECT COUNT(*) FROM pending_key_requests WHERE channel_id = $1 AND user_id = $2`, channelID, remaining.ID))
@@ -1613,9 +1616,9 @@ func TestDistributeChannelKeys_RejectsLegacyIssuedRotation(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{member.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	_, err := ts.DB.Exec(
 		`INSERT INTO key_revocations (channel_id, revoked_epoch, successor_epoch, reason, revoked_by)
@@ -1629,10 +1632,10 @@ func TestDistributeChannelKeys_RejectsLegacyIssuedRotation(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
-	}, testhelpers.AuthHeaders(member.AccessToken))
+	}), testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusConflict, w.Code, "legacy rotations must remain sealed")
 }
 
@@ -1641,19 +1644,19 @@ func TestDistributeChannelKeys_ExplicitVersionDoesNotRevealHiddenChannel(t *test
 	member := ts.CreateTestUser(t, "hiddenrotationmember")
 	ts.AddMemberToServer(t, serverID, member.ID, roleMember)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{member.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	var allRoleID string
 	require.NoError(t, ts.DB.QueryRow(`SELECT id FROM roles WHERE server_id = $1 AND is_default = TRUE`, serverID).Scan(&allRoleID))
 	ts.CreateChannelOverride(t, channelID, "role", allRoleID, 0, int64(rbac.PermViewTextChannels))
 	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
 
-	body := map[string]interface{}{
+	body := ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
 		"key_version":  2,
-	}
+	})
 	hidden := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, body, testhelpers.AuthHeaders(member.AccessToken))
 	unknown := ts.DoRequest("POST", pathChannelsPrefix+uuid.New().String()+pathKeys, body, testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusForbidden, hidden.Code)
@@ -1696,32 +1699,32 @@ func TestDistributeChannelKeys_CompletesAdvancedInitialDistribution(t *testing.T
 	)
 	require.NoError(t, err)
 
-	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code, "an advanced marker cannot accept an unversioned stale wrap")
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{target.ID: testhelpers.ValidCiphertext()},
 		"key_version":  3,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, "a twice-advanced marker uses its recorded successor epoch")
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{creator.ID: testhelpers.ValidCiphertext()},
 		"key_version":  3,
 		keyFingerprint: otherFingerprint,
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 	assert.Equal(t, http.StatusConflict, w.Code, "the creator cannot interleave a different CSK at an advanced marker")
 
-	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+	w = ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{
 			creator.ID: testhelpers.ValidCiphertext(),
 		},
 		"key_version":  3,
 		keyFingerprint: rotationFingerprint,
-	}, testhelpers.AuthHeaders(creator.AccessToken))
+	}), testhelpers.AuthHeaders(creator.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 0, rowCount(t, ts,
 		`SELECT COUNT(*) FROM channel_initial_key_distributions WHERE channel_id = $1`, channelID))
@@ -1913,14 +1916,14 @@ func TestRotateKeyRateLimitIndependentChannels(t *testing.T) {
 	// Create a second user + server + encrypted channel for independence test.
 	userB := ts.CreateTestUser(t, "ratelimitb")
 	serverB := ts.CreateTestServer(t, userB.ID, "RateLimit B Server")
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverB,
 		"name":      "encrypted-b",
 		"type":      "text",
 		keyWrappedKeys: map[string]string{
 			userB.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(userB.AccessToken))
+	}), testhelpers.AuthHeaders(userB.AccessToken))
 	require.Equal(t, http.StatusCreated, w.Code)
 
 	var createBody map[string]interface{}

@@ -84,21 +84,23 @@ const (
 	// D1 route. A D1 channel or server purge reuses PurposeChannelPurge and
 	// PurposeServerPurge, because it is the same route and the same request as
 	// the self-purge, and one verification must not run under two purposes.
-	PurposeChannelDelete            Purpose = "channels.delete"
-	PurposeServerUpdate             Purpose = "servers.update"
-	PurposeServerIconUpload         Purpose = "media.server_icon_upload"
-	PurposeServerBannerUpload       Purpose = "media.server_banner_upload"
-	PurposeMemberBan                Purpose = "members.ban"
-	PurposeMemberKickPurge          Purpose = "members.kick_purge"
-	PurposeRoleDelete               Purpose = "roles.delete"
-	PurposeRoleCreate               Purpose = "roles.create"
-	PurposeRoleUpdate               Purpose = "roles.update"
-	PurposeChannelExpirationShorten Purpose = "channels.expiration_shorten"
-	PurposeServerDelete             Purpose = "servers.delete"
-	PurposeChannelOverrideUpsert    Purpose = "overrides.channel_upsert"
-	PurposeCategoryOverrideUpsert   Purpose = "overrides.category_upsert"
+	PurposeChannelDelete               Purpose = "channels.delete"
+	PurposeServerUpdate                Purpose = "servers.update"
+	PurposeServerIconUpload            Purpose = "media.server_icon_upload"
+	PurposeServerBannerUpload          Purpose = "media.server_banner_upload"
+	PurposeMemberBan                   Purpose = "members.ban"
+	PurposeMemberKickPurge             Purpose = "members.kick_purge"
+	PurposeRoleDelete                  Purpose = "roles.delete"
+	PurposeRoleCreate                  Purpose = "roles.create"
+	PurposeRoleUpdate                  Purpose = "roles.update"
+	PurposeChannelExpirationShorten    Purpose = "channels.expiration_shorten"
+	PurposeServerDelete                Purpose = "servers.delete"
+	PurposeChannelOverrideUpsert       Purpose = "overrides.channel_upsert"
+	PurposeCategoryOverrideUpsert      Purpose = "overrides.category_upsert"
 	PurposeServerBillingCheckout       Purpose = "servers.billing_checkout"
 	PurposeServerBillingCancel         Purpose = "servers.billing_cancel"
+	PurposeServerVanityInviteSet       Purpose = "servers.vanity_invite_set"
+	PurposeServerVanityInviteDelete    Purpose = "servers.vanity_invite_delete"
 	PurposeServerDirectoryUpdate       Purpose = "servers.directory_update"
 	PurposeServerDirectoryDelete       Purpose = "servers.directory_delete"
 	PurposeServerDirectoryRotateInvite Purpose = "servers.directory_rotate_invite"
@@ -159,6 +161,8 @@ var allPurposes = [...]Purpose{
 	PurposeCategoryOverrideUpsert,
 	PurposeServerBillingCheckout,
 	PurposeServerBillingCancel,
+	PurposeServerVanityInviteSet,
+	PurposeServerVanityInviteDelete,
 	PurposeServerDirectoryUpdate,
 	PurposeServerDirectoryDelete,
 	PurposeServerDirectoryRotateInvite,
@@ -205,6 +209,8 @@ var graceEligiblePurposes = [...]Purpose{
 	PurposeMemberKickPurge,
 	PurposeRoleDelete,
 	PurposeChannelExpirationShorten,
+	PurposeServerVanityInviteSet,
+	PurposeServerVanityInviteDelete,
 	PurposeServerDirectoryUpdate,
 	PurposeServerDirectoryDelete,
 	PurposeServerDirectoryRotateInvite,
