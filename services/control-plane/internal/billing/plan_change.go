@@ -39,19 +39,28 @@ type planChangeRequest struct {
 	ProrationDate     *int64 `json:"proration_date,omitempty"`
 }
 
-// A mixed upgrade/year-to-month first upgrades at the existing interval, then
-// books the interval change. A mixed downgrade/month-to-year waits entirely.
+// changeTiming decides whether a user-axis plan change takes effect
+// immediately (prorated), at the next period end (scheduled), or both
+// (immediate_then_scheduled when upgrading plan price while switching year -> month).
 func changeTiming(oldPlan, oldInterval, newPlan, newInterval string) (string, error) {
 	if oldPlan == newPlan && oldInterval == newInterval {
 		return "", errUnchangeable
 	}
-	if oldPlan == PlanSupersonic && oldInterval == "year" && newPlan == PlanWing && newInterval == "month" {
+	oldOffer, oldOK := findOffer(oldPlan, string(stripe.PriceRecurringIntervalMonth))
+	newOffer, newOK := findOffer(newPlan, string(stripe.PriceRecurringIntervalMonth))
+	if !oldOK || !newOK {
+		return "", errUnchangeable
+	}
+	higherPlan := newOffer.unitAmount > oldOffer.unitAmount
+	lowerOrEqualPlan := newOffer.unitAmount <= oldOffer.unitAmount
+
+	if higherPlan && oldInterval == "year" && newInterval == "month" {
 		return "immediate_then_scheduled", nil
 	}
-	if (oldPlan == PlanWing && newPlan == PlanSupersonic) || (oldInterval == "year" && newInterval == "month") {
+	if (oldPlan != newPlan && lowerOrEqualPlan) || (oldInterval == "year" && newInterval == "month") {
 		return "scheduled", nil
 	}
-	if (oldPlan == PlanSupersonic && newPlan == PlanWing) || (oldInterval == "month" && newInterval == "year") {
+	if higherPlan || (oldInterval == "month" && newInterval == "year") {
 		return "immediate", nil
 	}
 	return "scheduled", nil
@@ -439,20 +448,21 @@ func (s *Service) completeAuthenticatedMixedChange(ctx context.Context, sub *str
 	if err != nil {
 		return false, err
 	}
-	if fields.Plan.String != PlanWing || fields.Interval.String != "year" ||
+	if !fields.Plan.Valid || fields.Interval.String != "year" ||
 		quotedEnd != fields.PeriodEnd.UTC().Format(time.RFC3339) || !fields.PeriodEnd.After(s.now()) {
 		// A quote must not silently move to a later renewal after authentication.
 		s.Log.Error("billing: authenticated mixed booking no longer matches quoted period", logKeySubID, sub.ID, logKeyStage, "mixed_quote_expired")
 		return false, s.clearMixedPlanMarker(ctx, sub.ID)
 	}
-	target, err := s.resolvePrice(ctx, PlanWing, "month")
+	targetPlan := fields.Plan.String
+	target, err := s.resolvePrice(ctx, targetPlan, "month")
 	if err != nil {
 		return false, err
 	}
 	if err := s.clearMixedPlanMarker(ctx, sub.ID); err != nil {
 		return false, err
 	}
-	if err := s.bookPlanChange(ctx, sub, target.ID, planChangeRequest{Plan: PlanWing, Interval: "month"}, fields.PeriodEnd); err != nil {
+	if err := s.bookPlanChange(ctx, sub, target.ID, planChangeRequest{Plan: targetPlan, Interval: "month"}, fields.PeriodEnd); err != nil {
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		_, restoreErr := s.Stripe.V1Subscriptions.Update(restoreCtx, sub.ID, &stripe.SubscriptionUpdateParams{
 			Metadata: map[string]string{planChangeMixedAt: quotedEnd},
@@ -609,7 +619,7 @@ func (s *Service) bookMixedRemainder(ctx context.Context, subID string, req plan
 		return time.Time{}, err
 	}
 	fields, err := classify(fresh)
-	if err != nil || fields.Malformed != "" || fields.Plan.String != PlanWing || fields.Interval.String != "year" {
+	if err != nil || fields.Malformed != "" || fields.Plan.String != req.Plan || fields.Interval.String != "year" {
 		return time.Time{}, errUnchangeable
 	}
 	target, err := s.resolvePrice(ctx, req.Plan, req.Interval)

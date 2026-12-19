@@ -189,7 +189,7 @@ func seatEndFor(f rowFields) string {
 	switch {
 	case isTerminalStatus(f.Status):
 		return seatEndSubscriptionEnded
-	case f.Plan.Valid && f.Plan.String != PlanWing:
+	case f.Plan.Valid && !isWingPlan(f.Plan.String):
 		return seatEndPlanChanged
 	}
 	return ""
