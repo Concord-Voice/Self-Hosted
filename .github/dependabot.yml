@@ -295,8 +295,6 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "peewee" # ~=3.14
         update-types: ["version-update:semver-major"]
-      - dependency-name: "pywin32" # ==311; its versions are majors
-        update-types: ["version-update:semver-major"]
       - dependency-name: "click" # ~=8.4.2
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "exceptiongroup" # ~=1.2.0
