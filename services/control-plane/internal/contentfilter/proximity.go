@@ -79,7 +79,9 @@ var lowercaseConfusableMap = map[rune]rune{
 
 var singleLeetMap = buildSingleLeetMap()
 
-func buildSingleLeetMap() [256]byte {
+// BuildBaseLeetMap builds the core single-character leet/lookalike lookup
+// table shared across contentfilter and vanityinvite.
+func BuildBaseLeetMap() [256]byte {
 	var m [256]byte
 	for i := 0; i < 256; i++ {
 		m[i] = byte(i)
@@ -87,18 +89,23 @@ func buildSingleLeetMap() [256]byte {
 	m['0'] = 'o'
 	m['1'] = 'i'
 	m['l'] = 'i'
-	m['!'] = 'i'
-	m['|'] = 'i'
 	m['2'] = 'z'
 	m['3'] = 'e'
 	m['4'] = 'a'
-	m['@'] = 'a'
 	m['5'] = 's'
-	m['$'] = 's'
 	m['6'] = 'g'
-	m['9'] = 'g'
 	m['7'] = 't'
 	m['8'] = 'b'
+	m['9'] = 'g'
+	return m
+}
+
+func buildSingleLeetMap() [256]byte {
+	m := BuildBaseLeetMap()
+	m['!'] = 'i'
+	m['|'] = 'i'
+	m['@'] = 'a'
+	m['$'] = 's'
 	return m
 }
 
@@ -246,30 +253,36 @@ func emitShortRunSubranges(tokens []string) []string {
 	return out
 }
 
-// foldLeet applies single-character leet/lookalike folding plus common
-// multi-character substitutions (ph->f, vv->w, rn->m, ck->k).
-func foldLeet(s string) string {
+// FoldLeetWithTable applies single-character leet/lookalike folding using table
+// plus multi-character substitutions (ph->f, vv->w, ck->k, and optionally rn->m).
+func FoldLeetWithTable(s string, table *[256]byte, foldRN bool) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		if i+1 < len(s) {
-			if sub, ok := foldDigraph(s[i], s[i+1]); ok {
+			if sub, ok := foldDigraph(s[i], s[i+1], foldRN); ok {
 				b.WriteByte(sub)
 				i++
 				continue
 			}
 		}
-		b.WriteByte(singleLeetMap[s[i]])
+		b.WriteByte(table[s[i]])
 	}
 	return b.String()
 }
 
-func foldDigraph(a, b byte) (byte, bool) {
+func foldLeet(s string) string {
+	return FoldLeetWithTable(s, &singleLeetMap, false)
+}
+
+func foldDigraph(a, b byte, foldRN bool) (byte, bool) {
 	switch {
 	case a == 'p' && b == 'h':
 		return 'f', true
 	case a == 'v' && b == 'v':
 		return 'w', true
+	case foldRN && a == 'r' && b == 'n':
+		return 'm', true
 	case a == 'c' && b == 'k':
 		return 'k', true
 	default:
@@ -324,8 +337,8 @@ func collapseThreePlusToOne(s string) string {
 	return b.String()
 }
 
-// collapseRepeats collapses consecutive identical bytes (e.g. "fuuuuck" -> "fuck").
-func collapseRepeats(s string) string {
+// CollapseRepeats collapses consecutive identical bytes (e.g. "fuuuuck" -> "fuck").
+func CollapseRepeats(s string) string {
 	if len(s) <= 1 {
 		return s
 	}
@@ -341,10 +354,10 @@ func collapseRepeats(s string) string {
 	return b.String()
 }
 
-// damerauLevenshteinWithin1 returns true if ASCII strings a and b are within
+// DamerauLevenshteinWithin1 returns true if ASCII strings a and b are within
 // optimal string alignment (Damerau-Levenshtein) distance <= 1 without heap
 // allocations.
-func damerauLevenshteinWithin1(a, b string) bool {
+func DamerauLevenshteinWithin1(a, b string) bool {
 	if a == b {
 		return true
 	}

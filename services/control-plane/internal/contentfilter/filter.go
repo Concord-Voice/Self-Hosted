@@ -177,7 +177,7 @@ func initBenignMasks() {
 		addMask(b)
 		fb := foldLeet(b)
 		addMask(fb)
-		if cb := collapseRepeats(fb); len(cb) >= 4 {
+		if cb := CollapseRepeats(fb); len(cb) >= 4 {
 			benignMaskSet[cb] = struct{}{}
 			addMask(cb)
 		}
@@ -223,7 +223,7 @@ func addSevereRoot(r string, subSet map[string]struct{}) {
 	fr := foldLeet(r)
 	severeExactSet[fr] = struct{}{}
 	_, exactOnly := severeExactOnlyRoots[r]
-	if c := collapseRepeats(fr); len(c) >= 4 {
+	if c := CollapseRepeats(fr); len(c) >= 4 {
 		severeExactSet[c] = struct{}{}
 		if !exactOnly && len(fr) >= 5 {
 			collapsedSevereRoots[c] = struct{}{}
@@ -250,11 +250,8 @@ func initProfanityWordlists() {
 	}
 }
 
-func loadWordList(path string) []string {
-	raw, err := wordlistFS.ReadFile(path)
-	if err != nil {
-		panic("contentfilter: missing embedded wordlist " + path + ": " + err.Error())
-	}
+// ParseWordList parses non-empty, non-comment lines from an embedded wordlist.
+func ParseWordList(raw []byte) []string {
 	lines := strings.Split(string(raw), "\n")
 	out := make([]string, 0, len(lines))
 	for _, line := range lines {
@@ -265,6 +262,14 @@ func loadWordList(path string) []string {
 		out = append(out, w)
 	}
 	return out
+}
+
+func loadWordList(path string) []string {
+	raw, err := wordlistFS.ReadFile(path)
+	if err != nil {
+		panic("contentfilter: missing embedded wordlist " + path + ": " + err.Error())
+	}
+	return ParseWordList(raw)
 }
 
 // CheckDirectoryName validates a listed server name against profanity, slurs,
@@ -284,15 +289,7 @@ func CheckDirectoryName(name string) error {
 // CheckDirectoryKeyword validates a directory search keyword against profanity,
 // slurs, Concord brand impersonation, and whole-keyword authority squatting.
 func CheckDirectoryKeyword(keyword string) error {
-	groups := tokenizeNormalized(keyword)
-	runs := extractShortTokenRuns(groups)
-	if hasDisallowedGroups(groups, runs) {
-		return newDisallowedError()
-	}
-	if hasBrandSquatting(groups, runs) || hasWholePhraseAuthoritySquatting(groups) {
-		return newReservedError()
-	}
-	return nil
+	return CheckDirectoryName(keyword)
 }
 
 // CheckDirectoryDescription validates a directory description against profanity,
@@ -400,7 +397,7 @@ func tokenMatchesSevere(tok string) bool {
 	if scanSevereForm(maskBenignSubstrings(leet)) {
 		return true
 	}
-	if scanCollapsedSevereForm(maskBenignSubstrings(collapseRepeats(leet))) {
+	if scanCollapsedSevereForm(maskBenignSubstrings(CollapseRepeats(leet))) {
 		return true
 	}
 	return matchesSevereProximity(masked) || matchesSevereProximity(maskBenignSubstrings(leet))
@@ -414,12 +411,13 @@ func tokenMatchesSevereExact(tok string) bool {
 	if _, ok := severeExactSet[leet]; ok {
 		return true
 	}
-	_, ok := severeExactSet[collapseRepeats(leet)]
+	_, ok := severeExactSet[CollapseRepeats(leet)]
 	return ok
 }
 
-func maskBenignSubstrings(s string) string {
-	for _, benign := range foldedBenignMaskWords {
+// MaskSubstrings replaces each matching mask substring in s with "-".
+func MaskSubstrings(s string, masks []string) string {
+	for _, benign := range masks {
 		if strings.Contains(s, benign) {
 			s = strings.ReplaceAll(s, benign, "-")
 		}
@@ -427,34 +425,54 @@ func maskBenignSubstrings(s string) string {
 	return s
 }
 
-func scanSevereForm(s string) bool {
-	for _, root := range severeSubstringRoots {
+// ContainsAnySubstring reports whether s contains any entry in roots.
+func ContainsAnySubstring(s string, roots []string) bool {
+	for _, root := range roots {
 		if strings.Contains(s, root) {
 			return true
 		}
 	}
 	return false
+}
+
+// ContainsAnyMapKey reports whether s contains any key in roots.
+func ContainsAnyMapKey(s string, roots map[string]struct{}) bool {
+	for root := range roots {
+		if strings.Contains(s, root) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesProximityWithin1 reports whether seg (of length >= minLen) is within
+// Damerau-Levenshtein distance <= 1 of any entry in roots.
+func MatchesProximityWithin1(seg string, roots []string, minLen int) bool {
+	if len(seg) < minLen {
+		return false
+	}
+	for _, root := range roots {
+		if DamerauLevenshteinWithin1(seg, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func maskBenignSubstrings(s string) string {
+	return MaskSubstrings(s, foldedBenignMaskWords)
+}
+
+func scanSevereForm(s string) bool {
+	return ContainsAnySubstring(s, severeSubstringRoots)
 }
 
 func scanCollapsedSevereForm(s string) bool {
-	for root := range collapsedSevereRoots {
-		if strings.Contains(s, root) {
-			return true
-		}
-	}
-	return false
+	return ContainsAnyMapKey(s, collapsedSevereRoots)
 }
 
 func matchesSevereProximity(seg string) bool {
-	if len(seg) < 4 {
-		return false
-	}
-	for _, root := range severeProximityRoots {
-		if damerauLevenshteinWithin1(seg, root) {
-			return true
-		}
-	}
-	return false
+	return MatchesProximityWithin1(seg, severeProximityRoots, 4)
 }
 
 func hasBrandSquatting(groups []tokenGroup, runs []string) bool {
@@ -489,9 +507,9 @@ func matchesBrandCandidate(cand string) bool {
 		return true
 	}
 	folded := foldLeet(masked)
-	collapsed := collapseRepeats(folded)
+	collapsed := CollapseRepeats(folded)
 	for _, root := range foldedBrandRoots {
-		if damerauLevenshteinWithin1(folded, root) || damerauLevenshteinWithin1(collapsed, root) {
+		if DamerauLevenshteinWithin1(folded, root) || DamerauLevenshteinWithin1(collapsed, root) {
 			return true
 		}
 	}
@@ -516,7 +534,7 @@ func matchesBrandString(s string) bool {
 	}
 	leet := foldLeet(s)
 	maskedLeet := maskBenignBrandWords(leet)
-	return strings.Contains(maskedLeet, "concord") || strings.Contains(maskBenignBrandWords(collapseRepeats(leet)), "concord")
+	return strings.Contains(maskedLeet, "concord") || strings.Contains(maskBenignBrandWords(CollapseRepeats(leet)), "concord")
 }
 
 func hasWholePhraseAuthoritySquatting(groups []tokenGroup) bool {
@@ -682,7 +700,7 @@ func matchesAuthorityToken(tok string) bool {
 		return true
 	}
 	folded := foldLeet(tok)
-	collapsed := collapseRepeats(folded)
+	collapsed := CollapseRepeats(folded)
 	if _, ok := authExactSet[folded]; ok {
 		return true
 	}
@@ -690,7 +708,7 @@ func matchesAuthorityToken(tok string) bool {
 		return true
 	}
 	for _, root := range foldedAuthProxRoots {
-		if damerauLevenshteinWithin1(folded, root) || damerauLevenshteinWithin1(collapsed, root) {
+		if DamerauLevenshteinWithin1(folded, root) || DamerauLevenshteinWithin1(collapsed, root) {
 			return true
 		}
 	}
