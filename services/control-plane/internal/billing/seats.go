@@ -159,6 +159,7 @@ const (
 	squadronRejoinCooldownSQL = `SELECT EXISTS (SELECT 1 FROM subscription_seats
 		WHERE subscription_id = $1 AND holder_user_id = $2
 		  AND state IN ('left', 'revoked')
+		  AND activated_at IS NOT NULL
 		  AND ended_at > $3)`
 
 	squadronJoinCountSQL = `SELECT COUNT(*) FROM subscription_seats s
@@ -202,9 +203,15 @@ const (
 		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
 		WHERE s.id = $1 AND s.holder_user_id = $2 AND s.state = 'pending'`
 
-	seatByPayerIDSQL = `SELECT s.holder_user_id, p.stripe_subscription_id, p.plan
+	seatByPayerIDSQL = `SELECT s.holder_user_id, p.stripe_subscription_id
 		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
 		WHERE s.id = $1 AND s.payer_user_id = $2 AND s.state IN ('pending', 'active', 'leaving')`
+
+	// seatParentPlanSQL locks the parent subscription FOR SHARE before relockSeatSQL
+	// locks subscription_seats FOR UPDATE, preserving subscriptions -> subscription_seats lock order.
+	seatParentPlanSQL = `SELECT COALESCE(p.plan, '')
+		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
+		WHERE s.id = $1 FOR SHARE OF p`
 
 	relockPendingSQL = `SELECT subscription_id, invite_expires_at <= NOW() FROM subscription_seats
 		WHERE id = $1 AND holder_user_id = $2 AND state = 'pending' FOR UPDATE`
@@ -219,12 +226,12 @@ const (
 	leaveSeatSQL = `UPDATE subscription_seats SET state = 'leaving', leaving_at = NOW()
 		WHERE id = $1 RETURNING invite_expires_at`
 
-	payerOpenSeatSQL = `SELECT s.id, s.holder_user_id, p.stripe_subscription_id, p.plan
+	payerOpenSeatSQL = `SELECT s.id, s.holder_user_id, p.stripe_subscription_id
 		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
 		WHERE s.payer_user_id = $1 AND s.state IN ('pending', 'active', 'leaving')
 		ORDER BY s.invited_at DESC, s.id LIMIT 1`
 
-	holderActiveSeatSQL = `SELECT s.id, s.payer_user_id, p.stripe_subscription_id, p.plan
+	holderActiveSeatSQL = `SELECT s.id, s.payer_user_id, p.stripe_subscription_id
 		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
 		WHERE s.holder_user_id = $1 AND s.state = 'active'`
 
@@ -282,10 +289,11 @@ type graceGrant struct {
 
 // seatOutcome is what a committed seat transaction owes its parties.
 type seatOutcome struct {
-	changes []seatChange
-	tiers   []tierMove
-	graces  []graceGrant
-	invite  *seatInvite
+	subRowID  uuid.UUID
+	changes   []seatChange
+	tiers     []tierMove
+	graces    []graceGrant
+	invite    *seatInvite
 	// expiresAt is the accepted seat's invite expiry, for the response only.
 	expiresAt time.Time
 	// leavingAt is set when a Squadron member enters the leaving state.
@@ -504,6 +512,20 @@ func (s *Service) afterSeatCommit(ctx context.Context, out seatOutcome) {
 			"grace_until": g.graceUntil.UTC().Format(time.RFC3339),
 		})
 	}
+}
+
+// grantSquadronGraceTx grants 7-day conversion grace for holder and appends
+// the post-commit WebSocket notification when plan is a Squadron plan.
+func grantSquadronGraceTx(ctx context.Context, tx *sql.Tx, out *seatOutcome, holder uuid.UUID, plan string, now time.Time) error {
+	if !isSquadronPlan(plan) {
+		return nil
+	}
+	graceUntil := now.Add(squadronGraceDuration)
+	if err := grantConversionGraceTx(ctx, tx, holder, plan, graceUntil); err != nil {
+		return err
+	}
+	out.graces = append(out.graces, graceGrant{user: holder, sourcePlan: plan, graceUntil: graceUntil})
+	return nil
 }
 
 // grantConversionGraceTx inserts an unconsumed conversion grace row for userID

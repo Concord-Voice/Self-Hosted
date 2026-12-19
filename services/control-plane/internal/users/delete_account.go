@@ -1003,7 +1003,12 @@ func (s *AccountService) deleteAccountTx(
 	survivorSubjects *[]uuid.UUID,
 	out *committedAccountDeletion,
 ) (pq.StringArray, pq.StringArray, presencecapture.Plan, drainedObligation, erasedMedia, error) {
-	creatorID, userAuthority, err := lockErasureSubjects(ctx, tx, request.Actor.UserID.String(), candidates)
+	squadronSurvivors, err := readErasureSquadronSurvivors(ctx, tx, request.Actor.UserID)
+	if err != nil {
+		return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
+	}
+	lockSubjects := append(append([]uuid.UUID(nil), candidates...), squadronSurvivors...)
+	creatorID, userAuthority, err := lockErasureSubjects(ctx, tx, request.Actor.UserID.String(), lockSubjects)
 	if err != nil {
 		return nil, nil, nil, drainedObligation{}, erasedMedia{}, err
 	}
@@ -1878,6 +1883,35 @@ func (s *AccountService) publishErasureCleared(userID string, audience map[uuid.
 	if deliveryFailed && s.log != nil {
 		s.log.Error("Cross-replica presence clear failed", "failure_class", "delivery")
 	}
+}
+
+// readErasureSquadronSurvivors reads surviving active/leaving Squadron seat
+// holders before lockErasureSubjects so all users rows lock in ascending ID
+// order ahead of servers/subscriptions/user_conversion_graces.
+func readErasureSquadronSurvivors(ctx context.Context, tx *sql.Tx, payerID uuid.UUID) (survivors []uuid.UUID, returnErr error) {
+	rows, err := tx.QueryContext(ctx, `SELECT s.holder_user_id
+		FROM subscription_seats s
+		JOIN subscriptions p ON p.id = s.subscription_id
+		WHERE s.payer_user_id = $1 AND s.state IN ('active', 'leaving') AND p.plan LIKE 'squadron%'`, payerID)
+	if err != nil {
+		return nil, fmt.Errorf("delete account: read squadron survivors: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			returnErr = errors.Join(returnErr, fmt.Errorf("delete account: close squadron survivors: %w", closeErr))
+		}
+	}()
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("delete account: scan squadron survivor: %w", err)
+		}
+		survivors = append(survivors, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("delete account: read squadron survivors: %w", err)
+	}
+	return survivors, nil
 }
 
 // captureErasedSeats reads the user's Wing seats before the users delete

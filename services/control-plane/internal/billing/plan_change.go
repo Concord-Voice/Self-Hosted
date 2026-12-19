@@ -78,7 +78,7 @@ func (s *Service) PlanChange(c *gin.Context) {
 	if !ok {
 		return
 	}
-	conn, subID, customer, ok := s.planChangeAccount(c)
+	conn, subID, customer, ok := s.planChangeAccountForPlan(c, req.Plan)
 	if !ok {
 		return
 	}
@@ -88,9 +88,6 @@ func (s *Service) PlanChange(c *gin.Context) {
 			s.unlockSubscription(ctx, conn, subID)
 		}
 	}()
-	if !s.checkPlanChangeSeatCapacity(c, ctx, subID, req.Plan) {
-		return
-	}
 	mode, end, err := s.changeStripePlan(ctx, subID, customer, req)
 	if mode == "partial" {
 		s.Log.Error("billing: immediate upgrade succeeded but booking failed", logKeyErrorClass, errorClass(err), logKeyStage, "mixed_plan_booking")
@@ -153,9 +150,22 @@ func (s *Service) PlanChange(c *gin.Context) {
 
 // planChangeAccount locks the authenticated user's mapped live subscription.
 // The caller owns the returned connection until its Stripe mutation finishes.
-func (s *Service) checkPlanChangeSeatCapacity(c *gin.Context, ctx context.Context, subID, targetPlan string) bool {
+func (s *Service) planChangeAccountForPlan(c *gin.Context, targetPlan string) (*sql.Conn, string, string, bool) {
+	conn, subID, customer, ok := s.planChangeAccount(c)
+	if !ok {
+		return nil, "", "", false
+	}
+	ctx := c.Request.Context()
+	if !s.checkPlanChangeSeatCapacity(c, ctx, conn, subID, targetPlan) {
+		s.unlockSubscription(ctx, conn, subID)
+		return nil, "", "", false
+	}
+	return conn, subID, customer, true
+}
+
+func (s *Service) checkPlanChangeSeatCapacity(c *gin.Context, ctx context.Context, conn *sql.Conn, subID, targetPlan string) bool {
 	var activeSeats int
-	err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM subscription_seats s
+	err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM subscription_seats s
 		JOIN subscriptions p ON p.id = s.subscription_id
 		WHERE p.stripe_subscription_id = $1 AND s.state IN ('active', 'leaving')`, subID).Scan(&activeSeats)
 	if err != nil {

@@ -387,7 +387,11 @@ func (s *Service) expireLeavingSeats(ctx context.Context, report *DriftReport) (
 		if tierErr != nil {
 			continue
 		}
-		version, _ := entitlements.BumpUserEntitlementVersionDB(ctx, s.DB, c.holder)
+		version, vErr := entitlements.BumpUserEntitlementVersionDB(ctx, s.DB, c.holder)
+		if vErr != nil {
+			s.Log.Warn("billing: could not bump seat holder entitlement version after leaving expiry",
+				logKeyErrorClass, errorClass(vErr), logKeyStage, stageSeatTier)
+		}
 		out.tiers = append(out.tiers, tierMove{user: c.holder, before: entitlements.TierPremium, after: after, version: version})
 	}
 	report.LeavingEnded = len(out.changes)

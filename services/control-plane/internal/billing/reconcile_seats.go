@@ -194,20 +194,27 @@ func (s *Service) reconcileSeats(ctx context.Context, tx *sql.Tx, in reconcileIn
 		return seatOutcome{}, err
 	}
 	for _, h := range holders {
-		after, err := seatTier(ctx, tx, h.user)
-		if err != nil {
+		if err := appendHolderTierMove(ctx, tx, &out, h, rowChanged); err != nil {
 			return seatOutcome{}, err
 		}
-		var version int64
-		if h.before != after || rowChanged {
-			version, err = entitlements.BumpUserEntitlementVersionTx(ctx, tx, h.user)
-			if err != nil {
-				return seatOutcome{}, withStage(stageSeatReconc, err)
-			}
-		}
-		out.tiers = append(out.tiers, tierMove{user: h.user, before: h.before, after: after, force: rowChanged, version: version})
 	}
 	return out, nil
+}
+
+func appendHolderTierMove(ctx context.Context, tx *sql.Tx, out *seatOutcome, h seatHolder, rowChanged bool) error {
+	after, err := seatTier(ctx, tx, h.user)
+	if err != nil {
+		return err
+	}
+	var version int64
+	if h.before != after || rowChanged {
+		version, err = entitlements.BumpUserEntitlementVersionTx(ctx, tx, h.user)
+		if err != nil {
+			return withStage(stageSeatReconc, err)
+		}
+	}
+	out.tiers = append(out.tiers, tierMove{user: h.user, before: h.before, after: after, force: rowChanged, version: version})
+	return nil
 }
 
 // seatEndFor names why this subscription's open seats end, or "" when they
@@ -261,12 +268,10 @@ func (s *Service) endOwnSeats(ctx context.Context, tx *sql.Tx, out *seatOutcome,
 		if err := endSeat(ctx, tx, seat.id, SeatStateRevoked, reason); err != nil {
 			return err
 		}
-		if isEntitlingSeatState(seat.state) && isSquadronPlan(oldPlan) {
-			graceUntil := now.Add(squadronGraceDuration)
-			if err := grantConversionGraceTx(ctx, tx, seat.holder, oldPlan, graceUntil); err != nil {
+		if isEntitlingSeatState(seat.state) {
+			if err := grantSquadronGraceTx(ctx, tx, out, seat.holder, oldPlan, now); err != nil {
 				return err
 			}
-			out.graces = append(out.graces, graceGrant{user: seat.holder, sourcePlan: oldPlan, graceUntil: graceUntil})
 		}
 		out.changes = append(out.changes, seatChange{seatID: seat.id, payer: payer, holder: seat.holder, state: SeatStateRevoked})
 		s.Log.Info("billing: seat ended by its subscription", logKeySubID, subID, logKeySeatID, seat.id.String(), logKeyReason, reason)
@@ -321,19 +326,11 @@ func (s *Service) trimExcessSeats(ctx context.Context, tx *sql.Tx, out *seatOutc
 	seats []ownOpenSeat, payer uuid.UUID, oldPlan string, targetCap int,
 ) error {
 	excess := len(seats) - targetCap
-	now := s.now()
-	var kept []ownOpenSeat
-	for _, seat := range seats {
-		if excess > 0 && seat.state == SeatStatePending {
-			if err := endSeat(ctx, tx, seat.id, SeatStateRevoked, seatEndCapacityReduced); err != nil {
-				return err
-			}
-			out.changes = append(out.changes, seatChange{seatID: seat.id, payer: payer, holder: seat.holder, state: SeatStateRevoked})
-			excess--
-			continue
-		}
-		kept = append(kept, seat)
+	kept, excess, err := trimPendingSeats(ctx, tx, out, seats, payer, excess)
+	if err != nil {
+		return err
 	}
+	now := s.now()
 	for _, seat := range kept {
 		if excess <= 0 {
 			break
@@ -341,17 +338,33 @@ func (s *Service) trimExcessSeats(ctx context.Context, tx *sql.Tx, out *seatOutc
 		if err := endSeat(ctx, tx, seat.id, SeatStateRevoked, seatEndCapacityReduced); err != nil {
 			return err
 		}
-		if isSquadronPlan(oldPlan) && seat.activatedAt.Valid && now.Sub(seat.activatedAt.Time) >= squadronGraceMinTenure {
-			graceUntil := now.Add(squadronGraceDuration)
-			if err := grantConversionGraceTx(ctx, tx, seat.holder, oldPlan, graceUntil); err != nil {
+		if seat.activatedAt.Valid && now.Sub(seat.activatedAt.Time) >= squadronGraceMinTenure {
+			if err := grantSquadronGraceTx(ctx, tx, out, seat.holder, oldPlan, now); err != nil {
 				return err
 			}
-			out.graces = append(out.graces, graceGrant{user: seat.holder, sourcePlan: oldPlan, graceUntil: graceUntil})
 		}
 		out.changes = append(out.changes, seatChange{seatID: seat.id, payer: payer, holder: seat.holder, state: SeatStateRevoked})
 		excess--
 	}
 	return nil
+}
+
+func trimPendingSeats(ctx context.Context, tx *sql.Tx, out *seatOutcome,
+	seats []ownOpenSeat, payer uuid.UUID, excess int,
+) ([]ownOpenSeat, int, error) {
+	var kept []ownOpenSeat
+	for _, seat := range seats {
+		if excess > 0 && seat.state == SeatStatePending {
+			if err := endSeat(ctx, tx, seat.id, SeatStateRevoked, seatEndCapacityReduced); err != nil {
+				return nil, 0, err
+			}
+			out.changes = append(out.changes, seatChange{seatID: seat.id, payer: payer, holder: seat.holder, state: SeatStateRevoked})
+			excess--
+			continue
+		}
+		kept = append(kept, seat)
+	}
+	return kept, excess, nil
 }
 
 // endHeldSeatIfSubscribed ends the payer's active seat elsewhere when the

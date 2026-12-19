@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
@@ -168,7 +169,7 @@ func (h *Handler) readPayerSeats(ctx context.Context, userID string) (*SeatDTO, 
 		return nil, nil, fmt.Errorf("read payer seats: %w", err)
 	}
 	var nextSwap *string
-	if len(plan) < 8 || plan[:8] != "squadron" {
+	if !strings.HasPrefix(plan, "squadron") {
 		var next sql.NullTime
 		if err := h.db.QueryRowContext(ctx, nextSwapQuery, userID).Scan(&next); err != nil {
 			return nil, nil, fmt.Errorf("read next swap: %w", err)

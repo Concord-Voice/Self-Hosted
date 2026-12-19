@@ -180,6 +180,10 @@ func TestSquadron_AntiAbuseRules(t *testing.T) {
 	_, err := env.DB.Exec(`INSERT INTO subscriptions (user_id, tier, status, source) VALUES ($1, 'premium', 'active', 'code')`, holder)
 	require.NoError(t, err)
 
+	// Withdrawing a pending invite does NOT trigger the 30d rejoin cooldown.
+	sPending := invitedSeat(t, env.Svc, payer1, holder)
+	require.Equal(t, http.StatusNoContent, revokeByID(env.Svc, payer1, sPending).Code)
+
 	// Join 1 on payer1, then revoked -> rejoin on payer1 blocked by 30d rejoin cooldown.
 	s1 := invitedSeat(t, env.Svc, payer1, holder)
 	require.Equal(t, http.StatusOK, accept(env.Svc, holder, s1).Code)

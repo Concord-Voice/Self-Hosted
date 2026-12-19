@@ -16,18 +16,17 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
-func getMe(h *subscriptions.Handler, userID uuid.UUID) subscriptions.StatusDTO {
+func getMe(t *testing.T, h *subscriptions.Handler, userID uuid.UUID) subscriptions.StatusDTO {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/subscriptions/me", nil)
 	c.Set("user_id", userID.String())
 	h.GetMe(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	var dto subscriptions.StatusDTO
-	if w.Code != http.StatusOK {
-		return dto
-	}
-	_ = json.Unmarshal(w.Body.Bytes(), &dto)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &dto))
 	return dto
 }
 
@@ -63,19 +62,19 @@ func TestGetMe_SquadronRosterAndGrace(t *testing.T) {
 		graceUser, graceUntil)
 	require.NoError(t, err)
 
-	payerDTO := getMe(h, payer)
+	payerDTO := getMe(t, h, payer)
 	assert.Len(t, payerDTO.Seats, 2)
 	assert.Equal(t, "active", payerDTO.Seats[0].State)
 	assert.Equal(t, "leaving", payerDTO.Seats[1].State)
 	require.NotNil(t, payerDTO.Seats[1].LeavingAt)
 
-	m2DTO := getMe(h, m2)
+	m2DTO := getMe(t, h, m2)
 	assert.Equal(t, "premium", m2DTO.Tier)
 	require.NotNil(t, m2DTO.Seat)
 	assert.Equal(t, "leaving", m2DTO.Seat.State)
 	require.NotNil(t, m2DTO.Seat.LeavingAt)
 
-	graceDTO := getMe(h, graceUser)
+	graceDTO := getMe(t, h, graceUser)
 	assert.Equal(t, "premium", graceDTO.Tier)
 	assert.Equal(t, "grace", graceDTO.Status)
 	assert.Equal(t, "grace", graceDTO.Source)
