@@ -28,6 +28,14 @@ const premiumEntitlement: MediaEntitlement = {
   cameraMaxBitrateBps: 6_000_000,
   screenMaxBitrateBps: 10_000_000,
 };
+const freeEntitlement: MediaEntitlement = {
+  tier: 'free',
+  allowedAudioTiers: ['minimum', 'low', 'moderate', 'standard'],
+  minPtimeMs: 20,
+  maxManualBitrateBps: 5_000_000,
+  cameraMaxBitrateBps: 2_500_000,
+  screenMaxBitrateBps: 5_000_000,
+};
 function deferred<T>() {
   let resolve: (value: T) => void = () => { throw new Error('uninitialized deferred'); };
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -239,6 +247,80 @@ describe('exact terminal generation across native transport awaits', () => {
     expect(capCalls).toHaveLength(2);
     expect(capCalls[1]).toBeGreaterThan(capCalls[0]);
     expect(f.manager.getParticipant(roomId, userId)?.sendTransport).toBe(transport);
+    await f.owners.terminate(f.owner);
+  });
+
+  it('does not reapply a cap after its transport closes during the native write', async () => {
+    const f = await nativeFixture();
+    const firstCap = deferred<void>();
+    const entered = deferred<void>();
+    const transport = createMockTransport({ id: 'closed-before-reapply' });
+    transport.setMaxIncomingBitrate.mockImplementationOnce(() => {
+      entered.resolve();
+      return firstCap.promise;
+    });
+    f.router.createWebRtcTransport.mockResolvedValue(transport);
+
+    const creating = f.manager.createTransport(roomId, userId, 'send');
+    await entered.promise;
+    await expect(
+      f.manager.updateParticipantEntitlement(roomId, userId, premiumEntitlement)
+    ).resolves.toBe(true);
+    transport.closed = true;
+    firstCap.resolve();
+
+    await expect(creating).rejects.toThrow('Transport closed during creation');
+    expect(transport.setMaxIncomingBitrate).toHaveBeenCalledOnce();
+    expect(transport.close).not.toHaveBeenCalled();
+    expect(f.manager.getParticipant(roomId, userId)?.sendTransport).toBeNull();
+    await f.owners.terminate(f.owner);
+  });
+
+  it('bounds cap reapplication churn and discards the uncommitted transport once', async () => {
+    const f = await nativeFixture();
+    const firstCap = deferred<void>();
+    const secondCap = deferred<void>();
+    const thirdCap = deferred<void>();
+    const firstEntered = deferred<void>();
+    const secondEntered = deferred<void>();
+    const thirdEntered = deferred<void>();
+    const transport = createMockTransport({ id: 'cap-churn' });
+    transport.setMaxIncomingBitrate
+      .mockImplementationOnce(() => {
+        firstEntered.resolve();
+        return firstCap.promise;
+      })
+      .mockImplementationOnce(() => {
+        secondEntered.resolve();
+        return secondCap.promise;
+      })
+      .mockImplementationOnce(() => {
+        thirdEntered.resolve();
+        return thirdCap.promise;
+      });
+    f.router.createWebRtcTransport.mockResolvedValue(transport);
+
+    const creating = f.manager.createTransport(roomId, userId, 'send');
+    await firstEntered.promise;
+    await expect(
+      f.manager.updateParticipantEntitlement(roomId, userId, premiumEntitlement)
+    ).resolves.toBe(true);
+    firstCap.resolve();
+    await secondEntered.promise;
+    await expect(
+      f.manager.updateParticipantEntitlement(roomId, userId, freeEntitlement)
+    ).resolves.toBe(true);
+    secondCap.resolve();
+    await thirdEntered.promise;
+    await expect(
+      f.manager.updateParticipantEntitlement(roomId, userId, premiumEntitlement)
+    ).resolves.toBe(true);
+    thirdCap.resolve();
+
+    await expect(creating).rejects.toThrow('Transport bitrate cap changed repeatedly during creation');
+    expect(transport.setMaxIncomingBitrate).toHaveBeenCalledTimes(3);
+    expect(transport.close).toHaveBeenCalledOnce();
+    expect(f.manager.getParticipant(roomId, userId)?.sendTransport).toBeNull();
     await f.owners.terminate(f.owner);
   });
 
