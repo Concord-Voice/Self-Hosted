@@ -428,15 +428,17 @@ func (s *Service) preflightBoostSlotAssign(ctx context.Context, c *gin.Context, 
 	return slot, true
 }
 
+const boostSlotLogPrefix = "billing: boost slot "
+
 func (s *Service) lockBoostSlotPreludeTx(
 	ctx context.Context, c *gin.Context, tx *sql.Tx, slot boostSlotRow, userID uuid.UUID, op string,
 ) (uuid.NullUUID, bool) {
 	if _, err := tx.ExecContext(ctx, seatAdvisoryLockSQL, slot.stripeSubID); err != nil {
-		s.failBoostSlot(c, "billing: boost slot "+op+"advisory lock failed", userID, err)
+		s.failBoostSlot(c, boostSlotLogPrefix+op+"advisory lock failed", userID, err)
 		return uuid.NullUUID{}, false
 	}
 	if _, err := lockUsersAsc(ctx, tx, []uuid.UUID{userID}); err != nil {
-		s.failBoostSlot(c, "billing: boost slot "+op+"lock user failed", userID, err)
+		s.failBoostSlot(c, boostSlotLogPrefix+op+"lock user failed", userID, err)
 		return uuid.NullUUID{}, false
 	}
 	var lockedAssigned uuid.NullUUID
@@ -446,7 +448,7 @@ func (s *Service) lockBoostSlotPreludeTx(
 			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
 			return uuid.NullUUID{}, false
 		}
-		s.failBoostSlot(c, "billing: boost slot "+op+"read assigned failed", userID, err)
+		s.failBoostSlot(c, boostSlotLogPrefix+op+"read assigned failed", userID, err)
 		return uuid.NullUUID{}, false
 	}
 	return lockedAssigned, true
