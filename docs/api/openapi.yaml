@@ -3090,7 +3090,9 @@ paths:
       description: 'Create a channel in a server. Requires owner or admin role.
 
         All channels are E2EE and require a non-empty `wrapped_keys` map from user IDs
-        to wrapped CSKs.
+        to wrapped CSKs, and a `wrapped_key_versions` map naming exactly the same recipients
+        with the public-key version each CSK was wrapped against. A recipient whose key changed
+        since is skipped and queued for a re-wrap.
         `wrapped_keys` and `wrapped_key_versions` each accept at most 500 entries. Clients
         creating a larger channel must include the caller in this initial batch, then distribute
         subsequent batches of at most 500 eligible viewers through `POST /channels/{id}/keys` at
@@ -3127,19 +3129,29 @@ paths:
                     - $ref: '#/components/schemas/Channel'
         '400':
           description: Invalid request body, including a missing or empty `wrapped_keys` map. If either
-            wrapped-key map exceeds 500 entries, the error is `Too many wrapped keys`.
+            wrapped-key map exceeds 500 entries, the error is `Too many wrapped keys`; a `wrapped_key_versions` map that does not name exactly the
+            `wrapped_keys` recipients at version 1 or higher returns `wrapped_key_versions_invalid`
+            with a `reason` (`WrappedKeyVersionsError`); two spellings of one recipient inside one map
+            return `Duplicate wrapped-key recipient`. The map
+            check reads only the body and runs before the permission checks.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/WrappedKeyVersionsError'
               example:
                 error: Too many wrapped keys
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions (`Error`), or a Desktop client (no `X-Concord-Client-Platform`) whose
+            `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
+            gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/AttestationError'
         '409':
           description: Server membership changed during creation, the server channel limit was reached,
             the eligible key recipients exceeded 500, or the creator did not provide a current epoch-1 key
@@ -3540,8 +3552,11 @@ paths:
         CSK), and every batch or later rewrap for that epoch must present the same fingerprint.
         `Manage Crypto Rotation` is required only to initiate the rotation.
 
-        First-response-wins on duplicates. `wrapped_keys` and `wrapped_key_versions`
-        each accept at most 500 entries. The request body must not exceed 512 KiB.
+        First-response-wins on duplicates. `wrapped_key_versions` is required and must name
+        exactly the `wrapped_keys` recipients; a recipient whose public key changed since is
+        skipped, queued for a re-wrap and counted in `skipped_stale`. `wrapped_keys` and
+        `wrapped_key_versions` each accept at most 500 entries. The request body must not exceed
+        512 KiB.
 
         Rate limit: 10 requests per minute.
 
@@ -3576,11 +3591,16 @@ paths:
           description: Invalid channel UUID or request body. An invalid path identifier returns `Invalid
             channel ID`; if either wrapped-key map exceeds 500 entries, the error is `Too many wrapped
             keys`; a rotation batch with no eligible recipient returns `No eligible recipients supplied
-            for channel-key distribution`.
+            for channel-key distribution`; a `wrapped_key_versions` map that does not name exactly the
+            `wrapped_keys` recipients at version 1 or higher returns `wrapped_key_versions_invalid`
+            with a `reason` (`WrappedKeyVersionsError`); two spellings of one recipient inside one map
+            return `Duplicate wrapped-key recipient`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/WrappedKeyVersionsError'
               example:
                 error: Too many wrapped keys
         '413':
@@ -3592,11 +3612,16 @@ paths:
               example:
                 error: Request body too large
         '403':
-          description: Caller lacks a channel key or channel access, or an active initial distribution is restricted to its creator and marker epoch.
+          description: Caller lacks a channel key or channel access, or an active initial distribution
+            is restricted to its creator and marker epoch (`Error`); or a Desktop client (no `X-Concord-Client-Platform`) whose
+            `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
+            gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/AttestationError'
         '409':
           description: The active initial-distribution marker has no eligible creator, a requested successor epoch has not been issued, a rotation batch omitted or mismatched the established key fingerprint, or the requested epoch has been revoked.
           content:
@@ -5062,6 +5087,87 @@ paths:
           description: Internal contract or persistence invariant failure. Empty body; no success proof.
         '503':
           description: Dependency unavailable or commit outcome unknown. Empty body; no success proof.
+  /internal/voice/entitlements/resolve:
+    post:
+      tags:
+      - Voice
+      summary: Resolve fresh user and channel voice entitlements
+      operationId: resolveVoiceEntitlements
+      description: >-
+        Internal HMAC-authenticated endpoint used by the media plane to resolve committed user tier, monotonic entitlement_version, base media entitlements, and per-channel audio uplift entitlements directly from PostgreSQL (bypassing the Redis user-tier cache).
+      parameters:
+      - name: X-Concord-Voice-Entitlements-Timestamp
+        in: header
+        required: true
+        description: Unix seconds within the verifier proof window.
+        schema:
+          type: string
+      - name: X-Concord-Voice-Entitlements-Proof
+        in: header
+        required: true
+        description: Domain-separated HMAC-SHA256 proof (`concord/voice-entitlements-resolve/v1`) over prepended proof version `v1`, Unix-second timestamp (`±30s` skew window), method, URI, node boot ID, and body SHA-256.
+        schema:
+          type: string
+      - name: X-Concord-Voice-Enforcement-Node-Boot-ID
+        in: header
+        required: true
+        description: Canonical UUID of the calling media-plane boot instance.
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - user_id
+              properties:
+                user_id:
+                  type: string
+                  format: uuid
+                channel_ids:
+                  type: array
+                  maxItems: 16
+                  items:
+                    type: string
+                    format: uuid
+      responses:
+        '200':
+          description: Resolved fresh user and channel voice entitlements.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - user_tier
+                - entitlement_version
+                - base_entitlements
+                - channel_entitlements
+                properties:
+                  user_tier:
+                    type: string
+                  entitlement_version:
+                    type: string
+                    pattern: '^[0-9]+$'
+                  base_entitlements:
+                    $ref: '#/components/schemas/MediaEntitlements'
+                  channel_entitlements:
+                    type: object
+                    additionalProperties:
+                      $ref: '#/components/schemas/MediaEntitlements'
+        '400':
+          description: Malformed request body, unknown field, invalid UUID, or too many channel_ids.
+        '401':
+          description: Missing, expired, or invalid service HMAC proof or boot ID.
+        '404':
+          description: User not found.
+        '413':
+          description: Request body exceeds 4096 bytes.
+        '503':
+          description: Database unavailable.
   /internal/voice/enforcement-sessions/release:
     post:
       tags:
@@ -5414,6 +5520,7 @@ paths:
                     - expirationPinnedPolicySupported
                     - mfaEnforcedDangerousActions
                     - serverTagsSupported
+                    - vanityInvitesSupported
                     properties:
                       voiceTiersSupported:
                         type: boolean
@@ -5474,6 +5581,11 @@ paths:
                         description: >-
                           Whether this server supports Mach 2+ server tags (#2477). Always true on
                           this build and never omitted.
+                      vanityInvitesSupported:
+                        type: boolean
+                        description: >-
+                          Whether this server supports Mach 2+ custom vanity invite links. Always true
+                          on this build and never omitted.
                       activityHistorySupported:
                         type: boolean
                         description: >-
@@ -6807,8 +6919,11 @@ paths:
         conversation that already has an epoch — the caller must also hold the current epoch,
         wrapped_keys must cover every participant, and every wrapped_key_versions entry must still
         match that participant''s identity key (a mismatch refuses the whole batch rather than
-        committing a successor that strands them). The first distribution (key_version 1 on a
-        conversation with no key) carries neither requirement and revokes nothing. On a group
+        committing a successor that strands them). On every request wrapped_key_versions is
+        required and must name exactly the wrapped_keys recipients at version 1 or higher; a map
+        that does not is refused with 400 before the rotation budget is reserved. The first distribution (key_version 1 on a
+        conversation with no key) carries neither the current-epoch holder requirement nor the
+        every-participant coverage requirement, and revokes nothing. On a group
         conversation only the creator or an admin-role participant may rotate. key_fingerprint is
         accepted and ignored for DM contexts.
 
@@ -6838,10 +6953,12 @@ paths:
               type: object
               required:
               - wrapped_keys
+              - wrapped_key_versions
               - key_version
               properties:
                 wrapped_keys:
                   type: object
+                  maxProperties: 10
                   description: Successor key wrapped for every participant, keyed by user id (RSA-OAEP, base64).
                   additionalProperties:
                     type: string
@@ -6854,9 +6971,16 @@ paths:
                   description: base64 SHA-256 of the raw successor key.
                 wrapped_key_versions:
                   type: object
-                  description: Each recipient's identity-key version the wrap was made against (#2420 freshness guard).
+                  minProperties: 1
+                  maxProperties: 10
+                  description: Required. Map of user_id → the recipient public-key version the CSK was wrapped against.
+                    It must name exactly the `wrapped_keys` recipients, compared on canonical UUID spelling,
+                    each at version 1 or higher; otherwise the request is refused with 400
+                    `wrapped_key_versions_invalid` before anything is written. A value that is not a JSON
+                    integer is refused with the generic `Invalid request body`.
                   additionalProperties:
                     type: integer
+                    minimum: 1
       responses:
         '200':
           description: Key rotated; every participant holds the new epoch
@@ -6871,17 +6995,28 @@ paths:
                   new_key_version:
                     type: integer
         '400':
-          description: Invalid conversation ID, invalid or missing body, or a batch that does not cover every participant (`missing` counts them)
+          description: Invalid conversation ID, invalid or missing body, or a batch that does not cover
+            every participant (`missing` counts them); a `wrapped_key_versions` map that does not name exactly the
+            `wrapped_keys` recipients at version 1 or higher returns `wrapped_key_versions_invalid`
+            with a `reason` (`WrappedKeyVersionsError`); two spellings of one recipient inside one map
+            return `Duplicate wrapped-key recipient`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/WrappedKeyVersionsError'
         '403':
-          description: The caller does not hold the current epoch, or is a group member without creator or admin authority
+          description: The caller does not hold the current epoch, or is a group member without creator
+            or admin authority (`Error`); or a Desktop client (no `X-Concord-Client-Platform`) whose
+            `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
+            gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/AttestationError'
         '404':
           description: Conversation not found, or the caller is not a participant
           content:
@@ -7856,7 +7991,9 @@ paths:
         512 KiB request body. DM contexts accept at most 10 entries in each map and
         a 16 KiB request body. For an issued channel rotation, the client must provide
         the same `key_fingerprint` (base64 SHA-256 of its CSK) on every batch or later
-        rewrap; DM contexts ignore this field.
+        rewrap; DM contexts ignore this field. `wrapped_key_versions` is required on both
+        context types and must name exactly the `wrapped_keys` recipients; a map that does
+        not is refused with 400 before any rotation budget is reserved.
 
         Rate limit: 10 requests per minute per user. A DM context additionally
         carries 40 requests per minute per conversation, so several participants
@@ -7891,6 +8028,7 @@ paths:
               type: object
               required:
               - wrapped_keys
+              - wrapped_key_versions
               properties:
                 wrapped_keys:
                   type: object
@@ -7902,11 +8040,17 @@ paths:
                     for channels and 10 for DMs
                 wrapped_key_versions:
                   type: object
+                  minProperties: 1
                   maxProperties: 500
                   additionalProperties:
                     type: integer
-                  description: Map of user_id → recipient public-key version; limited to 500 entries
-                    for channels and 10 for DMs
+                    minimum: 1
+                  description: Required. Map of user_id → the recipient public-key version the CSK was wrapped against.
+                    It must name exactly the `wrapped_keys` recipients, compared on canonical UUID spelling,
+                    each at version 1 or higher; otherwise the request is refused with 400
+                    `wrapped_key_versions_invalid` before anything is written. A value that is not a JSON
+                    integer is refused with the generic `Invalid request body`. Limited to 500 entries
+                    for channels and 10 for DMs.
                 key_version:
                   type: integer
                   nullable: true
@@ -7929,13 +8073,29 @@ paths:
           description: Invalid context UUID or request body. An invalid path identifier returns `Invalid
             context ID`; if either wrapped-key map exceeds the context limit, the error is `Too many
             wrapped keys`; a channel rotation batch with no eligible recipient returns `No eligible
-            recipients supplied for channel-key distribution`.
+            recipients supplied for channel-key distribution`; a `wrapped_key_versions` map that does not name exactly the
+            `wrapped_keys` recipients at version 1 or higher returns `wrapped_key_versions_invalid`
+            with a `reason` (`WrappedKeyVersionsError`); two spellings of one recipient inside one map
+            return `Duplicate wrapped-key recipient`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/WrappedKeyVersionsError'
               example:
                 error: Too many wrapped keys
+        '403':
+          description: On a channel context, the caller lacks the channel key or an active initial
+            distribution is restricted to its creator (`Error`); on either context, a Desktop client (no `X-Concord-Client-Platform`) whose
+            `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
+            gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/AttestationError'
         '413':
           description: Request body exceeds 512 KiB for a channel context or 16 KiB for a DM context
           content:
@@ -8431,7 +8591,7 @@ paths:
         subscription and pushes `entitlements_changed` so the client updates live.
 
 
-        Code credit (#2033 D1): when the user''s Stripe subscription is live and
+        Code credit: when the user''s Stripe subscription is live and
         renewing, a `premium:subscription` code becomes Stripe customer-balance credit
         spent on the next renewals instead. A code for the subscribed plan is priced
         at the renewal amount; a code for another plan (`grant_params.plan`) becomes
@@ -8507,7 +8667,7 @@ paths:
             is `credit_confirmation_required`: the code names another plan than the
             user''s live subscription and would become face-value credit. Nothing was
             redeemed; retry with `confirm_credit: true` to accept the quote. Or
-            `error` is `seat_member` (#2470): a premium code was redeemed by a user
+            `error` is `seat_member`: a premium code was redeemed by a user
             whose access comes from an active Wing seat and who has no live Stripe
             subscription of their own. Nothing was redeemed; the code stays usable.'
           content:
@@ -8544,6 +8704,12 @@ paths:
                         enum:
                         - supersonic
                         - wing
+                        - hypersonic_mach1
+                        - hypersonic_mach2
+                        - hypersonic_mach3
+                        - wing_mach1
+                        - wing_mach2
+                        - wing_mach3
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
@@ -8562,6 +8728,351 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /directory/servers:
+    get:
+      tags:
+      - Directory
+      summary: Search the Airspace public server directory
+      description: 'Search and filter listed servers in the non-curated Airspace public
+        directory (#719). Results are ordered strictly deterministically (`newest`,
+        `name_asc`, or `members_desc`) with zero curated, recommended, or boost-weighted
+        ranking. NSFW listings (`effective_nsfw=true`) are gated fail-closed on
+        `age.CanAccessNSFW` (18+ verified and `nsfw_access_enabled=true`).
+
+
+        Rate limit: 60 requests per minute (per user).
+
+        '
+      operationId: searchDirectoryServers
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: q
+        in: query
+        schema:
+          type: string
+        description: Full-text prefix query matched against server name, description, tags, and keywords.
+      - name: tags
+        in: query
+        schema:
+          type: string
+        description: Comma-separated topic tag slugs (match-all).
+      - name: language
+        in: query
+        schema:
+          type: string
+        description: ISO 639-1 primary language code or `multi`.
+      - name: adults_only
+        in: query
+        schema:
+          type: boolean
+      - name: nsfw
+        in: query
+        schema:
+          type: string
+          enum:
+          - exclude
+          - include
+          - only
+          default: exclude
+        description: NSFW filter mode. Requests for `include` or `only` fail closed when the caller lacks NSFW access.
+      - name: has_tag
+        in: query
+        schema:
+          type: boolean
+        description: Filter by active Mach 2+ server tag presence.
+      - name: server_tag
+        in: query
+        schema:
+          type: string
+          maxLength: 16
+        description: Case-insensitive prefix match against active Mach 2+ server tags.
+      - name: sort
+        in: query
+        schema:
+          type: string
+          enum:
+          - newest
+          - name_asc
+          - members_desc
+          default: newest
+      - name: cursor
+        in: query
+        schema:
+          type: string
+        description: Opaque base64url keyset pagination cursor.
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 24
+      responses:
+        '200':
+          description: Matching directory listings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PublicServerListing'
+                  next_cursor:
+                    type: string
+                    nullable: true
+        '400':
+          description: Invalid query parameter or cursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /servers/{id}/directory:
+    get:
+      tags:
+      - Directory
+      summary: Get server directory configuration
+      description: 'Read Airspace directory listing configuration for a server. Requires
+        `manage_server` permission.
+
+
+        Rate limit: 30 requests per minute (per user).
+
+        '
+      operationId: getServerDirectory
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Server directory configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  directory:
+                    $ref: '#/components/schemas/ServerDirectoryConfig'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      tags:
+      - Directory
+      summary: Update server directory listing
+      description: 'Create or update a server''s Airspace directory listing and sync
+        its permanent system-owned directory invite. Requires `manage_server` permission
+        and inline MFA confirmation when MFA enforcement is enabled on the server.
+
+
+        Refuses `is_listed: true` if the server is TOS-delisted (`403 directory_delisted`)
+        and refuses clearing `is_nsfw` while 1/3 or more top-level channels are NSFW
+        (`409 auto_nsfw_locked`).
+
+
+        Rate limit: 10 requests per minute (per user).
+
+        '
+      operationId: upsertServerDirectory
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertDirectoryRequest'
+      responses:
+        '200':
+          description: Updated directory configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  directory:
+                    $ref: '#/components/schemas/ServerDirectoryConfig'
+        '400':
+          description: Validation error (including `directory_listing_disallowed` and `directory_listing_reserved` content-filter rejections)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions or server delisted (`directory_delisted`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Auto-NSFW locked (`auto_nsfw_locked`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags:
+      - Directory
+      summary: Unlist server from Airspace directory
+      description: 'Unlist a server from the Airspace directory and immediately revoke
+        its active permanent directory invite. Requires `manage_server` permission.
+
+
+        Rate limit: 10 requests per minute (per user).
+
+        '
+      operationId: deleteServerDirectory
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Server unlisted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /servers/{id}/directory/rotate-invite:
+    post:
+      tags:
+      - Directory
+      summary: Rotate permanent directory invite code
+      description: 'Revoke the current permanent directory invite and mint a fresh
+        system-owned permanent code. Requires `manage_server` permission and an
+        active listing (`409 not_listed` otherwise).
+
+
+        Rate limit: 5 requests per minute (per user).
+
+        '
+      operationId: rotateDirectoryInvite
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
+      responses:
+        '200':
+          description: New permanent directory invite code
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invite_code:
+                    type: string
+        '409':
+          description: Server is not currently listed (`not_listed`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /admin/directory/servers/{id}/delist:
+    post:
+      tags:
+      - Directory
+      summary: Delist a server from Airspace (admin)
+      description: 'Reactive TOS/abuse delisting. Sets `is_listed=false`, records
+        `delisted_at` and `delisted_reason`, revokes active directory invites, and
+        writes an append-only `admin_audit_log` row. Gated by `X-Admin-Token`
+        (`DIRECTORY_ADMIN_TOKEN`).
+
+
+        Rate limit: 30 requests per minute (per user, fail-closed).
+
+        '
+      operationId: adminDelistDirectoryServer
+      security:
+      - BearerAuth: []
+        AdminTokenAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - reason
+              properties:
+                reason:
+                  type: string
+                  minLength: 3
+                  maxLength: 500
+      responses:
+        '200':
+          description: Server delisted
+        '403':
+          description: Invalid admin token
+        '404':
+          description: Server not found
+        '503':
+          description: Directory moderation disabled (`DIRECTORY_ADMIN_TOKEN` unset)
+  /admin/directory/servers/{id}/reinstate:
+    post:
+      tags:
+      - Directory
+      summary: Reinstate a delisted server in Airspace (admin)
+      description: 'Clears `delisted_at` and `delisted_reason` (leaving `is_listed=false`
+        until the server admin opts back in) and writes an append-only `admin_audit_log`
+        row. Gated by `X-Admin-Token` (`DIRECTORY_ADMIN_TOKEN`).
+
+
+        Rate limit: 30 requests per minute (per user, fail-closed).
+
+        '
+      operationId: adminReinstateDirectoryServer
+      security:
+      - BearerAuth: []
+        AdminTokenAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+                  maxLength: 500
+      responses:
+        '200':
+          description: Server reinstated
+        '403':
+          description: Invalid admin token
+        '404':
+          description: Server not found
+        '503':
+          description: Directory moderation disabled (`DIRECTORY_ADMIN_TOKEN` unset)
   /admin/redemption/codes:
     post:
       tags:
@@ -9232,8 +9743,8 @@ paths:
     post:
       tags:
       - Invites
-      summary: Join a server via invite code
-      description: 'Join a server using an 8-character invite code.
+      summary: Join a server via invite code or vanity slug
+      description: 'Join a server using an 8-character invite code or a 3-32 character custom vanity slug.
 
         Creates a pending key request for each channel the joiner can view, and sends one
         `key_needed` per channel, naming only that channel, to that channel''s viewers.
@@ -9254,8 +9765,9 @@ paths:
               properties:
                 code:
                   type: string
-                  minLength: 1
-                  description: 8-character invite code
+                  minLength: 3
+                  maxLength: 32
+                  description: 8-character invite code or 3-32 character custom vanity slug
       responses:
         '200':
           description: Joined server
@@ -9275,6 +9787,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '404':
+          description: Invite code or active vanity slug not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: Already a member
           content:
@@ -9286,7 +9804,7 @@ paths:
       tags:
       - Invites
       summary: Preview an invite
-      description: 'Get server info for an invite code without joining.
+      description: 'Get server info for an invite code or vanity slug without joining.
 
         Rate limit: 30 requests per minute.
 
@@ -9358,10 +9876,10 @@ paths:
         required: true
         schema:
           type: string
-          minLength: 8
-          maxLength: 8
-          pattern: ^[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}$
-        description: 8-character invite code
+          minLength: 3
+          maxLength: 32
+          pattern: ^(?:[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}|[A-Za-z0-9](?:[A-Za-z0-9-]{1,30}[A-Za-z0-9]))$
+        description: 8-character invite code or 3-32 character custom vanity slug
       responses:
         '200':
           description: Invite icon image stream or anonymous fallback SVG
@@ -9410,10 +9928,10 @@ paths:
         required: true
         schema:
           type: string
-          minLength: 8
-          maxLength: 8
-          pattern: ^[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}$
-        description: 8-character invite code
+          minLength: 3
+          maxLength: 32
+          pattern: ^(?:[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789]{8}|[A-Za-z0-9](?:[A-Za-z0-9-]{1,30}[A-Za-z0-9]))$
+        description: 8-character invite code or 3-32 character custom vanity slug
       responses:
         '200':
           description: Public invite preview
@@ -14596,6 +15114,11 @@ paths:
                   - overrides.category_upsert
                   - servers.billing_checkout
                   - servers.billing_cancel
+                  - servers.vanity_invite_set
+                  - servers.vanity_invite_delete
+                  - servers.directory_update
+                  - servers.directory_delete
+                  - servers.directory_rotate_invite
       responses:
         '200':
           description: WebAuthn assertion options (CredentialAssertion)
@@ -15455,7 +15978,9 @@ paths:
             or banner that is over the size limit, is not a base64 URL declaring PNG, JPEG, GIF or
             WebP, or whose bytes are not one of those formats (#3856), or an invalid `server_tag`
             (`code`: `invalid_server_tag`, `invalid_server_tag_text`, `server_tag_reserved`,
-            `invalid_server_tag_icon`, or `invalid_server_tag_color`). Animation is detected from
+            `invalid_server_tag_icon`, or `invalid_server_tag_color`), or a listed server rename / tag
+            that violates Airspace directory content filtering (`directory_listing_disallowed` or
+            `directory_listing_reserved`). Animation is detected from
             the decoded bytes, not the declared MIME type, and an image the server cannot classify
             is refused.
           content:
@@ -15641,8 +16166,8 @@ paths:
         The entitlement set (`GET /entitlements`) carries only the resolved tier;
         this read adds the grant''s status, source (`code` | `stripe` | `seat`), and optional
         period end. Server-authoritative from the JWT user_id
-        — never client-supplied. `seat` and `invites` (#2470) describe the
-        caller''s Wing seat side; they carry user ids only.
+        — never client-supplied. `seat`, `invites`, and `boost_slot` describe the
+        caller''s Wing seat and bundled server-boost slot; they carry user and server ids only.
 
 
         When the user has no live subscription row the free-default shape is returned
@@ -15679,7 +16204,7 @@ paths:
       tags:
       - Platform
       summary: Receive a Stripe webhook event
-      description: 'Stripe-to-Concord webhook (#2033). Registered only when Stripe
+      description: 'Stripe-to-Concord webhook. Registered only when Stripe
         keys are configured on a non-self-hosted instance; otherwise the route does
         not exist (404). Not called by clients.
 
@@ -15753,7 +16278,7 @@ paths:
       - Platform
       summary: Create a Stripe Customer Portal session
       description: 'Returns a one-time Stripe Customer Portal URL for the authenticated
-        user''s billing account (#2033). Registered only when Stripe keys are configured
+        user''s billing account. Registered only when Stripe keys are configured
         on a non-self-hosted instance; otherwise the route does not exist (404). Requires
         a verified email. Not gated by purchase mode, so an existing subscriber can
         always manage billing.
@@ -16228,11 +16753,12 @@ paths:
       tags:
       - Platform
       summary: List the sellable subscription plans
-      description: 'Returns the four sellable plans (Supersonic and Wing, monthly
-        and yearly) with their Stripe prices, and whether the caller may buy one now
-        (#2033). Registered only when Stripe keys are configured on a non-self-hosted
-        instance; otherwise the route does not exist (404). Pending users (email not
-        yet verified) may call it.
+      description: 'Returns the sixteen sellable personal and bundled plans
+        (Supersonic, Wing, Hypersonic, and Wing+Mach, monthly and yearly) with
+        their Stripe prices, and whether the caller may buy one now. Registered
+        only when Stripe keys are configured on a non-self-hosted instance;
+        otherwise the route does not exist (404). Pending users (email not yet
+        verified) may call it.
 
 
         `purchase_available` follows `BILLING_PURCHASE_MODE`: false when the mode is
@@ -16244,7 +16770,7 @@ paths:
 
 
         The catalog is read from Stripe and cached for 60 seconds. It is never
-        partial: if any of the four prices is missing, archived or does not match,
+        partial: if any of the sixteen prices is missing, archived or does not match,
         the answer is 503 `catalog_unavailable`. The response is `Cache-Control: no-store`.
 
 
@@ -16278,16 +16804,22 @@ paths:
                         description: When founders pricing ends. Present only while active.
                   plans:
                     type: array
-                    minItems: 4
-                    maxItems: 4
-                    description: Supersonic monthly, Supersonic yearly, Wing monthly, Wing yearly, in that order
+                    description: Sellable subscription plans (Supersonic, Wing, Hypersonic, and Wing+Mach)
                     items:
                       type: object
-                      required: [plan, interval, currency, unit_amount]
+                      required: [plan, interval, currency, unit_amount, seat_capacity, trial_days]
                       properties:
                         plan:
                           type: string
-                          enum: [supersonic, wing]
+                          enum:
+                            - supersonic
+                            - wing
+                            - hypersonic_mach1
+                            - hypersonic_mach2
+                            - hypersonic_mach3
+                            - wing_mach1
+                            - wing_mach2
+                            - wing_mach3
                         interval:
                           type: string
                           enum: [month, year]
@@ -16302,6 +16834,16 @@ paths:
                           type: integer
                           format: int64
                           description: Founders price per interval in cents, rounded down. Present only while founders pricing is active.
+                        seat_capacity:
+                          type: integer
+                          description: Total included account seats for seat-bearing plans (1 for Wing/Wing+Mach)
+                        included_mach_tier:
+                          type: string
+                          enum: [mach1, mach2, mach3]
+                          description: Included server boost tier for bundled plans
+                        trial_days:
+                          type: integer
+                          description: Free trial length in days (30 for Supersonic, 0 for Wing and bundled plans)
         '401':
           description: Missing or invalid bearer token
           content:
@@ -16321,8 +16863,8 @@ paths:
       tags:
       - Platform
       summary: Start a Stripe Checkout for a plan
-      description: 'Returns a Stripe Checkout URL for the chosen plan and interval
-        (#2033). Registered only when Stripe keys are configured on a non-self-hosted
+      description: 'Returns a Stripe Checkout URL for the chosen plan and interval.
+        Registered only when Stripe keys are configured on a non-self-hosted
         instance; otherwise the route does not exist (404). Requires a verified email.
 
 
@@ -16332,11 +16874,12 @@ paths:
         caller''s Stripe Customer (created on first use, with no email or name), the
         founders discount while founders pricing runs, card as the only payment
         method, a 35-minute expiry, and fixed return URLs. A card is collected
-        up front. An account with no historical Stripe subscription gets a
-        30-day trial; at its end the chosen plan is charged unless canceled.
-        Accounts with an earlier canceled or expired Stripe subscription are
-        charged without another trial. Any open Checkout of the caller is
-        expired first.
+        up front. For the `supersonic` plan, an account with no historical Stripe
+        subscription gets a 30-day trial; at its end the chosen plan is charged
+        unless canceled. Wing and bundled plans (`wing`, `hypersonic_mach*`,
+        `wing_mach*`) have 0 trial days and bill immediately. Accounts with an
+        earlier canceled or expired Stripe subscription are charged without another
+        trial. Any open Checkout of the caller is expired first.
 
 
         Rate limit: 5 requests per 10 minutes.
@@ -16355,7 +16898,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -16395,7 +16938,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`manage_existing`: the caller already has a live Stripe subscription; manage it in the Portal. `seat_member` (#2470): the caller holds an active Wing seat; they leave the Wing before buying their own plan. `invoice_due`: an ended subscription left an invoice open; the caller pays it before a new subscription starts. The body names the oldest open invoice. `invoice_url` is present only when the hosted invoice URL is https on invoice.stripe.com. Uncollectible invoices do not block.'
+          description: '`manage_existing`: the caller already has a live Stripe subscription; manage it in the Portal. `seat_member`: the caller holds an active Wing seat; they leave the Wing before buying their own plan. `invoice_due`: an ended subscription left an invoice open; the caller pays it before a new subscription starts. The body names the oldest open invoice. `invoice_url` is present only when the hosted invoice URL is https on invoice.stripe.com. Uncollectible invoices do not block.'
           content:
             application/json:
               schema:
@@ -16423,9 +16966,12 @@ paths:
       description: >-
         Upgrades and monthly-to-yearly changes take effect now with Stripe proration;
         downgrades and yearly-to-monthly changes wait until the paid period ends.
-        Supersonic yearly to Wing monthly upgrades to Wing yearly now, then books
-        Wing monthly. Wing monthly to Supersonic yearly waits entirely. A booked
-        change must be withdrawn with Keep current plan before another change.
+        Changes across Supersonic, Wing, Hypersonic, and Wing+Mach plans compare
+        monthly-equivalent price so a yearly-to-monthly switch to a higher-tier plan
+        upgrades to the target yearly plan now and schedules the monthly interval for
+        renewal, while a monthly-to-yearly switch to a lower-tier plan waits until the
+        paid period ends. A booked change must be withdrawn with Keep current plan
+        before another change.
         Immediate changes require a fresh USD invoice preview amount and
         proration timestamp. Scheduled changes also require the previewed
         period end, so confirmation cannot silently move to a later renewal.
@@ -16444,7 +16990,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -16536,7 +17082,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -16662,7 +17208,7 @@ paths:
       - Platform
       summary: Invite a friend to the caller's Wing seat
       description: 'Invites one accepted friend to the +1 seat of the caller''s live
-        Wing (#2470). The invitee must be an accepted friend with no block either
+        Wing. The invitee must be an accepted friend with no block either
         way. A stale pending invite is expired first. `replace: true` revokes the
         active seat in the same transaction (Change +1). The invite expires after
         7 days; the invitee gets a `subscription_seat_invite` event.
@@ -16759,7 +17305,7 @@ paths:
       tags:
       - Platform
       summary: Remove the caller's +1 or withdraw the pending invite
-      description: 'Ends the open seat of the caller''s live Wing (#2470): revokes an
+      description: 'Ends the open seat of the caller''s live Wing: revokes an
         active seat or withdraws a pending invite. The former holder loses premium
         at once unless another grant covers them. Both sides get
         `subscription_seat_updated`.
@@ -16810,7 +17356,7 @@ paths:
       tags:
       - Platform
       summary: Leave the Wing the caller is a +1 on
-      description: 'Ends the caller''s active seat (#2470). The leave counts toward
+      description: 'Ends the caller''s active seat. The leave counts toward
         the payer''s 30-day cooldown. Both sides get `subscription_seat_updated`.
 
 
@@ -16859,7 +17405,7 @@ paths:
       tags:
       - Platform
       summary: Accept a Wing invite
-      description: 'Accepts an invite addressed to the caller (#2470). Any open
+      description: 'Accepts an invite addressed to the caller. Any open
         Checkout of the caller is expired first. The caller gets premium through
         the seat while the Wing is live.
 
@@ -16947,7 +17493,7 @@ paths:
       tags:
       - Platform
       summary: Decline a Wing invite
-      description: 'Declines an invite addressed to the caller (#2470).
+      description: 'Declines an invite addressed to the caller.
 
 
         Registered only when Stripe keys are configured on a non-self-hosted
@@ -16994,6 +17540,147 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '503':
           description: '`billing_unavailable`: the database failed; nothing changed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /billing/boost-slot/server:
+    put:
+      tags:
+      - Platform
+      summary: Assign or move the caller's included bundle boost slot to a server
+      description: 'Assigns or moves the authenticated user''s live Hypersonic or
+        Wing+Mach included boost slot to a server they belong to. Requires a verified
+        email address. Initial assignment is exempt from cooldown; moving from one
+        server to another enforces a 72-hour reassignment cooldown. Registered only
+        when Stripe keys are configured on a non-self-hosted instance.
+
+
+        Rate limit: 10 requests per hour.
+
+        '
+      operationId: assignBoostSlotServer
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [server_id]
+              properties:
+                server_id:
+                  type: string
+                  format: uuid
+      responses:
+        '200':
+          description: Updated boost slot state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [slot]
+                properties:
+                  slot:
+                    $ref: '#/components/schemas/BoostSlot'
+        '400':
+          description: Invalid request body or server_id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: '`not_server_member` (caller is not a member of the target server) or email not verified'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: '`no_boost_slot` or `server_not_found`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: '`boost_cooldown` (includes `available_at`) or `server_already_boosted`'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  available_at:
+                    type: string
+                    format: date-time
+        '413':
+          description: '`payload_too_large` (1 KiB body cap)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: '`boost_slot_unavailable`: the database failed; nothing changed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags:
+      - Platform
+      summary: Revoke the caller's included bundle boost slot from its server
+      description: 'Detaches the caller''s included bundle boost slot from its
+        currently boosted server, cancels the linked server boost grant, and arms
+        the 72-hour reassignment cooldown. Requires a verified email address.
+
+
+        Rate limit: 10 requests per hour.
+
+        '
+      operationId: revokeBoostSlotServer
+      security:
+      - BearerAuth: []
+      responses:
+        '204':
+          description: Boost slot detached
+        '401':
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Email not verified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: '`no_boost_slot`: caller has no live bundle boost slot'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: '`slot_unassigned`: slot is not currently assigned to a server'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: '`boost_slot_unavailable`: the database failed; nothing changed'
           content:
             application/json:
               schema:
@@ -17541,6 +18228,163 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+  /servers/{id}/vanity-invite:
+    get:
+      tags:
+      - Invites
+      summary: Get server custom vanity invite status
+      description: 'Returns the server custom vanity invite slug and status. Managers receive full grace and cooldown metadata; invite-only members see only an active slug.
+
+        Rate limit: 30 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Vanity invite status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VanityInviteStatus'
+        '400':
+          description: Invalid server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      tags:
+      - Invites
+      summary: Set or update server custom vanity invite slug
+      description: 'Claim or update a Mach 2+ custom vanity invite slug for a server. Subject to 24-hour change cooldown, 7-day holdback on released slugs, and inline MFA confirmation when enabled on the server.
+
+        Rate limit: 5 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - slug
+              properties:
+                slug:
+                  type: string
+                  minLength: 3
+                  maxLength: 32
+                mfa_code:
+                  type: string
+      responses:
+        '200':
+          description: Updated vanity invite status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VanityInviteStatus'
+        '400':
+          description: Invalid, reserved, or disallowed vanity slug
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions, Mach 2 required, or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Custom invite link is not available
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 1 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit or 24-hour change cooldown active
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Lock conflict or step-up budget unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags:
+      - Invites
+      summary: Remove server custom vanity invite slug
+      description: 'Remove the active or in-grace custom vanity invite slug and place it into a 7-day holdback.
+
+        Rate limit: 5 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
+      responses:
+        '200':
+          description: Vanity invite removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VanityInviteStatus'
+        '400':
+          description: Invalid request body or server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit or step-up attempt budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Lock conflict or step-up budget unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /servers/{id}/members:
     get:
       tags:
@@ -22161,6 +23005,10 @@ paths:
         | `server_tier_changed` | `server_id`, `tier`, `previous_tier` | Sent to clients subscribed to the
         server when its Mach subscription tier changes |
 
+        | `subscription_boost_slot_updated` | `slot_id`, `tier`, `assigned_server_id` (optional),
+        `cooldown_until` (optional) | Sent to the subscriber''s connected clients when their bundled
+        server-boost slot changes assignment or cooldown |
+
         | `server_deleted` | `server_id` | Server deleted |
 
         | `server_permissions_changed` | `server_id` | Sent only to the server owner and raw-bit
@@ -22561,7 +23409,7 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     ClientVersionTooOld:
-      description: Client version is missing, malformed, or below the configured compatibility floor, or required client attestation is missing or invalid.
+      description: Client version is missing, malformed, or below the configured compatibility floor, or required client attestation is missing or invalid. On the wrapped-key routes a Desktop client below their built-in floor gets the same response.
       content:
         application/json:
           schema:
@@ -24841,6 +25689,33 @@ components:
           type: string
       required:
       - message
+    VanityInviteStatus:
+      type: object
+      properties:
+        slug:
+          type: string
+          nullable: true
+        active:
+          type: boolean
+        paused_reason:
+          type: string
+          nullable: true
+        grace_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        use_count:
+          type: integer
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+        cooldown_until:
+          type: string
+          format: date-time
+          nullable: true
+        can_manage:
+          type: boolean
     SubscriptionStatus:
       type: object
       description: The current user's live subscription status (#1304). Read-only;
@@ -24894,7 +25769,8 @@ components:
           type: boolean
           description: Advisory eligibility for the first 30-day trial, based on
             all historical Stripe subscription rows. Only the Supersonic plan
-            carries the trial; Wing Checkout bills immediately. Checkout
+            carries the trial; Wing and bundled plans (`hypersonic_mach*`,
+            `wing_mach*`) bill immediately with 0 trial days. Checkout
             rechecks it in Postgres before creating a session.
         stripe:
           $ref: '#/components/schemas/SubscriptionStripe'
@@ -24904,13 +25780,38 @@ components:
           $ref: '#/components/schemas/SubscriptionSeat'
         invites:
           type: array
-          description: Open Wing invites the caller may answer (#2470). Absent
+          description: Open Wing invites the caller may answer. Absent
             when there are none.
           items:
             $ref: '#/components/schemas/SubscriptionSeatInvite'
+        boost_slot:
+          $ref: '#/components/schemas/BoostSlot'
+    BoostSlot:
+      type: object
+      description: The caller's included server boost slot on a Hypersonic or
+        Wing+Mach bundled subscription.
+      required:
+      - slot_id
+      - tier
+      properties:
+        slot_id:
+          type: string
+          format: uuid
+        tier:
+          type: string
+          enum: [mach1, mach2, mach3]
+        assigned_server_id:
+          type: string
+          format: uuid
+        assigned_at:
+          type: string
+          format: date-time
+        cooldown_until:
+          type: string
+          format: date-time
     SubscriptionSeat:
       type: object
-      description: The caller's side of a Wing seat (#2470). For a payer it is
+      description: The caller's side of a Wing seat. For a payer it is
         present whenever they pay for a live, premium Wing; `seat_id` and
         `state` are absent when no invite is open. For a member it describes
         their active seat, including one whose Wing is paused or lapsed
@@ -24976,7 +25877,7 @@ components:
           - own_subscription_active
     SeatDTO:
       type: object
-      description: A Wing seat as the seat endpoints return it (#2470).
+      description: A Wing seat as the seat endpoints return it.
       required:
       - seat_id
       - state
@@ -25062,7 +25963,7 @@ components:
           description: True while Stripe still links a schedule to the subscription, including after a booked change takes effect. The desktop uses in-app cancellation while true.
         pending_plan:
           type: string
-          enum: [supersonic, wing]
+          enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
           description: Booked next-period plan, when present.
         pending_interval:
           type: string
@@ -25711,6 +26612,7 @@ components:
       - name
       - type
       - wrapped_keys
+      - wrapped_key_versions
       properties:
         server_id:
           type: string
@@ -25725,6 +26627,10 @@ components:
           - text
           - voice
           - bulletin
+        is_nsfw:
+          type: boolean
+          default: false
+          description: Whether the channel is marked 18+ NSFW (#718). Voice-linked text channels inherit this flag from their parent voice channel.
         emoji:
           type: string
           nullable: true
@@ -25738,10 +26644,16 @@ components:
             is E2EE under the E2EE-everywhere posture, #201)'
         wrapped_key_versions:
           type: object
+          minProperties: 1
           maxProperties: 500
           additionalProperties:
             type: integer
-          description: Map of user_id → recipient public-key version used to wrap the CSK
+            minimum: 1
+          description: Required. Map of user_id → the recipient public-key version the CSK was wrapped against.
+            It must name exactly the `wrapped_keys` recipients, compared on canonical UUID spelling,
+            each at version 1 or higher; otherwise the request is refused with 400
+            `wrapped_key_versions_invalid` before anything is written. A value that is not a JSON
+            integer is refused with the generic `Invalid request body`.
     PurgeMessagesRequest:
       type: object
       description: Bulk message-purge parameters for server-channel contexts (#1352).
@@ -25881,6 +26793,10 @@ components:
           - text
           - voice
           - bulletin
+        is_nsfw:
+          type: boolean
+          nullable: true
+          description: Optional update to the channel's 18+ NSFW flag (#718). Updating a voice channel syncs its linked text channel.
         emoji:
           type: string
           nullable: true
@@ -25896,6 +26812,7 @@ components:
       type: object
       required:
       - wrapped_keys
+      - wrapped_key_versions
       properties:
         wrapped_keys:
           type: object
@@ -25906,10 +26823,16 @@ components:
           description: Map of user_id → base64 wrapped CSK
         wrapped_key_versions:
           type: object
+          minProperties: 1
           maxProperties: 500
           additionalProperties:
             type: integer
-          description: Map of user_id → recipient public-key version used to wrap the CSK
+            minimum: 1
+          description: Required. Map of user_id → the recipient public-key version the CSK was wrapped against.
+            It must name exactly the `wrapped_keys` recipients, compared on canonical UUID spelling,
+            each at version 1 or higher; otherwise the request is refused with 400
+            `wrapped_key_versions_invalid` before anything is written. A value that is not a JSON
+            integer is refused with the generic `Invalid request body`.
         key_version:
           type: integer
           nullable: true
@@ -26194,6 +27117,10 @@ components:
           format: uuid
         name:
           type: string
+        description:
+          type: string
+          nullable: true
+          maxLength: 500
         icon_url:
           type: string
           nullable: true
@@ -26270,6 +27197,10 @@ components:
           - text
           - voice
           - bulletin
+        is_nsfw:
+          type: boolean
+          default: false
+          description: Whether the channel is marked 18+ NSFW (#718). Content and voice entry require verified 18+ age status and account `nsfw_access_enabled=true` (`403 nsfw_access_required`).
         description:
           type: string
           nullable: true
@@ -26494,6 +27425,9 @@ components:
         created_by:
           type: string
           format: uuid
+          nullable: true
+        is_directory_invite:
+          type: boolean
         max_uses:
           type: integer
           nullable: true
@@ -26515,6 +27449,126 @@ components:
         properties:
           creator_username:
             type: string
+            nullable: true
+    PublicServerListing:
+      type: object
+      properties:
+        server_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        description:
+          type: string
+        icon_url:
+          type: string
+          nullable: true
+        banner_url:
+          type: string
+          nullable: true
+        primary_language:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        keywords:
+          type: array
+          items:
+            type: string
+        is_adults_only:
+          type: boolean
+        is_nsfw:
+          type: boolean
+        auto_nsfw:
+          type: boolean
+        effective_nsfw:
+          type: boolean
+        member_count:
+          type: integer
+        invite_code:
+          type: string
+        server_tier:
+          $ref: '#/components/schemas/ServerTier'
+        server_tag:
+          allOf:
+          - $ref: '#/components/schemas/ServerTag'
+          nullable: true
+        listed_at:
+          type: string
+          format: date-time
+    ServerDirectoryConfig:
+      type: object
+      properties:
+        server_id:
+          type: string
+          format: uuid
+        is_listed:
+          type: boolean
+        description:
+          type: string
+        primary_language:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        keywords:
+          type: array
+          items:
+            type: string
+        is_adults_only:
+          type: boolean
+        is_nsfw:
+          type: boolean
+        auto_nsfw:
+          type: boolean
+        effective_nsfw:
+          type: boolean
+        invite_code:
+          type: string
+          nullable: true
+        listed_at:
+          type: string
+          format: date-time
+          nullable: true
+        delisted_at:
+          type: string
+          format: date-time
+          nullable: true
+        delisted_reason:
+          type: string
+          nullable: true
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+    UpsertDirectoryRequest:
+      type: object
+      required:
+      - is_listed
+      properties:
+        is_listed:
+          type: boolean
+        description:
+          type: string
+          maxLength: 240
+        primary_language:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        keywords:
+          type: array
+          items:
+            type: string
+        is_adults_only:
+          type: boolean
+        is_nsfw:
+          type: boolean
+        mfa_code:
+          type: string
     ChannelKey:
       type: object
       properties:
@@ -27270,6 +28324,14 @@ components:
             Require password (and MFA when enabled) before purging DM messages
             (default true). A user with no saved privacy settings reads as true —
             the DM purge endpoint fail-closes to the same value.
+        nsfw_access_enabled:
+          type: boolean
+          default: false
+          description: >-
+            Account-level opt-in to view or join NSFW channels (#718). Enabling (`true`)
+            requires verified 18+ age status (`age_verification_records.valid_age AND nsfw_auth`);
+            ineligible accounts are refused with `403 nsfw_age_verification_required`. Disabling
+            (`false`) is always permitted. Missing rows fail closed to `false`.
         allow_friend_requests_from:
           type: string
           enum: [everyone, mutual_servers, nobody]
@@ -28528,6 +29590,34 @@ components:
       - attestation_token
       - ttl_seconds
       - expires_at
+    WrappedKeyVersionsError:
+      type: object
+      description: A `wrapped_key_versions` map that does not name exactly the `wrapped_keys`
+        recipients, compared on canonical UUID spelling, each at version 1 or higher. Nothing was
+        written and no rotation budget was spent.
+      required:
+      - error
+      - code
+      - reason
+      properties:
+        error:
+          type: string
+          example: Wrapped key versions must match wrapped keys
+        code:
+          type: string
+          enum:
+          - wrapped_key_versions_invalid
+        reason:
+          type: string
+          enum:
+          - invalid_recipient
+          - nonpositive
+          - missing
+          - extra
+          description: '`invalid_recipient`: a recipient id in either map is not a UUID. `nonpositive`:
+            a version is below 1. `missing`: a `wrapped_keys` recipient has no version (this covers
+            an absent map). `extra`: a version names no `wrapped_keys` recipient. When several apply,
+            the first in this order is reported.'
     AttestationError:
       type: object
       properties:

@@ -530,8 +530,31 @@ func visibleServerSettingsRecipients(
 				out[candidateID] = true
 			}
 		}
-		return out, nil
+		return filterNSFWServerVoiceSettingsRecipients(ctx, dependencies.db, serverID, channelID, out)
 	})
+}
+
+func filterNSFWServerVoiceSettingsRecipients(
+	ctx context.Context,
+	db DBTX,
+	serverID, channelID uuid.UUID,
+	recipients map[uuid.UUID]bool,
+) (map[uuid.UUID]bool, error) {
+	if len(recipients) == 0 {
+		return recipients, nil
+	}
+	var isNSFW bool
+	if err := db.QueryRowContext(
+		ctx,
+		`SELECT is_nsfw FROM channels WHERE id = $1 AND server_id = $2`,
+		channelID, serverID,
+	).Scan(&isNSFW); err != nil {
+		return nil, err
+	}
+	if !isNSFW {
+		return recipients, nil
+	}
+	return filterNSFWPresenceAudience(ctx, db, recipients)
 }
 
 func textIndexedSettingsCandidates(

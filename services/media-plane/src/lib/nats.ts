@@ -1012,11 +1012,55 @@ export class NatsService {
     };
   }
 
+  private tryDecodeNatsMessage(
+    msg: Msg,
+    maxBytes?: number
+  ): Record<string, unknown> | undefined {
+    if (
+      typeof maxBytes === 'number' &&
+      Number.isFinite(maxBytes) &&
+      maxBytes >= 0 &&
+      msg.data.byteLength > maxBytes
+    ) {
+      this.observeOversizedMessage();
+      return undefined;
+    }
+    try {
+      const value = jsonCodec.decode(msg.data);
+      if (typeof value !== 'object' || value === null || Array.isArray(value))
+        throw new TypeError('NATS message must decode to an object');
+      return value as Record<string, unknown>;
+    } catch {
+      this.observe({
+        eventType: 'media_integrity',
+        outcome: 'denied',
+        severity: 'medium',
+        reasonCode: 'media_schema_rejected',
+      });
+      logger.warn('Rejected malformed NATS message');
+      return undefined;
+    }
+  }
+
+  private observeOversizedMessage(): void {
+    try {
+      this.observe({
+        eventType: 'media_integrity',
+        outcome: 'denied',
+        severity: 'medium',
+        reasonCode: 'media_schema_rejected',
+      });
+    } catch {
+      // Telemetry failures never terminate a required subscription loop.
+    }
+    logger.warn('Rejected oversized NATS message');
+  }
+
   /** Subscribe to a NATS subject and call handler with decoded JSON payload. */
   subscribe(
     subject: string,
     handler: (data: Record<string, unknown>) => void | Promise<void>,
-    options: { required?: boolean } = {}
+    options: { required?: boolean; maxBytes?: number } = {}
   ): void {
     if (options.required && (this.closing || !this.isConnected())) throw commandUnavailable();
     if (!this.nc) {
@@ -1042,22 +1086,8 @@ export class NatsService {
       void (async () => {
         for await (const msg of sub) {
           if (options.required && sub.isClosed()) break;
-          let decoded: Record<string, unknown>;
-          try {
-            const value = jsonCodec.decode(msg.data);
-            if (typeof value !== 'object' || value === null || Array.isArray(value))
-              throw new TypeError('NATS message must decode to an object');
-            decoded = value as Record<string, unknown>;
-          } catch {
-            this.observe({
-              eventType: 'media_integrity',
-              outcome: 'denied',
-              severity: 'medium',
-              reasonCode: 'media_schema_rejected',
-            });
-            logger.warn('Rejected malformed NATS message');
-            continue;
-          }
+          const decoded = this.tryDecodeNatsMessage(msg, options.maxBytes);
+          if (!decoded) continue;
           try {
             await handler(decoded);
           } catch {

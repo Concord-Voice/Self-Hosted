@@ -1,0 +1,7 @@
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE privacy_settings
+    ADD COLUMN IF NOT EXISTS nsfw_access_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE channels
+    ADD COLUMN IF NOT EXISTS is_nsfw BOOLEAN NOT NULL DEFAULT FALSE;

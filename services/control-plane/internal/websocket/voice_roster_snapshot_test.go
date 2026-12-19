@@ -234,7 +234,7 @@ var dmVoiceBootstrapCols = []string{
 	"joined_at", "disconnected_at", "disconnect_expires_at", "lifecycle_event_at",
 }
 
-var occupancyCols = []string{"server_id", "channel_id", "count"}
+var occupancyCols = []string{"server_id", "channel_id", "count", "is_nsfw"}
 
 // --- Sandbox-runnable -race unit tests ---
 
@@ -278,8 +278,8 @@ func TestServerVoiceCountsFiltersHiddenSBACChannelsUnit(t *testing.T) {
 		switch {
 		case strings.Contains(query, "GROUP BY c.server_id, vp.channel_id"):
 			return occupancyCols, [][]driver.Value{
-				{serverID.String(), publicVC.String(), int64(1)},
-				{serverID.String(), privateVC.String(), int64(2)},
+				{serverID.String(), publicVC.String(), int64(1), false},
+				{serverID.String(), privateVC.String(), int64(2), false},
 			}, nil
 		case strings.Contains(query, "FROM voice_participants"):
 			return serverVoiceBootstrapCols, serverRows, nil
@@ -971,8 +971,8 @@ func TestBroadcastServerVoiceCountsOffRunCoalescingAndDedupUnit(t *testing.T) {
 			}
 		}
 		return occupancyCols, [][]driver.Value{
-			{serverA.String(), chanA.String(), int64(2)},
-			{serverB.String(), chanB.String(), int64(1)},
+			{serverA.String(), chanA.String(), int64(2), false},
+			{serverB.String(), chanB.String(), int64(1), false},
 		}, nil
 	})
 
@@ -2045,7 +2045,7 @@ func TestVoiceCountWorkerAndCatchupAuthAndGenerationFencesUnit(t *testing.T) {
 				h.InvalidatePresenceAudiences()
 			}
 		}
-		return occupancyCols, [][]driver.Value{{serverA.String(), chanA.String(), int64(2)}}, nil
+		return occupancyCols, [][]driver.Value{{serverA.String(), chanA.String(), int64(2), false}}, nil
 	})
 
 	checker := newStubVoiceVisibilityChecker()
