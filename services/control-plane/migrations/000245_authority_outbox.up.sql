@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS authority_outbox (
     CONSTRAINT authority_outbox_pkey PRIMARY KEY (account_id, request_id),
     CONSTRAINT authority_outbox_body_check
         CHECK (octet_length(body) BETWEEN 1 AND
-               CASE endpoint WHEN 'device-transactions' THEN 16384 ELSE 32768 END),
+               CASE endpoint WHEN 'transactions' THEN 32768 WHEN 'device-transactions' THEN 16384 ELSE 0 END),
     CONSTRAINT authority_outbox_outcome_state_check
         CHECK ((outcome IS NULL) = (state = 'pending')),
     CONSTRAINT authority_outbox_resolved_state_check
