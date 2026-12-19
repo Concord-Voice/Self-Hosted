@@ -593,7 +593,7 @@ function positiveFiniteOr(value: unknown, fallback: number): number {
  * escalate: each field independently falls back to the free floor, so a
  * tampered/garbage value can never raise a cap above the free value.
  */
-function parseMediaEntitlements(raw: unknown): {
+export function parseMediaEntitlements(raw: unknown): {
   userTier: string;
   allowedAudioTiers: string[];
   minPtimeMs: number;

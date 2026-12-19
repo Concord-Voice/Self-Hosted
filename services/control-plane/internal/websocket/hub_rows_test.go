@@ -128,8 +128,8 @@ func (c *blockingChannelContextConn) QueryContext(ctx context.Context, _ string,
 	select {
 	case <-c.driver.release:
 		return &scriptedRows{
-			columns: []string{"allow_embedded_content", "server_id", "type"},
-			values:  [][]driver.Value{{false, uuid.NewString(), "voice"}},
+			columns: []string{"allow_embedded_content", "server_id", "type", "is_nsfw"},
+			values:  [][]driver.Value{{false, uuid.NewString(), "voice", false}},
 		}, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()

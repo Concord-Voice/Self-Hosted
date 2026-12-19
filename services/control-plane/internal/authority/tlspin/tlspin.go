@@ -1,8 +1,8 @@
-// Package tlspin is the account authority's mTLS (#3587 PR-B2, DoR §3.3,
-// D-204, LD-19): certificates minted in memory from a P-384 key, pins in
-// place of a CA, and the anchor-from-key root that lets a stock crypto/tls
-// client verify a pinned, self-signed leaf. PR #2627's client imports it, so
-// one regression suite covers both ends.
+// Package tlspin is the account authority's mTLS (D-204, LD-19):
+// certificates minted in memory from a P-384 key, pins in place of a CA, and
+// the anchor-from-key root that lets a stock crypto/tls client verify a
+// pinned, self-signed leaf. The control plane's authority client imports it,
+// so one regression suite covers both ends.
 package tlspin
 
 import (
@@ -24,7 +24,8 @@ import (
 )
 
 // ServerName is every minted leaf's CN and the authority leaf's only DNS SAN
-// (B2-D19). #2627's ACCOUNT_AUTHORITY_SERVER_NAME must equal it.
+// (B2-D19). The control plane's client always verifies this name; it is not
+// configurable.
 const ServerName = "concord-account-authority"
 
 var (

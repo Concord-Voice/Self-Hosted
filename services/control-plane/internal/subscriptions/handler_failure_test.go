@@ -128,6 +128,9 @@ func (c statusConn) QueryContext(_ context.Context, query string, _ []driver.Nam
 	if strings.Contains(query, "subscription_seats") {
 		return &statusRows{columns: []string{"seat"}}, nil // no Wing seat side (PR-5)
 	}
+	if strings.Contains(query, "bundle_boost_slots") {
+		return &statusRows{columns: []string{"slot_id", "tier", "assigned_server_id", "assigned_at", "cooldown_until"}}, nil
+	}
 	return &statusRows{values: c.values}, nil
 }
 

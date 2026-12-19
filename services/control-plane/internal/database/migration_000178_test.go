@@ -172,6 +172,12 @@ func TestMigration000178_UpDownUpRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
 
+	// Step back migrations 000246 -> 000245 in tx so applied snapshots 000178's plan schema.
+	_, err = tx.Exec(migrationReadFile(t, "../../migrations/000246_validate_subscriptions_plan_check.down.sql"))
+	require.NoError(t, err)
+	_, err = tx.Exec(migrationReadFile(t, "../../migrations/000245_group_bundle_subscriptions.down.sql"))
+	require.NoError(t, err)
+
 	applied := migrationSchemaSnapshot(t, tx, "subscriptions")
 	for _, prefix := range []string{
 		"column plan character varying 16 YES -",

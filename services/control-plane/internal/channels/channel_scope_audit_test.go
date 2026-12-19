@@ -20,7 +20,7 @@ import (
 
 // scopeOrdinaryUpdateFragment is the ordinary (no group move) UPDATE of
 // UpdateChannel; the synced path's UPDATE sets group_id after the tier.
-const scopeOrdinaryUpdateFragment = "emoji = $3, audio_quality_tier = $4, updated_at = NOW()"
+const scopeOrdinaryUpdateFragment = "is_nsfw = $3, emoji = $4, audio_quality_tier = $5, updated_at = NOW()"
 
 func scopeAuditMetadata(t *testing.T, ts *testhelpers.TestServer, channelID, action, key string) string {
 	t.Helper()

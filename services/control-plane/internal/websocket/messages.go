@@ -70,6 +70,7 @@ type BroadcastMessage struct {
 	// Zero values keep legacy internal broadcasts unchanged.
 	ServerID       uuid.UUID
 	ViewPermission int64
+	IsNSFW         bool
 
 	// Message to send
 	Data OutgoingMessage

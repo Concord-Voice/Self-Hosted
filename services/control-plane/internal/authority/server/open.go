@@ -5,16 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"log/slog"
 	"net"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/lib/pq"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/credfile"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/signer"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 )
@@ -148,7 +146,7 @@ func loadKeys(dir string) (signer.Signer, *ecdsa.PrivateKey, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	tlsKey, err := loadKey(dir, credTLS)
+	tlsKey, err := credfile.ReadKey(dir, credTLS)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -159,7 +157,7 @@ func loadKeys(dir string) (signer.Signer, *ecdsa.PrivateKey, error) {
 // loadKeys; clear-held, the one owner verb that signs, reads it here and
 // never reads the TLS key, which an owner verb has no use for (B3-D1).
 func loadSigner(dir string) (signer.Signer, error) {
-	rsk, err := loadKey(dir, credRSK)
+	rsk, err := credfile.ReadKey(dir, credRSK)
 	if err != nil {
 		return nil, err
 	}
@@ -170,72 +168,13 @@ func loadSigner(dir string) (signer.Signer, error) {
 	return sig, nil
 }
 
-func loadKey(dir, name string) (*ecdsa.PrivateKey, error) {
-	der, err := readCredential(dir, name)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(der) // the parsed key holds its own copy; no second copy of the DER stays in the heap (CWE-226)
-	k, err := parseKey(der)
-	if err != nil {
-		return nil, fmt.Errorf("credential %s: %w", name, err)
-	}
-	return k, nil
-}
-
 // readInputs reads the anchors and the trust file under S3's rule.
 func readInputs(cfg Config) (anchors, trust []byte, err error) {
-	if anchors, err = readTrustFile("AUTHORITY_ANCHORS_PATH", cfg.AnchorsPath, anchorsMax); err != nil {
+	if anchors, err = credfile.ReadTrustFile("AUTHORITY_ANCHORS_PATH", cfg.AnchorsPath, anchorsMax); err != nil {
 		return nil, nil, err
 	}
-	if trust, err = readTrustFile("AUTHORITY_TRUST_PATH", cfg.TrustPath, trustMax); err != nil {
+	if trust, err = credfile.ReadTrustFile("AUTHORITY_TRUST_PATH", cfg.TrustPath, trustMax); err != nil {
 		return nil, nil, err
 	}
 	return anchors, trust, nil
-}
-
-// readTrustFile reads path, variable v's value, under the credentials'
-// integrity rule (S3): on an empty database nothing else stands between
-// serve and substituted anchors, which would let a trust file of their
-// choosing install as the realm's. The file is opened by openJudged, the
-// credentials' opener, so the parent passes dirRule as opened and the file
-// is judged as opened; and the read stops at limit. The files are public, so
-// only writing is refused: trustFileRule. A refusal names v, never the path.
-func readTrustFile(v, path string, limit int) ([]byte, error) {
-	euid, err := geteuid()
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", v, err)
-	}
-	f, fi, err := openJudged(filepath.Dir(path), filepath.Base(path), euid)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", v, err)
-	}
-	defer func() { _ = f.Close() }()
-	if err := trustFileRule(fi.Mode(), ownerOf(fi), euid); err != nil {
-		return nil, fmt.Errorf("%s is %w", v, err)
-	}
-	b, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", v, pathless(err))
-	}
-	if len(b) > limit {
-		return nil, fmt.Errorf("%s is larger than %d bytes", v, limit)
-	}
-	return b, nil
-}
-
-// trustFileRule is S3's file half: a regular file owned by root or euid that
-// neither group nor other can write. Under a POSIX ACL the group bits are the
-// mask, which caps every named entry, so a clear group write bit means no
-// named user or group can write either.
-func trustFileRule(mode fs.FileMode, uid, euid uint32) error {
-	switch {
-	case !mode.IsRegular():
-		return errors.New("not a regular file")
-	case uid != 0 && uid != euid:
-		return errors.New("not owned by root or the euid")
-	case mode.Perm()&0o022 != 0:
-		return errors.New("writable by group or other")
-	}
-	return nil
 }

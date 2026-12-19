@@ -31,18 +31,31 @@ type SessionDisconnector interface {
 	loginfamily.FamilyCloser
 }
 
+// VoiceNSFWEnforcer re-evaluates a user's live voice presence in NSFW channels
+// after an age-verification claim revokes eligibility (#718).
+type VoiceNSFWEnforcer interface {
+	RecheckUserNSFW(userID string)
+}
+
 // Handler serves PUT /api/v1/age/claim (#1623, child A).
 type Handler struct {
-	db    *sql.DB
-	redis *redis.Client
-	hub   SessionDisconnector
-	log   *logger.Logger
-	now   func() time.Time
+	db                *sql.DB
+	redis             *redis.Client
+	hub               SessionDisconnector
+	log               *logger.Logger
+	now               func() time.Time
+	voiceNSFWEnforcer VoiceNSFWEnforcer
 }
 
 // NewHandler builds the age-claim handler. now defaults to time.Now (overridable in tests).
 func NewHandler(db *sql.DB, rdb *redis.Client, hub SessionDisconnector, log *logger.Logger) *Handler {
 	return &Handler{db: db, redis: rdb, hub: hub, log: log, now: time.Now}
+}
+
+// SetVoiceNSFWEnforcer wires the enforcer used to evict ineligible live voice
+// sessions when an age-verification claim revokes NSFW eligibility (#718).
+func (h *Handler) SetVoiceNSFWEnforcer(e VoiceNSFWEnforcer) {
+	h.voiceNSFWEnforcer = e
 }
 
 // claimRequest is the wire shape. user_id is NEVER accepted from the body — it is
@@ -311,6 +324,12 @@ func (h *Handler) persist(ctx context.Context, claim Claim, sigB64 string) (last
 
 	if !claim.ValidAge {
 		h.applyCommittedDisablement(ctx, claim.UserID, id, owners)
+	}
+	if claim.ValidAge && !claim.NSFWAuth && h.hub != nil {
+		h.hub.DisconnectUser(id)
+	}
+	if (!claim.ValidAge || !claim.NSFWAuth) && h.voiceNSFWEnforcer != nil {
+		h.voiceNSFWEnforcer.RecheckUserNSFW(claim.UserID)
 	}
 	return lastChange, nil
 }

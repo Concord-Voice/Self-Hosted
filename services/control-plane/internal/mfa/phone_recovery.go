@@ -141,17 +141,9 @@ func (p *PhoneOperations) BeginRecoveryPhoneProof(ctx context.Context, userID, r
 		}
 		return fmt.Errorf("%w: lock recovery phone factor: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
-	verifiedEmailFingerprint, err := p.RecoveryEmailFingerprint(verifiedEmail)
+	verifiedEmailFingerprint, err := p.matchRecoveryIdentity(verifiedEmail, email, credentialEpoch, currentEpoch)
 	if err != nil {
 		return err
-	}
-	currentEmailFingerprint, err := p.RecoveryEmailFingerprint(email)
-	if err != nil {
-		return err
-	}
-	if !sameRecoveryEpoch(credentialEpoch, currentEpoch) ||
-		subtle.ConstantTimeCompare([]byte(verifiedEmailFingerprint), []byte(currentEmailFingerprint)) != 1 {
-		return auth.ErrRecoveryProofInvalid
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO mfa_recovery_phone_proofs
 		(recovery_jti, user_id, factor_id, factor_revision, credential_epoch,
@@ -170,6 +162,22 @@ func (p *PhoneOperations) BeginRecoveryPhoneProof(ctx context.Context, userID, r
 		return fmt.Errorf("%w: commit phone recovery email proof: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
 	return nil
+}
+
+func (p *PhoneOperations) matchRecoveryIdentity(verifiedEmail, email, credentialEpoch, currentEpoch string) (string, error) {
+	verifiedEmailFingerprint, err := p.RecoveryEmailFingerprint(verifiedEmail)
+	if err != nil {
+		return "", err
+	}
+	currentEmailFingerprint, err := p.RecoveryEmailFingerprint(email)
+	if err != nil {
+		return "", err
+	}
+	if !sameRecoveryEpoch(credentialEpoch, currentEpoch) ||
+		subtle.ConstantTimeCompare([]byte(verifiedEmailFingerprint), []byte(currentEmailFingerprint)) != 1 {
+		return "", auth.ErrRecoveryProofInvalid
+	}
+	return verifiedEmailFingerprint, nil
 }
 
 func validRecoveryInlineMethods(methods []string) bool {
@@ -289,6 +297,9 @@ func (p *PhoneOperations) approvedRecoveryTx(ctx context.Context, tx *sql.Tx, r 
 		r.userID, r.challengeJTI, r.credentialEpoch, p.generationID).Scan(&proof.OperationID, &proof.FactorID, &proof.FactorRevision)
 	if err != nil {
 		return PhoneProof{}, phoneLookupErr(err)
+	}
+	if err := p.authorizeProofTx(ctx, tx, proof, PhonePolicyUse); err != nil {
+		return PhoneProof{}, err
 	}
 	return proof, nil
 }
@@ -551,6 +562,9 @@ func (p *PhoneOperations) validateRecoveryOperationTx(ctx context.Context, tx *s
 		subtle.ConstantTimeCompare([]byte(challengeJTI), []byte(proof.ChallengeJTI)) != 1 ||
 		!sameRecoveryEpoch(epoch, proof.CredentialEpoch) {
 		return auth.ErrRecoveryProofInvalid
+	}
+	if err := p.authorizeProofTx(ctx, tx, proof, PhonePolicyUse); err != nil {
+		return fmt.Errorf("%w: authorize phone recovery proof: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
 	return nil
 }

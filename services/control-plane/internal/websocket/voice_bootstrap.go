@@ -93,6 +93,7 @@ type voiceChannelOccupancy struct {
 	serverID  uuid.UUID
 	channelID uuid.UUID
 	count     int
+	isNSFW    bool
 }
 
 type voiceAuthRevSnapshot struct {
@@ -692,6 +693,17 @@ func (h *Hub) queryBootstrapServerVoiceRows(
 		WHERE c.type = 'voice'
 		  AND c.linked_voice_channel_id IS NULL
 		  AND (vp.disconnected_at IS NULL OR vp.disconnect_expires_at > clock_timestamp())
+		  AND (
+		    NOT c.is_nsfw OR EXISTS (
+		      SELECT 1
+		      FROM age_verification_records a
+		      INNER JOIN privacy_settings ps ON ps.user_id = a.user_id
+		      WHERE a.user_id = $1
+		        AND a.valid_age = TRUE
+		        AND a.nsfw_auth = TRUE
+		        AND ps.nsfw_access_enabled = TRUE
+		    )
+		  )
 		ORDER BY c.id ASC, vp.joined_at ASC, vp.user_id ASC
 	`, viewerID)
 	if err != nil {
@@ -1010,7 +1022,7 @@ func (h *Hub) queryVoiceChannelOccupancy(ctx context.Context) (occupancy map[uui
 		return map[uuid.UUID][]voiceChannelOccupancy{}, nil
 	}
 	rows, err := h.db.QueryContext(ctx, `
-		SELECT c.server_id, vp.channel_id, COUNT(vp.id)
+		SELECT c.server_id, vp.channel_id, COUNT(vp.id), c.is_nsfw
 		FROM voice_participants vp
 		INNER JOIN channels c ON c.id = vp.channel_id
 		INNER JOIN server_members sm_p
@@ -1019,7 +1031,7 @@ func (h *Hub) queryVoiceChannelOccupancy(ctx context.Context) (occupancy map[uui
 		WHERE c.type = 'voice'
 		  AND c.linked_voice_channel_id IS NULL
 		  AND (vp.disconnected_at IS NULL OR vp.disconnect_expires_at > clock_timestamp())
-		GROUP BY c.server_id, vp.channel_id
+		GROUP BY c.server_id, vp.channel_id, c.is_nsfw
 	`)
 	if err != nil {
 		return nil, err
@@ -1037,8 +1049,9 @@ func (h *Hub) queryVoiceChannelOccupancy(ctx context.Context) (occupancy map[uui
 			serverIDStr  string
 			channelIDStr string
 			count        int
+			isNSFW       bool
 		)
-		if err := rows.Scan(&serverIDStr, &channelIDStr, &count); err != nil {
+		if err := rows.Scan(&serverIDStr, &channelIDStr, &count, &isNSFW); err != nil {
 			return nil, fmt.Errorf("scan voice channel occupancy: %w", err)
 		}
 		serverID, err := uuid.Parse(serverIDStr)
@@ -1053,6 +1066,7 @@ func (h *Hub) queryVoiceChannelOccupancy(ctx context.Context) (occupancy map[uui
 			serverID:  serverID,
 			channelID: channelID,
 			count:     count,
+			isNSFW:    isNSFW,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -1215,6 +1229,10 @@ func (h *Hub) computeVisibleCountsForServer(
 		if ctx.Err() == nil {
 			log.Printf("[hub] voice visibility RBAC lookup failed; omitting server count fail-closed: %T", rbacErr)
 		}
+		return nil, false
+	}
+	visibleByChannel, ok := h.filterNSFWVisibleCounts(ctx, channels, candidateUserIDs, visibleByChannel)
+	if !ok {
 		return nil, false
 	}
 
@@ -1422,6 +1440,10 @@ func (h *Hub) filterSubscribedVoiceCounts(
 		if ctx.Err() == nil {
 			log.Printf("[hub] voice visibility lookup failed on subscribe; omitting occupied servers fail-closed: %T", rbacErr)
 		}
+		return counts, failClosedOccupiedServers(occupiedServers)
+	}
+	allowedIDs, ok := h.filterNSFWSubscribedVoiceChannels(ctx, userID, allowedIDs, channelMeta)
+	if !ok {
 		return counts, failClosedOccupiedServers(occupiedServers)
 	}
 	for _, chStr := range allowedIDs {
