@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -706,4 +707,86 @@ func TestSquadron_SeatErrorAndEdgeCoverage(t *testing.T) {
 	_, err = env.DB.Exec(`UPDATE subscription_seats SET activated_at = $1 WHERE id = $2`, now.Add(-31*24*time.Hour), sW1)
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusCreated, invite(env.Svc, wingPayer2, w2, true).Code)
+
+	// 10. revokeSeatLocked on an already-ended seat (state not open -> 404 seatErrNoSeat).
+	withTx := func(fn func(tx *sql.Tx)) {
+		t.Helper()
+		txx, txErr := env.DB.BeginTx(context.Background(), nil)
+		require.NoError(t, txErr)
+		defer func() { _ = txx.Rollback() }()
+		fn(txx)
+	}
+	withTx(func(txx *sql.Tx) {
+		_, rErr := env.Svc.revokeSeatLocked(context.Background(), txx, uuid.MustParse(pendingSeatID), payer, f1)
+		var rRef *errSeatRefused
+		require.ErrorAs(t, rErr, &rRef)
+		assert.Equal(t, seatErrNoSeat, rRef.class)
+	})
+
+	// 11. Canceled-context read/write error paths and <1d conversion grace clamp.
+	shortGraceUser := dbtest.CreateUser(t, env.DB)
+	_, err = env.DB.Exec(`INSERT INTO user_conversion_graces (user_id, source_plan, grace_until) VALUES ($1, $2, $3)`,
+		shortGraceUser, PlanSquadron4Mach1, time.Now().UTC().Add(200*time.Millisecond))
+	require.NoError(t, err)
+	clampedDays, err := env.Svc.checkoutTrialDays(context.Background(), shortGraceUser, PlanSupersonic, false)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), clampedDays)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	{
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodDelete, "/billing/seats/"+pendingSeatID, nil).WithContext(canceledCtx)
+		c.Params = gin.Params{{Key: "seat_id", Value: pendingSeatID}}
+		c.Set("user_id", payer.String())
+		env.Svc.SeatRevokeByID(c)
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	}
+	_, err = env.Svc.checkoutTrialDays(canceledCtx, f1, PlanSupersonic, false)
+	require.Error(t, err)
+	require.Error(t, env.Svc.expireLeavingSeats(canceledCtx, &DriftReport{}))
+
+	withTx(func(txx *sql.Tx) {
+		_, qErr := readSeatParentPlanLocked(canceledCtx, txx, missingID)
+		require.Error(t, qErr)
+	})
+	withTx(func(txx *sql.Tx) {
+		_, qErr := readOpenSeatsForUpdate(canceledCtx, txx, sq4SubRow)
+		require.Error(t, qErr)
+	})
+	withTx(func(txx *sql.Tx) {
+		_, qErr := env.Svc.leaveSquadronLocked(canceledCtx, txx, missingID, payer, f1)
+		require.Error(t, qErr)
+	})
+	withTx(func(txx *sql.Tx) {
+		require.Error(t, env.Svc.checkSquadronAcceptRules(canceledCtx, txx, sq4SubRow, f1, PlanSquadron4Mach1))
+	})
+	withTx(func(txx *sql.Tx) {
+		_, _, qErr := parentLive(canceledCtx, txx, sq4SubRow, payer)
+		require.Error(t, qErr)
+	})
+	withTx(func(txx *sql.Tx) {
+		require.Error(t, grantConversionGraceTx(canceledCtx, txx, f1, PlanSquadron4Mach1, now.Add(7*24*time.Hour)))
+	})
+	withTx(func(txx *sql.Tx) {
+		_, qErr := seatHoldersBefore(canceledCtx, txx, subID)
+		require.Error(t, qErr)
+	})
+	withTx(func(txx *sql.Tx) {
+		_, qErr := readOwnOpenSeats(canceledCtx, txx, subID)
+		require.Error(t, qErr)
+	})
+	withTx(func(txx *sql.Tx) {
+		var rOut seatOutcome
+		require.Error(t, rolloverLeavingSeats(canceledCtx, txx, &rOut, subID))
+	})
+	withTx(func(txx *sql.Tx) {
+		var rOut seatOutcome
+		require.Error(t, env.Svc.endOwnSeats(canceledCtx, txx, &rOut, subID, payer, PlanSquadron4Mach1, seatEndPayerRevoked))
+	})
+	withTx(func(txx *sql.Tx) {
+		_, _, qErr := env.Svc.validateAcceptPreconditions(canceledCtx, txx, map[uuid.UUID]bool{payer: true, f1: true}, missingID, payer, f1)
+		require.Error(t, qErr)
+	})
 }
