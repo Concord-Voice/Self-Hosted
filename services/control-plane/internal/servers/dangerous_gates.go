@@ -156,6 +156,18 @@ func (h *Handler) updateServerGated(
 				return errOwnerOnlySetting
 			}
 		}
+		if in.req.AllowAfterburner != nil && g.OwnerID != in.userID {
+			var current bool
+			if err := tx.QueryRowContext(ctx,
+				`SELECT allow_afterburner FROM servers WHERE id = $1`,
+				in.serverID,
+			).Scan(&current); err != nil {
+				return fmt.Errorf("read allow_afterburner: %w", err)
+			}
+			if *in.req.AllowAfterburner != current {
+				return errOwnerOnlySetting
+			}
+		}
 		var e *stepup.Error
 		outcome, e = mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
 			Verifier: h.mfaVerifier, ActorID: in.userID, Purpose: stepup.PurposeServerUpdate, Code: in.req.MFACode, Grace: grace,
@@ -175,13 +187,18 @@ func (h *Handler) updateServerGated(
 		err = tx.QueryRowContext(ctx, updateServerSQL, args...).Scan(
 			&result.server.Name, &result.server.IconURL, &result.server.BannerURL, &result.server.OwnerID,
 			&result.server.AllowEmbeddedContent, &result.server.CreatedAt, &result.server.UpdatedAt,
-			&tagText, &tagIcon, &tagColor, &result.server.AllowRoleSubscriptionManagement,
+			&tagText, &tagIcon, &tagColor, &result.server.AllowRoleSubscriptionManagement, &result.server.AllowAfterburner,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return mfaenforce.ErrServerNotFound // unreachable under the gate's lock; answered as a vanished server
 		}
 		if err != nil {
 			return fmt.Errorf("update server: %w", err)
+		}
+		if in.req.AllowAfterburner != nil && !*in.req.AllowAfterburner {
+			if err := disableAfterburnerPoolsTx(ctx, tx, in.serverID); err != nil {
+				return err
+			}
 		}
 		if err := h.syncDirectorySearch(ctx, tx, in.serverID, result.server.Name, in.allowServerTag); err != nil {
 			return err
@@ -202,6 +219,35 @@ func (h *Handler) updateServerGated(
 	}
 	mfaenforce.Settle(ctx, h.log, outcome, budget, store, grace, in.userID)
 	return result, nil
+}
+
+func disableAfterburnerPoolsTx(ctx context.Context, tx *sql.Tx, serverID string) error {
+	if _, err := tx.ExecContext(ctx, `
+		WITH canceled_pools AS (
+			UPDATE afterburner_pools
+			SET state = 'canceled',
+				dissolve_reason = 'afterburner_disabled',
+				updated_at = NOW()
+			WHERE server_id = $1 AND state = 'pledging'
+			RETURNING id
+		)
+		UPDATE afterburner_pledges
+		SET state = 'canceled', updated_at = NOW()
+		WHERE pool_id IN (SELECT id FROM canceled_pools)
+		  AND state IN ('setup_pending', 'pledged')
+	`, serverID); err != nil {
+		return fmt.Errorf("cancel pledging afterburner pools: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE afterburner_pools
+		SET dissolve_at_cycle_end = TRUE,
+			dissolve_reason = 'afterburner_disabled',
+			updated_at = NOW()
+		WHERE server_id = $1 AND state IN ('activating', 'active') AND dissolve_at_cycle_end = FALSE
+	`, serverID); err != nil {
+		return fmt.Errorf("mark active afterburner pools dissolving: %w", err)
+	}
+	return nil
 }
 
 func (h *Handler) syncDirectorySearch(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error {

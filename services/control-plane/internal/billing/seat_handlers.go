@@ -714,7 +714,7 @@ func (s *Service) preExpireOwnCheckout(ctx context.Context, userID uuid.UUID) {
 	if err == nil {
 		ctx, cancel := context.WithTimeout(ctx, seatPreCloseTimeout)
 		defer cancel()
-		err = s.expireOpenSessions(ctx, cus)
+		err = s.expireOpenPersonalSessions(ctx, cus)
 	}
 	if err != nil {
 		s.Log.Warn("billing: could not close the invitee's open checkout before accepting a seat",

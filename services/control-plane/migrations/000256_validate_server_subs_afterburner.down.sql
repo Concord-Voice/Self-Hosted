@@ -1,0 +1,1 @@
+-- Validating an existing constraint is non-destructive; nothing to undo.

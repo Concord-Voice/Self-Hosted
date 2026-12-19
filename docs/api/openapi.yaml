@@ -15128,6 +15128,8 @@ paths:
                   - servers.directory_update
                   - servers.directory_delete
                   - servers.directory_rotate_invite
+                  - servers.afterburner_pool_create
+                  - servers.afterburner_pool_cancel
       responses:
         '200':
           description: WebAuthn assertion options (CredentialAssertion)
@@ -16463,6 +16465,7 @@ paths:
                 - server_id
                 - tier
                 - allow_role_subscription_management
+                - allow_afterburner
                 - can_setup_subscription
                 properties:
                   server_id:
@@ -16472,6 +16475,8 @@ paths:
                     type: string
                     enum: [groundspeed, mach1, mach2, mach3, selfhost]
                   allow_role_subscription_management:
+                    type: boolean
+                  allow_afterburner:
                     type: boolean
                   can_setup_subscription:
                     type: boolean
@@ -16758,6 +16763,231 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /servers/{id}/afterburner:
+    get:
+      tags:
+      - Servers
+      summary: Get server Afterburner pool status
+      description: >-
+        Returns whether Afterburner is enabled on the server, whether the caller may initiate a
+        pool, current tier targets, the open pool summary (zero contributor PII), and the
+        caller's own open pledge if any. Available to any server member. Rate limited to 30
+        requests per minute per user.
+      operationId: getAfterburnerStatus
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Afterburner status and optional open pool
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - server_id
+                - allow_afterburner
+                - can_initiate
+                - founders_pricing
+                - min_pledge_net_cents
+                - tiers
+                properties:
+                  server_id:
+                    type: string
+                    format: uuid
+                  allow_afterburner:
+                    type: boolean
+                  can_initiate:
+                    type: boolean
+                  founders_pricing:
+                    type: boolean
+                  min_pledge_net_cents:
+                    type: integer
+                    format: int64
+                  tiers:
+                    type: object
+                  pool:
+                    type: object
+                    nullable: true
+                  my_pledge:
+                    type: object
+                    nullable: true
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not a server member (`insufficient_permissions`)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /servers/{id}/afterburner/pools:
+    post:
+      tags:
+      - Servers
+      summary: Create an Afterburner crowd-funded boost pool
+      description: >-
+        Creates a new Afterburner pool targeting `mach2` or `mach3`. Requires `allow_afterburner`
+        enabled on the server and owner or `initiate_afterburner_boost` permission with inline MFA
+        when enforced. Refuses if the server already has a live boost (`409 active_subscription_exists`)
+        or an open pool (`409 afterburner_pool_exists`). Rate limited to 5 requests per 10 minutes.
+      operationId: createAfterburnerPool
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - target_tier
+              properties:
+                target_tier:
+                  type: string
+                  enum: [mach2, mach3]
+                mfa_code:
+                  type: string
+                  maxLength: 256
+      responses:
+        '201':
+          description: Pool created in `pledging` state
+        '400':
+          description: Invalid request (`invalid_request`)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Afterburner disabled (`afterburner_disabled`), forbidden (`insufficient_permissions`), or MFA required (`mfa_required`)
+        '409':
+          description: Live boost (`active_subscription_exists`) or open pool (`afterburner_pool_exists`) already exists
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Billing unavailable (`billing_unavailable`, `purchases_disabled`)
+  /servers/{id}/afterburner/pools/{pool_id}:
+    delete:
+      tags:
+      - Servers
+      summary: Cancel or schedule dissolution of an Afterburner pool
+      description: >-
+        Cancels a `pledging` pool immediately or schedules an `activating`/`active` pool to
+        dissolve at cycle end. Requires server owner or `initiate_afterburner_boost` (while
+        `allow_afterburner` is enabled) with inline MFA when enforced. Rate limited to 5 requests
+        per 10 minutes.
+      operationId: cancelAfterburnerPool
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: pool_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
+                  maxLength: 256
+      responses:
+        '204':
+          description: Pool canceled or marked for cycle-end dissolution
+        '400':
+          description: Invalid IDs (`invalid_server_id`, `invalid_pool_id`)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden (`insufficient_permissions`, `mfa_required`)
+        '404':
+          description: Pool not found (`afterburner_pool_not_found`)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /servers/{id}/afterburner/pools/{pool_id}/pledges:
+    post:
+      tags:
+      - Servers
+      summary: Pledge toward an Afterburner pool (Stripe Setup Checkout)
+      description: >-
+        Reserves a contributor pledge and returns a Stripe Checkout `mode=setup` URL. Nobody is
+        charged until cumulative pledged net cents reach the pool target. Mid-cycle pledges on an
+        `active` pool queue for the next billing cycle. Rate limited to 10 requests per 10 minutes.
+      operationId: createAfterburnerPledge
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: pool_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - pledge_net_cents
+              properties:
+                pledge_net_cents:
+                  type: integer
+                  format: int64
+      responses:
+        '201':
+          description: Pledge reserved and Checkout setup URL created
+        '400':
+          description: Invalid pledge amount (`invalid_pledge_amount`) or IDs
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not a server member (`insufficient_permissions`)
+        '404':
+          description: Pool not found (`afterburner_pool_not_found`)
+        '409':
+          description: Pool not pledgeable (`pool_not_pledgeable`) or caller already pledged (`already_pledged`)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Billing unavailable (`billing_unavailable`, `purchases_disabled`)
+  /servers/{id}/afterburner/pools/{pool_id}/pledges/me:
+    delete:
+      tags:
+      - Servers
+      summary: Withdraw caller's pledge from an Afterburner pool
+      description: >-
+        Cancels a `setup_pending`, `pledged`, or `queued_next_cycle` pledge immediately, or marks
+        an `active` pledge `canceling` (queued for `cancel_at_period_end` via the Stripe outbox).
+        Rate limited to 10 requests per 10 minutes.
+      operationId: withdrawAfterburnerPledge
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: pool_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Pledge withdrawn or scheduled for period-end cancellation
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not a server member (`insufficient_permissions`)
+        '404':
+          description: Pledge not found (`pledge_not_found`)
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /billing/plans:
     get:
       tags:
@@ -23087,7 +23317,10 @@ paths:
         projection on this connection. |
 
         | `server_updated` | `server_id`, `name`, `icon_url`, `banner_url`, `allow_embedded_content`,
-        `allow_role_subscription_management`, `server_tag` | Server modified |
+        `allow_role_subscription_management`, `allow_afterburner`, `server_tag` | Server modified |
+
+        | `afterburner_pool_updated` | `server_id`, `pool_id`, `state` | Sent to clients subscribed to
+        the server when an Afterburner pool is created, activated, updated, or canceled (IDs and state only) |
 
         | `server_tier_changed` | `server_id`, `tier`, `previous_tier` | Sent to clients subscribed to the
         server when its Mach subscription tier changes |
@@ -26564,6 +26797,13 @@ components:
             Optional owner-only toggle controlling whether members with `manage_subscription`
             may set up a server subscription. Non-owners receive `403 owner_only_setting` when
             changing the stored value.
+        allow_afterburner:
+          type: boolean
+          description: >-
+            Optional owner-only toggle controlling whether Afterburner crowd-funded boost pools
+            may be initiated on the server. Non-owners receive `403 owner_only_setting` when
+            changing the stored value. Disabling cancels any `pledging` pool and schedules any
+            `active` pool to dissolve at cycle end.
         mfa_code:
           $ref: '#/components/schemas/DangerousActionMFACode'
     ExpirationRequest:
@@ -27258,6 +27498,11 @@ components:
           description: >-
             Whether members with `manage_subscription` may set up a server
             subscription (owner-only toggle, defaults to false).
+        allow_afterburner:
+          type: boolean
+          description: >-
+            Whether Afterburner crowd-funded boost pools may be initiated on this
+            server (owner-only toggle, defaults to false).
         server_tier:
           $ref: '#/components/schemas/ServerTier'
         server_tag:

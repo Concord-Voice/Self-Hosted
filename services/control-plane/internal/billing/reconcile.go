@@ -266,6 +266,9 @@ func (s *Service) reconcileLocked(ctx context.Context, conn *sql.Conn, subID, ev
 		}
 		return reconcileOutcome{}, withStage(stageFetchSub, fmt.Errorf("billing: reconcile: retrieve subscription: %w", err))
 	}
+	if isAfterburnerSubscription(sub) {
+		return s.writeAfterburnerSubscription(ctx, conn, sub, eventID, eventType)
+	}
 	if isServerSubscription(sub) {
 		return s.writeServerSubscription(ctx, conn, sub, eventID, eventType)
 	}

@@ -202,13 +202,15 @@ type fakeDiscountSource struct {
 }
 
 type fakeSession struct {
-	ID        string            `json:"id"`
-	Object    string            `json:"object"`
-	Customer  string            `json:"customer"`
-	Status    string            `json:"status"`
-	URL       string            `json:"url"`
-	ExpiresAt int64             `json:"expires_at,omitempty"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+	ID          string            `json:"id"`
+	Object      string            `json:"object"`
+	Customer    string            `json:"customer"`
+	Mode        string            `json:"mode,omitempty"`
+	Status      string            `json:"status"`
+	URL         string            `json:"url"`
+	ExpiresAt   int64             `json:"expires_at,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+	SetupIntent any               `json:"setup_intent,omitempty"`
 }
 
 type fakePortalSession struct {
@@ -319,6 +321,7 @@ func (f *fakeStripe) handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/customers/{id}", f.deleteCustomer)
 	mux.HandleFunc("GET /v1/customers/{id}", f.retrieveCustomer)
 	mux.HandleFunc("GET /v1/checkout/sessions", f.listSessions)
+	mux.HandleFunc("GET /v1/checkout/sessions/{id}", f.retrieveSession)
 	mux.HandleFunc("POST /v1/checkout/sessions/{id}/expire", f.expireSession)
 	mux.HandleFunc("POST /v1/billing_portal/sessions", f.createPortalSession)
 	mux.HandleFunc("POST /v1/customers", f.createCustomer)
@@ -546,6 +549,8 @@ func (f *fakeStripe) seedCatalog() seededCatalog {
 	f.seedProduct("prod_M1", PlanMach1)
 	f.seedProduct("prod_M2", PlanMach2)
 	f.seedProduct("prod_M3", PlanMach3)
+	f.seedProduct("prod_AB2", ProductAfterburnerMach2)
+	f.seedProduct("prod_AB3", ProductAfterburnerMach3)
 	return s
 }
 
