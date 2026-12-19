@@ -430,7 +430,7 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 	if out.before, err = resolveTier(ctx, tx, payer, stageTierBefore); err != nil {
 		return reconcileOutcome{}, err
 	}
-	holder, err := seatHolderBefore(ctx, tx, in.subID)
+	holders, err := seatHoldersBefore(ctx, tx, in.subID)
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
@@ -447,7 +447,14 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 	if out.changed, out.statusBefore, err = s.upsertRow(ctx, tx, payer, in, old, found); err != nil {
 		return reconcileOutcome{}, err
 	}
-	if out.seats, err = s.reconcileSeats(ctx, tx, in, payer, locked, holder, out.changed); err != nil {
+	if in.fields.Status == string(stripe.SubscriptionStatusActive) || in.fields.Status == string(stripe.SubscriptionStatusTrialing) {
+		if _, err := tx.ExecContext(ctx, consumeConversionGraceSQL, payer); err != nil {
+			return reconcileOutcome{}, withStage(stageUpsert, fmt.Errorf("billing: reconcile: consume conversion grace: %w", err))
+		}
+	}
+	if out.seats, err = s.reconcileSeats(ctx, tx, reconcileSeatsParams{
+		in: in, payer: payer, locked: locked, old: old, found: found, holders: holders, rowChanged: out.changed,
+	}); err != nil {
 		return reconcileOutcome{}, err
 	}
 	if err := s.reconcileBoostSlot(ctx, tx, in, &out); err != nil {

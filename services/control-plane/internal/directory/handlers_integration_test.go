@@ -97,9 +97,18 @@ type dirHarness struct {
 }
 
 func setupDirectoryHarness(t *testing.T, adminToken string) *dirHarness {
+	return setupDirectoryHarnessWithAudit(t, adminToken, nil, nil)
+}
+
+func setupDirectoryHarnessWithAudit(t *testing.T, adminToken string, adminAudit *admin.AuditLog, log *logger.Logger) *dirHarness {
 	t.Helper()
 	ts := testhelpers.SetupTestServer(t)
-	log := logger.New("test")
+	if log == nil {
+		log = logger.New("test")
+	}
+	if adminAudit == nil {
+		adminAudit = admin.NewAuditLog(ts.DB)
+	}
 	permCache := rbac.NewPermissionCache(ts.Redis)
 	rbacResolver := rbac.NewResolver(ts.DB, permCache, log)
 	tiers := newStubTierResolver()
@@ -112,7 +121,7 @@ func setupDirectoryHarness(t *testing.T, adminToken string) *dirHarness {
 		Resolver:    rbacResolver,
 		ServerTiers: tiers,
 		MFAVerifier: mfaV,
-		AdminAudit:  admin.NewAuditLog(ts.DB),
+		AdminAudit:  adminAudit,
 		AdminToken:  adminToken,
 	})
 
@@ -161,6 +170,28 @@ func setupDirectoryHarness(t *testing.T, adminToken string) *dirHarness {
 		mfa:          mfaV,
 		rbacResolver: rbacResolver,
 	}
+}
+
+func TestDirectory_AdminGateKeepsForbiddenWhenDeniedAuditWriteFails(t *testing.T) {
+	adminSecret := uuid.NewString()
+	suppliedToken := uuid.NewString()
+
+	auditDB, err := sql.Open("postgres", "postgres://localhost:1/unavailable?sslmode=disable")
+	require.NoError(t, err)
+	require.NoError(t, auditDB.Close())
+
+	var logs bytes.Buffer
+	h := setupDirectoryHarnessWithAudit(t, adminSecret, admin.NewAuditLog(auditDB), logger.NewWithWriter(&logs))
+	user := h.ts.CreateTestUser(t, "audit_failure_owner")
+	serverID := h.ts.CreateTestServer(t, user.ID, "Audit Failure Target")
+
+	rec := doJSONReq(t, h.router, http.MethodPost, "/api/v1/admin/directory/servers/"+serverID+"/delist", user.AccessToken,
+		map[string]any{"reason": "TOS violation"}, "X-Admin-Token", suppliedToken)
+
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, logs.String(), "directory admin denied audit write failed")
+	assert.NotContains(t, logs.String(), suppliedToken)
+	assert.NotContains(t, logs.String(), adminSecret)
 }
 
 func doJSONReq(t *testing.T, r *gin.Engine, method, path, token string, body any, headers ...string) *httptest.ResponseRecorder {

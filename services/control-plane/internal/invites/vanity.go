@@ -46,8 +46,8 @@ const (
 )
 
 var (
-	errVanitySlugTaken   = errors.New("vanity slug taken")
-	errVanityNotAllowed  = errors.New("vanity invite requires Mach 2")
+	errVanitySlugTaken        = errors.New("vanity slug taken")
+	errVanityNotAllowed       = errors.New("vanity invite requires Mach 2")
 	errVanityInsufficientPerm = errors.New("insufficient permissions")
 )
 
@@ -105,8 +105,8 @@ type putVanityInviteRequest struct {
 
 func decodePutVanityRequest(c *gin.Context) (putVanityInviteRequest, bool) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, vanityMaxBodyBytes)
-	raw, err := io.ReadAll(c.Request.Body)
-	if err != nil {
+	var req putVanityInviteRequest
+	if err := c.ShouldBindBodyWithJSON(&req); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Request body too large"})
@@ -115,22 +115,20 @@ func decodePutVanityRequest(c *gin.Context) (putVanityInviteRequest, bool) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return putVanityInviteRequest{}, false
 	}
-	if !json.Valid(raw) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON body"})
+	cached, _ := c.Get(gin.BodyBytesKey)
+	raw, isBytes := cached.([]byte)
+	if !isBytes || !json.Valid(raw) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return putVanityInviteRequest{}, false
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var req putVanityInviteRequest
-	if err := dec.Decode(&req); err != nil {
+	var strict putVanityInviteRequest
+	if err := dec.Decode(&strict); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return putVanityInviteRequest{}, false
 	}
-	if dec.Decode(&struct{}{}) != io.EOF {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
-		return putVanityInviteRequest{}, false
-	}
-	return req, true
+	return strict, true
 }
 
 // GetVanityInvite returns the server's vanity invite status. Managers receive

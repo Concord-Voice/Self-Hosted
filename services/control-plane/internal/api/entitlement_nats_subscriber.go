@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 	"github.com/google/uuid"
@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	entitlementSubMaxInFlight      = 32
-	entitlementSubHandleTimeout    = 5 * time.Second
-	entitlementSubShedLogInterval  = 10 * time.Second
+	entitlementSubMaxInFlight     = 32
+	entitlementSubHandleTimeout   = 5 * time.Second
+	entitlementSubShedLogInterval = 10 * time.Second
 )
 
 type entitlementShedState struct {

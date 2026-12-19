@@ -40,6 +40,15 @@ func TestMigration000193_UpDownUpRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
 
+	// 000250-000251 widened end_reason after 000193; step back over them first.
+	for _, path := range []string{
+		"../../migrations/000251_validate_drop_wing_open_seat_idx.down.sql",
+		"../../migrations/000250_squadron_seats_lifecycle.down.sql",
+	} {
+		_, err = tx.Exec(migrationReadFile(t, path))
+		require.NoError(t, err)
+	}
+
 	applied := migrationSchemaSnapshot(t, tx, "subscription_seats")
 	assert.Contains(t, migrationSnapshotLine(applied, "constraint subscription_seats_end_reason_check "), "pair_ineligible")
 
