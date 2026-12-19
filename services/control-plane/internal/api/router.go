@@ -1993,6 +1993,7 @@ func NewRouter(
 				seatLimit := middleware.RateLimitByUser(redis, 10, 1*time.Hour)
 				protected.POST("/billing/seat/invite", seatLimit, billingSvc.SeatInvite)
 				protected.DELETE("/billing/seat", seatLimit, billingSvc.SeatRevoke)
+				protected.DELETE("/billing/seats/:seat_id", seatLimit, billingSvc.SeatRevokeByID)
 				protected.POST("/billing/seat/leave", seatLimit, billingSvc.SeatLeave)
 				protected.POST("/billing/seat-invites/:id/accept", seatLimit, billingSvc.SeatAccept)
 				protected.POST("/billing/seat-invites/:id/decline", seatLimit, billingSvc.SeatDecline)
