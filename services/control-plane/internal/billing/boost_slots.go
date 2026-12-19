@@ -174,12 +174,21 @@ func (s *Service) reconcileBoostSlot(ctx context.Context, tx *sql.Tx, in reconci
 	if !assignedServer.Valid {
 		return nil
 	}
+	return s.syncBoostSlotServerSubTx(ctx, tx, slotID, assignedServer, machTier, in, out)
+}
+
+func (s *Service) syncBoostSlotServerSubTx(
+	ctx context.Context, tx *sql.Tx, slotID uuid.UUID, assignedServer uuid.NullUUID, machTier string, in reconcileInput, out *reconcileOutcome,
+) error {
 	serverID := assignedServer.UUID
 	before, err := resolveServerTierTx(ctx, tx, serverID)
 	if err != nil {
 		return fmt.Errorf("billing: boost slot: resolve server tier before: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT sp_boost_slot_sync`); err != nil {
+		return fmt.Errorf("billing: boost slot: savepoint: %w", err)
+	}
+	_, execErr := tx.ExecContext(ctx, `
 		UPDATE server_subscriptions
 		SET tier = $2,
 		    status = $3,
@@ -188,8 +197,22 @@ func (s *Service) reconcileBoostSlot(ctx context.Context, tx *sql.Tx, in reconci
 		WHERE bundle_slot_id = $1
 		  AND source = 'bundle_slot'
 		  AND status IN ('active', 'trialing', 'past_due', 'paused', 'unpaid')
-	`, slotID, machTier, in.fields.Status, in.fields.PeriodEnd); err != nil {
-		return fmt.Errorf("billing: boost slot: sync server_subscription: %w", err)
+	`, slotID, machTier, in.fields.Status, in.fields.PeriodEnd)
+	if execErr != nil {
+		var pqErr *pq.Error
+		if errors.As(execErr, &pqErr) && pqErr.Code == "23505" {
+			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp_boost_slot_sync`); rbErr != nil {
+				return fmt.Errorf("billing: boost slot: rollback savepoint: %w", rbErr)
+			}
+			if _, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT sp_boost_slot_sync`); relErr != nil {
+				return fmt.Errorf("billing: boost slot: release savepoint: %w", relErr)
+			}
+			return s.detachBoostSlotTx(ctx, tx, slotID, assignedServer, out)
+		}
+		return fmt.Errorf("billing: boost slot: sync server_subscription: %w", execErr)
+	}
+	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT sp_boost_slot_sync`); err != nil {
+		return fmt.Errorf("billing: boost slot: release savepoint: %w", err)
 	}
 	after, err := resolveServerTierTx(ctx, tx, serverID)
 	if err != nil {
@@ -257,6 +280,14 @@ const (
 		JOIN subscriptions s ON s.id = b.subscription_id
 		WHERE b.owner_user_id = $1
 		  AND s.source = 'stripe'
+		  AND s.tier = 'premium'
+		  AND s.plan IN (
+			'hypersonic_mach1', 'hypersonic_mach2', 'hypersonic_mach3',
+			'wing_mach1', 'wing_mach2', 'wing_mach3',
+			'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3',
+			'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3',
+			'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3'
+		  )
 		  AND s.status IN ('active', 'trialing', 'past_due')
 		  AND s.current_period_end > NOW() - INTERVAL '6 hours'
 		ORDER BY s.current_period_end DESC, s.created_at DESC, s.id
@@ -269,6 +300,14 @@ const (
 		JOIN subscriptions s ON s.id = b.subscription_id
 		WHERE b.id = $1 AND b.owner_user_id = $2
 		  AND s.source = 'stripe'
+		  AND s.tier = 'premium'
+		  AND s.plan IN (
+			'hypersonic_mach1', 'hypersonic_mach2', 'hypersonic_mach3',
+			'wing_mach1', 'wing_mach2', 'wing_mach3',
+			'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3',
+			'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3',
+			'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3'
+		  )
 		  AND s.status IN ('active', 'trialing', 'past_due')
 		  AND s.current_period_end > NOW() - INTERVAL '6 hours'
 		FOR UPDATE OF b`
@@ -284,7 +323,7 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 	var targetServerID uuid.UUID
 	_, ok := bindStrictJSON(c, boostSlotMaxBody, func(r boostSlotAssignRequest) bool {
 		parsed, parseErr := uuid.Parse(r.ServerID)
-		if parseErr != nil {
+		if parseErr != nil || parsed == uuid.Nil {
 			return false
 		}
 		targetServerID = parsed
@@ -313,7 +352,6 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 		return
 	}
 	if updated.assignedServerID.Valid && updated.assignedServerID.UUID == targetServerID {
-		_ = tx.Commit()
 		c.JSON(http.StatusOK, gin.H{"slot": updated.dto()})
 		return
 	}
@@ -420,7 +458,11 @@ func (s *Service) lockAndVerifyBoostSlotAssignTx(
 	}
 	var isMember bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
-		targetServerID, userID).Scan(&isMember); err != nil || !isMember {
+		targetServerID, userID).Scan(&isMember); err != nil {
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	if !isMember {
 		abortWebhook(c, http.StatusForbidden, boostSlotErrNotMember)
 		return boostSlotRow{}, false
 	}
@@ -687,7 +729,11 @@ func (s *Service) notifyBoostSlot(ctx context.Context, userID uuid.UUID, dto boo
 	if dto.CooldownUntil != nil {
 		payload["cooldown_until"] = *dto.CooldownUntil
 	}
-	s.Seats.NotifySeat(ctx, userID, EventBoostSlotUpdated, payload)
+	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if !s.Seats.NotifySeat(notifyCtx, userID, EventBoostSlotUpdated, payload) && s.Log != nil {
+		s.Log.Warn("billing: boost slot notification dropped", logKeyUserID, userID.String())
+	}
 }
 
 // ErasedBoostSlot names a server whose bundle boost slot was detached by account erasure.

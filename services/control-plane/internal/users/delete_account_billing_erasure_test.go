@@ -302,3 +302,50 @@ func TestDeleteAccountBillingErasure_DetachesBundleBoostSlotsAndNotifies(t *test
 	require.NoError(t, db.QueryRow(`SELECT grace_expires_at FROM server_vanity_invites WHERE server_id = $1`, id1).Scan(&graceExpires))
 	assert.True(t, graceExpires.Valid, "detaching mach2 slot on erasure must arm vanity invite grace")
 }
+
+func TestDeleteAccountBillingErasure_ReleasesOtherMembersBoostSlotsOnOwnedServers(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+
+	erasedOwner := testdb.CreateUser(t, db)
+	survivingMember := testdb.CreateUser(t, db)
+
+	ownedSrv := uuid.New()
+	_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Erased Owner Server', $2)`, ownedSrv, erasedOwner)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'owner'), ($1, $3, 'member')`,
+		ownedSrv, erasedOwner, survivingMember)
+	require.NoError(t, err)
+
+	var memberSubID, memberSlotID uuid.UUID
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end, stripe_customer_id, stripe_subscription_id)
+		VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'stripe', NOW() + INTERVAL '30 days', 'cus_mem_slot', 'sub_mem_slot')
+		RETURNING id
+	`, survivingMember).Scan(&memberSubID))
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+		VALUES ($1, $2, 'mach1', $3, NOW())
+		RETURNING id
+	`, memberSubID, survivingMember, ownedSrv).Scan(&memberSlotID))
+	_, err = db.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+		VALUES ($1, $2, 'mach1', 'active', 'bundle_slot', $3, NOW(), NOW() + INTERVAL '30 days')
+	`, ownedSrv, survivingMember, memberSlotID)
+	require.NoError(t, err)
+
+	svc := newFencedAccountService(t, db)
+	require.NoError(t, svc.DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, erasedOwner.String()), erasedOwner.String()))
+
+	var assigned sql.NullString
+	var cooldown sql.NullTime
+	require.NoError(t, db.QueryRow(`SELECT assigned_server_id::text, cooldown_until FROM bundle_boost_slots WHERE id = $1`, memberSlotID).Scan(&assigned, &cooldown))
+	assert.False(t, assigned.Valid)
+	assert.False(t, cooldown.Valid, "owner erasure must not penalize surviving member's slot with cooldown")
+
+	var srvSubStatus string
+	var srvSubServer sql.NullString
+	require.NoError(t, db.QueryRow(`SELECT status, server_id::text FROM server_subscriptions WHERE bundle_slot_id = $1`, memberSlotID).Scan(&srvSubStatus, &srvSubServer))
+	assert.Equal(t, "canceled", srvSubStatus)
+	assert.False(t, srvSubServer.Valid)
+}

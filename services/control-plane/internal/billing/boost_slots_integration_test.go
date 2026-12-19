@@ -79,7 +79,7 @@ func TestBoostSlot_AssignIdempotentMoveCooldownAndRevoke(t *testing.T) {
 	`, srvA, user)
 	require.NoError(t, err)
 
-	// Unassigned DELETE returns 409 boost_slot_unassigned.
+	// Unassigned DELETE returns 409 slot_unassigned.
 	w := deleteBoostSlot(env.Svc, user)
 	require.Equal(t, http.StatusConflict, w.Code)
 	assert.Contains(t, w.Body.String(), boostSlotErrUnassigned)
@@ -358,7 +358,7 @@ func TestBoostSlot_ErrorPathsNotificationsAndErasureHook(t *testing.T) {
 	env.Svc.RevokeBoostSlotServer(c)
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 
-	// User without a bundle slot gets 404 boost_slot_not_found on PUT and DELETE.
+	// User without a bundle slot gets 404 no_boost_slot on PUT and DELETE.
 	noSlotUser := newPayer(t, env, "cus_noslot")
 	w = putBoostSlot(env.Svc, noSlotUser, uuid.New())
 	assert.Equal(t, http.StatusNotFound, w.Code)
@@ -454,4 +454,65 @@ func TestBoostSlot_DBFaultsReturn503(t *testing.T) {
 			assert.Equal(t, http.StatusServiceUnavailable, tc.op())
 		})
 	}
+}
+
+func TestBoostSlot_ReviewRegressions(t *testing.T) {
+	fake := newFakeStripe(t)
+	fake.seedCatalog()
+	env := newTestService(t, fake)
+
+	// 1. P2: uuid.Nil is rejected with 400.
+	user1, sub1 := seedBundleUser(t, fake, env, "sub_reg1", "cus_reg1", PlanHypersonicMach2)
+	srvA := createServerAndMember(t, env, user1, false)
+	w := putBoostSlot(env.Svc, user1, uuid.Nil)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// 2. P1: Paused bundle whose server was taken over by user2 detaches cleanly on resume.
+	user2, _ := seedBundleUser(t, fake, env, "sub_reg2", "cus_reg2", PlanHypersonicMach1)
+	_, err := env.DB.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')`, srvA, user2)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, putBoostSlot(env.Svc, user1, srvA).Code)
+
+	sub1.Status = "paused"
+	_, err = env.Svc.Reconcile(t.Context(), "sub_reg1", "", "")
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, putBoostSlot(env.Svc, user2, srvA).Code)
+
+	sub1.Status = "active"
+	_, err = env.Svc.Reconcile(t.Context(), "sub_reg1", "", "")
+	require.NoError(t, err)
+
+	var assigned sql.NullString
+	require.NoError(t, env.DB.QueryRow(`SELECT assigned_server_id FROM bundle_boost_slots WHERE owner_user_id = $1`, user1).Scan(&assigned))
+	assert.False(t, assigned.Valid, "colliding paused slot must detach cleanly on resume")
+	tierA, err := entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srvA.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierMach1, tierA, "server must keep user2's active boost")
+
+	// 3. P0: Downgraded bundle (hypersonic_mach2 -> supersonic) cannot re-assign retained slot.
+	sub1.Items.Data[0].Price.Metadata[PlanMetadataKey] = PlanSupersonic
+	sub1.Items.Data[0].Price.LookupKey = LookupKeySupersonicMonthly
+	_, err = env.Svc.Reconcile(t.Context(), "sub_reg1", "", "")
+	require.NoError(t, err)
+
+	w = putBoostSlot(env.Svc, user1, srvA)
+	require.Equal(t, http.StatusNotFound, w.Code)
+	assert.Contains(t, w.Body.String(), boostSlotErrNoSlot)
+
+	// 4. P1: loadServerBillingMeta honors the 6h renewal buffer for bundle_slot.
+	user3, _ := seedBundleUser(t, fake, env, "sub_reg3", "cus_reg3", PlanHypersonicMach2)
+	srvBuf := createServerAndMember(t, env, user3, false)
+	var slotID3 uuid.UUID
+	require.NoError(t, env.DB.QueryRow(`SELECT id FROM bundle_boost_slots WHERE owner_user_id = $1`, user3).Scan(&slotID3))
+	_, err = env.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+		VALUES ($1, $2, 'mach2', 'active', 'bundle_slot', $3, NOW() - INTERVAL '30 days', NOW() - INTERVAL '2 hours')
+	`, srvBuf, user3, slotID3)
+	require.NoError(t, err)
+	meta, err := env.Svc.loadServerBillingMeta(t.Context(), srvBuf.String(), user3.String())
+	require.NoError(t, err)
+	assert.True(t, meta.hasLiveSubscription)
+	assert.Equal(t, "mach2", meta.subTier)
 }

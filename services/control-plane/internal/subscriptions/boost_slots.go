@@ -21,6 +21,14 @@ const boostSlotQuery = `SELECT b.id::text, b.tier, b.assigned_server_id::text, b
 	JOIN subscriptions s ON s.id = b.subscription_id
 	WHERE b.owner_user_id = $1
 	  AND s.source = 'stripe'
+	  AND s.tier = 'premium'
+	  AND s.plan IN (
+		'hypersonic_mach1', 'hypersonic_mach2', 'hypersonic_mach3',
+		'wing_mach1', 'wing_mach2', 'wing_mach3',
+		'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3',
+		'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3',
+		'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3'
+	  )
 	  AND s.status IN ('active', 'trialing', 'past_due')
 	  AND s.current_period_end > NOW() - INTERVAL '6 hours'
 	ORDER BY s.current_period_end DESC, s.created_at DESC, s.id

@@ -1937,15 +1937,13 @@ func detachErasedBoostSlotsTx(ctx context.Context, tx *sql.Tx, userID string) (s
 	if closeErr := rows.Close(); closeErr != nil {
 		return nil, fmt.Errorf("delete account: close bundle boost slots: %w", closeErr)
 	}
-	if len(slotIDs) == 0 {
-		return nil, nil
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM server_subscriptions
-		WHERE bundle_slot_id = ANY($1::uuid[]) AND source = 'bundle_slot'
-	`, pq.Array(slotIDs)); err != nil {
-		return nil, fmt.Errorf("delete account: delete bundle slot server subscriptions: %w", err)
+	if len(slotIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM server_subscriptions
+			WHERE bundle_slot_id = ANY($1::uuid[]) AND source = 'bundle_slot'
+		`, pq.Array(slotIDs)); err != nil {
+			return nil, fmt.Errorf("delete account: delete bundle slot server subscriptions: %w", err)
+		}
 	}
 	if len(vanityServerIDs) > 0 {
 		if _, err := tx.ExecContext(ctx, `
@@ -1960,10 +1958,71 @@ func detachErasedBoostSlotsTx(ctx context.Context, tx *sql.Tx, userID string) (s
 				WHERE ss.server_id = server_vanity_invites.server_id
 				  AND ss.tier IN ('mach2', 'mach3')
 				  AND ss.status IN ('active', 'trialing', 'past_due')
+				  AND (
+					(ss.source IN ('stripe', 'bundle_slot', 'afterburner') AND ss.current_period_end > NOW() - INTERVAL '6 hours')
+					OR (ss.source = 'code' AND (ss.current_period_end IS NULL OR ss.current_period_end > NOW()))
+				  )
 			  )
 		`, pq.Array(vanityServerIDs)); err != nil {
 			return nil, fmt.Errorf("delete account: arm vanity grace on detached servers: %w", err)
 		}
 	}
+	if err := releaseOwnedServerBoostSlotsTx(ctx, tx, userID); err != nil {
+		return nil, err
+	}
 	return slots, nil
+}
+
+// releaseOwnedServerBoostSlotsTx detaches other subscribers' bundle boost slots
+// assigned to servers owned by ownerUserID before DELETE FROM users cascades those
+// servers away, canceling their linked server_subscriptions rows without cooldown.
+func releaseOwnedServerBoostSlotsTx(ctx context.Context, tx *sql.Tx, ownerUserID string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT b.id
+		FROM bundle_boost_slots b
+		JOIN servers s ON s.id = b.assigned_server_id
+		WHERE s.owner_id = $1 AND b.owner_user_id <> $1
+		ORDER BY b.id FOR UPDATE OF b
+	`, ownerUserID)
+	if err != nil {
+		return fmt.Errorf("delete account: read member bundle boost slots: %w", err)
+	}
+	var memberSlotIDs []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("delete account: scan member bundle boost slot: %w", scanErr)
+		}
+		memberSlotIDs = append(memberSlotIDs, id)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		_ = rows.Close()
+		return fmt.Errorf("delete account: iterate member bundle boost slots: %w", iterErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return fmt.Errorf("delete account: close member bundle boost slots: %w", closeErr)
+	}
+	if len(memberSlotIDs) == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE bundle_boost_slots
+		SET assigned_server_id = NULL,
+		    requested_by_user_id = NULL,
+		    updated_at = NOW()
+		WHERE id = ANY($1::uuid[])
+	`, pq.Array(memberSlotIDs)); err != nil {
+		return fmt.Errorf("delete account: detach member bundle boost slots: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE server_subscriptions
+		SET server_id = NULL,
+		    status = 'canceled',
+		    updated_at = NOW()
+		WHERE bundle_slot_id = ANY($1::uuid[]) AND source = 'bundle_slot' AND status <> 'canceled'
+	`, pq.Array(memberSlotIDs)); err != nil {
+		return fmt.Errorf("delete account: cancel member bundle slot server subscriptions: %w", err)
+	}
+	return nil
 }

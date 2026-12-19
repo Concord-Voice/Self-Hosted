@@ -386,4 +386,19 @@ func TestGetMe_ReturnsBoostSlotAndWingMachSeat(t *testing.T) {
 	assert.Contains(t, body, `"boost_slot":{"slot_id":"`+slotID+`","tier":"mach2"}`)
 	assert.Contains(t, body, `"seat":{"role":"payer"`)
 	assert.Contains(t, body, `"counterpart_user_id":"`+holder.String()+`"`)
+
+	// Downgraded supersonic subscription must not expose a retained bundle_boost_slots row.
+	downgraded := testhelpers.CreateUser(t, db)
+	var downSubID string
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end, stripe_customer_id, stripe_subscription_id)
+		VALUES ($1, 'premium', 'supersonic', 'active', 'stripe', NOW() + INTERVAL '30 days', 'cus_sub_down', 'sub_sub_down')
+		RETURNING id::text
+	`, downgraded).Scan(&downSubID))
+	_, err = db.Exec(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier)
+		VALUES ($1, $2, 'mach2')
+	`, downSubID, downgraded)
+	require.NoError(t, err)
+	assert.NotContains(t, getMeBody(t, h, downgraded), `"boost_slot"`)
 }

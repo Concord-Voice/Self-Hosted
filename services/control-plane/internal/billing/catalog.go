@@ -13,8 +13,8 @@ import (
 	"github.com/stripe/stripe-go/v87"
 )
 
-// Plan catalog (#2033 spec §8, plan Task 2). GET /billing/plans shows the four
-// sellable prices; Checkout resolves the one price it sells. Both read Stripe
+// Plan catalog. GET /billing/plans shows the sixteen sellable personal and
+// bundled prices; Checkout resolves the one price it sells. Both read Stripe
 // by lookup_key with active=true, so archiving the prices (the emergency stop,
 // runbook) stops Checkout at once and /plans within catalogCacheTTL.
 
@@ -148,7 +148,7 @@ func (s *Service) resolvePrice(ctx context.Context, plan, interval string) (*str
 	return p, nil
 }
 
-// catalog returns all four verified personal prices, from the cache when fresh. Any
+// catalog returns all sixteen verified personal and bundled prices, from the cache when fresh. Any
 // price missing or mismatched fails the whole catalog: /plans never shows a
 // partial one. Entries keep personalCatalogPrices' order.
 func (s *Service) catalog(ctx context.Context) ([]sellablePrice, error) {
