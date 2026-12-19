@@ -16863,15 +16863,17 @@ paths:
         '401':
           description: Unauthorized
         '403':
-          description: Afterburner disabled (`afterburner_disabled`), forbidden (`insufficient_permissions`), or MFA required (`mfa_required`)
+          description: Afterburner disabled (`afterburner_disabled`), forbidden (`insufficient_permissions`), or MFA required/enrollment required (`mfa_required`, `mfa_enrollment_required`)
         '409':
           description: Live boost (`active_subscription_exists`) or open pool (`afterburner_pool_exists`) already exists
         '413':
           description: Request body too large (`payload_too_large`)
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Internal error (`internal`)
         '503':
-          description: Billing unavailable (`billing_unavailable`, `purchase_unavailable`)
+          description: Billing unavailable (`billing_unavailable`, `purchase_unavailable`, `step_up_budget_unavailable`, `lock_conflict`)
   /servers/{id}/afterburner/pools/{pool_id}:
     delete:
       tags:
@@ -16911,13 +16913,17 @@ paths:
         '401':
           description: Unauthorized
         '403':
-          description: Forbidden (`insufficient_permissions`, `mfa_required`)
+          description: Forbidden (`insufficient_permissions`, `mfa_required`, `mfa_enrollment_required`)
         '404':
           description: Pool not found (`afterburner_pool_not_found`)
+        '413':
+          description: Request body too large (`payload_too_large`)
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Internal error (`internal`)
         '503':
-          description: Billing unavailable (`billing_unavailable`, `step_up_budget_unavailable`)
+          description: Billing unavailable (`billing_unavailable`, `step_up_budget_unavailable`, `lock_conflict`)
   /servers/{id}/afterburner/pools/{pool_id}/pledges:
     post:
       tags:
@@ -16967,6 +16973,8 @@ paths:
           description: Request body too large (`payload_too_large`)
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Internal error (`internal`)
         '503':
           description: Billing unavailable (`billing_unavailable`, `purchase_unavailable`)
   /servers/{id}/afterburner/pools/{pool_id}/pledges/me:
@@ -17002,6 +17010,8 @@ paths:
           description: Pledge not found (`pledge_not_found`)
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Internal error (`internal`)
         '503':
           description: Billing unavailable (`billing_unavailable`)
   /billing/plans:

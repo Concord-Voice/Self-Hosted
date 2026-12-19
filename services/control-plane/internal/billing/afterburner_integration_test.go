@@ -588,7 +588,7 @@ func TestAfterburner_PoolActivationCancelAndActivePledgeFlow(t *testing.T) {
 	assert.Equal(t, 2, outboxCnt)
 
 	// Status while activating includes my_pledge and contributor_count.
-	wStatus := env.callAfterburner(t, http.MethodGet, "/servers/"+srvID.String()+"/afterburner/status", m1, srvID.String(), "", nil, env.Svc.AfterburnerStatus)
+	wStatus := env.callAfterburner(t, http.MethodGet, "/servers/"+srvID.String()+"/afterburner", m1, srvID.String(), "", nil, env.Svc.AfterburnerStatus)
 	require.Equal(t, http.StatusOK, wStatus.Code)
 	assert.Contains(t, wStatus.Body.String(), `"my_pledge"`)
 	assert.Contains(t, wStatus.Body.String(), `"contributor_count":2`)
