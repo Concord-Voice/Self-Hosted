@@ -428,25 +428,35 @@ func (s *Service) preflightBoostSlotAssign(ctx context.Context, c *gin.Context, 
 	return slot, true
 }
 
-func (s *Service) lockAndVerifyBoostSlotAssignTx(
-	ctx context.Context, c *gin.Context, tx *sql.Tx, slot boostSlotRow, userID, targetServerID uuid.UUID,
-) (boostSlotRow, bool) {
+func (s *Service) lockBoostSlotPreludeTx(
+	ctx context.Context, c *gin.Context, tx *sql.Tx, slot boostSlotRow, userID uuid.UUID, op string,
+) (uuid.NullUUID, bool) {
 	if _, err := tx.ExecContext(ctx, seatAdvisoryLockSQL, slot.stripeSubID); err != nil {
-		s.failBoostSlot(c, "billing: boost slot advisory lock failed", userID, err)
-		return boostSlotRow{}, false
+		s.failBoostSlot(c, "billing: boost slot "+op+"advisory lock failed", userID, err)
+		return uuid.NullUUID{}, false
 	}
 	if _, err := lockUsersAsc(ctx, tx, []uuid.UUID{userID}); err != nil {
-		s.failBoostSlot(c, "billing: boost slot lock user failed", userID, err)
-		return boostSlotRow{}, false
+		s.failBoostSlot(c, "billing: boost slot "+op+"lock user failed", userID, err)
+		return uuid.NullUUID{}, false
 	}
 	var lockedAssigned uuid.NullUUID
 	if err := tx.QueryRowContext(ctx, `SELECT assigned_server_id FROM bundle_boost_slots WHERE id = $1`, slot.slotID).
 		Scan(&lockedAssigned); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
-			return boostSlotRow{}, false
+			return uuid.NullUUID{}, false
 		}
-		s.failBoostSlot(c, "billing: boost slot read assigned failed", userID, err)
+		s.failBoostSlot(c, "billing: boost slot "+op+"read assigned failed", userID, err)
+		return uuid.NullUUID{}, false
+	}
+	return lockedAssigned, true
+}
+
+func (s *Service) lockAndVerifyBoostSlotAssignTx(
+	ctx context.Context, c *gin.Context, tx *sql.Tx, slot boostSlotRow, userID, targetServerID uuid.UUID,
+) (boostSlotRow, bool) {
+	lockedAssigned, ok := s.lockBoostSlotPreludeTx(ctx, c, tx, slot, userID, "")
+	if !ok {
 		return boostSlotRow{}, false
 	}
 	present, err := lockBoostSlotServers(ctx, tx, lockedAssigned.UUID, targetServerID)
@@ -624,22 +634,8 @@ func (s *Service) RevokeBoostSlotServer(c *gin.Context) {
 func (s *Service) lockBoostSlotForRevokeTx(
 	ctx context.Context, c *gin.Context, tx *sql.Tx, slot boostSlotRow, userID uuid.UUID,
 ) (boostSlotRow, bool) {
-	if _, err := tx.ExecContext(ctx, seatAdvisoryLockSQL, slot.stripeSubID); err != nil {
-		s.failBoostSlot(c, "billing: boost slot revoke advisory lock failed", userID, err)
-		return boostSlotRow{}, false
-	}
-	if _, err := lockUsersAsc(ctx, tx, []uuid.UUID{userID}); err != nil {
-		s.failBoostSlot(c, "billing: boost slot revoke lock user failed", userID, err)
-		return boostSlotRow{}, false
-	}
-	var lockedAssigned uuid.NullUUID
-	if err := tx.QueryRowContext(ctx, `SELECT assigned_server_id FROM bundle_boost_slots WHERE id = $1`, slot.slotID).
-		Scan(&lockedAssigned); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
-			return boostSlotRow{}, false
-		}
-		s.failBoostSlot(c, "billing: boost slot revoke read assigned failed", userID, err)
+	lockedAssigned, ok := s.lockBoostSlotPreludeTx(ctx, c, tx, slot, userID, "revoke ")
+	if !ok {
 		return boostSlotRow{}, false
 	}
 	if lockedAssigned.Valid {
