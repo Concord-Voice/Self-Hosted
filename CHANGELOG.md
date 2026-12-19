@@ -34,6 +34,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Added
 
+- **Squadron Group Billing & Multi-Seat Lifecycle:** Added Squadron-4/-8/-12 bundled subscriptions (`squadron4_mach1`–`squadron12_mach3`, 18 fixed prices), multi-seat roster management (`DELETE /api/v1/billing/seats/:seat_id`, `seats[]` and `grace` on `GET /api/v1/subscriptions/me`), period-end `leaving` seat state, 30-day rejoin cooldown and 3-joins/30-day anti-abuse guards, downgrade capacity guard (`409 seats_exceed_target_capacity`) with deterministic FILO trim, 7-day conversion grace (`user_conversion_graces`, `subscription_grace_started` WebSocket event) on tenure revocation, Captain cancellation, or Captain account erasure, and Supersonic grace conversion (`migrations 000250`–`000254`).
 - **Bundle Billing & Boost Slots:** Added Hypersonic (`hypersonic_mach1`–`mach3`) and Wing+Mach (`wing_mach1`–`mach3`) bundled subscriptions (`migrations 000245`–`000249`), 10-key Stripe `lookup_keys` batching, generalized in-app plan switching, included server boost slot management (`PUT/DELETE /api/v1/billing/boost-slot/server`) with a 72-hour reassignment cooldown, `boost_slot` reporting on `GET /api/v1/subscriptions/me`, and boost-slot cleanup on server deletion and account erasure.
 - **Airspace Directory:** Added profanity, hate-speech/slur, leet-speak/homoglyph proximity, and brand/authority anti-squatting filtering for public directory listings and listed server renames and tag updates ([#719](https://github.com/Concord-Voice/Self-Hosted/issues/719)).
 - **Airspace Directory:** Added the non-curated Airspace public server directory API (`GET /api/v1/directory/servers`, `GET/PUT/DELETE /api/v1/servers/:id/directory`, `POST /api/v1/servers/:id/directory/rotate-invite`, and admin delist/reinstate endpoints), permanent system-owned directory invites, PostgreSQL 16 `simple` full-text search with allowlisted topic tags and keywords, transactional 1/3 NSFW `auto_nsfw` enforcement, fail-closed `age.CanAccessNSFW` search/join gates, and downgrade-safe server tag filtering (`migrations 000240`–`000241`) ([#719](https://github.com/Concord-Voice/Self-Hosted/issues/719)).
@@ -48,11 +49,11 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Fixed
 
+- **Invites:** Vanity invite downgrade grace windows now update only on actual Mach 2 entitlement transitions instead of resetting on replayed billing reconciles, and vanity invite updates bind through Gin's bounded JSON validator.
 - **Directory:** Operators now see a warning if the audit log cannot record a denied moderation request. The request still returns 403.
 - **Voice:** If bandwidth limits keep changing during connection setup, the server stops retrying and closes the pending transport. It also stops applying limits when the caller leaves.
 - **Voice:** Enabling NSFW on a channel during a category update now refreshes who can see existing voice activity. A plan upgrade during connection setup applies the new bandwidth limit to the pending transport.
 - **Directory:** Rolling back the directory migration now preserves unpublished settings by refusing to drop a nonempty listing table.
-- **Invites:** A vanity invite's 30-day grace period now starts or ends only when the server's plan actually gains or loses vanity invites. A repeated or replayed billing update no longer clears a grace period that is running.
 - **Accounts:** The account deletion worker gives newer requests a turn even when an older attempt fails after its lease expires.
 - **Self-host:** When `concord-selfhost authority upgrade-contract` cannot convert the revision-1 files, it now says the conversion failed instead of calling every failure a refusal, and advises re-initialising only when the conversion reports that the realm cannot be converted. Any other error, such as an unreadable key file, is fixed and the command run again.
 

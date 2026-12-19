@@ -105,36 +105,30 @@ type putVanityInviteRequest struct {
 
 func decodePutVanityRequest(c *gin.Context) (putVanityInviteRequest, bool) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, vanityMaxBodyBytes)
-	// ShouldBindBodyWithJSON reads and caches the whole capped body; the strict
-	// decode below then rejects unknown fields and trailing documents.
-	var probe json.RawMessage
-	if err := c.ShouldBindBodyWithJSON(&probe); err != nil {
+	var req putVanityInviteRequest
+	if err := c.ShouldBindBodyWithJSON(&req); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Request body too large"})
 			return putVanityInviteRequest{}, false
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON body"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return putVanityInviteRequest{}, false
 	}
 	cached, _ := c.Get(gin.BodyBytesKey)
-	raw, ok := cached.([]byte)
-	if !ok || !json.Valid(raw) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON body"})
+	raw, isBytes := cached.([]byte)
+	if !isBytes || !json.Valid(raw) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return putVanityInviteRequest{}, false
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var req putVanityInviteRequest
-	if err := dec.Decode(&req); err != nil {
+	var strict putVanityInviteRequest
+	if err := dec.Decode(&strict); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return putVanityInviteRequest{}, false
 	}
-	if dec.Decode(&struct{}{}) != io.EOF {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
-		return putVanityInviteRequest{}, false
-	}
-	return req, true
+	return strict, true
 }
 
 // GetVanityInvite returns the server's vanity invite status. Managers receive

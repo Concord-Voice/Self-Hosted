@@ -13,8 +13,8 @@ import (
 	"github.com/stripe/stripe-go/v87"
 )
 
-// Plan catalog. GET /billing/plans shows the sixteen sellable personal and
-// bundled prices; Checkout resolves the one price it sells. Both read Stripe
+// Plan catalog. GET /billing/plans shows the 34 sellable personal, bundled, and
+// group prices; Checkout resolves the one price it sells. Both read Stripe
 // by lookup_key with active=true, so archiving the prices (the emergency stop,
 // runbook) stops Checkout at once and /plans within catalogCacheTTL.
 

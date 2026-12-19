@@ -98,12 +98,10 @@ func resolveServerTierTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID) (s
 	return entitlements.ResolveServerTierCheckedTx(ctx, tx, serverID.String())
 }
 
-// syncVanityInviteGraceTx arms or clears the vanity grace window only when the
-// tier actually crosses the vanity entitlement, so a replayed or repeated
-// reconcile at the same entitlement cannot clear a running window.
 func syncVanityInviteGraceTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID, before, after string) error {
+	beforeAllowed := entitlements.ForServer(before).AllowVanityInvite
 	afterAllowed := entitlements.ForServer(after).AllowVanityInvite
-	if entitlements.ForServer(before).AllowVanityInvite == afterAllowed {
+	if beforeAllowed == afterAllowed {
 		return nil
 	}
 	if afterAllowed {
