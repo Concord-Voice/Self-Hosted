@@ -505,6 +505,29 @@ func TestGetCapabilities_ServerTagsSupported(t *testing.T) {
 	}
 }
 
+// Clients gate the Airspace entry point on this key: a server without the
+// directory routes must not be offered a page that only answers 404.
+func TestGetCapabilities_AirspaceSupported(t *testing.T) {
+	for _, instance := range []string{"saas", "self-hosted"} {
+		t.Run(instance, func(t *testing.T) {
+			w, c := newTestContext()
+			servercapabilities.NewHandler(&config.Config{InstanceType: instance}).GetCapabilities(c)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			features, ok := body["features"].(map[string]any)
+			require.True(t, ok, "features object missing")
+
+			rawVal, present := features["airspaceSupported"]
+			require.True(t, present, "airspaceSupported key must be explicitly present (non-omitempty)")
+			supported, isBool := rawVal.(bool)
+			require.True(t, isBool, "airspaceSupported must serialize as a JSON boolean")
+			assert.True(t, supported)
+		})
+	}
+}
+
 func TestServerCapabilitiesEndpoint_ServerTagsSupported(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 

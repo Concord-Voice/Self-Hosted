@@ -5521,6 +5521,7 @@ paths:
                     - mfaEnforcedDangerousActions
                     - serverTagsSupported
                     - vanityInvitesSupported
+                    - airspaceSupported
                     properties:
                       voiceTiersSupported:
                         type: boolean
@@ -5586,6 +5587,12 @@ paths:
                         description: >-
                           Whether this server supports Mach 2+ custom vanity invite links. Always true
                           on this build and never omitted.
+                      airspaceSupported:
+                        type: boolean
+                        description: >-
+                          Whether the Airspace public server directory (GET /api/v1/directory/servers)
+                          is reachable on this build. Always true and never omitted; clients treat a
+                          missing key as an older server and hide Airspace.
                       activityHistorySupported:
                         type: boolean
                         description: >-

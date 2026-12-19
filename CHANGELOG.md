@@ -41,6 +41,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 - **Billing & Entitlements:** Added monotonic `users.entitlement_version` tracking (migration `000237`), HMAC-authenticated cross-replica `entitlements.tier_changed` NATS fan-out (`OnTierChangeVersioned` and control-plane subscriber with local fallback), post-commit expiry sweep notifications, and `POST /api/v1/internal/voice/entitlements/resolve` for fresh media-plane entitlement resolution.
 - **Voice:** Added active media-plane voice session entitlement enforcement over NATS (`entitlements.tier_changed` + `ControlPlaneEntitlementResolver`) with fail-closed `access_revoked` eviction on downgrades, in-place cap upgrades, `InFlightJoinFence` join-race protection, and NATS recovery reconciliation.
 - **Invites:** Added Mach 2+ and self-hosted custom vanity invite links (`GET / PUT / DELETE /api/v1/servers/{id}/vanity-invite`, `migrations 000243`–`000244`) with 3–32 character slug validation, profanity/anti-squatting proximity filtering, 30-day downgrade grace, 24-hour change cooldown, 7-day holdbacks, inline MFA dangerous-action gating, and `features.vanityInvitesSupported` capability discovery.
+- **Airspace:** Added `features.airspaceSupported` to `GET /api/v1/server/capabilities`, so clients show the Airspace public server directory only on servers that serve `GET /api/v1/directory/servers`.
 
 ### Changed
 
