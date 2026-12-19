@@ -48,6 +48,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Fixed
 
+- **Billing:** Rolling back migration 000236 with the Concord migration CLI keeps the server-subscription constraint.
 - **Self-host:** When `concord-selfhost authority upgrade-contract` cannot convert the revision-1 files, it now says the conversion failed instead of calling every failure a refusal, and advises re-initialising only when the conversion reports that the realm cannot be converted. Any other error, such as an unreadable key file, is fixed and the command run again.
 
 ### Security

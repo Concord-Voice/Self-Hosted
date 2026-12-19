@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/golang-migrate/migrate/v4"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
@@ -71,13 +72,34 @@ func TestRollback236PreservesServerSubscriptionCheck(t *testing.T) {
 			}
 
 			runDown(m, 1)
-			version, dirty, err := m.Version()
-			require.NoError(t, err)
-			require.Equal(t, uint(235), version)
-			require.False(t, dirty)
+			requireRollback235(t, m)
 			require.Equal(t, before, rollback236ConstraintOID(t, db), "rollback must preserve the same constraint")
+
+			// Cross the boundary again in a single operation that also rolls
+			// back 237. That migration must still remove its own column.
+			require.NoError(t, m.Steps(2))
+			runDown(m, 2)
+			requireRollback235(t, m)
+			require.Equal(t, before, rollback236ConstraintOID(t, db))
+			var adjacentColumnExists bool
+			require.NoError(t, db.QueryRowContext(t.Context(), `
+				SELECT EXISTS (
+					SELECT 1 FROM pg_attribute
+					WHERE attrelid = 'users'::regclass
+					  AND attname = 'entitlement_version' AND NOT attisdropped
+				)
+			`).Scan(&adjacentColumnExists))
+			require.False(t, adjacentColumnExists, "rollback must apply migration 237 down normally")
 		})
 	}
+}
+
+func requireRollback235(t *testing.T, m *migrate.Migrate) {
+	t.Helper()
+	version, dirty, err := m.Version()
+	require.NoError(t, err)
+	require.Equal(t, uint(235), version)
+	require.False(t, dirty)
 }
 
 func rollback236Schema(t *testing.T, databaseURL string) *sql.DB {
