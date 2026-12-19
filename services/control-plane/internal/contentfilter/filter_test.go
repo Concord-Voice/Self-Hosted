@@ -211,6 +211,7 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"House Flipping",
 		"Scallywag Crew",
 		"Nicht Kompetitiv",
+		"Gatos negros",
 	}
 	for _, name := range allowedNames {
 		require.NoError(t, contentfilter.CheckDirectoryName(name), "benign name %q must not false-positive", name)
@@ -234,6 +235,7 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Hardcore Gaming community for ARPG players.",
 		"Example foobar snippets and code reviews.",
 		"Wir spielen nicht kompetitiv",
+		"Comunidad de café negro y gatos negros.",
 	}
 	for _, desc := range allowedDescriptions {
 		require.NoError(t, contentfilter.CheckDirectoryDescription(desc), "benign description %q must not false-positive", desc)
@@ -291,6 +293,7 @@ func TestCheckDirectoryKeyword(t *testing.T) {
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Stuff"))
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Hardcore Gaming"))
 	require.NoError(t, contentfilter.CheckDirectoryKeyword("Foobar Developers"))
+	require.NoError(t, contentfilter.CheckDirectoryKeyword("Gatos negros"))
 
 	assertCode(t, contentfilter.CheckDirectoryKeyword("f u c k us"), contentfilter.CodeDirectoryDisallowed, "f u c k us")
 	assertCode(t, contentfilter.CheckDirectoryKeyword("semen"), contentfilter.CodeDirectoryDisallowed, "semen")
