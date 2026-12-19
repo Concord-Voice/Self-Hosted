@@ -167,14 +167,8 @@ type seatHolder struct {
 func (s *Service) reconcileSeats(ctx context.Context, tx *sql.Tx, in reconcileInput, payer uuid.UUID,
 	locked map[uuid.UUID]bool, old storedRow, found bool, holders []seatHolder, rowChanged bool,
 ) (seatOutcome, error) {
-	parties, err := seatParties(ctx, tx, in.subID, payer)
-	if err != nil {
+	if err := verifySeatPartiesLocked(ctx, tx, in.subID, payer, locked); err != nil {
 		return seatOutcome{}, err
-	}
-	for _, p := range parties {
-		if !locked[p] {
-			return seatOutcome{}, withStage(stageSeatParties, errSeatPartiesChanged)
-		}
 	}
 	var out seatOutcome
 	oldPlan := ""
@@ -185,20 +179,38 @@ func (s *Service) reconcileSeats(ctx context.Context, tx *sql.Tx, in reconcileIn
 		if err := s.endOwnSeats(ctx, tx, &out, in.subID, payer, oldPlan, reason); err != nil {
 			return seatOutcome{}, err
 		}
-	} else {
-		if err := s.reconcileLiveSeats(ctx, tx, &out, in, payer, old, found, oldPlan); err != nil {
-			return seatOutcome{}, err
-		}
+	} else if err := s.reconcileLiveSeats(ctx, tx, &out, in, payer, old, found, oldPlan); err != nil {
+		return seatOutcome{}, err
 	}
 	if err := s.endHeldSeatIfSubscribed(ctx, tx, &out, payer); err != nil {
 		return seatOutcome{}, err
 	}
-	for _, h := range holders {
-		if err := appendHolderTierMove(ctx, tx, &out, h, rowChanged); err != nil {
-			return seatOutcome{}, err
-		}
+	if err := appendHolderTierMoves(ctx, tx, &out, holders, rowChanged); err != nil {
+		return seatOutcome{}, err
 	}
 	return out, nil
+}
+
+func verifySeatPartiesLocked(ctx context.Context, tx *sql.Tx, subID string, payer uuid.UUID, locked map[uuid.UUID]bool) error {
+	parties, err := seatParties(ctx, tx, subID, payer)
+	if err != nil {
+		return err
+	}
+	for _, p := range parties {
+		if !locked[p] {
+			return withStage(stageSeatParties, errSeatPartiesChanged)
+		}
+	}
+	return nil
+}
+
+func appendHolderTierMoves(ctx context.Context, tx *sql.Tx, out *seatOutcome, holders []seatHolder, rowChanged bool) error {
+	for _, h := range holders {
+		if err := appendHolderTierMove(ctx, tx, out, h, rowChanged); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func appendHolderTierMove(ctx context.Context, tx *sql.Tx, out *seatOutcome, h seatHolder, rowChanged bool) error {

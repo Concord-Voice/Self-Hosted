@@ -1235,7 +1235,7 @@ func (s *AccountService) deleteAccountTx(
 			fmt.Errorf("delete account: scrub linked chat override receipts: %w", err)
 	}
 
-	if out.seats, err = captureErasedSeats(ctx, tx, lockedUserID); err != nil {
+	if out.seats, err = captureErasedSeats(ctx, tx, lockedUserID, squadronSurvivors); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
 	if out.boostSlots, err = detachErasedBoostSlotsTx(ctx, tx, lockedUserID, ownedServerIDs); err != nil {
@@ -1916,7 +1916,11 @@ func readErasureSquadronSurvivors(ctx context.Context, tx *sql.Tx, payerID uuid.
 
 // captureErasedSeats reads the user's Wing seats before the users delete
 // cascades them away, so the survivors can be told after the commit.
-func captureErasedSeats(ctx context.Context, tx *sql.Tx, userID string) (seats []ErasedSeat, returnErr error) {
+func captureErasedSeats(ctx context.Context, tx *sql.Tx, userID string, prelockedSurvivors []uuid.UUID) (seats []ErasedSeat, returnErr error) {
+	prelocked := make(map[uuid.UUID]struct{}, len(prelockedSurvivors))
+	for _, id := range prelockedSurvivors {
+		prelocked[id] = struct{}{}
+	}
 	rows, err := tx.QueryContext(ctx, erasedSeatsQuery, userID)
 	if err != nil {
 		return nil, fmt.Errorf("delete account: capture wing seats: %w", err)
@@ -1940,6 +1944,9 @@ func captureErasedSeats(ctx context.Context, tx *sql.Tx, userID string) (seats [
 	for i := range seats {
 		if !seats[i].Holder || !strings.HasPrefix(seats[i].SourcePlan, "squadron") {
 			continue
+		}
+		if _, ok := prelocked[seats[i].Survivor]; !ok {
+			return nil, ErrErasureCandidateSetDrifted
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO user_conversion_graces (user_id, source_plan, grace_until) VALUES ($1, $2, $3)`,
