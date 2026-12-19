@@ -1903,6 +1903,14 @@ func captureErasedSeats(ctx context.Context, tx *sql.Tx, userID string) (seats [
 // linked bundle_slot server_subscriptions rows and arming vanity invite grace on
 // affected servers.
 func detachErasedBoostSlotsTx(ctx context.Context, tx *sql.Tx, userID string) (slots []ErasedBoostSlot, returnErr error) {
+	ownedServerIDs, err := lockOwnedServersForBoostReleaseTx(ctx, tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockNonOwnedAssignedBoostServersTx(ctx, tx, userID, ownedServerIDs); err != nil {
+		return nil, err
+	}
+
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, assigned_server_id, tier
 		FROM bundle_boost_slots
@@ -1967,23 +1975,105 @@ func detachErasedBoostSlotsTx(ctx context.Context, tx *sql.Tx, userID string) (s
 			return nil, fmt.Errorf("delete account: arm vanity grace on detached servers: %w", err)
 		}
 	}
-	if err := releaseOwnedServerBoostSlotsTx(ctx, tx, userID); err != nil {
+	if err := releaseOwnedServerBoostSlotsTx(ctx, tx, userID, ownedServerIDs); err != nil {
 		return nil, err
 	}
 	return slots, nil
 }
 
+func lockOwnedServersForBoostReleaseTx(ctx context.Context, tx *sql.Tx, ownerUserID string) ([]uuid.UUID, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id
+		FROM servers
+		WHERE owner_id = $1
+		ORDER BY id FOR UPDATE
+	`, ownerUserID)
+	if err != nil {
+		return nil, fmt.Errorf("delete account: lock owned servers for boost release: %w", err)
+	}
+	var ownedServerIDs []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("delete account: scan owned server for boost release: %w", scanErr)
+		}
+		ownedServerIDs = append(ownedServerIDs, id)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("delete account: iterate owned servers for boost release: %w", iterErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return nil, fmt.Errorf("delete account: close owned servers for boost release: %w", closeErr)
+	}
+	return ownedServerIDs, nil
+}
+
+func lockNonOwnedAssignedBoostServersTx(ctx context.Context, tx *sql.Tx, userID string, ownedServerIDs []uuid.UUID) error {
+	ownedSet := make(map[uuid.UUID]struct{}, len(ownedServerIDs))
+	for _, id := range ownedServerIDs {
+		ownedSet[id] = struct{}{}
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT assigned_server_id
+		FROM bundle_boost_slots
+		WHERE owner_user_id = $1 AND assigned_server_id IS NOT NULL
+		ORDER BY assigned_server_id
+	`, userID)
+	if err != nil {
+		return fmt.Errorf("delete account: read assigned boost servers: %w", err)
+	}
+	var nonOwned []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("delete account: scan assigned boost server: %w", scanErr)
+		}
+		if _, isOwned := ownedSet[id]; !isOwned {
+			nonOwned = append(nonOwned, id)
+		}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		_ = rows.Close()
+		return fmt.Errorf("delete account: iterate assigned boost servers: %w", iterErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return fmt.Errorf("delete account: close assigned boost servers: %w", closeErr)
+	}
+	if len(nonOwned) == 0 {
+		return nil
+	}
+	lockRows, err := tx.QueryContext(ctx, `
+		SELECT id
+		FROM servers
+		WHERE id = ANY($1::uuid[])
+		ORDER BY id FOR SHARE
+	`, pq.Array(nonOwned))
+	if err != nil {
+		return fmt.Errorf("delete account: lock non-owned boost servers: %w", err)
+	}
+	if err := lockRows.Close(); err != nil {
+		return fmt.Errorf("delete account: close non-owned boost servers: %w", err)
+	}
+	return nil
+}
+
 // releaseOwnedServerBoostSlotsTx detaches other subscribers' bundle boost slots
 // assigned to servers owned by ownerUserID before DELETE FROM users cascades those
 // servers away, canceling their linked server_subscriptions rows without cooldown.
-func releaseOwnedServerBoostSlotsTx(ctx context.Context, tx *sql.Tx, ownerUserID string) error {
+// ownedServerIDs must already be locked FOR UPDATE in ascending ID order.
+func releaseOwnedServerBoostSlotsTx(ctx context.Context, tx *sql.Tx, ownerUserID string, ownedServerIDs []uuid.UUID) error {
+	if len(ownedServerIDs) == 0 {
+		return nil
+	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT b.id
-		FROM bundle_boost_slots b
-		JOIN servers s ON s.id = b.assigned_server_id
-		WHERE s.owner_id = $1 AND b.owner_user_id <> $1
-		ORDER BY b.id FOR UPDATE OF b
-	`, ownerUserID)
+		SELECT id
+		FROM bundle_boost_slots
+		WHERE assigned_server_id = ANY($1::uuid[]) AND owner_user_id <> $2
+		ORDER BY id FOR UPDATE
+	`, pq.Array(ownedServerIDs), ownerUserID)
 	if err != nil {
 		return fmt.Errorf("delete account: read member bundle boost slots: %w", err)
 	}
