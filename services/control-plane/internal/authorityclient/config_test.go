@@ -344,6 +344,22 @@ func TestNewClientUsesTheConfigsKeysAndPoints(t *testing.T) {
 	require.NotNil(t, c)
 }
 
+// The pins are the ones recorded at load: a later change to the exported
+// Delegation does not reach the client.
+func TestNewClientPinsThePointsRecordedAtLoad(t *testing.T) {
+	r := authoritytest.NewRealm(t)
+	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS, time.Now())
+	require.NoError(t, err)
+	require.NotEmpty(t, cfg.Delegation.AuthorityTLSKeys)
+	recorded := cfg.authorityPoints[0][1]
+	cfg.Delegation.AuthorityTLSKeys[0][1] ^= 0xff
+	assert.Equal(t, recorded, cfg.authorityPoints[0][1], "the recorded points share no bytes with Delegation")
+	cfg.Delegation.AuthorityTLSKeys = [][]byte{[]byte("not a point")}
+	c, err := cfg.NewClient()
+	require.NoError(t, err, "NewClient read the changed Delegation")
+	require.NotNil(t, c)
+}
+
 // writeFile writes b at dir/name with mode.
 func writeFile(t *testing.T, dir, name string, b []byte, mode os.FileMode) string {
 	t.Helper()

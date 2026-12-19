@@ -22,8 +22,12 @@ const requestTimeout = send.WalkTimeout + 2*time.Second
 
 const (
 	// leaseDuration is how long a claim keeps other senders off a row. It
-	// covers one send at requestTimeout and the record after it.
+	// covers one send at requestTimeout and the record after it at
+	// recordTimeout.
 	leaseDuration = 60 * time.Second
+	// recordTimeout bounds the record of one answer, so a record that waits
+	// on a pool connection or a row lock cannot stall Run's loop.
+	recordTimeout = 10 * time.Second
 	// claimTimeout bounds the claim statement. SKIP LOCKED passes over row
 	// locks, but not a wait on a table lock or a pool connection.
 	claimTimeout = 10 * time.Second
@@ -182,7 +186,9 @@ func (w *Worker) claimDue(ctx context.Context) (*claim, error) {
 
 // claimKey leases key's row if it is pending, or returns nil.
 func (w *Worker) claimKey(ctx context.Context, key Key) (*claim, error) {
-	c, err := scanClaim(w.db.QueryRowContext(ctx, `UPDATE authority_outbox
+	cctx, cancel := context.WithTimeout(ctx, claimTimeout)
+	defer cancel()
+	c, err := scanClaim(w.db.QueryRowContext(cctx, `UPDATE authority_outbox
 		SET claimed_until = $3, attempts = attempts + 1
 		WHERE account_id = $1 AND request_id = $2 AND state = 'pending'
 		RETURNING account_id, request_id, endpoint, lane, body, attempts`,
@@ -225,8 +231,13 @@ func (w *Worker) attemptAndSettle(ctx context.Context, c claim) error {
 		return ctx.Err()
 	}
 	v := classify(c.key, c.endpoint, status, body, err)
-	if err := w.settle(ctx, c, v); err != nil {
-		w.onError(OpRecord, err)
+	rctx, rcancel := context.WithTimeout(ctx, recordTimeout)
+	defer rcancel()
+	if err := w.settle(rctx, c, v); err != nil {
+		// A shutdown mid-record is not a database failure, as on the claim.
+		if ctx.Err() == nil {
+			w.onError(OpRecord, err)
+		}
 		return err
 	}
 	return nil
@@ -282,12 +293,14 @@ func (w *Worker) recordFinal(ctx context.Context, key Key, o Outcome) (applied b
 // recorded reads key's row: its outcome when resolved, ErrPending while
 // pending, ErrNotFound when absent.
 func (w *Worker) recorded(ctx context.Context, key Key) (Outcome, error) {
+	rctx, cancel := context.WithTimeout(ctx, recordTimeout)
+	defer cancel()
 	var (
-		state string
-		body  []byte
+		state, endpoint string
+		body            []byte
 	)
-	err := w.db.QueryRowContext(ctx, `SELECT state, outcome FROM authority_outbox
-		WHERE account_id = $1 AND request_id = $2`, key.AccountID, key.RequestID).Scan(&state, &body)
+	err := w.db.QueryRowContext(rctx, `SELECT state, endpoint, outcome FROM authority_outbox
+		WHERE account_id = $1 AND request_id = $2`, key.AccountID, key.RequestID).Scan(&state, &endpoint, &body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Outcome{}, ErrNotFound
 	}
@@ -301,7 +314,35 @@ func (w *Worker) recorded(ctx context.Context, key Key) (Outcome, error) {
 	case !s.Final() || len(body) == 0:
 		return Outcome{}, errors.New("outbox: a stored row has an unknown state")
 	}
+	ep, err := parseEndpoint(endpoint)
+	if err != nil {
+		return Outcome{}, fmt.Errorf("outbox: read outcome: %w", err)
+	}
+	if !storedOutcomeHolds(key, ep, s, body) {
+		return Outcome{}, ErrUnverifiedOutcome
+	}
 	return Outcome{State: s, Body: body}, nil
+}
+
+// ErrUnverifiedOutcome is a resolved row whose stored outcome is not one
+// the worker could have recorded for it: the bytes do not decode as that
+// state's answer, or name another key. The database role that records
+// outcomes can write any final state, so a stored outcome is checked again
+// before it is returned. The check binds the bytes to the row's key and
+// state; it does not verify the authority's signature, which a consumer that
+// acts on a committed answer must do.
+var ErrUnverifiedOutcome = errors.New("outbox: the stored outcome does not match its row")
+
+// storedOutcomeHolds reports whether body is an answer classify would have
+// recorded as s for key on ep.
+func storedOutcomeHolds(key Key, ep send.Endpoint, s State, body []byte) bool {
+	status := map[State]int{
+		StateCommitted: http.StatusOK,
+		StateRefused:   http.StatusOK,
+		StateRejected:  http.StatusBadRequest,
+		StateConflict:  http.StatusConflict,
+	}[s]
+	return status != 0 && classify(key, ep, status, body, nil).state == s
 }
 
 // verdict is one answer, classified: a final state with the response bytes,

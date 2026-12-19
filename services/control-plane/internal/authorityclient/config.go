@@ -75,7 +75,11 @@ type Config struct {
 	// by the current delegation. loaded is set by LoadConfig alone, so a
 	// Config built field by field carries no verified CAK.
 	cakPoint []byte
-	loaded   bool
+	// authorityPoints are the current delegation's authority TLS points,
+	// copied at load; NewClient pins these, so a later change to Delegation
+	// does not change which authority the client accepts.
+	authorityPoints [][]byte
+	loaded          bool
 }
 
 // String keeps the keys out of a formatted Config or *Config.
@@ -99,10 +103,10 @@ func (c *Config) CAKPublicKey() ([]byte, bool) {
 }
 
 // NewClient builds the transport to the authority over the control plane's
-// TLS key and the current delegation's authority TLS points. It opens no
-// connection.
+// TLS key and the authority TLS points the current delegation listed at
+// load. It opens no connection.
 func (c *Config) NewClient() (*send.Client, error) {
-	return send.New(c.URLs, c.tlsKey, c.Delegation.AuthorityTLSKeys)
+	return send.New(c.URLs, c.tlsKey, c.authorityPoints)
 }
 
 // env is the variables LoadConfig read, checked for shape only.
@@ -293,8 +297,12 @@ func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, 
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
 	}
+	points := make([][]byte, len(d.AuthorityTLSKeys))
+	for i, p := range d.AuthorityTLSKeys {
+		points[i] = slices.Clone(p)
+	}
 	return &Config{URLs: slices.Clone(urls), RealmID: a.RealmID, Trust: tr, Delegation: dc,
-		tlsKey: tlsKey, cakPoint: cakPoint}, nil
+		tlsKey: tlsKey, cakPoint: cakPoint, authorityPoints: points}, nil
 }
 
 // validAt is the authority's own window rule: not_before_ms <= now <

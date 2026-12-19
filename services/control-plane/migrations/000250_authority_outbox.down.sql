@@ -44,6 +44,11 @@ BEGIN
 END
 $$;
 
--- The trigger function goes after the table. A refusal above aborts the
--- whole file first, so the function is dropped only together with the table.
-DROP FUNCTION IF EXISTS authority_outbox_resolved_is_final();
+-- The trigger function goes after the table, named through the same schema.
+-- A refusal above aborts the whole file first, so the function is dropped
+-- only together with the table.
+DO $$
+BEGIN
+    EXECUTE format('DROP FUNCTION IF EXISTS %I.authority_outbox_resolved_is_final()', current_schema());
+END
+$$;

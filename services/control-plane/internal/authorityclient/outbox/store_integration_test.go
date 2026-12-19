@@ -380,6 +380,38 @@ func TestEachOutcomeIsRecordedOnce(t *testing.T) {
 	})
 }
 
+// A sender whose lease ran out records its retry after a newer claim: the
+// attempts guard leaves the newer claim's lease and schedule alone.
+func TestALateRetryRecordCannotRescheduleANewerClaim(t *testing.T) {
+	db := outboxDB(t)
+	r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+	insert(t, db, r)
+	w, c, _ := testWorker(t, db, fakePoster(nil))
+	t0 := c.now()
+
+	stale, err := w.claimDue(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, stale)
+	c.set(t0.Add(leaseDuration))
+	fresh, err := w.claimDue(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, fresh)
+	require.Equal(t, stale.attempts+1, fresh.attempts)
+	before := read(t, db, r.Key)
+
+	require.NoError(t, w.settle(t.Context(), *stale, verdict{state: StatePending, class: classTimeout}))
+	after := read(t, db, r.Key)
+	assert.Equal(t, before.NextAttemptAt, after.NextAttemptAt)
+	assert.Equal(t, before.ClaimedUntil, after.ClaimedUntil)
+	assert.Equal(t, before.LastErrorClass, after.LastErrorClass)
+
+	// Positive control: the same record under the current claim applies.
+	require.NoError(t, w.settle(t.Context(), *fresh, verdict{state: StatePending, class: classTimeout}))
+	got := read(t, db, r.Key)
+	assert.Equal(t, classTimeout, got.LastErrorClass)
+	assert.True(t, got.ClaimedUntil.IsZero(), "the current claim's record releases the lease")
+}
+
 func TestA503KeepsTheRowPendingWithBackoff(t *testing.T) {
 	db := outboxDB(t)
 	r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
@@ -508,6 +540,31 @@ func TestDeliverReturnsTheRecordedOutcome(t *testing.T) {
 		o, err := w.Deliver(t.Context(), r.Key)
 		require.NoError(t, err)
 		assert.Equal(t, Outcome{State: StateRefused, Body: refused}, o, "Deliver returns what is recorded, not what it heard")
+	})
+	t.Run("a stored outcome that does not match its row is refused", func(t *testing.T) {
+		other := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+		for name, o := range map[string]Outcome{
+			"another key's committed answer": {State: StateCommitted, Body: committedBody(t, other.Key)},
+			"junk as committed":              {State: StateCommitted, Body: []byte(`{"x":1}`)},
+			"a refusal as rejected":          {State: StateRejected, Body: refusedBody(t, other.RequestID)},
+		} {
+			t.Run(name, func(t *testing.T) {
+				r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+				insert(t, db, r)
+				// The role that records outcomes can write any final state.
+				tx, err := db.BeginTx(t.Context(), nil)
+				require.NoError(t, err)
+				applied, err := RecordOutcomeTx(t.Context(), tx, r.Key, o)
+				require.NoError(t, err)
+				require.True(t, applied)
+				require.NoError(t, tx.Commit())
+				p := &answer{t: t, status: http.StatusOK, body: committedBody(t, r.Key)}
+				w, _, _ := testWorker(t, db, p)
+				_, err = w.Deliver(t.Context(), r.Key)
+				require.ErrorIs(t, err, ErrUnverifiedOutcome)
+				assert.Zero(t, p.calls.Load(), "a resolved row is not sent again")
+			})
+		}
 	})
 	t.Run("a 503 is ErrPending", func(t *testing.T) {
 		r := pendingRow(t, send.EndpointTransactions, send.LaneMain)

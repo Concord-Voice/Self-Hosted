@@ -342,6 +342,11 @@ func quiet(err error) error {
 	if certificateError(err) {
 		return certError{cause: err}
 	}
+	// A DNS error's text names the looked-up host and the resolver.
+	var de *net.DNSError
+	if errors.As(err, &de) {
+		return dnsError{cause: err}
+	}
 	var oe *net.OpError
 	if errors.As(err, &oe) && oe.Err != nil {
 		return fmt.Errorf("%s: %w", oe.Op, oe.Err)
@@ -356,6 +361,12 @@ type certError struct{ cause error }
 
 func (e certError) Error() string   { return ErrCertificate.Error() }
 func (e certError) Unwrap() []error { return []error{ErrCertificate, e.cause} }
+
+// dnsError reads as a fixed string and keeps its cause for errors.As.
+type dnsError struct{ cause error }
+
+func (e dnsError) Error() string { return "send: the authority name did not resolve" }
+func (e dnsError) Unwrap() error { return e.cause }
 
 // certificateError reports a verification failure whose text the peer chose:
 // x509's errors name the presented certificate's subjects and SANs. tlspin's

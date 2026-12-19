@@ -48,6 +48,36 @@ func TestNothingInTheServerDependsOnTheClient(t *testing.T) {
 	}
 }
 
+// TestOnlyTheSignerImportsTheOutbox pins the outbox's Go API, which the
+// table-name walk below cannot see: only sign/txsign, which stores signed
+// requests, and the outbox's own tests import it, tests included. The future
+// worker wiring joins outboxImporters deliberately.
+func TestOnlyTheSignerImportsTheOutbox(t *testing.T) {
+	outboxPkg := moduleInternal + "authorityclient/outbox"
+	outboxImporters := []string{moduleInternal + "authorityclient/sign/txsign"}
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-test", "-f", `{{.ImportPath}}|{{join .Imports " "}}`, "./...")
+	cmd.Dir = moduleRoot(t)
+	out, err := cmd.Output()
+	require.NoError(t, err, "go list must run for the import guard to mean anything")
+	var importers []string
+	for line := range strings.Lines(string(out)) {
+		path, imports, ok := strings.Cut(strings.TrimSpace(line), "|")
+		require.True(t, ok, "unexpected go list line %q", line)
+		if !slices.Contains(strings.Fields(imports), outboxPkg) {
+			continue
+		}
+		// A test variant prints as "pkg [pkg.test]"; judge it by its package.
+		pkg, _, _ := strings.Cut(path, " ")
+		importers = append(importers, pkg)
+		if pkg == outboxPkg || pkg == outboxPkg+"_test" || pkg == outboxPkg+".test" {
+			continue
+		}
+		assert.Contains(t, outboxImporters, pkg, "%s imports the outbox", pkg)
+	}
+	// Positive control: the listing saw the one importer.
+	require.Contains(t, importers, outboxImporters[0])
+}
+
 // outboxTable is the outbox's table, which migration 000250 creates.
 const outboxTable = "authority_outbox"
 

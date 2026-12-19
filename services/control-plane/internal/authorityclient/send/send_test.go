@@ -577,3 +577,14 @@ func TestQuietDropsCertificateText(t *testing.T) {
 	err := quiet(&url.Error{Op: "Post", URL: "https://10.0.0.1/transactions", Err: tlspin.ReasonUnpinned})
 	require.ErrorIs(t, err, tlspin.ReasonUnpinned)
 }
+
+func TestQuietDropsTheResolvedName(t *testing.T) {
+	dns := &net.DNSError{Err: "no such host", Name: "node-b.internal.example", Server: "10.9.9.9:53", IsNotFound: true}
+	err := quiet(&url.Error{Op: "Post", URL: "https://node-b.internal.example/v1/transactions",
+		Err: &net.OpError{Op: "dial", Net: "tcp", Err: dns}})
+	assert.NotContains(t, err.Error(), "node-b")
+	assert.NotContains(t, err.Error(), "10.9.9.9")
+	var got *net.DNSError
+	require.ErrorAs(t, err, &got, "the cause stays reachable")
+	assert.True(t, got.IsNotFound)
+}
