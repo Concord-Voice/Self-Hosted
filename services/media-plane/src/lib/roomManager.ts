@@ -3292,13 +3292,22 @@ export class RoomManager {
       // patched client can ignore REMB; the observed-ingress policer (#2153)
       // enforces the producer limits separately. If the advisory cannot be
       // installed, refuse the send transport before admission.
-      const incomingBitrateCap = this.incomingBitrateCapForParticipant(participant, direction);
+      let incomingBitrateCap = this.incomingBitrateCapForParticipant(participant, direction);
       try {
-        await this.applyIncomingBitrateCap(transport, incomingBitrateCap, {
-          roomId,
-          userId,
-          direction,
-        });
+        for (;;) {
+          await this.applyIncomingBitrateCap(transport, incomingBitrateCap, {
+            roomId,
+            userId,
+            direction,
+          });
+          // An entitlement upgrade can arrive while its first cap write is
+          // awaiting. The transport is intentionally not committed yet, so
+          // updateParticipantEntitlement cannot reach it. Reapply when the
+          // computed advisory changed, then commit in this synchronous turn.
+          const currentCap = this.incomingBitrateCapForParticipant(participant, direction);
+          if (currentCap === incomingBitrateCap) break;
+          incomingBitrateCap = currentCap;
+        }
       } catch (error) {
         this.retainNativeTermination(room, participant, [transport.id]);
         transport.close();

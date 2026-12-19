@@ -605,6 +605,64 @@ func TestUpdateChannel_SFWToNSFWVoiceTriggersVoiceEnforcer(t *testing.T) {
 	assert.Len(t, rec.recheckedChannels, 1)
 }
 
+func TestUpdateChannel_SFWToNSFWVoiceWithGroupUpdateCapturesPresence(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "chan_voice_group_nsfw_owner")
+	serverID := ts.CreateTestServer(t, owner.ID, "NSFW Voice Group Capture")
+
+	log := logger.New("test")
+	permCache := rbac.NewPermissionCache(ts.Redis)
+	resolver := rbac.NewResolver(ts.DB, permCache, log)
+	auditWriter := rbac.NewAuditWriter(ts.DB, log)
+	rbacHandler := rbac.NewHandler(ts.DB, log, ts.Redis, ts.Hub, resolver, permCache, auditWriter)
+	presenceRec := &recordingChannelsPresenceRecheck{}
+	rbacHandler.SetPresenceRecheck(presenceRec)
+	mfaHandler := mfa.NewHandler(ts.DB, ts.Redis, log, nil, ts.Config.JWTSecret, nil, ts.Config.Environment)
+	serverEntCache := entitlements.NewServerCacheForInstance(ts.Redis, ts.DB, ts.Config.InstanceType)
+
+	h := channels.NewHandler(ts.DB, log, ts.Hub, resolver, ts.Redis, serverEntCache)
+	h.SetAuthorityHandler(rbacHandler)
+	h.SetMFAVerifier(mfaHandler)
+	rec := &recordingChannelsVoiceEnforcer{}
+	h.SetVoiceEnforcer(rec)
+
+	router := gin.New()
+	authMW := middleware.AuthRequired(ts.Config.JWTSecret, ts.Redis, ts.DB, nil)
+	router.PATCH(pathChannelsPrefix+":id", authMW, h.UpdateChannel)
+
+	groupID := createGroup(t, ts, serverID, "NSFW Capture Group", owner.AccessToken)
+	destinationGroupID := createGroup(t, ts, serverID, "NSFW Capture Destination", owner.AccessToken)
+	tests := []struct {
+		name        string
+		synced      bool
+		targetGroup string
+	}{
+		{name: "same synchronized group", synced: true, targetGroup: groupID},
+		{name: "unsynchronized group move", synced: false, targetGroup: destinationGroupID},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			voiceID := ts.CreateVoiceChannel(t, serverID, "sfw-group-voice")
+			assignChannelToCategory(t, ts, voiceID, groupID, tc.synced)
+
+			w := doNSFWLocalRequest(t, router, http.MethodPatch, pathChannelsPrefix+voiceID, map[string]any{
+				"name": "sfw-group-voice", "type": "voice", "group_id": tc.targetGroup, "is_nsfw": true,
+			}, owner.AccessToken)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.True(t, queryNSFWChannelFlag(t, ts, voiceID))
+			assert.Equal(t, [][]string{{voiceID}}, presenceRec.preparedChannels)
+			assert.Equal(t, 1, presenceRec.captured)
+			assert.Equal(t, 1, presenceRec.executed)
+			assert.Equal(t, [][2]string{{serverID, voiceID}}, rec.recheckedChannels)
+
+			presenceRec.preparedChannels = nil
+			presenceRec.captured = 0
+			presenceRec.executed = 0
+			rec.recheckedChannels = nil
+		})
+	}
+}
+
 func TestUnreadMetadata_NSFWAccessGate(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "unread_nsfw_owner")
