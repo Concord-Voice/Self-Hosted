@@ -194,7 +194,7 @@ func TestErasureRequestBudgetQueuesTheJobForTheWorker(t *testing.T) {
 	assert.Equal(t, len(channels)-erasureFenceBatchSize, pending)
 	require.Equal(t, 1, countUsers(t, db, erased), "the final transaction does not start")
 
-	assert.True(t, service.resumeOneErasureJob(context.Background()), "the worker resumes the released job at once")
+	assert.True(t, service.resumeOneErasureJob(context.Background(), time.Now()), "the worker resumes the released job at once")
 	assert.Equal(t, 0, countUsers(t, db, erased))
 	for _, channelID := range channels {
 		revoked, successor, found := channelRevocations(t, db, channelID)
@@ -257,12 +257,12 @@ func TestErasureWorkerResumesALapsedJob(t *testing.T) {
 	// A run in progress (the worker's or a repeated request's) holds a lease.
 	_, err := db.Exec(`UPDATE account_erasure_jobs SET lease_until = NOW() + INTERVAL '5 minutes' WHERE user_id = $1`, erased)
 	require.NoError(t, err)
-	assert.False(t, service.resumeOneErasureJob(context.Background()), "a held lease keeps the worker off the job")
+	assert.False(t, service.resumeOneErasureJob(context.Background(), time.Now()), "a held lease keeps the worker off the job")
 	require.Equal(t, 1, countUsers(t, db, erased))
 
 	_, err = db.Exec(`UPDATE account_erasure_jobs SET lease_until = NOW() - INTERVAL '1 second' WHERE user_id = $1`, erased)
 	require.NoError(t, err)
-	assert.True(t, service.resumeOneErasureJob(context.Background()))
+	assert.True(t, service.resumeOneErasureJob(context.Background(), time.Now()))
 	assert.Equal(t, 0, countUsers(t, db, erased))
 }
 

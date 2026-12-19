@@ -157,6 +157,20 @@ func TestMigration000240_GuardedDownAndReUp(t *testing.T) {
 	_, err = db.Exec(`INSERT INTO server_directory_listings (server_id, is_listed) VALUES ($1, TRUE)`, serverID)
 	require.NoError(t, err)
 	assertDownRefused000240(t, db, down240)
+
+	// A never-published draft has no invite, delisting timestamp or server
+	// description to trip the other guards. Its saved settings still matter.
+	_, err = db.Exec(`UPDATE server_directory_listings
+		SET is_listed = FALSE, primary_language = 'fr', tags = ARRAY['music']
+		WHERE server_id = $1`, serverID)
+	require.NoError(t, err)
+	assertDownRefused000240(t, db, down240)
+	var language, tag string
+	require.NoError(t, db.QueryRow(`SELECT primary_language, tags[1]
+		FROM server_directory_listings WHERE server_id = $1`, serverID).Scan(&language, &tag))
+	assert.Equal(t, "fr", language)
+	assert.Equal(t, "music", tag)
+
 	_, err = db.Exec(`DELETE FROM server_directory_listings WHERE server_id = $1`, serverID)
 	require.NoError(t, err)
 

@@ -8710,6 +8710,15 @@ paths:
                         - wing_mach1
                         - wing_mach2
                         - wing_mach3
+                        - squadron4_mach1
+                        - squadron4_mach2
+                        - squadron4_mach3
+                        - squadron8_mach1
+                        - squadron8_mach2
+                        - squadron8_mach3
+                        - squadron12_mach1
+                        - squadron12_mach2
+                        - squadron12_mach3
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
@@ -16164,10 +16173,11 @@ paths:
       description: 'Returns the authenticated user''s live subscription status
         (tier / status / source / expiry) for the Settings subscription page (#1304).
         The entitlement set (`GET /entitlements`) carries only the resolved tier;
-        this read adds the grant''s status, source (`code` | `stripe` | `seat`), and optional
-        period end. Server-authoritative from the JWT user_id
-        — never client-supplied. `seat`, `invites`, and `boost_slot` describe the
-        caller''s Wing seat and bundled server-boost slot; they carry user and server ids only.
+        this read adds the grant''s status, source (`code` | `stripe` | `seat` | `grace`),
+        and optional period end. Server-authoritative from the JWT user_id
+        — never client-supplied. `seat`, `seats`, `invites`, `grace`, and `boost_slot`
+        describe the caller''s Wing/Squadron seat roster, invites, post-Squadron conversion
+        grace, and bundled server-boost slot; they carry user and server ids only.
 
 
         When the user has no live subscription row the free-default shape is returned
@@ -16753,11 +16763,11 @@ paths:
       tags:
       - Platform
       summary: List the sellable subscription plans
-      description: 'Returns the sixteen sellable personal and bundled plans
-        (Supersonic, Wing, Hypersonic, and Wing+Mach, monthly and yearly) with
-        their Stripe prices, and whether the caller may buy one now. Registered
-        only when Stripe keys are configured on a non-self-hosted instance;
-        otherwise the route does not exist (404). Pending users (email not yet
+      description: 'Returns the thirty-four sellable personal, bundled, and group
+        plan prices (Supersonic, Wing, Hypersonic, Wing+Mach, and Squadron-4/-8/-12,
+        monthly and yearly) with their Stripe prices, and whether the caller may buy
+        one now. Registered only when Stripe keys are configured on a non-self-hosted
+        instance; otherwise the route does not exist (404). Pending users (email not yet
         verified) may call it.
 
 
@@ -16770,7 +16780,7 @@ paths:
 
 
         The catalog is read from Stripe and cached for 60 seconds. It is never
-        partial: if any of the sixteen prices is missing, archived or does not match,
+        partial: if any of the thirty-four prices is missing, archived or does not match,
         the answer is 503 `catalog_unavailable`. The response is `Cache-Control: no-store`.
 
 
@@ -16820,6 +16830,15 @@ paths:
                             - wing_mach1
                             - wing_mach2
                             - wing_mach3
+                            - squadron4_mach1
+                            - squadron4_mach2
+                            - squadron4_mach3
+                            - squadron8_mach1
+                            - squadron8_mach2
+                            - squadron8_mach3
+                            - squadron12_mach1
+                            - squadron12_mach2
+                            - squadron12_mach3
                         interval:
                           type: string
                           enum: [month, year]
@@ -16836,7 +16855,7 @@ paths:
                           description: Founders price per interval in cents, rounded down. Present only while founders pricing is active.
                         seat_capacity:
                           type: integer
-                          description: Total included account seats for seat-bearing plans (1 for Wing/Wing+Mach)
+                          description: Total included account seats for seat-bearing plans (1 for Wing/Wing+Mach, 3 for Squadron-4, 7 for Squadron-8, 11 for Squadron-12)
                         included_mach_tier:
                           type: string
                           enum: [mach1, mach2, mach3]
@@ -16876,10 +16895,12 @@ paths:
         method, a 35-minute expiry, and fixed return URLs. A card is collected
         up front. For the `supersonic` plan, an account with no historical Stripe
         subscription gets a 30-day trial; at its end the chosen plan is charged
-        unless canceled. Wing and bundled plans (`wing`, `hypersonic_mach*`,
-        `wing_mach*`) have 0 trial days and bill immediately. Accounts with an
-        earlier canceled or expired Stripe subscription are charged without another
-        trial. Any open Checkout of the caller is expired first.
+        unless canceled. Wing, bundled, and Squadron plans (`wing`, `hypersonic_mach*`,
+        `wing_mach*`, `squadron*_mach*`) have 0 trial days and bill immediately. Accounts
+        with an earlier canceled or expired Stripe subscription are charged without
+        another trial, except during an active post-Squadron `user_conversion_graces`
+        window on `supersonic`, which grants the remaining whole grace days (1–7).
+        Any open Checkout of the caller is expired first.
 
 
         Rate limit: 5 requests per 10 minutes.
@@ -16898,7 +16919,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -16938,7 +16959,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`manage_existing`: the caller already has a live Stripe subscription; manage it in the Portal. `seat_member`: the caller holds an active Wing seat; they leave the Wing before buying their own plan. `invoice_due`: an ended subscription left an invoice open; the caller pays it before a new subscription starts. The body names the oldest open invoice. `invoice_url` is present only when the hosted invoice URL is https on invoice.stripe.com. Uncollectible invoices do not block.'
+          description: '`manage_existing`: the caller already has a live Stripe subscription; manage it in the Portal. `seat_member`: the caller holds an active Wing or Squadron seat; they leave the seat (or enter `leaving` on Squadron) before buying their own plan. `invoice_due`: an ended subscription left an invoice open; the caller pays it before a new subscription starts. The body names the oldest open invoice. `invoice_url` is present only when the hosted invoice URL is https on invoice.stripe.com. Uncollectible invoices do not block.'
           content:
             application/json:
               schema:
@@ -16990,7 +17011,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -17057,7 +17078,7 @@ paths:
         '404':
           description: No mapped live subscription
         '409':
-          description: Same price, stale quote, pending cancellation, unmanaged schedule, `pending_plan_change` (withdraw the booked change first), or `payment_pending` (complete the previous invoice first)
+          description: Same price, stale quote, pending cancellation, unmanaged schedule, `seats_exceed_target_capacity` (`active_seats`, `target_capacity`), `pending_plan_change` (withdraw the booked change first), or `payment_pending` (complete the previous invoice first)
         '413':
           description: Request body too large
         '429':
@@ -17082,7 +17103,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -17268,7 +17289,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`not_wing_payer`: no live Wing. `seat_occupied`: a seat is open and `replace` is not set. `seat_cooldown` with `available_at`: the 30-day cooldown is running.'
+          description: '`not_wing_payer`: no live Wing or Squadron. `seat_occupied`: seat is open for this invitee or Wing seat is occupied without `replace`. `seat_capacity_full`: Squadron seat capacity reached. `seat_cooldown` with `available_at`: the 30-day Wing cooldown is running.'
           content:
             application/json:
               schema:
@@ -17351,6 +17372,62 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /billing/seats/{seat_id}:
+    delete:
+      tags:
+      - Platform
+      summary: Revoke a seat or withdraw a pending invite by seat ID
+      description: 'Revokes an active or leaving seat, or withdraws a pending
+        invite, owned by the caller''s live Wing or Squadron subscription. For
+        Squadron seats with at least 14 days of tenure, grants the former holder
+        a 7-day Supersonic conversion grace window and emits
+        `subscription_grace_started`. Both sides get `subscription_seat_updated`.
+
+        Registered only when Stripe keys are configured on a non-self-hosted
+        instance; otherwise the route does not exist (404). Requires a verified email.
+        Not gated by `BILLING_PURCHASE_MODE`.
+
+        Rate limit: 10 requests per hour per route.
+        '
+      operationId: revokeBillingSeatById
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: seat_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Seat ended
+        '404':
+          description: '`no_seat`: no matching open seat owned by the caller'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Email not verified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: '`billing_unavailable`: the database failed; nothing changed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /billing/seat/leave:
     post:
       tags:
@@ -17372,8 +17449,18 @@ paths:
       security:
       - BearerAuth: []
       responses:
+        '200':
+          description: Squadron seat entered the `leaving` state until `current_period_end`
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seat]
+                properties:
+                  seat:
+                    $ref: '#/components/schemas/SeatDTO'
         '204':
-          description: Left the Wing
+          description: Left the Wing immediately
         '404':
           description: '`no_seat`: the caller holds no active seat'
           content:
@@ -17453,7 +17540,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`own_subscription_active` with `current_period_end`: the caller pays for their own plan. `already_seat_member`: the caller already holds a seat. `seat_cooldown` with `available_at`: the payer''s cooldown is running.'
+          description: '`own_subscription_active` with `current_period_end`: the caller pays for their own Stripe plan. `already_seat_member`: the caller already holds a seat. `seat_cooldown` with `available_at`: the Wing payer''s cooldown is running. `squadron_rejoin_cooldown`: 30-day rejoin cooldown on this Squadron. `squadron_join_limit`: max 3 Squadron joins per 30 days. `seat_capacity_full`: Squadron capacity reached.'
           content:
             application/json:
               schema:
@@ -17549,8 +17636,8 @@ paths:
       tags:
       - Platform
       summary: Assign or move the caller's included bundle boost slot to a server
-      description: 'Assigns or moves the authenticated user''s live Hypersonic or
-        Wing+Mach included boost slot to a server they belong to. Requires a verified
+      description: 'Assigns or moves the authenticated user''s live Hypersonic,
+        Wing+Mach, or Squadron included boost slot to a server they belong to. Requires a verified
         email address. Initial assignment is exempt from cooldown; moving from one
         server to another enforces a 72-hour reassignment cooldown. Registered only
         when Stripe keys are configured on a non-self-hosted instance.
@@ -23053,6 +23140,12 @@ paths:
 
         | `channel_purged` | `channel_id`, `purged_by`, `deleted_count`, `range` | Channel purge event, including scoped invalidations from a server purge. Never uses the expiry variant. |
 
+        | `subscription_seat_invite` | `invite_id`, `expires_at` | New Wing or Squadron seat invite received. |
+
+        | `subscription_seat_updated` | `seat_id`, `state` | Seat state transitioned (`active`, `leaving`, `declined`, `expired`, `revoked`, `left`). |
+
+        | `subscription_grace_started` | `source_plan`, `grace_until` | Post-Squadron 7-day Supersonic conversion grace started. |
+
         | `error` | `message`; optional `code` | Error. A channel or DM send refused by the permanent message-ID quota has `data.code: message_storage_capacity`. |
 
         A `message_storage_capacity` response includes the original `nonce`
@@ -25734,9 +25827,11 @@ components:
         status:
           type: string
           description: The subscription status. `none` when there is no live row
-            (the free-default shape); otherwise the live DB status.
+            (the free-default shape); `grace` during a post-Squadron conversion
+            grace window; otherwise the live DB status.
           enum:
           - none
+          - grace
           - active
           - trialing
           - past_due
@@ -25748,6 +25843,7 @@ components:
           - code
           - stripe
           - seat
+          - grace
           example: code
         current_period_end:
           type: string
@@ -25778,6 +25874,19 @@ components:
           $ref: '#/components/schemas/SubscriptionCode'
         seat:
           $ref: '#/components/schemas/SubscriptionSeat'
+        seats:
+          type: array
+          description: Multi-seat roster for Squadron/Wing payers and active/leaving members.
+          items:
+            $ref: '#/components/schemas/SubscriptionSeat'
+        grace:
+          type: object
+          properties:
+            source_plan:
+              type: string
+            grace_until:
+              type: string
+              format: date-time
         invites:
           type: array
           description: Open Wing invites the caller may answer. Absent
@@ -25788,8 +25897,8 @@ components:
           $ref: '#/components/schemas/BoostSlot'
     BoostSlot:
       type: object
-      description: The caller's included server boost slot on a Hypersonic or
-        Wing+Mach bundled subscription.
+      description: The caller's included server boost slot on a Hypersonic,
+        Wing+Mach, or Squadron bundled subscription.
       required:
       - slot_id
       - tier
@@ -25834,6 +25943,7 @@ components:
           enum:
           - pending
           - active
+          - leaving
           - expired
         counterpart_user_id:
           type: string
@@ -25843,6 +25953,10 @@ components:
           type: string
           format: date-time
           description: Present while the payer's invite is pending.
+        leaving_at:
+          type: string
+          format: date-time
+          description: Present when a Squadron member entered the `leaving` state.
         next_swap_at:
           type: string
           format: date-time
@@ -25893,6 +26007,7 @@ components:
           enum:
           - pending
           - active
+          - leaving
         payer_user_id:
           type: string
           format: uuid
@@ -25900,6 +26015,9 @@ components:
           type: string
           format: uuid
         invite_expires_at:
+          type: string
+          format: date-time
+        leaving_at:
           type: string
           format: date-time
     SubscriptionStripe:
@@ -25963,7 +26081,7 @@ components:
           description: True while Stripe still links a schedule to the subscription, including after a booked change takes effect. The desktop uses in-app cancellation while true.
         pending_plan:
           type: string
-          enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+          enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
           description: Booked next-period plan, when present.
         pending_interval:
           type: string
@@ -26796,7 +26914,7 @@ components:
         is_nsfw:
           type: boolean
           nullable: true
-          description: Optional update to the channel's 18+ NSFW flag (#718). Updating a voice channel syncs its linked text channel.
+          description: Omit this field or send null to keep the current NSFW setting. Send true to enable it or false to clear it. Updating a voice channel also updates its linked text channel.
         emoji:
           type: string
           nullable: true

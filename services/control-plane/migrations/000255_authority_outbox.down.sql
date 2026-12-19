@@ -1,4 +1,4 @@
--- 000250_authority_outbox.down.sql
+-- 000255_authority_outbox.down.sql
 -- Drops the authority outbox, its index and its trigger. Rollback refuses while any request
 -- is still pending: a pending row is a signed request the authority may not
 -- have received, and dropping it would lose the only copy of its bytes. Let
