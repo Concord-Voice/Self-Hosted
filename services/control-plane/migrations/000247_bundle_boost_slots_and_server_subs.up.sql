@@ -52,9 +52,10 @@ ALTER TABLE server_subscriptions
         FOREIGN KEY (bundle_slot_id) REFERENCES bundle_boost_slots(id) ON DELETE CASCADE NOT VALID;
 
 -- Replaced in the next statement within the same transaction by the widened source allowlist.
--- squawk-ignore ban-drop-constraint
 ALTER TABLE server_subscriptions
+-- squawk-ignore ban-drop-constraint
     DROP CONSTRAINT IF EXISTS server_subscriptions_source_check,
+-- squawk-ignore ban-drop-constraint
     DROP CONSTRAINT IF EXISTS server_subscriptions_bundle_slot_check;
 
 ALTER TABLE server_subscriptions

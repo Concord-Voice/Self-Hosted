@@ -1,15 +1,17 @@
 SET LOCAL lock_timeout = '3s';
 
 -- Increasing VARCHAR(16) to VARCHAR(32) is metadata-only in PostgreSQL 16 (no table rewrite).
--- squawk-ignore changing-column-type
 ALTER TABLE subscriptions
+-- squawk-ignore changing-column-type
     ALTER COLUMN plan TYPE VARCHAR(32),
+-- squawk-ignore changing-column-type
     ALTER COLUMN pending_plan TYPE VARCHAR(32);
 
 -- Replaced in the next statement within the same transaction by widened plan allowlists.
--- squawk-ignore ban-drop-constraint
 ALTER TABLE subscriptions
+-- squawk-ignore ban-drop-constraint
     DROP CONSTRAINT IF EXISTS subscriptions_plan_check,
+-- squawk-ignore ban-drop-constraint
     DROP CONSTRAINT IF EXISTS subscriptions_pending_plan_check;
 
 ALTER TABLE subscriptions
