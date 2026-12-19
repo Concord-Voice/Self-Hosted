@@ -83,7 +83,13 @@ const (
 	// memberSeatQuery: the caller's active or leaving seat, entitling or not,
 	// with the parent's tier, status and period end for the legacy top-level fields.
 	memberSeatQuery = `SELECT s.id, s.payer_user_id, s.state, s.leaving_at, subscriptions.tier, subscriptions.status,
-	       subscriptions.current_period_end, (` + entitlements.LiveSeatParentPredicate + `)
+	       subscriptions.current_period_end,
+	       (s.state IN ('active', 'leaving')
+	        AND subscriptions.source = 'stripe'
+	        AND subscriptions.plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3', 'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3', 'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3', 'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')
+	        AND subscriptions.tier = 'premium'
+	        AND subscriptions.status IN ('active', 'trialing', 'past_due')
+	        AND subscriptions.current_period_end > NOW() - INTERVAL '6 hours')
 	  FROM subscription_seats s
 	  JOIN subscriptions ON subscriptions.id = s.subscription_id
 	 WHERE s.holder_user_id = $1 AND s.state IN ('active', 'leaving')`

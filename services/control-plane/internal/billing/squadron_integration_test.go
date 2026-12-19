@@ -3,8 +3,10 @@ package billing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -508,4 +510,200 @@ func TestSquadron_AcceptGuardsAndShortTenureTrimAndDecline(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, leave(env.Svc, noSeatUser).Code)
 	assert.Equal(t, http.StatusConflict, invite(env.Svc, noSeatUser, friends[4], false).Code)
 	assert.Equal(t, http.StatusNotFound, invite(env.Svc, payer, noSeatUser, false).Code)
+}
+
+type stubVersionedChanger struct{ err error }
+
+func (s stubVersionedChanger) OnTierChange(context.Context, uuid.UUID, string, string) error {
+	return s.err
+}
+
+func (s stubVersionedChanger) OnTierChangeVersioned(context.Context, uuid.UUID, string, string, int64) error {
+	return s.err
+}
+
+type stubDropSeatNotifier struct{}
+
+func (stubDropSeatNotifier) NotifySeat(context.Context, uuid.UUID, string, map[string]any) bool {
+	return false
+}
+
+func TestSquadron_SeatErrorAndEdgeCoverage(t *testing.T) {
+	env := newSeatEnv(t)
+	now := time.Now().UTC()
+	env.Svc.now = func() time.Time { return now }
+
+	// 1. errSeatRefused.Error()
+	assert.Equal(t, "billing: seat refused: "+seatErrOccupied, refuse(http.StatusConflict, seatErrOccupied).Error())
+
+	// 2. Unauthenticated seatCaller guards (401) across all 6 seat handlers.
+	callNoAuth := func(method, path string, body string, fn func(*gin.Context), params ...gin.Param) int {
+		gin.SetMode(gin.TestMode)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		if body != "" {
+			c.Request = httptest.NewRequest(method, path, strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+		} else {
+			c.Request = httptest.NewRequest(method, path, nil)
+		}
+		c.Params = params
+		fn(c)
+		return w.Code
+	}
+	validInviteBody := `{"user_id":"` + uuid.NewString() + `"}`
+	assert.Equal(t, http.StatusUnauthorized, callNoAuth(http.MethodPost, "/billing/seat/invite", validInviteBody, env.Svc.SeatInvite))
+	assert.Equal(t, http.StatusUnauthorized, callNoAuth(http.MethodDelete, "/billing/seat", "", env.Svc.SeatRevoke))
+	assert.Equal(t, http.StatusUnauthorized, callNoAuth(http.MethodDelete, "/billing/seats/"+uuid.NewString(), "", env.Svc.SeatRevokeByID, gin.Param{Key: "seat_id", Value: uuid.NewString()}))
+	assert.Equal(t, http.StatusUnauthorized, callNoAuth(http.MethodPost, "/billing/seat/leave", "", env.Svc.SeatLeave))
+	assert.Equal(t, http.StatusUnauthorized, callNoAuth(http.MethodPost, "/billing/seat/accept", "", env.Svc.SeatAccept))
+	assert.Equal(t, http.StatusUnauthorized, callNoAuth(http.MethodPost, "/billing/seat/decline", "", env.Svc.SeatDecline))
+
+	// 3. SeatInvite invalid JSON (400) & SeatRevokeByID invalid/unknown UUID (404) & SeatDecline missing invite (404).
+	payer, subID, _ := env.squadronPayer(t, PlanSquadron4Mach1, LookupKeySquadron4Mach1Monthly)
+	f1 := env.friend(t, payer)
+	gin.SetMode(gin.TestMode)
+	{
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/billing/seat/invite", strings.NewReader("{bad"))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set("user_id", payer.String())
+		env.Svc.SeatInvite(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	}
+	assert.Equal(t, http.StatusNotFound, revokeByID(env.Svc, payer, "not-a-uuid").Code)
+	assert.Equal(t, http.StatusNotFound, revokeByID(env.Svc, payer, uuid.NewString()).Code)
+	assert.Equal(t, http.StatusNotFound, decline(env.Svc, f1, uuid.NewString()).Code)
+	assert.Equal(t, http.StatusNotFound, invite(env.Svc, payer, payer, false).Code)
+	for _, fn := range []func(*gin.Context){env.Svc.SeatAccept, env.Svc.SeatDecline} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/billing/seat/x", strings.NewReader("{bad"))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set("user_id", f1.String())
+		fn(c)
+		assert.Equal(t, http.StatusNotFound, w.Code)
+	}
+
+	// 4. Revoke pending Squadron invite via SeatRevokeByID (204) and verify revokeEndReason("", SeatStatePending).
+	pendingSeatID := invitedSeat(t, env.Svc, payer, f1)
+	assert.Equal(t, http.StatusNoContent, revokeByID(env.Svc, payer, pendingSeatID).Code)
+	reason, ok := revokeEndReason("ended")
+	assert.False(t, ok)
+	assert.Empty(t, reason)
+
+	// 5. Direct locked-tx edge guards: parentLive false, inviteLocked not-payer, readSeatParentPlanLocked/revokeSeatLocked/leaveSquadronLocked/endOpenSeatLocked/validateAcceptPreconditions missing rows.
+	var sq4SubRow uuid.UUID
+	require.NoError(t, env.DB.QueryRow(`SELECT id FROM subscriptions WHERE stripe_subscription_id = $1`, subID).Scan(&sq4SubRow))
+	missingID := uuid.New()
+	tx, err := env.DB.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	live, _, err := parentLive(context.Background(), tx, missingID, payer)
+	require.NoError(t, err)
+	assert.False(t, live)
+
+	_, err = env.Svc.inviteLocked(context.Background(), tx, map[uuid.UUID]bool{payer: true, f1: true}, seatInviteOp{
+		subRowID: missingID, payer: payer, invitee: f1,
+	})
+	var ref *errSeatRefused
+	require.ErrorAs(t, err, &ref)
+	assert.Equal(t, seatErrNotPayer, ref.class)
+
+	_, err = readSeatParentPlanLocked(context.Background(), tx, missingID)
+	require.ErrorAs(t, err, &ref)
+	assert.Equal(t, seatErrNoSeat, ref.class)
+
+	_, err = env.Svc.revokeSeatLocked(context.Background(), tx, missingID, payer, f1)
+	require.ErrorAs(t, err, &ref)
+	assert.Equal(t, seatErrNoSeat, ref.class)
+
+	_, err = env.Svc.leaveSquadronLocked(context.Background(), tx, missingID, payer, f1)
+	require.ErrorAs(t, err, &ref)
+	assert.Equal(t, seatErrNoSeat, ref.class)
+
+	_, err = env.Svc.endOpenSeatLocked(context.Background(), tx, missingID, payer, f1, func(string) (string, string, bool) { return "", "", false })
+	require.ErrorAs(t, err, &ref)
+	assert.Equal(t, seatErrNoSeat, ref.class)
+
+	_, _, err = env.Svc.validateAcceptPreconditions(context.Background(), tx, map[uuid.UUID]bool{payer: false, f1: true}, missingID, payer, f1)
+	require.ErrorAs(t, err, &ref)
+	assert.Equal(t, seatErrInviteNotFound, ref.class)
+
+	_, _, err = env.Svc.validateAcceptPreconditions(context.Background(), tx, map[uuid.UUID]bool{payer: true, f1: true}, missingID, payer, f1)
+	require.ErrorAs(t, err, &ref)
+	assert.Equal(t, seatErrInviteNotFound, ref.class)
+
+	// Wing 30-day cooldown refusal via checkAcceptCooldownAndCap.
+	wingPayer := dbtest.CreateUser(t, env.DB)
+	wingSubRow := uuid.New()
+	_, err = env.DB.Exec(`INSERT INTO subscriptions (id, user_id, tier, status, source, current_period_end, stripe_customer_id, stripe_subscription_id, plan)
+		VALUES ($1, $2, 'premium', 'active', 'stripe', $3, $4, $5, $6)`,
+		wingSubRow, wingPayer, now.Add(30*24*time.Hour), "cus_w_"+uuid.NewString()[:8], "sub_w_"+uuid.NewString()[:8], PlanWing)
+	require.NoError(t, err)
+	priorHolder := dbtest.CreateUser(t, env.DB)
+	_, err = env.DB.Exec(`INSERT INTO subscription_seats (subscription_id, payer_user_id, holder_user_id, state, invite_expires_at, activated_at, ended_at, end_reason)
+		VALUES ($1, $2, $3, 'revoked', $4, $5, $6, $7)`,
+		wingSubRow, wingPayer, priorHolder, now.Add(7*24*time.Hour), now.Add(-2*24*time.Hour), now.Add(-24*time.Hour), seatEndPayerRevoked)
+	require.NoError(t, err)
+	err = env.Svc.checkAcceptCooldownAndCap(context.Background(), tx, wingSubRow, wingPayer, f1, PlanWing)
+	require.ErrorAs(t, err, &ref)
+	assert.Equal(t, seatErrCooldown, ref.class)
+
+	// reconcileLiveSeats returns nil immediately when Plan is not valid.
+	var recOut seatOutcome
+	require.NoError(t, env.Svc.reconcileLiveSeats(context.Background(), tx, &recOut, reconcileSeatsParams{}, ""))
+	_ = tx.Rollback()
+	befriend(t, env.DB, wingPayer, f1)
+	assert.Equal(t, http.StatusConflict, invite(env.Svc, wingPayer, f1, true).Code)
+
+	// 6. Canceled context triggers seatFailed 503 non-refusal error branch.
+	{
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		c.Request = httptest.NewRequest(http.MethodDelete, "/billing/seat", nil).WithContext(canceledCtx)
+		c.Set("user_id", payer.String())
+		env.Svc.SeatRevoke(c)
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	}
+
+	// 7. afterSeatCommit with VersionedTierChanger (error branch) and SeatNotifier returning false.
+	origChanger := env.Svc.Changer
+	origSeatNotif := env.Svc.Seats
+	env.Svc.Changer = stubVersionedChanger{err: errors.New("push failed")}
+	env.Svc.Seats = stubDropSeatNotifier{}
+	env.Svc.afterSeatCommit(context.Background(), seatOutcome{
+		tiers: []tierMove{{user: f1, before: entitlements.TierFree, after: entitlements.TierPremium, version: 1}},
+		changes: []seatChange{{
+			seatID: uuid.New(), payer: payer, holder: f1, state: SeatStateRevoked,
+		}},
+	})
+	env.Svc.Changer = origChanger
+	env.Svc.Seats = origSeatNotif
+
+	// 8. drift.go expireLeavingSeats skips tier downgrade when holder holds another live premium sub.
+	leavingHolder := env.friend(t, payer)
+	sLeave := invitedSeat(t, env.Svc, payer, leavingHolder)
+	require.Equal(t, http.StatusOK, accept(env.Svc, leavingHolder, sLeave).Code)
+	require.Equal(t, http.StatusOK, leave(env.Svc, leavingHolder).Code)
+	_, err = env.DB.Exec(`UPDATE subscription_seats SET leaving_at = $1 WHERE id = $2`, now.Add(-48*time.Hour), sLeave)
+	require.NoError(t, err)
+	_, err = env.DB.Exec(`INSERT INTO subscriptions (user_id, tier, status, source, current_period_end, stripe_customer_id, stripe_subscription_id, plan)
+		VALUES ($1, 'premium', 'active', 'stripe', $2, $3, $4, 'supersonic')`,
+		leavingHolder, now.Add(30*24*time.Hour), "cus_lh_"+uuid.NewString()[:8], "sub_lh_"+uuid.NewString()[:8])
+	require.NoError(t, err)
+	require.NoError(t, env.Svc.expireLeavingSeats(context.Background(), &DriftReport{}))
+
+	// 9. Wing replace: true over an active seat past its 30d cooldown covers displaced-holder lock path.
+	wingPayer2, _, _ := env.squadronPayer(t, PlanWing, LookupKeyWingMonthly)
+	w1, w2 := env.friend(t, wingPayer2), env.friend(t, wingPayer2)
+	sW1 := invitedSeat(t, env.Svc, wingPayer2, w1)
+	require.Equal(t, http.StatusOK, accept(env.Svc, w1, sW1).Code)
+	_, err = env.DB.Exec(`UPDATE subscription_seats SET activated_at = $1 WHERE id = $2`, now.Add(-31*24*time.Hour), sW1)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusCreated, invite(env.Svc, wingPayer2, w2, true).Code)
 }
