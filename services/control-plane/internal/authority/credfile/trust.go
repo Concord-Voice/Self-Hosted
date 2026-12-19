@@ -15,6 +15,10 @@ import (
 // credentials' opener, so the parent passes dirRule as opened and the file
 // is judged as opened; and the read stops at limit. The files are public, so
 // only writing is refused: trustFileRule. A refusal names v, never the path.
+//
+// Never read a secret with it: the rule allows a file that root owns or that
+// group and other can read, skips the ACL check and works off Linux. A key
+// is read only by ReadKey.
 func ReadTrustFile(v, path string, limit int) ([]byte, error) {
 	euid, err := Geteuid()
 	if err != nil {

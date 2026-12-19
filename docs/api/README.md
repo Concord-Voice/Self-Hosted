@@ -113,9 +113,9 @@ It prints the union of supported operations from both surfaces and the
 `verify-openapi-coverage` CI job checks it against the router in both drift
 directions, so it cannot fall behind the way this table can.
 
-As of 2026-12-18, `openapi.yaml` defines 333 operations across 28 tags
+As of 2026-12-19, `openapi.yaml` defines 335 operations across 28 tags
 (24 tags are declared in its top-level list). The 4 `Admin Metrics` operations
-in `admin-metrics.openapi.yaml` bring the total to 337 supported operations.
+in `admin-metrics.openapi.yaml` bring the total to 339 supported operations.
 
 | Tag | Ops | Representative paths | Auth |
 | --- | ---: | --- | --- |
@@ -145,7 +145,7 @@ in `admin-metrics.openapi.yaml` bring the total to 337 supported operations.
 | Attestation | 4 | `/attestation/verify`, `/internal/attestation/publish/{binary,spa}` | Bearer |
 | Redemption | 2 | `/redeem`, `/admin/redemption/codes` | Bearer; the admin path additionally requires an admin token |
 | Feedback | 1 | `/feedback` | Bearer |
-| Platform | 19 | `/client/config`, `/server/capabilities`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config` and `server/capabilities` public (rate-limited), the rest Bearer |
+| Platform | 21 | `/client/config`, `/server/capabilities`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config` and `server/capabilities` public (rate-limited), the rest Bearer |
 | WebSocket | 1 | `/ws` | Ticket or Bearer |
 | Admin Metrics | 4 | `/admin/api/v1/*` — see [admin-metrics.openapi.yaml](./admin-metrics.openapi.yaml) | Admin token |
 

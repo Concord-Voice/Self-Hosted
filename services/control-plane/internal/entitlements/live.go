@@ -53,7 +53,7 @@ type Querier interface {
 // paused, unpaid, past its period, malformed (tier free) or no longer a Wing
 // suspends the seat through this join, with no write.
 const LiveSeatParentPredicate = `s.state = 'active'
-	AND subscriptions.source = 'stripe' AND subscriptions.plan = 'wing'
+	AND subscriptions.source = 'stripe' AND subscriptions.plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3')
 	AND subscriptions.tier = 'premium' AND ` + LiveRowPredicate
 
 // resolveTierQuery reads the tier of every live row the user holds, and the

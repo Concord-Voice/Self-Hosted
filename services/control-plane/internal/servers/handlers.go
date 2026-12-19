@@ -73,12 +73,12 @@ type Handler struct {
 	mfaVerifier             MFAVerifier
 	redis                   *redis.Client
 	securityEvents          securityevent.Emitter
-	directorySearchSyncHook func(ctx context.Context, tx *sql.Tx, serverID, serverName string) error
+	directorySearchSyncHook func(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error
 }
 
 // SetDirectorySearchSyncHook registers an optional transactional hook invoked
 // after a server's name is updated so Airspace directory search stays in sync.
-func (h *Handler) SetDirectorySearchSyncHook(fn func(ctx context.Context, tx *sql.Tx, serverID, serverName string) error) {
+func (h *Handler) SetDirectorySearchSyncHook(fn func(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error) {
 	h.directorySearchSyncHook = fn
 }
 

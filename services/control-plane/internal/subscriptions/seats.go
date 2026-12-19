@@ -64,7 +64,7 @@ const (
 	  LEFT JOIN subscription_seats s
 	    ON s.subscription_id = subscriptions.id AND s.state IN ('pending', 'active')
 	 WHERE subscriptions.user_id = $1 AND subscriptions.source = 'stripe'
-	   AND subscriptions.plan = 'wing' AND subscriptions.tier = 'premium'
+	   AND subscriptions.plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3') AND subscriptions.tier = 'premium'
 	   AND ` + entitlements.LiveRowPredicate + `
 	 ORDER BY subscriptions.current_period_end DESC, subscriptions.created_at DESC, subscriptions.id
 	 LIMIT 1`
@@ -90,7 +90,7 @@ const (
 	  FROM subscription_seats s
 	  JOIN subscriptions ON subscriptions.id = s.subscription_id
 	 WHERE s.holder_user_id = $1 AND s.state = 'pending' AND s.invite_expires_at > NOW()
-	   AND subscriptions.source = 'stripe' AND subscriptions.plan = 'wing'
+	   AND subscriptions.source = 'stripe' AND subscriptions.plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3')
 	   AND subscriptions.tier = 'premium' AND ` + entitlements.LiveRowPredicate + `
 	 ORDER BY s.invited_at DESC, s.id`
 )
