@@ -221,15 +221,13 @@ func scanClaim(row *sql.Row) (*claim, error) {
 }
 
 // attemptAndSettle sends c's stored bytes outside any transaction, under
-// the per-request deadline, and records the answer. When ctx itself ended
+// the per-request deadline, and records the answer. The record runs under a
+// context derived from ctx, so when ctx itself ended the record fails and
 // nothing is recorded: the lease runs out and the row is sent again.
 func (w *Worker) attemptAndSettle(ctx context.Context, c claim) error {
 	sctx, cancel := context.WithTimeout(ctx, w.timeout)
 	status, body, err := w.poster.Post(sctx, c.lane, c.endpoint, c.body)
 	cancel()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
 	v := classify(c.key, c.endpoint, status, body, err)
 	rctx, rcancel := context.WithTimeout(ctx, recordTimeout)
 	defer rcancel()

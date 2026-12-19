@@ -632,16 +632,77 @@ func TestRunSendsDueRowsUntilCancelled(t *testing.T) {
 // silent retry.
 func TestADatabaseFailureReachesTheErrorHook(t *testing.T) {
 	db := outboxDB(t)
-	w, _, ev := testWorker(t, db, fakePoster(nil))
+	t.Run("the due claim", func(t *testing.T) {
+		w, _, ev := testWorker(t, db, fakePoster(nil))
+		w.db = closedDB(t)
+		worked, err := w.step(t.Context())
+		assert.False(t, worked)
+		require.Error(t, err)
+		assert.Equal(t, []string{OpClaim}, ev.errs)
+	})
+	t.Run("Deliver's claim", func(t *testing.T) {
+		r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+		insert(t, db, r)
+		w, _, ev := testWorker(t, db, fakePoster(nil))
+		w.db = closedDB(t)
+		_, err := w.Deliver(t.Context(), r.Key)
+		require.Error(t, err)
+		assert.Equal(t, []string{OpClaim}, ev.errs)
+	})
+	// The database goes away while the answer is in flight: the record
+	// fails, reaches the hook as a record failure, and Deliver returns it.
+	for name, answer := range map[string]func(Key) (int, []byte){
+		"a retry record": func(Key) (int, []byte) { return http.StatusServiceUnavailable, nil },
+		"a final record": func(k Key) (int, []byte) { return http.StatusOK, committedBody(t, k) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+			insert(t, db, r)
+			closed := closedDB(t)
+			var w *Worker
+			w, _, ev := testWorker(t, db, fakePoster(func(context.Context, send.Lane, send.Endpoint, []byte) (int, []byte, error) {
+				w.db = closed
+				status, body := answer(r.Key)
+				return status, body, nil
+			}))
+			_, err := w.Deliver(t.Context(), r.Key)
+			require.Error(t, err)
+			assert.Equal(t, []string{OpRecord}, ev.errs)
+			got := read(t, db, r.Key)
+			assert.Equal(t, StatePending, got.State, "nothing was recorded")
+		})
+	}
+}
+
+// A shutdown during the send records nothing and reports no database
+// failure: the lease runs out and the row is sent again.
+func TestAShutdownDuringTheSendRecordsNothing(t *testing.T) {
+	db := outboxDB(t)
+	r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+	insert(t, db, r)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w, _, ev := testWorker(t, db, fakePoster(func(context.Context, send.Lane, send.Endpoint, []byte) (int, []byte, error) {
+		cancel()
+		return http.StatusOK, committedBody(t, r.Key), nil
+	}))
+	_, err := w.Deliver(ctx, r.Key)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, ev.errs)
+	got := read(t, db, r.Key)
+	assert.Equal(t, StatePending, got.State)
+	assert.Equal(t, 1, got.Attempts)
+	assert.False(t, got.ClaimedUntil.IsZero(), "the lease stands until it runs out")
+}
+
+// closedDB is a pool on the test database that is already closed, so every
+// statement on it fails at once.
+func closedDB(t *testing.T) *sql.DB {
+	t.Helper()
 	closed, err := sql.Open("postgres", testdb.DatabaseURL())
 	require.NoError(t, err)
 	require.NoError(t, closed.Close())
-	w.db = closed
-
-	worked, err := w.step(t.Context())
-	assert.False(t, worked)
-	require.Error(t, err)
-	assert.Equal(t, []string{OpClaim}, ev.errs)
+	return closed
 }
 
 // A resolved row is final in the schema: the runtime role's column grants

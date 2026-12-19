@@ -161,9 +161,6 @@ func parseLane(s string) (send.Lane, error) {
 	return 0, errors.New("outbox: a stored row names an unknown lane")
 }
 
-const rowColumns = `account_id, request_id, endpoint, lane, op, body, intent_digest, state, outcome,
-	attempts, next_attempt_at, claimed_until, last_error_class, created_at, resolved_at`
-
 // ClaimForWriteTx locks key for the rest of tx and returns its row, or nil
 // when no row is stored. A caller about to sign runs it first: a stored row
 // with the same intent digest (CheckExisting) is returned as it is, without
@@ -201,8 +198,9 @@ func ClaimForWriteTx(ctx context.Context, tx *sql.Tx, key Key) (*Row, error) {
 		claimed, resolved     sql.NullTime
 		lastClass             sql.NullString
 	)
-	err := tx.QueryRowContext(ctx, `SELECT `+rowColumns+` FROM authority_outbox
-		WHERE account_id = $1 AND request_id = $2 FOR UPDATE`, key.AccountID, key.RequestID).Scan(
+	err := tx.QueryRowContext(ctx, `SELECT account_id, request_id, endpoint, lane, op, body, intent_digest,
+		state, outcome, attempts, next_attempt_at, claimed_until, last_error_class, created_at, resolved_at
+		FROM authority_outbox WHERE account_id = $1 AND request_id = $2 FOR UPDATE`, key.AccountID, key.RequestID).Scan(
 		&r.AccountID, &r.RequestID, &endpoint, &lane, &r.Op, &r.Body, &r.IntentDigest, &state, &r.Outcome,
 		&r.Attempts, &r.NextAttemptAt, &claimed, &lastClass, &r.CreatedAt, &resolved)
 	if errors.Is(err, sql.ErrNoRows) {
