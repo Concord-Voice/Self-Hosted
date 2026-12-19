@@ -29,6 +29,12 @@ type TierChanger interface {
 	OnTierChange(ctx context.Context, userID uuid.UUID, oldTier, newTier string) error
 }
 
+// VersionedTierChanger is an optional extension of TierChanger that forwards
+// the committed monotonic entitlement version for cross-replica NATS fan-out.
+type VersionedTierChanger interface {
+	OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error
+}
+
 // tierChangeAdapter binds TierChanger to entitlements.OnTierChange, as the
 // subscriptions package does for its expiry sweep.
 type tierChangeAdapter struct {
@@ -38,6 +44,10 @@ type tierChangeAdapter struct {
 
 func (a tierChangeAdapter) OnTierChange(ctx context.Context, userID uuid.UUID, oldTier, newTier string) error {
 	return entitlements.OnTierChange(ctx, a.cache, a.notifier, userID, oldTier, newTier)
+}
+
+func (a tierChangeAdapter) OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error {
+	return entitlements.OnTierChangeVersioned(ctx, a.cache, a.notifier, userID, oldTier, newTier, changeVersion)
 }
 
 // NewTierChanger returns the production TierChanger over the shared cache and

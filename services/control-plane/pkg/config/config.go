@@ -456,6 +456,12 @@ type Config struct {
 	// FLAGGED for review: replace with a real platform-admin role + portal
 	// (deferred follow-on epic, spec §10). #nosec G117 -- config field name.
 	RedemptionAdminToken string // #nosec G117 -- config field name, secret loaded from env
+
+	// DirectoryAdminToken gates the reactive TOS delist/reinstate HTTP
+	// endpoints (POST /api/v1/admin/directory/servers/:id/{delist,reinstate}, #719).
+	// Mirrors RedemptionAdminToken: empty disables the HTTP admin directory
+	// endpoints (503); set-yet-weak (<32 chars) is fatal at config load.
+	DirectoryAdminToken string // #nosec G117 -- config field name, secret loaded from env
 }
 
 // recoveryLegacyCodeDisabled reads RECOVERY_LEGACY_CODE. Unset keeps the
@@ -625,6 +631,7 @@ func Load() (*Config, error) {
 		// the constant-time compare always fail). Empty disables the HTTP gen
 		// endpoint; production guard enforces it when generation is enabled.
 		RedemptionAdminToken:      strings.TrimSpace(getEnv("REDEMPTION_ADMIN_TOKEN", "")), // #nosec G101 -- env var name, not a secret
+		DirectoryAdminToken:       strings.TrimSpace(getEnv("DIRECTORY_ADMIN_TOKEN", "")),  // #nosec G101 -- env var name, not a secret
 		RequireClientAttestation:  getEnv("REQUIRE_CLIENT_ATTESTATION", "false") == "true",
 		AttestationTokenTTL:       parseAttestationTokenTTL(getEnv("ATTESTATION_TOKEN_TTL", "2h")),
 		AttestationPruneInterval:  parseAttestationPruneInterval(getEnv("ATTESTATION_PRUNE_INTERVAL", "6h")),
@@ -1502,6 +1509,10 @@ func (c *Config) validateProduction() error {
 		// require ≥32 chars when present. Generate with: openssl rand -hex 32.
 		{c.RedemptionAdminToken != "" && len(c.RedemptionAdminToken) < 32,
 			"REDEMPTION_ADMIN_TOKEN must be ≥32 chars when set (it gates the admin code-generation endpoint). Generate with: openssl rand -hex 32. Leave it unset to disable the HTTP generation endpoint (CLI issuance still works)."},
+		// #719 — directory moderation admin token. Unset disables HTTP admin delist/reinstate;
+		// set-yet-weak (<32 chars) is fatal.
+		{c.DirectoryAdminToken != "" && len(c.DirectoryAdminToken) < 32,
+			"DIRECTORY_ADMIN_TOKEN must be ≥32 chars when set (it gates the admin directory delist/reinstate endpoints). Generate with: openssl rand -hex 32."},
 		// CV-CAN-014 — a wildcard ALLOWED_ORIGINS is a CWE-942 credentialed
 		// cross-origin hijack: middleware/cors.go reflects the request Origin
 		// AND sets Access-Control-Allow-Credentials: true when the allowlist

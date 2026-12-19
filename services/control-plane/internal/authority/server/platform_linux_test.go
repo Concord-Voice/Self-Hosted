@@ -4,55 +4,43 @@ package server
 
 import (
 	"cmp"
+	"encoding/binary"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/credfile"
 )
 
-// F2's ACL rule through a real system.posix_acl_access (DoR:1649, 1651). It MUST
-// NOT skip in CI: a filesystem without ACLs fails the test.
-func TestCredentialACLIsEnforced(t *testing.T) {
-	dir := t.TempDir()
-	euid, err := geteuid()
-	if err != nil {
-		t.Fatal(err)
+// The POSIX ACL xattr layout (linux/posix_acl_xattr.h), which credfile reads:
+// the passfile fixtures below are written in the kernel's own format, not
+// through credfile's constants.
+const (
+	aclXattr   = "system.posix_acl_access"
+	aclVersion = 2
+	aclTagUser = 0x02
+)
+
+// u16 narrows an ACL tag or permission; the fixtures hold only small values.
+func u16(v uint32) uint16 {
+	if v > math.MaxUint16 {
+		panic("an ACL tag or permission is a u16")
 	}
-	const undef = 0xffffffff
-	set := func(name string, named ...[3]uint32) {
-		writeCred(t, dir, name, []byte("key"), 0o400)
-		entries := append([][3]uint32{{0x01, 4, undef}, {0x04, 0, undef}, {0x10, 0, undef}, {0x20, 0, undef}}, named...)
-		// The kernel refuses an ACL out of tag order (posix_acl_valid):
-		// USER_OBJ, USER, GROUP_OBJ, GROUP, MASK, OTHER is ascending tag value.
-		slices.SortFunc(entries, func(a, b [3]uint32) int { return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[2], b[2])) })
-		if err := syscall.Setxattr(filepath.Join(dir, name), aclXattr, aclBytes(entries...), 0); err != nil {
-			t.Fatalf("setxattr: %v (the test filesystem must support POSIX ACLs)", err)
-		}
+	return uint16(v)
+}
+
+func aclBytes(entries ...[3]uint32) []byte {
+	b := binary.LittleEndian.AppendUint32(nil, aclVersion)
+	for _, e := range entries {
+		b = binary.LittleEndian.AppendUint16(b, u16(e[0]))
+		b = binary.LittleEndian.AppendUint16(b, u16(e[1]))
+		b = binary.LittleEndian.AppendUint32(b, e[2])
 	}
-	set("own", [3]uint32{aclTagUser, 4, euid})
-	if _, err := readCredential(dir, "own"); err != nil {
-		t.Fatalf("an ACL naming only the euid: %v", err)
-	}
-	set("other", [3]uint32{aclTagUser, 4, euid + 1})
-	if _, err := readCredential(dir, "other"); err == nil {
-		t.Fatal("an ACL granting another user passed")
-	}
-	set("group", [3]uint32{aclTagGroup, 4, 0})
-	if _, err := readCredential(dir, "group"); err == nil {
-		t.Fatal("an ACL granting a named group passed")
-	}
-	// group::r-- under mask::--- leaves the mode's group bits
-	// clear, so only the ACL rule refuses it.
-	writeCred(t, dir, "groupobj", []byte("key"), 0o400)
-	if err := syscall.Setxattr(filepath.Join(dir, "groupobj"), aclXattr,
-		aclBytes([3]uint32{0x01, 4, undef}, [3]uint32{aclTagGroupObj, 4, undef}, [3]uint32{0x10, 0, undef}, [3]uint32{0x20, 0, undef}), 0); err != nil {
-		t.Fatalf("setxattr: %v", err)
-	}
-	if _, err := readCredential(dir, "groupobj"); err == nil {
-		t.Fatal("an ACL granting the owning group under an empty mask passed")
-	}
+	return b
 }
 
 // The passfile is judged as the credentials are, ACL included.
@@ -60,7 +48,7 @@ func TestCredentialACLIsEnforced(t *testing.T) {
 // can refuse; the euid-only ACL is the control. It MUST NOT skip in CI.
 func TestPassfileACLIsEnforced(t *testing.T) {
 	dir := t.TempDir()
-	euid, err := geteuid()
+	euid, err := credfile.Geteuid()
 	if err != nil {
 		t.Fatal(err)
 	}

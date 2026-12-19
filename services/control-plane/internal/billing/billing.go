@@ -25,9 +25,17 @@ const (
 	PlanMetadataKey = "concord_plan"
 	// ProductMetadataKey identifies a catalog product. Its value is the plan.
 	ProductMetadataKey = "concord_product"
-	// PlanSupersonic and PlanWing are the two personal sold plans.
-	PlanSupersonic = "supersonic"
-	PlanWing       = "wing"
+	// PlanSupersonic, PlanWing, and the bundled Hypersonic / Wing+Mach SKUs are
+	// the user-axis plans.
+	PlanSupersonic      = "supersonic"
+	PlanWing            = "wing"
+	ProductHypersonic   = "hypersonic"
+	PlanHypersonicMach1 = "hypersonic_mach1"
+	PlanHypersonicMach2 = "hypersonic_mach2"
+	PlanHypersonicMach3 = "hypersonic_mach3"
+	PlanWingMach1       = "wing_mach1"
+	PlanWingMach2       = "wing_mach2"
+	PlanWingMach3       = "wing_mach3"
 	// PlanMach1, PlanMach2, and PlanMach3 are the three server-boost plans.
 	PlanMach1 = "mach1"
 	PlanMach2 = "mach2"
@@ -39,17 +47,69 @@ const (
 
 // Price lookup keys (spec §6). Checkout resolves the price to sell by these.
 const (
-	LookupKeySupersonicMonthly = "supersonic_monthly"
-	LookupKeySupersonicYearly  = "supersonic_yearly"
-	LookupKeyWingMonthly       = "wing_monthly"
-	LookupKeyWingYearly        = "wing_yearly"
-	LookupKeyMach1Monthly      = "mach1_monthly"
-	LookupKeyMach1Yearly       = "mach1_yearly"
-	LookupKeyMach2Monthly      = "mach2_monthly"
-	LookupKeyMach2Yearly       = "mach2_yearly"
-	LookupKeyMach3Monthly      = "mach3_monthly"
-	LookupKeyMach3Yearly       = "mach3_yearly"
+	LookupKeySupersonicMonthly      = "supersonic_monthly"
+	LookupKeySupersonicYearly       = "supersonic_yearly"
+	LookupKeyWingMonthly            = "wing_monthly"
+	LookupKeyWingYearly             = "wing_yearly"
+	LookupKeyHypersonicMach1Monthly = "hypersonic_mach1_monthly"
+	LookupKeyHypersonicMach1Yearly  = "hypersonic_mach1_yearly"
+	LookupKeyHypersonicMach2Monthly = "hypersonic_mach2_monthly"
+	LookupKeyHypersonicMach2Yearly  = "hypersonic_mach2_yearly"
+	LookupKeyHypersonicMach3Monthly = "hypersonic_mach3_monthly"
+	LookupKeyHypersonicMach3Yearly  = "hypersonic_mach3_yearly"
+	LookupKeyWingMach1Monthly       = "wing_mach1_monthly"
+	LookupKeyWingMach1Yearly        = "wing_mach1_yearly"
+	LookupKeyWingMach2Monthly       = "wing_mach2_monthly"
+	LookupKeyWingMach2Yearly        = "wing_mach2_yearly"
+	LookupKeyWingMach3Monthly       = "wing_mach3_monthly"
+	LookupKeyWingMach3Yearly        = "wing_mach3_yearly"
+	LookupKeyMach1Monthly           = "mach1_monthly"
+	LookupKeyMach1Yearly            = "mach1_yearly"
+	LookupKeyMach2Monthly           = "mach2_monthly"
+	LookupKeyMach2Yearly            = "mach2_yearly"
+	LookupKeyMach3Monthly           = "mach3_monthly"
+	LookupKeyMach3Yearly            = "mach3_yearly"
 )
+
+func isWingPlan(plan string) bool {
+	switch plan {
+	case PlanWing, PlanWingMach1, PlanWingMach2, PlanWingMach3:
+		return true
+	default:
+		return false
+	}
+}
+
+func isUserPlan(plan string) bool {
+	switch plan {
+	case PlanSupersonic,
+		PlanWing, PlanWingMach1, PlanWingMach2, PlanWingMach3,
+		PlanHypersonicMach1, PlanHypersonicMach2, PlanHypersonicMach3:
+		return true
+	default:
+		return false
+	}
+}
+
+func includedMachTier(plan string) string {
+	switch plan {
+	case PlanHypersonicMach1, PlanWingMach1:
+		return PlanMach1
+	case PlanHypersonicMach2, PlanWingMach2:
+		return PlanMach2
+	case PlanHypersonicMach3, PlanWingMach3:
+		return PlanMach3
+	default:
+		return ""
+	}
+}
+
+func planSeatCapacity(plan string) int {
+	if isWingPlan(plan) {
+		return 1
+	}
+	return 0
+}
 
 // ReturnURLPortal is where Stripe sends a customer leaving the Customer Portal.
 // Like the Checkout return URLs it is a constant, never a request value, so a

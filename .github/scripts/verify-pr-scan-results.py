@@ -54,6 +54,9 @@ ANALYSIS_KEYS = frozenset(("codeql_actions", "codeql_go", "codeql_js", "eslint",
 LEGACY_SELECTION_POLICY_SHA = "5fa007d8e1979c3368181dc6f79e3fb1c8235beb"  # pragma: allowlist secret -- public immutable Git commit, not credential
 MAX_REQUESTS = 120
 MAX_BYTES = 12 * 1024 * 1024
+# Local git diff output only: regenerated test fixtures can exceed the HTTP bound.
+# Past it the verdict is still Unknown (fail closed).
+MAX_DIFF_BYTES = 32 * 1024 * 1024
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -462,7 +465,7 @@ def _git_text(args):
                     selector.unregister(key.fileobj)
                     continue
                 size += len(chunk)
-                if size > MAX_BYTES:
+                if size > MAX_DIFF_BYTES:
                     raise Unknown("diff size bound exceeded")
                 if key.fileobj is process.stdout:
                     chunks.append(chunk)
