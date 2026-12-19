@@ -94,6 +94,8 @@ func TestCheckDirectoryName_Tier3SquattingAndProximity(t *testing.T) {
 		"\u0391dmin", // Greek Alpha
 		"0ff1c1al",
 		"5upp0rt",
+		"Support!!",
+		"Concrd!!",
 	}
 	for _, name := range reserved {
 		assertCode(t, contentfilter.CheckDirectoryName(name), contentfilter.CodeDirectoryReserved, name)
@@ -208,6 +210,7 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Maryland Crabs",
 		"House Flipping",
 		"Scallywag Crew",
+		"Nicht Kompetitiv",
 	}
 	for _, name := range allowedNames {
 		require.NoError(t, contentfilter.CheckDirectoryName(name), "benign name %q must not false-positive", name)
@@ -230,6 +233,7 @@ func TestCheckDirectory_BenignAndScunthorpeAllowed(t *testing.T) {
 		"Talking about cool stuff on Concord with friends.",
 		"Hardcore Gaming community for ARPG players.",
 		"Example foobar snippets and code reviews.",
+		"Wir spielen nicht kompetitiv",
 	}
 	for _, desc := range allowedDescriptions {
 		require.NoError(t, contentfilter.CheckDirectoryDescription(desc), "benign description %q must not false-positive", desc)
@@ -263,6 +267,7 @@ func TestCheckDirectoryDescription_BlockedCases(t *testing.T) {
 		"Welcome to Concord V o i c e!",
 		"Welcome to C o n c o r d Voice",
 		"Welcome to C o n c o r d Voice!",
+		"Concord Support!!",
 	}
 	for _, desc := range reserved {
 		assertCode(t, contentfilter.CheckDirectoryDescription(desc), contentfilter.CodeDirectoryReserved, desc)

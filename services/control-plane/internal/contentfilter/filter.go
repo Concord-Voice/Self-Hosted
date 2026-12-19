@@ -499,6 +499,14 @@ func hasBrandSquatting(groups []tokenGroup, runs []string) bool {
 }
 
 func matchesBrandCandidate(cand string) bool {
+	if matchesBrandForm(cand) {
+		return true
+	}
+	trimmed := strings.Trim(cand, "!|@$")
+	return trimmed != cand && matchesBrandForm(trimmed)
+}
+
+func matchesBrandForm(cand string) bool {
 	masked := maskBenignBrandWords(cand)
 	if masked == "-" {
 		return false
@@ -690,6 +698,14 @@ var benignAuthorityWords = map[string]struct{}{
 }
 
 func matchesAuthorityToken(tok string) bool {
+	if matchesAuthorityForm(tok) {
+		return true
+	}
+	trimmed := strings.Trim(tok, "!|@$")
+	return trimmed != tok && matchesAuthorityForm(trimmed)
+}
+
+func matchesAuthorityForm(tok string) bool {
 	if tok == "" {
 		return false
 	}
