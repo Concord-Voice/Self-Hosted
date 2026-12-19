@@ -203,7 +203,7 @@ func (s *Service) buildAfterburnerPoolDTO(ctx context.Context, p *afterburnerPoo
 // CreateAfterburnerPool is POST /api/v1/servers/:id/afterburner/pools.
 func (s *Service) CreateAfterburnerPool(c *gin.Context) {
 	req, ok := bindStrictJSON(c, afterburnerMaxBody, func(r createAfterburnerPoolRequest) bool {
-		return r.TargetTier == afterburnerTierMach2 || r.TargetTier == afterburnerTierMach3
+		return (r.TargetTier == afterburnerTierMach2 || r.TargetTier == afterburnerTierMach3) && len(r.MFACode) <= 256
 	})
 	if !ok {
 		return
@@ -374,7 +374,11 @@ func (s *Service) insertAfterburnerPoolTx(ctx context.Context, p createPoolParam
 			SELECT 1 FROM server_subscriptions
 			WHERE server_id = $1
 			  AND status IN ('active', 'trialing', 'past_due')
-			  AND (current_period_end IS NULL OR current_period_end > NOW() - INTERVAL '6 hours')
+			  AND (
+				current_period_end IS NULL
+				OR (source = 'code' AND current_period_end > NOW())
+				OR (source IN ('stripe', 'bundle_slot', 'afterburner') AND current_period_end > NOW() - INTERVAL '6 hours')
+			  )
 		)
 	`, p.serverUUID).Scan(&hasLiveSub); err != nil {
 		return uuid.Nil, 0, "", err
@@ -415,6 +419,10 @@ func (s *Service) CancelAfterburnerPool(c *gin.Context) {
 	}
 	req, ok := bindOptionalJSON[cancelAfterburnerPoolRequest](c, afterburnerMaxBody)
 	if !ok {
+		return
+	}
+	if len(req.MFACode) > 256 {
+		abortWebhook(c, http.StatusBadRequest, portalErrInvalid)
 		return
 	}
 	meta, ok := s.loadServerMetaOrAbort(c, serverUUID.String(), userUUID.String(), "billing: afterburner cancel meta failed")
@@ -573,7 +581,7 @@ func (s *Service) CreateAfterburnerPledge(c *gin.Context) {
 		return
 	}
 
-	sess, err := s.openAfterburnerSetupSession(ctx, serverUUID, poolUUID, pledgeID, userUUID, cus)
+	sess, usedCus, err := s.openAfterburnerSetupSession(ctx, serverUUID, poolUUID, pledgeID, userUUID, cus)
 	if err != nil {
 		s.expirePendingPledge(ctx, pledgeID)
 		s.logCheckoutFailure(err, "")
@@ -581,13 +589,26 @@ func (s *Service) CreateAfterburnerPledge(c *gin.Context) {
 		return
 	}
 
-	if _, err := s.DB.ExecContext(ctx, `
+	res, err := s.DB.ExecContext(ctx, `
 		UPDATE afterburner_pledges
 		SET stripe_customer_id = $2, stripe_checkout_session_id = $3, updated_at = NOW()
-		WHERE id = $1
-	`, pledgeID, cus, sess.ID); err != nil {
+		WHERE id = $1 AND state = 'setup_pending'
+	`, pledgeID, usedCus, sess.ID)
+	if err != nil {
+		s.expireUnheldSession(ctx, sess.ID, usedCus)
+		s.expirePendingPledge(ctx, pledgeID)
 		s.Log.Error("billing: save afterburner checkout session failed", logKeyErrorClass, errorClass(err))
 		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+		return
+	}
+	if affected, err := res.RowsAffected(); err != nil || affected == 0 {
+		s.expireUnheldSession(ctx, sess.ID, usedCus)
+		if err != nil {
+			s.expirePendingPledge(ctx, pledgeID)
+			abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+			return
+		}
+		abortWebhook(c, http.StatusConflict, afterburnerErrNotPledgeable)
 		return
 	}
 
@@ -655,7 +676,9 @@ func (s *Service) reserveAfterburnerPledgeTx(
 }
 
 func (s *Service) expirePendingPledge(ctx context.Context, pledgeID uuid.UUID) {
-	_, _ = s.DB.ExecContext(ctx, `
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), mapTimeout)
+	defer cancel()
+	_, _ = s.DB.ExecContext(c, `
 		UPDATE afterburner_pledges SET state = 'expired', updated_at = NOW()
 		WHERE id = $1 AND state = 'setup_pending'
 	`, pledgeID)
@@ -665,19 +688,26 @@ func (s *Service) openAfterburnerSetupSession(
 	ctx context.Context,
 	serverUUID, poolUUID, pledgeID, userUUID uuid.UUID,
 	cus string,
-) (*stripe.CheckoutSession, error) {
+) (*stripe.CheckoutSession, string, error) {
 	session, err := s.createAfterburnerSetupSession(ctx, serverUUID, poolUUID, pledgeID, userUUID, cus)
-	if err == nil || !isCustomerMissing(err) {
-		return session, err
+	if err == nil {
+		return session, cus, nil
+	}
+	if !isCustomerMissing(err) {
+		return nil, "", err
 	}
 	if cErr := s.confirmCustomerDeleted(ctx, cus); cErr != nil {
-		return nil, fmt.Errorf("billing: afterburner checkout: customer %s missing: %w", cus, cErr)
+		return nil, "", fmt.Errorf("billing: afterburner checkout: customer %s missing: %w", cus, cErr)
 	}
 	fresh, rErr := s.replaceStaleCustomer(ctx, userUUID, cus)
 	if rErr != nil {
-		return nil, rErr
+		return nil, "", rErr
 	}
-	return s.createAfterburnerSetupSession(ctx, serverUUID, poolUUID, pledgeID, userUUID, fresh)
+	session, err = s.createAfterburnerSetupSession(ctx, serverUUID, poolUUID, pledgeID, userUUID, fresh)
+	if err != nil {
+		return nil, "", err
+	}
+	return session, fresh, nil
 }
 
 func (s *Service) createAfterburnerSetupSession(

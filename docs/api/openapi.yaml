@@ -15911,8 +15911,10 @@ paths:
       - Servers
       summary: Update a server
       description: >-
-        Update server settings (`name`, `icon_url`, `banner_url`, `allow_embedded_content`, and
-        `server_tag`). Requires the Manage Server permission (`PermManageServer`).
+        Update server settings (`name`, `icon_url`, `banner_url`, `allow_embedded_content`,
+        `server_tag`, `allow_role_subscription_management`, and `allow_afterburner`). Requires
+        the Manage Server permission (`PermManageServer`); changing
+        `allow_role_subscription_management` or `allow_afterburner` is owner-only.
 
         Rate limit: 10 requests per minute.
 
@@ -15971,9 +15973,9 @@ paths:
             still allowed on a downgraded server.
 
 
-            The same status also refuses changing `allow_role_subscription_management` when the
-            caller is not the server owner (`code: "owner_only_setting"`). Re-sending the already-stored
-            boolean value is allowed.
+            The same status also refuses changing `allow_role_subscription_management` or
+            `allow_afterburner` when the caller is not the server owner
+            (`code: "owner_only_setting"`). Re-sending the already-stored boolean value is allowed.
           content:
             application/json:
               schema:
@@ -16813,12 +16815,16 @@ paths:
                   my_pledge:
                     type: object
                     nullable: true
+        '400':
+          description: Invalid server ID (`invalid_server_id`)
         '401':
           description: Unauthorized
         '403':
           description: Not a server member (`insufficient_permissions`)
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Internal error (`internal`)
   /servers/{id}/afterburner/pools:
     post:
       tags:
@@ -16853,17 +16859,19 @@ paths:
         '201':
           description: Pool created in `pledging` state
         '400':
-          description: Invalid request (`invalid_request`)
+          description: Invalid request (`invalid_request`, `invalid_server_id`)
         '401':
           description: Unauthorized
         '403':
           description: Afterburner disabled (`afterburner_disabled`), forbidden (`insufficient_permissions`), or MFA required (`mfa_required`)
         '409':
           description: Live boost (`active_subscription_exists`) or open pool (`afterburner_pool_exists`) already exists
+        '413':
+          description: Request body too large (`payload_too_large`)
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
-          description: Billing unavailable (`billing_unavailable`, `purchases_disabled`)
+          description: Billing unavailable (`billing_unavailable`, `purchase_unavailable`)
   /servers/{id}/afterburner/pools/{pool_id}:
     delete:
       tags:
@@ -16899,7 +16907,7 @@ paths:
         '204':
           description: Pool canceled or marked for cycle-end dissolution
         '400':
-          description: Invalid IDs (`invalid_server_id`, `invalid_pool_id`)
+          description: Invalid request or IDs (`invalid_request`, `invalid_server_id`, `invalid_pool_id`)
         '401':
           description: Unauthorized
         '403':
@@ -16908,6 +16916,8 @@ paths:
           description: Pool not found (`afterburner_pool_not_found`)
         '429':
           $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Billing unavailable (`billing_unavailable`, `step_up_budget_unavailable`)
   /servers/{id}/afterburner/pools/{pool_id}/pledges:
     post:
       tags:
@@ -16944,7 +16954,7 @@ paths:
         '201':
           description: Pledge reserved and Checkout setup URL created
         '400':
-          description: Invalid pledge amount (`invalid_pledge_amount`) or IDs
+          description: Invalid pledge amount or request (`invalid_request`, `invalid_pledge_amount`, `invalid_server_id`, `invalid_pool_id`)
         '401':
           description: Unauthorized
         '403':
@@ -16953,10 +16963,12 @@ paths:
           description: Pool not found (`afterburner_pool_not_found`)
         '409':
           description: Pool not pledgeable (`pool_not_pledgeable`) or caller already pledged (`already_pledged`)
+        '413':
+          description: Request body too large (`payload_too_large`)
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
-          description: Billing unavailable (`billing_unavailable`, `purchases_disabled`)
+          description: Billing unavailable (`billing_unavailable`, `purchase_unavailable`)
   /servers/{id}/afterburner/pools/{pool_id}/pledges/me:
     delete:
       tags:
@@ -16980,6 +16992,8 @@ paths:
       responses:
         '204':
           description: Pledge withdrawn or scheduled for period-end cancellation
+        '400':
+          description: Invalid IDs (`invalid_server_id`, `invalid_pool_id`)
         '401':
           description: Unauthorized
         '403':
@@ -16988,6 +17002,8 @@ paths:
           description: Pledge not found (`pledge_not_found`)
         '429':
           $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Billing unavailable (`billing_unavailable`)
   /billing/plans:
     get:
       tags:
@@ -19199,8 +19215,9 @@ paths:
                     description: >-
                       When true, a member with no inline MFA factor (TOTP enabled
                       AND confirmed, or WebAuthn) loses the dangerous permissions
-                      (manage server/roles/channels/crypto-rotation, kick, ban,
-                      manage all messages, manage dev resources) at every
+                      (manage server/roles/channels/channel permissions/crypto-rotation/
+                      subscriptions/afterburner boost initiation, kick, ban, manage all
+                      messages, manage dev resources) at every
                       resolver exit, in `ListServers`, and at the role-assignment
                       pre-check, until they enroll.
         '403':
@@ -26803,7 +26820,7 @@ components:
             Optional owner-only toggle controlling whether Afterburner crowd-funded boost pools
             may be initiated on the server. Non-owners receive `403 owner_only_setting` when
             changing the stored value. Disabling cancels any `pledging` pool and schedules any
-            `active` pool to dissolve at cycle end.
+            `activating` or `active` pool to dissolve at cycle end.
         mfa_code:
           $ref: '#/components/schemas/DangerousActionMFACode'
     ExpirationRequest:
@@ -30177,7 +30194,7 @@ components:
             negative value is refused with 400. `null`, `"null"`, `"-0"` or an omitted field is
             read as 0, and leading zeros are accepted, so this request field carries no
             digits-only pattern. A value with any bit outside the defined set (bits 0-30,
-            33-36 and 62; that is, any of bits 31, 32 or 37-61) is refused with 400
+            33-37 and 62; that is, any of bits 31, 32 or 38-61) is refused with 400
             `{"error":"Invalid request body"}`.
           example: '2048'
         mentionable:
@@ -30208,8 +30225,8 @@ components:
             no digits-only pattern. The merged value: an "any rank" bit (33-35)
             is a flag on its base permission, a lone flag means "flag set, base permission
             off", and only the owner or an Administrator may change one. A value with any
-            bit outside the defined set (bits 0-30, 33-36 and 62; that is, any of bits 31,
-            32 or 37-61) is refused with 400 `{"error":"Invalid request body"}`.
+            bit outside the defined set (bits 0-30, 33-37 and 62; that is, any of bits 31,
+            32 or 38-61) is refused with 400 `{"error":"Invalid request body"}`.
         mentionable:
           type: boolean
         display_separately:

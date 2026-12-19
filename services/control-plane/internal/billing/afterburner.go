@@ -109,8 +109,8 @@ func (s *Service) lockAfterburnerPool(ctx context.Context, poolID uuid.UUID) (*s
 	if err != nil {
 		return nil, withStage("lock_pool_conn", fmt.Errorf("billing: afterburner: acquire conn: %w", err))
 	}
-	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtext('concord.afterburner_pool:' || $1))`, poolID.String()); err != nil {
-		_ = conn.Close()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtextextended('concord.afterburner_pool:' || $1, 0))`, poolID.String()); err != nil {
+		discardConn(conn)
 		return nil, withStage("lock_pool", fmt.Errorf("billing: afterburner: advisory lock: %w", err))
 	}
 	return conn, nil
@@ -122,7 +122,12 @@ func unlockAfterburnerPool(conn *sql.Conn, poolID uuid.UUID) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, _ = conn.ExecContext(ctx, `SELECT pg_advisory_unlock(hashtext('concord.afterburner_pool:' || $1))`, poolID.String())
+	var released bool
+	err := conn.QueryRowContext(ctx, `SELECT pg_advisory_unlock(hashtextextended('concord.afterburner_pool:' || $1, 0))`, poolID.String()).Scan(&released)
+	if err != nil || !released {
+		discardConn(conn)
+		return
+	}
 	_ = conn.Close()
 }
 

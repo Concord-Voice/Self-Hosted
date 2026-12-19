@@ -100,6 +100,25 @@ func TestMigration000255_AfterburnerRoundTripAndGuards(t *testing.T) {
 	assert.Contains(t, err.Error(), "afterburner_stripe_outbox")
 	require.NoError(t, tx.Rollback())
 
+	// Guard: server_subscriptions.afterburner_pool_id IS NOT NULL refuses 000255.down.
+	tx, err = db.Begin()
+	require.NoError(t, err)
+	defer migrationRollback(t, tx)
+	_, err = tx.Exec(`
+		INSERT INTO afterburner_pools (id, server_id, target_tier, target_net_cents, min_pledge_net_cents, state)
+		VALUES ($1, $2, 'mach2', 1499, 500, 'active')
+	`, poolID, serverID)
+	require.NoError(t, err)
+	_, err = tx.Exec(`
+		INSERT INTO server_subscriptions (server_id, tier, status, source, afterburner_pool_id, current_period_end)
+		VALUES ($1, 'mach2', 'active', 'afterburner', $2, NOW() + INTERVAL '30 days')
+	`, serverID, poolID)
+	require.NoError(t, err)
+	_, err = tx.Exec(down255)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "server_subscriptions")
+	require.NoError(t, tx.Rollback())
+
 	// Clean down/up round-trip on an empty Afterburner schema.
 	_, err = db.Exec(down257)
 	require.NoError(t, err)

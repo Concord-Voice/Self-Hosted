@@ -213,7 +213,7 @@ func (s *Service) reconcileAfterburnerSetupExpired(ctx context.Context, sessionI
 	return tx.Commit()
 }
 
-func (s *Service) writeAfterburnerSubscription(ctx context.Context, _ *sql.Conn, sub *stripe.Subscription, eventID, eventType string) (reconcileOutcome, error) {
+func (s *Service) writeAfterburnerSubscription(ctx context.Context, conn *sql.Conn, sub *stripe.Subscription, eventID, eventType string) (reconcileOutcome, error) {
 	if sub == nil || sub.Metadata[metadataKeyEnv] != s.Environment {
 		return reconcileOutcome{}, fmt.Errorf("%w: afterburner subscription environment mismatch", ErrUnactionable)
 	}
@@ -226,7 +226,12 @@ func (s *Service) writeAfterburnerSubscription(ctx context.Context, _ *sql.Conn,
 		return reconcileOutcome{}, fmt.Errorf("%w: invalid afterburner pledge id", ErrUnactionable)
 	}
 
-	tx, err := s.DB.BeginTx(ctx, nil)
+	var tx *sql.Tx
+	if conn != nil {
+		tx, err = conn.BeginTx(ctx, nil)
+	} else {
+		tx, err = s.DB.BeginTx(ctx, nil)
+	}
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
@@ -239,9 +244,15 @@ func (s *Service) writeAfterburnerSubscription(ctx context.Context, _ *sql.Conn,
 	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE afterburner_pledges
-		SET state = $2,
+		SET state = CASE
+				WHEN state = 'canceling' AND $2 <> 'canceled' THEN 'canceling'
+				ELSE $2
+			END,
 		    stripe_subscription_id = $3,
-		    cancel_at_period_end = $4,
+		    cancel_at_period_end = CASE
+				WHEN state = 'canceling' AND $2 <> 'canceled' THEN TRUE
+				ELSE $4
+			END,
 		    stripe_latest_invoice_id = COALESCE($5, stripe_latest_invoice_id),
 		    updated_at = NOW()
 		WHERE (stripe_subscription_id = $3 OR (id = $1 AND pool_id = $6))
@@ -249,7 +260,10 @@ func (s *Service) writeAfterburnerSubscription(ctx context.Context, _ *sql.Conn,
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
-	affected, _ := res.RowsAffected()
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return reconcileOutcome{}, err
+	}
 	if affected == 0 {
 		return reconcileOutcome{}, fmt.Errorf("%w: afterburner pledge not found for subscription", ErrUnactionable)
 	}

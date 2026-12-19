@@ -466,8 +466,10 @@ func TestAfterburner_EdgeCoverageAndErrorPaths(t *testing.T) {
 	require.Equal(t, http.StatusCreated, wRec.Code)
 	var recResp map[string]any
 	require.NoError(t, json.Unmarshal(wRec.Body.Bytes(), &recResp))
-	var csRec string
-	require.NoError(t, env.DB.QueryRow(`SELECT stripe_checkout_session_id FROM afterburner_pledges WHERE id = $1`, recResp["pledge_id"]).Scan(&csRec))
+	var csRec, recCus string
+	require.NoError(t, env.DB.QueryRow(`SELECT stripe_checkout_session_id, stripe_customer_id FROM afterburner_pledges WHERE id = $1`, recResp["pledge_id"]).Scan(&csRec, &recCus))
+	assert.NotEqual(t, cus, recCus, "stale customer id must be replaced with the fresh Stripe customer")
+	assert.Equal(t, mappedCustomer(t, env.DB, memberID), recCus)
 	require.Equal(t, http.StatusOK, deliverAfterburnerWebhook(t, env, "evt_ab_rec", "checkout.session.completed", map[string]any{
 		"id": csRec, "mode": "setup", "metadata": map[string]any{metadataKeyKind: kindAfterburner},
 	}).Code)
@@ -508,7 +510,7 @@ func TestAfterburner_EdgeCoverageAndErrorPaths(t *testing.T) {
 	outsiderID := dbtest.CreateUser(t, env.DB)
 	missingPool := uuid.New().String()
 	// AfterburnerStatus non-member -> 403.
-	assert.Equal(t, http.StatusForbidden, env.callAfterburner(t, http.MethodGet, "/servers/"+srvID.String()+"/afterburner/status", outsiderID, srvID.String(), "", nil, env.Svc.AfterburnerStatus).Code)
+	assert.Equal(t, http.StatusForbidden, env.callAfterburner(t, http.MethodGet, "/servers/"+srvID.String()+"/afterburner", outsiderID, srvID.String(), "", nil, env.Svc.AfterburnerStatus).Code)
 	// CreateAfterburnerPool non-member -> 403, invalid tier -> 400.
 	assert.Equal(t, http.StatusForbidden, env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools", outsiderID, srvID.String(), "", map[string]any{"target_tier": "mach2"}, env.Svc.CreateAfterburnerPool).Code)
 	assert.Equal(t, http.StatusBadRequest, env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools", ownerID, srvID.String(), "", map[string]any{"target_tier": "bogus"}, env.Svc.CreateAfterburnerPool).Code)
@@ -528,7 +530,7 @@ func TestAfterburner_EdgeCoverageAndErrorPaths(t *testing.T) {
 	// Disabled server blocks pool create with 403 and reports allow_afterburner=false on status.
 	_, err = env.DB.Exec(`UPDATE servers SET allow_afterburner = FALSE WHERE id = $1`, srvID)
 	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, env.callAfterburner(t, http.MethodGet, "/servers/"+srvID.String()+"/afterburner/status", memberID, srvID.String(), "", nil, env.Svc.AfterburnerStatus).Code)
+	assert.Equal(t, http.StatusOK, env.callAfterburner(t, http.MethodGet, "/servers/"+srvID.String()+"/afterburner", memberID, srvID.String(), "", nil, env.Svc.AfterburnerStatus).Code)
 	assert.Equal(t, http.StatusForbidden, env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools", ownerID, srvID.String(), "", map[string]any{"target_tier": "mach2"}, env.Svc.CreateAfterburnerPool).Code)
 }
 
@@ -554,7 +556,7 @@ func TestAfterburner_PoolActivationCancelAndActivePledgeFlow(t *testing.T) {
 	_, err = env.DB.Exec(`INSERT INTO member_roles (server_id, user_id, role_id) VALUES ($1, $2, $3)`, srvID, m1, roleID)
 	require.NoError(t, err)
 
-	// Create mach2 pool (target_net_cents = 1000).
+	// Create mach2 pool (founders target_net_cents = 749).
 	wCreate := env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools", ownerID, srvID.String(), "", map[string]any{
 		"target_tier": "mach2",
 	}, env.Svc.CreateAfterburnerPool)
