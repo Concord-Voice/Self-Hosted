@@ -475,7 +475,7 @@ func rotationDuringCleanup(t *testing.T, ts *testhelpers.TestServer) {
 	distDone, rotDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(distDone)
-		distW = distributePost(t, ts, owner.AccessToken, channelID, map[string]string{v.ID: testhelpers.ValidCiphertext()}, nil)
+		distW = distributePost(t, ts, owner.AccessToken, channelID, map[string]string{v.ID: testhelpers.ValidCiphertext()}, map[string]int{v.ID: 1})
 	}()
 	require.True(t, waitForLockWaiters(t, ts.DB, "%DELETE FROM pending_key_requests%", 1, distDone), "the cleanup never waited on V's row")
 

@@ -938,3 +938,50 @@ func TestServerReconcile_PayerFallbackDetachedRowAndDowngrade(t *testing.T) {
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, countTable(t, env.DB, "server_billing_cancel_outbox"), 1)
 }
+
+func TestSyncVanityInviteGraceTx_RequiresEntitlementTransition(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	ctx := context.Background()
+
+	owner := dbtest.CreateUser(t, db)
+	srvID := uuid.New()
+	_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Grace Transition Guild', $2)`, srvID, owner)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO server_vanity_invites (server_id, slug, created_by) VALUES ($1, 'grace-tx-guild', $2)`, srvID, owner)
+	require.NoError(t, err)
+
+	readGrace := func() *time.Time {
+		t.Helper()
+		var g *time.Time
+		require.NoError(t, db.QueryRow(`SELECT grace_expires_at FROM server_vanity_invites WHERE server_id = $1`, srvID).Scan(&g))
+		return g
+	}
+
+	runSync := func(before, after string) {
+		t.Helper()
+		tx, txErr := db.BeginTx(ctx, nil)
+		require.NoError(t, txErr)
+		defer func() { _ = tx.Rollback() }()
+		require.NoError(t, syncVanityInviteGraceTx(ctx, tx, srvID, before, after))
+		require.NoError(t, tx.Commit())
+	}
+
+	// 1. Disallowed -> disallowed must not start a grace window.
+	runSync(entitlements.TierMach1, entitlements.TierGroundspeed)
+	assert.Nil(t, readGrace())
+
+	// 2. Allowed -> disallowed starts a ~30-day grace window.
+	runSync(entitlements.TierMach2, entitlements.TierMach1)
+	g := readGrace()
+	require.NotNil(t, g)
+	assert.WithinDuration(t, time.Now().UTC().Add(30*24*time.Hour), *g, 2*time.Minute)
+
+	// 3. Allowed -> allowed must not clear a running grace window on replayed reconcile.
+	runSync(entitlements.TierMach2, entitlements.TierMach2)
+	assert.NotNil(t, readGrace())
+
+	// 4. Disallowed -> allowed clears the running grace window.
+	runSync(entitlements.TierMach1, entitlements.TierMach2)
+	assert.Nil(t, readGrace())
+}
